@@ -1,4 +1,4 @@
-import { Form, Input, InputNumber, Select, Tag } from 'antd';
+import { Form, Input, InputNumber, Tag } from 'antd';
 import type { Capability, ModelParams } from '@/api/models';
 import { capabilityLabels, capabilityOrder } from './labels';
 import styles from './ModelParamsForm.module.css';
@@ -11,11 +11,6 @@ interface Props {
   onSubmit: (value: ModelParams) => void;
 }
 
-const currencies = [
-  { value: 'CNY', label: '人民币（CNY）' },
-  { value: 'USD', label: '美元（USD）' },
-];
-
 export function ModelParamsForm({ id, externalId, value, onSubmit }: Props) {
   return (
     <Form<ModelParams>
@@ -24,7 +19,7 @@ export function ModelParamsForm({ id, externalId, value, onSubmit }: Props) {
       layout="vertical"
       requiredMark={false}
       initialValues={value}
-      onFinish={(values) => onSubmit({ ...value, ...values })}
+      onFinish={onSubmit}
       className={styles.form}
     >
       <Form.Item label="模型 ID">
@@ -53,15 +48,6 @@ export function ModelParamsForm({ id, externalId, value, onSubmit }: Props) {
           className={styles.number}
           formatter={withThousands}
         />
-      </Form.Item>
-      <Form.Item label="价格币种" name="price_currency">
-        <Select options={currencies} />
-      </Form.Item>
-      <Form.Item label="输入价格（每百万 Token）" name="input_price">
-        <InputNumber<string> min="0" stringMode className={styles.number} />
-      </Form.Item>
-      <Form.Item label="输出价格（每百万 Token）" name="output_price">
-        <InputNumber<string> min="0" stringMode className={styles.number} />
       </Form.Item>
     </Form>
   );

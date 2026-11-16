@@ -277,12 +277,5 @@ function defaultParams({ external_id, display_name }: DiscoveredModel): ModelPar
         ...(/vl|vision/.test(id) ? (['vision'] as const) : []),
         ...(/reason|r1|think/.test(id) ? (['reasoning_summary'] as const) : []),
       ];
-  return {
-    display_name,
-    capabilities,
-    context_window: null,
-    input_price: null,
-    output_price: null,
-    price_currency: 'CNY',
-  };
+  return { display_name, capabilities, context_window: null };
 }

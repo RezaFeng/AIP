@@ -75,14 +75,10 @@ export interface ModelDiscovery extends ConnectionTest {
   models: DiscoveredModel[];
 }
 
-/** 价格单位：每百万 Token。 */
 export interface ModelParams {
   display_name: string;
   capabilities: Capability[];
   context_window: number | null;
-  input_price: string | null;
-  output_price: string | null;
-  price_currency: string;
 }
 
 export interface Model extends ModelParams {
