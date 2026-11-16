@@ -41,6 +41,7 @@ function SessionView({ session }: { session: Session }) {
   const isDesktop = useMinWidth(breakpoints.desktop);
   const { chatPanels, resizeChatPanel } = useUiStore();
   const [filesOpen, setFilesOpen] = useState<boolean>();
+  const [previewing, setPreviewing] = useState<FileRef>();
   const showFiles = filesOpen ?? isDesktop;
   const messages = useMessages(session);
   const models = useSessionModels(session);
@@ -71,7 +72,12 @@ function SessionView({ session }: { session: Session }) {
       start(resendInput(turn, session.model_id)).catch((error: Error) =>
         message.error(error.message),
       ),
-    openFile: (file: FileRef) =>
+    // 预览器在下一步接入，当前先在文件栏中定位该文件
+    previewFile: (file: FileRef) => {
+      setPreviewing(file);
+      setFilesOpen(true);
+    },
+    downloadFile: (file: FileRef) =>
       downloadFile(file).catch((error: Error) => message.error(error.message)),
   };
 
@@ -111,9 +117,11 @@ function SessionView({ session }: { session: Session }) {
       title={session.title}
       uploads={uploads}
       generated={generated}
+      selectedId={previewing?.artifact_id}
       refreshing={messages.isFetching}
       onRefresh={() => cache.refreshSession(session.id)}
-      onOpen={actions.openFile}
+      onPreview={actions.previewFile}
+      onDownload={actions.downloadFile}
       onClose={() => setFilesOpen(false)}
     />
   );

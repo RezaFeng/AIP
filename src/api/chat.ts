@@ -210,6 +210,8 @@ export const sessionApi = {
 
 export const runApi = {
   cancel: (runId: string) => request<void>(`/runs/${runId}/cancel`, { method: 'POST' }),
+  /** 调用记录带类型（技能/工具/连接器/知识库）、耗时与失败原因，事件流里没有这些信息。 */
+  calls: (runId: string) => request<RunCall[]>(`/runs/${runId}/calls`),
   approval: (runId: string) => request<Approval>(`/runs/${runId}/approval`),
   decide: (runId: string, approvalId: string, decision: 'approve' | 'reject') =>
     request<void>(`/runs/${runId}/approval/decision`, {

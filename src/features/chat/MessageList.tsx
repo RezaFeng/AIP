@@ -1,32 +1,41 @@
 import { Actions, Bubble, type BubbleItemType, type BubbleListProps } from '@ant-design/x';
 import { App, Avatar } from 'antd';
 import { Bot, RotateCw } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, type ComponentRef, type UIEvent } from 'react';
 import { terminalStates, type Message } from '@/api/chat';
 import { useChatActions } from './chatContext';
+import { FileChips } from './FileChip';
 import type { Reply, Turn } from './reply';
-import { FileCards, ReplyContent } from './ReplyContent';
+import { ReplyContent } from './ReplyContent';
+import { ScrollToBottom } from './ScrollToBottom';
+import { ThinkingIndicator } from './ThinkingIndicator';
 import styles from './MessageList.module.css';
 
-interface Props {
-  turns: Turn[];
-}
+/** 离底部小于该距离视为“在底部”。 */
+const BOTTOM_THRESHOLD = 80;
 
 /** 角色配置放在模块级，保证引用稳定（Bubble.List 依赖它避免重置动画）。 */
 const roles: BubbleListProps['role'] = {
   user: {
     placement: 'end',
     variant: 'filled',
-    classNames: { content: styles.question },
+    styles: { root: { paddingInlineStart: 0 } },
+    classNames: { content: styles.question, footer: styles.hoverFooter },
     header: (_, { extraInfo }) => (
-      <FileCards files={(extraInfo!.question as Message).attachments} />
+      <FileChips files={(extraInfo!.question as Message).attachments} />
     ),
+    footer: (content: string) => (
+      <Actions items={[{ key: 'copy', actionRender: <Actions.Copy text={content} /> }]} />
+    ),
+    footerPlacement: 'outer-end',
   },
   ai: {
     placement: 'start',
     variant: 'borderless',
     // AI 回复占满内容宽度（Bubble.List 默认为另一侧预留 15%）
     styles: { root: { paddingInlineEnd: 0 } },
-    classNames: { content: styles.answer },
+    classNames: { content: styles.answer, footer: styles.hoverFooter },
+    loadingRender: () => <ThinkingIndicator />,
     header: (_, { extraInfo }) => <AnswerHeader message={extraInfo!.question as Message} />,
     contentRender: (reply: Reply) => <ReplyContent reply={reply} />,
     footer: (reply: Reply, { extraInfo }) =>
@@ -36,8 +45,34 @@ const roles: BubbleListProps['role'] = {
   },
 };
 
-export function MessageList({ turns }: Props) {
-  const items: BubbleItemType[] = turns.flatMap((turn) => [
+export function MessageList({ turns }: { turns: Turn[] }) {
+  const list = useRef<ComponentRef<typeof Bubble.List>>(null);
+  const [atBottom, setAtBottom] = useState(true);
+  const running = turns.some((t) => !terminalStates.has(t.reply.state));
+  const scrollToBottom = useCallback(() => {
+    // 滚动容器挂载前（含 StrictMode 重放副作用时）调用会抛错
+    if (list.current?.scrollBoxNativeElement)
+      list.current.scrollTo({ top: 'bottom', behavior: 'smooth' });
+  }, []);
+
+  /** 滚动事件不冒泡，在外层捕获阶段监听，无需等待内部滚动容器挂载。 */
+  const trackScroll = (event: UIEvent<HTMLDivElement>) => {
+    const box = event.target as HTMLElement;
+    // 自动滚动时容器为 column-reverse：scrollTop 在底部为 0，向上滚动为负数
+    const reversed = getComputedStyle(box).flexDirection === 'column-reverse';
+    const distance = reversed
+      ? -box.scrollTop
+      : box.scrollHeight - box.scrollTop - box.clientHeight;
+    setAtBottom(distance < BOTTOM_THRESHOLD);
+  };
+
+  // 新一轮提问出现时（含自己发送）滚动到底部
+  const lastRunId = turns.at(-1)?.runId;
+  useEffect(() => {
+    if (lastRunId) scrollToBottom();
+  }, [lastRunId, scrollToBottom]);
+
+  const items: BubbleItemType[] = turns.flatMap((turn, index) => [
     {
       key: `q-${turn.runId}`,
       role: 'user',
@@ -49,11 +84,18 @@ export function MessageList({ turns }: Props) {
       role: 'ai',
       content: turn.reply,
       loading: isWaiting(turn.reply),
+      // 最后一轮的操作栏常驻，其余悬停显示
+      className: index === turns.length - 1 ? styles.latest : undefined,
       extraInfo: { question: turn.question, turn },
     },
   ]);
 
-  return <Bubble.List items={items} role={roles} className={styles.list} />;
+  return (
+    <div className={styles.wrapper} onScrollCapture={trackScroll}>
+      <Bubble.List ref={list} items={items} role={roles} className={styles.list} />
+      <ScrollToBottom visible={!atBottom} hasNew={running} onClick={scrollToBottom} />
+    </div>
+  );
 }
 
 const isWaiting = (reply: Reply) =>

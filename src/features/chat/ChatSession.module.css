@@ -16,11 +16,21 @@
 }
 
 .composer {
+  position: relative;
   width: 100%;
   max-width: 808px;
   padding: 0 24px 20px;
   margin: 0 auto;
   box-sizing: border-box;
+}
+
+/* 消息滚动到输入框下方时渐隐，避免生硬的分界 */
+.composer::before {
+  position: absolute;
+  inset: -28px 0 100%;
+  pointer-events: none;
+  content: '';
+  background: linear-gradient(to bottom, rgb(255 255 255 / 0%), var(--ant-color-bg-container));
 }
 
 @media (max-width: 767px) {

@@ -19,3 +19,36 @@ body {
   background: var(--ant-color-bg-container);
   -webkit-font-smoothing: antialiased;
 }
+
+/* 细而浅的滚动条：轨道透明，悬停时略加深 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #d5dde8 transparent;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #d5dde8;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #b8c4d4;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

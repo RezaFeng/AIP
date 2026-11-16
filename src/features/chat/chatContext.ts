@@ -8,7 +8,8 @@ export interface ChatActions {
   running: boolean;
   decide: (decision: 'approve' | 'reject') => Promise<void>;
   regenerate: (turn: Turn) => void;
-  openFile: (file: FileRef) => void;
+  previewFile: (file: FileRef) => void;
+  downloadFile: (file: FileRef) => void;
 }
 
 export const ChatActionsContext = createContext<ChatActions | null>(null);

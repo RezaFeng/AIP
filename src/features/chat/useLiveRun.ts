@@ -41,7 +41,9 @@ export function useLiveRun(session?: SessionRef) {
             cursor = event.sequence;
             const previous = reply.state;
             reply = applyEvent(reply, event);
+            setLive(reply);
             if (reply.state !== previous) reply = await withApproval(reply);
+            if (event.event_type.startsWith('tool_')) reply = await withCalls(reply);
             setLive(reply);
           }
         } catch {
@@ -84,6 +86,12 @@ export function useLiveRun(session?: SessionRef) {
   const cancel = () => live && runApi.cancel(live.runId);
 
   return { live, start, decide, cancel };
+}
+
+/** 用服务端调用记录替换事件推断的调用列表（失败时保留推断结果）。 */
+async function withCalls(reply: Reply): Promise<Reply> {
+  const calls = await runApi.calls(reply.runId).catch(() => undefined);
+  return calls ? { ...reply, calls } : reply;
 }
 
 async function withApproval(reply: Reply): Promise<Reply> {

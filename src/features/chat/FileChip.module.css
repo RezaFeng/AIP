@@ -1,0 +1,84 @@
+.list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.chip {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  width: 280px;
+  max-width: 100%;
+  padding: 8px 8px 8px 10px;
+  cursor: pointer;
+  background: var(--ant-color-bg-container);
+  border: 1px solid var(--ant-color-border);
+  border-radius: 10px;
+  transition:
+    border-color 0.2s,
+    box-shadow 0.2s,
+    transform 0.2s;
+}
+
+.chip:hover,
+.chip:focus-visible {
+  border-color: #b9cdf7;
+  outline: none;
+  box-shadow: 0 4px 14px rgb(34 100 229 / 8%);
+  transform: translateY(-1px);
+}
+
+.chip[data-disabled='true'] {
+  cursor: not-allowed;
+  opacity: 0.55;
+  transform: none;
+  box-shadow: none;
+}
+
+.icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+}
+
+.meta {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.name {
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sub {
+  font-size: 12px;
+  color: var(--ant-color-text-tertiary);
+}
+
+.actions {
+  display: flex;
+  flex: none;
+  opacity: 0;
+  transition: opacity 0.2s;
+}
+
+.chip:hover .actions,
+.chip:focus-within .actions {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .actions {
+    opacity: 1;
+  }
+}

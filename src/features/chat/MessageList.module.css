@@ -1,26 +1,45 @@
+.wrapper {
+  position: relative;
+  height: 100%;
+}
+
 .list {
   height: 100%;
 }
 
 .list :global(.ant-bubble-list-scroll-box) {
   box-sizing: border-box;
-  padding: 24px max(16px, calc((100% - 760px) / 2));
+  padding: 28px max(16px, calc((100% - 760px) / 2)) 40px;
+  scrollbar-color: #d5dde8 transparent;
 }
 
-/* AI 回复不按内容收缩 */
+.list :global(.ant-bubble) {
+  animation: rise 0.36s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+/* 用户提问靠右贴齐，宽度最多 80%；AI 回复不按内容收缩 */
+.list :global(.ant-bubble-end > .ant-bubble-body) {
+  align-items: flex-end;
+  max-width: 80%;
+}
+
 .list :global(.ant-bubble-start > .ant-bubble-body) {
   flex: 1;
   min-width: 0;
 }
 
+/* 选择器加 .list 以覆盖组件自带的填充背景 */
 .list .question {
-  /* 选择器加 .list 以覆盖组件自带的填充背景 */
-  max-width: min(600px, 85%);
-  padding: 12px 16px;
+  padding: 10px 16px;
+  line-height: 1.7;
   white-space: pre-wrap;
   word-break: break-word;
   background: #edf3fe;
-  border-radius: 8px;
+  border-radius: 14px 14px 4px 14px;
+}
+
+.list :global(.ant-bubble-end .ant-bubble-header) {
+  margin-bottom: 8px;
 }
 
 .answer {
@@ -28,16 +47,29 @@
   padding: 0;
 }
 
+/* 操作栏悬停显示，最后一轮常驻 */
+.hoverFooter {
+  opacity: 0;
+  transition: opacity 0.2s;
+}
+
+.list :global(.ant-bubble:hover) .hoverFooter,
+.list :global(.ant-bubble:focus-within) .hoverFooter,
+.latest .hoverFooter {
+  opacity: 1;
+}
+
 .answerHeader {
   display: flex;
   gap: 8px;
   align-items: center;
-  margin-bottom: 8px;
+  margin-bottom: 10px;
 }
 
 .avatar {
   color: var(--ant-color-primary);
   background: var(--nw-soft);
+  border-radius: 8px;
 }
 
 .agentName {
@@ -49,47 +81,15 @@
   color: var(--ant-color-text-tertiary);
 }
 
-.reply {
-  min-width: 0;
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
 }
 
-.markdown {
-  --font-size: 14px;
-  --primary-color: var(--ant-color-primary);
-  --heading-color: var(--ant-color-text);
-  --text-color: var(--ant-color-text);
-  --border-color: var(--ant-color-border);
-  --table-head-bg: var(--nw-nav-bg);
-  --light-bg: var(--nw-nav-bg);
-  line-height: 1.75;
-}
-
-.note {
-  margin: 8px 0 0;
-  font-size: 12px;
-  color: var(--ant-color-text-tertiary);
-}
-
-.alert {
-  margin-top: 8px;
-}
-
-.files {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 12px;
-}
-
-.list :global(.ant-bubble-end) .files {
-  justify-content: flex-end;
-  margin: 0 0 8px;
-}
-
-.file {
-  cursor: pointer;
-}
-
-.unavailable {
-  opacity: 0.5;
+@media (hover: none) {
+  .hoverFooter {
+    opacity: 1;
+  }
 }

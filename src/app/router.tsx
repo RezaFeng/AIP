@@ -8,9 +8,10 @@ import { ModelManagementPage } from '@/features/model-admin/ModelManagementPage'
 import { AdminLayout } from '@/layouts/AdminLayout';
 import { AppLayout } from '@/layouts/AppLayout';
 import { PendingPage } from '@/pages/PendingPage';
+import { RouteError } from '@/pages/RouteError';
 
 export const router = createBrowserRouter([
-  { path: '/login', element: <LoginPage /> },
+  { path: '/login', element: <LoginPage />, errorElement: <RouteError /> },
   {
     path: '/',
     element: (
@@ -18,6 +19,7 @@ export const router = createBrowserRouter([
         <AppLayout />
       </RequireAuth>
     ),
+    errorElement: <RouteError />,
     children: [
       { index: true, element: <Navigate to="/workbench" replace /> },
       { path: 'workbench', element: <PendingPage title="工作台" /> },
@@ -41,6 +43,7 @@ export const router = createBrowserRouter([
         <AdminLayout />
       </RequireAuth>
     ),
+    errorElement: <RouteError />,
     children: [
       { index: true, element: <Navigate to="/admin/models" replace /> },
       { path: 'models', element: <ModelManagementPage /> },

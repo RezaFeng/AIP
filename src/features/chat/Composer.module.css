@@ -28,3 +28,17 @@
 .model {
   max-width: 220px;
 }
+
+.sender {
+  box-shadow: 0 4px 18px rgb(25 42 66 / 5%);
+  transition:
+    border-color 0.2s,
+    box-shadow 0.2s;
+}
+
+.sender:focus-within {
+  border-color: #9fbcf3;
+  box-shadow:
+    0 0 0 3px rgb(34 100 229 / 8%),
+    0 6px 22px rgb(25 42 66 / 7%);
+}

@@ -1,14 +1,12 @@
-import { FileCard } from '@ant-design/x';
-import XMarkdown from '@ant-design/x-markdown';
-import '@ant-design/x-markdown/themes/light.css';
 import { Alert } from 'antd';
-import { terminalStates, type FileRef } from '@/api/chat';
+import { terminalStates } from '@/api/chat';
 import { ApprovalCard } from './ApprovalCard';
-import { useChatActions } from './chatContext';
+import { FileChips } from './FileChip';
 import { failureLabel } from './labels';
+import { Markdown } from './Markdown';
 import type { Reply } from './reply';
 import { RunProcess } from './RunProcess';
-import styles from './MessageList.module.css';
+import styles from './ReplyContent.module.css';
 
 export function ReplyContent({ reply }: { reply: Reply }) {
   const streaming = !terminalStates.has(reply.state);
@@ -17,14 +15,7 @@ export function ReplyContent({ reply }: { reply: Reply }) {
     <div className={styles.reply}>
       <RunProcess key={reply.runId} reply={reply} />
       {reply.approval && <ApprovalCard approval={reply.approval} />}
-      {reply.content && (
-        <XMarkdown
-          className={`x-markdown-light ${styles.markdown}`}
-          content={reply.content}
-          streaming={{ hasNextChunk: streaming, tail: streaming }}
-          openLinksInNewTab
-        />
-      )}
+      {reply.content && <Markdown content={reply.content} streaming={streaming} />}
       {reply.state === 'cancelled' && <p className={styles.note}>已停止生成</p>}
       {(reply.state === 'failed' || reply.state === 'timed_out') && (
         <Alert
@@ -34,26 +25,11 @@ export function ReplyContent({ reply }: { reply: Reply }) {
           className={styles.alert}
         />
       )}
-      <FileCards files={reply.artifacts} />
-    </div>
-  );
-}
-
-export function FileCards({ files }: { files: FileRef[] }) {
-  const { openFile } = useChatActions();
-  if (!files.length) return null;
-  return (
-    <div className={styles.files}>
-      {files.map((file) => (
-        <FileCard
-          key={file.artifact_id}
-          name={file.filename}
-          byte={file.byte_size}
-          size="small"
-          onClick={() => file.available && openFile(file)}
-          className={file.available ? styles.file : styles.unavailable}
-        />
-      ))}
+      {reply.artifacts.length > 0 && (
+        <div className={styles.files}>
+          <FileChips files={reply.artifacts} />
+        </div>
+      )}
     </div>
   );
 }
