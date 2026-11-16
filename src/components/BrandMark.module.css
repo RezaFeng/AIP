@@ -1,0 +1,8 @@
+.mark {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  background: var(--ant-color-primary);
+}

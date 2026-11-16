@@ -1,0 +1,57 @@
+.nav {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 12px;
+  height: 100%;
+  padding: 24px 8px 16px;
+  box-sizing: border-box;
+  overflow: hidden;
+  background: var(--nw-nav-bg);
+  border-right: 1px solid var(--ant-color-border);
+  transition: width 0.2s ease;
+}
+
+.brand {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-height: 32px;
+  padding-inline: 4px;
+}
+
+.brand[data-collapsed='true'] {
+  justify-content: center;
+}
+
+.product {
+  font-size: 16px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.badge {
+  padding-inline: 4px;
+}
+
+.nav :global(.ant-menu) {
+  background: transparent;
+  border-inline-end: 0 !important;
+}
+
+.nav :global(.ant-menu-item-selected) {
+  font-weight: 600;
+}
+
+/* 收起/展开按钮固定在菜单右下角（账号上方），两种状态位置一致便于连续操作 */
+.toggle {
+  align-self: flex-end;
+}
+
+.toggle[data-collapsed='true'] {
+  align-self: center;
+}
+
+.spacer {
+  flex: 1;
+}

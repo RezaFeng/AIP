@@ -1,0 +1,83 @@
+import { useAuthStore } from '@/features/auth/authStore';
+
+const BASE = '/api/v1';
+
+interface Envelope<T> {
+  code: number;
+  message: string;
+  data?: T;
+}
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code: number,
+  ) {
+    super(message);
+  }
+}
+
+interface RequestOptions extends Omit<RequestInit, 'body'> {
+  json?: unknown;
+  body?: BodyInit;
+}
+
+export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  let response = await send(path, options);
+  if (response.status === 401 && (await refreshTokens())) {
+    response = await send(path, options);
+  }
+  const envelope = (await response.json().catch(() => null)) as Envelope<T> | null;
+  if (!response.ok || !envelope || envelope.code >= 400) {
+    if (response.status === 401) useAuthStore.getState().signOut();
+    throw new ApiError(
+      envelope?.message ?? '网络异常，请稍后重试',
+      response.status,
+      envelope?.code ?? 0,
+    );
+  }
+  return envelope.data as T;
+}
+
+function send(path: string, { json, headers, ...init }: RequestOptions) {
+  const token = useAuthStore.getState().tokens?.access_token;
+  return fetch(BASE + path, {
+    ...init,
+    body: json === undefined ? init.body : JSON.stringify(json),
+    headers: {
+      ...(json === undefined ? {} : { 'Content-Type': 'application/json' }),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...headers,
+    },
+  });
+}
+
+let refreshing: Promise<boolean> | null = null;
+
+/** 刷新令牌只能使用一次，并发的 401 共享同一次刷新。 */
+function refreshTokens(): Promise<boolean> {
+  const refreshToken = useAuthStore.getState().tokens?.refresh_token;
+  if (!refreshToken) return Promise.resolve(false);
+  refreshing ??= fetch(`${BASE}/auth/refresh`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ refresh_token: refreshToken }),
+  })
+    .then(async (res) => {
+      const envelope = (await res.json()) as Envelope<Tokens>;
+      if (!res.ok || !envelope.data) return false;
+      useAuthStore.getState().setTokens(envelope.data);
+      return true;
+    })
+    .catch(() => false)
+    .finally(() => {
+      refreshing = null;
+    });
+  return refreshing;
+}
+
+export interface Tokens {
+  access_token: string;
+  refresh_token: string;
+}

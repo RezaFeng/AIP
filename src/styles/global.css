@@ -1,0 +1,21 @@
+/* 原型中 antd token 之外的品牌色，命名沿用原型变量 nw-* */
+:root {
+  --nw-nav-bg: #f5f7fb;
+  --nw-nav-active-bg: #e6eefe;
+  --nw-soft: #eaf1ff;
+  --nw-avatar-bg: #e1e9f9;
+  --nw-type-accent: #1b56cc;
+  --nw-surface-muted: #f7f9fd;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--ant-color-bg-container);
+  -webkit-font-smoothing: antialiased;
+}

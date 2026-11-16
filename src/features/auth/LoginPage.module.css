@@ -1,0 +1,86 @@
+.page {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100dvh;
+  padding: 16px 16px 64px;
+  box-sizing: border-box;
+  background: var(--nw-surface-muted);
+}
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+  width: 100%;
+  max-width: 420px;
+  padding: 36px;
+  box-sizing: border-box;
+  background: var(--nw-surface-muted);
+  border: 1px solid var(--ant-color-border);
+}
+
+.brand {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  align-items: center;
+}
+
+.title {
+  margin: 0;
+  font-size: 25px;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.slogan {
+  margin: 0;
+  font-size: 12px;
+  color: var(--ant-color-text-secondary);
+}
+
+.panel :global(.ant-form-item) {
+  margin-bottom: 18px;
+}
+
+.panel :global(.ant-form-item-label) {
+  padding-bottom: 8px;
+}
+
+.panel :global(.ant-input-prefix) {
+  margin-inline-end: 9px;
+  color: var(--ant-color-text-tertiary);
+}
+
+.options {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 18px;
+}
+
+.options :global(.ant-checkbox-wrapper) {
+  color: var(--ant-color-text-secondary);
+}
+
+.forgot {
+  padding: 0;
+  height: auto;
+}
+
+.submit {
+  font-size: 15px;
+}
+
+.help {
+  margin: 0;
+  text-align: center;
+  color: var(--ant-color-text-secondary);
+}
+
+@media (max-width: 480px) {
+  .panel {
+    padding: 28px 20px;
+  }
+}

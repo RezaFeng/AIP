@@ -1,0 +1,40 @@
+import { createBrowserRouter, Navigate } from 'react-router';
+import { LoginPage } from '@/features/auth/LoginPage';
+import { RequireAuth } from '@/features/auth/RequireAuth';
+import { AdminLayout } from '@/layouts/AdminLayout';
+import { AppLayout } from '@/layouts/AppLayout';
+import { PendingPage } from '@/pages/PendingPage';
+
+export const router = createBrowserRouter([
+  { path: '/login', element: <LoginPage /> },
+  {
+    path: '/',
+    element: (
+      <RequireAuth>
+        <AppLayout />
+      </RequireAuth>
+    ),
+    children: [
+      { index: true, element: <Navigate to="/workbench" replace /> },
+      { path: 'workbench', element: <PendingPage title="工作台" /> },
+      { path: 'chat/:sessionId?', element: <PendingPage title="对话" /> },
+      { path: 'automation', element: <PendingPage title="自动任务" /> },
+      { path: 'extensions/:tab?', element: <PendingPage title="拓展·技能" /> },
+      { path: 'knowledge', element: <PendingPage title="知识空间" /> },
+    ],
+  },
+  {
+    path: '/admin',
+    element: (
+      <RequireAuth adminOnly>
+        <AdminLayout />
+      </RequireAuth>
+    ),
+    children: [
+      { index: true, element: <Navigate to="/admin/models" replace /> },
+      { path: 'models', element: <PendingPage title="模型管理" /> },
+      { path: 'users', element: <PendingPage title="用户管理" /> },
+    ],
+  },
+  { path: '*', element: <Navigate to="/" replace /> },
+]);
