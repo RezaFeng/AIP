@@ -1,0 +1,74 @@
+import { Button, Checkbox, Spin, Tag } from 'antd';
+import { Pencil } from 'lucide-react';
+import type { ModelParams } from '@/api/models';
+import { capabilityLabels, formatTokens } from './labels';
+import type { TestOutcome } from './testing';
+import styles from './ModelCard.module.css';
+
+interface Props {
+  name: string;
+  externalId: string;
+  params: Pick<ModelParams, 'capabilities' | 'context_window'>;
+  /** 以下为选择阶段使用。 */
+  added?: boolean;
+  active?: boolean;
+  checked?: boolean;
+  onCheck?: (checked: boolean) => void;
+  onEdit?: () => void;
+  /** 测试阶段使用。 */
+  outcome?: TestOutcome;
+}
+
+export function ModelCard({
+  name,
+  externalId,
+  params,
+  added,
+  active,
+  checked,
+  onCheck,
+  onEdit,
+  outcome,
+}: Props) {
+  const summary = [
+    ...params.capabilities.map((c) => capabilityLabels[c]),
+    ...(params.context_window ? [`上下文 ${formatTokens(params.context_window)}`] : []),
+  ].join(' · ');
+
+  return (
+    <div className={styles.card} data-active={active} data-checked={checked}>
+      {onCheck && (
+        <Checkbox disabled={added} checked={checked} onChange={(e) => onCheck(e.target.checked)} />
+      )}
+      <div className={styles.info}>
+        <div className={styles.name}>{name}</div>
+        <div className={styles.id}>{externalId}</div>
+        <div className={styles.summary}>{summary}</div>
+      </div>
+      {added ? (
+        <Tag variant="filled">已接入</Tag>
+      ) : (
+        <OutcomeText outcome={outcome} pending={Boolean(onCheck)} />
+      )}
+      {onEdit && !added && (
+        <Button size="small" icon={<Pencil size={14} />} onClick={onEdit} aria-label="编辑参数" />
+      )}
+    </div>
+  );
+}
+
+function OutcomeText({ outcome, pending }: { outcome?: TestOutcome; pending: boolean }) {
+  if (!outcome) return pending ? <span className={styles.muted}>保存后测试</span> : null;
+  switch (outcome.status) {
+    case 'testing':
+      return (
+        <span className={styles.testing}>
+          <Spin size="small" /> 测试中…
+        </span>
+      );
+    case 'passed':
+      return <span className={styles.passed}>测试通过 · {outcome.latency} ms</span>;
+    case 'failed':
+      return <span className={styles.failed}>{outcome.reason}</span>;
+  }
+}

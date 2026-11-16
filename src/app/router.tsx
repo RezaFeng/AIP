@@ -1,6 +1,7 @@
 import { createBrowserRouter, Navigate } from 'react-router';
 import { LoginPage } from '@/features/auth/LoginPage';
 import { RequireAuth } from '@/features/auth/RequireAuth';
+import { ModelManagementPage } from '@/features/model-admin/ModelManagementPage';
 import { AdminLayout } from '@/layouts/AdminLayout';
 import { AppLayout } from '@/layouts/AppLayout';
 import { PendingPage } from '@/pages/PendingPage';
@@ -32,7 +33,7 @@ export const router = createBrowserRouter([
     ),
     children: [
       { index: true, element: <Navigate to="/admin/models" replace /> },
-      { path: 'models', element: <PendingPage title="模型管理" /> },
+      { path: 'models', element: <ModelManagementPage /> },
       { path: 'users', element: <PendingPage title="用户管理" /> },
     ],
   },

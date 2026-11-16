@@ -1,0 +1,28 @@
+.footer {
+  display: flex;
+  gap: 12px;
+  justify-content: flex-end;
+}
+
+.number {
+  width: 100%;
+}
+
+.test {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+}
+
+.verified {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  font-size: 12px;
+  color: var(--ant-color-text-secondary);
+}
+
+.muted {
+  color: var(--ant-color-text-tertiary);
+}

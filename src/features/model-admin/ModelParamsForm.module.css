@@ -1,0 +1,36 @@
+.form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 16px;
+}
+
+.wide {
+  grid-column: 1 / -1;
+}
+
+.number {
+  width: 100%;
+}
+
+.capabilities {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.capability {
+  margin: 0;
+  border: 1px solid var(--ant-color-border);
+}
+
+.capability:global(.ant-tag-checkable-checked) {
+  color: var(--ant-color-primary);
+  background: var(--nw-soft);
+  border-color: var(--ant-color-primary);
+}
+
+@media (max-width: 767px) {
+  .form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
