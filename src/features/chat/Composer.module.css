@@ -1,0 +1,30 @@
+.sender {
+  background: var(--ant-color-bg-container);
+  border-radius: 12px;
+}
+
+.footer {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.plus {
+  background: var(--nw-nav-bg);
+}
+
+.workspace {
+  display: inline-flex;
+  align-items: center;
+  color: var(--ant-color-text-secondary);
+  background: var(--nw-nav-bg);
+  border: 0;
+}
+
+.spacer {
+  flex: 1;
+}
+
+.model {
+  max-width: 220px;
+}

@@ -1,0 +1,65 @@
+.panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  background: var(--ant-color-bg-container);
+  border-left: 1px solid var(--ant-color-border);
+}
+
+.toolbar,
+.path,
+.footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 14px;
+}
+
+.toolbar {
+  height: 48px;
+}
+
+.heading {
+  font-weight: 600;
+}
+
+.path {
+  height: 40px;
+  font-size: 12px;
+  color: var(--ant-color-text-secondary);
+  border-block: 1px solid var(--ant-color-border);
+}
+
+.pathText {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tree {
+  flex: 1;
+  min-height: 0;
+  padding: 12px 8px;
+  overflow-y: auto;
+}
+
+.tree :global(.ant-tree) {
+  background: transparent;
+}
+
+.tree :global(.ant-tree-node-content-wrapper) {
+  display: inline-flex;
+  align-items: center;
+}
+
+.tree :global(.ant-tree-iconEle) {
+  display: inline-flex;
+  align-items: center;
+}
+
+.footer {
+  height: 34px;
+  font-size: 12px;
+  color: var(--ant-color-text-secondary);
+  border-top: 1px solid var(--ant-color-border);
+}

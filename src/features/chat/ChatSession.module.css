@@ -1,0 +1,30 @@
+.main {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-width: 0;
+}
+
+.messages {
+  flex: 1;
+  min-height: 0;
+}
+
+.loading {
+  display: block;
+  margin: 20vh auto;
+}
+
+.composer {
+  width: 100%;
+  max-width: 808px;
+  padding: 0 24px 20px;
+  margin: 0 auto;
+  box-sizing: border-box;
+}
+
+@media (max-width: 767px) {
+  .composer {
+    padding: 0 12px 12px;
+  }
+}

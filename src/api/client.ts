@@ -23,11 +23,15 @@ interface RequestOptions extends Omit<RequestInit, 'body'> {
   body?: BodyInit;
 }
 
+/** 带鉴权的原始请求：401 时刷新令牌并重试一次。用于流式与文件下载。 */
+export async function authorizedFetch(path: string, options: RequestOptions = {}) {
+  const response = await send(path, options);
+  if (response.status === 401 && (await refreshTokens())) return send(path, options);
+  return response;
+}
+
 export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  let response = await send(path, options);
-  if (response.status === 401 && (await refreshTokens())) {
-    response = await send(path, options);
-  }
+  const response = await authorizedFetch(path, options);
   const envelope = (await response.json().catch(() => null)) as Envelope<T> | null;
   if (!response.ok || !envelope || envelope.code >= 400) {
     if (response.status === 401) useAuthStore.getState().signOut();

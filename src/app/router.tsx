@@ -1,5 +1,8 @@
 import { createBrowserRouter, Navigate } from 'react-router';
 import { LoginPage } from '@/features/auth/LoginPage';
+import { ChatPage } from '@/features/chat/ChatPage';
+import { ChatSession } from '@/features/chat/ChatSession';
+import { NewChat } from '@/features/chat/NewChat';
 import { RequireAuth } from '@/features/auth/RequireAuth';
 import { ModelManagementPage } from '@/features/model-admin/ModelManagementPage';
 import { AdminLayout } from '@/layouts/AdminLayout';
@@ -18,7 +21,14 @@ export const router = createBrowserRouter([
     children: [
       { index: true, element: <Navigate to="/workbench" replace /> },
       { path: 'workbench', element: <PendingPage title="工作台" /> },
-      { path: 'chat/:sessionId?', element: <PendingPage title="对话" /> },
+      {
+        path: 'chat',
+        element: <ChatPage />,
+        children: [
+          { index: true, element: <NewChat /> },
+          { path: ':agentId/:sessionId', element: <ChatSession /> },
+        ],
+      },
       { path: 'automation', element: <PendingPage title="自动任务" /> },
       { path: 'extensions/:tab?', element: <PendingPage title="拓展·技能" /> },
       { path: 'knowledge', element: <PendingPage title="知识空间" /> },

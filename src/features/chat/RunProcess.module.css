@@ -1,0 +1,68 @@
+.process {
+  margin-bottom: 12px;
+  background: var(--nw-surface-muted);
+  border: 1px solid var(--ant-color-border);
+  border-radius: 6px;
+}
+
+.summary {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  width: 100%;
+  padding: 8px 14px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--ant-color-text-secondary);
+  text-align: start;
+  cursor: pointer;
+  background: none;
+  border: 0;
+}
+
+.summary svg:first-child {
+  flex: none;
+  color: var(--ant-color-primary);
+}
+
+.summary[data-failed='true'] svg:first-child {
+  color: var(--ant-color-error);
+}
+
+.text {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chevron {
+  flex: none;
+  transition: transform 0.2s;
+}
+
+.chevron[data-open='true'] {
+  transform: rotate(180deg);
+}
+
+.chain {
+  padding: 4px 14px 12px;
+}
+
+.reasoning {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--ant-color-text-secondary);
+  white-space: pre-wrap;
+}
+
+.spin {
+  animation: spin 1s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}

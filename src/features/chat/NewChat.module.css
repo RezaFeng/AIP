@@ -1,0 +1,58 @@
+.page {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.page > header {
+  border-bottom: 0;
+}
+
+.loading {
+  display: block;
+  margin: 30vh auto;
+}
+
+.center {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 16px;
+  align-items: center;
+  justify-content: center;
+  padding: 0 16px 15vh;
+}
+
+.greeting {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  margin: 0;
+  font-size: 30px;
+  font-weight: 600;
+  text-align: center;
+}
+
+.greeting svg {
+  flex: none;
+  color: var(--ant-color-primary);
+}
+
+.intro {
+  max-width: 640px;
+  margin: 0;
+  color: var(--ant-color-text-secondary);
+  text-align: center;
+}
+
+.composer {
+  width: 100%;
+  max-width: 740px;
+  margin-top: 16px;
+}
+
+@media (max-width: 767px) {
+  .greeting {
+    font-size: 22px;
+  }
+}

@@ -1,0 +1,53 @@
+import type { CallKind, RunState } from '@/api/chat';
+
+export const runStateLabels: Record<RunState, string> = {
+  queued: '等待回复',
+  running: '思考中',
+  waiting_for_approval: '等待你的确认',
+  cancel_requested: '正在停止',
+  completed: '已完成',
+  failed: '运行失败',
+  cancelled: '已停止',
+  timed_out: '已超时',
+};
+
+/** 文案与 y-point 自带前端保持一致。 */
+const failureLabels: Record<string, string> = {
+  approval_rejected: '你已拒绝本次工具调用，本轮运行已取消',
+  approval_expired: '工具审批已过期，请重新发起请求',
+  provider_timeout: '模型供应商响应超时，可稍后重新发送或切换模型',
+  model_execution_timeout: '本次模型调用超时，可稍后重试或切换模型',
+  execution_timeout: '运行被时限保护中断，可稍后重试',
+  tool_execution_timeout: '工具调用超时，请稍后重试',
+  graph_step_limit_exceeded: '执行步数已达上限，模型可能在重复调用工具',
+  model_output_limit_exceeded: '模型已达到本次输出额度，回答可能未完成',
+  empty_response: '模型未返回可展示的正文，请重新发送或切换模型',
+  model_error: '模型请求失败，可重新发送或切换模型',
+  tool_error: '工具执行失败，请展开查看失败的调用',
+  summary_error: '上下文摘要失败',
+  checkpoint_mismatch: '会话状态不一致，请刷新后重试',
+  attachment_unavailable: '附件不可用',
+  artifact_required: '需要文件',
+  context_window_exceeded: '超出模型上下文窗口，请精简内容或新建对话',
+};
+
+export const failureLabel = (code: string | null) => (code && failureLabels[code]) || '运行失败';
+
+export const callKindLabels: Record<CallKind, string> = {
+  skill: '技能',
+  tool: '工具',
+  knowledge: '知识库',
+  mcp: '连接器',
+};
+
+const builtinToolLabels: Record<string, string> = {
+  list_text_artifacts: '查看可读文件',
+  read_text_artifact: '读取文件内容',
+  list_session_artifacts: '查看会话文件',
+  read_generated_artifact: '读取生成的文件',
+  create_text_artifact: '生成文本文件',
+  create_document_artifact: '生成 Word 文档',
+  create_spreadsheet_artifact: '生成 Excel 表格',
+};
+
+export const callLabel = (name: string) => builtinToolLabels[name] ?? name;
