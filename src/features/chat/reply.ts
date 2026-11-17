@@ -1,12 +1,13 @@
 import { EventType, type ActivityMessage, type Message as AguiMessage } from '@ag-ui/core';
-import type {
-  CallKind,
-  CallStatus,
-  FileRef,
-  MessageDetail,
-  RunFrame,
-  RunState,
-  Thread,
+import {
+  terminalStates,
+  type CallKind,
+  type CallStatus,
+  type FileRef,
+  type MessageDetail,
+  type RunFrame,
+  type RunState,
+  type Thread,
 } from '@/api/chat';
 
 /** y-point 以 ACTIVITY_SNAPSHOT(y-point.call) 下发的能力调用状态。 */
@@ -43,6 +44,14 @@ export interface Reply {
   answerId: string | null;
   artifacts: FileRef[];
   approval?: Approval;
+  /** 整轮耗时（毫秒），来自历史；运行中由界面从 startedAt 起计时。 */
+  elapsedMs?: number;
+  /** 运行开始时间（RUN_STARTED 的时间戳），审批恢复后保持不变。 */
+  startedAt?: number;
+  /** 累计消耗 token，运行中随 y-point.run.metrics 更新。 */
+  totalTokens?: number;
+  /** 回答完成时间（助手消息的创建时间）。 */
+  finishedAt?: string;
   /** 已处理的协议线游标，用于去重与续传。 */
   cursor: number;
 }
@@ -75,6 +84,10 @@ export const answerOf = (reply: Reply) => {
   return step?.kind === 'text' ? step.text : '';
 };
 
+/** 尚无任何可展示内容时显示等待动画。 */
+export const isWaiting = (reply: Reply) =>
+  !terminalStates.has(reply.state) && reply.steps.length === 0 && !reply.approval;
+
 /** 过程中展示的步骤：不含作为回答的文本，也不含空文本（仅承载工具调用的助手消息）。 */
 export const processSteps = (reply: Reply) =>
   reply.steps.filter((s) => s.id !== reply.answerId && !(s.kind === 'text' && !s.text));
@@ -90,6 +103,7 @@ export function buildTurns({ messages, messageDetails }: Thread): Turn[] {
     if (message.role === 'user') {
       const detail = messageDetails[message.id] as MessageDetail | undefined;
       const runId = detail?.run_id ?? message.id;
+      const answer = details.find((d) => d.run_id === runId && d !== detail);
       turns.push({
         runId,
         question: {
@@ -103,6 +117,9 @@ export function buildTurns({ messages, messageDetails }: Thread): Turn[] {
           state: detail?.run_state ?? 'completed',
           failureCode: detail?.failure_code ?? null,
           artifacts: details.filter((d) => d.run_id === runId).flatMap((d) => d.artifacts),
+          elapsedMs: detail?.metrics?.elapsed_ms ?? undefined,
+          totalTokens: detail?.metrics?.total_tokens ?? undefined,
+          finishedAt: answer?.create_time,
         },
       });
     } else {
@@ -159,7 +176,12 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
   switch (event.type) {
     case EventType.RUN_STARTED:
       // 审批恢复会开启新的协议运行，之前的中断随之失效
-      return { ...next, state: 'running', approval: undefined };
+      return {
+        ...next,
+        state: 'running',
+        approval: undefined,
+        startedAt: next.startedAt ?? event.timestamp,
+      };
     case EventType.ACTIVITY_SNAPSHOT:
       if (event.activityType === 'y-point.run') {
         const { state } = event.content as { state: RunState };
@@ -196,6 +218,12 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
     case EventType.CUSTOM:
       if (event.name === 'y-point.answer') {
         return { ...next, answerId: (event.value as { messageId: string }).messageId };
+      }
+      if (event.name === 'y-point.run.metrics') {
+        return {
+          ...next,
+          totalTokens: (event.value as { reportedTotalTokens: number }).reportedTotalTokens,
+        };
       }
       return next;
     case EventType.RUN_FINISHED: {

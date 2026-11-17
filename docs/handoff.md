@@ -1,6 +1,41 @@
-# 交接记录（2026-11-17，下午更新）
+# 交接记录（2026-11-17 晚更新）
 
 南枢前端（`nashu-aip`）对接 y-point 后端。决策与术语见 `GLOSSARY.md`、`docs/adr/`、`docs/backlog.md`。
+
+## 〇、上一轮改动已验证并提交（2026-11-17 晚）
+
+下列改动已经过 prettier / typecheck / lint / build 与 Playwright 实测，已提交。实测脚本：`/tmp/pw/verify.js`（综合）、`switch.js`（切换再切回）、`finish.js`（React DevTools 钩子按秒统计组件渲染与长任务）、`edit.js`（编辑重发）。
+
+验证中发现并修复：
+- **运行计时归零**：切回对话时“正在回答 · N 秒”从 0 重新计时 → `Reply.startedAt` 取 `RUN_STARTED` 时间戳，计时从运行开始算起（刷新回放也正确）。
+- **历史刷新导致全部回答重新解析 Markdown**（发送/结束时 130～330ms 长任务）→ `useTurns` 用 React Query `select: buildTurns`，结构共享保持未变化轮次的引用。
+- **列表每次重渲染连带所有气泡的操作栏/头部/锚点**（每个气泡多个 Tooltip + Typography 省略测量）→ `TurnReply`、`AnswerHeader`、`QuestionActions`、`AnswerActions`、`TurnNav` 用 `memo`；`running` 移出 context（`resend`/`editQuestion` 点击时用 `liveRunOf` 判断并提示等待）。开发构建下长任务降到约 50～130ms。
+- **锚点高亮**：改为视口顶部下方 96px 处判定，点击跳转后高亮的就是该轮。
+- 实测确认：切换对话再切回立即显示已输出内容并继续；会话列表加载圈；编辑重发与运行中提示；收起会话列表；时间与用量。
+
+仍待办：用户要求参考 **dsh-desktop 与 Octop** 核对流式性能方案，本地未找到源码，需向用户要路径或仓库地址。打开长会话时首次挂载所有轮次 Markdown 仍有一次较长任务（约 0.7s，开发构建），如需优化可考虑按可见区域延迟渲染。
+
+**本批改动内容（已提交）**：
+
+
+1. **消息时间、用量与操作**（用户已在浏览器看过早期版本）
+   - 提问气泡下方：发送时间 + 复制 + “编辑后重新发送”（Bubble `editable`，确认文字为“发送 / 取消”，确认后以编辑文字 + 原附件发起新一轮；运行中提示等待）。
+   - AI 回复：过程摘要行“已完成 · 用时 N 秒”（无过程步骤时也显示一行，旧数据无耗时则不显示）；操作栏加“用量 27K tok”和结束时间。
+   - 时间格式 `format.ts`：当天只显示时分，非当天加月日，非当年加年。AI 名字后的时间已移除。
+   - 数据：`MessageDetail.metrics`（elapsed_ms / total_tokens），结束时间取同一 run_id 下非用户消息补充信息的 `create_time`；实时用量来自 `CUSTOM y-point.run.metrics`。
+2. **会话列表收起**：侧栏“对话”菜单项（当前页时）右侧 ⇄ 按钮收起/展开会话列表（`uiStore.conversationsHidden`，`NavItem.hasConversations`）；收起后对话头部显示展开按钮（复用 `openConversations`）；去掉了 Splitter 的 collapsible 隐藏箭头。
+3. **提问轨迹锚点** `TurnNav.tsx`：文件栏关闭且宽屏时，对话区右侧每轮一条短线；悬停 Popover 显示提问 + 回答摘要（`classNames.container` 加了细边框 + `--ant-box-shadow-tertiary`，用户要求“淡一点”）；点击用 `Bubble.List` 的 `scrollTo({ key })` 跳转；停在底部时高亮最新一轮，否则按视口上 1/3 处计算；对话区宽度 < 880px（容器查询）不显示。
+4. **会话列表进行中图标**：运行中的会话图标换成旋转加载圈，等待审批时为黄色 ShieldAlert（`ConversationList.tsx` 的 `ConversationIcon`）。
+5. **性能根治（用户反馈：写 3000 字时页面卡、切换对话再切回看不到已输出内容）**：
+   - 运行跟随移到全局 store `liveRuns.ts`（zustand，按会话 ID）：切换对话后后台继续读到结束，切回直接显示；会话列表据此显示加载圈。
+   - **按帧合并**：`put` 先写入 `pending`，`requestAnimationFrame` 每帧最多发布一次；`liveRunOf` 会先读 pending。
+   - **细粒度订阅**：`ChatSession` 只订阅 `useRunning`；`MessageList` 只订阅进行中的 runId 与是否在等待首个内容；AI 气泡内容是稳定的历史 `turn`，实时回复由 `TurnReply` 用 `useLiveReply(sessionId, runId)` 自行订阅 → 每个 token 只重渲染正在输出的那条回答。
+   - 历史轮次 `useMemo(buildTurns)`；`ReplyContent` 用 `memo`；`ChatActions` 用 `useMemo`，`useLiveRun` 的 send/decide/cancel 用 `useCallback` 且从 store 读最新状态；`Workspace.openPreview` 用 `useCallback`（并删掉了审查发现的无效判断行）。
+   - 打字机只对“从空白开始观看”的回答启用（`ReplyContent` 挂载时回答为空才开启，`Markdown` 的 `typewriter` 属性），切回/刷新时已有内容直接显示。
+   - 用户要求参考 **dsh-desktop 与 Octop** 开源项目的做法核对此方案；上一会话未找到本地源码且网络工具不可用，需向用户要路径或仓库地址后对照。
+
+
+**之后**：继续原第 4 步剩余的审查项（mutation hooks、统一测试状态组件、Composer 用 `sender.clear()` 替代 key 重挂载、conversationActions 用 mutation、`useAgentCapabilities` 重复请求、下载 Blob 辅助函数重复等，见本会话审查结论），再做第 5 步组件替换（FileCard、ThoughtChain status、Alert/Empty/Descriptions/Layout.Sider）。每步提交后告诉用户改了哪里，由用户自查，不需要截图自查。
 
 ## 一、进度
 
@@ -19,7 +54,9 @@
 
 最新提交：见 `git log`。
 
-**下一步**：等待用户验收第 4 步（文件预览 + 输入框内联附件），通过后开始第 5 步“连接器”（先读 ADR 0002）。
+**插入的代码审查整改**（2026-11-17，用户要求先做）：1 可见问题 ✅、2 token 收敛与去深层覆盖 ✅、3 公共样式与 antd Button ✅、4 改为“对话直接对接 y-point AG-UI” ✅（`28835e1`）+ 用户追加的细节需求（见第〇节，未提交）、4 剩余审查项 ⏳、5 组件替换 ⏳。整改完成后再继续交付顺序的第 5 步“连接器”（先读 ADR 0002）。
+
+**y-point 已升级**：2026-11-17 拉取到 `6a66226`（AG-UI 统一入口），已 `uv sync` 并迁移到 057；迁移前数据库备份在 `/home/reza/devtools/y_point.db.bak-202611171601`。
 
 **未决 / 待观察**：
 - PDF 预览曾出现“PDF 缺少可读取的数据源”：已确认是用户 IDM 下载扩展拦截所致，非本项目问题。
@@ -45,7 +82,7 @@
 **根因**：用户 Chrome 加载的 huashu-chrome 扩展是 **1.3.0**（解压安装自 `D:\Downloads\devtools\huashu-chrome\extension`）。其 `net-hook.js` 在页面 MAIN world 改写 `window.fetch`，并对响应执行 `await res.clone().text()`，导致 SSE 的 `fetch()` 直到流结束才返回，界面一直停在“正在思考”，结束后一次性出现。旧版还以 `<all_urls>` + `persistAcrossSessions:true` 注册，用过一次 network 工具后对所有页面生效。
 - 证据：Playwright 注入 1.3.0 的 `net-hook.js` 后完全复现；注入 1.3.1 版（npx 缓存）或不注入则正常逐字流式。
 - 处理：把扩展更新到 1.3.1（npx 缓存 `~/.npm/_npx/*/node_modules/huashu-chrome/extension`）后在 chrome://extensions 重新加载，并重启 Chrome；或在本站禁用该扩展。
-- 本项目随之改进：`useLiveRun` 不再静默吞异常（`console.error`），新增调试开关 `localStorage['nashu.debugStream'] = '1'` 逐条打印 y-point 事件、AG-UI 事件与回复摘要。
+- 本项目随之改进：事件流异常不再静默吞掉（`console.error`）。（原调试开关已随 AG-UI 迁移删除。）
 
 **同时完成的 UX**：思考阶段自动展开“思考过程”并跟随滚动（用户上滚则暂停），思考结束折叠为“已思考 N 秒”（仅实时观察到的轮次有时长）；摘要文案按阶段：思考中 → 正在回答 / 正在调用 X → 已完成。
 
@@ -64,7 +101,7 @@
 ## 五、对话页已实现要点（便于接手）
 
 - 普通对话挂在每人私有智能体“南枢助手”下（ADR 0001），会话列表汇总所有智能体。
-- 事件链路（2026-11-17 起直接对接 y-point AG-UI）：`submit.ts` 以完整公开历史 + 会话版本提交 → POST 返回的 SSE 帧（id=`业务运行ID:游标`）→ `reply.ts` 的 `applyFrame` 合并 → `useLiveRun`；页面刷新或断线时用 `runApi.observe` 从游标续传；审批为 `RUN_FINISHED(interrupt)` + resume。历史由 `buildTurns` 按用户消息切分轮次、按 run_id 合并补充信息。终态后以历史为准。
+- 事件链路（2026-11-17 起直接对接 y-point AG-UI）：`submit.ts` 以完整公开历史 + 会话版本提交 → POST 返回的 SSE 帧（id=`业务运行ID:游标`）→ `reply.ts` 的 `applyFrame` 合并 → `liveRuns.ts` 全局 store（按帧发布）→ 正在输出的气泡 `TurnReply` 订阅；`useLiveRun` 只提供提交/审批/停止与“打开页面时续跟”；页面刷新或断线时用 `runApi.observe` 从游标续传；审批为 `RUN_FINISHED(interrupt)` + resume。历史由 `buildTurns` 按用户消息切分轮次、按 run_id 合并补充信息。终态后以历史为准。
 - 过程展示 `RunProcess.tsx`（ThoughtChain，4px 栅格、单图标、类型名作 tooltip）；`Markdown.tsx`（XMarkdown 打字机、CodeHighlighter 完整 Prism、`MermaidBlock` 全局串行渲染 + 缓存）。
 - 模型选择器 `ModelPicker.tsx`：模型按供应商分组；推理等级 自动/关闭/低/中/高，强度为本地偏好，选强度即 thinking_mode=enabled（改的是智能体配置）。
 - 文件栏默认收起；文件卡片悬停预览/下载；文件树右键预览/下载；预览器待第 4 步接入（当前仅定位选中）。
@@ -75,5 +112,6 @@
 - 原型有而后端无的元素：默认做静态占位，整块功能缺失时先询问。
 - 接口存在但参数对不上：先与用户确认再改。
 - 每完成一个功能提交 git（中文 conventional commit，带 Co-Authored-By）。
-- UI 必须达到“获奖级”标准，交付前按排版/留白/层级/色彩/动效/微交互/响应式/原创性自查截图；参考 Octop dashboard 与 Ant Design X，优先成熟组件。
+- UI 必须达到“获奖级”标准，交付前按排版/留白/层级/色彩/动效/微交互/响应式/原创性自查截图；参考 Octop dashboard 与 Ant Design X，优先成熟组件。（代码审查整改期间用户说明：每步改完告诉他改了哪里由他自查，不需要截图自查。）
+- 遇到根本性问题要从根上解决，并参考成熟开源项目（用户点名 dsh-desktop、Octop）的做法，不要打补丁。
 - 代码洁癖：无冗余、无 `!important`、无 eslint-disable，可读性优先。

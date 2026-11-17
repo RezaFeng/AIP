@@ -1,6 +1,6 @@
 import { Button, ConfigProvider, Tabs, Tooltip } from 'antd';
 import { FolderOpen, PanelRightClose } from 'lucide-react';
-import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useState, type ReactNode } from 'react';
 import type { FileRef } from '@/api/chat';
 import { FileTypeIcon } from '@/components/fileType';
 import styles from './Workspace.module.css';
@@ -27,15 +27,14 @@ export function useWorkspaceTabs() {
     setOpen(true);
   };
 
-  const openPreview = (file: FileRef) => {
-    // 从收起状态打开时带上文件树，便于继续浏览其他文件
-    if (!open && previews.length === 0) setShowFiles(true);
+  // 引用稳定：经对话操作 context 传给每个文件卡片
+  const openPreview = useCallback((file: FileRef) => {
     setPreviews((tabs) =>
       tabs.some((t) => t.artifact_id === file.artifact_id) ? tabs : [...tabs, file],
     );
     setActive(file.artifact_id);
     setOpen(true);
-  };
+  }, []);
 
   const close = (key: string) => {
     const keys = [...(showFiles ? [FILES_TAB] : []), ...previews.map((f) => f.artifact_id)];

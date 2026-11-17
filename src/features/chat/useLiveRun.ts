@@ -1,96 +1,67 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { runApi, type RunFrame, type SessionRef } from '@/api/chat';
-import { applyFrame, emptyReply, endsStream, type Reply } from './reply';
+import { useCallback, useEffect } from 'react';
+import { runApi, type SessionRef } from '@/api/chat';
+import { dropRun, liveRunOf, trackRun } from './liveRuns';
+import { emptyReply } from './reply';
 import { useChatCache } from './queries';
 import { resumeRun, submitMessage, type ChatInput } from './submit';
 
-const RECONNECT_DELAY = 1500;
-
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-/** 从游标之后读取事件；首次提交直接读 POST 返回的流，断线后改为观察流续传。 */
-type FrameSource = (cursor: number, signal: AbortSignal) => AsyncIterable<RunFrame>;
-
 /**
- * 正在进行的运行：实时回复，以及提交、审批与停止。
- * 页面打开时若最后一轮尚未结束（含等待审批），从头回放并跟随；
- * 本次协议流结束后刷新公开历史并清空实时状态，等待审批时保留以展示审批卡片。
+ * 当前会话的运行操作：提交、审批与停止。实时回复不经过这里，由正在输出的气泡自行订阅（useLiveReply）。
+ * 页面打开时若最后一轮尚未结束（含等待审批）且未在跟随，从头回放并跟随；
+ * 运行结束后刷新公开历史并清空实时状态（跟随在后台进行，见 liveRuns）。
+ * 返回的操作引用稳定（读取最新状态而不是闭包），便于下发给消息气泡。
  */
 export function useLiveRun(session: SessionRef, activeRunId?: string) {
   const cache = useChatCache();
-  const [live, setLive] = useState<Reply>();
-  const tracking = useRef<{ runId: string; abort: AbortController }>(null);
+  const agentId = session.agent_id;
+  const sessionId = session.id;
 
-  const finish = useCallback(async () => {
-    tracking.current = null;
-    await Promise.all([cache.refreshSession(session.id), cache.refreshConversations()]);
-    setLive(undefined);
-  }, [cache, session.id]);
-
-  const track = useCallback(
-    async (initial: Reply, source: FrameSource) => {
-      tracking.current?.abort.abort();
-      const abort = new AbortController();
-      tracking.current = { runId: initial.runId, abort };
-      let reply = initial;
-      let read = source;
-      setLive(reply);
-
-      for (;;) {
-        try {
-          for await (const frame of read(reply.cursor, abort.signal)) {
-            reply = applyFrame(reply, frame);
-            setLive(reply);
-            if (endsStream(frame)) {
-              abort.abort();
-              if (reply.state !== 'waiting_for_approval') await finish();
-              return;
-            }
-          }
-        } catch (error) {
-          if (abort.signal.aborted) return;
-          console.error('运行事件流中断，稍后重连', error);
-        }
-        if (abort.signal.aborted) return;
-        await sleep(RECONNECT_DELAY);
-        read = (cursor, signal) => runApi.observe(initial.runId, cursor, signal);
-      }
-    },
-    [finish],
+  const finish = useCallback(
+    () => Promise.all([cache.refreshSession(sessionId), cache.refreshConversations()]),
+    [cache, sessionId],
   );
 
   useEffect(() => {
-    if (!activeRunId || tracking.current?.runId === activeRunId) return;
-    track(emptyReply(activeRunId), (cursor, signal) => runApi.observe(activeRunId, cursor, signal));
-  }, [activeRunId, track]);
+    if (!activeRunId || liveRunOf(sessionId)?.runId === activeRunId) return;
+    trackRun(
+      sessionId,
+      emptyReply(activeRunId),
+      (cursor, signal) => runApi.observe(activeRunId, cursor, signal),
+      finish,
+    );
+  }, [activeRunId, sessionId, finish]);
 
-  useEffect(
-    () => () => {
-      tracking.current?.abort.abort();
-      tracking.current = null;
+  const send = useCallback(
+    async (input: ChatInput) => {
+      const stream = await submitMessage({ agent_id: agentId, id: sessionId }, input);
+      trackRun(sessionId, emptyReply(stream.runId), () => stream.frames, finish);
+      // 新提问已保存，刷新历史以显示这一轮
+      await cache.refreshSession(sessionId);
     },
-    [],
+    [agentId, sessionId, cache, finish],
   );
 
-  const send = async (input: ChatInput) => {
-    const stream = await submitMessage(session, input);
-    track(emptyReply(stream.runId), () => stream.frames);
-    // 新提问已保存，刷新历史以显示这一轮
-    await cache.refreshSession(session.id);
-  };
+  const decide = useCallback(
+    async (decision: 'approve' | 'reject') => {
+      const current = liveRunOf(sessionId);
+      if (!current?.approval) return;
+      const ref = { agent_id: agentId, id: sessionId };
+      const stream = await resumeRun(ref, current.approval.id, decision);
+      trackRun(sessionId, current, () => stream.frames, finish);
+    },
+    [agentId, sessionId, finish],
+  );
 
-  const decide = async (decision: 'approve' | 'reject') => {
-    if (!live?.approval) return;
-    const stream = await resumeRun(session, live.approval.id, decision);
-    track(live, () => stream.frames);
-  };
-
-  const cancel = async () => {
-    if (!live) return;
-    await runApi.cancel(live.runId);
+  const cancel = useCallback(async () => {
+    const current = liveRunOf(sessionId);
+    if (!current) return;
+    await runApi.cancel(current.runId);
     // 等待审批时没有在读的事件流，取消结果从历史读取
-    if (live.state === 'waiting_for_approval') await finish();
-  };
+    if (current.state === 'waiting_for_approval') {
+      await finish();
+      dropRun(sessionId);
+    }
+  }, [sessionId, finish]);
 
-  return { live, send, decide, cancel };
+  return { send, decide, cancel };
 }

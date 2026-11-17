@@ -76,6 +76,11 @@
   color: var(--ant-color-primary);
 }
 
+/* 等待审批的提醒色优先于选中色 */
+.item svg.waiting {
+  color: var(--ant-color-warning);
+}
+
 .skeleton {
   padding: 8px 4px;
 }

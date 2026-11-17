@@ -3,6 +3,7 @@ import { useMemo } from 'react';
 import { agentApi, agUiApi, sessionApi, type Agent, type Session } from '@/api/chat';
 import { skillApi, toolApi } from '@/api/extensions';
 import { ensureAssistant, isAssistant } from './assistant';
+import { buildTurns } from './reply';
 
 export type AgentSummary = Pick<Agent, 'id' | 'name' | 'description' | 'welcome_message'> &
   Partial<Pick<Agent, 'default_model_id'>> & {
@@ -68,11 +69,16 @@ export const useSession = (agentId: number, sessionId: string) =>
     queryFn: () => sessionApi.get(agentId, sessionId),
   });
 
-/** 会话的 AG-UI 公开历史，用于展示；提交时另行读取最新历史以免版本冲突。 */
-export const useThread = (session: Session) =>
+/**
+ * 会话的历史轮次（来自 AG-UI 公开历史）；提交时另行读取最新历史以免版本冲突。
+ * select 的结果经 React Query 结构共享：刷新历史后内容未变的轮次保持原引用，
+ * 已完成的回答因此不会随每次刷新重新解析 Markdown。
+ */
+export const useTurns = (session: Session) =>
   useQuery({
     queryKey: chatKeys.thread(session.id),
     queryFn: () => agUiApi.thread(session.agent_id, session.id),
+    select: buildTurns,
   });
 
 export const useSessionModels = (session: Session) =>

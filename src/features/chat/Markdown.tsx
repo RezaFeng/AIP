@@ -67,18 +67,23 @@ const components = {
   a: Link,
 };
 
+/** 中途接入（切回对话、刷新页面）时已有的内容直接显示，不再从头逐字打出。 */
+const resumedOption = { ...streamingOption, typewriter: undefined, enableAnimation: false };
+
 interface Props {
   content: string;
   streaming: boolean;
+  /** 是否逐字打出：只有从空白开始观看的回答才需要。 */
+  typewriter?: boolean;
 }
 
-export function Markdown({ content, streaming }: Props) {
+export function Markdown({ content, streaming, typewriter = true }: Props) {
   return (
     <XMarkdown
       className={`x-markdown-light ${styles.markdown}`}
       content={content}
       components={components}
-      streaming={streaming ? streamingOption : false}
+      streaming={streaming ? (typewriter ? streamingOption : resumedOption) : false}
       openLinksInNewTab
     />
   );

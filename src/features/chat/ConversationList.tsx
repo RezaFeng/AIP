@@ -1,11 +1,22 @@
 import { Conversations } from '@ant-design/x';
 import { App, Button, Empty, Input, Segmented, Skeleton } from 'antd';
-import { Archive, ArrowLeft, Bot, MessageSquare, Search, SquarePen } from 'lucide-react';
+import {
+  Archive,
+  ArrowLeft,
+  Bot,
+  LoaderCircle,
+  MessageSquare,
+  Search,
+  ShieldAlert,
+  SquarePen,
+} from 'lucide-react';
 import { useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { isAssistant } from './assistant';
 import { useConversationMenu } from './conversationActions';
+import { useLiveRuns } from './liveRuns';
 import { useConversations, type Conversation } from './queries';
+import shared from '@/styles/shared.module.css';
 import styles from './ConversationList.module.css';
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -95,7 +106,7 @@ export function ConversationList() {
               key: session.id,
               label: session.title,
               group: archived ? '已归档' : timeGroup(session.update_time),
-              icon: isAssistant(agent) ? <MessageSquare size={15} /> : <Bot size={15} />,
+              icon: <ConversationIcon sessionId={session.id} assistant={isAssistant(agent)} />,
               title: isAssistant(agent) ? session.title : `${agent.name} · ${session.title}`,
             }))}
           />
@@ -120,6 +131,15 @@ export function ConversationList() {
       )}
     </aside>
   );
+}
+
+/** 会话图标：回答进行中显示加载圈，等待审批显示提醒，其余按智能体类型区分。 */
+function ConversationIcon({ sessionId, assistant }: { sessionId: string; assistant: boolean }) {
+  const state = useLiveRuns((s) => s.runs[sessionId]?.state);
+  if (state === 'waiting_for_approval')
+    return <ShieldAlert size={15} className={styles.waiting} aria-label="等待你的确认" />;
+  if (state) return <LoaderCircle size={15} className={shared.spin} aria-label="正在回答" />;
+  return assistant ? <MessageSquare size={15} /> : <Bot size={15} />;
 }
 
 function Placeholder({ label }: { label: string }) {

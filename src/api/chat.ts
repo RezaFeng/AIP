@@ -104,6 +104,8 @@ export interface MessageDetail {
   run_state: RunState | null;
   failure_code: string | null;
   create_time: string;
+  /** 整轮运行的耗时与用量（仅已结束的轮次）。 */
+  metrics: { elapsed_ms: number | null; total_tokens: number | null } | null;
   attachments: FileRef[];
   artifacts: FileRef[];
 }

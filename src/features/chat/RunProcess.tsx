@@ -14,6 +14,7 @@ import { useEffect, useRef, useState } from 'react';
 import { terminalStates, type CallKind, type CallStatus } from '@/api/chat';
 import { LoadingDots } from '@/components/LoadingDots';
 import { callKindLabels, callLabel, runStateLabels } from './labels';
+import { formatDuration } from './format';
 import { answerOf, processSteps, type Reply, type Step } from './reply';
 import shared from '@/styles/shared.module.css';
 import styles from './RunProcess.module.css';
@@ -53,7 +54,7 @@ export function RunProcess({ reply }: { reply: Reply }) {
   const finished = terminalStates.has(reply.state);
   const [expanded, setExpanded] = useState<boolean>();
   const [userKeys, setUserKeys] = useState<string[]>();
-  const elapsed = useElapsedSeconds(!finished);
+  const elapsed = useElapsedSeconds(reply.startedAt, !finished);
   const steps = processSteps(reply);
   const last = steps.at(-1);
   // 思考中：最后一步是尚未结束的思考，且回答还没开始
@@ -61,7 +62,9 @@ export function RunProcess({ reply }: { reply: Reply }) {
     !finished && last?.kind === 'reasoning' && last.finishedAt === undefined && !answerOf(reply);
   const open = expanded ?? !finished;
 
-  if (steps.length === 0) return null;
+  // 没有过程步骤时仍显示一行“已完成 · 用时”；旧数据没有耗时则不显示
+  if (steps.length === 0 && (!finished || reply.elapsedMs === undefined)) return null;
+  const expandable = steps.length > 0;
 
   const calls = steps.flatMap((s) => (s.kind === 'call' ? [s.call] : []));
   const failed = calls.filter((c) => callStatus[c.status] === 'failed').length;
@@ -118,17 +121,21 @@ export function RunProcess({ reply }: { reply: Reply }) {
   });
 
   return (
-    <div className={styles.process} data-open={open}>
+    <div className={styles.process} data-open={open} data-expandable={expandable}>
       <button
         type="button"
         className={styles.summary}
-        aria-expanded={open}
+        aria-expanded={expandable ? open : undefined}
+        disabled={!expandable}
         onClick={() => setExpanded(!open)}
       >
         <StepIcon icon={Brain} status={finished && failed ? 'failed' : 'done'} hint="运行过程" />
         <span className={styles.text}>
           {finished ? (
-            phaseLabel(reply, steps)
+            <>
+              {phaseLabel(reply, steps)}
+              {reply.elapsedMs !== undefined && ` · 用时 ${formatDuration(reply.elapsedMs)}`}
+            </>
           ) : (
             <span className={styles.live}>
               {`${phaseLabel(reply, steps)} · ${elapsed} 秒`}
@@ -141,7 +148,7 @@ export function RunProcess({ reply }: { reply: Reply }) {
             </span>
           )}
         </span>
-        <ChevronDown size={16} className={styles.chevron} />
+        {expandable && <ChevronDown size={16} className={styles.chevron} />}
       </button>
       <div className={styles.body}>
         <div className={styles.inner}>
@@ -184,15 +191,17 @@ function StepIcon({ icon: Icon, status, hint }: StepIconProps) {
   );
 }
 
-function useElapsedSeconds(running: boolean) {
-  const [start] = useState(() => Date.now());
-  const [now, setNow] = useState(start);
+/** 运行已进行的秒数：从运行开始时间算起，切换对话后重新挂载也不会归零。 */
+function useElapsedSeconds(startedAt: number | undefined, running: boolean) {
+  const [mountedAt] = useState(() => Date.now());
+  const [now, setNow] = useState(mountedAt);
+  const start = startedAt ?? mountedAt;
   useEffect(() => {
     if (!running) return;
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [running]);
-  return Math.round((now - start) / 1000);
+  return Math.max(0, Math.round((now - start) / 1000));
 }
 
 /** 思考内容在固定高度内滚动：增长时跟随到底部；用户向上滚动后暂停跟随，回到底部后恢复。 */
