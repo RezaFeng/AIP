@@ -1,0 +1,157 @@
+.stage {
+  position: relative;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--fp-canvas);
+
+  --fp-canvas: #eef1f6;
+  --fp-dock-bg: rgb(255 255 255 / 92%);
+  --fp-dock-shadow: 0 6px 24px rgb(15 35 75 / 12%), 0 0 0 1px rgb(15 35 75 / 6%);
+}
+
+.center {
+  display: grid;
+  place-items: center;
+  height: 100%;
+}
+
+.viewer {
+  height: 100%;
+}
+
+.markdown {
+  height: 100%;
+  padding: 24px 72px 24px 28px;
+  overflow-y: auto;
+  background: var(--ant-color-bg-container);
+  box-sizing: border-box;
+}
+
+/* 悬浮控件：半透明白底 + 模糊，浮在文档之上不遮挡阅读 */
+.sideDock,
+.zoomDock,
+.searchBox {
+  position: absolute;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  background: var(--fp-dock-bg);
+  border-radius: 999px;
+  box-shadow: var(--fp-dock-shadow);
+  backdrop-filter: blur(12px);
+}
+
+.sideDock {
+  top: 50%;
+  right: 16px;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px;
+  transform: translateY(-50%);
+}
+
+.zoomDock {
+  right: 16px;
+  bottom: 16px;
+  gap: 2px;
+  height: 44px;
+  padding: 0 6px 0 14px;
+  box-sizing: border-box;
+}
+
+.zoomDock[data-raised='true'] {
+  bottom: 60px;
+}
+
+.format {
+  padding-inline-end: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--ant-color-text-secondary);
+}
+
+.divider {
+  width: 1px;
+  height: 18px;
+  margin: 0 4px;
+  background: var(--ant-color-border);
+}
+
+.floatButton {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  color: var(--ant-color-text-secondary);
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  border-radius: 50%;
+  transition:
+    background 0.15s,
+    color 0.15s;
+}
+
+.floatButton:hover:not(:disabled),
+.floatButton[data-active='true'] {
+  color: var(--ant-color-primary);
+  background: var(--nw-soft);
+}
+
+.floatButton:disabled {
+  color: var(--ant-color-text-quaternary);
+  cursor: not-allowed;
+}
+
+.floatButton:focus-visible,
+.scale:focus-visible {
+  outline: 2px solid var(--ant-color-primary-border);
+  outline-offset: 1px;
+}
+
+.scale {
+  min-width: 48px;
+  height: 30px;
+  padding: 0 4px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ant-color-text);
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+}
+
+.scale:hover:not(:disabled) {
+  background: var(--nw-nav-bg);
+}
+
+.scale:disabled {
+  cursor: default;
+}
+
+.searchBox {
+  top: 16px;
+  right: 16px;
+  gap: 2px;
+  width: min(340px, calc(100% - 32px));
+  height: 44px;
+  padding: 0 8px 0 6px;
+  box-sizing: border-box;
+}
+
+.searchIcon {
+  color: var(--ant-color-text-tertiary);
+}
+
+.searchCount {
+  flex: none;
+  min-width: 36px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ant-color-text-tertiary);
+  text-align: center;
+}

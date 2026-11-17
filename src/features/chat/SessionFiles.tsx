@@ -1,5 +1,5 @@
 import { Button, Dropdown, Empty, Tooltip, Tree } from 'antd';
-import { Download, Eye, FolderClosed, FolderOpen, PanelRightClose, RefreshCw } from 'lucide-react';
+import { Download, Eye, FolderClosed, FolderOpen, RefreshCw } from 'lucide-react';
 import { useState } from 'react';
 import type { FileRef } from '@/api/chat';
 import { FileTypeIcon, formatBytes } from '@/components/fileType';
@@ -14,7 +14,6 @@ interface Props {
   onRefresh: () => void;
   onPreview: (file: FileRef) => void;
   onDownload: (file: FileRef) => void;
-  onClose: () => void;
 }
 
 interface Node {
@@ -26,19 +25,10 @@ interface Node {
   children?: Node[];
 }
 
-/** 当前会话的文件：用户上传的附件与 AI 生成的交付物。单击预览，右键可下载。 */
+/** 文件栏“文件”标签页：用户上传的附件与 AI 生成的交付物。单击在新标签中预览，右键可下载。 */
 export function SessionFiles(props: Props) {
-  const {
-    title,
-    uploads,
-    generated,
-    selectedId,
-    refreshing,
-    onRefresh,
-    onPreview,
-    onDownload,
-    onClose,
-  } = props;
+  const { title, uploads, generated, selectedId, refreshing, onRefresh, onPreview, onDownload } =
+    props;
   const treeData: Node[] = [
     { key: 'generated', title: 'AI生成的', files: generated },
     { key: 'uploads', title: '我上传的', files: uploads },
@@ -103,24 +93,21 @@ export function SessionFiles(props: Props) {
   };
 
   return (
-    <aside className={styles.panel}>
-      <header className={styles.toolbar}>
-        <span className={styles.heading}>会话文件</span>
+    <div className={styles.panel}>
+      <div className={styles.toolbar}>
+        <span className={styles.path} title={`工作区 / ${title}`}>
+          工作区 / {title}
+        </span>
         <Tooltip title="刷新">
           <Button
             type="text"
             size="small"
-            icon={<RefreshCw size={15} />}
+            icon={<RefreshCw size={14} />}
             loading={refreshing}
             onClick={onRefresh}
+            aria-label="刷新文件"
           />
         </Tooltip>
-        <Tooltip title="收起">
-          <Button type="text" size="small" icon={<PanelRightClose size={16} />} onClick={onClose} />
-        </Tooltip>
-      </header>
-      <div className={styles.path} title={`工作区 / ${title}`}>
-        工作区 / {title}
       </div>
       <div className={styles.tree}>
         {count ? (
@@ -146,6 +133,6 @@ export function SessionFiles(props: Props) {
         <span>{count} 个文件</span>
         <span>右键文件可下载</span>
       </footer>
-    </aside>
+    </div>
   );
 }

@@ -2,3 +2,6 @@ node_modules
 dist
 *.local
 .vite
+
+# 文件预览运行时资源（postinstall 生成）
+public/file-viewer/

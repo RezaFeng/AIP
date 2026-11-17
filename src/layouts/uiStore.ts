@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 
-export type ChatPanel = 'conversations' | 'files';
+export type ChatPanel = 'conversations' | 'workspace';
 
 /** 推理强度目前仅为前端偏好（后端只有开启/关闭），按智能体记忆。 */
 export type ReasoningStrength = 'low' | 'medium' | 'high';
@@ -21,13 +21,20 @@ export const useUiStore = create<UiState>()(
     (set) => ({
       navCollapsed: false,
       toggleNav: () => set((s) => ({ navCollapsed: !s.navCollapsed })),
-      chatPanels: { conversations: 264, files: 360 },
+      chatPanels: { conversations: 264, workspace: 560 },
       resizeChatPanel: (panel, width) =>
         set((s) => ({ chatPanels: { ...s.chatPanels, [panel]: Math.round(width) } })),
       reasoningStrength: {},
       setReasoningStrength: (agentId, strength) =>
         set((s) => ({ reasoningStrength: { ...s.reasoningStrength, [agentId]: strength } })),
     }),
-    { name: 'nashu.ui' },
+    {
+      name: 'nashu.ui',
+      // 新增的栏位在旧的本地存储中没有宽度，按默认值补齐
+      merge: (persisted, current) => {
+        const saved = persisted as Partial<UiState>;
+        return { ...current, ...saved, chatPanels: { ...current.chatPanels, ...saved.chatPanels } };
+      },
+    },
   ),
 );
