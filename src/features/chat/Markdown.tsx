@@ -1,23 +1,13 @@
 import { CodeHighlighter } from '@ant-design/x';
 import XMarkdown, { type ComponentProps } from '@ant-design/x-markdown';
 import '@ant-design/x-markdown/themes/light.css';
-import { Spin } from 'antd';
-import { lazy, Suspense } from 'react';
+import { MermaidBlock } from './MermaidBlock';
 import styles from './Markdown.module.css';
-
-/** Mermaid 体积较大，只在出现图表时加载。 */
-const Mermaid = lazy(() => import('@ant-design/x/es/mermaid'));
 
 function Code({ block, lang, streamStatus, children, className }: ComponentProps) {
   const source = String(children ?? '').replace(/\n$/, '');
   if (!block) return <code className={className}>{children}</code>;
-  if (lang === 'mermaid' && streamStatus === 'done') {
-    return (
-      <Suspense fallback={<Spin size="small" />}>
-        <Mermaid>{source}</Mermaid>
-      </Suspense>
-    );
-  }
+  if (lang === 'mermaid' && streamStatus === 'done') return <MermaidBlock source={source} />;
   // 默认的按语言动态加载使用了变量路径，Vite 预构建后无法解析；改用整体懒加载的完整 Prism
   return (
     <CodeHighlighter

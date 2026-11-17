@@ -1,4 +1,6 @@
-import type { Approval, FileRef, Message, RunCall, RunEvent, RunState } from '@/api/chat';
+import { EventType, type AGUIEvent } from '@ag-ui/core';
+import { YPointEvent, type YPointMetadata } from '@/api/agui';
+import type { Approval, FileRef, Message, RunCall, RunState } from '@/api/chat';
 
 /** 一轮对话中 AI 回复的展示数据，来自历史消息或实时事件流。 */
 export interface Reply {
@@ -60,40 +62,55 @@ export const emptyReply = (runId: string, state: RunState): Reply => ({
   artifacts: [],
 });
 
-/** 将一条运行事件合并进实时回复。事件只是预览，终态后以历史消息为准。 */
-export function applyEvent(reply: Reply, event: RunEvent): Reply {
-  switch (event.event_type) {
-    case 'state':
-      return { ...reply, state: event.state ?? reply.state, failureCode: event.failure_code };
-    case 'text_delta':
-      return { ...reply, content: reply.content + (event.content ?? '') };
-    case 'reasoning_delta':
-      return { ...reply, reasoning: reply.reasoning + (event.content ?? '') };
-    case 'tool_started':
+const ypoint = (event: { metadata?: Record<string, unknown> }) =>
+  (event.metadata?.ypoint ?? {}) as YPointMetadata;
+
+/** 将一条 AG-UI 事件合并进实时回复。事件只是预览，终态后以历史消息为准。 */
+export function applyEvent(reply: Reply, event: AGUIEvent): Reply {
+  switch (event.type) {
+    case EventType.RUN_STARTED:
+      return reply.state === 'queued' ? { ...reply, state: 'running' } : reply;
+    case EventType.REASONING_MESSAGE_CONTENT:
+      return { ...reply, reasoning: reply.reasoning + event.delta };
+    case EventType.TEXT_MESSAGE_CONTENT:
+      return { ...reply, content: reply.content + event.delta };
+    case EventType.TOOL_CALL_START:
       return {
         ...reply,
         calls: [
           ...reply.calls,
           {
-            call_id: event.tool_call_id ?? String(event.sequence),
+            call_id: event.toolCallId,
             kind: 'tool',
-            name: event.tool_name ?? '',
+            name: event.toolCallName,
             status: 'running',
             elapsed_ms: null,
             failure_reason: null,
           },
         ],
       };
-    case 'tool_completed':
-    case 'tool_failed':
+    case EventType.TOOL_CALL_END: {
+      const failed = Boolean(ypoint(event).failureCode);
       return {
         ...reply,
         calls: reply.calls.map((call) =>
-          call.call_id === event.tool_call_id
-            ? { ...call, status: event.event_type === 'tool_completed' ? 'succeeded' : 'failed' }
+          call.call_id === event.toolCallId
+            ? { ...call, status: failed ? 'failed' : 'succeeded' }
             : call,
         ),
       };
+    }
+    case EventType.CUSTOM:
+      if (event.name === YPointEvent.approvalRequired)
+        return { ...reply, state: 'waiting_for_approval' };
+      if (event.name === YPointEvent.approvalResolved) return { ...reply, state: 'running' };
+      if (event.name === YPointEvent.cancelRequested)
+        return { ...reply, state: 'cancel_requested' };
+      return reply;
+    case EventType.RUN_FINISHED:
+      return { ...reply, state: event.outcome?.type === 'cancelled' ? 'cancelled' : 'completed' };
+    case EventType.RUN_ERROR:
+      return { ...reply, state: ypoint(event).state ?? 'failed', failureCode: event.code ?? null };
     default:
       return reply;
   }

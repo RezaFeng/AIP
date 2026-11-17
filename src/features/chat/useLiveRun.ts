@@ -1,4 +1,6 @@
+import { EventType, type AGUIEvent } from '@ag-ui/core';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { YPointAguiAdapter } from '@/api/agui';
 import {
   runApi,
   sessionApi,
@@ -15,7 +17,7 @@ const RECONNECT_DELAY = 1500;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
- * 跟随会话中正在进行的运行：订阅事件流实时更新回复，断线按游标续传；
+ * 跟随会话中正在进行的运行：订阅 y-point 事件流，经适配层转为 AG-UI 事件后更新回复，断线按游标续传；
  * 终态后刷新历史消息并清空实时状态（事件仅作预览，历史消息才是准确结果）。
  */
 export function useLiveRun(session?: SessionRef) {
@@ -30,6 +32,7 @@ export function useLiveRun(session?: SessionRef) {
       controller.current?.abort();
       const abort = new AbortController();
       controller.current = abort;
+      const adapter = new YPointAguiAdapter(sessionId ?? '', runId);
       let reply = emptyReply(runId, state);
       let cursor = 0;
       setLive(reply);
@@ -40,10 +43,11 @@ export function useLiveRun(session?: SessionRef) {
             if (event.sequence <= cursor) continue;
             cursor = event.sequence;
             const previous = reply.state;
-            reply = applyEvent(reply, event);
+            const events = adapter.translate(event);
+            reply = events.reduce(applyEvent, reply);
             setLive(reply);
             if (reply.state !== previous) reply = await withApproval(reply);
-            if (event.event_type.startsWith('tool_')) reply = await withCalls(reply);
+            if (events.some(isToolEvent)) reply = await withCalls(reply);
             setLive(reply);
           }
         } catch {
@@ -87,6 +91,9 @@ export function useLiveRun(session?: SessionRef) {
 
   return { live, start, decide, cancel };
 }
+
+const isToolEvent = (event: AGUIEvent) =>
+  event.type === EventType.TOOL_CALL_START || event.type === EventType.TOOL_CALL_END;
 
 /** 用服务端调用记录替换事件推断的调用列表（失败时保留推断结果）。 */
 async function withCalls(reply: Reply): Promise<Reply> {

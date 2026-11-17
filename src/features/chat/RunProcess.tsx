@@ -55,14 +55,15 @@ export function RunProcess({ reply }: { reply: Reply }) {
       : []),
     ...reply.calls.map((call) => ({
       key: call.call_id,
-      title: <StepTitle icon={kindIcons[call.kind]} label={callLabel(call.name)} />,
-      description: [
-        callKindLabels[call.kind],
-        call.elapsed_ms !== null && `${(call.elapsed_ms / 1000).toFixed(1)} 秒`,
-        call.failure_reason,
-      ]
-        .filter(Boolean)
-        .join(' · '),
+      title: (
+        <StepTitle
+          icon={kindIcons[call.kind]}
+          label={callLabel(call.name)}
+          hint={callKindLabels[call.kind]}
+          elapsed={call.elapsed_ms}
+        />
+      ),
+      description: call.failure_reason ?? undefined,
       status: statusMap[call.status],
     })),
   ];
@@ -100,11 +101,22 @@ export function RunProcess({ reply }: { reply: Reply }) {
   );
 }
 
-function StepTitle({ icon: Icon, label }: { icon: LucideIcon; label: string }) {
+interface StepTitleProps {
+  icon: LucideIcon;
+  label: string;
+  /** 类型名只作为图标的悬停提示，不占用行内空间。 */
+  hint?: string;
+  elapsed?: number | null;
+}
+
+function StepTitle({ icon: Icon, label, hint, elapsed }: StepTitleProps) {
   return (
     <span className={styles.stepTitle}>
-      <Icon size={14} />
+      <Icon size={14} aria-label={hint}>
+        {hint && <title>{hint}</title>}
+      </Icon>
       {label}
+      {elapsed != null && <span className={styles.elapsed}>{(elapsed / 1000).toFixed(1)} 秒</span>}
     </span>
   );
 }

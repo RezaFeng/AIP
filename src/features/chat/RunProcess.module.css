@@ -97,6 +97,12 @@
   align-items: center;
 }
 
+.elapsed {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--ant-color-text-quaternary);
+}
+
 .stepTitle svg {
   color: var(--ant-color-text-tertiary);
 }

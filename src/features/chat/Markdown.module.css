@@ -39,3 +39,22 @@
   border: 1px solid var(--ant-color-border);
   border-radius: 8px;
 }
+
+.diagram {
+  margin-block: 12px;
+  border-radius: 8px;
+}
+
+.pending {
+  display: block;
+  margin: 12px 0;
+}
+
+.fallback {
+  margin-block: 12px;
+}
+
+.fallbackHint {
+  font-size: 12px;
+  color: var(--ant-color-warning-text);
+}
