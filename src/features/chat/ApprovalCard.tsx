@@ -1,7 +1,7 @@
 import { Button } from 'antd';
 import { ShieldAlert } from 'lucide-react';
 import { useState } from 'react';
-import type { Approval } from '@/api/chat';
+import type { Approval } from './reply';
 import { useChatActions } from './chatContext';
 import { callLabel } from './labels';
 import styles from './ApprovalCard.module.css';

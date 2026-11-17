@@ -64,7 +64,7 @@
 ## 五、对话页已实现要点（便于接手）
 
 - 普通对话挂在每人私有智能体“南枢助手”下（ADR 0001），会话列表汇总所有智能体。
-- 事件链路：y-point SSE → `runApi.events`（fetch + XStream，Bearer）→ `src/api/agui.ts` 翻译为 AG-UI 标准事件 → `reply.ts` 合并 → `useLiveRun` 状态；终态后以历史消息为准。
+- 事件链路（2026-11-17 起直接对接 y-point AG-UI）：`submit.ts` 以完整公开历史 + 会话版本提交 → POST 返回的 SSE 帧（id=`业务运行ID:游标`）→ `reply.ts` 的 `applyFrame` 合并 → `useLiveRun`；页面刷新或断线时用 `runApi.observe` 从游标续传；审批为 `RUN_FINISHED(interrupt)` + resume。历史由 `buildTurns` 按用户消息切分轮次、按 run_id 合并补充信息。终态后以历史为准。
 - 过程展示 `RunProcess.tsx`（ThoughtChain，4px 栅格、单图标、类型名作 tooltip）；`Markdown.tsx`（XMarkdown 打字机、CodeHighlighter 完整 Prism、`MermaidBlock` 全局串行渲染 + 缓存）。
 - 模型选择器 `ModelPicker.tsx`：模型按供应商分组；推理等级 自动/关闭/低/中/高，强度为本地偏好，选强度即 thinking_mode=enabled（改的是智能体配置）。
 - 文件栏默认收起；文件卡片悬停预览/下载；文件树右键预览/下载；预览器待第 4 步接入（当前仅定位选中）。

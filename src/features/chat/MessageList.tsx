@@ -2,10 +2,10 @@ import { Actions, Bubble, type BubbleItemType, type BubbleListProps } from '@ant
 import { App, Avatar } from 'antd';
 import { Bot, RotateCw } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type ComponentRef, type UIEvent } from 'react';
-import { terminalStates, type Message } from '@/api/chat';
+import { terminalStates } from '@/api/chat';
 import { useChatActions } from './chatContext';
 import { FileChips } from './FileChip';
-import type { Reply, Turn } from './reply';
+import { answerOf, type Question, type Reply, type Turn } from './reply';
 import { ReplyContent } from './ReplyContent';
 import { ScrollToBottom } from './ScrollToBottom';
 import { ThinkingIndicator } from './ThinkingIndicator';
@@ -31,7 +31,7 @@ const roles: BubbleListProps['role'] = {
       footer: styles.hoverFooter,
     },
     header: (_, { extraInfo }) => (
-      <FileChips files={(extraInfo!.question as Message).attachments} />
+      <FileChips files={(extraInfo!.question as Question).attachments} />
     ),
     footer: (content: string) => (
       <Actions items={[{ key: 'copy', actionRender: <Actions.Copy text={content} /> }]} />
@@ -50,7 +50,7 @@ const roles: BubbleListProps['role'] = {
       footer: styles.hoverFooter,
     },
     loadingRender: () => <ThinkingIndicator />,
-    header: (_, { extraInfo }) => <AnswerHeader message={extraInfo!.question as Message} />,
+    header: (_, { extraInfo }) => <AnswerHeader question={extraInfo!.question as Question} />,
     contentRender: (reply: Reply) => <ReplyContent reply={reply} />,
     footer: (reply: Reply, { extraInfo }) =>
       terminalStates.has(reply.state) && (
@@ -116,24 +116,24 @@ export function MessageList({ turns }: { turns: Turn[] }) {
   );
 }
 
+/** 尚无任何可展示内容时显示等待动画。 */
 const isWaiting = (reply: Reply) =>
-  !terminalStates.has(reply.state) &&
-  !reply.content &&
-  !reply.reasoning &&
-  reply.calls.length === 0 &&
-  !reply.approval;
+  !terminalStates.has(reply.state) && reply.steps.length === 0 && !reply.approval;
 
-function AnswerHeader({ message }: { message: Message }) {
+function AnswerHeader({ question }: { question: Question }) {
   const { agentName } = useChatActions();
-  const time = new Date(message.create_time).toLocaleTimeString('zh-CN', {
-    hour: '2-digit',
-    minute: '2-digit',
-  });
   return (
     <div className={styles.answerHeader}>
       <Avatar size={28} shape="square" className={styles.avatar} icon={<Bot size={16} />} />
       <span className={styles.agentName}>{agentName}</span>
-      <time className={styles.time}>{time}</time>
+      {question.createTime && (
+        <time className={styles.time}>
+          {new Date(question.createTime).toLocaleTimeString('zh-CN', {
+            hour: '2-digit',
+            minute: '2-digit',
+          })}
+        </time>
+      )}
     </div>
   );
 }
@@ -144,7 +144,7 @@ function AnswerActions({ reply, turn }: { reply: Reply; turn: Turn }) {
   return (
     <Actions
       items={[
-        { key: 'copy', actionRender: <Actions.Copy text={reply.content} /> },
+        { key: 'copy', actionRender: <Actions.Copy text={answerOf(reply)} /> },
         {
           key: 'retry',
           label: '重新生成',

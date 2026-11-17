@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useMemo } from 'react';
-import { agentApi, sessionApi, type Agent, type Session } from '@/api/chat';
+import { agentApi, agUiApi, sessionApi, type Agent, type Session } from '@/api/chat';
 import { skillApi, toolApi } from '@/api/extensions';
 import { ensureAssistant, isAssistant } from './assistant';
 
@@ -19,7 +19,7 @@ export const chatKeys = {
   agents: ['chat-agents'],
   conversations: (archived: boolean) => ['conversations', archived],
   session: (id: string) => ['session', id],
-  messages: (id: string) => ['messages', id],
+  thread: (id: string) => ['thread', id],
   models: (id: string) => ['session-models', id],
   agent: (id: number) => ['agent', id],
 };
@@ -68,18 +68,17 @@ export const useSession = (agentId: number, sessionId: string) =>
     queryFn: () => sessionApi.get(agentId, sessionId),
   });
 
-export const useMessages = (session?: Session) =>
+/** 会话的 AG-UI 公开历史，用于展示；提交时另行读取最新历史以免版本冲突。 */
+export const useThread = (session: Session) =>
   useQuery({
-    queryKey: chatKeys.messages(session?.id ?? ''),
-    queryFn: () => sessionApi.messages(session!),
-    enabled: Boolean(session),
+    queryKey: chatKeys.thread(session.id),
+    queryFn: () => agUiApi.thread(session.agent_id, session.id),
   });
 
-export const useSessionModels = (session?: Session) =>
+export const useSessionModels = (session: Session) =>
   useQuery({
-    queryKey: chatKeys.models(session?.id ?? ''),
-    queryFn: () => sessionApi.models(session!),
-    enabled: Boolean(session),
+    queryKey: chatKeys.models(session.id),
+    queryFn: () => sessionApi.models(session),
   });
 
 export function useChatCache() {
@@ -90,7 +89,7 @@ export function useChatCache() {
       refreshSession: (id: string) =>
         Promise.all([
           client.invalidateQueries({ queryKey: chatKeys.session(id) }),
-          client.invalidateQueries({ queryKey: chatKeys.messages(id) }),
+          client.invalidateQueries({ queryKey: chatKeys.thread(id) }),
         ]),
       putSession: (session: Session) => client.setQueryData(chatKeys.session(session.id), session),
     }),

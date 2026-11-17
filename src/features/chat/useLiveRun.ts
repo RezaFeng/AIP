@@ -1,124 +1,96 @@
-import { EventType, type AGUIEvent } from '@ag-ui/core';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { YPointAguiAdapter } from '@/api/agui';
-import {
-  runApi,
-  sessionApi,
-  terminalStates,
-  type RunInput,
-  type RunState,
-  type SessionRef,
-} from '@/api/chat';
-import { applyEvent, emptyReply, type Reply } from './reply';
+import { runApi, type RunFrame, type SessionRef } from '@/api/chat';
+import { applyFrame, emptyReply, endsStream, type Reply } from './reply';
 import { useChatCache } from './queries';
+import { resumeRun, submitMessage, type ChatInput } from './submit';
 
 const RECONNECT_DELAY = 1500;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** 调试开关：localStorage['nashu.debugStream'] = '1' 时逐条打印事件流。 */
-const debugStream = () => {
-  try {
-    return localStorage.getItem('nashu.debugStream') === '1';
-  } catch {
-    return false;
-  }
-};
+/** 从游标之后读取事件；首次提交直接读 POST 返回的流，断线后改为观察流续传。 */
+type FrameSource = (cursor: number, signal: AbortSignal) => AsyncIterable<RunFrame>;
 
 /**
- * 跟随会话中正在进行的运行：订阅 y-point 事件流，经适配层转为 AG-UI 事件后更新回复，断线按游标续传；
- * 终态后刷新历史消息并清空实时状态（事件仅作预览，历史消息才是准确结果）。
+ * 正在进行的运行：实时回复，以及提交、审批与停止。
+ * 页面打开时若最后一轮尚未结束（含等待审批），从头回放并跟随；
+ * 本次协议流结束后刷新公开历史并清空实时状态，等待审批时保留以展示审批卡片。
  */
-export function useLiveRun(session?: SessionRef) {
+export function useLiveRun(session: SessionRef, activeRunId?: string) {
   const cache = useChatCache();
   const [live, setLive] = useState<Reply>();
-  const controller = useRef<AbortController>(null);
-  const agentId = session?.agent_id;
-  const sessionId = session?.id;
+  const tracking = useRef<{ runId: string; abort: AbortController }>(null);
 
-  const follow = useCallback(
-    async (runId: string, state: RunState) => {
-      controller.current?.abort();
+  const finish = useCallback(async () => {
+    tracking.current = null;
+    await Promise.all([cache.refreshSession(session.id), cache.refreshConversations()]);
+    setLive(undefined);
+  }, [cache, session.id]);
+
+  const track = useCallback(
+    async (initial: Reply, source: FrameSource) => {
+      tracking.current?.abort.abort();
       const abort = new AbortController();
-      controller.current = abort;
-      const adapter = new YPointAguiAdapter(sessionId ?? '', runId);
-      let reply = emptyReply(runId, state);
-      let cursor = 0;
+      tracking.current = { runId: initial.runId, abort };
+      let reply = initial;
+      let read = source;
       setLive(reply);
 
-      while (!abort.signal.aborted && !terminalStates.has(reply.state)) {
+      for (;;) {
         try {
-          for await (const event of runApi.events(runId, cursor, abort.signal)) {
-            if (event.sequence <= cursor) continue;
-            cursor = event.sequence;
-            const previous = reply.state;
-            const events = adapter.translate(event);
-            reply = events.reduce(applyEvent, reply);
-            if (debugStream())
-              console.debug('[stream]', event, events, {
-                state: reply.state,
-                reasoning: reply.reasoning.length,
-                content: reply.content.length,
-              });
+          for await (const frame of read(reply.cursor, abort.signal)) {
+            reply = applyFrame(reply, frame);
             setLive(reply);
-            if (reply.state !== previous) reply = await withApproval(reply);
-            if (events.some(isToolEvent)) reply = await withCalls(reply);
-            setLive(reply);
+            if (endsStream(frame)) {
+              abort.abort();
+              if (reply.state !== 'waiting_for_approval') await finish();
+              return;
+            }
           }
         } catch (error) {
           if (abort.signal.aborted) return;
           console.error('运行事件流中断，稍后重连', error);
         }
-        if (!terminalStates.has(reply.state)) await sleep(RECONNECT_DELAY);
+        if (abort.signal.aborted) return;
+        await sleep(RECONNECT_DELAY);
+        read = (cursor, signal) => runApi.observe(initial.runId, cursor, signal);
       }
-      if (abort.signal.aborted || !sessionId) return;
-      await Promise.all([cache.refreshSession(sessionId), cache.refreshConversations()]);
-      setLive(undefined);
     },
-    [cache, sessionId],
+    [finish],
   );
 
   useEffect(() => {
-    if (agentId === undefined || !sessionId) return;
-    let cancelled = false;
-    sessionApi.latestRun({ agent_id: agentId, id: sessionId }).then((run) => {
-      if (!cancelled && run && !terminalStates.has(run.state)) follow(run.id, run.state);
-    });
-    return () => {
-      cancelled = true;
-      controller.current?.abort();
-      setLive(undefined);
-    };
-  }, [agentId, sessionId, follow]);
+    if (!activeRunId || tracking.current?.runId === activeRunId) return;
+    track(emptyReply(activeRunId), (cursor, signal) => runApi.observe(activeRunId, cursor, signal));
+  }, [activeRunId, track]);
 
-  const start = async (input: RunInput) => {
-    const run = await sessionApi.startRun(session!, input);
-    await cache.refreshSession(session!.id);
-    follow(run.id, run.state);
+  useEffect(
+    () => () => {
+      tracking.current?.abort.abort();
+      tracking.current = null;
+    },
+    [],
+  );
+
+  const send = async (input: ChatInput) => {
+    const stream = await submitMessage(session, input);
+    track(emptyReply(stream.runId), () => stream.frames);
+    // 新提问已保存，刷新历史以显示这一轮
+    await cache.refreshSession(session.id);
   };
 
   const decide = async (decision: 'approve' | 'reject') => {
     if (!live?.approval) return;
-    await runApi.decide(live.runId, live.approval.id, decision);
-    setLive({ ...live, approval: undefined });
+    const stream = await resumeRun(session, live.approval.id, decision);
+    track(live, () => stream.frames);
   };
 
-  const cancel = () => live && runApi.cancel(live.runId);
+  const cancel = async () => {
+    if (!live) return;
+    await runApi.cancel(live.runId);
+    // 等待审批时没有在读的事件流，取消结果从历史读取
+    if (live.state === 'waiting_for_approval') await finish();
+  };
 
-  return { live, start, decide, cancel };
-}
-
-const isToolEvent = (event: AGUIEvent) =>
-  event.type === EventType.TOOL_CALL_START || event.type === EventType.TOOL_CALL_END;
-
-/** 用服务端调用记录替换事件推断的调用列表（失败时保留推断结果）。 */
-async function withCalls(reply: Reply): Promise<Reply> {
-  const calls = await runApi.calls(reply.runId).catch(() => undefined);
-  return calls ? { ...reply, calls } : reply;
-}
-
-async function withApproval(reply: Reply): Promise<Reply> {
-  if (reply.state !== 'waiting_for_approval') return { ...reply, approval: undefined };
-  const approval = await runApi.approval(reply.runId).catch(() => undefined);
-  return { ...reply, approval: approval?.state === 'pending' ? approval : undefined };
+  return { live, send, decide, cancel };
 }

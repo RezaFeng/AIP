@@ -2,12 +2,11 @@
 
 本期交付顺序之外、已确认需要后续处理的事项。
 
-## AG-UI 协议适配层优化
+## AG-UI 对接后续
 
-当前在前端 `src/api/agui.ts` 把 y-point 的运行事件翻译为 AG-UI 标准事件，界面只消费 AG-UI 事件。现状与后续方向：
+y-point 已直接输出 AG-UI 1.0（2026-11-17，y-point `6a66226`），前端删除了翻译层：提交与审批恢复走 `POST /agents/{id}/ag-ui`，历史走 `GET /agents/{id}/ag-ui/threads/{sessionId}`，刷新或断线后用 `GET /runs/{id}/stream?after=` 续传。剩余可优化项：
 
-- **标准事件覆盖不全**：y-point 不下发工具参数与结果，`TOOL_CALL_ARGS` / `TOOL_CALL_RESULT` 无法产生；没有步骤事件，`STEP_STARTED/FINISHED` 未使用。
-- **自定义事件**：审批（`ypoint.approval_required/resolved`）、取消中、产物发布用 `CUSTOM` 表达。AG-UI 的人机协同标准做法是以 `RUN_FINISHED` 的 `interrupt` 结局结束运行、再以 resume 续跑，与 y-point“同一运行内挂起等待审批”的模型不同，需评估是否改造。
-- **调用类型**：技能 / 连接器 / 知识库的区分目前靠每次工具事件后拉取 `/runs/{id}/calls` 补齐，可考虑放进事件 metadata。
-- **历史消息**：历史记录仍按 y-point 消息结构组装，后续可统一为 AG-UI `MESSAGES_SNAPSHOT`。
-- **迁移到后端**：理想形态是由 y-point（或网关）直接输出 AG-UI 事件流，前端删除翻译层并可接入 `@ag-ui/client`。
+- **提交幂等重试**：协议支持用相同 runId 与消息 ID 重试结果不明的提交，前端目前直接报错，未自动重试。
+- **运行中的文件**：`y-point.artifact.available` 只给出文件 ID，前端在运行结束刷新历史后才显示文件卡片。
+- **旧数据补充信息**：迁移前的助手消息补充信息以数据库 ID 为键，无法按消息 ID 对应，前端按 run_id 合并。
+- **`@ag-ui/client`**：y-point 的游标续传、审批恢复需带完整历史等扩展与通用客户端不完全一致，暂未接入。

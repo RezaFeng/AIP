@@ -2,11 +2,12 @@ import { Result } from 'antd';
 import { Sparkles } from 'lucide-react';
 import { useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router';
-import { sessionApi, type RunInput } from '@/api/chat';
+import { sessionApi } from '@/api/chat';
 import { isAssistant } from './assistant';
 import { ChatHeader } from './ChatHeader';
 import { Composer } from './Composer';
 import { useAvailableModels, useChatAgents, useChatCache } from './queries';
+import { submitMessage, type ChatInput } from './submit';
 import styles from './NewChat.module.css';
 
 const TITLE_LENGTH = 30;
@@ -28,12 +29,15 @@ export function NewChat() {
   const agent = agents.data.all.find((a) => a.id === requested) ?? agents.data.assistant;
   const selectedModel = modelId ?? agent.default_model_id ?? models.data?.[0]?.id;
 
-  const send = async (input: RunInput) => {
-    let session = await sessionApi.create(agent.id, input.input_text.slice(0, TITLE_LENGTH));
-    if (input.model_id && input.model_id !== session.model_id) {
-      session = await sessionApi.update(session, { model_id: input.model_id });
+  const send = async (input: ChatInput) => {
+    let session = await sessionApi.create(agent.id, input.text.slice(0, TITLE_LENGTH));
+    if (input.modelId && input.modelId !== session.model_id) {
+      session = await sessionApi.update(session, { model_id: input.modelId });
     }
-    await sessionApi.startRun(session, input);
+    // 运行已在后台开始，关闭这条连接后由会话页回放并跟随
+    const abort = new AbortController();
+    await submitMessage(session, input, abort.signal);
+    abort.abort();
     await cache.refreshConversations();
     navigate(`/chat/${agent.id}/${session.id}`);
   };

@@ -31,7 +31,11 @@ export async function authorizedFetch(path: string, options: RequestOptions = {}
 }
 
 export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const response = await authorizedFetch(path, options);
+  return unwrap<T>(await authorizedFetch(path, options));
+}
+
+/** 解析统一响应包装；非成功响应抛出 ApiError（401 时退出登录）。 */
+export async function unwrap<T>(response: Response): Promise<T> {
   const envelope = (await response.json().catch(() => null)) as Envelope<T> | null;
   if (!response.ok || !envelope || envelope.code >= 400) {
     if (response.status === 401) useAuthStore.getState().signOut();

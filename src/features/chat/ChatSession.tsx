@@ -1,6 +1,6 @@
 import { App, Button, Drawer, Result, Skeleton, Splitter } from 'antd';
 import { useNavigate, useParams } from 'react-router';
-import { sessionApi, type FileRef, type RunInput, type Session } from '@/api/chat';
+import { sessionApi, terminalStates, type FileRef, type Session } from '@/api/chat';
 import { breakpoints } from '@/app/breakpoints';
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { useUiStore } from '@/layouts/uiStore';
@@ -10,8 +10,9 @@ import { Composer } from './Composer';
 import { useConversationMenu } from './conversationActions';
 import { downloadFile } from './download';
 import { MessageList } from './MessageList';
-import { useChatAgents, useChatCache, useMessages, useSession, useSessionModels } from './queries';
+import { useChatAgents, useChatCache, useSession, useSessionModels, useThread } from './queries';
 import { buildTurns, type Turn } from './reply';
+import type { ChatInput } from './submit';
 import { SessionFiles } from './SessionFiles';
 import { useLiveRun } from './useLiveRun';
 import { useWorkspaceTabs, Workspace } from './Workspace';
@@ -44,14 +45,21 @@ function SessionView({ session }: { session: Session }) {
   const { chatPanels, resizeChatPanel } = useUiStore();
   // 文件栏默认收起，由用户主动打开（或点击文件预览时打开）
   const tabs = useWorkspaceTabs();
-  const messages = useMessages(session);
+  const thread = useThread(session);
   const models = useSessionModels(session);
   const agents = useChatAgents();
   const menuFor = useConversationMenu();
-  const { live, start, decide, cancel } = useLiveRun(session);
+  const history = thread.data ? buildTurns(thread.data) : [];
+  const last = history.at(-1)?.reply;
+  const { live, send, decide, cancel } = useLiveRun(
+    session,
+    last && !terminalStates.has(last.state) ? last.runId : undefined,
+  );
 
-  const turns = buildTurns(messages.data ?? []).map((turn) =>
-    live?.runId === turn.runId ? { ...turn, reply: live } : turn,
+  const turns = history.map((turn) =>
+    live?.runId === turn.runId
+      ? { ...turn, reply: { ...live, artifacts: turn.reply.artifacts } }
+      : turn,
   );
   const uploads = uniqueFiles(turns.flatMap((t) => t.question.attachments));
   const generated = uniqueFiles(turns.flatMap((t) => t.reply.artifacts));
@@ -70,7 +78,7 @@ function SessionView({ session }: { session: Session }) {
     running: Boolean(live),
     decide,
     regenerate: (turn: Turn) =>
-      start(resendInput(turn, session.model_id)).catch((error: Error) =>
+      send(resendInput(turn, session.model_id)).catch((error: Error) =>
         message.error(error.message),
       ),
     previewFile: tabs.openPreview,
@@ -87,7 +95,7 @@ function SessionView({ session }: { session: Session }) {
         fileCount={uploads.length + generated.length}
       />
       <div className={styles.messages}>
-        {messages.isPending ? <MessagesSkeleton /> : <MessageList turns={turns} />}
+        {thread.isPending ? <MessagesSkeleton /> : <MessageList turns={turns} />}
       </div>
       <div className={styles.composer}>
         {agent && (
@@ -101,7 +109,7 @@ function SessionView({ session }: { session: Session }) {
             }))}
             modelId={session.model_id ?? undefined}
             onModelChange={changeModel}
-            onSend={start}
+            onSend={send}
             running={Boolean(live)}
             onCancel={cancel}
             placeholder="继续提问，可通过 + 添加附件"
@@ -117,7 +125,7 @@ function SessionView({ session }: { session: Session }) {
       uploads={uploads}
       generated={generated}
       selectedId={tabs.activeFileId}
-      refreshing={messages.isFetching}
+      refreshing={thread.isFetching}
       onRefresh={() => cache.refreshSession(session.id)}
       onPreview={actions.previewFile}
       onDownload={actions.downloadFile}
@@ -170,12 +178,12 @@ const uniqueFiles = (files: FileRef[]) => [
 ];
 
 /** 重新生成：以原提问与原附件发起新一轮运行。 */
-function resendInput({ question }: Turn, modelId: number | null): RunInput {
-  const files = question.attachments.filter((f) => f.available);
+function resendInput({ question }: Turn, modelId: number | null): ChatInput {
   return {
-    input_text: question.content,
-    model_id: modelId ?? undefined,
-    artifact_ids: files.map((f) => f.artifact_id),
-    context_artifact_ids: files.filter((f) => f.included_in_context).map((f) => f.artifact_id),
+    text: question.content,
+    modelId: modelId ?? undefined,
+    files: question.attachments
+      .filter((f) => f.available)
+      .map((f) => ({ id: f.artifact_id, inContext: Boolean(f.included_in_context) })),
   };
 }

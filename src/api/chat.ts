@@ -1,5 +1,6 @@
 import { XStream } from '@ant-design/x-sdk';
-import { ApiError, authorizedFetch, request } from './client';
+import type { AGUIEvent, Message as AguiMessage, RunAgentInput } from '@ag-ui/core';
+import { ApiError, authorizedFetch, request, unwrap } from './client';
 
 interface Page<T> {
   items: T[];
@@ -81,24 +82,8 @@ export const terminalStates: ReadonlySet<RunState> = new Set([
   'timed_out',
 ]);
 
-export interface Run {
-  id: string;
-  session_id: string;
-  state: RunState;
-  failure_code: string | null;
-}
-
 export type CallKind = 'skill' | 'tool' | 'knowledge' | 'mcp';
 export type CallStatus = 'running' | 'succeeded' | 'failed' | 'interrupted';
-
-export interface RunCall {
-  call_id: string;
-  kind: CallKind;
-  name: string;
-  status: CallStatus;
-  elapsed_ms: number | null;
-  failure_reason: string | null;
-}
 
 export interface FileRef {
   artifact_id: string;
@@ -110,34 +95,48 @@ export interface FileRef {
   included_in_context?: boolean;
 }
 
-export interface Message {
-  id: number;
+/**
+ * 公开历史中消息的补充信息（附件、生成文件、运行状态），按协议消息 ID 索引。
+ * 同一轮的用户消息与助手消息共享 run_id；旧数据的助手消息以数据库 ID 索引，需按 run_id 关联。
+ */
+export interface MessageDetail {
   run_id: string;
-  role: 'user' | 'assistant';
-  content: string;
-  reasoning_content: string;
-  partial_content: string;
   run_state: RunState | null;
   failure_code: string | null;
-  model_name: string | null;
-  calls: RunCall[];
   create_time: string;
   attachments: FileRef[];
   artifacts: FileRef[];
 }
 
-export interface RunInput {
-  input_text: string;
+/** AG-UI 会话历史：标准消息 + 补充信息；提交新消息时须带上完整 messages 与 version。 */
+export interface Thread {
+  threadId: string;
+  version: number;
+  messages: AguiMessage[];
+  messageDetails: Record<string, MessageDetail>;
+}
+
+/** 带协议线游标的事件：游标在一次业务运行内连续递增，用于去重与断线续传。 */
+export interface RunFrame {
+  sequence: number;
+  event: AGUIEvent;
+}
+
+/** 一次 AG-UI 提交返回的事件流。runId 是业务运行 ID（取消、续传使用），after 是本次流开始前的游标。 */
+export interface RunStream {
+  runId: string;
+  after: number;
+  frames: AsyncGenerator<RunFrame>;
+}
+
+/** forwardedProps 中 y-point 支持的提交选项。 */
+export interface RunOptions {
+  expected_session_version: number;
   model_id?: number;
   artifact_ids: string[];
   /** 需要提取内容送入模型上下文的附件。 */
   context_artifact_ids: string[];
-}
-
-export interface Approval {
-  id: string;
-  state: 'pending' | 'approved' | 'rejected' | 'expired' | 'cancelled';
-  actions: { name: string; resource_name: string | null }[];
+  publish_answer_artifact: false;
 }
 
 export interface Artifact {
@@ -146,19 +145,6 @@ export interface Artifact {
   media_type: string;
   byte_size: number;
 }
-
-export interface RunEvent {
-  sequence: number;
-  event_type: string;
-  state: RunState | null;
-  failure_code: string | null;
-  content: string | null;
-  tool_call_id: string | null;
-  tool_name: string | null;
-  artifact_id: string | null;
-}
-
-const MESSAGE_PAGE = 200;
 
 export const agentApi = {
   listMine: () => request<Page<Agent>>('/agents?page=1&page_size=100').then((p) => p.items),
@@ -194,42 +180,33 @@ export const sessionApi = {
     request<void>(sessionPath(session.agent_id, session.id), { method: 'DELETE' }),
   models: (session: SessionRef) =>
     request<SessionModelOption[]>(`${sessionPath(session.agent_id, session.id)}/models`),
-  /** 消息按游标分页，读到不足一页为止。 */
-  async messages(session: SessionRef) {
-    const all: Message[] = [];
-    for (;;) {
-      const after = all.length ? `&after=${all[all.length - 1].id}` : '';
-      const page = await request<Message[]>(
-        `${sessionPath(session.agent_id, session.id)}/messages?limit=${MESSAGE_PAGE}${after}`,
-      );
-      all.push(...page);
-      if (page.length < MESSAGE_PAGE) return all;
-    }
-  },
-  latestRun: (session: SessionRef) =>
-    request<Page<Run>>(`${sessionPath(session.agent_id, session.id)}/runs?page=1&page_size=1`).then(
-      (p) => p.items[0] as Run | undefined,
-    ),
-  startRun: (session: SessionRef, input: RunInput) =>
-    request<Run>(`${sessionPath(session.agent_id, session.id)}/runs`, {
+};
+
+export const agUiApi = {
+  thread: (agentId: number, sessionId: string) =>
+    request<Thread>(`/agents/${agentId}/ag-ui/threads/${sessionId}`),
+  /** 提交新消息或审批恢复。校验失败在开流前以普通错误返回；连接断开不会取消后台运行。 */
+  async run(agentId: number, input: RunAgentInput, signal?: AbortSignal): Promise<RunStream> {
+    const response = await authorizedFetch(`/agents/${agentId}/ag-ui`, {
       method: 'POST',
-      json: { ...input, request_key: crypto.randomUUID() },
-    }),
+      json: input,
+      headers: { Accept: 'text/event-stream' },
+      signal,
+    });
+    if (!response.ok) await unwrap(response);
+    const runId = response.headers.get('X-Y-Point-Run-ID');
+    const after = Number(response.headers.get('X-Y-Point-After'));
+    if (!runId || !response.body || !Number.isSafeInteger(after)) {
+      throw new ApiError('运行事件流缺少运行标识', response.status, 0);
+    }
+    return { runId, after, frames: readFrames(response.body, runId) };
+  },
 };
 
 export const runApi = {
   cancel: (runId: string) => request<void>(`/runs/${runId}/cancel`, { method: 'POST' }),
-  /** 调用记录带类型（技能/工具/连接器/知识库）、耗时与失败原因，事件流里没有这些信息。 */
-  calls: (runId: string) => request<RunCall[]>(`/runs/${runId}/calls`),
-  approval: (runId: string) => request<Approval>(`/runs/${runId}/approval`),
-  decide: (runId: string, approvalId: string, decision: 'approve' | 'reject') =>
-    request<void>(`/runs/${runId}/approval/decision`, {
-      method: 'POST',
-      json: { decision, expected_approval_id: approvalId },
-    }),
-
-  /** 订阅运行事件（SSE）。按 sequence 续传；服务端在终态或空闲时关闭连接。 */
-  async *events(runId: string, after: number, signal: AbortSignal): AsyncGenerator<RunEvent> {
+  /** 观察已有运行：从游标之后回放并跟随实时事件，用于刷新页面或断线后恢复。 */
+  async *observe(runId: string, after: number, signal: AbortSignal): AsyncGenerator<RunFrame> {
     const response = await authorizedFetch(`/runs/${runId}/stream?after=${after}`, {
       headers: { Accept: 'text/event-stream' },
       signal,
@@ -237,11 +214,18 @@ export const runApi = {
     if (!response.ok || !response.body) {
       throw new ApiError('无法连接运行事件流', response.status, 0);
     }
-    for await (const chunk of XStream({ readableStream: response.body })) {
-      if (chunk.data) yield JSON.parse(chunk.data) as RunEvent;
-    }
+    yield* readFrames(response.body, runId);
   },
 };
+
+/** 解析 SSE：只取标准协议事件（无事件名），游标来自 id「业务运行ID:序号」。 */
+async function* readFrames(body: ReadableStream<Uint8Array>, runId: string) {
+  for await (const chunk of XStream({ readableStream: body })) {
+    if (!chunk.data || (chunk.event && chunk.event !== 'message')) continue;
+    const sequence = Number(String(chunk.id).slice(runId.length + 1));
+    yield { sequence, event: JSON.parse(chunk.data) as AGUIEvent };
+  }
+}
 
 export const artifactApi = {
   upload: (files: File[]) => {

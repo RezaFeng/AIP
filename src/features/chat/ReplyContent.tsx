@@ -4,18 +4,19 @@ import { ApprovalCard } from './ApprovalCard';
 import { FileChips } from './FileChip';
 import { failureLabel } from './labels';
 import { Markdown } from './Markdown';
-import type { Reply } from './reply';
+import { answerOf, type Reply } from './reply';
 import { RunProcess } from './RunProcess';
 import styles from './ReplyContent.module.css';
 
 export function ReplyContent({ reply }: { reply: Reply }) {
   const streaming = !terminalStates.has(reply.state);
+  const answer = answerOf(reply);
 
   return (
     <div className={styles.reply}>
       <RunProcess key={reply.runId} reply={reply} />
       {reply.approval && <ApprovalCard approval={reply.approval} />}
-      {reply.content && <Markdown content={reply.content} streaming={streaming} />}
+      {answer && <Markdown content={answer} streaming={streaming} />}
       {reply.state === 'cancelled' && <p className={styles.note}>已停止生成</p>}
       {(reply.state === 'failed' || reply.state === 'timed_out') && (
         <Alert

@@ -21,12 +21,13 @@ import {
   type ComponentRef,
 } from 'react';
 import { useNavigate } from 'react-router';
-import { artifactApi, type Artifact, type RunInput } from '@/api/chat';
+import { artifactApi, type Artifact } from '@/api/chat';
 import { FileTypeIcon } from '@/components/fileType';
 import { isAssistant } from './assistant';
 import { ModelPicker, type ModelOption } from './ModelPicker';
 import { useAgentCapabilities, useChatAgents, type AgentSummary } from './queries';
 import shared from '@/styles/shared.module.css';
+import type { ChatInput } from './submit';
 import styles from './Composer.module.css';
 
 interface Props {
@@ -34,7 +35,7 @@ interface Props {
   models: ModelOption[];
   modelId?: number;
   onModelChange: (id: number) => void;
-  onSend: (input: RunInput) => Promise<void>;
+  onSend: (input: ChatInput) => Promise<void>;
   running?: boolean;
   onCancel?: () => void;
   placeholder: string;
@@ -137,10 +138,9 @@ export function Composer(props: Props) {
     const uploaded = attached.flatMap((f) => (f.artifact ? [f.artifact] : []));
     try {
       await onSend({
-        input_text: value.trim(),
-        model_id: modelId,
-        artifact_ids: uploaded.map((a) => a.id),
-        context_artifact_ids: uploaded.filter((a) => !isImage(a)).map((a) => a.id),
+        text: value.trim(),
+        modelId,
+        files: uploaded.map((a) => ({ id: a.id, inContext: !isImage(a) })),
       });
       setText('');
       setFiles({});

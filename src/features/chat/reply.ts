@@ -1,117 +1,219 @@
-import { EventType, type AGUIEvent } from '@ag-ui/core';
-import { YPointEvent, type YPointMetadata } from '@/api/agui';
-import type { Approval, FileRef, Message, RunCall, RunState } from '@/api/chat';
+import { EventType, type ActivityMessage, type Message as AguiMessage } from '@ag-ui/core';
+import type {
+  CallKind,
+  CallStatus,
+  FileRef,
+  MessageDetail,
+  RunFrame,
+  RunState,
+  Thread,
+} from '@/api/chat';
 
-/** 一轮对话中 AI 回复的展示数据，来自历史消息或实时事件流。 */
+/** y-point 以 ACTIVITY_SNAPSHOT(y-point.call) 下发的能力调用状态。 */
+export interface CallActivity {
+  toolCallId: string;
+  name: string;
+  kind: CallKind;
+  status: CallStatus;
+  startedAt: number;
+  finishedAt?: number;
+  failureReason?: string;
+  summary?: string;
+}
+
+/** 处理过程的一步，按实际发生顺序排列：公开思考、中间说明、能力调用。 */
+export type Step =
+  | { kind: 'reasoning'; id: string; text: string; startedAt?: number; finishedAt?: number }
+  | { kind: 'text'; id: string; text: string }
+  | { kind: 'call'; id: string; call: CallActivity };
+
+/** 等待审批时的中断：回答审批需带上中断 ID。 */
+export interface Approval {
+  id: string;
+  actions: { name: string; resource_name?: string | null }[];
+}
+
+/** 一轮对话中 AI 回复的展示数据，来自公开历史或实时事件。 */
 export interface Reply {
   runId: string;
   state: RunState;
   failureCode: string | null;
-  content: string;
-  reasoning: string;
-  calls: RunCall[];
+  steps: Step[];
+  /** 作为回答展示的文本消息；其余文本消息属于过程中的说明。 */
+  answerId: string | null;
   artifacts: FileRef[];
   approval?: Approval;
+  /** 已处理的协议线游标，用于去重与续传。 */
+  cursor: number;
+}
+
+export interface Question {
+  id: string;
+  content: string;
+  attachments: FileRef[];
+  createTime: string;
 }
 
 export interface Turn {
   runId: string;
-  question: Message;
+  question: Question;
   reply: Reply;
 }
 
-/**
- * 按 run_id 把消息组成轮次。失败的轮次没有助手消息，
- * 其思考与调用记录挂在用户消息上，未完成的正文在 partial_content。
- */
-export function buildTurns(messages: Message[]): Turn[] {
-  const turns = new Map<string, { question?: Message; answer?: Message }>();
-  for (const message of messages) {
-    const turn = turns.get(message.run_id) ?? {};
-    turn[message.role === 'user' ? 'question' : 'answer'] = message;
-    turns.set(message.run_id, turn);
-  }
-  return [...turns].flatMap(([runId, { question, answer }]) => {
-    if (!question) return [];
-    const source = answer ?? question;
-    return [
-      {
-        runId,
-        question,
-        reply: {
-          runId,
-          state: source.run_state ?? 'completed',
-          failureCode: source.failure_code,
-          content: answer?.content || source.partial_content,
-          reasoning: source.reasoning_content,
-          calls: source.calls,
-          artifacts: answer?.artifacts ?? [],
-        },
-      },
-    ];
-  });
-}
-
-export const emptyReply = (runId: string, state: RunState): Reply => ({
+export const emptyReply = (runId: string): Reply => ({
   runId,
-  state,
+  state: 'queued',
   failureCode: null,
-  content: '',
-  reasoning: '',
-  calls: [],
+  steps: [],
+  answerId: null,
   artifacts: [],
+  cursor: 0,
 });
 
-const ypoint = (event: { metadata?: Record<string, unknown> }) =>
-  (event.metadata?.ypoint ?? {}) as YPointMetadata;
+export const answerOf = (reply: Reply) => {
+  const step = reply.steps.find((s) => s.id === reply.answerId);
+  return step?.kind === 'text' ? step.text : '';
+};
 
-/** 将一条 AG-UI 事件合并进实时回复。事件只是预览，终态后以历史消息为准。 */
-export function applyEvent(reply: Reply, event: AGUIEvent): Reply {
-  switch (event.type) {
-    case EventType.RUN_STARTED:
-      return reply.state === 'queued' ? { ...reply, state: 'running' } : reply;
-    case EventType.REASONING_MESSAGE_CONTENT:
-      return { ...reply, reasoning: reply.reasoning + event.delta };
-    case EventType.TEXT_MESSAGE_CONTENT:
-      return { ...reply, content: reply.content + event.delta };
-    case EventType.TOOL_CALL_START:
-      return {
-        ...reply,
-        calls: [
-          ...reply.calls,
-          {
-            call_id: event.toolCallId,
-            kind: 'tool',
-            name: event.toolCallName,
-            status: 'running',
-            elapsed_ms: null,
-            failure_reason: null,
-          },
-        ],
-      };
-    case EventType.TOOL_CALL_END: {
-      const failed = Boolean(ypoint(event).failureCode);
-      return {
-        ...reply,
-        calls: reply.calls.map((call) =>
-          call.call_id === event.toolCallId
-            ? { ...call, status: failed ? 'failed' : 'succeeded' }
-            : call,
-        ),
-      };
+/** 过程中展示的步骤：不含作为回答的文本，也不含空文本（仅承载工具调用的助手消息）。 */
+export const processSteps = (reply: Reply) =>
+  reply.steps.filter((s) => s.id !== reply.answerId && !(s.kind === 'text' && !s.text));
+
+/**
+ * 公开历史按用户消息切分为轮次：用户消息之后、下一条用户消息之前的消息都属于这一轮。
+ * 补充信息按 run_id 合并（旧数据的助手消息补充信息无法按消息 ID 对应）。
+ */
+export function buildTurns({ messages, messageDetails }: Thread): Turn[] {
+  const details = Object.values(messageDetails);
+  const turns: Turn[] = [];
+  for (const message of messages) {
+    if (message.role === 'user') {
+      const detail = messageDetails[message.id] as MessageDetail | undefined;
+      const runId = detail?.run_id ?? message.id;
+      turns.push({
+        runId,
+        question: {
+          id: message.id,
+          content: typeof message.content === 'string' ? message.content : '',
+          attachments: detail?.attachments ?? [],
+          createTime: detail?.create_time ?? '',
+        },
+        reply: {
+          ...emptyReply(runId),
+          state: detail?.run_state ?? 'completed',
+          failureCode: detail?.failure_code ?? null,
+          artifacts: details.filter((d) => d.run_id === runId).flatMap((d) => d.artifacts),
+        },
+      });
+    } else {
+      const turn = turns.at(-1);
+      if (turn) turn.reply = applyMessage(turn.reply, message);
     }
-    case EventType.CUSTOM:
-      if (event.name === YPointEvent.approvalRequired)
-        return { ...reply, state: 'waiting_for_approval' };
-      if (event.name === YPointEvent.approvalResolved) return { ...reply, state: 'running' };
-      if (event.name === YPointEvent.cancelRequested)
-        return { ...reply, state: 'cancel_requested' };
-      return reply;
-    case EventType.RUN_FINISHED:
-      return { ...reply, state: event.outcome?.type === 'cancelled' ? 'cancelled' : 'completed' };
-    case EventType.RUN_ERROR:
-      return { ...reply, state: ypoint(event).state ?? 'failed', failureCode: event.code ?? null };
+  }
+  return turns;
+}
+
+function applyMessage(reply: Reply, message: AguiMessage): Reply {
+  switch (message.role) {
+    case 'reasoning':
+      return {
+        ...reply,
+        steps: [...reply.steps, { kind: 'reasoning', id: message.id, text: message.content }],
+      };
+    case 'assistant': {
+      if (!message.content) return reply;
+      // 历史中最后一段助手文本即回答（失败时为未完成的回答）
+      const step: Step = { kind: 'text', id: message.id, text: message.content };
+      return { ...reply, steps: [...reply.steps, step], answerId: message.id };
+    }
+    case 'activity':
+      return isCallActivity(message) ? upsertCall(reply, message.id, message.content) : reply;
     default:
       return reply;
   }
 }
+
+const isCallActivity = (message: Pick<ActivityMessage, 'activityType' | 'content'>) =>
+  message.activityType === 'y-point.call';
+
+function upsertCall(reply: Reply, id: string, content: Record<string, unknown>): Reply {
+  const step: Step = { kind: 'call', id, call: content as unknown as CallActivity };
+  const exists = reply.steps.some((s) => s.id === id);
+  return {
+    ...reply,
+    steps: exists ? reply.steps.map((s) => (s.id === id ? step : s)) : [...reply.steps, step],
+  };
+}
+
+const appendText = (reply: Reply, id: string, delta: string): Reply => ({
+  ...reply,
+  steps: reply.steps.map((s) =>
+    s.id === id && s.kind !== 'call' ? { ...s, text: s.text + delta } : s,
+  ),
+});
+
+/** 合并一条实时事件。事件只是预览，运行结束后以公开历史为准。 */
+export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
+  if (sequence <= reply.cursor) return reply;
+  const next = { ...reply, cursor: sequence };
+  switch (event.type) {
+    case EventType.RUN_STARTED:
+      // 审批恢复会开启新的协议运行，之前的中断随之失效
+      return { ...next, state: 'running', approval: undefined };
+    case EventType.ACTIVITY_SNAPSHOT:
+      if (event.activityType === 'y-point.run') {
+        const { state } = event.content as { state: RunState };
+        return { ...next, state };
+      }
+      return isCallActivity(event) ? upsertCall(next, event.messageId, event.content) : next;
+    case EventType.REASONING_MESSAGE_START:
+      return {
+        ...next,
+        steps: [
+          ...next.steps,
+          { kind: 'reasoning', id: event.messageId, text: '', startedAt: event.timestamp },
+        ],
+      };
+    case EventType.REASONING_MESSAGE_END:
+      return {
+        ...next,
+        steps: next.steps.map((s) =>
+          s.id === event.messageId ? { ...s, finishedAt: event.timestamp } : s,
+        ),
+      };
+    case EventType.TEXT_MESSAGE_START:
+      // 新的文本先当作回答预览；若随后发起工具调用，则它只是过程中的说明
+      return {
+        ...next,
+        steps: [...next.steps, { kind: 'text', id: event.messageId, text: '' }],
+        answerId: event.messageId,
+      };
+    case EventType.REASONING_MESSAGE_CONTENT:
+    case EventType.TEXT_MESSAGE_CONTENT:
+      return appendText(next, event.messageId, event.delta);
+    case EventType.TOOL_CALL_START:
+      return { ...next, answerId: null };
+    case EventType.CUSTOM:
+      if (event.name === 'y-point.answer') {
+        return { ...next, answerId: (event.value as { messageId: string }).messageId };
+      }
+      return next;
+    case EventType.RUN_FINISHED: {
+      const outcome = event.outcome;
+      if (outcome?.type === 'interrupt') {
+        const [interrupt] = outcome.interrupts;
+        const { actions } = interrupt.metadata as { actions: Approval['actions'] };
+        return { ...next, state: 'waiting_for_approval', approval: { id: interrupt.id, actions } };
+      }
+      return { ...next, state: outcome?.type === 'cancelled' ? 'cancelled' : 'completed' };
+    }
+    case EventType.RUN_ERROR:
+      return { ...next, state: 'failed', failureCode: event.code ?? null };
+    default:
+      return next;
+  }
+}
+
+/** 本次协议流的最后一个事件：成功、取消、失败，或因审批中断。 */
+export const endsStream = ({ event }: RunFrame) =>
+  event.type === EventType.RUN_FINISHED || event.type === EventType.RUN_ERROR;
