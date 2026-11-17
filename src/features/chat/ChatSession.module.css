@@ -13,7 +13,7 @@
 .composer {
   position: relative;
   width: 100%;
-  max-width: 808px;
+  max-width: calc(var(--nw-content-width) + 48px);
   padding: 0 24px 20px;
   margin: 0 auto;
   box-sizing: border-box;
@@ -38,7 +38,7 @@
   display: flex;
   flex-direction: column;
   gap: 32px;
-  max-width: 760px;
+  max-width: var(--nw-content-width);
   padding: 28px 16px;
   margin: 0 auto;
 }

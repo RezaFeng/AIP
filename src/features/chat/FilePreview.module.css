@@ -89,6 +89,66 @@
   background: var(--ant-color-border);
 }
 
+.scale {
+  min-width: 48px;
+  font-size: var(--ant-font-size-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 恢复按钮在 100% 时不可点，但仍是正常的比例文字 */
+.scale:disabled {
+  color: var(--ant-color-text);
+  cursor: default;
+}
+
+.searchBox {
+  position: absolute;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  background: var(--fp-dock-bg);
+  border-radius: 999px;
+  box-shadow: var(--fp-dock-shadow);
+  backdrop-filter: blur(12px);
+}
+
+.sideDock {
+  top: 50%;
+  right: 16px;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px;
+  transform: translateY(-50%);
+}
+
+.zoomDock {
+  right: 16px;
+  bottom: 16px;
+  gap: 2px;
+  height: 44px;
+  padding: 0 6px 0 14px;
+  box-sizing: border-box;
+}
+
+.zoomDock[data-raised='true'] {
+  bottom: 60px;
+}
+
+.format {
+  padding-inline-end: 6px;
+  font-size: var(--ant-font-size-sm);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--ant-color-text-secondary);
+}
+
+.divider {
+  width: 1px;
+  height: 18px;
+  margin: 0 4px;
+  background: var(--ant-color-border);
+}
+
 .floatButton {
   display: grid;
   place-items: center;

@@ -1,29 +1,10 @@
 .trigger {
-  display: inline-flex;
-  gap: 6px;
-  align-items: center;
   max-width: 260px;
-  height: 32px;
-  padding: 0 10px;
-  font: inherit;
-  font-size: var(--ant-font-size);
-  color: var(--ant-color-text);
-  cursor: pointer;
-  background: transparent;
-  border: 0;
-  border-radius: var(--ant-border-radius-lg);
-  transition: background var(--ant-motion-duration-mid);
-}
-
-.trigger:hover,
-.trigger[aria-expanded='true'] {
-  background: var(--ant-color-bg-layout);
 }
 
 .model {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  composes: ellipsis from '@/styles/shared.module.css';
+  min-width: 0;
 }
 
 .level {
@@ -37,7 +18,7 @@
   transition: transform var(--ant-motion-duration-mid);
 }
 
-.trigger[aria-expanded='false'] .chevron {
+.trigger[data-open='false'] .chevron {
   transform: rotate(180deg);
 }
 

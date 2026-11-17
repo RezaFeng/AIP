@@ -26,6 +26,7 @@ import { FileTypeIcon } from '@/components/fileType';
 import { isAssistant } from './assistant';
 import { ModelPicker, type ModelOption } from './ModelPicker';
 import { useAgentCapabilities, useChatAgents, type AgentSummary } from './queries';
+import shared from '@/styles/shared.module.css';
 import styles from './Composer.module.css';
 
 interface Props {
@@ -169,16 +170,17 @@ export function Composer(props: Props) {
           <div className={styles.footer}>
             <Dropdown menu={menu} trigger={['click']} placement="topLeft">
               <Button
-                type="text"
+                color="default"
+                variant="filled"
                 icon={<Plus size={18} />}
                 aria-label="更多能力"
-                className={styles.plus}
               />
             </Dropdown>
             {showWorkspace && (
               <Button
                 size="small"
-                className={styles.workspace}
+                color="default"
+                variant="filled"
                 icon={<Folder size={14} />}
                 onClick={() => message.info('工作区暂未开放')}
               >
@@ -208,7 +210,7 @@ function FileToken({ id }: { id: string }) {
   const token = (
     <span className={styles.token} data-status={file.status}>
       {file.status === 'uploading' ? (
-        <LoaderCircle size={14} className={styles.spin} />
+        <LoaderCircle size={14} className={shared.spin} />
       ) : (
         <FileTypeIcon name={file.name} size={14} />
       )}

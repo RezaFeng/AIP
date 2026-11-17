@@ -13,14 +13,12 @@
 }
 
 .title {
+  composes: ellipsis from '@/styles/shared.module.css';
   flex: 1;
   min-width: 0;
   margin: 0;
-  overflow: hidden;
   font-size: var(--ant-font-size-lg);
   font-weight: 600;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 @media (max-width: 767px) {

@@ -10,7 +10,7 @@
 /* 组件样式均以 .ant-bubble(-list) 为前缀，自定义类名同样加 .list 一级以覆盖 */
 .list .scroll {
   box-sizing: border-box;
-  padding: 28px max(16px, calc((100% - 760px) / 2)) 40px;
+  padding: 28px max(16px, calc((100% - var(--nw-content-width)) / 2)) 40px;
 }
 
 .bubble {
@@ -48,8 +48,7 @@
 
 /* 操作栏悬停显示；最后一条（最新回答）常驻，滚动内容区内只有气泡 */
 .hoverFooter {
-  opacity: 0;
-  transition: opacity var(--ant-motion-duration-mid);
+  composes: reveal from '@/styles/shared.module.css';
 }
 
 .bubble:hover .hoverFooter,
@@ -84,12 +83,6 @@
   from {
     opacity: 0;
     transform: translateY(8px);
-  }
-}
-
-@media (hover: none) {
-  .hoverFooter {
-    opacity: 1;
   }
 }
 

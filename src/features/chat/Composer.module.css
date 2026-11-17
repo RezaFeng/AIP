@@ -4,18 +4,6 @@
   align-items: center;
 }
 
-.plus {
-  background: var(--ant-color-bg-layout);
-}
-
-.workspace {
-  display: inline-flex;
-  align-items: center;
-  color: var(--ant-color-text-secondary);
-  background: var(--ant-color-bg-layout);
-  border: 0;
-}
-
 .spacer {
   flex: 1;
 }
@@ -60,14 +48,4 @@
 .token[data-status='error'] {
   color: var(--ant-color-error);
   text-decoration: line-through;
-}
-
-.spin {
-  animation: token-spin 0.9s linear infinite;
-}
-
-@keyframes token-spin {
-  to {
-    transform: rotate(360deg);
-  }
 }

@@ -45,28 +45,10 @@
   color: var(--ant-color-text-secondary);
 }
 
+/* 在纵向布局中按内容宽度靠左，不拉伸 */
 .back,
 .archived {
-  display: inline-flex;
-  gap: 6px;
-  align-items: center;
-  padding: 4px;
-  font: inherit;
-  font-size: var(--ant-font-size-sm);
-  color: var(--ant-color-text-secondary);
-  cursor: pointer;
-  background: none;
-  border: 0;
-}
-
-.back {
-  font-size: var(--ant-font-size);
-  color: var(--ant-color-text);
-}
-
-.archived:hover,
-.back:hover {
-  color: var(--ant-color-primary);
+  align-self: flex-start;
 }
 
 .item {

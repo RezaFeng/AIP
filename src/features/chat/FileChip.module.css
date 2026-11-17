@@ -5,6 +5,7 @@
 }
 
 .chip {
+  composes: surface from '@/styles/shared.module.css';
   display: flex;
   gap: 10px;
   align-items: center;
@@ -13,8 +14,6 @@
   padding: 8px 8px 8px 10px;
   cursor: pointer;
   background: var(--ant-color-bg-container);
-  border: 1px solid var(--ant-color-border);
-  border-radius: var(--ant-border-radius-lg);
   transition:
     border-color var(--ant-motion-duration-mid),
     box-shadow var(--ant-motion-duration-mid),
@@ -54,10 +53,8 @@
 }
 
 .name {
-  overflow: hidden;
+  composes: ellipsis from '@/styles/shared.module.css';
   font-weight: 500;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .sub {
@@ -66,21 +63,14 @@
 }
 
 .actions {
+  composes: reveal from '@/styles/shared.module.css';
   display: flex;
   flex: none;
-  opacity: 0;
-  transition: opacity var(--ant-motion-duration-mid);
 }
 
 .chip:hover .actions,
 .chip:focus-within .actions {
   opacity: 1;
-}
-
-@media (hover: none) {
-  .actions {
-    opacity: 1;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -181,14 +181,15 @@ function DocumentView({ source, file: ref, stage, download, onRetry }: DocumentV
                 <ZoomOut size={17} />
               </FloatButton>
               <Tooltip title="恢复 100%">
-                <button
-                  type="button"
+                <Button
+                  type="text"
+                  size="small"
                   className={styles.scale}
                   disabled={!zoom.canReset}
                   onClick={() => viewer.current?.resetZoom()}
                 >
                   {Math.round(zoom.scale * 100)}%
-                </button>
+                </Button>
               </Tooltip>
               <FloatButton
                 title="放大"
@@ -220,16 +221,15 @@ interface FloatButtonProps {
 function FloatButton({ title, active, disabled, onClick, children }: FloatButtonProps) {
   return (
     <Tooltip title={title} placement="left">
-      <button
-        type="button"
-        className={styles.floatButton}
-        data-active={active}
+      <Button
+        shape="circle"
+        color={active ? 'primary' : 'default'}
+        variant={active ? 'filled' : 'text'}
+        icon={children}
         disabled={disabled}
         aria-label={title}
         onClick={onClick}
-      >
-        {children}
-      </button>
+      />
     </Tooltip>
   );
 }

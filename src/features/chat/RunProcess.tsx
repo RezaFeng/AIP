@@ -14,6 +14,7 @@ import { terminalStates, type CallKind, type CallStatus } from '@/api/chat';
 import { LoadingDots } from '@/components/LoadingDots';
 import { callKindLabels, callLabel, runStateLabels } from './labels';
 import type { Reply } from './reply';
+import shared from '@/styles/shared.module.css';
 import styles from './RunProcess.module.css';
 
 type StepStatus = 'running' | 'done' | 'failed';
@@ -155,7 +156,7 @@ function StepIcon({ icon: Icon, status, hint }: StepIconProps) {
   return (
     <span className={styles.stepIcon} data-status={status} title={hint}>
       {status === 'running' ? (
-        <LoaderCircle size={15} className={styles.spin} />
+        <LoaderCircle size={15} className={shared.spin} />
       ) : (
         <Icon size={15} />
       )}

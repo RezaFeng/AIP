@@ -29,18 +29,13 @@
   min-width: 0;
 }
 
-.name,
-.role {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .name {
+  composes: ellipsis from '@/styles/shared.module.css';
   color: var(--ant-color-text);
 }
 
 .role {
+  composes: ellipsis from '@/styles/shared.module.css';
   font-size: var(--ant-font-size-sm);
   color: var(--ant-color-text-secondary);
 }

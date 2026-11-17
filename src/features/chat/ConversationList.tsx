@@ -52,9 +52,14 @@ export function ConversationList() {
       />
 
       {archived ? (
-        <button type="button" className={styles.back} onClick={() => setArchived(false)}>
-          <ArrowLeft size={14} /> 已归档对话
-        </button>
+        <Button
+          type="text"
+          icon={<ArrowLeft size={16} />}
+          className={styles.back}
+          onClick={() => setArchived(false)}
+        >
+          已归档对话
+        </Button>
       ) : (
         <>
           <Segmented
@@ -103,9 +108,15 @@ export function ConversationList() {
       </div>
 
       {!archived && (
-        <button type="button" className={styles.archived} onClick={() => setArchived(true)}>
-          <Archive size={14} /> 已归档对话
-        </button>
+        <Button
+          type="text"
+          size="small"
+          icon={<Archive size={14} />}
+          className={styles.archived}
+          onClick={() => setArchived(true)}
+        >
+          已归档对话
+        </Button>
       )}
     </aside>
   );

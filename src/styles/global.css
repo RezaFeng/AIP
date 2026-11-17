@@ -1,5 +1,5 @@
 /*
- * 原型中 antd token 之外的品牌色，命名沿用原型变量 nw-*。
+ * 原型中 antd token 之外的设计变量（品牌色、阅读宽度等），命名沿用原型变量 nw-*。
  * 与 antd token 同值的颜色直接用 --ant-*（挂在应用根节点上，:root 上取不到）。
  * nav-active-bg、type-accent 与 antdConfig 中 Menu 的选中色一致。
  */
@@ -9,6 +9,8 @@
   --nw-avatar-bg: #e1e9f9;
   --nw-surface-muted: #f7f9fd;
   --nw-folder: #8c9bb0;
+  /* 对话内容（消息、输入框）的阅读宽度 */
+  --nw-content-width: 760px;
   --nw-scrollbar: #d5dde8;
   --nw-scrollbar-hover: #b8c4d4;
 }

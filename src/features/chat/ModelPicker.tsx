@@ -1,5 +1,6 @@
-import { App, Dropdown, type MenuProps } from 'antd';
+import { App, Button, Dropdown, type MenuProps } from 'antd';
 import { Check, ChevronUp } from 'lucide-react';
+import { useState } from 'react';
 import type { AgentSummary } from './queries';
 import { reasoningLabels, useReasoning, type ReasoningLevel } from './reasoning';
 import styles from './ModelPicker.module.css';
@@ -27,6 +28,7 @@ export function ModelPicker({ agent, models, modelId, onModelChange, disabled }:
   const { message } = App.useApp();
   const reasoning = useReasoning(agent);
   const current = models.find((m) => m.id === modelId);
+  const [open, setOpen] = useState(false);
 
   const checked = (label: string, on: boolean) => (
     <span className={styles.option}>
@@ -80,14 +82,26 @@ export function ModelPicker({ agent, models, modelId, onModelChange, disabled }:
   ];
 
   return (
-    <Dropdown menu={{ items }} trigger={['click']} placement="topRight" disabled={disabled}>
-      <button type="button" className={styles.trigger}>
+    <Dropdown
+      menu={{ items }}
+      trigger={['click']}
+      placement="topRight"
+      disabled={disabled}
+      open={open}
+      onOpenChange={setOpen}
+    >
+      <Button
+        type="text"
+        className={styles.trigger}
+        data-open={open}
+        iconPlacement="end"
+        icon={<ChevronUp size={14} className={styles.chevron} />}
+      >
         <span className={styles.model}>{current?.label ?? '选择模型'}</span>
         {reasoning.level && (
           <span className={styles.level}>{reasoningLabels[reasoning.level]}</span>
         )}
-        <ChevronUp size={14} className={styles.chevron} />
-      </button>
+      </Button>
     </Dropdown>
   );
 }

@@ -38,7 +38,7 @@
 
 .composer {
   width: 100%;
-  max-width: 740px;
+  max-width: var(--nw-content-width);
   margin-top: 16px;
 }
 

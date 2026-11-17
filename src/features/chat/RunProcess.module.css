@@ -3,10 +3,9 @@
  * 摘要行与步骤行使用同一套左右内边距和图标框，保证图标纵向对齐。
  */
 .process {
+  composes: surface from '@/styles/shared.module.css';
   margin-bottom: 16px;
   background: var(--nw-surface-muted);
-  border: 1px solid var(--ant-color-border);
-  border-radius: var(--ant-border-radius-lg);
   transition: border-color var(--ant-motion-duration-mid);
 }
 
@@ -31,11 +30,9 @@
 }
 
 .text {
+  composes: ellipsis from '@/styles/shared.module.css';
   flex: 1;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .live {
@@ -141,10 +138,6 @@
   color: var(--ant-color-error);
 }
 
-.spin {
-  animation: spin 0.9s linear infinite;
-}
-
 .label {
   display: inline-flex;
   gap: 8px;
@@ -170,10 +163,4 @@
   white-space: pre-wrap;
   background: var(--ant-color-bg-container);
   border-radius: var(--ant-border-radius);
-}
-
-@keyframes spin {
-  to {
-    transform: rotate(360deg);
-  }
 }

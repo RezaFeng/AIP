@@ -55,6 +55,10 @@
   min-width: 0;
 }
 
+.remove {
+  composes: reveal from '@/styles/shared.module.css';
+}
+
 .tabs .remove {
   display: grid;
   place-items: center;
@@ -63,7 +67,6 @@
   margin: 0;
   color: var(--ant-color-text-quaternary);
   border-radius: var(--ant-border-radius-sm);
-  opacity: 0;
 }
 
 .tab:hover .remove,
@@ -75,12 +78,6 @@
 .tabs .remove:hover {
   color: var(--ant-color-text);
   background: var(--ant-color-bg-text-hover);
-}
-
-@media (hover: none) {
-  .tabs .remove {
-    opacity: 1;
-  }
 }
 
 /* 内容区撑满剩余高度（表格、PDF 等预览需要确定的高度）；holder 没有语义插槽 */
@@ -112,10 +109,8 @@
 }
 
 .tabText {
+  composes: ellipsis from '@/styles/shared.module.css';
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .folder {

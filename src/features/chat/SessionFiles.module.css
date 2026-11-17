@@ -14,13 +14,11 @@
 }
 
 .path {
+  composes: ellipsis from '@/styles/shared.module.css';
   flex: 1;
   min-width: 0;
-  overflow: hidden;
   font-size: var(--ant-font-size-sm);
   color: var(--ant-color-text-tertiary);
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .tree {
@@ -53,11 +51,9 @@
 }
 
 .name {
+  composes: ellipsis from '@/styles/shared.module.css';
   flex: 1;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .count,
@@ -68,18 +64,11 @@
 }
 
 .size {
-  opacity: 0;
-  transition: opacity var(--ant-motion-duration-mid);
+  composes: reveal from '@/styles/shared.module.css';
 }
 
 .row:hover .size {
   opacity: 1;
-}
-
-@media (hover: none) {
-  .size {
-    opacity: 1;
-  }
 }
 
 .empty {
