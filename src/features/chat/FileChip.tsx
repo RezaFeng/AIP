@@ -3,6 +3,7 @@ import { Button, Tooltip } from 'antd';
 import { Download, Eye } from 'lucide-react';
 import type { FileRef } from '@/api/chat';
 import { fileType, FileTypeIcon } from '@/components/fileType';
+import { formatBytes } from '@/utils/format';
 import { useChatActions } from './chatContext';
 import styles from './FileChip.module.css';
 
@@ -19,7 +20,7 @@ const cardStyles: FileCardProps['styles'] = {
 };
 
 /** 消息中的文件：点击预览，悬停显示预览与下载。 */
-export function FileChip({ file }: { file: FileRef }) {
+function FileChip({ file }: { file: FileRef }) {
   const { previewFile, downloadFile } = useChatActions();
   const { label, color } = fileType(file.filename);
 
@@ -36,13 +37,12 @@ export function FileChip({ file }: { file: FileRef }) {
         // 文件需要鉴权才能读取，图片也按文件展示，点击后在文件栏预览
         type="file"
         name={file.filename}
-        byte={file.byte_size}
         icon={
           <span className={styles.icon} style={{ color, background: `${color}14` }}>
             <FileTypeIcon name={file.filename} size={18} />
           </span>
         }
-        description={({ size }) => (file.available ? `${label} · ${size}` : '文件已失效')}
+        description={file.available ? `${label} · ${formatBytes(file.byte_size)}` : '文件已失效'}
         styles={cardStyles}
       />
       {file.available && (

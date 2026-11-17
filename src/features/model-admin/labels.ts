@@ -1,4 +1,5 @@
 import type { Capability, Model } from '@/api/models';
+import { formatCompact } from '@/utils/format';
 
 export const capabilityLabels: Record<Capability, string> = {
   text: '文本',
@@ -48,19 +49,8 @@ export function modelType({ capabilities }: Pick<Model, 'capabilities'>): ModelT
 export const unverifiedCapabilities = (model: Model) =>
   model.capabilities.filter((c) => !model.verified_capabilities.includes(c));
 
-export function formatTokens(value: number | null) {
-  if (!value) return '—';
-  if (value >= 1_000_000) return `${+(value / 1_000_000).toFixed(1)}M`;
-  if (value >= 1000) return `${Math.round(value / 1000)}K`;
-  return String(value);
-}
-
-export function formatCheckedAt(timestamp: number) {
-  const date = new Date(timestamp);
-  const time = date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
-  if (date.toDateString() === new Date().toDateString()) return `今天 ${time}`;
-  return `${date.toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' })} ${time}`;
-}
+/** 上下文长度：128000 → “128K”，未设置时为“—”。 */
+export const formatContextLength = (value: number | null) => (value ? formatCompact(value) : '—');
 
 /** 后端没有组织授权，启用的模型对全部用户可见。 */
 export const availabilityLabel = (model: Model) => (model.status === 1 ? '全部组织' : '尚未分配');

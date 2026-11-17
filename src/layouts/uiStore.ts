@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 
-export type ChatPanel = 'conversations' | 'workspace';
+type ChatPanel = 'conversations' | 'workspace';
 
 /** 推理强度目前仅为前端偏好（后端只有开启/关闭），按智能体记忆。 */
 export type ReasoningStrength = 'low' | 'medium' | 'high';

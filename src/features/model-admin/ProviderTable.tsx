@@ -4,7 +4,8 @@ import { useState } from 'react';
 import { providerApi, type Model, type Provider } from '@/api/models';
 import { useAction } from '@/hooks/useAction';
 import { ResponsiveTable, type ResponsiveColumn } from '@/components/ResponsiveTable';
-import { failureLabel, formatCheckedAt } from './labels';
+import { formatTime } from '@/utils/format';
+import { failureLabel } from './labels';
 import { useModelAdminCache, useProviderKinds, useProviderTests } from './queries';
 import { TestStatus } from './TestStatus';
 import styles from './ModelManagementPage.module.css';
@@ -95,7 +96,7 @@ export function ProviderTable({ providers, models, loading, onEdit, onImport }: 
     {
       key: 'checkedAt',
       title: '最近检测',
-      render: (_, p) => (p.checkedAt ? formatCheckedAt(p.checkedAt) : '—'),
+      render: (_, p) => (p.checkedAt ? formatTime(p.checkedAt) : '—'),
     },
     {
       key: 'actions',

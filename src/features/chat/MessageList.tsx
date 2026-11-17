@@ -14,7 +14,8 @@ import {
 import { terminalStates } from '@/api/chat';
 import { useChatActions } from './chatContext';
 import { FileChips } from './FileChip';
-import { formatMessageTime, formatTokens } from './format';
+import { formatTime } from '@/utils/format';
+import { formatTokens } from './format';
 import { useLiveReply, useLiveRuns } from './liveRuns';
 import { answerOf, isWaiting, type Reply, type Turn } from './reply';
 import { ReplyContent } from './ReplyContent';
@@ -200,7 +201,7 @@ const QuestionActions = memo(function QuestionActions({ turn }: { turn: Turn }) 
   return (
     <div className={styles.footer}>
       {turn.question.createTime && (
-        <time className={styles.time}>{formatMessageTime(turn.question.createTime)}</time>
+        <time className={styles.time}>{formatTime(turn.question.createTime)}</time>
       )}
       <Actions
         items={[
@@ -243,9 +244,7 @@ const AnswerActions = memo(function AnswerActions({ reply, turn }: { reply: Repl
           用量 {formatTokens(reply.totalTokens)}
         </span>
       )}
-      {reply.finishedAt && (
-        <time className={styles.time}>{formatMessageTime(reply.finishedAt)}</time>
-      )}
+      {reply.finishedAt && <time className={styles.time}>{formatTime(reply.finishedAt)}</time>}
     </div>
   );
 });

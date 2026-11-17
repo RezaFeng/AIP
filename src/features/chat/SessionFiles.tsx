@@ -2,7 +2,8 @@ import { Button, Dropdown, Empty, Tooltip, Tree } from 'antd';
 import { Download, Eye, FolderClosed, FolderOpen, RefreshCw } from 'lucide-react';
 import { useState } from 'react';
 import type { FileRef } from '@/api/chat';
-import { FileTypeIcon, formatBytes } from '@/components/fileType';
+import { FileTypeIcon } from '@/components/fileType';
+import { formatBytes } from '@/utils/format';
 import styles from './SessionFiles.module.css';
 
 interface Props {

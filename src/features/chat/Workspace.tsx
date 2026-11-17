@@ -65,7 +65,7 @@ export function useWorkspaceTabs() {
   };
 }
 
-export type WorkspaceTabs = ReturnType<typeof useWorkspaceTabs>;
+type WorkspaceTabs = ReturnType<typeof useWorkspaceTabs>;
 
 /** 胶囊式标签：透明底、紧凑内边距（高度见样式）。 */
 const tabsTheme = {

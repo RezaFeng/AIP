@@ -1,7 +1,7 @@
 import { Button, Checkbox } from 'antd';
 import { Pencil } from 'lucide-react';
 import type { ModelParams } from '@/api/models';
-import { capabilityLabels, formatTokens } from './labels';
+import { capabilityLabels, formatContextLength } from './labels';
 import type { TestOutcome } from './testing';
 import { TestStatus } from './TestStatus';
 import styles from './ModelCard.module.css';
@@ -33,7 +33,7 @@ export function ModelCard({
 }: Props) {
   const summary = [
     ...params.capabilities.map((c) => capabilityLabels[c]),
-    ...(params.context_window ? [`上下文 ${formatTokens(params.context_window)}`] : []),
+    ...(params.context_window ? [`上下文 ${formatContextLength(params.context_window)}`] : []),
   ].join(' · ');
 
   return (

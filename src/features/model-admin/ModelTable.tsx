@@ -7,7 +7,7 @@ import { ResponsiveTable, type ResponsiveColumn } from '@/components/ResponsiveT
 import {
   availabilityLabel,
   capabilityLabels,
-  formatTokens,
+  formatContextLength,
   modelType,
   modelTypeLabels,
   unverifiedCapabilities,
@@ -129,7 +129,7 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
         );
       },
     },
-    { key: 'context', title: '上下文', render: (_, m) => formatTokens(m.context_window) },
+    { key: 'context', title: '上下文', render: (_, m) => formatContextLength(m.context_window) },
     {
       key: 'status',
       title: '状态',

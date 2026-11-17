@@ -35,9 +35,3 @@ export function FileTypeIcon({ name, size = 16 }: { name: string; size?: number 
   const { icon: Icon, color } = fileType(name);
   return <Icon size={size} color={color} strokeWidth={1.8} aria-hidden />;
 }
-
-export function formatBytes(bytes: number) {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-}

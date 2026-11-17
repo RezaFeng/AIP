@@ -7,7 +7,7 @@ const RECONNECT_DELAY = 1500;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** 从游标之后读取事件；首次提交直接读 POST 返回的流，断线后改为观察流续传。 */
-export type FrameSource = (cursor: number, signal: AbortSignal) => AsyncIterable<RunFrame>;
+type FrameSource = (cursor: number, signal: AbortSignal) => AsyncIterable<RunFrame>;
 
 /**
  * 各会话正在进行的运行（按会话 ID）。跟随不依赖页面：切换到其他对话后仍在后台读到结束，

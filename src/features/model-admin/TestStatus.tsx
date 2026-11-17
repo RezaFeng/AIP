@@ -1,7 +1,7 @@
 import { Spin, Tag } from 'antd';
 import styles from './TestStatus.module.css';
 
-export type TestStatusKind = 'testing' | 'passed' | 'failed' | 'neutral';
+type TestStatusKind = 'testing' | 'passed' | 'failed' | 'neutral';
 
 const tagColors = { passed: 'success', failed: 'error', neutral: undefined } as const;
 

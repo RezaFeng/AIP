@@ -149,34 +149,6 @@
   background: var(--ant-color-border);
 }
 
-.floatButton {
-  display: grid;
-  place-items: center;
-  width: 34px;
-  height: 34px;
-  padding: 0;
-  color: var(--ant-color-text-secondary);
-  cursor: pointer;
-  background: transparent;
-  border: 0;
-  border-radius: 50%;
-  transition:
-    background var(--ant-motion-duration-mid),
-    color var(--ant-motion-duration-mid);
-}
-
-.floatButton:hover:not(:disabled),
-.floatButton[data-active='true'] {
-  color: var(--ant-color-primary);
-  background: var(--ant-color-primary-bg);
-}
-
-.floatButton:disabled {
-  color: var(--ant-color-text-quaternary);
-  cursor: not-allowed;
-}
-
-.floatButton:focus-visible,
 .scale:focus-visible {
   outline: 2px solid var(--ant-color-primary-border);
   outline-offset: 1px;
