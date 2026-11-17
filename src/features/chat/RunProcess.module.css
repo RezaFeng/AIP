@@ -164,7 +164,7 @@
   overflow-y: auto;
   padding: 8px 12px;
   margin: 0;
-  font-size: var(--ant-font-size);
+  font-size: var(--ant-font-size-sm);
   line-height: 1.75;
   color: var(--ant-color-text-secondary);
   white-space: pre-wrap;
