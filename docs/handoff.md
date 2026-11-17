@@ -37,7 +37,7 @@
 
 **第 4 步剩余审查项已完成**（2026-11-17 夜）：写操作统一为 `src/hooks/useAction.ts`（基于 useMutation，表格与会话菜单使用；三个抽屉直接用 useMutation 取代手写 saving）；测试状态统一为 `model-admin/TestStatus.tsx`；Composer 发送后用 `sender.clear()`；`useAgentCapabilities` 与 `useAgentDetail` 共用智能体查询（`agentQuery`，缓存 5 分钟），技能、连接器列表独立缓存；Blob 保存统一为 `download.ts` 的 `saveBlob`。实测中顺带修复：发送不再等待历史刷新（输入框约 0.8s 清空），发送后同时刷新会话列表（避免列表中的会话版本过期导致重命名 409）。
 
-**第 5 步组件替换已完成**（2026-11-17 夜）：消息文件卡片改用 FileCard（悬停遮罩提供预览/下载，统一 `type="file"`，因文件需鉴权无法直接作图片 src）；RunProcess 的进行中/失败/中断改用 ThoughtChain `status`（成功保留类型图标，图标位统一 24px）；Mermaid 语法错误提示改用 Alert banner；模型管理空状态改用 Empty；停用确认与移动端卡片字段改用 Descriptions；外壳改用 Layout + Layout.Sider（主题 token `Layout.bodyBg` / `lightSiderBg`），SideNav 只负责内容。
+**第 5 步组件替换已完成**（2026-11-17 夜）：消息文件卡片内部用 FileCard 显示图标、文件名与说明（语义化 styles 去掉自带灰底与宽度，统一 `type="file"`），卡片外观、整卡点击与右侧悬停操作由外层负责（用户否决了 FileCard 遮罩式操作）；RunProcess 的进行中/失败/中断改用 ThoughtChain `status`（成功保留类型图标，图标位统一 24px）；Mermaid 语法错误提示改用 Alert banner；模型管理空状态改用 Empty；停用确认与移动端卡片字段改用 Descriptions；外壳改用 Layout + Layout.Sider（主题 token `Layout.bodyBg` / `lightSiderBg`），SideNav 只负责内容。
 
 **之后**：代码审查整改全部完成，回到交付顺序第 5 步“连接器”（先读 ADR 0002）。
 
