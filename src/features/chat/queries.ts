@@ -23,6 +23,8 @@ export const chatKeys = {
   thread: (id: string) => ['thread', id],
   models: (id: string) => ['session-models', id],
   agent: (id: number) => ['agent', id],
+  skills: ['skills'],
+  tools: ['user-tools'],
 };
 
 /** 当前用户可对话的全部智能体：南枢助手 + 我创建的 + 共享给我的。 */
@@ -103,33 +105,39 @@ export function useChatCache() {
   );
 }
 
+/**
+ * 智能体完整配置的查询：在本应用中修改配置时会写回缓存，因此可以较长时间复用，
+ * 模型选择器、能力列表在不同页面挂载时不重复请求。
+ */
+const agentQuery = (id: number) => ({
+  queryKey: chatKeys.agent(id),
+  queryFn: () => agentApi.get(id),
+  staleTime: 5 * 60_000,
+});
+
 /** 自己的智能体（含南枢助手）的完整配置；共享来的智能体不可读取。 */
 export const useAgentDetail = (agent: AgentSummary) =>
-  useQuery({
-    queryKey: chatKeys.agent(agent.id),
-    queryFn: () => agentApi.get(agent.id),
-    enabled: !agent.shared,
-  });
+  useQuery({ ...agentQuery(agent.id), enabled: !agent.shared });
 
-/** 当前 AI员工绑定的技能与连接器名称（只读展示）。 */
+/**
+ * 当前 AI员工绑定的技能与连接器名称（只读展示）。
+ * 智能体配置与 useAgentDetail 共用缓存；技能、连接器列表各自缓存，换智能体时不重复请求。
+ */
 export function useAgentCapabilities(agentId: number, owned: boolean) {
-  return useQuery({
-    queryKey: ['agent-capabilities', agentId],
-    enabled: owned,
-    queryFn: async () => {
-      const [agent, skills, tools] = await Promise.all([
-        agentApi.get(agentId),
-        skillApi.list(),
-        toolApi.userTools(),
-      ]);
-      return {
-        skills: skills.filter((s) => agent.skill_ids.includes(s.id)).map((s) => s.name),
-        connectors: tools
-          .filter((t) => t.kind === 'mcp' && agent.tool_ids.includes(t.id))
-          .map((t) => t.name),
-      };
-    },
-  });
+  const agent = useQuery({ ...agentQuery(agentId), enabled: owned });
+  const skills = useQuery({ queryKey: chatKeys.skills, queryFn: skillApi.list, enabled: owned });
+  const tools = useQuery({ queryKey: chatKeys.tools, queryFn: toolApi.userTools, enabled: owned });
+
+  return useMemo(() => {
+    if (!agent.data || !skills.data || !tools.data) return undefined;
+    const { skill_ids, tool_ids } = agent.data;
+    return {
+      skills: skills.data.filter((s) => skill_ids.includes(s.id)).map((s) => s.name),
+      connectors: tools.data
+        .filter((t) => t.kind === 'mcp' && tool_ids.includes(t.id))
+        .map((t) => t.name),
+    };
+  }, [agent.data, skills.data, tools.data]);
 }
 
 export const useAvailableModels = () =>

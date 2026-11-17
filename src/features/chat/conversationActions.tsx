@@ -1,26 +1,29 @@
 import { App, Input, type MenuProps } from 'antd';
 import { useNavigate, useParams } from 'react-router';
 import { sessionApi, type Session } from '@/api/chat';
+import { useAction } from '@/hooks/useAction';
 import { useChatCache } from './queries';
+
+type SessionPatch = Partial<Pick<Session, 'title' | 'archived'>>;
 
 /** 会话的重命名 / 归档 / 删除，供会话列表与对话头部共用。 */
 export function useConversationMenu() {
-  const { message, modal } = App.useApp();
+  const { modal } = App.useApp();
   const navigate = useNavigate();
   const { sessionId } = useParams();
   const cache = useChatCache();
+  const { run } = useAction(cache.refreshConversations);
 
-  const run = async (action: () => Promise<unknown>, done: string, session: Session) => {
-    try {
-      const updated = await action();
-      if (updated && typeof updated === 'object') cache.putSession(updated as Session);
-      await cache.refreshConversations();
-      message.success(done);
-    } catch (error) {
-      message.error((error as Error).message);
-      await cache.refreshSession(session.id);
-    }
-  };
+  /** 更新成功后写回会话；失败（如版本冲突）时重新读取该会话，下次操作用最新版本。 */
+  const update = (session: Session, patch: SessionPatch, success: string) =>
+    run(
+      () =>
+        sessionApi.update(session, patch).then(cache.putSession, (error: Error) => {
+          void cache.refreshSession(session.id);
+          throw error;
+        }),
+      success,
+    );
 
   const rename = (session: Session) => {
     let title = session.title;
@@ -35,9 +38,7 @@ export function useConversationMenu() {
           onChange={(e) => (title = e.target.value)}
         />
       ),
-      onOk: () =>
-        title.trim() &&
-        run(() => sessionApi.update(session, { title: title.trim() }), '已重命名', session),
+      onOk: () => title.trim() && update(session, { title: title.trim() }, '已重命名'),
     });
   };
 
@@ -48,8 +49,8 @@ export function useConversationMenu() {
       okText: '删除',
       okButtonProps: { danger: true },
       onOk: async () => {
-        await run(() => sessionApi.remove(session), '对话已删除', session);
-        if (session.id === sessionId) navigate('/chat');
+        const removed = await run(() => sessionApi.remove(session), '对话已删除');
+        if (removed && session.id === sessionId) navigate('/chat');
       },
     });
 
@@ -59,10 +60,10 @@ export function useConversationMenu() {
       key: 'archive',
       label: session.archived ? '取消归档' : '归档',
       onClick: () =>
-        run(
-          () => sessionApi.update(session, { archived: !session.archived }),
-          session.archived ? '已取消归档' : '已归档',
+        update(
           session,
+          { archived: !session.archived },
+          session.archived ? '已取消归档' : '已归档',
         ),
     },
     { type: 'divider' },

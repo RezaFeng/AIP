@@ -1,0 +1,13 @@
+.testing {
+  display: inline-flex;
+  flex: none;
+  gap: 6px;
+  align-items: center;
+  color: var(--ant-color-text-secondary);
+}
+
+/* 失败原因可能较长，允许换行而不是撑出容器 */
+.tag {
+  margin-inline-end: 0;
+  white-space: normal;
+}

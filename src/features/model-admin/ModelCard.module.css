@@ -35,26 +35,8 @@
   color: var(--ant-color-primary);
 }
 
-.muted,
-.testing,
-.passed,
-.failed {
+.muted {
   flex: none;
   font-size: var(--ant-font-size-sm);
-}
-
-.muted {
   color: var(--ant-color-text-tertiary);
-}
-
-.testing {
-  color: var(--ant-color-primary);
-}
-
-.passed {
-  color: var(--ant-color-success);
-}
-
-.failed {
-  color: var(--ant-color-error);
 }

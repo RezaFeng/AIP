@@ -1,4 +1,4 @@
-import { useQuery, type UseQueryResult } from '@tanstack/react-query';
+import { useMutation, useQuery, type UseQueryResult } from '@tanstack/react-query';
 import { App, Button, Checkbox, Drawer, Empty, Input, Select, Spin } from 'antd';
 import { Search, X } from 'lucide-react';
 import { useState } from 'react';
@@ -38,7 +38,6 @@ export function ImportModelsDrawer({ providerId: initialProviderId, onClosed }: 
   const [selected, setSelected] = useState<string[]>([]);
   const [drafts, setDrafts] = useState<Record<string, ModelParams>>({});
   const [editing, setEditing] = useState<DiscoveredModel>();
-  const [saving, setSaving] = useState(false);
   const [imported, setImported] = useState<Model[]>();
   const [outcomes, setOutcomes] = useState<Record<number, TestOutcome>>({});
 
@@ -65,14 +64,16 @@ export function ImportModelsDrawer({ providerId: initialProviderId, onClosed }: 
   const toggle = (id: string, checked: boolean) =>
     setSelected((prev) => (checked ? [...prev, id] : prev.filter((x) => x !== id)));
 
-  const save = async () => {
-    setSaving(true);
-    try {
-      const chosen = candidates.filter((m) => selected.includes(m.external_id));
-      const result = await modelApi.import(
+  /** 导入勾选的模型，随后逐个测试（测试结果决定模型能否在用户端使用）。 */
+  const save = useMutation({
+    mutationFn: () =>
+      modelApi.import(
         providerId!,
-        chosen.map((m) => ({ external_id: m.external_id, ...paramsOf(m) })),
-      );
+        candidates
+          .filter((m) => selected.includes(m.external_id))
+          .map((m) => ({ external_id: m.external_id, ...paramsOf(m) })),
+      ),
+    onSuccess: async (result) => {
       if (result.skipped_existing.length) {
         message.warning(`已跳过已接入的模型：${result.skipped_existing.join('、')}`);
       }
@@ -80,12 +81,9 @@ export function ImportModelsDrawer({ providerId: initialProviderId, onClosed }: 
       setImported(result.created);
       await cache.refreshModels();
       await testAll(result.created);
-    } catch (error) {
-      message.error((error as Error).message);
-    } finally {
-      setSaving(false);
-    }
-  };
+    },
+    onError: (error) => message.error(error.message),
+  });
 
   const testAll = async (models: Model[]) => {
     setOutcomes(Object.fromEntries(models.map((m) => [m.id, { status: 'testing' }])));
@@ -117,7 +115,12 @@ export function ImportModelsDrawer({ providerId: initialProviderId, onClosed }: 
           ) : (
             <>
               <Button onClick={() => setOpen(false)}>取消</Button>
-              <Button type="primary" disabled={!selected.length} loading={saving} onClick={save}>
+              <Button
+                type="primary"
+                disabled={!selected.length}
+                loading={save.isPending}
+                onClick={() => save.mutate()}
+              >
                 保存{selected.length > 0 && `（${selected.length}）`}
               </Button>
             </>

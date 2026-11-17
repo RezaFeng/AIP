@@ -74,8 +74,6 @@ export function Composer(props: Props) {
   const { message } = App.useApp();
   const sender = useRef<ComponentRef<typeof Sender>>(null);
   const picker = useRef<HTMLInputElement>(null);
-  // 发送成功后换 key 重建输入框（插槽模式下输入框不受控）
-  const [draftKey, setDraftKey] = useState(0);
   const [text, setText] = useState('');
   const [files, setFiles] = useState<Record<string, Attachment>>({});
   const menu = useComposerMenu(agent, () => picker.current?.click());
@@ -142,9 +140,10 @@ export function Composer(props: Props) {
         modelId,
         files: uploaded.map((a) => ({ id: a.id, inContext: !isImage(a) })),
       });
+      // 插槽模式下输入框不受控，发送成功后通过实例清空（含文件标记）
+      sender.current?.clear();
       setText('');
       setFiles({});
-      setDraftKey((key) => key + 1);
     } catch (error) {
       message.error((error as Error).message);
     }
@@ -154,7 +153,6 @@ export function Composer(props: Props) {
     <AttachmentsContext.Provider value={files}>
       <input ref={picker} type="file" accept={ACCEPT} multiple hidden onChange={pick} />
       <Sender
-        key={draftKey}
         ref={sender}
         className={styles.sender}
         slotConfig={[]}
@@ -225,10 +223,7 @@ function useComposerMenu(agent: AgentSummary, pickFiles: () => void): MenuProps 
   const { message } = App.useApp();
   const navigate = useNavigate();
   const { data: agents } = useChatAgents();
-  const { data: capabilities } = useAgentCapabilities(
-    agent.id,
-    !agent.shared && !isAssistant(agent),
-  );
+  const capabilities = useAgentCapabilities(agent.id, !agent.shared && !isAssistant(agent));
   const pending = () => message.info('暂未开放');
 
   const readonlyList = (

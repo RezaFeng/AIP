@@ -1,8 +1,9 @@
-import { Button, Checkbox, Spin, Tag } from 'antd';
+import { Button, Checkbox } from 'antd';
 import { Pencil } from 'lucide-react';
 import type { ModelParams } from '@/api/models';
 import { capabilityLabels, formatTokens } from './labels';
 import type { TestOutcome } from './testing';
+import { TestStatus } from './TestStatus';
 import styles from './ModelCard.module.css';
 
 interface Props {
@@ -46,7 +47,7 @@ export function ModelCard({
         <div className={styles.summary}>{summary}</div>
       </div>
       {added ? (
-        <Tag variant="filled">已接入</Tag>
+        <TestStatus status="neutral">已接入</TestStatus>
       ) : (
         <OutcomeText outcome={outcome} pending={Boolean(onCheck)} />
       )}
@@ -61,14 +62,10 @@ function OutcomeText({ outcome, pending }: { outcome?: TestOutcome; pending: boo
   if (!outcome) return pending ? <span className={styles.muted}>保存后测试</span> : null;
   switch (outcome.status) {
     case 'testing':
-      return (
-        <span className={styles.testing}>
-          <Spin size="small" /> 测试中…
-        </span>
-      );
+      return <TestStatus status="testing">测试中</TestStatus>;
     case 'passed':
-      return <span className={styles.passed}>测试通过 · {outcome.latency} ms</span>;
+      return <TestStatus status="passed">{`测试通过 · ${outcome.latency} ms`}</TestStatus>;
     case 'failed':
-      return <span className={styles.failed}>{outcome.reason}</span>;
+      return <TestStatus status="failed">{outcome.reason}</TestStatus>;
   }
 }

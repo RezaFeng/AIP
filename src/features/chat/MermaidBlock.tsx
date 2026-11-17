@@ -2,6 +2,7 @@ import { Actions, CodeHighlighter } from '@ant-design/x';
 import { Button, Segmented, Skeleton, Tooltip } from 'antd';
 import { Download, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { saveBlob } from './download';
 import { renderMermaid } from './mermaidRender';
 import styles from './MermaidBlock.module.css';
 
@@ -40,11 +41,8 @@ export function MermaidBlock({ source }: { source: string }) {
     );
   }
 
-  const download = () => {
-    const url = URL.createObjectURL(new Blob([rendered.svg!], { type: 'image/svg+xml' }));
-    Object.assign(document.createElement('a'), { href: url, download: '流程图.svg' }).click();
-    URL.revokeObjectURL(url);
-  };
+  const download = () =>
+    saveBlob(new Blob([rendered.svg!], { type: 'image/svg+xml' }), '流程图.svg');
   const zoomBy = (delta: number) =>
     setZoom((z) => Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, +(z + delta).toFixed(1))));
 

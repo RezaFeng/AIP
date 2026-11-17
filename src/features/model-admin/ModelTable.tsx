@@ -2,6 +2,7 @@ import { App, Button, Dropdown, Input, Select, Space, Tag, Tooltip } from 'antd'
 import { CircleAlert, Ellipsis, Search } from 'lucide-react';
 import { useState } from 'react';
 import { modelApi, type Model, type Provider } from '@/api/models';
+import { useAction } from '@/hooks/useAction';
 import { ResponsiveTable, type ResponsiveColumn } from '@/components/ResponsiveTable';
 import {
   availabilityLabel,
@@ -45,15 +46,7 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
       (filters.type === undefined || modelType(m) === filters.type),
   );
 
-  const act = async (action: () => Promise<unknown>, success: string) => {
-    try {
-      await action();
-      await cache.refreshModels();
-      message.success(success);
-    } catch (error) {
-      message.error((error as Error).message);
-    }
-  };
+  const { run } = useAction(cache.refreshModels);
 
   const confirmDisable = (model: Model) =>
     modal.confirm({
@@ -73,7 +66,7 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
       ),
       okText: '确认',
       okButtonProps: { danger: true },
-      onOk: () => act(() => modelApi.update(model.id, { status: 0 }), '模型已停用'),
+      onOk: () => run(() => modelApi.update(model.id, { status: 0 }), '模型已停用'),
     });
 
   const confirmDelete = (model: Model) =>
@@ -82,7 +75,7 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
       content: '删除后不可恢复；仍被 AI员工使用的模型无法删除。',
       okText: '删除',
       okButtonProps: { danger: true },
-      onOk: () => act(() => modelApi.remove(model.id), '模型已删除'),
+      onOk: () => run(() => modelApi.remove(model.id), '模型已删除'),
     });
 
   const runTest = async (model: Model) => {
@@ -163,7 +156,7 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
             <Button
               type="link"
               size="small"
-              onClick={() => act(() => modelApi.update(m.id, { status: 1 }), '模型已启用')}
+              onClick={() => run(() => modelApi.update(m.id, { status: 1 }), '模型已启用')}
             >
               启用
             </Button>
@@ -182,7 +175,7 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
                   key: 'default',
                   label: '设为默认',
                   disabled: m.status !== 1 || m.is_default,
-                  onClick: () => act(() => modelApi.setDefault(m.id), '已设为默认模型'),
+                  onClick: () => run(() => modelApi.setDefault(m.id), '已设为默认模型'),
                 },
                 { type: 'divider' },
                 { key: 'delete', label: '删除', danger: true, onClick: () => confirmDelete(m) },

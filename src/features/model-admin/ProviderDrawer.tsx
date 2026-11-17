@@ -1,8 +1,10 @@
-import { App, Button, Drawer, Form, Input, InputNumber, Select, Tag } from 'antd';
+import { useMutation } from '@tanstack/react-query';
+import { App, Button, Drawer, Form, Input, InputNumber, Select } from 'antd';
 import { useState } from 'react';
 import { providerApi, type ConnectionTest, type Provider, type ProviderInput } from '@/api/models';
 import { failureLabel } from './labels';
 import { useModelAdminCache, useProviderKinds } from './queries';
+import { TestStatus } from './TestStatus';
 import styles from './drawer.module.css';
 
 interface Props {
@@ -23,7 +25,6 @@ export function ProviderDrawer({ provider, onClosed }: Props) {
   const [open, setOpen] = useState(true);
   const [saved, setSaved] = useState(provider);
   const [dirty, setDirty] = useState(false);
-  const [saving, setSaving] = useState(false);
   const [test, setTest] = useState<ConnectionTest | 'testing'>();
 
   const kind = Form.useWatch('kind', form) ?? provider?.kind;
@@ -33,22 +34,20 @@ export function ProviderDrawer({ provider, onClosed }: Props) {
   const requires = (field: FieldName) =>
     Boolean(info?.required_fields.includes(field)) && !(field === 'api_key' && saved?.has_api_key);
 
-  const save = async () => {
-    const values = await form.validateFields();
-    const payload = { ...values, api_key: values.api_key || undefined };
-    setSaving(true);
-    try {
-      const result = saved
-        ? await providerApi.update(saved.id, payload)
-        : await providerApi.create(payload);
+  const persist = useMutation({
+    mutationFn: (payload: ProviderInput) =>
+      saved ? providerApi.update(saved.id, payload) : providerApi.create(payload),
+    onSuccess: async (result) => {
       setSaved(result);
       setDirty(false);
       form.setFieldValue('api_key', undefined);
       await cache.refreshProviders();
-      return result;
-    } finally {
-      setSaving(false);
-    }
+    },
+  });
+
+  const save = async () => {
+    const values = await form.validateFields();
+    return persist.mutateAsync({ ...values, api_key: values.api_key || undefined });
   };
 
   const run = async (action: () => Promise<unknown>) => {
@@ -91,7 +90,7 @@ export function ProviderDrawer({ provider, onClosed }: Props) {
       footer={
         <div className={styles.footer}>
           <Button onClick={() => setOpen(false)}>取消</Button>
-          <Button type="primary" loading={saving} onClick={saveAndClose}>
+          <Button type="primary" loading={persist.isPending} onClick={saveAndClose}>
             保存
           </Button>
         </div>
@@ -175,13 +174,13 @@ export function ProviderDrawer({ provider, onClosed }: Props) {
         )}
 
         <div className={styles.test}>
-          <Button loading={test === 'testing' || saving} onClick={saveAndTest}>
+          <Button loading={test === 'testing' || persist.isPending} onClick={saveAndTest}>
             {testLabel}
           </Button>
           {test && test !== 'testing' && (
-            <Tag color={test.available ? 'success' : 'error'} variant="filled">
+            <TestStatus status={test.available ? 'passed' : 'failed'}>
               {test.available ? `连接成功 · ${test.latency_ms} ms` : failureLabel(test.failure)}
-            </Tag>
+            </TestStatus>
           )}
         </div>
       </Form>

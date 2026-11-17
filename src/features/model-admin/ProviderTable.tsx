@@ -1,10 +1,12 @@
-import { App, Button, Dropdown, Input, Select, Space, Spin, Tag } from 'antd';
+import { App, Button, Dropdown, Input, Select, Space } from 'antd';
 import { Ellipsis, Search } from 'lucide-react';
 import { useState } from 'react';
 import { providerApi, type Model, type Provider } from '@/api/models';
+import { useAction } from '@/hooks/useAction';
 import { ResponsiveTable, type ResponsiveColumn } from '@/components/ResponsiveTable';
 import { failureLabel, formatCheckedAt } from './labels';
 import { useModelAdminCache, useProviderKinds, useProviderTests } from './queries';
+import { TestStatus } from './TestStatus';
 import styles from './ModelManagementPage.module.css';
 
 interface Props {
@@ -30,7 +32,7 @@ const healthOptions = [
 ];
 
 export function ProviderTable({ providers, models, loading, onEdit, onImport }: Props) {
-  const { message, modal } = App.useApp();
+  const { modal } = App.useApp();
   const cache = useModelAdminCache();
   const { data: kinds = [] } = useProviderKinds();
   const tests = useProviderTests(providers);
@@ -57,15 +59,7 @@ export function ProviderTable({ providers, models, loading, onEdit, onImport }: 
       (health === undefined || r.health === health),
   );
 
-  const act = async (action: () => Promise<unknown>, success: string) => {
-    try {
-      await action();
-      await cache.refreshProviders();
-      message.success(success);
-    } catch (error) {
-      message.error((error as Error).message);
-    }
-  };
+  const { run } = useAction(cache.refreshProviders);
 
   const confirmDelete = (provider: Provider) =>
     modal.confirm({
@@ -73,7 +67,7 @@ export function ProviderTable({ providers, models, loading, onEdit, onImport }: 
       content: '只有未接入任何模型的供应商可以删除。',
       okText: '删除',
       okButtonProps: { danger: true },
-      onOk: () => act(() => providerApi.remove(provider.id), '供应商已删除'),
+      onOk: () => run(() => providerApi.remove(provider.id), '供应商已删除'),
     });
 
   const columns: ResponsiveColumn<Row>[] = [
@@ -135,13 +129,13 @@ export function ProviderTable({ providers, models, loading, onEdit, onImport }: 
                       key: 'disable',
                       label: '停用',
                       onClick: () =>
-                        act(() => providerApi.update(p.id, { status: 0 }), '供应商已停用'),
+                        run(() => providerApi.update(p.id, { status: 0 }), '供应商已停用'),
                     }
                   : {
                       key: 'enable',
                       label: '启用',
                       onClick: () =>
-                        act(() => providerApi.update(p.id, { status: 1 }), '供应商已启用'),
+                        run(() => providerApi.update(p.id, { status: 1 }), '供应商已启用'),
                     },
                 { type: 'divider' },
                 { key: 'delete', label: '删除', danger: true, onClick: () => confirmDelete(p) },
@@ -198,24 +192,12 @@ export function ProviderTable({ providers, models, loading, onEdit, onImport }: 
 function HealthTag({ row }: { row: Row }) {
   switch (row.health) {
     case 'checking':
-      return (
-        <span className={styles.withIcon}>
-          <Spin size="small" /> 检测中
-        </span>
-      );
+      return <TestStatus status="testing">检测中</TestStatus>;
     case 'healthy':
-      return (
-        <Tag color="success" variant="filled">
-          连接正常
-        </Tag>
-      );
+      return <TestStatus status="passed">连接正常</TestStatus>;
     case 'failed':
-      return (
-        <Tag color="error" variant="filled">
-          {row.failure}
-        </Tag>
-      );
+      return <TestStatus status="failed">{row.failure}</TestStatus>;
     case 'disabled':
-      return <Tag variant="filled">已停用</Tag>;
+      return <TestStatus status="neutral">已停用</TestStatus>;
   }
 }

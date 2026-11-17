@@ -1,3 +1,4 @@
+import { useMutation } from '@tanstack/react-query';
 import { App, Button, Drawer, Tag } from 'antd';
 import { useState } from 'react';
 import { modelApi, type Model, type ModelParams } from '@/api/models';
@@ -17,21 +18,15 @@ export function ModelEditDrawer({ model, onClosed }: Props) {
   const { message } = App.useApp();
   const cache = useModelAdminCache();
   const [open, setOpen] = useState(true);
-  const [saving, setSaving] = useState(false);
-
-  const save = async (params: ModelParams) => {
-    setSaving(true);
-    try {
-      await modelApi.update(model.id, params);
+  const save = useMutation({
+    mutationFn: (params: ModelParams) => modelApi.update(model.id, params),
+    onSuccess: async () => {
       await cache.refreshModels();
       message.success('模型参数已保存，修改能力后请重新测试');
       setOpen(false);
-    } catch (error) {
-      message.error((error as Error).message);
-    } finally {
-      setSaving(false);
-    }
-  };
+    },
+    onError: (error) => message.error(error.message),
+  });
 
   return (
     <Drawer
@@ -43,13 +38,18 @@ export function ModelEditDrawer({ model, onClosed }: Props) {
       footer={
         <div className={styles.footer}>
           <Button onClick={() => setOpen(false)}>取消</Button>
-          <Button type="primary" htmlType="submit" form={FORM_ID} loading={saving}>
+          <Button type="primary" htmlType="submit" form={FORM_ID} loading={save.isPending}>
             保存
           </Button>
         </div>
       }
     >
-      <ModelParamsForm id={FORM_ID} externalId={model.external_id} value={model} onSubmit={save} />
+      <ModelParamsForm
+        id={FORM_ID}
+        externalId={model.external_id}
+        value={model}
+        onSubmit={save.mutate}
+      />
       <div className={styles.verified}>
         <span>已验证能力</span>
         {model.verified_capabilities.length ? (
