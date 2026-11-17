@@ -242,6 +242,11 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
   }
 }
 
+/** 高频的内容增量（逐字的回答与思考），可以合并后再发布到界面。 */
+export const isDelta = ({ event }: RunFrame) =>
+  event.type === EventType.TEXT_MESSAGE_CONTENT ||
+  event.type === EventType.REASONING_MESSAGE_CONTENT;
+
 /** 本次协议流的最后一个事件：成功、取消、失败，或因审批中断。 */
 export const endsStream = ({ event }: RunFrame) =>
   event.type === EventType.RUN_FINISHED || event.type === EventType.RUN_ERROR;

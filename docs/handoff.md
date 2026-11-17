@@ -13,7 +13,7 @@
 - **锚点高亮**：改为视口顶部下方 96px 处判定，点击跳转后高亮的就是该轮。
 - 实测确认：切换对话再切回立即显示已输出内容并继续；会话列表加载圈；编辑重发与运行中提示；收起会话列表；时间与用量。
 
-仍待办：用户要求参考 **dsh-desktop 与 Octop** 核对流式性能方案，本地未找到源码，需向用户要路径或仓库地址。打开长会话时首次挂载所有轮次 Markdown 仍有一次较长任务（约 0.7s，开发构建），如需优化可考虑按可见区域延迟渲染。
+已对照 dsh-desktop（anywhere-labs/dsh-desktop 打包的上游 DeepSeek 前端包）与 Octop（`/mnt/d/Downloads/devtools/Octop-onemind/dashboard`）：订阅粒度、增量 Markdown、结束后保持引用、后台续读与两者一致。按用户决定借鉴了两项（已提交）：逐字增量每 50ms 发布一次，状态变化下一帧发布（`liveRuns.ts`、`reply.ts` 的 `isDelta`）；未闭合的代码块输出中不着色（`Markdown.tsx`）。长会话分页等后端支持后再做，见 `docs/backlog.md`“对话性能”。
 
 **本批改动内容（已提交）**：
 

@@ -15,7 +15,8 @@ function Code({ block, lang, streamStatus, children, className }: ComponentProps
       lang={lang}
       prismLightMode={false}
       className={styles.code}
-      highlightProps={codeStyle}
+      // 正在输出、尚未闭合的代码块先不着色（每次增长都重新分词代价高），闭合后立即高亮
+      highlightProps={streamStatus === 'loading' ? plainCodeStyle : codeStyle}
     >
       {source}
     </CodeHighlighter>
@@ -24,6 +25,8 @@ function Code({ block, lang, streamStatus, children, className }: ComponentProps
 
 /** 长代码行横向滚动而不是被裁切。 */
 const codeStyle = { customStyle: { overflowX: 'auto' as const } };
+/** 同样的外框，按纯文本渲染。 */
+const plainCodeStyle = { ...codeStyle, language: 'text' };
 
 /**
  * 流式输出：打字机按字放出（速度随积压自适应，网络分块不均也能匀速呈现），

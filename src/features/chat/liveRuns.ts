@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { runApi, type RunFrame } from '@/api/chat';
-import { applyFrame, endsStream, type Reply } from './reply';
+import { applyFrame, endsStream, isDelta, type Reply } from './reply';
 
 const RECONNECT_DELAY = 1500;
 
@@ -18,14 +18,20 @@ export const useLiveRuns = create<{ runs: Record<string, Reply> }>(() => ({ runs
 const controllers = new Map<string, AbortController>();
 
 /**
- * 事件先合并在内存里，每个动画帧最多发布一次：模型每秒上百个 token、
- * 刷新页面时回放上千个事件，界面都只按帧率更新。
+ * 事件先合并在内存里再发布：逐字增量每 DELTA_INTERVAL 毫秒最多发布一次（打字机会把字匀速放出，
+ * 降频看不出差别）；状态变化（开始、调用能力、结束、审批等）在下一帧发布，保证及时。
+ * 模型每秒上百个 token、刷新页面时回放上千个事件，界面都只按这个节奏更新。
  */
+const DELTA_INTERVAL = 50;
 const pending = new Map<string, Reply | undefined>();
-let scheduled = 0;
+let nextFrame = 0;
+let timer: ReturnType<typeof setTimeout> | undefined;
 
 function flush() {
-  scheduled = 0;
+  cancelAnimationFrame(nextFrame);
+  clearTimeout(timer);
+  nextFrame = 0;
+  timer = undefined;
   useLiveRuns.setState(({ runs }) => {
     const next = { ...runs };
     for (const [sessionId, reply] of pending) {
@@ -37,9 +43,10 @@ function flush() {
   pending.clear();
 }
 
-function put(sessionId: string, reply?: Reply) {
+function put(sessionId: string, reply?: Reply, delta = false) {
   pending.set(sessionId, reply);
-  scheduled ||= requestAnimationFrame(flush);
+  if (!delta) nextFrame ||= requestAnimationFrame(flush);
+  else timer ??= setTimeout(flush, DELTA_INTERVAL);
 }
 
 /** 最新的实时状态（含尚未发布到界面的部分）。 */
@@ -77,7 +84,7 @@ export async function trackRun(
     try {
       for await (const frame of read(reply.cursor, abort.signal)) {
         reply = applyFrame(reply, frame);
-        put(sessionId, reply);
+        put(sessionId, reply, isDelta(frame));
         if (endsStream(frame)) {
           abort.abort();
           controllers.delete(sessionId);
