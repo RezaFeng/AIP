@@ -38,3 +38,40 @@
     0 0 0 3px rgb(34 100 229 / 8%),
     0 6px 22px rgb(25 42 66 / 7%);
 }
+
+/* 内联文件标记：与正文同行，品牌色文字，不打断输入 */
+.token {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  max-width: 100%;
+  padding: 0 2px;
+  margin-inline-end: 4px;
+  color: var(--ant-color-primary);
+  white-space: nowrap;
+  vertical-align: bottom;
+  user-select: none;
+}
+
+.token svg {
+  flex: none;
+}
+
+.token[data-status='uploading'] {
+  color: var(--ant-color-text-tertiary);
+}
+
+.token[data-status='error'] {
+  color: var(--ant-color-error);
+  text-decoration: line-through;
+}
+
+.spin {
+  animation: token-spin 0.9s linear infinite;
+}
+
+@keyframes token-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
