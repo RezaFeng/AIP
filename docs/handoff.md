@@ -11,7 +11,7 @@
 | 1 | 脚手架、主题、登录、外壳、响应式导航 | ✅ 已验收 |
 | 2 | 模型管理（供应商/模型/一键测试，价格项已去掉） | ✅ 已验收 |
 | 3 | 个人对话 | ✅ 已验收 |
-| 4 | 会话文件预览（docx/xlsx/pptx/pdf/md/html/txt/图片；.doc/.ppt 降级下载） | 🔶 进行中 |
+| 4 | 会话文件预览（docx/xlsx/pptx/pdf/md/html/txt/图片；.doc/.ppt 降级下载） | 🔶 待用户验收 |
 | 5 | 连接器（按 mcp_url 聚合 Tool，ADR 0002） | ⏳ |
 | 6 | 技能（列表/导入/详情/启停/公开/删除） | ⏳ |
 | 7 | AI员工（=y-point Agent，右侧抽屉编辑） | ⏳ |
@@ -43,7 +43,16 @@
 
 复现脚本：`/tmp/pw/followup.js`（`HOOK=<net-hook.js 路径>` 注入扩展钩子，`RM=1` 模拟减少动效，`DBG=1` 输出调试日志）、`/tmp/pw/phases.js`（阶段文案与思考面板采样）。
 
-## 四、对话页已实现要点（便于接手）
+## 四、文件预览要点
+
+- 预览引擎：`@file-viewer/react` + `preset-office` + `preset-lite`（Apache-2.0），在 `FilePreview.tsx` 中显式注册；**不要用 `@file-viewer/vite-plugin`**：其预设自动发现在 /mnt 盘上反复 realpath，dev server 卡死。
+- 运行时资源：`pnpm assets:viewer`（postinstall 自动执行）安装到 `public/file-viewer/`（已 gitignore）；`.ppt` 资源包与标准资源包互相冲突，未安装。
+- 文件栏 = `Workspace.tsx` 多标签（文件树 + 预览），悬浮控件在 `FilePreview.tsx`。
+- 字体：Windows Chrome 能解析“仿宋/楷体”等中文字体名；与 Word 的差异来自宋体等无粗体字形时浏览器不做明显伪粗体，以及 docx 中异常窄单元格的换行。
+- 测试：会话“文件预览测试”含 6 个样例；pptx/csv/html 上传被 y-point 拒绝，用 Playwright 路由模拟（/tmp/pw/preview.js `MOCK=1`）。
+- 注意：不要用 `pkill -f`（会杀掉当前 shell）；用 `ps -eo pid,args | grep "[v]ite/bin/vite.js"` 取 pid。
+
+## 五、对话页已实现要点（便于接手）
 
 - 普通对话挂在每人私有智能体“南枢助手”下（ADR 0001），会话列表汇总所有智能体。
 - 事件链路：y-point SSE → `runApi.events`（fetch + XStream，Bearer）→ `src/api/agui.ts` 翻译为 AG-UI 标准事件 → `reply.ts` 合并 → `useLiveRun` 状态；终态后以历史消息为准。
@@ -52,7 +61,7 @@
 - 文件栏默认收起；文件卡片悬停预览/下载；文件树右键预览/下载；预览器待第 4 步接入（当前仅定位选中）。
 - 动效：不要再加全局 `prefers-reduced-motion` 覆盖（用户系统开启了减少动效，曾导致闪烁/静止）。
 
-## 五、用户偏好（务必遵守）
+## 六、用户偏好（务必遵守）
 
 - 原型有而后端无的元素：默认做静态占位，整块功能缺失时先询问。
 - 接口存在但参数对不上：先与用户确认再改。
