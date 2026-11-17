@@ -16,6 +16,15 @@ const RECONNECT_DELAY = 1500;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** 调试开关：localStorage['nashu.debugStream'] = '1' 时逐条打印事件流。 */
+const debugStream = () => {
+  try {
+    return localStorage.getItem('nashu.debugStream') === '1';
+  } catch {
+    return false;
+  }
+};
+
 /**
  * 跟随会话中正在进行的运行：订阅 y-point 事件流，经适配层转为 AG-UI 事件后更新回复，断线按游标续传；
  * 终态后刷新历史消息并清空实时状态（事件仅作预览，历史消息才是准确结果）。
@@ -45,13 +54,20 @@ export function useLiveRun(session?: SessionRef) {
             const previous = reply.state;
             const events = adapter.translate(event);
             reply = events.reduce(applyEvent, reply);
+            if (debugStream())
+              console.debug('[stream]', event, events, {
+                state: reply.state,
+                reasoning: reply.reasoning.length,
+                content: reply.content.length,
+              });
             setLive(reply);
             if (reply.state !== previous) reply = await withApproval(reply);
             if (events.some(isToolEvent)) reply = await withCalls(reply);
             setLive(reply);
           }
-        } catch {
+        } catch (error) {
           if (abort.signal.aborted) return;
+          console.error('运行事件流中断，稍后重连', error);
         }
         if (!terminalStates.has(reply.state)) await sleep(RECONNECT_DELAY);
       }

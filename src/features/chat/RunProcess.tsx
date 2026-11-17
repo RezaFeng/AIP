@@ -9,7 +9,7 @@ import {
   Wrench,
   type LucideIcon,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { terminalStates, type CallKind, type CallStatus } from '@/api/chat';
 import { LoadingDots } from '@/components/LoadingDots';
 import { callKindLabels, callLabel, runStateLabels } from './labels';
@@ -32,19 +32,32 @@ const kindIcons: Record<CallKind, LucideIcon> = {
   knowledge: BookOpen,
 };
 
+/** 摘要文案随阶段变化：思考中 → 正在回答 / 正在调用 X → 已完成。 */
+function phaseLabel(reply: Reply) {
+  if (terminalStates.has(reply.state)) return runStateLabels.completed;
+  if (reply.state !== 'running') return runStateLabels[reply.state];
+  const call = reply.calls.findLast((c) => c.status === 'running');
+  if (call) return `正在调用${callLabel(call.name)}`;
+  return reply.content ? '正在回答' : runStateLabels.running;
+}
+
 /**
  * 运行过程：思考与每次技能 / 工具 / 连接器 / 知识库调用各为一行。
  * 每行只有一个图标：形状表示类型，颜色表示状态。运行中展开并计时，结束后折叠为摘要。
+ * 思考阶段自动展开思考内容并跟随滚动，思考结束后折叠为“已思考 N 秒”；用户手动开合后以用户为准。
  */
 export function RunProcess({ reply }: { reply: Reply }) {
   const finished = terminalStates.has(reply.state);
   const [expanded, setExpanded] = useState<boolean>();
+  const [reasoningExpanded, setReasoningExpanded] = useState<boolean>();
   const seconds = useElapsedSeconds(!finished);
+  const thinking =
+    !finished && Boolean(reply.reasoning) && !reply.content && reply.calls.length === 0;
+  const thoughtFor = useThinkingSeconds(thinking, seconds);
   const open = expanded ?? !finished;
 
   if (!reply.reasoning && reply.calls.length === 0) return null;
 
-  const thinking = !finished && !reply.content && reply.calls.length === 0;
   const failed = reply.calls.filter((c) => callStatus[c.status] === 'failed').length;
   const items: ThoughtChainItemType[] = [
     ...(reply.reasoning
@@ -52,8 +65,12 @@ export function RunProcess({ reply }: { reply: Reply }) {
           {
             key: 'reasoning',
             icon: <StepIcon icon={Brain} status={thinking ? 'running' : 'done'} hint="思考" />,
-            title: <span className={styles.label}>思考过程</span>,
-            content: <p className={styles.reasoning}>{reply.reasoning}</p>,
+            title: (
+              <span className={styles.label}>
+                {thoughtFor === undefined ? '思考过程' : `已思考 ${thoughtFor} 秒`}
+              </span>
+            ),
+            content: <ReasoningText text={reply.reasoning} follow={thinking} />,
             collapsible: true,
           },
         ]
@@ -90,10 +107,10 @@ export function RunProcess({ reply }: { reply: Reply }) {
         <StepIcon icon={Brain} status={finished && failed ? 'failed' : 'done'} hint="运行过程" />
         <span className={styles.text}>
           {finished ? (
-            '已完成思考'
+            phaseLabel(reply)
           ) : (
             <span className={styles.live}>
-              {`${runStateLabels[reply.state]} · ${seconds} 秒`}
+              {`${phaseLabel(reply)} · ${seconds} 秒`}
               <LoadingDots />
             </span>
           )}
@@ -107,7 +124,13 @@ export function RunProcess({ reply }: { reply: Reply }) {
       </button>
       <div className={styles.body}>
         <div className={styles.inner}>
-          <ThoughtChain items={items} line={false} className={styles.chain} />
+          <ThoughtChain
+            items={items}
+            line={false}
+            expandedKeys={(reasoningExpanded ?? thinking) ? ['reasoning'] : []}
+            onExpand={(keys) => setReasoningExpanded(keys.includes('reasoning'))}
+            className={styles.chain}
+          />
         </div>
       </div>
     </div>
@@ -143,4 +166,35 @@ function useElapsedSeconds(running: boolean) {
     return () => clearInterval(timer);
   }, [running]);
   return Math.round((now - start) / 1000);
+}
+
+/**
+ * 实时观察到的思考时长（秒）：思考开始时记下起点，结束时定格。
+ * 历史消息没有思考时长，返回 undefined。
+ */
+function useThinkingSeconds(thinking: boolean, seconds: number) {
+  const [from, setFrom] = useState<number>();
+  const [duration, setDuration] = useState<number>();
+  if (thinking && from === undefined) setFrom(seconds);
+  if (!thinking && from !== undefined && duration === undefined)
+    setDuration(Math.max(1, seconds - from));
+  return duration;
+}
+
+/** 思考内容在固定高度内滚动：增长时跟随到底部；用户向上滚动后暂停跟随，回到底部后恢复。 */
+function ReasoningText({ text, follow }: { text: string; follow: boolean }) {
+  const box = useRef<HTMLParagraphElement>(null);
+  const pinned = useRef(true);
+  useEffect(() => {
+    if (follow && pinned.current && box.current) box.current.scrollTop = box.current.scrollHeight;
+  }, [text, follow]);
+  const track = () => {
+    const el = box.current;
+    if (el) pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+  };
+  return (
+    <p ref={box} onScroll={track} className={styles.reasoning}>
+      {text}
+    </p>
+  );
 }

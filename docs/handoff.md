@@ -1,0 +1,61 @@
+# 交接记录（2026-11-17）
+
+南枢前端（`nashu-aip`）对接 y-point 后端。决策与术语见 `GLOSSARY.md`、`docs/adr/`、`docs/backlog.md`。
+
+## 一、进度
+
+交付顺序（每完成一项提交 git 并请用户测试）：
+
+| # | 内容 | 状态 |
+|---|---|---|
+| 1 | 脚手架、主题、登录、外壳、响应式导航 | ✅ 已验收 |
+| 2 | 模型管理（供应商/模型/一键测试，价格项已去掉） | ✅ 已验收 |
+| 3 | 个人对话 | 🔶 待用户验收（流式问题系扩展所致，见第三节） |
+| 4 | 会话文件预览（docx/xlsx/pptx/pdf/md/html/txt/图片；.doc/.ppt 降级下载） | ⏳ |
+| 5 | 连接器（按 mcp_url 聚合 Tool，ADR 0002） | ⏳ |
+| 6 | 技能（列表/导入/详情/启停/公开/删除） | ⏳ |
+| 7 | AI员工（=y-point Agent，右侧抽屉编辑） | ⏳ |
+| 8 | 工作台/工作台模板/自动任务/知识空间 静态页 | ⏳ |
+
+最新提交：见 `git log`（思考过程自动展开与阶段文案、事件流调试开关）。
+
+## 二、运行环境
+
+- 前端：`pnpm dev` → http://127.0.0.1:5180（/api 代理到 127.0.0.1:7769）。仓库在 /mnt/d，vite 已开轮询。
+- 后端 y-point（`../y-point`，不可改代码）：**必须以 `DEBUG=False` 启动 API 与 worker**，否则 SQL 日志 + /mnt/d 慢 IO 导致 SQLite 锁，长回答被回收为 `lease_expired`。
+  ```bash
+  cd ../y-point
+  DEBUG=False nohup uv run python local_run.py > /tmp/yp-api.log 2>&1 &
+  DEBUG=False nohup uv run python -m app.cli.run_worker > /tmp/yp-worker.log 2>&1 &
+  ```
+  注意：`pkill -f` 会匹配到当前 shell 自身，按 `ps | grep "[p]ython.*run_worker"` 取 pid 再 kill。
+- 账号：`admin` / `Admin123456!`。库里已有 deepseek 供应商与 DeepSeek-V4.1-Flash 模型，可直接联调。
+- 浏览器验证：用户的 huashu-chrome 桥不可用；用 /tmp/pw 下的 Playwright 脚本（`chromium-1254` 可执行文件路径见脚本）。
+
+## 三、流式显示问题（已定位，非本项目缺陷）
+
+**根因**：用户 Chrome 加载的 huashu-chrome 扩展是 **1.3.0**（解压安装自 `D:\Downloads\devtools\huashu-chrome\extension`）。其 `net-hook.js` 在页面 MAIN world 改写 `window.fetch`，并对响应执行 `await res.clone().text()`，导致 SSE 的 `fetch()` 直到流结束才返回，界面一直停在“正在思考”，结束后一次性出现。旧版还以 `<all_urls>` + `persistAcrossSessions:true` 注册，用过一次 network 工具后对所有页面生效。
+- 证据：Playwright 注入 1.3.0 的 `net-hook.js` 后完全复现；注入 1.3.1 版（npx 缓存）或不注入则正常逐字流式。
+- 处理：把扩展更新到 1.3.1（npx 缓存 `~/.npm/_npx/*/node_modules/huashu-chrome/extension`）后在 chrome://extensions 重新加载，并重启 Chrome；或在本站禁用该扩展。
+- 本项目随之改进：`useLiveRun` 不再静默吞异常（`console.error`），新增调试开关 `localStorage['nashu.debugStream'] = '1'` 逐条打印 y-point 事件、AG-UI 事件与回复摘要。
+
+**同时完成的 UX**：思考阶段自动展开“思考过程”并跟随滚动（用户上滚则暂停），思考结束折叠为“已思考 N 秒”（仅实时观察到的轮次有时长）；摘要文案按阶段：思考中 → 正在回答 / 正在调用 X → 已完成。
+
+复现脚本：`/tmp/pw/followup.js`（`HOOK=<net-hook.js 路径>` 注入扩展钩子，`RM=1` 模拟减少动效，`DBG=1` 输出调试日志）、`/tmp/pw/phases.js`（阶段文案与思考面板采样）。
+
+## 四、对话页已实现要点（便于接手）
+
+- 普通对话挂在每人私有智能体“南枢助手”下（ADR 0001），会话列表汇总所有智能体。
+- 事件链路：y-point SSE → `runApi.events`（fetch + XStream，Bearer）→ `src/api/agui.ts` 翻译为 AG-UI 标准事件 → `reply.ts` 合并 → `useLiveRun` 状态；终态后以历史消息为准。
+- 过程展示 `RunProcess.tsx`（ThoughtChain，4px 栅格、单图标、类型名作 tooltip）；`Markdown.tsx`（XMarkdown 打字机、CodeHighlighter 完整 Prism、`MermaidBlock` 全局串行渲染 + 缓存）。
+- 模型选择器 `ModelPicker.tsx`：模型按供应商分组；推理等级 自动/关闭/低/中/高，强度为本地偏好，选强度即 thinking_mode=enabled（改的是智能体配置）。
+- 文件栏默认收起；文件卡片悬停预览/下载；文件树右键预览/下载；预览器待第 4 步接入（当前仅定位选中）。
+- 动效：不要再加全局 `prefers-reduced-motion` 覆盖（用户系统开启了减少动效，曾导致闪烁/静止）。
+
+## 五、用户偏好（务必遵守）
+
+- 原型有而后端无的元素：默认做静态占位，整块功能缺失时先询问。
+- 接口存在但参数对不上：先与用户确认再改。
+- 每完成一个功能提交 git（中文 conventional commit，带 Co-Authored-By）。
+- UI 必须达到“获奖级”标准，交付前按排版/留白/层级/色彩/动效/微交互/响应式/原创性自查截图；参考 Octop dashboard 与 Ant Design X，优先成熟组件。
+- 代码洁癖：无冗余、无 `!important`、无 eslint-disable，可读性优先。
