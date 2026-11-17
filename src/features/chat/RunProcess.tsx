@@ -3,6 +3,7 @@ import {
   BookOpen,
   Brain,
   ChevronDown,
+  LoaderCircle,
   Plug,
   Sparkles,
   Wrench,
@@ -10,6 +11,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { terminalStates, type CallKind, type CallStatus } from '@/api/chat';
+import { ShimmerText } from '@/components/ShimmerText';
 import { callKindLabels, callLabel, runStateLabels } from './labels';
 import type { Reply } from './reply';
 import styles from './RunProcess.module.css';
@@ -85,14 +87,17 @@ export function RunProcess({ reply }: { reply: Reply }) {
         aria-expanded={open}
         onClick={() => setExpanded(!open)}
       >
-        <span
-          className={styles.badge}
-          data-status={finished ? (failed ? 'failed' : 'done') : 'running'}
-        >
-          {finished ? <Brain size={14} /> : <span className={styles.pulse} />}
-        </span>
+        <StepIcon
+          icon={Brain}
+          status={finished ? (failed ? 'failed' : 'done') : 'running'}
+          hint="运行过程"
+        />
         <span className={styles.text}>
-          {finished ? '已完成思考' : `${runStateLabels[reply.state]} · ${seconds} 秒`}
+          {finished ? (
+            '已完成思考'
+          ) : (
+            <ShimmerText>{`${runStateLabels[reply.state]} · ${seconds} 秒`}</ShimmerText>
+          )}
           {reply.calls.length > 0 && (
             <span className={styles.count}>
               {' · '}调用 {reply.calls.length} 项能力{failed > 0 && `，${failed} 项失败`}
@@ -117,10 +122,15 @@ interface StepIconProps {
   hint: string;
 }
 
+/** 运行中用旋转弧线表示进行，方向一致地循环，而不是整体闪烁。 */
 function StepIcon({ icon: Icon, status, hint }: StepIconProps) {
   return (
     <span className={styles.stepIcon} data-status={status} title={hint}>
-      <Icon size={14} strokeWidth={2} />
+      {status === 'running' ? (
+        <LoaderCircle size={15} className={styles.spin} />
+      ) : (
+        <Icon size={15} />
+      )}
     </span>
   );
 }

@@ -1,5 +1,5 @@
 /*
- * 间距统一为 4px 栅格：容器左右内边距 12，图标框 24×24，图标与文字间距 8，行高 28，行距 4。
+ * 间距统一为 4px 栅格：容器左右内边距 12，图标区 24×24（无边框），图标与文字间距 8，行距 4。
  * 摘要行与步骤行使用同一套左右内边距和图标框，保证图标纵向对齐。
  */
 .process {
@@ -28,35 +28,6 @@
   cursor: pointer;
   background: none;
   border: 0;
-}
-
-.badge,
-.stepIcon {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
-}
-
-.badge {
-  color: var(--ant-color-primary);
-  background: var(--nw-soft);
-}
-
-.badge[data-status='failed'] {
-  color: var(--ant-color-error);
-  background: #fff1ef;
-}
-
-.pulse {
-  width: 8px;
-  height: 8px;
-  background: var(--ant-color-primary);
-  border-radius: 50%;
-  animation: pulse 1.4s ease-in-out infinite;
 }
 
 .text {
@@ -146,21 +117,25 @@
 }
 
 .stepIcon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
   color: var(--ant-color-text-tertiary);
-  background: var(--ant-color-bg-container);
-  border: 1px solid var(--ant-color-border-secondary);
 }
 
 .stepIcon[data-status='running'] {
   color: var(--ant-color-primary);
-  border-color: #c7d6f3;
-  animation: breathe 1.4s ease-in-out infinite;
 }
 
 .stepIcon[data-status='failed'] {
   color: var(--ant-color-error);
-  background: #fff6f5;
-  border-color: #ffd8d2;
+}
+
+.spin {
+  animation: spin 0.9s linear infinite;
 }
 
 .label {
@@ -190,26 +165,8 @@
   border-radius: 6px;
 }
 
-@keyframes pulse {
-  0%,
-  100% {
-    opacity: 0.35;
-    transform: scale(0.8);
-  }
-
-  50% {
-    opacity: 1;
-    transform: scale(1.15);
-  }
-}
-
-@keyframes breathe {
-  0%,
-  100% {
-    box-shadow: 0 0 0 0 rgb(34 100 229 / 0%);
-  }
-
-  50% {
-    box-shadow: 0 0 0 3px rgb(34 100 229 / 12%);
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
   }
 }

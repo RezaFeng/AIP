@@ -1,4 +1,4 @@
-import { App, Button, Dropdown, type MenuProps } from 'antd';
+import { App, Badge, Button, Dropdown, Tooltip, type MenuProps } from 'antd';
 import { Ellipsis, Menu, PanelRightOpen, Search } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { useChatLayout } from './ChatPage';
@@ -9,9 +9,10 @@ interface Props {
   menu?: MenuProps['items'];
   /** 文件栏收起时显示展开按钮。 */
   onOpenFiles?: () => void;
+  fileCount?: number;
 }
 
-export function ChatHeader({ title, menu, onOpenFiles }: Props) {
+export function ChatHeader({ title, menu, onOpenFiles, fileCount = 0 }: Props) {
   const { message } = App.useApp();
   const { openConversations } = useChatLayout();
 
@@ -40,12 +41,16 @@ export function ChatHeader({ title, menu, onOpenFiles }: Props) {
         </>
       )}
       {onOpenFiles && (
-        <Button
-          type="text"
-          icon={<PanelRightOpen size={18} />}
-          onClick={onOpenFiles}
-          aria-label="展开文件栏"
-        />
+        <Tooltip title="会话文件">
+          <Badge count={fileCount} size="small" offset={[-4, 4]} color="#2264e5">
+            <Button
+              type="text"
+              icon={<PanelRightOpen size={18} />}
+              onClick={onOpenFiles}
+              aria-label="展开文件栏"
+            />
+          </Badge>
+        </Tooltip>
       )}
     </header>
   );

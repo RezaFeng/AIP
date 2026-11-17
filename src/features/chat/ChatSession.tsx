@@ -40,9 +40,9 @@ function SessionView({ session }: { session: Session }) {
   const cache = useChatCache();
   const isDesktop = useMinWidth(breakpoints.desktop);
   const { chatPanels, resizeChatPanel } = useUiStore();
-  const [filesOpen, setFilesOpen] = useState<boolean>();
+  // 文件栏默认收起，由用户主动打开（或点击文件预览时打开）
+  const [filesOpen, setFilesOpen] = useState(false);
   const [previewing, setPreviewing] = useState<FileRef>();
-  const showFiles = filesOpen ?? isDesktop;
   const messages = useMessages(session);
   const models = useSessionModels(session);
   const agents = useChatAgents();
@@ -86,7 +86,8 @@ function SessionView({ session }: { session: Session }) {
       <ChatHeader
         title={session.title}
         menu={menuFor(session)}
-        onOpenFiles={showFiles ? undefined : () => setFilesOpen(true)}
+        onOpenFiles={filesOpen ? undefined : () => setFilesOpen(true)}
+        fileCount={uploads.length + generated.length}
       />
       <div className={styles.messages}>
         {messages.isPending ? <Spin className={styles.loading} /> : <MessageList turns={turns} />}
@@ -131,7 +132,7 @@ function SessionView({ session }: { session: Session }) {
       {isDesktop ? (
         <Splitter onResizeEnd={(sizes) => sizes[1] && resizeChatPanel('files', sizes[1])}>
           <Splitter.Panel min={480}>{main}</Splitter.Panel>
-          {showFiles && (
+          {filesOpen && (
             <Splitter.Panel defaultSize={chatPanels.files} min={300} max={640}>
               {files}
             </Splitter.Panel>
@@ -141,7 +142,7 @@ function SessionView({ session }: { session: Session }) {
         <>
           {main}
           <Drawer
-            open={showFiles}
+            open={filesOpen}
             onClose={() => setFilesOpen(false)}
             size="min(360px, 100vw)"
             closable={false}
