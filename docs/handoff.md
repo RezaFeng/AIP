@@ -22,13 +22,13 @@
 **下一步**：等待用户验收第 4 步（文件预览 + 输入框内联附件），通过后开始第 5 步“连接器”（先读 ADR 0002）。
 
 **未决 / 待观察**：
-- PDF 预览曾在用户 Chrome 出现“PDF 缺少可读取的数据源”（缓冲区为空），五种操作顺序均无法复现；现已有“重新加载”兜底，若再出现需记录操作步骤。
+- PDF 预览曾出现“PDF 缺少可读取的数据源”：已确认是用户 IDM 下载扩展拦截所致，非本项目问题。
 - 字体：用户确认“仿宋/楷体缺失”是生成文档本身未写字体（pandoc 默认模板），非预览器问题，不做 Word 式回退。
 - `.ppt` 资源包与标准资源包冲突，旧版 .ppt 仍为下载。
 
 ## 二、运行环境
 
-- **项目位置（2026-11-17 迁移）**：两个仓库都已从 /mnt/d 移到 WSL 原生文件系统：`/home/reza/devtools/nashu-aip`、`/home/reza/devtools/y-point`。原 `/mnt/d/Downloads/devtools/{nashu-aip,y-point}` 现为指向新位置的软链接（仅 WSL 内可用；Windows 侧用 `\\wsl$\Ubuntu\home\reza\devtools\…`），旧数据备份在同级 `*.moved` 目录，确认无误后可删除。**请在新路径下开会话**（Claude 的项目记忆按路径区分，已复制到新路径）。
+- **项目位置（2026-11-17 迁移）**：两个仓库都已从 /mnt/d 移到 WSL 原生文件系统：`/home/reza/devtools/nashu-aip`、`/home/reza/devtools/y-point`。原 `/mnt/d/Downloads/devtools/{nashu-aip,y-point}` 现为指向新位置的软链接（Claude 对话已用 `../migrate-nashu-aip.sh` 迁移完成）（仅 WSL 内可用；Windows 侧用 `\\wsl$\Ubuntu\home\reza\devtools\…`），旧数据备份在同级 `*.moved` 目录，确认无误后可删除。**请在新路径下开会话**（Claude 的项目记忆按路径区分，已复制到新路径）。
 - 前端：`pnpm dev` → http://127.0.0.1:5180（/api 代理到 127.0.0.1:7769）。不在 /mnt 下时 vite 不再轮询，启动约 0.3s。
 - 后端 y-point（`../y-point`，不可改代码）：仍以 `DEBUG=False` 启动 API 与 worker（此前在 /mnt/d 上 SQL 日志 + 慢 IO 导致 SQLite 锁、长回答被回收为 `lease_expired`；迁移后未再验证 DEBUG=True，保持稳妥）。附件存储在 `/home/reza/.y-point-artifacts`（`.env.development.local`）。
   ```bash
