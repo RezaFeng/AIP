@@ -1,5 +1,9 @@
+/*
+ * 间距统一为 4px 栅格：容器左右内边距 12，图标框 24×24，图标与文字间距 8，行高 28，行距 4。
+ * 摘要行与步骤行使用同一套左右内边距和图标框，保证图标纵向对齐。
+ */
 .process {
-  margin-bottom: 14px;
+  margin-bottom: 16px;
   background: var(--nw-surface-muted);
   border: 1px solid var(--ant-color-border);
   border-radius: 10px;
@@ -12,10 +16,11 @@
 
 .summary {
   display: flex;
-  gap: 10px;
+  gap: 8px;
   align-items: center;
   width: 100%;
-  padding: 9px 14px;
+  height: 40px;
+  padding: 0 12px;
   font: inherit;
   font-size: 13px;
   color: var(--ant-color-text-secondary);
@@ -25,19 +30,23 @@
   border: 0;
 }
 
-.badge {
+.badge,
+.stepIcon {
   display: inline-flex;
   flex: none;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
-  color: var(--ant-color-primary);
-  background: var(--nw-soft);
+  width: 24px;
+  height: 24px;
   border-radius: 6px;
 }
 
-.badge[data-state='failed'] {
+.badge {
+  color: var(--ant-color-primary);
+  background: var(--nw-soft);
+}
+
+.badge[data-status='failed'] {
   color: var(--ant-color-error);
   background: #fff1ef;
 }
@@ -64,6 +73,7 @@
 
 .chevron {
   flex: none;
+  color: var(--ant-color-text-tertiary);
   transition: transform 0.25s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
@@ -87,32 +97,97 @@
   overflow: hidden;
 }
 
+/* ---- 步骤列表：覆盖 ThoughtChain 默认的 16px 外边距与加粗标题 ---- */
 .chain {
-  padding: 2px 14px 14px;
+  gap: 4px;
+  padding: 4px 12px 12px;
+  border-top: 1px solid var(--ant-color-border-secondary);
 }
 
-.stepTitle {
-  display: inline-flex;
-  gap: 6px;
+.chain :global(.ant-thought-chain-node) {
+  gap: 8px;
+  align-items: flex-start;
+}
+
+.chain :global(.ant-thought-chain-node-icon::after) {
+  display: none;
+}
+
+.chain :global(.ant-thought-chain-node-box) {
+  flex: 1;
+  min-width: 0;
+}
+
+.chain :global(.ant-thought-chain-node-title) {
   align-items: center;
+  min-height: 24px;
+  font-weight: 400;
+}
+
+.chain :global(.ant-thought-chain-node-collapsible) {
+  padding-inline-end: 0;
+}
+
+.chain :global(.ant-thought-chain-node-collapse-icon) {
+  display: inline-flex;
+  font-size: 10px;
+  color: var(--ant-color-text-quaternary);
+}
+
+.chain :global(.ant-thought-chain-node-description) {
+  margin: 0 0 4px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--ant-color-error);
+}
+
+.chain :global(.ant-thought-chain-node-content-box) {
+  margin: 4px 0 8px;
+}
+
+.stepIcon {
+  color: var(--ant-color-text-tertiary);
+  background: var(--ant-color-bg-container);
+  border: 1px solid var(--ant-color-border-secondary);
+}
+
+.stepIcon[data-status='running'] {
+  color: var(--ant-color-primary);
+  border-color: #c7d6f3;
+  animation: breathe 1.4s ease-in-out infinite;
+}
+
+.stepIcon[data-status='failed'] {
+  color: var(--ant-color-error);
+  background: #fff6f5;
+  border-color: #ffd8d2;
+}
+
+.label {
+  display: inline-flex;
+  gap: 8px;
+  align-items: baseline;
+  font-size: 13px;
+  color: var(--ant-color-text);
 }
 
 .elapsed {
   font-size: 12px;
-  font-weight: 400;
   color: var(--ant-color-text-quaternary);
 }
 
-.stepTitle svg {
-  color: var(--ant-color-text-tertiary);
-}
-
 .reasoning {
+  /* 长思考在框内滚动，避免把对话撑得过长 */
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 8px 12px;
   margin: 0;
   font-size: 12.5px;
   line-height: 1.75;
   color: var(--ant-color-text-secondary);
   white-space: pre-wrap;
+  background: var(--ant-color-bg-container);
+  border-radius: 6px;
 }
 
 @keyframes pulse {
@@ -125,5 +200,16 @@
   50% {
     opacity: 1;
     transform: scale(1.15);
+  }
+}
+
+@keyframes breathe {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgb(34 100 229 / 0%);
+  }
+
+  50% {
+    box-shadow: 0 0 0 3px rgb(34 100 229 / 12%);
   }
 }

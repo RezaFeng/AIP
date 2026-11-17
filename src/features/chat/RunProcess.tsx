@@ -14,11 +14,13 @@ import { callKindLabels, callLabel, runStateLabels } from './labels';
 import type { Reply } from './reply';
 import styles from './RunProcess.module.css';
 
-const statusMap: Record<CallStatus, ThoughtChainItemType['status']> = {
-  running: 'loading',
-  succeeded: 'success',
-  failed: 'error',
-  interrupted: 'abort',
+type StepStatus = 'running' | 'done' | 'failed';
+
+const callStatus: Record<CallStatus, StepStatus> = {
+  running: 'running',
+  succeeded: 'done',
+  failed: 'failed',
+  interrupted: 'failed',
 };
 
 const kindIcons: Record<CallKind, LucideIcon> = {
@@ -29,8 +31,8 @@ const kindIcons: Record<CallKind, LucideIcon> = {
 };
 
 /**
- * 运行过程：思考与每次技能 / 工具 / 连接器 / 知识库调用各为一步。
- * 运行中默认展开并实时计时，结束后折叠为一行摘要。
+ * 运行过程：思考与每次技能 / 工具 / 连接器 / 知识库调用各为一行。
+ * 每行只有一个图标：形状表示类型，颜色表示状态。运行中展开并计时，结束后折叠为摘要。
  */
 export function RunProcess({ reply }: { reply: Reply }) {
   const finished = terminalStates.has(reply.state);
@@ -40,31 +42,38 @@ export function RunProcess({ reply }: { reply: Reply }) {
 
   if (!reply.reasoning && reply.calls.length === 0) return null;
 
-  const failed = reply.calls.filter((c) => c.status === 'failed').length;
+  const thinking = !finished && !reply.content && reply.calls.length === 0;
+  const failed = reply.calls.filter((c) => callStatus[c.status] === 'failed').length;
   const items: ThoughtChainItemType[] = [
     ...(reply.reasoning
       ? [
           {
             key: 'reasoning',
-            title: <StepTitle icon={Brain} label="思考过程" />,
-            status: finished || reply.content || reply.calls.length ? 'success' : 'loading',
+            icon: <StepIcon icon={Brain} status={thinking ? 'running' : 'done'} hint="思考" />,
+            title: <span className={styles.label}>思考过程</span>,
             content: <p className={styles.reasoning}>{reply.reasoning}</p>,
             collapsible: true,
-          } satisfies ThoughtChainItemType,
+          },
         ]
       : []),
     ...reply.calls.map((call) => ({
       key: call.call_id,
-      title: (
-        <StepTitle
+      icon: (
+        <StepIcon
           icon={kindIcons[call.kind]}
-          label={callLabel(call.name)}
+          status={callStatus[call.status]}
           hint={callKindLabels[call.kind]}
-          elapsed={call.elapsed_ms}
         />
       ),
+      title: (
+        <span className={styles.label}>
+          {callLabel(call.name)}
+          {call.elapsed_ms !== null && (
+            <span className={styles.elapsed}>{(call.elapsed_ms / 1000).toFixed(1)} 秒</span>
+          )}
+        </span>
+      ),
       description: call.failure_reason ?? undefined,
-      status: statusMap[call.status],
     })),
   ];
 
@@ -78,7 +87,7 @@ export function RunProcess({ reply }: { reply: Reply }) {
       >
         <span
           className={styles.badge}
-          data-state={finished ? (failed ? 'failed' : 'done') : 'running'}
+          data-status={finished ? (failed ? 'failed' : 'done') : 'running'}
         >
           {finished ? <Brain size={14} /> : <span className={styles.pulse} />}
         </span>
@@ -94,29 +103,24 @@ export function RunProcess({ reply }: { reply: Reply }) {
       </button>
       <div className={styles.body}>
         <div className={styles.inner}>
-          <ThoughtChain items={items} className={styles.chain} line="dashed" />
+          <ThoughtChain items={items} line={false} className={styles.chain} />
         </div>
       </div>
     </div>
   );
 }
 
-interface StepTitleProps {
+interface StepIconProps {
   icon: LucideIcon;
-  label: string;
-  /** 类型名只作为图标的悬停提示，不占用行内空间。 */
-  hint?: string;
-  elapsed?: number | null;
+  status: StepStatus;
+  /** 类型名作为悬停提示，不占用行内空间。 */
+  hint: string;
 }
 
-function StepTitle({ icon: Icon, label, hint, elapsed }: StepTitleProps) {
+function StepIcon({ icon: Icon, status, hint }: StepIconProps) {
   return (
-    <span className={styles.stepTitle}>
-      <Icon size={14} aria-label={hint}>
-        {hint && <title>{hint}</title>}
-      </Icon>
-      {label}
-      {elapsed != null && <span className={styles.elapsed}>{(elapsed / 1000).toFixed(1)} 秒</span>}
+    <span className={styles.stepIcon} data-status={status} title={hint}>
+      <Icon size={14} strokeWidth={2} />
     </span>
   );
 }
