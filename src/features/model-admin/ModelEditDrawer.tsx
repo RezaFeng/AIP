@@ -25,7 +25,9 @@ export function ModelEditDrawer({ model, onClosed }: Props) {
       message.success('模型参数已保存，修改能力后请重新测试');
       setOpen(false);
     },
-    onError: (error) => message.error(error.message),
+    onError: (error) => {
+      message.error(error.message);
+    },
   });
 
   return (

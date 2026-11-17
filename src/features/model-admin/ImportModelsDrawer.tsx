@@ -82,7 +82,9 @@ export function ImportModelsDrawer({ providerId: initialProviderId, onClosed }: 
       await cache.refreshModels();
       await testAll(result.created);
     },
-    onError: (error) => message.error(error.message),
+    onError: (error) => {
+      message.error(error.message);
+    },
   });
 
   const testAll = async (models: Model[]) => {
