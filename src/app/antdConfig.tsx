@@ -47,6 +47,11 @@ export const antdConfig: XProviderProps = {
       controlHeightLG: 40,
     },
     components: {
+      // 内容区沿用页面白底；浅色侧栏用布局底色
+      Layout: {
+        bodyBg: 'var(--ant-color-bg-container)',
+        lightSiderBg: color.bgLayout,
+      },
       Menu: {
         itemHeight: 40,
         itemBorderRadius: 6,

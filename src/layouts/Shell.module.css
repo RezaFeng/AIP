@@ -1,10 +1,12 @@
 .shell {
-  display: flex;
   height: 100dvh;
 }
 
+.sider {
+  border-right: 1px solid var(--ant-color-border);
+}
+
 .main {
-  flex: 1;
   min-width: 0;
   overflow: auto;
 }

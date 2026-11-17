@@ -89,6 +89,17 @@
   align-items: flex-start;
 }
 
+/* 图标位固定为 24px 方框：类型图标与组件的状态图标（进行中、失败、中断）大小、对齐一致 */
+.chain .itemIcon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  font-size: 15px;
+}
+
 /* line={false} 只去掉连线样式类，图标下方的连线伪元素仍在，需手动隐藏 */
 .chain .itemIcon::after {
   display: none;
@@ -134,11 +145,7 @@
   color: var(--ant-color-text-tertiary);
 }
 
-.stepIcon[data-status='running'] {
-  color: var(--ant-color-primary);
-}
-
-.stepIcon[data-status='failed'] {
+.stepIcon[data-failed='true'] {
   color: var(--ant-color-error);
 }
 

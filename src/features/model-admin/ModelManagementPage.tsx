@@ -1,4 +1,4 @@
-import { App, Button, Tabs } from 'antd';
+import { App, Button, Empty, Tabs } from 'antd';
 import { Boxes } from 'lucide-react';
 import { useState } from 'react';
 import { useSearchParams } from 'react-router';
@@ -103,22 +103,33 @@ export function ModelManagementPage() {
 
 function EmptyState({ onStart }: { onStart: () => void }) {
   return (
-    <section className={styles.empty}>
-      <span className={styles.emptyIcon}>
-        <Boxes size={30} />
-      </span>
-      <h2 className={styles.emptyTitle}>还没有接入模型</h2>
-      <p className={styles.description}>
-        添加供应商后自动获取模型列表，多选接入并分别配置参数，再为单位开放所需模型。
-      </p>
-      <ol className={styles.steps}>
-        <li>添加供应商</li>
-        <li>多选接入模型</li>
-        <li>单位多模型授权</li>
-      </ol>
-      <Button type="primary" onClick={onStart}>
-        添加供应商
-      </Button>
-    </section>
+    <Empty
+      className={styles.empty}
+      image={
+        <span className={styles.emptyIcon}>
+          <Boxes size={30} />
+        </span>
+      }
+      styles={{ image: { height: 'auto' } }}
+      description={
+        <>
+          <h2 className={styles.emptyTitle}>还没有接入模型</h2>
+          <p className={styles.description}>
+            添加供应商后自动获取模型列表，多选接入并分别配置参数，再为单位开放所需模型。
+          </p>
+        </>
+      }
+    >
+      <div className={styles.emptyActions}>
+        <ol className={styles.steps}>
+          <li>添加供应商</li>
+          <li>多选接入模型</li>
+          <li>单位多模型授权</li>
+        </ol>
+        <Button type="primary" onClick={onStart}>
+          添加供应商
+        </Button>
+      </div>
+    </Empty>
   );
 }

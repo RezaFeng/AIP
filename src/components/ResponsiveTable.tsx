@@ -1,4 +1,4 @@
-import { Empty, Pagination, Spin, Table } from 'antd';
+import { Descriptions, Empty, Pagination, Spin, Table } from 'antd';
 import type { ColumnType } from 'antd/es/table';
 import { useState, type ReactNode } from 'react';
 import { breakpoints } from '@/app/breakpoints';
@@ -60,6 +60,12 @@ function DesktopTable<T extends object>({
   );
 }
 
+/** 卡片里的字段：标签在左，值靠右对齐。 */
+const fieldStyles = {
+  label: { color: 'var(--ant-color-text-secondary)' },
+  content: { justifyContent: 'flex-end', textAlign: 'end' as const },
+};
+
 function MobileCards<T extends object>({
   columns,
   dataSource,
@@ -84,14 +90,17 @@ function MobileCards<T extends object>({
         {pageItems.map((record, index) => (
           <li key={String(record[rowKey])} className={styles.card}>
             <div>{renderCell(head, record, index)}</div>
-            <dl className={styles.fields}>
-              {fields.map((column) => (
-                <div key={column.key} className={styles.field}>
-                  <dt>{column.title as ReactNode}</dt>
-                  <dd>{renderCell(column, record, index)}</dd>
-                </div>
-              ))}
-            </dl>
+            <Descriptions
+              size="small"
+              column={1}
+              colon={false}
+              styles={fieldStyles}
+              items={fields.map((column) => ({
+                key: column.key,
+                label: column.title as ReactNode,
+                children: renderCell(column, record, index),
+              }))}
+            />
             {actions && <div className={styles.actions}>{renderCell(actions, record, index)}</div>}
           </li>
         ))}

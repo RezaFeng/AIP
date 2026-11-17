@@ -1,4 +1,4 @@
-import { Button, Drawer } from 'antd';
+import { Button, Drawer, Layout } from 'antd';
 import { Menu as MenuIcon } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import { Outlet, useLocation } from 'react-router';
@@ -7,7 +7,7 @@ import { BrandMark } from '@/components/BrandMark';
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import type { ShellSwitch } from './AccountMenu';
 import type { NavItem } from './navigation';
-import { SideNav } from './SideNav';
+import { COLLAPSED_NAV_WIDTH, SideNav } from './SideNav';
 import { useUiStore } from './uiStore';
 import styles from './Shell.module.css';
 
@@ -24,16 +24,25 @@ export function Shell(props: Props) {
   const { navCollapsed, toggleNav } = useUiStore();
 
   return (
-    <div className={styles.shell}>
+    <Layout hasSider={isTabletUp} className={styles.shell}>
       {isTabletUp ? (
-        <SideNav {...props} width={props.navWidth} collapsed={navCollapsed} onToggle={toggleNav} />
+        <Layout.Sider
+          theme="light"
+          width={props.navWidth}
+          collapsedWidth={COLLAPSED_NAV_WIDTH}
+          collapsed={navCollapsed}
+          trigger={null}
+          className={styles.sider}
+        >
+          <SideNav {...props} collapsed={navCollapsed} onToggle={toggleNav} />
+        </Layout.Sider>
       ) : (
         <MobileHeader {...props} />
       )}
-      <main className={styles.main}>
+      <Layout.Content className={styles.main}>
         <Outlet />
-      </main>
-    </div>
+      </Layout.Content>
+    </Layout>
   );
 }
 
@@ -64,7 +73,7 @@ function MobileHeader(props: Props) {
         closable={false}
         styles={{ body: { padding: 0 } }}
       >
-        <SideNav {...props} width={props.navWidth + 64} collapsed={false} />
+        <SideNav {...props} collapsed={false} />
       </Drawer>
     </header>
   );

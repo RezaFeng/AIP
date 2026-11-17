@@ -29,28 +29,6 @@
   list-style: none;
 }
 
-.fields {
-  display: grid;
-  gap: 8px;
-  margin: 0;
-}
-
-.field {
-  display: flex;
-  gap: 12px;
-  justify-content: space-between;
-}
-
-.field dt {
-  flex: none;
-  color: var(--ant-color-text-secondary);
-}
-
-.field dd {
-  margin: 0;
-  text-align: end;
-}
-
 .actions {
   padding-top: 12px;
   border-top: 1px solid var(--ant-color-border-secondary);

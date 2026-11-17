@@ -37,7 +37,9 @@
 
 **第 4 步剩余审查项已完成**（2026-11-17 夜）：写操作统一为 `src/hooks/useAction.ts`（基于 useMutation，表格与会话菜单使用；三个抽屉直接用 useMutation 取代手写 saving）；测试状态统一为 `model-admin/TestStatus.tsx`；Composer 发送后用 `sender.clear()`；`useAgentCapabilities` 与 `useAgentDetail` 共用智能体查询（`agentQuery`，缓存 5 分钟），技能、连接器列表独立缓存；Blob 保存统一为 `download.ts` 的 `saveBlob`。实测中顺带修复：发送不再等待历史刷新（输入框约 0.8s 清空），发送后同时刷新会话列表（避免列表中的会话版本过期导致重命名 409）。
 
-**之后**：第 5 步组件替换（FileCard、ThoughtChain status、Alert/Empty/Descriptions/Layout.Sider），完成后提交并告诉用户改了哪里，由用户自查，不需要截图自查。
+**第 5 步组件替换已完成**（2026-11-17 夜）：消息文件卡片改用 FileCard（悬停遮罩提供预览/下载，统一 `type="file"`，因文件需鉴权无法直接作图片 src）；RunProcess 的进行中/失败/中断改用 ThoughtChain `status`（成功保留类型图标，图标位统一 24px）；Mermaid 语法错误提示改用 Alert banner；模型管理空状态改用 Empty；停用确认与移动端卡片字段改用 Descriptions；外壳改用 Layout + Layout.Sider（主题 token `Layout.bodyBg` / `lightSiderBg`），SideNav 只负责内容。
+
+**之后**：代码审查整改全部完成，回到交付顺序第 5 步“连接器”（先读 ADR 0002）。
 
 ## 一、进度
 
@@ -56,7 +58,7 @@
 
 最新提交：见 `git log`。
 
-**插入的代码审查整改**（2026-11-17，用户要求先做）：1 可见问题 ✅、2 token 收敛与去深层覆盖 ✅、3 公共样式与 antd Button ✅、4 改为“对话直接对接 y-point AG-UI” ✅（`28835e1`）+ 用户追加的细节需求（见第〇节，未提交）、4 剩余审查项 ✅、5 组件替换 ⏳。整改完成后再继续交付顺序的第 5 步“连接器”（先读 ADR 0002）。
+**插入的代码审查整改**（2026-11-17，用户要求先做）：1 可见问题 ✅、2 token 收敛与去深层覆盖 ✅、3 公共样式与 antd Button ✅、4 改为“对话直接对接 y-point AG-UI” ✅（`28835e1`）+ 用户追加的细节需求（见第〇节，未提交）、4 剩余审查项 ✅、5 组件替换 ✅。整改已完成，接着做交付顺序的第 5 步“连接器”（先读 ADR 0002）。
 
 **y-point 已升级**：2026-11-17 拉取到 `6a66226`（AG-UI 统一入口），已 `uv sync` 并迁移到 057；迁移前数据库备份在 `/home/reza/devtools/y_point.db.bak-202611171601`。
 

@@ -1,6 +1,6 @@
+/* 宽度、收起动画与侧栏底色由 Layout.Sider 负责；移动端抽屉中同样撑满容器 */
 .nav {
   display: flex;
-  flex: none;
   flex-direction: column;
   gap: 12px;
   height: 100%;
@@ -8,8 +8,6 @@
   box-sizing: border-box;
   overflow: hidden;
   background: var(--ant-color-bg-layout);
-  border-right: 1px solid var(--ant-color-border);
-  transition: width var(--ant-motion-duration-mid) ease;
 }
 
 .brand {

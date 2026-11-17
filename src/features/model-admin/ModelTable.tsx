@@ -1,4 +1,4 @@
-import { App, Button, Dropdown, Input, Select, Space, Tag, Tooltip } from 'antd';
+import { App, Button, Descriptions, Dropdown, Input, Select, Space, Tag, Tooltip } from 'antd';
 import { CircleAlert, Ellipsis, Search } from 'lucide-react';
 import { useState } from 'react';
 import { modelApi, type Model, type Provider } from '@/api/models';
@@ -54,14 +54,17 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
       content: (
         <>
           <p>停用后，该模型将从用户端的模型选择器中隐藏，并停止接受新的调用。</p>
-          <dl className={styles.facts}>
-            <dt>模型 ID</dt>
-            <dd>{model.external_id}</dd>
-            <dt>供应商</dt>
-            <dd>{providerName(model.provider_id)}</dd>
-            <dt>当前可用范围</dt>
-            <dd>{availabilityLabel(model)}</dd>
-          </dl>
+          <Descriptions
+            size="small"
+            column={1}
+            colon={false}
+            className={styles.facts}
+            items={[
+              { key: 'id', label: '模型 ID', children: model.external_id },
+              { key: 'provider', label: '供应商', children: providerName(model.provider_id) },
+              { key: 'scope', label: '当前可用范围', children: availabilityLabel(model) },
+            ]}
+          />
         </>
       ),
       okText: '确认',

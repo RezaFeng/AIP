@@ -53,11 +53,3 @@
   max-height: 640px;
   overflow: auto;
 }
-
-.hint {
-  padding: 8px 12px;
-  margin: 0;
-  font-size: var(--ant-font-size-sm);
-  color: var(--ant-color-warning-text);
-  background: var(--ant-color-warning-bg);
-}

@@ -1,5 +1,5 @@
 import { Actions, CodeHighlighter } from '@ant-design/x';
-import { Button, Segmented, Skeleton, Tooltip } from 'antd';
+import { Alert, Button, Segmented, Skeleton, Tooltip } from 'antd';
 import { Download, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { saveBlob } from './download';
@@ -35,7 +35,7 @@ export function MermaidBlock({ source }: { source: string }) {
   if (rendered.svg === null) {
     return (
       <div className={styles.block}>
-        <p className={styles.hint}>流程图语法有误，已显示源码</p>
+        <Alert type="warning" banner title="流程图语法有误，已显示源码" />
         <CodeHighlighter lang="mermaid">{source}</CodeHighlighter>
       </div>
     );

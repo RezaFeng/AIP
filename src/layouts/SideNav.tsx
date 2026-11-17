@@ -15,18 +15,17 @@ interface Props {
   onToggle?: () => void;
   badge?: ReactNode;
   switchTo?: ShellSwitch;
-  width: number;
 }
 
 export const COLLAPSED_NAV_WIDTH = 64;
 
-export function SideNav({ items, collapsed, onToggle, badge, switchTo, width }: Props) {
+export function SideNav({ items, collapsed, onToggle, badge, switchTo }: Props) {
   const { pathname } = useLocation();
   const selected = items.find((item) => pathname.startsWith(item.path))?.path;
   const { conversationsHidden, toggleConversations } = useUiStore();
 
   return (
-    <nav className={styles.nav} style={{ width: collapsed ? COLLAPSED_NAV_WIDTH : width }}>
+    <nav className={styles.nav}>
       <div className={styles.brand} data-collapsed={collapsed}>
         <BrandMark size={collapsed ? 24 : 30} />
         {!collapsed && <span className={styles.product}>南枢</span>}

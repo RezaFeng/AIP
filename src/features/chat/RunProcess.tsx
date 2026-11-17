@@ -3,7 +3,6 @@ import {
   BookOpen,
   Brain,
   ChevronDown,
-  LoaderCircle,
   MessageSquareText,
   Plug,
   Sparkles,
@@ -16,16 +15,17 @@ import { LoadingDots } from '@/components/LoadingDots';
 import { callKindLabels, callLabel, runStateLabels } from './labels';
 import { formatDuration } from './format';
 import { answerOf, processSteps, type Reply, type Step } from './reply';
-import shared from '@/styles/shared.module.css';
 import styles from './RunProcess.module.css';
 
-type StepStatus = 'running' | 'done' | 'failed';
-
-const callStatus: Record<CallStatus, StepStatus> = {
-  running: 'running',
-  succeeded: 'done',
-  failed: 'failed',
-  interrupted: 'failed',
+/**
+ * 调用状态映射到 ThoughtChain 的节点状态：进行中、失败、中断由组件显示状态图标；
+ * 成功时不设状态，保留表示类型的图标（形状区分技能 / 工具 / 连接器 / 知识库）。
+ */
+const callStatus: Record<CallStatus, ThoughtChainItemType['status']> = {
+  running: 'loading',
+  succeeded: undefined,
+  failed: 'error',
+  interrupted: 'abort',
 };
 
 const kindIcons: Record<CallKind, LucideIcon> = {
@@ -67,14 +67,15 @@ export function RunProcess({ reply }: { reply: Reply }) {
   const expandable = steps.length > 0;
 
   const calls = steps.flatMap((s) => (s.kind === 'call' ? [s.call] : []));
-  const failed = calls.filter((c) => callStatus[c.status] === 'failed').length;
+  const failed = calls.filter((c) => c.status === 'failed' || c.status === 'interrupted').length;
   const items: ThoughtChainItemType[] = steps.map((step) => {
     switch (step.kind) {
       case 'reasoning': {
         const active = thinking && step === last;
         return {
           key: step.id,
-          icon: <StepIcon icon={Brain} status={active ? 'running' : 'done'} hint="思考" />,
+          icon: <StepIcon icon={Brain} hint="思考" />,
+          status: active ? 'loading' : undefined,
           title: (
             <span className={styles.label}>
               {step.startedAt && step.finishedAt
@@ -89,7 +90,7 @@ export function RunProcess({ reply }: { reply: Reply }) {
       case 'text':
         return {
           key: step.id,
-          icon: <StepIcon icon={MessageSquareText} status="done" hint="说明" />,
+          icon: <StepIcon icon={MessageSquareText} hint="说明" />,
           title: <span className={styles.label}>说明</span>,
           content: <p className={styles.reasoning}>{step.text}</p>,
           collapsible: true,
@@ -97,13 +98,8 @@ export function RunProcess({ reply }: { reply: Reply }) {
       case 'call':
         return {
           key: step.id,
-          icon: (
-            <StepIcon
-              icon={kindIcons[step.call.kind]}
-              status={callStatus[step.call.status]}
-              hint={callKindLabels[step.call.kind]}
-            />
-          ),
+          icon: <StepIcon icon={kindIcons[step.call.kind]} hint={callKindLabels[step.call.kind]} />,
+          status: callStatus[step.call.status],
           title: (
             <span className={styles.label}>
               {callLabel(step.call.name)}
@@ -129,7 +125,7 @@ export function RunProcess({ reply }: { reply: Reply }) {
         disabled={!expandable}
         onClick={() => setExpanded(!open)}
       >
-        <StepIcon icon={Brain} status={finished && failed ? 'failed' : 'done'} hint="运行过程" />
+        <StepIcon icon={Brain} hint="运行过程" failed={finished && failed > 0} />
         <span className={styles.text}>
           {finished ? (
             <>
@@ -173,20 +169,16 @@ export function RunProcess({ reply }: { reply: Reply }) {
 
 interface StepIconProps {
   icon: LucideIcon;
-  status: StepStatus;
   /** 类型名作为悬停提示，不占用行内空间。 */
   hint: string;
+  failed?: boolean;
 }
 
-/** 运行中用旋转弧线表示进行，方向一致地循环，而不是整体闪烁。 */
-function StepIcon({ icon: Icon, status, hint }: StepIconProps) {
+/** 表示步骤类型的图标；进行中、失败等状态由 ThoughtChain 的 status 显示。 */
+function StepIcon({ icon: Icon, hint, failed = false }: StepIconProps) {
   return (
-    <span className={styles.stepIcon} data-status={status} title={hint}>
-      {status === 'running' ? (
-        <LoaderCircle size={15} className={shared.spin} />
-      ) : (
-        <Icon size={15} />
-      )}
+    <span className={styles.stepIcon} data-failed={failed} title={hint}>
+      <Icon size={15} />
     </span>
   );
 }
