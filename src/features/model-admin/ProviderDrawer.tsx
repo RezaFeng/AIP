@@ -22,6 +22,7 @@ export function ProviderDrawer({ provider, onClosed }: Props) {
   const [form] = Form.useForm<ProviderInput>();
   const [open, setOpen] = useState(true);
   const [saved, setSaved] = useState(provider);
+  const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [test, setTest] = useState<ConnectionTest | 'testing'>();
 
@@ -41,6 +42,7 @@ export function ProviderDrawer({ provider, onClosed }: Props) {
         ? await providerApi.update(saved.id, payload)
         : await providerApi.create(payload);
       setSaved(result);
+      setDirty(false);
       form.setFieldValue('api_key', undefined);
       await cache.refreshProviders();
       return result;
@@ -53,7 +55,8 @@ export function ProviderDrawer({ provider, onClosed }: Props) {
     try {
       await action();
     } catch (error) {
-      if (error instanceof Error && !('errorFields' in error)) message.error(error.message);
+      // 表单校验失败时 antd 已在字段下提示，只有请求错误需要弹出
+      if (error instanceof Error) message.error(error.message);
     }
   };
 
@@ -76,7 +79,7 @@ export function ProviderDrawer({ provider, onClosed }: Props) {
       setOpen(false);
     });
 
-  const testLabel = !saved ? '保存并测试' : form.isFieldsTouched() ? '保存并检测' : '重新检测';
+  const testLabel = !saved ? '保存并测试' : dirty ? '保存并检测' : '重新检测';
 
   return (
     <Drawer
@@ -97,6 +100,7 @@ export function ProviderDrawer({ provider, onClosed }: Props) {
       <Form<ProviderInput>
         form={form}
         layout="vertical"
+        onValuesChange={() => setDirty(true)}
         initialValues={provider ?? { kind: 'openai_compatible', timeout_seconds: 120 }}
       >
         <Form.Item

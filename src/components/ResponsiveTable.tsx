@@ -61,10 +61,12 @@ function MobileCards<T extends object>({
   emptyText,
 }: Props<T>) {
   const [page, setPage] = useState(1);
+  // 筛选后数据变少时，页码不超过最后一页
+  const current = Math.min(page, Math.max(1, Math.ceil(dataSource.length / PAGE_SIZE)));
   const [head, ...rest] = columns;
   const fields = rest.filter((c) => c.key !== ACTIONS_KEY);
   const actions = rest.find((c) => c.key === ACTIONS_KEY);
-  const pageItems = dataSource.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+  const pageItems = dataSource.slice((current - 1) * PAGE_SIZE, current * PAGE_SIZE);
 
   return (
     <Spin spinning={Boolean(loading)}>
@@ -89,7 +91,7 @@ function MobileCards<T extends object>({
       </ul>
       <Pagination
         className={styles.pagination}
-        current={page}
+        current={current}
         pageSize={PAGE_SIZE}
         total={dataSource.length}
         hideOnSinglePage

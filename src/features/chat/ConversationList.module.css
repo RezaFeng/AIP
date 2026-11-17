@@ -85,8 +85,12 @@
 .scroll :global(.ant-conversations-item-active),
 .scroll :global(.ant-conversations-item-active:hover) {
   font-weight: 600;
-  color: var(--nw-type-accent);
   background: var(--nw-nav-active-bg);
+}
+
+/* 组件把标题颜色直接设在 label 上，需针对 label 覆盖 */
+.scroll :global(.ant-conversations-item-active .ant-conversations-label) {
+  color: var(--nw-type-accent);
 }
 
 .scroll :global(.ant-conversations-item svg) {

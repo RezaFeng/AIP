@@ -103,6 +103,12 @@
   opacity: 1;
 }
 
+@media (hover: none) {
+  .size {
+    opacity: 1;
+  }
+}
+
 .empty {
   margin-top: 64px;
 }
