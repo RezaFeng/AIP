@@ -14,16 +14,16 @@
   cursor: pointer;
   background: var(--ant-color-bg-container);
   border: 1px solid var(--ant-color-border);
-  border-radius: 10px;
+  border-radius: var(--ant-border-radius-lg);
   transition:
-    border-color 0.2s,
-    box-shadow 0.2s,
-    transform 0.2s;
+    border-color var(--ant-motion-duration-mid),
+    box-shadow var(--ant-motion-duration-mid),
+    transform var(--ant-motion-duration-mid);
 }
 
 .chip:hover,
 .chip:focus-visible {
-  border-color: #b9cdf7;
+  border-color: var(--ant-color-primary-border);
   outline: none;
   box-shadow: 0 4px 14px rgb(34 100 229 / 8%);
   transform: translateY(-1px);
@@ -43,7 +43,7 @@
   justify-content: center;
   width: 36px;
   height: 36px;
-  border-radius: 8px;
+  border-radius: var(--ant-border-radius-lg);
 }
 
 .meta {
@@ -61,7 +61,7 @@
 }
 
 .sub {
-  font-size: 12px;
+  font-size: var(--ant-font-size-sm);
   color: var(--ant-color-text-tertiary);
 }
 
@@ -69,7 +69,7 @@
   display: flex;
   flex: none;
   opacity: 0;
-  transition: opacity 0.2s;
+  transition: opacity var(--ant-motion-duration-mid);
 }
 
 .chip:hover .actions,

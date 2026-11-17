@@ -40,7 +40,7 @@ export function NewChat() {
 
   return (
     <section className={styles.page}>
-      <ChatHeader />
+      <ChatHeader bordered={false} />
       <div className={styles.center}>
         <h2 className={styles.greeting}>
           <Sparkles size={28} />

@@ -19,6 +19,7 @@ interface Props<T> {
 
 const PAGE_SIZE = 10;
 const ACTIONS_KEY = 'actions';
+const headerCellStyle = { fontSize: 'var(--ant-font-size-sm)', fontWeight: 400 };
 
 /** 桌面端为表格；移动端改为卡片：首列作标题，key 为 actions 的列置于卡片底部。 */
 export function ResponsiveTable<T extends object>(props: Props<T>) {
@@ -37,6 +38,12 @@ function DesktopTable<T extends object>({
   return (
     <Table<T>
       className={styles.table}
+      classNames={{
+        section: styles.section,
+        body: { row: styles.row },
+      }}
+      // 表头规则带 .ant-table-wrapper 与元素选择器，类名难以覆盖，用语义内联样式
+      styles={{ header: { cell: headerCellStyle } }}
       columns={columns}
       dataSource={dataSource}
       rowKey={rowKey}
@@ -90,7 +97,7 @@ function MobileCards<T extends object>({
         ))}
       </ul>
       <Pagination
-        className={styles.pagination}
+        align="center"
         current={current}
         pageSize={PAGE_SIZE}
         total={dataSource.length}

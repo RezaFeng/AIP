@@ -7,127 +7,91 @@
   border-inline-start: 1px solid var(--ant-color-border-secondary);
 }
 
-/* 标签栏：浅底胶囊标签，当前标签白底，悬停显示关闭 */
+/* 标签栏：浅底胶囊标签，当前标签白底，悬停显示关闭。尺寸由 Tabs token 控制，见 Workspace.tsx */
 .tabs {
+  display: flex;
   flex: 1;
+  flex-direction: column;
   min-height: 0;
 }
 
-/* 内边距放在 antd 会测量的元素上（列表、右侧操作区），放在 nav 上会让滚动定位偏差 */
-.tabs :global(.ant-tabs-nav) {
+.header {
   height: 48px;
-  margin: 0;
-  background: var(--nw-nav-bg);
-  border-bottom: 1px solid var(--ant-color-border-secondary);
+  background: var(--ant-color-bg-layout);
 }
 
-.tabs :global(.ant-tabs-nav::before) {
-  display: none;
-}
-
-.tabs :global(.ant-tabs-nav-list) {
+/* 内边距放在 antd 会测量的列表与右侧操作区上，放在 nav 上会让滚动定位偏差；列表没有语义插槽 */
+.header :global(.ant-tabs-nav-list) {
   align-items: center;
   padding-inline-start: 8px;
 }
 
-.tabs :global(.ant-tabs-extra-content) {
+.extra {
   padding-inline: 4px 10px;
 }
 
-/*
- * 选择器需高于 antd 卡片标签自带的规则（上圆角、下直角与边框），否则会出现半圆半方。
- * 预览标签等宽，长文件名省略，关闭按钮始终留在标签内。
- */
-.tabs:global(.ant-tabs-card.ant-tabs-top) > :global(.ant-tabs-nav) :global(.ant-tabs-tab) {
+/* 卡片标签自带的背景规则带 .ant-tabs-card 前缀，需同样两级类名才能覆盖悬停色 */
+.tabs .tab {
   gap: 4px;
   width: 168px;
   height: 32px;
-  padding: 0 4px 0 10px;
-  margin: 0;
-  background: transparent;
-  border: 0;
-  border-radius: 8px;
-  transition: background 0.15s;
 }
 
-.tabs:global(.ant-tabs-card.ant-tabs-top)
-  > :global(.ant-tabs-nav)
-  :global(.ant-tabs-tab[data-node-key='files']) {
+.tabs .tab[data-node-key='files'] {
   width: auto;
 }
 
-.tabs:global(.ant-tabs-card.ant-tabs-top) > :global(.ant-tabs-nav) :global(.ant-tabs-tab:hover) {
-  background: rgb(15 35 75 / 5%);
+.tabs .tab:hover {
+  background: var(--ant-color-bg-text-hover);
 }
 
-.tabs:global(.ant-tabs-card.ant-tabs-top)
-  > :global(.ant-tabs-nav)
-  :global(.ant-tabs-tab.ant-tabs-tab-active) {
+.tabs .tab:global(.ant-tabs-tab-active) {
   background: var(--ant-color-bg-container);
-  box-shadow:
-    0 1px 2px rgb(15 35 75 / 8%),
-    0 0 0 1px rgb(15 35 75 / 6%);
+  box-shadow: var(--ant-box-shadow-tertiary);
 }
 
-.tabs:global(.ant-tabs-card.ant-tabs-top) > :global(.ant-tabs-nav) :global(.ant-tabs-tab-btn) {
+.tab > :global(.ant-tabs-tab-btn) {
   flex: 1;
   min-width: 0;
 }
 
-.tabs:global(.ant-tabs-card.ant-tabs-top) > :global(.ant-tabs-nav) :global(.ant-tabs-tab-remove) {
+.tabs .remove {
   display: grid;
-  flex: none;
   place-items: center;
   width: 20px;
   height: 20px;
-  padding: 0;
   margin: 0;
   color: var(--ant-color-text-quaternary);
-  border-radius: 4px;
+  border-radius: var(--ant-border-radius-sm);
   opacity: 0;
-  transition: opacity 0.15s;
 }
 
-.tabs:global(.ant-tabs-card.ant-tabs-top)
-  > :global(.ant-tabs-nav)
-  :global(.ant-tabs-tab:hover .ant-tabs-tab-remove),
-.tabs:global(.ant-tabs-card.ant-tabs-top)
-  > :global(.ant-tabs-nav)
-  :global(.ant-tabs-tab-active .ant-tabs-tab-remove),
-.tabs:global(.ant-tabs-card.ant-tabs-top)
-  > :global(.ant-tabs-nav)
-  :global(.ant-tabs-tab-remove:focus-visible) {
+.tab:hover .remove,
+.tab:global(.ant-tabs-tab-active) .remove,
+.remove:focus-visible {
   opacity: 1;
 }
 
+.tabs .remove:hover {
+  color: var(--ant-color-text);
+  background: var(--ant-color-bg-text-hover);
+}
+
 @media (hover: none) {
-  .tabs:global(.ant-tabs-card.ant-tabs-top) > :global(.ant-tabs-nav) :global(.ant-tabs-tab-remove) {
+  .tabs .remove {
     opacity: 1;
   }
 }
 
-.tabs:global(.ant-tabs-card.ant-tabs-top)
-  > :global(.ant-tabs-nav)
-  :global(.ant-tabs-tab-remove:hover) {
-  color: var(--ant-color-text);
-  background: rgb(15 35 75 / 6%);
-}
-
-/* 标签内容撑满剩余高度（表格、PDF 等预览需要确定的高度） */
-.tabs:global(.ant-tabs) {
-  display: flex;
-  flex-direction: column;
-}
-
-.tabs :global(.ant-tabs-body-holder) {
+/* 内容区撑满剩余高度（表格、PDF 等预览需要确定的高度）；holder 没有语义插槽 */
+.tabs > :global(.ant-tabs-body-holder) {
   flex: 1;
   min-height: 0;
 }
 
-.tabs :global(.ant-tabs-body),
-.tabs :global(.ant-tabs-content) {
+.body,
+.pane {
   height: 100%;
-  min-height: 0;
 }
 
 .tabLabel {
@@ -139,7 +103,7 @@
   color: var(--ant-color-text-secondary);
 }
 
-.tabs :global(.ant-tabs-tab-active) .tabLabel {
+.tab:global(.ant-tabs-tab-active) .tabLabel {
   color: var(--ant-color-text);
 }
 
@@ -156,5 +120,5 @@
 
 .folder {
   flex: none;
-  color: #e3a008;
+  color: var(--nw-folder);
 }

@@ -11,13 +11,13 @@
   cursor: pointer;
   background: transparent;
   border: 0;
-  border-radius: 8px;
-  transition: background 0.15s;
+  border-radius: var(--ant-border-radius-lg);
+  transition: background var(--ant-motion-duration-mid);
 }
 
 .trigger:hover,
 .trigger[aria-expanded='true'] {
-  background: var(--nw-nav-bg);
+  background: var(--ant-color-bg-layout);
 }
 
 .model {
@@ -34,7 +34,7 @@
 .chevron {
   flex: none;
   color: var(--ant-color-text-tertiary);
-  transition: transform 0.2s;
+  transition: transform var(--ant-motion-duration-mid);
 }
 
 .trigger[aria-expanded='false'] .chevron {
@@ -69,5 +69,5 @@
 }
 
 .submenu :global(.ant-dropdown-menu-item-group-title) {
-  font-size: 12px;
+  font-size: var(--ant-font-size-sm);
 }

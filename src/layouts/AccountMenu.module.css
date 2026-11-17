@@ -41,6 +41,6 @@
 }
 
 .role {
-  font-size: 12px;
+  font-size: var(--ant-font-size-sm);
   color: var(--ant-color-text-secondary);
 }

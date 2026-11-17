@@ -14,13 +14,22 @@ import styles from './MessageList.module.css';
 /** 离底部小于该距离视为“在底部”。 */
 const BOTTOM_THRESHOLD = 80;
 
-/** 角色配置放在模块级，保证引用稳定（Bubble.List 依赖它避免重置动画）。 */
+/**
+ * 角色配置放在模块级，保证引用稳定（Bubble.List 依赖它避免重置动画）。
+ * 角色的 classNames 会整体覆盖 Bubble.List 上的 classNames，气泡类名因此写在角色里。
+ */
 const roles: BubbleListProps['role'] = {
   user: {
     placement: 'end',
     variant: 'filled',
     styles: { root: { paddingInlineStart: 0 } },
-    classNames: { content: styles.question, footer: styles.hoverFooter },
+    classNames: {
+      root: styles.bubble,
+      body: styles.questionBody,
+      header: styles.questionHeader,
+      content: styles.question,
+      footer: styles.hoverFooter,
+    },
     header: (_, { extraInfo }) => (
       <FileChips files={(extraInfo!.question as Message).attachments} />
     ),
@@ -34,7 +43,12 @@ const roles: BubbleListProps['role'] = {
     variant: 'borderless',
     // AI 回复占满内容宽度（Bubble.List 默认为另一侧预留 15%）
     styles: { root: { paddingInlineEnd: 0 } },
-    classNames: { content: styles.answer, footer: styles.hoverFooter },
+    classNames: {
+      root: styles.bubble,
+      body: styles.answerBody,
+      content: styles.answer,
+      footer: styles.hoverFooter,
+    },
     loadingRender: () => <ThinkingIndicator />,
     header: (_, { extraInfo }) => <AnswerHeader message={extraInfo!.question as Message} />,
     contentRender: (reply: Reply) => <ReplyContent reply={reply} />,
@@ -72,7 +86,7 @@ export function MessageList({ turns }: { turns: Turn[] }) {
     if (lastRunId) scrollToBottom();
   }, [lastRunId, scrollToBottom]);
 
-  const items: BubbleItemType[] = turns.flatMap((turn, index) => [
+  const items: BubbleItemType[] = turns.flatMap((turn) => [
     {
       key: `q-${turn.runId}`,
       role: 'user',
@@ -84,15 +98,19 @@ export function MessageList({ turns }: { turns: Turn[] }) {
       role: 'ai',
       content: turn.reply,
       loading: isWaiting(turn.reply),
-      // 最后一轮的操作栏常驻，其余悬停显示
-      className: index === turns.length - 1 ? styles.latest : undefined,
       extraInfo: { question: turn.question, turn },
     },
   ]);
 
   return (
     <div className={styles.wrapper} onScrollCapture={trackScroll}>
-      <Bubble.List ref={list} items={items} role={roles} className={styles.list} />
+      <Bubble.List
+        ref={list}
+        items={items}
+        role={roles}
+        className={styles.list}
+        classNames={{ scroll: styles.scroll }}
+      />
       <ScrollToBottom visible={!atBottom} hasNew={running} onClick={scrollToBottom} />
     </div>
   );

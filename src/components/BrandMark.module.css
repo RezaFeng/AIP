@@ -3,6 +3,6 @@
   flex: none;
   align-items: center;
   justify-content: center;
-  color: #fff;
+  color: var(--ant-color-white);
   background: var(--ant-color-primary);
 }

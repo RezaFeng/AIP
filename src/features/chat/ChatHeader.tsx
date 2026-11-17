@@ -10,14 +10,16 @@ interface Props {
   /** 文件栏收起时显示展开按钮。 */
   onOpenFiles?: () => void;
   fileCount?: number;
+  /** 底部分隔线，新对话页不需要。 */
+  bordered?: boolean;
 }
 
-export function ChatHeader({ title, menu, onOpenFiles, fileCount = 0 }: Props) {
+export function ChatHeader({ title, menu, onOpenFiles, fileCount = 0, bordered = true }: Props) {
   const { message } = App.useApp();
   const { openConversations } = useChatLayout();
 
   return (
-    <header className={styles.header}>
+    <header className={styles.header} data-bordered={bordered}>
       {openConversations && (
         <Button
           type="text"

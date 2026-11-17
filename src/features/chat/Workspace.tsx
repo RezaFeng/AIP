@@ -1,4 +1,4 @@
-import { Button, Tabs, Tooltip } from 'antd';
+import { Button, ConfigProvider, Tabs, Tooltip } from 'antd';
 import { FolderOpen, PanelRightClose } from 'lucide-react';
 import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
 import type { FileRef } from '@/api/chat';
@@ -68,6 +68,19 @@ export function useWorkspaceTabs() {
 
 export type WorkspaceTabs = ReturnType<typeof useWorkspaceTabs>;
 
+/** 胶囊式标签：透明底、紧凑内边距（高度见样式）。 */
+const tabsTheme = {
+  components: {
+    Tabs: {
+      cardBg: 'transparent',
+      cardPaddingSM: '0 4px 0 10px',
+    },
+  },
+};
+
+/** 卡片标签默认带边框、仅上方圆角，且选择器层级较深；语义样式以内联方式覆盖。 */
+const tabItemStyle = { border: 0, borderRadius: 'var(--ant-border-radius-lg)' };
+
 interface Props {
   tabs: WorkspaceTabs;
   files: ReactNode;
@@ -105,30 +118,42 @@ export function Workspace({ tabs, files, onDownload }: Props) {
 
   return (
     <aside className={styles.workspace}>
-      <Tabs
-        type="editable-card"
-        hideAdd
-        size="small"
-        tabBarGutter={2}
-        className={styles.tabs}
-        activeKey={tabs.active}
-        onChange={tabs.setActive}
-        onEdit={(key, action) => action === 'remove' && tabs.close(String(key))}
-        items={items}
-        tabBarExtraContent={{
-          right: (
-            <Tooltip title="收起文件栏">
-              <Button
-                type="text"
-                size="small"
-                icon={<PanelRightClose size={16} />}
-                onClick={tabs.collapse}
-                aria-label="收起文件栏"
-              />
-            </Tooltip>
-          ),
-        }}
-      />
+      <ConfigProvider theme={tabsTheme}>
+        <Tabs
+          type="editable-card"
+          hideAdd
+          size="small"
+          tabBarGutter={2}
+          className={styles.tabs}
+          classNames={{
+            header: styles.header,
+            item: styles.tab,
+            remove: styles.remove,
+            body: styles.body,
+            content: styles.pane,
+          }}
+          styles={{ item: tabItemStyle }}
+          activeKey={tabs.active}
+          onChange={tabs.setActive}
+          onEdit={(key, action) => action === 'remove' && tabs.close(String(key))}
+          items={items}
+          tabBarExtraContent={{
+            right: (
+              <div className={styles.extra}>
+                <Tooltip title="收起文件栏">
+                  <Button
+                    type="text"
+                    size="small"
+                    icon={<PanelRightClose size={16} />}
+                    onClick={tabs.collapse}
+                    aria-label="收起文件栏"
+                  />
+                </Tooltip>
+              </div>
+            ),
+          }}
+        />
+      </ConfigProvider>
     </aside>
   );
 }

@@ -7,9 +7,9 @@
   padding: 24px 8px 16px;
   box-sizing: border-box;
   overflow: hidden;
-  background: var(--nw-nav-bg);
+  background: var(--ant-color-bg-layout);
   border-right: 1px solid var(--ant-color-border);
-  transition: width 0.2s ease;
+  transition: width var(--ant-motion-duration-mid) ease;
 }
 
 .brand {
@@ -25,18 +25,13 @@
 }
 
 .product {
-  font-size: 16px;
+  font-size: var(--ant-font-size-lg);
   font-weight: 700;
   white-space: nowrap;
 }
 
 .badge {
   padding-inline: 4px;
-}
-
-.nav :global(.ant-menu) {
-  background: transparent;
-  border-inline-end: 0 !important;
 }
 
 .nav :global(.ant-menu-item-selected) {

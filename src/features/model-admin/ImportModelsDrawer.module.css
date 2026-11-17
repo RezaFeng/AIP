@@ -27,7 +27,7 @@
   border: 0;
 }
 
-.panel > :global(.ant-btn) {
+.done {
   align-self: flex-start;
 }
 
@@ -39,7 +39,7 @@
 
 .heading {
   margin: 8px 0 0;
-  font-size: 16px;
+  font-size: var(--ant-font-size-lg);
   font-weight: 500;
 }
 
@@ -78,7 +78,7 @@
 
 .hint {
   margin-inline-start: 8px;
-  font-size: 12px;
+  font-size: var(--ant-font-size-sm);
   font-weight: 400;
   color: var(--ant-color-text-tertiary);
 }
@@ -89,7 +89,7 @@
 
 .succeeded,
 .failed {
-  font-size: 12px;
+  font-size: var(--ant-font-size-sm);
 }
 
 .succeeded {

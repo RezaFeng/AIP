@@ -19,7 +19,7 @@
   gap: 8px;
   align-items: baseline;
   padding-inline: 4px;
-  font-size: 12px;
+  font-size: var(--ant-font-size-sm);
   color: var(--ant-color-text-secondary);
 }
 
@@ -27,6 +27,7 @@
   color: var(--ant-color-text-quaternary);
 }
 
+/* 滚动区伸到侧栏边缘，滚动条贴边；内边距补回内容缩进 */
 .scroll {
   flex: 1;
   min-height: 0;
@@ -35,12 +36,12 @@
   overflow-y: auto;
 }
 
-.scroll :global(.ant-conversations) {
+.conversations {
   padding: 0;
 }
 
 .group {
-  font-size: 12px;
+  font-size: var(--ant-font-size-sm);
   color: var(--ant-color-text-secondary);
 }
 
@@ -51,7 +52,7 @@
   align-items: center;
   padding: 4px;
   font: inherit;
-  font-size: 12px;
+  font-size: var(--ant-font-size-sm);
   color: var(--ant-color-text-secondary);
   cursor: pointer;
   background: none;
@@ -59,7 +60,7 @@
 }
 
 .back {
-  font-size: 14px;
+  font-size: var(--ant-font-size);
   color: var(--ant-color-text);
 }
 
@@ -68,37 +69,28 @@
   color: var(--ant-color-primary);
 }
 
-.scroll :global(.ant-conversations-item) {
-  height: 38px;
+.item {
   margin-bottom: 2px;
-  color: var(--ant-color-text);
-  border-radius: 8px;
-  transition:
-    background 0.15s,
-    color 0.15s;
 }
 
-.scroll :global(.ant-conversations-item:hover) {
-  background: #edf1f8;
-}
-
-.scroll :global(.ant-conversations-item-active),
-.scroll :global(.ant-conversations-item-active:hover) {
+/* 选中态底色需高于组件的选中与悬停规则（.ant-conversations 前缀 + :not():hover） */
+.list .item:global(.ant-conversations-item-active),
+.list .item:global(.ant-conversations-item-active):hover {
   font-weight: 600;
   background: var(--nw-nav-active-bg);
 }
 
 /* 组件把标题颜色直接设在 label 上，需针对 label 覆盖 */
-.scroll :global(.ant-conversations-item-active .ant-conversations-label) {
+.item:global(.ant-conversations-item-active) :global(.ant-conversations-label) {
   color: var(--nw-type-accent);
 }
 
-.scroll :global(.ant-conversations-item svg) {
+.item svg {
   flex: none;
   color: var(--ant-color-text-tertiary);
 }
 
-.scroll :global(.ant-conversations-item-active svg) {
+.item:global(.ant-conversations-item-active) svg {
   color: var(--ant-color-primary);
 }
 

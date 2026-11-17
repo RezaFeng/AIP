@@ -1,11 +1,16 @@
-/* 原型中 antd token 之外的品牌色，命名沿用原型变量 nw-* */
+/*
+ * 原型中 antd token 之外的品牌色，命名沿用原型变量 nw-*。
+ * 与 antd token 同值的颜色直接用 --ant-*（挂在应用根节点上，:root 上取不到）。
+ * nav-active-bg、type-accent 与 antdConfig 中 Menu 的选中色一致。
+ */
 :root {
-  --nw-nav-bg: #f5f7fb;
   --nw-nav-active-bg: #e6eefe;
-  --nw-soft: #eaf1ff;
-  --nw-avatar-bg: #e1e9f9;
   --nw-type-accent: #1b56cc;
+  --nw-avatar-bg: #e1e9f9;
   --nw-surface-muted: #f7f9fd;
+  --nw-folder: #8c9bb0;
+  --nw-scrollbar: #d5dde8;
+  --nw-scrollbar-hover: #b8c4d4;
 }
 
 html,
@@ -36,7 +41,7 @@ body {
 /* 细而浅的滚动条：轨道透明，悬停时略加深 */
 * {
   scrollbar-width: thin;
-  scrollbar-color: #d5dde8 transparent;
+  scrollbar-color: var(--nw-scrollbar) transparent;
 }
 
 ::-webkit-scrollbar {
@@ -49,10 +54,10 @@ body {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #d5dde8;
+  background: var(--nw-scrollbar);
   border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #b8c4d4;
+  background: var(--nw-scrollbar-hover);
 }

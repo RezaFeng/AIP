@@ -18,12 +18,12 @@
   align-items: center;
   height: 56px;
   padding: 0 12px;
-  background: var(--nw-nav-bg);
+  background: var(--ant-color-bg-layout);
   border-bottom: 1px solid var(--ant-color-border);
 }
 
 .product {
-  font-size: 16px;
+  font-size: var(--ant-font-size-lg);
   font-weight: 700;
 }
 

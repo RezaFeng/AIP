@@ -25,7 +25,7 @@
 
 .capability:global(.ant-tag-checkable-checked) {
   color: var(--ant-color-primary);
-  background: var(--nw-soft);
+  background: var(--ant-color-primary-bg);
   border-color: var(--ant-color-primary);
 }
 

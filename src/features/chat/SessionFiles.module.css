@@ -17,7 +17,7 @@
   flex: 1;
   min-width: 0;
   overflow: hidden;
-  font-size: 12px;
+  font-size: var(--ant-font-size-sm);
   color: var(--ant-color-text-tertiary);
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -30,53 +30,26 @@
   overflow-y: auto;
 }
 
-.tree :global(.ant-tree) {
-  background: transparent;
-}
-
-.tree :global(.ant-tree-treenode) {
-  padding: 1px 0;
-}
-
-.tree :global(.ant-tree-switcher) {
+/* 节点高度、悬停与选中配色来自 Tree token（antdConfig）；文字颜色随节点状态继承 */
+.tree .switcher {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   color: var(--ant-color-text-tertiary);
 }
 
-.tree :global(.ant-tree-node-content-wrapper) {
-  min-height: 34px;
-  padding: 0 8px;
-  border-radius: 6px;
-  transition: background 0.15s;
-}
-
-.tree :global(.ant-tree-node-content-wrapper:hover) {
-  background: var(--nw-nav-bg);
-}
-
-.tree :global(.ant-tree-treenode-selected .ant-tree-node-content-wrapper),
-.tree :global(.ant-tree-node-content-wrapper.ant-tree-node-selected) {
-  color: var(--nw-type-accent);
-  background: var(--nw-soft);
-}
-
-.tree :global(.ant-tree-treenode-disabled .ant-tree-node-content-wrapper) {
-  opacity: 0.5;
-}
-
+/* 节点自带 4px 内边距，再补 4px 使文字距底色边缘 8px */
 .row {
   display: flex;
   gap: 8px;
   align-items: center;
   min-height: 34px;
-  color: var(--ant-color-text);
+  padding-inline: 4px;
 }
 
 .folder {
   flex: none;
-  color: #8c9bb0;
+  color: var(--nw-folder);
 }
 
 .name {
@@ -90,13 +63,13 @@
 .count,
 .size {
   flex: none;
-  font-size: 12px;
+  font-size: var(--ant-font-size-sm);
   color: var(--ant-color-text-quaternary);
 }
 
 .size {
   opacity: 0;
-  transition: opacity 0.15s;
+  transition: opacity var(--ant-motion-duration-mid);
 }
 
 .row:hover .size {
@@ -120,7 +93,7 @@
   justify-content: space-between;
   height: 36px;
   padding: 0 18px;
-  font-size: 12px;
+  font-size: var(--ant-font-size-sm);
   color: var(--ant-color-text-tertiary);
   border-top: 1px solid var(--ant-color-border);
 }

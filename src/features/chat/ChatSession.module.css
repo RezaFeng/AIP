@@ -25,7 +25,7 @@
   inset: -28px 0 100%;
   pointer-events: none;
   content: '';
-  background: linear-gradient(to bottom, rgb(255 255 255 / 0%), var(--ant-color-bg-container));
+  background: linear-gradient(to bottom, transparent, var(--ant-color-bg-container));
 }
 
 @media (max-width: 767px) {

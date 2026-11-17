@@ -113,6 +113,7 @@ export function SessionFiles(props: Props) {
         {count ? (
           <Tree<Node>
             blockNode
+            classNames={{ itemSwitcher: styles.switcher }}
             expandedKeys={expanded}
             onExpand={(keys) => setExpanded(keys.map(String))}
             showIcon={false}

@@ -1,8 +1,17 @@
-import type { ConfigProviderProps } from 'antd';
+import type { XProviderProps } from '@ant-design/x';
 import zhCN from 'antd/locale/zh_CN';
 
+/** 原型中被多个 token 引用的颜色；CSS 中对应 --ant-* 变量或 global.css 的 --nw-*。 */
+const color = {
+  textSecondary: '#56667D',
+  bgLayout: '#F5F7FB',
+  hover: '#EBF0F8',
+  navActiveBg: '#E6EEFE',
+  accent: '#1B56CC',
+};
+
 /** 原型《电网智能体.pen》的设计变量映射到 antd token，并统一组件默认行为。 */
-export const antdConfig: ConfigProviderProps = {
+export const antdConfig: XProviderProps = {
   locale: zhCN,
   button: { autoInsertSpace: false },
   drawer: { closable: { placement: 'end' } },
@@ -21,11 +30,16 @@ export const antdConfig: ConfigProviderProps = {
       colorPrimary: '#2264E5',
       colorLink: '#2264E5',
       colorText: '#192A42',
-      colorTextSecondary: '#56667D',
+      colorTextSecondary: color.textSecondary,
       colorTextTertiary: '#65758C',
       colorBorder: '#E3EAF3',
       colorBorderSecondary: '#E3EAF3',
-      colorBgLayout: '#F5F7FB',
+      colorBgLayout: color.bgLayout,
+      // 浅主色底与边框（选中、强调卡片），悬停底色全站统一
+      colorPrimaryBg: '#EAF1FF',
+      colorPrimaryBorder: '#B9CDF7',
+      colorBgTextHover: color.hover,
+      controlItemBgHover: color.hover,
       fontFamily:
         '"Noto Sans SC Variable", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif',
       fontSize: 14,
@@ -39,23 +53,32 @@ export const antdConfig: ConfigProviderProps = {
         itemMarginInline: 0,
         itemMarginBlock: 7,
         itemBg: 'transparent',
-        itemColor: '#56667D',
-        itemHoverBg: '#EBF0F8',
-        itemSelectedBg: '#E6EEFE',
-        itemSelectedColor: '#1B56CC',
+        itemColor: color.textSecondary,
+        itemSelectedBg: color.navActiveBg,
+        itemSelectedColor: color.accent,
         iconSize: 19,
         collapsedIconSize: 19,
         collapsedWidth: 48,
         activeBarBorderWidth: 0,
       },
       Table: {
-        headerBg: '#F5F7FB',
-        headerColor: '#56667D',
+        headerBg: color.bgLayout,
+        headerColor: color.textSecondary,
         headerSplitColor: 'transparent',
         cellPaddingBlock: 16,
       },
       Drawer: {
         paddingLG: 28,
+      },
+      Tabs: {
+        horizontalMargin: '0',
+      },
+      Conversations: {
+        controlHeightLG: 38,
+      },
+      Tree: {
+        titleHeight: 34,
+        nodeSelectedColor: color.accent,
       },
     },
   },

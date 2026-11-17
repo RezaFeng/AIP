@@ -130,6 +130,12 @@ export function RunProcess({ reply }: { reply: Reply }) {
             expandedKeys={(reasoningExpanded ?? thinking) ? ['reasoning'] : []}
             onExpand={(keys) => setReasoningExpanded(keys.includes('reasoning'))}
             className={styles.chain}
+            classNames={{
+              item: styles.item,
+              itemIcon: styles.itemIcon,
+              itemHeader: styles.itemHeader,
+              itemContent: styles.itemContent,
+            }}
           />
         </div>
       </div>

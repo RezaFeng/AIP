@@ -4,13 +4,12 @@
 
 .note {
   margin: 8px 0 0;
-  font-size: 12px;
+  font-size: var(--ant-font-size-sm);
   color: var(--ant-color-text-tertiary);
 }
 
 .alert {
   margin-top: 10px;
-  border-radius: 8px;
 }
 
 .files {

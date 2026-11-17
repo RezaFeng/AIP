@@ -6,12 +6,12 @@
   margin-bottom: 16px;
   background: var(--nw-surface-muted);
   border: 1px solid var(--ant-color-border);
-  border-radius: 10px;
-  transition: border-color 0.2s;
+  border-radius: var(--ant-border-radius-lg);
+  transition: border-color var(--ant-motion-duration-mid);
 }
 
 .process:hover {
-  border-color: #cfdbec;
+  border-color: var(--ant-color-primary-border);
 }
 
 .summary {
@@ -52,7 +52,7 @@
 .chevron {
   flex: none;
   color: var(--ant-color-text-tertiary);
-  transition: transform 0.25s cubic-bezier(0.2, 0.8, 0.2, 1);
+  transition: transform var(--ant-motion-duration-slow) var(--ant-motion-ease-out-circ);
 }
 
 .process[data-open='true'] .chevron {
@@ -63,7 +63,7 @@
 .body {
   display: grid;
   grid-template-rows: 0fr;
-  transition: grid-template-rows 0.28s cubic-bezier(0.2, 0.8, 0.2, 1);
+  transition: grid-template-rows var(--ant-motion-duration-slow) var(--ant-motion-ease-out-circ);
 }
 
 .process[data-open='true'] .body {
@@ -82,44 +82,44 @@
   border-top: 1px solid var(--ant-color-border-secondary);
 }
 
-.chain :global(.ant-thought-chain-node) {
+/* 组件样式以 .ant-thought-chain 为前缀，自定义类名加 .chain 一级以覆盖 */
+.chain .item {
   gap: 8px;
   align-items: flex-start;
 }
 
-.chain :global(.ant-thought-chain-node-icon::after) {
+/* line={false} 只去掉连线样式类，图标下方的连线伪元素仍在，需手动隐藏 */
+.chain .itemIcon::after {
   display: none;
 }
 
-.chain :global(.ant-thought-chain-node-box) {
+.item > :global(.ant-thought-chain-node-box) {
   flex: 1;
   min-width: 0;
 }
 
-.chain :global(.ant-thought-chain-node-title) {
+/* 标题、折叠图标与描述没有语义插槽，从 itemHeader 向下定位 */
+.itemHeader :global(.ant-thought-chain-node-title) {
   align-items: center;
   min-height: 24px;
+  padding-inline-end: 0;
   font-weight: 400;
 }
 
-.chain :global(.ant-thought-chain-node-collapsible) {
-  padding-inline-end: 0;
-}
-
-.chain :global(.ant-thought-chain-node-collapse-icon) {
+.itemHeader :global(.ant-thought-chain-node-collapse-icon) {
   display: inline-flex;
   font-size: 10px;
   color: var(--ant-color-text-quaternary);
 }
 
-.chain :global(.ant-thought-chain-node-description) {
+.itemHeader :global(.ant-thought-chain-node-description) {
   margin: 0 0 4px;
-  font-size: 12px;
+  font-size: var(--ant-font-size-sm);
   line-height: 18px;
   color: var(--ant-color-error);
 }
 
-.chain :global(.ant-thought-chain-node-content-box) {
+.chain .itemContent {
   margin: 4px 0 8px;
 }
 
@@ -154,7 +154,7 @@
 }
 
 .elapsed {
-  font-size: 12px;
+  font-size: var(--ant-font-size-sm);
   color: var(--ant-color-text-quaternary);
 }
 
@@ -164,12 +164,12 @@
   overflow-y: auto;
   padding: 8px 12px;
   margin: 0;
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.75;
   color: var(--ant-color-text-secondary);
   white-space: pre-wrap;
   background: var(--ant-color-bg-container);
-  border-radius: 6px;
+  border-radius: var(--ant-border-radius);
 }
 
 @keyframes spin {

@@ -36,19 +36,12 @@
 
 .slogan {
   margin: 0;
-  font-size: 12px;
+  font-size: var(--ant-font-size-sm);
   color: var(--ant-color-text-secondary);
 }
 
-.panel :global(.ant-form-item) {
-  margin-bottom: 18px;
-}
-
-.panel :global(.ant-form-item-label) {
-  padding-bottom: 8px;
-}
-
-.panel :global(.ant-input-prefix) {
+/* 组件的前缀间距规则带 affix-wrapper 前缀，加 .panel 一级覆盖 */
+.panel .prefix {
   margin-inline-end: 9px;
   color: var(--ant-color-text-tertiary);
 }
@@ -60,7 +53,7 @@
   margin-bottom: 18px;
 }
 
-.options :global(.ant-checkbox-wrapper) {
+.remember {
   color: var(--ant-color-text-secondary);
 }
 

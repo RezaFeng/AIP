@@ -1,13 +1,13 @@
 .markdown {
-  --font-size: 14px;
+  --font-size: var(--ant-font-size);
   --primary-color: var(--ant-color-primary);
   --heading-color: var(--ant-color-text);
   --text-color: var(--ant-color-text);
   --border-color: var(--ant-color-border);
   --line-color: var(--ant-color-border);
-  --table-head-bg: var(--nw-nav-bg);
-  --light-bg: var(--nw-nav-bg);
-  --border-radius-middle: 8px;
+  --table-head-bg: var(--ant-color-bg-layout);
+  --light-bg: var(--ant-color-bg-layout);
+  --border-radius-middle: var(--ant-border-radius-lg);
   line-height: 1.8;
   letter-spacing: 0.01em;
 }
@@ -16,26 +16,26 @@
   padding: 8px 14px;
   color: var(--ant-color-text-secondary);
   background: var(--nw-surface-muted);
-  border-inline-start: 3px solid #c7d6f3;
-  border-radius: 0 6px 6px 0;
+  border-inline-start: 3px solid var(--ant-color-primary-border);
+  border-radius: 0 var(--ant-border-radius) var(--ant-border-radius) 0;
 }
 
 .markdown :global(:not(pre) > code) {
   padding: 1px 6px;
   font-size: 0.92em;
   color: #c2410c;
-  background: #f5f7fb;
-  border-radius: 4px;
+  background: var(--ant-color-bg-layout);
+  border-radius: var(--ant-border-radius-sm);
 }
 
 .markdown :global(table) {
   overflow: hidden;
-  border-radius: 8px;
+  border-radius: var(--ant-border-radius-lg);
 }
 
 .code {
   margin-block: 12px;
   overflow: hidden;
   border: 1px solid var(--ant-color-border);
-  border-radius: 8px;
+  border-radius: var(--ant-border-radius-lg);
 }

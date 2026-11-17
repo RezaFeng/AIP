@@ -245,7 +245,7 @@ export function ImportModelsDrawer({ providerId: initialProviderId, onClosed }: 
                 setEditing(undefined);
               }}
             />
-            <Button htmlType="submit" form={PARAMS_FORM_ID}>
+            <Button htmlType="submit" form={PARAMS_FORM_ID} className={styles.done}>
               完成
             </Button>
           </section>

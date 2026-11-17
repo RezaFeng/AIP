@@ -82,6 +82,7 @@ export function ConversationList() {
         ) : visible.length > 0 ? (
           <Conversations
             activeKey={sessionId}
+            classNames={{ root: styles.conversations, item: styles.item }}
             onActiveChange={(key) => open(byId.get(key)!)}
             groupable={{ label: (group) => <span className={styles.group}>{group}</span> }}
             menu={(item) => ({ items: menuFor(byId.get(item.key)!.session) })}
