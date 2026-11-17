@@ -50,6 +50,8 @@
 - 文件栏 = `Workspace.tsx` 多标签（文件树 + 预览），悬浮控件在 `FilePreview.tsx`。
 - 字体：Windows Chrome 能解析“仿宋/楷体”等中文字体名；与 Word 的差异来自宋体等无粗体字形时浏览器不做明显伪粗体，以及 docx 中异常窄单元格的换行。
 - 测试：会话“文件预览测试”含 6 个样例；pptx/csv/html 上传被 y-point 拒绝，用 Playwright 路由模拟（/tmp/pw/preview.js `MOCK=1`）。
+- 性能：dev 轮询必须排除 `dist`、`public/file-viewer`（否则 vite 空闲占 CPU 55%，静态资源约 1MB/s）。生产构建首次预览 docx≈0.8s、xlsx≈0.35s、pdf≈1.2s（无内嵌字体的 PDF 需下载 CJK 回退字体）。
+- 输入框附件：Sender 插槽模式，附件为内联 custom 插槽（`Composer.tsx` 的 `FileToken`），退格删除。
 - 注意：不要用 `pkill -f`（会杀掉当前 shell）；用 `ps -eo pid,args | grep "[v]ite/bin/vite.js"` 取 pid。
 
 ## 五、对话页已实现要点（便于接手）
