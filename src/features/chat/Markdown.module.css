@@ -39,36 +39,3 @@
   border: 1px solid var(--ant-color-border);
   border-radius: 8px;
 }
-
-.diagram {
-  margin-block: 12px;
-  border-radius: 8px;
-}
-
-/*
- * 组件默认把图表区固定为 400px 高并按高度缩放 svg，纵向长图会缩到文字无法辨认。
- * 改为随内容增高（最高 640px，超出滚动），svg 保持原始高度，仅在过宽时按宽度缩小。
- */
-.diagram .graph {
-  align-items: flex-start;
-  height: auto;
-  max-height: 640px;
-}
-
-.diagram .graph svg {
-  max-height: none;
-}
-
-.pending {
-  display: block;
-  margin: 12px 0;
-}
-
-.fallback {
-  margin-block: 12px;
-}
-
-.fallbackHint {
-  font-size: 12px;
-  color: var(--ant-color-warning-text);
-}

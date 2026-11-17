@@ -1,55 +1,115 @@
-import { CodeHighlighter } from '@ant-design/x';
-import { Spin } from 'antd';
-import { lazy, Suspense, useEffect, useState } from 'react';
-import styles from './Markdown.module.css';
+import { Actions, CodeHighlighter } from '@ant-design/x';
+import { Button, Segmented, Skeleton, Tooltip } from 'antd';
+import { Download, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { renderMermaid } from './mermaidRender';
+import styles from './MermaidBlock.module.css';
 
-/** Mermaid 体积较大，只在出现图表时加载。 */
-const Mermaid = lazy(() => import('@ant-design/x/es/mermaid'));
+type View = 'diagram' | 'source';
 
-/**
- * suppressErrorRendering：渲染失败时不在页面插入 mermaid 自带的错误图。
- * fontFamily 必须是真实字体名：mermaid 按它测量文字，写 inherit 会导致节点极小、连线极长。
- */
-const config = {
-  suppressErrorRendering: true,
-  fontFamily: '"Noto Sans SC Variable", "PingFang SC", "Microsoft YaHei", sans-serif',
-  themeVariables: { fontSize: '14px' },
-};
+const ZOOM_STEP = 0.2;
+const ZOOM_MIN = 0.4;
+const ZOOM_MAX = 2.4;
 
-/**
- * 先校验语法再渲染：模型生成的图表常有语法错误，
- * 校验失败时退回源码展示，避免空白图或页面底部出现错误信息。
- */
+/** Mermaid 图表：按原始尺寸展示，可缩放、切换源码、下载 SVG；语法错误时退回源码。 */
 export function MermaidBlock({ source }: { source: string }) {
-  const [valid, setValid] = useState<boolean>();
+  const [rendered, setRendered] = useState<{ source: string; svg: string | null }>();
+  const [view, setView] = useState<View>('diagram');
+  const [zoom, setZoom] = useState(1);
 
   useEffect(() => {
     let active = true;
-    import('mermaid')
-      .then(({ default: mermaid }) => mermaid.parse(source, { suppressErrors: true }))
-      .then((result) => active && setValid(Boolean(result)))
-      .catch(() => active && setValid(false));
+    renderMermaid(source).then((svg) => active && setRendered({ source, svg }));
     return () => {
       active = false;
     };
   }, [source]);
 
-  if (valid === undefined) return <Spin size="small" className={styles.pending} />;
-  if (!valid) {
+  if (rendered?.source !== source) {
     return (
-      <div className={styles.fallback}>
-        <span className={styles.fallbackHint}>流程图语法有误，已显示源码</span>
-        <CodeHighlighter lang="mermaid" className={styles.code}>
-          {source}
-        </CodeHighlighter>
+      <Skeleton.Node active className={styles.placeholder} style={{ width: '100%', height: 220 }} />
+    );
+  }
+
+  if (rendered.svg === null) {
+    return (
+      <div className={styles.block}>
+        <p className={styles.hint}>流程图语法有误，已显示源码</p>
+        <CodeHighlighter lang="mermaid">{source}</CodeHighlighter>
       </div>
     );
   }
+
+  const download = () => {
+    const url = URL.createObjectURL(new Blob([rendered.svg!], { type: 'image/svg+xml' }));
+    Object.assign(document.createElement('a'), { href: url, download: '流程图.svg' }).click();
+    URL.revokeObjectURL(url);
+  };
+  const zoomBy = (delta: number) =>
+    setZoom((z) => Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, +(z + delta).toFixed(1))));
+
   return (
-    <Suspense fallback={<Spin size="small" className={styles.pending} />}>
-      <Mermaid config={config} className={styles.diagram} classNames={{ graph: styles.graph }}>
-        {source}
-      </Mermaid>
-    </Suspense>
+    <div className={styles.block}>
+      <header className={styles.toolbar}>
+        <Segmented<View>
+          size="small"
+          value={view}
+          onChange={setView}
+          options={[
+            { value: 'diagram', label: '图表' },
+            { value: 'source', label: '源码' },
+          ]}
+        />
+        <span className={styles.spacer} />
+        {view === 'diagram' ? (
+          <>
+            <Tooltip title="缩小">
+              <Button
+                type="text"
+                size="small"
+                icon={<ZoomOut size={15} />}
+                onClick={() => zoomBy(-ZOOM_STEP)}
+              />
+            </Tooltip>
+            <span className={styles.zoom}>{Math.round(zoom * 100)}%</span>
+            <Tooltip title="放大">
+              <Button
+                type="text"
+                size="small"
+                icon={<ZoomIn size={15} />}
+                onClick={() => zoomBy(ZOOM_STEP)}
+              />
+            </Tooltip>
+            <Tooltip title="重置">
+              <Button
+                type="text"
+                size="small"
+                icon={<RotateCcw size={14} />}
+                onClick={() => setZoom(1)}
+              />
+            </Tooltip>
+            <Tooltip title="下载 SVG">
+              <Button type="text" size="small" icon={<Download size={15} />} onClick={download} />
+            </Tooltip>
+          </>
+        ) : (
+          <Actions items={[{ key: 'copy', actionRender: <Actions.Copy text={source} /> }]} />
+        )}
+      </header>
+      {view === 'diagram' ? (
+        <div className={styles.canvas}>
+          {/* mermaid 以 strict 安全级别渲染，输出已做净化 */}
+          <div
+            className={styles.svg}
+            style={{ zoom }}
+            dangerouslySetInnerHTML={{ __html: rendered.svg }}
+          />
+        </div>
+      ) : (
+        <CodeHighlighter lang="mermaid" header={false} className={styles.source}>
+          {source}
+        </CodeHighlighter>
+      )}
+    </div>
   );
 }

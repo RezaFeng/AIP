@@ -1,4 +1,4 @@
-import { Result, Spin } from 'antd';
+import { Result } from 'antd';
 import { Sparkles } from 'lucide-react';
 import { useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router';
@@ -21,7 +21,8 @@ export function NewChat() {
   const [modelId, setModelId] = useState<number>();
 
   if (agents.error) return <Result status="warning" title={agents.error.message} />;
-  if (!agents.data) return <Spin className={styles.loading} />;
+  // 数据通常很快就绪，此处不放加载圈，避免与其他区域的加载状态叠加闪烁
+  if (!agents.data) return null;
 
   const requested = Number(params.get('agent'));
   const agent = agents.data.all.find((a) => a.id === requested) ?? agents.data.assistant;

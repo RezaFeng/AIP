@@ -38,6 +38,13 @@
   white-space: nowrap;
 }
 
+.live {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  color: var(--ant-color-primary);
+}
+
 .count {
   color: var(--ant-color-text-tertiary);
 }

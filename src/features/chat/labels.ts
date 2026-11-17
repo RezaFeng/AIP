@@ -13,6 +13,7 @@ export const runStateLabels: Record<RunState, string> = {
 
 /** 文案与 y-point 自带前端保持一致。 */
 const failureLabels: Record<string, string> = {
+  lease_expired: '运行被中断（执行进程未能按时续约），请重新发送',
   approval_rejected: '你已拒绝本次工具调用，本轮运行已取消',
   approval_expired: '工具审批已过期，请重新发起请求',
   provider_timeout: '模型供应商响应超时，可稍后重新发送或切换模型',

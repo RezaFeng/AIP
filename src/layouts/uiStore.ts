@@ -3,12 +3,17 @@ import { persist } from 'zustand/middleware';
 
 export type ChatPanel = 'conversations' | 'files';
 
+/** 推理强度目前仅为前端偏好（后端只有开启/关闭），按智能体记忆。 */
+export type ReasoningStrength = 'low' | 'medium' | 'high';
+
 interface UiState {
   navCollapsed: boolean;
   toggleNav: () => void;
   /** 对话页可拖拽栏的宽度（px）。 */
   chatPanels: Record<ChatPanel, number>;
   resizeChatPanel: (panel: ChatPanel, width: number) => void;
+  reasoningStrength: Record<number, ReasoningStrength>;
+  setReasoningStrength: (agentId: number, strength: ReasoningStrength) => void;
 }
 
 export const useUiStore = create<UiState>()(
@@ -19,6 +24,9 @@ export const useUiStore = create<UiState>()(
       chatPanels: { conversations: 264, files: 360 },
       resizeChatPanel: (panel, width) =>
         set((s) => ({ chatPanels: { ...s.chatPanels, [panel]: Math.round(width) } })),
+      reasoningStrength: {},
+      setReasoningStrength: (agentId, strength) =>
+        set((s) => ({ reasoningStrength: { ...s.reasoningStrength, [agentId]: strength } })),
     }),
     { name: 'nashu.ui' },
   ),

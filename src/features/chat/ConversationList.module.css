@@ -97,3 +97,7 @@
 .scroll :global(.ant-conversations-item-active svg) {
   color: var(--ant-color-primary);
 }
+
+.skeleton {
+  padding: 8px 4px;
+}

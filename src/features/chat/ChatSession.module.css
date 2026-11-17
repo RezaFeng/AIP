@@ -10,11 +10,6 @@
   min-height: 0;
 }
 
-.loading {
-  display: block;
-  margin: 20vh auto;
-}
-
 .composer {
   position: relative;
   width: 100%;
@@ -37,4 +32,13 @@
   .composer {
     padding: 0 12px 12px;
   }
+}
+
+.skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 32px;
+  max-width: 760px;
+  padding: 28px 16px;
+  margin: 0 auto;
 }

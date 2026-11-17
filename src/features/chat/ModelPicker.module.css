@@ -1,0 +1,73 @@
+.trigger {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  max-width: 260px;
+  height: 32px;
+  padding: 0 10px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--ant-color-text);
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+  transition: background 0.15s;
+}
+
+.trigger:hover,
+.trigger[aria-expanded='true'] {
+  background: var(--nw-nav-bg);
+}
+
+.model {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.level {
+  flex: none;
+  color: var(--ant-color-text-tertiary);
+}
+
+.chevron {
+  flex: none;
+  color: var(--ant-color-text-tertiary);
+  transition: transform 0.2s;
+}
+
+.trigger[aria-expanded='false'] .chevron {
+  transform: rotate(180deg);
+}
+
+.row {
+  display: flex;
+  gap: 32px;
+  justify-content: space-between;
+  min-width: 200px;
+}
+
+.value {
+  color: var(--ant-color-text-tertiary);
+}
+
+.option {
+  display: flex;
+  gap: 24px;
+  align-items: center;
+  justify-content: space-between;
+  min-width: 180px;
+}
+
+.check {
+  color: var(--ant-color-primary);
+}
+
+.divided {
+  border-top: 1px solid var(--ant-color-border-secondary);
+}
+
+.submenu :global(.ant-dropdown-menu-item-group-title) {
+  font-size: 12px;
+}

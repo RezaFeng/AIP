@@ -6,6 +6,8 @@ interface Page<T> {
   total: number;
 }
 
+export type ThinkingMode = 'auto' | 'enabled' | 'disabled';
+
 export interface Agent {
   id: number;
   name: string;
@@ -13,6 +15,7 @@ export interface Agent {
   icon: string | null;
   welcome_message: string | null;
   default_model_id: number;
+  thinking_mode: ThinkingMode;
   skill_ids: number[];
   tool_ids: number[];
   knowledge_base_ids: number[];
@@ -162,6 +165,12 @@ export const agentApi = {
   listShared: () => request<SharedAgent[]>('/agents/shared'),
   get: (id: number) => request<Agent>(`/agents/${id}`),
   create: (draft: AgentDraft) => request<Agent>('/agents', { method: 'POST', json: draft }),
+  /** 部分更新：只提交需要修改的字段，version 用于乐观锁。 */
+  update: (agent: Pick<Agent, 'id' | 'version'>, changes: Partial<Pick<Agent, 'thinking_mode'>>) =>
+    request<Agent>(`/agents/${agent.id}`, {
+      method: 'PUT',
+      json: { expected_version: agent.version, ...changes },
+    }),
   availableModels: () => request<AvailableModel[]>('/models/available'),
 };
 

@@ -82,3 +82,10 @@
     opacity: 1;
   }
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .chip:hover,
+  .chip:focus-visible {
+    transform: none;
+  }
+}

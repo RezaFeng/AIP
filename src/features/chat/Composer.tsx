@@ -1,5 +1,5 @@
 import { Attachments, Sender, type AttachmentsProps } from '@ant-design/x';
-import { App, Button, Dropdown, Select, type MenuProps } from 'antd';
+import { App, Button, Dropdown, type MenuProps } from 'antd';
 import {
   Blocks,
   Bot,
@@ -15,14 +15,9 @@ import { useRef, useState, type ComponentRef } from 'react';
 import { useNavigate } from 'react-router';
 import { artifactApi, type Artifact, type RunInput } from '@/api/chat';
 import { isAssistant } from './assistant';
+import { ModelPicker, type ModelOption } from './ModelPicker';
 import { useAgentCapabilities, useChatAgents, type AgentSummary } from './queries';
 import styles from './Composer.module.css';
-
-export interface ModelOption {
-  id: number;
-  label: string;
-  disabled?: boolean;
-}
 
 interface Props {
   agent: AgentSummary;
@@ -140,14 +135,12 @@ export function Composer(props: Props) {
             </Button>
           )}
           <span className={styles.spacer} />
-          <Select
-            variant="borderless"
-            className={styles.model}
-            popupMatchSelectWidth={false}
-            placeholder="选择模型"
-            value={modelId}
-            onChange={onModelChange}
-            options={models.map((m) => ({ value: m.id, label: m.label, disabled: m.disabled }))}
+          <ModelPicker
+            agent={agent}
+            models={models}
+            modelId={modelId}
+            onModelChange={onModelChange}
+            disabled={running}
           />
           {running ? <LoadingButton /> : <SendButton disabled={!text.trim()} />}
         </div>

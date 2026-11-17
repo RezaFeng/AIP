@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { terminalStates, type CallKind, type CallStatus } from '@/api/chat';
-import { ShimmerText } from '@/components/ShimmerText';
+import { LoadingDots } from '@/components/LoadingDots';
 import { callKindLabels, callLabel, runStateLabels } from './labels';
 import type { Reply } from './reply';
 import styles from './RunProcess.module.css';
@@ -87,16 +87,15 @@ export function RunProcess({ reply }: { reply: Reply }) {
         aria-expanded={open}
         onClick={() => setExpanded(!open)}
       >
-        <StepIcon
-          icon={Brain}
-          status={finished ? (failed ? 'failed' : 'done') : 'running'}
-          hint="运行过程"
-        />
+        <StepIcon icon={Brain} status={finished && failed ? 'failed' : 'done'} hint="运行过程" />
         <span className={styles.text}>
           {finished ? (
             '已完成思考'
           ) : (
-            <ShimmerText>{`${runStateLabels[reply.state]} · ${seconds} 秒`}</ShimmerText>
+            <span className={styles.live}>
+              {`${runStateLabels[reply.state]} · ${seconds} 秒`}
+              <LoadingDots />
+            </span>
           )}
           {reply.calls.length > 0 && (
             <span className={styles.count}>

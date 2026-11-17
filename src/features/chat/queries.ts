@@ -21,6 +21,7 @@ export const chatKeys = {
   session: (id: string) => ['session', id],
   messages: (id: string) => ['messages', id],
   models: (id: string) => ['session-models', id],
+  agent: (id: number) => ['agent', id],
 };
 
 /** 当前用户可对话的全部智能体：南枢助手 + 我创建的 + 共享给我的。 */
@@ -97,7 +98,15 @@ export function useChatCache() {
   );
 }
 
-/** 当前 AI员工绑定的技能与连接器名称（只读展示）。共享来的智能体不暴露配置。 */
+/** 自己的智能体（含南枢助手）的完整配置；共享来的智能体不可读取。 */
+export const useAgentDetail = (agent: AgentSummary) =>
+  useQuery({
+    queryKey: chatKeys.agent(agent.id),
+    queryFn: () => agentApi.get(agent.id),
+    enabled: !agent.shared,
+  });
+
+/** 当前 AI员工绑定的技能与连接器名称（只读展示）。 */
 export function useAgentCapabilities(agentId: number, owned: boolean) {
   return useQuery({
     queryKey: ['agent-capabilities', agentId],

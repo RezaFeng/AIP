@@ -1,5 +1,5 @@
 import { Conversations } from '@ant-design/x';
-import { App, Button, Empty, Input, Segmented, Spin } from 'antd';
+import { App, Button, Empty, Input, Segmented, Skeleton } from 'antd';
 import { Archive, ArrowLeft, Bot, MessageSquare, Search, SquarePen } from 'lucide-react';
 import { useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
@@ -72,32 +72,33 @@ export function ConversationList() {
       )}
 
       <div className={styles.scroll}>
-        <Spin spinning={isPending}>
-          {visible.length > 0 ? (
-            <Conversations
-              activeKey={sessionId}
-              onActiveChange={(key) => open(byId.get(key)!)}
-              groupable={{ label: (group) => <span className={styles.group}>{group}</span> }}
-              menu={(item) => ({ items: menuFor(byId.get(item.key)!.session) })}
-              items={visible.map(({ session, agent }) => ({
-                key: session.id,
-                label: session.title,
-                group: archived ? '已归档' : timeGroup(session.update_time),
-                icon: isAssistant(agent) ? <MessageSquare size={15} /> : <Bot size={15} />,
-                title: isAssistant(agent) ? session.title : `${agent.name} · ${session.title}`,
-              }))}
-            />
-          ) : (
-            !isPending && (
-              <Empty
-                image={Empty.PRESENTED_IMAGE_SIMPLE}
-                description={
-                  keyword ? '没有匹配的对话' : archived ? '没有已归档的对话' : '还没有对话'
-                }
-              />
-            )
-          )}
-        </Spin>
+        {isPending ? (
+          <Skeleton
+            active
+            title={false}
+            paragraph={{ rows: 6, width: '100%' }}
+            className={styles.skeleton}
+          />
+        ) : visible.length > 0 ? (
+          <Conversations
+            activeKey={sessionId}
+            onActiveChange={(key) => open(byId.get(key)!)}
+            groupable={{ label: (group) => <span className={styles.group}>{group}</span> }}
+            menu={(item) => ({ items: menuFor(byId.get(item.key)!.session) })}
+            items={visible.map(({ session, agent }) => ({
+              key: session.id,
+              label: session.title,
+              group: archived ? '已归档' : timeGroup(session.update_time),
+              icon: isAssistant(agent) ? <MessageSquare size={15} /> : <Bot size={15} />,
+              title: isAssistant(agent) ? session.title : `${agent.name} · ${session.title}`,
+            }))}
+          />
+        ) : (
+          <Empty
+            image={Empty.PRESENTED_IMAGE_SIMPLE}
+            description={keyword ? '没有匹配的对话' : archived ? '没有已归档的对话' : '还没有对话'}
+          />
+        )}
       </div>
 
       {!archived && (

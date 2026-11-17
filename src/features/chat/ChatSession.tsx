@@ -1,4 +1,4 @@
-import { App, Button, Drawer, Result, Spin, Splitter } from 'antd';
+import { App, Button, Drawer, Result, Skeleton, Splitter } from 'antd';
 import { useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { sessionApi, type FileRef, type RunInput, type Session } from '@/api/chat';
@@ -31,7 +31,7 @@ export function ChatSession() {
       />
     );
   }
-  if (!session.data) return <Spin className={styles.loading} />;
+  if (!session.data) return <MessagesSkeleton />;
   return <SessionView session={session.data} />;
 }
 
@@ -90,7 +90,7 @@ function SessionView({ session }: { session: Session }) {
         fileCount={uploads.length + generated.length}
       />
       <div className={styles.messages}>
-        {messages.isPending ? <Spin className={styles.loading} /> : <MessageList turns={turns} />}
+        {messages.isPending ? <MessagesSkeleton /> : <MessageList turns={turns} />}
       </div>
       <div className={styles.composer}>
         {agent && (
@@ -99,6 +99,7 @@ function SessionView({ session }: { session: Session }) {
             models={(models.data ?? []).map((m) => ({
               id: m.id,
               label: m.display_name,
+              provider: m.provider_name,
               disabled: !m.selectable,
             }))}
             modelId={session.model_id ?? undefined}
@@ -153,6 +154,15 @@ function SessionView({ session }: { session: Session }) {
         </>
       )}
     </ChatActionsContext.Provider>
+  );
+}
+
+function MessagesSkeleton() {
+  return (
+    <div className={styles.skeleton}>
+      <Skeleton.Node active style={{ width: 340, height: 44, marginInlineStart: 'auto' }} />
+      <Skeleton active avatar={{ shape: 'square', size: 28 }} paragraph={{ rows: 4 }} />
+    </div>
   );
 }
 

@@ -1,22 +1,12 @@
 .indicator {
   display: inline-flex;
-  gap: 8px;
+  gap: 6px;
   align-items: center;
   height: 36px;
-  padding: 0 14px 0 12px;
+  padding: 0 16px;
   font-size: 13px;
+  color: var(--ant-color-primary);
   background: var(--nw-surface-muted);
   border: 1px solid var(--ant-color-border);
   border-radius: 999px;
-}
-
-.spin {
-  color: var(--ant-color-primary);
-  animation: spin 0.9s linear infinite;
-}
-
-@keyframes spin {
-  to {
-    transform: rotate(360deg);
-  }
 }
