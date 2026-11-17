@@ -14,7 +14,11 @@ export default defineConfig({
     host: '127.0.0.1',
     port: 5180,
     // WSL 访问 Windows 盘（/mnt/*）时收不到文件变更事件，需轮询。
-    watch: { usePolling: process.cwd().startsWith('/mnt/') },
+    // 轮询会逐个 stat 文件并占用事件循环，排除构建产物与预览运行时资源，否则静态资源传输被拖慢数倍。
+    watch: {
+      usePolling: process.cwd().startsWith('/mnt/'),
+      ignored: ['**/dist/**', '**/public/file-viewer/**'],
+    },
     proxy: { '/api': { target: apiTarget, changeOrigin: true } },
   },
 });

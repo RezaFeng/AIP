@@ -1,14 +1,13 @@
 import { Button, Tabs, Tooltip } from 'antd';
 import { FolderOpen, PanelRightClose } from 'lucide-react';
-import { lazy, Suspense, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
 import type { FileRef } from '@/api/chat';
 import { FileTypeIcon } from '@/components/fileType';
 import styles from './Workspace.module.css';
 
-/** 预览引擎体积大，首次预览时再加载。 */
-const FilePreview = lazy(() =>
-  import('./FilePreview').then((module) => ({ default: module.FilePreview })),
-);
+/** 预览引擎体积大，不进入首屏包；文件栏打开后空闲时预取，点击文件时无需再等待代码加载。 */
+const loadPreview = () => import('./FilePreview');
+const FilePreview = lazy(() => loadPreview().then((module) => ({ default: module.FilePreview })));
 
 const FILES_TAB = 'files';
 
@@ -76,6 +75,11 @@ interface Props {
 }
 
 export function Workspace({ tabs, files, onDownload }: Props) {
+  useEffect(() => {
+    const idle = requestIdleCallback(() => void loadPreview());
+    return () => cancelIdleCallback(idle);
+  }, []);
+
   const items = [
     ...(tabs.showFiles
       ? [
