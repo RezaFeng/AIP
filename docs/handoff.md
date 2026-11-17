@@ -1,4 +1,4 @@
-# 交接记录（2026-11-17）
+# 交接记录（2026-11-17，下午更新）
 
 南枢前端（`nashu-aip`）对接 y-point 后端。决策与术语见 `GLOSSARY.md`、`docs/adr/`、`docs/backlog.md`。
 
@@ -17,22 +17,30 @@
 | 7 | AI员工（=y-point Agent，右侧抽屉编辑） | ⏳ |
 | 8 | 工作台/工作台模板/自动任务/知识空间 静态页 | ⏳ |
 
-最新提交：见 `git log`（思考过程自动展开与阶段文案、事件流调试开关）。
+最新提交：见 `git log`。
+
+**下一步**：等待用户验收第 4 步（文件预览 + 输入框内联附件），通过后开始第 5 步“连接器”（先读 ADR 0002）。
+
+**未决 / 待观察**：
+- PDF 预览曾在用户 Chrome 出现“PDF 缺少可读取的数据源”（缓冲区为空），五种操作顺序均无法复现；现已有“重新加载”兜底，若再出现需记录操作步骤。
+- 字体：用户确认“仿宋/楷体缺失”是生成文档本身未写字体（pandoc 默认模板），非预览器问题，不做 Word 式回退。
+- `.ppt` 资源包与标准资源包冲突，旧版 .ppt 仍为下载。
 
 ## 二、运行环境
 
-- 前端：`pnpm dev` → http://127.0.0.1:5180（/api 代理到 127.0.0.1:7769）。仓库在 /mnt/d，vite 已开轮询。
-- 后端 y-point（`../y-point`，不可改代码）：**必须以 `DEBUG=False` 启动 API 与 worker**，否则 SQL 日志 + /mnt/d 慢 IO 导致 SQLite 锁，长回答被回收为 `lease_expired`。
+- **项目位置（2026-11-17 迁移）**：两个仓库都已从 /mnt/d 移到 WSL 原生文件系统：`/home/reza/devtools/nashu-aip`、`/home/reza/devtools/y-point`。原 `/mnt/d/Downloads/devtools/{nashu-aip,y-point}` 现为指向新位置的软链接（仅 WSL 内可用；Windows 侧用 `\\wsl$\Ubuntu\home\reza\devtools\…`），旧数据备份在同级 `*.moved` 目录，确认无误后可删除。**请在新路径下开会话**（Claude 的项目记忆按路径区分，已复制到新路径）。
+- 前端：`pnpm dev` → http://127.0.0.1:5180（/api 代理到 127.0.0.1:7769）。不在 /mnt 下时 vite 不再轮询，启动约 0.3s。
+- 后端 y-point（`../y-point`，不可改代码）：仍以 `DEBUG=False` 启动 API 与 worker（此前在 /mnt/d 上 SQL 日志 + 慢 IO 导致 SQLite 锁、长回答被回收为 `lease_expired`；迁移后未再验证 DEBUG=True，保持稳妥）。附件存储在 `/home/reza/.y-point-artifacts`（`.env.development.local`）。
   ```bash
   cd ../y-point
   DEBUG=False nohup uv run python local_run.py > /tmp/yp-api.log 2>&1 &
   DEBUG=False nohup uv run python -m app.cli.run_worker > /tmp/yp-worker.log 2>&1 &
   ```
-  注意：`pkill -f` 会匹配到当前 shell 自身，按 `ps | grep "[p]ython.*run_worker"` 取 pid 再 kill。
+  注意：`pkill -f` 与带 vite/python 字样的 grep 都会匹配到当前 shell 自身；用 `ps -eo pid,args | grep -E "vite/bin/vite\.js|local_run\.py|run_worker" | grep -v grep` 取 pid 再 kill。
 - 账号：`admin` / `Admin123456!`。库里已有 deepseek 供应商与 DeepSeek-V4.1-Flash 模型，可直接联调。
-- 浏览器验证：用户的 huashu-chrome 桥不可用；用 /tmp/pw 下的 Playwright 脚本（`chromium-1254` 可执行文件路径见脚本）。
+- 浏览器验证：用户的 huashu-chrome 桥不可用；用 /tmp/pw 下的 Playwright 脚本（`chromium-1254` 可执行文件路径见脚本；/tmp 重启会丢失）。常用：`followup.js`（已有会话追问的流式采样）、`perf.js`（预览耗时分解）、`composer.js`（内联附件）、`tabs2.js`（文件栏标签）。输入框现为 contenteditable，脚本里用 `.ant-sender [contenteditable=true]` 点击后键入。
 
-## 三、流式显示问题（已定位，非本项目缺陷）
+## 三、流式显示问题（已解决：用户已更新扩展，非本项目缺陷）
 
 **根因**：用户 Chrome 加载的 huashu-chrome 扩展是 **1.3.0**（解压安装自 `D:\Downloads\devtools\huashu-chrome\extension`）。其 `net-hook.js` 在页面 MAIN world 改写 `window.fetch`，并对响应执行 `await res.clone().text()`，导致 SSE 的 `fetch()` 直到流结束才返回，界面一直停在“正在思考”，结束后一次性出现。旧版还以 `<all_urls>` + `persistAcrossSessions:true` 注册，用过一次 network 工具后对所有页面生效。
 - 证据：Playwright 注入 1.3.0 的 `net-hook.js` 后完全复现；注入 1.3.1 版（npx 缓存）或不注入则正常逐字流式。
@@ -45,14 +53,13 @@
 
 ## 四、文件预览要点
 
-- 预览引擎：`@file-viewer/react` + `preset-office` + `preset-lite`（Apache-2.0），在 `FilePreview.tsx` 中显式注册；**不要用 `@file-viewer/vite-plugin`**：其预设自动发现在 /mnt 盘上反复 realpath，dev server 卡死。
+- 预览引擎：`@file-viewer/react` + `preset-office` + `preset-lite`（Apache-2.0），在 `FilePreview.tsx` 中显式注册；**不要用 `@file-viewer/vite-plugin`**：其预设自动发现会反复 realpath，在 /mnt 盘上 dev server 卡死（迁移后未复测，保持显式注册）。
 - 运行时资源：`pnpm assets:viewer`（postinstall 自动执行）安装到 `public/file-viewer/`（已 gitignore）；`.ppt` 资源包与标准资源包互相冲突，未安装。
 - 文件栏 = `Workspace.tsx` 多标签（文件树 + 预览），悬浮控件在 `FilePreview.tsx`。
 - 字体：Windows Chrome 能解析“仿宋/楷体”等中文字体名；与 Word 的差异来自宋体等无粗体字形时浏览器不做明显伪粗体，以及 docx 中异常窄单元格的换行。
 - 测试：会话“文件预览测试”含 6 个样例；pptx/csv/html 上传被 y-point 拒绝，用 Playwright 路由模拟（/tmp/pw/preview.js `MOCK=1`）。
-- 性能：dev 轮询必须排除 `dist`、`public/file-viewer`（否则 vite 空闲占 CPU 55%，静态资源约 1MB/s）。生产构建首次预览 docx≈0.8s、xlsx≈0.35s、pdf≈1.2s（无内嵌字体的 PDF 需下载 CJK 回退字体）。
+- 性能：若在 /mnt 下运行，dev 轮询必须排除 `dist`、`public/file-viewer`（vite.config 已配置；否则 vite 空闲占 CPU 55%，静态资源约 1MB/s）。迁移后 dev 首次预览 docx≈0.8s、xlsx≈0.4s、pdf≈0.9s。生产构建首次预览 docx≈0.8s、xlsx≈0.35s、pdf≈1.2s（无内嵌字体的 PDF 需下载 CJK 回退字体）。
 - 输入框附件：Sender 插槽模式，附件为内联 custom 插槽（`Composer.tsx` 的 `FileToken`），退格删除。
-- 注意：不要用 `pkill -f`（会杀掉当前 shell）；用 `ps -eo pid,args | grep "[v]ite/bin/vite.js"` 取 pid。
 
 ## 五、对话页已实现要点（便于接手）
 
