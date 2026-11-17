@@ -38,6 +38,21 @@
   font-weight: 600;
 }
 
+/* 菜单项文字与会话列表开关同一行，开关靠右 */
+.label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.label > a {
+  flex: 1;
+}
+
+.panelToggle {
+  color: var(--ant-color-text-secondary);
+}
+
 /* 收起/展开按钮固定在菜单右下角（账号上方），两种状态位置一致便于连续操作 */
 .toggle {
   align-self: flex-end;

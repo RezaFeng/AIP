@@ -9,6 +9,9 @@ export type ReasoningStrength = 'low' | 'medium' | 'high';
 interface UiState {
   navCollapsed: boolean;
   toggleNav: () => void;
+  /** 对话页的会话列表栏是否收起（宽屏）。 */
+  conversationsHidden: boolean;
+  toggleConversations: () => void;
   /** 对话页可拖拽栏的宽度（px）。 */
   chatPanels: Record<ChatPanel, number>;
   resizeChatPanel: (panel: ChatPanel, width: number) => void;
@@ -21,6 +24,8 @@ export const useUiStore = create<UiState>()(
     (set) => ({
       navCollapsed: false,
       toggleNav: () => set((s) => ({ navCollapsed: !s.navCollapsed })),
+      conversationsHidden: false,
+      toggleConversations: () => set((s) => ({ conversationsHidden: !s.conversationsHidden })),
       chatPanels: { conversations: 264, workspace: 560 },
       resizeChatPanel: (panel, width) =>
         set((s) => ({ chatPanels: { ...s.chatPanels, [panel]: Math.round(width) } })),
