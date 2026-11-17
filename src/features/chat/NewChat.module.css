@@ -44,6 +44,6 @@
 
 @media (max-width: 767px) {
   .greeting {
-    font-size: 22px;
+    font-size: var(--ant-font-size-heading-4);
   }
 }

@@ -126,7 +126,7 @@
   min-width: 48px;
   height: 30px;
   padding: 0 4px;
-  font-size: 13px;
+  font-size: var(--ant-font-size-sm);
   font-variant-numeric: tabular-nums;
   color: var(--ant-color-text);
   cursor: pointer;

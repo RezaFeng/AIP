@@ -103,13 +103,7 @@ export function LoginPage() {
                 忘记密码？
               </Button>
             </div>
-            <Button
-              type="primary"
-              htmlType="submit"
-              block
-              loading={submitting}
-              className={styles.submit}
-            >
+            <Button type="primary" htmlType="submit" block loading={submitting}>
               登录
             </Button>
           </Form>

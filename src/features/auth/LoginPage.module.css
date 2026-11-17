@@ -29,7 +29,7 @@
 
 .title {
   margin: 0;
-  font-size: 25px;
+  font-size: var(--ant-font-size-heading-3);
   font-weight: 600;
   line-height: 1.25;
 }
@@ -60,10 +60,6 @@
 .forgot {
   padding: 0;
   height: auto;
-}
-
-.submit {
-  font-size: 15px;
 }
 
 .help {

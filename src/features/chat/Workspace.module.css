@@ -99,7 +99,7 @@
   gap: 6px;
   align-items: center;
   min-width: 0;
-  font-size: 13px;
+  font-size: var(--ant-font-size);
   color: var(--ant-color-text-secondary);
 }
 
