@@ -105,6 +105,7 @@ export function Workspace({ tabs, files, onDownload }: Props) {
         type="editable-card"
         hideAdd
         size="small"
+        tabBarGutter={2}
         className={styles.tabs}
         activeKey={tabs.active}
         onChange={tabs.setActive}

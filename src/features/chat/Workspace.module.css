@@ -13,9 +13,9 @@
   min-height: 0;
 }
 
+/* 内边距放在 antd 会测量的元素上（列表、右侧操作区），放在 nav 上会让滚动定位偏差 */
 .tabs :global(.ant-tabs-nav) {
   height: 48px;
-  padding: 0 10px 0 8px;
   margin: 0;
   background: var(--nw-nav-bg);
   border-bottom: 1px solid var(--ant-color-border-secondary);
@@ -26,13 +26,23 @@
 }
 
 .tabs :global(.ant-tabs-nav-list) {
-  gap: 2px;
   align-items: center;
+  padding-inline-start: 8px;
 }
 
-.tabs :global(.ant-tabs-tab.ant-tabs-tab) {
+.tabs :global(.ant-tabs-extra-content) {
+  padding-inline: 4px 10px;
+}
+
+/*
+ * 选择器需高于 antd 卡片标签自带的规则（上圆角、下直角与边框），否则会出现半圆半方。
+ * 预览标签等宽，长文件名省略，关闭按钮始终留在标签内。
+ */
+.tabs:global(.ant-tabs-card.ant-tabs-top) > :global(.ant-tabs-nav) :global(.ant-tabs-tab) {
+  gap: 4px;
+  width: 168px;
   height: 32px;
-  padding: 0 6px 0 10px;
+  padding: 0 4px 0 10px;
   margin: 0;
   background: transparent;
   border: 0;
@@ -40,37 +50,59 @@
   transition: background 0.15s;
 }
 
-.tabs :global(.ant-tabs-tab.ant-tabs-tab:hover) {
+.tabs:global(.ant-tabs-card.ant-tabs-top)
+  > :global(.ant-tabs-nav)
+  :global(.ant-tabs-tab[data-node-key='files']) {
+  width: auto;
+}
+
+.tabs:global(.ant-tabs-card.ant-tabs-top) > :global(.ant-tabs-nav) :global(.ant-tabs-tab:hover) {
   background: rgb(15 35 75 / 5%);
 }
 
-.tabs :global(.ant-tabs-tab.ant-tabs-tab-active) {
+.tabs:global(.ant-tabs-card.ant-tabs-top)
+  > :global(.ant-tabs-nav)
+  :global(.ant-tabs-tab.ant-tabs-tab-active) {
   background: var(--ant-color-bg-container);
   box-shadow:
     0 1px 2px rgb(15 35 75 / 8%),
     0 0 0 1px rgb(15 35 75 / 6%);
 }
 
-.tabs :global(.ant-tabs-tab-remove) {
+.tabs:global(.ant-tabs-card.ant-tabs-top) > :global(.ant-tabs-nav) :global(.ant-tabs-tab-btn) {
+  flex: 1;
+  min-width: 0;
+}
+
+.tabs:global(.ant-tabs-card.ant-tabs-top) > :global(.ant-tabs-nav) :global(.ant-tabs-tab-remove) {
   display: grid;
+  flex: none;
   place-items: center;
   width: 20px;
   height: 20px;
   padding: 0;
-  margin-inline-start: 4px;
+  margin: 0;
   color: var(--ant-color-text-quaternary);
   border-radius: 4px;
   opacity: 0;
   transition: opacity 0.15s;
 }
 
-.tabs :global(.ant-tabs-tab:hover .ant-tabs-tab-remove),
-.tabs :global(.ant-tabs-tab-active .ant-tabs-tab-remove),
-.tabs :global(.ant-tabs-tab-remove:focus-visible) {
+.tabs:global(.ant-tabs-card.ant-tabs-top)
+  > :global(.ant-tabs-nav)
+  :global(.ant-tabs-tab:hover .ant-tabs-tab-remove),
+.tabs:global(.ant-tabs-card.ant-tabs-top)
+  > :global(.ant-tabs-nav)
+  :global(.ant-tabs-tab-active .ant-tabs-tab-remove),
+.tabs:global(.ant-tabs-card.ant-tabs-top)
+  > :global(.ant-tabs-nav)
+  :global(.ant-tabs-tab-remove:focus-visible) {
   opacity: 1;
 }
 
-.tabs :global(.ant-tabs-tab-remove:hover) {
+.tabs:global(.ant-tabs-card.ant-tabs-top)
+  > :global(.ant-tabs-nav)
+  :global(.ant-tabs-tab-remove:hover) {
   color: var(--ant-color-text);
   background: rgb(15 35 75 / 6%);
 }
@@ -93,10 +125,10 @@
 }
 
 .tabLabel {
-  display: inline-flex;
+  display: flex;
   gap: 6px;
   align-items: center;
-  max-width: 180px;
+  min-width: 0;
   font-size: 13px;
   color: var(--ant-color-text-secondary);
 }
@@ -105,7 +137,12 @@
   color: var(--ant-color-text);
 }
 
+.tabLabel > svg {
+  flex: none;
+}
+
 .tabText {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

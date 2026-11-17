@@ -20,6 +20,16 @@
   height: 100%;
 }
 
+.failure {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  background: var(--fp-canvas);
+}
+
 .markdown {
   height: 100%;
   padding: 24px 72px 24px 28px;

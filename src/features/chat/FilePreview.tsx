@@ -54,14 +54,13 @@ interface Props {
 /** 会话文件预览：带鉴权取回原件后在浏览器内渲染；Markdown 复用对话中的渲染以保持样式一致。 */
 export function FilePreview({ file, onDownload }: Props) {
   const stage = useRef<HTMLDivElement>(null);
+  // 每次重试都重新挂载预览器并生成新的 File，避免沿用已失效的数据
+  const [attempt, setAttempt] = useState(0);
   const source = useQuery({
     queryKey: ['artifact-file', file.artifact_id],
     queryFn: async () => {
       const blob = await artifactApi.download(file.artifact_id);
-      return {
-        file: new File([blob], file.filename, { type: file.media_type }),
-        text: isMarkdown(file.filename) ? await blob.text() : undefined,
-      };
+      return { blob, text: isMarkdown(file.filename) ? await blob.text() : undefined };
     },
     staleTime: Infinity,
   });
@@ -87,7 +86,14 @@ export function FilePreview({ file, onDownload }: Props) {
   return (
     <div ref={stage} className={styles.stage}>
       {source.data.text === undefined ? (
-        <DocumentView file={source.data.file} stage={stage} download={download} />
+        <DocumentView
+          key={attempt}
+          source={source.data.blob}
+          file={file}
+          stage={stage}
+          download={download}
+          onRetry={() => setAttempt((n) => n + 1)}
+        />
       ) : (
         <>
           <div className={styles.markdown}>
@@ -101,12 +107,15 @@ export function FilePreview({ file, onDownload }: Props) {
 }
 
 interface DocumentViewProps {
-  file: File;
+  source: Blob;
+  file: FileRef;
   stage: React.RefObject<HTMLDivElement | null>;
   download: ReactNode;
+  onRetry: () => void;
 }
 
-function DocumentView({ file, stage, download }: DocumentViewProps) {
+function DocumentView({ source, file: ref, stage, download, onRetry }: DocumentViewProps) {
+  const [file] = useState(() => new File([source], ref.filename, { type: ref.media_type }));
   const viewer = useRef<FileViewerHandle>(null);
   const { state, onStateChange } = useFileViewerState();
   const [searching, setSearching] = useState(false);
@@ -122,6 +131,16 @@ function DocumentView({ file, stage, download }: DocumentViewProps) {
         options={viewerOptions}
         onStateChange={onStateChange}
       />
+
+      {state.error !== null && (
+        <Result
+          className={styles.failure}
+          status="warning"
+          title="文件预览失败"
+          subTitle="可重新加载，或下载原件查看"
+          extra={<Button onClick={onRetry}>重新加载</Button>}
+        />
+      )}
 
       {searching && (
         <SearchBox

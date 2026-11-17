@@ -32,7 +32,8 @@ export function ChatSession() {
     );
   }
   if (!session.data) return <MessagesSkeleton />;
-  return <SessionView session={session.data} />;
+  // 按会话重新挂载：文件栏、预览标签等界面状态只属于当前对话，切换对话时复位
+  return <SessionView key={session.data.id} session={session.data} />;
 }
 
 function SessionView({ session }: { session: Session }) {
