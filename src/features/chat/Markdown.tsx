@@ -39,8 +39,33 @@ const streamingOption = {
   tail: true,
 };
 
+/**
+ * 行内元素经组件映射渲染，以获得 XMarkdown 的稳定 key。
+ * 否则段落以加粗开头时，解析器只在出现兄弟节点后才给元素加 key，
+ * 下一句开始输出的瞬间上一句被重新挂载，淡入动画重播，看起来像闪烁。
+ */
+const inline =
+  (Tag: 'strong' | 'em' | 'del') =>
+  ({ children }: ComponentProps) => <Tag>{children}</Tag>;
+
+/** 链接属性取自解析后的节点（已经过 DOMPurify，含 openLinksInNewTab 添加的 target/rel）。 */
+function Link({ domNode, children }: ComponentProps) {
+  const { href, title, target, rel } = 'attribs' in domNode ? domNode.attribs : {};
+  return (
+    <a href={href} title={title} target={target} rel={rel}>
+      {children}
+    </a>
+  );
+}
+
 /** 组件映射需保持引用稳定，否则流式输出时会反复重建。 */
-const components = { code: Code };
+const components = {
+  code: Code,
+  strong: inline('strong'),
+  em: inline('em'),
+  del: inline('del'),
+  a: Link,
+};
 
 interface Props {
   content: string;
