@@ -1,16 +1,18 @@
 import { useMutation } from '@tanstack/react-query';
-import { App, Button, Drawer, Empty, Form, Input, Popconfirm, Tabs, Tag } from 'antd';
+import { App, Button, Drawer, Empty, Form, Input, Pagination, Popconfirm, Tabs, Tag } from 'antd';
 import { RefreshCw, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import { toolApi, type DiscoveredTool, type ToolChanges, type ToolDetail } from '@/api/extensions';
 import { useCurrentUser } from '@/features/auth/useCurrentUser';
 import { useAction } from '@/hooks/useAction';
+import { usePagination } from '@/hooks/usePagination';
 import { ConnectionFields } from './ConnectionFields';
 import {
   connectionChanges,
   connectionValuesOf,
   declaredEffect,
   descriptionFor,
+  TOOL_PAGE_SIZE,
   toolNameFor,
   type ConnectionValues,
   type Connector,
@@ -35,6 +37,9 @@ type Busy =
   'connector' | `${number}:${'approval' | 'enabled' | 'effect' | 'remove'}` | `remote:${string}`;
 
 type Act = (target: Busy, action: () => Promise<unknown>, done: string) => Promise<boolean>;
+
+/** 工具页的一行：已添加的工具，或远端新增、尚未启用的工具。 */
+type ToolEntry = { kind: 'added'; tool: ToolDetail } | { kind: 'remote'; tool: DiscoveredTool };
 
 /** 最近一次刷新得到的远端工具，以及刷新时输入的凭据（启用新工具时使用）。 */
 interface Remote {
@@ -140,6 +145,12 @@ export function ConnectorDrawer({ connector, toolNames, onClosed }: Props) {
   const added = new Set(connector.tools.map((t) => t.mcp_tool_name));
   const remoteNames = remote && new Set(remote.tools.map((t) => t.name));
   const remoteOnly = remote?.tools.filter((t) => !added.has(t.name)) ?? [];
+  // 已有工具在前，远端新增、尚未启用的在后，合并分页
+  const entries: ToolEntry[] = [
+    ...connector.tools.map((tool) => ({ kind: 'added' as const, tool })),
+    ...remoteOnly.map((tool) => ({ kind: 'remote' as const, tool })),
+  ];
+  const { pageItems, pagination } = usePagination(entries, TOOL_PAGE_SIZE);
 
   /** 启用远端新工具：按连接器现有的前缀、可见范围与凭据创建。 */
   const enableRemote = (tool: DiscoveredTool) => {
@@ -200,29 +211,34 @@ export function ConnectorDrawer({ connector, toolNames, onClosed }: Props) {
           刷新
         </Button>
       </div>
-      <ul className={styles.toolList}>
-        {connector.tools.map((tool) => (
-          <ToolRow
-            key={tool.id}
-            tool={tool}
-            removedRemotely={Boolean(remoteNames && !remoteNames.has(tool.mcp_tool_name ?? ''))}
-            busy={busy}
-            canConfirmReadOnly={isAdmin}
-            onAct={act}
-          />
-        ))}
-        {remoteOnly.map((tool) => (
-          <RemoteToolRow
-            key={tool.name}
-            tool={tool}
-            busy={busy}
-            onEnable={() => enableRemote(tool)}
-          />
-        ))}
-      </ul>
-      {connector.tools.length === 0 && remoteOnly.length === 0 && (
+      {entries.length === 0 ? (
         <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有工具" />
+      ) : (
+        <ul className={styles.toolList}>
+          {pageItems.map((entry) =>
+            entry.kind === 'added' ? (
+              <ToolRow
+                key={entry.tool.id}
+                tool={entry.tool}
+                removedRemotely={Boolean(
+                  remoteNames && !remoteNames.has(entry.tool.mcp_tool_name ?? ''),
+                )}
+                busy={busy}
+                canConfirmReadOnly={isAdmin}
+                onAct={act}
+              />
+            ) : (
+              <RemoteToolRow
+                key={entry.tool.name}
+                tool={entry.tool}
+                busy={busy}
+                onEnable={() => enableRemote(entry.tool)}
+              />
+            ),
+          )}
+        </ul>
       )}
+      <Pagination size="small" align="end" hideOnSinglePage {...pagination} />
     </section>
   );
 

@@ -1,7 +1,8 @@
 import { Button, Input, Pagination, Segmented, Select, Tabs } from 'antd';
 import { Search } from 'lucide-react';
-import { useState, type ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import { useNavigate } from 'react-router';
+import { usePagination } from '@/hooks/usePagination';
 import page from '@/styles/page.module.css';
 import styles from './Extensions.module.css';
 
@@ -128,27 +129,16 @@ const PAGE_SIZES = [12, 24, 48];
 
 /** 卡片网格，超过一页时在底部分页。 */
 export function ResourceGrid<T>({ items, render }: { items: T[]; render: (item: T) => ReactNode }) {
-  const [pageIndex, setPageIndex] = useState(1);
-  const [pageSize, setPageSize] = useState(PAGE_SIZES[0]);
-  // 筛选后数据变少时，页码不超过最后一页
-  const current = Math.min(pageIndex, Math.max(1, Math.ceil(items.length / pageSize)));
+  const { pageItems, pagination } = usePagination(items, PAGE_SIZES[0]);
   return (
     <>
-      <div className={styles.grid}>
-        {items.slice((current - 1) * pageSize, current * pageSize).map(render)}
-      </div>
+      <div className={styles.grid}>{pageItems.map(render)}</div>
       <Pagination
         align="end"
-        current={current}
-        pageSize={pageSize}
-        total={items.length}
         pageSizeOptions={PAGE_SIZES}
         showSizeChanger
         hideOnSinglePage
-        onChange={(next, size) => {
-          setPageIndex(next);
-          setPageSize(size);
-        }}
+        {...pagination}
       />
     </>
   );

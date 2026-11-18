@@ -8,6 +8,9 @@ import type {
 
 export type Auth = 'none' | 'bearer' | 'apiKey';
 
+/** 工具列表每页条数（远端工具可能多达上百个）。 */
+export const TOOL_PAGE_SIZE = 10;
+
 /** 连接配置表单（添加与编辑共用）。 */
 export interface ConnectionValues {
   serverName?: string;

@@ -1,13 +1,15 @@
 import { useMutation } from '@tanstack/react-query';
-import { App, Button, Checkbox, Drawer, Empty, Form, Select } from 'antd';
+import { App, Button, Checkbox, Drawer, Empty, Form, Pagination, Select } from 'antd';
 import { useState } from 'react';
 import { toolApi, type DiscoveredTool, type ToolEffect } from '@/api/extensions';
 import { useCurrentUser } from '@/features/auth/useCurrentUser';
+import { usePagination } from '@/hooks/usePagination';
 import { ConnectionFields } from './ConnectionFields';
 import {
   declaredEffect,
   descriptionFor,
   normalizeServerName,
+  TOOL_PAGE_SIZE,
   toolNameFor,
   type ConnectionValues,
 } from './connector';
@@ -59,6 +61,7 @@ export function AddConnectorDrawer({ toolNames, onClosed }: Props) {
 
   const tools = found?.tools ?? [];
   const chosen = tools.filter((t) => picks[t.name]?.selected);
+  const { pageItems, pagination } = usePagination(tools, TOOL_PAGE_SIZE);
 
   const updatePick = (name: string, change: Partial<ToolPick>) =>
     setPicks((prev) => ({ ...prev, [name]: { ...prev[name], ...change } }));
@@ -191,7 +194,7 @@ export function AddConnectorDrawer({ toolNames, onClosed }: Props) {
             <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="该服务没有可用的工具" />
           ) : (
             <ul className={styles.toolList}>
-              {tools.map((tool) => (
+              {pageItems.map((tool) => (
                 <DiscoveredToolRow
                   key={tool.name}
                   tool={tool}
@@ -202,6 +205,7 @@ export function AddConnectorDrawer({ toolNames, onClosed }: Props) {
               ))}
             </ul>
           )}
+          <Pagination size="small" align="end" hideOnSinglePage {...pagination} />
         </section>
       )}
     </Drawer>
