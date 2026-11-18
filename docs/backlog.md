@@ -18,6 +18,6 @@ y-point 已直接输出 AG-UI 1.0（2026-11-17，y-point `6a66226`），前端�
 
 ## 连接器（MCP）后端缺口（2026-11-18）
 
-- 方案见 `docs/backend-proposals/mcp-server-config.md`，已向 y-point 提交方案说明 PR。后端提供“MCP 服务”实体后：改为直接使用服务实体，删除按 `mcp_url` 聚合与工具名前缀反推 serverName 的逻辑；开放显示名称、API Key、额外 Headers、私网地址（stdio 仅管理员）；共享资源页改为真实数据；连接检测与同步工具改用已保存的凭据。
+- 方案见 `docs/backend-proposals/mcp-server-config.md`，已向 y-point 提 issue：https://github.com/ExileLine/y-point/issues/1。后端提供“MCP 服务”实体后：改为直接使用服务实体，删除按 `mcp_url` 聚合与工具名前缀反推 serverName 的逻辑；开放显示名称、API Key、额外 Headers、私网地址（stdio 仅管理员）；共享资源页改为真实数据；连接检测与同步工具改用已保存的凭据。
 - 普通用户接入的未声明读写属性工具目前不可调用，等待后端调整写工具调用策略。
 

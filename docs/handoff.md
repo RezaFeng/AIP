@@ -6,11 +6,11 @@
 
 代码审查整改已全部完成。交付顺序第 5 步“连接器”已完成并用真实 MCP（`https://mcp.deepwiki.com/mcp`，免鉴权）联调，等待用户验收：
 - 代码在 `src/features/extensions/`；页面框架按工程规范（与模型管理页一致，公共样式 `src/styles/page.module.css`），不照搬原型像素。
-- 后端不支持的配置（显示名称、API Key、额外 Headers、stdio、私网地址）在表单中标注暂未开放；方案文档 `docs/backend-proposals/mcp-server-config.md`，已向 ExileLine/y-point 提方案说明 PR（分支 `docs/mcp-server-config-proposal`，本地准备在 /tmp/yp-pr）。
+- 后端不支持的配置（显示名称、API Key、额外 Headers、stdio、私网地址）在表单中标注暂未开放；方案文档 `docs/backend-proposals/mcp-server-config.md`，已向 y-point 提 issue：https://github.com/ExileLine/y-point/issues/1。
 - 未声明读写属性的 MCP 工具按外部写处理，未验收前不可调用；管理员可确认为只读。
 - 本机代理 fake-ip 会让 MCP 域名解析到 198.18.x.x 被后端拒绝，已在 WSL /etc/hosts 中为 mcp.deepwiki.com 写入真实 IP。
 
-**原则**：后端接口不满足业务需求时，向 y-point 提交详细 PR 说明（先确认上游最新代码）；工程组件规范优先于原型。
+**原则**：后端接口不满足业务需求时，向 y-point 提交详细 issue 说明（先确认上游最新代码；无推送权限，不提 PR）；工程组件规范优先于原型。
 
 **下一步**：用户验收连接器后，做第 6 步“技能”。
 
@@ -24,7 +24,7 @@
 | 2 | 模型管理（供应商/模型/一键测试，价格项已去掉） | ✅ 已验收 |
 | 3 | 个人对话 | ✅ 已验收 |
 | 4 | 会话文件预览（docx/xlsx/pptx/pdf/md/html/txt/图片；.doc/.ppt 降级下载） | 🔶 待用户验收 |
-| 5 | 连接器（按 mcp_url 聚合 Tool，ADR 0002） | 🔶 待用户验收；后端缺口已提方案 PR |
+| 5 | 连接器（按 mcp_url 聚合 Tool，ADR 0002） | 🔶 待用户验收；后端缺口已提 issue |
 | 6 | 技能（列表/导入/详情/启停/公开/删除） | ⏳ |
 | 7 | AI员工（=y-point Agent，右侧抽屉编辑） | ⏳ |
 | 8 | 工作台/工作台模板/自动任务/知识空间 静态页 | ⏳ |
