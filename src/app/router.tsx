@@ -4,6 +4,7 @@ import { ChatPage } from '@/features/chat/ChatPage';
 import { ChatSession } from '@/features/chat/ChatSession';
 import { NewChat } from '@/features/chat/NewChat';
 import { RequireAuth } from '@/features/auth/RequireAuth';
+import { ExtensionsPage } from '@/features/extensions/ExtensionsPage';
 import { ModelManagementPage } from '@/features/model-admin/ModelManagementPage';
 import { AdminLayout } from '@/layouts/AdminLayout';
 import { AppLayout } from '@/layouts/AppLayout';
@@ -32,7 +33,7 @@ export const router = createBrowserRouter([
         ],
       },
       { path: 'automation', element: <PendingPage title="自动任务" /> },
-      { path: 'extensions/:tab?', element: <PendingPage title="拓展·技能" /> },
+      { path: 'extensions/:tab?', element: <ExtensionsPage /> },
       { path: 'knowledge', element: <PendingPage title="知识空间" /> },
     ],
   },

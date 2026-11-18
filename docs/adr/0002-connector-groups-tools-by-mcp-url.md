@@ -5,4 +5,7 @@
 ## Consequences
 
 - 连接器级属性（名称、业务域、凭据）没有存储位置：名称取自 URL/首个工具，凭据随每个 Tool 分别保存。
+- serverName 以工具名前缀保存（`serverName_远端工具名`），列表时从工具名反推，作为连接器名称；显示名称、API Key、额外 Headers、stdio、私网地址暂不支持，表单中标注暂未开放。
+- 远端未声明读写属性的工具按外部写处理，未配置幂等契约并经管理员验收前不可调用；管理员可确认为只读（同时提交 `recovery_policy=safe`）。页面对不可调用的工具给出标注。
+- 以上缺口已整理为后端方案（`docs/backend-proposals/mcp-server-config.md`），向 y-point 提交方案说明 PR。
 - 若后端将来提供服务器实体，应改为直接使用并删除前端聚合逻辑。

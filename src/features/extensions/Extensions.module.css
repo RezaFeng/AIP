@@ -1,0 +1,86 @@
+/* 资源卡片网格（页面框架见 @/styles/page.module.css） */
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 16px;
+}
+
+.card {
+  composes: surface from '@/styles/shared.module.css';
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 16px;
+  background: var(--ant-color-bg-container);
+  transition:
+    border-color var(--ant-motion-duration-mid),
+    box-shadow var(--ant-motion-duration-mid);
+}
+
+.card[data-clickable='true'] {
+  cursor: pointer;
+}
+
+.card[data-clickable='true']:hover,
+.card[data-clickable='true']:focus-visible {
+  border-color: var(--ant-color-primary-border);
+  outline: none;
+  box-shadow: var(--ant-box-shadow-tertiary);
+}
+
+.cardHead {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+}
+
+.cardIcon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  color: var(--ant-color-primary);
+  background: var(--ant-color-primary-bg);
+  border-radius: var(--ant-border-radius-lg);
+}
+
+.cardTitle {
+  composes: ellipsis from '@/styles/shared.module.css';
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: var(--ant-font-size-lg);
+  font-weight: 600;
+}
+
+.cardExtra {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+}
+
+.cardDescription {
+  composes: ellipsis from '@/styles/shared.module.css';
+  margin: 0;
+  color: var(--ant-color-text-secondary);
+}
+
+.cardFoot {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.cardMeta {
+  composes: ellipsis from '@/styles/shared.module.css';
+  font-size: var(--ant-font-size-sm);
+  color: var(--ant-color-text-tertiary);
+}
+
+.pending {
+  padding: 80px 16px;
+}

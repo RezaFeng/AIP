@@ -1,45 +1,18 @@
-# 交接记录（2026-11-17 晚更新）
+# 交接记录（2026-11-18 更新）
 
 南枢前端（`nashu-aip`）对接 y-point 后端。决策与术语见 `GLOSSARY.md`、`docs/adr/`、`docs/backlog.md`。
 
-## 〇、上一轮改动已验证并提交（2026-11-17 晚）
+## 〇、当前状态（2026-11-18）
 
-下列改动已经过 prettier / typecheck / lint / build 与 Playwright 实测，已提交。实测脚本：`/tmp/pw/verify.js`（综合）、`switch.js`（切换再切回）、`finish.js`（React DevTools 钩子按秒统计组件渲染与长任务）、`edit.js`（编辑重发）。
+代码审查整改已全部完成。交付顺序第 5 步“连接器”已完成并用真实 MCP（`https://mcp.deepwiki.com/mcp`，免鉴权）联调，等待用户验收：
+- 代码在 `src/features/extensions/`；页面框架按工程规范（与模型管理页一致，公共样式 `src/styles/page.module.css`），不照搬原型像素。
+- 后端不支持的配置（显示名称、API Key、额外 Headers、stdio、私网地址）在表单中标注暂未开放；方案文档 `docs/backend-proposals/mcp-server-config.md`，已向 ExileLine/y-point 提方案说明 PR（分支 `docs/mcp-server-config-proposal`，本地准备在 /tmp/yp-pr）。
+- 未声明读写属性的 MCP 工具按外部写处理，未验收前不可调用；管理员可确认为只读。
+- 本机代理 fake-ip 会让 MCP 域名解析到 198.18.x.x 被后端拒绝，已在 WSL /etc/hosts 中为 mcp.deepwiki.com 写入真实 IP。
 
-验证中发现并修复：
-- **运行计时归零**：切回对话时“正在回答 · N 秒”从 0 重新计时 → `Reply.startedAt` 取 `RUN_STARTED` 时间戳，计时从运行开始算起（刷新回放也正确）。
-- **历史刷新导致全部回答重新解析 Markdown**（发送/结束时 130～330ms 长任务）→ `useTurns` 用 React Query `select: buildTurns`，结构共享保持未变化轮次的引用。
-- **列表每次重渲染连带所有气泡的操作栏/头部/锚点**（每个气泡多个 Tooltip + Typography 省略测量）→ `TurnReply`、`AnswerHeader`、`QuestionActions`、`AnswerActions`、`TurnNav` 用 `memo`；`running` 移出 context（`resend`/`editQuestion` 点击时用 `liveRunOf` 判断并提示等待）。开发构建下长任务降到约 50～130ms。
-- **锚点高亮**：改为视口顶部下方 96px 处判定，点击跳转后高亮的就是该轮。
-- 实测确认：切换对话再切回立即显示已输出内容并继续；会话列表加载圈；编辑重发与运行中提示；收起会话列表；时间与用量。
+**原则**：后端接口不满足业务需求时，向 y-point 提交详细 PR 说明（先确认上游最新代码）；工程组件规范优先于原型。
 
-已对照 dsh-desktop（anywhere-labs/dsh-desktop 打包的上游 DeepSeek 前端包）与 Octop（`/mnt/d/Downloads/devtools/Octop-onemind/dashboard`）：订阅粒度、增量 Markdown、结束后保持引用、后台续读与两者一致。按用户决定借鉴了两项（已提交）：逐字增量每 50ms 发布一次，状态变化下一帧发布（`liveRuns.ts`、`reply.ts` 的 `isDelta`）；未闭合的代码块输出中不着色（`Markdown.tsx`）。长会话分页等后端支持后再做，见 `docs/backlog.md`“对话性能”。
-
-**本批改动内容（已提交）**：
-
-
-1. **消息时间、用量与操作**（用户已在浏览器看过早期版本）
-   - 提问气泡下方：发送时间 + 复制 + “编辑后重新发送”（Bubble `editable`，确认文字为“发送 / 取消”，确认后以编辑文字 + 原附件发起新一轮；运行中提示等待）。
-   - AI 回复：过程摘要行“已完成 · 用时 N 秒”（无过程步骤时也显示一行，旧数据无耗时则不显示）；操作栏加“用量 27K tok”和结束时间。
-   - 时间格式 `format.ts`：当天只显示时分，非当天加月日，非当年加年。AI 名字后的时间已移除。
-   - 数据：`MessageDetail.metrics`（elapsed_ms / total_tokens），结束时间取同一 run_id 下非用户消息补充信息的 `create_time`；实时用量来自 `CUSTOM y-point.run.metrics`。
-2. **会话列表收起**：侧栏“对话”菜单项（当前页时）右侧 ⇄ 按钮收起/展开会话列表（`uiStore.conversationsHidden`，`NavItem.hasConversations`）；收起后对话头部显示展开按钮（复用 `openConversations`）；去掉了 Splitter 的 collapsible 隐藏箭头。
-3. **提问轨迹锚点** `TurnNav.tsx`：文件栏关闭且宽屏时，对话区右侧每轮一条短线；悬停 Popover 显示提问 + 回答摘要（`classNames.container` 加了细边框 + `--ant-box-shadow-tertiary`，用户要求“淡一点”）；点击用 `Bubble.List` 的 `scrollTo({ key })` 跳转；停在底部时高亮最新一轮，否则按视口上 1/3 处计算；对话区宽度 < 880px（容器查询）不显示。
-4. **会话列表进行中图标**：运行中的会话图标换成旋转加载圈，等待审批时为黄色 ShieldAlert（`ConversationList.tsx` 的 `ConversationIcon`）。
-5. **性能根治（用户反馈：写 3000 字时页面卡、切换对话再切回看不到已输出内容）**：
-   - 运行跟随移到全局 store `liveRuns.ts`（zustand，按会话 ID）：切换对话后后台继续读到结束，切回直接显示；会话列表据此显示加载圈。
-   - **按帧合并**：`put` 先写入 `pending`，`requestAnimationFrame` 每帧最多发布一次；`liveRunOf` 会先读 pending。
-   - **细粒度订阅**：`ChatSession` 只订阅 `useRunning`；`MessageList` 只订阅进行中的 runId 与是否在等待首个内容；AI 气泡内容是稳定的历史 `turn`，实时回复由 `TurnReply` 用 `useLiveReply(sessionId, runId)` 自行订阅 → 每个 token 只重渲染正在输出的那条回答。
-   - 历史轮次 `useMemo(buildTurns)`；`ReplyContent` 用 `memo`；`ChatActions` 用 `useMemo`，`useLiveRun` 的 send/decide/cancel 用 `useCallback` 且从 store 读最新状态；`Workspace.openPreview` 用 `useCallback`（并删掉了审查发现的无效判断行）。
-   - 打字机只对“从空白开始观看”的回答启用（`ReplyContent` 挂载时回答为空才开启，`Markdown` 的 `typewriter` 属性），切回/刷新时已有内容直接显示。
-   - 用户要求参考 **dsh-desktop 与 Octop** 开源项目的做法核对此方案；上一会话未找到本地源码且网络工具不可用，需向用户要路径或仓库地址后对照。
-
-
-**第 4 步剩余审查项已完成**（2026-11-17 夜）：写操作统一为 `src/hooks/useAction.ts`（基于 useMutation，表格与会话菜单使用；三个抽屉直接用 useMutation 取代手写 saving）；测试状态统一为 `model-admin/TestStatus.tsx`；Composer 发送后用 `sender.clear()`；`useAgentCapabilities` 与 `useAgentDetail` 共用智能体查询（`agentQuery`，缓存 5 分钟），技能、连接器列表独立缓存；Blob 保存统一为 `download.ts` 的 `saveBlob`。实测中顺带修复：发送不再等待历史刷新（输入框约 0.8s 清空），发送后同时刷新会话列表（避免列表中的会话版本过期导致重命名 409）。
-
-**第 5 步组件替换已完成**（2026-11-17 夜）：消息文件卡片内部用 FileCard 显示图标、文件名与说明（语义化 styles 去掉自带灰底与宽度，统一 `type="file"`），卡片外观、整卡点击与右侧悬停操作由外层负责（用户否决了 FileCard 遮罩式操作）；RunProcess 的进行中/失败/中断改用 ThoughtChain `status`（成功保留类型图标，图标位统一 24px）；Mermaid 语法错误提示改用 Alert banner；模型管理空状态改用 Empty；停用确认与移动端卡片字段改用 Descriptions；外壳改用 Layout + Layout.Sider（主题 token `Layout.bodyBg` / `lightSiderBg`），SideNav 只负责内容。
-
-**之后**：代码审查整改全部完成，回到交付顺序第 5 步“连接器”（先读 ADR 0002）。
+**下一步**：用户验收连接器后，做第 6 步“技能”。
 
 ## 一、进度
 
@@ -51,7 +24,7 @@
 | 2 | 模型管理（供应商/模型/一键测试，价格项已去掉） | ✅ 已验收 |
 | 3 | 个人对话 | ✅ 已验收 |
 | 4 | 会话文件预览（docx/xlsx/pptx/pdf/md/html/txt/图片；.doc/.ppt 降级下载） | 🔶 待用户验收 |
-| 5 | 连接器（按 mcp_url 聚合 Tool，ADR 0002） | ⏳ |
+| 5 | 连接器（按 mcp_url 聚合 Tool，ADR 0002） | 🔶 待用户验收；后端缺口已提方案 PR |
 | 6 | 技能（列表/导入/详情/启停/公开/删除） | ⏳ |
 | 7 | AI员工（=y-point Agent，右侧抽屉编辑） | ⏳ |
 | 8 | 工作台/工作台模板/自动任务/知识空间 静态页 | ⏳ |
