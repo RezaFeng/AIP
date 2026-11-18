@@ -97,3 +97,11 @@ y-point 当前没有“MCP 服务”实体，每个远端工具是一条独立�
 1. stdio 是否进入第一期，还是先完成 HTTP 的鉴权与私网支持。
 2. `server_name` 前缀是否直接拼入 `UserTool.name`（模型可见名），还是只在注册给模型时拼接。
 3. 共享服务被他人选用后，所有者修改配置或撤销公开时的通知与取消策略。
+
+## 5. 补充：OpenAPI 核对（已作为 issue 评论提交）
+
+对照运行中实例的 `/api/v1/openapi.json`（`6a66226`）核对，MCP 相关接口只有 `/api/v1/tools` 下的 11 个；`McpDiscoverIn` 只有 `url`、`bearer_token`，`ToolCreateIn` / `ToolUpdateIn` 只有 `mcp_url`、`mcp_tool_name`、`mcp_bearer_token` 等工具级字段，显示名称、serverName、传输方式、API Key、额外 Headers、私网确认均不存在。
+
+- 额外 Headers 建议复用供应商 `ProviderCreateIn.custom_headers` 的设计（`object<string, string>`，值 `writeOnly`、不回显）。
+- 工具相关接口的 200 响应 schema 均为空，建议声明 `response_model`。
+

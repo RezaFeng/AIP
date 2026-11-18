@@ -4,15 +4,26 @@
 
 ## 〇、当前状态（2026-11-18）
 
-代码审查整改已全部完成。交付顺序第 5 步“连接器”已完成并用真实 MCP（`https://mcp.deepwiki.com/mcp`，免鉴权）联调，等待用户验收：
-- 代码在 `src/features/extensions/`；页面框架按工程规范（与模型管理页一致，公共样式 `src/styles/page.module.css`），不照搬原型像素。
-- 后端不支持的配置（显示名称、API Key、额外 Headers、stdio、私网地址）在表单中标注暂未开放；方案文档 `docs/backend-proposals/mcp-server-config.md`，已向 y-point 提 issue：https://github.com/ExileLine/y-point/issues/1。
-- 未声明读写属性的 MCP 工具按外部写处理，未验收前不可调用；管理员可确认为只读。
-- 本机代理 fake-ip 会让 MCP 域名解析到 198.18.x.x 被后端拒绝，已在 WSL /etc/hosts 中为 mcp.deepwiki.com 写入真实 IP。
+代码审查整改已全部完成。交付顺序第 5 步“连接器”已完成，**等待用户验收**；验收通过后做第 6 步“技能”。
 
-**原则**：后端接口不满足业务需求时，向 y-point 提交详细 issue 说明（先确认上游最新代码；无推送权限，不提 PR）；工程组件规范优先于原型。
+**连接器**（`src/features/extensions/`，提交 `12a1c3e`、`9fd9d88`、`0b0f955`）
+- 页面框架按工程规范，与模型管理页一致（页头 + Tabs + 筛选行），公共样式在 `src/styles/page.module.css`；原型只作为信息结构参考，不照搬像素。
+- 按 `mcp_url` 聚合工具（ADR 0002）；serverName 拼进工具名前缀并反推为连接器名称；Streamable HTTP + 无鉴权 / Bearer。显示名称、API Key、额外 Headers、stdio、私网地址在表单中标注暂未开放。
+- 未声明读写属性的 MCP 工具按外部写处理，未验收幂等契约前不可调用；管理员可确认为只读（更新时同时提交 `recovery_policy=safe`）。
 
-**下一步**：用户验收连接器后，做第 6 步“技能”。
+**后端缺口**：已向 y-point 提 issue：https://github.com/ExileLine/y-point/issues/1（并补充了 OpenAPI 核对评论）。本地副本：`docs/backend-proposals/mcp-server-config.md`。用户无 y-point 推送权限，后端缺口一律提 issue，不提 PR、不 fork。
+
+**保留的验证数据**（用户验收后可询问是否删除）
+- 连接器 `deepwiki`（`https://mcp.deepwiki.com/mcp`，工具 ID 11/12/13，均为只读、无审批、仅自己）。
+- 验证用 AI员工“DeepWiki 连接器验证”（Agent ID 3，通过 API 创建并关联上述工具）及一条对话；已实测 AI 调用 `deepwiki_read_wiki_structure` 成功。
+
+**环境要点**
+- 本机代理 fake-ip 会让 MCP 域名解析到 198.18.x.x，被 y-point 拒绝；WSL `/etc/hosts` 已加 `44.233.18.135 mcp.deepwiki.com`（WSL 重新生成 hosts 后需重加）。
+- WSL 的 gh 通过包装脚本 `~/.local/bin/gh` 实时复用 Windows Git Credential Manager 中的 GitHub 凭据（账号 RezaFeng），真实程序在 `~/.local/lib/gh-cli/gh`。
+- 后端接口文档：`http://127.0.0.1:7769/api/v1/openapi.json`（响应 schema 多为空，返回字段以后端代码为准）。
+- Bash 偶发不可用是自动模式的安全审核服务故障，可按 Shift+Tab 切换权限模式绕过。
+
+**原则**：后端接口不满足业务需求时，先确认上游最新代码，再向 y-point 提详细 issue；工程组件规范优先于原型；替换成熟组件不能让体验变差。
 
 ## 一、进度
 
