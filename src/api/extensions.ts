@@ -56,6 +56,8 @@ export interface McpToolInput {
 /** 更新会发布新版本，需带上当前版本号做并发保护。 */
 export interface ToolChanges {
   enabled?: boolean;
+  /** 修改后后端会到新地址重新发现并核对该工具。 */
+  mcp_url?: string;
   effect?: ToolEffect;
   /** 只读工具须为 safe；更新时后端沿用上一版本的策略，改为只读需同时提交。 */
   recovery_policy?: 'safe' | 'manual';

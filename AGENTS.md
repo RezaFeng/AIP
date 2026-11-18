@@ -29,8 +29,9 @@
 - **目录**：`src/api` 接口与类型；`src/features/<模块>` 页面与业务组件；`src/components` 通用组件；`src/hooks` 通用 hooks；`src/layouts` 外壳与导航；`src/styles` 全局与公共样式；`src/utils` 纯函数工具。
 - **数据**：服务端状态用 TanStack Query，query key 在各模块 `queries.ts` 中集中定义；UI 状态用 zustand（`src/layouts/uiStore.ts`）。写操作用 `src/hooks/useAction.ts` 或 `useMutation`，**回调不要返回 `message.xxx()` 的返回值**（它是提示关闭时才完成的 thenable，会让 React Query 推迟约 3 秒才刷新数据）。
 - **样式**：CSS Modules + antd 主题 token（`var(--ant-…)`），主题集中在 `src/app/antdConfig.tsx`。公共样式片段：`src/styles/shared.module.css`（`ellipsis`、`reveal`、`spin`、`surface`、`drawerFooter`、`infoPanel`），列表页框架 `src/styles/page.module.css`；新增前先查这两处，不要复制已有规则。
+- **间距**：按 antd 的 4px 阶梯，用 token 变量而不是写死像素：4 `--ant-margin-xxs`、8 `--ant-margin-xs`（紧邻元素）、12 `--ant-margin-sm`（同组控件、列表项）、16 `--ant-margin` / `--ant-padding`（区块之间、卡片内边距）、24 `--ant-margin-lg` / `--ant-padding-lg`（分区之间、抽屉内边距、标签栏到内容）、32 `--ant-padding-xl`（页面内边距）。antd 组件的 `gap` 等属性用 `small` / `middle` / `large`。抽屉内容与底部按钮栏左右同为 24px（主题中配置）。
 - **格式化**：时间、数量缩写、文件大小统一用 `src/utils/format.ts`。
-- **文案**：中文；术语按 GLOSSARY；后端未支持的项统一标“暂未开放”。
+- **文案**：中文；术语按 GLOSSARY；后端未支持的项统一标“暂未开放”。让界面自己说明问题：不加大段说明小字（如表单项下方的 `extra`），用控件状态（禁用、标签）、占位符、按需出现的校验提示和图标悬停提示来传达。
 - **动效**：不要加全局 `prefers-reduced-motion` 覆盖（用户系统开启了减少动效，曾导致闪烁）。
 
 ## 运行与验证

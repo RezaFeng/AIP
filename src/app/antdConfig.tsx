@@ -73,9 +73,12 @@ export const antdConfig: XProviderProps = {
         headerSplitColor: 'transparent',
         cellPaddingBlock: 16,
       },
+      // 内容区沿用默认 24px 内边距；底部按钮栏左右与内容对齐（paddingLG），上下用 padding
       Drawer: {
-        paddingLG: 28,
+        footerPaddingBlock: 16,
+        footerPaddingInline: 24,
       },
+      // 列表页的 Tabs 与上下内容的间距由页面容器的 gap 统一控制；其他场景按需用 styles.header 留白
       Tabs: {
         horizontalMargin: '0',
       },

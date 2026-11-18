@@ -4,45 +4,40 @@
 .pair {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  column-gap: 16px;
+  column-gap: var(--ant-margin);
 }
 
 /* 后端尚未支持的配置项 */
 .hint {
-  margin-inline-start: 6px;
+  margin-inline-start: var(--ant-margin-xs);
   font-size: var(--ant-font-size-sm);
   color: var(--ant-color-text-quaternary);
 }
 
-/* 确认框中的补充说明 */
-.notice {
-  margin: 8px 0 0;
-  font-size: var(--ant-font-size-sm);
-  color: var(--ant-color-text-secondary);
-}
-
-/* 底部按钮栏中靠左的危险操作 */
-.footerStart {
-  margin-inline-end: auto;
-}
-
-.inline {
-  display: inline-flex;
-  gap: 4px;
-  align-items: center;
-}
-
-/* 抽屉内的分区（发现的工具、连接器的工具） */
+/* 添加抽屉中发现的工具 */
 .section {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  margin-top: 24px;
+  gap: var(--ant-margin-sm);
+  margin-top: var(--ant-margin-lg);
+}
+
+/* 编辑抽屉的工具页 */
+.toolsPane {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-margin-sm);
+}
+
+/* 工具页顶部操作（刷新）靠右 */
+.toolsBar {
+  display: flex;
+  justify-content: flex-end;
 }
 
 .sectionHead {
   display: flex;
-  gap: 12px;
+  gap: var(--ant-margin-sm);
   align-items: center;
   justify-content: space-between;
 }
@@ -63,9 +58,9 @@
 
 .toolRow {
   display: flex;
-  gap: 12px;
+  gap: var(--ant-margin-sm);
   align-items: center;
-  padding: 12px 16px;
+  padding: var(--ant-padding-sm) var(--ant-padding);
 }
 
 .toolRow + .toolRow {
@@ -84,7 +79,7 @@
 .toolName {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: var(--ant-margin-xs);
   align-items: center;
   font-family: var(--ant-font-family-code);
   font-size: var(--ant-font-size-sm);
@@ -93,7 +88,7 @@
 
 .toolDescription {
   display: -webkit-box;
-  margin: 4px 0 0;
+  margin: var(--ant-margin-xxs) 0 0;
   overflow: hidden;
   font-size: var(--ant-font-size-sm);
   color: var(--ant-color-text-secondary);
@@ -105,12 +100,8 @@
 .switchLabel {
   display: inline-flex;
   flex: none;
-  gap: 6px;
+  gap: var(--ant-margin-xs);
   align-items: center;
   font-size: var(--ant-font-size-sm);
   color: var(--ant-color-text-secondary);
-}
-
-.visibility {
-  margin-top: 8px;
 }

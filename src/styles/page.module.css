@@ -6,22 +6,22 @@
 .page {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: var(--ant-margin);
   max-width: 1440px;
-  padding: 40px 32px 32px;
+  padding: var(--ant-padding-xl);
   box-sizing: border-box;
 }
 
 .header {
   display: flex;
   flex-wrap: wrap;
-  gap: 16px;
+  gap: var(--ant-margin);
   align-items: flex-start;
   justify-content: space-between;
 }
 
 .title {
-  margin: 0 0 6px;
+  margin: 0 0 var(--ant-margin-xs);
   font-size: var(--ant-font-size-heading-3);
   font-weight: 600;
 }
@@ -33,13 +33,13 @@
 
 .actions {
   display: flex;
-  gap: 12px;
+  gap: var(--ant-margin-sm);
 }
 
 .filters {
   display: flex;
   flex-wrap: wrap;
-  gap: 12px;
+  gap: var(--ant-margin-sm);
 }
 
 .search {
@@ -52,12 +52,12 @@
 
 /* 列表为空或功能开发中时的占位区 */
 .empty {
-  padding: 80px 16px;
+  padding: calc(var(--ant-padding-xl) * 2) var(--ant-padding);
 }
 
 @media (max-width: 767px) {
   .page {
-    padding: 20px 16px;
+    padding: var(--ant-padding-md) var(--ant-padding);
   }
 
   .search,

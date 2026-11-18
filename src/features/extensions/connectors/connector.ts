@@ -1,4 +1,23 @@
-import type { DiscoveredTool, ToolDetail, ToolEffect, Visibility } from '@/api/extensions';
+import type {
+  DiscoveredTool,
+  ToolChanges,
+  ToolDetail,
+  ToolEffect,
+  Visibility,
+} from '@/api/extensions';
+
+export type Auth = 'none' | 'bearer' | 'apiKey';
+
+/** 连接配置表单（添加与编辑共用）。 */
+export interface ConnectionValues {
+  serverName?: string;
+  url: string;
+  auth: Auth;
+  token?: string;
+  visibility: Visibility;
+  /** 公开且带凭据时，须明确允许他人使用该凭据。 */
+  shareCredentials?: boolean;
+}
 
 /**
  * 连接器 = 同一 MCP 地址下的一组工具（ADR 0002）。y-point 没有“MCP 服务”实体，
@@ -59,6 +78,36 @@ export function groupConnectors(tools: ToolDetail[]): Connector[] {
       hasCredentials: group.some((t) => t.has_credentials),
     };
   });
+}
+
+/** 编辑表单的初始值。 */
+export const connectionValuesOf = (connector: Connector): ConnectionValues => ({
+  serverName: connector.serverName,
+  url: connector.url,
+  auth: connector.hasCredentials ? 'bearer' : 'none',
+  visibility: connector.visibility,
+  shareCredentials: connector.tools.some((t) => t.share_credentials),
+});
+
+/**
+ * 编辑表单相对连接器的修改，应用到其下每个工具；没有修改时为 undefined。
+ * Token 留空表示保持原凭据；公开且带凭据时须同时授权共享凭据（后端要求）。
+ */
+export function connectionChanges(
+  connector: Connector,
+  values: ConnectionValues,
+): ToolChanges | undefined {
+  const changes: ToolChanges = {};
+  const url = values.url.trim();
+  if (url !== connector.url) changes.mcp_url = url;
+  if (values.auth === 'none' && connector.hasCredentials) changes.clear_mcp_credentials = true;
+  if (values.auth === 'bearer' && values.token) changes.mcp_bearer_token = values.token;
+  if (values.visibility !== connector.visibility) changes.visibility = values.visibility;
+  if (Object.keys(changes).length === 0) return undefined;
+  const withCredentials =
+    values.auth === 'bearer' && Boolean(values.token || connector.hasCredentials);
+  if (values.visibility === 'public' && withCredentials) changes.share_credentials = true;
+  return changes;
 }
 
 /**

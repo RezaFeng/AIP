@@ -1,7 +1,9 @@
 import { Alert, App, Button, Dropdown, Empty, Skeleton, Tag } from 'antd';
 import { Check, CloudSun, Ellipsis, Globe, Monitor, Plug, Plus } from 'lucide-react';
 import { useState } from 'react';
+import { toolApi } from '@/api/extensions';
 import { displayName, useCurrentUser } from '@/features/auth/useCurrentUser';
+import { useAction } from '@/hooks/useAction';
 import {
   ExtensionsHeader,
   ResourceCard,
@@ -12,10 +14,11 @@ import {
 import { AddConnectorDrawer } from './AddConnectorDrawer';
 import type { Connector } from './connector';
 import { ConnectorDrawer } from './ConnectorDrawer';
-import { useConnectors } from './queries';
+import { useConnectors, useRefreshConnectors } from './queries';
 import page from '@/styles/page.module.css';
 
-type Overlay = { type: 'add'; url?: string } | { type: 'detail'; url: string };
+/** 编辑中的连接器以其工具 ID 定位：修改地址后连接器的 URL 会变。 */
+type Overlay = { type: 'add' } | { type: 'edit'; toolIds: number[] };
 
 /** 连接器：个人页为我接入的 MCP 服务（按地址聚合的工具），共享资源暂为静态示例。 */
 export function ConnectorsTab() {
@@ -25,8 +28,13 @@ export function ConnectorsTab() {
   const { data, isPending } = useConnectors();
   const connectors = data?.connectors ?? [];
   // 抽屉总是读取最新数据；连接器被删空后自然关闭
-  const current = overlay?.url ? connectors.find((c) => c.url === overlay.url) : undefined;
+  const editing =
+    overlay?.type === 'edit'
+      ? connectors.find((c) => c.tools.some((t) => overlay.toolIds.includes(t.id)))
+      : undefined;
   const close = () => setOverlay(undefined);
+  const edit = (connector: Connector) =>
+    setOverlay({ type: 'edit', toolIds: connector.tools.map((t) => t.id) });
 
   return (
     <div className={page.page}>
@@ -68,26 +76,17 @@ export function ConnectorsTab() {
             <ConnectorCard
               key={connector.url}
               connector={connector}
-              onOpen={() => setOverlay({ type: 'detail', url: connector.url })}
-              onAddTools={() => setOverlay({ type: 'add', url: connector.url })}
+              onEdit={() => edit(connector)}
             />
           )}
         />
       )}
 
       {overlay?.type === 'add' && (
-        <AddConnectorDrawer
-          connector={current}
-          toolNames={data?.toolNames ?? []}
-          onClosed={close}
-        />
+        <AddConnectorDrawer toolNames={data?.toolNames ?? []} onClosed={close} />
       )}
-      {overlay?.type === 'detail' && current && (
-        <ConnectorDrawer
-          connector={current}
-          onAddTools={() => setOverlay({ type: 'add', url: current.url })}
-          onClosed={close}
-        />
+      {editing && (
+        <ConnectorDrawer connector={editing} toolNames={data?.toolNames ?? []} onClosed={close} />
       )}
     </div>
   );
@@ -95,25 +94,41 @@ export function ConnectorsTab() {
 
 interface CardProps {
   connector: Connector;
-  onOpen: () => void;
-  onAddTools: () => void;
+  onEdit: () => void;
 }
 
-function ConnectorCard({ connector, onOpen, onAddTools }: CardProps) {
+/** 连接器卡片：点击编辑；“…”菜单为编辑与删除。 */
+function ConnectorCard({ connector, onEdit }: CardProps) {
+  const { modal } = App.useApp();
   const { data: me } = useCurrentUser();
+  const refresh = useRefreshConnectors();
+  const { run } = useAction(refresh);
   const disabled = connector.tools.filter((t) => !t.enabled).length;
+
+  const remove = () =>
+    modal.confirm({
+      title: `删除连接器“${connector.name}”？`,
+      content: `将删除其下 ${connector.tools.length} 个工具，使用这些工具的 AI员工将无法再调用。`,
+      okText: '删除',
+      okButtonProps: { danger: true },
+      onOk: () =>
+        run(async () => {
+          for (const tool of connector.tools) await toolApi.remove(tool.id);
+        }, '连接器已删除'),
+    });
+
   return (
     <ResourceCard
       icon={<Plug size={18} />}
       title={connector.name}
-      onOpen={onOpen}
+      onOpen={onEdit}
       extra={
         <Dropdown
           trigger={['click']}
           menu={{
             items: [
-              { key: 'open', label: '查看与管理', onClick: onOpen },
-              { key: 'add', label: '添加工具', onClick: onAddTools },
+              { key: 'edit', label: '编辑', onClick: onEdit },
+              { key: 'remove', label: '删除', danger: true, onClick: remove },
             ],
           }}
         >
