@@ -5,6 +5,7 @@ import { providerApi, type ConnectionTest, type Provider, type ProviderInput } f
 import { failureLabel } from './labels';
 import { useModelAdminCache, useProviderKinds } from './queries';
 import { TestStatus } from './TestStatus';
+import shared from '@/styles/shared.module.css';
 import styles from './drawer.module.css';
 
 interface Props {
@@ -88,7 +89,7 @@ export function ProviderDrawer({ provider, onClosed }: Props) {
       onClose={() => setOpen(false)}
       afterOpenChange={(visible) => !visible && onClosed()}
       footer={
-        <div className={styles.footer}>
+        <div className={shared.drawerFooter}>
           <Button onClick={() => setOpen(false)}>取消</Button>
           <Button type="primary" loading={persist.isPending} onClick={saveAndClose}>
             保存

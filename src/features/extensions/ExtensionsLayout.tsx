@@ -99,6 +99,7 @@ export function ResourceCard({ icon, title, extra, description, meta, tag, onOpe
     <article
       className={styles.card}
       data-clickable={Boolean(onOpen)}
+      role={onOpen ? 'button' : undefined}
       tabIndex={onOpen ? 0 : undefined}
       onClick={onOpen}
       onKeyDown={(e) => e.key === 'Enter' && e.target === e.currentTarget && onOpen?.()}

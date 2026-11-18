@@ -5,6 +5,7 @@ import { modelApi, type Model, type ModelParams } from '@/api/models';
 import { capabilityLabels } from './labels';
 import { ModelParamsForm } from './ModelParamsForm';
 import { useModelAdminCache } from './queries';
+import shared from '@/styles/shared.module.css';
 import styles from './drawer.module.css';
 
 interface Props {
@@ -38,7 +39,7 @@ export function ModelEditDrawer({ model, onClosed }: Props) {
       onClose={() => setOpen(false)}
       afterOpenChange={(visible) => !visible && onClosed()}
       footer={
-        <div className={styles.footer}>
+        <div className={shared.drawerFooter}>
           <Button onClick={() => setOpen(false)}>取消</Button>
           <Button type="primary" htmlType="submit" form={FORM_ID} loading={save.isPending}>
             保存

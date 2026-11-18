@@ -80,7 +80,3 @@
   font-size: var(--ant-font-size-sm);
   color: var(--ant-color-text-tertiary);
 }
-
-.pending {
-  padding: 80px 16px;
-}

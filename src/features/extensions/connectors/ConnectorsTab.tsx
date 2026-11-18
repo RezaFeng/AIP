@@ -14,7 +14,6 @@ import type { Connector } from './connector';
 import { ConnectorDrawer } from './ConnectorDrawer';
 import { useConnectors } from './queries';
 import page from '@/styles/page.module.css';
-import styles from './Connectors.module.css';
 
 type Overlay = { type: 'add'; url?: string } | { type: 'detail'; url: string };
 
@@ -53,7 +52,7 @@ export function ConnectorsTab() {
         <Skeleton active />
       ) : connectors.length === 0 ? (
         <Empty
-          className={styles.empty}
+          className={page.empty}
           description="还没有连接器，接入业务系统的 MCP 服务后，AI员工即可调用其中的工具"
         >
           <Button type="primary" onClick={() => setOverlay({ type: 'add' })}>

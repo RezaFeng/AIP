@@ -77,7 +77,7 @@ export const toolApi = {
   discover: (url: string, bearerToken?: string) =>
     request<DiscoveredTool[]>('/tools/mcp/discover', {
       method: 'POST',
-      json: { url, bearer_token: bearerToken || undefined },
+      json: { url, bearer_token: bearerToken },
     }),
   createMcp: (input: McpToolInput) =>
     request<ToolDetail>('/tools', { method: 'POST', json: { kind: 'mcp', ...input } }),

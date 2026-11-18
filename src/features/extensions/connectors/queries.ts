@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useMemo } from 'react';
+import { useCallback } from 'react';
 import { toolApi } from '@/api/extensions';
 import { useCurrentUser } from '@/features/auth/useCurrentUser';
 import { chatKeys } from '@/features/chat/queries';
@@ -27,16 +27,14 @@ export function useConnectors() {
 }
 
 /** 工具变化后刷新连接器，以及对话页中 AI员工的能力列表。 */
-export function useConnectorCache() {
+export function useRefreshConnectors() {
   const client = useQueryClient();
-  return useMemo(
-    () => ({
-      refresh: () =>
-        Promise.all([
-          client.invalidateQueries({ queryKey: connectorsKey }),
-          client.invalidateQueries({ queryKey: chatKeys.tools }),
-        ]),
-    }),
+  return useCallback(
+    () =>
+      Promise.all([
+        client.invalidateQueries({ queryKey: connectorsKey }),
+        client.invalidateQueries({ queryKey: chatKeys.tools }),
+      ]),
     [client],
   );
 }

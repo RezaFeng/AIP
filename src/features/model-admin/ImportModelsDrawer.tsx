@@ -17,8 +17,8 @@ import { ModelCard } from './ModelCard';
 import { ModelParamsForm } from './ModelParamsForm';
 import { useModelAdminCache, useProviders } from './queries';
 import { describeError, testModel, type TestOutcome } from './testing';
+import shared from '@/styles/shared.module.css';
 import styles from './ImportModelsDrawer.module.css';
-import drawerStyles from './drawer.module.css';
 
 interface Props {
   providerId?: number;
@@ -109,7 +109,7 @@ export function ImportModelsDrawer({ providerId: initialProviderId, onClosed }: 
       onClose={() => setOpen(false)}
       afterOpenChange={(visible) => !visible && onClosed()}
       footer={
-        <div className={drawerStyles.footer}>
+        <div className={shared.drawerFooter}>
           {imported ? (
             <Button type="primary" onClick={() => setOpen(false)}>
               完成

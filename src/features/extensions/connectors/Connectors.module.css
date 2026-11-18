@@ -1,8 +1,4 @@
-.empty {
-  padding: 80px 16px;
-}
-
-/* ---- 抽屉 ---- */
+/* ---- 抽屉（底部按钮栏、信息面板见 @/styles/shared.module.css） ---- */
 
 /* 表单中并排的两项（名称、serverName） */
 .pair {
@@ -18,20 +14,16 @@
   color: var(--ant-color-text-quaternary);
 }
 
-.footer {
-  display: flex;
-  gap: 12px;
-  justify-content: flex-end;
+/* 确认框中的补充说明 */
+.notice {
+  margin: 8px 0 0;
+  font-size: var(--ant-font-size-sm);
+  color: var(--ant-color-text-secondary);
 }
 
+/* 底部按钮栏中靠左的危险操作 */
 .footerStart {
   margin-inline-end: auto;
-}
-
-.facts {
-  padding: 12px 16px 4px;
-  background: var(--ant-color-bg-layout);
-  border-radius: var(--ant-border-radius);
 }
 
 .inline {
@@ -40,8 +32,8 @@
   align-items: center;
 }
 
-.discovered,
-.tools {
+/* 抽屉内的分区（发现的工具、连接器的工具） */
+.section {
   display: flex;
   flex-direction: column;
   gap: 12px;

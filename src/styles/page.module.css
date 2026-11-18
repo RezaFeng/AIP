@@ -50,6 +50,11 @@
   width: 170px;
 }
 
+/* 列表为空或功能开发中时的占位区 */
+.empty {
+  padding: 80px 16px;
+}
+
 @media (max-width: 767px) {
   .page {
     padding: 20px 16px;

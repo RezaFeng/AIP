@@ -14,7 +14,8 @@ const color = {
 export const antdConfig: XProviderProps = {
   locale: zhCN,
   button: { autoInsertSpace: false },
-  drawer: { closable: { placement: 'end' } },
+  // 关闭按钮在右侧；底部按钮栏不显示分隔线
+  drawer: { closable: { placement: 'end' }, styles: { footer: { borderTop: 'none' } } },
   form: {
     // 原型的必填标记写在标签之后：“供应商名称 *”
     requiredMark: (label, { required }) => (

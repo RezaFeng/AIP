@@ -1,34 +1,24 @@
 import { useMutation } from '@tanstack/react-query';
-import {
-  App,
-  Button,
-  Checkbox,
-  Drawer,
-  Empty,
-  Form,
-  Input,
-  Radio,
-  Select,
-  Switch,
-  Tag,
-} from 'antd';
+import { App, Button, Checkbox, Drawer, Empty, Form, Input, Radio, Select, Tag } from 'antd';
 import { useState } from 'react';
 import { toolApi, type DiscoveredTool, type ToolEffect, type Visibility } from '@/api/extensions';
 import { useCurrentUser } from '@/features/auth/useCurrentUser';
-import { EffectTag, UncallableTag } from './EffectTag';
 import {
+  declaredEffect,
   descriptionFor,
   isPrivateHost,
-  declaredEffect,
   normalizeServerName,
   toolNameFor,
   type Connector,
 } from './connector';
-import { useConnectorCache } from './queries';
+import { EffectTag, UncallableTag } from './EffectTag';
+import { LabeledSwitch } from './LabeledSwitch';
+import { useRefreshConnectors } from './queries';
+import shared from '@/styles/shared.module.css';
 import styles from './Connectors.module.css';
 
 interface Props {
-  /** 传入时为已有连接器补充工具：地址固定，已添加的工具不可再选。 */
+  /** 传入时为已有连接器补充工具：地址、前缀与鉴权方式固定，已添加的工具不可再选。 */
   connector?: Connector;
   /** 我已用过的工具名，新建时避免重名。 */
   toolNames: string[];
@@ -42,6 +32,21 @@ interface ConnectionValues {
   url: string;
   auth: Auth;
   token?: string;
+}
+
+/** 一次发现的结果：连接参数与远端工具。 */
+interface Discovery {
+  url: string;
+  serverName?: string;
+  token?: string;
+  tools: DiscoveredTool[];
+}
+
+/** 对每个发现到的工具的选择。 */
+interface ToolPick {
+  selected: boolean;
+  effect: ToolEffect;
+  approval: boolean;
 }
 
 /** 后端尚未支持的配置项：保留在表单中，标注暂未开放（不可编辑）。 */
@@ -63,35 +68,45 @@ const authOptions = [
   { value: 'apiKey', label: 'API Key · 暂未开放', disabled: true },
 ];
 
+/** 写操作默认调用前需审批，只读不需要。 */
+const pickFor = (effect: ToolEffect, selected: boolean): ToolPick => ({
+  selected,
+  effect,
+  approval: effect === 'write',
+});
+
 /** 添加连接器：连接 MCP 地址发现工具，勾选后逐个创建（每个远端工具对应一条 y-point 工具）。 */
 export function AddConnectorDrawer({ connector, toolNames, onClosed }: Props) {
   const { message } = App.useApp();
-  const cache = useConnectorCache();
+  const refresh = useRefreshConnectors();
   const [form] = Form.useForm<ConnectionValues>();
-  const [open, setOpen] = useState(true);
   const auth = Form.useWatch('auth', form);
-  const [found, setFound] = useState<{
-    url: string;
-    serverName?: string;
-    token?: string;
-    tools: DiscoveredTool[];
-  }>();
-  const [selected, setSelected] = useState<string[]>([]);
-  const [approval, setApproval] = useState<Record<string, boolean>>({});
-  const [effects, setEffects] = useState<Record<string, ToolEffect>>({});
   // 远端未声明读写属性的工具，只有管理员可在核对后确认为只读
   const isAdmin = useCurrentUser().data?.role === 'admin';
+  const [open, setOpen] = useState(true);
+  const [found, setFound] = useState<Discovery>();
+  const [picks, setPicks] = useState<Record<string, ToolPick>>({});
   const [visibility, setVisibility] = useState<Visibility>(connector?.visibility ?? 'private');
   const [shareCredentials, setShareCredentials] = useState(false);
   const [progress, setProgress] = useState(0);
 
   const added = new Set(connector?.tools.map((t) => t.mcp_tool_name));
   const selectable = found?.tools.filter((t) => !added.has(t.name)) ?? [];
+  const chosen = selectable.filter((t) => picks[t.name]?.selected);
   // 新建时公开且带凭据须明确同意共享凭据；补充工具时沿用连接器已有的设置
   const needsShareConsent = !connector && visibility === 'public' && Boolean(found?.token);
   const share = connector
     ? connector.tools.some((t) => t.share_credentials)
     : needsShareConsent && shareCredentials;
+
+  const updatePick = (name: string, change: Partial<ToolPick>) =>
+    setPicks((prev) => ({ ...prev, [name]: { ...prev[name], ...change } }));
+
+  const selectAll = (selected: boolean) =>
+    setPicks((prev) => ({
+      ...prev,
+      ...Object.fromEntries(selectable.map((t) => [t.name, { ...prev[t.name], selected }])),
+    }));
 
   const discover = useMutation({
     mutationFn: ({ url, auth, token }: ConnectionValues) =>
@@ -102,13 +117,14 @@ export function AddConnectorDrawer({ connector, toolNames, onClosed }: Props) {
       setFound({
         url: url.trim(),
         serverName: prefix ? normalizeServerName(prefix) : undefined,
-        token: auth === 'bearer' && token ? token : undefined,
+        token: auth === 'bearer' ? token : undefined,
         tools,
       });
-      const fresh = tools.filter((t) => !added.has(t.name));
-      setSelected(fresh.map((t) => t.name));
-      setEffects(Object.fromEntries(tools.map((t) => [t.name, declaredEffect(t)])));
-      setApproval(Object.fromEntries(tools.map((t) => [t.name, declaredEffect(t) === 'write'])));
+      setPicks(
+        Object.fromEntries(
+          tools.map((t) => [t.name, pickFor(declaredEffect(t), !added.has(t.name))]),
+        ),
+      );
     },
     onError: (error) => {
       message.error(error.message);
@@ -121,8 +137,9 @@ export function AddConnectorDrawer({ connector, toolNames, onClosed }: Props) {
       const taken = new Set(toolNames);
       const failures: string[] = [];
       setProgress(0);
-      for (const tool of selectable.filter((t) => selected.includes(t.name))) {
+      for (const tool of chosen) {
         const name = toolNameFor(tool.name, found!.serverName, taken);
+        const { effect, approval } = picks[tool.name];
         try {
           await toolApi.createMcp({
             name,
@@ -132,8 +149,8 @@ export function AddConnectorDrawer({ connector, toolNames, onClosed }: Props) {
             mcp_bearer_token: found!.token,
             visibility,
             share_credentials: share,
-            requires_approval: approval[tool.name],
-            effect: effects[tool.name],
+            requires_approval: approval,
+            effect,
           });
           taken.add(name);
         } catch (error) {
@@ -143,9 +160,9 @@ export function AddConnectorDrawer({ connector, toolNames, onClosed }: Props) {
       }
       return failures;
     },
-    onSettled: () => cache.refresh(),
+    onSettled: refresh,
     onSuccess: (failures) => {
-      const done = selected.length - failures.length;
+      const done = chosen.length - failures.length;
       if (failures.length) {
         message.warning(
           `已添加 ${done} 个工具，${failures.length} 个失败：${failures.join('；')}`,
@@ -166,14 +183,11 @@ export function AddConnectorDrawer({ connector, toolNames, onClosed }: Props) {
     create.mutate();
   };
 
-  /** 读写属性随之调整审批默认值：只读不审批，写操作需审批。 */
-  const changeEffect = (name: string, effect: ToolEffect) => {
-    setEffects((prev) => ({ ...prev, [name]: effect }));
-    setApproval((prev) => ({ ...prev, [name]: effect === 'write' }));
-  };
-
-  const toggle = (name: string, checked: boolean) =>
-    setSelected((prev) => (checked ? [...prev, name] : prev.filter((n) => n !== name)));
+  const submitLabel = create.isPending
+    ? `正在添加 ${progress}/${chosen.length}`
+    : chosen.length
+      ? `添加 ${chosen.length} 个工具`
+      : '添加工具';
 
   return (
     <Drawer
@@ -183,19 +197,15 @@ export function AddConnectorDrawer({ connector, toolNames, onClosed }: Props) {
       onClose={() => setOpen(false)}
       afterOpenChange={(visible) => !visible && onClosed()}
       footer={
-        <div className={styles.footer}>
+        <div className={shared.drawerFooter}>
           <Button onClick={() => setOpen(false)}>取消</Button>
           <Button
             type="primary"
-            disabled={!selected.length}
+            disabled={!chosen.length}
             loading={create.isPending}
             onClick={submit}
           >
-            {create.isPending
-              ? `正在添加 ${progress}/${selected.length}`
-              : selected.length
-                ? `添加 ${selected.length} 个工具`
-                : '添加工具'}
+            {submitLabel}
           </Button>
         </div>
       }
@@ -246,8 +256,9 @@ export function AddConnectorDrawer({ connector, toolNames, onClosed }: Props) {
         >
           <Input placeholder="https://example.com/mcp" disabled={Boolean(connector)} />
         </Form.Item>
+        {/* 补充工具时沿用连接器的鉴权方式，避免同一连接器的工具凭据不一致 */}
         <Form.Item label="鉴权方式" name="auth">
-          <Select options={authOptions} />
+          <Select options={authOptions} disabled={Boolean(connector)} />
         </Form.Item>
         {auth === 'bearer' && (
           <Form.Item
@@ -272,16 +283,16 @@ export function AddConnectorDrawer({ connector, toolNames, onClosed }: Props) {
       </Form>
 
       {found && (
-        <section className={styles.discovered}>
+        <section className={styles.section}>
           <div className={styles.sectionHead}>
             <h3 className={styles.sectionTitle}>选择工具</h3>
             {selectable.length > 0 && (
               <Checkbox
-                checked={selected.length === selectable.length}
-                indeterminate={selected.length > 0 && selected.length < selectable.length}
-                onChange={(e) => setSelected(e.target.checked ? selectable.map((t) => t.name) : [])}
+                checked={chosen.length === selectable.length}
+                indeterminate={chosen.length > 0 && chosen.length < selectable.length}
+                onChange={(e) => selectAll(e.target.checked)}
               >
-                全选 · 已选择 {selected.length} / {selectable.length}
+                全选 · 已选择 {chosen.length} / {selectable.length}
               </Checkbox>
             )}
           </div>
@@ -289,58 +300,16 @@ export function AddConnectorDrawer({ connector, toolNames, onClosed }: Props) {
             <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="该服务没有可用的工具" />
           ) : (
             <ul className={styles.toolList}>
-              {found.tools.map((tool) => {
-                const exists = added.has(tool.name);
-                return (
-                  <li key={tool.name} className={styles.toolRow} data-disabled={exists}>
-                    <Checkbox
-                      disabled={exists}
-                      checked={exists || selected.includes(tool.name)}
-                      onChange={(e) => toggle(tool.name, e.target.checked)}
-                    />
-                    <div className={styles.toolInfo}>
-                      <div className={styles.toolName}>
-                        {tool.name}
-                        {isAdmin && tool.read_only === null && !exists ? (
-                          <Select<ToolEffect>
-                            size="small"
-                            value={effects[tool.name]}
-                            onChange={(effect) => changeEffect(tool.name, effect)}
-                            options={[
-                              { value: 'write', label: '写操作 · 未声明' },
-                              { value: 'read', label: '只读（管理员确认）' },
-                            ]}
-                            popupMatchSelectWidth={false}
-                          />
-                        ) : (
-                          <EffectTag
-                            effect={effects[tool.name]}
-                            undeclared={tool.read_only === null}
-                          />
-                        )}
-                        {!exists && effects[tool.name] === 'write' && <UncallableTag />}
-                      </div>
-                      {tool.description && (
-                        <p className={styles.toolDescription}>{tool.description}</p>
-                      )}
-                    </div>
-                    {exists ? (
-                      <Tag variant="filled">已添加</Tag>
-                    ) : (
-                      <label className={styles.switchLabel}>
-                        需审批
-                        <Switch
-                          size="small"
-                          checked={approval[tool.name]}
-                          onChange={(checked) =>
-                            setApproval((prev) => ({ ...prev, [tool.name]: checked }))
-                          }
-                        />
-                      </label>
-                    )}
-                  </li>
-                );
-              })}
+              {found.tools.map((tool) => (
+                <DiscoveredToolRow
+                  key={tool.name}
+                  tool={tool}
+                  pick={picks[tool.name]}
+                  exists={added.has(tool.name)}
+                  canConfirmReadOnly={isAdmin}
+                  onChange={(change) => updatePick(tool.name, change)}
+                />
+              ))}
             </ul>
           )}
 
@@ -369,5 +338,63 @@ export function AddConnectorDrawer({ connector, toolNames, onClosed }: Props) {
         </section>
       )}
     </Drawer>
+  );
+}
+
+interface RowProps {
+  tool: DiscoveredTool;
+  pick: ToolPick;
+  /** 连接器中已有该工具：只展示，不可再选。 */
+  exists: boolean;
+  /** 管理员可把未声明读写属性的工具确认为只读。 */
+  canConfirmReadOnly: boolean;
+  onChange: (change: Partial<ToolPick>) => void;
+}
+
+/** 发现到的一个远端工具：勾选、读写属性与审批设置。 */
+function DiscoveredToolRow({ tool, pick, exists, canConfirmReadOnly, onChange }: RowProps) {
+  const undeclared = tool.read_only === null;
+  const effect =
+    canConfirmReadOnly && undeclared && !exists ? (
+      <Select<ToolEffect>
+        size="small"
+        value={pick.effect}
+        // 读写属性随之调整审批默认值
+        onChange={(next) => onChange(pickFor(next, pick.selected))}
+        options={[
+          { value: 'write', label: '写操作 · 未声明' },
+          { value: 'read', label: '只读（管理员确认）' },
+        ]}
+        popupMatchSelectWidth={false}
+      />
+    ) : (
+      <EffectTag effect={pick.effect} undeclared={undeclared} />
+    );
+
+  return (
+    <li className={styles.toolRow} data-disabled={exists}>
+      <Checkbox
+        disabled={exists}
+        checked={exists || pick.selected}
+        onChange={(e) => onChange({ selected: e.target.checked })}
+      />
+      <div className={styles.toolInfo}>
+        <div className={styles.toolName}>
+          {tool.name}
+          {effect}
+          {!exists && pick.effect === 'write' && <UncallableTag />}
+        </div>
+        {tool.description && <p className={styles.toolDescription}>{tool.description}</p>}
+      </div>
+      {exists ? (
+        <Tag variant="filled">已添加</Tag>
+      ) : (
+        <LabeledSwitch
+          label="需审批"
+          checked={pick.approval}
+          onChange={(approval) => onChange({ approval })}
+        />
+      )}
+    </li>
   );
 }
