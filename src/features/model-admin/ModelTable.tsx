@@ -15,6 +15,7 @@ import {
 } from './labels';
 import { useModelAdminCache } from './queries';
 import { describeError, testModel } from './testing';
+import page from '@/styles/page.module.css';
 import styles from './ModelManagementPage.module.css';
 
 interface Props {
@@ -196,9 +197,9 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
 
   return (
     <>
-      <div className={styles.filters}>
+      <div className={page.filters}>
         <Input
-          className={styles.search}
+          className={page.search}
           prefix={<Search size={16} />}
           placeholder="搜索模型名称或模型 ID"
           allowClear
@@ -206,7 +207,7 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
           onChange={(e) => setFilters({ ...filters, keyword: e.target.value })}
         />
         <Select
-          className={styles.filter}
+          className={page.filter}
           placeholder="全部供应商"
           allowClear
           value={filters.providerId}
@@ -214,7 +215,7 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
           options={providers.map((p) => ({ value: p.id, label: p.name }))}
         />
         <Select
-          className={styles.filter}
+          className={page.filter}
           placeholder="全部状态"
           allowClear
           value={filters.status}
@@ -225,7 +226,7 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
           ]}
         />
         <Select
-          className={styles.filter}
+          className={page.filter}
           placeholder="全部模型类型"
           allowClear
           value={filters.type}

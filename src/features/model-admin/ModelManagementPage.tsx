@@ -9,6 +9,7 @@ import { ModelTable } from './ModelTable';
 import { ProviderDrawer } from './ProviderDrawer';
 import { ProviderTable } from './ProviderTable';
 import { useModels, useProviders } from './queries';
+import page from '@/styles/page.module.css';
 import styles from './ModelManagementPage.module.css';
 
 type Tab = 'models' | 'providers';
@@ -51,13 +52,13 @@ export function ModelManagementPage() {
     );
 
   return (
-    <div className={styles.page}>
-      <header className={styles.header}>
+    <div className={page.page}>
+      <header className={page.header}>
         <div>
-          <h1 className={styles.title}>模型管理</h1>
-          <p className={styles.description}>{descriptions[tab]}</p>
+          <h1 className={page.title}>模型管理</h1>
+          <p className={page.description}>{descriptions[tab]}</p>
         </div>
-        {!isEmpty && <div className={styles.actions}>{actions}</div>}
+        {!isEmpty && <div className={page.actions}>{actions}</div>}
       </header>
 
       <Tabs
@@ -114,7 +115,7 @@ function EmptyState({ onStart }: { onStart: () => void }) {
       description={
         <>
           <h2 className={styles.emptyTitle}>还没有接入模型</h2>
-          <p className={styles.description}>
+          <p className={page.description}>
             添加供应商后自动获取模型列表，多选接入并分别配置参数，再为单位开放所需模型。
           </p>
         </>

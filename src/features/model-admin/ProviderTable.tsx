@@ -8,6 +8,7 @@ import { formatTime } from '@/utils/format';
 import { failureLabel } from './labels';
 import { useModelAdminCache, useProviderKinds, useProviderTests } from './queries';
 import { TestStatus } from './TestStatus';
+import page from '@/styles/page.module.css';
 import styles from './ModelManagementPage.module.css';
 
 interface Props {
@@ -152,9 +153,9 @@ export function ProviderTable({ providers, models, loading, onEdit, onImport }: 
 
   return (
     <>
-      <div className={styles.filters}>
+      <div className={page.filters}>
         <Input
-          className={styles.search}
+          className={page.search}
           prefix={<Search size={16} />}
           placeholder="搜索供应商名称"
           allowClear
@@ -162,7 +163,7 @@ export function ProviderTable({ providers, models, loading, onEdit, onImport }: 
           onChange={(e) => setKeyword(e.target.value)}
         />
         <Select
-          className={styles.filter}
+          className={page.filter}
           placeholder="全部连接状态"
           allowClear
           value={health}
