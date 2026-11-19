@@ -16,7 +16,7 @@
 - 本期不做（用户明确）：详情（文件树 / 预览）、版本列表、下载、回退、对比、在线编辑（含描述）、新建空白技能、模板包下载、前端读 ZIP 判重。“从对话创建”、业务域、共享技能发布者为“暂未开放”占位。
 - 用户决定保留“·”连接符（曾提出全局禁用，后撤回）。
 - 待提 issue（验收后）：脚本未试运行允许发布、启停/公开轻量接口、公开技能返回发布者、删除前引用检查、重名冲突返回已有技能 ID、显示名称字段、单位授权。副本放 `docs/backend-proposals/skills.md`。
-- 验证数据：技能 `nashu-test-report`（启用、公开）；回归脚本 `/tmp/pw/skills-e2e2.js`（会先删除同名测试技能再导入），测试包在 `/tmp/pw/skills/`（b.zip 为带脚本的失败用例）。
+- 验证数据：技能 `nashu-test-report`（ID 9）与用户上传的 `power-construction-plan-review`（ID 6）绑定在电网调度助手上。回归脚本 `/tmp/pw/skills-e2e2.js` 会先删除同名测试技能再导入，**跑完技能 ID 会变，需重新绑定电网调度助手的 `skill_ids`**；`skills-rollback.js` 验证上传失败后草稿回滚。测试包在 `/tmp/pw/skills/`（b.zip 为带脚本的失败用例）。
 
 **连接器**（`src/features/extensions/connectors/`，2026-11-19 改造为直接使用 y-point MCP 连接，ADR 0003）
 
