@@ -1,29 +1,38 @@
-# 交接记录（2026-11-18 更新）
+# 交接记录（2026-11-19 更新）
 
 南枢前端（`nashu-aip`）对接 y-point 后端。决策与术语见 `GLOSSARY.md`、`docs/adr/`、`docs/backlog.md`。
 
-## 〇、当前状态（2026-11-18）
+## 〇、当前状态（2026-11-19）
 
-代码审查整改已全部完成。交付顺序第 5 步“连接器”已完成，**等待用户验收**；验收通过后做第 6 步“技能”。
+代码审查整改已全部完成。交付顺序第 5 步“连接器”已完成，**等待用户验收**；验收通过后做第 6 步“技能”。开发规则与必读文档见根目录 [AGENTS.md](../AGENTS.md)。
 
-**连接器**（`src/features/extensions/`，提交 `12a1c3e`、`9fd9d88`、`0b0f955`）
-- 页面框架按工程规范，与模型管理页一致（页头 + Tabs + 筛选行），公共样式在 `src/styles/page.module.css`；原型只作为信息结构参考，不照搬像素。
-- 按 `mcp_url` 聚合工具（ADR 0002）；serverName 拼进工具名前缀并反推为连接器名称；Streamable HTTP + 无鉴权 / Bearer。显示名称、API Key、额外 Headers、stdio、私网地址在表单中标注暂未开放。
-- 未声明读写属性的 MCP 工具按外部写处理，未验收幂等契约前不可调用；管理员可确认为只读（更新时同时提交 `recovery_policy=safe`）。
+**连接器**（`src/features/extensions/`）
+- 列表：卡片点击即编辑，“…”菜单为编辑 / 删除；页面框架与模型管理页一致（`src/styles/page.module.css`）。
+- 添加抽屉：连接配置（`ConnectionFields`，添加与编辑共用）→ 发现工具 → 勾选创建；工具列表分页（每页 10）。
+- 编辑抽屉分“基础信息 / 工具”两个标签：基础信息可改 URL、鉴权（Token 留空保持不变）、可见范围，serverName 不可改（后端不能改工具名）；工具页可审批、启停、删除、确认为只读，“刷新”同步远端——新增工具开“启用”即创建，已移除的标注“远端已移除”。
+- 按 `mcp_url` 聚合工具（ADR 0002）；serverName 拼进工具名前缀并反推为连接器名称；只支持 Streamable HTTP + 无鉴权 / Bearer。显示名称、API Key、额外 Headers、stdio、私网地址标注暂未开放。
+- 未声明读写属性的 MCP 工具按外部写处理，未验收幂等契约前不可调用；管理员可确认为只读（同时提交 `recovery_policy=safe`）。
+- 批量保存逐个工具更新，远端偶发失败时继续更新其余工具并汇总报错（后端无服务实体，见 issue 第 7 条）。
 
-**后端缺口**：已向 y-point 提 issue：https://github.com/ExileLine/y-point/issues/1（并补充了 OpenAPI 核对评论）。本地副本：`docs/backend-proposals/mcp-server-config.md`。用户无 y-point 推送权限，后端缺口一律提 issue，不提 PR、不 fork。
+**UI 规范（本轮新增，已写入 AGENTS.md）**
+- 间距统一用 antd 4px 阶梯 token（`--ant-margin-*` / `--ant-padding-*`），全项目已迁移；只保留 1–3px 细节和与固定尺寸绑定的值（已注释）。
+- 抽屉内容与底部按钮栏左右同为 24px，底部无分隔线（`antdConfig.tsx` 全局配置）；抽屉内 Tabs 用 `styles.header` 留 24px。
+- 不加说明小字，靠控件状态、占位符、校验提示和图标提示表达。
+- 公共样式：`shared.module.css`（含 `drawerFooter`、`infoPanel`）、`page.module.css`；通用分页 `src/hooks/usePagination.ts`。
+
+**后端缺口**：已向 y-point 提 issue：https://github.com/ExileLine/y-point/issues/1（含 OpenAPI 核对评论）；本地副本 `docs/backend-proposals/mcp-server-config.md`。用户无 y-point 推送权限，后端缺口一律提 issue，不提 PR、不 fork。
 
 **保留的验证数据**（用户验收后可询问是否删除）
-- 连接器 `deepwiki`（`https://mcp.deepwiki.com/mcp`，工具 ID 11/12/13，均为只读、无审批、仅自己）。
-- 验证用 AI员工“DeepWiki 连接器验证”（Agent ID 3，通过 API 创建并关联上述工具）及一条对话；已实测 AI 调用 `deepwiki_read_wiki_structure` 成功。
+- 连接器 `deepwiki`（`https://mcp.deepwiki.com/mcp`，工具 ID 12/13/15，均为只读、无审批、仅自己）。
+- 验证用 AI员工“DeepWiki 连接器验证”（Agent ID 3，关联工具 12/13/15）及一条对话；已实测 AI 调用 `deepwiki_read_wiki_structure` 成功。测试中删改工具会换 ID，需同步更新该 Agent 的 `tool_ids`（PUT 需带 `expected_version`）。
+- “流式测试”对话里可能多了一轮误跑旧脚本发出的“一句话：秋天是什么颜色？”。
 
 **环境要点**
 - 本机代理 fake-ip 会让 MCP 域名解析到 198.18.x.x，被 y-point 拒绝；WSL `/etc/hosts` 已加 `44.233.18.135 mcp.deepwiki.com`（WSL 重新生成 hosts 后需重加）。
 - WSL 的 gh 通过包装脚本 `~/.local/bin/gh` 实时复用 Windows Git Credential Manager 中的 GitHub 凭据（账号 RezaFeng），真实程序在 `~/.local/lib/gh-cli/gh`。
 - 后端接口文档：`http://127.0.0.1:7769/api/v1/openapi.json`（响应 schema 多为空，返回字段以后端代码为准）。
+- Playwright 脚本在 `/tmp/pw`：连接器回归 `conn-edit.js`、分页 `conn-page.js`、全站间距截图 `spacing-shots.js`。新写脚本用新文件名，避免 Write 失败后误跑同名旧脚本。
 - Bash 偶发不可用是自动模式的安全审核服务故障，可按 Shift+Tab 切换权限模式绕过。
-
-**原则**：后端接口不满足业务需求时，先确认上游最新代码，再向 y-point 提详细 issue；工程组件规范优先于原型；替换成熟组件不能让体验变差。
 
 ## 一、进度
 
