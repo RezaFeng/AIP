@@ -36,7 +36,11 @@ export function NewChat() {
     }
     // 运行已在后台开始，关闭这条连接后由会话页回放并跟随
     const abort = new AbortController();
-    await submitMessage(session, input, abort.signal);
+    // 新会话还没有历史，不必再读取
+    await submitMessage(session, input, {
+      known: { messages: [], version: session.version },
+      signal: abort.signal,
+    });
     abort.abort();
     await cache.refreshConversations();
     navigate(`/chat/${agent.id}/${session.id}`);

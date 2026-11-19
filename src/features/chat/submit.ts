@@ -1,4 +1,5 @@
-import { agUiApi, type RunOptions, type SessionRef } from '@/api/chat';
+import { ApiError } from '@/api/client';
+import { agUiApi, type RunOptions, type SessionRef, type Thread } from '@/api/chat';
 
 /** 输入框提交的内容：附件已上传，inContext 表示需要提取内容送入模型上下文。 */
 export interface ChatInput {
@@ -7,18 +8,16 @@ export interface ChatInput {
   files: { id: string; inContext: boolean }[];
 }
 
-/**
- * 以 AG-UI 提交一条新消息：必须带上服务器的完整公开历史与会话版本，否则会被判为冲突。
- * 返回的事件流可直接消费；关闭连接不会取消后台运行。
- */
-export async function submitMessage(
+type History = Pick<Thread, 'messages' | 'version'>;
+
+function run(
   session: SessionRef,
   { text, modelId, files }: ChatInput,
+  history: History,
   signal?: AbortSignal,
 ) {
-  const thread = await agUiApi.thread(session.agent_id, session.id);
   const options: RunOptions = {
-    expected_session_version: thread.version,
+    expected_session_version: history.version,
     model_id: modelId,
     artifact_ids: files.map((f) => f.id),
     context_artifact_ids: files.filter((f) => f.inContext).map((f) => f.id),
@@ -32,11 +31,34 @@ export async function submitMessage(
       state: {},
       tools: [],
       context: [],
-      messages: [...thread.messages, { id: crypto.randomUUID(), role: 'user', content: text }],
+      messages: [...history.messages, { id: crypto.randomUUID(), role: 'user', content: text }],
       forwardedProps: options,
     },
     signal,
   );
+}
+
+/**
+ * 以 AG-UI 提交一条新消息：y-point 要求带上与服务器逐条一致的完整公开历史与会话版本，否则判为冲突（409）。
+ *
+ * 读取完整历史在长对话上要数秒，因此优先使用页面已加载的历史（`known`）；
+ * 它已过时导致冲突时，重新读取一次再提交。后端改为只校验会话版本后可删除这段重试
+ * （y-point issue 见 docs/backend-proposals/agui-history-check.md）。
+ * 返回的事件流可直接消费；关闭连接不会取消后台运行。
+ */
+export async function submitMessage(
+  session: SessionRef,
+  input: ChatInput,
+  { known, signal }: { known?: History; signal?: AbortSignal } = {},
+) {
+  const latest = () => agUiApi.thread(session.agent_id, session.id);
+  if (!known) return run(session, input, await latest(), signal);
+  try {
+    return await run(session, input, known, signal);
+  } catch (error) {
+    if (!(error instanceof ApiError && error.status === 409)) throw error;
+    return run(session, input, await latest(), signal);
+  }
 }
 
 /** 回答审批中断：同样需要完整公开历史，且不能带 forwardedProps。 */

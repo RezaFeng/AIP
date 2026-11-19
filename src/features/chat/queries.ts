@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useMemo } from 'react';
-import { agentApi, agUiApi, sessionApi, type Agent, type Session } from '@/api/chat';
+import { agentApi, agUiApi, sessionApi, type Agent, type Session, type Thread } from '@/api/chat';
 import { skillApi, toolApi } from '@/api/extensions';
 import { ensureAssistant, isAssistant } from './assistant';
 import { buildTurns } from './reply';
@@ -100,6 +100,8 @@ export function useChatCache() {
           client.invalidateQueries({ queryKey: chatKeys.thread(id) }),
         ]),
       putSession: (session: Session) => client.setQueryData(chatKeys.session(session.id), session),
+      /** 页面已加载的公开历史（未经 select 转换），提交时优先使用。 */
+      thread: (id: string) => client.getQueryData<Thread>(chatKeys.thread(id)),
     }),
     [client],
   );
