@@ -76,6 +76,9 @@ export function Composer(props: Props) {
   const picker = useRef<HTMLInputElement>(null);
   const [text, setText] = useState('');
   const [files, setFiles] = useState<Record<string, Attachment>>({});
+  // 提交要先读取完整历史再开始运行，期间同样视为忙碌：重复提交会带着旧历史被后端拒绝
+  const [submitting, setSubmitting] = useState(false);
+  const busy = running || submitting;
   const menu = useComposerMenu(agent, () => picker.current?.click());
 
   const update = (id: string, change: Partial<Attachment>) =>
@@ -130,10 +133,12 @@ export function Composer(props: Props) {
   };
 
   const submit = async (value: string) => {
+    if (busy) return;
     const attached = Object.values(files);
     if (attached.some((f) => f.status === 'uploading'))
       return message.warning('请等待附件上传完成');
     const uploaded = attached.flatMap((f) => (f.artifact ? [f.artifact] : []));
+    setSubmitting(true);
     try {
       await onSend({
         text: value.trim(),
@@ -146,6 +151,8 @@ export function Composer(props: Props) {
       setFiles({});
     } catch (error) {
       message.error((error as Error).message);
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -158,7 +165,7 @@ export function Composer(props: Props) {
         slotConfig={[]}
         onChange={change}
         onSubmit={submit}
-        loading={running}
+        loading={busy}
         onCancel={onCancel}
         placeholder={placeholder}
         autoSize={{ minRows: 2, maxRows: 8 }}
@@ -193,9 +200,9 @@ export function Composer(props: Props) {
               models={models}
               modelId={modelId}
               onModelChange={onModelChange}
-              disabled={running}
+              disabled={busy}
             />
-            {running ? <LoadingButton /> : <SendButton disabled={!text.trim()} />}
+            {busy ? <LoadingButton /> : <SendButton disabled={!text.trim()} />}
           </div>
         )}
       />
