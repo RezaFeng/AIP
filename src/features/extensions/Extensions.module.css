@@ -80,3 +80,9 @@
   font-size: var(--ant-font-size-sm);
   color: var(--ant-color-text-tertiary);
 }
+
+.hint {
+  margin-inline-start: var(--ant-margin-xs);
+  font-size: var(--ant-font-size-sm);
+  color: var(--ant-color-text-quaternary);
+}

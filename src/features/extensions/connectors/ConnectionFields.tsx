@@ -1,14 +1,7 @@
 import { Checkbox, Form, Input, Radio, Select } from 'antd';
+import { PendingLabel } from '../ExtensionsLayout';
 import { isPrivateHost, type ConnectionValues } from './connector';
 import styles from './Connectors.module.css';
-
-/** 后端尚未支持的配置项：保留在表单中，标注暂未开放（不可编辑）。 */
-const Pending = ({ label }: { label: string }) => (
-  <>
-    {label}
-    <span className={styles.hint}>暂未开放</span>
-  </>
-);
 
 const transportOptions = [
   { value: 'http', label: 'Streamable HTTP' },
@@ -36,7 +29,7 @@ export function ConnectionFields({ editing }: Props) {
   return (
     <>
       <div className={styles.pair}>
-        <Form.Item label={<Pending label="名称" />}>
+        <Form.Item label={<PendingLabel label="名称" />}>
           <Input disabled placeholder="连接显示名" />
         </Form.Item>
         <Form.Item
@@ -85,7 +78,7 @@ export function ConnectionFields({ editing }: Props) {
           />
         </Form.Item>
       )}
-      <Form.Item label={<Pending label="额外 Headers（可选 JSON）" />}>
+      <Form.Item label={<PendingLabel label="额外 Headers（可选 JSON）" />}>
         <Input.TextArea disabled rows={2} placeholder='{"X-Tenant": "team-a"}' />
       </Form.Item>
       <Form.Item label="可见范围" name="visibility">

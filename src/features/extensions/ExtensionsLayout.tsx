@@ -41,6 +41,14 @@ export function ExtensionsHeader({ tab, actions }: { tab: ExtensionTab; actions?
   );
 }
 
+/** 表单项标签：后端尚不支持的项在名称后标注“暂未开放”。 */
+export const PendingLabel = ({ label }: { label: string }) => (
+  <>
+    {label}
+    <span className={styles.hint}>暂未开放</span>
+  </>
+);
+
 export type Scope = 'mine' | 'shared';
 
 interface FiltersProps {

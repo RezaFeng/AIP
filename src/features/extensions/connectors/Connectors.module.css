@@ -8,12 +8,6 @@
 }
 
 /* 后端尚未支持的配置项 */
-.hint {
-  margin-inline-start: var(--ant-margin-xs);
-  font-size: var(--ant-font-size-sm);
-  color: var(--ant-color-text-quaternary);
-}
-
 /* 添加抽屉中发现的工具 */
 .section {
   display: flex;

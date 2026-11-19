@@ -5,12 +5,14 @@ import type { SkillSummary } from '@/api/extensions';
 import { displayName, useCurrentUser } from '@/features/auth/useCurrentUser';
 import { ExtensionsHeader, ResourceFilters, ResourceGrid, type Scope } from '../ExtensionsLayout';
 import { MySkillCard, SharedSkillCard } from './SkillCard';
+import { SkillDrawer } from './SkillDrawer';
 import { SkillUploadModal } from './SkillUploadModal';
 import { useSkills } from './queries';
 import page from '@/styles/page.module.css';
 
-/** 导入新技能，或为某个技能上传新版本。 */
-type Overlay = { type: 'import' } | { type: 'upload'; skill: SkillSummary };
+/** 导入新技能、编辑技能，或为某个技能上传新版本。编辑中的技能以 ID 定位，始终读取列表中的最新数据。 */
+type Overlay =
+  { type: 'import' } | { type: 'edit'; id: number } | { type: 'upload'; skill: SkillSummary };
 
 /** 技能：个人页为我导入的技能，共享资源为他人公开且启用的技能。 */
 export function SkillsTab() {
@@ -20,6 +22,8 @@ export function SkillsTab() {
   const { data: me } = useCurrentUser();
   const { data: skills = [], isPending } = useSkills();
   const openImport = () => setOverlay({ type: 'import' });
+  const close = () => setOverlay(undefined);
+  const editing = overlay?.type === 'edit' ? skills.find((s) => s.id === overlay.id) : undefined;
 
   const visible = skills.filter(
     (s) =>
@@ -79,6 +83,7 @@ export function SkillsTab() {
                 key={skill.id}
                 skill={skill}
                 owner={displayName(me)}
+                onEdit={() => setOverlay({ type: 'edit', id: skill.id })}
                 onUploadVersion={() => setOverlay({ type: 'upload', skill })}
               />
             ) : (
@@ -88,12 +93,9 @@ export function SkillsTab() {
         />
       )}
 
-      {overlay && (
-        <SkillUploadModal
-          skill={overlay.type === 'upload' ? overlay.skill : undefined}
-          onClosed={() => setOverlay(undefined)}
-        />
-      )}
+      {overlay?.type === 'import' && <SkillUploadModal onClosed={close} />}
+      {overlay?.type === 'upload' && <SkillUploadModal skill={overlay.skill} onClosed={close} />}
+      {editing && <SkillDrawer skill={editing} onClosed={close} />}
     </div>
   );
 }

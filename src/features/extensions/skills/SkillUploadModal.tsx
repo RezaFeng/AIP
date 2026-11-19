@@ -1,9 +1,9 @@
-import { App, Form, Modal, Radio, Upload, type UploadFile } from 'antd';
+import { App, Form, Modal, Upload, type UploadFile } from 'antd';
 import type { UploadChangeParam } from 'antd/es/upload';
 import { FileArchive } from 'lucide-react';
 import { useState } from 'react';
-import type { SkillSummary, Visibility } from '@/api/extensions';
-import { importSkill, PublishError, uploadVersion } from './publish';
+import type { SkillSummary } from '@/api/extensions';
+import { importSkill, uploadVersion } from './publish';
 import { useRefreshSkills } from './queries';
 
 interface Props {
@@ -14,10 +14,9 @@ interface Props {
 
 interface Values {
   file: UploadFile[];
-  visibility: Visibility;
 }
 
-/** 导入技能 / 上传新版本：选择 ZIP 后上传并发布。 */
+/** 导入技能 / 上传新版本：选择 ZIP 上传；失败时弹窗保留，可换文件重试。 */
 export function SkillUploadModal({ skill, onClosed }: Props) {
   const { message, modal } = App.useApp();
   const refresh = useRefreshSkills();
@@ -25,21 +24,17 @@ export function SkillUploadModal({ skill, onClosed }: Props) {
   const [open, setOpen] = useState(true);
   const [pending, setPending] = useState(false);
 
-  const upload = async ({ file: [{ originFileObj: file }], visibility }: Values) => {
+  const upload = async ({ file: [{ originFileObj: file }] }: Values) => {
     if (!file) return;
     setPending(true);
     try {
       if (skill) await uploadVersion(skill, file);
-      else await importSkill(file, visibility);
-      message.success(skill ? '新版本已发布' : '技能已导入并发布');
+      else await importSkill(file);
+      message.success(skill ? '新版本已上传' : '技能已导入');
       setOpen(false);
     } catch (error) {
-      if (error instanceof PublishError) {
-        modal.warning({ title: '技能已导入，但未能发布', content: error.message });
-        setOpen(false);
-      } else {
-        message.error((error as Error).message);
-      }
+      // 原因显示在文件框下方，重新选择文件后自动清除
+      form.setFields([{ name: 'file', errors: [(error as Error).message] }]);
     } finally {
       setPending(false);
       void refresh();
@@ -50,7 +45,7 @@ export function SkillUploadModal({ skill, onClosed }: Props) {
     if (!skill) return upload(values);
     modal.confirm({
       title: `覆盖技能“${skill.name}”？`,
-      content: '新版本发布后将替换当前内容，使用该技能的 AI员工重新保存后生效。',
+      content: '上传后将替换当前内容，使用该技能的 AI员工重新保存后生效。',
       okText: '覆盖',
       onOk: () => upload(values),
     });
@@ -67,12 +62,7 @@ export function SkillUploadModal({ skill, onClosed }: Props) {
       afterClose={onClosed}
       destroyOnHidden
     >
-      <Form<Values>
-        form={form}
-        layout="vertical"
-        initialValues={{ visibility: 'private' }}
-        onFinish={confirm}
-      >
+      <Form<Values> form={form} layout="vertical" onFinish={confirm}>
         <Form.Item
           name="file"
           valuePropName="fileList"
@@ -86,16 +76,6 @@ export function SkillUploadModal({ skill, onClosed }: Props) {
             <p className="ant-upload-text">点击或拖入技能包（.zip，含 SKILL.md）</p>
           </Upload.Dragger>
         </Form.Item>
-        {!skill && (
-          <Form.Item label="可见范围" name="visibility">
-            <Radio.Group
-              options={[
-                { value: 'private', label: '仅自己' },
-                { value: 'public', label: '公开' },
-              ]}
-            />
-          </Form.Item>
-        )}
       </Form>
     </Modal>
   );

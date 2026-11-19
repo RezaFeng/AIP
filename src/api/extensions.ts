@@ -2,7 +2,7 @@ import { request } from './client';
 
 export type Visibility = 'private' | 'public';
 
-/** 技能列表条目：我的全部技能 + 他人公开且启用的技能。current_version 为 0 表示尚未发布。 */
+/** 技能列表条目：我的全部技能 + 他人公开且启用的技能。 */
 export interface SkillSummary {
   id: number;
   owner_id: number;
@@ -29,11 +29,6 @@ export interface SkillDraft {
 interface SkillWorkspace {
   draft: SkillDraft | null;
   versions: { version: number; content_hash: string }[];
-}
-
-interface SkillValidation {
-  valid: boolean;
-  errors: string[];
 }
 
 /** 工具列表中的条目：别人公开的工具不含连接配置。 */
@@ -129,11 +124,6 @@ export const skillApi = {
     request<SkillDraft>(`/skills/${id}/draft/import`, {
       method: 'POST',
       body: zipForm(file, revision),
-    }),
-  validate: (id: number, revision: number) =>
-    request<SkillValidation>(`/skills/${id}/draft/validate`, {
-      method: 'POST',
-      json: { expected_revision: revision },
     }),
   /** 校验未通过时返回 409，message 为后端给出的原因。 */
   publish: (id: number, revision: number) =>
