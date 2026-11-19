@@ -50,8 +50,6 @@ export interface ToolDetail extends ToolSummary {
   mcp_connection_id: number | null;
   mcp_tool_name: string | null;
   effect: ToolEffect;
-  /** 外部写工具须经管理员验收幂等契约后才能调用。 */
-  write_contract_verified: boolean;
   requires_approval: boolean;
 }
 
@@ -62,7 +60,7 @@ export interface DiscoveredTool {
   read_only: boolean | null;
 }
 
-/** 绑定 MCP 连接的工具；地址与凭据由连接提供。 */
+/** 绑定 MCP 连接的工具；地址与凭据由连接提供，读写属性由后端按远端声明决定。 */
 export interface McpToolInput {
   display_name: string;
   description: string;
@@ -70,17 +68,12 @@ export interface McpToolInput {
   mcp_tool_name: string;
   visibility: Visibility;
   requires_approval: boolean;
-  /** 省略时由后端按远端声明决定；远端未声明时只有管理员可确认为只读。 */
-  effect?: ToolEffect;
 }
 
 /** 更新会发布新版本并重新绑定连接的当前版本，需带上工具当前版本号做并发保护。 */
 export interface ToolChanges {
   display_name?: string;
   enabled?: boolean;
-  effect?: ToolEffect;
-  /** 只读工具须为 safe；更新时后端沿用上一版本的策略，改为只读需同时提交。 */
-  recovery_policy?: 'safe' | 'manual';
   requires_approval?: boolean;
   visibility?: Visibility;
 }

@@ -9,7 +9,6 @@ import {
   type ToolChanges,
   type ToolDetail,
 } from '@/api/extensions';
-import { useCurrentUser } from '@/features/auth/useCurrentUser';
 import { useAction } from '@/hooks/useAction';
 import { usePagination } from '@/hooks/usePagination';
 import { ConnectionFields } from './ConnectionFields';
@@ -22,7 +21,7 @@ import {
   type ConnectionValues,
   type Connector,
 } from './connector';
-import { EffectTag, UncallableTag } from './EffectTag';
+import { EffectTag } from './EffectTag';
 import { LabeledSwitch } from './LabeledSwitch';
 import { saveConnector, useRefreshConnectors } from './queries';
 import shared from '@/styles/shared.module.css';
@@ -36,8 +35,7 @@ interface Props {
 type TabKey = 'basic' | 'tools';
 
 /** 正在进行的操作：连接器级，已有工具的某一项，或启用某个远端新工具（对应控件显示加载中）。 */
-type Busy =
-  'connector' | `${number}:${'approval' | 'enabled' | 'effect' | 'remove'}` | `remote:${string}`;
+type Busy = 'connector' | `${number}:${'approval' | 'enabled' | 'remove'}` | `remote:${string}`;
 
 type Act = (target: Busy, action: () => Promise<unknown>, done: string) => Promise<boolean>;
 
@@ -49,8 +47,6 @@ export function ConnectorDrawer({ connector, onClosed }: Props) {
   const { message } = App.useApp();
   const refresh = useRefreshConnectors();
   const { run } = useAction(refresh);
-  // 远端未声明读写属性的工具，管理员可在核对后确认为只读
-  const isAdmin = useCurrentUser().data?.role === 'admin';
   const [form] = Form.useForm<ConnectionValues>();
   // 保存后按新的连接器数据重建表单（初始值只在挂载时生效）
   const [formKey, setFormKey] = useState(0);
@@ -108,13 +104,11 @@ export function ConnectorDrawer({ connector, onClosed }: Props) {
   ];
   const { pageItems, pagination } = usePagination(entries, TOOL_PAGE_SIZE);
 
-  /** 启用远端新工具：绑定该连接，沿用连接器的可见范围。 */
+  /** 启用远端新工具：绑定该连接，沿用连接器的可见范围；写操作默认调用前需审批。 */
   const enableRemote = (tool: DiscoveredTool) => {
-    const effect = declaredEffect(tool);
     const input = mcpToolInput(connection, tool, {
       visibility: connector.visibility,
-      effect,
-      approval: effect === 'write',
+      approval: declaredEffect(tool) === 'write',
     });
     return act(`remote:${tool.name}`, () => toolApi.createMcp(input), '工具已启用');
   };
@@ -175,7 +169,6 @@ export function ConnectorDrawer({ connector, onClosed }: Props) {
                 )}
                 busy={busy}
                 locked={locked}
-                canConfirmReadOnly={isAdmin}
                 onAct={act}
               />
             ) : (
@@ -224,15 +217,12 @@ interface ToolRowProps {
   busy?: Busy;
   /** 有操作进行中或连接器已停用：控件不可用。 */
   locked: boolean;
-  /** 管理员可把未验收的写操作工具确认为只读。 */
-  canConfirmReadOnly: boolean;
   onAct: Act;
 }
 
 /** 连接器中的一个工具：读写属性、审批、启停与删除。任一操作进行中时其余控件不可用。 */
-function ToolRow({ tool, removedRemotely, busy, locked, canConfirmReadOnly, onAct }: ToolRowProps) {
-  const uncallable = tool.effect === 'write' && !tool.write_contract_verified;
-  const update = (field: 'approval' | 'enabled' | 'effect', changes: ToolChanges, done: string) =>
+function ToolRow({ tool, removedRemotely, busy, locked, onAct }: ToolRowProps) {
+  const update = (field: 'approval' | 'enabled', changes: ToolChanges, done: string) =>
     onAct(`${tool.id}:${field}`, () => toolApi.update(tool, changes), done);
 
   return (
@@ -241,29 +231,10 @@ function ToolRow({ tool, removedRemotely, busy, locked, canConfirmReadOnly, onAc
         <div className={styles.toolName}>
           {tool.mcp_tool_name}
           <EffectTag effect={tool.effect} />
-          {uncallable && <UncallableTag />}
           {removedRemotely && (
             <Tag color="error" variant="filled">
               远端已移除
             </Tag>
-          )}
-          {uncallable && canConfirmReadOnly && (
-            <Button
-              type="link"
-              size="small"
-              loading={busy === `${tool.id}:effect`}
-              disabled={locked}
-              // 后端沿用上一版本的恢复策略，改为只读须同时提交 safe
-              onClick={() =>
-                update(
-                  'effect',
-                  { effect: 'read', recovery_policy: 'safe' },
-                  '已确认为只读，可以调用',
-                )
-              }
-            >
-              确认为只读
-            </Button>
           )}
         </div>
         <p className={styles.toolDescription}>{tool.description}</p>
@@ -327,7 +298,7 @@ function RemoteToolRow({ tool, busy, locked, onEnable }: RemoteToolRowProps) {
       <div className={styles.toolInfo}>
         <div className={styles.toolName}>
           {tool.name}
-          <EffectTag effect={declaredEffect(tool)} undeclared={tool.read_only === null} />
+          <EffectTag effect={declaredEffect(tool)} />
           <Tag variant="filled">未启用</Tag>
         </div>
         {tool.description && <p className={styles.toolDescription}>{tool.description}</p>}

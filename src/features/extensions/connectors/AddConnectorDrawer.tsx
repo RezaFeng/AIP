@@ -1,14 +1,7 @@
 import { useMutation } from '@tanstack/react-query';
-import { App, Button, Checkbox, Drawer, Empty, Form, Pagination, Select } from 'antd';
+import { App, Button, Checkbox, Drawer, Empty, Form, Pagination } from 'antd';
 import { useRef, useState } from 'react';
-import {
-  connectionApi,
-  toolApi,
-  type DiscoveredTool,
-  type McpConnection,
-  type ToolEffect,
-} from '@/api/extensions';
-import { useCurrentUser } from '@/features/auth/useCurrentUser';
+import { connectionApi, toolApi, type DiscoveredTool, type McpConnection } from '@/api/extensions';
 import { usePagination } from '@/hooks/usePagination';
 import { ConnectionFields } from './ConnectionFields';
 import {
@@ -18,7 +11,7 @@ import {
   TOOL_PAGE_SIZE,
   type ConnectionValues,
 } from './connector';
-import { EffectTag, UncallableTag } from './EffectTag';
+import { EffectTag } from './EffectTag';
 import { LabeledSwitch } from './LabeledSwitch';
 import { saveConnection, useRefreshConnectors } from './queries';
 import shared from '@/styles/shared.module.css';
@@ -31,15 +24,13 @@ interface Props {
 /** 对每个发现到的工具的选择。 */
 interface ToolPick {
   selected: boolean;
-  effect: ToolEffect;
   approval: boolean;
 }
 
-/** 写操作默认调用前需审批，只读不需要。 */
-const pickFor = (effect: ToolEffect, selected: boolean): ToolPick => ({
-  selected,
-  effect,
-  approval: effect === 'write',
+/** 默认全选；写操作默认调用前需审批，只读不需要。 */
+const pickFor = (tool: DiscoveredTool): ToolPick => ({
+  selected: true,
+  approval: declaredEffect(tool) === 'write',
 });
 
 /**
@@ -50,8 +41,6 @@ export function AddConnectorDrawer({ onClosed }: Props) {
   const { message } = App.useApp();
   const refresh = useRefreshConnectors();
   const [form] = Form.useForm<ConnectionValues>();
-  // 远端未声明读写属性的工具，只有管理员可在核对后确认为只读
-  const isAdmin = useCurrentUser().data?.role === 'admin';
   const [open, setOpen] = useState(true);
   const [tools, setTools] = useState<DiscoveredTool[]>();
   const [picks, setPicks] = useState<Record<string, ToolPick>>({});
@@ -80,9 +69,7 @@ export function AddConnectorDrawer({ onClosed }: Props) {
     mutationFn: async (values: ConnectionValues) => connectionApi.discover((await save(values)).id),
     onSuccess: (discovered) => {
       setTools(discovered);
-      setPicks(
-        Object.fromEntries(discovered.map((t) => [t.name, pickFor(declaredEffect(t), true)])),
-      );
+      setPicks(Object.fromEntries(discovered.map((t) => [t.name, pickFor(t)])));
     },
     onError: (error) => {
       message.error(error.message);
@@ -97,10 +84,10 @@ export function AddConnectorDrawer({ onClosed }: Props) {
       const failures: string[] = [];
       setProgress(0);
       for (const tool of chosen) {
-        const { effect, approval } = picks[tool.name];
+        const { approval } = picks[tool.name];
         try {
           await toolApi.createMcp(
-            mcpToolInput(target, tool, { visibility: values.visibility, effect, approval }),
+            mcpToolInput(target, tool, { visibility: values.visibility, approval }),
           );
           added.current = true;
         } catch (error) {
@@ -199,7 +186,6 @@ export function AddConnectorDrawer({ onClosed }: Props) {
                   key={tool.name}
                   tool={tool}
                   pick={picks[tool.name]}
-                  canConfirmReadOnly={isAdmin}
                   onChange={(change) => updatePick(tool.name, change)}
                 />
               ))}
@@ -215,31 +201,11 @@ export function AddConnectorDrawer({ onClosed }: Props) {
 interface RowProps {
   tool: DiscoveredTool;
   pick: ToolPick;
-  /** 管理员可把未声明读写属性的工具确认为只读。 */
-  canConfirmReadOnly: boolean;
   onChange: (change: Partial<ToolPick>) => void;
 }
 
 /** 发现到的一个远端工具：勾选、读写属性与审批设置。 */
-function DiscoveredToolRow({ tool, pick, canConfirmReadOnly, onChange }: RowProps) {
-  const undeclared = tool.read_only === null;
-  const effect =
-    canConfirmReadOnly && undeclared ? (
-      <Select<ToolEffect>
-        size="small"
-        value={pick.effect}
-        // 读写属性随之调整审批默认值
-        onChange={(next) => onChange(pickFor(next, pick.selected))}
-        options={[
-          { value: 'write', label: '写操作 · 未声明' },
-          { value: 'read', label: '只读（管理员确认）' },
-        ]}
-        popupMatchSelectWidth={false}
-      />
-    ) : (
-      <EffectTag effect={pick.effect} undeclared={undeclared} />
-    );
-
+function DiscoveredToolRow({ tool, pick, onChange }: RowProps) {
   return (
     <li className={styles.toolRow}>
       <Checkbox
@@ -249,8 +215,7 @@ function DiscoveredToolRow({ tool, pick, canConfirmReadOnly, onChange }: RowProp
       <div className={styles.toolInfo}>
         <div className={styles.toolName}>
           {tool.name}
-          {effect}
-          {pick.effect === 'write' && <UncallableTag />}
+          <EffectTag effect={declaredEffect(tool)} />
         </div>
         {tool.description && <p className={styles.toolDescription}>{tool.description}</p>}
       </div>

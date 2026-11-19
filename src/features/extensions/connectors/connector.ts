@@ -95,22 +95,18 @@ export function connectionChanged(values: ConnectionValues, connection: McpConne
 export const toolDisplayName = (connectorName: string, remote: string) =>
   `${connectorName} · ${remote}`.slice(0, 128);
 
-/**
- * 远端声明的读写属性；未声明时按写操作处理（与后端一致），只有管理员可在核对后确认为只读。
- * 写操作默认调用前需审批。
- */
+/** 远端声明的读写属性；未声明时按写操作处理（与后端一致）。 */
 export const declaredEffect = (tool: DiscoveredTool): ToolEffect =>
   tool.read_only === true ? 'read' : 'write';
 
-/** 由发现到的远端工具创建绑定该连接的工具。说明必填且不超过 1024 字，远端没有说明时用工具名。 */
+/**
+ * 由发现到的远端工具创建绑定该连接的工具；读写属性由后端按远端声明决定。
+ * 说明必填且不超过 1024 字，远端没有说明时用工具名。
+ */
 export const mcpToolInput = (
   connection: McpConnection,
   tool: DiscoveredTool,
-  {
-    visibility,
-    effect,
-    approval,
-  }: { visibility: Visibility; effect: ToolEffect; approval: boolean },
+  { visibility, approval }: { visibility: Visibility; approval: boolean },
 ): McpToolInput => ({
   display_name: toolDisplayName(connection.name, tool.name),
   description: (tool.description.trim() || tool.name).slice(0, 1024),
@@ -118,7 +114,6 @@ export const mcpToolInput = (
   mcp_tool_name: tool.name,
   visibility,
   requires_approval: approval,
-  effect,
 });
 
 /** 汇总逐个工具操作的失败：部分失败时继续处理其余工具，再次操作即可重试。 */
