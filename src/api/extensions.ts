@@ -1,11 +1,40 @@
 import { request } from './client';
 
+export type Visibility = 'private' | 'public';
+
+/** 技能列表条目：我的全部技能 + 他人公开且启用的技能。current_version 为 0 表示尚未发布。 */
 export interface SkillSummary {
   id: number;
+  owner_id: number;
   name: string;
+  description: string;
+  visibility: Visibility;
+  enabled: boolean;
+  current_version: number;
 }
 
-export type Visibility = 'private' | 'public';
+/** 发布时生效的设置。 */
+export interface SkillSettings {
+  visibility: Visibility;
+  enabled: boolean;
+}
+
+/** 技能草稿：所有修改先进入草稿，发布后成为新版本。 */
+export interface SkillDraft {
+  revision: number;
+  content_hash: string;
+  settings: SkillSettings;
+}
+
+interface SkillWorkspace {
+  draft: SkillDraft | null;
+  versions: { version: number; content_hash: string }[];
+}
+
+interface SkillValidation {
+  valid: boolean;
+  errors: string[];
+}
 
 /** 工具列表中的条目：别人公开的工具不含连接配置。 */
 export interface ToolSummary {
@@ -68,8 +97,51 @@ export interface ToolChanges {
   clear_mcp_credentials?: boolean;
 }
 
+const zipForm = (file: File, revision?: number) => {
+  const body = new FormData();
+  if (revision !== undefined) body.append('expected_revision', String(revision));
+  body.append('file', file);
+  return body;
+};
+
+/** 技能统一使用文件包接口：导入或替换草稿 → 发布。 */
 export const skillApi = {
   list: () => request<SkillSummary[]>('/skills'),
+  /** 导入为尚未发布的私有技能，草稿修订号为 1。 */
+  import: (file: File) =>
+    request<SkillSummary>('/skills/packages/import', { method: 'POST', body: zipForm(file) }),
+  workspace: (id: number) => request<SkillWorkspace>(`/skills/${id}/workspace`),
+  /** 已有草稿时原样返回；带 fromVersion 时把该版本恢复到草稿。 */
+  draft: (id: number, restore?: { fromVersion: number; revision: number }) =>
+    request<SkillDraft>(`/skills/${id}/draft`, {
+      method: 'POST',
+      json: restore
+        ? { from_version: restore.fromVersion, expected_revision: restore.revision }
+        : {},
+    }),
+  saveSettings: (id: number, revision: number, settings: Partial<SkillSettings>) =>
+    request<SkillDraft>(`/skills/${id}/draft`, {
+      method: 'PUT',
+      json: { expected_revision: revision, ...settings },
+    }),
+  /** 用完整 ZIP 整体替换草稿，已发布内容不受影响。 */
+  replace: (id: number, revision: number, file: File) =>
+    request<SkillDraft>(`/skills/${id}/draft/import`, {
+      method: 'POST',
+      body: zipForm(file, revision),
+    }),
+  validate: (id: number, revision: number) =>
+    request<SkillValidation>(`/skills/${id}/draft/validate`, {
+      method: 'POST',
+      json: { expected_revision: revision },
+    }),
+  /** 校验未通过时返回 409，message 为后端给出的原因。 */
+  publish: (id: number, revision: number) =>
+    request<SkillSummary>(`/skills/${id}/draft/publish`, {
+      method: 'POST',
+      json: { expected_revision: revision },
+    }),
+  remove: (id: number) => request<void>(`/skills/${id}`, { method: 'DELETE' }),
 };
 
 export const toolApi = {
