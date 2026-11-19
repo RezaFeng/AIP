@@ -1,4 +1,4 @@
-import { App, Button, Drawer, Form, Radio, Select, Switch } from 'antd';
+import { App, Button, Drawer, Form, Input, Radio, Select, Switch } from 'antd';
 import { useState } from 'react';
 import type { SkillSettings, SkillSummary } from '@/api/extensions';
 import { useAction } from '@/hooks/useAction';
@@ -12,7 +12,7 @@ interface Props {
   onClosed: () => void;
 }
 
-/** 编辑技能：名称与描述来自技能包（只读），可修改启用状态与可见范围。 */
+/** 编辑技能：技能标识与描述来自技能包（只读），可修改启用状态与可见范围。 */
 export function SkillDrawer({ skill, onClosed }: Props) {
   const { message } = App.useApp();
   const refresh = useRefreshSkills();
@@ -55,7 +55,13 @@ export function SkillDrawer({ skill, onClosed }: Props) {
         initialValues={{ enabled: skill.enabled, visibility: skill.visibility }}
         disabled={pending}
       >
-        <Form.Item label="名称">{skill.name}</Form.Item>
+        {/* 显示名称默认与技能标识相同；后端暂不能单独保存，先只读占位 */}
+        <Form.Item label={<PendingLabel label="显示名称" />}>
+          <Input value={skill.name} disabled />
+        </Form.Item>
+        <Form.Item label="技能标识" tooltip="技能包中的名称，AI员工据此调用，不可修改。">
+          {skill.name}
+        </Form.Item>
         <Form.Item label="描述">{skill.description}</Form.Item>
         <Form.Item
           label="启用"

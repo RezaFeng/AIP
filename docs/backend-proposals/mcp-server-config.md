@@ -7,14 +7,14 @@
 
 南枢面向电网企业，AI员工需要调用各业务系统（PMS 生产管理、生产指挥、工作票、气象预警等）提供的 MCP 服务。用户在“连接器”页面接入一个业务系统时，需要配置：
 
-| 配置项 | 用途 |
-| --- | --- |
-| 名称（显示名） | 连接器在列表、AI员工能力选择中的展示名，如“PMS 生产管理系统” |
+| 配置项                 | 用途                                                                          |
+| ---------------------- | ----------------------------------------------------------------------------- |
+| 名称（显示名）         | 连接器在列表、AI员工能力选择中的展示名，如“PMS 生产管理系统”                  |
 | serverName（工具前缀） | 区分不同系统的同名工具（如两个系统都有 `search`），并作为模型可见工具名的前缀 |
-| 传输方式 | Streamable HTTP；运维侧还需要 stdio（本地命令启动的 MCP 服务） |
-| MCP URL | HTTP 传输的服务地址；企业业务系统大多部署在内网私有网段 |
-| 鉴权方式 | 无鉴权 / Bearer Token / API Key（API Key 需可指定 Header 名） |
-| 额外 Headers | 租户、网关等业务系统要求的固定请求头，如 `{"X-Tenant": "team-a"}` |
+| 传输方式               | Streamable HTTP；运维侧还需要 stdio（本地命令启动的 MCP 服务）                |
+| MCP URL                | HTTP 传输的服务地址；企业业务系统大多部署在内网私有网段                       |
+| 鉴权方式               | 无鉴权 / Bearer Token / API Key（API Key 需可指定 Header 名）                 |
+| 额外 Headers           | 租户、网关等业务系统要求的固定请求头，如 `{"X-Tenant": "team-a"}`             |
 
 此外，连接器需要作为一个整体管理：统一更换凭据、检测连通性、同步远端新增的工具、整体共享给其他用户。
 
@@ -38,36 +38,36 @@ y-point 当前没有“MCP 服务”实体，每个远端工具是一条独立�
 
 新增 `yp_mcp_server` 与 `yp_mcp_server_version`（沿用工具“不可变版本 + 期望版本号”的并发与运行快照模式）：
 
-| 字段 | 说明 |
-| --- | --- |
-| `id`、`owner_id` | |
-| `display_name` | 1–64 字符，展示名 |
-| `server_name` | `^[a-z][a-z0-9_]{0,31}$`，同一所有者内唯一；作为工具名前缀 |
-| `transport` | `streamable_http` \| `stdio` |
-| `url` | HTTP 传输时必填 |
-| `command`、`args`、`env` | stdio 传输时使用；`env` 加密保存 |
-| `auth_type` | `none` \| `bearer` \| `api_key` |
-| `api_key_header` | `auth_type=api_key` 时的 Header 名，默认 `X-API-Key` |
-| `encrypted_credentials` | Token / API Key，加密保存，不回显 |
-| `encrypted_headers` | 额外 Headers（JSON 对象），加密保存，只回显 Header 名 |
-| `allow_private_network` | 是否允许私网 IP（需显式确认，见 3.3） |
-| `visibility`、`share_credentials`、`enabled` | 语义同现有工具 |
-| `current_version`、`credentials_revoked_through` | 语义同现有工具 |
+| 字段                                             | 说明                                                       |
+| ------------------------------------------------ | ---------------------------------------------------------- |
+| `id`、`owner_id`                                 |                                                            |
+| `display_name`                                   | 1–64 字符，展示名                                          |
+| `server_name`                                    | `^[a-z][a-z0-9_]{0,31}$`，同一所有者内唯一；作为工具名前缀 |
+| `transport`                                      | `streamable_http` \| `stdio`                               |
+| `url`                                            | HTTP 传输时必填                                            |
+| `command`、`args`、`env`                         | stdio 传输时使用；`env` 加密保存                           |
+| `auth_type`                                      | `none` \| `bearer` \| `api_key`                            |
+| `api_key_header`                                 | `auth_type=api_key` 时的 Header 名，默认 `X-API-Key`       |
+| `encrypted_credentials`                          | Token / API Key，加密保存，不回显                          |
+| `encrypted_headers`                              | 额外 Headers（JSON 对象），加密保存，只回显 Header 名      |
+| `allow_private_network`                          | 是否允许私网 IP（需显式确认，见 3.3）                      |
+| `visibility`、`share_credentials`、`enabled`     | 语义同现有工具                                             |
+| `current_version`、`credentials_revoked_through` | 语义同现有工具                                             |
 
 `UserTool` 增加 `mcp_server_id`；工具只保留 `mcp_tool_name`、`effect`、`requires_approval`、`enabled` 等工具级属性，连接配置统一从服务版本读取。运行快照记录服务版本号，旧运行不受后续修改影响。
 
 ### 3.2 接口
 
-| 接口 | 说明 |
-| --- | --- |
-| `POST /mcp-servers/discover` | 用草稿配置发现工具，不保存（替代 `/tools/mcp/discover`，支持全部传输与鉴权方式） |
-| `POST /mcp-servers` | 创建服务及勾选的工具（`tools: [{mcp_tool_name, requires_approval}]`），单个事务 |
-| `GET /mcp-servers` | 我的服务 + 他人公开的服务；他人的只返回展示字段（名称、serverName、传输方式、所有者、工具数），不含地址与密钥 |
-| `GET /mcp-servers/{id}` | 详情，含工具列表；密钥只返回“是否已配置”和 Header 名 |
-| `PUT /mcp-servers/{id}` | 带 `expected_version` 更新配置（含更换 / 清除凭据、可见范围），一次发布一个新版本 |
-| `POST /mcp-servers/{id}/check` | 用已保存的凭据检测连通性，返回耗时、远端工具数、失败原因代码 |
-| `POST /mcp-servers/{id}/sync` | 用已保存的凭据重新发现，返回可新增 / 已失效的工具，供用户确认后增删 |
-| `DELETE /mcp-servers/{id}` | 删除服务及其工具，取消相关运行 |
+| 接口                           | 说明                                                                                                          |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------- |
+| `POST /mcp-servers/discover`   | 用草稿配置发现工具，不保存（替代 `/tools/mcp/discover`，支持全部传输与鉴权方式）                              |
+| `POST /mcp-servers`            | 创建服务及勾选的工具（`tools: [{mcp_tool_name, requires_approval}]`），单个事务                               |
+| `GET /mcp-servers`             | 我的服务 + 他人公开的服务；他人的只返回展示字段（名称、serverName、传输方式、所有者、工具数），不含地址与密钥 |
+| `GET /mcp-servers/{id}`        | 详情，含工具列表；密钥只返回“是否已配置”和 Header 名                                                          |
+| `PUT /mcp-servers/{id}`        | 带 `expected_version` 更新配置（含更换 / 清除凭据、可见范围），一次发布一个新版本                             |
+| `POST /mcp-servers/{id}/check` | 用已保存的凭据检测连通性，返回耗时、远端工具数、失败原因代码                                                  |
+| `POST /mcp-servers/{id}/sync`  | 用已保存的凭据重新发现，返回可新增 / 已失效的工具，供用户确认后增删                                           |
+| `DELETE /mcp-servers/{id}`     | 删除服务及其工具，取消相关运行                                                                                |
 
 现有 `/tools/{id}` 继续用于单个工具的启停与审批设置；`/tools/catalog` 的 MCP 条目增加 `mcp_server_id` 与服务展示名。
 
@@ -104,4 +104,3 @@ y-point 当前没有“MCP 服务”实体，每个远端工具是一条独立�
 
 - 额外 Headers 建议复用供应商 `ProviderCreateIn.custom_headers` 的设计（`object<string, string>`，值 `writeOnly`、不回显）。
 - 工具相关接口的 200 响应 schema 均为空，建议声明 `response_model`。
-
