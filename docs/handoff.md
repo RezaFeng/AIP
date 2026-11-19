@@ -1,10 +1,34 @@
-# 交接记录（2026-11-19 更新）
+# 交接记录（2026-11-19 晚更新）
 
 南枢前端（`nashu-aip`）对接 y-point 后端。决策与术语见 `GLOSSARY.md`、`docs/adr/`、`docs/backlog.md`。
 
-## 〇、当前状态（2026-11-19）
+## 〇、当前状态（2026-11-19 晚）
 
-交付顺序第 5 步“连接器”、第 6 步“技能”已完成，**等待用户验收**；技能验收后向 y-point 提技能 issue，然后做第 7 步“AI员工”。开发规则与必读文档见根目录 [AGENTS.md](../AGENTS.md)。
+第 4 步“会话文件预览”、第 5 步“连接器”、第 6 步“技能”已完成，**等待用户验收**；下一步是第 7 步“AI员工”。开发规则与必读文档见根目录 [AGENTS.md](../AGENTS.md)。本地共有若干未推送提交，**仓库没有配置 git 远程**（用户需要时提供地址）。
+
+**下一步（第 7 步 AI员工）需要提前知道的**
+
+- y-point 限制一个 Agent 最多直接关联 16 个工具、16 个技能（`app/schemas/agent.py:70-71/116-117`）；用户倾向参考 Octop“按连接器选择工具”，已提 issue #3，后端未支持前选择器需按工具计数并提示上限。
+- Agent 保存时固定技能与工具的当前版本：技能上传新版本、改启用/可见范围（均生成新版本）后，要重新保存 Agent 才生效；页面需能提示或一键更新。Agent 输出只有 `skill_ids`，不含固定的版本号。
+- `model_timeout_seconds` 现可为 null（不设平台倒计时，`cf5b501`）；三个 Agent 已清空为 null。
+- 写操作 MCP 工具在 issue #3 处理前不可调用；界面按用户要求只显示“只读 / 写操作”。
+
+**未决 / 用户暂缓的决定**
+
+- 连接器“服务标识”：用户认可“显示名称 + 服务标识（工具标识前缀，创建后不可改）”的主流做法，但决定暂不实现。现状：新建工具不传 `name`，后端生成 `tool_<随机串>`，模型看到的调用名无意义（deepwiki 旧工具仍是 `deepwiki_*`）。曾讨论让后端返回 `serverInfo` 预填、连接增加 `server_name` 字段，均未提。
+- issue #1 的补充评论（额外 Headers、连接更新后批量重新绑定工具、删除连接时连带工具、工具目录返回 `mcp_connection_id`）**尚未发出**，等用户决定。
+- 技能 issue（7 条，见下）约定在技能验收后提交。
+
+**后端 issue 汇总**（用户无 y-point 推送权限，后端缺口一律提 issue，不提 PR、不 fork；本地副本在 `docs/backend-proposals/`）
+
+| issue                                               | 内容                                                                                                                 | 状态                                                                  |
+| --------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| [#1](https://github.com/ExileLine/y-point/issues/1) | MCP 服务连接配置                                                                                                     | 后端 `e03c587` 已实现连接实体，前端已改造（ADR 0003）；剩余项待补评论 |
+| [#2](https://github.com/ExileLine/y-point/issues/2) | AG-UI 提交改用会话版本校验、缓存已结束运行投影                                                                       | 待处理；前端临时用已加载历史提交 + 409 重读重试                       |
+| [#3](https://github.com/ExileLine/y-point/issues/3) | 写操作 MCP 工具未验收幂等契约即不可调用（开审批也不行）；Agent 工具上限 16                                           | 待处理（用户认定为重要 bug）                                          |
+| 技能（未提）                                        | 脚本未试运行允许发布、启停/公开轻量接口、公开技能返回发布者、删除前引用检查、重名冲突返回已有 ID、显示名称、单位授权 | 验收后提，副本将放 `docs/backend-proposals/skills.md`                 |
+
+另：单次模型超时问题已由上游 `cf5b501` 解决（参考 dsh-desktop 空闲看门狗、Octop 600s 读取超时，均无主对话总时长）。
 
 **技能**（`src/features/extensions/skills/`，2026-11-19 与用户逐项确认范围）
 
@@ -38,20 +62,21 @@
 - 不加说明小字，靠控件状态、占位符、校验提示和图标提示表达。
 - 公共样式：`shared.module.css`（含 `drawerFooter`、`infoPanel`）、`page.module.css`；通用分页 `src/hooks/usePagination.ts`。
 
-**后端缺口**：已向 y-point 提 issue：https://github.com/ExileLine/y-point/issues/1（含 OpenAPI 核对评论）；本地副本 `docs/backend-proposals/mcp-server-config.md`。用户无 y-point 推送权限，后端缺口一律提 issue，不提 PR、不 fork。
-
 **保留的验证数据**（用户验收后可询问是否删除）
 
-- 连接器 `deepwiki`（`https://mcp.deepwiki.com/mcp`，工具 ID 12/13/15，均为只读、无审批、仅自己）。
-- 验证用 AI员工“DeepWiki 连接器验证”（Agent ID 3，关联工具 12/13/15）及一条对话；已实测 AI 调用 `deepwiki_read_wiki_structure` 成功。测试中删改工具会换 ID，需同步更新该 Agent 的 `tool_ids`（PUT 需带 `expected_version`）。
-- “流式测试”对话里可能多了一轮误跑旧脚本发出的“一句话：秋天是什么颜色？”。
+- 连接器：`深度wiki`（连接 ID 1，`https://mcp.deepwiki.com/mcp`，原名 DeepWiki，用户改名；工具 12/13/15 只读、无审批）、`browser-mcp`（连接 ID 6，`http://127.0.0.1:8000/mcp`，用户本地服务，17 个工具；其中 18/19/22/25/26/32/33 已确认为只读、仍需审批，其余为写操作暂不可调用）。
+- 技能：`nashu-test-report`（ID 9）、`power-construction-plan-review`（ID 6，用户上传的施工方案审核技能，完整跑一次约 6 分钟）。
+- AI员工“电网调度助手”（Agent 1）：技能 [6, 9]，工具 [12, 13, 15, 18, 19, 22, 25, 26, 32, 33]。回归脚本删改技能或工具会换 ID，需同步更新（PUT 带 `expected_version`）。
+- AI员工“DeepWiki 连接器验证”（Agent 3，工具 12/13/15）及其对话。
+- 对话：“【前端联调测试】只回复：好”（南枢助手）为本轮回归专用；“你有什么技能”里有几条排查时发的测试提问（1+1 等）。
 
 **环境要点**
 
 - 本机代理 fake-ip 会让 MCP 域名解析到 198.18.x.x，被 y-point 拒绝；WSL `/etc/hosts` 已加 `44.233.18.135 mcp.deepwiki.com`（WSL 重新生成 hosts 后需重加）。
 - WSL 的 gh 通过包装脚本 `~/.local/bin/gh` 实时复用 Windows Git Credential Manager 中的 GitHub 凭据（账号 RezaFeng），真实程序在 `~/.local/lib/gh-cli/gh`。
 - 后端接口文档：`http://127.0.0.1:7769/api/v1/openapi.json`（响应 schema 多为空，返回字段以后端代码为准）。
-- Playwright 脚本在 `/tmp/pw`：连接器回归 `conn-edit.js`、分页 `conn-page.js`、全站间距截图 `spacing-shots.js`。新写脚本用新文件名，避免 Write 失败后误跑同名旧脚本。
+- Playwright 脚本在 `/tmp/pw`（重启丢失）：连接器 `conn2-e2e.js`、`conn2-add.js`、`conn2-call.js`、`conn2-tags.js`；技能 `skills-e2e2.js`、`skills-rollback.js`（测试包 `/tmp/pw/skills/`）；对话 `agui-409.js`（连按两次发送）、`agui-stale.js`（另一页先发一轮）、`agui-known2.js`。新写脚本用新文件名。
+- y-point 当前 `cf5b501`，数据库迁移到 060；迁移前备份 `/home/reza/devtools/y_point.db.bak-202611191830`。参考项目：dsh-desktop 在 `/tmp/ref/dsh-desktop`（运行时为 `vendor/dsh-runtime/*.tgz`，解压到 `/tmp/ref-x/dsh` 只读查看）、Octop 在 `/mnt/d/Downloads/devtools/Octop`（harness 源码在 `~/.cache/uv/archive-v0/*/octop_harness`）。
 - Bash 偶发不可用是自动模式的安全审核服务故障，可按 Shift+Tab 切换权限模式绕过。
 
 ## 一、进度
@@ -65,7 +90,7 @@
 | 3   | 个人对话                                                                | ✅ 已验收                         |
 | 4   | 会话文件预览（docx/xlsx/pptx/pdf/md/html/txt/图片；.doc/.ppt 降级下载） | 🔶 待用户验收                     |
 | 5   | 连接器（直接使用 MCP 连接，ADR 0003）                                   | 🔶 待用户验收；后端缺口已提 issue |
-| 6   | 技能（列表/导入/上传新版本/启停/公开/删除）                             | 🔶 待用户验收；验收后提 issue     |
+| 6   | 技能（列表/导入/上传新版本/编辑抽屉/删除）                              | 🔶 待用户验收；验收后提 issue     |
 | 7   | AI员工（=y-point Agent，右侧抽屉编辑）                                  | ⏳                                |
 | 8   | 工作台/工作台模板/自动任务/知识空间 静态页                              | ⏳                                |
 
