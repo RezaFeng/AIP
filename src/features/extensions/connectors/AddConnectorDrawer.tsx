@@ -1,16 +1,24 @@
 import { useMutation } from '@tanstack/react-query';
 import { App, Button, Checkbox, Drawer, Empty, Form, Pagination, Select } from 'antd';
-import { useState } from 'react';
-import { toolApi, type DiscoveredTool, type ToolEffect } from '@/api/extensions';
+import { useRef, useState } from 'react';
+import {
+  connectionApi,
+  toolApi,
+  type DiscoveredTool,
+  type McpConnection,
+  type ToolEffect,
+} from '@/api/extensions';
 import { useCurrentUser } from '@/features/auth/useCurrentUser';
 import { usePagination } from '@/hooks/usePagination';
 import { ConnectionFields } from './ConnectionFields';
 import {
+  connectionChanged,
+  connectionInput,
+  connectionValuesOf,
   declaredEffect,
   descriptionFor,
-  normalizeServerName,
   TOOL_PAGE_SIZE,
-  toolNameFor,
+  toolDisplayName,
   type ConnectionValues,
 } from './connector';
 import { EffectTag, UncallableTag } from './EffectTag';
@@ -20,17 +28,7 @@ import shared from '@/styles/shared.module.css';
 import styles from './Connectors.module.css';
 
 interface Props {
-  /** 我已用过的工具名，新建时避免重名。 */
-  toolNames: string[];
   onClosed: () => void;
-}
-
-/** 一次发现的结果：连接参数与远端工具。 */
-interface Discovery {
-  url: string;
-  serverName?: string;
-  token?: string;
-  tools: DiscoveredTool[];
 }
 
 /** 对每个发现到的工具的选择。 */
@@ -47,40 +45,54 @@ const pickFor = (effect: ToolEffect, selected: boolean): ToolPick => ({
   approval: effect === 'write',
 });
 
-/** 添加连接器：连接 MCP 地址发现工具，勾选后逐个创建（每个远端工具对应一条 y-point 工具）。 */
-export function AddConnectorDrawer({ toolNames, onClosed }: Props) {
+/**
+ * 添加连接器：保存 MCP 连接并用它发现工具，勾选后逐个创建绑定该连接的工具。
+ * 后端只能对已保存的连接发现工具；没有添加任何工具就关闭时，删除这里自动保存的连接。
+ */
+export function AddConnectorDrawer({ onClosed }: Props) {
   const { message } = App.useApp();
   const refresh = useRefreshConnectors();
   const [form] = Form.useForm<ConnectionValues>();
   // 远端未声明读写属性的工具，只有管理员可在核对后确认为只读
   const isAdmin = useCurrentUser().data?.role === 'admin';
   const [open, setOpen] = useState(true);
-  const [found, setFound] = useState<Discovery>();
+  const [tools, setTools] = useState<DiscoveredTool[]>();
   const [picks, setPicks] = useState<Record<string, ToolPick>>({});
   const [progress, setProgress] = useState(0);
+  // 异步流程中读取最新的连接，不经过渲染
+  const connection = useRef<McpConnection>(undefined);
+  const added = useRef(false);
 
-  const tools = found?.tools ?? [];
-  const chosen = tools.filter((t) => picks[t.name]?.selected);
-  const { pageItems, pagination } = usePagination(tools, TOOL_PAGE_SIZE);
+  const found = tools ?? [];
+  const chosen = found.filter((t) => picks[t.name]?.selected);
+  const { pageItems, pagination } = usePagination(found, TOOL_PAGE_SIZE);
 
   const updatePick = (name: string, change: Partial<ToolPick>) =>
     setPicks((prev) => ({ ...prev, [name]: { ...prev[name], ...change } }));
 
   const selectAll = (selected: boolean) =>
     setPicks((prev) =>
-      Object.fromEntries(tools.map((t) => [t.name, { ...prev[t.name], selected }])),
+      Object.fromEntries(found.map((t) => [t.name, { ...prev[t.name], selected }])),
     );
 
-  const discover = useMutation({
-    mutationFn: ({ url, auth, token }: ConnectionValues) =>
-      toolApi.discover(url.trim(), auth === 'bearer' ? token : undefined),
-    onSuccess: (discovered, { url, serverName, auth, token }) => {
-      setFound({
-        url: url.trim(),
-        serverName: serverName ? normalizeServerName(serverName) : undefined,
-        token: auth === 'bearer' ? token : undefined,
-        tools: discovered,
+  /** 按表单保存连接：首次新建，之后配置有修改时更新。 */
+  const saveConnection = async (values: ConnectionValues) => {
+    const current = connection.current;
+    const { input, clear } = connectionInput(values, current);
+    if (!current) connection.current = await connectionApi.create(input);
+    else if (connectionChanged(values, current))
+      connection.current = await connectionApi.update(current, {
+        ...input,
+        clear_credentials: clear,
       });
+    return connection.current!;
+  };
+
+  const discover = useMutation({
+    mutationFn: async (values: ConnectionValues) =>
+      connectionApi.discover((await saveConnection(values)).id),
+    onSuccess: (discovered) => {
+      setTools(discovered);
       setPicks(
         Object.fromEntries(discovered.map((t) => [t.name, pickFor(declaredEffect(t), true)])),
       );
@@ -92,26 +104,24 @@ export function AddConnectorDrawer({ toolNames, onClosed }: Props) {
 
   /** 逐个创建：每次创建后端都会重新连接远端核对工具结构，并发容易触发限流。 */
   const create = useMutation({
-    mutationFn: async ({ visibility, shareCredentials }: ConnectionValues) => {
-      const taken = new Set(toolNames);
+    mutationFn: async (values: ConnectionValues) => {
+      // 发现后可能又改了可见范围或凭据共享授权，先同步到连接
+      const target = await saveConnection(values);
       const failures: string[] = [];
       setProgress(0);
       for (const tool of chosen) {
-        const name = toolNameFor(tool.name, found!.serverName, taken);
         const { effect, approval } = picks[tool.name];
         try {
           await toolApi.createMcp({
-            name,
+            display_name: toolDisplayName(target.name, tool.name),
             description: descriptionFor(tool),
-            mcp_url: found!.url,
+            mcp_connection_id: target.id,
             mcp_tool_name: tool.name,
-            mcp_bearer_token: found!.token,
-            visibility,
-            share_credentials: Boolean(shareCredentials),
+            visibility: values.visibility,
             requires_approval: approval,
             effect,
           });
-          taken.add(name);
+          added.current = true;
         } catch (error) {
           failures.push(`${tool.name}：${(error as Error).message}`);
         }
@@ -132,10 +142,19 @@ export function AddConnectorDrawer({ toolNames, onClosed }: Props) {
       }
       if (done > 0) setOpen(false);
     },
+    onError: (error) => {
+      message.error(error.message);
+    },
   });
 
-  // 以发现时的连接参数创建；可见范围与凭据共享授权取表单当前值（校验失败时错误已显示在字段下方）
+  // 校验失败时错误已显示在字段下方
   const submit = () => form.validateFields().then(create.mutate, () => undefined);
+
+  const closed = async () => {
+    const orphan = connection.current;
+    if (orphan && !added.current) await connectionApi.remove(orphan.id).catch(() => undefined);
+    onClosed();
+  };
 
   const submitLabel = create.isPending
     ? `正在添加 ${progress}/${chosen.length}`
@@ -149,7 +168,7 @@ export function AddConnectorDrawer({ toolNames, onClosed }: Props) {
       title="添加连接器"
       size={640}
       onClose={() => setOpen(false)}
-      afterOpenChange={(visible) => !visible && onClosed()}
+      afterOpenChange={(visible) => !visible && void closed()}
       footer={
         <div className={shared.drawerFooter}>
           <Button onClick={() => setOpen(false)}>取消</Button>
@@ -167,30 +186,30 @@ export function AddConnectorDrawer({ toolNames, onClosed }: Props) {
       <Form<ConnectionValues>
         form={form}
         layout="vertical"
-        initialValues={{ auth: 'none', visibility: 'private' }}
+        initialValues={connectionValuesOf()}
         onFinish={discover.mutate}
       >
         <ConnectionFields />
         <Button htmlType="submit" loading={discover.isPending}>
-          {found ? '重新发现工具' : '连接并发现工具'}
+          {tools ? '重新发现工具' : '连接并发现工具'}
         </Button>
       </Form>
 
-      {found && (
+      {tools && (
         <section className={styles.section}>
           <div className={styles.sectionHead}>
             <h3 className={styles.sectionTitle}>选择工具</h3>
-            {tools.length > 0 && (
+            {found.length > 0 && (
               <Checkbox
-                checked={chosen.length === tools.length}
-                indeterminate={chosen.length > 0 && chosen.length < tools.length}
+                checked={chosen.length === found.length}
+                indeterminate={chosen.length > 0 && chosen.length < found.length}
                 onChange={(e) => selectAll(e.target.checked)}
               >
-                全选 · 已选择 {chosen.length} / {tools.length}
+                全选 · 已选择 {chosen.length} / {found.length}
               </Checkbox>
             )}
           </div>
-          {tools.length === 0 ? (
+          {found.length === 0 ? (
             <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="该服务没有可用的工具" />
           ) : (
             <ul className={styles.toolList}>

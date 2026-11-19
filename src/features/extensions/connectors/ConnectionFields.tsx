@@ -1,21 +1,14 @@
-import { Checkbox, Form, Input, Radio, Select } from 'antd';
+import { Checkbox, Form, Input, Radio, Select, Switch } from 'antd';
 import { PendingLabel } from '../ExtensionsLayout';
-import { isPrivateHost, type ConnectionValues } from './connector';
-import styles from './Connectors.module.css';
-
-const transportOptions = [
-  { value: 'http', label: 'Streamable HTTP' },
-  { value: 'stdio', label: 'stdio（仅管理员）· 暂未开放', disabled: true },
-];
+import type { ConnectionValues } from './connector';
 
 const authOptions = [
   { value: 'none', label: '无鉴权' },
   { value: 'bearer', label: 'Bearer Token' },
-  { value: 'apiKey', label: 'API Key · 暂未开放', disabled: true },
 ];
 
 interface Props {
-  /** 编辑已有连接器时传入：serverName 不可改，已配置的凭据可留空保持不变。 */
+  /** 编辑已有连接器时传入：已配置的凭据可留空保持不变，并可整体启停。 */
   editing?: { hasCredentials: boolean };
 }
 
@@ -24,27 +17,20 @@ export function ConnectionFields({ editing }: Props) {
   const form = Form.useFormInstance<ConnectionValues>();
   const auth = Form.useWatch('auth', form);
   const visibility = Form.useWatch('visibility', form);
+  const enabled = Form.useWatch('enabled', form);
   const keepsCredentials = Boolean(editing?.hasCredentials);
 
   return (
     <>
-      <div className={styles.pair}>
-        <Form.Item label={<PendingLabel label="名称" />}>
-          <Input disabled placeholder="连接显示名" />
-        </Form.Item>
-        <Form.Item
-          label="serverName（工具前缀）"
-          name="serverName"
-          tooltip="作为工具名前缀（如 deepwiki_ask_question），区分不同连接器的同名工具，也用作连接器名称。"
-          rules={[
-            { pattern: /^[a-zA-Z][\w-]{0,31}$/, message: '以字母开头，仅含字母、数字、-、_' },
-          ]}
-        >
-          <Input placeholder="my-server" disabled={Boolean(editing)} />
-        </Form.Item>
-      </div>
-      <Form.Item label="传输方式">
-        <Select value="http" options={transportOptions} />
+      <Form.Item
+        label="名称"
+        name="name"
+        rules={[
+          { required: true, whitespace: true, message: '请输入名称' },
+          { max: 64, message: '最多 64 个字' },
+        ]}
+      >
+        <Input placeholder="如：PMS 生产管理系统" />
       </Form.Item>
       <Form.Item
         label="MCP URL"
@@ -52,13 +38,7 @@ export function ConnectionFields({ editing }: Props) {
         rules={[
           { required: true, message: '请输入 MCP URL' },
           { type: 'url', message: '地址格式不正确' },
-          { pattern: /^https:\/\//i, message: '仅支持 HTTPS 地址' },
-          {
-            validator: (_, value: string) =>
-              value && isPrivateHost(value)
-                ? Promise.reject(new Error('局域网与本机地址暂未开放，当前仅支持公网 HTTPS'))
-                : Promise.resolve(),
-          },
+          { pattern: /^https?:\/\//i, message: '仅支持 HTTP 或 HTTPS 地址' },
         ]}
       >
         <Input placeholder="https://example.com/mcp" />
@@ -81,8 +61,20 @@ export function ConnectionFields({ editing }: Props) {
       <Form.Item label={<PendingLabel label="额外 Headers（可选 JSON）" />}>
         <Input.TextArea disabled rows={2} placeholder='{"X-Tenant": "team-a"}' />
       </Form.Item>
+      {editing && (
+        <Form.Item
+          label="启用"
+          name="enabled"
+          valuePropName="checked"
+          tooltip="停用后，其下工具都不能调用，进行中的调用会被取消。"
+        >
+          <Switch />
+        </Form.Item>
+      )}
+      {/* 停用的连接器不能保存工具设置，重新启用后再调整可见范围 */}
       <Form.Item label="可见范围" name="visibility">
         <Radio.Group
+          disabled={enabled === false}
           options={[
             { value: 'private', label: '仅自己' },
             { value: 'public', label: '公开' },

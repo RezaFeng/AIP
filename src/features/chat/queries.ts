@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useMemo } from 'react';
 import { agentApi, agUiApi, sessionApi, type Agent, type Session, type Thread } from '@/api/chat';
-import { skillApi, toolApi } from '@/api/extensions';
+import { skillApi, toolApi, toolLabel } from '@/api/extensions';
 import { ensureAssistant, isAssistant } from './assistant';
 import { buildTurns } from './reply';
 
@@ -137,7 +137,7 @@ export function useAgentCapabilities(agentId: number, owned: boolean) {
       skills: skills.data.filter((s) => skill_ids.includes(s.id)).map((s) => s.name),
       connectors: tools.data
         .filter((t) => t.kind === 'mcp' && tool_ids.includes(t.id))
-        .map((t) => t.name),
+        .map(toolLabel),
     };
   }, [agent.data, skills.data, tools.data]);
 }

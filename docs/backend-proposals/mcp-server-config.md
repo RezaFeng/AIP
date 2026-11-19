@@ -1,6 +1,6 @@
 # 提案：MCP 服务连接配置（服务实体、传输方式、鉴权与自定义 Headers）
 
-> 状态：方案说明，待讨论。已提交为 issue：https://github.com/ExileLine/y-point/issues/1
+> 状态：y-point `e03c587` 已实现 MCP 连接实体、内网地址与显示名称，前端已改造（ADR 0003）；额外 Headers、批量重新绑定等剩余缺口见 issue 评论。issue：https://github.com/ExileLine/y-point/issues/1
 > 提出方：南枢前端（nashu-aip）“拓展·技能 / 连接器”页面对接过程中发现的接口缺口。
 
 ## 1. 业务场景

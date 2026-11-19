@@ -17,9 +17,15 @@ y-point 已直接输出 AG-UI 1.0（2026-11-17，y-point `6a66226`），前端�
 - **提交时的历史校验（临时方案，待后端）**：y-point 要求提交时带上与服务器逐条一致的完整公开历史，长对话读取一次要 2～5 秒。已提 issue：https://github.com/ExileLine/y-point/issues/2（副本 `docs/backend-proposals/agui-history-check.md`）。前端临时处理：提交时直接用页面已加载的历史（新对话用空历史），409 时重读一次再提交（`submit.ts`）；提交期间输入框忙碌、拒绝重复提交。**后端支持按会话版本校验后**：删除重读与重试，只带会话版本提交；审批恢复（`resumeRun`）同样改造。回归脚本：`/tmp/pw/agui-409.js`（连按两次发送）、`/tmp/pw/agui-stale.js`（另一页先发一轮后本页再发）。
 - **无标题长回答的增量解析**：XMarkdown 只在标题处分段，没有标题的长回答整体是一段，每次发布都整段重新解析（发布已降到约 20 次/秒）。若仍有卡顿，可参考 dsh-desktop 按块冻结、只重新解析末尾。
 
-## 连接器（MCP）后端缺口（2026-11-18）
+## 连接器（MCP）后端缺口
 
-- 方案见 `docs/backend-proposals/mcp-server-config.md`，已向 y-point 提 issue：https://github.com/ExileLine/y-point/issues/1。后端提供“MCP 服务”实体后：改为直接使用服务实体，删除按 `mcp_url` 聚合与工具名前缀反推 serverName 的逻辑；开放显示名称、API Key、额外 Headers、私网地址（stdio 仅管理员）；共享资源页改为真实数据；连接检测与同步工具改用已保存的凭据。
+2026-11-18 提 issue #1：https://github.com/ExileLine/y-point/issues/1。y-point `e03c587` 已提供 MCP 连接实体，前端已改为直接使用（ADR 0003）。仍待后端（已在 issue #1 补充评论）：
+
+- 额外 Headers（表单中为占位）。
+- 连接更新后批量重新绑定 Tool：目前前端逐个重新保存。
+- 删除连接时一并删除或停用 Tool：目前前端先逐个删 Tool。
+- 工具目录返回 `mcp_connection_id`：目前逐个读取 Tool 详情归组。
+- 共享连接器（连接级可见范围、他人公开 Tool 的连接信息），共享资源页仍为静态示例。
 - 普通用户接入的未声明读写属性工具目前不可调用，等待后端调整写工具调用策略。
 
 ## 技能后端缺口（2026-11-19）

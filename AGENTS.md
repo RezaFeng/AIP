@@ -4,15 +4,15 @@
 
 ## 必读
 
-| 文档 | 用途 |
-| --- | --- |
-| [docs/handoff.md](./docs/handoff.md) | **从第〇节开始**：当前进度、下一步、运行环境、用户偏好 |
-| [GLOSSARY.md](./GLOSSARY.md) | 业务术语与面向用户时的禁用词（如不说 Agent、Tool、MCP、会话） |
-| [docs/adr/](./docs/adr) | 架构决策：0001 普通对话挂在私有“南枢助手”，0002 连接器按 `mcp_url` 聚合工具 |
-| [docs/backlog.md](./docs/backlog.md) | 已知待办与等待后端支持的事项 |
-| [docs/backend-proposals/](./docs/backend-proposals) | 已向 y-point 提交的后端缺口方案（issue 的本地副本） |
-| y-point 接口 | 运行中实例 `http://127.0.0.1:7769/api/v1/openapi.json`；响应 schema 多为空，返回字段以 y-point 源码为准 |
-| 原型 | Pencil 文件《电网智能体.pen》（经 Pencil MCP 读取，不要直接读 .pen 文件） |
+| 文档                                                | 用途                                                                                                     |
+| --------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| [docs/handoff.md](./docs/handoff.md)                | **从第〇节开始**：当前进度、下一步、运行环境、用户偏好                                                   |
+| [GLOSSARY.md](./GLOSSARY.md)                        | 业务术语与面向用户时的禁用词（如不说 Agent、Tool、MCP、会话）                                            |
+| [docs/adr/](./docs/adr)                             | 架构决策：0001 普通对话挂在私有“南枢助手”，0003 连接器 = y-point MCP 连接（取代 0002 按 `mcp_url` 聚合） |
+| [docs/backlog.md](./docs/backlog.md)                | 已知待办与等待后端支持的事项                                                                             |
+| [docs/backend-proposals/](./docs/backend-proposals) | 已向 y-point 提交的后端缺口方案（issue 的本地副本）                                                      |
+| y-point 接口                                        | 运行中实例 `http://127.0.0.1:7769/api/v1/openapi.json`；响应 schema 多为空，返回字段以 y-point 源码为准  |
+| 原型                                                | Pencil 文件《电网智能体.pen》（经 Pencil MCP 读取，不要直接读 .pen 文件）                                |
 
 ## 重要规则
 

@@ -1,7 +1,6 @@
 import { Alert, App, Button, Dropdown, Empty, Skeleton, Tag } from 'antd';
 import { Check, CloudSun, Ellipsis, Globe, Monitor, Plug, Plus } from 'lucide-react';
 import { useState } from 'react';
-import { toolApi } from '@/api/extensions';
 import { displayName, useCurrentUser } from '@/features/auth/useCurrentUser';
 import { useAction } from '@/hooks/useAction';
 import {
@@ -14,27 +13,23 @@ import {
 import { AddConnectorDrawer } from './AddConnectorDrawer';
 import type { Connector } from './connector';
 import { ConnectorDrawer } from './ConnectorDrawer';
-import { useConnectors, useRefreshConnectors } from './queries';
+import { removeConnector, useConnectors, useRefreshConnectors } from './queries';
 import page from '@/styles/page.module.css';
 
-/** 编辑中的连接器以其工具 ID 定位：修改地址后连接器的 URL 会变。 */
-type Overlay = { type: 'add' } | { type: 'edit'; toolIds: number[] };
+/** 编辑中的连接器以连接 ID 定位，始终读取列表中的最新数据。 */
+type Overlay = { type: 'add' } | { type: 'edit'; id: number };
 
-/** 连接器：个人页为我接入的 MCP 服务（按地址聚合的工具），共享资源暂为静态示例。 */
+/** 连接器：个人页为我的 MCP 连接及其工具，共享资源暂为静态示例。 */
 export function ConnectorsTab() {
   const [scope, setScope] = useState<Scope>('mine');
   const [keyword, setKeyword] = useState('');
   const [overlay, setOverlay] = useState<Overlay>();
-  const { data, isPending } = useConnectors();
-  const connectors = data?.connectors ?? [];
-  // 抽屉总是读取最新数据；连接器被删空后自然关闭
+  const { data: connectors = [], isPending } = useConnectors();
+  // 连接器被删除后抽屉自然关闭
   const editing =
-    overlay?.type === 'edit'
-      ? connectors.find((c) => c.tools.some((t) => overlay.toolIds.includes(t.id)))
-      : undefined;
+    overlay?.type === 'edit' ? connectors.find((c) => c.connection.id === overlay.id) : undefined;
   const close = () => setOverlay(undefined);
-  const edit = (connector: Connector) =>
-    setOverlay({ type: 'edit', toolIds: connector.tools.map((t) => t.id) });
+  const edit = (connector: Connector) => setOverlay({ type: 'edit', id: connector.connection.id });
 
   return (
     <div className={page.page}>
@@ -70,11 +65,13 @@ export function ConnectorsTab() {
       ) : (
         <ResourceGrid
           items={connectors.filter((c) =>
-            `${c.name} ${c.url}`.toLowerCase().includes(keyword.trim().toLowerCase()),
+            `${c.connection.name} ${c.connection.url}`
+              .toLowerCase()
+              .includes(keyword.trim().toLowerCase()),
           )}
           render={(connector) => (
             <ConnectorCard
-              key={connector.url}
+              key={connector.connection.id}
               connector={connector}
               onEdit={() => edit(connector)}
             />
@@ -82,12 +79,8 @@ export function ConnectorsTab() {
         />
       )}
 
-      {overlay?.type === 'add' && (
-        <AddConnectorDrawer toolNames={data?.toolNames ?? []} onClosed={close} />
-      )}
-      {editing && (
-        <ConnectorDrawer connector={editing} toolNames={data?.toolNames ?? []} onClosed={close} />
-      )}
+      {overlay?.type === 'add' && <AddConnectorDrawer onClosed={close} />}
+      {editing && <ConnectorDrawer connector={editing} onClosed={close} />}
     </div>
   );
 }
@@ -103,24 +96,29 @@ function ConnectorCard({ connector, onEdit }: CardProps) {
   const { data: me } = useCurrentUser();
   const refresh = useRefreshConnectors();
   const { run } = useAction(refresh);
-  const disabled = connector.tools.filter((t) => !t.enabled).length;
+  const { connection, tools } = connector;
+  const disabled = tools.filter((t) => !t.enabled).length;
+  const status = !connection.enabled
+    ? '已停用'
+    : disabled
+      ? `${disabled} 个工具已停用`
+      : connection.has_credentials
+        ? '已配置凭据'
+        : '';
 
   const remove = () =>
     modal.confirm({
-      title: `删除连接器“${connector.name}”？`,
-      content: `将删除其下 ${connector.tools.length} 个工具，使用这些工具的 AI员工将无法再调用。`,
+      title: `删除连接器“${connection.name}”？`,
+      content: `将删除其下 ${tools.length} 个工具，使用这些工具的 AI员工将无法再调用。`,
       okText: '删除',
       okButtonProps: { danger: true },
-      onOk: () =>
-        run(async () => {
-          for (const tool of connector.tools) await toolApi.remove(tool.id);
-        }, '连接器已删除'),
+      onOk: () => run(() => removeConnector(connector), '连接器已删除'),
     });
 
   return (
     <ResourceCard
       icon={<Plug size={18} />}
-      title={connector.name}
+      title={connection.name}
       onOpen={onEdit}
       extra={
         <Dropdown
@@ -135,13 +133,12 @@ function ConnectorCard({ connector, onEdit }: CardProps) {
           <Button type="text" size="small" icon={<Ellipsis size={16} />} aria-label="更多操作" />
         </Dropdown>
       }
-      description={`${connector.tools.length} 个工具：${connector.tools.map((t) => t.mcp_tool_name).join('、')}`}
-      meta={[
-        me ? displayName(me) : '',
-        disabled ? `${disabled} 个工具已停用` : connector.hasCredentials ? '已配置凭据' : '',
-      ]
-        .filter(Boolean)
-        .join(' · ')}
+      description={
+        tools.length
+          ? `${tools.length} 个工具：${tools.map((t) => t.mcp_tool_name).join('、')}`
+          : '还没有添加工具'
+      }
+      meta={[me ? displayName(me) : '', status].filter(Boolean).join(' · ')}
       tag={
         connector.visibility === 'public' ? (
           <Tag color="blue" variant="filled">

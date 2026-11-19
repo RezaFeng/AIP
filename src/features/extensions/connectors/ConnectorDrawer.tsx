@@ -1,32 +1,36 @@
 import { useMutation } from '@tanstack/react-query';
-import { App, Button, Drawer, Empty, Form, Input, Pagination, Popconfirm, Tabs, Tag } from 'antd';
+import { Alert, App, Button, Drawer, Empty, Form, Pagination, Popconfirm, Tabs, Tag } from 'antd';
 import { RefreshCw, Trash2 } from 'lucide-react';
 import { useState } from 'react';
-import { toolApi, type DiscoveredTool, type ToolChanges, type ToolDetail } from '@/api/extensions';
+import {
+  connectionApi,
+  toolApi,
+  type DiscoveredTool,
+  type ToolChanges,
+  type ToolDetail,
+} from '@/api/extensions';
 import { useCurrentUser } from '@/features/auth/useCurrentUser';
 import { useAction } from '@/hooks/useAction';
 import { usePagination } from '@/hooks/usePagination';
 import { ConnectionFields } from './ConnectionFields';
 import {
-  connectionChanges,
+  connectionChanged,
   connectionValuesOf,
   declaredEffect,
   descriptionFor,
   TOOL_PAGE_SIZE,
-  toolNameFor,
+  toolDisplayName,
   type ConnectionValues,
   type Connector,
 } from './connector';
 import { EffectTag, UncallableTag } from './EffectTag';
 import { LabeledSwitch } from './LabeledSwitch';
-import { useRefreshConnectors } from './queries';
+import { saveConnector, useRefreshConnectors } from './queries';
 import shared from '@/styles/shared.module.css';
 import styles from './Connectors.module.css';
 
 interface Props {
   connector: Connector;
-  /** 我已用过的工具名，启用远端新工具时避免重名。 */
-  toolNames: string[];
   onClosed: () => void;
 }
 
@@ -41,33 +45,9 @@ type Act = (target: Busy, action: () => Promise<unknown>, done: string) => Promi
 /** 工具页的一行：已添加的工具，或远端新增、尚未启用的工具。 */
 type ToolEntry = { kind: 'added'; tool: ToolDetail } | { kind: 'remote'; tool: DiscoveredTool };
 
-/** 最近一次刷新得到的远端工具，以及刷新时输入的凭据（启用新工具时使用）。 */
-interface Remote {
-  tools: DiscoveredTool[];
-  token?: string;
-}
-
-/**
- * 依次更新连接器下的每个工具：每次更新后端都会重新连接远端核对工具结构，远端偶发失败时
- * 继续更新其余工具，最后汇总报错，避免中途停下造成更多工具处于不一致的状态；再次保存即可重试。
- */
-async function updateEach(tools: ToolDetail[], changes: ToolChanges) {
-  const failures: string[] = [];
-  for (const tool of tools) {
-    try {
-      await toolApi.update(tool, changes);
-    } catch (error) {
-      failures.push(`${tool.mcp_tool_name}：${(error as Error).message}`);
-    }
-  }
-  if (failures.length) {
-    throw new Error(`${failures.length} 个工具保存失败，请重试（${failures.join('；')}）`);
-  }
-}
-
 /** 编辑连接器：基础信息（连接配置）与工具（审批、启停、删除，刷新同步远端工具）。 */
-export function ConnectorDrawer({ connector, toolNames, onClosed }: Props) {
-  const { message, modal } = App.useApp();
+export function ConnectorDrawer({ connector, onClosed }: Props) {
+  const { message } = App.useApp();
   const refresh = useRefreshConnectors();
   const { run } = useAction(refresh);
   // 远端未声明读写属性的工具，管理员可在核对后确认为只读
@@ -78,7 +58,9 @@ export function ConnectorDrawer({ connector, toolNames, onClosed }: Props) {
   const [open, setOpen] = useState(true);
   const [tab, setTab] = useState<TabKey>('basic');
   const [busy, setBusy] = useState<Busy>();
-  const [remote, setRemote] = useState<Remote>();
+  const [remote, setRemote] = useState<DiscoveredTool[]>();
+  const { connection } = connector;
+  const stopped = !connection.enabled;
 
   const act: Act = async (target, action, done) => {
     setBusy(target);
@@ -90,61 +72,34 @@ export function ConnectorDrawer({ connector, toolNames, onClosed }: Props) {
   const save = () =>
     form.validateFields().then(
       async (values) => {
-        const changes = connectionChanges(connector, values);
-        if (!changes) {
+        if (!connectionChanged(values, connection) && values.visibility === connector.visibility) {
           message.info('没有需要保存的修改');
           return;
         }
-        const ok = await act(
-          'connector',
-          () => updateEach(connector.tools, changes),
-          '连接器已保存',
-        );
+        const ok = await act('connector', () => saveConnector(connector, values), '连接器已保存');
         if (ok) setFormKey((k) => k + 1);
       },
       () => undefined,
     );
 
+  /** 使用已保存的凭据发现远端工具。 */
   const discover = useMutation({
-    mutationFn: (token?: string) => toolApi.discover(connector.url, token),
-    onSuccess: (tools, token) => setRemote({ tools, token }),
+    mutationFn: () => connectionApi.discover(connection.id),
+    onSuccess: setRemote,
     onError: (error) => {
       message.error(error.message);
     },
   });
 
-  /** 已保存的凭据无法读取，带凭据的连接器刷新时需重新输入。 */
-  const refreshTools = () => {
-    if (!connector.hasCredentials) {
-      discover.mutate(undefined);
-      return;
-    }
-    let token = '';
-    modal.confirm({
-      title: '输入访问凭据以刷新',
-      icon: null,
-      content: (
-        <Input.Password
-          autoFocus
-          placeholder="Bearer Token"
-          autoComplete="new-password"
-          onChange={(e) => (token = e.target.value)}
-        />
-      ),
-      okText: '刷新',
-      onOk: () => token.trim() && discover.mutateAsync(token.trim()).catch(() => undefined),
-    });
-  };
-
   const changeTab = (key: string) => {
     setTab(key as TabKey);
-    // 首次进入工具页时自动同步一次远端工具（带凭据的需用户输入后手动刷新）
-    if (key === 'tools' && !remote && !connector.hasCredentials) discover.mutate(undefined);
+    // 首次进入工具页时自动同步一次远端工具
+    if (key === 'tools' && !remote && !stopped) discover.mutate();
   };
 
   const added = new Set(connector.tools.map((t) => t.mcp_tool_name));
-  const remoteNames = remote && new Set(remote.tools.map((t) => t.name));
-  const remoteOnly = remote?.tools.filter((t) => !added.has(t.name)) ?? [];
+  const remoteNames = remote && new Set(remote.map((t) => t.name));
+  const remoteOnly = remote?.filter((t) => !added.has(t.name)) ?? [];
   // 已有工具在前，远端新增、尚未启用的在后，合并分页
   const entries: ToolEntry[] = [
     ...connector.tools.map((tool) => ({ kind: 'added' as const, tool })),
@@ -152,20 +107,18 @@ export function ConnectorDrawer({ connector, toolNames, onClosed }: Props) {
   ];
   const { pageItems, pagination } = usePagination(entries, TOOL_PAGE_SIZE);
 
-  /** 启用远端新工具：按连接器现有的前缀、可见范围与凭据创建。 */
+  /** 启用远端新工具：绑定该连接，沿用连接器的可见范围。 */
   const enableRemote = (tool: DiscoveredTool) => {
     const effect = declaredEffect(tool);
     return act(
       `remote:${tool.name}`,
       () =>
         toolApi.createMcp({
-          name: toolNameFor(tool.name, connector.serverName, new Set(toolNames)),
+          display_name: toolDisplayName(connection.name, tool.name),
           description: descriptionFor(tool),
-          mcp_url: connector.url,
+          mcp_connection_id: connection.id,
           mcp_tool_name: tool.name,
-          mcp_bearer_token: remote?.token,
           visibility: connector.visibility,
-          share_credentials: connector.tools.some((t) => t.share_credentials),
           requires_approval: effect === 'write',
           effect,
         }),
@@ -195,22 +148,27 @@ export function ConnectorDrawer({ connector, toolNames, onClosed }: Props) {
       initialValues={connectionValuesOf(connector)}
       disabled={busy === 'connector'}
     >
-      <ConnectionFields editing={{ hasCredentials: connector.hasCredentials }} />
+      <ConnectionFields editing={{ hasCredentials: connection.has_credentials }} />
     </Form>
   );
 
   const tools = (
     <section className={styles.toolsPane}>
-      <div className={styles.toolsBar}>
-        <Button
-          size="small"
-          icon={<RefreshCw size={14} />}
-          loading={discover.isPending}
-          onClick={refreshTools}
-        >
-          刷新
-        </Button>
-      </div>
+      {/* 停用的连接器不能调用、修改或发现工具（后端保存工具时须绑定启用的连接） */}
+      {stopped ? (
+        <Alert type="warning" showIcon title="连接器已停用，在基础信息中启用后才能调用和修改工具" />
+      ) : (
+        <div className={styles.toolsBar}>
+          <Button
+            size="small"
+            icon={<RefreshCw size={14} />}
+            loading={discover.isPending}
+            onClick={() => discover.mutate()}
+          >
+            刷新
+          </Button>
+        </div>
+      )}
       {entries.length === 0 ? (
         <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有工具" />
       ) : (
@@ -224,6 +182,7 @@ export function ConnectorDrawer({ connector, toolNames, onClosed }: Props) {
                   remoteNames && !remoteNames.has(entry.tool.mcp_tool_name ?? ''),
                 )}
                 busy={busy}
+                stopped={stopped}
                 canConfirmReadOnly={isAdmin}
                 onAct={act}
               />
@@ -232,6 +191,7 @@ export function ConnectorDrawer({ connector, toolNames, onClosed }: Props) {
                 key={entry.tool.name}
                 tool={entry.tool}
                 busy={busy}
+                stopped={stopped}
                 onEnable={() => enableRemote(entry.tool)}
               />
             ),
@@ -245,7 +205,7 @@ export function ConnectorDrawer({ connector, toolNames, onClosed }: Props) {
   return (
     <Drawer
       open={open}
-      title={connector.name}
+      title={connection.name}
       size={640}
       onClose={() => setOpen(false)}
       afterOpenChange={(visible) => !visible && onClosed()}
@@ -270,14 +230,23 @@ interface ToolRowProps {
   /** 最近一次刷新时远端已没有该工具。 */
   removedRemotely: boolean;
   busy?: Busy;
+  /** 连接器已停用：工具不能修改。 */
+  stopped: boolean;
   /** 管理员可把未验收的写操作工具确认为只读。 */
   canConfirmReadOnly: boolean;
   onAct: Act;
 }
 
 /** 连接器中的一个工具：读写属性、审批、启停与删除。任一操作进行中时其余控件不可用。 */
-function ToolRow({ tool, removedRemotely, busy, canConfirmReadOnly, onAct }: ToolRowProps) {
-  const locked = busy !== undefined;
+function ToolRow({
+  tool,
+  removedRemotely,
+  busy,
+  stopped,
+  canConfirmReadOnly,
+  onAct,
+}: ToolRowProps) {
+  const locked = busy !== undefined || stopped;
   const uncallable = tool.effect === 'write' && !tool.write_contract_verified;
   const update = (field: 'approval' | 'enabled' | 'effect', changes: ToolChanges, done: string) =>
     onAct(`${tool.id}:${field}`, () => toolApi.update(tool, changes), done);
@@ -363,11 +332,12 @@ function ToolRow({ tool, removedRemotely, busy, canConfirmReadOnly, onAct }: Too
 interface RemoteToolRowProps {
   tool: DiscoveredTool;
   busy?: Busy;
+  stopped: boolean;
   onEnable: () => Promise<boolean>;
 }
 
 /** 远端新增、尚未启用的工具：打开“启用”即创建。 */
-function RemoteToolRow({ tool, busy, onEnable }: RemoteToolRowProps) {
+function RemoteToolRow({ tool, busy, stopped, onEnable }: RemoteToolRowProps) {
   return (
     <li className={styles.toolRow} data-disabled>
       <div className={styles.toolInfo}>
@@ -382,7 +352,7 @@ function RemoteToolRow({ tool, busy, onEnable }: RemoteToolRowProps) {
         label="启用"
         checked={false}
         loading={busy === `remote:${tool.name}`}
-        disabled={busy !== undefined}
+        disabled={busy !== undefined || stopped}
         onChange={onEnable}
       />
     </li>
