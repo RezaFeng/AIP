@@ -26,7 +26,7 @@ y-point 已直接输出 AG-UI 1.0（2026-11-17，y-point `6a66226`），前端�
 - 删除连接时一并删除或停用 Tool：目前前端先逐个删 Tool。
 - 工具目录返回 `mcp_connection_id`：目前逐个读取 Tool 详情归组。
 - 共享连接器（连接级可见范围、他人公开 Tool 的连接信息），共享资源页仍为静态示例。
-- 普通用户接入的未声明读写属性工具目前不可调用，等待后端调整写工具调用策略。
+- **MCP 写工具无法调用、Agent 工具上限 16**（阻断性）：已提 issue https://github.com/ExileLine/y-point/issues/3（副本 `docs/backend-proposals/mcp-write-tool-execution.md`）。建议“需审批”的写工具无需幂等契约即可执行、Agent 按连接关联工具。后端支持后：工具页去掉“暂不可调用”提示改为审批提示；第 7 步 AI员工页按连接器选择。
 
 ## 技能后端缺口（2026-11-19）
 
