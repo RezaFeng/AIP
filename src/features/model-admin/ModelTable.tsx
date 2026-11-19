@@ -3,6 +3,7 @@ import { CircleAlert, Ellipsis, Search } from 'lucide-react';
 import { useState } from 'react';
 import { modelApi, type Model, type Provider } from '@/api/models';
 import { useAction } from '@/hooks/useAction';
+import { matchesKeyword } from '@/utils/search';
 import { ResponsiveTable, type ResponsiveColumn } from '@/components/ResponsiveTable';
 import {
   availabilityLabel,
@@ -38,10 +39,9 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
   const [filters, setFilters] = useState<Filters>({ keyword: '' });
   const providerName = (id: number) => providers.find((p) => p.id === id)?.name ?? '—';
 
-  const keyword = filters.keyword.trim().toLowerCase();
   const rows = models.filter(
     (m) =>
-      `${m.display_name} ${m.external_id}`.toLowerCase().includes(keyword) &&
+      matchesKeyword(filters.keyword, m.display_name, m.external_id) &&
       (filters.providerId === undefined || m.provider_id === filters.providerId) &&
       (filters.status === undefined || m.status === filters.status) &&
       (filters.type === undefined || modelType(m) === filters.type),

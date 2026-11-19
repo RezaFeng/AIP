@@ -12,8 +12,12 @@ type FrameSource = (cursor: number, signal: AbortSignal) => AsyncIterable<RunFra
 /**
  * 各会话正在进行的运行（按会话 ID）。跟随不依赖页面：切换到其他对话后仍在后台读到结束，
  * 会话列表据此显示进行中状态，切回时直接接着显示。等待审批时保留，以展示审批卡片。
+ * submitting 为正在提交（运行尚未开始）的会话。
  */
-export const useLiveRuns = create<{ runs: Record<string, Reply> }>(() => ({ runs: {} }));
+export const useLiveRuns = create<{
+  runs: Record<string, Reply>;
+  submitting: Record<string, true>;
+}>(() => ({ runs: {}, submitting: {} }));
 
 const controllers = new Map<string, AbortController>();
 
@@ -60,8 +64,34 @@ export const liveRunOf = (sessionId: string) =>
 export const useLiveReply = (sessionId: string, runId: string) =>
   useLiveRuns((s) => (s.runs[sessionId]?.runId === runId ? s.runs[sessionId] : undefined));
 
-/** 会话是否有正在进行的运行（含等待审批）。 */
-export const useRunning = (sessionId: string) => useLiveRuns((s) => sessionId in s.runs);
+/** 会话是否忙碌：正在提交，或有正在进行的运行（含等待审批）。 */
+export const useRunning = (sessionId: string) =>
+  useLiveRuns((s) => sessionId in s.runs || sessionId in s.submitting);
+
+/** 同 useRunning，供事件回调中读取最新状态。 */
+export const isBusy = (sessionId: string) =>
+  Boolean(liveRunOf(sessionId)) || sessionId in useLiveRuns.getState().submitting;
+
+const setSubmitting = (sessionId: string, on: boolean) =>
+  useLiveRuns.setState(({ submitting }) => {
+    const next = { ...submitting };
+    if (on) next[sessionId] = true;
+    else delete next[sessionId];
+    return { submitting: next };
+  });
+
+/**
+ * 提交新消息：要先读取历史再开始运行，期间会话同样视为忙碌，
+ * 从输入框、重新发送或编辑问题再次提交都会被拒绝（重复提交会带着旧历史被后端判为冲突）。
+ */
+export async function submitting(sessionId: string, task: () => Promise<void>) {
+  setSubmitting(sessionId, true);
+  try {
+    await task();
+  } finally {
+    setSubmitting(sessionId, false);
+  }
+}
 
 /**
  * 跟随一次运行直到本次协议流结束：成功、取消、失败后调用 onFinish（刷新历史）并清除；

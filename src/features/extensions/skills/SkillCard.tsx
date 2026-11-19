@@ -1,18 +1,9 @@
-import { App, Button, Dropdown, Tag } from 'antd';
+import { App, Button, Dropdown } from 'antd';
 import { Ellipsis, Sparkles } from 'lucide-react';
 import { skillApi, type SkillSummary } from '@/api/extensions';
 import { useAction } from '@/hooks/useAction';
-import { ResourceCard } from '../ExtensionsLayout';
+import { ResourceCard, VisibilityTag } from '../ExtensionsLayout';
 import { useRefreshSkills } from './queries';
-
-const visibilityTag = (skill: SkillSummary) =>
-  skill.visibility === 'public' ? (
-    <Tag color="blue" variant="filled">
-      公开
-    </Tag>
-  ) : (
-    <Tag variant="filled">仅自己</Tag>
-  );
 
 const description = (skill: SkillSummary) => (
   <span title={skill.description}>{skill.description}</span>
@@ -61,7 +52,7 @@ export function MySkillCard({ skill, owner, onEdit, onUploadVersion }: CardProps
       }
       description={description(skill)}
       meta={`${owner} · ${skill.enabled ? '已启用' : '已停用'}`}
-      tag={visibilityTag(skill)}
+      tag={<VisibilityTag visibility={skill.visibility} />}
     />
   );
 }
@@ -74,7 +65,7 @@ export function SharedSkillCard({ skill }: { skill: SkillSummary }) {
       title={skill.name}
       description={description(skill)}
       meta="发布者 · 暂未开放"
-      tag={visibilityTag(skill)}
+      tag={<VisibilityTag visibility={skill.visibility} />}
     />
   );
 }

@@ -12,18 +12,15 @@ import { useCurrentUser } from '@/features/auth/useCurrentUser';
 import { usePagination } from '@/hooks/usePagination';
 import { ConnectionFields } from './ConnectionFields';
 import {
-  connectionChanged,
-  connectionInput,
   connectionValuesOf,
   declaredEffect,
-  descriptionFor,
+  mcpToolInput,
   TOOL_PAGE_SIZE,
-  toolDisplayName,
   type ConnectionValues,
 } from './connector';
 import { EffectTag, UncallableTag } from './EffectTag';
 import { LabeledSwitch } from './LabeledSwitch';
-import { useRefreshConnectors } from './queries';
+import { saveConnection, useRefreshConnectors } from './queries';
 import shared from '@/styles/shared.module.css';
 import styles from './Connectors.module.css';
 
@@ -76,21 +73,11 @@ export function AddConnectorDrawer({ onClosed }: Props) {
     );
 
   /** 按表单保存连接：首次新建，之后配置有修改时更新。 */
-  const saveConnection = async (values: ConnectionValues) => {
-    const current = connection.current;
-    const { input, clear } = connectionInput(values, current);
-    if (!current) connection.current = await connectionApi.create(input);
-    else if (connectionChanged(values, current))
-      connection.current = await connectionApi.update(current, {
-        ...input,
-        clear_credentials: clear,
-      });
-    return connection.current!;
-  };
+  const save = async (values: ConnectionValues) =>
+    (connection.current = await saveConnection(values, connection.current));
 
   const discover = useMutation({
-    mutationFn: async (values: ConnectionValues) =>
-      connectionApi.discover((await saveConnection(values)).id),
+    mutationFn: async (values: ConnectionValues) => connectionApi.discover((await save(values)).id),
     onSuccess: (discovered) => {
       setTools(discovered);
       setPicks(
@@ -106,21 +93,15 @@ export function AddConnectorDrawer({ onClosed }: Props) {
   const create = useMutation({
     mutationFn: async (values: ConnectionValues) => {
       // 发现后可能又改了可见范围或凭据共享授权，先同步到连接
-      const target = await saveConnection(values);
+      const target = await save(values);
       const failures: string[] = [];
       setProgress(0);
       for (const tool of chosen) {
         const { effect, approval } = picks[tool.name];
         try {
-          await toolApi.createMcp({
-            display_name: toolDisplayName(target.name, tool.name),
-            description: descriptionFor(tool),
-            mcp_connection_id: target.id,
-            mcp_tool_name: tool.name,
-            visibility: values.visibility,
-            requires_approval: approval,
-            effect,
-          });
+          await toolApi.createMcp(
+            mcpToolInput(target, tool, { visibility: values.visibility, effect, approval }),
+          );
           added.current = true;
         } catch (error) {
           failures.push(`${tool.name}：${(error as Error).message}`);

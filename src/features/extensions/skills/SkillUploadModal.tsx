@@ -1,3 +1,4 @@
+import { useMutation } from '@tanstack/react-query';
 import { App, Form, Modal, Upload, type UploadFile } from 'antd';
 import type { UploadChangeParam } from 'antd/es/upload';
 import { FileArchive } from 'lucide-react';
@@ -22,32 +23,26 @@ export function SkillUploadModal({ skill, onClosed }: Props) {
   const refresh = useRefreshSkills();
   const [form] = Form.useForm<Values>();
   const [open, setOpen] = useState(true);
-  const [pending, setPending] = useState(false);
 
-  const upload = async ({ file: [{ originFileObj: file }] }: Values) => {
-    if (!file) return;
-    setPending(true);
-    try {
-      if (skill) await uploadVersion(skill, file);
-      else await importSkill(file);
+  const upload = useMutation({
+    mutationFn: (file: File) => (skill ? uploadVersion(skill, file) : importSkill(file)),
+    onSuccess: () => {
       message.success(skill ? '新版本已上传' : '技能已导入');
       setOpen(false);
-    } catch (error) {
-      // 原因显示在文件框下方，重新选择文件后自动清除
-      form.setFields([{ name: 'file', errors: [(error as Error).message] }]);
-    } finally {
-      setPending(false);
       void refresh();
-    }
-  };
+    },
+    // 原因显示在文件框下方，重新选择文件后自动清除
+    onError: (error) => form.setFields([{ name: 'file', errors: [error.message] }]),
+  });
 
-  const confirm = (values: Values) => {
-    if (!skill) return upload(values);
+  const confirm = ({ file: [{ originFileObj: file }] }: Values) => {
+    if (!file) return;
+    if (!skill) return upload.mutate(file);
     modal.confirm({
       title: `覆盖技能“${skill.name}”？`,
       content: '上传后将替换当前内容，使用该技能的 AI员工重新保存后生效。',
       okText: '覆盖',
-      onOk: () => upload(values),
+      onOk: () => upload.mutate(file),
     });
   };
 
@@ -56,7 +51,7 @@ export function SkillUploadModal({ skill, onClosed }: Props) {
       open={open}
       title={skill ? `上传新版本 · ${skill.name}` : '导入技能'}
       okText={skill ? '上传' : '导入'}
-      confirmLoading={pending}
+      confirmLoading={upload.isPending}
       onOk={form.submit}
       onCancel={() => setOpen(false)}
       afterClose={onClosed}

@@ -1,5 +1,5 @@
 import { Checkbox, Form, Input, Radio, Select, Switch } from 'antd';
-import { PendingLabel } from '../ExtensionsLayout';
+import { PendingLabel, visibilityOptions } from '../ExtensionsLayout';
 import type { ConnectionValues } from './connector';
 
 const authOptions = [
@@ -73,13 +73,7 @@ export function ConnectionFields({ editing }: Props) {
       )}
       {/* 停用的连接器不能保存工具设置，重新启用后再调整可见范围 */}
       <Form.Item label="可见范围" name="visibility">
-        <Radio.Group
-          disabled={enabled === false}
-          options={[
-            { value: 'private', label: '仅自己' },
-            { value: 'public', label: '公开' },
-          ]}
-        />
+        <Radio.Group disabled={enabled === false} options={visibilityOptions} />
       </Form.Item>
       {visibility === 'public' && auth === 'bearer' && (
         <Form.Item

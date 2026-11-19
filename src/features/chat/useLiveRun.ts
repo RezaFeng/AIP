@@ -1,6 +1,6 @@
 import { useCallback, useEffect } from 'react';
 import { runApi, type SessionRef } from '@/api/chat';
-import { dropRun, liveRunOf, trackRun } from './liveRuns';
+import { dropRun, liveRunOf, submitting, trackRun } from './liveRuns';
 import { emptyReply } from './reply';
 import { useChatCache } from './queries';
 import { resumeRun, submitMessage, type ChatInput } from './submit';
@@ -32,15 +32,17 @@ export function useLiveRun(session: SessionRef, activeRunId?: string) {
   }, [activeRunId, sessionId, finish]);
 
   const send = useCallback(
-    async (input: ChatInput) => {
-      const stream = await submitMessage({ agent_id: agentId, id: sessionId }, input, {
-        known: cache.thread(sessionId),
-      });
-      trackRun(sessionId, emptyReply(stream.runId), () => stream.frames, finish);
-      // 新提问已保存：刷新历史以显示这一轮，刷新会话列表以更新版本与排序。
-      // 提交已被接受，不必等刷新完成（输入框据此立即清空）
-      void Promise.all([cache.refreshSession(sessionId), cache.refreshConversations()]);
-    },
+    (input: ChatInput) =>
+      submitting(sessionId, async () => {
+        const stream = await submitMessage({ agent_id: agentId, id: sessionId }, input, {
+          known: cache.thread(sessionId),
+        });
+        // 在解除“提交中”之前开始跟随，会话始终处于忙碌状态
+        void trackRun(sessionId, emptyReply(stream.runId), () => stream.frames, finish);
+        // 新提问已保存：刷新历史以显示这一轮，刷新会话列表以更新版本与排序。
+        // 提交已被接受，不必等刷新完成（输入框据此立即清空）
+        void Promise.all([cache.refreshSession(sessionId), cache.refreshConversations()]);
+      }),
     [agentId, sessionId, cache, finish],
   );
 

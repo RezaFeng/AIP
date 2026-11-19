@@ -3,11 +3,13 @@ import { Check, CloudSun, Ellipsis, Globe, Monitor, Plug, Plus } from 'lucide-re
 import { useState } from 'react';
 import { displayName, useCurrentUser } from '@/features/auth/useCurrentUser';
 import { useAction } from '@/hooks/useAction';
+import { matchesKeyword } from '@/utils/search';
 import {
   ExtensionsHeader,
   ResourceCard,
   ResourceFilters,
   ResourceGrid,
+  VisibilityTag,
   type Scope,
 } from '../ExtensionsLayout';
 import { AddConnectorDrawer } from './AddConnectorDrawer';
@@ -65,9 +67,7 @@ export function ConnectorsTab() {
       ) : (
         <ResourceGrid
           items={connectors.filter((c) =>
-            `${c.connection.name} ${c.connection.url}`
-              .toLowerCase()
-              .includes(keyword.trim().toLowerCase()),
+            matchesKeyword(keyword, c.connection.name, c.connection.url),
           )}
           render={(connector) => (
             <ConnectorCard
@@ -90,6 +90,14 @@ interface CardProps {
   onEdit: () => void;
 }
 
+/** 卡片底部状态：停用 > 有工具停用 > 已配置凭据。 */
+function statusOf({ connection, tools }: Connector) {
+  if (!connection.enabled) return '已停用';
+  const disabled = tools.filter((t) => !t.enabled).length;
+  if (disabled) return `${disabled} 个工具已停用`;
+  return connection.has_credentials ? '已配置凭据' : '';
+}
+
 /** 连接器卡片：点击编辑；“…”菜单为编辑与删除。 */
 function ConnectorCard({ connector, onEdit }: CardProps) {
   const { modal } = App.useApp();
@@ -97,14 +105,6 @@ function ConnectorCard({ connector, onEdit }: CardProps) {
   const refresh = useRefreshConnectors();
   const { run } = useAction(refresh);
   const { connection, tools } = connector;
-  const disabled = tools.filter((t) => !t.enabled).length;
-  const status = !connection.enabled
-    ? '已停用'
-    : disabled
-      ? `${disabled} 个工具已停用`
-      : connection.has_credentials
-        ? '已配置凭据'
-        : '';
 
   const remove = () =>
     modal.confirm({
@@ -138,21 +138,13 @@ function ConnectorCard({ connector, onEdit }: CardProps) {
           ? `${tools.length} 个工具：${tools.map((t) => t.mcp_tool_name).join('、')}`
           : '还没有添加工具'
       }
-      meta={[me ? displayName(me) : '', status].filter(Boolean).join(' · ')}
-      tag={
-        connector.visibility === 'public' ? (
-          <Tag color="blue" variant="filled">
-            公开
-          </Tag>
-        ) : (
-          <Tag variant="filled">仅自己</Tag>
-        )
-      }
+      meta={[me ? displayName(me) : '', statusOf(connector)].filter(Boolean).join(' · ')}
+      tag={<VisibilityTag visibility={connector.visibility} />}
     />
   );
 }
 
-/** 共享资源：后端暂无可聚合的共享连接器，按原型展示示例，添加操作提示暂未开放。 */
+/** 共享资源：后端暂无共享连接器，按原型展示示例，添加操作提示暂未开放。 */
 const samples = [
   {
     name: 'PMS 生产管理系统',
@@ -191,7 +183,7 @@ function SharedSamples({ keyword }: { keyword: string }) {
     <>
       <Alert type="info" showIcon title="共享连接器暂未开放，以下为示例。" />
       <ResourceGrid
-        items={samples.filter((s) => s.name.toLowerCase().includes(keyword.trim().toLowerCase()))}
+        items={samples.filter((s) => matchesKeyword(keyword, s.name))}
         render={(sample) => (
           <ResourceCard
             key={sample.name}

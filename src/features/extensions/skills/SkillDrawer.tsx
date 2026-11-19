@@ -2,7 +2,7 @@ import { App, Button, Drawer, Form, Input, Radio, Select, Switch } from 'antd';
 import { useState } from 'react';
 import type { SkillSettings, SkillSummary } from '@/api/extensions';
 import { useAction } from '@/hooks/useAction';
-import { PendingLabel } from '../ExtensionsLayout';
+import { PendingLabel, visibilityOptions } from '../ExtensionsLayout';
 import { changeSettings } from './publish';
 import { useRefreshSkills } from './queries';
 import shared from '@/styles/shared.module.css';
@@ -72,12 +72,7 @@ export function SkillDrawer({ skill, onClosed }: Props) {
           <Switch />
         </Form.Item>
         <Form.Item label="可见范围" name="visibility">
-          <Radio.Group
-            options={[
-              { value: 'private', label: '仅自己' },
-              { value: 'public', label: '公开' },
-            ]}
-          />
+          <Radio.Group options={visibilityOptions} />
         </Form.Item>
         {visibility === 'public' && (
           <Form.Item label={<PendingLabel label="单位授权" />}>

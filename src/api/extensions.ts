@@ -19,16 +19,9 @@ export interface SkillSettings {
   enabled: boolean;
 }
 
-/** 技能草稿：所有修改先进入草稿，发布后成为新版本。 */
+/** 技能草稿：所有修改先进入草稿，发布后成为新版本；修订号用于并发保护。 */
 export interface SkillDraft {
   revision: number;
-  content_hash: string;
-  settings: SkillSettings;
-}
-
-interface SkillWorkspace {
-  draft: SkillDraft | null;
-  versions: { version: number; content_hash: string }[];
 }
 
 /** 工具列表中的条目：别人公开的工具不含连接配置。 */
@@ -126,7 +119,6 @@ export const skillApi = {
   /** 导入为尚未发布的私有技能，草稿修订号为 1。 */
   import: (file: File) =>
     request<SkillSummary>('/skills/packages/import', { method: 'POST', body: zipForm(file) }),
-  workspace: (id: number) => request<SkillWorkspace>(`/skills/${id}/workspace`),
   /** 已有草稿时原样返回；带 fromVersion 时把该版本恢复到草稿。 */
   draft: (id: number, restore?: { fromVersion: number; revision: number }) =>
     request<SkillDraft>(`/skills/${id}/draft`, {

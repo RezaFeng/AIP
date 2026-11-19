@@ -9,7 +9,7 @@ import { ChatActionsContext, type ChatActions } from './chatContext';
 import { ChatHeader } from './ChatHeader';
 import { Composer } from './Composer';
 import { useConversationMenu } from './conversationActions';
-import { liveRunOf, useRunning } from './liveRuns';
+import { isBusy, useRunning } from './liveRuns';
 import { downloadFile } from './download';
 import { MessageList } from './MessageList';
 import { useChatAgents, useChatCache, useSession, useSessionModels, useTurns } from './queries';
@@ -80,8 +80,9 @@ function SessionView({ session }: { session: Session }) {
   // 气泡内的操作经 context 下发，保持引用稳定（不随运行开始、结束而变化）
   const actions = useMemo<ChatActions>(() => {
     const busy = () => {
-      if (liveRunOf(session.id)) message.info('请等待当前回答完成');
-      return Boolean(liveRunOf(session.id));
+      const now = isBusy(session.id);
+      if (now) message.info('请等待当前回答完成');
+      return now;
     };
     return {
       sessionId: session.id,

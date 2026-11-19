@@ -76,7 +76,7 @@ export function Composer(props: Props) {
   const picker = useRef<HTMLInputElement>(null);
   const [text, setText] = useState('');
   const [files, setFiles] = useState<Record<string, Attachment>>({});
-  // 提交要先读取完整历史再开始运行，期间同样视为忙碌：重复提交会带着旧历史被后端拒绝
+  // 本次提交完成前不再提交（会话页另由 liveRuns 登记“提交中”，新对话尚无会话只能靠这里）
   const [submitting, setSubmitting] = useState(false);
   const busy = running || submitting;
   const menu = useComposerMenu(agent, () => picker.current?.click());

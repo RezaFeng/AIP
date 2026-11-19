@@ -5,6 +5,7 @@ import { providerApi, type Model, type Provider } from '@/api/models';
 import { useAction } from '@/hooks/useAction';
 import { ResponsiveTable, type ResponsiveColumn } from '@/components/ResponsiveTable';
 import { formatTime } from '@/utils/format';
+import { matchesKeyword } from '@/utils/search';
 import { failureLabel } from './labels';
 import { useModelAdminCache, useProviderKinds, useProviderTests } from './queries';
 import { TestStatus } from './TestStatus';
@@ -56,9 +57,7 @@ export function ProviderTable({ providers, models, loading, onEdit, onImport }: 
     return { ...base, health: data ? 'healthy' : 'checking' };
   });
   const visible = rows.filter(
-    (r) =>
-      r.name.toLowerCase().includes(keyword.trim().toLowerCase()) &&
-      (health === undefined || r.health === health),
+    (r) => matchesKeyword(keyword, r.name) && (health === undefined || r.health === health),
   );
 
   const { run } = useAction(cache.refreshProviders);

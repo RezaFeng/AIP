@@ -12,6 +12,7 @@ import {
 } from '@/api/models';
 import { breakpoints } from '@/app/breakpoints';
 import { useMinWidth } from '@/hooks/useMediaQuery';
+import { matchesKeyword } from '@/utils/search';
 import { failureLabel } from './labels';
 import { ModelCard } from './ModelCard';
 import { ModelParamsForm } from './ModelParamsForm';
@@ -49,9 +50,7 @@ export function ImportModelsDrawer({ providerId: initialProviderId, onClosed }: 
   });
   const candidates = discovery.data?.models ?? [];
   const selectable = candidates.filter((m) => !m.already_added);
-  const visible = candidates.filter((m) =>
-    `${m.external_id} ${m.display_name}`.toLowerCase().includes(keyword.trim().toLowerCase()),
-  );
+  const visible = candidates.filter((m) => matchesKeyword(keyword, m.external_id, m.display_name));
   const paramsOf = (m: DiscoveredModel) => drafts[m.external_id] ?? defaultParams(m);
 
   const switchProvider = (id: number) => {

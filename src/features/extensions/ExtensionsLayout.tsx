@@ -1,7 +1,8 @@
-import { Button, Input, Pagination, Segmented, Select, Tabs } from 'antd';
+import { Button, Input, Pagination, Segmented, Select, Tabs, Tag } from 'antd';
 import { Search } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { useNavigate } from 'react-router';
+import type { Visibility } from '@/api/extensions';
 import { usePagination } from '@/hooks/usePagination';
 import page from '@/styles/page.module.css';
 import styles from './Extensions.module.css';
@@ -47,6 +48,18 @@ export const PendingLabel = ({ label }: { label: string }) => (
     {label}
     <span className={styles.hint}>暂未开放</span>
   </>
+);
+
+export const visibilityOptions: { value: Visibility; label: string }[] = [
+  { value: 'private', label: '仅自己' },
+  { value: 'public', label: '公开' },
+];
+
+/** 资源卡片上的可见范围标签。 */
+export const VisibilityTag = ({ visibility }: { visibility: Visibility }) => (
+  <Tag color={visibility === 'public' ? 'blue' : undefined} variant="filled">
+    {visibilityOptions.find((o) => o.value === visibility)!.label}
+  </Tag>
 );
 
 export type Scope = 'mine' | 'shared';

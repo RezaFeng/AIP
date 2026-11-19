@@ -17,9 +17,8 @@ import {
   connectionChanged,
   connectionValuesOf,
   declaredEffect,
-  descriptionFor,
+  mcpToolInput,
   TOOL_PAGE_SIZE,
-  toolDisplayName,
   type ConnectionValues,
   type Connector,
 } from './connector';
@@ -60,7 +59,9 @@ export function ConnectorDrawer({ connector, onClosed }: Props) {
   const [busy, setBusy] = useState<Busy>();
   const [remote, setRemote] = useState<DiscoveredTool[]>();
   const { connection } = connector;
+  // 停用的连接器不能调用、修改或发现工具（后端保存工具时须绑定启用的连接）
   const stopped = !connection.enabled;
+  const locked = busy !== undefined || stopped;
 
   const act: Act = async (target, action, done) => {
     setBusy(target);
@@ -110,20 +111,12 @@ export function ConnectorDrawer({ connector, onClosed }: Props) {
   /** 启用远端新工具：绑定该连接，沿用连接器的可见范围。 */
   const enableRemote = (tool: DiscoveredTool) => {
     const effect = declaredEffect(tool);
-    return act(
-      `remote:${tool.name}`,
-      () =>
-        toolApi.createMcp({
-          display_name: toolDisplayName(connection.name, tool.name),
-          description: descriptionFor(tool),
-          mcp_connection_id: connection.id,
-          mcp_tool_name: tool.name,
-          visibility: connector.visibility,
-          requires_approval: effect === 'write',
-          effect,
-        }),
-      '工具已启用',
-    );
+    const input = mcpToolInput(connection, tool, {
+      visibility: connector.visibility,
+      effect,
+      approval: effect === 'write',
+    });
+    return act(`remote:${tool.name}`, () => toolApi.createMcp(input), '工具已启用');
   };
 
   const footer =
@@ -154,7 +147,6 @@ export function ConnectorDrawer({ connector, onClosed }: Props) {
 
   const tools = (
     <section className={styles.toolsPane}>
-      {/* 停用的连接器不能调用、修改或发现工具（后端保存工具时须绑定启用的连接） */}
       {stopped ? (
         <Alert type="warning" showIcon title="连接器已停用，在基础信息中启用后才能调用和修改工具" />
       ) : (
@@ -182,7 +174,7 @@ export function ConnectorDrawer({ connector, onClosed }: Props) {
                   remoteNames && !remoteNames.has(entry.tool.mcp_tool_name ?? ''),
                 )}
                 busy={busy}
-                stopped={stopped}
+                locked={locked}
                 canConfirmReadOnly={isAdmin}
                 onAct={act}
               />
@@ -191,7 +183,7 @@ export function ConnectorDrawer({ connector, onClosed }: Props) {
                 key={entry.tool.name}
                 tool={entry.tool}
                 busy={busy}
-                stopped={stopped}
+                locked={locked}
                 onEnable={() => enableRemote(entry.tool)}
               />
             ),
@@ -230,23 +222,15 @@ interface ToolRowProps {
   /** 最近一次刷新时远端已没有该工具。 */
   removedRemotely: boolean;
   busy?: Busy;
-  /** 连接器已停用：工具不能修改。 */
-  stopped: boolean;
+  /** 有操作进行中或连接器已停用：控件不可用。 */
+  locked: boolean;
   /** 管理员可把未验收的写操作工具确认为只读。 */
   canConfirmReadOnly: boolean;
   onAct: Act;
 }
 
 /** 连接器中的一个工具：读写属性、审批、启停与删除。任一操作进行中时其余控件不可用。 */
-function ToolRow({
-  tool,
-  removedRemotely,
-  busy,
-  stopped,
-  canConfirmReadOnly,
-  onAct,
-}: ToolRowProps) {
-  const locked = busy !== undefined || stopped;
+function ToolRow({ tool, removedRemotely, busy, locked, canConfirmReadOnly, onAct }: ToolRowProps) {
   const uncallable = tool.effect === 'write' && !tool.write_contract_verified;
   const update = (field: 'approval' | 'enabled' | 'effect', changes: ToolChanges, done: string) =>
     onAct(`${tool.id}:${field}`, () => toolApi.update(tool, changes), done);
@@ -332,12 +316,12 @@ function ToolRow({
 interface RemoteToolRowProps {
   tool: DiscoveredTool;
   busy?: Busy;
-  stopped: boolean;
+  locked: boolean;
   onEnable: () => Promise<boolean>;
 }
 
 /** 远端新增、尚未启用的工具：打开“启用”即创建。 */
-function RemoteToolRow({ tool, busy, stopped, onEnable }: RemoteToolRowProps) {
+function RemoteToolRow({ tool, busy, locked, onEnable }: RemoteToolRowProps) {
   return (
     <li className={styles.toolRow} data-disabled>
       <div className={styles.toolInfo}>
@@ -352,7 +336,7 @@ function RemoteToolRow({ tool, busy, stopped, onEnable }: RemoteToolRowProps) {
         label="启用"
         checked={false}
         loading={busy === `remote:${tool.name}`}
-        disabled={busy !== undefined || stopped}
+        disabled={locked}
         onChange={onEnable}
       />
     </li>

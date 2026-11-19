@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
+import { matchesKeyword } from '@/utils/search';
 import { isAssistant } from './assistant';
 import { useConversationMenu } from './conversationActions';
 import { useLiveRuns } from './liveRuns';
@@ -38,9 +39,7 @@ export function ConversationList() {
   const { data = [], isPending } = useConversations(archived);
   const menuFor = useConversationMenu();
 
-  const visible = data.filter((c) =>
-    c.session.title.toLowerCase().includes(keyword.trim().toLowerCase()),
-  );
+  const visible = data.filter((c) => matchesKeyword(keyword, c.session.title));
   const byId = new Map(visible.map((c) => [c.session.id, c]));
   const open = ({ session }: Conversation) => navigate(`/chat/${session.agent_id}/${session.id}`);
 

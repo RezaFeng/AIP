@@ -1,8 +1,8 @@
 import { Button, Dropdown, Empty, Skeleton } from 'antd';
 import { ChevronDown, MessageSquarePlus, Plus, Upload } from 'lucide-react';
 import { useState } from 'react';
-import type { SkillSummary } from '@/api/extensions';
 import { displayName, useCurrentUser } from '@/features/auth/useCurrentUser';
+import { matchesKeyword } from '@/utils/search';
 import { ExtensionsHeader, ResourceFilters, ResourceGrid, type Scope } from '../ExtensionsLayout';
 import { MySkillCard, SharedSkillCard } from './SkillCard';
 import { SkillDrawer } from './SkillDrawer';
@@ -10,9 +10,8 @@ import { SkillUploadModal } from './SkillUploadModal';
 import { useSkills } from './queries';
 import page from '@/styles/page.module.css';
 
-/** 导入新技能、编辑技能，或为某个技能上传新版本。编辑中的技能以 ID 定位，始终读取列表中的最新数据。 */
-type Overlay =
-  { type: 'import' } | { type: 'edit'; id: number } | { type: 'upload'; skill: SkillSummary };
+/** 导入新技能，或编辑某个技能、为它上传新版本。目标技能以 ID 定位，始终读取列表中的最新数据。 */
+type Overlay = { type: 'import' } | { type: 'edit' | 'upload'; id: number };
 
 /** 技能：个人页为我导入的技能，共享资源为他人公开且启用的技能。 */
 export function SkillsTab() {
@@ -23,12 +22,12 @@ export function SkillsTab() {
   const { data: skills = [], isPending } = useSkills();
   const openImport = () => setOverlay({ type: 'import' });
   const close = () => setOverlay(undefined);
-  const editing = overlay?.type === 'edit' ? skills.find((s) => s.id === overlay.id) : undefined;
+  const target = overlay?.type !== 'import' && skills.find((s) => s.id === overlay?.id);
 
   const visible = skills.filter(
     (s) =>
       (scope === 'mine') === (s.owner_id === me?.id) &&
-      `${s.name} ${s.description}`.toLowerCase().includes(keyword.trim().toLowerCase()),
+      matchesKeyword(keyword, s.name, s.description),
   );
 
   return (
@@ -84,7 +83,7 @@ export function SkillsTab() {
                 skill={skill}
                 owner={displayName(me)}
                 onEdit={() => setOverlay({ type: 'edit', id: skill.id })}
-                onUploadVersion={() => setOverlay({ type: 'upload', skill })}
+                onUploadVersion={() => setOverlay({ type: 'upload', id: skill.id })}
               />
             ) : (
               <SharedSkillCard key={skill.id} skill={skill} />
@@ -94,8 +93,8 @@ export function SkillsTab() {
       )}
 
       {overlay?.type === 'import' && <SkillUploadModal onClosed={close} />}
-      {overlay?.type === 'upload' && <SkillUploadModal skill={overlay.skill} onClosed={close} />}
-      {editing && <SkillDrawer skill={editing} onClosed={close} />}
+      {overlay?.type === 'upload' && target && <SkillUploadModal skill={target} onClosed={close} />}
+      {overlay?.type === 'edit' && target && <SkillDrawer skill={target} onClosed={close} />}
     </div>
   );
 }
