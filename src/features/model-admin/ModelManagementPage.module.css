@@ -8,12 +8,12 @@
 }
 
 .inlineTag {
-  margin-inline-start: 8px;
+  margin-inline-start: var(--ant-margin-xs);
 }
 
 .withIcon {
   display: inline-flex;
-  gap: 6px;
+  gap: var(--ant-margin-xs);
   align-items: center;
 }
 
@@ -23,11 +23,11 @@
 
 .facts {
   composes: infoPanel from '@/styles/shared.module.css';
-  margin: 12px 0 0;
+  margin: var(--ant-margin-sm) 0 0;
 }
 
 .empty {
-  padding: 120px 16px;
+  padding: calc(var(--ant-padding-xl) * 4) var(--ant-padding);
 }
 
 .emptyIcon {
@@ -42,7 +42,7 @@
 }
 
 .emptyTitle {
-  margin: 0 0 8px;
+  margin: 0 0 var(--ant-margin-xs);
   /* Empty 的描述区整体为次要文字色，标题恢复正文色 */
   color: var(--ant-color-text);
   font-size: var(--ant-font-size-heading-4);
@@ -52,14 +52,14 @@
 .emptyActions {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: var(--ant-margin);
   align-items: center;
 }
 
 .steps {
   display: flex;
   flex-wrap: wrap;
-  gap: 20px;
+  gap: var(--ant-margin-md);
   justify-content: center;
   padding: 0;
   margin: 0;
@@ -68,7 +68,7 @@
 }
 
 .steps li::before {
-  margin-inline-end: 8px;
+  margin-inline-end: var(--ant-margin-xs);
   font-size: var(--ant-font-size-sm);
   color: var(--ant-color-primary);
   content: '0' counter(step);

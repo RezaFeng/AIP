@@ -14,7 +14,7 @@ import styles from './FileChip.module.css';
 const cardStyles: FileCardProps['styles'] = {
   root: { flex: 1, minWidth: 0 },
   file: { width: '100%', padding: 0, background: 'transparent', overflow: 'visible' },
-  icon: { marginInlineEnd: 10 },
+  icon: { marginInlineEnd: 'var(--ant-margin-sm)' },
   name: { fontWeight: 500 },
   description: { marginBottom: 0, lineHeight: 'var(--ant-line-height-sm)' },
 };

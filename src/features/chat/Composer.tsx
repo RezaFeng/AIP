@@ -180,9 +180,11 @@ export function Composer(props: Props) {
                 color="default"
                 variant="filled"
                 icon={<Folder size={14} />}
+                aria-label="默认工作区"
                 onClick={() => message.info('工作区暂未开放')}
               >
-                默认工作区 <ChevronDown size={14} />
+                <span className={styles.workspaceLabel}>默认工作区</span>
+                <ChevronDown size={14} />
               </Button>
             )}
             <span className={styles.spacer} />

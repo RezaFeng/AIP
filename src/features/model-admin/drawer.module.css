@@ -4,14 +4,14 @@
 
 .test {
   display: flex;
-  gap: 12px;
+  gap: var(--ant-margin-sm);
   align-items: center;
 }
 
 .verified {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: var(--ant-margin-xs);
   align-items: center;
   font-size: var(--ant-font-size-sm);
   color: var(--ant-color-text-secondary);

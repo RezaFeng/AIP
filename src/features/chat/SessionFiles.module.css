@@ -7,10 +7,10 @@
 .toolbar {
   display: flex;
   flex: none;
-  gap: 4px;
+  gap: var(--ant-margin-xxs);
   align-items: center;
   height: 36px;
-  padding: 0 10px 0 18px;
+  padding: 0 var(--ant-padding-sm) 0 var(--ant-padding);
 }
 
 .path {
@@ -24,7 +24,7 @@
 .tree {
   flex: 1;
   min-height: 0;
-  padding: 4px 10px 12px;
+  padding: var(--ant-padding-xxs) var(--ant-padding-sm) var(--ant-padding-sm);
   overflow-y: auto;
 }
 
@@ -39,10 +39,10 @@
 /* 节点自带 4px 内边距，再补 4px 使文字距底色边缘 8px */
 .row {
   display: flex;
-  gap: 8px;
+  gap: var(--ant-margin-xs);
   align-items: center;
   min-height: 34px;
-  padding-inline: 4px;
+  padding-inline: var(--ant-padding-xxs);
 }
 
 .folder {
@@ -72,7 +72,7 @@
 }
 
 .empty {
-  margin-top: 64px;
+  margin-top: calc(var(--ant-margin-xl) * 2);
 }
 
 .footer {
@@ -81,7 +81,7 @@
   align-items: center;
   justify-content: space-between;
   height: 36px;
-  padding: 0 18px;
+  padding: 0 var(--ant-padding);
   font-size: var(--ant-font-size-sm);
   color: var(--ant-color-text-tertiary);
   border-top: 1px solid var(--ant-color-border);

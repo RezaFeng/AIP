@@ -1,17 +1,17 @@
 .list {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: var(--ant-margin-xs);
 }
 
 .chip {
   composes: surface from '@/styles/shared.module.css';
   display: flex;
-  gap: 4px;
+  gap: var(--ant-margin-xxs);
   align-items: center;
   width: 280px;
   max-width: 100%;
-  padding: 8px 8px 8px 10px;
+  padding: var(--ant-padding-xs) var(--ant-padding-xs) var(--ant-padding-xs) var(--ant-padding-sm);
   cursor: pointer;
   background: var(--ant-color-bg-container);
   transition:

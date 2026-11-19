@@ -4,7 +4,7 @@
  */
 .process {
   composes: surface from '@/styles/shared.module.css';
-  margin-bottom: 16px;
+  margin-bottom: var(--ant-margin);
   background: var(--nw-surface-muted);
   transition: border-color var(--ant-motion-duration-mid);
 }
@@ -15,11 +15,11 @@
 
 .summary {
   display: flex;
-  gap: 8px;
+  gap: var(--ant-margin-xs);
   align-items: center;
   width: 100%;
   height: 40px;
-  padding: 0 12px;
+  padding: 0 var(--ant-padding-sm);
   font: inherit;
   font-size: var(--ant-font-size-sm);
   color: var(--ant-color-text-secondary);
@@ -41,7 +41,7 @@
 
 .live {
   display: inline-flex;
-  gap: 6px;
+  gap: var(--ant-margin-xs);
   align-items: center;
   color: var(--ant-color-primary);
 }
@@ -78,14 +78,14 @@
 
 /* ---- 步骤列表：覆盖 ThoughtChain 默认的 16px 外边距与加粗标题 ---- */
 .chain {
-  gap: 4px;
-  padding: 4px 12px 12px;
+  gap: var(--ant-margin-xxs);
+  padding: var(--ant-padding-xxs) var(--ant-padding-sm) var(--ant-padding-sm);
   border-top: 1px solid var(--ant-color-border-secondary);
 }
 
 /* 组件样式以 .ant-thought-chain 为前缀，自定义类名加 .chain 一级以覆盖 */
 .chain .item {
-  gap: 8px;
+  gap: var(--ant-margin-xs);
   align-items: flex-start;
 }
 
@@ -125,14 +125,14 @@
 }
 
 .itemHeader :global(.ant-thought-chain-node-description) {
-  margin: 0 0 4px;
+  margin: 0 0 var(--ant-margin-xxs);
   font-size: var(--ant-font-size-sm);
   line-height: 18px;
   color: var(--ant-color-error);
 }
 
 .chain .itemContent {
-  margin: 4px 0 8px;
+  margin: var(--ant-margin-xxs) 0 var(--ant-margin-xs);
 }
 
 .stepIcon {
@@ -151,7 +151,7 @@
 
 .label {
   display: inline-flex;
-  gap: 8px;
+  gap: var(--ant-margin-xs);
   align-items: baseline;
   font-size: var(--ant-font-size);
   color: var(--ant-color-text);
@@ -166,7 +166,7 @@
   /* 长思考在框内滚动，避免把对话撑得过长 */
   max-height: 240px;
   overflow-y: auto;
-  padding: 8px 12px;
+  padding: var(--ant-padding-xs) var(--ant-padding-sm);
   margin: 0;
   font-size: var(--ant-font-size-sm);
   line-height: 1.75;

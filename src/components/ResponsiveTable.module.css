@@ -23,13 +23,13 @@
   composes: surface from '@/styles/shared.module.css';
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  padding: 16px;
-  margin-bottom: 12px;
+  gap: var(--ant-margin-sm);
+  padding: var(--ant-padding);
+  margin-bottom: var(--ant-margin-sm);
   list-style: none;
 }
 
 .actions {
-  padding-top: 12px;
+  padding-top: var(--ant-padding-sm);
   border-top: 1px solid var(--ant-color-border-secondary);
 }

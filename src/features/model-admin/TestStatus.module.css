@@ -1,7 +1,7 @@
 .testing {
   display: inline-flex;
   flex: none;
-  gap: 6px;
+  gap: var(--ant-margin-xs);
   align-items: center;
   color: var(--ant-color-text-secondary);
 }

@@ -1,9 +1,9 @@
 .indicator {
   display: inline-flex;
-  gap: 6px;
+  gap: var(--ant-margin-xs);
   align-items: center;
   height: 36px;
-  padding: 0 16px;
+  padding: 0 var(--ant-padding);
   font-size: var(--ant-font-size-sm);
   color: var(--ant-color-primary);
   background: var(--nw-surface-muted);

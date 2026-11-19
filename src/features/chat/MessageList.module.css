@@ -12,7 +12,8 @@
 /* 组件样式均以 .ant-bubble(-list) 为前缀，自定义类名同样加 .list 一级以覆盖 */
 .list .scroll {
   box-sizing: border-box;
-  padding: 28px max(16px, calc((100% - var(--nw-content-width)) / 2)) 40px;
+  padding: var(--ant-padding-lg) max(var(--ant-padding), calc((100% - var(--nw-content-width)) / 2))
+    var(--ant-padding-xl);
 }
 
 .bubble {
@@ -36,7 +37,7 @@
 }
 
 .list .question {
-  padding: 10px 16px;
+  padding: var(--ant-padding-sm) var(--ant-padding);
   line-height: 1.7;
   white-space: pre-wrap;
   word-break: break-word;
@@ -45,7 +46,7 @@
 }
 
 .list .questionHeader {
-  margin-bottom: 8px;
+  margin-bottom: var(--ant-margin-xs);
 }
 
 .answer {
@@ -67,13 +68,13 @@
 /* 操作栏：时间、用量与操作按钮同一行 */
 .footer {
   display: flex;
-  gap: 12px;
+  gap: var(--ant-margin-sm);
   align-items: center;
 }
 
 .usage {
   display: inline-flex;
-  gap: 4px;
+  gap: var(--ant-margin-xxs);
   align-items: center;
   font-size: var(--ant-font-size-sm);
   color: var(--ant-color-text-tertiary);
@@ -81,9 +82,9 @@
 
 .answerHeader {
   display: flex;
-  gap: 8px;
+  gap: var(--ant-margin-xs);
   align-items: center;
-  margin-bottom: 10px;
+  margin-bottom: var(--ant-margin-sm);
 }
 
 .avatar {

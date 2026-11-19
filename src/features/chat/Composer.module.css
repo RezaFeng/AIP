@@ -1,6 +1,6 @@
 .footer {
   display: flex;
-  gap: 8px;
+  gap: var(--ant-margin-xs);
   align-items: center;
 }
 
@@ -26,11 +26,11 @@
 /* 内联文件标记：与正文同行，品牌色文字，不打断输入 */
 .token {
   display: inline-flex;
-  gap: 4px;
+  gap: var(--ant-margin-xxs);
   align-items: center;
   max-width: 100%;
   padding: 0 2px;
-  margin-inline-end: 4px;
+  margin-inline-end: var(--ant-margin-xxs);
   color: var(--ant-color-primary);
   white-space: nowrap;
   vertical-align: bottom;
@@ -48,4 +48,11 @@
 .token[data-status='error'] {
   color: var(--ant-color-error);
   text-decoration: line-through;
+}
+
+/* 窄屏时工作区只显示图标，把底栏空间留给模型名 */
+@media (max-width: 767px) {
+  .workspaceLabel {
+    display: none;
+  }
 }

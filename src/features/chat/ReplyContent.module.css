@@ -3,15 +3,15 @@
 }
 
 .note {
-  margin: 8px 0 0;
+  margin: var(--ant-margin-xs) 0 0;
   font-size: var(--ant-font-size-sm);
   color: var(--ant-color-text-tertiary);
 }
 
 .alert {
-  margin-top: 10px;
+  margin-top: var(--ant-margin-sm);
 }
 
 .files {
-  margin-top: 14px;
+  margin-top: var(--ant-margin);
 }

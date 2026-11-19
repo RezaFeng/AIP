@@ -8,15 +8,15 @@
   display: flex;
   flex: 1;
   flex-direction: column;
-  gap: 16px;
+  gap: var(--ant-margin);
   align-items: center;
   justify-content: center;
-  padding: 0 16px 15vh;
+  padding: 0 var(--ant-padding) 15vh;
 }
 
 .greeting {
   display: flex;
-  gap: 12px;
+  gap: var(--ant-margin-sm);
   align-items: center;
   margin: 0;
   font-size: var(--ant-font-size-heading-2);
@@ -39,7 +39,7 @@
 .composer {
   width: 100%;
   max-width: var(--nw-content-width);
-  margin-top: 16px;
+  margin-top: var(--ant-margin);
 }
 
 @media (max-width: 767px) {

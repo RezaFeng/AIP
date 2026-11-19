@@ -1,4 +1,6 @@
 .trigger {
+  /* 窄屏时随输入框底栏收缩，模型名省略显示，而不是撑出输入框 */
+  min-width: 0;
   max-width: 260px;
 }
 
@@ -24,7 +26,7 @@
 
 .row {
   display: flex;
-  gap: 32px;
+  gap: var(--ant-margin-xl);
   justify-content: space-between;
   min-width: 200px;
 }
@@ -35,7 +37,7 @@
 
 .option {
   display: flex;
-  gap: 24px;
+  gap: var(--ant-margin-lg);
   align-items: center;
   justify-content: space-between;
   min-width: 180px;

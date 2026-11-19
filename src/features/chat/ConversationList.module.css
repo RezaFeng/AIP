@@ -1,9 +1,9 @@
 .list {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: var(--ant-margin-sm);
   height: 100%;
-  padding: 24px 12px 12px;
+  padding: var(--ant-padding-lg) var(--ant-padding-sm) var(--ant-padding-sm);
   box-sizing: border-box;
   background: var(--nw-surface-muted);
   border-right: 1px solid var(--ant-color-border);
@@ -16,9 +16,9 @@
 
 .section {
   display: flex;
-  gap: 8px;
+  gap: var(--ant-margin-xs);
   align-items: baseline;
-  padding-inline: 4px;
+  padding-inline: var(--ant-padding-xxs);
   font-size: var(--ant-font-size-sm);
   color: var(--ant-color-text-secondary);
 }
@@ -31,8 +31,8 @@
 .scroll {
   flex: 1;
   min-height: 0;
-  margin-inline: -12px;
-  padding-inline: 12px;
+  margin-inline: calc(-1 * var(--ant-margin-sm));
+  padding-inline: var(--ant-padding-sm);
   overflow-y: auto;
 }
 
@@ -82,5 +82,5 @@
 }
 
 .skeleton {
-  padding: 8px 4px;
+  padding: var(--ant-padding-xs) var(--ant-padding-xxs);
 }

@@ -1,12 +1,12 @@
 .block {
   composes: surface from '@/styles/shared.module.css';
-  margin-block: 12px;
+  margin-block: var(--ant-margin-sm);
   overflow: hidden;
 }
 
 .placeholder {
   display: block;
-  margin-block: 12px;
+  margin-block: var(--ant-margin-sm);
 }
 
 .toolbar {
@@ -14,7 +14,7 @@
   gap: 2px;
   align-items: center;
   height: 40px;
-  padding: 0 8px 0 10px;
+  padding: 0 var(--ant-padding-xs) 0 var(--ant-padding-sm);
   background: var(--nw-surface-muted);
   border-bottom: 1px solid var(--ant-color-border);
 }
@@ -34,7 +34,7 @@
 /* 图表按原始尺寸展示，超高超宽时在框内滚动 */
 .canvas {
   max-height: 640px;
-  padding: 20px;
+  padding: var(--ant-padding-md);
   overflow: auto;
   background: var(--ant-color-bg-container);
 }

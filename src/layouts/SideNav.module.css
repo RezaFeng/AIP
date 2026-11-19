@@ -2,9 +2,9 @@
 .nav {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: var(--ant-margin-sm);
   height: 100%;
-  padding: 24px 8px 16px;
+  padding: var(--ant-padding-lg) var(--ant-padding-xs) var(--ant-padding);
   box-sizing: border-box;
   overflow: hidden;
   background: var(--ant-color-bg-layout);
@@ -12,10 +12,10 @@
 
 .brand {
   display: flex;
-  gap: 8px;
+  gap: var(--ant-margin-xs);
   align-items: center;
   min-height: 32px;
-  padding-inline: 4px;
+  padding-inline: var(--ant-padding-xxs);
 }
 
 .brand[data-collapsed='true'] {
@@ -29,7 +29,7 @@
 }
 
 .badge {
-  padding-inline: 4px;
+  padding-inline: var(--ant-padding-xxs);
 }
 
 .nav :global(.ant-menu-item-selected) {

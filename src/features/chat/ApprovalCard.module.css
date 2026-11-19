@@ -1,9 +1,9 @@
 .card {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 14px 16px;
-  margin-bottom: 12px;
+  gap: var(--ant-margin-sm);
+  padding: var(--ant-padding) var(--ant-padding);
+  margin-bottom: var(--ant-margin-sm);
   background: var(--ant-color-warning-bg);
   border: 1px solid var(--ant-color-warning-border);
   border-radius: var(--ant-border-radius-lg);
@@ -11,24 +11,24 @@
 
 .header {
   display: flex;
-  gap: 8px;
+  gap: var(--ant-margin-xs);
   align-items: center;
   font-weight: 600;
   color: var(--ant-color-warning-text);
 }
 
 .actions {
-  padding-inline-start: 24px;
+  padding-inline-start: var(--ant-padding-lg);
   margin: 0;
 }
 
 .resource {
-  margin-inline-start: 8px;
+  margin-inline-start: var(--ant-margin-xs);
   color: var(--ant-color-text-secondary);
 }
 
 .footer {
   display: flex;
-  gap: 8px;
+  gap: var(--ant-margin-xs);
   justify-content: flex-end;
 }

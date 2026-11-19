@@ -23,16 +23,16 @@
 /* 内边距放在 antd 会测量的列表与右侧操作区上，放在 nav 上会让滚动定位偏差；列表没有语义插槽 */
 .header :global(.ant-tabs-nav-list) {
   align-items: center;
-  padding-inline-start: 8px;
+  padding-inline-start: var(--ant-padding-xs);
 }
 
 .extra {
-  padding-inline: 4px 10px;
+  padding-inline: var(--ant-padding-xxs) var(--ant-padding-sm);
 }
 
 /* 卡片标签自带的背景规则带 .ant-tabs-card 前缀，需同样两级类名才能覆盖悬停色 */
 .tabs .tab {
-  gap: 4px;
+  gap: var(--ant-margin-xxs);
   width: 168px;
   height: 32px;
 }
@@ -93,7 +93,7 @@
 
 .tabLabel {
   display: flex;
-  gap: 6px;
+  gap: var(--ant-margin-xs);
   align-items: center;
   min-width: 0;
   font-size: var(--ant-font-size);

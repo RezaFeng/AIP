@@ -3,7 +3,7 @@
   align-items: center;
   justify-content: center;
   min-height: 100dvh;
-  padding: 16px 16px 64px;
+  padding: var(--ant-padding) var(--ant-padding) calc(var(--ant-padding-xl) * 2);
   box-sizing: border-box;
   background: var(--nw-surface-muted);
 }
@@ -11,10 +11,10 @@
 .panel {
   display: flex;
   flex-direction: column;
-  gap: 28px;
+  gap: var(--ant-margin-lg);
   width: 100%;
   max-width: 420px;
-  padding: 36px;
+  padding: var(--ant-padding-xl);
   box-sizing: border-box;
   background: var(--nw-surface-muted);
   border: 1px solid var(--ant-color-border);
@@ -23,7 +23,7 @@
 .brand {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: var(--ant-margin-sm);
   align-items: center;
 }
 
@@ -42,7 +42,7 @@
 
 /* 组件的前缀间距规则带 affix-wrapper 前缀，加 .panel 一级覆盖 */
 .panel .prefix {
-  margin-inline-end: 9px;
+  margin-inline-end: var(--ant-margin-xs);
   color: var(--ant-color-text-tertiary);
 }
 
@@ -50,7 +50,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 18px;
+  margin-bottom: var(--ant-margin);
 }
 
 .remember {
@@ -70,6 +70,6 @@
 
 @media (max-width: 480px) {
   .panel {
-    padding: 28px 20px;
+    padding: var(--ant-padding-lg) var(--ant-padding-md);
   }
 }

@@ -1,9 +1,9 @@
 .account {
   display: flex;
-  gap: 10px;
+  gap: var(--ant-margin-sm);
   align-items: center;
   width: 100%;
-  padding: 14px 4px 0;
+  padding: var(--ant-padding) var(--ant-padding-xxs) 0;
   font: inherit;
   text-align: start;
   cursor: pointer;

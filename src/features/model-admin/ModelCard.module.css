@@ -1,9 +1,9 @@
 .card {
   composes: surface from '@/styles/shared.module.css';
   display: flex;
-  gap: 12px;
+  gap: var(--ant-margin-sm);
   align-items: center;
-  padding: 14px 16px;
+  padding: var(--ant-padding) var(--ant-padding);
 }
 
 .card[data-checked='true'] {
