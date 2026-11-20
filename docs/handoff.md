@@ -14,7 +14,7 @@
 - 连接器 = 其中启用的全部工具，保存时展开为 `tool_ids`；关联了连接器中任一工具即视为选中该连接器。所选连接器工具合计超过 16 个时保存报错（选项显示工具数，超过 16 的标黄）；browser-mcp 有 17 个工具，issue #3 处理前无法关联，电网调度助手现有配置（browser-mcp 的 7 个只读工具）再次保存前需移除 browser-mcp。他人公开的工具因不知所属连接器，暂不可选（共享连接器待后端）。
 - 版本固定：保存时总是提交 `skill_ids` / `tool_ids`，后端按当前版本重新固定，即“保存即更新到最新版本”（字段旁 tooltip 说明）。后端不返回固定的版本号，无法提示“有新版本”，已记入 backlog。
 - 已关联但停用 / 删除的技能或工具：打开抽屉时剔除并在顶部提示“保存后将移除”（后端不允许保存不可用的关联）。
-- **共享（用户要求 2026-11-20）**：与技能、连接器一致，用“可见范围（仅自己 / 公开）+ 单位授权”；后端 Agent 只有指定用户授权，不做“共享给指定用户”，两项为占位。后端方案草稿 `docs/backend-proposals/agent-visibility.md`，**待用户确认后提 issue**。
+- **共享（用户要求 2026-11-20）**：与技能、连接器一致，用“可见范围（仅自己 / 公开）+ 单位授权”；后端 Agent 只有指定用户授权，不做“共享给指定用户”，两项为占位。已提 [issue #5](https://github.com/ExileLine/y-point/issues/5)（副本 `docs/backend-proposals/agent-visibility.md`）。
 - 回归脚本：`/tmp/pw/agents-e2e2.js`（按连接器选择、超限报错、创建与删除）、`/tmp/pw/agents-e2e.js`（旧版三页，含共享 / 停用流程，需按新表单调整后再用）、`/tmp/pw/agents-extra.js`（不可用能力提示、对话页、nashu_test 视角的共享资源）、`/tmp/pw/agents-mobile.js`；接口小工具 `/tmp/pw/yp.sh METHOD PATH [JSON]`。
 - 新增验证数据：用户 `nashu_test`（ID 2，密码 `NashuTest123456`，role=user，可用于后续共享验证）；测试用的 Agent 5 已删除。测试中停用又启用了工具 15，并重新保存了 Agent 1、3 以固定最新版本。
 
@@ -31,6 +31,8 @@
 | [#1](https://github.com/ExileLine/y-point/issues/1) | MCP 服务连接配置                                                                                                     | 后端 `e03c587` 已实现连接实体，前端已改造（ADR 0003）；剩余项待补评论 |
 | [#2](https://github.com/ExileLine/y-point/issues/2) | AG-UI 提交改用会话版本校验、缓存已结束运行投影                                                                       | 待处理；前端临时用已加载历史提交 + 409 重读重试                       |
 | [#3](https://github.com/ExileLine/y-point/issues/3) | 写操作 MCP 工具未验收幂等契约即不可调用（开审批也不行）；Agent 工具上限 16                                           | 待处理（用户认定为重要 bug）                                          |
+| [#4](https://github.com/ExileLine/y-point/issues/4) | MCP 重构：审批策略决定执行、按连接关联 Agent、Run 内会话复用（#3 根因方案，用户账号提交）                            | 待处理                                                                |
+| [#5](https://github.com/ExileLine/y-point/issues/5) | Agent 可见范围（仅自己 / 公开），技能 / Tool / Agent 统一单位授权，共享资源返回发布者                                | 待处理；前端两项为“暂未开放”占位                                      |
 | 技能（未提）                                        | 脚本未试运行允许发布、启停/公开轻量接口、公开技能返回发布者、删除前引用检查、重名冲突返回已有 ID、显示名称、单位授权 | 验收后提，副本将放 `docs/backend-proposals/skills.md`                 |
 
 另：单次模型超时问题已由上游 `cf5b501` 解决（参考 dsh-desktop 空闲看门狗、Octop 600s 读取超时，均无主对话总时长）。

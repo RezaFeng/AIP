@@ -1,6 +1,6 @@
 # 提案：智能体（Agent）可见范围与技能、Tool 对齐（仅自己 / 公开），并支持按单位授权
 
-> 状态：草稿，待用户确认后提交 issue
+> 状态：已提交为 issue：https://github.com/ExileLine/y-point/issues/5
 > 提出方：南枢前端（nashu-aip）第 7 步“AI员工”开发中发现。y-point 版本 `cf5b501`（2026-11-20 确认上游无更新）。
 
 ## 1. 业务场景
