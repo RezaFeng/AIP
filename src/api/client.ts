@@ -8,6 +8,12 @@ interface Envelope<T> {
   data?: T;
 }
 
+/** 分页接口的返回结构。 */
+export interface Page<T> {
+  items: T[];
+  total: number;
+}
+
 export class ApiError extends Error {
   constructor(
     message: string,

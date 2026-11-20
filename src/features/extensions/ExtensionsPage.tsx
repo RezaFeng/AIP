@@ -1,5 +1,6 @@
 import { Empty } from 'antd';
 import { Navigate, useParams } from 'react-router';
+import { AgentsTab } from './agents/AgentsTab';
 import { ConnectorsTab } from './connectors/ConnectorsTab';
 import { ExtensionsHeader, extensionTabs } from './ExtensionsLayout';
 import { SkillsTab } from './skills/SkillsTab';
@@ -12,6 +13,7 @@ export function ExtensionsPage() {
   if (!active) return <Navigate to="/extensions/connectors" replace />;
   if (active.key === 'connectors') return <ConnectorsTab />;
   if (active.key === 'skills') return <SkillsTab />;
+  if (active.key === 'agents') return <AgentsTab />;
   return (
     <div className={page.page}>
       <ExtensionsHeader tab={active.key} />

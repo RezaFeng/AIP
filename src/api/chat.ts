@@ -1,47 +1,6 @@
 import { XStream } from '@ant-design/x-sdk';
 import type { AGUIEvent, Message as AguiMessage, RunAgentInput } from '@ag-ui/core';
-import { ApiError, authorizedFetch, request, unwrap } from './client';
-
-interface Page<T> {
-  items: T[];
-  total: number;
-}
-
-export type ThinkingMode = 'auto' | 'enabled' | 'disabled';
-
-export interface Agent {
-  id: number;
-  name: string;
-  description: string | null;
-  icon: string | null;
-  welcome_message: string | null;
-  default_model_id: number;
-  thinking_mode: ThinkingMode;
-  skill_ids: number[];
-  tool_ids: number[];
-  knowledge_base_ids: number[];
-  version: number;
-  enabled: boolean;
-}
-
-/** 共享给我的智能体只暴露展示信息。 */
-export type SharedAgent = Pick<
-  Agent,
-  'id' | 'name' | 'description' | 'icon' | 'welcome_message' | 'enabled'
->;
-
-export interface AgentDraft {
-  name: string;
-  description?: string;
-  system_prompt: string;
-  welcome_message?: string;
-  default_model_id: number;
-}
-
-export interface AvailableModel {
-  id: number;
-  display_name: string;
-}
+import { ApiError, authorizedFetch, request, unwrap, type Page } from './client';
 
 export interface Session {
   id: string;
@@ -147,20 +106,6 @@ export interface Artifact {
   media_type: string;
   byte_size: number;
 }
-
-export const agentApi = {
-  listMine: () => request<Page<Agent>>('/agents?page=1&page_size=100').then((p) => p.items),
-  listShared: () => request<SharedAgent[]>('/agents/shared'),
-  get: (id: number) => request<Agent>(`/agents/${id}`),
-  create: (draft: AgentDraft) => request<Agent>('/agents', { method: 'POST', json: draft }),
-  /** 部分更新：只提交需要修改的字段，version 用于乐观锁。 */
-  update: (agent: Pick<Agent, 'id' | 'version'>, changes: Partial<Pick<Agent, 'thinking_mode'>>) =>
-    request<Agent>(`/agents/${agent.id}`, {
-      method: 'PUT',
-      json: { expected_version: agent.version, ...changes },
-    }),
-  availableModels: () => request<AvailableModel[]>('/models/available'),
-};
 
 const sessionPath = (agentId: number, sessionId = '') =>
   `/agents/${agentId}/sessions${sessionId && `/${sessionId}`}`;

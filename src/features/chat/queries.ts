@@ -1,6 +1,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useMemo } from 'react';
-import { agentApi, agUiApi, sessionApi, type Agent, type Session, type Thread } from '@/api/chat';
+import { agentApi, type Agent } from '@/api/agents';
+import { agUiApi, sessionApi, type Session, type Thread } from '@/api/chat';
 import { skillApi, toolApi, toolLabel } from '@/api/extensions';
 import { ensureAssistant, isAssistant } from './assistant';
 import { buildTurns } from './reply';

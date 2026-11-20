@@ -1,0 +1,16 @@
+/* 抽屉顶部的提示（已关联但不可用的技能、工具） */
+.alert {
+  margin-bottom: var(--ant-margin);
+}
+
+/* 数字输入框占满栅格列 */
+.number {
+  width: 100%;
+}
+
+/* 工具树中的工具：名称 + 读写属性 */
+.toolOption {
+  display: inline-flex;
+  gap: var(--ant-margin-xs);
+  align-items: center;
+}

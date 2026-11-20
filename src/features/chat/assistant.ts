@@ -1,4 +1,4 @@
-import { agentApi, type Agent } from '@/api/chat';
+import { agentApi, type Agent } from '@/api/agents';
 
 /** 承载普通对话的私有智能体，按名称识别，见 docs/adr/0001。 */
 const ASSISTANT_NAME = '南枢助手';

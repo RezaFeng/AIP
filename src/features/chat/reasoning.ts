@@ -1,5 +1,5 @@
 import { useQueryClient } from '@tanstack/react-query';
-import { agentApi, type ThinkingMode } from '@/api/chat';
+import { agentApi, type ThinkingMode } from '@/api/agents';
 import { useUiStore, type ReasoningStrength } from '@/layouts/uiStore';
 import { chatKeys, useAgentDetail, type AgentSummary } from './queries';
 
