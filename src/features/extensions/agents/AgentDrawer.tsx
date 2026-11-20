@@ -1,17 +1,17 @@
 import { Alert, App, Button, Drawer, Form, Skeleton, Tabs } from 'antd';
 import { useState } from 'react';
-import type { AvailableModel } from '@/api/agents';
+import type { Agent, AvailableModel } from '@/api/agents';
 import { useAvailableModels } from '@/features/chat/queries';
 import { useAction } from '@/hooks/useAction';
 import { BasicFields, CapabilityFields } from './AgentFields';
-import { agentValuesOf, saveAgent, type AgentValues, type MyAgent } from './agent';
+import { agentValuesOf, saveAgent, type AgentValues } from './agent';
 import { useRefreshAgents, useSelectable, type Selectable } from './queries';
 import shared from '@/styles/shared.module.css';
 import styles from './Agents.module.css';
 
 interface Props {
   /** 不传则为创建。 */
-  current?: MyAgent;
+  current?: Agent;
   onClosed: () => void;
 }
 
@@ -27,7 +27,7 @@ export function AgentDrawer({ current, onClosed }: Props) {
   return (
     <Drawer
       open={open}
-      title={current ? current.agent.name : '创建AI员工'}
+      title={current ? current.name : '创建AI员工'}
       size={640}
       onClose={() => setOpen(false)}
       afterOpenChange={(visible) => !visible && onClosed()}
@@ -66,7 +66,7 @@ export function AgentDrawer({ current, onClosed }: Props) {
 }
 
 interface FormProps {
-  current?: MyAgent;
+  current?: Agent;
   models: AvailableModel[];
   selectable: Selectable;
   pending: boolean;

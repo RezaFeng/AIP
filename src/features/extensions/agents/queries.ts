@@ -7,24 +7,19 @@ import { isAssistant } from '@/features/chat/assistant';
 import { chatKeys } from '@/features/chat/queries';
 import { useConnectors } from '../connectors/queries';
 import { useSkills } from '../skills/queries';
-import type { ConnectorOption, MyAgent } from './agent';
+import type { ConnectorOption } from './agent';
 
 const agentKeys = {
   mine: ['my-agents'],
   shared: ['shared-agents'],
 };
 
-/** 我创建的 AI员工（不含南枢助手）及各自的共享对象。 */
-export function useMyAgents() {
-  return useQuery({
+/** 我创建的 AI员工（不含南枢助手）。 */
+export const useMyAgents = () =>
+  useQuery({
     queryKey: agentKeys.mine,
-    queryFn: async (): Promise<MyAgent[]> => {
-      const agents = (await agentApi.listMine()).filter((a) => !isAssistant(a));
-      const shares = await Promise.all(agents.map((a) => agentApi.shares(a.id)));
-      return agents.map((agent, i) => ({ agent, shares: shares[i] }));
-    },
+    queryFn: () => agentApi.listMine().then((agents) => agents.filter((a) => !isAssistant(a))),
   });
-}
 
 export const useSharedAgents = () =>
   useQuery({ queryKey: agentKeys.shared, queryFn: agentApi.listShared });
@@ -42,14 +37,6 @@ export function useRefreshAgents() {
     [client],
   );
 }
-
-/** 按用户名搜索可共享的用户；不足 2 个字符时不搜索。 */
-export const useShareTargets = (keyword: string) =>
-  useQuery({
-    queryKey: ['share-targets', keyword],
-    queryFn: () => agentApi.shareTargets(keyword),
-    enabled: keyword.length >= 2,
-  });
 
 export interface Selectable {
   mySkills: SkillSummary[];

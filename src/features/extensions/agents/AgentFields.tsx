@@ -1,12 +1,11 @@
-import { Form, Input, Select, Spin, Switch } from 'antd';
-import { useState } from 'react';
+import { Form, Input, Radio, Select, Switch } from 'antd';
 import { MAX_AGENT_SKILLS, MAX_AGENT_TOOLS, type AvailableModel } from '@/api/agents';
-import { PendingLabel } from '../ExtensionsLayout';
+import { PendingLabel, visibilityOptions } from '../ExtensionsLayout';
 import { toolIdsOf, type ConnectorOption } from './agent';
-import { useShareTargets, type Selectable } from './queries';
+import type { Selectable } from './queries';
 import styles from './Agents.module.css';
 
-/** 基础信息：名称、介绍、岗位职责、默认模型、启用与共享。 */
+/** 基础信息：名称、介绍、岗位职责、默认模型、启用与可见范围。 */
 export function BasicFields({ models, editing }: { models: AvailableModel[]; editing: boolean }) {
   return (
     <>
@@ -45,7 +44,6 @@ export function BasicFields({ models, editing }: { models: AvailableModel[]; edi
           placeholder="选择模型"
         />
       </Form.Item>
-      <ShareField />
       {editing && (
         <Form.Item
           label="启用"
@@ -56,35 +54,14 @@ export function BasicFields({ models, editing }: { models: AvailableModel[]; edi
           <Switch />
         </Form.Item>
       )}
+      {/* 与技能、连接器一致的可见范围与单位授权；后端的智能体暂不支持公开，先只读占位 */}
+      <Form.Item label={<PendingLabel label="可见范围" />}>
+        <Radio.Group options={visibilityOptions} value="private" disabled />
+      </Form.Item>
+      <Form.Item label={<PendingLabel label="单位授权" />}>
+        <Select disabled mode="multiple" placeholder="公开后可限定可使用的单位" />
+      </Form.Item>
     </>
-  );
-}
-
-/** 共享给指定用户：按用户名搜索；留空则仅自己可用。 */
-function ShareField() {
-  const [keyword, setKeyword] = useState('');
-  const term = keyword.trim();
-  const { data = [], isFetching } = useShareTargets(term);
-  const notFound =
-    term.length < 2 ? (
-      '输入至少 2 个字符搜索用户名'
-    ) : isFetching ? (
-      <Spin size="small" />
-    ) : (
-      '没有匹配的用户'
-    );
-
-  return (
-    <Form.Item label="共享给" name="shares">
-      <Select
-        mode="multiple"
-        labelInValue
-        showSearch={{ filterOption: false, onSearch: setKeyword }}
-        options={term.length < 2 ? [] : data.map((u) => ({ value: u.user_id, label: u.username }))}
-        notFoundContent={notFound}
-        placeholder="搜索用户名，留空则仅自己可用"
-      />
-    </Form.Item>
   );
 }
 

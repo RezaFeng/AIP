@@ -1,11 +1,10 @@
 import { App, Button, Dropdown, Tag } from 'antd';
 import { Bot, Ellipsis } from 'lucide-react';
 import { useNavigate } from 'react-router';
-import { agentApi, type SharedAgent } from '@/api/agents';
+import { agentApi, type Agent, type SharedAgent } from '@/api/agents';
 import { useAction } from '@/hooks/useAction';
 import { useConnectors } from '../connectors/queries';
-import { ResourceCard } from '../ExtensionsLayout';
-import type { MyAgent } from './agent';
+import { ResourceCard, VisibilityTag } from '../ExtensionsLayout';
 import { useRefreshAgents } from './queries';
 
 const description = (text: string | null) =>
@@ -18,12 +17,12 @@ function useStartChat() {
 }
 
 interface CardProps {
-  item: MyAgent;
+  agent: Agent;
   onEdit: () => void;
 }
 
 /** 我的 AI员工：点击编辑；“…”菜单为开始对话、编辑、删除。 */
-export function MyAgentCard({ item: { agent, shares }, onEdit }: CardProps) {
+export function MyAgentCard({ agent, onEdit }: CardProps) {
   const { modal } = App.useApp();
   const refresh = useRefreshAgents();
   const { run } = useAction(refresh);
@@ -36,7 +35,7 @@ export function MyAgentCard({ item: { agent, shares }, onEdit }: CardProps) {
   const remove = () =>
     modal.confirm({
       title: `删除AI员工“${agent.name}”？`,
-      content: '删除后无法恢复，与它的对话将从列表中移除，共享给他人的也会一并失效。',
+      content: '删除后无法恢复，与它的对话将从列表中移除。',
       okText: '删除',
       okButtonProps: { danger: true },
       onOk: () => run(() => agentApi.remove(agent.id), 'AI员工已删除'),
@@ -72,20 +71,13 @@ export function MyAgentCard({ item: { agent, shares }, onEdit }: CardProps) {
         ...(connectors ? [`连接器 ${connectors.length}`] : []),
         ...(agent.enabled ? [] : ['已停用']),
       ].join(' · ')}
-      tag={
-        shares.length ? (
-          <Tag color="blue" variant="filled" title={shares.map((s) => s.username).join('、')}>
-            共享 {shares.length} 人
-          </Tag>
-        ) : (
-          <Tag variant="filled">仅自己</Tag>
-        )
-      }
+      // 智能体暂不支持公开（可见范围暂未开放），均为仅自己
+      tag={<VisibilityTag visibility="private" />}
     />
   );
 }
 
-/** 他人共享给我的 AI员工：只能对话，看不到配置；共享者信息暂未开放。 */
+/** 他人共享的 AI员工：只能对话，看不到配置；发布者信息暂未开放。 */
 export function SharedAgentCard({ agent }: { agent: SharedAgent }) {
   const startChat = useStartChat();
   return (
@@ -94,8 +86,10 @@ export function SharedAgentCard({ agent }: { agent: SharedAgent }) {
       title={agent.name}
       onOpen={agent.enabled ? () => startChat(agent.id) : undefined}
       description={description(agent.description)}
-      meta="共享者 · 暂未开放"
-      tag={agent.enabled ? undefined : <Tag variant="filled">已停用</Tag>}
+      meta="发布者 · 暂未开放"
+      tag={
+        agent.enabled ? <VisibilityTag visibility="public" /> : <Tag variant="filled">已停用</Tag>
+      }
     />
   );
 }

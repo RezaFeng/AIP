@@ -51,12 +51,6 @@ export interface AvailableModel {
   display_name: string;
 }
 
-/** 获授权使用某个智能体的用户。 */
-export interface AgentShare {
-  user_id: number;
-  username: string;
-}
-
 export const agentApi = {
   listMine: () => request<Page<Agent>>('/agents?page=1&page_size=100').then((p) => p.items),
   listShared: () => request<SharedAgent[]>('/agents/shared'),
@@ -73,12 +67,4 @@ export const agentApi = {
     }),
   remove: (id: number) => request<void>(`/agents/${id}`, { method: 'DELETE' }),
   availableModels: () => request<AvailableModel[]>('/models/available'),
-  shares: (id: number) => request<AgentShare[]>(`/agents/${id}/shares`),
-  /** 按用户名前缀搜索可共享的用户（至少 2 个字符）。 */
-  shareTargets: (query: string) =>
-    request<AgentShare[]>(`/agents/share-targets?query=${encodeURIComponent(query)}`),
-  grant: (id: number, userId: number) =>
-    request<AgentShare>(`/agents/${id}/shares`, { method: 'POST', json: { user_id: userId } }),
-  revoke: (id: number, userId: number) =>
-    request<void>(`/agents/${id}/shares/${userId}`, { method: 'DELETE' }),
 };

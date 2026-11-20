@@ -11,7 +11,7 @@ import page from '@/styles/page.module.css';
 /** 创建 AI员工，或编辑某个 AI员工（以 ID 定位，始终读取列表中的最新数据）。 */
 type Overlay = { type: 'create' } | { type: 'edit'; id: number };
 
-/** AI员工：个人页为我创建的，共享资源为他人共享给我的。 */
+/** AI员工：个人页为我创建的，共享资源为他人共享的。 */
 export function AgentsTab() {
   const [scope, setScope] = useState<Scope>('mine');
   const [keyword, setKeyword] = useState('');
@@ -20,7 +20,7 @@ export function AgentsTab() {
   const shared = useSharedAgents();
   const close = () => setOverlay(undefined);
   const create = () => setOverlay({ type: 'create' });
-  const target = overlay?.type === 'edit' && mine.data?.find((a) => a.agent.id === overlay.id);
+  const target = overlay?.type === 'edit' && mine.data?.find((a) => a.id === overlay.id);
   const matches = (a: { name: string; description: string | null }) =>
     matchesKeyword(keyword, a.name, a.description);
   const filtered = keyword.trim() !== '';
@@ -28,16 +28,16 @@ export function AgentsTab() {
   const content = () => {
     if (scope === 'mine') {
       if (!mine.data) return <Skeleton active />;
-      const items = mine.data.filter((a) => matches(a.agent));
+      const items = mine.data.filter(matches);
       if (!items.length) return <AgentsEmpty filtered={filtered} onCreate={create} />;
       return (
         <ResourceGrid
           items={items}
-          render={(item) => (
+          render={(agent) => (
             <MyAgentCard
-              key={item.agent.id}
-              item={item}
-              onEdit={() => setOverlay({ type: 'edit', id: item.agent.id })}
+              key={agent.id}
+              agent={agent}
+              onEdit={() => setOverlay({ type: 'edit', id: agent.id })}
             />
           )}
         />
@@ -49,7 +49,7 @@ export function AgentsTab() {
       return (
         <Empty
           className={page.empty}
-          description={filtered ? '没有匹配的AI员工' : '暂时还没有其他人共享给你的AI员工'}
+          description={filtered ? '没有匹配的AI员工' : '暂时还没有其他人公开的AI员工'}
         />
       );
     return (

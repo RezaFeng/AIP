@@ -1,10 +1,4 @@
-import { agentApi, type Agent, type AgentConfig, type AgentShare } from '@/api/agents';
-
-/** 共享对象在多选框中以 { value: 用户 ID, label: 用户名 } 表示。 */
-export interface ShareOption {
-  value: number;
-  label: string;
-}
+import { agentApi, type Agent, type AgentConfig } from '@/api/agents';
 
 /** 编辑抽屉的表单值。工具以连接器为单位选择，保存时展开为连接器中启用的全部工具。 */
 export interface AgentValues {
@@ -16,13 +10,6 @@ export interface AgentValues {
   enabled: boolean;
   skill_ids: number[];
   connector_ids: number[];
-  shares: ShareOption[];
-}
-
-/** 我的 AI员工及其共享对象。 */
-export interface MyAgent {
-  agent: Agent;
-  shares: AgentShare[];
 }
 
 /** 可关联的连接器：只含启用的连接及其中启用的工具。 */
@@ -57,21 +44,19 @@ export const toolIdsOf = (connectorIds: number[], connectors: ConnectorOption[])
  * 关联了某个连接器中任一工具即视为选中该连接器；不属于可选连接器的工具（停用、删除）计入 lostTools。
  */
 export function agentValuesOf(
-  current: MyAgent | undefined,
+  agent: Agent | undefined,
   modelId: number | undefined,
   connectors: ConnectorOption[],
 ) {
-  if (!current) {
+  if (!agent) {
     const values: InitialValues = {
       default_model_id: modelId,
       enabled: true,
       skill_ids: [],
       connector_ids: [],
-      shares: [],
     };
     return { values, lostTools: 0 };
   }
-  const { agent, shares } = current;
   const linked = connectors.filter((c) => c.toolIds.some((id) => agent.tool_ids.includes(id)));
   const covered = new Set(linked.flatMap((c) => c.toolIds));
   const values: InitialValues = {
@@ -83,7 +68,6 @@ export function agentValuesOf(
     enabled: agent.enabled,
     skill_ids: agent.skill_ids,
     connector_ids: linked.map((c) => c.id),
-    shares: shares.map((s) => ({ value: s.user_id, label: s.username })),
   };
   return { values, lostTools: agent.tool_ids.filter((id) => !covered.has(id)).length };
 }
@@ -113,39 +97,8 @@ function changesOf(config: EditableConfig, agent: Agent): Partial<AgentConfig> {
   return changes;
 }
 
-/** 按差异授予、撤销共享；逐个执行，失败时继续其余用户，最后汇总报错。 */
-async function syncShares(agentId: number, current: AgentShare[], next: ShareOption[]) {
-  const before = new Set(current.map((s) => s.user_id));
-  const after = new Set(next.map((s) => s.value));
-  const tasks = [
-    ...next
-      .filter((s) => !before.has(s.value))
-      .map((s) => ({ user: s.label, run: () => agentApi.grant(agentId, s.value) })),
-    ...current
-      .filter((s) => !after.has(s.user_id))
-      .map((s) => ({ user: s.username, run: () => agentApi.revoke(agentId, s.user_id) })),
-  ];
-  const failures: string[] = [];
-  for (const task of tasks) {
-    await task.run().catch((error: Error) => failures.push(`${task.user}：${error.message}`));
-  }
-  if (failures.length) {
-    throw new Error(
-      `配置已保存，${failures.length} 位用户的共享设置失败（${failures.join('；')}）`,
-    );
-  }
-}
-
-/** 保存 AI员工：创建或更新配置，再同步共享对象。 */
-export async function saveAgent(
-  values: AgentValues,
-  connectors: ConnectorOption[],
-  current?: MyAgent,
-) {
+/** 保存 AI员工：没有时创建，否则只提交修改的项。 */
+export function saveAgent(values: AgentValues, connectors: ConnectorOption[], current?: Agent) {
   const config = configOf(values, connectors);
-  const saved = current
-    ? await agentApi.update(current.agent, changesOf(config, current.agent))
-    : await agentApi.create(config);
-  await syncShares(saved.id, current?.shares ?? [], values.shares);
-  return saved;
+  return current ? agentApi.update(current, changesOf(config, current)) : agentApi.create(config);
 }
