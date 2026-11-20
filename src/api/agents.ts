@@ -57,16 +57,6 @@ export interface AgentShare {
   username: string;
 }
 
-/** 运行参数的默认值与上限（随部署配置变化）。 */
-export interface RuntimeLimits {
-  default_model_timeout_seconds: number | null;
-  max_model_timeout_seconds: number;
-  default_tool_timeout_seconds: number;
-  max_tool_timeout_seconds: number;
-  default_max_output_tokens: number;
-  max_output_tokens: number;
-}
-
 export const agentApi = {
   listMine: () => request<Page<Agent>>('/agents?page=1&page_size=100').then((p) => p.items),
   listShared: () => request<SharedAgent[]>('/agents/shared'),
@@ -83,7 +73,6 @@ export const agentApi = {
     }),
   remove: (id: number) => request<void>(`/agents/${id}`, { method: 'DELETE' }),
   availableModels: () => request<AvailableModel[]>('/models/available'),
-  runtimeLimits: () => request<RuntimeLimits>('/agents/runtime-limits'),
   shares: (id: number) => request<AgentShare[]>(`/agents/${id}/shares`),
   /** 按用户名前缀搜索可共享的用户（至少 2 个字符）。 */
   shareTargets: (query: string) =>

@@ -3,6 +3,7 @@ import { Bot, Ellipsis } from 'lucide-react';
 import { useNavigate } from 'react-router';
 import { agentApi, type SharedAgent } from '@/api/agents';
 import { useAction } from '@/hooks/useAction';
+import { useConnectors } from '../connectors/queries';
 import { ResourceCard } from '../ExtensionsLayout';
 import type { MyAgent } from './agent';
 import { useRefreshAgents } from './queries';
@@ -27,6 +28,10 @@ export function MyAgentCard({ item: { agent, shares }, onEdit }: CardProps) {
   const refresh = useRefreshAgents();
   const { run } = useAction(refresh);
   const startChat = useStartChat();
+  // 工具以连接器为单位关联：关联了其中任一工具即计入
+  const connectors = useConnectors().data?.filter((c) =>
+    c.tools.some((t) => agent.tool_ids.includes(t.id)),
+  );
 
   const remove = () =>
     modal.confirm({
@@ -64,7 +69,7 @@ export function MyAgentCard({ item: { agent, shares }, onEdit }: CardProps) {
       description={description(agent.description)}
       meta={[
         `技能 ${agent.skill_ids.length}`,
-        `工具 ${agent.tool_ids.length}`,
+        ...(connectors ? [`连接器 ${connectors.length}`] : []),
         ...(agent.enabled ? [] : ['已停用']),
       ].join(' · ')}
       tag={

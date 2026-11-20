@@ -1,22 +1,10 @@
-import { Col, Form, Input, InputNumber, Radio, Row, Select, Spin, Switch, TreeSelect } from 'antd';
+import { Form, Input, Select, Spin, Switch } from 'antd';
 import { useState } from 'react';
-import {
-  MAX_AGENT_SKILLS,
-  MAX_AGENT_TOOLS,
-  type AvailableModel,
-  type RuntimeLimits,
-} from '@/api/agents';
-import { EffectTag } from '../connectors/EffectTag';
+import { MAX_AGENT_SKILLS, MAX_AGENT_TOOLS, type AvailableModel } from '@/api/agents';
 import { PendingLabel } from '../ExtensionsLayout';
+import { toolIdsOf, type ConnectorOption } from './agent';
 import { useShareTargets, type Selectable } from './queries';
 import styles from './Agents.module.css';
-
-const atMost = (max: number, noun: string) => ({
-  validator: (_: unknown, value?: unknown[]) =>
-    (value?.length ?? 0) > max
-      ? Promise.reject(new Error(`最多关联 ${max} 个${noun}`))
-      : Promise.resolve(),
-});
 
 /** 基础信息：名称、介绍、岗位职责、默认模型、启用与共享。 */
 export function BasicFields({ models, editing }: { models: AvailableModel[]; editing: boolean }) {
@@ -100,12 +88,9 @@ function ShareField() {
   );
 }
 
-/** 能力：技能与连接器中的工具（各最多 16 个）；知识库暂未开放。 */
+/** 能力：技能，以及以连接器为单位关联的工具；知识库暂未开放。 */
 export function CapabilityFields({ selectable }: { selectable: Selectable }) {
-  const form = Form.useFormInstance();
-  const skillCount = Form.useWatch<number[] | undefined>('skill_ids', form)?.length ?? 0;
-  const toolCount = Form.useWatch<number[] | undefined>('tool_ids', form)?.length ?? 0;
-  const { mySkills, sharedSkills, toolGroups } = selectable;
+  const { mySkills, sharedSkills, connectors } = selectable;
   const skillOption = (s: (typeof mySkills)[number]) => ({
     value: s.id,
     label: s.name,
@@ -115,10 +100,17 @@ export function CapabilityFields({ selectable }: { selectable: Selectable }) {
   return (
     <>
       <Form.Item
-        label={`技能（${skillCount}/${MAX_AGENT_SKILLS}）`}
+        label="技能"
         name="skill_ids"
         tooltip="保存时使用所选技能的最新版本。"
-        rules={[atMost(MAX_AGENT_SKILLS, '技能')]}
+        rules={[
+          {
+            validator: (_, value?: number[]) =>
+              (value?.length ?? 0) > MAX_AGENT_SKILLS
+                ? Promise.reject(new Error(`最多关联 ${MAX_AGENT_SKILLS} 个技能`))
+                : Promise.resolve(),
+          },
+        ]}
       >
         <Select
           mode="multiple"
@@ -132,34 +124,39 @@ export function CapabilityFields({ selectable }: { selectable: Selectable }) {
         />
       </Form.Item>
       <Form.Item
-        label={`工具（${toolCount}/${MAX_AGENT_TOOLS}）`}
-        name="tool_ids"
-        tooltip="按连接器选择工具，保存时使用工具的最新配置。"
-        rules={[atMost(MAX_AGENT_TOOLS, '工具')]}
+        label="连接器"
+        name="connector_ids"
+        tooltip="AI员工可以调用所选连接器中启用的全部工具，保存时使用工具的最新配置。"
+        rules={[
+          {
+            validator: (_, value?: number[]) => {
+              const count = toolIdsOf(value ?? [], connectors).length;
+              return count > MAX_AGENT_TOOLS
+                ? Promise.reject(
+                    new Error(`所选连接器共 ${count} 个工具，最多 ${MAX_AGENT_TOOLS} 个`),
+                  )
+                : Promise.resolve();
+            },
+          },
+        ]}
       >
-        <TreeSelect
-          treeCheckable
-          showCheckedStrategy={TreeSelect.SHOW_CHILD}
+        <Select
+          mode="multiple"
           allowClear
-          maxTagCount="responsive"
-          showSearch={{ treeNodeFilterProp: 'label' }}
-          treeNodeLabelProp="label"
-          placeholder={toolGroups.length ? '选择连接器中的工具' : '还没有可用的工具'}
-          treeData={toolGroups.map((group) => ({
-            value: group.key,
-            label: group.title,
-            title: group.title,
-            children: group.tools.map((tool) => ({
-              value: tool.id,
-              label: tool.label,
-              title: (
-                <span className={styles.toolOption} title={tool.description}>
-                  {tool.label}
-                  {tool.effect && <EffectTag effect={tool.effect} />}
-                </span>
-              ),
-            })),
-          }))}
+          showSearch={{ optionFilterProp: 'label' }}
+          placeholder={connectors.length ? '选择连接器' : '还没有可用的连接器'}
+          options={connectors.map(connectorOption)}
+          optionRender={(option) => (
+            <span className={styles.connectorOption}>
+              {option.label}
+              <span
+                className={styles.toolCount}
+                data-over={option.data.toolIds.length > MAX_AGENT_TOOLS}
+              >
+                {option.data.toolIds.length} 个工具
+              </span>
+            </span>
+          )}
         />
       </Form.Item>
       <Form.Item label={<PendingLabel label="知识库" />}>
@@ -169,101 +166,10 @@ export function CapabilityFields({ selectable }: { selectable: Selectable }) {
   );
 }
 
-const half = { xs: 24, sm: 12 };
-
-/** 高级设置：思考模式、温度、输出与超时、每轮调用上限。 */
-export function AdvancedFields({ limits }: { limits: RuntimeLimits }) {
-  return (
-    <>
-      <Form.Item label="思考模式" name="thinking_mode" tooltip="对话中也可以随时切换。">
-        <Radio.Group
-          options={[
-            { value: 'auto', label: '自动' },
-            { value: 'enabled', label: '开启' },
-            { value: 'disabled', label: '关闭' },
-          ]}
-        />
-      </Form.Item>
-      <Row gutter={16}>
-        <Col {...half}>
-          <Form.Item
-            label="温度"
-            name="temperature"
-            tooltip="越低回答越稳定，越高越有变化。"
-            rules={[{ required: true }]}
-          >
-            <InputNumber className={styles.number} min={0} max={2} step={0.1} precision={2} />
-          </Form.Item>
-        </Col>
-        <Col {...half}>
-          <Form.Item label="单次最大输出" name="max_output_tokens">
-            <InputNumber
-              className={styles.number}
-              min={1}
-              max={limits.max_output_tokens}
-              precision={0}
-              suffix="Token"
-              placeholder="由模型服务决定"
-            />
-          </Form.Item>
-        </Col>
-        <Col {...half}>
-          <Form.Item label="单次生成超时" name="model_timeout_seconds">
-            <InputNumber
-              className={styles.number}
-              min={1}
-              max={limits.max_model_timeout_seconds}
-              precision={0}
-              suffix="秒"
-              placeholder="不限制"
-            />
-          </Form.Item>
-        </Col>
-        <Col {...half}>
-          <Form.Item label="单次工具超时" name="tool_timeout_seconds" rules={[{ required: true }]}>
-            <InputNumber
-              className={styles.number}
-              min={1}
-              max={limits.max_tool_timeout_seconds}
-              precision={0}
-              suffix="秒"
-            />
-          </Form.Item>
-        </Col>
-        <Col {...half}>
-          <Form.Item label="每轮模型调用上限" name="max_model_calls">
-            <InputNumber
-              className={styles.number}
-              min={1}
-              max={100}
-              precision={0}
-              placeholder="不限制"
-            />
-          </Form.Item>
-        </Col>
-        <Col {...half}>
-          <Form.Item label="每轮工具调用上限" name="max_tool_calls">
-            <InputNumber
-              className={styles.number}
-              min={1}
-              max={100}
-              precision={0}
-              placeholder="不限制"
-            />
-          </Form.Item>
-        </Col>
-        <Col {...half}>
-          <Form.Item label="每轮 Token 上限" name="max_total_tokens">
-            <InputNumber
-              className={styles.number}
-              min={1}
-              max={10_000_000}
-              precision={0}
-              placeholder="不限制"
-            />
-          </Form.Item>
-        </Col>
-      </Row>
-    </>
-  );
-}
+/** 没有启用工具的连接器不可选；工具数超过上限的仍可选（以便移除已关联的），保存时校验。 */
+const connectorOption = (connector: ConnectorOption) => ({
+  value: connector.id,
+  label: connector.name,
+  toolIds: connector.toolIds,
+  disabled: connector.toolIds.length === 0,
+});

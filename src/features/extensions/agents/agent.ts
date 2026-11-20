@@ -1,5 +1,4 @@
-import type { Agent, AgentConfig, AgentShare, RuntimeLimits, ThinkingMode } from '@/api/agents';
-import { agentApi } from '@/api/agents';
+import { agentApi, type Agent, type AgentConfig, type AgentShare } from '@/api/agents';
 
 /** 共享对象在多选框中以 { value: 用户 ID, label: 用户名 } 表示。 */
 export interface ShareOption {
@@ -7,7 +6,7 @@ export interface ShareOption {
   label: string;
 }
 
-/** 编辑抽屉的表单值：数值输入框清空时为 null，对应“不限制”或“由模型服务决定”。 */
+/** 编辑抽屉的表单值。工具以连接器为单位选择，保存时展开为连接器中启用的全部工具。 */
 export interface AgentValues {
   name: string;
   description?: string;
@@ -16,16 +15,8 @@ export interface AgentValues {
   default_model_id: number;
   enabled: boolean;
   skill_ids: number[];
-  tool_ids: number[];
+  connector_ids: number[];
   shares: ShareOption[];
-  thinking_mode: ThinkingMode;
-  temperature: number;
-  max_output_tokens: number | null;
-  model_timeout_seconds: number | null;
-  tool_timeout_seconds: number;
-  max_model_calls: number | null;
-  max_tool_calls: number | null;
-  max_total_tokens: number | null;
 }
 
 /** 我的 AI员工及其共享对象。 */
@@ -34,33 +25,56 @@ export interface MyAgent {
   shares: AgentShare[];
 }
 
-export const shareOptions = (shares: AgentShare[]): ShareOption[] =>
-  shares.map((s) => ({ value: s.user_id, label: s.username }));
+/** 可关联的连接器：只含启用的连接及其中启用的工具。 */
+export interface ConnectorOption {
+  id: number;
+  name: string;
+  toolIds: number[];
+}
 
-/** 编辑时取当前配置（不可用的技能、工具由调用方剔除）；创建时使用平台默认值。 */
+/** 抽屉中可编辑的配置；其余运行参数沿用平台默认值或原有设置。 */
+type EditableConfig = Pick<
+  AgentConfig,
+  | 'name'
+  | 'description'
+  | 'system_prompt'
+  | 'welcome_message'
+  | 'default_model_id'
+  | 'enabled'
+  | 'skill_ids'
+  | 'tool_ids'
+>;
+
+/** 表单初始值：技能列表总是存在（打开时需剔除不可用的）。 */
+type InitialValues = Partial<AgentValues> & Pick<AgentValues, 'skill_ids'>;
+
+/** 所选连接器中的全部工具。 */
+export const toolIdsOf = (connectorIds: number[], connectors: ConnectorOption[]) =>
+  connectors.filter((c) => connectorIds.includes(c.id)).flatMap((c) => c.toolIds);
+
+/**
+ * 表单初始值：编辑时取当前配置，创建时为空白配置。
+ * 关联了某个连接器中任一工具即视为选中该连接器；不属于可选连接器的工具（停用、删除）计入 lostTools。
+ */
 export function agentValuesOf(
   current: MyAgent | undefined,
-  defaults: { modelId?: number; limits: RuntimeLimits },
-): Partial<AgentValues> & Pick<AgentValues, 'skill_ids' | 'tool_ids'> {
+  modelId: number | undefined,
+  connectors: ConnectorOption[],
+) {
   if (!current) {
-    return {
-      default_model_id: defaults.modelId,
+    const values: InitialValues = {
+      default_model_id: modelId,
       enabled: true,
       skill_ids: [],
-      tool_ids: [],
+      connector_ids: [],
       shares: [],
-      thinking_mode: 'auto',
-      temperature: 1,
-      max_output_tokens: defaults.limits.default_max_output_tokens,
-      model_timeout_seconds: defaults.limits.default_model_timeout_seconds,
-      tool_timeout_seconds: defaults.limits.default_tool_timeout_seconds,
-      max_model_calls: null,
-      max_tool_calls: null,
-      max_total_tokens: null,
     };
+    return { values, lostTools: 0 };
   }
   const { agent, shares } = current;
-  return {
+  const linked = connectors.filter((c) => c.toolIds.some((id) => agent.tool_ids.includes(id)));
+  const covered = new Set(linked.flatMap((c) => c.toolIds));
+  const values: InitialValues = {
     name: agent.name,
     description: agent.description ?? undefined,
     system_prompt: agent.system_prompt,
@@ -68,23 +82,16 @@ export function agentValuesOf(
     default_model_id: agent.default_model_id,
     enabled: agent.enabled,
     skill_ids: agent.skill_ids,
-    tool_ids: agent.tool_ids,
-    shares: shareOptions(shares),
-    thinking_mode: agent.thinking_mode,
-    temperature: Number(agent.temperature),
-    max_output_tokens: agent.max_output_tokens,
-    model_timeout_seconds: agent.model_timeout_seconds,
-    tool_timeout_seconds: agent.tool_timeout_seconds,
-    max_model_calls: agent.max_model_calls,
-    max_tool_calls: agent.max_tool_calls,
-    max_total_tokens: agent.max_total_tokens,
+    connector_ids: linked.map((c) => c.id),
+    shares: shares.map((s) => ({ value: s.user_id, label: s.username })),
   };
+  return { values, lostTools: agent.tool_ids.filter((id) => !covered.has(id)).length };
 }
 
 const text = (value?: string) => value?.trim() || null;
 
 /** 表单值转为接口配置。技能与工具总是一并提交，保存时按其当前版本重新固定。 */
-export const agentConfigOf = (values: AgentValues): AgentConfig => ({
+const configOf = (values: AgentValues, connectors: ConnectorOption[]): EditableConfig => ({
   name: values.name.trim(),
   description: text(values.description),
   system_prompt: values.system_prompt.trim(),
@@ -92,22 +99,14 @@ export const agentConfigOf = (values: AgentValues): AgentConfig => ({
   default_model_id: values.default_model_id,
   enabled: values.enabled,
   skill_ids: values.skill_ids,
-  tool_ids: values.tool_ids,
-  thinking_mode: values.thinking_mode,
-  temperature: values.temperature.toFixed(2),
-  max_output_tokens: values.max_output_tokens,
-  model_timeout_seconds: values.model_timeout_seconds,
-  tool_timeout_seconds: values.tool_timeout_seconds,
-  max_model_calls: values.max_model_calls,
-  max_tool_calls: values.max_tool_calls,
-  max_total_tokens: values.max_total_tokens,
+  tool_ids: toolIdsOf(values.connector_ids, connectors),
 });
 
 /** 只提交与当前配置不同的项；技能与工具始终提交，以便更新到最新版本。 */
-function changesOf(config: AgentConfig, agent: Agent): Partial<AgentConfig> {
+function changesOf(config: EditableConfig, agent: Agent): Partial<AgentConfig> {
   const changes: Partial<AgentConfig> = { skill_ids: config.skill_ids, tool_ids: config.tool_ids };
-  for (const key of Object.keys(config) as (keyof AgentConfig)[]) {
-    if (config[key] !== agent[key] && key !== 'skill_ids' && key !== 'tool_ids') {
+  for (const key of Object.keys(config) as (keyof EditableConfig)[]) {
+    if (key !== 'skill_ids' && key !== 'tool_ids' && config[key] !== agent[key]) {
       Object.assign(changes, { [key]: config[key] });
     }
   }
@@ -138,8 +137,12 @@ async function syncShares(agentId: number, current: AgentShare[], next: ShareOpt
 }
 
 /** 保存 AI员工：创建或更新配置，再同步共享对象。 */
-export async function saveAgent(values: AgentValues, current?: MyAgent) {
-  const config = agentConfigOf(values);
+export async function saveAgent(
+  values: AgentValues,
+  connectors: ConnectorOption[],
+  current?: MyAgent,
+) {
+  const config = configOf(values, connectors);
   const saved = current
     ? await agentApi.update(current.agent, changesOf(config, current.agent))
     : await agentApi.create(config);

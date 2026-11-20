@@ -3,14 +3,18 @@
   margin-bottom: var(--ant-margin);
 }
 
-/* 数字输入框占满栅格列 */
-.number {
-  width: 100%;
+/* 连接器选项：名称在左，工具数在右 */
+.connectorOption {
+  display: flex;
+  gap: var(--ant-margin-xs);
+  justify-content: space-between;
 }
 
-/* 工具树中的工具：名称 + 读写属性 */
-.toolOption {
-  display: inline-flex;
-  gap: var(--ant-margin-xs);
-  align-items: center;
+.toolCount {
+  color: var(--ant-color-text-tertiary);
+}
+
+/* 单个连接器的工具数已超过 AI员工的上限 */
+.toolCount[data-over='true'] {
+  color: var(--ant-color-warning);
 }
