@@ -1,9 +1,10 @@
-import { Button, ConfigProvider, Tabs, Tooltip } from 'antd';
-import { FolderOpen, PanelRightClose } from 'lucide-react';
+import { FolderOpen, LoaderCircle, PanelRightClose, X } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useState, type ReactNode } from 'react';
 import type { FileRef } from '@/api/chat';
 import { FileTypeIcon } from '@/components/fileType';
-import styles from './Workspace.module.css';
+import { Button } from '@/components/ui/button';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { cn } from '@/lib/utils';
 
 /** 预览引擎体积大，不进入首屏包；文件栏打开后空闲时预取，点击文件时无需再等待代码加载。 */
 const loadPreview = () => import('./FilePreview');
@@ -67,19 +68,6 @@ export function useWorkspaceTabs() {
 
 type WorkspaceTabs = ReturnType<typeof useWorkspaceTabs>;
 
-/** 胶囊式标签：透明底、紧凑内边距（高度见样式）。 */
-const tabsTheme = {
-  components: {
-    Tabs: {
-      cardBg: 'transparent',
-      cardPaddingSM: '0 4px 0 10px',
-    },
-  },
-};
-
-/** 卡片标签默认带边框、仅上方圆角，且选择器层级较深；语义样式以内联方式覆盖。 */
-const tabItemStyle = { border: 0, borderRadius: 'var(--ant-border-radius-lg)' };
-
 interface Props {
   tabs: WorkspaceTabs;
   files: ReactNode;
@@ -97,71 +85,93 @@ export function Workspace({ tabs, files, onDownload }: Props) {
       ? [
           {
             key: FILES_TAB,
-            label: (
-              <TabLabel icon={<FolderOpen size={16} className={styles.folder} />} text="文件" />
-            ),
-            children: files,
+            label: '文件',
+            icon: <FolderOpen className="size-4 text-[var(--nw-folder)]" />,
+            content: files,
           },
         ]
       : []),
     ...tabs.previews.map((file) => ({
       key: file.artifact_id,
-      label: <TabLabel icon={<FileTypeIcon name={file.filename} />} text={file.filename} />,
-      children: (
-        <Suspense>
+      label: file.filename,
+      icon: <FileTypeIcon name={file.filename} />,
+      content: (
+        <Suspense
+          fallback={
+            <div className="grid h-full place-items-center bg-[#eef1f6]">
+              <LoaderCircle className="size-6 animate-spin text-primary" />
+            </div>
+          }
+        >
           <FilePreview file={file} onDownload={onDownload} />
         </Suspense>
       ),
     })),
   ];
 
-  return (
-    <aside className={styles.workspace}>
-      <ConfigProvider theme={tabsTheme}>
-        <Tabs
-          type="editable-card"
-          hideAdd
-          size="small"
-          tabBarGutter={2}
-          className={styles.tabs}
-          classNames={{
-            header: styles.header,
-            item: styles.tab,
-            remove: styles.remove,
-            body: styles.body,
-            content: styles.pane,
-          }}
-          styles={{ item: tabItemStyle }}
-          activeKey={tabs.active}
-          onChange={tabs.setActive}
-          onEdit={(key, action) => action === 'remove' && tabs.close(String(key))}
-          items={items}
-          tabBarExtraContent={{
-            right: (
-              <div className={styles.extra}>
-                <Tooltip title="收起文件栏">
-                  <Button
-                    type="text"
-                    size="small"
-                    icon={<PanelRightClose size={16} />}
-                    onClick={tabs.collapse}
-                    aria-label="收起文件栏"
-                  />
-                </Tooltip>
-              </div>
-            ),
-          }}
-        />
-      </ConfigProvider>
-    </aside>
-  );
-}
+  const activeItem = items.find((item) => item.key === tabs.active) ?? items[0];
 
-function TabLabel({ icon, text }: { icon: ReactNode; text: string }) {
   return (
-    <span className={styles.tabLabel} title={text}>
-      {icon}
-      <span className={styles.tabText}>{text}</span>
-    </span>
+    <aside className="flex h-full flex-col border-l border-border bg-background">
+      <header className="flex h-11 shrink-0 items-center gap-1 border-b border-border bg-[var(--nw-surface-muted)] px-2">
+        <div
+          role="tablist"
+          aria-label="工作区标签页"
+          className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
+        >
+          {items.map((item) => {
+            const isActive = item.key === activeItem?.key;
+            return (
+              <div
+                key={item.key}
+                className={cn(
+                  'group flex h-8 max-w-[180px] shrink-0 items-center gap-1 rounded-md pr-1 pl-2.5 text-xs transition-colors',
+                  isActive
+                    ? 'bg-background font-medium text-foreground shadow-xs'
+                    : 'text-muted-foreground hover:bg-accent/60 hover:text-foreground',
+                )}
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  title={item.label}
+                  onClick={() => tabs.setActive(item.key)}
+                  className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 outline-none"
+                >
+                  {item.icon}
+                  <span className="truncate">{item.label}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => tabs.close(item.key)}
+                  aria-label={`关闭 ${item.label}`}
+                  className="cursor-pointer rounded-xs p-0.5 text-muted-foreground opacity-65 transition-opacity hover:bg-accent hover:text-foreground group-hover:opacity-100"
+                >
+                  <X className="size-3" />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              onClick={tabs.collapse}
+              aria-label="收起文件栏"
+            >
+              <PanelRightClose className="size-4" />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>收起文件栏</TooltipContent>
+        </Tooltip>
+      </header>
+
+      <div className="min-h-0 flex-1">{activeItem?.content}</div>
+    </aside>
   );
 }

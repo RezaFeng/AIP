@@ -1,11 +1,11 @@
-import { Drawer, Splitter } from 'antd';
-import { createContext, useContext, useState } from 'react';
+import { createContext, useContext, useRef, useState } from 'react';
 import { Outlet, useLocation } from 'react-router';
 import { breakpoints } from '@/app/breakpoints';
+import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from '@/components/ui/resizable';
+import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { useUiStore } from '@/layouts/uiStore';
 import { ConversationList } from './ConversationList';
-import styles from './ChatPage.module.css';
 
 interface ChatLayout {
   /** 会话列表不可见时（窄屏抽屉或宽屏收起）由页面头部按钮打开。 */
@@ -23,6 +23,7 @@ export function ChatPage() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const { pathname } = useLocation();
   const [lastPath, setLastPath] = useState(pathname);
+  const widthRef = useRef(chatPanels.conversations);
   if (pathname !== lastPath) {
     setLastPath(pathname);
     setDrawerOpen(false);
@@ -31,19 +32,21 @@ export function ChatPage() {
   if (!isLaptopUp) {
     return (
       <ChatLayoutContext.Provider value={{ openConversations: () => setDrawerOpen(true) }}>
-        <div className={styles.page}>
+        <div className="h-full min-h-0">
           <Outlet />
         </div>
-        <Drawer
-          open={drawerOpen}
-          onClose={() => setDrawerOpen(false)}
-          placement="left"
-          size={300}
-          closable={false}
-          styles={{ body: { padding: 0 } }}
-        >
-          <ConversationList />
-        </Drawer>
+        <Sheet open={drawerOpen} onOpenChange={setDrawerOpen}>
+          <SheetContent
+            side="left"
+            showCloseButton={false}
+            style={{ width: 300 }}
+            className="max-w-full gap-0 p-0"
+          >
+            <SheetTitle className="sr-only">对话列表</SheetTitle>
+            <SheetDescription className="sr-only">查看、搜索并切换历史对话</SheetDescription>
+            <ConversationList />
+          </SheetContent>
+        </Sheet>
       </ChatLayoutContext.Provider>
     );
   }
@@ -52,7 +55,7 @@ export function ChatPage() {
   if (conversationsHidden) {
     return (
       <ChatLayoutContext.Provider value={{ openConversations: toggleConversations }}>
-        <div className={styles.page}>
+        <div className="h-full min-h-0">
           <Outlet />
         </div>
       </ChatLayoutContext.Provider>
@@ -60,16 +63,26 @@ export function ChatPage() {
   }
 
   return (
-    <Splitter
-      className={styles.page}
-      onResizeEnd={([conversations]) => resizeChatPanel('conversations', conversations)}
+    <ResizablePanelGroup
+      orientation="horizontal"
+      className="h-full min-h-0"
+      onLayoutChanged={() => resizeChatPanel('conversations', widthRef.current)}
     >
-      <Splitter.Panel defaultSize={chatPanels.conversations} min={220} max={360}>
+      <ResizablePanel
+        id="conversations"
+        defaultSize={chatPanels.conversations}
+        minSize={220}
+        maxSize={360}
+        onResize={(size) => {
+          widthRef.current = size.inPixels;
+        }}
+      >
         <ConversationList />
-      </Splitter.Panel>
-      <Splitter.Panel min={480}>
+      </ResizablePanel>
+      <ResizableHandle />
+      <ResizablePanel id="chat-outlet" minSize={480}>
         <Outlet />
-      </Splitter.Panel>
-    </Splitter>
+      </ResizablePanel>
+    </ResizablePanelGroup>
   );
 }

@@ -1,10 +1,19 @@
-import { Button, Dropdown, Empty, Tooltip, Tree } from 'antd';
-import { Download, Eye, FolderClosed, FolderOpen, RefreshCw } from 'lucide-react';
+import { ChevronDown, Download, Eye, FolderClosed, FolderOpen, RefreshCw } from 'lucide-react';
 import { useState } from 'react';
 import type { FileRef } from '@/api/chat';
+import { EmptyState } from '@/components/EmptyState';
 import { FileTypeIcon } from '@/components/fileType';
+import { Button } from '@/components/ui/button';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuTrigger,
+} from '@/components/ui/context-menu';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { cn } from '@/lib/utils';
 import { formatBytes } from '@/utils/format';
-import styles from './SessionFiles.module.css';
 
 interface Props {
   title: string;
@@ -17,121 +26,127 @@ interface Props {
   onDownload: (file: FileRef) => void;
 }
 
-interface Node {
-  key: string;
-  title: string;
-  file?: FileRef;
-  count?: number;
-  disabled?: boolean;
-  children?: Node[];
-}
-
 /** 文件栏“文件”标签页：用户上传的附件与 AI 生成的交付物。单击在新标签中预览，右键可下载。 */
 export function SessionFiles(props: Props) {
   const { title, uploads, generated, selectedId, refreshing, onRefresh, onPreview, onDownload } =
     props;
-  const treeData: Node[] = [
+  const groups = [
     { key: 'generated', title: 'AI生成的', files: generated },
     { key: 'uploads', title: '我上传的', files: uploads },
-  ]
-    .filter((group) => group.files.length)
-    .map(({ key, title, files }) => ({
-      key,
-      title,
-      count: files.length,
-      children: files.map((file) => ({
-        key: file.artifact_id,
-        title: file.filename,
-        file,
-        disabled: !file.available,
-      })),
-    }));
-  const [expanded, setExpanded] = useState<string[]>(['generated', 'uploads']);
+  ].filter((group) => group.files.length > 0);
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({
+    generated: true,
+    uploads: true,
+  });
   const count = new Set([...uploads, ...generated].map((f) => f.artifact_id)).size;
 
-  const renderNode = (node: Node) => {
-    if (!node.file) {
-      const Icon = expanded.includes(node.key) ? FolderOpen : FolderClosed;
-      return (
-        <span className={styles.row}>
-          <Icon size={16} className={styles.folder} />
-          <span className={styles.name}>{node.title}</span>
-          <span className={styles.count}>{node.count}</span>
-        </span>
-      );
-    }
-    const file = node.file;
-    return (
-      <Dropdown
-        trigger={['contextMenu']}
-        disabled={!file.available}
-        menu={{
-          items: [
-            {
-              key: 'preview',
-              icon: <Eye size={14} />,
-              label: '预览',
-              onClick: () => onPreview(file),
-            },
-            {
-              key: 'download',
-              icon: <Download size={14} />,
-              label: '下载',
-              onClick: () => onDownload(file),
-            },
-          ],
-        }}
-      >
-        <span className={styles.row} title={file.filename}>
-          <FileTypeIcon name={file.filename} />
-          <span className={styles.name}>{file.filename}</span>
-          <span className={styles.size}>
-            {file.available ? formatBytes(file.byte_size) : '已失效'}
-          </span>
-        </span>
-      </Dropdown>
-    );
-  };
-
   return (
-    <div className={styles.panel}>
-      <div className={styles.toolbar}>
-        <span className={styles.path} title={`工作区 / ${title}`}>
+    <div className="flex h-full flex-col bg-background">
+      <div className="flex items-center gap-2 border-b border-border px-3 py-2">
+        <span
+          className="min-w-0 flex-1 truncate text-xs text-muted-foreground"
+          title={`工作区 / ${title}`}
+        >
           工作区 / {title}
         </span>
-        <Tooltip title="刷新">
-          <Button
-            type="text"
-            size="small"
-            icon={<RefreshCw size={14} />}
-            loading={refreshing}
-            onClick={onRefresh}
-            aria-label="刷新文件"
-          />
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              loading={refreshing}
+              onClick={onRefresh}
+              aria-label="刷新文件"
+            >
+              {!refreshing && <RefreshCw className="size-3.5" />}
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>刷新</TooltipContent>
         </Tooltip>
       </div>
-      <div className={styles.tree}>
+
+      <div className="min-h-0 flex-1 overflow-y-auto p-2">
         {count ? (
-          <Tree<Node>
-            blockNode
-            classNames={{ itemSwitcher: styles.switcher }}
-            expandedKeys={expanded}
-            onExpand={(keys) => setExpanded(keys.map(String))}
-            showIcon={false}
-            selectedKeys={selectedId ? [selectedId] : []}
-            treeData={treeData.map((group) => ({ ...group, selectable: false }))}
-            titleRender={renderNode}
-            onSelect={(_, { node }) => node.file && onPreview(node.file)}
-          />
+          <div className="flex flex-col gap-1">
+            {groups.map((group) => {
+              const isOpen = expanded[group.key] ?? true;
+              const FolderIcon = isOpen ? FolderOpen : FolderClosed;
+              return (
+                <Collapsible
+                  key={group.key}
+                  open={isOpen}
+                  onOpenChange={(next) => setExpanded((prev) => ({ ...prev, [group.key]: next }))}
+                >
+                  <CollapsibleTrigger asChild>
+                    <button
+                      type="button"
+                      className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-accent"
+                    >
+                      <ChevronDown
+                        className={cn(
+                          'size-3.5 text-muted-foreground transition-transform duration-150',
+                          !isOpen && '-rotate-90',
+                        )}
+                      />
+                      <FolderIcon className="size-4 text-[var(--nw-folder)]" />
+                      <span className="flex-1 truncate">{group.title}</span>
+                      <span className="text-[11px] text-[var(--nw-text-tertiary)]">
+                        {group.files.length}
+                      </span>
+                    </button>
+                  </CollapsibleTrigger>
+                  <CollapsibleContent className="flex flex-col gap-0.5 pl-4 pt-0.5">
+                    {group.files.map((file) => {
+                      const selected = file.artifact_id === selectedId;
+                      return (
+                        <ContextMenu key={file.artifact_id}>
+                          <ContextMenuTrigger asChild disabled={!file.available}>
+                            <button
+                              type="button"
+                              disabled={!file.available}
+                              title={file.filename}
+                              onClick={() => file.available && onPreview(file)}
+                              className={cn(
+                                'flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                                file.available
+                                  ? 'cursor-pointer hover:bg-accent'
+                                  : 'cursor-not-allowed opacity-55',
+                                selected &&
+                                  'bg-[var(--nw-nav-active-bg)] text-[var(--nw-type-accent)]',
+                              )}
+                            >
+                              <FileTypeIcon name={file.filename} />
+                              <span className="min-w-0 flex-1 truncate">{file.filename}</span>
+                              <span className="shrink-0 text-[11px] text-[var(--nw-text-tertiary)]">
+                                {file.available ? formatBytes(file.byte_size) : '已失效'}
+                              </span>
+                            </button>
+                          </ContextMenuTrigger>
+                          <ContextMenuContent>
+                            <ContextMenuItem onClick={() => onPreview(file)}>
+                              <Eye className="size-3.5" />
+                              预览
+                            </ContextMenuItem>
+                            <ContextMenuItem onClick={() => onDownload(file)}>
+                              <Download className="size-3.5" />
+                              下载
+                            </ContextMenuItem>
+                          </ContextMenuContent>
+                        </ContextMenu>
+                      );
+                    })}
+                  </CollapsibleContent>
+                </Collapsible>
+              );
+            })}
+          </div>
         ) : (
-          <Empty
-            className={styles.empty}
-            image={Empty.PRESENTED_IMAGE_SIMPLE}
-            description="上传的附件和 AI 生成的文件会显示在这里"
-          />
+          <EmptyState compact description="上传的附件和 AI 生成的文件会显示在这里" />
         )}
       </div>
-      <footer className={styles.footer}>
+
+      <footer className="flex items-center justify-between border-t border-border px-3 py-2 text-xs text-[var(--nw-text-tertiary)]">
         <span>{count} 个文件</span>
         <span>右键文件可下载</span>
       </footer>

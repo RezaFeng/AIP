@@ -1,12 +1,14 @@
-import { Button, Checkbox, Tooltip } from 'antd';
 import { ShieldAlert } from 'lucide-react';
 import { useState } from 'react';
+import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Label } from '@/components/ui/label';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { toggled } from '@/utils/set';
-import type { ApprovalAction, Approval } from './reply';
-import type { ApprovalDecision } from './submit';
 import { useChatActions } from './chatContext';
 import { useCallLabel } from './queries';
-import styles from './ApprovalCard.module.css';
+import type { Approval, ApprovalAction } from './reply';
+import type { ApprovalDecision } from './submit';
 
 type Pending = 'stop' | 'reject' | 'confirm';
 
@@ -51,58 +53,75 @@ export function ApprovalCard({ approval }: { approval: Approval }) {
   };
 
   return (
-    <section className={styles.card}>
-      <header className={styles.header}>
-        <ShieldAlert size={16} />
-        需要你的确认
+    <section className="flex flex-col gap-3 rounded-lg border border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)]/60 p-4">
+      <header className="flex items-center gap-2 text-sm font-semibold text-foreground">
+        <ShieldAlert className="size-4 text-[var(--nw-warning)]" />
+        <span>需要你的确认</span>
       </header>
-      <ul className={styles.actions} data-itemized={itemized}>
+      <ul className="flex flex-col gap-2">
         {approval.actions.map((action, index) => (
-          <li key={action.action_id ?? index}>
+          <li key={action.action_id ?? index} className="text-sm text-foreground">
             {itemized ? (
-              <Checkbox
-                checked={allowed.has(index)}
-                disabled={Boolean(pending)}
-                onChange={(e) => setAllowed((prev) => toggled(prev, index, e.target.checked))}
-              >
-                <ActionText action={action} />
-              </Checkbox>
+              <Label className="cursor-pointer items-start font-normal">
+                <Checkbox
+                  className="mt-0.5"
+                  checked={allowed.has(index)}
+                  disabled={Boolean(pending)}
+                  onCheckedChange={(checked) =>
+                    setAllowed((prev) => toggled(prev, index, checked === true))
+                  }
+                />
+                <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <ActionText action={action} />
+                </span>
+              </Label>
             ) : (
-              <ActionText action={action} />
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <ActionText action={action} />
+              </div>
             )}
           </li>
         ))}
       </ul>
-      <footer className={styles.footer}>
-        <Tooltip title="不执行任何调用，并结束本轮">
-          <Button
-            size="small"
-            type="text"
-            disabled={Boolean(pending)}
-            loading={pending === 'stop'}
-            onClick={() => submit('stop', { decision: 'stop' })}
-          >
-            停止
-          </Button>
+      <footer className="flex flex-wrap items-center justify-end gap-2">
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={Boolean(pending)}
+              loading={pending === 'stop'}
+              onClick={() => void submit('stop', { decision: 'stop' })}
+            >
+              停止
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>不执行任何调用，并结束本轮</TooltipContent>
         </Tooltip>
         {!itemized && (
-          <Tooltip title="不执行这次调用，AI 会继续处理">
-            <Button
-              size="small"
-              disabled={Boolean(pending)}
-              loading={pending === 'reject'}
-              onClick={() => submit('reject', { decision: 'reject_continue' })}
-            >
-              拒绝
-            </Button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={Boolean(pending)}
+                loading={pending === 'reject'}
+                onClick={() => void submit('reject', { decision: 'reject_continue' })}
+              >
+                拒绝
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>不执行这次调用，AI 会继续处理</TooltipContent>
           </Tooltip>
         )}
         <Button
-          size="small"
-          type="primary"
+          type="button"
+          size="sm"
           disabled={Boolean(pending)}
           loading={pending === 'confirm'}
-          onClick={confirm}
+          onClick={() => void confirm()}
         >
           {confirmLabel(itemized, allowed.size, approval.actions.length)}
         </Button>
@@ -125,10 +144,14 @@ function ActionText({ action }: { action: ApprovalAction }) {
   const preview = Object.entries(action.preview ?? {});
   return (
     <>
-      {callLabel(action.name)}
-      {action.resource_name && <span className={styles.resource}>{action.resource_name}</span>}
+      <span className="font-medium text-foreground">{callLabel(action.name)}</span>
+      {action.resource_name && (
+        <span className="rounded bg-background/80 px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
+          {action.resource_name}
+        </span>
+      )}
       {preview.length > 0 && (
-        <span className={styles.preview}>
+        <span className="text-xs text-muted-foreground">
           {preview.map(([key, value]) => `${key}: ${previewValue(value)}`).join(' · ')}
         </span>
       )}

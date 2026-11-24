@@ -1,6 +1,6 @@
-import { Button } from 'antd';
 import { ArrowDown } from 'lucide-react';
-import styles from './ScrollToBottom.module.css';
+import { Button } from '@/components/ui/button';
+import { cn } from '@/lib/utils';
 
 interface Props {
   visible: boolean;
@@ -12,18 +12,21 @@ interface Props {
 export function ScrollToBottom({ visible, hasNew, onClick }: Props) {
   return (
     <Button
-      shape="round"
-      size="small"
-      color={hasNew ? 'primary' : 'default'}
-      variant="outlined"
-      icon={<ArrowDown size={14} />}
-      className={styles.button}
-      data-visible={visible}
+      type="button"
+      size="sm"
+      variant={hasNew ? 'default' : 'outline'}
       onClick={onClick}
       tabIndex={visible ? 0 : -1}
       aria-hidden={!visible}
+      className={cn(
+        'absolute bottom-4 left-1/2 z-10 -translate-x-1/2 rounded-full shadow-md transition-all duration-150',
+        visible
+          ? 'pointer-events-auto translate-y-0 opacity-100'
+          : 'pointer-events-none translate-y-2 opacity-0',
+      )}
     >
-      {hasNew ? '有新回复' : '回到底部'}
+      <ArrowDown className="size-3.5" />
+      <span>{hasNew ? '有新回复' : '回到底部'}</span>
     </Button>
   );
 }

@@ -1,24 +1,34 @@
-import { Conversations } from '@ant-design/x';
-import { App, Button, Empty, Input, Segmented, Skeleton } from 'antd';
 import {
   Archive,
   ArrowLeft,
   Bot,
+  Ellipsis,
   LoaderCircle,
   MessageSquare,
-  Search,
   ShieldAlert,
   SquarePen,
 } from 'lucide-react';
 import { useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
+import { toast } from 'sonner';
+import { EmptyState } from '@/components/EmptyState';
+import { SearchInput } from '@/components/SearchInput';
+import { SegmentedControl } from '@/components/SegmentedControl';
+import { Button } from '@/components/ui/button';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
+import { Skeleton } from '@/components/ui/skeleton';
+import { cn } from '@/lib/utils';
 import { matchesKeyword } from '@/utils/search';
 import { isAssistant } from './assistant';
 import { useConversationMenu } from './conversationActions';
 import { useLiveRuns } from './liveRuns';
 import { useConversations, type Conversation } from './queries';
-import shared from '@/styles/shared.module.css';
-import styles from './ConversationList.module.css';
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -31,7 +41,6 @@ function timeGroup(updateTime: string) {
 }
 
 export function ConversationList() {
-  const { message } = App.useApp();
   const navigate = useNavigate();
   const { sessionId } = useParams();
   const [archived, setArchived] = useState(false);
@@ -40,78 +49,139 @@ export function ConversationList() {
   const menuFor = useConversationMenu();
 
   const visible = data.filter((c) => matchesKeyword(keyword, c.session.title));
-  const byId = new Map(visible.map((c) => [c.session.id, c]));
   const open = ({ session }: Conversation) => navigate(`/chat/${session.agent_id}/${session.id}`);
 
+  const groups: { label: string; items: Conversation[] }[] = [];
+  for (const item of visible) {
+    const label = archived ? '已归档' : timeGroup(item.session.update_time);
+    const existing = groups.find((g) => g.label === label);
+    if (existing) existing.items.push(item);
+    else groups.push({ label, items: [item] });
+  }
+
   return (
-    <aside className={styles.list}>
+    <aside className="flex h-full flex-col gap-3 border-r border-border bg-[var(--nw-surface-muted)] p-3">
       <Button
-        block
-        icon={<SquarePen size={16} />}
-        className={styles.create}
+        type="button"
+        variant="outline"
         onClick={() => navigate('/chat')}
+        className="w-full justify-center gap-2 border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)]/50 text-[var(--nw-type-accent)] hover:bg-[var(--nw-primary-subtle)] hover:text-[var(--nw-type-accent)]"
       >
+        <SquarePen className="size-4" />
         新建对话
       </Button>
-      <Input
-        prefix={<Search size={16} />}
-        placeholder="搜索对话"
-        allowClear
-        value={keyword}
-        onChange={(e) => setKeyword(e.target.value)}
-      />
+
+      <SearchInput value={keyword} onChange={setKeyword} placeholder="搜索对话" />
 
       {archived ? (
         <Button
-          type="text"
-          icon={<ArrowLeft size={16} />}
-          className={styles.back}
+          type="button"
+          variant="ghost"
+          size="sm"
           onClick={() => setArchived(false)}
+          className="justify-start gap-2 px-2 text-muted-foreground hover:text-foreground"
         >
+          <ArrowLeft className="size-4" />
           已归档对话
         </Button>
       ) : (
         <>
-          <Segmented
+          <SegmentedControl
             block
+            size="sm"
             value="personal"
+            aria-label="对话范围"
+            onChange={(next) => next !== 'personal' && toast.info('协作对话暂未开放')}
             options={[
               { value: 'personal', label: '个人' },
               { value: 'team', label: '协作' },
             ]}
-            onChange={() => message.info('协作对话暂未开放')}
           />
           <Placeholder label="置顶" />
           <Placeholder label="项目" />
         </>
       )}
 
-      <div className={styles.scroll}>
+      <div className="min-h-0 flex-1 overflow-y-auto">
         {isPending ? (
-          <Skeleton
-            active
-            title={false}
-            paragraph={{ rows: 6, width: '100%' }}
-            className={styles.skeleton}
-          />
-        ) : visible.length > 0 ? (
-          <Conversations
-            activeKey={sessionId}
-            classNames={{ root: styles.conversations, item: styles.item }}
-            onActiveChange={(key) => open(byId.get(key)!)}
-            groupable={{ label: (group) => <span className={styles.group}>{group}</span> }}
-            menu={(item) => ({ items: menuFor(byId.get(item.key)!.session) })}
-            items={visible.map(({ session, agent }) => ({
-              key: session.id,
-              label: session.title,
-              group: archived ? '已归档' : timeGroup(session.update_time),
-              icon: <ConversationIcon sessionId={session.id} assistant={isAssistant(agent)} />,
-              title: isAssistant(agent) ? session.title : `${agent.name} · ${session.title}`,
-            }))}
-          />
+          <div className="flex flex-col gap-2 px-1 py-2">
+            {Array.from({ length: 6 }, (_, i) => (
+              <Skeleton key={i} className="h-9 w-full rounded-md" />
+            ))}
+          </div>
+        ) : groups.length > 0 ? (
+          <div className="flex flex-col gap-3">
+            {groups.map((group) => (
+              <section key={group.label} className="flex flex-col gap-1">
+                <div className="px-2 py-1 text-xs font-medium text-[var(--nw-text-tertiary)]">
+                  {group.label}
+                </div>
+                {group.items.map((item) => {
+                  const { session, agent } = item;
+                  const active = session.id === sessionId;
+                  const menuItems = menuFor(session);
+                  const titleText = isAssistant(agent)
+                    ? session.title
+                    : `${agent.name} · ${session.title}`;
+
+                  return (
+                    <div
+                      key={session.id}
+                      className={cn(
+                        'group relative flex items-center gap-1 rounded-md transition-colors',
+                        active
+                          ? 'bg-[var(--nw-nav-active-bg)] text-[var(--nw-type-accent)]'
+                          : 'text-foreground hover:bg-accent/70',
+                      )}
+                    >
+                      <button
+                        type="button"
+                        title={titleText}
+                        onClick={() => open(item)}
+                        className={cn(
+                          'flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md py-2 pr-8 pl-2 text-left text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                          active ? 'font-medium text-[var(--nw-type-accent)]' : 'font-normal',
+                        )}
+                      >
+                        <ConversationIcon sessionId={session.id} assistant={isAssistant(agent)} />
+                        <span className="min-w-0 flex-1 truncate">{session.title}</span>
+                      </button>
+
+                      <DropdownMenu>
+                        <DropdownMenuTrigger asChild>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-xs"
+                            aria-label={`${session.title} 更多操作`}
+                            className="absolute right-1.5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 data-[state=open]:opacity-100"
+                          >
+                            <Ellipsis className="size-3.5" />
+                          </Button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end">
+                          {menuItems.map((m, idx) => (
+                            <div key={m.key}>
+                              {m.destructive && idx > 0 && <DropdownMenuSeparator />}
+                              <DropdownMenuItem
+                                variant={m.destructive ? 'destructive' : 'default'}
+                                onClick={m.onSelect}
+                              >
+                                {m.label}
+                              </DropdownMenuItem>
+                            </div>
+                          ))}
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    </div>
+                  );
+                })}
+              </section>
+            ))}
+          </div>
         ) : (
-          <Empty
-            image={Empty.PRESENTED_IMAGE_SIMPLE}
+          <EmptyState
+            compact
             description={keyword ? '没有匹配的对话' : archived ? '没有已归档的对话' : '还没有对话'}
           />
         )}
@@ -119,12 +189,13 @@ export function ConversationList() {
 
       {!archived && (
         <Button
-          type="text"
-          size="small"
-          icon={<Archive size={14} />}
-          className={styles.archived}
+          type="button"
+          variant="ghost"
+          size="sm"
           onClick={() => setArchived(true)}
+          className="justify-start gap-2 px-2 text-muted-foreground hover:text-foreground"
         >
+          <Archive className="size-3.5" />
           已归档对话
         </Button>
       )}
@@ -135,17 +206,28 @@ export function ConversationList() {
 /** 会话图标：回答进行中显示加载圈，等待审批显示提醒，其余按智能体类型区分。 */
 function ConversationIcon({ sessionId, assistant }: { sessionId: string; assistant: boolean }) {
   const state = useLiveRuns((s) => s.runs[sessionId]?.state);
-  if (state === 'waiting_for_approval')
-    return <ShieldAlert size={15} className={styles.waiting} aria-label="等待你的确认" />;
-  if (state) return <LoaderCircle size={15} className={shared.spin} aria-label="正在回答" />;
-  return assistant ? <MessageSquare size={15} /> : <Bot size={15} />;
+  if (state === 'waiting_for_approval') {
+    return (
+      <ShieldAlert className="size-4 shrink-0 text-[var(--nw-warning)]" aria-label="等待你的确认" />
+    );
+  }
+  if (state) {
+    return (
+      <LoaderCircle className="size-4 shrink-0 animate-spin text-primary" aria-label="正在回答" />
+    );
+  }
+  return assistant ? (
+    <MessageSquare className="size-4 shrink-0 text-muted-foreground" />
+  ) : (
+    <Bot className="size-4 shrink-0 text-muted-foreground" />
+  );
 }
 
 function Placeholder({ label }: { label: string }) {
   return (
-    <div className={styles.section}>
-      {label}
-      <span className={styles.hint}>暂未开放</span>
+    <div className="flex items-center justify-between px-2 py-0.5 text-xs text-muted-foreground">
+      <span>{label}</span>
+      <span className="text-[11px] text-[var(--nw-text-tertiary)]">暂未开放</span>
     </div>
   );
 }

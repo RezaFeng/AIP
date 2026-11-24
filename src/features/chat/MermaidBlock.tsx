@@ -1,16 +1,24 @@
-import { Actions, CodeHighlighter } from '@ant-design/x';
-import { Alert, Button, Segmented, Skeleton, Tooltip } from 'antd';
-import { Download, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
+import { code } from '@streamdown/code';
+import { AlertTriangle, Download, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { Streamdown } from 'streamdown';
+import { CopyActionButton } from '@/components/CopyActionButton';
+import { SegmentedControl } from '@/components/SegmentedControl';
+import { Alert, AlertTitle } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
+import { Skeleton } from '@/components/ui/skeleton';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { saveBlob } from './download';
 import { renderMermaid } from './mermaidRender';
-import styles from './MermaidBlock.module.css';
 
 type View = 'diagram' | 'source';
 
 const ZOOM_STEP = 0.2;
 const ZOOM_MIN = 0.4;
 const ZOOM_MAX = 2.4;
+
+const codePlugins = { code };
+const shikiTheme: [string, string] = ['github-light', 'github-light'];
 
 /** Mermaid 图表：按原始尺寸展示，可缩放、切换源码、下载 SVG；语法错误时退回源码。 */
 export function MermaidBlock({ source }: { source: string }) {
@@ -20,23 +28,30 @@ export function MermaidBlock({ source }: { source: string }) {
 
   useEffect(() => {
     let active = true;
-    renderMermaid(source).then((svg) => active && setRendered({ source, svg }));
+    void renderMermaid(source).then((svg) => {
+      if (active) setRendered({ source, svg });
+    });
     return () => {
       active = false;
     };
   }, [source]);
 
   if (rendered?.source !== source) {
-    return (
-      <Skeleton.Node active className={styles.placeholder} style={{ width: '100%', height: 220 }} />
-    );
+    return <Skeleton className="my-3 h-[220px] w-full rounded-lg" />;
   }
 
   if (rendered.svg === null) {
     return (
-      <div className={styles.block}>
-        <Alert type="warning" banner title="流程图语法有误，已显示源码" />
-        <CodeHighlighter lang="mermaid">{source}</CodeHighlighter>
+      <div className="my-3 overflow-hidden rounded-lg border border-border bg-card">
+        <Alert className="rounded-none border-0 border-b border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-foreground">
+          <AlertTriangle className="text-[var(--nw-warning)]" />
+          <AlertTitle>流程图语法有误，已显示源码</AlertTitle>
+        </Alert>
+        <div className="p-3">
+          <Streamdown plugins={codePlugins} shikiTheme={shikiTheme} controls={{ code: false }}>
+            {`\`\`\`mermaid\n${source}\n\`\`\``}
+          </Streamdown>
+        </div>
       </div>
     );
   }
@@ -47,66 +62,100 @@ export function MermaidBlock({ source }: { source: string }) {
     setZoom((z) => Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, +(z + delta).toFixed(1))));
 
   return (
-    <div className={styles.block}>
-      <header className={styles.toolbar}>
-        <Segmented<View>
-          size="small"
+    <div className="my-3 overflow-hidden rounded-lg border border-border bg-card">
+      <header className="flex items-center gap-1 border-b border-border bg-muted/60 px-3 py-1.5">
+        <SegmentedControl<View>
+          size="sm"
           value={view}
           onChange={setView}
+          aria-label="流程图视图"
           options={[
             { value: 'diagram', label: '图表' },
             { value: 'source', label: '源码' },
           ]}
         />
-        <span className={styles.spacer} />
+        <span className="flex-1" />
         {view === 'diagram' ? (
           <>
-            <Tooltip title="缩小">
-              <Button
-                type="text"
-                size="small"
-                icon={<ZoomOut size={15} />}
-                onClick={() => zoomBy(-ZOOM_STEP)}
-              />
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label="缩小"
+                  onClick={() => zoomBy(-ZOOM_STEP)}
+                >
+                  <ZoomOut className="size-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>缩小</TooltipContent>
             </Tooltip>
-            <span className={styles.zoom}>{Math.round(zoom * 100)}%</span>
-            <Tooltip title="放大">
-              <Button
-                type="text"
-                size="small"
-                icon={<ZoomIn size={15} />}
-                onClick={() => zoomBy(ZOOM_STEP)}
-              />
+            <span className="min-w-10 text-center text-xs text-muted-foreground tabular-nums">
+              {Math.round(zoom * 100)}%
+            </span>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label="放大"
+                  onClick={() => zoomBy(ZOOM_STEP)}
+                >
+                  <ZoomIn className="size-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>放大</TooltipContent>
             </Tooltip>
-            <Tooltip title="重置">
-              <Button
-                type="text"
-                size="small"
-                icon={<RotateCcw size={14} />}
-                onClick={() => setZoom(1)}
-              />
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label="重置"
+                  onClick={() => setZoom(1)}
+                >
+                  <RotateCcw className="size-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>重置</TooltipContent>
             </Tooltip>
-            <Tooltip title="下载 SVG">
-              <Button type="text" size="small" icon={<Download size={15} />} onClick={download} />
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label="下载 SVG"
+                  onClick={download}
+                >
+                  <Download className="size-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>下载 SVG</TooltipContent>
             </Tooltip>
           </>
         ) : (
-          <Actions items={[{ key: 'copy', actionRender: <Actions.Copy text={source} /> }]} />
+          <CopyActionButton text={source} />
         )}
       </header>
       {view === 'diagram' ? (
-        <div className={styles.canvas}>
+        <div className="overflow-auto bg-background p-4">
           {/* mermaid 以 strict 安全级别渲染，输出已做净化 */}
           <div
-            className={styles.svg}
+            className="mx-auto flex w-fit justify-center [&_svg]:max-w-none"
             style={{ zoom }}
             dangerouslySetInnerHTML={{ __html: rendered.svg }}
           />
         </div>
       ) : (
-        <CodeHighlighter lang="mermaid" header={false} className={styles.source}>
-          {source}
-        </CodeHighlighter>
+        <div className="p-3">
+          <Streamdown plugins={codePlugins} shikiTheme={shikiTheme} controls={{ code: false }}>
+            {`\`\`\`mermaid\n${source}\n\`\`\``}
+          </Streamdown>
+        </div>
       )}
     </div>
   );

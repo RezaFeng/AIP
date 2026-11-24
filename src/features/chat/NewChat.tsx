@@ -1,14 +1,13 @@
-import { Result } from 'antd';
-import { Sparkles } from 'lucide-react';
+import { AlertTriangle, Sparkles } from 'lucide-react';
 import { useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router';
 import { sessionApi } from '@/api/chat';
+import { EmptyState } from '@/components/EmptyState';
 import { isAssistant } from './assistant';
 import { ChatHeader } from './ChatHeader';
 import { Composer } from './Composer';
 import { useAvailableModels, useChatAgents, useChatCache } from './queries';
 import { submitMessage, type ChatInput } from './submit';
-import styles from './NewChat.module.css';
 
 const TITLE_LENGTH = 30;
 
@@ -21,7 +20,16 @@ export function NewChat() {
   const models = useAvailableModels();
   const [modelId, setModelId] = useState<number>();
 
-  if (agents.error) return <Result status="warning" title={agents.error.message} />;
+  if (agents.error) {
+    return (
+      <div className="grid h-full place-items-center p-4">
+        <EmptyState
+          icon={<AlertTriangle className="size-6 text-[var(--nw-warning)]" />}
+          title={agents.error.message}
+        />
+      </div>
+    );
+  }
   // 数据通常很快就绪，此处不放加载圈，避免与其他区域的加载状态叠加闪烁
   if (!agents.data) return null;
 
@@ -53,17 +61,19 @@ export function NewChat() {
   };
 
   return (
-    <section className={styles.page}>
+    <section className="flex h-full min-h-0 flex-col bg-background">
       <ChatHeader bordered={false} />
-      <div className={styles.center}>
-        <h2 className={styles.greeting}>
-          <Sparkles size={28} />
-          {isAssistant(agent) ? '嗨，我是你的专属AI' : agent.name}
+      <div className="mx-auto flex w-full max-w-[calc(var(--nw-content-width)+32px)] flex-1 flex-col items-center justify-center gap-4 px-4 pt-4 pb-16">
+        <h2 className="flex items-center gap-2.5 text-2xl font-semibold text-foreground">
+          <Sparkles className="size-7 text-primary" />
+          <span>{isAssistant(agent) ? '嗨，我是你的专属AI' : agent.name}</span>
         </h2>
         {!isAssistant(agent) && (agent.welcome_message || agent.description) && (
-          <p className={styles.intro}>{agent.welcome_message || agent.description}</p>
+          <p className="max-w-lg text-center text-sm text-muted-foreground">
+            {agent.welcome_message || agent.description}
+          </p>
         )}
-        <div className={styles.composer}>
+        <div className="mt-2 w-full">
           <Composer
             agent={agent}
             models={(models.data ?? []).map((m) => ({

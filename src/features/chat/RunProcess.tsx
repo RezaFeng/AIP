@@ -1,8 +1,11 @@
-import { ThoughtChain, type ThoughtChainItemType } from '@ant-design/x';
+import { ShimmeringText } from '@animate-ui/react/primitives/texts/shimmering';
+import { SlidingNumber } from '@animate-ui/react/primitives/texts/sliding-number';
 import {
   BookOpen,
   Brain,
   ChevronDown,
+  CircleAlert,
+  LoaderCircle,
   MessageSquareText,
   Plug,
   Sparkles,
@@ -10,24 +13,14 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { terminalStates, type CallKind, type CallStatus } from '@/api/chat';
+import { terminalStates, type CallKind } from '@/api/chat';
 import { LoadingDots } from '@/components/LoadingDots';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
+import { cn } from '@/lib/utils';
+import { formatDuration } from './format';
 import { callKindLabels, runStateLabels } from './labels';
 import { useCallLabel } from './queries';
-import { formatDuration } from './format';
 import { answerOf, processSteps, type Reply, type Step } from './reply';
-import styles from './RunProcess.module.css';
-
-/**
- * 调用状态映射到 ThoughtChain 的节点状态：进行中、失败、中断由组件显示状态图标；
- * 成功时不设状态，保留表示类型的图标（形状区分技能 / 工具 / 连接器 / 知识库）。
- */
-const callStatus: Record<CallStatus, ThoughtChainItemType['status']> = {
-  running: 'loading',
-  succeeded: undefined,
-  failed: 'error',
-  interrupted: 'abort',
-};
 
 const kindIcons: Record<CallKind, LucideIcon> = {
   skill: Sparkles,
@@ -48,8 +41,7 @@ const seconds = (from: number, to: number) => `${((to - from) / 1000).toFixed(1)
 
 /**
  * 运行过程：按实际顺序列出公开思考、中间说明与每次技能 / 工具 / 连接器 / 知识库调用。
- * 每行只有一个图标：形状表示类型，颜色表示状态。运行中展开并计时，结束后折叠为摘要。
- * 正在进行的思考自动展开并跟随滚动；用户手动开合后以用户为准。
+ * 运行中展开并计时，结束后折叠为摘要；正在进行的思考自动展开并跟随滚动，用户手动开合后以用户为准。
  */
 export function RunProcess({ reply }: { reply: Reply }) {
   const callLabel = useCallLabel();
@@ -70,117 +62,200 @@ export function RunProcess({ reply }: { reply: Reply }) {
 
   const calls = steps.flatMap((s) => (s.kind === 'call' ? [s.call] : []));
   const failed = calls.filter((c) => c.status === 'failed' || c.status === 'interrupted').length;
-  const items: ThoughtChainItemType[] = steps.map((step) => {
-    switch (step.kind) {
-      case 'reasoning': {
-        const active = thinking && step === last;
-        return {
-          key: step.id,
-          icon: <StepIcon icon={Brain} hint="思考" />,
-          status: active ? 'loading' : undefined,
-          title: (
-            <span className={styles.label}>
-              {step.startedAt && step.finishedAt
-                ? `已思考 ${Math.max(1, Math.round((step.finishedAt - step.startedAt) / 1000))} 秒`
-                : '思考过程'}
-            </span>
-          ),
-          content: <ReasoningText text={step.text} follow={active} />,
-          collapsible: true,
-        };
-      }
-      case 'text':
-        return {
-          key: step.id,
-          icon: <StepIcon icon={MessageSquareText} hint="说明" />,
-          title: <span className={styles.label}>说明</span>,
-          content: <p className={styles.reasoning}>{step.text}</p>,
-          collapsible: true,
-        };
-      case 'call':
-        return {
-          key: step.id,
-          icon: <StepIcon icon={kindIcons[step.call.kind]} hint={callKindLabels[step.call.kind]} />,
-          status: callStatus[step.call.status],
-          title: (
-            <span className={styles.label}>
-              {callLabel(step.call.name)}
-              {step.call.summary && <span className={styles.elapsed}>{step.call.summary}</span>}
-              {step.call.finishedAt && (
-                <span className={styles.elapsed}>
-                  {seconds(step.call.startedAt, step.call.finishedAt)}
-                </span>
-              )}
-            </span>
-          ),
-          description: step.call.failureReason,
-        };
-    }
-  });
+  const expandedSet = new Set(userKeys ?? (thinking && last ? [last.id] : []));
+
+  const toggleStep = (id: string, nextOpen: boolean) => {
+    const next = new Set(expandedSet);
+    if (nextOpen) next.add(id);
+    else next.delete(id);
+    setUserKeys([...next]);
+  };
 
   return (
-    <div className={styles.process} data-open={open} data-expandable={expandable}>
-      <button
-        type="button"
-        className={styles.summary}
-        aria-expanded={expandable ? open : undefined}
-        disabled={!expandable}
-        onClick={() => setExpanded(!open)}
-      >
-        <StepIcon icon={Brain} hint="运行过程" failed={finished && failed > 0} />
-        <span className={styles.text}>
-          {finished ? (
-            <>
-              {phaseLabel(reply, steps, callLabel)}
-              {reply.elapsedMs !== undefined && ` · 用时 ${formatDuration(reply.elapsedMs)}`}
-            </>
-          ) : (
-            <span className={styles.live}>
-              {`${phaseLabel(reply, steps, callLabel)} · ${elapsed} 秒`}
-              <LoadingDots />
-            </span>
+    <Collapsible
+      open={open}
+      onOpenChange={(next) => expandable && setExpanded(next)}
+      className="rounded-lg border border-border bg-[var(--nw-surface-muted)]"
+    >
+      <CollapsibleTrigger asChild>
+        <button
+          type="button"
+          disabled={!expandable}
+          className={cn(
+            'flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-muted-foreground transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring',
+            expandable ? 'cursor-pointer hover:text-foreground' : 'cursor-default',
           )}
-          {calls.length > 0 && (
-            <span className={styles.count}>
-              {' · '}调用 {calls.length} 项能力{failed > 0 && `，${failed} 项失败`}
-            </span>
+        >
+          <StepIcon icon={Brain} hint="运行过程" failed={finished && failed > 0} />
+          <span className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
+            {finished ? (
+              <span className="font-medium text-foreground">
+                {phaseLabel(reply, steps, callLabel)}
+                {reply.elapsedMs !== undefined && ` · 用时 ${formatDuration(reply.elapsedMs)}`}
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                <ShimmeringText
+                  text={phaseLabel(reply, steps, callLabel)}
+                  color="var(--foreground)"
+                  shimmeringColor="var(--primary)"
+                  duration={1.4}
+                />
+                <span className="text-muted-foreground tabular-nums">
+                  · <SlidingNumber number={elapsed} /> 秒
+                </span>
+                <LoadingDots />
+              </span>
+            )}
+            {calls.length > 0 && (
+              <span className="text-[var(--nw-text-tertiary)]">
+                · 调用 {calls.length} 项能力{failed > 0 && `，${failed} 项失败`}
+              </span>
+            )}
+          </span>
+          {expandable && (
+            <ChevronDown
+              className={cn(
+                'size-4 shrink-0 text-muted-foreground transition-transform duration-200',
+                open && 'rotate-180',
+              )}
+            />
           )}
-        </span>
-        {expandable && <ChevronDown size={16} className={styles.chevron} />}
-      </button>
-      <div className={styles.body}>
-        <div className={styles.inner}>
-          <ThoughtChain
-            items={items}
-            line={false}
-            expandedKeys={userKeys ?? (thinking && last ? [last.id] : [])}
-            onExpand={setUserKeys}
-            className={styles.chain}
-            classNames={{
-              item: styles.item,
-              itemIcon: styles.itemIcon,
-              itemHeader: styles.itemHeader,
-              itemContent: styles.itemContent,
-            }}
-          />
-        </div>
-      </div>
-    </div>
+        </button>
+      </CollapsibleTrigger>
+
+      {expandable && (
+        <CollapsibleContent>
+          <ul className="flex flex-col gap-2 border-t border-border/70 px-3 py-2.5">
+            {steps.map((step) => {
+              if (step.kind === 'reasoning') {
+                const active = thinking && step === last;
+                const stepOpen = expandedSet.has(step.id);
+                return (
+                  <li key={step.id}>
+                    <Collapsible open={stepOpen} onOpenChange={(next) => toggleStep(step.id, next)}>
+                      <CollapsibleTrigger asChild>
+                        <button
+                          type="button"
+                          className="flex w-full cursor-pointer items-center gap-2 py-0.5 text-left text-xs text-muted-foreground hover:text-foreground"
+                        >
+                          {active ? (
+                            <LoaderCircle className="size-3.5 shrink-0 animate-spin text-primary" />
+                          ) : (
+                            <StepIcon icon={Brain} hint="思考" />
+                          )}
+                          <span className="flex-1">
+                            {step.startedAt && step.finishedAt
+                              ? `已思考 ${Math.max(1, Math.round((step.finishedAt - step.startedAt) / 1000))} 秒`
+                              : '思考过程'}
+                          </span>
+                          <ChevronDown
+                            className={cn(
+                              'size-3.5 transition-transform duration-200',
+                              stepOpen && 'rotate-180',
+                            )}
+                          />
+                        </button>
+                      </CollapsibleTrigger>
+                      <CollapsibleContent className="pl-5 pt-1.5">
+                        <ReasoningText text={step.text} follow={active} />
+                      </CollapsibleContent>
+                    </Collapsible>
+                  </li>
+                );
+              }
+
+              if (step.kind === 'text') {
+                const stepOpen = expandedSet.has(step.id);
+                return (
+                  <li key={step.id}>
+                    <Collapsible open={stepOpen} onOpenChange={(next) => toggleStep(step.id, next)}>
+                      <CollapsibleTrigger asChild>
+                        <button
+                          type="button"
+                          className="flex w-full cursor-pointer items-center gap-2 py-0.5 text-left text-xs text-muted-foreground hover:text-foreground"
+                        >
+                          <StepIcon icon={MessageSquareText} hint="说明" />
+                          <span className="flex-1">说明</span>
+                          <ChevronDown
+                            className={cn(
+                              'size-3.5 transition-transform duration-200',
+                              stepOpen && 'rotate-180',
+                            )}
+                          />
+                        </button>
+                      </CollapsibleTrigger>
+                      <CollapsibleContent className="pl-5 pt-1.5">
+                        <p className="max-h-48 overflow-y-auto text-xs leading-relaxed whitespace-pre-wrap text-muted-foreground">
+                          {step.text}
+                        </p>
+                      </CollapsibleContent>
+                    </Collapsible>
+                  </li>
+                );
+              }
+
+              const { call } = step;
+              const isRunning = call.status === 'running';
+              const isFailed = call.status === 'failed' || call.status === 'interrupted';
+              return (
+                <li key={step.id} className="flex flex-col gap-0.5 py-0.5 text-xs">
+                  <div className="flex items-center gap-2">
+                    {isRunning ? (
+                      <LoaderCircle className="size-3.5 shrink-0 animate-spin text-primary" />
+                    ) : isFailed ? (
+                      <CircleAlert className="size-3.5 shrink-0 text-[var(--nw-error)]" />
+                    ) : (
+                      <StepIcon icon={kindIcons[call.kind]} hint={callKindLabels[call.kind]} />
+                    )}
+                    <span
+                      className={cn(
+                        'min-w-0 flex-1 truncate',
+                        isFailed ? 'text-[var(--nw-error)]' : 'text-foreground',
+                      )}
+                    >
+                      {callLabel(call.name)}
+                      {call.summary && (
+                        <span className="ml-1.5 text-[var(--nw-text-tertiary)]">
+                          {call.summary}
+                        </span>
+                      )}
+                      {call.finishedAt && (
+                        <span className="ml-1.5 text-[var(--nw-text-tertiary)] tabular-nums">
+                          {seconds(call.startedAt, call.finishedAt)}
+                        </span>
+                      )}
+                    </span>
+                  </div>
+                  {call.failureReason && (
+                    <p className="pl-5 text-xs text-[var(--nw-error)]">{call.failureReason}</p>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </CollapsibleContent>
+      )}
+    </Collapsible>
   );
 }
 
 interface StepIconProps {
   icon: LucideIcon;
-  /** 类型名作为悬停提示，不占用行内空间。 */
   hint: string;
   failed?: boolean;
 }
 
-/** 表示步骤类型的图标；进行中、失败等状态由 ThoughtChain 的 status 显示。 */
 function StepIcon({ icon: Icon, hint, failed = false }: StepIconProps) {
   return (
-    <span className={styles.stepIcon} data-failed={failed} title={hint}>
-      <Icon size={15} />
+    <span
+      className={cn(
+        'inline-flex shrink-0 items-center',
+        failed ? 'text-[var(--nw-error)]' : 'text-primary',
+      )}
+      title={hint}
+    >
+      <Icon className="size-3.5" />
     </span>
   );
 }
@@ -210,7 +285,11 @@ function ReasoningText({ text, follow }: { text: string; follow: boolean }) {
     if (el) pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
   };
   return (
-    <p ref={box} onScroll={track} className={styles.reasoning}>
+    <p
+      ref={box}
+      onScroll={track}
+      className="max-h-48 overflow-y-auto text-xs leading-relaxed whitespace-pre-wrap text-muted-foreground"
+    >
       {text}
     </p>
   );

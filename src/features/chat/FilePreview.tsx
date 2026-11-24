@@ -8,11 +8,12 @@ import {
   type ViewerOptions,
 } from '@file-viewer/react';
 import { useQuery } from '@tanstack/react-query';
-import { Button, Input, Result, Spin, Tooltip, type InputRef } from 'antd';
 import {
+  AlertTriangle,
   ChevronDown,
   ChevronUp,
   Download,
+  LoaderCircle,
   Maximize,
   Minimize,
   Search,
@@ -22,8 +23,11 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { artifactApi, type FileRef } from '@/api/chat';
+import { EmptyState } from '@/components/EmptyState';
+import { Button } from '@/components/ui/button';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { cn } from '@/lib/utils';
 import { Markdown } from './Markdown';
-import styles from './FilePreview.module.css';
 
 // Worker / WASM / 字体由 assets:viewer 安装在 public/file-viewer 下
 setDefaultFileViewerAssetBaseUrl(`${import.meta.env.BASE_URL}file-viewer/`);
@@ -46,6 +50,9 @@ const viewerOptions: ViewerOptions = {
   image: { rotation: false },
 };
 
+const DOCK_SURFACE =
+  'bg-white/92 shadow-[0_6px_24px_rgb(25_42_66/0.12),0_0_0_1px_rgb(25_42_66/0.06)] backdrop-blur-md';
+
 interface Props {
   file: FileRef;
   onDownload: (file: FileRef) => void;
@@ -67,24 +74,36 @@ export function FilePreview({ file, onDownload }: Props) {
 
   const download = (
     <FloatButton title="下载" onClick={() => onDownload(file)}>
-      <Download size={18} />
+      <Download className="size-[18px]" />
     </FloatButton>
   );
 
-  if (source.isPending) return <Spin className={styles.center} />;
+  if (source.isPending) {
+    return (
+      <div className="grid h-full place-items-center bg-[#eef1f6]">
+        <LoaderCircle className="size-6 animate-spin text-primary" aria-label="加载中" />
+      </div>
+    );
+  }
   if (source.error) {
     return (
-      <Result
-        status="warning"
-        title="文件加载失败"
-        subTitle={source.error.message}
-        extra={<Button onClick={() => source.refetch()}>重试</Button>}
-      />
+      <div className="grid h-full place-items-center bg-[#eef1f6]">
+        <EmptyState
+          icon={<AlertTriangle className="size-6 text-[var(--nw-warning)]" />}
+          title="文件加载失败"
+          description={source.error.message}
+          action={
+            <Button type="button" variant="outline" onClick={() => void source.refetch()}>
+              重试
+            </Button>
+          }
+        />
+      </div>
     );
   }
 
   return (
-    <div ref={stage} className={styles.stage}>
+    <div ref={stage} className="relative h-full min-h-0 overflow-hidden bg-[#eef1f6]">
       {source.data.text === undefined ? (
         <DocumentView
           key={attempt}
@@ -96,10 +115,17 @@ export function FilePreview({ file, onDownload }: Props) {
         />
       ) : (
         <>
-          <div className={styles.markdown}>
+          <div className="h-full overflow-y-auto bg-background py-6 pr-[72px] pl-6">
             <Markdown content={source.data.text} streaming={false} />
           </div>
-          <div className={styles.sideDock}>{download}</div>
+          <div
+            className={cn(
+              'absolute top-1/2 right-4 z-[2] flex -translate-y-1/2 flex-col items-center gap-1 rounded-full p-2',
+              DOCK_SURFACE,
+            )}
+          >
+            {download}
+          </div>
         </>
       )}
     </div>
@@ -126,20 +152,25 @@ function DocumentView({ source, file: ref, stage, download, onRetry }: DocumentV
     <>
       <FileViewer
         ref={viewer}
-        className={styles.viewer}
+        className="h-full"
         file={file}
         options={viewerOptions}
         onStateChange={onStateChange}
       />
 
       {state.error !== null && (
-        <Result
-          className={styles.failure}
-          status="warning"
-          title="文件预览失败"
-          subTitle="可重新加载，或下载原件查看"
-          extra={<Button onClick={onRetry}>重新加载</Button>}
-        />
+        <div className="absolute inset-0 z-[1] flex items-center justify-center bg-[#eef1f6]">
+          <EmptyState
+            icon={<AlertTriangle className="size-6 text-[var(--nw-warning)]" />}
+            title="文件预览失败"
+            description="可重新加载，或下载原件查看"
+            action={
+              <Button type="button" variant="outline" onClick={onRetry}>
+                重新加载
+              </Button>
+            }
+          />
+        </div>
       )}
 
       {searching && (
@@ -158,51 +189,66 @@ function DocumentView({ source, file: ref, stage, download, onRetry }: DocumentV
         />
       )}
 
-      <div className={styles.sideDock}>
+      <div
+        className={cn(
+          'absolute top-1/2 right-4 z-[2] flex -translate-y-1/2 flex-col items-center gap-1 rounded-full p-2',
+          DOCK_SURFACE,
+        )}
+      >
         {state.ready && (
           <FloatButton title="搜索" active={searching} onClick={() => setSearching(!searching)}>
-            <Search size={18} />
+            <Search className="size-[18px]" />
           </FloatButton>
         )}
         {download}
       </div>
 
       {state.ready && (
-        <div className={styles.zoomDock} data-raised={isSpreadsheet(file.name)}>
-          <span className={styles.format}>{extensionOf(file.name)}</span>
+        <div
+          className={cn(
+            'absolute right-4 z-[2] flex h-11 items-center gap-0.5 rounded-full pr-2 pl-4',
+            isSpreadsheet(file.name) ? 'bottom-[60px]' : 'bottom-4',
+            DOCK_SURFACE,
+          )}
+        >
+          <span className="pr-2 text-xs font-semibold tracking-wider text-muted-foreground">
+            {extensionOf(file.name)}
+          </span>
           {zoom && (
             <>
-              <span className={styles.divider} />
+              <span className="mx-1 h-[18px] w-px bg-border" />
               <FloatButton
                 title="缩小"
                 disabled={!zoom.canZoomOut}
                 onClick={() => viewer.current?.zoomOut()}
               >
-                <ZoomOut size={17} />
+                <ZoomOut className="size-[17px]" />
               </FloatButton>
-              <Tooltip title="恢复 100%">
-                <Button
-                  type="text"
-                  size="small"
-                  className={styles.scale}
-                  disabled={!zoom.canReset}
-                  onClick={() => viewer.current?.resetZoom()}
-                >
-                  {Math.round(zoom.scale * 100)}%
-                </Button>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    disabled={!zoom.canReset}
+                    onClick={() => viewer.current?.resetZoom()}
+                    className="h-[30px] min-w-12 cursor-pointer rounded px-1 text-xs text-foreground tabular-nums transition-colors hover:bg-muted disabled:cursor-default disabled:hover:bg-transparent"
+                  >
+                    {Math.round(zoom.scale * 100)}%
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent>恢复 100%</TooltipContent>
               </Tooltip>
               <FloatButton
                 title="放大"
                 disabled={!zoom.canZoomIn}
                 onClick={() => viewer.current?.zoomIn()}
               >
-                <ZoomIn size={17} />
+                <ZoomIn className="size-[17px]" />
               </FloatButton>
             </>
           )}
-          <span className={styles.divider} />
+          <span className="mx-1 h-[18px] w-px bg-border" />
           <FloatButton title={fullscreen.active ? '退出全屏' : '全屏'} onClick={fullscreen.toggle}>
-            {fullscreen.active ? <Minimize size={16} /> : <Maximize size={16} />}
+            {fullscreen.active ? <Minimize className="size-4" /> : <Maximize className="size-4" />}
           </FloatButton>
         </div>
       )}
@@ -220,16 +266,21 @@ interface FloatButtonProps {
 
 function FloatButton({ title, active, disabled, onClick, children }: FloatButtonProps) {
   return (
-    <Tooltip title={title} placement="left">
-      <Button
-        shape="circle"
-        color={active ? 'primary' : 'default'}
-        variant={active ? 'filled' : 'text'}
-        icon={children}
-        disabled={disabled}
-        aria-label={title}
-        onClick={onClick}
-      />
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button
+          type="button"
+          variant={active ? 'secondary' : 'ghost'}
+          size="icon-sm"
+          disabled={disabled}
+          aria-label={title}
+          onClick={onClick}
+          className={cn('rounded-full', active && 'bg-[var(--nw-primary-subtle)] text-primary')}
+        >
+          {children}
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent side="left">{title}</TooltipContent>
     </Tooltip>
   );
 }
@@ -244,44 +295,59 @@ interface SearchBoxProps {
 }
 
 function SearchBox({ total, index, onSearch, onPrevious, onNext, onClose }: SearchBoxProps) {
-  const input = useRef<InputRef>(null);
-  useEffect(() => input.current?.focus(), []);
+  const inputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => inputRef.current?.focus(), []);
 
   return (
-    <div className={styles.searchBox}>
-      <Input
-        ref={input}
-        variant="borderless"
-        placeholder="搜索文档"
-        prefix={<Search size={15} className={styles.searchIcon} />}
-        onChange={(event) => onSearch(event.target.value.trim())}
-        onPressEnter={(event) => (event.shiftKey ? onPrevious() : onNext())}
-        onKeyDown={(event) => event.key === 'Escape' && onClose()}
-      />
-      <span className={styles.searchCount}>{total ? `${index + 1}/${total}` : '0/0'}</span>
-      <Button
+    <div
+      className={cn(
+        'absolute top-4 right-4 z-[2] flex h-11 w-[min(340px,calc(100%-32px))] items-center gap-1 rounded-full px-3',
+        DOCK_SURFACE,
+      )}
+    >
+      <Search className="size-3.5 shrink-0 text-[var(--nw-text-tertiary)]" />
+      <input
+        ref={inputRef}
         type="text"
-        size="small"
-        icon={<ChevronUp size={16} />}
+        placeholder="搜索文档"
+        aria-label="搜索文档"
+        onChange={(event) => onSearch(event.target.value.trim())}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter') {
+            if (event.shiftKey) onPrevious();
+            else onNext();
+          } else if (event.key === 'Escape') {
+            onClose();
+          }
+        }}
+        className="min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground"
+      />
+      <span className="min-w-9 shrink-0 text-center text-xs text-[var(--nw-text-tertiary)] tabular-nums">
+        {total ? `${index + 1}/${total}` : '0/0'}
+      </span>
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon-xs"
         disabled={!total}
         onClick={onPrevious}
         aria-label="上一个"
-      />
+      >
+        <ChevronUp className="size-4" />
+      </Button>
       <Button
-        type="text"
-        size="small"
-        icon={<ChevronDown size={16} />}
+        type="button"
+        variant="ghost"
+        size="icon-xs"
         disabled={!total}
         onClick={onNext}
         aria-label="下一个"
-      />
-      <Button
-        type="text"
-        size="small"
-        icon={<X size={16} />}
-        onClick={onClose}
-        aria-label="关闭搜索"
-      />
+      >
+        <ChevronDown className="size-4" />
+      </Button>
+      <Button type="button" variant="ghost" size="icon-xs" onClick={onClose} aria-label="关闭搜索">
+        <X className="size-4" />
+      </Button>
     </div>
   );
 }

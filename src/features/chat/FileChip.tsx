@@ -1,23 +1,11 @@
-import { FileCard, type FileCardProps } from '@ant-design/x';
-import { Button, Tooltip } from 'antd';
 import { Download, Eye } from 'lucide-react';
 import type { FileRef } from '@/api/chat';
 import { fileType, FileTypeIcon } from '@/components/fileType';
+import { Button } from '@/components/ui/button';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { cn } from '@/lib/utils';
 import { formatBytes } from '@/utils/format';
 import { useChatActions } from './chatContext';
-import styles from './FileChip.module.css';
-
-/**
- * FileCard 只负责图标、文件名（截断时保留扩展名）与说明；卡片外观、点击与右侧操作由外层负责。
- * 经语义化 styles 去掉 FileCard 自带的灰底、内边距与固定宽度。
- */
-const cardStyles: FileCardProps['styles'] = {
-  root: { flex: 1, minWidth: 0 },
-  file: { width: '100%', padding: 0, background: 'transparent', overflow: 'visible' },
-  icon: { marginInlineEnd: 'var(--ant-margin-sm)' },
-  name: { fontWeight: 500 },
-  description: { marginBottom: 0, lineHeight: 'var(--ant-line-height-sm)' },
-};
 
 /** 消息中的文件：点击预览，悬停显示预览与下载。 */
 function FileChip({ file }: { file: FileRef }) {
@@ -26,44 +14,73 @@ function FileChip({ file }: { file: FileRef }) {
 
   return (
     <div
-      className={styles.chip}
-      data-disabled={!file.available}
       role="button"
       tabIndex={file.available ? 0 : -1}
+      aria-disabled={!file.available}
       onClick={() => file.available && previewFile(file)}
-      onKeyDown={(e) => e.key === 'Enter' && file.available && previewFile(file)}
-    >
-      <FileCard
-        // 文件需要鉴权才能读取，图片也按文件展示，点击后在文件栏预览
-        type="file"
-        name={file.filename}
-        icon={
-          <span className={styles.icon} style={{ color, background: `${color}14` }}>
-            <FileTypeIcon name={file.filename} size={18} />
-          </span>
+      onKeyDown={(e) => {
+        if (
+          (e.key === 'Enter' || e.key === ' ') &&
+          e.target === e.currentTarget &&
+          file.available
+        ) {
+          e.preventDefault();
+          previewFile(file);
         }
-        description={file.available ? `${label} · ${formatBytes(file.byte_size)}` : '文件已失效'}
-        styles={cardStyles}
-      />
+      }}
+      className={cn(
+        'group flex min-w-[200px] max-w-[280px] items-center gap-3 rounded-lg border border-border bg-card px-3 py-2 text-left transition-colors outline-none',
+        file.available
+          ? 'cursor-pointer hover:border-[var(--nw-primary-border)] hover:bg-[var(--nw-primary-subtle)]/35 focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50'
+          : 'cursor-not-allowed opacity-60',
+      )}
+    >
+      <span
+        className="inline-flex size-9 shrink-0 items-center justify-center rounded-md"
+        style={{ color, backgroundColor: `${color}14` }}
+      >
+        <FileTypeIcon name={file.filename} size={18} />
+      </span>
+      <div className="min-w-0 flex-1">
+        <div className="truncate text-sm font-medium text-foreground" title={file.filename}>
+          {file.filename}
+        </div>
+        <div className="text-xs text-muted-foreground">
+          {file.available ? `${label} · ${formatBytes(file.byte_size)}` : '文件已失效'}
+        </div>
+      </div>
       {file.available && (
-        <span className={styles.actions} onClick={(e) => e.stopPropagation()}>
-          <Tooltip title="预览">
-            <Button
-              type="text"
-              size="small"
-              icon={<Eye size={15} />}
-              aria-label="预览"
-              onClick={() => previewFile(file)}
-            />
+        <span
+          className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                aria-label="预览"
+                onClick={() => previewFile(file)}
+              >
+                <Eye className="size-3.5" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>预览</TooltipContent>
           </Tooltip>
-          <Tooltip title="下载">
-            <Button
-              type="text"
-              size="small"
-              icon={<Download size={15} />}
-              aria-label="下载"
-              onClick={() => downloadFile(file)}
-            />
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                aria-label="下载"
+                onClick={() => downloadFile(file)}
+              >
+                <Download className="size-3.5" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>下载</TooltipContent>
           </Tooltip>
         </span>
       )}
@@ -74,7 +91,7 @@ function FileChip({ file }: { file: FileRef }) {
 export function FileChips({ files }: { files: FileRef[] }) {
   if (!files.length) return null;
   return (
-    <div className={styles.list}>
+    <div className="flex flex-wrap gap-2">
       {files.map((file) => (
         <FileChip key={file.artifact_id} file={file} />
       ))}

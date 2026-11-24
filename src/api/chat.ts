@@ -1,6 +1,6 @@
-import { XStream } from '@ant-design/x-sdk';
 import type { AGUIEvent, Message as AguiMessage, RunAgentInput } from '@ag-ui/core';
 import { ApiError, authorizedFetch, request, unwrap, type Page } from './client';
+import { readRunFrames } from './sse';
 
 export interface Session {
   id: string;
@@ -148,7 +148,7 @@ export const agUiApi = {
     if (!runId || !response.body || !Number.isSafeInteger(after)) {
       throw new ApiError('运行事件流缺少运行标识', response.status, 0);
     }
-    return { runId, after, frames: readFrames(response.body, runId) };
+    return { runId, after, frames: readRunFrames(response.body, runId) };
   },
 };
 
@@ -163,18 +163,9 @@ export const runApi = {
     if (!response.ok || !response.body) {
       throw new ApiError('无法连接运行事件流', response.status, 0);
     }
-    yield* readFrames(response.body, runId);
+    yield* readRunFrames(response.body, runId);
   },
 };
-
-/** 解析 SSE：只取标准协议事件（无事件名），游标来自 id「业务运行ID:序号」。 */
-async function* readFrames(body: ReadableStream<Uint8Array>, runId: string) {
-  for await (const chunk of XStream({ readableStream: body })) {
-    if (!chunk.data || (chunk.event && chunk.event !== 'message')) continue;
-    const sequence = Number(String(chunk.id).slice(runId.length + 1));
-    yield { sequence, event: JSON.parse(chunk.data) as AGUIEvent };
-  }
-}
 
 export const artifactApi = {
   upload: (files: File[]) => {

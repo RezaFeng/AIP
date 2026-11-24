@@ -1,9 +1,22 @@
-import { App, Button, Dropdown, type MenuProps } from 'antd';
 import { Check, ChevronUp } from 'lucide-react';
 import { useState } from 'react';
+import { toast } from 'sonner';
+import { Button } from '@/components/ui/button';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
+import { cn } from '@/lib/utils';
 import type { AgentSummary } from './queries';
 import { reasoningLabels, useReasoning, type ReasoningLevel } from './reasoning';
-import styles from './ModelPicker.module.css';
 
 export interface ModelOption {
   id: number;
@@ -25,92 +38,103 @@ const levels: ReasoningLevel[] = ['auto', 'off', 'low', 'medium', 'high'];
 
 /** 输入框右下角：模型与推理等级两级菜单，按钮显示“模型 · 推理等级”。 */
 export function ModelPicker({ agent, models, modelId, onModelChange, disabled }: Props) {
-  const { message } = App.useApp();
   const reasoning = useReasoning(agent);
   const current = models.find((m) => m.id === modelId);
   const [open, setOpen] = useState(false);
 
-  const checked = (label: string, on: boolean) => (
-    <span className={styles.option}>
-      {label}
-      {on && <Check size={14} className={styles.check} />}
-    </span>
-  );
-
   const providers = [...new Set(models.map((m) => m.provider ?? ''))];
-  const modelItems = providers.flatMap((provider): NonNullable<MenuProps['items']> => {
-    const options = models
-      .filter((m) => (m.provider ?? '') === provider)
-      .map((m) => ({
-        key: `model-${m.id}`,
-        label: checked(m.label, m.id === modelId),
-        disabled: m.disabled,
-        onClick: () => onModelChange(m.id),
-      }));
-    return provider
-      ? [{ type: 'group' as const, key: provider, label: provider, children: options }]
-      : options;
-  });
 
   const changeLevel = (level: ReasoningLevel) =>
-    reasoning.change(level).catch((error: Error) => message.error(error.message));
-
-  const items: MenuProps['items'] = [
-    {
-      key: 'model',
-      label: <Row title="模型" value={current?.label ?? '选择模型'} />,
-      children: modelItems,
-      popupClassName: styles.submenu,
-    },
-    {
-      key: 'reasoning',
-      label: (
-        <Row
-          title="推理等级"
-          value={reasoning.level ? reasoningLabels[reasoning.level] : '跟随智能体'}
-        />
-      ),
-      disabled: !reasoning.editable,
-      children: levels.map((level, index) => ({
-        key: `level-${level}`,
-        label: checked(reasoningLabels[level], level === reasoning.level),
-        onClick: () => changeLevel(level),
-        ...(index === 2 && { className: styles.divided }),
-      })),
-      popupClassName: styles.submenu,
-    },
-  ];
+    reasoning.change(level).catch((error: Error) => toast.error(error.message));
 
   return (
-    <Dropdown
-      menu={{ items }}
-      trigger={['click']}
-      placement="topRight"
-      disabled={disabled}
-      open={open}
-      onOpenChange={setOpen}
-    >
-      <Button
-        type="text"
-        className={styles.trigger}
-        data-open={open}
-        iconPlacement="end"
-        icon={<ChevronUp size={14} className={styles.chevron} />}
-      >
-        <span className={styles.model}>{current?.label ?? '选择模型'}</span>
-        {reasoning.level && (
-          <span className={styles.level}>{reasoningLabels[reasoning.level]}</span>
-        )}
-      </Button>
-    </Dropdown>
-  );
-}
+    <DropdownMenu open={open} onOpenChange={setOpen}>
+      <DropdownMenuTrigger asChild disabled={disabled}>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          disabled={disabled}
+          className="h-8 max-w-[220px] gap-1.5 px-2.5 text-xs font-normal text-muted-foreground hover:text-foreground"
+        >
+          <span className="truncate font-medium text-foreground">
+            {current?.label ?? '选择模型'}
+          </span>
+          {reasoning.level && (
+            <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+              {reasoningLabels[reasoning.level]}
+            </span>
+          )}
+          <ChevronUp
+            className={cn(
+              'size-3.5 shrink-0 transition-transform duration-200',
+              open && 'rotate-180',
+            )}
+          />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent side="top" align="end" className="w-56">
+        <DropdownMenuSub>
+          <DropdownMenuSubTrigger className="justify-between gap-3">
+            <span>模型</span>
+            <span className="max-w-28 truncate text-xs text-muted-foreground">
+              {current?.label ?? '选择模型'}
+            </span>
+          </DropdownMenuSubTrigger>
+          <DropdownMenuSubContent className="max-h-72 w-56 overflow-y-auto">
+            {providers.map((provider, groupIndex) => {
+              const groupModels = models.filter((m) => (m.provider ?? '') === provider);
+              if (!groupModels.length) return null;
+              return (
+                <DropdownMenuGroup key={provider || `_default_${groupIndex}`}>
+                  {groupIndex > 0 && <DropdownMenuSeparator />}
+                  {provider && (
+                    <DropdownMenuLabel className="text-xs text-muted-foreground">
+                      {provider}
+                    </DropdownMenuLabel>
+                  )}
+                  {groupModels.map((m) => (
+                    <DropdownMenuItem
+                      key={m.id}
+                      disabled={m.disabled}
+                      onClick={() => onModelChange(m.id)}
+                      className="justify-between gap-2"
+                    >
+                      <span className="truncate">{m.label}</span>
+                      {m.id === modelId && <Check className="size-3.5 shrink-0 text-primary" />}
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuGroup>
+              );
+            })}
+          </DropdownMenuSubContent>
+        </DropdownMenuSub>
 
-function Row({ title, value }: { title: string; value: string }) {
-  return (
-    <span className={styles.row}>
-      {title}
-      <span className={styles.value}>{value}</span>
-    </span>
+        <DropdownMenuSub>
+          <DropdownMenuSubTrigger disabled={!reasoning.editable} className="justify-between gap-3">
+            <span>推理等级</span>
+            <span className="text-xs text-muted-foreground">
+              {reasoning.level ? reasoningLabels[reasoning.level] : '跟随智能体'}
+            </span>
+          </DropdownMenuSubTrigger>
+          <DropdownMenuSubContent className="w-40">
+            {levels.map((level, index) => (
+              <div key={level}>
+                {index === 2 && <DropdownMenuSeparator />}
+                <DropdownMenuItem
+                  onClick={() => void changeLevel(level)}
+                  className="justify-between gap-2"
+                >
+                  <span>{reasoningLabels[level]}</span>
+                  {level === reasoning.level && (
+                    <Check className="size-3.5 shrink-0 text-primary" />
+                  )}
+                </DropdownMenuItem>
+              </div>
+            ))}
+          </DropdownMenuSubContent>
+        </DropdownMenuSub>
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }
