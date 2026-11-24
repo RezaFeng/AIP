@@ -82,7 +82,7 @@ export function ModelPicker({ agent, models, modelId, onModelChange, disabled }:
               {current?.label ?? '选择模型'}
             </span>
           </DropdownMenuSubTrigger>
-          <DropdownMenuSubContent className="max-h-72 w-56 overflow-y-auto">
+          <DropdownMenuSubContent className="no-scrollbar max-h-72 w-56 overflow-y-auto">
             <DropdownMenuRadioGroup
               value={modelId !== undefined ? String(modelId) : ''}
               onValueChange={(value) => onModelChange(Number(value))}

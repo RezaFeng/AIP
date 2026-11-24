@@ -1,9 +1,8 @@
 import { X } from 'lucide-react';
-import { useMemo, useRef, type ReactNode } from 'react';
+import { useCallback, useMemo, useRef, type ReactNode } from 'react';
 import {
   Combobox,
   ComboboxChip,
-  ComboboxChipRemove,
   ComboboxChips,
   ComboboxChipsInput,
   ComboboxCollection,
@@ -12,10 +11,10 @@ import {
   ComboboxGroup,
   ComboboxGroupLabel,
   ComboboxItem,
-  ComboboxItemIndicator,
   ComboboxList,
   ComboboxTrigger,
   ComboboxValue,
+  useComboboxAnchor,
   useComboboxFilter,
 } from '@/components/ui/combobox';
 import { cn } from '@/lib/utils';
@@ -69,6 +68,7 @@ export function MultiSelect<T extends string | number>({
   renderOption,
 }: Props<T>) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const anchorRef = useComboboxAnchor();
   const { contains } = useComboboxFilter();
 
   const comboboxGroups = useMemo<ComboboxGroupData<T>[]>(() => {
@@ -94,6 +94,24 @@ export function MultiSelect<T extends string | number>({
     [value, byValue],
   );
 
+  const handleValueChange = useCallback(
+    (next: MultiSelectOption<T>[]) => onChange(next.map((item) => item.value)),
+    [onChange],
+  );
+
+  const itemToStringLabel = useCallback((item: MultiSelectOption<T>) => item.label, []);
+
+  const isItemEqualToValue = useCallback(
+    (a: MultiSelectOption<T>, b: MultiSelectOption<T>) => a.value === b.value,
+    [],
+  );
+
+  const filterOption = useCallback(
+    (item: MultiSelectOption<T>, query: string) =>
+      contains(item.label, query) || (item.description ? contains(item.description, query) : false),
+    [contains],
+  );
+
   return (
     <div ref={containerRef} className="relative w-full">
       <Combobox
@@ -101,20 +119,15 @@ export function MultiSelect<T extends string | number>({
         disabled={disabled}
         items={comboboxGroups}
         value={selectedItems}
-        onValueChange={(next: MultiSelectOption<T>[]) => onChange(next.map((item) => item.value))}
-        itemToStringLabel={(item: MultiSelectOption<T>) => item.label}
-        isItemEqualToValue={(a: MultiSelectOption<T>, b: MultiSelectOption<T>) =>
-          a.value === b.value
-        }
-        filter={(item: MultiSelectOption<T>, query: string) =>
-          contains(item.label, query) ||
-          (item.description ? contains(item.description, query) : false)
-        }
+        onValueChange={handleValueChange}
+        itemToStringLabel={itemToStringLabel}
+        isItemEqualToValue={isItemEqualToValue}
+        filter={filterOption}
       >
         <ComboboxChips
+          ref={anchorRef}
           aria-invalid={invalid}
           className={cn(
-            invalid && 'border-destructive ring-[3px] ring-destructive/20',
             disabled && 'pointer-events-none cursor-not-allowed bg-muted/60 opacity-60',
             className,
           )}
@@ -123,9 +136,12 @@ export function MultiSelect<T extends string | number>({
             {(selected: MultiSelectOption<T>[]) => (
               <>
                 {selected.map((option) => (
-                  <ComboboxChip key={String(option.value)} aria-label={option.label}>
+                  <ComboboxChip
+                    key={String(option.value)}
+                    aria-label={option.label}
+                    showRemove={!disabled}
+                  >
                     <span className="truncate">{option.label}</span>
-                    {!disabled && <ComboboxChipRemove aria-label={`移除 ${option.label}`} />}
                   </ComboboxChip>
                 ))}
                 <ComboboxChipsInput
@@ -156,7 +172,7 @@ export function MultiSelect<T extends string | number>({
           </div>
         </ComboboxChips>
 
-        <ComboboxContent container={containerRef}>
+        <ComboboxContent anchor={anchorRef} container={containerRef}>
           <ComboboxEmpty>{emptyText}</ComboboxEmpty>
           <ComboboxList>
             {(group: ComboboxGroupData<T>, index: number) => (
@@ -179,7 +195,6 @@ export function MultiSelect<T extends string | number>({
                           </div>
                         )}
                       </div>
-                      <ComboboxItemIndicator />
                     </ComboboxItem>
                   )}
                 </ComboboxCollection>
