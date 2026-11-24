@@ -7,15 +7,34 @@ const labels = {
   blocked: { text: '不可调用', color: 'error' },
 } as const;
 
-/** 工具对当前用户的可调用状态；不可调用时悬停显示原因与处理建议。 */
+/** 强制审批的原因：这些情况下审批方式选“无需审批”也不生效。 */
+const constraintHints: Record<string, string> = {
+  non_idempotent_write:
+    '写操作每次调用前都需审批，审批方式不生效；未声明只读的工具按写操作处理，只读工具可在“…”中确认为只读',
+  untrusted_read_declaration: '只读由他人确认，调用前需审批',
+  caller_requires_approval: '本轮要求每次调用前确认',
+  deployment_requires_approval: '平台要求所有工具调用前审批',
+};
+
+/** 悬停说明：不可调用时为原因与处理建议；需审批时为强制审批的原因（若有）。 */
+function hintOf(callability: Callability) {
+  if (callability.status === 'blocked') {
+    return [callability.message, callability.action].filter(Boolean).join('；');
+  }
+  if (callability.status === 'approval_required') {
+    return callability.policy?.constraints.map((c) => constraintHints[c] ?? c).join('；');
+  }
+  return undefined;
+}
+
+/** 工具对当前用户的可调用状态，悬停说明原因。 */
 export function CallabilityTag({ callability }: { callability: Callability }) {
   const { text, color } = labels[callability.status];
+  const hint = hintOf(callability);
   const tag = (
     <Tag color={color} variant="outlined">
       {text}
     </Tag>
   );
-  if (callability.status !== 'blocked') return tag;
-  const hint = [callability.message, callability.action].filter(Boolean).join('；');
-  return <Tooltip title={hint}>{tag}</Tooltip>;
+  return hint ? <Tooltip title={hint}>{tag}</Tooltip> : tag;
 }

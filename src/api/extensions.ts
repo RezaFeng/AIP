@@ -78,6 +78,12 @@ export interface Callability {
   status: 'direct' | 'approval_required' | 'blocked';
   message: string;
   action: string | null;
+  /**
+   * 生效的审批策略；constraints 为不受审批方式控制、强制审批的原因：
+   * non_idempotent_write（未验收幂等契约的写操作）、untrusted_read_declaration（他人确认的只读）、
+   * caller_requires_approval（本轮要求确认）、deployment_requires_approval（平台要求）。
+   */
+  policy?: { constraints: string[] };
 }
 
 /** 连接目录中的工具：当前发布版本及可调用状态。 */

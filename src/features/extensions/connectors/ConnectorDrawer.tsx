@@ -371,7 +371,13 @@ function ToolRow({ tool, remote, busy, locked, onAct, onConfirmReadOnly, onSync 
         <p className={styles.toolDescription}>{tool.description}</p>
       </div>
       {/* 写操作每次调用前都需审批，审批方式只对只读工具生效 */}
-      <Tooltip title={write ? '写操作每次调用前都需审批' : undefined}>
+      <Tooltip
+        title={
+          write
+            ? '写操作每次调用前都需审批，审批方式不生效；只读工具可在“…”中确认为只读'
+            : undefined
+        }
+      >
         <span>
           <Select<ApprovalMode>
             className={styles.approvalSelect}
