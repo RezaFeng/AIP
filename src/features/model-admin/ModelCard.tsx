@@ -1,10 +1,11 @@
-import { Button, Checkbox } from 'antd';
 import { Pencil } from 'lucide-react';
 import type { ModelParams } from '@/api/models';
+import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
+import { cn } from '@/lib/utils';
 import { capabilityLabels, formatContextLength } from './labels';
 import type { TestOutcome } from './testing';
 import { TestStatus } from './TestStatus';
-import styles from './ModelCard.module.css';
 
 interface Props {
   name: string;
@@ -37,14 +38,27 @@ export function ModelCard({
   ].join(' · ');
 
   return (
-    <div className={styles.card} data-active={active} data-checked={checked}>
-      {onCheck && (
-        <Checkbox disabled={added} checked={checked} onChange={(e) => onCheck(e.target.checked)} />
+    <div
+      data-active={active || undefined}
+      data-checked={checked || undefined}
+      className={cn(
+        'flex items-center gap-3 rounded-lg border border-border bg-card p-4 transition-colors',
+        checked && 'border-[var(--nw-primary-border)]',
+        active && 'border-primary bg-[var(--nw-primary-subtle)]',
       )}
-      <div className={styles.info}>
-        <div className={styles.name}>{name}</div>
-        <div className={styles.id}>{externalId}</div>
-        <div className={styles.summary}>{summary}</div>
+    >
+      {onCheck && (
+        <Checkbox
+          disabled={added}
+          checked={Boolean(checked)}
+          onCheckedChange={(value) => onCheck(value === true)}
+          aria-label={`选择 ${name}`}
+        />
+      )}
+      <div className="min-w-0 flex-1">
+        <div className="truncate font-semibold text-foreground">{name}</div>
+        <div className="truncate text-xs text-muted-foreground">{externalId}</div>
+        <div className="mt-0.5 text-xs text-primary">{summary}</div>
       </div>
       {added ? (
         <TestStatus status="neutral">已接入</TestStatus>
@@ -52,14 +66,26 @@ export function ModelCard({
         <OutcomeText outcome={outcome} pending={Boolean(onCheck)} />
       )}
       {onEdit && !added && (
-        <Button size="small" icon={<Pencil size={14} />} onClick={onEdit} aria-label="编辑参数" />
+        <Button
+          type="button"
+          variant="outline"
+          size="icon-sm"
+          onClick={onEdit}
+          aria-label="编辑参数"
+        >
+          <Pencil className="size-3.5" />
+        </Button>
       )}
     </div>
   );
 }
 
 function OutcomeText({ outcome, pending }: { outcome?: TestOutcome; pending: boolean }) {
-  if (!outcome) return pending ? <span className={styles.muted}>保存后测试</span> : null;
+  if (!outcome) {
+    return pending ? (
+      <span className="shrink-0 text-xs text-[var(--nw-text-tertiary)]">保存后测试</span>
+    ) : null;
+  }
   switch (outcome.status) {
     case 'testing':
       return <TestStatus status="testing">测试中</TestStatus>;

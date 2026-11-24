@@ -1,10 +1,31 @@
-import { App, Button, Descriptions, Dropdown, Input, Select, Space, Tag, Tooltip } from 'antd';
-import { CircleAlert, Ellipsis, Search } from 'lucide-react';
+import { CircleAlert, Ellipsis } from 'lucide-react';
 import { useState } from 'react';
+import { toast } from 'sonner';
 import { modelApi, type Model, type Provider } from '@/api/models';
+import { confirmDialog } from '@/components/ConfirmDialog';
+import { InfoPanel } from '@/components/InfoPanel';
+import { PageFilters } from '@/components/PageShell';
+import { ResponsiveTable, type ResponsiveColumn } from '@/components/ResponsiveTable';
+import { SearchInput } from '@/components/SearchInput';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useAction } from '@/hooks/useAction';
 import { matchesKeyword } from '@/utils/search';
-import { ResponsiveTable, type ResponsiveColumn } from '@/components/ResponsiveTable';
 import {
   availabilityFailureLabel,
   availabilityLabel,
@@ -17,8 +38,6 @@ import {
 } from './labels';
 import { useModelAdminCache } from './queries';
 import { describeError, testModel } from './testing';
-import page from '@/styles/page.module.css';
-import styles from './ModelManagementPage.module.css';
 
 interface Props {
   models: Model[];
@@ -34,8 +53,9 @@ interface Filters {
   type?: ModelType;
 }
 
+const ALL = '__all__';
+
 export function ModelTable({ models, providers, loading, onEdit }: Props) {
-  const { message, modal } = App.useApp();
   const cache = useModelAdminCache();
   const [filters, setFilters] = useState<Filters>({ keyword: '' });
   const providerName = (id: number) => providers.find((p) => p.id === id)?.name ?? '—';
@@ -51,47 +71,44 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
   const { run } = useAction(cache.refreshModels);
 
   const confirmDisable = (model: Model) =>
-    modal.confirm({
+    confirmDialog({
       title: `停用 ${model.display_name}？`,
-      content: (
-        <>
+      description: (
+        <div className="flex flex-col gap-3">
           <p>停用后，该模型将从用户端的模型选择器中隐藏，并停止接受新的调用。</p>
-          <Descriptions
-            size="small"
-            column={1}
-            colon={false}
-            className={styles.facts}
+          <InfoPanel
             items={[
-              { key: 'id', label: '模型 ID', children: model.external_id },
-              { key: 'provider', label: '供应商', children: providerName(model.provider_id) },
-              { key: 'scope', label: '当前可用范围', children: availabilityLabel(model) },
+              { key: 'id', label: '模型 ID', value: model.external_id },
+              { key: 'provider', label: '供应商', value: providerName(model.provider_id) },
+              { key: 'scope', label: '当前可用范围', value: availabilityLabel(model) },
             ]}
           />
-        </>
+        </div>
       ),
-      okText: '确认',
-      okButtonProps: { danger: true },
-      onOk: () => run(() => modelApi.update(model.id, { status: 0 }), '模型已停用'),
+      confirmText: '确认',
+      destructive: true,
+      onConfirm: () => run(() => modelApi.update(model.id, { status: 0 }), '模型已停用'),
     });
 
   const confirmDelete = (model: Model) =>
-    modal.confirm({
+    confirmDialog({
       title: `删除 ${model.display_name}？`,
-      content: '删除后不可恢复；仍被 AI员工使用的模型无法删除。',
-      okText: '删除',
-      okButtonProps: { danger: true },
-      onOk: () => run(() => modelApi.remove(model.id), '模型已删除'),
+      description: '删除后不可恢复；仍被 AI员工使用的模型无法删除。',
+      confirmText: '删除',
+      destructive: true,
+      onConfirm: () => run(() => modelApi.remove(model.id), '模型已删除'),
     });
 
   const runTest = async (model: Model) => {
-    const key = `test-${model.id}`;
-    message.loading({ key, content: `正在测试 ${model.display_name}…`, duration: 0 });
+    const toastId = toast.loading(`正在测试 ${model.display_name}…`);
     const outcome = await testModel(model).catch(describeError);
     await cache.refreshModels();
     if (outcome.status === 'passed') {
-      message.success({ key, content: `${model.display_name} 测试通过 · ${outcome.latency} ms` });
+      toast.success(`${model.display_name} 测试通过 · ${outcome.latency} ms`, { id: toastId });
     } else if (outcome.status === 'failed') {
-      message.error({ key, content: `${model.display_name}：${outcome.reason}` });
+      toast.error(`${model.display_name}：${outcome.reason}`, { id: toastId });
+    } else {
+      toast.dismiss(toastId);
     }
   };
 
@@ -101,15 +118,18 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
       title: '模型名称',
       render: (_, m) => (
         <div>
-          <div className={styles.primary}>
-            {m.display_name}
+          <div className="flex flex-wrap items-center gap-2 font-medium text-foreground">
+            <span>{m.display_name}</span>
             {m.is_default && (
-              <Tag color="blue" variant="filled" className={styles.inlineTag}>
+              <Badge
+                variant="outline"
+                className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
+              >
                 默认
-              </Tag>
+              </Badge>
             )}
           </div>
-          <div className={styles.secondary}>{m.external_id}</div>
+          <div className="text-xs text-muted-foreground">{m.external_id}</div>
         </div>
       ),
     },
@@ -120,11 +140,22 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
       render: (_, m) => {
         const pending = unverifiedCapabilities(m);
         return (
-          <span className={styles.withIcon}>
+          <span className="inline-flex items-center gap-1.5">
             {modelTypeLabels[modelType(m)]}
             {pending.length > 0 && (
-              <Tooltip title={`待验证：${pending.map((c) => capabilityLabels[c]).join('、')}`}>
-                <CircleAlert size={14} className={styles.warning} />
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span
+                    tabIndex={0}
+                    className="inline-flex cursor-help items-center text-[var(--nw-warning)]"
+                    aria-label={`待验证：${pending.map((c) => capabilityLabels[c]).join('、')}`}
+                  >
+                    <CircleAlert className="size-3.5" />
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent>
+                  待验证：{pending.map((c) => capabilityLabels[c]).join('、')}
+                </TooltipContent>
               </Tooltip>
             )}
           </span>
@@ -135,67 +166,103 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
     {
       key: 'status',
       title: '状态',
-      render: (_, m) =>
-        m.status !== 1 ? (
-          <Tag variant="filled">已停用</Tag>
-        ) : m.availability_failure ? (
-          <Tooltip title={availabilityFailureLabel(m.availability_failure)}>
-            <Tag color="error" variant="filled">
-              暂不可用
-            </Tag>
-          </Tooltip>
-        ) : (
-          <Tag color="success" variant="filled">
+      render: (_, m) => {
+        if (m.status !== 1) {
+          return (
+            <Badge
+              variant="outline"
+              className="border-border bg-muted font-normal text-muted-foreground"
+            >
+              已停用
+            </Badge>
+          );
+        }
+        if (m.availability_failure) {
+          return (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Badge
+                  variant="outline"
+                  className="cursor-help border-[var(--nw-error-border)] bg-[var(--nw-error-bg)] font-normal text-[var(--nw-error)]"
+                >
+                  暂不可用
+                </Badge>
+              </TooltipTrigger>
+              <TooltipContent className="max-w-xs">
+                {availabilityFailureLabel(m.availability_failure)}
+              </TooltipContent>
+            </Tooltip>
+          );
+        }
+        return (
+          <Badge
+            variant="outline"
+            className="border-[var(--nw-success-border)] bg-[var(--nw-success-bg)] font-normal text-[var(--nw-success)]"
+          >
             已启用
-          </Tag>
-        ),
+          </Badge>
+        );
+      },
     },
     { key: 'availability', title: '可用范围', render: (_, m) => availabilityLabel(m) },
     {
       key: 'actions',
       title: '操作',
       render: (_, m) => (
-        <Space size={4}>
-          <Button type="link" size="small" onClick={() => onEdit(m)}>
+        <div className="flex items-center gap-1">
+          <Button
+            type="button"
+            variant="link"
+            size="sm"
+            className="h-auto px-1.5 py-0.5 font-normal"
+            onClick={() => onEdit(m)}
+          >
             编辑
           </Button>
           {m.status === 1 ? (
-            <Button type="link" size="small" onClick={() => confirmDisable(m)}>
+            <Button
+              type="button"
+              variant="link"
+              size="sm"
+              className="h-auto px-1.5 py-0.5 font-normal"
+              onClick={() => void confirmDisable(m)}
+            >
               停用
             </Button>
           ) : (
             <Button
-              type="link"
-              size="small"
-              onClick={() => run(() => modelApi.update(m.id, { status: 1 }), '模型已启用')}
+              type="button"
+              variant="link"
+              size="sm"
+              className="h-auto px-1.5 py-0.5 font-normal"
+              onClick={() => void run(() => modelApi.update(m.id, { status: 1 }), '模型已启用')}
             >
               启用
             </Button>
           )}
-          <Dropdown
-            trigger={['click']}
-            menu={{
-              items: [
-                {
-                  key: 'test',
-                  label: '一键测试',
-                  disabled: m.status !== 1,
-                  onClick: () => runTest(m),
-                },
-                {
-                  key: 'default',
-                  label: '设为默认',
-                  disabled: m.status !== 1 || m.is_default,
-                  onClick: () => run(() => modelApi.setDefault(m.id), '已设为默认模型'),
-                },
-                { type: 'divider' },
-                { key: 'delete', label: '删除', danger: true, onClick: () => confirmDelete(m) },
-              ],
-            }}
-          >
-            <Button type="text" size="small" icon={<Ellipsis size={16} />} aria-label="更多操作" />
-          </Dropdown>
-        </Space>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button type="button" variant="ghost" size="icon-xs" aria-label="更多操作">
+                <Ellipsis className="size-4" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem disabled={m.status !== 1} onClick={() => void runTest(m)}>
+                一键测试
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                disabled={m.status !== 1 || m.is_default}
+                onClick={() => void run(() => modelApi.setDefault(m.id), '已设为默认模型')}
+              >
+                设为默认
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem variant="destructive" onClick={() => void confirmDelete(m)}>
+                删除
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
       ),
     },
   ];
@@ -203,45 +270,79 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
   const enabled = models.filter((m) => m.status === 1).length;
 
   return (
-    <>
-      <div className={page.filters}>
-        <Input
-          className={page.search}
-          prefix={<Search size={16} />}
-          placeholder="搜索模型名称或模型 ID"
-          allowClear
+    <div className="flex flex-col gap-4">
+      <PageFilters>
+        <SearchInput
           value={filters.keyword}
-          onChange={(e) => setFilters({ ...filters, keyword: e.target.value })}
+          onChange={(keyword) => setFilters((prev) => ({ ...prev, keyword }))}
+          placeholder="搜索模型名称或模型 ID"
+          className="w-full md:w-[260px]"
         />
         <Select
-          className={page.filter}
-          placeholder="全部供应商"
-          allowClear
-          value={filters.providerId}
-          onChange={(providerId) => setFilters({ ...filters, providerId })}
-          options={providers.map((p) => ({ value: p.id, label: p.name }))}
-        />
+          value={filters.providerId === undefined ? ALL : String(filters.providerId)}
+          onValueChange={(value) =>
+            setFilters((prev) => ({
+              ...prev,
+              providerId: value === ALL ? undefined : Number(value),
+            }))
+          }
+        >
+          <SelectTrigger className="w-full sm:w-[150px]" aria-label="按供应商筛选">
+            <SelectValue placeholder="全部供应商" />
+          </SelectTrigger>
+          <SelectContent position="popper">
+            <SelectItem value={ALL}>全部供应商</SelectItem>
+            {providers.map((p) => (
+              <SelectItem key={p.id} value={String(p.id)}>
+                {p.name}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
         <Select
-          className={page.filter}
-          placeholder="全部状态"
-          allowClear
-          value={filters.status}
-          onChange={(status) => setFilters({ ...filters, status })}
-          options={[
-            { value: 1, label: '已启用' },
-            { value: 0, label: '已停用' },
-          ]}
-        />
+          value={filters.status === undefined ? ALL : String(filters.status)}
+          onValueChange={(value) =>
+            setFilters((prev) => ({
+              ...prev,
+              status: value === ALL ? undefined : (Number(value) as 0 | 1),
+            }))
+          }
+        >
+          <SelectTrigger className="w-full sm:w-[150px]" aria-label="按状态筛选">
+            <SelectValue placeholder="全部状态" />
+          </SelectTrigger>
+          <SelectContent position="popper">
+            <SelectItem value={ALL}>全部状态</SelectItem>
+            <SelectItem value="1">已启用</SelectItem>
+            <SelectItem value="0">已停用</SelectItem>
+          </SelectContent>
+        </Select>
         <Select
-          className={page.filter}
-          placeholder="全部模型类型"
-          allowClear
-          value={filters.type}
-          onChange={(type) => setFilters({ ...filters, type })}
-          options={Object.entries(modelTypeLabels).map(([value, label]) => ({ value, label }))}
-        />
-        <Button onClick={() => setFilters({ keyword: '' })}>重置</Button>
-      </div>
+          value={filters.type ?? ALL}
+          onValueChange={(value) =>
+            setFilters((prev) => ({
+              ...prev,
+              type: value === ALL ? undefined : (value as ModelType),
+            }))
+          }
+        >
+          <SelectTrigger className="w-full sm:w-[150px]" aria-label="按模型类型筛选">
+            <SelectValue placeholder="全部模型类型" />
+          </SelectTrigger>
+          <SelectContent position="popper">
+            <SelectItem value={ALL}>全部模型类型</SelectItem>
+            {Object.entries(modelTypeLabels).map(([value, label]) => (
+              <SelectItem key={value} value={value}>
+                {label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <Button type="button" variant="outline" onClick={() => setFilters({ keyword: '' })}>
+          重置
+        </Button>
+      </PageFilters>
+
       <ResponsiveTable
         columns={columns}
         dataSource={rows}
@@ -250,6 +351,6 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
         emptyText="没有符合条件的模型"
         summary={`共 ${models.length} 个模型 · ${enabled} 个已启用`}
       />
-    </>
+    </div>
   );
 }

@@ -1,70 +1,101 @@
 import { useMutation } from '@tanstack/react-query';
-import { App, Button, Drawer, Tag } from 'antd';
-import { useState } from 'react';
+import { toast } from 'sonner';
 import { modelApi, type Model, type ModelParams } from '@/api/models';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetFooter,
+  SheetHeader,
+  SheetTitle,
+} from '@/components/ui/sheet';
 import { capabilityLabels } from './labels';
 import { ModelParamsForm } from './ModelParamsForm';
 import { useModelAdminCache } from './queries';
-import shared from '@/styles/shared.module.css';
-import styles from './drawer.module.css';
 
 interface Props {
-  model: Model;
-  onClosed: () => void;
+  open: boolean;
+  model?: Model;
+  sessionKey: number;
+  onOpenChange: (open: boolean) => void;
 }
 
 const FORM_ID = 'edit-model-params';
 
-export function ModelEditDrawer({ model, onClosed }: Props) {
-  const { message } = App.useApp();
+export function ModelEditDrawer({ open, model, sessionKey, onOpenChange }: Props) {
+  return (
+    <Sheet open={open} onOpenChange={onOpenChange}>
+      <SheetContent side="right" className="w-full gap-0 p-0 sm:max-w-[600px]">
+        {model && (
+          <ModelEditBody
+            key={`${sessionKey}-${model.id}`}
+            model={model}
+            onClose={() => onOpenChange(false)}
+          />
+        )}
+      </SheetContent>
+    </Sheet>
+  );
+}
+
+function ModelEditBody({ model, onClose }: { model: Model; onClose: () => void }) {
   const cache = useModelAdminCache();
-  const [open, setOpen] = useState(true);
+
   const save = useMutation({
     mutationFn: (params: ModelParams) => modelApi.update(model.id, params),
     onSuccess: async () => {
       await cache.refreshModels();
-      message.success('模型参数已保存，修改能力后请重新测试');
-      setOpen(false);
+      toast.success('模型参数已保存，修改能力后请重新测试');
+      onClose();
     },
     onError: (error) => {
-      message.error(error.message);
+      toast.error(error.message);
     },
   });
 
   return (
-    <Drawer
-      open={open}
-      title={`编辑参数 · ${model.display_name}`}
-      size={600}
-      onClose={() => setOpen(false)}
-      afterOpenChange={(visible) => !visible && onClosed()}
-      footer={
-        <div className={shared.drawerFooter}>
-          <Button onClick={() => setOpen(false)}>取消</Button>
-          <Button type="primary" htmlType="submit" form={FORM_ID} loading={save.isPending}>
-            保存
-          </Button>
+    <>
+      <SheetHeader className="border-b border-border px-6 py-4 pr-12">
+        <SheetTitle>编辑参数 · {model.display_name}</SheetTitle>
+        <SheetDescription className="sr-only">修改模型显示名称、能力与上下文长度</SheetDescription>
+      </SheetHeader>
+
+      <div className="flex flex-1 flex-col gap-6 overflow-y-auto px-6 py-6">
+        <ModelParamsForm
+          id={FORM_ID}
+          externalId={model.external_id}
+          value={model}
+          onSubmit={(params) => save.mutate(params)}
+        />
+
+        <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+          <span>已验证能力</span>
+          {model.verified_capabilities.length ? (
+            model.verified_capabilities.map((c) => (
+              <Badge
+                key={c}
+                variant="outline"
+                className="border-[var(--nw-success-border)] bg-[var(--nw-success-bg)] font-normal text-[var(--nw-success)]"
+              >
+                {capabilityLabels[c]}
+              </Badge>
+            ))
+          ) : (
+            <span className="text-[var(--nw-text-tertiary)]">暂无，请在列表中执行测试</span>
+          )}
         </div>
-      }
-    >
-      <ModelParamsForm
-        id={FORM_ID}
-        externalId={model.external_id}
-        value={model}
-        onSubmit={save.mutate}
-      />
-      <div className={styles.verified}>
-        <span>已验证能力</span>
-        {model.verified_capabilities.length ? (
-          model.verified_capabilities.map((c) => (
-            <Tag key={c} color="success" variant="filled">
-              {capabilityLabels[c]}
-            </Tag>
-          ))
-        ) : (
-          <span className={styles.muted}>暂无，请在列表中执行测试</span>
-        )}
       </div>
-    </Drawer>
+
+      <SheetFooter className="flex-row justify-end gap-3 px-6 py-4">
+        <Button type="button" variant="outline" onClick={onClose}>
+          取消
+        </Button>
+        <Button type="submit" form={FORM_ID} loading={save.isPending}>
+          保存
+        </Button>
+      </SheetFooter>
+    </>
   );
 }

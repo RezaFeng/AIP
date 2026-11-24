@@ -1,16 +1,31 @@
-import { App, Button, Dropdown, Input, Select, Space } from 'antd';
-import { Ellipsis, Search } from 'lucide-react';
+import { Ellipsis } from 'lucide-react';
 import { useState } from 'react';
 import { providerApi, type Model, type Provider } from '@/api/models';
-import { useAction } from '@/hooks/useAction';
+import { confirmDialog } from '@/components/ConfirmDialog';
+import { PageFilters } from '@/components/PageShell';
 import { ResponsiveTable, type ResponsiveColumn } from '@/components/ResponsiveTable';
+import { SearchInput } from '@/components/SearchInput';
+import { Button } from '@/components/ui/button';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import { useAction } from '@/hooks/useAction';
 import { formatTime } from '@/utils/format';
 import { matchesKeyword } from '@/utils/search';
 import { failureLabel } from './labels';
 import { useModelAdminCache, useProviderKinds, useProviderTests } from './queries';
 import { TestStatus } from './TestStatus';
-import page from '@/styles/page.module.css';
-import styles from './ModelManagementPage.module.css';
 
 interface Props {
   providers: Provider[];
@@ -28,14 +43,15 @@ interface Row extends Provider {
   checkedAt?: number;
 }
 
+const ALL = '__all__';
+
 const healthOptions = [
   { value: 'healthy', label: '连接正常' },
   { value: 'failed', label: '连接异常' },
   { value: 'disabled', label: '已停用' },
-];
+] as const;
 
 export function ProviderTable({ providers, models, loading, onEdit, onImport }: Props) {
-  const { modal } = App.useApp();
   const cache = useModelAdminCache();
   const { data: kinds = [] } = useProviderKinds();
   const tests = useProviderTests(providers);
@@ -63,12 +79,12 @@ export function ProviderTable({ providers, models, loading, onEdit, onImport }: 
   const { run } = useAction(cache.refreshProviders);
 
   const confirmDelete = (provider: Provider) =>
-    modal.confirm({
+    confirmDialog({
       title: `删除供应商 ${provider.name}？`,
-      content: '只有未接入任何模型的供应商可以删除。',
-      okText: '删除',
-      okButtonProps: { danger: true },
-      onOk: () => run(() => providerApi.remove(provider.id), '供应商已删除'),
+      description: '只有未接入任何模型的供应商可以删除。',
+      confirmText: '删除',
+      destructive: true,
+      onConfirm: () => run(() => providerApi.remove(provider.id), '供应商已删除'),
     });
 
   const columns: ResponsiveColumn<Row>[] = [
@@ -77,8 +93,8 @@ export function ProviderTable({ providers, models, loading, onEdit, onImport }: 
       title: '供应商',
       render: (_, p) => (
         <div>
-          <div className={styles.primary}>{p.name}</div>
-          <div className={styles.secondary}>{p.base_url}</div>
+          <div className="font-medium text-foreground">{p.name}</div>
+          <div className="text-xs break-all text-muted-foreground">{p.base_url}</div>
         </div>
       ),
     },
@@ -102,74 +118,107 @@ export function ProviderTable({ providers, models, loading, onEdit, onImport }: 
       key: 'actions',
       title: '操作',
       render: (_, p) => (
-        <Space size={4}>
-          <Button type="link" size="small" onClick={() => onEdit(p)}>
+        <div className="flex items-center gap-1">
+          <Button
+            type="button"
+            variant="link"
+            size="sm"
+            className="h-auto px-1.5 py-0.5 font-normal"
+            onClick={() => onEdit(p)}
+          >
             编辑
           </Button>
           {p.health === 'failed' ? (
-            <Button type="link" size="small" onClick={() => cache.retestProvider(p.id)}>
+            <Button
+              type="button"
+              variant="link"
+              size="sm"
+              className="h-auto px-1.5 py-0.5 font-normal"
+              onClick={() => void cache.retestProvider(p.id)}
+            >
               重试
             </Button>
           ) : (
-            <Button type="link" size="small" disabled={p.status !== 1} onClick={() => onImport(p)}>
+            <Button
+              type="button"
+              variant="link"
+              size="sm"
+              disabled={p.status !== 1}
+              className="h-auto px-1.5 py-0.5 font-normal"
+              onClick={() => onImport(p)}
+            >
               获取模型
             </Button>
           )}
-          <Dropdown
-            trigger={['click']}
-            menu={{
-              items: [
-                {
-                  key: 'check',
-                  label: '检测',
-                  disabled: p.status !== 1,
-                  onClick: () => cache.retestProvider(p.id),
-                },
-                p.status === 1
-                  ? {
-                      key: 'disable',
-                      label: '停用',
-                      onClick: () =>
-                        run(() => providerApi.update(p.id, { status: 0 }), '供应商已停用'),
-                    }
-                  : {
-                      key: 'enable',
-                      label: '启用',
-                      onClick: () =>
-                        run(() => providerApi.update(p.id, { status: 1 }), '供应商已启用'),
-                    },
-                { type: 'divider' },
-                { key: 'delete', label: '删除', danger: true, onClick: () => confirmDelete(p) },
-              ],
-            }}
-          >
-            <Button type="text" size="small" icon={<Ellipsis size={16} />} aria-label="更多操作" />
-          </Dropdown>
-        </Space>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button type="button" variant="ghost" size="icon-xs" aria-label="更多操作">
+                <Ellipsis className="size-4" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem
+                disabled={p.status !== 1}
+                onClick={() => void cache.retestProvider(p.id)}
+              >
+                检测
+              </DropdownMenuItem>
+              {p.status === 1 ? (
+                <DropdownMenuItem
+                  onClick={() =>
+                    void run(() => providerApi.update(p.id, { status: 0 }), '供应商已停用')
+                  }
+                >
+                  停用
+                </DropdownMenuItem>
+              ) : (
+                <DropdownMenuItem
+                  onClick={() =>
+                    void run(() => providerApi.update(p.id, { status: 1 }), '供应商已启用')
+                  }
+                >
+                  启用
+                </DropdownMenuItem>
+              )}
+              <DropdownMenuSeparator />
+              <DropdownMenuItem variant="destructive" onClick={() => void confirmDelete(p)}>
+                删除
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
       ),
     },
   ];
 
   return (
-    <>
-      <div className={page.filters}>
-        <Input
-          className={page.search}
-          prefix={<Search size={16} />}
-          placeholder="搜索供应商名称"
-          allowClear
+    <div className="flex flex-col gap-4">
+      <PageFilters>
+        <SearchInput
           value={keyword}
-          onChange={(e) => setKeyword(e.target.value)}
+          onChange={setKeyword}
+          placeholder="搜索供应商名称"
+          className="w-full md:w-[260px]"
         />
         <Select
-          className={page.filter}
-          placeholder="全部连接状态"
-          allowClear
-          value={health}
-          onChange={setHealth}
-          options={healthOptions}
-        />
+          value={health ?? ALL}
+          onValueChange={(value) => setHealth(value === ALL ? undefined : (value as Health))}
+        >
+          <SelectTrigger className="w-full sm:w-[150px]" aria-label="按连接状态筛选">
+            <SelectValue placeholder="全部连接状态" />
+          </SelectTrigger>
+          <SelectContent position="popper">
+            <SelectItem value={ALL}>全部连接状态</SelectItem>
+            {healthOptions.map((item) => (
+              <SelectItem key={item.value} value={item.value}>
+                {item.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
         <Button
+          type="button"
+          variant="outline"
           onClick={() => {
             setKeyword('');
             setHealth(undefined);
@@ -177,7 +226,8 @@ export function ProviderTable({ providers, models, loading, onEdit, onImport }: 
         >
           重置
         </Button>
-      </div>
+      </PageFilters>
+
       <ResponsiveTable
         columns={columns}
         dataSource={visible}
@@ -186,7 +236,7 @@ export function ProviderTable({ providers, models, loading, onEdit, onImport }: 
         emptyText="没有符合条件的供应商"
         summary={`共 ${providers.length} 家供应商`}
       />
-    </>
+    </div>
   );
 }
 

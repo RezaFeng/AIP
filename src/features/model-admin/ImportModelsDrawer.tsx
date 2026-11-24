@@ -1,7 +1,7 @@
 import { useMutation, useQuery, type UseQueryResult } from '@tanstack/react-query';
-import { App, Button, Checkbox, Drawer, Empty, Input, Select, Spin } from 'antd';
-import { Search, X } from 'lucide-react';
+import { LoaderCircle, X } from 'lucide-react';
 import { useState } from 'react';
+import { toast } from 'sonner';
 import {
   modelApi,
   providerApi,
@@ -11,36 +11,95 @@ import {
   type ModelParams,
 } from '@/api/models';
 import { breakpoints } from '@/app/breakpoints';
+import { EmptyState } from '@/components/EmptyState';
+import { MultiSelect } from '@/components/MultiSelect';
+import { SearchInput } from '@/components/SearchInput';
+import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Label } from '@/components/ui/label';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetFooter,
+  SheetHeader,
+  SheetTitle,
+} from '@/components/ui/sheet';
 import { useMinWidth } from '@/hooks/useMediaQuery';
+import { cn } from '@/lib/utils';
 import { matchesKeyword } from '@/utils/search';
 import { failureLabel } from './labels';
 import { ModelCard } from './ModelCard';
 import { ModelParamsForm } from './ModelParamsForm';
 import { useModelAdminCache, useProviders } from './queries';
 import { describeError, testModel, type TestOutcome } from './testing';
-import shared from '@/styles/shared.module.css';
-import styles from './ImportModelsDrawer.module.css';
 
 interface Props {
+  open: boolean;
   providerId?: number;
-  onClosed: () => void;
+  sessionKey: number;
+  onOpenChange: (open: boolean) => void;
 }
 
 const PARAMS_FORM_ID = 'import-model-params';
 
-export function ImportModelsDrawer({ providerId: initialProviderId, onClosed }: Props) {
-  const { message } = App.useApp();
-  const cache = useModelAdminCache();
+export function ImportModelsDrawer({ open, providerId, sessionKey, onOpenChange }: Props) {
   const isLaptopUp = useMinWidth(breakpoints.laptop);
+  const [editing, setEditing] = useState(false);
+
+  const widthClass = !isLaptopUp
+    ? 'w-full max-w-full sm:max-w-full'
+    : editing
+      ? 'w-full sm:max-w-[min(1200px,95vw)]'
+      : 'w-full sm:max-w-[700px]';
+
+  return (
+    <Sheet open={open} onOpenChange={onOpenChange}>
+      <SheetContent side="right" className={cn('gap-0 p-0', widthClass)}>
+        <ImportModelsBody
+          key={sessionKey}
+          initialProviderId={providerId}
+          isLaptopUp={isLaptopUp}
+          onEditingChange={setEditing}
+          onClose={() => onOpenChange(false)}
+        />
+      </SheetContent>
+    </Sheet>
+  );
+}
+
+function ImportModelsBody({
+  initialProviderId,
+  isLaptopUp,
+  onEditingChange,
+  onClose,
+}: {
+  initialProviderId?: number;
+  isLaptopUp: boolean;
+  onEditingChange: (editing: boolean) => void;
+  onClose: () => void;
+}) {
+  const cache = useModelAdminCache();
   const { data: providers = [] } = useProviders();
-  const [open, setOpen] = useState(true);
   const [providerId, setProviderId] = useState(initialProviderId);
   const [keyword, setKeyword] = useState('');
   const [selected, setSelected] = useState<string[]>([]);
   const [drafts, setDrafts] = useState<Record<string, ModelParams>>({});
-  const [editing, setEditing] = useState<DiscoveredModel>();
+  const [editing, setEditingModel] = useState<DiscoveredModel>();
   const [imported, setImported] = useState<Model[]>();
   const [outcomes, setOutcomes] = useState<Record<number, TestOutcome>>({});
+
+  const updateEditing = (next?: DiscoveredModel) => {
+    setEditingModel(next);
+    onEditingChange(Boolean(next));
+  };
 
   const discovery = useQuery({
     queryKey: ['provider-models', providerId],
@@ -57,34 +116,11 @@ export function ImportModelsDrawer({ providerId: initialProviderId, onClosed }: 
     setProviderId(id);
     setSelected([]);
     setDrafts({});
-    setEditing(undefined);
+    updateEditing(undefined);
   };
 
   const toggle = (id: string, checked: boolean) =>
     setSelected((prev) => (checked ? [...prev, id] : prev.filter((x) => x !== id)));
-
-  /** 导入勾选的模型，随后逐个测试（测试结果决定模型能否在用户端使用）。 */
-  const save = useMutation({
-    mutationFn: () =>
-      modelApi.import(
-        providerId!,
-        candidates
-          .filter((m) => selected.includes(m.external_id))
-          .map((m) => ({ external_id: m.external_id, ...paramsOf(m) })),
-      ),
-    onSuccess: async (result) => {
-      if (result.skipped_existing.length) {
-        message.warning(`已跳过已接入的模型：${result.skipped_existing.join('、')}`);
-      }
-      setEditing(undefined);
-      setImported(result.created);
-      await cache.refreshModels();
-      await testAll(result.created);
-    },
-    onError: (error) => {
-      message.error(error.message);
-    },
-  });
 
   const testAll = async (models: Model[]) => {
     setOutcomes(Object.fromEntries(models.map((m) => [m.id, { status: 'testing' }])));
@@ -97,99 +133,124 @@ export function ImportModelsDrawer({ providerId: initialProviderId, onClosed }: 
     await cache.refreshModels();
   };
 
+  /** 导入勾选的模型，随后逐个测试（测试结果决定模型能否在用户端使用）。 */
+  const save = useMutation({
+    mutationFn: () =>
+      modelApi.import(
+        providerId!,
+        candidates
+          .filter((m) => selected.includes(m.external_id))
+          .map((m) => ({ external_id: m.external_id, ...paramsOf(m) })),
+      ),
+    onSuccess: async (result) => {
+      if (result.skipped_existing.length) {
+        toast.warning(`已跳过已接入的模型：${result.skipped_existing.join('、')}`);
+      }
+      updateEditing(undefined);
+      setImported(result.created);
+      await cache.refreshModels();
+      await testAll(result.created);
+    },
+    onError: (error) => {
+      toast.error(error.message);
+    },
+  });
+
   const showList = !editing || isLaptopUp;
-  const size = !isLaptopUp ? '100%' : editing ? 1200 : 700;
+  const twoPane = Boolean(editing) && isLaptopUp;
+  const selectAllState: boolean | 'indeterminate' =
+    selectable.length > 0 && selected.length === selectable.length
+      ? true
+      : selected.length > 0
+        ? 'indeterminate'
+        : false;
 
   return (
-    <Drawer
-      open={open}
-      title="从供应商接入模型"
-      size={size}
-      onClose={() => setOpen(false)}
-      afterOpenChange={(visible) => !visible && onClosed()}
-      footer={
-        <div className={shared.drawerFooter}>
-          {imported ? (
-            <Button type="primary" onClick={() => setOpen(false)}>
-              完成
-            </Button>
-          ) : (
-            <>
-              <Button onClick={() => setOpen(false)}>取消</Button>
-              <Button
-                type="primary"
-                disabled={!selected.length}
-                loading={save.isPending}
-                onClick={() => save.mutate()}
-              >
-                保存{selected.length > 0 && `（${selected.length}）`}
-              </Button>
-            </>
-          )}
-        </div>
-      }
-    >
-      <div className={styles.body} data-editing={Boolean(editing) && isLaptopUp}>
-        {showList && (
-          <section className={styles.main}>
-            {imported ? (
-              <>
-                <h3 className={styles.heading}>测试已接入的模型</h3>
-                {imported.map((model) => (
-                  <ModelCard
-                    key={model.id}
-                    name={model.display_name}
-                    externalId={model.external_id}
-                    params={model}
-                    outcome={outcomes[model.id]}
-                  />
-                ))}
-              </>
-            ) : (
-              <>
-                <div className={styles.providerBar}>
-                  <span>供应商</span>
-                  <Select
-                    className={styles.providerSelect}
-                    placeholder="选择供应商"
-                    value={providerId}
-                    onChange={switchProvider}
-                    options={providers
-                      .filter((p) => p.status === 1)
-                      .map((p) => ({ value: p.id, label: p.name }))}
-                  />
-                  <Button
-                    disabled={providerId === undefined}
-                    loading={discovery.isFetching}
-                    onClick={() => discovery.refetch()}
-                  >
-                    获取模型
-                  </Button>
-                  <DiscoveryStatus discovery={discovery} />
-                </div>
+    <>
+      <SheetHeader className="border-b border-border px-6 py-4 pr-12">
+        <SheetTitle>从供应商接入模型</SheetTitle>
+        <SheetDescription className="sr-only">
+          从已启用供应商获取模型列表、调整参数并导入测试
+        </SheetDescription>
+      </SheetHeader>
 
-                <h3 className={styles.heading}>选择模型</h3>
-                <Input
-                  prefix={<Search size={16} />}
-                  placeholder="搜索模型 ID 或名称"
-                  allowClear
-                  value={keyword}
-                  onChange={(e) => setKeyword(e.target.value)}
-                />
-                <Checkbox
-                  className={styles.selectAll}
-                  disabled={!selectable.length}
-                  checked={selectable.length > 0 && selected.length === selectable.length}
-                  indeterminate={selected.length > 0 && selected.length < selectable.length}
-                  onChange={(e) =>
-                    setSelected(e.target.checked ? selectable.map((m) => m.external_id) : [])
-                  }
-                >
-                  全选 · 已选择 {selected.length} / {selectable.length} 个模型
-                </Checkbox>
+      <div className="flex-1 overflow-y-auto px-6 py-6">
+        <div className={cn('grid h-full gap-6', twoPane ? 'grid-cols-2' : 'grid-cols-1')}>
+          {showList && (
+            <section className="flex min-w-0 flex-col gap-3">
+              {imported ? (
+                <>
+                  <h3 className="text-base font-medium text-foreground">测试已接入的模型</h3>
+                  {imported.map((model) => (
+                    <ModelCard
+                      key={model.id}
+                      name={model.display_name}
+                      externalId={model.external_id}
+                      params={model}
+                      outcome={outcomes[model.id]}
+                    />
+                  ))}
+                </>
+              ) : (
+                <>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span className="text-sm text-foreground">供应商</span>
+                    <Select
+                      value={providerId === undefined ? undefined : String(providerId)}
+                      onValueChange={(value) => switchProvider(Number(value))}
+                    >
+                      <SelectTrigger className="w-[220px]">
+                        <SelectValue placeholder="选择供应商" />
+                      </SelectTrigger>
+                      <SelectContent position="popper">
+                        {providers
+                          .filter((p) => p.status === 1)
+                          .map((p) => (
+                            <SelectItem key={p.id} value={String(p.id)}>
+                              {p.name}
+                            </SelectItem>
+                          ))}
+                      </SelectContent>
+                    </Select>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      disabled={providerId === undefined}
+                      loading={discovery.isFetching}
+                      onClick={() => void discovery.refetch()}
+                    >
+                      获取模型
+                    </Button>
+                    <DiscoveryStatus discovery={discovery} />
+                  </div>
 
-                <Spin spinning={discovery.isFetching}>
-                  <div className={styles.list}>
+                  <h3 className="mt-2 text-base font-medium text-foreground">选择模型</h3>
+                  <SearchInput
+                    value={keyword}
+                    onChange={setKeyword}
+                    placeholder="搜索模型 ID 或名称"
+                  />
+
+                  <Label className="w-fit cursor-pointer gap-2 py-1 font-normal text-foreground">
+                    <Checkbox
+                      disabled={!selectable.length}
+                      checked={selectAllState}
+                      onCheckedChange={(checked) =>
+                        setSelected(checked === true ? selectable.map((m) => m.external_id) : [])
+                      }
+                    />
+                    <span>
+                      全选 · 已选择 {selected.length} / {selectable.length} 个模型
+                    </span>
+                  </Label>
+
+                  <div className="relative flex flex-col gap-3">
+                    {discovery.isFetching && (
+                      <div className="flex items-center justify-center gap-2 rounded-lg border border-border bg-card/80 py-6 text-sm text-muted-foreground">
+                        <LoaderCircle className="size-4 animate-spin text-primary" />
+                        正在获取模型列表…
+                      </div>
+                    )}
                     {visible.map((m) => (
                       <ModelCard
                         key={m.external_id}
@@ -200,73 +261,113 @@ export function ImportModelsDrawer({ providerId: initialProviderId, onClosed }: 
                         active={editing?.external_id === m.external_id}
                         checked={selected.includes(m.external_id)}
                         onCheck={(checked) => toggle(m.external_id, checked)}
-                        onEdit={() => setEditing(m)}
+                        onEdit={() => updateEditing(m)}
                       />
                     ))}
                     {!visible.length && !discovery.isFetching && (
-                      <Empty
-                        image={Empty.PRESENTED_IMAGE_SIMPLE}
+                      <EmptyState
+                        compact
                         description={providerId ? '没有可接入的模型' : '请先选择供应商'}
                       />
                     )}
                   </div>
-                </Spin>
 
-                <div className={styles.authorization}>
-                  <h3 className={styles.heading}>
-                    单位授权 <span className={styles.hint}>暂未开放</span>
-                  </h3>
-                  <Select
-                    disabled
-                    mode="multiple"
-                    className={styles.fullWidth}
-                    placeholder="单位授权暂未开放，启用的模型对全部组织可见"
-                  />
-                </div>
-              </>
-            )}
-          </section>
-        )}
+                  <div className="mt-2 flex flex-col gap-3 border-t border-border pt-4">
+                    <h3 className="text-base font-medium text-foreground">
+                      单位授权{' '}
+                      <span className="ml-1 text-sm font-normal text-[var(--nw-text-tertiary)]">
+                        暂未开放
+                      </span>
+                    </h3>
+                    <MultiSelect
+                      value={[]}
+                      onChange={() => {}}
+                      disabled
+                      placeholder="单位授权暂未开放，启用的模型对全部组织可见"
+                    />
+                  </div>
+                </>
+              )}
+            </section>
+          )}
 
-        {editing && (
-          <section className={styles.panel}>
-            <header className={styles.panelHeader}>
-              <h3 className={styles.heading}>编辑参数 · {paramsOf(editing).display_name}</h3>
-              <Button
-                type="text"
-                size="small"
-                icon={<X size={16} />}
-                onClick={() => setEditing(undefined)}
-                aria-label="关闭参数编辑"
+          {editing && (
+            <section
+              className={cn(
+                'flex min-w-0 flex-col gap-4',
+                twoPane && 'border-l border-border pl-6',
+              )}
+            >
+              <header className="flex items-center justify-between gap-2">
+                <h3 className="truncate text-base font-medium text-foreground">
+                  编辑参数 · {paramsOf(editing).display_name}
+                </h3>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  onClick={() => updateEditing(undefined)}
+                  aria-label="关闭参数编辑"
+                >
+                  <X className="size-4" />
+                </Button>
+              </header>
+              <ModelParamsForm
+                id={PARAMS_FORM_ID}
+                externalId={editing.external_id}
+                value={paramsOf(editing)}
+                onSubmit={(params) => {
+                  setDrafts((prev) => ({ ...prev, [editing.external_id]: params }));
+                  updateEditing(undefined);
+                }}
               />
-            </header>
-            <ModelParamsForm
-              id={PARAMS_FORM_ID}
-              externalId={editing.external_id}
-              value={paramsOf(editing)}
-              onSubmit={(params) => {
-                setDrafts((prev) => ({ ...prev, [editing.external_id]: params }));
-                setEditing(undefined);
-              }}
-            />
-            <Button htmlType="submit" form={PARAMS_FORM_ID} className={styles.done}>
-              完成
-            </Button>
-          </section>
-        )}
+              <div>
+                <Button type="submit" form={PARAMS_FORM_ID}>
+                  完成
+                </Button>
+              </div>
+            </section>
+          )}
+        </div>
       </div>
-    </Drawer>
+
+      <SheetFooter className="flex-row justify-end gap-3 px-6 py-4">
+        {imported ? (
+          <Button type="button" onClick={onClose}>
+            完成
+          </Button>
+        ) : (
+          <>
+            <Button type="button" variant="outline" onClick={onClose}>
+              取消
+            </Button>
+            <Button
+              type="button"
+              disabled={!selected.length}
+              loading={save.isPending}
+              onClick={() => save.mutate()}
+            >
+              保存{selected.length > 0 ? `（${selected.length}）` : ''}
+            </Button>
+          </>
+        )}
+      </SheetFooter>
+    </>
   );
 }
 
 function DiscoveryStatus({ discovery }: { discovery: UseQueryResult<ModelDiscovery> }) {
   const { data, error, isFetching } = discovery;
   if (isFetching) return null;
-  if (error) return <span className={styles.failed}>{(error as Error).message}</span>;
+  if (error) return <span className="text-sm text-destructive">{(error as Error).message}</span>;
   if (!data) return null;
-  if (!data.available) return <span className={styles.failed}>{failureLabel(data.failure)}</span>;
+  if (!data.available) {
+    return <span className="text-sm text-destructive">{failureLabel(data.failure)}</span>;
+  }
   return (
-    <span className={styles.succeeded}>已获取全部 {data.models.length} 个模型 · 刚刚更新</span>
+    <span className="text-sm text-[var(--nw-success)]">
+      已获取全部 {data.models.length} 个模型 · 刚刚更新
+    </span>
   );
 }
 

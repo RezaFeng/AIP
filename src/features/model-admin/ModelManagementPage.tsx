@@ -1,16 +1,18 @@
-import { App, Button, Empty, Tabs } from 'antd';
 import { Boxes } from 'lucide-react';
 import { useState } from 'react';
 import { useSearchParams } from 'react-router';
+import { toast } from 'sonner';
 import type { Model, Provider } from '@/api/models';
+import { EmptyState } from '@/components/EmptyState';
+import { PageHeader, PageShell } from '@/components/PageShell';
+import { Button } from '@/components/ui/button';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { ImportModelsDrawer } from './ImportModelsDrawer';
 import { ModelEditDrawer } from './ModelEditDrawer';
 import { ModelTable } from './ModelTable';
 import { ProviderDrawer } from './ProviderDrawer';
 import { ProviderTable } from './ProviderTable';
 import { useModels, useProviders } from './queries';
-import page from '@/styles/page.module.css';
-import styles from './ModelManagementPage.module.css';
 
 type Tab = 'models' | 'providers';
 
@@ -24,113 +26,141 @@ const descriptions: Record<Tab, string> = {
   providers: '集中维护供应商地址、接入凭据及连接状态。',
 };
 
+const guideSteps = ['添加供应商', '多选接入模型', '单位多模型授权'];
+
 export function ModelManagementPage() {
-  const { message } = App.useApp();
   const [params, setParams] = useSearchParams();
   const tab: Tab = params.get('tab') === 'providers' ? 'providers' : 'models';
   const [overlay, setOverlay] = useState<Overlay>();
+  const [overlayOpen, setOverlayOpen] = useState(false);
+  const [sessionKey, setSessionKey] = useState(0);
   const providers = useProviders();
   const models = useModels();
-  const closeOverlay = () => setOverlay(undefined);
+
+  const openOverlay = (next: Overlay) => {
+    setOverlay(next);
+    setOverlayOpen(true);
+    setSessionKey((k) => k + 1);
+  };
 
   const isEmpty = providers.data?.length === 0 && models.data?.length === 0;
 
   const actions =
     tab === 'models' ? (
       <>
-        <Button onClick={() => message.info('单位模型授权暂未开放，启用的模型对全部组织可见')}>
+        <Button
+          type="button"
+          variant="outline"
+          onClick={() => toast.info('单位模型授权暂未开放，启用的模型对全部组织可见')}
+        >
           单位模型授权
         </Button>
-        <Button type="primary" onClick={() => setOverlay({ type: 'import' })}>
+        <Button type="button" onClick={() => openOverlay({ type: 'import' })}>
           接入模型
         </Button>
       </>
     ) : (
-      <Button type="primary" onClick={() => setOverlay({ type: 'provider' })}>
+      <Button type="button" onClick={() => openOverlay({ type: 'provider' })}>
         添加供应商
       </Button>
     );
 
   return (
-    <div className={page.page}>
-      <header className={page.header}>
-        <div>
-          <h1 className={page.title}>模型管理</h1>
-          <p className={page.description}>{descriptions[tab]}</p>
-        </div>
-        {!isEmpty && <div className={page.actions}>{actions}</div>}
-      </header>
+    <PageShell>
+      <PageHeader title="模型管理" description={descriptions[tab]} actions={!isEmpty && actions} />
 
       <Tabs
-        activeKey={tab}
-        onChange={(key) => setParams(key === 'models' ? {} : { tab: key }, { replace: true })}
-        items={[
-          { key: 'models', label: '模型列表' },
-          { key: 'providers', label: '供应商' },
-        ]}
-      />
+        value={tab}
+        onValueChange={(key) => setParams(key === 'models' ? {} : { tab: key }, { replace: true })}
+      >
+        <TabsList
+          variant="line"
+          className="h-auto w-full justify-start gap-6 border-b border-border p-0"
+        >
+          <TabsTrigger
+            value="models"
+            className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-[state=active]:text-primary after:bg-primary group-data-[orientation=horizontal]/tabs:after:bottom-0"
+          >
+            模型列表
+          </TabsTrigger>
+          <TabsTrigger
+            value="providers"
+            className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-[state=active]:text-primary after:bg-primary group-data-[orientation=horizontal]/tabs:after:bottom-0"
+          >
+            供应商
+          </TabsTrigger>
+        </TabsList>
+      </Tabs>
 
       {isEmpty ? (
-        <EmptyState onStart={() => setOverlay({ type: 'provider' })} />
+        <OnboardingEmptyState onStart={() => openOverlay({ type: 'provider' })} />
       ) : tab === 'models' ? (
         <ModelTable
           models={models.data ?? []}
           providers={providers.data ?? []}
           loading={models.isPending}
-          onEdit={(model) => setOverlay({ type: 'model', model })}
+          onEdit={(model) => openOverlay({ type: 'model', model })}
         />
       ) : (
         <ProviderTable
           providers={providers.data ?? []}
           models={models.data ?? []}
           loading={providers.isPending}
-          onEdit={(provider) => setOverlay({ type: 'provider', provider })}
-          onImport={(provider) => setOverlay({ type: 'import', providerId: provider.id })}
+          onEdit={(provider) => openOverlay({ type: 'provider', provider })}
+          onImport={(provider) => openOverlay({ type: 'import', providerId: provider.id })}
         />
       )}
 
-      {overlay?.type === 'provider' && (
-        <ProviderDrawer provider={overlay.provider} onClosed={closeOverlay} />
-      )}
-      {overlay?.type === 'import' && (
-        <ImportModelsDrawer providerId={overlay.providerId} onClosed={closeOverlay} />
-      )}
-      {overlay?.type === 'model' && (
-        <ModelEditDrawer model={overlay.model} onClosed={closeOverlay} />
-      )}
-    </div>
+      <ProviderDrawer
+        open={overlayOpen && overlay?.type === 'provider'}
+        provider={overlay?.type === 'provider' ? overlay.provider : undefined}
+        sessionKey={sessionKey}
+        onOpenChange={setOverlayOpen}
+      />
+      <ImportModelsDrawer
+        open={overlayOpen && overlay?.type === 'import'}
+        providerId={overlay?.type === 'import' ? overlay.providerId : undefined}
+        sessionKey={sessionKey}
+        onOpenChange={setOverlayOpen}
+      />
+      <ModelEditDrawer
+        open={overlayOpen && overlay?.type === 'model'}
+        model={overlay?.type === 'model' ? overlay.model : undefined}
+        sessionKey={sessionKey}
+        onOpenChange={setOverlayOpen}
+      />
+    </PageShell>
   );
 }
 
-function EmptyState({ onStart }: { onStart: () => void }) {
+function OnboardingEmptyState({ onStart }: { onStart: () => void }) {
   return (
-    <Empty
-      className={styles.empty}
-      image={
-        <span className={styles.emptyIcon}>
-          <Boxes size={30} />
+    <EmptyState
+      className="py-24"
+      icon={
+        <span className="inline-flex size-16 items-center justify-center rounded-xl bg-[var(--nw-primary-subtle)] text-primary">
+          <Boxes className="size-8" />
         </span>
       }
-      styles={{ image: { height: 'auto' } }}
-      description={
-        <>
-          <h2 className={styles.emptyTitle}>还没有接入模型</h2>
-          <p className={page.description}>
-            添加供应商后自动获取模型列表，多选接入并分别配置参数，再为单位开放所需模型。
-          </p>
-        </>
+      title="还没有接入模型"
+      description="添加供应商后自动获取模型列表，多选接入并分别配置参数，再为单位开放所需模型。"
+      action={
+        <div className="mt-2 flex flex-col items-center gap-4">
+          <ol className="flex flex-wrap justify-center gap-5 text-sm text-foreground">
+            {guideSteps.map((step, index) => (
+              <li key={step} className="flex items-center gap-2">
+                <span className="font-mono text-xs font-medium text-primary">
+                  {String(index + 1).padStart(2, '0')}
+                </span>
+                <span>{step}</span>
+              </li>
+            ))}
+          </ol>
+          <Button type="button" onClick={onStart}>
+            添加供应商
+          </Button>
+        </div>
       }
-    >
-      <div className={styles.emptyActions}>
-        <ol className={styles.steps}>
-          <li>添加供应商</li>
-          <li>多选接入模型</li>
-          <li>单位多模型授权</li>
-        </ol>
-        <Button type="primary" onClick={onStart}>
-          添加供应商
-        </Button>
-      </div>
-    </Empty>
+    />
   );
 }

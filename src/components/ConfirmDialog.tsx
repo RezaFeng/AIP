@@ -131,8 +131,8 @@ function ConfirmModal({
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>{options.title}</AlertDialogTitle>
-          <AlertDialogDescription className={options.description ? undefined : 'sr-only'}>
-            {options.description ?? options.title}
+          <AlertDialogDescription asChild className={options.description ? undefined : 'sr-only'}>
+            <div>{options.description ?? options.title}</div>
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
