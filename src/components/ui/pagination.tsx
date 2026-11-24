@@ -1,14 +1,14 @@
-import * as React from 'react';
-import { cn } from '@/lib/utils';
+import { Root as PaginationRoot } from '@animate-ui/react/primitives/pagination';
 import { ChevronLeftIcon, ChevronRightIcon, MoreHorizontalIcon } from 'lucide-react';
-
+import * as React from 'react';
 import { buttonVariants, type Button } from '@/components/ui/button';
+import { cn } from '@/lib/utils';
 
-function Pagination({ className, ...props }: React.ComponentProps<'nav'>) {
+function Pagination({ className, ...props }: React.ComponentProps<typeof PaginationRoot>) {
   return (
-    <nav
+    <PaginationRoot
       role="navigation"
-      aria-label="pagination"
+      aria-label="分页导航"
       data-slot="pagination"
       className={cn('mx-auto flex w-full justify-center', className)}
       {...props}
@@ -32,22 +32,50 @@ function PaginationItem({ ...props }: React.ComponentProps<'li'>) {
 
 type PaginationLinkProps = {
   isActive?: boolean;
+  disabled?: boolean;
+  href?: string;
 } & Pick<React.ComponentProps<typeof Button>, 'size'> &
-  React.ComponentProps<'a'>;
+  Omit<React.ComponentProps<'button'>, 'type'>;
 
-function PaginationLink({ className, isActive, size = 'icon', ...props }: PaginationLinkProps) {
+function PaginationLink({
+  className,
+  isActive,
+  disabled,
+  size = 'icon',
+  href,
+  ...props
+}: PaginationLinkProps) {
+  const classes = cn(
+    buttonVariants({
+      variant: isActive ? 'outline' : 'ghost',
+      size,
+    }),
+    'cursor-pointer',
+    disabled && 'pointer-events-none opacity-50',
+    className,
+  );
+
+  if (href) {
+    return (
+      <a
+        href={href}
+        aria-current={isActive ? 'page' : undefined}
+        data-slot="pagination-link"
+        data-active={isActive}
+        className={classes}
+        {...(props as React.ComponentProps<'a'>)}
+      />
+    );
+  }
+
   return (
-    <a
+    <button
+      type="button"
+      disabled={disabled}
       aria-current={isActive ? 'page' : undefined}
       data-slot="pagination-link"
       data-active={isActive}
-      className={cn(
-        buttonVariants({
-          variant: isActive ? 'outline' : 'ghost',
-          size,
-        }),
-        className,
-      )}
+      className={classes}
       {...props}
     />
   );
@@ -55,28 +83,16 @@ function PaginationLink({ className, isActive, size = 'icon', ...props }: Pagina
 
 function PaginationPrevious({ className, ...props }: React.ComponentProps<typeof PaginationLink>) {
   return (
-    <PaginationLink
-      aria-label="Go to previous page"
-      size="default"
-      className={cn('gap-1 px-2.5 sm:pl-2.5', className)}
-      {...props}
-    >
-      <ChevronLeftIcon />
-      <span className="hidden sm:block">Previous</span>
+    <PaginationLink aria-label="上一页" size="icon-sm" className={className} {...props}>
+      <ChevronLeftIcon className="size-4" />
     </PaginationLink>
   );
 }
 
 function PaginationNext({ className, ...props }: React.ComponentProps<typeof PaginationLink>) {
   return (
-    <PaginationLink
-      aria-label="Go to next page"
-      size="default"
-      className={cn('gap-1 px-2.5 sm:pr-2.5', className)}
-      {...props}
-    >
-      <span className="hidden sm:block">Next</span>
-      <ChevronRightIcon />
+    <PaginationLink aria-label="下一页" size="icon-sm" className={className} {...props}>
+      <ChevronRightIcon className="size-4" />
     </PaginationLink>
   );
 }
@@ -86,11 +102,11 @@ function PaginationEllipsis({ className, ...props }: React.ComponentProps<'span'
     <span
       aria-hidden
       data-slot="pagination-ellipsis"
-      className={cn('flex size-9 items-center justify-center', className)}
+      className={cn('flex size-8 items-center justify-center text-muted-foreground', className)}
       {...props}
     >
       <MoreHorizontalIcon className="size-4" />
-      <span className="sr-only">More pages</span>
+      <span className="sr-only">更多页码</span>
     </span>
   );
 }
@@ -98,9 +114,9 @@ function PaginationEllipsis({ className, ...props }: React.ComponentProps<'span'
 export {
   Pagination,
   PaginationContent,
-  PaginationLink,
-  PaginationItem,
-  PaginationPrevious,
-  PaginationNext,
   PaginationEllipsis,
+  PaginationItem,
+  PaginationLink,
+  PaginationNext,
+  PaginationPrevious,
 };
