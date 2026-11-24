@@ -1,6 +1,7 @@
 import { createContext, useContext } from 'react';
 import type { FileRef } from '@/api/chat';
 import type { Turn } from './reply';
+import type { ApprovalDecision } from './submit';
 
 /**
  * 消息气泡里的交互，通过 context 下发以保持 Bubble.List 的 role 配置稳定。
@@ -10,7 +11,7 @@ export interface ChatActions {
   /** 当前会话：气泡据此订阅自己那一轮的实时回复。 */
   sessionId: string;
   agentName: string;
-  decide: (decision: 'approve' | 'reject') => Promise<void>;
+  decide: (decision: ApprovalDecision) => Promise<void>;
   /** 以原提问（或编辑后的文字）与原附件重新发送；运行中提示等待。 */
   resend: (turn: Turn, text?: string) => void;
   /** 正在编辑的提问（消息 ID），undefined 表示未在编辑。 */

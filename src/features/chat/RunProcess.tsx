@@ -12,7 +12,8 @@ import {
 import { useEffect, useRef, useState } from 'react';
 import { terminalStates, type CallKind, type CallStatus } from '@/api/chat';
 import { LoadingDots } from '@/components/LoadingDots';
-import { callKindLabels, callLabel, runStateLabels } from './labels';
+import { callKindLabels, runStateLabels } from './labels';
+import { useCallLabel } from './queries';
 import { formatDuration } from './format';
 import { answerOf, processSteps, type Reply, type Step } from './reply';
 import styles from './RunProcess.module.css';
@@ -36,7 +37,7 @@ const kindIcons: Record<CallKind, LucideIcon> = {
 };
 
 /** 摘要文案随阶段变化：思考中 → 正在回答 / 正在调用 X → 已完成（或已停止、运行失败）。 */
-function phaseLabel(reply: Reply, steps: Step[]) {
+function phaseLabel(reply: Reply, steps: Step[], callLabel: (name: string) => string) {
   if (reply.state !== 'running') return runStateLabels[reply.state];
   const call = steps.findLast((s) => s.kind === 'call' && s.call.status === 'running');
   if (call?.kind === 'call') return `正在调用${callLabel(call.call.name)}`;
@@ -51,6 +52,7 @@ const seconds = (from: number, to: number) => `${((to - from) / 1000).toFixed(1)
  * 正在进行的思考自动展开并跟随滚动；用户手动开合后以用户为准。
  */
 export function RunProcess({ reply }: { reply: Reply }) {
+  const callLabel = useCallLabel();
   const finished = terminalStates.has(reply.state);
   const [expanded, setExpanded] = useState<boolean>();
   const [userKeys, setUserKeys] = useState<string[]>();
@@ -129,12 +131,12 @@ export function RunProcess({ reply }: { reply: Reply }) {
         <span className={styles.text}>
           {finished ? (
             <>
-              {phaseLabel(reply, steps)}
+              {phaseLabel(reply, steps, callLabel)}
               {reply.elapsedMs !== undefined && ` · 用时 ${formatDuration(reply.elapsedMs)}`}
             </>
           ) : (
             <span className={styles.live}>
-              {`${phaseLabel(reply, steps)} · ${elapsed} 秒`}
+              {`${phaseLabel(reply, steps, callLabel)} · ${elapsed} 秒`}
               <LoadingDots />
             </span>
           )}

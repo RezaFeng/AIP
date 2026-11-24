@@ -22,9 +22,25 @@
   margin: 0;
 }
 
+/* 逐项决定时每项前是勾选框，不再显示列表符号 */
+.actions[data-itemized='true'] {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-margin-xxs);
+  padding-inline-start: 0;
+  list-style: none;
+}
+
 .resource {
   margin-inline-start: var(--ant-margin-xs);
   color: var(--ant-color-text-secondary);
+}
+
+.preview {
+  margin-inline-start: var(--ant-margin-xs);
+  font-size: var(--ant-font-size-sm);
+  color: var(--ant-color-text-tertiary);
+  word-break: break-all;
 }
 
 .footer {

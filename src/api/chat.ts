@@ -98,6 +98,8 @@ export interface RunOptions {
   /** 需要提取内容送入模型上下文的附件。 */
   context_artifact_ids: string[];
   publish_answer_artifact: false;
+  /** 本轮所有连接器工具调用前都要求审批（只能收紧，不能放宽所有者的设置）。 */
+  require_mcp_approval: boolean;
 }
 
 export interface Artifact {

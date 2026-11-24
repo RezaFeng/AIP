@@ -3,7 +3,7 @@ import { runApi, type SessionRef } from '@/api/chat';
 import { dropRun, liveRunOf, submitting, trackRun } from './liveRuns';
 import { emptyReply } from './reply';
 import { useChatCache } from './queries';
-import { resumeRun, submitMessage, type ChatInput } from './submit';
+import { resumeRun, submitMessage, type ApprovalDecision, type ChatInput } from './submit';
 
 /**
  * 当前会话的运行操作：提交、审批与停止。实时回复不经过这里，由正在输出的气泡自行订阅（useLiveReply）。
@@ -47,7 +47,7 @@ export function useLiveRun(session: SessionRef, activeRunId?: string) {
   );
 
   const decide = useCallback(
-    async (decision: 'approve' | 'reject') => {
+    async (decision: ApprovalDecision) => {
       const current = liveRunOf(sessionId);
       if (!current?.approval) return;
       const ref = { agent_id: agentId, id: sessionId };

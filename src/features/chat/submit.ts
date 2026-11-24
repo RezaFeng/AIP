@@ -6,13 +6,15 @@ export interface ChatInput {
   text: string;
   modelId?: number;
   files: { id: string; inContext: boolean }[];
+  /** 本轮每次调用连接器工具前都要求确认。 */
+  confirmTools: boolean;
 }
 
 type History = Pick<Thread, 'messages' | 'version'>;
 
 function run(
   session: SessionRef,
-  { text, modelId, files }: ChatInput,
+  { text, modelId, files, confirmTools }: ChatInput,
   history: History,
   signal?: AbortSignal,
 ) {
@@ -22,6 +24,7 @@ function run(
     artifact_ids: files.map((f) => f.id),
     context_artifact_ids: files.filter((f) => f.inContext).map((f) => f.id),
     publish_answer_artifact: false,
+    require_mcp_approval: confirmTools,
   };
   return agUiApi.run(
     session.agent_id,
@@ -61,11 +64,19 @@ export async function submitMessage(
   }
 }
 
+/**
+ * 审批决定：全部允许；拒绝（不执行，AI 继续处理）；停止本轮。
+ * 一次审批含多个调用时可逐项决定（须覆盖全部调用，按动作 ID 对应）。
+ */
+export type ApprovalDecision =
+  | { decision: 'approve' | 'reject_continue' | 'stop' }
+  | { decision: 'resolve'; decisions: { action_id: string; decision: 'approve' | 'reject' }[] };
+
 /** 回答审批中断：同样需要完整公开历史，且不能带 forwardedProps。 */
 export async function resumeRun(
   session: SessionRef,
   interruptId: string,
-  decision: 'approve' | 'reject',
+  payload: ApprovalDecision,
 ) {
   const thread = await agUiApi.thread(session.agent_id, session.id);
   return agUiApi.run(session.agent_id, {
@@ -75,6 +86,6 @@ export async function resumeRun(
     tools: [],
     context: [],
     messages: thread.messages,
-    resume: [{ interruptId, status: 'resolved', payload: { decision } }],
+    resume: [{ interruptId, status: 'resolved', payload }],
   });
 }

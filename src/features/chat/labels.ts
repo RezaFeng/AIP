@@ -55,4 +55,5 @@ const builtinToolLabels: Record<string, string> = {
   create_spreadsheet_artifact: '生成 Excel 表格',
 };
 
-export const callLabel = (name: string) => builtinToolLabels[name] ?? name;
+/** 内置工具的中文名称；连接器工具的名称由连接目录提供（见 useCallLabel）。 */
+export const builtinCallLabel = (name: string): string | undefined => builtinToolLabels[name];

@@ -3,6 +3,7 @@ import { App, Button, Dropdown, Tooltip, type MenuProps } from 'antd';
 import {
   Blocks,
   Bot,
+  Check,
   ChevronDown,
   Folder,
   LoaderCircle,
@@ -23,6 +24,7 @@ import {
 import { useNavigate } from 'react-router';
 import { artifactApi, type Artifact } from '@/api/chat';
 import { FileTypeIcon } from '@/components/fileType';
+import { useUiStore } from '@/layouts/uiStore';
 import { isAssistant } from './assistant';
 import { ModelPicker, type ModelOption } from './ModelPicker';
 import { useAgentCapabilities, useChatAgents, type AgentSummary } from './queries';
@@ -144,6 +146,7 @@ export function Composer(props: Props) {
         text: value.trim(),
         modelId,
         files: uploaded.map((a) => ({ id: a.id, inContext: !isImage(a) })),
+        confirmTools: useUiStore.getState().confirmTools,
       });
       // 插槽模式下输入框不受控，发送成功后通过实例清空（含文件标记）
       sender.current?.clear();
@@ -233,13 +236,15 @@ function useComposerMenu(agent: AgentSummary, pickFiles: () => void): MenuProps 
   const navigate = useNavigate();
   const { data: agents } = useChatAgents();
   const capabilities = useAgentCapabilities(agent.id, !agent.shared && !isAssistant(agent));
+  const confirmTools = useUiStore((s) => s.confirmTools);
+  const toggleConfirmTools = useUiStore((s) => s.toggleConfirmTools);
   const pending = () => message.info('暂未开放');
 
   const readonlyList = (
     group: string,
     names: string[] | undefined,
     empty: string,
-  ): MenuProps['items'] =>
+  ): NonNullable<MenuProps['items']> =>
     names?.length
       ? names.map((name) => ({ key: `${group}-${name}`, label: name, disabled: true }))
       : [{ key: `${group}-empty`, label: empty, disabled: true }];
@@ -273,7 +278,16 @@ function useComposerMenu(agent: AgentSummary, pickFiles: () => void): MenuProps 
         key: 'connectors',
         icon: <Plug size={16} />,
         label: '连接器',
-        children: readonlyList('connector', capabilities?.connectors, '当前 AI员工未配置连接器'),
+        children: [
+          ...readonlyList('connector', capabilities?.connectors, '当前 AI员工未配置连接器'),
+          { type: 'divider' },
+          {
+            key: 'confirm-tools',
+            label: '调用工具前都确认',
+            extra: confirmTools && <Check size={14} />,
+            onClick: toggleConfirmTools,
+          },
+        ],
       },
     ],
   };

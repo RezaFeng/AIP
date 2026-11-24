@@ -4,6 +4,7 @@ import { agentApi, type Agent } from '@/api/agents';
 import { agUiApi, sessionApi, type Session, type Thread } from '@/api/chat';
 import { connectionApi, skillApi } from '@/api/extensions';
 import { ensureAssistant, isAssistant } from './assistant';
+import { builtinCallLabel } from './labels';
 import { buildTurns } from './reply';
 
 export type AgentSummary = Pick<Agent, 'id' | 'name' | 'description' | 'welcome_message'> &
@@ -151,6 +152,20 @@ export function useAgentCapabilities(agentId: number, owned: boolean) {
         .map((c) => c.name),
     };
   }, [agent.data, skills.data, catalog.data]);
+}
+
+/**
+ * 能力调用的显示名称：内置工具用中文名；连接器工具的调用名是平台生成的标识，
+ * 按连接目录换成工具的显示名称（无权查看的共享工具保持原名）。
+ */
+export function useCallLabel() {
+  const catalog = useQuery({ queryKey: chatKeys.catalog, queryFn: connectionApi.catalog });
+  return useMemo(() => {
+    const names = new Map(
+      catalog.data?.flatMap((c) => c.tools.map((t) => [t.model_name, t.display_name])),
+    );
+    return (name: string) => builtinCallLabel(name) ?? names.get(name) ?? name;
+  }, [catalog.data]);
 }
 
 export const useAvailableModels = () =>

@@ -28,10 +28,18 @@ export type Step =
   | { kind: 'text'; id: string; text: string }
   | { kind: 'call'; id: string; call: CallActivity };
 
+/** 待审批的一次调用：动作 ID 用于逐项决定；预览为脱敏后的目标与数量（不含敏感及自由文本参数）。 */
+export interface ApprovalAction {
+  name: string;
+  action_id?: string | null;
+  preview?: Record<string, unknown> | null;
+  resource_name?: string | null;
+}
+
 /** 等待审批时的中断：回答审批需带上中断 ID。 */
 export interface Approval {
   id: string;
-  actions: { name: string; resource_name?: string | null }[];
+  actions: ApprovalAction[];
 }
 
 /** 一轮对话中 AI 回复的展示数据，来自公开历史或实时事件。 */

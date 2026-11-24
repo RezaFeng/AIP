@@ -17,6 +17,9 @@ interface UiState {
   resizeChatPanel: (panel: ChatPanel, width: number) => void;
   reasoningStrength: Record<number, ReasoningStrength>;
   setReasoningStrength: (agentId: number, strength: ReasoningStrength) => void;
+  /** 对话中每次调用连接器工具前都要求确认（只会收紧连接器的审批设置）。 */
+  confirmTools: boolean;
+  toggleConfirmTools: () => void;
 }
 
 export const useUiStore = create<UiState>()(
@@ -32,6 +35,8 @@ export const useUiStore = create<UiState>()(
       reasoningStrength: {},
       setReasoningStrength: (agentId, strength) =>
         set((s) => ({ reasoningStrength: { ...s.reasoningStrength, [agentId]: strength } })),
+      confirmTools: false,
+      toggleConfirmTools: () => set((s) => ({ confirmTools: !s.confirmTools })),
     }),
     {
       name: 'nashu.ui',
