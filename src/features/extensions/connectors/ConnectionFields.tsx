@@ -1,24 +1,42 @@
-import { Checkbox, Form, Input, Radio, Select, Switch } from 'antd';
+import { Button, Checkbox, Flex, Form, Input, Radio, Select, Switch } from 'antd';
+import { Plus, Trash2 } from 'lucide-react';
+import type { McpConnection } from '@/api/extensions';
 import { PendingLabel, visibilityOptions } from '../ExtensionsLayout';
-import type { ConnectionValues } from './connector';
+import { hasCredentials, needsSecret, type ConnectionValues } from './connector';
+import styles from './Connectors.module.css';
 
 const authOptions = [
   { value: 'none', label: '无鉴权' },
   { value: 'bearer', label: 'Bearer Token' },
+  { value: 'api_key', label: 'API Key' },
 ];
 
+/**
+ * 连接默认审批方式。“无需审批”后端暂不支持写操作（未验收幂等契约的写操作一律审批），
+ * 而只读工具在“写操作需审批”下本就无需审批，选它不会有实际变化，先作占位。
+ */
+const approvalOptions = [
+  { value: 'writes', label: '写操作需审批' },
+  { value: 'always', label: '全部需审批' },
+  { value: 'never', label: <PendingLabel label="无需审批" />, disabled: true },
+];
+
+/** 后端合计最多 16 个额外 Header。 */
+const MAX_HEADERS = 16;
+
 interface Props {
-  /** 编辑已有连接器时传入：已配置的凭据可留空保持不变，并可整体启停。 */
-  editing?: { hasCredentials: boolean };
+  /** 编辑已有连接器时传入：已保存的密钥、Header 可留空保持不变，并可整体启停。 */
+  connection?: McpConnection;
 }
 
 /** 连接器的连接配置字段，添加与编辑共用（须放在 Form 中）。 */
-export function ConnectionFields({ editing }: Props) {
+export function ConnectionFields({ connection }: Props) {
   const form = Form.useFormInstance<ConnectionValues>();
   const auth = Form.useWatch('auth', form);
+  const headers = Form.useWatch('headers', form) ?? [];
   const visibility = Form.useWatch('visibility', form);
   const enabled = Form.useWatch('enabled', form);
-  const keepsCredentials = Boolean(editing?.hasCredentials);
+  const secretRequired = needsSecret(auth, connection);
 
   return (
     <>
@@ -46,22 +64,36 @@ export function ConnectionFields({ editing }: Props) {
       <Form.Item label="鉴权方式" name="auth">
         <Select options={authOptions} />
       </Form.Item>
-      {auth === 'bearer' && (
+      {auth === 'api_key' && (
         <Form.Item
-          label="Bearer Token"
-          name="token"
-          rules={[{ required: !keepsCredentials, message: '请输入 Token' }]}
+          label="Header 名称"
+          name="apiKeyHeader"
+          rules={[{ required: true, whitespace: true, message: '请输入 Header 名称' }]}
+        >
+          <Input placeholder="X-API-Key" />
+        </Form.Item>
+      )}
+      {auth !== 'none' && (
+        <Form.Item
+          label={auth === 'bearer' ? 'Bearer Token' : 'API Key'}
+          name="secret"
+          rules={[{ required: secretRequired, whitespace: true, message: '请输入密钥' }]}
         >
           <Input.Password
             autoComplete="new-password"
-            placeholder={keepsCredentials ? '留空保持不变' : undefined}
+            placeholder={secretRequired ? undefined : '留空保持不变'}
           />
         </Form.Item>
       )}
-      <Form.Item label={<PendingLabel label="额外 Headers（可选 JSON）" />}>
-        <Input.TextArea disabled rows={2} placeholder='{"X-Tenant": "team-a"}' />
+      <HeaderFields />
+      <Form.Item
+        label="调用审批"
+        name="approvalMode"
+        tooltip="写操作每次调用前都需审批；可在工具页为单个工具单独设置。"
+      >
+        <Radio.Group options={approvalOptions} />
       </Form.Item>
-      {editing && (
+      {connection && (
         <Form.Item
           label="启用"
           name="enabled"
@@ -75,7 +107,7 @@ export function ConnectionFields({ editing }: Props) {
       <Form.Item label="可见范围" name="visibility">
         <Radio.Group disabled={enabled === false} options={visibilityOptions} />
       </Form.Item>
-      {visibility === 'public' && auth === 'bearer' && (
+      {visibility === 'public' && hasCredentials({ auth, headers }) && (
         <Form.Item
           name="shareCredentials"
           valuePropName="checked"
@@ -92,5 +124,57 @@ export function ConnectionFields({ editing }: Props) {
         </Form.Item>
       )}
     </>
+  );
+}
+
+/** 额外 Header：按敏感信息保存，值不回显；已保存的项名称不可改，值留空保持不变。 */
+function HeaderFields() {
+  return (
+    <Form.Item label="额外 Headers">
+      <Form.List name="headers">
+        {(fields, { add, remove }) => (
+          <Flex vertical gap="small">
+            {fields.map((field) => (
+              <HeaderRow key={field.key} name={field.name} onRemove={() => remove(field.name)} />
+            ))}
+            <Button
+              className={styles.addHeader}
+              icon={<Plus size={14} />}
+              disabled={fields.length >= MAX_HEADERS}
+              onClick={() => add({ name: '' })}
+            >
+              添加 Header
+            </Button>
+          </Flex>
+        )}
+      </Form.List>
+    </Form.Item>
+  );
+}
+
+function HeaderRow({ name, onRemove }: { name: number; onRemove: () => void }) {
+  const form = Form.useFormInstance<ConnectionValues>();
+  const saved = Form.useWatch(['headers', name, 'saved'], form);
+  return (
+    <div className={styles.headerRow}>
+      <Form.Item
+        className={styles.headerField}
+        name={[name, 'name']}
+        rules={[
+          { required: true, whitespace: true, message: '请输入名称' },
+          { pattern: /^[A-Za-z0-9-]+$/, message: '仅支持字母、数字和连字符' },
+        ]}
+      >
+        <Input placeholder="名称，如 X-Tenant" disabled={saved} />
+      </Form.Item>
+      <Form.Item
+        className={styles.headerField}
+        name={[name, 'value']}
+        rules={[{ required: !saved, whitespace: true, message: '请输入值' }]}
+      >
+        <Input.Password autoComplete="new-password" placeholder={saved ? '留空保持不变' : '值'} />
+      </Form.Item>
+      <Button type="text" icon={<Trash2 size={15} />} aria-label="移除" onClick={onRemove} />
+    </div>
   );
 }

@@ -1,8 +1,9 @@
 import type {
-  DiscoveredTool,
+  ConnectionApprovalMode,
+  McpAuthType,
   McpConnection,
   McpConnectionInput,
-  McpToolInput,
+  SyncItem,
   ToolDetail,
   ToolEffect,
   Visibility,
@@ -11,12 +12,23 @@ import type {
 /** 工具列表每页条数（远端工具可能多达上百个）。 */
 export const TOOL_PAGE_SIZE = 10;
 
+/** 额外 Header：值只写不回显；saved 为已保存的项，值留空表示保持不变。 */
+export interface HeaderValue {
+  name: string;
+  value?: string;
+  saved?: boolean;
+}
+
 /** 连接配置表单（添加与编辑共用）。 */
 export interface ConnectionValues {
   name: string;
   url: string;
-  auth: 'none' | 'bearer';
-  token?: string;
+  auth: McpAuthType;
+  /** Bearer Token 或 API Key，留空表示保持已保存的密钥。 */
+  secret?: string;
+  apiKeyHeader?: string;
+  headers: HeaderValue[];
+  approvalMode: ConnectionApprovalMode;
   visibility: Visibility;
   /** 公开且带凭据时，须明确允许他人使用该凭据。 */
   shareCredentials?: boolean;
@@ -46,48 +58,92 @@ export function groupConnectors(connections: McpConnection[], tools: ToolDetail[
   });
 }
 
+export const DEFAULT_API_KEY_HEADER = 'X-API-Key';
+
 /** 表单初始值：添加时为空白配置，编辑时取连接器当前配置。 */
 export const connectionValuesOf = (connector?: Connector): ConnectionValues =>
   connector
     ? {
         name: connector.connection.name,
         url: connector.connection.url,
-        auth: connector.connection.has_credentials ? 'bearer' : 'none',
+        auth: connector.connection.auth_type,
+        apiKeyHeader: connector.connection.api_key_header ?? DEFAULT_API_KEY_HEADER,
+        headers: connector.connection.sensitive_header_names.map((name) => ({ name, saved: true })),
+        approvalMode: connector.connection.approval_mode,
         visibility: connector.visibility,
         shareCredentials: connector.connection.share_credentials,
         enabled: connector.connection.enabled,
       }
-    : { name: '', url: '', auth: 'none', visibility: 'private' };
+    : {
+        name: '',
+        url: '',
+        auth: 'none',
+        apiKeyHeader: DEFAULT_API_KEY_HEADER,
+        headers: [],
+        approvalMode: 'writes',
+        visibility: 'private',
+      };
 
-/**
- * 表单对应的连接请求体。Token 留空表示保持原凭据；改为无鉴权时清除已有凭据
- * （clear_credentials 只在需要时出现，新建接口不接受该字段）。
- */
+/** 是否须重新填写密钥：首次使用该鉴权方式，或更换了鉴权方式（后端会丢弃原密钥）。 */
+export const needsSecret = (auth: McpAuthType, connection?: McpConnection) =>
+  auth !== 'none' && !(connection?.has_auth_key && connection.auth_type === auth);
+
+/** 保存后是否带凭据（密钥或敏感 Header）：公开时须授权共享。 */
+export const hasCredentials = (values: Pick<ConnectionValues, 'auth' | 'headers'>) =>
+  values.auth !== 'none' || values.headers.length > 0;
+
+/** Header 名称不区分大小写，后端按小写保存。 */
+const headerKey = (name: string) => name.trim().toLowerCase();
+
+/** 敏感 Header 的变化：填写了值的写入，移除的已保存项置为 null。 */
+function headerChanges(values: ConnectionValues, connection?: McpConnection) {
+  const changes: Record<string, string | null> = {};
+  for (const header of values.headers) {
+    if (header.value) changes[headerKey(header.name)] = header.value;
+  }
+  const kept = new Set(values.headers.map((h) => headerKey(h.name)));
+  for (const name of connection?.sensitive_header_names ?? []) {
+    if (!kept.has(name)) changes[name] = null;
+  }
+  return changes;
+}
+
+/** 表单对应的连接请求体。密钥留空表示保持原密钥；额外 Header 一律作为敏感 Header 保存。 */
 export function connectionInput(
   values: ConnectionValues,
-  current?: McpConnection,
-): McpConnectionInput & { clear_credentials?: true } {
-  const bearer = values.auth === 'bearer';
+  connection?: McpConnection,
+): McpConnectionInput {
+  const secret = values.secret?.trim() || undefined;
   return {
     name: values.name.trim(),
     url: values.url.trim(),
-    bearer_token: bearer && values.token ? values.token : undefined,
+    auth_type: values.auth,
+    bearer_token: values.auth === 'bearer' ? secret : undefined,
+    api_key: values.auth === 'api_key' ? secret : undefined,
+    api_key_header:
+      values.auth === 'api_key' && values.apiKeyHeader ? headerKey(values.apiKeyHeader) : undefined,
+    sensitive_headers: headerChanges(values, connection),
     // 公开且带凭据时由用户在表单中授权共享（后端要求）
-    share_credentials: values.visibility === 'public' && bearer && Boolean(values.shareCredentials),
+    share_credentials:
+      values.visibility === 'public' && hasCredentials(values) && Boolean(values.shareCredentials),
     enabled: values.enabled ?? true,
-    ...(!bearer && current?.has_credentials && { clear_credentials: true }),
+    approval_mode: values.approvalMode,
   };
 }
 
-/** 表单相对已保存连接是否有修改（Token 填写即视为修改）。 */
+/** 表单相对已保存连接是否有修改（填写密钥或 Header 值即视为修改）。 */
 export function connectionChanged(values: ConnectionValues, connection: McpConnection) {
   const input = connectionInput(values, connection);
   return (
-    Boolean(input.clear_credentials || input.bearer_token) ||
+    Boolean(input.bearer_token || input.api_key) ||
+    Object.keys(input.sensitive_headers).length > 0 ||
     input.name !== connection.name ||
     input.url !== connection.url ||
+    input.auth_type !== connection.auth_type ||
+    (input.auth_type === 'api_key' && input.api_key_header !== connection.api_key_header) ||
     input.share_credentials !== connection.share_credentials ||
-    input.enabled !== connection.enabled
+    input.enabled !== connection.enabled ||
+    input.approval_mode !== connection.approval_mode
   );
 }
 
@@ -96,49 +152,12 @@ export const toolDisplayName = (connectorName: string, remote: string) =>
   `${connectorName} · ${remote}`.slice(0, 128);
 
 /** 远端声明的读写属性；未声明时按写操作处理（与后端一致）。 */
-export const declaredEffect = (tool: DiscoveredTool): ToolEffect =>
-  tool.read_only === true ? 'read' : 'write';
-
-/**
- * 由发现到的远端工具创建绑定该连接的工具；读写属性由后端按远端声明决定。
- * 说明必填且不超过 1024 字，远端没有说明时用工具名。
- */
-export const mcpToolInput = (
-  connection: McpConnection,
-  tool: DiscoveredTool,
-  { visibility, approval }: { visibility: Visibility; approval: boolean },
-): McpToolInput => ({
-  display_name: toolDisplayName(connection.name, tool.name),
-  description: (tool.description.trim() || tool.name).slice(0, 1024),
-  mcp_connection_id: connection.id,
-  mcp_tool_name: tool.name,
-  visibility,
-  requires_approval: approval,
-});
+export const declaredEffect = (item: SyncItem): ToolEffect =>
+  item.annotations.readOnlyHint === true ? 'read' : 'write';
 
 /** 汇总逐个工具操作的失败：部分失败时继续处理其余工具，再次操作即可重试。 */
 export function throwFailures(failures: string[], verb: string) {
   if (failures.length) {
     throw new Error(`${failures.length} 个工具${verb}失败，请重试（${failures.join('；')}）`);
   }
-}
-
-/**
- * 依次执行对每个工具的操作：每次保存后端都会重新连接远端核对工具结构，并发容易触发限流；
- * 远端偶发失败时继续处理其余工具，最后汇总报错。
- */
-export async function forEachTool(
-  tools: ToolDetail[],
-  action: (tool: ToolDetail) => Promise<unknown>,
-  verb: string,
-) {
-  const failures: string[] = [];
-  for (const tool of tools) {
-    try {
-      await action(tool);
-    } catch (error) {
-      failures.push(`${tool.mcp_tool_name}：${(error as Error).message}`);
-    }
-  }
-  throwFailures(failures, verb);
 }

@@ -1,12 +1,20 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback } from 'react';
-import { connectionApi, toolApi, type McpConnection } from '@/api/extensions';
+import {
+  connectionApi,
+  toolApi,
+  type McpConnection,
+  type ToolDetail,
+  type SyncItem,
+  type SyncPreview,
+  type SyncResult,
+  type Visibility,
+} from '@/api/extensions';
 import { useCurrentUser } from '@/features/auth/useCurrentUser';
 import { chatKeys } from '@/features/chat/queries';
 import {
   connectionChanged,
   connectionInput,
-  forEachTool,
   groupConnectors,
   throwFailures,
   toolDisplayName,
@@ -63,22 +71,113 @@ export async function saveConnection(values: ConnectionValues, current?: McpConn
   return connectionApi.update(current, connectionInput(values, current));
 }
 
+/** 逐个执行工具操作并收集失败（远端偶发失败时继续处理其余工具）。 */
+async function eachTool<T>(
+  items: T[],
+  label: (item: T) => string,
+  action: (item: T) => Promise<unknown>,
+) {
+  const failures: string[] = [];
+  for (const item of items) {
+    await action(item).catch((error: Error) => failures.push(`${label(item)}：${error.message}`));
+  }
+  return failures;
+}
+
+const syncFailures = (results: SyncResult[]) =>
+  results
+    .filter((r) => r.status === 'failed')
+    .map((r) => `${r.remote_name}：${r.message ?? '发布失败'}`);
+
 /**
- * 保存连接器：先保存连接，再逐个重新保存其下工具。工具保存时才会绑定连接的新版本
- * （地址、凭据），同时写入新的显示名称与可见范围。停用的连接不能绑定，重新启用并保存时再绑定。
+ * 发布远端工具：新增的创建为私有工具，有变化的发布新版本。连接器公开时，
+ * 再把新建的工具设为公开（批量发布只能创建私有工具）。返回失败说明。
+ */
+export async function publishTools(
+  connection: McpConnection,
+  preview: SyncPreview,
+  items: SyncItem[],
+  visibility: Visibility,
+  readOnlyReason?: string,
+) {
+  const results = await connectionApi.sync(connection.id, preview, items, readOnlyReason);
+  const created = results.filter((r) => r.status === 'published' && r.tool_id !== null);
+  const failures = syncFailures(results);
+  if (visibility === 'public') {
+    const fresh = created.filter((r) =>
+      items.some((i) => i.remote_name === r.remote_name && !i.tool_id),
+    );
+    failures.push(
+      ...(await eachTool(
+        fresh,
+        (r) => r.remote_name,
+        async (r) => toolApi.update(await toolApi.get(r.tool_id!), { visibility }),
+      )),
+    );
+  }
+  return failures;
+}
+
+/** 远端工具与已发布工具的对比，附上远端说明（对比结果本身不含说明）。 */
+export interface RemotePreview extends SyncPreview {
+  descriptions: Map<string, string>;
+}
+
+export async function previewRemote(connectionId: number): Promise<RemotePreview> {
+  const [preview, remote] = await Promise.all([
+    connectionApi.syncPreview(connectionId),
+    connectionApi.discover(connectionId),
+  ]);
+  return { ...preview, descriptions: new Map(remote.map((t) => [t.name, t.description])) };
+}
+
+/** 发布结果有失败时报错（useAction 会弹出错误并刷新数据）。 */
+export const throwIfFailed = (failures: string[]) => throwFailures(failures, '发布');
+
+/** 连接配置变化后需要发布新版本的工具（仅停用状态的变化无需发布）。 */
+export const outdated = (preview: SyncPreview) =>
+  preview.items.filter((i) => i.state === 'changed' && i.changes.some((c) => c !== 'disabled'));
+
+/**
+ * 修改或发布新版本前须由所有者重新确认只读（附理由）的工具：旧数据中的只读，
+ * 以及曾确认为只读、远端定义或连接配置已变化的工具。
+ */
+export const needsReadReason = (tool: ToolDetail, item?: SyncItem) =>
+  tool.effect === 'read' &&
+  (tool.effect_source === 'legacy' || Boolean(item?.requires_read_confirmation));
+
+/**
+ * 保存连接器：先保存连接；名称或可见范围变化的工具逐个更新；其余工具若因地址、凭据等变化
+ * 而过期，经同步发布新版本以使用新配置。须重新确认只读的工具不在这里处理，
+ * 返回它们的名称，由用户在工具页逐个确认。停用的连接不能发布工具，重新启用并保存时再处理。
  */
 export async function saveConnector({ connection, tools }: Connector, values: ConnectionValues) {
   const saved = await saveConnection(values, connection);
-  if (!saved.enabled) return;
-  await forEachTool(
-    tools,
-    (tool) =>
-      toolApi.update(tool, {
-        display_name: toolDisplayName(saved.name, tool.mcp_tool_name ?? ''),
+  if (!saved.enabled) return [];
+  const preview = await connectionApi.syncPreview(saved.id);
+  const byTool = new Map(preview.items.map((i) => [i.tool_id, i]));
+  const pending = tools.filter((t) => needsReadReason(t, byTool.get(t.id)));
+  const ready = tools.filter((t) => !pending.includes(t));
+  const renamed = ready.filter(
+    (t) =>
+      t.display_name !== toolDisplayName(saved.name, t.mcp_tool_name ?? '') ||
+      t.visibility !== values.visibility,
+  );
+  const failures = await eachTool(
+    renamed,
+    (t) => t.mcp_tool_name ?? t.name,
+    (t) =>
+      toolApi.update(t, {
+        display_name: toolDisplayName(saved.name, t.mcp_tool_name ?? ''),
         visibility: values.visibility,
       }),
-    '保存',
   );
+  // 逐个更新会改变工具版本，发布前重新对比
+  const latest = renamed.length ? await connectionApi.syncPreview(saved.id) : preview;
+  const stale = outdated(latest).filter((i) => ready.some((t) => t.id === i.tool_id));
+  if (stale.length) failures.push(...(await publishTools(saved, latest, stale, values.visibility)));
+  throwFailures(failures, '保存');
+  return pending.map((t) => t.mcp_tool_name ?? t.name);
 }
 
 /** 删除连接器：后端删除连接时不会删除工具，先删工具（不连接远端，可并行），全部成功后再删连接。 */

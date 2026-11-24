@@ -82,7 +82,7 @@
   -webkit-box-orient: vertical;
 }
 
-/* 行内开关：文字标签在左（需审批、启用） */
+/* 行内开关：文字标签在左（启用） */
 .switchLabel {
   display: inline-flex;
   flex: none;
@@ -90,4 +90,26 @@
   align-items: center;
   font-size: var(--ant-font-size-sm);
   color: var(--ant-color-text-secondary);
+}
+
+/* ---- 连接配置：额外 Headers ---- */
+.headerRow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: var(--ant-margin-xs);
+  align-items: start;
+}
+
+/* 行内字段之间由网格间距控制，不再使用表单项的下边距 */
+.headerField {
+  margin-bottom: 0;
+}
+
+.addHeader {
+  align-self: flex-start;
+}
+
+/* 工具行内的审批方式选择 */
+.approvalSelect {
+  width: 112px;
 }

@@ -44,38 +44,36 @@ export const toolLabel = (tool: Pick<ToolSummary, 'name' | 'display_name'>) =>
 
 export type ToolEffect = 'read' | 'write';
 
+/**
+ * 读写判断的来源：远端声明、所有者确认、未知（按写操作处理）或旧数据。
+ * 远端声明的不可更改；其余可由所有者附理由确认为只读。
+ */
+export type EffectSource =
+  'remote_read' | 'remote_write' | 'owner_read' | 'owner_write' | 'unknown' | 'legacy';
+
+/** 审批方式：inherit 跟随连接器；writes 写操作需审批；always 每次都审批；never 无需审批。写操作始终需要审批。 */
+export type ApprovalMode = 'inherit' | 'writes' | 'always' | 'never';
+
 /** 自己创建的工具详情（当前版本）。 */
 export interface ToolDetail extends ToolSummary {
   /** 所属 MCP 连接；保存工具时固定连接的当前版本。 */
   mcp_connection_id: number | null;
   mcp_tool_name: string | null;
   effect: ToolEffect;
-  requires_approval: boolean;
-}
-
-/** MCP 服务上发现的远端工具；read_only 为 null 表示远端未声明读写属性。 */
-export interface DiscoveredTool {
-  name: string;
-  description: string;
-  read_only: boolean | null;
-}
-
-/** 绑定 MCP 连接的工具；地址与凭据由连接提供，读写属性由后端按远端声明决定。 */
-export interface McpToolInput {
-  display_name: string;
-  description: string;
-  mcp_connection_id: number;
-  mcp_tool_name: string;
-  visibility: Visibility;
-  requires_approval: boolean;
+  effect_source: EffectSource;
+  approval_mode: ApprovalMode;
+  callability: Callability;
 }
 
 /** 更新会发布新版本并重新绑定连接的当前版本，需带上工具当前版本号做并发保护。 */
 export interface ToolChanges {
   display_name?: string;
   enabled?: boolean;
-  requires_approval?: boolean;
+  approval_mode?: ApprovalMode;
   visibility?: Visibility;
+  /** 所有者确认读写属性；确认为只读须附理由。 */
+  effect?: ToolEffect;
+  read_only_reason?: string;
 }
 
 /** 工具对当前用户的可调用状态：可直接调用 / 调用前需审批 / 不可调用（message 为原因，action 为建议）。 */
@@ -89,6 +87,8 @@ export interface Callability {
 export interface CatalogTool {
   tool_id: number;
   display_name: string;
+  /** 模型调用标识：对话事件中的工具名即此标识。 */
+  model_name: string;
   tool_version: number;
   callability: Callability;
 }
@@ -102,25 +102,80 @@ export interface CatalogConnection {
   tools: CatalogTool[];
 }
 
-/** MCP 连接：一个外部业务系统的 MCP 服务（Streamable HTTP）。凭据只写不回显。 */
+export type McpAuthType = 'none' | 'bearer' | 'api_key';
+
+/** 连接默认审批方式（工具可单独覆盖）。 */
+export type ConnectionApprovalMode = Exclude<ApprovalMode, 'inherit'>;
+
+/** MCP 连接：一个外部业务系统的 MCP 服务（Streamable HTTP）。密钥与敏感 Header 只写不回显。 */
 export interface McpConnection {
   id: number;
   name: string;
   version: number;
   enabled: boolean;
   url: string;
+  auth_type: McpAuthType;
+  /** API Key 使用的 Header 名。 */
+  api_key_header: string | null;
+  /** 已保存 Bearer Token 或 API Key。 */
+  has_auth_key: boolean;
+  /** 已保存的敏感 Header 名（值不回显）。 */
+  sensitive_header_names: string[];
+  /** 密钥或敏感 Header 任一存在。 */
   has_credentials: boolean;
   /** 公开的工具使用带凭据的连接时须允许共享。 */
   share_credentials: boolean;
+  approval_mode: ConnectionApprovalMode;
 }
 
+/** 连接的整体配置。密钥留空表示保持；敏感 Header 按名称合并，值为 null 删除。 */
 export interface McpConnectionInput {
   name: string;
   url: string;
-  /** 留空表示保持原凭据。 */
+  auth_type: McpAuthType;
   bearer_token?: string;
+  api_key?: string;
+  api_key_header?: string;
+  sensitive_headers: Record<string, string | null>;
   share_credentials: boolean;
   enabled: boolean;
+  approval_mode: ConnectionApprovalMode;
+}
+
+/** MCP 服务上发现的远端工具（只用于展示说明）。 */
+export interface DiscoveredTool {
+  name: string;
+  description: string;
+}
+
+/** 远端工具相对已发布工具的变化：新增 / 有变化 / 远端已移除 / 无变化。 */
+export type SyncState = 'added' | 'changed' | 'removed' | 'unchanged';
+
+export interface SyncItem {
+  /** 新增的远端工具为空。 */
+  tool_id: number | null;
+  remote_name: string;
+  current_version: number | null;
+  state: SyncState;
+  /** 变化原因，如 schema、execution_config（连接配置变化）、disabled。 */
+  changes: string[];
+  /** 远端声明，readOnlyHint 为 true 表示只读。 */
+  annotations: { readOnlyHint?: boolean };
+  /** 曾由所有者确认为只读、定义已变化的工具，更新时须重新确认。 */
+  requires_read_confirmation: boolean;
+}
+
+export interface SyncPreview {
+  connection_version: number;
+  items: SyncItem[];
+  preview_hash: string;
+}
+
+export interface SyncResult {
+  remote_name: string;
+  tool_id: number | null;
+  status: 'published' | 'disabled' | 'failed';
+  message?: string;
 }
 
 const zipForm = (file: File, revision?: number) => {
@@ -168,8 +223,6 @@ export const toolApi = {
   userTools: () =>
     request<{ user_tools: ToolSummary[] }>('/tools/catalog').then((catalog) => catalog.user_tools),
   get: (id: number) => request<ToolDetail>(`/tools/${id}`),
-  createMcp: (input: McpToolInput) =>
-    request<ToolDetail>('/tools', { method: 'POST', json: { kind: 'mcp', ...input } }),
   update: (tool: ToolDetail, changes: ToolChanges) =>
     request<ToolDetail>(`/tools/${tool.id}`, {
       method: 'PUT',
@@ -186,16 +239,32 @@ export const connectionApi = {
   catalog: () => request<CatalogConnection[]>('/mcp-connections/catalog'),
   create: (input: McpConnectionInput) =>
     request<McpConnection>('/mcp-connections', { method: 'POST', json: connectionBody(input) }),
-  update: (
-    connection: McpConnection,
-    input: McpConnectionInput & { clear_credentials?: boolean },
-  ) =>
+  update: (connection: McpConnection, input: McpConnectionInput) =>
     request<McpConnection>(`/mcp-connections/${connection.id}`, {
       method: 'PUT',
       json: { expected_version: connection.version, ...connectionBody(input) },
     }),
   remove: (id: number) => request<void>(`/mcp-connections/${id}`, { method: 'DELETE' }),
-  /** 使用已保存的凭据连接远端并列出工具。 */
+  /** 使用已保存的凭据列出远端工具（对比预览不含说明，展示时与之合并）。 */
   discover: (id: number) =>
     request<DiscoveredTool[]>(`/mcp-connections/${id}/discover`, { method: 'POST' }),
+  /** 使用已保存的凭据连接远端，对比已发布的工具。 */
+  syncPreview: (id: number) =>
+    request<SyncPreview>(`/mcp-connections/${id}/sync-preview`, { method: 'POST' }),
+  /** 发布预览中选定的工具（新增创建为私有工具，有变化的发布新版本）。 */
+  sync: (id: number, preview: SyncPreview, items: SyncItem[], readOnlyReason?: string) =>
+    request<{ items: SyncResult[] }>(`/mcp-connections/${id}/sync`, {
+      method: 'POST',
+      json: {
+        request_id: crypto.randomUUID(),
+        expected_version: preview.connection_version,
+        preview_hash: preview.preview_hash,
+        selections: items.map((item) => ({
+          remote_name: item.remote_name,
+          tool_id: item.tool_id ?? undefined,
+          expected_version: item.current_version ?? undefined,
+          ...(readOnlyReason && { effect: 'read', read_only_reason: readOnlyReason }),
+        })),
+      },
+    }).then((result) => result.items),
 };
