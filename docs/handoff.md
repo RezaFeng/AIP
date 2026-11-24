@@ -42,7 +42,7 @@
 | [#3](https://github.com/ExileLine/y-point/issues/3) | 写操作 MCP 工具未验收幂等契约即不可调用（开审批也不行）；Agent 工具上限 16                                           | 待处理（用户认定为重要 bug）                                          |
 | [#4](https://github.com/ExileLine/y-point/issues/4) | MCP 重构：审批策略决定执行、按连接关联 Agent、Run 内会话复用（#3 根因方案，用户账号提交）                            | 待处理                                                                |
 | [#5](https://github.com/ExileLine/y-point/issues/5) | Agent 可见范围（仅自己 / 公开），技能 / Tool / Agent 统一单位授权，共享资源返回发布者                                | 待处理；前端两项为“暂未开放”占位                                      |
-| [#6](https://github.com/ExileLine/y-point/issues/6) | MCP 写操作无法免审批：“无需审批”对未验收幂等契约的写操作不生效，建议所有者附理由明确放行                             | 待处理；前端悬停说明强制审批原因                                      |
+| [#6](https://github.com/ExileLine/y-point/issues/6) | MCP 审批应以所有者配置为准（“无需审批”被读写推断与幂等契约覆盖），参照 Octop 支持对话内“始终允许”                    | 待处理；前端悬停说明强制审批原因                                      |
 | 技能（未提）                                        | 脚本未试运行允许发布、启停/公开轻量接口、公开技能返回发布者、删除前引用检查、重名冲突返回已有 ID、显示名称、单位授权 | 验收后提，副本将放 `docs/backend-proposals/skills.md`                 |
 
 另：单次模型超时问题已由上游 `cf5b501` 解决（参考 dsh-desktop 空闲看门狗、Octop 600s 读取超时，均无主对话总时长）。
