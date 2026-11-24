@@ -1,7 +1,7 @@
 import { ChevronDown, MessageSquarePlus, Plus, Upload } from 'lucide-react';
 import { useState } from 'react';
+import { createPortal } from 'react-dom';
 import { EmptyState } from '@/components/EmptyState';
-import { PageShell } from '@/components/PageShell';
 import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
@@ -11,13 +11,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { displayName, useCurrentUser } from '@/features/auth/useCurrentUser';
 import { matchesKeyword } from '@/utils/search';
-import {
-  CardGridSkeleton,
-  ExtensionsHeader,
-  ResourceFilters,
-  ResourceGrid,
-  type Scope,
-} from '../ExtensionsLayout';
+import { CardGridSkeleton, ResourceFilters, ResourceGrid, type Scope } from '../ExtensionsLayout';
 import { MySkillCard, SharedSkillCard } from './SkillCard';
 import { SkillDrawer } from './SkillDrawer';
 import { SkillUploadModal } from './SkillUploadModal';
@@ -27,7 +21,7 @@ import { useSkills } from './queries';
 type Overlay = { type: 'import' } | { type: 'edit' | 'upload'; id: number };
 
 /** 技能：个人页为我导入的技能，共享资源为他人公开且启用的技能。 */
-export function SkillsTab() {
+export function SkillsTab({ actionsHost }: { actionsHost: HTMLElement | null }) {
   const [scope, setScope] = useState<Scope>('mine');
   const [keyword, setKeyword] = useState('');
   const [overlay, setOverlay] = useState<Overlay>();
@@ -52,10 +46,9 @@ export function SkillsTab() {
   );
 
   return (
-    <PageShell>
-      <ExtensionsHeader
-        tab="skills"
-        actions={
+    <>
+      {actionsHost &&
+        createPortal(
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button type="button">
@@ -74,9 +67,9 @@ export function SkillsTab() {
                 从对话创建 · 暂未开放
               </DropdownMenuItem>
             </DropdownMenuContent>
-          </DropdownMenu>
-        }
-      />
+          </DropdownMenu>,
+          actionsHost,
+        )}
       <ResourceFilters
         scope={scope}
         onScopeChange={setScope}
@@ -123,7 +116,7 @@ export function SkillsTab() {
         sessionKey={sessionKey}
         onOpenChange={setOverlayOpen}
       />
-    </PageShell>
+    </>
   );
 }
 

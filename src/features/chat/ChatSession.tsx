@@ -140,7 +140,7 @@ function SessionView({ session }: { session: Session }) {
           <MessageList turns={history} showNav={isDesktop && !tabs.open} />
         )}
       </div>
-      <div className="mx-auto w-full max-w-[calc(var(--nw-content-width)+32px)] px-4 pt-2 pb-4">
+      <div className="relative mx-auto w-full max-w-[calc(var(--nw-content-width)+48px)] px-3 pt-1 pb-3 before:pointer-events-none before:absolute before:inset-x-0 before:-top-7 before:h-7 before:bg-gradient-to-b before:from-transparent before:to-background md:px-6 md:pb-4">
         {agent && (
           <Composer
             agent={agent}

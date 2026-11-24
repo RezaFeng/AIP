@@ -1,16 +1,10 @@
 import { Plus } from 'lucide-react';
 import { useState } from 'react';
+import { createPortal } from 'react-dom';
 import { EmptyState } from '@/components/EmptyState';
-import { PageShell } from '@/components/PageShell';
 import { Button } from '@/components/ui/button';
 import { matchesKeyword } from '@/utils/search';
-import {
-  CardGridSkeleton,
-  ExtensionsHeader,
-  ResourceFilters,
-  ResourceGrid,
-  type Scope,
-} from '../ExtensionsLayout';
+import { CardGridSkeleton, ResourceFilters, ResourceGrid, type Scope } from '../ExtensionsLayout';
 import { MyAgentCard, SharedAgentCard } from './AgentCard';
 import { AgentDrawer } from './AgentDrawer';
 import { useMyAgents, useSharedAgents } from './queries';
@@ -19,7 +13,7 @@ import { useMyAgents, useSharedAgents } from './queries';
 type Overlay = { type: 'create' } | { type: 'edit'; id: number };
 
 /** AI员工：个人页为我创建的，共享资源为他人共享的。 */
-export function AgentsTab() {
+export function AgentsTab({ actionsHost }: { actionsHost: HTMLElement | null }) {
   const [scope, setScope] = useState<Scope>('mine');
   const [keyword, setKeyword] = useState('');
   const [overlay, setOverlay] = useState<Overlay>();
@@ -73,16 +67,15 @@ export function AgentsTab() {
   };
 
   return (
-    <PageShell>
-      <ExtensionsHeader
-        tab="agents"
-        actions={
+    <>
+      {actionsHost &&
+        createPortal(
           <Button type="button" onClick={create}>
             <Plus className="size-4" />
             创建AI员工
-          </Button>
-        }
-      />
+          </Button>,
+          actionsHost,
+        )}
       <ResourceFilters
         scope={scope}
         onScopeChange={setScope}
@@ -100,7 +93,7 @@ export function AgentsTab() {
         sessionKey={sessionKey}
         onOpenChange={setOverlayOpen}
       />
-    </PageShell>
+    </>
   );
 }
 

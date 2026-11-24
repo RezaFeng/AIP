@@ -8,7 +8,6 @@ import { motion } from 'motion/react';
 import { useState, type ReactNode } from 'react';
 import { Outlet, useLocation } from 'react-router';
 import { breakpoints } from '@/app/breakpoints';
-import { PageTransition } from '@/components/animate-ui/components/page-transition';
 import { BrandMark } from '@/components/BrandMark';
 import { Button } from '@/components/ui/button';
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
@@ -25,25 +24,15 @@ interface Props {
   switchTo?: ShellSwitch;
 }
 
-/** 仅在一级业务模块间播放路由过渡，对话切换与拓展标签切换保持页内无闪烁。 */
-function sectionPageKey(pathname: string) {
-  if (pathname.startsWith('/chat')) return '/chat';
-  if (pathname.startsWith('/extensions')) return '/extensions';
-  return pathname;
-}
-
 /** 应用外壳：桌面端为可折叠侧边导航，移动端为顶栏 + 抽屉导航。 */
 export function Shell(props: Props) {
   const isTabletUp = useMinWidth(breakpoints.tablet);
   const { navCollapsed, toggleNav } = useUiStore();
-  const { pathname } = useLocation();
   const collapseTransition = useTempoTransition(motionTransition.collapse);
 
   const content = (
     <main className="min-w-0 flex-1 overflow-auto bg-background">
-      <PageTransition effect="slide" pageKey={sectionPageKey(pathname)} className="h-full">
-        <Outlet />
-      </PageTransition>
+      <Outlet />
     </main>
   );
 

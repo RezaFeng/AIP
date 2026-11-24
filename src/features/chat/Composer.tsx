@@ -87,7 +87,7 @@ export function Composer(props: Props) {
   const resizeTextarea = (el: HTMLTextAreaElement | null) => {
     if (!el) return;
     el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 196)}px`;
+    el.style.height = `${Math.min(el.scrollHeight, 220)}px`;
   };
 
   const updateFile = (id: string, patch: Partial<Attachment>) =>
@@ -163,7 +163,10 @@ export function Composer(props: Props) {
   };
 
   return (
-    <div className="rounded-xl border border-border bg-card px-3.5 pt-3 pb-2.5 shadow-[0_4px_18px_rgb(25_42_66/0.05)] transition-[border-color,box-shadow] focus-within:border-[var(--nw-primary-border)] focus-within:shadow-[0_0_0_3px_rgb(34_100_229/0.08),0_6px_22px_rgb(25_42_66/0.07)]">
+    <div
+      data-slot="chat-composer"
+      className="rounded-2xl border border-border bg-card px-4 pt-3.5 pb-3 shadow-[0_4px_18px_rgb(25_42_66/0.05)] transition-[border-color,box-shadow] focus-within:border-[var(--nw-primary-border)] focus-within:shadow-[0_0_0_3px_rgb(34_100_229/0.08),0_6px_22px_rgb(25_42_66/0.07)]"
+    >
       <input ref={pickerRef} type="file" accept={ACCEPT} multiple hidden onChange={pick} />
 
       {files.length > 0 && (
@@ -178,7 +181,7 @@ export function Composer(props: Props) {
 
       <textarea
         ref={textareaRef}
-        rows={2}
+        rows={3}
         value={text}
         placeholder={placeholder}
         aria-label="输入消息"
@@ -188,10 +191,10 @@ export function Composer(props: Props) {
         }}
         onKeyDown={onKeyDown}
         onPaste={onPaste}
-        className="w-full resize-none bg-transparent text-sm leading-relaxed text-foreground outline-none placeholder:text-muted-foreground"
+        className="min-h-[72px] w-full resize-none bg-transparent text-sm leading-6 text-foreground outline-none placeholder:text-muted-foreground"
       />
 
-      <div className="mt-2 flex items-center gap-2">
+      <div className="mt-3 flex items-center gap-2">
         <ComposerPlusMenu agent={agent} onPickFiles={() => pickerRef.current?.click()} />
         {showWorkspace && (
           <Button

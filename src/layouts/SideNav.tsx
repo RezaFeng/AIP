@@ -37,7 +37,7 @@ export function SideNav({ items, collapsed, onToggle, badge, switchTo }: Props) 
   const selected = items.find((item) => pathname.startsWith(item.path))?.path;
   const { conversationsHidden, toggleConversations } = useUiStore();
   const reduce = useShouldReduceMotion();
-  const selectionSpring = useTempoTransition(spring.selection);
+  const selectionSpring = useTempoTransition(spring.highlight);
   const labelTransition = useTempoTransition(motionTransition.collapseLabel);
 
   return (

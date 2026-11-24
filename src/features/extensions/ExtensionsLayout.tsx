@@ -2,9 +2,8 @@ import { ReducedMotionConfig, useShouldReduceMotion } from '@animate-ui/react/ut
 import { CircleHelp } from 'lucide-react';
 import { motion } from 'motion/react';
 import type { KeyboardEvent, ReactNode } from 'react';
-import { useNavigate } from 'react-router';
 import type { Visibility } from '@/api/extensions';
-import { PageFilters, PageHeader } from '@/components/PageShell';
+import { PageFilters } from '@/components/PageShell';
 import { PaginationBar } from '@/components/PaginationBar';
 import { SearchInput } from '@/components/SearchInput';
 import { SegmentedControl } from '@/components/SegmentedControl';
@@ -31,31 +30,31 @@ export const extensionTabs = [
 
 export type ExtensionTab = (typeof extensionTabs)[number]['key'];
 
-/** 拓展·技能各页共用的页头（标题、当前类型说明、操作）与资源类型标签。 */
-export function ExtensionsHeader({ tab, actions }: { tab: ExtensionTab; actions?: ReactNode }) {
-  const navigate = useNavigate();
-  const current = extensionTabs.find((t) => t.key === tab)!;
-
+/** 拓展·技能顶部资源类型切换栏：保持常驻挂载，使激活下划线可顺滑移动。 */
+export function ExtensionsTabBar({
+  tab,
+  onChange,
+}: {
+  tab: ExtensionTab;
+  onChange: (next: ExtensionTab) => void;
+}) {
   return (
-    <>
-      <PageHeader title="拓展·技能" description={current.description} actions={actions} />
-      <Tabs value={tab} onValueChange={(key) => navigate(`/extensions/${key}`)}>
-        <TabsList
-          variant="line"
-          className="h-auto w-full justify-start gap-6 overflow-x-auto border-b border-border p-0"
-        >
-          {extensionTabs.map(({ key, label }) => (
-            <TabsTrigger
-              key={key}
-              value={key}
-              className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-[state=active]:text-primary after:bg-primary group-data-[orientation=horizontal]/tabs:after:bottom-0"
-            >
-              {label}
-            </TabsTrigger>
-          ))}
-        </TabsList>
-      </Tabs>
-    </>
+    <Tabs value={tab} onValueChange={(key) => onChange(key as ExtensionTab)}>
+      <TabsList
+        variant="line"
+        className="h-auto w-full justify-start gap-6 overflow-x-auto border-b border-border p-0"
+      >
+        {extensionTabs.map(({ key, label }) => (
+          <TabsTrigger
+            key={key}
+            value={key}
+            className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-[state=active]:text-primary"
+          >
+            {label}
+          </TabsTrigger>
+        ))}
+      </TabsList>
+    </Tabs>
   );
 }
 

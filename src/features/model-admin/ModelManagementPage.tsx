@@ -79,13 +79,13 @@ export function ModelManagementPage() {
         >
           <TabsTrigger
             value="models"
-            className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-[state=active]:text-primary after:bg-primary group-data-[orientation=horizontal]/tabs:after:bottom-0"
+            className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-[state=active]:text-primary"
           >
             模型列表
           </TabsTrigger>
           <TabsTrigger
             value="providers"
-            className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-[state=active]:text-primary after:bg-primary group-data-[orientation=horizontal]/tabs:after:bottom-0"
+            className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-[state=active]:text-primary"
           >
             供应商
           </TabsTrigger>

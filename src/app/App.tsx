@@ -12,7 +12,7 @@ const queryClient = new QueryClient({
 
 export function App() {
   return (
-    <AnimateUIProvider tempo={0.75}>
+    <AnimateUIProvider tempo={0.55}>
       <TooltipProvider>
         <QueryClientProvider client={queryClient}>
           <RouterProvider router={router} />

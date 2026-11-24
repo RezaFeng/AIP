@@ -1,9 +1,9 @@
 import { Check, CloudSun, Ellipsis, Globe, Info, Monitor, Plug, Plus } from 'lucide-react';
 import { useState } from 'react';
+import { createPortal } from 'react-dom';
 import { toast } from 'sonner';
 import { confirmDialog } from '@/components/ConfirmDialog';
 import { EmptyState } from '@/components/EmptyState';
-import { PageShell } from '@/components/PageShell';
 import { Alert, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -19,7 +19,6 @@ import { useAction } from '@/hooks/useAction';
 import { matchesKeyword } from '@/utils/search';
 import {
   CardGridSkeleton,
-  ExtensionsHeader,
   ResourceCard,
   ResourceFilters,
   ResourceGrid,
@@ -35,7 +34,7 @@ import { removeConnector, useConnectors, useRefreshConnectors } from './queries'
 type Overlay = { type: 'add' } | { type: 'edit'; id: number };
 
 /** 连接器：个人页为我的 MCP 连接及其工具，共享资源暂为静态示例。 */
-export function ConnectorsTab() {
+export function ConnectorsTab({ actionsHost }: { actionsHost: HTMLElement | null }) {
   const [scope, setScope] = useState<Scope>('mine');
   const [keyword, setKeyword] = useState('');
   const [overlay, setOverlay] = useState<Overlay>();
@@ -55,15 +54,14 @@ export function ConnectorsTab() {
   const edit = (connector: Connector) => openOverlay({ type: 'edit', id: connector.connection.id });
 
   return (
-    <PageShell>
-      <ExtensionsHeader
-        tab="connectors"
-        actions={
+    <>
+      {actionsHost &&
+        createPortal(
           <Button type="button" onClick={() => openOverlay({ type: 'add' })}>
             添加连接器
-          </Button>
-        }
-      />
+          </Button>,
+          actionsHost,
+        )}
       <ResourceFilters
         scope={scope}
         onScopeChange={setScope}
@@ -111,7 +109,7 @@ export function ConnectorsTab() {
         sessionKey={sessionKey}
         onOpenChange={setOverlayOpen}
       />
-    </PageShell>
+    </>
   );
 }
 
