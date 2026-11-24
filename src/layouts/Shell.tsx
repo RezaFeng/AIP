@@ -1,4 +1,3 @@
-import * as Sidebar from '@animate-ui/react/primitives/sidebar';
 import { Menu as MenuIcon } from 'lucide-react';
 import { useState, type CSSProperties, type ReactNode } from 'react';
 import { Outlet, useLocation } from 'react-router';
@@ -6,8 +5,8 @@ import { breakpoints } from '@/app/breakpoints';
 import { BrandMark } from '@/components/BrandMark';
 import { Button } from '@/components/ui/button';
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
+import { Sidebar, SidebarInset, SidebarProvider } from '@/components/ui/sidebar';
 import { useMinWidth } from '@/hooks/useMediaQuery';
-import { cn } from '@/lib/utils';
 import type { ShellSwitch } from './AccountMenu';
 import type { NavItem } from './navigation';
 import { COLLAPSED_NAV_WIDTH, SideNav } from './SideNav';
@@ -20,58 +19,40 @@ interface Props {
   switchTo?: ShellSwitch;
 }
 
-/** 应用外壳：桌面端由 Animate UI Sidebar 驱动折叠与悬停高亮滑移，移动端为顶栏 + 抽屉导航。 */
+/** 应用外壳：桌面端基于官方 Animate UI Base UI Sidebar 原语驱动折叠与悬停高亮滑移，移动端为顶栏 + 抽屉导航。 */
 export function Shell(props: Props) {
   const isTabletUp = useMinWidth(breakpoints.tablet);
   const { navCollapsed, setNavCollapsed, toggleNav } = useUiStore();
-
-  const content = (
-    <main className="min-w-0 flex-1 overflow-auto bg-background">
-      <Outlet />
-    </main>
-  );
 
   if (!isTabletUp) {
     return (
       <div className="flex h-dvh w-full flex-col overflow-hidden bg-background">
         <MobileHeader {...props} />
-        {content}
+        <main className="min-w-0 flex-1 overflow-auto bg-background">
+          <Outlet />
+        </main>
       </div>
     );
   }
 
   return (
-    <Sidebar.Provider
+    <SidebarProvider
       open={!navCollapsed}
       onOpenChange={(open) => setNavCollapsed(!open)}
-      animateOnHover
-      data-slot="sidebar-wrapper"
       style={
         {
           '--sidebar-width': `${props.navWidth}px`,
           '--sidebar-width-icon': `${COLLAPSED_NAV_WIDTH}px`,
         } as CSSProperties
       }
-      className="flex h-dvh w-full overflow-hidden bg-background"
     >
-      <div
-        data-slot="sidebar"
-        data-state={navCollapsed ? 'collapsed' : 'expanded'}
-        data-collapsible={navCollapsed ? 'icon' : ''}
-        className="group peer shrink-0 text-[var(--sidebar-foreground)]"
-      >
-        <Sidebar.Gap
-          data-slot="sidebar-gap"
-          className={cn(
-            'h-full shrink-0 overflow-hidden border-r border-[var(--sidebar-border)] bg-[var(--sidebar)]',
-            navCollapsed ? 'w-[var(--sidebar-width-icon)]' : 'w-[var(--sidebar-width)]',
-          )}
-        >
-          <SideNav {...props} collapsed={navCollapsed} onToggle={toggleNav} />
-        </Sidebar.Gap>
-      </div>
-      {content}
-    </Sidebar.Provider>
+      <Sidebar collapsible="icon">
+        <SideNav {...props} collapsed={navCollapsed} onToggle={toggleNav} />
+      </Sidebar>
+      <SidebarInset>
+        <Outlet />
+      </SidebarInset>
+    </SidebarProvider>
   );
 }
 

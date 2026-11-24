@@ -1,8 +1,7 @@
 import { AnimateIcon } from '@animate-ui/react/icons';
-import * as Sidebar from '@animate-ui/react/primitives/sidebar';
+import * as SidebarPrimitive from '@animate-ui/react/primitives/sidebar';
 import {
   blur,
-  ReducedMotionConfig,
   transition as motionTransition,
   useTempoTransition,
 } from '@animate-ui/react/utils/motion';
@@ -13,7 +12,18 @@ import { Link, useLocation } from 'react-router';
 import { PanelLeftClose } from '@/components/animate-ui/icons/panel-left-close';
 import { PanelLeftOpen } from '@/components/animate-ui/icons/panel-left-open';
 import { BrandMark } from '@/components/BrandMark';
-import { Button } from '@/components/ui/button';
+import {
+  SidebarContent,
+  SidebarFooter,
+  SidebarGroup,
+  SidebarGroupContent,
+  SidebarHeader,
+  SidebarMenu,
+  SidebarMenuAction,
+  SidebarMenuButton,
+  SidebarMenuItem,
+  SidebarTrigger,
+} from '@/components/ui/sidebar';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import { AccountMenu, type ShellSwitch } from './AccountMenu';
@@ -37,132 +47,95 @@ export function SideNav({ items, collapsed, onToggle, badge, switchTo }: Props) 
   const { conversationsHidden, toggleConversations } = useUiStore();
   const labelTransition = useTempoTransition(motionTransition.collapseLabel);
 
-  const navBody = (
-    <nav
-      aria-label="主导航"
-      className="flex h-full flex-col gap-3 overflow-hidden bg-[var(--sidebar)] px-2 pt-6 pb-4"
-    >
-      <div
-        data-collapsed={collapsed}
-        className={cn('flex min-h-8 items-center gap-2 px-1', collapsed && 'justify-center px-0')}
-      >
-        <BrandMark size={collapsed ? 24 : 30} />
-        <AnimatePresence initial={false}>
-          {!collapsed && (
-            <motion.span
-              key="brand-name"
-              initial={{ opacity: 0, filter: blur.icon }}
-              animate={{ opacity: 1, filter: 'blur(0px)' }}
-              exit={{ opacity: 0, filter: blur.icon }}
-              transition={labelTransition}
-              className="text-base font-bold whitespace-nowrap text-foreground"
-            >
-              南枢
-            </motion.span>
-          )}
-        </AnimatePresence>
-      </div>
-
-      {badge && !collapsed && <div className="px-1">{badge}</div>}
-
-      <ul className="flex flex-col gap-1.5">
-        {items.map(({ path, label, icon: Icon, hasConversations }) => {
-          const isSelected = path === selected;
-          const showPanelToggle = Boolean(hasConversations && isSelected && !collapsed);
-
-          const link = (
-            <AnimateIcon animateOnHover asChild>
-              <Link
-                to={path}
-                data-sidebar="menu-button"
-                data-active={isSelected ? 'true' : undefined}
-                aria-current={isSelected ? 'page' : undefined}
-                className={cn(
-                  'relative z-10 flex h-full min-w-0 flex-1 items-center gap-3 rounded-md px-3 text-sm transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
-                  collapsed && 'justify-center px-0',
-                  isSelected
-                    ? 'bg-[var(--sidebar-accent)] font-semibold text-[var(--sidebar-accent-foreground)]'
-                    : 'text-[var(--sidebar-foreground)] hover:bg-accent hover:text-foreground',
-                )}
-              >
-                <Icon size={19} className="shrink-0" />
-                {!collapsed && <span className="truncate">{label}</span>}
-              </Link>
-            </AnimateIcon>
-          );
-
-          return (
-            <li key={path} className="relative flex h-10 items-center rounded-md">
-              {collapsed ? (
-                <Tooltip side="right">
-                  <TooltipTrigger asChild>{link}</TooltipTrigger>
-                  <TooltipContent>{label}</TooltipContent>
-                </Tooltip>
-              ) : (
-                link
-              )}
-              {showPanelToggle && (
-                <Tooltip side="right">
-                  <TooltipTrigger asChild>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-xs"
-                      className="relative z-10 mr-1.5 text-muted-foreground hover:text-foreground"
-                      aria-label={conversationsHidden ? '展开会话列表' : '收起会话列表'}
-                      aria-pressed={!conversationsHidden}
-                      onClick={toggleConversations}
-                    >
-                      <ArrowLeftRight size={14} />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>
-                    {conversationsHidden ? '展开会话列表' : '收起会话列表'}
-                  </TooltipContent>
-                </Tooltip>
-              )}
-            </li>
-          );
-        })}
-      </ul>
-
-      <div className="flex-1" />
-
-      {onToggle && (
-        <AnimateIcon animateOnHover asChild>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-sm"
-            data-collapsed={collapsed}
-            className={cn(
-              'text-muted-foreground hover:text-foreground',
-              collapsed ? 'self-center' : 'self-end',
-            )}
-            onClick={onToggle}
-            aria-label={collapsed ? '展开菜单' : '收起菜单'}
-          >
-            <Sidebar.TriggerIcon
-              open={<PanelLeftClose size={18} />}
-              closed={<PanelLeftOpen size={18} />}
-            />
-          </Button>
-        </AnimateIcon>
-      )}
-
-      <AccountMenu collapsed={collapsed} switchTo={switchTo} />
-    </nav>
-  );
-
   return (
-    <ReducedMotionConfig>
-      {onToggle ? (
-        <Sidebar.Highlight className="flex h-full min-h-0 flex-1 flex-col">
-          {navBody}
-        </Sidebar.Highlight>
-      ) : (
-        navBody
-      )}
-    </ReducedMotionConfig>
+    <>
+      <SidebarHeader className="gap-3 p-3 pb-2">
+        <div
+          className={cn(
+            'flex h-9 items-center gap-2.5 overflow-hidden px-1.5',
+            collapsed && 'justify-center px-0',
+          )}
+        >
+          <BrandMark size={26} />
+          <AnimatePresence initial={false}>
+            {!collapsed && (
+              <motion.span
+                key="brand-name"
+                initial={{ opacity: 0, filter: blur.icon }}
+                animate={{ opacity: 1, filter: 'blur(0px)' }}
+                exit={{ opacity: 0, filter: blur.icon }}
+                transition={labelTransition}
+                className="text-base font-bold whitespace-nowrap text-foreground"
+              >
+                南枢
+              </motion.span>
+            )}
+          </AnimatePresence>
+        </div>
+
+        {badge && !collapsed && <div className="px-1">{badge}</div>}
+      </SidebarHeader>
+
+      <SidebarContent>
+        <SidebarGroup className="px-2.5 py-1">
+          <SidebarGroupContent>
+            <SidebarMenu>
+              {items.map(({ path, label, icon: Icon, hasConversations }) => {
+                const isSelected = path === selected;
+                const showPanelToggle = Boolean(hasConversations && isSelected && !collapsed);
+
+                return (
+                  <SidebarMenuItem key={path}>
+                    <SidebarMenuButton
+                      render={<Link to={path} />}
+                      isActive={isSelected}
+                      tooltip={label}
+                      className="group-data-[collapsible=icon]:mx-auto group-data-[collapsible=icon]:size-10!"
+                    >
+                      <Icon size={18} />
+                      <span>{label}</span>
+                    </SidebarMenuButton>
+                    {showPanelToggle && (
+                      <Tooltip side="right" sideOffset={8}>
+                        <TooltipTrigger asChild>
+                          <SidebarMenuAction
+                            type="button"
+                            aria-label={conversationsHidden ? '展开会话列表' : '收起会话列表'}
+                            aria-pressed={!conversationsHidden}
+                            onClick={toggleConversations}
+                          >
+                            <ArrowLeftRight />
+                          </SidebarMenuAction>
+                        </TooltipTrigger>
+                        <TooltipContent>
+                          {conversationsHidden ? '展开会话列表' : '收起会话列表'}
+                        </TooltipContent>
+                      </Tooltip>
+                    )}
+                  </SidebarMenuItem>
+                );
+              })}
+            </SidebarMenu>
+          </SidebarGroupContent>
+        </SidebarGroup>
+      </SidebarContent>
+
+      <SidebarFooter className="gap-2 p-2.5 pt-1">
+        {onToggle && (
+          <div className={cn('flex', collapsed ? 'justify-center' : 'justify-end')}>
+            <AnimateIcon animateOnHover asChild>
+              <SidebarTrigger aria-label={collapsed ? '展开菜单' : '收起菜单'}>
+                <SidebarPrimitive.TriggerIcon
+                  open={<PanelLeftClose size={18} />}
+                  closed={<PanelLeftOpen size={18} />}
+                />
+              </SidebarTrigger>
+            </AnimateIcon>
+          </div>
+        )}
+
+        <AccountMenu collapsed={collapsed} switchTo={switchTo} />
+      </SidebarFooter>
+    </>
   );
 }
