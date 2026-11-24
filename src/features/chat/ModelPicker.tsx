@@ -1,13 +1,14 @@
-import { Check, ChevronUp } from 'lucide-react';
-import { useState } from 'react';
+import { ChevronUp } from 'lucide-react';
+import { Fragment, useState } from 'react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuGroup,
-  DropdownMenuItem,
   DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
   DropdownMenuSeparator,
   DropdownMenuSub,
   DropdownMenuSubContent,
@@ -82,31 +83,30 @@ export function ModelPicker({ agent, models, modelId, onModelChange, disabled }:
             </span>
           </DropdownMenuSubTrigger>
           <DropdownMenuSubContent className="max-h-72 w-56 overflow-y-auto">
-            {providers.map((provider, groupIndex) => {
-              const groupModels = models.filter((m) => (m.provider ?? '') === provider);
-              if (!groupModels.length) return null;
-              return (
-                <DropdownMenuGroup key={provider || `_default_${groupIndex}`}>
-                  {groupIndex > 0 && <DropdownMenuSeparator />}
-                  {provider && (
-                    <DropdownMenuLabel className="text-xs text-muted-foreground">
-                      {provider}
-                    </DropdownMenuLabel>
-                  )}
-                  {groupModels.map((m) => (
-                    <DropdownMenuItem
-                      key={m.id}
-                      disabled={m.disabled}
-                      onClick={() => onModelChange(m.id)}
-                      className="justify-between gap-2"
-                    >
-                      <span className="truncate">{m.label}</span>
-                      {m.id === modelId && <Check className="size-3.5 shrink-0 text-primary" />}
-                    </DropdownMenuItem>
-                  ))}
-                </DropdownMenuGroup>
-              );
-            })}
+            <DropdownMenuRadioGroup
+              value={modelId !== undefined ? String(modelId) : ''}
+              onValueChange={(value) => onModelChange(Number(value))}
+            >
+              {providers.map((provider, groupIndex) => {
+                const groupModels = models.filter((m) => (m.provider ?? '') === provider);
+                if (!groupModels.length) return null;
+                return (
+                  <DropdownMenuGroup key={provider || `_default_${groupIndex}`}>
+                    {groupIndex > 0 && <DropdownMenuSeparator />}
+                    {provider && (
+                      <DropdownMenuLabel className="text-xs text-muted-foreground">
+                        {provider}
+                      </DropdownMenuLabel>
+                    )}
+                    {groupModels.map((m) => (
+                      <DropdownMenuRadioItem key={m.id} value={String(m.id)} disabled={m.disabled}>
+                        <span className="truncate">{m.label}</span>
+                      </DropdownMenuRadioItem>
+                    ))}
+                  </DropdownMenuGroup>
+                );
+              })}
+            </DropdownMenuRadioGroup>
           </DropdownMenuSubContent>
         </DropdownMenuSub>
 
@@ -118,20 +118,19 @@ export function ModelPicker({ agent, models, modelId, onModelChange, disabled }:
             </span>
           </DropdownMenuSubTrigger>
           <DropdownMenuSubContent className="w-40">
-            {levels.map((level, index) => (
-              <div key={level}>
-                {index === 2 && <DropdownMenuSeparator />}
-                <DropdownMenuItem
-                  onClick={() => void changeLevel(level)}
-                  className="justify-between gap-2"
-                >
-                  <span>{reasoningLabels[level]}</span>
-                  {level === reasoning.level && (
-                    <Check className="size-3.5 shrink-0 text-primary" />
-                  )}
-                </DropdownMenuItem>
-              </div>
-            ))}
+            <DropdownMenuRadioGroup
+              value={reasoning.level ?? ''}
+              onValueChange={(value) => void changeLevel(value as ReasoningLevel)}
+            >
+              {levels.map((level, index) => (
+                <Fragment key={level}>
+                  {index === 2 && <DropdownMenuSeparator />}
+                  <DropdownMenuRadioItem value={level}>
+                    {reasoningLabels[level]}
+                  </DropdownMenuRadioItem>
+                </Fragment>
+              ))}
+            </DropdownMenuRadioGroup>
           </DropdownMenuSubContent>
         </DropdownMenuSub>
       </DropdownMenuContent>

@@ -6,7 +6,7 @@ import type { Model, Provider } from '@/api/models';
 import { EmptyState } from '@/components/EmptyState';
 import { PageHeader, PageShell } from '@/components/PageShell';
 import { Button } from '@/components/ui/button';
-import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Tabs, TabsContent, TabsContents, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { ImportModelsDrawer } from './ImportModelsDrawer';
 import { ModelEditDrawer } from './ModelEditDrawer';
 import { ModelTable } from './ModelTable';
@@ -72,6 +72,7 @@ export function ModelManagementPage() {
       <Tabs
         value={tab}
         onValueChange={(key) => setParams(key === 'models' ? {} : { tab: key }, { replace: true })}
+        className="gap-4"
       >
         <TabsList
           variant="line"
@@ -90,26 +91,31 @@ export function ModelManagementPage() {
             供应商
           </TabsTrigger>
         </TabsList>
-      </Tabs>
 
-      {isEmpty ? (
-        <OnboardingEmptyState onStart={() => openOverlay({ type: 'provider' })} />
-      ) : tab === 'models' ? (
-        <ModelTable
-          models={models.data ?? []}
-          providers={providers.data ?? []}
-          loading={models.isPending}
-          onEdit={(model) => openOverlay({ type: 'model', model })}
-        />
-      ) : (
-        <ProviderTable
-          providers={providers.data ?? []}
-          models={models.data ?? []}
-          loading={providers.isPending}
-          onEdit={(provider) => openOverlay({ type: 'provider', provider })}
-          onImport={(provider) => openOverlay({ type: 'import', providerId: provider.id })}
-        />
-      )}
+        {isEmpty ? (
+          <OnboardingEmptyState onStart={() => openOverlay({ type: 'provider' })} />
+        ) : (
+          <TabsContents>
+            <TabsContent value="models">
+              <ModelTable
+                models={models.data ?? []}
+                providers={providers.data ?? []}
+                loading={models.isPending}
+                onEdit={(model) => openOverlay({ type: 'model', model })}
+              />
+            </TabsContent>
+            <TabsContent value="providers">
+              <ProviderTable
+                providers={providers.data ?? []}
+                models={models.data ?? []}
+                loading={providers.isPending}
+                onEdit={(provider) => openOverlay({ type: 'provider', provider })}
+                onImport={(provider) => openOverlay({ type: 'import', providerId: provider.id })}
+              />
+            </TabsContent>
+          </TabsContents>
+        )}
+      </Tabs>
 
       <ProviderDrawer
         open={overlayOpen && overlay?.type === 'provider'}

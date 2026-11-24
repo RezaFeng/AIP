@@ -94,15 +94,15 @@ export function SideNav({ items, collapsed, onToggle, badge, switchTo }: Props) 
           return (
             <li key={path} className="relative flex h-10 items-center rounded-md">
               {collapsed ? (
-                <Tooltip>
+                <Tooltip side="right">
                   <TooltipTrigger asChild>{link}</TooltipTrigger>
-                  <TooltipContent side="right">{label}</TooltipContent>
+                  <TooltipContent>{label}</TooltipContent>
                 </Tooltip>
               ) : (
                 link
               )}
               {showPanelToggle && (
-                <Tooltip>
+                <Tooltip side="right">
                   <TooltipTrigger asChild>
                     <Button
                       type="button"
@@ -116,7 +116,7 @@ export function SideNav({ items, collapsed, onToggle, badge, switchTo }: Props) 
                       <ArrowLeftRight size={14} />
                     </Button>
                   </TooltipTrigger>
-                  <TooltipContent side="right">
+                  <TooltipContent>
                     {conversationsHidden ? '展开会话列表' : '收起会话列表'}
                   </TooltipContent>
                 </Tooltip>

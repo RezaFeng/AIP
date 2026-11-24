@@ -269,7 +269,7 @@ interface FloatButtonProps {
 
 function FloatButton({ title, active, disabled, onClick, children }: FloatButtonProps) {
   return (
-    <Tooltip>
+    <Tooltip side="left">
       <TooltipTrigger asChild>
         <Button
           type="button"
@@ -283,7 +283,7 @@ function FloatButton({ title, active, disabled, onClick, children }: FloatButton
           {children}
         </Button>
       </TooltipTrigger>
-      <TooltipContent side="left">{title}</TooltipContent>
+      <TooltipContent>{title}</TooltipContent>
     </Tooltip>
   );
 }

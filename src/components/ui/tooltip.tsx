@@ -1,57 +1,63 @@
 'use client';
 
 import * as React from 'react';
+import {
+  Tooltip as TooltipPrimitive,
+  TooltipArrow as TooltipArrowPrimitive,
+  TooltipContent as TooltipContentPrimitive,
+  TooltipProvider as TooltipProviderPrimitive,
+  TooltipTrigger as TooltipTriggerPrimitive,
+} from '@animate-ui/react/primitives/tooltip';
 import { cn } from '@/lib/utils';
-import { Tooltip as TooltipPrimitive } from '@animate-ui/react/primitives/radix-ui';
 
 function TooltipProvider({
-  delayDuration = 280,
-  skipDelayDuration = 200,
+  openDelay = 280,
+  closeDelay = 200,
   ...props
-}: React.ComponentProps<typeof TooltipPrimitive.Provider>) {
+}: React.ComponentProps<typeof TooltipProviderPrimitive>) {
   return (
-    <TooltipPrimitive.Provider
+    <TooltipProviderPrimitive
       data-slot="tooltip-provider"
-      delayDuration={delayDuration}
-      skipDelayDuration={skipDelayDuration}
+      openDelay={openDelay}
+      closeDelay={closeDelay}
       {...props}
     />
   );
 }
 
-function Tooltip({ ...props }: React.ComponentProps<typeof TooltipPrimitive.Root>) {
-  return <TooltipPrimitive.Root data-slot="tooltip" {...props} />;
+function Tooltip({
+  side = 'top',
+  sideOffset = 6,
+  ...props
+}: React.ComponentProps<typeof TooltipPrimitive>) {
+  return <TooltipPrimitive data-slot="tooltip" side={side} sideOffset={sideOffset} {...props} />;
 }
 
-function TooltipTrigger({ ...props }: React.ComponentProps<typeof TooltipPrimitive.Trigger>) {
-  return <TooltipPrimitive.Trigger data-slot="tooltip-trigger" {...props} />;
+function TooltipTrigger({ ...props }: React.ComponentProps<typeof TooltipTriggerPrimitive>) {
+  return <TooltipTriggerPrimitive data-slot="tooltip-trigger" {...props} />;
 }
 
 function TooltipContent({
   className,
-  sideOffset = 0,
-  transition = { duration: 0.12, ease: [0.23, 1, 0.32, 1] },
-  exitTransition = { duration: 0.08, ease: [0, 0, 0.58, 1] },
   children,
   ...props
-}: React.ComponentProps<typeof TooltipPrimitive.Content>) {
+}: Omit<
+  Extract<React.ComponentProps<typeof TooltipContentPrimitive>, { asChild?: false }>,
+  'children' | 'asChild'
+> & {
+  children?: React.ReactNode;
+}) {
   return (
-    <TooltipPrimitive.Portal>
-      <TooltipPrimitive.Content
-        data-slot="tooltip-content"
-        sideOffset={sideOffset}
-        transition={transition}
-        exitTransition={exitTransition}
-        className={cn(
-          'z-50 w-fit origin-(--radix-tooltip-content-transform-origin) rounded-md bg-foreground px-3 py-1.5 text-xs text-balance text-background',
-          className,
-        )}
-        {...props}
-      >
-        {children}
-        <TooltipPrimitive.Arrow className="z-50 size-2.5 translate-y-[calc(-50%_-_2px)] rotate-45 rounded-[2px] bg-foreground fill-foreground" />
-      </TooltipPrimitive.Content>
-    </TooltipPrimitive.Portal>
+    <TooltipContentPrimitive
+      className={cn(
+        'z-50 w-fit rounded-md bg-foreground px-3 py-1.5 text-xs text-balance text-background shadow-md',
+        className,
+      )}
+      {...props}
+    >
+      {children}
+      <TooltipArrowPrimitive className="fill-foreground" width={10} height={5} tipRadius={1} />
+    </TooltipContentPrimitive>
   );
 }
 

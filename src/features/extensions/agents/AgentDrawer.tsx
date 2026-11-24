@@ -186,13 +186,13 @@ function AgentForm({ current, models, selectable, upgrades, pending, onSubmit }:
           >
             <TabsTrigger
               value="basic"
-              className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-[state=active]:text-primary after:bg-primary group-data-[orientation=horizontal]/tabs:after:bottom-0"
+              className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-[state=active]:text-primary"
             >
               基础信息
             </TabsTrigger>
             <TabsTrigger
               value="capability"
-              className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-[state=active]:text-primary after:bg-primary group-data-[orientation=horizontal]/tabs:after:bottom-0"
+              className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-[state=active]:text-primary"
             >
               能力
             </TabsTrigger>

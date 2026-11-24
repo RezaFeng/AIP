@@ -39,6 +39,7 @@ function SheetContent({
   children,
   side = 'right',
   showCloseButton = true,
+  onEscapeKeyDown,
   ...props
 }: React.ComponentProps<typeof SheetPrimitive.Content> & {
   side?: 'top' | 'right' | 'bottom' | 'left';
@@ -50,6 +51,13 @@ function SheetContent({
       <SheetPrimitive.Content
         data-slot="sheet-content"
         data-side={side}
+        onEscapeKeyDown={(e) => {
+          if (document.querySelector('[data-slot="combobox-content"]')) {
+            e.preventDefault();
+            return;
+          }
+          onEscapeKeyDown?.(e);
+        }}
         className={cn(
           'fixed z-50 flex flex-col gap-4 bg-background shadow-lg',
           side === 'right' && 'inset-y-0 right-0 h-full w-3/4 border-l sm:max-w-sm',

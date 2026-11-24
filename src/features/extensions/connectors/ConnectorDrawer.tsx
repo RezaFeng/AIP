@@ -242,13 +242,13 @@ function ConnectorDrawerBody({
           >
             <TabsTrigger
               value="basic"
-              className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-[state=active]:text-primary after:bg-primary group-data-[orientation=horizontal]/tabs:after:bottom-0"
+              className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-[state=active]:text-primary"
             >
               基础信息
             </TabsTrigger>
             <TabsTrigger
               value="tools"
-              className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-[state=active]:text-primary after:bg-primary group-data-[orientation=horizontal]/tabs:after:bottom-0"
+              className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-[state=active]:text-primary"
             >
               工具（{connector.tools.length}）
             </TabsTrigger>
