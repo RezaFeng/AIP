@@ -1,8 +1,17 @@
 import { ShieldAlert } from 'lucide-react';
 import { useState } from 'react';
 import { Button } from '@/components/ui/button';
-import { Checkbox } from '@/components/ui/checkbox';
-import { Label } from '@/components/ui/label';
+import {
+  Questionnaire,
+  QuestionnaireChoice,
+  QuestionnaireChoiceIndicator,
+  QuestionnaireChoiceLabel,
+  QuestionnaireChoices,
+  QuestionnaireFooter,
+  QuestionnaireHeader,
+  QuestionnaireItem,
+  QuestionnaireTitle,
+} from '@/components/ui/questionnaire';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { toggled } from '@/utils/set';
 import { useChatActions } from './chatContext';
@@ -53,37 +62,51 @@ export function ApprovalCard({ approval }: { approval: Approval }) {
   };
 
   return (
-    <section className="flex flex-col gap-3 rounded-lg border border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)]/60 p-4">
-      <header className="flex items-center gap-2 text-sm font-semibold text-foreground">
-        <ShieldAlert className="size-4 text-[var(--nw-warning)]" />
-        <span>需要你的确认</span>
-      </header>
-      <ul className="flex flex-col gap-2">
-        {approval.actions.map((action, index) => (
-          <li key={action.action_id ?? index} className="text-sm text-foreground">
-            {itemized ? (
-              <Label className="cursor-pointer items-start font-normal">
-                <Checkbox
-                  className="mt-0.5"
-                  checked={allowed.has(index)}
-                  disabled={Boolean(pending)}
-                  onCheckedChange={(checked) =>
-                    setAllowed((prev) => toggled(prev, index, checked === true))
-                  }
-                />
-                <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+    <Questionnaire onSubmit={(e) => e.preventDefault()}>
+      <QuestionnaireHeader>
+        <div className="flex items-center gap-2">
+          <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-md bg-[var(--nw-warning-bg)] text-[var(--nw-warning)]">
+            <ShieldAlert className="size-3.5" />
+          </span>
+          <span className="text-sm font-semibold text-foreground">需要你的确认</span>
+        </div>
+        {itemized && (
+          <span className="rounded-full bg-background px-2 py-0.5 text-xs text-muted-foreground tabular-nums">
+            已选 {allowed.size} / {approval.actions.length} 项
+          </span>
+        )}
+      </QuestionnaireHeader>
+
+      <QuestionnaireItem name="approval" multiple={itemized}>
+        <QuestionnaireTitle className="sr-only">需要你的确认</QuestionnaireTitle>
+        <QuestionnaireChoices>
+          {approval.actions.map((action, index) =>
+            itemized ? (
+              <QuestionnaireChoice
+                key={action.action_id!}
+                value={action.action_id!}
+                checked={allowed.has(index)}
+                disabled={Boolean(pending)}
+                onChange={(e) => setAllowed((prev) => toggled(prev, index, e.target.checked))}
+              >
+                <QuestionnaireChoiceIndicator type="checkbox" />
+                <QuestionnaireChoiceLabel>
                   <ActionText action={action} />
-                </span>
-              </Label>
+                </QuestionnaireChoiceLabel>
+              </QuestionnaireChoice>
             ) : (
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <div
+                key={action.action_id ?? index}
+                className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-border bg-background px-3.5 py-2.5 text-sm"
+              >
                 <ActionText action={action} />
               </div>
-            )}
-          </li>
-        ))}
-      </ul>
-      <footer className="flex flex-wrap items-center justify-end gap-2">
+            ),
+          )}
+        </QuestionnaireChoices>
+      </QuestionnaireItem>
+
+      <QuestionnaireFooter>
         <Tooltip>
           <TooltipTrigger asChild>
             <Button
@@ -125,8 +148,8 @@ export function ApprovalCard({ approval }: { approval: Approval }) {
         >
           {confirmLabel(itemized, allowed.size, approval.actions.length)}
         </Button>
-      </footer>
-    </section>
+      </QuestionnaireFooter>
+    </Questionnaire>
   );
 }
 
@@ -146,7 +169,7 @@ function ActionText({ action }: { action: ApprovalAction }) {
     <>
       <span className="font-medium text-foreground">{callLabel(action.name)}</span>
       {action.resource_name && (
-        <span className="rounded bg-background/80 px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
+        <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
           {action.resource_name}
         </span>
       )}
