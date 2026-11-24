@@ -1,6 +1,7 @@
 import { Button, Checkbox, Tooltip } from 'antd';
 import { ShieldAlert } from 'lucide-react';
 import { useState } from 'react';
+import { toggled } from '@/utils/set';
 import type { ApprovalAction, Approval } from './reply';
 import type { ApprovalDecision } from './submit';
 import { useChatActions } from './chatContext';
@@ -49,20 +50,6 @@ export function ApprovalCard({ approval }: { approval: Approval }) {
     });
   };
 
-  const toggle = (index: number, on: boolean) =>
-    setAllowed((prev) => {
-      const next = new Set(prev);
-      if (on) next.add(index);
-      else next.delete(index);
-      return next;
-    });
-
-  const confirmLabel = !itemized
-    ? '允许'
-    : allowed.size === approval.actions.length
-      ? '全部允许'
-      : `允许 ${allowed.size} 项`;
-
   return (
     <section className={styles.card}>
       <header className={styles.header}>
@@ -76,7 +63,7 @@ export function ApprovalCard({ approval }: { approval: Approval }) {
               <Checkbox
                 checked={allowed.has(index)}
                 disabled={Boolean(pending)}
-                onChange={(e) => toggle(index, e.target.checked)}
+                onChange={(e) => setAllowed((prev) => toggled(prev, index, e.target.checked))}
               >
                 <ActionText action={action} />
               </Checkbox>
@@ -117,11 +104,19 @@ export function ApprovalCard({ approval }: { approval: Approval }) {
           loading={pending === 'confirm'}
           onClick={confirm}
         >
-          {itemized && allowed.size === 0 ? '全部拒绝' : confirmLabel}
+          {confirmLabel(itemized, allowed.size, approval.actions.length)}
         </Button>
       </footer>
     </section>
   );
+}
+
+/** 确认按钮的文案随勾选数变化。 */
+function confirmLabel(itemized: boolean, allowed: number, total: number) {
+  if (!itemized) return '允许';
+  if (allowed === 0) return '全部拒绝';
+  if (allowed === total) return '全部允许';
+  return `允许 ${allowed} 项`;
 }
 
 /** 一个待审批的调用：工具名、目标文件与脱敏预览。 */

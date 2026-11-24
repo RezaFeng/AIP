@@ -100,10 +100,7 @@ export function CapabilityFields({ selectable }: { selectable: Selectable }) {
           allowClear
           showSearch={{ optionFilterProp: 'label' }}
           placeholder={mySkills.length + sharedSkills.length ? '选择技能' : '还没有可用的技能'}
-          options={[
-            { label: '我的技能', title: '我的技能', options: mySkills.map(skillOption) },
-            { label: '共享资源', title: '共享资源', options: sharedSkills.map(skillOption) },
-          ].filter((g) => g.options.length > 0)}
+          options={byOwner('我的技能', mySkills.map(skillOption), sharedSkills.map(skillOption))}
         />
       </Form.Item>
       <Form.Item
@@ -116,18 +113,11 @@ export function CapabilityFields({ selectable }: { selectable: Selectable }) {
           allowClear
           showSearch={{ optionFilterProp: 'label' }}
           placeholder={connectors.length ? '选择连接器' : '还没有可用的连接器'}
-          options={[
-            {
-              label: '我的连接器',
-              title: '我的连接器',
-              options: connectors.filter((c) => !c.shared).map(connectorOption),
-            },
-            {
-              label: '共享资源',
-              title: '共享资源',
-              options: connectors.filter((c) => c.shared).map(connectorOption),
-            },
-          ].filter((g) => g.options.length > 0)}
+          options={byOwner(
+            '我的连接器',
+            connectors.filter((c) => !c.shared).map(connectorOption),
+            connectors.filter((c) => c.shared).map(connectorOption),
+          )}
           optionRender={(option) => (
             <span className={styles.connectorOption}>
               {option.label}
@@ -142,6 +132,13 @@ export function CapabilityFields({ selectable }: { selectable: Selectable }) {
     </>
   );
 }
+
+/** 选项按归属分组：我的 / 共享资源，空组不显示。 */
+const byOwner = <T,>(mineLabel: string, mine: T[], shared: T[]) =>
+  [
+    { label: mineLabel, title: mineLabel, options: mine },
+    { label: '共享资源', title: '共享资源', options: shared },
+  ].filter((g) => g.options.length > 0);
 
 const connectorOption = (connector: ConnectorOption) => ({
   value: connector.id,

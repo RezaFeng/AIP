@@ -30,6 +30,7 @@ import {
   connectionChanged,
   connectionValuesOf,
   declaredEffect,
+  throwFailures,
   TOOL_PAGE_SIZE,
   type ConnectionValues,
   type Connector,
@@ -38,11 +39,11 @@ import { EffectTag } from './EffectTag';
 import { LabeledSwitch } from './LabeledSwitch';
 import {
   needsReadReason,
+  isOutdated,
   outdated,
   previewRemote,
   publishTools,
   saveConnector,
-  throwIfFailed,
   useRefreshConnectors,
   type RemotePreview,
 } from './queries';
@@ -59,7 +60,8 @@ type TabKey = 'basic' | 'tools';
 
 /** 正在进行的操作：连接器级，已有工具的某一项，或远端工具（对应控件显示加载中）。 */
 type Busy = 'connector' | 'sync-all' | `${number}:${ToolAction}` | `remote:${string}`;
-type ToolAction = 'approval' | 'enabled' | 'effect' | 'sync' | 'remove';
+/** 审批方式、启停各自显示加载中；“…”菜单中的操作（更新、读写确认、删除）共用一个状态。 */
+type ToolAction = 'approval' | 'enabled' | 'more';
 
 type Act = (target: Busy, action: () => Promise<unknown>, done: string) => Promise<boolean>;
 
@@ -114,29 +116,27 @@ export function ConnectorDrawer({ connector, onClosed }: Props) {
     return ok;
   };
 
-  const save = () =>
-    form.validateFields().then(
-      async (values) => {
-        if (!connectionChanged(values, connection) && values.visibility === connector.visibility) {
-          message.info('没有需要保存的修改');
-          return;
-        }
-        let pending: string[] = [];
-        const ok = await act(
-          'connector',
-          async () => (pending = await saveConnector(connector, values)),
-          '连接器已保存',
-        );
+  /** 校验通过后保存（未通过时错误显示在字段下方）；须重新确认只读的工具另行提醒。 */
+  const save = async (values: ConnectionValues) => {
+    if (!connectionChanged(values, connection) && values.visibility === connector.visibility) {
+      message.info('没有需要保存的修改');
+      return;
+    }
+    const ok = await act(
+      'connector',
+      async () => {
+        const pending = await saveConnector(connector, values);
         if (pending.length) {
           message.warning(
             `${pending.length} 个只读工具需在工具页重新确认后才能调用：${pending.join('、')}`,
             8,
           );
         }
-        if (ok) setFormKey((k) => k + 1);
       },
-      () => undefined,
+      '连接器已保存',
     );
+    if (ok) setFormKey((k) => k + 1);
+  };
 
   const changeTab = (key: string) => {
     setTab(key as TabKey);
@@ -166,18 +166,20 @@ export function ConnectorDrawer({ connector, onClosed }: Props) {
     : [];
 
   const publish = (items: SyncItem[], reason?: string) => () =>
-    publishTools(connection, remote!, items, connector.visibility, reason).then(throwIfFailed);
+    publishTools(connection, remote!, items, connector.visibility, reason).then((failures) =>
+      throwFailures(failures, '发布'),
+    );
 
   const syncTool = (tool: ToolDetail, item: SyncItem) =>
     needsReadReason(tool, item)
       ? setConfirming({ tool, remote: item })
-      : act(`${tool.id}:sync`, publish([item]), '工具已更新');
+      : act(`${tool.id}:more`, publish([item]), '工具已更新');
 
   const footer =
     tab === 'basic' ? (
       <div className={shared.drawerFooter}>
         <Button onClick={() => setOpen(false)}>取消</Button>
-        <Button type="primary" loading={busy === 'connector'} onClick={save}>
+        <Button type="primary" loading={busy === 'connector'} onClick={form.submit}>
           保存
         </Button>
       </div>
@@ -194,6 +196,7 @@ export function ConnectorDrawer({ connector, onClosed }: Props) {
       layout="vertical"
       initialValues={connectionValuesOf(connector)}
       disabled={busy === 'connector'}
+      onFinish={save}
     >
       <ConnectionFields connection={connection} />
     </Form>
@@ -287,9 +290,9 @@ export function ConnectorDrawer({ connector, onClosed }: Props) {
           onConfirm={async (reason) => {
             const { tool, remote: item } = confirming;
             const ok = item
-              ? await act(`${tool.id}:sync`, publish([item], reason), '工具已更新')
+              ? await act(`${tool.id}:more`, publish([item], reason), '工具已更新')
               : await act(
-                  `${tool.id}:effect`,
+                  `${tool.id}:more`,
                   () => toolApi.update(tool, { effect: 'read', read_only_reason: reason }),
                   '已确认为只读',
                 );
@@ -318,7 +321,7 @@ function ToolRow({ tool, remote, busy, locked, onAct, onConfirmReadOnly, onSync 
   const { modal } = App.useApp();
   const update = (field: ToolAction, changes: ToolChanges, done: string) =>
     onAct(`${tool.id}:${field}`, () => toolApi.update(tool, changes), done);
-  const changed = remote?.state === 'changed' && remote.changes.some((c) => c !== 'disabled');
+  const changed = remote !== undefined && isOutdated(remote);
   const write = tool.effect === 'write';
 
   const remove = () =>
@@ -326,7 +329,7 @@ function ToolRow({ tool, remote, busy, locked, onAct, onConfirmReadOnly, onSync 
       title: '删除这个工具？',
       okText: '删除',
       okButtonProps: { danger: true },
-      onOk: () => onAct(`${tool.id}:remove`, () => toolApi.remove(tool.id), '工具已删除'),
+      onOk: () => onAct(`${tool.id}:more`, () => toolApi.remove(tool.id), '工具已删除'),
     });
 
   const menu = [
@@ -340,7 +343,7 @@ function ToolRow({ tool, remote, busy, locked, onAct, onConfirmReadOnly, onSync 
           {
             key: 'write',
             label: '改为写操作',
-            onClick: () => update('effect', { effect: 'write' }, '已改为写操作'),
+            onClick: () => update('more', { effect: 'write' }, '已改为写操作'),
           },
         ]
       : []),
@@ -401,9 +404,7 @@ function ToolRow({ tool, remote, busy, locked, onAct, onConfirmReadOnly, onSync 
           size="small"
           icon={<Ellipsis size={16} />}
           aria-label="更多操作"
-          loading={[`${tool.id}:effect`, `${tool.id}:sync`, `${tool.id}:remove`].includes(
-            busy ?? '',
-          )}
+          loading={busy === `${tool.id}:more`}
         />
       </Dropdown>
     </li>

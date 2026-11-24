@@ -221,6 +221,5 @@ function resendInput(
     files: question.attachments
       .filter((f) => f.available)
       .map((f) => ({ id: f.artifact_id, inContext: Boolean(f.included_in_context) })),
-    confirmTools: useUiStore.getState().confirmTools,
   };
 }

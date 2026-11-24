@@ -1,20 +1,19 @@
 import { ApiError } from '@/api/client';
 import { agUiApi, type RunOptions, type SessionRef, type Thread } from '@/api/chat';
+import { useUiStore } from '@/layouts/uiStore';
 
 /** 输入框提交的内容：附件已上传，inContext 表示需要提取内容送入模型上下文。 */
 export interface ChatInput {
   text: string;
   modelId?: number;
   files: { id: string; inContext: boolean }[];
-  /** 本轮每次调用连接器工具前都要求确认。 */
-  confirmTools: boolean;
 }
 
 type History = Pick<Thread, 'messages' | 'version'>;
 
 function run(
   session: SessionRef,
-  { text, modelId, files, confirmTools }: ChatInput,
+  { text, modelId, files }: ChatInput,
   history: History,
   signal?: AbortSignal,
 ) {
@@ -24,7 +23,8 @@ function run(
     artifact_ids: files.map((f) => f.id),
     context_artifact_ids: files.filter((f) => f.inContext).map((f) => f.id),
     publish_answer_artifact: false,
-    require_mcp_approval: confirmTools,
+    // 用户偏好：本轮每次调用连接器工具前都要求确认（新提问与重新发送统一在这里读取）
+    require_mcp_approval: useUiStore.getState().confirmTools,
   };
   return agUiApi.run(
     session.agent_id,

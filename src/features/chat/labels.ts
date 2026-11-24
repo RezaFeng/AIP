@@ -27,7 +27,7 @@ const failureLabels: Record<string, string> = {
   model_not_found: '供应商未找到该模型（404），请联系管理员修复后重试，或切换模型',
   model_authentication: '模型供应商认证失败（401），请联系管理员更新凭据后重试，或切换模型',
   model_access_denied: '当前凭据无权调用该模型（403），请联系管理员检查授权后重试，或切换模型',
-  mcp_session_lost: '与连接器的会话已中断，请重新发送',
+  mcp_session_lost: '与连接器的连接已中断，请重新发送',
   tool_error: '工具执行失败，请展开查看失败的调用',
   summary_error: '上下文摘要失败',
   checkpoint_mismatch: '会话状态不一致，请刷新后重试',

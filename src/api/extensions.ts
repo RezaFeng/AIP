@@ -39,9 +39,6 @@ export interface ToolSummary {
   current_version: number;
 }
 
-export const toolLabel = (tool: Pick<ToolSummary, 'name' | 'display_name'>) =>
-  tool.display_name || tool.name;
-
 export type ToolEffect = 'read' | 'write';
 
 /**
@@ -119,6 +116,8 @@ export interface McpConnection {
   api_key_header: string | null;
   /** 已保存 Bearer Token 或 API Key。 */
   has_auth_key: boolean;
+  /** 已保存的普通 Header 名（值不回显）。 */
+  header_names: string[];
   /** 已保存的敏感 Header 名（值不回显）。 */
   sensitive_header_names: string[];
   /** 密钥或敏感 Header 任一存在。 */
@@ -128,7 +127,10 @@ export interface McpConnection {
   approval_mode: ConnectionApprovalMode;
 }
 
-/** 连接的整体配置。密钥留空表示保持；敏感 Header 按名称合并，值为 null 删除。 */
+/**
+ * 连接的整体配置。密钥留空表示保持；普通 Header 省略表示保持、提交即整体替换；
+ * 敏感 Header 按名称合并，值为 null 删除。
+ */
 export interface McpConnectionInput {
   name: string;
   url: string;
@@ -136,6 +138,7 @@ export interface McpConnectionInput {
   bearer_token?: string;
   api_key?: string;
   api_key_header?: string;
+  headers?: Record<string, string>;
   sensitive_headers: Record<string, string | null>;
   share_credentials: boolean;
   enabled: boolean;

@@ -146,7 +146,6 @@ export function Composer(props: Props) {
         text: value.trim(),
         modelId,
         files: uploaded.map((a) => ({ id: a.id, inContext: !isImage(a) })),
-        confirmTools: useUiStore.getState().confirmTools,
       });
       // 插槽模式下输入框不受控，发送成功后通过实例清空（含文件标记）
       sender.current?.clear();

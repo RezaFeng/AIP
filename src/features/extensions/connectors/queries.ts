@@ -46,10 +46,6 @@ export function useConnectors() {
   });
 }
 
-/** 有权使用的连接及其已发布工具（含可调用状态），AI员工选择连接器、对话页能力列表使用。 */
-export const useConnectionCatalog = () =>
-  useQuery({ queryKey: chatKeys.catalog, queryFn: connectionApi.catalog });
-
 /** 工具变化后刷新连接器、连接目录，以及对话页中 AI员工的能力列表。 */
 export function useRefreshConnectors() {
   const client = useQueryClient();
@@ -89,6 +85,32 @@ const syncFailures = (results: SyncResult[]) =>
     .filter((r) => r.status === 'failed')
     .map((r) => `${r.remote_name}：${r.message ?? '发布失败'}`);
 
+/** 后端每次同步最多接受的工具数。 */
+const SYNC_BATCH = 128;
+
+/** 分批同步：每批发布后对比结果随之变化，下一批须按重新对比的结果提交。 */
+async function syncInBatches(
+  connectionId: number,
+  preview: SyncPreview,
+  items: SyncItem[],
+  readOnlyReason?: string,
+) {
+  const results: SyncResult[] = [];
+  let current = preview;
+  let remaining = items;
+  while (remaining.length) {
+    const batch = remaining.slice(0, SYNC_BATCH);
+    results.push(...(await connectionApi.sync(connectionId, current, batch, readOnlyReason)));
+    remaining = remaining.slice(SYNC_BATCH);
+    if (remaining.length) {
+      current = await connectionApi.syncPreview(connectionId);
+      const latest = new Map(current.items.map((i) => [i.remote_name, i]));
+      remaining = remaining.flatMap((i) => latest.get(i.remote_name) ?? []);
+    }
+  }
+  return results;
+}
+
 /**
  * 发布远端工具：新增的创建为私有工具，有变化的发布新版本。连接器公开时，
  * 再把新建的工具设为公开（批量发布只能创建私有工具）。返回失败说明。
@@ -100,7 +122,7 @@ export async function publishTools(
   visibility: Visibility,
   readOnlyReason?: string,
 ) {
-  const results = await connectionApi.sync(connection.id, preview, items, readOnlyReason);
+  const results = await syncInBatches(connection.id, preview, items, readOnlyReason);
   const created = results.filter((r) => r.status === 'published' && r.tool_id !== null);
   const failures = syncFailures(results);
   if (visibility === 'public') {
@@ -131,12 +153,11 @@ export async function previewRemote(connectionId: number): Promise<RemotePreview
   return { ...preview, descriptions: new Map(remote.map((t) => [t.name, t.description])) };
 }
 
-/** 发布结果有失败时报错（useAction 会弹出错误并刷新数据）。 */
-export const throwIfFailed = (failures: string[]) => throwFailures(failures, '发布');
+/** 远端定义或连接配置变化、需要发布新版本的工具（仅停用状态的变化无需发布）。 */
+export const isOutdated = (item: SyncItem) =>
+  item.state === 'changed' && item.changes.some((c) => c !== 'disabled');
 
-/** 连接配置变化后需要发布新版本的工具（仅停用状态的变化无需发布）。 */
-export const outdated = (preview: SyncPreview) =>
-  preview.items.filter((i) => i.state === 'changed' && i.changes.some((c) => c !== 'disabled'));
+export const outdated = (preview: SyncPreview) => preview.items.filter(isOutdated);
 
 /**
  * 修改或发布新版本前须由所有者重新确认只读（附理由）的工具：旧数据中的只读，

@@ -1,9 +1,10 @@
 import { Alert, App, Button, Drawer, Form, Skeleton, Tabs } from 'antd';
 import { useState } from 'react';
-import { agentApi, type Agent, type AvailableModel, type ToolUpgradePreview } from '@/api/agents';
+import type { Agent, AvailableModel, ToolUpgradePreview } from '@/api/agents';
 import { useAvailableModels } from '@/features/chat/queries';
 import { useAction } from '@/hooks/useAction';
 import { BasicFields, CapabilityFields } from './AgentFields';
+import { ToolUpgradeModal } from './ToolUpgradeModal';
 import { agentValuesOf, pinnedVersionsOf, saveAgent, type AgentValues } from './agent';
 import { useRefreshAgents, useSelectable, useToolUpgrades, type Selectable } from './queries';
 import shared from '@/styles/shared.module.css';
@@ -139,30 +140,32 @@ function AgentForm({ current, models, selectable, upgrades, pending, onSubmit }:
   );
 }
 
-/** 已关联工具有新版本时提示，确认后升级到最新版本（不影响表单中尚未保存的修改）。 */
+/** 已关联工具有新版本时提示，查看变化并勾选后更新（不影响表单中尚未保存的修改）。 */
 function UpgradeAlert({ agent, preview }: { agent: Agent; preview: ToolUpgradePreview }) {
-  const refresh = useRefreshAgents();
-  const { run, pending } = useAction(refresh);
+  const [reviewing, setReviewing] = useState(false);
   const items = preview.items.filter((i) => i.changed && i.callability.status !== 'blocked');
   if (!items.length) return null;
   return (
-    <Alert
-      className={styles.alert}
-      type="info"
-      showIcon
-      title={`${items.length} 个工具有新版本`}
-      description={items.map((i) => i.display_name).join('、')}
-      action={
-        <Button
-          size="small"
-          loading={pending}
-          onClick={() =>
-            run(() => agentApi.upgradeTools(agent.id, preview, items), '工具已更新到最新版本')
-          }
-        >
-          更新
-        </Button>
-      }
-    />
+    <>
+      <Alert
+        className={styles.alert}
+        type="info"
+        showIcon
+        title={`${items.length} 个工具有新版本`}
+        action={
+          <Button size="small" onClick={() => setReviewing(true)}>
+            查看并更新
+          </Button>
+        }
+      />
+      {reviewing && (
+        <ToolUpgradeModal
+          agent={agent}
+          preview={preview}
+          items={items}
+          onClose={() => setReviewing(false)}
+        />
+      )}
+    </>
   );
 }

@@ -3,6 +3,7 @@ import { App, Button, Checkbox, Drawer, Empty, Form, Pagination } from 'antd';
 import { useRef, useState } from 'react';
 import { connectionApi, type McpConnection, type SyncItem } from '@/api/extensions';
 import { usePagination } from '@/hooks/usePagination';
+import { toggled } from '@/utils/set';
 import { ConnectionFields } from './ConnectionFields';
 import {
   connectionValuesOf,
@@ -38,29 +39,29 @@ export function AddConnectorDrawer({ onClosed }: Props) {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   // 异步流程中读取最新的连接，不经过渲染
   const connection = useRef<McpConnection>(undefined);
+  // 已保存到连接的表单值：未再修改时添加工具不必重新保存（密钥、Header 值只写，无法与连接比对）
+  const savedValues = useRef('');
   const added = useRef(false);
 
   const found = preview?.items.filter((i) => i.state === 'added') ?? [];
   const chosen = found.filter((t) => selected.has(t.remote_name));
   const { pageItems, pagination } = usePagination(found, TOOL_PAGE_SIZE);
 
-  const toggle = (name: string, on: boolean) =>
-    setSelected((prev) => {
-      const next = new Set(prev);
-      if (on) next.add(name);
-      else next.delete(name);
-      return next;
-    });
-
-  /** 按表单保存连接：首次新建，之后配置有修改时更新。 */
-  const save = async (values: ConnectionValues) =>
-    (connection.current = await saveConnection(values, connection.current));
+  /** 按表单保存连接：首次新建，之后表单有修改时更新。 */
+  const save = async (values: ConnectionValues) => {
+    const snapshot = JSON.stringify(values);
+    if (connection.current && snapshot === savedValues.current) return connection.current;
+    connection.current = await saveConnection(values, connection.current);
+    savedValues.current = snapshot;
+    return connection.current;
+  };
 
   const discover = useMutation({
     mutationFn: async (values: ConnectionValues) => previewRemote((await save(values)).id),
     onSuccess: (next) => {
       setPreview(next);
-      setSelected(new Set(next.items.map((i) => i.remote_name)));
+      // 默认选中全部远端新增的工具
+      setSelected(new Set(next.items.filter((i) => i.state === 'added').map((i) => i.remote_name)));
     },
     onError: (error) => {
       message.error(error.message);
@@ -69,28 +70,33 @@ export function AddConnectorDrawer({ onClosed }: Props) {
 
   const create = useMutation({
     mutationFn: async (values: ConnectionValues) => {
-      // 发现后可能又改了配置，连接有变化时须重新对比再发布
-      const before = connection.current;
+      // 发现后可能又改了配置：连接版本变化时须重新对比再发布
       const target = await save(values);
-      const current = target === before ? preview! : await connectionApi.syncPreview(target.id);
+      const current =
+        preview?.connection_version === target.version
+          ? preview
+          : await connectionApi.syncPreview(target.id);
       const items = current.items.filter((i) =>
         chosen.some((c) => c.remote_name === i.remote_name),
       );
       const failures = await publishTools(target, current, items, values.visibility);
-      if (failures.length < items.length) added.current = true;
-      return { failures, total: items.length };
+      return { failures, done: items.length - failures.length };
     },
     onSettled: refresh,
-    onSuccess: ({ failures, total }) => {
+    onSuccess: ({ failures, done }) => {
       if (failures.length) {
         message.warning(
-          `已添加 ${total - failures.length} 个工具，${failures.length} 个失败：${failures.join('；')}`,
+          `已添加 ${done} 个工具，${failures.length} 个失败：${failures.join('；')}`,
           8,
         );
       } else {
         message.success('连接器已添加');
       }
-      if (added.current) setOpen(false);
+      // 至少添加了一个工具才保留连接并关闭
+      if (done > 0) {
+        added.current = true;
+        setOpen(false);
+      }
     },
     onError: (error) => {
       message.error(error.message);
@@ -165,7 +171,7 @@ export function AddConnectorDrawer({ onClosed }: Props) {
                   tool={tool}
                   description={preview.descriptions.get(tool.remote_name)}
                   checked={selected.has(tool.remote_name)}
-                  onChange={(on) => toggle(tool.remote_name, on)}
+                  onChange={(on) => setSelected((prev) => toggled(prev, tool.remote_name, on))}
                 />
               ))}
             </ul>

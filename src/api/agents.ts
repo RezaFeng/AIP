@@ -37,6 +37,13 @@ export interface AgentConfig {
   mcp_connections: AgentConnection[];
 }
 
+/** 智能体已关联的全部工具：直接关联（旧方式）与按连接关联。 */
+export const linkedToolIds = (agent: Pick<AgentConfig, 'tool_ids' | 'mcp_connections'>) =>
+  new Set([
+    ...agent.tool_ids,
+    ...agent.mcp_connections.flatMap((c) => c.tools.map((t) => t.tool_id)),
+  ]);
+
 export interface Agent extends AgentConfig {
   id: number;
   icon: string | null;
@@ -70,6 +77,10 @@ export interface ToolUpgradeItem {
   target_version: number;
   changed: boolean;
   callability: Callability;
+  /** 变化项：参数、读写属性、审批方式、远端声明、凭据共享、连接配置；无权查看时为 access。 */
+  changes: string[];
+  /** 新版本的只读属性由工具所有者确认（而非远端声明）。 */
+  requires_read_confirmation: boolean;
 }
 
 export interface ToolUpgradePreview {

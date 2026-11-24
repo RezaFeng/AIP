@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useMemo } from 'react';
-import { agentApi, type Agent } from '@/api/agents';
+import { agentApi, linkedToolIds, type Agent } from '@/api/agents';
 import { agUiApi, sessionApi, type Session, type Thread } from '@/api/chat';
 import { connectionApi, skillApi } from '@/api/extensions';
 import { ensureAssistant, isAssistant } from './assistant';
@@ -20,10 +20,14 @@ export interface Conversation {
 
 export const chatKeys = {
   agents: ['chat-agents'],
+  /** 全部会话列表（含已归档），刷新时使用。 */
+  allConversations: ['conversations'],
   conversations: (archived: boolean) => ['conversations', archived],
   session: (id: string) => ['session', id],
   thread: (id: string) => ['thread', id],
   models: (id: string) => ['session-models', id],
+  /** 全部智能体配置缓存，刷新时使用。 */
+  allAgentDetails: ['agent'],
   agent: (id: number) => ['agent', id],
   skills: ['skills'],
   tools: ['user-tools'],
@@ -97,7 +101,7 @@ export function useChatCache() {
   const client = useQueryClient();
   return useMemo(
     () => ({
-      refreshConversations: () => client.invalidateQueries({ queryKey: ['conversations'] }),
+      refreshConversations: () => client.invalidateQueries({ queryKey: chatKeys.allConversations }),
       refreshSession: (id: string) =>
         Promise.all([
           client.invalidateQueries({ queryKey: chatKeys.session(id) }),
@@ -132,21 +136,13 @@ export const useAgentDetail = (agent: AgentSummary) =>
 export function useAgentCapabilities(agentId: number, owned: boolean) {
   const agent = useQuery({ ...agentQuery(agentId), enabled: owned });
   const skills = useQuery({ queryKey: chatKeys.skills, queryFn: skillApi.list, enabled: owned });
-  const catalog = useQuery({
-    queryKey: chatKeys.catalog,
-    queryFn: connectionApi.catalog,
-    enabled: owned,
-  });
+  const catalog = useConnectionCatalog(owned);
 
   return useMemo(() => {
     if (!agent.data || !skills.data || !catalog.data) return undefined;
-    const { skill_ids, tool_ids, mcp_connections } = agent.data;
-    const linked = new Set([
-      ...tool_ids,
-      ...mcp_connections.flatMap((c) => c.tools.map((t) => t.tool_id)),
-    ]);
+    const linked = linkedToolIds(agent.data);
     return {
-      skills: skills.data.filter((s) => skill_ids.includes(s.id)).map((s) => s.name),
+      skills: skills.data.filter((s) => agent.data.skill_ids.includes(s.id)).map((s) => s.name),
       connectors: catalog.data
         .filter((c) => c.tools.some((t) => linked.has(t.tool_id)))
         .map((c) => c.name),
@@ -154,12 +150,16 @@ export function useAgentCapabilities(agentId: number, owned: boolean) {
   }, [agent.data, skills.data, catalog.data]);
 }
 
+/** 有权使用的 MCP 连接及其已发布工具（含可调用状态）；连接器页、AI员工页、对话页共用。 */
+export const useConnectionCatalog = (enabled = true) =>
+  useQuery({ queryKey: chatKeys.catalog, queryFn: connectionApi.catalog, enabled });
+
 /**
  * 能力调用的显示名称：内置工具用中文名；连接器工具的调用名是平台生成的标识，
  * 按连接目录换成工具的显示名称（无权查看的共享工具保持原名）。
  */
 export function useCallLabel() {
-  const catalog = useQuery({ queryKey: chatKeys.catalog, queryFn: connectionApi.catalog });
+  const catalog = useConnectionCatalog();
   return useMemo(() => {
     const names = new Map(
       catalog.data?.flatMap((c) => c.tools.map((t) => [t.model_name, t.display_name])),

@@ -27,8 +27,13 @@ export function NewChat() {
 
   const requested = Number(params.get('agent'));
   const agent = agents.data.all.find((a) => a.id === requested) ?? agents.data.assistant;
+  // 默认模型已不可用时，改用第一个可用模型
+  const usable = models.data?.filter((m) => m.selectable);
   const selectedModel =
-    modelId ?? agent.default_model_id ?? models.data?.find((m) => m.selectable)?.id;
+    modelId ??
+    (usable?.some((m) => m.id === agent.default_model_id)
+      ? agent.default_model_id
+      : usable?.[0]?.id);
 
   const send = async (input: ChatInput) => {
     let session = await sessionApi.create(agent.id, input.text.slice(0, TITLE_LENGTH));

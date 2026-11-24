@@ -1,8 +1,14 @@
 import { Button, Checkbox, Flex, Form, Input, Radio, Select, Switch } from 'antd';
 import { Plus, Trash2 } from 'lucide-react';
 import type { McpConnection } from '@/api/extensions';
-import { PendingLabel, visibilityOptions } from '../ExtensionsLayout';
-import { hasCredentials, needsSecret, type ConnectionValues } from './connector';
+import { visibilityOptions } from '../ExtensionsLayout';
+import {
+  hasCredentials,
+  headerNameError,
+  needsSecret,
+  plainHeadersChanged,
+  type ConnectionValues,
+} from './connector';
 import styles from './Connectors.module.css';
 
 const authOptions = [
@@ -11,14 +17,11 @@ const authOptions = [
   { value: 'api_key', label: 'API Key' },
 ];
 
-/**
- * 连接默认审批方式。“无需审批”后端暂不支持写操作（未验收幂等契约的写操作一律审批），
- * 而只读工具在“写操作需审批”下本就无需审批，选它不会有实际变化，先作占位。
- */
+/** 连接默认审批方式；工具可单独覆盖。未验收幂等契约的写操作无论如何都需审批。 */
 const approvalOptions = [
   { value: 'writes', label: '写操作需审批' },
   { value: 'always', label: '全部需审批' },
-  { value: 'never', label: <PendingLabel label="无需审批" />, disabled: true },
+  { value: 'never', label: '无需审批' },
 ];
 
 /** 后端合计最多 16 个额外 Header。 */
@@ -68,7 +71,15 @@ export function ConnectionFields({ connection }: Props) {
         <Form.Item
           label="Header 名称"
           name="apiKeyHeader"
-          rules={[{ required: true, whitespace: true, message: '请输入 Header 名称' }]}
+          rules={[
+            { required: true, whitespace: true, message: '请输入 Header 名称' },
+            {
+              validator: (_, value: string) => {
+                const error = value && headerNameError(value, []);
+                return error ? Promise.reject(new Error(error)) : Promise.resolve();
+              },
+            },
+          ]}
         >
           <Input placeholder="X-API-Key" />
         </Form.Item>
@@ -85,11 +96,11 @@ export function ConnectionFields({ connection }: Props) {
           />
         </Form.Item>
       )}
-      <HeaderFields />
+      <HeaderFields connection={connection} />
       <Form.Item
         label="调用审批"
         name="approvalMode"
-        tooltip="写操作每次调用前都需审批；可在工具页为单个工具单独设置。"
+        tooltip="选“无需审批”时，写操作仍需审批（已验收幂等契约的除外）；可在工具页为单个工具单独设置。"
       >
         <Radio.Group options={approvalOptions} />
       </Form.Item>
@@ -127,15 +138,26 @@ export function ConnectionFields({ connection }: Props) {
   );
 }
 
-/** 额外 Header：按敏感信息保存，值不回显；已保存的项名称不可改，值留空保持不变。 */
-function HeaderFields() {
+/**
+ * 额外 Header：新增的按敏感信息保存，值不回显；已保存的项名称不可改，值留空保持不变。
+ * 普通 Header（由其他客户端保存）只能整体替换：修改其中任一项时须重填全部普通 Header 的值。
+ */
+function HeaderFields({ connection }: Props) {
+  const form = Form.useFormInstance<ConnectionValues>();
+  const headers = Form.useWatch('headers', form) ?? [];
+  const plainChanged = plainHeadersChanged(headers, connection);
   return (
     <Form.Item label="额外 Headers">
       <Form.List name="headers">
         {(fields, { add, remove }) => (
           <Flex vertical gap="small">
             {fields.map((field) => (
-              <HeaderRow key={field.key} name={field.name} onRemove={() => remove(field.name)} />
+              <HeaderRow
+                key={field.key}
+                name={field.name}
+                plainChanged={plainChanged}
+                onRemove={() => remove(field.name)}
+              />
             ))}
             <Button
               className={styles.addHeader}
@@ -152,27 +174,50 @@ function HeaderFields() {
   );
 }
 
-function HeaderRow({ name, onRemove }: { name: number; onRemove: () => void }) {
+interface HeaderRowProps {
+  name: number;
+  /** 普通 Header 有修改：已保存的普通 Header 须重填值。 */
+  plainChanged: boolean;
+  onRemove: () => void;
+}
+
+function HeaderRow({ name, plainChanged, onRemove }: HeaderRowProps) {
   const form = Form.useFormInstance<ConnectionValues>();
   const saved = Form.useWatch(['headers', name, 'saved'], form);
+  const keep = saved === 'secret' || (saved === 'plain' && !plainChanged);
   return (
     <div className={styles.headerRow}>
+      {/* 登记已保存项的类型，使其参与监听与提交（未登记的字段不会出现在表单值中） */}
+      <Form.Item name={[name, 'saved']} hidden />
       <Form.Item
         className={styles.headerField}
         name={[name, 'name']}
         rules={[
           { required: true, whitespace: true, message: '请输入名称' },
-          { pattern: /^[A-Za-z0-9-]+$/, message: '仅支持字母、数字和连字符' },
+          ({ getFieldValue }) => ({
+            validator: (_, value: string) => {
+              const all: ConnectionValues['headers'] = getFieldValue('headers') ?? [];
+              const others = all.filter((_h, i) => i !== name).map((h) => h.name ?? '');
+              const apiKey =
+                getFieldValue('auth') === 'api_key' ? getFieldValue('apiKeyHeader') : undefined;
+              const error = value && headerNameError(value, others, apiKey);
+              return error ? Promise.reject(new Error(error)) : Promise.resolve();
+            },
+          }),
         ]}
       >
-        <Input placeholder="名称，如 X-Tenant" disabled={saved} />
+        <Input placeholder="名称，如 X-Tenant" disabled={Boolean(saved)} />
       </Form.Item>
       <Form.Item
         className={styles.headerField}
         name={[name, 'value']}
-        rules={[{ required: !saved, whitespace: true, message: '请输入值' }]}
+        rules={[
+          { required: !keep, whitespace: true, message: '请输入值' },
+          { pattern: /^[\x20-\x7E]*$/, message: '仅支持英文字母、数字和符号' },
+          { max: 4096, message: '值过长' },
+        ]}
       >
-        <Input.Password autoComplete="new-password" placeholder={saved ? '留空保持不变' : '值'} />
+        <Input.Password autoComplete="new-password" placeholder={keep ? '留空保持不变' : '值'} />
       </Form.Item>
       <Button type="text" icon={<Trash2 size={15} />} aria-label="移除" onClick={onRemove} />
     </div>

@@ -3,10 +3,9 @@ import { Bot, Ellipsis } from 'lucide-react';
 import { useNavigate } from 'react-router';
 import { agentApi, type Agent, type SharedAgent } from '@/api/agents';
 import { useAction } from '@/hooks/useAction';
-import { useConnectionCatalog } from '../connectors/queries';
 import { ResourceCard, VisibilityTag } from '../ExtensionsLayout';
-import { linkedToolIds } from './agent';
-import { useRefreshAgents } from './queries';
+import { linkedConnectors } from './agent';
+import { useRefreshAgents, useSelectableConnectors } from './queries';
 
 const description = (text: string | null) =>
   text ? <span title={text}>{text}</span> : '未填写介绍';
@@ -28,11 +27,7 @@ export function MyAgentCard({ agent, onEdit }: CardProps) {
   const refresh = useRefreshAgents();
   const { run } = useAction(refresh);
   const startChat = useStartChat();
-  // 工具以连接器为单位关联：关联了其中任一工具即计入
-  const linked = linkedToolIds(agent);
-  const connectors = useConnectionCatalog().data?.filter((c) =>
-    c.tools.some((t) => linked.has(t.tool_id)),
-  );
+  const connectors = useSelectableConnectors();
 
   const remove = () =>
     modal.confirm({
@@ -70,7 +65,7 @@ export function MyAgentCard({ agent, onEdit }: CardProps) {
       description={description(agent.description)}
       meta={[
         `技能 ${agent.skill_ids.length}`,
-        ...(connectors ? [`连接器 ${connectors.length}`] : []),
+        ...(connectors ? [`连接器 ${linkedConnectors(agent, connectors).length}`] : []),
         ...(agent.enabled ? [] : ['已停用']),
       ].join(' · ')}
       // 智能体暂不支持公开（可见范围暂未开放），均为仅自己

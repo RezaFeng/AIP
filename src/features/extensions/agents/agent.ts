@@ -1,5 +1,6 @@
 import {
   agentApi,
+  linkedToolIds,
   type Agent,
   type AgentConfig,
   type AgentConnection,
@@ -51,12 +52,11 @@ type EditableConfig = Pick<
 /** 表单初始值：技能列表总是存在（打开时需剔除不可用的）。 */
 type InitialValues = Partial<AgentValues> & Pick<AgentValues, 'skill_ids'>;
 
-/** 智能体已关联的全部工具：直接关联（旧方式）与按连接关联。 */
-export const linkedToolIds = (agent: Agent) =>
-  new Set([
-    ...agent.tool_ids,
-    ...agent.mcp_connections.flatMap((c) => c.tools.map((t) => t.tool_id)),
-  ]);
+/** 智能体已关联的连接器：关联了其中任一工具即计入（含旧的直接关联）。 */
+export function linkedConnectors(agent: Agent, connectors: ConnectorOption[]) {
+  const linked = linkedToolIds(agent);
+  return connectors.filter((c) => c.tools.some((t) => linked.has(t.tool_id)));
+}
 
 /**
  * 表单初始值：编辑时取当前配置，创建时为空白配置。
@@ -77,7 +77,7 @@ export function agentValuesOf(
     return { values, lostTools: 0 };
   }
   const linked = linkedToolIds(agent);
-  const selected = connectors.filter((c) => c.tools.some((t) => linked.has(t.tool_id)));
+  const selected = linkedConnectors(agent, connectors);
   const covered = new Set(selected.flatMap((c) => c.tools.map((t) => t.tool_id)));
   const values: InitialValues = {
     name: agent.name,
