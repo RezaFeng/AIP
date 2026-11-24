@@ -89,6 +89,8 @@ export interface Model extends ModelParams {
   embedding_dimensions: number | null;
   is_default: boolean;
   status: Status;
+  /** 实际调用确认的访问故障（404/401/403），存在时 AI员工不能选用；修复后重新测试即可解除。 */
+  availability_failure: string | null;
 }
 
 export interface ModelTest {

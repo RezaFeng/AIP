@@ -6,6 +6,7 @@ import { useAction } from '@/hooks/useAction';
 import { matchesKeyword } from '@/utils/search';
 import { ResponsiveTable, type ResponsiveColumn } from '@/components/ResponsiveTable';
 import {
+  availabilityFailureLabel,
   availabilityLabel,
   capabilityLabels,
   formatContextLength,
@@ -135,12 +136,18 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
       key: 'status',
       title: '状态',
       render: (_, m) =>
-        m.status === 1 ? (
+        m.status !== 1 ? (
+          <Tag variant="filled">已停用</Tag>
+        ) : m.availability_failure ? (
+          <Tooltip title={availabilityFailureLabel(m.availability_failure)}>
+            <Tag color="error" variant="filled">
+              暂不可用
+            </Tag>
+          </Tooltip>
+        ) : (
           <Tag color="success" variant="filled">
             已启用
           </Tag>
-        ) : (
-          <Tag variant="filled">已停用</Tag>
         ),
     },
     { key: 'availability', title: '可用范围', render: (_, m) => availabilityLabel(m) },

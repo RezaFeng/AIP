@@ -13,8 +13,3 @@
 .toolCount {
   color: var(--ant-color-text-tertiary);
 }
-
-/* 单个连接器的工具数已超过 AI员工的上限 */
-.toolCount[data-over='true'] {
-  color: var(--ant-color-warning);
-}

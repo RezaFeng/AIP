@@ -29,6 +29,16 @@ const failureLabels: Record<string, string> = {
 export const failureLabel = (failure: string | null) =>
   (failure && failureLabels[failure]) ?? '连接失败';
 
+/** 模型访问故障：调用时确认，模型暂不可用，修复后重新测试即可恢复。 */
+const availabilityFailures: Record<string, string> = {
+  model_not_found: '供应商未找到该模型或接口（404），请核对模型 ID、接口地址与部署状态',
+  model_authentication: '供应商认证失败（401），请更新 API Key 或认证配置',
+  model_access_denied: '当前凭据无权调用该模型（403），请检查 API Key 的模型授权',
+};
+
+export const availabilityFailureLabel = (failure: string) =>
+  `${availabilityFailures[failure] ?? '模型暂不可用'}，修复后重新测试即可恢复`;
+
 export type ModelType = 'text' | 'reasoning' | 'multimodal' | 'embedding';
 
 export const modelTypeLabels: Record<ModelType, string> = {

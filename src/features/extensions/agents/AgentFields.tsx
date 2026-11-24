@@ -1,7 +1,7 @@
 import { Form, Input, Radio, Select, Switch } from 'antd';
-import { MAX_AGENT_SKILLS, MAX_AGENT_TOOLS, type AvailableModel } from '@/api/agents';
+import { MAX_AGENT_SKILLS, type AvailableModel } from '@/api/agents';
 import { PendingLabel, visibilityOptions } from '../ExtensionsLayout';
-import { toolIdsOf, type ConnectorOption } from './agent';
+import type { ConnectorOption } from './agent';
 import type { Selectable } from './queries';
 import styles from './Agents.module.css';
 
@@ -40,7 +40,12 @@ export function BasicFields({ models, editing }: { models: AvailableModel[]; edi
       </Form.Item>
       <Form.Item label="默认模型" name="default_model_id" rules={[{ required: true }]}>
         <Select
-          options={models.map((m) => ({ value: m.id, label: m.display_name }))}
+          options={models.map((m) => ({
+            value: m.id,
+            label: m.display_name,
+            disabled: !m.selectable,
+            title: m.notice ?? undefined,
+          }))}
           placeholder="选择模型"
         />
       </Form.Item>
@@ -68,6 +73,7 @@ export function BasicFields({ models, editing }: { models: AvailableModel[]; edi
 /** 能力：技能，以及以连接器为单位关联的工具；知识库暂未开放。 */
 export function CapabilityFields({ selectable }: { selectable: Selectable }) {
   const { mySkills, sharedSkills, connectors } = selectable;
+  const toolCount = (id: unknown) => connectors.find((c) => c.id === id)?.tools.length ?? 0;
   const skillOption = (s: (typeof mySkills)[number]) => ({
     value: s.id,
     label: s.name,
@@ -103,35 +109,29 @@ export function CapabilityFields({ selectable }: { selectable: Selectable }) {
       <Form.Item
         label="连接器"
         name="connector_ids"
-        tooltip="AI员工可以调用所选连接器中启用的全部工具，保存时使用工具的最新配置。"
-        rules={[
-          {
-            validator: (_, value?: number[]) => {
-              const count = toolIdsOf(value ?? [], connectors).length;
-              return count > MAX_AGENT_TOOLS
-                ? Promise.reject(
-                    new Error(`所选连接器共 ${count} 个工具，最多 ${MAX_AGENT_TOOLS} 个`),
-                  )
-                : Promise.resolve();
-            },
-          },
-        ]}
+        tooltip="AI员工可以调用所选连接器中的全部工具；已关联工具的新版本需要在这里确认更新。"
       >
         <Select
           mode="multiple"
           allowClear
           showSearch={{ optionFilterProp: 'label' }}
           placeholder={connectors.length ? '选择连接器' : '还没有可用的连接器'}
-          options={connectors.map(connectorOption)}
+          options={[
+            {
+              label: '我的连接器',
+              title: '我的连接器',
+              options: connectors.filter((c) => !c.shared).map(connectorOption),
+            },
+            {
+              label: '共享资源',
+              title: '共享资源',
+              options: connectors.filter((c) => c.shared).map(connectorOption),
+            },
+          ].filter((g) => g.options.length > 0)}
           optionRender={(option) => (
             <span className={styles.connectorOption}>
               {option.label}
-              <span
-                className={styles.toolCount}
-                data-over={option.data.toolIds.length > MAX_AGENT_TOOLS}
-              >
-                {option.data.toolIds.length} 个工具
-              </span>
+              <span className={styles.toolCount}>{toolCount(option.value)} 个工具</span>
             </span>
           )}
         />
@@ -143,10 +143,7 @@ export function CapabilityFields({ selectable }: { selectable: Selectable }) {
   );
 }
 
-/** 没有启用工具的连接器不可选；工具数超过上限的仍可选（以便移除已关联的），保存时校验。 */
 const connectorOption = (connector: ConnectorOption) => ({
   value: connector.id,
   label: connector.name,
-  toolIds: connector.toolIds,
-  disabled: connector.toolIds.length === 0,
 });

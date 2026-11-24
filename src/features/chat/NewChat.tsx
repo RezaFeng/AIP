@@ -27,7 +27,8 @@ export function NewChat() {
 
   const requested = Number(params.get('agent'));
   const agent = agents.data.all.find((a) => a.id === requested) ?? agents.data.assistant;
-  const selectedModel = modelId ?? agent.default_model_id ?? models.data?.[0]?.id;
+  const selectedModel =
+    modelId ?? agent.default_model_id ?? models.data?.find((m) => m.selectable)?.id;
 
   const send = async (input: ChatInput) => {
     let session = await sessionApi.create(agent.id, input.text.slice(0, TITLE_LENGTH));
@@ -60,7 +61,11 @@ export function NewChat() {
         <div className={styles.composer}>
           <Composer
             agent={agent}
-            models={(models.data ?? []).map((m) => ({ id: m.id, label: m.display_name }))}
+            models={(models.data ?? []).map((m) => ({
+              id: m.id,
+              label: m.display_name,
+              disabled: !m.selectable,
+            }))}
             modelId={selectedModel}
             onModelChange={setModelId}
             onSend={send}

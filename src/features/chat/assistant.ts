@@ -12,7 +12,7 @@ const SYSTEM_PROMPT =
 export async function ensureAssistant(mine: Agent[]): Promise<Agent> {
   const existing = mine.find(isAssistant);
   if (existing) return existing;
-  const [model] = await agentApi.availableModels();
+  const model = (await agentApi.availableModels()).find((m) => m.selectable);
   if (!model) throw new Error('管理员尚未接入可用模型，暂时无法对话');
   return agentApi.create({
     name: ASSISTANT_NAME,

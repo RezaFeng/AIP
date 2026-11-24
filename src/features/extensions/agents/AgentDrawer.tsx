@@ -1,11 +1,11 @@
 import { Alert, App, Button, Drawer, Form, Skeleton, Tabs } from 'antd';
 import { useState } from 'react';
-import type { Agent, AvailableModel } from '@/api/agents';
+import { agentApi, type Agent, type AvailableModel, type ToolUpgradePreview } from '@/api/agents';
 import { useAvailableModels } from '@/features/chat/queries';
 import { useAction } from '@/hooks/useAction';
 import { BasicFields, CapabilityFields } from './AgentFields';
-import { agentValuesOf, saveAgent, type AgentValues } from './agent';
-import { useRefreshAgents, useSelectable, type Selectable } from './queries';
+import { agentValuesOf, pinnedVersionsOf, saveAgent, type AgentValues } from './agent';
+import { useRefreshAgents, useSelectable, useToolUpgrades, type Selectable } from './queries';
 import shared from '@/styles/shared.module.css';
 import styles from './Agents.module.css';
 
@@ -22,7 +22,9 @@ export function AgentDrawer({ current, onClosed }: Props) {
   const { run, pending } = useAction(refresh);
   const models = useAvailableModels();
   const selectable = useSelectable();
-  const ready = models.data && selectable;
+  // 编辑时需先取得已关联工具的固定版本：保存沿用固定版本，升级另行确认
+  const upgrades = useToolUpgrades(current?.id);
+  const ready = models.data && selectable && (!current || upgrades.data);
 
   return (
     <Drawer
@@ -51,11 +53,15 @@ export function AgentDrawer({ current, onClosed }: Props) {
           current={current}
           models={models.data}
           selectable={selectable}
+          upgrades={upgrades.data}
           pending={pending}
           onSubmit={async (values) => {
             const done = current ? 'AI员工已保存' : 'AI员工已创建';
-            if (await run(() => saveAgent(values, selectable.connectors, current), done))
-              setOpen(false);
+            const context = {
+              connectors: selectable.connectors,
+              pinned: pinnedVersionsOf(upgrades.data),
+            };
+            if (await run(() => saveAgent(values, context, current), done)) setOpen(false);
           }}
         />
       ) : (
@@ -69,15 +75,17 @@ interface FormProps {
   current?: Agent;
   models: AvailableModel[];
   selectable: Selectable;
+  upgrades?: ToolUpgradePreview;
   pending: boolean;
   onSubmit: (values: AgentValues) => Promise<void>;
 }
 
-function AgentForm({ current, models, selectable, pending, onSubmit }: FormProps) {
+function AgentForm({ current, models, selectable, upgrades, pending, onSubmit }: FormProps) {
   const { message } = App.useApp();
   const [form] = Form.useForm<AgentValues>();
   const [tab, setTab] = useState('basic');
-  const { values, lostTools } = agentValuesOf(current, models[0]?.id, selectable.connectors);
+  const defaultModel = models.find((m) => m.selectable)?.id;
+  const { values, lostTools } = agentValuesOf(current, defaultModel, selectable.connectors);
   // 已关联但现在不可用（停用、删除或不再公开）的技能与工具：后端不允许保存，打开时剔除并提示
   const skillIds = values.skill_ids.filter((id) => selectable.skillIds.has(id));
   const lost = values.skill_ids.length - skillIds.length + lostTools;
@@ -107,6 +115,7 @@ function AgentForm({ current, models, selectable, pending, onSubmit }: FormProps
           title={`${lost} 个已关联的技能或工具已停用或删除，保存后将移除`}
         />
       )}
+      {current && upgrades && <UpgradeAlert agent={current} preview={upgrades} />}
       <Tabs
         activeKey={tab}
         onChange={setTab}
@@ -127,5 +136,33 @@ function AgentForm({ current, models, selectable, pending, onSubmit }: FormProps
         ]}
       />
     </Form>
+  );
+}
+
+/** 已关联工具有新版本时提示，确认后升级到最新版本（不影响表单中尚未保存的修改）。 */
+function UpgradeAlert({ agent, preview }: { agent: Agent; preview: ToolUpgradePreview }) {
+  const refresh = useRefreshAgents();
+  const { run, pending } = useAction(refresh);
+  const items = preview.items.filter((i) => i.changed && i.callability.status !== 'blocked');
+  if (!items.length) return null;
+  return (
+    <Alert
+      className={styles.alert}
+      type="info"
+      showIcon
+      title={`${items.length} 个工具有新版本`}
+      description={items.map((i) => i.display_name).join('、')}
+      action={
+        <Button
+          size="small"
+          loading={pending}
+          onClick={() =>
+            run(() => agentApi.upgradeTools(agent.id, preview, items), '工具已更新到最新版本')
+          }
+        >
+          更新
+        </Button>
+      }
+    />
   );
 }

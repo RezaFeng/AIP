@@ -38,7 +38,11 @@ export function useConnectors() {
   });
 }
 
-/** 工具变化后刷新连接器，以及对话页中 AI员工的能力列表。 */
+/** 有权使用的连接及其已发布工具（含可调用状态），AI员工选择连接器、对话页能力列表使用。 */
+export const useConnectionCatalog = () =>
+  useQuery({ queryKey: chatKeys.catalog, queryFn: connectionApi.catalog });
+
+/** 工具变化后刷新连接器、连接目录，以及对话页中 AI员工的能力列表。 */
 export function useRefreshConnectors() {
   const client = useQueryClient();
   return useCallback(
@@ -46,6 +50,7 @@ export function useRefreshConnectors() {
       Promise.all([
         client.invalidateQueries({ queryKey: chatKeys.tools }),
         client.invalidateQueries({ queryKey: connectorsKey }),
+        client.invalidateQueries({ queryKey: chatKeys.catalog }),
       ]),
     [client],
   );

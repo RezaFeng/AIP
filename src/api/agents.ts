@@ -1,10 +1,16 @@
 import { request, type Page } from './client';
+import type { Callability } from './extensions';
 
 export type ThinkingMode = 'auto' | 'enabled' | 'disabled';
 
-/** 每个智能体最多直接关联的技能数、工具数（y-point 限制）。 */
+/** 每个智能体最多关联的技能数（y-point 限制；工具不限数量）。 */
 export const MAX_AGENT_SKILLS = 16;
-export const MAX_AGENT_TOOLS = 16;
+
+/** 按连接关联的工具：每个工具固定到选择时的版本，连接中新增的工具不会自动加入。 */
+export interface AgentConnection {
+  connection_id: number;
+  tools: { tool_id: number; tool_version: number }[];
+}
 
 /** 可编辑的智能体配置；为 null 的上限表示不限制。 */
 export interface AgentConfig {
@@ -26,7 +32,9 @@ export interface AgentConfig {
   max_total_tokens: number | null;
   enabled: boolean;
   skill_ids: number[];
+  /** 直接关联的工具（旧方式），保存时迁移为按连接关联。 */
   tool_ids: number[];
+  mcp_connections: AgentConnection[];
 }
 
 export interface Agent extends AgentConfig {
@@ -49,6 +57,26 @@ export type AgentDraft = Pick<AgentConfig, 'name' | 'system_prompt' | 'default_m
 export interface AvailableModel {
   id: number;
   display_name: string;
+  /** 已确认访问故障（如部署不存在、鉴权失败）的模型不可选，notice 为原因。 */
+  selectable: boolean;
+  notice: string | null;
+}
+
+/** AI员工已关联工具的版本对比：current 为固定版本，target 为最新发布版本。 */
+export interface ToolUpgradeItem {
+  tool_id: number;
+  display_name: string;
+  current_version: number;
+  target_version: number;
+  changed: boolean;
+  callability: Callability;
+}
+
+export interface ToolUpgradePreview {
+  agent_version: number;
+  items: ToolUpgradeItem[];
+  /** 确认升级时带回，预览之后状态有变化须重新预览。 */
+  preview_hash: string;
 }
 
 export const agentApi = {
@@ -67,4 +95,21 @@ export const agentApi = {
     }),
   remove: (id: number) => request<void>(`/agents/${id}`, { method: 'DELETE' }),
   availableModels: () => request<AvailableModel[]>('/models/available'),
+  /** 已关联工具（含直接关联与按连接关联）的固定版本与最新版本。 */
+  toolUpgrades: (id: number) => request<ToolUpgradePreview>(`/agents/${id}/tool-upgrades`),
+  /** 把预览中有新版本的工具升级到最新版本。 */
+  upgradeTools: (id: number, preview: ToolUpgradePreview, items: ToolUpgradeItem[]) =>
+    request<unknown>(`/agents/${id}/tool-upgrades`, {
+      method: 'POST',
+      json: {
+        request_id: crypto.randomUUID(),
+        expected_version: preview.agent_version,
+        preview_hash: preview.preview_hash,
+        selections: items.map((item) => ({
+          tool_id: item.tool_id,
+          expected_version: item.current_version,
+          target_version: item.target_version,
+        })),
+      },
+    }),
 };

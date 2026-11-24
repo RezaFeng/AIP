@@ -78,6 +78,30 @@ export interface ToolChanges {
   visibility?: Visibility;
 }
 
+/** 工具对当前用户的可调用状态：可直接调用 / 调用前需审批 / 不可调用（message 为原因，action 为建议）。 */
+export interface Callability {
+  status: 'direct' | 'approval_required' | 'blocked';
+  message: string;
+  action: string | null;
+}
+
+/** 连接目录中的工具：当前发布版本及可调用状态。 */
+export interface CatalogTool {
+  tool_id: number;
+  display_name: string;
+  tool_version: number;
+  callability: Callability;
+}
+
+/** 连接目录：我的连接与他人共享给我的连接，只含摘要与授权范围内的已发布工具。 */
+export interface CatalogConnection {
+  id: number;
+  name: string;
+  owner_id: number;
+  enabled: boolean;
+  tools: CatalogTool[];
+}
+
 /** MCP 连接：一个外部业务系统的 MCP 服务（Streamable HTTP）。凭据只写不回显。 */
 export interface McpConnection {
   id: number;
@@ -159,6 +183,7 @@ const connectionBody = (input: McpConnectionInput) => ({ transport: 'streamable_
 /** MCP 连接只属于创建者；更新为整体替换，需提交全部字段与当前版本号。 */
 export const connectionApi = {
   list: () => request<McpConnection[]>('/mcp-connections'),
+  catalog: () => request<CatalogConnection[]>('/mcp-connections/catalog'),
   create: (input: McpConnectionInput) =>
     request<McpConnection>('/mcp-connections', { method: 'POST', json: connectionBody(input) }),
   update: (
