@@ -2,7 +2,6 @@ import {
   ArrowUp,
   Blocks,
   Bot,
-  Check,
   ChevronDown,
   Folder,
   LoaderCircle,
@@ -16,7 +15,15 @@ import {
 } from 'lucide-react';
 import { useShouldReduceMotion } from '@animate-ui/react/utils/motion';
 import { AnimatePresence, motion } from 'motion/react';
-import { useRef, useState, type ChangeEvent, type ClipboardEvent, type KeyboardEvent } from 'react';
+import {
+  memo,
+  useCallback,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type ClipboardEvent,
+  type KeyboardEvent,
+} from 'react';
 import { useNavigate } from 'react-router';
 import { toast } from 'sonner';
 import { artifactApi, type Artifact } from '@/api/chat';
@@ -24,6 +31,7 @@ import { FileTypeIcon } from '@/components/fileType';
 import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
+  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuSeparator,
@@ -162,6 +170,10 @@ export function Composer(props: Props) {
     }
   };
 
+  const openFilePicker = useCallback(() => {
+    pickerRef.current?.click();
+  }, []);
+
   return (
     <div
       data-slot="chat-composer"
@@ -195,7 +207,7 @@ export function Composer(props: Props) {
       />
 
       <div className="mt-3 flex items-center gap-2">
-        <ComposerPlusMenu agent={agent} onPickFiles={() => pickerRef.current?.click()} />
+        <ComposerPlusMenu agent={agent} onPickFiles={openFilePicker} />
         {showWorkspace && (
           <Button
             type="button"
@@ -279,6 +291,7 @@ function AttachmentChip({ file, onRemove }: { file: Attachment; onRemove: () => 
   );
 
   if (file.status !== 'error') return chip;
+
   return (
     <Tooltip>
       <TooltipTrigger asChild>{chip}</TooltipTrigger>
@@ -288,7 +301,7 @@ function AttachmentChip({ file, onRemove }: { file: Attachment; onRemove: () => 
 }
 
 /** “+”菜单：附件与 AI员工可用；技能/连接器只读展示当前 AI员工的配置；其余为占位。 */
-function ComposerPlusMenu({
+const ComposerPlusMenu = memo(function ComposerPlusMenu({
   agent,
   onPickFiles,
 }: {
@@ -378,13 +391,12 @@ function ComposerPlusMenu({
               <DropdownMenuItem disabled>当前 AI员工未配置连接器</DropdownMenuItem>
             )}
             <DropdownMenuSeparator />
-            <DropdownMenuItem onClick={toggleConfirmTools} className="justify-between gap-2">
-              <span>调用工具前都确认</span>
-              {confirmTools && <Check className="size-3.5 text-primary" />}
-            </DropdownMenuItem>
+            <DropdownMenuCheckboxItem checked={confirmTools} onCheckedChange={toggleConfirmTools}>
+              调用工具前都确认
+            </DropdownMenuCheckboxItem>
           </DropdownMenuSubContent>
         </DropdownMenuSub>
       </DropdownMenuContent>
     </DropdownMenu>
   );
-}
+});
