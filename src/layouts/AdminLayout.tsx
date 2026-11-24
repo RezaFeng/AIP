@@ -1,4 +1,4 @@
-import { Tag } from 'antd';
+import { Badge } from '@/components/ui/badge';
 import { adminNav } from './navigation';
 import { Shell } from './Shell';
 
@@ -8,9 +8,12 @@ export function AdminLayout() {
       items={adminNav}
       navWidth={208}
       badge={
-        <Tag color="blue" variant="filled">
+        <Badge
+          variant="outline"
+          className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-medium text-[var(--nw-type-accent)]"
+        >
           管理控制台
-        </Tag>
+        </Badge>
       }
       switchTo={{ label: '返回工作台', path: '/' }}
     />
