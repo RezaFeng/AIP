@@ -22,7 +22,6 @@ import { Alert, AlertTitle } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { formatTime } from '@/utils/format';
-import { ApprovalCard } from './ApprovalCard';
 import { useChatActions } from './chatContext';
 import { FileChips } from './FileChip';
 import { formatTokens } from './format';
@@ -34,12 +33,7 @@ import { RunProcess } from './RunProcess';
 import { ScrollToBottom } from './ScrollToBottom';
 import { ThinkingIndicator } from './ThinkingIndicator';
 import { TurnNav } from './TurnNav';
-import type {
-  ApprovalPartData,
-  ArtifactsPartData,
-  NoticePartData,
-  ProcessPartData,
-} from './yPointRuntime';
+import type { ArtifactsPartData, NoticePartData, ProcessPartData } from './yPointRuntime';
 
 /** 离底部小于该距离视为“在底部”。 */
 const BOTTOM_THRESHOLD = 80;
@@ -190,10 +184,6 @@ const AssistantMessage = memo(function AssistantMessage() {
                 case 'y-point-process': {
                   const data = part.data as ProcessPartData;
                   return <RunProcess key={data.reply.runId} reply={data.reply} />;
-                }
-                case 'y-point-approval': {
-                  const data = part.data as ApprovalPartData;
-                  return <ApprovalCard approval={data.approval} />;
                 }
                 case 'y-point-notice': {
                   const data = part.data as NoticePartData;

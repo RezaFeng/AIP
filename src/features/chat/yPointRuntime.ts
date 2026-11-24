@@ -2,17 +2,13 @@ import { useExternalStoreRuntime, type ThreadMessageLike } from '@assistant-ui/r
 import { useMemo, useState } from 'react';
 import { terminalStates, type FileRef, type RunState } from '@/api/chat';
 import { useLiveRuns } from './liveRuns';
-import { answerOf, processSteps, type Approval, type Reply, type Turn } from './reply';
+import { answerOf, processSteps, type Reply, type Turn } from './reply';
 
 export type ChatEntry =
   { kind: 'user'; turn: Turn } | { kind: 'assistant'; turn: Turn; reply: Reply };
 
 export interface ProcessPartData {
   reply: Reply;
-}
-
-export interface ApprovalPartData {
-  approval: Approval;
 }
 
 export interface NoticePartData {
@@ -84,13 +80,6 @@ export function convertChatEntry(entry: ChatEntry): ThreadMessageLike {
       type: 'data-y-point-process',
       id: `process-${reply.runId}`,
       data: { reply } satisfies ProcessPartData,
-    });
-  }
-  if (reply.approval) {
-    parts.push({
-      type: 'data-y-point-approval',
-      id: `approval-${reply.approval.id}`,
-      data: { approval: reply.approval } satisfies ApprovalPartData,
     });
   }
   const answer = answerOf(reply);

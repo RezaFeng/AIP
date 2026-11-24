@@ -1,5 +1,7 @@
 import { AssistantRuntimeProvider } from '@assistant-ui/react';
+import { spring, useShouldReduceMotion, useTempoTransition } from '@animate-ui/react/utils/motion';
 import { MessageSquareOff } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
 import { useCallback, useMemo, useRef } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { toast } from 'sonner';
@@ -12,12 +14,13 @@ import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/
 import { Skeleton } from '@/components/ui/skeleton';
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { useUiStore } from '@/layouts/uiStore';
+import { ApprovalCard } from './ApprovalCard';
 import { ChatActionsContext, type ChatActions } from './chatContext';
 import { ChatHeader } from './ChatHeader';
 import { Composer } from './Composer';
 import { useConversationMenu } from './conversationActions';
 import { downloadFile } from './download';
-import { isBusy, useRunning } from './liveRuns';
+import { isBusy, useLiveRuns, useRunning } from './liveRuns';
 import { MessageList } from './MessageList';
 import { useChatAgents, useChatCache, useSession, useSessionModels, useTurns } from './queries';
 import type { Turn } from './reply';
@@ -75,8 +78,11 @@ function SessionView({ session }: { session: Session }) {
     session,
     last && !terminalStates.has(last.state) ? last.runId : undefined,
   );
-  // 只订阅“是否在运行”：实时回复由对应回答按轮次更新
+  // 只订阅“是否在运行”与当前待审批中断：实时回复由对应回答按轮次更新
   const running = useRunning(session.id);
+  const pendingApproval = useLiveRuns((s) => s.runs[session.id]?.approval);
+  const reduce = useShouldReduceMotion();
+  const popTransition = useTempoTransition(spring.pop);
 
   const uploads = uniqueFiles(history.flatMap((t) => t.question.attachments));
   const generated = uniqueFiles(history.flatMap((t) => t.reply.artifacts));
@@ -141,6 +147,20 @@ function SessionView({ session }: { session: Session }) {
         )}
       </div>
       <div className="relative mx-auto w-full max-w-[calc(var(--nw-content-width)+48px)] px-3 pt-1 pb-3 before:pointer-events-none before:absolute before:inset-x-0 before:-top-7 before:h-7 before:bg-gradient-to-b before:from-transparent before:to-background md:px-6 md:pb-4">
+        <AnimatePresence initial={false}>
+          {pendingApproval && (
+            <motion.div
+              key={pendingApproval.id}
+              initial={reduce ? { opacity: 0 } : { opacity: 0, y: 10, scale: 0.985 }}
+              animate={reduce ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
+              exit={reduce ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.985 }}
+              transition={popTransition}
+              className="relative z-10 mb-2.5 origin-bottom"
+            >
+              <ApprovalCard approval={pendingApproval} />
+            </motion.div>
+          )}
+        </AnimatePresence>
         {agent && (
           <Composer
             agent={agent}
