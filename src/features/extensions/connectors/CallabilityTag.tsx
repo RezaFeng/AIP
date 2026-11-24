@@ -1,10 +1,21 @@
-import { Tag, Tooltip } from 'antd';
 import type { Callability } from '@/api/extensions';
+import { Badge } from '@/components/ui/badge';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { cn } from '@/lib/utils';
 
 const labels = {
-  direct: { text: '可直接调用', color: 'success' },
-  approval_required: { text: '需审批', color: 'processing' },
-  blocked: { text: '不可调用', color: 'error' },
+  direct: {
+    text: '可直接调用',
+    className: 'border-[var(--nw-success-border)] bg-background text-[var(--nw-success)]',
+  },
+  approval_required: {
+    text: '需审批',
+    className: 'border-[var(--nw-primary-border)] bg-background text-[var(--nw-type-accent)]',
+  },
+  blocked: {
+    text: '不可调用',
+    className: 'border-[var(--nw-error-border)] bg-background text-[var(--nw-error)]',
+  },
 } as const;
 
 /** 强制审批的原因：这些情况下审批方式选“无需审批”也不生效。 */
@@ -29,12 +40,19 @@ function hintOf(callability: Callability) {
 
 /** 工具对当前用户的可调用状态，悬停说明原因。 */
 export function CallabilityTag({ callability }: { callability: Callability }) {
-  const { text, color } = labels[callability.status];
+  const { text, className } = labels[callability.status];
   const hint = hintOf(callability);
   const tag = (
-    <Tag color={color} variant="outlined">
+    <Badge variant="outline" className={cn('font-normal', hint && 'cursor-help', className)}>
       {text}
-    </Tag>
+    </Badge>
   );
-  return hint ? <Tooltip title={hint}>{tag}</Tooltip> : tag;
+  if (!hint) return tag;
+
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>{tag}</TooltipTrigger>
+      <TooltipContent className="max-w-xs">{hint}</TooltipContent>
+    </Tooltip>
+  );
 }

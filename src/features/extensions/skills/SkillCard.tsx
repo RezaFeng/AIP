@@ -1,6 +1,14 @@
-import { App, Button, Dropdown } from 'antd';
 import { Ellipsis, Sparkles } from 'lucide-react';
 import { skillApi, type SkillSummary } from '@/api/extensions';
+import { confirmDialog } from '@/components/ConfirmDialog';
+import { Button } from '@/components/ui/button';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { useAction } from '@/hooks/useAction';
 import { ResourceCard, VisibilityTag } from '../ExtensionsLayout';
 import { useRefreshSkills } from './queries';
@@ -18,37 +26,39 @@ interface CardProps {
 
 /** 我的技能：点击编辑；“…”菜单为编辑、上传新版本、删除。 */
 export function MySkillCard({ skill, owner, onEdit, onUploadVersion }: CardProps) {
-  const { modal } = App.useApp();
   const refresh = useRefreshSkills();
   const { run } = useAction(refresh);
 
   const remove = () =>
-    modal.confirm({
+    confirmDialog({
       title: `删除技能“${skill.name}”？`,
-      content: '删除后无法恢复，正在使用该技能的 AI员工将无法运行。',
-      okText: '删除',
-      okButtonProps: { danger: true },
-      onOk: () => run(() => skillApi.remove(skill.id), '技能已删除'),
+      description: '删除后无法恢复，正在使用该技能的 AI员工将无法运行。',
+      confirmText: '删除',
+      destructive: true,
+      onConfirm: () => run(() => skillApi.remove(skill.id), '技能已删除'),
     });
 
   return (
     <ResourceCard
-      icon={<Sparkles size={18} />}
+      icon={<Sparkles className="size-[18px]" />}
       title={skill.name}
       onOpen={onEdit}
       extra={
-        <Dropdown
-          trigger={['click']}
-          menu={{
-            items: [
-              { key: 'edit', label: '编辑', onClick: onEdit },
-              { key: 'upload', label: '上传新版本', onClick: onUploadVersion },
-              { key: 'remove', label: '删除', danger: true, onClick: remove },
-            ],
-          }}
-        >
-          <Button type="text" size="small" icon={<Ellipsis size={16} />} aria-label="更多操作" />
-        </Dropdown>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button type="button" variant="ghost" size="icon-xs" aria-label="更多操作">
+              <Ellipsis className="size-4" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuItem onClick={onEdit}>编辑</DropdownMenuItem>
+            <DropdownMenuItem onClick={onUploadVersion}>上传新版本</DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem variant="destructive" onClick={() => void remove()}>
+              删除
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
       }
       description={description(skill)}
       meta={`${owner} · ${skill.enabled ? '已启用' : '已停用'}`}
@@ -61,7 +71,7 @@ export function MySkillCard({ skill, owner, onEdit, onUploadVersion }: CardProps
 export function SharedSkillCard({ skill }: { skill: SkillSummary }) {
   return (
     <ResourceCard
-      icon={<Sparkles size={18} />}
+      icon={<Sparkles className="size-[18px]" />}
       title={skill.name}
       description={description(skill)}
       meta="发布者 · 暂未开放"

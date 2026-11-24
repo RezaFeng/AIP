@@ -1,20 +1,9 @@
+import { zodResolver } from '@hookform/resolvers/zod';
 import { useMutation } from '@tanstack/react-query';
-import {
-  Alert,
-  App,
-  Button,
-  Drawer,
-  Dropdown,
-  Empty,
-  Form,
-  Pagination,
-  Select,
-  Tabs,
-  Tag,
-  Tooltip,
-} from 'antd';
-import { Ellipsis, RefreshCw } from 'lucide-react';
+import { AlertTriangle, Ellipsis, RefreshCw } from 'lucide-react';
 import { useState } from 'react';
+import { FormProvider, useForm } from 'react-hook-form';
+import { toast } from 'sonner';
 import {
   toolApi,
   type ApprovalMode,
@@ -22,10 +11,41 @@ import {
   type ToolChanges,
   type ToolDetail,
 } from '@/api/extensions';
+import { confirmDialog } from '@/components/ConfirmDialog';
+import { EmptyState } from '@/components/EmptyState';
+import { PaginationBar } from '@/components/PaginationBar';
+import { Alert, AlertTitle } from '@/components/ui/alert';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetFooter,
+  SheetHeader,
+  SheetTitle,
+} from '@/components/ui/sheet';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useAction } from '@/hooks/useAction';
 import { usePagination } from '@/hooks/usePagination';
+import { cn } from '@/lib/utils';
 import { CallabilityTag } from './CallabilityTag';
-import { ConnectionFields } from './ConnectionFields';
+import { buildConnectionSchema, ConnectionFields } from './ConnectionFields';
 import {
   connectionChanged,
   connectionValuesOf,
@@ -38,8 +58,8 @@ import {
 import { EffectTag } from './EffectTag';
 import { LabeledSwitch } from './LabeledSwitch';
 import {
-  needsReadReason,
   isOutdated,
+  needsReadReason,
   outdated,
   previewRemote,
   publishTools,
@@ -48,12 +68,12 @@ import {
   type RemotePreview,
 } from './queries';
 import { ReadOnlyModal } from './ReadOnlyModal';
-import shared from '@/styles/shared.module.css';
-import styles from './Connectors.module.css';
 
 interface Props {
-  connector: Connector;
-  onClosed: () => void;
+  open: boolean;
+  connector?: Connector;
+  sessionKey: number;
+  onOpenChange: (open: boolean) => void;
 }
 
 type TabKey = 'basic' | 'tools';
@@ -81,20 +101,45 @@ const approvalOptions: { value: ApprovalMode; label: string }[] = [
 /** 远端声明的读写属性不能更改；其余（未声明、所有者确认、旧数据）可由所有者确认。 */
 const ownerDecides = (tool: ToolDetail) => !tool.effect_source.startsWith('remote_');
 
+const BASIC_FORM_ID = 'connector-basic-form';
+
 /** 编辑连接器：基础信息（连接配置）与工具（审批、启停、只读确认、同步远端变化、删除）。 */
-export function ConnectorDrawer({ connector, onClosed }: Props) {
-  const { message } = App.useApp();
+export function ConnectorDrawer({ open, connector, sessionKey, onOpenChange }: Props) {
+  return (
+    <Sheet open={open} onOpenChange={onOpenChange}>
+      <SheetContent side="right" className="w-full gap-0 p-0 sm:max-w-[640px]">
+        {connector && (
+          <ConnectorDrawerBody
+            key={`${sessionKey}-${connector.connection.id}`}
+            connector={connector}
+            onClose={() => onOpenChange(false)}
+          />
+        )}
+      </SheetContent>
+    </Sheet>
+  );
+}
+
+function ConnectorDrawerBody({
+  connector,
+  onClose,
+}: {
+  connector: Connector;
+  onClose: () => void;
+}) {
   const refresh = useRefreshConnectors();
   const { run } = useAction(refresh);
-  const [form] = Form.useForm<ConnectionValues>();
-  // 保存后按新的连接器数据重建表单（初始值只在挂载时生效）
-  const [formKey, setFormKey] = useState(0);
-  const [open, setOpen] = useState(true);
+  const { connection } = connector;
+  const form = useForm<ConnectionValues>({
+    defaultValues: connectionValuesOf(connector),
+    resolver: (values, context, options) =>
+      zodResolver(buildConnectionSchema(connection))(values, context, options),
+  });
   const [tab, setTab] = useState<TabKey>('basic');
   const [busy, setBusy] = useState<Busy>();
   const [remote, setRemote] = useState<RemotePreview>();
   const [confirming, setConfirming] = useState<Confirming>();
-  const { connection } = connector;
+
   // 停用的连接器不能调用、修改或发现工具（后端发布工具时须绑定启用的连接）
   const stopped = !connection.enabled;
   const locked = busy !== undefined || stopped;
@@ -104,7 +149,7 @@ export function ConnectorDrawer({ connector, onClosed }: Props) {
     mutationFn: () => previewRemote(connection.id),
     onSuccess: setRemote,
     onError: (error) => {
-      message.error(error.message);
+      toast.error(error.message);
     },
   });
 
@@ -116,10 +161,10 @@ export function ConnectorDrawer({ connector, onClosed }: Props) {
     return ok;
   };
 
-  /** 校验通过后保存（未通过时错误显示在字段下方）；须重新确认只读的工具另行提醒。 */
+  /** 校验通过后保存；须重新确认只读的工具另行提醒。 */
   const save = async (values: ConnectionValues) => {
     if (!connectionChanged(values, connection) && values.visibility === connector.visibility) {
-      message.info('没有需要保存的修改');
+      toast.info('没有需要保存的修改');
       return;
     }
     const ok = await act(
@@ -127,15 +172,21 @@ export function ConnectorDrawer({ connector, onClosed }: Props) {
       async () => {
         const pending = await saveConnector(connector, values);
         if (pending.length) {
-          message.warning(
+          toast.warning(
             `${pending.length} 个只读工具需在工具页重新确认后才能调用：${pending.join('、')}`,
-            8,
+            { duration: 8000 },
           );
         }
       },
       '连接器已保存',
     );
-    if (ok) setFormKey((k) => k + 1);
+    if (ok) {
+      form.reset({
+        ...values,
+        secret: '',
+        headers: values.headers.map((h) => ({ name: h.name, saved: h.saved ?? 'secret' })),
+      });
+    }
   };
 
   const changeTab = (key: string) => {
@@ -156,6 +207,7 @@ export function ConnectorDrawer({ connector, onClosed }: Props) {
       .map((item) => ({ kind: 'remote' as const, item })),
   ];
   const { pageItems, pagination } = usePagination(entries, TOOL_PAGE_SIZE);
+
   // 可直接发布新版本的工具；曾确认为只读的需逐个重新确认
   const toolOf = (item: SyncItem) => connector.tools.find((t) => t.id === item.tool_id);
   const updatable = remote
@@ -175,132 +227,146 @@ export function ConnectorDrawer({ connector, onClosed }: Props) {
       ? setConfirming({ tool, remote: item })
       : act(`${tool.id}:more`, publish([item]), '工具已更新');
 
-  const footer =
-    tab === 'basic' ? (
-      <div className={shared.drawerFooter}>
-        <Button onClick={() => setOpen(false)}>取消</Button>
-        <Button type="primary" loading={busy === 'connector'} onClick={form.submit}>
-          保存
-        </Button>
-      </div>
-    ) : (
-      <div className={shared.drawerFooter}>
-        <Button onClick={() => setOpen(false)}>关闭</Button>
-      </div>
-    );
-
-  const basic = (
-    <Form<ConnectionValues>
-      key={formKey}
-      form={form}
-      layout="vertical"
-      initialValues={connectionValuesOf(connector)}
-      disabled={busy === 'connector'}
-      onFinish={save}
-    >
-      <ConnectionFields connection={connection} />
-    </Form>
-  );
-
-  const tools = (
-    <section className={styles.toolsPane}>
-      {stopped ? (
-        <Alert type="warning" showIcon title="连接器已停用，在基础信息中启用后才能调用和修改工具" />
-      ) : (
-        <div className={styles.toolsBar}>
-          {updatable.length > 0 && (
-            <Button
-              size="small"
-              type="primary"
-              loading={busy === 'sync-all'}
-              disabled={locked}
-              onClick={() => act('sync-all', publish(updatable), '工具已更新')}
-            >
-              全部更新（{updatable.length}）
-            </Button>
-          )}
-          <Button
-            size="small"
-            icon={<RefreshCw size={14} />}
-            loading={discover.isPending}
-            onClick={() => discover.mutate()}
-          >
-            刷新
-          </Button>
-        </div>
-      )}
-      {entries.length === 0 ? (
-        <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有工具" />
-      ) : (
-        <ul className={styles.toolList}>
-          {pageItems.map((entry) =>
-            entry.kind === 'added' ? (
-              <ToolRow
-                key={entry.tool.id}
-                tool={entry.tool}
-                remote={entry.remote}
-                busy={busy}
-                locked={locked}
-                onAct={act}
-                onConfirmReadOnly={() => setConfirming({ tool: entry.tool })}
-                onSync={() => entry.remote && syncTool(entry.tool, entry.remote)}
-              />
-            ) : (
-              <RemoteToolRow
-                key={entry.item.remote_name}
-                item={entry.item}
-                description={remote?.descriptions.get(entry.item.remote_name)}
-                busy={busy}
-                locked={locked}
-                onEnable={() =>
-                  act(`remote:${entry.item.remote_name}`, publish([entry.item]), '工具已启用')
-                }
-              />
-            ),
-          )}
-        </ul>
-      )}
-      <Pagination size="small" align="end" hideOnSinglePage {...pagination} />
-    </section>
-  );
-
   return (
-    <Drawer
-      open={open}
-      title={connection.name}
-      size={640}
-      onClose={() => setOpen(false)}
-      afterOpenChange={(visible) => !visible && onClosed()}
-      footer={footer}
-    >
-      <Tabs
-        activeKey={tab}
-        onChange={changeTab}
-        // 全局去掉了标签栏下方的间距（列表页由容器 gap 控制），抽屉内单独留出分区间距
-        styles={{ header: { marginBottom: 'var(--ant-margin-lg)' } }}
-        items={[
-          { key: 'basic', label: '基础信息', children: basic },
-          { key: 'tools', label: `工具（${connector.tools.length}）`, children: tools },
-        ]}
+    <>
+      <SheetHeader className="border-b border-border px-6 py-4 pr-12">
+        <SheetTitle>{connection.name}</SheetTitle>
+        <SheetDescription className="sr-only">编辑连接器配置并管理其下工具</SheetDescription>
+      </SheetHeader>
+
+      <div className="flex-1 overflow-y-auto px-6 py-6">
+        <Tabs value={tab} onValueChange={changeTab}>
+          <TabsList
+            variant="line"
+            className="mb-6 h-auto w-full justify-start gap-6 border-b border-border p-0"
+          >
+            <TabsTrigger
+              value="basic"
+              className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-[state=active]:text-primary after:bg-primary group-data-[orientation=horizontal]/tabs:after:bottom-0"
+            >
+              基础信息
+            </TabsTrigger>
+            <TabsTrigger
+              value="tools"
+              className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-[state=active]:text-primary after:bg-primary group-data-[orientation=horizontal]/tabs:after:bottom-0"
+            >
+              工具（{connector.tools.length}）
+            </TabsTrigger>
+          </TabsList>
+        </Tabs>
+
+        <div className={cn(tab !== 'basic' && 'hidden')}>
+          <FormProvider {...form}>
+            <form id={BASIC_FORM_ID} onSubmit={form.handleSubmit(save)}>
+              <ConnectionFields connection={connection} disabled={busy === 'connector'} />
+            </form>
+          </FormProvider>
+        </div>
+
+        <section className={cn('flex flex-col gap-3', tab !== 'tools' && 'hidden')}>
+          {stopped ? (
+            <Alert className="border-[var(--nw-warning-border)] bg-[var(--nw-warning-bg)] text-foreground">
+              <AlertTriangle className="text-[var(--nw-warning)]" />
+              <AlertTitle className="line-clamp-none">
+                连接器已停用，在基础信息中启用后才能调用和修改工具
+              </AlertTitle>
+            </Alert>
+          ) : (
+            <div className="flex items-center justify-end gap-2">
+              {updatable.length > 0 && (
+                <Button
+                  type="button"
+                  size="sm"
+                  loading={busy === 'sync-all'}
+                  disabled={locked}
+                  onClick={() => void act('sync-all', publish(updatable), '工具已更新')}
+                >
+                  全部更新（{updatable.length}）
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                loading={discover.isPending}
+                onClick={() => discover.mutate()}
+              >
+                {!discover.isPending && <RefreshCw className="size-3.5" />}
+                刷新
+              </Button>
+            </div>
+          )}
+
+          {entries.length === 0 ? (
+            <EmptyState compact description="没有工具" />
+          ) : (
+            <ul className="divide-y divide-border rounded-lg border border-border bg-card">
+              {pageItems.map((entry) =>
+                entry.kind === 'added' ? (
+                  <ToolRow
+                    key={entry.tool.id}
+                    tool={entry.tool}
+                    remote={entry.remote}
+                    busy={busy}
+                    locked={locked}
+                    onAct={act}
+                    onConfirmReadOnly={() => setConfirming({ tool: entry.tool })}
+                    onSync={() => entry.remote && void syncTool(entry.tool, entry.remote)}
+                  />
+                ) : (
+                  <RemoteToolRow
+                    key={entry.item.remote_name}
+                    item={entry.item}
+                    description={remote?.descriptions.get(entry.item.remote_name)}
+                    busy={busy}
+                    locked={locked}
+                    onEnable={() =>
+                      act(`remote:${entry.item.remote_name}`, publish([entry.item]), '工具已启用')
+                    }
+                  />
+                ),
+              )}
+            </ul>
+          )}
+          <PaginationBar size="sm" align="end" hideOnSinglePage {...pagination} />
+        </section>
+      </div>
+
+      <SheetFooter className="flex-row justify-end gap-3 px-6 py-4">
+        {tab === 'basic' ? (
+          <>
+            <Button type="button" variant="outline" onClick={onClose}>
+              取消
+            </Button>
+            <Button type="submit" form={BASIC_FORM_ID} loading={busy === 'connector'}>
+              保存
+            </Button>
+          </>
+        ) : (
+          <Button type="button" variant="outline" onClick={onClose}>
+            关闭
+          </Button>
+        )}
+      </SheetFooter>
+
+      <ReadOnlyModal
+        open={Boolean(confirming)}
+        name={confirming ? (confirming.tool.mcp_tool_name ?? confirming.tool.name) : ''}
+        onCancel={() => setConfirming(undefined)}
+        onConfirm={async (reason) => {
+          if (!confirming) return;
+          const { tool, remote: item } = confirming;
+          const ok = item
+            ? await act(`${tool.id}:more`, publish([item], reason), '工具已更新')
+            : await act(
+                `${tool.id}:more`,
+                () => toolApi.update(tool, { effect: 'read', read_only_reason: reason }),
+                '已确认为只读',
+              );
+          if (ok) setConfirming(undefined);
+        }}
       />
-      {confirming && (
-        <ReadOnlyModal
-          name={confirming.tool.mcp_tool_name ?? confirming.tool.name}
-          onCancel={() => setConfirming(undefined)}
-          onConfirm={async (reason) => {
-            const { tool, remote: item } = confirming;
-            const ok = item
-              ? await act(`${tool.id}:more`, publish([item], reason), '工具已更新')
-              : await act(
-                  `${tool.id}:more`,
-                  () => toolApi.update(tool, { effect: 'read', read_only_reason: reason }),
-                  '已确认为只读',
-                );
-            if (ok) setConfirming(undefined);
-          }}
-        />
-      )}
-    </Drawer>
+    </>
   );
 }
 
@@ -318,101 +384,130 @@ interface ToolRowProps {
 
 /** 连接器中的一个工具：读写属性、可调用状态、审批方式、启停，以及更多操作。 */
 function ToolRow({ tool, remote, busy, locked, onAct, onConfirmReadOnly, onSync }: ToolRowProps) {
-  const { modal } = App.useApp();
   const update = (field: ToolAction, changes: ToolChanges, done: string) =>
     onAct(`${tool.id}:${field}`, () => toolApi.update(tool, changes), done);
   const changed = remote !== undefined && isOutdated(remote);
   const write = tool.effect === 'write';
+  const canConfirmRead = ownerDecides(tool) && (write || tool.effect_source === 'legacy');
+  const canSwitchWrite = ownerDecides(tool) && !write;
 
   const remove = () =>
-    modal.confirm({
+    confirmDialog({
       title: '删除这个工具？',
-      okText: '删除',
-      okButtonProps: { danger: true },
-      onOk: () => onAct(`${tool.id}:more`, () => toolApi.remove(tool.id), '工具已删除'),
+      confirmText: '删除',
+      destructive: true,
+      onConfirm: () => onAct(`${tool.id}:more`, () => toolApi.remove(tool.id), '工具已删除'),
     });
 
-  const menu = [
-    ...(changed ? [{ key: 'sync', label: '更新到远端最新定义', onClick: onSync }] : []),
-    // 写操作可确认为只读；旧数据中的只读须重新确认（附理由）后才能修改
-    ...(ownerDecides(tool) && (write || tool.effect_source === 'legacy')
-      ? [{ key: 'read', label: '确认为只读', onClick: onConfirmReadOnly }]
-      : []),
-    ...(ownerDecides(tool) && !write
-      ? [
-          {
-            key: 'write',
-            label: '改为写操作',
-            onClick: () => update('more', { effect: 'write' }, '已改为写操作'),
-          },
-        ]
-      : []),
-    { key: 'remove', label: '删除', danger: true, onClick: remove },
-  ];
+  const approvalControl = (
+    <Select
+      value={tool.approval_mode}
+      disabled={locked || write || busy === `${tool.id}:approval`}
+      onValueChange={(mode) =>
+        void update('approval', { approval_mode: mode as ApprovalMode }, '审批方式已更新')
+      }
+    >
+      <SelectTrigger size="sm" aria-label="审批方式" className="w-[112px]">
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent position="popper">
+        {approvalOptions.map((option) => (
+          <SelectItem key={option.value} value={option.value}>
+            {option.label}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
 
   return (
-    <li className={styles.toolRow} data-disabled={!tool.enabled}>
-      <div className={styles.toolInfo}>
-        <div className={styles.toolName}>
-          {tool.mcp_tool_name}
+    <li className="flex flex-wrap items-center gap-3 px-4 py-3 sm:flex-nowrap">
+      <div className={cn('min-w-0 flex-1', !tool.enabled && 'opacity-55')}>
+        <div className="flex flex-wrap items-center gap-1.5 font-mono text-xs font-medium text-foreground">
+          <span>{tool.mcp_tool_name}</span>
           <EffectTag effect={tool.effect} />
           {tool.enabled && <CallabilityTag callability={tool.callability} />}
           {changed && (
-            <Tag color="processing" variant="filled">
+            <Badge
+              variant="outline"
+              className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
+            >
               有更新
-            </Tag>
+            </Badge>
           )}
           {remote?.state === 'removed' && (
-            <Tag color="error" variant="filled">
+            <Badge
+              variant="outline"
+              className="border-[var(--nw-error-border)] bg-[var(--nw-error-bg)] font-normal text-[var(--nw-error)]"
+            >
               远端已移除
-            </Tag>
+            </Badge>
           )}
         </div>
-        <p className={styles.toolDescription}>{tool.description}</p>
+        <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{tool.description}</p>
       </div>
+
       {/* 写操作每次调用前都需审批，审批方式只对只读工具生效 */}
-      <Tooltip
-        title={
-          write
-            ? '写操作每次调用前都需审批，审批方式不生效；只读工具可在“…”中确认为只读'
-            : undefined
-        }
-      >
-        <span>
-          <Select<ApprovalMode>
-            className={styles.approvalSelect}
-            size="small"
-            aria-label="审批方式"
-            value={tool.approval_mode}
-            options={approvalOptions}
-            loading={busy === `${tool.id}:approval`}
-            disabled={locked || write}
-            onChange={(mode) => update('approval', { approval_mode: mode }, '审批方式已更新')}
-          />
-        </span>
-      </Tooltip>
+      {write ? (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span tabIndex={0} className="inline-flex">
+              {approvalControl}
+            </span>
+          </TooltipTrigger>
+          <TooltipContent className="max-w-xs">
+            写操作每次调用前都需审批，审批方式不生效；只读工具可在“…”中确认为只读
+          </TooltipContent>
+        </Tooltip>
+      ) : (
+        approvalControl
+      )}
+
       <LabeledSwitch
         label="启用"
         checked={tool.enabled}
         loading={busy === `${tool.id}:enabled`}
         disabled={locked}
         onChange={(checked) =>
-          update(
+          void update(
             'enabled',
             { enabled: checked },
             checked ? '工具已启用' : '工具已停用，AI员工不再调用',
           )
         }
       />
-      <Dropdown trigger={['click']} disabled={locked} menu={{ items: menu }}>
-        <Button
-          type="text"
-          size="small"
-          icon={<Ellipsis size={16} />}
-          aria-label="更多操作"
-          loading={busy === `${tool.id}:more`}
-        />
-      </Dropdown>
+
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            disabled={locked}
+            loading={busy === `${tool.id}:more`}
+            aria-label="更多操作"
+          >
+            {busy !== `${tool.id}:more` && <Ellipsis className="size-4" />}
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end">
+          {changed && <DropdownMenuItem onClick={onSync}>更新到远端最新定义</DropdownMenuItem>}
+          {canConfirmRead && (
+            <DropdownMenuItem onClick={onConfirmReadOnly}>确认为只读</DropdownMenuItem>
+          )}
+          {canSwitchWrite && (
+            <DropdownMenuItem
+              onClick={() => void update('more', { effect: 'write' }, '已改为写操作')}
+            >
+              改为写操作
+            </DropdownMenuItem>
+          )}
+          {(changed || canConfirmRead || canSwitchWrite) && <DropdownMenuSeparator />}
+          <DropdownMenuItem variant="destructive" onClick={() => void remove()}>
+            删除
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
     </li>
   );
 }
@@ -428,21 +523,28 @@ interface RemoteToolRowProps {
 /** 远端新增、尚未启用的工具：打开“启用”即发布。 */
 function RemoteToolRow({ item, description, busy, locked, onEnable }: RemoteToolRowProps) {
   return (
-    <li className={styles.toolRow} data-disabled>
-      <div className={styles.toolInfo}>
-        <div className={styles.toolName}>
-          {item.remote_name}
+    <li className="flex items-center gap-3 px-4 py-3">
+      <div className="min-w-0 flex-1 opacity-55">
+        <div className="flex flex-wrap items-center gap-1.5 font-mono text-xs font-medium text-foreground">
+          <span>{item.remote_name}</span>
           <EffectTag effect={declaredEffect(item)} />
-          <Tag variant="filled">未启用</Tag>
+          <Badge
+            variant="outline"
+            className="border-border bg-muted font-normal text-muted-foreground"
+          >
+            未启用
+          </Badge>
         </div>
-        {description && <p className={styles.toolDescription}>{description}</p>}
+        {description && (
+          <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{description}</p>
+        )}
       </div>
       <LabeledSwitch
         label="启用"
         checked={false}
         loading={busy === `remote:${item.remote_name}`}
         disabled={locked}
-        onChange={onEnable}
+        onChange={() => void onEnable()}
       />
     </li>
   );

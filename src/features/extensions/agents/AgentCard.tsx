@@ -1,7 +1,16 @@
-import { App, Button, Dropdown, Tag } from 'antd';
 import { Bot, Ellipsis } from 'lucide-react';
 import { useNavigate } from 'react-router';
 import { agentApi, type Agent, type SharedAgent } from '@/api/agents';
+import { confirmDialog } from '@/components/ConfirmDialog';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { useAction } from '@/hooks/useAction';
 import { ResourceCard, VisibilityTag } from '../ExtensionsLayout';
 import { linkedConnectors } from './agent';
@@ -23,44 +32,43 @@ interface CardProps {
 
 /** 我的 AI员工：点击编辑；“…”菜单为开始对话、编辑、删除。 */
 export function MyAgentCard({ agent, onEdit }: CardProps) {
-  const { modal } = App.useApp();
   const refresh = useRefreshAgents();
   const { run } = useAction(refresh);
   const startChat = useStartChat();
   const connectors = useSelectableConnectors();
 
   const remove = () =>
-    modal.confirm({
+    confirmDialog({
       title: `删除AI员工“${agent.name}”？`,
-      content: '删除后无法恢复，与它的对话将从列表中移除。',
-      okText: '删除',
-      okButtonProps: { danger: true },
-      onOk: () => run(() => agentApi.remove(agent.id), 'AI员工已删除'),
+      description: '删除后无法恢复，与它的对话将从列表中移除。',
+      confirmText: '删除',
+      destructive: true,
+      onConfirm: () => run(() => agentApi.remove(agent.id), 'AI员工已删除'),
     });
 
   return (
     <ResourceCard
-      icon={<Bot size={18} />}
+      icon={<Bot className="size-[18px]" />}
       title={agent.name}
       onOpen={onEdit}
       extra={
-        <Dropdown
-          trigger={['click']}
-          menu={{
-            items: [
-              {
-                key: 'chat',
-                label: '开始对话',
-                disabled: !agent.enabled,
-                onClick: () => startChat(agent.id),
-              },
-              { key: 'edit', label: '编辑', onClick: onEdit },
-              { key: 'remove', label: '删除', danger: true, onClick: remove },
-            ],
-          }}
-        >
-          <Button type="text" size="small" icon={<Ellipsis size={16} />} aria-label="更多操作" />
-        </Dropdown>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button type="button" variant="ghost" size="icon-xs" aria-label="更多操作">
+              <Ellipsis className="size-4" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuItem disabled={!agent.enabled} onClick={() => void startChat(agent.id)}>
+              开始对话
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={onEdit}>编辑</DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem variant="destructive" onClick={() => void remove()}>
+              删除
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
       }
       description={description(agent.description)}
       meta={[
@@ -79,13 +87,22 @@ export function SharedAgentCard({ agent }: { agent: SharedAgent }) {
   const startChat = useStartChat();
   return (
     <ResourceCard
-      icon={<Bot size={18} />}
+      icon={<Bot className="size-[18px]" />}
       title={agent.name}
-      onOpen={agent.enabled ? () => startChat(agent.id) : undefined}
+      onOpen={agent.enabled ? () => void startChat(agent.id) : undefined}
       description={description(agent.description)}
       meta="发布者 · 暂未开放"
       tag={
-        agent.enabled ? <VisibilityTag visibility="public" /> : <Tag variant="filled">已停用</Tag>
+        agent.enabled ? (
+          <VisibilityTag visibility="public" />
+        ) : (
+          <Badge
+            variant="outline"
+            className="border-border bg-muted font-normal text-muted-foreground"
+          >
+            已停用
+          </Badge>
+        )
       }
     />
   );

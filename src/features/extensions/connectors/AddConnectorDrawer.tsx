@@ -1,10 +1,25 @@
+import { zodResolver } from '@hookform/resolvers/zod';
 import { useMutation } from '@tanstack/react-query';
-import { App, Button, Checkbox, Drawer, Empty, Form, Pagination } from 'antd';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { FormProvider, useForm } from 'react-hook-form';
+import { toast } from 'sonner';
 import { connectionApi, type McpConnection, type SyncItem } from '@/api/extensions';
+import { EmptyState } from '@/components/EmptyState';
+import { PaginationBar } from '@/components/PaginationBar';
+import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Label } from '@/components/ui/label';
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetFooter,
+  SheetHeader,
+  SheetTitle,
+} from '@/components/ui/sheet';
 import { usePagination } from '@/hooks/usePagination';
 import { toggled } from '@/utils/set';
-import { ConnectionFields } from './ConnectionFields';
+import { buildConnectionSchema, ConnectionFields } from './ConnectionFields';
 import {
   connectionValuesOf,
   declaredEffect,
@@ -19,22 +34,33 @@ import {
   useRefreshConnectors,
   type RemotePreview,
 } from './queries';
-import shared from '@/styles/shared.module.css';
-import styles from './Connectors.module.css';
 
 interface Props {
-  onClosed: () => void;
+  open: boolean;
+  sessionKey: number;
+  onOpenChange: (open: boolean) => void;
 }
 
 /**
  * 添加连接器：保存 MCP 连接后对比远端工具，勾选后批量发布。
  * 后端只能对已保存的连接发现工具；没有添加任何工具就关闭时，删除这里自动保存的连接。
  */
-export function AddConnectorDrawer({ onClosed }: Props) {
-  const { message } = App.useApp();
+export function AddConnectorDrawer({ open, sessionKey, onOpenChange }: Props) {
+  return (
+    <Sheet open={open} onOpenChange={onOpenChange}>
+      <SheetContent side="right" className="w-full gap-0 p-0 sm:max-w-[640px]">
+        <AddConnectorBody key={sessionKey} onClose={() => onOpenChange(false)} />
+      </SheetContent>
+    </Sheet>
+  );
+}
+
+function AddConnectorBody({ onClose }: { onClose: () => void }) {
   const refresh = useRefreshConnectors();
-  const [form] = Form.useForm<ConnectionValues>();
-  const [open, setOpen] = useState(true);
+  const form = useForm<ConnectionValues>({
+    resolver: zodResolver(buildConnectionSchema()),
+    defaultValues: connectionValuesOf(),
+  });
   const [preview, setPreview] = useState<RemotePreview>();
   const [selected, setSelected] = useState<Set<string>>(new Set());
   // 异步流程中读取最新的连接，不经过渲染
@@ -42,6 +68,22 @@ export function AddConnectorDrawer({ onClosed }: Props) {
   // 已保存到连接的表单值：未再修改时添加工具不必重新保存（密钥、Header 值只写，无法与连接比对）
   const savedValues = useRef('');
   const added = useRef(false);
+  const cleaned = useRef(false);
+
+  const cleanupOrphan = () => {
+    const orphan = connection.current;
+    if (orphan && !added.current && !cleaned.current) {
+      cleaned.current = true;
+      void connectionApi.remove(orphan.id).catch(() => undefined);
+    }
+  };
+
+  useEffect(() => () => cleanupOrphan(), []);
+
+  const handleClose = () => {
+    cleanupOrphan();
+    onClose();
+  };
 
   const found = preview?.items.filter((i) => i.state === 'added') ?? [];
   const chosen = found.filter((t) => selected.has(t.remote_name));
@@ -64,7 +106,7 @@ export function AddConnectorDrawer({ onClosed }: Props) {
       setSelected(new Set(next.items.filter((i) => i.state === 'added').map((i) => i.remote_name)));
     },
     onError: (error) => {
-      message.error(error.message);
+      toast.error(error.message);
     },
   });
 
@@ -85,101 +127,106 @@ export function AddConnectorDrawer({ onClosed }: Props) {
     onSettled: refresh,
     onSuccess: ({ failures, done }) => {
       if (failures.length) {
-        message.warning(
-          `已添加 ${done} 个工具，${failures.length} 个失败：${failures.join('；')}`,
-          8,
-        );
+        toast.warning(`已添加 ${done} 个工具，${failures.length} 个失败：${failures.join('；')}`, {
+          duration: 8000,
+        });
       } else {
-        message.success('连接器已添加');
+        toast.success('连接器已添加');
       }
       // 至少添加了一个工具才保留连接并关闭
       if (done > 0) {
         added.current = true;
-        setOpen(false);
+        onClose();
       }
     },
     onError: (error) => {
-      message.error(error.message);
+      toast.error(error.message);
     },
   });
 
-  // 校验失败时错误已显示在字段下方
-  const submit = () => form.validateFields().then(create.mutate, () => undefined);
-
-  const closed = async () => {
-    const orphan = connection.current;
-    if (orphan && !added.current) await connectionApi.remove(orphan.id).catch(() => undefined);
-    onClosed();
-  };
+  const selectAllState: boolean | 'indeterminate' =
+    found.length > 0 && chosen.length === found.length
+      ? true
+      : chosen.length > 0
+        ? 'indeterminate'
+        : false;
 
   return (
-    <Drawer
-      open={open}
-      title="添加连接器"
-      size={640}
-      onClose={() => setOpen(false)}
-      afterOpenChange={(visible) => !visible && void closed()}
-      footer={
-        <div className={shared.drawerFooter}>
-          <Button onClick={() => setOpen(false)}>取消</Button>
-          <Button
-            type="primary"
-            disabled={!chosen.length}
-            loading={create.isPending}
-            onClick={submit}
-          >
-            {chosen.length ? `添加 ${chosen.length} 个工具` : '添加工具'}
-          </Button>
-        </div>
-      }
-    >
-      <Form<ConnectionValues>
-        form={form}
-        layout="vertical"
-        initialValues={connectionValuesOf()}
-        onFinish={discover.mutate}
-      >
-        <ConnectionFields />
-        <Button htmlType="submit" loading={discover.isPending}>
-          {preview ? '重新发现工具' : '连接并发现工具'}
-        </Button>
-      </Form>
+    <>
+      <SheetHeader className="border-b border-border px-6 py-4 pr-12">
+        <SheetTitle>添加连接器</SheetTitle>
+        <SheetDescription className="sr-only">
+          配置 MCP 服务连接、发现工具并选择发布
+        </SheetDescription>
+      </SheetHeader>
 
-      {preview && (
-        <section className={styles.section}>
-          <div className={styles.sectionHead}>
-            <h3 className={styles.sectionTitle}>选择工具</h3>
-            {found.length > 0 && (
-              <Checkbox
-                checked={chosen.length === found.length}
-                indeterminate={chosen.length > 0 && chosen.length < found.length}
-                onChange={(e) =>
-                  setSelected(new Set(e.target.checked ? found.map((t) => t.remote_name) : []))
-                }
-              >
-                全选 · 已选择 {chosen.length} / {found.length}
-              </Checkbox>
+      <div className="flex-1 overflow-y-auto px-6 py-6">
+        <FormProvider {...form}>
+          <form
+            onSubmit={form.handleSubmit((values) => discover.mutate(values))}
+            className="flex flex-col gap-4"
+          >
+            <ConnectionFields disabled={discover.isPending || create.isPending} />
+            <div>
+              <Button type="submit" variant="outline" loading={discover.isPending}>
+                {preview ? '重新发现工具' : '连接并发现工具'}
+              </Button>
+            </div>
+          </form>
+        </FormProvider>
+
+        {preview && (
+          <section className="mt-6 flex flex-col gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h3 className="text-base font-semibold text-foreground">选择工具</h3>
+              {found.length > 0 && (
+                <Label className="cursor-pointer gap-2 font-normal text-foreground">
+                  <Checkbox
+                    checked={selectAllState}
+                    onCheckedChange={(checked) =>
+                      setSelected(new Set(checked === true ? found.map((t) => t.remote_name) : []))
+                    }
+                  />
+                  <span>
+                    全选 · 已选择 {chosen.length} / {found.length}
+                  </span>
+                </Label>
+              )}
+            </div>
+            {found.length === 0 ? (
+              <EmptyState compact description="该服务没有可用的工具" />
+            ) : (
+              <ul className="divide-y divide-border rounded-lg border border-border bg-card">
+                {pageItems.map((tool) => (
+                  <DiscoveredToolRow
+                    key={tool.remote_name}
+                    tool={tool}
+                    description={preview.descriptions.get(tool.remote_name)}
+                    checked={selected.has(tool.remote_name)}
+                    onChange={(on) => setSelected((prev) => toggled(prev, tool.remote_name, on))}
+                  />
+                ))}
+              </ul>
             )}
-          </div>
-          {found.length === 0 ? (
-            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="该服务没有可用的工具" />
-          ) : (
-            <ul className={styles.toolList}>
-              {pageItems.map((tool) => (
-                <DiscoveredToolRow
-                  key={tool.remote_name}
-                  tool={tool}
-                  description={preview.descriptions.get(tool.remote_name)}
-                  checked={selected.has(tool.remote_name)}
-                  onChange={(on) => setSelected((prev) => toggled(prev, tool.remote_name, on))}
-                />
-              ))}
-            </ul>
-          )}
-          <Pagination size="small" align="end" hideOnSinglePage {...pagination} />
-        </section>
-      )}
-    </Drawer>
+            <PaginationBar size="sm" align="end" hideOnSinglePage {...pagination} />
+          </section>
+        )}
+      </div>
+
+      <SheetFooter className="flex-row justify-end gap-3 px-6 py-4">
+        <Button type="button" variant="outline" onClick={handleClose}>
+          取消
+        </Button>
+        <Button
+          type="button"
+          disabled={!chosen.length}
+          loading={create.isPending}
+          onClick={() => void form.handleSubmit((values) => create.mutate(values))()}
+        >
+          {chosen.length ? `添加 ${chosen.length} 个工具` : '添加工具'}
+        </Button>
+      </SheetFooter>
+    </>
   );
 }
 
@@ -193,14 +240,20 @@ interface RowProps {
 /** 发现到的一个远端工具：勾选与读写属性（审批按连接器设置）。 */
 function DiscoveredToolRow({ tool, description, checked, onChange }: RowProps) {
   return (
-    <li className={styles.toolRow}>
-      <Checkbox checked={checked} onChange={(e) => onChange(e.target.checked)} />
-      <div className={styles.toolInfo}>
-        <div className={styles.toolName}>
-          {tool.remote_name}
+    <li className="flex items-center gap-3 px-4 py-3">
+      <Checkbox
+        checked={checked}
+        onCheckedChange={(value) => onChange(value === true)}
+        aria-label={`选择 ${tool.remote_name}`}
+      />
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-2 font-mono text-xs font-medium text-foreground">
+          <span>{tool.remote_name}</span>
           <EffectTag effect={declaredEffect(tool)} />
         </div>
-        {description && <p className={styles.toolDescription}>{description}</p>}
+        {description && (
+          <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{description}</p>
+        )}
       </div>
     </li>
   );

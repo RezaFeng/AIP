@@ -1,10 +1,24 @@
-import { Alert, App, Button, Dropdown, Empty, Skeleton, Tag } from 'antd';
-import { Check, CloudSun, Ellipsis, Globe, Monitor, Plug, Plus } from 'lucide-react';
+import { Check, CloudSun, Ellipsis, Globe, Info, Monitor, Plug, Plus } from 'lucide-react';
 import { useState } from 'react';
+import { toast } from 'sonner';
+import { confirmDialog } from '@/components/ConfirmDialog';
+import { EmptyState } from '@/components/EmptyState';
+import { PageShell } from '@/components/PageShell';
+import { Alert, AlertTitle } from '@/components/ui/alert';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { displayName, useCurrentUser } from '@/features/auth/useCurrentUser';
 import { useAction } from '@/hooks/useAction';
 import { matchesKeyword } from '@/utils/search';
 import {
+  CardGridSkeleton,
   ExtensionsHeader,
   ResourceCard,
   ResourceFilters,
@@ -16,7 +30,6 @@ import { AddConnectorDrawer } from './AddConnectorDrawer';
 import type { Connector } from './connector';
 import { ConnectorDrawer } from './ConnectorDrawer';
 import { removeConnector, useConnectors, useRefreshConnectors } from './queries';
-import page from '@/styles/page.module.css';
 
 /** 编辑中的连接器以连接 ID 定位，始终读取列表中的最新数据。 */
 type Overlay = { type: 'add' } | { type: 'edit'; id: number };
@@ -26,19 +39,27 @@ export function ConnectorsTab() {
   const [scope, setScope] = useState<Scope>('mine');
   const [keyword, setKeyword] = useState('');
   const [overlay, setOverlay] = useState<Overlay>();
+  const [overlayOpen, setOverlayOpen] = useState(false);
+  const [sessionKey, setSessionKey] = useState(0);
   const { data: connectors = [], isPending } = useConnectors();
+
+  const openOverlay = (next: Overlay) => {
+    setOverlay(next);
+    setOverlayOpen(true);
+    setSessionKey((k) => k + 1);
+  };
+
   // 连接器被删除后抽屉自然关闭
   const editing =
     overlay?.type === 'edit' ? connectors.find((c) => c.connection.id === overlay.id) : undefined;
-  const close = () => setOverlay(undefined);
-  const edit = (connector: Connector) => setOverlay({ type: 'edit', id: connector.connection.id });
+  const edit = (connector: Connector) => openOverlay({ type: 'edit', id: connector.connection.id });
 
   return (
-    <div className={page.page}>
+    <PageShell>
       <ExtensionsHeader
         tab="connectors"
         actions={
-          <Button type="primary" onClick={() => setOverlay({ type: 'add' })}>
+          <Button type="button" onClick={() => openOverlay({ type: 'add' })}>
             添加连接器
           </Button>
         }
@@ -54,16 +75,16 @@ export function ConnectorsTab() {
       {scope === 'shared' ? (
         <SharedSamples keyword={keyword} />
       ) : isPending ? (
-        <Skeleton active />
+        <CardGridSkeleton />
       ) : connectors.length === 0 ? (
-        <Empty
-          className={page.empty}
+        <EmptyState
           description="还没有连接器，接入业务系统的 MCP 服务后，AI员工即可调用其中的工具"
-        >
-          <Button type="primary" onClick={() => setOverlay({ type: 'add' })}>
-            添加连接器
-          </Button>
-        </Empty>
+          action={
+            <Button type="button" onClick={() => openOverlay({ type: 'add' })}>
+              添加连接器
+            </Button>
+          }
+        />
       ) : (
         <ResourceGrid
           items={connectors.filter((c) =>
@@ -79,9 +100,18 @@ export function ConnectorsTab() {
         />
       )}
 
-      {overlay?.type === 'add' && <AddConnectorDrawer onClosed={close} />}
-      {editing && <ConnectorDrawer connector={editing} onClosed={close} />}
-    </div>
+      <AddConnectorDrawer
+        open={overlayOpen && overlay?.type === 'add'}
+        sessionKey={sessionKey}
+        onOpenChange={setOverlayOpen}
+      />
+      <ConnectorDrawer
+        open={overlayOpen && overlay?.type === 'edit' && Boolean(editing)}
+        connector={editing}
+        sessionKey={sessionKey}
+        onOpenChange={setOverlayOpen}
+      />
+    </PageShell>
   );
 }
 
@@ -100,38 +130,40 @@ function statusOf({ connection, tools }: Connector) {
 
 /** 连接器卡片：点击编辑；“…”菜单为编辑与删除。 */
 function ConnectorCard({ connector, onEdit }: CardProps) {
-  const { modal } = App.useApp();
   const { data: me } = useCurrentUser();
   const refresh = useRefreshConnectors();
   const { run } = useAction(refresh);
   const { connection, tools } = connector;
 
   const remove = () =>
-    modal.confirm({
+    confirmDialog({
       title: `删除连接器“${connection.name}”？`,
-      content: `将删除其下 ${tools.length} 个工具，使用这些工具的 AI员工将无法再调用。`,
-      okText: '删除',
-      okButtonProps: { danger: true },
-      onOk: () => run(() => removeConnector(connector), '连接器已删除'),
+      description: `将删除其下 ${tools.length} 个工具，使用这些工具的 AI员工将无法再调用。`,
+      confirmText: '删除',
+      destructive: true,
+      onConfirm: () => run(() => removeConnector(connector), '连接器已删除'),
     });
 
   return (
     <ResourceCard
-      icon={<Plug size={18} />}
+      icon={<Plug className="size-[18px]" />}
       title={connection.name}
       onOpen={onEdit}
       extra={
-        <Dropdown
-          trigger={['click']}
-          menu={{
-            items: [
-              { key: 'edit', label: '编辑', onClick: onEdit },
-              { key: 'remove', label: '删除', danger: true, onClick: remove },
-            ],
-          }}
-        >
-          <Button type="text" size="small" icon={<Ellipsis size={16} />} aria-label="更多操作" />
-        </Dropdown>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button type="button" variant="ghost" size="icon-xs" aria-label="更多操作">
+              <Ellipsis className="size-4" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuItem onClick={onEdit}>编辑</DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem variant="destructive" onClick={() => void remove()}>
+              删除
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
       }
       description={
         tools.length
@@ -178,42 +210,53 @@ const samples = [
 ];
 
 function SharedSamples({ keyword }: { keyword: string }) {
-  const { message } = App.useApp();
   return (
-    <>
-      <Alert type="info" showIcon title="共享连接器暂未开放，以下为示例。" />
+    <div className="flex flex-col gap-4">
+      <Alert className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] text-foreground">
+        <Info className="text-primary" />
+        <AlertTitle>共享连接器暂未开放，以下为示例。</AlertTitle>
+      </Alert>
       <ResourceGrid
         items={samples.filter((s) => matchesKeyword(keyword, s.name))}
         render={(sample) => (
           <ResourceCard
             key={sample.name}
-            icon={<sample.icon size={18} />}
+            icon={<sample.icon className="size-[18px]" />}
             title={sample.name}
             extra={
               sample.added ? (
-                <Tag color="blue" variant="filled" icon={<Check size={12} />}>
+                <Badge
+                  variant="outline"
+                  className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
+                >
+                  <Check className="size-3" />
                   已添加
-                </Tag>
+                </Badge>
               ) : (
                 <Button
-                  type="text"
-                  size="small"
-                  icon={<Plus size={16} />}
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
                   aria-label="添加"
-                  onClick={() => message.info('共享连接器暂未开放')}
-                />
+                  onClick={() => toast.info('共享连接器暂未开放')}
+                >
+                  <Plus className="size-4" />
+                </Button>
               )
             }
             description={sample.description}
             meta={sample.owner}
             tag={
-              <Tag color="blue" variant="filled">
+              <Badge
+                variant="outline"
+                className="border-[var(--nw-primary-border)] bg-[var(--nw-primary-subtle)] font-normal text-[var(--nw-type-accent)]"
+              >
                 {sample.domain}
-              </Tag>
+              </Badge>
             }
           />
         )}
       />
-    </>
+    </div>
   );
 }

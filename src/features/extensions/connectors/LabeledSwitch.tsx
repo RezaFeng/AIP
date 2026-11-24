@@ -1,5 +1,5 @@
-import { Switch } from 'antd';
-import styles from './Connectors.module.css';
+import { LoaderCircle } from 'lucide-react';
+import { Switch } from '@/components/ui/switch';
 
 interface Props {
   label: string;
@@ -9,17 +9,17 @@ interface Props {
   onChange: (checked: boolean) => void;
 }
 
-/** 工具行内的开关：文字标签在左（需审批、启用）。 */
+/** 工具行内的开关：文字标签在左（启用）。 */
 export function LabeledSwitch({ label, checked, loading, disabled, onChange }: Props) {
   return (
-    <label className={styles.switchLabel}>
-      {label}
+    <label className="inline-flex shrink-0 cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+      <span>{label}</span>
+      {loading && <LoaderCircle className="size-3 animate-spin text-primary" aria-hidden="true" />}
       <Switch
-        size="small"
+        size="sm"
         checked={checked}
-        loading={loading}
-        disabled={disabled}
-        onChange={onChange}
+        disabled={disabled || loading}
+        onCheckedChange={onChange}
       />
     </label>
   );

@@ -1,146 +1,283 @@
-import { Form, Input, Radio, Select, Switch } from 'antd';
-import { MAX_AGENT_SKILLS, type AvailableModel } from '@/api/agents';
-import { PendingLabel, visibilityOptions } from '../ExtensionsLayout';
-import type { ConnectorOption } from './agent';
+import { Controller, useFormContext } from 'react-hook-form';
+import type { AvailableModel } from '@/api/agents';
+import { MultiSelect, type MultiSelectGroup } from '@/components/MultiSelect';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import { Switch } from '@/components/ui/switch';
+import { Textarea } from '@/components/ui/textarea';
+import { FieldHint, visibilityOptions } from '../ExtensionsLayout';
+import type { AgentValues, ConnectorOption } from './agent';
 import type { Selectable } from './queries';
-import styles from './Agents.module.css';
 
 /** 基础信息：名称、介绍、岗位职责、默认模型、启用与可见范围。 */
-export function BasicFields({ models, editing }: { models: AvailableModel[]; editing: boolean }) {
+export function BasicFields({
+  models,
+  editing,
+  disabled = false,
+}: {
+  models: AvailableModel[];
+  editing: boolean;
+  disabled?: boolean;
+}) {
+  const {
+    control,
+    register,
+    formState: { errors },
+  } = useFormContext<AgentValues>();
+
   return (
-    <>
-      <Form.Item label="名称" name="name" rules={[{ required: true, whitespace: true }]}>
-        <Input maxLength={128} placeholder="如：线路故障分析员" />
-      </Form.Item>
-      <Form.Item label="介绍" name="description">
-        <Input.TextArea
+    <div className="flex flex-col gap-4">
+      <div className="flex flex-col gap-2">
+        <Label htmlFor="agent-name">名称</Label>
+        <Input
+          id="agent-name"
+          maxLength={128}
+          disabled={disabled}
+          placeholder="如：线路故障分析员"
+          aria-invalid={Boolean(errors.name)}
+          {...register('name')}
+        />
+        {errors.name && <p className="text-xs text-destructive">{errors.name.message}</p>}
+      </div>
+
+      <div className="flex flex-col gap-2">
+        <Label htmlFor="agent-description">介绍</Label>
+        <Textarea
+          id="agent-description"
+          rows={2}
           maxLength={1024}
-          autoSize={{ minRows: 2, maxRows: 4 }}
+          disabled={disabled}
           placeholder="一句话说明它能帮用户做什么，显示在卡片和对话开场"
+          aria-invalid={Boolean(errors.description)}
+          {...register('description')}
         />
-      </Form.Item>
-      <Form.Item
-        label="岗位职责"
-        name="system_prompt"
-        tooltip="AI员工每次回答都会遵循这里的要求。"
-        rules={[{ required: true, whitespace: true }]}
-      >
-        <Input.TextArea
+        {errors.description && (
+          <p className="text-xs text-destructive">{errors.description.message}</p>
+        )}
+      </div>
+
+      <div className="flex flex-col gap-2">
+        <FieldHint
+          htmlFor="agent-system-prompt"
+          label="岗位职责"
+          hint="AI员工每次回答都会遵循这里的要求。"
+        />
+        <Textarea
+          id="agent-system-prompt"
+          rows={6}
           maxLength={32768}
-          autoSize={{ minRows: 6, maxRows: 16 }}
+          disabled={disabled}
           placeholder="描述它的岗位、工作方式、回答要求和需要遵守的规程"
+          aria-invalid={Boolean(errors.system_prompt)}
+          {...register('system_prompt')}
         />
-      </Form.Item>
-      <Form.Item label="欢迎语" name="welcome_message">
-        <Input.TextArea
+        {errors.system_prompt && (
+          <p className="text-xs text-destructive">{errors.system_prompt.message}</p>
+        )}
+      </div>
+
+      <div className="flex flex-col gap-2">
+        <Label htmlFor="agent-welcome">欢迎语</Label>
+        <Textarea
+          id="agent-welcome"
+          rows={2}
           maxLength={2048}
-          autoSize={{ minRows: 2, maxRows: 4 }}
+          disabled={disabled}
           placeholder="新对话开始时显示，留空则显示介绍"
+          aria-invalid={Boolean(errors.welcome_message)}
+          {...register('welcome_message')}
         />
-      </Form.Item>
-      <Form.Item label="默认模型" name="default_model_id" rules={[{ required: true }]}>
-        <Select
-          options={models.map((m) => ({
-            value: m.id,
-            label: m.display_name,
-            disabled: !m.selectable,
-            title: m.notice ?? undefined,
-          }))}
-          placeholder="选择模型"
+        {errors.welcome_message && (
+          <p className="text-xs text-destructive">{errors.welcome_message.message}</p>
+        )}
+      </div>
+
+      <div className="flex flex-col gap-2">
+        <Label htmlFor="agent-default-model">默认模型</Label>
+        <Controller
+          control={control}
+          name="default_model_id"
+          render={({ field }) => (
+            <Select
+              disabled={disabled}
+              value={field.value ? String(field.value) : undefined}
+              onValueChange={(value) => field.onChange(Number(value))}
+            >
+              <SelectTrigger
+                id="agent-default-model"
+                className="w-full"
+                aria-invalid={Boolean(errors.default_model_id)}
+              >
+                <SelectValue placeholder="选择模型" />
+              </SelectTrigger>
+              <SelectContent position="popper">
+                {models.map((m) => (
+                  <SelectItem
+                    key={m.id}
+                    value={String(m.id)}
+                    disabled={!m.selectable}
+                    title={m.notice ?? undefined}
+                  >
+                    {m.display_name}
+                    {m.notice ? `（${m.notice}）` : ''}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
         />
-      </Form.Item>
+        {errors.default_model_id && (
+          <p className="text-xs text-destructive">{errors.default_model_id.message}</p>
+        )}
+      </div>
+
       {editing && (
-        <Form.Item
-          label="启用"
-          name="enabled"
-          valuePropName="checked"
-          tooltip="停用后不能再与它对话。"
-        >
-          <Switch />
-        </Form.Item>
+        <div className="flex flex-col gap-2">
+          <FieldHint htmlFor="agent-enabled" label="启用" hint="停用后不能再与它对话。" />
+          <Controller
+            control={control}
+            name="enabled"
+            render={({ field }) => (
+              <div>
+                <Switch
+                  id="agent-enabled"
+                  disabled={disabled}
+                  checked={field.value}
+                  onCheckedChange={field.onChange}
+                />
+              </div>
+            )}
+          />
+        </div>
       )}
+
       {/* 与技能、连接器一致的可见范围与单位授权；后端的智能体暂不支持公开，先只读占位 */}
-      <Form.Item label={<PendingLabel label="可见范围" />}>
-        <Radio.Group options={visibilityOptions} value="private" disabled />
-      </Form.Item>
-      <Form.Item label={<PendingLabel label="单位授权" />}>
-        <Select disabled mode="multiple" placeholder="公开后可限定可使用的单位" />
-      </Form.Item>
-    </>
+      <div className="flex flex-col gap-2">
+        <FieldHint pending label="可见范围" />
+        <RadioGroup value="private" disabled className="flex flex-wrap gap-4 pt-1">
+          {visibilityOptions.map((option) => (
+            <Label key={option.value} className="font-normal text-muted-foreground">
+              <RadioGroupItem value={option.value} />
+              <span>{option.label}</span>
+            </Label>
+          ))}
+        </RadioGroup>
+      </div>
+
+      <div className="flex flex-col gap-2">
+        <FieldHint pending label="单位授权" />
+        <MultiSelect
+          value={[]}
+          onChange={() => {}}
+          disabled
+          placeholder="公开后可限定可使用的单位"
+        />
+      </div>
+    </div>
   );
 }
 
 /** 能力：技能，以及以连接器为单位关联的工具；知识库暂未开放。 */
-export function CapabilityFields({ selectable }: { selectable: Selectable }) {
+export function CapabilityFields({
+  selectable,
+  disabled = false,
+}: {
+  selectable: Selectable;
+  disabled?: boolean;
+}) {
+  const {
+    control,
+    formState: { errors },
+  } = useFormContext<AgentValues>();
   const { mySkills, sharedSkills, connectors } = selectable;
-  const toolCount = (id: unknown) => connectors.find((c) => c.id === id)?.tools.length ?? 0;
-  const skillOption = (s: (typeof mySkills)[number]) => ({
-    value: s.id,
-    label: s.name,
-    title: s.description,
-  });
+  const toolCount = (id: number) => connectors.find((c) => c.id === id)?.tools.length ?? 0;
+
+  const skillGroups = byOwner(
+    '我的技能',
+    mySkills.map((s) => ({ value: s.id, label: s.name, description: s.description })),
+    sharedSkills.map((s) => ({ value: s.id, label: s.name, description: s.description })),
+  );
+
+  const connectorGroups = byOwner(
+    '我的连接器',
+    connectors.filter((c) => !c.shared).map((c) => connectorOption(c, toolCount(c.id))),
+    connectors.filter((c) => c.shared).map((c) => connectorOption(c, toolCount(c.id))),
+  );
 
   return (
-    <>
-      <Form.Item
-        label="技能"
-        name="skill_ids"
-        tooltip="保存时使用所选技能的最新版本。"
-        rules={[
-          {
-            validator: (_, value?: number[]) =>
-              (value?.length ?? 0) > MAX_AGENT_SKILLS
-                ? Promise.reject(new Error(`最多关联 ${MAX_AGENT_SKILLS} 个技能`))
-                : Promise.resolve(),
-          },
-        ]}
-      >
-        <Select
-          mode="multiple"
-          allowClear
-          showSearch={{ optionFilterProp: 'label' }}
-          placeholder={mySkills.length + sharedSkills.length ? '选择技能' : '还没有可用的技能'}
-          options={byOwner('我的技能', mySkills.map(skillOption), sharedSkills.map(skillOption))}
-        />
-      </Form.Item>
-      <Form.Item
-        label="连接器"
-        name="connector_ids"
-        tooltip="AI员工可以调用所选连接器中的全部工具；已关联工具的新版本需要在这里确认更新。"
-      >
-        <Select
-          mode="multiple"
-          allowClear
-          showSearch={{ optionFilterProp: 'label' }}
-          placeholder={connectors.length ? '选择连接器' : '还没有可用的连接器'}
-          options={byOwner(
-            '我的连接器',
-            connectors.filter((c) => !c.shared).map(connectorOption),
-            connectors.filter((c) => c.shared).map(connectorOption),
-          )}
-          optionRender={(option) => (
-            <span className={styles.connectorOption}>
-              {option.label}
-              <span className={styles.toolCount}>{toolCount(option.value)} 个工具</span>
-            </span>
+    <div className="flex flex-col gap-4">
+      <div className="flex flex-col gap-2">
+        <FieldHint label="技能" hint="保存时使用所选技能的最新版本。" />
+        <Controller
+          control={control}
+          name="skill_ids"
+          render={({ field }) => (
+            <MultiSelect<number>
+              value={field.value ?? []}
+              onChange={field.onChange}
+              groups={skillGroups}
+              disabled={disabled}
+              invalid={Boolean(errors.skill_ids)}
+              placeholder={mySkills.length + sharedSkills.length ? '选择技能' : '还没有可用的技能'}
+              searchPlaceholder="搜索技能名称或描述…"
+              emptyText="没有匹配的技能"
+            />
           )}
         />
-      </Form.Item>
-      <Form.Item label={<PendingLabel label="知识库" />}>
-        <Select disabled mode="multiple" placeholder="选择知识空间中的知识库" />
-      </Form.Item>
-    </>
+        {errors.skill_ids && <p className="text-xs text-destructive">{errors.skill_ids.message}</p>}
+      </div>
+
+      <div className="flex flex-col gap-2">
+        <FieldHint
+          label="连接器"
+          hint="AI员工可以调用所选连接器中的全部工具；已关联工具的新版本需要在这里确认更新。"
+        />
+        <Controller
+          control={control}
+          name="connector_ids"
+          render={({ field }) => (
+            <MultiSelect<number>
+              value={field.value ?? []}
+              onChange={field.onChange}
+              groups={connectorGroups}
+              disabled={disabled}
+              placeholder={connectors.length ? '选择连接器' : '还没有可用的连接器'}
+              searchPlaceholder="搜索连接器名称…"
+              emptyText="没有匹配的连接器"
+            />
+          )}
+        />
+      </div>
+
+      <div className="flex flex-col gap-2">
+        <FieldHint pending label="知识库" />
+        <MultiSelect value={[]} onChange={() => {}} disabled placeholder="选择知识空间中的知识库" />
+      </div>
+    </div>
   );
 }
 
 /** 选项按归属分组：我的 / 共享资源，空组不显示。 */
-const byOwner = <T,>(mineLabel: string, mine: T[], shared: T[]) =>
+const byOwner = <T extends string | number>(
+  mineLabel: string,
+  mine: MultiSelectGroup<T>['options'],
+  shared: MultiSelectGroup<T>['options'],
+): MultiSelectGroup<T>[] =>
   [
-    { label: mineLabel, title: mineLabel, options: mine },
-    { label: '共享资源', title: '共享资源', options: shared },
+    { label: mineLabel, options: mine },
+    { label: '共享资源', options: shared },
   ].filter((g) => g.options.length > 0);
 
-const connectorOption = (connector: ConnectorOption) => ({
+const connectorOption = (connector: ConnectorOption, tools: number) => ({
   value: connector.id,
   label: connector.name,
+  extra: <span className="shrink-0 text-xs text-[var(--nw-text-tertiary)]">{tools} 个工具</span>,
 });
