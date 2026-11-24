@@ -50,29 +50,29 @@ export function ModelPicker({ agent, models, modelId, onModelChange, disabled }:
 
   return (
     <DropdownMenu open={open} onOpenChange={setOpen}>
-      <DropdownMenuTrigger asChild disabled={disabled}>
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          disabled={disabled}
-          className="h-8 max-w-[220px] gap-1.5 px-2.5 text-xs font-normal text-muted-foreground hover:text-foreground"
-        >
-          <span className="truncate font-medium text-foreground">
-            {current?.label ?? '选择模型'}
-          </span>
-          {reasoning.level && (
-            <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
-              {reasoningLabels[reasoning.level]}
-            </span>
-          )}
-          <ChevronUp
-            className={cn(
-              'size-3.5 shrink-0 transition-transform duration-200',
-              open && 'rotate-180',
-            )}
+      <DropdownMenuTrigger
+        disabled={disabled}
+        render={
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-8 max-w-[220px] gap-1.5 px-2.5 text-xs font-normal text-muted-foreground hover:text-foreground"
           />
-        </Button>
+        }
+      >
+        <span className="truncate font-medium text-foreground">{current?.label ?? '选择模型'}</span>
+        {reasoning.level && (
+          <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+            {reasoningLabels[reasoning.level]}
+          </span>
+        )}
+        <ChevronUp
+          className={cn(
+            'size-3.5 shrink-0 transition-transform duration-200',
+            open && 'rotate-180',
+          )}
+        />
       </DropdownMenuTrigger>
       <DropdownMenuContent side="top" align="end" className="w-56">
         <DropdownMenuSub>
@@ -82,7 +82,7 @@ export function ModelPicker({ agent, models, modelId, onModelChange, disabled }:
               {current?.label ?? '选择模型'}
             </span>
           </DropdownMenuSubTrigger>
-          <DropdownMenuSubContent className="no-scrollbar max-h-72 w-56 overflow-y-auto">
+          <DropdownMenuSubContent className="max-h-72 w-56">
             <DropdownMenuRadioGroup
               value={modelId !== undefined ? String(modelId) : ''}
               onValueChange={(value) => onModelChange(Number(value))}

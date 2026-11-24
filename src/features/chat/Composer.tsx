@@ -317,10 +317,10 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
 
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <Button type="button" variant="secondary" size="icon-sm" aria-label="更多能力">
-          <Plus className="size-4" />
-        </Button>
+      <DropdownMenuTrigger
+        render={<Button type="button" variant="secondary" size="icon-sm" aria-label="更多能力" />}
+      >
+        <Plus className="size-4" />
       </DropdownMenuTrigger>
       <DropdownMenuContent side="top" align="start" className="w-48">
         <DropdownMenuItem onClick={onPickFiles}>
@@ -341,7 +341,7 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
             <Bot className="size-4" />
             AI员工
           </DropdownMenuSubTrigger>
-          <DropdownMenuSubContent className="max-h-64 w-48 overflow-y-auto">
+          <DropdownMenuSubContent className="max-h-64 w-48">
             {[
               ...(agents?.assistant
                 ? [{ id: agents.assistant.id, label: '南枢助手（通用）' }]
@@ -363,7 +363,7 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
             <Blocks className="size-4" />
             技能
           </DropdownMenuSubTrigger>
-          <DropdownMenuSubContent className="max-h-64 w-52 overflow-y-auto">
+          <DropdownMenuSubContent className="max-h-64 w-52">
             {capabilities?.skills.length ? (
               capabilities.skills.map((name) => (
                 <DropdownMenuItem key={name} disabled>
@@ -380,7 +380,7 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
             <Plug className="size-4" />
             连接器
           </DropdownMenuSubTrigger>
-          <DropdownMenuSubContent className="max-h-64 w-52 overflow-y-auto">
+          <DropdownMenuSubContent className="max-h-64 w-52">
             {capabilities?.connectors.length ? (
               capabilities.connectors.map((name) => (
                 <DropdownMenuItem key={name} disabled>

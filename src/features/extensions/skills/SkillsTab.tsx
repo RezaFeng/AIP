@@ -50,12 +50,10 @@ export function SkillsTab({ actionsHost }: { actionsHost: HTMLElement | null }) 
       {actionsHost &&
         createPortal(
           <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button type="button">
-                <Plus className="size-4" />
-                添加
-                <ChevronDown className="size-4" />
-              </Button>
+            <DropdownMenuTrigger render={<Button type="button" />}>
+              <Plus className="size-4" />
+              添加
+              <ChevronDown className="size-4" />
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
               <DropdownMenuItem onClick={openImport}>

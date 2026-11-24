@@ -58,10 +58,10 @@ export function ChatHeader({ title, menu, onOpenFiles, fileCount = 0, bordered =
             <Search className="size-[18px]" />
           </Button>
           <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button type="button" variant="ghost" size="icon-sm" aria-label="对话操作">
-                <Ellipsis className="size-[18px]" />
-              </Button>
+            <DropdownMenuTrigger
+              render={<Button type="button" variant="ghost" size="icon-sm" aria-label="对话操作" />}
+            >
+              <Ellipsis className="size-[18px]" />
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
               {menu.map((item, idx) => (

@@ -151,10 +151,10 @@ export function ProviderTable({ providers, models, loading, onEdit, onImport }: 
             </Button>
           )}
           <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button type="button" variant="ghost" size="icon-xs" aria-label="更多操作">
-                <Ellipsis className="size-4" />
-              </Button>
+            <DropdownMenuTrigger
+              render={<Button type="button" variant="ghost" size="icon-xs" aria-label="更多操作" />}
+            >
+              <Ellipsis className="size-4" />
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
               <DropdownMenuItem

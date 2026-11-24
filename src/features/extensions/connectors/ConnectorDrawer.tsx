@@ -478,17 +478,19 @@ function ToolRow({ tool, remote, busy, locked, onAct, onConfirmReadOnly, onSync 
       />
 
       <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-xs"
-            disabled={locked}
-            loading={busy === `${tool.id}:more`}
-            aria-label="更多操作"
-          >
-            {busy !== `${tool.id}:more` && <Ellipsis className="size-4" />}
-          </Button>
+        <DropdownMenuTrigger
+          disabled={locked || busy === `${tool.id}:more`}
+          render={
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              loading={busy === `${tool.id}:more`}
+              aria-label="更多操作"
+            />
+          }
+        >
+          {busy !== `${tool.id}:more` && <Ellipsis className="size-4" />}
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
           {changed && <DropdownMenuItem onClick={onSync}>更新到远端最新定义</DropdownMenuItem>}

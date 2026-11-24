@@ -171,16 +171,18 @@ export function ConversationList() {
                               </button>
 
                               <DropdownMenu>
-                                <DropdownMenuTrigger asChild>
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="icon-xs"
-                                    aria-label={`${session.title} 更多操作`}
-                                    className="absolute right-1.5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 data-[state=open]:opacity-100"
-                                  >
-                                    <Ellipsis className="size-3.5" />
-                                  </Button>
+                                <DropdownMenuTrigger
+                                  render={
+                                    <Button
+                                      type="button"
+                                      variant="ghost"
+                                      size="icon-xs"
+                                      aria-label={`${session.title} 更多操作`}
+                                      className="absolute right-1.5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 data-popup-open:opacity-100"
+                                    />
+                                  }
+                                >
+                                  <Ellipsis className="size-3.5" />
                                 </DropdownMenuTrigger>
                                 <DropdownMenuContent align="end">
                                   {menuItems.map((m, idx) => (
