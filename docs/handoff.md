@@ -6,6 +6,13 @@
 
 第 4 步“会话文件预览”、第 5 步“连接器”、第 6 步“技能”、第 7 步“AI员工”已完成，**等待用户验收**；下一步是第 8 步“工作台 / 工作台模板 / 自动任务 / 知识空间 静态页”。开发规则与必读文档见根目录 [AGENTS.md](../AGENTS.md)。本地共有若干未推送提交，**仓库没有配置 git 远程**（用户需要时提供地址）。
 
+**y-point 更新到 `82d2efe`（2026-11-24 核对，迁移 066，库已迁移、服务已重启）**：issue #1、#3、#4 已关闭，#2、#5 仍开放。前端现无报错，但以下需调整（待用户确认后按序做）：
+
+- 必须：AI员工工具改用 `mcp_connections`（按连接 + 工具版本）与 `GET /mcp-connections/catalog`；重新提交 `tool_ids` 不再更新到最新版本，工具升级改走 `GET/POST /agents/{id}/tool-upgrades`（预览 + 确认）；16 个工具上限已移除（前端校验需删，电网调度助手现被它挡住无法保存）；`/models/available` 增加 `selectable` / `notice`。
+- 可启用：连接器 API Key、普通 / 敏感 Headers、连接级审批方式（writes/always/never）与工具级覆盖（inherit…）、写工具审批后可调用、所有者附理由确认只读、`sync-preview` / `sync` 批量同步工具（可替代逐个创建 / 重新保存）、工具可调用状态（direct/approval_required/blocked）。
+- 对话：审批可逐项决定（`resolve` + `decisions`）与“拒绝并继续”（`reject_continue`）；`forwardedProps.require_mcp_approval`；大结果 `artifacts/{id}/result-page`；新故障码 `model_not_found` / `model_authentication` / `model_access_denied`。
+- 与 #5 方向不一致：连接新增“指定用户”共享（`/mcp-connections/{id}/shares`），暂不接入。
+
 **AI员工**（`src/features/extensions/agents/`，2026-11-20；用户说“继续”，以下为默认决定，待验收确认）
 
 - 接口：Agent 相关接口从 `src/api/chat.ts` 移到 `src/api/agents.ts`（列表、详情、增删改、共享给我的、可用模型）；分页结构 `Page` 移到 `client.ts`。
