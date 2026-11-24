@@ -5,7 +5,7 @@ import { useLocation } from 'react-router';
 import type { TargetAndTransition } from 'motion/react';
 import { AnimateView } from 'motion/react-animate-view';
 
-import { blur, ease, useShouldReduceMotion } from '@animate-ui/react/utils/motion';
+import { ease, useShouldReduceMotion } from '@animate-ui/react/utils/motion';
 
 type PageTransitionEffect =
   | 'fade'
@@ -35,7 +35,7 @@ type EffectAnimation = {
   exit: TargetAndTransition;
 };
 
-const SLIDE = 60;
+const SLIDE = 24;
 const BANDS = 5;
 const BAND_STAGGER = 0.12;
 const BAND_FRAMES = 16;
@@ -132,13 +132,11 @@ const EFFECTS: Record<Effect, (back: boolean, enter: Frame, exit: Frame) => Effe
   fade: () => ({
     enter: {
       opacity: [0, 1],
-      filter: [blur.panel, 'blur(0px)'],
-      transition: { duration: 0.3, ease: ease.out },
+      transition: { duration: 0.18, ease: ease.out },
     },
     exit: {
       opacity: [1, 0],
-      filter: ['blur(0px)', blur.panel],
-      transition: { duration: 0.15, ease: ease.leave },
+      transition: { duration: 0.1, ease: ease.leave },
     },
   }),
   slide: (back) => {
@@ -147,12 +145,12 @@ const EFFECTS: Record<Effect, (back: boolean, enter: Frame, exit: Frame) => Effe
       enter: {
         opacity: [0, 1],
         transform: [`translateX(${from}px)`, 'none'],
-        transition: { duration: 0.4, ease: ease.out },
+        transition: { duration: 0.26, ease: ease.out },
       },
       exit: {
         opacity: [1, 0],
         transform: ['none', `translateX(${-from}px)`],
-        transition: { duration: 0.2, ease: ease.leave },
+        transition: { duration: 0.14, ease: ease.leave },
       },
     };
   },

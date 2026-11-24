@@ -16,7 +16,7 @@ const queryClient = new QueryClient({
 
 export function App() {
   return (
-    <AnimateUIProvider tempo={1}>
+    <AnimateUIProvider tempo={0.75}>
       <TooltipProvider>
         <StyleProvider layer>
           <XProvider {...antdConfig}>

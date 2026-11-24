@@ -41,7 +41,7 @@ export function Shell(props: Props) {
 
   const content = (
     <main className="min-w-0 flex-1 overflow-auto bg-background">
-      <PageTransition effect="fade" pageKey={sectionPageKey(pathname)} className="h-full">
+      <PageTransition effect="slide" pageKey={sectionPageKey(pathname)} className="h-full">
         <Outlet />
       </PageTransition>
     </main>
