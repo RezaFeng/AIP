@@ -6,12 +6,13 @@
 
 第 4 步“会话文件预览”、第 5 步“连接器”、第 6 步“技能”、第 7 步“AI员工”已完成，**等待用户验收**；下一步是第 8 步“工作台 / 工作台模板 / 自动任务 / 知识空间 静态页”。开发规则与必读文档见根目录 [AGENTS.md](../AGENTS.md)。本地共有若干未推送提交，**仓库没有配置 git 远程**（用户需要时提供地址）。
 
-**y-point 更新到 `82d2efe`（2026-11-24 核对，迁移 066，库已迁移、服务已重启）**：issue #1、#3、#4 已关闭，#2、#5 仍开放。前端现无报错，但以下需调整（待用户确认后按序做）：
+**y-point 更新到 `82d2efe`（2026-11-24，迁移 066）**：issue #1、#3、#4 已关闭，#2、#5 仍开放。前端已全部按新接口调整（用户确认“全部调整”）：AI员工 `0bd2940`、连接器 `77450de`、对话审批 `2b010bd`，均**待用户验收**。
 
-- 必须：AI员工工具改用 `mcp_connections`（按连接 + 工具版本）与 `GET /mcp-connections/catalog`；重新提交 `tool_ids` 不再更新到最新版本，工具升级改走 `GET/POST /agents/{id}/tool-upgrades`（预览 + 确认）；16 个工具上限已移除（前端校验需删，电网调度助手现被它挡住无法保存）；`/models/available` 增加 `selectable` / `notice`。
-- 可启用：连接器 API Key、普通 / 敏感 Headers、连接级审批方式（writes/always/never）与工具级覆盖（inherit…）、写工具审批后可调用、所有者附理由确认只读、`sync-preview` / `sync` 批量同步工具（可替代逐个创建 / 重新保存）、工具可调用状态（direct/approval_required/blocked）。
-- 对话：审批可逐项决定（`resolve` + `decisions`）与“拒绝并继续”（`reject_continue`）；`forwardedProps.require_mcp_approval`；大结果 `artifacts/{id}/result-page`；新故障码 `model_not_found` / `model_authentication` / `model_access_denied`。
-- 与 #5 方向不一致：连接新增“指定用户”共享（`/mcp-connections/{id}/shares`），暂不接入。
+- AI员工：见下方 AI员工小节。
+- 连接器：见下方连接器小节。
+- 对话：审批卡片“停止 / 拒绝 / 允许”（拒绝 = `reject_continue`，不执行、AI 继续；停止 = `stop`）；一次审批含多个调用时逐项勾选（`resolve` + `decisions`，按 `action_id`）；显示脱敏 `preview`。连接器工具的调用名是平台生成的 `user_tool_<id>_…`，界面用连接目录的 `model_name → display_name` 换成显示名称（`useCallLabel`）。“+ → 连接器”新增“调用工具前都确认”（`require_mcp_approval`，本地偏好）。新增故障码文案。未接入 `artifacts/{id}/result-page`（大结果分页读取；这类结果已作为会话文件可预览 / 下载）。
+- 未接入：连接“指定用户”共享（`/mcp-connections/{id}/shares`），与 #5 方向（可见范围 + 单位授权）不一致。
+- 连接器“无需审批”：用户希望提供；后端对未验收幂等契约的写操作一律要求审批（`mcp_policy.py` 的 `non_idempotent_write`），只读工具在“写操作需审批”下本就无需审批，因此先作“暂未开放”占位，**待用户确认是否向 y-point 提 issue**。
 
 **AI员工**（`src/features/extensions/agents/`，2026-11-20；用户说“继续”，以下为默认决定，待验收确认）
 
@@ -56,16 +57,15 @@
 - 待提 issue（验收后）：脚本未试运行允许发布、启停/公开轻量接口、公开技能返回发布者、删除前引用检查、重名冲突返回已有技能 ID、显示名称字段、单位授权。副本放 `docs/backend-proposals/skills.md`。
 - 验证数据：技能 `nashu-test-report`（ID 9）与用户上传的 `power-construction-plan-review`（ID 6）绑定在电网调度助手上。回归脚本 `/tmp/pw/skills-e2e2.js` 会先删除同名测试技能再导入，**跑完技能 ID 会变，需重新绑定电网调度助手的 `skill_ids`**；`skills-rollback.js` 验证上传失败后草稿回滚。测试包在 `/tmp/pw/skills/`（b.zip 为带脚本的失败用例）。
 
-**连接器**（`src/features/extensions/connectors/`，2026-11-19 改造为直接使用 y-point MCP 连接，ADR 0003）
+**连接器**（`src/features/extensions/connectors/`，ADR 0003；2026-11-24 按 y-point `82d2efe` 调整）
 
-- 一个连接器 = 一个 MCP 连接（`/api/v1/mcp-connections`）+ 绑定它的工具（`mcp_connection_id`）；列表逐个读取自己的 MCP 工具详情后按连接归组。deepwiki 旧工具已迁移到连接“DeepWiki”（连接 ID 1，工具 ID 12/13/15 不变）。
-- 列表：卡片点击即编辑，“…”菜单为编辑 / 删除；停用时卡片标“已停用”。
-- 表单（`ConnectionFields`，添加与编辑共用）：名称（必填、可改）、MCP URL（HTTP/HTTPS，内网可用）、鉴权（无鉴权 / Bearer，Token 留空保持不变）、额外 Headers（暂未开放）、启用（仅编辑）、可见范围（停用时不可改；公开且带凭据需勾选共享凭据）。stdio、API Key、serverName 已删除。
-- 添加：点“发现工具”先保存连接再发现；勾选后创建工具（显示名称“连接器名称 · 远端工具名”）；未添加工具就关闭则删除该连接。
-- 编辑保存（`saveConnector`）：更新连接后逐个重新保存工具（绑定新版本、写入名称与可见范围），失败汇总报错；停用时只更新连接。工具页：每个工具只显示“只读 / 写操作”标签，可审批、启停、删除，“刷新”用已保存的凭据发现，停用时整页禁用并提示。
-- 删除（`removeConnector`）：先逐个删工具，全部成功后删连接。
-- 未声明读写属性的 MCP 工具按外部写处理，后端在验收幂等契约前拒绝执行（y-point issue #3）。按用户要求界面不显示“暂不可调用”，也不提供“确认为只读”入口；browser-mcp 的 7 个只读工具已通过接口确认为只读。
-- 回归脚本：`/tmp/pw/conn2-e2e.js`（编辑、改名、停用、添加取消）、`/tmp/pw/conn2-add.js`（添加与删除）、`/tmp/pw/conn2-call.js`（AI员工调用）。
+- 一个连接器 = 一个 MCP 连接（`/api/v1/mcp-connections`）+ 绑定它的工具；列表仍逐个读取自己的 MCP 工具详情后按连接归组（需要读写属性、审批方式等完整字段；AI员工选择与对话能力列表改用连接目录 `/mcp-connections/catalog`）。
+- 表单（`ConnectionFields`）：名称、MCP URL、鉴权（无鉴权 / Bearer / API Key + Header 名称；密钥留空保持不变，换鉴权方式须重填）、额外 Headers（一律作为敏感 Header 保存，值不回显；名称按小写保存）、调用审批（写操作需审批 / 全部需审批 / 无需审批“暂未开放”）、启用（仅编辑）、可见范围（公开且带凭据须勾选共享凭据）。
+- 添加：保存连接后 `sync-preview`（并行 `discover` 取说明）→ 勾选 → `sync` 批量发布（创建为私有，连接器公开时再逐个设为公开）。未添加工具就关闭则删除该连接。
+- 编辑保存（`saveConnector`）：更新连接 → 名称 / 可见范围变化的工具逐个更新 → 其余因连接配置变化而过期的工具经 `sync` 发布新版本。**连接地址、密钥或 Header 变化会使只读确认失效**：这些只读工具不自动处理，保存后提示“需在工具页重新确认”。
+- 工具页：读写标签 + 可调用状态（可直接调用 / 需审批 / 不可调用，悬停显示原因）+ 有更新 / 远端已移除；审批方式下拉（跟随连接器 / 每次审批 / 无需审批，写操作固定需审批、下拉禁用）；启用开关；“…”菜单：更新到远端最新定义、确认为只读（填理由）、改为写操作、删除。工具栏“全部更新（n）”发布不需重新确认的过期工具。旧数据中的只读（`effect_source=legacy`）修改前须重新确认。
+- 删除（`removeConnector`）：先逐个删工具，全部成功后删连接（后端删连接不删工具）。
+- 回归脚本：`/tmp/pw/conn3b.js`（工具页：确认只读、审批方式）、`/tmp/pw/conn3-add.js`（添加：API Key、Header、公开，需本地测试服务）、`/tmp/pw/conn-approval.js`；旧的 `conn2-*.js` 已不适用。测试服务：`/tmp/mcptest/server.py`（FastMCP，127.0.0.1:8765，weather 只读 / create_ticket 写操作），在 `../y-point` 下用 `.venv/bin/python -I /tmp/mcptest/server.py` 启动。
 
 **对话提交（2026-11-19）**：修复“消息历史与服务器公开历史不一致”（提交空窗期重复发送）；提交改为直接使用已加载的历史，409 时重读重试。y-point issue #2（按会话版本校验），后端处理后按 `docs/backlog.md` 删除重试逻辑。y-point 已拉取到 `cf5b501` 并迁移到 060（迁移前备份 `/home/reza/devtools/y_point.db.bak-202611191830`）：单次模型超时可留空（不设平台倒计时，只受供应商请求超时约束），三个 AI员工已清空为留空。其中 `e03c587` 新增 MCP 连接实体（`/api/v1/mcp-connections`）并分离工具显示名称与调用标识，基本回应 issue #1，连接器页已据此改造（见上）。
 
@@ -78,7 +78,8 @@
 
 **保留的验证数据**（用户验收后可询问是否删除）
 
-- 连接器：`深度wiki`（连接 ID 1，`https://mcp.deepwiki.com/mcp`，原名 DeepWiki，用户改名；工具 12/13/15 只读、无审批）、`browser-mcp`（连接 ID 6，`http://127.0.0.1:8000/mcp`，用户本地服务，17 个工具；其中 18/19/22/25/26/32/33 已确认为只读、仍需审批，其余为写操作暂不可调用）。
+- 连接器：`深度wiki`（连接 ID 1，工具 12/13/15 只读、无审批，读写来源仍为旧数据）、`browser-mcp`（连接 ID 6，`http://127.0.0.1:8000/mcp`，用户本地服务，17 个工具；18/19/22/25/26/32/33 已由所有者确认为只读、每次审批，其余为写操作、审批后可调用）、`测试服务`（连接 ID 9，本地测试服务，API Key + Header `x-tenant`，公开）。
+- AI员工“审批测试员”（Agent 10，关联测试服务，用于审批回归 `/tmp/pw/approval2.js`、`/tmp/pw/approval-multi.js`）。
 - 技能：`nashu-test-report`（ID 9）、`power-construction-plan-review`（ID 6，用户上传的施工方案审核技能，完整跑一次约 6 分钟）。
 - AI员工“电网调度助手”（Agent 1）：技能 [6, 9]，工具 [12, 13, 15, 18, 19, 22, 25, 26, 32, 33]。回归脚本删改技能或工具会换 ID，需同步更新（PUT 带 `expected_version`）。
 - AI员工“DeepWiki 连接器验证”（Agent 3，工具 12/13/15）及其对话。
@@ -86,7 +87,7 @@
 
 **环境要点**
 
-- 本机代理 fake-ip 会让 MCP 域名解析到 198.18.x.x，被 y-point 拒绝；WSL `/etc/hosts` 已加 `44.233.18.135 mcp.deepwiki.com`（WSL 重新生成 hosts 后需重加）。
+- 本机代理 fake-ip 会让 MCP 域名解析到 198.18.x.x，被 y-point 拒绝；WSL `/etc/hosts` 中的 `mcp.deepwiki.com` 须指向真实 IP（2026-11-24 旧 IP `44.233.18.135` 已失效，新 IP 如 `34.215.225.22`，可用 `https://dns.google/resolve?name=mcp.deepwiki.com` 查询；需 sudo 修改，WSL 重新生成 hosts 后需重加）。
 - WSL 的 gh 通过包装脚本 `~/.local/bin/gh` 实时复用 Windows Git Credential Manager 中的 GitHub 凭据（账号 RezaFeng），真实程序在 `~/.local/lib/gh-cli/gh`。
 - 后端接口文档：`http://127.0.0.1:7769/api/v1/openapi.json`（响应 schema 多为空，返回字段以后端代码为准）。
 - Playwright 脚本在 `/tmp/pw`（重启丢失）：连接器 `conn2-e2e.js`、`conn2-add.js`、`conn2-call.js`、`conn2-tags.js`；技能 `skills-e2e2.js`、`skills-rollback.js`（测试包 `/tmp/pw/skills/`）；对话 `agui-409.js`（连按两次发送）、`agui-stale.js`（另一页先发一轮）、`agui-known2.js`。新写脚本用新文件名。
