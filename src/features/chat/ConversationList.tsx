@@ -1,3 +1,4 @@
+import { Highlight, HighlightItem } from '@animate-ui/react/primitives/effects/highlight';
 import {
   Archive,
   ArrowLeft,
@@ -8,13 +9,20 @@ import {
   ShieldAlert,
   SquarePen,
 } from 'lucide-react';
-import { useState } from 'react';
+import { Fragment, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { toast } from 'sonner';
 import { EmptyState } from '@/components/EmptyState';
 import { SearchInput } from '@/components/SearchInput';
 import { SegmentedControl } from '@/components/SegmentedControl';
 import { Button } from '@/components/ui/button';
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from '@/components/ui/context-menu';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -110,75 +118,107 @@ export function ConversationList() {
             ))}
           </div>
         ) : groups.length > 0 ? (
-          <div className="flex flex-col gap-3">
-            {groups.map((group) => (
-              <section key={group.label} className="flex flex-col gap-1">
-                <div className="px-2 py-1 text-xs font-medium text-[var(--nw-text-tertiary)]">
-                  {group.label}
-                </div>
-                {group.items.map((item) => {
-                  const { session, agent } = item;
-                  const active = session.id === sessionId;
-                  const menuItems = menuFor(session);
-                  const titleText = isAssistant(agent)
-                    ? session.title
-                    : `${agent.name} · ${session.title}`;
+          <Highlight
+            mode="parent"
+            hover
+            click={false}
+            controlledItems
+            exitDelay={0}
+            className="rounded-md bg-accent"
+          >
+            <div className="flex flex-col gap-3">
+              {groups.map((group) => (
+                <section key={group.label} className="flex flex-col gap-1">
+                  <div className="px-2 py-1 text-xs font-medium text-[var(--nw-text-tertiary)]">
+                    {group.label}
+                  </div>
+                  {group.items.map((item) => {
+                    const { session, agent } = item;
+                    const active = session.id === sessionId;
+                    const menuItems = menuFor(session);
+                    const titleText = isAssistant(agent)
+                      ? session.title
+                      : `${agent.name} · ${session.title}`;
 
-                  return (
-                    <div
-                      key={session.id}
-                      className={cn(
-                        'group relative flex items-center gap-1 rounded-md transition-colors',
-                        active
-                          ? 'bg-[var(--nw-nav-active-bg)] text-[var(--nw-type-accent)]'
-                          : 'text-foreground hover:bg-accent/70',
-                      )}
-                    >
-                      <button
-                        type="button"
-                        title={titleText}
-                        onClick={() => open(item)}
-                        className={cn(
-                          'flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md py-2 pr-8 pl-2 text-left text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                          active ? 'font-medium text-[var(--nw-type-accent)]' : 'font-normal',
-                        )}
-                      >
-                        <ConversationIcon sessionId={session.id} assistant={isAssistant(agent)} />
-                        <span className="min-w-0 flex-1 truncate">{session.title}</span>
-                      </button>
+                    return (
+                      <ContextMenu key={session.id}>
+                        <ContextMenuTrigger asChild>
+                          <HighlightItem value={session.id}>
+                            <div
+                              className={cn(
+                                'group relative flex items-center gap-1 rounded-md transition-colors',
+                                active
+                                  ? 'bg-[var(--nw-nav-active-bg)] text-[var(--nw-type-accent)]'
+                                  : 'text-foreground',
+                              )}
+                            >
+                              <button
+                                type="button"
+                                title={titleText}
+                                onClick={() => open(item)}
+                                className={cn(
+                                  'flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md py-2 pr-8 pl-2 text-left text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                                  active
+                                    ? 'font-medium text-[var(--nw-type-accent)]'
+                                    : 'font-normal',
+                                )}
+                              >
+                                <ConversationIcon
+                                  sessionId={session.id}
+                                  assistant={isAssistant(agent)}
+                                />
+                                <span className="min-w-0 flex-1 truncate">{session.title}</span>
+                              </button>
 
-                      <DropdownMenu>
-                        <DropdownMenuTrigger asChild>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-xs"
-                            aria-label={`${session.title} 更多操作`}
-                            className="absolute right-1.5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 data-[state=open]:opacity-100"
-                          >
-                            <Ellipsis className="size-3.5" />
-                          </Button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end">
+                              <DropdownMenu>
+                                <DropdownMenuTrigger asChild>
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="icon-xs"
+                                    aria-label={`${session.title} 更多操作`}
+                                    className="absolute right-1.5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 data-[state=open]:opacity-100"
+                                  >
+                                    <Ellipsis className="size-3.5" />
+                                  </Button>
+                                </DropdownMenuTrigger>
+                                <DropdownMenuContent align="end">
+                                  {menuItems.map((m, idx) => (
+                                    <Fragment key={m.key}>
+                                      {m.destructive && idx > 0 && <DropdownMenuSeparator />}
+                                      <DropdownMenuItem
+                                        variant={m.destructive ? 'destructive' : 'default'}
+                                        onClick={m.onSelect}
+                                      >
+                                        {m.label}
+                                      </DropdownMenuItem>
+                                    </Fragment>
+                                  ))}
+                                </DropdownMenuContent>
+                              </DropdownMenu>
+                            </div>
+                          </HighlightItem>
+                        </ContextMenuTrigger>
+                        <ContextMenuContent>
                           {menuItems.map((m, idx) => (
-                            <div key={m.key}>
-                              {m.destructive && idx > 0 && <DropdownMenuSeparator />}
-                              <DropdownMenuItem
+                            <Fragment key={m.key}>
+                              {m.destructive && idx > 0 && <ContextMenuSeparator />}
+                              <ContextMenuItem
                                 variant={m.destructive ? 'destructive' : 'default'}
                                 onClick={m.onSelect}
                               >
                                 {m.label}
-                              </DropdownMenuItem>
-                            </div>
+                              </ContextMenuItem>
+                            </Fragment>
                           ))}
-                        </DropdownMenuContent>
-                      </DropdownMenu>
-                    </div>
-                  );
-                })}
-              </section>
-            ))}
-          </div>
+                        </ContextMenuContent>
+                      </ContextMenu>
+                    );
+                  })}
+                </section>
+              ))}
+            </div>
+          </Highlight>
         ) : (
           <EmptyState
             compact

@@ -8,6 +8,7 @@ export type ReasoningStrength = 'low' | 'medium' | 'high';
 
 interface UiState {
   navCollapsed: boolean;
+  setNavCollapsed: (collapsed: boolean) => void;
   toggleNav: () => void;
   /** 对话页的会话列表栏是否收起（宽屏）。 */
   conversationsHidden: boolean;
@@ -26,6 +27,7 @@ export const useUiStore = create<UiState>()(
   persist(
     (set) => ({
       navCollapsed: false,
+      setNavCollapsed: (collapsed) => set({ navCollapsed: collapsed }),
       toggleNav: () => set((s) => ({ navCollapsed: !s.navCollapsed })),
       conversationsHidden: false,
       toggleConversations: () => set((s) => ({ conversationsHidden: !s.conversationsHidden })),
