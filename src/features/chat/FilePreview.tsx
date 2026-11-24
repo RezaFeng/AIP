@@ -81,7 +81,10 @@ export function FilePreview({ file, onDownload }: Props) {
   if (source.isPending) {
     return (
       <div className="grid h-full place-items-center bg-[#eef1f6]">
-        <LoaderCircle className="size-6 animate-spin text-primary" aria-label="加载中" />
+        <LoaderCircle
+          className="size-6 animate-spin text-primary motion-reduce:animate-pulse"
+          aria-label="加载中"
+        />
       </div>
     );
   }

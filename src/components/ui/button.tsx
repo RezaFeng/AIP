@@ -80,7 +80,12 @@ function Button({
 
   return (
     <AnimateButton {...shared}>
-      {loading && <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />}
+      {loading && (
+        <LoaderCircle
+          className="size-4 animate-spin motion-reduce:animate-pulse"
+          aria-hidden="true"
+        />
+      )}
       {children}
     </AnimateButton>
   );

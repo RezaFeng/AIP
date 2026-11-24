@@ -16,9 +16,24 @@ function DropdownMenuPortal({
 }
 
 function DropdownMenuTrigger({
+  onPointerDown,
   ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.Trigger>) {
-  return <DropdownMenuPrimitive.Trigger data-slot="dropdown-menu-trigger" {...props} />;
+  return (
+    <DropdownMenuPrimitive.Trigger
+      data-slot="dropdown-menu-trigger"
+      onPointerDown={(e) => {
+        // Motion whileTap 在 Enter keydown 时派发空 pointerType 的合成 pointerdown，
+        // 放行会先被 Radix 当作点击打开菜单，随后同一次 Enter 的 onKeyDown 又立即将其关闭。
+        if (!e.nativeEvent.isTrusted && e.nativeEvent.pointerType === '') {
+          e.preventDefault();
+          return;
+        }
+        onPointerDown?.(e);
+      }}
+      {...props}
+    />
+  );
 }
 
 function DropdownMenuContent({

@@ -14,7 +14,12 @@ export function LabeledSwitch({ label, checked, loading, disabled, onChange }: P
   return (
     <label className="inline-flex shrink-0 cursor-pointer items-center gap-2 text-xs text-muted-foreground">
       <span>{label}</span>
-      {loading && <LoaderCircle className="size-3 animate-spin text-primary" aria-hidden="true" />}
+      {loading && (
+        <LoaderCircle
+          className="size-3 animate-spin text-primary motion-reduce:animate-pulse"
+          aria-hidden="true"
+        />
+      )}
       <Switch
         size="sm"
         checked={checked}

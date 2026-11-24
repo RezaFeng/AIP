@@ -1,7 +1,7 @@
 import { useState } from 'react';
 
 /**
- * 前端分页：返回当前页的数据与 antd Pagination 的受控属性。
+ * 前端分页：返回当前页的数据与 PaginationBar 的受控属性。
  * 数据变少（筛选、删除）时页码不超过最后一页。
  */
 export function usePagination<T>(items: T[], initialPageSize: number) {

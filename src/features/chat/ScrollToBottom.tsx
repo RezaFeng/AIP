@@ -19,7 +19,7 @@ export function ScrollToBottom({ visible, hasNew, onClick }: Props) {
       tabIndex={visible ? 0 : -1}
       aria-hidden={!visible}
       className={cn(
-        'absolute bottom-4 left-1/2 z-10 -translate-x-1/2 rounded-full shadow-md transition-all duration-150',
+        'absolute bottom-4 left-1/2 z-10 -translate-x-1/2 rounded-full shadow-md transition-[opacity,transform,background-color,border-color,color] duration-150 motion-reduce:translate-y-0 motion-reduce:transition-opacity',
         visible
           ? 'pointer-events-auto translate-y-0 opacity-100'
           : 'pointer-events-none translate-y-2 opacity-0',

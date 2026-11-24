@@ -14,6 +14,7 @@ import {
   Square,
   X,
 } from 'lucide-react';
+import { useShouldReduceMotion } from '@animate-ui/react/utils/motion';
 import { AnimatePresence, motion } from 'motion/react';
 import { useRef, useState, type ChangeEvent, type ClipboardEvent, type KeyboardEvent } from 'react';
 import { useNavigate } from 'react-router';
@@ -243,12 +244,13 @@ export function Composer(props: Props) {
 }
 
 function AttachmentChip({ file, onRemove }: { file: Attachment; onRemove: () => void }) {
+  const reduce = useShouldReduceMotion();
   const chip = (
     <motion.span
-      layout
-      initial={{ opacity: 0, scale: 0.94 }}
-      animate={{ opacity: 1, scale: 1 }}
-      exit={{ opacity: 0, scale: 0.94 }}
+      layout={!reduce}
+      initial={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.94 }}
+      animate={reduce ? { opacity: 1 } : { opacity: 1, scale: 1 }}
+      exit={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.94 }}
       className={cn(
         'inline-flex max-w-[220px] items-center gap-1.5 rounded-md border px-2 py-1 text-xs',
         file.status === 'error'
@@ -257,7 +259,7 @@ function AttachmentChip({ file, onRemove }: { file: Attachment; onRemove: () => 
       )}
     >
       {file.status === 'uploading' ? (
-        <LoaderCircle className="size-3.5 shrink-0 animate-spin text-primary" />
+        <LoaderCircle className="size-3.5 shrink-0 animate-spin text-primary motion-reduce:animate-pulse" />
       ) : (
         <FileTypeIcon name={file.name} size={14} />
       )}

@@ -15,7 +15,10 @@ export function TestStatus({ status, children }: { status: TestStatusKind; child
   if (status === 'testing') {
     return (
       <span className="inline-flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
-        <LoaderCircle className="size-3.5 animate-spin text-primary" aria-hidden="true" />
+        <LoaderCircle
+          className="size-3.5 animate-spin text-primary motion-reduce:animate-pulse"
+          aria-hidden="true"
+        />
         {children}
       </span>
     );

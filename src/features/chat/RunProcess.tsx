@@ -140,7 +140,7 @@ export function RunProcess({ reply }: { reply: Reply }) {
                           className="flex w-full cursor-pointer items-center gap-2 py-0.5 text-left text-xs text-muted-foreground hover:text-foreground"
                         >
                           {active ? (
-                            <LoaderCircle className="size-3.5 shrink-0 animate-spin text-primary" />
+                            <LoaderCircle className="size-3.5 shrink-0 animate-spin text-primary motion-reduce:animate-pulse" />
                           ) : (
                             <StepIcon icon={Brain} hint="思考" />
                           )}
@@ -202,7 +202,7 @@ export function RunProcess({ reply }: { reply: Reply }) {
                 <li key={step.id} className="flex flex-col gap-0.5 py-0.5 text-xs">
                   <div className="flex items-center gap-2">
                     {isRunning ? (
-                      <LoaderCircle className="size-3.5 shrink-0 animate-spin text-primary" />
+                      <LoaderCircle className="size-3.5 shrink-0 animate-spin text-primary motion-reduce:animate-pulse" />
                     ) : isFailed ? (
                       <CircleAlert className="size-3.5 shrink-0 text-[var(--nw-error)]" />
                     ) : (

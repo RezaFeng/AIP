@@ -1,4 +1,3 @@
-@layer theme, base, antd, antdx, components, utilities;
 @import 'tailwindcss';
 @import 'tw-animate-css';
 
@@ -7,8 +6,8 @@
 @source "../../node_modules/@streamdown/cjk/dist/*.js";
 
 /*
- * 南枢冷蓝白设计变量（同时服务 shadcn/ui、Animate UI、assistant-ui 与迁移期 antd）。
- * 原型中 antd token 之外的设计变量（品牌色、阅读宽度等），命名沿用原型变量 nw-*。
+ * 南枢冷蓝白设计变量（服务 Tailwind CSS v4、shadcn/ui、Animate UI 与 assistant-ui）。
+ * 除 shadcn/ui 标准语义变量外，平台扩展视觉变量以 nw-* 命名；
  * nav-active-bg、type-accent 与侧栏选中色一致。
  */
 :root {
@@ -129,7 +128,7 @@
     font-family: var(--font-sans);
     font-size: 14px;
     color: var(--foreground);
-    background: var(--ant-color-bg-container, var(--background));
+    background: var(--background);
     -webkit-font-smoothing: antialiased;
   }
 

@@ -247,7 +247,7 @@ function ImportModelsBody({
                   <div className="relative flex flex-col gap-3">
                     {discovery.isFetching && (
                       <div className="flex items-center justify-center gap-2 rounded-lg border border-border bg-card/80 py-6 text-sm text-muted-foreground">
-                        <LoaderCircle className="size-4 animate-spin text-primary" />
+                        <LoaderCircle className="size-4 animate-spin text-primary motion-reduce:animate-pulse" />
                         正在获取模型列表…
                       </div>
                     )}

@@ -213,7 +213,10 @@ function ConversationIcon({ sessionId, assistant }: { sessionId: string; assista
   }
   if (state) {
     return (
-      <LoaderCircle className="size-4 shrink-0 animate-spin text-primary" aria-label="正在回答" />
+      <LoaderCircle
+        className="size-4 shrink-0 animate-spin text-primary motion-reduce:animate-pulse"
+        aria-label="正在回答"
+      />
     );
   }
   return assistant ? (

@@ -54,7 +54,7 @@ export const TurnNav = memo(function TurnNav({ turns, current, onJump }: Props) 
             onBlur={() => setHovered((curr) => (curr === index ? undefined : curr))}
             aria-label={`跳转到第 ${index + 1} 轮提问`}
             className={cn(
-              'h-1 cursor-pointer rounded-full transition-all duration-150 outline-none focus-visible:ring-2 focus-visible:ring-ring',
+              'h-1 cursor-pointer rounded-full transition-[width,background-color] duration-150 outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-colors',
               index === current
                 ? 'w-5 bg-primary'
                 : 'w-3 bg-border hover:w-4 hover:bg-muted-foreground/60',
