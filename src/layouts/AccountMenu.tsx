@@ -16,13 +16,12 @@ export interface ShellSwitch {
 }
 
 interface Props {
-  collapsed: boolean;
   switchTo?: ShellSwitch;
 }
 
 const roleLabel = { admin: '平台管理员', user: '普通用户' } as const;
 
-export function AccountMenu({ collapsed, switchTo }: Props) {
+export function AccountMenu({ switchTo }: Props) {
   const navigate = useNavigate();
   const signOut = useSignOut();
   const { data: user } = useCurrentUser();
@@ -31,49 +30,34 @@ export function AccountMenu({ collapsed, switchTo }: Props) {
   const name = displayName(user);
 
   return (
-    <div className="border-t border-[var(--sidebar-border)] pt-2">
-      <SidebarMenu>
-        <SidebarMenuItem>
-          <DropdownMenu>
-            <DropdownMenuTrigger
-              render={
-                <SidebarMenuButton
-                  type="button"
-                  size="lg"
-                  data-collapsed={collapsed}
-                  className="px-1.5 group-data-[collapsible=icon]:mx-auto group-data-[collapsible=icon]:size-10!"
-                />
-              }
-            >
-              <Avatar className="size-[30px] shrink-0">
-                <AvatarFallback className="bg-[var(--nw-avatar-bg)] text-xs font-semibold text-[var(--nw-type-accent)]">
-                  {name.slice(0, 1).toUpperCase()}
-                </AvatarFallback>
-              </Avatar>
-              {!collapsed && (
-                <span className="flex min-w-0 flex-col">
-                  <span className="truncate text-sm font-medium text-foreground">{name}</span>
-                  <span className="truncate text-xs text-muted-foreground">
-                    {roleLabel[user.role]}
-                  </span>
-                </span>
-              )}
-            </DropdownMenuTrigger>
-            <DropdownMenuContent side="top" align="start" sideOffset={8} className="min-w-40">
-              {switchTo && (
-                <DropdownMenuItem onClick={() => navigate(switchTo.path)}>
-                  <Repeat className="size-4" />
-                  {switchTo.label}
-                </DropdownMenuItem>
-              )}
-              <DropdownMenuItem onClick={signOut}>
-                <LogOut className="size-4" />
-                退出登录
+    <SidebarMenu>
+      <SidebarMenuItem>
+        <DropdownMenu>
+          <DropdownMenuTrigger render={<SidebarMenuButton type="button" size="lg" />}>
+            <Avatar className="size-8 shrink-0 rounded-lg">
+              <AvatarFallback className="rounded-lg bg-[var(--nw-avatar-bg)] text-xs font-semibold text-[var(--nw-type-accent)]">
+                {name.slice(0, 1).toUpperCase()}
+              </AvatarFallback>
+            </Avatar>
+            <span className="grid flex-1 text-left text-sm leading-tight">
+              <span className="truncate font-medium text-foreground">{name}</span>
+              <span className="truncate text-xs text-muted-foreground">{roleLabel[user.role]}</span>
+            </span>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent side="top" align="start" sideOffset={8} className="min-w-40">
+            {switchTo && (
+              <DropdownMenuItem onClick={() => navigate(switchTo.path)}>
+                <Repeat className="size-4" />
+                {switchTo.label}
               </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </SidebarMenuItem>
-      </SidebarMenu>
-    </div>
+            )}
+            <DropdownMenuItem onClick={signOut}>
+              <LogOut className="size-4" />
+              退出登录
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </SidebarMenuItem>
+    </SidebarMenu>
   );
 }

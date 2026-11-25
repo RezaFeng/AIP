@@ -2,11 +2,13 @@
 
 import { mergeProps } from '@base-ui/react/merge-props';
 import { useRender } from '@base-ui/react/use-render';
+import { Tooltip as SidebarTooltip } from '@animate-ui/react/primitives/base-ui/tooltip';
 import * as SidebarPrimitive from '@animate-ui/react/primitives/sidebar';
 import { cva, type VariantProps } from 'class-variance-authority';
 import { PanelLeftIcon } from 'lucide-react';
 import * as React from 'react';
 import { Button } from '@/components/ui/button';
+import { Separator } from '@/components/ui/separator';
 import {
   Sheet,
   SheetContent,
@@ -14,7 +16,6 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet';
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 
 const SIDEBAR_WIDTH = '16rem';
@@ -39,7 +40,7 @@ function SidebarProvider({
         } as React.CSSProperties
       }
       className={cn(
-        'group/sidebar-wrapper flex h-dvh w-full overflow-hidden bg-background',
+        'group/sidebar-wrapper flex h-dvh w-full overflow-hidden bg-background has-data-[variant=inset]:bg-sidebar',
         className,
       )}
       {...props}
@@ -63,7 +64,7 @@ function Sidebar({
 
   if (collapsible === 'none') {
     return (
-      <div
+      <SidebarPrimitive.Highlight
         data-slot="sidebar"
         className={cn(
           'flex h-full w-(--sidebar-width) shrink-0 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground',
@@ -72,7 +73,7 @@ function Sidebar({
         {...props}
       >
         {children}
-      </div>
+      </SidebarPrimitive.Highlight>
     );
   }
 
@@ -96,7 +97,9 @@ function Sidebar({
             <SheetTitle>导航菜单</SheetTitle>
             <SheetDescription>应用主导航菜单</SheetDescription>
           </SheetHeader>
-          <div className="flex h-full w-full flex-col">{children}</div>
+          <SidebarPrimitive.Highlight className="flex h-full w-full flex-col">
+            {children}
+          </SidebarPrimitive.Highlight>
         </SheetContent>
       </Sheet>
     );
@@ -116,6 +119,7 @@ function Sidebar({
         className={cn(
           'relative h-full w-(--sidebar-width) bg-transparent',
           'group-data-[collapsible=offcanvas]:w-0',
+          'group-data-[side=right]:rotate-180',
           variant === 'floating' || variant === 'inset'
             ? 'group-data-[collapsible=icon]:w-[calc(var(--sidebar-width-icon)+1rem)]'
             : 'group-data-[collapsible=icon]:w-(--sidebar-width-icon)',
@@ -151,13 +155,13 @@ function SidebarTrigger({
   children,
   ...props
 }: React.ComponentProps<typeof Button>) {
-  const { toggleSidebar, state } = useSidebar();
+  const { toggleSidebar, open, openMobile, isMobile } = useSidebar();
 
   return (
     <Button
       data-sidebar="trigger"
       data-slot="sidebar-trigger"
-      data-collapsed={state === 'collapsed'}
+      data-collapsed={!(isMobile ? openMobile : open)}
       variant="ghost"
       size="icon-sm"
       className={cn('text-muted-foreground hover:text-foreground', className)}
@@ -167,8 +171,35 @@ function SidebarTrigger({
       }}
       {...props}
     >
-      {children ?? <PanelLeftIcon className="size-[18px]" />}
+      {children ?? <PanelLeftIcon className="size-4" />}
+      <span className="sr-only">切换导航栏</span>
     </Button>
+  );
+}
+
+function SidebarRail({ className, ...props }: React.ComponentProps<'button'>) {
+  const { toggleSidebar } = useSidebar();
+
+  return (
+    <button
+      type="button"
+      data-sidebar="rail"
+      data-slot="sidebar-rail"
+      aria-label="切换导航栏"
+      tabIndex={-1}
+      onClick={toggleSidebar}
+      title="切换导航栏"
+      className={cn(
+        'absolute inset-y-0 z-20 hidden w-4 -translate-x-1/2 transition-all ease-linear group-data-[side=left]:-right-4 group-data-[side=right]:left-0 after:absolute after:inset-y-0 after:start-1/2 after:w-[2px] hover:after:bg-sidebar-border sm:flex',
+        'in-data-[side=left]:cursor-w-resize in-data-[side=right]:cursor-e-resize',
+        '[[data-side=left][data-state=collapsed]_&]:cursor-e-resize [[data-side=right][data-state=collapsed]_&]:cursor-w-resize',
+        'group-data-[collapsible=offcanvas]:translate-x-0 group-data-[collapsible=offcanvas]:after:left-full hover:group-data-[collapsible=offcanvas]:bg-sidebar',
+        '[[data-side=left][data-collapsible=offcanvas]_&]:-right-2',
+        '[[data-side=right][data-collapsible=offcanvas]_&]:-left-2',
+        className,
+      )}
+      {...props}
+    />
   );
 }
 
@@ -202,6 +233,17 @@ function SidebarFooter({ className, ...props }: React.ComponentProps<'div'>) {
       data-slot="sidebar-footer"
       data-sidebar="footer"
       className={cn('flex flex-col gap-2 p-2', className)}
+      {...props}
+    />
+  );
+}
+
+function SidebarSeparator({ className, ...props }: React.ComponentProps<typeof Separator>) {
+  return (
+    <Separator
+      data-slot="sidebar-separator"
+      data-sidebar="separator"
+      className={cn('mx-2 w-auto bg-sidebar-border', className)}
       {...props}
     />
   );
@@ -272,7 +314,7 @@ function SidebarMenu({ className, ...props }: React.ComponentProps<'ul'>) {
     <ul
       data-slot="sidebar-menu"
       data-sidebar="menu"
-      className={cn('flex w-full min-w-0 flex-col gap-1', className)}
+      className={cn('flex w-full min-w-0 flex-col gap-0.5', className)}
       {...props}
     />
   );
@@ -290,7 +332,7 @@ function SidebarMenuItem({ className, ...props }: React.ComponentProps<'li'>) {
 }
 
 const sidebarMenuButtonVariants = cva(
-  'peer/menu-button group/menu-button flex w-full cursor-pointer items-center gap-2.5 overflow-hidden rounded-md px-2.5 py-2 text-left text-sm text-sidebar-foreground ring-sidebar-ring outline-hidden transition-[width,height,padding] group-has-data-[sidebar=menu-action]/menu-item:pr-8 group-data-[collapsible=icon]:size-8! group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-0! hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 active:bg-sidebar-accent active:text-sidebar-accent-foreground disabled:pointer-events-none disabled:opacity-50 aria-disabled:pointer-events-none aria-disabled:opacity-50 data-open:hover:bg-sidebar-accent data-open:hover:text-sidebar-accent-foreground data-active:bg-sidebar-accent data-active:font-semibold data-active:text-sidebar-accent-foreground [&>svg]:size-[18px] [&>svg]:shrink-0 [&>span:last-child]:truncate',
+  'peer/menu-button group/menu-button flex w-full cursor-pointer items-center gap-2 overflow-hidden rounded-md text-left text-sm text-sidebar-foreground ring-sidebar-ring outline-hidden transition-[width,height,padding] group-has-data-[sidebar=menu-action]/menu-item:pr-8 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 active:bg-sidebar-accent active:text-sidebar-accent-foreground disabled:pointer-events-none disabled:opacity-50 aria-disabled:pointer-events-none aria-disabled:opacity-50 data-popup-open:bg-sidebar-accent data-popup-open:text-sidebar-accent-foreground data-open:hover:bg-sidebar-accent data-open:hover:text-sidebar-accent-foreground data-active:bg-sidebar-accent data-active:font-semibold data-active:text-sidebar-accent-foreground [&_svg]:size-4 [&_svg]:shrink-0 [&>span:last-child]:truncate',
   {
     variants: {
       variant: {
@@ -299,9 +341,10 @@ const sidebarMenuButtonVariants = cva(
           'bg-background shadow-[0_0_0_1px_var(--sidebar-border)] hover:bg-sidebar-accent hover:text-sidebar-accent-foreground hover:shadow-[0_0_0_1px_var(--sidebar-accent)]',
       },
       size: {
-        default: 'h-9 text-sm',
-        sm: 'h-8 text-xs',
-        lg: 'h-12 text-sm group-data-[collapsible=icon]:p-0!',
+        default:
+          'h-8 p-2 text-sm group-data-[collapsible=icon]:size-8 group-data-[collapsible=icon]:p-2',
+        sm: 'h-7 p-2 text-xs group-data-[collapsible=icon]:size-8 group-data-[collapsible=icon]:p-2',
+        lg: 'h-12 p-2 text-sm group-data-[collapsible=icon]:size-8 group-data-[collapsible=icon]:p-0',
       },
     },
     defaultVariants: {
@@ -324,12 +367,13 @@ function SidebarMenuButton({
     isActive?: boolean;
     tooltip?:
       | string
-      | (Omit<React.ComponentProps<typeof TooltipContent>, 'children'> & {
+      | (React.ComponentProps<typeof SidebarTooltip.Popup> & {
           children?: React.ReactNode;
         });
   } & VariantProps<typeof sidebarMenuButtonVariants>) {
   const { isMobile, state } = useSidebar();
 
+  // 有 tooltip 时始终挂载同一套 Tooltip.Trigger，避免折叠/展开时卸载重建按钮 DOM 导致过渡断裂
   const comp = useRender({
     defaultTagName: 'button',
     props: mergeProps<'button'>(
@@ -338,7 +382,7 @@ function SidebarMenuButton({
       },
       props,
     ),
-    render,
+    render: !tooltip ? render : <SidebarTooltip.Trigger render={render} />,
     state: {
       slot: 'sidebar-menu-button',
       sidebar: 'menu-button',
@@ -347,17 +391,32 @@ function SidebarMenuButton({
     },
   });
 
-  if (!tooltip || state !== 'collapsed' || isMobile) {
+  if (!tooltip) {
     return comp;
   }
 
   const tooltipProps = typeof tooltip === 'string' ? { children: tooltip } : tooltip;
 
   return (
-    <Tooltip side="right" sideOffset={8}>
-      <TooltipTrigger asChild>{comp}</TooltipTrigger>
-      <TooltipContent {...tooltipProps} />
-    </Tooltip>
+    <SidebarTooltip.Root disabled={state !== 'collapsed' || isMobile}>
+      {comp}
+      <SidebarTooltip.Portal>
+        <SidebarTooltip.Positioner
+          side="right"
+          align="center"
+          sideOffset={8}
+          className="isolate z-50"
+        >
+          <SidebarTooltip.Popup
+            {...tooltipProps}
+            className={cn(
+              'z-50 w-fit origin-(--transform-origin) rounded-md bg-foreground px-3 py-1.5 text-xs text-balance text-background shadow-md',
+              tooltipProps.className,
+            )}
+          />
+        </SidebarTooltip.Positioner>
+      </SidebarTooltip.Portal>
+    </SidebarTooltip.Root>
   );
 }
 
@@ -375,7 +434,7 @@ function SidebarMenuAction({
     props: mergeProps<'button'>(
       {
         className: cn(
-          'absolute top-1/2 right-1.5 z-10 flex size-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded-md p-0 text-sidebar-foreground/70 ring-sidebar-ring outline-hidden group-data-[collapsible=icon]:hidden hover:bg-background/70 hover:text-sidebar-accent-foreground peer-hover/menu-button:text-sidebar-accent-foreground peer-data-active/menu-button:text-sidebar-accent-foreground focus-visible:ring-2 md:after:hidden [&>svg]:size-3.5 [&>svg]:shrink-0',
+          'absolute top-1.5 right-1 z-10 flex aspect-square w-5 cursor-pointer items-center justify-center rounded-md p-0 text-sidebar-foreground/70 ring-sidebar-ring outline-hidden transition-transform group-data-[collapsible=icon]:hidden hover:bg-background/70 hover:text-sidebar-accent-foreground peer-hover/menu-button:text-sidebar-accent-foreground peer-data-active/menu-button:text-sidebar-accent-foreground focus-visible:ring-2 md:after:hidden [&>svg]:size-3.5 [&>svg]:shrink-0',
           showOnHover &&
             'group-focus-within/menu-item:opacity-100 group-hover/menu-item:opacity-100 peer-data-active/menu-button:text-sidebar-accent-foreground aria-expanded:opacity-100 md:opacity-0',
           className,
@@ -405,6 +464,8 @@ export {
   SidebarMenuButton,
   SidebarMenuItem,
   SidebarProvider,
+  SidebarRail,
+  SidebarSeparator,
   SidebarTrigger,
   useSidebar,
 };
