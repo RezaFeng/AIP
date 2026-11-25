@@ -196,13 +196,16 @@ function ImportModelsBody({
                   <div className="flex flex-wrap items-center gap-3">
                     <span className="text-sm text-foreground">供应商</span>
                     <Select
-                      value={providerId === undefined ? undefined : String(providerId)}
-                      onValueChange={(value) => switchProvider(Number(value))}
+                      value={providerId === undefined ? null : String(providerId)}
+                      items={providers
+                        .filter((p) => p.status === 1)
+                        .map((p) => ({ value: String(p.id), label: p.name }))}
+                      onValueChange={(value) => value && switchProvider(Number(value))}
                     >
                       <SelectTrigger className="w-[220px]">
                         <SelectValue placeholder="选择供应商" />
                       </SelectTrigger>
-                      <SelectContent position="popper">
+                      <SelectContent>
                         {providers
                           .filter((p) => p.status === 1)
                           .map((p) => (

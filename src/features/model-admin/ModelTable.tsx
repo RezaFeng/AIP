@@ -280,17 +280,21 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
         />
         <Select
           value={filters.providerId === undefined ? ALL : String(filters.providerId)}
+          items={[
+            { value: ALL, label: '全部供应商' },
+            ...providers.map((p) => ({ value: String(p.id), label: p.name })),
+          ]}
           onValueChange={(value) =>
             setFilters((prev) => ({
               ...prev,
-              providerId: value === ALL ? undefined : Number(value),
+              providerId: value === ALL || !value ? undefined : Number(value),
             }))
           }
         >
           <SelectTrigger className="w-full sm:w-[150px]" aria-label="按供应商筛选">
             <SelectValue placeholder="全部供应商" />
           </SelectTrigger>
-          <SelectContent position="popper">
+          <SelectContent>
             <SelectItem value={ALL}>全部供应商</SelectItem>
             {providers.map((p) => (
               <SelectItem key={p.id} value={String(p.id)}>
@@ -301,17 +305,22 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
         </Select>
         <Select
           value={filters.status === undefined ? ALL : String(filters.status)}
+          items={[
+            { value: ALL, label: '全部状态' },
+            { value: '1', label: '已启用' },
+            { value: '0', label: '已停用' },
+          ]}
           onValueChange={(value) =>
             setFilters((prev) => ({
               ...prev,
-              status: value === ALL ? undefined : (Number(value) as 0 | 1),
+              status: value === ALL || !value ? undefined : (Number(value) as 0 | 1),
             }))
           }
         >
           <SelectTrigger className="w-full sm:w-[150px]" aria-label="按状态筛选">
             <SelectValue placeholder="全部状态" />
           </SelectTrigger>
-          <SelectContent position="popper">
+          <SelectContent>
             <SelectItem value={ALL}>全部状态</SelectItem>
             <SelectItem value="1">已启用</SelectItem>
             <SelectItem value="0">已停用</SelectItem>
@@ -319,17 +328,21 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
         </Select>
         <Select
           value={filters.type ?? ALL}
+          items={[
+            { value: ALL, label: '全部模型类型' },
+            ...Object.entries(modelTypeLabels).map(([value, label]) => ({ value, label })),
+          ]}
           onValueChange={(value) =>
             setFilters((prev) => ({
               ...prev,
-              type: value === ALL ? undefined : (value as ModelType),
+              type: value === ALL || !value ? undefined : (value as ModelType),
             }))
           }
         >
           <SelectTrigger className="w-full sm:w-[150px]" aria-label="按模型类型筛选">
             <SelectValue placeholder="全部模型类型" />
           </SelectTrigger>
-          <SelectContent position="popper">
+          <SelectContent>
             <SelectItem value={ALL}>全部模型类型</SelectItem>
             {Object.entries(modelTypeLabels).map(([value, label]) => (
               <SelectItem key={value} value={value}>

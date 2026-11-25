@@ -123,7 +123,14 @@ export function PaginationBar({
             </PaginationContent>
           </Pagination>
           {showSizeChanger && (
-            <Select value={String(pageSize)} onValueChange={(val) => onChange(1, Number(val))}>
+            <Select
+              value={String(pageSize)}
+              items={pageSizeOptions.map((option) => ({
+                value: String(option),
+                label: `${option} 条/页`,
+              }))}
+              onValueChange={(val) => val && onChange(1, Number(val))}
+            >
               <SelectTrigger
                 size="sm"
                 aria-label="每页条数"

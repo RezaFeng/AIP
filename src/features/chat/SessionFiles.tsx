@@ -78,23 +78,25 @@ export function SessionFiles(props: Props) {
                   open={isOpen}
                   onOpenChange={(next) => setExpanded((prev) => ({ ...prev, [group.key]: next }))}
                 >
-                  <CollapsibleTrigger asChild>
-                    <button
-                      type="button"
-                      className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-accent"
-                    >
-                      <ChevronDown
-                        className={cn(
-                          'size-3.5 text-muted-foreground transition-transform duration-150',
-                          !isOpen && '-rotate-90',
-                        )}
+                  <CollapsibleTrigger
+                    render={
+                      <button
+                        type="button"
+                        className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-accent"
                       />
-                      <FolderIcon className="size-4 text-[var(--nw-folder)]" />
-                      <span className="flex-1 truncate">{group.title}</span>
-                      <span className="text-[11px] text-[var(--nw-text-tertiary)]">
-                        {group.files.length}
-                      </span>
-                    </button>
+                    }
+                  >
+                    <ChevronDown
+                      className={cn(
+                        'size-3.5 text-muted-foreground transition-transform duration-150',
+                        !isOpen && '-rotate-90',
+                      )}
+                    />
+                    <FolderIcon className="size-4 text-[var(--nw-folder)]" />
+                    <span className="flex-1 truncate">{group.title}</span>
+                    <span className="text-[11px] text-[var(--nw-text-tertiary)]">
+                      {group.files.length}
+                    </span>
                   </CollapsibleTrigger>
                   <CollapsibleContent className="flex flex-col gap-0.5 pl-4 pt-0.5">
                     {group.files.map((file) => {

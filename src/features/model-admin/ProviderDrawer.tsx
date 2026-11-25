@@ -254,7 +254,9 @@ function ProviderDrawerBody({ provider, onClose }: { provider?: Provider; onClos
                 <Select
                   disabled={Boolean(saved)}
                   value={field.value}
+                  items={kinds.map((k) => ({ value: k.kind, label: k.display_name }))}
                   onValueChange={(value) => {
+                    if (!value) return;
                     const nextKind = value as ProviderKind;
                     field.onChange(nextKind);
                     const suggested = kinds.find((k) => k.kind === nextKind)?.suggested_base_url;
@@ -264,7 +266,7 @@ function ProviderDrawerBody({ provider, onClose }: { provider?: Provider; onClos
                   <SelectTrigger id="provider-kind" className="w-full">
                     <SelectValue placeholder="选择接口协议" />
                   </SelectTrigger>
-                  <SelectContent position="popper">
+                  <SelectContent>
                     {kinds.map((k) => (
                       <SelectItem key={k.kind} value={k.kind}>
                         {k.display_name}

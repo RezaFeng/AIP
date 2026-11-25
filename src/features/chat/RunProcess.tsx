@@ -77,51 +77,53 @@ export function RunProcess({ reply }: { reply: Reply }) {
       onOpenChange={(next) => expandable && setExpanded(next)}
       className="rounded-lg border border-border bg-[var(--nw-surface-muted)]"
     >
-      <CollapsibleTrigger asChild>
-        <button
-          type="button"
-          disabled={!expandable}
-          className={cn(
-            'flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-muted-foreground transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring',
-            expandable ? 'cursor-pointer hover:text-foreground' : 'cursor-default',
-          )}
-        >
-          <StepIcon icon={Brain} hint="运行过程" failed={finished && failed > 0} />
-          <span className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
-            {finished ? (
-              <span className="font-medium text-foreground">
-                {phaseLabel(reply, steps, callLabel)}
-                {reply.elapsedMs !== undefined && ` · 用时 ${formatDuration(reply.elapsedMs)}`}
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
-                <ShimmeringText
-                  text={phaseLabel(reply, steps, callLabel)}
-                  color="var(--foreground)"
-                  shimmeringColor="var(--primary)"
-                  duration={1.4}
-                />
-                <span className="text-muted-foreground tabular-nums">
-                  · <SlidingNumber number={elapsed} /> 秒
-                </span>
-                <LoadingDots />
-              </span>
+      <CollapsibleTrigger
+        render={
+          <button
+            type="button"
+            disabled={!expandable}
+            className={cn(
+              'flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-muted-foreground transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring',
+              expandable ? 'cursor-pointer hover:text-foreground' : 'cursor-default',
             )}
-            {calls.length > 0 && (
-              <span className="text-[var(--nw-text-tertiary)]">
-                · 调用 {calls.length} 项能力{failed > 0 && `，${failed} 项失败`}
+          />
+        }
+      >
+        <StepIcon icon={Brain} hint="运行过程" failed={finished && failed > 0} />
+        <span className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
+          {finished ? (
+            <span className="font-medium text-foreground">
+              {phaseLabel(reply, steps, callLabel)}
+              {reply.elapsedMs !== undefined && ` · 用时 ${formatDuration(reply.elapsedMs)}`}
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+              <ShimmeringText
+                text={phaseLabel(reply, steps, callLabel)}
+                color="var(--foreground)"
+                shimmeringColor="var(--primary)"
+                duration={1.4}
+              />
+              <span className="text-muted-foreground tabular-nums">
+                · <SlidingNumber number={elapsed} /> 秒
               </span>
-            )}
-          </span>
-          {expandable && (
-            <ChevronDown
-              className={cn(
-                'size-4 shrink-0 text-muted-foreground transition-transform duration-200',
-                open && 'rotate-180',
-              )}
-            />
+              <LoadingDots />
+            </span>
           )}
-        </button>
+          {calls.length > 0 && (
+            <span className="text-[var(--nw-text-tertiary)]">
+              · 调用 {calls.length} 项能力{failed > 0 && `，${failed} 项失败`}
+            </span>
+          )}
+        </span>
+        {expandable && (
+          <ChevronDown
+            className={cn(
+              'size-4 shrink-0 text-muted-foreground transition-transform duration-200',
+              open && 'rotate-180',
+            )}
+          />
+        )}
       </CollapsibleTrigger>
 
       {expandable && (
@@ -134,28 +136,30 @@ export function RunProcess({ reply }: { reply: Reply }) {
                 return (
                   <li key={step.id}>
                     <Collapsible open={stepOpen} onOpenChange={(next) => toggleStep(step.id, next)}>
-                      <CollapsibleTrigger asChild>
-                        <button
-                          type="button"
-                          className="flex w-full cursor-pointer items-center gap-2 py-0.5 text-left text-xs text-muted-foreground hover:text-foreground"
-                        >
-                          {active ? (
-                            <LoaderCircle className="size-3.5 shrink-0 animate-spin text-primary motion-reduce:animate-pulse" />
-                          ) : (
-                            <StepIcon icon={Brain} hint="思考" />
-                          )}
-                          <span className="flex-1">
-                            {step.startedAt && step.finishedAt
-                              ? `已思考 ${Math.max(1, Math.round((step.finishedAt - step.startedAt) / 1000))} 秒`
-                              : '思考过程'}
-                          </span>
-                          <ChevronDown
-                            className={cn(
-                              'size-3.5 transition-transform duration-200',
-                              stepOpen && 'rotate-180',
-                            )}
+                      <CollapsibleTrigger
+                        render={
+                          <button
+                            type="button"
+                            className="flex w-full cursor-pointer items-center gap-2 py-0.5 text-left text-xs text-muted-foreground hover:text-foreground"
                           />
-                        </button>
+                        }
+                      >
+                        {active ? (
+                          <LoaderCircle className="size-3.5 shrink-0 animate-spin text-primary motion-reduce:animate-pulse" />
+                        ) : (
+                          <StepIcon icon={Brain} hint="思考" />
+                        )}
+                        <span className="flex-1">
+                          {step.startedAt && step.finishedAt
+                            ? `已思考 ${Math.max(1, Math.round((step.finishedAt - step.startedAt) / 1000))} 秒`
+                            : '思考过程'}
+                        </span>
+                        <ChevronDown
+                          className={cn(
+                            'size-3.5 transition-transform duration-200',
+                            stepOpen && 'rotate-180',
+                          )}
+                        />
                       </CollapsibleTrigger>
                       <CollapsibleContent className="pl-5 pt-1.5">
                         <ReasoningText text={step.text} follow={active} />
@@ -170,20 +174,22 @@ export function RunProcess({ reply }: { reply: Reply }) {
                 return (
                   <li key={step.id}>
                     <Collapsible open={stepOpen} onOpenChange={(next) => toggleStep(step.id, next)}>
-                      <CollapsibleTrigger asChild>
-                        <button
-                          type="button"
-                          className="flex w-full cursor-pointer items-center gap-2 py-0.5 text-left text-xs text-muted-foreground hover:text-foreground"
-                        >
-                          <StepIcon icon={MessageSquareText} hint="说明" />
-                          <span className="flex-1">说明</span>
-                          <ChevronDown
-                            className={cn(
-                              'size-3.5 transition-transform duration-200',
-                              stepOpen && 'rotate-180',
-                            )}
+                      <CollapsibleTrigger
+                        render={
+                          <button
+                            type="button"
+                            className="flex w-full cursor-pointer items-center gap-2 py-0.5 text-left text-xs text-muted-foreground hover:text-foreground"
                           />
-                        </button>
+                        }
+                      >
+                        <StepIcon icon={MessageSquareText} hint="说明" />
+                        <span className="flex-1">说明</span>
+                        <ChevronDown
+                          className={cn(
+                            'size-3.5 transition-transform duration-200',
+                            stepOpen && 'rotate-180',
+                          )}
+                        />
                       </CollapsibleTrigger>
                       <CollapsibleContent className="pl-5 pt-1.5">
                         <p className="max-h-48 overflow-y-auto text-xs leading-relaxed whitespace-pre-wrap text-muted-foreground">

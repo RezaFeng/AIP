@@ -30,11 +30,10 @@ export function SegmentedControl<T extends string>({
 }: Props<T>) {
   return (
     <ToggleGroup
-      type="single"
-      value={value}
+      value={[value]}
       aria-label={ariaLabel}
       onValueChange={(next) => {
-        if (next) onChange(next as T);
+        if (next[0]) onChange(next[0] as T);
       }}
       spacing={1}
       className={cn('rounded-md bg-muted p-0.5', block && 'w-full', className)}
@@ -45,7 +44,7 @@ export function SegmentedControl<T extends string>({
           value={option.value}
           disabled={option.disabled}
           className={cn(
-            'cursor-pointer rounded-sm border-0 bg-transparent font-normal text-muted-foreground shadow-none hover:bg-transparent hover:text-foreground data-[state=on]:bg-background data-[state=on]:font-medium data-[state=on]:text-foreground data-[state=on]:shadow-xs',
+            'cursor-pointer rounded-sm border-0 bg-transparent font-normal text-muted-foreground shadow-none hover:bg-transparent hover:text-foreground data-pressed:bg-background data-pressed:font-medium data-pressed:text-foreground data-pressed:shadow-xs',
             block && 'flex-1',
             size === 'sm' ? 'h-7 px-2.5 text-xs' : 'h-8 px-3 text-sm',
           )}

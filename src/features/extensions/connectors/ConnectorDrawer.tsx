@@ -402,15 +402,16 @@ function ToolRow({ tool, remote, busy, locked, onAct, onConfirmReadOnly, onSync 
   const approvalControl = (
     <Select
       value={tool.approval_mode}
+      items={approvalOptions}
       disabled={locked || write || busy === `${tool.id}:approval`}
       onValueChange={(mode) =>
-        void update('approval', { approval_mode: mode as ApprovalMode }, '审批方式已更新')
+        mode && void update('approval', { approval_mode: mode as ApprovalMode }, '审批方式已更新')
       }
     >
       <SelectTrigger size="sm" aria-label="审批方式" className="w-[112px]">
         <SelectValue />
       </SelectTrigger>
-      <SelectContent position="popper">
+      <SelectContent>
         {approvalOptions.map((option) => (
           <SelectItem key={option.value} value={option.value}>
             {option.label}

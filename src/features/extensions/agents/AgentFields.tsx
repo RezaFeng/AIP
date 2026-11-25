@@ -108,8 +108,12 @@ export function BasicFields({
           render={({ field }) => (
             <Select
               disabled={disabled}
-              value={field.value ? String(field.value) : undefined}
-              onValueChange={(value) => field.onChange(Number(value))}
+              value={field.value ? String(field.value) : null}
+              items={models.map((m) => ({
+                value: String(m.id),
+                label: `${m.display_name}${m.notice ? `（${m.notice}）` : ''}`,
+              }))}
+              onValueChange={(value) => value && field.onChange(Number(value))}
             >
               <SelectTrigger
                 id="agent-default-model"
@@ -118,7 +122,7 @@ export function BasicFields({
               >
                 <SelectValue placeholder="选择模型" />
               </SelectTrigger>
-              <SelectContent position="popper">
+              <SelectContent>
                 {models.map((m) => (
                   <SelectItem
                     key={m.id}

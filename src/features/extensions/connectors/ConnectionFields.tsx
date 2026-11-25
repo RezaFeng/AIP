@@ -180,11 +180,16 @@ export function ConnectionFields({ connection, disabled = false }: Props) {
           control={control}
           name="auth"
           render={({ field }) => (
-            <Select disabled={disabled} value={field.value} onValueChange={field.onChange}>
+            <Select
+              disabled={disabled}
+              value={field.value}
+              items={authOptions}
+              onValueChange={(v) => v && field.onChange(v)}
+            >
               <SelectTrigger id="conn-auth" className="w-full">
                 <SelectValue />
               </SelectTrigger>
-              <SelectContent position="popper">
+              <SelectContent>
                 {authOptions.map((option) => (
                   <SelectItem key={option.value} value={option.value}>
                     {option.label}

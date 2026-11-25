@@ -202,12 +202,13 @@ export function ProviderTable({ providers, models, loading, onEdit, onImport }: 
         />
         <Select
           value={health ?? ALL}
+          items={[{ value: ALL, label: '全部连接状态' }, ...healthOptions]}
           onValueChange={(value) => setHealth(value === ALL ? undefined : (value as Health))}
         >
           <SelectTrigger className="w-full sm:w-[150px]" aria-label="按连接状态筛选">
             <SelectValue placeholder="全部连接状态" />
           </SelectTrigger>
-          <SelectContent position="popper">
+          <SelectContent>
             <SelectItem value={ALL}>全部连接状态</SelectItem>
             {healthOptions.map((item) => (
               <SelectItem key={item.value} value={item.value}>
