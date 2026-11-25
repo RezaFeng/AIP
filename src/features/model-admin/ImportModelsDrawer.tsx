@@ -234,7 +234,8 @@ function ImportModelsBody({
                   <Label className="w-fit cursor-pointer gap-2 py-1 font-normal text-foreground">
                     <Checkbox
                       disabled={!selectable.length}
-                      checked={selectAllState}
+                      checked={selectAllState === true}
+                      indeterminate={selectAllState === 'indeterminate'}
                       onCheckedChange={(checked) =>
                         setSelected(checked === true ? selectable.map((m) => m.external_id) : [])
                       }

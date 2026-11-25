@@ -182,7 +182,8 @@ function AddConnectorBody({ onClose }: { onClose: () => void }) {
               {found.length > 0 && (
                 <Label className="cursor-pointer gap-2 font-normal text-foreground">
                   <Checkbox
-                    checked={selectAllState}
+                    checked={selectAllState === true}
+                    indeterminate={selectAllState === 'indeterminate'}
                     onCheckedChange={(checked) =>
                       setSelected(new Set(checked === true ? found.map((t) => t.remote_name) : []))
                     }
