@@ -1,6 +1,6 @@
 import type { AGUIEvent, Message as AguiMessage, RunAgentInput } from '@ag-ui/core';
 import { ApiError, authorizedFetch, request, unwrap, type Page } from './client';
-import { readRunFrames } from './sse';
+import { readRunFrames, readRunStream } from './sse';
 
 export interface Session {
   id: string;
@@ -83,6 +83,27 @@ export interface RunFrame {
   event: AGUIEvent;
 }
 
+export interface RunSummary {
+  id: string;
+  state: RunState;
+  failure_code: string | null;
+}
+
+export interface RunSnapshot {
+  run: RunSummary;
+  resources_complete: boolean;
+  events: RunFrame[];
+  next_after: number;
+  latest_sequence: number;
+  through: number;
+  has_more: boolean;
+}
+
+export type RunStreamEvent =
+  | { kind: 'frame'; frame: RunFrame }
+  | { kind: 'run-state'; run: RunSummary }
+  | { kind: 'resource'; artifactId?: string };
+
 /** 一次 AG-UI 提交返回的事件流。runId 是业务运行 ID（取消、续传使用），after 是本次流开始前的游标。 */
 export interface RunStream {
   runId: string;
@@ -92,7 +113,7 @@ export interface RunStream {
 
 /** forwardedProps 中 y-point 支持的提交选项。 */
 export interface RunOptions {
-  expected_session_version: number;
+  expected_session_version?: number;
   model_id?: number;
   artifact_ids: string[];
   /** 需要提取内容送入模型上下文的附件。 */
@@ -153,17 +174,35 @@ export const agUiApi = {
 };
 
 export const runApi = {
-  cancel: (runId: string) => request<void>(`/runs/${runId}/cancel`, { method: 'POST' }),
+  get: (runId: string, signal?: AbortSignal) =>
+    request<RunSummary>(`/runs/${encodeURIComponent(runId)}`, { signal }),
+  cancel: (runId: string) =>
+    request<RunSummary>(`/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST' }),
+  snapshot: (runId: string, after = 0, through?: number, signal?: AbortSignal) =>
+    request<RunSnapshot>(
+      `/runs/${encodeURIComponent(runId)}/ag-ui/snapshot?after=${after}${
+        through === undefined ? '' : `&through=${through}`
+      }`,
+      { signal },
+    ),
   /** 观察已有运行：从游标之后回放并跟随实时事件，用于刷新页面或断线后恢复。 */
-  async *observe(runId: string, after: number, signal: AbortSignal): AsyncGenerator<RunFrame> {
-    const response = await authorizedFetch(`/runs/${runId}/stream?after=${after}`, {
-      headers: { Accept: 'text/event-stream' },
-      signal,
-    });
-    if (!response.ok || !response.body) {
+  async *observe(
+    runId: string,
+    after: number,
+    signal: AbortSignal,
+  ): AsyncGenerator<RunStreamEvent> {
+    const response = await authorizedFetch(
+      `/runs/${encodeURIComponent(runId)}/stream?after=${after}`,
+      {
+        headers: { Accept: 'text/event-stream' },
+        signal,
+      },
+    );
+    if (!response.ok) await unwrap(response);
+    if (!response.body) {
       throw new ApiError('无法连接运行事件流', response.status, 0);
     }
-    yield* readRunFrames(response.body, runId);
+    yield* readRunStream(response.body, runId);
   },
 };
 

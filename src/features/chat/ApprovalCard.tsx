@@ -1,5 +1,6 @@
 import { ShieldAlert } from 'lucide-react';
 import { useId, useState } from 'react';
+import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { toggled } from '@/utils/set';
@@ -73,6 +74,8 @@ export function ApprovalCard({ approval }: { approval: Approval }) {
     setPending(kind);
     try {
       await decide(decision);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '操作失败，请重试');
     } finally {
       setPending(undefined);
     }

@@ -12,6 +12,16 @@ export interface ChatInput {
 
 type History = Pick<Thread, 'messages' | 'version'>;
 
+const STALE_CONFLICT_REASONS = new Set(['session_version_changed', 'history_mismatch']);
+
+function isStaleConflict(error: unknown): boolean {
+  if (!(error instanceof ApiError && error.status === 409)) return false;
+  const data = error.data as { reason?: unknown } | undefined;
+  return (
+    !data?.reason || (typeof data.reason === 'string' && STALE_CONFLICT_REASONS.has(data.reason))
+  );
+}
+
 function run(
   session: SessionRef,
   { text, modelId, files }: ChatInput,
@@ -19,8 +29,9 @@ function run(
   signal?: AbortSignal,
   messageId?: string,
 ) {
+  const versionCheck = Number.isInteger(history.version) && history.version >= 1;
   const options: RunOptions = {
-    expected_session_version: history.version,
+    ...(versionCheck ? { expected_session_version: history.version } : {}),
     model_id: modelId,
     artifact_ids: files.map((f) => f.id),
     context_artifact_ids: files.filter((f) => f.inContext).map((f) => f.id),
@@ -28,6 +39,7 @@ function run(
     // 用户偏好：本轮每次调用连接器工具前都要求确认（新提问与重新发送统一在这里读取）
     require_mcp_approval: useUiStore.getState().confirmTools,
   };
+  const nextMessage = { id: messageId ?? randomUuid(), role: 'user' as const, content: text };
   return agUiApi.run(
     session.agent_id,
     {
@@ -36,10 +48,7 @@ function run(
       state: {},
       tools: [],
       context: [],
-      messages: [
-        ...history.messages,
-        { id: messageId ?? randomUuid(), role: 'user', content: text },
-      ],
+      messages: versionCheck ? [nextMessage] : [...history.messages, nextMessage],
       forwardedProps: options,
     },
     signal,
@@ -47,11 +56,8 @@ function run(
 }
 
 /**
- * 以 AG-UI 提交一条新消息：y-point 要求带上与服务器逐条一致的完整公开历史与会话版本，否则判为冲突（409）。
- *
- * 读取完整历史在长对话上要数秒，因此优先使用页面已加载的历史（`known`）；
- * 它已过时导致冲突时，重新读取一次再提交。后端改为只校验会话版本后可删除这段重试
- * （y-point issue 见 docs/backend-proposals/agui-history-check.md）。
+ * 以 AG-UI 提交一条新消息：优先带上会话版本并只发送本轮用户消息（avoiding full history rebuild）；
+ * 会话历史/版本已过时导致冲突时，重新读取一次再提交。
  * 返回的事件流可直接消费；关闭连接不会取消后台运行。
  */
 export async function submitMessage(
@@ -64,7 +70,7 @@ export async function submitMessage(
   try {
     return await run(session, input, known, signal, messageId);
   } catch (error) {
-    if (!(error instanceof ApiError && error.status === 409)) throw error;
+    if (!isStaleConflict(error)) throw error;
     return run(session, input, await latest(), signal, messageId);
   }
 }

@@ -276,11 +276,8 @@ function ChatConversation({
           known: { messages: [], version: created.version },
           messageId: questionId,
         });
-        void trackRun(
-          created.id,
-          emptyReply(stream.runId),
-          () => stream.frames,
-          () => Promise.all([cache.refreshSession(created.id), cache.refreshConversations()]),
+        void trackRun(created.id, emptyReply(stream.runId), stream, () =>
+          Promise.all([cache.refreshSession(created.id), cache.refreshConversations()]),
         );
         cache.putSession(created);
         if (!unmountedRef.current) {

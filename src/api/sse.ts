@@ -1,5 +1,5 @@
 import type { AGUIEvent } from '@ag-ui/core';
-import type { RunFrame } from './chat';
+import type { RunFrame, RunStreamEvent, RunSummary } from './chat';
 
 export interface SseMessage {
   id?: string;
@@ -78,14 +78,46 @@ export async function* parseSseStream(
   }
 }
 
-/** 解析 AG-UI SSE：只取标准协议事件（无事件名），游标来自 id「业务运行ID:序号」。 */
+function parseSequence(id: string | undefined, runId: string): number {
+  const prefix = `${runId}:`;
+  const raw = String(id ?? '');
+  if (!raw.startsWith(prefix)) throw new Error('AG-UI 事件标识不匹配');
+  const value = raw.slice(prefix.length);
+  if (!/^[1-9]\d*$/.test(value)) throw new Error('AG-UI 事件游标无效');
+  const sequence = Number(value);
+  if (!Number.isSafeInteger(sequence)) throw new Error('AG-UI 事件游标无效');
+  return sequence;
+}
+
+/** 解析运行 SSE：支持标准协议帧与 y-point.run-state / y-point.resource 持久通知。 */
+export async function* readRunStream(
+  body: ReadableStream<Uint8Array>,
+  runId: string,
+): AsyncGenerator<RunStreamEvent> {
+  for await (const msg of parseSseStream(body)) {
+    if (!msg.data) continue;
+    if (!msg.event || msg.event === 'message') {
+      const sequence = parseSequence(msg.id, runId);
+      yield { kind: 'frame', frame: { sequence, event: JSON.parse(msg.data) as AGUIEvent } };
+      continue;
+    }
+    if (msg.event === 'y-point.run-state') {
+      yield { kind: 'run-state', run: JSON.parse(msg.data) as RunSummary };
+      continue;
+    }
+    if (msg.event === 'y-point.resource') {
+      const payload = JSON.parse(msg.data) as { artifactId?: string };
+      yield { kind: 'resource', artifactId: payload.artifactId };
+    }
+  }
+}
+
+/** 解析 AG-UI POST 响应 SSE：仅取标准协议帧，游标来自 id「业务运行ID:序号」。 */
 export async function* readRunFrames(
   body: ReadableStream<Uint8Array>,
   runId: string,
 ): AsyncGenerator<RunFrame> {
-  for await (const msg of parseSseStream(body)) {
-    if (!msg.data || (msg.event && msg.event !== 'message')) continue;
-    const sequence = Number(String(msg.id ?? '').slice(runId.length + 1));
-    yield { sequence, event: JSON.parse(msg.data) as AGUIEvent };
+  for await (const item of readRunStream(body, runId)) {
+    if (item.kind === 'frame') yield item.frame;
   }
 }

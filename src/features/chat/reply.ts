@@ -6,6 +6,7 @@ import {
   type MessageDetail,
   type RunFrame,
   type RunState,
+  type RunSummary,
   type Thread,
 } from '@/api/chat';
 
@@ -172,6 +173,23 @@ const appendText = (reply: Reply, id: string, delta: string): Reply => ({
   ),
 });
 
+const TIMEOUT_CODES = new Set([
+  'timed_out',
+  'queue_timeout',
+  'execution_timeout',
+  'approval_expired',
+]);
+
+/** 用服务端权威运行状态同步内存状态；脱离等待审批后清空旧审批卡片。 */
+export function applyRunState(reply: Reply, run: RunSummary): Reply {
+  return {
+    ...reply,
+    state: run.state,
+    failureCode: run.failure_code ?? reply.failureCode,
+    approval: run.state === 'waiting_for_approval' ? reply.approval : undefined,
+  };
+}
+
 /** 合并一条实时事件。事件只是预览，运行结束后以公开历史为准。 */
 export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
   if (sequence <= reply.cursor) return reply;
@@ -188,10 +206,15 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
     case EventType.ACTIVITY_SNAPSHOT:
       if (event.activityType === 'y-point.run') {
         const { state } = event.content as { state: RunState };
-        return { ...next, state };
+        return {
+          ...next,
+          state,
+          approval: state === 'waiting_for_approval' ? next.approval : undefined,
+        };
       }
       return isCallActivity(event) ? upsertCall(next, event.messageId, event.content) : next;
     case EventType.REASONING_MESSAGE_START:
+      if (next.steps.some((s) => s.id === event.messageId)) return next;
       return {
         ...next,
         steps: [
@@ -208,6 +231,9 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
       };
     case EventType.TEXT_MESSAGE_START:
       // 新的文本先当作回答预览；若随后发起工具调用，则它只是过程中的说明
+      if (next.steps.some((s) => s.id === event.messageId)) {
+        return { ...next, answerId: event.messageId };
+      }
       return {
         ...next,
         steps: [...next.steps, { kind: 'text', id: event.messageId, text: '' }],
@@ -236,10 +262,19 @@ export function applyFrame(reply: Reply, { sequence, event }: RunFrame): Reply {
         const { actions } = interrupt.metadata as { actions: Approval['actions'] };
         return { ...next, state: 'waiting_for_approval', approval: { id: interrupt.id, actions } };
       }
-      return { ...next, state: outcome?.type === 'cancelled' ? 'cancelled' : 'completed' };
+      return {
+        ...next,
+        state: outcome?.type === 'cancelled' ? 'cancelled' : 'completed',
+        approval: undefined,
+      };
     }
     case EventType.RUN_ERROR:
-      return { ...next, state: 'failed', failureCode: event.code ?? null };
+      return {
+        ...next,
+        state: event.code && TIMEOUT_CODES.has(event.code) ? 'timed_out' : 'failed',
+        failureCode: event.code ?? null,
+        approval: undefined,
+      };
     default:
       return next;
   }
@@ -250,6 +285,7 @@ export const isDelta = ({ event }: RunFrame) =>
   event.type === EventType.TEXT_MESSAGE_CONTENT ||
   event.type === EventType.REASONING_MESSAGE_CONTENT;
 
-/** 本次协议流的最后一个事件：成功、取消、失败，或因审批中断。 */
-export const endsStream = ({ event }: RunFrame) =>
-  event.type === EventType.RUN_FINISHED || event.type === EventType.RUN_ERROR;
+/** 整轮运行是否已到达终态帧（审批中断仅暂停当前协议流，不属于运行终态）。 */
+export const isTerminalFrame = ({ event }: RunFrame) =>
+  event.type === EventType.RUN_ERROR ||
+  (event.type === EventType.RUN_FINISHED && event.outcome?.type !== 'interrupt');

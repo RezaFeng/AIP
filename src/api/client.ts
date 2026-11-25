@@ -19,6 +19,7 @@ export class ApiError extends Error {
     message: string,
     readonly status: number,
     readonly code: number,
+    readonly data?: unknown,
   ) {
     super(message);
   }
@@ -49,6 +50,7 @@ export async function unwrap<T>(response: Response): Promise<T> {
       envelope?.message ?? '网络异常，请稍后重试',
       response.status,
       envelope?.code ?? 0,
+      envelope?.data,
     );
   }
   return envelope.data as T;
