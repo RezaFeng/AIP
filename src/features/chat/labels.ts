@@ -30,7 +30,8 @@ const failureLabels: Record<string, string> = {
   mcp_session_lost: '与连接器的连接已中断，请重新发送',
   tool_error: '工具执行失败，请展开查看失败的调用',
   summary_error: '上下文摘要失败',
-  checkpoint_mismatch: '会话状态不一致，请刷新后重试',
+  // 上一轮执行过写操作后中断时，后端拒绝继续这段对话（y-point issue #7），刷新无效
+  checkpoint_mismatch: '上一轮中断后，这段对话暂时无法继续，请新建对话',
   attachment_unavailable: '附件不可用',
   artifact_required: '需要文件',
   context_window_exceeded: '超出模型上下文窗口，请精简内容或新建对话',
