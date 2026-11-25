@@ -50,8 +50,7 @@ const viewerOptions: ViewerOptions = {
   image: { rotation: false },
 };
 
-const DOCK_SURFACE =
-  'bg-background/92 shadow-[0_6px_24px_rgb(25_42_66/0.12),0_0_0_1px_rgb(25_42_66/0.06)] backdrop-blur-md';
+const DOCK_SURFACE = 'bg-background/92 shadow-[var(--nw-floating-shadow)] backdrop-blur-md';
 
 interface Props {
   file: FileRef;

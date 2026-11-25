@@ -57,16 +57,9 @@ function put(sessionId: string, reply?: Reply, delta = false) {
 export const liveRunOf = (sessionId: string) =>
   pending.has(sessionId) ? pending.get(sessionId) : useLiveRuns.getState().runs[sessionId];
 
-/**
- * 订阅某一轮的实时回复。不是正在进行的那一轮时始终返回 undefined，
- * 因此流式输出时只有正在输出的那条回答重渲染，列表与其他气泡不受影响。
- */
-export const useLiveReply = (sessionId: string, runId: string) =>
-  useLiveRuns((s) => (s.runs[sessionId]?.runId === runId ? s.runs[sessionId] : undefined));
-
 /** 会话是否忙碌：正在提交，或有正在进行的运行（含等待审批）。 */
-export const useRunning = (sessionId: string) =>
-  useLiveRuns((s) => sessionId in s.runs || sessionId in s.submitting);
+export const useRunning = (sessionId?: string) =>
+  useLiveRuns((s) => Boolean(sessionId && (sessionId in s.runs || sessionId in s.submitting)));
 
 /** 同 useRunning，供事件回调中读取最新状态。 */
 export const isBusy = (sessionId: string) =>

@@ -13,6 +13,7 @@ import { toast } from 'sonner';
 import { terminalStates } from '@/api/chat';
 import { CopyActionButton } from '@/components/CopyActionButton';
 import { Alert, AlertTitle } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { formatTime } from '@/utils/format';
 import { useChatActions } from './chatContext';
@@ -41,7 +42,7 @@ export const YPointUserMessage = memo(function YPointUserMessage() {
           <FileChips files={turn.question.attachments} />
         </div>
       )}
-      <div className="max-w-[88%] rounded-2xl rounded-br-xs bg-[var(--nw-primary-subtle)] px-4 py-2.5 text-sm leading-[1.7] break-words whitespace-pre-wrap text-foreground md:max-w-[80%]">
+      <div className="max-w-[88%] rounded-2xl rounded-br-xs bg-[var(--nw-primary-subtle)] px-4 py-2 text-sm leading-relaxed break-words whitespace-pre-wrap text-foreground md:max-w-[80%]">
         <MessagePrimitive.Parts />
       </div>
       {turn && <QuestionActions turn={turn} />}
@@ -117,6 +118,8 @@ const AnswerHeader = memo(function AnswerHeader() {
   );
 });
 
+const ACTION_BUTTON_CLASS = 'size-7 text-muted-foreground hover:text-foreground';
+
 /** 提问的操作：发送时间、复制、编辑后重新发送。 */
 const QuestionActions = memo(function QuestionActions({ turn }: { turn: Turn }) {
   return (
@@ -129,16 +132,18 @@ const QuestionActions = memo(function QuestionActions({ turn }: { turn: Turn }) 
           {formatTime(turn.question.createTime)}
         </time>
       )}
-      <div className="flex items-center gap-0.5">
+      <div className="flex items-center gap-1">
         <CopyActionButton text={turn.question.content} />
         <Tooltip>
           <ActionBarPrimitive.Edit asChild>
             <TooltipTrigger
               render={
-                <button
+                <Button
                   type="button"
+                  variant="ghost"
+                  size="icon-xs"
                   aria-label="编辑后重新发送"
-                  className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-40"
+                  className={ACTION_BUTTON_CLASS}
                 />
               }
             >
@@ -160,16 +165,18 @@ const AnswerActions = memo(function AnswerActions({ reply }: { reply: Reply }) {
       hideWhenRunning
       className="flex min-h-7 flex-wrap items-center gap-3 opacity-0 transition-opacity group-last:opacity-100 group-focus-within:opacity-100 group-hover:opacity-100"
     >
-      <div className="flex items-center gap-0.5">
+      <div className="flex items-center gap-1">
         <CopyActionButton text={answerOf(reply)} />
         <Tooltip>
           <ActionBarPrimitive.Reload asChild>
             <TooltipTrigger
               render={
-                <button
+                <Button
                   type="button"
+                  variant="ghost"
+                  size="icon-xs"
                   aria-label="重新生成"
-                  className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-40"
+                  className={ACTION_BUTTON_CLASS}
                 />
               }
             >
@@ -181,11 +188,13 @@ const AnswerActions = memo(function AnswerActions({ reply }: { reply: Reply }) {
         <Tooltip>
           <TooltipTrigger
             render={
-              <button
+              <Button
                 type="button"
+                variant="ghost"
+                size="icon-xs"
                 aria-label="有帮助"
                 onClick={feedback}
-                className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                className={ACTION_BUTTON_CLASS}
               />
             }
           >
@@ -196,11 +205,13 @@ const AnswerActions = memo(function AnswerActions({ reply }: { reply: Reply }) {
         <Tooltip>
           <TooltipTrigger
             render={
-              <button
+              <Button
                 type="button"
+                variant="ghost"
+                size="icon-xs"
                 aria-label="待改进"
                 onClick={feedback}
-                className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                className={ACTION_BUTTON_CLASS}
               />
             }
           >

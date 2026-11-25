@@ -22,8 +22,7 @@ import { useLiveRuns } from './liveRuns';
 import { answerOf, processSteps, type Reply, type Turn } from './reply';
 import type { ChatInput } from './submit';
 
-export type ChatEntry =
-  { kind: 'user'; turn: Turn } | { kind: 'assistant'; turn: Turn; reply: Reply };
+type ChatEntry = { kind: 'user'; turn: Turn } | { kind: 'assistant'; turn: Turn; reply: Reply };
 
 export interface ProcessPartData {
   reply: Reply;
@@ -38,6 +37,10 @@ export interface ArtifactsPartData {
   files: FileRef[];
 }
 
+interface YPointAttachmentAdapter extends AttachmentAdapter {
+  reset: () => void;
+}
+
 function attachmentTypeOf(file: File): PendingAttachment['type'] {
   if (file.type.startsWith('image/')) return 'image';
   if (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf'))
@@ -45,11 +48,7 @@ function attachmentTypeOf(file: File): PendingAttachment['type'] {
   return 'file';
 }
 
-export interface YPointAttachmentAdapter extends AttachmentAdapter {
-  reset: () => void;
-}
-
-export function createYPointAttachmentAdapter(maxFiles = MAX_FILES): YPointAttachmentAdapter {
+function createYPointAttachmentAdapter(maxFiles = MAX_FILES): YPointAttachmentAdapter {
   const uploaded = new Map<string, Artifact>();
   const activeIds = new Set<string>();
 
@@ -124,7 +123,7 @@ export function createYPointAttachmentAdapter(maxFiles = MAX_FILES): YPointAttac
  * 构建供 assistant-ui 消费的扁平消息序列：
  * 已完成的历史轮次通过 WeakMap 按 Turn 引用缓存，流式 50ms 刷新时只重算正在生成的那一轮。
  */
-export function buildChatEntries(
+function buildChatEntries(
   turns: Turn[],
   liveReply: Reply | undefined,
   cache?: WeakMap<Turn, readonly [ChatEntry, ChatEntry]>,
@@ -158,7 +157,7 @@ export function buildChatEntries(
 }
 
 /** 将 y-point 的提问/回答条目映射为 assistant-ui ThreadMessageLike。 */
-export function convertChatEntry(entry: ChatEntry): ThreadMessageLike {
+function convertChatEntry(entry: ChatEntry): ThreadMessageLike {
   if (entry.kind === 'user') {
     const { turn } = entry;
     const createdAt = turn.question.createTime ? new Date(turn.question.createTime) : undefined;
@@ -218,11 +217,11 @@ export function convertChatEntry(entry: ChatEntry): ThreadMessageLike {
   };
 }
 
-/** 从 assistant-ui Composer 提交的消息与已上传附件提取 y-point 发送参数。 */
-export function extractAppendInput(
+/** 一次遍历提取提交参数与乐观展示所需的附件列表。 */
+function extractAppendPayload(
   msg: Pick<AppendMessage, 'content' | 'attachments'>,
   modelId: number | undefined,
-): ChatInput {
+): { input: ChatInput; attachments: FileRef[] } {
   const text = msg.content
     .filter((part): part is { type: 'text'; text: string } => part.type === 'text')
     .map((part) => part.text)
@@ -232,33 +231,27 @@ export function extractAppendInput(
     toast.warning('请输入提问内容');
     throw new Error('请输入提问内容');
   }
-  const files = (msg.attachments ?? []).flatMap((attachment) => {
-    const part = attachment.content.find((c) => c.type === 'file');
-    if (!part || typeof part.data !== 'string') return [];
-    const mimeType = typeof part.mimeType === 'string' ? part.mimeType : '';
-    return [{ id: part.data, inContext: !mimeType.startsWith('image/') }];
-  });
-  return { text, modelId, files };
-}
 
-/** 从已完成上传的附件构建乐观展示用的 FileRef 列表。 */
-export function extractOptimisticAttachments(msg: Pick<AppendMessage, 'attachments'>): FileRef[] {
-  return (msg.attachments ?? []).flatMap((attachment) => {
+  const files: ChatInput['files'] = [];
+  const attachments: FileRef[] = [];
+  for (const attachment of msg.attachments ?? []) {
     const part = attachment.content.find((c) => c.type === 'file');
-    if (!part || typeof part.data !== 'string') return [];
+    if (!part || typeof part.data !== 'string') continue;
     const mediaType =
       (typeof part.mimeType === 'string' ? part.mimeType : attachment.contentType) ?? '';
-    return [
-      {
-        artifact_id: part.data,
-        filename: part.filename ?? attachment.name ?? '附件',
-        media_type: mediaType,
-        byte_size: attachment.file?.size ?? 0,
-        available: true,
-        included_in_context: !mediaType.startsWith('image/'),
-      },
-    ];
-  });
+    const inContext = !mediaType.startsWith('image/');
+    files.push({ id: part.data, inContext });
+    attachments.push({
+      artifact_id: part.data,
+      filename: part.filename ?? attachment.name ?? '附件',
+      media_type: mediaType,
+      byte_size: attachment.file?.size ?? 0,
+      available: true,
+      included_in_context: inContext,
+    });
+  }
+
+  return { input: { text, modelId, files }, attachments };
 }
 
 interface Options {
@@ -311,8 +304,10 @@ export function useYPointRuntime({
     convertMessage: convertChatEntry,
     adapters: { attachments },
     onNew: async (msg) => {
-      const input = extractAppendInput(msg, modelIdRef.current ?? undefined);
-      const optimisticFiles = extractOptimisticAttachments(msg);
+      const { input, attachments: optimisticFiles } = extractAppendPayload(
+        msg,
+        modelIdRef.current ?? undefined,
+      );
       attachments.reset();
       try {
         await onNewRef.current(input, optimisticFiles);

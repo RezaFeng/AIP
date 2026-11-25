@@ -1,6 +1,5 @@
 import { EventType, type ActivityMessage, type Message as AguiMessage } from '@ag-ui/core';
 import {
-  terminalStates,
   type CallKind,
   type CallStatus,
   type FileRef,
@@ -91,10 +90,6 @@ export const answerOf = (reply: Reply) => {
   const step = reply.steps.find((s) => s.id === reply.answerId);
   return step?.kind === 'text' ? step.text : '';
 };
-
-/** 尚无任何可展示内容时显示等待动画。 */
-export const isWaiting = (reply: Reply) =>
-  !terminalStates.has(reply.state) && reply.steps.length === 0 && !reply.approval;
 
 /** 过程中展示的步骤：不含作为回答的文本，也不含空文本（仅承载工具调用的助手消息）。 */
 export const processSteps = (reply: Reply) =>

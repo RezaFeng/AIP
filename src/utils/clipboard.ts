@@ -1,10 +1,10 @@
 /** 检测浏览器是否处于支持异步剪贴板写入的安全上下文。 */
-export function hasClipboardApi(): boolean {
+function hasClipboardApi(): boolean {
   return typeof navigator !== 'undefined' && Boolean(navigator.clipboard?.writeText);
 }
 
 /** 在非安全上下文（如局域网明文 HTTP）下 navigator.clipboard 不可用时，回退到选区复制。 */
-export function copyViaSelection(text: string): boolean {
+function copyViaSelection(text: string): boolean {
   if (typeof document === 'undefined' || !text) return false;
   // 若当前焦点位于弹窗内部，需把临时节点挂到弹窗内，避免 inert / 焦点陷阱阻断选中
   const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;

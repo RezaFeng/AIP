@@ -27,7 +27,7 @@ import {
 } from 'streamdown';
 import { CopyActionButton } from '@/components/CopyActionButton';
 import { Skeleton } from '@/components/ui/skeleton';
-import { MarkdownTable } from './MarkdownTable';
+import { MarkdownTable, withoutNode } from './MarkdownTable';
 
 const MermaidBlock = lazy(() =>
   import('./MermaidBlock').then((m) => ({ default: m.MermaidBlock })),
@@ -82,12 +82,6 @@ function extractCodeText(children: ReactNode): string {
     return extractCodeText(children.props.children);
   }
   return '';
-}
-
-function withoutNode<T extends Record<string, unknown>>(props: T): Omit<T, 'node'> {
-  const copy = { ...props };
-  delete copy.node;
-  return copy;
 }
 
 function CodeWithMermaid({ className, children, node, ...props }: CodeProps) {

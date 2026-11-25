@@ -1,12 +1,5 @@
 import { Check, Copy, Maximize2, X } from 'lucide-react';
-import {
-  useContext,
-  useEffect,
-  useRef,
-  useState,
-  type ComponentPropsWithoutRef,
-  type RefObject,
-} from 'react';
+import { useContext, useRef, useState, type ComponentPropsWithoutRef, type RefObject } from 'react';
 import { toast } from 'sonner';
 import {
   extractTableDataFromElement,
@@ -28,13 +21,19 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { useCopyState } from '@/hooks/useCopyState';
 import { cn } from '@/lib/utils';
 import { copyTableContent } from '@/utils/clipboard';
 
 type TableProps = ComponentPropsWithoutRef<'table'> & ExtraProps;
 type TableFormat = 'md' | 'csv' | 'tsv';
 
-const COPY_RESET_MS = 2000;
+/** 过滤 hast 传入的 `node` 元数据，避免作为 DOM 属性透传到原生元素上。 */
+export function withoutNode<T extends Record<string, unknown>>(props: T): Omit<T, 'node'> {
+  const copy = { ...props };
+  delete copy.node;
+  return copy;
+}
 
 function resolveTableConfig(controls: StreamdownContextType['controls']) {
   const tableControl = typeof controls === 'object' ? controls.table : controls;
@@ -64,12 +63,9 @@ function TableCopyMenu({
   csvSeparator: CSVSeparator;
   disabled: boolean;
 }) {
-  const [copied, setCopied] = useState(false);
-  const timerRef = useRef<number | undefined>(undefined);
+  const { copied, runCopy } = useCopyState(2000);
 
-  useEffect(() => () => window.clearTimeout(timerRef.current), []);
-
-  const handleCopy = async (format: TableFormat) => {
+  const handleCopy = (format: TableFormat) => {
     const tableEl = tableRef.current;
     if (!tableEl) return;
     const data = extractTableDataFromElement(tableEl);
@@ -80,15 +76,10 @@ function TableCopyMenu({
           ? tableDataToTSV(data)
           : tableDataToMarkdown(data);
 
-    const ok = await copyTableContent(formatted, tableEl.outerHTML);
-    if (!ok) {
-      toast.error('复制失败，请手动选中复制');
-      return;
-    }
-    setCopied(true);
-    toast.success('已复制');
-    window.clearTimeout(timerRef.current);
-    timerRef.current = window.setTimeout(() => setCopied(false), COPY_RESET_MS);
+    void runCopy(
+      () => copyTableContent(formatted, tableEl.outerHTML),
+      () => toast.success('已复制'),
+    );
   };
 
   return (
@@ -104,7 +95,7 @@ function TableCopyMenu({
                   variant="ghost"
                   size="icon-xs"
                   disabled={disabled}
-                  aria-label="复制表格"
+                  aria-label={copied ? '已复制' : '复制表格'}
                   className="text-muted-foreground hover:text-foreground"
                 />
               }
@@ -120,9 +111,9 @@ function TableCopyMenu({
         <TooltipContent>{copied ? '已复制' : '复制表格'}</TooltipContent>
       </Tooltip>
       <DropdownMenuContent align="end" className="min-w-28">
-        <DropdownMenuItem onClick={() => void handleCopy('md')}>Markdown</DropdownMenuItem>
-        <DropdownMenuItem onClick={() => void handleCopy('csv')}>CSV</DropdownMenuItem>
-        <DropdownMenuItem onClick={() => void handleCopy('tsv')}>TSV</DropdownMenuItem>
+        <DropdownMenuItem onClick={() => handleCopy('md')}>Markdown</DropdownMenuItem>
+        <DropdownMenuItem onClick={() => handleCopy('csv')}>CSV</DropdownMenuItem>
+        <DropdownMenuItem onClick={() => handleCopy('tsv')}>TSV</DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
   );
@@ -135,9 +126,7 @@ export function MarkdownTable({ className, children, ...rest }: TableProps) {
   const fullscreenTableRef = useRef<HTMLTableElement>(null);
   const [fullscreen, setFullscreen] = useState(false);
 
-  const tableProps = { ...rest };
-  delete tableProps.node;
-
+  const tableProps = withoutNode(rest);
   const { showCopy, showDownload, showFullscreen, csvSeparator } = resolveTableConfig(controls);
   const showToolbar = showCopy || showDownload || showFullscreen;
   const maxHeightStyle =

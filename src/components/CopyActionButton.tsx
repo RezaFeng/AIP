@@ -1,8 +1,8 @@
 import { CopyButton, CopyButtonIcon } from '@animate-ui/react/primitives/buttons/copy';
 import { Check, Copy } from 'lucide-react';
-import { useEffect, useRef, useState, type MouseEvent } from 'react';
-import { toast } from 'sonner';
+import type { MouseEvent } from 'react';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { useCopyState } from '@/hooks/useCopyState';
 import { cn } from '@/lib/utils';
 import { copyText } from '@/utils/clipboard';
 
@@ -12,28 +12,15 @@ interface Props {
   className?: string;
 }
 
-const COPY_RESET_MS = 3000;
-
 /** 带图标平滑切换的复制按钮，支持局域网明文 HTTP 选区复制回退。 */
 export function CopyActionButton({ text, label = '复制', className }: Props) {
-  const [copied, setCopied] = useState(false);
-  const timerRef = useRef<number | undefined>(undefined);
-
-  useEffect(() => () => window.clearTimeout(timerRef.current), []);
+  const { copied, runCopy } = useCopyState(3000);
 
   const handleClick = (event: MouseEvent<HTMLButtonElement>) => {
     // 统一走 copyText（Clipboard API 失败时自动回退选区复制），避免内置写入在非安全上下文抛错
     event.preventDefault();
     if (!text) return;
-    void copyText(text).then((ok) => {
-      if (!ok) {
-        toast.error('复制失败，请手动选中复制');
-        return;
-      }
-      setCopied(true);
-      window.clearTimeout(timerRef.current);
-      timerRef.current = window.setTimeout(() => setCopied(false), COPY_RESET_MS);
-    });
+    void runCopy(() => copyText(text));
   };
 
   return (

@@ -6,7 +6,7 @@ import { useChatCache } from './queries';
 import { resumeRun, submitMessage, type ApprovalDecision, type ChatInput } from './submit';
 
 /**
- * 当前会话的运行操作：提交、审批与停止。实时回复不经过这里，由正在输出的气泡自行订阅（useLiveReply）。
+ * 当前会话的运行操作：提交、审批与停止。实时回复由正在输出的气泡与实时运行状态订阅。
  * 页面打开时若最后一轮尚未结束（含等待审批）且未在跟随，从头回放并跟随；
  * 运行结束后刷新公开历史并清空实时状态（跟随在后台进行，见 liveRuns）。
  * 返回的操作引用稳定（读取最新状态而不是闭包），便于下发给消息气泡。

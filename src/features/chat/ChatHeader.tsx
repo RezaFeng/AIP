@@ -1,5 +1,5 @@
 import { Ellipsis, Menu, PanelRightOpen, Search } from 'lucide-react';
-import type { ReactNode } from 'react';
+import { Fragment, type ReactNode } from 'react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import {
@@ -65,7 +65,7 @@ export function ChatHeader({ title, menu, onOpenFiles, fileCount = 0, bordered =
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
               {menu.map((item, idx) => (
-                <div key={item.key}>
+                <Fragment key={item.key}>
                   {item.destructive && idx > 0 && <DropdownMenuSeparator />}
                   <DropdownMenuItem
                     variant={item.destructive ? 'destructive' : 'default'}
@@ -73,7 +73,7 @@ export function ChatHeader({ title, menu, onOpenFiles, fileCount = 0, bordered =
                   >
                     {item.label}
                   </DropdownMenuItem>
-                </div>
+                </Fragment>
               ))}
             </DropdownMenuContent>
           </DropdownMenu>

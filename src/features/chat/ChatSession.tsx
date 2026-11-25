@@ -1,21 +1,11 @@
 import { AssistantRuntimeProvider } from '@assistant-ui/react';
-import { spring, useShouldReduceMotion, useTempoTransition } from '@animate-ui/react/utils/motion';
-import { AlertTriangle, MessageSquareOff, Sparkles } from 'lucide-react';
-import { AnimatePresence, motion } from 'motion/react';
-import {
-  createContext,
-  useCallback,
-  useContext,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from 'react';
+import { AlertTriangle, MessageSquareOff } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router';
 import { toast } from 'sonner';
 import { sessionApi, terminalStates, type FileRef, type Session } from '@/api/chat';
 import { breakpoints } from '@/app/breakpoints';
-import { Thread, type ThreadComponents } from '@/components/assistant-ui/elements/thread.aui';
+import { Thread } from '@/components/assistant-ui/elements/thread.aui';
 import { EmptyState } from '@/components/EmptyState';
 import { Button } from '@/components/ui/button';
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from '@/components/ui/resizable';
@@ -24,16 +14,13 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { useUiStore } from '@/layouts/uiStore';
 import { randomUuid } from '@/utils/id';
-import { ApprovalCard } from './ApprovalCard';
-import { isAssistant } from './assistant';
 import { ChatActionsContext, type ChatActions } from './chatContext';
 import { ChatHeader } from './ChatHeader';
-import { ComposerStartControls } from './Composer';
+import { ChatComposerContext, THREAD_COMPONENTS, type ChatComposerState } from './ChatThreadSlots';
 import { useConversationMenu } from './conversationActions';
 import { downloadFile } from './download';
 import { isBusy, trackRun, useLiveRuns, useRunning } from './liveRuns';
-import { YPointAssistantMessage, YPointUserMessage } from './MessageList';
-import { ModelPicker, type ModelOption } from './ModelPicker';
+import type { ModelOption } from './ModelPicker';
 import {
   useAvailableModels,
   useChatAgents,
@@ -41,10 +28,8 @@ import {
   useSession,
   useSessionModels,
   useTurns,
-  type AgentSummary,
 } from './queries';
-import { emptyReply, type Approval, type Turn } from './reply';
-import { ScrollToBottom } from './ScrollToBottom';
+import { emptyReply, type Turn } from './reply';
 import { SessionFiles } from './SessionFiles';
 import { submitMessage, type ChatInput } from './submit';
 import { TurnNav } from './TurnNav';
@@ -63,101 +48,6 @@ const BOTTOM_THRESHOLD = 80;
 
 /** 提问顶部越过视口顶部下方这段距离，即视为进入该轮（跳转后提问停在顶部，正好落在线内）。 */
 const CURRENT_OFFSET = 96;
-
-interface ChatComposerState {
-  agent?: AgentSummary;
-  models: ModelOption[];
-  modelId?: number;
-  onModelChange: (id: number) => void;
-  running: boolean;
-  isNewChat: boolean;
-  pendingApproval?: Approval;
-}
-
-const ChatComposerContext = createContext<ChatComposerState>({
-  models: [],
-  onModelChange: () => undefined,
-  running: false,
-  isNewChat: false,
-});
-
-function ChatWelcome() {
-  const { agent, isNewChat } = useContext(ChatComposerContext);
-  if (!isNewChat || !agent) return null;
-
-  return (
-    <div className="mb-6 flex flex-col items-center gap-3 px-2 text-center">
-      <h2 className="flex max-w-full items-center justify-center gap-2 text-xl font-semibold text-foreground sm:gap-2.5 sm:text-2xl">
-        <Sparkles className="size-6 shrink-0 text-primary sm:size-7" />
-        <span>{isAssistant(agent) ? '嗨，我是你的专属AI' : agent.name}</span>
-      </h2>
-      {!isAssistant(agent) && (agent.welcome_message || agent.description) && (
-        <p className="max-w-lg text-sm text-muted-foreground">
-          {agent.welcome_message || agent.description}
-        </p>
-      )}
-    </div>
-  );
-}
-
-function SessionScrollToBottom() {
-  const { running } = useContext(ChatComposerContext);
-  return <ScrollToBottom hasNew={running} />;
-}
-
-function SessionComposerTop() {
-  const { pendingApproval } = useContext(ChatComposerContext);
-  const reduce = useShouldReduceMotion();
-  const popTransition = useTempoTransition(spring.pop);
-
-  return (
-    <AnimatePresence initial={false}>
-      {pendingApproval && (
-        <motion.div
-          key={pendingApproval.id}
-          initial={reduce ? { opacity: 0 } : { opacity: 0, y: 10, scale: 0.985 }}
-          animate={reduce ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
-          exit={reduce ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.985 }}
-          transition={popTransition}
-          className="relative z-10 mb-2.5 origin-bottom"
-        >
-          <ApprovalCard approval={pendingApproval} />
-        </motion.div>
-      )}
-    </AnimatePresence>
-  );
-}
-
-function SessionComposerStart() {
-  const { agent, isNewChat } = useContext(ChatComposerContext);
-  if (!agent) return null;
-  return <ComposerStartControls agent={agent} showWorkspace={isNewChat} />;
-}
-
-function SessionComposerEnd() {
-  const { agent, models, modelId, onModelChange, running } = useContext(ChatComposerContext);
-  if (!agent) return null;
-  return (
-    <ModelPicker
-      agent={agent}
-      models={models}
-      modelId={modelId}
-      onModelChange={onModelChange}
-      disabled={running}
-    />
-  );
-}
-
-/** 保持引用稳定，避免父组件重渲染导致 Thread 消息子树重挂载。 */
-const THREAD_COMPONENTS: ThreadComponents = {
-  Welcome: ChatWelcome,
-  UserMessage: YPointUserMessage,
-  AssistantMessage: YPointAssistantMessage,
-  ScrollToBottom: SessionScrollToBottom,
-  ComposerTop: SessionComposerTop,
-  ComposerActionStart: SessionComposerStart,
-  ComposerActionEnd: SessionComposerEnd,
-};
 
 interface ViewState {
   lastSessionId: string | undefined;
@@ -327,15 +217,14 @@ function ChatConversation({
 
   const effectiveSessionId = effectiveSession?.id;
   // 只订阅“是否在运行”、实时运行 ID 与当前待审批中断：实时回复由对应回答按轮次更新
-  const liveRunning = useRunning(effectiveSessionId ?? '');
+  const liveRunning = useRunning(effectiveSessionId);
   const liveRunId = useLiveRuns((s) =>
     effectiveSessionId ? s.runs[effectiveSessionId]?.runId : undefined,
   );
   const pendingApproval = useLiveRuns((s) =>
     effectiveSessionId ? s.runs[effectiveSessionId]?.approval : undefined,
   );
-  const running =
-    Boolean(effectiveSessionId && liveRunning) || Boolean(activeDraft && !activeDraft.session);
+  const running = liveRunning || Boolean(activeDraft && !activeDraft.session);
 
   const isNewChat = !effectiveSession && !activeDraft;
   const uploads = uniqueFiles(history.flatMap((t) => t.question.attachments));
@@ -582,20 +471,24 @@ function ChatConversation({
     </section>
   );
 
-  const files = (
-    <SessionFiles
-      title={effectiveSession?.title ?? activeDraft?.title ?? ''}
-      uploads={uploads}
-      generated={generated}
-      selectedId={tabs.activeFileId}
-      refreshing={turns.isFetching}
-      onRefresh={() => effectiveSession && cache.refreshSession(effectiveSession.id)}
-      onPreview={actions.previewFile}
+  const renderWorkspace = () => (
+    <Workspace
+      tabs={tabs}
+      files={
+        <SessionFiles
+          title={effectiveSession?.title ?? activeDraft?.title ?? ''}
+          uploads={uploads}
+          generated={generated}
+          selectedId={tabs.activeFileId}
+          refreshing={turns.isFetching}
+          onRefresh={() => effectiveSession && cache.refreshSession(effectiveSession.id)}
+          onPreview={actions.previewFile}
+          onDownload={actions.downloadFile}
+        />
+      }
       onDownload={actions.downloadFile}
     />
   );
-
-  const workspace = <Workspace tabs={tabs} files={files} onDownload={actions.downloadFile} />;
 
   return (
     <AssistantRuntimeProvider runtime={runtime}>
@@ -624,7 +517,7 @@ function ChatConversation({
                       workspaceWidthRef.current = size.inPixels;
                     }}
                   >
-                    {workspace}
+                    {renderWorkspace()}
                   </ResizablePanel>
                 </>
               )}
@@ -644,11 +537,11 @@ function ChatConversation({
                         : 'w-full max-w-full gap-0 p-0 sm:max-w-full'
                     }
                   >
-                    <SheetTitle className="sr-only">会话工作区</SheetTitle>
+                    <SheetTitle className="sr-only">对话工作区</SheetTitle>
                     <SheetDescription className="sr-only">
                       查看和预览当前对话的文件与交付物
                     </SheetDescription>
-                    {workspace}
+                    {renderWorkspace()}
                   </SheetContent>
                 </Sheet>
               )}

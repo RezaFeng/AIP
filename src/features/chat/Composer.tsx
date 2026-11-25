@@ -131,7 +131,7 @@ export function ComposerStartControls({
 }
 
 /** “+”菜单：附件与 AI员工可用；技能/连接器只读展示当前 AI员工的配置；其余为占位。 */
-export const ComposerPlusMenu = memo(function ComposerPlusMenu({
+const ComposerPlusMenu = memo(function ComposerPlusMenu({
   agent,
   onPickFiles,
   showWorkspace,

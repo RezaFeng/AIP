@@ -1,11 +1,7 @@
-'use client';
-
-import { useAui, useAuiState } from '@assistant-ui/react';
+import { useAuiState } from '@assistant-ui/react';
 import { useAttachmentSrc } from '@/hooks/use-attachment-src';
 
 export function useAttachmentState() {
-  const aui = useAui();
-  const isComposer = aui.attachment.source !== 'message';
   const src = useAttachmentSrc();
 
   const isImage = useAuiState((s) => s.attachment.type === 'image');
@@ -25,8 +21,6 @@ export function useAttachmentState() {
     }
   });
 
-  // An attachment on a submission is still being prepared, whether or not the
-  // adapter reports progress while it uploads.
   const uploadState = useAuiState((s) =>
     s.attachment.status.type === 'incomplete' && s.attachment.status.reason === 'error'
       ? 'error'
@@ -45,7 +39,6 @@ export function useAttachmentState() {
   );
 
   return {
-    isComposer,
     src,
     isImage,
     name,
