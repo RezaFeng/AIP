@@ -47,6 +47,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { useUiStore } from '@/layouts/uiStore';
 import { cn } from '@/lib/utils';
+import { randomUuid } from '@/utils/id';
 import { isAssistant } from './assistant';
 import { ModelPicker, type ModelOption } from './ModelPicker';
 import { useAgentCapabilities, useChatAgents, type AgentSummary } from './queries';
@@ -147,7 +148,7 @@ export function Composer(props: Props) {
     const accepted = list.slice(0, Math.max(room, 0));
     if (!accepted.length) return;
     const entries: Attachment[] = accepted.map((file) => ({
-      id: crypto.randomUUID(),
+      id: randomUuid(),
       name: file.name,
       status: 'uploading',
     }));

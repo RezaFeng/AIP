@@ -1,3 +1,4 @@
+import { randomUuid } from '@/utils/id';
 import { request, type Page } from './client';
 import type { Callability } from './extensions';
 
@@ -113,7 +114,7 @@ export const agentApi = {
     request<unknown>(`/agents/${id}/tool-upgrades`, {
       method: 'POST',
       json: {
-        request_id: crypto.randomUUID(),
+        request_id: randomUuid(),
         expected_version: preview.agent_version,
         preview_hash: preview.preview_hash,
         selections: items.map((item) => ({

@@ -1,6 +1,7 @@
 import { ApiError } from '@/api/client';
 import { agUiApi, type RunOptions, type SessionRef, type Thread } from '@/api/chat';
 import { useUiStore } from '@/layouts/uiStore';
+import { randomUuid } from '@/utils/id';
 
 /** 输入框提交的内容：附件已上传，inContext 表示需要提取内容送入模型上下文。 */
 export interface ChatInput {
@@ -30,11 +31,11 @@ function run(
     session.agent_id,
     {
       threadId: session.id,
-      runId: crypto.randomUUID(),
+      runId: randomUuid(),
       state: {},
       tools: [],
       context: [],
-      messages: [...history.messages, { id: crypto.randomUUID(), role: 'user', content: text }],
+      messages: [...history.messages, { id: randomUuid(), role: 'user', content: text }],
       forwardedProps: options,
     },
     signal,
@@ -81,7 +82,7 @@ export async function resumeRun(
   const thread = await agUiApi.thread(session.agent_id, session.id);
   return agUiApi.run(session.agent_id, {
     threadId: session.id,
-    runId: crypto.randomUUID(),
+    runId: randomUuid(),
     state: {},
     tools: [],
     context: [],

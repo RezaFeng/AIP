@@ -1,3 +1,4 @@
+import { randomUuid } from '@/utils/id';
 import { request } from './client';
 
 export type Visibility = 'private' | 'public';
@@ -265,7 +266,7 @@ export const connectionApi = {
     request<{ items: SyncResult[] }>(`/mcp-connections/${id}/sync`, {
       method: 'POST',
       json: {
-        request_id: crypto.randomUUID(),
+        request_id: randomUuid(),
         expected_version: preview.connection_version,
         preview_hash: preview.preview_hash,
         selections: items.map((item) => ({
