@@ -236,22 +236,9 @@ function ConnectorDrawerBody({
 
       <div className="flex-1 overflow-y-auto px-6 py-6">
         <Tabs value={tab} onValueChange={changeTab}>
-          <TabsList
-            variant="line"
-            className="mb-6 h-auto w-full justify-start gap-6 border-b border-border p-0"
-          >
-            <TabsTrigger
-              value="basic"
-              className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-active:text-primary"
-            >
-              基础信息
-            </TabsTrigger>
-            <TabsTrigger
-              value="tools"
-              className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-active:text-primary"
-            >
-              工具（{connector.tools.length}）
-            </TabsTrigger>
+          <TabsList variant="line" className="mb-6">
+            <TabsTrigger value="basic">基础信息</TabsTrigger>
+            <TabsTrigger value="tools">工具（{connector.tools.length}）</TabsTrigger>
           </TabsList>
         </Tabs>
 

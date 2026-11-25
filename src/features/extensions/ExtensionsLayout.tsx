@@ -40,16 +40,9 @@ export function ExtensionsTabBar({
 }) {
   return (
     <Tabs value={tab} onValueChange={(key) => onChange(key as ExtensionTab)}>
-      <TabsList
-        variant="line"
-        className="h-auto w-full justify-start gap-6 overflow-x-auto border-b border-border p-0"
-      >
+      <TabsList variant="line" className="overflow-x-auto">
         {extensionTabs.map(({ key, label }) => (
-          <TabsTrigger
-            key={key}
-            value={key}
-            className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-active:text-primary"
-          >
+          <TabsTrigger key={key} value={key}>
             {label}
           </TabsTrigger>
         ))}

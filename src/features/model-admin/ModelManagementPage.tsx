@@ -74,22 +74,9 @@ export function ModelManagementPage() {
         onValueChange={(key) => setParams(key === 'models' ? {} : { tab: key }, { replace: true })}
         className="gap-4"
       >
-        <TabsList
-          variant="line"
-          className="h-auto w-full justify-start gap-6 border-b border-border p-0"
-        >
-          <TabsTrigger
-            value="models"
-            className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-active:text-primary"
-          >
-            模型列表
-          </TabsTrigger>
-          <TabsTrigger
-            value="providers"
-            className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-active:text-primary"
-          >
-            供应商
-          </TabsTrigger>
+        <TabsList variant="line">
+          <TabsTrigger value="models">模型列表</TabsTrigger>
+          <TabsTrigger value="providers">供应商</TabsTrigger>
         </TabsList>
 
         {isEmpty ? (

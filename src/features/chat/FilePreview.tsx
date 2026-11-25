@@ -51,7 +51,7 @@ const viewerOptions: ViewerOptions = {
 };
 
 const DOCK_SURFACE =
-  'bg-white/92 shadow-[0_6px_24px_rgb(25_42_66/0.12),0_0_0_1px_rgb(25_42_66/0.06)] backdrop-blur-md';
+  'bg-background/92 shadow-[0_6px_24px_rgb(25_42_66/0.12),0_0_0_1px_rgb(25_42_66/0.06)] backdrop-blur-md';
 
 interface Props {
   file: FileRef;
@@ -80,7 +80,7 @@ export function FilePreview({ file, onDownload }: Props) {
 
   if (source.isPending) {
     return (
-      <div className="grid h-full place-items-center bg-[#eef1f6]">
+      <div className="grid h-full place-items-center bg-[var(--nw-canvas-bg)]">
         <LoaderCircle
           className="size-6 animate-spin text-primary motion-reduce:animate-pulse"
           aria-label="加载中"
@@ -90,7 +90,7 @@ export function FilePreview({ file, onDownload }: Props) {
   }
   if (source.error) {
     return (
-      <div className="grid h-full place-items-center bg-[#eef1f6]">
+      <div className="grid h-full place-items-center bg-[var(--nw-canvas-bg)]">
         <EmptyState
           icon={<AlertTriangle className="size-6 text-[var(--nw-warning)]" />}
           title="文件加载失败"
@@ -106,7 +106,7 @@ export function FilePreview({ file, onDownload }: Props) {
   }
 
   return (
-    <div ref={stage} className="relative h-full min-h-0 overflow-hidden bg-[#eef1f6]">
+    <div ref={stage} className="relative h-full min-h-0 overflow-hidden bg-[var(--nw-canvas-bg)]">
       {source.data.text === undefined ? (
         <DocumentView
           key={attempt}
@@ -118,7 +118,7 @@ export function FilePreview({ file, onDownload }: Props) {
         />
       ) : (
         <>
-          <div className="h-full overflow-y-auto bg-background py-6 pr-[72px] pl-6">
+          <div className="h-full overflow-y-auto bg-background py-6 pr-18 pl-6">
             <Markdown content={source.data.text} streaming={false} />
           </div>
           <div
@@ -162,7 +162,7 @@ function DocumentView({ source, file: ref, stage, download, onRetry }: DocumentV
       />
 
       {state.error !== null && (
-        <div className="absolute inset-0 z-[1] flex items-center justify-center bg-[#eef1f6]">
+        <div className="absolute inset-0 z-[1] flex items-center justify-center bg-[var(--nw-canvas-bg)]">
           <EmptyState
             icon={<AlertTriangle className="size-6 text-[var(--nw-warning)]" />}
             title="文件预览失败"
@@ -210,7 +210,7 @@ function DocumentView({ source, file: ref, stage, download, onRetry }: DocumentV
         <div
           className={cn(
             'absolute right-4 z-[2] flex h-11 items-center gap-0.5 rounded-full pr-2 pl-4',
-            isSpreadsheet(file.name) ? 'bottom-[60px]' : 'bottom-4',
+            isSpreadsheet(file.name) ? 'bottom-15' : 'bottom-4',
             DOCK_SURFACE,
           )}
         >

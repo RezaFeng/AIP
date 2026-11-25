@@ -180,22 +180,9 @@ function AgentForm({ current, models, selectable, upgrades, pending, onSubmit }:
         {current && upgrades && <UpgradeAlert agent={current} preview={upgrades} />}
 
         <Tabs value={tab} onValueChange={(next) => setTab(next as 'basic' | 'capability')}>
-          <TabsList
-            variant="line"
-            className="mb-2 h-auto w-full justify-start gap-6 border-b border-border p-0"
-          >
-            <TabsTrigger
-              value="basic"
-              className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-active:text-primary"
-            >
-              基础信息
-            </TabsTrigger>
-            <TabsTrigger
-              value="capability"
-              className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-active:text-primary"
-            >
-              能力
-            </TabsTrigger>
+          <TabsList variant="line" className="mb-2">
+            <TabsTrigger value="basic">基础信息</TabsTrigger>
+            <TabsTrigger value="capability">能力</TabsTrigger>
           </TabsList>
         </Tabs>
 

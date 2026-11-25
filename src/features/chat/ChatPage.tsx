@@ -39,8 +39,7 @@ export function ChatPage() {
           <SheetContent
             side="left"
             showCloseButton={false}
-            style={{ width: 300 }}
-            className="max-w-full gap-0 p-0"
+            className="w-[300px] max-w-full gap-0 p-0"
           >
             <SheetTitle className="sr-only">对话列表</SheetTitle>
             <SheetDescription className="sr-only">查看、搜索并切换历史对话</SheetDescription>

@@ -44,6 +44,8 @@
   --nw-type-accent: #1b56cc;
   --nw-avatar-bg: #e1e9f9;
   --nw-surface-muted: #f7f9fd;
+  --nw-canvas-bg: #eef1f6;
+  --nw-inline-code: #c2410c;
   --nw-folder: #8c9bb0;
   /* 对话内容（消息、输入框）的阅读宽度 */
   --nw-content-width: 760px;
@@ -216,7 +218,7 @@
 .nw-markdown :not(pre) > code {
   padding: 1px 6px;
   font-size: 0.9em;
-  color: #c2410c;
+  color: var(--nw-inline-code);
   background: var(--muted);
   border-radius: var(--radius-sm);
 }
