@@ -1,6 +1,5 @@
 import {
   ActionBarPrimitive,
-  AuiIf,
   ComposerPrimitive,
   MessagePrimitive,
   ThreadPrimitive,
@@ -195,11 +194,6 @@ const AssistantMessage = memo(function AssistantMessage() {
       <AnswerHeader />
 
       <div className="flex min-w-0 flex-col gap-3">
-        <AuiIf
-          condition={(s) => s.message.status?.type === 'running' && s.message.parts.length === 0}
-        >
-          <ThinkingIndicator />
-        </AuiIf>
         <MessagePrimitive.Parts>
           {({ part }) => {
             if (part.type === 'text') {
