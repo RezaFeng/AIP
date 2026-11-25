@@ -124,11 +124,11 @@ const UserMessage = memo(function UserMessage() {
       className="group flex scroll-mt-6 flex-col items-end gap-2"
     >
       {turn && turn.question.attachments.length > 0 && (
-        <div className="flex max-w-[80%] justify-end">
+        <div className="flex max-w-[88%] justify-end md:max-w-[80%]">
           <FileChips files={turn.question.attachments} />
         </div>
       )}
-      <div className="max-w-[80%] rounded-2xl rounded-br-xs bg-[var(--nw-primary-subtle)] px-4 py-2.5 text-sm leading-[1.7] break-words whitespace-pre-wrap text-foreground">
+      <div className="max-w-[88%] rounded-2xl rounded-br-xs bg-[var(--nw-primary-subtle)] px-4 py-2.5 text-sm leading-[1.7] break-words whitespace-pre-wrap text-foreground md:max-w-[80%]">
         <MessagePrimitive.Parts />
       </div>
       {turn && <QuestionActions turn={turn} />}
@@ -138,7 +138,7 @@ const UserMessage = memo(function UserMessage() {
 
 const EditComposer = memo(function EditComposer() {
   return (
-    <ComposerPrimitive.Root className="ml-auto flex w-full max-w-[80%] flex-col gap-2 rounded-lg border border-[var(--nw-primary-border)] bg-card p-3 shadow-xs">
+    <ComposerPrimitive.Root className="ml-auto flex w-full max-w-[92%] flex-col gap-2 rounded-lg border border-[var(--nw-primary-border)] bg-card p-3 shadow-xs md:max-w-[80%]">
       <ComposerPrimitive.Input
         aria-label="编辑提问"
         minRows={2}

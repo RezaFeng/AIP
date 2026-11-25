@@ -18,15 +18,18 @@ import { AnimatePresence, motion } from 'motion/react';
 import {
   memo,
   useCallback,
+  useLayoutEffect,
   useRef,
   useState,
   type ChangeEvent,
   type ClipboardEvent,
   type KeyboardEvent,
+  type RefObject,
 } from 'react';
 import { useNavigate } from 'react-router';
 import { toast } from 'sonner';
 import { artifactApi, type Artifact } from '@/api/chat';
+import { breakpoints } from '@/app/breakpoints';
 import { FileTypeIcon } from '@/components/fileType';
 import { Button } from '@/components/ui/button';
 import {
@@ -41,6 +44,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { useMinWidth } from '@/hooks/useMediaQuery';
 import { useUiStore } from '@/layouts/uiStore';
 import { cn } from '@/lib/utils';
 import { isAssistant } from './assistant';
@@ -70,7 +74,38 @@ interface Attachment {
 
 const ACCEPT = '.txt,.md,.pdf,.docx,.xlsx,.png,.jpg,.jpeg';
 const MAX_FILES = 5;
+const COMPACT_WORKSPACE_WIDTH = 480;
 const isImage = (artifact: Artifact) => artifact.media_type.startsWith('image/');
+
+/** 监听输入区自身宽度，窄容器内自动折叠工作区按钮到 "+" 菜单。 */
+function useCompactContainer(
+  ref: RefObject<HTMLElement | null>,
+  maxWidth: number,
+  fallback: boolean,
+) {
+  const [compact, setCompact] = useState(fallback);
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) {
+      setCompact(fallback);
+      return;
+    }
+    const sync = (width: number) => {
+      const next = width < maxWidth;
+      setCompact((prev) => (prev === next ? prev : next));
+    };
+    sync(el.clientWidth);
+    const observer = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect.width ?? el.clientWidth;
+      sync(width);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [ref, maxWidth, fallback]);
+
+  return compact;
+}
 
 export function Composer(props: Props) {
   const {
@@ -84,8 +119,11 @@ export function Composer(props: Props) {
     placeholder,
     showWorkspace,
   } = props;
+  const composerRef = useRef<HTMLDivElement>(null);
   const pickerRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const isTabletUp = useMinWidth(breakpoints.tablet);
+  const compactWorkspace = useCompactContainer(composerRef, COMPACT_WORKSPACE_WIDTH, !isTabletUp);
   const [text, setText] = useState('');
   const [files, setFiles] = useState<Attachment[]>([]);
   // 本次提交完成前不再提交（会话页另由 liveRuns 登记“提交中”，新对话尚无会话只能靠这里）
@@ -176,8 +214,9 @@ export function Composer(props: Props) {
 
   return (
     <div
+      ref={composerRef}
       data-slot="chat-composer"
-      className="rounded-2xl border border-border bg-card px-4 pt-3.5 pb-3 shadow-[0_4px_18px_rgb(25_42_66/0.05)] transition-[border-color,box-shadow] focus-within:border-[var(--nw-primary-border)] focus-within:shadow-[0_0_0_3px_rgb(34_100_229/0.08),0_6px_22px_rgb(25_42_66/0.07)]"
+      className="@container/composer w-full min-w-0 rounded-2xl border border-border bg-card px-3 pt-3 pb-2.5 shadow-[0_4px_18px_rgb(25_42_66/0.05)] transition-[border-color,box-shadow] focus-within:border-[var(--nw-primary-border)] focus-within:shadow-[0_0_0_3px_rgb(34_100_229/0.08),0_6px_22px_rgb(25_42_66/0.07)] @sm/composer:px-4 @sm/composer:pt-3.5 @sm/composer:pb-3"
     >
       <input ref={pickerRef} type="file" accept={ACCEPT} multiple hidden onChange={pick} />
 
@@ -203,56 +242,63 @@ export function Composer(props: Props) {
         }}
         onKeyDown={onKeyDown}
         onPaste={onPaste}
-        className="min-h-[72px] w-full resize-none bg-transparent text-sm leading-6 text-foreground outline-none placeholder:text-muted-foreground"
+        className="min-h-[60px] w-full resize-none bg-transparent text-sm leading-6 text-foreground outline-none placeholder:text-muted-foreground @sm/composer:min-h-[72px]"
       />
 
-      <div className="mt-3 flex items-center gap-2">
-        <ComposerPlusMenu agent={agent} onPickFiles={openFilePicker} />
-        {showWorkspace && (
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            aria-label="默认工作区"
-            onClick={() => toast.info('工作区暂未开放')}
-            className="h-8 gap-1.5 font-normal text-muted-foreground"
-          >
-            <Folder className="size-3.5" />
-            <span className="hidden md:inline">默认工作区</span>
-            <ChevronDown className="size-3.5" />
-          </Button>
-        )}
-        <span className="flex-1" />
-        <ModelPicker
-          agent={agent}
-          models={models}
-          modelId={modelId}
-          onModelChange={onModelChange}
-          disabled={busy}
-        />
-        {running && onCancel ? (
-          <Button
-            type="button"
-            size="icon-sm"
-            onClick={onCancel}
-            aria-label="停止生成"
-            className="rounded-full"
-          >
-            <Square className="size-3.5 fill-current" />
-          </Button>
-        ) : (
-          <Button
-            type="button"
-            size="icon-sm"
-            disabled={!text.trim()}
-            loading={submitting}
-            onClick={() => void submit()}
-            aria-label="发送"
-            className="rounded-full"
-          >
-            {!submitting && <ArrowUp className="size-4" />}
-          </Button>
-        )}
+      <div className="mt-2.5 flex min-w-0 items-center justify-between gap-2 @sm/composer:mt-3">
+        <div className="flex shrink-0 items-center gap-2">
+          <ComposerPlusMenu
+            agent={agent}
+            onPickFiles={openFilePicker}
+            showWorkspace={Boolean(showWorkspace && compactWorkspace)}
+          />
+          {showWorkspace && !compactWorkspace && (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              aria-label="默认工作区"
+              onClick={() => toast.info('工作区暂未开放')}
+              className="h-8 gap-1.5 font-normal text-muted-foreground"
+            >
+              <Folder className="size-3.5" />
+              <span>默认工作区</span>
+              <ChevronDown className="size-3.5" />
+            </Button>
+          )}
+        </div>
+        <div className="flex min-w-0 flex-1 items-center justify-end gap-1.5 @sm/composer:gap-2">
+          <ModelPicker
+            agent={agent}
+            models={models}
+            modelId={modelId}
+            onModelChange={onModelChange}
+            disabled={busy}
+          />
+          {running && onCancel ? (
+            <Button
+              type="button"
+              size="icon-sm"
+              onClick={onCancel}
+              aria-label="停止生成"
+              className="shrink-0 rounded-full"
+            >
+              <Square className="size-3.5 fill-current" />
+            </Button>
+          ) : (
+            <Button
+              type="button"
+              size="icon-sm"
+              disabled={!text.trim()}
+              loading={submitting}
+              onClick={() => void submit()}
+              aria-label="发送"
+              className="shrink-0 rounded-full"
+            >
+              {!submitting && <ArrowUp className="size-4" />}
+            </Button>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -267,7 +313,7 @@ function AttachmentChip({ file, onRemove }: { file: Attachment; onRemove: () => 
       animate={reduce ? { opacity: 1 } : { opacity: 1, scale: 1 }}
       exit={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.94 }}
       className={cn(
-        'inline-flex max-w-[220px] items-center gap-1.5 rounded-md border px-2 py-1 text-xs',
+        'inline-flex max-w-full items-center gap-1.5 rounded-md border px-2 py-1 text-xs @sm/composer:max-w-[220px]',
         file.status === 'error'
           ? 'border-[var(--nw-error-border)] bg-[var(--nw-error-bg)] text-[var(--nw-error)]'
           : 'border-border bg-muted text-foreground',
@@ -304,9 +350,11 @@ function AttachmentChip({ file, onRemove }: { file: Attachment; onRemove: () => 
 const ComposerPlusMenu = memo(function ComposerPlusMenu({
   agent,
   onPickFiles,
+  showWorkspace,
 }: {
   agent: AgentSummary;
   onPickFiles: () => void;
+  showWorkspace?: boolean;
 }) {
   const navigate = useNavigate();
   const { data: agents } = useChatAgents();
@@ -322,11 +370,17 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
       >
         <Plus className="size-4" />
       </DropdownMenuTrigger>
-      <DropdownMenuContent side="top" align="start" className="w-48">
+      <DropdownMenuContent side="top" align="start" className="w-48 max-w-[calc(100vw-1rem)]">
         <DropdownMenuItem onClick={onPickFiles}>
           <Paperclip className="size-4" />
           附件
         </DropdownMenuItem>
+        {showWorkspace && (
+          <DropdownMenuItem onClick={() => toast.info('工作区暂未开放')}>
+            <Folder className="size-4" />
+            默认工作区
+          </DropdownMenuItem>
+        )}
         <DropdownMenuSeparator />
         <DropdownMenuItem onClick={pending}>
           <PanelsTopLeft className="size-4" />
@@ -341,7 +395,7 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
             <Bot className="size-4" />
             AI员工
           </DropdownMenuSubTrigger>
-          <DropdownMenuSubContent className="max-h-64 w-48">
+          <DropdownMenuSubContent className="max-h-64 w-48 max-w-[calc(100vw-1rem)]">
             {[
               ...(agents?.assistant
                 ? [{ id: agents.assistant.id, label: '南枢助手（通用）' }]
@@ -363,7 +417,7 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
             <Blocks className="size-4" />
             技能
           </DropdownMenuSubTrigger>
-          <DropdownMenuSubContent className="max-h-64 w-52">
+          <DropdownMenuSubContent className="max-h-64 w-52 max-w-[calc(100vw-1rem)]">
             {capabilities?.skills.length ? (
               capabilities.skills.map((name) => (
                 <DropdownMenuItem key={name} disabled>
@@ -380,7 +434,7 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
             <Plug className="size-4" />
             连接器
           </DropdownMenuSubTrigger>
-          <DropdownMenuSubContent className="max-h-64 w-52">
+          <DropdownMenuSubContent className="max-h-64 w-52 max-w-[calc(100vw-1rem)]">
             {capabilities?.connectors.length ? (
               capabilities.connectors.map((name) => (
                 <DropdownMenuItem key={name} disabled>

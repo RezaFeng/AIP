@@ -132,7 +132,7 @@ function SessionView({ session }: { session: Session }) {
   );
 
   const main = (
-    <section className="flex h-full min-h-0 flex-col bg-background">
+    <section className="flex h-full min-h-0 min-w-0 flex-col bg-background">
       <ChatHeader
         title={session.title}
         menu={menuFor(session)}
@@ -146,7 +146,7 @@ function SessionView({ session }: { session: Session }) {
           <MessageList turns={history} showNav={isDesktop && !tabs.open} />
         )}
       </div>
-      <div className="relative mx-auto w-full max-w-[calc(var(--nw-content-width)+48px)] px-3 pt-1 pb-3 before:pointer-events-none before:absolute before:inset-x-0 before:-top-7 before:h-7 before:bg-gradient-to-b before:from-transparent before:to-background md:px-6 md:pb-4">
+      <div className="relative mx-auto w-full max-w-[calc(var(--nw-content-width)+48px)] px-3 pt-1 pb-[max(0.75rem,env(safe-area-inset-bottom))] before:pointer-events-none before:absolute before:inset-x-0 before:-top-7 before:h-7 before:bg-gradient-to-b before:from-transparent before:to-background md:px-6 md:pb-4">
         <AnimatePresence initial={false}>
           {pendingApproval && (
             <motion.div

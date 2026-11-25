@@ -57,11 +57,14 @@ export function ModelPicker({ agent, models, modelId, onModelChange, disabled }:
             type="button"
             variant="ghost"
             size="sm"
-            className="h-8 max-w-[220px] gap-1.5 px-2.5 text-xs font-normal text-muted-foreground hover:text-foreground"
+            title={current?.label}
+            className="h-8 max-w-full min-w-0 shrink gap-1.5 px-2 text-xs font-normal text-muted-foreground hover:text-foreground @sm/composer:max-w-[240px] @sm/composer:px-2.5"
           />
         }
       >
-        <span className="truncate font-medium text-foreground">{current?.label ?? '选择模型'}</span>
+        <span className="min-w-0 truncate font-medium text-foreground">
+          {current?.label ?? '选择模型'}
+        </span>
         {reasoning.level && (
           <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
             {reasoningLabels[reasoning.level]}
@@ -74,7 +77,7 @@ export function ModelPicker({ agent, models, modelId, onModelChange, disabled }:
           )}
         />
       </DropdownMenuTrigger>
-      <DropdownMenuContent side="top" align="end" className="w-56">
+      <DropdownMenuContent side="top" align="end" className="w-56 max-w-[calc(100vw-1rem)]">
         <DropdownMenuSub>
           <DropdownMenuSubTrigger className="justify-between gap-3">
             <span>模型</span>
@@ -82,7 +85,7 @@ export function ModelPicker({ agent, models, modelId, onModelChange, disabled }:
               {current?.label ?? '选择模型'}
             </span>
           </DropdownMenuSubTrigger>
-          <DropdownMenuSubContent className="max-h-72 w-56">
+          <DropdownMenuSubContent className="max-h-72 w-56 max-w-[calc(100vw-1rem)]">
             <DropdownMenuRadioGroup
               value={modelId !== undefined ? String(modelId) : ''}
               onValueChange={(value) => onModelChange(Number(value))}
@@ -117,7 +120,7 @@ export function ModelPicker({ agent, models, modelId, onModelChange, disabled }:
               {reasoning.level ? reasoningLabels[reasoning.level] : '跟随智能体'}
             </span>
           </DropdownMenuSubTrigger>
-          <DropdownMenuSubContent className="w-40">
+          <DropdownMenuSubContent className="w-40 max-w-[calc(100vw-1rem)]">
             <DropdownMenuRadioGroup
               value={reasoning.level ?? ''}
               onValueChange={(value) => void changeLevel(value as ReasoningLevel)}

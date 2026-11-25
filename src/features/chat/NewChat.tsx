@@ -61,11 +61,11 @@ export function NewChat() {
   };
 
   return (
-    <section className="flex h-full min-h-0 flex-col bg-background">
+    <section className="flex h-full min-h-0 min-w-0 flex-col bg-background">
       <ChatHeader bordered={false} />
-      <div className="mx-auto flex w-full max-w-[calc(var(--nw-content-width)+48px)] flex-1 flex-col items-center justify-center gap-4 px-4 pt-4 pb-[15vh] md:px-6">
-        <h2 className="flex items-center gap-2.5 text-2xl font-semibold text-foreground">
-          <Sparkles className="size-7 text-primary" />
+      <div className="mx-auto flex w-full max-w-[calc(var(--nw-content-width)+48px)] flex-1 flex-col items-center justify-center gap-4 px-3 pt-4 pb-[12dvh] md:px-6 md:pb-[15dvh]">
+        <h2 className="flex max-w-full items-center justify-center gap-2 text-center text-xl font-semibold text-foreground sm:gap-2.5 sm:text-2xl">
+          <Sparkles className="size-6 shrink-0 text-primary sm:size-7" />
           <span>{isAssistant(agent) ? '嗨，我是你的专属AI' : agent.name}</span>
         </h2>
         {!isAssistant(agent) && (agent.welcome_message || agent.description) && (
