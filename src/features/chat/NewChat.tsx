@@ -61,7 +61,7 @@ export function NewChat() {
   };
 
   return (
-    <section className="flex h-full min-h-0 min-w-0 flex-col bg-background">
+    <section className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-background">
       <ChatHeader bordered={false} />
       <div className="mx-auto flex w-full max-w-[calc(var(--nw-content-width)+48px)] flex-1 flex-col items-center justify-center gap-4 px-3 pt-4 pb-[12dvh] md:px-6 md:pb-[15dvh]">
         <h2 className="flex max-w-full items-center justify-center gap-2 text-center text-xl font-semibold text-foreground sm:gap-2.5 sm:text-2xl">

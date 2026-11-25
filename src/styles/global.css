@@ -215,7 +215,7 @@
   border-radius: 0 var(--radius) var(--radius) 0;
 }
 
-.nw-markdown :not(pre) > code {
+.nw-markdown [data-streamdown='inline-code'] {
   padding: 1px 6px;
   font-size: 0.9em;
   color: var(--nw-inline-code);
@@ -224,8 +224,7 @@
 }
 
 .nw-markdown pre {
-  overflow-x: auto;
-  border-radius: var(--radius-lg);
+  margin: 0;
 }
 
 .nw-markdown table {

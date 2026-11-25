@@ -1,4 +1,4 @@
-import { AssistantRuntimeProvider } from '@assistant-ui/react';
+import { AssistantRuntimeProvider, ThreadPrimitive } from '@assistant-ui/react';
 import { spring, useShouldReduceMotion, useTempoTransition } from '@animate-ui/react/utils/motion';
 import { MessageSquareOff } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
@@ -132,55 +132,60 @@ function SessionView({ session }: { session: Session }) {
     [session.id, agent?.name, decide, tabs.openPreview],
   );
 
+  const footer = (
+    <>
+      <AnimatePresence initial={false}>
+        {pendingApproval && (
+          <motion.div
+            key={pendingApproval.id}
+            initial={reduce ? { opacity: 0 } : { opacity: 0, y: 10, scale: 0.985 }}
+            animate={reduce ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
+            exit={reduce ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.985 }}
+            transition={popTransition}
+            className="relative z-10 mb-2.5 origin-bottom"
+          >
+            <ApprovalCard approval={pendingApproval} />
+          </motion.div>
+        )}
+      </AnimatePresence>
+      {agent && (
+        <Composer
+          agent={agent}
+          models={(models.data ?? []).map((m) => ({
+            id: m.id,
+            label: m.display_name,
+            provider: m.provider_name,
+            disabled: !m.selectable,
+          }))}
+          modelId={session.model_id ?? undefined}
+          onModelChange={changeModel}
+          onSend={send}
+          running={running}
+          onCancel={cancel}
+          placeholder="继续提问，可通过 + 添加附件"
+        />
+      )}
+    </>
+  );
+
   const main = (
-    <section className="flex h-full min-h-0 min-w-0 flex-col bg-background">
-      <ChatHeader
-        title={session.title}
-        menu={menuFor(session)}
-        onOpenFiles={tabs.open ? undefined : tabs.openFiles}
-        fileCount={uploads.length + generated.length}
-      />
-      <div className="min-h-0 flex-1">
-        {turns.isPending ? (
-          <MessagesSkeleton />
-        ) : (
-          <MessageList turns={history} showNav={isDesktop && !tabs.open} />
-        )}
-      </div>
-      <div className="relative mx-auto w-full max-w-[calc(var(--nw-content-width)+48px)] px-3 pt-1 pb-[max(0.75rem,env(safe-area-inset-bottom))] before:pointer-events-none before:absolute before:inset-x-0 before:-top-7 before:h-7 before:bg-gradient-to-b before:from-transparent before:to-background md:px-6 md:pb-4">
-        <AnimatePresence initial={false}>
-          {pendingApproval && (
-            <motion.div
-              key={pendingApproval.id}
-              initial={reduce ? { opacity: 0 } : { opacity: 0, y: 10, scale: 0.985 }}
-              animate={reduce ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
-              exit={reduce ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.985 }}
-              transition={popTransition}
-              className="relative z-10 mb-2.5 origin-bottom"
-            >
-              <ApprovalCard approval={pendingApproval} />
-            </motion.div>
-          )}
-        </AnimatePresence>
-        {agent && (
-          <Composer
-            agent={agent}
-            models={(models.data ?? []).map((m) => ({
-              id: m.id,
-              label: m.display_name,
-              provider: m.provider_name,
-              disabled: !m.selectable,
-            }))}
-            modelId={session.model_id ?? undefined}
-            onModelChange={changeModel}
-            onSend={send}
-            running={running}
-            onCancel={cancel}
-            placeholder="继续提问，可通过 + 添加附件"
-          />
-        )}
-      </div>
-    </section>
+    <ThreadPrimitive.Root asChild>
+      <section className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-background">
+        <ChatHeader
+          title={session.title}
+          menu={menuFor(session)}
+          onOpenFiles={tabs.open ? undefined : tabs.openFiles}
+          fileCount={uploads.length + generated.length}
+        />
+        <MessageList
+          turns={history}
+          loading={turns.isPending}
+          showNav={isDesktop && !tabs.open}
+          skeleton={<MessagesSkeleton />}
+          footer={footer}
+        />
+      </section>
+    </ThreadPrimitive.Root>
   );
 
   const files = (
@@ -209,7 +214,7 @@ function SessionView({ session }: { session: Session }) {
               if (tabs.open) resizeChatPanel('workspace', workspaceWidthRef.current);
             }}
           >
-            <ResizablePanel id="chat-main" minSize={480}>
+            <ResizablePanel id="chat-main" minSize={480} style={{ overflow: 'hidden' }}>
               {main}
             </ResizablePanel>
             {tabs.open && (
@@ -219,6 +224,7 @@ function SessionView({ session }: { session: Session }) {
                   id="workspace"
                   defaultSize={workspaceWidth}
                   minSize={360}
+                  style={{ overflow: 'hidden' }}
                   onResize={(size) => {
                     workspaceWidthRef.current = size.inPixels;
                   }}

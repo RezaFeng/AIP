@@ -40,7 +40,7 @@ export function ChatPage() {
   if (!isLaptopUp) {
     return (
       <ChatLayoutContext.Provider value={drawerLayout}>
-        <div className="h-full min-h-0">
+        <div className="h-full min-h-0 overflow-hidden">
           <Outlet />
         </div>
         <Sheet open={drawerOpen} onOpenChange={setDrawerOpen}>
@@ -62,7 +62,7 @@ export function ChatPage() {
   if (conversationsHidden) {
     return (
       <ChatLayoutContext.Provider value={hiddenLayout}>
-        <div className="h-full min-h-0">
+        <div className="h-full min-h-0 overflow-hidden">
           <Outlet />
         </div>
       </ChatLayoutContext.Provider>
@@ -80,6 +80,7 @@ export function ChatPage() {
         defaultSize={conversationsWidth}
         minSize={220}
         maxSize={360}
+        style={{ overflow: 'hidden' }}
         onResize={(size) => {
           widthRef.current = size.inPixels;
         }}
@@ -87,7 +88,7 @@ export function ChatPage() {
         <ConversationList />
       </ResizablePanel>
       <ResizableHandle />
-      <ResizablePanel id="chat-outlet" minSize={480}>
+      <ResizablePanel id="chat-outlet" minSize={480} style={{ overflow: 'hidden' }}>
         <Outlet />
       </ResizablePanel>
     </ResizablePanelGroup>
