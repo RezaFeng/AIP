@@ -102,28 +102,30 @@ export function SessionFiles(props: Props) {
                     {group.files.map((file) => {
                       const selected = file.artifact_id === selectedId;
                       return (
-                        <ContextMenu key={file.artifact_id}>
-                          <ContextMenuTrigger asChild disabled={!file.available}>
-                            <button
-                              type="button"
-                              disabled={!file.available}
-                              title={file.filename}
-                              onClick={() => file.available && onPreview(file)}
-                              className={cn(
-                                'flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                                file.available
-                                  ? 'cursor-pointer hover:bg-accent'
-                                  : 'cursor-not-allowed opacity-55',
-                                selected &&
-                                  'bg-[var(--nw-nav-active-bg)] text-[var(--nw-type-accent)]',
-                              )}
-                            >
-                              <FileTypeIcon name={file.filename} />
-                              <span className="min-w-0 flex-1 truncate">{file.filename}</span>
-                              <span className="shrink-0 text-[11px] text-[var(--nw-text-tertiary)]">
-                                {file.available ? formatBytes(file.byte_size) : '已失效'}
-                              </span>
-                            </button>
+                        <ContextMenu key={file.artifact_id} disabled={!file.available}>
+                          <ContextMenuTrigger
+                            render={
+                              <button
+                                type="button"
+                                disabled={!file.available}
+                                title={file.filename}
+                                onClick={() => file.available && onPreview(file)}
+                                className={cn(
+                                  'flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                                  file.available
+                                    ? 'cursor-pointer hover:bg-accent'
+                                    : 'cursor-not-allowed opacity-55',
+                                  selected &&
+                                    'bg-[var(--nw-nav-active-bg)] text-[var(--nw-type-accent)]',
+                                )}
+                              />
+                            }
+                          >
+                            <FileTypeIcon name={file.filename} />
+                            <span className="min-w-0 flex-1 truncate">{file.filename}</span>
+                            <span className="shrink-0 text-[11px] text-[var(--nw-text-tertiary)]">
+                              {file.available ? formatBytes(file.byte_size) : '已失效'}
+                            </span>
                           </ContextMenuTrigger>
                           <ContextMenuContent>
                             <ContextMenuItem onClick={() => onPreview(file)}>

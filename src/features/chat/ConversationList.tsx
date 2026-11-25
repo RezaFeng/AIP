@@ -142,65 +142,65 @@ export function ConversationList() {
 
                     return (
                       <ContextMenu key={session.id}>
-                        <ContextMenuTrigger asChild>
-                          <HighlightItem value={session.id}>
-                            <div
+                        <HighlightItem value={session.id}>
+                          <ContextMenuTrigger
+                            render={
+                              <div
+                                className={cn(
+                                  'group relative flex items-center gap-1 rounded-md transition-colors',
+                                  active
+                                    ? 'bg-[var(--nw-nav-active-bg)] text-[var(--nw-type-accent)]'
+                                    : 'text-foreground',
+                                )}
+                              />
+                            }
+                          >
+                            <button
+                              type="button"
+                              title={titleText}
+                              onClick={() => open(item)}
                               className={cn(
-                                'group relative flex items-center gap-1 rounded-md transition-colors',
-                                active
-                                  ? 'bg-[var(--nw-nav-active-bg)] text-[var(--nw-type-accent)]'
-                                  : 'text-foreground',
+                                'flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md py-2 pr-8 pl-2 text-left text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                                active ? 'font-medium text-[var(--nw-type-accent)]' : 'font-normal',
                               )}
                             >
-                              <button
-                                type="button"
-                                title={titleText}
-                                onClick={() => open(item)}
-                                className={cn(
-                                  'flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md py-2 pr-8 pl-2 text-left text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                                  active
-                                    ? 'font-medium text-[var(--nw-type-accent)]'
-                                    : 'font-normal',
-                                )}
-                              >
-                                <ConversationIcon
-                                  sessionId={session.id}
-                                  assistant={isAssistant(agent)}
-                                />
-                                <span className="min-w-0 flex-1 truncate">{session.title}</span>
-                              </button>
+                              <ConversationIcon
+                                sessionId={session.id}
+                                assistant={isAssistant(agent)}
+                              />
+                              <span className="min-w-0 flex-1 truncate">{session.title}</span>
+                            </button>
 
-                              <DropdownMenu>
-                                <DropdownMenuTrigger
-                                  render={
-                                    <Button
-                                      type="button"
-                                      variant="ghost"
-                                      size="icon-xs"
-                                      aria-label={`${session.title} 更多操作`}
-                                      className="absolute right-1.5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 data-popup-open:opacity-100"
-                                    />
-                                  }
-                                >
-                                  <Ellipsis className="size-3.5" />
-                                </DropdownMenuTrigger>
-                                <DropdownMenuContent align="end">
-                                  {menuItems.map((m, idx) => (
-                                    <Fragment key={m.key}>
-                                      {m.destructive && idx > 0 && <DropdownMenuSeparator />}
-                                      <DropdownMenuItem
-                                        variant={m.destructive ? 'destructive' : 'default'}
-                                        onClick={m.onSelect}
-                                      >
-                                        {m.label}
-                                      </DropdownMenuItem>
-                                    </Fragment>
-                                  ))}
-                                </DropdownMenuContent>
-                              </DropdownMenu>
-                            </div>
-                          </HighlightItem>
-                        </ContextMenuTrigger>
+                            <DropdownMenu>
+                              <DropdownMenuTrigger
+                                render={
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="icon-xs"
+                                    aria-label={`${session.title} 更多操作`}
+                                    className="absolute right-1.5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 data-popup-open:opacity-100"
+                                  />
+                                }
+                              >
+                                <Ellipsis className="size-3.5" />
+                              </DropdownMenuTrigger>
+                              <DropdownMenuContent align="end">
+                                {menuItems.map((m, idx) => (
+                                  <Fragment key={m.key}>
+                                    {m.destructive && idx > 0 && <DropdownMenuSeparator />}
+                                    <DropdownMenuItem
+                                      variant={m.destructive ? 'destructive' : 'default'}
+                                      onClick={m.onSelect}
+                                    >
+                                      {m.label}
+                                    </DropdownMenuItem>
+                                  </Fragment>
+                                ))}
+                              </DropdownMenuContent>
+                            </DropdownMenu>
+                          </ContextMenuTrigger>
+                        </HighlightItem>
                         <ContextMenuContent>
                           {menuItems.map((m, idx) => (
                             <Fragment key={m.key}>
