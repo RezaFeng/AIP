@@ -45,12 +45,20 @@ function attachmentTypeOf(file: File): PendingAttachment['type'] {
   return 'file';
 }
 
-export function createYPointAttachmentAdapter(maxFiles = MAX_FILES): AttachmentAdapter {
+export interface YPointAttachmentAdapter extends AttachmentAdapter {
+  reset: () => void;
+}
+
+export function createYPointAttachmentAdapter(maxFiles = MAX_FILES): YPointAttachmentAdapter {
   const uploaded = new Map<string, Artifact>();
   const activeIds = new Set<string>();
 
   return {
     accept: ACCEPT,
+    reset() {
+      activeIds.clear();
+      uploaded.clear();
+    },
     async *add({ file }) {
       if (activeIds.size >= maxFiles) {
         toast.warning(`最多添加 ${maxFiles} 个附件`);
@@ -305,6 +313,7 @@ export function useYPointRuntime({
     onNew: async (msg) => {
       const input = extractAppendInput(msg, modelIdRef.current ?? undefined);
       const optimisticFiles = extractOptimisticAttachments(msg);
+      attachments.reset();
       try {
         await onNewRef.current(input, optimisticFiles);
       } catch (error) {

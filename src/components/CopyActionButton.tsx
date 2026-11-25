@@ -1,9 +1,10 @@
 import { CopyButton, CopyButtonIcon } from '@animate-ui/react/primitives/buttons/copy';
 import { Check, Copy } from 'lucide-react';
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
+import { toast } from 'sonner';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
-import { copyViaSelection, hasClipboardApi } from '@/utils/clipboard';
+import { copyText } from '@/utils/clipboard';
 
 interface Props {
   text: string;
@@ -15,20 +16,24 @@ const COPY_RESET_MS = 3000;
 
 /** 带图标平滑切换的复制按钮，支持局域网明文 HTTP 选区复制回退。 */
 export function CopyActionButton({ text, label = '复制', className }: Props) {
-  const [fallbackCopied, setFallbackCopied] = useState(false);
+  const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | undefined>(undefined);
-  const hasClipboard = hasClipboardApi();
 
   useEffect(() => () => window.clearTimeout(timerRef.current), []);
 
   const handleClick = (event: MouseEvent<HTMLButtonElement>) => {
-    if (hasClipboard || !text) return;
-    // 阻止 Animate UI CopyButton 在缺少 navigator.clipboard 时抛出控制台错误
+    // 统一走 copyText（Clipboard API 失败时自动回退选区复制），避免内置写入在非安全上下文抛错
     event.preventDefault();
-    if (!copyViaSelection(text)) return;
-    setFallbackCopied(true);
-    window.clearTimeout(timerRef.current);
-    timerRef.current = window.setTimeout(() => setFallbackCopied(false), COPY_RESET_MS);
+    if (!text) return;
+    void copyText(text).then((ok) => {
+      if (!ok) {
+        toast.error('复制失败，请手动选中复制');
+        return;
+      }
+      setCopied(true);
+      window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => setCopied(false), COPY_RESET_MS);
+    });
   };
 
   return (
@@ -38,11 +43,11 @@ export function CopyActionButton({ text, label = '复制', className }: Props) {
           <CopyButton
             type="button"
             content={text}
-            copied={hasClipboard ? undefined : fallbackCopied}
+            copied={copied}
             onClick={handleClick}
             hoverScale={1}
             tapScale={0.97}
-            aria-label={label}
+            aria-label={copied ? '已复制' : label}
             className={cn(
               'inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
               className,
@@ -55,7 +60,7 @@ export function CopyActionButton({ text, label = '复制', className }: Props) {
           copiedIcon={<Check className="size-3.5 text-[var(--nw-success)]" />}
         />
       </TooltipTrigger>
-      <TooltipContent>{label}</TooltipContent>
+      <TooltipContent>{copied ? '已复制' : label}</TooltipContent>
     </Tooltip>
   );
 }

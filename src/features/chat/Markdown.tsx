@@ -27,6 +27,7 @@ import {
 } from 'streamdown';
 import { CopyActionButton } from '@/components/CopyActionButton';
 import { Skeleton } from '@/components/ui/skeleton';
+import { MarkdownTable } from './MarkdownTable';
 
 const MermaidBlock = lazy(() =>
   import('./MermaidBlock').then((m) => ({ default: m.MermaidBlock })),
@@ -148,6 +149,7 @@ function ExternalLink({ children, ...props }: LinkProps) {
 const components: StreamdownTextComponents = {
   code: CodeWithMermaid as StreamdownTextComponents['code'],
   a: ExternalLink as StreamdownTextComponents['a'],
+  table: MarkdownTable as StreamdownTextComponents['table'],
 };
 
 interface Props {

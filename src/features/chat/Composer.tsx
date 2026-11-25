@@ -39,7 +39,7 @@ import { useUiStore } from '@/layouts/uiStore';
 import { isAssistant } from './assistant';
 import { useAgentCapabilities, useChatAgents, type AgentSummary } from './queries';
 
-export const ACCEPT = '.txt,.md,.pdf,.docx,.xlsx,.png,.jpg,.jpeg';
+export const ACCEPT = '.txt,.md,.pdf,.docx,.xlsx,.pptx,.png,.jpg,.jpeg';
 export const MAX_FILES = 5;
 const COMPACT_WORKSPACE_WIDTH = 480;
 

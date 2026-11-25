@@ -105,7 +105,7 @@ const ComposerAttachmentCard: FC = () => {
       data-slot="composer-attachment"
       data-state={isError ? 'error' : isUploading ? 'uploading' : 'done'}
       className={cn(
-        'aui-attachment-root relative flex max-w-full items-center gap-2.5 overflow-hidden rounded-xl border py-1.5 ps-1.5 pe-2.5 transition-colors',
+        'aui-attachment-root relative flex max-w-full items-center gap-2.5 overflow-hidden rounded-[14px] border py-1.5 ps-1.5 pe-2.5 transition-colors',
         isError
           ? 'border-[var(--nw-error-border)] bg-[var(--nw-error-bg)]'
           : 'border-border bg-muted/60',
@@ -119,12 +119,9 @@ const ComposerAttachmentCard: FC = () => {
         iconBox
       )}
 
-      <div className="flex min-w-0 flex-col">
+      <div className="flex min-w-0 max-w-36 flex-col">
         <span
-          className={cn(
-            'max-w-36 truncate text-xs font-medium text-foreground',
-            isError && 'line-through',
-          )}
+          className={cn('truncate text-xs font-medium text-foreground', isError && 'line-through')}
           title={name}
         >
           {name}
@@ -235,7 +232,7 @@ const AttachmentUI: FC = () => {
 
 export const UserMessageAttachments: FC = () => {
   return (
-    <div className="aui-user-message-attachments-end col-span-full col-start-1 row-start-1 flex w-full flex-row justify-end gap-2 empty:hidden">
+    <div className="aui-user-message-attachments-end col-span-full col-start-1 row-start-1 flex w-full flex-row flex-wrap justify-end gap-2 empty:hidden">
       <MessagePrimitive.Attachments>{() => <AttachmentUI />}</MessagePrimitive.Attachments>
     </div>
   );
@@ -243,7 +240,10 @@ export const UserMessageAttachments: FC = () => {
 
 export const ComposerAttachments: FC = () => {
   return (
-    <div className="aui-composer-attachments flex w-full flex-wrap items-center gap-2 empty:hidden">
+    <div
+      data-slot="composer-attachments"
+      className="aui-composer-attachments flex max-h-40 w-full flex-wrap items-center gap-2 overflow-y-auto empty:hidden"
+    >
       <ComposerPrimitive.Attachments>{() => <AttachmentUI />}</ComposerPrimitive.Attachments>
     </div>
   );
