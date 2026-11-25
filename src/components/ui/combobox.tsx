@@ -23,7 +23,7 @@ function ComboboxChips({
     <ComboboxPrimitive.Chips
       data-slot="combobox-chips"
       className={cn(
-        'flex min-h-9 w-full flex-wrap items-center gap-1 rounded-lg border border-input bg-background bg-clip-padding px-2.5 py-1 text-sm transition-colors focus-within:border-ring focus-within:ring-3 focus-within:ring-ring/50 has-aria-invalid:border-destructive has-aria-invalid:ring-3 has-aria-invalid:ring-destructive/20 has-data-[slot=combobox-chip]:px-1.5',
+        'flex min-h-9 w-full flex-wrap items-center gap-1.5 rounded-md border border-input bg-background bg-clip-padding px-3 py-1.5 text-sm shadow-xs transition-colors focus-within:border-ring focus-within:ring-3 focus-within:ring-ring/50 has-aria-invalid:border-destructive has-aria-invalid:ring-3 has-aria-invalid:ring-destructive/20 has-data-[slot=combobox-chip]:px-2 has-data-[slot=combobox-chip]:py-1',
         className,
       )}
       {...props}
@@ -43,7 +43,7 @@ function ComboboxChip({
     <ComboboxPrimitive.Chip
       data-slot="combobox-chip"
       className={cn(
-        'flex h-[22px] w-fit max-w-[200px] items-center justify-center gap-1 rounded-sm bg-muted px-1.5 text-xs font-medium whitespace-nowrap text-foreground has-disabled:pointer-events-none has-disabled:cursor-not-allowed has-disabled:opacity-50 has-data-[slot=combobox-chip-remove]:pr-0.5',
+        'flex h-6 w-fit max-w-[200px] items-center justify-center gap-1 rounded-sm bg-muted px-2 text-xs font-medium whitespace-nowrap text-foreground has-disabled:pointer-events-none has-disabled:cursor-not-allowed has-disabled:opacity-50 has-data-[slot=combobox-chip-remove]:pr-0.5',
         className,
       )}
       {...props}
@@ -100,7 +100,7 @@ function ComboboxContent({
   className,
   container,
   side = 'bottom',
-  sideOffset = 6,
+  sideOffset = 4,
   align = 'start',
   alignOffset = 0,
   anchor,

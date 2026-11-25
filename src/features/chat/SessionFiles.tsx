@@ -100,7 +100,7 @@ export function SessionFiles(props: Props) {
                       {group.files.length}
                     </span>
                   </CollapsibleTrigger>
-                  <CollapsibleContent className="flex flex-col gap-0.5 pl-4 pt-0.5">
+                  <CollapsibleContent className="flex flex-col gap-1 pt-1 pl-4">
                     {group.files.map((file) => {
                       const selected = file.artifact_id === selectedId;
                       return (

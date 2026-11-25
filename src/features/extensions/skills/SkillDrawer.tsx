@@ -75,7 +75,7 @@ function SkillDrawerBody({ skill, onClose }: { skill: SkillSummary; onClose: () 
       </SheetHeader>
 
       <div className="flex-1 overflow-y-auto px-6 py-6">
-        <form id={FORM_ID} onSubmit={form.handleSubmit(save)} className="flex flex-col gap-5">
+        <form id={FORM_ID} onSubmit={form.handleSubmit(save)} className="flex flex-col gap-4">
           {/* 显示名称默认与技能标识相同；后端暂不能单独保存，先只读占位 */}
           <div className="flex flex-col gap-2">
             <Label htmlFor="skill-display-name">
@@ -84,12 +84,12 @@ function SkillDrawerBody({ skill, onClose }: { skill: SkillSummary; onClose: () 
             <Input id="skill-display-name" value={skill.name} disabled />
           </div>
 
-          <div className="flex flex-col gap-1.5">
+          <div className="flex flex-col gap-2">
             <FieldHint label="技能标识" hint="技能包中的名称，AI员工据此调用，不可修改。" />
             <div className="font-mono text-sm text-foreground">{skill.name}</div>
           </div>
 
-          <div className="flex flex-col gap-1.5">
+          <div className="flex flex-col gap-2">
             <Label>描述</Label>
             <p className="text-sm text-muted-foreground">{skill.description || '—'}</p>
           </div>

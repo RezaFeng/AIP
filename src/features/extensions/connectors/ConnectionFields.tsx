@@ -314,7 +314,7 @@ export function ConnectionFields({ connection, disabled = false }: Props) {
       </div>
 
       {visibility === 'public' && hasCredentials({ auth, headers }) && (
-        <div className="flex flex-col gap-1.5">
+        <div className="flex flex-col gap-2">
           <Controller
             control={control}
             name="shareCredentials"
