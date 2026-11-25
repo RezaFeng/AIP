@@ -73,10 +73,11 @@ export function useConversations(archived: boolean) {
   });
 }
 
-export const useSession = (agentId: number, sessionId: string) =>
+export const useSession = (agentId: number | undefined, sessionId: string | undefined) =>
   useQuery({
-    queryKey: chatKeys.session(sessionId),
-    queryFn: () => sessionApi.get(agentId, sessionId),
+    queryKey: chatKeys.session(sessionId ?? ''),
+    enabled: Boolean(agentId && sessionId),
+    queryFn: () => sessionApi.get(agentId!, sessionId!),
   });
 
 /**
@@ -84,17 +85,19 @@ export const useSession = (agentId: number, sessionId: string) =>
  * select 的结果经 React Query 结构共享：刷新历史后内容未变的轮次保持原引用，
  * 已完成的回答因此不会随每次刷新重新解析 Markdown。
  */
-export const useTurns = (session: Session) =>
+export const useTurns = (session: Session | undefined) =>
   useQuery({
-    queryKey: chatKeys.thread(session.id),
-    queryFn: () => agUiApi.thread(session.agent_id, session.id),
+    queryKey: chatKeys.thread(session?.id ?? ''),
+    enabled: Boolean(session),
+    queryFn: () => agUiApi.thread(session!.agent_id, session!.id),
     select: buildTurns,
   });
 
-export const useSessionModels = (session: Session) =>
+export const useSessionModels = (session: Session | undefined) =>
   useQuery({
-    queryKey: chatKeys.models(session.id),
-    queryFn: () => sessionApi.models(session),
+    queryKey: chatKeys.models(session?.id ?? ''),
+    enabled: Boolean(session),
+    queryFn: () => sessionApi.models(session!),
   });
 
 export function useChatCache() {

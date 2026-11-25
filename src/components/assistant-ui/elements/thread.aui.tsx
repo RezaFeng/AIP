@@ -68,6 +68,7 @@ import {
 import {
   createContext,
   useContext,
+  useEffect,
   useLayoutEffect,
   useRef,
   useState,
@@ -78,6 +79,13 @@ import {
   type Ref,
   type UIEventHandler,
 } from 'react';
+import {
+  spring,
+  toCssTiming,
+  transition as motionTransition,
+  useShouldReduceMotion,
+  useTempoTransition,
+} from '@animate-ui/react/utils/motion';
 
 export type ThreadGroupPart = MessagePrimitive.GroupedParts.GroupPart;
 
@@ -230,6 +238,81 @@ const ThreadRoot: FC<{
     ScrollToBottom = ThreadScrollToBottom,
     ComposerTop,
   } = useContext(ThreadComponentsContext);
+  const footerRef = useRef<HTMLDivElement>(null);
+  const messagesRef = useRef<HTMLDivElement>(null);
+  const wasEmptyRef = useRef(isEmpty);
+  const lastEmptyBottomRef = useRef<number | null>(null);
+  const sinkAnimRef = useRef<Animation | null>(null);
+  const revealAnimRef = useRef<Animation | null>(null);
+  const reduce = useShouldReduceMotion();
+  const sinkTransition = useTempoTransition(spring.slide);
+  const revealTransition = useTempoTransition(motionTransition.reveal);
+
+  useLayoutEffect(() => {
+    if (!isEmpty) return;
+    const footerEl = footerRef.current;
+    if (!footerEl) return;
+    const measure = () => {
+      const target =
+        footerEl.querySelector<HTMLElement>('[data-slot="aui_composer-shell"]') ?? footerEl;
+      lastEmptyBottomRef.current = target.getBoundingClientRect().bottom;
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(footerEl);
+    if (footerEl.parentElement) observer.observe(footerEl.parentElement);
+    window.addEventListener('resize', measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, [isEmpty]);
+
+  useLayoutEffect(() => {
+    const wasEmpty = wasEmptyRef.current;
+    wasEmptyRef.current = isEmpty;
+    if (!wasEmpty || isEmpty) return;
+
+    sinkAnimRef.current?.cancel();
+    revealAnimRef.current?.cancel();
+    const fromBottom = lastEmptyBottomRef.current;
+    lastEmptyBottomRef.current = null;
+
+    const footerEl = footerRef.current;
+    if (!reduce && footerEl && fromBottom !== null) {
+      const target =
+        footerEl.querySelector<HTMLElement>('[data-slot="aui_composer-shell"]') ?? footerEl;
+      const toBottom = target.getBoundingClientRect().bottom;
+      const deltaY = fromBottom - toBottom;
+      if (deltaY < -8) {
+        sinkAnimRef.current = footerEl.animate(
+          [{ transform: `translateY(${deltaY}px)` }, { transform: 'translateY(0px)' }],
+          toCssTiming(sinkTransition),
+        );
+      }
+    }
+
+    const messagesEl = messagesRef.current;
+    if (messagesEl && messagesEl.childElementCount > 0) {
+      revealAnimRef.current = messagesEl.animate(
+        reduce
+          ? [{ opacity: 0 }, { opacity: 1 }]
+          : [
+              { opacity: 0, transform: 'translateY(12px)' },
+              { opacity: 1, transform: 'translateY(0px)' },
+            ],
+        toCssTiming(revealTransition),
+      );
+    }
+  }, [isEmpty, reduce, sinkTransition, revealTransition]);
+
+  useEffect(
+    () => () => {
+      sinkAnimRef.current?.cancel();
+      revealAnimRef.current?.cancel();
+    },
+    [],
+  );
 
   return (
     <ThreadPrimitive.Root
@@ -263,11 +346,16 @@ const ThreadRoot: FC<{
 
           <ThreadLoadEarlier />
 
-          <div data-slot="aui_message-group" className="flex flex-col gap-6 pb-6 empty:hidden">
+          <div
+            ref={messagesRef}
+            data-slot="aui_message-group"
+            className="flex flex-col gap-6 pb-6 empty:hidden"
+          >
             <ThreadPrimitive.Messages>{() => <ThreadMessage />}</ThreadPrimitive.Messages>
           </div>
 
           <ThreadPrimitive.ViewportFooter
+            ref={footerRef}
             className={cn(
               'aui-thread-viewport-footer bg-background relative flex flex-col overflow-visible',
               isEmpty
@@ -279,7 +367,11 @@ const ThreadRoot: FC<{
             <ThreadFollowupSuggestions />
             {ComposerTop && <ComposerTop />}
             <Composer autoFocus={autoFocus} placeholder={placeholder} />
-            <AuiIf condition={(s) => isNewChatView(s) && s.composer.isEmpty}>
+            <AuiIf
+              condition={(s) =>
+                isNewChatView(s) && s.composer.isEmpty && s.thread.suggestions.length > 0
+              }
+            >
               <ThreadSuggestions />
             </AuiIf>
           </ThreadPrimitive.ViewportFooter>
@@ -485,7 +577,7 @@ const ThreadWelcome: FC = () => {
 
 const ThreadSuggestions: FC = () => {
   return (
-    <div className="aui-thread-welcome-suggestions flex w-full flex-col">
+    <div className="aui-thread-welcome-suggestions flex w-full flex-col empty:hidden">
       <ThreadPrimitive.Suggestions>{() => <ThreadSuggestionItem />}</ThreadPrimitive.Suggestions>
     </div>
   );

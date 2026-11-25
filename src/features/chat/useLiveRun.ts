@@ -11,18 +11,21 @@ import { resumeRun, submitMessage, type ApprovalDecision, type ChatInput } from 
  * 运行结束后刷新公开历史并清空实时状态（跟随在后台进行，见 liveRuns）。
  * 返回的操作引用稳定（读取最新状态而不是闭包），便于下发给消息气泡。
  */
-export function useLiveRun(session: SessionRef, activeRunId?: string) {
+export function useLiveRun(session: SessionRef | undefined, activeRunId?: string) {
   const cache = useChatCache();
-  const agentId = session.agent_id;
-  const sessionId = session.id;
+  const agentId = session?.agent_id;
+  const sessionId = session?.id;
 
   const finish = useCallback(
-    () => Promise.all([cache.refreshSession(sessionId), cache.refreshConversations()]),
+    () =>
+      sessionId
+        ? Promise.all([cache.refreshSession(sessionId), cache.refreshConversations()])
+        : Promise.resolve(),
     [cache, sessionId],
   );
 
   useEffect(() => {
-    if (!activeRunId || liveRunOf(sessionId)?.runId === activeRunId) return;
+    if (!sessionId || !activeRunId || liveRunOf(sessionId)?.runId === activeRunId) return;
     trackRun(
       sessionId,
       emptyReply(activeRunId),
@@ -32,8 +35,9 @@ export function useLiveRun(session: SessionRef, activeRunId?: string) {
   }, [activeRunId, sessionId, finish]);
 
   const send = useCallback(
-    (input: ChatInput) =>
-      submitting(sessionId, async () => {
+    (input: ChatInput) => {
+      if (!agentId || !sessionId) return Promise.resolve();
+      return submitting(sessionId, async () => {
         const stream = await submitMessage({ agent_id: agentId, id: sessionId }, input, {
           known: cache.thread(sessionId),
         });
@@ -42,12 +46,14 @@ export function useLiveRun(session: SessionRef, activeRunId?: string) {
         // 新提问已保存：刷新历史以显示这一轮，刷新会话列表以更新版本与排序。
         // 提交已被接受，不必等刷新完成（输入框据此立即清空）
         void Promise.all([cache.refreshSession(sessionId), cache.refreshConversations()]);
-      }),
+      });
+    },
     [agentId, sessionId, cache, finish],
   );
 
   const decide = useCallback(
     async (decision: ApprovalDecision) => {
+      if (!agentId || !sessionId) return;
       const current = liveRunOf(sessionId);
       if (!current?.approval) return;
       const ref = { agent_id: agentId, id: sessionId };
@@ -58,6 +64,7 @@ export function useLiveRun(session: SessionRef, activeRunId?: string) {
   );
 
   const cancel = useCallback(async () => {
+    if (!sessionId) return;
     const current = liveRunOf(sessionId);
     if (!current) return;
     await runApi.cancel(current.runId);

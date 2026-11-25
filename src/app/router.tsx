@@ -30,16 +30,8 @@ export const router = createBrowserRouter([
         path: 'chat',
         lazy: async () => ({ Component: (await import('@/features/chat/ChatPage')).ChatPage }),
         children: [
-          {
-            index: true,
-            lazy: async () => ({ Component: (await import('@/features/chat/NewChat')).NewChat }),
-          },
-          {
-            path: ':agentId/:sessionId',
-            lazy: async () => ({
-              Component: (await import('@/features/chat/ChatSession')).ChatSession,
-            }),
-          },
+          { index: true, element: null },
+          { path: ':agentId/:sessionId', element: null },
         ],
       },
       { path: 'automation', element: <PendingPage title="自动任务" /> },

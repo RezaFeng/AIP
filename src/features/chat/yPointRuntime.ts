@@ -233,14 +233,34 @@ export function extractAppendInput(
   return { text, modelId, files };
 }
 
+/** 从已完成上传的附件构建乐观展示用的 FileRef 列表。 */
+export function extractOptimisticAttachments(msg: Pick<AppendMessage, 'attachments'>): FileRef[] {
+  return (msg.attachments ?? []).flatMap((attachment) => {
+    const part = attachment.content.find((c) => c.type === 'file');
+    if (!part || typeof part.data !== 'string') return [];
+    const mediaType =
+      (typeof part.mimeType === 'string' ? part.mimeType : attachment.contentType) ?? '';
+    return [
+      {
+        artifact_id: part.data,
+        filename: part.filename ?? attachment.name ?? '附件',
+        media_type: mediaType,
+        byte_size: attachment.file?.size ?? 0,
+        available: true,
+        included_in_context: !mediaType.startsWith('image/'),
+      },
+    ];
+  });
+}
+
 interface Options {
-  sessionId: string;
+  sessionId: string | undefined;
   turns: Turn[];
   isLoading: boolean;
   running: boolean;
   sendDisabled?: boolean;
   modelId: number | null;
-  onNew: (input: ChatInput) => Promise<void>;
+  onNew: (input: ChatInput, attachments: FileRef[]) => Promise<void>;
   onEdit: (turn: Turn, text: string) => void;
   onReload: (turn: Turn) => void;
   onCancel: () => Promise<void> | void;
@@ -261,7 +281,7 @@ export function useYPointRuntime({
 }: Options) {
   const [entryCache] = useState(() => new WeakMap<Turn, readonly [ChatEntry, ChatEntry]>());
   const [attachments] = useState(() => createYPointAttachmentAdapter());
-  const liveReply = useLiveRuns((s) => s.runs[sessionId]);
+  const liveReply = useLiveRuns((s) => (sessionId ? s.runs[sessionId] : undefined));
 
   const modelIdRef = useRef(modelId);
   const onNewRef = useRef(onNew);
@@ -284,8 +304,9 @@ export function useYPointRuntime({
     adapters: { attachments },
     onNew: async (msg) => {
       const input = extractAppendInput(msg, modelIdRef.current ?? undefined);
+      const optimisticFiles = extractOptimisticAttachments(msg);
       try {
-        await onNewRef.current(input);
+        await onNewRef.current(input, optimisticFiles);
       } catch (error) {
         toast.error((error as Error).message);
         throw error;

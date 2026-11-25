@@ -1,10 +1,11 @@
 import { createContext, useContext, useMemo, useRef, useState } from 'react';
-import { Outlet, useLocation } from 'react-router';
+import { useLocation } from 'react-router';
 import { breakpoints } from '@/app/breakpoints';
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from '@/components/ui/resizable';
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { useUiStore } from '@/layouts/uiStore';
+import { ChatWorkspace } from './ChatSession';
 import { ConversationList } from './ConversationList';
 
 interface ChatLayout {
@@ -41,7 +42,7 @@ export function ChatPage() {
     return (
       <ChatLayoutContext.Provider value={drawerLayout}>
         <div className="h-full min-h-0 overflow-hidden">
-          <Outlet />
+          <ChatWorkspace />
         </div>
         <Sheet open={drawerOpen} onOpenChange={setDrawerOpen}>
           <SheetContent
@@ -63,7 +64,7 @@ export function ChatPage() {
     return (
       <ChatLayoutContext.Provider value={hiddenLayout}>
         <div className="h-full min-h-0 overflow-hidden">
-          <Outlet />
+          <ChatWorkspace />
         </div>
       </ChatLayoutContext.Provider>
     );
@@ -89,7 +90,7 @@ export function ChatPage() {
       </ResizablePanel>
       <ResizableHandle />
       <ResizablePanel id="chat-outlet" minSize={480} style={{ overflow: 'hidden' }}>
-        <Outlet />
+        <ChatWorkspace />
       </ResizablePanel>
     </ResizablePanelGroup>
   );

@@ -30,8 +30,8 @@ export function ChatHeader({ title, menu, onOpenFiles, fileCount = 0, bordered =
   return (
     <header
       className={cn(
-        'flex h-14 shrink-0 items-center gap-2 bg-background px-4',
-        bordered && 'border-b border-border',
+        'flex h-14 shrink-0 items-center gap-2 border-b bg-background px-4 transition-colors',
+        bordered ? 'border-border' : 'border-transparent',
       )}
     >
       {openConversations && (

@@ -17,6 +17,7 @@ function run(
   { text, modelId, files }: ChatInput,
   history: History,
   signal?: AbortSignal,
+  messageId?: string,
 ) {
   const options: RunOptions = {
     expected_session_version: history.version,
@@ -35,7 +36,10 @@ function run(
       state: {},
       tools: [],
       context: [],
-      messages: [...history.messages, { id: randomUuid(), role: 'user', content: text }],
+      messages: [
+        ...history.messages,
+        { id: messageId ?? randomUuid(), role: 'user', content: text },
+      ],
       forwardedProps: options,
     },
     signal,
@@ -53,15 +57,15 @@ function run(
 export async function submitMessage(
   session: SessionRef,
   input: ChatInput,
-  { known, signal }: { known?: History; signal?: AbortSignal } = {},
+  { known, signal, messageId }: { known?: History; signal?: AbortSignal; messageId?: string } = {},
 ) {
   const latest = () => agUiApi.thread(session.agent_id, session.id);
-  if (!known) return run(session, input, await latest(), signal);
+  if (!known) return run(session, input, await latest(), signal, messageId);
   try {
-    return await run(session, input, known, signal);
+    return await run(session, input, known, signal, messageId);
   } catch (error) {
     if (!(error instanceof ApiError && error.status === 409)) throw error;
-    return run(session, input, await latest(), signal);
+    return run(session, input, await latest(), signal, messageId);
   }
 }
 
