@@ -27,7 +27,9 @@ import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
+  DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuSub,
   DropdownMenuSubContent,
@@ -36,6 +38,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { useUiStore } from '@/layouts/uiStore';
+import { cn } from '@/lib/utils';
 import { isAssistant } from './assistant';
 import { useAgentCapabilities, useChatAgents, type AgentSummary } from './queries';
 
@@ -115,11 +118,11 @@ export function ComposerStartControls({
       {showWorkspace && !compactWorkspace && (
         <Button
           type="button"
-          variant="secondary"
+          variant="ghost"
           size="sm"
           aria-label="默认工作区"
           onClick={() => toast.info('工作区暂未开放')}
-          className="h-8 gap-1.5 font-normal text-muted-foreground"
+          className="h-8 gap-1.5 px-2 text-xs font-normal text-muted-foreground hover:text-foreground @sm/composer:px-2.5"
         >
           <Folder className="size-3.5" />
           <span>默认工作区</span>
@@ -150,7 +153,15 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
   return (
     <DropdownMenu>
       <DropdownMenuTrigger
-        render={<Button type="button" variant="secondary" size="icon-sm" aria-label="更多能力" />}
+        render={
+          <Button
+            type="button"
+            variant="secondary"
+            size="icon-sm"
+            aria-label="更多能力"
+            className="shrink-0 rounded-full"
+          />
+        }
       >
         <Plus className="size-4" />
       </DropdownMenuTrigger>
@@ -185,15 +196,31 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
                 ? [{ id: agents.assistant.id, label: '南枢助手（通用）' }]
                 : []),
               ...(agents?.employees ?? []).map((e) => ({ id: e.id, label: e.name })),
-            ].map((item) => (
-              <DropdownMenuItem
-                key={item.id}
-                disabled={item.id === agent.id}
-                onClick={() => navigate(`/chat?agent=${item.id}`)}
-              >
-                <span className="truncate">{item.label}</span>
-              </DropdownMenuItem>
-            ))}
+            ].map((item) => {
+              const active = item.id === agent.id;
+              return (
+                <DropdownMenuItem
+                  key={item.id}
+                  aria-current={active ? 'true' : undefined}
+                  className={cn(
+                    'justify-between gap-2',
+                    active &&
+                      'bg-[var(--nw-nav-active-bg)] font-medium text-primary focus:bg-[var(--nw-nav-active-bg)] focus:text-primary focus:**:text-primary data-highlighted:bg-[var(--nw-nav-active-bg)] data-highlighted:text-primary',
+                  )}
+                  onClick={() => {
+                    if (!active) navigate(`/chat?agent=${item.id}`);
+                  }}
+                >
+                  <span className="truncate">{item.label}</span>
+                  {active && (
+                    <span
+                      aria-hidden="true"
+                      className="size-1.5 shrink-0 rounded-full bg-primary"
+                    />
+                  )}
+                </DropdownMenuItem>
+              );
+            })}
           </DropdownMenuSubContent>
         </DropdownMenuSub>
         <DropdownMenuSub>
@@ -201,7 +228,14 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
             <Blocks className="size-4" />
             技能
           </DropdownMenuSubTrigger>
-          <DropdownMenuSubContent className="max-h-64 w-52 max-w-[calc(100vw-1rem)]">
+          <DropdownMenuSubContent className="max-h-64 w-60 max-w-[calc(100vw-1rem)]">
+            <DropdownMenuGroup>
+              <DropdownMenuLabel className="flex items-center justify-between gap-2 text-xs font-normal text-muted-foreground">
+                <span>当前 AI员工技能</span>
+                <span className="text-[var(--nw-text-tertiary)]">按对话勾选暂未开放</span>
+              </DropdownMenuLabel>
+            </DropdownMenuGroup>
+            <DropdownMenuSeparator />
             {capabilities?.skills.length ? (
               capabilities.skills.map((name) => (
                 <DropdownMenuItem key={name} disabled>
@@ -209,7 +243,7 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
                 </DropdownMenuItem>
               ))
             ) : (
-              <DropdownMenuItem disabled>当前 AI员工未配置技能</DropdownMenuItem>
+              <DropdownMenuItem disabled>未配置技能</DropdownMenuItem>
             )}
           </DropdownMenuSubContent>
         </DropdownMenuSub>
@@ -218,7 +252,14 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
             <Plug className="size-4" />
             连接器
           </DropdownMenuSubTrigger>
-          <DropdownMenuSubContent className="max-h-64 w-52 max-w-[calc(100vw-1rem)]">
+          <DropdownMenuSubContent className="max-h-64 w-60 max-w-[calc(100vw-1rem)]">
+            <DropdownMenuGroup>
+              <DropdownMenuLabel className="flex items-center justify-between gap-2 text-xs font-normal text-muted-foreground">
+                <span>当前 AI员工连接器</span>
+                <span className="text-[var(--nw-text-tertiary)]">按对话勾选暂未开放</span>
+              </DropdownMenuLabel>
+            </DropdownMenuGroup>
+            <DropdownMenuSeparator />
             {capabilities?.connectors.length ? (
               capabilities.connectors.map((name) => (
                 <DropdownMenuItem key={name} disabled>
@@ -226,7 +267,7 @@ const ComposerPlusMenu = memo(function ComposerPlusMenu({
                 </DropdownMenuItem>
               ))
             ) : (
-              <DropdownMenuItem disabled>当前 AI员工未配置连接器</DropdownMenuItem>
+              <DropdownMenuItem disabled>未配置连接器</DropdownMenuItem>
             )}
             <DropdownMenuSeparator />
             <DropdownMenuCheckboxItem checked={confirmTools} onCheckedChange={toggleConfirmTools}>

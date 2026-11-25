@@ -10,6 +10,7 @@ y-point 已直接输出 AG-UI 1.0（2026-11-17，y-point `6a66226`），前端�
 - **运行中的文件**：`y-point.artifact.available` 只给出文件 ID，前端在运行结束刷新历史后才显示文件卡片。
 - **旧数据补充信息**：迁移前的助手消息补充信息以数据库 ID 为键，无法按消息 ID 对应，前端按 run_id 合并。
 - **`@ag-ui/client`**：y-point 的游标续传、审批恢复需带完整历史等扩展与通用客户端不完全一致，暂未接入。
+- **对话内按需勾选技能与连接器**：当前技能/连接器仅静态绑定在 AI员工上，AG-UI `forwardedProps` 也不允许动态传参。已提 issue：https://github.com/ExileLine/y-point/issues/7（副本 `docs/backend-proposals/run-capability-selection.md`）。前端先在 `+ → 技能 / 连接器` 子菜单保持只读展示并标注“按对话勾选暂未开放”；后端支持后改为显式勾选并在对话框显示选中标签。
 
 ## 对话性能（对照 dsh-desktop / Octop，2026-11-17）
 
