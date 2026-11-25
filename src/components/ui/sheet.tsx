@@ -1,34 +1,52 @@
 'use client';
 
 import * as React from 'react';
-import { cn } from '@/lib/utils';
+import { Dialog as SheetPrimitive } from '@animate-ui/react/primitives/base-ui/dialog';
 import { XIcon } from 'lucide-react';
-import { Dialog as SheetPrimitive } from '@animate-ui/react/primitives/radix-ui';
+import { Button } from '@/components/ui/button';
+import { cn } from '@/lib/utils';
 
-function Sheet({ ...props }: React.ComponentProps<typeof SheetPrimitive.Root>) {
-  return <SheetPrimitive.Root data-slot="sheet" {...props} />;
+function Sheet({ onOpenChange, ...props }: SheetPrimitive.Root.Props) {
+  return (
+    <SheetPrimitive.Root
+      data-slot="sheet"
+      onOpenChange={(next, details) => {
+        // 下拉选框打开时按 Escape 只关闭选框本身，避免连带关掉整个抽屉
+        if (
+          !next &&
+          details?.reason === 'escape-key' &&
+          document.querySelector('[data-slot="combobox-content"]')
+        ) {
+          details.cancel();
+          return;
+        }
+        onOpenChange?.(next, details);
+      }}
+      {...props}
+    />
+  );
 }
 
-function SheetTrigger({ ...props }: React.ComponentProps<typeof SheetPrimitive.Trigger>) {
+function SheetTrigger({ ...props }: SheetPrimitive.Trigger.Props) {
   return <SheetPrimitive.Trigger data-slot="sheet-trigger" {...props} />;
 }
 
-function SheetClose({ ...props }: React.ComponentProps<typeof SheetPrimitive.Close>) {
+function SheetClose({ ...props }: SheetPrimitive.Close.Props) {
   return <SheetPrimitive.Close data-slot="sheet-close" {...props} />;
 }
 
-function SheetPortal({ ...props }: React.ComponentProps<typeof SheetPrimitive.Portal>) {
+function SheetPortal({ ...props }: SheetPrimitive.Portal.Props) {
   return <SheetPrimitive.Portal data-slot="sheet-portal" {...props} />;
 }
 
-function SheetOverlay({
-  className,
-  ...props
-}: React.ComponentProps<typeof SheetPrimitive.Overlay>) {
+function SheetOverlay({ className, ...props }: SheetPrimitive.Backdrop.Props) {
   return (
-    <SheetPrimitive.Overlay
+    <SheetPrimitive.Backdrop
       data-slot="sheet-overlay"
-      className={cn('fixed inset-0 z-50 bg-black/50', className)}
+      className={cn(
+        'fixed inset-0 z-50 bg-black/10 supports-backdrop-filter:backdrop-blur-xs',
+        className,
+      )}
       {...props}
     />
   );
@@ -39,27 +57,34 @@ function SheetContent({
   children,
   side = 'right',
   showCloseButton = true,
-  onEscapeKeyDown,
+  initialFocus,
+  ref,
   ...props
-}: React.ComponentProps<typeof SheetPrimitive.Content> & {
+}: SheetPrimitive.Popup.Props & {
   side?: 'top' | 'right' | 'bottom' | 'left';
   showCloseButton?: boolean;
 }) {
+  const popupRef = React.useRef<HTMLDivElement>(null);
+  const mergedRef = React.useCallback(
+    (node: HTMLDivElement | null) => {
+      popupRef.current = node;
+      if (typeof ref === 'function') ref(node);
+      else if (ref) ref.current = node;
+    },
+    [ref],
+  );
+
   return (
     <SheetPortal>
       <SheetOverlay />
-      <SheetPrimitive.Content
+      <SheetPrimitive.Popup
+        ref={mergedRef}
         data-slot="sheet-content"
         data-side={side}
-        onEscapeKeyDown={(e) => {
-          if (document.querySelector('[data-slot="combobox-content"]')) {
-            e.preventDefault();
-            return;
-          }
-          onEscapeKeyDown?.(e);
-        }}
+        // 默认聚焦抽屉容器本身，避免跳过禁用输入框后把焦点落到首个 FieldHint「?」图标上误弹 Tooltip
+        initialFocus={initialFocus ?? popupRef}
         className={cn(
-          'fixed z-50 flex flex-col gap-4 bg-background shadow-lg',
+          'fixed z-50 flex flex-col gap-4 bg-popover bg-clip-padding text-sm text-popover-foreground shadow-lg outline-none will-change-transform',
           side === 'right' && 'inset-y-0 right-0 h-full w-3/4 border-l sm:max-w-sm',
           side === 'left' && 'inset-y-0 left-0 h-full w-3/4 border-r sm:max-w-sm',
           side === 'top' && 'inset-x-0 top-0 h-auto border-b',
@@ -70,12 +95,15 @@ function SheetContent({
       >
         {children}
         {showCloseButton && (
-          <SheetPrimitive.Close className="absolute top-4 right-4 rounded-xs opacity-70 ring-offset-background transition-opacity hover:opacity-100 focus:ring-2 focus:ring-ring focus:ring-offset-2 focus:outline-hidden disabled:pointer-events-none data-[state=open]:bg-secondary">
-            <XIcon className="size-4" />
-            <span className="sr-only">Close</span>
+          <SheetPrimitive.Close
+            data-slot="sheet-close"
+            render={<Button variant="ghost" className="absolute top-3 right-3" size="icon-sm" />}
+          >
+            <XIcon />
+            <span className="sr-only">关闭</span>
           </SheetPrimitive.Close>
         )}
-      </SheetPrimitive.Content>
+      </SheetPrimitive.Popup>
     </SheetPortal>
   );
 }
@@ -84,7 +112,7 @@ function SheetHeader({ className, ...props }: React.ComponentProps<'div'>) {
   return (
     <div
       data-slot="sheet-header"
-      className={cn('flex flex-col gap-1.5 p-4', className)}
+      className={cn('flex flex-col gap-0.5 p-4', className)}
       {...props}
     />
   );
@@ -100,20 +128,17 @@ function SheetFooter({ className, ...props }: React.ComponentProps<'div'>) {
   );
 }
 
-function SheetTitle({ className, ...props }: React.ComponentProps<typeof SheetPrimitive.Title>) {
+function SheetTitle({ className, ...props }: SheetPrimitive.Title.Props) {
   return (
     <SheetPrimitive.Title
       data-slot="sheet-title"
-      className={cn('font-semibold text-foreground', className)}
+      className={cn('text-base font-medium text-foreground', className)}
       {...props}
     />
   );
 }
 
-function SheetDescription({
-  className,
-  ...props
-}: React.ComponentProps<typeof SheetPrimitive.Description>) {
+function SheetDescription({ className, ...props }: SheetPrimitive.Description.Props) {
   return (
     <SheetPrimitive.Description
       data-slot="sheet-description"
