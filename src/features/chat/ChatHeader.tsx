@@ -81,23 +81,21 @@ export function ChatHeader({ title, menu, onOpenFiles, fileCount = 0, bordered =
       )}
       {onOpenFiles && (
         <Tooltip>
-          <TooltipTrigger asChild>
-            <div className="relative inline-flex">
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                onClick={onOpenFiles}
-                aria-label="展开文件栏"
-              >
-                <PanelRightOpen className="size-[18px]" />
-              </Button>
-              {fileCount > 0 && (
-                <span className="pointer-events-none absolute -top-0.5 -right-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[10px] font-medium text-primary-foreground">
-                  {fileCount > 99 ? '99+' : fileCount}
-                </span>
-              )}
-            </div>
+          <TooltipTrigger render={<div className="relative inline-flex" />}>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              onClick={onOpenFiles}
+              aria-label="展开文件栏"
+            >
+              <PanelRightOpen className="size-[18px]" />
+            </Button>
+            {fileCount > 0 && (
+              <span className="pointer-events-none absolute -top-0.5 -right-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[10px] font-medium text-primary-foreground">
+                {fileCount > 99 ? '99+' : fileCount}
+              </span>
+            )}
           </TooltipTrigger>
           <TooltipContent>会话文件</TooltipContent>
         </Tooltip>

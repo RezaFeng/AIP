@@ -228,15 +228,17 @@ function DocumentView({ source, file: ref, stage, download, onRetry }: DocumentV
                 <ZoomOut className="size-[17px]" />
               </FloatButton>
               <Tooltip>
-                <TooltipTrigger asChild>
-                  <button
-                    type="button"
-                    disabled={!zoom.canReset}
-                    onClick={() => viewer.current?.resetZoom()}
-                    className="h-[30px] min-w-12 cursor-pointer rounded px-1 text-xs text-foreground tabular-nums transition-colors hover:bg-muted disabled:cursor-default disabled:hover:bg-transparent"
-                  >
-                    {Math.round(zoom.scale * 100)}%
-                  </button>
+                <TooltipTrigger
+                  render={
+                    <button
+                      type="button"
+                      disabled={!zoom.canReset}
+                      onClick={() => viewer.current?.resetZoom()}
+                      className="h-[30px] min-w-12 cursor-pointer rounded px-1 text-xs text-foreground tabular-nums transition-colors hover:bg-muted disabled:cursor-default disabled:hover:bg-transparent"
+                    />
+                  }
+                >
+                  {Math.round(zoom.scale * 100)}%
                 </TooltipTrigger>
                 <TooltipContent>恢复 100%</TooltipContent>
               </Tooltip>
@@ -269,21 +271,23 @@ interface FloatButtonProps {
 
 function FloatButton({ title, active, disabled, onClick, children }: FloatButtonProps) {
   return (
-    <Tooltip side="left">
-      <TooltipTrigger asChild>
-        <Button
-          type="button"
-          variant={active ? 'secondary' : 'ghost'}
-          size="icon-sm"
-          disabled={disabled}
-          aria-label={title}
-          onClick={onClick}
-          className={cn('rounded-full', active && 'bg-[var(--nw-primary-subtle)] text-primary')}
-        >
-          {children}
-        </Button>
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <Button
+            type="button"
+            variant={active ? 'secondary' : 'ghost'}
+            size="icon-sm"
+            disabled={disabled}
+            aria-label={title}
+            onClick={onClick}
+            className={cn('rounded-full', active && 'bg-[var(--nw-primary-subtle)] text-primary')}
+          />
+        }
+      >
+        {children}
       </TooltipTrigger>
-      <TooltipContent>{title}</TooltipContent>
+      <TooltipContent side="left">{title}</TooltipContent>
     </Tooltip>
   );
 }

@@ -51,7 +51,7 @@ export function CallabilityTag({ callability }: { callability: Callability }) {
 
   return (
     <Tooltip>
-      <TooltipTrigger asChild>{tag}</TooltipTrigger>
+      <TooltipTrigger render={tag} />
       <TooltipContent className="max-w-xs">{hint}</TooltipContent>
     </Tooltip>
   );

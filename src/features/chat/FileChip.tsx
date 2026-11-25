@@ -55,30 +55,34 @@ function FileChip({ file }: { file: FileRef }) {
           onClick={(e) => e.stopPropagation()}
         >
           <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                aria-label="预览"
-                onClick={() => previewFile(file)}
-              >
-                <Eye className="size-3.5" />
-              </Button>
+            <TooltipTrigger
+              render={
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label="预览"
+                  onClick={() => previewFile(file)}
+                />
+              }
+            >
+              <Eye className="size-3.5" />
             </TooltipTrigger>
             <TooltipContent>预览</TooltipContent>
           </Tooltip>
           <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                aria-label="下载"
-                onClick={() => downloadFile(file)}
-              >
-                <Download className="size-3.5" />
-              </Button>
+            <TooltipTrigger
+              render={
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label="下载"
+                  onClick={() => downloadFile(file)}
+                />
+              }
+            >
+              <Download className="size-3.5" />
             </TooltipTrigger>
             <TooltipContent>下载</TooltipContent>
           </Tooltip>

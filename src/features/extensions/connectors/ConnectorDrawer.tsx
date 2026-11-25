@@ -242,13 +242,13 @@ function ConnectorDrawerBody({
           >
             <TabsTrigger
               value="basic"
-              className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-[state=active]:text-primary"
+              className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-active:text-primary"
             >
               基础信息
             </TabsTrigger>
             <TabsTrigger
               value="tools"
-              className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-[state=active]:text-primary"
+              className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-active:text-primary"
             >
               工具（{connector.tools.length}）
             </TabsTrigger>
@@ -451,10 +451,8 @@ function ToolRow({ tool, remote, busy, locked, onAct, onConfirmReadOnly, onSync 
       {/* 写操作每次调用前都需审批，审批方式只对只读工具生效 */}
       {write ? (
         <Tooltip>
-          <TooltipTrigger asChild>
-            <span tabIndex={0} className="inline-flex">
-              {approvalControl}
-            </span>
+          <TooltipTrigger render={<span tabIndex={0} className="inline-flex" />}>
+            {approvalControl}
           </TooltipTrigger>
           <TooltipContent className="max-w-xs">
             写操作每次调用前都需审批，审批方式不生效；只读工具可在“…”中确认为只读

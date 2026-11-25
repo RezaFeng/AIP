@@ -50,17 +50,19 @@ export function SessionFiles(props: Props) {
           工作区 / {title}
         </span>
         <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              loading={refreshing}
-              onClick={onRefresh}
-              aria-label="刷新文件"
-            >
-              {!refreshing && <RefreshCw className="size-3.5" />}
-            </Button>
+          <TooltipTrigger
+            render={
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                loading={refreshing}
+                onClick={onRefresh}
+                aria-label="刷新文件"
+              />
+            }
+          >
+            {!refreshing && <RefreshCw className="size-3.5" />}
           </TooltipTrigger>
           <TooltipContent>刷新</TooltipContent>
         </Tooltip>

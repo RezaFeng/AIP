@@ -294,7 +294,7 @@ function AttachmentChip({ file, onRemove }: { file: Attachment; onRemove: () => 
 
   return (
     <Tooltip>
-      <TooltipTrigger asChild>{chip}</TooltipTrigger>
+      <TooltipTrigger render={chip} />
       <TooltipContent>上传失败，点击移除后重试</TooltipContent>
     </Tooltip>
   );

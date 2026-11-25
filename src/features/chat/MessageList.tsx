@@ -240,17 +240,19 @@ const QuestionActions = memo(function QuestionActions({ turn }: { turn: Turn }) 
       <div className="flex items-center gap-0.5">
         <CopyActionButton text={turn.question.content} />
         <Tooltip>
-          <TooltipTrigger asChild>
-            <ActionBarPrimitive.Edit asChild>
-              <button
-                type="button"
-                aria-label="编辑后重新发送"
-                className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-40"
-              >
-                <PencilLine className="size-3.5" />
-              </button>
-            </ActionBarPrimitive.Edit>
-          </TooltipTrigger>
+          <ActionBarPrimitive.Edit asChild>
+            <TooltipTrigger
+              render={
+                <button
+                  type="button"
+                  aria-label="编辑后重新发送"
+                  className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-40"
+                />
+              }
+            >
+              <PencilLine className="size-3.5" />
+            </TooltipTrigger>
+          </ActionBarPrimitive.Edit>
           <TooltipContent>编辑后重新发送</TooltipContent>
         </Tooltip>
       </div>
@@ -266,42 +268,48 @@ const AnswerActions = memo(function AnswerActions({ reply }: { reply: Reply }) {
       <div className="flex items-center gap-0.5">
         <CopyActionButton text={answerOf(reply)} />
         <Tooltip>
-          <TooltipTrigger asChild>
-            <ActionBarPrimitive.Reload asChild>
-              <button
-                type="button"
-                aria-label="重新生成"
-                className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-40"
-              >
-                <RotateCw className="size-3.5" />
-              </button>
-            </ActionBarPrimitive.Reload>
-          </TooltipTrigger>
+          <ActionBarPrimitive.Reload asChild>
+            <TooltipTrigger
+              render={
+                <button
+                  type="button"
+                  aria-label="重新生成"
+                  className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-40"
+                />
+              }
+            >
+              <RotateCw className="size-3.5" />
+            </TooltipTrigger>
+          </ActionBarPrimitive.Reload>
           <TooltipContent>重新生成</TooltipContent>
         </Tooltip>
         <Tooltip>
-          <TooltipTrigger asChild>
-            <button
-              type="button"
-              aria-label="有帮助"
-              onClick={feedback}
-              className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-            >
-              <ThumbsUp className="size-3.5" />
-            </button>
+          <TooltipTrigger
+            render={
+              <button
+                type="button"
+                aria-label="有帮助"
+                onClick={feedback}
+                className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+              />
+            }
+          >
+            <ThumbsUp className="size-3.5" />
           </TooltipTrigger>
           <TooltipContent>有帮助</TooltipContent>
         </Tooltip>
         <Tooltip>
-          <TooltipTrigger asChild>
-            <button
-              type="button"
-              aria-label="待改进"
-              onClick={feedback}
-              className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-            >
-              <ThumbsDown className="size-3.5" />
-            </button>
+          <TooltipTrigger
+            render={
+              <button
+                type="button"
+                aria-label="待改进"
+                onClick={feedback}
+                className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+              />
+            }
+          >
+            <ThumbsDown className="size-3.5" />
           </TooltipTrigger>
           <TooltipContent>待改进</TooltipContent>
         </Tooltip>

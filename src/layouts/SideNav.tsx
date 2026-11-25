@@ -78,18 +78,20 @@ export function SideNav({ items, collapsed, onToggle, badge, switchTo }: Props) 
                       <span>{label}</span>
                     </SidebarMenuButton>
                     {showPanelToggle && (
-                      <Tooltip side="right" sideOffset={8}>
-                        <TooltipTrigger asChild>
-                          <SidebarMenuAction
-                            type="button"
-                            aria-label={conversationsHidden ? '展开会话列表' : '收起会话列表'}
-                            aria-pressed={!conversationsHidden}
-                            onClick={toggleConversations}
-                          >
-                            <ArrowLeftRight />
-                          </SidebarMenuAction>
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <SidebarMenuAction
+                              type="button"
+                              aria-label={conversationsHidden ? '展开会话列表' : '收起会话列表'}
+                              aria-pressed={!conversationsHidden}
+                              onClick={toggleConversations}
+                            />
+                          }
+                        >
+                          <ArrowLeftRight />
                         </TooltipTrigger>
-                        <TooltipContent>
+                        <TooltipContent side="right" sideOffset={8}>
                           {conversationsHidden ? '展开会话列表' : '收起会话列表'}
                         </TooltipContent>
                       </Tooltip>

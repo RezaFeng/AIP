@@ -48,7 +48,7 @@ export function ExtensionsTabBar({
           <TabsTrigger
             key={key}
             value={key}
-            className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-[state=active]:text-primary"
+            className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-active:text-primary"
           >
             {label}
           </TabsTrigger>
@@ -83,14 +83,16 @@ export function FieldHint({
       <Label htmlFor={htmlFor}>{pending ? <PendingLabel label={label} /> : label}</Label>
       {hint && (
         <Tooltip>
-          <TooltipTrigger asChild>
-            <button
-              type="button"
-              className="inline-flex cursor-help items-center text-[var(--nw-text-tertiary)] transition-colors hover:text-foreground"
-              aria-label={`${label}说明`}
-            >
-              <CircleHelp className="size-3.5" />
-            </button>
+          <TooltipTrigger
+            render={
+              <button
+                type="button"
+                className="inline-flex cursor-help items-center text-[var(--nw-text-tertiary)] transition-colors hover:text-foreground"
+                aria-label={`${label}说明`}
+              />
+            }
+          >
+            <CircleHelp className="size-3.5" />
           </TooltipTrigger>
           <TooltipContent className="max-w-xs">{hint}</TooltipContent>
         </Tooltip>

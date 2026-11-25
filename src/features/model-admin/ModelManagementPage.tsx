@@ -6,7 +6,7 @@ import type { Model, Provider } from '@/api/models';
 import { EmptyState } from '@/components/EmptyState';
 import { PageHeader, PageShell } from '@/components/PageShell';
 import { Button } from '@/components/ui/button';
-import { Tabs, TabsContent, TabsContents, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { ImportModelsDrawer } from './ImportModelsDrawer';
 import { ModelEditDrawer } from './ModelEditDrawer';
 import { ModelTable } from './ModelTable';
@@ -80,13 +80,13 @@ export function ModelManagementPage() {
         >
           <TabsTrigger
             value="models"
-            className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-[state=active]:text-primary"
+            className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-active:text-primary"
           >
             模型列表
           </TabsTrigger>
           <TabsTrigger
             value="providers"
-            className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-[state=active]:text-primary"
+            className="h-auto flex-none rounded-none px-0 pt-1 pb-2.5 text-sm data-active:text-primary"
           >
             供应商
           </TabsTrigger>
@@ -95,7 +95,7 @@ export function ModelManagementPage() {
         {isEmpty ? (
           <OnboardingEmptyState onStart={() => openOverlay({ type: 'provider' })} />
         ) : (
-          <TabsContents>
+          <>
             <TabsContent value="models">
               <ModelTable
                 models={models.data ?? []}
@@ -113,7 +113,7 @@ export function ModelManagementPage() {
                 onImport={(provider) => openOverlay({ type: 'import', providerId: provider.id })}
               />
             </TabsContent>
-          </TabsContents>
+          </>
         )}
       </Tabs>
 

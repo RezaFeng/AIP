@@ -156,16 +156,18 @@ export function Workspace({ tabs, files, onDownload }: Props) {
         </div>
 
         <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              onClick={tabs.collapse}
-              aria-label="收起文件栏"
-            >
-              <PanelRightClose className="size-4" />
-            </Button>
+          <TooltipTrigger
+            render={
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                onClick={tabs.collapse}
+                aria-label="收起文件栏"
+              />
+            }
+          >
+            <PanelRightClose className="size-4" />
           </TooltipTrigger>
           <TooltipContent>收起文件栏</TooltipContent>
         </Tooltip>

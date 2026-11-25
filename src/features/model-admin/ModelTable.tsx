@@ -144,14 +144,16 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
             {modelTypeLabels[modelType(m)]}
             {pending.length > 0 && (
               <Tooltip>
-                <TooltipTrigger asChild>
-                  <span
-                    tabIndex={0}
-                    className="inline-flex cursor-help items-center text-[var(--nw-warning)]"
-                    aria-label={`待验证：${pending.map((c) => capabilityLabels[c]).join('、')}`}
-                  >
-                    <CircleAlert className="size-3.5" />
-                  </span>
+                <TooltipTrigger
+                  render={
+                    <span
+                      tabIndex={0}
+                      className="inline-flex cursor-help items-center text-[var(--nw-warning)]"
+                      aria-label={`待验证：${pending.map((c) => capabilityLabels[c]).join('、')}`}
+                    />
+                  }
+                >
+                  <CircleAlert className="size-3.5" />
                 </TooltipTrigger>
                 <TooltipContent>
                   待验证：{pending.map((c) => capabilityLabels[c]).join('、')}
@@ -180,13 +182,15 @@ export function ModelTable({ models, providers, loading, onEdit }: Props) {
         if (m.availability_failure) {
           return (
             <Tooltip>
-              <TooltipTrigger asChild>
-                <Badge
-                  variant="outline"
-                  className="cursor-help border-[var(--nw-error-border)] bg-[var(--nw-error-bg)] font-normal text-[var(--nw-error)]"
-                >
-                  暂不可用
-                </Badge>
+              <TooltipTrigger
+                render={
+                  <Badge
+                    variant="outline"
+                    className="cursor-help border-[var(--nw-error-border)] bg-[var(--nw-error-bg)] font-normal text-[var(--nw-error)]"
+                  />
+                }
+              >
+                暂不可用
               </TooltipTrigger>
               <TooltipContent className="max-w-xs">
                 {availabilityFailureLabel(m.availability_failure)}

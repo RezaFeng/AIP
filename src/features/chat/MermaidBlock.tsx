@@ -78,16 +78,18 @@ export function MermaidBlock({ source }: { source: string }) {
         {view === 'diagram' ? (
           <>
             <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label="缩小"
-                  onClick={() => zoomBy(-ZOOM_STEP)}
-                >
-                  <ZoomOut className="size-3.5" />
-                </Button>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label="缩小"
+                    onClick={() => zoomBy(-ZOOM_STEP)}
+                  />
+                }
+              >
+                <ZoomOut className="size-3.5" />
               </TooltipTrigger>
               <TooltipContent>缩小</TooltipContent>
             </Tooltip>
@@ -95,44 +97,50 @@ export function MermaidBlock({ source }: { source: string }) {
               {Math.round(zoom * 100)}%
             </span>
             <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label="放大"
-                  onClick={() => zoomBy(ZOOM_STEP)}
-                >
-                  <ZoomIn className="size-3.5" />
-                </Button>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label="放大"
+                    onClick={() => zoomBy(ZOOM_STEP)}
+                  />
+                }
+              >
+                <ZoomIn className="size-3.5" />
               </TooltipTrigger>
               <TooltipContent>放大</TooltipContent>
             </Tooltip>
             <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label="重置"
-                  onClick={() => setZoom(1)}
-                >
-                  <RotateCcw className="size-3.5" />
-                </Button>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label="重置"
+                    onClick={() => setZoom(1)}
+                  />
+                }
+              >
+                <RotateCcw className="size-3.5" />
               </TooltipTrigger>
               <TooltipContent>重置</TooltipContent>
             </Tooltip>
             <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label="下载 SVG"
-                  onClick={download}
-                >
-                  <Download className="size-3.5" />
-                </Button>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label="下载 SVG"
+                    onClick={download}
+                  />
+                }
+              >
+                <Download className="size-3.5" />
               </TooltipTrigger>
               <TooltipContent>下载 SVG</TooltipContent>
             </Tooltip>
