@@ -62,14 +62,15 @@ function SessionView({ session }: { session: Session }) {
   const cache = useChatCache();
   const isDesktop = useMinWidth(breakpoints.desktop);
   const isTablet = useMinWidth(breakpoints.tablet);
-  const { chatPanels, resizeChatPanel } = useUiStore();
+  const workspaceWidth = useUiStore((s) => s.chatPanels.workspace);
+  const resizeChatPanel = useUiStore((s) => s.resizeChatPanel);
   // 文件栏默认收起，由用户主动打开（或点击文件预览时打开）
   const tabs = useWorkspaceTabs();
   const turns = useTurns(session);
   const models = useSessionModels(session);
   const agents = useChatAgents();
   const menuFor = useConversationMenu();
-  const workspaceWidthRef = useRef(chatPanels.workspace);
+  const workspaceWidthRef = useRef(workspaceWidth);
 
   // 历史轮次引用稳定（见 useTurns）：流式输出与刷新历史时，已完成的回答跳过重渲染
   const history = turns.data ?? NO_TURNS;
@@ -216,7 +217,7 @@ function SessionView({ session }: { session: Session }) {
                 <ResizableHandle />
                 <ResizablePanel
                   id="workspace"
-                  defaultSize={chatPanels.workspace}
+                  defaultSize={workspaceWidth}
                   minSize={360}
                   onResize={(size) => {
                     workspaceWidthRef.current = size.inPixels;

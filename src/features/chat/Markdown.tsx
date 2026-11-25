@@ -4,9 +4,13 @@ import {
 } from '@assistant-ui/react-streamdown';
 import { cjk } from '@streamdown/cjk';
 import { code } from '@streamdown/code';
-import type { ComponentPropsWithoutRef } from 'react';
+import { lazy, Suspense, type ComponentPropsWithoutRef } from 'react';
 import { Streamdown, useIsCodeFenceIncomplete } from 'streamdown';
-import { MermaidBlock } from './MermaidBlock';
+import { Skeleton } from '@/components/ui/skeleton';
+
+const MermaidBlock = lazy(() =>
+  import('./MermaidBlock').then((m) => ({ default: m.MermaidBlock })),
+);
 
 const plugins = { code, cjk };
 const shikiTheme: [string, string] = ['github-light', 'github-light'];
@@ -26,7 +30,11 @@ function CodeOverride({ className, children, ...props }: CodeProps) {
   const isIncomplete = useIsCodeFenceIncomplete();
   const isMermaid = className?.includes('language-mermaid');
   if (isMermaid && !isIncomplete) {
-    return <MermaidBlock source={String(children ?? '').replace(/\n$/, '')} />;
+    return (
+      <Suspense fallback={<Skeleton className="my-3 h-40 w-full rounded-lg" />}>
+        <MermaidBlock source={String(children ?? '').replace(/\n$/, '')} />
+      </Suspense>
+    );
   }
   return (
     <code className={className} {...withoutNode(props)}>

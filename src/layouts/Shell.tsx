@@ -23,7 +23,9 @@ interface Props {
 
 /** 应用外壳：基于官方 Animate UI Base UI Sidebar 原语驱动桌面折叠与移动端抽屉导航。 */
 export function Shell(props: Props) {
-  const { navCollapsed, setNavCollapsed, toggleNav } = useUiStore();
+  const navCollapsed = useUiStore((s) => s.navCollapsed);
+  const setNavCollapsed = useUiStore((s) => s.setNavCollapsed);
+  const toggleNav = useUiStore((s) => s.toggleNav);
 
   return (
     <SidebarProvider

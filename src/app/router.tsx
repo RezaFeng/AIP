@@ -1,20 +1,22 @@
 import { createBrowserRouter, Navigate } from 'react-router';
-import { LoginPage } from '@/features/auth/LoginPage';
-import { ChatPage } from '@/features/chat/ChatPage';
-import { ChatSession } from '@/features/chat/ChatSession';
-import { NewChat } from '@/features/chat/NewChat';
 import { RequireAuth } from '@/features/auth/RequireAuth';
-import { ExtensionsPage } from '@/features/extensions/ExtensionsPage';
-import { ModelManagementPage } from '@/features/model-admin/ModelManagementPage';
 import { AdminLayout } from '@/layouts/AdminLayout';
 import { AppLayout } from '@/layouts/AppLayout';
 import { PendingPage } from '@/pages/PendingPage';
 import { RouteError } from '@/pages/RouteError';
 
+const EmptyFallback = () => null;
+
 export const router = createBrowserRouter([
-  { path: '/login', element: <LoginPage />, errorElement: <RouteError /> },
+  {
+    path: '/login',
+    HydrateFallback: EmptyFallback,
+    lazy: async () => ({ Component: (await import('@/features/auth/LoginPage')).LoginPage }),
+    errorElement: <RouteError />,
+  },
   {
     path: '/',
+    HydrateFallback: EmptyFallback,
     element: (
       <RequireAuth>
         <AppLayout />
@@ -26,19 +28,33 @@ export const router = createBrowserRouter([
       { path: 'workbench', element: <PendingPage title="工作台" /> },
       {
         path: 'chat',
-        element: <ChatPage />,
+        lazy: async () => ({ Component: (await import('@/features/chat/ChatPage')).ChatPage }),
         children: [
-          { index: true, element: <NewChat /> },
-          { path: ':agentId/:sessionId', element: <ChatSession /> },
+          {
+            index: true,
+            lazy: async () => ({ Component: (await import('@/features/chat/NewChat')).NewChat }),
+          },
+          {
+            path: ':agentId/:sessionId',
+            lazy: async () => ({
+              Component: (await import('@/features/chat/ChatSession')).ChatSession,
+            }),
+          },
         ],
       },
       { path: 'automation', element: <PendingPage title="自动任务" /> },
-      { path: 'extensions/:tab?', element: <ExtensionsPage /> },
+      {
+        path: 'extensions/:tab?',
+        lazy: async () => ({
+          Component: (await import('@/features/extensions/ExtensionsPage')).ExtensionsPage,
+        }),
+      },
       { path: 'knowledge', element: <PendingPage title="知识空间" /> },
     ],
   },
   {
     path: '/admin',
+    HydrateFallback: EmptyFallback,
     element: (
       <RequireAuth adminOnly>
         <AdminLayout />
@@ -47,7 +63,13 @@ export const router = createBrowserRouter([
     errorElement: <RouteError />,
     children: [
       { index: true, element: <Navigate to="/admin/models" replace /> },
-      { path: 'models', element: <ModelManagementPage /> },
+      {
+        path: 'models',
+        lazy: async () => ({
+          Component: (await import('@/features/model-admin/ModelManagementPage'))
+            .ModelManagementPage,
+        }),
+      },
       { path: 'users', element: <PendingPage title="用户管理" /> },
     ],
   },

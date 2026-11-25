@@ -37,7 +37,8 @@ export function SideNav({ items, collapsed, onToggle, badge, switchTo }: Props) 
   const { pathname } = useLocation();
   const selected = items.find((item) => pathname.startsWith(item.path))?.path;
   const { isMobile } = useSidebar();
-  const { conversationsHidden, toggleConversations } = useUiStore();
+  const conversationsHidden = useUiStore((s) => s.conversationsHidden);
+  const toggleConversations = useUiStore((s) => s.toggleConversations);
 
   return (
     <>

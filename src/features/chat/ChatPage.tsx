@@ -1,4 +1,4 @@
-import { createContext, useContext, useRef, useState } from 'react';
+import { createContext, useContext, useMemo, useRef, useState } from 'react';
 import { Outlet, useLocation } from 'react-router';
 import { breakpoints } from '@/app/breakpoints';
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from '@/components/ui/resizable';
@@ -19,11 +19,19 @@ export const useChatLayout = () => useContext(ChatLayoutContext);
 /** 对话页：会话列表 | 对话内容（内容区自行决定是否显示文件栏）。 */
 export function ChatPage() {
   const isLaptopUp = useMinWidth(breakpoints.laptop);
-  const { chatPanels, resizeChatPanel, conversationsHidden, toggleConversations } = useUiStore();
+  const conversationsWidth = useUiStore((s) => s.chatPanels.conversations);
+  const resizeChatPanel = useUiStore((s) => s.resizeChatPanel);
+  const conversationsHidden = useUiStore((s) => s.conversationsHidden);
+  const toggleConversations = useUiStore((s) => s.toggleConversations);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const { pathname } = useLocation();
   const [lastPath, setLastPath] = useState(pathname);
-  const widthRef = useRef(chatPanels.conversations);
+  const widthRef = useRef(conversationsWidth);
+  const drawerLayout = useMemo(() => ({ openConversations: () => setDrawerOpen(true) }), []);
+  const hiddenLayout = useMemo(
+    () => ({ openConversations: toggleConversations }),
+    [toggleConversations],
+  );
   if (pathname !== lastPath) {
     setLastPath(pathname);
     setDrawerOpen(false);
@@ -31,7 +39,7 @@ export function ChatPage() {
 
   if (!isLaptopUp) {
     return (
-      <ChatLayoutContext.Provider value={{ openConversations: () => setDrawerOpen(true) }}>
+      <ChatLayoutContext.Provider value={drawerLayout}>
         <div className="h-full min-h-0">
           <Outlet />
         </div>
@@ -53,7 +61,7 @@ export function ChatPage() {
   // 会话列表由侧栏“对话”菜单项上的按钮收起；收起后对话头部也提供展开入口
   if (conversationsHidden) {
     return (
-      <ChatLayoutContext.Provider value={{ openConversations: toggleConversations }}>
+      <ChatLayoutContext.Provider value={hiddenLayout}>
         <div className="h-full min-h-0">
           <Outlet />
         </div>
@@ -69,7 +77,7 @@ export function ChatPage() {
     >
       <ResizablePanel
         id="conversations"
-        defaultSize={chatPanels.conversations}
+        defaultSize={conversationsWidth}
         minSize={220}
         maxSize={360}
         onResize={(size) => {
