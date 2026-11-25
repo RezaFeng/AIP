@@ -1,12 +1,32 @@
-import { createContext, useContext, useMemo, useRef, useState } from 'react';
+import {
+  ReducedMotionConfig,
+  transition as motionTransition,
+  useShouldReduceMotion,
+  useTempoTransition,
+} from '@animate-ui/react/utils/motion';
+import { motion } from 'motion/react';
+import {
+  createContext,
+  useContext,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type PointerEvent,
+  type RefObject,
+} from 'react';
 import { useLocation } from 'react-router';
 import { breakpoints } from '@/app/breakpoints';
-import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from '@/components/ui/resizable';
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
 import { useMinWidth } from '@/hooks/useMediaQuery';
 import { useUiStore } from '@/layouts/uiStore';
 import { ChatWorkspace } from './ChatSession';
 import { ConversationList } from './ConversationList';
+
+const MIN_WIDTH = 220;
+const MAX_WIDTH = 360;
+const MIN_CHAT_WIDTH = 480;
+const KEYBOARD_STEP = 16;
 
 interface ChatLayout {
   /** 会话列表不可见时（窄屏抽屉或宽屏收起）由页面头部按钮打开。 */
@@ -14,8 +34,16 @@ interface ChatLayout {
 }
 
 const ChatLayoutContext = createContext<ChatLayout>({});
+const EMPTY_LAYOUT: ChatLayout = {};
 
 export const useChatLayout = () => useContext(ChatLayoutContext);
+
+function clampWidth(value: number, containerWidth?: number) {
+  const max = containerWidth
+    ? Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, containerWidth - MIN_CHAT_WIDTH))
+    : MAX_WIDTH;
+  return Math.round(Math.min(max, Math.max(MIN_WIDTH, value)));
+}
 
 /** 对话页：会话列表 | 对话内容（内容区自行决定是否显示文件栏）。 */
 export function ChatPage() {
@@ -27,7 +55,7 @@ export function ChatPage() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const { pathname } = useLocation();
   const [lastPath, setLastPath] = useState(pathname);
-  const widthRef = useRef(conversationsWidth);
+  const containerRef = useRef<HTMLDivElement>(null);
   const drawerLayout = useMemo(() => ({ openConversations: () => setDrawerOpen(true) }), []);
   const hiddenLayout = useMemo(
     () => ({ openConversations: toggleConversations }),
@@ -60,38 +88,141 @@ export function ChatPage() {
   }
 
   // 会话列表由侧栏“对话”菜单项上的按钮收起；收起后对话头部也提供展开入口
-  if (conversationsHidden) {
-    return (
-      <ChatLayoutContext.Provider value={hiddenLayout}>
-        <div className="h-full min-h-0 overflow-hidden">
+  return (
+    <ChatLayoutContext.Provider value={conversationsHidden ? hiddenLayout : EMPTY_LAYOUT}>
+      <div ref={containerRef} className="flex h-full min-h-0 w-full overflow-hidden">
+        <DesktopConversationsDrawer
+          hidden={conversationsHidden}
+          storedWidth={conversationsWidth}
+          containerRef={containerRef}
+          onWidthCommit={(next) => resizeChatPanel('conversations', next)}
+        />
+        <div className="h-full min-h-0 min-w-0 flex-1 overflow-hidden">
           <ChatWorkspace />
         </div>
-      </ChatLayoutContext.Provider>
+      </div>
+    </ChatLayoutContext.Provider>
+  );
+}
+
+interface DrawerProps {
+  hidden: boolean;
+  storedWidth: number;
+  containerRef: RefObject<HTMLDivElement | null>;
+  onWidthCommit: (width: number) => void;
+}
+
+function DesktopConversationsDrawer(props: DrawerProps) {
+  return (
+    <ReducedMotionConfig remount>
+      <DesktopConversationsDrawerInner {...props} />
+    </ReducedMotionConfig>
+  );
+}
+
+/**
+ * 桌面端左侧对话列表抽屉：进入对话或切换展开/收起时使用与 Sheet 一致的左缘推入/收回动效；
+ * 外层裁剪宽度占位、内层固定宽滑块平移，避免动画过程挤压内部文字折行，并保持右侧工作区持续挂载。
+ */
+function DesktopConversationsDrawerInner({
+  hidden,
+  storedWidth,
+  containerRef,
+  onWidthCommit,
+}: DrawerProps) {
+  const [width, setWidth] = useState(() => clampWidth(storedWidth));
+  const [dragging, setDragging] = useState(false);
+  const dragStateRef = useRef<{ startX: number; startWidth: number } | null>(null);
+  const latestWidthRef = useRef(width);
+
+  const reduce = useShouldReduceMotion();
+  const enter = useTempoTransition(motionTransition.sheet);
+  const leave = useTempoTransition(motionTransition.dismiss);
+  const fade = useTempoTransition(motionTransition.fade);
+  const instant = motionTransition.instant;
+
+  const shownTransform = 'translateX(0%)';
+  const hiddenTransform = reduce ? shownTransform : 'translateX(-100%)';
+
+  const handlePointerDown = (event: PointerEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    dragStateRef.current = { startX: event.clientX, startWidth: width };
+    latestWidthRef.current = width;
+    setDragging(true);
+  };
+
+  const handlePointerMove = (event: PointerEvent<HTMLDivElement>) => {
+    const state = dragStateRef.current;
+    if (!state) return;
+    const next = clampWidth(
+      state.startWidth + (event.clientX - state.startX),
+      containerRef.current?.clientWidth,
     );
-  }
+    latestWidthRef.current = next;
+    setWidth(next);
+  };
+
+  const finishDrag = () => {
+    if (!dragStateRef.current) return;
+    dragStateRef.current = null;
+    setDragging(false);
+    onWidthCommit(latestWidthRef.current);
+  };
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+    event.preventDefault();
+    const delta = event.key === 'ArrowRight' ? KEYBOARD_STEP : -KEYBOARD_STEP;
+    const next = clampWidth(width + delta, containerRef.current?.clientWidth);
+    latestWidthRef.current = next;
+    setWidth(next);
+    onWidthCommit(next);
+  };
 
   return (
-    <ResizablePanelGroup
-      orientation="horizontal"
-      className="h-full min-h-0"
-      onLayoutChanged={() => resizeChatPanel('conversations', widthRef.current)}
-    >
-      <ResizablePanel
-        id="conversations"
-        defaultSize={conversationsWidth}
-        minSize={220}
-        maxSize={360}
-        style={{ overflow: 'hidden' }}
-        onResize={(size) => {
-          widthRef.current = size.inPixels;
-        }}
+    <>
+      <motion.div
+        data-slot="conversations-panel"
+        aria-hidden={hidden || undefined}
+        inert={hidden}
+        initial={{ width: hidden || !reduce ? 0 : width }}
+        animate={{ width: hidden ? 0 : width }}
+        transition={dragging || reduce ? instant : hidden ? leave : enter}
+        className="relative h-full shrink-0 overflow-hidden"
       >
-        <ConversationList />
-      </ResizablePanel>
-      <ResizableHandle />
-      <ResizablePanel id="chat-outlet" minSize={480} style={{ overflow: 'hidden' }}>
-        <ChatWorkspace />
-      </ResizablePanel>
-    </ResizablePanelGroup>
+        <motion.div
+          style={{ width }}
+          initial={{ opacity: 0, transform: hiddenTransform }}
+          animate={{
+            opacity: hidden ? 0 : 1,
+            transform: hidden ? hiddenTransform : shownTransform,
+          }}
+          transition={dragging ? instant : reduce ? fade : hidden ? leave : enter}
+          className="h-full"
+        >
+          <ConversationList />
+        </motion.div>
+      </motion.div>
+
+      {!hidden && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整对话列表宽度"
+          aria-valuemin={MIN_WIDTH}
+          aria-valuemax={MAX_WIDTH}
+          aria-valuenow={width}
+          tabIndex={0}
+          data-dragging={dragging || undefined}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={finishDrag}
+          onPointerCancel={finishDrag}
+          onKeyDown={handleKeyDown}
+          className="relative z-10 -ml-1 h-full w-2 shrink-0 cursor-col-resize outline-none select-none after:pointer-events-none after:absolute after:inset-y-0 after:left-1 after:w-px after:bg-transparent after:transition-colors hover:after:bg-[var(--nw-primary-border)] focus-visible:after:bg-primary data-[dragging=true]:after:bg-primary"
+        />
+      )}
+    </>
   );
 }
