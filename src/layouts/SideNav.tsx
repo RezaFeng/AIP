@@ -44,7 +44,7 @@ export function SideNav({ items, collapsed, onToggle, badge, switchTo }: Props) 
       <SidebarHeader>
         <div
           data-sidebar="menu-button"
-          className="flex h-12 w-full items-center gap-2 overflow-hidden rounded-md p-2 transition-[width,height,padding] group-data-[collapsible=icon]:size-8 group-data-[collapsible=icon]:p-0"
+          className="flex h-12 w-full items-center gap-2 overflow-hidden rounded-md p-2 transition-[width,height,padding] motion-reduce:transition-none group-data-[collapsible=icon]:size-8 group-data-[collapsible=icon]:p-0"
         >
           <div className="flex size-8 shrink-0 items-center justify-center">
             <BrandMark size={26} />

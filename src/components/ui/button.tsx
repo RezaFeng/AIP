@@ -39,7 +39,6 @@ const buttonVariants = cva(
 
 type ButtonProps = Omit<HTMLMotionProps<'button'>, 'children'> &
   VariantProps<typeof buttonVariants> & {
-    asChild?: boolean;
     loading?: boolean;
     hoverScale?: number;
     tapScale?: number;
@@ -50,7 +49,6 @@ function Button({
   className,
   variant = 'default',
   size = 'default',
-  asChild = false,
   loading = false,
   disabled,
   children,
@@ -59,27 +57,18 @@ function Button({
   ...props
 }: ButtonProps) {
   const isDisabled = Boolean(disabled || loading);
-  const shared = {
-    'data-slot': 'button',
-    'data-variant': variant,
-    'data-size': size,
-    disabled: isDisabled,
-    hoverScale,
-    tapScale: tapScale ?? (isDisabled ? 1 : 0.97),
-    className: cn(buttonVariants({ variant, size, className })),
-    ...props,
-  };
-
-  if (asChild && React.isValidElement(children)) {
-    return (
-      <AnimateButton asChild {...shared}>
-        {children}
-      </AnimateButton>
-    );
-  }
 
   return (
-    <AnimateButton {...shared}>
+    <AnimateButton
+      data-slot="button"
+      data-variant={variant}
+      data-size={size}
+      disabled={isDisabled}
+      hoverScale={hoverScale}
+      tapScale={tapScale ?? (isDisabled ? 1 : 0.97)}
+      className={cn(buttonVariants({ variant, size, className }))}
+      {...props}
+    >
       {loading && (
         <LoaderCircle
           className="size-4 animate-spin motion-reduce:animate-pulse"
