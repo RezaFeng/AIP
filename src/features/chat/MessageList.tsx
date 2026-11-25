@@ -1,10 +1,4 @@
-import {
-  ActionBarPrimitive,
-  ComposerPrimitive,
-  MessagePrimitive,
-  ThreadPrimitive,
-  useAuiState,
-} from '@assistant-ui/react';
+import { ActionBarPrimitive, MessagePrimitive, useAuiState } from '@assistant-ui/react';
 import {
   AlertCircle,
   Bot,
@@ -14,126 +8,25 @@ import {
   ThumbsDown,
   ThumbsUp,
 } from 'lucide-react';
-import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { memo } from 'react';
 import { toast } from 'sonner';
 import { terminalStates } from '@/api/chat';
 import { CopyActionButton } from '@/components/CopyActionButton';
 import { Alert, AlertTitle } from '@/components/ui/alert';
-import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { formatTime } from '@/utils/format';
 import { useChatActions } from './chatContext';
 import { FileChips } from './FileChip';
 import { formatTokens } from './format';
 import { failureLabel } from './labels';
-import { useLiveRuns } from './liveRuns';
 import { ChatMarkdownText } from './Markdown';
 import { answerOf, type Reply, type Turn } from './reply';
 import { RunProcess } from './RunProcess';
-import { ScrollToBottom } from './ScrollToBottom';
 import { ThinkingIndicator } from './ThinkingIndicator';
-import { TurnNav } from './TurnNav';
 import type { ArtifactsPartData, NoticePartData, ProcessPartData } from './yPointRuntime';
 
-/** 离底部小于该距离时，提问导航高亮最新一轮。 */
-const BOTTOM_THRESHOLD = 80;
-
-/** 提问顶部越过视口顶部下方这段距离，即视为进入该轮（跳转后提问停在顶部，正好落在线内）。 */
-const CURRENT_OFFSET = 96;
-
-interface Props {
-  turns: Turn[];
-  loading?: boolean;
-  /** 是否显示右侧的提问锚点（文件栏打开时不显示）。 */
-  showNav: boolean;
-  skeleton?: ReactNode;
-  footer: ReactNode;
-}
-
-export function MessageList({ turns, loading = false, showNav, skeleton, footer }: Props) {
-  const viewportRef = useRef<HTMLDivElement>(null);
-  const { sessionId } = useChatActions();
-  const [atBottom, setAtBottom] = useState(true);
-  const [current, setCurrent] = useState(0);
-  const liveRunId = useLiveRuns((s) => s.runs[sessionId]?.runId);
-  const lastTurnId = turns.at(-1)?.runId;
-  const prevLastTurnRef = useRef<string | undefined>(lastTurnId);
-
-  /** 提问锚点高亮视口顶部所在的那一轮；停在底部时为最新一轮。 */
-  const trackCurrent = useCallback(() => {
-    const el = viewportRef.current;
-    if (!el) return;
-    setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < BOTTOM_THRESHOLD);
-    const line = el.getBoundingClientRect().top + CURRENT_OFFSET;
-    const markers = el.querySelectorAll<HTMLElement>('[data-turn-index]');
-    const index = [...markers].findLastIndex((node) => node.getBoundingClientRect().top <= line);
-    setCurrent(Math.max(0, index));
-  }, []);
-
-  useEffect(() => {
-    const prev = prevLastTurnRef.current;
-    prevLastTurnRef.current = lastTurnId;
-    if (lastTurnId && lastTurnId !== prev && liveRunId === lastTurnId) {
-      viewportRef.current?.scrollTo({
-        top: viewportRef.current.scrollHeight,
-        behavior: 'smooth',
-      });
-    }
-  }, [lastTurnId, liveRunId]);
-
-  const jumpTo = useCallback((turn: Turn) => {
-    const el = viewportRef.current;
-    if (!el) return;
-    const target = [...el.querySelectorAll<HTMLElement>('[data-turn-id]')].find(
-      (node) => node.dataset.turnId === turn.runId,
-    );
-    if (!target) return;
-    // 仅滚动消息视口自身，防止 scrollIntoView 连带滚动外层分栏容器导致页头移出视口
-    const top =
-      target.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop - 24;
-    el.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
-  }, []);
-
-  return (
-    <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-      <ThreadPrimitive.Viewport
-        ref={viewportRef}
-        onScroll={trackCurrent}
-        className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto"
-      >
-        <div className="mx-auto flex w-full max-w-[calc(var(--nw-content-width)+48px)] flex-1 flex-col px-3 pt-6 md:px-6">
-          {loading ? (
-            skeleton
-          ) : (
-            <div className="flex flex-col gap-6 pb-6 empty:hidden">
-              <ThreadPrimitive.Messages>{() => <ThreadMessage />}</ThreadPrimitive.Messages>
-            </div>
-          )}
-
-          <ThreadPrimitive.ViewportFooter className="sticky bottom-0 z-10 mt-auto flex flex-col bg-background pt-1 pb-[max(0.75rem,env(safe-area-inset-bottom))] before:pointer-events-none before:absolute before:inset-x-0 before:-top-7 before:h-7 before:bg-gradient-to-b before:from-transparent before:to-background md:pb-4">
-            <ScrollToBottom hasNew={liveRunId !== undefined} />
-            {footer}
-          </ThreadPrimitive.ViewportFooter>
-        </div>
-      </ThreadPrimitive.Viewport>
-
-      {showNav && !loading && (
-        <TurnNav turns={turns} current={atBottom ? turns.length - 1 : current} onJump={jumpTo} />
-      )}
-    </div>
-  );
-}
-
-const ThreadMessage = memo(function ThreadMessage() {
-  const role = useAuiState((s) => s.message.role);
-  const isEditing = useAuiState((s) => s.message.composer.isEditing);
-
-  if (isEditing) return <EditComposer />;
-  if (role === 'user') return <UserMessage />;
-  return <AssistantMessage />;
-});
-
-const UserMessage = memo(function UserMessage() {
+/** 南枢用户提问气泡：携带轮次定位标记、附件芯片与复制/编辑重发操作栏。 */
+export const YPointUserMessage = memo(function YPointUserMessage() {
   const turn = useAuiState((s) => s.message.metadata.custom?.turn as Turn | undefined);
   const index = useAuiState((s) => s.message.index);
 
@@ -156,35 +49,8 @@ const UserMessage = memo(function UserMessage() {
   );
 });
 
-const EditComposer = memo(function EditComposer() {
-  return (
-    <MessagePrimitive.Root className="flex flex-col">
-      <ComposerPrimitive.Root className="ml-auto flex w-full max-w-[92%] flex-col gap-2 rounded-lg border border-[var(--nw-primary-border)] bg-card p-3 shadow-xs md:max-w-[80%]">
-        <ComposerPrimitive.Input
-          aria-label="编辑提问"
-          autoFocus
-          minRows={2}
-          maxRows={8}
-          className="w-full resize-none bg-transparent text-sm leading-relaxed text-foreground outline-none placeholder:text-muted-foreground"
-        />
-        <div className="flex justify-end gap-2">
-          <ComposerPrimitive.Cancel asChild>
-            <Button type="button" variant="outline" size="sm">
-              取消
-            </Button>
-          </ComposerPrimitive.Cancel>
-          <ComposerPrimitive.Send asChild>
-            <Button type="button" size="sm">
-              发送
-            </Button>
-          </ComposerPrimitive.Send>
-        </div>
-      </ComposerPrimitive.Root>
-    </MessagePrimitive.Root>
-  );
-});
-
-const AssistantMessage = memo(function AssistantMessage() {
+/** 南枢助手回答消息：呈现 AI员工身份、运行过程折叠卡、流式 Markdown、产物及操作栏。 */
+export const YPointAssistantMessage = memo(function YPointAssistantMessage() {
   const reply = useAuiState((s) => s.message.metadata.custom?.reply as Reply | undefined);
   const turn = useAuiState((s) => s.message.metadata.custom?.turn as Turn | undefined);
   const finished = reply ? terminalStates.has(reply.state) : false;

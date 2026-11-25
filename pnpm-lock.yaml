@@ -98,6 +98,9 @@ importers:
       tailwind-merge:
         specifier: ^3.7.1
         version: 3.7.1
+      tw-shimmer:
+        specifier: ^0.4.14
+        version: 0.4.14(tailwindcss@4.3.5)
       zod:
         specifier: ^4.6.7
         version: 4.6.7
@@ -3385,6 +3388,11 @@ packages:
 
   tslib@2.9.1:
     resolution: {integrity: sha512-a4Ux9VKuIMHsOS7ENbEq6hK2ZGYIT27Rtl0E4eD9KqwxhKiQeMZE/9xb3IdYwWaSOyIBQLExhQgXDTYoiCxnWA==}
+
+  tw-shimmer@0.4.14:
+    resolution: {integrity: sha512-Df4Mhpxa/b/YYvwCxhe6M/C0pZ1bYxFkAUrMjgmRO2vimu+QYi1gNHxV+9ZNTMpBtLJHEq9p6zuSzC7wiPeYYA==}
+    peerDependencies:
+      tailwindcss: '>=4.0.0-0'
 
   type-check@0.4.0:
     resolution: {integrity: sha512-XleUoc9uwGXqjWwXaUTZAmzMcFZ5858QA2vvx1Ur5xIcixXIP+8LnFDgRplU30us6teqdlskFfu+ae4K79Ooew==}
@@ -7206,6 +7214,10 @@ snapshots:
   ts-dedent@2.3.0: {}
 
   tslib@2.9.1: {}
+
+  tw-shimmer@0.4.14(tailwindcss@4.3.5):
+    dependencies:
+      tailwindcss: 4.3.5
 
   type-check@0.4.0:
     dependencies:

@@ -73,8 +73,8 @@ interface Attachment {
   artifact?: Artifact;
 }
 
-const ACCEPT = '.txt,.md,.pdf,.docx,.xlsx,.png,.jpg,.jpeg';
-const MAX_FILES = 5;
+export const ACCEPT = '.txt,.md,.pdf,.docx,.xlsx,.png,.jpg,.jpeg';
+export const MAX_FILES = 5;
 const COMPACT_WORKSPACE_WIDTH = 480;
 const isImage = (artifact: Artifact) => artifact.media_type.startsWith('image/');
 
@@ -348,7 +348,7 @@ function AttachmentChip({ file, onRemove }: { file: Attachment; onRemove: () => 
 }
 
 /** “+”菜单：附件与 AI员工可用；技能/连接器只读展示当前 AI员工的配置；其余为占位。 */
-const ComposerPlusMenu = memo(function ComposerPlusMenu({
+export const ComposerPlusMenu = memo(function ComposerPlusMenu({
   agent,
   onPickFiles,
   showWorkspace,

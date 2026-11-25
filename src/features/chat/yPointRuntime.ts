@@ -1,8 +1,25 @@
-import { useExternalStoreRuntime, type ThreadMessageLike } from '@assistant-ui/react';
-import { useMemo, useState } from 'react';
-import { terminalStates, type FileRef, type RunState } from '@/api/chat';
+import {
+  useExternalStoreRuntime,
+  type Attachment,
+  type AttachmentAdapter,
+  type CompleteAttachment,
+  type PendingAttachment,
+  type ThreadMessageLike,
+} from '@assistant-ui/react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { toast } from 'sonner';
+import {
+  artifactApi,
+  terminalStates,
+  type Artifact,
+  type FileRef,
+  type RunState,
+} from '@/api/chat';
+import { randomUuid } from '@/utils/id';
+import { ACCEPT } from './Composer';
 import { useLiveRuns } from './liveRuns';
 import { answerOf, processSteps, type Reply, type Turn } from './reply';
+import type { ChatInput } from './submit';
 
 export type ChatEntry =
   { kind: 'user'; turn: Turn } | { kind: 'assistant'; turn: Turn; reply: Reply };
@@ -18,6 +35,72 @@ export interface NoticePartData {
 
 export interface ArtifactsPartData {
   files: FileRef[];
+}
+
+function attachmentTypeOf(file: File): PendingAttachment['type'] {
+  if (file.type.startsWith('image/')) return 'image';
+  if (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf'))
+    return 'document';
+  return 'file';
+}
+
+function createYPointAttachmentAdapter(): AttachmentAdapter {
+  const uploaded = new Map<string, Artifact>();
+
+  return {
+    accept: ACCEPT,
+    async *add({ file }) {
+      const id = randomUuid();
+      const base = {
+        id,
+        type: attachmentTypeOf(file),
+        name: file.name,
+        contentType: file.type || undefined,
+        file,
+      };
+      yield {
+        ...base,
+        status: { type: 'running', reason: 'uploading', progress: 0 },
+      };
+      try {
+        const [artifact] = await artifactApi.upload([file]);
+        uploaded.set(id, artifact);
+        yield {
+          ...base,
+          status: { type: 'requires-action', reason: 'composer-send' },
+        };
+      } catch (error) {
+        const message = (error as Error).message || '上传失败';
+        toast.error(`${file.name}：${message}`);
+        yield {
+          ...base,
+          status: { type: 'incomplete', reason: 'error', message },
+        };
+      }
+    },
+    async remove(attachment: Attachment) {
+      uploaded.delete(attachment.id);
+    },
+    async send(attachment: PendingAttachment): Promise<CompleteAttachment> {
+      let artifact = uploaded.get(attachment.id);
+      if (!artifact) {
+        [artifact] = await artifactApi.upload([attachment.file]);
+      }
+      uploaded.delete(attachment.id);
+      return {
+        ...attachment,
+        status: { type: 'complete' },
+        content: [
+          {
+            type: 'file',
+            data: artifact.id,
+            mimeType: artifact.media_type,
+            filename: artifact.filename,
+          },
+        ],
+      };
+    },
+  };
 }
 
 /**
@@ -121,7 +204,11 @@ export function convertChatEntry(entry: ChatEntry): ThreadMessageLike {
 interface Options {
   sessionId: string;
   turns: Turn[];
+  isLoading: boolean;
   running: boolean;
+  sendDisabled?: boolean;
+  modelId: number | null;
+  onNew: (input: ChatInput) => Promise<void>;
   onEdit: (turn: Turn, text: string) => void;
   onReload: (turn: Turn) => void;
   onCancel: () => Promise<void> | void;
@@ -131,13 +218,25 @@ interface Options {
 export function useYPointRuntime({
   sessionId,
   turns,
+  isLoading,
   running,
+  sendDisabled = false,
+  modelId,
+  onNew,
   onEdit,
   onReload,
   onCancel,
 }: Options) {
   const [entryCache] = useState(() => new WeakMap<Turn, readonly [ChatEntry, ChatEntry]>());
+  const [attachments] = useState(createYPointAttachmentAdapter);
   const liveReply = useLiveRuns((s) => s.runs[sessionId]);
+
+  const modelIdRef = useRef(modelId);
+  const onNewRef = useRef(onNew);
+  useEffect(() => {
+    modelIdRef.current = modelId;
+    onNewRef.current = onNew;
+  }, [modelId, onNew]);
 
   const messages = useMemo(
     () => buildChatEntries(turns, liveReply, entryCache),
@@ -145,10 +244,39 @@ export function useYPointRuntime({
   );
 
   return useExternalStoreRuntime<ChatEntry>({
+    isLoading,
     isRunning: running,
+    isSendDisabled: running || sendDisabled,
     messages,
     convertMessage: convertChatEntry,
-    onNew: async () => undefined,
+    adapters: { attachments },
+    onNew: async (msg) => {
+      const text = msg.content
+        .filter((part): part is { type: 'text'; text: string } => part.type === 'text')
+        .map((part) => part.text)
+        .join('\n')
+        .trim();
+      if (!text) {
+        toast.warning('请输入消息内容');
+        throw new Error('请输入消息内容');
+      }
+      const files = (msg.attachments ?? []).flatMap((attachment) => {
+        const part = attachment.content.find((c) => c.type === 'file');
+        if (!part || typeof part.data !== 'string') return [];
+        const mimeType = typeof part.mimeType === 'string' ? part.mimeType : '';
+        return [{ id: part.data, inContext: !mimeType.startsWith('image/') }];
+      });
+      try {
+        await onNewRef.current({
+          text,
+          modelId: modelIdRef.current ?? undefined,
+          files,
+        });
+      } catch (error) {
+        toast.error((error as Error).message);
+        throw error;
+      }
+    },
     onEdit: async (msg) => {
       const text = msg.content
         .filter((part): part is { type: 'text'; text: string } => part.type === 'text')
