@@ -117,7 +117,7 @@ export function ModelPicker({ agent, models, modelId, onModelChange, disabled }:
           <DropdownMenuSubTrigger disabled={!reasoning.editable} className="justify-between gap-3">
             <span>推理等级</span>
             <span className="text-xs text-muted-foreground">
-              {reasoning.level ? reasoningLabels[reasoning.level] : '跟随智能体'}
+              {reasoning.level ? reasoningLabels[reasoning.level] : '跟随 AI员工'}
             </span>
           </DropdownMenuSubTrigger>
           <DropdownMenuSubContent className="w-40 max-w-[calc(100vw-1rem)]">

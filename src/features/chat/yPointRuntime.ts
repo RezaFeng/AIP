@@ -1,5 +1,6 @@
 import {
   useExternalStoreRuntime,
+  type AppendMessage,
   type Attachment,
   type AttachmentAdapter,
   type CompleteAttachment,
@@ -16,7 +17,7 @@ import {
   type RunState,
 } from '@/api/chat';
 import { randomUuid } from '@/utils/id';
-import { ACCEPT } from './Composer';
+import { ACCEPT, MAX_FILES } from './Composer';
 import { useLiveRuns } from './liveRuns';
 import { answerOf, processSteps, type Reply, type Turn } from './reply';
 import type { ChatInput } from './submit';
@@ -44,13 +45,19 @@ function attachmentTypeOf(file: File): PendingAttachment['type'] {
   return 'file';
 }
 
-function createYPointAttachmentAdapter(): AttachmentAdapter {
+export function createYPointAttachmentAdapter(maxFiles = MAX_FILES): AttachmentAdapter {
   const uploaded = new Map<string, Artifact>();
+  const activeIds = new Set<string>();
 
   return {
     accept: ACCEPT,
     async *add({ file }) {
+      if (activeIds.size >= maxFiles) {
+        toast.warning(`最多添加 ${maxFiles} 个附件`);
+        return;
+      }
       const id = randomUuid();
+      activeIds.add(id);
       const base = {
         id,
         type: attachmentTypeOf(file),
@@ -79,6 +86,7 @@ function createYPointAttachmentAdapter(): AttachmentAdapter {
       }
     },
     async remove(attachment: Attachment) {
+      activeIds.delete(attachment.id);
       uploaded.delete(attachment.id);
     },
     async send(attachment: PendingAttachment): Promise<CompleteAttachment> {
@@ -86,6 +94,7 @@ function createYPointAttachmentAdapter(): AttachmentAdapter {
       if (!artifact) {
         [artifact] = await artifactApi.upload([attachment.file]);
       }
+      activeIds.delete(attachment.id);
       uploaded.delete(attachment.id);
       return {
         ...attachment,
@@ -201,6 +210,29 @@ export function convertChatEntry(entry: ChatEntry): ThreadMessageLike {
   };
 }
 
+/** 从 assistant-ui Composer 提交的消息与已上传附件提取 y-point 发送参数。 */
+export function extractAppendInput(
+  msg: Pick<AppendMessage, 'content' | 'attachments'>,
+  modelId: number | undefined,
+): ChatInput {
+  const text = msg.content
+    .filter((part): part is { type: 'text'; text: string } => part.type === 'text')
+    .map((part) => part.text)
+    .join('\n')
+    .trim();
+  if (!text) {
+    toast.warning('请输入提问内容');
+    throw new Error('请输入提问内容');
+  }
+  const files = (msg.attachments ?? []).flatMap((attachment) => {
+    const part = attachment.content.find((c) => c.type === 'file');
+    if (!part || typeof part.data !== 'string') return [];
+    const mimeType = typeof part.mimeType === 'string' ? part.mimeType : '';
+    return [{ id: part.data, inContext: !mimeType.startsWith('image/') }];
+  });
+  return { text, modelId, files };
+}
+
 interface Options {
   sessionId: string;
   turns: Turn[];
@@ -228,7 +260,7 @@ export function useYPointRuntime({
   onCancel,
 }: Options) {
   const [entryCache] = useState(() => new WeakMap<Turn, readonly [ChatEntry, ChatEntry]>());
-  const [attachments] = useState(createYPointAttachmentAdapter);
+  const [attachments] = useState(() => createYPointAttachmentAdapter());
   const liveReply = useLiveRuns((s) => s.runs[sessionId]);
 
   const modelIdRef = useRef(modelId);
@@ -251,27 +283,9 @@ export function useYPointRuntime({
     convertMessage: convertChatEntry,
     adapters: { attachments },
     onNew: async (msg) => {
-      const text = msg.content
-        .filter((part): part is { type: 'text'; text: string } => part.type === 'text')
-        .map((part) => part.text)
-        .join('\n')
-        .trim();
-      if (!text) {
-        toast.warning('请输入消息内容');
-        throw new Error('请输入消息内容');
-      }
-      const files = (msg.attachments ?? []).flatMap((attachment) => {
-        const part = attachment.content.find((c) => c.type === 'file');
-        if (!part || typeof part.data !== 'string') return [];
-        const mimeType = typeof part.mimeType === 'string' ? part.mimeType : '';
-        return [{ id: part.data, inContext: !mimeType.startsWith('image/') }];
-      });
+      const input = extractAppendInput(msg, modelIdRef.current ?? undefined);
       try {
-        await onNewRef.current({
-          text,
-          modelId: modelIdRef.current ?? undefined,
-          files,
-        });
+        await onNewRef.current(input);
       } catch (error) {
         toast.error((error as Error).message);
         throw error;

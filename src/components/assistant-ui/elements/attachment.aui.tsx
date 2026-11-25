@@ -6,7 +6,9 @@ import { AttachmentPrimitive, ComposerPrimitive, MessagePrimitive } from '@assis
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { Dialog, DialogTitle, DialogContent, DialogTrigger } from '@/components/ui/dialog';
 import { Avatar, AvatarImage, AvatarFallback } from '@/components/ui/avatar';
+import { FileTypeIcon } from '@/components/fileType';
 import { TooltipIconButton } from '@/components/assistant-ui/elements/tooltip-icon-button';
+import { formatBytes } from '@/utils/format';
 import { useAttachmentState } from './attachment-state';
 import { cn } from '@/lib/utils';
 
@@ -18,12 +20,10 @@ type AttachmentPreviewProps = {
 const AttachmentPreview: FC<AttachmentPreviewProps> = ({ src, name }) => {
   const [isLoaded, setIsLoaded] = useState(false);
   return (
-    // A picture wrapper marks a deliberate native img for the Next.js lint, because
-    // next/image needs per-host config for runtime URLs and only exists in Next.js.
     <picture className="contents">
       <img
         src={src}
-        alt={`Preview of ${name}`}
+        alt={`预览 ${name}`}
         className={cn(
           'block h-auto max-h-[80vh] w-auto max-w-full rounded-sm object-contain transition-opacity duration-300 motion-reduce:transition-none',
           isLoaded
@@ -76,9 +76,107 @@ const AttachmentThumb: FC<{ src: string | undefined }> = ({ src }) => {
   );
 };
 
+/** 输入区横向文件卡片（融合 /elements/composer-attachments 视觉规范与运行时原语）。 */
+const ComposerAttachmentCard: FC = () => {
+  const { src, isImage, name, size, typeLabel, isUploading, isError, errorMessage } =
+    useAttachmentState();
+
+  const meta = isError
+    ? (errorMessage ?? '上传失败')
+    : isUploading
+      ? '上传中…'
+      : size !== undefined
+        ? formatBytes(size)
+        : typeLabel;
+
+  const iconBox = (
+    <span
+      className={cn(
+        'relative flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-background',
+        src && 'cursor-zoom-in',
+      )}
+    >
+      {isImage && src ? <AttachmentThumb src={src} /> : <FileTypeIcon name={name} size={16} />}
+    </span>
+  );
+
+  return (
+    <AttachmentPrimitive.Root
+      data-slot="composer-attachment"
+      data-state={isError ? 'error' : isUploading ? 'uploading' : 'done'}
+      className={cn(
+        'aui-attachment-root relative flex max-w-full items-center gap-2.5 overflow-hidden rounded-xl border py-1.5 ps-1.5 pe-2.5 transition-colors',
+        isError
+          ? 'border-[var(--nw-error-border)] bg-[var(--nw-error-bg)]'
+          : 'border-border bg-muted/60',
+      )}
+    >
+      {isImage && src ? (
+        <AttachmentPreviewDialog src={src} name={name}>
+          {iconBox}
+        </AttachmentPreviewDialog>
+      ) : (
+        iconBox
+      )}
+
+      <div className="flex min-w-0 flex-col">
+        <span
+          className={cn(
+            'max-w-36 truncate text-xs font-medium text-foreground',
+            isError && 'line-through',
+          )}
+          title={name}
+        >
+          {name}
+        </span>
+        <span
+          className={cn(
+            'truncate text-[11px]',
+            isError ? 'text-[var(--nw-error)]' : 'text-muted-foreground',
+          )}
+        >
+          {meta}
+        </span>
+      </div>
+
+      <span className="ms-0.5 flex w-5 shrink-0 items-center justify-end">
+        {isUploading ? (
+          <Loader2Icon
+            aria-label="上传中"
+            className="size-3.5 animate-spin text-primary motion-reduce:animate-pulse"
+          />
+        ) : (
+          <AttachmentPrimitive.Remove
+            render={
+              <TooltipIconButton
+                tooltip={`移除 ${name}`}
+                side="top"
+                className="size-5 rounded-full text-muted-foreground hover:bg-accent hover:text-foreground"
+              />
+            }
+          >
+            <XIcon className="size-3" />
+          </AttachmentPrimitive.Remove>
+        )}
+      </span>
+
+      {isUploading && (
+        <span
+          aria-hidden
+          className="bg-primary/70 absolute inset-x-0 bottom-0 h-0.5 animate-pulse motion-reduce:animate-none"
+        />
+      )}
+    </AttachmentPrimitive.Root>
+  );
+};
+
 const AttachmentUI: FC = () => {
   const { isComposer, src, isImage, name, typeLabel, isUploading, isError, errorMessage } =
     useAttachmentState();
+
+  if (isComposer) {
+    return <ComposerAttachmentCard />;
+  }
 
   return (
     <TooltipProvider>
@@ -86,7 +184,7 @@ const AttachmentUI: FC = () => {
         <AttachmentPrimitive.Root
           className={cn(
             'aui-attachment-root relative',
-            isImage && !isComposer && 'aui-attachment-root-message only:*:first:size-24',
+            isImage && 'aui-attachment-root-message only:*:first:size-24',
           )}
         >
           <AttachmentPreviewDialog src={src} name={name}>
@@ -125,7 +223,6 @@ const AttachmentUI: FC = () => {
               )}
             </TooltipTrigger>
           </AttachmentPreviewDialog>
-          {isComposer && <AttachmentRemove name={name} />}
         </AttachmentPrimitive.Root>
         <TooltipContent side="top">
           <AttachmentPrimitive.Name />
@@ -133,22 +230,6 @@ const AttachmentUI: FC = () => {
         </TooltipContent>
       </Tooltip>
     </TooltipProvider>
-  );
-};
-
-const AttachmentRemove: FC<{ name: string }> = ({ name }) => {
-  return (
-    <AttachmentPrimitive.Remove
-      render={
-        <TooltipIconButton
-          tooltip={`移除 ${name}`}
-          className="aui-attachment-tile-remove absolute end-1 top-1 size-5 rounded-full bg-black/55 text-white after:absolute after:-inset-1.5 hover:bg-black/75 hover:text-white active:scale-[0.96] motion-reduce:transition-none"
-          side="top"
-        />
-      }
-    >
-      <XIcon className="aui-attachment-remove-icon size-3 stroke-[2.5]" />
-    </AttachmentPrimitive.Remove>
   );
 };
 
@@ -162,7 +243,7 @@ export const UserMessageAttachments: FC = () => {
 
 export const ComposerAttachments: FC = () => {
   return (
-    <div className="aui-composer-attachments flex w-full flex-row items-center gap-2 overflow-x-auto empty:hidden">
+    <div className="aui-composer-attachments flex w-full flex-wrap items-center gap-2 empty:hidden">
       <ComposerPrimitive.Attachments>{() => <AttachmentUI />}</ComposerPrimitive.Attachments>
     </div>
   );

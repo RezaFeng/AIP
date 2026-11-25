@@ -1,4 +1,4 @@
-import { AssistantRuntimeProvider, useAui, useAuiState } from '@assistant-ui/react';
+import { AssistantRuntimeProvider } from '@assistant-ui/react';
 import { spring, useShouldReduceMotion, useTempoTransition } from '@animate-ui/react/utils/motion';
 import { MessageSquareOff } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
@@ -10,7 +10,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type ChangeEvent,
 } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { toast } from 'sonner';
@@ -27,7 +26,7 @@ import { useUiStore } from '@/layouts/uiStore';
 import { ApprovalCard } from './ApprovalCard';
 import { ChatActionsContext, type ChatActions } from './chatContext';
 import { ChatHeader } from './ChatHeader';
-import { ACCEPT, ComposerPlusMenu, MAX_FILES } from './Composer';
+import { ComposerStartControls } from './Composer';
 import { useConversationMenu } from './conversationActions';
 import { downloadFile } from './download';
 import { isBusy, useLiveRuns, useRunning } from './liveRuns';
@@ -104,34 +103,8 @@ function SessionComposerTop() {
 
 function SessionComposerStart() {
   const { agent } = useContext(SessionComposerContext);
-  const aui = useAui();
-  const attachmentCount = useAuiState((s) => s.composer.attachments.length);
-  const pickerRef = useRef<HTMLInputElement>(null);
-
-  const openFilePicker = useCallback(() => {
-    pickerRef.current?.click();
-  }, []);
-
   if (!agent) return null;
-
-  const pick = (event: ChangeEvent<HTMLInputElement>) => {
-    const list = Array.from(event.target.files ?? []);
-    event.target.value = '';
-    if (!list.length) return;
-    const room = MAX_FILES - attachmentCount;
-    if (list.length > room) toast.warning(`最多添加 ${MAX_FILES} 个附件`);
-    const accepted = list.slice(0, Math.max(room, 0));
-    accepted.forEach((file) => {
-      void aui.composer().addAttachment(file);
-    });
-  };
-
-  return (
-    <>
-      <input ref={pickerRef} type="file" accept={ACCEPT} multiple hidden onChange={pick} />
-      <ComposerPlusMenu agent={agent} onPickFiles={openFilePicker} />
-    </>
-  );
+  return <ComposerStartControls agent={agent} />;
 }
 
 function SessionComposerEnd() {

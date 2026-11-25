@@ -3,6 +3,7 @@ import { Check, Copy } from 'lucide-react';
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
+import { copyViaSelection, hasClipboardApi } from '@/utils/clipboard';
 
 interface Props {
   text: string;
@@ -12,28 +13,11 @@ interface Props {
 
 const COPY_RESET_MS = 3000;
 
-/** 在非安全上下文（如局域网明文 HTTP）下 navigator.clipboard 不可用时，回退到选区复制。 */
-function copyViaSelection(text: string): boolean {
-  const area = document.createElement('textarea');
-  area.value = text;
-  area.setAttribute('readonly', '');
-  area.style.position = 'fixed';
-  area.style.top = '-9999px';
-  area.style.left = '-9999px';
-  document.body.appendChild(area);
-  area.select();
-  try {
-    return document.execCommand('copy');
-  } finally {
-    document.body.removeChild(area);
-  }
-}
-
-/** 带图标平滑切换的复制按钮。 */
+/** 带图标平滑切换的复制按钮，支持局域网明文 HTTP 选区复制回退。 */
 export function CopyActionButton({ text, label = '复制', className }: Props) {
   const [fallbackCopied, setFallbackCopied] = useState(false);
   const timerRef = useRef<number | undefined>(undefined);
-  const hasClipboard = typeof navigator !== 'undefined' && Boolean(navigator.clipboard?.writeText);
+  const hasClipboard = hasClipboardApi();
 
   useEffect(() => () => window.clearTimeout(timerRef.current), []);
 

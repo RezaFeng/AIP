@@ -1,24 +1,39 @@
 import {
+  escapeCurrencyDollars,
+  normalizeMathDelimiters,
   StreamdownTextPrimitive,
   type StreamdownTextComponents,
 } from '@assistant-ui/react-streamdown';
 import { cjk } from '@streamdown/cjk';
 import { code } from '@streamdown/code';
-import { lazy, Suspense, type ComponentPropsWithoutRef } from 'react';
+import { createMathPlugin } from '@streamdown/math';
 import {
+  isValidElement,
+  lazy,
+  Suspense,
+  useContext,
+  type ComponentPropsWithoutRef,
+  type ReactNode,
+} from 'react';
+import {
+  CodeBlock,
+  CodeBlockDownloadButton,
   defaultComponents,
   Streamdown,
+  StreamdownContext,
   useIsCodeFenceIncomplete,
   type ExtraProps,
   type StreamdownTranslations,
 } from 'streamdown';
+import { CopyActionButton } from '@/components/CopyActionButton';
 import { Skeleton } from '@/components/ui/skeleton';
 
 const MermaidBlock = lazy(() =>
   import('./MermaidBlock').then((m) => ({ default: m.MermaidBlock })),
 );
 
-const plugins = { code, cjk };
+const math = createMathPlugin({ singleDollarTextMath: true });
+const plugins = { code, cjk, math };
 const shikiTheme: [string, string] = ['github-light', 'github-light'];
 const controls = { code: true, table: true } as const;
 const linkSafety = { enabled: false } as const;
@@ -55,32 +70,70 @@ type LinkProps = ComponentPropsWithoutRef<'a'> & ExtraProps;
 
 const DefaultCode = defaultComponents.code;
 
+function preprocessMarkdown(text: string): string {
+  return escapeCurrencyDollars(normalizeMathDelimiters(text));
+}
+
+function extractCodeText(children: ReactNode): string {
+  if (typeof children === 'string') return children;
+  if (Array.isArray(children)) return children.map(extractCodeText).join('');
+  if (isValidElement<{ children?: ReactNode }>(children)) {
+    return extractCodeText(children.props.children);
+  }
+  return '';
+}
+
 function withoutNode<T extends Record<string, unknown>>(props: T): Omit<T, 'node'> {
   const copy = { ...props };
   delete copy.node;
   return copy;
 }
 
-function CodeWithMermaid({ className, children, ...props }: CodeProps) {
+function CodeWithMermaid({ className, children, node, ...props }: CodeProps) {
   const isIncomplete = useIsCodeFenceIncomplete();
+  const { lineNumbers: contextLineNumbers } = useContext(StreamdownContext);
   const isBlock = 'data-block' in props;
-  const isMermaid = isBlock && className?.includes('language-mermaid');
 
-  if (isMermaid) {
+  if (!isBlock) {
+    return (
+      <DefaultCode className={className} node={node} {...props}>
+        {children}
+      </DefaultCode>
+    );
+  }
+
+  const language = className?.match(/language-([^\s]+)/)?.[1] ?? '';
+  const rawCode = extractCodeText(children);
+
+  if (language === 'mermaid') {
     if (isIncomplete) {
       return <Skeleton className="my-3 h-40 w-full rounded-lg" />;
     }
     return (
       <Suspense fallback={<Skeleton className="my-3 h-40 w-full rounded-lg" />}>
-        <MermaidBlock source={String(children ?? '').replace(/\n$/, '')} />
+        <MermaidBlock source={rawCode.replace(/\n$/, '')} />
       </Suspense>
     );
   }
 
+  const metastring =
+    typeof node?.properties?.metastring === 'string' ? node.properties.metastring : undefined;
+  const startMatch = metastring?.match(/\{(\d+)\}/);
+  const startLine = startMatch ? Number.parseInt(startMatch[1], 10) : undefined;
+  const showLineNumbers =
+    !(metastring && /\bnoLineNumbers\b/.test(metastring)) && contextLineNumbers;
+
   return (
-    <DefaultCode className={className} {...props}>
-      {children}
-    </DefaultCode>
+    <CodeBlock
+      code={rawCode}
+      language={language}
+      isIncomplete={isIncomplete}
+      lineNumbers={showLineNumbers}
+      startLine={startLine !== undefined && startLine >= 1 ? startLine : undefined}
+    >
+      <CodeBlockDownloadButton code={rawCode} language={language} />
+      <CopyActionButton text={rawCode} label="复制代码" className="size-6" />
+    </CodeBlock>
   );
 }
 
@@ -116,7 +169,7 @@ export function Markdown({ content, streaming }: Props) {
         isAnimating={streaming}
         components={components}
       >
-        {content}
+        {preprocessMarkdown(content)}
       </Streamdown>
     </div>
   );
@@ -127,6 +180,7 @@ export function ChatMarkdownText() {
   return (
     <StreamdownTextPrimitive
       containerClassName="nw-markdown"
+      preprocess={preprocessMarkdown}
       plugins={plugins}
       shikiTheme={shikiTheme}
       controls={controls}

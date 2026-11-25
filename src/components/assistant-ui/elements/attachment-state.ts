@@ -10,6 +10,7 @@ export function useAttachmentState() {
 
   const isImage = useAuiState((s) => s.attachment.type === 'image');
   const name = useAuiState((s) => s.attachment.name);
+  const size = useAuiState((s) => s.attachment.file?.size);
   const typeLabel = useAuiState((s) => {
     const type = s.attachment.type;
     switch (type) {
@@ -48,6 +49,7 @@ export function useAttachmentState() {
     src,
     isImage,
     name,
+    size,
     typeLabel,
     isUploading,
     isError,

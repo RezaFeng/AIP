@@ -1,9 +1,11 @@
 @import 'tailwindcss';
 @import 'tw-shimmer';
+@import 'katex/dist/katex.min.css';
 
 @source "../../node_modules/streamdown/dist/*.js";
 @source "../../node_modules/@streamdown/code/dist/*.js";
 @source "../../node_modules/@streamdown/cjk/dist/*.js";
+@source "../../node_modules/@streamdown/math/dist/*.js";
 
 /*
  * 南枢冷蓝白设计变量（服务 Tailwind CSS v4、shadcn/ui、Animate UI 与 assistant-ui）。
