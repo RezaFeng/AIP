@@ -1,7 +1,9 @@
-import { useState, type ReactNode } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
 import { create } from 'zustand';
 import {
   AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
   AlertDialogContent,
   AlertDialogDescription,
   AlertDialogFooter,
@@ -56,17 +58,22 @@ let nextId = 1;
 
 const useConfirmStore = create<{
   current: RequestState | null;
+  isOpen: boolean;
   open: (req: RequestState) => void;
-  clear: () => void;
+  close: (id: number) => void;
 }>((set) => ({
   current: null,
+  isOpen: false,
   open: (req) =>
     set((state) => {
-      if (state.current?.kind === 'confirm') state.current.resolve(false);
-      else if (state.current?.kind === 'prompt') state.current.resolve(null);
-      return { current: req };
+      if (state.isOpen && state.current) {
+        if (state.current.kind === 'confirm') state.current.resolve(false);
+        else if (state.current.kind === 'prompt') state.current.resolve(null);
+      }
+      return { current: req, isOpen: true };
     }),
-  clear: () => set({ current: null }),
+  // 仅关闭 open 状态而不立刻清空 current，让 Animate UI 的 Portal + AnimatePresence 完成退场动画后再卸载 DOM
+  close: (id) => set((state) => (state.current?.id === id ? { isOpen: false } : state)),
 }));
 
 /** 命令式确认弹窗；若传入异步 onConfirm，弹窗会显示加载态直至完成。 */
@@ -86,31 +93,53 @@ export function promptDialog(options: PromptOptions): Promise<string | null> {
 /** 全局确认与输入弹窗宿主，挂载于应用根部。 */
 export function ConfirmDialogHost() {
   const current = useConfirmStore((s) => s.current);
-  const clear = useConfirmStore((s) => s.clear);
+  const isOpen = useConfirmStore((s) => s.isOpen);
+  const close = useConfirmStore((s) => s.close);
 
   if (!current) return null;
   if (current.kind === 'confirm') {
-    return <ConfirmModal key={current.id} request={current} onDismiss={clear} />;
+    return (
+      <ConfirmModal
+        key={current.id}
+        open={isOpen}
+        request={current}
+        onClose={() => close(current.id)}
+      />
+    );
   }
-  return <PromptModal key={current.id} request={current} onDismiss={clear} />;
+  return (
+    <PromptModal
+      key={current.id}
+      open={isOpen}
+      request={current}
+      onClose={() => close(current.id)}
+    />
+  );
 }
 
 function ConfirmModal({
+  open,
   request,
-  onDismiss,
+  onClose,
 }: {
+  open: boolean;
   request: Extract<RequestState, { kind: 'confirm' }>;
-  onDismiss: () => void;
+  onClose: () => void;
 }) {
   const { options, resolve } = request;
-  const [open, setOpen] = useState(true);
   const [pending, setPending] = useState(false);
+  const settledRef = useRef(false);
+
+  const settle = (ok: boolean) => {
+    if (settledRef.current) return;
+    settledRef.current = true;
+    resolve(ok);
+  };
 
   const cancel = () => {
     if (pending) return;
-    setOpen(false);
-    resolve(false);
-    onDismiss();
+    settle(false);
+    onClose();
   };
 
   const confirm = async () => {
@@ -118,9 +147,8 @@ function ConfirmModal({
     setPending(true);
     try {
       await options.onConfirm?.();
-      setOpen(false);
-      resolve(true);
-      onDismiss();
+      settle(true);
+      onClose();
     } catch {
       setPending(false);
     }
@@ -131,22 +159,23 @@ function ConfirmModal({
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>{options.title}</AlertDialogTitle>
-          <AlertDialogDescription asChild className={options.description ? undefined : 'sr-only'}>
-            <div>{options.description ?? options.title}</div>
+          <AlertDialogDescription
+            render={<div />}
+            className={options.description ? undefined : 'sr-only'}
+          >
+            {options.description ?? options.title}
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
-          <Button type="button" variant="outline" disabled={pending} onClick={cancel}>
-            {options.cancelText ?? '取消'}
-          </Button>
-          <Button
+          <AlertDialogCancel disabled={pending}>{options.cancelText ?? '取消'}</AlertDialogCancel>
+          <AlertDialogAction
             type="button"
             variant={options.destructive ? 'destructive' : 'default'}
             loading={pending}
             onClick={confirm}
           >
             {options.confirmText ?? '确认'}
-          </Button>
+          </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>
@@ -154,24 +183,31 @@ function ConfirmModal({
 }
 
 function PromptModal({
+  open,
   request,
-  onDismiss,
+  onClose,
 }: {
+  open: boolean;
   request: Extract<RequestState, { kind: 'prompt' }>;
-  onDismiss: () => void;
+  onClose: () => void;
 }) {
   const { options, resolve } = request;
-  const [open, setOpen] = useState(true);
   const [value, setValue] = useState(options.defaultValue ?? '');
   const [pending, setPending] = useState(false);
+  const settledRef = useRef(false);
 
   const trimmed = value.trim();
 
+  const settle = (val: string | null) => {
+    if (settledRef.current) return;
+    settledRef.current = true;
+    resolve(val);
+  };
+
   const cancel = () => {
     if (pending) return;
-    setOpen(false);
-    resolve(null);
-    onDismiss();
+    settle(null);
+    onClose();
   };
 
   const submit = async () => {
@@ -179,9 +215,8 @@ function PromptModal({
     setPending(true);
     try {
       await options.onConfirm?.(trimmed);
-      setOpen(false);
-      resolve(trimmed);
-      onDismiss();
+      settle(trimmed);
+      onClose();
     } catch {
       setPending(false);
     }
