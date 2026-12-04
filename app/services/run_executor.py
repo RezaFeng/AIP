@@ -941,11 +941,16 @@ async def _watch_run(
     *,
     poll_seconds: float,
     lease_seconds: int,
+    stop_event: asyncio.Event | None = None,
 ) -> None:
     """为运行续租，并在取消或租约丢失时停止模型任务。"""
-    while not task.done():
-        await asyncio.sleep(poll_seconds)
-        if task.done():
+    while not task.done() and (stop_event is None or not stop_event.is_set()):
+        if stop_event is None:
+            await asyncio.sleep(poll_seconds)
+        else:
+            with suppress(TimeoutError):
+                await asyncio.wait_for(stop_event.wait(), timeout=poll_seconds)
+        if task.done() or (stop_event is not None and stop_event.is_set()):
             return
         try:
             should_cancel = False
@@ -1457,13 +1462,25 @@ async def execute_text_run(
                         publish_reasoning=not strict_knowledge and run.agent_thinking_mode != ModelThinkingMode.DISABLED,
                     ),
                 )
-                watcher = asyncio.create_task(_watch_run(sessions, run_id, lease_token, task, poll_seconds=poll_seconds, lease_seconds=lease_seconds))
+                stop_watcher = asyncio.Event()
+                watcher = asyncio.create_task(
+                    _watch_run(sessions, run_id, lease_token, task, poll_seconds=poll_seconds, lease_seconds=lease_seconds, stop_event=stop_watcher),
+                )
                 try:
                     await asyncio.wait_for(task, timeout=max(0, deadline - time.monotonic()) if deadline is not None else None)
                 finally:
-                    watcher.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await watcher
+                    stop_watcher.set()
+                    try:
+                        await asyncio.wait_for(watcher, timeout=5.0)
+                    except TimeoutError:
+                        watcher.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await watcher
+                    except asyncio.CancelledError:
+                        watcher.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await watcher
+                        raise
                 runtime.config["configurable"].pop("checkpoint_id", None)
                 snapshot = await runtime.state()
                 checkpoint_id = snapshot.config.get("configurable", {}).get("checkpoint_id")

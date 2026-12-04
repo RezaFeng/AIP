@@ -771,6 +771,7 @@ async def append_running_events(
     """校验有效租约并通过独立序列表批量写入运行中公开事件，不更新 AgentRun 行。"""
     if not items:
         return []
+    start_seq = await allocate_event_sequences(db, run_id, len(items))
     now = shanghai_now(naive=True)
     states = (RunState.RUNNING, RunState.CANCEL_REQUESTED) if allow_cancel_requested else (RunState.RUNNING,)
     row = (
@@ -790,7 +791,6 @@ async def append_running_events(
         "modelCalls": row.model_call_count,
         "toolCalls": row.tool_call_count,
     }
-    start_seq = await allocate_event_sequences(db, run_id, len(items))
     events: list[AgentRunEvent] = []
     for offset, item in enumerate(items):
         details = item.details

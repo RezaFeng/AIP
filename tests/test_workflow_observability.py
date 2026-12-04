@@ -16,6 +16,7 @@ from app.core.enums import PlatformRunWindow, RunEventType, RunModelAttemptStatu
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
+from app.models.agent_run_event_seq import AgentRunEventSequence
 from app.models.agent_session import AgentSession
 from app.models.agent_share import AgentShare
 from app.models.base import shanghai_now
@@ -161,6 +162,7 @@ def test_platform_window_and_model_attempt_pagination_are_scoped(tmp_path):
                 db.add_all(runs)
                 trace = AgentRun(id="attempts", owner_id=1, thread_id="attempts", agent_id=1, model_id=1, state=RunState.QUEUED)
                 db.add(trace)
+                db.add(AgentRunEventSequence(run_id=trace.id, latest_seq=0))
                 await db.flush()
                 claimed = await claim_run(db, trace.id)
                 for status in (RunModelAttemptStatus.FAILED, RunModelAttemptStatus.SUCCEEDED, None):

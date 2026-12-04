@@ -68,10 +68,16 @@ async def _active_phase(db: AsyncSession, run: AgentRun, since_sequence: int, th
     return RunDiagnosticPhase.UNKNOWN, None
 
 
-async def read_run_diagnostics(db: AsyncSession, run: AgentRun, *, now: datetime | None = None) -> RunDiagnosticsOut:
+async def read_run_diagnostics(
+    db: AsyncSession,
+    run: AgentRun,
+    *,
+    now: datetime | None = None,
+    through_sequence: int | None = None,
+) -> RunDiagnosticsOut:
     """从已授权运行的状态和同一源事件上界计算诊断快照。"""
     observed = shanghai_datetime(now) if now is not None else shanghai_now()
-    latest_seq = await get_event_seq(db, run.id)
+    latest_seq = await get_event_seq(db, run.id) if through_sequence is None else through_sequence
     event = AgentRunEvent
     state_events = select(event.sequence, event.state, event.create_time).where(
         event.run_id == run.id,

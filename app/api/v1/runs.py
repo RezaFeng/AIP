@@ -146,8 +146,9 @@ async def _owned_run(db: AsyncSession, run_id: str, owner_id: int):
 async def read_run(run_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """返回当前用户有权查看的运行状态和可确认的执行阶段。"""
     run = await _owned_run(db, run_id, actor.id)
-    data = _run_data(run, await get_event_seq(db, run.id))
-    data["diagnostics"] = (await read_run_diagnostics(db, run)).model_dump(mode="json")
+    event_seq = await get_event_seq(db, run.id)
+    data = _run_data(run, event_seq)
+    data["diagnostics"] = (await read_run_diagnostics(db, run, through_sequence=event_seq)).model_dump(mode="json")
     response = api_response(data=data, datetime_format=False)
     response.headers["Cache-Control"] = "no-store"
     return response

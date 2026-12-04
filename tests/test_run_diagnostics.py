@@ -31,6 +31,7 @@ from app.services.run_manager import (
     create_run,
     decide_approval,
     expire_queued_runs,
+    get_event_seq,
     request_cancel,
     resume_approved_run,
 )
@@ -74,9 +75,10 @@ def test_run_diagnostics_phases(tmp_path: Path) -> None:
             assert first_claim.queue_wait_ms is not None
             async with sessions() as previous_view:
                 before_attempt = await previous_view.get(AgentRun, run.id)
+                before_seq = await get_event_seq(previous_view, run.id)
                 async with sessions.begin() as db:
                     attempt = await append_model_attempt(db, run.id, token, Event.MODEL_ATTEMPT_STARTED)
-                assert (await read_run_diagnostics(previous_view, before_attempt)).phase == Phase.UNKNOWN
+                assert (await read_run_diagnostics(previous_view, before_attempt, through_sequence=before_seq)).phase == Phase.UNKNOWN
             waiting = await diagnostic()
             assert waiting.phase == Phase.WAITING_FOR_MODEL
             async with sessions.begin() as db:
