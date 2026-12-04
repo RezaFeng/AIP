@@ -133,7 +133,7 @@ async def create_agent(body: AgentCreateIn, actor: Admin = Depends(get_current_a
     """验证默认模型后保存当前用户的私有 Agent 配置。"""
     model = await _available_text_model(db, body.default_model_id, body.max_output_tokens, body.thinking_mode)
     check_cost_pricing(model, body.max_estimated_cost)
-    skills = await selected_skills(db, body.skill_ids, actor.id)
+    skills = await selected_skills(db, body.skill_ids, actor.id, lock=True)
     tools = await selected_tools(db, body.tool_ids, actor.id)
     grouped = await validate_connection_selection(db, [group.model_dump() for group in body.mcp_connections], actor.id)
     validate_binding_versions({tool.id: tool.current_version for tool in tools}, grouped)
@@ -297,7 +297,7 @@ async def update_agent(agent_id: int, body: AgentUpdateIn, actor: Admin = Depend
     if requested_knowledge_ids is None and "knowledge_base_ids" in body.model_fields_set:
         raise CustomException(status_code=400, custom_code=10005, detail="知识库列表不能为空")
     requested_skill_ids = changes.pop("skill_ids", None)
-    selected = await selected_skills(db, requested_skill_ids, actor.id) if requested_skill_ids is not None else None
+    selected = await selected_skills(db, requested_skill_ids, actor.id, lock=True) if requested_skill_ids is not None else None
     requested_groups = changes.pop("mcp_connections", None)
     if requested_groups is None and "mcp_connections" in body.model_fields_set:
         raise CustomException(status_code=400, custom_code=10005, detail="连接选择不能为 null，请用空列表清除")

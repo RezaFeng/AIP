@@ -92,7 +92,6 @@ from app.services.run_execution_context import (
 )
 from app.services.session_approval import allowed_session_tools
 from app.services.run_approval_policy import approval_preview, bind_actions, denied_in_run, denied_tool_names
-from app.models.skill import RunSkill, Skill
 from app.services.agent_access import can_access_run_agent
 from app.services.artifact_intent import requested_artifact_suffixes
 from app.services.message_attachments import AttachmentContextUnavailable, load_model_attachment_context, load_model_image_context
@@ -128,7 +127,7 @@ from app.services.runtime_checkpoint import open_async_checkpointer
 from app.services.mcp_tool_search import McpToolState, make_tool_search, selected_mcp_tools
 from app.services.runtime_adapter import CONVERSATION_SUMMARY_PROMPT, DeepAgentsRuntimeAdapter, RuntimeAdapter, RuntimeRunConfig
 from app.services.tool_registry import RESERVED_TOOL_NAMES, ToolContext, ToolSpec, get_tool_spec
-from app.services.skills import load_run_skill_files
+from app.services.skills import authorize_run_skill_read, load_run_skill_files
 from app.services.user_tools import load_run_tools, model_tool_name, skill_tool_catalog, tool_display_name, tool_name_aliases
 from app.services.workspace_handoff import WorkspaceHandoffUnavailable, can_read_workspace_sources, workspace_handoff_text, workspace_predecessors
 
@@ -516,22 +515,13 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
             if run is None or not await can_access_run_agent(db, run.agent_id, run.owner_id):
                 raise PermissionError("运行授权已失效")
             if tool_name == "read_file" and not history_read:
-                try:
-                    current_files = await load_run_skill_files(db, self.run_id, run.owner_id)
-                except Exception as exc:
-                    raise PermissionError("Skill 授权已失效") from exc
-                if path not in current_files:
-                    raise PermissionError("Skill 文件授权已失效")
-                skill_name = path.split("/")[2]
-                fixed_skill = await db.scalar(
-                    select(RunSkill).join(Skill, Skill.id == RunSkill.skill_id).where(RunSkill.run_id == self.run_id, Skill.name == skill_name),
-                )
-                event_name = f"skill:{skill_name}@v{fixed_skill.skill_version}"
+                auth_skill = await authorize_run_skill_read(db, self.run_id, run.owner_id, path)
+                event_name = f"skill:{auth_skill.skill_name}@v{auth_skill.skill_version}"
                 skill_phase = SkillActivityPhase.INSTRUCTIONS if path.endswith("/SKILL.md") else SkillActivityPhase.RESOURCE
                 call_kind = RunCallKind.SKILL
-                display_name = f"{skill_name}@v{fixed_skill.skill_version}"
+                display_name = f"{auth_skill.skill_name}@v{auth_skill.skill_version}"
                 if path.endswith("/SKILL.md"):
-                    activated_skill_id = fixed_skill.skill_id
+                    activated_skill_id = auth_skill.skill_id
             elif spec is not None and spec.authorize_call is not None:
                 auth = await spec.authorize_call(
                     db,

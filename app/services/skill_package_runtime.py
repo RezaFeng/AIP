@@ -7,7 +7,7 @@
 
 import json
 
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
@@ -128,25 +128,44 @@ async def managed_script_resources(
     }
 
 
+async def package_instructions_map(db: AsyncSession, items: list[tuple[Skill, SkillVersion]]) -> dict[int, str]:
+    """批量生成各 Skill 固定版本的受控资源目录与脚本工具映射，避免 N+1 查询。"""
+    if not items:
+        return {}
+    pairs = [(skill.id, version.content_hash) for skill, version in items]
+    bindings = list(
+        await db.scalars(
+            select(SkillScript).where(tuple_(SkillScript.skill_id, SkillScript.package_hash).in_(pairs)),
+        ),
+    )
+    tool_ids = sorted({binding.tool_id for binding in bindings})
+    tools = list(await db.scalars(select(UserTool).where(UserTool.id.in_(tool_ids)))) if tool_ids else []
+    tools_by_id = {tool.id: tool for tool in tools}
+    scripts_by_skill: dict[tuple[int, str], dict[str, str]] = {}
+    for binding in bindings:
+        tool = tools_by_id.get(binding.tool_id)
+        if tool is not None:
+            scripts_by_skill.setdefault((binding.skill_id, binding.package_hash), {})[binding.path] = model_tool_name(tool)
+    result: dict[int, str] = {}
+    for skill, version in items:
+        entries = [entry["path"] for entry in version.manifest if entry.get("package_file")]
+        scripts = scripts_by_skill.get((skill.id, version.content_hash), {})
+        result[skill.id] = (
+            "\n\n## 本发布版本的文件包资源\n"
+            f"虚拟根目录：/skills/{skill.name}/。参考资料可通过 read_file 按需读取；二进制模板由 render_skill_document 使用完整路径生成产物。\n"
+            "包内脚本通过以下已授权工具调用，参数遵循工具 Schema。脚本只读挂载此固定包，无网络，JSON 输入输出；"
+            "需落盘的报告请将脚本结果交给模板生成工具，不执行宿主机路径。\n"
+            + json.dumps(
+                {
+                    "files": entries,
+                    "scripts": scripts,
+                },
+                ensure_ascii=False,
+            )
+        )
+    return result
+
+
 async def package_instructions(db: AsyncSession, skill: Skill, version: SkillVersion) -> str:
     """附加受控资源目录和精确脚本工具映射，参考正文按需读取。"""
-    entries = [entry["path"] for entry in version.manifest if entry.get("package_file")]
-    bindings = list(await db.scalars(select(SkillScript).where(SkillScript.skill_id == skill.id, SkillScript.package_hash == version.content_hash)))
-    scripts = {}
-    for binding in bindings:
-        tool = await db.get(UserTool, binding.tool_id)
-        if tool is not None:
-            scripts[binding.path] = model_tool_name(tool)
-    return (
-        "\n\n## 本发布版本的文件包资源\n"
-        f"虚拟根目录：/skills/{skill.name}/。参考资料可通过 read_file 按需读取；二进制模板由 render_skill_document 使用完整路径生成产物。\n"
-        "包内脚本通过以下已授权工具调用，参数遵循工具 Schema。脚本只读挂载此固定包，无网络，JSON 输入输出；"
-        "需落盘的报告请将脚本结果交给模板生成工具，不执行宿主机路径。\n"
-        + json.dumps(
-            {
-                "files": entries,
-                "scripts": scripts,
-            },
-            ensure_ascii=False,
-        )
-    )
+    return (await package_instructions_map(db, [(skill, version)]))[skill.id]
