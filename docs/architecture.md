@@ -44,7 +44,7 @@ Agent 会话通过 AG-UI 提交。工作区的自动匹配和多方协作通过�
 | `app/services/run_manager.py`、`run_hooks.py` | Run 状态、幂等键、租约、消息和事件队列事务（事件序号由 `yp_agent_run_event_seq` 维护）；`run_hooks.py` 提供模型调用前检查、领取槽位检查、状态变更通知和调度阻塞谓词扩展点。 |
 | `app/services/run_event_stream.py` | 流式文本与思考事件内存合并刷盘及 Redis Pub/Sub 唤醒订阅。 |
 | `app/services/agent_access.py` | Agent 所有者与指定用户授权检查，供会话、Run、SSE 和 worker 复用。 |
-| `app/cli/run_worker.py`、`app/services/run_dispatcher.py`、`run_executor.py` | 独立 Worker 进程从数据库领取任务。Run 执行器校验用户和模型，驱动 DeepAgents、工具授权、取消与预算。Worker 也负责知识索引、工具环境准备等后台任务。 |
+| `app/cli/run_worker.py`、`app/services/run_dispatcher.py`、`run_executor.py`、`run_execution_context.py` | 独立 Worker 进程从数据库领取任务。`run_executor.py` 按准备、检查点对账、执行循环和终态交付四阶段调度，配合 `run_execution_context.py` 中的 `RunExecutionContext`、`AuthorizedToolsConfig` 与可插拔 `PostTurnProcessor` 处理器统一收敛异常与交付规则。Worker 也负责知识索引、工具环境准备等后台任务。 |
 | `app/services/runtime_adapter.py` | 配置 DeepAgents 工具、检查点线程和长会话摘要；摘要调用计入 Run 预算。 |
 | `app/services/runtime_checkpoint.py` | 打开独立的 LangGraph SQLite 或 PostgreSQL Checkpointer。 |
 | `app/services/artifact_store.py`、`message_attachments.py`、`attachment_text.py` | 私有文件存储、消息附件引用、常见文件文本提取和清理。 |

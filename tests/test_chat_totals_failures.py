@@ -24,7 +24,7 @@ from app.models.agent_run_message import AgentRunMessage
 from app.models.base import Base, shanghai_now
 from app.services.run_call_failures import ToolExecutionError, call_failure_message, tool_exception_failure, tool_result_failure
 from app.services.run_calls import load_run_calls
-from app.services.run_executor import AuthorizedToolsMiddleware, ToolExecutionTimeoutError
+from app.services.run_executor import AuthorizedToolsConfig, AuthorizedToolsMiddleware, ToolExecutionTimeoutError
 from app.services.run_manager import append_tool_event, claim_run, create_run
 from app.services import run_presentation
 from app.services.run_presentation import load_session_metrics
@@ -84,7 +84,15 @@ def test_failure_event_and_summary_roundtrip(tmp_path: Path, mode: str) -> None:
                 run = await create_run(db, 1)
             async with sessions.begin() as db:
                 claimed = await claim_run(db, run.id, lease_seconds=30)
-            middleware = AuthorizedToolsMiddleware({"fixture_tool"}, sessions, run.id, claimed.lease_token, 1, None, None, None, None)
+            middleware = AuthorizedToolsMiddleware(
+                AuthorizedToolsConfig(
+                    allowed_names={"fixture_tool"},
+                    sessions=sessions,
+                    run_id=run.id,
+                    lease_token=claimed.lease_token,
+                    tool_timeout_seconds=1,
+                ),
+            )
             payload = {
                 "error": "script_input_rejected" if mode == "script-rejected" else "invalid_tool_arguments",
                 "message": "private-output",

@@ -12,7 +12,9 @@ import json
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from uuid import NAMESPACE_URL, UUID, uuid5
 
@@ -36,8 +38,6 @@ from app.core.enums import (
     ApprovalState,
     ContextBudgetScope,
     McpToolSchemaMode,
-    ArtifactOrigin,
-    ArtifactState,
     KnowledgeAnswerMode,
     MessageRole,
     ModelCapability,
@@ -64,7 +64,7 @@ from app.services.model_adapter import classify_model_failure, is_model_context_
 from app.services.model_connection_retry import ModelRetryWindowExpired, invoke_model_with_connection_retry
 from app.services.tool_arguments import is_tool_argument_error
 from app.services.run_call_failures import ToolExecutionError, tool_exception_failure, tool_result_failure
-from app.services.knowledge_policy import load_knowledge_scope, verified_knowledge_answer
+from app.services.knowledge_policy import load_knowledge_scope
 from app.services.memory_retrieval import MEMORY_TOOL_NAME, prepare_memory_request, record_memory_search
 from app.models.personal_memory import MemorySettings
 from app.services.run_recovery import can_rewind_failed_run as _can_rewind_failed_run, cancelled_messages_since
@@ -76,10 +76,20 @@ from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
 from app.models.tool import ToolInvocation
 from app.models.agent_run_message import AgentRunMessage
-from app.models.artifact import Artifact
 from app.models.model_call_record import ModelCallRecord
 from app.models.model_catalog import ModelCatalog
 from app.models.run_approval import RunApproval
+from app.services.context_budget import estimate_context_budget
+from app.services.run_execution_context import (
+    AuthorizedToolsConfig,
+    LoopOutcome,
+    ModelResolver,
+    PostTurnProcessor,
+    PreparedInvocation,
+    RunExecutionContext,
+    ToolResolver,
+    default_post_turn_processors,
+)
 from app.services.session_approval import allowed_session_tools
 from app.services.run_approval_policy import approval_preview, bind_actions, denied_in_run, denied_tool_names
 from app.models.skill import RunSkill, Skill
@@ -113,6 +123,7 @@ from app.services.run_manager import (
     timeout_run,
 )
 from app.services.session_models import handoff_messages
+from app.services.skill_reports import required_report_skill_ids
 from app.models.workspace_thread import WorkspaceDispatch
 from app.services.runtime_checkpoint import open_async_checkpointer
 from app.services.mcp_tool_search import McpToolState, make_tool_search, selected_mcp_tools
@@ -121,9 +132,6 @@ from app.services.tool_registry import RESERVED_TOOL_NAMES, ToolContext
 from app.services.skills import load_run_skill_files
 from app.services.user_tools import load_run_tools, model_tool_name, tool_display_name, skill_tool_catalog, tool_name_aliases
 from app.services.workspace_handoff import WorkspaceHandoffUnavailable, can_read_workspace_sources, workspace_handoff_text, workspace_predecessors
-
-ModelResolver = Callable[[AsyncSession, AgentRun], Awaitable[BaseChatModel]]
-ToolResolver = Callable[[AsyncSession, AgentRun], Awaitable[tuple[list[BaseTool], dict[str, bool]]]]
 
 
 def _summary_messages_without_images(messages: list[BaseMessage]) -> list[BaseMessage]:
@@ -284,49 +292,33 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
 
     state_schema = McpToolState
 
-    def __init__(
-        self,
-        allowed_names: set[str],
-        sessions: async_sessionmaker[AsyncSession],
-        run_id: str,
-        lease_token: str,
-        tool_timeout_seconds: int,
-        max_total_tokens: int | None,
-        max_estimated_cost: Decimal | None,
-        cost_input_price: Decimal | None,
-        cost_output_price: Decimal | None,
-        skill_paths: frozenset[str] = frozenset(),
-        tool_aliases: dict[str, str] | None = None,
-        model_timeout_seconds: int | None = None,
-        model_usage: list[AIMessage] | None = None,
-        deferred_tools: dict[str, BaseTool] | None = None,
-        session_allowed_names: set[str] | None = None,
-        approved_call_ids: set[str] | None = None,
-        provider_id: int | None = None,
-        memory_context: ToolContext | None = None,
-    ) -> None:
+    def __init__(self, config: AuthorizedToolsConfig) -> None:
         """固定当前运行的工具授权、计数与单次执行时限。"""
-        config = get_config()
-        self.tool_call_semaphore = asyncio.Semaphore(min(config.TOOL_CALL_RUN_LIMIT, config.TOOL_CALL_USER_LIMIT, config.TOOL_CALL_GLOBAL_LIMIT))
-        self.allowed_names = frozenset(allowed_names)
-        self.deferred_tools = deferred_tools or {}
-        self.session_allowed_names = session_allowed_names if session_allowed_names is not None else set()
-        self.approved_call_ids = approved_call_ids or set()
-        self.sessions = sessions
-        self.run_id = run_id
-        self.lease_token = lease_token
-        self.tool_timeout_seconds = tool_timeout_seconds
-        self.model_timeout_seconds = model_timeout_seconds
-        self.provider_id = provider_id
-        self.memory_context = memory_context
-        self.model_usage = model_usage if model_usage is not None else []
-        self.max_total_tokens = max_total_tokens
-        self.max_estimated_cost = max_estimated_cost
-        self.cost_input_price = cost_input_price
-        self.cost_output_price = cost_output_price
-        self.skill_paths = skill_paths
+        app_config = get_config()
+        self.tool_call_semaphore = asyncio.Semaphore(min(app_config.TOOL_CALL_RUN_LIMIT, app_config.TOOL_CALL_USER_LIMIT, app_config.TOOL_CALL_GLOBAL_LIMIT))
+        self.allowed_names = frozenset(config.allowed_names)
+        self.deferred_tools = config.deferred_tools or {}
+        self.session_allowed_names = config.session_allowed_names if config.session_allowed_names is not None else set()
+        self.approved_call_ids = config.approved_call_ids or set()
+        self.sessions = config.sessions
+        self.run_id = config.run_id
+        self.lease_token = config.lease_token
+        self.tool_timeout_seconds = config.tool_timeout_seconds
+        self.model_timeout_seconds = config.model_timeout_seconds
+        self.provider_id = config.provider_id
+        self.memory_context = config.memory_context
+        self.model_usage = config.model_usage if config.model_usage is not None else []
+        self.max_total_tokens = config.max_total_tokens
+        self.max_estimated_cost = config.max_estimated_cost
+        self.cost_input_price = config.cost_input_price
+        self.cost_output_price = config.cost_output_price
+        self.skill_paths = config.skill_paths
         self.history_read_snapshots: dict[str, list[str]] = {}
-        self.tool_aliases = {name: target for name, target in (tool_aliases or {}).items() if target in self.allowed_names and name not in self.allowed_names}
+        self.tool_aliases = {
+            name: target
+            for name, target in (config.tool_aliases or {}).items()
+            if target in self.allowed_names and name not in self.allowed_names
+        }
 
     def tool_loading_diagnostics(self, request: ModelRequest) -> dict:
         """仅报告实际绑定的工具数量，不保存工具名称或完整 Schema。"""
@@ -895,44 +887,6 @@ async def _stream_model_text(
             await buffer.flush()
 
 
-async def _has_required_artifacts(db: AsyncSession, run_id: str, owner_id: int, suffixes: frozenset[str]) -> bool:
-    """检查本轮暂存的模型产物是否覆盖用户要求的文件格式。"""
-    filenames = (
-        await db.scalars(
-            select(Artifact.filename).where(
-                Artifact.run_id == run_id,
-                Artifact.owner_id == owner_id,
-                Artifact.source == ArtifactOrigin.GENERATED,
-                Artifact.state == ArtifactState.PENDING,
-                Artifact.tool_result.is_(None),
-                Artifact.is_deleted == 0,
-                Artifact.status == 1,
-                Artifact.publication_key.like("model-%"),
-            ),
-        )
-    ).all()
-    return bool(filenames) and suffixes <= {Path(filename).suffix.lower() for filename in filenames}
-
-
-def _artifact_retry_tools_available(suffixes: frozenset[str], tools: list[BaseTool]) -> bool:
-    """判断当前工具集合能否补救所要求格式的缺失产物。"""
-    by_suffix = {
-        ".txt": "create_text_artifact",
-        ".md": "create_text_artifact",
-        ".html": "create_text_artifact",
-        ".json": "create_text_artifact",
-        ".csv": "create_text_artifact",
-        ".docx": "create_document_artifact",
-        ".pdf": "create_document_artifact",
-        ".xlsx": "create_spreadsheet_artifact",
-        ".pptx": "create_presentation_artifact",
-    }
-    available = {tool.name for tool in tools}
-    if not suffixes:
-        return bool(available & set(by_suffix.values()))
-    return {by_suffix[suffix] for suffix in suffixes} <= available
-
-
 async def _watch_run(
     sessions: async_sessionmaker[AsyncSession],
     run_id: str,
@@ -1023,11 +977,203 @@ async def _finish_interrupted(
         return latest
 
 
-async def execute_text_run(
+@dataclass(frozen=True, slots=True)
+class _ExceptionPolicy:
+    """异常到运行终止故障码及可选用量追踪的映射策略。"""
+
+    exc_type: type[BaseException] | tuple[type[BaseException], ...]
+    failure_code: str
+    include_model_usage: bool = False
+
+
+EXECUTION_EXCEPTION_POLICIES: tuple[_ExceptionPolicy, ...] = (
+    _ExceptionPolicy(ModelCallBudgetExceeded, "model_call_budget_exceeded"),
+    _ExceptionPolicy(ModelOutputLimitExceeded, RunModelFailureReason.OUTPUT_LIMIT, include_model_usage=True),
+    _ExceptionPolicy(GraphRecursionError, RunRuntimeFailureReason.GRAPH_STEP_LIMIT),
+    _ExceptionPolicy(SummaryModelError, RunModelFailureReason.SUMMARY),
+    _ExceptionPolicy(TokenBudgetExceeded, "token_budget_exceeded"),
+    _ExceptionPolicy(TokenUsageUnavailableError, "token_usage_unavailable"),
+    _ExceptionPolicy(CostBudgetExceeded, "cost_budget_exceeded"),
+    _ExceptionPolicy(CostUsageUnavailableError, "cost_usage_unavailable"),
+    _ExceptionPolicy(ToolCallBudgetExceeded, "tool_call_budget_exceeded"),
+    _ExceptionPolicy(ToolCapacityError, RunRuntimeFailureReason.TOOL_CAPACITY),
+    _ExceptionPolicy(ToolExecutionError, RunRuntimeFailureReason.TOOL),
+    _ExceptionPolicy(ToolExecutionTimeoutError, RunTimeoutReason.TOOL),
+    _ExceptionPolicy(LeaseMonitorError, "lease_monitor_error"),
+    _ExceptionPolicy((ModelProviderTimeout, OpenAITimeoutError, AnthropicTimeoutError, HttpTimeoutError), RunTimeoutReason.PROVIDER),
+    _ExceptionPolicy(ModelExecutionTimeout, RunTimeoutReason.MODEL),
+    _ExceptionPolicy(TimeoutError, RunTimeoutReason.EXECUTION),
+)
+
+
+async def _handle_execution_exception(ctx: RunExecutionContext, exc: BaseException) -> AgentRun:
+    """将执行期异常统一映射为取消确认或持久化故障分类。"""
+    if isinstance(exc, asyncio.CancelledError):
+        async with ctx.sessions() as db:
+            run = await db.get(AgentRun, ctx.run_id)
+            cancel_requested = run is not None and run.state == RunState.CANCEL_REQUESTED
+        if cancel_requested:
+            return await _finish_interrupted(
+                ctx.sessions,
+                ctx.run_id,
+                ctx.lease_token,
+                "runtime_error",
+                catalog_model=ctx.catalog_model,
+                started=ctx.started,
+            )
+        if run is not None and (run.state != RunState.RUNNING or run.lease_token != ctx.lease_token):
+            return run
+        raise exc
+    if isinstance(exc, RunConflictError):
+        cancelled_result: AgentRun | None = None
+        async with ctx.sessions.begin() as db:
+            run = await db.get(AgentRun, ctx.run_id)
+            if run is not None and run.state == RunState.CANCEL_REQUESTED and run.lease_token == ctx.lease_token:
+                cancelled_result = await acknowledge_cancel(db, ctx.run_id, ctx.lease_token)
+                _record_runtime_call(db, run, ctx.catalog_model, ctx.started, failure="cancelled")
+            else:
+                return run
+        await notify_run_event(ctx.run_id)
+        return cancelled_result
+    for policy in EXECUTION_EXCEPTION_POLICIES:
+        if isinstance(exc, policy.exc_type):
+            return await _finish_interrupted(
+                ctx.sessions,
+                ctx.run_id,
+                ctx.lease_token,
+                policy.failure_code,
+                catalog_model=ctx.catalog_model,
+                started=ctx.started,
+                model_usage=ctx.model_usage if policy.include_model_usage else None,
+            )
+    reason, status = classify_model_failure(exc)
+    return await _finish_interrupted(
+        ctx.sessions,
+        ctx.run_id,
+        ctx.lease_token,
+        reason,
+        catalog_model=ctx.catalog_model,
+        started=ctx.started,
+        upstream_status_code=status,
+    )
+
+
+async def _observe_context_budget(
+    sessions: async_sessionmaker[AsyncSession],
+    run_id: str,
+    lease_token: str,
+    budget: dict,
+) -> None:
+    """只保存数值与建议，不保存模型请求或工具 Schema 正文。"""
+    async with sessions.begin() as db:
+        await db.execute(
+            update(AgentRun)
+            .where(AgentRun.id == run_id, AgentRun.lease_token == lease_token, AgentRun.state == RunState.RUNNING)
+            .values(context_budget=budget)
+        )
+
+
+async def _summarize_history(ctx: RunExecutionContext, messages: list[BaseMessage]) -> str:
+    """在运行预算内调用模型压缩历史，记录用量并拒绝空摘要。"""
+    prompt = CONVERSATION_SUMMARY_PROMPT.format(messages=get_buffer_string(_summary_messages_without_images(messages)))
+
+    async def invoke() -> AIMessage:
+        """在同一摘要调用和时限内重试响应前连接失败。"""
+        return await ctx.model.ainvoke([HumanMessage(content=prompt)])
+
+    model_deadline = asyncio.timeout(ctx.run.model_timeout_seconds)
+    try:
+        async with model_deadline:
+            response = await invoke_model_with_connection_retry(
+                invoke,
+                ctx.sessions,
+                ctx.run_id,
+                ctx.lease_token,
+                deadline=model_deadline.when(),
+                provider_id=ctx.catalog_model.provider_id if ctx.catalog_model is not None else None,
+                operation=UpstreamRetryOperation.SUMMARY,
+                reported_usage=_reported_model_usage,
+            )
+    except TimeoutError as exc:
+        if model_deadline.expired() or isinstance(exc, ModelRetryWindowExpired):
+            raise ModelExecutionTimeout("摘要模型调用超过时限") from exc
+        raise ModelProviderTimeout("摘要模型上游读取超时") from exc
+    except (
+        OpenAITimeoutError,
+        AnthropicTimeoutError,
+        HttpTimeoutError,
+        ModelCallBudgetExceeded,
+        TokenBudgetExceeded,
+        CostBudgetExceeded,
+        RunConflictError,
+    ):
+        raise
+    except Exception as exc:
+        if is_model_context_overflow(exc) or classify_model_failure(exc)[0] != RunModelFailureReason.UPSTREAM:
+            raise
+        raise SummaryModelError("摘要模型调用失败") from exc
+    await _account_model_response(
+        response,
+        ctx.sessions,
+        ctx.run_id,
+        ctx.lease_token,
+        ctx.run.max_total_tokens,
+        ctx.run.max_estimated_cost,
+        ctx.run.cost_input_price,
+        ctx.run.cost_output_price,
+    )
+    _check_model_output(response, ctx.model_usage)
+    summary = str(response.text).strip()
+    if not summary:
+        raise SummaryModelError("对话摘要为空")
+    return summary
+
+
+async def _resolve_prepared_tools(
+    db: AsyncSession,
+    sessions: async_sessionmaker[AsyncSession],
+    run: AgentRun,
+    lease_token: str,
+    resolve_tools: ToolResolver | None,
+    *,
+    resume: bool,
+) -> tuple[list[BaseTool], dict[str, bool], dict[str, BaseTool], dict[str, str], dict[str, str]] | str:
+    """解析并校验本轮工具集合、动态 MCP 搜索及 Skill 别名目录，失败时返回故障码。"""
+    tools: list[BaseTool] = []
+    interrupt_on: dict[str, bool] = {}
+    if resolve_tools is not None:
+        try:
+            tools, interrupt_on = await resolve_tools(db, run)
+        except Exception:  # noqa: BLE001 - 工具授权或配置异常不包含在公开结果中。
+            return "runtime_error"
+        tool_names = [tool.name for tool in tools]
+        if len(tool_names) != len(set(tool_names)) or set(tool_names) & RESERVED_TOOL_NAMES:
+            return "runtime_error"
+        if not set(interrupt_on) <= set(tool_names):
+            return "runtime_error"
+    try:
+        available_tools = [item for item, _ in await load_run_tools(db, run.id, run.owner_id)]
+    except Exception:
+        return "tool_access_revoked"
+    deferred_names = {model_tool_name(item) for item in available_tools if item.kind == ToolKind.MCP}
+    deferred_tools = (
+        {tool.name: tool for tool in tools if tool.name in deferred_names} if get_config().MCP_TOOL_SCHEMA_MODE == McpToolSchemaMode.DYNAMIC else {}
+    )
+    if deferred_tools:
+        if any(tool.name == "tool_search" for tool in tools):
+            return "runtime_error"
+        tools.append(make_tool_search(ToolContext(sessions, run.id, run.owner_id, lease_token), deferred_tools))
+    aliases = tool_name_aliases(available_tools, {tool.name for tool in tools} | RESERVED_TOOL_NAMES | {"tool_search"})
+    if resume and not tools:
+        return "runtime_error"
+    catalog = skill_tool_catalog(available_tools, aliases)
+    return tools, interrupt_on, deferred_tools, aliases, {"catalog": catalog}
+
+
+async def prepare_run_context(
     sessions: async_sessionmaker[AsyncSession],
     run_id: str,
     model: BaseChatModel | None,
-    checkpoint_path: Path,
     *,
     resolve_model: ModelResolver | None = None,
     resolve_tools: ToolResolver | None = None,
@@ -1036,8 +1182,8 @@ async def execute_text_run(
     timeout_seconds: float | None = None,
     lease_seconds: int = 30,
     poll_seconds: float = 5,
-) -> AgentRun:
-    """按单次调用时限执行并持久化结果；timeout_seconds 仅用于内部调用方显式取消保护，默认不限制整轮。"""
+) -> RunExecutionContext | AgentRun:
+    """领取或恢复运行租约，装载授权工具、附件、上下文预算预检并构造执行上下文。"""
     if timeout_seconds is not None and timeout_seconds <= 0 or lease_seconds <= 0 or not 0 < poll_seconds < lease_seconds / 2:
         raise ValueError("无效的执行超时或租约参数")
     if (model is None) == (resolve_model is None):
@@ -1070,8 +1216,6 @@ async def execute_text_run(
             input_text = await db.scalar(select(AgentRunMessage.content).where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.USER))
             if input_text is None:
                 return await fail_run(db, run_id, lease_token, "runtime_error")
-            from app.services.skill_reports import required_report_delivered, required_report_skill_ids
-
             required_report_ids = await required_report_skill_ids(db, run_id)
             workspace_thread_id = None
             if run.agent_id is None and run.session_id is None:
@@ -1105,35 +1249,12 @@ async def execute_text_run(
                     model = await resolve_model(db, run)
                 except Exception:  # noqa: BLE001 - 配置和凭据异常只保存脱敏故障类别。
                     return await fail_run(db, run_id, lease_token, "runtime_error")
-            tools: list[BaseTool] = []
-            interrupt_on: dict[str, bool] = {}
-            if resolve_tools is not None:
-                try:
-                    tools, interrupt_on = await resolve_tools(db, run)
-                except Exception:  # noqa: BLE001 - 工具授权或配置异常不包含在公开结果中。
-                    return await fail_run(db, run_id, lease_token, "runtime_error")
-                tool_names = [tool.name for tool in tools]
-                if len(tool_names) != len(set(tool_names)) or set(tool_names) & RESERVED_TOOL_NAMES:
-                    return await fail_run(db, run_id, lease_token, "runtime_error")
-                if not set(interrupt_on) <= set(tool_names):
-                    return await fail_run(db, run_id, lease_token, "runtime_error")
-            try:
-                available_tools = [item for item, _ in await load_run_tools(db, run_id, run.owner_id)]
-            except Exception:
-                return await fail_run(db, run_id, lease_token, "tool_access_revoked")
-            deferred_names = {model_tool_name(item) for item in available_tools if item.kind == ToolKind.MCP}
-            deferred_tools = (
-                {tool.name: tool for tool in tools if tool.name in deferred_names} if get_config().MCP_TOOL_SCHEMA_MODE == McpToolSchemaMode.DYNAMIC else {}
-            )
-            if deferred_tools:
-                if any(tool.name == "tool_search" for tool in tools):
-                    return await fail_run(db, run_id, lease_token, "runtime_error")
-                tools.append(make_tool_search(ToolContext(sessions, run_id, run.owner_id, lease_token), deferred_tools))
-            aliases = tool_name_aliases(available_tools, {tool.name for tool in tools} | RESERVED_TOOL_NAMES | {"tool_search"})
-            catalog = skill_tool_catalog(available_tools, aliases)
+            resolved_tools = await _resolve_prepared_tools(db, sessions, run, lease_token, resolve_tools, resume=resume)
+            if isinstance(resolved_tools, str):
+                return await fail_run(db, run_id, lease_token, resolved_tools)
+            tools, interrupt_on, deferred_tools, aliases, extra = resolved_tools
+            catalog = extra["catalog"]
             skill_files = {path: content + catalog if path.endswith("/SKILL.md") else content for path, content in skill_files.items()}
-            if resume and not tools:
-                return await fail_run(db, run_id, lease_token, "runtime_error")
             approval = (
                 await db.scalar(select(RunApproval).where(RunApproval.run_id == run_id, RunApproval.checkpoint_id == run.checkpoint_id))
                 if resume
@@ -1172,18 +1293,6 @@ async def execute_text_run(
         if image_blocks
         else input_text
     )
-
-    async def observe_context_budget(budget):
-        """只保存数值与建议，不保存模型请求或工具 Schema 正文。"""
-        async with sessions.begin() as db:
-            await db.execute(
-                update(AgentRun)
-                .where(AgentRun.id == run_id, AgentRun.lease_token == lease_token, AgentRun.state == RunState.RUNNING)
-                .values(context_budget=budget)
-            )
-
-    from app.services.context_budget import estimate_context_budget
-
     try:
         runtime_config.input_budget()
     except ValueError:
@@ -1200,7 +1309,7 @@ async def execute_text_run(
         budget["fits"] = False
         budget["notice"] += " 当前输出配置未留下最小输入空间；本次仅统计当前输入下限，尚未构造系统提示和工具集合。"
         budget["suggestions"] = ["降低输出预留或选择更大窗口模型"]
-        await observe_context_budget(budget)
+        await _observe_context_budget(sessions, run_id, lease_token, budget)
         return await _finish_interrupted(sessions, run_id, lease_token, RunModelFailureReason.CONTEXT)
 
     # 当前输入本身就放不下时，摘要历史无法解决；用同一估计器直接诊断，避免无意义的模型摘要请求。
@@ -1217,518 +1326,382 @@ async def execute_text_run(
     if current_budget["fits"] is False:
         current_budget["scope"] = ContextBudgetScope.CURRENT_INPUT_LOWER_BOUND
         current_budget["notice"] += " 当前输入本身已超限；本次仅统计当前输入下限，尚未构造系统提示和工具集合。"
-        await observe_context_budget(current_budget)
+        await _observe_context_budget(sessions, run_id, lease_token, current_budget)
         return await _finish_interrupted(sessions, run_id, lease_token, RunModelFailureReason.CONTEXT)
 
-    model_usage: list[AIMessage] = []
+    return RunExecutionContext(
+        sessions=sessions,
+        run_id=run_id,
+        run=run,
+        lease_token=lease_token,
+        thread_id=thread_id,
+        model=model,
+        catalog_model=catalog_model,
+        tools=tools,
+        interrupt_on=interrupt_on,
+        deferred_tools=deferred_tools,
+        aliases=aliases,
+        skill_files=skill_files,
+        approval=approval,
+        denied_names=denied_names,
+        original_calls=original_calls,
+        session_allowed_names=session_allowed_names,
+        knowledge_scope=knowledge_scope,
+        knowledge_question=knowledge_question,
+        strict_knowledge=strict_knowledge,
+        workspace_thread_id=workspace_thread_id,
+        required_report_ids=required_report_ids,
+        required_artifact_suffixes=required_artifact_suffixes,
+        input_content=input_content,
+        runtime_config=runtime_config,
+        resume=resume,
+        resolve_tools=resolve_tools,
+        lease_seconds=lease_seconds,
+        poll_seconds=poll_seconds,
+        timeout_seconds=timeout_seconds,
+    )
 
-    async def summarize_history(messages: list[BaseMessage]) -> str:
-        """在运行预算内调用模型压缩历史，记录用量并拒绝空摘要。"""
-        prompt = CONVERSATION_SUMMARY_PROMPT.format(messages=get_buffer_string(_summary_messages_without_images(messages)))
 
-        async def invoke() -> AIMessage:
-            """在同一摘要调用和时限内重试响应前连接失败。"""
-            return await model.ainvoke([HumanMessage(content=prompt)])
-
-        model_deadline = asyncio.timeout(run.model_timeout_seconds)
-        try:
-            async with model_deadline:
-                response = await invoke_model_with_connection_retry(
-                    invoke,
-                    sessions,
-                    run_id,
-                    lease_token,
-                    deadline=model_deadline.when(),
-                    provider_id=catalog_model.provider_id if catalog_model is not None else None,
-                    operation=UpstreamRetryOperation.SUMMARY,
-                    reported_usage=_reported_model_usage,
-                )
-        except TimeoutError as exc:
-            if model_deadline.expired() or isinstance(exc, ModelRetryWindowExpired):
-                raise ModelExecutionTimeout("摘要模型调用超过时限") from exc
-            raise ModelProviderTimeout("摘要模型上游读取超时") from exc
-        except (
-            OpenAITimeoutError,
-            AnthropicTimeoutError,
-            HttpTimeoutError,
-            ModelCallBudgetExceeded,
-            TokenBudgetExceeded,
-            CostBudgetExceeded,
-            RunConflictError,
-        ):
-            raise
-        except Exception as exc:
-            if is_model_context_overflow(exc) or classify_model_failure(exc)[0] != RunModelFailureReason.UPSTREAM:
-                raise
-            raise SummaryModelError("摘要模型调用失败") from exc
-        await _account_model_response(
-            response,
-            sessions,
-            run_id,
-            lease_token,
-            run.max_total_tokens,
-            run.max_estimated_cost,
-            run.cost_input_price,
-            run.cost_output_price,
+async def reconcile_checkpoint(ctx: RunExecutionContext, runtime: DeepAgentsRuntimeAdapter) -> PreparedInvocation | AgentRun:
+    """对账预期检查点、在满足条件时回退安全失败分支并构造本次图输入。"""
+    snapshot = await runtime.state()
+    actual_checkpoint_id = snapshot.config.get("configurable", {}).get("checkpoint_id")
+    async with ctx.sessions() as db:
+        statement = (
+            select(AgentRun)
+            .where(
+                AgentRun.thread_id == ctx.thread_id,
+                AgentRun.owner_id == ctx.run.owner_id,
+                (AgentRun.state == RunState.COMPLETED) | (AgentRun.state == RunState.FAILED) & (AgentRun.failure_code == "artifact_required"),
+                AgentRun.checkpoint_id.is_not(None),
+            )
+            .order_by(AgentRun.update_time.desc(), AgentRun.id.desc())
+            .limit(1)
         )
-        _check_model_output(response, model_usage)
-        summary = str(response.text).strip()
-        if not summary:
-            raise SummaryModelError("对话摘要为空")
-        return summary
+        expected_run = await db.scalar(statement)
+        expected_checkpoint_id = expected_run.checkpoint_id if expected_run is not None else None
+        checkpoint_run_id = (snapshot.metadata or {}).get("run_id")
+        if isinstance(checkpoint_run_id, str):
+            checkpoint_run_id = checkpoint_run_id.removesuffix(":retry")
+        checkpoint_run = await db.get(AgentRun, checkpoint_run_id) if isinstance(checkpoint_run_id, str) else None
+        safe_rewind = await _can_rewind_failed_run(db, checkpoint_run) if checkpoint_run is not None else False
+    if (
+        not ctx.resume
+        and actual_checkpoint_id != expected_checkpoint_id
+        and checkpoint_run is not None
+        and checkpoint_run.owner_id == ctx.run.owner_id
+        and checkpoint_run.agent_id == ctx.run.agent_id
+        and checkpoint_run.session_id == ctx.run.session_id
+        and checkpoint_run.thread_id == ctx.thread_id
+        and checkpoint_run.state in {RunState.FAILED, RunState.CANCELLED, RunState.TIMED_OUT}
+        and safe_rewind
+        and checkpoint_run.create_time < ctx.run.create_time
+        and (expected_run is None or expected_run.create_time < checkpoint_run.create_time)
+    ):
+        if expected_run is not None:
+            runtime.config["configurable"]["checkpoint_id"] = expected_checkpoint_id
+            snapshot = await runtime.state()
+            actual_checkpoint_id = snapshot.config.get("configurable", {}).get("checkpoint_id")
+        elif await runtime.rewind_to_empty_start():
+            snapshot = await runtime.state()
+            actual_checkpoint_id = snapshot.config.get("configurable", {}).get("checkpoint_id")
+            expected_checkpoint_id = actual_checkpoint_id
+    # 检查点可能先于业务事务提交；恢复审批还须核对已批准动作与当前工具授权。
+    actions: list[dict] = []
+    if ctx.resume:
+        try:
+            actions = _approval_actions(snapshot) if snapshot.next else []
+            async with ctx.sessions() as db:
+                actions = await bind_actions(db, ctx.run_id, actual_checkpoint_id, actions)
+        except ValueError:
+            return await _finish_interrupted(ctx.sessions, ctx.run_id, ctx.lease_token, "checkpoint_mismatch")
+        allowed_names = {tool.name for tool in ctx.tools if ctx.interrupt_on.get(tool.name)}
+        checkpoint_valid = (
+            actual_checkpoint_id == ctx.run.checkpoint_id
+            and ctx.approval is not None
+            and ctx.approval.state in {ApprovalState.APPROVED, ApprovalState.RESOLVED}
+            and _approval_matches(actions, ctx.approval.actions)
+            and all(action["name"] in allowed_names for action in actions)
+        )
+    else:
+        checkpoint_valid = actual_checkpoint_id == expected_checkpoint_id
+    if not checkpoint_valid:
+        return await _finish_interrupted(ctx.sessions, ctx.run_id, ctx.lease_token, "checkpoint_mismatch")
+    history_seed = []
+    if not ctx.resume:
+        async with ctx.sessions() as db:
+            if expected_run is None and (ctx.run.session_id is not None or ctx.workspace_thread_id is not None):
+                history_seed = await handoff_messages(db, ctx.run, workspace_thread_id=ctx.workspace_thread_id)
+            else:
+                history_seed = await cancelled_messages_since(db, ctx.run, expected_run)
+    if ctx.resume and ctx.approval is not None and ctx.approval.decisions:
+        async with ctx.sessions.begin() as db:
+            for index, (action, decision) in enumerate(zip(ctx.approval.actions, ctx.approval.decisions, strict=True)):
+                if decision == "reject":
+                    await append_tool_event(
+                        db,
+                        ctx.run_id,
+                        ctx.lease_token,
+                        RunEventType.TOOL_FAILED,
+                        str(uuid5(NAMESPACE_URL, f"{ctx.run_id}:{action.get('call_id', action.get('action_id', index))}")),
+                        action["name"],
+                        failure_code=RunCallFailure.USER_REJECTED,
+                    )
+    previous_message_count = len(snapshot.values.get("messages", [])) + len(history_seed)
+    invocation = (
+        Command(
+            resume={
+                "decisions": [
+                    {
+                        "type": decision,
+                        **(
+                            {
+                                "message": "用户拒绝了本次操作，工具未执行。继续整理已完成的结果；本轮禁止更换调用 ID、参数或等价工具绕过拒绝。",
+                            }
+                            if decision == "reject"
+                            else {}
+                        ),
+                    }
+                    for decision in (ctx.approval.decisions or ["approve"] * len(actions))
+                ],
+            },
+        )
+        if ctx.resume
+        else {
+            "messages": [
+                *history_seed,
+                HumanMessage(content=ctx.input_content),
+            ],
+        }
+    )
+    if not ctx.resume:
+        previous_files = snapshot.values.get("files") or {}
+        invocation["files"] = {
+            **{path: None for path in previous_files if path.startswith("/skills/")},
+            **{path: create_file_data(content) for path, content in ctx.skill_files.items()},
+        }
+        invocation["skills_metadata"] = None
+    return PreparedInvocation(invocation=invocation, previous_message_count=previous_message_count)
 
-    started = None
+
+async def _await_stream_with_watcher(ctx: RunExecutionContext, runtime: DeepAgentsRuntimeAdapter, invocation: dict | Command) -> None:
+    """运行单轮图流式输出并随协程结束优雅停止租约监视器。"""
+    task = asyncio.create_task(
+        _stream_model_text(
+            runtime,
+            invocation,
+            ctx.sessions,
+            ctx.run_id,
+            ctx.lease_token,
+            publish_text=ctx.publish_text_live(),
+            check_skill_reports=any(tool.name == "render_skill_document" for tool in ctx.tools),
+            publish_reasoning=not ctx.strict_knowledge and ctx.run.agent_thinking_mode != ModelThinkingMode.DISABLED,
+        ),
+    )
+    stop_watcher = asyncio.Event()
+    watcher = asyncio.create_task(
+        _watch_run(
+            ctx.sessions,
+            ctx.run_id,
+            ctx.lease_token,
+            task,
+            poll_seconds=ctx.poll_seconds,
+            lease_seconds=ctx.lease_seconds,
+            stop_event=stop_watcher,
+        ),
+    )
+    try:
+        await asyncio.wait_for(task, timeout=max(0, ctx.deadline - time.monotonic()) if ctx.deadline is not None else None)
+    finally:
+        stop_watcher.set()
+        try:
+            await asyncio.wait_for(watcher, timeout=5.0)
+        except TimeoutError:
+            watcher.cancel()
+            with suppress(asyncio.CancelledError):
+                await watcher
+        except asyncio.CancelledError:
+            watcher.cancel()
+            with suppress(asyncio.CancelledError):
+                await watcher
+            raise
+
+
+async def run_loop(
+    ctx: RunExecutionContext,
+    runtime: DeepAgentsRuntimeAdapter,
+    build_runtime: Callable[[], DeepAgentsRuntimeAdapter],
+    prepared: PreparedInvocation,
+    processors: Sequence[PostTurnProcessor],
+) -> LoopOutcome | AgentRun:
+    """驱动图流式执行、人工审批暂停与插件化轮后补救重试循环。"""
+    ctx.started = time.perf_counter()
+    ctx.deadline = time.monotonic() + ctx.timeout_seconds if ctx.timeout_seconds is not None else None
+    invocation: dict | Command = prepared.invocation
+    for attempt in range(2):
+        await _await_stream_with_watcher(ctx, runtime, invocation)
+        runtime.config["configurable"].pop("checkpoint_id", None)
+        snapshot = await runtime.state()
+        checkpoint_id = snapshot.config.get("configurable", {}).get("checkpoint_id")
+        if not checkpoint_id:
+            return await _finish_interrupted(
+                ctx.sessions,
+                ctx.run_id,
+                ctx.lease_token,
+                "checkpoint_error",
+                catalog_model=ctx.catalog_model,
+                started=ctx.started,
+            )
+        messages = snapshot.values.get("messages", [])
+        new_messages = messages[prepared.previous_message_count :]
+        if snapshot.next:
+            actions = _approval_actions(snapshot)
+            async with ctx.sessions.begin() as db:
+                actions = await bind_actions(db, ctx.run_id, checkpoint_id, actions)
+                mcp_pool = getattr(ctx.resolve_tools, "mcp_sessions", None)
+                await create_approval_request(db, ctx.run_id, ctx.lease_token, checkpoint_id, actions)
+                if mcp_pool is not None:
+                    mcp_pool.pause_for_approval(ctx.run_id)
+                _record_runtime_call(db, ctx.run, ctx.catalog_model, ctx.started, failure=None, messages=new_messages)
+                paused_run = await db.get(AgentRun, ctx.run_id)
+            await notify_run_event(ctx.run_id)
+            return paused_run
+        retry_invocation = None
+        for processor in processors:
+            decision = await processor.before_finalize(ctx, attempt=attempt)
+            if decision is not None and decision.retry_invocation is not None:
+                retry_invocation = decision.retry_invocation
+                break
+        if retry_invocation is not None:
+            invocation = retry_invocation
+            runtime = build_runtime()
+            # 检查点按 run_id 去重；纠正尝试不参与无工具运行的自动补偿。
+            runtime.config["metadata"]["run_id"] = f"{ctx.run_id}:retry"
+            continue
+        return LoopOutcome(checkpoint_id=checkpoint_id, messages=messages, new_messages=new_messages)
+    raise AssertionError("执行循环未产生终止结果")
+
+
+async def finalize_run(
+    ctx: RunExecutionContext,
+    outcome: LoopOutcome,
+    processors: Sequence[PostTurnProcessor],
+) -> AgentRun:
+    """校验终态回答并执行轮后交付验收插件，最终提交完成或受控失败状态。"""
+    final_text = str(outcome.messages[-1].text) if outcome.messages and isinstance(outcome.messages[-1], AIMessage) else ""
+    allow_empty = any(processor.allow_empty_final_text(ctx) for processor in processors)
+    if not final_text.strip() and not allow_empty:
+        return await _finish_interrupted(
+            ctx.sessions,
+            ctx.run_id,
+            ctx.lease_token,
+            RunModelFailureReason.EMPTY,
+            catalog_model=ctx.catalog_model,
+            started=ctx.started,
+        )
+    final_result: AgentRun | None = None
+    async with ctx.sessions.begin() as db:
+        user = await db.get(Admin, ctx.run.owner_id)
+        if user is None or user.status != 1 or user.is_deleted != 0:
+            await request_cancel(db, ctx.run_id, ctx.run.owner_id)
+            final_result = await acknowledge_cancel(db, ctx.run_id, ctx.lease_token)
+            _record_runtime_call(db, ctx.run, ctx.catalog_model, ctx.started, failure="cancelled", messages=outcome.new_messages)
+        else:
+            failure_code = None
+            for processor in processors:
+                check = await processor.on_finalize(db, ctx, final_text)
+                final_text = check.final_text
+                if check.failure_code is not None:
+                    failure_code = check.failure_code
+                    break
+            if failure_code is not None:
+                final_result = await fail_run(db, ctx.run_id, ctx.lease_token, failure_code, checkpoint_id=outcome.checkpoint_id)
+                _record_runtime_call(db, ctx.run, ctx.catalog_model, ctx.started, failure=failure_code, messages=outcome.new_messages)
+            else:
+                if ctx.should_emit_buffered_text():
+                    await append_running_events(
+                        db,
+                        ctx.run_id,
+                        ctx.lease_token,
+                        [
+                            RunningEventDraft(event_type=RunEventType.TEXT_DELTA, content=final_text[offset : offset + 2048])
+                            for offset in range(0, len(final_text), 2048)
+                        ],
+                    )
+                final_result = await complete_run(db, ctx.run_id, ctx.lease_token, checkpoint_id=outcome.checkpoint_id, final_text=final_text)
+                _record_runtime_call(db, ctx.run, ctx.catalog_model, ctx.started, failure=None, messages=outcome.new_messages)
+    await notify_run_event(ctx.run_id)
+    assert final_result is not None
+    return final_result
+
+
+async def execute_text_run(
+    sessions: async_sessionmaker[AsyncSession],
+    run_id: str,
+    model: BaseChatModel | None,
+    checkpoint_path: Path,
+    *,
+    resolve_model: ModelResolver | None = None,
+    resolve_tools: ToolResolver | None = None,
+    resume: bool = False,
+    mcp_worker_id: str | None = None,
+    timeout_seconds: float | None = None,
+    lease_seconds: int = 30,
+    poll_seconds: float = 5,
+    processors: Sequence[PostTurnProcessor] | None = None,
+) -> AgentRun:
+    """编排运行准备、检查点对账、图流执行、轮后处理器与统一异常终态收敛。"""
+    ctx = await prepare_run_context(
+        sessions,
+        run_id,
+        model,
+        resolve_model=resolve_model,
+        resolve_tools=resolve_tools,
+        resume=resume,
+        mcp_worker_id=mcp_worker_id,
+        timeout_seconds=timeout_seconds,
+        lease_seconds=lease_seconds,
+        poll_seconds=poll_seconds,
+    )
+    if isinstance(ctx, AgentRun):
+        return ctx
+    active_processors = default_post_turn_processors() if processors is None else processors
     try:
         async with open_async_checkpointer(checkpoint_path) as checkpointer:
 
             def build_runtime() -> DeepAgentsRuntimeAdapter:
                 """使用当前检查点、授权中间件和摘要回调构建运行时。"""
                 return DeepAgentsRuntimeAdapter(
-                    runtime_config,
-                    model=model,
-                    tools=tools,
+                    ctx.runtime_config,
+                    model=ctx.model,
+                    tools=ctx.tools,
                     interrupt_on={
                         name: {
                             "allowed_decisions": ["approve", "reject"],
                             "when": lambda request: (
-                                request.tool_call["id"] in original_calls
-                                or request.tool_call["name"] not in denied_names
-                                and request.tool_call["name"] not in session_allowed_names
+                                request.tool_call["id"] in ctx.original_calls
+                                or request.tool_call["name"] not in ctx.denied_names
+                                and request.tool_call["name"] not in ctx.session_allowed_names
                             ),
                         }
                         if enabled
                         else False
-                        for name, enabled in interrupt_on.items()
+                        for name, enabled in ctx.interrupt_on.items()
                     },
                     checkpointer=checkpointer,
-                    middleware=[
-                        AuthorizedToolsMiddleware(
-                            {tool.name for tool in tools},
-                            sessions,
-                            run_id,
-                            lease_token,
-                            run.tool_timeout_seconds,
-                            run.max_total_tokens,
-                            run.max_estimated_cost,
-                            run.cost_input_price,
-                            run.cost_output_price,
-                            frozenset(skill_files),
-                            aliases,
-                            model_timeout_seconds=run.model_timeout_seconds,
-                            model_usage=model_usage,
-                            deferred_tools=deferred_tools,
-                            session_allowed_names=session_allowed_names,
-                            approved_call_ids=original_calls,
-                            provider_id=catalog_model.provider_id if catalog_model is not None else None,
-                            memory_context=ToolContext(sessions, run_id, run.owner_id, lease_token) if run.session_id is not None else None,
-                        ),
-                    ],
-                    summarizer=summarize_history,
-                    budget_observer=observe_context_budget,
-                    skill_files=skill_files,
+                    middleware=[AuthorizedToolsMiddleware(ctx.build_middleware_config())],
+                    summarizer=partial(_summarize_history, ctx),
+                    budget_observer=partial(_observe_context_budget, ctx.sessions, ctx.run_id, ctx.lease_token),
+                    skill_files=ctx.skill_files,
                 )
 
             runtime = build_runtime()
-            snapshot = await runtime.state()
-            actual_checkpoint_id = snapshot.config.get("configurable", {}).get("checkpoint_id")
-            async with sessions() as db:
-                statement = (
-                    select(AgentRun)
-                    .where(
-                        AgentRun.thread_id == thread_id,
-                        AgentRun.owner_id == run.owner_id,
-                        (AgentRun.state == RunState.COMPLETED) | (AgentRun.state == RunState.FAILED) & (AgentRun.failure_code == "artifact_required"),
-                        AgentRun.checkpoint_id.is_not(None),
-                    )
-                    .order_by(AgentRun.update_time.desc(), AgentRun.id.desc())
-                    .limit(1)
-                )
-                expected_run = await db.scalar(statement)
-                expected_checkpoint_id = expected_run.checkpoint_id if expected_run is not None else None
-                checkpoint_run_id = (snapshot.metadata or {}).get("run_id")
-                if isinstance(checkpoint_run_id, str):
-                    checkpoint_run_id = checkpoint_run_id.removesuffix(":retry")
-                checkpoint_run = await db.get(AgentRun, checkpoint_run_id) if isinstance(checkpoint_run_id, str) else None
-                safe_rewind = await _can_rewind_failed_run(db, checkpoint_run) if checkpoint_run is not None else False
-            if (
-                not resume
-                and actual_checkpoint_id != expected_checkpoint_id
-                and checkpoint_run is not None
-                and checkpoint_run.owner_id == run.owner_id
-                and checkpoint_run.agent_id == run.agent_id
-                and checkpoint_run.session_id == run.session_id
-                and checkpoint_run.thread_id == thread_id
-                and checkpoint_run.state in {RunState.FAILED, RunState.CANCELLED, RunState.TIMED_OUT}
-                and safe_rewind
-                and checkpoint_run.create_time < run.create_time
-                and (expected_run is None or expected_run.create_time < checkpoint_run.create_time)
-            ):
-                if expected_run is not None:
-                    runtime.config["configurable"]["checkpoint_id"] = expected_checkpoint_id
-                    snapshot = await runtime.state()
-                    actual_checkpoint_id = snapshot.config.get("configurable", {}).get("checkpoint_id")
-                elif await runtime.rewind_to_empty_start():
-                    snapshot = await runtime.state()
-                    actual_checkpoint_id = snapshot.config.get("configurable", {}).get("checkpoint_id")
-                    expected_checkpoint_id = actual_checkpoint_id
-            # 检查点可能先于业务事务提交；恢复审批还须核对已批准动作与当前工具授权。
-            if resume:
-                try:
-                    actions = _approval_actions(snapshot) if snapshot.next else []
-                    async with sessions() as db:
-                        actions = await bind_actions(db, run_id, actual_checkpoint_id, actions)
-                except ValueError:
-                    return await _finish_interrupted(sessions, run_id, lease_token, "checkpoint_mismatch")
-                allowed_names = {tool.name for tool in tools if interrupt_on.get(tool.name)}
-                checkpoint_valid = (
-                    actual_checkpoint_id == run.checkpoint_id
-                    and approval is not None
-                    and approval.state in {ApprovalState.APPROVED, ApprovalState.RESOLVED}
-                    and _approval_matches(actions, approval.actions)
-                    and all(action["name"] in allowed_names for action in actions)
-                )
-            else:
-                checkpoint_valid = actual_checkpoint_id == expected_checkpoint_id
-            if not checkpoint_valid:
-                return await _finish_interrupted(sessions, run_id, lease_token, "checkpoint_mismatch")
-            history_seed = []
-            if not resume:
-                async with sessions() as db:
-                    if expected_run is None and (run.session_id is not None or workspace_thread_id is not None):
-                        history_seed = await handoff_messages(db, run, workspace_thread_id=workspace_thread_id)
-                    else:
-                        history_seed = await cancelled_messages_since(db, run, expected_run)
-            if resume and approval.decisions:
-                async with sessions.begin() as db:
-                    for index, (action, decision) in enumerate(zip(approval.actions, approval.decisions, strict=True)):
-                        if decision == "reject":
-                            await append_tool_event(
-                                db,
-                                run_id,
-                                lease_token,
-                                RunEventType.TOOL_FAILED,
-                                str(uuid5(NAMESPACE_URL, f"{run_id}:{action.get('call_id', action.get('action_id', index))}")),
-                                action["name"],
-                                failure_code=RunCallFailure.USER_REJECTED,
-                            )
-            previous_message_count = len(snapshot.values.get("messages", [])) + len(history_seed)
-            invocation = (
-                Command(
-                    resume={
-                        "decisions": [
-                            {
-                                "type": decision,
-                                **(
-                                    {
-                                        "message": "用户拒绝了本次操作，工具未执行。继续整理已完成的结果；本轮禁止更换调用 ID、参数或等价工具绕过拒绝。",
-                                    }
-                                    if decision == "reject"
-                                    else {}
-                                ),
-                            }
-                            for decision in (approval.decisions or ["approve"] * len(actions))
-                        ],
-                    },
-                )
-                if resume
-                else {
-                    "messages": [
-                        *history_seed,
-                        HumanMessage(content=input_content),
-                    ],
-                }
-            )
-            if not resume:
-                previous_files = snapshot.values.get("files") or {}
-                invocation["files"] = {
-                    **{path: None for path in previous_files if path.startswith("/skills/")},
-                    **{path: create_file_data(content) for path, content in skill_files.items()},
-                }
-                invocation["skills_metadata"] = None
-            started = time.perf_counter()
-            deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
-            for attempt in range(2):
-                task = asyncio.create_task(
-                    _stream_model_text(
-                        runtime,
-                        invocation,
-                        sessions,
-                        run_id,
-                        lease_token,
-                        publish_text=(
-                            not strict_knowledge and run.max_total_tokens is None and run.max_estimated_cost is None and required_artifact_suffixes is None
-                        ),
-                        check_skill_reports=any(tool.name == "render_skill_document" for tool in tools),
-                        publish_reasoning=not strict_knowledge and run.agent_thinking_mode != ModelThinkingMode.DISABLED,
-                    ),
-                )
-                stop_watcher = asyncio.Event()
-                watcher = asyncio.create_task(
-                    _watch_run(sessions, run_id, lease_token, task, poll_seconds=poll_seconds, lease_seconds=lease_seconds, stop_event=stop_watcher),
-                )
-                try:
-                    await asyncio.wait_for(task, timeout=max(0, deadline - time.monotonic()) if deadline is not None else None)
-                finally:
-                    stop_watcher.set()
-                    try:
-                        await asyncio.wait_for(watcher, timeout=5.0)
-                    except TimeoutError:
-                        watcher.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await watcher
-                    except asyncio.CancelledError:
-                        watcher.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await watcher
-                        raise
-                runtime.config["configurable"].pop("checkpoint_id", None)
-                snapshot = await runtime.state()
-                checkpoint_id = snapshot.config.get("configurable", {}).get("checkpoint_id")
-                if not checkpoint_id:
-                    return await _finish_interrupted(
-                        sessions,
-                        run_id,
-                        lease_token,
-                        "checkpoint_error",
-                        catalog_model=catalog_model,
-                        started=started,
-                    )
-                messages = snapshot.values.get("messages", [])
-                new_messages = messages[previous_message_count:]
-                if snapshot.next:
-                    actions = _approval_actions(snapshot)
-                    async with sessions.begin() as db:
-                        actions = await bind_actions(db, run_id, checkpoint_id, actions)
-                        mcp_pool = getattr(resolve_tools, "mcp_sessions", None)
-                        await create_approval_request(
-                            db,
-                            run_id,
-                            lease_token,
-                            checkpoint_id,
-                            actions,
-                        )
-                        if mcp_pool is not None:
-                            mcp_pool.pause_for_approval(run_id)
-                        _record_runtime_call(db, run, catalog_model, started, failure=None, messages=new_messages)
-                        paused_run = await db.get(AgentRun, run_id)
-                    await notify_run_event(run_id)
-                    return paused_run
-                async with sessions() as db:
-                    required_report_ids = await required_report_skill_ids(db, run_id)
-                if required_report_ids:
-                    required_artifact_suffixes = (required_artifact_suffixes or frozenset()) | {".docx"}
-                if attempt == 0 and not resume and required_artifact_suffixes is not None:
-                    async with sessions() as db:
-                        delivered = await _has_required_artifacts(db, run_id, run.owner_id, required_artifact_suffixes) and await required_report_delivered(
-                            db,
-                            run_id,
-                        )
-                        current = await db.get(AgentRun, run_id)
-                    can_retry = (
-                        not delivered
-                        and current is not None
-                        and current.state == RunState.RUNNING
-                        and current.lease_token == lease_token
-                        and _artifact_retry_tools_available(required_artifact_suffixes, tools)
-                        and (current.max_model_calls is None or current.model_call_count + 2 <= current.max_model_calls)
-                        and (current.max_tool_calls is None or current.tool_call_count < current.max_tool_calls)
-                    )
-                    if can_retry:
-                        formats = ", ".join(sorted(required_artifact_suffixes)) or "用户要求的文件格式"
-                        invocation = {
-                            "messages": [
-                                {
-                                    "role": MessageRole.USER.value,
-                                    "content": (
-                                        "系统内部纠正提示（不是新的用户消息）：上一轮尚未交付满足本轮要求的文件。"
-                                        f"请调用文件生成工具交付 {formats} 文件，再给出最终回复；代码块不能代替文件。"
-                                        + (f"必须调用 render_skill_document，逐一交付 Skill {required_report_ids} 的模板报告。" if required_report_ids else "")
-                                    ),
-                                },
-                            ],
-                        }
-                        runtime = build_runtime()
-                        # 检查点按 run_id 去重；纠正尝试不参与无工具运行的自动补偿。
-                        runtime.config["metadata"]["run_id"] = f"{run_id}:retry"
-                        continue
-                break
-            final_text = str(messages[-1].text) if messages and isinstance(messages[-1], AIMessage) else ""
-            if not final_text.strip() and not strict_knowledge:
-                return await _finish_interrupted(
-                    sessions,
-                    run_id,
-                    lease_token,
-                    RunModelFailureReason.EMPTY,
-                    catalog_model=catalog_model,
-                    started=started,
-                )
-            final_result: AgentRun | None = None
-            async with sessions.begin() as db:
-                user = await db.get(Admin, run.owner_id)
-                if user is None or user.status != 1 or user.is_deleted != 0:
-                    await request_cancel(db, run_id, run.owner_id)
-                    final_result = await acknowledge_cancel(db, run_id, lease_token)
-                    _record_runtime_call(db, run, catalog_model, started, failure="cancelled", messages=new_messages)
-                elif required_artifact_suffixes is not None and (
-                    not await _has_required_artifacts(db, run_id, run.owner_id, required_artifact_suffixes)
-                    or not await required_report_delivered(db, run_id)
-                ):
-                    final_result = await fail_run(db, run_id, lease_token, "artifact_required", checkpoint_id=checkpoint_id)
-                    _record_runtime_call(db, run, catalog_model, started, failure="artifact_required", messages=new_messages)
-                else:
-                    if strict_knowledge:
-                        final_text = await verified_knowledge_answer(db, run, knowledge_question, final_text)
-                    if strict_knowledge or run.max_total_tokens is not None or run.max_estimated_cost is not None or required_artifact_suffixes is not None:
-                        await append_running_events(
-                            db,
-                            run_id,
-                            lease_token,
-                            [
-                                RunningEventDraft(event_type=RunEventType.TEXT_DELTA, content=final_text[offset : offset + 2048])
-                                for offset in range(0, len(final_text), 2048)
-                            ],
-                        )
-                    final_result = await complete_run(db, run_id, lease_token, checkpoint_id=checkpoint_id, final_text=final_text)
-                    _record_runtime_call(db, run, catalog_model, started, failure=None, messages=new_messages)
-            await notify_run_event(run_id)
-            return final_result
-    except ModelCallBudgetExceeded:
-        return await _finish_interrupted(
-            sessions,
-            run_id,
-            lease_token,
-            "model_call_budget_exceeded",
-            catalog_model=catalog_model,
-            started=started,
-        )
-    except ModelOutputLimitExceeded:
-        return await _finish_interrupted(
-            sessions,
-            run_id,
-            lease_token,
-            RunModelFailureReason.OUTPUT_LIMIT,
-            catalog_model=catalog_model,
-            started=started,
-            model_usage=model_usage,
-        )
-    except GraphRecursionError:
-        return await _finish_interrupted(
-            sessions,
-            run_id,
-            lease_token,
-            RunRuntimeFailureReason.GRAPH_STEP_LIMIT,
-            catalog_model=catalog_model,
-            started=started,
-        )
-    except SummaryModelError:
-        return await _finish_interrupted(sessions, run_id, lease_token, RunModelFailureReason.SUMMARY, catalog_model=catalog_model, started=started)
-    except TokenBudgetExceeded:
-        return await _finish_interrupted(
-            sessions,
-            run_id,
-            lease_token,
-            "token_budget_exceeded",
-            catalog_model=catalog_model,
-            started=started,
-        )
-    except TokenUsageUnavailableError:
-        return await _finish_interrupted(
-            sessions,
-            run_id,
-            lease_token,
-            "token_usage_unavailable",
-            catalog_model=catalog_model,
-            started=started,
-        )
-    except CostBudgetExceeded:
-        return await _finish_interrupted(
-            sessions,
-            run_id,
-            lease_token,
-            "cost_budget_exceeded",
-            catalog_model=catalog_model,
-            started=started,
-        )
-    except CostUsageUnavailableError:
-        return await _finish_interrupted(
-            sessions,
-            run_id,
-            lease_token,
-            "cost_usage_unavailable",
-            catalog_model=catalog_model,
-            started=started,
-        )
-    except ToolCallBudgetExceeded:
-        return await _finish_interrupted(
-            sessions,
-            run_id,
-            lease_token,
-            "tool_call_budget_exceeded",
-            catalog_model=catalog_model,
-            started=started,
-        )
-    except ToolCapacityError:
-        return await _finish_interrupted(
-            sessions,
-            run_id,
-            lease_token,
-            RunRuntimeFailureReason.TOOL_CAPACITY,
-            catalog_model=catalog_model,
-            started=started,
-        )
-    except ToolExecutionError:
-        return await _finish_interrupted(
-            sessions,
-            run_id,
-            lease_token,
-            RunRuntimeFailureReason.TOOL,
-            catalog_model=catalog_model,
-            started=started,
-        )
-    except ToolExecutionTimeoutError:
-        return await _finish_interrupted(
-            sessions,
-            run_id,
-            lease_token,
-            RunTimeoutReason.TOOL,
-            catalog_model=catalog_model,
-            started=started,
-        )
-    except LeaseMonitorError:
-        return await _finish_interrupted(sessions, run_id, lease_token, "lease_monitor_error", catalog_model=catalog_model, started=started)
-    except (ModelProviderTimeout, OpenAITimeoutError, AnthropicTimeoutError, HttpTimeoutError):
-        return await _finish_interrupted(sessions, run_id, lease_token, RunTimeoutReason.PROVIDER, catalog_model=catalog_model, started=started)
-    except ModelExecutionTimeout:
-        return await _finish_interrupted(
-            sessions,
-            run_id,
-            lease_token,
-            RunTimeoutReason.MODEL,
-            catalog_model=catalog_model,
-            started=started,
-        )
-    except TimeoutError:
-        return await _finish_interrupted(sessions, run_id, lease_token, RunTimeoutReason.EXECUTION, catalog_model=catalog_model, started=started)
-    except asyncio.CancelledError:
-        async with sessions() as db:
-            run = await db.get(AgentRun, run_id)
-            cancel_requested = run is not None and run.state == RunState.CANCEL_REQUESTED
-        if cancel_requested:
-            return await _finish_interrupted(sessions, run_id, lease_token, "runtime_error", catalog_model=catalog_model, started=started)
-        if run is not None and (run.state != RunState.RUNNING or run.lease_token != lease_token):
-            return run
-        raise
-    except RunConflictError:
-        cancelled_result: AgentRun | None = None
-        async with sessions.begin() as db:
-            run = await db.get(AgentRun, run_id)
-            if run is not None and run.state == RunState.CANCEL_REQUESTED and run.lease_token == lease_token:
-                cancelled_result = await acknowledge_cancel(db, run_id, lease_token)
-                _record_runtime_call(db, run, catalog_model, started, failure="cancelled")
-            else:
-                return run
-        await notify_run_event(run_id)
-        return cancelled_result
-    except Exception as exc:  # noqa: BLE001 - 仅保存脱敏故障类别，不保存上游错误正文。
-        reason, status = classify_model_failure(exc)
-        return await _finish_interrupted(sessions, run_id, lease_token, reason, catalog_model=catalog_model, started=started, upstream_status_code=status)
+            prepared = await reconcile_checkpoint(ctx, runtime)
+            if isinstance(prepared, AgentRun):
+                return prepared
+            outcome = await run_loop(ctx, runtime, build_runtime, prepared, active_processors)
+            if isinstance(outcome, AgentRun):
+                return outcome
+            return await finalize_run(ctx, outcome, active_processors)
+    except (Exception, asyncio.CancelledError) as exc:
+        return await _handle_execution_exception(ctx, exc)

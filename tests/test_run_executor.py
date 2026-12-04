@@ -4633,7 +4633,15 @@ def test_history_read_rejects_unscoped_paths(requested: str, files: dict | None)
         """在数据库和文件处理前验证拒绝结果，不能调用底层读取器。"""
         sessions = AsyncMock()
         handler = AsyncMock()
-        middleware = run_executor_module.AuthorizedToolsMiddleware(set(), sessions, "test-run", "lease", 30, None, None, None, None)
+        middleware = run_executor_module.AuthorizedToolsMiddleware(
+            run_executor_module.AuthorizedToolsConfig(
+                allowed_names=set(),
+                sessions=sessions,
+                run_id="test-run",
+                lease_token="lease",
+                tool_timeout_seconds=30,
+            ),
+        )
         result = await middleware._execute_authorized_tool_call(
             ToolCallRequest(
                 tool_call={
