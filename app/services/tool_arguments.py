@@ -20,6 +20,10 @@ class MCPReadToolError(ToolException):
     """只读 MCP 已返回错误结果，允许模型读取有界反馈并决定是否修正参数。"""
 
 
+class MCPCallTimeoutError(ToolException):
+    """单次 MCP 调用超过时限时作为结构化错误返回给模型，保留底层协议会话。"""
+
+
 class ScriptInputToolError(ToolException):
     """只读脚本主动拒绝输入后的有界反馈，脚本已经执行。"""
 
@@ -57,8 +61,8 @@ def validate_tool_arguments(schema: dict, arguments: dict) -> None:
 
 
 def tool_argument_error_content(error: ToolException) -> str:
-    """仅将参数、只读脚本拒绝及只读 MCP 错误反馈给模型，其余异常沿用原失败处理。"""
-    if not isinstance(error, (ToolArgumentsError, ScriptInputToolError, MCPReadToolError)):
+    """仅将参数、只读脚本拒绝、只读错误及单次 MCP 超时反馈给模型，其余异常沿用原失败处理。"""
+    if not isinstance(error, (ToolArgumentsError, ScriptInputToolError, MCPReadToolError, MCPCallTimeoutError)):
         raise error
     return str(error)
 

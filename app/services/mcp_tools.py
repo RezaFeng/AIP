@@ -367,46 +367,48 @@ async def invoke_mcp_tool(
     sent = False
     try:
         timeout = min(timeout_seconds, get_config().MCP_CALL_TIMEOUT_SECONDS)
-        async with _mcp_deadline(timeout):
 
-            async def operation(session):
-                """优先复用会话内已校验的工具目录，变更通知或新建会话后再重新核对。"""
-                nonlocal sent
-                cached = getattr(session, "_tool_cache", None)
-                if cached is None:
-                    discovered = await _discover_session(session)
-                    cached = {item["name"]: item for item in discovered}
-                    with suppress(AttributeError):
-                        session._tool_cache = cached
-                remote = cached.get(name)
-                if (
-                    remote is None
-                    or remote["input_schema"] != expected_schema
-                    or expected_read_only
-                    and remote["read_only"] is False
-                    or expected_annotations is not None
-                    and remote.get("annotations", {}) != expected_annotations
-                ):
-                    raise ValueError("MCP 工具结构已变化，请发布新版本")
-                sent = True
-                return await session.call_tool(name, arguments=arguments, read_timeout_seconds=timedelta(seconds=timeout))
+        async def operation(session):
+            """优先复用会话内已校验的工具目录，变更通知或新建会话后再重新核对。"""
+            nonlocal sent
+            sent = False
+            cached = getattr(session, "_tool_cache", None)
+            if cached is None:
+                discovered = await _discover_session(session)
+                cached = {item["name"]: item for item in discovered}
+                with suppress(AttributeError):
+                    session._tool_cache = cached
+            remote = cached.get(name)
+            if (
+                remote is None
+                or remote["input_schema"] != expected_schema
+                or expected_read_only
+                and remote["read_only"] is False
+                or expected_annotations is not None
+                and remote.get("annotations", {}) != expected_annotations
+            ):
+                raise ValueError("MCP 工具结构已变化，请发布新版本")
+            sent = True
+            return await session.call_tool(name, arguments=arguments, read_timeout_seconds=timedelta(seconds=timeout))
 
-            if session_pool is None:
+        if session_pool is None:
+            async with _mcp_deadline(timeout):
                 async with open_mcp_session(url, bearer_token, timeout) as session:
                     response = await operation(session)
-            else:
-                response = await session_pool.invoke(
-                    **session_identity,
-                    config=url,
-                    credentials=bearer_token,
-                    factory=lambda: open_mcp_session(
-                        url,
-                        bearer_token,
-                        get_config().MCP_SESSION_MAX_SECONDS,
-                        mcp_run_id=session_identity["run_id"],
-                    ),
-                    operation=operation,
-                )
+        else:
+            response = await session_pool.invoke(
+                **session_identity,
+                config=url,
+                credentials=bearer_token,
+                factory=lambda: open_mcp_session(
+                    url,
+                    bearer_token,
+                    get_config().MCP_SESSION_MAX_SECONDS,
+                    mcp_run_id=session_identity["run_id"],
+                ),
+                operation=operation,
+                call_timeout=timeout,
+            )
         payload = response.model_dump(mode="json")
         if result_handler is not None and not response.isError:
             return await result_handler(payload)

@@ -7,6 +7,7 @@
 
 import asyncio
 import base64
+from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -25,6 +26,7 @@ from app.models.agent_run import AgentRun
 from app.models.run_approval import RunApproval
 from app.models.run_mcp_resource import RunMcpResource
 from app.models.base import shanghai_now
+from app.services.mcp_tools import _is_mcp_timeout, _is_session_terminated
 from app.services.run_manager import TERMINAL_STATES, RunConflictError, _change_state
 from app.services.tool_delivery import ToolNotSentError
 
@@ -33,12 +35,26 @@ class McpSessionLostError(ToolNotSentError):
     """会话状态不可恢复；本次未发送业务请求，不能悄悄新建会话继续原任务。"""
 
 
+async def _stop_tasks(tasks: Sequence[asyncio.Task]) -> None:
+    """取消协程任务并在屏蔽外部重复取消的前提下等待退出完成。"""
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        closing = asyncio.gather(*tasks, return_exceptions=True)
+        while not closing.done():
+            try:
+                await asyncio.shield(closing)
+            except asyncio.CancelledError:
+                continue
+
+
 @dataclass
 class _Entry:
     """同一任务内进入与退出 SDK 传输上下文，避免跨任务取消作用域。"""
 
     run_id: str
     key: tuple
+    stateful: bool = False
     queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=1))
     created: float = field(default_factory=time.monotonic)
     touched: float = field(default_factory=time.monotonic)
@@ -102,6 +118,28 @@ class RunMcpSessions:
             if result.rowcount != 1:
                 raise RunConflictError("MCP 会话归属竞争失败")
 
+    async def _close_entry(self, entry: _Entry) -> None:
+        """移除并回收单个无状态或失效条目，不将整轮 Run 标记为会话丢失。"""
+        async with self.lock:
+            if self.entries.get(entry.key) is entry:
+                self.entries.pop(entry.key, None)
+        if entry.task is not None:
+            await _stop_tasks((entry.task,))
+
+    async def _restart_entry(self, entry: _Entry, factory, config, credentials) -> None:
+        """无状态连接在空闲或会话丢失后停止旧任务并在同条目上透明重建协议会话。"""
+        if entry.task is not None:
+            await _stop_tasks((entry.task,))
+            entry.task = None
+        async with self.lock:
+            if self.closed or entry.run_id in self.lost or self.entries.get(entry.key) is not entry:
+                raise McpSessionLostError("MCP 会话已被清理，业务调用尚未发送")
+            now = time.monotonic()
+            entry.created = now
+            entry.touched = now
+            entry.approval_paused_at = None
+            entry.task = asyncio.create_task(self._serve(entry, factory, config, credentials))
+
     async def invoke(
         self,
         *,
@@ -115,10 +153,13 @@ class RunMcpSessions:
         operation,
         config_version=None,
         tool_id: int | None = None,
+        stateful: bool | None = None,
+        call_timeout: float | None = None,
     ):
         """按用户、Run、连接和配置凭据指纹隔离；同连接的业务请求串行执行。"""
         if self.closed or run_id in self.lost:
             raise McpSessionLostError("MCP 会话已关闭或过期，请核实已执行结果后发起新任务")
+        entry_stateful = bool(stateful) if stateful is not None else bool(isinstance(config, dict) and config.get("stateful", False))
         fingerprint = hmac.new(
             get_config().SECRET_KEY.encode(), json.dumps([config, credentials, config_version], sort_keys=True).encode(), hashlib.sha256
         ).hexdigest()
@@ -137,7 +178,7 @@ class RunMcpSessions:
                     or sum(item.run_id == run_id for item in self.entries.values()) >= config_limit.MCP_SESSION_MAX_PER_RUN
                 ):
                     raise ToolNotSentError("MCP 会话资源已达上限，请结束其他任务后重试")
-                entry = _Entry(run_id, key)
+                entry = _Entry(run_id, key, stateful=entry_stateful)
                 self.entries[key] = entry
         async with entry.lock:
             try:
@@ -148,34 +189,80 @@ class RunMcpSessions:
                         if self.entries.get(key) is entry:
                             self.entries.pop(key, None)
                 raise
-            if entry.task is None:
+            now = time.monotonic()
+            self._resume_after_approval(run_id, now)
+            stale = entry.task is not None and (
+                entry.task.done()
+                or now - entry.touched >= get_config().MCP_SESSION_IDLE_SECONDS
+                or now - entry.created >= get_config().MCP_SESSION_MAX_SECONDS
+            )
+            if run_id in self.lost:
+                await self.close_run(run_id, lost=True)
+                raise McpSessionLostError("MCP 会话已失效，不能自动重建浏览器等业务状态")
+            if stale:
+                if entry.stateful:
+                    await self.close_run(run_id, lost=True)
+                    raise McpSessionLostError("MCP 会话已失效，不能自动重建浏览器等业务状态")
+                await self._restart_entry(entry, factory, config, credentials)
+            elif entry.task is None:
                 async with self.lock:
                     if self.closed or run_id in self.lost or self.entries.get(key) is not entry:
                         raise McpSessionLostError("MCP 会话已被清理，业务调用尚未发送")
                     entry.task = asyncio.create_task(self._serve(entry, factory, config, credentials))
-            now = time.monotonic()
-            self._resume_after_approval(run_id, now)
-            if (
-                run_id in self.lost
-                or entry.task.done()
-                or now - entry.touched >= get_config().MCP_SESSION_IDLE_SECONDS
-                or now - entry.created >= get_config().MCP_SESSION_MAX_SECONDS
-            ):
-                await self.close_run(run_id, lost=True)
-                raise McpSessionLostError("MCP 会话已失效，不能自动重建浏览器等业务状态")
-            future = asyncio.get_running_loop().create_future()
-            entry.touched = now
-            await entry.queue.put((operation, future))
+
+            async def _dispatch_once():
+                """向拥有者任务提交单次调用并在隔离超时后保留或按需关闭会话。"""
+                future = asyncio.get_running_loop().create_future()
+                entry.touched = time.monotonic()
+                await entry.queue.put((operation, call_timeout, future))
+                try:
+                    if call_timeout is None:
+                        return await future
+                    try:
+                        return await asyncio.wait_for(asyncio.shield(future), timeout=call_timeout + 2.0)
+                    except TimeoutError:
+                        if future.done() and not future.cancelled():
+                            return future.result()
+                        raise
+                except TimeoutError:
+                    if future.done() and not future.cancelled() and isinstance(future.exception(), TimeoutError):
+                        raise
+                    if entry.stateful:
+                        await self.close_run(run_id, lost=True)
+                    else:
+                        await self._close_entry(entry)
+                    raise
+
             try:
-                return await future
+                return await _dispatch_once()
+            except TimeoutError:
+                raise
+            except Exception as exc:
+                if not entry.stateful and _is_session_terminated(exc):
+                    await self._restart_entry(entry, factory, config, credentials)
+                    try:
+                        return await _dispatch_once()
+                    except TimeoutError:
+                        raise
+                    except BaseException:
+                        await self._close_entry(entry)
+                        raise
+                if entry.stateful:
+                    await self.close_run(run_id, lost=True)
+                else:
+                    await self._close_entry(entry)
+                raise
             except BaseException:
-                await self.close_run(run_id, lost=True)
+                if entry.stateful:
+                    await self.close_run(run_id, lost=True)
+                else:
+                    await self._close_entry(entry)
                 raise
             finally:
                 entry.touched = time.monotonic()
 
     async def _serve(self, entry: _Entry, factory, config, credentials) -> None:
-        """连接、SDK 及每次操作都在拥有者任务中，调用失败后终止会话。"""
+        """连接、SDK 及每次操作都在拥有者任务中；单次超时保留会话继续服务。"""
         pending = None
         resource_id = None
         control = None
@@ -206,17 +293,34 @@ class RunMcpSessions:
                             )
                         )
                 while True:
-                    operation, pending = await entry.queue.get()
-                    result = await operation(session)
+                    operation, op_timeout, pending = await entry.queue.get()
+                    try:
+                        if op_timeout is not None:
+                            result = await asyncio.wait_for(operation(session), timeout=op_timeout)
+                        else:
+                            result = await operation(session)
+                    except TimeoutError:
+                        if not pending.done():
+                            pending.set_exception(TimeoutError("MCP 单次操作超时"))
+                        pending = None
+                        continue
+                    except Exception as exc:
+                        if _is_mcp_timeout(exc):
+                            if not pending.done():
+                                pending.set_exception(TimeoutError("MCP 单次操作超时"))
+                            pending = None
+                            continue
+                        raise
                     if not pending.done():
                         pending.set_result(result)
                     pending = None
         except BaseException as exc:
-            self.lost.add(entry.run_id)
+            if entry.stateful:
+                self.lost.add(entry.run_id)
             if pending is not None and not pending.done():
                 pending.set_exception(exc if isinstance(exc, Exception) else McpSessionLostError("MCP 会话被中断"))
             while not entry.queue.empty():
-                _, waiting = entry.queue.get_nowait()
+                _, _, waiting = entry.queue.get_nowait()
                 if not waiting.done():
                     waiting.set_exception(McpSessionLostError("MCP 协议初始化失败或连接已丢失"))
             # 初始化期间队列尚未来到也必须让调用者看见 task.done()。
@@ -255,16 +359,7 @@ class RunMcpSessions:
             for entry in entries:
                 self.entries.pop(entry.key, None)
         tasks = [entry.task for entry in entries if entry.task is not None]
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            closing = asyncio.gather(*tasks, return_exceptions=True)
-            # 外层工具预算和 MCP 预算可能同时取消调用者，不能把第二次取消传给资源拥有者。
-            while not closing.done():
-                try:
-                    await asyncio.shield(closing)
-                except asyncio.CancelledError:
-                    continue
+        await _stop_tasks(tasks)
 
     async def sweep(self) -> None:
         """审批期间暂停资源计时并保活归属，持续检查撤权、连接丢失和终态。"""
@@ -311,39 +406,43 @@ class RunMcpSessions:
             else:
                 self._resume_after_approval(run_id, now)
             entries = [entry for entry in self.entries.values() if entry.run_id == run_id]
-            expired = any(
-                (entry.task is not None and entry.task.done())
+            expired_entries = [
+                entry
+                for entry in entries
+                if (entry.task is not None and entry.task.done())
                 or not waiting
                 and (
                     now - entry.created >= get_config().MCP_SESSION_MAX_SECONDS
                     or not entry.lock.locked()
                     and now - entry.touched >= get_config().MCP_SESSION_IDLE_SECONDS
                 )
-                for entry in entries
-            )
-            if expired:
+            ]
+            if any(entry.stateful for entry in expired_entries):
                 await self.close_run(run_id, lost=True)
                 async with self.sessions.begin() as db:
                     await fail_lost_session(db, run_id)
-            else:
-                async with self.sessions.begin() as db:
-                    heartbeat_at = shanghai_now(naive=True)
-                    renewed = await db.execute(
-                        update(AgentRun)
-                        .where(
-                            AgentRun.id == run_id,
-                            AgentRun.mcp_worker_id == self.worker_id,
-                            AgentRun.state.in_((RunState.RUNNING, RunState.WAITING_FOR_APPROVAL)),
-                        )
-                        .values(mcp_owner_expires_at=heartbeat_at + timedelta(seconds=30))
+                continue
+            for entry in expired_entries:
+                await self._close_entry(entry)
+            if len(entries) - len(expired_entries) <= 0:
+                continue
+            async with self.sessions.begin() as db:
+                heartbeat_at = shanghai_now(naive=True)
+                renewed = await db.execute(
+                    update(AgentRun)
+                    .where(
+                        AgentRun.id == run_id,
+                        AgentRun.mcp_worker_id == self.worker_id,
+                        AgentRun.state.in_((RunState.RUNNING, RunState.WAITING_FOR_APPROVAL)),
                     )
-                    if waiting and renewed.rowcount == 1:
-                        # 长期审批后仍保留失主清理的重试窗口；实际连接预算继续由本地计时控制。
-                        await db.execute(
-                            update(RunMcpResource)
-                            .where(RunMcpResource.run_id == run_id, RunMcpResource.retired.is_(False))
-                            .values(expires_at=heartbeat_at + timedelta(seconds=get_config().MCP_SESSION_MAX_SECONDS))
-                        )
+                    .values(mcp_owner_expires_at=heartbeat_at + timedelta(seconds=30))
+                )
+                if waiting and renewed.rowcount == 1:
+                    await db.execute(
+                        update(RunMcpResource)
+                        .where(RunMcpResource.run_id == run_id, RunMcpResource.retired.is_(False))
+                        .values(expires_at=heartbeat_at + timedelta(seconds=get_config().MCP_SESSION_MAX_SECONDS))
+                    )
 
     async def maintain(self) -> None:
         """独立于 Worker 执行循环轮询，长调用期间也核对资源状态。"""

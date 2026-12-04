@@ -58,6 +58,7 @@ class McpConnectionCreateIn(BaseModel):
     )
     share_credentials: bool = Field(default=False, strict=True, description="是否允许公开工具使用此连接凭据", examples=[False])
     enabled: bool = Field(default=True, strict=True, description="是否启用连接", examples=[True])
+    stateful: bool = Field(default=False, strict=True, description="连接是否依赖会话内服务端状态", examples=[False])
 
     approval_mode: ToolApprovalMode = Field(default=ToolApprovalMode.WRITES, description="连接默认审批方式，不接受 inherit", examples=["writes"])
 

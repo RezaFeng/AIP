@@ -46,6 +46,7 @@ def connection_config(data: dict, previous: McpConnection | None = None) -> dict
     """校验互斥字段，发布不含凭据的完整传输快照。"""
     from app.services.user_tools import validate_mcp_url
 
+    stateful = bool(data["stateful"]) if "stateful" in data else bool(previous.config.get("stateful", False) if previous else False)
     if data["transport"] == McpTransport.STREAMABLE_HTTP:
         if not data.get("url") or data.get("stdio_profile") or data.get("args") or data.get("env"):
             raise ValueError("HTTP 连接需要 URL，不能填写 stdio 配置、参数或环境变量")
@@ -59,6 +60,7 @@ def connection_config(data: dict, previous: McpConnection | None = None) -> dict
             return {
                 "transport": McpTransport.STREAMABLE_HTTP,
                 "url": data["url"],
+                "stateful": stateful,
             }
         old_config = dict(previous.config) if previous and previous.config["transport"] == McpTransport.STREAMABLE_HTTP else {}
         if old_config and "auth_type" not in old_config:
@@ -67,6 +69,7 @@ def connection_config(data: dict, previous: McpConnection | None = None) -> dict
         return {
             "transport": McpTransport.STREAMABLE_HTTP,
             "url": data["url"],
+            "stateful": stateful,
             **auth_config(data, old_config),
         }
     if any(data.get(key) for key in ("url", "bearer_token", "api_key", "auth_type", "api_key_header", "headers", "sensitive_headers")):
@@ -89,6 +92,7 @@ def connection_config(data: dict, previous: McpConnection | None = None) -> dict
         "args": [*profile.get("args", []), *data.get("args", [])],
         "user_args": data.get("args", []),
         "env_keys": profile.get("env_keys", []),
+        "stateful": stateful,
     }
 
 
@@ -118,6 +122,7 @@ def connection_output(item: McpConnection) -> dict:
         "name": item.name,
         "version": item.version,
         "enabled": item.enabled,
+        "stateful": bool(item.config.get("stateful", False)),
         "approval_mode": item.approval_mode,
         "transport": item.config["transport"],
         "auth_type": item.config.get("auth_type", "bearer" if http and token else "none"),

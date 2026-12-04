@@ -68,8 +68,8 @@ from app.services.script_sandbox import ScriptInputRejected, run_script
 from app.services.session_approval import allowed_session_tools
 from app.services.skill_package_runtime import managed_script_resources
 from app.services.skill_reports import skill_document_tool
-from app.services.tool_arguments import ScriptInputToolError, ToolArgumentsError, tool_argument_error_content, validate_tool_arguments
-from app.services.tool_delivery import ToolNotSentError, mark_request_not_sent
+from app.services.tool_arguments import MCPCallTimeoutError, ScriptInputToolError, ToolArgumentsError, tool_argument_error_content, validate_tool_arguments
+from app.services.tool_delivery import ToolNotSentError, ToolNotSentTimeoutError, mark_request_not_sent
 from app.services.tool_environments import require_script_environment
 from app.services.tool_execution import CURRENT_TOOL_CALL_ID
 from app.services.tool_registry import (
@@ -550,11 +550,13 @@ async def _authorize_user_tool_call(
             call_kind = RunCallKind.SKILL
             skill_phase = SkillActivityPhase.SCRIPT
             display_name = f"{skill.name}@v{fixed.skill_version} / {script.path}"
+    base_timeout = effective_tool_timeout(run.tool_timeout_seconds, kind=item.kind)
+    call_timeout = base_timeout + 2 if base_timeout is not None and item.kind == ToolKind.MCP else base_timeout
     return ToolCallAuthResult(
         call_kind=call_kind,
         display_name=display_name,
         skill_phase=skill_phase,
-        call_timeout=effective_tool_timeout(run.tool_timeout_seconds, kind=item.kind),
+        call_timeout=call_timeout,
         record_invocation=True,
         tool_id=item.id,
         tool_version=version.version,
@@ -1009,26 +1011,56 @@ class McpToolSource(_UserToolSourceBase):
                     credentials=selected_version.encrypted_credentials,
                 )
 
-            return await invoke_mcp_tool(
-                url,
-                remote_name,
-                arguments,
-                token,
-                timeout,
-                expected_schema,
-                expected_read_only=selected_version.effect == ToolEffect.READ,
-                expected_annotations=selected_version.mcp_annotations,
-                result_handler=deliver,
-                session_pool=mcp_sessions,
-                session_identity={
-                    "run_id": run.id,
-                    "owner_id": run.owner_id,
-                    "lease_token": run.lease_token,
-                    "connection_id": selected_version.mcp_connection_id or f"tool:{selected.id}",
-                    "config_version": selected_version.mcp_connection_version or selected_version.version,
-                    "tool_id": selected.id,
-                },
-            )
+            is_read_only = selected_version.effect == ToolEffect.READ
+            try:
+                return await invoke_mcp_tool(
+                    url,
+                    remote_name,
+                    arguments,
+                    token,
+                    timeout,
+                    expected_schema,
+                    expected_read_only=is_read_only,
+                    expected_annotations=selected_version.mcp_annotations,
+                    result_handler=deliver,
+                    session_pool=mcp_sessions,
+                    session_identity={
+                        "run_id": run.id,
+                        "owner_id": run.owner_id,
+                        "lease_token": run.lease_token,
+                        "connection_id": selected_version.mcp_connection_id or f"tool:{selected.id}",
+                        "config_version": selected_version.mcp_connection_version or selected_version.version,
+                        "tool_id": selected.id,
+                    },
+                )
+            except ToolNotSentTimeoutError:
+                if not is_read_only:
+                    raise
+                raise MCPCallTimeoutError(
+                    json.dumps(
+                        {
+                            "error": "tool_timeout",
+                            "message": "只读 MCP 工具在调用发送前超时，会话保持可用，可修正或重试。",
+                            "retryable": True,
+                        },
+                        ensure_ascii=False,
+                    ),
+                ) from None
+            except TimeoutError:
+                if not is_read_only:
+                    if mcp_sessions is not None:
+                        await mcp_sessions.close_run(run.id)
+                    raise
+                raise MCPCallTimeoutError(
+                    json.dumps(
+                        {
+                            "error": "tool_timeout",
+                            "message": "只读 MCP 工具单次调用超时，会话保持可用；如需继续可使用新的调用 ID 重试。",
+                            "retryable": True,
+                        },
+                        ensure_ascii=False,
+                    ),
+                ) from None
 
         return invoke
 

@@ -18,6 +18,7 @@ import pytest
 from mcp.server.fastmcp import FastMCP, Context
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 import uvicorn
 
@@ -114,8 +115,16 @@ async def http_server(monkeypatch):
         sock.close()
 
 
-async def call(pool, run, url, schema, value="page", timeout=5, connection=11):
+async def call(pool, run, url, schema, value="page", timeout=5, connection=11, *, stateful=None):
     """走正式 MCP 调用入口，使用真实 Schema 校验和会话池。"""
+    identity = {
+        "run_id": run.id,
+        "owner_id": run.owner_id,
+        "lease_token": run.lease_token,
+        "connection_id": connection,
+    }
+    if stateful is not None:
+        identity["stateful"] = stateful
     return await mcp_tools.invoke_mcp_tool(
         url,
         "inspect",
@@ -127,12 +136,7 @@ async def call(pool, run, url, schema, value="page", timeout=5, connection=11):
         schema,
         expected_read_only=True,
         session_pool=pool,
-        session_identity={
-            "run_id": run.id,
-            "owner_id": run.owner_id,
-            "lease_token": run.lease_token,
-            "connection_id": connection,
-        },
+        session_identity=identity,
     )
 
 
@@ -204,11 +208,11 @@ def test_http_session_loss_and_quota_never_replay(tmp_path, monkeypatch, expiry)
             pool = RunMcpSessions(sessions, "worker-a")
             run = await running(sessions)
             try:
-                await call(pool, run, url, schema)
+                await call(pool, run, url, schema, stateful=True)
                 if expiry == "quota":
                     monkeypatch.setattr(get_config(), "MCP_SESSION_MAX_PER_RUN", 1)
                     with pytest.raises(ToolNotSentError):
-                        await call(pool, run, url, schema, connection=22)
+                        await call(pool, run, url, schema, connection=22, stateful=True)
                     assert len(pool.entries) == 1
                     return
                 if expiry in {"idle", "lifetime"}:
@@ -236,10 +240,11 @@ def test_http_session_loss_and_quota_never_replay(tmp_path, monkeypatch, expiry)
                             credentials="changed",
                             factory=None,
                             operation=None,
+                            stateful=True,
                         )
                     return
                 with pytest.raises(Exception):
-                    await call(pool, run, url, schema)
+                    await call(pool, run, url, schema, stateful=True)
                 async with sessions() as db:
                     row = await db.get(AgentRun, run.id)
                     assert row.state == "failed" and row.failure_code == "mcp_session_lost"
@@ -251,8 +256,8 @@ def test_http_session_loss_and_quota_never_replay(tmp_path, monkeypatch, expiry)
     asyncio.run(exercise())
 
 
-def test_http_timeout_sends_cancel_then_deletes_without_replay(tmp_path, monkeypatch):
-    """SDK 1.30.0 的实际远端收包包括匹配 ID 的取消，且只执行一次业务调用。"""
+def test_http_timeout_sends_cancel_keeps_session_and_continues(tmp_path, monkeypatch):
+    """单次调用超时发送取消通知但不销毁会话，同一会话仍可继续服务后续请求。"""
 
     async def exercise():
         async with database(tmp_path / "timeout.db") as sessions, http_server(monkeypatch) as (url, requests, deleted, entered):
@@ -261,15 +266,21 @@ def test_http_timeout_sends_cancel_then_deletes_without_replay(tmp_path, monkeyp
             pool = RunMcpSessions(sessions, "worker-a")
             run = await running(sessions)
             try:
+                first = text(await call(pool, run, url, schema, "warm"))
                 with pytest.raises(TimeoutError):
                     await call(pool, run, url, schema, "slow", timeout=0.3)
                 assert entered.is_set()
+                entered.release.set()
                 calls = [item for item in requests if item.get("method") == "tools/call"]
                 cancelled = [item for item in requests if item.get("method") == "notifications/cancelled"]
-                assert len(calls) == 1 and cancelled[0]["params"]["requestId"] == calls[0]["id"]
-                assert len(deleted) == 1 and not pool.entries
+                assert len(calls) == 2 and cancelled[0]["params"]["requestId"] == calls[-1]["id"]
+                assert len(deleted) == 0 and len(pool.entries) == 1
+                resumed = text(await call(pool, run, url, schema, "after"))
+                assert resumed.split(":")[0] == first.split(":")[0] and resumed.endswith(":after")
             finally:
+                entered.release.set()
                 await pool.aclose()
+            assert len(deleted) == 1
 
     asyncio.run(exercise())
 
@@ -321,6 +332,7 @@ def test_stdio_run_reuse_and_protocol_cleanup(tmp_path, monkeypatch, stop):
             "transport": "stdio",
             "stdio_profile": "session",
             "args": [],
+            "stateful": stop != "timeout",
         }
     )
     schema = {
@@ -360,6 +372,8 @@ def test_stdio_run_reuse_and_protocol_cleanup(tmp_path, monkeypatch, stop):
                 if stop == "timeout":
                     with pytest.raises(TimeoutError):
                         await call(pool, run, url, schema, "slow", timeout=0.2)
+                    assert len(pool.entries) == 1 and processes[0].returncode is None
+                    assert text(await call(pool, run, url, schema, "after")) == "stdio:4:after"
                 elif stop == "cancel":
                     pending = asyncio.create_task(call(pool, run, url, schema, "slow"))
                     async with asyncio.timeout(3):
@@ -368,26 +382,33 @@ def test_stdio_run_reuse_and_protocol_cleanup(tmp_path, monkeypatch, stop):
                     pending.cancel()
                     with pytest.raises(asyncio.CancelledError):
                         await pending
+                    assert not pool.entries and processes[0].returncode is not None and len(removed) == 1
                 elif stop == "revoked":
                     async with sessions.begin() as db:
                         (await db.get(Admin, 1)).status = 0
                     await pool.sweep()
+                    assert not pool.entries and processes[0].returncode is not None and len(removed) == 1
                 else:
                     next(iter(pool.entries.values())).created -= get_config().MCP_SESSION_MAX_SECONDS + 1
                     await pool.sweep()
-                assert not pool.entries and processes[0].returncode is not None and len(removed) == 1
-                assert not list((tmp_path / "sandbox").glob("mcp-*"))
+                    assert not pool.entries and processes[0].returncode is not None and len(removed) == 1
+                if stop != "timeout":
+                    assert not list((tmp_path / "sandbox").glob("mcp-*"))
                 requests = [json.loads(line) for line in log.read_text().splitlines()]
                 assert sum(item["method"] == "initialize" for item in requests) == 1
                 if stop in {"timeout", "cancel"}:
                     calls = [item for item in requests if item["method"] == "tools/call"]
                     cancellations = [item for item in requests if item["method"] == "notifications/cancelled"]
-                    assert len(calls) == 3 and cancellations[0]["params"]["requestId"] == calls[-1]["id"]
+                    expected_calls = 4 if stop == "timeout" else 3
+                    target_index = 2 if stop == "timeout" else -1
+                    assert len(calls) == expected_calls and cancellations[0]["params"]["requestId"] == calls[target_index]["id"]
                 assert "--network=none" in commands[0] and "--pull=never" in commands[0]
                 deadline = next(item for item in commands[0] if item.startswith("y-point.deadline="))
                 assert int(deadline.split("=")[1]) > __import__("time").time() + get_config().MCP_CALL_TIMEOUT_SECONDS
             finally:
                 await pool.aclose()
+                if stop != "timeout":
+                    assert not list((tmp_path / "sandbox").glob("mcp-*")) and len(removed) == 1
 
     asyncio.run(exercise())
 
@@ -401,7 +422,7 @@ def test_http_404_does_not_reinitialize_or_replay(tmp_path, monkeypatch):
             pool = RunMcpSessions(sessions, "worker-404")
             run = await running(sessions)
             try:
-                await call(pool, run, url, schema)
+                await call(pool, run, url, schema, stateful=True)
                 original = mcp_tools._PinnedMcpTransport.handle_async_request
 
                 async def missing(transport, request):
@@ -418,7 +439,7 @@ def test_http_404_does_not_reinitialize_or_replay(tmp_path, monkeypatch):
 
                 monkeypatch.setattr(mcp_tools._PinnedMcpTransport, "handle_async_request", missing)
                 with pytest.raises(ToolNotSentError):
-                    await call(pool, run, url, schema)
+                    await call(pool, run, url, schema, stateful=True)
                 await pool.sweep()
                 async with sessions() as db:
                     row = await db.get(AgentRun, run.id)
@@ -771,7 +792,7 @@ def test_connection_receive_budget_is_cumulative_without_reinitializing(tmp_path
                 delivered = 0
                 for _ in range(20):
                     try:
-                        await call(pool, run, url, schema)
+                        await call(pool, run, url, schema, stateful=True)
                     except Exception:
                         break
                     delivered += 1
@@ -992,5 +1013,194 @@ def test_session_caches_tools_list_invalidates_on_notification_and_owns_once(tmp
             server.should_exit = True
             await asyncio.wait_for(task, 5)
             sock.close()
+
+    asyncio.run(exercise())
+
+
+def test_connection_stateful_config_default_and_override(monkeypatch) -> None:
+    """连接配置默认声明为无状态，支持显式配置为有状态。"""
+    from types import SimpleNamespace
+    from app.schemas.mcp_connection import McpConnectionCreateIn
+    from app.services.mcp_connections import connection_config, connection_output
+
+    monkeypatch.setattr("app.services.user_tools.validate_mcp_url", lambda url: "93.184.216.34")
+    created = McpConnectionCreateIn(
+        name="stateless_svc",
+        transport="streamable_http",
+        url="https://mcp.example.com/mcp",
+    )
+    assert created.stateful is False
+    cfg_default = connection_config(created.model_dump())
+    assert cfg_default["stateful"] is False
+
+    cfg_stateful = connection_config(
+        {
+            "name": "browser_svc",
+            "transport": "streamable_http",
+            "url": "https://mcp.example.com/mcp",
+            "stateful": True,
+        },
+    )
+    assert cfg_stateful["stateful"] is True
+    out = connection_output(
+        SimpleNamespace(
+            id=1,
+            name="browser_svc",
+            version=1,
+            enabled=True,
+            approval_mode="writes",
+            config=cfg_stateful,
+            encrypted_credentials=None,
+            config_revoked_through=0,
+            share_credentials=False,
+            credentials_revoked_through=0,
+        ),
+    )
+    assert out["stateful"] is True
+
+
+def test_stateless_session_rebuilds_after_idle_and_http_404(tmp_path, monkeypatch):
+    """无状态连接在空闲超期与远端 HTTP 404 失效时透明重建，不判 Run 失败。"""
+
+    async def exercise():
+        async with database(tmp_path / "stateless.db") as sessions, http_server(monkeypatch) as (url, requests, _, _):
+            schema = (await mcp_tools.discover_mcp_tools(url))[0]["input_schema"]
+            pool = RunMcpSessions(sessions, "worker-stateless")
+            run = await running(sessions)
+            try:
+                first = text(await call(pool, run, url, schema, "one"))
+                entry = next(iter(pool.entries.values()))
+                assert entry.stateful is False
+                entry.touched -= get_config().MCP_SESSION_IDLE_SECONDS + 1
+                await pool.sweep()
+                assert not pool.entries
+                async with sessions() as db:
+                    assert (await db.get(AgentRun, run.id)).state == "running"
+
+                second = text(await call(pool, run, url, schema, "after_idle"))
+                assert second.endswith(":after_idle") and second.split(":")[0] != first.split(":")[0]
+
+                original = mcp_tools._PinnedMcpTransport.handle_async_request
+                injected_404 = False
+
+                async def one_shot_404(transport, request):
+                    nonlocal injected_404
+                    if request.method == "POST" and not injected_404:
+                        injected_404 = True
+                        return httpx.Response(404, json={"error": "session expired"}, request=request)
+                    return await original(transport, request)
+
+                monkeypatch.setattr(mcp_tools._PinnedMcpTransport, "handle_async_request", one_shot_404)
+                third = text(await call(pool, run, url, schema, "after_404"))
+                assert injected_404 is True
+                assert third.endswith(":after_404") and third.split(":")[0] != second.split(":")[0]
+                async with sessions() as db:
+                    assert (await db.get(AgentRun, run.id)).state == "running"
+            finally:
+                await pool.aclose()
+
+    asyncio.run(exercise())
+
+
+def test_mcp_call_timeout_returns_error_to_model_without_killing_session(tmp_path, monkeypatch):
+    """单次 MCP 调用超时只把错误返回给模型并保留底层会话，后续调用继续成功。"""
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    from langchain_core.messages import AIMessage, ToolMessage
+    from app.models.model_catalog import ModelCatalog
+    from app.models.provider_connection import ProviderConnection
+    from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
+    from app.services.run_executor import execute_text_run
+    from app.services.worker_tools import make_worker_tool_resolver
+
+    async def exercise():
+        async with database(tmp_path / "timeout_run.db") as sessions, http_server(monkeypatch) as (url, requests, deleted, entered):
+            schema = (await mcp_tools.discover_mcp_tools(url))[0]["input_schema"]
+            deleted.clear()
+            async with sessions.begin() as db:
+                db.add(ProviderConnection(id=1, name="p", name_key="p", kind="ollama", base_url="http://localhost:11434", creator_id=1))
+                db.add(
+                    ModelCatalog(
+                        id=1,
+                        provider_id=1,
+                        external_id="m",
+                        display_name="m",
+                        context_window=8192,
+                        verified_capabilities=["text", "tools"],
+                        creator_id=1,
+                    )
+                )
+                db.add(
+                    UserTool(
+                        id=1,
+                        owner_id=1,
+                        name="inspect",
+                        description="查询会话状态",
+                        kind="mcp",
+                        visibility="private",
+                        enabled=True,
+                        current_version=1,
+                    )
+                )
+                db.add(
+                    UserToolVersion(
+                        tool_id=1,
+                        version=1,
+                        content_hash="a" * 64,
+                        input_schema=schema,
+                        effect="read",
+                        recovery_policy="safe",
+                        requires_approval=False,
+                        verified=True,
+                        mcp_url=url,
+                        mcp_tool_name="inspect",
+                    )
+                )
+                run = await create_run(db, 1, model_id=1, input_text="先超时再继续读取", tool_timeout_seconds=1)
+                db.add(RunTool(run_id=run.id, tool_id=1, tool_version=1, content_hash="a" * 64, requires_approval=False))
+
+            observed = []
+
+            class Model(FakeMessagesListChatModel):
+                def bind_tools(self, tools, **kwargs):
+                    return self
+
+                def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                    tool_messages = [msg for msg in messages if isinstance(msg, ToolMessage)]
+                    if not tool_messages:
+                        reply = AIMessage(content="", tool_calls=[{"id": "call-slow", "name": "user_tool_1_inspect", "args": {"value": "slow"}}])
+                    elif len(tool_messages) == 1:
+                        entered.release.set()
+                        observed.append(("first", tool_messages[-1].status, json.loads(tool_messages[-1].content)))
+                        reply = AIMessage(content="", tool_calls=[{"id": "call-fast", "name": "user_tool_1_inspect", "args": {"value": "fast"}}])
+                    else:
+                        observed.append(("second", tool_messages[-1].status, tool_messages[-1].content))
+                        reply = AIMessage(content="后续调用已恢复完成")
+                    return self._wrap(reply)
+
+                @staticmethod
+                def _wrap(message):
+                    from langchain_core.outputs import ChatGeneration, ChatResult
+
+                    return ChatResult(generations=[ChatGeneration(message=message)])
+
+            pool = RunMcpSessions(sessions, "worker-timeout-recover")
+            try:
+                result = await execute_text_run(
+                    sessions,
+                    run.id,
+                    Model(responses=[]),
+                    tmp_path / "checkpoint.db",
+                    resolve_tools=make_worker_tool_resolver(sessions, mcp_sessions=pool),
+                )
+                assert result.state == "completed", result.failure_code
+                assert observed[0][0] == "first" and observed[0][1] == "error" and observed[0][2]["error"] == "tool_timeout"
+                assert observed[1][0] == "second" and observed[1][1] == "success" and ":fast" in observed[1][2]
+                assert len(pool.entries) == 1
+                async with sessions() as db:
+                    invocations = (await db.scalars(select(ToolInvocation).where(ToolInvocation.run_id == run.id).order_by(ToolInvocation.id))).all()
+                assert [item.state for item in invocations] == ["failed", "completed"]
+            finally:
+                entered.release.set()
+                await pool.aclose()
 
     asyncio.run(exercise())
