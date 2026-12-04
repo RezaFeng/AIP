@@ -135,6 +135,7 @@ from app.services.workspace_handoff import (
     HANDOFF_ARTIFACT_GUIDANCE,
     WorkspaceHandoffUnavailable,
     can_read_workspace_sources,
+    workspace_assignment_context,
     workspace_handoff_documents,
     workspace_predecessors,
 )
@@ -1247,6 +1248,9 @@ async def prepare_run_context(
                     if not await can_read_workspace_sources(db, run):
                         raise WorkspaceHandoffUnavailable("交付资料的访问权限已变化")
                 else:
+                    assignment_docs, assignment_guidance = await workspace_assignment_context(db, run)
+                    if assignment_docs:
+                        context_messages.append(build_untrusted_context_message(assignment_docs, guidance=assignment_guidance))
                     handoff_docs = await workspace_handoff_documents(db, run)
                     if handoff_docs:
                         context_messages.append(build_untrusted_context_message(handoff_docs, guidance=HANDOFF_ARTIFACT_GUIDANCE))

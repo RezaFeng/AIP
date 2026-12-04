@@ -27,7 +27,7 @@ from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.services.workspace_routing import Assignment, Decision, is_workspace_catalog_request, plan_workspace_tasks, workspace_text_models
 from app.services.workspace_continuation import ensure_workspace_retry_safe, is_workspace_continue, workspace_retry_input
-from app.services.workspace_coordination import RECONCILIATION_INSTRUCTION, create_workspace_run, workspace_runs
+from app.services.workspace_coordination import create_workspace_run, workspace_runs
 from app.services.workspace_handoff import workspace_history, workspace_origin, workspace_run_visible
 from app.services.workspace_hooks import register_workspace_run_hooks
 from app.api.v1.ag_ui import protocol_conflict, submit_agent_input
@@ -800,6 +800,7 @@ async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(ge
         select(
             AgentConfig.id,
             AgentConfig.name,
+            AgentConfig.owner_id,
             AgentConfig.description,
             AgentConfig.workspace_aliases,
             AgentConfig.version,
@@ -820,9 +821,18 @@ async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(ge
     )
     candidates = []
     versions = {}
-    for agent_id, name, description, aliases, version, capabilities in rows:
+    for agent_id, name, agent_owner_id, description, aliases, version, capabilities in rows:
         if ModelCapability.TEXT in (capabilities or []) and (not scope or agent_id in scope):
-            candidates.append(dict(id=agent_id, name=name, aliases=aliases or [], description=(description or "")[:500], model_capabilities=capabilities))
+            candidates.append(
+                dict(
+                    id=agent_id,
+                    name=name,
+                    aliases=aliases or [],
+                    description=(description or "")[:500],
+                    model_capabilities=capabilities,
+                    owned_by_actor=agent_owner_id == actor.id,
+                ),
+            )
             versions[agent_id] = version
     if scope and scope != versions.keys():
         raise protocol_conflict("协作范围内有成员当前不可用，请重新选择")
@@ -908,18 +918,6 @@ async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(ge
     predecessor_id = None
     for position, assignment in enumerate(decision.assignments, start=1):
         agent = agents[assignment.agent_id]
-        text = body.message
-        if multiple or assignment.deliverable:
-            instruction = "请完成本阶段交付，后续成员会接收本轮产出。" if sequential else "请仅完成上述分工。"
-            if assignment.deliverable:
-                instruction += f"本阶段预期交付：{assignment.deliverable}。请注明未取得的产物和未实际执行的验证。"
-            if dispatch.allow_followup:
-                instruction += "确需另一成员的具体证据时，若补证工具可用，请用它提出问题，并继续交付已核实结果。"
-            if multiple:
-                instruction += RECONCILIATION_INSTRUCTION
-            text = f"本轮你负责：{assignment.task}\n{instruction}\n用户原始需求：\n{body.message}"
-            if len(text) > 32768:
-                raise protocol_conflict("分工与消息合计超过输入上限，请拆分长文本或作为附件发送")
         run = await create_workspace_run(
             db,
             thread.id,
@@ -927,7 +925,7 @@ async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(ge
             actor,
             agent,
             assignment.task,
-            text,
+            body.message,
             source_ids=source_ids,
             artifact_ids=body.artifact_ids,
             context_artifact_ids=body.context_artifact_ids,

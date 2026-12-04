@@ -42,12 +42,6 @@ register_workspace_run_hooks()
 FOLLOWUP_TOOL = "request_workspace_evidence"
 MAX_MEMBER_MODEL_CALLS = 12
 MAX_MEMBER_TOOL_CALLS = 16
-RECONCILIATION_INSTRUCTION = (
-    '如需对账，每个由你负责且有证据的原值单独一行 JSON，字段为 '
-    'metric（指标）、period（期间）、unit（币种或单位）、scope（口径）、value（原值）。'
-    'value 只填不含千分位的数字，source 填该原值的台账名或凭证。'
-    '结构化记录只交付本成员负责的原值。其他成员的原值、差额、估值和缺项只可在说明里描述。'
-)
 RECONCILIATION_FIELDS = ("metric", "period", "unit", "scope", "value")
 
 

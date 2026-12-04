@@ -38,7 +38,7 @@ Agent 会话通过 AG-UI 提交。工作区的自动匹配和多方协作通过�
 | `app/api/v1/ag_ui.py` | 对话提交、审批恢复、能力查询与会话公开历史的 HTTP 入口。 |
 | `app/api/v1/agent_sessions.py`、`app/services/session_runs.py` | 会话创建/编辑/删除、模型切换、附件检查、Run 列表、统计与会话审批策略；`session_runs.py` 承载建 Run 事务供 AG-UI 与工作区编排复用，保持 `api → services → models/core` 单向依赖（由 [test_architecture_imports.py](../tests/test_architecture_imports.py) 约束）。 |
 | `app/api/v1/workspace_chat.py`、`app/api/v1/workflows.py` | 工作区线程、协作派发和历史查询，以及 Workflow 草稿、发布和执行。 |
-| `app/services/workspace_coordination.py`、`workspace_budget.py`、`workspace_handoff.py`、`workspace_hooks.py` | 创建和协调成员 Run，持久化整轮预算，检查前序运行及交付权限，并通过钩子挂载工作区预算、并发槽与失败级联策略。 |
+| `app/services/workspace_coordination.py`、`workspace_budget.py`、`workspace_handoff.py`、`workspace_hooks.py` | 创建和协调成员 Run，持久化整轮预算，检查前序运行及交付权限并将路由分工与前序交付隔离为不可信上下文，通过钩子挂载工作区预算、并发槽与失败级联策略。 |
 | `app/api/v1/runs.py`、`app/services/platform_runs.py`、`run_model_calls.py` | Run 状态、消息、审批读取、调用与模型尝试、取消、协议快照和观察流。管理员平台列表使用受限投影，Run 详情单独校验访问权。 |
 | `app/services/model_adapter.py` | 将已启用的供应商与模型配置转换为 LangChain 聊天模型。 |
 | `app/services/run_manager.py`、`run_hooks.py` | Run 状态、幂等键、租约、消息和事件队列事务（事件序号由 `yp_agent_run_event_seq` 维护）；`run_hooks.py` 提供模型调用前检查、领取槽位检查、状态变更通知和调度阻塞谓词扩展点。 |
