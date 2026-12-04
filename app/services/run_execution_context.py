@@ -88,6 +88,7 @@ class RunExecutionContext:
     poll_seconds: float
     timeout_seconds: float | None
     model_usage: list[AIMessage] = field(default_factory=list)
+    context_messages: list[BaseMessage] = field(default_factory=list)
     started: float | None = None
     deadline: float | None = None
 

@@ -59,6 +59,8 @@ def estimate_context_budget(messages, system_message, tools, *, context_window, 
             parts["current_input"] += user
             if separator:
                 parts["attachments"] += attachments
+        elif isinstance(message, HumanMessage) and text.startswith(ATTACHMENT_MARKER):
+            parts["attachments"] += text[len(ATTACHMENT_MARKER) :]
         else:
             parts["history"] += text + str(getattr(message, "tool_calls", []))
     images = sum(
