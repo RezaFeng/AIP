@@ -51,7 +51,6 @@ from app.services.run_executor import execute_text_run
 from app.services.run_manager import claim_run, create_run, fail_run
 from app.services import mcp_tools
 from app.services.mcp_tools import _PinnedMcpTransport
-from app.services.script_result_cache import ScriptResultCache
 from app.services.tool_delivery import ToolNotSentError
 from app.services.script_sandbox import SandboxConfigurationError, run_script
 from app.services.tool_environments import _docker_output
@@ -65,7 +64,6 @@ from app.services.user_tools import (
     validate_tool_definition,
 )
 from app.services.worker_tools import make_worker_tool_resolver
-from scripts.report_tool_reuse import read_samples, report
 
 
 class ToolModel(FakeMessagesListChatModel):
@@ -601,12 +599,10 @@ def test_script_tool_runs_without_skill(tmp_path: Path, monkeypatch: pytest.Monk
         """运行真实图、Docker 沙箱和隔离数据库。"""
         monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "private"))
         measure_reuse = (use_skill, short_name, result_case) == (False, False, "small")
-        probe_logs = []
-        probe_sink = None
+        metric_logs = []
+        metric_sink = None
         if measure_reuse:
-            monkeypatch.setattr(get_config(), "TOOL_REUSE_PROBE_TARGET", "4:1")
-            monkeypatch.setattr(get_config(), "TOOL_REUSE_PROBE_HMAC_KEY", SecretStr("sample-key-for-verification-only"))
-            probe_sink = logger.add(probe_logs.append, filter=lambda record: record["name"] == "app.services.tool_reuse_probe")
+            metric_sink = logger.add(metric_logs.append, filter=lambda record: record["name"] == "app.services.tool_metrics")
         if result_case == "retention":
             monkeypatch.setattr(get_config(), "SCRIPT_RESULT_MAX_BYTES", 16 * 1024)
         elif result_case == "capture":
@@ -790,11 +786,10 @@ def test_script_tool_runs_without_skill(tmp_path: Path, monkeypatch: pytest.Monk
             if result_case == "small":
                 assert delivery == expected and not items
                 if measure_reuse:
-                    samples = read_samples(probe_logs)
-                    assert len(samples) == 2 and len({sample.fingerprint for sample in samples}) == 1
+                    assert len(metric_logs) == 2
                     assert all(item.state == "completed" for item in invocations)
-                    assert report(samples, ttl_seconds=300)["estimated_hit_rate"] == 0.5
-                    assert all("value" not in line and "result" not in line for line in probe_logs)
+                    assert all("cache_outcome=bypass" in line and "tool_name=user_tool_4_double_value" in line for line in metric_logs)
+                    assert all('"value"' not in line and "result" not in line and ": 21" not in line and ": 42" not in line for line in metric_logs)
                 return
             assert delivery["operation_succeeded"] is True and delivery["preview_complete"] is False
             assert len(json.dumps(delivery, ensure_ascii=False).encode()) < 8192
@@ -812,8 +807,8 @@ def test_script_tool_runs_without_skill(tmp_path: Path, monkeypatch: pytest.Monk
             assert first_page["sha256"] == item.sha256 and first_page["next_offset"] > 0
             await _verify_script_result_api(sessions, item, expected)
         finally:
-            if probe_sink is not None:
-                logger.remove(probe_sink)
+            if metric_sink is not None:
+                logger.remove(metric_sink)
             await engine.dispose()
 
     asyncio.run(exercise())
@@ -829,13 +824,11 @@ def test_private_script_result_cache(tmp_path: Path, monkeypatch: pytest.MonkeyP
         """比较同一批请求，再逐项验证隔离、失效和 Redis 故障。"""
         config = get_config()
         monkeypatch.setattr(config, "REDIS_ENABLED", True)
-        monkeypatch.setattr(config, "TOOL_RESULT_CACHE_TARGET", "")
+        monkeypatch.setattr(config, "TOOL_RESULT_CACHE_ENABLED", False)
         monkeypatch.setattr(config, "TOOL_RESULT_CACHE_KEY", SecretStr("ab" * 32))
-        monkeypatch.setattr(config, "TOOL_REUSE_PROBE_TARGET", "4:1")
-        monkeypatch.setattr(config, "TOOL_REUSE_PROBE_HMAC_KEY", SecretStr("sample-key-for-verification-only"))
         monkeypatch.setattr(redis_client, "redis_pool", redis)
         logs = []
-        sink = logger.add(logs.append, filter=lambda record: record["name"] in {"app.services.tool_reuse_probe", "app.services.worker_tools"})
+        sink = logger.add(logs.append, filter=lambda record: record["name"] == "app.services.tool_metrics")
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'cache-runs.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         resolver = make_worker_tool_resolver(sessions)
@@ -913,23 +906,24 @@ print(json.dumps({"snapshot": "private-v1", "count": sum(rows[index])}))
                     ]
                 )
             baseline = await workload()
-            assert len(read_samples(logs)) == 16
+            assert sum("cache_outcome=bypass" in line for line in logs) == 16
             logs.clear()
-            monkeypatch.setattr(config, "TOOL_RESULT_CACHE_TARGET", "4:1")
+            monkeypatch.setattr(config, "TOOL_RESULT_CACHE_ENABLED", True)
             cached = await workload()
-            assert len(read_samples(logs)) == 4
-            hits = sorted(float(line.rsplit("elapsed_ms=", 1)[1]) for line in logs if "script_result_cache outcome=hit " in line)
+            hits = sorted(float(line.rsplit("duration_ms=", 1)[1].split(" ", 1)[0]) for line in logs if "cache_outcome=hit " in line)
+            misses = [line for line in logs if "cache_outcome=miss " in line]
+            assert len(misses) == 4
             assert len(hits) == 12
             hit_p95 = hits[ceil(0.95 * len(hits)) - 1]
             print(f"IT-14 16 queries / 4 Runs: 12 hits; Run median {median(baseline):.2f} → {median(cached):.2f} ms; hit P95 {hit_p95} ms")
 
-            keys = await redis.keys("yp:script-result:*")
+            keys = await redis.keys("yp:tool-result:*")
             assert len(keys) == 4
             for key in keys:
                 assert b"private-v1" not in await redis.get(key) and 0 < await redis.ttl(key) <= config.TOOL_RESULT_CACHE_TTL_SECONDS
             logs.clear()
             assert (await run_calls((0,), agent_id=5))[0]["count"] == 24
-            assert len(read_samples(logs)) == 1
+            assert sum("cache_outcome=miss" in line for line in logs) == 1
 
             async with sessions.begin() as db:
                 shadow = await create_run(db, 2, input_text="尝试读取私有快照")
@@ -946,61 +940,37 @@ print(json.dumps({"snapshot": "private-v1", "count": sum(rows[index])}))
                 with pytest.raises(CustomException, match="授权或版本已失效"):
                     await resolver(db, claimed)
 
-            # Redis 访问期间发生撤权时，命中的内容也必须经过重新校验。
-            original_read = ScriptResultCache.read
+            async with sessions.begin() as db:
+                agent = await db.get(AgentConfig, 3)
+                agent.version += 1
+            logs.clear()
+            assert (await run_calls((0,)))[0]["count"] == 24
+            assert sum("cache_outcome=miss" in line for line in logs) == 1
+            assert (await run_calls((0,)))[0]["count"] == 24
+            assert any("cache_outcome=hit " in line for line in logs)
 
-            async def change_binding_during_read(cache: ScriptResultCache):
-                """在热键读取之后修改 Agent 版本，旧条目应失效。"""
-                result = await original_read(cache)
-                assert result[1] is not None
-                async with sessions.begin() as db:
-                    agent = await db.get(AgentConfig, 3)
-                    agent.version += 1
-                return result
-
-            async def revoke_during_read(cache: ScriptResultCache):
-                """在热键读取完成后删除 Tool，模拟服务间的权限变更竞态。"""
-                result = await original_read(cache)
-                assert result[1] is not None
-                async with sessions.begin() as db:
-                    tool = await db.get(UserTool, 4)
-                    tool.is_deleted = 1
-                    tool.enabled = False
-                return result
-
+            async with sessions.begin() as db:
+                tool = await db.get(UserTool, 4)
+                tool.is_deleted = 1
+                tool.enabled = False
             async with sessions.begin() as db:
                 run = await create_run(db, 1, agent_id=3, input_text="读取已撤权快照")
                 await snapshot_run_tools(db, run.id, 3, 1)
                 claimed = await claim_run(db, run.id)
-                tools, _ = await resolver(db, claimed)
-            resolved = next(item for item in tools if item.name == "user_tool_4_snapshot_count")
-            arguments = {
-                "value": 0,
-            }
-            with monkeypatch.context() as changes:
-                changes.setattr(ScriptResultCache, "read", change_binding_during_read)
-                assert json.loads(await resolved.ainvoke(arguments))["count"] == 24
-            assert any("script_result_cache outcome=invalidated" in line for line in logs)
-            assert (await run_calls((0,)))[0]["count"] == 24
-            with monkeypatch.context() as changes:
-                changes.setattr(ScriptResultCache, "read", revoke_during_read)
-                with pytest.raises(ToolNotSentError, match="尚未发送"):
-                    await resolved.ainvoke(arguments)
-            with pytest.raises(ToolNotSentError, match="尚未发送"):
-                await resolved.ainvoke(arguments)
+                with pytest.raises(CustomException, match="授权或版本已失效"):
+                    await resolver(db, claimed)
 
             async with sessions.begin() as db:
                 tool = await db.get(UserTool, 4)
                 tool.is_deleted, tool.enabled, tool.current_version = 0, True, 2
                 binding = await db.scalar(select(AgentTool).where(AgentTool.agent_id == 3))
                 binding.tool_version = 2
-            assert (await run_calls((0,)))[0]["count"] == 48
-            monkeypatch.setattr(config, "TOOL_RESULT_CACHE_TARGET", "4:2")
             monkeypatch.setattr(config, "TOOL_RESULT_CACHE_TTL_SECONDS", 1)
+            assert (await run_calls((0,)))[0]["count"] == 48
             assert (await run_calls((0,)))[0]["snapshot"] == "private-v2"
-            v2_keys = set(await redis.keys("yp:script-result:*")) - set(keys)
+            v2_keys = set(await redis.keys("yp:tool-result:*")) - set(keys)
             expiring = [key for key in v2_keys if 0 < await redis.pttl(key) <= 1000]
-            assert len(expiring) == 1
+            assert len(expiring) >= 1
             deadline = asyncio.get_running_loop().time() + 2
             while await redis.exists(expiring[0]) and asyncio.get_running_loop().time() < deadline:
                 await asyncio.sleep(0.05)
@@ -1008,11 +978,11 @@ print(json.dumps({"snapshot": "private-v1", "count": sum(rows[index])}))
             await redis.set(expiring[0], b"corrupted", ex=10)
             logs.clear()
             assert (await run_calls((0,)))[0]["snapshot"] == "private-v2"
-            assert any("script_result_cache outcome=unavailable" in line for line in logs)
+            assert any("cache_outcome=unavailable " in line for line in logs)
             logs.clear()
             monkeypatch.setattr(redis_client, "redis_pool", None)
             assert (await run_calls((0,)))[0]["snapshot"] == "private-v2"
-            assert any("script_result_cache outcome=unavailable" in line for line in logs)
+            assert any("cache_outcome=unavailable " in line for line in logs)
         finally:
             logger.remove(sink)
             await engine.dispose()

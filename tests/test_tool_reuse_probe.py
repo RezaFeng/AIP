@@ -1,98 +1,325 @@
 # -*- coding: utf-8 -*-
-# @Time    : 2026-12-02 10:32:33
-# @Author  : yangyuexiong
-# @File    : test_tool_reuse_probe.py
 
-"""验证脚本复用测量的观察范围、指纹和统计口径。"""
+"""验证统一只读工具结果缓存策略、指标埋点及单次鉴权执行流水线。"""
+
+import asyncio
+import json
+from pathlib import Path
 
 import pytest
+from langchain_core.messages import ToolMessage
+from langchain_core.tools import StructuredTool
 from loguru import logger
 from pydantic import SecretStr
+from redis.exceptions import RedisError
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import get_config
-from app.core.enums import ToolEffect, ToolKind, Visibility
+from app.core.enums import RecoveryPolicy, RunCallKind, RunEventType, ToolEffect, ToolInvocationState, ToolKind, ToolResultCacheOutcome, Visibility
+from app.db import redis_client
+from app.models.admin import Admin
+from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
-from app.models.tool import UserTool, UserToolVersion
-from app.services.tool_reuse_probe import measure_script_reuse
-from scripts.report_tool_reuse import Sample, read_samples, report
+from app.models.base import Base, shanghai_now
+from app.models.agent_run_event import AgentRunEvent
+from app.models.skill import RunSkill, Skill, SkillVersion
+from app.models.skill_package import SkillScript
+from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
+from app.services.run_execution_context import AuthorizedToolsConfig
+from app.services.run_executor import AuthorizedToolsMiddleware
+from app.services.run_manager import claim_run, create_run
+from app.services.tool_registry import ToolCachePolicy, ToolCallAuthResult, ToolContext, ToolSourceContext, ToolSpec
+from app.services.tool_result_cache import resolve_tool_result_cache
+from app.services.worker_tools import McpToolSource, ScriptToolSource
 
 
-def test_probe_partitions_samples_and_skips_ineligible_calls(monkeypatch: pytest.MonkeyPatch) -> None:
-    """同一授权与规范化参数可比较，失败、共享和非目标版本不产生样本。"""
+class _MemoryRedis:
+    """仅模拟 Redis 键值读写与 NX 过期语义的底层存储替身。"""
+
+    def __init__(self) -> None:
+        self.items: dict[str, tuple[bytes | str, int | None]] = {}
+        self.fail: bool = False
+
+    async def get(self, key: str):
+        if self.fail:
+            raise RedisError("connection lost")
+        entry = self.items.get(key)
+        return None if entry is None else entry[0]
+
+    async def set(self, key: str, value, *, ex: int | None = None, nx: bool = False):
+        if self.fail:
+            raise RedisError("connection lost")
+        if nx and key in self.items:
+            return False
+        self.items[key] = (value if isinstance(value, bytes) else str(value).encode(), ex)
+        return True
+
+    async def publish(self, channel: str, message: str):
+        return 0
+
+
+def test_pilot_probe_and_script_cache_removed() -> None:
+    """确认旧版单工具试点探针、脚本专用缓存与离线报告脚本已移除。"""
+    root = Path(__file__).resolve().parents[1]
+    assert not (root / "app/services/script_result_cache.py").exists()
+    assert not (root / "app/services/tool_reuse_probe.py").exists()
+    assert not (root / "scripts/report_tool_reuse.py").exists()
     config = get_config()
-    monkeypatch.setattr(config, "TOOL_REUSE_PROBE_TARGET", "")
-    monkeypatch.setattr(config, "TOOL_REUSE_PROBE_HMAC_KEY", SecretStr("sample-key-for-verification-only"))
-    run = AgentRun(owner_id=1, agent_id=2)
-    tool = UserTool(id=3, owner_id=1, kind=ToolKind.SCRIPT, visibility=Visibility.PRIVATE)
-    version = UserToolVersion(tool_id=3, version=1, effect=ToolEffect.READ, content_hash="1" * 64)
-    arguments = {
-        "region": "PRIVATE-REGION",
-        "snapshot": "PRIVATE-SNAPSHOT",
-    }
-
-    logs = []
-    sink = logger.add(logs.append, filter=lambda record: record["name"] == "app.services.tool_reuse_probe")
-    try:
-        with measure_script_reuse(run, tool, version, arguments):
-            pass
-        monkeypatch.setattr(config, "TOOL_REUSE_PROBE_TARGET", "3:1")
-        with measure_script_reuse(run, tool, version, arguments):
-            pass
-        with measure_script_reuse(run, tool, version, dict(reversed(list(arguments.items())))):
-            pass
-        run.agent_id = 4
-        with measure_script_reuse(run, tool, version, arguments):
-            pass
-        run.agent_id = 2
-        with measure_script_reuse(run, tool, version, dict(arguments, snapshot="NEW-SNAPSHOT")):
-            pass
-        with pytest.raises(RuntimeError, match="failed"):
-            with measure_script_reuse(run, tool, version, arguments):
-                raise RuntimeError("failed")
-        for key, value, entity in (
-            ("visibility", Visibility.PUBLIC, tool),
-            ("skill_id", 9, tool),
-            ("owner_id", 99, run),
-            ("effect", ToolEffect.WRITE, version),
-            ("version", 2, version),
-            ("TOOL_REUSE_PROBE_HMAC_KEY", SecretStr(""), config),
-        ):
-            with monkeypatch.context() as overrides:
-                overrides.setattr(entity, key, value)
-                with measure_script_reuse(run, tool, version, arguments):
-                    pass
-    finally:
-        logger.remove(sink)
-
-    fingerprints = [next(iter(read_samples([line]))).fingerprint for line in logs]
-    assert len(fingerprints) == 4
-    assert fingerprints[0] == fingerprints[1]
-    assert len(set(fingerprints)) == 3
-    assert all("PRIVATE-" not in line and "NEW-SNAPSHOT" not in line and "sample-key" not in line for line in logs)
+    assert hasattr(config, "TOOL_RESULT_CACHE_ENABLED")
+    assert not hasattr(config, "TOOL_REUSE_PROBE_TARGET")
+    assert not hasattr(config, "TOOL_REUSE_PROBE_HMAC_KEY")
+    assert not hasattr(config, "TOOL_RESULT_CACHE_TARGET")
 
 
-def test_report_uses_available_results_and_fixed_expiration() -> None:
-    """并发首批与恰好到期的调用算未命中，命中后的完成事件不延长有效期。"""
-    first = "a" * 64
-    second = "b" * 64
-    seconds = 10**9
-    samples = {
-        Sample(first, 1 * seconds, 2 * seconds),
-        Sample(first, 2 * seconds, 2 * seconds),
-        Sample(first, 4 * seconds, 1 * seconds),
-        Sample(second, 4 * seconds, 1 * seconds),
-        Sample(first, 8 * seconds, 1 * seconds),
-        Sample(first, 8 * seconds + 1, 4 * seconds),
-        Sample(first, 10 * seconds, 1 * seconds),
-        Sample(first, 13 * seconds, 1 * seconds),
-    }
-    lines = [f"tool_reuse_probe_v1 fingerprint={item.fingerprint} started_ns={item.started_ns} duration_ns={item.duration_ns}" for item in samples]
-    assert read_samples([*lines, *lines, "invalid line"]) == samples
-    assert report(samples, ttl_seconds=5) == {
-        "ttl_seconds": 5,
-        "successful_calls": 8,
-        "potential_hits": 3,
-        "estimated_hit_rate": 0.375,
-        "observed_script_p95_ms": 4000,
-        "potential_saved_script_ms": 3000,
-    }
+def test_tool_cache_policy_covers_readonly_script_skill_and_mcp_excludes_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """ToolSpec 对所有只读用户工具自动附带缓存策略，写工具不缓存，键按租户/版本/参数隔离。"""
+
+    async def exercise() -> None:
+        config = get_config()
+        redis = _MemoryRedis()
+        monkeypatch.setattr(config, "REDIS_ENABLED", True)
+        monkeypatch.setattr(config, "TOOL_RESULT_CACHE_ENABLED", True)
+        monkeypatch.setattr(config, "TOOL_RESULT_CACHE_KEY", SecretStr("cd" * 32))
+        monkeypatch.setattr(redis_client, "redis_pool", redis)
+
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'policy.db'}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+            async with sessions.begin() as db:
+                now = shanghai_now()
+                db.add_all(
+                    [
+                        Admin(id=1, username="u1", password="x", role="user", update_time=now),
+                        Admin(id=2, username="u2", password="x", role="user", update_time=now),
+                        AgentConfig(id=10, owner_id=1, name="A10", default_model_id=1, version=1),
+                        AgentConfig(id=20, owner_id=2, name="A20", default_model_id=1, version=1),
+                        Skill(id=5, owner_id=1, name="skill_ro_pkg", description="skill pkg", visibility=Visibility.PRIVATE, enabled=True, current_version=1),
+                        SkillVersion(skill_id=5, version=1, content_hash="1" * 64, files={"SKILL.md": "skill_ro_pkg"}, manifest=[]),
+                        SkillScript(skill_id=5, package_hash="1" * 64, path="scripts/ro.py", tool_id=1, tool_version=1),
+                        UserTool(id=1, owner_id=1, name="skill_ro", description="skill read", kind=ToolKind.SCRIPT, visibility=Visibility.PRIVATE, skill_id=5),
+                        UserTool(id=2, owner_id=1, name="mcp_ro", description="mcp read", kind=ToolKind.MCP, visibility=Visibility.PRIVATE),
+                        UserTool(id=3, owner_id=1, name="mcp_rw", description="mcp write", kind=ToolKind.MCP, visibility=Visibility.PRIVATE),
+                        UserToolVersion(
+                            tool_id=1,
+                            version=1,
+                            content_hash="1" * 64,
+                            input_schema={"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}},
+                            effect=ToolEffect.READ,
+                            requires_approval=False,
+                            verified=True,
+                            environment_image=f"sha256:{'0' * 64}",
+                            script_language="python",
+                            source_code="print('{}')",
+                        ),
+                        UserToolVersion(
+                            tool_id=2,
+                            version=1,
+                            content_hash="2" * 64,
+                            input_schema={"type": "object", "properties": {"q": {"type": "string"}}},
+                            effect=ToolEffect.READ,
+                            requires_approval=False,
+                            verified=True,
+                            mcp_url="https://example.com/mcp",
+                            mcp_tool_name="read_item",
+                        ),
+                        UserToolVersion(
+                            tool_id=3,
+                            version=1,
+                            content_hash="3" * 64,
+                            input_schema={"type": "object", "properties": {"id": {"type": "integer"}}},
+                            effect=ToolEffect.WRITE,
+                            requires_approval=True,
+                            verified=True,
+                            mcp_url="https://example.com/mcp",
+                            mcp_tool_name="write_item",
+                        ),
+                    ]
+                )
+                run = await create_run(db, 1, agent_id=10, input_text="test")
+                db.add_all(
+                    [
+                        RunSkill(run_id=run.id, skill_id=5, skill_version=1),
+                        RunTool(run_id=run.id, tool_id=1, tool_version=1, content_hash="1" * 64),
+                        RunTool(run_id=run.id, tool_id=2, tool_version=1, content_hash="2" * 64),
+                        RunTool(run_id=run.id, tool_id=3, tool_version=1, content_hash="3" * 64),
+                    ]
+                )
+            async with sessions() as db:
+                run = await db.scalar(select(AgentRun))
+                ctx = ToolSourceContext(sessions=sessions)
+                script_specs = await ScriptToolSource().specs(db, run, context=ctx)
+                mcp_specs = await McpToolSource().specs(db, run, context=ctx)
+
+                skill_spec = next(item for item in script_specs if item.tool_id == 1)
+                mcp_ro_spec = next(item for item in mcp_specs if item.tool_id == 2)
+                mcp_rw_spec = next(item for item in mcp_specs if item.tool_id == 3)
+
+                assert skill_spec.cache_policy is not None and skill_spec.cache_policy.namespace == ToolKind.SCRIPT.value
+                assert mcp_ro_spec.cache_policy is not None and mcp_ro_spec.cache_policy.namespace == ToolKind.MCP.value
+                assert mcp_rw_spec.cache_policy is None
+
+                entry_a = await resolve_tool_result_cache(db, run, skill_spec, {"a": 1, "b": 2})
+                entry_b = await resolve_tool_result_cache(db, run, skill_spec, {"b": 2, "a": 1})
+                assert entry_a is not None and entry_b is not None and entry_a.key == entry_b.key
+                assert entry_a.key.startswith("yp:tool-result:v1:")
+                assert await resolve_tool_result_cache(db, run, mcp_rw_spec, {"id": 1}) is None
+
+                assert await entry_a.fill(json.dumps({"ok": True})) is True
+                outcome, cached = await entry_a.read()
+                assert outcome == ToolResultCacheOutcome.HIT and json.loads(cached) == {"ok": True}
+
+                envelope = json.dumps({"delivery": "stored", "read_tool": "read_tool_result", "artifact_id": "a1"})
+                assert await entry_b.fill(envelope) is None
+
+                agent = await db.get(AgentConfig, 10)
+                agent.version += 1
+                await db.flush()
+                entry_bumped = await resolve_tool_result_cache(db, run, skill_spec, {"a": 1, "b": 2})
+                assert entry_bumped is not None and entry_bumped.key != entry_a.key
+
+                redis.items[entry_a.key] = (b"corrupted", 60)
+                outcome, _ = await entry_a.read()
+                assert outcome == ToolResultCacheOutcome.UNAVAILABLE
+
+                redis.fail = True
+                outcome, _ = await entry_a.read()
+                assert outcome == ToolResultCacheOutcome.UNAVAILABLE
+                assert await entry_a.fill(json.dumps({"ok": True})) is False
+
+                monkeypatch.setattr(config, "TOOL_RESULT_CACHE_ENABLED", False)
+                assert await resolve_tool_result_cache(db, run, mcp_ro_spec, {"q": "x"}) is None
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())
+
+
+def test_middleware_executes_single_auth_and_emits_unified_metrics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """命中缓存时仅单次鉴权、不调用实际 handler、完成审计并输出 tool_execution_metric。"""
+
+    async def exercise() -> None:
+        config = get_config()
+        redis = _MemoryRedis()
+        monkeypatch.setattr(config, "REDIS_ENABLED", True)
+        monkeypatch.setattr(config, "TOOL_RESULT_CACHE_ENABLED", True)
+        monkeypatch.setattr(config, "TOOL_RESULT_CACHE_KEY", SecretStr("ef" * 32))
+        monkeypatch.setattr(redis_client, "redis_pool", redis)
+
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'mw.db'}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        metric_logs: list[str] = []
+        sink = logger.add(metric_logs.append, filter=lambda record: record["name"] == "app.services.tool_metrics")
+        auth_calls = 0
+        handler_calls = 0
+        try:
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+            async with sessions.begin() as db:
+                db.add_all(
+                    [
+                        Admin(id=1, username="owner", password="x", role="user", update_time=shanghai_now()),
+                        AgentConfig(id=1, owner_id=1, name="A1", default_model_id=1, version=1),
+                        UserTool(id=7, owner_id=1, name="lookup_snapshot", description="read", kind=ToolKind.MCP, visibility=Visibility.PRIVATE),
+                        UserToolVersion(
+                            tool_id=7,
+                            version=1,
+                            content_hash="7" * 64,
+                            input_schema={"type": "object"},
+                            effect=ToolEffect.READ,
+                            requires_approval=False,
+                            verified=True,
+                            mcp_url="https://example.com/mcp",
+                            mcp_tool_name="lookup",
+                        ),
+                    ]
+                )
+                run = await create_run(db, 1, agent_id=1, input_text="run", max_tool_calls=10)
+                claimed = await claim_run(db, run.id)
+
+            async def authorize_call(*_args, **_kwargs) -> ToolCallAuthResult:
+                nonlocal auth_calls
+                auth_calls += 1
+                return ToolCallAuthResult(
+                    call_kind=RunCallKind.MCP,
+                    display_name="lookup_snapshot",
+                    record_invocation=True,
+                    tool_id=7,
+                    tool_version=1,
+                    invocation_effect=ToolEffect.READ,
+                )
+
+            def build_tool(_ctx: ToolContext):
+                return StructuredTool.from_function(func=lambda query="": query, name="user_tool_7_lookup_snapshot", description="d")
+
+            spec = ToolSpec(
+                name="user_tool_7_lookup_snapshot",
+                factory=build_tool,
+                enabled=lambda current: current.id == claimed.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+                call_kind=RunCallKind.MCP,
+                display_name="lookup_snapshot",
+                tool_id=7,
+                tool_kind=ToolKind.MCP,
+                record_invocation=True,
+                policy_verified=True,
+                require_active_on_resolve=False,
+                authorize_call=authorize_call,
+                cache_policy=ToolCachePolicy(namespace="mcp", version_token="7:1:hash:lookup"),
+            )
+            middleware = AuthorizedToolsMiddleware(
+                AuthorizedToolsConfig(
+                    sessions=sessions,
+                    run_id=claimed.id,
+                    lease_token=claimed.lease_token,
+                    allowed_names=frozenset({spec.name}),
+                    tool_specs={spec.name: spec},
+                    tool_timeout_seconds=10,
+                )
+            )
+
+            class _FakeRequest:
+                def __init__(self, call_id: str, query: str) -> None:
+                    self.tool_call = {"name": spec.name, "id": call_id, "args": {"query": query}}
+                    self.state = {"messages": []}
+
+            async def fake_handler(request):
+                nonlocal handler_calls
+                handler_calls += 1
+                return ToolMessage(
+                    content=json.dumps({"answer": f"secret-body:{request.tool_call['args']['query']}"}),
+                    tool_call_id=request.tool_call["id"],
+                    name=spec.name,
+                )
+
+            first = await middleware.awrap_tool_call(_FakeRequest("call-1", "SECRET-QUERY"), fake_handler)
+            second = await middleware.awrap_tool_call(_FakeRequest("call-2", "SECRET-QUERY"), fake_handler)
+
+            assert auth_calls == 2
+            assert handler_calls == 1
+            assert json.loads(first.content) == {"answer": "secret-body:SECRET-QUERY"}
+            assert json.loads(second.content) == {"answer": "secret-body:SECRET-QUERY"}
+
+            async with sessions() as db:
+                invocations = (await db.scalars(select(ToolInvocation).where(ToolInvocation.run_id == claimed.id))).all()
+                assert len(invocations) == 2
+                assert all(item.state == ToolInvocationState.COMPLETED for item in invocations)
+                completed_events = (
+                    await db.scalars(select(AgentRunEvent).where(AgentRunEvent.run_id == claimed.id, AgentRunEvent.event_type == RunEventType.TOOL_COMPLETED))
+                ).all()
+                assert len(completed_events) == 2
+
+            assert len(metric_logs) == 2
+            assert "cache_outcome=miss" in metric_logs[0]
+            assert "cache_outcome=hit" in metric_logs[1]
+            assert "call_kind=mcp" in metric_logs[1] and "succeeded=True" in metric_logs[1]
+            assert all("SECRET-QUERY" not in line and "secret-body" not in line for line in metric_logs)
+        finally:
+            logger.remove(sink)
+            await engine.dispose()
+
+    asyncio.run(exercise())

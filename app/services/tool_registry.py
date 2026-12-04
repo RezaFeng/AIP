@@ -102,6 +102,16 @@ class ToolSourceContext:
 
 
 @dataclass(frozen=True)
+class ToolCachePolicy:
+    """描述可缓存只读工具的命名空间、版本令牌与缓存约束。"""
+
+    namespace: str
+    version_token: str
+    ttl_seconds: int | None = None
+    max_bytes: int = 8192
+
+
+@dataclass(frozen=True)
 class ToolSpec:
     name: str
     factory: Callable[[ToolContext], BaseTool]
@@ -123,6 +133,7 @@ class ToolSpec:
     is_available: Callable[[AsyncSession, AgentRun], Awaitable[bool]] | None = None
     authorize_call: ToolCallAuthorizer | None = None
     on_result: ToolResultHook | None = None
+    cache_policy: ToolCachePolicy | None = None
 
 
 class ToolSource(Protocol):

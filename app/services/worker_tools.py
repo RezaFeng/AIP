@@ -11,13 +11,10 @@ import json
 import os
 import stat
 from collections.abc import Awaitable, Callable, Sequence
-from contextlib import suppress
-from time import perf_counter
 
 from botocore.exceptions import BotoCoreError, ClientError
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool, ToolException, tool
-from loguru import logger
 from sqlalchemy import or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -30,7 +27,6 @@ from app.core.enums import (
     RunCallKind,
     RunEventType,
     RunState,
-    ScriptResultCacheOutcome,
     SkillActivityPhase,
     ToolEffect,
     ToolFeedbackFailure,
@@ -63,7 +59,6 @@ from app.services.presentation_artifacts import ArtifactSlide, render_presentati
 from app.services.private_blob_store import read_blob, using_s3
 from app.services.provider_credentials import decrypt_credentials
 from app.services.run_manager import _append_running_event
-from app.services.script_result_cache import script_result_cache
 from app.services.script_sandbox import ScriptInputRejected, run_script
 from app.services.session_approval import allowed_session_tools
 from app.services.skill_package_runtime import managed_script_resources, run_skill_script_resources, unmanaged_skill_scripts
@@ -73,6 +68,7 @@ from app.services.tool_delivery import ToolNotSentError, ToolNotSentTimeoutError
 from app.services.tool_environments import require_script_environment
 from app.services.tool_execution import CURRENT_TOOL_CALL_ID
 from app.services.tool_registry import (
+    ToolCachePolicy,
     ToolCallAuthResult,
     ToolContext,
     ToolRegistry,
@@ -82,7 +78,6 @@ from app.services.tool_registry import (
     iter_tool_sources,
 )
 from app.services.tool_results import deliver_script_result, result_reader_tool
-from app.services.tool_reuse_probe import measure_script_reuse
 from app.services.user_tools import load_run_tool, load_run_tools, model_tool_name, tool_display_name
 from app.services.workspace_coordination import FOLLOWUP_TOOL, eligible_followup_members, workspace_evidence_tool
 from app.services.workspace_handoff import WorkspaceHandoffUnavailable, can_read_workspace_sources, workspace_predecessors, workspace_run_visible
@@ -916,13 +911,31 @@ class _UserToolSourceBase:
                     handle_tool_error=tool_argument_error_content,
                 )
 
+            effect = ToolEffect(version.effect)
+            cache_policy = (
+                ToolCachePolicy(
+                    namespace=self.tool_kind.value,
+                    version_token=":".join(
+                        (
+                            str(definition.id),
+                            str(version.version),
+                            version.content_hash,
+                            version.environment_image or "",
+                            version.environment_key or "",
+                            version.mcp_tool_name or "",
+                        )
+                    ),
+                )
+                if effect == ToolEffect.READ
+                else None
+            )
             result.append(
                 ToolSpec(
                     name=tool_name,
                     factory=build_tool,
                     enabled=lambda current: current.id == run.id,
                     requires_approval=bool(requires_approval),
-                    effect=ToolEffect(version.effect),
+                    effect=effect,
                     recovery=RecoveryPolicy(version.recovery_policy),
                     call_kind=self.call_kind,
                     display_name=tool_display_name(definition),
@@ -933,6 +946,7 @@ class _UserToolSourceBase:
                     policy_verified=True,
                     require_active_on_resolve=False,
                     authorize_call=authorize_call,
+                    cache_policy=cache_policy,
                 ),
             )
         return result
@@ -981,7 +995,6 @@ class ScriptToolSource(_UserToolSourceBase):
                     validate_tool_arguments(selected_version.input_schema, arguments)
                     language, source = selected_version.script_language, selected_version.source_code
                     environment = await require_script_environment(selected_version)
-                    cache = await script_result_cache(current_db, current, selected, selected_version, arguments)
                     package_options = {}
                     if selected.skill_id is not None:
                         package_options = await managed_script_resources(current_db, run.id, run.owner_id, selected, selected_version)
@@ -994,23 +1007,8 @@ class ScriptToolSource(_UserToolSourceBase):
                 raise ToolNotSentError("工具执行前核对失败，业务调用尚未发送") from exc
 
             options = {"environment": environment} if environment is not None else {}
-            output = None
-            outcome = None
-            started = perf_counter()
             try:
-                if cache is not None:
-                    outcome, output = await cache.read()
-                    if output is not None:
-                        async with sessions() as current_db:
-                            snapshot = await resolve_current(current_db)
-                            checked = await script_result_cache(current_db, *snapshot, arguments)
-                        if checked is None or checked.key != cache.key:
-                            outcome, output = ScriptResultCacheOutcome.INVALIDATED, None
-                if output is None:
-                    with measure_script_reuse(current, selected, selected_version, arguments):
-                        output = await run_script(language, source, arguments, timeout, **options, **package_options)
-                    if cache is not None and outcome == ScriptResultCacheOutcome.MISS and await cache.fill(output) is False:
-                        outcome = ScriptResultCacheOutcome.UNAVAILABLE
+                output = await run_script(language, source, arguments, timeout, **options, **package_options)
             except ScriptInputRejected as exc:
                 if selected_version.effect != ToolEffect.READ:
                     raise
@@ -1026,9 +1024,6 @@ class ScriptToolSource(_UserToolSourceBase):
                         ensure_ascii=False,
                     ),
                 ) from None
-            if outcome is not None:
-                with suppress(Exception):
-                    logger.info("script_result_cache outcome={} elapsed_ms={:.3f}", outcome, (perf_counter() - started) * 1000)
             if len(output.encode(errors="backslashreplace")) > get_config().SCRIPT_RESULT_PREVIEW_BYTES:
                 await _confirm_invocation_success(sessions, tool_ctx.run_id)
             return await deliver_script_result(output, tool_ctx, tool_id=selected.id, tool_name=tool_name)

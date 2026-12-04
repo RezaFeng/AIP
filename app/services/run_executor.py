@@ -56,6 +56,7 @@ from app.core.enums import (
     ToolInvocationState,
     ToolEffect,
     ToolLeaseKind,
+    ToolResultCacheOutcome,
     UpstreamRetryOperation,
 )
 from app.services.call_timeouts import effective_tool_timeout
@@ -70,6 +71,8 @@ from app.services.memory_retrieval import prepare_memory_request
 from app.services.run_recovery import can_rewind_failed_run as _can_rewind_failed_run, cancelled_messages_since
 from app.services.tool_delivery import request_not_sent
 from app.services.tool_execution import CURRENT_TOOL_CALL_ID, ToolCapacityError, tool_execution_slot
+from app.services.tool_metrics import record_tool_execution_metric
+from app.services.tool_result_cache import resolve_tool_result_cache
 from app.core.config import get_config
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
@@ -513,6 +516,11 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
         skill_phase = None
         call_kind = spec.call_kind if spec is not None else RunCallKind.TOOL
         display_name = (spec.display_name or tool_name) if spec is not None else tool_name
+        exec_started = time.perf_counter()
+        cache_entry = None
+        cache_outcome = ToolResultCacheOutcome.BYPASS
+        cached_output = None
+        owner_id = 0
         async with self.sessions.begin() as db:
             run = await db.get(AgentRun, self.run_id)
             if await denied_in_run(db, self.run_id, tool_name, request.tool_call["id"], request.tool_call.get("args", {})):
@@ -524,6 +532,7 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                 )
             if run is None or not await can_access_run_agent(db, run.agent_id, run.owner_id):
                 raise PermissionError("运行授权已失效")
+            owner_id = run.owner_id
             if tool_name == "read_file" and not history_read:
                 auth_skill = await authorize_run_skill_read(db, self.run_id, run.owner_id, path)
                 event_name = f"skill:{auth_skill.skill_name}@v{auth_skill.skill_version}"
@@ -588,6 +597,8 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                             status=1,
                         ),
                     )
+            if spec is not None and spec.cache_policy is not None and not history_read:
+                cache_entry = await resolve_tool_result_cache(db, run, spec, request.tool_call.get("args", {}))
             await reserve_tool_call(db, self.run_id, self.lease_token)
             await append_tool_event(
                 db,
@@ -608,38 +619,63 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                 return read_conversation_history(request.state, request.tool_call, self.history_read_snapshots)
             return await handler(request)
 
-        try:
-            result = await asyncio.wait_for(invoke_tool(), timeout=call_timeout)
-        except BaseException as exc:
-            confirmed_success = False
-            result_unknown = invocation_id is not None and invocation_effect == ToolEffect.WRITE and not request_not_sent(exc)
-            if invocation_id is not None:
-                async with self.sessions.begin() as db:
-                    invocation = await db.scalar(select(ToolInvocation).where(ToolInvocation.run_id == self.run_id, ToolInvocation.call_id == invocation_id))
-                    if invocation is not None:
-                        confirmed_success = invocation.state == ToolInvocationState.COMPLETED
-                        result_unknown = result_unknown and not confirmed_success
-                        if not confirmed_success:
-                            invocation.state = ToolInvocationState.UNKNOWN if result_unknown else ToolInvocationState.FAILED
-                            invocation.failure_code = RunCallFailure.RESULT_UNKNOWN if result_unknown else tool_exception_failure(exc)
-            with suppress(RunConflictError):
-                async with self.sessions.begin() as db:
-                    await append_tool_event(
-                        db,
-                        self.run_id,
-                        self.lease_token,
-                        RunEventType.TOOL_COMPLETED if confirmed_success else RunEventType.TOOL_FAILED,
-                        tool_call_id,
-                        event_name,
-                        failure_code=None if confirmed_success else RunCallFailure.RESULT_UNKNOWN if result_unknown else tool_exception_failure(exc),
-                        skill_phase=skill_phase,
+        if cache_entry is not None:
+            cache_outcome, cached_output = await cache_entry.read()
+        if cached_output is not None:
+            result = ToolMessage(content=cached_output, tool_call_id=request.tool_call["id"], name=tool_name)
+        else:
+            try:
+                result = await asyncio.wait_for(invoke_tool(), timeout=call_timeout)
+            except BaseException as exc:
+                confirmed_success = False
+                result_unknown = invocation_id is not None and invocation_effect == ToolEffect.WRITE and not request_not_sent(exc)
+                if invocation_id is not None:
+                    async with self.sessions.begin() as db:
+                        invocation = await db.scalar(select(ToolInvocation).where(ToolInvocation.run_id == self.run_id, ToolInvocation.call_id == invocation_id))
+                        if invocation is not None:
+                            confirmed_success = invocation.state == ToolInvocationState.COMPLETED
+                            result_unknown = result_unknown and not confirmed_success
+                            if not confirmed_success:
+                                invocation.state = ToolInvocationState.UNKNOWN if result_unknown else ToolInvocationState.FAILED
+                                invocation.failure_code = RunCallFailure.RESULT_UNKNOWN if result_unknown else tool_exception_failure(exc)
+                with suppress(RunConflictError):
+                    async with self.sessions.begin() as db:
+                        await append_tool_event(
+                            db,
+                            self.run_id,
+                            self.lease_token,
+                            RunEventType.TOOL_COMPLETED if confirmed_success else RunEventType.TOOL_FAILED,
+                            tool_call_id,
+                            event_name,
+                            failure_code=None if confirmed_success else RunCallFailure.RESULT_UNKNOWN if result_unknown else tool_exception_failure(exc),
+                            skill_phase=skill_phase,
+                        )
+                await notify_run_event(self.run_id)
+                if spec is not None and not history_read:
+                    record_tool_execution_metric(
+                        tool_name=tool_name,
+                        tool_kind=spec.tool_kind,
+                        call_kind=call_kind,
+                        effect=spec.effect,
+                        cache_outcome=cache_outcome,
+                        succeeded=confirmed_success,
+                        duration_ms=(time.perf_counter() - exec_started) * 1000,
+                        owner_id=owner_id,
                     )
-            await notify_run_event(self.run_id)
-            if isinstance(exc, TimeoutError):
-                raise ToolExecutionTimeoutError("单次工具执行超时") from None
-            if isinstance(exc, Exception):
-                raise ToolExecutionError("工具执行失败") from None
-            raise
+                if isinstance(exc, TimeoutError):
+                    raise ToolExecutionTimeoutError("单次工具执行超时") from None
+                if isinstance(exc, Exception):
+                    raise ToolExecutionError("工具执行失败") from None
+                raise
+            if (
+                cache_entry is not None
+                and cache_outcome == ToolResultCacheOutcome.MISS
+                and isinstance(result, ToolMessage)
+                and result.status != "error"
+                and isinstance(result.content, str)
+                and await cache_entry.fill(result.content) is False
+            ):
+                cache_outcome = ToolResultCacheOutcome.UNAVAILABLE
         event_type = RunEventType.TOOL_FAILED if isinstance(result, ToolMessage) and result.status == "error" else RunEventType.TOOL_COMPLETED
         argument_error = event_type == RunEventType.TOOL_FAILED and is_tool_argument_error(result.content)
         result_unknown = invocation_id is not None and invocation_effect == ToolEffect.WRITE and event_type == RunEventType.TOOL_FAILED and not argument_error
@@ -673,6 +709,17 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                 )
                 invocation.failure_code = tool_result_failure(result.content) if event_type == RunEventType.TOOL_FAILED else None
         await notify_run_event(self.run_id)
+        if spec is not None and not history_read:
+            record_tool_execution_metric(
+                tool_name=tool_name,
+                tool_kind=spec.tool_kind,
+                call_kind=call_kind,
+                effect=spec.effect,
+                cache_outcome=cache_outcome,
+                succeeded=event_type == RunEventType.TOOL_COMPLETED,
+                duration_ms=(time.perf_counter() - exec_started) * 1000,
+                owner_id=owner_id,
+            )
         return result
 
 

@@ -163,13 +163,13 @@ class RecoveryPolicy(StrEnum):
     MANUAL = "manual"
 
 
-class ScriptResultCacheOutcome(StrEnum):
-    """正式脚本结果缓存的诊断结果。"""
+class ToolResultCacheOutcome(StrEnum):
+    """统一只读工具结果缓存的命中与旁路结果。"""
 
     HIT = "hit"
     MISS = "miss"
-    INVALIDATED = "invalidated"
     UNAVAILABLE = "unavailable"
+    BYPASS = "bypass"
 
 
 class ToolInvocationState(StrEnum):
