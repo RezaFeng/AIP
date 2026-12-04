@@ -5,17 +5,14 @@
 
 """工作区主对话、指定成员和单任务 AG-UI 提交。"""
 
-import json
 from hashlib import sha256
 from typing import Literal
 from uuid import UUID, uuid4, uuid5
 
 from ag_ui.core import RunAgentInput
 from fastapi import APIRouter, Depends, Query, Request
-from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, or_, select, update
-from sqlalchemy.orm import aliased
+from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,8 +25,15 @@ from app.models.provider_connection import ProviderConnection
 from app.services.workspace_routing import Assignment, Decision, is_workspace_catalog_request, plan_workspace_tasks, workspace_text_models
 from app.services.workspace_continuation import ensure_workspace_retry_safe, is_workspace_continue, workspace_retry_input
 from app.services.workspace_coordination import create_workspace_run, workspace_runs
-from app.services.workspace_handoff import workspace_history, workspace_origin, workspace_run_visible
+from app.services.workspace_handoff import workspace_history, workspace_run_visible
 from app.services.workspace_hooks import register_workspace_run_hooks
+from app.services.workspace_projection import (
+    accessible_agent_ids,
+    thread_header,
+    workspace_agent_catalog,
+    workspace_snapshot,
+    workspace_thread_snapshot_page,
+)
 from app.api.v1.ag_ui import protocol_conflict, submit_agent_input
 from app.core.custom_exception import CustomException
 from app.core.response import api_response
@@ -39,7 +43,6 @@ from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
 from app.models.agent_session import AgentSession
-from app.models.agent_share import AgentShare
 from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread
 from app.services.agent_access import can_use_agent
 from app.services.identity import audit
@@ -80,17 +83,6 @@ class WorkspaceApprovalIn(BaseModel):
     approval_id: UUID = Field(description="本次待审批请求 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     decision: ApprovalDecision = Field(description="本次审批决定", examples=["approve"])
     decisions: list[WorkspaceApprovalAction] | None = Field(default=None, description="按原顺序提交的逐项决定", examples=[[]])
-
-
-def thread_header(thread: WorkspaceThread) -> dict:
-    """返回所属用户可见的主对话目录字段。"""
-    return {
-        "id": thread.id,
-        "title": thread.title,
-        "version": thread.version,
-        "archived": thread.archived,
-        "model_id": thread.model_id,
-    }
 
 
 async def owned_thread(db: AsyncSession, thread_id: str, owner_id: int) -> WorkspaceThread:
@@ -153,29 +145,10 @@ def title_from_first_message(thread: WorkspaceThread, content: str) -> None:
         thread.title_pending = False
 
 
-def accessible_agent_ids(owner_id: int):
-    """构造本人或获指定共享的可见成员查询。"""
-    shares = select(AgentShare.agent_id).where(AgentShare.user_id == owner_id)
-    return select(AgentConfig.id).where((AgentConfig.owner_id == owner_id) | AgentConfig.id.in_(shares), AgentConfig.is_deleted == 0)
-
-
 @router.get("/agents", summary="查询可指定的工作区成员")
 async def members(actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """返回可用成员的公开名称和职责。"""
     return api_response(data=await workspace_agent_catalog(db, actor.id, enabled_only=True), is_pop=False)
-
-
-async def workspace_agent_catalog(db: AsyncSession, owner_id: int, *, enabled_only: bool = False) -> list[dict]:
-    """读取授权目录的公开字段，停用成员可在目录中查看。"""
-    conditions = [AgentConfig.id.in_(accessible_agent_ids(owner_id))]
-    if enabled_only:
-        conditions.append(AgentConfig.enabled.is_(True))
-    rows = await db.execute(
-        select(AgentConfig.id, AgentConfig.name, AgentConfig.description, AgentConfig.workspace_aliases, AgentConfig.enabled)
-        .where(*conditions)
-        .order_by(AgentConfig.name, AgentConfig.id),
-    )
-    return [dict(row) for row in rows.mappings()]
 
 
 @router.post("/threads", summary="创建工作区主对话")
@@ -286,212 +259,16 @@ async def thread_snapshot(
 ):
     """用版本上界固定可见轮次；文件、正文及过程继续由授权的 Run 与会话接口投影。"""
     thread = await owned_thread(db, thread_id, actor.id)
-    if limit is None and before_turn is None and cursor is None:
-        return api_response(data=await workspace_snapshot(db, thread, actor.id))
-    upper = min(before_turn or thread.version, thread.version)
-    limit = limit or 20
-    # 指定成员通过 AgentSession 保存轮次，语义派发和目录查询另有 WorkspaceDispatch。
-    all_turns = select(WorkspaceDispatch.turn.label("turn")).where(
-        WorkspaceDispatch.thread_id == thread.id, WorkspaceDispatch.turn < upper,
-    ).union(
-        select(AgentSession.workspace_turn).where(
-            AgentSession.workspace_thread_id == thread.id,
-            AgentSession.workspace_turn < upper,
-            AgentSession.owner_id == actor.id,
-            AgentSession.is_deleted == 0,
+    return api_response(
+        data=await workspace_thread_snapshot_page(
+            db,
+            thread,
+            actor.id,
+            limit=limit,
+            before_turn=before_turn,
+            cursor=cursor,
         ),
-    ).subquery()
-    page = list(await db.scalars(
-        select(all_turns.c.turn).order_by(all_turns.c.turn.desc()).limit(limit + 1),
-    ))
-    data = await workspace_snapshot(db, thread, actor.id, page_turns=page[:limit])
-    data["next_before"] = page[limit - 1] if len(page) > limit else None
-    data["before_turn"] = before_turn
-    data["page_turns"] = page[:limit]
-    # 先复核当前授权并投影，再比较游标。只看主对话版本会漏掉状态推进和撤权。
-    encoded = json.dumps(jsonable_encoder(data), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    current = sha256(encoded.encode()).hexdigest()
-    if current == cursor:
-        return api_response(data=dict(cursor=current, unchanged=True))
-    return api_response(data=dict(data, cursor=current))
-
-
-async def workspace_snapshot(db: AsyncSession, thread: WorkspaceThread, owner_id: int, *, page_turns: list[int] | None = None) -> dict:
-    """读取可访问的阶段、汇总结果及可继续的轮次。"""
-    predecessor = aliased(AgentRun)
-    query = (
-        select(
-            AgentSession.workspace_turn.label("turn"),
-            AgentSession.title,
-            WorkspaceDispatch.mode,
-            WorkspaceDispatch.message,
-            AgentSession.id.label("session_id"),
-            AgentConfig.id.label("agent_id"),
-            AgentConfig.name,
-            AgentRun.id.label("run_id"),
-            AgentRun.state,
-            AgentRun.model_id,
-            AgentRun.workspace_step.label("step"),
-            (AgentRun.workspace_predecessor_id.is_not(None) & (predecessor.state != RunState.COMPLETED)).label("waiting_for_predecessor"),
-            AgentRun.failure_code,
-        )
-        .join(AgentConfig, AgentConfig.id == AgentSession.agent_id)
-        .join(AgentRun, AgentRun.session_id == AgentSession.id)
-        .outerjoin(predecessor, predecessor.id == AgentRun.workspace_predecessor_id)
-        .outerjoin(
-            WorkspaceDispatch, (WorkspaceDispatch.thread_id == AgentSession.workspace_thread_id) & (WorkspaceDispatch.turn == AgentSession.workspace_turn)
-        )
-        .where(
-            AgentSession.workspace_thread_id == thread.id,
-            AgentSession.workspace_turn < thread.version,
-            AgentSession.owner_id == owner_id,
-            AgentSession.is_deleted == 0,
-            AgentConfig.id.in_(accessible_agent_ids(owner_id)),
-        )
-        .order_by(AgentSession.workspace_turn, func.coalesce(AgentRun.workspace_step, 0), AgentSession.agent_id)
     )
-    data = thread_header(thread)
-    if page_turns is not None:
-        query = query.where(AgentSession.workspace_turn.in_(page_turns))
-    turns = []
-    for row in (await db.execute(query)).mappings():
-        run = await db.get(AgentRun, row.run_id)
-        if await workspace_run_visible(db, run):
-            turns.append(dict(row))
-    fallback_query = (
-        select(WorkspaceDispatch, AgentRun, ModelCatalog.display_name)
-        .join(AgentRun, AgentRun.id == WorkspaceDispatch.fallback_run_id)
-        .outerjoin(ModelCatalog, ModelCatalog.id == AgentRun.model_id)
-        .where(WorkspaceDispatch.thread_id == thread.id, WorkspaceDispatch.turn < thread.version, AgentRun.owner_id == owner_id)
-    )
-    if page_turns is not None:
-        fallback_query = fallback_query.where(WorkspaceDispatch.turn.in_(page_turns))
-    fallback_rows = await db.execute(fallback_query.order_by(WorkspaceDispatch.turn))
-    for dispatch, run, model_name in fallback_rows:
-        if not await workspace_run_visible(db, run):
-            continue
-        turns.append(
-            {
-                "turn": dispatch.turn,
-                "title": dispatch.message[:128],
-                "mode": dispatch.mode,
-                "message": dispatch.message,
-                "session_id": None,
-                "agent_id": None,
-                "name": model_name or f"模型 #{run.model_id}",
-                "run_id": run.id,
-                "state": run.state,
-                "model_id": run.model_id,
-            },
-        )
-    data["turns"] = sorted(turns, key=lambda turn: turn["turn"])
-    data["coordination"] = {}
-    data["uncovered"] = {}
-    data["resumed_from"] = {}
-    dispatch_query = select(WorkspaceDispatch).where(
-        WorkspaceDispatch.thread_id == thread.id,
-        WorkspaceDispatch.turn < thread.version,
-    ).order_by(WorkspaceDispatch.turn)
-    if page_turns is not None:
-        dispatch_query = dispatch_query.where(WorkspaceDispatch.turn.in_(page_turns))
-    dispatches = await db.scalars(dispatch_query)
-    visible = {row["run_id"] for row in turns}
-    visible_turns = {row["turn"] for row in turns}
-    active_turns = {row["turn"] for row in turns if row["state"] not in TERMINAL_STATES}
-    unfinished = {row["turn"] for row in turns if row["state"] in TERMINAL_STATES and row["state"] != RunState.COMPLETED}
-    external_visibility = {}
-    catalog = None
-    for dispatch in dispatches:
-        routing = dispatch.routing or {}
-        if routing.get("resumed_from") is not None:
-            data["resumed_from"][dispatch.turn] = routing["resumed_from"]
-        if routing.get("missing") and dispatch.turn in visible_turns:
-            data["uncovered"][dispatch.turn] = routing["missing"]
-        if routing.get("workflow") and not routing.get("resumed_from") and dispatch.turn in visible_turns:
-            release = routing["workflow"]
-            data.setdefault("workflows", {})[dispatch.turn] = {
-                "id": routing["workflow_id"],
-                "name": release["name"],
-                "version": release["version"],
-                "steps": len(release["steps"]),
-            }
-        if dispatch.coordination is None:
-            continue
-        if dispatch.coordination == WorkspaceCoordination.PENDING:
-            active_turns.add(dispatch.turn)
-        elif dispatch.coordination == WorkspaceCoordination.CANCELLED and (
-            dispatch.turn in visible_turns or visible.intersection(routing.get("reused_run_ids", []))
-        ):
-            unfinished.add(dispatch.turn)
-        followup = dispatch.followup
-        if followup and (
-            followup["requester_run_id"] not in visible
-            or not await can_use_agent(db, followup["target_agent_id"], owner_id)
-        ):
-            followup = None
-        summary = dispatch.summary
-        if summary:
-            if page_turns is not None:
-                for item in [*summary["sources"], *summary["missing"]]:
-                    run_id = item["run_id"]
-                    if run_id in visible or item["turn"] in page_turns or run_id in external_visibility:
-                        continue
-                    run = await db.get(AgentRun, run_id)
-                    session = await db.get(AgentSession, run.session_id) if run is not None and run.session_id else None
-                    external_visibility[run_id] = (
-                        run is not None and run.owner_id == owner_id
-                        and await workspace_origin(db, run) == (thread.id, item["turn"])
-                        and (run.session_id is None or (session is not None and not session.is_deleted))
-                        and await workspace_run_visible(db, run)
-                    )
-            allowed = visible | {run_id for run_id, is_visible in external_visibility.items() if is_visible}
-            sources = [item for item in summary["sources"] if item["run_id"] in allowed]
-            missing = [item for item in summary["missing"] if item["run_id"] in allowed]
-            summary = dict(
-                answer=summary["answer"] if len(sources) == len(summary["sources"]) and len(missing) == len(summary["missing"]) else "",
-                sources=sources,
-                missing=missing,
-                reconciliation=[item for item in summary.get("reconciliation", []) if item["run_id"] in allowed],
-                followup_reason=summary.get("followup_reason") if followup else None,
-            )
-        data["coordination"][dispatch.turn] = dict(
-            state=dispatch.coordination,
-            summary=summary,
-            followup=followup,
-            message=dispatch.message,
-            mode=dispatch.mode,
-        )
-        if routing.get("agent_catalog"):
-            if catalog is None:
-                catalog = await workspace_agent_catalog(db, owner_id)
-            data["coordination"][dispatch.turn]["catalog"] = catalog
-    resumed_parents = set(data["resumed_from"].values())
-    if page_turns is not None:
-        if unfinished:
-            parent = WorkspaceDispatch.routing["resumed_from"].as_integer()
-            resumed_parents.update(await db.scalars(select(parent).where(
-                WorkspaceDispatch.thread_id == thread.id, WorkspaceDispatch.turn < thread.version, parent.in_(unfinished),
-            )))
-        # 分页浏览旧轮次时仍需知道是否有活跃工作，避免误启新轮次。
-        active_child = select(AgentSession.workspace_turn).join(AgentRun, AgentRun.session_id == AgentSession.id).where(
-            AgentSession.workspace_thread_id == thread.id,
-            AgentSession.workspace_turn < thread.version,
-            AgentSession.owner_id == owner_id,
-            AgentRun.state.not_in(TERMINAL_STATES),
-        )
-        active_dispatch = select(WorkspaceDispatch.turn).outerjoin(AgentRun, AgentRun.id == WorkspaceDispatch.fallback_run_id).where(
-            WorkspaceDispatch.thread_id == thread.id,
-            WorkspaceDispatch.turn < thread.version,
-            or_(WorkspaceDispatch.coordination == WorkspaceCoordination.PENDING, AgentRun.state.not_in(TERMINAL_STATES)),
-        )
-        active = active_child.union_all(active_dispatch).subquery()
-        active_turn = await db.scalar(select(func.max(active.c[0])))
-        if active_turn is not None:
-            active_turns.add(active_turn)
-    data["resumed_from"] = {turn: parent for turn, parent in data["resumed_from"].items() if turn in visible_turns or turn in data["coordination"]}
-    data["active_turn"] = max(active_turns, default=None)
-    data["continuable_turns"] = sorted(unfinished - active_turns - resumed_parents, reverse=True)
-    return data
 
 
 @router.post("/threads/{thread_id}/turns/{turn}/cancel", summary="停止工作区整轮任务")
