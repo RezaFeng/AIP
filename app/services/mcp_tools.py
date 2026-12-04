@@ -7,14 +7,20 @@
 
 import asyncio
 import json
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import timedelta
 from urllib.parse import urlsplit
 
 import httpx
 import anyio
 from loguru import logger
-from mcp.types import ClientNotification, CancelledNotification, CancelledNotificationParams
+from mcp.types import (
+    CancelledNotification,
+    CancelledNotificationParams,
+    ClientNotification,
+    ServerNotification,
+    ToolListChangedNotification,
+)
 from mcp import ClientSession as SDKClientSession, McpError
 from mcp.client.streamable_http import streamable_http_client
 
@@ -67,6 +73,12 @@ class CancellableClientSession(SDKClientSession):
                     continue
             raise
 
+    async def _received_notification(self, notification: ServerNotification) -> None:
+        """收到工具目录变更通知时清空当前会话缓存，下次调用重新核对远端结构。"""
+        if isinstance(notification.root, ToolListChangedNotification):
+            self._tool_cache = None
+        await super()._received_notification(notification)
+
 
 ClientSession = CancellableClientSession
 
@@ -78,6 +90,7 @@ async def open_mcp_session(url, bearer_token, timeout, *, mcp_run_id: str | None
     async with connection as (read, write, cancel_remote):
         async with ClientSession(read, write, read_timeout_seconds=timedelta(seconds=timeout)) as session:
             session._cancel_remote = cancel_remote
+            session._tool_cache = None
             initialized = await session.initialize()
             session._protocol_version = getattr(initialized, "protocolVersion", None)
             if cancel_remote is not None:
@@ -307,6 +320,13 @@ def _is_mcp_timeout(exc: Exception) -> bool:
     return isinstance(exc, (TimeoutError, httpx.TimeoutException)) or isinstance(exc, McpError) and exc.error.code == 408
 
 
+def _is_session_terminated(exc: BaseException) -> bool:
+    """识别远端 HTTP 404 导致的会话终止，避免将未执行的调用误判为结果未知。"""
+    if isinstance(exc, BaseExceptionGroup):
+        return bool(exc.exceptions) and all(_is_session_terminated(item) for item in exc.exceptions)
+    return isinstance(exc, McpError) and exc.error.code == 32600 and exc.error.message == "Session terminated"
+
+
 @asynccontextmanager
 async def _mcp_deadline(seconds: int):
     """连接、握手、分页和调用共享单次时限，SDK 的进度通知不延长它。"""
@@ -350,10 +370,15 @@ async def invoke_mcp_tool(
         async with _mcp_deadline(timeout):
 
             async def operation(session):
-                """每次仍核对远端结构，复用会话不扩大工具授权。"""
+                """优先复用会话内已校验的工具目录，变更通知或新建会话后再重新核对。"""
                 nonlocal sent
-                discovered = await _discover_session(session)
-                remote = next((item for item in discovered if item["name"] == name), None)
+                cached = getattr(session, "_tool_cache", None)
+                if cached is None:
+                    discovered = await _discover_session(session)
+                    cached = {item["name"]: item for item in discovered}
+                    with suppress(AttributeError):
+                        session._tool_cache = cached
+                remote = cached.get(name)
                 if (
                     remote is None
                     or remote["input_schema"] != expected_schema
@@ -423,7 +448,7 @@ async def invoke_mcp_tool(
             )
         return result
     except BaseException as exc:
-        if not sent:
+        if not sent or _is_session_terminated(exc):
             if isinstance(exc, asyncio.CancelledError):
                 mark_request_not_sent(exc)
                 raise

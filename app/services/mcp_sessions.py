@@ -59,16 +59,29 @@ class RunMcpSessions:
         self.lock = asyncio.Lock()
         self.closed = False
 
-    async def _own(self, run_id: str, owner_id: int, lease_token: str, *, recheck_tools: bool = False) -> None:
+    async def _own(
+        self,
+        run_id: str,
+        owner_id: int,
+        lease_token: str,
+        *,
+        recheck_tools: bool = False,
+        tool_id: int | None = None,
+    ) -> None:
         """业务租约与资源归属分离；审批只释放业务租约，不转移 MCP 状态。"""
         async with self.sessions.begin() as db:
             from app.services.tool_registry import ToolContext
 
             run = await ToolContext(self.sessions, run_id, owner_id, lease_token).require_active(db, enabled=lambda item: item.id == run_id)
             if recheck_tools:
-                from app.services.user_tools import load_run_tools
+                if tool_id is not None:
+                    from app.services.user_tools import load_run_tool
 
-                await load_run_tools(db, run_id, owner_id)
+                    await load_run_tool(db, run_id, owner_id, tool_id)
+                else:
+                    from app.services.user_tools import load_run_tools
+
+                    await load_run_tools(db, run_id, owner_id)
             if run is None or run.owner_id != owner_id or run.state != RunState.RUNNING or run.lease_token != lease_token:
                 raise RunConflictError("MCP 会话调用未持有运行租约")
             now = shanghai_now(naive=True)
@@ -90,12 +103,22 @@ class RunMcpSessions:
                 raise RunConflictError("MCP 会话归属竞争失败")
 
     async def invoke(
-        self, *, run_id: str, owner_id: int, lease_token: str, connection_id: int | str, config, credentials, factory, operation, config_version=None
+        self,
+        *,
+        run_id: str,
+        owner_id: int,
+        lease_token: str,
+        connection_id: int | str,
+        config,
+        credentials,
+        factory,
+        operation,
+        config_version=None,
+        tool_id: int | None = None,
     ):
         """按用户、Run、连接和配置凭据指纹隔离；同连接的业务请求串行执行。"""
         if self.closed or run_id in self.lost:
             raise McpSessionLostError("MCP 会话已关闭或过期，请核实已执行结果后发起新任务")
-        await self._own(run_id, owner_id, lease_token)
         fingerprint = hmac.new(
             get_config().SECRET_KEY.encode(), json.dumps([config, credentials, config_version], sort_keys=True).encode(), hashlib.sha256
         ).hexdigest()
@@ -103,7 +126,6 @@ class RunMcpSessions:
         async with self.lock:
             if self.closed or run_id in self.lost:
                 raise McpSessionLostError("MCP 会话已被清理，业务调用尚未发送")
-            # 同一连接的执行配置或凭据版本变动不能继承原状态。
             if any(item.key[:3] == key[:3] and item.key != key for item in self.entries.values()):
                 self.lost.add(run_id)
                 raise McpSessionLostError("同一连接的配置或凭据已变化，不能复用原会话")
@@ -117,9 +139,20 @@ class RunMcpSessions:
                     raise ToolNotSentError("MCP 会话资源已达上限，请结束其他任务后重试")
                 entry = _Entry(run_id, key)
                 self.entries[key] = entry
-                entry.task = asyncio.create_task(self._serve(entry, factory, config, credentials))
         async with entry.lock:
-            await self._own(run_id, owner_id, lease_token, recheck_tools=True)
+            try:
+                await self._own(run_id, owner_id, lease_token, recheck_tools=True, tool_id=tool_id)
+            except BaseException:
+                if entry.task is None:
+                    async with self.lock:
+                        if self.entries.get(key) is entry:
+                            self.entries.pop(key, None)
+                raise
+            if entry.task is None:
+                async with self.lock:
+                    if self.closed or run_id in self.lost or self.entries.get(key) is not entry:
+                        raise McpSessionLostError("MCP 会话已被清理，业务调用尚未发送")
+                    entry.task = asyncio.create_task(self._serve(entry, factory, config, credentials))
             now = time.monotonic()
             self._resume_after_approval(run_id, now)
             if (
@@ -221,10 +254,11 @@ class RunMcpSessions:
             entries = [entry for entry in self.entries.values() if entry.run_id == run_id]
             for entry in entries:
                 self.entries.pop(entry.key, None)
-        for entry in entries:
-            entry.task.cancel()
-        if entries:
-            closing = asyncio.gather(*(entry.task for entry in entries), return_exceptions=True)
+        tasks = [entry.task for entry in entries if entry.task is not None]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            closing = asyncio.gather(*tasks, return_exceptions=True)
             # 外层工具预算和 MCP 预算可能同时取消调用者，不能把第二次取消传给资源拥有者。
             while not closing.done():
                 try:
@@ -278,7 +312,7 @@ class RunMcpSessions:
                 self._resume_after_approval(run_id, now)
             entries = [entry for entry in self.entries.values() if entry.run_id == run_id]
             expired = any(
-                entry.task.done()
+                (entry.task is not None and entry.task.done())
                 or not waiting
                 and (
                     now - entry.created >= get_config().MCP_SESSION_MAX_SECONDS

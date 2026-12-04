@@ -1026,6 +1026,7 @@ class McpToolSource(_UserToolSourceBase):
                     "lease_token": run.lease_token,
                     "connection_id": selected_version.mcp_connection_id or f"tool:{selected.id}",
                     "config_version": selected_version.mcp_connection_version or selected_version.version,
+                    "tool_id": selected.id,
                 },
             )
 

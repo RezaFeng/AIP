@@ -897,3 +897,100 @@ def test_resource_reaper_preserves_waiting_mcp_owner(tmp_path: Path, monkeypatch
             assert not directory.exists() and removed == ["aaaaaaaaaaaa"]
 
     asyncio.run(exercise())
+
+
+def test_session_caches_tools_list_invalidates_on_notification_and_owns_once(tmp_path, monkeypatch):
+    """同一会话复用工具目录缓存，仅在变更通知后重拉，且每次调用只更新一次归属。"""
+    from sqlalchemy import event
+
+    async def exercise():
+        remote = FastMCP("notify-stateful", json_response=False, transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
+        requests = []
+
+        @remote.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        async def inspect(value: str, ctx: Context) -> str:
+            """首次返回会话标识，收到 notify_change 时下发 tools/list_changed 通知。"""
+            if value == "notify_change":
+                await ctx.session.send_tool_list_changed()
+            return f"{id(ctx.session)}:{value}"
+
+        application = remote.streamable_http_app()
+
+        async def observe(scope, receive, send):
+            """记录真实 JSON-RPC 请求方法顺序。"""
+            if scope["type"] != "http":
+                return await application(scope, receive, send)
+            body = bytearray()
+
+            async def traced_receive():
+                message = await receive()
+                body.extend(message.get("body", b""))
+                if message["type"] == "http.request" and not message.get("more_body", False) and scope["method"] == "POST" and body:
+                    requests.append(json.loads(body))
+                return message
+
+            await application(scope, traced_receive, send)
+
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(observe, log_level="critical", lifespan="on", timeout_graceful_shutdown=0.5))
+        task = asyncio.create_task(server.serve(sockets=[sock]))
+        try:
+            async with asyncio.timeout(5):
+                while not server.started:
+                    if task.done():
+                        await task
+                    await asyncio.sleep(0.01)
+            monkeypatch.setattr(mcp_tools, "validate_mcp_url", lambda url: "127.0.0.1")
+            url = f"http://127.0.0.1:{port}/mcp"
+            schema = (await mcp_tools.discover_mcp_tools(url))[0]["input_schema"]
+            requests.clear()
+
+            async with database(tmp_path / "cache_own.db") as sessions:
+                update_count = 0
+
+                def count_updates(_conn, _cursor, statement, _parameters, _context, _executemany):
+                    nonlocal update_count
+                    normalized = statement.lstrip().upper()
+                    if normalized.startswith("UPDATE ") and "AGENT_RUN" in normalized:
+                        update_count += 1
+
+                engine = sessions.kw["bind"]
+                event.listen(engine.sync_engine, "before_cursor_execute", count_updates)
+                pool = RunMcpSessions(sessions, "worker-cache")
+                run = await running(sessions)
+                try:
+                    update_count = 0
+                    first = text(await call(pool, run, url, schema, "one"))
+                    assert first.endswith(":one")
+                    assert update_count == 1
+                    assert sum(item.get("method") == "tools/list" for item in requests) == 1
+
+                    second = text(await call(pool, run, url, schema, "two"))
+                    assert second.split(":")[0] == first.split(":")[0]
+                    assert update_count == 2
+                    assert sum(item.get("method") == "tools/list" for item in requests) == 1
+
+                    third = text(await call(pool, run, url, schema, "notify_change"))
+                    assert third.endswith(":notify_change")
+                    assert update_count == 3
+                    assert sum(item.get("method") == "tools/list" for item in requests) == 1
+
+                    fourth = text(await call(pool, run, url, schema, "after_notify"))
+                    assert fourth.split(":")[0] == first.split(":")[0]
+                    assert update_count == 4
+                    assert sum(item.get("method") == "tools/list" for item in requests) == 2
+
+                    bad_run = AgentRun(id=run.id, owner_id=run.owner_id, lease_token="wrong-token")
+                    with pytest.raises(ToolNotSentError):
+                        await call(pool, bad_run, url, schema, "fail", connection=99)
+                    assert len(pool.entries) == 1
+                finally:
+                    await pool.aclose()
+        finally:
+            server.should_exit = True
+            await asyncio.wait_for(task, 5)
+            sock.close()
+
+    asyncio.run(exercise())
