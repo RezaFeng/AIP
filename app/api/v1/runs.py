@@ -406,12 +406,16 @@ async def build_run_stream(
                             return
                     else:
                         yield f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
-                if run.state in TERMINAL_STATES and cursor >= latest_seq:
-                    if run.state != RunState.COMPLETED or not run.publish_answer_artifact:
-                        break
-                    published = await db.scalar(select(Artifact.id).where(Artifact.run_id == run_id, Artifact.publication_key == "final-answer-v1").limit(1))
-                    if published is not None:
-                        break
+                if run.state in TERMINAL_STATES:
+                    latest_seq = await get_event_seq(db, run_id)
+                    if cursor >= latest_seq:
+                        if run.state != RunState.COMPLETED or not run.publish_answer_artifact:
+                            break
+                        published = await db.scalar(
+                            select(Artifact.id).where(Artifact.run_id == run_id, Artifact.publication_key == "final-answer-v1").limit(1)
+                        )
+                        if published is not None:
+                            break
                 now = time.monotonic()
                 if events:
                     last_activity = now

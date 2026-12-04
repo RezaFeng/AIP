@@ -41,7 +41,8 @@ Agent 会话通过 AG-UI 提交。工作区的自动匹配和多方协作通过�
 | `app/services/workspace_coordination.py`、`workspace_budget.py`、`workspace_handoff.py` | 创建和协调成员 Run，持久化整轮预算，检查前序运行及交付权限。 |
 | `app/api/v1/runs.py`、`app/services/platform_runs.py`、`run_model_calls.py` | Run 状态、消息、审批读取、调用与模型尝试、取消、协议快照和观察流。管理员平台列表使用受限投影，Run 详情单独校验访问权。 |
 | `app/services/model_adapter.py` | 将已启用的供应商与模型配置转换为 LangChain 聊天模型。 |
-| `app/services/run_manager.py` | Run 状态、幂等键、租约、消息和单调事件序号的业务事务。 |
+| `app/services/run_manager.py` | Run 状态、幂等键、租约、消息和事件队列事务（事件序号由 `yp_agent_run_event_seq` 维护）。 |
+| `app/services/run_event_stream.py` | 流式文本与思考事件内存合并刷盘及 Redis Pub/Sub 唤醒订阅。 |
 | `app/services/agent_access.py` | Agent 所有者与指定用户授权检查，供会话、Run、SSE 和 worker 复用。 |
 | `app/cli/run_worker.py`、`app/services/run_dispatcher.py`、`run_executor.py` | 独立 Worker 进程从数据库领取任务。Run 执行器校验用户和模型，驱动 DeepAgents、工具授权、取消与预算。Worker 也负责知识索引、工具环境准备等后台任务。 |
 | `app/services/runtime_adapter.py` | 配置 DeepAgents 工具、检查点线程和长会话摘要；摘要调用计入 Run 预算。 |

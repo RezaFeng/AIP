@@ -330,7 +330,6 @@ class BaseConfig(BaseSettings):
     WORKSPACE_CHAT_MAX_RESERVED_COST: Decimal | None = Field(default=None, gt=0, description="工作区单轮按模型价格预留的成本上限", examples=["1.50"])
     WORKSPACE_CHAT_BUDGET_CURRENCY: str = Field(default="USD", pattern=r"^[A-Z]{3}$", description="工作区成本限额使用的币种", examples=["USD"])
 
-    # 运行流式输出配置参数
     RUN_STREAM_FLUSH_INTERVAL_MS: int = Field(
         default=150,
         ge=20,

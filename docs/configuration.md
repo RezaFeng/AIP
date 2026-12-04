@@ -46,6 +46,8 @@ API 与 worker 通过同一套环境配置读取附件容量和单次调用时�
 | `SCRIPT_SANDBOX_TMPFS_MIB` | `8` | `/tmp` 容量 MiB，1–512，也计入容器内存。 |
 | `SCRIPT_SANDBOX_NOFILE_LIMIT` | `256` | 单个脚本进程文件描述符软硬上限，64–65536。 |
 | `RUNTIME_RECURSION_LIMIT` | `9999` | 每次执行或审批恢复的 LangGraph 最大图步数；包括编排和中间件步骤，不等于模型或工具调用次数，也不是秒数。 |
+| `RUN_STREAM_FLUSH_INTERVAL_MS` | `150` | Worker 流式文本与思考事件内存合并刷盘的时间窗口，范围 `20`–`1000` 毫秒。 |
+| `RUN_STREAM_FLUSH_MAX_CHARS` | `2048` | Worker 单次内存合并刷盘的最大字符数阈值，范围 `128`–`16384`。 |
 
 正式调用的有效时限按调用类型确定：
 
@@ -229,7 +231,7 @@ Agent 编辑页 → 运行设置提供“模型思考模式”：`auto`（跟随
 | 历史 `timed_out / queue_timeout` | 对应 Run 保存的排队期限、Worker 在线状态及排队积压。 | 当前 AG-UI 入口不开放自定义排队预算；先核对历史运行和 Worker 状态。单次模型时限仅在模型调用时生效。 |
 | `execution_timeout` 或旧整轮超时记录 | 是否为历史记录、内部执行调用方显式传入的时限。 | 当前默认对话无整轮总倒计时，旧 `RUN_EXECUTION_TIMEOUT_SECONDS` 不控制新对话；不要据此反复增加无效环境变量。 |
 
-当前可直接核对的实现位置：`app/core/config.py`、`app/schemas/agent.py`、`app/schemas/provider.py`、`app/schemas/runtime_limits.py`、`app/services/call_timeouts.py`、`app/services/model_adapter.py`、`app/services/session_models.py`、`app/services/run_manager.py` 与 `app/services/run_executor.py`。本文中的建议用于选择可解释的配置，不保证供应商、网络、工具契约或模型生成必定成功。
+当前可直接核对的实现位置：`app/core/config.py`、`app/schemas/agent.py`、`app/schemas/provider.py`、`app/schemas/runtime_limits.py`、`app/services/call_timeouts.py`、`app/services/model_adapter.py`、`app/services/session_models.py`、`app/services/run_manager.py`、`app/services/run_event_stream.py` 与 `app/services/run_executor.py`。本文中的建议用于选择可解释的配置，不保证供应商、网络、工具契约或模型生成必定成功。
 
 ## 工作区整轮模型额度
 
