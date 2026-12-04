@@ -18,7 +18,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.api.v1 import skill_packages as package_api
+from app.services import skill_packages as packages, skill_publish
 from app.core.enums import Visibility
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
@@ -257,7 +257,7 @@ def test_script_verification_uses_whole_package_and_fixed_run(tmp_path, monkeypa
                 calls.append(options)
                 return '{"valid":true}'
 
-            monkeypatch.setattr(package_api, "run_script", sandbox)
+            monkeypatch.setattr(skill_publish, "run_script", sandbox)
             identifier = await create(client)
             prefix = f"/api/v1/skills/{identifier}"
             response = await client.put(
@@ -786,5 +786,74 @@ def test_managed_script_resources_reuses_content_hash_readonly_directory(tmp_pat
                 second = await managed_script_resources(db, "cached-run", 1, tool, version)
                 assert second["package_dir"] == first["package_dir"]
                 assert reads == first_reads
+
+    asyncio.run(exercise())
+
+
+def test_skill_routers_have_no_cross_router_imports() -> None:
+    """Skill 路由模块之间禁止互相导入或引用私有函数。"""
+    import ast
+
+    root = Path(__file__).resolve().parents[1] / "app" / "api" / "v1"
+    for filename in ("skills.py", "skill_packages.py"):
+        tree = ast.parse((root / filename).read_text(encoding="utf-8"), filename=filename)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith("app.api"), f"{filename} imports {alias.name}"
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert not node.module.startswith("app.api"), f"{filename} imports {node.module}"
+
+
+def test_skill_access_and_publish_service_layer_direct(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """不经 HTTP 层即可直接复用 skill_access 与 skill_publish 服务能力。"""
+    from app.schemas.skill_package import SkillDraftUpdateIn
+    from app.services import skill_access
+
+    root = tmp_path / "service-resources"
+    root.mkdir()
+    monkeypatch.setattr(packages, "artifact_root", lambda: root)
+
+    async def exercise() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'service_layer.db'}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+            async with sessions.begin() as db:
+                db.add_all(
+                    [
+                        Admin(id=1, username="svc-owner", password="x", status=1, is_deleted=0),
+                        Admin(id=2, username="svc-other", password="x", status=1, is_deleted=0),
+                    ],
+                )
+            async with sessions() as db:
+                created = await skill_publish.create_skill_package(db, 1, "svc-skill", "直接服务层测试")
+                assert created.current_version == 0
+                await skill_publish.save_skill_draft(
+                    db,
+                    created.id,
+                    1,
+                    SkillDraftUpdateIn(
+                        expected_revision=1,
+                        visibility=Visibility.PUBLIC,
+                        files={"references/guide.md": "hello"},
+                    ),
+                )
+                report = await skill_publish.validate_skill_draft(db, created.id, 1, 2)
+                assert report["valid"]
+                published = await skill_publish.publish_skill_draft(db, created.id, 1, 2)
+                assert published.current_version == 1
+                visible = await skill_access.get_visible_skill(db, created.id, 2)
+                assert visible.id == created.id
+                listed = await skill_access.list_visible_skills(db, 2)
+                assert [item.id for item in listed] == [created.id]
+                filename, payload = await skill_access.build_skill_export_zip(db, created.id, None, 2)
+                assert filename == "svc-skill.zip"
+                assert "references/guide.md" in packages.unpack_package(payload)
+                await skill_access.delete_owned_skill(db, created.id, 1)
+                assert await skill_access.list_visible_skills(db, 2) == []
+        finally:
+            await engine.dispose()
 
     asyncio.run(exercise())
