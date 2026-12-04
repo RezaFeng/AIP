@@ -6,6 +6,7 @@
 """为用户声明的 Python 依赖准备可复用、只读且固定版本的运行环境。"""
 
 import asyncio
+from collections import OrderedDict
 import hashlib
 import json
 import os
@@ -29,7 +30,11 @@ from app.models.tool import UserTool, UserToolVersion
 from app.services.tool_resources import (
     BUILD_RESERVATION_BYTES,
     ToolStorageCapacityError,
-    managed_workspace,
+    async_managed_workspace,
+    cache_verified_image,
+    clear_verified_image_cache,
+    invalidate_verified_image,
+    is_verified_image_cached,
     mark_resource_directory,
     resource_labels,
 )
@@ -38,6 +43,8 @@ from app.services.script_sandbox import ScriptEnvironment, SandboxConfigurationE
 
 MAX_ENVIRONMENT_BYTES = 512 * 1024 * 1024
 MAX_ENVIRONMENT_FILES = 20000
+_MAX_ENV_CACHE_ENTRIES = 256
+_VERIFIED_ENV_CACHE: OrderedDict[str, tuple[tuple[int, int, int], str]] = OrderedDict()
 ENVIRONMENT_FIELDS = (
     "environment_state",
     "environment_spec_hash",
@@ -161,13 +168,65 @@ def _file_manifest(root: Path) -> list[dict]:
     return manifest
 
 
+def clear_environment_verify_cache() -> None:
+    """清空进程内环境校验和固定镜像检查缓存。"""
+    _VERIFIED_ENV_CACHE.clear()
+    clear_verified_image_cache()
+
+
+def _environment_signature(root: Path) -> tuple[int, int, int, int]:
+    """仅统计目录树元信息，不读取文件内容以快速感知任意增删改。"""
+    stat_root = root.stat()
+    count = 0
+    total_bytes = 0
+    max_mtime_ns = stat_root.st_mtime_ns
+    max_ctime_ns = stat_root.st_ctime_ns
+    for current, dirs, files in os.walk(root, followlinks=False):
+        current_path = Path(current)
+        for name in dirs:
+            entry = current_path / name
+            if entry.is_symlink():
+                raise EnvironmentBuildError(ToolEnvironmentFailure.INVALID_ARTIFACT)
+            info = entry.lstat()
+            if info.st_mtime_ns > max_mtime_ns:
+                max_mtime_ns = info.st_mtime_ns
+            if info.st_ctime_ns > max_ctime_ns:
+                max_ctime_ns = info.st_ctime_ns
+        for name in files:
+            entry = current_path / name
+            if entry.is_symlink():
+                raise EnvironmentBuildError(ToolEnvironmentFailure.INVALID_ARTIFACT)
+            info = entry.lstat()
+            count += 1
+            total_bytes += info.st_size
+            if info.st_mtime_ns > max_mtime_ns:
+                max_mtime_ns = info.st_mtime_ns
+            if info.st_ctime_ns > max_ctime_ns:
+                max_ctime_ns = info.st_ctime_ns
+    return count, total_bytes, max_mtime_ns, max_ctime_ns
+
+
 def _verify_environment(key: str, manifest: list[dict]) -> Path:
     """确认缓存目录完整且未被替换后返回可只读挂载的目录。"""
     if re.fullmatch(r"[a-f0-9]{64}", key or "") is None or not isinstance(manifest, list):
         raise EnvironmentBuildError(ToolEnvironmentFailure.INVALID_ARTIFACT)
     path = environment_root() / key
-    if path.is_symlink() or not path.is_dir() or _file_manifest(path) != manifest:
+    if path.is_symlink() or not path.is_dir():
+        _VERIFIED_ENV_CACHE.pop(key, None)
         raise EnvironmentBuildError(ToolEnvironmentFailure.INVALID_ARTIFACT)
+    signature = _environment_signature(path)
+    manifest_digest = hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    cached = _VERIFIED_ENV_CACHE.get(key)
+    if cached == (signature, manifest_digest):
+        _VERIFIED_ENV_CACHE.move_to_end(key)
+        return path
+    if _file_manifest(path) != manifest:
+        _VERIFIED_ENV_CACHE.pop(key, None)
+        raise EnvironmentBuildError(ToolEnvironmentFailure.INVALID_ARTIFACT)
+    _VERIFIED_ENV_CACHE[key] = (signature, manifest_digest)
+    _VERIFIED_ENV_CACHE.move_to_end(key)
+    while len(_VERIFIED_ENV_CACHE) > _MAX_ENV_CACHE_ENTRIES:
+        _VERIFIED_ENV_CACHE.popitem(last=False)
     return path
 
 
@@ -211,10 +270,14 @@ async def require_script_environment(version: UserToolVersion) -> ScriptEnvironm
             site = await asyncio.to_thread(_verify_environment, version.environment_key, version.environment_manifest)
     except (EnvironmentBuildError, OSError) as exc:
         raise SandboxConfigurationError("依赖环境缺失或校验失败，请重新准备环境") from exc
+    if is_verified_image_cached(version.environment_image):
+        return ScriptEnvironment(version.environment_image, site)
     try:
         await _docker_output("image", "inspect", version.environment_image)
     except (EnvironmentBuildError, OSError, TimeoutError) as exc:
+        invalidate_verified_image(version.environment_image)
         raise SandboxConfigurationError("当前 Tool 版本固定的沙箱镜像不可用，请恢复原镜像，或重新准备环境、试运行并绑定新版本") from exc
+    cache_verified_image(version.environment_image)
     return ScriptEnvironment(version.environment_image, site)
 
 
@@ -413,7 +476,7 @@ async def _build_environment(requirements: list[str], image: str, spec_hash: str
     """先获取 wheel，再在禁网容器中按完整哈希锁安装并保存只读缓存。"""
     config = get_config()
     root = environment_root()
-    with managed_workspace(root, "build-", config.SCRIPT_DEPENDENCY_BUILD_TIMEOUT_SECONDS, reserve_bytes=BUILD_RESERVATION_BYTES) as directory:
+    async with async_managed_workspace(root, "build-", config.SCRIPT_DEPENDENCY_BUILD_TIMEOUT_SECONDS, reserve_bytes=BUILD_RESERVATION_BYTES) as directory:
         stage = Path(directory)
         wheels, site = stage / "wheels", stage / "site"
         wheels.mkdir(mode=0o777)

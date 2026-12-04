@@ -186,6 +186,7 @@ def test_dependency_free_versions_pin_once_and_never_follow_mutable_tag(tmp_path
         try:
             async with sessions() as db:
                 for index, language in enumerate((ScriptLanguage.PYTHON, ScriptLanguage.BASH), start=1):
+                    tool_environments.clear_environment_verify_cache()
                     version = UserToolVersion(
                         tool_id=index,
                         version=1,
@@ -569,3 +570,71 @@ def test_cleanup_rejects_older_execution_protocol_in_other_deployment(monkeypatc
     with pytest.raises(ValueError, match="版本不兼容"):
         deploy.prune_sandbox_images("sandbox:1", compose=["docker", "compose"])
     assert not any(command[:2] == ["docker", "image"] for command in calls)
+
+
+def test_require_script_environment_caches_image_inspect_and_invalidates_on_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """固定 sha256 镜像 inspect 结果在有效期内复用，镜像失效后重新检查并报错。"""
+    inspects = []
+    present = True
+
+    async def docker_output(*args):
+        inspects.append(args)
+        if not present:
+            raise tool_environments.EnvironmentBuildError(tool_environments.ToolEnvironmentFailure.IMAGE_UNAVAILABLE)
+        return b"[]"
+
+    monkeypatch.setattr(tool_environments, "_docker_output", docker_output)
+    tool_environments.clear_environment_verify_cache()
+    version = UserToolVersion(
+        tool_id=1,
+        version=1,
+        content_hash="a" * 64,
+        input_schema={},
+        effect=ToolEffect.READ,
+        requires_approval=False,
+        requirements=[],
+        environment_state=ToolEnvironmentState.NOT_REQUIRED,
+        environment_image=CURRENT,
+        script_language=ScriptLanguage.PYTHON,
+        source_code="print('{}')",
+        verified=True,
+    )
+
+    async def exercise() -> None:
+        nonlocal present
+        first = await tool_environments.require_script_environment(version)
+        second = await tool_environments.require_script_environment(version)
+        assert first.image == CURRENT and second.image == CURRENT
+        assert len(inspects) == 1
+        present = False
+        tool_environments.invalidate_verified_image(CURRENT)
+        with pytest.raises(SandboxConfigurationError):
+            await tool_environments.require_script_environment(version)
+        assert len(inspects) == 2
+
+    asyncio.run(exercise())
+
+
+def test_async_managed_workspace_runs_blocking_io_in_thread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """工作区目录加锁、容量检查与清理均通过 asyncio.to_thread 执行，不阻塞事件循环。"""
+    from app.services import tool_resources
+
+    monkeypatch.setattr(get_config(), "SCRIPT_DEPENDENCY_STORAGE_DIR", str(tmp_path / "deps"))
+    thread_calls = []
+    original_to_thread = asyncio.to_thread
+
+    async def spy_to_thread(func, /, *args, **kwargs):
+        thread_calls.append(getattr(func, "__name__", str(func)))
+        return await original_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(tool_resources.asyncio, "to_thread", spy_to_thread)
+
+    async def exercise() -> None:
+        created_path: Path | None = None
+        async with tool_resources.async_managed_workspace(tmp_path / "sandbox", "run-", 10) as directory:
+            created_path = Path(directory)
+            assert created_path.is_dir()
+        assert created_path is not None and not created_path.exists()
+        assert len(thread_calls) >= 2
+
+    asyncio.run(exercise())

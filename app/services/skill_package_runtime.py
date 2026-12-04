@@ -5,7 +5,12 @@
 
 """Skill 包资源与现有 Agent、Tool 和 Run 执行链路的授权边界。"""
 
+import asyncio
 import json
+import os
+import re
+from pathlib import Path
+from uuid import uuid4
 
 from sqlalchemy import select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,7 +20,10 @@ from app.core.enums import ToolCallability, Visibility
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
 from app.models.skill_package import SkillScript
 from app.models.tool import RunTool, UserTool, UserToolVersion
-from app.services.skill_packages import execution_config, read_resource
+from app.services import script_sandbox
+from app.services.skill_packages import MAX_PACKAGE_BYTES, MAX_PACKAGE_FILES, execution_config, read_resource
+from app.services.skills import package_path
+from app.services.tool_resources import _remove_tree
 from app.services.user_tools import model_tool_name
 
 
@@ -93,6 +101,61 @@ async def snapshot_skill_scripts(db: AsyncSession, run_id: str, agent_id: int, a
     await require_dependencies(db, versions, verified_tools)
 
 
+def _package_cache_dir(content_hash: str) -> Path:
+    """解析按包内容摘要隔离的只读缓存目录。"""
+    if re.fullmatch(r"[a-f0-9]{64}", content_hash or "") is None:
+        raise ValueError("Skill 包摘要无效")
+    return script_sandbox.SANDBOX_ROOT / "packages" / content_hash
+
+
+def _has_cached_package(target: Path, entrypoint: str, expected_source: bytes) -> bool:
+    """检查目标只读包缓存目录是否存在且脚本入口字节一致。"""
+    if target.is_symlink() or not target.is_dir():
+        return False
+    entry = target / package_path(entrypoint)
+    if entry.is_symlink() or not entry.is_file():
+        return False
+    if entry.read_bytes() != expected_source:
+        return False
+    os.utime(target, None)
+    return True
+
+
+def materialize_package_dir(content_hash: str, package_files: dict[str, bytes], entrypoint: str, source: str) -> Path:
+    """在同文件系统下无锁原子发布只读包缓存目录，避免每次调用写盘。"""
+    clean_entry = package_path(entrypoint)
+    expected = source.encode("utf-8")
+    if not clean_entry.startswith("scripts/") or package_files.get(clean_entry) != expected:
+        raise ValueError("包内脚本入口与固定版本不一致")
+    if len(package_files) > MAX_PACKAGE_FILES or sum(map(len, package_files.values())) > MAX_PACKAGE_BYTES:
+        raise ValueError("脚本资源包超过限制")
+    target = _package_cache_dir(content_hash)
+    if _has_cached_package(target, clean_entry, expected):
+        return target
+    packages_root = target.parent
+    packages_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    staging = packages_root / f".tmp-{uuid4().hex}"
+    staging.mkdir(mode=0o755)
+    try:
+        for rel_path, raw in package_files.items():
+            dest = staging / package_path(rel_path)
+            dest.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+            dest.write_bytes(raw)
+            os.chmod(dest, 0o444)
+        for root_dir, _, _ in os.walk(staging, topdown=False):
+            os.chmod(root_dir, 0o555)
+        try:
+            os.rename(staging, target)
+        except OSError:
+            if _has_cached_package(target, clean_entry, expected):
+                return target
+            raise
+        return target
+    finally:
+        if staging.exists():
+            _remove_tree(staging)
+
+
 async def managed_script_resources(
     db: AsyncSession,
     run_id: str,
@@ -102,7 +165,7 @@ async def managed_script_resources(
     *,
     read_files: bool = True,
 ) -> dict:
-    """复核 Skill 当前授权和 Run 固定包，只读取该包的资源与脚本入口。"""
+    """复核 Skill 当前授权和 Run 固定包，只读取或复用该包的只读缓存目录。"""
     skill = await db.get(Skill, tool.skill_id)
     row = await db.scalar(select(RunSkill).where(RunSkill.run_id == run_id, RunSkill.skill_id == tool.skill_id))
     if skill is None or skill.is_deleted or not skill.enabled or (skill.owner_id != actor_id and skill.visibility != Visibility.PUBLIC) or row is None:
@@ -120,10 +183,18 @@ async def managed_script_resources(
         raise CustomException(status_code=409, custom_code=10005, detail="Skill 脚本与固定包版本不一致")
     if not read_files:
         return {}
+    target = _package_cache_dir(fixed.content_hash)
+    expected = version.source_code.encode("utf-8")
+    if await asyncio.to_thread(_has_cached_package, target, binding.path, expected):
+        return {
+            "package_dir": target,
+            "entrypoint": binding.path,
+        }
     entries = {entry["path"]: entry for entry in fixed.manifest if entry.get("package_file")}
     resources = {path: await read_resource(db, skill.owner_id, entry) for path, entry in entries.items()}
+    package_dir = await asyncio.to_thread(materialize_package_dir, fixed.content_hash, resources, binding.path, version.source_code)
     return {
-        "package_files": resources,
+        "package_dir": package_dir,
         "entrypoint": binding.path,
     }
 

@@ -331,12 +331,14 @@ def test_dependency_api_offline_prepare_test_cache_and_versioning(tmp_path: Path
                     assert json.loads(await run_script("python", payload["source_code"], {}, 10, environment=environment))["value"] == 42
                     with pytest.raises(ValueError, match="脚本执行失败"):
                         await run_script("python", "import socket; socket.create_connection(('1.1.1.1',80),timeout=1)", {}, 10, environment=environment)
+                    (environment.site / "yp_demo.py").unlink()
                     (environment.site / "yp_demo.py").write_text("VALUE = 123", encoding="utf-8")
                     with pytest.raises(SandboxConfigurationError, match="校验失败"):
                         await require_script_environment(old)
                     current_environment = await require_script_environment(current)
                     old_key = current.environment_key
                     old_lock = list(current.environment_lock)
+                    (current_environment.site / "yp_demo.py").unlink()
                     (current_environment.site / "yp_demo.py").write_text("VALUE = 999", encoding="utf-8")
                 broken = await client.post(
                     f"/api/v1/tools/{tool_id}/test",
@@ -723,3 +725,54 @@ def test_preparation_cancellation_removes_containers_and_network(tmp_path: Path,
             await tool_environments._docker_output("network", "inspect", networks[0])
 
     asyncio.run(exercise())
+
+
+def test_verify_environment_caches_by_key_and_mtime_and_invalidates_on_change(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """环境校验按 environment_key 与目录 mtime 缓存，目录变更或被替换为符号链接时立即失效。"""
+    config = get_config()
+    env_root = tmp_path / "envs"
+    monkeypatch.setattr(config, "SCRIPT_DEPENDENCY_STORAGE_DIR", str(env_root))
+    key = "a" * 64
+    env_dir = env_root / key
+    env_dir.mkdir(parents=True)
+    mod_file = env_dir / "mod.py"
+    mod_file.write_text("VALUE = 1\n", encoding="utf-8")
+    manifest = tool_environments._file_manifest(env_dir)
+
+    tool_environments.clear_environment_verify_cache()
+    calls = 0
+    original_manifest = tool_environments._file_manifest
+
+    def counted_manifest(root: Path) -> list[dict]:
+        nonlocal calls
+        calls += 1
+        return original_manifest(root)
+
+    monkeypatch.setattr(tool_environments, "_file_manifest", counted_manifest)
+    assert tool_environments._verify_environment(key, manifest) == env_dir.resolve()
+    assert calls == 1
+    assert tool_environments._verify_environment(key, manifest) == env_dir.resolve()
+    assert calls == 1
+
+    extra = env_dir / "tampered.py"
+    extra.write_text("VALUE = 2\n", encoding="utf-8")
+    with pytest.raises(tool_environments.EnvironmentBuildError):
+        tool_environments._verify_environment(key, manifest)
+    assert calls == 2
+
+    extra.unlink()
+    os.utime(env_dir, (1, 1))
+    assert tool_environments._verify_environment(key, manifest) == env_dir.resolve()
+    assert calls == 3
+
+    mod_file.write_text("VALUE = 9\n", encoding="utf-8")
+    with pytest.raises(tool_environments.EnvironmentBuildError):
+        tool_environments._verify_environment(key, manifest)
+    assert calls == 4
+
+    shutil.rmtree(env_dir)
+    real_other = tmp_path / "other"
+    real_other.mkdir()
+    env_dir.symlink_to(real_other)
+    with pytest.raises(tool_environments.EnvironmentBuildError):
+        tool_environments._verify_environment(key, manifest)

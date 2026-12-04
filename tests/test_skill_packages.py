@@ -307,7 +307,7 @@ def test_script_verification_uses_whole_package_and_fixed_run(tmp_path, monkeypa
                 version = await db.scalar(select(UserToolVersion))
                 resources = await managed_script_resources(db, "script-run", 1, tool, version)
                 assert resources["entrypoint"] == "scripts/validate.py"
-                assert resources["package_files"]["references/policy.md"] == b"v1"
+                assert (resources["package_dir"] / "references/policy.md").read_bytes() == b"v1"
                 assert (await db.scalar(select(RunTool))).content_hash == version.content_hash
                 tool_id = tool.id
             catalog = await client.get("/api/v1/tools/catalog")
@@ -722,5 +722,69 @@ def test_invalid_template_syntax_is_a_publish_blocker_not_server_error(tmp_path,
             ).status_code == 409
             async with sessions() as db:
                 assert await db.scalar(select(SkillVersion).where(SkillVersion.skill_id == identifier)) is None
+
+    asyncio.run(exercise())
+
+
+def test_managed_script_resources_reuses_content_hash_readonly_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """包资源按 content_hash 落成只读共享目录，后续调用直接复用且不重复读取资源存储。"""
+    from app.services import script_sandbox, skill_package_runtime
+
+    monkeypatch.setattr(script_sandbox, "SANDBOX_ROOT", tmp_path / "sandbox")
+
+    async def exercise() -> None:
+        async with isolated(tmp_path, monkeypatch) as (client, sessions, _):
+            identifier = await create(client, "cached-pkg")
+            prefix = f"/api/v1/skills/{identifier}"
+            source = "import json\nprint(json.dumps({'ok': True}))\n"
+            assert (
+                await client.put(
+                    prefix + "/draft",
+                    json={
+                        "expected_revision": 1,
+                        "files": {
+                            "scripts/check.py": source,
+                            "references/data.txt": "hello",
+                            "y-point.yaml": "scripts:\n  scripts/check.py:\n    input_schema:\n      type: object\n      properties: {}\n",
+                        },
+                    },
+                )
+            ).status_code == 200
+            assert (
+                await client.post(
+                    prefix + "/draft/scripts/prepare",
+                    json={"expected_revision": 2, "path": "scripts/check.py", "arguments": {}},
+                )
+            ).status_code == 200
+            async with sessions.begin() as db:
+                version_row = await db.scalar(select(UserToolVersion))
+                version_row.verified = True
+                version_row.environment_image = "sha256:" + "a" * 64
+            assert (await client.post(prefix + "/draft/publish", json={"expected_revision": 2})).status_code == 201
+            async with sessions.begin() as db:
+                row = AgentSkill(agent_id=77, skill_id=identifier, skill_version=1)
+                await snapshot_skill_scripts(db, "cached-run", 77, 1, [row])
+                db.add(RunSkill(run_id="cached-run", skill_id=identifier, skill_version=1))
+
+            reads = 0
+            original_read = skill_package_runtime.read_resource
+
+            async def counted_read(db, owner_id, entry):
+                nonlocal reads
+                reads += 1
+                return await original_read(db, owner_id, entry)
+
+            monkeypatch.setattr(skill_package_runtime, "read_resource", counted_read)
+            async with sessions() as db:
+                tool = await db.scalar(select(UserTool))
+                version = await db.scalar(select(UserToolVersion))
+                first = await managed_script_resources(db, "cached-run", 1, tool, version)
+                first_reads = reads
+                assert first_reads >= 3
+                assert first["package_dir"].is_dir()
+                assert (first["package_dir"] / "references/data.txt").read_bytes() == b"hello"
+                second = await managed_script_resources(db, "cached-run", 1, tool, version)
+                assert second["package_dir"] == first["package_dir"]
+                assert reads == first_reads
 
     asyncio.run(exercise())

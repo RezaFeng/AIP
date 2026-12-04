@@ -6,6 +6,7 @@
 """核对工具临时资源、应用容量预留及历史环境引用，避免强杀后残留。"""
 
 import asyncio
+from collections import OrderedDict
 import fcntl
 import hashlib
 import json
@@ -14,7 +15,7 @@ import re
 import shutil
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
 from loguru import logger
@@ -30,6 +31,38 @@ from app.models.tool_execution import ToolExecutionLease
 
 BUILD_RESERVATION_BYTES = 512 * 1024 * 1024
 RESOURCE_MARKER = ".yp-resource.json"
+_MAX_IMAGE_CACHE_ENTRIES = 256
+_IMAGE_CACHE_TTL_SECONDS = 60.0
+_VERIFIED_IMAGE_CACHE: OrderedDict[str, float] = OrderedDict()
+
+
+def is_verified_image_cached(image: str) -> bool:
+    """检查固定镜像标识是否在短期本地校验缓存内。"""
+    now = time.monotonic()
+    expires = _VERIFIED_IMAGE_CACHE.get(image)
+    if expires is None or expires <= now:
+        _VERIFIED_IMAGE_CACHE.pop(image, None)
+        return False
+    _VERIFIED_IMAGE_CACHE.move_to_end(image)
+    return True
+
+
+def cache_verified_image(image: str) -> None:
+    """记录近期已通过 inspect 的固定镜像标识。"""
+    _VERIFIED_IMAGE_CACHE[image] = time.monotonic() + _IMAGE_CACHE_TTL_SECONDS
+    _VERIFIED_IMAGE_CACHE.move_to_end(image)
+    while len(_VERIFIED_IMAGE_CACHE) > _MAX_IMAGE_CACHE_ENTRIES:
+        _VERIFIED_IMAGE_CACHE.popitem(last=False)
+
+
+def invalidate_verified_image(image: str) -> None:
+    """沙箱镜像丢失时移除进程内短缓存，强制下次重新校验。"""
+    _VERIFIED_IMAGE_CACHE.pop(image, None)
+
+
+def clear_verified_image_cache() -> None:
+    """清空进程内镜像校验缓存。"""
+    _VERIFIED_IMAGE_CACHE.clear()
 
 
 class ToolStorageCapacityError(ValueError):
@@ -112,13 +145,17 @@ def mark_resource_directory(directory: Path, timeout_seconds: int, *, reserve_by
     )
 
 
-@contextmanager
-def managed_workspace(root: Path, prefix: str, timeout_seconds: int, *, reserve_bytes: int = 0, mcp_run_id: str | None = None):
-    """在共享文件锁下预留最坏构建空间，所有退出路径清除本轮目录。"""
+def _acquire_workspace(
+    root: Path,
+    prefix: str,
+    timeout_seconds: int,
+    reserve_bytes: int,
+    mcp_run_id: str | None,
+) -> str:
+    """在共享文件锁下校验配额并创建带过期标记的工作目录。"""
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock_path = dependency_root() / ".capacity.lock"
     lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    directory = None
     with lock_path.open("a+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if reserve_bytes:
@@ -128,10 +165,41 @@ def managed_workspace(root: Path, prefix: str, timeout_seconds: int, *, reserve_
                 raise ToolStorageCapacityError("依赖存储容量不足，请联系维护者清理未引用资源或扩容")
         directory = Path(tempfile.mkdtemp(prefix=prefix, dir=root))
         mark_resource_directory(directory, timeout_seconds, reserve_bytes=reserve_bytes, mcp_run_id=mcp_run_id)
+    return str(directory)
+
+
+def _remove_tree(path: Path) -> None:
+    """移除可能含只读权限的工作区或包缓存目录。"""
+
+    def _make_writable(func, target_path, _exc) -> None:
+        parent = Path(target_path).parent
+        if parent.exists():
+            os.chmod(parent, 0o700)
+        if Path(target_path).exists():
+            os.chmod(target_path, 0o700 if Path(target_path).is_dir() else 0o600)
+        func(target_path)
+
+    shutil.rmtree(path, onexc=_make_writable)
+
+
+@contextmanager
+def managed_workspace(root: Path, prefix: str, timeout_seconds: int, *, reserve_bytes: int = 0, mcp_run_id: str | None = None):
+    """在共享文件锁下预留最坏构建空间，所有退出路径清除本轮目录。"""
+    directory = _acquire_workspace(root, prefix, timeout_seconds, reserve_bytes, mcp_run_id)
     try:
-        yield str(directory)
+        yield directory
     finally:
-        shutil.rmtree(directory)
+        _remove_tree(Path(directory))
+
+
+@asynccontextmanager
+async def async_managed_workspace(root: Path, prefix: str, timeout_seconds: int, *, reserve_bytes: int = 0, mcp_run_id: str | None = None):
+    """在线程中执行文件锁、容量核查与目录清理，避免阻塞异步事件循环。"""
+    directory = await asyncio.to_thread(_acquire_workspace, root, prefix, timeout_seconds, reserve_bytes, mcp_run_id)
+    try:
+        yield directory
+    finally:
+        await asyncio.to_thread(_remove_tree, Path(directory))
 
 
 async def _docker_metadata(*arguments: str, missing_ok: bool = False) -> bytes:
@@ -177,7 +245,17 @@ def _prune_directories(referenced: set[str], active_lease: bool, scope: str, cut
                 except (ValueError, KeyError, OSError, TypeError):
                     continue
                 if expired and not active_lease:
-                    shutil.rmtree(path)
+                    _remove_tree(path)
+                    removed += 1
+        packages_dir = sandbox_root / "packages"
+        if packages_dir.is_dir() and not packages_dir.is_symlink() and not active_lease:
+            for path in packages_dir.iterdir():
+                if path.is_symlink() or not path.is_dir():
+                    continue
+                if re.fullmatch(r"[a-f0-9]{64}", path.name) is None and not path.name.startswith(".tmp-"):
+                    continue
+                if path.stat().st_mtime < cutoff:
+                    _remove_tree(path)
                     removed += 1
     return removed
 
