@@ -8,8 +8,9 @@
 import asyncio
 import json
 import re
+import unicodedata
 from datetime import timedelta
-from decimal import Decimal, localcontext
+from decimal import Decimal, InvalidOperation, localcontext
 from uuid import UUID, uuid4, uuid5
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -43,6 +44,51 @@ FOLLOWUP_TOOL = "request_workspace_evidence"
 MAX_MEMBER_MODEL_CALLS = 12
 MAX_MEMBER_TOOL_CALLS = 16
 RECONCILIATION_FIELDS = ("metric", "period", "unit", "scope", "value")
+_CURRENCY_ALIASES = {
+    "USD": "USD",
+    "US$": "USD",
+    "$": "USD",
+    "美元": "USD",
+    "EUR": "EUR",
+    "€": "EUR",
+    "欧元": "EUR",
+    "HKD": "HKD",
+    "HK$": "HKD",
+    "港元": "HKD",
+    "港币": "HKD",
+    "JPY": "JPY",
+    "日元": "JPY",
+    "CNY": "CNY",
+    "RMB": "CNY",
+    "人民币元": "CNY",
+    "人民币": "CNY",
+    "¥": "CNY",
+    "元": "CNY",
+}
+_SCALE_FACTORS = {
+    "亿": Decimal("100000000"),
+    "千万": Decimal("10000000"),
+    "百万": Decimal("1000000"),
+    "十万": Decimal("100000"),
+    "万": Decimal("10000"),
+    "千": Decimal("1000"),
+    "百": Decimal("100"),
+}
+_CURRENCY_TOKEN_PATTERN = r"USD|US\$|美元|EUR|€|欧元|HKD|HK\$|港元|港币|JPY|日元|CNY|RMB|人民币元|人民币|¥|元|\$"
+_SCALE_TOKEN_PATTERN = r"千万|百万|十万|亿|万|千|百"
+_CURRENCY_TOKEN_RE = re.compile(rf"({_CURRENCY_TOKEN_PATTERN})", re.IGNORECASE)
+_SCALE_TOKEN_RE = re.compile(rf"({_SCALE_TOKEN_PATTERN})")
+_VALUE_BODY_RE = re.compile(
+    rf"^(?:(?P<pre_cur>{_CURRENCY_TOKEN_PATTERN})\s*)?"
+    rf"(?P<sign>[+-])?\s*"
+    rf"(?:(?P<mid_cur>{_CURRENCY_TOKEN_PATTERN})\s*)?"
+    rf"(?P<number>(?:\d{{1,3}}(?:,\d{{3}})+|\d{{1,20}})(?:\.\d{{1,12}})?)"
+    rf"(?:\s*(?:(?P<pct>%)|(?P<scale>{_SCALE_TOKEN_PATTERN})?\s*(?P<suf_cur>{_CURRENCY_TOKEN_PATTERN})?))?$",
+    re.IGNORECASE,
+)
+_QUARTER_MAP = {"1": "1", "一": "1", "2": "2", "二": "2", "3": "3", "三": "3", "4": "4", "四": "4"}
+_PERCENT_ALIASES = {"%", "pct", "percent", "百分比", "百分率"}
+_GENERIC_UNIT_PLACEHOLDERS = {"", "-", "/"}
 
 
 async def workspace_runs(db: AsyncSession, thread_id: str, owner_id: int, turn: int, *, lock: bool = False) -> list[AgentRun]:
@@ -282,70 +328,352 @@ async def summary_sources(db: AsyncSession, dispatch: WorkspaceDispatch, owner_i
     return sources, missing
 
 
-def workspace_reconciliation_records(sources: list[dict]) -> list[dict]:
-    """提取成员提交的原值记录并关联原交付，兼容历史六列表达。"""
-    records = []
+def _normalize_text(value: str) -> str:
+    """做 NFKC 归一化并折叠空白字符。"""
+    return " ".join(unicodedata.normalize("NFKC", value).split())
+
+
+def _format_decimal(value: Decimal) -> str:
+    """将高精度十进制数格式化为无科学计数法且去尾零的字符串。"""
+    if value == 0:
+        return "0"
+    text = format(value, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text
+
+
+def _canonical_currency(token: str) -> str:
+    """将常见币种别名与符号映射为统一 ISO 币种代码。"""
+    return _CURRENCY_ALIASES.get(token.upper(), _CURRENCY_ALIASES.get(token, token))
+
+
+def _normalize_period(period: str) -> str:
+    """归一化日、月、季度、半年与年度期间表达。"""
+    text = _normalize_text(period)
+    if not text:
+        return ""
+    if match := re.fullmatch(
+        r"((?:19|20)\d{2})\s*[-/.年]\s*(0?[1-9]|1[0-2])\s*[-/.月]\s*(0?[1-9]|[12]\d|3[01])\s*日?",
+        text,
+    ):
+        year, month, day = match.groups()
+        return f"{int(year):04d}-{int(month):02d}-{int(day):02d}"
+    if match := re.fullmatch(r"((?:19|20)\d{2})\s*[-/.年]\s*(0?[1-9]|1[0-2])\s*月?", text):
+        year, month = match.groups()
+        return f"{int(year):04d}-{int(month):02d}"
+    if match := re.fullmatch(r"((?:19|20)\d{2})(0[1-9]|1[0-2])", text):
+        year, month = match.groups()
+        return f"{int(year):04d}-{int(month):02d}"
+    if match := re.fullmatch(
+        r"((?:19|20)\d{2})\s*[-/.年]?\s*(?:Q([1-4])|第?([一二三四1-4])季度?)",
+        text,
+        re.IGNORECASE,
+    ):
+        year, q_alpha, q_cn = match.groups()
+        return f"{int(year):04d}-Q{_QUARTER_MAP[q_alpha or q_cn]}"
+    if match := re.fullmatch(
+        r"((?:19|20)\d{2})\s*[-/.年]?\s*(?:H([12])|(上|下)半年)",
+        text,
+        re.IGNORECASE,
+    ):
+        year, half_num, half_cn = match.groups()
+        half = half_num if half_num else ("1" if half_cn == "上" else "2")
+        return f"{int(year):04d}-H{half}"
+    if match := re.fullmatch(r"((?:19|20)\d{2})(?:\s*年度?)?", text):
+        return f"{int(match.group(1)):04d}"
+    return text
+
+
+def _normalize_unit(unit: str) -> tuple[str, Decimal]:
+    """归一化单位表达并提取单位自带的量级倍率。"""
+    text = _normalize_text(unit)
+    if not text:
+        return "", Decimal("1")
+    if text.lower() in _PERCENT_ALIASES:
+        return "%", Decimal("1")
+    currencies = {_canonical_currency(token) for token in _CURRENCY_TOKEN_RE.findall(text)}
+    scales = _SCALE_TOKEN_RE.findall(text)
+    if len(currencies) == 1 and len(scales) <= 1:
+        remainder = _CURRENCY_TOKEN_RE.sub("", text)
+        remainder = _SCALE_TOKEN_RE.sub("", remainder)
+        remainder = re.sub(r"[()\[\]/\s·]+", "", remainder)
+        if not remainder:
+            scale = _SCALE_FACTORS[scales[0]] if scales else Decimal("1")
+            return next(iter(currencies)), scale
+    if not currencies and len(scales) == 1:
+        if match := re.fullmatch(rf"({_SCALE_TOKEN_PATTERN})\s*(单|笔|件|人|个|次|台|套|条)", text):
+            scale_word, count_unit = match.groups()
+            return count_unit, _SCALE_FACTORS[scale_word]
+    return text, Decimal("1")
+
+
+def _parse_reconciliation_value(
+    raw_value: str,
+    base_unit: str,
+    unit_scale: Decimal,
+) -> tuple[Decimal | None, str | None, str | None]:
+    """解析带千分位、币种或量级词的原值，校验冲突并换算为归一化 Decimal。"""
+    text = _normalize_text(raw_value)
+    if not text:
+        return None, None, "数值为空"
+    currencies = {_canonical_currency(token) for token in _CURRENCY_TOKEN_RE.findall(text)}
+    if len(currencies) > 1:
+        return None, None, "数值包含冲突币种"
+    inline_currency = next(iter(currencies)) if currencies else None
+    resolved_unit = base_unit
+    if inline_currency:
+        if base_unit in _GENERIC_UNIT_PLACEHOLDERS:
+            resolved_unit = inline_currency
+        elif base_unit != inline_currency:
+            return None, None, f"数值币种 {inline_currency} 与单位 {base_unit} 冲突"
+    has_percent = "%" in text
+    if has_percent:
+        if inline_currency:
+            return None, None, "百分比符号与币种冲突"
+        if base_unit in _GENERIC_UNIT_PLACEHOLDERS:
+            resolved_unit = "%"
+        elif base_unit != "%":
+            return None, None, f"百分比符号与单位 {base_unit} 冲突"
+    scales = _SCALE_TOKEN_RE.findall(text)
+    if len(scales) > 1:
+        return None, None, "数值包含重复或冲突量级词"
+    if scales and unit_scale != Decimal("1"):
+        return None, None, "单位字段与数值同时包含量级词"
+    if has_percent and scales:
+        return None, None, "百分比数值不支持量级词"
+    match = _VALUE_BODY_RE.fullmatch(text)
+    if not match:
+        return None, None, "数值格式不可解析"
+    pre_cur = match.group("pre_cur")
+    mid_cur = match.group("mid_cur")
+    suf_cur = match.group("suf_cur")
+    if sum(bool(item) for item in (pre_cur, mid_cur, suf_cur)) > 1:
+        return None, None, "数值包含重复币种标记"
+    value_scale = _SCALE_FACTORS[scales[0]] if scales else Decimal("1")
+    digits = match.group("number").replace(",", "")
+    try:
+        with localcontext() as arithmetic:
+            arithmetic.prec = 32
+            numeric = Decimal(digits) * value_scale * unit_scale
+            if match.group("sign") == "-":
+                numeric = -numeric
+    except InvalidOperation:
+        return None, None, "数值格式不可解析"
+    if not numeric.is_finite():
+        return None, None, "数值不可为非有限值"
+    return numeric, resolved_unit, None
+
+
+def _invalid_reconciliation_item(
+    source_index: int,
+    raw_value: str,
+    reason: str,
+    *,
+    metric: str = "对账记录",
+    period: str = "",
+    unit: str = "",
+    scope: str = "",
+    source_label: str = "",
+) -> dict:
+    """构造可向汇总结果报告的异常对账记录。"""
+    return {
+        "metric": _normalize_text(metric)[:128] or "对账记录",
+        "period": _normalize_text(period)[:128],
+        "unit": _normalize_text(unit)[:128],
+        "scope": _normalize_text(scope)[:128],
+        "raw_value": raw_value[:128],
+        "source": source_index,
+        "source_label": source_label[:128],
+        "reason": reason,
+    }
+
+
+def _extract_candidate_rows(text: str, source_index: int) -> tuple[tuple[str, str, str, str, str] | None, str, dict | None]:
+    """从单行交付文本提取结构化或管道格式对账候选行，可识别的异常行返回明确原因。"""
+    if text.startswith("{"):
+        if len(text) > 2048:
+            if '"metric"' in text and '"value"' in text:
+                return None, "", _invalid_reconciliation_item(source_index, text, "单条记录超长")
+            return None, "", None
+        try:
+            item = json.loads(text, parse_int=str, parse_float=str)
+        except (ValueError, RecursionError):
+            if '"metric"' in text or '"value"' in text:
+                return None, "", _invalid_reconciliation_item(source_index, text, "JSON 格式解析失败")
+            return None, "", None
+        if not isinstance(item, dict):
+            return None, "", None
+        raw_source = item.get("source")
+        source_label = raw_source.strip()[:128] if isinstance(raw_source, str) else ""
+        extra_keys = set(item) - {"source"} - set(RECONCILIATION_FIELDS)
+        missing_keys = set(RECONCILIATION_FIELDS) - set(item)
+        if extra_keys or missing_keys:
+            if {"metric", "value"} & set(item):
+                return (
+                    None,
+                    source_label,
+                    _invalid_reconciliation_item(
+                        source_index,
+                        str(item.get("value", "")),
+                        "对账字段不完整或包含未定义键",
+                        metric=str(item.get("metric") or "对账记录"),
+                        period=str(item.get("period") or ""),
+                        unit=str(item.get("unit") or ""),
+                        scope=str(item.get("scope") or ""),
+                        source_label=source_label,
+                    ),
+                )
+            return None, "", None
+        if not all(isinstance(value, str) for value in item.values()):
+            return (
+                None,
+                source_label,
+                _invalid_reconciliation_item(
+                    source_index,
+                    str(item.get("value", "")),
+                    "字段类型必须为字符串或数值",
+                    metric=str(item.get("metric") or "对账记录"),
+                    period=str(item.get("period") or ""),
+                    unit=str(item.get("unit") or ""),
+                    scope=str(item.get("scope") or ""),
+                    source_label=source_label,
+                ),
+            )
+        fields = tuple(item[key].strip() for key in RECONCILIATION_FIELDS)
+        return fields, source_label, None
+
+    parts = [part.strip() for part in text.strip("|").split("|")]
+    if len(parts) < 2 or all(re.fullmatch(r":?-{2,}:?", part) for part in parts if part):
+        return None, "", None
+    label = parts[0]
+    is_legacy_row = bool(re.fullmatch(r".*[（(][^）()]{1,60}原值[）)]", label))
+    if len(parts) == 6:
+        metric, period = parts[1], parts[2]
+        legacy_match = re.fullmatch(
+            rf"(?P<prefix_period>.+?)\s+{re.escape(metric)}\s*[（(][^）()]{{1,60}}原值[）)]",
+            label,
+        )
+        is_legacy_period = bool(legacy_match and _normalize_period(legacy_match.group("prefix_period")) == _normalize_period(period))
+        is_candidate = label in ("对账项", metric) or is_legacy_period
+    else:
+        is_candidate = label == "对账项" or is_legacy_row
+    if not is_candidate:
+        return None, "", None
+    if len(text) > 2048:
+        return None, "", _invalid_reconciliation_item(source_index, text, "单条记录超长")
+    if len(parts) != 6:
+        padded = (parts[1:5] + ["", "", "", ""])[:4]
+        return (
+            None,
+            "",
+            _invalid_reconciliation_item(
+                source_index,
+                parts[-1],
+                "对账列数应为 6 列",
+                metric=padded[0] or "对账记录",
+                period=padded[1],
+                unit=padded[2],
+                scope=padded[3],
+            ),
+        )
+    return tuple(parts[1:]), "", None
+
+
+def parse_workspace_reconciliation(sources: list[dict]) -> tuple[list[dict], list[dict]]:
+    """解析、归一化成员原值交付并收集异常格式或口径冲突记录。"""
+    valid_records = []
+    invalid_records = []
     for index, source in enumerate(sources, 1):
         if source.get("kind") == "review":
             continue
         member_records = {}
+        member_invalid = []
         for line in source["answer"].splitlines():
             text = line.strip()
-            source_label = ""
-            if not text or len(text) > 2048:
+            if not text:
                 continue
-            if text.startswith("{"):
-                try:
-                    item = json.loads(text, parse_int=str, parse_float=str)
-                except (ValueError, RecursionError):
-                    continue
-                if not isinstance(item, dict) or set(item) - {"source"} != set(RECONCILIATION_FIELDS):
-                    continue
-                if not all(isinstance(value, str) for value in item.values()):
-                    continue
-                fields = tuple(item[key].strip() for key in RECONCILIATION_FIELDS)
-                source_label = item.get("source", "").strip()[:128]
-            else:
-                parts = [part.strip() for part in text.strip("|").split("|")]
-                if len(parts) != 6:
-                    continue
-                label, *fields = parts
-                metric, period = fields[:2]
-                legacy_label = rf"{re.escape(period)}\s+{re.escape(metric)}\s*[（(][^）()]{{1,60}}原值[）)]"
-                if label not in ("对账项", metric) and not re.fullmatch(legacy_label, label):
-                    continue
-                fields = tuple(fields)
-            if any(not item or len(item) > 128 for item in fields[:4]):
+            fields, source_label, invalid_item = _extract_candidate_rows(text, index)
+            if invalid_item is not None:
+                member_invalid.append(invalid_item)
                 continue
-            if not re.fullmatch(r"-?[0-9]{1,20}(?:\.[0-9]{1,8})?", fields[4]):
+            if fields is None:
                 continue
-            member_records[fields, source_label] = dict(
-                zip(RECONCILIATION_FIELDS, fields, strict=True),
-                source=index, run_id=source.get("run_id"), source_label=source_label,
+            raw_metric, raw_period, raw_unit, raw_scope, raw_value = fields
+            metric = _normalize_text(raw_metric)
+            period = _normalize_period(raw_period)
+            unit, unit_scale = _normalize_unit(raw_unit)
+            scope = _normalize_text(raw_scope)
+            if any(not item or len(item) > 128 for item in (metric, period, raw_unit.strip(), scope)) or len(unit) > 128:
+                member_invalid.append(
+                    _invalid_reconciliation_item(
+                        index,
+                        raw_value,
+                        "关键字段缺失或超长",
+                        metric=metric or "对账记录",
+                        period=period,
+                        unit=unit or raw_unit,
+                        scope=scope,
+                        source_label=source_label,
+                    )
+                )
+                continue
+            numeric, resolved_unit, value_error = _parse_reconciliation_value(raw_value, unit, unit_scale)
+            if value_error is not None or numeric is None or not resolved_unit or len(resolved_unit) > 128:
+                member_invalid.append(
+                    _invalid_reconciliation_item(
+                        index,
+                        raw_value,
+                        value_error or "数值格式不可解析",
+                        metric=metric,
+                        period=period,
+                        unit=resolved_unit or unit,
+                        scope=scope,
+                        source_label=source_label,
+                    )
+                )
+                continue
+            normalized_fields = (metric, period, resolved_unit, scope, _format_decimal(numeric))
+            member_records[normalized_fields, source_label] = dict(
+                zip(RECONCILIATION_FIELDS, normalized_fields, strict=True),
+                source=index,
+                run_id=source.get("run_id"),
+                source_label=source_label,
             )
-        # 成员可能同时复述双方原值。只在角色名能明确匹配一个台账名时分离自己的交付。
         member_name = source.get("name", "").strip()
-        labels = {label for _, label in member_records if label}
+        labels = {
+            *(label for _, label in member_records if label),
+            *(record["source_label"] for record in member_invalid if record["source_label"]),
+        }
         own_labels = {label for label in labels if len(label) >= 2 and member_name.endswith(label)}
         if source.get("kind") == "evidence" and len(own_labels) != 1:
             continue
         if (source.get("kind") == "evidence" or len(labels) > 1) and len(own_labels) == 1:
             member_records = {key: record for key, record in member_records.items() if key[1] in own_labels}
-        records.extend(member_records.values())
-    return records
+            member_invalid = [record for record in member_invalid if record["source_label"] in own_labels]
+        valid_records.extend(member_records.values())
+        invalid_records.extend(member_invalid)
+    return valid_records, invalid_records
+
+
+def workspace_reconciliation_records(sources: list[dict]) -> list[dict]:
+    """提取并归一化成员提交的原值记录，兼容历史六列表达。"""
+    valid_records, _ = parse_workspace_reconciliation(sources)
+    return valid_records
 
 
 def reconcile_workspace_sources(sources: list[dict]) -> list[str]:
-    """对两位成员提交的同口径原值复算，重复或冲突的原值不冒充独立来源。"""
+    """对两位成员提交的同口径原值复算，并显式报告异常格式或口径冲突行。"""
+    valid_records, invalid_records = parse_workspace_reconciliation(sources)
     metrics = {}
-    for record in workspace_reconciliation_records(sources):
+    for record in valid_records:
         key = tuple(record[field] for field in RECONCILIATION_FIELDS[:4])
         index = record["source"]
         source = sources[index - 1]
         member = ("agent", source["agent_id"]) if source.get("agent_id") is not None else ("source", index)
         by_value = metrics.setdefault(key, {}).setdefault(member, {})
         by_value.setdefault(Decimal(record["value"]), index)
-    if not metrics:
+    if not metrics and not invalid_records:
         return []
     results = ["### 对账复算"]
     for (metric, period, unit, scope), members in list(metrics.items())[:20]:
@@ -358,7 +686,15 @@ def reconcile_workspace_sources(sources: list[dict]) -> list[str]:
         with localcontext() as arithmetic:
             arithmetic.prec = 32
             difference = abs(first - second)
-        results.append(f"- {label}｜[{left}] {first:f}，[{right}] {second:f}，差额 {difference:f}。")
+        results.append(
+            f"- {label}｜[{left}] {_format_decimal(first)}，[{right}] {_format_decimal(second)}，差额 {_format_decimal(difference)}。"
+        )
+    for record in invalid_records[:20]:
+        parts = [item for item in (record["period"], record["unit"], record["scope"]) if item]
+        detail = f"（{'，'.join(parts)}）" if parts else ""
+        label = markdown_literal(f"{record['metric']}{detail}")
+        raw_preview = markdown_literal(record["raw_value"][:80] or "空")
+        results.append(f"- {label}｜待核实，{record['reason']}（来源 [{record['source']}] 原值：{raw_preview}）。")
     return results
 
 
