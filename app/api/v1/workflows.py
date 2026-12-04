@@ -30,6 +30,9 @@ from app.services.run_manager import RunConflictError
 from app.services.session_models import validate_session_model
 from app.services.workspace_budget import initialize_workspace_budget
 from app.services.workspace_coordination import create_workspace_run
+from app.services.workspace_hooks import register_workspace_run_hooks
+
+register_workspace_run_hooks()
 
 router = APIRouter(prefix="/workflows", tags=["workflows"])
 

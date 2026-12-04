@@ -5,8 +5,6 @@
 
 """当前用户的私有 Agent 配置管理。"""
 
-from decimal import Decimal
-
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
@@ -23,6 +21,7 @@ from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.models.admin import Admin
 from app.models.mcp_connection import AgentMcpTool
+from app.services.session_runs import check_cost_pricing
 from app.services.agent_mcp import connection_bindings, connection_selection_output, validate_binding_versions, validate_connection_selection
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
@@ -121,12 +120,6 @@ async def _available_text_model(db: AsyncSession, model_id: int, max_output_toke
     return model
 
 
-def _check_cost_pricing(model: ModelCatalog, max_estimated_cost: Decimal | None) -> None:
-    """启用估算成本预算时要求当前模型有完整价格。"""
-    if max_estimated_cost is not None and (model.input_price is None or model.output_price is None):
-        raise CustomException(status_code=409, custom_code=10005, detail="估算成本预算要求模型配置输入和输出价格")
-
-
 async def _owned_agent(db: AsyncSession, agent_id: int, owner_id: int) -> AgentConfig:
     """只读取当前用户仍有效的 Agent，跨用户访问与不存在统一返回 404。"""
     agent = await db.scalar(select(AgentConfig).where(AgentConfig.id == agent_id, AgentConfig.owner_id == owner_id, AgentConfig.is_deleted == 0))
@@ -139,7 +132,7 @@ async def _owned_agent(db: AsyncSession, agent_id: int, owner_id: int) -> AgentC
 async def create_agent(body: AgentCreateIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """验证默认模型后保存当前用户的私有 Agent 配置。"""
     model = await _available_text_model(db, body.default_model_id, body.max_output_tokens, body.thinking_mode)
-    _check_cost_pricing(model, body.max_estimated_cost)
+    check_cost_pricing(model, body.max_estimated_cost)
     skills = await selected_skills(db, body.skill_ids, actor.id)
     tools = await selected_tools(db, body.tool_ids, actor.id)
     grouped = await validate_connection_selection(db, [group.model_dump() for group in body.mcp_connections], actor.id)
@@ -335,7 +328,7 @@ async def update_agent(agent_id: int, body: AgentUpdateIn, actor: Admin = Depend
             changes.get("max_output_tokens", agent.max_output_tokens),
             changes.get("thinking_mode", agent.thinking_mode),
         )
-        _check_cost_pricing(model, changes.get("max_estimated_cost", agent.max_estimated_cost))
+        check_cost_pricing(model, changes.get("max_estimated_cost", agent.max_estimated_cost))
     pinned_direct = {row.tool_id: row.tool_version for row in await agent_tool_rows(db, agent_id, direct_only=True)}
     pinned_all = {row.tool_id: row.tool_version for row in await agent_tool_rows(db, agent_id)}
     direct_versions = (

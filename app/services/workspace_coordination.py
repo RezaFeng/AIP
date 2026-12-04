@@ -30,10 +30,14 @@ from app.services.knowledge_policy import markdown_literal
 from app.services.model_adapter import build_chat_model
 from app.services.model_stream import model_json_text
 from app.services.run_manager import TERMINAL_STATES, RunConflictError
+from app.services.session_runs import create_session_run
 from app.services.tool_registry import ToolContext
 from app.services.workspace_handoff import workspace_answer, workspace_origin, workspace_run_visible
+from app.services.workspace_hooks import register_workspace_run_hooks
 from app.services.workspace_routing import workspace_text_models
 from app.services.workspace_budget import WorkspaceBudgetExceeded, reserve_workspace_model
+
+register_workspace_run_hooks()
 
 FOLLOWUP_TOOL = "request_workspace_evidence"
 MAX_MEMBER_MODEL_CALLS = 12
@@ -81,8 +85,6 @@ async def create_workspace_run(
     bounded: bool = False,
 ) -> AgentRun:
     """保存同轮成员任务，沿用正式会话创建时的资源、模型及审批快照。"""
-    from app.api.v1.agent_sessions import create_session_run
-
     session_id = session_id or str(uuid4())
     db.add(
         AgentSession(

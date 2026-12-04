@@ -11,7 +11,8 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.agent_sessions import _session, create_session_run, load_session_message_details
+from app.api.v1.agent_sessions import load_session_message_details
+from app.services.session_runs import create_session_run, get_visible_session
 from app.api.v1.runs import _owned_run, build_run_stream
 from app.core.custom_exception import CustomException
 from app.core.enums import SessionApprovalScope, AgUiConflictReason, ApprovalState, MessageRole, SessionSubmissionReason
@@ -104,7 +105,7 @@ async def capabilities(agent_id: int, actor: Admin = Depends(get_current_admin),
 @router.get("/threads/{session_id}", summary="读取标准入口所需的公开会话历史")
 async def thread_history(agent_id: int, session_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """让通用协议客户端使用准确的服务器公开历史与会话版本。"""
-    session = await _session(db, agent_id, session_id, actor.id)
+    session = await get_visible_session(db, agent_id, session_id, actor.id)
     prefix = await inherited_messages(db, session.id, actor.id) if session.source_run_id else []
     response = api_response(
         data={
@@ -148,7 +149,7 @@ async def submit_agent_input(
         raise protocol_conflict("当前只支持 AG-UI 1.0")
     if not 1 <= len(body.run_id) <= 96 or body.parent_run_id or body.tools or body.context or body.state not in (None, {}):
         raise protocol_conflict("当前入口不接受子运行、客户端工具、上下文或非空状态")
-    session = await _session(db, agent_id, body.thread_id, actor.id)
+    session = await get_visible_session(db, agent_id, body.thread_id, actor.id)
     if session.workspace_thread_id and not workspace and not body.resume:
         raise protocol_conflict("请从所属工作区主对话提交新轮次")
     if body.resume:

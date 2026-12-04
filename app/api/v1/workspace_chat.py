@@ -19,7 +19,7 @@ from sqlalchemy.orm import aliased
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.agent_sessions import _check_context_files, _uploaded_artifacts, save_run_attachments
+from app.services.session_runs import check_context_files, save_run_attachments, uploaded_artifacts
 from app.core.config import get_config
 from app.core.enums import ApprovalDecision, ModelCapability, RunState, WorkspaceCoordination, WorkspaceExecution, WorkspaceMode
 from app.schemas.agent_session import ArtifactId
@@ -29,6 +29,7 @@ from app.services.workspace_routing import Assignment, Decision, is_workspace_ca
 from app.services.workspace_continuation import ensure_workspace_retry_safe, is_workspace_continue, workspace_retry_input
 from app.services.workspace_coordination import RECONCILIATION_INSTRUCTION, create_workspace_run, workspace_runs
 from app.services.workspace_handoff import workspace_history, workspace_origin, workspace_run_visible
+from app.services.workspace_hooks import register_workspace_run_hooks
 from app.api.v1.ag_ui import protocol_conflict, submit_agent_input
 from app.core.custom_exception import CustomException
 from app.core.response import api_response
@@ -45,6 +46,8 @@ from app.services.identity import audit
 from app.services.personal_memory import purge_session_memories
 from app.services.run_manager import TERMINAL_STATES, RunConflictError, create_run, decide_approval, request_cancel
 from app.services.workspace_budget import initialize_workspace_budget
+
+register_workspace_run_hooks()
 
 router = APIRouter(prefix="/workspace", tags=["workspace-chat"])
 
@@ -954,9 +957,9 @@ async def create_fallback_run(db: AsyncSession, thread: WorkspaceThread, body: D
     context_ids = set(body.context_artifact_ids)
     if len(context_ids) != len(body.context_artifact_ids) or not context_ids <= set(body.artifact_ids):
         raise CustomException(status_code=400, custom_code=10006, detail="模型上下文附件必须是未重复的消息附件")
-    artifacts = await _uploaded_artifacts(db, thread.owner_id, body.artifact_ids)
+    artifacts = await uploaded_artifacts(db, thread.owner_id, body.artifact_ids)
     if artifacts:
-        await _check_context_files(artifacts, context_ids, model)
+        await check_context_files(artifacts, context_ids, model)
     run = await create_run(
         db,
         thread.owner_id,

@@ -31,19 +31,6 @@ def knowledge_tokens(content: str) -> list[str]:
     return sorted(tokens)
 
 
-def create_native_keyword_index(connection) -> None:
-    """创建对应方言的全文设施，向量扩展不影响数据库初始化。"""
-    dialect = connection.dialect.name
-    if dialect == "sqlite":
-        connection.exec_driver_sql("CREATE VIRTUAL TABLE IF NOT EXISTS yp_knowledge_fts USING fts5(terms, index_id UNINDEXED, chunk_id UNINDEXED)")
-    elif dialect == "postgresql":
-        connection.exec_driver_sql(
-            "CREATE INDEX IF NOT EXISTS ix_yp_knowledge_native_terms ON yp_knowledge_chunk USING gin (to_tsvector('simple', search_terms))",
-        )
-    elif dialect == "mysql":
-        connection.exec_driver_sql("CREATE FULLTEXT INDEX ix_yp_knowledge_native_terms ON yp_knowledge_chunk (search_terms)")
-
-
 async def write_keyword_rows(db: AsyncSession, chunks: list[KnowledgeChunk]) -> None:
     """SQLite 在同一发布事务写入 FTS，其他后端由原生索引自动维护。"""
     if db.bind.dialect.name == "sqlite" and chunks:

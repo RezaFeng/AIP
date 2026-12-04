@@ -58,6 +58,9 @@ from app.services.run_reconciler import reconcile_expired_runs
 from app.services.runtime_checkpoint import open_async_checkpointer
 from app.services.worker_monitor import WORKER_STALE_SECONDS, prune_worker_heartbeats, register_worker, stop_worker, touch_worker
 from app.services.worker_tools import make_worker_tool_resolver
+from app.services.workspace_hooks import register_workspace_run_hooks
+
+register_workspace_run_hooks()
 from app.services.tool_environments import prepare_next_tool_environment
 from app.services.tool_resources import prune_tool_resources
 from app.services.knowledge_jobs import process_next_knowledge_job, prune_deleted_knowledge_blobs

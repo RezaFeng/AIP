@@ -15,7 +15,10 @@ from app.core.lifespan import lifespan
 from app.core.middleware import ArtifactUploadLimitMiddleware, MyMiddleware
 from app.core.exception_handlers import register_exception_handlers
 from app.core.response import api_response
+from app.services.workspace_hooks import register_workspace_run_hooks
 from app.api import api
+
+register_workspace_run_hooks()
 
 project_config = get_config()
 

@@ -9,23 +9,22 @@ from collections.abc import Collection
 from pathlib import Path
 
 from langchain_core.language_models.chat_models import BaseChatModel
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
-from app.core.enums import ApprovalState, RunState, WorkspaceCoordination
+from app.core.enums import ApprovalState, RunState
 from app.models.admin import Admin
 from app.models.agent_run import AgentRun
-from app.models.agent_session import AgentSession
 from app.models.base import shanghai_now
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.models.run_approval import RunApproval
-from app.models.workspace_thread import WorkspaceDispatch
 from app.services.agent_access import can_access_run_agent
 from app.services.model_adapter import build_chat_model
 from app.services.run_executor import ModelResolver, ToolResolver, execute_text_run
-from app.services.run_manager import RunConflictError, WORKSPACE_PARALLEL_LIMIT, WORKSPACE_SLOT_STATES
+from app.services.run_hooks import iter_run_dispatch_filters
+from app.services.run_manager import RunConflictError
 
 
 async def resolve_stored_model(db: AsyncSession, run: AgentRun, *, output_cap: int | None = None) -> BaseChatModel:
@@ -87,35 +86,9 @@ async def find_next_run(
         eligible = and_(
             eligible, or_(AgentRun.mcp_worker_id.is_(None), AgentRun.mcp_worker_id == mcp_worker_id) if mcp_worker_id else AgentRun.mcp_worker_id.is_(None)
         )
-        active_run = aliased(AgentRun)
-        sibling = aliased(AgentSession)
-        occupied = (
-            select(func.count())
-            .select_from(sibling)
-            .join(active_run, active_run.session_id == sibling.id)
-            .where(
-                sibling.workspace_thread_id == AgentSession.workspace_thread_id,
-                sibling.workspace_turn == AgentSession.workspace_turn,
-                sibling.owner_id == AgentSession.owner_id,
-                active_run.state.in_(WORKSPACE_SLOT_STATES),
-            )
-            .correlate(AgentSession)
-            .scalar_subquery()
-        )
-        blocked = (
-            select(AgentSession.id)
-            .join(WorkspaceDispatch, and_(
-                WorkspaceDispatch.thread_id == AgentSession.workspace_thread_id,
-                WorkspaceDispatch.turn == AgentSession.workspace_turn,
-            ))
-            .where(
-                AgentSession.id == AgentRun.session_id,
-                WorkspaceDispatch.coordination.is_not(None),
-                or_(WorkspaceDispatch.coordination != WorkspaceCoordination.PENDING, occupied >= WORKSPACE_PARALLEL_LIMIT),
-            )
-            .exists()
-        )
-        statement = select(AgentRun.id, AgentRun.state).where(eligible, ~blocked)
+        statement = select(AgentRun.id, AgentRun.state).where(eligible)
+        for blocked_filter in iter_run_dispatch_filters():
+            statement = statement.where(~blocked_filter())
         if exclude_ids:
             statement = statement.where(AgentRun.id.not_in(exclude_ids))
         statement = statement.order_by(AgentRun.create_time, AgentRun.id).limit(1)

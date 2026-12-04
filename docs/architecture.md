@@ -36,12 +36,12 @@ Agent 会话通过 AG-UI 提交。工作区的自动匹配和多方协作通过�
 | `web/src/layout`、`web/src/agents`、`web/src/workflows`、`web/src/runs` | React 工作台的导航、Agent Studio、Workflow、执行历史与追踪。浏览器使用同源认证，访问令牌保存在内存中。 |
 | `app/api/v1`、`app/schemas` | HTTP 路由、认证与授权、请求校验、公开响应和 SSE 协议。 |
 | `app/api/v1/ag_ui.py` | 对话提交、审批恢复、能力查询与会话公开历史的 HTTP 入口。 |
-| `app/api/v1/agent_sessions.py` | 会话创建/编辑/删除、模型切换、附件检查、Run 列表、统计与会话审批策略；Run 创建函数供 AG-UI 内部复用，不再注册旧会话 Run 提交或消息历史接口。 |
+| `app/api/v1/agent_sessions.py`、`app/services/session_runs.py` | 会话创建/编辑/删除、模型切换、附件检查、Run 列表、统计与会话审批策略；`session_runs.py` 承载建 Run 事务供 AG-UI 与工作区编排复用，保持 `api → services → models/core` 单向依赖（由 [test_architecture_imports.py](../tests/test_architecture_imports.py) 约束）。 |
 | `app/api/v1/workspace_chat.py`、`app/api/v1/workflows.py` | 工作区线程、协作派发和历史查询，以及 Workflow 草稿、发布和执行。 |
-| `app/services/workspace_coordination.py`、`workspace_budget.py`、`workspace_handoff.py` | 创建和协调成员 Run，持久化整轮预算，检查前序运行及交付权限。 |
+| `app/services/workspace_coordination.py`、`workspace_budget.py`、`workspace_handoff.py`、`workspace_hooks.py` | 创建和协调成员 Run，持久化整轮预算，检查前序运行及交付权限，并通过钩子挂载工作区预算、并发槽与失败级联策略。 |
 | `app/api/v1/runs.py`、`app/services/platform_runs.py`、`run_model_calls.py` | Run 状态、消息、审批读取、调用与模型尝试、取消、协议快照和观察流。管理员平台列表使用受限投影，Run 详情单独校验访问权。 |
 | `app/services/model_adapter.py` | 将已启用的供应商与模型配置转换为 LangChain 聊天模型。 |
-| `app/services/run_manager.py` | Run 状态、幂等键、租约、消息和事件队列事务（事件序号由 `yp_agent_run_event_seq` 维护）。 |
+| `app/services/run_manager.py`、`run_hooks.py` | Run 状态、幂等键、租约、消息和事件队列事务（事件序号由 `yp_agent_run_event_seq` 维护）；`run_hooks.py` 提供模型调用前检查、领取槽位检查、状态变更通知和调度阻塞谓词扩展点。 |
 | `app/services/run_event_stream.py` | 流式文本与思考事件内存合并刷盘及 Redis Pub/Sub 唤醒订阅。 |
 | `app/services/agent_access.py` | Agent 所有者与指定用户授权检查，供会话、Run、SSE 和 worker 复用。 |
 | `app/cli/run_worker.py`、`app/services/run_dispatcher.py`、`run_executor.py` | 独立 Worker 进程从数据库领取任务。Run 执行器校验用户和模型，驱动 DeepAgents、工具授权、取消与预算。Worker 也负责知识索引、工具环境准备等后台任务。 |
