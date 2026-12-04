@@ -127,7 +127,7 @@ from app.services.runtime_checkpoint import open_async_checkpointer
 from app.services.mcp_tool_search import McpToolState, make_tool_search, selected_mcp_tools
 from app.services.runtime_adapter import CONVERSATION_SUMMARY_PROMPT, DeepAgentsRuntimeAdapter, RuntimeAdapter, RuntimeRunConfig
 from app.services.tool_registry import RESERVED_TOOL_NAMES, ToolContext, ToolSpec, get_tool_spec
-from app.services.skills import authorize_run_skill_read, load_run_skill_files
+from app.services.skills import authorize_run_skill_read, load_run_skill_files, parse_skill_frontmatter
 from app.services.user_tools import load_run_tools, model_tool_name, skill_tool_catalog, tool_display_name, tool_name_aliases
 from app.services.workspace_handoff import WorkspaceHandoffUnavailable, can_read_workspace_sources, workspace_handoff_text, workspace_predecessors
 
@@ -313,6 +313,9 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
         self.skill_paths = config.skill_paths
         self.history_read_snapshots: dict[str, list[str]] = {}
         self.tool_specs = dict(config.tool_specs)
+        self.skill_allowed_tools = dict(config.skill_allowed_tools)
+        self.active_skill_allowed_tools: set[str] | None = None
+        self.managed_tool_names = frozenset(name for name, spec in self.tool_specs.items() if spec.tool_id is not None)
         self.tool_aliases = {
             name: target
             for name, target in (config.tool_aliases or {}).items()
@@ -482,6 +485,13 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                 name=tool_name,
                 status="error",
             )
+        if self.active_skill_allowed_tools is not None and tool_name in self.managed_tool_names and tool_name not in self.active_skill_allowed_tools:
+            return ToolMessage(
+                content=f"当前激活 Skill 的 allowed-tools 未授权调用工具 {tool_name}，本次未执行。",
+                tool_call_id=request.tool_call["id"],
+                name=tool_name,
+                status="error",
+            )
         history_read = False
         if tool_name == "read_file":
             path = request.tool_call.get("args", {}).get("file_path")
@@ -522,6 +532,11 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                 display_name = f"{auth_skill.skill_name}@v{auth_skill.skill_version}"
                 if path.endswith("/SKILL.md"):
                     activated_skill_id = auth_skill.skill_id
+                    if auth_skill.skill_name in self.skill_allowed_tools:
+                        if self.active_skill_allowed_tools is None:
+                            self.active_skill_allowed_tools = set(self.skill_allowed_tools[auth_skill.skill_name])
+                        else:
+                            self.active_skill_allowed_tools.update(self.skill_allowed_tools[auth_skill.skill_name])
             elif spec is not None and spec.authorize_call is not None:
                 auth = await spec.authorize_call(
                     db,
@@ -1115,6 +1130,41 @@ def _collect_tool_specs(tools: Sequence[BaseTool], available_tools: Sequence) ->
     return specs
 
 
+def _compute_skill_allowed_tools(
+    skill_files: dict[str, str],
+    tools: Sequence[BaseTool],
+    aliases: dict[str, str],
+    available_tools: Sequence,
+) -> dict[str, frozenset[str]]:
+    """解析每个 Skill 的 allowed-tools 声明并与本轮已授权工具取交集。"""
+    authorized_names = {tool.name for tool in tools}
+    raw_to_model = {item.name: model_tool_name(item) for item in available_tools}
+    result: dict[str, frozenset[str]] = {}
+    for path, content in skill_files.items():
+        if not path.endswith("/SKILL.md"):
+            continue
+        parts = path.split("/")
+        if len(parts) < 4:
+            continue
+        skill_name = parts[2]
+        try:
+            frontmatter = parse_skill_frontmatter(content)
+        except ValueError:
+            continue
+        if not frontmatter.allowed_tools:
+            continue
+        allowed: set[str] = set()
+        for declared in frontmatter.allowed_tools:
+            if declared in authorized_names:
+                allowed.add(declared)
+            elif declared in aliases and aliases[declared] in authorized_names:
+                allowed.add(aliases[declared])
+            elif declared in raw_to_model and raw_to_model[declared] in authorized_names:
+                allowed.add(raw_to_model[declared])
+        result[skill_name] = frozenset(allowed)
+    return result
+
+
 async def _resolve_prepared_tools(
     db: AsyncSession,
     sessions: async_sessionmaker[AsyncSession],
@@ -1163,7 +1213,7 @@ async def _resolve_prepared_tools(
     if resume and not tools:
         return "runtime_error"
     catalog = skill_tool_catalog(available_tools, aliases)
-    return tools, interrupt_on, deferred_tools, aliases, {"catalog": catalog, "tool_specs": tool_specs}
+    return tools, interrupt_on, deferred_tools, aliases, {"catalog": catalog, "tool_specs": tool_specs, "available_tools": available_tools}
 
 
 async def prepare_run_context(
@@ -1251,6 +1301,7 @@ async def prepare_run_context(
             tools, interrupt_on, deferred_tools, aliases, extra = resolved_tools
             catalog = extra["catalog"]
             tool_specs = extra["tool_specs"]
+            skill_allowed_tools = _compute_skill_allowed_tools(skill_files, tools, aliases, extra["available_tools"])
             skill_files = {path: content + catalog if path.endswith("/SKILL.md") else content for path, content in skill_files.items()}
             approval = (
                 await db.scalar(select(RunApproval).where(RunApproval.run_id == run_id, RunApproval.checkpoint_id == run.checkpoint_id))
@@ -1358,6 +1409,7 @@ async def prepare_run_context(
         lease_seconds=lease_seconds,
         poll_seconds=poll_seconds,
         timeout_seconds=timeout_seconds,
+        skill_allowed_tools=skill_allowed_tools,
     )
 
 

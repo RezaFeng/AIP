@@ -9,20 +9,20 @@ import asyncio
 import json
 import os
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
-from sqlalchemy import select, tuple_
+from sqlalchemy import or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums import ToolCallability, Visibility
+from app.core.enums import ScriptLanguage, ToolCallability, Visibility
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
 from app.models.skill_package import SkillScript
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services import script_sandbox
 from app.services.skill_packages import MAX_PACKAGE_BYTES, MAX_PACKAGE_FILES, execution_config, read_resource
-from app.services.skills import package_path
+from app.services.skills import package_path, parse_skill_frontmatter
 from app.services.tool_resources import _remove_tree
 from app.services.user_tools import model_tool_name
 
@@ -199,6 +199,62 @@ async def managed_script_resources(
     }
 
 
+def unmanaged_skill_scripts(version: SkillVersion, managed_paths: set[str] | frozenset[str] = frozenset()) -> list[str]:
+    """找出标准包内未单独注册为 UserTool 的 Python/Bash 脚本路径。"""
+    paths = [
+        entry["path"]
+        for entry in version.manifest
+        if entry.get("package_file")
+        and entry["path"].startswith("scripts/")
+        and PurePosixPath(entry["path"]).suffix in {".py", ".sh"}
+        and entry["path"] not in managed_paths
+    ]
+    return sorted(paths)
+
+
+async def run_skill_script_resources(db: AsyncSession, run_id: str, actor_id: int, skill_id: int, script_path: str) -> dict:
+    """复核标准 Skill 脚本运行权限与固定版本，复用只读缓存目录。"""
+    clean_path = package_path(script_path)
+    suffix = PurePosixPath(clean_path).suffix
+    if not clean_path.startswith("scripts/") or suffix not in {".py", ".sh"}:
+        raise ValueError("仅可执行 Skill 包内 scripts/ 下的 Python 或 Bash 脚本")
+    row = (
+        await db.execute(
+            select(RunSkill.skill_version, Skill)
+            .join(Skill, Skill.id == RunSkill.skill_id)
+            .where(
+                RunSkill.run_id == run_id,
+                RunSkill.skill_id == skill_id,
+                Skill.is_deleted == 0,
+                Skill.enabled.is_(True),
+                or_(Skill.owner_id == actor_id, Skill.visibility == Visibility.PUBLIC),
+            )
+            .limit(1),
+        )
+    ).first()
+    if row is None:
+        raise PermissionError("Skill 脚本授权已失效")
+    skill_version, skill = row
+    fixed = await db.scalar(select(SkillVersion).where(SkillVersion.skill_id == skill.id, SkillVersion.version == skill_version))
+    if fixed is None or clean_path not in fixed.files:
+        raise ValueError("Skill 固定版本中不存在该脚本")
+    source = fixed.files[clean_path]
+    target = _package_cache_dir(fixed.content_hash)
+    expected = source.encode("utf-8")
+    if not await asyncio.to_thread(_has_cached_package, target, clean_path, expected):
+        entries = {entry["path"]: entry for entry in fixed.manifest if entry.get("package_file")}
+        resources = {path: await read_resource(db, skill.owner_id, entry) for path, entry in entries.items()}
+        target = await asyncio.to_thread(materialize_package_dir, fixed.content_hash, resources, clean_path, source)
+    return {
+        "package_dir": target,
+        "entrypoint": clean_path,
+        "language": ScriptLanguage.PYTHON if suffix == ".py" else ScriptLanguage.BASH,
+        "source": source,
+        "skill_name": skill.name,
+        "skill_version": fixed.version,
+    }
+
+
 async def package_instructions_map(db: AsyncSession, items: list[tuple[Skill, SkillVersion]]) -> dict[int, str]:
     """批量生成各 Skill 固定版本的受控资源目录与脚本工具映射，避免 N+1 查询。"""
     if not items:
@@ -221,18 +277,34 @@ async def package_instructions_map(db: AsyncSession, items: list[tuple[Skill, Sk
     for skill, version in items:
         entries = [entry["path"] for entry in version.manifest if entry.get("package_file")]
         scripts = scripts_by_skill.get((skill.id, version.content_hash), {})
+        community_scripts = unmanaged_skill_scripts(version, set(scripts))
+        allowed_tools: list[str] = []
+        if "SKILL.md" in version.files:
+            try:
+                allowed_tools = list(parse_skill_frontmatter(version.files["SKILL.md"]).allowed_tools)
+            except ValueError:
+                allowed_tools = []
+        payload = {
+            "files": entries,
+            "scripts": scripts,
+        }
+        if community_scripts:
+            payload["community_scripts"] = community_scripts
+        if allowed_tools:
+            payload["allowed_tools"] = allowed_tools
+        community_hint = (
+            f"未单独配置工具名的标准脚本可通过 run_skill_script(skill_id={skill.id}, path=脚本路径, arguments={{...}}) 在无网络只读沙箱执行。"
+            if community_scripts
+            else ""
+        )
         result[skill.id] = (
             "\n\n## 本发布版本的文件包资源\n"
             f"虚拟根目录：/skills/{skill.name}/。参考资料可通过 read_file 按需读取；二进制模板由 render_skill_document 使用完整路径生成产物。\n"
             "包内脚本通过以下已授权工具调用，参数遵循工具 Schema。脚本只读挂载此固定包，无网络，JSON 输入输出；"
-            "需落盘的报告请将脚本结果交给模板生成工具，不执行宿主机路径。\n"
-            + json.dumps(
-                {
-                    "files": entries,
-                    "scripts": scripts,
-                },
-                ensure_ascii=False,
-            )
+            "需落盘的报告请将脚本结果交给模板生成工具，不执行宿主机路径。"
+            + community_hint
+            + "\n"
+            + json.dumps(payload, ensure_ascii=False)
         )
     return result
 

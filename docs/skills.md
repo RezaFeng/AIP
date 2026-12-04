@@ -17,7 +17,7 @@ my-skill/
 │   ├── templates/                 # DOCX 产物模板
 │   ├── schemas/                   # 每个模板的 JSON Schema
 │   └── examples/                  # 示例输入或静态资源
-├── y-point.yaml                   # 需要模板或可执行脚本时提供
+├── y-point.yaml                   # 可选，配置固定模板映射、自定义脚本依赖或 required_tools
 └── README.md                      # 可选，使用说明
 ```
 
@@ -82,7 +82,7 @@ scripts:
 
 ### 执行配置与脚本
 
-`SKILL.md` 负责描述何时使用、取数步骤、参考路径、模板选择及缺失事实处理。`y-point.yaml` 声明机器可验证的资源关系，正文中提及路径本身不会授予执行权限。配置只支持以下三类；JSON 对象也是合法的 YAML。
+`SKILL.md` 负责描述何时使用、取数步骤、参考路径、模板选择及缺失事实处理，支持标准 YAML frontmatter（`name`、`description`、`allowed-tools`、`license`、`metadata` 等）。导入标准社区包时无需编写 `y-point.yaml`，包内 `scripts/*.py` 或 `.sh` 会通过统一沙箱工具 `run_skill_script` 在无网络只读容器中直接执行；若需声明 Python pip 依赖、固定入参 Schema 或模板映射，再通过可选的 `y-point.yaml` 扩展。配置只支持以下三类；JSON 对象也是合法的 YAML。
 
 ```yaml
 templates:
@@ -107,7 +107,7 @@ required_tools:
 
 包内脚本经 `yp_skill_script` 关联内部托管 Tool/版本，隐藏于独立 Tool 目录，不能手工关联或修改。运行时复用 Tool 的审批、并发、超时、调用预算与 `ToolInvocation` 审计；脚本只读挂载 Run 固定的整个包，可导入同目录辅助源码并以 `/app` 为工作目录读取相对路径。沙箱无网络、只读根文件系统、非特权运行，只有有界临时目录可写；输入/输出均为最多 64 KiB 的 JSON，不自动把临时文件发布为产物。需要文档时可将实际结果交给通用文档工具，或组织字段交给固定模板工具；普通文本/表格产物继续使用已有产物工具。
 
-`required_tools` 最多声明 16 个外部 Tool 的稳定标识，可使用工具详情中的 `model_name`，也兼容原内部 `name`；不要使用可编辑的 `display_name` 或 MCP 远端函数名。每个标识必须唯一匹配 Agent 中显式关联且当前可访问的 Tool，在 Agent 保存和 Run 提交时检查；修改显示名称不改变这些依赖标识。配置不自动授予业务工具、MCP 或宿主机命令权限；`allowed-tools`、`Bash(...)` 和 `!` 命令替换不会被自动执行。未登记脚本仅作为只读资源。
+`required_tools` 最多声明 16 个外部 Tool 的稳定标识，可使用工具详情中的 `model_name`，也兼容原内部 `name`；不要使用可编辑的 `display_name` 或 MCP 远端函数名。每个标识必须唯一匹配 Agent 中显式关联且当前可访问的 Tool，在 Agent 保存和 Run 提交时检查；修改显示名称不改变这些依赖标识。配置不自动授予业务工具、MCP 或宿主机命令权限；`allowed-tools` 仅与 Agent 已授权工具取交集（只缩权不扩权）。
 
 ### Agent 关联与对话调用
 

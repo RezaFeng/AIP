@@ -109,7 +109,7 @@ async def deliver_large_result(payload, data: bytes, context: ToolContext, *, so
     return dump_result(result)
 
 
-async def deliver_script_result(text: str, context: ToolContext, *, tool_id: int, tool_name: str) -> str:
+async def deliver_script_result(text: str, context: ToolContext, *, tool_id: int | None, tool_name: str, skill_id: int | None = None) -> str:
     """保留脚本小 JSON 协议，并为大 JSON 提供私有快照。"""
     data = text.encode(errors="backslashreplace")
     if len(data) <= get_config().SCRIPT_RESULT_PREVIEW_BYTES:
@@ -117,6 +117,7 @@ async def deliver_script_result(text: str, context: ToolContext, *, tool_id: int
     source = {
         "tool_kind": ToolKind.SCRIPT,
         "tool_id": tool_id,
+        "skill_id": skill_id,
         "tool_name": tool_name,
         "call_id": CURRENT_TOOL_CALL_ID.get(),
         "received_bytes": len(data),

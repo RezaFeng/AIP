@@ -147,12 +147,20 @@ async def _execute_container_script(
     input_bytes: bytes,
     timeout_seconds: int,
     environment: ScriptEnvironment | None,
+    *,
+    args: list[str] | None = None,
+    allow_plain_output: bool = False,
 ) -> str:
     """拉起无网络、只读、非特权容器执行脚本并解析有界 JSON 结果。"""
     config = get_config()
     container_name = f"yp-tool-{uuid4().hex}"
     image = environment.image if environment is not None else config.SCRIPT_SANDBOX_IMAGE
-    interpreter = [ScriptLanguage.PYTHON, "-B", f"/app/{filename}"] if language == ScriptLanguage.PYTHON else [ScriptLanguage.BASH, f"/app/{filename}"]
+    cli_args = list(args or ())
+    interpreter = (
+        [ScriptLanguage.PYTHON, "-B", f"/app/{filename}", *cli_args]
+        if language == ScriptLanguage.PYTHON
+        else [ScriptLanguage.BASH, f"/app/{filename}", *cli_args]
+    )
     dependency_mounts = []
     if environment is not None and environment.site is not None:
         if language != ScriptLanguage.PYTHON:
@@ -169,7 +177,9 @@ async def _execute_container_script(
             "-c",
             "import site, runpy, sys; site.addsitedir('/opt/tool-deps'); "
             f"sys.path.insert(0, {str(Path('/app') / filename).rsplit('/', 1)[0]!r}); "
+            "sys.argv = [sys.argv[0], *sys.argv[1:]]; "
             f"runpy.run_path({str(Path('/app') / filename)!r}, run_name='__main__')",
+            *cli_args,
         ]
     command = ["timeout", "-s", "KILL", str(timeout_seconds + 2), *interpreter]
     process = await asyncio.create_subprocess_exec(
@@ -240,6 +250,8 @@ async def _execute_container_script(
         try:
             result = json.loads(output)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            if allow_plain_output:
+                return json.dumps({"stdout": output.decode("utf-8", errors="replace")}, ensure_ascii=False)
             raise SandboxExecutionError(RunCallFailure.INVALID_OUTPUT, "脚本必须输出一个 JSON 值") from exc
         return json.dumps(result, ensure_ascii=False)
     finally:
@@ -263,17 +275,40 @@ async def run_script(
     package_files: dict[str, bytes] | None = None,
     package_dir: Path | None = None,
     entrypoint: str | None = None,
+    args: list[str] | None = None,
+    allow_plain_output: bool = False,
 ) -> str:
     """在无网络、只读、非特权容器中执行脚本并返回有界 JSON 结果。"""
     if language not in ScriptLanguage or timeout_seconds <= 0:
         raise ValueError("脚本运行配置无效")
+    if args is not None:
+        if not isinstance(args, list) or len(args) > 32 or any(not isinstance(item, str) or "\x00" in item or len(item.encode("utf-8")) > 4096 for item in args):
+            raise ValueError("脚本命令行参数无效")
     input_bytes = json.dumps(arguments, ensure_ascii=False).encode()
     if len(input_bytes) > 64 * 1024:
         raise ValueError("脚本输入超过 64 KiB")
     if package_dir is not None:
         filename = await asyncio.to_thread(_verify_package_dir_entrypoint, package_dir, entrypoint, source)
         mount = f"type=bind,src={package_dir},dst=/app,readonly"
-        return await _execute_container_script(language, filename, mount, input_bytes, timeout_seconds, environment)
+        return await _execute_container_script(
+            language,
+            filename,
+            mount,
+            input_bytes,
+            timeout_seconds,
+            environment,
+            args=args,
+            allow_plain_output=allow_plain_output,
+        )
     async with async_managed_workspace(SANDBOX_ROOT, "run-", timeout_seconds) as directory:
         filename, mount = await asyncio.to_thread(_prepare_script_workspace, directory, language, source, package_files, entrypoint)
-        return await _execute_container_script(language, filename, mount, input_bytes, timeout_seconds, environment)
+        return await _execute_container_script(
+            language,
+            filename,
+            mount,
+            input_bytes,
+            timeout_seconds,
+            environment,
+            args=args,
+            allow_plain_output=allow_plain_output,
+        )

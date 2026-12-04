@@ -453,12 +453,18 @@ async def can_access_result_source(db: AsyncSession, run_id: str | None, owner_i
     if run is None or run.owner_id != owner_id or not await can_access_run_agent(db, run.agent_id, owner_id):
         return False
     tool_id = source.get("tool_id")
-    if type(tool_id) is not int:
-        return False
-    script = await db.get(UserTool, tool_id, populate_existing=True)
-    return script is not None and (
-        script.owner_id == owner_id or (script.visibility == Visibility.PUBLIC and script.status == 1 and script.is_deleted == 0 and script.enabled)
-    )
+    if type(tool_id) is int:
+        script = await db.get(UserTool, tool_id, populate_existing=True)
+        return script is not None and (
+            script.owner_id == owner_id or (script.visibility == Visibility.PUBLIC and script.status == 1 and script.is_deleted == 0 and script.enabled)
+        )
+    skill_id = source.get("skill_id")
+    if type(skill_id) is int:
+        from app.models.skill import Skill
+
+        skill = await db.get(Skill, skill_id, populate_existing=True)
+        return skill is not None and skill.is_deleted == 0 and skill.enabled and (skill.owner_id == owner_id or skill.visibility == Visibility.PUBLIC)
+    return False
 
 
 async def stage_generated_artifact(

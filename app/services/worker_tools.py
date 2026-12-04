@@ -18,7 +18,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool, ToolException, tool
 from loguru import logger
-from sqlalchemy import or_, select, update
+from sqlalchemy import or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_config
@@ -44,7 +44,7 @@ from app.models.knowledge import RunKnowledgeBase
 from app.models.model_catalog import ModelCatalog
 from app.models.personal_memory import MemorySettings
 from app.models.run_artifact_read import RunArtifactRead
-from app.models.skill import RunSkill, Skill
+from app.models.skill import RunSkill, Skill, SkillVersion
 from app.models.skill_package import SkillScript
 from app.models.skill_template import SkillTemplate
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
@@ -66,7 +66,7 @@ from app.services.run_manager import _append_running_event
 from app.services.script_result_cache import script_result_cache
 from app.services.script_sandbox import ScriptInputRejected, run_script
 from app.services.session_approval import allowed_session_tools
-from app.services.skill_package_runtime import managed_script_resources
+from app.services.skill_package_runtime import managed_script_resources, run_skill_script_resources, unmanaged_skill_scripts
 from app.services.skill_reports import skill_document_tool
 from app.services.tool_arguments import MCPCallTimeoutError, ScriptInputToolError, ToolArgumentsError, tool_argument_error_content, validate_tool_arguments
 from app.services.tool_delivery import ToolNotSentError, ToolNotSentTimeoutError, mark_request_not_sent
@@ -742,6 +742,90 @@ class SkillReportToolSource:
         )
 
 
+async def _run_unmanaged_skill_script_entries(db: AsyncSession, run_id: str) -> list[tuple[int, str]]:
+    """收集当前运行固定版本中尚未单独注册为 UserTool 的标准包内脚本。"""
+    rows = list(await db.scalars(select(RunSkill).where(RunSkill.run_id == run_id).order_by(RunSkill.id)))
+    if not rows:
+        return []
+    pairs = [(row.skill_id, row.skill_version) for row in rows]
+    versions = list(await db.scalars(select(SkillVersion).where(tuple_(SkillVersion.skill_id, SkillVersion.version).in_(pairs))))
+    if not versions:
+        return []
+    hash_pairs = [(version.skill_id, version.content_hash) for version in versions]
+    bindings = list(await db.scalars(select(SkillScript).where(tuple_(SkillScript.skill_id, SkillScript.package_hash).in_(hash_pairs))))
+    managed_by_skill: dict[int, set[str]] = {}
+    for binding in bindings:
+        managed_by_skill.setdefault(binding.skill_id, set()).add(binding.path)
+    entries: list[tuple[int, str]] = []
+    for version in versions:
+        for script_path in unmanaged_skill_scripts(version, managed_by_skill.get(version.skill_id, frozenset())):
+            entries.append((version.skill_id, script_path))
+    return entries
+
+
+class SkillScriptRunnerToolSource:
+    """为标准 SKILL.md 包内 scripts/ 提供统一无网络沙箱运行入口。"""
+
+    async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
+        if not _supports_tools(context.model):
+            return ()
+        entries = await _run_unmanaged_skill_script_entries(db, run.id)
+        if not entries:
+            return ()
+
+        def runner_factory(tool_ctx: ToolContext) -> BaseTool:
+            @tool
+            async def run_skill_script(
+                skill_id: int,
+                path: str,
+                arguments: dict | None = None,
+                cli_args: list[str] | None = None,
+            ) -> str:
+                """在无网络只读沙箱中运行当前已授权 Skill 包内 scripts/ 下的 Python 或 Bash 脚本。"""
+                async with tool_ctx.sessions() as current_db:
+                    current = await tool_ctx.require_active(current_db, enabled=lambda item: item.id == tool_ctx.run_id)
+                    timeout = effective_tool_timeout(current.tool_timeout_seconds, kind=ToolKind.SCRIPT)
+                    resource = await run_skill_script_resources(current_db, tool_ctx.run_id, tool_ctx.owner_id, skill_id, path)
+                try:
+                    output = await run_script(
+                        resource["language"],
+                        resource["source"],
+                        arguments or {},
+                        timeout,
+                        package_dir=resource["package_dir"],
+                        entrypoint=resource["entrypoint"],
+                        args=cli_args,
+                        allow_plain_output=True,
+                    )
+                except ScriptInputRejected as exc:
+                    raise ScriptInputToolError(
+                        json.dumps(
+                            {
+                                "error": ToolFeedbackFailure.SCRIPT_INPUT_REJECTED,
+                                "message": str(exc),
+                                "retryable": True,
+                            },
+                            ensure_ascii=False,
+                        ),
+                    ) from None
+                return await deliver_script_result(output, tool_ctx, tool_id=None, skill_id=skill_id, tool_name="run_skill_script")
+
+            return run_skill_script
+
+        return (
+            ToolSpec(
+                name="run_skill_script",
+                factory=runner_factory,
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+                call_kind=RunCallKind.SKILL,
+                display_name="Skill 脚本运行",
+            ),
+        )
+
+
 class ToolResultReaderSource:
     """当存在脚本或 MCP 工具时提供大结果分段读取工具。"""
 
@@ -755,7 +839,7 @@ class ToolResultReaderSource:
             )
             is not None
         )
-        if not has_external:
+        if not has_external and not await _run_unmanaged_skill_script_entries(db, run.id):
             return ()
         return (
             ToolSpec(
@@ -1074,6 +1158,7 @@ def default_tool_sources() -> tuple[ToolSource, ...]:
         MemoryToolSource(),
         ArtifactGenerationToolSource(),
         SkillReportToolSource(),
+        SkillScriptRunnerToolSource(),
         ToolResultReaderSource(),
         ScriptToolSource(),
         McpToolSource(),

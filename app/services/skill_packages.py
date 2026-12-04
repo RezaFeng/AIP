@@ -290,8 +290,6 @@ async def validate_draft(db: AsyncSession, skill: Skill, draft: SkillDraft, *, c
     for path in draft.files:
         if path.startswith("assets/templates/") and path.endswith(".docx") and path not in config.get("templates", {}):
             warnings.append(f"{path}: 尚未关联字段契约，不会成为报告模板")
-        if path.startswith("scripts/") and path not in config.get("scripts", {}):
-            warnings.append(f"{path}: 未登记执行配置，仅作为只读文件")
     for path, text in texts.items():
         if path.endswith(".md"):
             for reference in re.findall(r"\]\(([^\s)]+)\)", text):

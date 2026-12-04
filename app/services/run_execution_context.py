@@ -51,6 +51,7 @@ class AuthorizedToolsConfig:
     provider_id: int | None = None
     memory_context: ToolContext | None = None
     tool_specs: dict[str, ToolSpec] = field(default_factory=dict)
+    skill_allowed_tools: dict[str, frozenset[str]] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -87,6 +88,7 @@ class RunExecutionContext:
     lease_seconds: int
     poll_seconds: float
     timeout_seconds: float | None
+    skill_allowed_tools: dict[str, frozenset[str]] = field(default_factory=dict)
     model_usage: list[AIMessage] = field(default_factory=list)
     started: float | None = None
     deadline: float | None = None
@@ -113,6 +115,7 @@ class RunExecutionContext:
             provider_id=self.catalog_model.provider_id if self.catalog_model is not None else None,
             memory_context=ToolContext(self.sessions, self.run_id, self.run.owner_id, self.lease_token) if self.run.session_id is not None else None,
             tool_specs=self.tool_specs,
+            skill_allowed_tools=self.skill_allowed_tools,
         )
 
     def publish_text_live(self) -> bool:

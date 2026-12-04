@@ -11,6 +11,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from pathlib import PurePosixPath
+from typing import Any
 
 import yaml
 from sqlalchemy import or_, select, tuple_
@@ -47,6 +48,53 @@ def package_path(path: str) -> str:
     return value
 
 
+@dataclass(frozen=True, slots=True)
+class SkillFrontmatter:
+    """解析后的 SKILL.md 标准元数据。"""
+
+    name: str
+    description: str
+    allowed_tools: tuple[str, ...]
+    extra_metadata: dict[str, Any]
+
+
+def parse_skill_frontmatter(markdown: str) -> SkillFrontmatter:
+    """解析标准 SKILL.md YAML frontmatter，包括 allowed-tools 与扩展字段。"""
+    match = re.match(r"\A---\s*\n(.*?)\n---\s*\n", markdown, re.DOTALL)
+    if match is None:
+        raise ValueError("SKILL.md 必须以 YAML frontmatter 开头")
+    try:
+        metadata = yaml.safe_load(match.group(1))
+    except yaml.YAMLError as exc:
+        raise ValueError("SKILL.md 元数据不是有效 YAML") from exc
+    if not isinstance(metadata, dict):
+        raise ValueError("SKILL.md 元数据必须是对象")
+    name, description = metadata.get("name"), metadata.get("description")
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name):
+        raise ValueError("Skill 名称必须是小写字母、数字和连字符，最多 64 字符")
+    if not isinstance(description, str) or not description.strip() or len(description) > 1024:
+        raise ValueError("Skill 描述不能为空且最多 1024 字符")
+    raw_allowed = metadata.get("allowed-tools")
+    parsed_allowed: list[str] = []
+    if raw_allowed is not None:
+        if isinstance(raw_allowed, str):
+            candidates = [part for part in re.split(r"[\s,]+", raw_allowed.strip()) if part]
+        elif isinstance(raw_allowed, list) and all(isinstance(item, str) and item.strip() for item in raw_allowed):
+            candidates = [item.strip() for item in raw_allowed]
+        else:
+            raise ValueError("SKILL.md allowed-tools 必须是字符串或非空字符串列表")
+        for item in candidates:
+            if item not in parsed_allowed:
+                parsed_allowed.append(item)
+    extra = {key: value for key, value in metadata.items() if key not in {"name", "description", "allowed-tools"}}
+    return SkillFrontmatter(
+        name=name,
+        description=description.strip(),
+        allowed_tools=tuple(parsed_allowed),
+        extra_metadata=extra,
+    )
+
+
 def validate_package(files: dict[str, str]) -> tuple[str, str, list[dict], str]:
     """校验路径、纯文本清单及标准 SKILL.md 元数据。"""
     if not files or len(files) > MAX_FILES or "SKILL.md" not in files:
@@ -69,20 +117,7 @@ def validate_package(files: dict[str, str]) -> tuple[str, str, list[dict], str]:
         normalized[clean] = data
     if total > MAX_TOTAL_BYTES:
         raise ValueError("Skill 包超过 512 KiB")
-    match = re.match(r"\A---\s*\n(.*?)\n---\s*\n", files["SKILL.md"], re.DOTALL)
-    if match is None:
-        raise ValueError("SKILL.md 必须以 YAML frontmatter 开头")
-    try:
-        metadata = yaml.safe_load(match.group(1))
-    except yaml.YAMLError as exc:
-        raise ValueError("SKILL.md 元数据不是有效 YAML") from exc
-    if not isinstance(metadata, dict):
-        raise ValueError("SKILL.md 元数据必须是对象")
-    name, description = metadata.get("name"), metadata.get("description")
-    if not isinstance(name, str) or not NAME_RE.fullmatch(name):
-        raise ValueError("Skill 名称必须是小写字母、数字和连字符，最多 64 字符")
-    if not isinstance(description, str) or not description.strip() or len(description) > 1024:
-        raise ValueError("Skill 描述不能为空且最多 1024 字符")
+    frontmatter = parse_skill_frontmatter(files["SKILL.md"])
     manifest = [
         {
             "path": path,
@@ -92,7 +127,7 @@ def validate_package(files: dict[str, str]) -> tuple[str, str, list[dict], str]:
         for path, data in sorted(normalized.items())
     ]
     digest = hashlib.sha256(json.dumps(files, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
-    return name, description.strip(), manifest, digest
+    return frontmatter.name, frontmatter.description, manifest, digest
 
 
 @dataclass(frozen=True, slots=True)
