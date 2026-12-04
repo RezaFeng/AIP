@@ -25,7 +25,7 @@ from app.services.mcp_tool_search import search_score, selected_mcp_tools
 from app.services.run_dispatcher import dispatch_next_run
 from app.services.run_executor import execute_text_run
 from app.services.run_manager import create_run, decide_approval
-from app.services.worker_tools import make_worker_tool_resolver
+from app.services.worker_tools import McpToolSource, make_worker_tool_resolver
 from app.services import mcp_tools
 from tests.test_mcp_results import remote_server
 from tests.test_mcp_run_sessions import database
@@ -122,32 +122,12 @@ def test_dynamic_graph_loads_only_matching_schemas_and_replaces_group(tmp_path, 
                 await fixed_tools(db, run, huge=True)
             executed = []
 
-            async def resolve(db, current):
-                tools = []
-                for index in range(1, 18):
+            async def fake_invoke(_url, remote_name, *_args, **_kwargs):
+                """记录是否真的调用了业务实现。"""
+                executed.append(int(remote_name.removeprefix("query_")))
+                return "查到订单"
 
-                    async def read(_index=index):
-                        """记录是否真的调用了业务实现。"""
-                        executed.append(_index)
-                        return "查到订单"
-
-                    tools.append(
-                        StructuredTool.from_function(
-                            coroutine=read,
-                            name=f"user_tool_{index}_query_{index}",
-                            description="订单查询",
-                            args_schema={
-                                "type": "object",
-                                "properties": {
-                                    "value": {
-                                        "type": "string",
-                                        "description": "大型中文参数说明" * 1500,
-                                    },
-                                },
-                            },
-                        )
-                    )
-                return tools, {}
+            monkeypatch.setattr("app.services.worker_tools.invoke_mcp_tool", fake_invoke)
 
             model = SearchModel(
                 responses=[
@@ -173,7 +153,13 @@ def test_dynamic_graph_loads_only_matching_schemas_and_replaces_group(tmp_path, 
                     AIMessage(content="两张订单已查询"),
                 ]
             )
-            result = await execute_text_run(sessions, run.id, model, tmp_path / "checkpoint.db", resolve_tools=resolve)
+            result = await execute_text_run(
+                sessions,
+                run.id,
+                model,
+                tmp_path / "checkpoint.db",
+                resolve_tools=make_worker_tool_resolver(sessions, sources=(McpToolSource(),)),
+            )
             assert result.state == "completed", result.failure_code
             assert executed == [1, 2]
             assert model.bindings[0] == {"tool_search"}

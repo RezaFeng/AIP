@@ -43,6 +43,7 @@ from app.core.enums import (
     ModelCapability,
     ModelThinkingMode,
     ModelOutputLimitReason,
+    RecoveryPolicy,
     RunEventType,
     RunCallKind,
     RunCallFailure,
@@ -65,8 +66,7 @@ from app.services.model_connection_retry import ModelRetryWindowExpired, invoke_
 from app.services.tool_arguments import is_tool_argument_error
 from app.services.run_call_failures import ToolExecutionError, tool_exception_failure, tool_result_failure
 from app.services.knowledge_policy import load_knowledge_scope
-from app.services.memory_retrieval import MEMORY_TOOL_NAME, prepare_memory_request, record_memory_search
-from app.models.personal_memory import MemorySettings
+from app.services.memory_retrieval import prepare_memory_request
 from app.services.run_recovery import can_rewind_failed_run as _can_rewind_failed_run, cancelled_messages_since
 from app.services.tool_delivery import request_not_sent
 from app.services.tool_execution import CURRENT_TOOL_CALL_ID, ToolCapacityError, tool_execution_slot
@@ -93,7 +93,6 @@ from app.services.run_execution_context import (
 from app.services.session_approval import allowed_session_tools
 from app.services.run_approval_policy import approval_preview, bind_actions, denied_in_run, denied_tool_names
 from app.models.skill import RunSkill, Skill
-from app.models.skill_package import SkillScript
 from app.services.agent_access import can_access_run_agent
 from app.services.artifact_intent import requested_artifact_suffixes
 from app.services.message_attachments import AttachmentContextUnavailable, load_model_attachment_context, load_model_image_context
@@ -128,9 +127,9 @@ from app.models.workspace_thread import WorkspaceDispatch
 from app.services.runtime_checkpoint import open_async_checkpointer
 from app.services.mcp_tool_search import McpToolState, make_tool_search, selected_mcp_tools
 from app.services.runtime_adapter import CONVERSATION_SUMMARY_PROMPT, DeepAgentsRuntimeAdapter, RuntimeAdapter, RuntimeRunConfig
-from app.services.tool_registry import RESERVED_TOOL_NAMES, ToolContext
+from app.services.tool_registry import RESERVED_TOOL_NAMES, ToolContext, ToolSpec, get_tool_spec
 from app.services.skills import load_run_skill_files
-from app.services.user_tools import load_run_tools, model_tool_name, tool_display_name, skill_tool_catalog, tool_name_aliases
+from app.services.user_tools import load_run_tools, model_tool_name, skill_tool_catalog, tool_display_name, tool_name_aliases
 from app.services.workspace_handoff import WorkspaceHandoffUnavailable, can_read_workspace_sources, workspace_handoff_text, workspace_predecessors
 
 
@@ -314,6 +313,7 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
         self.cost_output_price = config.cost_output_price
         self.skill_paths = config.skill_paths
         self.history_read_snapshots: dict[str, list[str]] = {}
+        self.tool_specs = dict(config.tool_specs)
         self.tool_aliases = {
             name: target
             for name, target in (config.tool_aliases or {}).items()
@@ -341,10 +341,10 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
             denied_tools = await denied_tool_names(db, self.run_id, self.allowed_names)
             current_run = await db.get(AgentRun, self.run_id)
             allowed = await allowed_session_tools(db, current_run) if current_run else {}
-            if current_run is not None and MEMORY_TOOL_NAME in self.allowed_names:
-                preferences = await db.get(MemorySettings, current_run.owner_id)
-                if not preferences or not preferences.allow_use:
-                    denied_tools.add(MEMORY_TOOL_NAME)
+            if current_run is not None:
+                for name, spec in self.tool_specs.items():
+                    if name in self.allowed_names and spec.is_available is not None and not await spec.is_available(db, current_run):
+                        denied_tools.add(name)
             self.session_allowed_names.clear()
             self.session_allowed_names.update(allowed)
         selected = selected_mcp_tools(request.state, self.run_id)
@@ -495,16 +495,15 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                     status="error",
                 )
         tool_call_id = CURRENT_TOOL_CALL_ID.get() or str(uuid5(NAMESPACE_URL, f"{self.run_id}:{request.tool_call['id']}"))
+        spec = self.tool_specs.get(tool_name)
         event_name = tool_name
         invocation_id = None
         invocation_effect = ToolEffect.READ
         call_timeout = effective_tool_timeout(self.tool_timeout_seconds, tool_name=tool_name)
         activated_skill_id = None
         skill_phase = None
-        call_kind = RunCallKind.KNOWLEDGE if tool_name == "search_knowledge_base" else RunCallKind.TOOL
-        display_name = "知识库检索" if call_kind == RunCallKind.KNOWLEDGE else tool_name
-        if tool_name == MEMORY_TOOL_NAME:
-            call_kind, display_name = RunCallKind.MEMORY, "个人记忆检索"
+        call_kind = spec.call_kind if spec is not None else RunCallKind.TOOL
+        display_name = (spec.display_name or tool_name) if spec is not None else tool_name
         async with self.sessions.begin() as db:
             run = await db.get(AgentRun, self.run_id)
             if await denied_in_run(db, self.run_id, tool_name, request.tool_call["id"], request.tool_call.get("args", {})):
@@ -533,87 +532,57 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                 display_name = f"{skill_name}@v{fixed_skill.skill_version}"
                 if path.endswith("/SKILL.md"):
                     activated_skill_id = fixed_skill.skill_id
-            elif tool_name.startswith("user_tool_"):
-                try:
-                    available = await load_run_tools(db, self.run_id, run.owner_id)
-                except Exception as exc:
-                    raise PermissionError("Tool 授权已失效") from exc
-                matched = next(((item, version) for item, version in available if model_tool_name(item) == tool_name), None)
-                if matched is None:
-                    raise PermissionError("Tool 未在本轮授权")
-                item, version = matched
-                if tool_name in self.session_allowed_names and request.tool_call["id"] not in self.approved_call_ids:
-                    allowed = await allowed_session_tools(db, run)
-                    if tool_name not in allowed:
-                        raise PermissionError("会话放行已撤销或策略已变化，请重新确认工具调用")
-                    from app.services.run_manager import _append_running_event
-
-                    await _append_running_event(
-                        db,
-                        run.id,
-                        self.lease_token,
-                        RunEventType.MCP_APPROVAL_ALLOWED,
-                        tool_name=tool_name,
-                        tool_call_id=tool_call_id,
-                        details={
-                            "tool_id": item.id,
-                            "tool_version": version.version,
-                            "source": "session",
-                        },
-                    )
-                display_name = tool_display_name(item)
-                call_kind = RunCallKind.MCP if item.kind == ToolKind.MCP else RunCallKind.TOOL
-                if item.skill_id is not None:
-                    binding = await db.execute(
-                        select(SkillScript, Skill, RunSkill)
-                        .join(Skill, Skill.id == SkillScript.skill_id)
-                        .join(RunSkill, RunSkill.skill_id == Skill.id)
-                        .where(
-                            SkillScript.tool_id == item.id,
-                            SkillScript.package_hash == version.content_hash,
-                            RunSkill.run_id == self.run_id,
+            elif spec is not None and spec.authorize_call is not None:
+                auth = await spec.authorize_call(
+                    db,
+                    run,
+                    tool_call_id,
+                    request.tool_call["id"],
+                    self.lease_token,
+                    self.session_allowed_names,
+                    self.approved_call_ids,
+                )
+                call_kind = auth.call_kind
+                if auth.display_name is not None:
+                    display_name = auth.display_name
+                if auth.skill_phase is not None:
+                    skill_phase = auth.skill_phase
+                if auth.call_timeout is not None:
+                    call_timeout = auth.call_timeout
+                if auth.record_invocation and auth.tool_id is not None and auth.tool_version is not None:
+                    invocation_id = CURRENT_TOOL_CALL_ID.get()
+                    invocation_effect = auth.invocation_effect
+                    existing = await db.scalar(select(ToolInvocation).where(ToolInvocation.run_id == self.run_id, ToolInvocation.call_id == invocation_id))
+                    if existing is not None:
+                        raise PermissionError("该工具调用已有执行记录，禁止自动重放")
+                    arguments_hash = hashlib.sha256(
+                        json.dumps(request.tool_call.get("args", {}), sort_keys=True, ensure_ascii=False, default=str).encode(),
+                    ).hexdigest()
+                    if invocation_effect == ToolEffect.WRITE:
+                        unknown = await db.scalar(
+                            select(ToolInvocation.id)
+                            .where(
+                                ToolInvocation.run_id == self.run_id,
+                                ToolInvocation.tool_id == auth.tool_id,
+                                ToolInvocation.arguments_hash == arguments_hash,
+                                ToolInvocation.state == ToolInvocationState.UNKNOWN,
+                            )
+                            .limit(1),
+                        )
+                        if unknown is not None:
+                            raise PermissionError("同一写操作已有结果未知记录，禁止更换调用 ID 自动补做")
+                    db.add(
+                        ToolInvocation(
+                            run_id=self.run_id,
+                            call_id=invocation_id,
+                            tool_id=auth.tool_id,
+                            tool_version=auth.tool_version,
+                            state=ToolInvocationState.RUNNING,
+                            arguments_hash=arguments_hash,
+                            is_deleted=0,
+                            status=1,
                         ),
                     )
-                    fixed_script = binding.first()
-                    if fixed_script is not None:
-                        script, skill, fixed = fixed_script
-                        call_kind = RunCallKind.SKILL
-                        skill_phase = SkillActivityPhase.SCRIPT
-                        display_name = f"{skill.name}@v{fixed.skill_version} / {script.path}"
-                call_timeout = effective_tool_timeout(self.tool_timeout_seconds, kind=item.kind)
-                invocation_id = CURRENT_TOOL_CALL_ID.get()
-                invocation_effect = version.effect
-                existing = await db.scalar(select(ToolInvocation).where(ToolInvocation.run_id == self.run_id, ToolInvocation.call_id == invocation_id))
-                if existing is not None:
-                    raise PermissionError("该工具调用已有执行记录，禁止自动重放")
-                arguments_hash = hashlib.sha256(
-                    json.dumps(request.tool_call.get("args", {}), sort_keys=True, ensure_ascii=False, default=str).encode(),
-                ).hexdigest()
-                if invocation_effect == ToolEffect.WRITE:
-                    unknown = await db.scalar(
-                        select(ToolInvocation.id)
-                        .where(
-                            ToolInvocation.run_id == self.run_id,
-                            ToolInvocation.tool_id == item.id,
-                            ToolInvocation.arguments_hash == arguments_hash,
-                            ToolInvocation.state == ToolInvocationState.UNKNOWN,
-                        )
-                        .limit(1),
-                    )
-                    if unknown is not None:
-                        raise PermissionError("同一写操作已有结果未知记录，禁止更换调用 ID 自动补做")
-                db.add(
-                    ToolInvocation(
-                        run_id=self.run_id,
-                        call_id=invocation_id,
-                        tool_id=item.id,
-                        tool_version=version.version,
-                        state=ToolInvocationState.RUNNING,
-                        arguments_hash=arguments_hash,
-                        is_deleted=0,
-                        status=1,
-                    ),
-                )
             await reserve_tool_call(db, self.run_id, self.lease_token)
             await append_tool_event(
                 db,
@@ -670,8 +639,8 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
         argument_error = event_type == RunEventType.TOOL_FAILED and is_tool_argument_error(result.content)
         result_unknown = invocation_id is not None and invocation_effect == ToolEffect.WRITE and event_type == RunEventType.TOOL_FAILED and not argument_error
         async with self.sessions.begin() as db:
-            if tool_name == MEMORY_TOOL_NAME and self.memory_context is not None and isinstance(result, ToolMessage) and isinstance(result.artifact, dict):
-                await record_memory_search(db, self.memory_context, tool_call_id, result.artifact)
+            if spec is not None and spec.on_result is not None:
+                await spec.on_result(db, self.memory_context, tool_call_id, result)
             await append_tool_event(
                 db,
                 self.run_id,
@@ -1129,6 +1098,33 @@ async def _summarize_history(ctx: RunExecutionContext, messages: list[BaseMessag
     return summary
 
 
+def _collect_tool_specs(tools: Sequence[BaseTool], available_tools: Sequence) -> dict[str, ToolSpec]:
+    """收集工具实例上的 ToolSpec 元数据，并为未经注册表包装的测试工具补齐基本元数据。"""
+    by_model_name = {model_tool_name(item): item for item in available_tools}
+    specs: dict[str, ToolSpec] = {}
+    for tool in tools:
+        spec = get_tool_spec(tool)
+        if spec is None:
+            matched = by_model_name.get(tool.name)
+            is_mcp = matched is not None and matched.kind == ToolKind.MCP
+            spec = ToolSpec(
+                name=tool.name,
+                factory=lambda _ctx, _t=tool: _t,
+                enabled=lambda _run: True,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+                call_kind=RunCallKind.MCP if is_mcp else RunCallKind.KNOWLEDGE if tool.name == "search_knowledge_base" else RunCallKind.TOOL,
+                display_name=tool_display_name(matched) if matched is not None else tool.name,
+                defer_schema=is_mcp,
+                tool_id=matched.id if matched is not None else None,
+                tool_kind=matched.kind if matched is not None else None,
+                checks_skill_reports=tool.name == "render_skill_document",
+            )
+        specs[tool.name] = spec
+    return specs
+
+
 async def _resolve_prepared_tools(
     db: AsyncSession,
     sessions: async_sessionmaker[AsyncSession],
@@ -1137,7 +1133,7 @@ async def _resolve_prepared_tools(
     resolve_tools: ToolResolver | None,
     *,
     resume: bool,
-) -> tuple[list[BaseTool], dict[str, bool], dict[str, BaseTool], dict[str, str], dict[str, str]] | str:
+) -> tuple[list[BaseTool], dict[str, bool], dict[str, BaseTool], dict[str, str], dict[str, object]] | str:
     """解析并校验本轮工具集合、动态 MCP 搜索及 Skill 别名目录，失败时返回故障码。"""
     tools: list[BaseTool] = []
     interrupt_on: dict[str, bool] = {}
@@ -1155,19 +1151,29 @@ async def _resolve_prepared_tools(
         available_tools = [item for item, _ in await load_run_tools(db, run.id, run.owner_id)]
     except Exception:
         return "tool_access_revoked"
-    deferred_names = {model_tool_name(item) for item in available_tools if item.kind == ToolKind.MCP}
+    tool_specs = _collect_tool_specs(tools, available_tools)
     deferred_tools = (
-        {tool.name: tool for tool in tools if tool.name in deferred_names} if get_config().MCP_TOOL_SCHEMA_MODE == McpToolSchemaMode.DYNAMIC else {}
+        {
+            tool.name: tool
+            for tool in tools
+            if (spec := tool_specs.get(tool.name)) is not None and spec.defer_schema
+        }
+        if get_config().MCP_TOOL_SCHEMA_MODE == McpToolSchemaMode.DYNAMIC
+        else {}
     )
     if deferred_tools:
         if any(tool.name == "tool_search" for tool in tools):
             return "runtime_error"
-        tools.append(make_tool_search(ToolContext(sessions, run.id, run.owner_id, lease_token), deferred_tools))
+        search_tool = make_tool_search(ToolContext(sessions, run.id, run.owner_id, lease_token), deferred_tools)
+        tools.append(search_tool)
+        search_spec = get_tool_spec(search_tool)
+        if search_spec is not None:
+            tool_specs[search_tool.name] = search_spec
     aliases = tool_name_aliases(available_tools, {tool.name for tool in tools} | RESERVED_TOOL_NAMES | {"tool_search"})
     if resume and not tools:
         return "runtime_error"
     catalog = skill_tool_catalog(available_tools, aliases)
-    return tools, interrupt_on, deferred_tools, aliases, {"catalog": catalog}
+    return tools, interrupt_on, deferred_tools, aliases, {"catalog": catalog, "tool_specs": tool_specs}
 
 
 async def prepare_run_context(
@@ -1254,6 +1260,7 @@ async def prepare_run_context(
                 return await fail_run(db, run_id, lease_token, resolved_tools)
             tools, interrupt_on, deferred_tools, aliases, extra = resolved_tools
             catalog = extra["catalog"]
+            tool_specs = extra["tool_specs"]
             skill_files = {path: content + catalog if path.endswith("/SKILL.md") else content for path, content in skill_files.items()}
             approval = (
                 await db.scalar(select(RunApproval).where(RunApproval.run_id == run_id, RunApproval.checkpoint_id == run.checkpoint_id))
@@ -1263,7 +1270,8 @@ async def prepare_run_context(
             denied_names = await denied_tool_names(db, run_id, (tool.name for tool in tools))
             original_calls = {action.get("call_id") for action in approval.actions} if approval is not None else set()
             session_allowed_names = set(await allowed_session_tools(db, run))
-            knowledge_scope = await load_knowledge_scope(db, run) if any(tool.name == "search_knowledge_base" for tool in tools) else ""
+            has_knowledge_tool = any(spec.call_kind == RunCallKind.KNOWLEDGE for spec in tool_specs.values())
+            knowledge_scope = await load_knowledge_scope(db, run) if has_knowledge_tool else ""
             catalog_model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
             if image_blocks and (catalog_model is None or ModelCapability.VISION not in (catalog_model.verified_capabilities or [])):
                 return await fail_run(db, run_id, lease_token, "attachment_unavailable")
@@ -1338,6 +1346,7 @@ async def prepare_run_context(
         model=model,
         catalog_model=catalog_model,
         tools=tools,
+        tool_specs=tool_specs,
         interrupt_on=interrupt_on,
         deferred_tools=deferred_tools,
         aliases=aliases,
@@ -1494,7 +1503,7 @@ async def _await_stream_with_watcher(ctx: RunExecutionContext, runtime: DeepAgen
             ctx.run_id,
             ctx.lease_token,
             publish_text=ctx.publish_text_live(),
-            check_skill_reports=any(tool.name == "render_skill_document" for tool in ctx.tools),
+            check_skill_reports=any(spec.checks_skill_reports for spec in ctx.tool_specs.values()),
             publish_reasoning=not ctx.strict_knowledge and ctx.run.agent_thinking_mode != ModelThinkingMode.DISABLED,
         ),
     )

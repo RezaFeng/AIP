@@ -48,8 +48,8 @@ Agent 会话通过 AG-UI 提交。工作区的自动匹配和多方协作通过�
 | `app/services/runtime_adapter.py` | 配置 DeepAgents 工具、检查点线程和长会话摘要；摘要调用计入 Run 预算。 |
 | `app/services/runtime_checkpoint.py` | 打开独立的 LangGraph SQLite 或 PostgreSQL Checkpointer。 |
 | `app/services/artifact_store.py`、`message_attachments.py`、`attachment_text.py` | 私有文件存储、消息附件引用、常见文件文本提取和清理。 |
-| `app/services/artifact_renderers.py`、`worker_tools.py` | 生成常见格式文件，按会话授权列出或读取旧产物，并装配本轮已授权用户 Tool。 |
-| `app/services/user_tools.py`、`tool_environments.py` | Tool 定义、授权、版本快照、自然名称映射，以及依赖准备任务、锁和缓存校验。 |
+| `app/services/tool_registry.py`、`artifact_renderers.py`、`worker_tools.py` | 统一 `ToolSource` / `ToolSpec` 元数据契约与 `ToolRegistry` 注册表，各内置及用户 Tool 来源装配，生成常见格式文件并按会话授权读写产物。 |
+| `app/services/user_tools.py`、`tool_environments.py` | Tool 定义、授权、版本快照与单记录复核、自然名称映射，以及依赖准备任务、锁和缓存校验。 |
 | `app/services/script_sandbox.py`、`mcp_tools.py`、`mcp_stdio.py` | 在 Docker 中执行脚本；通过标准 HTTP 或容器 stdio 发现和调用 MCP 工具，统一处理协议与结果限额。 |
 | `app/services/mcp_connections.py`、`mcp_policy.py`、`session_approval.py` | 管理 MCP 连接、固定执行配置、凭据与撤权；计算分层审批及会话放行，Tool 与 Run 继续固定版本。 |
 | `app/services/knowledge.py`、`knowledge_jobs.py` | 知识库授权、完整索引代、检索审计，以及可恢复的后台解析和原子发布。 |

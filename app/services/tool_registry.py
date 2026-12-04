@@ -6,13 +6,22 @@
 """为运行时工具声明权限、审批和恢复边界。"""
 
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from typing import Any, Protocol
 
 from langchain_core.tools import BaseTool
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.enums import ModelCapability, RecoveryPolicy, RunState, ToolEffect
+from app.core.enums import (
+    ModelCapability,
+    RecoveryPolicy,
+    RunCallKind,
+    RunState,
+    SkillActivityPhase,
+    ToolEffect,
+    ToolKind,
+)
 from app.models.admin import Admin
 from app.models.agent_run import AgentRun
 from app.models.base import shanghai_now
@@ -21,6 +30,7 @@ from app.models.provider_connection import ProviderConnection
 from app.services.agent_access import can_access_run_agent
 
 RESERVED_TOOL_NAMES = frozenset({"ls", "read_file", "write_file", "edit_file", "glob", "grep", "execute", "task", "write_todos", "tool_search"})
+TOOL_SPEC_METADATA_KEY = "y_point_tool_spec"
 
 
 @dataclass(frozen=True)
@@ -61,6 +71,36 @@ class ToolContext:
         return run
 
 
+@dataclass(frozen=True, slots=True)
+class ToolCallAuthResult:
+    """单次工具调用前授权与审计元数据结果。"""
+
+    call_kind: RunCallKind = RunCallKind.TOOL
+    display_name: str | None = None
+    skill_phase: SkillActivityPhase | None = None
+    call_timeout: int | None = None
+    record_invocation: bool = False
+    tool_id: int | None = None
+    tool_version: int | None = None
+    invocation_effect: ToolEffect = ToolEffect.READ
+
+
+ToolCallAuthorizer = Callable[
+    [AsyncSession, AgentRun, str, str, str, frozenset[str] | set[str], frozenset[str] | set[str]],
+    Awaitable[ToolCallAuthResult],
+]
+ToolResultHook = Callable[[AsyncSession, ToolContext | None, str, Any], Awaitable[None]]
+
+
+@dataclass(frozen=True, slots=True)
+class ToolSourceContext:
+    """工具提供者收集本轮 ToolSpec 时的共享只读上下文。"""
+
+    sessions: async_sessionmaker[AsyncSession]
+    mcp_sessions: Any = None
+    model: ModelCatalog | None = None
+
+
 @dataclass(frozen=True)
 class ToolSpec:
     name: str
@@ -70,6 +110,57 @@ class ToolSpec:
     effect: ToolEffect
     recovery: RecoveryPolicy
     staged: bool = False
+    call_kind: RunCallKind = RunCallKind.TOOL
+    display_name: str | None = None
+    prompt_fragment: str | None = None
+    defer_schema: bool = False
+    tool_id: int | None = None
+    tool_kind: ToolKind | None = None
+    record_invocation: bool = False
+    checks_skill_reports: bool = False
+    policy_verified: bool = False
+    require_active_on_resolve: bool = True
+    is_available: Callable[[AsyncSession, AgentRun], Awaitable[bool]] | None = None
+    authorize_call: ToolCallAuthorizer | None = None
+    on_result: ToolResultHook | None = None
+
+
+class ToolSource(Protocol):
+    """统一工具来源协议：声明本轮运行可用的工具规格及运行时策略。"""
+
+    async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]: ...
+
+
+_TOOL_SOURCES: dict[str, ToolSource] = {}
+
+
+def register_tool_source(name: str, source: ToolSource) -> None:
+    """按名称幂等注册外部工具来源提供者。"""
+    _TOOL_SOURCES[name] = source
+
+
+def unregister_tool_source(name: str) -> None:
+    """移除已注册的外部工具来源提供者。"""
+    _TOOL_SOURCES.pop(name, None)
+
+
+def iter_tool_sources() -> tuple[ToolSource, ...]:
+    """返回当前注册的全部扩展工具来源提供者。"""
+    return tuple(_TOOL_SOURCES.values())
+
+
+def attach_tool_spec(tool: BaseTool, spec: ToolSpec) -> BaseTool:
+    """在已构建的工具实例上挂载不可篡改的平台规格元数据。"""
+    metadata = dict(tool.metadata or {})
+    metadata[TOOL_SPEC_METADATA_KEY] = spec
+    tool.metadata = metadata
+    return tool
+
+
+def get_tool_spec(tool: BaseTool) -> ToolSpec | None:
+    """读取工具实例携带的平台规格元数据。"""
+    spec = (getattr(tool, "metadata", None) or {}).get(TOOL_SPEC_METADATA_KEY)
+    return spec if isinstance(spec, ToolSpec) else None
 
 
 class ToolRegistry:
@@ -88,19 +179,22 @@ class ToolRegistry:
         if spec.effect not in ToolEffect or spec.recovery not in RecoveryPolicy:
             raise ValueError("工具副作用或恢复策略无效")
         if spec.effect == ToolEffect.WRITE and (
-            spec.recovery == RecoveryPolicy.SAFE or (not spec.requires_approval and (not (spec.staged and spec.recovery == RecoveryPolicy.IDEMPOTENT)))
+            spec.recovery == RecoveryPolicy.SAFE
+            or (not spec.policy_verified and not spec.requires_approval and not (spec.staged and spec.recovery == RecoveryPolicy.IDEMPOTENT))
         ):
             raise ValueError("写工具必须经过审批，或仅暂存并具备幂等策略")
         self._specs[spec.name] = spec
 
     async def resolve(self, db: AsyncSession, run: AgentRun, sessions: async_sessionmaker[AsyncSession]) -> tuple[list[BaseTool], dict[str, bool]]:
-        """仅实例化当前运行获准使用的工具，并返回审批配置。"""
+        """仅实例化当前运行获准使用的工具，挂载规格元数据并返回审批配置。"""
         selected = [spec for spec in self._specs.values() if spec.enabled(run)]
         if not selected:
             return [], {}
         context = ToolContext(sessions, run.id, run.owner_id, run.lease_token)
-        await context.require_active(db, enabled=lambda current: all(spec.enabled(current) for spec in selected))
-        tools = [spec.factory(context) for spec in selected]
+        active_required = [spec for spec in selected if spec.require_active_on_resolve]
+        if active_required:
+            await context.require_active(db, enabled=lambda current: all(spec.enabled(current) for spec in active_required))
+        tools = [attach_tool_spec(spec.factory(context), spec) for spec in selected]
         if any(tool.name != spec.name for tool, spec in zip(tools, selected, strict=True)):
             raise ValueError("工具实现名称与注册声明不一致")
         return tools, {spec.name: True for spec in selected if spec.requires_approval}

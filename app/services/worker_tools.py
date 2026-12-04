@@ -10,12 +10,13 @@ import hashlib
 import json
 import os
 import stat
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from time import perf_counter
 
 from botocore.exceptions import BotoCoreError, ClientError
-from langchain_core.tools import BaseTool, ToolException, tool
+from langchain_core.messages import ToolMessage
+from langchain_core.tools import BaseTool, StructuredTool, ToolException, tool
 from loguru import logger
 from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -26,8 +27,11 @@ from app.core.enums import (
     ArtifactState,
     ModelCapability,
     RecoveryPolicy,
+    RunCallKind,
+    RunEventType,
     RunState,
     ScriptResultCacheOutcome,
+    SkillActivityPhase,
     ToolEffect,
     ToolFeedbackFailure,
     ToolKind,
@@ -35,32 +39,53 @@ from app.core.enums import (
 )
 from app.models.agent_run import AgentRun
 from app.models.artifact import Artifact
-from app.models.run_artifact_read import RunArtifactRead
 from app.models.base import shanghai_now
+from app.models.knowledge import RunKnowledgeBase
 from app.models.model_catalog import ModelCatalog
-from app.models.tool import RunTool, ToolInvocation
+from app.models.personal_memory import MemorySettings
+from app.models.run_artifact_read import RunArtifactRead
+from app.models.skill import RunSkill, Skill
+from app.models.skill_package import SkillScript
+from app.models.skill_template import SkillTemplate
+from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
 from app.models.workspace_thread import WorkspaceDispatch
-from app.services.attachment_text import GENERATED_CONTEXT_MEDIA_TYPES, extract_context_text
-from app.services.presentation_artifacts import ArtifactSlide, render_presentation_artifact
 from app.services.artifact_renderers import ArtifactSheet, render_document_artifact, render_spreadsheet_artifact, render_text_artifact
 from app.services.artifact_store import artifact_read_max_bytes, artifact_root, can_access_result_source, stage_generated_artifact, storage_path
+from app.services.attachment_text import GENERATED_CONTEXT_MEDIA_TYPES, extract_context_text
 from app.services.call_timeouts import effective_tool_timeout
-from app.services.private_blob_store import read_blob, using_s3
-from app.services.tool_registry import ToolContext, ToolRegistry, ToolSpec
-from app.services.user_tools import load_run_tools, model_tool_name, tool_display_name
-from app.services.script_sandbox import ScriptInputRejected, run_script
-from app.services.tool_environments import require_script_environment
+from app.services.knowledge_tool import knowledge_search_tool
+from app.services.mcp_access import can_borrow_credentials
+from app.services.mcp_policy import tool_callability
+from app.services.mcp_results import deliver_mcp_result
 from app.services.mcp_tools import invoke_mcp_tool
-from app.services.tool_execution import CURRENT_TOOL_CALL_ID
+from app.services.memory_retrieval import MEMORY_TOOL_NAME, memory_search_tool, record_memory_search
+from app.services.presentation_artifacts import ArtifactSlide, render_presentation_artifact
+from app.services.private_blob_store import read_blob, using_s3
 from app.services.provider_credentials import decrypt_credentials
+from app.services.run_manager import _append_running_event
+from app.services.script_result_cache import script_result_cache
+from app.services.script_sandbox import ScriptInputRejected, run_script
+from app.services.session_approval import allowed_session_tools
+from app.services.skill_package_runtime import managed_script_resources
+from app.services.skill_reports import skill_document_tool
 from app.services.tool_arguments import ScriptInputToolError, ToolArgumentsError, tool_argument_error_content, validate_tool_arguments
 from app.services.tool_delivery import ToolNotSentError, mark_request_not_sent
+from app.services.tool_environments import require_script_environment
+from app.services.tool_execution import CURRENT_TOOL_CALL_ID
+from app.services.tool_registry import (
+    ToolCallAuthResult,
+    ToolContext,
+    ToolRegistry,
+    ToolSource,
+    ToolSourceContext,
+    ToolSpec,
+    iter_tool_sources,
+)
 from app.services.tool_results import deliver_script_result, result_reader_tool
 from app.services.tool_reuse_probe import measure_script_reuse
-from app.services.script_result_cache import script_result_cache
-from app.services.workspace_handoff import WorkspaceHandoffUnavailable, can_read_workspace_sources, workspace_predecessors, workspace_run_visible
+from app.services.user_tools import load_run_tool, load_run_tools, model_tool_name, tool_display_name
 from app.services.workspace_coordination import FOLLOWUP_TOOL, eligible_followup_members, workspace_evidence_tool
-from langchain_core.tools import StructuredTool
+from app.services.workspace_handoff import WorkspaceHandoffUnavailable, can_read_workspace_sources, workspace_predecessors, workspace_run_visible
 
 MAX_TOOL_TEXT_BYTES = 64 * 1024
 ToolResolver = Callable[[AsyncSession, AgentRun], Awaitable[tuple[list[BaseTool], dict[str, bool]]]]
@@ -406,30 +431,163 @@ def _create_presentation_artifact(context: ToolContext) -> BaseTool:
     return create_presentation_artifact
 
 
-def make_worker_tool_resolver(sessions: async_sessionmaker[AsyncSession], *, mcp_sessions=None) -> ToolResolver:
-    """装载本次 Run 启用的工具，并在执行时复核当前授权。"""
+MEMORY_PROMPT_FRAGMENT = (
+    "\n用户明确要求查个人记忆，或根据会话语境询问自己已保存的设置时，调用 search_personal_memory，参数填精简主题词。"
+    "只有本轮工具返回的 hits 可以作为已检索个人记忆的依据。"
+    "空结果按工具的 message 说明本次查询情况，不能据此断言用户从未保存过相关记忆或推翻历史命中。"
+    "历史工具消息仅保留引用占位，不代表当时没有命中，也不能作为本轮个人事实的依据。"
+)
+CREATE_ARTIFACT_PROMPT_FRAGMENT = (
+    "\n当用户要求生成可下载的文件时，按扩展名调用对应工具："
+    "TXT/Markdown/HTML/JSON/CSV 使用 create_text_artifact，DOCX/PDF 使用 create_document_artifact，"
+    "XLSX 使用 create_spreadsheet_artifact，PPT/PPTX/PowerPoint 演示文稿使用 create_presentation_artifact。"
+    "要求 PPTX 时必须交付真实 .pptx，不能用 DOCX、大纲或代码替代。工具成功后再回复用户。"
+    "Markdown 代码块不能代替文件产物。"
+)
+SKILL_REPORT_PROMPT_FRAGMENT = (
+    "\n若 Skill 定义了 DOCX 报告模板，先读取该 Skill 的 SKILL.md 及字段契约，"
+    "按 Skill 正文中的流程调用业务工具获取数据，或读取用户提供的材料，再用 render_skill_document 生成模板产物。"
+    "由任务决定使用哪个 Skill，不要求用户选择报告模式；未使用的 Skill 不要求生成文件。"
+    "不能用通用文档工具替代固定模板；资料缺少事实时应标明缺失，不能编造。"
+)
 
-    async def resolve_tools(db: AsyncSession, run: AgentRun) -> tuple[list[BaseTool], dict[str, bool]]:
-        """根据当前运行授权解析注册工具及审批配置。"""
-        from app.models.knowledge import RunKnowledgeBase
-        from app.models.personal_memory import MemorySettings
-        from app.services.knowledge_tool import knowledge_search_tool
-        from app.services.memory_retrieval import MEMORY_TOOL_NAME, memory_search_tool
 
-        registry = ToolRegistry()
-        knowledge_enabled = await db.scalar(select(RunKnowledgeBase.id).where(RunKnowledgeBase.run_id == run.id).limit(1)) is not None
-        if knowledge_enabled:
-            registry.register(
-                ToolSpec(
-                    name="search_knowledge_base",
-                    factory=knowledge_search_tool,
-                    enabled=lambda current: current.id == run.id,
-                    requires_approval=False,
-                    effect=ToolEffect.READ,
-                    recovery=RecoveryPolicy.SAFE,
-                ),
+def _session_artifacts_prompt_fragment() -> str:
+    """按当前平台附件上下文预算生成会话历史产物读取提示。"""
+    return (
+        "\n当用户要求继续修改、分析或引用本会话先前生成的文件时，先用 list_session_artifacts 查找文件，"
+        "再按需用 read_generated_artifact 读取目标文件。多个文件都可能符合时先请用户明确目标；"
+        "不要假定仅凭先前对话就掌握文件的完整内容。"
+        f"当前平台附件提取文本与元信息的合计预算为 {get_config().ATTACHMENT_CONTEXT_MAX_BYTES} 字节，"
+        "由平台按当前配置校验。已提供的附件正文应依据实际内容审查。"
+        "本轮已选入上下文的用户上传附件，其正文在用户消息的‘参考文件内容’中，直接使用这些资料；"
+        "read_generated_artifact 仅用于先前生成的文件，不能传入用户上传附件的 ID。"
+    )
+
+
+def _supports_tools(model: ModelCatalog | None) -> bool:
+    return model is not None and ModelCapability.TOOLS in (model.verified_capabilities or [])
+
+
+async def _memory_tool_available(db: AsyncSession, run: AgentRun) -> bool:
+    preferences = await db.get(MemorySettings, run.owner_id)
+    return bool(preferences and preferences.allow_use)
+
+
+async def _record_memory_result(db: AsyncSession, memory_context: ToolContext | None, call_id: str, result: object) -> None:
+    if memory_context is not None and isinstance(result, ToolMessage) and isinstance(result.artifact, dict):
+        await record_memory_search(db, memory_context, call_id, result.artifact)
+
+
+async def _confirm_invocation_success(sessions: async_sessionmaker[AsyncSession], run_id: str) -> None:
+    """先记录已确认成功的执行，再交付可能需要留存的结果。"""
+    call_id = CURRENT_TOOL_CALL_ID.get()
+    if call_id is None:
+        return
+    async with sessions.begin() as audit_db:
+        await audit_db.execute(
+            update(ToolInvocation)
+            .where(
+                ToolInvocation.run_id == run_id,
+                ToolInvocation.call_id == call_id,
+                ToolInvocation.state == ToolInvocationState.RUNNING,
             )
-        registry.register(
+            .values(state=ToolInvocationState.COMPLETED, failure_code=None)
+        )
+
+
+async def _authorize_user_tool_call(
+    db: AsyncSession,
+    run: AgentRun,
+    tool_call_id: str,
+    request_call_id: str,
+    lease_token: str,
+    session_allowed_names: frozenset[str] | set[str],
+    approved_call_ids: frozenset[str] | set[str],
+    *,
+    tool_id: int,
+) -> ToolCallAuthResult:
+    """按单一 tool_id 复核本轮固定授权、会话放行及调用展示元数据。"""
+    try:
+        item, version = await load_run_tool(db, run.id, run.owner_id, tool_id)
+    except Exception as exc:
+        raise PermissionError("Tool 授权已失效") from exc
+    tool_name = model_tool_name(item)
+    if tool_name in session_allowed_names and request_call_id not in approved_call_ids:
+        allowed = await allowed_session_tools(db, run)
+        if tool_name not in allowed:
+            raise PermissionError("会话放行已撤销或策略已变化，请重新确认工具调用")
+        await _append_running_event(
+            db,
+            run.id,
+            lease_token,
+            RunEventType.MCP_APPROVAL_ALLOWED,
+            tool_name=tool_name,
+            tool_call_id=tool_call_id,
+            details={
+                "tool_id": item.id,
+                "tool_version": version.version,
+                "source": "session",
+            },
+        )
+    display_name = tool_display_name(item)
+    call_kind = RunCallKind.MCP if item.kind == ToolKind.MCP else RunCallKind.TOOL
+    skill_phase = None
+    if item.skill_id is not None:
+        binding = await db.execute(
+            select(SkillScript, Skill, RunSkill)
+            .join(Skill, Skill.id == SkillScript.skill_id)
+            .join(RunSkill, RunSkill.skill_id == Skill.id)
+            .where(
+                SkillScript.tool_id == item.id,
+                SkillScript.package_hash == version.content_hash,
+                RunSkill.run_id == run.id,
+            ),
+        )
+        fixed_script = binding.first()
+        if fixed_script is not None:
+            script, skill, fixed = fixed_script
+            call_kind = RunCallKind.SKILL
+            skill_phase = SkillActivityPhase.SCRIPT
+            display_name = f"{skill.name}@v{fixed.skill_version} / {script.path}"
+    return ToolCallAuthResult(
+        call_kind=call_kind,
+        display_name=display_name,
+        skill_phase=skill_phase,
+        call_timeout=effective_tool_timeout(run.tool_timeout_seconds, kind=item.kind),
+        record_invocation=True,
+        tool_id=item.id,
+        tool_version=version.version,
+        invocation_effect=version.effect,
+    )
+
+
+class KnowledgeToolSource:
+    """为关联了知识库检索权限的 Run 提供知识检索工具。"""
+
+    async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
+        enabled = await db.scalar(select(RunKnowledgeBase.id).where(RunKnowledgeBase.run_id == run.id).limit(1)) is not None
+        if not enabled:
+            return ()
+        return (
+            ToolSpec(
+                name="search_knowledge_base",
+                factory=knowledge_search_tool,
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+                call_kind=RunCallKind.KNOWLEDGE,
+                display_name="知识库检索",
+            ),
+        )
+
+
+class TextArtifactToolSource:
+    """提供上传小文本附件列表与受审批保护的读取工具。"""
+
+    async def specs(self, _db: AsyncSession, _run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
+        return (
             ToolSpec(
                 name="list_text_artifacts",
                 factory=_list_text_artifacts,
@@ -438,8 +596,6 @@ def make_worker_tool_resolver(sessions: async_sessionmaker[AsyncSession], *, mcp
                 effect=ToolEffect.READ,
                 recovery=RecoveryPolicy.SAFE,
             ),
-        )
-        registry.register(
             ToolSpec(
                 name="read_text_artifact",
                 factory=_read_text_artifact,
@@ -449,297 +605,465 @@ def make_worker_tool_resolver(sessions: async_sessionmaker[AsyncSession], *, mcp
                 recovery=RecoveryPolicy.SAFE,
             ),
         )
-        model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
-        if model is not None and ModelCapability.TOOLS in (model.verified_capabilities or []):
-            peers = await eligible_followup_members(db, run)
-            if peers:
-                def evidence_factory(context: ToolContext) -> BaseTool:
-                    """提供本轮可接收补证请求的成员。"""
-                    evidence = workspace_evidence_tool(context)
-                    labels = "、".join(f"{member.name}（ID {member.id}）" for member in peers)
-                    evidence.description += f" 可选成员：{labels}。"
-                    return evidence
 
-                registry.register(
-                    ToolSpec(
-                        name=FOLLOWUP_TOOL,
-                        factory=evidence_factory,
-                        enabled=lambda current: current.id == run.id,
-                        requires_approval=False,
-                        effect=ToolEffect.WRITE,
-                        recovery=RecoveryPolicy.IDEMPOTENT,
-                        staged=True,
-                    ),
-                )
-            if run.session_id is not None:
-                preferences = await db.get(MemorySettings, run.owner_id)
-                if preferences is not None and preferences.allow_use:
-                    registry.register(
-                        ToolSpec(
-                            name=MEMORY_TOOL_NAME,
-                            factory=memory_search_tool,
-                            enabled=lambda current: current.session_id is not None,
-                            requires_approval=False,
-                            effect=ToolEffect.READ,
-                            recovery=RecoveryPolicy.SAFE,
-                        ),
-                    )
-            workspace_chat = run.session_id is None and await db.scalar(
-                select(WorkspaceDispatch.thread_id).where(WorkspaceDispatch.fallback_run_id == run.id),
-            )
-            if run.session_id is not None or workspace_chat:
-                for name, factory in (
-                    ("list_session_artifacts", _list_session_artifacts),
-                    ("read_generated_artifact", _read_generated_artifact),
-                ):
-                    registry.register(
-                        ToolSpec(
-                            name=name,
-                            factory=factory,
-                            enabled=lambda current: current.id == run.id,
-                            requires_approval=False,
-                            effect=ToolEffect.READ,
-                            recovery=RecoveryPolicy.SAFE,
-                        ),
-                    )
-            for name, factory in (
-                ("create_text_artifact", _create_text_artifact),
-                ("create_document_artifact", _create_document_artifact),
-                ("create_spreadsheet_artifact", _create_spreadsheet_artifact),
-                ("create_presentation_artifact", _create_presentation_artifact),
+
+class WorkspaceEvidenceToolSource:
+    """为工作区主轮次汇总阶段提供幂等的成员补证工具。"""
+
+    async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
+        if not _supports_tools(context.model):
+            return ()
+        peers = await eligible_followup_members(db, run)
+        if not peers:
+            return ()
+
+        def evidence_factory(tool_ctx: ToolContext) -> BaseTool:
+            """提供本轮可接收补证请求的成员。"""
+            evidence = workspace_evidence_tool(tool_ctx)
+            labels = "、".join(f"{member.name}（ID {member.id}）" for member in peers)
+            evidence.description += f" 可选成员：{labels}。"
+            return evidence
+
+        return (
+            ToolSpec(
+                name=FOLLOWUP_TOOL,
+                factory=evidence_factory,
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.WRITE,
+                recovery=RecoveryPolicy.IDEMPOTENT,
+                staged=True,
+            ),
+        )
+
+
+class MemoryToolSource:
+    """提供个人记忆检索工具及其运行时可用性复核与结果审计钩子。"""
+
+    async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
+        if not _supports_tools(context.model) or run.session_id is None:
+            return ()
+        preferences = await db.get(MemorySettings, run.owner_id)
+        if preferences is None or not preferences.allow_use:
+            return ()
+        return (
+            ToolSpec(
+                name=MEMORY_TOOL_NAME,
+                factory=memory_search_tool,
+                enabled=lambda current: current.session_id is not None,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+                call_kind=RunCallKind.MEMORY,
+                display_name="个人记忆检索",
+                prompt_fragment=MEMORY_PROMPT_FRAGMENT,
+                is_available=_memory_tool_available,
+                on_result=_record_memory_result,
+            ),
+        )
+
+
+class ArtifactGenerationToolSource:
+    """提供会话历史产物回读工具与多格式生成产物工具。"""
+
+    async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
+        if not _supports_tools(context.model):
+            return ()
+        specs: list[ToolSpec] = []
+        workspace_chat = run.session_id is None and await db.scalar(
+            select(WorkspaceDispatch.thread_id).where(WorkspaceDispatch.fallback_run_id == run.id),
+        )
+        if run.session_id is not None or workspace_chat:
+            session_prompt = _session_artifacts_prompt_fragment()
+            for name, factory, prompt_fragment in (
+                ("list_session_artifacts", _list_session_artifacts, session_prompt),
+                ("read_generated_artifact", _read_generated_artifact, None),
             ):
-                registry.register(
+                specs.append(
                     ToolSpec(
                         name=name,
                         factory=factory,
-                        enabled=lambda current: current.model_id is not None,
+                        enabled=lambda current: current.id == run.id,
                         requires_approval=False,
-                        effect=ToolEffect.WRITE,
-                        recovery=RecoveryPolicy.IDEMPOTENT,
-                        staged=True,
+                        effect=ToolEffect.READ,
+                        recovery=RecoveryPolicy.SAFE,
+                        prompt_fragment=prompt_fragment,
                     ),
                 )
-        if run.session_id is not None and model is not None and ModelCapability.TOOLS in (model.verified_capabilities or []):
-            from app.models.skill import RunSkill
-            from app.models.skill_template import SkillTemplate
-            from app.services.skill_reports import skill_document_tool
+        for name, factory, prompt_fragment in (
+            ("create_text_artifact", _create_text_artifact, CREATE_ARTIFACT_PROMPT_FRAGMENT),
+            ("create_document_artifact", _create_document_artifact, None),
+            ("create_spreadsheet_artifact", _create_spreadsheet_artifact, None),
+            ("create_presentation_artifact", _create_presentation_artifact, None),
+        ):
+            specs.append(
+                ToolSpec(
+                    name=name,
+                    factory=factory,
+                    enabled=lambda current: current.model_id is not None,
+                    requires_approval=False,
+                    effect=ToolEffect.WRITE,
+                    recovery=RecoveryPolicy.IDEMPOTENT,
+                    staged=True,
+                    prompt_fragment=prompt_fragment,
+                ),
+            )
+        return specs
 
-            has_template = await db.scalar(
-                select(SkillTemplate.id)
-                .join(RunSkill, ((RunSkill.skill_id == SkillTemplate.skill_id) & (RunSkill.skill_version == SkillTemplate.skill_version)))
-                .where(RunSkill.run_id == run.id)
+
+class SkillReportToolSource:
+    """为绑定了 DOCX 报告模板的 Skill 会话提供模板渲染工具。"""
+
+    async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
+        if run.session_id is None or not _supports_tools(context.model):
+            return ()
+        has_template = await db.scalar(
+            select(SkillTemplate.id)
+            .join(RunSkill, ((RunSkill.skill_id == SkillTemplate.skill_id) & (RunSkill.skill_version == SkillTemplate.skill_version)))
+            .where(RunSkill.run_id == run.id)
+            .limit(1),
+        )
+        if not has_template:
+            return ()
+        return (
+            ToolSpec(
+                name="render_skill_document",
+                factory=skill_document_tool,
+                enabled=lambda current: current.session_id is not None,
+                requires_approval=False,
+                effect=ToolEffect.WRITE,
+                recovery=RecoveryPolicy.IDEMPOTENT,
+                staged=True,
+                prompt_fragment=SKILL_REPORT_PROMPT_FRAGMENT,
+                checks_skill_reports=True,
+            ),
+        )
+
+
+class ToolResultReaderSource:
+    """当存在脚本或 MCP 工具时提供大结果分段读取工具。"""
+
+    async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
+        has_external = (
+            await db.scalar(
+                select(RunTool.id)
+                .join(UserTool, UserTool.id == RunTool.tool_id)
+                .where(RunTool.run_id == run.id, UserTool.kind.in_((ToolKind.MCP, ToolKind.SCRIPT)))
                 .limit(1),
             )
-            if has_template:
-                registry.register(
-                    ToolSpec(
-                        name="render_skill_document",
-                        factory=skill_document_tool,
-                        enabled=lambda current: current.session_id is not None,
-                        requires_approval=False,
-                        effect=ToolEffect.WRITE,
-                        recovery=RecoveryPolicy.IDEMPOTENT,
-                        staged=True,
-                    ),
-                )
+            is not None
+        )
+        if not has_external:
+            return ()
+        return (
+            ToolSpec(
+                name="read_tool_result",
+                factory=result_reader_tool,
+                enabled=lambda current: current.state == RunState.RUNNING,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+            ),
+        )
+
+
+class _UserToolSourceBase:
+    """脚本与 MCP 用户工具来源的共享装配、单记录复核与审批构建基类。"""
+
+    tool_kind: ToolKind
+    defer_schema: bool = False
+    call_kind: RunCallKind = RunCallKind.TOOL
+
+    async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
         user_tools = await load_run_tools(db, run.id, run.owner_id)
-        if any(definition.kind in (ToolKind.MCP, ToolKind.SCRIPT) for definition, _ in user_tools):
-            registry.register(
-                ToolSpec(
-                    name="read_tool_result",
-                    factory=result_reader_tool,
-                    enabled=lambda current: current.state == RunState.RUNNING,
-                    requires_approval=False,
-                    effect=ToolEffect.READ,
-                    recovery=RecoveryPolicy.SAFE,
-                )
-            )
-        builtins, approvals = await registry.resolve(db, run, sessions)
+        selected_pairs = [(definition, version) for definition, version in user_tools if definition.kind == self.tool_kind]
+        if not selected_pairs:
+            return ()
         approval_policies = dict((await db.execute(select(RunTool.tool_id, RunTool.requires_approval).where(RunTool.run_id == run.id))).all())
-        for definition, version in user_tools:
+        result: list[ToolSpec] = []
+        for definition, version in selected_pairs:
             tool_name = model_tool_name(definition)
+            schema = self._sanitized_schema(version)
+            requires_approval = approval_policies.get(definition.id)
+            if requires_approval is None:
+                decision = await tool_callability(db, definition, version, run.owner_id, require_all=run.require_mcp_approval)
+                requires_approval = bool(decision["policy"]["requires_approval"] or version.approval_mode is None and version.requires_approval)
+            runner = self._make_runner(context, run, definition, tool_name)
+            description = f"工具名称：{tool_display_name(definition)}。{definition.description}"
+            tool_id = definition.id
 
-            async def invoke(_tool_id=definition.id, _tool_name=tool_name, **arguments):
-                """执行前复核本轮 Tool 授权与参数结构。"""
-                context = ToolContext(sessions, run.id, run.owner_id, run.lease_token)
+            async def authorize_call(
+                auth_db: AsyncSession,
+                auth_run: AgentRun,
+                tool_call_id: str,
+                request_call_id: str,
+                lease_token: str,
+                session_allowed_names: frozenset[str] | set[str],
+                approved_call_ids: frozenset[str] | set[str],
+                *,
+                _tool_id: int = tool_id,
+            ) -> ToolCallAuthResult:
+                return await _authorize_user_tool_call(
+                    auth_db,
+                    auth_run,
+                    tool_call_id,
+                    request_call_id,
+                    lease_token,
+                    session_allowed_names,
+                    approved_call_ids,
+                    tool_id=_tool_id,
+                )
 
-                async def resolve_current(db: AsyncSession):
-                    """读取当前租约、访问权限和本轮固定的 Tool 版本。"""
-                    try:
-                        current = await context.require_active(db, enabled=lambda item: item.id == run.id)
-                        available = await load_run_tools(db, run.id, run.owner_id)
-                        match = next((item for item in available if item[0].id == _tool_id), None)
-                        if match is None:
-                            raise ValueError("Tool 授权已失效")
-                        return current, *match
-                    except asyncio.CancelledError as exc:
-                        mark_request_not_sent(exc)
-                        raise
-                    except Exception as exc:
-                        raise ToolNotSentError("工具执行前核对失败，业务调用尚未发送") from exc
+            def build_tool(
+                _tool_ctx: ToolContext,
+                *,
+                _runner=runner,
+                _name: str = tool_name,
+                _description: str = description,
+                _schema: dict = schema,
+            ) -> BaseTool:
+                return StructuredTool.from_function(
+                    coroutine=_runner,
+                    name=_name,
+                    description=_description,
+                    args_schema=_schema,
+                    handle_tool_error=tool_argument_error_content,
+                )
 
+            result.append(
+                ToolSpec(
+                    name=tool_name,
+                    factory=build_tool,
+                    enabled=lambda current: current.id == run.id,
+                    requires_approval=bool(requires_approval),
+                    effect=ToolEffect(version.effect),
+                    recovery=RecoveryPolicy(version.recovery_policy),
+                    call_kind=self.call_kind,
+                    display_name=tool_display_name(definition),
+                    defer_schema=self.defer_schema,
+                    tool_id=definition.id,
+                    tool_kind=self.tool_kind,
+                    record_invocation=True,
+                    policy_verified=True,
+                    require_active_on_resolve=False,
+                    authorize_call=authorize_call,
+                ),
+            )
+        return result
+
+    def _sanitized_schema(self, version: UserToolVersion) -> dict:
+        schema = dict(version.input_schema)
+        if version.idempotency_key_field:
+            schema["properties"] = {key: value for key, value in schema.get("properties", {}).items() if key != version.idempotency_key_field}
+            schema["required"] = [key for key in schema.get("required", []) if key != version.idempotency_key_field]
+        return schema
+
+    def _make_runner(self, context: ToolSourceContext, run: AgentRun, definition: UserTool, tool_name: str):
+        raise NotImplementedError
+
+
+class ScriptToolSource(_UserToolSourceBase):
+    """装配并执行受管沙箱 Python/Bash 脚本及 Skill 绑定脚本工具。"""
+
+    tool_kind = ToolKind.SCRIPT
+    defer_schema = False
+    call_kind = RunCallKind.TOOL
+
+    def _make_runner(self, source_context: ToolSourceContext, run: AgentRun, definition: UserTool, tool_name: str):
+        sessions = source_context.sessions
+        tool_id = definition.id
+
+        async def invoke(**arguments):
+            """执行前按单一 tool_id 复核本轮脚本授权与参数结构。"""
+            tool_ctx = ToolContext(sessions, run.id, run.owner_id, run.lease_token)
+
+            async def resolve_current(db: AsyncSession):
                 try:
-                    async with sessions() as current_db:
-                        current, selected, selected_version = await resolve_current(current_db)
-                        timeout = effective_tool_timeout(current.tool_timeout_seconds, kind=selected.kind)
-                        if selected.kind == ToolKind.MCP:
-                            if selected_version.effect == ToolEffect.WRITE:
-                                call_id = CURRENT_TOOL_CALL_ID.get()
-                                if call_id is None:
-                                    raise ValueError("外部写工具必须经过正式执行上下文")
-                                if selected_version.recovery_policy == RecoveryPolicy.IDEMPOTENT:
-                                    if not selected_version.idempotency_key_field or not selected_version.write_contract_verified:
-                                        raise ValueError("幂等写工具缺少已验收的幂等恢复契约")
-                                    arguments = {
-                                        **arguments,
-                                        selected_version.idempotency_key_field: call_id,
-                                    }
-                            token, _ = decrypt_credentials(selected_version.encrypted_credentials)
-                            from app.services.mcp_access import can_borrow_credentials
-
-                            if not await can_borrow_credentials(current_db, selected, selected_version, run.owner_id):
-                                raise ValueError("MCP 凭据未授权共享")
-                            url = selected_version.mcp_config or selected_version.mcp_url
-                            if selected_version.mcp_config:
-                                token = selected_version.encrypted_credentials
-                            remote_name = selected_version.mcp_tool_name
-                            expected_schema = selected_version.input_schema
-                            validate_tool_arguments(selected_version.input_schema, arguments)
-                        else:
-                            validate_tool_arguments(selected_version.input_schema, arguments)
-                            language, source = selected_version.script_language, selected_version.source_code
-                            environment = await require_script_environment(selected_version)
-                            cache = await script_result_cache(current_db, current, selected, selected_version, arguments)
-                            package_options = {}
-                            if selected.skill_id is not None:
-                                from app.services.skill_package_runtime import managed_script_resources
-
-                                package_options = await managed_script_resources(current_db, run.id, run.owner_id, selected, selected_version)
-                except (ToolArgumentsError, ToolNotSentError):
-                    raise
+                    current = await tool_ctx.require_active(db, enabled=lambda item: item.id == run.id)
+                    selected, selected_version = await load_run_tool(db, run.id, run.owner_id, tool_id)
+                    return current, selected, selected_version
                 except asyncio.CancelledError as exc:
                     mark_request_not_sent(exc)
                     raise
                 except Exception as exc:
                     raise ToolNotSentError("工具执行前核对失败，业务调用尚未发送") from exc
 
-                async def confirm_success() -> None:
-                    """先记录已确认成功的执行，再交付可能需要留存的结果。"""
-                    call_id = CURRENT_TOOL_CALL_ID.get()
-                    if call_id is None:
-                        return
-                    async with sessions.begin() as audit_db:
-                        await audit_db.execute(
-                            update(ToolInvocation)
-                            .where(
-                                ToolInvocation.run_id == context.run_id,
-                                ToolInvocation.call_id == call_id,
-                                ToolInvocation.state == ToolInvocationState.RUNNING,
-                            )
-                            .values(state=ToolInvocationState.COMPLETED, failure_code=None)
-                        )
+            try:
+                async with sessions() as current_db:
+                    current, selected, selected_version = await resolve_current(current_db)
+                    timeout = effective_tool_timeout(current.tool_timeout_seconds, kind=selected.kind)
+                    validate_tool_arguments(selected_version.input_schema, arguments)
+                    language, source = selected_version.script_language, selected_version.source_code
+                    environment = await require_script_environment(selected_version)
+                    cache = await script_result_cache(current_db, current, selected, selected_version, arguments)
+                    package_options = {}
+                    if selected.skill_id is not None:
+                        package_options = await managed_script_resources(current_db, run.id, run.owner_id, selected, selected_version)
+            except (ToolArgumentsError, ToolNotSentError):
+                raise
+            except asyncio.CancelledError as exc:
+                mark_request_not_sent(exc)
+                raise
+            except Exception as exc:
+                raise ToolNotSentError("工具执行前核对失败，业务调用尚未发送") from exc
 
-                if selected.kind == ToolKind.SCRIPT:
-                    options = (
+            options = {"environment": environment} if environment is not None else {}
+            output = None
+            outcome = None
+            started = perf_counter()
+            try:
+                if cache is not None:
+                    outcome, output = await cache.read()
+                    if output is not None:
+                        async with sessions() as current_db:
+                            snapshot = await resolve_current(current_db)
+                            checked = await script_result_cache(current_db, *snapshot, arguments)
+                        if checked is None or checked.key != cache.key:
+                            outcome, output = ScriptResultCacheOutcome.INVALIDATED, None
+                if output is None:
+                    with measure_script_reuse(current, selected, selected_version, arguments):
+                        output = await run_script(language, source, arguments, timeout, **options, **package_options)
+                    if cache is not None and outcome == ScriptResultCacheOutcome.MISS and await cache.fill(output) is False:
+                        outcome = ScriptResultCacheOutcome.UNAVAILABLE
+            except ScriptInputRejected as exc:
+                if selected_version.effect != ToolEffect.READ:
+                    raise
+                raise ScriptInputToolError(
+                    json.dumps(
                         {
-                            "environment": environment,
-                        }
-                        if environment is not None
-                        else {}
-                    )
-                    output = None
-                    outcome = None
-                    started = perf_counter()
-                    try:
-                        if cache is not None:
-                            outcome, output = await cache.read()
-                            if output is not None:
-                                async with sessions() as current_db:
-                                    snapshot = await resolve_current(current_db)
-                                    checked = await script_result_cache(current_db, *snapshot, arguments)
-                                if checked is None or checked.key != cache.key:
-                                    outcome, output = ScriptResultCacheOutcome.INVALIDATED, None
-                        if output is None:
-                            with measure_script_reuse(current, selected, selected_version, arguments):
-                                output = await run_script(language, source, arguments, timeout, **options, **package_options)
-                            if cache is not None and outcome == ScriptResultCacheOutcome.MISS and await cache.fill(output) is False:
-                                outcome = ScriptResultCacheOutcome.UNAVAILABLE
-                    except ScriptInputRejected as exc:
-                        if selected_version.effect != ToolEffect.READ:
-                            raise
-                        raise ScriptInputToolError(
-                            json.dumps(
-                                {
-                                    "error": ToolFeedbackFailure.SCRIPT_INPUT_REJECTED,
-                                    "message": str(exc),
-                                    "retryable": True,
-                                    "guidance": "脚本已执行并拒绝本次输入。请依据校验提示和 Skill 规则修正真实参数，"
-                                    "使用新的调用 ID 再调用；不要删除真实发现项或编造审核依据。",
-                                },
-                                ensure_ascii=False,
-                            ),
-                        ) from None
-                    if outcome is not None:
-                        with suppress(Exception):
-                            logger.info("script_result_cache outcome={} elapsed_ms={:.3f}", outcome, (perf_counter() - started) * 1000)
-                    if len(output.encode(errors="backslashreplace")) > get_config().SCRIPT_RESULT_PREVIEW_BYTES:
-                        await confirm_success()
-                    return await deliver_script_result(output, context, tool_id=selected.id, tool_name=_tool_name)
-                from app.services.mcp_results import deliver_mcp_result
+                            "error": ToolFeedbackFailure.SCRIPT_INPUT_REJECTED,
+                            "message": str(exc),
+                            "retryable": True,
+                            "guidance": "脚本已执行并拒绝本次输入。请依据校验提示和 Skill 规则修正真实参数，"
+                            "使用新的调用 ID 再调用；不要删除真实发现项或编造审核依据。",
+                        },
+                        ensure_ascii=False,
+                    ),
+                ) from None
+            if outcome is not None:
+                with suppress(Exception):
+                    logger.info("script_result_cache outcome={} elapsed_ms={:.3f}", outcome, (perf_counter() - started) * 1000)
+            if len(output.encode(errors="backslashreplace")) > get_config().SCRIPT_RESULT_PREVIEW_BYTES:
+                await _confirm_invocation_success(sessions, tool_ctx.run_id)
+            return await deliver_script_result(output, tool_ctx, tool_id=selected.id, tool_name=tool_name)
 
-                async def deliver(response):
-                    """使用已确认成功的响应交付结果，不重新执行远端操作。"""
-                    await confirm_success()
-                    return await deliver_mcp_result(
-                        response,
-                        context,
-                        tool_name=model_tool_name(selected),
-                        config=url,
-                        credentials=selected_version.encrypted_credentials,
-                    )
+        return invoke
 
-                return await invoke_mcp_tool(
-                    url,
-                    remote_name,
-                    arguments,
-                    token,
-                    timeout,
-                    expected_schema,
-                    expected_read_only=selected_version.effect == ToolEffect.READ,
-                    expected_annotations=selected_version.mcp_annotations,
-                    result_handler=deliver,
-                    session_pool=mcp_sessions,
-                    session_identity={
-                        "run_id": run.id,
-                        "owner_id": run.owner_id,
-                        "lease_token": run.lease_token,
-                        "connection_id": selected_version.mcp_connection_id or f"tool:{selected.id}",
-                        "config_version": selected_version.mcp_connection_version or selected_version.version,
-                    },
+
+class McpToolSource(_UserToolSourceBase):
+    """装配并执行远端或容器 stdio MCP 工具，统一幂等键与凭据校验。"""
+
+    tool_kind = ToolKind.MCP
+    defer_schema = True
+    call_kind = RunCallKind.MCP
+
+    def _make_runner(self, source_context: ToolSourceContext, run: AgentRun, definition: UserTool, tool_name: str):
+        sessions = source_context.sessions
+        mcp_sessions = source_context.mcp_sessions
+        tool_id = definition.id
+
+        async def invoke(**arguments):
+            """执行前按单一 tool_id 复核 MCP 授权、凭据借用及参数结构。"""
+            tool_ctx = ToolContext(sessions, run.id, run.owner_id, run.lease_token)
+            try:
+                async with sessions() as current_db:
+                    current = await tool_ctx.require_active(current_db, enabled=lambda item: item.id == run.id)
+                    selected, selected_version = await load_run_tool(current_db, run.id, run.owner_id, tool_id)
+                    timeout = effective_tool_timeout(current.tool_timeout_seconds, kind=selected.kind)
+                    if selected_version.effect == ToolEffect.WRITE:
+                        call_id = CURRENT_TOOL_CALL_ID.get()
+                        if call_id is None:
+                            raise ValueError("外部写工具必须经过正式执行上下文")
+                        if selected_version.recovery_policy == RecoveryPolicy.IDEMPOTENT:
+                            if not selected_version.idempotency_key_field or not selected_version.write_contract_verified:
+                                raise ValueError("幂等写工具缺少已验收的幂等恢复契约")
+                            arguments = {
+                                **arguments,
+                                selected_version.idempotency_key_field: call_id,
+                            }
+                    token, _ = decrypt_credentials(selected_version.encrypted_credentials)
+                    if not await can_borrow_credentials(current_db, selected, selected_version, run.owner_id):
+                        raise ValueError("MCP 凭据未授权共享")
+                    url = selected_version.mcp_config or selected_version.mcp_url
+                    if selected_version.mcp_config:
+                        token = selected_version.encrypted_credentials
+                    remote_name = selected_version.mcp_tool_name
+                    expected_schema = selected_version.input_schema
+                    validate_tool_arguments(selected_version.input_schema, arguments)
+            except (ToolArgumentsError, ToolNotSentError):
+                raise
+            except asyncio.CancelledError as exc:
+                mark_request_not_sent(exc)
+                raise
+            except Exception as exc:
+                raise ToolNotSentError("工具执行前核对失败，业务调用尚未发送") from exc
+
+            async def deliver(response):
+                """使用已确认成功的响应交付结果，不重新执行远端操作。"""
+                await _confirm_invocation_success(sessions, tool_ctx.run_id)
+                return await deliver_mcp_result(
+                    response,
+                    tool_ctx,
+                    tool_name=model_tool_name(selected),
+                    config=url,
+                    credentials=selected_version.encrypted_credentials,
                 )
 
-            schema = dict(version.input_schema)
-            if version.idempotency_key_field:
-                schema["properties"] = {key: value for key, value in schema.get("properties", {}).items() if key != version.idempotency_key_field}
-                schema["required"] = [key for key in schema.get("required", []) if key != version.idempotency_key_field]
-            builtins.append(
-                StructuredTool.from_function(
-                    coroutine=invoke,
-                    name=tool_name,
-                    description=f"工具名称：{tool_display_name(definition)}。{definition.description}",
-                    args_schema=schema,
-                    handle_tool_error=tool_argument_error_content,
-                ),
+            return await invoke_mcp_tool(
+                url,
+                remote_name,
+                arguments,
+                token,
+                timeout,
+                expected_schema,
+                expected_read_only=selected_version.effect == ToolEffect.READ,
+                expected_annotations=selected_version.mcp_annotations,
+                result_handler=deliver,
+                session_pool=mcp_sessions,
+                session_identity={
+                    "run_id": run.id,
+                    "owner_id": run.owner_id,
+                    "lease_token": run.lease_token,
+                    "connection_id": selected_version.mcp_connection_id or f"tool:{selected.id}",
+                    "config_version": selected_version.mcp_connection_version or selected_version.version,
+                },
             )
-            requires_approval = approval_policies.get(definition.id)
-            if requires_approval is None:
-                from app.services.mcp_policy import tool_callability
 
-                decision = await tool_callability(db, definition, version, run.owner_id, require_all=run.require_mcp_approval)
-                requires_approval = bool(decision["policy"]["requires_approval"] or version.approval_mode is None and version.requires_approval)
-            if requires_approval:
-                approvals[tool_name] = True
-        return builtins, approvals
+        return invoke
+
+
+def default_tool_sources() -> tuple[ToolSource, ...]:
+    """返回平台内置及用户外部工具的默认 ToolSource 集合。"""
+    return (
+        KnowledgeToolSource(),
+        TextArtifactToolSource(),
+        WorkspaceEvidenceToolSource(),
+        MemoryToolSource(),
+        ArtifactGenerationToolSource(),
+        SkillReportToolSource(),
+        ToolResultReaderSource(),
+        ScriptToolSource(),
+        McpToolSource(),
+    )
+
+
+def make_worker_tool_resolver(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    mcp_sessions=None,
+    sources: Sequence[ToolSource] | None = None,
+) -> ToolResolver:
+    """遍历 ToolSource 注册表并解析本次 Run 获准使用的工具及其审批配置。"""
+
+    async def resolve_tools(db: AsyncSession, run: AgentRun) -> tuple[list[BaseTool], dict[str, bool]]:
+        model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
+        source_context = ToolSourceContext(sessions=sessions, mcp_sessions=mcp_sessions, model=model)
+        active_sources = sources if sources is not None else (*default_tool_sources(), *iter_tool_sources())
+        registry = ToolRegistry()
+        for source in active_sources:
+            for spec in await source.specs(db, run, context=source_context):
+                registry.register(spec)
+        return await registry.resolve(db, run, sessions)
 
     resolve_tools.mcp_sessions = mcp_sessions
     return resolve_tools

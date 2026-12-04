@@ -22,7 +22,7 @@ from app.models.run_approval import RunApproval
 from app.services.knowledge_policy import verified_knowledge_answer
 from app.services.runtime_adapter import RuntimeRunConfig
 from app.services.skill_reports import required_report_delivered, required_report_skill_ids
-from app.services.tool_registry import ToolContext
+from app.services.tool_registry import ToolContext, ToolSpec
 
 ModelResolver = Callable[[AsyncSession, AgentRun], Awaitable[BaseChatModel]]
 ToolResolver = Callable[[AsyncSession, AgentRun], Awaitable[tuple[list[BaseTool], dict[str, bool]]]]
@@ -50,6 +50,7 @@ class AuthorizedToolsConfig:
     approved_call_ids: set[str] | None = None
     provider_id: int | None = None
     memory_context: ToolContext | None = None
+    tool_specs: dict[str, ToolSpec] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -64,6 +65,7 @@ class RunExecutionContext:
     model: BaseChatModel
     catalog_model: ModelCatalog | None
     tools: list[BaseTool]
+    tool_specs: dict[str, ToolSpec]
     interrupt_on: dict[str, bool]
     deferred_tools: dict[str, BaseTool]
     aliases: dict[str, str]
@@ -110,6 +112,7 @@ class RunExecutionContext:
             approved_call_ids=self.original_calls,
             provider_id=self.catalog_model.provider_id if self.catalog_model is not None else None,
             memory_context=ToolContext(self.sessions, self.run_id, self.run.owner_id, self.lease_token) if self.run.session_id is not None else None,
+            tool_specs=self.tool_specs,
         )
 
     def publish_text_live(self) -> bool:

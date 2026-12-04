@@ -334,45 +334,53 @@ async def snapshot_run_tools(db: AsyncSession, run_id: str, agent_id: int, actor
         )
 
 
-async def load_run_tools(db: AsyncSession, run_id: str, actor_id: int) -> list[tuple[UserTool, UserToolVersion]]:
-    """在执行前重新核对版本摘要、状态与当前用户权限。"""
-    rows = (await db.scalars(select(RunTool).where(RunTool.run_id == run_id).order_by(RunTool.id))).all()
-    result = []
+async def _validate_run_tool_row(db: AsyncSession, run_id: str, actor_id: int, row: RunTool) -> tuple[UserTool, UserToolVersion]:
+    """按固定快照行复核单条用户 Tool 的授权、凭据、策略与托管脚本资源。"""
+    from app.models.agent_run import AgentRun
     from app.services.mcp_access import can_access_tool, can_borrow_credentials, require_group_access
+    from app.services.mcp_policy import tool_callability
+    from app.services.skill_package_runtime import managed_script_resources
 
-    for row in rows:
-        if row.mcp_connection_id is not None:
-            await require_group_access(db, row.mcp_connection_id, row.tool_id, actor_id)
-        tool = await db.get(UserTool, row.tool_id)
-        version = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == row.tool_id, UserToolVersion.version == row.tool_version))
-        if (
-            tool is None
-            or tool.is_deleted != 0
-            or not tool.enabled
-            or not await can_access_tool(db, tool, version, actor_id)
-            or version is None
-            or not version.verified
-            or version.encrypted_credentials is not None
-            and version.version <= (tool.credentials_revoked_through or 0)
-            or not await can_borrow_credentials(db, tool, version, actor_id)
-            or version.content_hash != row.content_hash
-        ):
-            raise CustomException(status_code=409, custom_code=10005, detail="Tool 授权或版本已失效")
-        from app.models.agent_run import AgentRun
-        from app.services.mcp_policy import tool_callability
+    if row.mcp_connection_id is not None:
+        await require_group_access(db, row.mcp_connection_id, row.tool_id, actor_id)
+    tool = await db.get(UserTool, row.tool_id)
+    version = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == row.tool_id, UserToolVersion.version == row.tool_version))
+    if (
+        tool is None
+        or tool.is_deleted != 0
+        or not tool.enabled
+        or not await can_access_tool(db, tool, version, actor_id)
+        or version is None
+        or not version.verified
+        or version.encrypted_credentials is not None
+        and version.version <= (tool.credentials_revoked_through or 0)
+        or not await can_borrow_credentials(db, tool, version, actor_id)
+        or version.content_hash != row.content_hash
+    ):
+        raise CustomException(status_code=409, custom_code=10005, detail="Tool 授权或版本已失效")
+    run = await db.get(AgentRun, run_id)
+    decision = await tool_callability(db, tool, version, actor_id, require_all=bool(run and run.require_mcp_approval))
+    if decision["status"] == ToolCallability.BLOCKED:
+        raise CustomException(status_code=409, custom_code=10005, detail=decision["message"])
+    if tool.kind == ToolKind.MCP and row.requires_approval is False and decision["policy"]["requires_approval"]:
+        raise CustomException(status_code=409, custom_code=10005, detail="Tool 审批策略已收紧，请重新提交运行")
+    if tool.skill_id is not None:
+        await managed_script_resources(db, run_id, actor_id, tool, version, read_files=False)
+    return tool, version
 
-        run = await db.get(AgentRun, run_id)
-        decision = await tool_callability(db, tool, version, actor_id, require_all=bool(run and run.require_mcp_approval))
-        if decision["status"] == ToolCallability.BLOCKED:
-            raise CustomException(status_code=409, custom_code=10005, detail=decision["message"])
-        if tool.kind == ToolKind.MCP and row.requires_approval is False and decision["policy"]["requires_approval"]:
-            raise CustomException(status_code=409, custom_code=10005, detail="Tool 审批策略已收紧，请重新提交运行")
-        if tool.skill_id is not None:
-            from app.services.skill_package_runtime import managed_script_resources
 
-            await managed_script_resources(db, run_id, actor_id, tool, version, read_files=False)
-        result.append((tool, version))
-    return result
+async def load_run_tool(db: AsyncSession, run_id: str, actor_id: int, tool_id: int) -> tuple[UserTool, UserToolVersion]:
+    """按 tool_id 查询并复核单条已固定工具的授权与版本快照。"""
+    row = await db.scalar(select(RunTool).where(RunTool.run_id == run_id, RunTool.tool_id == tool_id))
+    if row is None:
+        raise CustomException(status_code=409, custom_code=10005, detail="Tool 授权或版本已失效")
+    return await _validate_run_tool_row(db, run_id, actor_id, row)
+
+
+async def load_run_tools(db: AsyncSession, run_id: str, actor_id: int) -> list[tuple[UserTool, UserToolVersion]]:
+    """在执行前重新核对全部已绑定工具的版本摘要、状态与当前用户权限。"""
+    rows = (await db.scalars(select(RunTool).where(RunTool.run_id == run_id).order_by(RunTool.id))).all()
+    return [await _validate_run_tool_row(db, run_id, actor_id, row) for row in rows]
 
 
 async def _credentials_shared(db: AsyncSession, tool: UserTool) -> bool:
