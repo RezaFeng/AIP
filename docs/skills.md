@@ -111,7 +111,9 @@ required_tools:
 
 ### Agent 关联与对话调用
 
-Agent 最多关联 16 个已发布、可见、已启用且名称不冲突的 Skill，`yp_agent_skill` 固定版本；重新保存关联才使用新发布版本。提交对话后 `yp_run_skill` 再固定本轮版本，包内脚本同步生成 `yp_run_tool`；现有 Run 不随编辑或发布漂移。worker 和每次资源/脚本调用仍复核当前授权，禁用、删除或转私有会撤销不再满足条件的访问。
+Agent 可按需关联任意数量已发布、可见、已启用且名称不冲突的 Skill，`yp_agent_skill` 固定版本；重新保存关联才使用新发布版本。`GET /api/v1/skills` 支持 `q` 关键词检索与 `limit` 上限参数；对话发起阶段可通过会话接口、AG-UI `forwardedProps` 或工作区调度传入本轮临时 `skill_ids`，仅写入当前 `yp_run_skill` 与 `yp_run_tool`，不污染 Agent 配置。提交对话后 `yp_run_skill` 固定本轮版本，包内脚本同步生成 `yp_run_tool`；现有 Run 不随编辑或发布漂移。
+
+当用户仍存在未预挂载的可见已发布 Skill 时，[worker_tools.py](../app/services/worker_tools.py) 中的 `DynamicSkillToolSource` 自动暴露只读工具 `search_skills`（L1 名称与简介目录检索）和 `load_skill`（L2 完整 `SKILL.md` 说明与资源清单按需加载），全部可见 Skill 已挂载时自动隐藏；worker 和每次资源/脚本/动态加载调用均实时复核当前授权，禁用、删除或转私有会立即拦截不再满足条件的访问。
 
 DeepAgents 在本轮受控虚拟空间提供 `/skills/{name}/{path}`，先通过 Skill 元信息匹配任务，再按需 `read_file` 读取正文和参考文件；二进制资源由受控模板工具使用。服务端在虚拟 `SKILL.md` 末尾附加固定资源目录、模板与字段契约以及包内脚本工具名映射，不修改原文件和版本摘要。脚本调用摘要显示 `Skill 名称@版本 / scripts/路径` 及真实成功/失败状态，产物保留模板来源快照。
 

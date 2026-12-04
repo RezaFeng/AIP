@@ -5,7 +5,7 @@
 
 """Skill 目录查询、导出与删除接口。"""
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,9 +28,14 @@ router = APIRouter(prefix="/skills", tags=["skills"])
 
 
 @router.get("", summary="列出可见 Skill")
-async def list_skills(actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
+async def list_skills(
+    q: str | None = Query(default=None, max_length=120, description="按名称或简介检索"),
+    limit: int | None = Query(default=None, ge=1, le=200, description="返回数量上限"),
+    actor: Admin = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db_session),
+):
     """公开 Skill 与本人 Skill 对所有用户可见，正文不在列表中返回。"""
-    items = await list_visible_skills(db, actor.id)
+    items = await list_visible_skills(db, actor.id, query=q, limit=limit)
     return api_response(data=[serialize_skill_output(item) for item in items], is_pop=False)
 
 

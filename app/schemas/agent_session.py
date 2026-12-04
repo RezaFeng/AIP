@@ -113,6 +113,12 @@ class SessionRunCreateIn(BaseModel):
         description="本轮需要模型读取的文本或图片附件 ID，必须属于 artifact_ids",
         examples=[["550e8400-e29b-41d4-a716-446655440000"]],
     )
+    skill_ids: list[int] = Field(
+        default_factory=list,
+        max_length=32,
+        description="本轮临时挂载的可见 Skill ID 列表，仅作用于当前 Run",
+        examples=[[1, 2]],
+    )
 
 
 class SessionMetricsOut(BaseModel):

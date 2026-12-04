@@ -8,6 +8,7 @@ import { createClientId } from "./browser-compat";
 import ChatAttachments, { type ChatFile } from "./components/ChatAttachments";
 import ConversationInput from "./components/ConversationInput";
 import ModelSelector from "./components/ModelSelector";
+import SkillMountPicker from "./components/SkillMountPicker";
 import { isNearConversationEnd, scrollToConversationEnd } from "./components/conversation-scroll";
 import { MessageContent } from "./components/MessageContent";
 import { pollVisible, terminalRunStates } from "./run-diagnostics";
@@ -76,6 +77,7 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
   const [focusTurn, setFocusTurn] = useState<number>();
   const [content, setContent] = useState("");
   const [files, setFiles] = useState<ChatFile[]>([]);
+  const [tempSkillIds, setTempSkillIds] = useState<number[]>([]);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   const [loadError, setLoadError] = useState("");
@@ -263,6 +265,7 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
         ...(!command && mode === "collaborate" ? { member_ids: scope, consult_all: consultAll } : {}),
         artifact_ids: command ? [] : files.flatMap(item => item.artifact ? [item.artifact.id] : []),
         context_artifact_ids: command ? [] : files.flatMap(item => item.context && item.artifact ? [item.artifact.id] : []),
+        ...(!command && tempSkillIds.length ? { skill_ids: tempSkillIds } : {}),
       },
     };
     submitting.current = true;
@@ -282,6 +285,7 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
             mode: props.mode, request_id: input.runId, message: input.messages[0].content, expected_version: props.expected_thread_version,
             artifact_ids: props.artifact_ids, context_artifact_ids: props.context_artifact_ids,
             member_ids: props.member_ids, consult_all: props.consult_all, resume_turn: props.resume_turn,
+            ...(tempSkillIds.length ? { skill_ids: tempSkillIds } : {}),
           }),
         });
         if (!active.current) return;
@@ -299,6 +303,7 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
       if (props.resume_turn === undefined) {
         setContent("");
         setFiles([]);
+        setTempSkillIds([]);
       }
       onChanged();
       refresh(value => value + 1);
@@ -456,7 +461,8 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
             options={models.map(model => ({ value: model.id,
               label: `${model.display_name} · ${model.provider_name}${model.verified_capabilities.includes("tools") ? "" : " · 仅文本"}` }))} />
         </Tooltip>}
-        <ChatAttachments items={files} onChange={setFiles} disabled={composerDisabled} /></div>
+        <ChatAttachments items={files} onChange={setFiles} disabled={composerDisabled} />
+        <SkillMountPicker value={tempSkillIds} onChange={setTempSkillIds} disabled={composerDisabled} /></div>
       <ConversationInput aria-label="任务内容" value={content} onChange={e => setContent(e.target.value)} autoSize={{ minRows: 2, maxRows: 5 }}
         disabled={composerDisabled} placeholder="描述任务、提供数据，或直接提问" canSubmit={Boolean(ready)} onSubmit={() => void send()} />
       <div className="sessions-composer-footer"><span>{running ? "当前任务进行中" : sending && mode !== "manual" ? "正在按任务匹配成员…" : mode === "manual" ? "由指定成员处理" : "按任务内容匹配成员"}</span><Space>

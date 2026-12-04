@@ -293,7 +293,7 @@ async def create_session_run(
         if protocol_user_message_id is not None:
             user_message = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER))
             user_message.ag_ui_message_id = protocol_user_message_id
-        await snapshot_run_skills(db, run.id, agent_id, owner_id)
+        await snapshot_run_skills(db, run.id, agent_id, owner_id, extra_skill_ids=body.skill_ids)
         await snapshot_run_tools(db, run.id, agent_id, owner_id)
         await snapshot_run_knowledge(db, run.id, agent_id, owner_id)
         if artifacts:

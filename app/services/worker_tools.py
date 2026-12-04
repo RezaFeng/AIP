@@ -15,7 +15,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from botocore.exceptions import BotoCoreError, ClientError
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool, ToolException, tool
-from sqlalchemy import or_, select, tuple_, update
+from sqlalchemy import func, or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_config
@@ -32,6 +32,7 @@ from app.core.enums import (
     ToolFeedbackFailure,
     ToolKind,
     ToolInvocationState,
+    Visibility,
 )
 from app.models.agent_run import AgentRun
 from app.models.artifact import Artifact
@@ -1144,6 +1145,148 @@ class McpToolSource(_UserToolSourceBase):
         return invoke
 
 
+class DynamicSkillToolSource:
+    """当用户还有未预挂载的已发布 Skill 时，提供 L1 检索与 L2 按需说明加载。"""
+
+    async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
+        if not _supports_tools(context.model):
+            return ()
+        mounted_ids = select(RunSkill.skill_id).where(RunSkill.run_id == run.id)
+        extra_count = await db.scalar(
+            select(func.count(Skill.id)).where(
+                Skill.is_deleted == 0,
+                Skill.enabled.is_(True),
+                Skill.current_version >= 1,
+                or_(Skill.owner_id == run.owner_id, Skill.visibility == Visibility.PUBLIC),
+                Skill.id.not_in(mounted_ids),
+            )
+        )
+        if not extra_count:
+            return ()
+
+        def search_factory(tool_ctx: ToolContext) -> BaseTool:
+            @tool
+            async def search_skills(query: str = "", limit: int = 10) -> str:
+                """按关键词检索当前用户可见的已发布 Skill 名称与简介（L1 目录）。"""
+                bounded_limit = max(1, min(int(limit), 50))
+                async with tool_ctx.sessions() as current_db:
+                    await tool_ctx.require_active(current_db, enabled=lambda item: item.id == tool_ctx.run_id)
+                    mounted = set(await current_db.scalars(select(RunSkill.skill_id).where(RunSkill.run_id == tool_ctx.run_id)))
+                    stmt = select(Skill).where(
+                        Skill.is_deleted == 0,
+                        Skill.enabled.is_(True),
+                        Skill.current_version >= 1,
+                        or_(Skill.owner_id == tool_ctx.owner_id, Skill.visibility == Visibility.PUBLIC),
+                    )
+                    if query and query.strip():
+                        pattern = f"%{query.strip()}%"
+                        stmt = stmt.where(or_(Skill.name.ilike(pattern), Skill.description.ilike(pattern)))
+                    items = list((await current_db.scalars(stmt.order_by(Skill.id.desc()).limit(bounded_limit))).all())
+                return json.dumps(
+                    {
+                        "skills": [
+                            {
+                                "id": item.id,
+                                "name": item.name,
+                                "description": item.description,
+                                "visibility": item.visibility,
+                                "current_version": item.current_version,
+                                "mounted": item.id in mounted,
+                            }
+                            for item in items
+                        ]
+                    },
+                    ensure_ascii=False,
+                )
+
+            return search_skills
+
+        def load_factory(tool_ctx: ToolContext) -> BaseTool:
+            @tool
+            async def load_skill(skill_id: int) -> str:
+                """按 skill_id 加载可见已发布 Skill 的完整 SKILL.md 说明（L2）与文件清单。"""
+                async with tool_ctx.sessions() as current_db:
+                    await tool_ctx.require_active(current_db, enabled=lambda item: item.id == tool_ctx.run_id)
+                    item = await current_db.scalar(
+                        select(Skill).where(
+                            Skill.id == skill_id,
+                            Skill.is_deleted == 0,
+                            Skill.enabled.is_(True),
+                            Skill.current_version >= 1,
+                            or_(Skill.owner_id == tool_ctx.owner_id, Skill.visibility == Visibility.PUBLIC),
+                        )
+                    )
+                    if item is None:
+                        raise ToolException("Skill 授权已失效或不可用")
+                    version = await current_db.scalar(
+                        select(SkillVersion).where(SkillVersion.skill_id == item.id, SkillVersion.version == item.current_version)
+                    )
+                    if version is None:
+                        raise ToolException("Skill 发布版本不可用")
+                    bindings = list(
+                        await current_db.scalars(
+                            select(SkillScript.path).where(
+                                SkillScript.skill_id == item.id,
+                                SkillScript.package_hash == version.content_hash,
+                            )
+                        )
+                    )
+                    mounted = (
+                        await current_db.scalar(
+                            select(RunSkill.id).where(RunSkill.run_id == tool_ctx.run_id, RunSkill.skill_id == item.id).limit(1)
+                        )
+                        is not None
+                    )
+                files = [path for path in version.files.keys()] if isinstance(version.files, dict) else []
+                scripts_note = (
+                    f"该 Skill 包含已绑定脚本 {bindings}；动态加载仅提供说明参考，若需执行包内脚本请在发起轮次时挂载。"
+                    if bindings and not mounted
+                    else ""
+                )
+                return json.dumps(
+                    {
+                        "skill_id": item.id,
+                        "name": item.name,
+                        "description": item.description,
+                        "version": version.version,
+                        "instructions": (version.files or {}).get("SKILL.md", "") if isinstance(version.files, dict) else "",
+                        "files": files,
+                        "mounted": mounted,
+                        "scripts_note": scripts_note,
+                    },
+                    ensure_ascii=False,
+                )
+
+            return load_skill
+
+        return (
+            ToolSpec(
+                name="search_skills",
+                factory=search_factory,
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+                call_kind=RunCallKind.SKILL,
+                display_name="搜索 Skill 目录",
+                prompt_fragment=(
+                    "若当前已挂载 Skill 不足以完成任务，可先用 search_skills 检索可见 Skill 的名称与简介（L1 目录），"
+                    "确认相关后再用 load_skill 加载其完整 SKILL.md 说明（L2）。"
+                ),
+            ),
+            ToolSpec(
+                name="load_skill",
+                factory=load_factory,
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+                call_kind=RunCallKind.SKILL,
+                display_name="加载 Skill 说明",
+            ),
+        )
+
+
 def default_tool_sources() -> tuple[ToolSource, ...]:
     """返回平台内置及用户外部工具的默认 ToolSource 集合。"""
     return (
@@ -1154,6 +1297,7 @@ def default_tool_sources() -> tuple[ToolSource, ...]:
         ArtifactGenerationToolSource(),
         SkillReportToolSource(),
         SkillScriptRunnerToolSource(),
+        DynamicSkillToolSource(),
         ToolResultReaderSource(),
         ScriptToolSource(),
         McpToolSource(),

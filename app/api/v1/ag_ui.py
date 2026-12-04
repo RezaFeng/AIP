@@ -168,6 +168,7 @@ async def submit_agent_input(
         "context_artifact_ids",
         "publish_answer_artifact",
         "require_mcp_approval",
+        "skill_ids",
     }:
         raise protocol_conflict("forwardedProps 仅接受预期模型、会话版本、附件、回答导出和 MCP 审批收紧选项")
     from pydantic import ValidationError

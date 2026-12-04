@@ -20,6 +20,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.session_runs import check_context_files, save_run_attachments, uploaded_artifacts
+from app.services.skills import snapshot_run_skills
 from app.core.config import get_config
 from app.core.enums import ApprovalDecision, ModelCapability, RunState, WorkspaceCoordination, WorkspaceExecution, WorkspaceMode
 from app.schemas.agent_session import ArtifactId
@@ -612,6 +613,7 @@ class DispatchIn(BaseModel):
     member_ids: list[int] = Field(default_factory=list, description="协作可使用的参与者范围", examples=[[1, 2]])
     consult_all: bool = Field(default=False, description="向所有指定成员发送同一问题", examples=[True])
     resume_turn: int | None = Field(default=None, ge=1, strict=True, description="显式继续的原轮次", examples=[1])
+    skill_ids: list[int] = Field(default_factory=list, max_length=32, description="本轮临时挂载的可见 Skill ID", examples=[[]])
 
 
 async def dispatch_response(db: AsyncSession, thread_id: str, body: DispatchIn, fingerprint: str):
@@ -749,6 +751,8 @@ async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(ge
     legacy_fields = {"member_ids", "consult_all"} if not body.member_ids and not body.consult_all else set()
     if body.resume_turn is None:
         legacy_fields.add("resume_turn")
+    if not body.skill_ids:
+        legacy_fields.add("skill_ids")
     fingerprint = sha256(body.model_dump_json(exclude=legacy_fields).encode()).hexdigest()
     existing = await dispatch_response(db, thread.id, body, fingerprint)
     if existing:
@@ -932,6 +936,7 @@ async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(ge
             artifact_ids=body.artifact_ids,
             context_artifact_ids=body.context_artifact_ids,
             bounded=coordinating,
+            skill_ids=body.skill_ids,
         )
         if sequential:
             run.workspace_step = position
@@ -968,6 +973,8 @@ async def create_fallback_run(db: AsyncSession, thread: WorkspaceThread, body: D
         enable_text_artifact_tool=ModelCapability.TOOLS in (model.verified_capabilities or []),
     )
     run.ag_ui_run_id = str(body.request_id)
+    if body.skill_ids:
+        await snapshot_run_skills(db, run.id, None, thread.owner_id, extra_skill_ids=body.skill_ids)
     if artifacts:
         await save_run_attachments(db, run.id, artifacts, context_ids)
     return run

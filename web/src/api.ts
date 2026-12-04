@@ -411,7 +411,13 @@ export type Skill = {
   report_templates?: SkillReportTemplate[];
   report_template?: SkillReportTemplate | null;
 };
-export const listSkills = (): Promise<Skill[]> => request("/skills");
+export const listSkills = (params?: { q?: string; limit?: number }): Promise<Skill[]> => {
+  const search = new URLSearchParams();
+  if (params?.q?.trim()) search.set("q", params.q.trim());
+  if (params?.limit !== undefined) search.set("limit", String(params.limit));
+  const suffix = search.toString();
+  return request(suffix ? `/skills?${suffix}` : "/skills");
+};
 export const getSkill = (id: number): Promise<Skill> => request(`/skills/${id}`);
 export const deleteSkill = (id: number): Promise<void> => request(`/skills/${id}`, { method: "DELETE" });
 

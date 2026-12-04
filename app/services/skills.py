@@ -9,6 +9,7 @@ import hashlib
 import json
 import re
 import unicodedata
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
@@ -140,9 +141,9 @@ class RunSkillReadAuth:
 
 
 async def selected_skills(db: AsyncSession, skill_ids: list[int], owner_id: int, *, lock: bool = False) -> list[Skill]:
-    """校验当前用户能关联的启用 Skill，阻止同名包冲突。"""
-    if len(skill_ids) != len(set(skill_ids)) or len(skill_ids) > 16:
-        raise CustomException(status_code=400, custom_code=10005, detail="最多关联 16 个不重复的 Skill")
+    """校验当前用户能关联的启用 Skill，阻止重复关联与同名包冲突。"""
+    if len(skill_ids) != len(set(skill_ids)):
+        raise CustomException(status_code=400, custom_code=10005, detail="不能重复关联相同的 Skill")
     statement = select(Skill).where(Skill.id.in_(skill_ids))
     if lock:
         statement = statement.with_for_update()
@@ -186,17 +187,37 @@ async def agent_skill_rows(db: AsyncSession, agent_id: int) -> list[AgentSkill]:
     return (await db.scalars(select(AgentSkill).where(AgentSkill.agent_id == agent_id).order_by(AgentSkill.id))).all()
 
 
-async def snapshot_run_skills(db: AsyncSession, run_id: str, agent_id: int, owner_id: int) -> None:
-    """在 Run 创建事务内固定关联版本并核对本次用户权限。"""
-    rows = await agent_skill_rows(db, agent_id)
-    selected = await selected_skills(db, [row.skill_id for row in rows], owner_id)
+async def snapshot_run_skills(
+    db: AsyncSession,
+    run_id: str,
+    agent_id: int | None,
+    owner_id: int,
+    *,
+    extra_skill_ids: Sequence[int] = (),
+) -> None:
+    """在 Run 创建事务内固定 Agent 与本轮临时挂载的 Skill 版本并核对用户权限。"""
+    agent_rows = await agent_skill_rows(db, agent_id) if agent_id is not None else []
+    extra_list = list(extra_skill_ids)
+    if len(extra_list) != len(set(extra_list)):
+        raise CustomException(status_code=400, custom_code=10005, detail="不能重复挂载相同的 Skill")
+    pinned_by_id = {row.skill_id: row.skill_version for row in agent_rows}
+    ordered_ids = [row.skill_id for row in agent_rows] + [sid for sid in extra_list if sid not in pinned_by_id]
+    selected = await selected_skills(db, ordered_ids, owner_id)
     by_id = {item.id: item for item in selected}
-    if len({by_id[row.skill_id].name for row in rows}) != len(rows):
-        raise CustomException(status_code=409, custom_code=10005, detail="Agent 的 Skill 名称冲突")
+    run_skills: list[RunSkill] = []
+    for skill_id in ordered_ids:
+        item = by_id[skill_id]
+        if skill_id in pinned_by_id:
+            version = pinned_by_id[skill_id]
+        else:
+            if item.current_version < 1:
+                raise CustomException(status_code=409, custom_code=10005, detail="Skill 尚未发布可用版本")
+            version = item.current_version
+        run_skills.append(RunSkill(run_id=run_id, skill_id=skill_id, skill_version=version, is_deleted=0, status=1))
     from app.services.skill_package_runtime import snapshot_skill_scripts
 
-    await snapshot_skill_scripts(db, run_id, agent_id, owner_id, rows)
-    db.add_all([RunSkill(run_id=run_id, skill_id=row.skill_id, skill_version=row.skill_version, is_deleted=0, status=1) for row in rows])
+    await snapshot_skill_scripts(db, run_id, agent_id, owner_id, run_skills)
+    db.add_all(run_skills)
 
 
 async def load_run_skill_files(db: AsyncSession, run_id: str, owner_id: int) -> dict[str, str]:

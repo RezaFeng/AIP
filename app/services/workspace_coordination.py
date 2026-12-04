@@ -83,6 +83,7 @@ async def create_workspace_run(
     artifact_ids: list[str] | None = None,
     context_artifact_ids: list[str] | None = None,
     bounded: bool = False,
+    skill_ids: list[int] | None = None,
 ) -> AgentRun:
     """保存同轮成员任务，沿用正式会话创建时的资源、模型及审批快照。"""
     session_id = session_id or str(uuid4())
@@ -105,6 +106,7 @@ async def create_workspace_run(
         request_key=f"workspace:{session_id}",
         artifact_ids=artifact_ids or [],
         context_artifact_ids=context_artifact_ids or [],
+        skill_ids=skill_ids or [],
     )
     run = await create_session_run(agent.id, session_id, draft, actor, db, protocol_run_id=session_id, protocol_user_message_id=str(uuid4()), commit=False)
     run.workspace_source_ids = source_ids or None

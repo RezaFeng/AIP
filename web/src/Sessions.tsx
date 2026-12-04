@@ -30,6 +30,7 @@ import { mergeRunSnapshot, pollVisible, terminalRunStates as terminalStates } fr
 import RunApproval from "./components/RunApproval";
 import SessionApprovalOptions from "./components/SessionApprovalOptions";
 import SessionMetrics from "./components/SessionMetrics";
+import SkillMountPicker from "./components/SkillMountPicker";
 import RunKnowledgeEvidence from "./knowledge/RunKnowledgeEvidence";
 import { createClientId } from "./browser-compat";
 import { agentDirectoryHref, playgroundEntryHref, sessionDirectoryParams, usePageLocation } from "./layout/page-location";
@@ -201,6 +202,7 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
   const streamCache = useRef<{ runId: string; text: string } | null>(null);
   const [composer, setComposer] = useState("");
   const [requireMcpApproval, setRequireMcpApproval] = useState(false);
+  const [tempSkillIds, setTempSkillIds] = useState<number[]>([]);
   const [chatFiles, setChatFiles] = useState<Record<string, ChatFile[]>>({});
   const files = selected ? chatFiles[selected.id] || [] : [];
   const attachmentPending = files.some(item => item.state !== "ready");
@@ -790,6 +792,7 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
           expected_session_version: selected.version, publish_answer_artifact: false, require_mcp_approval: requireMcpApproval,
           artifact_ids: files.flatMap(item => item.artifact ? [item.artifact.id] : []),
           context_artifact_ids: files.flatMap(item => item.context && item.artifact ? [item.artifact.id] : []),
+          ...(tempSkillIds.length ? { skill_ids: tempSkillIds } : {}),
         };
         if (props.artifact_ids.length) await checkSessionAttachments(agentId, targetSessionId, props);
         next = {
@@ -807,6 +810,7 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
       setPendingDraft(null);
       setComposer("");
       setChatFiles(current => ({ ...current, [targetSessionId]: [] }));
+      setTempSkillIds([]);
       setMessageRevision(value => value + 1);
       refresh();
       void getAgentSession(agentId, targetSessionId).then(current => {
@@ -1003,6 +1007,7 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
                 <SessionApprovalOptions key={`approval-options:${selected.id}`} agentId={agentId} sessionId={selected.id}
                   revision={activeRun?.state || lastRun?.state || ""} required={requireMcpApproval}
                   disabled={!canSend || Boolean(pendingDraft)} onChange={setRequireMcpApproval} />
+                <SkillMountPicker value={tempSkillIds} onChange={setTempSkillIds} disabled={!canSend || Boolean(pendingDraft)} />
               </div>
               {selectedModelIssue && <Alert className="sessions-alert" type="error" showIcon message={`${selectedModelIssue.display_name} 暂不可用`} description={selectedModelIssue.notice || "请管理员检查模型部署和授权，并测试文本调用。"} action={<Button size="small" loading={modelsLoading} onClick={() => setModelsRevision(value => value + 1)}>刷新模型状态</Button>} />}
               <ChatAttachments key={selected.id} items={files} disabled={!canSend} onChange={update => {

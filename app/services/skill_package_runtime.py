@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 import re
+from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
@@ -49,12 +50,18 @@ async def check_agent_dependencies(db: AsyncSession, skills: list, tools: list[U
     await require_dependencies(db, versions, tools)
 
 
-async def snapshot_skill_scripts(db: AsyncSession, run_id: str, agent_id: int, actor_id: int, skills: list[AgentSkill]) -> None:
+async def snapshot_skill_scripts(
+    db: AsyncSession,
+    run_id: str,
+    agent_id: int | None,
+    actor_id: int,
+    skills: Sequence[AgentSkill | RunSkill],
+) -> None:
     """在创建 Run 的事务中固定包内脚本，检查本轮外部依赖实际可调用。"""
     from app.services.user_tools import agent_tool_rows
     from app.services.mcp_policy import tool_callability
 
-    links = await agent_tool_rows(db, agent_id)
+    links = await agent_tool_rows(db, agent_id) if agent_id is not None else []
     tools = list(await db.scalars(select(UserTool).where(UserTool.id.in_([row.tool_id for row in links]), UserTool.skill_id.is_(None))))
     by_id = {tool.id: tool for tool in tools}
     verified_tools = []
