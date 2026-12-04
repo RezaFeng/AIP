@@ -78,8 +78,7 @@ class ArtifactUploadLimitMiddleware:
         if knowledge_upload:
             request_limit = 11 * 1024 * 1024
         if skill_upload:
-            single_template = path.endswith(("/template", "/templates"))
-            request_limit = (21 if single_template else 33) * 1024 * 1024
+            request_limit = 33 * 1024 * 1024
         if self.max_bytes is not None:
             request_limit = min(self.max_bytes, request_limit)
         if content_length and content_length.isdecimal() and int(content_length) > request_limit:

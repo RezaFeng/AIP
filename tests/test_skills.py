@@ -26,7 +26,8 @@ from app.models.base import Base
 from app.models.skill import AgentSkill, RunSkill
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
-from app.services.skills import export_zip, import_zip, load_run_skill_files, snapshot_run_skills
+from app.services import skill_packages as packages
+from app.services.skills import load_run_skill_files, snapshot_run_skills
 from app.services.runtime_adapter import DeepAgentsRuntimeAdapter, RuntimeRunConfig
 from deepagents.backends.utils import create_file_data
 
@@ -103,19 +104,19 @@ def test_runtime_adapter_loads_skill_on_demand() -> None:
 
 def test_zip_rejects_unsafe_entries() -> None:
     """拒绝路径穿越、软链接、重复名称和超限解压量。"""
-    for entry in ("../outside", "/outside", "folder/../outside", "folder\\outside"):
+    for entry in ("../outside", "/outside", "folder/../outside", "folder\\outside", ".hidden"):
         output = io.BytesIO()
         with zipfile.ZipFile(output, "w") as archive:
             archive.writestr("SKILL.md", skill_text("safe"))
             archive.writestr(entry, "secret")
         with pytest.raises(ValueError):
-            import_zip(output.getvalue())
+            packages.unpack_package(output.getvalue())
     output = io.BytesIO()
     with zipfile.ZipFile(output, "w") as archive:
         archive.writestr("SKILL.md", skill_text("safe"))
         archive.writestr("../outside/", "")
     with pytest.raises(ValueError):
-        import_zip(output.getvalue())
+        packages.unpack_package(output.getvalue())
     output = io.BytesIO()
     with zipfile.ZipFile(output, "w") as archive:
         archive.writestr("SKILL.md", skill_text("safe"))
@@ -124,17 +125,20 @@ def test_zip_rejects_unsafe_entries() -> None:
         linked.external_attr = (stat.S_IFLNK | 0o777) << 16
         archive.writestr(linked, "../outside")
     with pytest.raises(ValueError):
-        import_zip(output.getvalue())
+        packages.unpack_package(output.getvalue())
     output = io.BytesIO()
     with zipfile.ZipFile(output, "w") as archive:
         archive.writestr("SKILL.md", skill_text("safe"))
-        archive.writestr("huge.txt", "x" * (128 * 1024 + 1))
+        archive.writestr("huge.txt", "x" * (packages.MAX_RESOURCE_BYTES + 1))
     with pytest.raises(ValueError):
-        import_zip(output.getvalue())
+        packages.unpack_package(output.getvalue())
 
 
-def test_skill_api_and_run_authorization(tmp_path: Path) -> None:
+def test_skill_api_and_run_authorization(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """私有 Skill 不可跨用户关联；公开版本固定并在撤权后拒绝运行加载。"""
+    root = tmp_path / "artifacts"
+    root.mkdir(mode=0o700)
+    monkeypatch.setattr(packages, "artifact_root", lambda: root)
 
     async def exercise() -> None:
         """使用隔离业务库与真实 HTTP 接口完成授权链。"""
@@ -198,44 +202,78 @@ def test_skill_api_and_run_authorization(tmp_path: Path) -> None:
                         }
 
                     alice, bob = await auth("skill-a"), await auth("skill-b")
+                    assert (await client.post("/api/v1/skills", headers=alice, json={"files": {"SKILL.md": skill_text("shared")}})).status_code == 405
+                    assert (await client.post("/api/v1/skills/import", headers=alice)).status_code in {404, 405}
+                    assert (await client.post("/api/v1/skills/1/templates", headers=alice)).status_code == 404
+                    assert (await client.post("/api/v1/skills/1/template", headers=alice)).status_code == 404
                     created = await client.post(
-                        "/api/v1/skills",
+                        "/api/v1/skills/packages",
                         headers=alice,
                         json={
+                            "name": "shared",
+                            "description": "测试说明",
+                        },
+                    )
+                    assert created.status_code == 201, created.text
+                    skill_id = created.json()["data"]["id"]
+                    saved_v1 = await client.put(
+                        f"/api/v1/skills/{skill_id}/draft",
+                        headers=alice,
+                        json={
+                            "expected_revision": 1,
                             "files": {
                                 "SKILL.md": skill_text("shared"),
                             },
                         },
                     )
-                    assert created.status_code == 201, created.text
-                    skill_id = created.json()["data"]["id"]
+                    assert saved_v1.status_code == 200, saved_v1.text
+                    published_v1 = await client.post(
+                        f"/api/v1/skills/{skill_id}/draft/publish",
+                        headers=alice,
+                        json={
+                            "expected_revision": 2,
+                        },
+                    )
+                    assert published_v1.status_code == 201, published_v1.text
+                    assert (await client.put(f"/api/v1/skills/{skill_id}", headers=alice, json={"expected_version": 1, "enabled": False})).status_code == 405
                     assert (await client.get("/api/v1/skills", headers=bob)).json()["data"] == []
                     assert (await client.get(f"/api/v1/skills/{skill_id}", headers=bob)).status_code == 404
                     async with sessions.begin() as db:
                         db.add(AgentSkill(agent_id=300, skill_id=skill_id, skill_version=1))
                         with pytest.raises(Exception):
                             await snapshot_run_skills(db, "run-private", 300, 102)
-                    updated = await client.put(
-                        f"/api/v1/skills/{skill_id}",
+                    saved_v2 = await client.put(
+                        f"/api/v1/skills/{skill_id}/draft",
                         headers=alice,
                         json={
-                            "expected_version": 1,
+                            "expected_revision": 3,
                             "visibility": "public",
                             "files": {
                                 "SKILL.md": skill_text("shared", "新版"),
                             },
                         },
                     )
-                    assert updated.status_code == 200, updated.text
-                    assert updated.json()["data"]["current_version"] == 2
+                    assert saved_v2.status_code == 200, saved_v2.text
+                    published_v2 = await client.post(
+                        f"/api/v1/skills/{skill_id}/draft/publish",
+                        headers=alice,
+                        json={
+                            "expected_revision": 4,
+                        },
+                    )
+                    assert published_v2.status_code == 201, published_v2.text
+                    assert published_v2.json()["data"]["current_version"] == 2
                     assert (await client.get("/api/v1/skills", headers=bob)).json()["data"][0]["name"] == "shared"
                     imported = await client.post(
-                        "/api/v1/skills/import",
+                        f"/api/v1/skills/{skill_id}/draft/import",
                         headers=alice,
+                        data={
+                            "expected_revision": "5",
+                        },
                         files={
                             "file": (
                                 "shared.zip",
-                                export_zip(
+                                packages.pack_package_zip(
                                     {
                                         "SKILL.md": skill_text("shared", "导入版"),
                                     },
@@ -245,8 +283,16 @@ def test_skill_api_and_run_authorization(tmp_path: Path) -> None:
                         },
                     )
                     assert imported.status_code == 200, imported.text
-                    assert imported.json()["data"]["current_version"] == 3
-                    assert imported.json()["data"]["visibility"] == "public"
+                    published_v3 = await client.post(
+                        f"/api/v1/skills/{skill_id}/draft/publish",
+                        headers=alice,
+                        json={
+                            "expected_revision": 6,
+                        },
+                    )
+                    assert published_v3.status_code == 201, published_v3.text
+                    assert published_v3.json()["data"]["current_version"] == 3
+                    assert published_v3.json()["data"]["visibility"] == "public"
                     created_agent = await client.post(
                         "/api/v1/agents",
                         headers=bob,
@@ -277,15 +323,23 @@ def test_skill_api_and_run_authorization(tmp_path: Path) -> None:
                         db.add(RunSkill(run_id="run-public", skill_id=skill_id, skill_version=1))
                     async with sessions() as db:
                         assert "# 步骤" in (await load_run_skill_files(db, "run-public", 102))["/skills/shared/SKILL.md"]
-                    disabled = await client.put(
-                        f"/api/v1/skills/{skill_id}",
+                    disabled_draft = await client.put(
+                        f"/api/v1/skills/{skill_id}/draft",
                         headers=alice,
                         json={
-                            "expected_version": 3,
+                            "expected_revision": 7,
                             "enabled": False,
                         },
                     )
-                    assert disabled.status_code == 200
+                    assert disabled_draft.status_code == 200, disabled_draft.text
+                    disabled = await client.post(
+                        f"/api/v1/skills/{skill_id}/draft/publish",
+                        headers=alice,
+                        json={
+                            "expected_revision": 8,
+                        },
+                    )
+                    assert disabled.status_code == 201, disabled.text
                     async with sessions() as db:
                         with pytest.raises(Exception):
                             await load_run_skill_files(db, "run-public", 102)

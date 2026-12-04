@@ -240,7 +240,7 @@ def test_multipart_limit_follows_upload_configuration(monkeypatch: pytest.Monkey
             assert (await client.post("/api/v1/artifacts/uploads", content=b"x" * (limit + 1))).status_code == 413
             assert (await client.post("/api/v1/artifacts/uploads", content=streamed())).status_code == 413
             assert (await client.post("/api/v1/knowledge-bases/1/documents", content=b"x" * (limit + 1))).status_code == 204
-            assert (await client.post("/api/v1/skills/1/templates", content=b"x" * (limit + 1))).status_code == 204
+            assert (await client.post("/api/v1/skills/1/draft/files", content=b"x" * (limit + 1))).status_code == 204
 
     asyncio.run(exercise())
 

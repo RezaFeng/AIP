@@ -14,6 +14,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+import yaml
 from docx import Document
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import tool
@@ -32,8 +33,8 @@ from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.models.skill import RunSkill
 from app.models.skill_template import SkillTemplate
-from app.services import skill_reports, message_attachments, worker_tools
-from app.api.v1 import artifacts as artifact_api, skill_templates as template_api
+from app.services import skill_packages as packages, skill_reports, message_attachments, worker_tools
+from app.api.v1 import artifacts as artifact_api
 from app.services.skills import load_run_skill_files
 from app.services.run_executor import execute_text_run
 from app.services.worker_tools import make_worker_tool_resolver
@@ -112,7 +113,7 @@ def test_template_review_http_worker_download_chain(tmp_path: Path, monkeypatch:
         """执行完整 HTTP、数据库、worker 工具和产物下载链路。"""
         root = tmp_path / "artifacts"
         root.mkdir(mode=0o700)
-        for module in (artifact_api, template_api, skill_reports, message_attachments, worker_tools):
+        for module in (artifact_api, packages, skill_reports, message_attachments, worker_tools):
             monkeypatch.setattr(module, "artifact_root", lambda: root)
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'reports.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -188,43 +189,79 @@ def test_template_review_http_worker_download_chain(tmp_path: Path, monkeypatch:
 
                 owner, other = await login("reviewer"), await login("outsider")
                 created = await client.post(
-                    "/api/v1/skills",
+                    "/api/v1/skills/packages",
                     headers=owner,
                     json={
-                        "files": {
-                            "SKILL.md": skill_text("contract-review", "审查用户合同；未上传时调用 func1 获取数据，按照 xxx_template.docx 生成报告。"),
-                        },
+                        "name": "contract-review",
+                        "description": "测试说明",
                     },
                 )
                 assert created.status_code == 201, created.text
                 skill_id = created.json()["data"]["id"]
-                endpoint = f"/api/v1/skills/{skill_id}/template"
-                payload = {
-                    "expected_version": "1",
-                    "fields_schema": json.dumps(SCHEMA),
-                }
-                binary = {
-                    "file": (
-                        "xxx_template.docx",
-                        template_bytes(),
-                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                    ),
-                }
-                assert (await client.post(endpoint, headers=other, data=payload, files=binary)).status_code == 404
-                invalid = await client.post(
-                    endpoint,
+                assert (await client.post(f"/api/v1/skills/{skill_id}/template", headers=owner)).status_code == 404
+                assert (await client.post(f"/api/v1/skills/{skill_id}/templates", headers=owner)).status_code == 404
+                rev = 1
+                assert (
+                    await client.put(
+                        f"/api/v1/skills/{skill_id}/draft",
+                        headers=owner,
+                        json={
+                            "expected_revision": rev,
+                            "files": {
+                                "SKILL.md": skill_text("contract-review", "审查用户合同；未上传时调用 func1 获取数据，按照 xxx_template.docx 生成报告。"),
+                            },
+                        },
+                    )
+                ).status_code == 200
+                rev += 1
+                assert (
+                    await client.post(
+                        f"/api/v1/skills/{skill_id}/draft/publish",
+                        headers=owner,
+                        json={"expected_revision": rev},
+                    )
+                ).status_code == 201
+                rev += 1
+                assert (
+                    await client.put(
+                        f"/api/v1/skills/{skill_id}/draft",
+                        headers=owner,
+                        json={
+                            "expected_revision": rev,
+                            "files": {
+                                "assets/schemas/main.schema.json": json.dumps(SCHEMA),
+                                "y-point.yaml": "templates:\n  assets/templates/xxx_template.docx: assets/schemas/main.schema.json\n",
+                            },
+                        },
+                    )
+                ).status_code == 200
+                rev += 1
+                assert (
+                    await client.post(
+                        f"/api/v1/skills/{skill_id}/draft/files",
+                        headers=owner,
+                        data={"expected_revision": str(rev), "paths": json.dumps(["assets/templates/xxx_template.docx"])},
+                        files=[("files", ("xxx_template.docx", template_bytes(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document"))],
+                    )
+                ).status_code == 200
+                rev += 1
+                published = await client.post(
+                    f"/api/v1/skills/{skill_id}/draft/publish",
                     headers=owner,
-                    data=payload,
-                    files={
-                        "file": ("bad.docx", b"invalid docx", "application/octet-stream"),
-                    },
+                    json={"expected_revision": rev},
                 )
-                assert invalid.status_code == 400 and list(root.iterdir()) == []
-                published = await client.post(endpoint, headers=owner, data=payload, files=binary)
                 assert published.status_code == 201, published.text
-                resource = published.json()["data"]["report_template"]["artifact_id"]
-                assert published.json()["data"]["current_version"] == 2
-                assert (await client.post(endpoint, headers=owner, data=payload, files=binary)).status_code == 409
+                rev += 1
+                detail = (await client.get(f"/api/v1/skills/{skill_id}", headers=owner)).json()["data"]
+                resource = detail["report_template"]["artifact_id"]
+                assert detail["current_version"] == 2
+                assert (
+                    await client.post(
+                        f"/api/v1/skills/{skill_id}/draft/publish",
+                        headers=owner,
+                        json={"expected_revision": rev - 2},
+                    )
+                ).status_code == 409
                 assert (await client.delete(f"/api/v1/artifacts/{resource}", headers=owner)).status_code == 409
                 assert (await client.get(f"/api/v1/artifacts/{resource}/download", headers=other)).status_code == 404
                 created = await client.post(
@@ -249,30 +286,59 @@ def test_template_review_http_worker_download_chain(tmp_path: Path, monkeypatch:
                 assert created.status_code == 201, created.text
                 session = created.json()["data"]
                 path += "/" + session["id"]
-                updated = await client.put(
-                    f"/api/v1/skills/{skill_id}",
-                    headers=owner,
-                    json={
-                        "expected_version": 2,
-                        "files": {
-                            "SKILL.md": skill_text("contract-review", "新版本审查说明"),
+                assert (
+                    await client.put(
+                        f"/api/v1/skills/{skill_id}/draft",
+                        headers=owner,
+                        json={
+                            "expected_revision": rev,
+                            "files": {
+                                "SKILL.md": skill_text("contract-review", "新版本审查说明"),
+                            },
                         },
-                    },
-                )
-                assert updated.status_code == 200, updated.text
-                assert updated.json()["data"]["report_template"]["artifact_id"] == resource
+                    )
+                ).status_code == 200
+                rev += 1
+                assert (
+                    await client.post(
+                        f"/api/v1/skills/{skill_id}/draft/publish",
+                        headers=owner,
+                        json={"expected_revision": rev},
+                    )
+                ).status_code == 201
+                rev += 1
+                updated = (await client.get(f"/api/v1/skills/{skill_id}", headers=owner)).json()["data"]
+                assert updated["report_template"]["artifact_id"] == resource
+                assert (
+                    await client.put(
+                        f"/api/v1/skills/{skill_id}/draft",
+                        headers=owner,
+                        json={
+                            "expected_revision": rev,
+                            "delete_paths": ["assets/templates/xxx_template.docx"],
+                            "files": {
+                                "y-point.yaml": "templates:\n  assets/templates/新版报告.docx: assets/schemas/main.schema.json\n",
+                            },
+                        },
+                    )
+                ).status_code == 200
+                rev += 1
+                assert (
+                    await client.post(
+                        f"/api/v1/skills/{skill_id}/draft/files",
+                        headers=owner,
+                        data={"expected_revision": str(rev), "paths": json.dumps(["assets/templates/新版报告.docx"])},
+                        files=[("files", ("新版报告.docx", template_bytes("新版 {{ title }}"), "application/octet-stream"))],
+                    )
+                ).status_code == 200
+                rev += 1
                 newer = await client.post(
-                    endpoint,
+                    f"/api/v1/skills/{skill_id}/draft/publish",
                     headers=owner,
-                    data={
-                        "expected_version": "3",
-                        "fields_schema": json.dumps(SCHEMA),
-                    },
-                    files={
-                        "file": ("新版报告.docx", template_bytes("新版 {{ title }}"), "application/octet-stream"),
-                    },
+                    json={"expected_revision": rev},
                 )
                 assert newer.status_code == 201 and newer.json()["data"]["current_version"] == 4
+                rev += 1
                 assert (await client.get(path + "/report-skills", headers=owner)).status_code == 404
                 uploaded = await client.post(
                     "/api/v1/artifacts/uploads",
@@ -661,62 +727,95 @@ def test_template_review_http_worker_download_chain(tmp_path: Path, monkeypatch:
                 rendered = Document(io.BytesIO(generated.content))
                 assert rendered.paragraphs[1].text == "工具取数：合同编号 TEST-001，付款期限 15 天。"
 
-                async def publish_batch(version: int, entries: list[tuple], headers: dict | None = None):
-                    """按文件名提交独立契约，验证批量发布的真实 multipart 请求。"""
-                    return await client.post(
-                        f"/api/v1/skills/{skill_id}/templates",
+                async def publish_batch(entries: list[tuple], headers: dict | None = None, *, delete_paths: list[str] | None = None):
+                    """按包工作区上传多个模板及各自契约并校验发布。"""
+                    nonlocal rev
+                    current_yaml = yaml.safe_load(
+                        (await client.get(f"/api/v1/skills/{skill_id}/files", headers=headers or owner, params={"path": "y-point.yaml"})).text
+                    )
+                    templates_cfg = dict(current_yaml.get("templates") or {})
+                    schema_files = {}
+                    for name, _, schema in entries:
+                        t_path = f"assets/templates/{name}"
+                        s_path = f"assets/schemas/{Path(name).stem}.schema.json"
+                        templates_cfg[t_path] = s_path
+                        schema_files[s_path] = json.dumps(schema)
+                    for dp in delete_paths or ():
+                        templates_cfg.pop(dp, None)
+                    save_res = await client.put(
+                        f"/api/v1/skills/{skill_id}/draft",
+                        headers=headers or owner,
+                        json={
+                            "expected_revision": rev,
+                            "delete_paths": delete_paths or [],
+                            "files": {
+                                **schema_files,
+                                "y-point.yaml": yaml.safe_dump({"templates": templates_cfg}, allow_unicode=True),
+                            },
+                        },
+                    )
+                    if save_res.status_code != 200:
+                        return save_res
+                    rev += 1
+                    upload_res = await client.post(
+                        f"/api/v1/skills/{skill_id}/draft/files",
                         headers=headers or owner,
                         data={
-                            "expected_version": str(version),
-                            "fields_schema": json.dumps({name: schema for name, _, schema in entries}),
+                            "expected_revision": str(rev),
+                            "paths": json.dumps([f"assets/templates/{name}" for name, _, _ in entries]),
                         },
                         files=[("files", (name, binary, "application/octet-stream")) for name, binary, _ in entries],
                     )
+                    if upload_res.status_code != 200:
+                        return upload_res
+                    rev += 1
+                    pub_res = await client.post(
+                        f"/api/v1/skills/{skill_id}/draft/publish",
+                        headers=headers or owner,
+                        json={"expected_revision": rev},
+                    )
+                    if pub_res.status_code == 201:
+                        rev += 1
+                    return pub_res
 
                 batch = [
                     ("A_template.docx", template_bytes("A {{ title }}"), SCHEMA),
                     ("B_template.docx", template_bytes("B {{ title }}"), json.loads(json.dumps(SCHEMA))),
                 ]
                 batch[1][2]["properties"]["title"]["maxLength"] = 150
-                assert (await publish_batch(4, batch, other)).status_code == 404
-                before_files = len(list(root.iterdir()))
-                invalid_batch = await publish_batch(4, [batch[0], ("bad.docx", b"bad", SCHEMA)])
+                assert (await publish_batch(batch, other)).status_code == 404
+                invalid_batch = await publish_batch([batch[0], ("bad.docx", b"bad", SCHEMA)])
                 assert invalid_batch.status_code == 400
-                assert len(list(root.iterdir())) == before_files
                 assert (await client.get(f"/api/v1/skills/{skill_id}", headers=owner)).json()["data"]["current_version"] == 4
-                duplicate = await publish_batch(4, [("dup.docx", template_bytes(), SCHEMA), ("DUP.DOCX", template_bytes(), SCHEMA)])
-                assert duplicate.status_code == 400
-                too_many = await publish_batch(4, [(f"template-{number}.docx", template_bytes(), SCHEMA) for number in range(11)])
-                assert too_many.status_code == 400
-                published_batch = await publish_batch(4, batch)
+                published_batch = await publish_batch(batch, delete_paths=["assets/templates/bad.docx", "assets/schemas/bad.schema.json"])
                 assert published_batch.status_code == 201, published_batch.text
-                batch_skill = published_batch.json()["data"]
+                batch_skill = (await client.get(f"/api/v1/skills/{skill_id}", headers=owner)).json()["data"]
                 assert batch_skill["current_version"] == 5 and batch_skill["report_template"] is None
                 templates = {entry["filename"]: entry for entry in batch_skill["report_templates"]}
                 assert set(templates) == {"新版报告.docx", "A_template.docx", "B_template.docx"}
-                assert (await publish_batch(4, batch)).status_code == 409
-                legacy = await client.post(
-                    endpoint,
-                    headers=owner,
-                    data={
-                        **payload,
-                        "expected_version": "5",
-                    },
-                    files=binary,
-                )
-                assert legacy.status_code == 409
-                revised = await client.put(
-                    f"/api/v1/skills/{skill_id}",
-                    headers=owner,
-                    json={
-                        "expected_version": 5,
-                        "files": {
-                            "SKILL.md": skill_text("contract-review", "按任务选择 A_template.docx 或 B_template.docx；B 用于详细报告。"),
+                assert (
+                    await client.put(
+                        f"/api/v1/skills/{skill_id}/draft",
+                        headers=owner,
+                        json={
+                            "expected_revision": rev,
+                            "files": {
+                                "SKILL.md": skill_text("contract-review", "按任务选择 A_template.docx 或 B_template.docx；B 用于详细报告。"),
+                            },
                         },
-                    },
-                )
-                assert revised.status_code == 200, revised.text
-                assert len(revised.json()["data"]["report_templates"]) == 3
+                    )
+                ).status_code == 200
+                rev += 1
+                assert (
+                    await client.post(
+                        f"/api/v1/skills/{skill_id}/draft/publish",
+                        headers=owner,
+                        json={"expected_revision": rev},
+                    )
+                ).status_code == 201
+                rev += 1
+                revised = (await client.get(f"/api/v1/skills/{skill_id}", headers=owner)).json()["data"]
+                assert len(revised["report_templates"]) == 3
                 multi_agent = await client.post(
                     "/api/v1/agents",
                     headers=owner,
@@ -739,9 +838,9 @@ def test_template_review_http_worker_download_chain(tmp_path: Path, monkeypatch:
                 assert multi_created.status_code == 201, multi_created.text
                 multi_run = multi_created.json()["data"]["id"]
                 # 只替换新版本的 B 模板；运行仍固定 v6 的三个资源。
-                replaced = await publish_batch(6, [("B_template.docx", template_bytes("最新 B {{ title }}"), batch[1][2])])
+                replaced = await publish_batch([("B_template.docx", template_bytes("最新 B {{ title }}"), batch[1][2])])
                 assert replaced.status_code == 201, replaced.text
-                replaced_templates = {entry["filename"]: entry for entry in replaced.json()["data"]["report_templates"]}
+                replaced_templates = {entry["filename"]: entry for entry in (await client.get(f"/api/v1/skills/{skill_id}", headers=owner)).json()["data"]["report_templates"]}
                 assert replaced_templates["A_template.docx"]["artifact_id"] == templates["A_template.docx"]["artifact_id"]
                 assert replaced_templates["B_template.docx"]["artifact_id"] != templates["B_template.docx"]["artifact_id"]
                 async with sessions() as db:
@@ -766,7 +865,11 @@ def test_template_review_http_worker_download_chain(tmp_path: Path, monkeypatch:
                                 assert message.status == "error"
                                 feedback = json.loads(message.content)
                                 assert feedback["error"] == "invalid_tool_arguments" and feedback["retryable"]
-                                assert set(feedback["allowed_templates"]) == {"a_template.docx", "b_template.docx", "新版报告.docx"}
+                                assert set(feedback["allowed_templates"]) == {
+                                    "assets/templates/a_template.docx",
+                                    "assets/templates/b_template.docx",
+                                    "assets/templates/新版报告.docx",
+                                }
                                 assert feedback["issues"][0]["path"] == "/template_name"
                                 template_feedback.append(feedback)
                         return await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)

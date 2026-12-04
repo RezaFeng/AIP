@@ -146,9 +146,20 @@ def test_live_skill_dependency_tool_versions_and_mcp_approval(tmp_path: Path, mo
             )
             assert published.status_code == 200, published.text
             skill = await client.post(
-                "/api/v1/skills",
+                "/api/v1/skills/packages",
                 headers=owner,
                 json={
+                    "name": "m51-double",
+                    "description": "调用工具计算整数的两倍。",
+                },
+            )
+            assert skill.status_code == 201, skill.text
+            skill_id = skill.json()["data"]["id"]
+            saved_skill = await client.put(
+                f"/api/v1/skills/{skill_id}/draft",
+                headers=owner,
+                json={
+                    "expected_revision": 1,
                     "visibility": "public",
                     "files": {
                         "SKILL.md": (
@@ -158,8 +169,15 @@ def test_live_skill_dependency_tool_versions_and_mcp_approval(tmp_path: Path, mo
                     },
                 },
             )
-            assert skill.status_code == 201, skill.text
-            skill_id = skill.json()["data"]["id"]
+            assert saved_skill.status_code == 200, saved_skill.text
+            published_skill = await client.post(
+                f"/api/v1/skills/{skill_id}/draft/publish",
+                headers=owner,
+                json={
+                    "expected_revision": 2,
+                },
+            )
+            assert published_skill.status_code == 201, published_skill.text
 
             async def create_session(tool_ids, skill_ids, prompt):
                 """以第二用户创建自己的 Agent 和隔离会话。"""

@@ -59,29 +59,6 @@ def template_key(filename: str) -> str:
     return key
 
 
-def report_package_hash(files: dict, templates: dict | list[dict]) -> str:
-    """按文本与有序模板资源集合计算稳定指纹，兼容旧单模板调用。"""
-    entries = [templates] if isinstance(templates, dict) else templates
-    resources = [
-        {
-            "template_key": entry.get("template_key") or template_key(entry["filename"]),
-            "sha256": entry["sha256"],
-            "fields_schema": entry["fields_schema"],
-        }
-        for entry in entries
-    ]
-    return hashlib.sha256(
-        json.dumps(
-            {
-                "files": files,
-                "templates": sorted(resources, key=lambda entry: entry["template_key"]),
-            },
-            sort_keys=True,
-            ensure_ascii=False,
-        ).encode(),
-    ).hexdigest()
-
-
 def report_environment() -> SandboxedEnvironment:
     """只开放字段、条件和有界循环，不开放调用、导入及全局对象。"""
     environment = ReportEnvironment(undefined=StrictUndefined, autoescape=True)
@@ -280,23 +257,6 @@ async def template_for_version(db: AsyncSession, skill_id: int, version: int, te
     if len(templates) > 1:
         raise ValueError("此 Skill 有多个模板，请按 SKILL.md 指定 template_name")
     return templates[0] if templates else None
-
-
-async def copy_template(db: AsyncSession, skill_id: int, previous_version: int, next_version: int) -> None:
-    """正文更新时沿用全部不可变模板引用，不复制二进制正文。"""
-    previous = await templates_for_version(db, skill_id, previous_version)
-    db.add_all(
-        [
-            SkillTemplate(
-                skill_id=skill_id,
-                skill_version=next_version,
-                template_key=item.template_key,
-                artifact_id=item.artifact_id,
-                fields_schema=item.fields_schema,
-            )
-            for item in previous
-        ],
-    )
 
 
 async def activate_skill_report(db: AsyncSession, run_id: str, skill_id: int) -> None:

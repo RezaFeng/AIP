@@ -413,10 +413,6 @@ export type Skill = {
 };
 export const listSkills = (): Promise<Skill[]> => request("/skills");
 export const getSkill = (id: number): Promise<Skill> => request(`/skills/${id}`);
-export const createSkill = (draft: { files: Record<string, string>; category?: string | null; visibility: "private" | "public" }): Promise<Skill> =>
-  request("/skills", { method: "POST", body: JSON.stringify(draft) });
-export const updateSkill = (id: number, draft: { expected_version: number; files?: Record<string, string>; category?: string | null; visibility?: "private" | "public"; enabled?: boolean }): Promise<Skill> =>
-  request(`/skills/${id}`, { method: "PUT", body: JSON.stringify(draft) });
 export const deleteSkill = (id: number): Promise<void> => request(`/skills/${id}`, { method: "DELETE" });
 
 async function fileRequest(path: string, init: RequestInit = {}, retry = true): Promise<Response> {
@@ -426,11 +422,6 @@ async function fileRequest(path: string, init: RequestInit = {}, retry = true): 
     throw new ApiError("文件操作失败", response.status);
   }
   return response;
-}
-export async function importSkill(file: File, visibility?: "private" | "public"): Promise<Skill> {
-  const form = new FormData();
-  form.append("file", file);
-  return readResponse<Skill>(await fileRequest(`/skills/import${visibility ? `?visibility=${visibility}` : ""}`, { method: "POST", body: form }));
 }
 export async function downloadSkill(id?: number): Promise<void> {
   const response = await fileRequest(id ? `/skills/${id}/export` : "/skills/template");
@@ -682,13 +673,6 @@ export const checkSessionAttachments = (agentId: number, sessionId: string, draf
     method: "POST",
     body: JSON.stringify({ artifact_ids: draft.artifact_ids, context_artifact_ids: draft.context_artifact_ids }),
   });
-export async function publishSkillTemplates(id: number, version: number, templates: { file: File; schema: Record<string, unknown> }[]): Promise<Skill> {
-  const form = new FormData();
-  form.append("expected_version", String(version));
-  form.append("fields_schema", JSON.stringify(Object.fromEntries(templates.map(item => [item.file.name, item.schema]))));
-  for (const item of templates) form.append("files", item.file);
-  return request(`/skills/${id}/templates`, { method: "POST", body: form });
-}
 
 export type SkillFile = { path: string; artifact_id?: string; bytes: number; sha256: string; media_type?: string; is_text?: boolean; kind?: string; package_file?: boolean };
 export type SkillDraft = { revision: number; base_version: number; content_hash: string; files: SkillFile[]; settings: { category: string | null; visibility: "private" | "public"; enabled: boolean } };

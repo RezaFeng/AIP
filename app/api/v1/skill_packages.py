@@ -46,6 +46,7 @@ from app.services.skill_packages import (
     cleanup_resources,
     draft_texts,
     execution_config,
+    export_version_zip,
     package_digest,
     package_path,
     read_resource,
@@ -471,20 +472,12 @@ async def export_package(skill_id: int, version: int, actor: Admin = Depends(get
     fixed = await db.scalar(select(SkillVersion).where(SkillVersion.skill_id == skill_id, SkillVersion.version == version))
     if fixed is None:
         raise CustomException(status_code=404, custom_code=10002, detail="版本不存在")
-    output = io.BytesIO()
     try:
-        with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
-            entries = [entry for entry in fixed.manifest if entry.get("package_file")]
-            if entries:
-                for entry in entries:
-                    archive.writestr(f"{item.name}/{entry['path']}", await read_resource(db, item.owner_id, entry))
-            else:
-                for path, content in fixed.files.items():
-                    archive.writestr(f"{item.name}/{path}", content)
+        payload = await export_version_zip(db, item.owner_id, item.name, fixed)
     except ValueError as exc:
         raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from None
     return Response(
-        output.getvalue(),
+        payload,
         media_type="application/zip",
         headers={
             "Content-Disposition": f'attachment; filename="{item.name}-v{version}.zip"',

@@ -11,7 +11,6 @@ import json
 import os
 import re
 import stat
-import unicodedata
 import zipfile
 from pathlib import PurePosixPath
 from uuid import uuid4
@@ -32,7 +31,7 @@ from app.models.tool import UserToolVersion
 from app.services.artifact_store import artifact_root, enforce_owner_quota, scan_file, validate_file
 from app.services.private_blob_store import delete_blob, read_blob, store_blob, using_s3
 from app.services.skill_reports import MAX_SKILL_TEMPLATES, validate_docx_template, validate_fields_schema
-from app.services.skills import validate_package
+from app.services.skills import package_path, validate_package
 
 MAX_PACKAGE_FILES = 128
 MAX_PACKAGE_BYTES = 32 * 1024 * 1024
@@ -40,25 +39,6 @@ MAX_RESOURCE_BYTES = 10 * 1024 * 1024
 MAX_TEXT_BYTES = 128 * 1024
 TEXT_SUFFIXES = {".md", ".txt", ".py", ".sh", ".json", ".yaml", ".yml", ".csv"}
 CONFIG_PATH = "y-point.yaml"
-
-
-def package_path(path: str) -> str:
-    """规范化包内路径，拒绝目录逃逸、隐藏文件和平台歧义。"""
-    if not isinstance(path, str):
-        raise ValueError("文件路径必须是字符串")
-    value = unicodedata.normalize("NFC", path)
-    parts = value.split("/")
-    if (
-        not value
-        or len(value) > 255
-        or PurePosixPath(value).as_posix() != value
-        or "\\" in value
-        or any(not part or part.startswith(".") or ":" in part or len(part) > 128 for part in parts)
-        or value.startswith("/")
-        or any(ord(char) < 32 or ord(char) == 127 for char in value)
-    ):
-        raise ValueError("文件路径必须是无隐藏项、无目录跳转的相对路径")
-    return value
 
 
 def file_kind(path: str) -> SkillFileKind:
@@ -181,48 +161,35 @@ async def cleanup_resources(saved: list) -> None:
 
 
 async def version_entries(db: AsyncSession, skill: Skill, number: int, saved: list) -> dict:
-    """读取已发布文件清单；旧文字包和独立模板只在新草稿中迁移资源引用。"""
+    """读取已发布文件包清单，仅接受 package manifest 格式。"""
+    del saved
     version = await db.scalar(select(SkillVersion).where(SkillVersion.skill_id == skill.id, SkillVersion.version == number))
     if version is None:
         if number == 0:
             return {}
         raise CustomException(status_code=404, custom_code=10002, detail="Skill 版本不存在")
     resources = [entry for entry in version.manifest if entry.get("package_file")]
-    if resources:
-        return {entry["path"]: {key: value for key, value in entry.items() if key not in {"path", "package_file"}} for entry in resources}
-    result = {}
-    for path, text in version.files.items():
-        result[path] = await store_resource(db, skill.owner_id, path, text.encode(), saved)
-    template_map = {}
-    for entry in version.manifest:
-        if entry.get("report_template"):
-            path = f"assets/templates/{entry['filename']}"
-            result[path] = {
-                "artifact_id": entry["artifact_id"],
-                "sha256": entry["sha256"],
-                "bytes": entry["bytes"],
-                "media_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                "is_text": False,
-                "kind": SkillFileKind.TEMPLATE,
-            }
-            schema_path = f"assets/schemas/{PurePosixPath(entry['filename']).stem}.schema.json"
-            result[schema_path] = await store_resource(
-                db,
-                skill.owner_id,
-                schema_path,
-                json.dumps(entry["fields_schema"], ensure_ascii=False, indent=2).encode(),
-                saved,
-            )
-            template_map[path] = schema_path
-    if template_map:
-        config = {
-            "templates": template_map,
-            "scripts": {},
-            "required_tools": [],
-        }
-        result[CONFIG_PATH] = await store_resource(db, skill.owner_id, CONFIG_PATH, yaml.safe_dump(config, allow_unicode=True).encode(), saved)
-    check_entries(result)
-    return result
+    if not resources:
+        raise CustomException(status_code=409, custom_code=10005, detail="Skill 版本缺少文件包资源")
+    return {entry["path"]: {key: value for key, value in entry.items() if key not in {"path", "package_file"}} for entry in resources}
+
+
+def pack_package_zip(files: dict[str, str | bytes], *, root_prefix: str = "") -> bytes:
+    """将逻辑路径映射到正文的 Skill 文件集合写入可移植 ZIP。"""
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for path, content in sorted(files.items()):
+            archive.writestr(f"{root_prefix}{path}", content)
+    return output.getvalue()
+
+
+async def export_version_zip(db: AsyncSession, owner_id: int, root_name: str, version: SkillVersion) -> bytes:
+    """按固定文件包清单导出单根 ZIP，不包含凭据或服务器执行缓存。"""
+    entries = [entry for entry in version.manifest if entry.get("package_file")]
+    if not entries:
+        raise CustomException(status_code=409, custom_code=10005, detail="Skill 版本缺少文件包资源")
+    payload = {entry["path"]: await read_resource(db, owner_id, entry) for entry in entries}
+    return pack_package_zip(payload, root_prefix=f"{root_name}/")
 
 
 async def draft_texts(db: AsyncSession, skill: Skill, files: dict) -> dict[str, str]:
