@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums import MessageRole
 from app.models.agent_run import AgentRun
+from app.models.agent_run_event_seq import AgentRunEventSequence
 from app.models.agent_run_message import AgentRunMessage
 from app.models.agent_run_public_history import AgentRunPublicHistory
 from app.services.ag_ui_projection import load_projection, projection_messages
@@ -23,16 +24,16 @@ from app.services.run_manager import TERMINAL_STATES
 PUBLIC_HISTORY_PROJECTION_VERSION = 1
 
 
-async def _cache_messages(db: AsyncSession, run: AgentRun, messages: list[dict]) -> None:
+async def _cache_messages(db: AsyncSession, run: AgentRun, event_seq: int, messages: list[dict]) -> None:
     """同事务写入可重建缓存；并发冷读取不因首次插入竞争失败。"""
     values = {
-        "event_seq": run.event_seq,
+        "event_seq": event_seq,
         "projection_version": PUBLIC_HISTORY_PROJECTION_VERSION,
         "messages": messages,
     }
     condition = AgentRunPublicHistory.run_id == run.id
     writable = or_(
-        AgentRunPublicHistory.event_seq <= run.event_seq,
+        AgentRunPublicHistory.event_seq <= event_seq,
         AgentRunPublicHistory.projection_version != PUBLIC_HISTORY_PROJECTION_VERSION,
     )
     result = await db.execute(update(AgentRunPublicHistory).where(condition, writable).values(**values).execution_options(synchronize_session=False))
@@ -59,8 +60,9 @@ async def public_history(
 ) -> list[dict]:
     """批量读缓存，按固定上界投影失效或非终态 Run；不提交调用者事务。"""
     query = (
-        select(AgentRunMessage, AgentRun, AgentRunPublicHistory)
+        select(AgentRunMessage, AgentRun, AgentRunEventSequence.latest_seq, AgentRunPublicHistory)
         .join(AgentRun, AgentRun.id == AgentRunMessage.run_id)
+        .outerjoin(AgentRunEventSequence, AgentRunEventSequence.run_id == AgentRun.id)
         .outerjoin(AgentRunPublicHistory, AgentRunPublicHistory.run_id == AgentRun.id)
         .where(AgentRun.session_id == session_id, AgentRun.owner_id == owner_id, AgentRunMessage.role == MessageRole.USER)
         .order_by(AgentRunMessage.id)
@@ -68,7 +70,7 @@ async def public_history(
     if through_message_id is not None:
         query = query.where(AgentRunMessage.id <= through_message_id)
     history = list(prefix if prefix is not None else await inherited_messages(db, session_id, owner_id))
-    for user_message, run, cached in (await db.execute(query)).all():
+    for user_message, run, latest_seq, cached in (await db.execute(query)).all():
         history.append(
             {
                 "id": user_message.ag_ui_message_id or str(user_message.id),
@@ -76,7 +78,8 @@ async def public_history(
                 "content": user_message.content,
             }
         )
-        through = event_through[1] if event_through and event_through[0] == run.id else run.event_seq
+        run_seq = int(latest_seq) if latest_seq is not None else 0
+        through = event_through[1] if event_through and event_through[0] == run.id else run_seq
         if (
             run.state in TERMINAL_STATES
             and cached is not None
@@ -88,8 +91,8 @@ async def public_history(
         _, frames = await load_projection(db, run, through=through)
         messages = projection_messages(frames)
         history.extend(messages)
-        if run.state in TERMINAL_STATES and through == run.event_seq:
-            await _cache_messages(db, run, messages)
+        if run.state in TERMINAL_STATES and through == run_seq:
+            await _cache_messages(db, run, run_seq, messages)
     return history
 
 

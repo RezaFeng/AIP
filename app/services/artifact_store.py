@@ -40,6 +40,8 @@ from app.models.tool import UserTool
 from app.services.agent_access import can_access_run_agent
 from app.services.knowledge_formats import KNOWLEDGE_EXTRA_MEDIA_TYPES, PPTX_MEDIA_TYPE
 from app.services.private_blob_store import delete_blob, old_blob_batches, store_blob, using_s3
+from app.services.run_event_stream import notify_run_event
+from app.services.run_manager import allocate_event_sequences
 
 MAX_FILES = 5
 
@@ -345,6 +347,7 @@ async def publish_generated_artifact(
             temporary.unlink(missing_ok=True)
         else:
             os.replace(temporary, final)
+        published_sequence = None
         async with sessions.begin() as db:
             run = await db.get(AgentRun, run_id)
             user = await db.get(Admin, run.owner_id) if run is not None else None
@@ -389,15 +392,16 @@ async def publish_generated_artifact(
             result = await db.execute(
                 update(AgentRun)
                 .where(AgentRun.id == run_id, AgentRun.state == RunState.COMPLETED, AgentRun.version == run.version)
-                .values(version=run.version + 1, event_seq=run.event_seq + 1)
+                .values(version=run.version + 1)
                 .execution_options(synchronize_session=False),
             )
             if result.rowcount != 1:
                 raise ArtifactValidationError("运行状态已变化")
+            published_sequence = await allocate_event_sequences(db, run_id, 1)
             db.add(
                 AgentRunEvent(
                     run_id=run_id,
-                    sequence=run.event_seq + 1,
+                    sequence=published_sequence,
                     protocol_version=1,
                     event_type=RunEventType.ARTIFACT_PUBLISHED,
                     state=RunState.COMPLETED,
@@ -405,6 +409,8 @@ async def publish_generated_artifact(
                 ),
             )
             await db.flush()
+        if published_sequence is not None:
+            await notify_run_event(run_id, published_sequence)
         return artifact
     except IntegrityError:
         await _cleanup_uncommitted_blob(root, key, remote_attempted=remote_attempted)
@@ -521,6 +527,7 @@ async def stage_generated_artifact(
             temporary.unlink(missing_ok=True)
         else:
             os.replace(temporary, storage_path(root, key))
+        published_sequence = None
         async with sessions.begin() as db:
             run = await db.scalar(select(AgentRun).where(AgentRun.id == run_id).with_for_update())
             now = shanghai_now(naive=True)
@@ -588,15 +595,16 @@ async def stage_generated_artifact(
                         AgentRun.version == run.version,
                         AgentRun.lease_expires_at > shanghai_now(naive=True),
                     )
-                    .values(version=run.version + 1, event_seq=run.event_seq + 1)
+                    .values(version=run.version + 1)
                     .execution_options(synchronize_session=False)
                 )
                 if updated.rowcount != 1:
                     raise ArtifactValidationError("运行或结果发布竞争，完整响应尚未发布")
+                published_sequence = await allocate_event_sequences(db, run_id, 1)
                 db.add(
                     AgentRunEvent(
                         run_id=run_id,
-                        sequence=run.event_seq + 1,
+                        sequence=published_sequence,
                         protocol_version=1,
                         event_type=RunEventType.ARTIFACT_PUBLISHED,
                         state=RunState.RUNNING,
@@ -609,6 +617,8 @@ async def stage_generated_artifact(
                     for position, source_id in enumerate(source_ids)
                 ],
             )
+        if published_sequence is not None:
+            await notify_run_event(run_id, published_sequence)
         return artifact
     except IntegrityError:
         await _cleanup_uncommitted_blob(root, key, remote_attempted=remote_attempted)

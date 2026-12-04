@@ -330,6 +330,22 @@ class BaseConfig(BaseSettings):
     WORKSPACE_CHAT_MAX_RESERVED_COST: Decimal | None = Field(default=None, gt=0, description="工作区单轮按模型价格预留的成本上限", examples=["1.50"])
     WORKSPACE_CHAT_BUDGET_CURRENCY: str = Field(default="USD", pattern=r"^[A-Z]{3}$", description="工作区成本限额使用的币种", examples=["USD"])
 
+    # 运行流式输出配置参数
+    RUN_STREAM_FLUSH_INTERVAL_MS: int = Field(
+        default=150,
+        ge=20,
+        le=1000,
+        description="流式文本与思考事件内存合并刷盘时间窗口，单位毫秒",
+        examples=[150],
+    )
+    RUN_STREAM_FLUSH_MAX_CHARS: int = Field(
+        default=2048,
+        ge=128,
+        le=16384,
+        description="流式事件单次触发立即刷盘的内存字符上限",
+        examples=[2048],
+    )
+
     @field_validator("AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS", mode="before")
     @classmethod
     def normalize_optional_model_timeout(cls, value):

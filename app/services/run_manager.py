@@ -5,6 +5,8 @@
 
 """运行任务的持久化状态、租约和事件游标管理。"""
 
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 from types import EllipsisType
@@ -37,6 +39,7 @@ from app.core.enums import (
 from app.core.config import get_config
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
+from app.models.agent_run_event_seq import AgentRunEventSequence
 from app.models.agent_run_message import AgentRunMessage
 from app.models.agent_session import AgentSession
 from app.models.artifact import Artifact
@@ -74,6 +77,67 @@ class CostBudgetExceeded(Exception):
 
 class ToolCallBudgetExceeded(Exception):
     """表示本次运行已用完允许的工具调用次数。"""
+
+
+@dataclass(frozen=True, slots=True)
+class RunningEventDraft:
+    """待批量写入事件表的运行中事件草稿。"""
+
+    event_type: str
+    content: str | None = None
+    tool_call_id: str | None = None
+    tool_name: str | None = None
+    failure_code: str | None = None
+    details: dict | None = None
+
+
+async def get_event_seq(db: AsyncSession, run_id: str) -> int:
+    """从独立序列表读取指定运行的最新事件序号。"""
+    latest = await db.scalar(select(AgentRunEventSequence.latest_seq).where(AgentRunEventSequence.run_id == run_id))
+    return int(latest) if latest is not None else 0
+
+
+async def get_event_seqs(db: AsyncSession, run_ids: Sequence[str]) -> dict[str, int]:
+    """批量读取多个运行的最新事件序号，避免列表接口产生 N+1 查询。"""
+    unique_ids = list(dict.fromkeys(run_ids))
+    if not unique_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(AgentRunEventSequence.run_id, AgentRunEventSequence.latest_seq).where(AgentRunEventSequence.run_id.in_(unique_ids)),
+        )
+    ).all()
+    return {run_id: int(latest_seq) for run_id, latest_seq in rows}
+
+
+async def allocate_event_sequences(db: AsyncSession, run_id: str, count: int = 1) -> int:
+    """原子推进运行事件序号并返回本次分配区间的起始序号。"""
+    if count < 1:
+        raise ValueError("事件序号分配数量必须大于零")
+    dialect = db.get_bind().dialect.name
+    if dialect == "mysql":
+        current = await db.scalar(
+            select(AgentRunEventSequence.latest_seq).where(AgentRunEventSequence.run_id == run_id).with_for_update(),
+        )
+        if current is None:
+            raise RunConflictError("运行事件序列不存在")
+        await db.execute(
+            update(AgentRunEventSequence)
+            .where(AgentRunEventSequence.run_id == run_id)
+            .values(latest_seq=current + count)
+            .execution_options(synchronize_session=False),
+        )
+        return int(current) + 1
+    end_seq = await db.scalar(
+        update(AgentRunEventSequence)
+        .where(AgentRunEventSequence.run_id == run_id)
+        .values(latest_seq=AgentRunEventSequence.latest_seq + count)
+        .returning(AgentRunEventSequence.latest_seq)
+        .execution_options(synchronize_session=False),
+    )
+    if end_seq is None:
+        raise RunConflictError("运行事件序列不存在")
+    return int(end_seq) - count + 1
 
 
 TERMINAL_STATES = frozenset({RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED, RunState.TIMED_OUT})
@@ -254,7 +318,6 @@ async def create_run(
         create_time=now,
         state=RunState.QUEUED,
         version=0,
-        event_seq=1,
         max_model_calls=max_model_calls,
         model_call_count=0,
         max_total_tokens=max_total_tokens,
@@ -270,6 +333,7 @@ async def create_run(
     )
     run.active_thread_id = run.thread_id
     db.add(run)
+    db.add(AgentRunEventSequence(run_id=run.id, latest_seq=1))
     db.add(AgentRunEvent(run_id=run.id, sequence=1, protocol_version=1, event_type=RunEventType.STATE, state=RunState.QUEUED))
     if input_text is not None:
         db.add(AgentRunMessage(run_id=run.id, owner_id=owner_id, role=MessageRole.USER, content=input_text))
@@ -457,7 +521,6 @@ async def _change_state(
     values = {
         "state": state,
         "version": run.version + 1,
-        "event_seq": run.event_seq + 1,
         "lease_token": lease_token if state == RunState.RUNNING else run.lease_token if state == RunState.CANCEL_REQUESTED else None,
         "lease_expires_at": (
             now + timedelta(seconds=lease_seconds)
@@ -491,10 +554,11 @@ async def _change_state(
             .where(ToolInvocation.run_id == run.id, ToolInvocation.state == ToolInvocationState.RUNNING)
             .values(state=ToolInvocationState.UNKNOWN, failure_code="run_terminated"),
         )
+    seq = await allocate_event_sequences(db, run.id, 1)
     db.add(
         AgentRunEvent(
             run_id=run.id,
-            sequence=run.event_seq + 1,
+            sequence=seq,
             protocol_version=1,
             event_type=RunEventType.STATE,
             state=state,
@@ -696,6 +760,64 @@ async def append_model_attempt(
     return event.sequence
 
 
+async def append_running_events(
+    db: AsyncSession,
+    run_id: str,
+    lease_token: str,
+    items: Sequence[RunningEventDraft],
+    *,
+    allow_cancel_requested: bool = False,
+) -> list[AgentRunEvent]:
+    """校验有效租约并通过独立序列表批量写入运行中公开事件，不更新 AgentRun 行。"""
+    if not items:
+        return []
+    now = shanghai_now(naive=True)
+    states = (RunState.RUNNING, RunState.CANCEL_REQUESTED) if allow_cancel_requested else (RunState.RUNNING,)
+    row = (
+        await db.execute(
+            select(AgentRun.reported_total_tokens, AgentRun.model_call_count, AgentRun.tool_call_count).where(
+                AgentRun.id == run_id,
+                AgentRun.state.in_(states),
+                AgentRun.lease_token == lease_token,
+                AgentRun.lease_expires_at > now,
+            ),
+        )
+    ).first()
+    if row is None:
+        raise RunConflictError("执行器租约已失效")
+    metrics = {
+        "reportedTotalTokens": row.reported_total_tokens,
+        "modelCalls": row.model_call_count,
+        "toolCalls": row.tool_call_count,
+    }
+    start_seq = await allocate_event_sequences(db, run_id, len(items))
+    events: list[AgentRunEvent] = []
+    for offset, item in enumerate(items):
+        details = item.details
+        if item.event_type in {RunEventType.MODEL_FINISHED, RunEventType.TOOL_STARTED, RunEventType.TOOL_COMPLETED, RunEventType.TOOL_FAILED}:
+            details = {
+                **(details or {}),
+                "metrics": metrics,
+            }
+        events.append(
+            AgentRunEvent(
+                run_id=run_id,
+                sequence=start_seq + offset,
+                protocol_version=1,
+                event_type=item.event_type,
+                state=RunState.RUNNING,
+                content=item.content,
+                details=details,
+                tool_call_id=item.tool_call_id,
+                tool_name=item.tool_name,
+                failure_code=item.failure_code,
+            ),
+        )
+    db.add_all(events)
+    await db.flush()
+    return events
+
+
 async def _append_running_event(
     db: AsyncSession,
     run_id: str,
@@ -709,43 +831,24 @@ async def _append_running_event(
     details: dict | None = None,
     allow_cancel_requested: bool = False,
 ) -> AgentRunEvent:
-    """原子推进有效运行的事件序号并在同一事务写入公开事件。"""
-    now = shanghai_now(naive=True)
-    states = (RunState.RUNNING, RunState.CANCEL_REQUESTED) if allow_cancel_requested else (RunState.RUNNING,)
-    statement = (
-        update(AgentRun)
-        .where(AgentRun.id == run_id, AgentRun.state.in_(states), AgentRun.lease_token == lease_token, AgentRun.lease_expires_at > now)
-        .values(version=AgentRun.version + 1, event_seq=AgentRun.event_seq + 1)
+    """校验有效租约并通过独立序列表写入单条运行中公开事件。"""
+    events = await append_running_events(
+        db,
+        run_id,
+        lease_token,
+        [
+            RunningEventDraft(
+                event_type=event_type,
+                content=content,
+                tool_call_id=tool_call_id,
+                tool_name=tool_name,
+                failure_code=failure_code,
+                details=details,
+            ),
+        ],
+        allow_cancel_requested=allow_cancel_requested,
     )
-    result = await db.execute(statement.execution_options(synchronize_session=False))
-    if result.rowcount != 1:
-        raise RunConflictError("执行器租约已失效")
-    run = await db.get(AgentRun, run_id)
-    await db.refresh(run)
-    if event_type in {RunEventType.MODEL_FINISHED, RunEventType.TOOL_STARTED, RunEventType.TOOL_COMPLETED, RunEventType.TOOL_FAILED}:
-        details = {
-            **(details or {}),
-            "metrics": {
-                "reportedTotalTokens": run.reported_total_tokens,
-                "modelCalls": run.model_call_count,
-                "toolCalls": run.tool_call_count,
-            },
-        }
-    event = AgentRunEvent(
-        run_id=run_id,
-        sequence=run.event_seq,
-        protocol_version=1,
-        event_type=event_type,
-        state=RunState.RUNNING,
-        content=content,
-        details=details,
-        tool_call_id=tool_call_id,
-        tool_name=tool_name,
-        failure_code=failure_code,
-    )
-    db.add(event)
-    await db.flush()
-    return event
+    return events[0]
 
 
 async def _append_delivery(db: AsyncSession, run: AgentRun, final_text: str | None) -> None:
@@ -756,12 +859,11 @@ async def _append_delivery(db: AsyncSession, run: AgentRun, final_text: str | No
     final_message = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.ASSISTANT))
     if final_message is not None:
         final_message.ag_ui_message_id = projection.last_text_id if final_text == projection.last_text else projection.identity("final-answer")
-    run.event_seq += 1
-    run.version += 1
+    seq = await allocate_event_sequences(db, run.id, 1)
     db.add(
         AgentRunEvent(
             run_id=run.id,
-            sequence=run.event_seq,
+            sequence=seq,
             protocol_version=1,
             event_type=RunEventType.DELIVERY_COMPLETED,
             state=RunState.COMPLETED,
@@ -817,27 +919,21 @@ async def complete_run(db: AsyncSession, run_id: str, lease_token: str, *, check
         if retention_days < 1:
             raise ValueError("文件保留天数必须大于零")
         expires_at = shanghai_now(naive=True) + timedelta(days=retention_days)
-        for offset, artifact in enumerate(pending, start=1):
+        start_seq = await allocate_event_sequences(db, run_id, len(pending))
+        for offset, artifact in enumerate(pending):
             artifact.state = ArtifactState.READY
             artifact.expires_at = expires_at
             db.add(
                 AgentRunEvent(
                     run_id=run_id,
-                    sequence=completed.event_seq + offset,
+                    sequence=start_seq + offset,
                     protocol_version=1,
                     event_type=RunEventType.ARTIFACT_PUBLISHED,
                     state=RunState.COMPLETED,
                     artifact_id=artifact.id,
                 ),
             )
-        await db.execute(
-            update(AgentRun)
-            .where(AgentRun.id == run_id)
-            .values(version=completed.version + len(pending), event_seq=completed.event_seq + len(pending))
-            .execution_options(synchronize_session=False),
-        )
         await db.flush()
-        await db.refresh(completed)
     await _append_delivery(db, completed, final_text)
     return completed
 
@@ -979,7 +1075,8 @@ async def create_approval_request(
     )
     db.add(approval)
     await db.flush()
-    state_event = await db.scalar(select(AgentRunEvent).where(AgentRunEvent.run_id == run_id, AgentRunEvent.sequence == run.event_seq))
+    latest_seq = await get_event_seq(db, run_id)
+    state_event = await db.scalar(select(AgentRunEvent).where(AgentRunEvent.run_id == run_id, AgentRunEvent.sequence == latest_seq))
     state_event.details = {
         "version": 1,
         "interrupt_id": approval.id,
@@ -1125,7 +1222,8 @@ async def resume_approved_run(db: AsyncSession, run_id: str, *, lease_seconds: i
     await reserve_workspace_slot(db, run)
     resumed = await _change_state(db, run, RunState.RUNNING, now=shanghai_now(naive=True), lease_token=str(uuid4()), lease_seconds=lease_seconds)
     if approval.ag_ui_run_id:
-        state_event = await db.scalar(select(AgentRunEvent).where(AgentRunEvent.run_id == run_id, AgentRunEvent.sequence == resumed.event_seq))
+        latest_seq = await get_event_seq(db, run_id)
+        state_event = await db.scalar(select(AgentRunEvent).where(AgentRunEvent.run_id == run_id, AgentRunEvent.sequence == latest_seq))
         state_event.details = {
             "protocol_run_id": approval.ag_ui_run_id,
         }

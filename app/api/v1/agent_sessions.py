@@ -54,7 +54,7 @@ from app.services.message_attachments import (
     load_message_artifacts,
     load_message_attachments,
 )
-from app.services.run_manager import RunConflictError, TERMINAL_STATES, create_run
+from app.services.run_manager import RunConflictError, TERMINAL_STATES, create_run, get_event_seqs
 from app.services.session_branches import branch_conflict, branch_history
 from app.services.run_calls import load_run_calls
 from app.services.run_presentation import load_run_presentation, load_session_metrics
@@ -652,7 +652,8 @@ async def list_session_runs(
             select(AgentRun).where(*conditions).order_by(AgentRun.create_time.desc(), AgentRun.id.desc()).offset((page - 1) * page_size).limit(page_size),
         )
     ).all()
-    result = SessionRunPageOut(items=[RunOut.model_validate(run) for run in runs], total=total or 0, page=page, page_size=page_size)
+    seqs = await get_event_seqs(db, [run.id for run in runs])
+    result = SessionRunPageOut(items=[RunOut.from_run(run, seqs.get(run.id, 0)) for run in runs], total=total or 0, page=page, page_size=page_size)
     return api_response(data=result.model_dump(mode="json"), datetime_format=False)
 
 

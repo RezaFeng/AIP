@@ -17,13 +17,16 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
+from app.models.agent_run_event_seq import AgentRunEventSequence
 from app.models.run_approval import RunApproval
 from app.models.base import Base, shanghai_now
 from app.services import run_manager as run_manager_module
 from app.services.run_manager import (
     RunConflictError,
     RunNotFoundError,
+    RunningEventDraft,
     acknowledge_cancel,
+    append_running_events,
     append_text_delta,
     append_tool_event,
     claim_run,
@@ -31,6 +34,7 @@ from app.services.run_manager import (
     create_approval_request,
     create_run,
     decide_approval,
+    get_event_seq,
     get_owned_run,
     heartbeat_run,
     expire_approvals,
@@ -38,6 +42,7 @@ from app.services.run_manager import (
     recover_expired_runs,
     replay_events,
     request_cancel,
+    reserve_tool_call,
     resume_approved_run,
 )
 
@@ -139,8 +144,9 @@ def test_heartbeat_survives_concurrent_text_event(tmp_path: Path) -> None:
                 async with sessions.begin() as stream_db:
                     await append_text_delta(stream_db, run.id, token, "hello")
                 renewed = await heartbeat_run(watcher_db, run.id, token)
-                assert renewed.version == 3
+                assert renewed.version == 2
                 assert renewed.lease_token == token
+                assert await get_event_seq(watcher_db, run.id) == 3
                 await watcher_db.commit()
         finally:
             await engine.dispose()
@@ -272,7 +278,7 @@ def test_active_thread_unique_constraint(tmp_path: Path) -> None:
                 thread_id = first.thread_id
                 first_id = first.id
             async with sessions() as db:
-                db.add(AgentRun(id=str(uuid4()), owner_id=1, thread_id=thread_id, active_thread_id=thread_id, state="queued", version=0, event_seq=1))
+                db.add(AgentRun(id=str(uuid4()), owner_id=1, thread_id=thread_id, active_thread_id=thread_id, state="queued", version=0))
                 with pytest.raises(IntegrityError):
                     await db.commit()
                 await db.rollback()
@@ -339,6 +345,70 @@ def test_run_atomic_submit_and_claim(tmp_path: Path) -> None:
 def test_concurrent_tool_events(tmp_path: Path) -> None:
     """验证并发工具事件不会丢失或复用运行内序号。"""
     asyncio.run(exercise_concurrent_tool_events(tmp_path / "tool-events.db"))
+
+
+def test_streaming_events_do_not_conflict_with_agent_run_updates(tmp_path: Path) -> None:
+    """验证批量流式事件仅推进独立序列表，不修改 AgentRun 版本号且不与心跳/工具计数冲突。"""
+
+    async def exercise() -> None:
+        """在并发事务中交叉写入批量文本事件、心跳和工具计数。"""
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / 'stream-seq-race.db'}",
+            connect_args={
+                "timeout": 10,
+            },
+        )
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+            async with sessions.begin() as db:
+                run = await create_run(db, 1)
+                token = (await claim_run(db, run.id)).lease_token
+                start_version = (await db.get(AgentRun, run.id)).version
+
+            async def emit_batch(index: int) -> None:
+                """使用独立事务批量写入三条运行中文本增量。"""
+                async with sessions.begin() as db:
+                    await append_running_events(
+                        db,
+                        run.id,
+                        token,
+                        [
+                            RunningEventDraft(event_type="text_delta", content=f"p{index}-1"),
+                            RunningEventDraft(event_type="text_delta", content=f"p{index}-2"),
+                            RunningEventDraft(event_type="reasoning_delta", content=f"r{index}"),
+                        ],
+                    )
+
+            async def bump_heartbeat() -> None:
+                """使用独立事务执行心跳续租。"""
+                async with sessions.begin() as db:
+                    await heartbeat_run(db, run.id, token)
+
+            async def count_tool() -> None:
+                """使用独立事务递增工具调用计数。"""
+                async with sessions.begin() as db:
+                    await reserve_tool_call(db, run.id, token)
+
+            await asyncio.gather(
+                *(emit_batch(i) for i in range(4)),
+                *(bump_heartbeat() for _ in range(2)),
+                *(count_tool() for _ in range(3)),
+            )
+            async with sessions() as db:
+                current = await db.get(AgentRun, run.id)
+                seq_row = await db.get(AgentRunEventSequence, run.id)
+                events = await replay_events(db, run.id, 1, limit=50)
+                assert current.version == start_version + 2
+                assert current.tool_call_count == 3
+                assert seq_row is not None and seq_row.latest_seq == 14
+                assert [event.sequence for event in events] == list(range(1, 15))
+                assert await get_event_seq(db, run.id) == 14
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())
 
 
 async def exercise_approval_expiry(database_path: Path) -> None:

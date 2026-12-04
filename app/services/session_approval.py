@@ -113,7 +113,7 @@ async def prepare_session_grant(db: AsyncSession, run: AgentRun, approval: RunAp
 
 async def save_session_grant(db: AsyncSession, run: AgentRun, grant: dict) -> None:
     """同审批事务以独立版本写会话策略，并记录运行事件与身份审计。"""
-    from app.services.run_manager import RunConflictError
+    from app.services.run_manager import RunConflictError, allocate_event_sequences
 
     result = await db.execute(
         update(AgentSession)
@@ -123,12 +123,11 @@ async def save_session_grant(db: AsyncSession, run: AgentRun, grant: dict) -> No
     )
     if result.rowcount != 1:
         raise RunConflictError("会话放行策略已变化，请刷新后重试")
-    await db.execute(update(AgentRun).where(AgentRun.id == run.id).values(event_seq=AgentRun.event_seq + 1).execution_options(synchronize_session=False))
-    await db.refresh(run)
+    seq = await allocate_event_sequences(db, run.id, 1)
     db.add(
         AgentRunEvent(
             run_id=run.id,
-            sequence=run.event_seq,
+            sequence=seq,
             protocol_version=1,
             event_type=RunEventType.APPROVAL_POLICY_CHANGED,
             state=run.state,

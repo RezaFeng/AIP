@@ -105,7 +105,6 @@ class AgentRun(CustomBaseModel):
     ag_ui_run_id: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="标准 AG-UI 请求指定的首轮协议运行 ID")
     state: Mapped[str] = mapped_column(String(32), nullable=False, comment="运行状态")
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=0, comment="并发更新版本号")
-    event_seq: Mapped[int] = mapped_column(Integer, nullable=False, default=0, comment="最新事件序号")
     lease_token: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="执行器租约令牌")
     lease_expires_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="执行器租约到期时间")
     mcp_worker_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="持有本轮 MCP 会话的 Worker 启动身份")

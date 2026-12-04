@@ -33,7 +33,7 @@ from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.models.run_worker_heartbeat import RunWorkerHeartbeat
 from app.services.run_diagnostics import read_run_diagnostics
-from app.services.run_manager import claim_run, create_run, replay_events
+from app.services.run_manager import claim_run, create_run, get_event_seq, replay_events
 from app.services.worker_monitor import inspect_worker_status, prune_worker_heartbeats, register_worker, stop_worker, touch_worker
 
 
@@ -231,7 +231,7 @@ async def exercise_worker_restart_recovery(database_path: Path, checkpoint_path:
             assert events[-1].failure_code == "lease_expired"
         await run_worker_module.run_worker(checkpoint_path, once=True)
         async with sessions() as db:
-            assert (await db.get(AgentRun, run.id)).event_seq == 3
+            assert await get_event_seq(db, run.id) == 3
     finally:
         await engine.dispose()
 

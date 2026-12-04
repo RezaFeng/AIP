@@ -1133,10 +1133,13 @@ def test_workspace_continue_asks_for_target_and_checks_unknown_writes(tmp_path, 
             assert ambiguous.json()["data"]["continuation_options"] == [2, 1]
             snapshot = (await client.get(url, headers=headers)).json()["data"]
             async with sessions.begin() as db:
+                from app.services.run_manager import allocate_event_sequences
+
                 run = await db.get(AgentRun, snapshot["turns"][0]["run_id"])
+                seq = await allocate_event_sequences(db, run.id, 1)
                 db.add(AgentRunEvent(
                     run_id=run.id,
-                    sequence=run.event_seq + 1,
+                    sequence=seq,
                     event_type=RunEventType.TOOL_FAILED,
                     state=RunState.CANCELLED,
                     failure_code=RunCallFailure.RESULT_UNKNOWN,

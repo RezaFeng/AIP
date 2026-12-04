@@ -19,7 +19,7 @@ from app.models.agent_run_message import AgentRunMessage
 from app.models.agent_run_public_history import AgentRunPublicHistory
 from app.models.agent_session import AgentSession
 from app.services import ag_ui_history as history
-from app.services.run_manager import append_text_delta, claim_run, complete_run, create_approval_request, resume_approved_run
+from app.services.run_manager import append_text_delta, claim_run, complete_run, create_approval_request, get_event_seq, resume_approved_run
 from tests.test_ag_ui import environment
 
 URL = "/api/v1/agents/1/ag-ui"
@@ -249,7 +249,7 @@ def test_terminal_history_cache_reused_and_invalidated(tmp_path, monkeypatch):
             assert second.json() == first.json() and len(calls) == 1
             async with sessions.begin() as db:
                 cached = await db.get(AgentRunPublicHistory, run_id)
-                assert cached.messages and cached.event_seq == (await db.get(AgentRun, run_id)).event_seq
+                assert cached.messages and cached.event_seq == await get_event_seq(db, run_id)
                 cached.projection_version = 0
             assert (await client.get(f"{URL}/threads/session", headers=headers)).json() == first.json()
             assert len(calls) == 2
@@ -258,11 +258,11 @@ def test_terminal_history_cache_reused_and_invalidated(tmp_path, monkeypatch):
             assert (await client.get(f"{URL}/threads/session", headers=headers)).json() == first.json()
             assert len(calls) == 3
             async with sessions.begin() as db:
-                current = await db.get(AgentRun, run_id)
-                exact = await history.public_history(db, "session", 1, event_through=(run_id, current.event_seq - 1))
+                current_seq = await get_event_seq(db, run_id)
+                exact = await history.public_history(db, "session", 1, event_through=(run_id, current_seq - 1))
                 assert exact != first.json()["data"]["messages"]
                 await db.refresh(await db.get(AgentRunPublicHistory, run_id))
-                assert (await db.get(AgentRunPublicHistory, run_id)).event_seq == current.event_seq
+                assert (await db.get(AgentRunPublicHistory, run_id)).event_seq == current_seq
             assert len(calls) == 4
 
     asyncio.run(exercise())
@@ -298,8 +298,7 @@ def test_approval_history_is_not_cached_as_terminal(tmp_path, monkeypatch):
                         }
                     ],
                 )
-                paused = await db.get(AgentRun, run_id)
-                pause_seq = paused.event_seq
+                pause_seq = await get_event_seq(db, run_id)
             snapshot = (await client.get(f"{URL}/threads/session", headers=headers)).json()["data"]["messages"]
             async with sessions.begin() as db:
                 assert await db.get(AgentRunPublicHistory, run_id) is None

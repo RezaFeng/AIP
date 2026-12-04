@@ -23,6 +23,7 @@ from app.models.prompt_history import PromptEvaluation, PromptVersion
 from app.models.agent_share import AgentShare
 from app.models.agent_session import AgentSession
 from app.models.agent_run_event import AgentRunEvent
+from app.models.agent_run_event_seq import AgentRunEventSequence
 from app.models.agent_run_message import AgentRunMessage
 from app.models.agent_message_attachment import AgentMessageAttachment
 from app.models.run_approval import RunApproval
@@ -71,6 +72,7 @@ __all__ = [
     "AgentShare",
     "AgentSession",
     "AgentRunEvent",
+    "AgentRunEventSequence",
     "AgentRunMessage",
     "AgentMessageAttachment",
     "RunApproval",

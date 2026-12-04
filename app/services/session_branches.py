@@ -18,6 +18,7 @@ from app.core.enums import MessageRole, RunEventType, RunState
 from app.models.agent_message_attachment import AgentMessageAttachment
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
+from app.models.agent_run_event_seq import AgentRunEventSequence
 from app.models.agent_run_message import AgentRunMessage
 from app.models.agent_session import AgentSession
 from app.models.artifact import Artifact
@@ -115,19 +116,20 @@ async def branch_history(db: AsyncSession, session: AgentSession, run: AgentRun)
         if await db.scalar(statement.limit(1)) is not None:
             raise branch_conflict("来源历史含工具、审批、知识或文件操作，请选择更早的纯文本回复")
     terminal_delivery = (
-        (AgentRunEvent.sequence == AgentRun.event_seq)
+        (AgentRunEvent.sequence == AgentRunEventSequence.latest_seq)
         & (AgentRunEvent.state == RunState.COMPLETED)
         & (AgentRunEvent.event_type == RunEventType.DELIVERY_COMPLETED)
     )
     audited = await db.scalars(
         select(AgentRun.id)
+        .join(AgentRunEventSequence, AgentRunEventSequence.run_id == AgentRun.id)
         .join(AgentRunEvent, AgentRunEvent.run_id == AgentRun.id)
         .where(AgentRun.id.in_(ids))
-        .group_by(AgentRun.id, AgentRun.event_seq)
+        .group_by(AgentRun.id, AgentRunEventSequence.latest_seq)
         .having(
             func.min(AgentRunEvent.sequence) == 1,
-            func.max(AgentRunEvent.sequence) == AgentRun.event_seq,
-            func.count(AgentRunEvent.id) == AgentRun.event_seq,
+            func.max(AgentRunEvent.sequence) == AgentRunEventSequence.latest_seq,
+            func.count(AgentRunEvent.id) == AgentRunEventSequence.latest_seq,
             func.count(case((terminal_delivery, 1))) == 1,
             func.count(case((AgentRunEvent.event_type.not_in(plain_events), 1))) == 0,
         ),

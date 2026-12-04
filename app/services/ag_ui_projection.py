@@ -18,6 +18,7 @@ from app.core.enums import RunCallFailure, RunEventType, RunState
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
 from app.services.run_call_failures import call_failure_message
+from app.services.run_manager import get_event_seq
 from app.services.model_availability import MODEL_AVAILABILITY_MESSAGES
 
 EVENT_ADAPTER = TypeAdapter(Event)
@@ -312,9 +313,10 @@ class RunProjection:
 async def load_projection(db: AsyncSession, run: AgentRun, *, first_run_id: str | None = None, through: int | None = None) -> tuple[RunProjection, list[dict]]:
     """固定源事件上界重建投影；线游标只属于版本化的 Y-Point 恢复扩展。"""
     projection = RunProjection(run, first_run_id=first_run_id)
+    high_water = await get_event_seq(db, run.id) if through is None else through
     events = await db.scalars(
         select(AgentRunEvent)
-        .where(AgentRunEvent.run_id == run.id, AgentRunEvent.sequence <= (run.event_seq if through is None else through))
+        .where(AgentRunEvent.run_id == run.id, AgentRunEvent.sequence <= high_water)
         .order_by(AgentRunEvent.sequence),
     )
     frames = []

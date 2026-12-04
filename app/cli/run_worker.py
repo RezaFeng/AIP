@@ -375,11 +375,11 @@ async def _serve(checkpoint_path: Path, *, once: bool, idle_seconds: float, hear
 
     loop.add_signal_handler(signal.SIGTERM, request_shutdown)
     try:
-        if config.REDIS_ENABLED and config.TOOL_RESULT_CACHE_TARGET:
+        if config.REDIS_ENABLED:
             try:
                 await create_redis_connection_pool()
             except (ValueError, RuntimeError) as exc:
-                logger.warning("脚本结果缓存连接初始化失败：{}", type(exc).__name__)
+                logger.warning("Redis 连接初始化失败：{}", type(exc).__name__)
         await run_worker(checkpoint_path, once=once, idle_seconds=idle_seconds, heartbeat_seconds=heartbeat_seconds)
     except asyncio.CancelledError:
         if terminating:

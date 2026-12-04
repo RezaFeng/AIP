@@ -5,7 +5,6 @@
 
 """运行资源、取消与 AG-UI 持久化观察；对话统一通过 AG-UI 提交。"""
 
-import asyncio
 import json
 import time
 
@@ -50,10 +49,12 @@ from app.schemas.run import (
 from app.schemas.personal_memory import MemoryRetrievalResponse
 from app.services.memory_retrieval import list_memory_retrievals
 from app.services.message_attachments import load_message_artifacts, load_message_attachments
+from app.services.run_event_stream import RunEventSubscription, notify_run_event
 from app.services.run_manager import (
     TERMINAL_STATES,
     RunConflictError,
     RunNotFoundError,
+    get_event_seq,
     get_owned_approval,
     get_owned_messages,
     get_owned_run,
@@ -70,9 +71,9 @@ from app.services.workspace_handoff import can_read_workspace_sources
 router = APIRouter(prefix="/runs", tags=["runs"])
 
 
-def _run_data(run) -> dict:
+def _run_data(run, event_seq: int) -> dict:
     """将运行转换为不含租约和内部检查点的公开结构。"""
-    return RunOut.model_validate(run).model_dump(mode="json")
+    return RunOut.from_run(run, event_seq).model_dump(mode="json")
 
 
 async def _approval_data(db: AsyncSession, approval: object, owner_id: int) -> dict:
@@ -145,7 +146,7 @@ async def _owned_run(db: AsyncSession, run_id: str, owner_id: int):
 async def read_run(run_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """返回当前用户有权查看的运行状态和可确认的执行阶段。"""
     run = await _owned_run(db, run_id, actor.id)
-    data = _run_data(run)
+    data = _run_data(run, await get_event_seq(db, run.id))
     data["diagnostics"] = (await read_run_diagnostics(db, run)).model_dump(mode="json")
     response = api_response(data=data, datetime_format=False)
     response.headers["Cache-Control"] = "no-store"
@@ -162,7 +163,9 @@ async def cancel_run(run_id: str, actor: Admin = Depends(get_current_admin), db:
     except RunConflictError as exc:
         await db.rollback()
         raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from None
-    return api_response(data=_run_data(run), datetime_format=False)
+    event_seq = await get_event_seq(db, run.id)
+    await notify_run_event(run.id, event_seq)
+    return api_response(data=_run_data(run, event_seq), datetime_format=False)
 
 
 @router.get("/{run_id}/memory-retrievals", summary="查询本轮个人记忆检索记录", response_model=MemoryRetrievalResponse)
@@ -244,8 +247,9 @@ async def ag_ui_snapshot(
 ):
     """按固定源事件上界回放，页间新增事件由后续实时订阅补齐。"""
     run = await _owned_run(db, run_id, actor.id)
-    source_high_water = run.event_seq if through is None else through
-    if source_high_water > run.event_seq:
+    latest_seq = await get_event_seq(db, run.id)
+    source_high_water = latest_seq if through is None else through
+    if source_high_water > latest_seq:
         raise CustomException(status_code=400, custom_code=10006, detail="快照上界超过最新源事件")
     # 不修改 ORM 实例，只把冻结的事件上界传递给投影器。
     projection, frames = await load_projection(db, run, through=source_high_water)
@@ -258,7 +262,7 @@ async def ag_ui_snapshot(
     )
     response = api_response(
         data={
-            "run": _run_data(run),
+            "run": _run_data(run, latest_seq),
             "resources_complete": resources_complete,
             "events": selected,
             "next_after": next_after,
@@ -360,61 +364,66 @@ async def build_run_stream(
         cursor = projection.source_sequence
         pending_frames = initial_frames
         last_activity = last_heartbeat = time.monotonic()
-        while not await request.is_disconnected():
-            run = await authorized_run()
-            if run is None:
-                break
-            # 先投影为独立结构，再释放 ORM 事务，防止授权刷新使源事件对象过期。
-            outgoing = [("protocol", frame) for frame in pending_frames if frame["sequence"] > after]
-            pending_frames = []
-            events = await replay_events(db, run_id, owner_id, after=cursor)
-            for event in events:
-                cursor = event.sequence
-                if (
-                    not projection.open
-                    and not stop_at_interrupt
-                    and event.event_type == "state"
-                    and event.state == RunState.CANCELLED
-                    and not (event.details or {}).get("protocol_run_id")
-                ):
-                    outgoing.append(("y-point.run-state", _run_data(run)))
-                if not projection.open and event.event_type == "artifact_published":
-                    outgoing.append(
-                        (
-                            "y-point.resource",
-                            {
-                                "version": 1,
-                                "artifactId": event.artifact_id,
-                            },
-                        )
-                    )
-                outgoing.extend(("protocol", frame) for frame in projection.feed(event) if frame["sequence"] > after)
-            for name, data in outgoing:
+        async with RunEventSubscription(run_id) as subscription:
+            while not await request.is_disconnected():
                 run = await authorized_run()
-                if run is None or await request.is_disconnected():
-                    return
-                if name == "protocol":
-                    yield f"id: {run_id}:{data['sequence']}\n" + encoder.encode(EVENT_ADAPTER.validate_python(data["event"]))
-                    if stop_at_interrupt and data["event"]["type"] in ("RUN_FINISHED", "RUN_ERROR"):
+                if run is None:
+                    break
+                latest_seq = await get_event_seq(db, run_id)
+                # 先投影为独立结构，再释放 ORM 事务，防止授权刷新使源事件对象过期。
+                outgoing = [("protocol", frame) for frame in pending_frames if frame["sequence"] > after]
+                pending_frames = []
+                events = await replay_events(db, run_id, owner_id, after=cursor)
+                for event in events:
+                    cursor = event.sequence
+                    if (
+                        not projection.open
+                        and not stop_at_interrupt
+                        and event.event_type == "state"
+                        and event.state == RunState.CANCELLED
+                        and not (event.details or {}).get("protocol_run_id")
+                    ):
+                        outgoing.append(("y-point.run-state", _run_data(run, latest_seq)))
+                    if not projection.open and event.event_type == "artifact_published":
+                        outgoing.append(
+                            (
+                                "y-point.resource",
+                                {
+                                    "version": 1,
+                                    "artifactId": event.artifact_id,
+                                },
+                            )
+                        )
+                    outgoing.extend(("protocol", frame) for frame in projection.feed(event) if frame["sequence"] > after)
+                for name, data in outgoing:
+                    run = await authorized_run()
+                    if run is None or await request.is_disconnected():
                         return
-                else:
-                    yield f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
-            if run.state in TERMINAL_STATES and cursor >= run.event_seq:
-                if run.state != RunState.COMPLETED or not run.publish_answer_artifact:
+                    if name == "protocol":
+                        yield f"id: {run_id}:{data['sequence']}\n" + encoder.encode(EVENT_ADAPTER.validate_python(data["event"]))
+                        if stop_at_interrupt and data["event"]["type"] in ("RUN_FINISHED", "RUN_ERROR"):
+                            return
+                    else:
+                        yield f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+                if run.state in TERMINAL_STATES and cursor >= latest_seq:
+                    if run.state != RunState.COMPLETED or not run.publish_answer_artifact:
+                        break
+                    published = await db.scalar(select(Artifact.id).where(Artifact.run_id == run_id, Artifact.publication_key == "final-answer-v1").limit(1))
+                    if published is not None:
+                        break
+                now = time.monotonic()
+                if events:
+                    last_activity = now
+                elif now - last_heartbeat >= 10:
+                    last_heartbeat = now
+                    yield ": heartbeat\n\n"
+                if now - last_activity >= 60:
                     break
-                published = await db.scalar(select(Artifact.id).where(Artifact.run_id == run_id, Artifact.publication_key == "final-answer-v1").limit(1))
-                if published is not None:
-                    break
-            now = time.monotonic()
-            if events:
-                last_activity = now
-            elif now - last_heartbeat >= 10:
-                last_heartbeat = now
-                yield ": heartbeat\n\n"
-            if now - last_activity >= 60:
-                break
-            await db.rollback()
-            await asyncio.sleep(0 if events else 0.2)
+                await db.rollback()
+                if not events:
+                    remaining_heartbeat = max(0.05, 10.0 - (now - last_heartbeat))
+                    remaining_idle = max(0.05, 60.0 - (now - last_activity))
+                    await subscription.wait(timeout=min(1.0, remaining_heartbeat, remaining_idle))
         await db.rollback()
 
     return StreamingResponse(

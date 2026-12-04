@@ -15,7 +15,7 @@ from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
 from app.models.base import shanghai_datetime, shanghai_now
 from app.schemas.run import RunDiagnosticsOut
-from app.services.run_manager import TERMINAL_STATES
+from app.services.run_manager import TERMINAL_STATES, get_event_seq
 
 ACTIVE_EVENT_LIMIT = 256
 ACTIVITY_EVENTS = (
@@ -28,13 +28,13 @@ ACTIVITY_EVENTS = (
 )
 
 
-async def _active_phase(db: AsyncSession, run: AgentRun, since_sequence: int) -> tuple[RunDiagnosticPhase, datetime | None]:
+async def _active_phase(db: AsyncSession, run: AgentRun, since_sequence: int, through_sequence: int) -> tuple[RunDiagnosticPhase, datetime | None]:
     """仅配对当前执行阶段的事件，证据超限或冲突时返回未知。"""
     event = AgentRunEvent
     rows = (
         await db.execute(
             select(event.sequence, event.event_type, event.create_time, event.tool_call_id, event.details)
-            .where(event.run_id == run.id, event.sequence > since_sequence, event.sequence <= run.event_seq, event.event_type.in_(ACTIVITY_EVENTS))
+            .where(event.run_id == run.id, event.sequence > since_sequence, event.sequence <= through_sequence, event.event_type.in_(ACTIVITY_EVENTS))
             .order_by(event.sequence.desc())
             .limit(ACTIVE_EVENT_LIMIT + 1),
         )
@@ -71,11 +71,12 @@ async def _active_phase(db: AsyncSession, run: AgentRun, since_sequence: int) ->
 async def read_run_diagnostics(db: AsyncSession, run: AgentRun, *, now: datetime | None = None) -> RunDiagnosticsOut:
     """从已授权运行的状态和同一源事件上界计算诊断快照。"""
     observed = shanghai_datetime(now) if now is not None else shanghai_now()
+    latest_seq = await get_event_seq(db, run.id)
     event = AgentRunEvent
     state_events = select(event.sequence, event.state, event.create_time).where(
         event.run_id == run.id,
         event.event_type == RunEventType.STATE,
-        event.sequence <= run.event_seq,
+        event.sequence <= latest_seq,
     )
     latest_states = (await db.execute(state_events.order_by(event.sequence.desc()).limit(2))).all()
     latest = latest_states[0] if latest_states and latest_states[0].state == run.state else None
@@ -106,7 +107,7 @@ async def read_run_diagnostics(db: AsyncSession, run: AgentRun, *, now: datetime
         reason = RunDiagnosticReason.LEASE_EXPIRED
         started = expires
     elif run.state == RunState.RUNNING and expires is not None and latest:
-        phase, started = await _active_phase(db, run, latest.sequence)
+        phase, started = await _active_phase(db, run, latest.sequence, latest_seq)
     else:
         phase, started = RunDiagnosticPhase.UNKNOWN, None
 

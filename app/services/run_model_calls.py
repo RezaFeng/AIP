@@ -13,24 +13,26 @@ from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
 from app.models.base import shanghai_now
 from app.schemas.run import RunModelCallOut, RunModelCallPage
+from app.services.run_manager import get_event_seq
 
 
 async def list_run_model_calls(db: AsyncSession, run: AgentRun, after: int, limit: int) -> RunModelCallPage:
     """按起始事件序号分页，配对同一次请求的开始与结束事件。"""
     event = AgentRunEvent
-    scoped = select(event.sequence, event.create_time, event.details).where(event.run_id == run.id, event.sequence > after, event.sequence <= run.event_seq)
+    latest_seq = await get_event_seq(db, run.id)
+    scoped = select(event.sequence, event.create_time, event.details).where(event.run_id == run.id, event.sequence > after, event.sequence <= latest_seq)
     starts_query = scoped.where(event.event_type == RunEventType.MODEL_ATTEMPT_STARTED).order_by(event.sequence).limit(limit + 1)
     starts = (await db.execute(starts_query)).all()
     if not starts:
         return RunModelCallPage(items=[], model_call_count=run.model_call_count, next_after=None)
     has_more = len(starts) > limit
-    end = starts[-1].sequence - 1 if has_more else run.event_seq
+    end = starts[-1].sequence - 1 if has_more else latest_seq
     ends_query = scoped.where(event.event_type == RunEventType.MODEL_ATTEMPT_FINISHED, event.sequence > starts[0].sequence, event.sequence <= end)
     ends = (await db.execute(ends_query)).all()
     finished = {(row.details or {}).get("attempt_sequence"): row for row in ends}
     claim_sequence = None
     if run.state == RunState.RUNNING and run.lease_expires_at and run.lease_expires_at > shanghai_now(naive=True):
-        lease_scope = (event.run_id == run.id, event.event_type == RunEventType.STATE, event.state == RunState.RUNNING, event.sequence <= run.event_seq)
+        lease_scope = (event.run_id == run.id, event.event_type == RunEventType.STATE, event.state == RunState.RUNNING, event.sequence <= latest_seq)
         claim_sequence = await db.scalar(select(event.sequence).where(*lease_scope).order_by(event.sequence.desc()).limit(1))
     items = []
     for start in starts[:limit]:

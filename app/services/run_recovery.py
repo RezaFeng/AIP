@@ -18,6 +18,7 @@ from app.models.agent_run_message import AgentRunMessage
 from app.models.artifact import Artifact
 from app.models.skill import RunSkill
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
+from app.services.run_manager import get_event_seq
 from app.services.user_tools import model_tool_name
 
 
@@ -126,11 +127,12 @@ async def cancelled_run_messages(
     parts = []
     size = 0
     separated = False
+    latest_seq = await get_event_seq(db, run.id)
     events = await db.stream_scalars(
         select(AgentRunEvent)
         .where(
             AgentRunEvent.run_id == run.id,
-            AgentRunEvent.sequence <= run.event_seq,
+            AgentRunEvent.sequence <= latest_seq,
             AgentRunEvent.event_type.in_((RunEventType.TEXT_DELTA, RunEventType.MODEL_STARTED)),
         )
         .order_by(AgentRunEvent.sequence),

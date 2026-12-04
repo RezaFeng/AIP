@@ -73,6 +73,13 @@ class RunOut(BaseModel):
     create_time: datetime = Field(description="创建时间", examples=["2026-10-22T22:00:00"])
     update_time: datetime = Field(description="更新时间", examples=["2026-10-22T22:00:00"])
 
+    @classmethod
+    def from_run(cls, run: object, event_seq: int) -> "RunOut":
+        """结合运行行与独立序列表水位构造对外运行响应。"""
+        payload = {field: getattr(run, field) for field in cls.model_fields if field != "event_seq"}
+        payload["event_seq"] = event_seq
+        return cls.model_validate(payload)
+
 
 class RunCallOut(BaseModel):
     """公开调用名称、类型、状态与耗时，不含参数、正文或内部执行数据。"""

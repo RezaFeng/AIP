@@ -27,7 +27,8 @@ from app.schemas.agent_session import SessionRunCreateIn
 from app.services.ag_ui_projection import load_projection
 from app.services.session_models import inherited_messages
 from app.services.ag_ui_history import public_history, public_message_id_exists
-from app.services.run_manager import RunConflictError, decide_approval
+from app.services.run_event_stream import notify_run_event
+from app.services.run_manager import RunConflictError, decide_approval, get_event_seq
 from app.services.session_approval import session_policy_output
 
 router = APIRouter(prefix="/agents/{agent_id}/ag-ui", tags=["ag-ui"])
@@ -280,12 +281,14 @@ async def resume_agent(agent_id: int, body: RunAgentInput, request: Request, act
         except (RunConflictError, ValueError):
             raise protocol_conflict("审批已变化或逐项决定无效，请刷新后重试") from None
         approval.ag_ui_run_id = body.run_id
+        latest_seq = await get_event_seq(db, run.id)
         if pending and run.state == "cancelled":
-            state_event = await db.scalar(select(AgentRunEvent).where(AgentRunEvent.run_id == run.id, AgentRunEvent.sequence == run.event_seq))
+            state_event = await db.scalar(select(AgentRunEvent).where(AgentRunEvent.run_id == run.id, AgentRunEvent.sequence == latest_seq))
             state_event.details = {
                 "protocol_run_id": body.run_id,
             }
         await db.commit()
+        await notify_run_event(run.id, latest_seq)
     else:
         raise protocol_conflict("审批已由另一请求决定")
     business_run_id = run.id
