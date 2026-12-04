@@ -167,19 +167,10 @@ async def require_connection(db: AsyncSession, tool: UserTool, version: UserTool
     """旧版执行快照仍受当前连接停用、删除、密钥撤销和共享策略限制。"""
     if version.mcp_connection_id is None:
         return
-    from app.services.mcp_access import can_borrow_credentials
+    from app.services.mcp_access import can_borrow_credentials, connection_valid
 
     item = await db.get(McpConnection, version.mcp_connection_id)
-    if (
-        item is None
-        or item.is_deleted != 0
-        or not item.enabled
-        or item.owner_id != tool.owner_id
-        or (version.mcp_connection_version or 0) <= (item.config_revoked_through or 0)
-        or version.encrypted_credentials
-        and (version.mcp_connection_version or 0) <= item.credentials_revoked_through
-        or not await can_borrow_credentials(db, tool, version, actor_id)
-    ):
+    if connection_valid(version, item, owner_id=tool.owner_id) is not None or not await can_borrow_credentials(db, tool, version, actor_id):
         raise CustomException(status_code=409, custom_code=10005, detail="MCP 连接授权或凭据版本已失效")
 
 

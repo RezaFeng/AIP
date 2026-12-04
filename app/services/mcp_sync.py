@@ -32,6 +32,7 @@ from app.models.mcp_connection import McpConnection, McpOperation
 from app.models.mcp_connection import AgentMcpTool
 from app.models.tool import AgentTool, UserTool, UserToolVersion
 from app.services.identity import audit
+from app.services.mcp_access import connection_revocation_invalidity
 from app.services.mcp_connections import bind_connection
 from app.services.mcp_policy import cancel_tightened_tool_runs, prepare_mcp_effect, tool_callability
 from app.services.user_tools import cancel_tool_runs, model_tool_name, validate_tool_definition, version_fields
@@ -105,9 +106,7 @@ async def connection_preview(db: AsyncSession, connection: McpConnection, remote
                 changes.append("execution_config")
             if version.share_credentials != connection.share_credentials:
                 changes.append("credential_sharing")
-            if (version.mcp_connection_version or 0) <= (connection.config_revoked_through or 0) or (
-                version.encrypted_credentials and (version.mcp_connection_version or 0) <= connection.credentials_revoked_through
-            ):
+            if connection_revocation_invalidity(version, connection) is not None:
                 changes.append("revoked_config")
             if not tool.enabled:
                 changes.append("disabled")

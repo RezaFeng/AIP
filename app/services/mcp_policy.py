@@ -115,7 +115,7 @@ async def tool_callability(
             "policy": None,
         }
 
-    from app.services.mcp_access import can_access_tool, can_borrow_credentials
+    from app.services.mcp_access import can_access_tool, can_borrow_credentials, inspect_connection_validity
 
     if tool.is_deleted != 0 or tool.status != 1 or not await can_access_tool(db, tool, version, actor_id):
         return blocked(ToolBlockReason.ACCESS_DENIED, "当前用户无权使用此工具", "请所有者授权或选择其他工具")
@@ -133,19 +133,14 @@ async def tool_callability(
         )
     if policy_version is None:
         return blocked(ToolBlockReason.VERSION_UNAVAILABLE, "当前发布策略不可用", "请所有者检查发布版本")
-    if not await can_borrow_credentials(db, tool, version, actor_id):
-        return blocked(ToolBlockReason.CREDENTIALS_NOT_SHARED, "所有者未授权使用连接凭据", "请所有者授权凭据借用")
     connection = None
     if tool.kind == ToolKind.MCP and version.mcp_connection_id is not None:
         connection = await db.get(McpConnection, version.mcp_connection_id)
-        if connection is None or connection.is_deleted != 0 or connection.status != 1 or connection.owner_id != tool.owner_id:
-            return blocked(ToolBlockReason.CONNECTION_UNAVAILABLE, "MCP 连接授权已失效", "请所有者检查连接并重新发布")
-        if not connection.enabled:
-            return blocked(ToolBlockReason.CONNECTION_DISABLED, "MCP 连接已停用", "请所有者启用连接")
-        if (version.mcp_connection_version or 0) <= (connection.config_revoked_through or 0):
-            return blocked(ToolBlockReason.CREDENTIALS_REVOKED, "连接数据范围配置已撤销", "按当前连接重新发布工具")
-        if version.encrypted_credentials and (version.mcp_connection_version or 0) <= connection.credentials_revoked_through:
-            return blocked(ToolBlockReason.CREDENTIALS_REVOKED, "连接凭据已轮换，此版本已撤销", "使用新凭据重新发布工具")
+        invalidity = inspect_connection_validity(version, connection, owner_id=tool.owner_id)
+        if invalidity is not None:
+            return blocked(invalidity.reason, invalidity.message, invalidity.action)
+    if not await can_borrow_credentials(db, tool, version, actor_id):
+        return blocked(ToolBlockReason.CREDENTIALS_NOT_SHARED, "所有者未授权使用连接凭据", "请所有者授权凭据借用")
     if tool.kind == ToolKind.MCP and version.effect != ToolEffect.READ and version.recovery_policy == RecoveryPolicy.IDEMPOTENT:
         if not version.idempotency_key_field or not version.write_contract_verified:
             return blocked(ToolBlockReason.IDEMPOTENCY_UNVERIFIED, "声明的幂等恢复契约尚未验收", "完成契约验收，或改用 manual 恢复策略")
