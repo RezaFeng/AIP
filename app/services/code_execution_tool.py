@@ -11,9 +11,9 @@ from langchain_core.tools import BaseTool, ToolException, tool
 from pydantic import Field
 from sqlalchemy import select
 
-from app.core.config import get_config
 from app.core.enums.tool import BuiltinCapability
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
+from app.core.settings import AppSettings
 from app.models.agent_message_attachment import AgentMessageAttachment
 from app.models.agent_run_message import AgentRunMessage
 from app.models.artifact import Artifact
@@ -67,7 +67,8 @@ def _safe_input_filename(raw_name: str, used: set[str]) -> str:
 
 def code_execution_tool(context: ToolContext, *, backend: CodeSandboxBackend | None = None) -> BaseTool:
     """构建带输入输出闭环和血缘记录的 execute_python 工具。"""
-    sandbox = backend if backend is not None else DockerCodeSandbox()
+    settings = getattr(context, "settings", None) or AppSettings()
+    sandbox = backend if backend is not None else DockerCodeSandbox(settings.code_sandbox)
 
     @tool
     async def execute_python(
@@ -78,8 +79,7 @@ def code_execution_tool(context: ToolContext, *, backend: CodeSandboxBackend | N
         ] = None,
     ) -> str:
         """在无网络容器内运行 Python 完成计算、绘图和生成文件（输出文件保存至 /output/）。"""
-        config = get_config()
-        max_input_bytes = config.CODE_SANDBOX_MAX_INPUT_BYTES
+        max_input_bytes = settings.code_sandbox.max_input_bytes
         extra_ids = list(dict.fromkeys(item.strip() for item in (input_artifact_ids or []) if isinstance(item, str) and item.strip()))
         if len(extra_ids) > 10:
             raise ToolException("单次最多额外指定 10 个输入文件")
@@ -176,7 +176,7 @@ def code_execution_tool(context: ToolContext, *, backend: CodeSandboxBackend | N
             input_files.append(CodeInputFile(filename=safe_name, content=blob))
             mounted_summary.append({"artifact_id": art_id, "filename": safe_name, "path": f"/input/{safe_name}", "byte_size": len(blob)})
 
-        timeout_seconds = effective_tool_timeout(run.tool_timeout_seconds, tool_name="execute_python")
+        timeout_seconds = effective_tool_timeout(run.tool_timeout_seconds, tool_name="execute_python", settings=settings)
         async with asyncio.timeout(timeout_seconds + 5):
             execution = await sandbox.execute(code, input_files=input_files, timeout_seconds=timeout_seconds)
 

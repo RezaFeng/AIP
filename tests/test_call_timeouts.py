@@ -21,6 +21,7 @@ from app.api.v1 import knowledge as knowledge_api
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums.tool import ToolKind
+from app.core.settings import AppSettings, KnowledgeSettings, McpSettings, ScriptSandboxSettings
 from app.schemas.knowledge import KnowledgeSearchIn
 from app.services import knowledge_tool, mcp_tools
 from app.services.call_timeouts import effective_tool_timeout
@@ -32,19 +33,20 @@ from app.core.enums.model import ProviderKind
 from app.core.enums.knowledge import KnowledgeFailure
 
 
-def test_category_timeouts_use_agent_and_deployment_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_category_timeouts_use_agent_and_deployment_limits() -> None:
     """分类时限与 Agent 时限取较小值，MCP 不再被脚本的 30 秒预算截断。"""
-    config = get_config()
-    monkeypatch.setattr(config, "MCP_CALL_TIMEOUT_SECONDS", 300)
-    monkeypatch.setattr(config, "SCRIPT_EXECUTION_TIMEOUT_SECONDS", 90)
-    monkeypatch.setattr(config, "KNOWLEDGE_SEARCH_TIMEOUT_SECONDS", 80)
-    assert effective_tool_timeout(600, kind=ToolKind.MCP) == 300
-    assert effective_tool_timeout(120, kind=ToolKind.MCP) == 120
-    assert effective_tool_timeout(600, kind=ToolKind.SCRIPT) == 90
-    assert effective_tool_timeout(45, kind=ToolKind.SCRIPT) == 45
-    assert effective_tool_timeout(600, tool_name="search_knowledge_base") == 80
-    assert effective_tool_timeout(40, tool_name="search_knowledge_base") == 40
-    assert effective_tool_timeout(600, tool_name="read_file") == 600
+    settings = AppSettings(
+        mcp=McpSettings(call_timeout_seconds=300),
+        script_sandbox=ScriptSandboxSettings(execution_timeout_seconds=90),
+        knowledge=KnowledgeSettings(search_timeout_seconds=80),
+    )
+    assert effective_tool_timeout(600, kind=ToolKind.MCP, settings=settings) == 300
+    assert effective_tool_timeout(120, kind=ToolKind.MCP, settings=settings) == 120
+    assert effective_tool_timeout(600, kind=ToolKind.SCRIPT, settings=settings) == 90
+    assert effective_tool_timeout(45, kind=ToolKind.SCRIPT, settings=settings) == 45
+    assert effective_tool_timeout(600, tool_name="search_knowledge_base", settings=settings) == 80
+    assert effective_tool_timeout(40, tool_name="search_knowledge_base", settings=settings) == 40
+    assert effective_tool_timeout(600, tool_name="read_file", settings=settings) == 600
 
 
 @pytest.mark.parametrize("mode", ["success", "initialize", "discover", "invoke", "combined"])

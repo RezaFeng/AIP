@@ -132,15 +132,36 @@ def test_sdk_tcp_reset_retry_boundary(tmp_path: Path, monkeypatch: pytest.Monkey
                 try:
                     async with asyncio.timeout(5):
                         if failure_phase in {"before_headers", "429", "503"}:
-                            result = await invoke_model_with_connection_retry(invoke, sessions, run.id, run.lease_token)
+                            result = await invoke_model_with_connection_retry(
+                                invoke,
+                                sessions,
+                                run.id,
+                                run.lease_token,
+                                max_retries=1,
+                                retry_delay_seconds=0,
+                            )
                             assert result.content == "OK"
                         elif failure_phase in {"empty_chunk", "text_chunk"}:
                             with pytest.raises((httpx2.ReadError, httpx2.RemoteProtocolError, APIConnectionError)) as error:
-                                await invoke_model_with_connection_retry(invoke, sessions, run.id, run.lease_token)
+                                await invoke_model_with_connection_retry(
+                                    invoke,
+                                    sessions,
+                                    run.id,
+                                    run.lease_token,
+                                    max_retries=1,
+                                    retry_delay_seconds=0,
+                                )
                             assert not isinstance(error.value, APITimeoutError)
                         else:
                             with pytest.raises(APIStatusError):
-                                await invoke_model_with_connection_retry(invoke, sessions, run.id, run.lease_token)
+                                await invoke_model_with_connection_retry(
+                                    invoke,
+                                    sessions,
+                                    run.id,
+                                    run.lease_token,
+                                    max_retries=1,
+                                    retry_delay_seconds=0,
+                                )
                 finally:
                     await model.async_client._client.close()
             expected = 2 if failure_phase in {"before_headers", "429", "503"} else 1
@@ -209,6 +230,8 @@ def test_cooldown_isolated_admission_and_recovery(tmp_path: Path, monkeypatch: p
                     provider_id=provider_id,
                     operation=operation,
                     deadline=asyncio.get_running_loop().time() + 2,
+                    max_retries=1,
+                    retry_delay_seconds=1.0,
                 )
             except UpstreamCoolingDown:
                 async with sessions() as db:

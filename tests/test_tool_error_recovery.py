@@ -19,7 +19,8 @@ from app.core.enums.run import RunCallFailure, RunRuntimeFailureReason, RunState
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.models.admin import Admin
 from app.models.base import Base
-from app.services.run_executor import AuthorizedToolsConfig, AuthorizedToolsMiddleware, execute_text_run
+from app.services.run_execution_context import RunAuthorizationSnapshot, RunBudgets, RunContext
+from app.services.run_executor import AuthorizedToolsMiddleware, execute_text_run
 from app.services.run_manager import RunConflictError, claim_run, create_run
 from app.services.tool_delivery import ToolNotSentError
 from app.services.tool_registry import ToolSpec, attach_tool_spec
@@ -211,13 +212,15 @@ def test_write_tool_behavior_not_sent_vs_result_unknown_and_run_conflict(tmp_pat
             async with sessions.begin() as db:
                 claimed = await claim_run(db, run_conflict.id, lease_seconds=30)
             middleware = AuthorizedToolsMiddleware(
-                AuthorizedToolsConfig(
-                    allowed_names={"fixture"},
-                    sessions=sessions,
+                RunContext(
                     run_id=run_conflict.id,
+                    owner_id=run_conflict.owner_id,
                     lease_token=claimed.lease_token,
-                    tool_timeout_seconds=5,
+                    thread_id=run_conflict.thread_id or run_conflict.id,
+                    budgets=RunBudgets(tool_timeout_seconds=5),
+                    authorization=RunAuthorizationSnapshot(allowed_names=frozenset({"fixture"})),
                 ),
+                sessions=sessions,
             )
 
             async def raise_conflict(_req):

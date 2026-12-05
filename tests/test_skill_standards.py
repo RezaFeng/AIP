@@ -150,10 +150,13 @@ def test_standard_anthropic_skill_roundtrip_without_ypoint_yaml(tmp_path: Path, 
 
 def test_community_skill_script_executes_without_ypoint_yaml_and_enforces_auth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """社区 Skill 的 scripts/ 无需 y-point.yaml 或人工审批即可通过 run_skill_script 在沙箱执行，并实时核对授权。"""
+    from app.core.settings import AppSettings, ScriptSandboxSettings
+
     root = tmp_path / "artifacts"
     root.mkdir()
     monkeypatch.setattr(packages, "artifact_root", lambda: root)
-    monkeypatch.setattr(script_sandbox, "SANDBOX_ROOT", tmp_path / "sandbox")
+    sandbox_dir = str(tmp_path / "sandbox")
+    skill_settings = AppSettings(script_sandbox=ScriptSandboxSettings(storage_dir=sandbox_dir))
 
     async def exercise() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'community_exec.db'}")
@@ -220,12 +223,12 @@ def test_community_skill_script_executes_without_ypoint_yaml_and_enforces_auth(t
                 run = await create_run(db, 1, agent_id=1, model_id=1, input_text="calculate 7")
                 await snapshot_run_skills(db, run.id, 1, 1)
 
-            resolver = make_worker_tool_resolver(sessions)
+            resolver = make_worker_tool_resolver(sessions, settings=skill_settings)
             async with sessions() as db:
                 specs = await worker_tools.SkillScriptRunnerToolSource().specs(
                     db,
                     run,
-                    context=worker_tools.ToolSourceContext(sessions=sessions, model=await db.get(ModelCatalog, 1)),
+                    context=worker_tools.ToolSourceContext(sessions=sessions, model=await db.get(ModelCatalog, 1), settings=skill_settings),
                 )
                 assert [spec.name for spec in specs] == ["run_skill_script"]
                 assert specs[0].requires_approval is False
@@ -286,7 +289,7 @@ def test_community_skill_script_executes_without_ypoint_yaml_and_enforces_auth(t
 
             async with sessions() as db:
                 with pytest.raises(PermissionError):
-                    await run_skill_script_resources(db, revoked_run.id, 1, skill_id, "scripts/calc.py")
+                    await run_skill_script_resources(db, revoked_run.id, 1, skill_id, "scripts/calc.py", sandbox_storage_dir=sandbox_dir)
         finally:
             await engine.dispose()
 
@@ -295,10 +298,12 @@ def test_community_skill_script_executes_without_ypoint_yaml_and_enforces_auth(t
 
 def test_allowed_tools_intersects_with_agent_authorized_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """SKILL.md 中的 allowed-tools 只与 Agent 已授权工具取交集，绝不扩权且阻止越出交集的工具调用。"""
+    from app.core.settings import AppSettings, ScriptSandboxSettings
+
     root = tmp_path / "artifacts"
     root.mkdir()
     monkeypatch.setattr(packages, "artifact_root", lambda: root)
-    monkeypatch.setattr(script_sandbox, "SANDBOX_ROOT", tmp_path / "sandbox")
+    scoped_settings = AppSettings(script_sandbox=ScriptSandboxSettings(storage_dir=str(tmp_path / "sandbox")))
 
     async def exercise() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'allowed_tools.db'}")
@@ -425,7 +430,7 @@ def test_allowed_tools_intersects_with_agent_authorized_tools(tmp_path: Path, mo
                             tool_feedback.append(message)
                     return await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
-            resolver = make_worker_tool_resolver(sessions)
+            resolver = make_worker_tool_resolver(sessions, settings=scoped_settings)
 
             model = ObservingModel(
                 responses=[

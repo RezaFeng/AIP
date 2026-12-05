@@ -15,12 +15,12 @@ from langchain_core.tools import BaseTool, StructuredTool, ToolException, tool
 from sqlalchemy import func, or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.config import get_config
 from app.core.enums.common import Visibility
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunCallKind, RunEventType, RunState
 from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolEffect, ToolFeedbackFailure, ToolKind, ToolInvocationState
 from app.core.enums.skill import SkillActivityPhase
+from app.core.settings import AppSettings
 from app.models.agent_run import AgentRun
 from app.models.knowledge import RunKnowledgeBase
 from app.models.model_catalog import ModelCatalog
@@ -175,6 +175,7 @@ async def _authorize_user_tool_call(
     approved_call_ids: frozenset[str] | set[str],
     *,
     tool_id: int,
+    settings: AppSettings | None = None,
 ) -> ToolCallAuthResult:
     """按单一 tool_id 复核本轮固定授权、会话放行及调用展示元数据。"""
     try:
@@ -218,7 +219,7 @@ async def _authorize_user_tool_call(
             call_kind = RunCallKind.SKILL
             skill_phase = SkillActivityPhase.SCRIPT
             display_name = f"{skill.name}@v{fixed.skill_version} / {script.path}"
-    base_timeout = effective_tool_timeout(run.tool_timeout_seconds, kind=item.kind)
+    base_timeout = effective_tool_timeout(run.tool_timeout_seconds, kind=item.kind, settings=settings)
     call_timeout = base_timeout + 2 if base_timeout is not None and item.kind == ToolKind.MCP else base_timeout
     CURRENT_VERIFIED_TOOL.set(
         VerifiedToolSnapshot(
@@ -389,7 +390,7 @@ class CodeExecutionToolSource:
     async def specs(self, _db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
         if not _supports_tools(context.model):
             return ()
-        if not get_config().CODE_SANDBOX_ENABLED:
+        if not context.settings.code_sandbox.enabled:
             return ()
         if BuiltinCapability.CODE_EXECUTION.value not in (run.agent_builtin_capabilities or ()):
             return ()
@@ -479,8 +480,15 @@ class SkillScriptRunnerToolSource:
                 """在无网络只读沙箱中运行当前已授权 Skill 包内 scripts/ 下的 Python 或 Bash 脚本。"""
                 async with tool_ctx.sessions() as current_db:
                     current = await tool_ctx.require_active(current_db, enabled=lambda item: item.id == tool_ctx.run_id)
-                    timeout = effective_tool_timeout(current.tool_timeout_seconds, kind=ToolKind.SCRIPT)
-                    resource = await run_skill_script_resources(current_db, tool_ctx.run_id, tool_ctx.owner_id, skill_id, path)
+                    timeout = effective_tool_timeout(current.tool_timeout_seconds, kind=ToolKind.SCRIPT, settings=tool_ctx.settings)
+                    resource = await run_skill_script_resources(
+                        current_db,
+                        tool_ctx.run_id,
+                        tool_ctx.owner_id,
+                        skill_id,
+                        path,
+                        sandbox_storage_dir=tool_ctx.settings.script_sandbox.storage_dir,
+                    )
                 try:
                     output = await run_script(
                         resource["language"],
@@ -491,6 +499,7 @@ class SkillScriptRunnerToolSource:
                         entrypoint=resource["entrypoint"],
                         args=cli_args,
                         allow_plain_output=True,
+                        settings=tool_ctx.settings.script_sandbox,
                     )
                 except ScriptInputRejected as exc:
                     raise ScriptInputToolError(
@@ -583,6 +592,7 @@ class _UserToolSourceBase:
                 approved_call_ids: frozenset[str] | set[str],
                 *,
                 _tool_id: int = tool_id,
+                _settings: AppSettings = context.settings,
             ) -> ToolCallAuthResult:
                 return await _authorize_user_tool_call(
                     auth_db,
@@ -593,6 +603,7 @@ class _UserToolSourceBase:
                     session_allowed_names,
                     approved_call_ids,
                     tool_id=_tool_id,
+                    settings=_settings,
                 )
 
             def build_tool(
@@ -672,26 +683,41 @@ class ScriptToolSource(_UserToolSourceBase):
     def _make_runner(self, source_context: ToolSourceContext, run: AgentRun, definition: UserTool, tool_name: str):
         sessions = source_context.sessions
         tool_id = definition.id
+        active_settings = source_context.settings
 
         async def invoke(**arguments):
             """执行前按单一 tool_id 复用或复核本轮脚本授权与参数结构。"""
-            tool_ctx = ToolContext(sessions, run.id, run.owner_id, run.lease_token)
+            tool_ctx = ToolContext(sessions, run.id, run.owner_id, run.lease_token, settings=active_settings)
             verified = CURRENT_VERIFIED_TOOL.get()
             package_options = {}
             try:
                 if verified is not None and verified.run_id == run.id and verified.tool_id == tool_id:
                     selected, selected_version = verified.tool, verified.version
-                    timeout = effective_tool_timeout(verified.tool_timeout_seconds, kind=selected.kind)
+                    timeout = effective_tool_timeout(verified.tool_timeout_seconds, kind=selected.kind, settings=active_settings)
                     if selected.skill_id is not None:
                         async with sessions() as current_db:
-                            package_options = await managed_script_resources(current_db, run.id, run.owner_id, selected, selected_version)
+                            package_options = await managed_script_resources(
+                                current_db,
+                                run.id,
+                                run.owner_id,
+                                selected,
+                                selected_version,
+                                sandbox_storage_dir=active_settings.script_sandbox.storage_dir,
+                            )
                 else:
                     async with sessions() as current_db:
                         current = await tool_ctx.require_active(current_db, enabled=lambda item: item.id == run.id)
                         selected, selected_version = await load_run_tool(current_db, run.id, run.owner_id, tool_id, run=current)
-                        timeout = effective_tool_timeout(current.tool_timeout_seconds, kind=selected.kind)
+                        timeout = effective_tool_timeout(current.tool_timeout_seconds, kind=selected.kind, settings=active_settings)
                         if selected.skill_id is not None:
-                            package_options = await managed_script_resources(current_db, run.id, run.owner_id, selected, selected_version)
+                            package_options = await managed_script_resources(
+                                current_db,
+                                run.id,
+                                run.owner_id,
+                                selected,
+                                selected_version,
+                                sandbox_storage_dir=active_settings.script_sandbox.storage_dir,
+                            )
                 validate_tool_arguments(selected_version.input_schema, arguments)
                 language, source = selected_version.script_language, selected_version.source_code
                 environment = await require_script_environment(selected_version)
@@ -705,7 +731,15 @@ class ScriptToolSource(_UserToolSourceBase):
 
             options = {"environment": environment} if environment is not None else {}
             try:
-                output = await run_script(language, source, arguments, timeout, **options, **package_options)
+                output = await run_script(
+                    language,
+                    source,
+                    arguments,
+                    timeout,
+                    **options,
+                    **package_options,
+                    settings=active_settings.script_sandbox,
+                )
             except ScriptInputRejected as exc:
                 if selected_version.effect != ToolEffect.READ:
                     raise
@@ -721,7 +755,7 @@ class ScriptToolSource(_UserToolSourceBase):
                         ensure_ascii=False,
                     ),
                 ) from None
-            if len(output.encode(errors="backslashreplace")) > get_config().SCRIPT_RESULT_PREVIEW_BYTES:
+            if len(output.encode(errors="backslashreplace")) > active_settings.run.script_result_preview_bytes:
                 await _confirm_invocation_success(sessions, tool_ctx.run_id)
             return await deliver_script_result(output, tool_ctx, tool_id=selected.id, tool_name=tool_name)
 
@@ -739,20 +773,21 @@ class McpToolSource(_UserToolSourceBase):
         sessions = source_context.sessions
         mcp_provider = source_context.mcp_provider if source_context.mcp_provider is not None else McpToolProvider()
         tool_id = definition.id
+        active_settings = source_context.settings
 
         async def invoke(**arguments):
             """执行前按单一 tool_id 复用或复核 MCP 授权、凭据借用及参数结构。"""
-            tool_ctx = ToolContext(sessions, run.id, run.owner_id, run.lease_token)
+            tool_ctx = ToolContext(sessions, run.id, run.owner_id, run.lease_token, settings=active_settings)
             verified = CURRENT_VERIFIED_TOOL.get()
             try:
                 if verified is not None and verified.run_id == run.id and verified.tool_id == tool_id:
                     selected, selected_version = verified.tool, verified.version
-                    timeout = effective_tool_timeout(verified.tool_timeout_seconds, kind=selected.kind)
+                    timeout = effective_tool_timeout(verified.tool_timeout_seconds, kind=selected.kind, settings=active_settings)
                 else:
                     async with sessions() as current_db:
                         current = await tool_ctx.require_active(current_db, enabled=lambda item: item.id == run.id)
                         selected, selected_version = await load_run_tool(current_db, run.id, run.owner_id, tool_id, run=current)
-                        timeout = effective_tool_timeout(current.tool_timeout_seconds, kind=selected.kind)
+                        timeout = effective_tool_timeout(current.tool_timeout_seconds, kind=selected.kind, settings=active_settings)
                         if not await can_borrow_credentials(current_db, selected, selected_version, run.owner_id):
                             raise ValueError("MCP 凭据未授权共享")
                 if selected_version.effect == ToolEffect.WRITE:
@@ -819,7 +854,7 @@ class McpToolSource(_UserToolSourceBase):
                                 "message": clean_message,
                             },
                         )
-                    await notify_run_event(run.id)
+                    await notify_run_event(run.id, redis_enabled=active_settings.run.redis_enabled)
                 except Exception:
                     return
 
@@ -1081,11 +1116,13 @@ class WorkerToolResolver:
         mcp_provider: McpToolProvider | None = None,
         sources: Sequence[ToolSource] | None = None,
         code_sandbox_backend: CodeSandboxBackend | None = None,
+        settings: AppSettings | None = None,
     ) -> None:
         self._sessions = sessions
         self._mcp_provider = mcp_provider
         self._sources = sources
         self._code_sandbox_backend = code_sandbox_backend
+        self._settings = settings if settings is not None else AppSettings()
 
     async def __call__(self, db: AsyncSession, run: AgentRun) -> tuple[list[BaseTool], dict[str, bool]]:
         """遍历 ToolSource 注册表并解析本次 Run 获准使用的工具及其审批配置。"""
@@ -1095,13 +1132,14 @@ class WorkerToolResolver:
             mcp_provider=self._mcp_provider,
             model=model,
             code_sandbox_backend=self._code_sandbox_backend,
+            settings=self._settings,
         )
         active_sources = self._sources if self._sources is not None else (*default_tool_sources(), *iter_tool_sources())
         registry = ToolRegistry()
         for source in active_sources:
             for spec in await source.specs(db, run, context=source_context):
                 registry.register(spec)
-        return await registry.resolve(db, run, self._sessions)
+        return await registry.resolve(db, run, self._sessions, settings=self._settings)
 
     def pause_for_approval(self, run_id: str) -> None:
         """在进入审批挂起阶段时通知关联的 MCP 会话暂停超时计时。"""
@@ -1116,6 +1154,7 @@ def make_worker_tool_resolver(
     mcp_provider: McpToolProvider | None = None,
     sources: Sequence[ToolSource] | None = None,
     code_sandbox_backend: CodeSandboxBackend | None = None,
+    settings: AppSettings | None = None,
 ) -> WorkerToolResolver:
     """构造带强类型 MCP 供应器与审批暂停感知能力的工具解析器。"""
     provider = mcp_provider if mcp_provider is not None else (McpToolProvider(mcp_sessions) if mcp_sessions is not None else None)
@@ -1124,4 +1163,5 @@ def make_worker_tool_resolver(
         mcp_provider=provider,
         sources=sources,
         code_sandbox_backend=code_sandbox_backend,
+        settings=settings,
     )

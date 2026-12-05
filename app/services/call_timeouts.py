@@ -5,19 +5,25 @@
 
 """统一 Agent 单次工具预算与部署分类时限的合成规则。"""
 
-from app.core.config import get_config
 from app.core.enums.tool import ToolKind
+from app.core.settings import AppSettings
 
 
-def effective_tool_timeout(agent_timeout: int, *, kind: ToolKind | None = None, tool_name: str | None = None) -> int:
+def effective_tool_timeout(
+    agent_timeout: int,
+    *,
+    kind: ToolKind | None = None,
+    tool_name: str | None = None,
+    settings: AppSettings | None = None,
+) -> int:
     """单次调用采用 Agent 已保存时限与对应业务分类时限的较小值。"""
-    config = get_config()
+    active = settings if settings is not None else AppSettings()
     if kind == ToolKind.MCP:
-        return min(agent_timeout, config.MCP_CALL_TIMEOUT_SECONDS)
+        return min(agent_timeout, active.mcp.call_timeout_seconds)
     if kind == ToolKind.SCRIPT:
-        return min(agent_timeout, config.SCRIPT_EXECUTION_TIMEOUT_SECONDS)
+        return min(agent_timeout, active.script_sandbox.execution_timeout_seconds)
     if tool_name in {"search_knowledge_base", "read_knowledge_context"}:
-        return min(agent_timeout, config.KNOWLEDGE_SEARCH_TIMEOUT_SECONDS)
+        return min(agent_timeout, active.knowledge.search_timeout_seconds)
     if tool_name == "execute_python":
-        return min(agent_timeout, config.CODE_SANDBOX_TIMEOUT_SECONDS)
+        return min(agent_timeout, active.code_sandbox.timeout_seconds)
     return agent_timeout

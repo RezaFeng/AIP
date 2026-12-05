@@ -18,6 +18,7 @@ from app.core.config import get_config
 from app.core.enums.run import RunEventType, RunState
 from app.core.enums.tool import BuiltinCapability
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
+from app.core.settings import AppSettings, CodeSandboxSettings
 from app.models.agent_config import AgentConfig
 from app.models.agent_message_attachment import AgentMessageAttachment
 from app.models.agent_run import AgentRun
@@ -211,8 +212,13 @@ def test_code_execution_source_gating_and_run_snapshot(tmp_path: Path, monkeypat
                 assert tools_off == []
                 assert tools_text == []
 
-                monkeypatch.setattr(get_config(), "CODE_SANDBOX_ENABLED", False)
-                assert await resolver(db, enabled_run) == ([], {})
+                disabled_resolver = make_worker_tool_resolver(
+                    sessions,
+                    sources=(CodeExecutionToolSource(),),
+                    code_sandbox_backend=backend,
+                    settings=AppSettings(code_sandbox=CodeSandboxSettings(enabled=False)),
+                )
+                assert await disabled_resolver(db, enabled_run) == ([], {})
 
     asyncio.run(exercise())
 
@@ -489,7 +495,6 @@ def test_real_docker_code_sandbox_generates_soe_chinese_artifacts(tmp_path: Path
         pytest.skip(f"沙箱镜像 {image} 尚未构建")
     sandbox_dir = tmp_path / "code-sandbox"
     sandbox_dir.mkdir(mode=0o755)
-    monkeypatch.setattr("app.services.code_sandbox.SANDBOX_ROOT", sandbox_dir)
 
     script = """
 import pathlib
@@ -540,7 +545,7 @@ c.save()
 """
 
     async def exercise() -> None:
-        backend = DockerCodeSandbox()
+        backend = DockerCodeSandbox(CodeSandboxSettings(image=image, storage_dir=str(sandbox_dir)))
         result = await backend.execute(
             script,
             input_files=[CodeInputFile(filename="metrics.csv", content="项目,数值\n营收,100\n利润,45\n".encode("utf-8"))],

@@ -50,6 +50,7 @@ from app.core.enums.tool import RecoveryPolicy, ToolKind, ToolInvocationState, T
 from app.core.enums.mcp import McpToolSchemaMode
 from app.core.enums.skill import SkillActivityPhase
 from app.core.enums.knowledge import KnowledgeAnswerMode
+from app.core.settings import AppSettings
 from app.services.call_timeouts import effective_tool_timeout
 from app.services.conversation_history import conversation_history_paths as _conversation_history_paths, read_conversation_history
 from app.services.model_availability import record_model_availability
@@ -64,7 +65,6 @@ from app.services.tool_delivery import request_not_sent
 from app.services.tool_execution import CURRENT_TOOL_CALL_ID, CURRENT_VERIFIED_TOOL, ToolCapacityError, tool_execution_slot
 from app.services.tool_metrics import record_tool_execution_metric
 from app.services.tool_result_cache import resolve_tool_result_cache
-from app.core.config import get_config
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
@@ -78,11 +78,13 @@ from app.services.context_budget import ATTACHMENT_MARKER, count_context_tokens,
 from app.services.tool_registry import ApprovalPauseAware
 from app.services.prompt_assembly import UntrustedDocument, build_untrusted_context_message
 from app.services.run_execution_context import (
-    AuthorizedToolsConfig,
     LoopOutcome,
     ModelResolver,
     PostTurnProcessor,
     PreparedInvocation,
+    RunAuthorizationSnapshot,
+    RunBudgets,
+    RunContext,
     RunExecutionContext,
     ToolResolver,
     default_post_turn_processors,
@@ -349,36 +351,45 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
 
     state_schema = McpToolState
 
-    def __init__(self, config: AuthorizedToolsConfig) -> None:
-        """固定当前运行的工具授权、计数与单次执行时限。"""
-        app_config = get_config()
-        self.tool_call_semaphore = asyncio.Semaphore(min(app_config.TOOL_CALL_RUN_LIMIT, app_config.TOOL_CALL_USER_LIMIT, app_config.TOOL_CALL_GLOBAL_LIMIT))
-        self.allowed_names = frozenset(config.allowed_names)
-        self.deferred_tools = config.deferred_tools or {}
-        self.session_allowed_names = config.session_allowed_names if config.session_allowed_names is not None else set()
-        self.approved_call_ids = config.approved_call_ids or set()
-        self.sessions = config.sessions
-        self.run_id = config.run_id
-        self.lease_token = config.lease_token
-        self.owner_id = config.owner_id
-        self.tool_timeout_seconds = config.tool_timeout_seconds
-        self.model_timeout_seconds = config.model_timeout_seconds
-        self.provider_id = config.provider_id
-        self.memory_context = config.memory_context
-        self.model_usage = config.model_usage if config.model_usage is not None else []
-        self.max_total_tokens = config.max_total_tokens
-        self.max_estimated_cost = config.max_estimated_cost
-        self.cost_input_price = config.cost_input_price
-        self.cost_output_price = config.cost_output_price
-        self.skill_paths = config.skill_paths
+    def __init__(
+        self,
+        context: RunContext,
+        *,
+        sessions: async_sessionmaker[AsyncSession],
+        model_usage: list[AIMessage] | None = None,
+        session_allowed_names: set[str] | None = None,
+        approved_call_ids: set[str] | None = None,
+        memory_context: ToolContext | None = None,
+    ) -> None:
+        """固定当前运行的不可变授权快照、预算与并发信号量。"""
+        self.context = context
+        self.tool_call_semaphore = asyncio.Semaphore(context.budgets.tool_call_concurrency)
+        self.allowed_names = context.authorization.allowed_names
+        self.deferred_tools = dict(context.authorization.deferred_tools)
+        self.session_allowed_names = session_allowed_names if session_allowed_names is not None else set()
+        self.approved_call_ids = approved_call_ids or set()
+        self.sessions = sessions
+        self.run_id = context.run_id
+        self.lease_token = context.lease_token
+        self.owner_id = context.owner_id
+        self.tool_timeout_seconds = context.budgets.tool_timeout_seconds
+        self.model_timeout_seconds = context.budgets.model_timeout_seconds
+        self.provider_id = context.provider_id
+        self.memory_context = memory_context
+        self.model_usage = model_usage if model_usage is not None else []
+        self.max_total_tokens = context.budgets.max_total_tokens
+        self.max_estimated_cost = context.budgets.max_estimated_cost
+        self.cost_input_price = context.budgets.cost_input_price
+        self.cost_output_price = context.budgets.cost_output_price
+        self.skill_paths = context.authorization.skill_paths
         self.history_read_snapshots: dict[str, list[str]] = {}
-        self.tool_specs = dict(config.tool_specs)
-        self.skill_allowed_tools = dict(config.skill_allowed_tools)
+        self.tool_specs = dict(context.authorization.tool_specs)
+        self.skill_allowed_tools = dict(context.authorization.skill_allowed_tools)
         self.active_skill_allowed_tools: set[str] | None = None
         self.managed_tool_names = frozenset(name for name, spec in self.tool_specs.items() if spec.tool_id is not None)
         self.tool_aliases = {
             name: target
-            for name, target in (config.tool_aliases or {}).items()
+            for name, target in context.authorization.tool_aliases.items()
             if target in self.allowed_names and name not in self.allowed_names
         }
 
@@ -453,6 +464,8 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                     provider_id=self.provider_id,
                     reported_usage=_reported_model_usage,
                     estimated_input_tokens=estimated_input_tokens,
+                    max_retries=self.context.settings.run.model_retry_max_attempts,
+                    retry_delay_seconds=self.context.settings.run.model_retry_delay_seconds,
                 )
         except TimeoutError as exc:
             if not model_deadline.expired() and not isinstance(exc, ModelRetryWindowExpired):
@@ -576,7 +589,7 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
         event_name = tool_name
         invocation_id = None
         invocation_effect = ToolEffect.READ
-        call_timeout = effective_tool_timeout(self.tool_timeout_seconds, tool_name=tool_name)
+        call_timeout = effective_tool_timeout(self.tool_timeout_seconds, tool_name=tool_name, settings=self.context.settings)
         activated_skill_id = None
         skill_phase = None
         call_kind = spec.call_kind if spec is not None else RunCallKind.TOOL
@@ -588,7 +601,14 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
         owner_id = 0
         async with self.sessions.begin() as db:
             run = await db.get(AgentRun, self.run_id)
-            if await denied_in_run(db, self.run_id, tool_name, request.tool_call["id"], request.tool_call.get("args", {})):
+            if await denied_in_run(
+                db,
+                self.run_id,
+                tool_name,
+                request.tool_call["id"],
+                request.tool_call.get("args", {}),
+                secret_key=self.context.settings.run.secret_key,
+            ):
                 return ToolMessage(
                     content="用户已拒绝该操作；本轮禁止以新的调用 ID、修改参数或等价工具绕过。该工具未执行，请继续汇总已完成的结果。",
                     tool_call_id=request.tool_call["id"],
@@ -663,7 +683,13 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                         ),
                     )
             if spec is not None and spec.cache_policy is not None and not history_read:
-                cache_entry = await resolve_tool_result_cache(db, run, spec, request.tool_call.get("args", {}))
+                cache_entry = await resolve_tool_result_cache(
+                    db,
+                    run,
+                    spec,
+                    request.tool_call.get("args", {}),
+                    settings=self.context.settings.run,
+                )
             if spec is None or spec.consumes_tool_budget:
                 await reserve_tool_call(db, self.run_id, self.lease_token)
             await append_tool_event(
@@ -677,7 +703,7 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                 call_kind=call_kind,
                 display_name=display_name,
             )
-        await notify_run_event(self.run_id)
+        await notify_run_event(self.run_id, redis_enabled=self.context.settings.run.redis_enabled)
 
         async def invoke_tool() -> ToolMessage | Command:
             """历史原文采用有界分页，其余工具保持原始处理链路。"""
@@ -721,7 +747,7 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                             failure_code=effective_failure,
                             skill_phase=skill_phase,
                         )
-                await notify_run_event(self.run_id)
+                await notify_run_event(self.run_id, redis_enabled=self.context.settings.run.redis_enabled)
                 if spec is not None and not history_read:
                     record_tool_execution_metric(
                         tool_name=tool_name,
@@ -788,7 +814,7 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                     else ToolInvocationState.COMPLETED
                 )
                 invocation.failure_code = tool_result_failure(result.content) if event_type == RunEventType.TOOL_FAILED else None
-        await notify_run_event(self.run_id)
+        await notify_run_event(self.run_id, redis_enabled=self.context.settings.run.redis_enabled)
         if spec is not None and not history_read:
             record_tool_execution_metric(
                 tool_name=tool_name,
@@ -853,7 +879,7 @@ def _record_runtime_call(
     )
 
 
-def _approval_actions(snapshot) -> list[dict]:
+def _approval_actions(snapshot, *, secret_key: str = "change-me") -> list[dict]:
     """提取中断中的工具名和参数摘要，丢弃可能包含凭据的原始参数。"""
     actions = []
     calls = next(
@@ -874,7 +900,7 @@ def _approval_actions(snapshot) -> list[dict]:
                 if not isinstance(action, dict) or not isinstance(action.get("name"), str) or not isinstance(action.get("args"), dict):
                     raise ValueError("不支持的审批动作格式")
                 arguments = json.dumps(action["args"], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-                digest = hmac.new(get_config().SECRET_KEY.encode(), arguments.encode(), hashlib.sha256).hexdigest()
+                digest = hmac.new(secret_key.encode(), arguments.encode(), hashlib.sha256).hexdigest()
                 approved_action = {
                     "name": action["name"],
                     "arguments_hash": digest,
@@ -914,6 +940,9 @@ async def _stream_model_text(
     publish_text: bool = True,
     check_skill_reports: bool = False,
     publish_reasoning: bool = True,
+    flush_interval_ms: int = 150,
+    flush_max_chars: int = 2048,
+    redis_enabled: bool = False,
 ) -> None:
     """分开发布正文与公开思考；正文仍遵守预算和模板交付保护。"""
     async def _suppress_skill_report_text(db: AsyncSession) -> bool:
@@ -923,6 +952,9 @@ async def _stream_model_text(
         sessions,
         run_id,
         lease_token,
+        flush_interval_ms=flush_interval_ms,
+        flush_max_chars=flush_max_chars,
+        redis_enabled=redis_enabled,
         should_suppress_text=_suppress_skill_report_text if check_skill_reports else None,
     )
     segment_id = None
@@ -947,7 +979,7 @@ async def _stream_model_text(
                 await buffer.flush()
                 async with sessions.begin() as db:
                     event = await append_model_boundary(db, run_id, lease_token, segment_id, finished=True)
-                await notify_run_event(run_id, event.sequence)
+                await notify_run_event(run_id, event.sequence, redis_enabled=redis_enabled)
                 segment_id = None
             if mode != "messages":
                 continue
@@ -961,7 +993,7 @@ async def _stream_model_text(
                 await buffer.flush()
                 async with sessions.begin() as db:
                     event = await append_model_boundary(db, run_id, lease_token, identity)
-                await notify_run_event(run_id, event.sequence)
+                await notify_run_event(run_id, event.sequence, redis_enabled=redis_enabled)
                 segment_id = identity
             if reasoning:
                 await buffer.add_reasoning(reasoning)
@@ -1053,6 +1085,7 @@ async def _finish_interrupted(
     started: float | None = None,
     model_usage: Sequence | None = None,
     upstream_status_code: int | None = None,
+    redis_enabled: bool = False,
 ) -> AgentRun:
     """优先确认已请求的取消，否则将当前执行失败分类入库。"""
     for _ in range(3):
@@ -1077,7 +1110,7 @@ async def _finish_interrupted(
             except RunConflictError:
                 continue
         if interrupted_result is not None:
-            await notify_run_event(run_id)
+            await notify_run_event(run_id, redis_enabled=redis_enabled)
             return interrupted_result
     async with sessions() as db:
         latest = await db.get(AgentRun, run_id)
@@ -1129,6 +1162,7 @@ async def _handle_execution_exception(ctx: RunExecutionContext, exc: BaseExcepti
                 "runtime_error",
                 catalog_model=ctx.catalog_model,
                 started=ctx.started,
+                redis_enabled=ctx.settings.run.redis_enabled,
             )
         if run is not None and (run.state != RunState.RUNNING or run.lease_token != ctx.lease_token):
             return run
@@ -1142,7 +1176,7 @@ async def _handle_execution_exception(ctx: RunExecutionContext, exc: BaseExcepti
                 _record_runtime_call(db, run, ctx.catalog_model, ctx.started, failure="cancelled")
             else:
                 return run
-        await notify_run_event(ctx.run_id)
+        await notify_run_event(ctx.run_id, redis_enabled=ctx.settings.run.redis_enabled)
         return cancelled_result
     for policy in EXECUTION_EXCEPTION_POLICIES:
         if isinstance(exc, policy.exc_type):
@@ -1154,6 +1188,7 @@ async def _handle_execution_exception(ctx: RunExecutionContext, exc: BaseExcepti
                 catalog_model=ctx.catalog_model,
                 started=ctx.started,
                 model_usage=ctx.model_usage if policy.include_model_usage else None,
+                redis_enabled=ctx.settings.run.redis_enabled,
             )
     reason, status = classify_model_failure(exc)
     return await _finish_interrupted(
@@ -1164,6 +1199,7 @@ async def _handle_execution_exception(ctx: RunExecutionContext, exc: BaseExcepti
         catalog_model=ctx.catalog_model,
         started=ctx.started,
         upstream_status_code=status,
+        redis_enabled=ctx.settings.run.redis_enabled,
     )
 
 
@@ -1202,6 +1238,8 @@ async def _summarize_history(ctx: RunExecutionContext, messages: list[BaseMessag
                 provider_id=ctx.catalog_model.provider_id if ctx.catalog_model is not None else None,
                 operation=UpstreamRetryOperation.SUMMARY,
                 reported_usage=_reported_model_usage,
+                max_retries=ctx.settings.run.model_retry_max_attempts,
+                retry_delay_seconds=ctx.settings.run.model_retry_delay_seconds,
             )
     except TimeoutError as exc:
         if model_deadline.expired() or isinstance(exc, ModelRetryWindowExpired):
@@ -1308,6 +1346,7 @@ async def _resolve_prepared_tools(
     resolve_tools: ToolResolver | None,
     *,
     resume: bool,
+    settings: AppSettings,
 ) -> tuple[list[BaseTool], dict[str, bool], dict[str, BaseTool], dict[str, str], dict[str, object]] | str:
     """解析并校验本轮工具集合、动态 MCP 搜索及 Skill 别名目录，失败时返回故障码。"""
     tools: list[BaseTool] = []
@@ -1335,13 +1374,13 @@ async def _resolve_prepared_tools(
             if (spec := tool_specs.get(tool.name)) is not None
             and (spec.defer_schema or (defer_scripts and spec.tool_id is not None and spec.tool_kind == ToolKind.SCRIPT))
         }
-        if get_config().MCP_TOOL_SCHEMA_MODE == McpToolSchemaMode.DYNAMIC
+        if settings.mcp.tool_schema_mode == McpToolSchemaMode.DYNAMIC
         else {}
     )
     if deferred_tools:
         if any(tool.name == "tool_search" for tool in tools):
             return "runtime_error"
-        search_tool = make_tool_search(ToolContext(sessions, run.id, run.owner_id, lease_token), deferred_tools)
+        search_tool = make_tool_search(ToolContext(sessions, run.id, run.owner_id, lease_token, settings=settings), deferred_tools)
         tools.append(search_tool)
         search_spec = get_tool_spec(search_tool)
         if search_spec is not None:
@@ -1365,8 +1404,10 @@ async def prepare_run_context(
     timeout_seconds: float | None = None,
     lease_seconds: int = 30,
     poll_seconds: float = 5,
+    settings: AppSettings | None = None,
 ) -> RunExecutionContext | AgentRun:
     """领取或恢复运行租约，装载授权工具、附件、上下文预算预检并构造执行上下文。"""
+    active_settings = settings if settings is not None else AppSettings()
     if timeout_seconds is not None and timeout_seconds <= 0 or lease_seconds <= 0 or not 0 < poll_seconds < lease_seconds / 2:
         raise ValueError("无效的执行超时或租约参数")
     if (model is None) == (resolve_model is None):
@@ -1446,7 +1487,15 @@ async def prepare_run_context(
                     model = await resolve_model(db, run)
                 except Exception:  # noqa: BLE001 - 配置和凭据异常只保存脱敏故障类别。
                     return await fail_run(db, run_id, lease_token, "runtime_error")
-            resolved_tools = await _resolve_prepared_tools(db, sessions, run, lease_token, resolve_tools, resume=resume)
+            resolved_tools = await _resolve_prepared_tools(
+                db,
+                sessions,
+                run,
+                lease_token,
+                resolve_tools,
+                resume=resume,
+                settings=active_settings,
+            )
             if isinstance(resolved_tools, str):
                 return await fail_run(db, run_id, lease_token, resolved_tools)
             tools, interrupt_on, deferred_tools, aliases, extra = resolved_tools
@@ -1488,10 +1537,16 @@ async def prepare_run_context(
                 return await fail_run(db, run_id, lease_token, "attachment_unavailable")
     finally:
         if claimed:
-            await notify_run_event(run_id)
+            await notify_run_event(run_id, redis_enabled=active_settings.run.redis_enabled)
 
     if catalog_model is not None and catalog_model.availability_failure:
-        return await _finish_interrupted(sessions, run_id, lease_token, catalog_model.availability_failure)
+        return await _finish_interrupted(
+            sessions,
+            run_id,
+            lease_token,
+            catalog_model.availability_failure,
+            redis_enabled=active_settings.run.redis_enabled,
+        )
     assert model is not None
     runtime_config = RuntimeRunConfig.from_run(
         run,
@@ -1500,6 +1555,7 @@ async def prepare_run_context(
         model_name=catalog_model.display_name if catalog_model is not None else None,
         model_external_id=catalog_model.external_id if catalog_model is not None else None,
         knowledge_scope=knowledge_scope,
+        recursion_limit=active_settings.run.recursion_limit,
     )
     input_content = (
         [
@@ -1529,7 +1585,7 @@ async def prepare_run_context(
         budget["notice"] += " 当前输出配置未留下最小输入空间；本次仅统计当前输入下限，尚未构造系统提示和工具集合。"
         budget["suggestions"] = ["降低输出预留或选择更大窗口模型"]
         await _observe_context_budget(sessions, run_id, lease_token, budget)
-        return await _finish_interrupted(sessions, run_id, lease_token, RunModelFailureReason.CONTEXT)
+        return await _finish_interrupted(sessions, run_id, lease_token, RunModelFailureReason.CONTEXT, redis_enabled=active_settings.run.redis_enabled)
 
     # 当前输入本身就放不下时，摘要历史无法解决；用同一估计器直接诊断，避免无意义的模型摘要请求。
     current_budget = estimate_context_budget(
@@ -1546,40 +1602,62 @@ async def prepare_run_context(
         current_budget["scope"] = ContextBudgetScope.CURRENT_INPUT_LOWER_BOUND
         current_budget["notice"] += " 当前输入本身已超限；本次仅统计当前输入下限，尚未构造系统提示和工具集合。"
         await _observe_context_budget(sessions, run_id, lease_token, current_budget)
-        return await _finish_interrupted(sessions, run_id, lease_token, RunModelFailureReason.CONTEXT)
+        return await _finish_interrupted(sessions, run_id, lease_token, RunModelFailureReason.CONTEXT, redis_enabled=active_settings.run.redis_enabled)
 
-    return RunExecutionContext(
-        sessions=sessions,
+    run_context = RunContext(
         run_id=run_id,
-        run=run,
+        owner_id=run.owner_id,
         lease_token=lease_token,
         thread_id=thread_id,
+        session_id=run.session_id,
+        agent_id=run.agent_id,
+        workspace_thread_id=workspace_thread_id,
+        provider_id=catalog_model.provider_id if catalog_model is not None else None,
+        budgets=RunBudgets(
+            tool_timeout_seconds=run.tool_timeout_seconds,
+            model_timeout_seconds=run.model_timeout_seconds,
+            max_total_tokens=run.max_total_tokens,
+            max_estimated_cost=run.max_estimated_cost,
+            cost_input_price=run.cost_input_price,
+            cost_output_price=run.cost_output_price,
+            recursion_limit=active_settings.run.recursion_limit,
+            tool_call_concurrency=active_settings.run.tool_call_concurrency,
+            lease_seconds=lease_seconds,
+            poll_seconds=poll_seconds,
+            execution_timeout_seconds=timeout_seconds,
+        ),
+        authorization=RunAuthorizationSnapshot(
+            allowed_names=frozenset(tool.name for tool in tools),
+            tool_specs=tool_specs,
+            tool_aliases=aliases,
+            skill_paths=frozenset(skill_files),
+            skill_allowed_tools=skill_allowed_tools,
+            deferred_tools=deferred_tools,
+            strict_knowledge=strict_knowledge,
+            knowledge_scope=knowledge_scope,
+        ),
+        settings=active_settings,
+    )
+    return RunExecutionContext(
+        context=run_context,
+        sessions=sessions,
+        run=run,
         model=model,
         catalog_model=catalog_model,
         tools=tools,
-        tool_specs=tool_specs,
         interrupt_on=interrupt_on,
-        deferred_tools=deferred_tools,
-        aliases=aliases,
         skill_files=skill_files,
         approval=approval,
         denied_names=denied_names,
         original_calls=original_calls,
         session_allowed_names=session_allowed_names,
-        knowledge_scope=knowledge_scope,
         knowledge_question=knowledge_question,
-        strict_knowledge=strict_knowledge,
-        workspace_thread_id=workspace_thread_id,
         required_report_ids=required_report_ids,
         required_artifact_suffixes=required_artifact_suffixes,
         input_content=input_content,
         runtime_config=runtime_config,
         resume=resume,
         resolve_tools=resolve_tools,
-        lease_seconds=lease_seconds,
-        poll_seconds=poll_seconds,
-        timeout_seconds=timeout_seconds,
-        skill_allowed_tools=skill_allowed_tools,
         context_messages=context_messages,
     )
 
@@ -1632,11 +1710,11 @@ async def reconcile_checkpoint(ctx: RunExecutionContext, runtime: DeepAgentsRunt
     actions: list[dict] = []
     if ctx.resume:
         try:
-            actions = _approval_actions(snapshot) if snapshot.next else []
+            actions = _approval_actions(snapshot, secret_key=ctx.settings.run.secret_key) if snapshot.next else []
             async with ctx.sessions() as db:
-                actions = await bind_actions(db, ctx.run_id, actual_checkpoint_id, actions)
+                actions = await bind_actions(db, ctx.run_id, actual_checkpoint_id, actions, secret_key=ctx.settings.run.secret_key)
         except ValueError:
-            return await _finish_interrupted(ctx.sessions, ctx.run_id, ctx.lease_token, "checkpoint_mismatch")
+            return await _finish_interrupted(ctx.sessions, ctx.run_id, ctx.lease_token, "checkpoint_mismatch", redis_enabled=ctx.settings.run.redis_enabled)
         allowed_names = {tool.name for tool in ctx.tools if ctx.interrupt_on.get(tool.name)}
         checkpoint_valid = (
             actual_checkpoint_id == ctx.run.checkpoint_id
@@ -1648,7 +1726,7 @@ async def reconcile_checkpoint(ctx: RunExecutionContext, runtime: DeepAgentsRunt
     else:
         checkpoint_valid = actual_checkpoint_id == expected_checkpoint_id
     if not checkpoint_valid:
-        return await _finish_interrupted(ctx.sessions, ctx.run_id, ctx.lease_token, "checkpoint_mismatch")
+        return await _finish_interrupted(ctx.sessions, ctx.run_id, ctx.lease_token, "checkpoint_mismatch", redis_enabled=ctx.settings.run.redis_enabled)
     history_seed = []
     if not ctx.resume:
         async with ctx.sessions() as db:
@@ -1719,6 +1797,9 @@ async def _await_stream_with_watcher(ctx: RunExecutionContext, runtime: DeepAgen
             publish_text=ctx.publish_text_live(),
             check_skill_reports=any(spec.checks_skill_reports for spec in ctx.tool_specs.values()),
             publish_reasoning=not ctx.strict_knowledge and ctx.run.agent_thinking_mode != ModelThinkingMode.DISABLED,
+            flush_interval_ms=ctx.settings.run.stream_flush_interval_ms,
+            flush_max_chars=ctx.settings.run.stream_flush_max_chars,
+            redis_enabled=ctx.settings.run.redis_enabled,
         ),
     )
     stop_watcher = asyncio.Event()
@@ -1774,19 +1855,20 @@ async def run_loop(
                 "checkpoint_error",
                 catalog_model=ctx.catalog_model,
                 started=ctx.started,
+                redis_enabled=ctx.settings.run.redis_enabled,
             )
         messages = snapshot.values.get("messages", [])
         new_messages = messages[prepared.previous_message_count :]
         if snapshot.next:
-            actions = _approval_actions(snapshot)
+            actions = _approval_actions(snapshot, secret_key=ctx.settings.run.secret_key)
             async with ctx.sessions.begin() as db:
-                actions = await bind_actions(db, ctx.run_id, checkpoint_id, actions)
+                actions = await bind_actions(db, ctx.run_id, checkpoint_id, actions, secret_key=ctx.settings.run.secret_key)
                 await create_approval_request(db, ctx.run_id, ctx.lease_token, checkpoint_id, actions)
                 if isinstance(ctx.resolve_tools, ApprovalPauseAware):
                     ctx.resolve_tools.pause_for_approval(ctx.run_id)
                 _record_runtime_call(db, ctx.run, ctx.catalog_model, ctx.started, failure=None, messages=new_messages)
                 paused_run = await db.get(AgentRun, ctx.run_id)
-            await notify_run_event(ctx.run_id)
+            await notify_run_event(ctx.run_id, redis_enabled=ctx.settings.run.redis_enabled)
             return paused_run
         retry_invocation = None
         for processor in processors:
@@ -1820,6 +1902,7 @@ async def finalize_run(
             RunModelFailureReason.EMPTY,
             catalog_model=ctx.catalog_model,
             started=ctx.started,
+            redis_enabled=ctx.settings.run.redis_enabled,
         )
     final_result: AgentRun | None = None
     async with ctx.sessions.begin() as db:
@@ -1852,7 +1935,7 @@ async def finalize_run(
                     )
                 final_result = await complete_run(db, ctx.run_id, ctx.lease_token, checkpoint_id=outcome.checkpoint_id, final_text=final_text)
                 _record_runtime_call(db, ctx.run, ctx.catalog_model, ctx.started, failure=None, messages=outcome.new_messages)
-    await notify_run_event(ctx.run_id)
+    await notify_run_event(ctx.run_id, redis_enabled=ctx.settings.run.redis_enabled)
     assert final_result is not None
     return final_result
 
@@ -1871,6 +1954,7 @@ async def execute_text_run(
     lease_seconds: int = 30,
     poll_seconds: float = 5,
     processors: Sequence[PostTurnProcessor] | None = None,
+    settings: AppSettings | None = None,
 ) -> AgentRun:
     """编排运行准备、检查点对账、图流执行、轮后处理器与统一异常终态收敛。"""
     ctx = await prepare_run_context(
@@ -1884,6 +1968,7 @@ async def execute_text_run(
         timeout_seconds=timeout_seconds,
         lease_seconds=lease_seconds,
         poll_seconds=poll_seconds,
+        settings=settings,
     )
     if isinstance(ctx, AgentRun):
         return ctx
@@ -1893,6 +1978,14 @@ async def execute_text_run(
 
             def build_runtime() -> DeepAgentsRuntimeAdapter:
                 """使用当前检查点、授权中间件和摘要回调构建运行时。"""
+                middleware = AuthorizedToolsMiddleware(
+                    ctx.context,
+                    sessions=ctx.sessions,
+                    model_usage=ctx.model_usage,
+                    session_allowed_names=ctx.session_allowed_names,
+                    approved_call_ids=ctx.original_calls,
+                    memory_context=ctx.context.tool_context(ctx.sessions) if ctx.run.session_id is not None else None,
+                )
                 return DeepAgentsRuntimeAdapter(
                     ctx.runtime_config,
                     model=ctx.model,
@@ -1911,7 +2004,7 @@ async def execute_text_run(
                         for name, enabled in ctx.interrupt_on.items()
                     },
                     checkpointer=checkpointer,
-                    middleware=[AuthorizedToolsMiddleware(ctx.build_middleware_config())],
+                    middleware=[middleware],
                     summarizer=partial(_summarize_history, ctx),
                     budget_observer=partial(_observe_context_budget, ctx.sessions, ctx.run_id, ctx.lease_token),
                     skill_files=ctx.skill_files,

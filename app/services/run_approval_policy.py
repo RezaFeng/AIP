@@ -14,7 +14,6 @@ from urllib.parse import urlsplit
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_config
 from app.core.enums.run import ApprovalState
 from app.core.enums.tool import ToolKind
 from app.models.run_approval import RunApproval
@@ -44,7 +43,14 @@ def approval_preview(arguments: dict) -> dict:
     return preview
 
 
-async def bind_actions(db: AsyncSession, run_id: str, checkpoint_id: str, actions: list[dict]) -> list[dict]:
+async def bind_actions(
+    db: AsyncSession,
+    run_id: str,
+    checkpoint_id: str,
+    actions: list[dict],
+    *,
+    secret_key: str = "change-me",
+) -> list[dict]:
     """在参数 HMAC 之外绑定本轮固定 Tool 版本和远端身份。"""
     rows = (
         await db.execute(
@@ -71,7 +77,7 @@ async def bind_actions(db: AsyncSession, run_id: str, checkpoint_id: str, action
         identity = json.dumps(
             [run_id, checkpoint_id, index, {key: value for key, value in item.items() if key not in {"preview", "action_id"}}], sort_keys=True
         )
-        item["action_id"] = hmac.new(get_config().SECRET_KEY.encode(), identity.encode(), hashlib.sha256).hexdigest()
+        item["action_id"] = hmac.new(secret_key.encode(), identity.encode(), hashlib.sha256).hexdigest()
         bound.append(item)
     return bound
 
@@ -118,12 +124,20 @@ async def denied_tool_names(db: AsyncSession, run_id: str, names) -> set[str]:
     return {name for name in names if _is_denied(name, denied, versions)}
 
 
-async def denied_in_run(db: AsyncSession, run_id: str, name: str, call_id: str | None = None, arguments: dict | None = None) -> bool:
+async def denied_in_run(
+    db: AsyncSession,
+    run_id: str,
+    name: str,
+    call_id: str | None = None,
+    arguments: dict | None = None,
+    *,
+    secret_key: str = "change-me",
+) -> bool:
     """执行前重查拒绝记录；本批精确批准的原调用除外，不能换 ID 或参数。"""
     approvals, denied, versions = await _denial_context(db, run_id)
     if call_id is not None and arguments is not None:
         encoded = json.dumps(arguments, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-        digest = hmac.new(get_config().SECRET_KEY.encode(), encoded.encode(), hashlib.sha256).hexdigest()
+        digest = hmac.new(secret_key.encode(), encoded.encode(), hashlib.sha256).hexdigest()
         if any(
             action.get("call_id") == call_id and action["name"] == name and action["arguments_hash"] == digest and decision == "approve"
             for approval in approvals

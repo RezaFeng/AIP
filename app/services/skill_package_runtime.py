@@ -19,11 +19,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.custom_exception import CustomException
 from app.core.enums.common import Visibility
 from app.core.enums.tool import ScriptLanguage, ToolCallability
+from app.core.settings import resolve_sandbox_root
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
 from app.models.skill_package import SkillScript
 from app.models.skill_template import SkillTemplate
 from app.models.tool import RunTool, UserTool, UserToolVersion
-from app.services import script_sandbox
 from app.services.mcp_policy import tool_callability
 from app.services.agent_mcp import agent_tool_rows
 from app.services.skill_packages import MAX_PACKAGE_BYTES, MAX_PACKAGE_FILES, execution_config, read_resource
@@ -109,11 +109,11 @@ async def snapshot_skill_scripts(
     await require_dependencies(db, versions, verified_tools)
 
 
-def _package_cache_dir(content_hash: str) -> Path:
+def _package_cache_dir(content_hash: str, *, sandbox_storage_dir: str = ".run-private/tool-sandbox") -> Path:
     """解析按包内容摘要隔离的只读缓存目录。"""
     if re.fullmatch(r"[a-f0-9]{64}", content_hash or "") is None:
         raise ValueError("Skill 包摘要无效")
-    return script_sandbox.SANDBOX_ROOT / "packages" / content_hash
+    return resolve_sandbox_root(sandbox_storage_dir) / "packages" / content_hash
 
 
 def _has_cached_package(target: Path, entrypoint: str, expected_source: bytes) -> bool:
@@ -129,7 +129,14 @@ def _has_cached_package(target: Path, entrypoint: str, expected_source: bytes) -
     return True
 
 
-def materialize_package_dir(content_hash: str, package_files: dict[str, bytes], entrypoint: str, source: str) -> Path:
+def materialize_package_dir(
+    content_hash: str,
+    package_files: dict[str, bytes],
+    entrypoint: str,
+    source: str,
+    *,
+    sandbox_storage_dir: str = ".run-private/tool-sandbox",
+) -> Path:
     """在同文件系统下无锁原子发布只读包缓存目录，避免每次调用写盘。"""
     clean_entry = package_path(entrypoint)
     expected = source.encode("utf-8")
@@ -137,7 +144,7 @@ def materialize_package_dir(content_hash: str, package_files: dict[str, bytes], 
         raise ValueError("包内脚本入口与固定版本不一致")
     if len(package_files) > MAX_PACKAGE_FILES or sum(map(len, package_files.values())) > MAX_PACKAGE_BYTES:
         raise ValueError("脚本资源包超过限制")
-    target = _package_cache_dir(content_hash)
+    target = _package_cache_dir(content_hash, sandbox_storage_dir=sandbox_storage_dir)
     if _has_cached_package(target, clean_entry, expected):
         return target
     packages_root = target.parent
@@ -172,6 +179,7 @@ async def managed_script_resources(
     version: UserToolVersion,
     *,
     read_files: bool = True,
+    sandbox_storage_dir: str = ".run-private/tool-sandbox",
 ) -> dict:
     """复核 Skill 当前授权和 Run 固定包，只读取或复用该包的只读缓存目录。"""
     skill = await db.get(Skill, tool.skill_id)
@@ -191,7 +199,7 @@ async def managed_script_resources(
         raise CustomException(status_code=409, custom_code=10005, detail="Skill 脚本与固定包版本不一致")
     if not read_files:
         return {}
-    target = _package_cache_dir(fixed.content_hash)
+    target = _package_cache_dir(fixed.content_hash, sandbox_storage_dir=sandbox_storage_dir)
     expected = version.source_code.encode("utf-8")
     if await asyncio.to_thread(_has_cached_package, target, binding.path, expected):
         return {
@@ -200,7 +208,14 @@ async def managed_script_resources(
         }
     entries = {entry["path"]: entry for entry in fixed.manifest if entry.get("package_file")}
     resources = {path: await read_resource(db, skill.owner_id, entry) for path, entry in entries.items()}
-    package_dir = await asyncio.to_thread(materialize_package_dir, fixed.content_hash, resources, binding.path, version.source_code)
+    package_dir = await asyncio.to_thread(
+        materialize_package_dir,
+        fixed.content_hash,
+        resources,
+        binding.path,
+        version.source_code,
+        sandbox_storage_dir=sandbox_storage_dir,
+    )
     return {
         "package_dir": package_dir,
         "entrypoint": binding.path,
@@ -220,7 +235,15 @@ def unmanaged_skill_scripts(version: SkillVersion, managed_paths: set[str] | fro
     return sorted(paths)
 
 
-async def run_skill_script_resources(db: AsyncSession, run_id: str, actor_id: int, skill_id: int, script_path: str) -> dict:
+async def run_skill_script_resources(
+    db: AsyncSession,
+    run_id: str,
+    actor_id: int,
+    skill_id: int,
+    script_path: str,
+    *,
+    sandbox_storage_dir: str = ".run-private/tool-sandbox",
+) -> dict:
     """复核标准 Skill 脚本运行权限与固定版本，复用只读缓存目录。"""
     clean_path = package_path(script_path)
     suffix = PurePosixPath(clean_path).suffix
@@ -247,12 +270,19 @@ async def run_skill_script_resources(db: AsyncSession, run_id: str, actor_id: in
     if fixed is None or clean_path not in fixed.files:
         raise ValueError("Skill 固定版本中不存在该脚本")
     source = fixed.files[clean_path]
-    target = _package_cache_dir(fixed.content_hash)
+    target = _package_cache_dir(fixed.content_hash, sandbox_storage_dir=sandbox_storage_dir)
     expected = source.encode("utf-8")
     if not await asyncio.to_thread(_has_cached_package, target, clean_path, expected):
         entries = {entry["path"]: entry for entry in fixed.manifest if entry.get("package_file")}
         resources = {path: await read_resource(db, skill.owner_id, entry) for path, entry in entries.items()}
-        target = await asyncio.to_thread(materialize_package_dir, fixed.content_hash, resources, clean_path, source)
+        target = await asyncio.to_thread(
+            materialize_package_dir,
+            fixed.content_hash,
+            resources,
+            clean_path,
+            source,
+            sandbox_storage_dir=sandbox_storage_dir,
+        )
     return {
         "package_dir": target,
         "entrypoint": clean_path,

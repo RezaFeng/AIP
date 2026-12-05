@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""文本运行执行上下文、中间件配置对象与轮后交付处理器。"""
+"""文本运行不可变上下文、执行状态对象与轮后交付处理器。"""
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
@@ -14,9 +14,10 @@ from langgraph.types import Command
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.enums.common import MessageRole
 from app.core.enums.run import RunState
-from app.core.enums.artifact import ArtifactOrigin, ArtifactState
+from app.core.settings import AppSettings
 from app.models.agent_run import AgentRun
 from app.models.artifact import Artifact
 from app.models.model_catalog import ModelCatalog
@@ -30,105 +31,148 @@ ModelResolver = Callable[[AsyncSession, AgentRun], Awaitable[BaseChatModel]]
 ToolResolver = Callable[[AsyncSession, AgentRun], Awaitable[tuple[list[BaseTool], dict[str, bool]]]]
 
 
-@dataclass(slots=True)
-class AuthorizedToolsConfig:
-    """约束单次运行工具授权、用量会计和延迟加载的参数对象。"""
+@dataclass(frozen=True, slots=True)
+class RunBudgets:
+    """运行领取后冻结的超时、预算、并发与租约阈值。"""
 
-    allowed_names: set[str] | frozenset[str]
-    sessions: async_sessionmaker[AsyncSession]
-    run_id: str
-    lease_token: str
     tool_timeout_seconds: int
+    model_timeout_seconds: int | None = None
     max_total_tokens: int | None = None
     max_estimated_cost: Decimal | None = None
     cost_input_price: Decimal | None = None
     cost_output_price: Decimal | None = None
+    recursion_limit: int = 9999
+    tool_call_concurrency: int = 2
+    lease_seconds: int = 30
+    poll_seconds: float = 5.0
+    execution_timeout_seconds: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RunAuthorizationSnapshot:
+    """运行领取后冻结的授权工具、别名、Skill 权限与知识范围快照。"""
+
+    allowed_names: frozenset[str] = frozenset()
+    tool_specs: Mapping[str, ToolSpec] = field(default_factory=dict)
+    tool_aliases: Mapping[str, str] = field(default_factory=dict)
     skill_paths: frozenset[str] = frozenset()
-    tool_aliases: dict[str, str] | None = None
-    model_timeout_seconds: int | None = None
-    model_usage: list[AIMessage] | None = None
-    deferred_tools: dict[str, BaseTool] | None = None
-    session_allowed_names: set[str] | None = None
-    approved_call_ids: set[str] | None = None
+    skill_allowed_tools: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    deferred_tools: Mapping[str, BaseTool] = field(default_factory=dict)
+    strict_knowledge: bool = False
+    knowledge_scope: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class RunContext:
+    """在执行期准备阶段一次组装并贯穿整轮运行的不可变上下文。"""
+
+    run_id: str
+    owner_id: int | None
+    lease_token: str
+    thread_id: str
+    session_id: str | None = None
+    agent_id: int | None = None
+    workspace_thread_id: str | None = None
     provider_id: int | None = None
-    memory_context: ToolContext | None = None
-    tool_specs: dict[str, ToolSpec] = field(default_factory=dict)
-    skill_allowed_tools: dict[str, frozenset[str]] = field(default_factory=dict)
-    owner_id: int | None = None
+    budgets: RunBudgets = field(default_factory=lambda: RunBudgets(tool_timeout_seconds=120))
+    authorization: RunAuthorizationSnapshot = field(default_factory=RunAuthorizationSnapshot)
+    settings: AppSettings = field(default_factory=AppSettings)
+
+    def tool_context(self, sessions: async_sessionmaker[AsyncSession]) -> ToolContext:
+        """基于本轮不可变运行上下文构建绑定同配置的工具上下文。"""
+        assert self.owner_id is not None
+        return ToolContext(sessions, self.run_id, self.owner_id, self.lease_token, settings=self.settings)
 
 
 @dataclass(slots=True)
 class RunExecutionContext:
-    """贯穿运行准备、检查点对账、执行循环和终态交付的上下文。"""
+    """封装不可变 RunContext 与图循环、恢复、交付阶段的可变执行态。"""
 
+    context: RunContext
     sessions: async_sessionmaker[AsyncSession]
-    run_id: str
     run: AgentRun
-    lease_token: str
-    thread_id: str
     model: BaseChatModel
     catalog_model: ModelCatalog | None
     tools: list[BaseTool]
-    tool_specs: dict[str, ToolSpec]
     interrupt_on: dict[str, bool]
-    deferred_tools: dict[str, BaseTool]
-    aliases: dict[str, str]
     skill_files: dict[str, str]
     approval: RunApproval | None
     denied_names: set[str]
     original_calls: set[str]
     session_allowed_names: set[str]
-    knowledge_scope: str
     knowledge_question: str
-    strict_knowledge: bool
-    workspace_thread_id: str | None
     required_report_ids: list[int]
     required_artifact_suffixes: frozenset[str] | None
     input_content: str | list[dict]
     runtime_config: RuntimeRunConfig
     resume: bool
     resolve_tools: ToolResolver | None
-    lease_seconds: int
-    poll_seconds: float
-    timeout_seconds: float | None
-    skill_allowed_tools: dict[str, frozenset[str]] = field(default_factory=dict)
     model_usage: list[AIMessage] = field(default_factory=list)
     context_messages: list[BaseMessage] = field(default_factory=list)
     started: float | None = None
     deadline: float | None = None
 
-    def build_middleware_config(self) -> AuthorizedToolsConfig:
-        """基于本轮运行时上下文构造工具授权中间件配置。"""
-        return AuthorizedToolsConfig(
-            allowed_names={tool.name for tool in self.tools},
-            sessions=self.sessions,
-            run_id=self.run_id,
-            lease_token=self.lease_token,
-            tool_timeout_seconds=self.run.tool_timeout_seconds,
-            max_total_tokens=self.run.max_total_tokens,
-            max_estimated_cost=self.run.max_estimated_cost,
-            cost_input_price=self.run.cost_input_price,
-            cost_output_price=self.run.cost_output_price,
-            skill_paths=frozenset(self.skill_files),
-            tool_aliases=self.aliases,
-            model_timeout_seconds=self.run.model_timeout_seconds,
-            model_usage=self.model_usage,
-            deferred_tools=self.deferred_tools,
-            session_allowed_names=self.session_allowed_names,
-            approved_call_ids=self.original_calls,
-            provider_id=self.catalog_model.provider_id if self.catalog_model is not None else None,
-            memory_context=ToolContext(self.sessions, self.run_id, self.run.owner_id, self.lease_token) if self.run.session_id is not None else None,
-            tool_specs=self.tool_specs,
-            skill_allowed_tools=self.skill_allowed_tools,
-            owner_id=self.run.owner_id,
-        )
+    @property
+    def run_id(self) -> str:
+        """返回当前运行唯一标识。"""
+        return self.context.run_id
+
+    @property
+    def lease_token(self) -> str:
+        """返回当前运行租约令牌。"""
+        return self.context.lease_token
+
+    @property
+    def thread_id(self) -> str:
+        """返回检查点线程标识。"""
+        return self.context.thread_id
+
+    @property
+    def workspace_thread_id(self) -> str | None:
+        """返回关联工作区主对话线程标识。"""
+        return self.context.workspace_thread_id
+
+    @property
+    def strict_knowledge(self) -> bool:
+        """返回是否启用仅知识库回答约束。"""
+        return self.context.authorization.strict_knowledge
+
+    @property
+    def knowledge_scope(self) -> str:
+        """返回本轮授权知识库目录摘要。"""
+        return self.context.authorization.knowledge_scope
+
+    @property
+    def tool_specs(self) -> Mapping[str, ToolSpec]:
+        """返回本轮已解析的工具规格映射。"""
+        return self.context.authorization.tool_specs
+
+    @property
+    def lease_seconds(self) -> int:
+        """返回租约续期周期秒数。"""
+        return self.context.budgets.lease_seconds
+
+    @property
+    def poll_seconds(self) -> float:
+        """返回租约监控轮询间隔秒数。"""
+        return self.context.budgets.poll_seconds
+
+    @property
+    def timeout_seconds(self) -> float | None:
+        """返回整轮执行保护超时秒数。"""
+        return self.context.budgets.execution_timeout_seconds
+
+    @property
+    def settings(self) -> AppSettings:
+        """返回本轮冻结的全领域配置快照。"""
+        return self.context.settings
 
     def publish_text_live(self) -> bool:
         """判断是否允许在流式阶段实时向外发布正文分片。"""
         return (
             not self.strict_knowledge
-            and self.run.max_total_tokens is None
-            and self.run.max_estimated_cost is None
+            and self.context.budgets.max_total_tokens is None
+            and self.context.budgets.max_estimated_cost is None
             and self.required_artifact_suffixes is None
         )
 

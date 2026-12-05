@@ -15,8 +15,8 @@ from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_config
 from app.core.enums.tool import ToolEffect, ToolResultCacheOutcome
+from app.core.settings import RunRuntimeSettings
 from app.db.redis_client import get_redis_pool
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
@@ -84,19 +84,21 @@ async def resolve_tool_result_cache(
     run: AgentRun,
     spec: ToolSpec,
     arguments: dict,
+    *,
+    settings: RunRuntimeSettings | None = None,
 ) -> ToolResultCacheEntry | None:
     """在授权校验后根据用户、Agent、Tool 版本与规范化参数构造缓存句柄。"""
     policy = spec.cache_policy
-    config = get_config()
+    active = settings if settings is not None else RunRuntimeSettings()
     if (
         policy is None
         or spec.effect != ToolEffect.READ
-        or not config.REDIS_ENABLED
-        or not config.TOOL_RESULT_CACHE_ENABLED
+        or not active.redis_enabled
+        or not active.tool_result_cache_enabled
     ):
         return None
     try:
-        secret = bytes.fromhex(config.TOOL_RESULT_CACHE_KEY.get_secret_value())
+        secret = bytes.fromhex(active.tool_result_cache_key)
         if len(secret) != 32:
             return None
         parameters = json.dumps(arguments, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
@@ -133,8 +135,8 @@ async def resolve_tool_result_cache(
             return None
         agent_version = agent_row.version
 
-    ttl = policy.ttl_seconds if policy.ttl_seconds is not None else config.TOOL_RESULT_CACHE_TTL_SECONDS
-    max_bytes = min(policy.max_bytes, CACHE_MAX_BYTES, config.SCRIPT_RESULT_PREVIEW_BYTES)
+    ttl = policy.ttl_seconds if policy.ttl_seconds is not None else active.tool_result_cache_ttl_seconds
+    max_bytes = min(policy.max_bytes, CACHE_MAX_BYTES, active.script_result_preview_bytes)
     scope_bytes = json.dumps(
         [
             run.owner_id,

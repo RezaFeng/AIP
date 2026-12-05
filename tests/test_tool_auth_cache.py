@@ -26,7 +26,8 @@ from app.models.agent_session import AgentSession
 from app.models.base import Base
 from app.models.mcp_connection import McpConnection
 from app.models.tool import RunTool, UserTool, UserToolVersion
-from app.services.run_executor import AuthorizedToolsConfig, AuthorizedToolsMiddleware
+from app.services.run_execution_context import RunAuthorizationSnapshot, RunBudgets, RunContext
+from app.services.run_executor import AuthorizedToolsMiddleware
 from app.services.run_manager import claim_run, create_run
 from app.services.session_approval import allowed_session_tools, is_session_tool_allowed
 from app.services.tool_registry import get_tool_spec
@@ -143,15 +144,18 @@ def test_tool_call_reuses_verified_snapshot_without_full_catalog_or_duplicate_lo
             target_tool = next(tool for tool in tools if tool.name == f"user_tool_{items[0][0].id}_script_1")
             tool_specs = {tool.name: get_tool_spec(tool) for tool in tools if get_tool_spec(tool) is not None}
             middleware = AuthorizedToolsMiddleware(
-                AuthorizedToolsConfig(
-                    allowed_names={tool.name for tool in tools},
-                    sessions=sessions,
+                RunContext(
                     run_id=claimed.id,
-                    lease_token=claimed.lease_token,
                     owner_id=claimed.owner_id,
-                    tool_timeout_seconds=10,
-                    tool_specs=tool_specs,
+                    lease_token=claimed.lease_token,
+                    thread_id=claimed.thread_id or claimed.id,
+                    budgets=RunBudgets(tool_timeout_seconds=10),
+                    authorization=RunAuthorizationSnapshot(
+                        allowed_names=frozenset(tool.name for tool in tools),
+                        tool_specs=tool_specs,
+                    ),
                 ),
+                sessions=sessions,
             )
 
             async def call_target(req: ToolCallRequest) -> ToolMessage:

@@ -727,9 +727,9 @@ def test_invalid_template_syntax_is_a_publish_blocker_not_server_error(tmp_path,
 
 def test_managed_script_resources_reuses_content_hash_readonly_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """包资源按 content_hash 落成只读共享目录，后续调用直接复用且不重复读取资源存储。"""
-    from app.services import script_sandbox, skill_package_runtime
+    from app.services import skill_package_runtime
 
-    monkeypatch.setattr(script_sandbox, "SANDBOX_ROOT", tmp_path / "sandbox")
+    sandbox_dir = str(tmp_path / "sandbox")
 
     async def exercise() -> None:
         async with isolated(tmp_path, monkeypatch) as (client, sessions, _):
@@ -777,12 +777,12 @@ def test_managed_script_resources_reuses_content_hash_readonly_directory(tmp_pat
             async with sessions() as db:
                 tool = await db.scalar(select(UserTool))
                 version = await db.scalar(select(UserToolVersion))
-                first = await managed_script_resources(db, "cached-run", 1, tool, version)
+                first = await managed_script_resources(db, "cached-run", 1, tool, version, sandbox_storage_dir=sandbox_dir)
                 first_reads = reads
                 assert first_reads >= 3
                 assert first["package_dir"].is_dir()
                 assert (first["package_dir"] / "references/data.txt").read_bytes() == b"hello"
-                second = await managed_script_resources(db, "cached-run", 1, tool, version)
+                second = await managed_script_resources(db, "cached-run", 1, tool, version, sandbox_storage_dir=sandbox_dir)
                 assert second["package_dir"] == first["package_dir"]
                 assert reads == first_reads
 

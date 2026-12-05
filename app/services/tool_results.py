@@ -13,9 +13,9 @@ from langchain_core.tools import ToolException, tool
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_config
 from app.core.enums.tool import ToolKind, ToolResultDelivery, ToolResultScope
 from app.core.enums.artifact import ArtifactState
+from app.core.settings import AppSettings
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.services.artifact_store import artifact_root, can_access_result_source, stage_generated_artifact
@@ -52,18 +52,19 @@ def bounded_preview(value, max_bytes: int):
     return preview
 
 
-def _result_limits(tool_kind: str | None) -> tuple[int, int]:
+def _result_limits(tool_kind: str | None, settings: AppSettings | None = None) -> tuple[int, int]:
     """按来源返回留存和预览字节预算，历史结果沿用 MCP 限制。"""
-    config = get_config()
+    active = settings if settings is not None else AppSettings()
     if tool_kind == ToolKind.SCRIPT:
-        return config.SCRIPT_RESULT_MAX_BYTES, config.SCRIPT_RESULT_PREVIEW_BYTES
-    return config.MCP_RESULT_MAX_BYTES, config.MCP_RESULT_PREVIEW_BYTES
+        return active.run.script_result_max_bytes, active.run.script_result_preview_bytes
+    return active.mcp.result_max_bytes, active.mcp.result_preview_bytes
 
 
 async def deliver_large_result(payload, data: bytes, context: ToolContext, *, source: dict, notice: str) -> str:
     """保存已确认成功的大 JSON，存储失败只改变结果交付状态。"""
+    active = getattr(context, "settings", None) or AppSettings()
     tool_kind = source["tool_kind"]
-    max_bytes, preview_bytes = _result_limits(tool_kind)
+    max_bytes, preview_bytes = _result_limits(tool_kind, active)
     result = {
         "operation_succeeded": True,
         "delivery": ToolResultDelivery.UNAVAILABLE,
@@ -112,8 +113,9 @@ async def deliver_large_result(payload, data: bytes, context: ToolContext, *, so
 
 async def deliver_script_result(text: str, context: ToolContext, *, tool_id: int | None, tool_name: str, skill_id: int | None = None) -> str:
     """保留脚本小 JSON 协议，并为大 JSON 提供私有快照。"""
+    active = getattr(context, "settings", None) or AppSettings()
     data = text.encode(errors="backslashreplace")
-    if len(data) <= get_config().SCRIPT_RESULT_PREVIEW_BYTES:
+    if len(data) <= active.run.script_result_preview_bytes:
         return data.decode()
     source = {
         "tool_kind": ToolKind.SCRIPT,
@@ -161,7 +163,16 @@ async def _readable_result(db: AsyncSession, item: Artifact | None, owner_id: in
     )
 
 
-async def read_result_page(db: AsyncSession, artifact_id: str, owner_id: int, *, offset=0, expected_sha256=None, run_id=None):
+async def read_result_page(
+    db: AsyncSession,
+    artifact_id: str,
+    owner_id: int,
+    *,
+    offset=0,
+    expected_sha256=None,
+    run_id=None,
+    settings: AppSettings | None = None,
+):
     """逐页校验同一不可变快照，按 Unicode 字符返回 JSON 文本片段。"""
     if type(offset) is not int or offset < 0:
         raise ValueError("结果偏移无效")
@@ -171,7 +182,7 @@ async def read_result_page(db: AsyncSession, artifact_id: str, owner_id: int, *,
     digest = item.sha256
     if expected_sha256 is not None and expected_sha256 != digest:
         raise ValueError("结果摘要不匹配，请重新获取引用")
-    max_bytes, preview_bytes = _result_limits(item.tool_result.get("tool_kind"))
+    max_bytes, preview_bytes = _result_limits(item.tool_result.get("tool_kind"), settings)
     try:
         content = await read_blob(artifact_root(), item.storage_key, max_bytes=max_bytes)
     except Exception:
@@ -211,7 +222,14 @@ def result_reader_tool(context: ToolContext):
         async with context.sessions() as db:
             await context.require_active(db, enabled=lambda run: True)
             try:
-                result = await read_result_page(db, artifact_id, context.owner_id, offset=offset, run_id=context.run_id)
+                result = await read_result_page(
+                    db,
+                    artifact_id,
+                    context.owner_id,
+                    offset=offset,
+                    run_id=context.run_id,
+                    settings=getattr(context, "settings", None),
+                )
             except ValueError as exc:
                 raise ToolException(str(exc) + "；请核对结果引用，不要重复执行原工具。") from None
             db.expire_all()

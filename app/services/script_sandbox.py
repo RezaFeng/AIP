@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from app.core.enums.run import RunCallFailure
 from app.core.enums.tool import ScriptLanguage
+from app.core.settings import ScriptSandboxSettings, resolve_sandbox_root
 from app.services.tool_resources import (
     SandboxConfigurationError,
     SandboxExecutionError,
@@ -25,11 +26,6 @@ from app.services.tool_resources import (
     resource_labels,
     was_oom_killed,
 )
-from app.core.config import get_config
-
-SANDBOX_ROOT = Path(get_config().SCRIPT_SANDBOX_STORAGE_DIR).expanduser()
-if not SANDBOX_ROOT.is_absolute():
-    SANDBOX_ROOT = Path(__file__).resolve().parents[2] / SANDBOX_ROOT
 
 
 @dataclass(frozen=True)
@@ -113,11 +109,12 @@ async def _execute_container_script(
     *,
     args: list[str] | None = None,
     allow_plain_output: bool = False,
+    settings: ScriptSandboxSettings | None = None,
 ) -> str:
     """拉起无网络、只读、非特权容器执行脚本并解析有界 JSON 结果。"""
-    config = get_config()
+    active = settings if settings is not None else ScriptSandboxSettings()
     container_name = f"yp-tool-{uuid4().hex}"
-    image = environment.image if environment is not None else config.SCRIPT_SANDBOX_IMAGE
+    image = environment.image if environment is not None else active.image
     cli_args = list(args or ())
     interpreter = (
         [ScriptLanguage.PYTHON, "-B", f"/app/{filename}", *cli_args]
@@ -160,14 +157,14 @@ async def _execute_container_script(
         "--read-only",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
-        f"--pids-limit={config.SCRIPT_SANDBOX_PIDS_LIMIT}",
-        f"--memory={config.SCRIPT_SANDBOX_MEMORY_MIB}m",
-        f"--memory-swap={config.SCRIPT_SANDBOX_MEMORY_MIB}m",
-        f"--cpus={config.SCRIPT_SANDBOX_CPUS}",
+        f"--pids-limit={active.pids_limit}",
+        f"--memory={active.memory_mib}m",
+        f"--memory-swap={active.memory_mib}m",
+        f"--cpus={active.cpus}",
         "--user=65534:65534",
-        f"--tmpfs=/tmp:rw,nosuid,nodev,size={config.SCRIPT_SANDBOX_TMPFS_MIB}m",
+        f"--tmpfs=/tmp:rw,nosuid,nodev,size={active.tmpfs_mib}m",
         "--ulimit",
-        f"nofile={config.SCRIPT_SANDBOX_NOFILE_LIMIT}:{config.SCRIPT_SANDBOX_NOFILE_LIMIT}",
+        f"nofile={active.nofile_limit}:{active.nofile_limit}",
         "--mount",
         mount,
         "--workdir=/app",
@@ -242,8 +239,10 @@ async def run_script(
     allow_plain_output: bool = False,
     max_package_files: int = 128,
     max_package_bytes: int = 10 * 1024 * 1024,
+    settings: ScriptSandboxSettings | None = None,
 ) -> str:
     """在无网络、只读、非特权容器中执行脚本并返回有界 JSON 结果。"""
+    active = settings if settings is not None else ScriptSandboxSettings()
     if language not in ScriptLanguage or timeout_seconds <= 0:
         raise ValueError("脚本运行配置无效")
     if args is not None:
@@ -264,8 +263,10 @@ async def run_script(
             environment,
             args=args,
             allow_plain_output=allow_plain_output,
+            settings=active,
         )
-    async with async_managed_workspace(SANDBOX_ROOT, "run-", timeout_seconds) as directory:
+    sandbox_root = resolve_sandbox_root(active.storage_dir)
+    async with async_managed_workspace(sandbox_root, "run-", timeout_seconds) as directory:
         filename, mount = await asyncio.to_thread(
             _prepare_script_workspace,
             directory,
@@ -285,4 +286,5 @@ async def run_script(
             environment,
             args=args,
             allow_plain_output=allow_plain_output,
+            settings=active,
         )

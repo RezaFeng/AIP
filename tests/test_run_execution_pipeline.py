@@ -19,10 +19,12 @@ from app.models.agent_run import AgentRun
 from app.models.base import Base
 from app.services.run_call_failures import ToolExecutionError
 from app.services.run_execution_context import (
-    AuthorizedToolsConfig,
     FinalizeCheckResult,
     LoopOutcome,
     PostTurnDecision,
+    RunAuthorizationSnapshot,
+    RunBudgets,
+    RunContext,
     RunExecutionContext,
 )
 from app.services.run_executor import (
@@ -73,56 +75,58 @@ def _make_context(sessions, run: AgentRun, lease_token: str) -> RunExecutionCont
     """构造最小化可测 RunExecutionContext。"""
     model = SimpleNamespace(ainvoke=AsyncMock())
     runtime_config = RuntimeRunConfig.from_run(run, [], context_window=8192, model_name="m", model_external_id="m")
-    return RunExecutionContext(
-        sessions=sessions,
+    context = RunContext(
         run_id=run.id,
-        run=run,
+        owner_id=run.owner_id,
         lease_token=lease_token,
         thread_id=run.thread_id or run.id,
+        session_id=run.session_id,
+        agent_id=run.agent_id,
+        budgets=RunBudgets(tool_timeout_seconds=run.tool_timeout_seconds),
+    )
+    return RunExecutionContext(
+        context=context,
+        sessions=sessions,
+        run=run,
         model=model,
         catalog_model=None,
         tools=[],
         interrupt_on={},
-        deferred_tools={},
-        aliases={},
         skill_files={},
         approval=None,
         denied_names=set(),
         original_calls=set(),
         session_allowed_names=set(),
-        knowledge_scope="",
         knowledge_question="hello",
-        strict_knowledge=False,
-        workspace_thread_id=None,
         required_report_ids=[],
         required_artifact_suffixes=None,
         input_content="hello",
         runtime_config=runtime_config,
         resume=False,
         resolve_tools=None,
-        lease_seconds=30,
-        poll_seconds=5,
-        timeout_seconds=None,
     )
 
 
-def test_authorized_tools_config_initializes_middleware_cleanly(tmp_path: Path) -> None:
-    """AuthorizedToolsConfig 参数对象替代长参数列表并保持默认值契约。"""
+def test_run_context_initializes_middleware_cleanly(tmp_path: Path) -> None:
+    """RunContext 替代长参数列表并保持不可变与默认值契约。"""
 
     async def exercise() -> None:
         engine, sessions, run_id = await _init_db(tmp_path, "cfg.db")
         try:
             async with sessions.begin() as db:
                 claimed = await claim_run(db, run_id)
-            config = AuthorizedToolsConfig(
-                allowed_names={"t1"},
-                sessions=sessions,
+            context = RunContext(
                 run_id=claimed.id,
+                owner_id=claimed.owner_id,
                 lease_token=claimed.lease_token,
-                tool_timeout_seconds=15,
-                tool_aliases={"alias_t1": "t1", "ignored": "missing"},
+                thread_id=claimed.thread_id or claimed.id,
+                budgets=RunBudgets(tool_timeout_seconds=15),
+                authorization=RunAuthorizationSnapshot(
+                    allowed_names=frozenset({"t1"}),
+                    tool_aliases={"alias_t1": "t1", "ignored": "missing"},
+                ),
             )
-            middleware = AuthorizedToolsMiddleware(config)
+            middleware = AuthorizedToolsMiddleware(context, sessions=sessions)
             assert middleware.allowed_names == frozenset({"t1"})
             assert middleware.tool_aliases == {"alias_t1": "t1"}
             assert middleware.tool_timeout_seconds == 15

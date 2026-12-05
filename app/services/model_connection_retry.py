@@ -23,12 +23,11 @@ from openai import APITimeoutError as OpenAITimeoutError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.config import get_config
 from app.core.enums.model import UpstreamRetryOperation
 from app.core.enums.run import RunEventType, RunModelAttemptStatus
 from app.services.model_adapter import classify_model_failure
 from app.services.provider_retry_cooldown import claim_recovery_probe, finish_recovery_probe, open_cooldown
-from app.services.retry_policy import RETRYABLE_HTTP_STATUSES, retry_after_seconds, retry_delay_seconds
+from app.services.retry_policy import RETRYABLE_HTTP_STATUSES, retry_after_seconds, retry_delay_seconds as calculate_retry_delay_seconds
 from app.services.run_manager import RunConflictError, append_model_attempt, reserve_model_call
 
 ResultT = TypeVar("ResultT")
@@ -120,9 +119,10 @@ async def invoke_model_with_connection_retry(
     operation: UpstreamRetryOperation = UpstreamRetryOperation.CHAT,
     reported_usage: Callable[[ResultT], tuple[int | None, int | None, int | None]] | None = None,
     estimated_input_tokens: int | None = None,
+    max_retries: int = 1,
+    retry_delay_seconds: float = 1.0,
 ) -> ResultT:
     """在原时限与重试窗口内恢复短暂故障，每次尝试重新核对租约和预算。"""
-    config = get_config()
     attempt = 1
     loop = asyncio.get_running_loop()
     retry_until = loop.time() + MODEL_RETRY_WINDOW_SECONDS
@@ -195,10 +195,10 @@ async def invoke_model_with_connection_retry(
                 if fault is None:
                     raise
                 hint, status = fault
-                delay = max(hint, retry_delay_seconds(attempt, config.AGENT_MODEL_CONNECTION_RETRY_DELAY_SECONDS))
+                delay = max(hint, calculate_retry_delay_seconds(attempt, retry_delay_seconds))
                 now = loop.time()
                 retry_allowed = (
-                    attempt <= config.AGENT_MODEL_CONNECTION_MAX_RETRIES
+                    attempt <= max_retries
                     and now + delay < retry_until
                     and (deadline is None or hint == 0 or now + delay < deadline)
                     and (probe is None or status is None)

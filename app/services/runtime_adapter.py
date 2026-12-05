@@ -23,7 +23,6 @@ from langgraph.types import Command
 
 from app.services.context_budget import count_context_tokens, estimate_context_budget
 from langchain_core.exceptions import ContextOverflowError
-from app.core.config import get_config
 from app.core.enums.run import RunCallKind
 from app.core.enums.knowledge import KnowledgeAnswerMode
 from app.services.knowledge_policy import knowledge_answer_rules
@@ -157,6 +156,7 @@ class RuntimeRunConfig:
     knowledge_scope: str = ""
     tool_prompt_fragments: tuple[str, ...] = ()
     has_knowledge_tool: bool = False
+    recursion_limit: int = 9999
 
     @classmethod
     def from_run(
@@ -168,6 +168,7 @@ class RuntimeRunConfig:
         model_name: str | None = None,
         model_external_id: str | None = None,
         knowledge_scope: str = "",
+        recursion_limit: int = 9999,
     ) -> "RuntimeRunConfig":
         """从已领取的运行和工具集合构建固定的编排配置。"""
         fragments: list[str] = []
@@ -193,6 +194,7 @@ class RuntimeRunConfig:
             knowledge_scope,
             tuple(fragments),
             has_knowledge_tool,
+            recursion_limit,
         )
 
     def input_budget(self) -> int | None:
@@ -221,7 +223,7 @@ class RuntimeRunConfig:
     def graph_config(self) -> dict:
         """返回包含检查点线程和运行元数据的图配置。"""
         return {
-            "recursion_limit": get_config().RUNTIME_RECURSION_LIMIT,
+            "recursion_limit": self.recursion_limit,
             "configurable": {
                 "thread_id": self.thread_id,
             },

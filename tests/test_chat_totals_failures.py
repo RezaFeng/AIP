@@ -25,7 +25,8 @@ from app.models.agent_run_message import AgentRunMessage
 from app.models.base import Base, shanghai_now
 from app.services.run_call_failures import ToolExecutionError, call_failure_message, tool_exception_failure, tool_result_failure
 from app.services.run_calls import load_run_calls
-from app.services.run_executor import AuthorizedToolsConfig, AuthorizedToolsMiddleware, ToolExecutionTimeoutError
+from app.services.run_execution_context import RunAuthorizationSnapshot, RunBudgets, RunContext
+from app.services.run_executor import AuthorizedToolsMiddleware, ToolExecutionTimeoutError
 from app.services.run_manager import append_tool_event, claim_run, create_run
 from app.services import run_presentation
 from app.services.run_presentation import load_session_metrics
@@ -100,14 +101,18 @@ def test_failure_event_and_summary_roundtrip(tmp_path: Path, mode: str) -> None:
                 }
             )
             middleware = AuthorizedToolsMiddleware(
-                AuthorizedToolsConfig(
-                    allowed_names={"fixture_tool"},
-                    sessions=sessions,
+                RunContext(
                     run_id=run.id,
+                    owner_id=run.owner_id,
                     lease_token=claimed.lease_token,
-                    tool_timeout_seconds=1,
-                    tool_specs=specs,
+                    thread_id=run.thread_id or run.id,
+                    budgets=RunBudgets(tool_timeout_seconds=1),
+                    authorization=RunAuthorizationSnapshot(
+                        allowed_names=frozenset({"fixture_tool"}),
+                        tool_specs=specs,
+                    ),
                 ),
+                sessions=sessions,
             )
             payload = {
                 "error": "script_input_rejected" if mode == "script-rejected" else "invalid_tool_arguments",

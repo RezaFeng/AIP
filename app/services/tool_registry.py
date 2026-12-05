@@ -7,11 +7,13 @@
 
 import re
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
 from langchain_core.tools import BaseTool
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.core.settings import AppSettings
 
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunCallKind, RunState
@@ -34,6 +36,7 @@ class ToolContext:
     run_id: str
     owner_id: int
     lease_token: str
+    settings: AppSettings = field(default_factory=AppSettings)
 
     async def require_active(self, db: AsyncSession, *, enabled: Callable[[AgentRun], bool]) -> AgentRun:
         """每次工具调用重新核对租约、用户、模型和当前功能开关。"""
@@ -102,6 +105,7 @@ class ToolSourceContext:
     mcp_provider: Any = None
     model: ModelCatalog | None = None
     code_sandbox_backend: Any = None
+    settings: AppSettings = field(default_factory=AppSettings)
 
 
 @dataclass(frozen=True)
@@ -200,12 +204,19 @@ class ToolRegistry:
             raise ValueError("写工具必须经过审批，或仅暂存并具备幂等策略")
         self._specs[spec.name] = spec
 
-    async def resolve(self, db: AsyncSession, run: AgentRun, sessions: async_sessionmaker[AsyncSession]) -> tuple[list[BaseTool], dict[str, bool]]:
+    async def resolve(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        sessions: async_sessionmaker[AsyncSession],
+        *,
+        settings: AppSettings | None = None,
+    ) -> tuple[list[BaseTool], dict[str, bool]]:
         """仅实例化当前运行获准使用的工具，挂载规格元数据并返回审批配置。"""
         selected = [spec for spec in self._specs.values() if spec.enabled(run)]
         if not selected:
             return [], {}
-        context = ToolContext(sessions, run.id, run.owner_id, run.lease_token)
+        context = ToolContext(sessions, run.id, run.owner_id, run.lease_token, settings=settings if settings is not None else AppSettings())
         active_required = [spec for spec in selected if spec.require_active_on_resolve]
         if active_required:
             await context.require_active(db, enabled=lambda current: all(spec.enabled(current) for spec in active_required))

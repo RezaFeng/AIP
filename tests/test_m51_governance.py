@@ -974,8 +974,14 @@ async def exercise():
                 print("READY", flush=True)
                 await asyncio.Event().wait()
     else:
-        script_sandbox.SANDBOX_ROOT = Path(os.environ["YPOINT_KILL_ROOT"]) / ".run-private" / "tool-sandbox"
-        await script_sandbox.run_script("python", "import time; time.sleep(60)", {}, 60)
+        from app.core.settings import ScriptSandboxSettings
+        await script_sandbox.run_script(
+            "python",
+            "import time; time.sleep(60)",
+            {},
+            60,
+            settings=ScriptSandboxSettings(storage_dir=str(Path(os.environ["YPOINT_KILL_ROOT"]) / ".run-private" / "tool-sandbox")),
+        )
 asyncio.run(exercise())
 """
     env = {

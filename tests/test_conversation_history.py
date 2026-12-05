@@ -16,7 +16,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models.admin import Admin
 from app.models.base import Base
-from app.services.run_executor import AuthorizedToolsConfig, AuthorizedToolsMiddleware
+from app.services.run_execution_context import RunBudgets, RunContext
+from app.services.run_executor import AuthorizedToolsMiddleware
 from app.services.run_manager import claim_run, create_run
 
 
@@ -44,13 +45,14 @@ def test_history_long_line_is_paged_without_losing_source(tmp_path: Path) -> Non
                 run = await create_run(db, 1, max_tool_calls=30)
                 run = await claim_run(db, run.id)
             middleware = AuthorizedToolsMiddleware(
-                AuthorizedToolsConfig(
-                    allowed_names=set(),
-                    sessions=sessions,
+                RunContext(
                     run_id=run.id,
+                    owner_id=run.owner_id,
                     lease_token=run.lease_token,
-                    tool_timeout_seconds=30,
+                    thread_id=run.thread_id or run.id,
+                    budgets=RunBudgets(tool_timeout_seconds=30),
                 ),
+                sessions=sessions,
             )
             offset = 0
             recovered = []

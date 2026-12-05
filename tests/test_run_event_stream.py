@@ -26,10 +26,8 @@ from app.services.run_executor import _stream_model_text
 from app.services.run_manager import claim_run, complete_run, create_run, get_event_seq, replay_events
 
 
-def test_stream_buffer_coalesces_deltas_and_bounds_chunks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_stream_buffer_coalesces_deltas_and_bounds_chunks(tmp_path: Path) -> None:
     """相邻同类型文本与思考分片在窗口内合并批量落库，且超长内容自动按 2048 切分。"""
-    monkeypatch.setattr(get_config(), "RUN_STREAM_FLUSH_INTERVAL_MS", 500)
-    monkeypatch.setattr(get_config(), "RUN_STREAM_FLUSH_MAX_CHARS", 2048)
 
     async def exercise() -> None:
         """在隔离库中运行分片合并与长文本切分场景。"""
@@ -81,7 +79,15 @@ def test_stream_buffer_coalesces_deltas_and_bounds_chunks(tmp_path: Path, monkey
                     )
                     yield ("updates", {"model": {}})
 
-            await _stream_model_text(Runtime(), {}, sessions, run.id, token)
+            await _stream_model_text(
+                Runtime(),
+                {},
+                sessions,
+                run.id,
+                token,
+                flush_interval_ms=500,
+                flush_max_chars=2048,
+            )
             async with sessions.begin() as db:
                 await complete_run(db, run.id, token, checkpoint_id="cp-1")
             async with sessions() as db:
@@ -101,10 +107,8 @@ def test_stream_buffer_coalesces_deltas_and_bounds_chunks(tmp_path: Path, monkey
     asyncio.run(exercise())
 
 
-def test_stream_buffer_flushes_on_interval_and_cancellation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_stream_buffer_flushes_on_interval_and_cancellation(tmp_path: Path) -> None:
     """时间窗口到期会在等待下一分片时主动刷盘，取消前已产生片段不丢失。"""
-    monkeypatch.setattr(get_config(), "RUN_STREAM_FLUSH_INTERVAL_MS", 50)
-    monkeypatch.setattr(get_config(), "RUN_STREAM_FLUSH_MAX_CHARS", 2048)
 
     async def exercise() -> None:
         """测试定时自动刷盘与任务取消时的兜底刷盘。"""
@@ -130,7 +134,17 @@ def test_stream_buffer_flushes_on_interval_and_cancellation(tmp_path: Path, monk
                     second_emitted.set()
                     await asyncio.sleep(10)
 
-            task = asyncio.create_task(_stream_model_text(SlowRuntime(), {}, sessions, run.id, token))
+            task = asyncio.create_task(
+                _stream_model_text(
+                    SlowRuntime(),
+                    {},
+                    sessions,
+                    run.id,
+                    token,
+                    flush_interval_ms=50,
+                    flush_max_chars=2048,
+                ),
+            )
             await asyncio.sleep(0.1)
             async with sessions() as db:
                 early = [
@@ -259,9 +273,8 @@ def test_run_event_notifier_redis_pubsub_and_fallback(monkeypatch: pytest.Monkey
 
     async def exercise() -> None:
         """分别验证关闭 Redis、正常 Pub/Sub 唤醒以及连接异常降级。"""
-        monkeypatch.setattr(get_config(), "REDIS_ENABLED", False)
-        await notify_run_event("run-off", 3)
-        async with RunEventSubscription("run-off") as sub:
+        await notify_run_event("run-off", 3, redis_enabled=False)
+        async with RunEventSubscription("run-off", redis_enabled=False) as sub:
             woke = await sub.wait(timeout=0.03)
             assert woke is False
 
@@ -271,18 +284,17 @@ def test_run_event_notifier_redis_pubsub_and_fallback(monkeypatch: pytest.Monkey
             """返回内存 Redis 替身。"""
             return fake
 
-        monkeypatch.setattr(get_config(), "REDIS_ENABLED", True)
         monkeypatch.setattr(stream_module, "get_redis_pool", fake_pool)
 
-        async with RunEventSubscription("run-live") as sub:
-            await notify_run_event("run-live", 5)
+        async with RunEventSubscription("run-live", redis_enabled=True) as sub:
+            await notify_run_event("run-live", 5, redis_enabled=True)
             assert fake.published == [(run_event_channel("run-live"), "5")]
             woke = await sub.wait(timeout=1.0)
             assert woke is True
 
         fake.fail = True
-        await notify_run_event("run-live", 6)
-        async with RunEventSubscription("run-live") as broken_sub:
+        await notify_run_event("run-live", 6, redis_enabled=True)
+        async with RunEventSubscription("run-live", redis_enabled=True) as broken_sub:
             assert await broken_sub.wait(timeout=0.03) is False
 
     asyncio.run(exercise())

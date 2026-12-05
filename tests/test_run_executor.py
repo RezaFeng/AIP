@@ -32,6 +32,7 @@ from app.api.v1.runs import stream_events
 from app.core.config import get_config
 from app.core.enums.common import UserRole
 from app.core.enums.run import RunEventType, RunModelFailureReason, RunRuntimeFailureReason, RunState, RunTimeoutReason
+from app.core.settings import AppSettings, RunRuntimeSettings
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app
@@ -56,7 +57,8 @@ from app.services.code_sandbox import CodeOutputFile
 from tests.artifact_fixtures import StaticCodeSandbox, build_docx_bytes, build_pdf_bytes, build_pptx_bytes, build_xlsx_bytes
 from app.services.message_attachments import load_message_artifacts
 from app.services.run_dispatcher import dispatch_next_run, dispatch_run
-from app.services.run_executor import _approval_actions, execute_text_run
+from app.services.run_execution_context import RunBudgets, RunContext
+from app.services.run_executor import AuthorizedToolsMiddleware, _approval_actions, execute_text_run
 from app.services.run_manager import (
     RunConflictError,
     RunNotFoundError,
@@ -3807,8 +3809,7 @@ def test_configurable_model_and_execution_deadlines(tmp_path: Path, monkeypatch:
     """各次调用独立计时，旧整轮配置不再中断正常长任务，显式内部保护仍可取消。"""
     monkeypatch.setenv("RUN_EXECUTION_TIMEOUT_SECONDS", "1")
     assert "RUN_EXECUTION_TIMEOUT_SECONDS" not in type(get_config()).model_fields
-    if scenario == "step_limit":
-        monkeypatch.setattr(get_config(), "RUNTIME_RECURSION_LIMIT", 2)
+    step_settings = AppSettings(run=RunRuntimeSettings(recursion_limit=2)) if scenario == "step_limit" else None
 
     class DelayedModel(ScriptedModel):
         """用固定延迟模拟真实模型等待，不访问外部服务。"""
@@ -3870,6 +3871,7 @@ def test_configurable_model_and_execution_deadlines(tmp_path: Path, monkeypatch:
                 timeout_seconds=1 if scenario == "execution_timeout" else None,
                 lease_seconds=2,
                 poll_seconds=0.05,
+                settings=step_settings,
             )
             if scenario == "multiple_calls":
                 assert result.state == "completed", result.failure_code
@@ -4333,6 +4335,7 @@ def test_model_call_diagnostics_after_successful_tools(tmp_path: Path, monkeypat
                 tmp_path / "checkpoints.db",
                 resolve_tools=resolve_tools,
                 poll_seconds=0.05,
+                settings=AppSettings(run=RunRuntimeSettings(model_retry_max_attempts=0)),
             )
             assert result.model_call_count == 4 and result.tool_call_count == 3
             async with sessions() as db:
@@ -4443,7 +4446,21 @@ def test_parallel_tools_are_scheduled_within_capacity(
                     AIMessage(content="读取完成"),
                 ],
             )
-            result = await execute_text_run(sessions, run.id, model, tmp_path / "checkpoints.db", resolve_tools=resolve_tools, poll_seconds=0.05)
+            result = await execute_text_run(
+                sessions,
+                run.id,
+                model,
+                tmp_path / "checkpoints.db",
+                resolve_tools=resolve_tools,
+                poll_seconds=0.05,
+                settings=AppSettings(
+                    run=RunRuntimeSettings(
+                        tool_call_global_limit=limits[0],
+                        tool_call_user_limit=limits[1],
+                        tool_call_run_limit=limits[2],
+                    ),
+                ),
+            )
             assert result.state == RunState.COMPLETED, result.failure_code
             assert result.tool_call_count == parallel_count and result.model_call_count == 2
             assert 1 <= peak <= min(limits) and active == 0
@@ -4575,6 +4592,12 @@ def test_connection_retry_preserves_tools_and_model_budget(tmp_path: Path, monke
                 ),
                 AIMessage(content="审核完成"),
             ]
+            retry_settings = AppSettings(
+                run=RunRuntimeSettings(
+                    model_retry_max_attempts=0 if outcome == "disabled" else 1,
+                    model_retry_delay_seconds=2 if outcome in {"deadline", "cancelled"} else 0,
+                ),
+            )
             task = asyncio.create_task(
                 execute_text_run(
                     sessions,
@@ -4583,6 +4606,7 @@ def test_connection_retry_preserves_tools_and_model_budget(tmp_path: Path, monke
                     tmp_path / "checkpoints.db",
                     resolve_tools=resolve_tools,
                     poll_seconds=0.05,
+                    settings=retry_settings,
                 ),
             )
             if outcome == "cancelled":
@@ -4665,14 +4689,15 @@ def test_history_read_rejects_unscoped_paths(requested: str, files: dict | None)
         """在数据库和文件处理前验证拒绝结果，不能调用底层读取器。"""
         sessions = AsyncMock()
         handler = AsyncMock()
-        middleware = run_executor_module.AuthorizedToolsMiddleware(
-            run_executor_module.AuthorizedToolsConfig(
-                allowed_names=set(),
-                sessions=sessions,
+        middleware = AuthorizedToolsMiddleware(
+            RunContext(
                 run_id="test-run",
+                owner_id=1,
                 lease_token="lease",
-                tool_timeout_seconds=30,
+                thread_id="test-thread",
+                budgets=RunBudgets(tool_timeout_seconds=30),
             ),
+            sessions=sessions,
         )
         result = await middleware._execute_authorized_tool_call(
             ToolCallRequest(

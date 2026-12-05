@@ -16,6 +16,7 @@ from sqlalchemy.orm import aliased
 from sqlalchemy.sql import ColumnElement
 
 from app.core.enums.run import ApprovalState, RunState
+from app.core.settings import AppSettings
 from app.models.admin import Admin
 from app.models.agent_run import AgentRun
 from app.models.base import shanghai_now
@@ -227,6 +228,7 @@ async def dispatch_run(
     lease_seconds: int = 30,
     poll_seconds: float = 5,
     mcp_worker_id: str | None = None,
+    settings: AppSettings | None = None,
 ) -> AgentRun | None:
     """原子领取或恢复指定运行，由数据库租约解决跨进程竞争。"""
     try:
@@ -242,6 +244,7 @@ async def dispatch_run(
             lease_seconds=lease_seconds,
             poll_seconds=poll_seconds,
             mcp_worker_id=mcp_worker_id,
+            settings=settings,
         )
     except RunConflictError:
         return None
@@ -257,6 +260,7 @@ async def dispatch_next_run(
     lease_seconds: int = 30,
     poll_seconds: float = 5,
     mcp_worker_id: str | None = None,
+    settings: AppSettings | None = None,
 ) -> AgentRun | None:
     """扫描并执行一个待处理运行。"""
     candidate = await find_next_run(sessions, include_approved=resolve_tools is not None, mcp_worker_id=mcp_worker_id)
@@ -272,4 +276,5 @@ async def dispatch_next_run(
         lease_seconds=lease_seconds,
         poll_seconds=poll_seconds,
         mcp_worker_id=mcp_worker_id,
+        settings=settings,
     )

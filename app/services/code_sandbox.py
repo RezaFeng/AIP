@@ -11,10 +11,9 @@ from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
 
-from app.core.config import get_config
 from app.core.enums.run import RunCallFailure
+from app.core.settings import CodeSandboxSettings, resolve_sandbox_root
 from app.services.artifact_store import MAX_FILES, MAX_GENERATED_FILE_BYTES
-from app.services.script_sandbox import SANDBOX_ROOT
 from app.services.tool_resources import (
     SandboxConfigurationError,
     SandboxExecutionError,
@@ -131,6 +130,10 @@ def _collect_output_files(output_dir: Path) -> list[CodeOutputFile]:
 class DockerCodeSandbox:
     """基于无网络只读 Docker 容器的无状态 Python 沙箱实现。"""
 
+    def __init__(self, settings: CodeSandboxSettings | None = None) -> None:
+        """固定单次代码沙箱镜像与容器资源配额。"""
+        self._settings = settings if settings is not None else CodeSandboxSettings()
+
     async def execute(
         self,
         code: str,
@@ -147,9 +150,10 @@ class DockerCodeSandbox:
         if timeout_seconds <= 0:
             raise ValueError("代码执行超时配置无效")
 
-        config = get_config()
-        image = config.CODE_SANDBOX_IMAGE
-        async with async_managed_workspace(SANDBOX_ROOT, "code-", timeout_seconds) as directory:
+        settings = self._settings
+        image = settings.image
+        sandbox_root = resolve_sandbox_root(settings.storage_dir)
+        async with async_managed_workspace(sandbox_root, "code-", timeout_seconds) as directory:
             script_mount, input_mount, output_mount = await asyncio.to_thread(
                 _prepare_code_workspace,
                 directory,
@@ -173,15 +177,15 @@ class DockerCodeSandbox:
                 "--read-only",
                 "--cap-drop=ALL",
                 "--security-opt=no-new-privileges",
-                f"--pids-limit={config.CODE_SANDBOX_PIDS_LIMIT}",
-                f"--memory={config.CODE_SANDBOX_MEMORY_MIB}m",
-                f"--memory-swap={config.CODE_SANDBOX_MEMORY_MIB}m",
-                f"--cpus={config.CODE_SANDBOX_CPUS}",
+                f"--pids-limit={settings.pids_limit}",
+                f"--memory={settings.memory_mib}m",
+                f"--memory-swap={settings.memory_mib}m",
+                f"--cpus={settings.cpus}",
                 "--user=65534:65534",
-                f"--tmpfs=/tmp:rw,nosuid,nodev,size={config.CODE_SANDBOX_TMPFS_MIB}m",
-                f"--tmpfs=/work:rw,nosuid,nodev,size={config.CODE_SANDBOX_TMPFS_MIB}m",
+                f"--tmpfs=/tmp:rw,nosuid,nodev,size={settings.tmpfs_mib}m",
+                f"--tmpfs=/work:rw,nosuid,nodev,size={settings.tmpfs_mib}m",
                 "--ulimit",
-                f"nofile={config.CODE_SANDBOX_NOFILE_LIMIT}:{config.CODE_SANDBOX_NOFILE_LIMIT}",
+                f"nofile={settings.nofile_limit}:{settings.nofile_limit}",
                 "--mount",
                 script_mount,
                 "--mount",

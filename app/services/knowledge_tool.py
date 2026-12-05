@@ -11,6 +11,7 @@ import json
 from langchain_core.tools import BaseTool, ToolException, tool
 from sqlalchemy import select
 
+from app.core.settings import AppSettings
 from app.services.call_timeouts import effective_tool_timeout
 from app.models.knowledge import RunKnowledgeBase
 from app.schemas.knowledge import KnowledgeSearchIn
@@ -34,7 +35,8 @@ def knowledge_search_tool(context: ToolContext) -> BaseTool:
             run = await context.require_active(db, enabled=lambda run: run.id == context.run_id)
             rows = (await db.scalars(select(RunKnowledgeBase).where(RunKnowledgeBase.run_id == context.run_id))).all()
         request = KnowledgeSearchIn(query=query, top_k=top_k)
-        async with asyncio.timeout(effective_tool_timeout(run.tool_timeout_seconds, tool_name="search_knowledge_base")):
+        settings = getattr(context, "settings", None) or AppSettings()
+        async with asyncio.timeout(effective_tool_timeout(run.tool_timeout_seconds, tool_name="search_knowledge_base", settings=settings)):
             result = await search_knowledge(
                 context.sessions,
                 context.owner_id,
@@ -58,8 +60,9 @@ def knowledge_context_tool(context: ToolContext) -> BaseTool:
         async with context.sessions() as db:
             run = await context.require_active(db, enabled=lambda run: run.id == context.run_id)
             rows = (await db.scalars(select(RunKnowledgeBase).where(RunKnowledgeBase.run_id == context.run_id))).all()
+        settings = getattr(context, "settings", None) or AppSettings()
         try:
-            async with asyncio.timeout(effective_tool_timeout(run.tool_timeout_seconds, tool_name="read_knowledge_context")):
+            async with asyncio.timeout(effective_tool_timeout(run.tool_timeout_seconds, tool_name="read_knowledge_context", settings=settings)):
                 result = await read_knowledge_chunk_context(
                     context.sessions,
                     context.owner_id,

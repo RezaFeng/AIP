@@ -17,6 +17,16 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.enums.mcp import McpToolSchemaMode
 from app.core.enums.knowledge import KnowledgeVectorBackend
+from app.core.settings import (
+    AppSettings,
+    ArtifactStorageSettings,
+    CodeSandboxSettings,
+    KnowledgeSettings,
+    McpSettings,
+    RunRuntimeSettings,
+    ScriptSandboxSettings,
+    WorkspaceSettings,
+)
 
 
 class Environment(str, Enum):
@@ -500,6 +510,165 @@ class BaseConfig(BaseSettings):
         if backend == "sqlite":
             return self.sqlite_async_url
         raise ValueError(f"Unsupported DB_BACKEND: {self.DB_BACKEND}")
+
+    def to_artifact_settings(self) -> ArtifactStorageSettings:
+        """导出不可变的附件与产物存储配置快照。"""
+        return ArtifactStorageSettings(
+            storage_dir=self.ARTIFACT_STORAGE_DIR,
+            retention_days=self.ARTIFACT_RETENTION_DAYS,
+            owner_max_bytes=self.ARTIFACT_OWNER_MAX_BYTES,
+            owner_max_files=self.ARTIFACT_OWNER_MAX_FILES,
+            require_malware_scan=self.ARTIFACT_REQUIRE_MALWARE_SCAN,
+            storage_backend=self.ARTIFACT_STORAGE_BACKEND,
+            s3_bucket=self.ARTIFACT_S3_BUCKET,
+            s3_prefix=self.ARTIFACT_S3_PREFIX,
+            s3_endpoint_url=self.ARTIFACT_S3_ENDPOINT_URL,
+            s3_region=self.ARTIFACT_S3_REGION,
+            s3_access_key_id=self.ARTIFACT_S3_ACCESS_KEY_ID,
+            s3_secret_access_key=self.ARTIFACT_S3_SECRET_ACCESS_KEY,
+            upload_max_bytes=self.ARTIFACT_UPLOAD_MAX_BYTES,
+            attachment_context_max_bytes=self.ATTACHMENT_CONTEXT_MAX_BYTES,
+            mcp_result_max_per_run=self.MCP_RESULT_MAX_PER_RUN,
+            is_dev=self.IS_DEV,
+        )
+
+    def to_script_sandbox_settings(self) -> ScriptSandboxSettings:
+        """导出不可变的受控脚本沙箱与依赖构建配置快照。"""
+        return ScriptSandboxSettings(
+            image=self.SCRIPT_SANDBOX_IMAGE,
+            storage_dir=self.SCRIPT_SANDBOX_STORAGE_DIR,
+            memory_mib=self.SCRIPT_SANDBOX_MEMORY_MIB,
+            cpus=self.SCRIPT_SANDBOX_CPUS,
+            pids_limit=self.SCRIPT_SANDBOX_PIDS_LIMIT,
+            tmpfs_mib=self.SCRIPT_SANDBOX_TMPFS_MIB,
+            nofile_limit=self.SCRIPT_SANDBOX_NOFILE_LIMIT,
+            execution_timeout_seconds=self.SCRIPT_EXECUTION_TIMEOUT_SECONDS,
+            test_timeout_seconds=self.SCRIPT_TEST_TIMEOUT_SECONDS,
+            dependency_allow_network=self.SCRIPT_DEPENDENCY_ALLOW_NETWORK,
+            dependency_index_url=self.SCRIPT_DEPENDENCY_INDEX_URL,
+            dependency_allowed_hosts=tuple(self.SCRIPT_DEPENDENCY_ALLOWED_HOSTS),
+            dependency_wheelhouse=self.SCRIPT_DEPENDENCY_WHEELHOUSE,
+            dependency_storage_dir=self.SCRIPT_DEPENDENCY_STORAGE_DIR,
+            dependency_build_timeout_seconds=self.SCRIPT_DEPENDENCY_BUILD_TIMEOUT_SECONDS,
+            package_proxy_file=self.SCRIPT_PACKAGE_PROXY_FILE,
+            storage_max_bytes=self.TOOL_STORAGE_MAX_BYTES,
+            storage_min_free_bytes=self.TOOL_STORAGE_MIN_FREE_BYTES,
+            resource_grace_seconds=self.TOOL_RESOURCE_GRACE_SECONDS,
+            resource_reconcile_seconds=self.TOOL_RESOURCE_RECONCILE_SECONDS,
+        )
+
+    def to_code_sandbox_settings(self) -> CodeSandboxSettings:
+        """导出不可变的内置 Python 代码沙箱配置快照。"""
+        return CodeSandboxSettings(
+            enabled=self.CODE_SANDBOX_ENABLED,
+            image=self.CODE_SANDBOX_IMAGE,
+            timeout_seconds=self.CODE_SANDBOX_TIMEOUT_SECONDS,
+            memory_mib=self.CODE_SANDBOX_MEMORY_MIB,
+            cpus=self.CODE_SANDBOX_CPUS,
+            pids_limit=self.CODE_SANDBOX_PIDS_LIMIT,
+            tmpfs_mib=self.CODE_SANDBOX_TMPFS_MIB,
+            nofile_limit=self.CODE_SANDBOX_NOFILE_LIMIT,
+            max_input_bytes=self.CODE_SANDBOX_MAX_INPUT_BYTES,
+            storage_dir=self.SCRIPT_SANDBOX_STORAGE_DIR,
+        )
+
+    def to_mcp_settings(self) -> McpSettings:
+        """导出不可变的 MCP 传输与安全策略配置快照。"""
+        return McpSettings(
+            tool_schema_mode=self.MCP_TOOL_SCHEMA_MODE,
+            connect_timeout_seconds=self.MCP_CONNECT_TIMEOUT_SECONDS,
+            discovery_timeout_seconds=self.MCP_DISCOVERY_TIMEOUT_SECONDS,
+            call_timeout_seconds=self.MCP_CALL_TIMEOUT_SECONDS,
+            discovery_max_tools=self.MCP_DISCOVERY_MAX_TOOLS,
+            discovery_max_bytes=self.MCP_DISCOVERY_MAX_BYTES,
+            force_approval=self.MCP_FORCE_APPROVAL,
+            response_max_bytes=self.MCP_RESPONSE_MAX_BYTES,
+            result_max_bytes=self.MCP_RESULT_MAX_BYTES,
+            result_preview_bytes=self.MCP_RESULT_PREVIEW_BYTES,
+            session_idle_seconds=self.MCP_SESSION_IDLE_SECONDS,
+            session_max_seconds=self.MCP_SESSION_MAX_SECONDS,
+            session_max_per_run=self.MCP_SESSION_MAX_PER_RUN,
+            session_max_per_worker=self.MCP_SESSION_MAX_PER_WORKER,
+            stdio_profiles={k: dict(v) for k, v in self.MCP_STDIO_PROFILES.items()},
+            session_allow_all=self.MCP_SESSION_ALLOW_ALL,
+            private_endpoints={k: tuple(v) for k, v in self.MCP_PRIVATE_ENDPOINTS.items()},
+            trusted_read_endpoints=tuple(self.MCP_TRUSTED_READ_ENDPOINTS),
+            secret_key=self.SECRET_KEY,
+            sandbox_storage_dir=self.SCRIPT_SANDBOX_STORAGE_DIR,
+        )
+
+    def to_knowledge_settings(self) -> KnowledgeSettings:
+        """导出不可变的知识库与记忆嵌入配置快照。"""
+        return KnowledgeSettings(
+            vector_backend=self.KNOWLEDGE_VECTOR_BACKEND,
+            search_timeout_seconds=self.KNOWLEDGE_SEARCH_TIMEOUT_SECONDS,
+            embedding_timeout_seconds=self.KNOWLEDGE_EMBEDDING_TIMEOUT_SECONDS,
+            pdf_ocr_enabled=self.KNOWLEDGE_PDF_OCR_ENABLED,
+            pdf_ocr_command=self.KNOWLEDGE_PDF_OCR_COMMAND,
+            pdf_ocr_languages=self.KNOWLEDGE_PDF_OCR_LANGUAGES,
+            pdf_ocr_min_confidence=self.KNOWLEDGE_PDF_OCR_MIN_CONFIDENCE,
+            pdf_ocr_max_pages=self.KNOWLEDGE_PDF_OCR_MAX_PAGES,
+            pdf_ocr_dpi=self.KNOWLEDGE_PDF_OCR_DPI,
+            memory_embedding_model_id=self.MEMORY_EMBEDDING_MODEL_ID,
+        )
+
+    def to_workspace_settings(self) -> WorkspaceSettings:
+        """导出不可变的工作区协作配置快照。"""
+        return WorkspaceSettings(
+            dispatch_enabled=self.WORKSPACE_CHAT_DISPATCH_ENABLED,
+            followup_enabled=self.WORKSPACE_CHAT_FOLLOWUP_ENABLED,
+            max_model_calls=self.WORKSPACE_CHAT_MAX_MODEL_CALLS,
+            max_routing_calls=self.WORKSPACE_CHAT_MAX_ROUTING_CALLS,
+            max_reserved_tokens=self.WORKSPACE_CHAT_MAX_RESERVED_TOKENS,
+            max_reserved_cost=self.WORKSPACE_CHAT_MAX_RESERVED_COST,
+            budget_currency=self.WORKSPACE_CHAT_BUDGET_CURRENCY,
+            deleted_retention_days=self.WORKSPACE_DELETED_RETENTION_DAYS,
+            default_max_output_tokens=self.AGENT_DEFAULT_MAX_OUTPUT_TOKENS,
+            code_sandbox_enabled=self.CODE_SANDBOX_ENABLED,
+        )
+
+    def to_run_runtime_settings(self) -> RunRuntimeSettings:
+        """导出不可变的运行期控制与并发配置快照。"""
+        return RunRuntimeSettings(
+            recursion_limit=self.RUNTIME_RECURSION_LIMIT,
+            stream_flush_interval_ms=self.RUN_STREAM_FLUSH_INTERVAL_MS,
+            stream_flush_max_chars=self.RUN_STREAM_FLUSH_MAX_CHARS,
+            redis_enabled=self.REDIS_ENABLED,
+            secret_key=self.SECRET_KEY,
+            credential_encryption_key=self.CREDENTIAL_ENCRYPTION_KEY,
+            agent_default_model_timeout_seconds=self.AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS,
+            agent_max_model_timeout_seconds=self.AGENT_MAX_MODEL_TIMEOUT_SECONDS,
+            agent_default_tool_timeout_seconds=self.AGENT_DEFAULT_TOOL_TIMEOUT_SECONDS,
+            agent_max_tool_timeout_seconds=self.AGENT_MAX_TOOL_TIMEOUT_SECONDS,
+            agent_default_max_output_tokens=self.AGENT_DEFAULT_MAX_OUTPUT_TOKENS,
+            model_retry_max_attempts=self.AGENT_MODEL_CONNECTION_MAX_RETRIES,
+            model_retry_delay_seconds=self.AGENT_MODEL_CONNECTION_RETRY_DELAY_SECONDS,
+            tool_call_global_limit=self.TOOL_CALL_GLOBAL_LIMIT,
+            tool_call_user_limit=self.TOOL_CALL_USER_LIMIT,
+            tool_call_run_limit=self.TOOL_CALL_RUN_LIMIT,
+            tool_preparation_global_limit=self.TOOL_PREPARATION_GLOBAL_LIMIT,
+            tool_preparation_user_limit=self.TOOL_PREPARATION_USER_LIMIT,
+            script_result_max_bytes=self.SCRIPT_RESULT_MAX_BYTES,
+            script_result_preview_bytes=self.SCRIPT_RESULT_PREVIEW_BYTES,
+            tool_result_cache_enabled=self.TOOL_RESULT_CACHE_ENABLED,
+            tool_result_cache_key=self.TOOL_RESULT_CACHE_KEY.get_secret_value(),
+            tool_result_cache_ttl_seconds=self.TOOL_RESULT_CACHE_TTL_SECONDS,
+            checkpoint_backend=self.CHECKPOINT_BACKEND,
+            checkpoint_postgres_dsn=self.CHECKPOINT_POSTGRES_DSN,
+            checkpoint_sqlite_path=self.CHECKPOINT_SQLITE_PATH,
+        )
+
+    def to_app_settings(self) -> AppSettings:
+        """导出聚合全领域快照的不可变配置对象。"""
+        return AppSettings(
+            run=self.to_run_runtime_settings(),
+            artifact=self.to_artifact_settings(),
+            script_sandbox=self.to_script_sandbox_settings(),
+            code_sandbox=self.to_code_sandbox_settings(),
+            mcp=self.to_mcp_settings(),
+            knowledge=self.to_knowledge_settings(),
+            workspace=self.to_workspace_settings(),
+        )
 
 
 @lru_cache

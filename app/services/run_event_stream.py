@@ -12,7 +12,6 @@ import time
 from redis.exceptions import RedisError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.config import get_config
 from app.core.enums.run import RunEventType
 from app.db.redis_client import get_redis_pool
 from app.services.run_manager import RunningEventDraft, append_running_events
@@ -28,9 +27,9 @@ def workspace_thread_channel(thread_id: str) -> str:
     return f"yp:ws:events:{thread_id}"
 
 
-async def _publish_channel(channel: str, sequence: int | None = None) -> None:
+async def _publish_channel(channel: str, sequence: int | None = None, *, redis_enabled: bool = False) -> None:
     """在业务事务提交后向 Redis 发布轻量唤醒信号；不可用时静默降级。"""
-    if not get_config().REDIS_ENABLED:
+    if not redis_enabled:
         return
     try:
         redis = await get_redis_pool()
@@ -39,25 +38,26 @@ async def _publish_channel(channel: str, sequence: int | None = None) -> None:
         return
 
 
-async def notify_run_event(run_id: str, sequence: int | None = None) -> None:
+async def notify_run_event(run_id: str, sequence: int | None = None, *, redis_enabled: bool = False) -> None:
     """在运行事件提交后发布 Redis 唤醒信号。"""
-    await _publish_channel(run_event_channel(run_id), sequence)
+    await _publish_channel(run_event_channel(run_id), sequence, redis_enabled=redis_enabled)
 
 
-async def notify_workspace_event(thread_id: str, sequence: int | None = None) -> None:
+async def notify_workspace_event(thread_id: str, sequence: int | None = None, *, redis_enabled: bool = False) -> None:
     """在工作区主对话事件提交后发布 Redis 唤醒信号。"""
-    await _publish_channel(workspace_thread_channel(thread_id), sequence)
+    await _publish_channel(workspace_thread_channel(thread_id), sequence, redis_enabled=redis_enabled)
 
 
 class MultiChannelEventSubscription:
     """复用单条 Redis Pub/Sub 连接监听多个动态增删的事件频道，异常时安全退回短间隔探测。"""
 
-    def __init__(self, channels: Iterable[str] = ()) -> None:
+    def __init__(self, channels: Iterable[str] = (), *, redis_enabled: bool = False) -> None:
         self._channels: set[str] = set(channels)
+        self._redis_enabled = redis_enabled
         self._pubsub = None
 
     async def __aenter__(self) -> "MultiChannelEventSubscription":
-        if not get_config().REDIS_ENABLED:
+        if not self._redis_enabled:
             return self
         pubsub = None
         try:
@@ -130,8 +130,8 @@ class MultiChannelEventSubscription:
 class RunEventSubscription(MultiChannelEventSubscription):
     """兼容单运行订阅入口。"""
 
-    def __init__(self, run_id: str) -> None:
-        super().__init__((run_event_channel(run_id),))
+    def __init__(self, run_id: str, *, redis_enabled: bool = False) -> None:
+        super().__init__((run_event_channel(run_id),), redis_enabled=redis_enabled)
 
 
 class RunEventBuffer:
@@ -143,16 +143,17 @@ class RunEventBuffer:
         run_id: str,
         lease_token: str,
         *,
-        flush_interval_ms: int | None = None,
-        flush_max_chars: int | None = None,
+        flush_interval_ms: int = 150,
+        flush_max_chars: int = 2048,
+        redis_enabled: bool = False,
         should_suppress_text: Callable[[AsyncSession], Awaitable[bool]] | None = None,
     ) -> None:
-        config = get_config()
         self._sessions = sessions
         self._run_id = run_id
         self._lease_token = lease_token
-        self._flush_interval_seconds = (flush_interval_ms if flush_interval_ms is not None else config.RUN_STREAM_FLUSH_INTERVAL_MS) / 1000.0
-        self._flush_max_chars = flush_max_chars if flush_max_chars is not None else config.RUN_STREAM_FLUSH_MAX_CHARS
+        self._flush_interval_seconds = flush_interval_ms / 1000.0
+        self._flush_max_chars = flush_max_chars
+        self._redis_enabled = redis_enabled
         self._should_suppress_text = should_suppress_text
         self._pending: list[list[str]] = []
         self._buffered_chars = 0
@@ -218,4 +219,4 @@ class RunEventBuffer:
                 events = await append_running_events(db, self._run_id, self._lease_token, drafts)
                 last_sequence = events[-1].sequence
         if last_sequence is not None:
-            await notify_run_event(self._run_id, last_sequence)
+            await notify_run_event(self._run_id, last_sequence, redis_enabled=self._redis_enabled)

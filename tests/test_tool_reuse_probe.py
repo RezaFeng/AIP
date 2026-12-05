@@ -10,7 +10,6 @@ import pytest
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import StructuredTool
 from loguru import logger
-from pydantic import SecretStr
 from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -19,6 +18,7 @@ from app.core.config import get_config
 from app.core.enums.common import Visibility
 from app.core.enums.run import RunCallKind, RunEventType
 from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolInvocationState, ToolKind, ToolResultCacheOutcome
+from app.core.settings import AppSettings, RunRuntimeSettings
 from app.db import redis_client
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
@@ -28,7 +28,7 @@ from app.models.agent_run_event import AgentRunEvent
 from app.models.skill import RunSkill, Skill, SkillVersion
 from app.models.skill_package import SkillScript
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
-from app.services.run_execution_context import AuthorizedToolsConfig
+from app.services.run_execution_context import RunAuthorizationSnapshot, RunBudgets, RunContext
 from app.services.run_executor import AuthorizedToolsMiddleware
 from app.services.run_manager import claim_run, create_run
 from app.services.tool_registry import ToolCachePolicy, ToolCallAuthResult, ToolContext, ToolSourceContext, ToolSpec
@@ -78,11 +78,12 @@ def test_tool_cache_policy_covers_readonly_script_skill_and_mcp_excludes_write(t
     """ToolSpec 对所有只读用户工具自动附带缓存策略，写工具不缓存，键按租户/版本/参数隔离。"""
 
     async def exercise() -> None:
-        config = get_config()
         redis = _MemoryRedis()
-        monkeypatch.setattr(config, "REDIS_ENABLED", True)
-        monkeypatch.setattr(config, "TOOL_RESULT_CACHE_ENABLED", True)
-        monkeypatch.setattr(config, "TOOL_RESULT_CACHE_KEY", SecretStr("cd" * 32))
+        cache_settings = RunRuntimeSettings(
+            redis_enabled=True,
+            tool_result_cache_enabled=True,
+            tool_result_cache_key="cd" * 32,
+        )
         monkeypatch.setattr(redis_client, "redis_pool", redis)
 
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'policy.db'}")
@@ -165,11 +166,11 @@ def test_tool_cache_policy_covers_readonly_script_skill_and_mcp_excludes_write(t
                 assert mcp_ro_spec.cache_policy is not None and mcp_ro_spec.cache_policy.namespace == ToolKind.MCP.value
                 assert mcp_rw_spec.cache_policy is None
 
-                entry_a = await resolve_tool_result_cache(db, run, skill_spec, {"a": 1, "b": 2})
-                entry_b = await resolve_tool_result_cache(db, run, skill_spec, {"b": 2, "a": 1})
+                entry_a = await resolve_tool_result_cache(db, run, skill_spec, {"a": 1, "b": 2}, settings=cache_settings)
+                entry_b = await resolve_tool_result_cache(db, run, skill_spec, {"b": 2, "a": 1}, settings=cache_settings)
                 assert entry_a is not None and entry_b is not None and entry_a.key == entry_b.key
                 assert entry_a.key.startswith("yp:tool-result:v1:")
-                assert await resolve_tool_result_cache(db, run, mcp_rw_spec, {"id": 1}) is None
+                assert await resolve_tool_result_cache(db, run, mcp_rw_spec, {"id": 1}, settings=cache_settings) is None
 
                 assert await entry_a.fill(json.dumps({"ok": True})) is True
                 outcome, cached = await entry_a.read()
@@ -181,7 +182,7 @@ def test_tool_cache_policy_covers_readonly_script_skill_and_mcp_excludes_write(t
                 agent = await db.get(AgentConfig, 10)
                 agent.version += 1
                 await db.flush()
-                entry_bumped = await resolve_tool_result_cache(db, run, skill_spec, {"a": 1, "b": 2})
+                entry_bumped = await resolve_tool_result_cache(db, run, skill_spec, {"a": 1, "b": 2}, settings=cache_settings)
                 assert entry_bumped is not None and entry_bumped.key != entry_a.key
 
                 redis.items[entry_a.key] = (b"corrupted", 60)
@@ -193,8 +194,12 @@ def test_tool_cache_policy_covers_readonly_script_skill_and_mcp_excludes_write(t
                 assert outcome == ToolResultCacheOutcome.UNAVAILABLE
                 assert await entry_a.fill(json.dumps({"ok": True})) is False
 
-                monkeypatch.setattr(config, "TOOL_RESULT_CACHE_ENABLED", False)
-                assert await resolve_tool_result_cache(db, run, mcp_ro_spec, {"q": "x"}) is None
+                disabled_settings = RunRuntimeSettings(
+                    redis_enabled=True,
+                    tool_result_cache_enabled=False,
+                    tool_result_cache_key="cd" * 32,
+                )
+                assert await resolve_tool_result_cache(db, run, mcp_ro_spec, {"q": "x"}, settings=disabled_settings) is None
         finally:
             await engine.dispose()
 
@@ -205,11 +210,14 @@ def test_middleware_executes_single_auth_and_emits_unified_metrics(tmp_path: Pat
     """命中缓存时仅单次鉴权、不调用实际 handler、完成审计并输出 tool_execution_metric。"""
 
     async def exercise() -> None:
-        config = get_config()
         redis = _MemoryRedis()
-        monkeypatch.setattr(config, "REDIS_ENABLED", True)
-        monkeypatch.setattr(config, "TOOL_RESULT_CACHE_ENABLED", True)
-        monkeypatch.setattr(config, "TOOL_RESULT_CACHE_KEY", SecretStr("ef" * 32))
+        mw_settings = AppSettings(
+            run=RunRuntimeSettings(
+                redis_enabled=True,
+                tool_result_cache_enabled=True,
+                tool_result_cache_key="ef" * 32,
+            ),
+        )
         monkeypatch.setattr(redis_client, "redis_pool", redis)
 
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'mw.db'}")
@@ -277,14 +285,19 @@ def test_middleware_executes_single_auth_and_emits_unified_metrics(tmp_path: Pat
                 cache_policy=ToolCachePolicy(namespace="mcp", version_token="7:1:hash:lookup"),
             )
             middleware = AuthorizedToolsMiddleware(
-                AuthorizedToolsConfig(
-                    sessions=sessions,
+                RunContext(
                     run_id=claimed.id,
+                    owner_id=claimed.owner_id,
                     lease_token=claimed.lease_token,
-                    allowed_names=frozenset({spec.name}),
-                    tool_specs={spec.name: spec},
-                    tool_timeout_seconds=10,
-                )
+                    thread_id=claimed.thread_id or claimed.id,
+                    budgets=RunBudgets(tool_timeout_seconds=10),
+                    authorization=RunAuthorizationSnapshot(
+                        allowed_names=frozenset({spec.name}),
+                        tool_specs={spec.name: spec},
+                    ),
+                    settings=mw_settings,
+                ),
+                sessions=sessions,
             )
 
             class _FakeRequest:
