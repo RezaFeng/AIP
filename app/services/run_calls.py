@@ -19,6 +19,7 @@ from app.models.skill_package import SkillScript
 from app.models.tool import RunTool, UserTool
 from app.services.user_tools import model_tool_name, tool_display_name
 from app.schemas.run import RunCallOut
+from app.schemas.task_list import TASK_LIST_TOOL_NAME
 from app.services.knowledge import knowledge_access
 from app.services.run_manager import TERMINAL_STATES
 from app.services.run_call_failures import call_failure_message, FAILURE_MESSAGES
@@ -110,6 +111,8 @@ async def load_run_calls(db: AsyncSession, owner_id: int, run_ids: list[str]) ->
                 name = "、".join(knowledge_names.get(event.run_id, [])) or "知识库检索"
             elif tool_name == "search_personal_memory":
                 kind, name = RunCallKind.MEMORY, "个人记忆检索"
+            elif tool_name == TASK_LIST_TOOL_NAME or (event.details or {}).get("call_kind") == RunCallKind.PLAN:
+                kind, name = RunCallKind.PLAN, (event.details or {}).get("display_name") or "任务规划"
             else:
                 kind, name = (
                     RunCallKind.TOOL,

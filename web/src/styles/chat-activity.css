@@ -57,3 +57,29 @@
   .run-activity-count { flex-basis: 100%; padding-left: 24px; }
   .run-activity-body { padding-right: 8px; padding-left: 8px; }
 }
+
+.run-task-list { margin: var(--yp-space-1) 0 var(--yp-space-3); border-radius: var(--yp-radius-lg); background: var(--yp-color-surface-muted); color: var(--yp-color-text-secondary); overflow: hidden; }
+.run-task-list-toggle { display: flex; align-items: center; gap: var(--yp-space-2); width: 100%; min-height: var(--yp-touch-target); padding: var(--yp-space-2) var(--yp-space-3); border: 0; background: transparent; color: var(--yp-color-text); font: inherit; text-align: left; cursor: pointer; }
+.run-task-list-toggle:focus-visible { outline: 2px solid var(--yp-color-focus); outline-offset: -2px; }
+.run-task-list-title { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: var(--yp-font-size-sm); font-weight: 500; }
+.run-task-list-count { flex: none; font-size: var(--yp-font-size-xs); color: var(--yp-color-text-secondary); font-variant-numeric: tabular-nums; }
+.run-task-list-toggle > svg:last-child { flex: none; transition: transform 0.2s ease; }
+.run-task-list-toggle[aria-expanded="true"] > svg:last-child { transform: rotate(180deg); }
+.run-task-list-body { padding: 0 var(--yp-space-3) var(--yp-space-3); }
+.run-task-list-items { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: var(--yp-space-1); }
+.run-task-item { display: flex; align-items: flex-start; gap: var(--yp-space-2); padding: var(--yp-space-1) var(--yp-space-2); border-radius: var(--yp-radius-md); font-size: var(--yp-font-size-sm); line-height: var(--yp-line-height-body); }
+.run-task-item-title { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.run-task-item-in_progress { background: var(--yp-color-brand-soft); color: var(--yp-color-text); font-weight: 500; }
+.run-task-item-completed { color: var(--yp-color-text-secondary); }
+.run-task-item-failed { background: var(--yp-color-error-bg); color: var(--yp-color-error-text); }
+.run-task-item-skipped, .run-task-item-pending { color: var(--yp-color-text-muted); }
+.run-task-icon { flex: none; margin-top: 3px; }
+.run-task-icon-completed { color: var(--yp-color-success); }
+.run-task-icon-in_progress { color: var(--yp-color-brand); animation: yp-task-spin 1.1s linear infinite; }
+.run-task-icon-failed { color: var(--yp-color-error); }
+.run-task-icon-skipped, .run-task-icon-pending { color: var(--yp-color-text-muted); }
+@keyframes yp-task-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .run-task-list-toggle > svg:last-child { transition: none; }
+  .run-task-icon-in_progress { animation: none; }
+}

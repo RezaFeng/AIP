@@ -45,6 +45,8 @@ from app.models.artifact import Artifact
 from app.models.run_approval import RunApproval
 from app.models.tool import ToolInvocation
 from app.models.base import shanghai_now
+from app.models.base import shanghai_now
+from app.schemas.task_list import reconcile_task_list_for_terminal_state
 from app.services.run_hooks import iter_model_call_guards, iter_model_call_settlers, iter_run_claim_guards, iter_run_state_listeners
 
 
@@ -543,6 +545,10 @@ async def _change_state(
         "failure_code": failure_code,
         "active_thread_id": None if state in TERMINAL_STATES else run.active_thread_id,
     }
+    if state in TERMINAL_STATES and run.task_list is not None:
+        reconciled, changed = reconcile_task_list_for_terminal_state(run.task_list, state)
+        if changed:
+            values["task_list"] = reconciled
     statement = update(AgentRun).where(AgentRun.id == run.id, AgentRun.version == run.version, AgentRun.state == run.state)
     if require_lease:
         statement = statement.where(AgentRun.lease_token == lease_token, AgentRun.lease_expires_at > now)

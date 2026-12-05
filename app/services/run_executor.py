@@ -668,7 +668,8 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                     )
             if spec is not None and spec.cache_policy is not None and not history_read:
                 cache_entry = await resolve_tool_result_cache(db, run, spec, request.tool_call.get("args", {}))
-            await reserve_tool_call(db, self.run_id, self.lease_token)
+            if spec is None or spec.consumes_tool_budget:
+                await reserve_tool_call(db, self.run_id, self.lease_token)
             await append_tool_event(
                 db,
                 self.run_id,

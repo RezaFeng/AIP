@@ -21,7 +21,7 @@ from app.services.session_models import inherited_messages
 from app.services.run_manager import TERMINAL_STATES
 
 # 修改投影消息的身份、结构或内容时递增，避免复用旧实现的派生结果。
-PUBLIC_HISTORY_PROJECTION_VERSION = 1
+PUBLIC_HISTORY_PROJECTION_VERSION = 2
 
 
 async def _cache_messages(db: AsyncSession, run: AgentRun, event_seq: int, messages: list[dict]) -> None:

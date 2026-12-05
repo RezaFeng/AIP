@@ -433,6 +433,17 @@ class RunCallKind(StrEnum):
     KNOWLEDGE = "knowledge"
     MEMORY = "memory"
     MCP = "mcp"
+    PLAN = "plan"
+
+
+class TaskItemStatus(StrEnum):
+    """运行期动态任务清单项状态。"""
+
+    PENDING = "pending"
+    IN_PROGRESS = "in_progress"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    SKIPPED = "skipped"
 
 
 class SkillActivityPhase(StrEnum):
@@ -470,6 +481,7 @@ class RunEventType(StrEnum):
     TOOL_PROGRESS = "tool_progress"
     TOOL_COMPLETED = "tool_completed"
     TOOL_FAILED = "tool_failed"
+    TASK_LIST_UPDATED = "task_list_updated"
     MEMORY_RETRIEVED = "memory_retrieved"
     MEMORY_CONTEXT_PREPARED = "memory_context_prepared"
     MEMORY_AUTO_INJECTED = "memory_auto_injected"

@@ -27,6 +27,7 @@ from app.core.enums import (
     UpstreamRetryOperation,
 )
 from app.schemas.artifact import ArtifactReferenceOut, GeneratedArtifactReferenceOut
+from app.schemas.task_list import TaskListSnapshotOut
 
 
 class RunMetricsOut(BaseModel):
@@ -69,6 +70,7 @@ class RunOut(BaseModel):
     state: RunState = Field(description="运行状态", examples=["queued"])
     event_seq: int = Field(description="最新事件序号", examples=[1])
     context_budget: dict | None = Field(default=None, description="最后模型请求的近似 Token、字节及组件占用分解，不含正文", examples=[None])
+    task_list: TaskListSnapshotOut | None = Field(default=None, description="运行期动态任务清单最新快照", examples=[None])
     failure_code: str | None = Field(description="脱敏故障类别", examples=["model_error"])
     create_time: datetime = Field(description="创建时间", examples=["2026-10-22T22:00:00"])
     update_time: datetime = Field(description="更新时间", examples=["2026-10-22T22:00:00"])

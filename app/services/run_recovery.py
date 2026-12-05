@@ -18,6 +18,7 @@ from app.models.agent_run_message import AgentRunMessage
 from app.models.artifact import Artifact
 from app.models.skill import RunSkill
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
+from app.schemas.task_list import TASK_LIST_TOOL_NAME
 from app.services.run_manager import get_event_seq
 from app.services.user_tools import model_tool_name
 
@@ -39,13 +40,16 @@ async def can_rewind_failed_run(db: AsyncSession, failed_run: AgentRun) -> bool:
             select(AgentRunEvent)
             .where(
                 AgentRunEvent.run_id == failed_run.id,
-                AgentRunEvent.event_type.in_((RunEventType.TOOL_STARTED, RunEventType.TOOL_COMPLETED, RunEventType.TOOL_FAILED)),
+                AgentRunEvent.event_type.in_(
+                    (RunEventType.TOOL_STARTED, RunEventType.TOOL_COMPLETED, RunEventType.TOOL_FAILED),
+                ),
             )
             .order_by(AgentRunEvent.sequence),
         )
     ).all()
+    budgeted_events = [event for event in events if event.tool_name != TASK_LIST_TOOL_NAME]
     if failed_run.tool_call_count == 0:
-        return not events
+        return not budgeted_events
     has_skills = bool(await db.scalar(select(RunSkill.id).where(RunSkill.run_id == failed_run.id).limit(1)))
     definitions = (
         await db.execute(
@@ -68,7 +72,7 @@ async def can_rewind_failed_run(db: AsyncSession, failed_run: AgentRun) -> bool:
     ).all()
     read_tools = {model_tool_name(tool): (tool.id, version) for tool, version in definitions}
     calls = {}
-    for event in events:
+    for event in budgeted_events:
         if not event.tool_call_id or not event.tool_name:
             return False
         if event.event_type == RunEventType.TOOL_STARTED:

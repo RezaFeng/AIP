@@ -66,7 +66,9 @@ from app.services.run_manager import _append_running_event
 from app.services.script_sandbox import ScriptInputRejected, run_script
 from app.services.session_approval import is_session_tool_allowed
 from app.services.skill_package_runtime import managed_script_resources, run_skill_script_resources, unmanaged_skill_scripts
+from app.schemas.task_list import TASK_LIST_TOOL_NAME
 from app.services.skill_reports import skill_document_tool
+from app.services.task_list import TASK_LIST_PROMPT_FRAGMENT, task_list_tool
 from app.services.tool_arguments import MCPCallTimeoutError, ScriptInputToolError, ToolArgumentsError, tool_argument_error_content, validate_tool_arguments
 from app.services.tool_delivery import ToolNotSentError, ToolNotSentTimeoutError, mark_request_not_sent
 from app.services.tool_environments import require_script_environment
@@ -1402,6 +1404,28 @@ class DynamicSkillToolSource:
         )
 
 
+class TaskListToolSource:
+    """为支持工具调用的运行提供动态任务拆解与进度同步工具。"""
+
+    async def specs(self, _db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
+        if not _supports_tools(context.model):
+            return ()
+        return (
+            ToolSpec(
+                name=TASK_LIST_TOOL_NAME,
+                factory=task_list_tool,
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+                call_kind=RunCallKind.PLAN,
+                display_name="更新任务清单",
+                prompt_fragment=TASK_LIST_PROMPT_FRAGMENT,
+                consumes_tool_budget=False,
+            ),
+        )
+
+
 def default_tool_sources() -> tuple[ToolSource, ...]:
     """返回平台内置及用户外部工具的默认 ToolSource 集合。"""
     return (
@@ -1413,6 +1437,7 @@ def default_tool_sources() -> tuple[ToolSource, ...]:
         SkillReportToolSource(),
         SkillScriptRunnerToolSource(),
         DynamicSkillToolSource(),
+        TaskListToolSource(),
         ToolResultReaderSource(),
         ScriptToolSource(),
         McpToolSource(),

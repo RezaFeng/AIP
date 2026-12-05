@@ -5,6 +5,7 @@ import { Activity, CheckCircle2, ChevronDown, CircleDashed, CircleHelp, XCircle 
 import { emptyProcess, observeProcess, type ProcessState, reduceProcess } from "../ag-ui";
 import RunCalls from "./RunCalls";
 import RunMemoryEvidence from "./RunMemoryEvidence";
+import RunTaskList from "./RunTaskList";
 import { MessageContent } from "./MessageContent";
 
 export default function RunActivity({ state, runId, active = false, onProgress, defaultExpanded = false }: {
@@ -26,9 +27,15 @@ export default function RunActivity({ state, runId, active = false, onProgress, 
     : running?.kind === "call" ? `正在执行 ${running.call.name}` : reasoning ? "模型处理中" : "正在处理";
   const Icon = state.status === "failed" ? XCircle : state.status === "cancelled" || state.status === "interrupted" ? CircleHelp
     : active ? CircleDashed : CheckCircle2;
+  const hasTasks = Boolean(state.taskList?.items.length);
   useEffect(() => { onProgress?.(); }, [state.cursor, expanded, onProgress]);
-  if (!entries.length && !active && !attention && !state.usedAutomaticMemory) return null;
-  return <section className="run-activity" aria-label="Agent 处理过程" data-process-status={state.status}>
+  if (!entries.length && !active && !attention && !state.usedAutomaticMemory && !hasTasks) return null;
+  if (!entries.length && !active && !attention && !state.usedAutomaticMemory && hasTasks) {
+    return <RunTaskList taskList={state.taskList} active={active} defaultExpanded={defaultExpanded} onToggle={onProgress} />;
+  }
+  return <>
+    <RunTaskList taskList={state.taskList} active={active} defaultExpanded={defaultExpanded} onToggle={onProgress} />
+    <section className="run-activity" aria-label="Agent 处理过程" data-process-status={state.status}>
     <button className="run-activity-toggle" type="button" aria-expanded={expanded} aria-controls={id} onClick={() => setChoice(!expanded)}>
       <Icon size={16} aria-hidden="true" /><span className="run-activity-title">{label}</span>
       {completed > 0 && <span className="run-activity-count">已完成 {completed} 项活动</span>}
@@ -52,7 +59,8 @@ export default function RunActivity({ state, runId, active = false, onProgress, 
         && <RunMemoryEvidence key={runId} runId={runId} refreshKey={`${state.status}:${memoryCalls}:${state.usedAutomaticMemory}`} />}
       {!entries.length && !state.errorCode && !state.usedAutomaticMemory && <p className="run-activity-empty"><Activity size={14} aria-hidden="true" />{state.status === "failed" ? "本轮执行失败" : "等待执行器返回活动"}</p>}
     </div>
-  </section>;
+  </section>
+  </>;
 }
 
 export function HistoricalRunActivity({ runId, defaultOpen = false }: { runId: string; defaultOpen?: boolean }) {
@@ -88,7 +96,7 @@ function HistoricalActivityContent({ runId }: { runId: string }) {
   }, [runId, revision]);
   return error ? <Alert type="warning" showIcon message="处理过程暂时无法读取" action={<Button size="small" onClick={() => setRevision(value => value + 1)}>重试</Button>} />
     : loading ? <p role="status">正在读取执行活动…</p>
-    : state.entries.length || state.usedAutomaticMemory || state.status === "failed"
+    : state.entries.length || state.usedAutomaticMemory || state.taskList?.items.length || state.status === "failed"
       ? <RunActivity runId={runId} state={state} defaultExpanded />
       : <p>没有已记录的执行活动。</p>;
 }

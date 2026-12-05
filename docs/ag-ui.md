@@ -100,7 +100,7 @@ Accept: text/event-stream
 
 ### 公开历史缓存
 
-`yp_agent_run_public_history` 为每个 Run 最多保留一份公开消息派生缓存。首次读取时按固定源事件上界投影，仅对终态 Run 按需写入；后续读取批量关联缓存，要求事件序号和 `PUBLIC_HISTORY_PROJECTION_VERSION` 均匹配。历史数据不做全量预热，投影实现语义变化时须递增该版本。
+`yp_agent_run_public_history` 为每个 Run 最多保留一份公开消息派生缓存。首次读取时按固定源事件上界投影，仅对终态 Run 按需写入；后续读取批量关联缓存，要求事件序号和 `PUBLIC_HISTORY_PROJECTION_VERSION` 均匹配。历史数据不做全量预热，投影实现语义变化时须递增该版本（当前为 `2`）。
 
 缓存只保存公开消息，不保存私有检查点；读取入口先检查当前用户权限。运行中及等待审批的 Run 继续按事件重建。审批恢复请求早期中断截面时，不能误用包含后续内容的最终缓存。缓存不替代源事件，也不改变 SSE 线游标；删除缓存可从源事件重建。
 
@@ -158,6 +158,7 @@ GET 观察流可以跨越多次审批 attempt。它还有两个命名 SSE 通知
 | 模型处理阶段 | `REASONING_START/END` 与 `REASONING_MESSAGE_*` 只映射供应商明确公开且符合 Agent 思考偏好的数据。Web 工作台展示阶段标签。协议投影排除隐式推理、私有检查点、签名和密文。 |
 | 工具参数 | `TOOL_CALL_START/ARGS/END`。ARGS 是合法 JSON 的展示投影，明确 `displayOnly/redacted`，不能用来重新执行。END 仅结束参数生成。 |
 | 执行状态 | `ACTIVITY_SNAPSHOT(activityType=y-point.call)`，使用 `messageId` 标识活动。实际结果通过 `TOOL_CALL_RESULT` 与状态快照更新，失败只给受控原因。 |
+| 任务进度 | `ACTIVITY_SNAPSHOT(activityType=y-point.tasks)`，使用固定 `messageId` 覆盖最新清单并由终态一致性收敛；规范与实现见 `app/schemas/task_list.py`、`app/services/task_list.py` 与 `web/src/components/RunTaskList.tsx`。 |
 | 外部写结果未知 | 显示“结果未确认”，不伪装成功或提供自动重放。取消中的在途工具也不合成成功结果。 |
 | Skill | 根据固定资源和脚本关联标记“已加载技能说明 / 已读取技能资料 / 技能脚本已完成”，显示固定版本；不声称整个 Skill 已完成。 |
 | 知识库与 MCP | 工具类型由授权执行元数据确认；知识库来源仍走现有授权证据入口，工具卡片不复制原始检索内容。 |

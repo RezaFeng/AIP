@@ -14,9 +14,10 @@ from pydantic import TypeAdapter
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums import RunCallFailure, RunEventType, RunState
+from app.core.enums import RunCallFailure, RunCallKind, RunEventType, RunState
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
+from app.schemas.task_list import TASK_LIST_TOOL_NAME, reconcile_task_list_for_terminal_state
 from app.services.run_call_failures import call_failure_message
 from app.services.run_manager import get_event_seq
 from app.services.model_availability import MODEL_AVAILABILITY_MESSAGES
@@ -44,6 +45,8 @@ class RunProjection:
         self.last_text_id: str | None = None
         self.last_text = ""
         self.tools: dict[str, dict] = {}
+        self.hidden_call_ids: set[str] = set()
+        self.task_list: dict | None = None
         self.timestamp = 0
         self.output: list[dict] = []
 
@@ -136,12 +139,32 @@ class RunProjection:
         self.tools[call_id] = content
         self.emit("ACTIVITY_SNAPSHOT", messageId=self.identity(f"activity:{call_id}"), activityType="y-point.call", content=content)
 
+    def _emit_task_list(self, snapshot: dict) -> None:
+        """在同一 messageId 上覆盖发布最新任务进度快照。"""
+        self.task_list = snapshot
+        self.emit(
+            "ACTIVITY_SNAPSHOT",
+            messageId=self.identity("task-list"),
+            activityType="y-point.tasks",
+            content=snapshot,
+        )
+
+    def _reconcile_task_list(self, terminal_state: RunState) -> None:
+        """在协议运行结束前按终态收敛残留的进行中任务项。"""
+        reconciled, changed = reconcile_task_list_for_terminal_state(self.task_list, terminal_state)
+        if changed and reconciled is not None:
+            self._emit_task_list(reconciled)
+
     def finish(self, outcome: dict) -> None:
         """结束协议运行，保留未完成工具为中断或结果未确认。"""
         self.close_messages()
         for call_id, tool in list(self.tools.items()):
             if tool["status"] == "running":
                 self.activity(call_id, tool["name"], "interrupted")
+        if outcome["type"] == "success":
+            self._reconcile_task_list(RunState.COMPLETED)
+        elif outcome["type"] == "cancelled":
+            self._reconcile_task_list(RunState.CANCELLED)
         self.emit(
             "ACTIVITY_SNAPSHOT",
             messageId=self.identity("run-state"),
@@ -202,6 +225,7 @@ class RunProjection:
                 for call_id, tool in list(self.tools.items()):
                     if tool["status"] == "running":
                         self.activity(call_id, tool["name"], "interrupted")
+                self._reconcile_task_list(RunState(source.state))
                 self.emit("RUN_ERROR", message=MODEL_AVAILABILITY_MESSAGES.get(source.failure_code, "本轮运行未完成"), code=source.failure_code or source.state)
                 self.open = False
             # completed 的状态事件先于模型产物提交，交付屏障才是真正的成功终点。
@@ -248,14 +272,20 @@ class RunProjection:
             self.emit("TOOL_CALL_ARGS", toolCallId=call_id, delta='{"displayOnly":true,"arguments":"redacted"}')
             self.emit("TOOL_CALL_END", toolCallId=call_id)
             self.emit("TEXT_MESSAGE_END", messageId=parent_id)
-            self.activity(
-                call_id,
-                source.tool_name,
-                "running",
-                skill_phase=details.get("skill_phase"),
-                call_kind=details.get("call_kind"),
-                display_name=details.get("display_name"),
-            )
+            if details.get("call_kind") == RunCallKind.PLAN or source.tool_name == TASK_LIST_TOOL_NAME:
+                self.hidden_call_ids.add(call_id)
+            else:
+                self.activity(
+                    call_id,
+                    source.tool_name,
+                    "running",
+                    skill_phase=details.get("skill_phase"),
+                    call_kind=details.get("call_kind"),
+                    display_name=details.get("display_name"),
+                )
+        elif kind == RunEventType.TASK_LIST_UPDATED:
+            if isinstance(details, dict) and isinstance(details.get("items"), list):
+                self._emit_task_list(details)
         elif kind == RunEventType.TOOL_PROGRESS:
             self.emit(
                 "CUSTOM",
@@ -282,7 +312,8 @@ class RunProjection:
                 toolCallId=source.tool_call_id,
                 content=json.dumps(result, ensure_ascii=False),
             )
-            self.activity(source.tool_call_id, source.tool_name, status, failure_code=source.failure_code, skill_phase=details.get("skill_phase"))
+            if source.tool_call_id not in self.hidden_call_ids:
+                self.activity(source.tool_call_id, source.tool_name, status, failure_code=source.failure_code, skill_phase=details.get("skill_phase"))
         elif kind == RunEventType.MEMORY_AUTO_INJECTED:
             self.emit(
                 "ACTIVITY_SNAPSHOT",

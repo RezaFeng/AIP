@@ -141,6 +141,7 @@ class ToolSpec:
     authorize_call: ToolCallAuthorizer | None = None
     on_result: ToolResultHook | None = None
     cache_policy: ToolCachePolicy | None = None
+    consumes_tool_budget: bool = True
 
 
 class ToolSource(Protocol):

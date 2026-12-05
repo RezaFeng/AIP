@@ -1,7 +1,21 @@
 import type { Event } from "@ag-ui/core";
 import { EventSchema } from "@ag-ui/core/schemas";
 import { createParser } from "eventsource-parser";
-import { ApiError, getAgUiSnapshot, issueRunStreamTicket, runStreamUrl, type AgUiStream, type SessionRun } from "./api";
+import {
+  ApiError,
+  getAgUiSnapshot,
+  issueRunStreamTicket,
+  runStreamUrl,
+  type AgUiStream,
+  type SessionRun,
+  type TaskItemStatus,
+  type TaskListItem,
+  type TaskListSnapshot,
+} from "./api";
+
+export type { TaskItemStatus, TaskListItem, TaskListSnapshot };
+
+const TASK_STATUSES = new Set<string>(["pending", "in_progress", "completed", "failed", "skipped"]);
 
 export type CallActivity = {
   version: number; toolCallId: string; name: string; kind: "skill" | "knowledge" | "memory" | "mcp" | "tool";
@@ -17,6 +31,7 @@ export type ProcessState = {
   status: "queued" | "running" | "interrupted" | "succeeded" | "cancelled" | "failed";
   answerId: string | null; previewId: string | null; errorCode?: string;
   usedAutomaticMemory?: boolean;
+  taskList?: TaskListSnapshot;
 };
 export type AgUiFrame = { sequence: number; event: Event };
 export const emptyProcess = (): ProcessState => ({
@@ -64,6 +79,24 @@ export function reduceProcess(state: ProcessState, frame: AgUiFrame): ProcessSta
     else next.entries[existing] = entry;
   } else if (event.type === "ACTIVITY_SNAPSHOT" && event.activityType === "y-point.memory") {
     next.usedAutomaticMemory = event.content.version === 1 && event.content.mode === "automatic";
+  } else if (event.type === "ACTIVITY_SNAPSHOT" && event.activityType === "y-point.tasks") {
+    const content = event.content as unknown as Partial<TaskListSnapshot>;
+    if (
+      content.version === 1
+      && typeof content.revision === "number"
+      && Number.isInteger(content.revision)
+      && Array.isArray(content.items)
+      && content.items.every(
+        (item): item is TaskListItem =>
+          Boolean(item)
+          && typeof item.id === "string"
+          && typeof item.title === "string"
+          && typeof item.status === "string"
+          && TASK_STATUSES.has(item.status),
+      )
+    ) {
+      next.taskList = { version: 1, revision: content.revision, items: content.items };
+    }
   } else if (event.type === "CUSTOM" && event.name === "y-point.answer") {
     const value = event.value as { messageId?: string };
     next.answerId = value.messageId || null;
