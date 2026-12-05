@@ -10,17 +10,27 @@ import json
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_config
 from app.core.enums import MessageRole, RunState, WorkspaceExecution
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
 from app.models.agent_run_message import AgentRunMessage
 from app.models.agent_session import AgentSession
+from app.models.model_catalog import ModelCatalog
 from app.models.workspace_thread import WorkspaceDispatch
 from app.services.agent_access import can_use_agent
+from app.services.context_budget import estimate_text_tokens
 from app.services.prompt_assembly import UntrustedDocument, wrap_untrusted_documents
 
-MAX_HANDOFF_CHARACTERS_PER_STEP = 16384
-HANDOFF_ARTIFACT_GUIDANCE = "如工具可用，可用 list_session_artifacts 查找所引用的文件，并用 read_generated_artifact 读取。"
+DEFAULT_HANDOFF_CONTEXT_WINDOW = 32768
+HANDOFF_BUDGET_RATIO = 0.35
+MIN_HANDOFF_TOKEN_BUDGET = 2048
+MAX_HANDOFF_TOKEN_BUDGET = 24000
+MIN_STEP_TOKEN_SHARE = 512
+HANDOFF_ARTIFACT_GUIDANCE = (
+    "如工具可用，可用 list_session_artifacts 查找并用 read_generated_artifact 读取所引用文件；"
+    "若前序或参考交付因上下文预算折叠，可用 read_workspace_delivery 按 run_id 分页读取完整正文。"
+)
 
 
 class WorkspaceHandoffUnavailable(ValueError):
@@ -132,50 +142,239 @@ async def workspace_predecessors(db: AsyncSession, run: AgentRun) -> list[AgentR
     return list(reversed(results))
 
 
-async def workspace_handoff_documents(db: AsyncSession, run: AgentRun) -> list[UntrustedDocument]:
-    """将同轮前序或跨轮引用交付组装为带来源元数据的不可信文档列表。"""
+def _snap_head_end(text: str, limit: int) -> int:
+    """优先向段落或句末边界回退以保持前段语义完整。"""
+    if limit <= 0:
+        return 0
+    if limit >= len(text):
+        return len(text)
+    floor = limit // 2
+    for sep in ("\n\n", "\n", "。", "！", "？", "；", ". ", "! ", "? "):
+        pos = text.rfind(sep, floor, limit)
+        if pos != -1:
+            return pos + len(sep)
+    return limit
+
+
+def _snap_tail_start(text: str, start: int) -> int:
+    """优先向段落或句首边界前移，避免从句中截取末尾结论。"""
+    if start <= 0:
+        return 0
+    if start >= len(text):
+        return len(text)
+    ceiling = min(len(text), start + (len(text) - start) // 2)
+    for sep in ("\n\n", "\n", "。", "！", "？", "；", ". ", "! ", "? "):
+        pos = text.find(sep, start, ceiling)
+        if pos != -1:
+            return pos + len(sep)
+    return start
+
+
+def _compress_delivery_to_token_budget(answer: str, *, run_id: str, target_tokens: int) -> str:
+    """按 Token 预算保留交付首尾关键内容，并附上按需完整读取的句柄指引。"""
+    total_tokens = estimate_text_tokens(answer)
+    if total_tokens <= target_tokens:
+        return answer
+    probe_marker = (
+        f"\n\n[已按上下文预算折叠中间内容，原文约 {len(answer)} 字符 / {total_tokens} tokens；"
+        f'如需完整原文请调用 read_workspace_delivery(run_id="{run_id}", offset=0, limit=8000)]\n\n'
+    )
+    body_budget = max(64, target_tokens - estimate_text_tokens(probe_marker))
+    avg_chars_per_token = max(0.5, len(answer) / max(total_tokens, 1))
+    char_budget = max(64, int(body_budget * avg_chars_per_token))
+    head_limit = _snap_head_end(answer, int(char_budget * 0.65))
+    tail_start = _snap_tail_start(answer, max(head_limit + 1, len(answer) - int(char_budget * 0.35)))
+    if head_limit >= tail_start:
+        return answer
+    folded = (
+        f"{answer[:head_limit].rstrip()}"
+        f"\n\n[已按上下文预算折叠中间内容，原文 {len(answer)} 字符 / 约 {total_tokens} tokens；"
+        f'如需完整原文请调用 read_workspace_delivery(run_id="{run_id}", offset={head_limit}, limit=8000)]\n\n'
+        f"{answer[tail_start:].lstrip()}"
+    )
+    while estimate_text_tokens(folded) > target_tokens and (head_limit > 32 or len(answer) - tail_start > 32):
+        head_limit = max(32, int(head_limit * 0.85))
+        tail_len = max(32, int((len(answer) - tail_start) * 0.85))
+        tail_start = max(head_limit + 1, len(answer) - tail_len)
+        if tail_start >= len(answer):
+            break
+        folded = (
+            f"{answer[:head_limit].rstrip()}"
+            f"\n\n[已按上下文预算折叠中间内容，原文 {len(answer)} 字符 / 约 {total_tokens} tokens；"
+            f'如需完整原文请调用 read_workspace_delivery(run_id="{run_id}", offset={head_limit}, limit=8000)]\n\n'
+            f"{answer[tail_start:].lstrip()}"
+        )
+    return folded
+
+
+def _allocate_handoff_budgets(items: list[dict], total_budget: int) -> list[int]:
+    """优先保障直邻前序阶段，其余前置或参考交付按最近顺序合理分配预算。"""
+    token_counts = [item["tokens"] for item in items]
+    if sum(token_counts) <= total_budget:
+        return token_counts
+    count = len(items)
+    if count == 1:
+        return [total_budget]
+    primary_index = max(range(count), key=lambda idx: (items[idx]["step"] or 0, idx))
+    primary_share = min(token_counts[primary_index], max(MIN_STEP_TOKEN_SHARE, int(total_budget * 0.55)))
+    remaining_budget = max(0, total_budget - primary_share)
+    others = [idx for idx in range(count) if idx != primary_index]
+    other_total = sum(token_counts[idx] for idx in others)
+    allocated = [0] * count
+    allocated[primary_index] = primary_share
+    if other_total <= remaining_budget:
+        for idx in others:
+            allocated[idx] = token_counts[idx]
+        unused = remaining_budget - other_total
+        if unused > 0 and primary_share < token_counts[primary_index]:
+            allocated[primary_index] = min(token_counts[primary_index], primary_share + unused)
+        return allocated
+    min_share = min(MIN_STEP_TOKEN_SHARE, remaining_budget // max(len(others), 1))
+    for pos, idx in enumerate(reversed(others)):
+        left = len(others) - pos
+        floor = min(token_counts[idx], min_share)
+        proportional = int(remaining_budget * token_counts[idx] / max(other_total, 1))
+        grant = min(token_counts[idx], max(floor, proportional), max(0, remaining_budget - (left - 1) * min_share))
+        allocated[idx] = grant
+        remaining_budget -= grant
+    if remaining_budget > 0 and allocated[primary_index] < token_counts[primary_index]:
+        allocated[primary_index] = min(token_counts[primary_index], allocated[primary_index] + remaining_budget)
+    return allocated
+
+
+async def workspace_handoff_documents(
+    db: AsyncSession,
+    run: AgentRun,
+    *,
+    context_window: int | None = None,
+    max_output_tokens: int | None = None,
+) -> list[UntrustedDocument]:
+    """按目标模型上下文 Token 预算组装同轮前序与跨轮引用交付，超限交付折叠并指向按需读取工具。"""
     predecessors = await workspace_predecessors(db, run)
     if not predecessors and not run.workspace_source_ids:
         return []
     if not await can_read_workspace_sources(db, run):
         raise WorkspaceHandoffUnavailable("交付资料的访问权限已变化")
-    documents: list[UntrustedDocument] = []
-    for previous in predecessors:
-        answer = await workspace_answer(db, previous)
-        if not answer:
+
+    predecessor_ids = {previous.id for previous in predecessors}
+    ordered_runs: list[tuple[AgentRun, bool]] = [(previous, True) for previous in predecessors]
+    extra_source_ids = [source_id for source_id in (run.workspace_source_ids or ()) if source_id not in predecessor_ids]
+    extra_map: dict[str, AgentRun] = {}
+    if extra_source_ids:
+        for source in await db.scalars(select(AgentRun).where(AgentRun.id.in_(extra_source_ids))):
+            extra_map[source.id] = source
+        for source_id in extra_source_ids:
+            source = extra_map.get(source_id)
+            if source is not None:
+                ordered_runs.append((source, False))
+    if not ordered_runs:
+        return []
+
+    run_ids = [item_run.id for item_run, _ in ordered_runs]
+    agent_ids = {item_run.agent_id for item_run, _ in ordered_runs if item_run.agent_id is not None}
+    agents = (
+        {agent.id: agent for agent in await db.scalars(select(AgentConfig).where(AgentConfig.id.in_(agent_ids)))}
+        if agent_ids
+        else {}
+    )
+    answers = {
+        row.run_id: row.content
+        for row in (
+            await db.execute(
+                select(AgentRunMessage.run_id, AgentRunMessage.content).where(
+                    AgentRunMessage.run_id.in_(run_ids),
+                    AgentRunMessage.owner_id == run.owner_id,
+                    AgentRunMessage.role == MessageRole.ASSISTANT,
+                ),
+            )
+        ).all()
+        if row.content
+    }
+    session_ids = {item_run.session_id for item_run, is_pred in ordered_runs if not is_pred and item_run.session_id is not None}
+    sessions_map = (
+        {sess.id: sess for sess in await db.scalars(select(AgentSession).where(AgentSession.id.in_(session_ids)))}
+        if session_ids
+        else {}
+    )
+    fallback_ids = [item_run.id for item_run, is_pred in ordered_runs if not is_pred and item_run.session_id is None]
+    fallback_origins = (
+        {
+            row.fallback_run_id: (row.thread_id, row.turn)
+            for row in (
+                await db.execute(
+                    select(WorkspaceDispatch.fallback_run_id, WorkspaceDispatch.thread_id, WorkspaceDispatch.turn).where(
+                        WorkspaceDispatch.fallback_run_id.in_(fallback_ids),
+                    ),
+                )
+            ).all()
+        }
+        if fallback_ids
+        else {}
+    )
+
+    items: list[dict] = []
+    for item_run, is_predecessor in ordered_runs:
+        answer = answers.get(item_run.id, "")
+        if is_predecessor and not answer:
             raise WorkspaceHandoffUnavailable("前序阶段缺少最终答复")
-        agent = await db.get(AgentConfig, previous.agent_id) if previous.agent_id is not None else None
-        documents.append(
-            UntrustedDocument(
-                source_type="predecessor_delivery",
-                content=answer[:MAX_HANDOFF_CHARACTERS_PER_STEP],
-                source_agent_id=previous.agent_id,
-                source_agent_name=agent.name if agent else None,
-                owned_by_actor=(agent.owner_id == run.owner_id) if agent else None,
-                run_id=previous.id,
-                step=previous.workspace_step,
-                label=f"第 {previous.workspace_step} 步交付",
-                truncated=len(answer) > MAX_HANDOFF_CHARACTERS_PER_STEP,
-            ),
+        agent = agents.get(item_run.agent_id) if item_run.agent_id is not None else None
+        origin = None
+        if not is_predecessor:
+            if item_run.session_id is not None:
+                sess = sessions_map.get(item_run.session_id)
+                if sess and sess.workspace_thread_id and sess.workspace_turn is not None:
+                    origin = (sess.workspace_thread_id, sess.workspace_turn)
+            else:
+                origin = fallback_origins.get(item_run.id)
+        items.append(
+            {
+                "run_id": item_run.id,
+                "is_predecessor": is_predecessor,
+                "agent_id": item_run.agent_id,
+                "agent_name": agent.name if agent else ("普通对话" if not is_predecessor else None),
+                "owned_by_actor": (agent.owner_id == run.owner_id) if agent else (True if not is_predecessor else None),
+                "step": item_run.workspace_step,
+                "turn": origin[1] if origin else None,
+                "label": (
+                    f"第 {item_run.workspace_step} 步交付"
+                    if is_predecessor
+                    else (
+                        f"第 {item_run.workspace_step} 步参考交付"
+                        if item_run.workspace_step is not None
+                        else (f"第 {origin[1]} 轮参考交付" if origin else "参考交付")
+                    )
+                ),
+                "answer": answer,
+                "tokens": estimate_text_tokens(answer),
+            },
         )
-    for source_id in run.workspace_source_ids or ():
-        if any(source_id == previous.id for previous in predecessors):
-            continue
-        source = await db.get(AgentRun, source_id)
-        origin = await workspace_origin(db, source)
-        agent = await db.get(AgentConfig, source.agent_id) if source.agent_id is not None else None
-        answer = await workspace_answer(db, source)
+
+    effective_window = context_window
+    if effective_window is None and run.model_id is not None:
+        model = await db.get(ModelCatalog, run.model_id)
+        effective_window = model.context_window if model is not None else None
+    window = effective_window if effective_window and effective_window > 0 else DEFAULT_HANDOFF_CONTEXT_WINDOW
+    output_reserve = max_output_tokens if max_output_tokens is not None else (run.agent_max_output_tokens or get_config().AGENT_DEFAULT_MAX_OUTPUT_TOKENS)
+    available_input = max(window - output_reserve, MIN_HANDOFF_TOKEN_BUDGET)
+    total_budget = max(MIN_HANDOFF_TOKEN_BUDGET, min(MAX_HANDOFF_TOKEN_BUDGET, int(available_input * HANDOFF_BUDGET_RATIO)))
+
+    allocations = _allocate_handoff_budgets(items, total_budget)
+    documents: list[UntrustedDocument] = []
+    for item, target_tokens in zip(items, allocations, strict=True):
+        raw_answer = item["answer"]
+        content = _compress_delivery_to_token_budget(raw_answer, run_id=item["run_id"], target_tokens=target_tokens)
         documents.append(
             UntrustedDocument(
-                source_type="referenced_delivery",
-                content=answer[:6000],
-                source_agent_id=source.agent_id,
-                source_agent_name=agent.name if agent else "普通对话",
-                owned_by_actor=(agent.owner_id == run.owner_id) if agent else True,
-                run_id=source.id,
-                turn=origin[1] if origin else None,
-                label=f"第 {origin[1]} 轮参考交付" if origin else "参考交付",
-                truncated=len(answer) > 6000,
+                source_type="predecessor_delivery" if item["is_predecessor"] else "referenced_delivery",
+                content=content,
+                source_agent_id=item["agent_id"],
+                source_agent_name=item["agent_name"],
+                owned_by_actor=item["owned_by_actor"],
+                run_id=item["run_id"],
+                step=item["step"] if item["is_predecessor"] else None,
+                turn=item["turn"],
+                label=item["label"],
+                truncated=item["tokens"] > target_tokens and content != raw_answer,
             ),
         )
     return documents

@@ -37,11 +37,18 @@ def count_context_tokens(messages: list[BaseMessage], *, tools: list[BaseTool | 
     return baseline + math.ceil(sum(not character.isascii() for character in text) * 0.55)
 
 
+def estimate_text_tokens(text: str) -> int:
+    """近似估算纯文本在中英文混合场景下的 Token 占用。"""
+    if not text:
+        return 0
+    return math.ceil(len(text) / 4 + sum(not char.isascii() for char in text) * 0.55)
+
+
 def _measure(text: str) -> dict:
     """分别报告 UTF-8 字节和近似 Token；两者不能互相当作硬限制。"""
     return {
         "bytes": len(text.encode()),
-        "tokens": math.ceil(len(text) / 4 + sum(not char.isascii() for char in text) * 0.55),
+        "tokens": estimate_text_tokens(text),
     }
 
 

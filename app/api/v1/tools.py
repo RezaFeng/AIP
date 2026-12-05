@@ -43,6 +43,7 @@ BUILTIN_TOOLS = (
     ("read_text_artifact", "经审批读取当前用户的文本附件"),
     ("list_session_artifacts", "列出本会话已生成的产物"),
     ("read_generated_artifact", "读取本会话已生成的产物"),
+    ("read_workspace_delivery", "按需分页读取前序或引用成员的完整交付正文"),
     ("create_text_artifact", "生成文本文件"),
     ("create_document_artifact", "生成 DOCX 或 PDF"),
     ("create_spreadsheet_artifact", "生成 XLSX"),
