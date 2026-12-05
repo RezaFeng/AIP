@@ -25,13 +25,12 @@ from app.db.session import get_db_session
 from app.models.admin import Admin
 from app.models.agent_run import AgentRun
 from app.models.tool import ToolInvocation, UserTool, UserToolVersion
-from app.schemas.tool import McpDiscoverIn, ToolCreateIn, ToolTestIn, ToolUpdateIn, ToolEnvironmentRetryIn, ToolCredentialRevokeIn
+from app.schemas.tool import ToolCreateIn, ToolTestIn, ToolUpdateIn, ToolEnvironmentRetryIn, ToolCredentialRevokeIn
 from app.schemas.tool import ToolWriteContractVerifyIn
 from app.services.identity import audit
 from app.services.mcp_tools import discover_mcp_tools
 from app.services.mcp_access import can_access_tool
 from app.services.mcp_connections import bind_connection
-from app.services.provider_credentials import decrypt_credentials
 from app.services.script_sandbox import SandboxExecutionError, SandboxConfigurationError, run_script
 from app.services.tool_environments import pin_script_image, environment_output, initial_environment_fields, require_script_environment
 from app.services.user_tools import cancel_tool_runs, model_tool_name, tool_display_name, validate_tool_definition, version_fields
@@ -129,18 +128,17 @@ async def _owned(db: AsyncSession, tool_id: int, actor_id: int, lock: bool = Fal
 
 
 async def _prepare(
-    kind: str, name: str, fields: dict, token: str | None, db: AsyncSession, owner_id: int, previous: UserToolVersion | None = None
+    kind: str, name: str, fields: dict, db: AsyncSession, owner_id: int, previous: UserToolVersion | None = None
 ) -> tuple[dict, str, bool, str]:
-    """验证 Tool 执行定义，MCP 输入结构从远端发现结果取得。"""
+    """验证 Tool 执行定义，MCP 输入结构必须通过已保存连接从远端发现取得。"""
     if kind == ToolKind.MCP:
-        if fields.get("mcp_connection_id"):
-            await bind_connection(db, fields, owner_id)
+        if not fields.get("mcp_connection_id"):
+            raise CustomException(status_code=400, custom_code=10005, detail="MCP Tool 必须关联已保存的 MCP 连接")
+        await bind_connection(db, fields, owner_id)
         try:
             sessions = async_sessionmaker(db.bind, expire_on_commit=False)
             async with tool_execution_slot(sessions, owner_id, None, ToolLeaseKind.CALL, get_config().MCP_DISCOVERY_TIMEOUT_SECONDS):
-                target = fields.get("mcp_config") or fields["mcp_url"]
-                secret = fields["encrypted_credentials"] if fields.get("mcp_config") else token
-                found = await discover_mcp_tools(target, secret)
+                found = await discover_mcp_tools(fields["mcp_config"], fields["encrypted_credentials"])
         except ToolCapacityError as exc:
             raise CustomException(status_code=429, custom_code=10005, detail=str(exc)) from exc
         except Exception as exc:
@@ -199,20 +197,6 @@ async def list_tool_catalog(actor: Admin = Depends(get_current_admin), db: Async
     )
 
 
-@router.post("/mcp/discover", summary="发现旧 HTTP 配置中的 MCP 工具", deprecated=True)
-async def discover_tools(body: McpDiscoverIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    """校验公网连接并列出远端工具，不保存提交的凭据。"""
-    try:
-        sessions = async_sessionmaker(db.bind, expire_on_commit=False)
-        async with tool_execution_slot(sessions, actor.id, None, ToolLeaseKind.CALL, get_config().MCP_DISCOVERY_TIMEOUT_SECONDS):
-            found = await discover_mcp_tools(body.url, body.bearer_token)
-    except ToolCapacityError as exc:
-        raise CustomException(status_code=429, custom_code=10005, detail=str(exc)) from exc
-    except Exception as exc:
-        raise CustomException(status_code=409, custom_code=10005, detail="MCP 连接或工具发现失败") from exc
-    return api_response(data=found, is_pop=False)
-
-
 @router.get("/runs/{run_id}/calls", summary="查询本轮 Tool 调用记录")
 async def list_tool_calls(run_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """仅向 Run 所有者返回脱敏的用户 Tool 调用状态。"""
@@ -253,7 +237,7 @@ async def create_tool(body: ToolCreateIn, actor: Admin = Depends(get_current_adm
     except ValueError as exc:
         raise CustomException(status_code=400, custom_code=10005, detail=str(exc)) from exc
     name = body.name or f"tool_{uuid4().hex[:16]}"
-    fields, effect, approval, digest = await _prepare(body.kind, name, fields, body.mcp_bearer_token, db, actor.id)
+    fields, effect, approval, digest = await _prepare(body.kind, name, fields, db, actor.id)
     tool = UserTool(
         owner_id=actor.id,
         name=name,
@@ -327,21 +311,7 @@ async def update_tool(tool_id: int, body: ToolUpdateIn, actor: Admin = Depends(g
         )
     except ValueError as exc:
         raise CustomException(status_code=400, custom_code=10005, detail=str(exc)) from exc
-    if tool.kind != ToolKind.MCP and (changes.get("clear_mcp_credentials") or changes.get("mcp_bearer_token")):
-        raise CustomException(status_code=400, custom_code=10005, detail="脚本 Tool 不能管理 MCP 凭据")
-    if (
-        previous.encrypted_credentials
-        and previous.version <= (tool.credentials_revoked_through or 0)
-        and not (changes.get("mcp_bearer_token") or changes.get("clear_mcp_credentials"))
-    ):
-        raise CustomException(status_code=409, custom_code=10005, detail="凭据已撤销，请替换或清除后发布新版本")
-    token, _ = decrypt_credentials(fields["encrypted_credentials"])
-    fields, effect, approval, digest = await _prepare(tool.kind, tool.name, fields, token, db, actor.id, previous)
-    credentials_changed = bool(changes.get("mcp_bearer_token") or changes.get("clear_mcp_credentials"))
-    if credentials_changed:
-        tool.credentials_revoked_through = tool.current_version
-        await cancel_tool_runs(db, tool, credentials_only=True)
-        audit(db, "tool.credentials_rotated", actor_id=actor.id, target_id=tool.id)
+    fields, effect, approval, digest = await _prepare(tool.kind, tool.name, fields, db, actor.id, previous)
     if (tool.visibility == Visibility.PUBLIC and visibility == Visibility.PRIVATE) or (
         previous.encrypted_credentials and previous.share_credentials and not fields["share_credentials"]
     ):
@@ -350,7 +320,7 @@ async def update_tool(tool_id: int, body: ToolUpdateIn, actor: Admin = Depends(g
         await cancel_tool_runs(db, tool)
     execution_changed = any(
         fields[key] != getattr(previous, key)
-        for key in ("requirements", "input_schema", "script_language", "source_code", "mcp_url", "mcp_tool_name", "encrypted_credentials")
+        for key in ("requirements", "input_schema", "script_language", "source_code", "mcp_connection_id", "mcp_connection_version", "mcp_config", "mcp_tool_name", "encrypted_credentials")
     )
     verified = tool.kind == ToolKind.MCP or previous.verified and not execution_changed
     if tool.kind == ToolKind.SCRIPT and not verified:

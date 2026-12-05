@@ -91,6 +91,7 @@ async def fixed_tools(db, run, *, count=17, write=False, huge=False, url="http:/
                 recovery_policy="manual" if write else "safe",
                 requires_approval=write,
                 verified=True,
+                mcp_config={"transport": "streamable_http", "url": url},
                 mcp_url=url,
                 mcp_tool_name="create_orders" if write else f"query_{index}",
             )
@@ -195,7 +196,7 @@ def test_dynamic_real_http_write_survives_new_worker_and_approval(tmp_path, monk
                 await fixed_tools(db, run, count=1, write=True, url=url)
                 await db.flush()
                 version = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == 1))
-                version.input_schema = (await mcp_tools.discover_mcp_tools(url))[0]["input_schema"]
+                version.input_schema = (await mcp_tools.discover_mcp_tools({"transport": "streamable_http", "url": url}))[0]["input_schema"]
             if mode == "transport_limit":
                 monkeypatch.setattr(get_config(), "MCP_RESPONSE_MAX_BYTES", 8192)
             model = SearchModel(

@@ -58,7 +58,6 @@ from app.services.mcp_tools import invoke_mcp_tool
 from app.services.memory_retrieval import MEMORY_TOOL_NAME, memory_search_tool, record_memory_search
 from app.services.presentation_artifacts import ArtifactSlide, render_presentation_artifact
 from app.services.private_blob_store import read_blob, using_s3
-from app.services.provider_credentials import decrypt_credentials
 from app.services.run_manager import _append_running_event
 from app.services.script_sandbox import ScriptInputRejected, run_script
 from app.services.session_approval import allowed_session_tools
@@ -1063,12 +1062,12 @@ class McpToolSource(_UserToolSourceBase):
                                 **arguments,
                                 selected_version.idempotency_key_field: call_id,
                             }
-                    token, _ = decrypt_credentials(selected_version.encrypted_credentials)
                     if not await can_borrow_credentials(current_db, selected, selected_version, run.owner_id):
                         raise ValueError("MCP 凭据未授权共享")
-                    url = selected_version.mcp_config or selected_version.mcp_url
-                    if selected_version.mcp_config:
-                        token = selected_version.encrypted_credentials
+                    config = selected_version.mcp_config
+                    if not isinstance(config, dict):
+                        raise ValueError("MCP 工具缺少有效的连接配置")
+                    credentials = selected_version.encrypted_credentials
                     remote_name = selected_version.mcp_tool_name
                     expected_schema = selected_version.input_schema
                     validate_tool_arguments(selected_version.input_schema, arguments)
@@ -1087,17 +1086,17 @@ class McpToolSource(_UserToolSourceBase):
                     response,
                     tool_ctx,
                     tool_name=model_tool_name(selected),
-                    config=url,
-                    credentials=selected_version.encrypted_credentials,
+                    config=config,
+                    credentials=credentials,
                 )
 
             is_read_only = selected_version.effect == ToolEffect.READ
             try:
                 return await invoke_mcp_tool(
-                    url,
+                    config,
                     remote_name,
                     arguments,
-                    token,
+                    credentials,
                     timeout,
                     expected_schema,
                     expected_read_only=is_read_only,

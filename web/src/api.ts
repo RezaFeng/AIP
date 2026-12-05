@@ -357,8 +357,8 @@ export type ToolDraft = {
   name?: string; display_name?: string; description: string; kind: "script" | "mcp"; visibility: "private" | "public";
   input_schema?: Record<string, unknown> | null; script_language?: "python" | "bash" | null;
   mcp_connection_id?: number | null;
-  source_code?: string | null; mcp_url?: string | null; mcp_tool_name?: string | null;
-  mcp_bearer_token?: string; share_credentials?: boolean; requires_approval?: boolean; requirements?: string[];
+  source_code?: string | null; mcp_tool_name?: string | null;
+  share_credentials?: boolean; requires_approval?: boolean; requirements?: string[];
   approval_mode?: ToolApprovalMode; effect?: "read" | "write"; read_only_reason?: string;
   recovery_policy?: "manual" | "idempotent"; idempotency_key_field?: string;
 };
@@ -380,8 +380,6 @@ export const retryToolEnvironment = (id: number, expectedVersion: number): Promi
 export const deleteUserTool = (id: number): Promise<void> => request(`/tools/${id}`, { method: "DELETE" });
 export const testUserTool = (id: number, args: Record<string, unknown>): Promise<{ result: string }> =>
   request(`/tools/${id}/test`, { method: "POST", body: JSON.stringify({ arguments: args }) });
-export const discoverMcpTools = (url: string, bearerToken?: string): Promise<DiscoveredTool[]> =>
-  request("/tools/mcp/discover", { method: "POST", body: JSON.stringify({ url, bearer_token: bearerToken || null }) });
 
 export type McpConnection = {
   auth_type?: "none" | "bearer" | "api_key"; api_key_header?: string | null; header_names?: string[]; sensitive_header_names?: string[]; has_auth_key?: boolean; config_revoked_through?: number;

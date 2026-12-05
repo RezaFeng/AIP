@@ -125,8 +125,11 @@ async def call(pool, run, url, schema, value="page", timeout=5, connection=11, *
     }
     if stateful is not None:
         identity["stateful"] = stateful
+    async def handle_result(payload):
+        return json.dumps(payload, ensure_ascii=False)
+
     return await mcp_tools.invoke_mcp_tool(
-        url,
+        url if isinstance(url, dict) else {"transport": "streamable_http", "url": url},
         "inspect",
         {
             "value": value,
@@ -137,6 +140,7 @@ async def call(pool, run, url, schema, value="page", timeout=5, connection=11, *
         expected_read_only=True,
         session_pool=pool,
         session_identity=identity,
+        result_handler=handle_result,
     )
 
 
@@ -150,7 +154,7 @@ def test_http_sessions_survive_approval_and_isolate_users_runs(tmp_path, monkeyp
 
     async def exercise():
         async with database(tmp_path / "sessions.db") as sessions, http_server(monkeypatch) as (url, requests, deleted, _):
-            schema = (await mcp_tools.discover_mcp_tools(url))[0]["input_schema"]
+            schema = (await mcp_tools.discover_mcp_tools({"transport": "streamable_http", "url": url}))[0]["input_schema"]
             deleted.clear()
             pool = RunMcpSessions(sessions, "worker-a")
             other = RunMcpSessions(sessions, "worker-b")
@@ -204,7 +208,7 @@ def test_http_session_loss_and_quota_never_replay(tmp_path, monkeypatch, expiry)
 
     async def exercise():
         async with database(tmp_path / "loss.db") as sessions, http_server(monkeypatch) as (url, requests, deleted, _):
-            schema = (await mcp_tools.discover_mcp_tools(url))[0]["input_schema"]
+            schema = (await mcp_tools.discover_mcp_tools({"transport": "streamable_http", "url": url}))[0]["input_schema"]
             pool = RunMcpSessions(sessions, "worker-a")
             run = await running(sessions)
             try:
@@ -261,7 +265,7 @@ def test_http_timeout_sends_cancel_keeps_session_and_continues(tmp_path, monkeyp
 
     async def exercise():
         async with database(tmp_path / "timeout.db") as sessions, http_server(monkeypatch) as (url, requests, deleted, entered):
-            schema = (await mcp_tools.discover_mcp_tools(url))[0]["input_schema"]
+            schema = (await mcp_tools.discover_mcp_tools({"transport": "streamable_http", "url": url}))[0]["input_schema"]
             deleted.clear()
             pool = RunMcpSessions(sessions, "worker-a")
             run = await running(sessions)
@@ -418,7 +422,7 @@ def test_http_404_does_not_reinitialize_or_replay(tmp_path, monkeypatch):
 
     async def exercise():
         async with database(tmp_path / "404.db") as sessions, http_server(monkeypatch) as (url, requests, _, _):
-            schema = (await mcp_tools.discover_mcp_tools(url))[0]["input_schema"]
+            schema = (await mcp_tools.discover_mcp_tools({"transport": "streamable_http", "url": url}))[0]["input_schema"]
             pool = RunMcpSessions(sessions, "worker-404")
             run = await running(sessions)
             try:
@@ -469,7 +473,7 @@ def test_real_worker_routing_preserves_http_state_across_approval(tmp_path, monk
 
     async def exercise():
         async with database(tmp_path / "worker.db") as sessions, http_server(monkeypatch) as (url, requests, deleted, _):
-            schema = (await mcp_tools.discover_mcp_tools(url))[0]["input_schema"]
+            schema = (await mcp_tools.discover_mcp_tools({"transport": "streamable_http", "url": url}))[0]["input_schema"]
             async with sessions.begin() as db:
                 # 两个固定 Tool 共享同一远端连接，但审批策略不同。
                 from app.models.mcp_connection import McpConnection
@@ -512,6 +516,7 @@ def test_real_worker_routing_preserves_http_state_across_approval(tmp_path, monk
                             verified=True,
                             mcp_connection_id=11,
                             mcp_connection_version=1,
+                            mcp_config={"transport": "streamable_http", "url": url},
                             mcp_url=url,
                             mcp_tool_name="inspect",
                         )
@@ -640,7 +645,7 @@ def test_real_write_timeout_keeps_unknown_result_and_never_replays(tmp_path, mon
 
     async def exercise():
         async with database(tmp_path / "write.db") as sessions, http_server(monkeypatch) as (url, requests, deleted, entered):
-            schema = (await mcp_tools.discover_mcp_tools(url))[0]["input_schema"]
+            schema = (await mcp_tools.discover_mcp_tools({"transport": "streamable_http", "url": url}))[0]["input_schema"]
             monkeypatch.setattr(get_config(), "MCP_CALL_TIMEOUT_SECONDS", 0.3)
             async with sessions.begin() as db:
                 db.add(
@@ -658,6 +663,7 @@ def test_real_write_timeout_keeps_unknown_result_and_never_replays(tmp_path, mon
                         recovery_policy="manual",
                         requires_approval=True,
                         verified=True,
+                        mcp_config={"transport": "streamable_http", "url": url},
                         mcp_url=url,
                         mcp_tool_name="inspect",
                     )
@@ -712,7 +718,7 @@ def test_concurrent_calls_share_one_session_and_serialize_state(tmp_path, monkey
 
     async def exercise():
         async with database(tmp_path / "ordered.db") as sessions, http_server(monkeypatch) as (url, requests, _, _):
-            schema = (await mcp_tools.discover_mcp_tools(url))[0]["input_schema"]
+            schema = (await mcp_tools.discover_mcp_tools({"transport": "streamable_http", "url": url}))[0]["input_schema"]
             pool = RunMcpSessions(sessions, "ordered-worker")
             run = await running(sessions)
             try:
@@ -737,7 +743,7 @@ def test_other_worker_cleans_encrypted_http_resource_without_business_replay(tmp
 
     async def exercise():
         async with database(tmp_path / "orphan.db") as sessions, http_server(monkeypatch) as (url, requests, deleted, _):
-            schema = (await mcp_tools.discover_mcp_tools(url))[0]["input_schema"]
+            schema = (await mcp_tools.discover_mcp_tools({"transport": "streamable_http", "url": url}))[0]["input_schema"]
             deleted.clear()
             pool = RunMcpSessions(sessions, "crashed-worker")
             run = await running(sessions)
@@ -784,7 +790,7 @@ def test_connection_receive_budget_is_cumulative_without_reinitializing(tmp_path
 
     async def exercise():
         async with database(tmp_path / "budget.db") as sessions, http_server(monkeypatch) as (url, requests, _, _):
-            schema = (await mcp_tools.discover_mcp_tools(url))[0]["input_schema"]
+            schema = (await mcp_tools.discover_mcp_tools({"transport": "streamable_http", "url": url}))[0]["input_schema"]
             monkeypatch.setattr(get_config(), "MCP_RESPONSE_MAX_BYTES", 2048)
             pool = RunMcpSessions(sessions, "budget-worker")
             run = await running(sessions)
@@ -813,7 +819,7 @@ def test_queued_call_rechecks_cancellation_before_sending(tmp_path, monkeypatch)
 
     async def exercise():
         async with database(tmp_path / "queued.db") as sessions, http_server(monkeypatch) as (url, requests, _, entered):
-            schema = (await mcp_tools.discover_mcp_tools(url))[0]["input_schema"]
+            schema = (await mcp_tools.discover_mcp_tools({"transport": "streamable_http", "url": url}))[0]["input_schema"]
             pool = RunMcpSessions(sessions, "queued-worker")
             run = await running(sessions)
             first = second = None
@@ -965,7 +971,7 @@ def test_session_caches_tools_list_invalidates_on_notification_and_owns_once(tmp
                     await asyncio.sleep(0.01)
             monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "127.0.0.1")
             url = f"http://127.0.0.1:{port}/mcp"
-            schema = (await mcp_tools.discover_mcp_tools(url))[0]["input_schema"]
+            schema = (await mcp_tools.discover_mcp_tools({"transport": "streamable_http", "url": url}))[0]["input_schema"]
             requests.clear()
 
             async with database(tmp_path / "cache_own.db") as sessions:
@@ -1064,7 +1070,7 @@ def test_stateless_session_rebuilds_after_idle_and_http_404(tmp_path, monkeypatc
 
     async def exercise():
         async with database(tmp_path / "stateless.db") as sessions, http_server(monkeypatch) as (url, requests, _, _):
-            schema = (await mcp_tools.discover_mcp_tools(url))[0]["input_schema"]
+            schema = (await mcp_tools.discover_mcp_tools({"transport": "streamable_http", "url": url}))[0]["input_schema"]
             pool = RunMcpSessions(sessions, "worker-stateless")
             run = await running(sessions)
             try:
@@ -1114,7 +1120,7 @@ def test_mcp_call_timeout_returns_error_to_model_without_killing_session(tmp_pat
 
     async def exercise():
         async with database(tmp_path / "timeout_run.db") as sessions, http_server(monkeypatch) as (url, requests, deleted, entered):
-            schema = (await mcp_tools.discover_mcp_tools(url))[0]["input_schema"]
+            schema = (await mcp_tools.discover_mcp_tools({"transport": "streamable_http", "url": url}))[0]["input_schema"]
             deleted.clear()
             async with sessions.begin() as db:
                 db.add(ProviderConnection(id=1, name="p", name_key="p", kind="ollama", base_url="http://localhost:11434", creator_id=1))
@@ -1151,6 +1157,7 @@ def test_mcp_call_timeout_returns_error_to_model_without_killing_session(tmp_pat
                         recovery_policy="safe",
                         requires_approval=False,
                         verified=True,
+                        mcp_config={"transport": "streamable_http", "url": url},
                         mcp_url=url,
                         mcp_tool_name="inspect",
                     )

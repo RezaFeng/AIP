@@ -114,7 +114,9 @@ def test_mcp_failure_in_real_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPat
                     UserTool(id=3, owner_id=1, name="context7", description="查询文档", kind="mcp", visibility="private", current_version=1, enabled=True),
                     UserToolVersion(
                         tool_id=3, version=1, content_hash="a" * 64, input_schema=SCHEMA, effect="read", recovery_policy="safe",
-                        requires_approval=False, verified=True, mcp_url="https://mcp.example.com/mcp", mcp_tool_name="query-docs",
+                        requires_approval=False, verified=True,
+                        mcp_config={"transport": "streamable_http", "url": "https://mcp.example.com/mcp"},
+                        mcp_url="https://mcp.example.com/mcp", mcp_tool_name="query-docs",
                     ),
                 ])
                 run = await create_run(db, 1, input_text="查询文档")
@@ -170,11 +172,21 @@ def test_mcp_write_errors_still_stop_and_read_feedback_is_bounded(monkeypatch: p
         """只读反馈保持有界，写工具沿用终止语义。"""
         from app.services.tool_arguments import MCPReadToolError
 
+        async def handle_result(payload):
+            return json.dumps(payload, ensure_ascii=False)
+
         with pytest.raises(MCPReadToolError if read_only else ValueError) as failure:
             await mcp_tools.invoke_mcp_tool(
-                "https://mcp.example.com/mcp", "query-docs", {
+                {"transport": "streamable_http", "url": "https://mcp.example.com/mcp"},
+                "query-docs",
+                {
                     "libraryId": "/old/library",
-                }, None, 10, SCHEMA, expected_read_only=read_only,
+                },
+                None,
+                10,
+                SCHEMA,
+                expected_read_only=read_only,
+                result_handler=handle_result,
             )
         if read_only:
             payload = json.loads(str(failure.value))

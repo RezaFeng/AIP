@@ -102,6 +102,7 @@ async def add_tools(sessions, mode=ToolApprovalMode.ALWAYS, owner_id=1):
                     verified=True,
                     mcp_connection_id=1,
                     mcp_connection_version=1,
+                    mcp_config={"transport": "streamable_http", "url": "https://mcp.invalid/mcp"},
                     mcp_url="https://mcp.invalid/mcp",
                     mcp_tool_name=f"click_{tool_id}",
                 )

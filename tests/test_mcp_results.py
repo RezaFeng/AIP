@@ -297,7 +297,7 @@ def test_formal_worker_large_write_success_or_unknown_without_replay(tmp_path, m
 
             monkeypatch.setattr("app.services.tool_results.stage_generated_artifact", slow_storage)
         async with database(tmp_path / "worker.db") as sessions, remote_server(monkeypatch, error=mode == "remote_error") as (url, calls):
-            remote = (await mcp_tools.discover_mcp_tools(url))[0]
+            remote = (await mcp_tools.discover_mcp_tools({"transport": "streamable_http", "url": url}))[0]
             async with sessions.begin() as db:
                 db.add(
                     UserTool(id=9, owner_id=1, name="large_write", description="创建订单", kind="mcp", visibility="private", enabled=True, current_version=1)
@@ -312,6 +312,7 @@ def test_formal_worker_large_write_success_or_unknown_without_replay(tmp_path, m
                         recovery_policy="manual",
                         requires_approval=True,
                         verified=True,
+                        mcp_config={"transport": "streamable_http", "url": url},
                         mcp_url=url,
                         mcp_tool_name="create_orders",
                     )

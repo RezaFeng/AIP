@@ -21,7 +21,6 @@ from app.services.mcp_access import (
     shared_tool_ids,
     tool_share,
 )
-from app.services.mcp_connections import require_connection
 from app.services.mcp_policy import tool_callability
 from app.services.mcp_sync import connection_preview
 
@@ -131,8 +130,6 @@ async def _assert_blocked_everywhere(
     if check_group:
         with pytest.raises(CustomException):
             await require_group_access(db, connection.id, tool.id, 2)
-    with pytest.raises(CustomException):
-        await require_connection(db, tool, version, actor_id)
     decision = await tool_callability(db, tool, version, actor_id)
     assert decision["status"] == ToolCallability.BLOCKED
     if actor_id == 1 or tool.visibility == Visibility.PUBLIC:
@@ -158,7 +155,6 @@ def test_connection_validity_baseline_and_failure_consistency() -> None:
                 assert await can_access_tool(db, tool, version, 2) is True
                 assert await can_borrow_credentials(db, tool, version, 2) is True
                 await require_group_access(db, conn_id, tool_id, 2)
-                await require_connection(db, tool, version, 2)
                 remote_tools = [
                     {
                         "name": "read_order",
@@ -234,8 +230,6 @@ def test_share_revocation_and_public_credential_revocation_consistency() -> None
                 assert await can_borrow_credentials(db, tool, version, 2) is False
                 with pytest.raises(CustomException):
                     await require_group_access(db, conn_id, tool_id, 2)
-                with pytest.raises(CustomException):
-                    await require_connection(db, tool, version, 2)
                 assert (await tool_callability(db, tool, version, 2))["status"] == ToolCallability.BLOCKED
 
         async with _isolated_db() as sessions:
@@ -249,15 +243,11 @@ def test_share_revocation_and_public_credential_revocation_consistency() -> None
                 connection.enabled = False
                 assert connection_valid(version, connection, owner_id=1) == ToolBlockReason.CONNECTION_DISABLED
                 assert await can_borrow_credentials(db, tool, version, 3) is False
-                with pytest.raises(CustomException):
-                    await require_connection(db, tool, version, 3)
                 assert (await tool_callability(db, tool, version, 3))["reason"] == ToolBlockReason.CONNECTION_DISABLED
 
                 connection.enabled = True
                 connection.share_credentials = False
                 assert await can_borrow_credentials(db, tool, version, 3) is False
-                with pytest.raises(CustomException):
-                    await require_connection(db, tool, version, 3)
                 assert (await tool_callability(db, tool, version, 3))["reason"] == ToolBlockReason.CREDENTIALS_NOT_SHARED
 
     asyncio.run(exercise())

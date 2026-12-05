@@ -219,12 +219,15 @@ def test_mcp_discovery_rejects_unbounded_pages_and_schema(monkeypatch) -> None:
 
 
 def test_mcp_credentials_rotate_clear_revoke_and_cancel_old_runs(tmp_path, monkeypatch) -> None:
-    """轮换及清除撤销历史凭据，远端失联时仍可撤销，跨用户不可管理密钥。"""
+    """轮换及清除连接凭据并重绑定工具，远端失联时仍可撤销，跨用户不可管理密钥。"""
     tokens = []
     monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "1.1.1.1")
 
-    async def discover(url, token):
+    async def discover(config, secret):
         """模拟有凭据和匿名发现，记录实际使用的密钥。"""
+        from app.services.provider_credentials import decrypt_credentials
+
+        token, _ = decrypt_credentials(secret)
         tokens.append(token)
         return [
             {
@@ -239,27 +242,45 @@ def test_mcp_credentials_rotate_clear_revoke_and_cancel_old_runs(tmp_path, monke
     monkeypatch.setattr("app.api.v1.tools.discover_mcp_tools", discover)
 
     async def exercise():
-        """通过 HTTP 管理凭据，再用固定 Run 版本核对撤销语义。"""
+        """通过 MCP 连接与 Tool 发布接口管理凭据，并用固定 Run 版本核对撤销语义。"""
         async with _database(tmp_path) as sessions, _http_platform(sessions) as (client, headers):
             owner, other = headers
+            conn_resp = await client.post(
+                "/api/v1/mcp-connections",
+                headers=owner,
+                json={
+                    "name": "cred_conn",
+                    "transport": "streamable_http",
+                    "url": "https://mcp.example.com/mcp",
+                    "bearer_token": "first-private-secret",
+                    "share_credentials": False,
+                },
+            )
+            assert conn_resp.status_code == 201, conn_resp.text
+            conn_id = conn_resp.json()["data"]["id"]
             payload = {
                 "name": "credential_lookup",
                 "description": "查询信息",
                 "kind": "mcp",
                 "visibility": "public",
-                "mcp_url": "https://mcp.example.com/mcp",
+                "mcp_connection_id": conn_id,
                 "mcp_tool_name": "lookup",
-                "mcp_bearer_token": "first-private-secret",
             }
-            assert (await client.post("/api/v1/tools", headers=owner, json=payload)).status_code == 400
-            created = await client.post(
-                "/api/v1/tools",
-                headers=owner,
-                json={
-                    **payload,
-                    "share_credentials": True,
-                },
-            )
+            assert (await client.post("/api/v1/tools", headers=owner, json=payload)).status_code == 409
+            assert (
+                await client.put(
+                    f"/api/v1/mcp-connections/{conn_id}",
+                    headers=owner,
+                    json={
+                        "name": "cred_conn",
+                        "transport": "streamable_http",
+                        "url": "https://mcp.example.com/mcp",
+                        "share_credentials": True,
+                        "expected_version": 1,
+                    },
+                )
+            ).status_code == 200
+            created = await client.post("/api/v1/tools", headers=owner, json=payload)
             assert created.status_code == 201, created.text
             data = created.json()["data"]
             tool_id = data["id"]
@@ -276,57 +297,111 @@ def test_mcp_credentials_rotate_clear_revoke_and_cancel_old_runs(tmp_path, monke
                     },
                 )
             ).status_code == 404
+            rotated_conn = await client.put(
+                f"/api/v1/mcp-connections/{conn_id}",
+                headers=owner,
+                json={
+                    "name": "cred_conn",
+                    "transport": "streamable_http",
+                    "url": "https://mcp.example.com/mcp",
+                    "bearer_token": "second-private-secret",
+                    "share_credentials": True,
+                    "expected_version": 2,
+                },
+            )
+            assert rotated_conn.status_code == 200, rotated_conn.text
             rotated = await client.put(
                 f"/api/v1/tools/{tool_id}",
                 headers=owner,
                 json={
                     "expected_version": 1,
-                    "mcp_bearer_token": "second-private-secret",
+                    "mcp_connection_id": conn_id,
                 },
             )
             assert rotated.status_code == 200, rotated.text
-            assert rotated.json()["data"]["credentials_revoked_through"] == 1
             async with sessions() as db:
                 assert (await db.get(AgentRun, run.id)).state == "cancelled"
-                with pytest.raises(Exception, match="授权或版本"):
+                with pytest.raises(Exception, match="授权|撤销|停用"):
                     await load_run_tools(db, run.id, 2)
-            conflict = await client.put(
-                f"/api/v1/tools/{tool_id}",
+            assert (
+                await client.put(
+                    f"/api/v1/mcp-connections/{conn_id}",
+                    headers=owner,
+                    json={
+                        "name": "cred_conn",
+                        "transport": "streamable_http",
+                        "url": "https://mcp.example.com/mcp",
+                        "bearer_token": "other",
+                        "clear_credentials": True,
+                        "expected_version": 3,
+                    },
+                )
+            ).status_code == 400
+            cleared_conn = await client.put(
+                f"/api/v1/mcp-connections/{conn_id}",
                 headers=owner,
                 json={
-                    "expected_version": 2,
-                    "mcp_bearer_token": "other",
-                    "clear_mcp_credentials": True,
+                    "name": "cred_conn",
+                    "transport": "streamable_http",
+                    "url": "https://mcp.example.com/mcp",
+                    "clear_credentials": True,
+                    "expected_version": 3,
                 },
             )
-            assert conflict.status_code == 400
+            assert cleared_conn.status_code == 200, cleared_conn.text
             cleared = await client.put(
                 f"/api/v1/tools/{tool_id}",
                 headers=owner,
                 json={
                     "expected_version": 2,
-                    "clear_mcp_credentials": True,
+                    "mcp_connection_id": conn_id,
                 },
             )
             assert cleared.status_code == 200, cleared.text
             assert cleared.json()["data"]["has_credentials"] is False and tokens[-1] is None
             assert (
                 await client.put(
+                    f"/api/v1/mcp-connections/{conn_id}",
+                    headers=owner,
+                    json={
+                        "name": "cred_conn",
+                        "transport": "streamable_http",
+                        "url": "https://mcp.example.com/mcp",
+                        "bearer_token": "third-private-secret",
+                        "share_credentials": False,
+                        "expected_version": 4,
+                    },
+                )
+            ).status_code == 200
+            assert (
+                await client.put(
                     f"/api/v1/tools/{tool_id}",
                     headers=owner,
                     json={
                         "expected_version": 3,
-                        "mcp_bearer_token": "third-private-secret",
+                        "mcp_connection_id": conn_id,
                     },
                 )
-            ).status_code == 400
+            ).status_code == 409
+            assert (
+                await client.put(
+                    f"/api/v1/mcp-connections/{conn_id}",
+                    headers=owner,
+                    json={
+                        "name": "cred_conn",
+                        "transport": "streamable_http",
+                        "url": "https://mcp.example.com/mcp",
+                        "share_credentials": True,
+                        "expected_version": 5,
+                    },
+                )
+            ).status_code == 200
             restored = await client.put(
                 f"/api/v1/tools/{tool_id}",
                 headers=owner,
                 json={
                     "expected_version": 3,
-                    "mcp_bearer_token": "third-private-secret",
-                    "share_credentials": True,
+                    "mcp_connection_id": conn_id,
                 },
             )
             assert restored.status_code == 200, restored.text
@@ -642,6 +717,7 @@ def test_external_write_injects_idempotency_and_never_replays(tmp_path, monkeypa
                         write_contract_verified=True,
                         requires_approval=True,
                         verified=True,
+                        mcp_config={"transport": "streamable_http", "url": "https://mcp.example.com/mcp"},
                         mcp_url="https://mcp.example.com/mcp",
                         mcp_tool_name="create_record",
                         share_credentials=False,
@@ -681,7 +757,7 @@ def test_credential_revoke_closes_approval_and_signals_running_run(tmp_path, mon
     """撤销凭据同时关闭待审批 Run，执行中的 Run 收到跨进程可见的取消请求。"""
     monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "1.1.1.1")
 
-    async def discover(url, token):
+    async def discover(config, secret):
         """提供真实 API 所需的只读工具发现信息。"""
         return [
             {
@@ -699,6 +775,17 @@ def test_credential_revoke_closes_approval_and_signals_running_run(tmp_path, mon
         """分别构造等待审批及运行中任务，再经 HTTP 撤销凭据。"""
         async with _database(tmp_path) as sessions, _http_platform(sessions) as (client, headers):
             owner = headers[0]
+            conn_resp = await client.post(
+                "/api/v1/mcp-connections",
+                headers=owner,
+                json={
+                    "name": "revoke_conn",
+                    "transport": "streamable_http",
+                    "url": "https://mcp.example.com/mcp",
+                    "bearer_token": "do-not-leak",
+                },
+            )
+            assert conn_resp.status_code == 201, conn_resp.text
             response = await client.post(
                 "/api/v1/tools",
                 headers=owner,
@@ -706,9 +793,8 @@ def test_credential_revoke_closes_approval_and_signals_running_run(tmp_path, mon
                     "name": "revoke_lookup",
                     "description": "查询",
                     "kind": "mcp",
-                    "mcp_url": "https://mcp.example.com/mcp",
+                    "mcp_connection_id": conn_resp.json()["data"]["id"],
                     "mcp_tool_name": "lookup",
-                    "mcp_bearer_token": "do-not-leak",
                 },
             )
             assert response.status_code == 201, response.text
@@ -752,7 +838,7 @@ def test_write_contract_requires_admin_evidence_and_resets_for_new_version(tmp_p
     """普通用户不能自行开放外部写，管理员验收只适用于指定不可变版本。"""
     monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "1.1.1.1")
 
-    async def discover(url, token):
+    async def discover(config, secret):
         """发现具有明确字符串幂等键的外部写工具。"""
         return [
             {
@@ -775,6 +861,16 @@ def test_write_contract_requires_admin_evidence_and_resets_for_new_version(tmp_p
         """通过真实权限入口验收恢复契约并核对新版本重新验证。"""
         async with _database(tmp_path) as sessions, _http_platform(sessions) as (client, headers):
             owner, administrator = headers
+            conn_resp = await client.post(
+                "/api/v1/mcp-connections",
+                headers=owner,
+                json={
+                    "name": "verified_write_conn",
+                    "transport": "streamable_http",
+                    "url": "https://mcp.example.com/mcp",
+                },
+            )
+            assert conn_resp.status_code == 201, conn_resp.text
             response = await client.post(
                 "/api/v1/tools",
                 headers=owner,
@@ -782,7 +878,7 @@ def test_write_contract_requires_admin_evidence_and_resets_for_new_version(tmp_p
                     "name": "verified_write",
                     "description": "幂等写入",
                     "kind": "mcp",
-                    "mcp_url": "https://mcp.example.com/mcp",
+                    "mcp_connection_id": conn_resp.json()["data"]["id"],
                     "mcp_tool_name": "create_record",
                     "effect": "write",
                     "recovery_policy": "idempotent",
@@ -822,28 +918,31 @@ def test_write_contract_requires_admin_evidence_and_resets_for_new_version(tmp_p
 
 
 def test_mcp_discovery_api_rejects_capacity_without_contacting_upstream(tmp_path, monkeypatch) -> None:
-    """发现与正式调用共享名额，容量满时返回 429 且不请求远端。"""
+    """连接发现与正式调用共享名额，容量满时返回 429 且不请求远端，旧工具发现接口已删除。"""
     monkeypatch.setattr(get_config(), "TOOL_CALL_USER_LIMIT", 1)
+    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "1.1.1.1")
     contacted = []
 
-    async def discover(url, token):
+    async def discover(config, secret):
         """记录意外上游请求。"""
         contacted.append(True)
         return []
 
-    monkeypatch.setattr("app.api.v1.tools.discover_mcp_tools", discover)
+    monkeypatch.setattr("app.api.v1.mcp_connections.discover_mcp_tools", discover)
 
     async def exercise():
-        """占满实际用户名额后通过 HTTP 发起发现请求。"""
+        """占满实际用户名额后通过连接发现接口发起请求，并确认旧接口返回 404。"""
         async with _database(tmp_path) as sessions, _http_platform(sessions) as (client, headers):
+            assert (await client.post("/api/v1/tools/mcp/discover", headers=headers[0], json={"url": "https://mcp.example.com/mcp"})).status_code == 404
+            conn = await client.post(
+                "/api/v1/mcp-connections",
+                headers=headers[0],
+                json={"name": "cap_conn", "transport": "streamable_http", "url": "https://mcp.example.com/mcp"},
+            )
+            assert conn.status_code == 201, conn.text
+            conn_id = conn.json()["data"]["id"]
             async with tool_execution_slot(sessions, 1, None, ToolLeaseKind.CALL, 10):
-                response = await client.post(
-                    "/api/v1/tools/mcp/discover",
-                    headers=headers[0],
-                    json={
-                        "url": "https://mcp.example.com/mcp",
-                    },
-                )
+                response = await client.post(f"/api/v1/mcp-connections/{conn_id}/discover", headers=headers[0])
                 assert response.status_code == 429, response.text
                 assert contacted == []
 
@@ -983,36 +1082,59 @@ def test_mcp_sdk_authenticated_discovery_rotation_and_failures(tmp_path: Path, m
     monkeypatch.setattr(_PinnedMcpTransport, "__init__", initialize_transport)
 
     async def exercise():
-        """轮换远端接受的凭据，核对正式发现路由及调用结果。"""
+        """轮换连接凭据，核对正式连接发现路由及调用结果。"""
         nonlocal accepted_token, limited
+        from app.services.provider_credentials import encrypt_credentials
+
+        class InlinePool:
+            async def invoke(self, factory, operation, **_):
+                async with factory() as session:
+                    return await operation(session)
+
+        async def handle_result(payload):
+            return json.dumps(payload, ensure_ascii=False)
+
         async with server.session_manager.run(), _database(tmp_path) as sessions, _http_platform(sessions) as (client, headers):
             owner, _ = headers
+            created = await client.post(
+                "/api/v1/mcp-connections",
+                headers=owner,
+                json={"name": "auth-conn", "transport": "streamable_http", "url": endpoint, "bearer_token": accepted_token},
+            )
+            assert created.status_code == 201, created.text
+            conn_id = created.json()["data"]["id"]
+            version = created.json()["data"]["version"]
 
             async def discover(token):
-                """通过正式业务接口执行鉴权发现。"""
-                return await client.post(
-                    "/api/v1/tools/mcp/discover",
+                """通过连接接口轮换凭据并执行正式鉴权发现。"""
+                nonlocal version
+                updated = await client.put(
+                    f"/api/v1/mcp-connections/{conn_id}",
                     headers=owner,
-                    json={
-                        "url": endpoint,
-                        "bearer_token": token,
-                    },
+                    json={"name": "auth-conn", "transport": "streamable_http", "url": endpoint, "bearer_token": token, "expected_version": version},
                 )
+                assert updated.status_code == 200, updated.text
+                version = updated.json()["data"]["version"]
+                return await client.post(f"/api/v1/mcp-connections/{conn_id}/discover", headers=owner)
 
-            response = await discover(accepted_token)
+            response = await client.post(f"/api/v1/mcp-connections/{conn_id}/discover", headers=owner)
             assert response.status_code == 200, response.text
             remote = response.json()["data"][0]
             assert remote["name"] == "double" and remote["read_only"] is True
+            config = {"transport": "streamable_http", "url": endpoint}
             result = await mcp_tools.invoke_mcp_tool(
-                endpoint,
+                config,
                 "double",
                 {
                     "value": 21,
                 },
-                accepted_token,
+                encrypt_credentials(accepted_token, {}),
                 5,
                 remote["input_schema"],
                 expected_read_only=True,
+                session_pool=InlinePool(),
+                session_identity={"run_id": "m51-gov-test"},
+                result_handler=handle_result,
             )
             assert "42" in result
             accepted_token = "m51-new-test-token"

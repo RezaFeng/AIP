@@ -60,9 +60,18 @@ def test_tool_approval_defaults_and_version_updates(tmp_path: Path, monkeypatch:
                     "kind": kind,
                 }
                 if kind == "mcp":
+                    conn_resp = await client.post(
+                        "/api/v1/mcp-connections",
+                        json={
+                            "name": "approval_conn",
+                            "transport": "streamable_http",
+                            "url": "https://mcp.example.com/mcp",
+                        },
+                    )
+                    assert conn_resp.status_code == 201, conn_resp.text
                     draft.update(
                         {
-                            "mcp_url": "https://mcp.example.com/mcp",
+                            "mcp_connection_id": conn_resp.json()["data"]["id"],
                             "mcp_tool_name": "lookup",
                         },
                     )
@@ -172,6 +181,7 @@ def test_disabling_approval_applies_to_existing_agent_next_run(tmp_path: Path, m
 
     from app.models.agent_config import AgentConfig
     from app.models.agent_run import AgentRun
+    from app.models.mcp_connection import McpConnection
     from app.models.run_approval import RunApproval
     from app.models.tool import AgentTool, RunTool, ToolInvocation, UserTool
     from app.services.run_executor import execute_text_run
@@ -191,9 +201,9 @@ def test_disabling_approval_applies_to_existing_agent_next_run(tmp_path: Path, m
     }
     invoked = []
 
-    async def invoke(url, name, arguments, token, timeout, expected_schema, **kwargs):
+    async def invoke(config, name, arguments, token, timeout, expected_schema, **kwargs):
         """核对开关不会升级原 Agent 固定的连接或执行定义。"""
-        assert url == "https://mcp.example.com/mcp"
+        assert config.get("url") == "https://mcp.example.com/mcp"
         assert name == "lookup" and arguments == {} and expected_schema == schema
         invoked.append(name)
         return '{"ok": true}'
@@ -233,6 +243,15 @@ def test_disabling_approval_applies_to_existing_agent_next_run(tmp_path: Path, m
                     [
                         actor,
                         AgentConfig(id=10, owner_id=1, name="existing agent", default_model_id=1, status=1, is_deleted=0),
+                        McpConnection(
+                            id=1,
+                            owner_id=1,
+                            name="existing_lookup_conn",
+                            version=1,
+                            config={"transport": "streamable_http", "url": "https://mcp.example.com/mcp"},
+                            enabled=True,
+                            share_credentials=False,
+                        ),
                         UserTool(
                             id=3,
                             owner_id=1,
@@ -254,6 +273,9 @@ def test_disabling_approval_applies_to_existing_agent_next_run(tmp_path: Path, m
                             recovery_policy="safe",
                             requires_approval=True,
                             verified=True,
+                            mcp_connection_id=1,
+                            mcp_connection_version=1,
+                            mcp_config={"transport": "streamable_http", "url": "https://mcp.example.com/mcp"},
                             mcp_url="https://mcp.example.com/mcp",
                             mcp_tool_name="lookup",
                             share_credentials=False,
@@ -321,12 +343,21 @@ def test_disabling_approval_applies_to_existing_agent_next_run(tmp_path: Path, m
                 binding = await db.scalar(select(AgentTool).where(AgentTool.agent_id == 10))
                 assert binding.tool_version == 1
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                conn_resp = await client.post(
+                    "/api/v1/mcp-connections",
+                    json={
+                        "name": "new_lookup_conn",
+                        "transport": "streamable_http",
+                        "url": "https://new-mcp.example.com/mcp",
+                    },
+                )
+                assert conn_resp.status_code == 201, conn_resp.text
                 response = await client.put(
                     "/api/v1/tools/3",
                     json={
                         "expected_version": 2,
                         "requires_approval": False,
-                        "mcp_url": "https://new-mcp.example.com/mcp",
+                        "mcp_connection_id": conn_resp.json()["data"]["id"],
                     },
                 )
                 assert response.status_code == 200, response.text

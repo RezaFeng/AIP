@@ -144,6 +144,7 @@ def test_missing_script_fields_can_be_repaired_in_same_run(tmp_path: Path, monke
                         recovery_policy="idempotent" if kind == "mcp" else "safe",
                         idempotency_key_field="request_id" if kind == "mcp" else None,
                         write_contract_verified=kind == "mcp",
+                        mcp_config={"transport": "streamable_http", "url": "https://example.invalid/mcp"} if kind == "mcp" else None,
                         mcp_url="https://example.invalid/mcp" if kind == "mcp" else None,
                         mcp_tool_name="review" if kind == "mcp" else None,
                         requires_approval=False,

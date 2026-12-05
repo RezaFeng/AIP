@@ -8,6 +8,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import timedelta
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -120,11 +121,32 @@ def test_mcp_call_deadline_covers_all_phases(monkeypatch: pytest.MonkeyPatch, mo
 
     async def exercise() -> None:
         """从实际 MCP 调用服务入口验证成功及各阶段超时。"""
+        config = {"transport": "streamable_http", "url": "https://mcp.example/mcp"}
+
+        async def handle_result(payload):
+            return json.dumps(payload, ensure_ascii=False)
+
         if mode == "success":
-            assert '"isError": false' in await mcp_tools.invoke_mcp_tool("https://mcp.example/mcp", "review", {}, None, 300, schema)
+            assert '"isError": false' in await mcp_tools.invoke_mcp_tool(
+                config,
+                "review",
+                {},
+                None,
+                300,
+                schema,
+                result_handler=handle_result,
+            )
         else:
             with pytest.raises(TimeoutError):
-                await mcp_tools.invoke_mcp_tool("https://mcp.example/mcp", "review", {}, None, 300, schema)
+                await mcp_tools.invoke_mcp_tool(
+                    config,
+                    "review",
+                    {},
+                    None,
+                    300,
+                    schema,
+                    result_handler=handle_result,
+                )
         assert timeouts == [0.12] and connection_closed == [True] and session_closed == [True]
         if mode == "initialize":
             assert phases == ["initialize"]
@@ -140,7 +162,7 @@ def test_mcp_discovery_and_sdk_timeout_normalization(monkeypatch: pytest.MonkeyP
     closed = []
 
     @asynccontextmanager
-    async def stalled_connection(url, token, read_timeout):
+    async def stalled_connection(config, credentials, read_timeout):
         """模拟建连阶段停滞，不启动真实网络请求。"""
         assert read_timeout == 0.03
         try:
@@ -154,7 +176,7 @@ def test_mcp_discovery_and_sdk_timeout_normalization(monkeypatch: pytest.MonkeyP
     async def exercise() -> None:
         """验证总时限及 SDK 标准超时均进入同一可操作类别。"""
         with pytest.raises(TimeoutError):
-            await mcp_tools.discover_mcp_tools("https://mcp.example/mcp")
+            await mcp_tools.discover_mcp_tools({"transport": "streamable_http", "url": "https://mcp.example/mcp"})
         assert closed == [True]
         for error in (
             httpx.ReadTimeout("private-detail"),

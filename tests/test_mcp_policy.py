@@ -153,13 +153,22 @@ def test_read_confirmation_versions_sharing_and_callability(tmp_path: Path, monk
             async with sessions.begin() as db:
                 db.add_all(actors.values())
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                conn_resp = await client.post(
+                    "/api/v1/mcp-connections",
+                    json={
+                        "name": "unknown_lookup_conn",
+                        "transport": "streamable_http",
+                        "url": "https://private.invalid/mcp",
+                    },
+                )
+                assert conn_resp.status_code == 201, conn_resp.text
                 response = await client.post(
                     "/api/v1/tools",
                     json={
                         "name": "unknown_lookup",
                         "description": "未知读写声明的查询",
                         "kind": "mcp",
-                        "mcp_url": "https://private.invalid/mcp",
+                        "mcp_connection_id": conn_resp.json()["data"]["id"],
                         "mcp_tool_name": "lookup",
                     },
                 )
@@ -398,13 +407,23 @@ def test_discovery_preserves_missing_hint_and_preflight_never_calls(monkeypatch:
 
     async def exercise() -> None:
         """通过正式发现和调用函数验证提示与业务请求发送状态。"""
-        discovered = await mcp_tools.discover_mcp_tools("https://private.invalid/mcp", None)
+        config = {"transport": "streamable_http", "url": "https://private.invalid/mcp"}
+
+        class InlinePool:
+            async def invoke(self, factory, operation, **_):
+                async with factory() as session:
+                    return await operation(session)
+
+        async def handle_result(payload):
+            return json.dumps(payload, ensure_ascii=False)
+
+        discovered = await mcp_tools.discover_mcp_tools(config, None)
         assert discovered[0]["read_only"] is None and discovered[0]["annotations"] == {
             "idempotentHint": True,
         }
         with pytest.raises(ToolNotSentError):
             await mcp_tools.invoke_mcp_tool(
-                "https://private.invalid/mcp",
+                config,
                 "lookup",
                 {},
                 None,
@@ -413,10 +432,13 @@ def test_discovery_preserves_missing_hint_and_preflight_never_calls(monkeypatch:
                     "type": "object",
                     "required": ["changed"],
                 },
+                session_pool=InlinePool(),
+                session_identity={"run_id": "policy-test-1"},
+                result_handler=handle_result,
             )
         with pytest.raises(ToolNotSentError):
             await mcp_tools.invoke_mcp_tool(
-                "https://private.invalid/mcp",
+                config,
                 "lookup",
                 {},
                 None,
@@ -428,6 +450,9 @@ def test_discovery_preserves_missing_hint_and_preflight_never_calls(monkeypatch:
                 expected_annotations={
                     "readOnlyHint": True,
                 },
+                session_pool=InlinePool(),
+                session_identity={"run_id": "policy-test-2"},
+                result_handler=handle_result,
             )
         assert sent == []
 
@@ -495,14 +520,24 @@ def test_official_mcp_http_protocol_preserves_delivery_evidence(monkeypatch: pyt
 
     async def exercise() -> None:
         """正式 SDK 执行发现与调用，证明预检失败和发送后断线可被区分。"""
+        config = {"transport": "streamable_http", "url": "https://mcp.invalid/mcp"}
+
+        class InlinePool:
+            async def invoke(self, factory, operation, **_):
+                async with factory() as session:
+                    return await operation(session)
+
+        async def handle_result(payload):
+            return json.dumps(payload, ensure_ascii=False)
+
         async with server.session_manager.run():
-            remote = (await mcp_tools.discover_mcp_tools("https://mcp.invalid/mcp", None))[0]
+            remote = (await mcp_tools.discover_mcp_tools(config, None))[0]
             schema = dict(remote["input_schema"])
             if outcome == "schema_changed":
                 schema["required"] = ["unavailable"]
             if outcome == "success":
                 result = await mcp_tools.invoke_mcp_tool(
-                    "https://mcp.invalid/mcp",
+                    config,
                     "create_ticket",
                     {
                         "title": "登录问题",
@@ -510,12 +545,15 @@ def test_official_mcp_http_protocol_preserves_delivery_evidence(monkeypatch: pyt
                     None,
                     5,
                     schema,
+                    session_pool=InlinePool(),
+                    session_identity={"run_id": "protocol-test"},
+                    result_handler=handle_result,
                 )
                 assert "T-1" in result and calls == ["登录问题"]
             else:
                 with pytest.raises(Exception) as failure:
                     await mcp_tools.invoke_mcp_tool(
-                        "https://mcp.invalid/mcp",
+                        config,
                         "create_ticket",
                         {
                             "title": "登录问题",
@@ -523,6 +561,9 @@ def test_official_mcp_http_protocol_preserves_delivery_evidence(monkeypatch: pyt
                         None,
                         5,
                         schema,
+                        session_pool=InlinePool(),
+                        session_identity={"run_id": "protocol-test"},
+                        result_handler=handle_result,
                     )
                 assert request_not_sent(failure.value) is (outcome == "schema_changed")
                 assert calls == ([] if outcome == "schema_changed" else ["登录问题"])
@@ -561,6 +602,7 @@ def test_legacy_run_keeps_stronger_approval_when_current_policy_relaxes(tmp_path
                             requires_approval=required,
                             approval_mode=None if number == 1 else "writes",
                             verified=True,
+                            mcp_config={"transport": "streamable_http", "url": "https://mcp.invalid/mcp"},
                             mcp_url="https://mcp.invalid/mcp",
                             mcp_tool_name="lookup",
                         ),
@@ -610,10 +652,18 @@ def test_outer_timeout_keeps_preflight_not_sent_evidence(monkeypatch: pytest.Mon
 
     async def exercise() -> None:
         """经过正式 MCP 调用及外层 wait_for 检查异常链。"""
+        class InlinePool:
+            async def invoke(self, factory, operation, **_):
+                async with factory() as session:
+                    return await operation(session)
+
+        async def handle_result(payload):
+            return json.dumps(payload, ensure_ascii=False)
+
         with pytest.raises(TimeoutError) as failure:
             await asyncio.wait_for(
                 mcp_tools.invoke_mcp_tool(
-                    "https://mcp.invalid/mcp",
+                    {"transport": "streamable_http", "url": "https://mcp.invalid/mcp"},
                     "lookup",
                     {},
                     None,
@@ -621,6 +671,9 @@ def test_outer_timeout_keeps_preflight_not_sent_evidence(monkeypatch: pytest.Mon
                     {
                         "type": "object",
                     },
+                    session_pool=InlinePool(),
+                    session_identity={"run_id": "outer-timeout-test"},
+                    result_handler=handle_result,
                 ),
                 timeout=0.01,
             )

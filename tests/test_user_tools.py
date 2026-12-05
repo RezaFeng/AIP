@@ -551,6 +551,7 @@ def test_public_mcp_without_credentials_can_be_invoked(tmp_path: Path, monkeypat
                             effect_source="remote_read",
                             requires_approval=requires_approval,
                             verified=True,
+                            mcp_config={"transport": "streamable_http", "url": "https://mcp.deepwiki.com/mcp"},
                             mcp_url="https://mcp.deepwiki.com/mcp",
                             mcp_tool_name="read_wiki_structure",
                             share_credentials=False,
@@ -1127,11 +1128,15 @@ def test_mcp_modern_client_lifecycle_and_timeout(monkeypatch: pytest.MonkeyPatch
 
     async def exercise() -> None:
         """覆盖正常退出及执行期间异常的资源释放。"""
-        async with mcp_tools._mcp_connection("https://mcp.example.com/mcp", "test-token", 7) as streams:
+        from app.services.provider_credentials import encrypt_credentials
+
+        config = {"transport": "streamable_http", "url": "https://mcp.example.com/mcp"}
+        secret = encrypt_credentials("test-token", {})
+        async with mcp_tools._mcp_connection(config, secret, 7) as streams:
             assert streams[:2] == ("read", "write")
         assert seen[-1].is_closed
         with pytest.raises(RuntimeError):
-            async with mcp_tools._mcp_connection("https://mcp.example.com/mcp", "test-token", 7):
+            async with mcp_tools._mcp_connection(config, secret, 7):
                 raise RuntimeError("session failed")
         assert seen[-1].is_closed
 
@@ -1315,6 +1320,14 @@ def test_mcp_loopback_discovery_and_call_over_real_http(monkeypatch) -> None:
                 monkeypatch.setattr(get_config(), "MCP_PRIVATE_ENDPOINTS", {target["url"]: ["127.0.0.1"]})
                 tools = await discover_mcp_tools(target)
                 assert [item["name"] for item in tools] == ["echo"]
+                class InlinePool:
+                    async def invoke(self, factory, operation, **_):
+                        async with factory() as session:
+                            return await operation(session)
+
+                async def handle_result(payload):
+                    return json.dumps(payload, ensure_ascii=False)
+
                 result = await invoke_mcp_tool(
                     target,
                     "echo",
@@ -1325,6 +1338,9 @@ def test_mcp_loopback_discovery_and_call_over_real_http(monkeypatch) -> None:
                     5,
                     tools[0]["input_schema"],
                     expected_read_only=True,
+                    session_pool=InlinePool(),
+                    session_identity={"run_id": "loopback-test"},
+                    result_handler=handle_result,
                 )
                 assert "42" in result
             finally:

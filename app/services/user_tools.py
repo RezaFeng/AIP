@@ -21,7 +21,6 @@ from app.core.enums import RecoveryPolicy, RunState, ScriptLanguage, ToolApprova
 from app.core.custom_exception import CustomException
 from app.models.tool import AgentTool, RunTool, UserTool, UserToolVersion
 from app.services.outbound_policy import McpEndpointDenied, resolve_mcp_endpoint as validate_mcp_url
-from app.services.provider_credentials import encrypt_credentials
 from app.services.tool_environments import normalize_requirements
 
 TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -81,7 +80,7 @@ def validate_tool_definition(kind: str, name: str, fields: dict) -> tuple[str, s
         language, source = fields.get("script_language"), fields.get("source_code")
         if language not in ScriptLanguage or not isinstance(source, str) or not 1 <= len(source.encode()) <= MAX_SOURCE_BYTES:
             raise ValueError("脚本需提供 64 KiB 内的 Python 或 Bash 源码")
-        if any(fields.get(key) for key in ("mcp_url", "mcp_connection_id", "mcp_tool_name", "mcp_bearer_token", "encrypted_credentials")):
+        if any(fields.get(key) for key in ("mcp_url", "mcp_connection_id", "mcp_tool_name", "mcp_config", "encrypted_credentials")):
             raise ValueError("脚本 Tool 不能包含 MCP 连接配置")
         if language == ScriptLanguage.PYTHON:
             try:
@@ -92,11 +91,9 @@ def validate_tool_definition(kind: str, name: str, fields: dict) -> tuple[str, s
         fields["recovery_policy"] = RecoveryPolicy.SAFE
         fields["idempotency_key_field"] = None
     elif kind == ToolKind.MCP:
-        url, remote_name = fields.get("mcp_url"), fields.get("mcp_tool_name")
-        if (not fields.get("mcp_config") and not isinstance(url, str)) or not isinstance(remote_name, str) or not remote_name or len(remote_name) > 128:
-            raise ValueError("MCP Tool 需要连接地址与远端工具名")
-        if not fields.get("mcp_config"):
-            validate_mcp_url(url)
+        remote_name = fields.get("mcp_tool_name")
+        if not fields.get("mcp_connection_id") or not isinstance(fields.get("mcp_config"), dict) or not isinstance(remote_name, str) or not remote_name or len(remote_name) > 128:
+            raise ValueError("MCP Tool 需要有效的共享连接与远端工具名")
         if fields.get("source_code") or fields.get("script_language"):
             raise ValueError("MCP Tool 不能包含脚本源码")
         if fields.get("visibility") == Visibility.PUBLIC and fields.get("encrypted_credentials") and not fields.get("share_credentials"):
@@ -167,21 +164,8 @@ def version_fields(body: dict, previous: UserToolVersion | None = None) -> dict:
     fields["read_only_reason"] = body.get("read_only_reason")
     fields["effect_explicit"] = "effect" in body
     fields["effect"] = body.get("effect", previous.effect if previous is not None else None)
-    if body.get("clear_mcp_credentials"):
-        if body.get("mcp_bearer_token"):
-            raise ValueError("清除凭据与替换凭据不能同时提交")
-        fields["encrypted_credentials"] = None
-        fields["share_credentials"] = False
     fields["requirements"] = normalize_requirements(fields.get("requirements"))
-    token = body.get("mcp_bearer_token")
-    if token:
-        fields["encrypted_credentials"] = encrypt_credentials(token, {})
     fields["share_credentials"] = bool(fields["share_credentials"])
-    if body.get("mcp_connection_id") is not None and any(body.get(key) for key in ("mcp_url", "mcp_bearer_token", "clear_mcp_credentials")):
-        raise ValueError("选择共享连接后，请在连接管理中修改地址和凭据")
-    if body.get("mcp_url") or body.get("mcp_bearer_token") or body.get("clear_mcp_credentials"):
-        if previous is not None and previous.mcp_connection_id is not None:
-            raise ValueError("此工具使用共享连接，请在连接管理中修改地址和凭据")
     fields["visibility"] = body["visibility"]
     return fields
 

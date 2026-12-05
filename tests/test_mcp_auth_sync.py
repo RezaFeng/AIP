@@ -7,6 +7,7 @@
 
 import asyncio
 import copy
+import json
 from pathlib import Path
 
 from cryptography.fernet import Fernet
@@ -256,6 +257,14 @@ def test_mcp_official_protocol_shares_auth_for_discovery_and_call(monkeypatch, m
 
     async def exercise():
         """通过正式发现和执行入口证明配置一致。"""
+        class InlinePool:
+            async def invoke(self, factory, operation, **_):
+                async with factory() as session:
+                    return await operation(session)
+
+        async def handle_result(payload):
+            return json.dumps(payload, ensure_ascii=False)
+
         async with server.session_manager.run():
             found = await mcp_tools.discover_mcp_tools(config, secret)
             await mcp_tools.invoke_mcp_tool(
@@ -268,6 +277,9 @@ def test_mcp_official_protocol_shares_auth_for_discovery_and_call(monkeypatch, m
                 10,
                 found[0]["input_schema"],
                 expected_read_only=True,
+                session_pool=InlinePool(),
+                session_identity={"run_id": "auth-sync-test"},
+                result_handler=handle_result,
             )
         assert calls == ["test"] and len(observed) >= 6
 

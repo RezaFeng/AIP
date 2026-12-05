@@ -5,7 +5,7 @@ import { useLocation, useNavigate } from "react-router-dom";
 import { App as AntApp, Alert, Button, Drawer, Empty, Input, Modal, Popconfirm, Select, Space, Spin, Switch, Tabs, Tag, Typography } from "antd";
 import { Code2, Plug, Wrench, FlaskConical, Pencil, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
 import {
-  createUserTool, deleteUserTool, discoverMcpTools, toolDisplayName, getUserTool, listToolCatalog, testUserTool, updateUserTool, retryToolEnvironment,
+  createUserTool, deleteUserTool, toolDisplayName, getUserTool, listToolCatalog, testUserTool, updateUserTool, retryToolEnvironment,
   type DiscoveredTool, type ToolCatalog, type ToolDraft, type ToolApprovalMode, type UserTool,
 } from "./api";
 
@@ -37,12 +37,9 @@ type Editor = {
   language: "python" | "bash";
   source: string;
   requirements: string;
-  url: string;
   connectionId?: number;
   connectionLabel?: string;
   remoteName: string;
-  bearerToken: string;
-  shareCredentials: boolean;
   requiresApproval: boolean;
   approvalMode: ToolApprovalMode;
   confirmReadOnly: boolean;
@@ -55,7 +52,7 @@ function blankEditor(): Editor {
   return {
     item: null, kind: "script", displayName: "", description: "", visibility: "private", enabled: true,
     schema: defaultSchema, language: "python", source: defaultSource, requirements: "",
-    url: "", remoteName: "", bearerToken: "", shareCredentials: false, requiresApproval: false, approvalMode: "inherit", confirmReadOnly: false, readOnlyReason: "", recoveryPolicy: "manual", idempotencyKey: "",
+    remoteName: "", requiresApproval: false, approvalMode: "inherit", confirmReadOnly: false, readOnlyReason: "", recoveryPolicy: "manual", idempotencyKey: "",
   };
 }
 
@@ -165,9 +162,9 @@ export default function Tools({ userId, section = "tools" }: { userId: number; s
         visibility: full.visibility, enabled: full.enabled,
         schema: JSON.stringify(full.input_schema || {}, null, 2), language: full.script_language || "python",
         requirements: (full.requirements || []).join("\n"),
-        source: full.source_code || "", url: full.mcp_url || "", remoteName: full.mcp_tool_name || "",
+        source: full.source_code || "", remoteName: full.mcp_tool_name || "",
         connectionId: full.mcp_connection_id || undefined,
-        bearerToken: "", shareCredentials: Boolean(full.share_credentials), requiresApproval: Boolean(full.requires_approval),
+        requiresApproval: Boolean(full.requires_approval),
         approvalMode: full.approval_mode || (full.requires_approval ? "always" : "inherit"),
         confirmReadOnly: full.effect_source === "owner_read", readOnlyReason: "",
         recoveryPolicy: full.recovery_policy === "idempotent" ? "idempotent" : "manual", idempotencyKey: full.idempotency_key_field || "",
@@ -200,8 +197,8 @@ export default function Tools({ userId, section = "tools" }: { userId: number; s
     if (!editor) return;
     setDiscovering(true);
     try {
-      if (!editor.connectionId && !editor.item) throw new Error("请先选择 MCP 连接");
-      const found = editor.connectionId ? await discoverMcpConnection(editor.connectionId) : await discoverMcpTools(editor.url.trim(), editor.bearerToken || undefined);
+      if (!editor.connectionId) throw new Error("请先选择 MCP 连接");
+      const found = await discoverMcpConnection(editor.connectionId);
       setDiscovered(found);
       if (!found.some((item) => item.name === editor.remoteName)) update({ remoteName: found[0]?.name || "" });
     } catch (failure) { message.error(errorText(failure)); }
@@ -246,9 +243,8 @@ export default function Tools({ userId, section = "tools" }: { userId: number; s
         draft.source_code = editor.source;
         draft.requirements = editor.language === "python" ? requirementLines(editor.requirements) : [];
       } else {
-        if (editor.connectionId) draft.mcp_connection_id = editor.connectionId;
-        else if (editor.item) draft.mcp_url = editor.url.trim();
-        else throw new Error("请先选择 MCP 连接");
+        if (!editor.connectionId) throw new Error("请先选择 MCP 连接");
+        draft.mcp_connection_id = editor.connectionId;
         draft.mcp_tool_name = editor.remoteName;
         draft.approval_mode = editor.approvalMode;
         draft.recovery_policy = editor.recoveryPolicy;
@@ -257,8 +253,6 @@ export default function Tools({ userId, section = "tools" }: { userId: number; s
           draft.effect = "read";
           if (editor.readOnlyReason.trim()) draft.read_only_reason = editor.readOnlyReason.trim();
         } else if (editor.item?.effect_source === "owner_read") draft.effect = "write";
-        if (!editor.connectionId && editor.bearerToken) draft.mcp_bearer_token = editor.bearerToken;
-        draft.share_credentials = editor.shareCredentials;
       }
       let saved: UserTool;
       if (editor.item) {
@@ -443,15 +437,11 @@ export default function Tools({ userId, section = "tools" }: { userId: number; s
             onChange={connectionId => { update({ connectionId, remoteName: "" }); setDiscovered([]); }}
             options={connections.filter(item => item.enabled).map(item => ({ value: item.id, label: `${item.name} · ${item.transport} · v${item.version}` }))} placeholder="选择已保存的连接" /></label>
           {editor.item?.mcp_connection_version && <Typography.Text type="secondary">当前工具固定连接 v{editor.item.mcp_connection_version}；保存会采用所选连接的当前版本。</Typography.Text>}
-          {!editor.connectionId && editor.item && <><label htmlFor="tool-url">MCP 地址<Input id="tool-url" value={editor.url} placeholder="http://example.com:8080/mcp 或 https://example.com/mcp" onChange={(event) => update({ url: event.target.value })} /></label>
-          <label htmlFor="tool-token">Bearer 凭据<Input.Password id="tool-token" value={editor.bearerToken} placeholder={editor.item?.has_credentials ? "留空保留当前凭据" : undefined}
-            onChange={(event) => update({ bearerToken: event.target.value })} /></label></>}
           <Button icon={<Search size={16} />} loading={discovering} onClick={() => void discover()}>发现工具</Button>
           <label>MCP 远端函数名<Select aria-label="MCP 远端函数名" style={{ width: "100%" }} showSearch value={editor.remoteName || undefined}
             onChange={(remoteName) => update({ remoteName })} options={discovered.map((item) => ({ value: item.name, label: item.name }))}
             placeholder={editor.remoteName || "选择发现的工具"} /></label>
           <Typography.Text type="secondary">按 MCP 服务发现的原始函数名调用，修改显示名称不会改变此函数名。</Typography.Text>
-          {!editor.connectionId && editor.visibility === "public" && <label className="resource-switch-row">允许其他用户使用此连接凭据<Switch aria-label="共享连接凭据" checked={editor.shareCredentials} onChange={(shareCredentials) => update({ shareCredentials })} /></label>}
         </>}
         </section>}
         <section className="tool-editor-section" aria-labelledby="tool-approval-heading">

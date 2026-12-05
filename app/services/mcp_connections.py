@@ -16,7 +16,7 @@ from app.models.mcp_connection import McpConnection
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.provider_credentials import decrypt_credentials, encrypt_credentials
 from app.services.mcp_auth import auth_config, http_credentials
-from app.services.outbound_policy import async_resolve_mcp_endpoint, resolve_mcp_endpoint
+from app.services import outbound_policy
 
 
 def stdio_profiles() -> dict[str, dict]:
@@ -50,7 +50,7 @@ def connection_config(data: dict, previous: McpConnection | None = None, *, vali
         if not data.get("url") or data.get("stdio_profile") or data.get("args") or data.get("env"):
             raise ValueError("HTTP 连接需要 URL，不能填写 stdio 配置、参数或环境变量")
         if validate_url:
-            resolve_mcp_endpoint(data["url"])
+            outbound_policy.resolve_mcp_endpoint(data["url"])
         if (
             previous
             and previous.config["transport"] == McpTransport.STREAMABLE_HTTP
@@ -117,7 +117,7 @@ async def prepare_connection_payload(data: dict, previous: McpConnection | None 
     """在持有数据库行锁之外执行单次异步出站 DNS 校验并构造连接配置与密文凭据。"""
     config = connection_config(data, previous, validate_url=False)
     if config["transport"] == McpTransport.STREAMABLE_HTTP:
-        await async_resolve_mcp_endpoint(data["url"])
+        await outbound_policy.async_resolve_mcp_endpoint(data["url"])
     secret = credentials_for(data, previous, config=config)
     _, env = decrypt_credentials(secret)
     if config["transport"] == McpTransport.STREAMABLE_HTTP and env:
@@ -180,17 +180,6 @@ async def bind_connection(db: AsyncSession, fields: dict, owner_id: int) -> None
             "share_credentials": item.share_credentials,
         }
     )
-
-
-async def require_connection(db: AsyncSession, tool: UserTool, version: UserToolVersion, actor_id: int) -> None:
-    """旧版执行快照仍受当前连接停用、删除、密钥撤销和共享策略限制。"""
-    if version.mcp_connection_id is None:
-        return
-    from app.services.mcp_access import can_borrow_credentials, connection_valid
-
-    item = await db.get(McpConnection, version.mcp_connection_id)
-    if connection_valid(version, item, owner_id=tool.owner_id) is not None or not await can_borrow_credentials(db, tool, version, actor_id):
-        raise CustomException(status_code=409, custom_code=10005, detail="MCP 连接授权或凭据版本已失效")
 
 
 async def cancel_connection_runs(db: AsyncSession, item: McpConnection, *, others_only: bool = False) -> None:

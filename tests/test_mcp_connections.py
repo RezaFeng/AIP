@@ -26,7 +26,8 @@ from app.models.base import Base
 from app.models.mcp_connection import McpConnection
 from app.models.tool import UserTool, UserToolVersion, RunTool
 from app.services import mcp_stdio, mcp_tools
-from app.services.mcp_connections import connection_config, require_connection
+from app.services.mcp_access import can_borrow_credentials
+from app.services.mcp_connections import connection_config
 from app.services.provider_credentials import decrypt_credentials, encrypt_credentials
 from app.services.run_manager import create_run
 from app.services.user_tools import load_run_tools
@@ -230,9 +231,8 @@ def test_shared_connection_api_and_revocation(tmp_path: Path, monkeypatch: pytes
                 async with sessions() as db:
                     tool = await db.get(UserTool, tool_ids[0])
                     version = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == tool.id, UserToolVersion.version == 1))
-                    await require_connection(db, tool, version, 1)
-                    with pytest.raises(CustomException):
-                        await require_connection(db, tool, version, 2)
+                    assert await can_borrow_credentials(db, tool, version, 1) is True
+                    assert await can_borrow_credentials(db, tool, version, 2) is False
                 # 轮换凭据撤销旧快照并取消已排队运行。
                 rotated = (
                     {
@@ -346,6 +346,14 @@ def test_stdio_sdk_transport_and_cleanup(tmp_path: Path, monkeypatch: pytest.Mon
                 "API_KEY": "private-key",
             },
         )
+        class InlinePool:
+            async def invoke(self, factory, operation, **_):
+                async with factory() as session:
+                    return await operation(session)
+
+        async def handle_result(payload):
+            return json.dumps(payload, ensure_ascii=False)
+
         if mode == "normal":
             found = await mcp_tools.discover_mcp_tools(config, secret)
             assert [tool["name"] for tool in found] == ["echo", "lookup"]
@@ -359,6 +367,9 @@ def test_stdio_sdk_transport_and_cleanup(tmp_path: Path, monkeypatch: pytest.Mon
                 3,
                 SCHEMA,
                 expected_read_only=True,
+                session_pool=InlinePool(),
+                session_identity={"run_id": "stdio-test"},
+                result_handler=handle_result,
             )
             assert "中文内容" in result
             from app.services.tool_arguments import MCPReadToolError
@@ -374,6 +385,9 @@ def test_stdio_sdk_transport_and_cleanup(tmp_path: Path, monkeypatch: pytest.Mon
                     3,
                     SCHEMA,
                     expected_read_only=True,
+                    session_pool=InlinePool(),
+                    session_identity={"run_id": "stdio-test"},
+                    result_handler=handle_result,
                 )
         elif mode == "cancel":
             task = asyncio.create_task(mcp_tools.discover_mcp_tools(config, secret))
@@ -656,6 +670,14 @@ def test_stdio_real_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode
                 "args": ["stall" if mode == "cancel" else mode],
             }
         )
+        class InlinePool:
+            async def invoke(self, factory, operation, **_):
+                async with factory() as session:
+                    return await operation(session)
+
+        async def handle_result(payload):
+            return json.dumps(payload, ensure_ascii=False)
+
         before = containers()
         if mode == "normal":
             tools = await mcp_tools.discover_mcp_tools(config)
@@ -670,6 +692,9 @@ def test_stdio_real_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode
                 5,
                 SCHEMA,
                 expected_read_only=True,
+                session_pool=InlinePool(),
+                session_identity={"run_id": "docker-stdio-test"},
+                result_handler=handle_result,
             )
             assert "Docker 真实调用" in result
         elif mode == "cancel":

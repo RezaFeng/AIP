@@ -100,6 +100,7 @@ def test_approved_write_executes_once_and_keeps_delivery_state(tmp_path: Path, m
                             approval_mode="always",
                             verified=True,
                             write_contract_verified=recovery == "idempotent",
+                            mcp_config={"transport": "streamable_http", "url": "https://mcp.example.com/mcp"},
                             mcp_url="https://mcp.example.com/mcp",
                             mcp_tool_name="create_ticket",
                         ),
