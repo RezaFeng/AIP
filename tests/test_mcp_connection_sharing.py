@@ -50,7 +50,7 @@ def test_connection_selection_sharing_revocation_and_upgrade(tmp_path: Path, mon
             },
         },
     )
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "127.0.0.1")
+    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
     definitions = [
         {
             "name": f"search_{index}",
@@ -67,7 +67,7 @@ def test_connection_selection_sharing_revocation_and_upgrade(tmp_path: Path, mon
         for index in range(17)
     ]
 
-    async def discover(*args):
+    async def discover(*args, **_kwargs):
         """只控制远端目录，授权、发布、数据库与运行快照使用实际实现。"""
         return copy.deepcopy(definitions)
 

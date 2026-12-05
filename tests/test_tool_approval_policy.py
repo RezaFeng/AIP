@@ -20,7 +20,7 @@ from app.models.tool import UserToolVersion
 def test_tool_approval_defaults_and_version_updates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, read_only: bool | None) -> None:
     """默认只读免审批、写操作需审批，兼容开关与保留设置均可追溯。"""
 
-    async def discover(url: str, token: str | None) -> list[dict]:
+    async def discover(url: str, token: str | None, **_kwargs) -> list[dict]:
         """模拟远端声明，测试期间不访问外部服务。"""
         return [
             {
@@ -33,7 +33,7 @@ def test_tool_approval_defaults_and_version_updates(tmp_path: Path, monkeypatch:
         ]
 
     monkeypatch.setattr("app.api.v1.tools.discover_mcp_tools", discover)
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "1.1.1.1")
+    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
 
     async def exercise() -> None:
         """通过真实 HTTP 接口创建及更新工具，并检查数据库中的历史版本。"""
@@ -208,7 +208,7 @@ def test_disabling_approval_applies_to_existing_agent_next_run(tmp_path: Path, m
         invoked.append(name)
         return '{"ok": true}'
 
-    async def discover(url: str, token: str | None) -> list[dict]:
+    async def discover(url: str, token: str | None, **_kwargs) -> list[dict]:
         """返回稳定的只读 MCP 定义。"""
         return [
             {
@@ -219,7 +219,7 @@ def test_disabling_approval_applies_to_existing_agent_next_run(tmp_path: Path, m
         ]
 
     monkeypatch.setattr("app.api.v1.tools.discover_mcp_tools", discover)
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "1.1.1.1")
+    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
     monkeypatch.setattr("app.services.mcp_provider.invoke_mcp_tool", invoke)
 
     async def exercise() -> None:

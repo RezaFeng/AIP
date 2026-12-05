@@ -64,7 +64,7 @@ async def stdio_connection(
 ):
     """用有界 JSON-RPC 管道连接容器，禁止自动拉镜像、网络及业务目录挂载。"""
     active = settings if settings is not None else McpSettings()
-    profile = stdio_profiles().get(config.get("stdio_profile"))
+    profile = stdio_profiles(active).get(config.get("stdio_profile"))
     if profile is None or any(config.get(key) != profile.get(key, []) for key in ("image", "command", "env_keys")):
         raise ValueError("stdio 启动配置已变化，请重新发布连接和工具")
     if config["args"] != [*profile.get("args", []), *config.get("user_args", [])] or not set(env) <= set(profile.get("env_keys", [])):

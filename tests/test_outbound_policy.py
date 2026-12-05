@@ -29,15 +29,16 @@ def test_outbound_policy_blocks_private_unless_approved(monkeypatch: pytest.Monk
         lambda host, port, type=0: [(0, 0, 0, "", ("169.254.169.254", port))],
     )
     with pytest.raises(McpEndpointDenied):
-        resolve_mcp_endpoint("https://metadata.example/mcp")
+        resolve_mcp_endpoint("https://metadata.example/mcp", settings=config.to_mcp_settings())
 
     monkeypatch.setattr(config, "MCP_PRIVATE_ENDPOINTS", {"https://internal.example/mcp": ["10.1.2.3"]})
     monkeypatch.setattr(
         "app.services.outbound_policy.socket.getaddrinfo",
         lambda host, port, type=0: [(0, 0, 0, "", ("10.1.2.3", port))],
     )
-    assert resolve_mcp_endpoint("https://internal.example/mcp") == "10.1.2.3"
-    assert asyncio.run(async_resolve_mcp_endpoint("https://internal.example/mcp")) == "10.1.2.3"
+    mcp_settings = config.to_mcp_settings()
+    assert resolve_mcp_endpoint("https://internal.example/mcp", settings=mcp_settings) == "10.1.2.3"
+    assert asyncio.run(async_resolve_mcp_endpoint("https://internal.example/mcp", settings=mcp_settings)) == "10.1.2.3"
 
 
 def test_mcp_connection_api_resolves_dns_once_async_before_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -45,7 +46,7 @@ def test_mcp_connection_api_resolves_dns_once_async_before_lock(tmp_path: Path, 
     events: list[str] = []
     threads_used: list[object] = []
 
-    def fake_resolve(url: str) -> str:
+    def fake_resolve(url: str, **_kwargs) -> str:
         import threading
 
         events.append("dns")
@@ -118,7 +119,7 @@ def test_credentials_for_reuses_prebuilt_config_without_re_resolving(monkeypatch
     """credentials_for 传入已装配 config 时不会再次触发 DNS 解析。"""
     calls = 0
 
-    def counting_validate(url: str) -> str:
+    def counting_validate(url: str, **_kwargs) -> str:
         nonlocal calls
         calls += 1
         return "93.184.216.34"

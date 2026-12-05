@@ -433,7 +433,7 @@ def test_search_uses_existing_provider_tool_schema_adapters(monkeypatch, kind):
     """实际 SDK 仅构造并序列化普通函数声明，不发送付费或真实云请求。"""
     from app.services.model_adapter import build_chat_model
     from app.services.mcp_tool_search import make_tool_search
-    from app.services.provider_credentials import encrypt_credentials
+    from app.core.credentials import encrypt_credentials
     from app.services.tool_registry import ToolContext
 
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "fixture-only")

@@ -12,10 +12,10 @@ from langchain_core.messages import AIMessage, HumanMessage
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums.common import MessageRole
 from app.core.enums.run import RunEventType, RunState
+from app.core.settings import RunRuntimeSettings
 from app.models.agent_message_attachment import AgentMessageAttachment
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
@@ -36,11 +36,11 @@ def branch_conflict(detail: str) -> CustomException:
     return CustomException(status_code=409, custom_code=10005, detail=detail)
 
 
-async def verify_checkpoint(run: AgentRun, history: list[dict]) -> None:
+async def verify_checkpoint(run: AgentRun, history: list[dict], *, settings: RunRuntimeSettings | None = None) -> None:
     """指定线程及检查点读取终态，逐条比对公开问答，拒绝不完整或含工具的历史。"""
-    config = get_config()
-    path = config.CHECKPOINT_SQLITE_PATH
-    if config.CHECKPOINT_BACKEND.lower() == "sqlite" and not path.is_file():
+    active = settings or RunRuntimeSettings()
+    path = active.checkpoint_sqlite_path
+    if active.checkpoint_backend.lower() == "sqlite" and not path.is_file():
         raise branch_conflict("来源检查点文件不可用")
     key = {
         "configurable": {
@@ -49,7 +49,7 @@ async def verify_checkpoint(run: AgentRun, history: list[dict]) -> None:
         },
     }
     try:
-        async with open_async_checkpointer(path) as saver:
+        async with open_async_checkpointer(path, settings=active) as saver:
             graph = create_deep_agent(model=CheckpointReadModel(), tools=[], checkpointer=saver)
             snapshot = await graph.aget_state(key)
     except Exception as exc:
@@ -71,7 +71,13 @@ async def verify_checkpoint(run: AgentRun, history: list[dict]) -> None:
             raise branch_conflict("检查点消息与可见的纯文本轮次不一致")
 
 
-async def branch_history(db: AsyncSession, session: AgentSession, run: AgentRun) -> list[dict]:
+async def branch_history(
+    db: AsyncSession,
+    session: AgentSession,
+    run: AgentRun,
+    *,
+    settings: RunRuntimeSettings | None = None,
+) -> list[dict]:
     """按用户消息的服务器顺序固定边界，检查前缀内每轮的文本、审计和外部操作。"""
     cutoff = await db.scalar(select(AgentRunMessage.id).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER))
     if cutoff is None or not run.checkpoint_id or run.state != RunState.COMPLETED:
@@ -152,5 +158,5 @@ async def branch_history(db: AsyncSession, session: AgentSession, run: AgentRun)
                 "content": row.content,
             },
         )
-    await verify_checkpoint(run, history)
+    await verify_checkpoint(run, history, settings=settings)
     return history

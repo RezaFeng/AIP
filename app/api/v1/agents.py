@@ -66,7 +66,12 @@ async def runtime_limits(_admin: Admin = Depends(get_current_admin)):
 @router.post("", summary="创建私有智能体")
 async def create_agent(body: AgentCreateIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """验证默认模型后保存当前用户的私有 Agent 配置。"""
-    return api_response(http_code=201, code=201, data=await create_agent_config(db, actor.id, body), datetime_format=False)
+    return api_response(
+        http_code=201,
+        code=201,
+        data=await create_agent_config(db, actor.id, body, settings=get_config().to_mcp_settings()),
+        datetime_format=False,
+    )
 
 
 @router.get("", summary="分页查询我的智能体")
@@ -131,7 +136,7 @@ async def revoke_agent_share(agent_id: int, user_id: int, actor: Admin = Depends
 @router.put("/{agent_id}", summary="修改我的智能体")
 async def update_agent(agent_id: int, body: AgentUpdateIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """使用期望版本原子更新配置，避免覆盖其他请求的编辑。"""
-    return api_response(data=await update_agent_config(db, agent_id, actor.id, body), datetime_format=False)
+    return api_response(data=await update_agent_config(db, agent_id, actor.id, body, settings=get_config().to_mcp_settings()), datetime_format=False)
 
 
 @router.delete("/{agent_id}", summary="删除我的智能体")
@@ -144,7 +149,7 @@ async def delete_agent(agent_id: int, actor: Admin = Depends(get_current_admin),
 @router.get("/{agent_id}/tool-upgrades", summary="预览 Agent 工具版本升级")
 async def preview_tool_upgrades(agent_id: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """仅所有者可预览，展示已授权工具的 Schema 与审批变化。"""
-    return api_response(data=await preview_agent_tool_upgrades(db, agent_id, actor.id), is_pop=False)
+    return api_response(data=await preview_agent_tool_upgrades(db, agent_id, actor.id, settings=get_config().to_mcp_settings()), is_pop=False)
 
 
 @router.post("/{agent_id}/tool-upgrades", summary="确认并升级选定 Agent 工具版本")
@@ -152,4 +157,4 @@ async def confirm_tool_upgrades(
     agent_id: int, body: AgentToolUpgradeIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)
 ):
     """使用 Agent 期望版本和幂等回执，旧 Run 仍保留原工具版本。"""
-    return api_response(data=await apply_agent_tool_upgrades(db, agent_id, actor.id, body), is_pop=False)
+    return api_response(data=await apply_agent_tool_upgrades(db, agent_id, actor.id, body, settings=get_config().to_mcp_settings()), is_pop=False)

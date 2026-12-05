@@ -28,7 +28,7 @@ from app.models.tool import UserTool, UserToolVersion, RunTool
 from app.services import mcp_stdio, mcp_tools
 from app.services.mcp_access import can_borrow_credentials
 from app.services.mcp_connections import connection_config
-from app.services.provider_credentials import decrypt_credentials, encrypt_credentials
+from app.core.credentials import decrypt_credentials, encrypt_credentials
 from app.services.run_manager import create_run
 from app.services.user_tools import load_run_tools
 
@@ -59,10 +59,10 @@ def test_shared_connection_api_and_revocation(tmp_path: Path, monkeypatch: pytes
             "test": PROFILE,
         },
     )
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "1.1.1.1")
+    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
     received = []
 
-    async def discover(target, secret):
+    async def discover(target, secret, **_kwargs):
         """记录实际发现的固定配置，凭据必须以密文传递。"""
         received.append((target, secret))
         return [
@@ -301,7 +301,7 @@ def test_stdio_sdk_transport_and_cleanup(tmp_path: Path, monkeypatch: pytest.Mon
     )
     monkeypatch.setattr(get_config(), "MCP_RESPONSE_MAX_BYTES", 4096)
     monkeypatch.setattr(get_config(), "MCP_DISCOVERY_TIMEOUT_SECONDS", 1)
-    monkeypatch.setattr(mcp_stdio, "SANDBOX_ROOT", tmp_path)
+    monkeypatch.setattr(get_config(), "SCRIPT_SANDBOX_STORAGE_DIR", str(tmp_path))
     processes, commands, removed = [], [], []
 
     async def spawn(command, limit):
@@ -334,11 +334,13 @@ def test_stdio_sdk_transport_and_cleanup(tmp_path: Path, monkeypatch: pytest.Mon
 
     async def exercise():
         """通过生产发现和调用接口验证换行分帧及响应处理。"""
+        mcp_settings = get_config().to_mcp_settings()
         config = connection_config(
             {
                 "transport": "stdio",
                 "stdio_profile": "test",
-            }
+            },
+            settings=mcp_settings,
         )
         secret = encrypt_credentials(
             None,
@@ -355,7 +357,7 @@ def test_stdio_sdk_transport_and_cleanup(tmp_path: Path, monkeypatch: pytest.Mon
             return json.dumps(payload, ensure_ascii=False)
 
         if mode == "normal":
-            found = await mcp_tools.discover_mcp_tools(config, secret)
+            found = await mcp_tools.discover_mcp_tools(config, secret, settings=mcp_settings)
             assert [tool["name"] for tool in found] == ["echo", "lookup"]
             result = await mcp_tools.invoke_mcp_tool(
                 config,
@@ -370,6 +372,7 @@ def test_stdio_sdk_transport_and_cleanup(tmp_path: Path, monkeypatch: pytest.Mon
                 session_pool=InlinePool(),
                 session_identity={"run_id": "stdio-test"},
                 result_handler=handle_result,
+                settings=mcp_settings,
             )
             assert "中文内容" in result
             from app.services.tool_arguments import MCPReadToolError
@@ -388,9 +391,10 @@ def test_stdio_sdk_transport_and_cleanup(tmp_path: Path, monkeypatch: pytest.Mon
                     session_pool=InlinePool(),
                     session_identity={"run_id": "stdio-test"},
                     result_handler=handle_result,
+                    settings=mcp_settings,
                 )
         elif mode == "cancel":
-            task = asyncio.create_task(mcp_tools.discover_mcp_tools(config, secret))
+            task = asyncio.create_task(mcp_tools.discover_mcp_tools(config, secret, settings=mcp_settings))
             while not processes and not task.done():
                 await asyncio.sleep(0)
             if not processes:
@@ -400,7 +404,7 @@ def test_stdio_sdk_transport_and_cleanup(tmp_path: Path, monkeypatch: pytest.Mon
                 await task
         else:
             with pytest.raises(Exception) as caught:
-                await mcp_tools.discover_mcp_tools(config, secret)
+                await mcp_tools.discover_mcp_tools(config, secret, settings=mcp_settings)
             assert "private-secret" not in str(caught.value)
             assert removed, repr(caught.value)
         assert commands and processes, "场景必须实际启动子进程，不能被配置错误提前阻断"
@@ -450,7 +454,7 @@ def test_stdio_configuration_and_redaction(monkeypatch: pytest.MonkeyPatch) -> N
         },
     ]:
         with pytest.raises(ValueError):
-            connection_config(fields)
+            connection_config(fields, settings=get_config().to_mcp_settings())
     monkeypatch.setattr(
         get_config(),
         "MCP_STDIO_PROFILES",
@@ -466,7 +470,8 @@ def test_stdio_configuration_and_redaction(monkeypatch: pytest.MonkeyPatch) -> N
             {
                 "transport": "stdio",
                 "stdio_profile": "test",
-            }
+            },
+            settings=get_config().to_mcp_settings(),
         )
     masked = _mask_fields(
         {
@@ -655,7 +660,7 @@ def test_stdio_real_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode
     )
     monkeypatch.setattr(get_config(), "MCP_RESPONSE_MAX_BYTES", 4096)
     monkeypatch.setattr(get_config(), "MCP_DISCOVERY_TIMEOUT_SECONDS", 3)
-    monkeypatch.setattr(mcp_stdio, "SANDBOX_ROOT", tmp_path)
+    monkeypatch.setattr(get_config(), "SCRIPT_SANDBOX_STORAGE_DIR", str(tmp_path))
 
     def containers():
         """只比较本次测试涉及的 MCP 容器，不处理其他工作负载。"""
@@ -663,12 +668,14 @@ def test_stdio_real_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode
 
     async def exercise():
         """通过生产容器传输验证发现、调用和失败后回收。"""
+        mcp_settings = get_config().to_mcp_settings()
         config = connection_config(
             {
                 "transport": "stdio",
                 "stdio_profile": "docker_test",
                 "args": ["stall" if mode == "cancel" else mode],
-            }
+            },
+            settings=mcp_settings,
         )
         class InlinePool:
             async def invoke(self, factory, operation, **_):
@@ -680,7 +687,7 @@ def test_stdio_real_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode
 
         before = containers()
         if mode == "normal":
-            tools = await mcp_tools.discover_mcp_tools(config)
+            tools = await mcp_tools.discover_mcp_tools(config, settings=mcp_settings)
             assert {tool["name"] for tool in tools} == {"echo", "lookup"}
             result = await mcp_tools.invoke_mcp_tool(
                 config,
@@ -695,17 +702,18 @@ def test_stdio_real_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode
                 session_pool=InlinePool(),
                 session_identity={"run_id": "docker-stdio-test"},
                 result_handler=handle_result,
+                settings=mcp_settings,
             )
             assert "Docker 真实调用" in result
         elif mode == "cancel":
-            task = asyncio.create_task(mcp_tools.discover_mcp_tools(config))
+            task = asyncio.create_task(mcp_tools.discover_mcp_tools(config, settings=mcp_settings))
             await asyncio.sleep(0.4)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
         else:
             with pytest.raises(Exception):
-                await mcp_tools.discover_mcp_tools(config)
+                await mcp_tools.discover_mcp_tools(config, settings=mcp_settings)
         assert containers() == before
         assert not list(tmp_path.glob("mcp-*"))
 

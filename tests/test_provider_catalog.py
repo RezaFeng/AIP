@@ -52,7 +52,7 @@ from app.schemas.provider import (
     ProviderOut,
     ProviderUpdateIn,
 )
-from app.services.provider_credentials import decrypt_credentials, encrypt_credentials
+from app.core.credentials import decrypt_credentials, encrypt_credentials
 from app.services.model_adapter import build_chat_model
 from app.services.model_probe import probe_model
 from app.services.provider_probe import normalize_base_url, probe_provider

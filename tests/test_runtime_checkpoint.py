@@ -13,7 +13,6 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -25,11 +24,12 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
+from app.core.settings import RunRuntimeSettings
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
+from app.services import runtime_checkpoint
 from app.services.model_adapter import build_chat_model
 from app.services.runtime_checkpoint import open_async_checkpointer, open_async_sqlite_checkpointer
-from app.services import runtime_checkpoint
 
 
 @contextmanager
@@ -251,27 +251,23 @@ def test_async_sqlite_checkpoint_recovers_approval(tmp_path: Path) -> None:
     asyncio.run(exercise())
 
 
-def test_postgres_checkpoint_requires_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_postgres_checkpoint_requires_connection(tmp_path: Path) -> None:
     """配置错误必须在 worker 领取运行前暴露。"""
-    monkeypatch.setattr(runtime_checkpoint, "get_config", lambda: SimpleNamespace(CHECKPOINT_BACKEND="postgres", CHECKPOINT_POSTGRES_DSN=""))
+    settings = RunRuntimeSettings(checkpoint_backend="postgres", checkpoint_postgres_dsn="")
 
     async def exercise() -> None:
         """在隔离环境执行异步场景：配置错误必须在 worker 领取运行前暴露。"""
         with pytest.raises(ValueError, match="独立连接地址"):
-            async with open_async_checkpointer(tmp_path / "unused.sqlite"):
+            async with open_async_checkpointer(tmp_path / "unused.sqlite", settings=settings):
                 pass
 
     asyncio.run(exercise())
 
 
 @pytest.mark.skipif(not os.environ.get("YPOINT_TEST_POSTGRES_CHECKPOINT_DSN"), reason="需显式提供隔离 PostgreSQL 检查点库")
-def test_postgres_checkpoint_recovers_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_postgres_checkpoint_recovers_approval(tmp_path: Path) -> None:
     """真实 PostgreSQL 检查点在断开连接后恢复同一审批和工具结果。"""
-    monkeypatch.setattr(
-        runtime_checkpoint,
-        "get_config",
-        lambda: SimpleNamespace(CHECKPOINT_BACKEND="postgres", CHECKPOINT_POSTGRES_DSN=os.environ["YPOINT_TEST_POSTGRES_CHECKPOINT_DSN"]),
-    )
+    settings = RunRuntimeSettings(checkpoint_backend="postgres", checkpoint_postgres_dsn=os.environ["YPOINT_TEST_POSTGRES_CHECKPOINT_DSN"])
 
     async def exercise() -> None:
         """在隔离环境执行异步场景：真实 PostgreSQL 检查点在断开连接后恢复同一审批和工具结果。"""
@@ -292,7 +288,7 @@ def test_postgres_checkpoint_recovers_approval(tmp_path: Path, monkeypatch: pyte
                 },
             ],
         )
-        async with open_async_checkpointer(tmp_path / "unused.sqlite") as checkpointer:
+        async with open_async_checkpointer(tmp_path / "unused.sqlite", settings=settings) as checkpointer:
             await checkpointer.setup()
             agent = create_deep_agent(
                 model=ScriptedModel(responses=[tool_call]),
@@ -315,7 +311,7 @@ def test_postgres_checkpoint_recovers_approval(tmp_path: Path, monkeypatch: pyte
             )
             assert paused["__interrupt__"]
             paused_id = (await agent.aget_state(config)).config["configurable"]["checkpoint_id"]
-        async with open_async_checkpointer(tmp_path / "unused.sqlite") as checkpointer:
+        async with open_async_checkpointer(tmp_path / "unused.sqlite", settings=settings) as checkpointer:
             agent = create_deep_agent(
                 model=ScriptedModel(responses=[AIMessage(content="finished")]),
                 tools=[echo],

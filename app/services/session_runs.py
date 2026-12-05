@@ -20,7 +20,7 @@ from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunState, SessionModelReason, SessionSubmissionReason
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.security import utc_now
-from app.core.settings import ArtifactStorageSettings
+from app.core.settings import ArtifactStorageSettings, McpSettings
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_message_attachment import AgentMessageAttachment
@@ -233,6 +233,7 @@ async def create_session_run(
     protocol_run_id: str | None = None,
     protocol_user_message_id: str | None = None,
     artifact_settings: ArtifactStorageSettings | None = None,
+    mcp_settings: McpSettings | None = None,
 ) -> AgentRun:
     """同事务保存 AG-UI 提交的配置快照、用户消息、Run 和调度意图。"""
     owner_id = actor.id
@@ -324,8 +325,8 @@ async def create_session_run(
         if protocol_user_message_id is not None:
             user_message = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER))
             user_message.ag_ui_message_id = protocol_user_message_id
-        await snapshot_run_skills(db, run.id, agent_id, owner_id, extra_skill_ids=body.skill_ids)
-        await snapshot_run_tools(db, run.id, agent_id, owner_id)
+        await snapshot_run_skills(db, run.id, agent_id, owner_id, extra_skill_ids=body.skill_ids, settings=mcp_settings)
+        await snapshot_run_tools(db, run.id, agent_id, owner_id, settings=mcp_settings)
         await snapshot_run_knowledge(db, run.id, agent_id, owner_id)
         if artifacts:
             await save_run_attachments(db, run.id, artifacts, context_ids)

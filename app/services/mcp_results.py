@@ -8,10 +8,10 @@
 import json
 import re
 
-from app.core.config import get_config
 from app.core.enums.tool import ToolKind, ToolResultDelivery, ToolResultScope
+from app.core.settings import AppSettings
 from app.services.mcp_auth import assemble_headers
-from app.services.provider_credentials import decrypt_credentials
+from app.core.credentials import decrypt_credentials
 from app.services.tool_execution import CURRENT_TOOL_CALL_ID
 from app.services.tool_results import deliver_large_result, dump_result
 
@@ -48,7 +48,7 @@ def redact_result(value, *, secrets=(), depth=0):
 
 async def deliver_mcp_result(response: dict, context, *, tool_name: str, config, credentials) -> str:
     """只接收成功响应；保存失败返回成功证据和交付限制，不重做远端写操作。"""
-    limit = get_config().MCP_RESULT_PREVIEW_BYTES
+    limit = (getattr(context, "settings", None) or AppSettings()).mcp.result_preview_bytes
     try:
         raw_bytes = len(dump_result(response).encode())
         key, sensitive_headers = decrypt_credentials(credentials)

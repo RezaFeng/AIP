@@ -10,11 +10,11 @@ import re
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_config
 from app.core.enums.common import Visibility
 from app.core.enums.run import RunState
 from app.core.enums.tool import RecoveryPolicy, ToolApprovalMode, ToolBlockReason, ToolCallability, ToolEffect, ToolEffectSource, ToolEnvironmentState, ToolKind
 from app.core.enums.mcp import McpApprovalConstraint
+from app.core.settings import McpSettings
 from app.models.agent_run import AgentRun
 from app.models.base import shanghai_now
 from app.models.mcp_connection import McpConnection
@@ -31,8 +31,10 @@ def approval_policy(
     connection: McpConnection | None = None,
     policy_version: UserToolVersion | None = None,
     require_all: bool = False,
+    settings: McpSettings | None = None,
 ) -> dict:
     """所有者覆盖后再应用使用者与部署约束；动作性质始终取固定执行版本。"""
+    active = settings or McpSettings()
     policy_version = policy_version or version
     if tool.kind != ToolKind.MCP:
         return {
@@ -59,7 +61,7 @@ def approval_policy(
         version.effect_source == ToolEffectSource.REMOTE_READ
         and endpoint is not None
         and endpoint.startswith("https://")
-        and endpoint in get_config().MCP_TRUSTED_READ_ENDPOINTS
+        and endpoint in active.trusted_read_endpoints
     )
     required = mode == ToolApprovalMode.ALWAYS or mode == ToolApprovalMode.WRITES and not readonly
     constraints = []
@@ -72,7 +74,7 @@ def approval_policy(
     if require_all:
         required = True
         constraints.append(McpApprovalConstraint.CALLER)
-    if get_config().MCP_FORCE_APPROVAL:
+    if active.force_approval:
         required = True
         constraints.append(McpApprovalConstraint.DEPLOYMENT)
     return {
@@ -95,6 +97,7 @@ async def tool_callability(
     *,
     policy_version: UserToolVersion | None = None,
     require_all: bool = False,
+    settings: McpSettings | None = None,
 ) -> dict:
     """预检当前授权和配置，不探测远端在线状态，也不返回私有连接配置。"""
 
@@ -139,7 +142,7 @@ async def tool_callability(
         return blocked(ToolBlockReason.ENVIRONMENT_NOT_READY, "脚本运行镜像尚未固定", "请所有者准备并试运行新版本，再更新 Agent 绑定")
     if tool.kind == ToolKind.SCRIPT and version.requirements and version.environment_state != ToolEnvironmentState.READY:
         return blocked(ToolBlockReason.ENVIRONMENT_NOT_READY, "脚本依赖环境未就绪", "查看依赖准备进度或重试")
-    policy = approval_policy(tool, version, actor_id, connection=connection, policy_version=policy_version, require_all=require_all)
+    policy = approval_policy(tool, version, actor_id, connection=connection, policy_version=policy_version, require_all=require_all, settings=settings)
     return {
         "status": ToolCallability.APPROVAL_REQUIRED if policy["requires_approval"] else ToolCallability.DIRECT,
         "reason": None,
@@ -149,9 +152,16 @@ async def tool_callability(
     }
 
 
-async def tool_callability_snapshot(db: AsyncSession, tool: UserTool, version: UserToolVersion | None, actor_id: int) -> dict:
+async def tool_callability_snapshot(
+    db: AsyncSession,
+    tool: UserTool,
+    version: UserToolVersion | None,
+    actor_id: int,
+    *,
+    settings: McpSettings | None = None,
+) -> dict:
     """为管理入口提供同源预检、服务端判断时间及安全的固定连接版本摘要。"""
-    decision = await tool_callability(db, tool, version, actor_id)
+    decision = await tool_callability(db, tool, version, actor_id, settings=settings)
     return {
         "callability": decision,
         "callability_checked_at": shanghai_now().isoformat(),
@@ -159,7 +169,13 @@ async def tool_callability_snapshot(db: AsyncSession, tool: UserTool, version: U
     }
 
 
-async def cancel_tightened_tool_runs(db: AsyncSession, *, tool_id: int | None = None, connection_id: int | None = None) -> None:
+async def cancel_tightened_tool_runs(
+    db: AsyncSession,
+    *,
+    tool_id: int | None = None,
+    connection_id: int | None = None,
+    settings: McpSettings | None = None,
+) -> None:
     """策略收紧后仅取消原先未要求审批的相关运行；已要求审批的快照继续有效。"""
     query = (
         select(AgentRun, RunTool, UserTool, UserToolVersion)
@@ -179,7 +195,7 @@ async def cancel_tightened_tool_runs(db: AsyncSession, *, tool_id: int | None = 
     for run, fixed, tool, version in (await db.execute(query)).all():
         if fixed.requires_approval is True or fixed.requires_approval is None and version.requires_approval:
             continue
-        decision = await tool_callability(db, tool, version, run.owner_id, require_all=run.require_mcp_approval)
+        decision = await tool_callability(db, tool, version, run.owner_id, require_all=run.require_mcp_approval, settings=settings)
         if decision["policy"] and decision["policy"]["requires_approval"]:
             await request_cancel(db, run.id, run.owner_id)
 

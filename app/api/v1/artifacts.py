@@ -295,7 +295,7 @@ async def read_tool_result_page(
 ):
     """每页重验所有者、保留期限及摘要，不访问远端也不公开存储键。"""
     await _owned_artifact(db, artifact_id, actor.id)
-    settings = get_config().to_artifact_settings()
+    settings = get_config().to_app_settings()
     try:
         page = await read_result_page(db, artifact_id, actor.id, offset=offset, expected_sha256=expected_sha256, settings=settings)
     except ValueError:

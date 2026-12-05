@@ -18,7 +18,7 @@ from app.core.enums.run import RunState
 from app.core.enums.tool import BuiltinCapability
 from app.core.enums.mcp import SessionApprovalScope
 from app.core.enums.workspace import WorkspaceCoordination, WorkspaceExecution, WorkspaceMode
-from app.core.settings import WorkspaceSettings
+from app.core.settings import McpSettings, WorkspaceSettings
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
@@ -348,6 +348,7 @@ async def approve_workspace_thread_run(
     decision: str,
     decisions: list[dict] | None,
     scope: SessionApprovalScope,
+    mcp_settings: McpSettings | None = None,
     redis_enabled: bool = False,
 ) -> None:
     """在主对话内校验归属后提交成员或普通对话运行审批决定。"""
@@ -382,6 +383,7 @@ async def approve_workspace_thread_run(
             expected_approval_id=str(approval_id),
             decisions=decisions,
             scope=scope,
+            settings=mcp_settings,
         )
     except (RunConflictError, ValueError):
         raise protocol_conflict("审批已变化或逐项决定无效，请刷新后重试") from None
@@ -410,7 +412,14 @@ async def _dispatch_replay(db: AsyncSession, thread_id: str, request_id: Any, fi
     }
 
 
-async def _create_fallback_run(db: AsyncSession, thread: WorkspaceThread, body: Any, *, settings: WorkspaceSettings | None = None) -> AgentRun:
+async def _create_fallback_run(
+    db: AsyncSession,
+    thread: WorkspaceThread,
+    body: Any,
+    *,
+    settings: WorkspaceSettings | None = None,
+    mcp_settings: McpSettings | None = None,
+) -> AgentRun:
     """创建普通模型 Run，沿用会话的附件校验和内置工具审批。"""
     active = settings or WorkspaceSettings()
     models = await workspace_text_models(db, thread.model_id, lock=True, default_max_output_tokens=active.default_max_output_tokens)
@@ -434,7 +443,7 @@ async def _create_fallback_run(db: AsyncSession, thread: WorkspaceThread, body: 
     )
     run.ag_ui_run_id = str(body.request_id)
     if body.skill_ids:
-        await snapshot_run_skills(db, run.id, None, thread.owner_id, extra_skill_ids=body.skill_ids)
+        await snapshot_run_skills(db, run.id, None, thread.owner_id, extra_skill_ids=body.skill_ids, settings=mcp_settings)
     if artifacts:
         await save_run_attachments(db, run.id, artifacts, context_ids)
     return run
@@ -488,6 +497,7 @@ async def _continue_workspace_turn(
     turn: int,
     *,
     settings: WorkspaceSettings | None = None,
+    mcp_settings: McpSettings | None = None,
     redis_enabled: bool = False,
 ) -> tuple[int, dict]:
     """创建关联续跑轮次，保留已完成的阶段和匹配计划。"""
@@ -545,6 +555,7 @@ async def _continue_workspace_turn(
             thread,
             body.model_copy(update=dict(message=text, artifact_ids=attachments, context_artifact_ids=context)),
             settings=settings,
+            mcp_settings=mcp_settings,
         )
         fallback.workspace_source_ids = retries[0].workspace_source_ids
         dispatch.fallback_run_id = fallback.id
@@ -591,6 +602,7 @@ async def _continue_workspace_turn(
                 artifact_ids=attachments,
                 context_artifact_ids=context,
                 bounded=coordinating,
+                mcp_settings=mcp_settings,
             )
             new_run.workspace_step = previous.workspace_step
             new_run.workspace_predecessor_id = prior.id if prior else None
@@ -616,6 +628,7 @@ async def _dispatch_manual_turn(
     fingerprint: str,
     *,
     settings: WorkspaceSettings | None = None,
+    mcp_settings: McpSettings | None = None,
     redis_enabled: bool = False,
 ) -> tuple[int, dict]:
     """在指定成员模式下沿用同一派发契约写入轮次并创建成员运行。"""
@@ -671,6 +684,7 @@ async def _dispatch_manual_turn(
         context_artifact_ids=body.context_artifact_ids,
         bounded=False,
         skill_ids=body.skill_ids,
+        mcp_settings=mcp_settings,
     )
     seq = await record_workspace_event(
         db,
@@ -693,6 +707,7 @@ async def dispatch_workspace_turn(
     body: Any,
     *,
     settings: WorkspaceSettings | None = None,
+    mcp_settings: McpSettings | None = None,
     redis_enabled: bool = False,
 ) -> tuple[int, dict]:
     """先完成只读语义决策，再原子保存全部子任务和执行快照。"""
@@ -725,7 +740,16 @@ async def dispatch_workspace_turn(
         return await _record_workspace_catalog(db, thread, body, fingerprint, redis_enabled=redis_enabled)
     require_workspace_dispatch(active)
     if body.mode == WorkspaceMode.MANUAL and not continuing:
-        return await _dispatch_manual_turn(db, thread, actor, body, fingerprint, settings=active, redis_enabled=redis_enabled)
+        return await _dispatch_manual_turn(
+            db,
+            thread,
+            actor,
+            body,
+            fingerprint,
+            settings=active,
+            mcp_settings=mcp_settings,
+            redis_enabled=redis_enabled,
+        )
     source_ids_for_continue = None
     if body.resume_turn is not None and not continuing:
         raise protocol_conflict("继续原轮次时请使用「继续执行」")
@@ -748,12 +772,23 @@ async def dispatch_workspace_turn(
                 fingerprint,
                 body.resume_turn,
                 settings=active,
+                mcp_settings=mcp_settings,
                 redis_enabled=redis_enabled,
             )
         if len(targets) > 1:
             return 200, dict(question="有多个未完成的轮次，请展开对应轮次并选择「继续执行」。", continuation_options=targets)
         if targets:
-            return await _continue_workspace_turn(db, thread, actor, body, fingerprint, targets[0])
+            return await _continue_workspace_turn(
+                db,
+                thread,
+                actor,
+                body,
+                fingerprint,
+                targets[0],
+                settings=active,
+                mcp_settings=mcp_settings,
+                redis_enabled=redis_enabled,
+            )
         recent = await workspace_history(db, thread_id, actor.id, body.expected_version)
         history = recent[:3]
         latest_model_turn = state["latest_completed_model_turn"]
@@ -924,7 +959,7 @@ async def dispatch_workspace_turn(
     await initialize_workspace_budget(db, thread.id, dispatch.turn, settings=active)
     created_run_ids: list[str] = []
     if not decision.assignments:
-        run = await _create_fallback_run(db, thread, body, settings=active)
+        run = await _create_fallback_run(db, thread, body, settings=active, mcp_settings=mcp_settings)
         run.workspace_source_ids = source_ids or None
         dispatch.fallback_run_id = run.id
         created_run_ids.append(run.id)
@@ -956,6 +991,7 @@ async def dispatch_workspace_turn(
             context_artifact_ids=body.context_artifact_ids,
             bounded=coordinating,
             skill_ids=body.skill_ids,
+            mcp_settings=mcp_settings,
         )
         created_run_ids.append(run.id)
         if sequential:

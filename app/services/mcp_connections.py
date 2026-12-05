@@ -9,23 +9,23 @@ import re
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums.common import Visibility
 from app.core.enums.run import RunState
 from app.core.enums.mcp import McpTransport
+from app.core.settings import McpSettings
 from app.models.agent_run import AgentRun
 from app.models.mcp_connection import McpConnection
 from app.models.tool import RunTool, UserToolVersion
-from app.services.provider_credentials import decrypt_credentials, encrypt_credentials
+from app.core.credentials import decrypt_credentials, encrypt_credentials
 from app.services.mcp_auth import auth_config, http_credentials
 from app.services import outbound_policy
 from app.services.run_manager import request_cancel
 
 
-def stdio_profiles() -> dict[str, dict]:
+def stdio_profiles(settings: McpSettings | None = None) -> dict[str, dict]:
     """检查管理员提供的固定镜像和命令，不允许用户指定镜像或宿主机程序。"""
-    profiles = get_config().MCP_STDIO_PROFILES
+    profiles = dict((settings or McpSettings()).stdio_profiles)
     for name, profile in profiles.items():
         image = profile.get("image", "")
         command = profile.get("command")
@@ -47,14 +47,20 @@ def stdio_profiles() -> dict[str, dict]:
     return profiles
 
 
-def connection_config(data: dict, previous: McpConnection | None = None, *, validate_url: bool = True) -> dict:
+def connection_config(
+    data: dict,
+    previous: McpConnection | None = None,
+    *,
+    validate_url: bool = True,
+    settings: McpSettings | None = None,
+) -> dict:
     """校验互斥字段，发布不含凭据的完整传输快照。"""
     stateful = bool(data["stateful"]) if "stateful" in data else bool(previous.config.get("stateful", False) if previous else False)
     if data["transport"] == McpTransport.STREAMABLE_HTTP:
         if not data.get("url") or data.get("stdio_profile") or data.get("args") or data.get("env"):
             raise ValueError("HTTP 连接需要 URL，不能填写 stdio 配置、参数或环境变量")
         if validate_url:
-            outbound_policy.resolve_mcp_endpoint(data["url"])
+            outbound_policy.resolve_mcp_endpoint(data["url"], settings=settings)
         if (
             previous
             and previous.config["transport"] == McpTransport.STREAMABLE_HTTP
@@ -78,7 +84,7 @@ def connection_config(data: dict, previous: McpConnection | None = None, *, vali
         }
     if any(data.get(key) for key in ("url", "bearer_token", "api_key", "auth_type", "api_key_header", "headers", "sensitive_headers")):
         raise ValueError("stdio 连接不能填写 HTTP 地址、鉴权或 Headers")
-    profile = stdio_profiles().get(data.get("stdio_profile"))
+    profile = stdio_profiles(settings).get(data.get("stdio_profile"))
     if profile is None:
         raise ValueError("stdio 启动配置不存在，请由管理员先配置固定镜像和命令")
     env = data.get("env", {})
@@ -100,10 +106,16 @@ def connection_config(data: dict, previous: McpConnection | None = None, *, vali
     }
 
 
-def credentials_for(data: dict, previous: McpConnection | None = None, *, config: dict | None = None) -> str | None:
+def credentials_for(
+    data: dict,
+    previous: McpConnection | None = None,
+    *,
+    config: dict | None = None,
+    settings: McpSettings | None = None,
+) -> str | None:
     """凭据只加密写入；同传输的空值保留，显式清除或替换会触发撤销。"""
     if data["transport"] == McpTransport.STREAMABLE_HTTP:
-        resolved_config = config if config is not None else connection_config(data, previous)
+        resolved_config = config if config is not None else connection_config(data, previous, settings=settings)
         same_transport = previous and previous.config["transport"] == McpTransport.STREAMABLE_HTTP
         return http_credentials(data, resolved_config, previous.encrypted_credentials if same_transport else None, previous.config if same_transport else None)
     if data.get("clear_credentials"):
@@ -117,12 +129,17 @@ def credentials_for(data: dict, previous: McpConnection | None = None, *, config
     return None
 
 
-async def prepare_connection_payload(data: dict, previous: McpConnection | None = None) -> tuple[dict, str | None]:
+async def prepare_connection_payload(
+    data: dict,
+    previous: McpConnection | None = None,
+    *,
+    settings: McpSettings | None = None,
+) -> tuple[dict, str | None]:
     """在持有数据库行锁之外执行单次异步出站 DNS 校验并构造连接配置与密文凭据。"""
-    config = connection_config(data, previous, validate_url=False)
+    config = connection_config(data, previous, validate_url=False, settings=settings)
     if config["transport"] == McpTransport.STREAMABLE_HTTP:
-        await outbound_policy.async_resolve_mcp_endpoint(data["url"])
-    secret = credentials_for(data, previous, config=config)
+        await outbound_policy.async_resolve_mcp_endpoint(data["url"], settings=settings)
+    secret = credentials_for(data, previous, config=config, settings=settings)
     _, env = decrypt_credentials(secret)
     if config["transport"] == McpTransport.STREAMABLE_HTTP and env:
         config["sensitive_header_names"] = sorted(env)

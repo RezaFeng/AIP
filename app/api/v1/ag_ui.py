@@ -102,7 +102,7 @@ async def thread_history(agent_id: int, session_id: str, actor: Admin = Depends(
             "inheritedMessageCount": len(prefix),
             "threadId": session.id,
             "version": session.version,
-            "approvalPolicy": session_policy_output(session),
+            "approvalPolicy": session_policy_output(session, settings=get_config().to_mcp_settings()),
             "messages": await public_history(db, session.id, actor.id, prefix=prefix),
             "messageDetails": await load_session_message_details(db, agent_id, session.id, actor.id),
         },
@@ -195,6 +195,7 @@ async def submit_agent_input(
         protocol_run_id=body.run_id,
         protocol_user_message_id=body.messages[-1].id,
         artifact_settings=config.to_artifact_settings(),
+        mcp_settings=config.to_mcp_settings(),
     )
     business_run_id = run.id
     response = await build_run_stream(
@@ -271,7 +272,16 @@ async def resume_agent(agent_id: int, body: RunAgentInput, request: Request, act
     pending = approval.state == ApprovalState.PENDING
     if pending or approval.ag_ui_run_id == body.run_id:
         try:
-            await decide_approval(db, run.id, actor.id, decision, expected_approval_id=approval.id, decisions=payload.get("decisions"), scope=scope)
+            await decide_approval(
+                db,
+                run.id,
+                actor.id,
+                decision,
+                expected_approval_id=approval.id,
+                decisions=payload.get("decisions"),
+                scope=scope,
+                settings=get_config().to_mcp_settings(),
+            )
         except (RunConflictError, ValueError):
             raise protocol_conflict("审批已变化或逐项决定无效，请刷新后重试") from None
         approval.ag_ui_run_id = body.run_id

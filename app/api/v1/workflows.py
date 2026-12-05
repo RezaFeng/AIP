@@ -251,7 +251,8 @@ async def execute_workflow(
     }
     if await _existing_execution(db, owner_id, thread_id, fingerprint):
         return _response(result)
-    workspace_settings = get_config().to_workspace_settings()
+    config = get_config()
+    workspace_settings = config.to_workspace_settings()
     require_workspace_dispatch(workspace_settings)
     snapshot = workflow.published
     if snapshot is None or snapshot["version"] != body.published_version:
@@ -291,6 +292,7 @@ async def execute_workflow(
                 task,
                 f"第 {position} 步任务：\n{task}\n{instruction}\n\n用户原始需求：\n{body.input}",
                 bounded=True,
+                mcp_settings=config.to_mcp_settings(),
             )
             run.workspace_step = position
             run.workspace_predecessor_id = predecessor_id

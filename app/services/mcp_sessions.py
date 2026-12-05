@@ -20,8 +20,8 @@ from sqlalchemy import and_, or_, select, update, delete
 from cryptography.fernet import Fernet
 from uuid import uuid4
 
-from app.core.config import get_config
 from app.core.enums.run import RunState
+from app.core.settings import McpSettings
 from app.models.agent_run import AgentRun
 from app.models.run_mcp_session_lease import RunMcpSessionLease
 from app.models.base import shanghai_now
@@ -68,10 +68,11 @@ class _Entry:
 class RunMcpSessions:
     """小接口封装连接归属、审批保活、资源配额、调用顺序与退出回收。"""
 
-    def __init__(self, sessions, worker_id: str) -> None:
+    def __init__(self, sessions, worker_id: str, *, settings: McpSettings | None = None) -> None:
         """每个 Worker 启动身份只构造一个池；重启不能继承进程内协议状态。"""
         self.sessions = sessions
         self.worker_id = worker_id
+        self.settings = settings or McpSettings()
         self.entries: dict[tuple, _Entry] = {}
         self.lost: set[str] = set()
         self.lock = asyncio.Lock()
@@ -91,9 +92,9 @@ class RunMcpSessions:
             run = await ToolContext(self.sessions, run_id, owner_id, lease_token).require_active(db, enabled=lambda item: item.id == run_id)
             if recheck_tools:
                 if tool_id is not None:
-                    await load_run_tool(db, run_id, owner_id, tool_id)
+                    await load_run_tool(db, run_id, owner_id, tool_id, settings=self.settings)
                 else:
-                    await load_run_tools(db, run_id, owner_id)
+                    await load_run_tools(db, run_id, owner_id, settings=self.settings)
             if run is None or run.owner_id != owner_id or run.state != RunState.RUNNING or run.lease_token != lease_token:
                 raise RunConflictError("MCP 会话调用未持有运行租约")
             now = shanghai_now(naive=True)
@@ -157,7 +158,7 @@ class RunMcpSessions:
             raise McpSessionLostError("MCP 会话已关闭或过期，请核实已执行结果后发起新任务")
         entry_stateful = bool(stateful) if stateful is not None else bool(isinstance(config, dict) and config.get("stateful", False))
         fingerprint = hmac.new(
-            get_config().SECRET_KEY.encode(), json.dumps([config, credentials, config_version], sort_keys=True).encode(), hashlib.sha256
+            self.settings.secret_key.encode(), json.dumps([config, credentials, config_version], sort_keys=True).encode(), hashlib.sha256
         ).hexdigest()
         key = (owner_id, run_id, connection_id, fingerprint)
         async with self.lock:
@@ -168,10 +169,9 @@ class RunMcpSessions:
                 raise McpSessionLostError("同一连接的配置或凭据已变化，不能复用原会话")
             entry = self.entries.get(key)
             if entry is None:
-                config_limit = get_config()
                 if (
-                    len(self.entries) >= config_limit.MCP_SESSION_MAX_PER_WORKER
-                    or sum(item.run_id == run_id for item in self.entries.values()) >= config_limit.MCP_SESSION_MAX_PER_RUN
+                    len(self.entries) >= self.settings.session_max_per_worker
+                    or sum(item.run_id == run_id for item in self.entries.values()) >= self.settings.session_max_per_run
                 ):
                     raise ToolNotSentError("MCP 会话资源已达上限，请结束其他任务后重试")
                 entry = _Entry(run_id, key, stateful=entry_stateful)
@@ -189,8 +189,8 @@ class RunMcpSessions:
             self._resume_after_approval(run_id, now)
             stale = entry.task is not None and (
                 entry.task.done()
-                or now - entry.touched >= get_config().MCP_SESSION_IDLE_SECONDS
-                or now - entry.created >= get_config().MCP_SESSION_MAX_SECONDS
+                or now - entry.touched >= self.settings.session_idle_seconds
+                or now - entry.created >= self.settings.session_max_seconds
             )
             if run_id in self.lost:
                 await self.close_run(run_id, lost=True)
@@ -282,9 +282,9 @@ class RunMcpSessions:
                             RunMcpSessionLease(
                                 id=resource_id,
                                 run_id=entry.run_id,
-                                encrypted_payload=_cipher().encrypt(payload.encode()).decode(),
+                                encrypted_payload=_cipher(self.settings).encrypt(payload.encode()).decode(),
                                 retired=False,
-                                expires_at=now + timedelta(seconds=get_config().MCP_SESSION_MAX_SECONDS),
+                                expires_at=now + timedelta(seconds=self.settings.session_max_seconds),
                                 next_attempt_at=now,
                             )
                         )
@@ -397,9 +397,9 @@ class RunMcpSessions:
                 if (entry.task is not None and entry.task.done())
                 or not waiting
                 and (
-                    now - entry.created >= get_config().MCP_SESSION_MAX_SECONDS
+                    now - entry.created >= self.settings.session_max_seconds
                     or not entry.lock.locked()
-                    and now - entry.touched >= get_config().MCP_SESSION_IDLE_SECONDS
+                    and now - entry.touched >= self.settings.session_idle_seconds
                 )
             ]
             if any(entry.stateful for entry in expired_entries):
@@ -426,7 +426,7 @@ class RunMcpSessions:
                     await db.execute(
                         update(RunMcpSessionLease)
                         .where(RunMcpSessionLease.run_id == run_id, RunMcpSessionLease.retired.is_(False))
-                        .values(expires_at=heartbeat_at + timedelta(seconds=get_config().MCP_SESSION_MAX_SECONDS))
+                        .values(expires_at=heartbeat_at + timedelta(seconds=self.settings.session_max_seconds))
                     )
 
     async def maintain(self) -> None:
@@ -452,13 +452,13 @@ class RunMcpSessions:
                     await fail_lost_session(db, run_id)
 
 
-def _cipher() -> Fernet:
+def _cipher(settings: McpSettings | None = None) -> Fernet:
     """回收凭单使用部署 SECRET_KEY 派生的独立用途密钥，所有 Worker 需保持一致。"""
-    key = hashlib.sha256((get_config().SECRET_KEY + ":mcp-cleanup-v1").encode()).digest()
+    key = hashlib.sha256(((settings or McpSettings()).secret_key + ":mcp-cleanup-v1").encode()).digest()
     return Fernet(base64.urlsafe_b64encode(key))
 
 
-async def cleanup_abandoned_sessions(sessions) -> int:
+async def cleanup_abandoned_sessions(sessions, *, settings: McpSettings | None = None) -> int:
     """其他 Worker 可回收失主 HTTP 会话，只做控制请求，不继承或重放业务。"""
     now = shanghai_now(naive=True)
     async with sessions() as db:
@@ -485,8 +485,14 @@ async def cleanup_abandoned_sessions(sessions) -> int:
                 await fail_lost_session(db, resource.run_id)
         succeeded = False
         try:
-            payload = json.loads(_cipher().decrypt(resource.encrypted_payload.encode()))
-            succeeded = await mcp_tools.terminate_mcp_session(payload["url"], payload["credentials"], payload["session_id"], payload["protocol_version"])
+            payload = json.loads(_cipher(settings).decrypt(resource.encrypted_payload.encode()))
+            succeeded = await mcp_tools.terminate_mcp_session(
+                payload["url"],
+                payload["credentials"],
+                payload["session_id"],
+                payload["protocol_version"],
+                settings=settings,
+            )
         except Exception:
             pass
         async with sessions.begin() as db:
@@ -502,11 +508,11 @@ async def cleanup_abandoned_sessions(sessions) -> int:
     return cleaned
 
 
-async def maintain_abandoned_sessions(sessions) -> None:
+async def maintain_abandoned_sessions(sessions, *, settings: McpSettings | None = None) -> None:
     """独立回收控制循环；远端不可达时按凭单节流，不影响资源拥有者的心跳。"""
     while True:
         with suppress(Exception):
-            await cleanup_abandoned_sessions(sessions)
+            await cleanup_abandoned_sessions(sessions, settings=settings)
         await asyncio.sleep(2)
 
 

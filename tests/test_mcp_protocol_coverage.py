@@ -240,9 +240,9 @@ def test_mcp_output_schema_discovery_persistence_validation_and_delivery(tmp_pat
         return StructuredReply(status="paid", count=2)
 
     application = server.streamable_http_app()
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "1.1.1.1")
+    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
 
-    def init_transport(self, host, address, *, scheme="https", port=None):
+    def init_transport(self, host, address, *, scheme="https", port=None, **_kwargs):
         self.host = host
         self.scheme = scheme
         self.port = port or (80 if scheme == "http" else 443)
@@ -378,7 +378,9 @@ def test_mcp_output_schema_discovery_persistence_validation_and_delivery(tmp_pat
                 async with sessions.begin() as db:
                     db.add(Admin(id=1, username="sync-owner", password="unused", role="user", status=1, is_deleted=0))
                     conn_row = McpConnection(id=1, owner_id=1, name="c1", version=1, config=config, enabled=True, share_credentials=False)
-                    tool_row = UserTool(id=1, owner_id=1, name="check_order", description="d", kind=ToolKind.MCP, visibility="private", current_version=1, enabled=True)
+                    tool_row = UserTool(
+                        id=1, owner_id=1, name="check_order", description="d", kind=ToolKind.MCP, visibility="private", current_version=1, enabled=True
+                    )
                     ver_row = UserToolVersion(
                         tool_id=1,
                         version=1,
@@ -431,9 +433,9 @@ def test_mcp_progress_callback_throttles_sanitizes_emits_ag_ui_and_preserves_dea
     from app.services.mcp_tools import _PinnedMcpTransport
 
     application = server.streamable_http_app()
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "1.1.1.1")
+    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
 
-    def init_transport(self, host, address, *, scheme="https", port=None):
+    def init_transport(self, host, address, *, scheme="https", port=None, **_kwargs):
         self.host = host
         self.scheme = scheme
         self.port = port or (80 if scheme == "http" else 443)
@@ -460,7 +462,18 @@ def test_mcp_progress_callback_throttles_sanitizes_emits_ag_ui_and_preserves_dea
                 async with sessions.begin() as db:
                     db.add(Admin(id=1, username="prog-owner", password="unused", role="user", status=1, is_deleted=0))
                     db.add(McpConnection(id=1, owner_id=1, name="prog-conn", version=1, config=config, enabled=True, share_credentials=False))
-                    db.add(UserTool(id=1, owner_id=1, name="long_job", description="long job", kind=ToolKind.MCP, visibility="private", current_version=1, enabled=True))
+                    db.add(
+                        UserTool(
+                            id=1,
+                            owner_id=1,
+                            name="long_job",
+                            description="long job",
+                            kind=ToolKind.MCP,
+                            visibility="private",
+                            current_version=1,
+                            enabled=True,
+                        )
+                    )
                     db.add(
                         UserToolVersion(
                             tool_id=1,
@@ -534,6 +547,7 @@ def test_mcp_progress_callback_throttles_sanitizes_emits_ag_ui_and_preserves_dea
                         expected_read_only=True,
                         progress_callback=lambda *_args: asyncio.sleep(0),
                         result_handler=slow_handler,
+                        settings=get_config().to_mcp_settings(),
                     )
         finally:
             await engine.dispose()

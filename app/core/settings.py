@@ -144,7 +144,6 @@ class RunRuntimeSettings:
     stream_flush_max_chars: int = 2048
     redis_enabled: bool = False
     secret_key: str = "change-me"
-    credential_encryption_key: str = ""
     agent_default_model_timeout_seconds: int | None = None
     agent_max_model_timeout_seconds: int = 3600
     agent_default_tool_timeout_seconds: int = 120

@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.custom_exception import CustomException
 from app.core.enums.model import ModelCapability, ModelThinkingMode
 from app.core.enums.mcp import McpOperationKind
+from app.core.settings import McpSettings
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
@@ -99,13 +100,13 @@ async def get_owned_agent(db: AsyncSession, agent_id: int, owner_id: int) -> Age
     return agent
 
 
-async def create_agent_config(db: AsyncSession, actor_id: int, body: AgentCreateIn) -> dict:
+async def create_agent_config(db: AsyncSession, actor_id: int, body: AgentCreateIn, *, settings: McpSettings | None = None) -> dict:
     """验证默认模型与关联资源后创建私有 Agent 配置。"""
     model = await require_available_text_model(db, body.default_model_id, body.max_output_tokens, body.thinking_mode)
     check_cost_pricing(model, body.max_estimated_cost)
     skills = await selected_skills(db, body.skill_ids, actor_id, lock=True)
     tools = await selected_tools(db, body.tool_ids, actor_id)
-    grouped = await validate_connection_selection(db, [group.model_dump() for group in body.mcp_connections], actor_id)
+    grouped = await validate_connection_selection(db, [group.model_dump() for group in body.mcp_connections], actor_id, settings=settings)
     validate_binding_versions({tool.id: tool.current_version for tool in tools}, grouped)
     grouped_tools = list(await db.scalars(select(UserTool).where(UserTool.id.in_([row["tool_id"] for row in grouped]))))
     await check_agent_dependencies(db, skills, list({tool.id: tool for tool in tools + grouped_tools}.values()))
@@ -238,7 +239,7 @@ async def revoke_agent_share_access(db: AsyncSession, agent_id: int, owner_id: i
     await db.commit()
 
 
-async def update_agent_config(db: AsyncSession, agent_id: int, actor_id: int, body: AgentUpdateIn) -> dict:
+async def update_agent_config(db: AsyncSession, agent_id: int, actor_id: int, body: AgentUpdateIn, *, settings: McpSettings | None = None) -> dict:
     """使用期望版本原子更新智能体配置，避免覆盖并发编辑。"""
     agent = await get_owned_agent(db, agent_id, actor_id)
     changes = body.model_dump(exclude_unset=True, exclude={"expected_version"})
@@ -252,7 +253,11 @@ async def update_agent_config(db: AsyncSession, agent_id: int, actor_id: int, bo
     if requested_groups is None and "mcp_connections" in body.model_fields_set:
         raise CustomException(status_code=400, custom_code=10005, detail="连接选择不能为 null，请用空列表清除")
     existing_groups = await connection_bindings(db, agent_id)
-    grouped = await validate_connection_selection(db, requested_groups, actor_id, existing=existing_groups) if requested_groups is not None else None
+    grouped = (
+        await validate_connection_selection(db, requested_groups, actor_id, existing=existing_groups, settings=settings)
+        if requested_groups is not None
+        else None
+    )
     requested_tool_ids = changes.pop("tool_ids", None)
     selected_user_tools = await selected_tools(db, requested_tool_ids, actor_id) if requested_tool_ids is not None else None
     if requested_skill_ids is None and "skill_ids" in body.model_fields_set:
@@ -378,20 +383,20 @@ async def delete_agent_config(db: AsyncSession, agent_id: int, actor_id: int) ->
     await db.commit()
 
 
-async def preview_agent_tool_upgrades(db: AsyncSession, agent_id: int, actor_id: int) -> dict:
+async def preview_agent_tool_upgrades(db: AsyncSession, agent_id: int, actor_id: int, *, settings: McpSettings | None = None) -> dict:
     """仅所有者可预览已授权工具版本升级导致的 Schema 与审批变化。"""
     agent = await get_owned_agent(db, agent_id, actor_id)
-    return await agent_upgrade_preview(db, agent)
+    return await agent_upgrade_preview(db, agent, settings=settings)
 
 
-async def apply_agent_tool_upgrades(db: AsyncSession, agent_id: int, actor_id: int, body: AgentToolUpgradeIn) -> dict:
+async def apply_agent_tool_upgrades(db: AsyncSession, agent_id: int, actor_id: int, body: AgentToolUpgradeIn, *, settings: McpSettings | None = None) -> dict:
     """以幂等操作回执提交选定 Agent 工具版本升级。"""
     agent = await get_owned_agent(db, agent_id, actor_id)
     replay = await replay_operation(db, actor_id, McpOperationKind.AGENT_UPGRADE, agent_id, body)
     if replay is not None:
         return replay
     try:
-        result = await apply_agent_upgrades(db, agent, body)
+        result = await apply_agent_upgrades(db, agent, body, settings=settings)
         await db.commit()
     except (IntegrityError, CustomException) as exc:
         await db.rollback()

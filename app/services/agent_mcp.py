@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.tool import ToolCallability
+from app.core.settings import McpSettings
 from app.models.mcp_connection import AgentMcpTool, McpConnection
 from app.models.tool import AgentTool, UserTool, UserToolVersion
 from app.services.mcp_access import connection_share, require_group_access
@@ -60,7 +61,14 @@ async def connection_selection_output(db: AsyncSession, agent_id: int) -> list[d
     ]
 
 
-async def validate_connection_selection(db: AsyncSession, selections: list[dict], actor_id: int, *, existing: list | None = None) -> list[dict]:
+async def validate_connection_selection(
+    db: AsyncSession,
+    selections: list[dict],
+    actor_id: int,
+    *,
+    existing: list | None = None,
+    settings: McpSettings | None = None,
+) -> list[dict]:
     """保存前验证摘要可见、工具属于连接、版本已发布以及实际使用权限。"""
     seen_connections = set()
     seen_tools = set()
@@ -91,7 +99,7 @@ async def validate_connection_selection(db: AsyncSession, selections: list[dict]
                 raise CustomException(status_code=409, custom_code=10005, detail=f"工具 #{tool_id} 不属于所选连接或版本不可用，请刷新目录")
             if (connection_id, tool_id) in old and old[connection_id, tool_id] != number:
                 raise binding_conflict(tool_id)
-            decision = await tool_callability(db, tool, version, actor_id)
+            decision = await tool_callability(db, tool, version, actor_id, settings=settings)
             if decision["status"] == ToolCallability.BLOCKED:
                 raise CustomException(
                     status_code=409, custom_code=10005, detail=f"连接 #{connection_id} 工具 #{tool_id}：{decision['message']}；{decision['action']}"

@@ -107,7 +107,7 @@ async def http_server(monkeypatch):
             if task.done():
                 await task
             await asyncio.sleep(0.01)
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "127.0.0.1")
+    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
     try:
         yield f"http://127.0.0.1:{port}/mcp", requests, deleted, entered
     finally:
@@ -116,7 +116,7 @@ async def http_server(monkeypatch):
         sock.close()
 
 
-async def call(pool, run, url, schema, value="page", timeout=5, connection=11, *, stateful=None):
+async def call(pool, run, url, schema, value="page", timeout=5, connection=11, *, stateful=None, settings=None):
     """走正式 MCP 调用入口，使用真实 Schema 校验和会话池。"""
     identity = {
         "run_id": run.id,
@@ -142,6 +142,7 @@ async def call(pool, run, url, schema, value="page", timeout=5, connection=11, *
         session_pool=pool,
         session_identity=identity,
         result_handler=handle_result,
+        settings=settings,
     )
 
 
@@ -210,12 +211,13 @@ def test_http_session_loss_and_quota_never_replay(tmp_path, monkeypatch, expiry)
     async def exercise():
         async with database(tmp_path / "loss.db") as sessions, http_server(monkeypatch) as (url, requests, deleted, _):
             schema = (await mcp_tools.discover_mcp_tools({"transport": "streamable_http", "url": url}))[0]["input_schema"]
-            pool = RunMcpSessions(sessions, "worker-a")
+            if expiry == "quota":
+                monkeypatch.setattr(get_config(), "MCP_SESSION_MAX_PER_RUN", 1)
+            pool = RunMcpSessions(sessions, "worker-a", settings=get_config().to_mcp_settings())
             run = await running(sessions)
             try:
                 await call(pool, run, url, schema, stateful=True)
                 if expiry == "quota":
-                    monkeypatch.setattr(get_config(), "MCP_SESSION_MAX_PER_RUN", 1)
                     with pytest.raises(ToolNotSentError):
                         await call(pool, run, url, schema, connection=22, stateful=True)
                     assert len(pool.entries) == 1
@@ -307,7 +309,8 @@ def test_stdio_run_reuse_and_protocol_cleanup(tmp_path, monkeypatch, stop):
             "session": profile,
         },
     )
-    monkeypatch.setattr(mcp_stdio, "SANDBOX_ROOT", tmp_path / "sandbox")
+    monkeypatch.setattr(get_config(), "SCRIPT_SANDBOX_STORAGE_DIR", str(tmp_path / "sandbox"))
+    mcp_settings = get_config().to_mcp_settings()
     processes, removed, commands = [], [], []
     log = tmp_path / "protocol.jsonl"
 
@@ -338,7 +341,8 @@ def test_stdio_run_reuse_and_protocol_cleanup(tmp_path, monkeypatch, stop):
             "stdio_profile": "session",
             "args": [],
             "stateful": stop != "timeout",
-        }
+        },
+        settings=mcp_settings,
     )
     schema = {
         "type": "object",
@@ -352,10 +356,10 @@ def test_stdio_run_reuse_and_protocol_cleanup(tmp_path, monkeypatch, stop):
 
     async def exercise():
         async with database(tmp_path / "stdio.db") as sessions:
-            pool = RunMcpSessions(sessions, "stdio-worker")
+            pool = RunMcpSessions(sessions, "stdio-worker", settings=mcp_settings)
             run = await running(sessions)
             try:
-                assert text(await call(pool, run, url, schema, "open")) == "stdio:1:open"
+                assert text(await call(pool, run, url, schema, "open", settings=mcp_settings)) == "stdio:1:open"
                 async with sessions.begin() as db:
                     approval = await create_approval_request(
                         db,
@@ -369,18 +373,18 @@ def test_stdio_run_reuse_and_protocol_cleanup(tmp_path, monkeypatch, stop):
                             }
                         ],
                     )
-                    await decide_approval(db, run.id, 1, "approve", expected_approval_id=approval.id)
+                    await decide_approval(db, run.id, 1, "approve", expected_approval_id=approval.id, settings=mcp_settings)
                 async with sessions.begin() as db:
                     run = await resume_approved_run(db, run.id)
-                assert text(await call(pool, run, url, schema, "read")) == "stdio:2:read"
+                assert text(await call(pool, run, url, schema, "read", settings=mcp_settings)) == "stdio:2:read"
                 assert len(processes) == 1
                 if stop == "timeout":
                     with pytest.raises(TimeoutError):
-                        await call(pool, run, url, schema, "slow", timeout=0.2)
+                        await call(pool, run, url, schema, "slow", timeout=0.2, settings=mcp_settings)
                     assert len(pool.entries) == 1 and processes[0].returncode is None
-                    assert text(await call(pool, run, url, schema, "after")) == "stdio:4:after"
+                    assert text(await call(pool, run, url, schema, "after", settings=mcp_settings)) == "stdio:4:after"
                 elif stop == "cancel":
-                    pending = asyncio.create_task(call(pool, run, url, schema, "slow"))
+                    pending = asyncio.create_task(call(pool, run, url, schema, "slow", settings=mcp_settings))
                     async with asyncio.timeout(3):
                         while '"slow"' not in log.read_text():
                             await asyncio.sleep(0.01)
@@ -693,15 +697,30 @@ def test_real_write_timeout_keeps_unknown_result_and_never_replays(tmp_path, mon
                 """只生成一次写调用。"""
                 return model
 
-            pool = RunMcpSessions(sessions, "write-worker")
-            resolver = make_worker_tool_resolver(sessions, mcp_sessions=pool)
+            app_settings = get_config().to_app_settings()
+            pool = RunMcpSessions(sessions, "write-worker", settings=app_settings.mcp)
+            resolver = make_worker_tool_resolver(sessions, mcp_sessions=pool, settings=app_settings)
             checkpoint = tmp_path / "write-checkpoint.db"
             try:
-                paused = await dispatch_next_run(sessions, checkpoint, resolve_model=resolve_model, resolve_tools=resolver, mcp_worker_id=pool.worker_id)
+                paused = await dispatch_next_run(
+                    sessions,
+                    checkpoint,
+                    resolve_model=resolve_model,
+                    resolve_tools=resolver,
+                    mcp_worker_id=pool.worker_id,
+                    settings=app_settings,
+                )
                 assert paused.state == "waiting_for_approval"
                 async with sessions.begin() as db:
-                    await decide_approval(db, run.id, 1, "approve")
-                result = await dispatch_next_run(sessions, checkpoint, resolve_model=resolve_model, resolve_tools=resolver, mcp_worker_id=pool.worker_id)
+                    await decide_approval(db, run.id, 1, "approve", settings=app_settings.mcp)
+                result = await dispatch_next_run(
+                    sessions,
+                    checkpoint,
+                    resolve_model=resolve_model,
+                    resolve_tools=resolver,
+                    mcp_worker_id=pool.worker_id,
+                    settings=app_settings,
+                )
                 assert result.state in {"failed", "timed_out"} and entered.is_set()
                 async with sessions() as db:
                     invocations = (await db.scalars(select(ToolInvocation).where(ToolInvocation.run_id == run.id))).all()
@@ -794,13 +813,14 @@ def test_connection_receive_budget_is_cumulative_without_reinitializing(tmp_path
         async with database(tmp_path / "budget.db") as sessions, http_server(monkeypatch) as (url, requests, _, _):
             schema = (await mcp_tools.discover_mcp_tools({"transport": "streamable_http", "url": url}))[0]["input_schema"]
             monkeypatch.setattr(get_config(), "MCP_RESPONSE_MAX_BYTES", 2048)
-            pool = RunMcpSessions(sessions, "budget-worker")
+            mcp_settings = get_config().to_mcp_settings()
+            pool = RunMcpSessions(sessions, "budget-worker", settings=mcp_settings)
             run = await running(sessions)
             try:
                 delivered = 0
                 for _ in range(20):
                     try:
-                        await call(pool, run, url, schema, stateful=True)
+                        await call(pool, run, url, schema, stateful=True, settings=mcp_settings)
                     except Exception:
                         break
                     delivered += 1
@@ -971,7 +991,7 @@ def test_session_caches_tools_list_invalidates_on_notification_and_owns_once(tmp
                     if task.done():
                         await task
                     await asyncio.sleep(0.01)
-            monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "127.0.0.1")
+            monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
             url = f"http://127.0.0.1:{port}/mcp"
             schema = (await mcp_tools.discover_mcp_tools({"transport": "streamable_http", "url": url}))[0]["input_schema"]
             requests.clear()
@@ -1031,7 +1051,7 @@ def test_connection_stateful_config_default_and_override(monkeypatch) -> None:
     from app.schemas.mcp_connection import McpConnectionCreateIn
     from app.services.mcp_connections import connection_config, connection_output
 
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "93.184.216.34")
+    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "93.184.216.34")
     created = McpConnectionCreateIn(
         name="stateless_svc",
         transport="streamable_http",

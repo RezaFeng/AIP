@@ -20,7 +20,7 @@ from app.models.provider_connection import ProviderConnection
 from app.services import bedrock_probe
 from app.services.model_adapter import build_chat_model
 from app.services.model_probe import probe_model
-from app.services.provider_credentials import encrypt_credentials
+from app.core.credentials import encrypt_credentials
 from app.services.provider_probe import probe_provider
 
 

@@ -225,7 +225,7 @@ def test_provider_update_preserves_unchanged_connection_verification(changes, ex
     import app.api.v1.providers as providers_api
     from cryptography.fernet import Fernet
     from app.core.config import get_config
-    from app.services.provider_credentials import encrypt_credentials
+    from app.core.credentials import encrypt_credentials
 
     monkeypatch.setattr(get_config(), "CREDENTIAL_ENCRYPTION_KEY", Fernet.generate_key().decode())
     from app.models import Admin

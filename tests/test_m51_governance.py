@@ -223,11 +223,11 @@ def test_mcp_discovery_rejects_unbounded_pages_and_schema(monkeypatch) -> None:
 def test_mcp_credentials_rotate_clear_revoke_and_cancel_old_runs(tmp_path, monkeypatch) -> None:
     """轮换及清除连接凭据并重绑定工具，远端失联时仍可撤销，跨用户不可管理密钥。"""
     tokens = []
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "1.1.1.1")
+    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
 
-    async def discover(config, secret):
+    async def discover(config, secret, **_kwargs):
         """模拟有凭据和匿名发现，记录实际使用的密钥。"""
-        from app.services.provider_credentials import decrypt_credentials
+        from app.core.credentials import decrypt_credentials
 
         token, _ = decrypt_credentials(secret)
         tokens.append(token)
@@ -408,7 +408,7 @@ def test_mcp_credentials_rotate_clear_revoke_and_cancel_old_runs(tmp_path, monke
             )
             assert restored.status_code == 200, restored.text
 
-            async def unavailable(*args):
+            async def unavailable(*args, **_kwargs):
                 """远端离线时禁止重新发现。"""
                 raise OSError("unreachable")
 
@@ -757,9 +757,9 @@ def test_external_write_injects_idempotency_and_never_replays(tmp_path, monkeypa
 
 def test_credential_revoke_closes_approval_and_signals_running_run(tmp_path, monkeypatch) -> None:
     """撤销凭据同时关闭待审批 Run，执行中的 Run 收到跨进程可见的取消请求。"""
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "1.1.1.1")
+    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
 
-    async def discover(config, secret):
+    async def discover(config, secret, **_kwargs):
         """提供真实 API 所需的只读工具发现信息。"""
         return [
             {
@@ -838,9 +838,9 @@ def test_credential_revoke_closes_approval_and_signals_running_run(tmp_path, mon
 
 def test_write_contract_requires_admin_evidence_and_resets_for_new_version(tmp_path, monkeypatch) -> None:
     """普通用户不能自行开放外部写，管理员验收只适用于指定不可变版本。"""
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "1.1.1.1")
+    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
 
-    async def discover(config, secret):
+    async def discover(config, secret, **_kwargs):
         """发现具有明确字符串幂等键的外部写工具。"""
         return [
             {
@@ -922,10 +922,10 @@ def test_write_contract_requires_admin_evidence_and_resets_for_new_version(tmp_p
 def test_mcp_discovery_api_rejects_capacity_without_contacting_upstream(tmp_path, monkeypatch) -> None:
     """连接发现与正式调用共享名额，容量满时返回 429 且不请求远端，旧工具发现接口已删除。"""
     monkeypatch.setattr(get_config(), "TOOL_CALL_USER_LIMIT", 1)
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "1.1.1.1")
+    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
     contacted = []
 
-    async def discover(config, secret):
+    async def discover(config, secret, **_kwargs):
         """记录意外上游请求。"""
         contacted.append(True)
         return []
@@ -1076,7 +1076,7 @@ def test_mcp_sdk_authenticated_discovery_rotation_and_failures(tmp_path: Path, m
         else:
             await application(scope, receive, send)
 
-    def initialize_transport(self, host, address, *, scheme="https", port=None):
+    def initialize_transport(self, host, address, *, scheme="https", port=None, **_kwargs):
         """只将最底层网络换为进程内 HTTP，上层限额及 SDK 协议保持正式实现。"""
         self.host = host
         self.scheme = scheme
@@ -1086,13 +1086,13 @@ def test_mcp_sdk_authenticated_discovery_rotation_and_failures(tmp_path: Path, m
         self.max_bytes = get_config().MCP_RESPONSE_MAX_BYTES
         self.transport = httpx.ASGITransport(app=authenticated)
 
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "1.1.1.1")
+    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
     monkeypatch.setattr(_PinnedMcpTransport, "__init__", initialize_transport)
 
     async def exercise():
         """轮换连接凭据，核对正式连接发现路由及调用结果。"""
         nonlocal accepted_token, limited
-        from app.services.provider_credentials import encrypt_credentials
+        from app.core.credentials import encrypt_credentials
 
         class InlinePool:
             async def invoke(self, factory, operation, **_):

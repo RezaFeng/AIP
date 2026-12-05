@@ -2,6 +2,7 @@
 
 """Worker 侧 MCP 工具执行与会话生命周期供应门面。"""
 
+from app.core.settings import McpSettings
 from app.services.mcp_sessions import RunMcpSessions
 from app.services.mcp_tools import invoke_mcp_tool
 
@@ -9,8 +10,9 @@ from app.services.mcp_tools import invoke_mcp_tool
 class McpToolProvider:
     """隔离 worker_tools、run_executor 与底层 MCP 连接/会话池细节。"""
 
-    def __init__(self, sessions: RunMcpSessions | None = None) -> None:
+    def __init__(self, sessions: RunMcpSessions | None = None, *, settings: McpSettings | None = None) -> None:
         self._sessions = sessions
+        self._settings = settings if settings is not None else (sessions.settings if sessions is not None else McpSettings())
 
     async def call(
         self,
@@ -43,6 +45,7 @@ class McpToolProvider:
             session_pool=self._sessions,
             session_identity=session_identity,
             result_handler=result_handler,
+            settings=self._settings,
         )
 
     async def close_run(self, run_id: str, *, lost: bool = False) -> None:

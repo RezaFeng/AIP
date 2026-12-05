@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.run import RunState
 from app.core.enums.tool import ToolCallability, ToolKind
+from app.core.settings import McpSettings
 from app.core.custom_exception import CustomException
 from app.models.agent_run import AgentRun
 from app.models.tool import RunTool, UserTool, UserToolVersion
@@ -43,7 +44,7 @@ async def selected_tools(db: AsyncSession, tool_ids: list[int], actor_id: int) -
     return items
 
 
-async def snapshot_run_tools(db: AsyncSession, run_id: str, agent_id: int, actor_id: int) -> None:
+async def snapshot_run_tools(db: AsyncSession, run_id: str, agent_id: int, actor_id: int, *, settings: McpSettings | None = None) -> None:
     """固定明确选择的工具版本；连接选择缺权时返回修复提示，不静默丢弃。"""
     rows = await agent_tool_rows(db, agent_id)
     grouped_rows = await connection_bindings(db, agent_id)
@@ -84,7 +85,15 @@ async def snapshot_run_tools(db: AsyncSession, run_id: str, agent_id: int, actor
         if policy is None:
             raise CustomException(status_code=409, custom_code=10005, detail="Tool 当前审批配置不可用")
         run = await db.get(AgentRun, run_id)
-        decision = await tool_callability(db, by_id[row.tool_id], version, actor_id, policy_version=policy, require_all=run.require_mcp_approval)
+        decision = await tool_callability(
+            db,
+            by_id[row.tool_id],
+            version,
+            actor_id,
+            policy_version=policy,
+            require_all=run.require_mcp_approval,
+            settings=settings,
+        )
         if decision["status"] == ToolCallability.BLOCKED:
             raise CustomException(status_code=409, custom_code=10005, detail=decision["message"])
         db.add(
@@ -111,6 +120,7 @@ async def _validate_run_tool_row(
     tool: UserTool | None = None,
     version: UserToolVersion | None = None,
     run=None,
+    settings: McpSettings | None = None,
 ) -> tuple[UserTool, UserToolVersion]:
     """按固定快照行复核单条用户 Tool 的授权、凭据、策略与托管脚本资源。"""
     if row.mcp_connection_id is not None:
@@ -132,7 +142,7 @@ async def _validate_run_tool_row(
     ):
         raise CustomException(status_code=409, custom_code=10005, detail="Tool 授权或版本已失效")
     run = run if run is not None else await db.get(AgentRun, run_id)
-    decision = await tool_callability(db, tool, version, actor_id, require_all=bool(run and run.require_mcp_approval))
+    decision = await tool_callability(db, tool, version, actor_id, require_all=bool(run and run.require_mcp_approval), settings=settings)
     if decision["status"] == ToolCallability.BLOCKED:
         raise CustomException(status_code=409, custom_code=10005, detail=decision["message"])
     if tool.kind == ToolKind.MCP and row.requires_approval is False and decision["policy"]["requires_approval"]:
@@ -142,7 +152,15 @@ async def _validate_run_tool_row(
     return tool, version
 
 
-async def load_run_tool(db: AsyncSession, run_id: str, actor_id: int, tool_id: int, *, run=None) -> tuple[UserTool, UserToolVersion]:
+async def load_run_tool(
+    db: AsyncSession,
+    run_id: str,
+    actor_id: int,
+    tool_id: int,
+    *,
+    run=None,
+    settings: McpSettings | None = None,
+) -> tuple[UserTool, UserToolVersion]:
     """按 tool_id 单次关联查询并复核已固定工具的授权与版本快照。"""
     row_tuple = (
         await db.execute(
@@ -158,10 +176,17 @@ async def load_run_tool(db: AsyncSession, run_id: str, actor_id: int, tool_id: i
     if row_tuple is None:
         raise CustomException(status_code=409, custom_code=10005, detail="Tool 授权或版本已失效")
     row, tool, version = row_tuple
-    return await _validate_run_tool_row(db, run_id, actor_id, row, tool=tool, version=version, run=run)
+    return await _validate_run_tool_row(db, run_id, actor_id, row, tool=tool, version=version, run=run, settings=settings)
 
 
-async def load_run_tools(db: AsyncSession, run_id: str, actor_id: int, *, run=None) -> list[tuple[UserTool, UserToolVersion]]:
+async def load_run_tools(
+    db: AsyncSession,
+    run_id: str,
+    actor_id: int,
+    *,
+    run=None,
+    settings: McpSettings | None = None,
+) -> list[tuple[UserTool, UserToolVersion]]:
     """一次关联加载并核对全部已绑定工具的版本摘要、状态与当前用户权限。"""
     rows = (
         await db.execute(
@@ -179,7 +204,7 @@ async def load_run_tools(db: AsyncSession, run_id: str, actor_id: int, *, run=No
         return []
     if run is None:
         run = await db.get(AgentRun, run_id)
-    return [await _validate_run_tool_row(db, run_id, actor_id, row, tool=tool, version=version, run=run) for row, tool, version in rows]
+    return [await _validate_run_tool_row(db, run_id, actor_id, row, tool=tool, version=version, run=run, settings=settings) for row, tool, version in rows]
 
 
 async def _credentials_shared(db: AsyncSession, tool: UserTool) -> bool:

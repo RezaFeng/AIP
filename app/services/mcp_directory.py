@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.tool import ToolKind
+from app.core.settings import McpSettings
 from app.models.admin import Admin
 from app.models.agent_run import AgentRun
 from app.models.base import shanghai_now
@@ -23,7 +24,7 @@ from app.services.run_manager import TERMINAL_STATES, request_cancel
 from app.services.tool_definitions import model_tool_name, tool_display_name
 
 
-async def connection_directory(db: AsyncSession, actor_id: int) -> list[dict]:
+async def connection_directory(db: AsyncSession, actor_id: int, *, settings: McpSettings | None = None) -> list[dict]:
     """摘要只含授权范围内已发布工具，不读取或解密任何连接配置。"""
     granted = select(McpConnectionShare.connection_id).where(
         McpConnectionShare.user_id == actor_id, McpConnectionShare.is_deleted == 0, McpConnectionShare.status == 1
@@ -59,7 +60,7 @@ async def connection_directory(db: AsyncSession, actor_id: int) -> list[dict]:
                     "display_name": tool_display_name(tool),
                     "model_name": model_tool_name(tool),
                     "tool_version": version.version,
-                    **await tool_callability_snapshot(db, tool, version, actor_id),
+                    **await tool_callability_snapshot(db, tool, version, actor_id, settings=settings),
                 }
             )
         result.append(

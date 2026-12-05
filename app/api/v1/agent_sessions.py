@@ -56,7 +56,7 @@ router = APIRouter(prefix="/agents/{agent_id}/sessions", tags=["agent-sessions"]
 async def _session_out(db: AsyncSession, session: AgentSession) -> SessionOut:
     """为迁移前遗留空值返回有效模型，不在只读接口中修改会话。"""
     data = {name: getattr(session, name) for name in SessionOut.model_fields if name != "approval_policy"}
-    data["approval_policy"] = session_policy_output(session)
+    data["approval_policy"] = session_policy_output(session, settings=get_config().to_mcp_settings())
     result = SessionOut.model_validate(data)
     if result.model_id is None:
         agent = await db.get(AgentConfig, session.agent_id)
@@ -68,7 +68,7 @@ async def _session_out(db: AsyncSession, session: AgentSession) -> SessionOut:
 async def get_session_approval_policy(agent_id: int, session_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """仅向仍有 Agent 使用权的会话所有者返回放行摘要。"""
     session = await get_visible_session(db, agent_id, session_id, actor.id)
-    response = api_response(data=session_policy_output(session))
+    response = api_response(data=session_policy_output(session, settings=get_config().to_mcp_settings()))
     response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -86,7 +86,7 @@ async def delete_session_approval_policy(
     session = await get_visible_session(db, agent_id, session_id, actor.id)
     await revoke_session_grants(db, session, expected_version, tool_id)
     await db.commit()
-    return api_response(data=session_policy_output(session))
+    return api_response(data=session_policy_output(session, settings=get_config().to_mcp_settings()))
 
 
 @router.post("", summary="创建智能体会话")
@@ -155,7 +155,7 @@ async def create_branch(
     if run.agent_config_version != agent.version or run.model_id is None:
         raise branch_conflict("来源运行的智能体配置版本已失效")
     await validate_session_model(db, agent, run.model_id)
-    history = await branch_history(db, source, run)
+    history = await branch_history(db, source, run, settings=get_config().to_run_runtime_settings())
     branch = AgentSession(
         id=branch_id,
         thread_id=str(uuid4()),

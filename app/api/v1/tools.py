@@ -102,7 +102,7 @@ async def _callable_output(db: AsyncSession, tool: UserTool, actor_id: int) -> d
     """管理详情和目录共享同一预检，非所有者仅得到安全元数据。"""
     version = await _version(db, tool)
     data = _output(tool, version if tool.owner_id == actor_id else None)
-    data.update(await tool_callability_snapshot(db, tool, version, actor_id))
+    data.update(await tool_callability_snapshot(db, tool, version, actor_id, settings=get_config().to_mcp_settings()))
     if version is not None:
         data["effect"] = version.effect
         data["effect_source"] = version.effect_source or "legacy"
@@ -129,9 +129,10 @@ async def _prepare(
             raise CustomException(status_code=400, custom_code=10005, detail="MCP Tool 必须关联已保存的 MCP 连接")
         await bind_connection(db, fields, owner_id)
         try:
+            mcp_settings = get_config().to_mcp_settings()
             sessions = async_sessionmaker(db.bind, expire_on_commit=False)
-            async with tool_execution_slot(sessions, owner_id, None, ToolLeaseKind.CALL, get_config().MCP_DISCOVERY_TIMEOUT_SECONDS):
-                found = await discover_mcp_tools(fields["mcp_config"], fields["encrypted_credentials"])
+            async with tool_execution_slot(sessions, owner_id, None, ToolLeaseKind.CALL, mcp_settings.discovery_timeout_seconds):
+                found = await discover_mcp_tools(fields["mcp_config"], fields["encrypted_credentials"], settings=mcp_settings)
         except ToolCapacityError as exc:
             raise CustomException(status_code=429, custom_code=10005, detail=str(exc)) from exc
         except Exception as exc:
@@ -301,7 +302,17 @@ async def update_tool(tool_id: int, body: ToolUpdateIn, actor: Admin = Depends(g
         await cancel_tool_runs(db, tool)
     execution_changed = any(
         fields[key] != getattr(previous, key)
-        for key in ("requirements", "input_schema", "script_language", "source_code", "mcp_connection_id", "mcp_connection_version", "mcp_config", "mcp_tool_name", "encrypted_credentials")
+        for key in (
+            "requirements",
+            "input_schema",
+            "script_language",
+            "source_code",
+            "mcp_connection_id",
+            "mcp_connection_version",
+            "mcp_config",
+            "mcp_tool_name",
+            "encrypted_credentials",
+        )
     )
     verified = tool.kind == ToolKind.MCP or previous.verified and not execution_changed
     if tool.kind == ToolKind.SCRIPT and not verified:
@@ -330,7 +341,7 @@ async def update_tool(tool_id: int, body: ToolUpdateIn, actor: Admin = Depends(g
     audit(db, "tool.updated", actor_id=actor.id, target_id=tool.id)
     try:
         await db.flush()
-        await cancel_tightened_tool_runs(db, tool_id=tool.id)
+        await cancel_tightened_tool_runs(db, tool_id=tool.id, settings=get_config().to_mcp_settings())
         await db.commit()
     except IntegrityError:
         await db.rollback()

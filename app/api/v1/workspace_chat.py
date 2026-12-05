@@ -243,6 +243,7 @@ async def approve_workspace_run(
     db: AsyncSession = Depends(get_db_session),
 ):
     """允许在所属主对话处理成员任务及普通模型 Run 的工具审批。"""
+    config = get_config()
     actions = [item.model_dump(mode="json") for item in body.decisions] if body.decisions is not None else None
     await approve_workspace_thread_run(
         db,
@@ -253,7 +254,8 @@ async def approve_workspace_run(
         decision=body.decision,
         decisions=actions,
         scope=body.scope,
-        redis_enabled=get_config().REDIS_ENABLED,
+        mcp_settings=config.to_mcp_settings(),
+        redis_enabled=config.REDIS_ENABLED,
     )
     return api_response(message="工具审批已记录")
 
@@ -268,6 +270,7 @@ async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(ge
         actor,
         body,
         settings=config.to_workspace_settings(),
+        mcp_settings=config.to_mcp_settings(),
         redis_enabled=config.REDIS_ENABLED,
     )
     return api_response(code=status_code, http_code=status_code, data=data)

@@ -17,6 +17,7 @@ from app.core.custom_exception import CustomException
 from app.core.enums.common import Visibility
 from app.core.enums.tool import RecoveryPolicy, ToolApprovalMode, ToolCallability, ToolBlockReason, ToolEffectSource, ToolKind
 from app.core.enums.mcp import McpOperationKind, McpOperationStatus, McpSyncAction, McpSyncState
+from app.core.settings import McpSettings
 from app.models.agent_config import AgentConfig
 from app.models.mcp_connection import McpConnection, McpOperation
 from app.models.mcp_connection import AgentMcpTool
@@ -151,7 +152,14 @@ async def connection_preview(db: AsyncSession, connection: McpConnection, remote
     }
 
 
-async def publish_selection(db: AsyncSession, connection: McpConnection, selection, remote: dict | None) -> dict:
+async def publish_selection(
+    db: AsyncSession,
+    connection: McpConnection,
+    selection,
+    remote: dict | None,
+    *,
+    settings: McpSettings | None = None,
+) -> dict:
     """在单项保存点发布不可变新版本，保留旧 Agent 与 Run 的绑定。"""
     tool = None
     previous = None
@@ -225,7 +233,7 @@ async def publish_selection(db: AsyncSession, connection: McpConnection, selecti
         await db.refresh(tool)
     db.add(UserToolVersion(tool_id=tool.id, version=number, content_hash=definition_hash, effect=effect, requires_approval=approval, verified=True, **fields))
     await db.flush()
-    await cancel_tightened_tool_runs(db, tool_id=tool.id)
+    await cancel_tightened_tool_runs(db, tool_id=tool.id, settings=settings)
     return {
         "tool_id": tool.id,
         "version": number,
@@ -233,7 +241,14 @@ async def publish_selection(db: AsyncSession, connection: McpConnection, selecti
     }
 
 
-async def apply_connection_sync(db: AsyncSession, connection: McpConnection, body, remote: list[dict]) -> dict:
+async def apply_connection_sync(
+    db: AsyncSession,
+    connection: McpConnection,
+    body,
+    remote: list[dict],
+    *,
+    settings: McpSettings | None = None,
+) -> dict:
     """重新发现后核对预览与连接 CAS，逐项结果和回执原子提交。"""
     preview = await connection_preview(db, connection, remote)
     if connection.version != body.expected_version or preview["preview_hash"] != body.preview_hash:
@@ -258,7 +273,7 @@ async def apply_connection_sync(db: AsyncSession, connection: McpConnection, bod
     for selection in body.selections:
         try:
             async with db.begin_nested():
-                result = await publish_selection(db, connection, selection, by_name.get(selection.remote_name))
+                result = await publish_selection(db, connection, selection, by_name.get(selection.remote_name), settings=settings)
         except (ValueError, CustomException, IntegrityError) as exc:
             result = {
                 "tool_id": selection.tool_id,
@@ -279,7 +294,7 @@ async def apply_connection_sync(db: AsyncSession, connection: McpConnection, bod
     return result
 
 
-async def agent_upgrade_preview(db: AsyncSession, agent: AgentConfig) -> dict:
+async def agent_upgrade_preview(db: AsyncSession, agent: AgentConfig, *, settings: McpSettings | None = None) -> dict:
     """只读取已发布版本，展示授权、Schema 和有效审批变化，不访问私有连接配置。"""
     bindings = await agent_tool_rows(db, agent.id)
     grouped = list(await db.scalars(select(AgentMcpTool).where(AgentMcpTool.agent_id == agent.id)))
@@ -290,7 +305,7 @@ async def agent_upgrade_preview(db: AsyncSession, agent: AgentConfig) -> dict:
             continue
         previous = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == tool.id, UserToolVersion.version == binding.tool_version))
         latest = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == tool.id, UserToolVersion.version == tool.current_version))
-        decision = await tool_callability(db, tool, latest, agent.owner_id)
+        decision = await tool_callability(db, tool, latest, agent.owner_id, settings=settings)
         for group in grouped:
             if group.tool_id != binding.tool_id:
                 continue
@@ -336,9 +351,9 @@ async def agent_upgrade_preview(db: AsyncSession, agent: AgentConfig) -> dict:
     }
 
 
-async def apply_agent_upgrades(db: AsyncSession, agent: AgentConfig, body) -> dict:
+async def apply_agent_upgrades(db: AsyncSession, agent: AgentConfig, body, *, settings: McpSettings | None = None) -> dict:
     """仅升级已选绑定，保留旧 Run 快照，Agent CAS 防止覆盖并发编辑。"""
-    preview = await agent_upgrade_preview(db, agent)
+    preview = await agent_upgrade_preview(db, agent, settings=settings)
     if agent.version != body.expected_version or preview["preview_hash"] != body.preview_hash:
         raise CustomException(status_code=409, custom_code=10005, detail="Agent 或工具状态已变化，请重新预览")
     if len({s.tool_id for s in body.selections}) != len(body.selections):

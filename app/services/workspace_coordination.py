@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.custom_exception import CustomException
 from app.core.enums.run import RunState
 from app.core.enums.workspace import WorkspaceCoordination, WorkspaceFollowup
-from app.core.settings import WorkspaceSettings
+from app.core.settings import McpSettings, WorkspaceSettings
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
@@ -86,6 +86,7 @@ async def create_workspace_run(
     bounded: bool = False,
     skill_ids: list[int] | None = None,
     require_mcp_approval: bool = False,
+    mcp_settings: McpSettings | None = None,
 ) -> AgentRun:
     """保存同轮成员任务，沿用正式会话创建时的资源、模型及审批快照。"""
     session_id = session_id or str(uuid4())
@@ -111,7 +112,17 @@ async def create_workspace_run(
         skill_ids=skill_ids or [],
         require_mcp_approval=require_mcp_approval,
     )
-    run = await create_session_run(agent.id, session_id, draft, actor, db, protocol_run_id=session_id, protocol_user_message_id=str(uuid4()), commit=False)
+    run = await create_session_run(
+        agent.id,
+        session_id,
+        draft,
+        actor,
+        db,
+        protocol_run_id=session_id,
+        protocol_user_message_id=str(uuid4()),
+        commit=False,
+        mcp_settings=mcp_settings,
+    )
     run.workspace_source_ids = source_ids or None
     if bounded:
         run.max_model_calls = min(run.max_model_calls or MAX_MEMBER_MODEL_CALLS, MAX_MEMBER_MODEL_CALLS)
@@ -194,7 +205,14 @@ def workspace_evidence_tool(context: ToolContext):
     return request_workspace_evidence
 
 
-async def dispatch_followup(db: AsyncSession, dispatch: WorkspaceDispatch, owner: Admin, runs: list[AgentRun]) -> bool:
+async def dispatch_followup(
+    db: AsyncSession,
+    dispatch: WorkspaceDispatch,
+    owner: Admin,
+    runs: list[AgentRun],
+    *,
+    mcp_settings: McpSettings | None = None,
+) -> bool:
     """同事务保存补证与复核，两者各只创建一次。"""
     request = dispatch.followup
     if not request or request["state"] != WorkspaceFollowup.REQUESTED:
@@ -238,6 +256,7 @@ async def dispatch_followup(db: AsyncSession, dispatch: WorkspaceDispatch, owner
                 source_ids=[source.id, target.id],
                 bounded=True,
                 require_mcp_approval=True,
+                mcp_settings=mcp_settings,
             )
             evidence.workspace_step = max((run.workspace_step or 0 for run in runs), default=0) + 1
             review = await create_workspace_run(
@@ -252,6 +271,7 @@ async def dispatch_followup(db: AsyncSession, dispatch: WorkspaceDispatch, owner
                 source_ids=[source.id, target.id],
                 bounded=True,
                 require_mcp_approval=True,
+                mcp_settings=mcp_settings,
             )
             review.workspace_step = evidence.workspace_step + 1
             review.workspace_predecessor_id = evidence.id
@@ -440,6 +460,7 @@ async def coordinate_workspace_turn(
     sessions: async_sessionmaker[AsyncSession],
     *,
     settings: WorkspaceSettings | None = None,
+    mcp_settings: McpSettings | None = None,
     redis_enabled: bool = False,
 ) -> bool:
     """Worker 拾取可推进的主轮次，补证原子派发，汇总按租约恢复。"""
@@ -464,9 +485,14 @@ async def coordinate_workspace_turn(
     async def _finish_coordination() -> tuple[bool, tuple[str, int] | None]:
         """原子领取并推进一步工作区补证或最终汇总，返回成功与待发送事件信号。"""
         async with sessions.begin() as db:
-            candidate = (await db.execute(
-                select(WorkspaceDispatch.thread_id, WorkspaceDispatch.turn).where(*ready).order_by(WorkspaceDispatch.thread_id, WorkspaceDispatch.turn).limit(1),
-            )).first()
+            candidate = (
+                await db.execute(
+                    select(WorkspaceDispatch.thread_id, WorkspaceDispatch.turn)
+                    .where(*ready)
+                    .order_by(WorkspaceDispatch.thread_id, WorkspaceDispatch.turn)
+                    .limit(1),
+                )
+            ).first()
             if candidate is None:
                 return False, None
             identity = (candidate.thread_id, candidate.turn)
@@ -485,7 +511,7 @@ async def coordinate_workspace_turn(
                 seq = await record_workspace_event(db, identity[0], "turn_cancelled", turn=identity[1])
                 return True, (identity[0], seq)
             runs = await workspace_runs(db, thread.id, owner.id, dispatch.turn)
-            if await dispatch_followup(db, dispatch, owner, runs):
+            if await dispatch_followup(db, dispatch, owner, runs, mcp_settings=mcp_settings):
                 dispatch.lease_token = None
                 dispatch.lease_until = None
                 updated_runs = await workspace_runs(db, thread.id, owner.id, dispatch.turn)

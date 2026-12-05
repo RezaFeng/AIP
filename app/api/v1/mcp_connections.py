@@ -37,7 +37,7 @@ from app.services.mcp_policy import cancel_tightened_tool_runs
 from app.services.mcp_sync import apply_connection_sync, connection_preview, replay_operation
 from app.services.mcp_tools import discover_mcp_tools
 from app.services.outbound_policy import McpEndpointDenied
-from app.services.provider_credentials import decrypt_credentials
+from app.core.credentials import decrypt_credentials
 from app.services.tool_execution import ToolCapacityError, tool_execution_slot
 
 router = APIRouter(prefix="/mcp-connections", tags=["mcp-connections"])
@@ -46,7 +46,7 @@ router = APIRouter(prefix="/mcp-connections", tags=["mcp-connections"])
 @router.get("/catalog", summary="查询有权使用的 MCP 连接摘要与工具子集")
 async def list_connection_catalog(actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """所有者和指定接收者可见分组摘要，不公开 URL、Headers、命令或凭据。"""
-    return api_response(data=await connection_directory(db, actor.id), is_pop=False)
+    return api_response(data=await connection_directory(db, actor.id, settings=get_config().to_mcp_settings()), is_pop=False)
 
 
 @router.get("", summary="查询自己的 MCP 连接")
@@ -62,7 +62,7 @@ async def list_connections(actor: Admin = Depends(get_current_admin), db: AsyncS
 async def list_profiles(actor: Admin = Depends(get_current_admin)):
     """仅返回配置名和允许填写的凭据键，不公开宿主配置及固定命令。"""
     try:
-        profiles = stdio_profiles()
+        profiles = stdio_profiles(settings=get_config().to_mcp_settings())
     except ValueError as exc:
         raise CustomException(status_code=503, custom_code=10005, detail="管理员 stdio 启动配置无效") from exc
     return api_response(
@@ -83,7 +83,7 @@ async def create_connection(body: McpConnectionCreateIn, actor: Admin = Depends(
     data = body.model_dump(exclude_none=True, exclude_unset=True)
     data.setdefault("transport", body.transport)
     try:
-        config, secret = await prepare_connection_payload(data)
+        config, secret = await prepare_connection_payload(data, settings=get_config().to_mcp_settings())
     except McpEndpointDenied as exc:
         logger.warning("MCP 出站拒绝 owner_id={} reason={}", actor.id, str(exc))
         raise CustomException(status_code=400, custom_code=10005, detail=str(exc)) from exc
@@ -123,8 +123,9 @@ async def update_connection(
         raise CustomException(status_code=409, custom_code=10005, detail="MCP 连接版本已变化，请刷新后重试")
     data = body.model_dump(exclude_none=True, exclude_unset=True)
     data.setdefault("transport", body.transport)
+    mcp_settings = get_config().to_mcp_settings()
     try:
-        config, secret = await prepare_connection_payload(data, preview)
+        config, secret = await prepare_connection_payload(data, preview, settings=mcp_settings)
     except McpEndpointDenied as exc:
         logger.warning("MCP 出站拒绝 owner_id={} connection_id={} reason={}", preview.owner_id, preview.id, str(exc))
         raise CustomException(status_code=400, custom_code=10005, detail=str(exc)) from exc
@@ -171,7 +172,7 @@ async def update_connection(
         if tightened or shared_revoked:
             await cancel_connection_runs(db, item, others_only=not tightened)
         await db.refresh(item)
-        await cancel_tightened_tool_runs(db, connection_id=item.id)
+        await cancel_tightened_tool_runs(db, connection_id=item.id, settings=mcp_settings)
         audit(db, "mcp_connection.updated", actor_id=actor.id, target_id=item.id)
         await db.commit()
         await db.refresh(item)
@@ -206,11 +207,12 @@ async def _discover_saved(db: AsyncSession, item: McpConnection, actor_id: int) 
     """差异预览和发布复核共用正式发现的凭据、容量与超时约束。"""
     if not item.enabled:
         raise CustomException(status_code=409, custom_code=10005, detail="MCP 连接已停用")
+    cfg = get_config()
     try:
         async with tool_execution_slot(
-            async_sessionmaker(db.bind, expire_on_commit=False), actor_id, None, ToolLeaseKind.CALL, get_config().MCP_DISCOVERY_TIMEOUT_SECONDS
+            async_sessionmaker(db.bind, expire_on_commit=False), actor_id, None, ToolLeaseKind.CALL, cfg.MCP_DISCOVERY_TIMEOUT_SECONDS
         ):
-            return await discover_mcp_tools(item.config, item.encrypted_credentials)
+            return await discover_mcp_tools(item.config, item.encrypted_credentials, settings=cfg.to_mcp_settings())
     except ToolCapacityError as exc:
         raise CustomException(status_code=429, custom_code=10005, detail=str(exc)) from exc
     except McpEndpointDenied as exc:
@@ -236,7 +238,7 @@ async def apply_sync(connection_id: int, body: "McpSyncIn", actor: Admin = Depen
         return api_response(data=replay, is_pop=False)
     remote = await _discover_saved(db, item, actor.id)
     try:
-        result = await apply_connection_sync(db, item, body, remote)
+        result = await apply_connection_sync(db, item, body, remote, settings=get_config().to_mcp_settings())
         await db.commit()
     except (IntegrityError, CustomException) as exc:
         await db.rollback()

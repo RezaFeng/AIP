@@ -7,14 +7,14 @@ import socket
 from ipaddress import ip_address
 from urllib.parse import urlsplit
 
-from app.core.config import get_config
+from app.core.settings import McpSettings
 
 
 class McpEndpointDenied(ValueError):
     """部署出站策略拒绝 MCP 目标。"""
 
 
-def resolve_mcp_endpoint(url: str) -> str:
+def resolve_mcp_endpoint(url: str, *, settings: McpSettings | None = None) -> str:
     """解析实际端口并固定到公网地址，内网端点必须匹配管理员登记的 URL 和 IP。"""
     try:
         parts = urlsplit(url)
@@ -38,7 +38,7 @@ def resolve_mcp_endpoint(url: str) -> str:
         raise ValueError("MCP 域名无法解析") from exc
     if not addresses:
         raise ValueError("MCP 域名无法解析")
-    approved = {ip_address(value) for value in get_config().MCP_PRIVATE_ENDPOINTS.get(url, [])}
+    approved = {ip_address(value) for value in (settings or McpSettings()).private_endpoints.get(url, [])}
     resolved = [ip_address(entry[4][0].split("%", 1)[0]) for entry in addresses]
     resolved = [getattr(address, "ipv4_mapped", None) or address for address in resolved]
     for address in resolved:
@@ -51,6 +51,6 @@ def resolve_mcp_endpoint(url: str) -> str:
     return str(resolved[0])
 
 
-async def async_resolve_mcp_endpoint(url: str) -> str:
+async def async_resolve_mcp_endpoint(url: str, *, settings: McpSettings | None = None) -> str:
     """将同步 DNS 解析放入线程池执行，避免阻塞异步事件循环。"""
-    return await asyncio.to_thread(resolve_mcp_endpoint, url)
+    return await asyncio.to_thread(resolve_mcp_endpoint, url, settings=settings)

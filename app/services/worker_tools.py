@@ -40,7 +40,7 @@ from app.services.mcp_policy import tool_callability
 from app.services.mcp_provider import McpToolProvider
 from app.services.mcp_results import deliver_mcp_result, redact_result
 from app.services.memory_retrieval import MEMORY_TOOL_NAME, memory_search_tool, record_memory_search
-from app.services.provider_credentials import decrypt_credentials
+from app.core.credentials import decrypt_credentials
 from app.services.run_event_stream import notify_run_event
 from app.services.run_manager import append_running_event
 from app.services.script_sandbox import ScriptInputRejected, run_script
@@ -178,13 +178,14 @@ async def _authorize_user_tool_call(
     settings: AppSettings | None = None,
 ) -> ToolCallAuthResult:
     """按单一 tool_id 复核本轮固定授权、会话放行及调用展示元数据。"""
+    active = settings if settings is not None else AppSettings()
     try:
-        item, version = await load_run_tool(db, run.id, run.owner_id, tool_id, run=run)
+        item, version = await load_run_tool(db, run.id, run.owner_id, tool_id, run=run, settings=active.mcp)
     except Exception as exc:
         raise PermissionError("Tool 授权已失效") from exc
     tool_name = model_tool_name(item)
     if tool_name in session_allowed_names and request_call_id not in approved_call_ids:
-        if not await is_session_tool_allowed(db, run, item, version):
+        if not await is_session_tool_allowed(db, run, item, version, settings=active.mcp):
             raise PermissionError("会话放行已撤销或策略已变化，请重新确认工具调用")
         await append_running_event(
             db,
@@ -565,7 +566,7 @@ class _UserToolSourceBase:
     call_kind: RunCallKind = RunCallKind.TOOL
 
     async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
-        user_tools = await load_run_tools(db, run.id, run.owner_id, run=run)
+        user_tools = await load_run_tools(db, run.id, run.owner_id, run=run, settings=context.settings.mcp)
         selected_pairs = [(definition, version) for definition, version in user_tools if definition.kind == self.tool_kind]
         if not selected_pairs:
             return ()
@@ -576,7 +577,7 @@ class _UserToolSourceBase:
             schema = self._sanitized_schema(version)
             requires_approval = approval_policies.get(definition.id)
             if requires_approval is None:
-                decision = await tool_callability(db, definition, version, run.owner_id, require_all=run.require_mcp_approval)
+                decision = await tool_callability(db, definition, version, run.owner_id, require_all=run.require_mcp_approval, settings=context.settings.mcp)
                 requires_approval = bool(decision["policy"]["requires_approval"] or version.approval_mode is None and version.requires_approval)
             runner = self._make_runner(context, run, definition, tool_name)
             description = f"工具名称：{tool_display_name(definition)}。{definition.description}"
@@ -771,9 +772,9 @@ class McpToolSource(_UserToolSourceBase):
 
     def _make_runner(self, source_context: ToolSourceContext, run: AgentRun, definition: UserTool, tool_name: str):
         sessions = source_context.sessions
-        mcp_provider = source_context.mcp_provider if source_context.mcp_provider is not None else McpToolProvider()
-        tool_id = definition.id
         active_settings = source_context.settings
+        mcp_provider = source_context.mcp_provider if source_context.mcp_provider is not None else McpToolProvider(settings=active_settings.mcp)
+        tool_id = definition.id
 
         async def invoke(**arguments):
             """执行前按单一 tool_id 复用或复核 MCP 授权、凭据借用及参数结构。"""
@@ -1157,7 +1158,8 @@ def make_worker_tool_resolver(
     settings: AppSettings | None = None,
 ) -> WorkerToolResolver:
     """构造带强类型 MCP 供应器与审批暂停感知能力的工具解析器。"""
-    provider = mcp_provider if mcp_provider is not None else (McpToolProvider(mcp_sessions) if mcp_sessions is not None else None)
+    active_settings = settings or AppSettings()
+    provider = mcp_provider if mcp_provider is not None else (McpToolProvider(mcp_sessions, settings=active_settings.mcp) if mcp_sessions is not None else None)
     return WorkerToolResolver(
         sessions,
         mcp_provider=provider,

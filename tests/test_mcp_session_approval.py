@@ -275,7 +275,7 @@ def test_scope_http_resume_allows_later_calls_and_revoke_is_versioned(tmp_path, 
             revoked = await client.delete(f"{POLICY}?expected_version={revoke_version}", headers=headers)
             assert revoked.status_code == 200 and revoked.json()["data"]["tools"] == []
             async with sessions() as db:
-                assert not await allowed_session_tools(db, await db.get(AgentRun, run_id))
+                assert not await allowed_session_tools(db, await db.get(AgentRun, run_id), settings=get_config().to_mcp_settings())
 
     asyncio.run(exercise())
 
@@ -299,9 +299,9 @@ def test_session_grants_cannot_override_constraints_or_tool_changes(tmp_path, mo
             }
             await execute_text_run(sessions, run_id, model, tmp_path / "checkpoints.db", **options)
             async with sessions.begin() as db:
-                await decide_approval(db, run_id, 1, ApprovalDecision.APPROVE, scope=SessionApprovalScope.ALL)
+                await decide_approval(db, run_id, 1, ApprovalDecision.APPROVE, scope=SessionApprovalScope.ALL, settings=get_config().to_mcp_settings())
             async with sessions() as db:
-                assert len(await allowed_session_tools(db, await db.get(AgentRun, run_id))) == 2
+                assert len(await allowed_session_tools(db, await db.get(AgentRun, run_id), settings=get_config().to_mcp_settings())) == 2
             if constraint == "deployment":
                 monkeypatch.setattr(get_config(), "MCP_FORCE_APPROVAL", True)
             elif constraint == "allow_all_disabled":
@@ -316,7 +316,7 @@ def test_session_grants_cannot_override_constraints_or_tool_changes(tmp_path, mo
                     else:
                         (await db.get(McpConnection, 1)).version += 1
             async with sessions() as db:
-                assert not await allowed_session_tools(db, await db.get(AgentRun, run_id))
+                assert not await allowed_session_tools(db, await db.get(AgentRun, run_id), settings=get_config().to_mcp_settings())
             assert calls == []
 
     asyncio.run(exercise())

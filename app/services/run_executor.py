@@ -413,7 +413,7 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
         async with self.sessions() as db:
             denied_tools = await denied_tool_names(db, self.run_id, self.allowed_names)
             current_run = await db.get(AgentRun, self.run_id)
-            allowed = await allowed_session_tools(db, current_run) if current_run else {}
+            allowed = await allowed_session_tools(db, current_run, settings=self.context.settings.mcp) if current_run else {}
             if current_run is not None:
                 for name, spec in self.tool_specs.items():
                     if name in self.allowed_names and spec.is_available is not None and not await spec.is_available(db, current_run):
@@ -1292,7 +1292,13 @@ def _collect_tool_specs(tools: Sequence[BaseTool], available_tools: Sequence) ->
                 requires_approval=False,
                 effect=ToolEffect.READ,
                 recovery=RecoveryPolicy.SAFE,
-                call_kind=RunCallKind.MCP if is_mcp else RunCallKind.KNOWLEDGE if tool.name in {"search_knowledge_base", "read_knowledge_context"} else RunCallKind.TOOL,
+                call_kind=(
+                    RunCallKind.MCP
+                    if is_mcp
+                    else RunCallKind.KNOWLEDGE
+                    if tool.name in {"search_knowledge_base", "read_knowledge_context"}
+                    else RunCallKind.TOOL
+                ),
                 display_name=tool_display_name(matched) if matched is not None else tool.name,
                 defer_schema=is_mcp,
                 tool_id=matched.id if matched is not None else None,
@@ -1527,7 +1533,7 @@ async def prepare_run_context(
             )
             denied_names = await denied_tool_names(db, run_id, (tool.name for tool in tools))
             original_calls = {action.get("call_id") for action in approval.actions} if approval is not None else set()
-            session_allowed_names = set(await allowed_session_tools(db, run))
+            session_allowed_names = set(await allowed_session_tools(db, run, settings=active_settings.mcp))
             has_knowledge_tool = any(spec.call_kind == RunCallKind.KNOWLEDGE for spec in tool_specs.values())
             knowledge_scope = await load_knowledge_scope(db, run) if has_knowledge_tool else ""
             if not resume and knowledge_scope:
@@ -1984,7 +1990,7 @@ async def execute_text_run(
         return ctx
     active_processors = default_post_turn_processors() if processors is None else processors
     try:
-        async with open_async_checkpointer(checkpoint_path) as checkpointer:
+        async with open_async_checkpointer(checkpoint_path, settings=ctx.context.settings.run) as checkpointer:
 
             def build_runtime() -> DeepAgentsRuntimeAdapter:
                 """使用当前检查点、授权中间件和摘要回调构建运行时。"""

@@ -62,7 +62,7 @@ def test_tool_display_name_api_and_stable_model_identity(tmp_path, monkeypatch) 
     remote_name = "Get-Weather.v2"
     discovered = []
 
-    async def discover(target, token):
+    async def discover(target, token, **_kwargs):
         """模拟远端发现，保留原始函数名及服务端只读声明。"""
         discovered.append(target)
         return [

@@ -31,7 +31,7 @@ from app.models.base import shanghai_now
 from app.models.tool import RunTool, UserTool, UserToolVersion, ToolInvocation
 from app.services import mcp_tools
 from app.services.mcp_results import deliver_mcp_result, redact_result
-from app.services.provider_credentials import encrypt_credentials
+from app.core.credentials import encrypt_credentials
 from app.services.run_dispatcher import dispatch_next_run
 from app.services.run_manager import create_run, request_cancel
 from app.services.session_approval import decide_approval
@@ -83,7 +83,8 @@ def test_result_snapshot_preview_and_storage_failure_keep_success(tmp_path, monk
             monkeypatch.setattr("app.services.tool_results.stage_generated_artifact", broken)
         async with database(tmp_path / "results.db") as sessions:
             run = await running(sessions)
-            context = ToolContext(sessions, run.id, 1, run.lease_token)
+            app_settings = get_config().to_app_settings()
+            context = ToolContext(sessions, run.id, 1, run.lease_token, settings=app_settings)
             marker = CURRENT_TOOL_CALL_ID.set("confirmed-large-call")
             try:
                 result = json.loads(await deliver_mcp_result(response(), context, tool_name="query", config="http://unused", credentials=None))
@@ -103,7 +104,9 @@ def test_result_snapshot_preview_and_storage_failure_keep_success(tmp_path, monk
                 offset = 0
                 async with sessions() as db:
                     while True:
-                        page = await read_result_page(db, result["artifact_id"], 1, offset=offset, expected_sha256=result["sha256"], run_id=run.id)
+                        page = await read_result_page(
+                            db, result["artifact_id"], 1, offset=offset, expected_sha256=result["sha256"], run_id=run.id, settings=app_settings
+                        )
                         full.append(page["text_fragment"])
                         if page["next_offset"] is None:
                             break
@@ -115,13 +118,13 @@ def test_result_snapshot_preview_and_storage_failure_keep_success(tmp_path, monk
                     assert data["structuredContent"]["password"] == "[已脱敏]"
                     assert data["structuredContent"]["nextCursor"] == "remote-page-2"
                     with pytest.raises(ValueError):
-                        await read_result_page(db, result["artifact_id"], 2)
+                        await read_result_page(db, result["artifact_id"], 2, settings=app_settings)
                     with pytest.raises(ValueError):
-                        await read_result_page(db, result["artifact_id"], 1, run_id="other-run")
+                        await read_result_page(db, result["artifact_id"], 1, run_id="other-run", settings=app_settings)
                     with pytest.raises(ValueError):
-                        await read_result_page(db, result["artifact_id"], 1, expected_sha256="0" * 64)
+                        await read_result_page(db, result["artifact_id"], 1, expected_sha256="0" * 64, settings=app_settings)
                     with pytest.raises(ValueError):
-                        await read_result_page(db, result["artifact_id"], 1, offset=len(reconstructed) + 1)
+                        await read_result_page(db, result["artifact_id"], 1, offset=len(reconstructed) + 1, settings=app_settings)
             finally:
                 CURRENT_TOOL_CALL_ID.reset(marker)
 
@@ -159,7 +162,7 @@ def test_result_api_expiry_integrity_cancellation_and_owner(tmp_path, monkeypatc
         monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "private"))
         async with database(tmp_path / "api.db") as sessions:
             run = await running(sessions)
-            context = ToolContext(sessions, run.id, 1, run.lease_token)
+            context = ToolContext(sessions, run.id, 1, run.lease_token, settings=get_config().to_app_settings())
             marker = CURRENT_TOOL_CALL_ID.set("api-call")
             try:
                 result = json.loads(
@@ -271,7 +274,7 @@ async def remote_server(monkeypatch, *, error=False):
             if task.done():
                 await task
             await asyncio.sleep(0.01)
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "127.0.0.1")
+    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
     try:
         yield f"http://127.0.0.1:{sock.getsockname()[1]}/mcp", calls
     finally:
@@ -341,12 +344,13 @@ def test_formal_worker_large_write_success_or_unknown_without_replay(tmp_path, m
                 """上游模型受控，其余使用正式执行链路。"""
                 return model
 
-            resolver = make_worker_tool_resolver(sessions)
-            paused = await dispatch_next_run(sessions, tmp_path / "checkpoint.db", resolve_model=resolve_model, resolve_tools=resolver)
+            resolver = make_worker_tool_resolver(sessions, settings=get_config().to_app_settings())
+            app_settings = get_config().to_app_settings()
+            paused = await dispatch_next_run(sessions, tmp_path / "checkpoint.db", resolve_model=resolve_model, resolve_tools=resolver, settings=app_settings)
             assert paused.state == "waiting_for_approval"
             async with sessions.begin() as db:
                 await decide_approval(db, run.id, 1, "approve")
-            result = await dispatch_next_run(sessions, tmp_path / "checkpoint.db", resolve_model=resolve_model, resolve_tools=resolver)
+            result = await dispatch_next_run(sessions, tmp_path / "checkpoint.db", resolve_model=resolve_model, resolve_tools=resolver, settings=app_settings)
             assert calls == [1]
             async with sessions() as db:
                 invocation = await db.scalar(select(ToolInvocation).where(ToolInvocation.run_id == run.id))
@@ -389,7 +393,8 @@ def test_result_quota_concurrency_and_expired_blob_cleanup(tmp_path, monkeypatch
             monkeypatch.setattr(private_blob_store.boto3, "client", lambda *args, **kwargs: s3)
         async with database(tmp_path / "quota.db") as sessions:
             run = await running(sessions)
-            context = ToolContext(sessions, run.id, 1, run.lease_token)
+            app_settings = get_config().to_app_settings()
+            context = ToolContext(sessions, run.id, 1, run.lease_token, settings=app_settings)
 
             async def deliver(call_id):
                 """同一轮两项已成功的响应竞争一个留存位置。"""
@@ -408,9 +413,9 @@ def test_result_quota_concurrency_and_expired_blob_cleanup(tmp_path, monkeypatch
                 artifact = artifacts[0]
                 key = artifact.storage_key
                 artifact.expires_at = shanghai_now(naive=True) - timedelta(seconds=1)
-            expired, _ = await prune_artifacts(sessions, artifact_root())
+            expired, _ = await prune_artifacts(sessions, artifact_root(settings=app_settings.artifact), settings=app_settings.artifact)
             assert expired == 1
-            assert not (artifact_root() / key).exists()
+            assert not (artifact_root(settings=app_settings.artifact) / key).exists()
             if s3 is not None:
                 assert not s3.objects and s3.encryption and set(s3.encryption) == {"AES256"}
             async with sessions() as db:

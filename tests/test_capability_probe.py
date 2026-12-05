@@ -303,7 +303,7 @@ async def exercise_reasoning_summary(monkeypatch) -> None:
     from cryptography.fernet import Fernet
 
     from app.core.config import get_config
-    from app.services.provider_credentials import encrypt_credentials
+    from app.core.credentials import encrypt_credentials
 
     monkeypatch.setattr(get_config(), "CREDENTIAL_ENCRYPTION_KEY", Fernet.generate_key().decode())
     model = ModelCatalog(id=1, provider_id=1, external_id="reasoning-model", input_price=Decimal("2"), output_price=Decimal("4"), price_currency="USD")

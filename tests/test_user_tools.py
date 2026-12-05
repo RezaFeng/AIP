@@ -51,7 +51,6 @@ from app.services.run_executor import execute_text_run
 from app.services.run_manager import claim_run, create_run, fail_run
 from app.services import mcp_tools
 from app.services.mcp_tools import _PinnedMcpTransport
-from app.services.tool_delivery import ToolNotSentError
 from app.services.script_sandbox import SandboxConfigurationError, run_script
 from app.services.tool_environments import docker_output
 from app.services.outbound_policy import resolve_mcp_endpoint as validate_mcp_url
@@ -1125,12 +1124,12 @@ def test_mcp_modern_client_lifecycle_and_timeout(monkeypatch: pytest.MonkeyPatch
         seen.append(http_client)
         yield "read", "write", lambda: None
 
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "1.1.1.1")
+    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
     monkeypatch.setattr(mcp_tools, "streamable_http_client", fake_stream)
 
     async def exercise() -> None:
         """覆盖正常退出及执行期间异常的资源释放。"""
-        from app.services.provider_credentials import encrypt_credentials
+        from app.core.credentials import encrypt_credentials
 
         config = {"transport": "streamable_http", "url": "https://mcp.example.com/mcp"}
         secret = encrypt_credentials("test-token", {})

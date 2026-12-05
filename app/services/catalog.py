@@ -12,7 +12,7 @@ from app.core.custom_exception import CustomException
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.schemas.provider import ProviderCreateIn, ProviderUpdateIn
-from app.services.provider_credentials import decrypt_credentials, encrypt_credentials
+from app.core.credentials import decrypt_credentials, encrypt_credentials
 from app.services.provider_probe import validate_custom_headers
 
 

@@ -12,7 +12,7 @@ from pathlib import Path
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
-from app.core.config import get_config
+from app.core.settings import RunRuntimeSettings
 
 
 @asynccontextmanager
@@ -26,17 +26,21 @@ async def open_async_sqlite_checkpointer(database_path: Path) -> AsyncIterator[A
 
 
 @asynccontextmanager
-async def open_async_checkpointer(database_path: Path) -> AsyncIterator[AsyncSqliteSaver | AsyncPostgresSaver]:
+async def open_async_checkpointer(
+    database_path: Path,
+    *,
+    settings: RunRuntimeSettings | None = None,
+) -> AsyncIterator[AsyncSqliteSaver | AsyncPostgresSaver]:
     """按部署配置打开检查点；业务库后端与检查点后端相互独立。"""
-    config = get_config()
-    backend = config.CHECKPOINT_BACKEND.lower()
+    active = settings or RunRuntimeSettings()
+    backend = active.checkpoint_backend.lower()
     if backend == "sqlite":
         async with open_async_sqlite_checkpointer(database_path) as checkpointer:
             yield checkpointer
     elif backend == "postgres":
-        if not config.CHECKPOINT_POSTGRES_DSN:
+        if not active.checkpoint_postgres_dsn:
             raise ValueError("PostgreSQL 检查点必须配置独立连接地址")
-        async with AsyncPostgresSaver.from_conn_string(config.CHECKPOINT_POSTGRES_DSN) as checkpointer:
+        async with AsyncPostgresSaver.from_conn_string(active.checkpoint_postgres_dsn) as checkpointer:
             yield checkpointer
     else:
         raise ValueError("不支持的检查点存储后端")

@@ -28,7 +28,7 @@ from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.models.tool import AgentTool, RunTool, UserTool, UserToolVersion
 from app.services.mcp_auth import assemble_headers, auth_config, http_credentials, normalize_headers
-from app.services.provider_credentials import decrypt_credentials
+from app.core.credentials import decrypt_credentials
 from app.services.run_manager import create_run
 from app.services.tool_definitions import model_tool_name
 from app.services.user_tools import snapshot_run_tools
@@ -229,14 +229,14 @@ def test_mcp_official_protocol_shares_auth_for_discovery_and_call(monkeypatch, m
             observed.append(scope["method"])
         await application(scope, receive, send)
 
-    def transport(self, host, address, *, scheme="https", port=None):
+    def transport(self, host, address, *, scheme="https", port=None, **_kwargs):
         """仅替换网络，保留固定目标检查、请求头组装及真实 SDK。"""
         self.host, self.address, self.scheme, self.port = host, address, scheme, port or 443
         self.received, self.max_bytes = 0, get_config().MCP_RESPONSE_MAX_BYTES
         self.transport = httpx.ASGITransport(app=observe)
 
     monkeypatch.setattr(mcp_tools._PinnedMcpTransport, "__init__", transport)
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "127.0.0.1")
+    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
     data = {
         "auth_type": mode,
         "api_key_header": "X-Custom-Key",
@@ -290,11 +290,11 @@ def test_mcp_official_protocol_shares_auth_for_discovery_and_call(monkeypatch, m
 def test_sync_publish_upgrade_idempotency_and_revocation(tmp_path: Path, monkeypatch) -> None:
     """实际接口贯穿差异、部分发布、重试、Agent 选择升级、租户撤销与旧快照。"""
     monkeypatch.setattr(get_config(), "CREDENTIAL_ENCRYPTION_KEY", Fernet.generate_key().decode())
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "127.0.0.1")
+    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
     definitions = [remote("search"), remote("unknown", read=None)]
     discoveries = []
 
-    async def discover(config, secret):
+    async def discover(config, secret, **_kwargs):
         """远端目录可以演进，检查发现始终使用保存的秘密与租户。"""
         discoveries.append(assemble_headers(config, secret))
         return copy.deepcopy(definitions)

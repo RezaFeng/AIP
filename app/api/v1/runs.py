@@ -72,9 +72,10 @@ async def _approval_data(db: AsyncSession, approval: object, owner_id: int) -> d
     """仅为当前所有者补充仍可访问的审批目标文件名。"""
     data = ApprovalOut.model_validate(approval).model_dump(mode="json")
     run = await get_owned_run(db, approval.run_id, owner_id)
+    mcp_settings = get_config().to_mcp_settings()
     for scope in (SessionApprovalScope.TOOL, SessionApprovalScope.ALL):
         try:
-            await prepare_session_grant(db, run, approval, scope)
+            await prepare_session_grant(db, run, approval, scope, settings=mcp_settings)
         except ValueError:
             continue
         data["allowed_scopes"].append(scope)

@@ -635,7 +635,6 @@ class BaseConfig(BaseSettings):
             stream_flush_max_chars=self.RUN_STREAM_FLUSH_MAX_CHARS,
             redis_enabled=self.REDIS_ENABLED,
             secret_key=self.SECRET_KEY,
-            credential_encryption_key=self.CREDENTIAL_ENCRYPTION_KEY,
             agent_default_model_timeout_seconds=self.AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS,
             agent_max_model_timeout_seconds=self.AGENT_MAX_MODEL_TIMEOUT_SECONDS,
             agent_default_tool_timeout_seconds=self.AGENT_DEFAULT_TOOL_TIMEOUT_SECONDS,
