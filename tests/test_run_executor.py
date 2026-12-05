@@ -675,14 +675,14 @@ async def exercise_tool_call_budget(database_path: Path, checkpoint_path: Path) 
 
 
 async def exercise_tool_timeout(database_path: Path, checkpoint_path: Path) -> None:
-    """验证单次工具超时取消执行，并留下脱敏失败事件与明确终态。"""
+    """验证只读工具单次超时会取消工具调用并交回脱敏错误，同时保留失败事件与隐私隔离。"""
     engine = create_async_engine(f"sqlite+aiosqlite:///{database_path}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     cancelled = asyncio.Event()
 
     @tool
     async def slow_tool(secret: str) -> str:
-        """等待超时取消，不向事件公开私有参数。"""
+        """等待超时取消，不向事件或模型公开私有参数。"""
         try:
             await asyncio.sleep(5)
         finally:
@@ -720,7 +720,7 @@ async def exercise_tool_timeout(database_path: Path, checkpoint_path: Path) -> N
                             },
                         ],
                     ),
-                    AIMessage(content="should not be returned"),
+                    AIMessage(content="recovered after timeout"),
                 ],
             ),
             checkpoint_path,
@@ -729,17 +729,21 @@ async def exercise_tool_timeout(database_path: Path, checkpoint_path: Path) -> N
             lease_seconds=2,
             poll_seconds=0.1,
         )
-        assert timed_out.state == "timed_out" and timed_out.failure_code == "tool_execution_timeout"
+        assert timed_out.state == "completed" and timed_out.failure_code is None
         assert timed_out.tool_timeout_seconds == 1 and timed_out.tool_call_count == 1
         assert cancelled.is_set()
         async with sessions() as db:
-            assert [message.role for message in await get_owned_messages(db, limited.id, 1)] == ["user"]
+            messages = await get_owned_messages(db, limited.id, 1)
+            assert [(message.role, message.content) for message in messages] == [
+                ("user", "调用慢工具"),
+                ("assistant", "recovered after timeout"),
+            ]
             events = await replay_events(db, limited.id, 1)
             tool_events = [event for event in events if event.tool_call_id]
             assert [event.event_type for event in tool_events] == ["tool_started", "tool_failed"]
             assert tool_events[0].tool_call_id == tool_events[1].tool_call_id
             assert tool_events[1].failure_code == "tool_timeout"
-            assert events[-1].state == "timed_out" and events[-1].failure_code == "tool_execution_timeout"
+            assert events[-1].state == "completed"
             assert "private-input" not in str([event.to_dict() for event in events])
 
         async with sessions.begin() as db:

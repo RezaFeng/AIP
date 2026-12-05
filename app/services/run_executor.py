@@ -64,8 +64,8 @@ from app.services.conversation_history import conversation_history_paths as _con
 from app.services.model_availability import record_model_availability
 from app.services.model_adapter import classify_model_failure, is_model_context_overflow
 from app.services.model_connection_retry import ModelRetryWindowExpired, invoke_model_with_connection_retry
-from app.services.tool_arguments import is_tool_argument_error
-from app.services.run_call_failures import ToolExecutionError, tool_exception_failure, tool_result_failure
+from app.services.tool_arguments import ScriptInputToolError, ToolArgumentsError, is_tool_argument_error
+from app.services.run_call_failures import ToolExecutionError, call_failure_message, tool_exception_failure, tool_result_failure
 from app.services.knowledge_policy import load_knowledge_scope
 from app.services.memory_retrieval import prepare_memory_request
 from app.services.run_recovery import can_rewind_failed_run as _can_rewind_failed_run, cancelled_messages_since
@@ -296,6 +296,46 @@ def _exception_cause_types(error: BaseException) -> list[str]:
         names.append(type(current).__name__[:80])
         current = current.__cause__ or current.__context__
     return names
+
+
+_RETRYABLE_TOOL_FAILURES = frozenset(
+    {
+        RunCallFailure.TIMEOUT,
+        RunCallFailure.INVALID_ARGUMENTS,
+        RunCallFailure.INPUT_REJECTED,
+        RunCallFailure.RATE_LIMITED,
+        RunCallFailure.CONNECTION_FAILED,
+        RunCallFailure.REMOTE_ERROR,
+        RunCallFailure.RESPONSE_LIMIT,
+    },
+)
+
+
+def _tool_error_message(
+    exc: Exception,
+    failure_code: RunCallFailure,
+    *,
+    tool_call_id: str,
+    tool_name: str,
+) -> ToolMessage:
+    """将可恢复的工具异常脱敏为结构化错误结果交回模型，绝不暴露原始异常正文。"""
+    if isinstance(exc, (ToolArgumentsError, ScriptInputToolError)):
+        content = str(exc)
+    else:
+        content = json.dumps(
+            {
+                "error": failure_code.value,
+                "message": call_failure_message(failure_code),
+                "retryable": failure_code in _RETRYABLE_TOOL_FAILURES,
+            },
+            ensure_ascii=False,
+        )
+    return ToolMessage(
+        content=content,
+        tool_call_id=tool_call_id,
+        name=tool_name,
+        status="error",
+    )
 
 
 class AuthorizedToolsMiddleware(AgentMiddleware):
@@ -638,16 +678,21 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                 result = await asyncio.wait_for(invoke_tool(), timeout=call_timeout)
             except BaseException as exc:
                 confirmed_success = False
-                result_unknown = invocation_id is not None and invocation_effect == ToolEffect.WRITE and not request_not_sent(exc)
+                is_write_effect = invocation_effect == ToolEffect.WRITE or (spec is not None and spec.effect == ToolEffect.WRITE)
+                result_unknown = is_write_effect and not isinstance(exc, ToolArgumentsError) and not request_not_sent(exc)
+                failure_code = tool_exception_failure(exc)
                 if invocation_id is not None:
                     async with self.sessions.begin() as db:
-                        invocation = await db.scalar(select(ToolInvocation).where(ToolInvocation.run_id == self.run_id, ToolInvocation.call_id == invocation_id))
+                        invocation = await db.scalar(
+                            select(ToolInvocation).where(ToolInvocation.run_id == self.run_id, ToolInvocation.call_id == invocation_id),
+                        )
                         if invocation is not None:
                             confirmed_success = invocation.state == ToolInvocationState.COMPLETED
                             result_unknown = result_unknown and not confirmed_success
                             if not confirmed_success:
                                 invocation.state = ToolInvocationState.UNKNOWN if result_unknown else ToolInvocationState.FAILED
-                                invocation.failure_code = RunCallFailure.RESULT_UNKNOWN if result_unknown else tool_exception_failure(exc)
+                                invocation.failure_code = RunCallFailure.RESULT_UNKNOWN if result_unknown else failure_code
+                effective_failure = None if confirmed_success else (RunCallFailure.RESULT_UNKNOWN if result_unknown else failure_code)
                 with suppress(RunConflictError):
                     async with self.sessions.begin() as db:
                         await append_tool_event(
@@ -657,7 +702,7 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                             RunEventType.TOOL_COMPLETED if confirmed_success else RunEventType.TOOL_FAILED,
                             tool_call_id,
                             event_name,
-                            failure_code=None if confirmed_success else RunCallFailure.RESULT_UNKNOWN if result_unknown else tool_exception_failure(exc),
+                            failure_code=effective_failure,
                             skill_phase=skill_phase,
                         )
                 await notify_run_event(self.run_id)
@@ -672,11 +717,22 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                         duration_ms=(time.perf_counter() - exec_started) * 1000,
                         owner_id=owner_id,
                     )
-                if isinstance(exc, TimeoutError):
-                    raise ToolExecutionTimeoutError("单次工具执行超时") from None
-                if isinstance(exc, Exception):
+                if not isinstance(exc, Exception):
+                    raise
+                if isinstance(exc, RunConflictError):
+                    raise
+                if isinstance(exc.__cause__, RunConflictError):
+                    raise exc.__cause__
+                if result_unknown or confirmed_success:
+                    if isinstance(exc, TimeoutError):
+                        raise ToolExecutionTimeoutError("单次工具执行超时") from None
                     raise ToolExecutionError("工具执行失败") from None
-                raise
+                return _tool_error_message(
+                    exc,
+                    failure_code,
+                    tool_call_id=request.tool_call["id"],
+                    tool_name=tool_name,
+                )
             if (
                 cache_entry is not None
                 and cache_outcome == ToolResultCacheOutcome.MISS

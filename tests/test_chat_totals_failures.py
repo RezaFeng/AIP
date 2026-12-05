@@ -16,7 +16,7 @@ from langchain.agents.middleware.types import ToolCallRequest
 from langchain_core.messages import ToolMessage
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.enums import RunCallFailure, RunEventType, RunState
+from app.core.enums import RecoveryPolicy, RunCallFailure, RunEventType, RunState, ToolEffect
 from app.models.admin import Admin
 from app.models.agent_run_event import AgentRunEvent
 from app.models.agent_run import AgentRun
@@ -30,6 +30,7 @@ from app.services import run_presentation
 from app.services.run_presentation import load_session_metrics
 from app.services.script_sandbox import SandboxConfigurationError
 from app.services.tool_arguments import ToolArgumentsError
+from app.services.tool_registry import ToolSpec
 
 
 @pytest.mark.parametrize(
@@ -68,9 +69,9 @@ def test_remote_http_failure_without_private_url(status: int, expected: str) -> 
     assert "private.invalid" not in call_failure_message(expected)
 
 
-@pytest.mark.parametrize("mode", ["exception", "error-result", "script-rejected", "unknown-result", "timeout"])
+@pytest.mark.parametrize("mode", ["exception", "error-result", "script-rejected", "unknown-result", "timeout", "write-exception", "write-timeout"])
 def test_failure_event_and_summary_roundtrip(tmp_path: Path, mode: str) -> None:
-    """通过真实工具中间件保存异常与错误结果的原因，API 摘要不泄露输入或输出。"""
+    """通过真实工具中间件保存异常与错误结果的原因，可读故障脱敏交回模型，未知写入才终止整轮。"""
 
     async def exercise() -> None:
         """使用独立数据库验证失败事件、公共摘要和受控原因码的写入约束。"""
@@ -84,6 +85,19 @@ def test_failure_event_and_summary_roundtrip(tmp_path: Path, mode: str) -> None:
                 run = await create_run(db, 1)
             async with sessions.begin() as db:
                 claimed = await claim_run(db, run.id, lease_seconds=30)
+            is_write = mode.startswith("write-")
+            specs = (
+                {
+                    "fixture_tool": ToolSpec(
+                        name="fixture_tool",
+                        factory=lambda _ctx: None,
+                        enabled=lambda _run: True,
+                        requires_approval=False,
+                        effect=ToolEffect.WRITE if is_write else ToolEffect.READ,
+                        recovery=RecoveryPolicy.MANUAL if is_write else RecoveryPolicy.SAFE,
+                    ),
+                }
+            )
             middleware = AuthorizedToolsMiddleware(
                 AuthorizedToolsConfig(
                     allowed_names={"fixture_tool"},
@@ -91,6 +105,7 @@ def test_failure_event_and_summary_roundtrip(tmp_path: Path, mode: str) -> None:
                     run_id=run.id,
                     lease_token=claimed.lease_token,
                     tool_timeout_seconds=1,
+                    tool_specs=specs,
                 ),
             )
             payload = {
@@ -101,9 +116,9 @@ def test_failure_event_and_summary_roundtrip(tmp_path: Path, mode: str) -> None:
 
             async def handler(request):
                 """返回受控输入错误或含敏感正文的异常，均不能直接公开。"""
-                if mode == "exception":
+                if mode in {"exception", "write-exception"}:
                     raise PermissionError("private-token")
-                if mode == "timeout":
+                if mode in {"timeout", "write-timeout"}:
                     await asyncio.sleep(10)
                 return ToolMessage(
                     content="private-output" if mode == "unknown-result" else json.dumps(payload),
@@ -123,20 +138,28 @@ def test_failure_event_and_summary_roundtrip(tmp_path: Path, mode: str) -> None:
                 state={},
                 runtime=None,
             )
-            if mode == "exception":
+            if mode == "write-exception":
                 with pytest.raises(ToolExecutionError):
                     await middleware._execute_authorized_tool_call(request, handler)
-                expected = RunCallFailure.PERMISSION_DENIED
-            elif mode == "timeout":
+                expected = RunCallFailure.RESULT_UNKNOWN
+            elif mode == "write-timeout":
                 with pytest.raises(ToolExecutionTimeoutError):
                     await middleware._execute_authorized_tool_call(request, handler)
-                expected = RunCallFailure.TIMEOUT
+                expected = RunCallFailure.RESULT_UNKNOWN
+            elif mode in {"exception", "timeout"}:
+                tool_message = await middleware._execute_authorized_tool_call(request, handler)
+                assert isinstance(tool_message, ToolMessage)
+                assert tool_message.status == "error"
+                expected = RunCallFailure.PERMISSION_DENIED if mode == "exception" else RunCallFailure.TIMEOUT
+                body = json.loads(tool_message.content)
+                assert body["error"] == expected.value
+                assert all(secret not in tool_message.content for secret in ["private-token", "private-input", "private-output"])
             else:
                 await middleware._execute_authorized_tool_call(request, handler)
                 expected = tool_result_failure("private-output" if mode == "unknown-result" else json.dumps(payload))
             async with sessions.begin() as db:
                 calls = (await load_run_calls(db, 1, [run.id]))[run.id]
-                assert len(calls) == 1 and calls[0].status == "failed"
+                assert len(calls) == 1 and calls[0].status == ("interrupted" if is_write else "failed")
                 assert calls[0].failure_code == expected
                 assert calls[0].failure_reason == call_failure_message(expected)
                 assert calls[0].elapsed_ms is not None
