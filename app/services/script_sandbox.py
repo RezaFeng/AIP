@@ -15,7 +15,6 @@ from uuid import uuid4
 
 from app.core.enums import RunCallFailure, ScriptLanguage
 from app.services.tool_resources import (
-    MAX_OUTPUT_BYTES,
     SandboxConfigurationError,
     SandboxExecutionError,
     async_managed_workspace,

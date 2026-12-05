@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums import Visibility
 from app.core.custom_exception import CustomException
-from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
+from app.models.skill import AgentSkill, RunSkill, Skill
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 MAX_FILES = 32

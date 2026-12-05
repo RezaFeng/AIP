@@ -14,7 +14,7 @@ from app.core.custom_exception import CustomException
 from app.core.enums import McpTransport, RunState, Visibility
 from app.models.agent_run import AgentRun
 from app.models.mcp_connection import McpConnection
-from app.models.tool import RunTool, UserTool, UserToolVersion
+from app.models.tool import RunTool, UserToolVersion
 from app.services.provider_credentials import decrypt_credentials, encrypt_credentials
 from app.services.mcp_auth import auth_config, http_credentials
 from app.services import outbound_policy

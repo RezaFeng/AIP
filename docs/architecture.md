@@ -36,9 +36,10 @@ Agent 会话通过 AG-UI 提交。工作区的自动匹配、指定 Agent 与多
 | `web/src/layout`、`web/src/agents`、`web/src/workflows`、`web/src/runs` | React 工作台的导航、Agent Studio、Workflow、执行历史与追踪。浏览器使用同源认证，访问令牌保存在内存中。 |
 | `app/api/v1`、`app/schemas` | HTTP 路由、认证与授权、请求校验、公开响应和 SSE 协议。 |
 | `app/api/v1/ag_ui.py` | 对话提交、审批恢复、能力查询与会话公开历史的 HTTP 入口。 |
-| `app/api/v1/agent_sessions.py`、`app/services/session_runs.py` | 会话创建/编辑/删除、模型切换、附件检查、Run 列表、统计与会话审批策略；`session_runs.py` 承载建 Run 事务供 AG-UI 与工作区编排复用，保持 `api → services → models/core` 单向依赖（由 [test_architecture_imports.py](../tests/test_architecture_imports.py) 约束）。 |
-| `app/api/v1/workspace_chat.py`、`app/api/v1/workflows.py` | 工作区主对话统一派发（自动/协作/指定成员）、统一审批、历史分页及单流 SSE 观察入口，以及 Workflow 草稿、发布和执行。 |
-| `app/services/workspace_coordination.py`、`workspace_routing.py`、`workspace_budget.py`、`workspace_handoff.py`、`workspace_hooks.py`、`workspace_projection.py`、`workspace_stream.py`、`workspace_cleanup.py` | 支持 `@名称`、`^名称[:：]`、降级名称匹配与 Top-K 语义路由并记录 `routing_reasons`；按目标模型上下文 Token 预算组装前序与非信任补证上下文（超限折叠并开放 `read_workspace_delivery` 按需分页读取），Chunk-ID 句子级校验并回填 `citations`；`workspace_budget.py` 实行估算预留与实耗结算，`workspace_projection.py` 提供默认 20 轮分页投影、全局连续 `turn_indexes`、`event_seq` 与 O(1) 批量权限预取，`workspace_stream.py` 持久化事件并提供单流 SSE，`workspace_cleanup.py` 按 `WORKSPACE_DELETED_RETENTION_DAYS` 定期物理清理已删除主对话流水。 |
+| `app/api/v1/agents.py`、`app/api/v1/prompt_history.py`、`app/services/agent_service.py` | `agent_service.py` 承载智能体配置、可用模型校验、共享授权与工具升级逻辑，供 `agents.py` 与 `prompt_history.py` 复用。 |
+| `app/api/v1/agent_sessions.py`、`app/services/session_runs.py`、`app/services/ag_ui_history.py` | 会话创建/编辑/删除、模型切换、附件检查与统计；`session_runs.py` 承载建 Run 事务、`get_authorized_run`、`build_run_stream` 与 `load_session_message_details` 供 AG-UI 与 Runs 复用，[test_architecture_imports.py](../tests/test_architecture_imports.py) 强制约束单向依赖、路由隔离、无跨模块私有导入、无函数内延迟导入及全图无环（DAG）。 |
+| `app/api/v1/workspace_chat.py`、`app/api/v1/workflows.py` | 工作区主对话路由（薄接口层）、Workflow 草稿与发布执行，所有共享派发与主对话编排下沉至服务层。 |
+| `app/services/workspace_threads.py`、`workspace_coordination.py`、`workspace_routing.py`、`workspace_budget.py`、`workspace_handoff.py`、`workspace_hooks.py`、`workspace_projection.py`、`workspace_stream.py`、`workspace_cleanup.py` | `workspace_threads.py` 承担工作区主对话生命周期、审批、统一轮次派发与回退编排；其余模块负责路由评分与 `routing_reasons`、Token 预算组装、Chunk-ID 引用校验、预算预留结算、20 轮分页投影、多路复用 SSE 与已删除对话定期物理清理。 |
 | `app/api/v1/runs.py`、`app/services/platform_runs.py`、`run_model_calls.py` | Run 状态、消息、审批读取、调用与模型尝试、取消、协议快照和观察流。管理员平台列表使用受限投影，Run 详情单独校验访问权。 |
 | `app/services/model_adapter.py` | 将已启用的供应商与模型配置转换为 LangChain 聊天模型。 |
 | `app/services/run_manager.py`、`run_hooks.py` | Run 状态、幂等键、租约、消息和事件队列事务（事件序号由 `yp_agent_run_event_seq` 维护）；`run_hooks.py` 提供模型调用前预留、响应后用量结算（`ModelCallSettler`）、领取槽位检查、状态变更通知和调度阻塞谓词扩展点。 |
@@ -49,7 +50,7 @@ Agent 会话通过 AG-UI 提交。工作区的自动匹配、指定 Agent 与多
 | `app/services/runtime_checkpoint.py` | 打开独立的 LangGraph SQLite 或 PostgreSQL Checkpointer。 |
 | `app/services/artifact_store.py`、`message_attachments.py`、`attachment_text.py` | 私有文件存储、消息附件引用、常见文件文本提取和清理。 |
 | `app/services/tool_registry.py`、`worker_tools.py`、`code_execution_tool.py`、`code_sandbox.py` | 统一 `ToolSource` / `ToolSpec` 元数据契约与 `ToolRegistry` 注册表，管理按 `BuiltinCapability` 门控的无网络受限代码沙箱 `execute_python`（对应 `Dockerfile.code-sandbox`）与按会话授权读写产物；单次调用经 `CURRENT_VERIFIED_TOOL` 复用已核对的工具版本快照，避免与授权阶段重复查库。 |
-| `app/services/user_tools.py`、`tool_environments.py` | Tool 定义、授权、版本快照与单记录关联复核（`load_run_tool`/`load_run_tools`）、自然名称映射，以及依赖准备任务、锁和缓存校验。 |
+| `app/services/tool_definitions.py`、`user_tools.py`、`tool_environments.py`、`tool_resources.py` | `tool_definitions.py` 定义纯 Tool 命名、Schema、依赖规范与定义校验契约；`user_tools.py` 负责授权与运行快照，`tool_resources.py` 管理容器输出限额与工作区资源生命周期，`tool_environments.py` 负责依赖准备与缓存校验。 |
 | `app/services/script_sandbox.py`、`mcp_tools.py`、`mcp_stdio.py` | 在 Docker 中执行脚本；通过标准 HTTP 或容器 stdio 发现和调用 MCP 工具，按会话缓存工具目录并在 `list_changed` 时失效，统一处理协议与结果限额。 |
 | `app/services/mcp_access.py`、`mcp_connections.py`、`mcp_policy.py`、`session_approval.py` | `mcp_access.py` 提供连接有效性、授权与撤权校验唯一入口；管理 MCP 连接（含 `stateful` 标记）、固定执行配置与凭据，并计算分层审批、会话放行与按单工具核查的 `is_session_tool_allowed`。 |
 | `app/services/knowledge.py`、`knowledge_jobs.py` | 知识库授权、完整索引代、检索审计，以及可恢复的后台解析和原子发布。 |
