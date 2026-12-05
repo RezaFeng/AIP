@@ -61,7 +61,7 @@ def test_uploaded_attachment_wrong_reader_can_recover(tmp_path: Path, monkeypatc
         """在隔离数据库与真实 worker 图中验证上传附件误读后的恢复及来源隔离。"""
         root = tmp_path / "artifacts"
         root.mkdir(mode=0o700)
-        for module in (message_attachments, session_files, worker_tools):
+        for module in (message_attachments, session_files):
             monkeypatch.setattr(module, "artifact_root", lambda: root)
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'reader.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)

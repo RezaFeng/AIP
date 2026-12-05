@@ -1,0 +1,55 @@
+FROM python:3.12-slim-bookworm
+
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources && \
+    apt-get update -o Acquire::Retries=3 && \
+    apt-get install -y --no-install-recommends \
+      fontconfig \
+      fonts-arphic-gbsn00lp \
+      fonts-arphic-gkai00mp \
+      fonts-cwtex-fs \
+      fonts-cwtex-heib \
+      fonts-lxgw-wenkai \
+      fonts-wqy-zenhei \
+      fonts-wqy-microhei \
+      fonts-noto-cjk \
+      fonts-liberation2 \
+      libfreetype6 \
+      libjpeg62-turbo \
+      libpng16-16 \
+      zlib1g && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN mkdir -p /usr/share/fonts/soe && \
+    ln -sf /usr/share/fonts/truetype/arphic-gbsn00lp/gbsn00lp.ttf /usr/share/fonts/soe/SimSun.ttf && \
+    ln -sf /usr/share/fonts/truetype/cwtex/cwfs.ttf /usr/share/fonts/soe/FangSong.ttf && \
+    ln -sf /usr/share/fonts/truetype/arphic-gkai00mp/gkai00mp.ttf /usr/share/fonts/soe/KaiTi.ttf && \
+    ln -sf /usr/share/fonts/truetype/lxgw-wenkai/LXGWWenKai-Regular.ttf /usr/share/fonts/soe/WenKai.ttf && \
+    ln -sf /usr/share/fonts/truetype/lxgw-wenkai/LXGWWenKai-Bold.ttf /usr/share/fonts/soe/WenKai-Bold.ttf && \
+    ln -sf /usr/share/fonts/truetype/cwtex/cwheib.ttf /usr/share/fonts/soe/SimHei.ttf && \
+    ln -sf /usr/share/fonts/truetype/liberation2/LiberationSerif-Regular.ttf /usr/share/fonts/soe/TimesNewRoman.ttf && \
+    ln -sf /usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf /usr/share/fonts/soe/Arial.ttf
+
+COPY sandbox/fonts/99-chinese-soe-fonts.conf /etc/fonts/conf.d/99-chinese-soe-fonts.conf
+RUN fc-cache -fv
+
+COPY sandbox/code_requirements.txt /opt/code-sandbox/code_requirements.txt
+COPY sandbox/matplotlibrc /opt/code-sandbox/matplotlibrc
+COPY sandbox/soe_fonts.py /opt/code-sandbox/soe_fonts.py
+
+ARG PIP_INDEX_URL=https://pypi.org/simple
+
+RUN python -m pip install --no-cache-dir -i "${PIP_INDEX_URL}" -r /opt/code-sandbox/code_requirements.txt && \
+    mkdir -p /app /input /output /work && \
+    chmod -R a+rX /opt/code-sandbox /usr/share/fonts/soe && \
+    chmod 0755 /app /input /output /work
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    HOME=/tmp \
+    XDG_CACHE_HOME=/tmp/.cache \
+    MPLCONFIGDIR=/tmp/matplotlib \
+    MATPLOTLIBRC=/opt/code-sandbox/matplotlibrc \
+    PYTHONPATH=/opt/code-sandbox
+
+WORKDIR /work
+USER 65534:65534

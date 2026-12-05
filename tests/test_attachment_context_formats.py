@@ -22,11 +22,11 @@ from app.models.agent_run_message import AgentRunMessage
 from app.models.artifact import Artifact
 from app.models.base import Base
 from app.services import message_attachments
-from app.services.artifact_renderers import ArtifactSheet, render_document_artifact, render_spreadsheet_artifact
 from app.services.artifact_store import save_upload
 from app.services.attachment_text import context_max_bytes, extract_context_text
 from app.services.message_attachments import load_message_artifacts, load_model_attachment_context, load_run_context_artifact_ids
 from app.services.run_manager import claim_run, complete_run, create_run
+from tests.artifact_fixtures import build_docx_bytes, build_pdf_bytes, build_xlsx_bytes
 
 
 def test_office_context_and_generated_artifact_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -43,9 +43,9 @@ def test_office_context_and_generated_artifact_sources(tmp_path: Path, monkeypat
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
             sources = [
-                ("reference.pdf", render_document_artifact("reference.pdf", "# PDF资料\n\nPDF关键字：赤壁")),
-                ("reference.docx", render_document_artifact("reference.docx", "# DOCX资料\n\nDOCX关键字：夷陵" + "正文内容" * 2000)),
-                ("reference.xlsx", render_spreadsheet_artifact([ArtifactSheet(name="数据表", rows=[["事件", "年份"], ["夷陵之战", 222]])])),
+                ("reference.pdf", build_pdf_bytes("# PDF资料\n\nPDF关键字：赤壁")),
+                ("reference.docx", build_docx_bytes("# DOCX资料\n\nDOCX关键字：夷陵" + "正文内容" * 2000)),
+                ("reference.xlsx", build_xlsx_bytes([("数据表", [["事件", "年份"], ["夷陵之战", 222]])])),
                 ("display.txt", b"display only"),
             ]
             async with sessions.begin() as db:
@@ -128,7 +128,7 @@ def test_unreadable_or_oversized_document_is_rejected(monkeypatch: pytest.Monkey
     with pytest.raises(ValueError, match="文本"):
         extract_context_text(blank.getvalue(), "application/pdf")
     monkeypatch.setattr(get_config(), "ATTACHMENT_CONTEXT_MAX_BYTES", 1024)
-    large = render_document_artifact("large.docx", "x" * 1025)
+    large = build_docx_bytes("x" * 1025)
     with pytest.raises(ValueError, match="上限"):
         extract_context_text(large, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
 

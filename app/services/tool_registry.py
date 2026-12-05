@@ -106,6 +106,7 @@ class ToolSourceContext:
     sessions: async_sessionmaker[AsyncSession]
     mcp_provider: Any = None
     model: ModelCatalog | None = None
+    code_sandbox_backend: Any = None
 
 
 @dataclass(frozen=True)

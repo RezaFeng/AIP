@@ -11,7 +11,7 @@ from sqlalchemy import JSON, Boolean, Integer, Numeric, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.config import get_config
-from app.core.enums import KnowledgeAnswerMode, ModelThinkingMode
+from app.core.enums import BuiltinCapability, KnowledgeAnswerMode, ModelThinkingMode
 from app.models.base import CustomBaseModel
 
 
@@ -70,4 +70,10 @@ class AgentConfig(CustomBaseModel):
     max_total_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="每轮上游报告的总 Token 上限")
     max_estimated_cost: Mapped[Decimal | None] = mapped_column(Numeric(18, 6), nullable=True, comment="每轮估算成本上限")
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, comment="是否启用")
+    builtin_capabilities: Mapped[list[str]] = mapped_column(
+        JSON,
+        nullable=False,
+        default=lambda: [BuiltinCapability.CODE_EXECUTION.value],
+        comment="Agent 启用的平台内置能力列表",
+    )
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="配置版本号")

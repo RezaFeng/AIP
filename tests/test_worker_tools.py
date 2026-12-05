@@ -27,11 +27,13 @@ from app.models.artifact import Artifact
 from app.models.base import Base, shanghai_now
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
-from app.services import session_files as session_files_module, worker_tools as worker_tools_module
+from app.services import code_execution_tool as code_execution_tool_module, session_files as session_files_module, worker_tools as worker_tools_module
 from app.services.artifact_store import save_upload
+from app.services.code_sandbox import CodeOutputFile
 from app.services.run_manager import claim_run, create_run, request_cancel
 from app.services.worker_tools import make_worker_tool_resolver
 from app.services.tool_registry import ToolRegistry, ToolSpec
+from tests.artifact_fixtures import StaticCodeSandbox, build_pdf_bytes, build_xlsx_bytes
 
 
 def test_text_artifact_tool_rechecks_authorization(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -43,7 +45,7 @@ def test_text_artifact_tool_rechecks_authorization(tmp_path: Path, monkeypatch: 
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         root = tmp_path / "private-artifacts"
         root.mkdir(mode=0o700)
-        monkeypatch.setattr(worker_tools_module, "artifact_root", lambda: root)
+        monkeypatch.setattr(code_execution_tool_module, "artifact_root", lambda: root)
         monkeypatch.setattr(session_files_module, "artifact_root", lambda: root)
         try:
             async with engine.begin() as connection:
@@ -109,7 +111,19 @@ def test_text_artifact_tool_rechecks_authorization(tmp_path: Path, monkeypatch: 
                 )
                 await claim_run(db, plain.id)
                 await claim_run(db, enabled.id)
-            resolver = make_worker_tool_resolver(sessions)
+            pdf_bytes = build_pdf_bytes("# Summary\n\nGenerated summary")
+            xlsx_bytes = build_xlsx_bytes([("Summary", [["Item", "Value"], ["Result", "generated"]])])
+            sandbox = StaticCodeSandbox(
+                [
+                    [CodeOutputFile(filename="summary.txt", content=b"generated summary")],
+                    [CodeOutputFile(filename="summary.txt", content=b"revised summary")],
+                    [
+                        CodeOutputFile(filename="summary.pdf", content=pdf_bytes),
+                        CodeOutputFile(filename="summary.xlsx", content=xlsx_bytes),
+                    ],
+                ],
+            )
+            resolver = make_worker_tool_resolver(sessions, code_sandbox_backend=sandbox)
             async with sessions() as db:
                 assert await resolver(db, plain) == ([], {})
                 tools, interrupt_on = await resolver(db, enabled)
@@ -118,10 +132,7 @@ def test_text_artifact_tool_rechecks_authorization(tmp_path: Path, monkeypatch: 
                 "list_session_files",
                 "read_session_file",
                 "update_task_list",
-                "create_text_artifact",
-                "create_document_artifact",
-                "create_spreadsheet_artifact",
-                "create_presentation_artifact",
+                "execute_python",
             }
             list_tool, read_tool = (next(item for item in tools if item.name == name) for name in ("list_session_files", "read_session_file"))
             assert json.loads(await list_tool.ainvoke({})) == [
@@ -141,63 +152,22 @@ def test_text_artifact_tool_rechecks_authorization(tmp_path: Path, monkeypatch: 
                 ),
             )
             assert result["filename"] == "owned.txt" and result["content"] == "owned text" and result["origin"] == "upload"
-            create_tool = next(item for item in tools if item.name == "create_text_artifact")
-            created = json.loads(
-                await create_tool.ainvoke(
-                    {
-                        "filename": "summary.txt",
-                        "content": "generated summary",
-                    },
-                ),
-            )
-            assert (
-                json.loads(
-                    await create_tool.ainvoke(
-                        {
-                            "filename": "summary.txt",
-                            "content": "generated summary",
-                        },
-                    ),
-                )
-                == created
-            )
-            with pytest.raises(ValueError, match="冲突"):
-                await create_tool.ainvoke(
-                    {
-                        "filename": "summary.txt",
-                        "content": "different",
-                    },
-                )
+            exec_tool = next(item for item in tools if item.name == "execute_python")
+            first_exec = json.loads(await exec_tool.ainvoke({"code": "open('/output/summary.txt', 'w').write('generated summary')"}))
+            created = first_exec["artifacts"][0]
+            second_exec = json.loads(await exec_tool.ainvoke({"code": "open('/output/summary.txt', 'w').write('revised summary')"}))
+            assert second_exec["artifacts"][0]["artifact_id"] == created["artifact_id"]
             async with sessions() as db:
                 staged = await db.get(Artifact, created["artifact_id"])
                 assert staged.state == "pending" and staged.run_id == enabled.id
-                assert (root / staged.storage_key).read_text() == "generated summary"
-            doc_tool = next(item for item in tools if item.name == "create_document_artifact")
-            pdf = json.loads(
-                await doc_tool.ainvoke(
-                    {
-                        "filename": "summary.pdf",
-                        "content": "# Summary\n\nGenerated summary",
-                    },
-                ),
-            )
-            sheet_tool = next(item for item in tools if item.name == "create_spreadsheet_artifact")
-            xlsx = json.loads(
-                await sheet_tool.ainvoke(
-                    {
-                        "filename": "summary.xlsx",
-                        "sheets": [
-                            {
-                                "name": "Summary",
-                                "rows": [["Item", "Value"], ["Result", "generated"]],
-                            },
-                        ],
-                    },
-                ),
-            )
+                assert (root / staged.storage_key).read_text() == "revised summary"
+            office_exec = json.loads(await exec_tool.ainvoke({"code": "build office outputs"}))
+            office_by_name = {item["filename"]: item for item in office_exec["artifacts"]}
             async with sessions() as db:
-                assert (await db.get(Artifact, pdf["artifact_id"])).media_type == "application/pdf"
-                assert (await db.get(Artifact, xlsx["artifact_id"])).media_type == ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                assert (await db.get(Artifact, office_by_name["summary.pdf"]["artifact_id"])).media_type == "application/pdf"
+                assert (await db.get(Artifact, office_by_name["summary.xlsx"]["artifact_id"])).media_type == (
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                )
             for artifact_id in (foreign.id, unattached.id):
                 rejected = json.loads(
                     await read_tool.ainvoke(
@@ -233,12 +203,7 @@ def test_text_artifact_tool_rechecks_authorization(tmp_path: Path, monkeypatch: 
             with pytest.raises(ValueError, match="工具授权已失效"):
                 await list_tool.ainvoke({})
             with pytest.raises(ValueError, match="工具授权已失效"):
-                await create_tool.ainvoke(
-                    {
-                        "filename": "other.txt",
-                        "content": "x",
-                    },
-                )
+                await exec_tool.ainvoke({"code": "print('other')"})
             async with sessions.begin() as db:
                 provider = await db.get(ProviderConnection, 1)
                 provider.status = 0

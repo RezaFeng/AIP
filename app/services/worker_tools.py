@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_config
 from app.core.enums import (
+    BuiltinCapability,
     ModelCapability,
     RecoveryPolicy,
     RunCallKind,
@@ -38,9 +39,9 @@ from app.models.skill_package import SkillScript
 from app.models.skill_template import SkillTemplate
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
 from app.models.workspace_thread import WorkspaceDispatch
-from app.services.artifact_renderers import ArtifactSheet, render_document_artifact, render_spreadsheet_artifact, render_text_artifact
-from app.services.artifact_store import artifact_root, stage_generated_artifact
 from app.services.call_timeouts import effective_tool_timeout
+from app.services.code_execution_tool import CODE_EXECUTION_PROMPT_FRAGMENT, code_execution_tool
+from app.services.code_sandbox import CodeSandboxBackend
 from app.services.knowledge_tool import knowledge_context_tool, knowledge_search_tool
 from app.services.mcp_access import can_borrow_credentials
 from app.services.mcp_auth import assemble_headers
@@ -48,7 +49,6 @@ from app.services.mcp_policy import tool_callability
 from app.services.mcp_provider import McpToolProvider
 from app.services.mcp_results import deliver_mcp_result, redact_result
 from app.services.memory_retrieval import MEMORY_TOOL_NAME, memory_search_tool, record_memory_search
-from app.services.presentation_artifacts import ArtifactSlide, render_presentation_artifact
 from app.services.provider_credentials import decrypt_credentials
 from app.services.run_event_stream import notify_run_event
 from app.services.run_manager import _append_running_event
@@ -128,114 +128,11 @@ def _read_workspace_delivery(context: ToolContext) -> BaseTool:
     return read_workspace_delivery
 
 
-def _create_text_artifact(context: ToolContext) -> BaseTool:
-    """构建按运行租约暂存文本类生成产物的工具。"""
-
-    @tool
-    async def create_text_artifact(filename: str, content: str) -> str:
-        """生成可下载的 .txt、.md、.html、.json 或 .csv；HTML 正文以 Markdown 提供。"""
-        async with context.sessions() as db:
-            await context.require_active(db, enabled=lambda run: run.model_id is not None)
-        data = render_text_artifact(filename, content)
-        artifact = await stage_generated_artifact(context.sessions, context.run_id, context.owner_id, context.lease_token, filename, data, artifact_root())
-        return json.dumps(
-            {
-                "artifact_id": artifact.id,
-                "filename": artifact.filename,
-            },
-            ensure_ascii=False,
-        )
-
-    return create_text_artifact
-
-
-def _create_document_artifact(context: ToolContext) -> BaseTool:
-    """构建按运行租约暂存 DOCX 或 PDF 文档的工具。"""
-
-    @tool
-    async def create_document_artifact(filename: str, content: str) -> str:
-        """由 Markdown 风格的正文生成真实的 .docx 或 .pdf 文件；支持标题、段落和列表。"""
-        async with context.sessions() as db:
-            await context.require_active(db, enabled=lambda run: run.model_id is not None)
-        data = render_document_artifact(filename, content)
-        artifact = await stage_generated_artifact(context.sessions, context.run_id, context.owner_id, context.lease_token, filename, data, artifact_root())
-        return json.dumps(
-            {
-                "artifact_id": artifact.id,
-                "filename": artifact.filename,
-            },
-            ensure_ascii=False,
-        )
-
-    return create_document_artifact
-
-
-def _create_spreadsheet_artifact(context: ToolContext) -> BaseTool:
-    """构建按运行租约暂存 XLSX 工作簿的工具。"""
-
-    @tool
-    async def create_spreadsheet_artifact(filename: str, sheets: list[ArtifactSheet]) -> str:
-        """生成真实的 .xlsx 文件；sheets 中每项包含 name 和二维 rows，文本不作为公式执行。"""
-        if not filename.lower().endswith(".xlsx"):
-            raise ValueError("表格工具仅支持 XLSX")
-        async with context.sessions() as db:
-            await context.require_active(db, enabled=lambda run: run.model_id is not None)
-        data = render_spreadsheet_artifact(sheets)
-        artifact = await stage_generated_artifact(context.sessions, context.run_id, context.owner_id, context.lease_token, filename, data, artifact_root())
-        return json.dumps(
-            {
-                "artifact_id": artifact.id,
-                "filename": artifact.filename,
-            },
-            ensure_ascii=False,
-        )
-
-    return create_spreadsheet_artifact
-
-
-def _create_presentation_artifact(context: ToolContext) -> BaseTool:
-    """构建复用运行租约、暂存及发布流程的 PPTX 生成工具。"""
-
-    @tool
-    async def create_presentation_artifact(filename: str, slides: list[ArtifactSlide]) -> str:
-        """生成真实可编辑的 .pptx 演示文稿，无需脚本沙箱。
-
-        slides 按顺序包含 title、可选 content、bullets、table 和 notes；最多五十页，单页过长应拆分。
-        用户要求 PPT/PPTX/PowerPoint 时使用此工具，不用 DOCX 替代。
-        """
-        if not filename.lower().endswith(".pptx"):
-            raise ToolException("演示文稿工具仅支持 .pptx，请使用正确的扩展名")
-        async with context.sessions() as db:
-            await context.require_active(db, enabled=lambda run: run.model_id is not None)
-        try:
-            data = await asyncio.to_thread(render_presentation_artifact, slides)
-        except ValueError as exc:
-            raise ToolException(str(exc)) from None
-        artifact = await stage_generated_artifact(context.sessions, context.run_id, context.owner_id, context.lease_token, filename, data, artifact_root())
-        return json.dumps(
-            {
-                "artifact_id": artifact.id,
-                "filename": artifact.filename,
-            },
-            ensure_ascii=False,
-        )
-
-    create_presentation_artifact.handle_tool_error = True
-    return create_presentation_artifact
-
-
 MEMORY_PROMPT_FRAGMENT = (
     "\n用户明确要求查个人记忆，或根据会话语境询问自己已保存的设置时，调用 search_personal_memory，参数填精简主题词。"
     "只有本轮工具返回的 hits 可以作为已检索个人记忆的依据。"
     "空结果按工具的 message 说明本次查询情况，不能据此断言用户从未保存过相关记忆或推翻历史命中。"
     "历史工具消息仅保留引用占位，不代表当时没有命中，也不能作为本轮个人事实的依据。"
-)
-CREATE_ARTIFACT_PROMPT_FRAGMENT = (
-    "\n当用户要求生成可下载的文件时，按扩展名调用对应工具："
-    "TXT/Markdown/HTML/JSON/CSV 使用 create_text_artifact，DOCX/PDF 使用 create_document_artifact，"
-    "XLSX 使用 create_spreadsheet_artifact，PPT/PPTX/PowerPoint 演示文稿使用 create_presentation_artifact。"
-    "要求 PPTX 时必须交付真实 .pptx，不能用 DOCX、大纲或代码替代。工具成功后再回复用户。"
-    "Markdown 代码块不能代替文件产物。"
 )
 SKILL_REPORT_PROMPT_FRAGMENT = (
     "\n若 Skill 定义了 DOCX 报告模板，先读取该 Skill 的 SKILL.md 及字段契约，"
@@ -473,44 +370,50 @@ class MemoryToolSource:
         )
 
 
-class ArtifactGenerationToolSource:
-    """提供工作区前序交付回读与多格式生成产物工具。"""
+class WorkspaceDeliveryToolSource:
+    """提供工作区前序交付回读工具。"""
 
     async def specs(self, _db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
         if not _supports_tools(context.model):
             return ()
-        specs: list[ToolSpec] = []
-        if run.workspace_predecessor_id is not None or bool(run.workspace_source_ids):
-            specs.append(
-                ToolSpec(
-                    name="read_workspace_delivery",
-                    factory=_read_workspace_delivery,
-                    enabled=lambda current: current.id == run.id,
-                    requires_approval=False,
-                    effect=ToolEffect.READ,
-                    recovery=RecoveryPolicy.SAFE,
-                    prompt_fragment=None,
-                ),
-            )
-        for name, factory, prompt_fragment in (
-            ("create_text_artifact", _create_text_artifact, CREATE_ARTIFACT_PROMPT_FRAGMENT),
-            ("create_document_artifact", _create_document_artifact, None),
-            ("create_spreadsheet_artifact", _create_spreadsheet_artifact, None),
-            ("create_presentation_artifact", _create_presentation_artifact, None),
-        ):
-            specs.append(
-                ToolSpec(
-                    name=name,
-                    factory=factory,
-                    enabled=lambda current: current.model_id is not None,
-                    requires_approval=False,
-                    effect=ToolEffect.WRITE,
-                    recovery=RecoveryPolicy.IDEMPOTENT,
-                    staged=True,
-                    prompt_fragment=prompt_fragment,
-                ),
-            )
-        return specs
+        if run.workspace_predecessor_id is None and not bool(run.workspace_source_ids):
+            return ()
+        return (
+            ToolSpec(
+                name="read_workspace_delivery",
+                factory=_read_workspace_delivery,
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+                prompt_fragment=None,
+            ),
+        )
+
+
+class CodeExecutionToolSource:
+    """为具备代码执行内置能力且启用沙箱的 Run 提供隔离 Python 执行工具。"""
+
+    async def specs(self, _db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
+        if not _supports_tools(context.model):
+            return ()
+        if not get_config().CODE_SANDBOX_ENABLED:
+            return ()
+        if BuiltinCapability.CODE_EXECUTION.value not in (run.agent_builtin_capabilities or ()):
+            return ()
+        return (
+            ToolSpec(
+                name="execute_python",
+                factory=lambda tool_context: code_execution_tool(tool_context, backend=context.code_sandbox_backend),
+                enabled=lambda current: current.model_id is not None
+                and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ()),
+                requires_approval=False,
+                effect=ToolEffect.WRITE,
+                recovery=RecoveryPolicy.IDEMPOTENT,
+                staged=True,
+                prompt_fragment=CODE_EXECUTION_PROMPT_FRAGMENT,
+            ),
+        )
 
 
 class SkillReportToolSource:
@@ -1164,7 +1067,8 @@ def default_tool_sources() -> tuple[ToolSource, ...]:
         SessionFileToolSource(),
         WorkspaceEvidenceToolSource(),
         MemoryToolSource(),
-        ArtifactGenerationToolSource(),
+        WorkspaceDeliveryToolSource(),
+        CodeExecutionToolSource(),
         SkillReportToolSource(),
         SkillScriptRunnerToolSource(),
         DynamicSkillToolSource(),
@@ -1184,15 +1088,22 @@ class WorkerToolResolver:
         *,
         mcp_provider: McpToolProvider | None = None,
         sources: Sequence[ToolSource] | None = None,
+        code_sandbox_backend: CodeSandboxBackend | None = None,
     ) -> None:
         self._sessions = sessions
         self._mcp_provider = mcp_provider
         self._sources = sources
+        self._code_sandbox_backend = code_sandbox_backend
 
     async def __call__(self, db: AsyncSession, run: AgentRun) -> tuple[list[BaseTool], dict[str, bool]]:
         """遍历 ToolSource 注册表并解析本次 Run 获准使用的工具及其审批配置。"""
         model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
-        source_context = ToolSourceContext(sessions=self._sessions, mcp_provider=self._mcp_provider, model=model)
+        source_context = ToolSourceContext(
+            sessions=self._sessions,
+            mcp_provider=self._mcp_provider,
+            model=model,
+            code_sandbox_backend=self._code_sandbox_backend,
+        )
         active_sources = self._sources if self._sources is not None else (*default_tool_sources(), *iter_tool_sources())
         registry = ToolRegistry()
         for source in active_sources:
@@ -1212,7 +1123,13 @@ def make_worker_tool_resolver(
     mcp_sessions=None,
     mcp_provider: McpToolProvider | None = None,
     sources: Sequence[ToolSource] | None = None,
+    code_sandbox_backend: CodeSandboxBackend | None = None,
 ) -> WorkerToolResolver:
     """构造带强类型 MCP 供应器与审批暂停感知能力的工具解析器。"""
     provider = mcp_provider if mcp_provider is not None else (McpToolProvider(mcp_sessions) if mcp_sessions is not None else None)
-    return WorkerToolResolver(sessions, mcp_provider=provider, sources=sources)
+    return WorkerToolResolver(
+        sessions,
+        mcp_provider=provider,
+        sources=sources,
+        code_sandbox_backend=code_sandbox_backend,
+    )

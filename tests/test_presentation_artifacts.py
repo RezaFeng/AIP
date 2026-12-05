@@ -13,36 +13,39 @@ import pytest
 from langchain_core.messages import AIMessage
 from pptx import Presentation
 from pptx.util import Inches
-from pydantic import ValidationError
 from sqlalchemy import select
 
 from app.api.v1 import artifacts as artifact_api
-from app.services import message_attachments, session_files, worker_tools
+from app.services import code_execution_tool as code_execution_tool_module, message_attachments, session_files, worker_tools
 from app.services.artifact_intent import requested_artifact_suffixes
 from app.services.artifact_preview import build_artifact_preview
 from app.services.artifact_store import ArtifactValidationError, validate_file
 from app.services.attachment_text import extract_context_text
+from app.services.code_sandbox import CodeOutputFile
 from app.services.knowledge_formats import PPTX_MEDIA_TYPE
-from app.services.presentation_artifacts import ArtifactSlide, ArtifactSlideTable, render_presentation_artifact
 from app.services.run_executor import execute_text_run
 from app.services.run_manager import get_owned_messages
 from app.models.artifact import Artifact
 from tests.ag_ui_helpers import submit_agent_run
+from tests.artifact_fixtures import StaticCodeSandbox, build_docx_bytes, build_pptx_bytes
 from tests.test_ag_ui import environment
 from tests.test_run_executor import ScriptedModel
 
 
 def sample_deck() -> bytes:
     """提供含中文、表格和明确备注的真实双页演示文稿。"""
-    return render_presentation_artifact(
+    return build_pptx_bytes(
         [
-            ArtifactSlide(
-                title="季度经营汇报",
-                content="公开正文 <script>alert(1)</script>",
-                bullets=["营收增长", "交付及时"],
-                notes="仅供演讲者参考：关键结论",
-            ),
-            ArtifactSlide(title="数据明细", table=ArtifactSlideTable(headers=["项目", "金额"], rows=[["营收", "120万元"], ["成本", "80万元"]])),
+            {
+                "title": "季度经营汇报",
+                "content": "公开正文 <script>alert(1)</script>",
+                "bullets": ["营收增长", "交付及时"],
+                "notes": "仅供演讲者参考：关键结论",
+            },
+            {
+                "title": "数据明细",
+                "table": {"headers": ["项目", "金额"], "rows": [["营收", "120万元"], ["成本", "80万元"]]},
+            },
         ],
     )
 
@@ -50,7 +53,6 @@ def sample_deck() -> bytes:
 def test_presentation_is_real_editable_office_file(tmp_path: Path) -> None:
     """实际重开 PPTX，验证宽屏页、中文标题、表格、备注及可信媒体类型。"""
     content = sample_deck()
-    assert content == sample_deck()
     file = tmp_path / "汇报.pptx"
     file.write_bytes(content)
     assert validate_file(file, file.name) == PPTX_MEDIA_TYPE
@@ -58,7 +60,6 @@ def test_presentation_is_real_editable_office_file(tmp_path: Path) -> None:
     with ZipFile(BytesIO(content)) as archive:
         assert "ppt/presentation.xml" in archive.namelist()
         assert "word/document.xml" not in archive.namelist()
-        assert all(entry.date_time == (1980, 1, 1, 0, 0, 0) for entry in archive.infolist())
     deck = Presentation(BytesIO(content))
     assert len(deck.slides) == 2 and deck.slide_width / deck.slide_height == pytest.approx(16 / 9, abs=0.01)
     assert deck.slides[0].shapes.title.text == "季度经营汇报"
@@ -97,19 +98,9 @@ def test_presentation_excludes_hidden_content_and_external_links() -> None:
 
 
 def test_presentation_bounds_and_invalid_input(tmp_path: Path, monkeypatch) -> None:
-    """过密版面、过多页、结构错误及预览截断均有明确结果，不伪造成功文件。"""
+    """非法包体、预览截断及文本预算上限均有明确结果，不伪造成功文件。"""
     from app.services import artifact_preview, attachment_text
 
-    with pytest.raises(ValueError, match="1 至"):
-        render_presentation_artifact([])
-    with pytest.raises(ValueError, match="1 至"):
-        render_presentation_artifact([ArtifactSlide(title="一页")] * 51)
-    with pytest.raises(ValueError, match="内容过多"):
-        render_presentation_artifact([ArtifactSlide(title="长文", bullets=["长" * 240] * 8)])
-    with pytest.raises(ValueError, match="不能为空白"):
-        render_presentation_artifact([ArtifactSlide(title=" ")])
-    with pytest.raises(ValidationError, match="列数"):
-        ArtifactSlideTable(headers=["A", "B"], rows=[["one"]])
     file = tmp_path / "fake.pptx"
     file.write_bytes(b"not-office")
     with pytest.raises(ArtifactValidationError):
@@ -132,7 +123,7 @@ def test_ag_ui_upload_pptx_reaches_model_and_generates_previewable_pptx(tmp_path
         """仅替换上游模型，保留真实鉴权、附件预检、数据库事务和工具执行。"""
         root = tmp_path / "files"
         root.mkdir(mode=0o700)
-        for module in [artifact_api, message_attachments, session_files, worker_tools]:
+        for module in [artifact_api, code_execution_tool_module, message_attachments, session_files]:
             monkeypatch.setattr(module, "artifact_root", lambda: root)
         async with environment(tmp_path) as (sessions, client, headers):
             content = sample_deck()
@@ -181,16 +172,9 @@ def test_ag_ui_upload_pptx_reaches_model_and_generates_previewable_pptx(tmp_path
                         content="",
                         tool_calls=[
                             {
-                                "name": "create_presentation_artifact",
+                                "name": "execute_python",
                                 "args": {
-                                    "filename": "季度汇报.pptx",
-                                    "slides": [
-                                        {
-                                            "title": "季度汇报",
-                                            "bullets": ["营收120万元"],
-                                            "notes": "来自附件数据明细",
-                                        }
-                                    ],
+                                    "code": "open('/output/季度汇报.pptx', 'wb').write(b'pptx')",
                                 },
                                 "id": "pptx-call",
                             }
@@ -199,19 +183,29 @@ def test_ag_ui_upload_pptx_reaches_model_and_generates_previewable_pptx(tmp_path
                     AIMessage(content="已生成真实的 PowerPoint 演示文稿。"),
                 ],
             )
+            generated_pptx = build_pptx_bytes(
+                [
+                    {
+                        "title": "季度汇报",
+                        "bullets": ["营收120万元"],
+                        "notes": "来自附件数据明细",
+                    },
+                ],
+            )
+            sandbox = StaticCodeSandbox([[CodeOutputFile(filename="季度汇报.pptx", content=generated_pptx)]])
             completed = await execute_text_run(
                 sessions,
                 run_id,
                 model,
                 tmp_path / "checkpoint.db",
-                resolve_tools=worker_tools.make_worker_tool_resolver(sessions),
+                resolve_tools=worker_tools.make_worker_tool_resolver(sessions, code_sandbox_backend=sandbox),
             )
             assert completed.state == "completed" and completed.tool_call_count == 1
             model_input = "\n".join(str(message.content) for message in observed)
             assert "120万元" in model_input and "演讲者备注" in model_input
             if initial_refusal:
                 assert "上一轮尚未交付满足本轮要求的文件" in model_input
-            assert "create_presentation_artifact" in model_input and "不能用 DOCX" in model_input
+            assert "execute_python" in model_input
             async with sessions() as db:
                 artifact = await db.scalar(select(Artifact).where(Artifact.run_id == run_id))
                 assert artifact.state == "ready" and artifact.filename == "季度汇报.pptx"
@@ -261,7 +255,7 @@ def test_docx_cannot_satisfy_pptx_delivery(tmp_path: Path, monkeypatch) -> None:
         """沿真实 AG-UI 和执行器流程验证格式校验与失败暂存状态。"""
         root = tmp_path / "files"
         root.mkdir(mode=0o700)
-        monkeypatch.setattr(worker_tools, "artifact_root", lambda: root)
+        monkeypatch.setattr(code_execution_tool_module, "artifact_root", lambda: root)
         async with environment(tmp_path) as (sessions, client, headers):
             accepted = await submit_agent_run(
                 client,
@@ -278,10 +272,9 @@ def test_docx_cannot_satisfy_pptx_delivery(tmp_path: Path, monkeypatch) -> None:
                         content="",
                         tool_calls=[
                             {
-                                "name": "create_document_artifact",
+                                "name": "execute_python",
                                 "args": {
-                                    "filename": "替代.docx",
-                                    "content": "# 幻灯片大纲\n用 DOCX 代替",
+                                    "code": "open('/output/替代.docx', 'wb').write(b'docx')",
                                 },
                                 "id": "docx-substitute",
                             }
@@ -292,7 +285,14 @@ def test_docx_cannot_satisfy_pptx_delivery(tmp_path: Path, monkeypatch) -> None:
                 ],
             )
             run_id = accepted.json()["data"]["id"]
-            result = await execute_text_run(sessions, run_id, model, tmp_path / "checkpoint.db", resolve_tools=worker_tools.make_worker_tool_resolver(sessions))
+            sandbox = StaticCodeSandbox([[CodeOutputFile(filename="替代.docx", content=build_docx_bytes("# 幻灯片大纲\n用 DOCX 代替"))]])
+            result = await execute_text_run(
+                sessions,
+                run_id,
+                model,
+                tmp_path / "checkpoint.db",
+                resolve_tools=worker_tools.make_worker_tool_resolver(sessions, code_sandbox_backend=sandbox),
+            )
             assert result.state == "failed" and result.failure_code == "artifact_required"
             async with sessions() as db:
                 artifacts = (await db.scalars(select(Artifact).where(Artifact.run_id == run_id))).all()

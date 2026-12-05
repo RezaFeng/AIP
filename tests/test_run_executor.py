@@ -47,9 +47,12 @@ from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.models.skill import RunSkill, Skill, SkillVersion
 from app.cli import run_worker as run_worker_module
+from app.services import code_execution_tool as code_execution_tool_module
 from app.services import run_executor as run_executor_module
 from app.services import worker_tools as worker_tools_module
 from app.services.artifact_store import prune_artifacts, save_upload
+from app.services.code_sandbox import CodeOutputFile
+from tests.artifact_fixtures import StaticCodeSandbox, build_docx_bytes, build_pdf_bytes, build_pptx_bytes, build_xlsx_bytes
 from app.services.message_attachments import load_message_artifacts
 from app.services.run_dispatcher import dispatch_next_run, dispatch_run
 from app.services.run_executor import _approval_actions, execute_text_run
@@ -1892,7 +1895,7 @@ def test_cancel_after_generated_artifact_is_staged(tmp_path: Path, monkeypatch: 
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         root = tmp_path / "artifacts"
         root.mkdir(mode=0o700)
-        monkeypatch.setattr(worker_tools_module, "artifact_root", lambda: root)
+        monkeypatch.setattr(code_execution_tool_module, "artifact_root", lambda: root)
         second_call_started = asyncio.Event()
         model_stopped = asyncio.Event()
 
@@ -1913,10 +1916,9 @@ def test_cancel_after_generated_artifact_is_staged(tmp_path: Path, monkeypatch: 
                         content="",
                         tool_calls=[
                             {
-                                "name": "create_text_artifact",
+                                "name": "execute_python",
                                 "args": {
-                                    "filename": "采购简报.txt",
-                                    "content": "项目星河-27，预算18万元。",
+                                    "code": "open('/output/采购简报.txt', 'w').write('项目星河-27，预算18万元。')",
                                 },
                                 "id": "create-before-cancel",
                             },
@@ -1987,13 +1989,16 @@ def test_cancel_after_generated_artifact_is_staged(tmp_path: Path, monkeypatch: 
                     input_text="请生成一个采购简报 TXT 文件",
                 )
             PausedAfterArtifactModel.calls = 0
+            cancel_sandbox = StaticCodeSandbox(
+                [[CodeOutputFile(filename="采购简报.txt", content="项目星河-27，预算18万元。".encode("utf-8"))]],
+            )
             task = asyncio.create_task(
                 execute_text_run(
                     sessions,
                     run.id,
                     PausedAfterArtifactModel(responses=[AIMessage(content="fallback")]),
                     tmp_path / "cancel-generated-checkpoint.db",
-                    resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions),
+                    resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions, code_sandbox_backend=cancel_sandbox),
                     lease_seconds=2,
                     poll_seconds=0.05,
                 ),
@@ -3114,7 +3119,7 @@ def test_worker_lists_owned_text_artifacts_without_approval(tmp_path: Path, monk
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         root = tmp_path / "private-artifacts"
         root.mkdir(mode=0o700)
-        monkeypatch.setattr(worker_tools_module, "artifact_root", lambda: root)
+        monkeypatch.setattr(code_execution_tool_module, "artifact_root", lambda: root)
         monkeypatch.setattr(session_files_module, "artifact_root", lambda: root)
         try:
             async with engine.begin() as connection:
@@ -3240,7 +3245,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         root = tmp_path / "private-artifacts"
         root.mkdir(mode=0o700)
-        monkeypatch.setattr(worker_tools_module, "artifact_root", lambda: root)
+        monkeypatch.setattr(code_execution_tool_module, "artifact_root", lambda: root)
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
@@ -3286,6 +3291,9 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                     ),
                 )
                 run = await create_run(db, 1, model_id=1, input_text="总结文档并生成一个 .txt 文件", max_model_calls=2)
+            summary_sandbox = StaticCodeSandbox(
+                [[CodeOutputFile(filename="夷陵之战摘要.txt", content="夷陵之战摘要\n蜀汉战败。".encode("utf-8"))]],
+            )
             result = await execute_text_run(
                 sessions,
                 run.id,
@@ -3295,10 +3303,9 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                             content="",
                             tool_calls=[
                                 {
-                                    "name": "create_text_artifact",
+                                    "name": "execute_python",
                                     "args": {
-                                        "filename": "夷陵之战摘要.txt",
-                                        "content": "夷陵之战摘要\n蜀汉战败。",
+                                        "code": "open('/output/夷陵之战摘要.txt', 'w').write('夷陵之战摘要\\n蜀汉战败。')",
                                     },
                                     "id": "create-call",
                                 },
@@ -3308,7 +3315,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                     ],
                 ),
                 tmp_path / "generated-checkpoint.db",
-                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions),
+                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions, code_sandbox_backend=summary_sandbox),
                 lease_seconds=2,
                 poll_seconds=0.1,
             )
@@ -3336,6 +3343,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                 assert [(event.event_type, event.artifact_id) for event in events if event.artifact_id] == [("artifact_published", artifacts[0].id)]
             async with sessions.begin() as db:
                 limited = await create_run(db, 1, model_id=1, input_text="再生成一个 TXT", max_model_calls=1)
+            limited_sandbox = StaticCodeSandbox([[CodeOutputFile(filename="limited.txt", content=b"partial")]])
             stopped = await execute_text_run(
                 sessions,
                 limited.id,
@@ -3345,10 +3353,9 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                             content="",
                             tool_calls=[
                                 {
-                                    "name": "create_text_artifact",
+                                    "name": "execute_python",
                                     "args": {
-                                        "filename": "limited.txt",
-                                        "content": "partial",
+                                        "code": "open('/output/limited.txt', 'w').write('partial')",
                                     },
                                     "id": "limited-call",
                                 },
@@ -3357,7 +3364,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                     ],
                 ),
                 tmp_path / "limited-checkpoint.db",
-                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions),
+                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions, code_sandbox_backend=limited_sandbox),
                 lease_seconds=2,
                 poll_seconds=0.1,
             )
@@ -3450,6 +3457,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                     input_text="请生成一个 .txt 文件",
                     max_model_calls=2,
                 )
+            delivered_sandbox = StaticCodeSandbox([[CodeOutputFile(filename="delivered.txt", content="交付内容".encode("utf-8"))]])
             delivered_result = await execute_text_run(
                 sessions,
                 delivered.id,
@@ -3459,10 +3467,9 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                             content="",
                             tool_calls=[
                                 {
-                                    "name": "create_text_artifact",
+                                    "name": "execute_python",
                                     "args": {
-                                        "filename": "delivered.txt",
-                                        "content": "交付内容",
+                                        "code": "open('/output/delivered.txt', 'w').write('交付内容')",
                                     },
                                     "id": "delivered-call",
                                 },
@@ -3472,7 +3479,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                     ],
                 ),
                 tmp_path / "required-checkpoint.db",
-                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions),
+                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions, code_sandbox_backend=delivered_sandbox),
                 lease_seconds=2,
                 poll_seconds=0.1,
             )
@@ -3496,6 +3503,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                     input_text="请再生成一个 .txt 文件",
                     max_model_calls=3,
                 )
+            retried_sandbox = StaticCodeSandbox([[CodeOutputFile(filename="recovered.txt", content="纠正后交付".encode("utf-8"))]])
             retried_result = await execute_text_run(
                 sessions,
                 retried.id,
@@ -3506,10 +3514,9 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                             content="",
                             tool_calls=[
                                 {
-                                    "name": "create_text_artifact",
+                                    "name": "execute_python",
                                     "args": {
-                                        "filename": "recovered.txt",
-                                        "content": "纠正后交付",
+                                        "code": "open('/output/recovered.txt', 'w').write('纠正后交付')",
                                     },
                                     "id": "retry-call",
                                 },
@@ -3519,7 +3526,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                     ],
                 ),
                 tmp_path / "required-checkpoint.db",
-                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions),
+                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions, code_sandbox_backend=retried_sandbox),
                 lease_seconds=2,
                 poll_seconds=0.1,
             )
@@ -3588,6 +3595,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                     input_text="请生成一个 .docx 文件",
                     max_model_calls=2,
                 )
+            wrong_sandbox = StaticCodeSandbox([[CodeOutputFile(filename="wrong.txt", content="正文".encode("utf-8"))]])
             wrong_result = await execute_text_run(
                 sessions,
                 wrong_format.id,
@@ -3597,10 +3605,9 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                             content="",
                             tool_calls=[
                                 {
-                                    "name": "create_text_artifact",
+                                    "name": "execute_python",
                                     "args": {
-                                        "filename": "wrong.txt",
-                                        "content": "正文",
+                                        "code": "open('/output/wrong.txt', 'w').write('正文')",
                                     },
                                     "id": "wrong-format-call",
                                 },
@@ -3610,7 +3617,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                     ],
                 ),
                 tmp_path / "wrong-format-checkpoint.db",
-                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions),
+                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions, code_sandbox_backend=wrong_sandbox),
                 lease_seconds=2,
                 poll_seconds=0.1,
             )
@@ -3626,49 +3633,26 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
 
 
 @pytest.mark.parametrize(
-    ("tool_name", "filename", "arguments", "media_type"),
+    ("filename", "builder", "media_type"),
     [
         (
-            "create_document_artifact",
             "总结.docx",
-            {
-                "content": "# 总结\n\n夷陵之战。",
-            },
+            lambda: build_docx_bytes("# 总结\n\n夷陵之战。"),
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         ),
         (
-            "create_document_artifact",
             "总结.pdf",
-            {
-                "content": "# 总结\n\n夷陵之战。",
-            },
+            lambda: build_pdf_bytes("# 总结\n\n夷陵之战。"),
             "application/pdf",
         ),
         (
-            "create_spreadsheet_artifact",
             "统计.xlsx",
-            {
-                "sheets": [
-                    {
-                        "name": "汇总",
-                        "rows": [["事件", "年份"], ["夷陵之战", 222]],
-                    },
-                ],
-            },
+            lambda: build_xlsx_bytes([("汇总", [["事件", "年份"], ["夷陵之战", 222]])]),
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         ),
         (
-            "create_presentation_artifact",
             "汇报.pptx",
-            {
-                "slides": [
-                    {
-                        "title": "项目概览",
-                        "bullets": ["已支持真实演示文稿"],
-                        "notes": "演讲者备注",
-                    },
-                ],
-            },
+            lambda: build_pptx_bytes([{"title": "项目概览", "bullets": ["已支持真实演示文稿"], "notes": "演讲者备注"}]),
             "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         ),
     ],
@@ -3676,9 +3660,8 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
 def test_model_created_office_file_is_published_with_assistant_message(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    tool_name: str,
     filename: str,
-    arguments: dict,
+    builder: Any,
     media_type: str,
 ) -> None:
     """办公文件生成后经过相同的事务发布、事件和消息引用链路。"""
@@ -3689,7 +3672,7 @@ def test_model_created_office_file_is_published_with_assistant_message(
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         root = tmp_path / "private-artifacts"
         root.mkdir(mode=0o700)
-        monkeypatch.setattr(worker_tools_module, "artifact_root", lambda: root)
+        monkeypatch.setattr(code_execution_tool_module, "artifact_root", lambda: root)
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
@@ -3720,6 +3703,7 @@ def test_model_created_office_file_is_published_with_assistant_message(
                     ),
                 )
                 run = await create_run(db, 1, model_id=1, input_text=f"生成{filename}", max_model_calls=2)
+            office_sandbox = StaticCodeSandbox([[CodeOutputFile(filename=filename, content=builder())]])
             completed = await execute_text_run(
                 sessions,
                 run.id,
@@ -3729,10 +3713,9 @@ def test_model_created_office_file_is_published_with_assistant_message(
                             content="",
                             tool_calls=[
                                 {
-                                    "name": tool_name,
+                                    "name": "execute_python",
                                     "args": {
-                                        "filename": filename,
-                                        **arguments,
+                                        "code": f"print('build {filename}')",
                                     },
                                     "id": "office-call",
                                 },
@@ -3742,7 +3725,7 @@ def test_model_created_office_file_is_published_with_assistant_message(
                     ],
                 ),
                 tmp_path / "office-checkpoint.db",
-                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions),
+                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions, code_sandbox_backend=office_sandbox),
                 lease_seconds=2,
                 poll_seconds=0.1,
             )
@@ -3995,14 +3978,14 @@ def test_output_limit_does_not_execute_tools_or_retry_report(tmp_path: Path, too
         executions = []
 
         @tool
-        async def create_document_artifact(filename: str) -> str:
+        async def execute_python(code: str) -> str:
             """记录工具是否被误执行，不创建真实文档。"""
-            executions.append(filename)
+            executions.append(code)
             return "unused"
 
         async def resolve_tools(db, run):
-            """提供足以触发文件补救的已授权文档工具。"""
-            return [create_document_artifact], {}
+            """提供足以触发文件补救的已授权代码执行工具。"""
+            return [execute_python], {}
 
         try:
             async with engine.begin() as connection:
@@ -4030,9 +4013,9 @@ def test_output_limit_does_not_execute_tools_or_retry_report(tmp_path: Path, too
                 },
                 tool_calls=[
                     {
-                        "name": "create_document_artifact",
+                        "name": "execute_python",
                         "args": {
-                            "filename": "incomplete.docx",
+                            "code": "print('incomplete')",
                         },
                         "id": "truncated-call",
                     },
@@ -4118,9 +4101,9 @@ def test_first_failed_report_retry_can_continue_after_skill_reads(tmp_path: Path
         )
 
         @tool
-        async def create_document_artifact(filename: str) -> str:
+        async def execute_python(code: str) -> str:
             """提供产物补救入口，测试中不得真正执行。"""
-            raise AssertionError("不得重放或执行生成工具")
+            raise AssertionError("不得重放或执行代码沙箱工具")
 
         @tool
         async def list_session_files() -> str:
@@ -4128,8 +4111,8 @@ def test_first_failed_report_retry_can_continue_after_skill_reads(tmp_path: Path
             return "[]"
 
         async def resolve_tools(db, run):
-            """提供已授权的文档生成与只读列表入口。"""
-            return [create_document_artifact, list_session_files], {}
+            """提供已授权的代码执行与只读列表入口。"""
+            return [execute_python, list_session_files], {}
 
         class ContinueModel(ScriptedModel):
             """检查新轮次只接收本次有效输入。"""

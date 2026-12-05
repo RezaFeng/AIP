@@ -22,7 +22,7 @@ from boto3.exceptions import Boto3Error
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import UploadFile
 from loguru import logger
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -478,6 +478,7 @@ async def stage_generated_artifact(
     *,
     template_source: dict | None = None,
     tool_result: dict | None = None,
+    replace_pending: bool = False,
 ) -> Artifact:
     """幂等暂存生成文件，并即时私有发布已确认成功的工具结果。"""
     suffix = Path(filename).suffix.lower()
@@ -508,15 +509,19 @@ async def stage_generated_artifact(
     target_state = ArtifactState.READY if tool_result is not None else ArtifactState.PENDING
     existing = await existing_artifact()
     if existing is not None:
-        if (
-            existing.sha256 != digest
-            or existing.filename != filename
-            or existing.state != target_state
-            or existing.template_source != template_source
-            or existing.tool_result != tool_result
-        ):
+        can_replace = (
+            replace_pending
+            and existing.state == ArtifactState.PENDING
+            and target_state == ArtifactState.PENDING
+            and existing.tool_result is None
+            and tool_result is None
+            and existing.filename == filename
+            and existing.template_source == template_source
+        )
+        if existing.sha256 == digest and existing.filename == filename and existing.state == target_state and existing.template_source == template_source and existing.tool_result == tool_result:
+            return existing
+        if not can_replace:
             raise ArtifactValidationError("同名生成文件内容冲突")
-        return existing
 
     key = uuid4().hex
     temporary = root / f".{key}.tmp"
@@ -534,6 +539,7 @@ async def stage_generated_artifact(
         else:
             os.replace(temporary, storage_path(root, key))
         published_sequence = None
+        replaced_storage_key = None
         async with sessions.begin() as db:
             run = await db.scalar(select(AgentRun).where(AgentRun.id == run_id).with_for_update())
             now = shanghai_now(naive=True)
@@ -546,22 +552,6 @@ async def stage_generated_artifact(
                 or run.lease_expires_at <= now
             ):
                 raise ArtifactValidationError("运行授权已失效")
-            count = await db.scalar(
-                select(func.count(Artifact.id)).where(
-                    Artifact.run_id == run_id,
-                    Artifact.source == ArtifactOrigin.GENERATED,
-                    Artifact.state == ArtifactState.PENDING,
-                ),
-            )
-            if tool_result is None and count >= MAX_FILES:
-                raise ArtifactValidationError("单轮生成文件超过数量限制")
-            if tool_result is not None:
-                if not await can_access_run_agent(db, run.agent_id, owner_id) or not await can_access_result_source(db, run_id, owner_id, tool_result):
-                    raise ArtifactValidationError("结果来源授权已失效")
-                count = await db.scalar(select(func.count(Artifact.id)).where(Artifact.run_id == run_id, Artifact.tool_result.is_not(None)))
-                if count >= get_config().MCP_RESULT_MAX_PER_RUN or get_config().ARTIFACT_RETENTION_DAYS < 1:
-                    raise ArtifactValidationError("本轮结果数量或保留期限配置不允许继续保存")
-            await enforce_owner_quota(db, owner_id, add_count=1, add_bytes=len(data))
             reads = (
                 await db.scalars(
                     select(RunArtifactRead.source_artifact_id)
@@ -570,28 +560,71 @@ async def stage_generated_artifact(
                 )
             ).all()
             source_ids = list(dict.fromkeys(reads))
-            artifact = Artifact(
-                id=str(uuid4()),
-                owner_id=owner_id,
-                run_id=run_id,
-                publication_key=publication_key,
-                filename=filename,
-                media_type=media_type,
-                byte_size=len(data),
-                sha256=digest,
-                storage_key=key,
-                template_source=template_source,
-                tool_result=tool_result,
-                source=ArtifactOrigin.GENERATED,
-                state=target_state,
-                expires_at=now + (timedelta(days=get_config().ARTIFACT_RETENTION_DAYS) if tool_result is not None else timedelta(hours=1)),
-                is_deleted=0,
-                status=1,
+            current_existing = (
+                await db.scalar(select(Artifact).where(Artifact.run_id == run_id, Artifact.publication_key == publication_key).with_for_update())
+                if replace_pending and tool_result is None
+                else None
             )
-            db.add(artifact)
-            await db.flush()
+            if current_existing is not None:
+                if (
+                    current_existing.owner_id != owner_id
+                    or current_existing.state != ArtifactState.PENDING
+                    or current_existing.tool_result is not None
+                    or current_existing.template_source != template_source
+                    or current_existing.filename != filename
+                    or current_existing.is_deleted != 0
+                    or current_existing.status != 1
+                ):
+                    raise ArtifactValidationError("同名生成文件内容冲突")
+                delta_bytes = len(data) - current_existing.byte_size
+                if delta_bytes > 0:
+                    await enforce_owner_quota(db, owner_id, add_count=0, add_bytes=delta_bytes)
+                replaced_storage_key = current_existing.storage_key
+                current_existing.media_type = media_type
+                current_existing.byte_size = len(data)
+                current_existing.sha256 = digest
+                current_existing.storage_key = key
+                current_existing.expires_at = now + timedelta(hours=1)
+                await db.execute(delete(ArtifactSource).where(ArtifactSource.target_artifact_id == current_existing.id))
+                artifact = current_existing
+            else:
+                count = await db.scalar(
+                    select(func.count(Artifact.id)).where(
+                        Artifact.run_id == run_id,
+                        Artifact.source == ArtifactOrigin.GENERATED,
+                        Artifact.state == ArtifactState.PENDING,
+                    ),
+                )
+                if tool_result is None and count >= MAX_FILES:
+                    raise ArtifactValidationError("单轮生成文件超过数量限制")
+                if tool_result is not None:
+                    if not await can_access_run_agent(db, run.agent_id, owner_id) or not await can_access_result_source(db, run_id, owner_id, tool_result):
+                        raise ArtifactValidationError("结果来源授权已失效")
+                    count = await db.scalar(select(func.count(Artifact.id)).where(Artifact.run_id == run_id, Artifact.tool_result.is_not(None)))
+                    if count >= get_config().MCP_RESULT_MAX_PER_RUN or get_config().ARTIFACT_RETENTION_DAYS < 1:
+                        raise ArtifactValidationError("本轮结果数量或保留期限配置不允许继续保存")
+                await enforce_owner_quota(db, owner_id, add_count=1, add_bytes=len(data))
+                artifact = Artifact(
+                    id=str(uuid4()),
+                    owner_id=owner_id,
+                    run_id=run_id,
+                    publication_key=publication_key,
+                    filename=filename,
+                    media_type=media_type,
+                    byte_size=len(data),
+                    sha256=digest,
+                    storage_key=key,
+                    template_source=template_source,
+                    tool_result=tool_result,
+                    source=ArtifactOrigin.GENERATED,
+                    state=target_state,
+                    expires_at=now + (timedelta(days=get_config().ARTIFACT_RETENTION_DAYS) if tool_result is not None else timedelta(hours=1)),
+                    is_deleted=0,
+                    status=1,
+                )
+                db.add(artifact)
+                await db.flush()
             if tool_result is not None:
-                # 行锁保护生产数据库的数量预算；版本竞争也约束 SQLite 和并行心跳。
                 updated = await db.execute(
                     update(AgentRun)
                     .where(
@@ -623,6 +656,8 @@ async def stage_generated_artifact(
                     for position, source_id in enumerate(source_ids)
                 ],
             )
+        if replaced_storage_key is not None and replaced_storage_key != key:
+            await _cleanup_uncommitted_blob(root, replaced_storage_key, remote_attempted=using_s3())
         if published_sequence is not None:
             await notify_run_event(run_id, published_sequence)
         return artifact

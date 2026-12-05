@@ -34,7 +34,7 @@ from app.models.artifact import Artifact
 from app.models.base import Base
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
-from app.services.artifact_renderers import ArtifactSheet, render_document_artifact, render_spreadsheet_artifact
+from tests.artifact_fixtures import build_docx_bytes, build_pdf_bytes, build_xlsx_bytes
 from app.services.artifact_store import publish_pending_answers
 from app.services.run_dispatcher import dispatch_next_run
 from app.services import runtime_adapter as runtime_adapter_module
@@ -250,7 +250,6 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
         monkeypatch.setattr(artifact_api, "artifact_root", lambda: artifact_root)
         monkeypatch.setattr(message_attachments_module, "artifact_root", lambda: artifact_root)
         monkeypatch.setattr(session_files_module, "artifact_root", lambda: artifact_root)
-        monkeypatch.setattr(worker_tools_module, "artifact_root", lambda: artifact_root)
         SessionModel.seen_inputs.clear()
         SessionModel.seen_tool_results.clear()
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'sessions.db'}")
@@ -478,12 +477,12 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                         "/api/v1/artifacts/uploads",
                         headers=alice,
                         files=[
-                            ("files", ("source.pdf", render_document_artifact("source.pdf", "# PDF资料\n赤壁"), "application/pdf")),
+                            ("files", ("source.pdf", build_pdf_bytes("# PDF资料\n赤壁"), "application/pdf")),
                             (
                                 "files",
                                 (
                                     "source.docx",
-                                    render_document_artifact("source.docx", "# DOCX资料\n夷陵"),
+                                    build_docx_bytes("# DOCX资料\n夷陵"),
                                     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                                 ),
                             ),
@@ -491,7 +490,7 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                                 "files",
                                 (
                                     "source.xlsx",
-                                    render_spreadsheet_artifact([ArtifactSheet(name="数据表", rows=[["战役", "年份"], ["夷陵之战", 222]])]),
+                                    build_xlsx_bytes([("数据表", [["战役", "年份"], ["夷陵之战", 222]])]),
                                     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                 ),
                             ),

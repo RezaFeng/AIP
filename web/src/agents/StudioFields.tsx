@@ -133,6 +133,14 @@ export default function StudioFields({ agent, draft, limits, section, form, dire
       </details>}
     </StudioSectionPanel>
     <StudioSectionPanel name="tools" current={section}>
+        <Form.Item
+          name="builtin_capabilities"
+          label="代码执行"
+          getValueProps={(value?: string[]) => ({ checked: Array.isArray(value) && value.includes("code_execution") })}
+          getValueFromEvent={(checked: boolean) => (checked ? ["code_execution"] : [])}
+        >
+          <Switch />
+        </Form.Item>
         <Space wrap>
           <Button size="small" loading={toolDirectory.loading} onClick={() => void toolDirectory.refresh()}>刷新工具状态</Button>
           <Typography.Text type="secondary">{toolDirectory.loading ? "正在核对工具状态…" : `目录查询时间：${checkedTime(toolDirectory.loadedAt)}`}</Typography.Text>

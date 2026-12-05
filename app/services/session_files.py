@@ -4,6 +4,7 @@
 import asyncio
 import hashlib
 import json
+from collections.abc import Set as AbstractSet
 
 from langchain_core.tools import BaseTool, ToolException, tool
 from sqlalchemy import or_, select
@@ -116,20 +117,29 @@ async def _list_scoped_session_files(db: AsyncSession, run: AgentRun, context: T
     return ordered[:limit]
 
 
-async def _find_readable_session_file(db: AsyncSession, run: AgentRun, context: ToolContext, artifact_id: str) -> Artifact | None:
+async def find_readable_session_file(
+    db: AsyncSession,
+    run: AgentRun,
+    context: ToolContext,
+    artifact_id: str,
+    *,
+    media_types: AbstractSet[str] | None = GENERATED_CONTEXT_MEDIA_TYPES,
+    max_bytes: int | None = None,
+) -> Artifact | None:
     """在当前作用域内重新鉴权并返回可读会话文件（涵盖生成产物与上传附件）。"""
     scope = await session_file_run_scope(db, run)
     now = shanghai_now(naive=True)
-    common = (
+    common = [
         Artifact.id == artifact_id,
         Artifact.owner_id == context.owner_id,
         Artifact.state == ArtifactState.READY,
         Artifact.status == 1,
         Artifact.is_deleted == 0,
-        Artifact.media_type.in_(GENERATED_CONTEXT_MEDIA_TYPES),
-        Artifact.byte_size <= artifact_read_max_bytes(),
+        Artifact.byte_size <= (artifact_read_max_bytes() if max_bytes is None else max_bytes),
         or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
-    )
+    ]
+    if media_types is not None:
+        common.append(Artifact.media_type.in_(media_types))
     generated = await db.scalar(
         select(Artifact)
         .join(AgentRun, Artifact.run_id == AgentRun.id)
@@ -210,7 +220,7 @@ def read_session_file_tool(context: ToolContext) -> BaseTool:
             raise ToolException("offset 须为非负整数且 max_chars 须在 1 至 16000 之间")
         async with context.sessions() as db:
             run = await context.require_active(db, enabled=lambda current: current.id == context.run_id)
-            item = await _find_readable_session_file(db, run, context, artifact_id)
+            item = await find_readable_session_file(db, run, context, artifact_id)
             if item is None:
                 raise ToolException(
                     json.dumps(
@@ -239,7 +249,7 @@ def read_session_file_tool(context: ToolContext) -> BaseTool:
         has_more = end_offset < len(extracted)
         async with context.sessions.begin() as db:
             run = await context.require_active(db, enabled=lambda current: current.id == context.run_id)
-            verified = await _find_readable_session_file(db, run, context, artifact_id)
+            verified = await find_readable_session_file(db, run, context, artifact_id)
             if verified is None:
                 raise ValueError("文件不可读取")
             already_recorded = await db.scalar(

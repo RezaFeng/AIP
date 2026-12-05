@@ -1407,16 +1407,8 @@ async def prepare_run_context(
             workspace_thread_id = None
             if run.agent_id is None and run.session_id is None:
                 workspace_thread_id = await db.scalar(select(WorkspaceDispatch.thread_id).where(WorkspaceDispatch.fallback_run_id == run.id))
-            enforce_artifact = run.session_id is not None or (
-                workspace_thread_id is not None
-                and catalog_model is not None
-                and ModelCapability.TOOLS in (catalog_model.verified_capabilities or [])
-            )
             knowledge_question = input_text
             strict_knowledge = run.agent_knowledge_mode == KnowledgeAnswerMode.KNOWLEDGE_ONLY
-            required_artifact_suffixes = requested_artifact_suffixes(input_text) if enforce_artifact else None
-            if required_report_ids:
-                required_artifact_suffixes = (required_artifact_suffixes or frozenset()) | {".docx"}
             image_blocks: list[dict] = []
             context_messages: list[BaseMessage] = []
             try:
@@ -1461,6 +1453,13 @@ async def prepare_run_context(
             if isinstance(resolved_tools, str):
                 return await fail_run(db, run_id, lease_token, resolved_tools)
             tools, interrupt_on, deferred_tools, aliases, extra = resolved_tools
+            enforce_artifact = bool(required_report_ids) or (
+                (run.session_id is not None or workspace_thread_id is not None)
+                and any(tool.name == "execute_python" for tool in tools)
+            )
+            required_artifact_suffixes = requested_artifact_suffixes(input_text) if enforce_artifact else None
+            if required_report_ids:
+                required_artifact_suffixes = (required_artifact_suffixes or frozenset()) | {".docx"}
             catalog = extra["catalog"]
             tool_specs = extra["tool_specs"]
             skill_allowed_tools = _compute_skill_allowed_tools(skill_files, tools, aliases, extra["available_tools"])

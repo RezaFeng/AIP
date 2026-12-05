@@ -14,7 +14,7 @@
 
 会话支持上传 `.pptx` 并勾选「供模型读取」。服务端按实际幻灯片顺序提取可见文字、表格行列和演讲者备注，保留页码与标题，明确区分正文和备注；隐藏页、隐藏对象不进入模型上下文。图片、图表、动画和嵌入对象不作语义识别，不加载外链或执行宏。当前只支持 `.pptx`，不接受旧二进制 `.ppt` 或宏格式 `.pptm`；空文件、损坏文件、超出解析及上下文预算的文件会明确报错。解析最多 200 页，提取内容和元数据仍受本轮附件总预算约束。
 
-具备已验证工具调用能力的模型可通过内置 `create_presentation_artifact` 生成真实、可编辑的 `.pptx`，无需开启脚本沙箱。工具接收文件名及按页排列的 `slides`，每页包含 `title` 和可选 `content`、`bullets`、`table`、`notes`，使用 16:9 版式、中文文字和可编辑表格；备注保存到 PowerPoint 备注区。最多 50 页、正文及结构总量 100000 字符，表格最多 6 列、10 行；单页内容过密时要求模型拆页或把说明放入备注，不静默裁掉内容。
+具备已验证工具调用能力且启用 `BuiltinCapability.CODE_EXECUTION`（配置 `CODE_SANDBOX_ENABLED`）时，模型通过内置 `execute_python` 在无网络只读容器（镜像定义见 [Dockerfile.code-sandbox](../Dockerfile.code-sandbox)，输入自动挂载至只读 `/input/`，产出采集自 `/output/`）编写 Python 代码生成真实、可编辑的 `.pptx`、`.docx`、`.xlsx`、`.pdf`、图表或文本文件；工具入口与血缘记录见 [code_execution_tool.py](../app/services/code_execution_tool.py)。
 
 例如，让 Agent 执行：
 

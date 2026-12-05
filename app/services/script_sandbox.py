@@ -48,17 +48,32 @@ class SandboxConfigurationError(ValueError):
     """表示可向 Tool 所有者公开的依赖或镜像配置问题。"""
 
 
+async def read_bounded_stream(stream: asyncio.StreamReader, *, max_bytes: int = MAX_OUTPUT_BYTES, truncate: bool = False) -> tuple[bytes, bool]:
+    """读取容器输出流；默认超过上限立即中止，truncate=True 时丢弃多余字节并标记截断。"""
+    result = bytearray()
+    truncated = False
+    while chunk := await stream.read(4096):
+        if len(result) < max_bytes:
+            remaining = max_bytes - len(result)
+            result.extend(chunk[:remaining])
+            if len(chunk) > remaining:
+                if not truncate:
+                    raise SandboxExecutionError(RunCallFailure.RESPONSE_LIMIT, "脚本输出超过 64 KiB")
+                truncated = True
+        elif not truncate:
+            raise SandboxExecutionError(RunCallFailure.RESPONSE_LIMIT, "脚本输出超过 64 KiB")
+        else:
+            truncated = True
+    return bytes(result), truncated
+
+
 async def _read_bounded(stream: asyncio.StreamReader) -> bytes:
     """读取受限输出，超过上限立即中止调用。"""
-    result = bytearray()
-    while chunk := await stream.read(4096):
-        result.extend(chunk)
-        if len(result) > MAX_OUTPUT_BYTES:
-            raise SandboxExecutionError(RunCallFailure.RESPONSE_LIMIT, "脚本输出超过 64 KiB")
-    return bytes(result)
+    data, _ = await read_bounded_stream(stream, max_bytes=MAX_OUTPUT_BYTES, truncate=False)
+    return data
 
 
-async def _remove_container(name: str) -> None:
+async def remove_container(name: str) -> None:
     """在超时或取消后强制移除本次容器。"""
     try:
         cleanup = await asyncio.create_subprocess_exec("docker", "rm", "-f", name, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
@@ -71,7 +86,7 @@ async def _remove_container(name: str) -> None:
         await cleanup.wait()
 
 
-async def _was_oom_killed(name: str) -> bool:
+async def was_oom_killed(name: str) -> bool:
     """只读取 Docker 的内存终止标记，未知状态不推断为内存不足。"""
     try:
         process = await asyncio.create_subprocess_exec(
@@ -228,7 +243,7 @@ async def _execute_container_script(
         ]
         output, errors, _ = await asyncio.wait_for(asyncio.gather(*readers), timeout=timeout_seconds)
         if process.returncode != 0:
-            if process.returncode == 137 and await _was_oom_killed(container_name):
+            if process.returncode == 137 and await was_oom_killed(container_name):
                 raise SandboxExecutionError(RunCallFailure.MEMORY_LIMIT, "脚本执行失败：超过沙箱内存上限，请减少数据量或联系管理员调整额度")
             missing = re.search(rb"ModuleNotFoundError: No module named '([a-zA-Z0-9_.]+)'", errors)
             if missing:
@@ -255,7 +270,7 @@ async def _execute_container_script(
             raise SandboxExecutionError(RunCallFailure.INVALID_OUTPUT, "脚本必须输出一个 JSON 值") from exc
         return json.dumps(result, ensure_ascii=False)
     finally:
-        await _remove_container(container_name)
+        await remove_container(container_name)
         if process.returncode is None:
             process.kill()
             await process.wait()

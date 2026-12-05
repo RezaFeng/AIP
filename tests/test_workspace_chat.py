@@ -251,8 +251,10 @@ def test_workspace_sales_spreadsheet_tool(tmp_path, monkeypatch):
     from openpyxl import load_workbook
 
     from app.core.config import get_config
+    from app.services.code_sandbox import CodeOutputFile
     from app.services.run_executor import execute_text_run
     from app.services.worker_tools import make_worker_tool_resolver
+    from tests.artifact_fixtures import StaticCodeSandbox, build_xlsx_bytes
     from tests.test_knowledge import KnowledgeModel
 
     monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
@@ -260,15 +262,12 @@ def test_workspace_sales_spreadsheet_tool(tmp_path, monkeypatch):
     async def exercise():
         """只替换供应商回复，其余走工作区正式 API 和文件存储。"""
         async with environment(tmp_path) as (sessions, client, headers):
-            sheet = {
-                "name": "本月",
-                "rows": [["部门", "销售额"], ["A销售部门", 1200]],
-            }
+            xlsx_bytes = build_xlsx_bytes([("本月", [["部门", "销售额"], ["A销售部门", 1200]])])
+            sandbox = StaticCodeSandbox([[CodeOutputFile(filename="销售月报.xlsx", content=xlsx_bytes)]])
             call = {
-                "name": "create_spreadsheet_artifact",
+                "name": "execute_python",
                 "args": {
-                    "filename": "销售月报.xlsx",
-                    "sheets": [sheet],
+                    "code": "print('build 销售月报.xlsx')",
                 },
                 "id": str(uuid4()),
             }
@@ -277,10 +276,16 @@ def test_workspace_sales_spreadsheet_tool(tmp_path, monkeypatch):
             response = await client.post(url + "/dispatch", headers=headers, json=task())
             assert response.status_code == 201, response.text
             turn = (await client.get(url, headers=headers)).json()["data"]["turns"][0]
-            run = await execute_text_run(sessions, turn["run_id"], model, tmp_path / "checkpoint.db", resolve_tools=make_worker_tool_resolver(sessions))
+            run = await execute_text_run(
+                sessions,
+                turn["run_id"],
+                model,
+                tmp_path / "checkpoint.db",
+                resolve_tools=make_worker_tool_resolver(sessions, code_sandbox_backend=sandbox),
+            )
             assert run.state == RunState.COMPLETED, run.failure_code
             stream_resp = await client.get(f"/api/v1/runs/{turn['run_id']}/stream", headers=headers)
-            assert stream_resp.status_code == 200 and "create_spreadsheet_artifact" in stream_resp.text
+            assert stream_resp.status_code == 200 and "execute_python" in stream_resp.text
             history = (await client.get(f"/api/v1/agents/1/ag-ui/threads/{turn['session_id']}", headers=headers)).json()["data"]
             files = [file for item in history["messageDetails"].values() for file in item["artifacts"]]
             assert [file["filename"] for file in files] == ["销售月报.xlsx"]
@@ -516,13 +521,21 @@ def test_auto_chat_with_model_switch_history_and_file(tmp_path, monkeypatch):
             assert submitted.status_code == 201, submitted.text
             turns = (await client.get(url, headers=headers)).json()["data"]["turns"]
             assert [item["model_id"] for item in turns] == [1, 2]
+            from app.services.code_sandbox import CodeOutputFile
+            from tests.artifact_fixtures import StaticCodeSandbox, build_xlsx_bytes
+
+            dialog_xlsx = build_xlsx_bytes([("问答", [["问题", "在吗？"], ["回答", "在的，随时可以聊天。"]])])
+            file_tools = make_worker_tool_resolver(
+                sessions,
+                code_sandbox_backend=StaticCodeSandbox([[CodeOutputFile(filename="对话.xlsx", content=dialog_xlsx)]]),
+            )
             call = {
-                "name": "create_spreadsheet_artifact",
+                "name": "execute_python",
                 "id": str(uuid4()),
-                "args": dict(filename="对话.xlsx", sheets=[dict(name="问答", rows=[["问题", "在吗？"], ["回答", "在的，随时可以聊天。"]])]),
+                "args": dict(code="print('build 对话.xlsx')"),
             }
             file_model = FileModel(responses=[AIMessage(content="", tool_calls=[call]), AIMessage(content="已生成问答文件。")])
-            run = await execute_text_run(sessions, turns[-1]["run_id"], file_model, checkpoint, resolve_tools=tools)
+            run = await execute_text_run(sessions, turns[-1]["run_id"], file_model, checkpoint, resolve_tools=file_tools)
             assert run.state == RunState.COMPLETED, run.failure_code
             history = await client.get(f"/api/v1/runs/{run.id}/messages", headers=headers)
             files = history.json()["data"][-1]["artifacts"]

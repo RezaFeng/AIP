@@ -638,7 +638,7 @@ def test_can_rewind_failed_run_ignores_task_list_events(tmp_path: Path) -> None:
                     claimed_write.lease_token,
                     RunEventType.TOOL_STARTED,
                     w_id,
-                    "create_text_artifact",
+                    "user_tool_1_write",
                 )
                 await append_tool_event(
                     db,
@@ -646,7 +646,7 @@ def test_can_rewind_failed_run_ignores_task_list_events(tmp_path: Path) -> None:
                     claimed_write.lease_token,
                     RunEventType.TOOL_COMPLETED,
                     w_id,
-                    "create_text_artifact",
+                    "user_tool_1_write",
                 )
                 failed_write = await fail_run(db, claimed_write.id, claimed_write.lease_token, "model_error")
                 assert await can_rewind_failed_run(db, failed_write) is False

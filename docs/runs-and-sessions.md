@@ -30,12 +30,9 @@ Worker 从业务库领取排队 Run，并在有效租约内调用 DeepAgents。�
 
 具备已验证工具能力的模型可调用 `list_session_files` 查看本会话及当前授权工作区交接范围的可用文件，再用 `read_session_file(artifact_id, offset=0, max_chars=8000)` 分页读取历史上传附件或已生成产物正文（实现见 [session_files.py](../app/services/session_files.py)）。读取 ID 不属于当前作用域时返回 `status=error`、`error=generated_artifact_unavailable` 的可修正提示，拒绝读取不登记产物来源。读取时再次核对当前 Run 租约、用户、会话、可见性、状态、期限、大小和 SHA-256。工具结果属于模型内部上下文，不写入公开消息或 SSE，但可能保留在检查点中；删除源文件不会自动清除已有检查点内容。
 
-| 模型生成工具 | 产物格式 | 输入与边界 |
+| 模型生成工具 | 产物格式 | 实现与边界 |
 | --- | --- | --- |
-| `create_text_artifact` | `.txt`、`.md`、`.html`、`.json`、`.csv` | TXT/Markdown 保留 UTF-8 正文；HTML 由 Markdown 转换并清洗活动标签；JSON 解析后保存；CSV 限制行列并把公式样式的单元格转为文本。 |
-| `create_document_artifact` | `.docx`、`.pdf` | 从 Markdown 风格正文生成标题、段落和列表；输出后重新打开校验。当前不保留复杂表格、图片、模板或精细分页。 |
-| `create_spreadsheet_artifact` | `.xlsx` | 模型提供有名称和二维 `rows` 的工作表，最多 5 表、每表 1000 行、总计 10000 个单元格；字符串不作为公式执行，保存后重新打开校验。 |
-| `create_presentation_artifact` | `.pptx` | 结构化标题、正文、要点、表格和演讲者备注生成真实可编辑的 16:9 演示文稿，最多 50 页；过密内容要求拆页，不用 DOCX 替代，详见 [PowerPoint 支持](artifacts.md#对话中的-powerpoint-演示文稿)。 |
+| `execute_python` | `.txt`、`.md`、`.html`、`.json`、`.csv`、`.png`、`.jpg`、`.docx`、`.xlsx`、`.pptx`、`.pdf` 等平台支持格式 | 见 [code_sandbox.py](../app/services/code_sandbox.py) 与 [code_execution_tool.py](../app/services/code_execution_tool.py)；由 `CODE_SANDBOX_ENABLED`、`AgentRun.agent_builtin_capabilities`（`BuiltinCapability.CODE_EXECUTION`）与模型工具能力门控，自动只读挂载 `/input/` 并采集 `/output/`（同名 `PENDING` 原位覆盖），内置常用数据科学、办公套件与公文中文字体，PPT/PPTX 需求仍须交付真实 `.pptx`（见 [PowerPoint 支持](artifacts.md#对话中的-powerpoint-演示文稿)）。 |
 | `render_skill_document` | `.docx` | 按本轮固定 Skill 版本的模板及独立字段契约渲染；有多个模板时必须指定 `template_name`。适用流程、模板发布和版本规则见[对话附件与 Skill 固定模板产物](skills.md#对话附件与-skill-固定模板产物)。 |
 
 生成产物单文件最多 10 MiB、每轮最多 5 个；HTML 下载使用附件方式，不作为站内可信页面执行。Agent 会话中，用户明确要求生成或导出文件时，worker 在完成前核对本轮模型工具暂存的产物；若指定 TXT、Markdown、HTML、JSON、CSV、DOCX、PDF、XLSX 或 PPTX，还会核对格式。首次只有文字且剩余预算足以调用生成工具并回复时，运行时在同一 Run 内最多补一次内部纠正回合；这会增加模型调用与用量，内部提示只保存在检查点，不成为业务消息。校验前不公开本轮文字增量；最终缺失或格式不符则返回 `failed/artifact_required`，不追加助手最终消息，失败后同一会话仍可继续提交。该判定基于明确的文字指令，不能覆盖所有含糊表达；也不会把 `publish_answer_artifact` 的异步 TXT 回答导出当作模型生成的文件。前端仅在助手消息的 `artifacts` 非空时展示产物，并以授权下载接口确认当前可用性。生成文件的实际类型由服务端校验，不能只依据扩展名展示预览。

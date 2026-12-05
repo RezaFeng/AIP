@@ -198,21 +198,12 @@ async def _has_required_artifacts(db: AsyncSession, run_id: str, owner_id: int, 
 
 def _artifact_retry_tools_available(suffixes: frozenset[str], tools: list[BaseTool]) -> bool:
     """判断当前工具集合能否补救所要求格式的缺失产物。"""
-    by_suffix = {
-        ".txt": "create_text_artifact",
-        ".md": "create_text_artifact",
-        ".html": "create_text_artifact",
-        ".json": "create_text_artifact",
-        ".csv": "create_text_artifact",
-        ".docx": "create_document_artifact",
-        ".pdf": "create_document_artifact",
-        ".xlsx": "create_spreadsheet_artifact",
-        ".pptx": "create_presentation_artifact",
-    }
     available = {tool.name for tool in tools}
-    if not suffixes:
-        return bool(available & set(by_suffix.values()))
-    return {by_suffix[suffix] for suffix in suffixes} <= available
+    if "execute_python" in available:
+        return True
+    if suffixes <= {".docx"} and "render_skill_document" in available:
+        return True
+    return False
 
 
 class ArtifactDeliveryProcessor:
@@ -262,7 +253,8 @@ class ArtifactDeliveryProcessor:
                         "role": MessageRole.USER.value,
                         "content": (
                             "系统内部纠正提示（不是新的用户消息）：上一轮尚未交付满足本轮要求的文件。"
-                            f"请调用文件生成工具交付 {formats} 文件，再给出最终回复；代码块不能代替文件。"
+                            f"请调用 execute_python 将 {formats} 文件写入 /output/（若有固定报告模板则调用 render_skill_document），"
+                            "再给出最终回复；代码块不能代替文件。"
                             + report_hint
                         ),
                     },

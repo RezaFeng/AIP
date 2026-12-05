@@ -1,0 +1,7 @@
+backend : Agg
+font.family : sans-serif
+font.sans-serif : Noto Sans CJK SC, WenQuanYi Zen Hei, WenQuanYi Micro Hei, cwTeXHeiBold, AR PL SungtiL GB, LXGW WenKai, Liberation Sans, DejaVu Sans
+font.serif : AR PL SungtiL GB, cwTeXFangSong, LXGW WenKai, Noto Serif CJK SC, Liberation Serif, DejaVu Serif
+axes.unicode_minus : False
+savefig.dpi : 150
+savefig.bbox : tight

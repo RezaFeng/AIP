@@ -18,4 +18,6 @@ def effective_tool_timeout(agent_timeout: int, *, kind: ToolKind | None = None, 
         return min(agent_timeout, config.SCRIPT_EXECUTION_TIMEOUT_SECONDS)
     if tool_name in {"search_knowledge_base", "read_knowledge_context"}:
         return min(agent_timeout, config.KNOWLEDGE_SEARCH_TIMEOUT_SECONDS)
+    if tool_name == "execute_python":
+        return min(agent_timeout, config.CODE_SANDBOX_TIMEOUT_SECONDS)
     return agent_timeout

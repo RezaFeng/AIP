@@ -19,6 +19,8 @@ export type KnowledgeAnswerMode = "auto" | "knowledge_only";
 
 export type ModelThinkingMode = "auto" | "enabled" | "disabled";
 
+export type BuiltinCapability = "code_execution";
+
 export type Agent = {
   id: number;
   name: string;
@@ -41,6 +43,7 @@ export type Agent = {
   max_estimated_cost: string | null;
   enabled: boolean;
   version: number;
+  builtin_capabilities?: BuiltinCapability[];
   skill_ids: number[];
   tool_ids: number[];
   mcp_connections?: AgentMcpConnection[];
@@ -322,6 +325,7 @@ export type AgentDraft = {
   max_total_tokens?: number | null;
   max_estimated_cost?: string | null;
   enabled: boolean;
+  builtin_capabilities?: BuiltinCapability[];
   skill_ids?: number[];
   tool_ids?: number[];
   mcp_connections?: AgentMcpConnection[];

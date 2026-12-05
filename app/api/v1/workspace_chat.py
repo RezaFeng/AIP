@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.services.session_runs import check_context_files, save_run_attachments, uploaded_artifacts
 from app.services.skills import snapshot_run_skills
 from app.core.config import get_config
-from app.core.enums import ApprovalDecision, ModelCapability, RunState, SessionApprovalScope, WorkspaceCoordination, WorkspaceExecution, WorkspaceMode
+from app.core.enums import ApprovalDecision, BuiltinCapability, ModelCapability, RunState, SessionApprovalScope, WorkspaceCoordination, WorkspaceExecution, WorkspaceMode
 from app.schemas.agent_session import ArtifactId
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
@@ -1023,11 +1023,13 @@ async def create_fallback_run(db: AsyncSession, thread: WorkspaceThread, body: D
     artifacts = await uploaded_artifacts(db, thread.owner_id, body.artifact_ids)
     if artifacts:
         await check_context_files(artifacts, context_ids, model)
+    has_tools = ModelCapability.TOOLS in (model.verified_capabilities or [])
     run = await create_run(
         db,
         thread.owner_id,
         model_id=model.id,
         input_text=body.message,
+        agent_builtin_capabilities=[BuiltinCapability.CODE_EXECUTION.value] if (get_config().CODE_SANDBOX_ENABLED and has_tools) else [],
     )
     run.ag_ui_run_id = str(body.request_id)
     if body.skill_ids:

@@ -113,6 +113,8 @@ async def load_run_calls(db: AsyncSession, owner_id: int, run_ids: list[str]) ->
                 kind, name = RunCallKind.MEMORY, "个人记忆检索"
             elif tool_name == TASK_LIST_TOOL_NAME or (event.details or {}).get("call_kind") == RunCallKind.PLAN:
                 kind, name = RunCallKind.PLAN, (event.details or {}).get("display_name") or "任务规划"
+            elif tool_name == "execute_python":
+                kind, name = RunCallKind.TOOL, (event.details or {}).get("display_name") or "Python 代码执行"
             else:
                 kind, name = (
                     RunCallKind.TOOL,

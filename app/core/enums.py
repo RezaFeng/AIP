@@ -810,3 +810,9 @@ class WorkspaceFollowup(StrEnum):
     REQUESTED = "requested"
     DISPATCHED = "dispatched"
     UNRESOLVED = "unresolved"
+
+
+class BuiltinCapability(StrEnum):
+    """Agent 可配置的平台内置能力标识。"""
+
+    CODE_EXECUTION = "code_execution"

@@ -29,7 +29,7 @@ from app.models.artifact import Artifact
 from app.models.base import Base, shanghai_now
 from app.services import artifact_preview as preview_service
 from app.services.artifact_preview import DOCX_MEDIA_TYPE, XLSX_MEDIA_TYPE, build_artifact_preview
-from app.services.artifact_renderers import render_document_artifact
+from tests.artifact_fixtures import build_pdf_bytes
 
 
 def test_text_preview_formats_and_html_isolation() -> None:
@@ -69,7 +69,7 @@ def test_office_and_pdf_preview_preserves_content_order() -> None:
     assert "<h1>差旅报告</h1>" in result.content and "&lt;script&gt;" in result.content
     assert result.content.index("正文") < result.content.index("<table>") < result.content.index("结束")
     assert result.notice and not result.truncated
-    data = render_document_artifact("report.pdf", "# PDF preview\nTravel report body")
+    data = build_pdf_bytes("# PDF preview\nTravel report body")
     result = build_artifact_preview("id", "report.pdf", "application/pdf", data)
     assert "第 1 页" in result.content and "Travel report body" in result.content
     workbook = Workbook()

@@ -9,11 +9,11 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 
 from app.core.config import get_config
-from app.core.enums import KnowledgeAnswerMode, ModelThinkingMode
+from app.core.enums import BuiltinCapability, KnowledgeAnswerMode, ModelThinkingMode
 from app.schemas.runtime_limits import ModelTimeout, ToolTimeout, OutputTokens
 
 
@@ -83,7 +83,18 @@ class AgentCreateIn(BaseModel):
         examples=["0.010000"],
     )
     enabled: bool = Field(default=True, description="是否启用", examples=[True])
+    builtin_capabilities: list[BuiltinCapability] = Field(
+        default_factory=lambda: [BuiltinCapability.CODE_EXECUTION],
+        description="Agent 启用的平台内置能力列表",
+        examples=[["code_execution"]],
+    )
     skill_ids: list[int] = Field(default_factory=list, description="关联的可见 Skill ID", examples=[[1, 2]])
+
+    @field_validator("builtin_capabilities")
+    @classmethod
+    def _dedupe_capabilities(cls, value: list[BuiltinCapability]) -> list[BuiltinCapability]:
+        """按提交顺序去重内置能力开关。"""
+        return list(dict.fromkeys(value))
     tool_ids: list[int] = Field(default_factory=list, description="直接关联的可见用户 Tool ID", examples=[[1, 2]])
 
     mcp_connections: list[AgentMcpConnectionIn] = Field(default_factory=list, description="按连接选择的已发布工具及固定版本")
@@ -132,7 +143,14 @@ class AgentUpdateIn(BaseModel):
         examples=["0.010000"],
     )
     enabled: bool | None = Field(default=None, description="是否启用", examples=[False])
+    builtin_capabilities: list[BuiltinCapability] | None = Field(default=None, description="替换平台内置能力开关，空列表清除，省略保留", examples=[["code_execution"]])
     skill_ids: list[int] | None = Field(default=None, description="替换关联的 Skill ID 列表", examples=[[1, 2]])
+
+    @field_validator("builtin_capabilities")
+    @classmethod
+    def _dedupe_optional_capabilities(cls, value: list[BuiltinCapability] | None) -> list[BuiltinCapability] | None:
+        """按提交顺序去重更新后的内置能力开关。"""
+        return None if value is None else list(dict.fromkeys(value))
     tool_ids: list[int] | None = Field(default=None, description="替换直接关联的 Tool ID 列表", examples=[[1, 2]])
 
     mcp_connections: list[AgentMcpConnectionIn] | None = Field(default=None, description="替换连接工具选择，空列表清除，省略保留")
@@ -163,6 +181,7 @@ class AgentOut(BaseModel):
     max_total_tokens: int | None = Field(description="每轮上游报告的总 Token 上限", examples=[10000])
     max_estimated_cost: Decimal | None = Field(description="每轮估算成本上限", examples=["0.010000"])
     enabled: bool = Field(description="是否启用", examples=[True])
+    builtin_capabilities: list[BuiltinCapability] = Field(default_factory=list, description="Agent 启用的平台内置能力列表", examples=[["code_execution"]])
     version: int = Field(description="配置版本号", examples=[1])
     skill_ids: list[int] = Field(default_factory=list, description="关联的 Skill ID", examples=[[1, 2]])
     tool_ids: list[int] = Field(default_factory=list, description="直接关联的用户 Tool ID", examples=[[1, 2]])

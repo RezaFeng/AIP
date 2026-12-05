@@ -87,7 +87,7 @@ async def can_rewind_failed_run(db: AsyncSession, failed_run: AgentRun) -> bool:
     if len(calls) != failed_run.tool_call_count:
         return False
     expected_audits = Counter()
-    has_failed_report = False
+    require_no_generated_artifacts = False
     for name, ending in calls.values():
         if name == "list_session_files" or has_skills and name.startswith("skill:"):
             continue
@@ -101,11 +101,13 @@ async def can_rewind_failed_run(db: AsyncSession, failed_run: AgentRun) -> bool:
         }
         if name in safe_reads and ending is not None:
             continue
-        if name in read_tools and ending is not None:
+        if name == "execute_python" and ending is not None:
+            require_no_generated_artifacts = True
+        elif name in read_tools and ending is not None:
             expected_state = ToolInvocationState.COMPLETED if ending == RunEventType.TOOL_COMPLETED else ToolInvocationState.FAILED
             expected_audits[(*read_tools[name], expected_state)] += 1
         elif has_skills and name == "render_skill_document" and ending == RunEventType.TOOL_FAILED:
-            has_failed_report = True
+            require_no_generated_artifacts = True
         else:
             return False
     audits = (await db.scalars(select(ToolInvocation).where(ToolInvocation.run_id == failed_run.id))).all()
@@ -114,7 +116,7 @@ async def can_rewind_failed_run(db: AsyncSession, failed_run: AgentRun) -> bool:
     actual_audits = Counter((item.tool_id, item.tool_version, item.state) for item in audits)
     if actual_audits != expected_audits:
         return False
-    if has_failed_report:
+    if require_no_generated_artifacts:
         artifact = await db.scalar(select(Artifact.id).where(Artifact.run_id == failed_run.id, Artifact.source == ArtifactOrigin.GENERATED).limit(1))
         if artifact is not None:
             return False

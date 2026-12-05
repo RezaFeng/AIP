@@ -190,7 +190,7 @@ def test_thinking_mode_api_snapshot_and_compatibility(tmp_path: Path) -> None:
         ("list_session_files", False, True),
         ("skill:review@v1", True, True),
         ("skill:review@v1", False, False),
-        ("create_document_artifact", True, False),
+        ("render_skill_document", True, False),
         ("execute_script", True, False),
         ("unknown_tool", True, False),
     ],

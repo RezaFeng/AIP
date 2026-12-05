@@ -222,6 +222,16 @@ class BaseConfig(BaseSettings):
     SCRIPT_SANDBOX_TMPFS_MIB: int = Field(default=8, ge=1, le=512, description="单个脚本容器临时目录容量 MiB，计入内存使用", examples=[16])
     SCRIPT_SANDBOX_NOFILE_LIMIT: int = Field(default=256, ge=64, le=65536, description="单个脚本进程打开文件描述符上限", examples=[256])
 
+    CODE_SANDBOX_ENABLED: bool = Field(default=True, description="是否全局允许模型调用内置 execute_python 代码沙箱")
+    CODE_SANDBOX_IMAGE: str = Field(default="y-point-code-sandbox:1", min_length=1, description="内置 Python 代码执行沙箱镜像名称或摘要")
+    CODE_SANDBOX_TIMEOUT_SECONDS: int = Field(default=60, gt=0, le=600, description="单次内置 Python 代码执行时限（秒）")
+    CODE_SANDBOX_MEMORY_MIB: int = Field(default=512, ge=128, le=8192, description="单次代码沙箱内存上限 MiB")
+    CODE_SANDBOX_CPUS: float = Field(default=1.0, gt=0, le=8, description="单次代码沙箱 CPU 配额")
+    CODE_SANDBOX_PIDS_LIMIT: int = Field(default=128, ge=16, le=512, description="单次代码沙箱进程数上限")
+    CODE_SANDBOX_TMPFS_MIB: int = Field(default=64, ge=8, le=1024, description="单次代码沙箱临时工作空间容量 MiB")
+    CODE_SANDBOX_NOFILE_LIMIT: int = Field(default=512, ge=64, le=65536, description="单次代码沙箱打开文件描述符上限")
+    CODE_SANDBOX_MAX_INPUT_BYTES: int = Field(default=50 * 1024 * 1024, ge=1024 * 1024, le=200 * 1024 * 1024, description="单次挂载到 /input 的文件总字节上限")
+
     # MCP配置参数
     MCP_TOOL_SCHEMA_MODE: McpToolSchemaMode = Field(
         default=McpToolSchemaMode.STATIC,

@@ -26,12 +26,13 @@ from app.models.artifact_source import ArtifactSource
 from app.models.base import Base, shanghai_now
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
-from app.services import session_files as session_files_module, worker_tools
-from app.services.artifact_renderers import ArtifactSheet, render_document_artifact, render_spreadsheet_artifact
+from app.services import code_execution_tool as code_execution_tool_module, session_files as session_files_module, worker_tools
 from app.services.artifact_sources import load_read_source_artifact_ids
+from app.services.code_sandbox import CodeOutputFile
 from app.services.message_attachments import load_message_artifacts
 from app.services.run_manager import claim_run, complete_run, create_run, get_owned_messages
 from app.services.worker_tools import make_worker_tool_resolver
+from tests.artifact_fixtures import StaticCodeSandbox, build_docx_bytes, build_pdf_bytes, build_xlsx_bytes
 
 
 def test_generated_artifacts_are_read_on_demand_with_session_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -43,7 +44,7 @@ def test_generated_artifacts_are_read_on_demand_with_session_scope(tmp_path: Pat
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         root = tmp_path / "artifacts"
         root.mkdir(mode=0o700)
-        monkeypatch.setattr(worker_tools, "artifact_root", lambda: root)
+        monkeypatch.setattr(code_execution_tool_module, "artifact_root", lambda: root)
         monkeypatch.setattr(session_files_module, "artifact_root", lambda: root)
         try:
             async with engine.begin() as connection:
@@ -117,18 +118,18 @@ def test_generated_artifacts_are_read_on_demand_with_session_scope(tmp_path: Pat
                 files = [
                     (prior, "notes.md", "text/markdown", b"# First\nReusable notes"),
                     (prior, "page.html", "text/html", b"<p>Visible</p><script>hidden</script>"),
-                    (prior, "report.pdf", "application/pdf", render_document_artifact("report.pdf", "# PDF\nReuse PDF")),
+                    (prior, "report.pdf", "application/pdf", build_pdf_bytes("# PDF\nReuse PDF")),
                     (
                         prior,
                         "draft.docx",
                         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                        render_document_artifact("draft.docx", "# DOCX\nReuse DOCX"),
+                        build_docx_bytes("# DOCX\nReuse DOCX"),
                     ),
                     (
                         prior,
                         "data.xlsx",
                         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        render_spreadsheet_artifact([ArtifactSheet(name="Results", rows=[["Name", "Value"], ["Reuse XLSX", 1]])]),
+                        build_xlsx_bytes([("Results", [["Name", "Value"], ["Reuse XLSX", 1]])]),
                     ),
                     (other, "private.txt", "text/plain", b"Other session secret"),
                 ]
@@ -163,8 +164,9 @@ def test_generated_artifacts_are_read_on_demand_with_session_scope(tmp_path: Pat
                 )
                 await claim_run(db, current.id)
 
+            sandbox = StaticCodeSandbox([[CodeOutputFile(filename="merged.txt", content="合并后的内容".encode("utf-8"))]])
             async with sessions() as db:
-                tools, approvals = await make_worker_tool_resolver(sessions)(db, current)
+                tools, approvals = await make_worker_tool_resolver(sessions, code_sandbox_backend=sandbox)(db, current)
             assert approvals == {}
             by_name = {item.name: item for item in tools}
             listed = json.loads(await by_name["list_session_files"].ainvoke({}))
@@ -202,14 +204,14 @@ def test_generated_artifacts_are_read_on_demand_with_session_scope(tmp_path: Pat
                     "artifact_id": artifact_ids["notes.md"],
                 },
             )
-            generated = json.loads(
-                await by_name["create_text_artifact"].ainvoke(
+            generated_result = json.loads(
+                await by_name["execute_python"].ainvoke(
                     {
-                        "filename": "merged.txt",
-                        "content": "合并后的内容",
+                        "code": "open('/output/merged.txt', 'w').write('合并后的内容')",
                     },
                 ),
             )
+            generated = generated_result["artifacts"][0]
             source_ids = [artifact_ids[filename] for filename in expected]
             async with sessions() as db:
                 assert await load_read_source_artifact_ids(db, 1, [generated["artifact_id"]]) == {

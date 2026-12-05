@@ -143,8 +143,13 @@ async def create_agent(body: AgentCreateIn, actor: Admin = Depends(get_current_a
     if (tools or grouped or knowledge) and ModelCapability.TOOLS not in (model.verified_capabilities or []):
         raise CustomException(status_code=409, custom_code=10005, detail="默认模型尚未通过工具调用能力验证")
     agent = AgentConfig(
-        owner_id=actor.id, **body.model_dump(exclude={"skill_ids", "tool_ids", "mcp_connections", "knowledge_base_ids"}), version=1, is_deleted=0, status=1
+        owner_id=actor.id,
+        **body.model_dump(exclude={"skill_ids", "tool_ids", "mcp_connections", "knowledge_base_ids"}),
+        version=1,
+        is_deleted=0,
+        status=1,
     )
+    agent.builtin_capabilities = [item.value for item in body.builtin_capabilities]
     db.add(agent)
     await db.flush()
     db.add(prompt_record(agent.id, agent.prompt_version, agent.system_prompt, actor.id))
@@ -318,9 +323,12 @@ async def update_agent(agent_id: int, body: AgentUpdateIn, actor: Admin = Depend
         "knowledge_mode",
         "tool_timeout_seconds",
         "enabled",
+        "builtin_capabilities",
     }
     if any(changes.get(name) is None for name in required & changes.keys()):
         raise CustomException(status_code=400, custom_code=10005, detail="必填配置不能为空")
+    if "builtin_capabilities" in changes:
+        changes["builtin_capabilities"] = [item.value for item in body.builtin_capabilities or ()]
     if {"default_model_id", "max_output_tokens", "thinking_mode", "max_estimated_cost"} & changes.keys() or changes.get("enabled") is True:
         model = await _available_text_model(
             db,

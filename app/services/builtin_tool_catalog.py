@@ -84,28 +84,11 @@ BUILTIN_TOOL_CATALOG: tuple[BuiltinToolEntry, ...] = (
         tier="system",
     ),
     BuiltinToolEntry(
-        model_name="create_text_artifact",
-        display_name="生成文本文件",
-        description="生成可下载的 TXT、Markdown、HTML、JSON 或 CSV 文件",
-        tier="system",
-    ),
-    BuiltinToolEntry(
-        model_name="create_document_artifact",
-        display_name="生成文档文件",
-        description="根据 Markdown 正文生成可下载的 DOCX 或 PDF 文件",
-        tier="system",
-    ),
-    BuiltinToolEntry(
-        model_name="create_spreadsheet_artifact",
-        display_name="生成表格工作簿",
-        description="根据工作表数据生成可下载的 XLSX 表格文件",
-        tier="system",
-    ),
-    BuiltinToolEntry(
-        model_name="create_presentation_artifact",
-        display_name="生成演示文稿",
-        description="根据结构化幻灯片定义生成可编辑的 PPTX 演示文稿",
-        tier="system",
+        model_name="execute_python",
+        display_name="Python 代码执行",
+        description="在无网络受限容器中运行 Python 进行数据分析、图表绘制与各类文档产物生成",
+        tier="capability",
+        capability_key="code_execution",
     ),
     BuiltinToolEntry(
         model_name="search_knowledge_base",

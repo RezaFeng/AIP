@@ -60,6 +60,12 @@ class AgentRun(CustomBaseModel):
         server_default=ModelThinkingMode.AUTO,
         comment="提交时模型思考模式快照",
     )
+    agent_builtin_capabilities: Mapped[list[str]] = mapped_column(
+        JSON,
+        nullable=False,
+        default=list,
+        comment="提交时固定的平台内置能力快照",
+    )
     model_timeout_seconds: Mapped[int | None] = mapped_column(
         Integer().evaluates_none(),
         nullable=True,

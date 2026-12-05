@@ -33,11 +33,13 @@ from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.models.skill import RunSkill
 from app.models.skill_template import SkillTemplate
-from app.services import skill_packages as packages, skill_reports, message_attachments, worker_tools
+from app.services import code_execution_tool as code_execution_tool_module, skill_packages as packages, skill_reports, message_attachments, worker_tools
+from app.services.code_sandbox import CodeOutputFile
 from app.api.v1 import artifacts as artifact_api
 from app.services.skills import load_run_skill_files
 from app.services.run_executor import execute_text_run
 from app.services.worker_tools import make_worker_tool_resolver
+from tests.artifact_fixtures import StaticCodeSandbox, build_docx_bytes
 from tests.test_skills import SkillModel, skill_text
 
 SCHEMA = {
@@ -113,7 +115,7 @@ def test_template_review_http_worker_download_chain(tmp_path: Path, monkeypatch:
         """执行完整 HTTP、数据库、worker 工具和产物下载链路。"""
         root = tmp_path / "artifacts"
         root.mkdir(mode=0o700)
-        for module in (artifact_api, packages, skill_reports, message_attachments, worker_tools):
+        for module in (artifact_api, packages, skill_reports, message_attachments):
             monkeypatch.setattr(module, "artifact_root", lambda: root)
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'reports.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -605,10 +607,9 @@ def test_template_review_http_worker_download_chain(tmp_path: Path, monkeypatch:
                             content="",
                             tool_calls=[
                                 {
-                                    "name": "create_document_artifact",
+                                    "name": "execute_python",
                                     "args": {
-                                        "filename": "普通报告.docx",
-                                        "content": "没有使用固定模板",
+                                        "code": "open('/output/普通报告.docx', 'wb').write(b'docx')",
                                     },
                                     "id": "wrong-template",
                                 },
@@ -618,12 +619,16 @@ def test_template_review_http_worker_download_chain(tmp_path: Path, monkeypatch:
                         AIMessage(content="无法按模板交付"),
                     ],
                 )
+                monkeypatch.setattr(code_execution_tool_module, "artifact_root", lambda: root)
+                generic_sandbox = StaticCodeSandbox(
+                    [[CodeOutputFile(filename="普通报告.docx", content=build_docx_bytes("没有使用固定模板"))]],
+                )
                 failed = await execute_text_run(
                     sessions,
                     run2,
                     checkpoint_path=tmp_path / "checkpoints.db",
                     model=generic,
-                    resolve_tools=make_worker_tool_resolver(sessions),
+                    resolve_tools=make_worker_tool_resolver(sessions, code_sandbox_backend=generic_sandbox),
                     lease_seconds=10,
                     poll_seconds=0.2,
                 )
