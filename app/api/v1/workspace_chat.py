@@ -34,9 +34,10 @@ from app.services.workspace_handoff import workspace_history, workspace_run_visi
 from app.services.workspace_hooks import register_workspace_run_hooks
 from app.services.workspace_projection import (
     accessible_agent_ids,
+    resolve_visible_run_ids,
     thread_header,
     workspace_agent_catalog,
-    workspace_snapshot,
+    workspace_continuation_state,
     workspace_thread_snapshot_page,
 )
 from app.api.v1.ag_ui import protocol_conflict, submit_agent_input
@@ -500,18 +501,26 @@ async def continue_workspace_turn(db: AsyncSession, thread: WorkspaceThread, act
     runs = await workspace_runs(db, thread.id, actor.id, turn, lock=True)
     retries = [run for run in runs if run.state != RunState.COMPLETED]
     reuse_ids = list(dict.fromkeys([*plan.get("reused_run_ids", []), *(run.id for run in runs if run.state == RunState.COMPLETED)]))
-    reused = [await db.get(AgentRun, run_id) for run_id in reuse_ids]
-    for run in [*runs, *reused]:
-        if run is None or run.owner_id != actor.id or not await workspace_run_visible(db, run):
+    source_ids = list(plan.get("source_run_ids", []))
+    lookup_ids = list(dict.fromkeys([*reuse_ids, *source_ids]))
+    loaded_runs: dict[str, AgentRun] = {run.id: run for run in runs}
+    missing_ids = [run_id for run_id in lookup_ids if run_id not in loaded_runs]
+    if missing_ids:
+        for fetched in await db.scalars(select(AgentRun).where(AgentRun.id.in_(missing_ids))):
+            loaded_runs[fetched.id] = fetched
+    reused = [loaded_runs.get(run_id) for run_id in reuse_ids]
+    check_runs = [*runs, *reused]
+    visible_ids = await resolve_visible_run_ids(db, actor.id, [run.id for run in check_runs if run is not None] + source_ids)
+    for run in check_runs:
+        if run is None or run.owner_id != actor.id or run.id not in visible_ids:
             raise protocol_conflict("原任务或前序交付的访问权限已变化，请重新提交")
     await ensure_workspace_retry_safe(db, retries)
     if original is None and not retries:
         raise protocol_conflict("原轮次已经结束")
     original_message = original.message if original else (await workspace_retry_input(db, retries[0]))[0]
     ordinary = bool(original and original.fallback_run_id)
-    source_ids = plan.get("source_run_ids", [])
     for source_id in source_ids:
-        if not await workspace_run_visible(db, await db.get(AgentRun, source_id)):
+        if source_id not in visible_ids:
             raise protocol_conflict("原轮次引用的交付权限已变化，请重新提交")
     coordinating = not ordinary and ((original is not None and original.coordination is not None) or len(retries) > 1 or bool(reuse_ids))
     dispatch = WorkspaceDispatch(
@@ -546,8 +555,17 @@ async def continue_workspace_turn(db: AsyncSession, thread: WorkspaceThread, act
             agents[agent.id] = agent
         replacements = {}
         serial = plan.get("execution") == WorkspaceExecution.SEQUENTIAL
+        retry_session_ids = {previous.session_id for previous in retries if previous.session_id is not None}
+        retry_sessions = (
+            {
+                session.id: session
+                for session in await db.scalars(select(AgentSession).where(AgentSession.id.in_(retry_session_ids)))
+            }
+            if retry_session_ids
+            else {}
+        )
         for previous in sorted(retries, key=lambda run: run.workspace_step or 0):
-            session = await db.get(AgentSession, previous.session_id)
+            session = retry_sessions.get(previous.session_id) if previous.session_id is not None else None
             if session is None or session.is_deleted:
                 raise protocol_conflict("原任务的会话已不可用")
             text, attachments, context = await workspace_retry_input(db, previous)
@@ -602,14 +620,14 @@ async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(ge
     source_ids_for_continue = None
     if body.resume_turn is not None and not continuing:
         raise protocol_conflict("继续原轮次时请使用「继续执行」")
+    recent: list[dict] | None = None
     if continuing:
-        snapshot = await workspace_snapshot(db, thread, actor.id)
-        if snapshot["active_turn"] is not None:
-            focus = snapshot["active_turn"]
-            approvals = any(item["turn"] == focus and item["state"] == RunState.WAITING_FOR_APPROVAL for item in snapshot["turns"])
-            notice = "本轮有待审批事项，请在任务卡片处理。" if approvals else "已定位当前轮次，可查看最新进度。"
+        state = await workspace_continuation_state(db, thread, actor.id)
+        if state["active_turn"] is not None:
+            focus = state["active_turn"]
+            notice = "本轮有待审批事项，请在任务卡片处理。" if state["active_has_approval"] else "已定位当前轮次，可查看最新进度。"
             return api_response(data=dict(focus_turn=focus, notice=notice))
-        targets = snapshot["continuable_turns"]
+        targets = state["continuable_turns"]
         if body.resume_turn is not None:
             if body.resume_turn not in targets:
                 raise protocol_conflict("该轮次已继续或当前无法继续，请刷新后查看")
@@ -618,11 +636,9 @@ async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(ge
             return api_response(data=dict(question="有多个未完成的轮次，请展开对应轮次并选择「继续执行」。", continuation_options=targets))
         if targets:
             return await continue_workspace_turn(db, thread, actor, body, fingerprint, targets[0])
-        history = await workspace_history(db, thread_id, actor.id, body.expected_version, limit=3)
-        latest_model_turn = max(
-            (item["turn"] for item in snapshot["turns"] if item["agent_id"] is None and item["state"] == RunState.COMPLETED),
-            default=0,
-        )
+        recent = await workspace_history(db, thread_id, actor.id, body.expected_version)
+        history = recent[:3]
+        latest_model_turn = state["latest_completed_model_turn"]
         if not history and not latest_model_turn:
             return api_response(data=dict(question="当前主对话没有可继续的任务或对话，请补充想继续的内容。"))
         latest_agent_turn = max((item["turn"] for item in history), default=0)
@@ -675,7 +691,8 @@ async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(ge
             versions[agent_id] = version
     if scope and scope != versions.keys():
         raise protocol_conflict("协作范围内有成员当前不可用，请重新选择")
-    recent = await workspace_history(db, thread_id, actor.id, body.expected_version)
+    if recent is None:
+        recent = await workspace_history(db, thread_id, actor.id, body.expected_version)
     if source_ids_for_continue is not None:
         decision = Decision(assignments=[], question="", source_run_ids=source_ids_for_continue)
     elif body.consult_all:
@@ -707,9 +724,9 @@ async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(ge
         raise protocol_conflict("匹配期间主对话已更新，请刷新后发送")
     await ensure_idle(db, thread)
     source_ids = decision.source_run_ids
-    for source_id in source_ids:
-        source = await db.get(AgentRun, source_id)
-        if source is None or not await workspace_run_visible(db, source):
+    if source_ids:
+        visible_sources = await resolve_visible_run_ids(db, actor.id, source_ids)
+        if any(source_id not in visible_sources for source_id in source_ids):
             raise protocol_conflict("引用的历史交付权限已变化，请重新发送")
     title_from_first_message(thread, body.message)
     multiple = len(decision.assignments) > 1

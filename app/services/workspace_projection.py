@@ -3,6 +3,7 @@
 """工作区主对话只读投影、批量可见性预加载与轻量轮询游标。"""
 
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass
 from hashlib import sha256
 
@@ -253,6 +254,7 @@ async def _resolve_workspace_visibility(
     active_accessible_agents: set[int],
     *,
     initial_runs: dict[str, _RunMeta] | None = None,
+    initial_sessions: dict[str, _SessionMeta] | None = None,
 ) -> _WorkspaceVisibilityResolver:
     """按依赖层级批量加载运行、会话及派发归属，消除逐行 N+1 权限检查。"""
     runs = dict(initial_runs or {})
@@ -296,8 +298,9 @@ async def _resolve_workspace_visibility(
         frontier = next_frontier - fetched_runs
 
     session_ids = {meta.session_id for meta in runs.values() if meta.session_id is not None}
-    sessions: dict[str, _SessionMeta] = {}
-    if session_ids:
+    sessions: dict[str, _SessionMeta] = dict(initial_sessions or {})
+    missing_session_ids = session_ids - set(sessions)
+    if missing_session_ids:
         session_rows = (
             await db.execute(
                 select(
@@ -306,7 +309,7 @@ async def _resolve_workspace_visibility(
                     AgentSession.workspace_thread_id,
                     AgentSession.workspace_turn,
                     AgentSession.is_deleted,
-                ).where(AgentSession.id.in_(session_ids)),
+                ).where(AgentSession.id.in_(missing_session_ids)),
             )
         ).all()
         for row in session_rows:
@@ -497,6 +500,7 @@ async def workspace_snapshot(
     fallback_rows = []
     dispatches: list[WorkspaceDispatch] = []
     initial_runs: dict[str, _RunMeta] = {}
+    initial_sessions: dict[str, _SessionMeta] = {}
 
     if page_turns != []:
         if active_accessible_agents:
@@ -550,36 +554,37 @@ async def workspace_snapshot(
                     workspace_predecessor_id=mapping["_meta_predecessor_id"],
                     workspace_source_ids=tuple(mapping["_meta_source_ids"] or ()),
                 )
+                initial_sessions[mapping["session_id"]] = _SessionMeta(
+                    id=mapping["session_id"],
+                    owner_id=owner_id,
+                    workspace_thread_id=thread.id,
+                    workspace_turn=mapping["turn"],
+                    is_deleted=0,
+                )
                 member_rows.append({field: mapping[field] for field in _TURN_PUBLIC_FIELDS})
 
-        fallback_query = (
-            select(WorkspaceDispatch, AgentRun, ModelCatalog.display_name)
-            .join(AgentRun, AgentRun.id == WorkspaceDispatch.fallback_run_id)
-            .outerjoin(ModelCatalog, ModelCatalog.id == AgentRun.model_id)
-            .where(WorkspaceDispatch.thread_id == thread.id, WorkspaceDispatch.turn < thread.version, AgentRun.owner_id == owner_id)
-        )
-        if page_turns is not None:
-            fallback_query = fallback_query.where(WorkspaceDispatch.turn.in_(page_turns))
-        fallback_rows = list(await db.execute(fallback_query.order_by(WorkspaceDispatch.turn)))
-        for _dispatch, run, _model_name in fallback_rows:
-            initial_runs[run.id] = _RunMeta(
-                id=run.id,
-                owner_id=run.owner_id,
-                agent_id=run.agent_id,
-                session_id=run.session_id,
-                is_deleted=run.is_deleted,
-                workspace_predecessor_id=run.workspace_predecessor_id,
-                workspace_source_ids=tuple(run.workspace_source_ids or ()),
-            )
-
         dispatch_query = (
-            select(WorkspaceDispatch)
+            select(WorkspaceDispatch, AgentRun, ModelCatalog.display_name)
+            .outerjoin(AgentRun, (AgentRun.id == WorkspaceDispatch.fallback_run_id) & (AgentRun.owner_id == owner_id))
+            .outerjoin(ModelCatalog, ModelCatalog.id == AgentRun.model_id)
             .where(WorkspaceDispatch.thread_id == thread.id, WorkspaceDispatch.turn < thread.version)
             .order_by(WorkspaceDispatch.turn)
         )
         if page_turns is not None:
             dispatch_query = dispatch_query.where(WorkspaceDispatch.turn.in_(page_turns))
-        dispatches = list(await db.scalars(dispatch_query))
+        for dispatch, run, model_name in await db.execute(dispatch_query):
+            dispatches.append(dispatch)
+            if run is not None:
+                fallback_rows.append((dispatch, run, model_name))
+                initial_runs[run.id] = _RunMeta(
+                    id=run.id,
+                    owner_id=run.owner_id,
+                    agent_id=run.agent_id,
+                    session_id=run.session_id,
+                    is_deleted=run.is_deleted,
+                    workspace_predecessor_id=run.workspace_predecessor_id,
+                    workspace_source_ids=tuple(run.workspace_source_ids or ()),
+                )
 
     seed_run_ids = set(initial_runs)
     external_refs: dict[str, int] = {}
@@ -602,6 +607,7 @@ async def workspace_snapshot(
         seed_run_ids,
         active_accessible_agents,
         initial_runs=initial_runs,
+        initial_sessions=initial_sessions,
     )
 
     turns = [row for row in member_rows if resolver.is_run_visible(row["run_id"])]
@@ -709,6 +715,160 @@ async def workspace_snapshot(
     return data
 
 
+async def resolve_visible_run_ids(db: AsyncSession, owner_id: int, run_ids: Iterable[str]) -> set[str]:
+    """批量检查指定运行集合及各自前序交付是否仍对当前用户可见。"""
+    unique_ids = list(dict.fromkeys(run_ids))
+    if not unique_ids:
+        return set()
+    active_accessible_agents, _, _ = await _load_agent_access_snapshot(db, owner_id)
+    resolver = await _resolve_workspace_visibility(db, owner_id, set(unique_ids), active_accessible_agents)
+    return {run_id for run_id in unique_ids if resolver.is_run_visible(run_id)}
+
+
+async def workspace_continuation_state(db: AsyncSession, thread: WorkspaceThread, owner_id: int) -> dict:
+    """为「继续执行」路由判定加载最小活跃轮次、可续跑轮次和最近普通对话轮次。"""
+    active_turn = await _resolve_active_turn(db, thread.id, thread.version, owner_id)
+    if active_turn is not None:
+        child_wait = (
+            select(AgentRun.id)
+            .join(AgentSession, AgentSession.id == AgentRun.session_id)
+            .where(
+                AgentSession.workspace_thread_id == thread.id,
+                AgentSession.workspace_turn == active_turn,
+                AgentSession.owner_id == owner_id,
+                AgentRun.state == RunState.WAITING_FOR_APPROVAL,
+                AgentRun.is_deleted == 0,
+            )
+            .limit(1)
+        )
+        fallback_wait = (
+            select(AgentRun.id)
+            .join(WorkspaceDispatch, WorkspaceDispatch.fallback_run_id == AgentRun.id)
+            .where(
+                WorkspaceDispatch.thread_id == thread.id,
+                WorkspaceDispatch.turn == active_turn,
+                AgentRun.owner_id == owner_id,
+                AgentRun.state == RunState.WAITING_FOR_APPROVAL,
+                AgentRun.is_deleted == 0,
+            )
+            .limit(1)
+        )
+        approvals = await db.scalar(select(child_wait.exists() | fallback_wait.exists()))
+        return {
+            "active_turn": active_turn,
+            "active_has_approval": bool(approvals),
+            "continuable_turns": [],
+            "latest_completed_model_turn": 0,
+        }
+
+    active_accessible_agents, _, _ = await _load_agent_access_snapshot(db, owner_id)
+    initial_runs: dict[str, _RunMeta] = {}
+    turn_runs: dict[int, list[tuple[str, str]]] = {}
+    if active_accessible_agents:
+        member_rows = (
+            await db.execute(
+                select(
+                    AgentSession.workspace_turn,
+                    AgentRun.id,
+                    AgentRun.owner_id,
+                    AgentRun.agent_id,
+                    AgentRun.session_id,
+                    AgentRun.is_deleted,
+                    AgentRun.workspace_predecessor_id,
+                    AgentRun.workspace_source_ids,
+                    AgentRun.state,
+                )
+                .join(AgentRun, AgentRun.session_id == AgentSession.id)
+                .where(
+                    AgentSession.workspace_thread_id == thread.id,
+                    AgentSession.workspace_turn < thread.version,
+                    AgentSession.owner_id == owner_id,
+                    AgentSession.is_deleted == 0,
+                    AgentRun.agent_id.in_(active_accessible_agents),
+                    AgentRun.is_deleted == 0,
+                ),
+            )
+        ).all()
+        for row in member_rows:
+            initial_runs[row.id] = _RunMeta(
+                id=row.id,
+                owner_id=row.owner_id,
+                agent_id=row.agent_id,
+                session_id=row.session_id,
+                is_deleted=row.is_deleted,
+                workspace_predecessor_id=row.workspace_predecessor_id,
+                workspace_source_ids=tuple(row.workspace_source_ids or ()),
+            )
+            if row.workspace_turn is not None:
+                turn_runs.setdefault(row.workspace_turn, []).append((row.id, row.state))
+
+    fallback_rows = (
+        await db.execute(
+            select(WorkspaceDispatch.turn, AgentRun)
+            .join(AgentRun, AgentRun.id == WorkspaceDispatch.fallback_run_id)
+            .where(
+                WorkspaceDispatch.thread_id == thread.id,
+                WorkspaceDispatch.turn < thread.version,
+                AgentRun.owner_id == owner_id,
+                AgentRun.is_deleted == 0,
+            ),
+        )
+    ).all()
+    for dispatch_turn, run in fallback_rows:
+        initial_runs[run.id] = _RunMeta(
+            id=run.id,
+            owner_id=run.owner_id,
+            agent_id=run.agent_id,
+            session_id=run.session_id,
+            is_deleted=run.is_deleted,
+            workspace_predecessor_id=run.workspace_predecessor_id,
+            workspace_source_ids=tuple(run.workspace_source_ids or ()),
+        )
+        turn_runs.setdefault(dispatch_turn, []).append((run.id, run.state))
+
+    dispatch_rows = (
+        await db.execute(
+            select(
+                WorkspaceDispatch.turn,
+                WorkspaceDispatch.coordination,
+                WorkspaceDispatch.fallback_run_id,
+                WorkspaceDispatch.routing["resumed_from"].as_integer().label("resumed_from"),
+                WorkspaceDispatch.routing["reused_run_ids"].label("reused_run_ids"),
+            ).where(
+                WorkspaceDispatch.thread_id == thread.id,
+                WorkspaceDispatch.turn < thread.version,
+            ),
+        )
+    ).all()
+
+    resolver = await _resolve_workspace_visibility(db, owner_id, set(initial_runs), active_accessible_agents, initial_runs=initial_runs)
+    visible = {run_id for run_id in initial_runs if resolver.is_run_visible(run_id)}
+    visible_turns = {turn for turn, items in turn_runs.items() if any(run_id in visible for run_id, _ in items)}
+    unfinished = {
+        turn
+        for turn, items in turn_runs.items()
+        if any(run_id in visible and state in TERMINAL_STATES and state != RunState.COMPLETED for run_id, state in items)
+    }
+    resumed_parents: set[int] = set()
+    latest_completed_model_turn = 0
+    for row in dispatch_rows:
+        if row.resumed_from is not None:
+            resumed_parents.add(row.resumed_from)
+        if row.fallback_run_id and row.fallback_run_id in visible:
+            if any(run_id == row.fallback_run_id and state == RunState.COMPLETED for run_id, state in turn_runs.get(row.turn, ())):
+                latest_completed_model_turn = max(latest_completed_model_turn, row.turn)
+        if row.coordination == WorkspaceCoordination.CANCELLED and (
+            row.turn in visible_turns or visible.intersection(row.reused_run_ids or ())
+        ):
+            unfinished.add(row.turn)
+    return {
+        "active_turn": None,
+        "active_has_approval": False,
+        "continuable_turns": sorted(unfinished - resumed_parents, reverse=True),
+        "latest_completed_model_turn": latest_completed_model_turn,
+    }
+
+
 async def workspace_thread_snapshot_page(
     db: AsyncSession,
     thread: WorkspaceThread,
@@ -718,9 +878,7 @@ async def workspace_thread_snapshot_page(
     before_turn: int | None,
     cursor: str | None,
 ) -> dict:
-    """分页恢复主对话投影；无变化轮询在轻量指纹比较后直接返回 unchanged。"""
-    if limit is None and before_turn is None and cursor is None:
-        return await workspace_snapshot(db, thread, owner_id)
+    """分页恢复主对话投影；省略 limit 时默认只取最近 20 轮，无变化轮询早退。"""
     upper = min(before_turn or thread.version, thread.version)
     page_limit = limit or 20
     all_turns = (

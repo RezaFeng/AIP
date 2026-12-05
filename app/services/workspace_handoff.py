@@ -242,42 +242,69 @@ async def workspace_assignment_context(db: AsyncSession, run: AgentRun) -> tuple
 
 
 async def workspace_history(db: AsyncSession, thread_id: str, owner_id: int, before: int, *, limit: int = 12) -> list[dict]:
-    """给语义匹配提供少量同对话、已完成且仍获授权的交付资料。"""
-    rows = await db.execute(
-        select(AgentRun, AgentSession.workspace_turn, AgentConfig.name, AgentConfig.owner_id, AgentSession.title, WorkspaceDispatch.message)
-        .join(AgentSession, AgentSession.id == AgentRun.session_id)
-        .join(AgentConfig, AgentConfig.id == AgentRun.agent_id)
-        .outerjoin(
-            WorkspaceDispatch,
-            (WorkspaceDispatch.thread_id == AgentSession.workspace_thread_id) & (WorkspaceDispatch.turn == AgentSession.workspace_turn),
+    """批量预取并过滤同对话近期已完成且仍获授权的交付资料。"""
+    from app.services.workspace_projection import resolve_visible_run_ids
+
+    rows = (
+        await db.execute(
+            select(
+                AgentRun.id,
+                AgentRun.agent_id,
+                AgentSession.workspace_turn,
+                AgentConfig.name,
+                AgentConfig.owner_id,
+                AgentSession.title,
+                WorkspaceDispatch.message,
+            )
+            .join(AgentSession, AgentSession.id == AgentRun.session_id)
+            .join(AgentConfig, AgentConfig.id == AgentRun.agent_id)
+            .outerjoin(
+                WorkspaceDispatch,
+                (WorkspaceDispatch.thread_id == AgentSession.workspace_thread_id) & (WorkspaceDispatch.turn == AgentSession.workspace_turn),
+            )
+            .where(
+                AgentRun.owner_id == owner_id,
+                AgentRun.state == RunState.COMPLETED,
+                AgentSession.workspace_thread_id == thread_id,
+                AgentSession.workspace_turn < before,
+                AgentSession.owner_id == owner_id,
+                AgentSession.is_deleted == 0,
+                AgentConfig.is_deleted == 0,
+            )
+            .order_by(AgentSession.workspace_turn.desc(), AgentRun.create_time.desc())
+            .limit(limit * 3),
         )
-        .where(
-            AgentRun.owner_id == owner_id,
-            AgentRun.state == RunState.COMPLETED,
-            AgentSession.workspace_thread_id == thread_id,
-            AgentSession.workspace_turn < before,
-            AgentSession.owner_id == owner_id,
-            AgentSession.is_deleted == 0,
-            AgentConfig.is_deleted == 0,
+    ).all()
+    if not rows:
+        return []
+    visible_ids = await resolve_visible_run_ids(db, owner_id, (row.id for row in rows))
+    if not visible_ids:
+        return []
+    answer_rows = (
+        await db.execute(
+            select(AgentRunMessage.run_id, AgentRunMessage.content).where(
+                AgentRunMessage.run_id.in_(visible_ids),
+                AgentRunMessage.owner_id == owner_id,
+                AgentRunMessage.role == MessageRole.ASSISTANT,
+            ),
         )
-        .order_by(AgentSession.workspace_turn.desc(), AgentRun.create_time.desc())
-        .limit(limit * 3),
-    )
+    ).all()
+    answers = {row.run_id: row.content for row in answer_rows if row.content}
     results = []
-    for run, turn, name, agent_owner_id, title, message in rows:
-        if not await workspace_run_visible(db, run):
+    for row in rows:
+        if row.id not in visible_ids:
             continue
-        answer = await workspace_answer(db, run)
+        answer = answers.get(row.id)
         if answer:
             results.append(
                 dict(
-                    run_id=run.id,
-                    turn=turn,
-                    agent_id=run.agent_id,
-                    name=name,
-                    owned_by_actor=agent_owner_id == owner_id,
+                    run_id=row.id,
+                    turn=row.workspace_turn,
+                    agent_id=row.agent_id,
+                    name=row.name,
+                    owned_by_actor=row.owner_id == owner_id,
                     source_type="historical_delivery",
-                    request=(message or title)[:1500],
+                    request=(row.message or row.title)[:1500],
                     answer=answer[:2000],
                 ),
             )
