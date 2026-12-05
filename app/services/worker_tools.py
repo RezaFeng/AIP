@@ -60,13 +60,13 @@ from app.services.presentation_artifacts import ArtifactSlide, render_presentati
 from app.services.private_blob_store import read_blob, using_s3
 from app.services.run_manager import _append_running_event
 from app.services.script_sandbox import ScriptInputRejected, run_script
-from app.services.session_approval import allowed_session_tools
+from app.services.session_approval import is_session_tool_allowed
 from app.services.skill_package_runtime import managed_script_resources, run_skill_script_resources, unmanaged_skill_scripts
 from app.services.skill_reports import skill_document_tool
 from app.services.tool_arguments import MCPCallTimeoutError, ScriptInputToolError, ToolArgumentsError, tool_argument_error_content, validate_tool_arguments
 from app.services.tool_delivery import ToolNotSentError, ToolNotSentTimeoutError, mark_request_not_sent
 from app.services.tool_environments import require_script_environment
-from app.services.tool_execution import CURRENT_TOOL_CALL_ID
+from app.services.tool_execution import CURRENT_TOOL_CALL_ID, CURRENT_VERIFIED_TOOL, VerifiedToolSnapshot
 from app.services.tool_registry import (
     ToolCachePolicy,
     ToolCallAuthResult,
@@ -504,13 +504,12 @@ async def _authorize_user_tool_call(
 ) -> ToolCallAuthResult:
     """按单一 tool_id 复核本轮固定授权、会话放行及调用展示元数据。"""
     try:
-        item, version = await load_run_tool(db, run.id, run.owner_id, tool_id)
+        item, version = await load_run_tool(db, run.id, run.owner_id, tool_id, run=run)
     except Exception as exc:
         raise PermissionError("Tool 授权已失效") from exc
     tool_name = model_tool_name(item)
     if tool_name in session_allowed_names and request_call_id not in approved_call_ids:
-        allowed = await allowed_session_tools(db, run)
-        if tool_name not in allowed:
+        if not await is_session_tool_allowed(db, run, item, version):
             raise PermissionError("会话放行已撤销或策略已变化，请重新确认工具调用")
         await _append_running_event(
             db,
@@ -547,6 +546,15 @@ async def _authorize_user_tool_call(
             display_name = f"{skill.name}@v{fixed.skill_version} / {script.path}"
     base_timeout = effective_tool_timeout(run.tool_timeout_seconds, kind=item.kind)
     call_timeout = base_timeout + 2 if base_timeout is not None and item.kind == ToolKind.MCP else base_timeout
+    CURRENT_VERIFIED_TOOL.set(
+        VerifiedToolSnapshot(
+            run_id=run.id,
+            tool_id=item.id,
+            tool=item,
+            version=version,
+            tool_timeout_seconds=run.tool_timeout_seconds,
+        ),
+    )
     return ToolCallAuthResult(
         call_kind=call_kind,
         display_name=display_name,
@@ -856,7 +864,7 @@ class _UserToolSourceBase:
     call_kind: RunCallKind = RunCallKind.TOOL
 
     async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
-        user_tools = await load_run_tools(db, run.id, run.owner_id)
+        user_tools = await load_run_tools(db, run.id, run.owner_id, run=run)
         selected_pairs = [(definition, version) for definition, version in user_tools if definition.kind == self.tool_kind]
         if not selected_pairs:
             return ()
@@ -974,30 +982,27 @@ class ScriptToolSource(_UserToolSourceBase):
         tool_id = definition.id
 
         async def invoke(**arguments):
-            """执行前按单一 tool_id 复核本轮脚本授权与参数结构。"""
+            """执行前按单一 tool_id 复用或复核本轮脚本授权与参数结构。"""
             tool_ctx = ToolContext(sessions, run.id, run.owner_id, run.lease_token)
-
-            async def resolve_current(db: AsyncSession):
-                try:
-                    current = await tool_ctx.require_active(db, enabled=lambda item: item.id == run.id)
-                    selected, selected_version = await load_run_tool(db, run.id, run.owner_id, tool_id)
-                    return current, selected, selected_version
-                except asyncio.CancelledError as exc:
-                    mark_request_not_sent(exc)
-                    raise
-                except Exception as exc:
-                    raise ToolNotSentError("工具执行前核对失败，业务调用尚未发送") from exc
-
+            verified = CURRENT_VERIFIED_TOOL.get()
+            package_options = {}
             try:
-                async with sessions() as current_db:
-                    current, selected, selected_version = await resolve_current(current_db)
-                    timeout = effective_tool_timeout(current.tool_timeout_seconds, kind=selected.kind)
-                    validate_tool_arguments(selected_version.input_schema, arguments)
-                    language, source = selected_version.script_language, selected_version.source_code
-                    environment = await require_script_environment(selected_version)
-                    package_options = {}
+                if verified is not None and verified.run_id == run.id and verified.tool_id == tool_id:
+                    selected, selected_version = verified.tool, verified.version
+                    timeout = effective_tool_timeout(verified.tool_timeout_seconds, kind=selected.kind)
                     if selected.skill_id is not None:
-                        package_options = await managed_script_resources(current_db, run.id, run.owner_id, selected, selected_version)
+                        async with sessions() as current_db:
+                            package_options = await managed_script_resources(current_db, run.id, run.owner_id, selected, selected_version)
+                else:
+                    async with sessions() as current_db:
+                        current = await tool_ctx.require_active(current_db, enabled=lambda item: item.id == run.id)
+                        selected, selected_version = await load_run_tool(current_db, run.id, run.owner_id, tool_id, run=current)
+                        timeout = effective_tool_timeout(current.tool_timeout_seconds, kind=selected.kind)
+                        if selected.skill_id is not None:
+                            package_options = await managed_script_resources(current_db, run.id, run.owner_id, selected, selected_version)
+                validate_tool_arguments(selected_version.input_schema, arguments)
+                language, source = selected_version.script_language, selected_version.source_code
+                environment = await require_script_environment(selected_version)
             except (ToolArgumentsError, ToolNotSentError):
                 raise
             except asyncio.CancelledError as exc:
@@ -1044,33 +1049,38 @@ class McpToolSource(_UserToolSourceBase):
         tool_id = definition.id
 
         async def invoke(**arguments):
-            """执行前按单一 tool_id 复核 MCP 授权、凭据借用及参数结构。"""
+            """执行前按单一 tool_id 复用或复核 MCP 授权、凭据借用及参数结构。"""
             tool_ctx = ToolContext(sessions, run.id, run.owner_id, run.lease_token)
+            verified = CURRENT_VERIFIED_TOOL.get()
             try:
-                async with sessions() as current_db:
-                    current = await tool_ctx.require_active(current_db, enabled=lambda item: item.id == run.id)
-                    selected, selected_version = await load_run_tool(current_db, run.id, run.owner_id, tool_id)
-                    timeout = effective_tool_timeout(current.tool_timeout_seconds, kind=selected.kind)
-                    if selected_version.effect == ToolEffect.WRITE:
-                        call_id = CURRENT_TOOL_CALL_ID.get()
-                        if call_id is None:
-                            raise ValueError("外部写工具必须经过正式执行上下文")
-                        if selected_version.recovery_policy == RecoveryPolicy.IDEMPOTENT:
-                            if not selected_version.idempotency_key_field or not selected_version.write_contract_verified:
-                                raise ValueError("幂等写工具缺少已验收的幂等恢复契约")
-                            arguments = {
-                                **arguments,
-                                selected_version.idempotency_key_field: call_id,
-                            }
-                    if not await can_borrow_credentials(current_db, selected, selected_version, run.owner_id):
-                        raise ValueError("MCP 凭据未授权共享")
-                    config = selected_version.mcp_config
-                    if not isinstance(config, dict):
-                        raise ValueError("MCP 工具缺少有效的连接配置")
-                    credentials = selected_version.encrypted_credentials
-                    remote_name = selected_version.mcp_tool_name
-                    expected_schema = selected_version.input_schema
-                    validate_tool_arguments(selected_version.input_schema, arguments)
+                if verified is not None and verified.run_id == run.id and verified.tool_id == tool_id:
+                    selected, selected_version = verified.tool, verified.version
+                    timeout = effective_tool_timeout(verified.tool_timeout_seconds, kind=selected.kind)
+                else:
+                    async with sessions() as current_db:
+                        current = await tool_ctx.require_active(current_db, enabled=lambda item: item.id == run.id)
+                        selected, selected_version = await load_run_tool(current_db, run.id, run.owner_id, tool_id, run=current)
+                        timeout = effective_tool_timeout(current.tool_timeout_seconds, kind=selected.kind)
+                        if not await can_borrow_credentials(current_db, selected, selected_version, run.owner_id):
+                            raise ValueError("MCP 凭据未授权共享")
+                if selected_version.effect == ToolEffect.WRITE:
+                    call_id = CURRENT_TOOL_CALL_ID.get()
+                    if call_id is None:
+                        raise ValueError("外部写工具必须经过正式执行上下文")
+                    if selected_version.recovery_policy == RecoveryPolicy.IDEMPOTENT:
+                        if not selected_version.idempotency_key_field or not selected_version.write_contract_verified:
+                            raise ValueError("幂等写工具缺少已验收的幂等恢复契约")
+                        arguments = {
+                            **arguments,
+                            selected_version.idempotency_key_field: call_id,
+                        }
+                config = selected_version.mcp_config
+                if not isinstance(config, dict):
+                    raise ValueError("MCP 工具缺少有效的连接配置")
+                credentials = selected_version.encrypted_credentials
+                remote_name = selected_version.mcp_tool_name
+                expected_schema = selected_version.input_schema
+                validate_tool_arguments(selected_version.input_schema, arguments)
             except (ToolArgumentsError, ToolNotSentError):
                 raise
             except asyncio.CancelledError as exc:

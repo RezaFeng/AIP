@@ -6,6 +6,7 @@
 """将平台 Run 配置映射到 DeepAgents 的文本运行接口。"""
 
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 import json
 from typing import Any, Protocol
@@ -36,6 +37,7 @@ CONVERSATION_SUMMARY_PROMPT = (
 )
 MIN_CONTEXT_INPUT_TOKENS = 512
 CONTEXT_OVERHEAD_TOKENS = 512
+MODEL_REQUEST_PREPARED: ContextVar[bool] = ContextVar("model_request_prepared", default=False)
 
 
 class RuntimeSummarizationMiddleware(SummarizationMiddleware):
@@ -126,7 +128,11 @@ class RuntimeSummarizationMiddleware(SummarizationMiddleware):
             budget = await report(current)
             if budget is not None and budget["fits"] is False:
                 raise ContextOverflowError("完整模型请求超过输入预算，请查看本轮占用分解")
-            return await handler(current)
+            token = MODEL_REQUEST_PREPARED.set(True)
+            try:
+                return await handler(current)
+            finally:
+                MODEL_REQUEST_PREPARED.reset(token)
 
         await report(request)
         return await super().awrap_model_call(request, checked_handler)

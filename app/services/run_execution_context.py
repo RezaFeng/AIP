@@ -52,6 +52,7 @@ class AuthorizedToolsConfig:
     memory_context: ToolContext | None = None
     tool_specs: dict[str, ToolSpec] = field(default_factory=dict)
     skill_allowed_tools: dict[str, frozenset[str]] = field(default_factory=dict)
+    owner_id: int | None = None
 
 
 @dataclass(slots=True)
@@ -117,6 +118,7 @@ class RunExecutionContext:
             memory_context=ToolContext(self.sessions, self.run_id, self.run.owner_id, self.lease_token) if self.run.session_id is not None else None,
             tool_specs=self.tool_specs,
             skill_allowed_tools=self.skill_allowed_tools,
+            owner_id=self.run.owner_id,
         )
 
     def publish_text_live(self) -> bool:

@@ -7,6 +7,7 @@
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.core.config import get_config
 from app.core.enums import RunEventType, SessionApprovalMode, SessionApprovalScope, ToolCallability, ToolKind
@@ -20,52 +21,89 @@ from app.services.mcp_policy import tool_callability
 from app.services.user_tools import model_tool_name, tool_display_name
 
 
+async def _tool_grant_token(
+    db: AsyncSession,
+    run: AgentRun,
+    tool: UserTool,
+    version: UserToolVersion,
+    *,
+    current_version: UserToolVersion | None = None,
+) -> dict | None:
+    """计算单一工具在当前审批策略下是否满足会话放行并返回授权令牌。"""
+    current = current_version
+    if current is None:
+        current = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == tool.id, UserToolVersion.version == tool.current_version))
+    if current is None:
+        return None
+    decision = await tool_callability(db, tool, version, run.owner_id, policy_version=current, require_all=run.require_mcp_approval)
+    if decision["status"] == ToolCallability.BLOCKED or decision["policy"]["constraints"] or decision["policy"]["source"] == "invalid_policy":
+        return None
+    return {
+        "tool_id": tool.id,
+        "tool_version": version.version,
+        "content_hash": version.content_hash,
+        "policy_version": current.version,
+        "connection_id": version.mcp_connection_id,
+        "connection_version": decision["policy"]["connection_policy_version"],
+        "name": tool_display_name(tool),
+    }
+
+
 async def _candidates(db: AsyncSession, run: AgentRun) -> dict[str, dict]:
-    """从固定执行版本和当前审批配置生成可授予的所有者工具身份。"""
+    """从固定执行版本和当前审批配置单次关联生成可授予的所有者工具身份。"""
     if run.require_mcp_approval or get_config().MCP_FORCE_APPROVAL:
         return {}
+    current_version = aliased(UserToolVersion)
     rows = (
         await db.execute(
-            select(UserTool, UserToolVersion)
+            select(UserTool, UserToolVersion, current_version)
             .join(RunTool, RunTool.tool_id == UserTool.id)
             .join(UserToolVersion, (UserToolVersion.tool_id == UserTool.id) & (UserToolVersion.version == RunTool.tool_version))
-            .where(RunTool.run_id == run.id, UserTool.kind == ToolKind.MCP, UserTool.owner_id == run.owner_id)
+            .join(current_version, (current_version.tool_id == UserTool.id) & (current_version.version == UserTool.current_version))
+            .where(RunTool.run_id == run.id, UserTool.kind == ToolKind.MCP, UserTool.owner_id == run.owner_id),
         )
     ).all()
     result = {}
-    for tool, version in rows:
-        current = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == tool.id, UserToolVersion.version == tool.current_version))
-        if current is None:
-            continue
-        decision = await tool_callability(db, tool, version, run.owner_id, policy_version=current, require_all=run.require_mcp_approval)
-        if decision["status"] == ToolCallability.BLOCKED or decision["policy"]["constraints"] or decision["policy"]["source"] == "invalid_policy":
-            continue
-        result[model_tool_name(tool)] = {
-            "tool_id": tool.id,
-            "tool_version": version.version,
-            "content_hash": version.content_hash,
-            "policy_version": current.version,
-            "connection_id": version.mcp_connection_id,
-            "connection_version": decision["policy"]["connection_policy_version"],
-            "name": tool_display_name(tool),
-        }
+    for tool, version, latest in rows:
+        token = await _tool_grant_token(db, run, tool, version, current_version=latest)
+        if token is not None:
+            result[model_tool_name(tool)] = token
     return result
+
+
+async def _active_session_policy(db: AsyncSession, run: AgentRun) -> dict | None:
+    """读取并校验当前运行关联会话的有效放行策略。"""
+    if run.session_id is None:
+        return None
+    session = await db.get(AgentSession, run.session_id, populate_existing=True)
+    if session is None or session.owner_id != run.owner_id or session.agent_id != run.agent_id or session.is_deleted != 0 or session.archived:
+        return None
+    policy = session.approval_policy or {}
+    if policy.get("mode") not in (SessionApprovalMode.ALLOW_TOOLS, SessionApprovalMode.ALLOW_ALL):
+        return None
+    if policy["mode"] == SessionApprovalMode.ALLOW_ALL and not get_config().MCP_SESSION_ALLOW_ALL:
+        return None
+    return policy
 
 
 async def allowed_session_tools(db: AsyncSession, run: AgentRun) -> dict[str, dict]:
     """重新核对会话、工具及策略版本；旧放行不授予工具或凭据使用权。"""
-    if run.session_id is None:
-        return {}
-    session = await db.get(AgentSession, run.session_id, populate_existing=True)
-    if session is None or session.owner_id != run.owner_id or session.agent_id != run.agent_id or session.is_deleted != 0 or session.archived:
-        return {}
-    policy = session.approval_policy or {}
-    if policy.get("mode") not in (SessionApprovalMode.ALLOW_TOOLS, SessionApprovalMode.ALLOW_ALL):
-        return {}
-    if policy["mode"] == SessionApprovalMode.ALLOW_ALL and not get_config().MCP_SESSION_ALLOW_ALL:
+    policy = await _active_session_policy(db, run)
+    if policy is None:
         return {}
     saved = policy.get("tools", [])
     return {name: token for name, token in (await _candidates(db, run)).items() if token in saved}
+
+
+async def is_session_tool_allowed(db: AsyncSession, run: AgentRun, tool: UserTool, version: UserToolVersion) -> bool:
+    """只针对单一已核对工具检查会话放行策略，避免重扫 Run 下所有绑定工具。"""
+    if run.require_mcp_approval or get_config().MCP_FORCE_APPROVAL or tool.owner_id != run.owner_id:
+        return False
+    policy = await _active_session_policy(db, run)
+    if policy is None:
+        return False
+    token = await _tool_grant_token(db, run, tool, version)
+    return token is not None and token in policy.get("tools", [])
 
 
 async def prepare_session_grant(db: AsyncSession, run: AgentRun, approval: RunApproval, scope: SessionApprovalScope) -> dict:

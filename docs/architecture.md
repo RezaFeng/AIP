@@ -48,10 +48,10 @@ Agent 会话通过 AG-UI 提交。工作区的自动匹配和多方协作通过�
 | `app/services/runtime_adapter.py`、`prompt_assembly.py` | 配置 DeepAgents 工具、检查点线程和长会话摘要（摘要调用计入 Run 预算）；`prompt_assembly.py` 统一使用随机防逃逸边界和结构化来源元数据封装不可信外部资料。 |
 | `app/services/runtime_checkpoint.py` | 打开独立的 LangGraph SQLite 或 PostgreSQL Checkpointer。 |
 | `app/services/artifact_store.py`、`message_attachments.py`、`attachment_text.py` | 私有文件存储、消息附件引用、常见文件文本提取和清理。 |
-| `app/services/tool_registry.py`、`artifact_renderers.py`、`worker_tools.py` | 统一 `ToolSource` / `ToolSpec` 元数据契约与 `ToolRegistry` 注册表，各内置及用户 Tool 来源装配，生成常见格式文件并按会话授权读写产物。 |
-| `app/services/user_tools.py`、`tool_environments.py` | Tool 定义、授权、版本快照与单记录复核、自然名称映射，以及依赖准备任务、锁和缓存校验。 |
+| `app/services/tool_registry.py`、`artifact_renderers.py`、`worker_tools.py` | 统一 `ToolSource` / `ToolSpec` 元数据契约与 `ToolRegistry` 注册表，各内置及用户 Tool 来源装配，生成常见格式文件并按会话授权读写产物；单次调用经 `CURRENT_VERIFIED_TOOL` 复用已核对的工具版本快照，避免与授权阶段重复查库。 |
+| `app/services/user_tools.py`、`tool_environments.py` | Tool 定义、授权、版本快照与单记录关联复核（`load_run_tool`/`load_run_tools`）、自然名称映射，以及依赖准备任务、锁和缓存校验。 |
 | `app/services/script_sandbox.py`、`mcp_tools.py`、`mcp_stdio.py` | 在 Docker 中执行脚本；通过标准 HTTP 或容器 stdio 发现和调用 MCP 工具，按会话缓存工具目录并在 `list_changed` 时失效，统一处理协议与结果限额。 |
-| `app/services/mcp_access.py`、`mcp_connections.py`、`mcp_policy.py`、`session_approval.py` | `mcp_access.py` 提供连接有效性、授权与撤权校验唯一入口；管理 MCP 连接（含 `stateful` 标记）、固定执行配置与凭据，并计算分层审批及会话放行。 |
+| `app/services/mcp_access.py`、`mcp_connections.py`、`mcp_policy.py`、`session_approval.py` | `mcp_access.py` 提供连接有效性、授权与撤权校验唯一入口；管理 MCP 连接（含 `stateful` 标记）、固定执行配置与凭据，并计算分层审批、会话放行与按单工具核查的 `is_session_tool_allowed`。 |
 | `app/services/knowledge.py`、`knowledge_jobs.py` | 知识库授权、完整索引代、检索审计，以及可恢复的后台解析和原子发布。 |
 | `app/services/knowledge_parser.py`、`knowledge_backend.py`、`embedding_adapter.py` | 文档结构与偏移、原生全文/向量后端、独立嵌入协议和维度验证。 |
 | `ypoint_cli` | `yp` 命令实现；开发启动、部署初始化、Compose 转发与部署检查。入口与参数见[统一 CLI](cli.md)。 |

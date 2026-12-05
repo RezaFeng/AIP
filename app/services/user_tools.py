@@ -275,7 +275,16 @@ async def snapshot_run_tools(db: AsyncSession, run_id: str, agent_id: int, actor
         )
 
 
-async def _validate_run_tool_row(db: AsyncSession, run_id: str, actor_id: int, row: RunTool) -> tuple[UserTool, UserToolVersion]:
+async def _validate_run_tool_row(
+    db: AsyncSession,
+    run_id: str,
+    actor_id: int,
+    row: RunTool,
+    *,
+    tool: UserTool | None = None,
+    version: UserToolVersion | None = None,
+    run=None,
+) -> tuple[UserTool, UserToolVersion]:
     """按固定快照行复核单条用户 Tool 的授权、凭据、策略与托管脚本资源。"""
     from app.models.agent_run import AgentRun
     from app.services.mcp_access import can_access_tool, can_borrow_credentials, require_group_access
@@ -284,8 +293,9 @@ async def _validate_run_tool_row(db: AsyncSession, run_id: str, actor_id: int, r
 
     if row.mcp_connection_id is not None:
         await require_group_access(db, row.mcp_connection_id, row.tool_id, actor_id)
-    tool = await db.get(UserTool, row.tool_id)
-    version = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == row.tool_id, UserToolVersion.version == row.tool_version))
+    tool = tool if tool is not None else await db.get(UserTool, row.tool_id)
+    if version is None:
+        version = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == row.tool_id, UserToolVersion.version == row.tool_version))
     if (
         tool is None
         or tool.is_deleted != 0
@@ -299,7 +309,7 @@ async def _validate_run_tool_row(db: AsyncSession, run_id: str, actor_id: int, r
         or version.content_hash != row.content_hash
     ):
         raise CustomException(status_code=409, custom_code=10005, detail="Tool 授权或版本已失效")
-    run = await db.get(AgentRun, run_id)
+    run = run if run is not None else await db.get(AgentRun, run_id)
     decision = await tool_callability(db, tool, version, actor_id, require_all=bool(run and run.require_mcp_approval))
     if decision["status"] == ToolCallability.BLOCKED:
         raise CustomException(status_code=409, custom_code=10005, detail=decision["message"])
@@ -310,18 +320,46 @@ async def _validate_run_tool_row(db: AsyncSession, run_id: str, actor_id: int, r
     return tool, version
 
 
-async def load_run_tool(db: AsyncSession, run_id: str, actor_id: int, tool_id: int) -> tuple[UserTool, UserToolVersion]:
-    """按 tool_id 查询并复核单条已固定工具的授权与版本快照。"""
-    row = await db.scalar(select(RunTool).where(RunTool.run_id == run_id, RunTool.tool_id == tool_id))
-    if row is None:
+async def load_run_tool(db: AsyncSession, run_id: str, actor_id: int, tool_id: int, *, run=None) -> tuple[UserTool, UserToolVersion]:
+    """按 tool_id 单次关联查询并复核已固定工具的授权与版本快照。"""
+    row_tuple = (
+        await db.execute(
+            select(RunTool, UserTool, UserToolVersion)
+            .outerjoin(UserTool, UserTool.id == RunTool.tool_id)
+            .outerjoin(
+                UserToolVersion,
+                (UserToolVersion.tool_id == RunTool.tool_id) & (UserToolVersion.version == RunTool.tool_version),
+            )
+            .where(RunTool.run_id == run_id, RunTool.tool_id == tool_id),
+        )
+    ).first()
+    if row_tuple is None:
         raise CustomException(status_code=409, custom_code=10005, detail="Tool 授权或版本已失效")
-    return await _validate_run_tool_row(db, run_id, actor_id, row)
+    row, tool, version = row_tuple
+    return await _validate_run_tool_row(db, run_id, actor_id, row, tool=tool, version=version, run=run)
 
 
-async def load_run_tools(db: AsyncSession, run_id: str, actor_id: int) -> list[tuple[UserTool, UserToolVersion]]:
-    """在执行前重新核对全部已绑定工具的版本摘要、状态与当前用户权限。"""
-    rows = (await db.scalars(select(RunTool).where(RunTool.run_id == run_id).order_by(RunTool.id))).all()
-    return [await _validate_run_tool_row(db, run_id, actor_id, row) for row in rows]
+async def load_run_tools(db: AsyncSession, run_id: str, actor_id: int, *, run=None) -> list[tuple[UserTool, UserToolVersion]]:
+    """一次关联加载并核对全部已绑定工具的版本摘要、状态与当前用户权限。"""
+    rows = (
+        await db.execute(
+            select(RunTool, UserTool, UserToolVersion)
+            .outerjoin(UserTool, UserTool.id == RunTool.tool_id)
+            .outerjoin(
+                UserToolVersion,
+                (UserToolVersion.tool_id == RunTool.tool_id) & (UserToolVersion.version == RunTool.tool_version),
+            )
+            .where(RunTool.run_id == run_id)
+            .order_by(RunTool.id),
+        )
+    ).all()
+    if not rows:
+        return []
+    if run is None:
+        from app.models.agent_run import AgentRun
+
+        run = await db.get(AgentRun, run_id)
+    return [await _validate_run_tool_row(db, run_id, actor_id, row, tool=tool, version=version, run=run) for row, tool, version in rows]
 
 
 async def _credentials_shared(db: AsyncSession, tool: UserTool) -> bool:

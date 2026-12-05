@@ -70,7 +70,7 @@ from app.services.knowledge_policy import load_knowledge_scope
 from app.services.memory_retrieval import prepare_memory_request
 from app.services.run_recovery import can_rewind_failed_run as _can_rewind_failed_run, cancelled_messages_since
 from app.services.tool_delivery import request_not_sent
-from app.services.tool_execution import CURRENT_TOOL_CALL_ID, ToolCapacityError, tool_execution_slot
+from app.services.tool_execution import CURRENT_TOOL_CALL_ID, CURRENT_VERIFIED_TOOL, ToolCapacityError, tool_execution_slot
 from app.services.tool_metrics import record_tool_execution_metric
 from app.services.tool_result_cache import resolve_tool_result_cache
 from app.core.config import get_config
@@ -131,7 +131,7 @@ from app.services.skill_reports import required_report_skill_ids
 from app.models.workspace_thread import WorkspaceDispatch
 from app.services.runtime_checkpoint import open_async_checkpointer
 from app.services.mcp_tool_search import McpToolState, make_tool_search, selected_mcp_tools
-from app.services.runtime_adapter import CONVERSATION_SUMMARY_PROMPT, DeepAgentsRuntimeAdapter, RuntimeAdapter, RuntimeRunConfig
+from app.services.runtime_adapter import CONVERSATION_SUMMARY_PROMPT, MODEL_REQUEST_PREPARED, DeepAgentsRuntimeAdapter, RuntimeAdapter, RuntimeRunConfig
 from app.services.tool_registry import RESERVED_TOOL_NAMES, ToolContext, ToolSpec, get_tool_spec
 from app.services.skills import authorize_run_skill_read, load_run_skill_files, parse_skill_frontmatter
 from app.services.user_tools import load_run_tools, model_tool_name, skill_tool_catalog, tool_display_name, tool_name_aliases
@@ -354,6 +354,7 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
         self.sessions = config.sessions
         self.run_id = config.run_id
         self.lease_token = config.lease_token
+        self.owner_id = config.owner_id
         self.tool_timeout_seconds = config.tool_timeout_seconds
         self.model_timeout_seconds = config.model_timeout_seconds
         self.provider_id = config.provider_id
@@ -423,7 +424,8 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
 
     async def awrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], Awaitable[ModelResponse]]) -> ModelResponse:
         """请求模型前计数，再次复核本轮可见工具集合。"""
-        request = await self.prepare_model_request(request)
+        if not MODEL_REQUEST_PREPARED.get():
+            request = await self.prepare_model_request(request)
 
         async def invoke() -> ModelResponse:
             """只重新请求当前模型，不重新运行已完成工具或整轮图。"""
@@ -510,16 +512,20 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
     async def awrap_tool_call(self, request: ToolCallRequest, handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]]) -> ToolMessage | Command:
         """同一运行的突发调用先限流排队，再领取跨进程名额；排队不占数据库连接和工具租约。"""
         async with self.tool_call_semaphore:
-            async with self.sessions() as db:
-                run = await db.get(AgentRun, self.run_id)
-                if run is None:
-                    raise PermissionError("运行不存在")
-                owner_id = run.owner_id
+            owner_id = self.owner_id
+            if owner_id is None:
+                async with self.sessions() as db:
+                    run = await db.get(AgentRun, self.run_id)
+                    if run is None:
+                        raise PermissionError("运行不存在")
+                    owner_id = run.owner_id
             async with tool_execution_slot(self.sessions, owner_id, self.run_id, ToolLeaseKind.CALL, self.tool_timeout_seconds):
                 token = CURRENT_TOOL_CALL_ID.set(str(uuid5(NAMESPACE_URL, f"{self.run_id}:{request.tool_call['id']}")))
+                verified_token = CURRENT_VERIFIED_TOOL.set(None)
                 try:
                     return await self._execute_authorized_tool_call(request, handler)
                 finally:
+                    CURRENT_VERIFIED_TOOL.reset(verified_token)
                     CURRENT_TOOL_CALL_ID.reset(token)
 
     async def _execute_authorized_tool_call(
@@ -1314,7 +1320,7 @@ async def _resolve_prepared_tools(
         if not set(interrupt_on) <= set(tool_names):
             return "runtime_error"
     try:
-        available_tools = [item for item, _ in await load_run_tools(db, run.id, run.owner_id)]
+        available_tools = [item for item, _ in await load_run_tools(db, run.id, run.owner_id, run=run)]
     except Exception:
         return "tool_access_revoked"
     tool_specs = _collect_tool_specs(tools, available_tools)

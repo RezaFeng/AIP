@@ -8,8 +8,10 @@
 import asyncio
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from time import perf_counter
+from typing import Any
 from uuid import uuid4
 
 from loguru import logger
@@ -26,7 +28,19 @@ from app.models.base import shanghai_now
 from app.models.tool_execution import ToolExecutionGate, ToolExecutionLease
 
 
+@dataclass(frozen=True, slots=True)
+class VerifiedToolSnapshot:
+    """单次工具调用已通过授权复核的快照，仅在当次调用上下文内复用。"""
+
+    run_id: str
+    tool_id: int
+    tool: Any
+    version: Any
+    tool_timeout_seconds: int | None
+
+
 CURRENT_TOOL_CALL_ID: ContextVar[str | None] = ContextVar("tool_call_id", default=None)
+CURRENT_VERIFIED_TOOL: ContextVar[VerifiedToolSnapshot | None] = ContextVar("verified_tool_snapshot", default=None)
 
 
 class ToolCapacityError(ValueError):
