@@ -27,7 +27,7 @@ from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.models.skill import AgentSkill, Skill
 from app.models.tool import AgentTool, UserTool, UserToolVersion
-from app.services import script_sandbox, skill_packages as packages, worker_tools
+from app.services import skill_packages as packages, worker_tools
 from app.services.run_executor import execute_text_run
 from app.services.run_manager import create_run
 from app.services.skill_package_runtime import snapshot_run_skills

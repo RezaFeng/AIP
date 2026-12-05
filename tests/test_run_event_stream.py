@@ -14,7 +14,6 @@ from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.config import get_config
 from app.core.enums.run import RunEventType
 from app.db.session import check_mapped_schema
 from app.models.agent_run_event import AgentRunEvent
