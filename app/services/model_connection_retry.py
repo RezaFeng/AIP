@@ -118,6 +118,7 @@ async def invoke_model_with_connection_retry(
     provider_id: int | None = None,
     operation: UpstreamRetryOperation = UpstreamRetryOperation.CHAT,
     reported_usage: Callable[[ResultT], tuple[int | None, int | None, int | None]] | None = None,
+    estimated_input_tokens: int | None = None,
 ) -> ResultT:
     """在原时限与重试窗口内恢复短暂故障，每次尝试重新核对租约和预算。"""
     config = get_config()
@@ -139,7 +140,7 @@ async def invoke_model_with_connection_retry(
         async with _retry_deadline(retry_until if attempt > 1 else None):
             async with sessions.begin() as db:
                 probe = await claim_recovery_probe(db, provider_id, operation) if provider_id is not None else None
-                await reserve_model_call(db, run_id, lease_token)
+                await reserve_model_call(db, run_id, lease_token, estimated_input_tokens=estimated_input_tokens)
                 trace = {
                     "operation": operation,
                 }

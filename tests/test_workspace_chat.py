@@ -42,7 +42,7 @@ def test_workspace_turn_budget_is_shared_across_router_members_and_summary(tmp_p
             """消耗一个正式路由预算名额。"""
             return AIMessage(content='{"assignments":[{"agent_id":1,"task":"查账"},{"agent_id":2,"task":"复核"}],"question":""}')
 
-    monkeypatch.setattr(get_config(), "WORKSPACE_CHAT_MAX_MODEL_CALLS", 2)
+    monkeypatch.setattr(get_config(), "WORKSPACE_CHAT_MAX_MODEL_CALLS", 1)
     monkeypatch.setattr(workspace_routing, "build_chat_model", lambda *args, **kwargs: Router())
 
     async def exercise():
@@ -67,7 +67,8 @@ def test_workspace_turn_budget_is_shared_across_router_members_and_summary(tmp_p
             assert failed.failure_code == "model_call_budget_exceeded"
             async with sessions() as db:
                 budget = await db.get(WorkspaceTurnBudget, (identity, 1))
-                assert budget.calls == budget.max_calls == 2
+                assert budget.routing_calls == 1
+                assert budget.calls == budget.max_calls == 1
             worker_env = dict(
                 os.environ,
                 FAST_API_ENV="test",
@@ -92,7 +93,8 @@ def test_workspace_turn_budget_is_shared_across_router_members_and_summary(tmp_p
                 assert delivered == summary
                 async with sessions() as db:
                     budget = await db.get(WorkspaceTurnBudget, (identity, 1))
-                    assert budget.calls == budget.max_calls == 2
+                    assert budget.routing_calls == 1
+                    assert budget.calls == budget.max_calls == 1
 
     asyncio.run(exercise())
 

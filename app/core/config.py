@@ -314,6 +314,7 @@ class BaseConfig(BaseSettings):
     WORKSPACE_CHAT_DISPATCH_ENABLED: bool = Field(default=True, description="允许工作区提交新轮次", examples=[True])
     WORKSPACE_CHAT_FOLLOWUP_ENABLED: bool = Field(default=True, description="允许工作区成员补证与复核", examples=[True])
     WORKSPACE_CHAT_MAX_MODEL_CALLS: int = Field(default=48, ge=1, le=1024, description="工作区单轮全部模型调用次数上限", examples=[48])
+    WORKSPACE_CHAT_MAX_ROUTING_CALLS: int = Field(default=8, ge=1, le=64, description="工作区单轮语义路由模型调用次数上限", examples=[8])
     WORKSPACE_CHAT_MAX_RESERVED_TOKENS: int | None = Field(default=None, gt=0, description="工作区单轮按模型窗口预留的总 Token 上限", examples=[1000000])
     WORKSPACE_CHAT_MAX_RESERVED_COST: Decimal | None = Field(default=None, gt=0, description="工作区单轮按模型价格预留的成本上限", examples=["1.50"])
     WORKSPACE_CHAT_BUDGET_CURRENCY: str = Field(default="USD", pattern=r"^[A-Z]{3}$", description="工作区成本限额使用的币种", examples=["USD"])

@@ -83,7 +83,7 @@ from app.models.model_call_record import ModelCallRecord
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.models.run_approval import RunApproval
-from app.services.context_budget import ATTACHMENT_MARKER, estimate_context_budget
+from app.services.context_budget import ATTACHMENT_MARKER, count_context_tokens, estimate_context_budget
 from app.services.tool_registry import ApprovalPauseAware
 from app.services.prompt_assembly import UntrustedDocument, build_untrusted_context_message
 from app.services.run_execution_context import (
@@ -124,8 +124,10 @@ from app.services.run_manager import (
     record_model_cost,
     reserve_tool_call,
     resume_approved_run,
+    settle_model_call,
     timeout_run,
 )
+from app.services.run_hooks import iter_model_call_settlers
 from app.services.session_models import handoff_messages
 from app.services.skill_reports import required_report_skill_ids
 from app.models.workspace_thread import WorkspaceDispatch
@@ -249,12 +251,20 @@ async def _account_model_response(
         assert cost_input_price is not None and cost_output_price is not None
         cost = (Decimal(input_tokens) * cost_input_price + Decimal(output_tokens) * cost_output_price) / 1_000_000
     token_exceeded = cost_exceeded = False
-    if tokens is not None or cost is not None:
+    if tokens is not None or cost is not None or iter_model_call_settlers():
         async with sessions.begin() as db:
             if tokens is not None:
                 token_exceeded = await record_model_tokens(db, run_id, lease_token, tokens)
             if cost is not None:
                 cost_exceeded = await record_model_cost(db, run_id, lease_token, cost)
+            await settle_model_call(
+                db,
+                run_id,
+                lease_token,
+                total_tokens=tokens,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+            )
     if tokens is None and max_total_tokens is not None:
         raise TokenUsageUnavailableError("上游未报告完整 Token 用量")
     if cost is None and max_estimated_cost is not None:
@@ -431,6 +441,8 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
             """只重新请求当前模型，不重新运行已完成工具或整轮图。"""
             return await handler(request)
 
+        all_messages = ([request.system_message] if request.system_message else []) + list(request.messages)
+        estimated_input_tokens = count_context_tokens(all_messages, tools=request.tools)
         started = time.perf_counter()
         logger.info("模型调用开始 run_id={} timeout_seconds={}", self.run_id, self.model_timeout_seconds)
         model_deadline = asyncio.timeout(self.model_timeout_seconds)
@@ -444,6 +456,7 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                     deadline=model_deadline.when(),
                     provider_id=self.provider_id,
                     reported_usage=_reported_model_usage,
+                    estimated_input_tokens=estimated_input_tokens,
                 )
         except TimeoutError as exc:
             if not model_deadline.expired() and not isinstance(exc, ModelRetryWindowExpired):

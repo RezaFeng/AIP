@@ -84,8 +84,36 @@ class WorkspaceTurnBudget(CustomBaseModel):
     turn: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False, comment="主轮次序号")
     max_calls: Mapped[int] = mapped_column(Integer, comment="模型请求数量上限")
     calls: Mapped[int] = mapped_column(Integer, default=0, comment="已预留的模型请求数量")
+    max_routing_calls: Mapped[int] = mapped_column(Integer, default=8, server_default="8", comment="路由模型请求次数上限")
+    routing_calls: Mapped[int] = mapped_column(Integer, default=0, server_default="0", comment="已预留的路由模型请求次数")
     max_tokens: Mapped[int | None] = mapped_column(BigInteger, comment="预留 Token 上限")
     reserved_tokens: Mapped[int] = mapped_column(BigInteger, default=0, comment="已预留 Token 上界")
     max_cost: Mapped[Decimal | None] = mapped_column(Numeric(24, 12), comment="预留估算成本上限")
     reserved_cost: Mapped[Decimal] = mapped_column(Numeric(24, 12), default=Decimal(0), comment="已预留估算成本上界")
     currency: Mapped[str] = mapped_column(String(3), comment="估算成本币种")
+
+
+class WorkspaceBudgetReservation(CustomBaseModel):
+    """按单次模型调用记录估算预留与实际用量结算流水。"""
+
+    __table_name__ = "workspace_budget_reservation"
+    __table_args__ = (
+        Index("ix_yp_ws_budget_res_turn_state", "thread_id", "turn", "state"),
+        {
+            "comment": "工作区模型调用预算预留与结算流水",
+        },
+    )
+
+    __enable_auto_id__ = False
+    __enable_audit_columns__ = False
+
+    id: Mapped[str] = mapped_column(String(96), primary_key=True, comment="幂等预留流水标识")
+    thread_id: Mapped[str] = mapped_column(String(36), nullable=False, comment="主对话 ID")
+    turn: Mapped[int] = mapped_column(Integer, nullable=False, comment="主轮次序号")
+    run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="关联运行 ID")
+    call_scope: Mapped[str] = mapped_column(String(16), nullable=False, comment="调用阶段：routing、member 或 summary")
+    state: Mapped[str] = mapped_column(String(24), nullable=False, comment="结算状态：pending、settled 或 finalized")
+    reserved_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, comment="预留 Token")
+    reserved_cost: Mapped[Decimal] = mapped_column(Numeric(24, 12), nullable=False, default=Decimal(0), comment="预留估算成本")
+    actual_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="上游实际报告 Token")
+    actual_cost: Mapped[Decimal | None] = mapped_column(Numeric(24, 12), nullable=True, comment="按实际用量重算成本")

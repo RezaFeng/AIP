@@ -13,7 +13,21 @@ from app.models.agent_run import AgentRun
 class ModelCallGuard(Protocol):
     """模型调用额度预留阶段的扩展校验协议。"""
 
-    async def __call__(self, db: AsyncSession, run: AgentRun) -> None: ...
+    async def __call__(self, db: AsyncSession, run: AgentRun, *, estimated_input_tokens: int | None = None) -> None: ...
+
+
+class ModelCallSettler(Protocol):
+    """模型响应返回后按实际用量结算预留额度的扩展协议。"""
+
+    async def __call__(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        *,
+        total_tokens: int | None,
+        input_tokens: int | None,
+        output_tokens: int | None,
+    ) -> None: ...
 
 
 class RunClaimGuard(Protocol):
@@ -35,6 +49,7 @@ class RunDispatchFilter(Protocol):
 
 
 _MODEL_CALL_GUARDS: dict[str, ModelCallGuard] = {}
+_MODEL_CALL_SETTLERS: dict[str, ModelCallSettler] = {}
 _RUN_CLAIM_GUARDS: dict[str, RunClaimGuard] = {}
 _RUN_STATE_LISTENERS: dict[str, RunStateListener] = {}
 _RUN_DISPATCH_FILTERS: dict[str, RunDispatchFilter] = {}
@@ -53,6 +68,21 @@ def unregister_model_call_guard(name: str) -> None:
 def iter_model_call_guards() -> tuple[ModelCallGuard, ...]:
     """返回当前生效的模型调用前校验器列表。"""
     return tuple(_MODEL_CALL_GUARDS.values())
+
+
+def register_model_call_settler(name: str, settler: ModelCallSettler) -> None:
+    """按名称幂等注册模型用量结算器。"""
+    _MODEL_CALL_SETTLERS[name] = settler
+
+
+def unregister_model_call_settler(name: str) -> None:
+    """移除已注册的模型用量结算器。"""
+    _MODEL_CALL_SETTLERS.pop(name, None)
+
+
+def iter_model_call_settlers() -> tuple[ModelCallSettler, ...]:
+    """返回当前生效的模型用量结算器列表。"""
+    return tuple(_MODEL_CALL_SETTLERS.values())
 
 
 def register_run_claim_guard(name: str, guard: RunClaimGuard) -> None:

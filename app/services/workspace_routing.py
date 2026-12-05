@@ -23,10 +23,11 @@ from app.core.custom_exception import CustomException
 from app.core.enums import ModelCapability, WorkspaceExecution, WorkspaceMode
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
+from app.services.context_budget import estimate_text_tokens
 from app.services.model_adapter import build_chat_model
 from app.services.model_stream import model_json_text
 from app.services.runtime_adapter import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
-from app.services.workspace_budget import WorkspaceBudgetExceeded, reserve_workspace_model
+from app.services.workspace_budget import WorkspaceBudgetExceeded, extract_message_usage, reserve_workspace_model, settle_workspace_model
 
 BATCH_SIZE = 24
 CATALOG_REQUESTS = (
@@ -179,11 +180,33 @@ async def plan_workspace_tasks(
     sessions = async_sessionmaker(db.bind, expire_on_commit=False)
 
     async def invoke(messages):
-        """为并发路由请求独立提交额度，再调用供应商。"""
+        """为并发路由请求按估算预留独立路由额度，响应后按实际用量结算。"""
+        reservation_id = None
         if budget_identity is not None:
+            est_input = estimate_text_tokens("\n".join(str(msg.content) for msg in messages))
             async with sessions.begin() as budget_db:
-                await reserve_workspace_model(budget_db, budget_identity, pair[0], routing=True)
-        return await model.ainvoke(messages)
+                reservation_id = await reserve_workspace_model(
+                    budget_db,
+                    budget_identity,
+                    pair[0],
+                    routing=True,
+                    estimated_input_tokens=est_input,
+                    max_output_tokens=4096,
+                    call_scope="routing",
+                )
+        reply = await model.ainvoke(messages)
+        if reservation_id is not None:
+            total_tok, in_tok, out_tok = extract_message_usage(reply)
+            async with sessions.begin() as settle_db:
+                await settle_workspace_model(
+                    settle_db,
+                    reservation_id,
+                    pair[0],
+                    total_tokens=total_tok,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                )
+        return reply
 
     async def structured_reply(schema: type[Decision] | type[RoutingPhases], messages, validate=None):
         """格式错误时重试一次，每次请求都使用同一轮次预算。"""

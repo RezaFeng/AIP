@@ -25,14 +25,14 @@ from app.models.agent_session import AgentSession
 from app.models.base import shanghai_now
 from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread
 from app.schemas.agent_session import SessionRunCreateIn
-from app.services.context_budget import count_context_tokens
+from app.services.context_budget import count_context_tokens, estimate_text_tokens
 from app.services.knowledge_policy import markdown_literal
 from app.services.model_adapter import build_chat_model
 from app.services.model_stream import model_json_text
 from app.services.run_manager import TERMINAL_STATES, RunConflictError
 from app.services.session_runs import create_session_run
 from app.services.tool_registry import ToolContext
-from app.services.workspace_budget import WorkspaceBudgetExceeded, reserve_workspace_model
+from app.services.workspace_budget import WorkspaceBudgetExceeded, extract_message_usage, reserve_workspace_model, settle_workspace_model
 from app.services.workspace_handoff import workspace_answer, workspace_origin, workspace_run_visible
 from app.services.workspace_hooks import register_workspace_run_hooks
 from app.services.workspace_routing import workspace_text_models
@@ -408,6 +408,7 @@ async def summarize_workspace(model, request: str, sources: list[dict], missing:
                         continue
                     seen_ids.add(cid)
                     citations.append(chunk_index[cid])
+        usage = extract_message_usage(reply)
     except Exception:  # noqa: BLE001 - 汇总供应商异常时仍可交付原答。
         return {"answer": "", "citations": [], "rejected_citations": 0}
 
@@ -424,6 +425,7 @@ async def summarize_workspace(model, request: str, sources: list[dict], missing:
         "answer": "\n\n".join(sections).strip(),
         "citations": citations,
         "rejected_citations": rejected_citations,
+        "usage": usage,
     }
 
 
@@ -479,24 +481,45 @@ async def coordinate_workspace_turn(sessions: async_sessionmaker[AsyncSession]) 
         models = await workspace_text_models(db, thread.model_id)
         if not models and thread.model_id is not None:
             models = await workspace_text_models(db)
+        summary_model_meta = models[0][0] if models and sources else None
         try:
             model = build_chat_model(*models[0], max_output_tokens=1800) if models and sources else None
         except Exception:  # noqa: BLE001 - 保留原始交付。
             model = None
         budget_reason = None
+        summary_reservation_id = None
         if model is not None:
+            est_input = estimate_text_tokens(dispatch.message[:4000] + "\n".join(item["answer"] for item in sources))
             try:
-                await reserve_workspace_model(db, identity, models[0][0])
+                summary_reservation_id = await reserve_workspace_model(
+                    db,
+                    identity,
+                    summary_model_meta,
+                    estimated_input_tokens=est_input,
+                    max_output_tokens=1800,
+                    call_scope="summary",
+                )
             except WorkspaceBudgetExceeded as exc:
                 model = None
                 budget_reason = str(exc)
         request_text = dispatch.message
         followup_reason = (dispatch.followup or {}).get("reason")
     summary_result = await summarize_workspace(model, request_text, sources, missing)
+    summary_usage = summary_result.pop("usage", None)
     answer = summary_result["answer"]
     if budget_reason is not None:
         answer = "\n\n".join(filter(None, (budget_reason + "。请查看已完成的成员交付。", answer)))
     async with sessions.begin() as db:
+        if summary_reservation_id is not None:
+            total_tok, in_tok, out_tok = summary_usage or (None, None, None)
+            await settle_workspace_model(
+                db,
+                summary_reservation_id,
+                summary_model_meta,
+                total_tokens=total_tok,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+            )
         saved = await db.execute(
             update(WorkspaceDispatch)
             .where(

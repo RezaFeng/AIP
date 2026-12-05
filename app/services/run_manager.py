@@ -45,7 +45,7 @@ from app.models.artifact import Artifact
 from app.models.run_approval import RunApproval
 from app.models.tool import ToolInvocation
 from app.models.base import shanghai_now
-from app.services.run_hooks import iter_model_call_guards, iter_run_claim_guards, iter_run_state_listeners
+from app.services.run_hooks import iter_model_call_guards, iter_model_call_settlers, iter_run_claim_guards, iter_run_state_listeners
 
 
 class RunConflictError(Exception):
@@ -334,7 +334,7 @@ async def create_run(
     return run
 
 
-async def reserve_model_call(db: AsyncSession, run_id: str, lease_token: str) -> None:
+async def reserve_model_call(db: AsyncSession, run_id: str, lease_token: str, *, estimated_input_tokens: int | None = None) -> None:
     """在请求模型前按有效租约原子计数，并阻止超过运行上限的调用。"""
     now = shanghai_now(naive=True)
     statement = (
@@ -355,7 +355,7 @@ async def reserve_model_call(db: AsyncSession, run_id: str, lease_token: str) ->
         run = await db.get(AgentRun, run_id)
         if run is not None:
             for guard in iter_model_call_guards():
-                await guard(db, run)
+                await guard(db, run, estimated_input_tokens=estimated_input_tokens)
         return
     run = await db.get(AgentRun, run_id)
     if (
@@ -425,6 +425,26 @@ async def record_model_cost(db: AsyncSession, run_id: str, lease_token: str, cos
     run = await db.get(AgentRun, run_id)
     await db.refresh(run)
     return run.max_estimated_cost is not None and run.estimated_cost > run.max_estimated_cost
+
+
+async def settle_model_call(
+    db: AsyncSession,
+    run_id: str,
+    lease_token: str,
+    *,
+    total_tokens: int | None,
+    input_tokens: int | None,
+    output_tokens: int | None,
+) -> None:
+    """通知已注册的用量结算器，将上游实际用量结算回调用前预留额度。"""
+    settlers = iter_model_call_settlers()
+    if not settlers:
+        return
+    run = await db.get(AgentRun, run_id)
+    if run is None or run.lease_token != lease_token:
+        return
+    for settler in settlers:
+        await settler(db, run, total_tokens=total_tokens, input_tokens=input_tokens, output_tokens=output_tokens)
 
 
 async def reserve_tool_call(db: AsyncSession, run_id: str, lease_token: str) -> None:
