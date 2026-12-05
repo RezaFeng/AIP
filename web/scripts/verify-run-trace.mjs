@@ -83,7 +83,7 @@ async function fixture(page, role = "user") {
       return send(paging(rows, 21, page));
     }
     if (path.endsWith("/sessions/" + session.id + "/models")) return send([]);
-    if (path === "/workspace/threads") return send([{ id: "workspace-thread", title: "订单复核工作区" }]);
+    if (path === "/workspace/threads") return send({ items: [{ id: "workspace-thread", title: "订单复核工作区" }], next_cursor: null });
     if (path === "/workspace/models" || path === "/artifacts") return send([]);
     if (path === "/workspace/threads/workspace-thread") return send({
       id: "workspace-thread", title: "订单复核工作区", turns: [

@@ -481,24 +481,34 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
   </section>;
 }
 
+type ThreadListPage = { items: Thread[]; next_cursor: string | null };
+
 export default function WorkspaceChat() {
   const { threadId } = useParams();
   const navigate = useNavigate();
   const [threads, setThreads] = useState<Thread[]>([]);
   const [archived, setArchived] = useState(false);
-  const [offset, setOffset] = useState(0);
+  const [cursorHistory, setCursorHistory] = useState<(string | null)[]>([null]);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [revision, refresh] = useState(0);
   const [error, setError] = useState("");
   const [creating, setCreating] = useState(false);
   const creatingId = useRef<string>();
   const busy = useRef(false);
+  const currentCursor = cursorHistory.at(-1) ?? null;
   useEffect(() => {
     const controller = new AbortController();
-    request<Thread[]>(`/workspace/threads?offset=${offset}&archived=${archived}`, { signal: controller.signal }).then(items => {
-      if (!controller.signal.aborted) { setThreads(items); setError(""); }
+    const query = new URLSearchParams({ archived: String(archived) });
+    if (currentCursor) query.set("cursor", currentCursor);
+    request<ThreadListPage>(`/workspace/threads?${query}`, { signal: controller.signal }).then(page => {
+      if (!controller.signal.aborted) {
+        setThreads(page.items);
+        setNextCursor(page.next_cursor);
+        setError("");
+      }
     }).catch(e => { if (!controller.signal.aborted) setError(failureText(e)); });
     return () => controller.abort();
-  }, [offset, revision, threadId, archived]);
+  }, [currentCursor, revision, threadId, archived]);
 
   async function create() {
     if (busy.current) return;
@@ -508,7 +518,8 @@ export default function WorkspaceChat() {
     try {
       const result = await request<Thread>("/workspace/threads", { method: "POST", body: JSON.stringify({ id: creatingId.current }) });
       creatingId.current = undefined;
-      setOffset(0);
+      setCursorHistory([null]);
+      setNextCursor(null);
       setArchived(false);
       navigate(`/chat/${result.id}`);
     } catch (e) { setError(failureText(e)); }
@@ -519,17 +530,20 @@ export default function WorkspaceChat() {
     <aside className="sessions-rail" aria-label="主对话列表">
       <div className="sessions-rail-top"><strong>工作区对话</strong><Button icon={<Plus size={16} />} onClick={() => void create()} loading={creating}>新建对话</Button></div>
       <Tabs activeKey={archived ? "archived" : "active"} items={[{ key: "active", label: "进行中" }, { key: "archived", label: "已归档" }]}
-        onChange={key => { setThreads([]); setArchived(key === "archived"); setOffset(0); }} />
+        onChange={key => { setThreads([]); setArchived(key === "archived"); setCursorHistory([null]); setNextCursor(null); }} />
       {error && <Alert type="error" message={error} action={<Button onClick={() => refresh(n => n + 1)}>重试</Button>} />}
       <div className="sessions-list">{threads.map(item => <Link key={item.id} className={`sessions-list-open ${item.id === threadId ? "sessions-list-row-active" : ""}`}
         to={`/chat/${item.id}`}><MessageSquareText size={16} /><span><strong>{item.title}</strong></span></Link>)}
         {archived && !threads.length && !error && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无已归档的对话" />}
       </div>
-      <Space>{offset > 0 && <Button onClick={() => setOffset(n => n - 30)}>上一页</Button>}{threads.length === 30 && <Button onClick={() => setOffset(n => n + 30)}>下一页</Button>}</Space>
+      <Space>
+        {cursorHistory.length > 1 && <Button onClick={() => setCursorHistory(history => history.slice(0, -1))}>上一页</Button>}
+        {nextCursor && <Button onClick={() => setCursorHistory(history => [...history, nextCursor])}>下一页</Button>}
+      </Space>
     </aside>
     {threadId ? <Conversation key={threadId} id={threadId} onChanged={(nextArchived, deleted) => {
-      if (nextArchived !== undefined) { setArchived(nextArchived); setOffset(0); }
-      if (deleted) { setOffset(0); navigate("/chat"); }
+      if (nextArchived !== undefined) { setArchived(nextArchived); setCursorHistory([null]); setNextCursor(null); }
+      if (deleted) { setCursorHistory([null]); setNextCursor(null); navigate("/chat"); }
       refresh(n => n + 1);
     }} /> : <div className="sessions-placeholder"><Empty description="选择或新建主对话" /></div>}
   </div></div>;

@@ -17,6 +17,7 @@ from app.models.base import CustomBaseModel, ShanghaiDateTime, shanghai_now
 class WorkspaceThread(CustomBaseModel):
     __table_name__ = "workspace_thread"
     __table_args__ = (
+        Index("ix_yp_workspace_thread_owner_list", "owner_id", "is_deleted", "archived", "updated_at", "id"),
         {
             "comment": "工作区私有主对话",
         },

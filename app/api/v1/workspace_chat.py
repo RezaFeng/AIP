@@ -5,6 +5,10 @@
 
 """工作区主对话、指定成员和单任务 AG-UI 提交。"""
 
+import base64
+import binascii
+import json
+from datetime import datetime
 from hashlib import sha256
 from typing import Literal
 from uuid import UUID, uuid4, uuid5
@@ -12,7 +16,7 @@ from uuid import UUID, uuid4, uuid5
 from ag_ui.core import RunAgentInput
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import or_, select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -167,22 +171,76 @@ async def create_thread(body: ThreadCreateIn, actor: Admin = Depends(get_current
     return api_response(http_code=201, code=201, data=thread_header(thread))
 
 
+def _encode_thread_cursor(thread: WorkspaceThread) -> str:
+    """编码工作区目录键集分页游标。"""
+    payload = json.dumps(
+        {
+            "u": thread.updated_at.isoformat(),
+            "i": thread.id,
+        },
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def _decode_thread_cursor(cursor: str) -> tuple[datetime, str]:
+    """解析并校验工作区目录键集游标。"""
+    try:
+        padding = "=" * (-len(cursor) % 4)
+        raw = base64.urlsafe_b64decode(cursor + padding)
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict) or set(data) != {"u", "i"}:
+            raise ValueError("游标字段无效")
+        updated_at = datetime.fromisoformat(data["u"])
+        thread_id = data["i"]
+        if not isinstance(thread_id, str) or not thread_id or len(thread_id) > 36:
+            raise ValueError("游标标识无效")
+    except (binascii.Error, UnicodeDecodeError, ValueError, TypeError) as exc:
+        raise CustomException(status_code=400, custom_code=10006, detail="无效的分页游标") from exc
+    return updated_at.replace(tzinfo=None) if updated_at.tzinfo else updated_at, thread_id
+
+
 @router.get("/threads", summary="查询我的主对话")
 async def list_threads(
-    offset: int = Query(0, ge=0, description="目录偏移", examples=[0]),
+    cursor: str | None = Query(default=None, description="键集分页游标"),
+    limit: int = Query(30, ge=1, le=100, description="单页返回数量", examples=[30]),
     archived: bool = Query(False, description="是否查询归档目录", examples=[False]),
     actor: Admin = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """按最近更新顺序返回本人主对话，每页三十条。"""
-    rows = await db.scalars(
-        select(WorkspaceThread)
-        .where(WorkspaceThread.owner_id == actor.id, WorkspaceThread.is_deleted == 0, WorkspaceThread.archived == archived)
-        .order_by(WorkspaceThread.updated_at.desc(), WorkspaceThread.id)
-        .offset(offset)
-        .limit(30),
+    """按最近更新倒序基于键集游标分页返回本人主对话。"""
+    conditions = [
+        WorkspaceThread.owner_id == actor.id,
+        WorkspaceThread.is_deleted == 0,
+        WorkspaceThread.archived == archived,
+    ]
+    if cursor is not None:
+        cursor_dt, cursor_id = _decode_thread_cursor(cursor)
+        conditions.append(
+            or_(
+                WorkspaceThread.updated_at < cursor_dt,
+                and_(WorkspaceThread.updated_at == cursor_dt, WorkspaceThread.id < cursor_id),
+            ),
+        )
+    rows = list(
+        await db.scalars(
+            select(WorkspaceThread)
+            .where(*conditions)
+            .order_by(WorkspaceThread.updated_at.desc(), WorkspaceThread.id.desc())
+            .limit(limit + 1),
+        ),
     )
-    return api_response(data=[thread_header(row) for row in rows], is_pop=False)
+    has_more = len(rows) > limit
+    items = rows[:limit]
+    next_cursor = _encode_thread_cursor(items[-1]) if has_more and items else None
+    return api_response(
+        data={
+            "items": [thread_header(row) for row in items],
+            "next_cursor": next_cursor,
+        },
+        is_pop=False,
+    )
 
 
 @router.get("/models", summary="查询工作区普通对话可用模型")

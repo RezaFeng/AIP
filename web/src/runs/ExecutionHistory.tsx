@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Button, Empty, Pagination, Select, Skeleton, Tabs } from "antd";
 import { ArrowUpRight, History } from "lucide-react";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
@@ -8,7 +8,7 @@ import { useResourceQuery } from "../hooks/useResourceQuery";
 import { LoadError, SessionDirectory, useRunAgentDirectory, type Update } from "./SessionDirectory";
 import RunStatus from "./RunStatus";
 import PlatformHistory from "./PlatformHistory";
-import { positiveInteger, runHref, sessionHref, traceTime, workspaceRunHref, type WorkspaceRunPage } from "./run-view";
+import { runHref, sessionHref, traceTime, workspaceRunHref, type WorkspaceRunPage } from "./run-view";
 import "../styles/run-trace.css";
 
 function SessionHistory({ agent, session, page, update }: { agent: number; session: string; page: number; update: Update }) {
@@ -36,22 +36,29 @@ function SessionHistory({ agent, session, page, update }: { agent: number; sessi
 function ThreadDirectory({ params, update }: { params: URLSearchParams; update: Update }) {
   const thread = params.get("thread");
   const archived = params.has("archive");
-  const page = positiveInteger(params.get("threadPage")) ?? 1;
-  const load = useCallback(() => request<{ id: string; title: string }[]>("/workspace/threads?" +
-    new URLSearchParams({ offset: String((page - 1) * 30), archived: String(archived) })), [page, archived]);
-  const { data, loading, error, refresh } = useResourceQuery(load, []);
-  const options = data.map(row => ({ label: row.title, value: row.id }));
+  const [cursorHistory, setCursorHistory] = useState<(string | null)[]>([null]);
+  const currentCursor = cursorHistory.at(-1) ?? null;
+  const load = useCallback(() => {
+    const query = new URLSearchParams({ archived: String(archived) });
+    if (currentCursor) query.set("cursor", currentCursor);
+    return request<{ items: { id: string; title: string }[]; next_cursor: string | null }>("/workspace/threads?" + query);
+  }, [currentCursor, archived]);
+  const { data, loading, error, refresh } = useResourceQuery(load, { items: [], next_cursor: null });
+  const options = data.items.map(row => ({ label: row.title, value: row.id }));
   if (thread && !options.some(item => item.value === thread)) options.unshift({ label: thread, value: thread });
   return <div className="history-filter">
     <Tabs activeKey={archived ? "archive" : "active"} items={[{ key: "active", label: "进行中" }, { key: "archive", label: "已归档" }]}
-      onChange={key => update({ archive: key === "archive" ? 1 : undefined, thread: undefined, threadPage: undefined, before: undefined })} />
+      onChange={key => {
+        setCursorHistory([null]);
+        update({ archive: key === "archive" ? 1 : undefined, thread: undefined, before: undefined });
+      }} />
     <label htmlFor="history-thread">工作区对话</label>
     <Select id="history-thread" aria-label="工作区对话" value={thread ?? undefined} options={options} loading={loading}
       placeholder="选择工作区对话" showSearch optionFilterProp="label" onChange={value => update({ thread: value, before: undefined })} />
     {error && <LoadError error={error} retry={refresh} />}
     {!loading && <div className="history-pager">
-      {page > 1 && <Button size="small" onClick={() => update({ threadPage: page - 1 })}>上一页对话</Button>}
-      {data.length === 30 && <Button size="small" onClick={() => update({ threadPage: page + 1 })}>下一页对话</Button>}
+      {cursorHistory.length > 1 && <Button size="small" onClick={() => setCursorHistory(history => history.slice(0, -1))}>上一页对话</Button>}
+      {data.next_cursor && <Button size="small" onClick={() => setCursorHistory(history => [...history, data.next_cursor])}>下一页对话</Button>}
     </div>}
   </div>;
 }

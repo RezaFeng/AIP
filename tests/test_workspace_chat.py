@@ -603,8 +603,8 @@ def test_workspace_conversation_lifecycle(tmp_path, monkeypatch):
             assert (await client.put(url, headers=headers, json=dict(expected_version=1, archived=True))).status_code == 409
             assert (await client.put(url, headers=headers, json=dict(expected_version=2, archived=True))).status_code == 200
             base = "/api/v1/workspace/threads"
-            assert (await client.get(base, headers=headers)).json()["data"] == []
-            assert (await client.get(base + "?archived=true", headers=headers)).json()["data"][0]["id"] == identity
+            assert (await client.get(base, headers=headers)).json()["data"]["items"] == []
+            assert (await client.get(base + "?archived=true", headers=headers)).json()["data"]["items"][0]["id"] == identity
             dispatch = dict(mode="auto", expected_version=3, request_id=str(uuid4()), message="在吗？")
             assert (await client.post(url + "/dispatch", headers=headers, json=dispatch)).status_code == 409
             assert (await client.post(url + "/ag-ui", headers=headers, json=task(identity, 3))).status_code == 409
@@ -617,7 +617,7 @@ def test_workspace_conversation_lifecycle(tmp_path, monkeypatch):
             assert (await client.delete(url, headers=headers, params=dict(expected_version=4))).status_code == 409
             assert (await client.delete(url, headers=headers, params=dict(expected_version=5))).status_code == 200
             assert (await client.get(url, headers=headers)).status_code == 404
-            assert (await client.get(base + "?archived=true", headers=headers)).json()["data"] == []
+            assert (await client.get(base + "?archived=true", headers=headers)).json()["data"]["items"] == []
             assert (await client.get(f"/api/v1/agents/1/ag-ui/threads/{session_id}", headers=headers)).status_code == 404
             assert (await client.get(f"/api/v1/runs/{run_id}/messages", headers=headers)).status_code == 200
 
