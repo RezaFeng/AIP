@@ -53,6 +53,7 @@ from app.models.agent_run import AgentRun
 from app.services.run_dispatcher import DatabaseRunQueue, RunQueue, dispatch_next_run, dispatch_run
 from app.services.run_executor import ToolResolver
 from app.services.workspace_coordination import coordinate_workspace_turn
+from app.services.workspace_cleanup import prune_deleted_workspace_data
 from app.services.run_manager import expire_approvals, expire_queued_runs, recover_expired_runs
 from app.services.run_reconciler import reconcile_expired_runs
 from app.services.runtime_checkpoint import open_async_checkpointer
@@ -260,6 +261,7 @@ async def run_worker(
                 if once:
                     await prepare_next_tool_environment(AsyncSessionLocal)
                     await prune_deleted_knowledge_blobs(AsyncSessionLocal)
+                    await prune_deleted_workspace_data(AsyncSessionLocal)
                     await process_next_knowledge_job(AsyncSessionLocal)
                     await process_next_memory_job(AsyncSessionLocal)
                     await process_next_memory_embedding(AsyncSessionLocal)
@@ -290,6 +292,12 @@ async def run_worker(
                             logger.info("已清理 {} 个到期文件及 {} 个孤儿文件", expired_files, orphan_files)
                     except Exception as exc:
                         logger.error("文件清理失败：{}", type(exc).__name__)
+                    try:
+                        purged_ws = await prune_deleted_workspace_data(AsyncSessionLocal)
+                        if purged_ws["threads"]:
+                            logger.info("已清理 {} 条过期工作区对话记录", purged_ws["threads"])
+                    except Exception as exc:
+                        logger.error("工作区清理失败：{}", type(exc).__name__)
                 if once:
                     run = await dispatch_next_run(AsyncSessionLocal, checkpoint_path, resolve_tools=resolve_tools, mcp_worker_id=mcp_pool.worker_id)
                     await mcp_pool.sweep()

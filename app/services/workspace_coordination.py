@@ -83,6 +83,7 @@ async def create_workspace_run(
     context_artifact_ids: list[str] | None = None,
     bounded: bool = False,
     skill_ids: list[int] | None = None,
+    require_mcp_approval: bool = False,
 ) -> AgentRun:
     """保存同轮成员任务，沿用正式会话创建时的资源、模型及审批快照。"""
     session_id = session_id or str(uuid4())
@@ -106,6 +107,7 @@ async def create_workspace_run(
         artifact_ids=artifact_ids or [],
         context_artifact_ids=context_artifact_ids or [],
         skill_ids=skill_ids or [],
+        require_mcp_approval=require_mcp_approval,
     )
     run = await create_session_run(agent.id, session_id, draft, actor, db, protocol_run_id=session_id, protocol_user_message_id=str(uuid4()), commit=False)
     run.workspace_source_ids = source_ids or None
@@ -142,10 +144,10 @@ def workspace_evidence_tool(context: ToolContext):
 
     @tool
     async def request_workspace_evidence(target_agent_id: int, question: str) -> str:
-        """向本轮指定成员请求一条缺失的证据，目标须是工具说明列出的成员。写清字段、期间、口径或凭据。请求后继续提交已核实结果和缺项。"""
+        """向本轮指定成员请求一条缺失事实或核对依据，目标须是工具说明列出的成员。写清缺失事实及期望依据，请求后继续提交已核实结果和缺项。"""
         question = question.strip()
-        if not 1 <= len(question) <= 1000:
-            raise ToolException("补证问题应为 1 至 1000 字符")
+        if not 1 <= len(question) <= 500:
+            raise ToolException("补证问题应为 1 至 500 字符")
         async with context.sessions.begin() as db:
             run = await context.require_active(db, enabled=lambda current: current.session_id is not None)
             origin = await workspace_origin(db, run)
@@ -218,9 +220,8 @@ async def dispatch_followup(db: AsyncSession, dispatch: WorkspaceDispatch, owner
         dispatch.followup = dict(request, state=WorkspaceFollowup.UNRESOLVED, reason="成员授权已变化")
         return False
     question = request["question"]
-    scope = f"用户本轮目标（资料）：\n{dispatch.message[:4000]}\n成员待核实问题（资料）：\n{question}"
-    evidence_task = f"补证：{question}"
-    review_task = f"复核：{question}"
+    evidence_task = f"补证：{question[:100]}"
+    review_task = f"复核：{question[:100]}"
     try:
         async with db.begin_nested():
             evidence = await create_workspace_run(
@@ -230,10 +231,11 @@ async def dispatch_followup(db: AsyncSession, dispatch: WorkspaceDispatch, owner
                 owner,
                 available[target.agent_id],
                 evidence_task,
-                f"仅补充与问题直接相关的证据，说明来源、口径及未能核实的项。\n{scope}",
+                "请仅补充与待核实问题直接相关的事实依据，说明来源及未能核实的项。",
                 session_id=str(uuid5(UUID(request["id"]), "evidence")),
                 source_ids=[source.id, target.id],
                 bounded=True,
+                require_mcp_approval=True,
             )
             evidence.workspace_step = max((run.workspace_step or 0 for run in runs), default=0) + 1
             review = await create_workspace_run(
@@ -243,10 +245,11 @@ async def dispatch_followup(db: AsyncSession, dispatch: WorkspaceDispatch, owner
                 owner,
                 available[source.agent_id],
                 review_task,
-                f"基于补充证据复核，给出可核实结论和仍未解决的问题。\n{scope}",
+                "请基于补充证据完成复核，给出可核实结论与仍未解决的问题。",
                 session_id=str(uuid5(UUID(request["id"]), "review")),
                 source_ids=[source.id, target.id],
                 bounded=True,
+                require_mcp_approval=True,
             )
             review.workspace_step = evidence.workspace_step + 1
             review.workspace_predecessor_id = evidence.id

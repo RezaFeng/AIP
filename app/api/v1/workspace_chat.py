@@ -55,6 +55,7 @@ from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
 from app.models.agent_session import AgentSession
+from app.models.base import shanghai_now
 from app.models.skill import AgentSkill, Skill
 from app.models.tool import AgentTool, UserTool
 from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread
@@ -315,7 +316,7 @@ async def delete_thread(
 ):
     """逻辑删除主对话及其子会话，保留运行记录和导出文件。"""
     thread = await owned_thread(db, thread_id, actor.id)
-    if not await claim_thread(db, thread, expected_version, require_active=False, archived=True, is_deleted=1):
+    if not await claim_thread(db, thread, expected_version, require_active=False, archived=True, is_deleted=1, deleted_at=shanghai_now(naive=True)):
         raise protocol_conflict("主对话已更新，请刷新后操作")
     await ensure_idle(db, thread)
     conditions = (AgentSession.workspace_thread_id == thread_id, AgentSession.owner_id == actor.id, AgentSession.is_deleted == 0)
@@ -416,6 +417,7 @@ async def cancel_workspace_turn(thread_id: str, turn: int, actor: Admin = Depend
     for run in runs:
         if run.state not in TERMINAL_STATES:
             await request_cancel(db, run.id, actor.id)
+    audit(db, "workspace.turn_cancelled", actor_id=actor.id, subject=thread_id)
     seq = await record_workspace_event(db, thread_id, "turn_cancelled", turn=turn)
     await db.commit()
     await notify_workspace_event(thread_id, seq)
@@ -698,6 +700,7 @@ async def dispatch_manual_turn(
             routing=dict(
                 policy_version=4,
                 reason_type="manual",
+                reason=f"指定成员：{agent.name}"[:200],
                 agent_ids=[agent.id],
                 candidate_versions={agent.id: agent.version},
                 assignments=[dict(agent_id=agent.id, task=task_label)],
@@ -753,20 +756,23 @@ async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(ge
     existing = await dispatch_response(db, thread.id, body, fingerprint)
     if existing:
         return existing
-    if body.mode == WorkspaceMode.MANUAL:
-        if body.agent_id is None or body.member_ids or body.consult_all or body.resume_turn is not None:
-            raise protocol_conflict("指定成员模式参数无效")
-    elif body.agent_id is not None:
-        raise protocol_conflict("仅指定成员模式允许传入 agent_id")
     require_active_thread(thread)
     if thread.version != body.expected_version:
         raise protocol_conflict("主对话已更新，请刷新后发送")
+    is_catalog = not body.artifact_ids and not body.context_artifact_ids and body.resume_turn is None and is_workspace_catalog_request(body.message)
+    continuing = not body.artifact_ids and not body.context_artifact_ids and is_workspace_continue(body.message)
     if body.mode == WorkspaceMode.MANUAL:
-        return await dispatch_manual_turn(db, thread, actor, body, fingerprint)
-    if not body.artifact_ids and not body.context_artifact_ids and body.resume_turn is None and is_workspace_catalog_request(body.message):
+        if body.member_ids or body.consult_all or body.resume_turn is not None:
+            raise protocol_conflict("指定成员模式参数无效")
+        if body.agent_id is None and not is_catalog and not continuing:
+            raise protocol_conflict("指定成员模式参数无效")
+    elif body.agent_id is not None:
+        raise protocol_conflict("仅指定成员模式允许传入 agent_id")
+    if is_catalog:
         return await record_workspace_catalog(db, thread, body, fingerprint)
     require_workspace_dispatch()
-    continuing = not body.artifact_ids and not body.context_artifact_ids and is_workspace_continue(body.message)
+    if body.mode == WorkspaceMode.MANUAL and not continuing:
+        return await dispatch_manual_turn(db, thread, actor, body, fingerprint)
     source_ids_for_continue = None
     if body.resume_turn is not None and not continuing:
         raise protocol_conflict("继续原轮次时请使用「继续执行」")
@@ -873,9 +879,14 @@ async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(ge
     if recent is None:
         recent = await workspace_history(db, thread_id, actor.id, body.expected_version)
     if source_ids_for_continue is not None:
-        decision = Decision(assignments=[], question="", source_run_ids=source_ids_for_continue)
+        decision = Decision(assignments=[], question="", source_run_ids=source_ids_for_continue, reason_type="fallback", reason="延续对话上下文")
     elif body.consult_all:
-        decision = Decision(assignments=[Assignment(agent_id=agent_id, task="独立回答本轮问题") for agent_id in body.member_ids], question="")
+        decision = Decision(
+            assignments=[Assignment(agent_id=agent_id, task="独立回答本轮问题") for agent_id in body.member_ids],
+            question="",
+            reason_type="consult_all",
+            reason="同题征询指定成员",
+        )
     else:
         if not await initialize_workspace_budget(db, thread.id, body.expected_version, before_claim=True):
             existing = await dispatch_response(db, thread.id, body, fingerprint)
@@ -923,6 +934,8 @@ async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(ge
         allow_followup=len(decision.assignments) == 2 and decision.allow_followup and get_config().WORKSPACE_CHAT_FOLLOWUP_ENABLED,
         routing=dict(
             policy_version=4,
+            reason_type=decision.reason_type if decision.assignments else "fallback",
+            reason=decision.reason,
             candidate_count=len(candidates),
             recall_applied=bool(recall.get("recall_applied", False)),
             recalled_agent_ids=recall.get("recalled_agent_ids", [item["id"] for item in candidates]),

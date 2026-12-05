@@ -633,6 +633,7 @@ async def workspace_snapshot(
     data["coordination"] = {}
     data["uncovered"] = {}
     data["resumed_from"] = {}
+    data["routing_reasons"] = {}
     visible = {row["run_id"] for row in turns}
     visible_turns = {row["turn"] for row in turns}
     active_turns = {row["turn"] for row in turns if row["state"] not in TERMINAL_STATES}
@@ -649,6 +650,11 @@ async def workspace_snapshot(
         routing = dispatch.routing or {}
         if routing.get("resumed_from") is not None:
             data["resumed_from"][dispatch.turn] = routing["resumed_from"]
+        if routing.get("reason_type") and (dispatch.turn in visible_turns or dispatch.fallback_run_id is not None or dispatch.coordination is not None):
+            data["routing_reasons"][dispatch.turn] = {
+                "type": routing["reason_type"],
+                "reason": routing.get("reason") or "",
+            }
         if routing.get("missing") and dispatch.turn in visible_turns:
             data["uncovered"][dispatch.turn] = routing["missing"]
         if routing.get("workflow") and not routing.get("resumed_from") and dispatch.turn in visible_turns:
@@ -879,25 +885,28 @@ async def workspace_thread_snapshot_page(
     before_turn: int | None,
     cursor: str | None,
 ) -> dict:
-    """分页恢复主对话投影；省略 limit 时默认只取最近 20 轮，无变化轮询早退。"""
+    """分页恢复主对话投影；省略 limit 时默认只取最近 20 轮，无变化条件游标早退。"""
     upper = min(before_turn or thread.version, thread.version)
     page_limit = limit or 20
     all_turns = (
         select(WorkspaceDispatch.turn.label("turn"))
-        .where(WorkspaceDispatch.thread_id == thread.id, WorkspaceDispatch.turn < upper)
+        .where(WorkspaceDispatch.thread_id == thread.id, WorkspaceDispatch.turn < thread.version)
         .union(
             select(AgentSession.workspace_turn).where(
                 AgentSession.workspace_thread_id == thread.id,
-                AgentSession.workspace_turn < upper,
+                AgentSession.workspace_turn < thread.version,
                 AgentSession.owner_id == owner_id,
                 AgentSession.is_deleted == 0,
             ),
         )
         .subquery()
     )
-    page = list(await db.scalars(select(all_turns.c.turn).order_by(all_turns.c.turn.desc()).limit(page_limit + 1)))
-    page_turns = page[:page_limit]
-    next_before = page[page_limit - 1] if len(page) > page_limit else None
+    all_ordered = list(await db.scalars(select(all_turns.c.turn).order_by(all_turns.c.turn.asc())))
+    ordinal_by_turn = {turn_key: index for index, turn_key in enumerate(all_ordered, start=1)}
+    eligible = [turn_key for turn_key in all_ordered if turn_key < upper]
+    descending = list(reversed(eligible))
+    page_turns = descending[:page_limit]
+    next_before = descending[page_limit - 1] if len(descending) > page_limit else None
     current_cursor, preloaded = await _compute_poll_fingerprint(
         db,
         thread,
@@ -909,6 +918,8 @@ async def workspace_thread_snapshot_page(
     if current_cursor == cursor:
         return {"cursor": current_cursor, "unchanged": True}
     data = await workspace_snapshot(db, thread, owner_id, page_turns=page_turns, preloaded=preloaded)
+    relevant_turns = set(page_turns) | set(data["resumed_from"].values())
+    data["turn_indexes"] = {turn_key: ordinal_by_turn[turn_key] for turn_key in sorted(relevant_turns) if turn_key in ordinal_by_turn}
     data["event_seq"] = int(thread.event_seq or 0)
     data["next_before"] = next_before
     data["before_turn"] = before_turn

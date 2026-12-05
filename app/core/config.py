@@ -149,6 +149,7 @@ class BaseConfig(BaseSettings):
     # 产物配置参数
     ARTIFACT_STORAGE_DIR: str = ".run-private/artifacts"
     ARTIFACT_RETENTION_DAYS: int = 30
+    WORKSPACE_DELETED_RETENTION_DAYS: int = 30
     ARTIFACT_OWNER_MAX_BYTES: int = 1024 * 1024 * 1024
     ARTIFACT_OWNER_MAX_FILES: int = 1000
     ARTIFACT_REQUIRE_MALWARE_SCAN: bool = False

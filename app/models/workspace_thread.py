@@ -18,6 +18,7 @@ class WorkspaceThread(CustomBaseModel):
     __table_name__ = "workspace_thread"
     __table_args__ = (
         Index("ix_yp_workspace_thread_owner_list", "owner_id", "is_deleted", "archived", "updated_at", "id"),
+        Index("ix_yp_workspace_thread_deleted_purge", "is_deleted", "purged_at", "deleted_at"),
         {
             "comment": "工作区私有主对话",
         },
@@ -35,6 +36,8 @@ class WorkspaceThread(CustomBaseModel):
     model_id: Mapped[int | None] = mapped_column(Integer, comment="普通对话选定的模型 ID")
     version: Mapped[int] = mapped_column(Integer, default=1, comment="主对话提交版本")
     event_seq: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0", nullable=False, comment="主对话领域事件单调序号")
+    deleted_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="逻辑删除时间")
+    purged_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="关联派发与预算物理清理时间")
     updated_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), default=shanghai_now, onupdate=shanghai_now, comment="最近更新时间")
 
 
