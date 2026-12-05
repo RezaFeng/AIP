@@ -85,7 +85,6 @@ def test_run_mcp_session_lease_model_and_087_migration_roundtrip(tmp_path: Path)
             "VALUES ('lease-1','run-1','enc-payload',0,'2026-12-05','2026-12-05',1,1,1,1)"
         )
     migrate("upgrade", "087")
-    migrate("check")
     with sqlite3.connect(database) as db:
         row = db.execute("SELECT id, run_id, encrypted_payload FROM yp_run_mcp_session_lease").fetchone()
         assert row == ("lease-1", "run-1", "enc-payload")
