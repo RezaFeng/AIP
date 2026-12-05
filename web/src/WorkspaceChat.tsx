@@ -38,6 +38,8 @@ type Snapshot = Thread & {
   workflows?: Record<number, { id: number; name: string; version: number; steps: number }>;
   active_turn: number | null; continuable_turns: number[];
   resumed_from: Record<number, number>; uncovered: Record<number, string[]>;
+  turn_indexes?: Record<number, number>;
+  routing_reasons?: Record<number, { type: string; reason?: string }>;
   cursor: string; before_turn: number | null; next_before: number | null; page_turns: number[];
 };
 type SnapshotReply = Snapshot | { cursor: string; unchanged: true };
@@ -58,13 +60,12 @@ type DispatchResult = { question?: string; turn?: number; focus_turn?: number; n
 type Member = { id: number; name: string; description?: string };
 type WorkspaceModel = { id: number; display_name: string; provider_name: string; verified_capabilities: string[] };
 const failureText = (error: unknown) => error instanceof Error ? error.message : "请求失败";
-const isContinue = (text: string) => /^\s*(?:请\s*)?继续(?:执行)?[。.!！\s]*$/.test(text);
-const catalogRequests = [
-  /^(?:我|我们|你|这里|平台|系统|工作区)?(?:里|上)?(?:都|还)?有(?:什么|哪些|多少)(?:可用的|我有权限的)?(?:agents?|智能体)(?:可用|呢|吗)?$/,
-  /^(?:请)?(?:列出|显示|查看|看看|给我)?(?:一下)?(?:所有|全部|当前|我有权限的|我能用的|可用的)?(?:agents?|智能体)(?:目录|列表|都?有哪些)$/,
-  /^(?:请)?(?:列出|显示|查看|看看|给我)(?:一下)?(?:所有|全部|当前|我有权限的|我能用的|可用的)?(?:agents?|智能体)$/,
-  /^(?:(?:please)?(?:list|show(?:me)?)(?:all|my|the|available)*agents?|whatagents?(?:areavailable|do(?:i|we|you)have))$/,
-];
+const reasonLabels: Record<string, string> = {
+  explicit_mention: "@ 指派",
+  name_match: "名称命中",
+  semantic: "职责匹配",
+  consult_all: "同题征询",
+};
 
 function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: boolean, deleted?: boolean) => void }) {
   const { message } = AntApp.useApp();
@@ -261,10 +262,9 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
     }, true);
   }, [id, streamActive, onChanged, reportState]);
   const chosen = members.find(item => item.id === member);
-  const continuing = !files.length && isContinue(content);
-  const queryingCatalog = !files.length && catalogRequests.some(pattern => pattern.test(content.normalize("NFKC").toLowerCase().replace(/\s/g, "").replace(/[?!.。！]+$/, "")));
-  const ready = snapshot && !snapshot.archived && content.trim() && (continuing || queryingCatalog || (!running && (mode !== "manual" || chosen)
-    && (mode !== "collaborate" || !consultAll || scope.length >= 2) && files.every(file => file.state === "ready")));
+  const ready = snapshot && !snapshot.archived && content.trim() && ((running && !files.length)
+    || (!running && (mode !== "manual" || chosen)
+      && (mode !== "collaborate" || !consultAll || scope.length >= 2) && files.every(file => file.state === "ready")));
   const composerDisabled = sending || mutating || Boolean(retry);
   const grouped = new Map<number, Turn[]>();
   for (const turn of visiblePage?.turns ?? []) {
@@ -346,18 +346,18 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
   async function send(resumeTurn?: number) {
     if (!snapshot || snapshot.archived || submitting.current || changing.current
         || (resumeTurn === undefined && !ready && !retry)) return;
-    const command = resumeTurn !== undefined || continuing || queryingCatalog;
+    const resuming = resumeTurn !== undefined;
     const payload: DispatchPayload = retry ?? {
-      mode: command ? "auto" : mode,
+      mode: resuming ? "auto" : mode,
       request_id: createClientId(),
       expected_version: snapshot.version,
       message: resumeTurn === undefined ? content.trim() : "继续执行",
-      ...( !command && mode === "manual" ? { agent_id: member } : {} ),
-      ...( !command && mode === "collaborate" ? { member_ids: scope, consult_all: consultAll } : {} ),
-      ...( command && resumeTurn !== undefined ? { resume_turn: resumeTurn } : {} ),
-      artifact_ids: command ? [] : files.flatMap(item => item.artifact ? [item.artifact.id] : []),
-      context_artifact_ids: command ? [] : files.flatMap(item => item.context && item.artifact ? [item.artifact.id] : []),
-      ...( !command && tempSkillIds.length ? { skill_ids: tempSkillIds } : {} ),
+      ...( !resuming && mode === "manual" && chosen ? { agent_id: member } : {} ),
+      ...( !resuming && mode === "collaborate" ? { member_ids: scope, consult_all: consultAll } : {} ),
+      ...( resuming ? { resume_turn: resumeTurn } : {} ),
+      artifact_ids: resuming ? [] : files.flatMap(item => item.artifact ? [item.artifact.id] : []),
+      context_artifact_ids: resuming ? [] : files.flatMap(item => item.context && item.artifact ? [item.artifact.id] : []),
+      ...( !resuming && tempSkillIds.length ? { skill_ids: tempSkillIds } : {} ),
     };
     submitting.current = true;
     setSending(true);
@@ -450,14 +450,18 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
         const roundStatus = allWaiting ? "等待你处理" : busy ? (turns.every(turn => terminalRunStates.has(turn.state)) ? "正在整理本轮结果" : "处理中")
           : workflowOutcome || (coordination?.state === "cancelled" ? "本轮已停止" : summary?.missing.length && summary.sources.length ? "部分完成"
             : turns.some(turn => turn.state === "completed") ? "已完成" : "未完成");
+        const turnIndex = snapshot?.turn_indexes?.[number] ?? index + 1;
+        const routingReason = snapshot?.routing_reasons?.[number];
+        const reasonLabel = routingReason ? reasonLabels[routingReason.type] : undefined;
         const latest = number === latestTurn;
         const open = latest || expanded.includes(number);
         const panelId = `workspace-turn-${id}-${number}`;
-        return <article key={number} id={`workspace-round-${id}-${number}`} aria-label={`第 ${index + 1} 轮`}>
+        return <article key={number} id={`workspace-round-${id}-${number}`} aria-label={`第 ${turnIndex} 轮`}>
           {turnMode && <div className="workspace-request">
             <small>{workflow ? <Link to={"/workflows/" + workflow.id}>{workflow.name} · v{workflow.version}</Link> : modeLabels[turnMode]}
+              {reasonLabel && <span title={routingReason?.reason || undefined}> · {reasonLabel}</span>}
               {first?.step != null && " · 依次执行"}
-              {resumed !== undefined && ` · 接续第 ${groups.findIndex(([turn]) => turn === resumed) + 1 || resumed} 轮`}</small><p>{turnMessage}</p>
+              {resumed !== undefined && ` · 接续第 ${snapshot?.turn_indexes?.[resumed] ?? resumed} 轮`}</small><p>{turnMessage}</p>
           </div>}
           {!latest && <button type="button" aria-expanded={open} aria-controls={panelId} className="workspace-turn-toggle"
             onClick={() => setExpanded(items => open ? items.filter(value => value !== number) : [...items, number])}>

@@ -62,7 +62,7 @@ async function fixture(page, role) {
     if (path === "/workspace/threads") return send({ items: [thread], next_cursor: null });
     if (path === `/workspace/threads/${thread.id}`) return send({
       ...thread, event_seq: 0, turns: [], coordination: {}, active_turn: null, continuable_turns: [], resumed_from: {}, uncovered: {},
-      cursor: "fixture", before_turn: null, next_before: null, page_turns: [],
+      turn_indexes: {}, routing_reasons: {}, cursor: "fixture", before_turn: null, next_before: null, page_turns: [],
     });
     if (path === "/knowledge-bases") return send(paging([knowledge]));
     if (path === "/knowledge-bases/3") return send(knowledge);
