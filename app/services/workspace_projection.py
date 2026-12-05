@@ -909,6 +909,7 @@ async def workspace_thread_snapshot_page(
     if current_cursor == cursor:
         return {"cursor": current_cursor, "unchanged": True}
     data = await workspace_snapshot(db, thread, owner_id, page_turns=page_turns, preloaded=preloaded)
+    data["event_seq"] = int(thread.event_seq or 0)
     data["next_before"] = next_before
     data["before_turn"] = before_turn
     data["page_turns"] = page_turns

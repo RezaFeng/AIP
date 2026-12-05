@@ -6,6 +6,7 @@
 """流式运行事件内存合并刷盘及 Redis Pub/Sub 实时唤醒通道。"""
 
 import asyncio
+from collections.abc import Iterable
 import time
 
 from redis.exceptions import RedisError
@@ -22,33 +23,48 @@ def run_event_channel(run_id: str) -> str:
     return f"ypoint:run_events:{run_id}"
 
 
-async def notify_run_event(run_id: str, sequence: int | None = None) -> None:
+def workspace_thread_channel(thread_id: str) -> str:
+    """生成工作区主对话事件唤醒使用的 Redis Pub/Sub 频道名。"""
+    return f"yp:ws:events:{thread_id}"
+
+
+async def _publish_channel(channel: str, sequence: int | None = None) -> None:
     """在业务事务提交后向 Redis 发布轻量唤醒信号；不可用时静默降级。"""
     if not get_config().REDIS_ENABLED:
         return
     try:
         redis = await get_redis_pool()
-        await asyncio.wait_for(redis.publish(run_event_channel(run_id), str(sequence or 0)), timeout=0.5)
+        await asyncio.wait_for(redis.publish(channel, str(sequence or 0)), timeout=0.5)
     except (RedisError, RuntimeError, TimeoutError, OSError):
         return
 
 
-class RunEventSubscription:
-    """封装单个运行的 Redis Pub/Sub 订阅与数据库轮询降级。"""
+async def notify_run_event(run_id: str, sequence: int | None = None) -> None:
+    """在运行事件提交后发布 Redis 唤醒信号。"""
+    await _publish_channel(run_event_channel(run_id), sequence)
 
-    def __init__(self, run_id: str) -> None:
-        self._run_id = run_id
-        self._channel = run_event_channel(run_id)
+
+async def notify_workspace_event(thread_id: str, sequence: int | None = None) -> None:
+    """在工作区主对话事件提交后发布 Redis 唤醒信号。"""
+    await _publish_channel(workspace_thread_channel(thread_id), sequence)
+
+
+class MultiChannelEventSubscription:
+    """复用单条 Redis Pub/Sub 连接监听多个动态增删的事件频道，异常时安全退回短间隔探测。"""
+
+    def __init__(self, channels: Iterable[str] = ()) -> None:
+        self._channels: set[str] = set(channels)
         self._pubsub = None
 
-    async def __aenter__(self) -> "RunEventSubscription":
+    async def __aenter__(self) -> "MultiChannelEventSubscription":
         if not get_config().REDIS_ENABLED:
             return self
         pubsub = None
         try:
             redis = await get_redis_pool()
             pubsub = redis.pubsub()
-            await asyncio.wait_for(pubsub.subscribe(self._channel), timeout=0.5)
+            if self._channels:
+                await asyncio.wait_for(pubsub.subscribe(*self._channels), timeout=0.5)
             self._pubsub = pubsub
         except (RedisError, RuntimeError, TimeoutError, OSError):
             await self._close_pubsub(pubsub)
@@ -59,13 +75,29 @@ class RunEventSubscription:
         self._pubsub = None
         await self._close_pubsub(pubsub)
 
+    async def add_channels(self, channels: Iterable[str]) -> None:
+        """在活跃流期间动态将新出现的运行或主对话频道并入同一订阅连接。"""
+        fresh = [ch for ch in channels if ch not in self._channels]
+        if not fresh:
+            return
+        self._channels.update(fresh)
+        if self._pubsub is None:
+            return
+        try:
+            await asyncio.wait_for(self._pubsub.subscribe(*fresh), timeout=0.5)
+        except (RedisError, RuntimeError, TimeoutError, OSError):
+            pubsub = self._pubsub
+            self._pubsub = None
+            await self._close_pubsub(pubsub)
+
     async def _close_pubsub(self, pubsub) -> None:
         if pubsub is None:
             return
-        try:
-            await asyncio.wait_for(pubsub.unsubscribe(self._channel), timeout=0.5)
-        except (RedisError, RuntimeError, TimeoutError, OSError):
-            pass
+        if self._channels:
+            try:
+                await asyncio.wait_for(pubsub.unsubscribe(*self._channels), timeout=0.5)
+            except (RedisError, RuntimeError, TimeoutError, OSError):
+                pass
         close_method = getattr(pubsub, "aclose", None) or getattr(pubsub, "close", None)
         if close_method is not None:
             try:
@@ -74,8 +106,8 @@ class RunEventSubscription:
                 pass
 
     async def wait(self, *, timeout: float) -> bool:
-        """等待运行事件唤醒信号；未启用或异常时回退到 0.2s 数据库轮询。"""
-        if self._pubsub is None:
+        """等待任意已订阅频道唤醒信号；未启用或异常时回退到 0.2s 数据库探测。"""
+        if self._pubsub is None or not self._channels:
             await asyncio.sleep(min(timeout, 0.2))
             return False
         try:
@@ -93,6 +125,13 @@ class RunEventSubscription:
             await self._close_pubsub(pubsub)
             await asyncio.sleep(min(timeout, 0.2))
             return False
+
+
+class RunEventSubscription(MultiChannelEventSubscription):
+    """兼容单运行订阅入口。"""
+
+    def __init__(self, run_id: str) -> None:
+        super().__init__((run_event_channel(run_id),))
 
 
 class RunEventBuffer:

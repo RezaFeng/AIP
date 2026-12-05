@@ -13,7 +13,7 @@ from hashlib import sha256
 from typing import Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Header, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -29,8 +29,9 @@ from app.models.provider_connection import ProviderConnection
 from app.services.workspace_routing import Assignment, Decision, is_workspace_catalog_request, plan_workspace_tasks, workspace_text_models
 from app.services.workspace_continuation import ensure_workspace_retry_safe, is_workspace_continue, workspace_retry_input
 from app.services.workspace_coordination import create_workspace_run, workspace_runs
-from app.services.workspace_handoff import workspace_history, workspace_run_visible
+from app.services.workspace_handoff import workspace_history, workspace_origin, workspace_run_visible
 from app.services.workspace_hooks import register_workspace_run_hooks
+from app.services.workspace_stream import build_workspace_stream, record_workspace_event
 from app.services.workspace_projection import (
     accessible_agent_ids,
     resolve_visible_run_ids,
@@ -42,7 +43,13 @@ from app.services.workspace_projection import (
 from app.api.v1.ag_ui import protocol_conflict
 from app.core.custom_exception import CustomException
 from app.core.response import api_response
-from app.core.security import get_current_admin
+from app.core.security import (
+    STREAM_COOKIE_NAME,
+    STREAM_TICKET_SECONDS,
+    get_current_admin,
+    get_workspace_stream_admin,
+    make_workspace_stream_ticket,
+)
 from app.db.session import get_db_session
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
@@ -54,7 +61,7 @@ from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread
 from app.services.agent_access import can_use_agent
 from app.services.identity import audit
 from app.services.personal_memory import purge_session_memories
-from app.services.run_event_stream import notify_run_event
+from app.services.run_event_stream import notify_run_event, notify_workspace_event
 from app.services.run_manager import TERMINAL_STATES, RunConflictError, create_run, decide_approval, get_event_seq, request_cancel
 from app.services.workspace_budget import initialize_workspace_budget
 
@@ -283,7 +290,18 @@ async def update_thread(thread_id: str, body: ThreadUpdateIn, actor: Admin = Dep
     if body.model_id is not None and not await workspace_text_models(db, body.model_id, lock=True):
         raise protocol_conflict("所选模型暂不可用，请选择其他模型")
     audit(db, "workspace.thread_updated", actor_id=actor.id, subject=thread_id)
+    seq = await record_workspace_event(
+        db,
+        thread_id,
+        "thread_updated",
+        payload={
+            "title": body.title if "title" in changes else None,
+            "archived": changes.get("archived"),
+            "model_id": changes.get("model_id"),
+        },
+    )
     await db.commit()
+    await notify_workspace_event(thread_id, seq)
     await db.refresh(thread)
     return api_response(data=thread_header(thread))
 
@@ -334,6 +352,55 @@ async def thread_snapshot(
     )
 
 
+@router.post("/threads/{thread_id}/stream-ticket", summary="签发工作区主对话 SSE 订阅凭证")
+async def issue_workspace_stream_ticket(
+    thread_id: str,
+    request: Request,
+    actor: Admin = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """用 Bearer 换取绑定到当前工作区主对话的短期 HttpOnly Cookie。"""
+    await owned_thread(db, thread_id, actor.id)
+    response = api_response(
+        data={
+            "expires_in": STREAM_TICKET_SECONDS,
+        },
+    )
+    response.headers["Cache-Control"] = "no-store"
+    response.set_cookie(
+        key=STREAM_COOKIE_NAME,
+        value=make_workspace_stream_ticket(actor, request.state.auth_session_id, thread_id),
+        max_age=STREAM_TICKET_SECONDS,
+        path=f"/api/v1/workspace/threads/{thread_id}/stream",
+        secure=get_config().stream_cookie_secure,
+        httponly=True,
+        samesite="strict",
+    )
+    return response
+
+
+@router.get("/threads/{thread_id}/stream", summary="订阅工作区主对话多路复用实时事件流")
+async def stream_workspace_thread(
+    thread_id: str,
+    request: Request,
+    after: int = Query(default=0, ge=0, description="已收到的最后工作区事件序号"),
+    run_cursors: str | None = Query(default=None, description="按 run_id 索引的已收到 AG-UI 帧序号 JSON 映射"),
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID", description="上次收到的工作区主对话事件 ID"),
+    actor: Admin = Depends(get_workspace_stream_admin),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """在单条持久连接上同步推送主对话领域事件与当前轮次活跃 Run 帧。"""
+    return await build_workspace_stream(
+        thread_id,
+        request,
+        actor,
+        db,
+        after=after,
+        last_event_id=last_event_id,
+        raw_run_cursors=run_cursors,
+    )
+
+
 @router.post("/threads/{thread_id}/turns/{turn}/cancel", summary="停止工作区整轮任务")
 async def cancel_workspace_turn(thread_id: str, turn: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """原子停止后续派发、汇总和本轮尚未结束的任务。"""
@@ -349,7 +416,11 @@ async def cancel_workspace_turn(thread_id: str, turn: int, actor: Admin = Depend
     for run in runs:
         if run.state not in TERMINAL_STATES:
             await request_cancel(db, run.id, actor.id)
+    seq = await record_workspace_event(db, thread_id, "turn_cancelled", turn=turn)
     await db.commit()
+    await notify_workspace_event(thread_id, seq)
+    for run in runs:
+        await notify_run_event(run.id, await get_event_seq(db, run.id))
     return api_response(message="已请求停止本轮")
 
 
@@ -397,8 +468,17 @@ async def approve_workspace_run(
         )
     except (RunConflictError, ValueError):
         raise protocol_conflict("审批已变化或逐项决定无效，请刷新后重试") from None
+    origin = await workspace_origin(db, run)
+    seq = await record_workspace_event(
+        db,
+        thread_id,
+        "run_approved",
+        turn=origin[1] if origin is not None else None,
+        payload={"run_id": run.id, "decision": body.decision},
+    )
     await db.commit()
     await notify_run_event(run.id, await get_event_seq(db, run.id))
+    await notify_workspace_event(thread_id, seq)
     return api_response(message="工具审批已记录")
 
 
@@ -450,7 +530,15 @@ async def record_workspace_catalog(db: AsyncSession, thread: WorkspaceThread, bo
         coordination=WorkspaceCoordination.COMPLETED,
         routing=dict(agent_catalog=True),
     ))
+    seq = await record_workspace_event(
+        db,
+        thread.id,
+        "turn_created",
+        turn=body.expected_version,
+        payload={"mode": body.mode, "run_ids": [], "catalog": True},
+    )
     await db.commit()
+    await notify_workspace_event(thread.id, seq)
     return api_response(code=201, http_code=201, data=dict(turn=body.expected_version))
 
 
@@ -559,7 +647,16 @@ async def continue_workspace_turn(db: AsyncSession, thread: WorkspaceThread, act
             new_run.workspace_step = previous.workspace_step
             new_run.workspace_predecessor_id = prior.id if prior else None
             replacements[previous.id] = new_run
+    created_run_ids = [dispatch.fallback_run_id] if dispatch.fallback_run_id else [item.id for item in replacements.values()]
+    seq = await record_workspace_event(
+        db,
+        thread.id,
+        "turn_created",
+        turn=dispatch.turn,
+        payload={"mode": dispatch.mode, "run_ids": created_run_ids, "resumed_from": turn},
+    )
     await db.commit()
+    await notify_workspace_event(thread.id, seq)
     return api_response(code=201, http_code=201, data=dict(turn=dispatch.turn))
 
 
@@ -609,7 +706,7 @@ async def dispatch_manual_turn(
         ),
     )
     await initialize_workspace_budget(db, thread.id, body.expected_version)
-    await create_workspace_run(
+    created_run = await create_workspace_run(
         db,
         thread.id,
         body.expected_version,
@@ -623,7 +720,15 @@ async def dispatch_manual_turn(
         bounded=False,
         skill_ids=body.skill_ids,
     )
+    seq = await record_workspace_event(
+        db,
+        thread.id,
+        "turn_created",
+        turn=body.expected_version,
+        payload={"mode": WorkspaceMode.MANUAL, "run_ids": [created_run.id]},
+    )
     await db.commit()
+    await notify_workspace_event(thread.id, seq)
     return api_response(
         code=201,
         http_code=201,
@@ -834,10 +939,12 @@ async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(ge
     )
     db.add(dispatch)
     await initialize_workspace_budget(db, thread.id, dispatch.turn)
+    created_run_ids: list[str] = []
     if not decision.assignments:
         run = await create_fallback_run(db, thread, body)
         run.workspace_source_ids = source_ids or None
         dispatch.fallback_run_id = run.id
+        created_run_ids.append(run.id)
     agents = {}
     for assignment in sorted(decision.assignments, key=lambda item: item.agent_id):
         agent = await db.get(AgentConfig, assignment.agent_id, with_for_update=True, populate_existing=True)
@@ -867,11 +974,20 @@ async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(ge
             bounded=coordinating,
             skill_ids=body.skill_ids,
         )
+        created_run_ids.append(run.id)
         if sequential:
             run.workspace_step = position
             run.workspace_predecessor_id = predecessor_id
             predecessor_id = run.id
+    seq = await record_workspace_event(
+        db,
+        thread.id,
+        "turn_created",
+        turn=body.expected_version,
+        payload={"mode": dispatch.mode, "run_ids": created_run_ids},
+    )
     await db.commit()
+    await notify_workspace_event(thread.id, seq)
     return api_response(
         code=201,
         http_code=201,

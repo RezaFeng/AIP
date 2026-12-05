@@ -34,7 +34,31 @@ class WorkspaceThread(CustomBaseModel):
     is_deleted: Mapped[int] = mapped_column(Integer, default=0, comment="逻辑删除标记")
     model_id: Mapped[int | None] = mapped_column(Integer, comment="普通对话选定的模型 ID")
     version: Mapped[int] = mapped_column(Integer, default=1, comment="主对话提交版本")
+    event_seq: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0", nullable=False, comment="主对话领域事件单调序号")
     updated_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), default=shanghai_now, onupdate=shanghai_now, comment="最近更新时间")
+
+
+class WorkspaceThreadEvent(CustomBaseModel):
+    """持久化可按游标重放的工作区主对话领域事件。"""
+
+    __table_name__ = "workspace_thread_event"
+    __table_args__ = (
+        UniqueConstraint("thread_id", "sequence", name="uq_yp_ws_thread_event_seq"),
+        Index("ix_yp_ws_thread_event_thread_seq", "thread_id", "sequence"),
+        {
+            "comment": "工作区主对话领域事件表",
+        },
+    )
+
+    __enable_auto_id__ = True
+    __enable_audit_columns__ = False
+
+    thread_id: Mapped[str] = mapped_column(String(36), nullable=False, comment="主对话 ID")
+    sequence: Mapped[int] = mapped_column(BigInteger, nullable=False, comment="主对话内单调事件序号")
+    turn: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="关联主轮次序号")
+    event_type: Mapped[str] = mapped_column(String(48), nullable=False, comment="工作区领域事件类型")
+    payload: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True, comment="工作区事件附加摘要")
+    create_time: Mapped[datetime] = mapped_column(ShanghaiDateTime(), default=lambda: shanghai_now(naive=True), nullable=False, comment="事件创建时间")
 
 
 class WorkspaceDispatch(CustomBaseModel):

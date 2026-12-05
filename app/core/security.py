@@ -89,6 +89,25 @@ def make_stream_ticket(admin: Admin, session_id: str, run_id: str) -> str:
     )
 
 
+def make_workspace_stream_ticket(admin: Admin, session_id: str, thread_id: str) -> str:
+    """签发仅能订阅指定工作区主对话的短期 SSE Cookie 凭证。"""
+    now = datetime.now(timezone.utc)
+    return jwt.encode(
+        {
+            "sub": str(admin.id),
+            "sid": session_id,
+            "ver": admin.token_version,
+            "type": "workspace_stream",
+            "tid": thread_id,
+            "iat": now,
+            "exp": now + timedelta(seconds=STREAM_TICKET_SECONDS),
+            "jti": str(uuid4()),
+        },
+        get_config().SECRET_KEY,
+        algorithm="HS256",
+    )
+
+
 def unauthorized() -> CustomException:
     """构造统一格式的未授权业务异常。"""
     return CustomException(status_code=401, custom_code=401, detail="未授权或令牌已失效")
@@ -144,15 +163,15 @@ async def _verified_admin(request: Request, db: AsyncSession, admin_id: int, ses
     return admin
 
 
-async def get_stream_admin(
+async def _verified_stream_cookie(
     request: Request,
-    run_id: str,
-    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
-    db: AsyncSession = Depends(get_db_session),
+    db: AsyncSession,
+    *,
+    expected_type: str,
+    claim_key: str,
+    expected_value: str,
 ) -> Admin:
-    """SSE 可使用原有 Bearer 或指定 Run 的短期 HttpOnly Cookie。"""
-    if credentials is not None:
-        return await get_current_admin(request, credentials, db)
+    """校验证书类型与作用域标识绑定的短期 SSE Cookie。"""
     ticket = request.cookies.get(STREAM_COOKIE_NAME)
     if not ticket:
         raise unauthorized()
@@ -162,10 +181,10 @@ async def get_stream_admin(
             get_config().SECRET_KEY,
             algorithms=["HS256"],
             options={
-                "require": ["sub", "sid", "ver", "type", "rid", "iat", "exp"],
+                "require": ["sub", "sid", "ver", "type", claim_key, "iat", "exp"],
             },
         )
-        if payload["type"] != "stream" or payload["rid"] != run_id or type(payload["ver"]) is not int or (type(payload["exp"]) is not int):
+        if payload["type"] != expected_type or payload[claim_key] != expected_value or type(payload["ver"]) is not int or (type(payload["exp"]) is not int):
             raise unauthorized()
         admin_id = int(payload["sub"])
         session_id = payload["sid"]
@@ -174,6 +193,30 @@ async def get_stream_admin(
     except (jwt.InvalidTokenError, ValueError, TypeError, KeyError):
         raise unauthorized() from None
     return await _verified_admin(request, db, admin_id, session_id, payload["ver"], payload["exp"])
+
+
+async def get_stream_admin(
+    request: Request,
+    run_id: str,
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: AsyncSession = Depends(get_db_session),
+) -> Admin:
+    """SSE 可使用原有 Bearer 或指定 Run 的短期 HttpOnly Cookie。"""
+    if credentials is not None:
+        return await get_current_admin(request, credentials, db)
+    return await _verified_stream_cookie(request, db, expected_type="stream", claim_key="rid", expected_value=run_id)
+
+
+async def get_workspace_stream_admin(
+    request: Request,
+    thread_id: str,
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: AsyncSession = Depends(get_db_session),
+) -> Admin:
+    """工作区 SSE 可使用原有 Bearer 或绑定到指定主对话的短期 Cookie。"""
+    if credentials is not None:
+        return await get_current_admin(request, credentials, db)
+    return await _verified_stream_cookie(request, db, expected_type="workspace_stream", claim_key="tid", expected_value=thread_id)
 
 
 async def require_admin(admin: Admin = Depends(get_current_admin)) -> Admin:

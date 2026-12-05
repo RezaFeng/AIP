@@ -29,7 +29,9 @@ from app.services.context_budget import count_context_tokens, estimate_text_toke
 from app.services.knowledge_policy import markdown_literal
 from app.services.model_adapter import build_chat_model
 from app.services.model_stream import model_json_text
+from app.services.run_event_stream import notify_workspace_event
 from app.services.run_manager import TERMINAL_STATES, RunConflictError
+from app.services.workspace_stream import record_workspace_event
 from app.services.session_runs import create_session_run
 from app.services.tool_registry import ToolContext
 from app.services.workspace_budget import WorkspaceBudgetExceeded, extract_message_usage, reserve_workspace_model, settle_workspace_model
@@ -448,98 +450,117 @@ async def coordinate_workspace_turn(sessions: async_sessionmaker[AsyncSession]) 
         ~child_busy,
     )
     token = str(uuid4())
-    async with sessions.begin() as db:
-        candidate = (await db.execute(
-            select(WorkspaceDispatch.thread_id, WorkspaceDispatch.turn).where(*ready).order_by(WorkspaceDispatch.thread_id, WorkspaceDispatch.turn).limit(1),
-        )).first()
-        if candidate is None:
-            return False
-        identity = (candidate.thread_id, candidate.turn)
-        claimed = await db.execute(
-            update(WorkspaceDispatch)
-            .where(WorkspaceDispatch.thread_id == identity[0], WorkspaceDispatch.turn == identity[1], *ready)
-            .values(lease_token=token, lease_until=now + timedelta(seconds=60)),
-        )
-        if not claimed.rowcount:
-            return False
-        dispatch = await db.get(WorkspaceDispatch, identity)
-        thread = await db.get(WorkspaceThread, identity[0])
-        owner = await db.get(Admin, thread.owner_id) if thread else None
-        if thread is None or thread.is_deleted or owner is None or owner.status != 1 or owner.is_deleted:
-            dispatch.coordination = WorkspaceCoordination.CANCELLED
-            return True
-        runs = await workspace_runs(db, thread.id, owner.id, dispatch.turn)
-        if await dispatch_followup(db, dispatch, owner, runs):
-            dispatch.lease_token = None
-            dispatch.lease_until = None
-            return True
-        routing = dispatch.routing or {}
-        historical_ids = dict.fromkeys([*routing.get("source_run_ids", []), *routing.get("reused_run_ids", [])])
-        historical = [await db.get(AgentRun, run_id) for run_id in historical_ids]
-        historical = [run for run in historical if run is not None and run.owner_id == owner.id]
-        sources, missing = await summary_sources(db, dispatch, owner.id, [*historical, *runs])
-        models = await workspace_text_models(db, thread.model_id)
-        if not models and thread.model_id is not None:
-            models = await workspace_text_models(db)
-        summary_model_meta = models[0][0] if models and sources else None
-        try:
-            model = build_chat_model(*models[0], max_output_tokens=1800) if models and sources else None
-        except Exception:  # noqa: BLE001 - 保留原始交付。
-            model = None
-        budget_reason = None
-        summary_reservation_id = None
-        if model is not None:
-            est_input = estimate_text_tokens(dispatch.message[:4000] + "\n".join(item["answer"] for item in sources))
-            try:
-                summary_reservation_id = await reserve_workspace_model(
+    async def _finish_coordination() -> tuple[bool, tuple[str, int] | None]:
+        """原子领取并推进一步工作区补证或最终汇总，返回成功与待发送事件信号。"""
+        async with sessions.begin() as db:
+            candidate = (await db.execute(
+                select(WorkspaceDispatch.thread_id, WorkspaceDispatch.turn).where(*ready).order_by(WorkspaceDispatch.thread_id, WorkspaceDispatch.turn).limit(1),
+            )).first()
+            if candidate is None:
+                return False, None
+            identity = (candidate.thread_id, candidate.turn)
+            claimed = await db.execute(
+                update(WorkspaceDispatch)
+                .where(WorkspaceDispatch.thread_id == identity[0], WorkspaceDispatch.turn == identity[1], *ready)
+                .values(lease_token=token, lease_until=now + timedelta(seconds=60)),
+            )
+            if not claimed.rowcount:
+                return False, None
+            dispatch = await db.get(WorkspaceDispatch, identity)
+            thread = await db.get(WorkspaceThread, identity[0])
+            owner = await db.get(Admin, thread.owner_id) if thread else None
+            if thread is None or thread.is_deleted or owner is None or owner.status != 1 or owner.is_deleted:
+                dispatch.coordination = WorkspaceCoordination.CANCELLED
+                seq = await record_workspace_event(db, identity[0], "turn_cancelled", turn=identity[1])
+                return True, (identity[0], seq)
+            runs = await workspace_runs(db, thread.id, owner.id, dispatch.turn)
+            if await dispatch_followup(db, dispatch, owner, runs):
+                dispatch.lease_token = None
+                dispatch.lease_until = None
+                updated_runs = await workspace_runs(db, thread.id, owner.id, dispatch.turn)
+                seq = await record_workspace_event(
                     db,
-                    identity,
-                    summary_model_meta,
-                    estimated_input_tokens=est_input,
-                    max_output_tokens=1800,
-                    call_scope="summary",
+                    thread.id,
+                    "followup_dispatched",
+                    turn=dispatch.turn,
+                    payload={"followup": dispatch.followup, "run_ids": [item.id for item in updated_runs]},
                 )
-            except WorkspaceBudgetExceeded as exc:
+                return True, (thread.id, seq)
+            routing = dispatch.routing or {}
+            historical_ids = dict.fromkeys([*routing.get("source_run_ids", []), *routing.get("reused_run_ids", [])])
+            historical = [await db.get(AgentRun, run_id) for run_id in historical_ids]
+            historical = [run for run in historical if run is not None and run.owner_id == owner.id]
+            sources, missing = await summary_sources(db, dispatch, owner.id, [*historical, *runs])
+            models = await workspace_text_models(db, thread.model_id)
+            if not models and thread.model_id is not None:
+                models = await workspace_text_models(db)
+            summary_model_meta = models[0][0] if models and sources else None
+            try:
+                model = build_chat_model(*models[0], max_output_tokens=1800) if models and sources else None
+            except Exception:  # noqa: BLE001 - 保留原始交付。
                 model = None
-                budget_reason = str(exc)
-        request_text = dispatch.message
-        followup_reason = (dispatch.followup or {}).get("reason")
-    summary_result = await summarize_workspace(model, request_text, sources, missing)
-    summary_usage = summary_result.pop("usage", None)
-    answer = summary_result["answer"]
-    if budget_reason is not None:
-        answer = "\n\n".join(filter(None, (budget_reason + "。请查看已完成的成员交付。", answer)))
-    async with sessions.begin() as db:
-        if summary_reservation_id is not None:
-            total_tok, in_tok, out_tok = summary_usage or (None, None, None)
-            await settle_workspace_model(
-                db,
-                summary_reservation_id,
-                summary_model_meta,
-                total_tokens=total_tok,
-                input_tokens=in_tok,
-                output_tokens=out_tok,
-            )
-        saved = await db.execute(
-            update(WorkspaceDispatch)
-            .where(
-                WorkspaceDispatch.thread_id == identity[0],
-                WorkspaceDispatch.turn == identity[1],
-                WorkspaceDispatch.coordination == WorkspaceCoordination.PENDING,
-                WorkspaceDispatch.lease_token == token,
-            )
-            .values(
-                coordination=WorkspaceCoordination.COMPLETED,
-                lease_token=None,
-                lease_until=None,
-                summary=dict(
-                    answer=answer,
-                    sources=[{key: value for key, value in item.items() if key != "answer"} for item in sources],
-                    missing=missing,
-                    citations=summary_result["citations"],
-                    rejected_citations=summary_result["rejected_citations"],
-                    followup_reason=followup_reason,
+            budget_reason = None
+            summary_reservation_id = None
+            if model is not None:
+                est_input = estimate_text_tokens(dispatch.message[:4000] + "\n".join(item["answer"] for item in sources))
+                try:
+                    summary_reservation_id = await reserve_workspace_model(
+                        db,
+                        identity,
+                        summary_model_meta,
+                        estimated_input_tokens=est_input,
+                        max_output_tokens=1800,
+                        call_scope="summary",
+                    )
+                except WorkspaceBudgetExceeded as exc:
+                    model = None
+                    budget_reason = str(exc)
+            request_text = dispatch.message
+            followup_reason = (dispatch.followup or {}).get("reason")
+        summary_result = await summarize_workspace(model, request_text, sources, missing)
+        summary_usage = summary_result.pop("usage", None)
+        answer = summary_result["answer"]
+        if budget_reason is not None:
+            answer = "\n\n".join(filter(None, (budget_reason + "。请查看已完成的成员交付。", answer)))
+        async with sessions.begin() as db:
+            if summary_reservation_id is not None:
+                total_tok, in_tok, out_tok = summary_usage or (None, None, None)
+                await settle_workspace_model(
+                    db,
+                    summary_reservation_id,
+                    summary_model_meta,
+                    total_tokens=total_tok,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                )
+            saved = await db.execute(
+                update(WorkspaceDispatch)
+                .where(
+                    WorkspaceDispatch.thread_id == identity[0],
+                    WorkspaceDispatch.turn == identity[1],
+                    WorkspaceDispatch.coordination == WorkspaceCoordination.PENDING,
+                    WorkspaceDispatch.lease_token == token,
+                )
+                .values(
+                    coordination=WorkspaceCoordination.COMPLETED,
+                    lease_token=None,
+                    lease_until=None,
+                    summary=dict(
+                        answer=answer,
+                        sources=[{key: value for key, value in item.items() if key != "answer"} for item in sources],
+                        missing=missing,
+                        citations=summary_result["citations"],
+                        rejected_citations=summary_result["rejected_citations"],
+                        followup_reason=followup_reason,
+                    ),
                 ),
-            ),
-        )
-        return bool(saved.rowcount)
+            )
+            if not saved.rowcount:
+                return False, None
+            seq = await record_workspace_event(db, identity[0], "coordination_completed", turn=identity[1])
+            return True, (identity[0], seq)
+
+    changed, event_signal = await _finish_coordination()
+    if event_signal is not None:
+        await notify_workspace_event(*event_signal)
+    return changed

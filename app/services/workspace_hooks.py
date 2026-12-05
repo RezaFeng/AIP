@@ -28,6 +28,7 @@ from app.services.workspace_budget import (
     settle_workspace_model,
 )
 from app.services.workspace_handoff import workspace_origin
+from app.services.workspace_stream import record_workspace_event
 
 WORKSPACE_HOOK_NAME = "workspace"
 WORKSPACE_PARALLEL_LIMIT = 2
@@ -116,7 +117,16 @@ async def guard_workspace_claim_slot(db: AsyncSession, run: AgentRun) -> None:
 
 
 async def on_workspace_run_state_changed(db: AsyncSession, run: AgentRun, state: str, now: datetime) -> None:
-    """运行进入终态时收敛未结算预算流水，并在顺序步骤失败时级联取消后继步骤。"""
+    """运行状态变化时写工作区领域事件、终态收敛预算流水，并在顺序步骤失败时级联取消后继步骤。"""
+    identity = await workspace_origin(db, run)
+    if identity is not None:
+        await record_workspace_event(
+            db,
+            identity[0],
+            "run_state",
+            turn=identity[1],
+            payload={"run_id": run.id, "state": state, "failure_code": run.failure_code},
+        )
     if state in TERMINAL_STATES:
         await finalize_run_workspace_reservations(db, run.id)
     if run.workspace_step is None or state not in TERMINAL_STATES or state == RunState.COMPLETED:
