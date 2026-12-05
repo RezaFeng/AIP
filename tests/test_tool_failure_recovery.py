@@ -20,7 +20,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.custom_exception import CustomException
-from app.core.enums import ArtifactOrigin, ArtifactState, RunEventType, RunState, RunTimeoutReason, ToolEffect, ToolInvocationState, ToolKind, Visibility
+from app.core.enums import ArtifactOrigin, ArtifactState, RecoveryPolicy, RunEventType, RunState, RunTimeoutReason, ToolEffect, ToolInvocationState, ToolKind, Visibility
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_session import AgentSession
@@ -36,7 +36,7 @@ from app.services.run_manager import claim_run, create_run
 from app.services.session_files import read_session_file_tool
 from app.services.skill_reports import skill_document_tool
 from app.services.runtime_adapter import RuntimeRunConfig
-from app.services.tool_registry import ToolContext
+from app.services.tool_registry import ToolCallAuthResult, ToolContext, ToolSpec, attach_tool_spec
 from app.services.user_tools import model_tool_name
 from tests.test_skills import SkillModel, skill_text
 
@@ -286,10 +286,48 @@ def test_legacy_failed_report_does_not_poison_following_turn(tmp_path: Path, has
                 reads.append("read")
                 return "safe business facts"
 
+            async def _authorize_read_report(db, run, *_args):
+                """为测试只读工具返回审计关联身份，模拟真实 ScriptToolSource 授权。"""
+                return ToolCallAuthResult(
+                    record_invocation=True,
+                    tool_id=13,
+                    tool_version=1,
+                    invocation_effect=ToolEffect.READ,
+                )
+
+            attach_tool_spec(
+                read_report,
+                ToolSpec(
+                    name=model_tool_name(definition),
+                    factory=lambda _ctx: read_report,
+                    enabled=lambda _run: True,
+                    requires_approval=False,
+                    effect=ToolEffect.READ,
+                    recovery=RecoveryPolicy.SAFE,
+                    tool_id=13,
+                    tool_kind=ToolKind.SCRIPT,
+                    authorize_call=_authorize_read_report,
+                ),
+            )
+
             @tool
             async def render_skill_document(skill_id: int, report_data: dict, filename: str) -> str:
                 """模拟修复前真实报告工具对错误 Skill ID 抛出的资源异常。"""
                 raise CustomException(status_code=404, custom_code=10002, detail="Skill 不存在或不可用")
+
+            attach_tool_spec(
+                render_skill_document,
+                ToolSpec(
+                    name="render_skill_document",
+                    factory=lambda _ctx: render_skill_document,
+                    enabled=lambda _run: True,
+                    requires_approval=False,
+                    effect=ToolEffect.WRITE,
+                    recovery=RecoveryPolicy.IDEMPOTENT,
+                    staged=True,
+                    checks_skill_reports=True,
+                ),
+            )
 
             async def resolver(db, run):
                 """为真实图提供持久化已授权只读工具和旧版报告失败行为。"""
