@@ -22,7 +22,7 @@ from app.models.agent_run_event_seq import AgentRunEventSequence
 from app.models.agent_session import AgentSession
 from app.models.agent_share import AgentShare
 from app.models.base import shanghai_now
-from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread, WorkspaceTurnBudget
+from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread
 from app.services.run_manager import append_model_attempt, claim_run, complete_run, reserve_model_call
 from app.services.workspace_handoff import workspace_handoff_text
 from tests.test_ag_ui import environment
@@ -99,7 +99,6 @@ def test_workflow_publication_and_idempotent_serial_execution(tmp_path, monkeypa
             async with sessions.begin() as db:
                 dispatch = await db.get(WorkspaceDispatch, (thread, 1))
                 assert dispatch.routing["workflow"]["steps"] == workflow["steps"]
-                assert await db.get(WorkspaceTurnBudget, (thread, 1)) is not None
                 children = select(AgentSession.id).where(AgentSession.workspace_thread_id == thread)
                 runs = (await db.scalars(select(AgentRun).where(AgentRun.session_id.in_(children)).order_by(AgentRun.workspace_step))).all()
                 first, second = runs

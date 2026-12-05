@@ -4,7 +4,7 @@
 # @File    : __init__.py
 
 # 新增模型后，请在这里导入，供 Alembic 自动发现
-from app.models.workspace_thread import WorkspaceThread, WorkspaceThreadEvent, WorkspaceTurnBudget
+from app.models.workspace_thread import WorkspaceThread, WorkspaceThreadEvent
 from app.models.workflow import Workflow
 from app.models.admin import Admin
 from app.models.aps_task import ApsTask
@@ -42,7 +42,6 @@ from app.models.tool import UserTool, UserToolVersion, AgentTool, RunTool, ToolI
 __all__ = [
     "WorkspaceThread",
     "WorkspaceThreadEvent",
-    "WorkspaceTurnBudget",
     "Workflow",
     "PromptEvaluation",
     "PromptVersion",

@@ -29,7 +29,6 @@ from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread
 from app.services.agent_access import can_use_agent
 from app.services.run_manager import RunConflictError
 from app.services.session_models import validate_session_model
-from app.services.workspace_budget import initialize_workspace_budget
 from app.services.workspace_coordination import create_workspace_run
 from app.services.workspace_hooks import register_workspace_run_hooks
 
@@ -277,7 +276,6 @@ async def execute_workflow(
         )
         db.add(dispatch)
         await db.flush()
-        await initialize_workspace_budget(db, thread_id, 1, settings=workspace_settings)
         agents = await _available_agents(db, owner_id, steps, runnable=True)
         predecessor_id = None
         for position, step in enumerate(steps, 1):

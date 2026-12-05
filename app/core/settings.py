@@ -3,7 +3,6 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -121,15 +120,10 @@ class KnowledgeSettings:
 
 @dataclass(frozen=True, slots=True)
 class WorkspaceSettings:
-    """工作区主对话调度、预算限额与清理保留配置。"""
+    """工作区主对话调度与清理保留配置。"""
 
     dispatch_enabled: bool = True
     followup_enabled: bool = True
-    max_model_calls: int = 48
-    max_routing_calls: int = 8
-    max_reserved_tokens: int | None = None
-    max_reserved_cost: Decimal | None = None
-    budget_currency: str = "USD"
     deleted_retention_days: int = 30
     default_max_output_tokens: int = 4096
     code_sandbox_enabled: bool = True

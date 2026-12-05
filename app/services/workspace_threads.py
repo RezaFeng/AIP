@@ -38,7 +38,6 @@ from app.services.run_manager import TERMINAL_STATES, RunConflictError, create_r
 from app.services.session_approval import decide_approval
 from app.services.session_runs import check_context_files, save_run_attachments, uploaded_artifacts
 from app.services.skill_package_runtime import snapshot_run_skills
-from app.services.workspace_budget import initialize_workspace_budget
 from app.services.workspace_continuation import ensure_workspace_retry_safe, is_workspace_continue, workspace_retry_input
 from app.services.workspace_coordination import create_workspace_run, workspace_runs
 from app.services.workspace_handoff import workspace_history, workspace_origin, workspace_run_visible
@@ -550,7 +549,6 @@ async def _continue_workspace_turn(
         routing=dict(plan, resumed_from=turn, reused_run_ids=reuse_ids),
     )
     db.add(dispatch)
-    await initialize_workspace_budget(db, thread.id, dispatch.turn, settings=settings)
     if ordinary:
         if not retries:
             raise protocol_conflict("原轮次已经结束")
@@ -681,7 +679,6 @@ async def _dispatch_manual_turn(
             ),
         ),
     )
-    await initialize_workspace_budget(db, thread.id, body.expected_version, settings=settings)
     created_run = await create_workspace_run(
         db,
         thread.id,
@@ -906,19 +903,12 @@ async def dispatch_workspace_turn(
             reason="同题征询指定成员",
         )
     else:
-        if not await initialize_workspace_budget(db, thread.id, body.expected_version, before_claim=True, settings=active):
-            existing = await _dispatch_replay(db, thread.id, body.request_id, fingerprint)
-            if existing:
-                return existing
-            raise protocol_conflict("匹配期间主对话已更新，请刷新后发送")
-        await db.commit()
         decision = await plan_workspace_tasks(
             db,
             body.mode,
             body.message,
             candidates,
             recent,
-            budget_identity=(thread.id, body.expected_version),
             preferred_model_id=thread.model_id,
             settings=active,
         )
@@ -977,7 +967,6 @@ async def dispatch_workspace_turn(
         ),
     )
     db.add(dispatch)
-    await initialize_workspace_budget(db, thread.id, dispatch.turn, settings=active)
     created_run_ids: list[str] = []
     if not decision.assignments:
         run = await _create_fallback_run(

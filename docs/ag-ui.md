@@ -179,7 +179,7 @@ GET 观察流可以跨越多次审批 attempt。它还有两个命名 SSE 通知
 
 ## 工作区统一派发与单流观察
 
-进入「工作区 → 对话」，新建主对话，默认按任务语义自动匹配成员，也可切换至「多方协作」或「指定 Agent」。所有模式统一通过派发接口创建 `WorkspaceDispatch`、成员/普通对话 Run 与预算基线；再次指定同一成员时，最多复用一份该成员此前在当前主对话完成且仍可访问的交付。
+进入「工作区 → 对话」，新建主对话，默认按任务语义自动匹配成员，也可切换至「多方协作」或「指定 Agent」。所有模式统一通过派发接口创建 `WorkspaceDispatch` 与成员/普通对话 Run；再次指定同一成员时，最多复用一份该成员此前在当前主对话完成且仍可访问的交付。
 
 | 操作 | 接口与返回 |
 | --- | --- |
@@ -187,7 +187,7 @@ GET 观察流可以跨越多次审批 attempt。它还有两个命名 SSE 通知
 | 创建与查询 | `POST /api/v1/workspace/threads` 接收客户端 UUID 字段 `id`，重试返回原主对话。GET 同路径接收键集 `cursor`、`limit`（默认 30，1–100）和 `archived`，返回 `{items, next_cursor}`。 |
 | 读取快照 | `GET /api/v1/workspace/threads/{id}` 默认最多返回最近 20 轮（`limit` 范围 1–50），给出标题、版本、`event_seq`、`archived`、普通对话 `model_id`、全局连续轮序号 `turn_indexes`、路由说明 `routing_reasons`、`page_turns`、`next_before` 与条件更新 `cursor`。 |
 | 分页和更新 | Web 每页读取 20 轮，API 可用 `limit` 指定 1–50 轮。使用上一页的 `next_before` 作为 `before_turn` 读取较早轮次，并通过 `turn_indexes` 保持跨页序号连续。带回 `cursor` 时无变化返回 `unchanged: true`。 |
-| 管理 | `PUT /api/v1/workspace/threads/{id}` 接收 `expected_version` 和待更新的 `title`、`archived` 或 `model_id`。`DELETE /api/v1/workspace/threads/{id}?expected_version=…` 逻辑删除并写入 `deleted_at`（保留正式 Run 和文件），满 `WORKSPACE_DELETED_RETENTION_DAYS`（默认 30 天）后由后台清理任务物理清理派发、事件与预算流水并标记 `purged_at`。存在未结束 Run 时须先完成或取消，再归档、删除或切换模型。 |
+| 管理 | `PUT /api/v1/workspace/threads/{id}` 接收 `expected_version` 和待更新的 `title`、`archived` 或 `model_id`。`DELETE /api/v1/workspace/threads/{id}?expected_version=…` 逻辑删除并写入 `deleted_at`（保留正式 Run 和文件），满 `WORKSPACE_DELETED_RETENTION_DAYS`（默认 30 天）后由后台清理任务物理清理派发与事件记录并标记 `purged_at`。存在未结束 Run 时须先完成或取消，再归档、删除或切换模型。 |
 | 选择模型 | `GET /api/v1/workspace/models` 返回可用的已验证文本模型、供应商及能力。线程 `model_id` 为空时优先用平台默认可用模型。 |
 | 统一发送 | `POST /api/v1/workspace/threads/{id}/dispatch` 统一承载 `mode`（`auto`、`collaborate`、`manual`）、`request_id`（UUID 幂等键）、`expected_version`、`message` 及附件/Skill 参数；`manual` 模式必填 `agent_id`，返回 `{turn}`（201）。 |
 | 单流实时观察 | `POST /api/v1/workspace/threads/{id}/stream-ticket` 签发绑定到主对话路径的短期 HttpOnly Cookie；`GET /api/v1/workspace/threads/{id}/stream?after=<ws_seq>&run_cursors=<json>` 在单连接上多路复用推送 `workspace.event`、`workspace.run_frame`、`workspace.run_state`、`workspace.run_resource`、`workspace.run_denied`，支持 `Last-Event-ID` 断点续传，闲时推送 `workspace.idle` 并自动收尾退出（空闲零轮询，仅页签聚焦回切时做条件快照对账）。 |
@@ -199,13 +199,13 @@ GET 观察流可以跨越多次审批 attempt。它还有两个命名 SSE 通知
 
 工作区统一派发按消息与模式生成当轮分工，Workflow 发布的固定串行步骤同样写入工作区轮次，详见 [Workflow](workflows.md)。
 
-`POST /api/v1/workspace/threads/{id}/dispatch` 统一在单事务内原子声明主对话版本、生成 `WorkspaceDispatch`、成员 `AgentSession` / `AgentRun`（或普通模型 Run）及 `WorkspaceTurnBudget`：「自动匹配」选不出合适成员时回退普通模型 Run，「多方协作」可选 `member_ids` 与 `consult_all: true`（每轮最多 2 个并发成员槽），「指定 Agent」（`mode="manual"`）必填 `agent_id` 并跳过语义路由直接生成对应成员任务。相同 `request_id` 与指纹幂等返回，不一致则冲突拒绝。
+`POST /api/v1/workspace/threads/{id}/dispatch` 统一在单事务内原子声明主对话版本、生成 `WorkspaceDispatch` 与成员 `AgentSession` / `AgentRun`（或普通模型 Run）：「自动匹配」选不出合适成员时回退普通模型 Run，「多方协作」可选 `member_ids` 与 `consult_all: true`（每轮最多 2 个并发成员槽），「指定 Agent」（`mode="manual"`）必填 `agent_id` 并跳过语义路由直接生成对应成员任务。相同 `request_id` 与指纹幂等返回，不一致则冲突拒绝。
 
 在工作区发送中英文 Agent 目录查询请求（不限 `auto`/`collaborate`/`manual` 模式，后端统一作为意图唯一真相源识别）会记录目录查询轮次。快照在对应的 `coordination` 项返回 `catalog`，按读取时的权限列出本人和获共享的 Agent。目录查询可以在后台任务运行时完成，不创建模型 Run。停用的成员在目录中标记为「已停用」。
 
 普通对话轮次的 `agent_id` 和 `session_id` 为空。通过 `GET /api/v1/runs/{run_id}/messages` 读取正文与产物，实时状态与普通/成员卡片均由主对话多路复用流（`workspace-stream.ts` + `WorkspaceRunCard.tsx`）统一驱动。每个 Run 记录实际使用的模型，切换模型后携带同一主对话中此前普通轮次的有界文本历史。工具能力已验证的模型自动可用内置文件工具，普通对话与成员审批统一经 `/workspace/threads/{id}/runs/{run_id}/approval` 提交。
 
-已选的工作区模型同时用于语义分派。返回分工未通过结构、授权候选或历史来源校验时，最多纠正重试一次，路由请求消耗独立的 `routing_calls` 配额，不挤占成员 `calls` 额度；所有模型调用（路由、成员、汇总）均先按估算值写入预留流水并在收到上游 `usage_metadata` 后按实结算退还差额（缺失用量或异常中断时保留保守预留）。汇总模型按块 ID 选择成员交付的原子句块，服务端逐条核验并回填完整原句，在 `summary.citations` 与 `rejected_citations` 中输出溯源结果。
+已选的工作区模型同时用于语义分派。返回分工未通过结构、授权候选或历史来源校验时，最多纠正重试一次。汇总模型按块 ID 选择成员交付的原子句块，服务端逐条核验并回填完整原句，在 `summary.citations` 与 `rejected_citations` 中输出溯源结果。
 
 路由支持标准消息中的 `@成员名称` 精确指派、`^成员名称:` / `^成员名称：` 精确前缀命中，并在无可用路由文本模型时按唯一名称子串做受控降级；上述命中类型与原因写入 `routing` 并在快照 `routing_reasons` 中暴露。优先使用平台默认的可用且已验证文本模型，其次按模型 ID 选择。批前先批量预载成员名称、别名、描述与已启用 Tool/Skill 摘要，超过 `ROUTING_RECALL_TOP_K`（12）时按确定性词法/BM25 相关性及精确提及保底筛选候选后单次请求模型，并将召回候选列表落盘到 `routing`。
 

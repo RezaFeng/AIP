@@ -1,28 +1,20 @@
 # -*- coding: utf-8 -*-
 
-"""大目录工作区路由确定性 Top-K 预召回、独立路由调用预算与可观测性回归测试。"""
+"""大目录工作区路由确定性 Top-K 预召回与可观测性回归测试。"""
 
 import asyncio
 import json
 from uuid import uuid4
 
-import pytest
 from langchain_core.messages import AIMessage
 
-from app.core.config import get_config
 from app.core.enums.common import Visibility
 from app.core.enums.workspace import WorkspaceMode
 from app.models.agent_config import AgentConfig
-from app.models.model_catalog import ModelCatalog
 from app.models.skill import AgentSkill, Skill, SkillVersion
 from app.models.tool import AgentTool, UserTool, UserToolVersion
-from app.models.workspace_thread import WorkspaceDispatch, WorkspaceTurnBudget
+from app.models.workspace_thread import WorkspaceDispatch
 from app.services import workspace_routing
-from app.services.workspace_budget import (
-    WorkspaceBudgetExceeded,
-    initialize_workspace_budget,
-    reserve_workspace_model,
-)
 from tests.test_ag_ui import environment
 
 
@@ -166,36 +158,5 @@ def test_large_catalog_routing_invokes_llm_once_and_persists_trace(tmp_path, mon
                 assert len(routing["recalled_agent_ids"]) == workspace_routing.ROUTING_RECALL_TOP_K
                 assert 31 in routing["recalled_agent_ids"]
                 assert routing["agent_ids"] == [31]
-                budget = await db.get(WorkspaceTurnBudget, (tid, 1))
-                assert budget.routing_calls == 1
-                assert budget.calls == 0
-
-    asyncio.run(exercise())
-
-
-def test_routing_call_budget_is_isolated_from_member_calls(tmp_path, monkeypatch) -> None:
-    """路由调用独立消耗 max_routing_calls，超限报错但不影响成员执行额度边界。"""
-    monkeypatch.setattr(get_config(), "WORKSPACE_CHAT_MAX_ROUTING_CALLS", 2)
-    monkeypatch.setattr(get_config(), "WORKSPACE_CHAT_MAX_MODEL_CALLS", 1)
-
-    async def exercise() -> None:
-        async with environment(tmp_path) as (sessions, client, headers):
-            tid = str(uuid4())
-            assert (await client.post("/api/v1/workspace/threads", headers=headers, json={"id": tid})).status_code == 201
-            identity = (tid, 1)
-            async with sessions.begin() as db:
-                model = await db.get(ModelCatalog, 1)
-                assert await initialize_workspace_budget(db, *identity, before_claim=True)
-                await reserve_workspace_model(db, identity, model, routing=True, estimated_input_tokens=100, max_output_tokens=200)
-                await reserve_workspace_model(db, identity, model, routing=True, estimated_input_tokens=100, max_output_tokens=200)
-            with pytest.raises(WorkspaceBudgetExceeded):
-                async with sessions.begin() as db:
-                    model = await db.get(ModelCatalog, 1)
-                    await reserve_workspace_model(db, identity, model, routing=True, estimated_input_tokens=100, max_output_tokens=200)
-            async with sessions.begin() as db:
-                model = await db.get(ModelCatalog, 1)
-                await reserve_workspace_model(db, identity, model, routing=False, estimated_input_tokens=100, max_output_tokens=200)
-                budget = await db.get(WorkspaceTurnBudget, identity)
-                assert (budget.routing_calls, budget.calls) == (2, 1)
 
     asyncio.run(exercise())

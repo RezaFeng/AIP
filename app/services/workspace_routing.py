@@ -18,7 +18,7 @@ from loguru import logger
 from openai import APITimeoutError
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.model import ModelCapability
@@ -26,11 +26,9 @@ from app.core.enums.workspace import WorkspaceExecution, WorkspaceMode
 from app.core.settings import WorkspaceSettings
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
-from app.services.context_budget import estimate_text_tokens
 from app.services.model_adapter import build_chat_model
 from app.services.model_stream import model_json_text
 from app.services.runtime_adapter import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
-from app.services.workspace_budget import WorkspaceBudgetExceeded, extract_message_usage, reserve_workspace_model, settle_workspace_model
 
 ROUTING_RECALL_TOP_K = 12
 _ASCII_TOKEN_RE = re.compile(r"[a-z0-9_]+")
@@ -330,7 +328,6 @@ async def plan_workspace_tasks(
     members: list[dict],
     recent: list[dict],
     *,
-    budget_identity: tuple[str, int] | None = None,
     preferred_model_id: int | None = None,
     settings: WorkspaceSettings | None = None,
 ) -> Decision:
@@ -360,7 +357,6 @@ async def plan_workspace_tasks(
             return fallback
         raise CustomException(status_code=503, custom_code=10005, detail="缺少可用的已验证文本模型，请检查模型目录")
     pair = models[0]
-    sessions = async_sessionmaker(db.bind, expire_on_commit=False)
 
     recall_applied = len(members) > ROUTING_RECALL_TOP_K
     if recall_applied:
@@ -374,40 +370,10 @@ async def plan_workspace_tasks(
         "recall_candidates": recall_trace,
     }
 
-    async def invoke(messages):
-        """为路由请求按估算预留独立路由额度，响应后按实际用量结算。"""
-        reservation_id = None
-        if budget_identity is not None:
-            est_input = estimate_text_tokens("\n".join(str(msg.content) for msg in messages))
-            async with sessions.begin() as budget_db:
-                reservation_id = await reserve_workspace_model(
-                    budget_db,
-                    budget_identity,
-                    pair[0],
-                    routing=True,
-                    estimated_input_tokens=est_input,
-                    max_output_tokens=default_out,
-                    call_scope="routing",
-                    default_max_output_tokens=default_out,
-                )
-        reply = await model.ainvoke(messages)
-        if reservation_id is not None:
-            total_tok, in_tok, out_tok = extract_message_usage(reply)
-            async with sessions.begin() as settle_db:
-                await settle_workspace_model(
-                    settle_db,
-                    reservation_id,
-                    pair[0],
-                    total_tokens=total_tok,
-                    input_tokens=in_tok,
-                    output_tokens=out_tok,
-                )
-        return reply
-
     async def structured_reply(messages, validate):
-        """格式错误时最多纠正重试一次，每次请求独立计入路由预算。"""
+        """格式错误时最多纠正重试一次。"""
         for attempt in range(2):
-            reply = await invoke(messages)
+            reply = await model.ainvoke(messages)
             try:
                 result = Decision.model_validate_json(model_json_text(reply.text))
                 return validate(result)
@@ -478,8 +444,6 @@ async def plan_workspace_tasks(
             decision.reason_type = "semantic" if decision.assignments else "fallback"
             decision._recall_meta = recall_meta
             return decision
-    except WorkspaceBudgetExceeded as exc:
-        raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from exc
     except Exception as exc:
         errors = exc.exceptions if isinstance(exc, ExceptionGroup) else (exc,)
         if any(isinstance(error, (TimeoutError, APITimeoutError)) for error in errors):

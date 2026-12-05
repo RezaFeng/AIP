@@ -19,11 +19,9 @@ from app.models.audit_event import AuditEvent
 from app.models.base import shanghai_now
 from app.models.model_catalog import ModelCatalog
 from app.models.workspace_thread import (
-    WorkspaceBudgetReservation,
     WorkspaceDispatch,
     WorkspaceThread,
     WorkspaceThreadEvent,
-    WorkspaceTurnBudget,
 )
 from app.services import workspace_coordination, workspace_routing
 from app.services.prompt_assembly import build_untrusted_context_message
@@ -368,21 +366,10 @@ def test_deleted_workspace_thread_retention_purge(tmp_path):
                 assert expired_thread is not None and expired_thread.deleted_at is not None and expired_thread.purged_at is None
                 assert recent_thread is not None and recent_thread.deleted_at is not None and recent_thread.purged_at is None
                 expired_thread.deleted_at = shanghai_now(naive=True) - timedelta(days=31)
-                db.add(
-                    WorkspaceBudgetReservation(
-                        id=f"res-{expired_id}",
-                        thread_id=expired_id,
-                        turn=1,
-                        call_scope="member",
-                        state="settled",
-                    ),
-                )
 
             result = await prune_deleted_workspace_data(sessions, retention_days=30)
             assert result["threads"] == 1
             assert result["dispatches"] >= 1
-            assert result["budgets"] >= 1
-            assert result["reservations"] >= 1
             assert result["events"] >= 1
 
             async with sessions() as db:
@@ -391,9 +378,7 @@ def test_deleted_workspace_thread_retention_purge(tmp_path):
                 assert expired_thread is not None and expired_thread.purged_at is not None
                 assert recent_thread is not None and recent_thread.purged_at is None
                 assert await db.scalar(select(func.count()).select_from(WorkspaceDispatch).where(WorkspaceDispatch.thread_id == expired_id)) == 0
-                assert await db.scalar(select(func.count()).select_from(WorkspaceTurnBudget).where(WorkspaceTurnBudget.thread_id == expired_id)) == 0
                 assert await db.scalar(select(func.count()).select_from(WorkspaceThreadEvent).where(WorkspaceThreadEvent.thread_id == expired_id)) == 0
-                assert await db.scalar(select(func.count()).select_from(WorkspaceBudgetReservation).where(WorkspaceBudgetReservation.thread_id == expired_id)) == 0
                 assert await db.scalar(select(func.count()).select_from(WorkspaceDispatch).where(WorkspaceDispatch.thread_id == recent_id)) == 1
 
             second = await prune_deleted_workspace_data(sessions, retention_days=30)

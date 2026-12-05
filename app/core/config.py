@@ -4,7 +4,6 @@
 # @File    : config.py
 
 import os
-from decimal import Decimal
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
@@ -335,11 +334,6 @@ class BaseConfig(BaseSettings):
     # 工作区对话配置参数
     WORKSPACE_CHAT_DISPATCH_ENABLED: bool = Field(default=True, description="允许工作区提交新轮次", examples=[True])
     WORKSPACE_CHAT_FOLLOWUP_ENABLED: bool = Field(default=True, description="允许工作区成员补证与复核", examples=[True])
-    WORKSPACE_CHAT_MAX_MODEL_CALLS: int = Field(default=48, ge=1, le=1024, description="工作区单轮全部模型调用次数上限", examples=[48])
-    WORKSPACE_CHAT_MAX_ROUTING_CALLS: int = Field(default=8, ge=1, le=64, description="工作区单轮语义路由模型调用次数上限", examples=[8])
-    WORKSPACE_CHAT_MAX_RESERVED_TOKENS: int | None = Field(default=None, gt=0, description="工作区单轮按模型窗口预留的总 Token 上限", examples=[1000000])
-    WORKSPACE_CHAT_MAX_RESERVED_COST: Decimal | None = Field(default=None, gt=0, description="工作区单轮按模型价格预留的成本上限", examples=["1.50"])
-    WORKSPACE_CHAT_BUDGET_CURRENCY: str = Field(default="USD", pattern=r"^[A-Z]{3}$", description="工作区成本限额使用的币种", examples=["USD"])
 
     RUN_STREAM_FLUSH_INTERVAL_MS: int = Field(
         default=150,
@@ -617,11 +611,6 @@ class BaseConfig(BaseSettings):
         return WorkspaceSettings(
             dispatch_enabled=self.WORKSPACE_CHAT_DISPATCH_ENABLED,
             followup_enabled=self.WORKSPACE_CHAT_FOLLOWUP_ENABLED,
-            max_model_calls=self.WORKSPACE_CHAT_MAX_MODEL_CALLS,
-            max_routing_calls=self.WORKSPACE_CHAT_MAX_ROUTING_CALLS,
-            max_reserved_tokens=self.WORKSPACE_CHAT_MAX_RESERVED_TOKENS,
-            max_reserved_cost=self.WORKSPACE_CHAT_MAX_RESERVED_COST,
-            budget_currency=self.WORKSPACE_CHAT_BUDGET_CURRENCY,
             deleted_retention_days=self.WORKSPACE_DELETED_RETENTION_DAYS,
             default_max_output_tokens=self.AGENT_DEFAULT_MAX_OUTPUT_TOKENS,
             code_sandbox_enabled=self.CODE_SANDBOX_ENABLED,

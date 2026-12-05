@@ -9,11 +9,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.settings import WorkspaceSettings
 from app.models.base import shanghai_now
 from app.models.workspace_thread import (
-    WorkspaceBudgetReservation,
     WorkspaceDispatch,
     WorkspaceThread,
     WorkspaceThreadEvent,
-    WorkspaceTurnBudget,
 )
 
 
@@ -24,7 +22,7 @@ async def prune_deleted_workspace_data(
     retention_days: int | None = None,
     batch_size: int = 100,
 ) -> dict[str, int]:
-    """按批清理超过保留期的已删除主对话派发、预算、结算流水和领域事件。"""
+    """按批清理超过保留期的已删除主对话派发和领域事件。"""
     days = retention_days if retention_days is not None else (settings or WorkspaceSettings()).deleted_retention_days
     if days < 0 or not 1 <= batch_size <= 1000:
         raise ValueError("无效的工作区清理参数")
@@ -48,12 +46,8 @@ async def prune_deleted_workspace_data(
             return {
                 "threads": 0,
                 "dispatches": 0,
-                "budgets": 0,
-                "reservations": 0,
                 "events": 0,
             }
-        res_del = await db.execute(delete(WorkspaceBudgetReservation).where(WorkspaceBudgetReservation.thread_id.in_(expired_ids)))
-        budget_del = await db.execute(delete(WorkspaceTurnBudget).where(WorkspaceTurnBudget.thread_id.in_(expired_ids)))
         event_del = await db.execute(delete(WorkspaceThreadEvent).where(WorkspaceThreadEvent.thread_id.in_(expired_ids)))
         dispatch_del = await db.execute(delete(WorkspaceDispatch).where(WorkspaceDispatch.thread_id.in_(expired_ids)))
         await db.execute(
@@ -65,7 +59,5 @@ async def prune_deleted_workspace_data(
         return {
             "threads": len(expired_ids),
             "dispatches": dispatch_del.rowcount or 0,
-            "budgets": budget_del.rowcount or 0,
-            "reservations": res_del.rowcount or 0,
             "events": event_del.rowcount or 0,
         }

@@ -13,7 +13,7 @@ from app.core.enums.run import RunState
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
 from app.models.agent_share import AgentShare
-from app.models.workspace_thread import WorkspaceDispatch, WorkspaceTurnBudget
+from app.models.workspace_thread import WorkspaceDispatch
 from app.services.run_executor import execute_text_run
 from tests.test_ag_ui import environment
 from tests.test_knowledge import KnowledgeModel
@@ -141,8 +141,6 @@ def test_unified_manual_dispatch_idempotency_validation_and_handoff(tmp_path):
                 assert dispatch is not None and dispatch.mode == "manual"
                 assert dispatch.routing["reason_type"] == "manual"
                 assert dispatch.routing["agent_ids"] == [1]
-                budget = await db.get(WorkspaceTurnBudget, (thread_id, 1))
-                assert budget is not None
 
             second_req = {
                 "mode": "manual",

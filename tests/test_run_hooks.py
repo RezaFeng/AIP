@@ -18,26 +18,22 @@ from app.models.agent_session import AgentSession
 from app.models.base import Base
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
-from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread, WorkspaceTurnBudget
+from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread
 from app.services.run_dispatcher import find_next_run
 from app.services.run_hooks import (
-    register_model_call_guard,
     register_run_claim_guard,
     register_run_dispatch_filter,
     register_run_state_listener,
-    unregister_model_call_guard,
     unregister_run_claim_guard,
     unregister_run_dispatch_filter,
     unregister_run_state_listener,
 )
 from app.services.run_manager import (
-    ModelCallBudgetExceeded,
     RunConflictError,
     claim_run,
     create_approval_request,
     create_run,
     fail_run,
-    reserve_model_call,
     resume_approved_run,
 )
 from app.services.session_approval import decide_approval
@@ -84,17 +80,12 @@ async def _setup_db(tmp_path: Path, name: str):
 
 
 def test_custom_run_hooks_intercept_lifecycle_and_dispatch(tmp_path: Path) -> None:
-    """自定义钩子可以独立挂载到模型预算、领取、状态变更和调度过滤扩展点。"""
+    """自定义钩子可以独立挂载到领取、状态变更和调度过滤扩展点。"""
 
     async def exercise() -> None:
         engine, sessions = await _setup_db(tmp_path, "custom_hooks.db")
         seen_states: list[tuple[str, str]] = []
         block_claim = False
-        block_model = False
-
-        async def test_model_guard(_db, _run: AgentRun, *, estimated_input_tokens: int | None = None) -> None:
-            if block_model:
-                raise ModelCallBudgetExceeded("自定义模型预算限制")
 
         async def test_claim_guard(_db, _run: AgentRun) -> None:
             if block_claim:
@@ -106,7 +97,6 @@ def test_custom_run_hooks_intercept_lifecycle_and_dispatch(tmp_path: Path) -> No
         def exclude_flagged():
             return AgentRun.request_key == "skip-me"
 
-        register_model_call_guard("test_custom", test_model_guard)
         register_run_claim_guard("test_custom", test_claim_guard)
         register_run_state_listener("test_custom", test_state_listener)
         register_run_dispatch_filter("test_custom", exclude_flagged)
@@ -126,9 +116,6 @@ def test_custom_run_hooks_intercept_lifecycle_and_dispatch(tmp_path: Path) -> No
             block_claim = False
             async with sessions.begin() as db:
                 claimed = await claim_run(db, kept.id)
-                block_model = True
-                with pytest.raises(ModelCallBudgetExceeded, match="自定义模型预算限制"):
-                    await reserve_model_call(db, claimed.id, claimed.lease_token)
 
             async with sessions.begin() as db:
                 await create_approval_request(db, claimed.id, claimed.lease_token, "cp-1", [{"name": "t", "arguments_hash": "a" * 64}])
@@ -143,7 +130,6 @@ def test_custom_run_hooks_intercept_lifecycle_and_dispatch(tmp_path: Path) -> No
             assert (kept.id, RunState.WAITING_FOR_APPROVAL) in seen_states
             assert skipped.id != kept.id
         finally:
-            unregister_model_call_guard("test_custom")
             unregister_run_claim_guard("test_custom")
             unregister_run_state_listener("test_custom")
             unregister_run_dispatch_filter("test_custom")
@@ -152,8 +138,8 @@ def test_custom_run_hooks_intercept_lifecycle_and_dispatch(tmp_path: Path) -> No
     asyncio.run(exercise())
 
 
-def test_workspace_hooks_handle_budget_slots_dispatch_and_cascade(tmp_path: Path) -> None:
-    """注册工作区钩子后，整轮预算、并发上限、调度筛选和串行失败级联行为保持完整。"""
+def test_workspace_hooks_handle_slots_dispatch_and_cascade(tmp_path: Path) -> None:
+    """注册工作区钩子后，并发上限、调度筛选和串行失败级联行为保持完整。"""
     register_workspace_run_hooks()
     register_workspace_run_hooks()
 
@@ -176,7 +162,6 @@ def test_workspace_hooks_handle_budget_slots_dispatch_and_cascade(tmp_path: Path
                         coordination=WorkspaceCoordination.PENDING,
                     ),
                 )
-                db.add(WorkspaceTurnBudget(thread_id=thread_id, turn=1, max_calls=1, calls=0, currency="USD"))
                 for sid, ckpt_thread in ((s1, t1), (s2, t2), (s3, t3)):
                     db.add(
                         AgentSession(
@@ -210,9 +195,6 @@ def test_workspace_hooks_handle_budget_slots_dispatch_and_cascade(tmp_path: Path
 
             async with sessions.begin() as db:
                 claimed_1 = await claim_run(db, r1.id)
-                await reserve_model_call(db, claimed_1.id, claimed_1.lease_token)
-                with pytest.raises(ModelCallBudgetExceeded):
-                    await reserve_model_call(db, claimed_1.id, claimed_1.lease_token)
 
             with pytest.raises(RunConflictError, match="前置任务尚未完成"):
                 async with sessions.begin() as db:
