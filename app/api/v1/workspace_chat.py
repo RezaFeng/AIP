@@ -49,6 +49,8 @@ from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
 from app.models.agent_session import AgentSession
+from app.models.skill import AgentSkill, Skill
+from app.models.tool import AgentTool, UserTool
 from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread
 from app.services.agent_access import can_use_agent
 from app.services.identity import audit
@@ -684,6 +686,8 @@ async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(ge
                     name=name,
                     aliases=aliases or [],
                     description=(description or "")[:500],
+                    tool_summaries=[],
+                    skill_summaries=[],
                     model_capabilities=capabilities,
                     owned_by_actor=agent_owner_id == actor.id,
                 ),
@@ -691,6 +695,33 @@ async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(ge
             versions[agent_id] = version
     if scope and scope != versions.keys():
         raise protocol_conflict("协作范围内有成员当前不可用，请重新选择")
+    if versions:
+        tool_rows = (
+            await db.execute(
+                select(AgentTool.agent_id, UserTool.display_name, UserTool.name, UserTool.description)
+                .join(UserTool, UserTool.id == AgentTool.tool_id)
+                .where(AgentTool.agent_id.in_(versions), UserTool.enabled.is_(True), UserTool.is_deleted == 0)
+                .order_by(AgentTool.agent_id, UserTool.id),
+            )
+        ).all()
+        skill_rows = (
+            await db.execute(
+                select(AgentSkill.agent_id, Skill.name, Skill.description)
+                .join(Skill, Skill.id == AgentSkill.skill_id)
+                .where(AgentSkill.agent_id.in_(versions), Skill.enabled.is_(True), Skill.is_deleted == 0)
+                .order_by(AgentSkill.agent_id, Skill.id),
+            )
+        ).all()
+        tools_by_agent: dict[int, list[str]] = {}
+        for aid, display_name, tool_name, tool_desc in tool_rows:
+            tools_by_agent.setdefault(aid, []).append(f"{display_name or tool_name}: {(tool_desc or '')[:120]}")
+        skills_by_agent: dict[int, list[str]] = {}
+        for aid, skill_name, skill_desc in skill_rows:
+            skills_by_agent.setdefault(aid, []).append(f"{skill_name}: {(skill_desc or '')[:120]}")
+        for candidate in candidates:
+            cid = candidate["id"]
+            candidate["tool_summaries"] = tools_by_agent.get(cid, [])[:16]
+            candidate["skill_summaries"] = skills_by_agent.get(cid, [])[:16]
     if recent is None:
         recent = await workspace_history(db, thread_id, actor.id, body.expected_version)
     if source_ids_for_continue is not None:
@@ -732,6 +763,7 @@ async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(ge
     multiple = len(decision.assignments) > 1
     sequential = multiple and decision.execution == WorkspaceExecution.SEQUENTIAL
     coordinating = multiple or bool(source_ids and decision.assignments)
+    recall = getattr(decision, "_recall_meta", {}) or {}
     dispatch = WorkspaceDispatch(
         thread_id=thread_id,
         turn=body.expected_version,
@@ -742,7 +774,11 @@ async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(ge
         coordination=WorkspaceCoordination.PENDING if coordinating else None,
         allow_followup=len(decision.assignments) == 2 and decision.allow_followup and get_config().WORKSPACE_CHAT_FOLLOWUP_ENABLED,
         routing=dict(
-            policy_version=3,
+            policy_version=4,
+            candidate_count=len(candidates),
+            recall_applied=bool(recall.get("recall_applied", False)),
+            recalled_agent_ids=recall.get("recalled_agent_ids", [item["id"] for item in candidates]),
+            recall_candidates=recall.get("recall_candidates", []),
             agent_ids=[item.agent_id for item in decision.assignments],
             candidate_versions={item.agent_id: versions[item.agent_id] for item in decision.assignments},
             assignments=[item.model_dump() for item in decision.assignments],

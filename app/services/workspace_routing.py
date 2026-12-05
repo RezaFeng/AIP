@@ -7,14 +7,16 @@
 
 import asyncio
 import json
+import math
 import re
 import unicodedata
+from collections import Counter
 from typing import Annotated
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from loguru import logger
 from openai import APITimeoutError
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -29,7 +31,9 @@ from app.services.model_stream import model_json_text
 from app.services.runtime_adapter import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
 from app.services.workspace_budget import WorkspaceBudgetExceeded, extract_message_usage, reserve_workspace_model, settle_workspace_model
 
-BATCH_SIZE = 24
+ROUTING_RECALL_TOP_K = 12
+_ASCII_TOKEN_RE = re.compile(r"[a-z0-9_]+")
+_CJK_SEQ_RE = re.compile(r"[\u4e00-\u9fff]+")
 CATALOG_REQUESTS = (
     re.compile(r"(?:我|我们|你|这里|平台|系统|工作区)?(?:里|上)?(?:都|还)?有(?:什么|哪些|多少)(?:可用的|我有权限的)?(?:agents?|智能体)(?:可用|呢|吗)?"),
     re.compile(r"(?:请)?(?:列出|显示|查看|看看|给我)?(?:一下)?(?:所有|全部|当前|我有权限的|我能用的|可用的)?(?:agents?|智能体)(?:目录|列表|都?有哪些)"),
@@ -69,11 +73,12 @@ class Assignment(BaseModel):
     agent_id: int = Field(gt=0, strict=True, description="候选成员 ID", examples=[1])
     task: str = Field(min_length=1, max_length=1500, description="该成员负责的任务", examples=["核算本月收入"])
     deliverable: str = Field(default="", max_length=500, description="可交接的阶段交付物", examples=["验收标准"])
-    phase: int | None = Field(default=None, ge=1, strict=True, description="分批匹配时所对应的全局阶段序号", examples=[1])
 
 
 class Decision(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+    _recall_meta: dict = PrivateAttr(default_factory=dict)
 
     assignments: list[Assignment] = Field(description="本轮分工", examples=[[]])
     question: str = Field(max_length=500, description="需要补充的业务信息", examples=["请说明统计期间"])
@@ -89,22 +94,98 @@ class Decision(BaseModel):
     )
 
 
-class RoutingPhase(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    task: str = Field(min_length=1, max_length=200, description="需要匹配成员的阶段目标", examples=["拟定验收标准"])
-    multiple: bool = Field(default=False, description="该阶段是否需要分派给多位匹配成员", examples=[True])
-
-
-class RoutingPhases(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    execution: WorkspaceExecution = Field(description="全局阶段执行关系", examples=["sequential"])
-    phases: list[RoutingPhase] = Field(min_length=1, description="按依赖排序的全局阶段", examples=[[dict(task="整理需求", multiple=False)]])
-
-
 class RoutingOutputError(ValueError):
     """供应商返回的计划违背本轮候选、阶段或引用约束。"""
+
+
+def _tokenize_for_recall(text: str) -> list[str]:
+    """为中英文混合短文本切分确定性词项（ASCII 词及 CJK 单字与二元切片）。"""
+    normalized = unicodedata.normalize("NFKC", text).casefold()
+    tokens: list[str] = _ASCII_TOKEN_RE.findall(normalized)
+    for seq in _CJK_SEQ_RE.findall(normalized):
+        for ch in seq:
+            tokens.append(ch)
+        for idx in range(len(seq) - 1):
+            tokens.append(seq[idx : idx + 2])
+    return tokens
+
+
+def recall_workspace_candidates(
+    message: str,
+    members: list[dict],
+    *,
+    top_k: int = ROUTING_RECALL_TOP_K,
+) -> tuple[list[dict], list[dict]]:
+    """按 BM25 加权字段相关性与精确提及保底做确定性 Top-K 候选召回。"""
+    if not members:
+        return [], []
+    normalized_msg = unicodedata.normalize("NFKC", message).casefold()
+    query_tokens = list(dict.fromkeys(_tokenize_for_recall(message)))
+    doc_weighted_tfs: list[Counter[str]] = []
+    doc_lengths: list[int] = []
+    exact_hits: list[bool] = []
+    df: Counter[str] = Counter()
+
+    for member in members:
+        weighted_tf: Counter[str] = Counter()
+        field_weights = (
+            (member.get("name") or "", 4),
+            (" ".join(member.get("aliases") or ()), 3),
+            (" ".join(member.get("tool_summaries") or ()), 3),
+            (" ".join(member.get("skill_summaries") or ()), 3),
+            (member.get("description") or "", 1),
+        )
+        total_len = 0
+        for raw_text, weight in field_weights:
+            toks = _tokenize_for_recall(raw_text)
+            total_len += len(toks)
+            for tok in toks:
+                weighted_tf[tok] += weight
+        doc_weighted_tfs.append(weighted_tf)
+        doc_lengths.append(max(total_len, 1))
+        for tok in weighted_tf:
+            df[tok] += 1
+        labels = [member.get("name") or "", *(member.get("aliases") or ())]
+        exact_hit = any(
+            len(lbl.strip()) >= 2 and unicodedata.normalize("NFKC", lbl).strip().casefold() in normalized_msg
+            for lbl in labels
+        )
+        exact_hits.append(exact_hit)
+
+    n_docs = len(members)
+    avg_dl = max(sum(doc_lengths) / n_docs, 1.0)
+    k1 = 1.5
+    b = 0.75
+    scored: list[tuple[float, int, int, bool, list[str]]] = []
+
+    for idx, member in enumerate(members):
+        tf_map = doc_weighted_tfs[idx]
+        dl = doc_lengths[idx]
+        score = 1000.0 if exact_hits[idx] else 0.0
+        matched: list[str] = []
+        for term in query_tokens:
+            tf = tf_map.get(term, 0)
+            if not tf:
+                continue
+            matched.append(term)
+            idf = math.log(1.0 + (n_docs - df[term] + 0.5) / (df[term] + 0.5))
+            denom = tf + k1 * (1.0 - b + b * dl / avg_dl)
+            score += idf * (tf * (k1 + 1.0)) / max(denom, 1e-9)
+        scored.append((-score, member["id"], idx, exact_hits[idx], matched[:8]))
+
+    scored.sort()
+    chosen = scored[: min(top_k, n_docs)]
+    selected_members = [members[item[2]] for item in chosen]
+    trace = [
+        {
+            "agent_id": item[1],
+            "score": round(-item[0], 4),
+            "exact_match": item[3],
+            "matched_terms": item[4],
+        }
+        for item in chosen
+    ]
+    return selected_members, trace
 
 
 def is_workspace_catalog_request(message: str) -> bool:
@@ -165,9 +246,14 @@ async def plan_workspace_tasks(
     budget_identity: tuple[str, int] | None = None,
     preferred_model_id: int | None = None,
 ) -> Decision:
-    """分批语义召回后选择成员，目录超过单次窗口时也覆盖全部候选。"""
+    """基于确定性 Top-K 预召回筛选固定窗口候选后单次调用路由模型选择成员。"""
     direct = exact_workspace_mention(message, members) if mode == WorkspaceMode.AUTO else None
     if direct is not None:
+        direct._recall_meta = {
+            "recall_applied": False,
+            "recalled_agent_ids": [item.agent_id for item in direct.assignments],
+            "recall_candidates": [],
+        }
         return direct
     if not members:
         return Decision(assignments=[], question="")
@@ -179,8 +265,20 @@ async def plan_workspace_tasks(
     pair = models[0]
     sessions = async_sessionmaker(db.bind, expire_on_commit=False)
 
+    recall_applied = len(members) > ROUTING_RECALL_TOP_K
+    if recall_applied:
+        shortlisted, recall_trace = recall_workspace_candidates(message, members, top_k=ROUTING_RECALL_TOP_K)
+    else:
+        shortlisted = members
+        recall_trace = [{"agent_id": item["id"], "score": 0.0, "exact_match": False, "matched_terms": []} for item in shortlisted]
+    recall_meta = {
+        "recall_applied": recall_applied,
+        "recalled_agent_ids": [item["id"] for item in shortlisted],
+        "recall_candidates": recall_trace,
+    }
+
     async def invoke(messages):
-        """为并发路由请求按估算预留独立路由额度，响应后按实际用量结算。"""
+        """为路由请求按估算预留独立路由额度，响应后按实际用量结算。"""
         reservation_id = None
         if budget_identity is not None:
             est_input = estimate_text_tokens("\n".join(str(msg.content) for msg in messages))
@@ -208,32 +306,22 @@ async def plan_workspace_tasks(
                 )
         return reply
 
-    async def structured_reply(schema: type[Decision] | type[RoutingPhases], messages, validate=None):
-        """格式错误时重试一次，每次请求都使用同一轮次预算。"""
+    async def structured_reply(messages, validate):
+        """格式错误时最多纠正重试一次，每次请求独立计入路由预算。"""
         for attempt in range(2):
             reply = await invoke(messages)
             try:
-                result = schema.model_validate_json(model_json_text(reply.text))
-                return validate(result) if validate is not None else result
+                result = Decision.model_validate_json(model_json_text(reply.text))
+                return validate(result)
             except (ValidationError, RoutingOutputError) as exc:
                 if attempt:
                     raise
                 reason = str(exc) if isinstance(exc, RoutingOutputError) else "输出与指定 JSON 字段不符"
-                logger.warning("workspace_routing outcome=invalid_output action=retry model_id={} schema={} reason={}", pair[0].id, schema.__name__, reason)
+                logger.warning("workspace_routing outcome=invalid_output action=retry model_id={} reason={}", pair[0].id, reason)
                 correction = f"{reason}。请修正并重发完整 JSON 对象。候选 ID 直接复制自 candidates，每个最多一次。"
                 messages = [*messages, HumanMessage(content=correction)]
 
-    async def choose(
-        candidates: list[dict],
-        *,
-        shortlist: bool = False,
-        phases: RoutingPhases | None = None,
-        only_phase: RoutingPhase | None = None,
-    ) -> Decision:
-        """用当前小批候选调用路由模型并校验其返回值。"""
-        instruction = ROUTING_PROMPT
-        if shortlist:
-            instruction += " 当前是候选初筛，保留本批可以覆盖任一阶段的相关成员，包括仅能覆盖下游阶段的成员。只写简短任务标签，可省略 deliverable。"
+    def build_messages(candidates: list[dict]):
         structured_recent = [
             {
                 **item,
@@ -264,120 +352,33 @@ async def plan_workspace_tasks(
             "recent": structured_recent,
             "candidates": structured_candidates,
         }
-        if phases is not None:
-            instruction += (
-                ' 本批按照 global_phases 逐阶段匹配，覆盖前面的输出示例。输出 JSON '
-                '{"assignments":[{"agent_id":123,"phase":1,"task":"具体分工","deliverable":"交付物"}],"question":""}。'
-                "每个 assignment 必须提供 phase，填写 global_phases 中的 index。"
-                "multiple 为 true 的阶段需要选择本批所有符合请求范围的成员。否则选本批一位最合适者。"
-                "忽略其他批次是否已找到人，任务说明和交付物各不超过五十字。"
-            )
-            data["global_phases"] = [dict(index=index, **item.model_dump()) for index, item in enumerate(phases.phases, start=1)]
-        if only_phase is not None:
-            instruction += " 以下候选都是同一执行阶段的入围者，只为 phase_task 选最合适的一位，返回恰好一项 assignment。"
-            data["phase_task"] = only_phase.task
-        allowed = {candidate["id"] for candidate in candidates}
+        return [SystemMessage(content=ROUTING_PROMPT), HumanMessage(content=json.dumps(data, ensure_ascii=False))]
 
-        def validate(decision: Decision) -> Decision:
-            ids = [item.agent_id for item in decision.assignments]
-            if not set(ids) <= allowed:
-                raise RoutingOutputError("路由返回了候选范围外的成员")
-            if len(set(ids)) != len(ids):
-                raise RoutingOutputError("路由为同一成员重复分派了任务")
-            if phases is not None:
-                for item in decision.assignments:
-                    if item.phase is None and len(phases.phases) == 1:
-                        item.phase = 1
-                    if item.phase is None or item.phase > len(phases.phases):
-                        raise RoutingOutputError("路由分工引用了无效的全局阶段")
-            if only_phase is not None and len(ids) != 1:
-                raise RoutingOutputError("单人阶段需要选择一位候选成员")
-            if decision.clarify_agent_id is not None and decision.clarify_agent_id not in allowed:
-                raise RoutingOutputError("路由返回了候选范围外的澄清对象")
-            if not set(decision.source_run_ids) <= {item.get("run_id") for item in recent}:
-                raise RoutingOutputError("路由引用了当前对话范围外的资料")
-            decision.source_run_ids = list(dict.fromkeys(decision.source_run_ids))
-            if decision.assignments or decision.clarify_agent_id is None:
-                decision.question = ""
-            return decision
+    allowed = {candidate["id"] for candidate in shortlisted}
+    recent_ids = {item.get("run_id") for item in recent}
 
-        return await structured_reply(
-            Decision, [SystemMessage(content=instruction), HumanMessage(content=json.dumps(data, ensure_ascii=False))],
-            validate,
-        )
+    def validate(decision: Decision) -> Decision:
+        ids = [item.agent_id for item in decision.assignments]
+        if not set(ids) <= allowed:
+            raise RoutingOutputError("路由返回了候选范围外的成员")
+        if len(set(ids)) != len(ids):
+            raise RoutingOutputError("路由为同一成员重复分派了任务")
+        if decision.clarify_agent_id is not None and decision.clarify_agent_id not in allowed:
+            raise RoutingOutputError("路由返回了候选范围外的澄清对象")
+        if not set(decision.source_run_ids) <= recent_ids:
+            raise RoutingOutputError("路由引用了当前对话范围外的资料")
+        decision.source_run_ids = list(dict.fromkeys(decision.source_run_ids))
+        if decision.assignments or decision.clarify_agent_id is None:
+            decision.question = ""
+        return decision
 
-    async def choose_pages(candidates: list[dict], **options) -> list[Decision]:
-        """分批验证全部候选，以固定并发控制模型供应商压力。"""
-        batches = [candidates[start : start + BATCH_SIZE] for start in range(0, len(candidates), BATCH_SIZE)]
-        decisions = []
-        for start in range(0, len(batches), 3):
-            try:
-                async with asyncio.TaskGroup() as group:
-                    jobs = [group.create_task(choose(batch, **options)) for batch in batches[start : start + 3]]
-            except* WorkspaceBudgetExceeded as exc:
-                raise WorkspaceBudgetExceeded(str(exc.exceptions[0])) from exc
-            decisions.extend(job.result() for job in jobs)
-        return decisions
-
-    async def choose_wide(candidates: list[dict]) -> Decision:
-        """对超出单批的入围者按同一组阶段匹配，并合并各批分工。"""
-        phases = await structured_reply(RoutingPhases, [
-            SystemMessage(content=(
-                '按用户希望交付的结果拆分阶段，输出 JSON {"execution":"parallel","phases":[{"task":"阶段目标","multiple":false}]}。'
-                "相互依赖时按执行顺序列出并设为 sequential。每阶段默认需要一位合适成员。"
-                "用户要求一组成员分别处理同题、多个同类岗位分别处理各自范围等确需多人时，将该阶段 multiple 设为 true。"
-                "尽量用这些可分配的阶段覆盖用户要求的范围，遵守仅做方案或等待确认等边界。"
-            )),
-            HumanMessage(content=message),
-        ])
-        pages = await choose_pages(candidates, phases=phases)
-        by_id = {member["id"]: member for member in candidates}
-        by_phase: dict[int, list[Assignment]] = {}
-        for page in pages:
-            for item in page.assignments:
-                if item.phase is not None:
-                    by_phase.setdefault(item.phase, []).append(item)
-        assignments, missing = [], []
-        for index, phase in enumerate(phases.phases, start=1):
-            options = by_phase.get(index, [])
-            if not options:
-                missing.append(phase.task)
-                continue
-            if phase.multiple or len(options) == 1:
-                assignments.extend(options)
-                continue
-            finalists = [by_id[item.agent_id] for item in options]
-            while len(finalists) > 1:
-                choices = await choose_pages(finalists, only_phase=phase)
-                finalists = [by_id[page.assignments[0].agent_id] for page in choices]
-            assignments.append(next(item for item in options if item.agent_id == finalists[0]["id"]))
-        source_ids = {run_id for page in pages for run_id in page.source_run_ids}
-        return Decision(
-            assignments=assignments,
-            question="",
-            execution=phases.execution,
-            source_run_ids=[source["run_id"] for source in recent if source["run_id"] in source_ids][:3],
-            missing=missing,
-            agent_catalog=not assignments and any(page.agent_catalog for page in pages),
-        )
-
-    # 模型推理只用已经授权的目录摘要，释放只读事务后再等待供应商。
     await db.commit()
     try:
         model = build_chat_model(*pair, max_output_tokens=4096)
         async with asyncio.timeout(90):
-            if len(members) > BATCH_SIZE:
-                pages = await choose_pages(members, shortlist=True)
-                ids = {item.agent_id for page in pages for item in page.assignments}
-                ids.update(page.clarify_agent_id for page in pages if page.clarify_agent_id is not None)
-                if not ids and any(page.agent_catalog for page in pages):
-                    return Decision(assignments=[], question="", agent_catalog=True)
-                members = [member for member in members if member["id"] in ids]
-            if len(members) > BATCH_SIZE:
-                return await choose_wide(members)
-            if members:
-                return await choose(members)
-            return Decision(assignments=[], question="")
+            decision = await structured_reply(build_messages(shortlisted), validate)
+            decision._recall_meta = recall_meta
+            return decision
     except WorkspaceBudgetExceeded as exc:
         raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from exc
     except Exception as exc:

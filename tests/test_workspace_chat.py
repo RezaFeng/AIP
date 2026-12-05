@@ -428,9 +428,9 @@ def test_router_large_catalog_and_unknown_candidates(tmp_path, monkeypatch):
         invalid = False
 
         async def ainvoke(self, messages):
-            """记录每个批次，只保留职责合适的成员。"""
+            """确认进入单次 Top-K 窗口，只保留职责合适的成员。"""
             candidates = json.loads(messages[1].content)["candidates"]
-            assert len(candidates) <= workspace_routing.BATCH_SIZE
+            assert len(candidates) <= workspace_routing.ROUTING_RECALL_TOP_K
             selected = [item["id"] for item in candidates if item["description"] == "负责核账"]
             if self.invalid:
                 selected = [999]
@@ -438,12 +438,12 @@ def test_router_large_catalog_and_unknown_candidates(tmp_path, monkeypatch):
             return AIMessage(content=json.dumps(dict(assignments=assignments, question="")))
 
     async def exercise():
-        """在隔离目录中检查逐批筛选以及模型越界返回。"""
+        """在百人目录中验证确定性 Top-K 预召回以及模型越界返回防护。"""
         async with environment(tmp_path) as (sessions, _, _), sessions() as db:
             router = Router()
             monkeypatch.setattr(workspace_routing, "build_chat_model", lambda *args, **kwargs: router)
             members = [dict(id=i, name=f"角色{i}", description="编写文案" if i < 100 else "负责核账") for i in range(1, 101)]
-            result = await workspace_routing.plan_workspace_tasks(db, WorkspaceMode.AUTO, "帮我看下实收款对不对", members, [])
+            result = await workspace_routing.plan_workspace_tasks(db, WorkspaceMode.AUTO, "帮我核账，看看实收款对不对", members, [])
             assert [item.agent_id for item in result.assignments] == [100]
             router.invalid = True
             with pytest.raises(CustomException):
@@ -1167,26 +1167,20 @@ def test_workspace_semantic_dispatch_accepts_more_than_three_assignments(tmp_pat
 
         async def ainvoke(self, messages):
             """附上各成员的任务分工。"""
-            content = messages[-1].content
-            if not content.startswith("{"):
-                return AIMessage(content=json.dumps(dict(
-                    execution="parallel",
-                    phases=[dict(task="分别核对各自分管业务", multiple=True)],
-                )))
-            request = json.loads(content)
-            assert len(request["candidates"]) <= workspace_routing.BATCH_SIZE
+            request = json.loads(messages[-1].content)
+            assert len(request["candidates"]) <= workspace_routing.ROUTING_RECALL_TOP_K
             return AIMessage(content=json.dumps(dict(
-                assignments=[dict(agent_id=item["id"], task=item["name"], phase=1) for item in request["candidates"]],
+                assignments=[dict(agent_id=item["id"], task=item["name"]) for item in request["candidates"]],
                 question="",
             )))
 
     monkeypatch.setattr(workspace_routing, "build_chat_model", lambda *args, **kwargs: Router())
 
     async def exercise():
-        """通过工作区接口检查单批和跨批分工全部提交。"""
+        """通过工作区接口检查 Top-K 窗口内多成员分工全部提交。"""
         async with environment(tmp_path) as (sessions, client, headers):
             previous = 1
-            for count in (4, workspace_routing.BATCH_SIZE + 3):
+            for count in (4, workspace_routing.ROUTING_RECALL_TOP_K):
                 async with sessions.begin() as db:
                     db.add_all([AgentConfig(id=i, owner_id=1, name=f"业务{i}", default_model_id=1) for i in range(previous + 1, count + 1)])
                 url, _ = await create(client, headers)
