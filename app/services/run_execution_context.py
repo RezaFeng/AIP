@@ -90,6 +90,7 @@ class RunExecutionContext:
     timeout_seconds: float | None
     skill_allowed_tools: dict[str, frozenset[str]] = field(default_factory=dict)
     model_usage: list[AIMessage] = field(default_factory=list)
+    context_messages: list[BaseMessage] = field(default_factory=list)
     started: float | None = None
     deadline: float | None = None
 

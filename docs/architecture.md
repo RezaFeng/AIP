@@ -38,14 +38,14 @@ Agent 会话通过 AG-UI 提交。工作区的自动匹配和多方协作通过�
 | `app/api/v1/ag_ui.py` | 对话提交、审批恢复、能力查询与会话公开历史的 HTTP 入口。 |
 | `app/api/v1/agent_sessions.py`、`app/services/session_runs.py` | 会话创建/编辑/删除、模型切换、附件检查、Run 列表、统计与会话审批策略；`session_runs.py` 承载建 Run 事务供 AG-UI 与工作区编排复用，保持 `api → services → models/core` 单向依赖（由 [test_architecture_imports.py](../tests/test_architecture_imports.py) 约束）。 |
 | `app/api/v1/workspace_chat.py`、`app/api/v1/workflows.py` | 工作区线程、协作派发和历史查询，以及 Workflow 草稿、发布和执行。 |
-| `app/services/workspace_coordination.py`、`workspace_budget.py`、`workspace_handoff.py`、`workspace_hooks.py` | 创建和协调成员 Run，持久化整轮预算，检查前序运行及交付权限，并通过钩子挂载工作区预算、并发槽与失败级联策略。 |
+| `app/services/workspace_coordination.py`、`workspace_budget.py`、`workspace_handoff.py`、`workspace_hooks.py`、`workspace_projection.py` | 创建和协调成员 Run，持久化整轮预算，检查前序运行及交付权限并将路由分工与前序交付隔离为不可信上下文，对多成员数值对账做期间/币种/量级归一化并显式报告异常行，通过钩子挂载工作区预算、并发槽与失败级联策略；`workspace_projection.py` 承载只读投影的 O(1) 批量权限预取与轻量轮询游标早退。 |
 | `app/api/v1/runs.py`、`app/services/platform_runs.py`、`run_model_calls.py` | Run 状态、消息、审批读取、调用与模型尝试、取消、协议快照和观察流。管理员平台列表使用受限投影，Run 详情单独校验访问权。 |
 | `app/services/model_adapter.py` | 将已启用的供应商与模型配置转换为 LangChain 聊天模型。 |
 | `app/services/run_manager.py`、`run_hooks.py` | Run 状态、幂等键、租约、消息和事件队列事务（事件序号由 `yp_agent_run_event_seq` 维护）；`run_hooks.py` 提供模型调用前检查、领取槽位检查、状态变更通知和调度阻塞谓词扩展点。 |
 | `app/services/run_event_stream.py` | 流式文本与思考事件内存合并刷盘及 Redis Pub/Sub 唤醒订阅。 |
 | `app/services/agent_access.py` | Agent 所有者与指定用户授权检查，供会话、Run、SSE 和 worker 复用。 |
 | `app/cli/run_worker.py`、`app/services/run_dispatcher.py`、`run_executor.py`、`run_execution_context.py` | 独立 Worker 进程从数据库领取任务。`run_executor.py` 按准备、检查点对账、执行循环和终态交付四阶段调度，配合 `run_execution_context.py` 中的 `RunExecutionContext`、`AuthorizedToolsConfig` 与可插拔 `PostTurnProcessor` 处理器统一收敛异常与交付规则。Worker 也负责知识索引、工具环境准备等后台任务。 |
-| `app/services/runtime_adapter.py` | 配置 DeepAgents 工具、检查点线程和长会话摘要；摘要调用计入 Run 预算。 |
+| `app/services/runtime_adapter.py`、`prompt_assembly.py` | 配置 DeepAgents 工具、检查点线程和长会话摘要（摘要调用计入 Run 预算）；`prompt_assembly.py` 统一使用随机防逃逸边界和结构化来源元数据封装不可信外部资料。 |
 | `app/services/runtime_checkpoint.py` | 打开独立的 LangGraph SQLite 或 PostgreSQL Checkpointer。 |
 | `app/services/artifact_store.py`、`message_attachments.py`、`attachment_text.py` | 私有文件存储、消息附件引用、常见文件文本提取和清理。 |
 | `app/services/tool_registry.py`、`artifact_renderers.py`、`worker_tools.py` | 统一 `ToolSource` / `ToolSpec` 元数据契约与 `ToolRegistry` 注册表，各内置及用户 Tool 来源装配，生成常见格式文件并按会话授权读写产物。 |

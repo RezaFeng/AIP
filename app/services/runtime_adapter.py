@@ -27,6 +27,7 @@ from app.core.enums import KnowledgeAnswerMode, RunCallKind
 from app.services.knowledge_policy import knowledge_answer_prompt
 from app.models.agent_run import AgentRun
 from app.schemas.runtime_file import RuntimeTextFileReadIn
+from app.services.prompt_assembly import UNTRUSTED_DATA_SYSTEM_RULE
 from app.services.tool_registry import get_tool_spec
 
 CONVERSATION_SUMMARY_PROMPT = (
@@ -308,6 +309,7 @@ class DeepAgentsRuntimeAdapter:
             )
         for fragment in config.tool_prompt_fragments:
             system_prompt += fragment
+        system_prompt += "\n" + UNTRUSTED_DATA_SYSTEM_RULE
         self.agent = create_deep_agent(
             model=model,
             tools=tools,
