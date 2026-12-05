@@ -8,7 +8,7 @@ import { useResourceQuery } from "../hooks/useResourceQuery";
 import { LoadError, SessionDirectory, useRunAgentDirectory, type Update } from "./SessionDirectory";
 import RunStatus from "./RunStatus";
 import PlatformHistory from "./PlatformHistory";
-import { runHref, sessionHref, traceTime, workspaceRunHref, type WorkspaceRunPage } from "./run-view";
+import { positiveInteger, runHref, sessionHref, traceTime, workspaceRunHref, type WorkspaceRunPage } from "./run-view";
 import "../styles/run-trace.css";
 
 function SessionHistory({ agent, session, page, update }: { agent: number; session: string; page: number; update: Update }) {
