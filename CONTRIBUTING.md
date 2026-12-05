@@ -46,7 +46,7 @@ Python：
 - 使用 Python 3.12+；新文件保留仓库使用的 UTF-8、时间、作者及文件名头，作者填写实际贡献者。
 - 新函数和公开路由写中文说明；路由使用既有成功响应、异常、权限与错误码约定。
 - 单行最多 160 字符；结构需要换行时，同层参数或元素逐项独占一行，语法允许时保留尾逗号。非空字典字面量使用多行。
-- 跨模块的有限业务取值复用 `app/core/enums.py`；新增配置按参数前缀追加到对应分组，新增前缀组放在配置声明区末尾。
+- 跨模块的有限业务取值按领域拆分为 `app/core/enums/<domain>.py`（保持 `app/core/enums/__init__.py` 为空并由调用方直接按子模块导入）；新增配置按参数前缀追加到 `app/core/config.py` 对应分组并映射进 `app/core/settings.py` 冻结领域配置对象，由 `app/api/` 或 `app/cli/` 装配注入 `app/services/`（服务层禁止导入或调用 `get_config()`）。
 - Schema 字段提供中文 `description` 和有效 `examples`；模型字段和表提供中文注释。
 - 持久化模型沿用 `CustomBaseModel` 与显式表名/表配置布局；新增或变更结构提供对应 Alembic 迁移。关联采用现有 ID/关联表及业务校验约定。
 

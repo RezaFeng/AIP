@@ -37,7 +37,7 @@ Agent 会话通过 AG-UI 提交。工作区的自动匹配、指定 Agent 与多
 | `app/api/v1`、`app/schemas` | HTTP 路由、认证与授权、请求校验、公开响应和 SSE 协议。 |
 | `app/api/v1/ag_ui.py` | 对话提交、审批恢复、能力查询与会话公开历史的 HTTP 入口。 |
 | `app/api/v1/agents.py`、`app/api/v1/prompt_history.py`、`app/services/agent_service.py` | `agent_service.py` 承载智能体配置、可用模型校验、共享授权与工具升级逻辑，供 `agents.py` 与 `prompt_history.py` 复用。 |
-| `app/api/v1/agent_sessions.py`、`app/services/session_runs.py`、`app/services/ag_ui_history.py` | 会话创建/编辑/删除、模型切换、附件检查与统计；`session_runs.py` 承载建 Run 事务、`get_authorized_run`、`build_run_stream` 与 `load_session_message_details` 供 AG-UI 与 Runs 复用，[test_architecture_imports.py](../tests/test_architecture_imports.py) 强制约束单向依赖、路由隔离、无跨模块私有导入、无函数内延迟导入及全图无环（DAG）。 |
+| `app/api/v1/agent_sessions.py`、`app/services/session_runs.py`、`app/services/ag_ui_history.py` | 会话创建/编辑/删除、模型切换、附件检查与统计；`session_runs.py` 承载建 Run 事务、`get_authorized_run`、`build_run_stream` 与 `load_session_message_details` 供 AG-UI 与 Runs 复用，[test_architecture_imports.py](../tests/test_architecture_imports.py) 强制约束单向依赖、路由隔离、无跨模块私有导入、无函数内延迟导入、枚举按领域子模块直引且 `app/core/enums/__init__.py` 为空、服务层零 `app.core.config` / `get_config()` 引用、服务与 API 模块顶层不调用 `get_config()`，以及全图无环（DAG）。 |
 | `app/api/v1/workspace_chat.py`、`app/api/v1/workflows.py` | 工作区主对话路由（薄接口层）、Workflow 草稿与发布执行，所有共享派发与主对话编排下沉至服务层。 |
 | `app/services/workspace_threads.py`、`workspace_coordination.py`、`workspace_routing.py`、`workspace_budget.py`、`workspace_handoff.py`、`workspace_hooks.py`、`workspace_projection.py`、`workspace_stream.py`、`workspace_cleanup.py` | `workspace_threads.py` 承担工作区主对话生命周期、审批、统一轮次派发与回退编排；其余模块负责路由评分与 `routing_reasons`、Token 预算组装、Chunk-ID 引用校验、预算预留结算、20 轮分页投影、多路复用 SSE 与已删除对话定期物理清理。 |
 | `app/api/v1/runs.py`、`app/services/platform_runs.py`、`run_model_calls.py` | Run 状态、消息、审批读取、调用与模型尝试、取消、协议快照和观察流。管理员平台列表使用受限投影，Run 详情单独校验访问权。 |
@@ -45,7 +45,7 @@ Agent 会话通过 AG-UI 提交。工作区的自动匹配、指定 Agent 与多
 | `app/services/run_manager.py`、`run_hooks.py` | Run 状态、幂等键、租约、消息和事件队列事务（事件序号由 `yp_agent_run_event_seq` 维护）；`run_hooks.py` 提供模型调用前预留、响应后用量结算（`ModelCallSettler`）、领取槽位检查、状态变更通知和调度阻塞谓词扩展点。 |
 | `app/services/run_event_stream.py` | 流式文本与思考事件内存合并刷盘及 Redis Pub/Sub 单运行/多通道动态唤醒订阅。 |
 | `app/services/agent_access.py` | Agent 所有者与指定用户授权检查，供会话、Run、SSE 和 worker 复用。 |
-| `app/cli/run_worker.py`、`app/services/run_dispatcher.py`、`run_executor.py`、`run_execution_context.py` | 独立 Worker 进程通过 `RunQueue`/`DatabaseRunQueue` 批量领取队列任务（配合 `SchedulingPolicy` 与 `(state, create_time, id)` 复合索引）。`run_executor.py` 按准备、检查点对账、执行循环和终态交付四阶段调度，配合 `run_execution_context.py` 中的 `RunExecutionContext`、`AuthorizedToolsConfig` 与可插拔 `PostTurnProcessor` 处理器统一收敛异常与交付规则（已知结果的工具异常转为脱敏错误 `ToolMessage` 交回模型，仅 `RESULT_UNKNOWN` 写操作与运行级冲突终止整轮）。Worker 也负责知识索引、工具环境准备及已删除工作区主对话的定期清理任务。 |
+| `app/cli/run_worker.py`、`app/services/run_dispatcher.py`、`run_executor.py`、`run_execution_context.py` | 独立 Worker 进程通过 `RunQueue`/`DatabaseRunQueue` 批量领取队列任务（配合 `SchedulingPolicy` 与 `(state, create_time, id)` 复合索引）。`run_executor.py` 按准备、检查点对账、执行循环和终态交付四阶段调度，配合 `run_execution_context.py` 中的 `RunExecutionContext`、`RunContext`（承载 `RunBudgets`、`RunAuthorizationSnapshot` 与冻结 `AppSettings`）与可插拔 `PostTurnProcessor` 处理器统一收敛异常与交付规则（已知结果的工具异常转为脱敏错误 `ToolMessage` 交回模型，仅 `RESULT_UNKNOWN` 写操作与运行级冲突终止整轮）。Worker 也负责知识索引、工具环境准备及已删除工作区主对话的定期清理任务。 |
 | `app/services/runtime_adapter.py`、`prompt_assembly.py` | 配置 DeepAgents 工具、检查点线程和长会话摘要（摘要调用计入 Run 预算）；`build_system_prompt` 将系统提示固定为静态前缀并复用 DeepAgents 内置 Prompt Caching 中间件，动态知识目录与外部资料经 `prompt_assembly.py` 的随机防逃逸边界封装进本轮上下文消息。 |
 | `app/services/runtime_checkpoint.py` | 打开独立的 LangGraph SQLite 或 PostgreSQL Checkpointer。 |
 | `app/services/artifact_store.py`、`message_attachments.py`、`attachment_text.py` | 私有文件存储、消息附件引用、常见文件文本提取和清理。 |
@@ -57,7 +57,8 @@ Agent 会话通过 AG-UI 提交。工作区的自动匹配、指定 Agent 与多
 | `app/services/knowledge_parser.py`、`knowledge_backend.py`、`embedding_adapter.py` | 文档结构与偏移、原生全文/向量后端、独立嵌入协议和维度验证。 |
 | `ypoint_cli` | `yp` 命令实现；开发启动、部署初始化、Compose 转发与部署检查。入口与参数见[统一 CLI](cli.md)。 |
 | `app/services/mcp_tool_search.py`、`mcp_sessions.py`、`mcp_results.py` | 在固定授权集合内搜索并加载 Schema；按单次归属更新与 `stateful` 标记管理 Run 内协议会话（无状态会话空闲或 404 时重建，单次只读超时保留会话并返回模型错误，写操作超时仍严格收敛为结果未知），以及大结果私有快照。 |
-| `app/core/enums.py` | 跨模块业务类型、状态、角色、可见性和策略的统一枚举。 |
+| `app/core/enums/` | 跨模块业务类型、状态、角色、可见性和策略的按领域分文件枚举（`common`、`artifact`、`memory`、`knowledge`、`mcp`、`model`、`run`、`skill`、`tool`、`workspace`）。 |
+| `app/core/settings.py`、`app/core/credentials.py` | 按领域划分的不可变冻结配置快照（`AppSettings` 及其子域配置）与凭据加解密基础原语，由上层装配入口注入 `app/services/`。 |
 | `app/models`、`app/db`、`migrations/versions` | 业务表、数据库连接及 Alembic 迁移。 |
 
 业务库保存用户、Agent、会话、Run、可见消息、事件和文件元数据。Checkpointer 按 `thread_id` 保存 LangGraph 状态，可能包含历史消息和工具结果；它与业务库不是同一个事务；可见消息只能重建受限的文字上下文，不能还原完整执行状态。文件正文在私有本地目录或 S3，不放入消息表或 SSE。进程心跳与 Run 租约心跳分别记录；反向代理和进程管理器应分别监测 API 与 worker。
