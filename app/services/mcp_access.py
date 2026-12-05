@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.custom_exception import CustomException
 from app.core.enums import ToolBlockReason, ToolKind, Visibility
 from app.models.mcp_connection import McpConnection, McpConnectionShare
 from app.models.tool import UserTool, UserToolVersion
@@ -137,8 +138,6 @@ async def can_borrow_credentials(db: AsyncSession, tool: UserTool, version: User
 
 async def require_group_access(db: AsyncSession, connection_id: int, tool_id: int, actor_id: int) -> None:
     """连接来源必须仍获明确授权；共享 Agent 不转授连接或工具子集。"""
-    from app.core.custom_exception import CustomException
-
     connection = await db.get(McpConnection, connection_id)
     if connection_valid(None, connection) is None:
         if connection.owner_id == actor_id:

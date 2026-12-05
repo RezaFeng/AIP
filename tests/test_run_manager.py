@@ -33,7 +33,6 @@ from app.services.run_manager import (
     complete_run,
     create_approval_request,
     create_run,
-    decide_approval,
     get_event_seq,
     get_owned_run,
     heartbeat_run,
@@ -45,6 +44,7 @@ from app.services.run_manager import (
     reserve_tool_call,
     resume_approved_run,
 )
+from app.services.session_approval import decide_approval
 
 
 async def exercise_run_manager(database_path: Path) -> None:
@@ -305,7 +305,7 @@ def test_cancel_retries_heartbeat_version(tmp_path: Path, monkeypatch: pytest.Mo
         """在独立事务中模拟取消与租约心跳竞争。"""
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'cancel-race.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
-        original_change_state = run_manager_module._change_state
+        original_change_state = run_manager_module.transition_run_state
         attempts = 0
 
         async def racing_change_state(db, run, state, **kwargs):
@@ -324,7 +324,7 @@ def test_cancel_retries_heartbeat_version(tmp_path: Path, monkeypatch: pytest.Mo
             async with sessions.begin() as db:
                 run = await create_run(db, 1)
                 await claim_run(db, run.id)
-            monkeypatch.setattr(run_manager_module, "_change_state", racing_change_state)
+            monkeypatch.setattr(run_manager_module, "transition_run_state", racing_change_state)
             async with sessions.begin() as db:
                 cancelled = await request_cancel(db, run.id, 1)
                 assert cancelled.state == "cancel_requested" and attempts == 1

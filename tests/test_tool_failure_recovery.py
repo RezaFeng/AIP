@@ -37,7 +37,7 @@ from app.services.session_files import read_session_file_tool
 from app.services.skill_reports import skill_document_tool
 from app.services.runtime_adapter import RuntimeRunConfig
 from app.services.tool_registry import ToolCallAuthResult, ToolContext, ToolSpec, attach_tool_spec
-from app.services.user_tools import model_tool_name
+from app.services.tool_definitions import model_tool_name
 from tests.test_skills import SkillModel, skill_text
 
 

@@ -100,6 +100,7 @@ from app.services.session_approval import allowed_session_tools
 from app.services.run_approval_policy import approval_preview, bind_actions, denied_in_run, denied_tool_names
 from app.services.agent_access import can_access_run_agent
 from app.services.artifact_intent import requested_artifact_suffixes
+from app.services.ag_ui_projection import register_ag_ui_delivery_hook
 from app.services.message_attachments import AttachmentContextUnavailable, load_model_attachment_context, load_model_image_context
 from app.services.model_stream import public_reasoning_text
 from app.services.run_event_stream import RunEventBuffer, notify_run_event
@@ -129,14 +130,16 @@ from app.services.run_manager import (
 )
 from app.services.run_hooks import iter_model_call_settlers
 from app.services.session_models import handoff_messages
-from app.services.skill_reports import required_report_skill_ids
+from app.services.skill_reports import activate_skill_report, required_report_skill_ids
 from app.models.workspace_thread import WorkspaceDispatch
 from app.services.runtime_checkpoint import open_async_checkpointer
 from app.services.mcp_tool_search import DEFERRED_USER_TOOL_THRESHOLD, McpToolState, make_tool_search, selected_mcp_tools
 from app.services.runtime_adapter import CONVERSATION_SUMMARY_PROMPT, MODEL_REQUEST_PREPARED, DeepAgentsRuntimeAdapter, RuntimeAdapter, RuntimeRunConfig
 from app.services.tool_registry import RESERVED_TOOL_NAMES, ToolContext, ToolSpec, get_tool_spec
-from app.services.skills import authorize_run_skill_read, load_run_skill_files, parse_skill_frontmatter
-from app.services.user_tools import load_run_tools, model_tool_name, skill_tool_catalog, tool_display_name, tool_name_aliases
+from app.services.skill_package_runtime import load_run_skill_files
+from app.services.skills import authorize_run_skill_read, parse_skill_frontmatter
+from app.services.tool_definitions import model_tool_name, skill_tool_catalog, tool_display_name, tool_name_aliases
+from app.services.user_tools import load_run_tools
 from app.services.workspace_handoff import (
     HANDOFF_ARTIFACT_GUIDANCE,
     WorkspaceHandoffUnavailable,
@@ -145,6 +148,8 @@ from app.services.workspace_handoff import (
     workspace_handoff_documents,
     workspace_predecessors,
 )
+
+register_ag_ui_delivery_hook()
 
 
 def _summary_messages_without_images(messages: list[BaseMessage]) -> list[BaseMessage]:
@@ -783,8 +788,6 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                 else None,
             )
             if activated_skill_id is not None and event_type == RunEventType.TOOL_COMPLETED:
-                from app.services.skill_reports import activate_skill_report
-
                 await activate_skill_report(db, self.run_id, activated_skill_id)
             if invocation_id is not None:
                 invocation = await db.scalar(select(ToolInvocation).where(ToolInvocation.run_id == self.run_id, ToolInvocation.call_id == invocation_id))
@@ -922,11 +925,14 @@ async def _stream_model_text(
     publish_reasoning: bool = True,
 ) -> None:
     """分开发布正文与公开思考；正文仍遵守预算和模板交付保护。"""
+    async def _suppress_skill_report_text(db: AsyncSession) -> bool:
+        return bool(await required_report_skill_ids(db, run_id))
+
     buffer = RunEventBuffer(
         sessions,
         run_id,
         lease_token,
-        check_skill_reports=check_skill_reports,
+        should_suppress_text=_suppress_skill_report_text if check_skill_reports else None,
     )
     segment_id = None
     stream = aiter(runtime.events(invocation))

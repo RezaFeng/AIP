@@ -25,12 +25,14 @@ from app.models.agent_run_event import AgentRunEvent
 from app.models.agent_run_message import AgentRunMessage
 from app.models.run_approval import RunApproval
 from app.schemas.agent_session import SessionRunCreateIn
-from app.services.ag_ui_projection import load_projection
+from app.services.ag_ui_projection import load_projection, register_ag_ui_delivery_hook
 from app.services.session_models import inherited_messages
 from app.services.ag_ui_history import public_history, public_message_id_exists
 from app.services.run_event_stream import notify_run_event
-from app.services.run_manager import RunConflictError, decide_approval, get_event_seq
-from app.services.session_approval import session_policy_output
+from app.services.run_manager import RunConflictError, get_event_seq
+from app.services.session_approval import decide_approval, session_policy_output
+
+register_ag_ui_delivery_hook()
 
 router = APIRouter(prefix="/agents/{agent_id}/ag-ui", tags=["ag-ui"])
 

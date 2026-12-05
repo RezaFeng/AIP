@@ -21,7 +21,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums import ArtifactOrigin, ArtifactState, SkillFileKind, Visibility
+from app.core.enums import ArtifactOrigin, ArtifactState, RecoveryPolicy, ScriptLanguage, SkillFileKind, ToolEffect, ToolKind, Visibility
 from app.models.artifact import Artifact
 from app.models.skill import Skill, SkillVersion
 from app.models.base import shanghai_now
@@ -32,6 +32,8 @@ from app.services.artifact_store import artifact_root, enforce_owner_quota, scan
 from app.services.private_blob_store import delete_blob, read_blob, store_blob, using_s3
 from app.services.skill_reports import MAX_SKILL_TEMPLATES, validate_docx_template, validate_fields_schema
 from app.services.skills import package_path, validate_package
+from app.services.tool_definitions import validate_tool_definition, version_fields
+from app.services.tool_environments import environment_output
 
 MAX_PACKAGE_FILES = 128
 MAX_PACKAGE_BYTES = 32 * 1024 * 1024
@@ -274,8 +276,6 @@ async def validate_draft(db: AsyncSession, skill: Skill, draft: SkillDraft, *, c
                     if binding
                     else None
                 )
-                from app.services.tool_environments import environment_output
-
                 script_statuses.append(
                     {
                         "path": path,
@@ -312,9 +312,6 @@ async def validate_draft(db: AsyncSession, skill: Skill, draft: SkillDraft, *, c
 
 def script_fields(path: str, spec: dict, texts: dict) -> dict:
     """将包内声明转换为既有只读沙箱 Tool 的执行定义。"""
-    from app.core.enums import ScriptLanguage, ToolKind, ToolEffect, RecoveryPolicy
-    from app.services.user_tools import validate_tool_definition, version_fields
-
     if package_path(path) not in texts or not path.startswith("scripts/") or not isinstance(spec, dict):
         raise ValueError("脚本必须引用 scripts/ 中的 UTF-8 文件")
     if set(spec) - {"description", "input_schema", "requirements", "requires_approval"}:

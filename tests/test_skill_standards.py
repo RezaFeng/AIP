@@ -28,7 +28,8 @@ from app.models.tool import AgentTool, UserTool, UserToolVersion
 from app.services import script_sandbox, skill_packages as packages, worker_tools
 from app.services.run_executor import execute_text_run
 from app.services.run_manager import create_run
-from app.services.skills import parse_skill_frontmatter, snapshot_run_skills
+from app.services.skill_package_runtime import snapshot_run_skills
+from app.services.skills import parse_skill_frontmatter
 from app.services.user_tools import snapshot_run_tools
 from app.services.worker_tools import make_worker_tool_resolver
 from tests.test_skills import SkillModel

@@ -48,11 +48,18 @@ class RunDispatchFilter(Protocol):
     def __call__(self) -> ColumnElement[bool]: ...
 
 
+class DeliveryMessageIdResolver(Protocol):
+    """交付屏障持久化时解析公开消息 ID 的扩展协议。"""
+
+    async def __call__(self, db: AsyncSession, run: AgentRun, final_text: str | None) -> str | None: ...
+
+
 _MODEL_CALL_GUARDS: dict[str, ModelCallGuard] = {}
 _MODEL_CALL_SETTLERS: dict[str, ModelCallSettler] = {}
 _RUN_CLAIM_GUARDS: dict[str, RunClaimGuard] = {}
 _RUN_STATE_LISTENERS: dict[str, RunStateListener] = {}
 _RUN_DISPATCH_FILTERS: dict[str, RunDispatchFilter] = {}
+_DELIVERY_MESSAGE_ID_RESOLVER: DeliveryMessageIdResolver | None = None
 
 
 def register_model_call_guard(name: str, guard: ModelCallGuard) -> None:
@@ -128,3 +135,20 @@ def unregister_run_dispatch_filter(name: str) -> None:
 def iter_run_dispatch_filters() -> tuple[RunDispatchFilter, ...]:
     """返回当前生效的队列领取阻塞谓词列表。"""
     return tuple(_RUN_DISPATCH_FILTERS.values())
+
+
+def register_delivery_message_id_resolver(resolver: DeliveryMessageIdResolver) -> None:
+    """幂等注册交付屏障使用的公开消息 ID 解析器。"""
+    global _DELIVERY_MESSAGE_ID_RESOLVER
+    _DELIVERY_MESSAGE_ID_RESOLVER = resolver
+
+
+def unregister_delivery_message_id_resolver() -> None:
+    """移除交付屏障的公开消息 ID 解析器。"""
+    global _DELIVERY_MESSAGE_ID_RESOLVER
+    _DELIVERY_MESSAGE_ID_RESOLVER = None
+
+
+def get_delivery_message_id_resolver() -> DeliveryMessageIdResolver | None:
+    """返回当前注册的交付公开消息 ID 解析器。"""
+    return _DELIVERY_MESSAGE_ID_RESOLVER

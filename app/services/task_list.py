@@ -18,7 +18,7 @@ from app.schemas.task_list import (
     normalize_task_list,
 )
 from app.services.run_event_stream import notify_run_event
-from app.services.run_manager import RunConflictError, _append_running_event
+from app.services.run_manager import RunConflictError, append_running_event
 from app.services.tool_execution import CURRENT_TOOL_CALL_ID
 from app.services.tool_registry import ToolContext
 
@@ -59,7 +59,7 @@ def task_list_tool(context: ToolContext) -> BaseTool:
             )
             if result.rowcount != 1:
                 raise RunConflictError("执行器租约已失效")
-            await _append_running_event(
+            await append_running_event(
                 db,
                 run.id,
                 context.lease_token,

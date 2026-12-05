@@ -14,16 +14,17 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.config import get_config
 from app.core.enums import RunState, ToolEnvironmentState, ToolKind
+from app.db.session import AsyncSessionLocal, close_db
 from app.models.agent_run import AgentRun
 from app.models.base import shanghai_now
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.models.tool_execution import ToolExecutionLease
-from app.services.tool_environments import _docker_output
+from app.services.tool_environments import docker_output
 
 
 async def image_references(sessions: async_sessionmaker) -> dict:
     """保留明确的历史镜像引用，区分不可执行的未绑定旧版本与真正缺失的引用。"""
-    metadata = json.loads(await _docker_output("image", "inspect", get_config().SCRIPT_SANDBOX_IMAGE))
+    metadata = json.loads(await docker_output("image", "inspect", get_config().SCRIPT_SANDBOX_IMAGE))
     current = metadata[0]["Id"]
     if re.fullmatch(r"sha256:[a-f0-9]{64}", current) is None:
         raise ValueError("配置沙箱镜像 ID 无效")
@@ -31,7 +32,7 @@ async def image_references(sessions: async_sessionmaker) -> dict:
         current: ["deployment-config"],
     }
     for profile in get_config().MCP_STDIO_PROFILES.values():
-        metadata = json.loads(await _docker_output("image", "inspect", profile["image"]))
+        metadata = json.loads(await docker_output("image", "inspect", profile["image"]))
         identifier = metadata[0]["Id"]
         if re.fullmatch(r"sha256:[a-f0-9]{64}", identifier) is None:
             raise ValueError("MCP stdio 镜像 ID 无效")
@@ -85,8 +86,6 @@ async def image_references(sessions: async_sessionmaker) -> dict:
 
 def main() -> None:
     """仅输出结构化引用快照，数据库和 Docker 异常不能降级为空列表。"""
-    from app.db.session import AsyncSessionLocal, close_db
-
     async def collect() -> dict:
         """在成功与失败后关闭数据库连接。"""
         try:

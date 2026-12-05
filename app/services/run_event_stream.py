@@ -6,7 +6,7 @@
 """流式运行事件内存合并刷盘及 Redis Pub/Sub 实时唤醒通道。"""
 
 import asyncio
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 import time
 
 from redis.exceptions import RedisError
@@ -145,7 +145,7 @@ class RunEventBuffer:
         *,
         flush_interval_ms: int | None = None,
         flush_max_chars: int | None = None,
-        check_skill_reports: bool = False,
+        should_suppress_text: Callable[[AsyncSession], Awaitable[bool]] | None = None,
     ) -> None:
         config = get_config()
         self._sessions = sessions
@@ -153,11 +153,11 @@ class RunEventBuffer:
         self._lease_token = lease_token
         self._flush_interval_seconds = (flush_interval_ms if flush_interval_ms is not None else config.RUN_STREAM_FLUSH_INTERVAL_MS) / 1000.0
         self._flush_max_chars = flush_max_chars if flush_max_chars is not None else config.RUN_STREAM_FLUSH_MAX_CHARS
-        self._check_skill_reports = check_skill_reports
+        self._should_suppress_text = should_suppress_text
         self._pending: list[list[str]] = []
         self._buffered_chars = 0
         self._first_buffered_at: float | None = None
-        self._skill_report_checked = False
+        self._suppression_checked = False
         self._suppress_text = False
 
     @property
@@ -208,11 +208,9 @@ class RunEventBuffer:
         ]
         last_sequence: int | None = None
         async with self._sessions.begin() as db:
-            if self._check_skill_reports and not self._skill_report_checked and any(item.event_type == RunEventType.TEXT_DELTA for item in drafts):
-                from app.services.skill_reports import required_report_skill_ids
-
-                self._skill_report_checked = True
-                if await required_report_skill_ids(db, self._run_id):
+            if self._should_suppress_text is not None and not self._suppression_checked and any(item.event_type == RunEventType.TEXT_DELTA for item in drafts):
+                self._suppression_checked = True
+                if await self._should_suppress_text(db):
                     self._suppress_text = True
             if self._suppress_text:
                 drafts = [item for item in drafts if item.event_type != RunEventType.TEXT_DELTA]

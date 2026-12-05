@@ -37,7 +37,6 @@ from app.services.run_manager import (
     complete_run,
     create_approval_request,
     create_run,
-    decide_approval,
     fail_run,
     get_event_seq,
     request_cancel,
@@ -45,6 +44,7 @@ from app.services.run_manager import (
     resume_approved_run,
     timeout_run,
 )
+from app.services.session_approval import decide_approval
 from app.services.run_recovery import can_rewind_failed_run
 from app.services.runtime_adapter import RuntimeRunConfig, build_system_prompt
 from app.services.tool_registry import ToolContext

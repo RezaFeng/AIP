@@ -19,6 +19,7 @@ from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
 from app.schemas.task_list import TASK_LIST_TOOL_NAME, reconcile_task_list_for_terminal_state
 from app.services.run_call_failures import call_failure_message
+from app.services.run_hooks import register_delivery_message_id_resolver
 from app.services.run_manager import get_event_seq
 from app.services.model_availability import MODEL_AVAILABILITY_MESSAGES
 
@@ -416,3 +417,14 @@ def projection_messages(frames: list[dict]) -> list[dict]:
                 "content": event["content"],
             }
     return [message_adapter.validate_python(message).model_dump(mode="json", by_alias=True, exclude_none=True) for message in messages.values()]
+
+
+async def resolve_ag_ui_delivery_message_id(db: AsyncSession, run: AgentRun, final_text: str | None) -> str | None:
+    """根据协议投影事件确定最终助手消息对应的 AG-UI 消息标识。"""
+    projection, _ = await load_projection(db, run)
+    return projection.last_text_id if final_text == projection.last_text else projection.identity("final-answer")
+
+
+def register_ag_ui_delivery_hook() -> None:
+    """将 AG-UI 交付消息标识解析器注册到 Run 核心生命周期钩子。"""
+    register_delivery_message_id_resolver(resolve_ag_ui_delivery_message_id)

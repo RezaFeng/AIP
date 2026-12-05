@@ -32,10 +32,12 @@ from app.models.mcp_connection import McpConnection, McpOperation
 from app.models.mcp_connection import AgentMcpTool
 from app.models.tool import AgentTool, UserTool, UserToolVersion
 from app.services.identity import audit
-from app.services.mcp_access import connection_revocation_invalidity
+from app.services.agent_mcp import agent_tool_rows
+from app.services.mcp_access import can_access_tool, connection_revocation_invalidity, require_group_access
 from app.services.mcp_connections import bind_connection
 from app.services.mcp_policy import cancel_tightened_tool_runs, prepare_mcp_effect, tool_callability
-from app.services.user_tools import cancel_tool_runs, model_tool_name, validate_tool_definition, version_fields
+from app.services.tool_definitions import model_tool_name, validate_tool_definition, version_fields
+from app.services.user_tools import cancel_tool_runs
 
 
 def digest(value: object) -> str:
@@ -289,9 +291,6 @@ async def apply_connection_sync(db: AsyncSession, connection: McpConnection, bod
 
 async def agent_upgrade_preview(db: AsyncSession, agent: AgentConfig) -> dict:
     """只读取已发布版本，展示授权、Schema 和有效审批变化，不访问私有连接配置。"""
-    from app.services.user_tools import agent_tool_rows
-    from app.services.mcp_access import can_access_tool
-
     bindings = await agent_tool_rows(db, agent.id)
     grouped = list(await db.scalars(select(AgentMcpTool).where(AgentMcpTool.agent_id == agent.id)))
     rows = []
@@ -305,8 +304,6 @@ async def agent_upgrade_preview(db: AsyncSession, agent: AgentConfig) -> dict:
         for group in grouped:
             if group.tool_id != binding.tool_id:
                 continue
-            from app.services.mcp_access import require_group_access
-
             try:
                 await require_group_access(db, group.connection_id, group.tool_id, agent.owner_id)
                 if latest is None or latest.mcp_connection_id != group.connection_id:

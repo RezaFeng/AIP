@@ -28,7 +28,8 @@ from app.models.agent_run import AgentRun
 from app.models.base import Base, shanghai_now
 from app.services import mcp_tools, mcp_stdio
 from app.services.mcp_sessions import RunMcpSessions, McpSessionLostError, expire_mcp_owners
-from app.services.run_manager import claim_run, create_run, create_approval_request, decide_approval, resume_approved_run, request_cancel
+from app.services.run_manager import claim_run, create_run, create_approval_request, resume_approved_run, request_cancel
+from app.services.session_approval import decide_approval
 from app.services.tool_delivery import ToolNotSentError
 
 

@@ -23,13 +23,14 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
 
 from app.core.config import BASE_DIR, get_config
-from app.core.enums import RunState, ToolInvocationState
+from app.core.enums import RunCallFailure, RunState, ToolInvocationState
 from app.models.agent_run import AgentRun
 from app.models.base import shanghai_now
 from app.models.tool import ToolInvocation, UserToolVersion
 from app.models.tool_execution import ToolExecutionLease
 
 BUILD_RESERVATION_BYTES = 512 * 1024 * 1024
+MAX_OUTPUT_BYTES = 64 * 1024
 RESOURCE_MARKER = ".yp-resource.json"
 _MAX_IMAGE_CACHE_ENTRIES = 256
 _IMAGE_CACHE_TTL_SECONDS = 60.0
@@ -168,7 +169,7 @@ def _acquire_workspace(
     return str(directory)
 
 
-def _remove_tree(path: Path) -> None:
+def remove_tree(path: Path) -> None:
     """移除可能含只读权限的工作区或包缓存目录。"""
 
     def _make_writable(func, target_path, _exc) -> None:
@@ -182,6 +183,82 @@ def _remove_tree(path: Path) -> None:
     shutil.rmtree(path, onexc=_make_writable)
 
 
+class SandboxExecutionError(ValueError):
+    """提供固定公开原因码与安全文案，不携带脚本日志。"""
+
+    def __init__(self, failure_code: RunCallFailure, message: str) -> None:
+        """保存可进入调用审计的原因码。"""
+        super().__init__(message)
+        self.failure_code = failure_code
+
+
+class SandboxConfigurationError(ValueError):
+    """表示可向 Tool 所有者公开的依赖或镜像配置问题。"""
+
+
+async def read_bounded_stream(stream: asyncio.StreamReader, *, max_bytes: int = MAX_OUTPUT_BYTES, truncate: bool = False) -> tuple[bytes, bool]:
+    """读取容器输出流；默认超过上限立即中止，truncate=True 时丢弃多余字节并标记截断。"""
+    result = bytearray()
+    truncated = False
+    while chunk := await stream.read(4096):
+        if len(result) < max_bytes:
+            remaining = max_bytes - len(result)
+            result.extend(chunk[:remaining])
+            if len(chunk) > remaining:
+                if not truncate:
+                    raise SandboxExecutionError(RunCallFailure.RESPONSE_LIMIT, "脚本输出超过 64 KiB")
+                truncated = True
+        elif not truncate:
+            raise SandboxExecutionError(RunCallFailure.RESPONSE_LIMIT, "脚本输出超过 64 KiB")
+        else:
+            truncated = True
+    return bytes(result), truncated
+
+
+async def read_bounded_output(stream: asyncio.StreamReader) -> bytes:
+    """读取受限容器输出，超过上限立即中止调用。"""
+    data, _ = await read_bounded_stream(stream, max_bytes=MAX_OUTPUT_BYTES, truncate=False)
+    return data
+
+
+async def remove_container(name: str) -> None:
+    """在超时或取消后强制移除本次容器。"""
+    try:
+        cleanup = await asyncio.create_subprocess_exec("docker", "rm", "-f", name, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+    except OSError:
+        return
+    try:
+        await asyncio.wait_for(cleanup.wait(), timeout=3)
+    except TimeoutError:
+        cleanup.kill()
+        await cleanup.wait()
+
+
+async def was_oom_killed(name: str) -> bool:
+    """只读取 Docker 的内存终止标记，未知状态不推断为内存不足。"""
+    try:
+        process = await asyncio.create_subprocess_exec(
+            "docker",
+            "inspect",
+            "--format",
+            "{{.State.OOMKilled}}",
+            name,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+    except OSError:
+        return False
+    try:
+        output, _ = await asyncio.wait_for(process.communicate(), timeout=3)
+        return process.returncode == 0 and output.strip() == b"true"
+    except TimeoutError:
+        return False
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+
+
 @contextmanager
 def managed_workspace(root: Path, prefix: str, timeout_seconds: int, *, reserve_bytes: int = 0, mcp_run_id: str | None = None):
     """在共享文件锁下预留最坏构建空间，所有退出路径清除本轮目录。"""
@@ -189,7 +266,7 @@ def managed_workspace(root: Path, prefix: str, timeout_seconds: int, *, reserve_
     try:
         yield directory
     finally:
-        _remove_tree(Path(directory))
+        remove_tree(Path(directory))
 
 
 @asynccontextmanager
@@ -199,16 +276,14 @@ async def async_managed_workspace(root: Path, prefix: str, timeout_seconds: int,
     try:
         yield directory
     finally:
-        await asyncio.to_thread(_remove_tree, Path(directory))
+        await asyncio.to_thread(remove_tree, Path(directory))
 
 
 async def _docker_metadata(*arguments: str, missing_ok: bool = False) -> bytes:
     """读取有界 Docker 元数据，故障向调用者报告并留待下轮重试。"""
-    from app.services.script_sandbox import _read_bounded
-
     process = await asyncio.create_subprocess_exec("docker", *arguments, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
-        output, errors, _ = await asyncio.wait_for(asyncio.gather(_read_bounded(process.stdout), _read_bounded(process.stderr), process.wait()), timeout=10)
+        output, errors, _ = await asyncio.wait_for(asyncio.gather(read_bounded_output(process.stdout), read_bounded_output(process.stderr), process.wait()), timeout=10)
         if process.returncode:
             if missing_ok and any(marker in errors.lower() for marker in (b"no such", b"not found")):
                 return b""
@@ -245,7 +320,7 @@ def _prune_directories(referenced: set[str], active_lease: bool, scope: str, cut
                 except (ValueError, KeyError, OSError, TypeError):
                     continue
                 if expired and not active_lease:
-                    _remove_tree(path)
+                    remove_tree(path)
                     removed += 1
         packages_dir = sandbox_root / "packages"
         if packages_dir.is_dir() and not packages_dir.is_symlink() and not active_lease:
@@ -255,7 +330,7 @@ def _prune_directories(referenced: set[str], active_lease: bool, scope: str, cut
                 if re.fullmatch(r"[a-f0-9]{64}", path.name) is None and not path.name.startswith(".tmp-"):
                     continue
                 if path.stat().st_mtime < cutoff:
-                    _remove_tree(path)
+                    remove_tree(path)
                     removed += 1
     return removed
 

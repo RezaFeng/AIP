@@ -32,6 +32,7 @@ from app.models.skill import RunSkill, Skill
 from app.models.skill_template import SkillTemplate
 from app.services.artifact_store import artifact_root, stage_generated_artifact
 from app.services.private_blob_store import read_blob
+from app.services.skills import package_path, selected_skills
 from app.services.tool_registry import ToolContext
 from app.services.tool_arguments import ToolArgumentsError
 
@@ -244,8 +245,6 @@ async def template_for_version(db: AsyncSession, skill_id: int, version: int, te
     if template_name is not None and not template_name.strip():
         template_name = None
     if template_name is not None:
-        from app.services.skill_packages import package_path
-
         key = package_path(template_name).casefold()
         exact = next((item for item in templates if item.template_key == key), None)
         if exact is not None:
@@ -395,8 +394,6 @@ def skill_document_tool(context: ToolContext):
     @tool
     async def render_skill_document(skill_id: int, report_data: dict, filename: str, template_name: str | None = None) -> str:
         """按本轮固定模板生成 DOCX；单模板省略 template_name 或传空值，多模板指定 SKILL.md 中的完整模板文件名。"""
-        from app.services.skills import selected_skills
-
         canonical = json.dumps(report_data, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
         if not filename.lower().endswith(".docx") or len(canonical) > 64 * 1024:
             raise ValueError("报告必须是 DOCX，结构化数据最多 64 KiB")

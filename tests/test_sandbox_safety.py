@@ -175,7 +175,7 @@ def test_dependency_free_versions_pin_once_and_never_follow_mutable_tag(tmp_path
             ]
         ).encode()
 
-    monkeypatch.setattr(tool_environments, "_docker_output", docker_output)
+    monkeypatch.setattr(tool_environments, "docker_output", docker_output)
 
     async def exercise() -> None:
         """用持久化版本验证固定、继承和历史未绑定版本的阻断。"""
@@ -237,7 +237,7 @@ def test_reference_inventory_keeps_deleted_historical_versions_and_detects_legac
             ]
         ).encode()
 
-    monkeypatch.setattr("app.cli.sandbox_images._docker_output", docker_output)
+    monkeypatch.setattr("app.cli.sandbox_images.docker_output", docker_output)
     monkeypatch.setattr(
         get_config(),
         "MCP_STDIO_PROFILES",
@@ -427,7 +427,7 @@ def test_legacy_verified_version_requires_new_version_instead_of_rewriting_histo
     """已验证却未固定镜像的旧版不能补写当前镜像，必须显式创建并验证新版。"""
     db = AsyncMock(spec=AsyncSession)
     docker = AsyncMock()
-    monkeypatch.setattr(tool_environments, "_docker_output", docker)
+    monkeypatch.setattr(tool_environments, "docker_output", docker)
     legacy = UserToolVersion(requirements=[], environment_image=None, verified=True)
     with pytest.raises(SandboxConfigurationError, match="创建新版本"):
         asyncio.run(tool_environments.pin_script_image(db, legacy))
@@ -444,7 +444,7 @@ def test_legacy_tool_prepares_new_version_without_rewriting_old_image(tmp_path: 
     from app.schemas.tool import ToolEnvironmentRetryIn
 
     docker = AsyncMock()
-    monkeypatch.setattr(tool_environments, "_docker_output", docker)
+    monkeypatch.setattr(tool_environments, "docker_output", docker)
 
     async def exercise() -> None:
         """运行真实版本准备处理器并核对两个版本的持久化结果。"""
@@ -583,7 +583,7 @@ def test_require_script_environment_caches_image_inspect_and_invalidates_on_miss
             raise tool_environments.EnvironmentBuildError(tool_environments.ToolEnvironmentFailure.IMAGE_UNAVAILABLE)
         return b"[]"
 
-    monkeypatch.setattr(tool_environments, "_docker_output", docker_output)
+    monkeypatch.setattr(tool_environments, "docker_output", docker_output)
     tool_environments.clear_environment_verify_cache()
     version = UserToolVersion(
         tool_id=1,

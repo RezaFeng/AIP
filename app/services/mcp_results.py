@@ -11,6 +11,7 @@ import re
 from app.core.config import get_config
 from app.core.enums import ToolKind, ToolResultDelivery, ToolResultScope
 from app.services.mcp_auth import assemble_headers
+from app.services.provider_credentials import decrypt_credentials
 from app.services.tool_execution import CURRENT_TOOL_CALL_ID
 from app.services.tool_results import deliver_large_result, dump_result
 
@@ -50,8 +51,6 @@ async def deliver_mcp_result(response: dict, context, *, tool_name: str, config,
     limit = get_config().MCP_RESULT_PREVIEW_BYTES
     try:
         raw_bytes = len(dump_result(response).encode())
-        from app.services.provider_credentials import decrypt_credentials
-
         key, sensitive_headers = decrypt_credentials(credentials)
         secrets = [key, *sensitive_headers.values()]
         if not isinstance(config, dict) or config.get("transport") != "stdio":

@@ -18,17 +18,20 @@ from uuid import uuid4
 from urllib.parse import urlsplit
 
 from loguru import logger
-from packaging.requirements import InvalidRequirement, Requirement
-from packaging.utils import canonicalize_name, parse_wheel_filename
-from sqlalchemy import select, update
+from packaging.utils import parse_wheel_filename
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import BASE_DIR, get_config
 from app.core.enums import ToolEnvironmentFailure, ToolEnvironmentState, ToolLeaseKind
 from app.models.base import shanghai_now
 from app.models.tool import UserTool, UserToolVersion
+from app.models.tool_execution import ToolExecutionLease
+from app.services.script_sandbox import ScriptEnvironment
+from app.services.tool_definitions import normalize_requirements
 from app.services.tool_resources import (
     BUILD_RESERVATION_BYTES,
+    SandboxConfigurationError,
     ToolStorageCapacityError,
     async_managed_workspace,
     cache_verified_image,
@@ -36,10 +39,11 @@ from app.services.tool_resources import (
     invalidate_verified_image,
     is_verified_image_cached,
     mark_resource_directory,
+    read_bounded_output,
+    remove_container,
     resource_labels,
 )
 from app.services.tool_execution import ToolCapacityError, acquire_tool_slot, preparation_owner_has_capacity, release_tool_slot
-from app.services.script_sandbox import ScriptEnvironment, SandboxConfigurationError, _read_bounded, remove_container
 
 MAX_ENVIRONMENT_BYTES = 512 * 1024 * 1024
 MAX_ENVIRONMENT_FILES = 20000
@@ -76,27 +80,6 @@ class EnvironmentBuildError(ValueError):
         super().__init__(FAILURE_MESSAGES[code])
         self.code = code
         self.detail = detail
-
-
-def normalize_requirements(items: list[str] | None) -> list[str]:
-    """规范化标准包声明，拒绝 URL、文件路径、pip 参数和过大的输入。"""
-    if items is None:
-        return []
-    if not isinstance(items, list) or len(items) > 32:
-        raise ValueError("Python 依赖最多 32 项")
-    result = set()
-    for item in items:
-        if not isinstance(item, str) or not 1 <= len(item.encode()) <= 256 or "\n" in item or "\r" in item:
-            raise ValueError("每项依赖必须是 256 字节内的单行包声明")
-        try:
-            requirement = Requirement(item.strip())
-        except InvalidRequirement as exc:
-            raise ValueError("依赖需使用标准包名和版本约束，不接受文件路径或 pip 选项") from exc
-        if requirement.url is not None:
-            raise ValueError("依赖不接受 URL、Git 或本地文件引用")
-        requirement.name = canonicalize_name(requirement.name)
-        result.add(str(requirement))
-    return sorted(result)
 
 
 def initial_environment_fields(requirements: list[str], previous: UserToolVersion | None = None) -> dict:
@@ -237,11 +220,11 @@ async def pin_script_image(db: AsyncSession, version: UserToolVersion) -> None:
     if version.verified:
         raise SandboxConfigurationError("历史已验证版本未固定镜像，请先创建新版本再试运行；Tool 可重新准备环境，Skill 请更新草稿并发布新版")
     try:
-        metadata = json.loads(await _docker_output("image", "inspect", get_config().SCRIPT_SANDBOX_IMAGE))
+        metadata = json.loads(await docker_output("image", "inspect", get_config().SCRIPT_SANDBOX_IMAGE))
         image = metadata[0]["Id"]
         if re.fullmatch(r"sha256:[a-f0-9]{64}", image) is None:
             raise ValueError("沙箱镜像 ID 无效")
-        await _docker_output("image", "tag", image, f"y-point-script-sandbox-pinned:{image.removeprefix('sha256:')}")
+        await docker_output("image", "tag", image, f"y-point-script-sandbox-pinned:{image.removeprefix('sha256:')}")
     except (EnvironmentBuildError, OSError, ValueError, KeyError, IndexError, TypeError, TimeoutError) as exc:
         raise SandboxConfigurationError("沙箱镜像不可用，请先构建或导入镜像后重新试运行") from exc
     await db.execute(
@@ -273,7 +256,7 @@ async def require_script_environment(version: UserToolVersion) -> ScriptEnvironm
     if is_verified_image_cached(version.environment_image):
         return ScriptEnvironment(version.environment_image, site)
     try:
-        await _docker_output("image", "inspect", version.environment_image)
+        await docker_output("image", "inspect", version.environment_image)
     except (EnvironmentBuildError, OSError, TimeoutError) as exc:
         invalidate_verified_image(version.environment_image)
         raise SandboxConfigurationError("当前 Tool 版本固定的沙箱镜像不可用，请恢复原镜像，或重新准备环境、试运行并绑定新版本") from exc
@@ -281,14 +264,14 @@ async def require_script_environment(version: UserToolVersion) -> ScriptEnvironm
     return ScriptEnvironment(version.environment_image, site)
 
 
-async def _docker_output(*arguments: str) -> bytes:
+async def docker_output(*arguments: str) -> bytes:
     """读取 Docker 元数据，限制输出和执行时限。"""
     try:
         process = await asyncio.create_subprocess_exec("docker", *arguments, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     except OSError as exc:
         raise EnvironmentBuildError(ToolEnvironmentFailure.IMAGE_UNAVAILABLE) from exc
     try:
-        output, _ = await asyncio.wait_for(asyncio.gather(_read_bounded(process.stdout), process.wait()), timeout=10)
+        output, _ = await asyncio.wait_for(asyncio.gather(read_bounded_output(process.stdout), process.wait()), timeout=10)
         if process.returncode:
             raise EnvironmentBuildError(ToolEnvironmentFailure.IMAGE_UNAVAILABLE)
         return output
@@ -366,8 +349,8 @@ async def _package_network(image: str):
     if not script.is_absolute():
         script = BASE_DIR / script
     try:
-        await _docker_output("network", "create", *resource_labels(config.SCRIPT_DEPENDENCY_BUILD_TIMEOUT_SECONDS), "--internal", network)
-        await _docker_output(
+        await docker_output("network", "create", *resource_labels(config.SCRIPT_DEPENDENCY_BUILD_TIMEOUT_SECONDS), "--internal", network)
+        await docker_output(
             "run",
             "--detach",
             "--pull=never",
@@ -397,9 +380,9 @@ async def _package_network(image: str):
             "-B",
             "/proxy.py",
         )
-        await _docker_output("network", "connect", "--alias", "package-proxy", network, proxy)
+        await docker_output("network", "connect", "--alias", "package-proxy", network, proxy)
         # 有界重试等待代理监听，避免慢速宿主机上准备容器首次连接发生竞争。
-        await _docker_output(
+        await docker_output(
             "exec",
             proxy,
             "python",
@@ -416,7 +399,7 @@ async def _package_network(image: str):
     finally:
         await remove_container(proxy)
         try:
-            await _docker_output("network", "rm", network)
+            await docker_output("network", "rm", network)
         except (EnvironmentBuildError, OSError, TimeoutError):
             pass
 
@@ -453,7 +436,7 @@ async def _run_preparer(image: str, stage: Path, mounts: list[str], command: lis
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    readers = asyncio.gather(_read_bounded(process.stdout), _read_bounded(process.stderr), process.wait())
+    readers = asyncio.gather(read_bounded_output(process.stdout), read_bounded_output(process.stderr), process.wait())
     try:
         while not readers.done():
             await asyncio.wait({readers}, timeout=0.5)
@@ -625,20 +608,17 @@ async def prepare_next_tool_environment(sessions: async_sessionmaker[AsyncSessio
             ),
         )
         if claimed.rowcount != 1:
-            from app.models.tool_execution import ToolExecutionLease
-            from sqlalchemy import delete
-
             await db.execute(delete(ToolExecutionLease).where(ToolExecutionLease.token == slot_token))
             return False
         version_id, requirements = version.id, list(version.requirements)
     result = {}
     try:
         async with asyncio.timeout(timeout):
-            metadata = json.loads(await _docker_output("image", "inspect", config.SCRIPT_SANDBOX_IMAGE))
+            metadata = json.loads(await docker_output("image", "inspect", config.SCRIPT_SANDBOX_IMAGE))
             image = metadata[0]["Id"]
             if re.fullmatch(r"sha256:[a-f0-9]{64}", image) is None:
                 raise EnvironmentBuildError(ToolEnvironmentFailure.IMAGE_UNAVAILABLE)
-            await _docker_output("image", "tag", image, f"y-point-script-sandbox-pinned:{image.removeprefix('sha256:')}")
+            await docker_output("image", "tag", image, f"y-point-script-sandbox-pinned:{image.removeprefix('sha256:')}")
             identity = {
                 "requirements": requirements,
                 "image": image,

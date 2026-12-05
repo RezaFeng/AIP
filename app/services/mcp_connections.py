@@ -12,11 +12,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums import McpTransport, RunState, Visibility
+from app.models.agent_run import AgentRun
 from app.models.mcp_connection import McpConnection
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.provider_credentials import decrypt_credentials, encrypt_credentials
 from app.services.mcp_auth import auth_config, http_credentials
 from app.services import outbound_policy
+from app.services.run_manager import request_cancel
 
 
 def stdio_profiles() -> dict[str, dict]:
@@ -184,9 +186,6 @@ async def bind_connection(db: AsyncSession, fields: dict, owner_id: int) -> None
 
 async def cancel_connection_runs(db: AsyncSession, item: McpConnection, *, others_only: bool = False) -> None:
     """连接策略收紧时取消所有相关活动运行，包括等待审批的运行。"""
-    from app.models.agent_run import AgentRun
-    from app.services.run_manager import request_cancel
-
     matching_runs = (
         select(RunTool.run_id)
         .join(

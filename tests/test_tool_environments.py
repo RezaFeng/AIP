@@ -50,7 +50,8 @@ from app.services.run_manager import create_run
 from app.services.user_tools import snapshot_run_tools
 from app.services.worker_tools import make_worker_tool_resolver
 from app.services.script_sandbox import SandboxConfigurationError, run_script
-from app.services.tool_environments import normalize_requirements, prepare_next_tool_environment, require_script_environment
+from app.services.tool_definitions import normalize_requirements
+from app.services.tool_environments import prepare_next_tool_environment, require_script_environment
 
 
 class DependencyModel(FakeMessagesListChatModel):
@@ -444,7 +445,7 @@ def test_dependency_job_lease_and_cancellation(tmp_path: Path, monkeypatch: pyte
                     ],
                 ).encode()
 
-            monkeypatch.setattr(tool_environments, "_docker_output", image_metadata)
+            monkeypatch.setattr(tool_environments, "docker_output", image_metadata)
             monkeypatch.setattr(tool_environments, "_build_environment", blocked_build)
             task = asyncio.create_task(prepare_next_tool_environment(sessions))
             await asyncio.wait_for(started.wait(), timeout=10)
@@ -530,7 +531,7 @@ def test_ready_environment_rejects_missing_pinned_image(tmp_path: Path, monkeypa
         inspected.append(arguments)
         raise tool_environments.EnvironmentBuildError(ToolEnvironmentFailure.IMAGE_UNAVAILABLE)
 
-    monkeypatch.setattr(tool_environments, "_docker_output", missing_image)
+    monkeypatch.setattr(tool_environments, "docker_output", missing_image)
     with pytest.raises(SandboxConfigurationError, match="固定.*镜像"):
         asyncio.run(require_script_environment(version))
     assert inspected == [("image", "inspect", version.environment_image)]
@@ -689,7 +690,7 @@ def test_preparation_cancellation_removes_containers_and_network(tmp_path: Path,
 
     async def exercise() -> None:
         """等待容器确实启动后取消，验证清理行为而非仅取消排队协程。"""
-        image = json.loads(await tool_environments._docker_output("image", "inspect", config.SCRIPT_SANDBOX_IMAGE))[0]["Id"]
+        image = json.loads(await tool_environments.docker_output("image", "inspect", config.SCRIPT_SANDBOX_IMAGE))[0]["Id"]
         name = f"yp-deps-test-{uuid4().hex}"
         networks = []
 
@@ -707,7 +708,7 @@ def test_preparation_cancellation_removes_containers_and_network(tmp_path: Path,
                         await task
                         raise AssertionError("Preparation unexpectedly completed")
                     try:
-                        metadata = json.loads(await tool_environments._docker_output("container", "inspect", name))
+                        metadata = json.loads(await tool_environments.docker_output("container", "inspect", name))
                     except tool_environments.EnvironmentBuildError:
                         await asyncio.sleep(0.1)
                         continue
@@ -720,9 +721,9 @@ def test_preparation_cancellation_removes_containers_and_network(tmp_path: Path,
                 await task
         assert len(networks) == 1
         with pytest.raises(tool_environments.EnvironmentBuildError):
-            await tool_environments._docker_output("container", "inspect", name)
+            await tool_environments.docker_output("container", "inspect", name)
         with pytest.raises(tool_environments.EnvironmentBuildError):
-            await tool_environments._docker_output("network", "inspect", networks[0])
+            await tool_environments.docker_output("network", "inspect", networks[0])
 
     asyncio.run(exercise())
 
@@ -762,10 +763,12 @@ def test_verify_environment_caches_by_key_and_mtime_and_invalidates_on_change(tm
 
     extra.unlink()
     os.utime(env_dir, (1, 1))
+    os.utime(mod_file, (1, 1))
     assert tool_environments._verify_environment(key, manifest) == env_dir.resolve()
     assert calls == 3
 
     mod_file.write_text("VALUE = 9\n", encoding="utf-8")
+    os.utime(mod_file, (2, 2))
     with pytest.raises(tool_environments.EnvironmentBuildError):
         tool_environments._verify_environment(key, manifest)
     assert calls == 4

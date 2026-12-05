@@ -263,7 +263,7 @@ def test_skill_dependencies_use_stable_calling_identity(monkeypatch) -> None:
     from app.models.skill import SkillVersion
     from app.models.tool import UserTool
     from app.services.skill_package_runtime import require_dependencies
-    from app.services.user_tools import model_tool_name
+    from app.services.tool_definitions import model_tool_name
 
     definition = UserTool(id=1, owner_id=1, name="tool_abc", display_name="天气查询")
     required = model_tool_name(definition)

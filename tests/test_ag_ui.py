@@ -39,10 +39,10 @@ from app.services.run_manager import (
     complete_run,
     create_approval_request,
     create_run,
-    decide_approval,
     fail_run,
     resume_approved_run,
 )
+from app.services.session_approval import decide_approval
 
 SCHEMA = json.loads((Path(__file__).parent / "fixtures/ag-ui/1.0.schema.json").read_text())
 VALIDATOR = Draft202012Validator(SCHEMA)

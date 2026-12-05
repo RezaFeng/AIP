@@ -15,8 +15,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import KnowledgeProcessingMode, KnowledgeIndexState, KnowledgeJobState, KnowledgeRerank, KnowledgeSearchMode
+from app.core.enums import KnowledgeProcessingMode, KnowledgeIndexState, KnowledgeJobState, KnowledgeRerank, KnowledgeSearchMode, RunState
 from app.models.admin import Admin
+from app.models.agent_run import AgentRun
 from app.models.base import shanghai_now
 from app.models.knowledge import (
     AgentKnowledgeBase,
@@ -35,6 +36,8 @@ from app.services.knowledge_enrichment import load_processing_model, processing_
 from app.services.embedding_adapter import embed_texts, embedding_identity, load_embedding_model
 from app.services.knowledge_backend import keyword_candidates, knowledge_tokens, vector_candidates
 from app.services.knowledge_parser import KnowledgeProcessingError
+from app.services.knowledge_pdf import pdf_runtime_configuration
+from app.services.run_manager import TERMINAL_STATES, request_cancel
 
 MAX_KNOWLEDGE_DOCUMENTS = 100
 MAX_KNOWLEDGE_BYTES = 50 * 1024 * 1024
@@ -82,8 +85,6 @@ async def validate_knowledge_configuration(db: AsyncSession, values: dict) -> di
         if configuration["embedding_cost_budget"] is not None and model.input_price is None:
             raise CustomException(status_code=409, custom_code=10005, detail="启用嵌入费用预算前须配置输入价格")
         configuration["embedding_identity"] = embedding_identity(model, provider)
-    from app.services.knowledge_pdf import pdf_runtime_configuration
-
     configuration["pdf_runtime"] = pdf_runtime_configuration()
     for key, default in (
         ("processing_mode", KnowledgeProcessingMode.AUTO),
@@ -232,9 +233,6 @@ async def snapshot_run_knowledge(db: AsyncSession, run_id: str, agent_id: int, a
 
 async def cancel_knowledge_runs(db: AsyncSession, knowledge_base_id: int, *, actor_id: int | None = None) -> None:
     """资源删除或撤权时取消正在运行、排队或等待审批的受影响运行。"""
-    from app.models.agent_run import AgentRun
-    from app.services.run_manager import TERMINAL_STATES, request_cancel
-
     statement = (
         select(AgentRun)
         .join(RunKnowledgeBase, RunKnowledgeBase.run_id == AgentRun.id)
@@ -398,9 +396,6 @@ async def search_knowledge(
             seen_content.add(digest)
             byte_count += size
         if run_id is not None:
-            from app.models.agent_run import AgentRun
-            from app.core.enums import RunState
-
             run = await db.get(AgentRun, run_id)
             if run is None or run.owner_id != actor_id or run.state != RunState.RUNNING:
                 raise CustomException(status_code=409, custom_code=10005, detail="运行已结束或授权已失效")
@@ -526,9 +521,6 @@ async def read_knowledge_chunk_context(
         chunks = [{**_citation(chunk, target_version, index), "position": chunk.position} for chunk in neighbor_rows]
         byte_count = sum(len(chunk["content"].encode()) + len((chunk.get("knowledge_notes") or "").encode()) for chunk in chunks)
         if run_id is not None:
-            from app.core.enums import RunState
-            from app.models.agent_run import AgentRun
-
             run = await db.get(AgentRun, run_id)
             if run is None or run.owner_id != actor_id or run.state != RunState.RUNNING:
                 raise CustomException(status_code=409, custom_code=10005, detail="运行已结束或授权已失效")

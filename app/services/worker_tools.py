@@ -51,7 +51,7 @@ from app.services.mcp_results import deliver_mcp_result, redact_result
 from app.services.memory_retrieval import MEMORY_TOOL_NAME, memory_search_tool, record_memory_search
 from app.services.provider_credentials import decrypt_credentials
 from app.services.run_event_stream import notify_run_event
-from app.services.run_manager import _append_running_event
+from app.services.run_manager import append_running_event
 from app.services.script_sandbox import ScriptInputRejected, run_script
 from app.services.session_approval import is_session_tool_allowed
 from app.services.session_files import list_session_files_tool, read_session_file_tool, session_files_prompt_fragment
@@ -73,8 +73,9 @@ from app.services.tool_registry import (
     ToolSpec,
     iter_tool_sources,
 )
+from app.services.tool_definitions import model_tool_name, tool_display_name
 from app.services.tool_results import deliver_script_result, result_reader_tool
-from app.services.user_tools import load_run_tool, load_run_tools, model_tool_name, tool_display_name
+from app.services.user_tools import load_run_tool, load_run_tools
 from app.services.workspace_coordination import FOLLOWUP_TOOL, eligible_followup_members, workspace_evidence_tool
 from app.services.workspace_handoff import (
     can_read_workspace_sources,
@@ -193,7 +194,7 @@ async def _authorize_user_tool_call(
     if tool_name in session_allowed_names and request_call_id not in approved_call_ids:
         if not await is_session_tool_allowed(db, run, item, version):
             raise PermissionError("会话放行已撤销或策略已变化，请重新确认工具调用")
-        await _append_running_event(
+        await append_running_event(
             db,
             run.id,
             lease_token,
@@ -814,7 +815,7 @@ class McpToolSource(_UserToolSourceBase):
                 try:
                     clean_message = str(redact_result(message, secrets=progress_secrets))[:256] if message is not None else None
                     async with sessions.begin() as event_db:
-                        await _append_running_event(
+                        await append_running_event(
                             event_db,
                             run.id,
                             lease_token,

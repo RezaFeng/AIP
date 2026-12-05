@@ -38,8 +38,7 @@ from app.models.agent_run_event import AgentRunEvent
 from app.models.mcp_connection import McpConnection
 from app.models.tool import AgentTool, ToolInvocation, UserTool, UserToolVersion
 from app.services.run_executor import execute_text_run
-from app.services.run_manager import decide_approval
-from app.services.session_approval import allowed_session_tools
+from app.services.session_approval import allowed_session_tools, decide_approval
 from app.services.worker_tools import make_worker_tool_resolver
 from tests.test_ag_ui import environment
 

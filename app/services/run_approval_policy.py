@@ -18,7 +18,7 @@ from app.core.config import get_config
 from app.core.enums import ApprovalState, ToolKind
 from app.models.run_approval import RunApproval
 from app.models.tool import RunTool, UserTool, UserToolVersion
-from app.services.user_tools import model_tool_name
+from app.services.tool_definitions import model_tool_name
 
 
 def approval_preview(arguments: dict) -> dict:

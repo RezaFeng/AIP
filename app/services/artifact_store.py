@@ -33,6 +33,7 @@ from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
 from app.models.agent_run_message import AgentRunMessage
 from app.models.artifact import Artifact
+from app.models.skill import Skill
 from app.models.artifact_source import ArtifactSource
 from app.models.base import shanghai_now
 from app.models.run_artifact_read import RunArtifactRead
@@ -460,8 +461,6 @@ async def can_access_result_source(db: AsyncSession, run_id: str | None, owner_i
         )
     skill_id = source.get("skill_id")
     if type(skill_id) is int:
-        from app.models.skill import Skill
-
         skill = await db.get(Skill, skill_id, populate_existing=True)
         return skill is not None and skill.is_deleted == 0 and skill.enabled and (skill.owner_id == owner_id or skill.visibility == Visibility.PUBLIC)
     return False

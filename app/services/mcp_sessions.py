@@ -25,9 +25,12 @@ from app.core.enums import RunState
 from app.models.agent_run import AgentRun
 from app.models.run_mcp_session_lease import RunMcpSessionLease
 from app.models.base import shanghai_now
-from app.services.mcp_tools import _is_mcp_timeout, _is_session_terminated
+from app.services import mcp_tools
+from app.services.mcp_tools import is_mcp_timeout, is_session_terminated
 from app.services.run_manager import TERMINAL_STATES, RunConflictError, fail_run_mcp_session_lost
 from app.services.tool_delivery import ToolNotSentError
+from app.services.tool_registry import ToolContext
+from app.services.user_tools import load_run_tool, load_run_tools
 
 
 class McpSessionLostError(ToolNotSentError):
@@ -85,17 +88,11 @@ class RunMcpSessions:
     ) -> None:
         """业务租约与资源归属分离；审批只释放业务租约，不转移 MCP 状态。"""
         async with self.sessions.begin() as db:
-            from app.services.tool_registry import ToolContext
-
             run = await ToolContext(self.sessions, run_id, owner_id, lease_token).require_active(db, enabled=lambda item: item.id == run_id)
             if recheck_tools:
                 if tool_id is not None:
-                    from app.services.user_tools import load_run_tool
-
                     await load_run_tool(db, run_id, owner_id, tool_id)
                 else:
-                    from app.services.user_tools import load_run_tools
-
                     await load_run_tools(db, run_id, owner_id)
             if run is None or run.owner_id != owner_id or run.state != RunState.RUNNING or run.lease_token != lease_token:
                 raise RunConflictError("MCP 会话调用未持有运行租约")
@@ -237,7 +234,7 @@ class RunMcpSessions:
             except TimeoutError:
                 raise
             except Exception as exc:
-                if not entry.stateful and _is_session_terminated(exc):
+                if not entry.stateful and is_session_terminated(exc):
                     await self._restart_entry(entry, factory, config, credentials)
                     try:
                         return await _dispatch_once()
@@ -304,7 +301,7 @@ class RunMcpSessions:
                         pending = None
                         continue
                     except Exception as exc:
-                        if _is_mcp_timeout(exc):
+                        if is_mcp_timeout(exc):
                             if not pending.done():
                                 pending.set_exception(TimeoutError("MCP 单次操作超时"))
                             pending = None
@@ -482,8 +479,6 @@ async def cleanup_abandoned_sessions(sessions) -> int:
             )
         ).all()
     cleaned = 0
-    from app.services.mcp_tools import terminate_mcp_session
-
     for resource in rows:
         if resource.retired or resource.expires_at <= now:
             async with sessions.begin() as db:
@@ -491,7 +486,7 @@ async def cleanup_abandoned_sessions(sessions) -> int:
         succeeded = False
         try:
             payload = json.loads(_cipher().decrypt(resource.encrypted_payload.encode()))
-            succeeded = await terminate_mcp_session(payload["url"], payload["credentials"], payload["session_id"], payload["protocol_version"])
+            succeeded = await mcp_tools.terminate_mcp_session(payload["url"], payload["credentials"], payload["session_id"], payload["protocol_version"])
         except Exception:
             pass
         async with sessions.begin() as db:

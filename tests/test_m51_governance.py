@@ -34,7 +34,8 @@ from app.models.base import Base, shanghai_now
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
 from app.models.tool_execution import ToolExecutionLease
 from app.services.mcp_tools import _PinnedMcpTransport, _discover_session
-from app.services.run_manager import claim_run, create_approval_request, create_run, decide_approval
+from app.services.run_manager import claim_run, create_approval_request, create_run
+from app.services.session_approval import decide_approval
 from app.services.tool_execution import ToolCapacityError, acquire_tool_slot, release_tool_slot, tool_execution_slot
 from app.services.tool_resources import (
     BUILD_RESERVATION_BYTES,

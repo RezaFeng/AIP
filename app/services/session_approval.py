@@ -5,20 +5,38 @@
 
 """会话内 MCP 放行只绑定已授权工具版本，不能覆盖部署、Run 或共享约束。"""
 
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.core.config import get_config
-from app.core.enums import RunEventType, SessionApprovalMode, SessionApprovalScope, ToolCallability, ToolKind
+from app.core.custom_exception import CustomException
+from app.core.enums import (
+    ApprovalDecision,
+    ApprovalState,
+    RunEventType,
+    RunState,
+    SessionApprovalMode,
+    SessionApprovalScope,
+    ToolCallability,
+    ToolKind,
+)
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
 from app.models.agent_session import AgentSession
+from app.models.base import shanghai_now
 from app.models.run_approval import RunApproval
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.identity import audit
 from app.services.mcp_policy import tool_callability
-from app.services.user_tools import model_tool_name, tool_display_name
+from app.services.run_manager import (
+    RunConflictError,
+    allocate_event_sequences,
+    get_owned_approval,
+    get_owned_run,
+    transition_run_state,
+)
+from app.services.tool_definitions import model_tool_name, tool_display_name
 
 
 async def _tool_grant_token(
@@ -151,8 +169,6 @@ async def prepare_session_grant(db: AsyncSession, run: AgentRun, approval: RunAp
 
 async def save_session_grant(db: AsyncSession, run: AgentRun, grant: dict) -> None:
     """同审批事务以独立版本写会话策略，并记录运行事件与身份审计。"""
-    from app.services.run_manager import RunConflictError, allocate_event_sequences
-
     result = await db.execute(
         update(AgentSession)
         .where(AgentSession.id == grant["session_id"], AgentSession.owner_id == run.owner_id, AgentSession.approval_policy_version == grant["version"])
@@ -200,8 +216,6 @@ def session_policy_output(session: AgentSession) -> dict:
 
 async def revoke_session_grants(db: AsyncSession, session: AgentSession, expected_version: int, tool_id: int | None = None) -> None:
     """按策略版本撤销全部或一个工具，撤销不修改已记录的单次审批结论。"""
-    from app.core.custom_exception import CustomException
-
     remaining = [item for item in (session.approval_policy or {}).get("tools", []) if item["tool_id"] != tool_id] if tool_id else []
     policy = {
         "mode": (session.approval_policy or {}).get("mode", SessionApprovalMode.ALLOW_TOOLS) if remaining else SessionApprovalMode.ASK,
@@ -217,3 +231,86 @@ async def revoke_session_grants(db: AsyncSession, session: AgentSession, expecte
         raise CustomException(status_code=409, custom_code=10005, detail="会话放行策略已变化，请刷新后重试")
     audit(db, "session.approval_revoked", actor_id=session.owner_id, target_id=session.agent_id, subject=session.id)
     await db.refresh(session)
+
+
+async def decide_approval(
+    db: AsyncSession,
+    run_id: str,
+    owner_id: int,
+    decision: str,
+    *,
+    expected_approval_id: str | None = None,
+    decisions: list[dict] | None = None,
+    scope: SessionApprovalScope = SessionApprovalScope.ONCE,
+) -> RunApproval:
+    """持久化逐项决定并协调同事务会话授权，旧版 reject 与显式 stop 都停止整轮。"""
+    if decision not in set(ApprovalDecision):
+        raise ValueError("无效的审批决定")
+    scope = SessionApprovalScope(scope)
+    if scope != SessionApprovalScope.ONCE and decision != ApprovalDecision.APPROVE:
+        raise ValueError("会话放行只能附带在明确批准本次全部动作的决定中")
+    run = await get_owned_run(db, run_id, owner_id)
+    approval = await get_owned_approval(db, run_id, owner_id)
+    if expected_approval_id is not None and approval.id != expected_approval_id:
+        raise RunConflictError("审批请求已变化，请刷新后确认最新请求")
+    if decision == ApprovalDecision.RESOLVE:
+        if (
+            not isinstance(decisions, list)
+            or len(decisions) != len(approval.actions)
+            or any(
+                not isinstance(item, dict)
+                or set(item) != {"action_id", "decision"}
+                or item["action_id"] != action.get("action_id")
+                or not item["action_id"]
+                or item["decision"] not in {"approve", "reject", "stop"}
+                for item, action in zip(decisions, approval.actions, strict=True)
+            )
+        ):
+            raise ValueError("逐项决定必须完整且按动作 ID 与顺序绑定")
+        resolved = [item["decision"] for item in decisions]
+    else:
+        if decisions is not None:
+            raise ValueError("只有 resolve 可以携带逐项决定")
+        resolved = ["approve" if decision == ApprovalDecision.APPROVE else "reject"] * len(approval.actions)
+    stop = decision in {ApprovalDecision.REJECT, ApprovalDecision.STOP} or "stop" in resolved
+    next_state = ApprovalState.REJECTED if stop else ApprovalState.APPROVED if all(item == "approve" for item in resolved) else ApprovalState.RESOLVED
+    if approval.state != ApprovalState.PENDING:
+        if approval.decision == decision and approval.decisions == resolved and approval.scope == scope:
+            return approval
+        if (
+            scope == SessionApprovalScope.ONCE
+            and approval.decision is None
+            and approval.decisions is None
+            and (
+                decision == ApprovalDecision.APPROVE
+                and approval.state == ApprovalState.APPROVED
+                or decision == ApprovalDecision.REJECT
+                and approval.state == ApprovalState.REJECTED
+            )
+        ):
+            return approval
+        raise RunConflictError("运行或审批状态已变化")
+    now = shanghai_now(naive=True)
+    if run.state != RunState.WAITING_FOR_APPROVAL or run.checkpoint_id != approval.checkpoint_id:
+        raise RunConflictError("运行或审批状态已变化")
+    if approval.expires_at is not None and approval.expires_at <= now:
+        raise RunConflictError("审批请求已过期")
+    grant = await prepare_session_grant(db, run, approval, scope)
+    statement = (
+        update(RunApproval)
+        .where(
+            RunApproval.id == approval.id,
+            RunApproval.state == ApprovalState.PENDING,
+            or_(RunApproval.expires_at.is_(None), RunApproval.expires_at > now),
+        )
+        .values(state=next_state, decision=decision, decisions=resolved, scope=scope, decided_by=owner_id, decided_at=now)
+    )
+    result = await db.execute(statement.execution_options(synchronize_session=False))
+    if result.rowcount != 1:
+        raise RunConflictError("审批请求已被处理")
+    if grant:
+        await save_session_grant(db, run, grant)
+    if stop:
+        await transition_run_state(db, run, RunState.CANCELLED, now=now, failure_code="approval_rejected")
+    await db.refresh(approval)
+    return approval

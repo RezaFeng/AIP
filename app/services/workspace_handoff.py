@@ -21,6 +21,7 @@ from app.models.workspace_thread import WorkspaceDispatch
 from app.services.agent_access import can_use_agent
 from app.services.context_budget import estimate_text_tokens
 from app.services.prompt_assembly import UntrustedDocument, wrap_untrusted_documents
+from app.services.workspace_projection import resolve_visible_run_ids
 
 DEFAULT_HANDOFF_CONTEXT_WINDOW = 32768
 HANDOFF_BUDGET_RATIO = 0.35
@@ -456,8 +457,6 @@ async def workspace_assignment_context(db: AsyncSession, run: AgentRun) -> tuple
 
 async def workspace_history(db: AsyncSession, thread_id: str, owner_id: int, before: int, *, limit: int = 12) -> list[dict]:
     """批量预取并过滤同对话近期已完成且仍获授权的交付资料。"""
-    from app.services.workspace_projection import resolve_visible_run_ids
-
     rows = (
         await db.execute(
             select(

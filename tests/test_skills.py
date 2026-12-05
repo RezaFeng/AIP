@@ -27,7 +27,7 @@ from app.models.skill import AgentSkill, RunSkill
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.services import skill_packages as packages
-from app.services.skills import load_run_skill_files, snapshot_run_skills
+from app.services.skill_package_runtime import load_run_skill_files, snapshot_run_skills
 from app.services.runtime_adapter import DeepAgentsRuntimeAdapter, RuntimeRunConfig
 from deepagents.backends.utils import create_file_data
 

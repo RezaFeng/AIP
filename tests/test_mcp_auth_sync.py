@@ -30,7 +30,8 @@ from app.models.tool import AgentTool, RunTool, UserTool, UserToolVersion
 from app.services.mcp_auth import assemble_headers, auth_config, http_credentials, normalize_headers
 from app.services.provider_credentials import decrypt_credentials
 from app.services.run_manager import create_run
-from app.services.user_tools import model_tool_name, snapshot_run_tools
+from app.services.tool_definitions import model_tool_name
+from app.services.user_tools import snapshot_run_tools
 
 SCHEMA = {
     "type": "object",

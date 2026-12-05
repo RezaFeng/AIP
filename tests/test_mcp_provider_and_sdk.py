@@ -87,7 +87,7 @@ def test_private_sdk_and_session_sweep_couplings_removed() -> None:
 
     mcp_sessions_path = APP_SERVICES / "mcp_sessions.py"
     mcp_sessions_imports = _imported_names(mcp_sessions_path)
-    for forbidden_import in ("_change_state", "Admin", "ModelCatalog", "ProviderConnection", "can_access_run_agent"):
+    for forbidden_import in ("transition_run_state", "Admin", "ModelCatalog", "ProviderConnection", "can_access_run_agent"):
         assert forbidden_import not in mcp_sessions_imports
     sweep_imports = _method_imported_names(mcp_sessions_path, "RunMcpSessions", "sweep")
     assert "load_run_tools" not in sweep_imports

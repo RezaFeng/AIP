@@ -62,7 +62,6 @@ from app.services.run_manager import (
     claim_run,
     complete_expired_run,
     create_run,
-    decide_approval,
     get_owned_approval,
     get_owned_messages,
     get_owned_run,
@@ -71,6 +70,7 @@ from app.services.run_manager import (
     request_cancel,
     timeout_run,
 )
+from app.services.session_approval import decide_approval
 from app.services.run_reconciler import reconcile_expired_runs
 from app.services.runtime_checkpoint import open_async_checkpointer, open_async_sqlite_checkpointer
 from app.services import runtime_checkpoint

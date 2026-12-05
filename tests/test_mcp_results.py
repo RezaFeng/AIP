@@ -33,7 +33,8 @@ from app.services import mcp_tools
 from app.services.mcp_results import deliver_mcp_result, redact_result
 from app.services.provider_credentials import encrypt_credentials
 from app.services.run_dispatcher import dispatch_next_run
-from app.services.run_manager import create_run, decide_approval, request_cancel
+from app.services.run_manager import create_run, request_cancel
+from app.services.session_approval import decide_approval
 from app.services.tool_execution import CURRENT_TOOL_CALL_ID
 from app.services.tool_registry import ToolContext
 from app.services.tool_results import read_result_page, result_reader_tool

@@ -28,6 +28,8 @@ from app.models.agent_run import AgentRun
 from app.models.base import shanghai_now
 from app.models.mcp_connection import McpConnection
 from app.models.tool import RunTool, UserTool, UserToolVersion
+from app.services.mcp_access import can_access_tool, can_borrow_credentials, inspect_connection_validity
+from app.services.run_manager import request_cancel
 
 
 def approval_policy(
@@ -115,8 +117,6 @@ async def tool_callability(
             "policy": None,
         }
 
-    from app.services.mcp_access import can_access_tool, can_borrow_credentials, inspect_connection_validity
-
     if tool.is_deleted != 0 or tool.status != 1 or not await can_access_tool(db, tool, version, actor_id):
         return blocked(ToolBlockReason.ACCESS_DENIED, "当前用户无权使用此工具", "请所有者授权或选择其他工具")
     if not tool.enabled:
@@ -170,8 +170,6 @@ async def tool_callability_snapshot(db: AsyncSession, tool: UserTool, version: U
 
 async def cancel_tightened_tool_runs(db: AsyncSession, *, tool_id: int | None = None, connection_id: int | None = None) -> None:
     """策略收紧后仅取消原先未要求审批的相关运行；已要求审批的快照继续有效。"""
-    from app.services.run_manager import request_cancel
-
     query = (
         select(AgentRun, RunTool, UserTool, UserToolVersion)
         .select_from(AgentRun)
@@ -199,8 +197,6 @@ def prepare_mcp_effect(fields: dict, remote: dict, owner_id: int, previous: User
     """按远端显式提示或所有者确认推导性质，只读确认绑定实际执行定义。"""
     import hashlib
     import json
-
-    from app.models.base import shanghai_now
 
     fields["input_schema"] = remote["input_schema"]
     fields["output_schema"] = remote.get("output_schema")

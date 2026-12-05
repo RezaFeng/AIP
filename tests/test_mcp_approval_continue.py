@@ -22,7 +22,8 @@ from app.models.agent_run_message import AgentRunMessage
 from app.models.base import Base, shanghai_now
 from app.services.run_dispatcher import dispatch_next_run
 from app.services.run_executor import execute_text_run
-from app.services.run_manager import RunConflictError, create_run, decide_approval, get_owned_approval
+from app.services.run_manager import RunConflictError, create_run, get_owned_approval
+from app.services.session_approval import decide_approval
 from app.services.run_approval_policy import approval_preview
 
 

@@ -29,12 +29,12 @@ from app.services.run_manager import (
     claim_run,
     create_approval_request,
     create_run,
-    decide_approval,
     expire_queued_runs,
     get_event_seq,
     request_cancel,
     resume_approved_run,
 )
+from app.services.session_approval import decide_approval
 from app.services.worker_monitor import inspect_worker_status, register_worker
 
 

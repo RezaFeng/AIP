@@ -30,9 +30,8 @@ from app.models.skill_package import SkillDraft, SkillVersionFile
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services import skill_packages as packages
 from app.services.artifact_store import ArtifactValidationError
-from app.services.skill_package_runtime import managed_script_resources, snapshot_skill_scripts
+from app.services.skill_package_runtime import load_run_skill_files, managed_script_resources, snapshot_skill_scripts
 from app.services.skill_reports import template_for_version
-from app.services.skills import load_run_skill_files
 from tests.test_skill_reports import SCHEMA, template_bytes
 from tests.test_skills import skill_text
 
@@ -517,9 +516,9 @@ def test_published_package_script_executes_in_real_sandbox_and_records_calls(tmp
     from app.services.run_calls import load_run_calls
     from app.services.run_executor import execute_text_run
     from app.services.run_manager import create_run
-    from app.services.skills import snapshot_run_skills
+    from app.services.skill_package_runtime import snapshot_run_skills
+    from app.services.tool_definitions import model_tool_name
     from app.services.worker_tools import make_worker_tool_resolver
-    from app.services.user_tools import model_tool_name
     from tests.test_skills import SkillModel
 
     async def exercise():

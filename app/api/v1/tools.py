@@ -33,8 +33,9 @@ from app.services.mcp_tools import discover_mcp_tools
 from app.services.mcp_access import can_access_tool
 from app.services.mcp_connections import bind_connection
 from app.services.script_sandbox import SandboxExecutionError, SandboxConfigurationError, run_script
+from app.services.tool_definitions import model_tool_name, tool_display_name, validate_tool_definition, version_fields
 from app.services.tool_environments import pin_script_image, environment_output, initial_environment_fields, require_script_environment
-from app.services.user_tools import cancel_tool_runs, model_tool_name, tool_display_name, validate_tool_definition, version_fields
+from app.services.user_tools import cancel_tool_runs
 from app.services.tool_execution import ToolCapacityError, tool_execution_slot
 
 router = APIRouter(prefix="/tools", tags=["tools"])

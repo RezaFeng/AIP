@@ -21,7 +21,6 @@ from app.models.agent_run_event import AgentRunEvent
 from app.models.agent_run_event_seq import AgentRunEventSequence
 from app.models.base import Base
 from app.services import run_event_stream as stream_module
-from app.services import skill_reports as skill_reports_module
 from app.services.run_event_stream import RunEventBuffer, RunEventSubscription, notify_run_event, run_event_channel
 from app.services.run_executor import _stream_model_text
 from app.services.run_manager import claim_run, complete_run, create_run, get_event_seq, replay_events
@@ -157,17 +156,15 @@ def test_stream_buffer_flushes_on_interval_and_cancellation(tmp_path: Path, monk
     asyncio.run(exercise())
 
 
-def test_stream_buffer_caches_skill_report_suppression(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """开启模板报告检查时只在首次正文刷盘检查一次，命中后本轮流不再重复查库或发布正文。"""
+def test_stream_buffer_caches_skill_report_suppression(tmp_path: Path) -> None:
+    """开启文本抑制检查时只在首次正文刷盘检查一次，命中后本轮流不再重复查库或发布正文。"""
     calls = 0
 
-    async def fake_required_report_skill_ids(db, run_id: str) -> list[int]:
+    async def check_suppress(_db) -> bool:
         """统计查询次数并返回存在待交付模板。"""
         nonlocal calls
         calls += 1
-        return [99]
-
-    monkeypatch.setattr(skill_reports_module, "required_report_skill_ids", fake_required_report_skill_ids)
+        return True
 
     async def exercise() -> None:
         """在开启模板检查的条件下连续写入多个思考和正文分片。"""
@@ -186,7 +183,7 @@ def test_stream_buffer_caches_skill_report_suppression(tmp_path: Path, monkeypat
                 token,
                 flush_interval_ms=20,
                 flush_max_chars=16,
-                check_skill_reports=True,
+                should_suppress_text=check_suppress,
             )
             for idx in range(10):
                 await buffer.add_reasoning(f"think-{idx}-")

@@ -23,6 +23,7 @@ from mcp.client.streamable_http import streamable_http_client
 from app.core.config import get_config
 from app.core.enums import McpTransport
 from app.services.mcp_auth import assemble_headers
+from app.services.mcp_results import redact_result
 from app.services.mcp_sdk_adapter import (
     CancellableClientSession,
     ManagedMcpSession,
@@ -272,17 +273,17 @@ async def _discover_session(session: ClientSession) -> list[dict]:
     raise ValueError("MCP 发现分页超限")
 
 
-def _is_mcp_timeout(exc: Exception) -> bool:
+def is_mcp_timeout(exc: Exception) -> bool:
     """识别 SDK 或任务组包装的超时，保持上层工具超时及外部写结果不明语义。"""
     if isinstance(exc, ExceptionGroup):
-        return all(isinstance(item, Exception) and _is_mcp_timeout(item) for item in exc.exceptions)
+        return all(isinstance(item, Exception) and is_mcp_timeout(item) for item in exc.exceptions)
     return isinstance(exc, (TimeoutError, httpx.TimeoutException)) or isinstance(exc, McpError) and exc.error.code == 408
 
 
-def _is_session_terminated(exc: BaseException) -> bool:
+def is_session_terminated(exc: BaseException) -> bool:
     """识别远端 HTTP 404 导致的会话终止，避免将未执行的调用误判为结果未知。"""
     if isinstance(exc, BaseExceptionGroup):
-        return bool(exc.exceptions) and all(_is_session_terminated(item) for item in exc.exceptions)
+        return bool(exc.exceptions) and all(is_session_terminated(item) for item in exc.exceptions)
     return isinstance(exc, McpError) and exc.error.code == 32600 and exc.error.message == "Session terminated"
 
 
@@ -293,7 +294,7 @@ async def _mcp_deadline(seconds: int):
         async with asyncio.timeout(seconds):
             yield
     except Exception as exc:
-        if _is_mcp_timeout(exc):
+        if is_mcp_timeout(exc):
             raise TimeoutError("MCP 单次操作超时") from None
         raise
 
@@ -419,8 +420,6 @@ async def invoke_mcp_tool(
                 else:
                     payload = {**payload, "output_schema_valid": True}
             return await result_handler(payload)
-        from app.services.mcp_results import redact_result
-
         secret, headers = decrypt_credentials(encrypted_credentials)
         secrets = [secret, *headers.values(), *(config.get("headers") or {}).values()]
         payload = redact_result(payload, secrets=secrets)
@@ -439,7 +438,7 @@ async def invoke_mcp_tool(
             raise MCPReadToolError(json.dumps(feedback, ensure_ascii=False))
         raise ValueError("MCP 工具执行失败")
     except BaseException as exc:
-        if not sent or _is_session_terminated(exc):
+        if not sent or is_session_terminated(exc):
             if isinstance(exc, asyncio.CancelledError):
                 mark_request_not_sent(exc)
                 raise

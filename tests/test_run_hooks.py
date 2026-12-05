@@ -35,11 +35,11 @@ from app.services.run_manager import (
     claim_run,
     create_approval_request,
     create_run,
-    decide_approval,
     fail_run,
     reserve_model_call,
     resume_approved_run,
 )
+from app.services.session_approval import decide_approval
 from app.services.session_runs import create_session_run
 from app.services.workspace_hooks import register_workspace_run_hooks
 
@@ -91,7 +91,7 @@ def test_custom_run_hooks_intercept_lifecycle_and_dispatch(tmp_path: Path) -> No
         block_claim = False
         block_model = False
 
-        async def test_model_guard(_db, _run: AgentRun) -> None:
+        async def test_model_guard(_db, _run: AgentRun, *, estimated_input_tokens: int | None = None) -> None:
             if block_model:
                 raise ModelCallBudgetExceeded("自定义模型预算限制")
 

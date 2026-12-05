@@ -17,7 +17,7 @@ from app.models.knowledge import KnowledgeBase, RunKnowledgeBase
 from app.models.skill import Skill, RunSkill
 from app.models.skill_package import SkillScript
 from app.models.tool import RunTool, UserTool
-from app.services.user_tools import model_tool_name, tool_display_name
+from app.services.tool_definitions import model_tool_name, tool_display_name
 from app.schemas.run import RunCallOut
 from app.schemas.task_list import TASK_LIST_TOOL_NAME
 from app.services.knowledge import knowledge_access

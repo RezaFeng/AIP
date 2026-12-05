@@ -14,15 +14,17 @@ from uuid import uuid4
 from app.core.config import get_config
 from app.core.enums import RunCallFailure
 from app.services.artifact_store import MAX_FILES, MAX_GENERATED_FILE_BYTES
-from app.services.script_sandbox import (
-    SANDBOX_ROOT,
+from app.services.script_sandbox import SANDBOX_ROOT
+from app.services.tool_resources import (
     SandboxConfigurationError,
     SandboxExecutionError,
+    async_managed_workspace,
+    invalidate_verified_image,
     read_bounded_stream,
     remove_container,
+    resource_labels,
     was_oom_killed,
 )
-from app.services.tool_resources import async_managed_workspace, invalidate_verified_image, resource_labels
 
 MAX_CODE_BYTES = 64 * 1024
 MAX_STDOUT_BYTES = 16 * 1024

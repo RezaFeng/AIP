@@ -303,7 +303,7 @@ def test_approval_history_is_not_cached_as_terminal(tmp_path, monkeypatch):
             async with sessions.begin() as db:
                 assert await db.get(AgentRunPublicHistory, run_id) is None
                 # 状态恢复沿用正式审批事务。
-                from app.services.run_manager import decide_approval
+                from app.services.session_approval import decide_approval
 
                 await decide_approval(db, run_id, 1, ApprovalDecision.APPROVE)
                 resumed = await resume_approved_run(db, run_id)

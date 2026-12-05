@@ -33,7 +33,7 @@ from app.services.context_budget import estimate_context_budget
 from app.services.knowledge_backend import knowledge_tokens
 from app.services.memory_embeddings import EMBEDDING_ERRORS, embed_memory_text, memory_embedding_model
 from app.services.personal_memory import active_memory, usable_agent
-from app.services.run_manager import _append_running_event
+from app.services.run_manager import append_running_event
 from app.services.tool_registry import ToolContext
 
 MEMORY_TOOL_NAME = "search_personal_memory"
@@ -229,7 +229,7 @@ def memory_search_tool(context: ToolContext) -> BaseTool:
 
 async def record_memory_search(db: AsyncSession, context: ToolContext, call_id: str, selection: dict) -> None:
     """只记录检索状态，模型实际收到的版本另行记录。"""
-    await _append_running_event(
+    await append_running_event(
         db,
         context.run_id,
         context.lease_token,
@@ -399,7 +399,7 @@ async def _attach_automatic(db, context, request, input_budget, hits):
         key = str(uuid5(NAMESPACE_URL, f"{context.run_id}:automatic:{references}"))
         seen = await db.scalar(select(AgentRunEvent.id).where(AgentRunEvent.run_id == context.run_id, AgentRunEvent.tool_call_id == key).limit(1))
         if seen is None:
-            await _append_running_event(
+            await append_running_event(
                 db,
                 context.run_id,
                 context.lease_token,
@@ -464,7 +464,7 @@ async def _fill_model_results(
             continue
         bytes_left -= len(messages[index].content.encode())
         hits_left -= len(hits)
-        await _append_running_event(
+        await append_running_event(
             db,
             context.run_id,
             context.lease_token,

@@ -10,14 +10,23 @@ import json
 import os
 import re
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
 from app.core.enums import RunCallFailure, ScriptLanguage
-from app.services.tool_resources import async_managed_workspace, invalidate_verified_image, resource_labels
+from app.services.tool_resources import (
+    MAX_OUTPUT_BYTES,
+    SandboxConfigurationError,
+    SandboxExecutionError,
+    async_managed_workspace,
+    invalidate_verified_image,
+    read_bounded_output,
+    remove_container,
+    resource_labels,
+    was_oom_killed,
+)
 from app.core.config import get_config
 
-MAX_OUTPUT_BYTES = 64 * 1024
 SANDBOX_ROOT = Path(get_config().SCRIPT_SANDBOX_STORAGE_DIR).expanduser()
 if not SANDBOX_ROOT.is_absolute():
     SANDBOX_ROOT = Path(__file__).resolve().parents[2] / SANDBOX_ROOT
@@ -31,84 +40,25 @@ class ScriptEnvironment:
     site: Path | None = None
 
 
-class SandboxExecutionError(ValueError):
-    """提供固定公开原因码与安全文案，不携带脚本日志。"""
-
-    def __init__(self, failure_code: RunCallFailure, message: str) -> None:
-        """保存可进入调用审计的原因码。"""
-        super().__init__(message)
-        self.failure_code = failure_code
-
-
 class ScriptInputRejected(ValueError):
     """脚本以空标准输出、单行短提示及退出码 1 主动拒绝本次输入。"""
 
 
-class SandboxConfigurationError(ValueError):
-    """表示可向 Tool 所有者公开的依赖或镜像配置问题。"""
-
-
-async def read_bounded_stream(stream: asyncio.StreamReader, *, max_bytes: int = MAX_OUTPUT_BYTES, truncate: bool = False) -> tuple[bytes, bool]:
-    """读取容器输出流；默认超过上限立即中止，truncate=True 时丢弃多余字节并标记截断。"""
-    result = bytearray()
-    truncated = False
-    while chunk := await stream.read(4096):
-        if len(result) < max_bytes:
-            remaining = max_bytes - len(result)
-            result.extend(chunk[:remaining])
-            if len(chunk) > remaining:
-                if not truncate:
-                    raise SandboxExecutionError(RunCallFailure.RESPONSE_LIMIT, "脚本输出超过 64 KiB")
-                truncated = True
-        elif not truncate:
-            raise SandboxExecutionError(RunCallFailure.RESPONSE_LIMIT, "脚本输出超过 64 KiB")
-        else:
-            truncated = True
-    return bytes(result), truncated
-
-
-async def _read_bounded(stream: asyncio.StreamReader) -> bytes:
-    """读取受限输出，超过上限立即中止调用。"""
-    data, _ = await read_bounded_stream(stream, max_bytes=MAX_OUTPUT_BYTES, truncate=False)
-    return data
-
-
-async def remove_container(name: str) -> None:
-    """在超时或取消后强制移除本次容器。"""
-    try:
-        cleanup = await asyncio.create_subprocess_exec("docker", "rm", "-f", name, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-    except OSError:
-        return
-    try:
-        await asyncio.wait_for(cleanup.wait(), timeout=3)
-    except TimeoutError:
-        cleanup.kill()
-        await cleanup.wait()
-
-
-async def was_oom_killed(name: str) -> bool:
-    """只读取 Docker 的内存终止标记，未知状态不推断为内存不足。"""
-    try:
-        process = await asyncio.create_subprocess_exec(
-            "docker",
-            "inspect",
-            "--format",
-            "{{.State.OOMKilled}}",
-            name,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-    except OSError:
-        return False
-    try:
-        output, _ = await asyncio.wait_for(process.communicate(), timeout=3)
-        return process.returncode == 0 and output.strip() == b"true"
-    except TimeoutError:
-        return False
-    finally:
-        if process.returncode is None:
-            process.kill()
-            await process.wait()
+def _safe_package_entry(path: str | None) -> str:
+    """校验并返回无隐藏项与路径穿越的纯 POSIX 相对路径。"""
+    value = (path or "").strip()
+    parts = value.split("/")
+    if (
+        not value
+        or len(value) > 255
+        or PurePosixPath(value).as_posix() != value
+        or "\\" in value
+        or any(not part or part.startswith(".") or ":" in part or len(part) > 128 for part in parts)
+        or value.startswith("/")
+        or any(ord(char) < 32 or ord(char) == 127 for char in value)
+    ):
+        raise ValueError("文件路径必须是无隐藏项、无目录跳转的相对路径")
+    return value
 
 
 def _prepare_script_workspace(
@@ -117,21 +67,21 @@ def _prepare_script_workspace(
     source: str,
     package_files: dict[str, bytes] | None,
     entrypoint: str | None,
+    *,
+    max_package_files: int = 128,
+    max_package_bytes: int = 10 * 1024 * 1024,
 ) -> tuple[str, str]:
     """在工作线程中准备脚本工作区文件与挂载参数。"""
     filename = "main.py" if language == ScriptLanguage.PYTHON else "main.sh"
     if package_files is not None:
-        from app.services.skill_packages import MAX_PACKAGE_BYTES, MAX_PACKAGE_FILES
-        from app.services.skills import package_path
-
-        filename = package_path(entrypoint)
+        filename = _safe_package_entry(entrypoint)
         if not filename.startswith("scripts/") or package_files.get(filename) != source.encode("utf-8"):
             raise ValueError("包内脚本入口与固定版本不一致")
-        if len(package_files) > MAX_PACKAGE_FILES or sum(map(len, package_files.values())) > MAX_PACKAGE_BYTES:
+        if len(package_files) > max_package_files or sum(map(len, package_files.values())) > max_package_bytes:
             raise ValueError("脚本资源包超过限制")
         os.chmod(directory, 0o755)
         for path, raw in package_files.items():
-            target = Path(directory) / package_path(path)
+            target = Path(directory) / _safe_package_entry(path)
             target.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
             target.write_bytes(raw)
             os.chmod(target, 0o644)
@@ -144,9 +94,7 @@ def _prepare_script_workspace(
 
 def _verify_package_dir_entrypoint(package_dir: Path, entrypoint: str | None, source: str) -> str:
     """在工作线程中核对只读包缓存目录及脚本入口一致。"""
-    from app.services.skills import package_path
-
-    filename = package_path(entrypoint)
+    filename = _safe_package_entry(entrypoint)
     if not filename.startswith("scripts/") or package_dir.is_symlink() or not package_dir.is_dir():
         raise ValueError("包内脚本入口与固定版本不一致")
     target = package_dir / filename
@@ -237,8 +185,8 @@ async def _execute_container_script(
         await asyncio.wait_for(process.stdin.drain(), timeout=timeout_seconds)
         process.stdin.close()
         readers = [
-            asyncio.create_task(_read_bounded(process.stdout)),
-            asyncio.create_task(_read_bounded(process.stderr)),
+            asyncio.create_task(read_bounded_output(process.stdout)),
+            asyncio.create_task(read_bounded_output(process.stderr)),
             asyncio.create_task(process.wait()),
         ]
         output, errors, _ = await asyncio.wait_for(asyncio.gather(*readers), timeout=timeout_seconds)
@@ -292,6 +240,8 @@ async def run_script(
     entrypoint: str | None = None,
     args: list[str] | None = None,
     allow_plain_output: bool = False,
+    max_package_files: int = 128,
+    max_package_bytes: int = 10 * 1024 * 1024,
 ) -> str:
     """在无网络、只读、非特权容器中执行脚本并返回有界 JSON 结果。"""
     if language not in ScriptLanguage or timeout_seconds <= 0:
@@ -316,7 +266,16 @@ async def run_script(
             allow_plain_output=allow_plain_output,
         )
     async with async_managed_workspace(SANDBOX_ROOT, "run-", timeout_seconds) as directory:
-        filename, mount = await asyncio.to_thread(_prepare_script_workspace, directory, language, source, package_files, entrypoint)
+        filename, mount = await asyncio.to_thread(
+            _prepare_script_workspace,
+            directory,
+            language,
+            source,
+            package_files,
+            entrypoint,
+            max_package_files=max_package_files,
+            max_package_bytes=max_package_bytes,
+        )
         return await _execute_container_script(
             language,
             filename,

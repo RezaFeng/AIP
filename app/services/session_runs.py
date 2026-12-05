@@ -39,7 +39,7 @@ from app.services.message_attachments import (
 )
 from app.services.run_manager import RunConflictError, TERMINAL_STATES, create_run
 from app.services.session_models import effective_session_model, session_model_conflict, validate_session_model
-from app.services.skills import snapshot_run_skills
+from app.services.skill_package_runtime import snapshot_run_skills
 from app.services.user_tools import snapshot_run_tools
 from app.services.workspace_handoff import workspace_run_visible
 

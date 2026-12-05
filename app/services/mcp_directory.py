@@ -19,7 +19,8 @@ from app.services.identity import audit
 from app.services.mcp_access import connection_share
 from app.services.mcp_connections import owned_connection
 from app.services.mcp_policy import tool_callability_snapshot
-from app.services.user_tools import model_tool_name, tool_display_name
+from app.services.run_manager import TERMINAL_STATES, request_cancel
+from app.services.tool_definitions import model_tool_name, tool_display_name
 
 
 async def connection_directory(db: AsyncSession, actor_id: int) -> list[dict]:
@@ -91,8 +92,6 @@ def share_output(share: McpConnectionShare, user: Admin) -> dict:
 
 async def cancel_shared_runs(db: AsyncSession, connection_id: int, user_id: int, tool_ids: list[int]) -> None:
     """撤销摘要、工具子集或凭据借用时取消该用户受影响的活动运行。"""
-    from app.services.run_manager import TERMINAL_STATES, request_cancel
-
     versions = select(UserToolVersion.tool_id).where(UserToolVersion.mcp_connection_id == connection_id, UserToolVersion.tool_id.in_(tool_ids))
     runs = await db.scalars(
         select(AgentRun).where(

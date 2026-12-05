@@ -20,7 +20,7 @@ from app.models.skill import RunSkill
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
 from app.schemas.task_list import TASK_LIST_TOOL_NAME
 from app.services.run_manager import get_event_seq
-from app.services.user_tools import model_tool_name
+from app.services.tool_definitions import model_tool_name
 
 
 MAX_CANCELLED_CONTEXT_TURNS = 100

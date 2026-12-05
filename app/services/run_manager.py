@@ -17,9 +17,7 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums import (
-    ApprovalDecision,
     ApprovalState,
-    SessionApprovalScope,
     ArtifactOrigin,
     ArtifactState,
     BuiltinCapability,
@@ -46,9 +44,14 @@ from app.models.artifact import Artifact
 from app.models.run_approval import RunApproval
 from app.models.tool import ToolInvocation
 from app.models.base import shanghai_now
-from app.models.base import shanghai_now
 from app.schemas.task_list import reconcile_task_list_for_terminal_state
-from app.services.run_hooks import iter_model_call_guards, iter_model_call_settlers, iter_run_claim_guards, iter_run_state_listeners
+from app.services.run_hooks import (
+    get_delivery_message_id_resolver,
+    iter_model_call_guards,
+    iter_model_call_settlers,
+    iter_run_claim_guards,
+    iter_run_state_listeners,
+)
 
 
 class RunConflictError(Exception):
@@ -511,7 +514,7 @@ async def get_owned_messages(db: AsyncSession, run_id: str, owner_id: int) -> li
     return list((await db.scalars(statement)).all())
 
 
-async def _change_state(
+async def transition_run_state(
     db: AsyncSession,
     run: AgentRun,
     state: str,
@@ -594,7 +597,7 @@ async def _change_state(
 
 async def cancel_queued_run(db: AsyncSession, run: AgentRun, *, now: datetime, failure_code: str) -> AgentRun:
     """由扩展监听器在同事务内级联取消尚未开始的排队运行。"""
-    return await _change_state(db, run, RunState.CANCELLED, now=now, failure_code=failure_code)
+    return await transition_run_state(db, run, RunState.CANCELLED, now=now, failure_code=failure_code)
 
 
 async def claim_run(db: AsyncSession, run_id: str, *, lease_seconds: int = 30) -> AgentRun:
@@ -608,7 +611,7 @@ async def claim_run(db: AsyncSession, run_id: str, *, lease_seconds: int = 30) -
             raise RunConflictError("前置任务尚未完成")
     for guard in iter_run_claim_guards():
         await guard(db, run)
-    return await _change_state(db, run, RunState.RUNNING, now=shanghai_now(naive=True), lease_token=str(uuid4()), lease_seconds=lease_seconds)
+    return await transition_run_state(db, run, RunState.RUNNING, now=shanghai_now(naive=True), lease_token=str(uuid4()), lease_seconds=lease_seconds)
 
 
 async def expire_queued_runs(db: AsyncSession, *, limit: int = 100) -> int:
@@ -625,7 +628,7 @@ async def expire_queued_runs(db: AsyncSession, *, limit: int = 100) -> int:
     count = 0
     for run in (await db.scalars(statement)).all():
         try:
-            await _change_state(db, run, RunState.TIMED_OUT, now=now, failure_code="queue_timeout")
+            await transition_run_state(db, run, RunState.TIMED_OUT, now=now, failure_code="queue_timeout")
         except RunConflictError:
             continue
         count += 1
@@ -654,14 +657,14 @@ async def append_text_delta(db: AsyncSession, run_id: str, lease_token: str, con
     """仅由有效执行器持久化可公开文本片段和单调游标。"""
     if not content or len(content) > 2048:
         raise ValueError("文本片段为空或超过长度限制")
-    return await _append_running_event(db, run_id, lease_token, RunEventType.TEXT_DELTA, content=content)
+    return await append_running_event(db, run_id, lease_token, RunEventType.TEXT_DELTA, content=content)
 
 
 async def append_reasoning_delta(db: AsyncSession, run_id: str, lease_token: str, content: str) -> AgentRunEvent:
     """使用相同租约和游标保存上游公开思考文本，供授权浏览器重连回放。"""
     if not content or len(content) > 2048:
         raise ValueError("思考片段为空或超过长度限制")
-    return await _append_running_event(db, run_id, lease_token, RunEventType.REASONING_DELTA, content=content)
+    return await append_running_event(db, run_id, lease_token, RunEventType.REASONING_DELTA, content=content)
 
 
 async def append_tool_event(
@@ -688,7 +691,7 @@ async def append_tool_event(
         raise ValueError("无效的技能公开阶段")
     if call_kind is not None and call_kind not in set(RunCallKind) or display_name is not None and not 1 <= len(display_name) <= 512:
         raise ValueError("无效的工具公开类型或名称")
-    return await _append_running_event(
+    return await append_running_event(
         db,
         run_id,
         lease_token,
@@ -709,7 +712,7 @@ async def append_tool_event(
 
 async def append_model_boundary(db: AsyncSession, run_id: str, lease_token: str, segment_id: str, *, finished: bool = False) -> AgentRunEvent:
     """持久化模型消息边界，使公开思考与正文按真实模型调用分段。"""
-    return await _append_running_event(
+    return await append_running_event(
         db,
         run_id,
         lease_token,
@@ -736,7 +739,7 @@ async def append_model_attempt(
     }
     if trace is not None:
         details["trace"] = trace
-    event = await _append_running_event(
+    event = await append_running_event(
         db,
         run_id,
         lease_token,
@@ -805,7 +808,7 @@ async def append_running_events(
     return events
 
 
-async def _append_running_event(
+async def append_running_event(
     db: AsyncSession,
     run_id: str,
     lease_token: str,
@@ -840,12 +843,11 @@ async def _append_running_event(
 
 async def _append_delivery(db: AsyncSession, run: AgentRun, final_text: str | None) -> None:
     """在最终消息与模型产物就绪后写入交付屏障，协议仅在此处成功结束。"""
-    from app.services.ag_ui_projection import load_projection
-
-    projection, _ = await load_projection(db, run)
-    final_message = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.ASSISTANT))
-    if final_message is not None:
-        final_message.ag_ui_message_id = projection.last_text_id if final_text == projection.last_text else projection.identity("final-answer")
+    resolver = get_delivery_message_id_resolver()
+    if resolver is not None:
+        final_message = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.ASSISTANT))
+        if final_message is not None:
+            final_message.ag_ui_message_id = await resolver(db, run, final_text)
     seq = await allocate_event_sequences(db, run.id, 1)
     db.add(
         AgentRunEvent(
@@ -882,7 +884,7 @@ async def complete_run(db: AsyncSession, run_id: str, lease_token: str, *, check
             note = f"\n\n本轮执行记录：{done} 次工具调用已完成；{len(rejected)} 项操作已拒绝且未执行；{unknown} 项外部操作结果未知。"
             note += "拒绝不会回滚此前已发生的操作；若需执行已拒绝操作，请明确发起新任务。"
             final_text = final_text[: 262144 - len(note)] + note
-    completed = await _change_state(
+    completed = await transition_run_state(
         db,
         run,
         RunState.COMPLETED,
@@ -932,7 +934,7 @@ async def complete_expired_run(db: AsyncSession, run_id: str, *, checkpoint_id: 
     run = await db.get(AgentRun, run_id)
     if run is None:
         raise RunNotFoundError("运行不存在")
-    completed = await _change_state(db, run, RunState.COMPLETED, now=shanghai_now(naive=True), checkpoint_id=checkpoint_id, require_expired_lease=True)
+    completed = await transition_run_state(db, run, RunState.COMPLETED, now=shanghai_now(naive=True), checkpoint_id=checkpoint_id, require_expired_lease=True)
     db.add(AgentRunMessage(run_id=run_id, owner_id=run.owner_id, role=MessageRole.ASSISTANT, content=final_text))
     await db.flush()
     await _append_delivery(db, completed, final_text)
@@ -963,7 +965,7 @@ async def fail_run(db: AsyncSession, run_id: str, lease_token: str, failure_code
     run = await db.get(AgentRun, run_id)
     if run is None:
         raise RunNotFoundError("运行不存在")
-    return await _change_state(
+    return await transition_run_state(
         db,
         run,
         RunState.FAILED,
@@ -980,7 +982,7 @@ async def fail_run_mcp_session_lost(db: AsyncSession, run_id: str, *, expired_on
     run = await db.get(AgentRun, run_id)
     if run is None or run.state not in {RunState.RUNNING, RunState.WAITING_FOR_APPROVAL}:
         return False
-    await _change_state(
+    await transition_run_state(
         db,
         run,
         RunState.FAILED,
@@ -1001,7 +1003,7 @@ async def timeout_run(db: AsyncSession, run_id: str, lease_token: str, failure_c
     run = await db.get(AgentRun, run_id)
     if run is None:
         raise RunNotFoundError("运行不存在")
-    return await _change_state(
+    return await transition_run_state(
         db,
         run,
         RunState.TIMED_OUT,
@@ -1019,7 +1021,7 @@ async def pause_for_approval(db: AsyncSession, run_id: str, lease_token: str, ch
     run = await db.get(AgentRun, run_id)
     if run is None:
         raise RunNotFoundError("运行不存在")
-    return await _change_state(
+    return await transition_run_state(
         db,
         run,
         RunState.WAITING_FOR_APPROVAL,
@@ -1103,92 +1105,6 @@ async def get_owned_approval(db: AsyncSession, run_id: str, owner_id: int) -> Ru
     return approval
 
 
-async def decide_approval(
-    db: AsyncSession,
-    run_id: str,
-    owner_id: int,
-    decision: str,
-    *,
-    expected_approval_id: str | None = None,
-    decisions: list[dict] | None = None,
-    scope: SessionApprovalScope = SessionApprovalScope.ONCE,
-) -> RunApproval:
-    """持久化逐项决定；旧版 reject 与显式 stop 都保留停止整轮的语义。"""
-    if decision not in set(ApprovalDecision):
-        raise ValueError("无效的审批决定")
-    scope = SessionApprovalScope(scope)
-    if scope != SessionApprovalScope.ONCE and decision != ApprovalDecision.APPROVE:
-        raise ValueError("会话放行只能附带在明确批准本次全部动作的决定中")
-    run = await get_owned_run(db, run_id, owner_id)
-    approval = await get_owned_approval(db, run_id, owner_id)
-    if expected_approval_id is not None and approval.id != expected_approval_id:
-        raise RunConflictError("审批请求已变化，请刷新后确认最新请求")
-    if decision == ApprovalDecision.RESOLVE:
-        if (
-            not isinstance(decisions, list)
-            or len(decisions) != len(approval.actions)
-            or any(
-                not isinstance(item, dict)
-                or set(item) != {"action_id", "decision"}
-                or item["action_id"] != action.get("action_id")
-                or not item["action_id"]
-                or item["decision"] not in {"approve", "reject", "stop"}
-                for item, action in zip(decisions, approval.actions, strict=True)
-            )
-        ):
-            raise ValueError("逐项决定必须完整且按动作 ID 与顺序绑定")
-        resolved = [item["decision"] for item in decisions]
-    else:
-        if decisions is not None:
-            raise ValueError("只有 resolve 可以携带逐项决定")
-        resolved = ["approve" if decision == ApprovalDecision.APPROVE else "reject"] * len(approval.actions)
-    stop = decision in {ApprovalDecision.REJECT, ApprovalDecision.STOP} or "stop" in resolved
-    next_state = ApprovalState.REJECTED if stop else ApprovalState.APPROVED if all(item == "approve" for item in resolved) else ApprovalState.RESOLVED
-    # 断线重试只有精确相同决定幂等；相反决定不能覆盖原审计。
-    if approval.state != ApprovalState.PENDING:
-        if approval.decision == decision and approval.decisions == resolved and approval.scope == scope:
-            return approval
-        if (
-            scope == SessionApprovalScope.ONCE
-            and approval.decision is None
-            and approval.decisions is None
-            and (
-                decision == ApprovalDecision.APPROVE
-                and approval.state == ApprovalState.APPROVED
-                or decision == ApprovalDecision.REJECT
-                and approval.state == ApprovalState.REJECTED
-            )
-        ):
-            return approval
-        raise RunConflictError("运行或审批状态已变化")
-    now = shanghai_now(naive=True)
-    if run.state != RunState.WAITING_FOR_APPROVAL or run.checkpoint_id != approval.checkpoint_id:
-        raise RunConflictError("运行或审批状态已变化")
-    if approval.expires_at is not None and approval.expires_at <= now:
-        raise RunConflictError("审批请求已过期")
-    from app.services.session_approval import prepare_session_grant, save_session_grant
-
-    grant = await prepare_session_grant(db, run, approval, scope)
-    statement = (
-        update(RunApproval)
-        .where(
-            RunApproval.id == approval.id,
-            RunApproval.state == ApprovalState.PENDING,
-            or_(RunApproval.expires_at.is_(None), RunApproval.expires_at > now),
-        )
-        .values(state=next_state, decision=decision, decisions=resolved, scope=scope, decided_by=owner_id, decided_at=now)
-    )
-    result = await db.execute(statement.execution_options(synchronize_session=False))
-    if result.rowcount != 1:
-        raise RunConflictError("审批请求已被处理")
-    if grant:
-        await save_session_grant(db, run, grant)
-    if stop:
-        await _change_state(db, run, RunState.CANCELLED, now=now, failure_code="approval_rejected")
-    await db.refresh(approval)
-    return approval
-
-
 async def expire_approvals(db: AsyncSession, *, limit: int = 100) -> int:
     """将到期审批和仍在等待的关联运行一起转为终态。"""
     if not 1 <= limit <= 1000:
@@ -1212,7 +1128,7 @@ async def expire_approvals(db: AsyncSession, *, limit: int = 100) -> int:
             continue
         run = await db.get(AgentRun, approval.run_id)
         if run is not None and run.state == RunState.WAITING_FOR_APPROVAL and run.checkpoint_id == approval.checkpoint_id:
-            await _change_state(db, run, RunState.TIMED_OUT, now=now, failure_code="approval_expired")
+            await transition_run_state(db, run, RunState.TIMED_OUT, now=now, failure_code="approval_expired")
         count += 1
     return count
 
@@ -1227,7 +1143,7 @@ async def resume_approved_run(db: AsyncSession, run_id: str, *, lease_seconds: i
         raise RunConflictError("审批尚未同意")
     for guard in iter_run_claim_guards():
         await guard(db, run)
-    resumed = await _change_state(db, run, RunState.RUNNING, now=shanghai_now(naive=True), lease_token=str(uuid4()), lease_seconds=lease_seconds)
+    resumed = await transition_run_state(db, run, RunState.RUNNING, now=shanghai_now(naive=True), lease_token=str(uuid4()), lease_seconds=lease_seconds)
     if approval.ag_ui_run_id:
         latest_seq = await get_event_seq(db, run_id)
         state_event = await db.scalar(select(AgentRunEvent).where(AgentRunEvent.run_id == run_id, AgentRunEvent.sequence == latest_seq))
@@ -1253,7 +1169,7 @@ async def request_cancel(db: AsyncSession, run_id: str, owner_id: int) -> AgentR
             )
         state = RunState.CANCEL_REQUESTED if run.state == RunState.RUNNING else RunState.CANCELLED
         try:
-            return await _change_state(db, run, state, now=shanghai_now(naive=True))
+            return await transition_run_state(db, run, state, now=shanghai_now(naive=True))
         except RunConflictError:
             await db.refresh(run)
     raise RunConflictError("取消运行时状态持续变化")
@@ -1264,7 +1180,7 @@ async def acknowledge_cancel(db: AsyncSession, run_id: str, lease_token: str) ->
     run = await db.get(AgentRun, run_id)
     if run is None:
         raise RunNotFoundError("运行不存在")
-    return await _change_state(db, run, RunState.CANCELLED, now=shanghai_now(naive=True), lease_token=lease_token, require_lease=True)
+    return await transition_run_state(db, run, RunState.CANCELLED, now=shanghai_now(naive=True), lease_token=lease_token, require_lease=True)
 
 
 async def recover_expired_runs(db: AsyncSession, *, limit: int = 100) -> int:
@@ -1282,7 +1198,7 @@ async def recover_expired_runs(db: AsyncSession, *, limit: int = 100) -> int:
     for run in (await db.scalars(statement)).all():
         try:
             state = RunState.CANCELLED if run.state == RunState.CANCEL_REQUESTED else RunState.FAILED
-            await _change_state(db, run, state, now=now, failure_code="lease_expired")
+            await transition_run_state(db, run, state, now=now, failure_code="lease_expired")
             count += 1
         except RunConflictError:
             continue

@@ -36,7 +36,7 @@ from app.models.skill_template import SkillTemplate
 from app.services import code_execution_tool as code_execution_tool_module, skill_packages as packages, skill_reports, message_attachments, worker_tools
 from app.services.code_sandbox import CodeOutputFile
 from app.api.v1 import artifacts as artifact_api
-from app.services.skills import load_run_skill_files
+from app.services.skill_package_runtime import load_run_skill_files
 from app.services.run_executor import execute_text_run
 from app.services.worker_tools import make_worker_tool_resolver
 from tests.artifact_fixtures import StaticCodeSandbox, build_docx_bytes

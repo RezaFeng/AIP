@@ -20,7 +20,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.session_runs import check_context_files, save_run_attachments, uploaded_artifacts
-from app.services.skills import snapshot_run_skills
+from app.services.skill_package_runtime import snapshot_run_skills
 from app.core.config import get_config
 from app.core.enums import ApprovalDecision, BuiltinCapability, ModelCapability, RunState, SessionApprovalScope, WorkspaceCoordination, WorkspaceExecution, WorkspaceMode
 from app.schemas.agent_session import ArtifactId
@@ -63,7 +63,8 @@ from app.services.agent_access import can_use_agent
 from app.services.identity import audit
 from app.services.personal_memory import purge_session_memories
 from app.services.run_event_stream import notify_run_event, notify_workspace_event
-from app.services.run_manager import TERMINAL_STATES, RunConflictError, create_run, decide_approval, get_event_seq, request_cancel
+from app.services.run_manager import TERMINAL_STATES, RunConflictError, create_run, get_event_seq, request_cancel
+from app.services.session_approval import decide_approval
 from app.services.workspace_budget import initialize_workspace_budget
 
 register_workspace_run_hooks()

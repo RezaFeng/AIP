@@ -19,8 +19,9 @@ from pydantic import BaseModel, Field
 
 from app.core.enums import RecoveryPolicy, ToolEffect, ToolKind
 from app.services.run_approval_policy import denied_tool_names
+from app.services.tool_definitions import model_tool_name, tool_display_name
 from app.services.tool_registry import ToolContext, ToolSpec, attach_tool_spec
-from app.services.user_tools import load_run_tools, model_tool_name, tool_display_name
+from app.services.user_tools import load_run_tools
 
 MAX_LOADED_DEFERRED_TOOLS = 20
 DEFERRED_USER_TOOL_THRESHOLD = 10

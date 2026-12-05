@@ -21,7 +21,8 @@ from app.models.admin import Admin
 from app.models.base import Base
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
 from app.services.run_executor import execute_text_run
-from app.services.run_manager import create_run, decide_approval
+from app.services.run_manager import create_run
+from app.services.session_approval import decide_approval
 from app.services.worker_tools import make_worker_tool_resolver
 
 

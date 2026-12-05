@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.custom_exception import CustomException
 from app.core.enums import ToolCallability
 from app.models.mcp_connection import AgentMcpTool, McpConnection
-from app.models.tool import UserTool, UserToolVersion
+from app.models.tool import AgentTool, UserTool, UserToolVersion
 from app.services.mcp_access import connection_share, require_group_access
 from app.services.mcp_policy import tool_callability
 
@@ -26,6 +26,19 @@ def binding_conflict(tool_id: int) -> CustomException:
 async def connection_bindings(db: AsyncSession, agent_id: int) -> list[AgentMcpTool]:
     """读取 Agent 明确固定的连接工具子集。"""
     return list(await db.scalars(select(AgentMcpTool).where(AgentMcpTool.agent_id == agent_id).order_by(AgentMcpTool.id)))
+
+
+async def agent_tool_rows(db: AsyncSession, agent_id: int, *, direct_only: bool = False) -> list:
+    """展开直接关联与连接选择；相同版本去重，不同版本明确拒绝。"""
+    rows = list(await db.scalars(select(AgentTool).where(AgentTool.agent_id == agent_id).order_by(AgentTool.id)))
+    if direct_only:
+        return rows
+    grouped = await connection_bindings(db, agent_id)
+    validate_binding_versions({row.tool_id: row.tool_version for row in rows}, grouped)
+    merged = {row.tool_id: row for row in rows}
+    for row in grouped:
+        merged.setdefault(row.tool_id, row)
+    return list(merged.values())
 
 
 async def connection_selection_output(db: AsyncSession, agent_id: int) -> list[dict]:

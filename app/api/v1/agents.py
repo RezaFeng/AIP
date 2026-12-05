@@ -38,8 +38,9 @@ from app.services.model_adapter import thinking_request_options, validate_output
 from app.services.run_manager import TERMINAL_STATES, request_cancel
 from app.services.runtime_adapter import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
 from app.services.skills import agent_skill_rows, selected_skills
+from app.services.agent_mcp import agent_tool_rows
 from app.services.skill_package_runtime import check_agent_dependencies
-from app.services.user_tools import agent_tool_rows, selected_tools
+from app.services.user_tools import selected_tools
 from app.services.prompt_history import prompt_record
 
 

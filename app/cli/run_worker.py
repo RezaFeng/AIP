@@ -59,9 +59,13 @@ from app.services.run_reconciler import reconcile_expired_runs
 from app.services.runtime_checkpoint import open_async_checkpointer
 from app.services.worker_monitor import WORKER_STALE_SECONDS, prune_worker_heartbeats, register_worker, stop_worker, touch_worker
 from app.services.worker_tools import make_worker_tool_resolver
+from app.services.ag_ui_projection import register_ag_ui_delivery_hook
 from app.services.workspace_hooks import register_workspace_run_hooks
 
 register_workspace_run_hooks()
+register_ag_ui_delivery_hook()
+from app.services.mcp_provider import McpToolProvider
+from app.services.mcp_sessions import RunMcpSessions, expire_mcp_owners, maintain_abandoned_sessions, cleanup_abandoned_sessions
 from app.services.tool_environments import prepare_next_tool_environment
 from app.services.tool_resources import prune_tool_resources
 from app.services.knowledge_jobs import process_next_knowledge_job, prune_deleted_knowledge_blobs
@@ -229,9 +233,6 @@ async def run_worker(
     async with open_async_checkpointer(checkpoint_path) as checkpointer:
         await checkpointer.setup()
     worker_id = str(uuid4()) if not once else None
-    from app.services.mcp_provider import McpToolProvider
-    from app.services.mcp_sessions import RunMcpSessions, expire_mcp_owners, maintain_abandoned_sessions, cleanup_abandoned_sessions
-
     mcp_pool = RunMcpSessions(AsyncSessionLocal, worker_id or str(uuid4()))
     config = get_config()
     health_file = Path(config.WORKER_HEALTH_FILE) if config.WORKER_HEALTH_FILE and not once else None
