@@ -6,6 +6,8 @@
 """验证 DeepAgents 检查点可在独立进程之间恢复。"""
 
 import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
 import json
 import os
 import subprocess
@@ -20,13 +22,24 @@ from langchain_core.language_models.fake_chat_models import FakeMessagesListChat
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.services.model_adapter import build_chat_model
-from app.services.runtime_checkpoint import open_async_checkpointer, open_async_sqlite_checkpointer, open_sqlite_checkpointer
+from app.services.runtime_checkpoint import open_async_checkpointer, open_async_sqlite_checkpointer
 from app.services import runtime_checkpoint
+
+
+@contextmanager
+def open_sqlite_checkpointer(database_path: Path) -> Iterator[SqliteSaver]:
+    """测试辅助：打开独立的同步 SQLite 检查点文件。"""
+    if database_path == Path(":memory:"):
+        raise ValueError("持久化检查点必须使用文件路径")
+    database_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with SqliteSaver.from_conn_string(str(database_path)) as checkpointer:
+        yield checkpointer
 
 
 class ScriptedModel(FakeMessagesListChatModel):
@@ -161,7 +174,8 @@ def test_sqlite_checkpoint_recovers_approval_and_next_turn(tmp_path: Path) -> No
 
 
 def test_sqlite_checkpoint_requires_file() -> None:
-    """拒绝内存数据库，以免错误地声称运行状态可在重启后恢复。"""
+    """拒绝内存数据库，且确认正式 runtime_checkpoint 模块不再保留仅测试用的同步入口。"""
+    assert not hasattr(runtime_checkpoint, "open_sqlite_checkpointer")
     with pytest.raises(ValueError, match="文件路径"), open_sqlite_checkpointer(Path(":memory:")):
         pass
 

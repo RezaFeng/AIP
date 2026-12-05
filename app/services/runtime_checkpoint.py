@@ -5,25 +5,14 @@
 
 """运行时的持久化检查点入口。"""
 
-from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager, contextmanager
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
-from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
 from app.core.config import get_config
-
-
-@contextmanager
-def open_sqlite_checkpointer(database_path: Path) -> Iterator[SqliteSaver]:
-    """打开独立的 SQLite 检查点文件，并在使用结束后关闭连接。"""
-    if database_path == Path(":memory:"):
-        raise ValueError("持久化检查点必须使用文件路径")
-    database_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with SqliteSaver.from_conn_string(str(database_path)) as checkpointer:
-        yield checkpointer
 
 
 @asynccontextmanager
