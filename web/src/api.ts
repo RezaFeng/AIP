@@ -362,8 +362,17 @@ export type ToolDraft = {
   approval_mode?: ToolApprovalMode; effect?: "read" | "write"; read_only_reason?: string;
   recovery_policy?: "manual" | "idempotent"; idempotency_key_field?: string;
 };
+export type BuiltinTool = {
+  model_name: string;
+  display_name?: string;
+  description: string;
+  kind: "builtin";
+  visibility: "builtin";
+  tier?: "system" | "capability";
+  capability_key?: string | null;
+};
 export type ToolCatalog = {
-  builtin: { model_name: string; description: string; kind: "builtin"; visibility: "builtin" }[];
+  builtin: BuiltinTool[];
   user_tools: UserTool[];
 };
 export type DiscoveredTool = { name: string; description: string; input_schema: Record<string, unknown>; read_only?: boolean | null; annotations?: Record<string, unknown> };

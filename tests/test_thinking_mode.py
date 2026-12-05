@@ -187,7 +187,7 @@ def test_thinking_mode_api_snapshot_and_compatibility(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "tool_name,has_skill,allow",
     [
-        ("list_session_artifacts", False, True),
+        ("list_session_files", False, True),
         ("skill:review@v1", True, True),
         ("skill:review@v1", False, False),
         ("create_document_artifact", True, False),

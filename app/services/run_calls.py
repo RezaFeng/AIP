@@ -50,7 +50,7 @@ async def load_run_calls(db: AsyncSession, owner_id: int, run_ids: list[str]) ->
             ),
         )
     ).all()
-    knowledge_runs = {event.run_id for event, _ in rows if event.tool_name == "search_knowledge_base"}
+    knowledge_runs = {event.run_id for event, _ in rows if event.tool_name in ("search_knowledge_base", "read_knowledge_context")}
     knowledge_names: dict[str, list[str]] = {}
     if knowledge_runs:
         targets = (
@@ -106,9 +106,9 @@ async def load_run_calls(db: AsyncSession, owner_id: int, run_ids: list[str]) ->
             tool_name = event.tool_name or "未命名工具"
             if tool_name.startswith("skill:"):
                 kind, name = RunCallKind.SKILL, tool_name.removeprefix("skill:")
-            elif tool_name == "search_knowledge_base":
+            elif tool_name in ("search_knowledge_base", "read_knowledge_context"):
                 kind = RunCallKind.KNOWLEDGE
-                name = "、".join(knowledge_names.get(event.run_id, [])) or "知识库检索"
+                name = (event.details or {}).get("display_name") or "、".join(knowledge_names.get(event.run_id, [])) or "知识库检索"
             elif tool_name == "search_personal_memory":
                 kind, name = RunCallKind.MEMORY, "个人记忆检索"
             elif tool_name == TASK_LIST_TOOL_NAME or (event.details or {}).get("call_kind") == RunCallKind.PLAN:

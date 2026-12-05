@@ -54,7 +54,6 @@ class RunOut(BaseModel):
     tool_timeout_seconds: int = Field(description="单次工具执行最长秒数", examples=[30])
     max_queue_wait_seconds: int | None = Field(description="排队等待最长秒数", examples=[300])
     queue_expires_at: datetime | None = Field(description="排队等待截止时间", examples=["2026-10-22T22:05:00"])
-    enable_text_artifact_tool: bool = Field(description="是否启用需审批的文本文件读取工具", examples=[False])
     publish_answer_artifact: bool = Field(description="是否将最终回答发布为 TXT 产物", examples=[False])
     max_model_calls: int | None = Field(description="本次运行的模型调用次数上限", examples=[3])
     model_call_count: int = Field(description="本次运行已开始的模型调用次数", examples=[1])

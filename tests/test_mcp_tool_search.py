@@ -165,7 +165,7 @@ def test_dynamic_graph_loads_only_matching_schemas_and_replaces_group(tmp_path, 
             assert executed == [1, 2]
             assert model.bindings[0] == {"tool_search"}
             assert any(names == {"tool_search", "user_tool_1_query_1"} for names in model.bindings)
-            assert model.bindings[-1] == {"tool_search", "user_tool_2_query_2"}
+            assert model.bindings[-1] == {"tool_search", "user_tool_1_query_1", "user_tool_2_query_2"}
             all_results = [message for message in model.received[-1] if isinstance(message, ToolMessage)]
             assert any(message.status == "error" and "尚未加载" in message.content for message in all_results)
             assert "private-marker" not in str(all_results)
@@ -177,7 +177,7 @@ def test_dynamic_graph_loads_only_matching_schemas_and_replaces_group(tmp_path, 
             assert budget["tool_loading"] == {
                 "mode": "dynamic",
                 "available_mcp_tools": 17,
-                "loaded_mcp_tools": 1,
+                "loaded_mcp_tools": 2,
             }
 
     asyncio.run(exercise())

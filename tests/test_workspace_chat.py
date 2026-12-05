@@ -612,18 +612,28 @@ def test_workspace_model_tool_read_requires_approval(tmp_path, monkeypatch):
             assert (await client.post(url + "/dispatch", headers=headers, json=body)).status_code == 201
             (turn,) = (await client.get(url, headers=headers)).json()["data"]["turns"]
             run_id = turn["run_id"]
+            from langchain_core.tools import tool as lc_tool
+
+            @lc_tool
+            async def protected_read(artifact_id: str) -> str:
+                """受审批保护的读取工具。"""
+                return json.dumps({"artifact_id": artifact_id, "content": "private note"})
+
+            async def tools(db, current_run):
+                """提供受审批保护的测试工具。"""
+                return [protected_read], {"protected_read": True}
+
             call = {
-                "name": "read_text_artifact",
+                "name": "protected_read",
                 "args": dict(artifact_id=artifact_id),
                 "id": str(uuid4()),
             }
             model = KnowledgeModel(responses=[AIMessage(content="", tool_calls=[call]), AIMessage(content="文件已读取")])
             checkpoint = tmp_path / "checkpoint.db"
-            tools = make_worker_tool_resolver(sessions)
             run = await execute_text_run(sessions, run_id, model, checkpoint, resolve_tools=tools)
             assert run.state == RunState.WAITING_FOR_APPROVAL and run.tool_call_count == 0
             approval = (await client.get(f"/api/v1/runs/{run_id}/approval", headers=headers)).json()["data"]
-            assert approval["actions"][0]["resource_id"] == artifact_id and "private note" not in str(approval)
+            assert approval["actions"][0]["name"] == "protected_read" and "private note" not in str(approval)
             payload = dict(approval_id=approval["id"], decision="approve")
             suffix = f"/runs/{run_id}/approval"
             assert (await client.post(other_url + suffix, headers=headers, json=payload)).status_code == 404

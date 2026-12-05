@@ -245,8 +245,11 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
         monkeypatch.setattr(run_dispatcher_module, "build_chat_model", capture_model)
         artifact_root = tmp_path / "artifacts"
         artifact_root.mkdir(mode=0o700)
+        from app.services import session_files as session_files_module
+
         monkeypatch.setattr(artifact_api, "artifact_root", lambda: artifact_root)
         monkeypatch.setattr(message_attachments_module, "artifact_root", lambda: artifact_root)
+        monkeypatch.setattr(session_files_module, "artifact_root", lambda: artifact_root)
         monkeypatch.setattr(worker_tools_module, "artifact_root", lambda: artifact_root)
         SessionModel.seen_inputs.clear()
         SessionModel.seen_tool_results.clear()
@@ -278,7 +281,7 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                             capabilities=["text", "tools"],
                             verified_capabilities=["text", "tools"],
                             capabilities_verified=True,
-                            context_window=8192,
+                            context_window=32768,
                             input_price=Decimal("1.5"),
                             output_price=Decimal("2"),
                             creator_id=1,
@@ -517,7 +520,8 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
 
                     office_done = await dispatch_next_run(sessions, tmp_path / "checkpoint.db", resolve_model=office_model)
                     assert office_done.id == office_run_id and office_done.state == "completed"
-                    assert all(term in SessionModel.seen_inputs[-1] for term in ("赤壁", "夷陵", "数据表", "222"))
+                    seen_office_context = "\n".join(SessionModel.seen_inputs[-2:])
+                    assert all(term in seen_office_context for term in ("赤壁", "夷陵", "数据表", "222"))
                     assert await publish_pending_answers(sessions, artifact_root) == 1
                     office_artifacts = (
                         await client.get(
@@ -555,7 +559,7 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                                     content="",
                                     tool_calls=[
                                         {
-                                            "name": "list_session_artifacts",
+                                            "name": "list_session_files",
                                             "args": {},
                                             "id": "reuse-list",
                                         },
@@ -565,7 +569,7 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                                     content="",
                                     tool_calls=[
                                         {
-                                            "name": "read_generated_artifact",
+                                            "name": "read_session_file",
                                             "args": {
                                                 "artifact_id": office_output_id,
                                             },
@@ -741,8 +745,9 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                     assert completed is not None and completed.id == first_run_id and completed.state == "completed"
                     assert prompts[-1].startswith("只回答需求问题\n")
                     assert '"external_id": "session-model"' in prompts[-1]
-                    assert "first attachment" in SessionModel.seen_inputs[-1]
-                    assert "second attachment" not in SessionModel.seen_inputs[-1]
+                    first_turn_inputs = "\n".join(SessionModel.seen_inputs[-2:])
+                    assert "first attachment" in first_turn_inputs
+                    assert "second attachment" not in first_turn_inputs
                     assert generation_settings[-1] == (Decimal("1.00"), 4096)
                     assert thinking_settings[-1] == "auto"
                     assert await publish_pending_answers(sessions, artifact_root) == 1

@@ -856,7 +856,6 @@ async def create_fallback_run(db: AsyncSession, thread: WorkspaceThread, body: D
         thread.owner_id,
         model_id=model.id,
         input_text=body.message,
-        enable_text_artifact_tool=ModelCapability.TOOLS in (model.verified_capabilities or []),
     )
     run.ag_ui_run_id = str(body.request_id)
     if body.skill_ids:

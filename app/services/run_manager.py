@@ -164,7 +164,6 @@ async def create_run(
     model_timeout_seconds: int | None | EllipsisType = ...,
     tool_timeout_seconds: int | None = None,
     max_queue_wait_seconds: int | None = None,
-    enable_text_artifact_tool: bool = False,
     publish_answer_artifact: bool = False,
     max_model_calls: int | None = None,
     max_total_tokens: int | None = None,
@@ -203,8 +202,6 @@ async def create_run(
         agent_max_output_tokens = config.AGENT_DEFAULT_MAX_OUTPUT_TOKENS
     if max_queue_wait_seconds is not None and not 1 <= max_queue_wait_seconds <= 86400:
         raise ValueError("排队等待秒数必须在 1 到 86400 之间")
-    if type(enable_text_artifact_tool) is not bool:
-        raise ValueError("文本文件工具开关必须是布尔值")
     if type(publish_answer_artifact) is not bool:
         raise ValueError("回答产物开关必须是布尔值")
     if max_model_calls is not None and not 1 <= max_model_calls <= 100:
@@ -236,7 +233,6 @@ async def create_run(
                 or existing.model_timeout_seconds != model_timeout_seconds
                 or existing.tool_timeout_seconds != tool_timeout_seconds
                 or existing.max_queue_wait_seconds != max_queue_wait_seconds
-                or existing.enable_text_artifact_tool != enable_text_artifact_tool
                 or existing.publish_answer_artifact != publish_answer_artifact
                 or existing.max_model_calls != max_model_calls
                 or existing.max_total_tokens != max_total_tokens
@@ -308,7 +304,6 @@ async def create_run(
         tool_timeout_seconds=tool_timeout_seconds,
         max_queue_wait_seconds=max_queue_wait_seconds,
         queue_expires_at=now + timedelta(seconds=max_queue_wait_seconds) if max_queue_wait_seconds is not None else None,
-        enable_text_artifact_tool=enable_text_artifact_tool,
         publish_answer_artifact=publish_answer_artifact,
         create_time=now,
         state=RunState.QUEUED,

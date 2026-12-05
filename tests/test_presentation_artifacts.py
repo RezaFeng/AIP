@@ -17,7 +17,7 @@ from pydantic import ValidationError
 from sqlalchemy import select
 
 from app.api.v1 import artifacts as artifact_api
-from app.services import message_attachments, worker_tools
+from app.services import message_attachments, session_files, worker_tools
 from app.services.artifact_intent import requested_artifact_suffixes
 from app.services.artifact_preview import build_artifact_preview
 from app.services.artifact_store import ArtifactValidationError, validate_file
@@ -132,7 +132,7 @@ def test_ag_ui_upload_pptx_reaches_model_and_generates_previewable_pptx(tmp_path
         """仅替换上游模型，保留真实鉴权、附件预检、数据库事务和工具执行。"""
         root = tmp_path / "files"
         root.mkdir(mode=0o700)
-        for module in [artifact_api, message_attachments, worker_tools]:
+        for module in [artifact_api, message_attachments, session_files, worker_tools]:
             monkeypatch.setattr(module, "artifact_root", lambda: root)
         async with environment(tmp_path) as (sessions, client, headers):
             content = sample_deck()
@@ -243,7 +243,7 @@ def test_ag_ui_upload_pptx_reaches_model_and_generates_previewable_pptx(tmp_path
             async with sessions() as db:
                 run = await db.get(AgentRun, run.id)
                 tools, _ = await worker_tools.make_worker_tool_resolver(sessions)(db, run)
-            read_tool = next(tool for tool in tools if tool.name == "read_generated_artifact")
+            read_tool = next(tool for tool in tools if tool.name == "read_session_file")
             result = await read_tool.ainvoke(
                 {
                     "artifact_id": artifact.id,

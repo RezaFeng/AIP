@@ -87,7 +87,7 @@ def test_call_summary_status_names_and_permissions(tmp_path: Path) -> None:
                     ("user_tool_8_calculate_cost", RunEventType.TOOL_FAILED),
                     ("user_tool_8_calculate_cost", RunEventType.TOOL_COMPLETED),
                     ("search_knowledge_base", RunEventType.TOOL_COMPLETED),
-                    ("list_session_artifacts", None),
+                    ("list_session_files", None),
                 ]:
                     call_id = str(uuid4())
                     await add_event(db, run, call_id, name, RunEventType.TOOL_STARTED)
@@ -103,7 +103,7 @@ def test_call_summary_status_names_and_permissions(tmp_path: Path) -> None:
                     "calculate_cost",
                     "calculate_cost",
                     "差旅制度、知识库（已不可用）、共享规则",
-                    "list_session_artifacts",
+                    "list_session_files",
                 ]
                 assert [row.status for row in rows] == [
                     RunCallStatus.SUCCEEDED,

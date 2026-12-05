@@ -135,7 +135,7 @@ def test_cancelled_tool_drops_unclosed_calls_without_replaying(tmp_path: Path, s
         started = asyncio.Event()
         executions = []
         captured: list[BaseMessage] = []
-        tool_name = "list_session_artifacts" if safe_read else "external_write"
+        tool_name = "list_session_files" if safe_read else "external_write"
 
         @tool(tool_name)
         async def interrupted_tool() -> str:

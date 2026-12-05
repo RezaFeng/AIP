@@ -26,7 +26,7 @@ from app.models.artifact_source import ArtifactSource
 from app.models.base import Base, shanghai_now
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
-from app.services import worker_tools
+from app.services import session_files as session_files_module, worker_tools
 from app.services.artifact_renderers import ArtifactSheet, render_document_artifact, render_spreadsheet_artifact
 from app.services.artifact_sources import load_read_source_artifact_ids
 from app.services.message_attachments import load_message_artifacts
@@ -44,6 +44,7 @@ def test_generated_artifacts_are_read_on_demand_with_session_scope(tmp_path: Pat
         root = tmp_path / "artifacts"
         root.mkdir(mode=0o700)
         monkeypatch.setattr(worker_tools, "artifact_root", lambda: root)
+        monkeypatch.setattr(session_files_module, "artifact_root", lambda: root)
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
@@ -166,7 +167,7 @@ def test_generated_artifacts_are_read_on_demand_with_session_scope(tmp_path: Pat
                 tools, approvals = await make_worker_tool_resolver(sessions)(db, current)
             assert approvals == {}
             by_name = {item.name: item for item in tools}
-            listed = json.loads(await by_name["list_session_artifacts"].ainvoke({}))
+            listed = json.loads(await by_name["list_session_files"].ainvoke({}))
             assert {item["filename"] for item in listed} == {"notes.md", "page.html", "report.pdf", "draft.docx", "data.xlsx"}
             expected = {
                 "notes.md": "Reusable notes",
@@ -177,7 +178,7 @@ def test_generated_artifacts_are_read_on_demand_with_session_scope(tmp_path: Pat
             }
             for filename, term in expected.items():
                 result = json.loads(
-                    await by_name["read_generated_artifact"].ainvoke(
+                    await by_name["read_session_file"].ainvoke(
                         {
                             "artifact_id": artifact_ids[filename],
                         },
@@ -188,7 +189,7 @@ def test_generated_artifacts_are_read_on_demand_with_session_scope(tmp_path: Pat
                 if filename == "page.html":
                     assert "hidden" not in result["content"]
             rejected = json.loads(
-                await by_name["read_generated_artifact"].ainvoke(
+                await by_name["read_session_file"].ainvoke(
                     {
                         "artifact_id": artifact_ids["private.txt"],
                     },
@@ -196,7 +197,7 @@ def test_generated_artifacts_are_read_on_demand_with_session_scope(tmp_path: Pat
             )
             assert rejected["error"] == "generated_artifact_unavailable"
             assert "content" not in rejected and "private.txt" not in json.dumps(rejected)
-            await by_name["read_generated_artifact"].ainvoke(
+            await by_name["read_session_file"].ainvoke(
                 {
                     "artifact_id": artifact_ids["notes.md"],
                 },
@@ -225,20 +226,20 @@ def test_generated_artifacts_are_read_on_demand_with_session_scope(tmp_path: Pat
             (root / f"{3:032x}").write_bytes(b"changed")
             for filename in ("notes.md", "page.html"):
                 rejected = json.loads(
-                    await by_name["read_generated_artifact"].ainvoke(
+                    await by_name["read_session_file"].ainvoke(
                         {
                             "artifact_id": artifact_ids[filename],
                         },
                     ),
                 )
                 assert rejected["error"] == "generated_artifact_unavailable" and "content" not in rejected
-            with pytest.raises(ValueError, match="产物不可读取"):
-                await by_name["read_generated_artifact"].ainvoke(
+            with pytest.raises(ValueError, match="文件不可读取"):
+                await by_name["read_session_file"].ainvoke(
                     {
                         "artifact_id": artifact_ids["report.pdf"],
                     },
                 )
-            assert len(json.loads(await by_name["list_session_artifacts"].ainvoke({}))) == 3
+            assert len(json.loads(await by_name["list_session_files"].ainvoke({}))) == 3
             async with sessions.begin() as db:
                 active = await db.get(AgentRun, current.id)
                 await complete_run(db, current.id, active.lease_token, final_text="合并文件已生成")

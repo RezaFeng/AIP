@@ -586,7 +586,7 @@ MCP 结果使用以下三层预算。
 
 结果复用私有 Artifact 存储（本地或私有 S3）。只有 Run 所有者可以读取或下载。脚本快照还复核当前 Agent 授权和跨所有者脚本的公开状态。每 Run 的 MCP 和脚本共用默认 20 次留存名额，按累计发布数量计算。文件计入用户容量和数量配额，按 `ARTIFACT_RETENTION_DAYS` 到期清理。确认成功后即可私有发布并发出产物事件，即使后续回答失败，所有者仍可在有效授权和保留期内核实。并发发布用行锁和 Run 版本保护名额。
 
-模型工具 `read_tool_result(artifact_id, expected_sha256, offset=0)` 只读取当前 Run 的已保存结果。Run 取消后停止模型读取，已经发布的快照仍按用户权限和期限提供核实。用户界面通过以下接口逐段预览。
+模型工具 `read_tool_result(artifact_id, offset=0)` 只读取当前 Run 的已保存结果（服务端内部强制校验存储完整性与 SHA-256 摘要，详见 [tool_results.py](../app/services/tool_results.py)）。Run 取消后停止模型读取，已经发布的快照仍按用户权限和期限提供核实。用户界面通过以下接口逐段预览。
 
 ```text
 GET /api/v1/artifacts/{artifact_id}/result-page?expected_sha256=<sha256>&offset=0
@@ -600,16 +600,16 @@ GET /api/v1/artifacts/{artifact_id}/result-page?expected_sha256=<sha256>&offset=
 
 ## MCP 工具搜索与按需 Schema
 
-默认 `MCP_TOOL_SCHEMA_MODE=static`，保留每次向模型绑定本轮全部有效工具 Schema 的行为。工具较多时，维护者可在 API/Worker 的一致配置中设为 `dynamic`。此设置只改变模型接收哪些 MCP 参数声明；Agent 关联、RunTool 固定版本、当前用户授权、凭据借用、审批和实际执行入口沿用原规则。脚本 Tool、Skill 受管脚本、知识库和内置文件工具仍按原方式绑定。
+默认 `MCP_TOOL_SCHEMA_MODE=static`，保留每次向模型绑定本轮全部有效工具 Schema 的行为。工具较多时，维护者可在 API/Worker 的一致配置中设为 `dynamic`。此设置只改变模型接收哪些参数声明；Agent 关联、RunTool 固定版本、当前用户授权、凭据借用、审批和实际执行入口沿用原规则。内置系统工具（目录唯一数据源见 [builtin_tool_catalog.py](../app/services/builtin_tool_catalog.py)）与知识库工具仍按原方式绑定；当已绑定用户 Tool 超过 10 个时，脚本工具亦与 MCP 工具一并按需延迟加载。
 
-动态模式在有已授权 MCP 工具时提供普通平台工具 `tool_search`。它不是远端 MCP 方法，也不依赖模型厂商的原生工具搜索功能。模型调用 `tool_search(query, limit=5, offset=0)`，搜索本轮已解析且仍有权限的 MCP Tool 集合；不扫描全站工具、不调用远端发现、不连接未关联的连接，也不执行业务操作。
+动态模式存在延迟加载工具时提供平台工具 `tool_search`。模型调用 `tool_search(query, limit=5, offset=0)`，搜索本轮已解析且仍有权限的 MCP/脚本 Tool 集合；不扫描全站工具、不调用远端发现、不连接未关联的连接，也不执行业务操作。
 
-- `query` 为 1—512 字符，可填用途关键词、显示名称、内部名称、远端函数名或完整模型调用标识；`*` 可列出本轮允许搜索的工具。排序采用本地名称/关键词和中文片段匹配，不提供语义检索承诺。空白查询返回无匹配。
-- `limit` 为 1—10，默认 5；`offset` 为非负偏移，最大 100000。此限制仅控制一次加载组大小，不限制 Agent 可关联的工具总数。返回 `results`、`total_matches`、`next_offset` 和 `loaded_names`。
-- 搜索结果包含稳定模型标识、Tool ID、Run 固定工具版本、连接 ID、远端函数名和有界用途摘要。不会返回地址、凭据、Headers 或完整参数 Schema。完整 Schema 在下一次模型请求中通过现有模型适配器绑定，不重复塞入工具结果。
-- 每次成功搜索替换上一组，包括无匹配时清空旧组。需要多个工具时通过关键词和 `limit` 一次选择；需要换组时顺序搜索。并行搜索按图更新顺序保留最后一组，不合并或无限累加。模型应依据下一次请求实际绑定的 Schema 调用；猜测尚未加载的调用标识只收到未执行反馈。
-- 选择保存在图检查点中，绑定当前 Run ID，不依赖某个 Worker 的内存或搜索消息是否被摘要。跨审批恢复会重新核对固定工具版本和权限；同一线程的新 Run 不自动继承上一轮选择。已拒绝工具不进入搜索结果或后续模型绑定；重新搜索不能绕过拒绝。
-- 同名远端 `search` 用不同的 `user_tool_<id>_<name>` 区分；模型和 Skill 继续使用原来的稳定标识及唯一名称别名。Skill `required_tools` 的关联校验与授权规则不变；需要 MCP 工具时先按名称搜索，不因 Skill 声明而新增权限。
+- `query` 为 1—512 字符，可填用途关键词、显示名称、内部名称、远端函数名或完整模型调用标识；`*` 可列出本轮允许搜索的工具。排序采用本地名称/关键词和中文片段匹配，空白查询返回无匹配。
+- `limit` 为 1—10，默认 5；`offset` 为非负偏移，最大 100000，仅控制单次搜索页大小。
+- 搜索结果包含稳定模型标识、Tool ID、Run 固定工具版本、连接 ID（若适用）、远端函数名和有界用途摘要，不返回地址、凭据或完整参数 Schema。
+- 同轮连续或并行搜索通过 `merge_selection`（见 [mcp_tool_search.py](../app/services/mcp_tool_search.py)）按最近使用顺序累加去重并保留最近 20 个已加载工具；猜测尚未加载的调用标识只收到未执行反馈。
+- 选择保存在图检查点中并绑定当前 Run ID，跨审批恢复会重新核对固定版本与权限，同一线程的新 Run 不自动继承上一轮选择；已拒绝工具不进入搜索结果或后续绑定。
+- 同名工具用 `user_tool_<id>_<name>` 区分；Skill `required_tools` 不因搜索而新增权限。
 
 例如已关联 17 个参数声明较大的 MCP 工具，动态模式首先只绑定搜索入口和其他常驻工具。搜索“订单查询”后，只把匹配的一组 Schema 加入下一次请求；换成“库存查询”会替换该组。加载后仍核算系统、历史、附件、输出预留和完整 Schema；单个巨型 Schema 超限仍会在发送模型前拒绝。已成功或结果未知的写操作不会因换组而自动重做。
 

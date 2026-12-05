@@ -79,7 +79,6 @@ class ToolModel(FakeMessagesListChatModel):
             result = json.loads(next(message.content for message in self.tool_messages if message.tool_call_id == "call-double"))
             response.tool_calls[0]["args"] = {
                 "artifact_id": result.get("artifact_id", "missing"),
-                "expected_sha256": result.get("sha256", "0" * 64),
             }
         return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
 

@@ -3034,8 +3034,20 @@ def test_worker_text_artifact_approval_resume(tmp_path: Path, monkeypatch: pytes
             assert responses is not None
             return ScriptedModel(responses=[next(responses)])
 
+        from langchain_core.tools import tool as lc_tool
+
+        @lc_tool
+        async def protected_read(artifact_id: str) -> str:
+            """受审批保护的测试读取工具。"""
+            return f'{{"artifact_id": "{artifact_id}", "content": "private note"}}'
+
+        async def resolve_tools(db, current_run):
+            """提供受审批保护的只读工具。"""
+            return [protected_read], {"protected_read": True}
+
         async def dispatch(sessions_arg, checkpoint_arg, **kwargs):
-            """保留正式 worker 的工具解析器，仅替换上游模型。"""
+            """保留正式 worker 审批恢复路径，使用受审批测试工具。"""
+            kwargs["resolve_tools"] = resolve_tools
             return await dispatch_next_run(sessions_arg, checkpoint_arg, resolve_model=resolve_model, **kwargs)
 
         try:
@@ -3045,7 +3057,7 @@ def test_worker_text_artifact_approval_resume(tmp_path: Path, monkeypatch: pytes
                 db.add(Admin(id=1, username="artifact-worker", password="not-used", role="user", status=1, is_deleted=0))
                 artifact, _ = await save_upload(UploadFile(file=io.BytesIO(b"private note"), filename="note.txt"), 1, storage)
                 db.add(artifact)
-                run = await create_run(db, 1, input_text="读取我的文件", enable_text_artifact_tool=True)
+                run = await create_run(db, 1, input_text="读取我的文件")
                 artifact_id = artifact.id
             responses = iter(
                 [
@@ -3053,7 +3065,7 @@ def test_worker_text_artifact_approval_resume(tmp_path: Path, monkeypatch: pytes
                         content="",
                         tool_calls=[
                             {
-                                "name": "read_text_artifact",
+                                "name": "protected_read",
                                 "args": {
                                     "artifact_id": artifact_id,
                                 },
@@ -3066,14 +3078,12 @@ def test_worker_text_artifact_approval_resume(tmp_path: Path, monkeypatch: pytes
             )
             monkeypatch.setattr(run_worker_module, "AsyncSessionLocal", sessions)
             monkeypatch.setattr(run_worker_module, "dispatch_next_run", dispatch)
-            monkeypatch.setattr(worker_tools_module, "artifact_root", lambda: storage)
             await run_worker_module.run_worker(checkpoint_path, once=True)
             async with sessions.begin() as db:
                 paused = await db.get(AgentRun, run.id)
                 assert paused.state == "waiting_for_approval" and paused.tool_call_count == 0
                 approval = await get_owned_approval(db, run.id, 1)
-                assert approval.actions[0]["name"] == "read_text_artifact"
-                assert approval.actions[0]["resource_id"] == artifact_id
+                assert approval.actions[0]["name"] == "protected_read"
                 assert "private note" not in str(approval.actions)
                 await decide_approval(db, run.id, 1, "approve")
             await run_worker_module.run_worker(checkpoint_path, once=True)
@@ -3096,19 +3106,53 @@ def test_worker_lists_owned_text_artifacts_without_approval(tmp_path: Path, monk
 
     async def exercise() -> None:
         """在隔离环境执行异步场景：文件列表只提供元数据，仍计入工具预算并记录脱敏事件。"""
+        from app.models.agent_message_attachment import AgentMessageAttachment
+        from app.models.agent_run_message import AgentRunMessage
+        from app.services import session_files as session_files_module
+
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'artifact-list.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         root = tmp_path / "private-artifacts"
         root.mkdir(mode=0o700)
         monkeypatch.setattr(worker_tools_module, "artifact_root", lambda: root)
+        monkeypatch.setattr(session_files_module, "artifact_root", lambda: root)
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
             async with sessions.begin() as db:
                 db.add(Admin(id=1, username="artifact-list", password="not-used", role="user", status=1, is_deleted=0))
+                db.add(ProviderConnection(id=1, name="list-p", name_key="list-p", kind="ollama", base_url="http://localhost:11434", creator_id=1))
+                db.add(ModelCatalog(id=1, provider_id=1, external_id="m", display_name="m", verified_capabilities=["text", "tools"], creator_id=1))
+                db.add(AgentConfig(id=1, owner_id=1, name="list-a", default_model_id=1))
+                db.add(AgentSession(id="list-session", owner_id=1, agent_id=1, thread_id="list-thread", title="文件列表"))
                 artifact, _ = await save_upload(UploadFile(file=io.BytesIO(b"private note"), filename="note.txt"), 1, root)
                 db.add(artifact)
-                run = await create_run(db, 1, input_text="列出我的文本文件", enable_text_artifact_tool=True, max_tool_calls=1)
+                run = await create_run(
+                    db,
+                    1,
+                    input_text="列出我的文本文件",
+                    model_id=1,
+                    agent_id=1,
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("0.1"),
+                    agent_max_output_tokens=512,
+                    session_id="list-session",
+                    thread_id="list-thread",
+                    max_tool_calls=1,
+                )
+                msg_id = await db.scalar(select(AgentRunMessage.id).where(AgentRunMessage.run_id == run.id))
+                db.add(
+                    AgentMessageAttachment(
+                        message_id=msg_id,
+                        artifact_id=artifact.id,
+                        position=0,
+                        filename=artifact.filename,
+                        media_type=artifact.media_type,
+                        byte_size=artifact.byte_size,
+                        included_in_context=False,
+                    )
+                )
             result = await execute_text_run(
                 sessions,
                 run.id,
@@ -3118,7 +3162,7 @@ def test_worker_lists_owned_text_artifacts_without_approval(tmp_path: Path, monk
                             content="",
                             tool_calls=[
                                 {
-                                    "name": "list_text_artifacts",
+                                    "name": "list_session_files",
                                     "args": {},
                                     "id": "list-call",
                                 },
@@ -3136,8 +3180,8 @@ def test_worker_lists_owned_text_artifacts_without_approval(tmp_path: Path, monk
             async with sessions() as db:
                 events = await replay_events(db, run.id, 1)
                 assert [(event.event_type, event.tool_name) for event in events if event.tool_call_id] == [
-                    ("tool_started", "list_text_artifacts"),
-                    ("tool_completed", "list_text_artifacts"),
+                    ("tool_started", "list_session_files"),
+                    ("tool_completed", "list_session_files"),
                 ]
                 assert all("private note" not in str(event.content) for event in events)
                 assert (await db.get(AgentRun, run.id)).state == "completed"
@@ -4079,13 +4123,13 @@ def test_first_failed_report_retry_can_continue_after_skill_reads(tmp_path: Path
             raise AssertionError("不得重放或执行生成工具")
 
         @tool
-        async def list_session_artifacts() -> str:
+        async def list_session_files() -> str:
             """仿真本轮真实调用的只读附件列表工具。"""
             return "[]"
 
         async def resolve_tools(db, run):
             """提供已授权的文档生成与只读列表入口。"""
-            return [create_document_artifact, list_session_artifacts], {}
+            return [create_document_artifact, list_session_files], {}
 
         class ContinueModel(ScriptedModel):
             """检查新轮次只接收本次有效输入。"""
@@ -4156,7 +4200,7 @@ def test_first_failed_report_retry_can_continue_after_skill_reads(tmp_path: Path
             if list_artifacts:
                 response.tool_calls.append(
                     {
-                        "name": "list_session_artifacts",
+                        "name": "list_session_files",
                         "args": {},
                         "id": "legacy-artifact-list",
                         "type": "tool_call",

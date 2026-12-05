@@ -27,6 +27,7 @@ from app.models.agent_run import AgentRun
 from app.models.tool import ToolInvocation, UserTool, UserToolVersion
 from app.schemas.tool import ToolCreateIn, ToolTestIn, ToolUpdateIn, ToolEnvironmentRetryIn, ToolCredentialRevokeIn
 from app.schemas.tool import ToolWriteContractVerifyIn
+from app.services.builtin_tool_catalog import list_builtin_tools
 from app.services.identity import audit
 from app.services.mcp_tools import discover_mcp_tools
 from app.services.mcp_access import can_access_tool
@@ -37,18 +38,6 @@ from app.services.user_tools import cancel_tool_runs, model_tool_name, tool_disp
 from app.services.tool_execution import ToolCapacityError, tool_execution_slot
 
 router = APIRouter(prefix="/tools", tags=["tools"])
-
-BUILTIN_TOOLS = (
-    ("list_text_artifacts", "列出当前用户可读的文本附件"),
-    ("read_text_artifact", "经审批读取当前用户的文本附件"),
-    ("list_session_artifacts", "列出本会话已生成的产物"),
-    ("read_generated_artifact", "读取本会话已生成的产物"),
-    ("read_workspace_delivery", "按需分页读取前序或引用成员的完整交付正文"),
-    ("create_text_artifact", "生成文本文件"),
-    ("create_document_artifact", "生成 DOCX 或 PDF"),
-    ("create_spreadsheet_artifact", "生成 XLSX"),
-    ("create_presentation_artifact", "生成 PPTX 演示文稿"),
-)
 
 
 async def _version(db: AsyncSession, tool: UserTool) -> UserToolVersion:
@@ -181,15 +170,7 @@ async def list_tool_catalog(actor: Admin = Depends(get_current_admin), db: Async
             .order_by(UserTool.id.desc()),
         )
     ).all()
-    builtins = [
-        {
-            "model_name": name,
-            "description": description,
-            "kind": "builtin",
-            "visibility": "builtin",
-        }
-        for name, description in BUILTIN_TOOLS
-    ]
+    builtins = list_builtin_tools()
     return api_response(
         data={
             "builtin": builtins,

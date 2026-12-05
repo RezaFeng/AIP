@@ -89,10 +89,16 @@ async def can_rewind_failed_run(db: AsyncSession, failed_run: AgentRun) -> bool:
     expected_audits = Counter()
     has_failed_report = False
     for name, ending in calls.values():
-        if name == "list_session_artifacts" or has_skills and name.startswith("skill:"):
+        if name == "list_session_files" or has_skills and name.startswith("skill:"):
             continue
-        # 历史/产物回读和知识检索只产生读取或检索审计；成功或明确失败均不会产生外部写副作用。
-        safe_reads = {"read_file", "read_generated_artifact", "read_workspace_delivery", "search_knowledge_base", "search_personal_memory"}
+        safe_reads = {
+            "read_file",
+            "read_session_file",
+            "read_workspace_delivery",
+            "search_knowledge_base",
+            "read_knowledge_context",
+            "search_personal_memory",
+        }
         if name in safe_reads and ending is not None:
             continue
         if name in read_tools and ending is not None:

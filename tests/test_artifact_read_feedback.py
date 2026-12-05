@@ -28,7 +28,7 @@ from app.models.base import Base
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.models.run_artifact_read import RunArtifactRead
-from app.services import message_attachments, worker_tools
+from app.services import message_attachments, session_files, worker_tools
 from app.services.artifact_store import save_upload
 from app.services.run_executor import execute_text_run
 from app.services.run_manager import create_run
@@ -49,7 +49,7 @@ class AttachmentReaderModel(FakeMessagesListChatModel):
             feedback = json.loads(failures[-1].content)
             assert feedback["error"] == "generated_artifact_unavailable"
             assert feedback["retryable"] is True
-            assert "参考文件内容" in feedback["message"] and "list_session_artifacts" in feedback["message"]
+            assert "参考文件内容" in feedback["message"] and "list_session_files" in feedback["message"]
             assert "UPLOAD-REFERENCE-CONTENT" not in failures[-1].content
         return await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
@@ -61,7 +61,7 @@ def test_uploaded_attachment_wrong_reader_can_recover(tmp_path: Path, monkeypatc
         """在隔离数据库与真实 worker 图中验证上传附件误读后的恢复及来源隔离。"""
         root = tmp_path / "artifacts"
         root.mkdir(mode=0o700)
-        for module in (message_attachments, worker_tools):
+        for module in (message_attachments, session_files, worker_tools):
             monkeypatch.setattr(module, "artifact_root", lambda: root)
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'reader.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -133,9 +133,9 @@ def test_uploaded_attachment_wrong_reader_can_recover(tmp_path: Path, monkeypatc
                         content="",
                         tool_calls=[
                             {
-                                "name": "read_generated_artifact",
+                                "name": "read_session_file",
                                 "args": {
-                                    "artifact_id": artifact.id,
+                                    "artifact_id": "nonexistent-session-file-id",
                                 },
                                 "id": "wrong-reader",
                             },

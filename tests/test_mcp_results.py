@@ -214,7 +214,6 @@ def test_result_api_expiry_integrity_cancellation_and_owner(tmp_path, monkeypatc
                         await result_reader_tool(context).ainvoke(
                             {
                                 "artifact_id": result["artifact_id"],
-                                "expected_sha256": result["sha256"],
                             }
                         )
                     assert (

@@ -467,3 +467,87 @@ async def load_document_processing_preview(db: AsyncSession, actor_id: int, know
         "has_more": len(rows) > limit,
         "next_after": rows[min(limit, len(rows)) - 1][0].position if rows else after,
     }
+
+
+async def read_knowledge_chunk_context(
+    sessions: async_sessionmaker[AsyncSession],
+    actor_id: int,
+    index_ids: list[int],
+    *,
+    chunk_id: int,
+    before: int = 1,
+    after: int = 1,
+    run_id: str | None = None,
+) -> dict:
+    """读取已授权命中片段同一文档版本的前后相邻片段并写入检索引用审计。"""
+    if type(chunk_id) is not int or chunk_id <= 0:
+        raise ValueError("chunk_id 须为正整数")
+    if type(before) is not int or type(after) is not int:
+        raise ValueError("before 和 after 须为整数")
+    bounded_before = max(0, min(before, 3))
+    bounded_after = max(0, min(after, 3))
+    started = time.monotonic()
+    async with sessions.begin() as db:
+        indices = await allowed_knowledge_indices(db, actor_id, index_ids)
+        by_index = {index.id: index for index in indices}
+        if not by_index:
+            raise ValueError("知识片段不存在或无权访问")
+        target_row = (
+            await db.execute(
+                select(KnowledgeChunk, KnowledgeDocumentVersion)
+                .join(KnowledgeDocumentVersion, KnowledgeDocumentVersion.id == KnowledgeChunk.document_version_id)
+                .join(KnowledgeDocument, KnowledgeDocument.id == KnowledgeChunk.document_id)
+                .where(
+                    KnowledgeChunk.id == chunk_id,
+                    KnowledgeChunk.index_id.in_(list(by_index)),
+                    KnowledgeDocument.is_deleted == 0,
+                    KnowledgeDocument.status == 1,
+                    KnowledgeDocumentVersion.is_deleted == 0,
+                    KnowledgeDocumentVersion.status == 1,
+                )
+            )
+        ).first()
+        if target_row is None:
+            raise ValueError("知识片段不存在或无权访问")
+        target_chunk, target_version = target_row
+        neighbor_rows = (
+            await db.scalars(
+                select(KnowledgeChunk)
+                .where(
+                    KnowledgeChunk.index_id == target_chunk.index_id,
+                    KnowledgeChunk.document_version_id == target_chunk.document_version_id,
+                    KnowledgeChunk.position >= max(0, target_chunk.position - bounded_before),
+                    KnowledgeChunk.position <= target_chunk.position + bounded_after,
+                )
+                .order_by(KnowledgeChunk.position)
+            )
+        ).all()
+        index = by_index[target_chunk.index_id]
+        chunks = [{**_citation(chunk, target_version, index), "position": chunk.position} for chunk in neighbor_rows]
+        byte_count = sum(len(chunk["content"].encode()) + len((chunk.get("knowledge_notes") or "").encode()) for chunk in chunks)
+        if run_id is not None:
+            from app.core.enums import RunState
+            from app.models.agent_run import AgentRun
+
+            run = await db.get(AgentRun, run_id)
+            if run is None or run.owner_id != actor_id or run.state != RunState.RUNNING:
+                raise CustomException(status_code=409, custom_code=10005, detail="运行已结束或授权已失效")
+            db.add(
+                KnowledgeRetrieval(
+                    run_id=run_id,
+                    owner_id=actor_id,
+                    query_hash=hashlib.sha256(f"context:{chunk_id}:{bounded_before}:{bounded_after}".encode()).hexdigest(),
+                    references=[{key: hit[key] for key in ("knowledge_base_id", "index_id", "chunk_id", "document_id", "document_version")} for hit in chunks],
+                    embedding_usage=[],
+                    hit_count=len(chunks),
+                    byte_count=byte_count,
+                    latency_ms=round((time.monotonic() - started) * 1000),
+                ),
+            )
+    return {
+        "target_chunk_id": chunk_id,
+        "document_id": target_chunk.document_id,
+        "filename": target_version.filename,
+        "chunks": chunks,
+        "untrusted_data": True,
+    }

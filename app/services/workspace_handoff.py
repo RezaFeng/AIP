@@ -28,7 +28,7 @@ MIN_HANDOFF_TOKEN_BUDGET = 2048
 MAX_HANDOFF_TOKEN_BUDGET = 24000
 MIN_STEP_TOKEN_SHARE = 512
 HANDOFF_ARTIFACT_GUIDANCE = (
-    "如工具可用，可用 list_session_artifacts 查找并用 read_generated_artifact 读取所引用文件；"
+    "如工具可用，可用 list_session_files 查找并用 read_session_file 读取所引用文件；"
     "若前序或参考交付因上下文预算折叠，可用 read_workspace_delivery 按 run_id 分页读取完整正文。"
 )
 

@@ -6,7 +6,7 @@ import { App as AntApp, Alert, Button, Drawer, Empty, Input, Modal, Popconfirm, 
 import { Code2, Plug, Wrench, FlaskConical, Pencil, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
 import {
   createUserTool, deleteUserTool, toolDisplayName, getUserTool, listToolCatalog, testUserTool, updateUserTool, retryToolEnvironment,
-  type DiscoveredTool, type ToolCatalog, type ToolDraft, type ToolApprovalMode, type UserTool,
+  type BuiltinTool, type DiscoveredTool, type ToolCatalog, type ToolDraft, type ToolApprovalMode, type UserTool,
 } from "./api";
 
 import McpConnections from "./McpConnections";
@@ -311,7 +311,8 @@ export default function Tools({ userId, section = "tools" }: { userId: number; s
 
   const filtered = catalog.user_tools.filter((item) => `${toolDisplayName(item)} ${item.name} ${item.description}`.toLowerCase().includes(query.trim().toLowerCase())
     && (kindFilter === "all" || item.kind === kindFilter) && (scope === "all" || (scope === "mine" ? item.owner_id === userId : item.owner_id !== userId)));
-  const builtins = catalog.builtin.filter((item) => `${item.model_name} ${item.description}`.toLowerCase().includes(query.trim().toLowerCase()));
+  const builtins = catalog.builtin.filter((item) => `${item.display_name || ""} ${item.model_name} ${item.description}`.toLowerCase().includes(query.trim().toLowerCase()));
+  const builtinTag = (item: BuiltinTool) => item.tier === "capability" ? <Tag color="blue">可选能力</Tag> : <Tag>系统自动</Tag>;
   const toolIcon = (item: UserTool) => item.kind === "mcp" ? <Plug size={20} /> : <Code2 size={20} />;
   const tags = (item: UserTool) => <><Tag>{item.visibility === "public" ? "公开" : "私有"}</Tag>
     <Tag color={item.enabled ? "success" : item.kind === "script" && !item.verified ? "warning" : "default"}>{item.enabled ? "已启用" : item.kind === "script" && !item.verified ? "待试运行" : "已停用"}</Tag>
@@ -349,8 +350,21 @@ export default function Tools({ userId, section = "tools" }: { userId: number; s
         : <ResourceCollection rowKey="model_name" items={builtins} loading={loading} loadedAt={loadedAt} error={error} onRetry={reload}
           clientPage={page} onClientPageChange={changePage}
           empty={<Empty description="没有匹配的内置工具" />}
-          columns={[{ title: "名称", dataIndex: "model_name" }, toolDescriptionColumn]}
-          renderCard={(item) => <ResourceCard icon={<Wrench size={20} />} title={item.model_name} description={item.description} tags={<Tag>系统内置</Tag>} />} />}
+          columns={[
+            {
+              title: "名称",
+              render: (_: unknown, item: BuiltinTool) => (
+                <span className="resource-title-cell">
+                  <Wrench size={16} />
+                  <strong>{item.display_name || item.model_name}</strong>
+                  <span className="resource-muted">{item.model_name}</span>
+                </span>
+              ),
+            },
+            toolDescriptionColumn,
+            { title: "级别", render: (_: unknown, item: BuiltinTool) => builtinTag(item) },
+          ]}
+          renderCard={(item) => <ResourceCard icon={<Wrench size={20} />} title={item.display_name || item.model_name} description={item.description} meta={item.model_name} tags={builtinTag(item)} />} />}
       <p className="resource-note">{callabilityNotice}脚本保存后需通过试运行才能启用。</p>
     </section>
   );
