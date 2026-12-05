@@ -131,28 +131,25 @@ const MessageHistory = memo(function MessageHistory({ items, pendingRunId, inspe
   </div>;
 });
 
-type WorkspaceTask = { agentId: number; sessionId: string; initial?: AgUiStream; onState: (runId: string, state: string) => void };
-
-export default function Sessions({ task }: { task?: WorkspaceTask }) {
+export default function Sessions() {
   const { message } = AntApp.useApp();
-  const { agentId: agentIdParam, sessionId: routeSessionId } = useParams();
-  const sessionId = task?.sessionId ?? routeSessionId;
-  const agentId = task?.agentId ?? Number(agentIdParam);
+  const { agentId: agentIdParam, sessionId } = useParams();
+  const agentId = Number(agentIdParam);
   const sessionViews = useSessionViews();
-  const viewKey = !task && sessionId ? `${agentId}/${sessionId}` : undefined;
+  const viewKey = sessionId ? `${agentId}/${sessionId}` : undefined;
   const navigate = useNavigate();
   const location = useLocation();
   const { params, page, update: updateDirectory, changePage } = useDirectoryParams();
   const directorySearch = sessionDirectoryParams(location.search).toString();
   const traceOrigin = useMemo(() => ({ sessionOrigin: location.state, sessionSearch: directorySearch }), [directorySearch, location.state]);
-  const targetRun = task ? null : params.get("run");
+  const targetRun = params.get("run");
   const anchoredLocation = useRef<string>();
   const screens = Grid.useBreakpoint();
   const isMobile = !screens.md;
   const inlineInspector = useMediaMatch("(min-width: 1180px)");
   const [inspectedSession, setInspectedSession] = useState<string>();
   const inspectorToggle = useRef<HTMLButtonElement>(null);
-  const inspectorOpen = !task && Boolean(sessionId && inspectedSession === sessionId);
+  const inspectorOpen = Boolean(sessionId && inspectedSession === sessionId);
   const basePath = `/agents/${agentId}/sessions`;
   const [agent, setAgent] = useState<Agent | SharedAgent | null>(null);
   const [agentError, setAgentError] = useState("");
@@ -171,8 +168,8 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
   const agentName = agent?.id === agentId && !agentError ? agent.name : undefined;
   const sessionTitle = sessionId && selected?.id === sessionId && !selectedError ? selected.title : undefined;
   usePageLocation({
-    title: task ? undefined : sessionId ? sessionTitle : agentName,
-    parentTitle: !task && sessionId ? agentName : undefined,
+    title: sessionId ? sessionTitle : agentName,
+    parentTitle: sessionId ? agentName : undefined,
   });
   const directoryHref = agentDirectoryHref(location.state);
   const playgroundEntry = playgroundEntryHref(location.state);
@@ -210,7 +207,6 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
   const [submitting, setSubmitting] = useState(false);
   const pendingStream = useRef<AgUiStream | null>(null);
   const terminalStream = useRef<() => void>();
-  const consumedWorkspaceStream = useRef<AgUiStream>();
   const mounted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const pendingResume = useRef<RunAgentInput | null>(null);
@@ -350,13 +346,13 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
   }, [agentId, clearAgentViews]);
 
   useEffect(() => {
-    if (task || search === query) return;
+    if (search === query) return;
     const timer = window.setTimeout(() => setSearch(query), 300);
     return () => window.clearTimeout(timer);
-  }, [query, search, task]);
+  }, [query, search]);
 
   useEffect(() => {
-    if (task || !Number.isInteger(agentId) || agentId <= 0 || !agent || search !== query) return;
+    if (!Number.isInteger(agentId) || agentId <= 0 || !agent || search !== query) return;
     let active = true;
     setDirectoryLoading(true);
     setDirectoryError("");
@@ -366,18 +362,18 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
       else setDirectoryError(errorText(failure));
     }).finally(() => { if (active) setDirectoryLoading(false); });
     return () => { active = false; };
-  }, [agentId, agent, page, archived, query, search, revision, task]);
+  }, [agentId, agent, page, archived, query, search, revision]);
 
   useEffect(() => {
-    if (task || !sessionId || params.has("archive") || selected?.id !== sessionId || !selected.archived) return;
+    if (!sessionId || params.has("archive") || selected?.id !== sessionId || !selected.archived) return;
     updateDirectory({ archive: 1 });
-  }, [params, selected, sessionId, task, updateDirectory]);
+  }, [params, selected, sessionId, updateDirectory]);
 
   useEffect(() => {
-    if (task || directoryLoading || directoryError || search !== query || directory.page !== page || directory.items.length) return;
+    if (directoryLoading || directoryError || search !== query || directory.page !== page || directory.items.length) return;
     const lastPage = Math.max(1, Math.ceil(directory.total / directory.page_size));
     if (page > lastPage) changePage(lastPage, true);
-  }, [changePage, directory, directoryError, directoryLoading, page, query, search, task]);
+  }, [changePage, directory, directoryError, directoryLoading, page, query, search]);
 
   useEffect(() => {
     if (!sessionId || !agent) { setSelected(null); setSelectedError(""); return; }
@@ -536,13 +532,8 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
     let state = emptyProcess();
     setStreamText(null);
     setProcess({ runId, state });
-    const workspaceStream = task?.initial;
-    let initial = pendingStream.current?.runId === runId ? pendingStream.current : undefined;
+    const initial = pendingStream.current?.runId === runId ? pendingStream.current : undefined;
     if (initial) pendingStream.current = null;
-    else if (workspaceStream?.runId === runId && consumedWorkspaceStream.current !== workspaceStream && !workspaceStream.response.body?.locked) {
-      initial = workspaceStream;
-      consumedWorkspaceStream.current = workspaceStream;
-    }
     const stop = observeProcess(runId, {
       onFrame: (frame, replay) => {
         state = reduceProcess(state, frame);
@@ -598,17 +589,6 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
 
   const currentRun = activeRun || lastRun;
   const currentProcess = process?.runId === currentRun?.id ? process?.state : undefined;
-  useEffect(() => {
-    const initial = task?.initial;
-    if (initial && currentRun?.id === initial.runId && terminalStates.has(currentRun.state) && consumedWorkspaceStream.current !== initial) {
-      consumedWorkspaceStream.current = initial;
-      void initial.response.body?.cancel().catch(() => undefined);
-    }
-  }, [task?.initial, currentRun?.id, currentRun?.state]);
-  const reportState = task?.onState;
-  useEffect(() => {
-    if (currentRun) reportState?.(currentRun.id, currentRun.state);
-  }, [currentRun?.id, currentRun?.state, reportState]);
 
   const persistedAnswer = (runId: string) => messages.some(item => item.run_id === runId
     && (item.role === "assistant" || Boolean(item.partial_content)));
@@ -898,7 +878,7 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
             <div className="sessions-history-content" ref={historyContentRef}>
             {isMobile && directoryError && <Alert className="sessions-alert" type="error" showIcon message={directoryError} action={<Button size="small" onClick={refresh}>重试</Button>} />}
             {messagesError && <Alert className="sessions-alert" type="error" showIcon message={messagesError} action={<Button size="small" onClick={() => setMessageRevision((value) => value + 1)}>重试</Button>} />}
-            {messagesLoading && !messages.length && !preview ? <Skeleton active paragraph={{ rows: 4 }} /> : messages.length ? <MessageHistory onBranch={task ? undefined : branchFrom} items={messages} pendingRunId={pendingRunId} inspectedRunId={inspectorOpen ? currentRun?.id : undefined} streamCache={streamCache} ownedAgent={agent && "system_prompt" in agent ? agent.id : undefined} traceOrigin={task ? undefined : traceOrigin} /> : !preview && !activeRun ? <div className="sessions-history-empty"><Empty description={agent?.welcome_message || "暂无消息"} /></div> : null}
+            {messagesLoading && !messages.length && !preview ? <Skeleton active paragraph={{ rows: 4 }} /> : messages.length ? <MessageHistory onBranch={branchFrom} items={messages} pendingRunId={pendingRunId} inspectedRunId={inspectorOpen ? currentRun?.id : undefined} streamCache={streamCache} ownedAgent={agent && "system_prompt" in agent ? agent.id : undefined} traceOrigin={traceOrigin} /> : !preview && !activeRun ? <div className="sessions-history-empty"><Empty description={agent?.welcome_message || "暂无消息"} /></div> : null}
             {pendingRunId && <div className="sessions-messages"><div className="session-message session-message-assistant" data-stream-run={pendingRunId}><div className="session-message-avatar"><Bot size={18} /></div><div className="session-message-main"><div className="session-message-meta"><strong>Agent</strong>{(currentRun?.model_id ?? selected.model_id) && <span className="session-message-model">{models.find(item => item.id === (currentRun?.model_id ?? selected.model_id))?.display_name || `模型 #${currentRun?.model_id ?? selected.model_id}`}</span>}</div><PartialRunNotice state={currentRun?.state} failureCode={currentRun?.failure_code} />{!inspectorOpen && <RunActivity key={pendingRunId} runId={pendingRunId} state={process?.runId === pendingRunId ? process.state : emptyProcess()} active={activeRun?.id === pendingRunId} onProgress={followContent} />}{preview?.text && <><div className="session-message-content">{activeRun?.id === preview.runId ? <StreamingMessage key={preview.runId} runId={preview.runId} text={preview.text} onProgress={visible => { streamCache.current = { runId: preview.runId, text: visible }; followContent(); }} /> : <MessageContent text={preview.text} runId={preview.runId} />}</div><MessageActions text={preview.text} copyLabel="复制当前回复" /></>}<RunMetrics run={currentRun} active={activeRun?.id === pendingRunId} /></div></div></div>}
             <div className="sessions-message-details">
               {activeRun?.state === "waiting_for_approval" && <RunApproval key={activeRun.id} runId={activeRun.id}
@@ -916,13 +896,8 @@ export default function Sessions({ task }: { task?: WorkspaceTask }) {
             </div>
             </div>
           </div>
-          {!task && !following && <div className="sessions-jump"><Button icon={<ArrowDown size={16} />} onClick={followLatest}>回到最新消息</Button></div>}
+          {!following && <div className="sessions-jump"><Button icon={<ArrowDown size={16} />} onClick={followLatest}>回到最新消息</Button></div>}
   </>;
-
-  if (task) {
-    const failure = agentError || selectedError;
-    return failure ? <Alert type="error" showIcon message={failure} /> : history || <Spin aria-label="加载任务" />;
-  }
 
   const closeInspector = () => {
     setInspectedSession(undefined);

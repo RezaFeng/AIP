@@ -636,7 +636,25 @@ export const getAgUiThread = (agentId: number, sessionId: string, signal?: Abort
 
 /** Submit exactly one protocol attempt. Network retries reuse the original input and IDs. */
 export const openAgUiRun = (agentId: number, input: RunAgentInput) => openAgUiStream(`/agents/${agentId}/ag-ui`, input);
-export const openWorkspaceRun = (input: RunAgentInput) => openAgUiStream(`/workspace/threads/${encodeURIComponent(input.threadId)}/ag-ui`, input);
+
+export const issueWorkspaceStreamTicket = (threadId: string): Promise<{ expires_in: number }> =>
+  request(`/workspace/threads/${encodeURIComponent(threadId)}/stream-ticket`, { method: "POST" });
+
+export const workspaceStreamUrl = (threadId: string, after: number, runCursors: Record<string, number>): string => {
+  const query = new URLSearchParams({ after: String(after) });
+  if (Object.keys(runCursors).length) query.set("run_cursors", JSON.stringify(runCursors));
+  return `${API_ROOT}/workspace/threads/${encodeURIComponent(threadId)}/stream?${query}`;
+};
+
+export const approveWorkspaceRun = (
+  threadId: string,
+  runId: string,
+  body: { approval_id: string; decision: ApprovalDecision; decisions?: ApprovalActionDecision[]; scope?: SessionApprovalScope },
+): Promise<void> =>
+  request(`/workspace/threads/${encodeURIComponent(threadId)}/runs/${encodeURIComponent(runId)}/approval`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
 
 async function openAgUiStream(path: string, input: RunAgentInput): Promise<AgUiStream> {
   const response = await authorizedFetch(path, {

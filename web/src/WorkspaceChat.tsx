@@ -2,8 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { App as AntApp, Alert, Button, Checkbox, Dropdown, Empty, Input, Modal, Select, Space, Spin, Tabs, Tag, Tooltip } from "antd";
 import { Archive, ArrowLeft, ChevronDown, ChevronRight, History, MessageSquareText, MoreHorizontal, Pencil, Plus, RotateCcw, SendHorizontal, Trash2 } from "lucide-react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import type { RunAgentInput } from "@ag-ui/core";
-import { ApiError, openWorkspaceRun, request, type AgUiStream } from "./api";
+import { emptyProcess, reduceProcess, type ProcessState } from "./ag-ui";
+import { ApiError, request, type SessionRun } from "./api";
 import { createClientId } from "./browser-compat";
 import ChatAttachments, { type ChatFile } from "./components/ChatAttachments";
 import ConversationInput from "./components/ConversationInput";
@@ -11,11 +11,11 @@ import ModelSelector from "./components/ModelSelector";
 import SkillMountPicker from "./components/SkillMountPicker";
 import { isNearConversationEnd, scrollToConversationEnd } from "./components/conversation-scroll";
 import { MessageContent } from "./components/MessageContent";
-import { pollVisible, terminalRunStates } from "./run-diagnostics";
-import Sessions from "./Sessions";
-import WorkspaceModelReply from "./components/WorkspaceModelReply";
+import WorkspaceRunCard from "./components/WorkspaceRunCard";
 import { usePageLocation } from "./layout/page-location";
+import { mergeRunSnapshot, terminalRunStates } from "./run-diagnostics";
 import { positiveInteger, workspaceHistoryHref, workspaceRunHref } from "./runs/run-view";
+import { observeWorkspaceThread } from "./workspace-stream";
 import "./styles/sessions.css";
 
 type Thread = { id: string; title: string; version: number; archived: boolean; model_id: number | null };
@@ -33,6 +33,7 @@ type Coordination = {
   summary?: { answer: string; sources: SummarySource[]; missing: SummarySource[]; followup_reason?: string };
 };
 type Snapshot = Thread & {
+  event_seq: number;
   turns: Turn[]; coordination: Record<string, Coordination>;
   workflows?: Record<number, { id: number; name: string; version: number; steps: number }>;
   active_turn: number | null; continuable_turns: number[];
@@ -40,6 +41,19 @@ type Snapshot = Thread & {
   cursor: string; before_turn: number | null; next_before: number | null; page_turns: number[];
 };
 type SnapshotReply = Snapshot | { cursor: string; unchanged: true };
+type DispatchPayload = {
+  mode: Mode;
+  request_id: string;
+  expected_version: number;
+  message: string;
+  agent_id?: number;
+  artifact_ids: string[];
+  context_artifact_ids: string[];
+  member_ids?: number[];
+  consult_all?: boolean;
+  resume_turn?: number;
+  skill_ids?: number[];
+};
 type DispatchResult = { question?: string; turn?: number; focus_turn?: number; notice?: string };
 type Member = { id: number; name: string; description?: string };
 type WorkspaceModel = { id: number; display_name: string; provider_name: string; verified_capabilities: string[] };
@@ -83,12 +97,17 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
   const [loadError, setLoadError] = useState("");
   const [membersError, setMembersError] = useState("");
   const [revision, refresh] = useState(0);
-  const [retry, setRetry] = useState<RunAgentInput>();
+  const [retry, setRetry] = useState<DispatchPayload>();
   const [editing, setEditing] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [title, setTitle] = useState("");
   const [mutating, setMutating] = useState(false);
-  const connection = useRef<AgUiStream>();
+  const [streamRequested, setStreamRequested] = useState(false);
+  const [runProcesses, setRunProcesses] = useState<Record<string, ProcessState>>({});
+  const [runSnapshots, setRunSnapshots] = useState<Record<string, SessionRun>>({});
+  const [runResourceRev, setRunResourceRev] = useState<Record<string, number>>({});
+  const [deniedRuns, setDeniedRuns] = useState<Record<string, boolean>>({});
+  const latestEventSeq = useRef(0);
   const [expanded, setExpanded] = useState<number[]>(() => linkedTurn ? [linkedTurn] : []);
   const scroll = useRef<HTMLDivElement>(null);
   const messages = useRef<HTMLDivElement>(null);
@@ -101,11 +120,14 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
     observer.observe(messages.current);
     return () => observer.disconnect();
   }, []);
-  const reportState = useCallback((runId: string, state: string) => {
+  const reportState = useCallback((runId: string, state: string, nextFailureCode?: string | null) => {
     setSnapshot(previous => {
       const turn = previous?.turns.find(item => item.run_id === runId);
-      if (!previous || !turn || turn.state === state || terminalRunStates.has(turn.state)) return previous;
-      return { ...previous, turns: previous.turns.map(item => item === turn ? { ...item, state } : item) };
+      if (!previous || !turn || (turn.state === state && nextFailureCode === undefined) || terminalRunStates.has(turn.state)) return previous;
+      return {
+        ...previous,
+        turns: previous.turns.map(item => item === turn ? { ...item, state, failure_code: nextFailureCode ?? item.failure_code } : item),
+      };
     });
   }, []);
   const active = useRef(false);
@@ -117,10 +139,17 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
     active.current = true;
     return () => {
       active.current = false;
-      const body = connection.current?.response.body;
-      if (body && !body.locked) void body.cancel().catch(() => undefined);
     };
   }, []);
+
+  useEffect(() => {
+    setRunProcesses({});
+    setRunSnapshots({});
+    setRunResourceRev({});
+    setDeniedRuns({});
+    setStreamRequested(false);
+    latestEventSeq.current = 0;
+  }, [id]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -141,35 +170,96 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
   }, [revision, mode]);
 
   useEffect(() => {
-    const poll = pollVisible(async signal => {
-      try {
-        const query = new URLSearchParams({ limit: "20" });
-        if (beforeTurn !== null) query.set("before_turn", String(beforeTurn));
-        const saved = pageCursor.current;
-        if (saved?.before === beforeTurn) query.set("cursor", saved.cursor);
-        const next = await request<SnapshotReply>(`${path}?${query}`, { signal });
-        if (!signal.aborted && !submitting.current && !changing.current) {
-          if (!("unchanged" in next)) {
-            pageCursor.current = { before: beforeTurn, cursor: next.cursor };
-            setSnapshot(old => old && old.version > next.version ? old : next);
-          }
-          setLoadError("");
-        }
-      } catch (e) {
-        if (!signal.aborted) {
-          setLoadError(failureText(e));
-          if (e instanceof ApiError && [401, 403, 404].includes(e.status)) {
-            pageCursor.current = undefined;
-            setSnapshot(undefined);
-          }
-        }
+    const controller = new AbortController();
+    const query = new URLSearchParams({ limit: "20" });
+    if (beforeTurn !== null) query.set("before_turn", String(beforeTurn));
+    const saved = pageCursor.current;
+    if (saved?.before === beforeTurn) query.set("cursor", saved.cursor);
+    request<SnapshotReply>(`${path}?${query}`, { signal: controller.signal }).then(next => {
+      if (controller.signal.aborted || submitting.current || changing.current) return;
+      if (!("unchanged" in next)) {
+        pageCursor.current = { before: beforeTurn, cursor: next.cursor };
+        latestEventSeq.current = Math.max(latestEventSeq.current, next.event_seq ?? 0);
+        setSnapshot(old => old && old.version > next.version ? old : next);
       }
-    }, 5000);
-    return poll.stop;
+      setLoadError("");
+    }).catch(e => {
+      if (controller.signal.aborted) return;
+      setLoadError(failureText(e));
+      if (e instanceof ApiError && [401, 403, 404].includes(e.status)) {
+        pageCursor.current = undefined;
+        setSnapshot(undefined);
+      }
+    });
+    return () => controller.abort();
   }, [path, revision, beforeTurn]);
+
+  useEffect(() => {
+    const resync = () => {
+      if (!document.hidden && !submitting.current && !changing.current) refresh(n => n + 1);
+    };
+    window.addEventListener("focus", resync);
+    document.addEventListener("visibilitychange", resync);
+    return () => {
+      window.removeEventListener("focus", resync);
+      document.removeEventListener("visibilitychange", resync);
+    };
+  }, [path]);
 
   const running = snapshot && (snapshot.active_turn != null || snapshot.turns.some(turn => !terminalRunStates.has(turn.state))
     || Object.values(snapshot.coordination).some(item => item.state === "pending"));
+  const streamActive = Boolean(running || streamRequested);
+
+  useEffect(() => {
+    if (!streamActive) return;
+    return observeWorkspaceThread(id, {
+      getInitialAfter: () => latestEventSeq.current,
+      onThreadEvent: event => {
+        latestEventSeq.current = Math.max(latestEventSeq.current, event.sequence);
+        if (event.event_type === "thread_updated") onChanged();
+        if (["turn_created", "followup_dispatched", "coordination_completed", "turn_cancelled", "thread_updated"].includes(event.event_type)) {
+          refresh(n => n + 1);
+        }
+      },
+      onRunFrame: (runId, frame) => {
+        setRunProcesses(previous => {
+          const base = previous[runId] ?? emptyProcess();
+          try {
+            const next = reduceProcess(base, frame);
+            return next === base ? previous : { ...previous, [runId]: next };
+          } catch {
+            return previous;
+          }
+        });
+      },
+      onRunState: (runId, incoming) => {
+        setRunSnapshots(previous => {
+          const existing = previous[runId];
+          const merged = existing ? mergeRunSnapshot(existing, incoming) : incoming;
+          return merged === existing ? previous : { ...previous, [runId]: merged };
+        });
+        reportState(runId, incoming.state, incoming.failure_code);
+        if (terminalRunStates.has(incoming.state)) refresh(n => n + 1);
+      },
+      onRunResource: runId => {
+        setRunResourceRev(previous => ({ ...previous, [runId]: (previous[runId] ?? 0) + 1 }));
+      },
+      onRunDenied: runId => {
+        setDeniedRuns(previous => ({ ...previous, [runId]: true }));
+        refresh(n => n + 1);
+      },
+      onIdle: eventSeq => {
+        latestEventSeq.current = Math.max(latestEventSeq.current, eventSeq);
+        setStreamRequested(false);
+        refresh(n => n + 1);
+      },
+      onReconnect: () => refresh(n => n + 1),
+      onDenied: () => {
+        setStreamRequested(false);
+        setLoadError("主对话不可访问或认证已失效");
+      },
+    }, true);
+  }, [id, streamActive, onChanged, reportState]);
   const chosen = members.find(item => item.id === member);
   const continuing = !files.length && isContinue(content);
   const queryingCatalog = !files.length && catalogRequests.some(pattern => pattern.test(content.normalize("NFKC").toLowerCase().replace(/\s/g, "").replace(/[?!.。！]+$/, "")));
@@ -215,6 +305,7 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
     setStopping(turn);
     try {
       await request(`${path}/turns/${turn}/cancel`, { method: "POST" });
+      setStreamRequested(true);
       refresh(value => value + 1);
     } catch (e) {
       message.error(failureText(e));
@@ -256,17 +347,17 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
     if (!snapshot || snapshot.archived || submitting.current || changing.current
         || (resumeTurn === undefined && !ready && !retry)) return;
     const command = resumeTurn !== undefined || continuing || queryingCatalog;
-    const input: RunAgentInput = retry ?? {
-      threadId: id, runId: createClientId(), protocolVersion: "1.0", tools: [], context: [],
-      messages: [{ id: createClientId(), role: "user", content: resumeTurn === undefined ? content.trim() : "继续执行" }],
-      forwardedProps: {
-        ...(command ? { mode: "auto", resume_turn: resumeTurn } : mode === "manual" ? { agent_id: member } : { mode }),
-        expected_thread_version: snapshot.version,
-        ...(!command && mode === "collaborate" ? { member_ids: scope, consult_all: consultAll } : {}),
-        artifact_ids: command ? [] : files.flatMap(item => item.artifact ? [item.artifact.id] : []),
-        context_artifact_ids: command ? [] : files.flatMap(item => item.context && item.artifact ? [item.artifact.id] : []),
-        ...(!command && tempSkillIds.length ? { skill_ids: tempSkillIds } : {}),
-      },
+    const payload: DispatchPayload = retry ?? {
+      mode: command ? "auto" : mode,
+      request_id: createClientId(),
+      expected_version: snapshot.version,
+      message: resumeTurn === undefined ? content.trim() : "继续执行",
+      ...( !command && mode === "manual" ? { agent_id: member } : {} ),
+      ...( !command && mode === "collaborate" ? { member_ids: scope, consult_all: consultAll } : {} ),
+      ...( command && resumeTurn !== undefined ? { resume_turn: resumeTurn } : {} ),
+      artifact_ids: command ? [] : files.flatMap(item => item.artifact ? [item.artifact.id] : []),
+      context_artifact_ids: command ? [] : files.flatMap(item => item.context && item.artifact ? [item.artifact.id] : []),
+      ...( !command && tempSkillIds.length ? { skill_ids: tempSkillIds } : {} ),
     };
     submitting.current = true;
     setSending(true);
@@ -274,33 +365,23 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
     setError("");
     setQuestion("");
     try {
-      const props = input.forwardedProps;
-      if (props.agent_id !== undefined) {
-        const stream = await openWorkspaceRun(input);
-        if (!active.current) { await stream.response.body?.cancel(); return; }
-        connection.current = stream;
-      } else {
-        const result = await request<DispatchResult>(`${path}/dispatch`, {
-          method: "POST", body: JSON.stringify({
-            mode: props.mode, request_id: input.runId, message: input.messages[0].content, expected_version: props.expected_thread_version,
-            artifact_ids: props.artifact_ids, context_artifact_ids: props.context_artifact_ids,
-            member_ids: props.member_ids, consult_all: props.consult_all, resume_turn: props.resume_turn,
-            ...(tempSkillIds.length ? { skill_ids: tempSkillIds } : {}),
-          }),
-        });
-        if (!active.current) return;
-        setQuestion(result.question || result.notice || "");
-        if (result.question) { setRetry(undefined); return; }
-        if (result.focus_turn !== undefined) {
-          const turn = result.focus_turn;
-          follow.current = false;
-          setExpanded(items => items.includes(turn) ? items : [...items, turn]);
-          setFocusTurn(turn);
-        }
+      const result = await request<DispatchResult>(`${path}/dispatch`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      if (!active.current) return;
+      setQuestion(result.question || result.notice || "");
+      if (result.question) { setRetry(undefined); return; }
+      if (result.focus_turn !== undefined) {
+        const turn = result.focus_turn;
+        follow.current = false;
+        setExpanded(items => items.includes(turn) ? items : [...items, turn]);
+        setFocusTurn(turn);
       }
+      if (result.turn !== undefined) setStreamRequested(true);
       setRetry(undefined);
       setPageHistory([]);
-      if (props.resume_turn === undefined) {
+      if (payload.resume_turn === undefined) {
         setContent("");
         setFiles([]);
         setTempSkillIds([]);
@@ -310,7 +391,7 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
     } catch (e) {
       if (active.current) {
         setError(failureText(e));
-        setRetry(e instanceof ApiError && e.status >= 400 && e.status < 500 ? undefined : input);
+        setRetry(e instanceof ApiError && e.status >= 400 && e.status < 500 ? undefined : payload);
         refresh(value => value + 1);
       }
     } finally {
@@ -415,9 +496,14 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
                     {turn.name}{turn.mode && <small> · {turn.title}</small>}</h3>
                   {turn.state === "queued" && turn.waiting_for_predecessor ? <p className="workspace-step-status">等待前序步骤完成</p>
                     : turn.failure_code === "workspace_dependency_failed" ? <p className="workspace-step-status">前序步骤未成功，本步骤已跳过</p>
-                    : <Sessions task={{ agentId: turn.agent_id, sessionId: turn.session_id, onState: reportState,
-                      initial: connection.current?.runId === turn.run_id ? connection.current : undefined }} />}
-                </> : <WorkspaceModelReply runId={turn.run_id} path={path} modelName={turn.name} state={turn.state} onState={reportState} />}
+                    : <WorkspaceRunCard threadId={id} runId={turn.run_id} kind="member" name={turn.name} state={turn.state}
+                      failureCode={turn.failure_code} process={runProcesses[turn.run_id]} run={runSnapshots[turn.run_id]}
+                      resourceRevision={runResourceRev[turn.run_id]} denied={Boolean(deniedRuns[turn.run_id])}
+                      onState={reportState} onApproved={() => { setStreamRequested(true); refresh(n => n + 1); }} />}
+                </> : <WorkspaceRunCard threadId={id} runId={turn.run_id} kind="model" name={turn.name} state={turn.state}
+                  failureCode={turn.failure_code} process={runProcesses[turn.run_id]} run={runSnapshots[turn.run_id]}
+                  resourceRevision={runResourceRev[turn.run_id]} denied={Boolean(deniedRuns[turn.run_id])}
+                  onState={reportState} onApproved={() => { setStreamRequested(true); refresh(n => n + 1); }} />}
               </div>)}
               {summary && <section className="workspace-round-result" aria-label="本轮汇总">
                 <strong>本轮汇总</strong>

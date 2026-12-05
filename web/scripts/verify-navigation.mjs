@@ -61,7 +61,7 @@ async function fixture(page, role) {
     if (path === `/agents/11/ag-ui/threads/${session.id}`) return send({ threadId: session.id, version: 1, messages: [], messageDetails: {} });
     if (path === "/workspace/threads") return send({ items: [thread], next_cursor: null });
     if (path === `/workspace/threads/${thread.id}`) return send({
-      ...thread, turns: [], coordination: {}, active_turn: null, continuable_turns: [], resumed_from: {}, uncovered: {},
+      ...thread, event_seq: 0, turns: [], coordination: {}, active_turn: null, continuable_turns: [], resumed_from: {}, uncovered: {},
       cursor: "fixture", before_turn: null, next_before: null, page_turns: [],
     });
     if (path === "/knowledge-bases") return send(paging([knowledge]));
