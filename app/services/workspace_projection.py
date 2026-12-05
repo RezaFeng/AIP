@@ -678,7 +678,8 @@ async def workspace_snapshot(
                 answer=summary["answer"] if len(sources) == len(summary["sources"]) and len(missing) == len(summary["missing"]) else "",
                 sources=sources,
                 missing=missing,
-                reconciliation=[item for item in summary.get("reconciliation", []) if item["run_id"] in allowed],
+                citations=[item for item in summary.get("citations", []) if item["run_id"] in allowed],
+                rejected_citations=summary.get("rejected_citations", 0),
                 followup_reason=summary.get("followup_reason") if followup else None,
             )
         data["coordination"][dispatch.turn] = dict(

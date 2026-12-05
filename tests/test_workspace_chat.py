@@ -130,45 +130,6 @@ def test_workspace_budget_allows_exact_sqlite_cost_boundary(tmp_path, monkeypatc
     asyncio.run(exercise())
 
 
-def test_workspace_summary_rejects_invented_amount_and_recalculates_matching_records():
-    """来源编号无法为虚构金额背书，差额仅由匹配期间与口径的来源计算。"""
-    from langchain_core.messages import AIMessage
-
-    from app.services.workspace_coordination import summarize_workspace
-
-    class Summary:
-        """模拟带真实来源编号的虚构摘录。"""
-
-        async def ainvoke(self, _messages):
-            """提供超出原文的金额。"""
-            return AIMessage(content='[{"source":1,"quote":"合计 500 元。"}]')
-
-    sources = [
-        {"name": "验收｜销售台账", "answer": "对账项 | 已收收入 | 2026-11 | CNY | 已入账 | 12480"},
-        {"answer": "2026-11 已收收入（财务台账原值） | 已收收入 | 2026-11 | CNY | 已入账 | 12300"},
-        {"answer": "对账项 | 已收收入 | 2026-10 | CNY | 已入账 | 50"},
-    ]
-    answer = asyncio.run(summarize_workspace(Summary(), "核对账务", sources, []))
-    assert "差额 180" in answer and "待核实" in answer and "500" not in answer
-    sources[1] = {
-        "name": "验收｜财务台账",
-        "answer": "\n".join([
-            '{"metric":"已收收入","period":"2026-11","unit":"CNY","scope":"已入账","value":12480,"source":"销售台账"}',
-            '{"metric":"已收收入","period":"2026-11","unit":"CNY","scope":"已入账","value":12300,"source":"财务台账"}',
-        ]),
-    }
-    answer = asyncio.run(summarize_workspace(Summary(), "核对账务", sources, []))
-    assert "差额 180" in answer and "待核实" in answer
-    sources[1]["name"] = "验收｜未明确负责的台账"
-    answer = asyncio.run(summarize_workspace(Summary(), "核对账务", sources, []))
-    assert "差额 180" not in answer and "待核实" in answer
-    sources[1]["name"] = "验收｜财务台账"
-    sources[2]["agent_id"] = 2
-    sources.append({"agent_id": 1, "kind": "evidence", "answer": "对账项 | 已收收入 | 2026-10 | CNY | 已入账 | 50"})
-    answer = asyncio.run(summarize_workspace(Summary(), "核对账务", sources, []))
-    assert "差额 180" in answer and "差额 0" not in answer
-
-
 def task(thread_id: str, version: int = 1) -> dict:
     """构造可重放的指定成员发言。"""
     body = request_body(text="生成本月销售报表")
@@ -794,7 +755,7 @@ def test_worker_coordinates_independent_workspace_turns_concurrently(tmp_path, m
                 """在汇总调用边界暂停，并为每轮提供独立应答。"""
                 arrived.put_nowait(request)
                 await release[request].wait()
-                return f"汇总 {request}"
+                return {"answer": f"汇总 {request}", "citations": [], "rejected_citations": 0}
 
             monkeypatch.setattr(workspace_coordination, "summarize_workspace", summarize)
             monkeypatch.setattr(worker_module, "AsyncSessionLocal", sessions)
@@ -849,7 +810,7 @@ def test_workspace_evidence_and_review_are_durable(tmp_path, monkeypatch):
         async def ainvoke(self, messages):
             """确认补证和复核的实际交付进入汇总。"""
             assert "凭据 R17" in messages[-1].content and "差额核实为 20" in messages[-1].content
-            return AIMessage(content='[{"source":4,"quote":"差额核实为 20。"}]')
+            return AIMessage(content='{"synthesis":"核实确认。","citations":["S4-1"]}')
 
     monkeypatch.setattr("app.api.v1.workspace_chat.plan_workspace_tasks", plan)
     monkeypatch.setattr(workspace_coordination, "build_chat_model", lambda *args, **kwargs: Summary())

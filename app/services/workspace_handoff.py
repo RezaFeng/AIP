@@ -21,12 +21,6 @@ from app.services.prompt_assembly import UntrustedDocument, wrap_untrusted_docum
 
 MAX_HANDOFF_CHARACTERS_PER_STEP = 16384
 HANDOFF_ARTIFACT_GUIDANCE = "如工具可用，可用 list_session_artifacts 查找所引用的文件，并用 read_generated_artifact 读取。"
-RECONCILIATION_INSTRUCTION = (
-    '如需对账，每个由你负责且有证据的原值单独一行 JSON，字段为 '
-    'metric（指标）、period（期间）、unit（币种或单位）、scope（口径）、value（原值）。'
-    'value 只填不含千分位的数字，source 填该原值的台账名或凭证。'
-    '结构化记录只交付本成员负责的原值。其他成员的原值、差额、估值和缺项只可在说明里描述。'
-)
 
 
 class WorkspaceHandoffUnavailable(ValueError):
@@ -236,8 +230,6 @@ async def workspace_assignment_context(db: AsyncSession, run: AgentRun) -> tuple
         guidance_parts.append("请注明未取得的产物和未实际执行的验证。")
     if dispatch.allow_followup:
         guidance_parts.append("确需另一成员的具体证据时，若补证工具可用，请用它提出问题，并继续交付已核实结果。")
-    if multiple:
-        guidance_parts.append(RECONCILIATION_INSTRUCTION)
     return [doc], "\n".join(guidance_parts)
 
 
