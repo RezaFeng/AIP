@@ -5,13 +5,15 @@
 
 """从持久化队列中发现并执行一个待处理运行。"""
 
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from pathlib import Path
+from typing import Protocol
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
+from sqlalchemy.sql import ColumnElement
 
 from app.core.enums import ApprovalState, RunState
 from app.models.admin import Admin
@@ -52,6 +54,150 @@ async def resolve_stored_model(db: AsyncSession, run: AgentRun, *, output_cap: i
     )
 
 
+class SchedulingPolicy(Protocol):
+    """队列调度策略协议，提供领取时需排除的运行谓词。"""
+
+    def blocked_predicate(self) -> ColumnElement[bool]:
+        """返回当前策略下应暂缓领取的 SQL 过滤条件。"""
+        ...
+
+
+class RunQueue(Protocol):
+    """持久化或可扩展运行队列的批量领取接口。"""
+
+    async def claim_batch(
+        self,
+        limit: int,
+        *,
+        include_approved: bool,
+        mcp_worker_id: str | None = None,
+        exclude_ids: Collection[str] = (),
+    ) -> list[tuple[str, RunState]]:
+        """批量检索按创建时间排序的可领取运行。"""
+        ...
+
+
+class DatabaseRunQueue:
+    """基于数据库复合索引的 RunQueue 实现，支持可插拔调度策略。"""
+
+    def __init__(
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        *,
+        policies: Sequence[SchedulingPolicy] | None = None,
+    ) -> None:
+        """绑定会话工厂与可选调度策略集合，未显式传入时读取全局调度钩子。"""
+        self._sessions = sessions
+        self._policies = tuple(policies) if policies is not None else None
+
+    def _blocked_predicates(self) -> tuple[ColumnElement[bool], ...]:
+        """解析当前生效的调度阻塞谓词。"""
+        if self._policies is not None:
+            return tuple(policy.blocked_predicate() for policy in self._policies)
+        return tuple(blocked_filter() for blocked_filter in iter_run_dispatch_filters())
+
+    @staticmethod
+    def _supports_skip_locked(db: AsyncSession) -> bool:
+        """判断当前数据库连接方言是否支持 FOR UPDATE SKIP LOCKED。"""
+        bind = db.get_bind()
+        dialect = bind.dialect.name if bind is not None else ""
+        return dialect in {"postgresql", "mysql", "mariadb"}
+
+    def _build_state_query(
+        self,
+        db: AsyncSession,
+        state_predicate: ColumnElement[bool],
+        *,
+        limit: int,
+        mcp_worker_id: str | None,
+        exclude_ids: Collection[str],
+        blocked_predicates: tuple[ColumnElement[bool], ...],
+    ):
+        """构造命中 (state, create_time, id) 复合索引的单状态候选查询。"""
+        affinity = (
+            or_(AgentRun.mcp_worker_id.is_(None), AgentRun.mcp_worker_id == mcp_worker_id)
+            if mcp_worker_id
+            else AgentRun.mcp_worker_id.is_(None)
+        )
+        statement = (
+            select(AgentRun.id, AgentRun.state, AgentRun.create_time)
+            .where(state_predicate, affinity, *(~predicate for predicate in blocked_predicates))
+        )
+        if exclude_ids:
+            statement = statement.where(AgentRun.id.not_in(exclude_ids))
+        statement = statement.order_by(AgentRun.create_time, AgentRun.id).limit(limit)
+        if self._supports_skip_locked(db):
+            statement = statement.with_for_update(skip_locked=True)
+        return statement
+
+    async def claim_batch(
+        self,
+        limit: int,
+        *,
+        include_approved: bool,
+        mcp_worker_id: str | None = None,
+        exclude_ids: Collection[str] = (),
+    ) -> list[tuple[str, RunState]]:
+        """分状态利用复合索引一次批量检索最多 limit 个待处理运行。"""
+        if limit <= 0:
+            return []
+        blocked_predicates = self._blocked_predicates()
+        predecessor = aliased(AgentRun)
+        predecessor_completed = (
+            select(predecessor.id)
+            .where(
+                predecessor.id == AgentRun.workspace_predecessor_id,
+                predecessor.owner_id == AgentRun.owner_id,
+                predecessor.state == RunState.COMPLETED,
+            )
+            .exists()
+        )
+        queued_predicate = and_(
+            AgentRun.state == RunState.QUEUED,
+            or_(AgentRun.queue_expires_at.is_(None), AgentRun.queue_expires_at > shanghai_now(naive=True)),
+            or_(AgentRun.workspace_predecessor_id.is_(None), predecessor_completed),
+        )
+        async with self._sessions() as db:
+            queued_rows = (
+                await db.execute(
+                    self._build_state_query(
+                        db,
+                        queued_predicate,
+                        limit=limit,
+                        mcp_worker_id=mcp_worker_id,
+                        exclude_ids=exclude_ids,
+                        blocked_predicates=blocked_predicates,
+                    ),
+                )
+            ).all()
+            approved_rows = []
+            if include_approved:
+                approved = (
+                    select(RunApproval.id)
+                    .where(
+                        RunApproval.run_id == AgentRun.id,
+                        RunApproval.checkpoint_id == AgentRun.checkpoint_id,
+                        RunApproval.state.in_((ApprovalState.APPROVED, ApprovalState.RESOLVED)),
+                    )
+                    .exists()
+                )
+                approved_predicate = and_(AgentRun.state == RunState.WAITING_FOR_APPROVAL, approved)
+                approved_rows = (
+                    await db.execute(
+                        self._build_state_query(
+                            db,
+                            approved_predicate,
+                            limit=limit,
+                            mcp_worker_id=mcp_worker_id,
+                            exclude_ids=exclude_ids,
+                            blocked_predicates=blocked_predicates,
+                        ),
+                    )
+                ).all()
+        merged = sorted([*queued_rows, *approved_rows], key=lambda row: (row.create_time, row.id))
+        return [(row.id, RunState(row.state)) for row in merged[:limit]]
+
+
 async def find_next_run(
     sessions: async_sessionmaker[AsyncSession],
     *,
@@ -60,40 +206,13 @@ async def find_next_run(
     exclude_ids: Collection[str] = (),
 ) -> tuple[str, RunState] | None:
     """查找最早可领取的运行，跳过本进程已提交到执行槽的任务。"""
-    async with sessions() as db:
-        predecessor = aliased(AgentRun)
-        predecessor_completed = select(predecessor.id).where(
-            predecessor.id == AgentRun.workspace_predecessor_id,
-            predecessor.owner_id == AgentRun.owner_id,
-            predecessor.state == RunState.COMPLETED,
-        ).exists()
-        eligible = and_(
-            AgentRun.state == RunState.QUEUED,
-            or_(AgentRun.queue_expires_at.is_(None), AgentRun.queue_expires_at > shanghai_now(naive=True)),
-            or_(AgentRun.workspace_predecessor_id.is_(None), predecessor_completed),
-        )
-        if include_approved:
-            approved = (
-                select(RunApproval.id)
-                .where(
-                    RunApproval.run_id == AgentRun.id,
-                    RunApproval.checkpoint_id == AgentRun.checkpoint_id,
-                    RunApproval.state.in_((ApprovalState.APPROVED, ApprovalState.RESOLVED)),
-                )
-                .exists()
-            )
-            eligible = or_(eligible, and_(AgentRun.state == RunState.WAITING_FOR_APPROVAL, approved))
-        eligible = and_(
-            eligible, or_(AgentRun.mcp_worker_id.is_(None), AgentRun.mcp_worker_id == mcp_worker_id) if mcp_worker_id else AgentRun.mcp_worker_id.is_(None)
-        )
-        statement = select(AgentRun.id, AgentRun.state).where(eligible)
-        for blocked_filter in iter_run_dispatch_filters():
-            statement = statement.where(~blocked_filter())
-        if exclude_ids:
-            statement = statement.where(AgentRun.id.not_in(exclude_ids))
-        statement = statement.order_by(AgentRun.create_time, AgentRun.id).limit(1)
-        candidate = (await db.execute(statement)).first()
-    return (candidate.id, candidate.state) if candidate is not None else None
+    batch = await DatabaseRunQueue(sessions).claim_batch(
+        1,
+        include_approved=include_approved,
+        mcp_worker_id=mcp_worker_id,
+        exclude_ids=exclude_ids,
+    )
+    return batch[0] if batch else None
 
 
 async def dispatch_run(

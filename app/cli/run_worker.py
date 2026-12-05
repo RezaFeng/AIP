@@ -50,7 +50,7 @@ from app.db.session import AsyncSessionLocal, close_db
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
 from app.services.artifact_store import artifact_root, prune_artifacts, publish_pending_answers
 from app.models.agent_run import AgentRun
-from app.services.run_dispatcher import dispatch_next_run, dispatch_run, find_next_run
+from app.services.run_dispatcher import DatabaseRunQueue, RunQueue, dispatch_next_run, dispatch_run
 from app.services.run_executor import ToolResolver
 from app.services.workspace_coordination import coordinate_workspace_turn
 from app.services.run_manager import expire_approvals, expire_queued_runs, recover_expired_runs
@@ -142,8 +142,10 @@ async def _dispatch_runs(
     mcp_worker_id: str,
     concurrency: int,
     idle_seconds: float,
+    run_queue: RunQueue | None = None,
 ) -> None:
-    """填充本进程的执行槽，任务释放槽位时立即检查持久化队列。"""
+    """填充本进程的执行槽，单次批量领取最多可用槽位数量的任务。"""
+    queue = run_queue or DatabaseRunQueue(AsyncSessionLocal)
     running: dict[asyncio.Task[AgentRun | None], str] = {}
     deferred_ids: set[str] = set()
     retry_at = 0.0
@@ -153,12 +155,19 @@ async def _dispatch_runs(
                 deferred_ids.clear()
                 retry_at = time.monotonic() + idle_seconds
             exclude_ids = deferred_ids.union(running.values())
+            slots = concurrency - len(running)
             try:
-                for _ in range(concurrency - len(running)):
-                    candidate = await find_next_run(AsyncSessionLocal, include_approved=True, mcp_worker_id=mcp_worker_id, exclude_ids=exclude_ids)
-                    if candidate is None:
-                        break
-                    run_id, state = candidate
+                candidates = (
+                    await queue.claim_batch(
+                        slots,
+                        include_approved=True,
+                        mcp_worker_id=mcp_worker_id,
+                        exclude_ids=exclude_ids,
+                    )
+                    if slots > 0
+                    else []
+                )
+                for run_id, state in candidates:
                     task = asyncio.create_task(
                         dispatch_run(AsyncSessionLocal, checkpoint_path, run_id, state, resolve_tools=resolve_tools, mcp_worker_id=mcp_worker_id),
                     )
