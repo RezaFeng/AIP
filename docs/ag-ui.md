@@ -185,9 +185,9 @@ GET 观察流可以跨越多次审批 attempt。它还有两个命名 SSE 通知
 | --- | --- |
 | 选择成员 | `GET /api/v1/workspace/agents` 返回已启用的本人或获共享 Agent 的 ID、名称和描述。 |
 | 创建与查询 | `POST /api/v1/workspace/threads` 接收客户端 UUID 字段 `id`，重试返回原主对话。GET 同路径接收键集 `cursor`、`limit`（默认 30，1–100）和 `archived`，返回 `{items, next_cursor}`。 |
-| 读取快照 | `GET /api/v1/workspace/threads/{id}` 默认最多返回最近 20 轮（`limit` 范围 1–50），给出标题、版本、`event_seq`、`archived`、普通对话 `model_id`、`page_turns`、`next_before` 与条件更新 `cursor`。 |
-| 分页和更新 | Web 每页读取 20 轮，API 可用 `limit` 指定 1–50 轮。使用上一页的 `next_before` 作为 `before_turn` 读取较早轮次。带回 `cursor` 时无变化返回 `unchanged: true`。 |
-| 管理 | `PUT /api/v1/workspace/threads/{id}` 接收 `expected_version` 和待更新的 `title`、`archived` 或 `model_id`。`DELETE /api/v1/workspace/threads/{id}?expected_version=…` 逻辑删除，保留正式 Run 和文件。存在未结束 Run 时须先完成或取消，再归档、删除或切换模型。 |
+| 读取快照 | `GET /api/v1/workspace/threads/{id}` 默认最多返回最近 20 轮（`limit` 范围 1–50），给出标题、版本、`event_seq`、`archived`、普通对话 `model_id`、全局连续轮序号 `turn_indexes`、路由说明 `routing_reasons`、`page_turns`、`next_before` 与条件更新 `cursor`。 |
+| 分页和更新 | Web 每页读取 20 轮，API 可用 `limit` 指定 1–50 轮。使用上一页的 `next_before` 作为 `before_turn` 读取较早轮次，并通过 `turn_indexes` 保持跨页序号连续。带回 `cursor` 时无变化返回 `unchanged: true`。 |
+| 管理 | `PUT /api/v1/workspace/threads/{id}` 接收 `expected_version` 和待更新的 `title`、`archived` 或 `model_id`。`DELETE /api/v1/workspace/threads/{id}?expected_version=…` 逻辑删除并写入 `deleted_at`（保留正式 Run 和文件），满 `WORKSPACE_DELETED_RETENTION_DAYS`（默认 30 天）后由后台清理任务物理清理派发、事件与预算流水并标记 `purged_at`。存在未结束 Run 时须先完成或取消，再归档、删除或切换模型。 |
 | 选择模型 | `GET /api/v1/workspace/models` 返回可用的已验证文本模型、供应商及能力。线程 `model_id` 为空时优先用平台默认可用模型。 |
 | 统一发送 | `POST /api/v1/workspace/threads/{id}/dispatch` 统一承载 `mode`（`auto`、`collaborate`、`manual`）、`request_id`（UUID 幂等键）、`expected_version`、`message` 及附件/Skill 参数；`manual` 模式必填 `agent_id`，返回 `{turn}`（201）。 |
 | 单流实时观察 | `POST /api/v1/workspace/threads/{id}/stream-ticket` 签发绑定到主对话路径的短期 HttpOnly Cookie；`GET /api/v1/workspace/threads/{id}/stream?after=<ws_seq>&run_cursors=<json>` 在单连接上多路复用推送 `workspace.event`、`workspace.run_frame`、`workspace.run_state`、`workspace.run_resource`、`workspace.run_denied`，支持 `Last-Event-ID` 断点续传，闲时推送 `workspace.idle` 并自动收尾退出（空闲零轮询，仅页签聚焦回切时做条件快照对账）。 |
@@ -201,19 +201,19 @@ GET 观察流可以跨越多次审批 attempt。它还有两个命名 SSE 通知
 
 `POST /api/v1/workspace/threads/{id}/dispatch` 统一在单事务内原子声明主对话版本、生成 `WorkspaceDispatch`、成员 `AgentSession` / `AgentRun`（或普通模型 Run）及 `WorkspaceTurnBudget`：「自动匹配」选不出合适成员时回退普通模型 Run，「多方协作」可选 `member_ids` 与 `consult_all: true`（每轮最多 2 个并发成员槽），「指定 Agent」（`mode="manual"`）必填 `agent_id` 并跳过语义路由直接生成对应成员任务。相同 `request_id` 与指纹幂等返回，不一致则冲突拒绝。
 
-在工作区发送「有什么 Agent」会记录目录查询轮次。快照在对应的 `coordination` 项返回 `catalog`，按读取时的权限列出本人和获共享的 Agent。目录查询可以在后台任务运行时完成，不创建模型 Run。停用的成员在目录中标记为「已停用」。
+在工作区发送中英文 Agent 目录查询请求（不限 `auto`/`collaborate`/`manual` 模式，后端统一作为意图唯一真相源识别）会记录目录查询轮次。快照在对应的 `coordination` 项返回 `catalog`，按读取时的权限列出本人和获共享的 Agent。目录查询可以在后台任务运行时完成，不创建模型 Run。停用的成员在目录中标记为「已停用」。
 
 普通对话轮次的 `agent_id` 和 `session_id` 为空。通过 `GET /api/v1/runs/{run_id}/messages` 读取正文与产物，实时状态与普通/成员卡片均由主对话多路复用流（`workspace-stream.ts` + `WorkspaceRunCard.tsx`）统一驱动。每个 Run 记录实际使用的模型，切换模型后携带同一主对话中此前普通轮次的有界文本历史。工具能力已验证的模型自动可用内置文件工具，普通对话与成员审批统一经 `/workspace/threads/{id}/runs/{run_id}/approval` 提交。
 
 已选的工作区模型同时用于语义分派。返回分工未通过结构、授权候选或历史来源校验时，最多纠正重试一次，路由请求消耗独立的 `routing_calls` 配额，不挤占成员 `calls` 额度；所有模型调用（路由、成员、汇总）均先按估算值写入预留流水并在收到上游 `usage_metadata` 后按实结算退还差额（缺失用量或异常中断时保留保守预留）。汇总模型按块 ID 选择成员交付的原子句块，服务端逐条核验并回填完整原句，在 `summary.citations` 与 `rejected_citations` 中输出溯源结果。
 
-路由优先使用平台默认的可用且已验证文本模型，其次按模型 ID 选择。批前先批量预载成员名称、别名、描述与已启用 Tool/Skill 摘要，超过 `ROUTING_RECALL_TOP_K`（12）时按确定性词法/BM25 相关性及精确提及保底筛选候选后单次请求模型，并将召回候选列表落盘到 `routing`。
+路由支持标准消息中的 `@成员名称` 精确指派、`^成员名称:` / `^成员名称：` 精确前缀命中，并在无可用路由文本模型时按唯一名称子串做受控降级；上述命中类型与原因写入 `routing` 并在快照 `routing_reasons` 中暴露。优先使用平台默认的可用且已验证文本模型，其次按模型 ID 选择。批前先批量预载成员名称、别名、描述与已启用 Tool/Skill 摘要，超过 `ROUTING_RECALL_TOP_K`（12）时按确定性词法/BM25 相关性及精确提及保底筛选候选后单次请求模型，并将召回候选列表落盘到 `routing`。
 
 两种模式都可按任务依赖选择顺序执行。工作区快照用 `step` 表示顺序，用 `waiting_for_predecessor` 标记尚在等待的步骤。Worker 等前序 Run 完成后才领取下一步。前序交付和引用交付统一按目标模型 `context_window` 与估算 Token 预算进行自适应分配；首跑与续跑使用同一份边界，超预算交付按段落/句界折叠首尾并指引模型调用 `read_workspace_delivery` 按 `run_id` 分页读取完整正文。上游取消、失败或超时后，剩余依赖步骤停止并记录 `workspace_dependency_failed`。各步骤独立使用其 Agent 的模型、工具和审批。
 
 语义路由按用户期望的最终交付拆分阶段。开发一个功能可以依序匹配需求、实现、验证三个阶段。明确要求先出方案时，派发截至方案。各阶段的预期交付随路由计划保存。快照的 `uncovered` 按轮次列出当前候选无法覆盖的阶段。
 
-单独发送「继续」或「继续执行」时，服务端读取主对话的执行状态。运行中或等待审批时返回 `focus_turn`，页面展开原轮次。多个未完成轮次通过 `continuation_options` 提示选择。在 `dispatch` 请求加上 `resume_turn` 可指定要继续的轮次，快照通过 `continuable_turns` 列出可尝试续跑的轮次。
+单独发送中英文续跑指令（如「继续」「请继续执行」「continue」「go on」「resume」「keep going」「proceed」，全模式后端统一识别）时，服务端读取主对话的执行状态。运行中或等待审批时返回 `focus_turn`，页面展开原轮次。多个未完成轮次通过 `continuation_options` 提示选择。在 `dispatch` 请求加上 `resume_turn` 可指定要继续的轮次，快照通过 `continuable_turns` 列出可尝试续跑的轮次。
 
 停止或失败后的续跑会创建关联的新轮次，快照的 `resumed_from` 标记原轮次。新轮次只执行未完成的步骤，沿用原请求、附件和依赖，已完成的交付继续进入后续输入与汇总。原步骤有已执行或结果待确认的外部写入时，续跑返回冲突，请用户先核对实际结果并提交剩余任务。审批继续沿用原 Run 的检查点。
 
@@ -221,6 +221,6 @@ GET 观察流可以跨越多次审批 attempt。它还有两个命名 SSE 通知
 ### 交付引用、汇总与成员补证
 
 - 工作区快照按轮次返回 `coordination`。汇总提供原始 Run 来源、未取得的结果、`citations` 句子级溯源与可选综合答复。撤销来源授权后，系统隐藏相应原答、关联 `citations` 及依赖它的答复和文件。汇总模型出错时，仍可从原始任务卡查看获授权的交付。
-- 需要追查或交叉复核、且已选中两位成员时，可按路由决策启用本轮补证。支持 Tool 调用的成员可用 `request_workspace_evidence` 请求本轮另一位成员提供具体证据。每轮接受一条请求，Worker 最多追加一次补证和一次复核，并记录请求人与相关 Run ID。复核仅在补证 Run 成功后领取。
-- `POST /api/v1/workspace/threads/{id}/turns/{turn}/cancel` 停止整轮，已返回的原答仍可查看。各 Agent 的审批和单任务取消继续使用现有 Run 接口。
+- 需要追查或交叉复核、且已选中两位成员时，可按路由决策启用本轮补证。支持 Tool 调用的成员可用 `request_workspace_evidence` 请求本轮另一位成员提供具体证据。每轮接受一条请求，Worker 最多追加一次补证和一次复核，并记录请求人与相关 Run ID；补证与复核轮将原始请求与同伴问题封装进非信任上下文边界并强制 `require_mcp_approval=True`。复核仅在补证 Run 成功后领取。
+- `POST /api/v1/workspace/threads/{id}/turns/{turn}/cancel` 停止整轮并写入 `workspace.turn_cancelled` 审计事件，已返回的原答仍可查看。各 Agent 的审批和单任务取消继续使用现有 Run 接口。
 - 可通过 `WORKSPACE_CHAT_DISPATCH_ENABLED=false` 停止新轮次派发，通过 `WORKSPACE_CHAT_FOLLOWUP_ENABLED=false` 关闭新轮次的补证能力。既有任务由 Worker 按其持久化决策推进。
