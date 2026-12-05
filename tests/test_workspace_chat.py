@@ -373,7 +373,7 @@ def test_semantic_dispatch_single_multiple_and_clarification(tmp_path, monkeypat
 
 def test_semantic_dispatch_rolls_back_partial_batch(tmp_path, monkeypatch):
     """第二个成员在派发前失去授权时，首个子任务也不可见或执行。"""
-    from app.api.v1 import workspace_chat
+    from app.services import workspace_threads
     from app.services.workspace_routing import Assignment, Decision
     from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread
 
@@ -391,7 +391,7 @@ def test_semantic_dispatch_rolls_back_partial_batch(tmp_path, monkeypatch):
                     await other.delete(await other.scalar(select(AgentShare).where(AgentShare.agent_id == 2)))
                 return Decision(assignments=[Assignment(agent_id=1, task="统计"), Assignment(agent_id=2, task="核对")], question="")
 
-            monkeypatch.setattr(workspace_chat, "plan_workspace_tasks", choose)
+            monkeypatch.setattr(workspace_threads, "plan_workspace_tasks", choose)
             url, identity = await create(client, headers)
             body = dict(mode="collaborate", expected_version=1, request_id=str(uuid4()), message="分别统计和核对")
             result = await client.post(url + "/dispatch", headers=headers, json=body)
@@ -834,7 +834,7 @@ def test_workspace_evidence_and_review_are_durable(tmp_path, monkeypatch):
             assert "凭据 R17" in messages[-1].content and "差额核实为 20" in messages[-1].content
             return AIMessage(content='{"synthesis":"核实确认。","citations":["S4-1"]}')
 
-    monkeypatch.setattr("app.api.v1.workspace_chat.plan_workspace_tasks", plan)
+    monkeypatch.setattr("app.services.workspace_threads.plan_workspace_tasks", plan)
     monkeypatch.setattr(workspace_coordination, "build_chat_model", lambda *args, **kwargs: Summary())
 
     async def exercise():
@@ -918,7 +918,7 @@ def test_workspace_history_sources_redact_after_revocation(tmp_path, monkeypatch
             assert "STABLE-713" in str([message.content for message in messages])
             return super()._generate(messages, *args, **kwargs)
 
-    monkeypatch.setattr("app.api.v1.workspace_chat.plan_workspace_tasks", plan)
+    monkeypatch.setattr("app.services.workspace_threads.plan_workspace_tasks", plan)
     monkeypatch.setattr(workspace_coordination, "build_chat_model", lambda *args, **kwargs: None)
 
     async def exercise():
@@ -969,7 +969,7 @@ def test_workspace_scoped_consultation_slots_and_round_cancel(tmp_path, monkeypa
         """同题征询直接使用参与者范围。"""
         raise AssertionError("同题征询不需要语义分流")
 
-    monkeypatch.setattr("app.api.v1.workspace_chat.plan_workspace_tasks", invalid_router)
+    monkeypatch.setattr("app.services.workspace_threads.plan_workspace_tasks", invalid_router)
 
     async def exercise():
         """通过 HTTP 提交并用两个事务占用运行名额。"""
@@ -1021,7 +1021,7 @@ def test_workspace_continue_reuses_completed_steps(tmp_path, monkeypatch):
             assignments=[dict(agent_id=1, task="整理需求"), dict(agent_id=2, task="实现登录"), dict(agent_id=3, task="验证登录")],
         ))
 
-    monkeypatch.setattr("app.api.v1.workspace_chat.plan_workspace_tasks", plan)
+    monkeypatch.setattr("app.services.workspace_threads.plan_workspace_tasks", plan)
 
     async def exercise():
         """模拟第一阶段完成后停止，验证续跑轮次与原始交付关系。"""
@@ -1098,7 +1098,7 @@ def test_workspace_continue_asks_for_target_and_checks_unknown_writes(tmp_path, 
         """每条原始任务派给同一个可用成员。"""
         return Decision(assignments=[Assignment(agent_id=1, task=message)], question="")
 
-    monkeypatch.setattr("app.api.v1.workspace_chat.plan_workspace_tasks", plan)
+    monkeypatch.setattr("app.services.workspace_threads.plan_workspace_tasks", plan)
 
     async def exercise():
         """通过真实接口覆盖无上下文、多个候选和外部操作结果未知。"""
@@ -1144,7 +1144,7 @@ def test_workspace_agent_catalog_is_authorized_and_needs_no_run(tmp_path, monkey
         """目录查询直接使用业务数据。"""
         raise AssertionError("目录查询依赖了路由模型")
 
-    monkeypatch.setattr("app.api.v1.workspace_chat.plan_workspace_tasks", unexpected_plan)
+    monkeypatch.setattr("app.services.workspace_threads.plan_workspace_tasks", unexpected_plan)
 
     async def exercise():
         """目录包含停用成员，过滤未共享和已删除成员。"""

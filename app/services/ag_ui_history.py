@@ -11,14 +11,15 @@ from sqlalchemy import String, cast, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums import MessageRole
+from app.core.custom_exception import CustomException
+from app.core.enums import AgUiConflictReason, MessageRole, SessionSubmissionReason
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event_seq import AgentRunEventSequence
 from app.models.agent_run_message import AgentRunMessage
 from app.models.agent_run_public_history import AgentRunPublicHistory
 from app.services.ag_ui_projection import load_projection, projection_messages
-from app.services.session_models import inherited_messages
 from app.services.run_manager import TERMINAL_STATES
+from app.services.session_models import inherited_messages
 
 # 修改投影消息的身份、结构或内容时递增，避免复用旧实现的派生结果。
 PUBLIC_HISTORY_PROJECTION_VERSION = 2
@@ -119,3 +120,15 @@ async def public_message_id_exists(db: AsyncSession, session_id: str, owner_id: 
     if identifier.version != 5 or str(identifier) != message_id:
         return False
     return any(message["id"] == message_id for message in await public_history(db, session_id, owner_id))
+
+
+def protocol_conflict(message: str, *, reason: AgUiConflictReason | SessionSubmissionReason = AgUiConflictReason.PROTOCOL_INPUT) -> CustomException:
+    """在 SSE 开始前返回稳定原因码，客户端无需匹配文案。"""
+    return CustomException(
+        status_code=409,
+        custom_code=10005,
+        detail=message,
+        data={
+            "reason": reason,
+        },
+    )

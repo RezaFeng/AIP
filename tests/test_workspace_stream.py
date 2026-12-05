@@ -135,7 +135,7 @@ def test_workspace_stream_multiplexes_runs_and_replays_by_cursor(tmp_path, monke
         async def ainvoke(self, _messages):
             return AIMessage(content='{"synthesis":"综合完成。","citations":["S1-1"]}')
 
-    monkeypatch.setattr("app.api.v1.workspace_chat.plan_workspace_tasks", plan)
+    monkeypatch.setattr("app.services.workspace_threads.plan_workspace_tasks", plan)
     monkeypatch.setattr(workspace_coordination, "build_chat_model", lambda *args, **kwargs: Summary())
 
     async def exercise():
@@ -242,7 +242,7 @@ def test_workspace_stream_live_followup_and_revocation(tmp_path, monkeypatch):
             allow_followup=True,
         )
 
-    monkeypatch.setattr("app.api.v1.workspace_chat.plan_workspace_tasks", plan)
+    monkeypatch.setattr("app.services.workspace_threads.plan_workspace_tasks", plan)
 
     async def exercise():
         async with environment(tmp_path) as (sessions, client, headers):

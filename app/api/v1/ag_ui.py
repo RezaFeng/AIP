@@ -11,9 +11,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.agent_sessions import load_session_message_details
-from app.services.session_runs import create_session_run, get_visible_session
-from app.api.v1.runs import _owned_run, build_run_stream
+from app.services.session_runs import build_run_stream, create_session_run, get_authorized_run, get_visible_session, load_session_message_details
 from app.core.custom_exception import CustomException
 from app.core.enums import SessionApprovalScope, AgUiConflictReason, ApprovalState, MessageRole, SessionSubmissionReason
 from app.core.response import api_response
@@ -26,8 +24,9 @@ from app.models.agent_run_message import AgentRunMessage
 from app.models.run_approval import RunApproval
 from app.schemas.agent_session import SessionRunCreateIn
 from app.services.ag_ui_projection import load_projection, register_ag_ui_delivery_hook
+from app.services.agent_access import can_use_agent
 from app.services.session_models import inherited_messages
-from app.services.ag_ui_history import public_history, public_message_id_exists
+from app.services.ag_ui_history import protocol_conflict, public_history, public_message_id_exists
 from app.services.run_event_stream import notify_run_event
 from app.services.run_manager import RunConflictError, get_event_seq
 from app.services.session_approval import decide_approval, session_policy_output
@@ -37,23 +36,9 @@ register_ag_ui_delivery_hook()
 router = APIRouter(prefix="/agents/{agent_id}/ag-ui", tags=["ag-ui"])
 
 
-def protocol_conflict(message: str, *, reason: AgUiConflictReason | SessionSubmissionReason = AgUiConflictReason.PROTOCOL_INPUT) -> CustomException:
-    """在 SSE 开始前返回稳定原因码，客户端无需匹配文案。"""
-    return CustomException(
-        status_code=409,
-        custom_code=10005,
-        detail=message,
-        data={
-            "reason": reason,
-        },
-    )
-
-
 @router.get("/capabilities", summary="读取 AG-UI 支持范围")
 async def capabilities(agent_id: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """准确声明当前标准子集与版本化恢复扩展，不授予客户端工具执行权限。"""
-    from app.services.agent_access import can_use_agent
-
     if not await can_use_agent(db, agent_id, actor.id):
         raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
     data = AgentCapabilities.model_validate(
@@ -221,7 +206,7 @@ async def resume_agent(agent_id: int, body: RunAgentInput, request: Request, act
     approval = await db.get(RunApproval, entry.interrupt_id)
     if approval is None or approval.owner_id != actor.id:
         raise CustomException(status_code=404, custom_code=10002, detail="审批不存在")
-    run = await _owned_run(db, approval.run_id, actor.id)
+    run = await get_authorized_run(db, approval.run_id, actor.id)
     if run.agent_id != agent_id or run.session_id != body.thread_id:
         raise protocol_conflict("中断不属于当前会话")
     supplied = [message.model_dump(mode="json", by_alias=True, exclude_none=True) for message in body.messages]

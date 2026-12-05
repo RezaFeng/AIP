@@ -228,7 +228,8 @@ def test_workspace_dispatch_fallback_supports_temp_skill_ids(tmp_path: Path, mon
     """工作区主对话回退普通模型 Run 时同样支持临时挂载 skill_ids。"""
 
     async def exercise() -> None:
-        from app.api.v1 import workspace_chat
+        from app.services import workspace_threads
+        from app.services.workspace_routing import Decision
 
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'dynamic-ws.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -238,10 +239,10 @@ def test_workspace_dispatch_fallback_supports_temp_skill_ids(tmp_path: Path, mon
                 yield db
 
         async def empty_plan(*_args, **_kwargs):
-            return workspace_chat.Decision(assignments=[], question="", source_run_ids=[])
+            return Decision(assignments=[], question="", source_run_ids=[])
 
         app.dependency_overrides[get_db_session] = session_override
-        monkeypatch.setattr(workspace_chat, "plan_workspace_tasks", empty_plan)
+        monkeypatch.setattr(workspace_threads, "plan_workspace_tasks", empty_plan)
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)

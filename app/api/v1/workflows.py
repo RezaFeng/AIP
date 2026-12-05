@@ -15,7 +15,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.workspace_chat import require_workspace_dispatch
+from app.services.workspace_threads import require_workspace_dispatch
 from app.core.custom_exception import CustomException
 from app.core.enums import WorkspaceExecution, WorkspaceMode
 from app.core.response import api_response

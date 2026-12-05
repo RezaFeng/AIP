@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import ToolLeaseKind
+from app.core.enums import McpOperationKind, ToolLeaseKind
 from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
@@ -23,6 +23,7 @@ from app.models.admin import Admin
 from app.models.mcp_connection import McpConnection, McpConnectionShare
 from app.schemas.mcp_connection import McpConnectionCreateIn, McpConnectionUpdateIn, McpConnectionShareIn, McpSyncIn
 from app.services.identity import audit
+from app.services.mcp_access import connection_share
 from app.services.mcp_connections import (
     cancel_connection_runs,
     connection_output,
@@ -30,8 +31,12 @@ from app.services.mcp_connections import (
     prepare_connection_payload,
     stdio_profiles,
 )
+from app.services.mcp_directory import cancel_shared_runs, connection_directory, save_connection_share, share_output
+from app.services.mcp_policy import cancel_tightened_tool_runs
+from app.services.mcp_sync import apply_connection_sync, connection_preview, replay_operation
 from app.services.mcp_tools import discover_mcp_tools
 from app.services.outbound_policy import McpEndpointDenied
+from app.services.provider_credentials import decrypt_credentials
 from app.services.tool_execution import ToolCapacityError, tool_execution_slot
 
 router = APIRouter(prefix="/mcp-connections", tags=["mcp-connections"])
@@ -40,8 +45,6 @@ router = APIRouter(prefix="/mcp-connections", tags=["mcp-connections"])
 @router.get("/catalog", summary="查询有权使用的 MCP 连接摘要与工具子集")
 async def list_connection_catalog(actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """所有者和指定接收者可见分组摘要，不公开 URL、Headers、命令或凭据。"""
-    from app.services.mcp_directory import connection_directory
-
     return api_response(data=await connection_directory(db, actor.id), is_pop=False)
 
 
@@ -134,8 +137,6 @@ async def update_connection(
     # 旧 HTTP 配置升级为显式 none/bearer 不改变数据范围。
     old_http = item.config.get("transport") == "streamable_http"
     if old_http and "auth_type" not in item.config:
-        from app.services.provider_credentials import decrypt_credentials
-
         old_key, _ = decrypt_credentials(item.encrypted_credentials)
         scope_changed = config.get("auth_type", "bearer" if old_key else "none") != ("bearer" if old_key else "none") or bool(config.get("headers"))
     tightened = not body.enabled or rotated or scope_changed
@@ -169,8 +170,6 @@ async def update_connection(
         if tightened or shared_revoked:
             await cancel_connection_runs(db, item, others_only=not tightened)
         await db.refresh(item)
-        from app.services.mcp_policy import cancel_tightened_tool_runs
-
         await cancel_tightened_tool_runs(db, connection_id=item.id)
         audit(db, "mcp_connection.updated", actor_id=actor.id, target_id=item.id)
         await db.commit()
@@ -223,8 +222,6 @@ async def _discover_saved(db: AsyncSession, item: McpConnection, actor_id: int) 
 @router.post("/{connection_id}/sync-preview", summary="预览远端函数与已发布工具的差异")
 async def preview_sync(connection_id: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """只发现和比较，不创建工具、不修改 Agent 或执行授权。"""
-    from app.services.mcp_sync import connection_preview
-
     item = await owned_connection(db, connection_id, actor.id)
     return api_response(data=await connection_preview(db, item, await _discover_saved(db, item, actor.id)), is_pop=False)
 
@@ -232,9 +229,6 @@ async def preview_sync(connection_id: int, actor: Admin = Depends(get_current_ad
 @router.post("/{connection_id}/sync", summary="确认选择并批量发布 MCP 工具")
 async def apply_sync(connection_id: int, body: "McpSyncIn", actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """重复请求返回原逐项结果；发生变化先重新预览，单项失败不回滚其他成功项。"""
-    from app.core.enums import McpOperationKind
-    from app.services.mcp_sync import apply_connection_sync, replay_operation
-
     item = await owned_connection(db, connection_id, actor.id)
     replay = await replay_operation(db, actor.id, McpOperationKind.CONNECTION_SYNC, connection_id, body)
     if replay is not None:
@@ -257,8 +251,6 @@ async def apply_sync(connection_id: int, body: "McpSyncIn", actor: Admin = Depen
 @router.get("/{connection_id}/shares", summary="查询连接指定用户授权")
 async def list_connection_shares(connection_id: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """仅连接所有者可管理授权，不由 Agent 共享转授。"""
-    from app.services.mcp_directory import share_output
-
     await owned_connection(db, connection_id, actor.id)
     rows = await db.execute(
         select(McpConnectionShare, Admin)
@@ -274,8 +266,6 @@ async def put_connection_share(
     connection_id: int, user_id: int, body: McpConnectionShareIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)
 ):
     """工具子集整体替换，凭据借用独立选择；收紧授权立即取消受影响运行。"""
-    from app.services.mcp_directory import save_connection_share
-
     try:
         data = await save_connection_share(db, connection_id, user_id, actor.id, body)
         await db.commit()
@@ -294,9 +284,6 @@ async def delete_connection_share(
     db: AsyncSession = Depends(get_db_session),
 ):
     """校验授权版本后撤销摘要、子集及凭据借用，并取消该用户相关运行。"""
-    from app.services.mcp_access import connection_share
-    from app.services.mcp_directory import cancel_shared_runs
-
     await owned_connection(db, connection_id, actor.id, lock=True)
     share = await connection_share(db, connection_id, user_id)
     if share is None or share.version != expected_version:

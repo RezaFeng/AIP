@@ -144,7 +144,7 @@ def test_dispatch_continue_uses_lightweight_state_and_single_history_query(tmp_p
                 history_calls += 1
                 return await orig_history(*args, **kwargs)
 
-            monkeypatch.setattr("app.api.v1.workspace_chat.workspace_history", counted_history)
+            monkeypatch.setattr("app.services.workspace_threads.workspace_history", counted_history)
 
             async def forbid_full_snapshot(*_args, **_kwargs):
                 raise AssertionError("继续执行路径不应调用完整 workspace_snapshot")

@@ -20,16 +20,12 @@ from app.db.session import get_db_session
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
-from app.models.agent_run_message import AgentRunMessage
 from app.models.agent_session import AgentSession
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
 from app.services.agent_access import can_use_agent
 from app.schemas.agent_session import (
     SessionCreateIn,
     SessionBranchIn,
     SessionAttachmentCheckIn,
-    SessionMessageOut,
     SessionOut,
     SessionPageOut,
     SessionRunPageOut,
@@ -39,11 +35,10 @@ from app.schemas.run import RunOut
 from app.services.identity import audit
 from app.services.personal_memory import purge_session_memories
 from app.services.session_approval import revoke_session_grants, session_policy_output
-from app.services.message_attachments import context_max_bytes, load_message_artifacts, load_message_attachments
+from app.services.message_attachments import context_max_bytes
 from app.services.run_manager import get_event_seqs
 from app.services.session_branches import branch_conflict, branch_history
-from app.services.run_calls import load_run_calls
-from app.services.run_presentation import load_run_presentation, load_session_metrics
+from app.services.run_presentation import load_session_metrics
 from app.services.session_models import effective_session_model, session_model_conflict, session_model_options, validate_session_model
 from app.services.session_runs import (
     check_context_files,
@@ -375,45 +370,3 @@ async def get_session_metrics(agent_id: int, session_id: str, actor: Admin = Dep
     response = api_response(data=result.model_dump(mode="json"), datetime_format=False)
     response.headers["Cache-Control"] = "no-store"
     return response
-
-
-async def load_session_message_details(db: AsyncSession, agent_id: int, session_id: str, owner_id: int) -> dict:
-    """为协议消息补充授权后的文件、模型和交付信息，不另行提供正文历史。"""
-    statement = (
-        select(AgentRunMessage)
-        .join(AgentRun, AgentRun.id == AgentRunMessage.run_id)
-        .where(
-            AgentRun.owner_id == owner_id,
-            AgentRun.agent_id == agent_id,
-            AgentRun.session_id == session_id,
-            AgentRunMessage.owner_id == owner_id,
-        )
-        .order_by(AgentRunMessage.id)
-    )
-    messages = (await db.scalars(statement)).all()
-    by_message = await load_message_attachments(db, owner_id, [item.id for item in messages])
-    by_artifact = await load_message_artifacts(db, owner_id, messages)
-    calls = await load_run_calls(db, owner_id, list({item.run_id for item in messages}))
-    presentation = await load_run_presentation(db, owner_id, list({item.run_id for item in messages}))
-    model_rows = await db.execute(
-        select(AgentRun.id, AgentRun.model_id, ModelCatalog.display_name, ProviderConnection.name)
-        .outerjoin(ModelCatalog, ModelCatalog.id == AgentRun.model_id)
-        .outerjoin(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
-        .where(AgentRun.id.in_({item.run_id for item in messages})),
-    )
-    model_labels = {row.id: row for row in model_rows}
-    result = {}
-    for item in messages:
-        data = SessionMessageOut.model_validate(item).model_dump(mode="json")
-        label = model_labels.get(item.run_id)
-        data["model_id"] = label.model_id if label else None
-        data["model_name"] = label.display_name if label else None
-        data["provider_name"] = label.name if label else None
-        data["attachments"] = by_message.get(item.id, [])
-        data["artifacts"] = by_artifact.get(item.id, [])
-        data["calls"] = [call.model_dump(mode="json") for call in calls.get(item.run_id, [])]
-        data.update(presentation.get(item.run_id, {}))
-        data.pop("content")
-        data.pop("role")
-        result[item.ag_ui_message_id or str(item.id)] = data
-    return result

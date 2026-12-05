@@ -3,8 +3,13 @@
 
 import asyncio
 from decimal import Decimal
+import json
+import time
 from uuid import uuid4
 
+from ag_ui.encoder import EventEncoder
+from fastapi import Request
+from fastapi.responses import StreamingResponse
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,6 +24,7 @@ from app.core.enums import (
     SessionModelReason,
     SessionSubmissionReason,
 )
+from app.core.security import utc_now
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_message_attachment import AgentMessageAttachment
@@ -26,22 +32,39 @@ from app.models.agent_run import AgentRun
 from app.models.agent_run_message import AgentRunMessage
 from app.models.agent_session import AgentSession
 from app.models.artifact import Artifact
+from app.models.auth_session import AuthSession
 from app.models.base import shanghai_now
 from app.models.model_catalog import ModelCatalog
-from app.schemas.agent_session import SessionRunCreateIn
-from app.services.agent_access import can_use_agent
+from app.models.provider_connection import ProviderConnection
+from app.schemas.agent_session import SessionMessageOut, SessionRunCreateIn
+from app.schemas.run import RunOut
+from app.services.ag_ui_projection import EVENT_ADAPTER, load_projection
+from app.services.agent_access import can_access_run_agent, can_use_agent
 from app.services.attachment_text import CONTEXT_MEDIA_TYPES
 from app.services.knowledge import snapshot_run_knowledge
 from app.services.message_attachments import (
     IMAGE_CONTEXT_MEDIA_TYPES,
     build_attachment_context,
     context_max_bytes,
+    load_message_artifacts,
+    load_message_attachments,
 )
-from app.services.run_manager import RunConflictError, TERMINAL_STATES, create_run
+from app.services.run_calls import load_run_calls
+from app.services.run_event_stream import RunEventSubscription
+from app.services.run_manager import (
+    RunConflictError,
+    RunNotFoundError,
+    TERMINAL_STATES,
+    create_run,
+    get_event_seq,
+    get_owned_run,
+    replay_events,
+)
+from app.services.run_presentation import load_run_presentation
 from app.services.session_models import effective_session_model, session_model_conflict, validate_session_model
 from app.services.skill_package_runtime import snapshot_run_skills
 from app.services.user_tools import snapshot_run_tools
-from app.services.workspace_handoff import workspace_run_visible
+from app.services.workspace_handoff import can_read_workspace_sources, workspace_run_visible
 
 
 def check_cost_pricing(model: ModelCatalog, max_estimated_cost: Decimal | None) -> None:
@@ -327,3 +350,184 @@ async def create_session_run(
             },
         ) from None
     return run
+
+
+async def get_authorized_run(db: AsyncSession, run_id: str, owner_id: int) -> AgentRun:
+    """将不存在或跨用户运行统一映射为公开的 404 错误并复核来源权限。"""
+    try:
+        run = await get_owned_run(db, run_id, owner_id)
+    except RunNotFoundError:
+        raise CustomException(status_code=404, custom_code=10002, detail="运行不存在") from None
+    if not await can_access_run_agent(db, run.agent_id, owner_id) or not await can_read_workspace_sources(db, run):
+        raise CustomException(status_code=404, custom_code=10002, detail="运行不存在")
+    return run
+
+
+async def build_run_stream(
+    run_id: str,
+    request: Request,
+    actor: Admin,
+    db: AsyncSession,
+    *,
+    after: int = 0,
+    last_event_id: str | None = None,
+    stop_at_interrupt: bool = False,
+) -> StreamingResponse:
+    """共享标准 POST 与持久化 GET 的鉴权流实现，保留持续撤权检查。"""
+    run = await get_authorized_run(db, run_id, actor.id)
+    if last_event_id is not None:
+        prefix, separator, value = last_event_id.rpartition(":")
+        if separator != ":" or prefix != run_id or not value.isdecimal() or len(value) > 20:
+            raise CustomException(status_code=400, custom_code=10006, detail="无效的 Last-Event-ID")
+        after = max(after, int(value))
+    projection, initial_frames = await load_projection(db, run)
+    if after > projection.sequence:
+        raise CustomException(status_code=400, custom_code=10006, detail="AG-UI 游标超过当前运行事件数")
+    session_id = request.state.auth_session_id
+    token_version = request.state.auth_token_version
+    token_expires_at = request.state.auth_token_expires_at
+    owner_id = actor.id
+
+    async def authorized_run():
+        """重新打开只读事务，避免长回放期间继续使用已撤销的身份或共享授权。"""
+        await db.rollback()
+        user = await db.get(Admin, owner_id)
+        session = await db.get(AuthSession, session_id)
+        if (
+            user is None
+            or user.status != 1
+            or user.is_deleted != 0
+            or user.token_version != token_version
+            or time.time() >= token_expires_at
+            or session is None
+            or session.admin_id != owner_id
+            or session.revoked_at is not None
+            or session.expires_at <= utc_now()
+        ):
+            return None
+        current = await get_owned_run(db, run_id, owner_id)
+        if await can_access_run_agent(db, current.agent_id, owner_id) and await can_read_workspace_sources(db, current):
+            return current
+        return None
+
+    async def event_stream():
+        """回放与实时事件逐帧核对授权；断开观察连接不会取消后台任务。"""
+        encoder = EventEncoder()
+        cursor = projection.source_sequence
+        pending_frames = initial_frames
+        last_activity = last_heartbeat = time.monotonic()
+        async with RunEventSubscription(run_id) as subscription:
+            while not await request.is_disconnected():
+                run = await authorized_run()
+                if run is None:
+                    break
+                latest_seq = await get_event_seq(db, run_id)
+                outgoing = [("protocol", frame) for frame in pending_frames if frame["sequence"] > after]
+                pending_frames = []
+                events = await replay_events(db, run_id, owner_id, after=cursor)
+                for event in events:
+                    cursor = event.sequence
+                    if (
+                        not projection.open
+                        and not stop_at_interrupt
+                        and event.event_type == "state"
+                        and event.state == RunState.CANCELLED
+                        and not (event.details or {}).get("protocol_run_id")
+                    ):
+                        outgoing.append(("y-point.run-state", RunOut.from_run(run, latest_seq).model_dump(mode="json")))
+                    if not projection.open and event.event_type == "artifact_published":
+                        outgoing.append(
+                            (
+                                "y-point.resource",
+                                {
+                                    "version": 1,
+                                    "artifactId": event.artifact_id,
+                                },
+                            )
+                        )
+                    outgoing.extend(("protocol", frame) for frame in projection.feed(event) if frame["sequence"] > after)
+                for name, data in outgoing:
+                    run = await authorized_run()
+                    if run is None or await request.is_disconnected():
+                        return
+                    if name == "protocol":
+                        yield f"id: {run_id}:{data['sequence']}\n" + encoder.encode(EVENT_ADAPTER.validate_python(data["event"]))
+                        if stop_at_interrupt and data["event"]["type"] in ("RUN_FINISHED", "RUN_ERROR"):
+                            return
+                    else:
+                        yield f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+                if run.state in TERMINAL_STATES:
+                    latest_seq = await get_event_seq(db, run_id)
+                    if cursor >= latest_seq:
+                        if run.state != RunState.COMPLETED or not run.publish_answer_artifact:
+                            break
+                        published = await db.scalar(
+                            select(Artifact.id).where(Artifact.run_id == run_id, Artifact.publication_key == "final-answer-v1").limit(1)
+                        )
+                        if published is not None:
+                            break
+                now = time.monotonic()
+                if events:
+                    last_activity = now
+                elif now - last_heartbeat >= 10:
+                    last_heartbeat = now
+                    yield ": heartbeat\n\n"
+                if now - last_activity >= 60:
+                    break
+                await db.rollback()
+                if not events:
+                    remaining_heartbeat = max(0.05, 10.0 - (now - last_heartbeat))
+                    remaining_idle = max(0.05, 60.0 - (now - last_activity))
+                    await subscription.wait(timeout=min(1.0, remaining_heartbeat, remaining_idle))
+        await db.rollback()
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+async def load_session_message_details(db: AsyncSession, agent_id: int, session_id: str, owner_id: int) -> dict:
+    """为协议消息补充授权后的文件、模型和交付信息，不另行提供正文历史。"""
+    statement = (
+        select(AgentRunMessage)
+        .join(AgentRun, AgentRun.id == AgentRunMessage.run_id)
+        .where(
+            AgentRun.owner_id == owner_id,
+            AgentRun.agent_id == agent_id,
+            AgentRun.session_id == session_id,
+            AgentRunMessage.owner_id == owner_id,
+        )
+        .order_by(AgentRunMessage.id)
+    )
+    messages = (await db.scalars(statement)).all()
+    by_message = await load_message_attachments(db, owner_id, [item.id for item in messages])
+    by_artifact = await load_message_artifacts(db, owner_id, messages)
+    calls = await load_run_calls(db, owner_id, list({item.run_id for item in messages}))
+    presentation = await load_run_presentation(db, owner_id, list({item.run_id for item in messages}))
+    model_rows = await db.execute(
+        select(AgentRun.id, AgentRun.model_id, ModelCatalog.display_name, ProviderConnection.name)
+        .outerjoin(ModelCatalog, ModelCatalog.id == AgentRun.model_id)
+        .outerjoin(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
+        .where(AgentRun.id.in_({item.run_id for item in messages})),
+    )
+    model_labels = {row.id: row for row in model_rows}
+    result = {}
+    for item in messages:
+        data = SessionMessageOut.model_validate(item).model_dump(mode="json")
+        label = model_labels.get(item.run_id)
+        data["model_id"] = label.model_id if label else None
+        data["model_name"] = label.display_name if label else None
+        data["provider_name"] = label.name if label else None
+        data["attachments"] = by_message.get(item.id, [])
+        data["artifacts"] = by_artifact.get(item.id, [])
+        data["calls"] = [call.model_dump(mode="json") for call in calls.get(item.run_id, [])]
+        data.update(presentation.get(item.run_id, {}))
+        data.pop("content")
+        data.pop("role")
+        result[item.ag_ui_message_id or str(item.id)] = data
+    return result

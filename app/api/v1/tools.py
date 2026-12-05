@@ -30,8 +30,9 @@ from app.schemas.tool import ToolWriteContractVerifyIn
 from app.services.builtin_tool_catalog import list_builtin_tools
 from app.services.identity import audit
 from app.services.mcp_tools import discover_mcp_tools
-from app.services.mcp_access import can_access_tool
+from app.services.mcp_access import can_access_tool, shared_tool_ids
 from app.services.mcp_connections import bind_connection
+from app.services.mcp_policy import cancel_tightened_tool_runs, prepare_mcp_effect, tool_callability_snapshot
 from app.services.script_sandbox import SandboxExecutionError, SandboxConfigurationError, run_script
 from app.services.tool_definitions import model_tool_name, tool_display_name, validate_tool_definition, version_fields
 from app.services.tool_environments import pin_script_image, environment_output, initial_environment_fields, require_script_environment
@@ -97,8 +98,6 @@ def _output(tool: UserTool, version: UserToolVersion | None = None) -> dict:
 
 async def _callable_output(db: AsyncSession, tool: UserTool, actor_id: int) -> dict:
     """管理详情和目录共享同一预检，非所有者仅得到安全元数据。"""
-    from app.services.mcp_policy import tool_callability_snapshot
-
     version = await _version(db, tool)
     data = _output(tool, version if tool.owner_id == actor_id else None)
     data.update(await tool_callability_snapshot(db, tool, version, actor_id))
@@ -138,8 +137,6 @@ async def _prepare(
         remote = next((item for item in found if item["name"] == fields["mcp_tool_name"]), None)
         if remote is None:
             raise CustomException(status_code=409, custom_code=10005, detail="MCP 工具不存在")
-        from app.services.mcp_policy import prepare_mcp_effect
-
         try:
             prepare_mcp_effect(fields, remote, owner_id, previous)
         except ValueError as exc:
@@ -157,8 +154,6 @@ async def _prepare(
 @router.get("/catalog", summary="列出当前用户可选 Tool")
 async def list_tool_catalog(actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """内置 Tool 对所有用户可见，用户 Tool 按私有或公开策略筛选。"""
-    from app.services.mcp_access import shared_tool_ids
-
     granted_ids = await shared_tool_ids(db, actor.id)
     items = (
         await db.scalars(
@@ -330,8 +325,6 @@ async def update_tool(tool_id: int, body: ToolUpdateIn, actor: Admin = Depends(g
             **fields,
         ),
     )
-    from app.services.mcp_policy import cancel_tightened_tool_runs
-
     audit(db, "tool.updated", actor_id=actor.id, target_id=tool.id)
     try:
         await db.flush()

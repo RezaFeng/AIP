@@ -90,7 +90,7 @@ def test_followup_evidence_uses_untrusted_boundary_and_requires_approval(tmp_pat
             allow_followup=True,
         )
 
-    monkeypatch.setattr("app.api.v1.workspace_chat.plan_workspace_tasks", plan)
+    monkeypatch.setattr("app.services.workspace_threads.plan_workspace_tasks", plan)
 
     async def exercise():
         async with environment(tmp_path) as (sessions, client, headers):

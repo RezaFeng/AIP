@@ -65,3 +65,113 @@ def test_run_core_never_imports_workspace_modules() -> None:
             if any(mod == prefix or mod.startswith(prefix) for prefix in forbidden)
         ]
         assert not hits, "核心 Run 模块直接依赖工作区模块:\n" + "\n".join(hits)
+
+
+def _all_app_modules() -> dict[str, Path]:
+    """收集 app 目录下所有 Python 模块名与路径映射。"""
+    modules: dict[str, Path] = {}
+    for path in sorted(APP_ROOT.rglob("*.py")):
+        rel = path.relative_to(APP_ROOT)
+        module = "app." + ".".join(rel.with_suffix("").parts)
+        if module.endswith(".__init__"):
+            module = module[:-9]
+        modules[module] = path
+    return modules
+
+
+def test_api_v1_routers_never_cross_import() -> None:
+    """HTTP 接口路由模块禁止横向依赖其他路由模块，共享逻辑必须下沉到服务层。"""
+    violations: list[str] = []
+    api_v1_dir = APP_ROOT / "api" / "v1"
+    for path in sorted(api_v1_dir.glob("*.py")):
+        if path.name == "__init__.py":
+            continue
+        rel = path.relative_to(APP_ROOT.parent)
+        for lineno, module_name in _imported_modules(path):
+            if module_name == "app.api.v1" or module_name.startswith("app.api.v1."):
+                violations.append(f"{rel}:{lineno} -> {module_name}")
+    assert not violations, "接口层存在路由间横向依赖:\n" + "\n".join(violations)
+
+
+def test_no_cross_module_private_imports() -> None:
+    """跨模块禁止导入单下划线私有符号，共享能力须声明公开接口。"""
+    violations: list[str] = []
+    for path in sorted(APP_ROOT.rglob("*.py")):
+        rel = path.relative_to(APP_ROOT.parent)
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("app."):
+                for alias in node.names:
+                    if alias.name.startswith("_") and not alias.name.startswith("__"):
+                        violations.append(f"{rel}:{node.lineno} -> {node.module}.{alias.name}")
+    assert not violations, "发现跨模块私有符号导入:\n" + "\n".join(violations)
+
+
+def test_no_function_local_app_imports() -> None:
+    """函数或协程内部禁止延迟导入 app 模块以掩盖循环依赖。"""
+    violations: list[str] = []
+
+    def scan(node: ast.AST, rel: Path, *, in_function: bool = False) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            in_function = True
+        if in_function:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "app" or alias.name.startswith("app."):
+                        violations.append(f"{rel}:{node.lineno} -> {alias.name}")
+            elif isinstance(node, ast.ImportFrom) and node.module and (node.module == "app" or node.module.startswith("app.")):
+                violations.append(f"{rel}:{node.lineno} -> {node.module}")
+        for child in ast.iter_child_nodes(node):
+            scan(child, rel, in_function=in_function)
+
+    for path in sorted(APP_ROOT.rglob("*.py")):
+        rel = path.relative_to(APP_ROOT.parent)
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        scan(tree, rel)
+    assert not violations, "发现函数内延迟导入 app 模块:\n" + "\n".join(violations)
+
+
+def test_app_module_dependency_graph_is_acyclic() -> None:
+    """全应用内部模块依赖图必须是严格有向无环图，不允许任何跨模块强连通环。"""
+    modules = _all_app_modules()
+    edges: dict[str, set[str]] = {module: set() for module in modules}
+    for module, path in modules.items():
+        for _, target in _imported_modules(path):
+            if target in modules and target != module:
+                edges[module].add(target)
+
+    index = 0
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    stack: list[str] = []
+    on_stack: set[str] = set()
+    cycles: list[list[str]] = []
+
+    def strongconnect(node: str) -> None:
+        nonlocal index
+        indices[node] = lowlink[node] = index
+        index += 1
+        stack.append(node)
+        on_stack.add(node)
+        for neighbor in sorted(edges[node]):
+            if neighbor not in indices:
+                strongconnect(neighbor)
+                lowlink[node] = min(lowlink[node], lowlink[neighbor])
+            elif neighbor in on_stack:
+                lowlink[node] = min(lowlink[node], indices[neighbor])
+        if lowlink[node] == indices[node]:
+            component: list[str] = []
+            while True:
+                member = stack.pop()
+                on_stack.remove(member)
+                component.append(member)
+                if member == node:
+                    break
+            if len(component) > 1:
+                cycles.append(sorted(component))
+
+    for module in sorted(modules):
+        if module not in indices:
+            strongconnect(module)
+
+    assert not cycles, "模块依赖图存在强连通环:\n" + "\n".join(" <-> ".join(cycle) for cycle in cycles)
