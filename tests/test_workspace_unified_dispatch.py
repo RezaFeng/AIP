@@ -15,7 +15,6 @@ from app.models.agent_run import AgentRun
 from app.models.agent_share import AgentShare
 from app.models.workspace_thread import WorkspaceDispatch, WorkspaceTurnBudget
 from app.services.run_executor import execute_text_run
-from app.services.worker_tools import make_worker_tool_resolver
 from tests.test_ag_ui import environment
 from tests.test_knowledge import KnowledgeModel
 
@@ -218,13 +217,21 @@ def test_unified_workspace_approval_supports_member_runs(tmp_path, monkeypatch):
             (turn,) = snapshot["turns"]
             run_id = turn["run_id"]
             assert turn["session_id"] is not None
-            async with sessions.begin() as db:
-                (await db.get(AgentRun, run_id)).enable_text_artifact_tool = True
 
-            call = {"name": "read_text_artifact", "args": {"artifact_id": artifact_id}, "id": str(uuid4())}
+            from langchain_core.tools import tool as lc_tool
+
+            @lc_tool
+            async def protected_read(artifact_id: str) -> str:
+                """受审批保护的成员读取工具。"""
+                return f"read:{artifact_id}"
+
+            async def tools(_db, _current_run):
+                """提供受审批保护的测试工具。"""
+                return [protected_read], {"protected_read": True}
+
+            call = {"name": "protected_read", "args": {"artifact_id": artifact_id}, "id": str(uuid4())}
             model = KnowledgeModel(responses=[AIMessage(content="", tool_calls=[call]), AIMessage(content="读取完成")])
             checkpoint = tmp_path / "checkpoint.db"
-            tools = make_worker_tool_resolver(sessions)
 
             run = await execute_text_run(sessions, run_id, model, checkpoint, resolve_tools=tools)
             assert run.state == RunState.WAITING_FOR_APPROVAL, run.failure_code
