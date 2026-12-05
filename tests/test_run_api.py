@@ -48,7 +48,9 @@ def test_only_ag_ui_conversation_routes_are_exposed() -> None:
     assert "get" in paths["/api/v1/agents/{agent_id}/ag-ui/threads/{session_id}"]
     assert "/api/v1/runs" not in paths
     assert "post" not in paths["/api/v1/agents/{agent_id}/sessions/{session_id}/runs"]
+    assert "/api/v1/runs/{run_id}/interrupt" in paths
     for path in (
+        "/api/v1/runs/{run_id}/approval",
         "/api/v1/runs/{run_id}/approval/decision",
         "/api/v1/runs/{run_id}/events",
         "/api/v1/runs/{run_id}/snapshot",
@@ -86,7 +88,7 @@ def test_stream_ticket_scope_and_resource_authorization(tmp_path: Path, monkeypa
             outsider = {
                 "Authorization": f"Bearer {other.json()['data']['access_token']}",
             }
-            for suffix in ("", "/messages", "/calls", "/approval", "/ag-ui/snapshot", "/stream"):
+            for suffix in ("", "/messages", "/calls", "/interrupt", "/ag-ui/snapshot", "/stream"):
                 assert (await client.get(base + suffix, headers=outsider)).status_code == 404
             assert (await client.post(base + "/cancel", headers=outsider)).status_code == 404
             assert (await client.post(base + "/stream-ticket", headers=outsider)).status_code == 404

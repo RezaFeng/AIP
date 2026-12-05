@@ -55,7 +55,7 @@ from app.services.run_dispatcher import DatabaseRunQueue, RunQueue, dispatch_nex
 from app.services.run_executor import ToolResolver
 from app.services.workspace_coordination import coordinate_workspace_turn
 from app.services.workspace_cleanup import prune_deleted_workspace_data
-from app.services.run_manager import expire_approvals, expire_queued_runs, recover_expired_runs
+from app.services.run_manager import expire_interrupts, expire_queued_runs, recover_expired_runs
 from app.services.run_reconciler import reconcile_expired_runs
 from app.services.runtime_checkpoint import open_async_checkpointer
 from app.services.worker_monitor import WORKER_STALE_SECONDS, prune_worker_heartbeats, register_worker, stop_worker, touch_worker
@@ -281,7 +281,7 @@ async def run_worker(
                 async with AsyncSessionLocal.begin() as db:
                     await expire_mcp_owners(db)
                     recovered = await recover_expired_runs(db)
-                    expired = await expire_approvals(db)
+                    expired = await expire_interrupts(db)
                     queue_expired = await expire_queued_runs(db)
                     pruned = await prune_worker_heartbeats(db) if prune_due else 0
                 if prune_due:

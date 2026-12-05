@@ -440,9 +440,9 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
         const canContinue = snapshot?.continuable_turns?.includes(number) && !snapshot.archived && !running;
         const uncovered = snapshot?.uncovered?.[number];
         const busy = coordination?.state === "pending" || turns.some(turn => !terminalRunStates.has(turn.state));
-        const pendingApprovals = turns.filter(turn => turn.state === "waiting_for_approval").length;
+        const pendingInterrupts = turns.filter(turn => turn.state === "interrupted").length;
         const allWaiting = busy && turns.every(turn => terminalRunStates.has(turn.state)
-          || turn.state === "waiting_for_approval" || turn.waiting_for_predecessor) && pendingApprovals > 0;
+          || turn.state === "interrupted" || turn.waiting_for_predecessor) && pendingInterrupts > 0;
         const orderedTurns = turns.some(turn => turn.step != null)
           ? [...turns].sort((a, b) => (a.step ?? Infinity) - (b.step ?? Infinity)) : turns;
         const completedSteps = workflow ? turns.filter(turn => turn.state === "completed").length : 0;
@@ -474,7 +474,7 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
             {open && <>
               {!catalog && (busy || coordination || workflow || turns.length > 1 || canContinue) && <div className="workspace-round-controls">
                 <span role="status">{roundStatus}{workflow && ` · ${completedSteps} / ${workflow.steps} 步`}
-                  {pendingApprovals > 0 && ` · ${pendingApprovals} 项待审批`}
+                  {pendingInterrupts > 0 && ` · ${pendingInterrupts} 项待确认`}
                 </span>
                 {busy && <Button size="small" danger disabled={stopping !== undefined} loading={stopping === number} onClick={() => void stopTurn(number)}>停止本轮</Button>}
                 {canContinue && <Button size="small" disabled={composerDisabled} onClick={() => void send(number)}>继续执行</Button>}

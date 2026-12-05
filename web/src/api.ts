@@ -566,7 +566,7 @@ export type SessionMessage = {
   failure_code?: string | null;
   metrics?: RunMetrics | null;
 };
-export type RunDiagnosticPhase = "queued" | "waiting_for_approval" | "waiting_for_model" | "model_responding" | "executing_tool" | "cancelling" | "executor_lease_expired" | "terminal" | "unknown";
+export type RunDiagnosticPhase = "queued" | "interrupted" | "waiting_for_model" | "model_responding" | "executing_tool" | "cancelling" | "executor_lease_expired" | "terminal" | "unknown";
 export type RunDiagnostics = {
   phase: RunDiagnosticPhase;
   reason_code: "queue_deadline_reached" | "lease_expired" | "insufficient_evidence" | null;
@@ -595,14 +595,29 @@ export type WorkerStatus = {
   avg_tool_duration_ms?: number | null;
   tool_sample_count?: number;
 };
-export type ApprovalDecision = "approve" | "reject" | "reject_continue" | "stop" | "resolve";
-export type ApprovalActionDecision = { action_id: string; decision: "approve" | "reject" };
-export type RunApproval = {
-  id: string; run_id: string; state: "pending" | "approved" | "rejected" | "expired" | "cancelled" | "resolved";
-  decision?: ApprovalDecision | null; decisions?: string[] | null;
-  scope?: SessionApprovalScope; allowed_scopes?: SessionApprovalScope[];
-  actions: { name: string; arguments_hash: string; action_id?: string | null; preview?: Record<string, string | number> | null; resource_id?: string | null; resource_name?: string | null }[];
-  expires_at: string | null; decided_at: string | null;
+export type InterruptKind = "tool_approval" | "user_question";
+export type InterruptState = "pending" | "resolved" | "cancelled" | "expired";
+export type InterruptDecision = "approve" | "reject" | "reject_continue" | "stop" | "resolve" | "answer";
+export type InterruptActionDecision = { action_id: string; decision: "approve" | "reject" | "stop" };
+export type InterruptAction = {
+  name: string; arguments_hash: string; action_id?: string | null;
+  preview?: Record<string, string | number> | null; resource_id?: string | null; resource_name?: string | null;
+};
+export type AskUserOption = { label: string; description?: string | null };
+export type AskUserQuestion = {
+  question: string;
+  options: AskUserOption[];
+  allow_multiple?: boolean;
+  allow_custom?: boolean;
+  custom_placeholder?: string | null;
+};
+export type AskUserAnswer = { selected: string[]; custom_text?: string | null };
+export type RunInterrupt = {
+  id: string; run_id: string; kind: InterruptKind; state: InterruptState;
+  payload: { actions?: InterruptAction[]; question?: AskUserQuestion };
+  resolution?: { decision?: InterruptDecision | null; decisions?: string[] | null; answer?: AskUserAnswer | null; scope?: SessionApprovalScope | null } | null;
+  allowed_scopes: SessionApprovalScope[];
+  expires_at: string | null; resolved_at: string | null;
 };
 export type SessionRunPage = { items: SessionRun[]; total: number; page: number; page_size: number };
 
@@ -650,12 +665,12 @@ export const workspaceStreamUrl = (threadId: string, after: number, runCursors: 
   return `${API_ROOT}/workspace/threads/${encodeURIComponent(threadId)}/stream?${query}`;
 };
 
-export const approveWorkspaceRun = (
+export const resolveWorkspaceRunInterrupt = (
   threadId: string,
   runId: string,
-  body: { approval_id: string; decision: ApprovalDecision; decisions?: ApprovalActionDecision[]; scope?: SessionApprovalScope },
+  body: { interrupt_id: string; decision: InterruptDecision; decisions?: InterruptActionDecision[]; answer?: AskUserAnswer; scope?: SessionApprovalScope },
 ): Promise<void> =>
-  request(`/workspace/threads/${encodeURIComponent(threadId)}/runs/${encodeURIComponent(runId)}/approval`, {
+  request(`/workspace/threads/${encodeURIComponent(threadId)}/runs/${encodeURIComponent(runId)}/interrupt`, {
     method: "POST",
     body: JSON.stringify(body),
   });
@@ -680,7 +695,7 @@ export const getRunCalls = (runId: string, signal?: AbortSignal): Promise<RunCal
 export const getRunMessages = (runId: string, signal?: AbortSignal): Promise<RunMessage[]> => request(`/runs/${encodeURIComponent(runId)}/messages`, { signal });
 export const getRun = (runId: string, signal?: AbortSignal): Promise<SessionRun> => request(`/runs/${encodeURIComponent(runId)}`, { signal });
 export const getWorkerStatus = (signal?: AbortSignal): Promise<WorkerStatus> => request("/runs/workers/status", { signal });
-export const getRunApproval = (runId: string, signal?: AbortSignal): Promise<RunApproval> => request(`/runs/${encodeURIComponent(runId)}/approval`, { signal });
+export const getRunInterrupt = (runId: string, signal?: AbortSignal): Promise<RunInterrupt> => request(`/runs/${encodeURIComponent(runId)}/interrupt`, { signal });
 export const cancelRun = (runId: string): Promise<SessionRun> => request(`/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" });
 export const issueRunStreamTicket = (runId: string): Promise<{ expires_in: number }> => request(`/runs/${encodeURIComponent(runId)}/stream-ticket`, { method: "POST" });
 export type AgUiSnapshot = { resources_complete?: boolean; run: SessionRun; events: AgUiFrame[]; next_after: number; latest_sequence: number; through: number; has_more: boolean };

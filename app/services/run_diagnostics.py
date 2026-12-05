@@ -100,8 +100,8 @@ async def read_run_diagnostics(
     elif run.state == RunState.CANCEL_REQUESTED:
         phase = RunDiagnosticPhase.CANCELLING
         reason = RunDiagnosticReason.LEASE_EXPIRED if expired_lease else None
-    elif run.state == RunState.WAITING_FOR_APPROVAL:
-        phase = RunDiagnosticPhase.WAITING_FOR_APPROVAL
+    elif run.state == RunState.INTERRUPTED:
+        phase = RunDiagnosticPhase.INTERRUPTED
     elif run.state == RunState.QUEUED:
         phase = RunDiagnosticPhase.QUEUED
         started = run.create_time

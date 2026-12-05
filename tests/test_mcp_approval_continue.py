@@ -20,10 +20,11 @@ from app.models.admin import Admin
 from app.models.agent_run import AgentRun
 from app.models.agent_run_message import AgentRunMessage
 from app.models.base import Base, shanghai_now
+from app.core.enums.run import InterruptKind, InterruptState
 from app.services.run_dispatcher import dispatch_next_run
 from app.services.run_executor import execute_text_run
-from app.services.run_manager import RunConflictError, create_run, get_owned_approval
-from app.services.session_approval import decide_approval
+from app.services.run_interrupts import persist_interrupt, resolve_interrupt
+from app.services.run_manager import RunConflictError, create_run, get_owned_interrupt
 from app.services.run_approval_policy import approval_preview
 
 
@@ -120,12 +121,13 @@ def test_real_graph_approval_continuation_and_legacy_stop(tmp_path: Path, decisi
                 checkpoint,
                 resolve_tools=tools,
             )
-            assert paused.state == "waiting_for_approval" and not executed
+            assert paused.state == "interrupted" and not executed
             async with sessions.begin() as db:
-                approval = await get_owned_approval(db, run.id, 1)
-                assert [action["call_id"] for action in approval.actions] == ["query-1", "delete-1"]
-                assert len({action["action_id"] for action in approval.actions}) == 2
-                assert approval.actions[1]["preview"] == {
+                interrupt = await get_owned_interrupt(db, run.id, 1)
+                actions = interrupt.payload["actions"]
+                assert [action["call_id"] for action in actions] == ["query-1", "delete-1"]
+                assert len({action["action_id"] for action in actions}) == 2
+                assert actions[1]["preview"] == {
                     "order_id": "order-7",
                 }
                 decisions = (
@@ -134,17 +136,16 @@ def test_real_graph_approval_continuation_and_legacy_stop(tmp_path: Path, decisi
                             "action_id": action["action_id"],
                             "decision": "approve" if index == 0 else "reject",
                         }
-                        for index, action in enumerate(approval.actions)
+                        for index, action in enumerate(actions)
                     ]
                     if decision == "resolve"
                     else None
                 )
-                await decide_approval(db, run.id, 1, decision, expected_approval_id=approval.id, decisions=decisions)
-                # 精确同决定是幂等重试，相反决定拒绝覆盖。
-                again = await decide_approval(db, run.id, 1, decision, expected_approval_id=approval.id, decisions=decisions)
-                assert again.decision == decision
+                await resolve_interrupt(db, run.id, 1, decision, expected_interrupt_id=interrupt.id, decisions=decisions)
+                again = await resolve_interrupt(db, run.id, 1, decision, expected_interrupt_id=interrupt.id, decisions=decisions)
+                assert again.resolution["decision"] == decision
                 with pytest.raises(RunConflictError):
-                    await decide_approval(db, run.id, 1, "approve", expected_approval_id=approval.id)
+                    await resolve_interrupt(db, run.id, 1, "approve", expected_interrupt_id=interrupt.id)
             if decision in {"stop", "reject"}:
                 async with sessions() as db:
                     assert (await db.get(AgentRun, run.id)).state == "cancelled"
@@ -189,7 +190,7 @@ def test_batch_stop_and_invalid_binding_execute_nothing(tmp_path):
     """整批出现 stop 优先终止；错序、缺项、过期不能变成隐式批准。"""
 
     async def exercise():
-        from app.services.run_manager import claim_run, create_approval_request
+        from app.services.run_manager import claim_run, create_interrupt_request
 
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'batch.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -199,26 +200,29 @@ def test_batch_stop_and_invalid_binding_execute_nothing(tmp_path):
             async with sessions.begin() as db:
                 run = await create_run(db, 1, input_text="两个动作")
                 run = await claim_run(db, run.id)
-                approval = await create_approval_request(
+                interrupt = await create_interrupt_request(
                     db,
                     run.id,
                     run.lease_token,
                     "checkpoint",
-                    [
-                        {
-                            "name": "one",
-                            "arguments_hash": "a" * 64,
-                            "action_id": "first",
-                        },
-                        {
-                            "name": "two",
-                            "arguments_hash": "b" * 64,
-                            "action_id": "second",
-                        },
-                    ],
+                    kind=InterruptKind.TOOL_APPROVAL,
+                    payload={
+                        "actions": [
+                            {
+                                "name": "one",
+                                "arguments_hash": "a" * 64,
+                                "action_id": "first",
+                            },
+                            {
+                                "name": "two",
+                                "arguments_hash": "b" * 64,
+                                "action_id": "second",
+                            },
+                        ],
+                    },
                 )
                 with pytest.raises(ValueError):
-                    await decide_approval(
+                    await resolve_interrupt(
                         db,
                         run.id,
                         1,
@@ -240,26 +244,29 @@ def test_batch_stop_and_invalid_binding_execute_nothing(tmp_path):
                         "decision": "stop",
                     },
                 ]
-                await decide_approval(db, run.id, 1, "resolve", decisions=chosen)
-                assert run.state == "cancelled" and approval.state == "rejected"
+                await resolve_interrupt(db, run.id, 1, "resolve", decisions=chosen)
+                assert run.state == "cancelled" and interrupt.state == InterruptState.CANCELLED
                 other = await create_run(db, 1, input_text="审批过期")
                 other = await claim_run(db, other.id)
-                expired = await create_approval_request(
+                expired = await create_interrupt_request(
                     db,
                     other.id,
                     other.lease_token,
                     "expired",
-                    [
-                        {
-                            "name": "one",
-                            "arguments_hash": "a" * 64,
-                        }
-                    ],
+                    kind=InterruptKind.TOOL_APPROVAL,
+                    payload={
+                        "actions": [
+                            {
+                                "name": "one",
+                                "arguments_hash": "a" * 64,
+                            }
+                        ],
+                    },
                 )
                 expired.expires_at = shanghai_now(naive=True) - timedelta(seconds=1)
                 await db.flush()
                 with pytest.raises(RunConflictError):
-                    await decide_approval(db, other.id, 1, "reject_continue")
+                    await resolve_interrupt(db, other.id, 1, "reject_continue")
         finally:
             await engine.dispose()
 

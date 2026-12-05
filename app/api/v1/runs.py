@@ -11,8 +11,6 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.run import PlatformRunWindow, RunState
-from app.core.enums.mcp import SessionApprovalScope
-from app.core.enums.artifact import ArtifactState
 from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.config import get_config
@@ -26,10 +24,8 @@ from app.core.security import (
 )
 from app.db.session import get_db_session
 from app.models.admin import Admin
-from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.schemas.run import (
-    ApprovalOut,
     PlatformRunResponse,
     RunDetailResponse,
     RunMessageOut,
@@ -43,16 +39,16 @@ from app.services.ag_ui_projection import load_projection
 from app.services.memory_retrieval import list_memory_retrievals
 from app.services.message_attachments import load_message_artifacts, load_message_attachments
 from app.services.run_event_stream import notify_run_event
+from app.services.run_interrupts import interrupt_output
 from app.services.run_manager import (
     RunConflictError,
     RunNotFoundError,
     get_event_seq,
-    get_owned_approval,
+    get_owned_interrupt,
     get_owned_messages,
     get_owned_run,
     request_cancel,
 )
-from app.services.session_approval import prepare_session_grant
 from app.services.session_runs import build_run_stream, get_authorized_run
 from app.services.worker_monitor import inspect_worker_status
 from app.services.run_calls import load_run_calls
@@ -66,34 +62,6 @@ router = APIRouter(prefix="/runs", tags=["runs"])
 def _run_data(run, event_seq: int) -> dict:
     """将运行转换为不含租约和内部检查点的公开结构。"""
     return RunOut.from_run(run, event_seq).model_dump(mode="json")
-
-
-async def _approval_data(db: AsyncSession, approval: object, owner_id: int) -> dict:
-    """仅为当前所有者补充仍可访问的审批目标文件名。"""
-    data = ApprovalOut.model_validate(approval).model_dump(mode="json")
-    run = await get_owned_run(db, approval.run_id, owner_id)
-    mcp_settings = get_config().to_mcp_settings()
-    for scope in (SessionApprovalScope.TOOL, SessionApprovalScope.ALL):
-        try:
-            await prepare_session_grant(db, run, approval, scope, settings=mcp_settings)
-        except ValueError:
-            continue
-        data["allowed_scopes"].append(scope)
-    for action in data["actions"]:
-        resource_id = action.get("resource_id")
-        if resource_id is None:
-            continue
-        artifact = await db.get(Artifact, resource_id)
-        if (
-            artifact is not None
-            and artifact.owner_id == owner_id
-            and artifact.state == ArtifactState.READY
-            and artifact.status == 1
-            and artifact.is_deleted == 0
-            and (artifact.expires_at is None or artifact.expires_at > shanghai_now(naive=True))
-        ):
-            action["resource_name"] = artifact.filename
-    return data
 
 
 @router.get("/workers/status", summary="查询运行执行器状态", response_model=WorkerStatusResponse)
@@ -180,15 +148,14 @@ async def read_messages(run_id: str, actor: Admin = Depends(get_current_admin), 
     return api_response(data=result, is_pop=False)
 
 
-@router.get("/{run_id}/approval", summary="查询运行审批请求")
-async def read_approval(run_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    """仅向运行所有者展示待审核工具和参数摘要。"""
+@router.get("/{run_id}/interrupt", summary="查询运行中断请求")
+async def read_interrupt(run_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     await get_authorized_run(db, run_id, actor.id)
     try:
-        approval = await get_owned_approval(db, run_id, actor.id)
+        interrupt = await get_owned_interrupt(db, run_id, actor.id)
     except RunNotFoundError:
-        raise CustomException(status_code=404, custom_code=10002, detail="审批请求不存在") from None
-    return api_response(data=await _approval_data(db, approval, actor.id), datetime_format=False)
+        raise CustomException(status_code=404, custom_code=10002, detail="中断请求不存在") from None
+    return api_response(data=await interrupt_output(db, interrupt, actor.id, mcp_settings=get_config().to_mcp_settings()), datetime_format=False)
 
 
 @router.get("/{run_id}/calls", summary="读取本轮实际调用名称与执行状态")

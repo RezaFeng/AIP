@@ -27,14 +27,14 @@ from app.services.run_manager import (
     append_model_attempt,
     append_tool_event,
     claim_run,
-    create_approval_request,
     create_run,
     expire_queued_runs,
     get_event_seq,
     request_cancel,
-    resume_approved_run,
+    resume_interrupted_run,
 )
-from app.services.session_approval import decide_approval
+from app.core.enums.run import InterruptKind
+from app.services.run_interrupts import persist_interrupt, resolve_interrupt
 from app.services.worker_monitor import inspect_worker_status, register_worker
 
 
@@ -95,23 +95,26 @@ def test_run_diagnostics_phases(tmp_path: Path) -> None:
                 await append_tool_event(db, run.id, token, Event.TOOL_COMPLETED, call_a, "tool")
             assert (await diagnostic()).phase == Phase.EXECUTING_TOOL
             async with sessions.begin() as db:
-                approval = await create_approval_request(
+                interrupt = await persist_interrupt(
                     db,
                     run.id,
                     token,
                     "checkpoint",
-                    [
-                        {
-                            "name": "tool",
-                            "arguments_hash": "a" * 64,
-                        },
-                    ],
+                    InterruptKind.TOOL_APPROVAL,
+                    {
+                        "actions": [
+                            {
+                                "name": "tool",
+                                "arguments_hash": "a" * 64,
+                            },
+                        ],
+                    },
                 )
-                assert approval.expires_at is None
-            assert (await diagnostic()).phase == Phase.WAITING_FOR_APPROVAL
+                assert interrupt.expires_at is None
+            assert (await diagnostic()).phase == Phase.INTERRUPTED
             async with sessions.begin() as db:
-                await decide_approval(db, run.id, 1, "approve")
-                resumed = await resume_approved_run(db, run.id)
+                await resolve_interrupt(db, run.id, 1, "approve")
+                resumed = await resume_interrupted_run(db, run.id)
             assert resumed is not None
             assert (await diagnostic()).phase == Phase.UNKNOWN
             assert (await diagnostic()).queue_wait_ms == first_claim.queue_wait_ms

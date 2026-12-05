@@ -101,7 +101,7 @@ async def resume_agent_run(client, run_id, *, decision="approve", expected_appro
     run = run_response.json()["data"]
     endpoint = f"/api/v1/agents/{run['agent_id']}/ag-ui"
     history = await client.get(f"{endpoint}/threads/{run['session_id']}", **kwargs)
-    approval = await client.get(f"/api/v1/runs/{run_id}/approval", **kwargs)
+    approval = await client.get(f"/api/v1/runs/{run_id}/interrupt", **kwargs)
     body = {
         "threadId": run["session_id"],
         "runId": str(uuid4()),

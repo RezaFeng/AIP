@@ -34,9 +34,10 @@ from app.models.agent_run import AgentRun
 from app.models.base import Base, shanghai_now
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
 from app.models.tool_execution import ToolExecutionLease
+from app.core.enums.run import InterruptKind
 from app.services.mcp_tools import _PinnedMcpTransport, _discover_session
-from app.services.run_manager import claim_run, create_approval_request, create_run
-from app.services.session_approval import decide_approval
+from app.services.run_interrupts import persist_interrupt, resolve_interrupt
+from app.services.run_manager import claim_run, create_run
 from app.services.tool_execution import ToolCapacityError, acquire_tool_slot, release_tool_slot, tool_execution_slot
 from app.services.tool_resources import (
     BUILD_RESERVATION_BYTES,
@@ -739,10 +740,10 @@ def test_external_write_injects_idempotency_and_never_replays(tmp_path, monkeypa
             checkpoint = tmp_path / "write-checkpoints.db"
             result = await execute_text_run(sessions, run.id, model, checkpoint, resolve_tools=make_worker_tool_resolver(sessions))
             for _ in range(3):
-                if result.state != "waiting_for_approval":
+                if result.state != "interrupted":
                     break
                 async with sessions.begin() as db:
-                    await decide_approval(db, run.id, 1, "approve")
+                    await resolve_interrupt(db, run.id, 1, "approve")
                 result = await execute_text_run(sessions, run.id, model, checkpoint, resolve_tools=make_worker_tool_resolver(sessions), resume=True)
             assert result.state == ("timed_out" if remote_fails else "failed"), result.failure_code
             assert len(calls) == 1, result.failure_code
@@ -808,17 +809,20 @@ def test_credential_revoke_closes_approval_and_signals_running_run(tmp_path, mon
                     db.add(RunTool(run_id=run.id, tool_id=tool["id"], tool_version=1, content_hash=tool["content_hash"]))
                     claimed = await claim_run(db, run.id)
                     if waiting:
-                        await create_approval_request(
+                        await persist_interrupt(
                             db,
                             run.id,
                             claimed.lease_token,
                             "checkpoint",
-                            [
-                                {
-                                    "name": tool["model_name"],
-                                    "arguments_hash": "a" * 64,
-                                },
-                            ],
+                            InterruptKind.TOOL_APPROVAL,
+                            {
+                                "actions": [
+                                    {
+                                        "name": tool["model_name"],
+                                        "arguments_hash": "a" * 64,
+                                    },
+                                ],
+                            },
                         )
                     runs.append(run.id)
             revoked = await client.post(

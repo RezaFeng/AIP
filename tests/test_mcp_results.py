@@ -33,8 +33,8 @@ from app.services import mcp_tools
 from app.services.mcp_results import deliver_mcp_result, redact_result
 from app.core.credentials import encrypt_credentials
 from app.services.run_dispatcher import dispatch_next_run
+from app.services.run_interrupts import resolve_interrupt
 from app.services.run_manager import create_run, request_cancel
-from app.services.session_approval import decide_approval
 from app.services.tool_execution import CURRENT_TOOL_CALL_ID
 from app.services.tool_registry import ToolContext
 from app.services.tool_results import read_result_page, result_reader_tool
@@ -347,9 +347,9 @@ def test_formal_worker_large_write_success_or_unknown_without_replay(tmp_path, m
             resolver = make_worker_tool_resolver(sessions, settings=get_config().to_app_settings())
             app_settings = get_config().to_app_settings()
             paused = await dispatch_next_run(sessions, tmp_path / "checkpoint.db", resolve_model=resolve_model, resolve_tools=resolver, settings=app_settings)
-            assert paused.state == "waiting_for_approval"
+            assert paused.state == "interrupted"
             async with sessions.begin() as db:
-                await decide_approval(db, run.id, 1, "approve")
+                await resolve_interrupt(db, run.id, 1, "approve")
             result = await dispatch_next_run(sessions, tmp_path / "checkpoint.db", resolve_model=resolve_model, resolve_tools=resolver, settings=app_settings)
             assert calls == [1]
             async with sessions() as db:

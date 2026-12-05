@@ -534,11 +534,11 @@ def test_workspace_model_tool_read_requires_approval(tmp_path, monkeypatch):
             model = KnowledgeModel(responses=[AIMessage(content="", tool_calls=[call]), AIMessage(content="文件已读取")])
             checkpoint = tmp_path / "checkpoint.db"
             run = await execute_text_run(sessions, run_id, model, checkpoint, resolve_tools=tools)
-            assert run.state == RunState.WAITING_FOR_APPROVAL and run.tool_call_count == 0
-            approval = (await client.get(f"/api/v1/runs/{run_id}/approval", headers=headers)).json()["data"]
-            assert approval["actions"][0]["name"] == "protected_read" and "private note" not in str(approval)
-            payload = dict(approval_id=approval["id"], decision="approve")
-            suffix = f"/runs/{run_id}/approval"
+            assert run.state == RunState.INTERRUPTED and run.tool_call_count == 0
+            interrupt = (await client.get(f"/api/v1/runs/{run_id}/interrupt", headers=headers)).json()["data"]
+            assert interrupt["payload"]["actions"][0]["name"] == "protected_read" and "private note" not in str(interrupt)
+            payload = dict(interrupt_id=interrupt["id"], decision="approve")
+            suffix = f"/runs/{run_id}/interrupt"
             assert (await client.post(other_url + suffix, headers=headers, json=payload)).status_code == 404
             assert (await client.post(url + suffix, headers=headers, json=payload)).status_code == 200
             run = await execute_text_run(sessions, run_id, model, checkpoint, resolve_tools=tools, resume=True)

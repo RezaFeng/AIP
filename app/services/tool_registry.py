@@ -91,10 +91,8 @@ ToolResultHook = Callable[[AsyncSession, ToolContext | None, str, Any], Awaitabl
 
 
 @runtime_checkable
-class ApprovalPauseAware(Protocol):
-    """标识支持在审批挂起阶段暂停底层有状态资源计时的组件。"""
-
-    def pause_for_approval(self, run_id: str) -> None: ...
+class InterruptPauseAware(Protocol):
+    def pause_for_interrupt(self, run_id: str) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,6 +140,7 @@ class ToolSpec:
     on_result: ToolResultHook | None = None
     cache_policy: ToolCachePolicy | None = None
     consumes_tool_budget: bool = True
+    uses_execution_slot: bool = True
 
 
 class ToolSource(Protocol):

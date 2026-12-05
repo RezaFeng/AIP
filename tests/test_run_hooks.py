@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.enums.run import ApprovalDecision, RunRuntimeFailureReason, RunState
+from app.core.enums.run import InterruptDecision, InterruptKind, RunRuntimeFailureReason, RunState
 from app.core.enums.workspace import WorkspaceCoordination
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
@@ -28,15 +28,14 @@ from app.services.run_hooks import (
     unregister_run_dispatch_filter,
     unregister_run_state_listener,
 )
+from app.services.run_interrupts import persist_interrupt, resolve_interrupt
 from app.services.run_manager import (
     RunConflictError,
     claim_run,
-    create_approval_request,
     create_run,
     fail_run,
-    resume_approved_run,
+    resume_interrupted_run,
 )
-from app.services.session_approval import decide_approval
 from app.services.session_runs import create_session_run
 from app.services.workspace_hooks import register_workspace_run_hooks
 
@@ -118,16 +117,23 @@ def test_custom_run_hooks_intercept_lifecycle_and_dispatch(tmp_path: Path) -> No
                 claimed = await claim_run(db, kept.id)
 
             async with sessions.begin() as db:
-                await create_approval_request(db, claimed.id, claimed.lease_token, "cp-1", [{"name": "t", "arguments_hash": "a" * 64}])
-                await decide_approval(db, claimed.id, 1, ApprovalDecision.APPROVE)
+                await persist_interrupt(
+                    db,
+                    claimed.id,
+                    claimed.lease_token,
+                    "cp-1",
+                    InterruptKind.TOOL_APPROVAL,
+                    {"actions": [{"name": "t", "arguments_hash": "a" * 64}]},
+                )
+                await resolve_interrupt(db, claimed.id, 1, InterruptDecision.APPROVE)
 
             block_claim = True
             with pytest.raises(RunConflictError, match="自定义领取槽位拒绝"):
                 async with sessions.begin() as db:
-                    await resume_approved_run(db, claimed.id)
+                    await resume_interrupted_run(db, claimed.id)
 
             assert (kept.id, RunState.RUNNING) in seen_states
-            assert (kept.id, RunState.WAITING_FOR_APPROVAL) in seen_states
+            assert (kept.id, RunState.INTERRUPTED) in seen_states
             assert skipped.id != kept.id
         finally:
             unregister_run_claim_guard("test_custom")

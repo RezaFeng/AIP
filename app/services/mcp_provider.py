@@ -53,10 +53,10 @@ class McpToolProvider:
         if self._sessions is not None:
             await self._sessions.close_run(run_id, lost=lost)
 
-    def pause_for_approval(self, run_id: str) -> None:
-        """在等待人工审批期间暂停会话空闲与存活计时。"""
+    def pause_for_interrupt(self, run_id: str) -> None:
+        """在等待人工中断期间暂停会话空闲与存活计时。"""
         if self._sessions is not None:
-            self._sessions.pause_for_approval(run_id)
+            self._sessions.pause_for_interrupt(run_id)
 
     async def aclose(self) -> None:
         """释放全部托管会话。"""

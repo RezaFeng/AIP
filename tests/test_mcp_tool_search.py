@@ -24,8 +24,8 @@ from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
 from app.services.mcp_tool_search import search_score, selected_mcp_tools
 from app.services.run_dispatcher import dispatch_next_run
 from app.services.run_executor import execute_text_run
+from app.services.run_interrupts import resolve_interrupt
 from app.services.run_manager import create_run
-from app.services.session_approval import decide_approval
 from app.services.worker_tools import McpToolSource, make_worker_tool_resolver
 from app.services import mcp_tools
 from tests.test_mcp_results import remote_server
@@ -226,10 +226,10 @@ def test_dynamic_real_http_write_survives_new_worker_and_approval(tmp_path, monk
 
             checkpoint = tmp_path / "checkpoint.db"
             paused = await dispatch_next_run(sessions, checkpoint, resolve_model=resolve_model, resolve_tools=make_worker_tool_resolver(sessions))
-            assert paused.state == "waiting_for_approval", paused.failure_code
+            assert paused.state == "interrupted", paused.failure_code
             assert not calls
             async with sessions.begin() as db:
-                await decide_approval(db, run.id, 1, decision)
+                await resolve_interrupt(db, run.id, 1, decision)
             # 新建 resolver 与运行时，选择必须来自检查点，不能依赖旧对象内存。
             result = await dispatch_next_run(sessions, checkpoint, resolve_model=resolve_model, resolve_tools=make_worker_tool_resolver(sessions))
             if mode in {"remote_error", "transport_limit"}:

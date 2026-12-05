@@ -463,7 +463,7 @@ def test_connection_selection_sharing_revocation_and_upgrade(tmp_path: Path, mon
                     recipient_run_id = run.id
                     waiting = await create_run(db, 2, agent_id=aid, input_text="approval")
                     await snapshot_run_tools(db, waiting.id, aid, 2)
-                    waiting.state = RunState.WAITING_FOR_APPROVAL
+                    waiting.state = RunState.INTERRUPTED
                     waiting_id = waiting.id
                 current[0] = actors[2]
                 assert await request("GET", "/mcp-connections/catalog") == []
@@ -619,7 +619,7 @@ def test_connection_selection_sharing_revocation_and_upgrade(tmp_path: Path, mon
                     recipient_run_id = fresh.id
                     fresh_waiting = await create_run(db, 2, agent_id=rid)
                     await snapshot_run_tools(db, fresh_waiting.id, rid, 2)
-                    fresh_waiting.state = RunState.WAITING_FOR_APPROVAL
+                    fresh_waiting.state = RunState.INTERRUPTED
                     waiting_id = fresh_waiting.id
                 # 借用撤销取消排队及审批中的运行，并在调用前重验。
                 current[0] = actors[0]

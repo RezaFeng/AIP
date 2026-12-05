@@ -14,13 +14,14 @@ from sqlalchemy import func, select, update
 
 from app.api.v1 import ag_ui as endpoint
 from app.core.enums.common import MessageRole
-from app.core.enums.run import AgUiConflictReason, ApprovalDecision, RunState, SessionModelReason, SessionSubmissionReason
+from app.core.enums.run import AgUiConflictReason, InterruptDecision, InterruptKind, RunState, SessionModelReason, SessionSubmissionReason
 from app.models.agent_run import AgentRun
 from app.models.agent_run_message import AgentRunMessage
 from app.models.agent_run_public_history import AgentRunPublicHistory
 from app.models.agent_session import AgentSession
 from app.services import ag_ui_history as history
-from app.services.run_manager import append_text_delta, claim_run, complete_run, create_approval_request, get_event_seq, resume_approved_run
+from app.services.run_interrupts import persist_interrupt, resolve_interrupt
+from app.services.run_manager import append_text_delta, claim_run, complete_run, get_event_seq, resume_interrupted_run
 from tests.test_ag_ui import environment
 
 URL = "/api/v1/agents/1/ag-ui"
@@ -287,27 +288,27 @@ def test_approval_history_is_not_cached_as_terminal(tmp_path, monkeypatch):
             async with sessions.begin() as db:
                 claimed = await claim_run(db, run_id)
                 await append_text_delta(db, run_id, claimed.lease_token, "审批前")
-                await create_approval_request(
+                await persist_interrupt(
                     db,
                     run_id,
                     claimed.lease_token,
                     "checkpoint",
-                    [
-                        {
-                            "name": "write",
-                            "arguments_hash": "a" * 64,
-                        }
-                    ],
+                    InterruptKind.TOOL_APPROVAL,
+                    {
+                        "actions": [
+                            {
+                                "name": "write",
+                                "arguments_hash": "a" * 64,
+                            }
+                        ],
+                    },
                 )
                 pause_seq = await get_event_seq(db, run_id)
             snapshot = (await client.get(f"{URL}/threads/session", headers=headers)).json()["data"]["messages"]
             async with sessions.begin() as db:
                 assert await db.get(AgentRunPublicHistory, run_id) is None
-                # 状态恢复沿用正式审批事务。
-                from app.services.session_approval import decide_approval
-
-                await decide_approval(db, run_id, 1, ApprovalDecision.APPROVE)
-                resumed = await resume_approved_run(db, run_id)
+                await resolve_interrupt(db, run_id, 1, InterruptDecision.APPROVE)
+                resumed = await resume_interrupted_run(db, run_id)
                 await append_text_delta(db, run_id, resumed.lease_token, "审批后")
                 await complete_run(db, run_id, resumed.lease_token, final_text="审批后")
             final = (await client.get(f"{URL}/threads/session", headers=headers)).json()["data"]["messages"]

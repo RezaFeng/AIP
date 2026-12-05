@@ -224,8 +224,8 @@ def test_live_skill_dependency_tool_versions_and_mcp_approval(tmp_path: Path, mo
                 await worker_once()
                 state = (await client.get(f"/api/v1/runs/{run_id}", headers=other)).json()["data"]
                 if mcp:
-                    assert state["state"] == "waiting_for_approval", state.get("failure_code")
-                    assert (await client.get(f"/api/v1/runs/{run_id}/approval", headers=owner)).status_code == 404
+                    assert state["state"] == "interrupted", state.get("failure_code")
+                    assert (await client.get(f"/api/v1/runs/{run_id}/interrupt", headers=owner)).status_code == 404
                     decision = await resume_agent_run(client, run_id, headers=other)
                     assert decision.status_code == 200, decision.text
                     await worker_once()

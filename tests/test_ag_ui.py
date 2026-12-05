@@ -37,12 +37,13 @@ from app.services.run_manager import (
     append_tool_event,
     claim_run,
     complete_run,
-    create_approval_request,
+    create_interrupt_request,
     create_run,
     fail_run,
-    resume_approved_run,
+    resume_interrupted_run,
 )
-from app.services.session_approval import decide_approval
+from app.core.enums.run import InterruptKind
+from app.services.run_interrupts import persist_interrupt, resolve_interrupt
 
 SCHEMA = json.loads((Path(__file__).parent / "fixtures/ag-ui/1.0.schema.json").read_text())
 VALIDATOR = Draft202012Validator(SCHEMA)
@@ -205,21 +206,24 @@ def test_approval_attempts_and_failure_are_durable(tmp_path: Path) -> None:
                     agent_max_output_tokens=None,
                 )
                 claimed = await claim_run(db, run.id)
-                approval = await create_approval_request(
+                interrupt = await persist_interrupt(
                     db,
                     run.id,
                     claimed.lease_token,
                     "checkpoint-1",
-                    [
-                        {
-                            "name": "write_report",
-                            "arguments_hash": "a" * 64,
-                        },
-                    ],
+                    InterruptKind.TOOL_APPROVAL,
+                    {
+                        "actions": [
+                            {
+                                "name": "write_report",
+                                "arguments_hash": "a" * 64,
+                            },
+                        ],
+                    },
                 )
-                await decide_approval(db, run.id, 1, "approve", expected_approval_id=approval.id)
-                approval.ag_ui_run_id = "resumed-protocol-run"
-                resumed = await resume_approved_run(db, run.id)
+                await resolve_interrupt(db, run.id, 1, "approve", expected_interrupt_id=interrupt.id)
+                interrupt.ag_ui_run_id = "resumed-protocol-run"
+                resumed = await resume_interrupted_run(db, run.id)
                 await append_reasoning_delta(db, run.id, resumed.lease_token, "允许公开的摘要")
                 await fail_run(db, run.id, resumed.lease_token, "model_error")
                 _, frames = await load_projection(db, run)
@@ -228,7 +232,7 @@ def test_approval_attempts_and_failure_are_durable(tmp_path: Path) -> None:
                 assert len(starts) == 2 and starts[0]["runId"] != starts[1]["runId"]
                 assert starts[1]["runId"] == "resumed-protocol-run" and "parentRunId" not in starts[1]
                 finished = [event for event in events if event["type"] == "RUN_FINISHED"]
-                assert len(finished) == 1 and finished[0]["outcome"]["interrupts"][0]["id"] == approval.id
+                assert len(finished) == 1 and finished[0]["outcome"]["interrupts"][0]["id"] == interrupt.id
                 assert events[-1]["type"] == "RUN_ERROR"
                 assert run.model_call_count == run.tool_call_count == 0
 
@@ -322,18 +326,21 @@ def test_standard_post_and_resume_preserve_public_history(tmp_path: Path, monkey
                 if not submitted:
                     async with sessions.begin() as db:
                         claimed = await claim_run(db, run.id)
-                        await create_approval_request(
+                        await create_interrupt_request(
                             db,
                             run.id,
                             claimed.lease_token,
                             "approval-checkpoint",
-                            [
-                                {
-                                    "name": "write_report",
-                                    "arguments_hash": "a" * 64,
-                                    "action_id": "bound-write-action",
-                                },
-                            ],
+                            kind=InterruptKind.TOOL_APPROVAL,
+                            payload={
+                                "actions": [
+                                    {
+                                        "name": "write_report",
+                                        "arguments_hash": "a" * 64,
+                                        "action_id": "bound-write-action",
+                                    },
+                                ],
+                            },
                         )
                 submitted.append(run.id)
                 return run
@@ -342,7 +349,7 @@ def test_standard_post_and_resume_preserve_public_history(tmp_path: Path, monkey
                 """标准恢复批准后由独立数据库会话完成后半轮。"""
                 if kwargs.get("after", 0):
                     async with sessions.begin() as worker_db:
-                        claimed = await resume_approved_run(worker_db, run_id)
+                        claimed = await resume_interrupted_run(worker_db, run_id)
                         await append_text_delta(worker_db, run_id, claimed.lease_token, "审批后完成")
                         await complete_run(worker_db, run_id, claimed.lease_token, final_text="审批后完成")
                 await db.rollback()
@@ -576,17 +583,20 @@ def test_standard_cancelled_resume_has_its_own_run(tmp_path: Path) -> None:
                     agent_max_output_tokens=None,
                 )
                 claimed = await claim_run(db, run.id)
-                approval = await create_approval_request(
+                interrupt = await persist_interrupt(
                     db,
                     run.id,
                     claimed.lease_token,
                     "cancel-checkpoint",
-                    [
-                        {
-                            "name": "write_report",
-                            "arguments_hash": "b" * 64,
-                        },
-                    ],
+                    InterruptKind.TOOL_APPROVAL,
+                    {
+                        "actions": [
+                            {
+                                "name": "write_report",
+                                "arguments_hash": "b" * 64,
+                            },
+                        ],
+                    },
                 )
             endpoint = "/api/v1/agents/1/ag-ui"
             history = (await client.get(f"{endpoint}/threads/session", headers=headers)).json()["data"]["messages"]
@@ -596,7 +606,7 @@ def test_standard_cancelled_resume_has_its_own_run(tmp_path: Path) -> None:
                 "messages": history,
                 "resume": [
                     {
-                        "interruptId": approval.id,
+                        "interruptId": interrupt.id,
                         "status": "cancelled",
                     },
                 ],

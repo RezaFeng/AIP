@@ -9,7 +9,7 @@ class RunState(StrEnum):
 
     QUEUED = "queued"
     RUNNING = "running"
-    WAITING_FOR_APPROVAL = "waiting_for_approval"
+    INTERRUPTED = "interrupted"
     CANCEL_REQUESTED = "cancel_requested"
     COMPLETED = "completed"
     FAILED = "failed"
@@ -141,7 +141,7 @@ class RunDiagnosticPhase(StrEnum):
     """从运行状态和当前执行证据推导的公开阶段。"""
 
     QUEUED = "queued"
-    WAITING_FOR_APPROVAL = "waiting_for_approval"
+    INTERRUPTED = "interrupted"
     WAITING_FOR_MODEL = "waiting_for_model"
     MODEL_RESPONDING = "model_responding"
     EXECUTING_TOOL = "executing_tool"
@@ -159,25 +159,31 @@ class RunDiagnosticReason(StrEnum):
     INSUFFICIENT_EVIDENCE = "insufficient_evidence"
 
 
-class ApprovalState(StrEnum):
-    """人工审批请求的状态。"""
+class InterruptKind(StrEnum):
+    """运行中断类型。"""
+
+    TOOL_APPROVAL = "tool_approval"
+    USER_QUESTION = "user_question"
+
+
+class InterruptState(StrEnum):
+    """运行中断请求的状态。"""
 
     PENDING = "pending"
-    APPROVED = "approved"
-    REJECTED = "rejected"
-    EXPIRED = "expired"
-    CANCELLED = "cancelled"
     RESOLVED = "resolved"
+    CANCELLED = "cancelled"
+    EXPIRED = "expired"
 
 
-class ApprovalDecision(StrEnum):
-    """用户提交的审批决定。"""
+class InterruptDecision(StrEnum):
+    """用户提交的中断处置决定。"""
 
     APPROVE = "approve"
     REJECT = "reject"
     REJECT_CONTINUE = "reject_continue"
     STOP = "stop"
     RESOLVE = "resolve"
+    ANSWER = "answer"
 
 
 class SessionSubmissionReason(StrEnum):

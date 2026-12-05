@@ -24,7 +24,7 @@ from app.models.agent_run_message import AgentRunMessage
 from app.models.agent_session import AgentSession
 from app.models.artifact import Artifact
 from app.models.knowledge import KnowledgeRetrieval
-from app.models.run_approval import RunApproval
+from app.models.run_interrupt import RunInterrupt
 from app.models.tool import ToolInvocation
 from app.services.run_reconciler import CheckpointReadModel
 from app.services.runtime_checkpoint import open_async_checkpointer
@@ -118,7 +118,7 @@ async def branch_history(
         select(Artifact.id).where(Artifact.run_id.in_(ids)),
         select(ToolInvocation.id).where(ToolInvocation.run_id.in_(ids)),
         select(KnowledgeRetrieval.id).where(KnowledgeRetrieval.run_id.in_(ids)),
-        select(RunApproval.id).where(RunApproval.run_id.in_(ids)),
+        select(RunInterrupt.id).where(RunInterrupt.run_id.in_(ids)),
     ):
         if await db.scalar(statement.limit(1)) is not None:
             raise branch_conflict("来源历史含工具、审批、知识或文件操作，请选择更早的纯文本回复")

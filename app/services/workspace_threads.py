@@ -35,7 +35,7 @@ from app.services.identity import audit
 from app.services.personal_memory import purge_session_memories
 from app.services.run_event_stream import notify_run_event, notify_workspace_event
 from app.services.run_manager import TERMINAL_STATES, RunConflictError, create_run, get_event_seq, request_cancel
-from app.services.session_approval import decide_approval
+from app.services.run_interrupts import resolve_interrupt
 from app.services.session_runs import check_context_files, save_run_attachments, uploaded_artifacts
 from app.services.skill_package_runtime import snapshot_run_skills
 from app.services.workspace_continuation import ensure_workspace_retry_safe, is_workspace_continue, workspace_retry_input
@@ -337,20 +337,20 @@ async def cancel_workspace_thread_turn(
         await notify_run_event(run.id, await get_event_seq(db, run.id), redis_enabled=redis_enabled)
 
 
-async def approve_workspace_thread_run(
+async def resolve_workspace_run_interrupt(
     db: AsyncSession,
     thread_id: str,
     run_id: str,
     owner_id: int,
     *,
-    approval_id: Any,
+    interrupt_id: Any,
     decision: str,
     decisions: list[dict] | None,
     scope: SessionApprovalScope,
+    answer: dict | None = None,
     mcp_settings: McpSettings | None = None,
     redis_enabled: bool = False,
 ) -> None:
-    """在主对话内校验归属后提交成员或普通对话运行审批决定。"""
     thread = await owned_thread(db, thread_id, owner_id)
     require_active_thread(thread)
     children = select(AgentSession.id).where(
@@ -374,23 +374,24 @@ async def approve_workspace_thread_run(
     if scope != SessionApprovalScope.ONCE and run.session_id is None:
         raise protocol_conflict("普通对话仅支持单次审批")
     try:
-        await decide_approval(
+        await resolve_interrupt(
             db,
             run.id,
             owner_id,
             decision,
-            expected_approval_id=str(approval_id),
+            expected_interrupt_id=str(interrupt_id),
             decisions=decisions,
+            answer=answer,
             scope=scope,
             settings=mcp_settings,
         )
     except (RunConflictError, ValueError):
-        raise protocol_conflict("审批已变化或逐项决定无效，请刷新后重试") from None
+        raise protocol_conflict("中断已变化或提交参数无效，请刷新后重试") from None
     origin = await workspace_origin(db, run)
     seq = await record_workspace_event(
         db,
         thread_id,
-        "run_approved",
+        "run_interrupt_resolved",
         turn=origin[1] if origin is not None else None,
         payload={"run_id": run.id, "decision": decision},
     )

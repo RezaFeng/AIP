@@ -13,12 +13,12 @@ from uuid import uuid4
 from sqlalchemy import event, inspect
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.enums.run import ApprovalState, RunState
+from app.core.enums.run import InterruptKind, InterruptState, RunState
 from app.db.session import check_mapped_schema
 from app.models.admin import Admin
 from app.models.agent_run import AgentRun
 from app.models.base import Base, shanghai_now
-from app.models.run_approval import RunApproval
+from app.models.run_interrupt import RunInterrupt
 from app.services.run_dispatcher import DatabaseRunQueue
 
 
@@ -33,7 +33,6 @@ class _OwnerBlockPolicy:
 
 
 def test_run_queue_queries_use_state_created_id_index(tmp_path: Path) -> None:
-    """QUEUED 与 WAITING_FOR_APPROVAL 查询计划均应直接走 (state, create_time, id) 复合索引。"""
 
     async def exercise() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'plan.db'}")
@@ -90,17 +89,18 @@ def test_database_run_queue_batch_order_affinity_and_policy(tmp_path: Path) -> N
                             id="run-1-approved",
                             owner_id=1,
                             thread_id="t1",
-                            state=RunState.WAITING_FOR_APPROVAL,
+                            state=RunState.INTERRUPTED,
                             checkpoint_id="cp-1",
                             create_time=base_time + timedelta(seconds=1),
                         ),
-                        RunApproval(
+                        RunInterrupt(
                             id=str(uuid4()),
                             run_id="run-1-approved",
                             owner_id=1,
-                            actions=[],
+                            kind=InterruptKind.TOOL_APPROVAL,
+                            payload={"actions": []},
                             checkpoint_id="cp-1",
-                            state=ApprovalState.APPROVED,
+                            state=InterruptState.RESOLVED,
                         ),
                         AgentRun(
                             id="run-2-queued",
@@ -154,7 +154,7 @@ def test_database_run_queue_batch_order_affinity_and_policy(tmp_path: Path) -> N
             queue = DatabaseRunQueue(sessions, policies=[_OwnerBlockPolicy(2)])
             batch = await queue.claim_batch(10, include_approved=True, mcp_worker_id="worker-a")
             assert batch == [
-                ("run-1-approved", RunState.WAITING_FOR_APPROVAL),
+                ("run-1-approved", RunState.INTERRUPTED),
                 ("run-2-queued", RunState.QUEUED),
                 ("run-6-same-worker", RunState.QUEUED),
             ]
@@ -203,7 +203,7 @@ def test_alembic_migration_086_adds_and_drops_queue_index(tmp_path: Path) -> Non
     assert "ix_yp_agent_run_state_created_id" in asyncio.run(index_names())
     migrate("check")
     asyncio.run(verify_schema())
-    migrate("downgrade", "-1")
+    migrate("downgrade", "085")
     assert "ix_yp_agent_run_state_created_id" not in asyncio.run(index_names())
     migrate("upgrade", "head")
     assert "ix_yp_agent_run_state_created_id" in asyncio.run(index_names())

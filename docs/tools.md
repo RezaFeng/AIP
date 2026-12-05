@@ -284,7 +284,7 @@ Tool 列表的状态标签可点击或用键盘展开原因、修复动作、策
 
 #### 对话内放行与撤销
 
-审批接口 `GET /api/v1/runs/{run_id}/approval` 返回 `allowed_scopes`。`once` 表示只批准本次；`tool` 表示批准本次并允许本会话继续使用同一 MCP 工具版本；`all` 表示批准本次并允许本轮已选择且可授予的 MCP 工具集合。多工具审批不提供单工具放行；含内置工具、脚本或强制约束的批次不能扩大为会话放行。工作台仅展示服务端提供的选项。
+中断查询接口 `GET /api/v1/runs/{run_id}/interrupt` 对工具审批返回 `allowed_scopes`。`once` 表示只批准本次；`tool` 表示批准本次并允许本会话继续使用同一 MCP 工具版本；`all` 表示批准本次并允许本轮已选择且可授予的 MCP 工具集合。多工具审批不提供单工具放行；含内置工具、脚本或强制约束的批次不能扩大为会话放行；`user_question` 仅返回 `["once"]`。工作台仅展示服务端提供的选项。
 
 通过 AG-UI resume 的 payload 发送 `decision=approve` 和可选 `scope=tool|all`；省略 scope 等价于 `once`。会话放行只附带在明确批准全部当前动作的决定中，不与拒绝、停止或逐项 resolve 混用。审批结论和会话策略在同一事务保存，相同审批和精确相同范围可幂等重试；更换范围不能覆盖原决定。
 
@@ -540,7 +540,7 @@ AG-UI `resume.payload` 的项目扩展：
 
 资源生命周期由 `RunMcpSessions`（[mcp_sessions.py](../app/services/mcp_sessions.py)）统一持有，`McpToolProvider`（[mcp_provider.py](../app/services/mcp_provider.py)）和 `WorkerToolResolver`（[worker_tools.py](../app/services/worker_tools.py)）封装工具执行与审批计时暂停协议，SDK 私有取消、进度回调转发与 `notifications/tools/list_changed` 目录缓存失效均集中由 [mcp_sdk_adapter.py](../app/services/mcp_sdk_adapter.py) 托管。发现与版本发布同样固定可选的 `output_schema`，并在交付前按 `Draft202012Validator` 校验 `structuredContent`；远端运行中产生的进度通知经脱敏与节流后记录为 `RunEventType.TOOL_PROGRESS`（AG-UI 自定义事件 `y-point.tool.progress`），不延长单次超时预算。`RunMcpSessions.sweep()` 仅批量校验 `AgentRun` 状态、归属与会话超时，失主收敛通过 `fail_run_mcp_session_lost`（[run_manager.py](../app/services/run_manager.py)）；用户/Agent/模型/供应商运行期间撤权统一由 `_watch_run`（[run_executor.py](../app/services/run_executor.py)）与写侧取消触发。每个连接的 SDK、HTTP 任务组或 stdio 子进程在同一个拥有者任务中进入与退出；同连接的调用串行，仍逐次核对远端 Schema/注解、当前用户及 Tool/连接/凭据授权。每次调用沿用 Agent 与 MCP 单次时限的较小值，排队等待也计入时限。连接累计接收预算仍为 `MCP_RESPONSE_MAX_BYTES`，不会因下一次调用清零；空闲与累计存活、每 Run/Worker 数量上限见配置文档。
 
-审批释放业务执行租约，但保留数据库 `mcp_worker_id` 归属和独立资源心跳。调度器仅让拥有者 Worker 恢复；其他 Worker 可继续领取其他任务。人工审批不设截止时间，`GET /api/v1/runs/{run_id}/approval` 的 `expires_at=null` 表示持续等待用户决定。等待不消耗既有会话的空闲或累计存活预算；恢复时继续计算剩余预算，不重建会话或清零已经使用的额度。首次 MCP 调用之前的审批尚无会话资源，仍可由任意 Worker 领取。Worker `--once` 退出也会清理会话，因此需要跨审批保活的部署应使用常驻模式。
+人工中断释放业务执行租约，但保留数据库 `mcp_worker_id` 归属和独立资源心跳。调度器仅让拥有者 Worker 恢复；其他 Worker 可继续领取其他任务。人工中断不设截止时间，`GET /api/v1/runs/{run_id}/interrupt` 的 `expires_at=null` 表示持续等待用户决定。等待不消耗既有会话的空闲或累计存活预算；恢复时继续计算剩余预算，不重建会话或清零已经使用的额度。首次 MCP 调用之前的中断尚无会话资源，仍可由任意 Worker 领取。Worker `--once` 退出也会清理会话，因此需要跨中断保活的部署应使用常驻模式。
 
 成功、失败、取消、用户/Agent/Tool/连接/凭据撤权、有效资源预算到期和正常进程退出都会触发回收。人工审批等待不会因平台倒计时结束，仍占用协议会话资源配额；通用资源回收保留有健康拥有者的 MCP 容器、临时凭据目录和 HTTP 会话，取消或失主后继续回收。拥有者每 2 秒巡检并续约至 30 秒；Worker 崩溃后，其他健康 Worker 将失主 Run 标为 `failed/mcp_session_lost`，不把它重新排队。HTTP 404、传输断开、会话失效或配置改变也不能悄悄新建状态继续原任务。浏览器页签和登录状态不可由数据库检查点还原；核实此前操作后再发起新 Run。
 

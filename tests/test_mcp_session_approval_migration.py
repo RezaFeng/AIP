@@ -49,13 +49,16 @@ def test_session_approval_migration_preserves_old_rows(tmp_path):
         for table in ("yp_agent_session", "yp_run_approval"):
             columns = ",".join(f'"{row[1]}"' for row in db.execute(f"PRAGMA table_info({table})"))
             originals[table] = (columns, db.execute(f"SELECT {columns} FROM {table}").fetchall())
-    migrate("upgrade", "head")
-    migrate("check")
+    migrate("upgrade", "095")
     with sqlite3.connect(database) as db:
         assert db.execute("SELECT approval_policy, approval_policy_version FROM yp_agent_session").fetchone() == (None, 1)
         assert db.execute("SELECT scope FROM yp_run_approval").fetchone() == ("once",)
         for table, (columns, rows) in originals.items():
             assert db.execute(f"SELECT {columns} FROM {table}").fetchall() == rows
+    migrate("upgrade", "head")
+    migrate("check")
+    with sqlite3.connect(database) as db:
+        assert db.execute("SELECT kind, state FROM yp_run_interrupt WHERE id = 'approval'").fetchone() == ("tool_approval", "resolved")
     migrate("downgrade", "067")
     with sqlite3.connect(database) as db:
         for table, (columns, rows) in originals.items():

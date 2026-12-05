@@ -27,7 +27,7 @@ import { useMediaMatch } from "./hooks/useMediaMatch";
 import RunMetrics from "./components/RunMetrics";
 import RunDiagnosticStatus from "./components/RunDiagnosticStatus";
 import { mergeRunSnapshot, pollVisible, terminalRunStates as terminalStates } from "./run-diagnostics";
-import RunApproval from "./components/RunApproval";
+import RunInterruptPanel from "./components/RunInterruptPanel";
 import SessionApprovalOptions from "./components/SessionApprovalOptions";
 import SessionMetrics from "./components/SessionMetrics";
 import SkillMountPicker from "./components/SkillMountPicker";
@@ -41,7 +41,7 @@ import "./styles/chat-activity.css";
 import "./styles/playground.css";
 
 const stateLabels: Record<string, string> = {
-  queued: "等待回复", running: "运行中", waiting_for_approval: "等待审批", cancel_requested: "取消中",
+  queued: "等待回复", running: "运行中", interrupted: "等待确认", cancel_requested: "取消中",
   completed: "已完成", failed: "运行失败", cancelled: "已取消", timed_out: "已超时",
 };
 
@@ -49,9 +49,9 @@ function isSessionAccessError(failure: unknown) {
   return failure instanceof ApiError && [401, 403, 404].includes(failure.status);
 }
 const failureLabels: Record<string, string> = {
-  approval_rejected: "你已拒绝本次工具调用，本轮运行已取消",
+  interrupt_cancelled: "你已拒绝本次操作或停止确认，本轮运行已取消",
   mcp_session_lost: "MCP 会话已丢失或过期，浏览器等业务状态无法恢复。请核实此前操作结果，再发起新任务。",
-  approval_expired: "工具审批已过期，请重新发起请求",
+  interrupt_expired: "运行确认已过期，请重新发起请求",
   queue_timeout: "排队已超时，请重新发送",
   lease_expired: "执行租约已过期，本轮运行已结束",
   provider_timeout: "模型供应商响应超时，可稍后重新发送；持续超时请检查供应商超时设置或切换模型",
@@ -554,7 +554,7 @@ export default function Sessions() {
         }
         if (event.type === "RUN_FINISHED") {
           const outcome = event.outcome?.type;
-          changeState(outcome === "interrupt" ? "waiting_for_approval" : outcome === "cancelled" ? "cancelled" : "completed");
+          changeState(outcome === "interrupt" ? "interrupted" : outcome === "cancelled" ? "cancelled" : "completed");
         }
         if (event.type === "RUN_ERROR") changeState(event.code === "queue_timeout" ? "timed_out" : "failed", event.code || "runtime_error");
         if (event.type === "ACTIVITY_SNAPSHOT" && event.activityType === "y-point.run" && current.event_seq === undefined) {
@@ -824,18 +824,37 @@ export default function Sessions() {
     }
   }
 
-  async function resumeRun(approvalId: string, decision: import("./api").ApprovalDecision, decisions?: import("./api").ApprovalActionDecision[], scope: import("./api").SessionApprovalScope = "once") {
+  async function resumeRun(
+    interruptId: string,
+    decision: import("./api").InterruptDecision,
+    decisions?: import("./api").InterruptActionDecision[],
+    scope: import("./api").SessionApprovalScope = "once",
+    answer?: import("./api").AskUserAnswer,
+  ) {
     if (!selected || !activeRun) return;
     const targetSessionId = selected.id;
     const existing = pendingResume.current;
     let input: RunAgentInput;
-    if (existing?.threadId === targetSessionId && existing.resume?.[0]?.interruptId === approvalId
-      && existing.resume[0].payload?.decision === decision && (existing.resume[0].payload?.scope || "once") === scope && JSON.stringify(existing.resume[0].payload?.decisions) === JSON.stringify(decisions)) input = existing;
+    if (existing?.threadId === targetSessionId && existing.resume?.[0]?.interruptId === interruptId
+      && existing.resume[0].payload?.decision === decision
+      && (existing.resume[0].payload?.scope || "once") === scope
+      && JSON.stringify(existing.resume[0].payload?.decisions) === JSON.stringify(decisions)
+      && JSON.stringify(existing.resume[0].payload?.answer) === JSON.stringify(answer)) input = existing;
     else {
       const thread = await getAgUiThread(agentId, targetSessionId);
       input = {
         threadId: targetSessionId, runId: createClientId(), protocolVersion: "1.0", tools: [], context: [],
-        messages: thread.messages, resume: [{ interruptId: approvalId, status: "resolved", payload: { decision, ...(scope !== "once" ? { scope } : {}), ...(decisions ? { decisions } : {}) } }],
+        messages: thread.messages,
+        resume: [{
+          interruptId: interruptId,
+          status: "resolved",
+          payload: {
+            decision,
+            ...(scope !== "once" ? { scope } : {}),
+            ...(decisions ? { decisions } : {}),
+            ...(answer ? { answer } : {}),
+          },
+        }],
       };
     }
     if (currentSessionId.current !== targetSessionId) return;
@@ -881,8 +900,8 @@ export default function Sessions() {
             {messagesLoading && !messages.length && !preview ? <Skeleton active paragraph={{ rows: 4 }} /> : messages.length ? <MessageHistory onBranch={branchFrom} items={messages} pendingRunId={pendingRunId} inspectedRunId={inspectorOpen ? currentRun?.id : undefined} streamCache={streamCache} ownedAgent={agent && "system_prompt" in agent ? agent.id : undefined} traceOrigin={traceOrigin} /> : !preview && !activeRun ? <div className="sessions-history-empty"><Empty description={agent?.welcome_message || "暂无消息"} /></div> : null}
             {pendingRunId && <div className="sessions-messages"><div className="session-message session-message-assistant" data-stream-run={pendingRunId}><div className="session-message-avatar"><Bot size={18} /></div><div className="session-message-main"><div className="session-message-meta"><strong>Agent</strong>{(currentRun?.model_id ?? selected.model_id) && <span className="session-message-model">{models.find(item => item.id === (currentRun?.model_id ?? selected.model_id))?.display_name || `模型 #${currentRun?.model_id ?? selected.model_id}`}</span>}</div><PartialRunNotice state={currentRun?.state} failureCode={currentRun?.failure_code} />{!inspectorOpen && <RunActivity key={pendingRunId} runId={pendingRunId} state={process?.runId === pendingRunId ? process.state : emptyProcess()} active={activeRun?.id === pendingRunId} onProgress={followContent} />}{preview?.text && <><div className="session-message-content">{activeRun?.id === preview.runId ? <StreamingMessage key={preview.runId} runId={preview.runId} text={preview.text} onProgress={visible => { streamCache.current = { runId: preview.runId, text: visible }; followContent(); }} /> : <MessageContent text={preview.text} runId={preview.runId} />}</div><MessageActions text={preview.text} copyLabel="复制当前回复" /></>}<RunMetrics run={currentRun} active={activeRun?.id === pendingRunId} /></div></div></div>}
             <div className="sessions-message-details">
-              {activeRun?.state === "waiting_for_approval" && <RunApproval key={activeRun.id} runId={activeRun.id}
-                onResume={resumeRun} onRefreshRun={() => diagnosticPoll.current?.refresh()} />}
+              {activeRun?.state === "interrupted" && <RunInterruptPanel key={activeRun.id} runId={activeRun.id}
+                refreshKey={activeRun.event_seq} onResume={resumeRun} onRefreshRun={() => diagnosticPoll.current?.refresh()} />}
               {!inspectorOpen && currentRun?.context_budget && !messages.some(item => item.role === "assistant" && item.run_id === currentRun.id) && <RunToolResults runId={currentRun.id} active={Boolean(activeRun)} />}
               {currentRun && <div className="sessions-run-status"><Tag color={terminalStates.has(currentRun.state) ? currentRun.state === "completed" ? "success" : "error" : "processing"}><RunStateLabel state={currentRun.state} /></Tag>
                 <RunDiagnosticStatus run={currentRun} />

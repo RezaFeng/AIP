@@ -4,7 +4,7 @@ import { elapsedLabel, serverTime } from "./chat-format";
 
 const phases: Record<RunDiagnosticPhase, string> = {
   queued: "排队中",
-  waiting_for_approval: "等待你确认",
+  interrupted: "等待你确认",
   waiting_for_model: "等待模型响应",
   model_responding: "模型响应中",
   executing_tool: "正在执行工具",
@@ -17,7 +17,7 @@ const phases: Record<RunDiagnosticPhase, string> = {
 export default function RunDiagnosticStatus({ run }: { run: SessionRun }) {
   const details = run.diagnostics;
   const phase = terminalRunStates.has(run.state) ? "terminal" : run.state === "queued" ? "queued"
-    : run.state === "waiting_for_approval" ? "waiting_for_approval" : run.state === "cancel_requested" ? "cancelling"
+    : run.state === "interrupted" ? "interrupted" : run.state === "cancel_requested" ? "cancelling"
       : run.state === "running" ? details?.phase || "unknown" : "unknown";
   const elapsed = details?.phase_started_at && details.phase === phase
     ? serverTime(details.observed_at) - serverTime(details.phase_started_at) : null;

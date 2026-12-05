@@ -70,7 +70,7 @@ async def image_references(sessions: async_sessionmaker) -> dict:
             unresolved_details.append(f"run-tool:{missing}")
         busy_run = await db.scalar(
             select(AgentRun.id)
-            .where(AgentRun.state.in_((RunState.QUEUED, RunState.RUNNING, RunState.WAITING_FOR_APPROVAL, RunState.CANCEL_REQUESTED)))
+            .where(AgentRun.state.in_((RunState.QUEUED, RunState.RUNNING, RunState.INTERRUPTED, RunState.CANCEL_REQUESTED)))
             .limit(1),
         )
         busy_lease = await db.scalar(select(ToolExecutionLease.id).where(ToolExecutionLease.expires_at > shanghai_now(naive=True)).limit(1))

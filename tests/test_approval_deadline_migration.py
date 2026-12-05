@@ -15,10 +15,10 @@ from datetime import timedelta
 
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.enums.run import ApprovalDecision
+from app.core.enums.run import InterruptDecision, InterruptKind
 from app.models.base import shanghai_now
-from app.services.run_manager import claim_run, create_approval_request, create_run, expire_approvals
-from app.services.session_approval import decide_approval
+from app.services.run_interrupts import persist_interrupt, resolve_interrupt
+from app.services.run_manager import claim_run, create_run, expire_interrupts
 
 
 def test_approval_deadline_migration_preserves_history(tmp_path: Path) -> None:
@@ -54,25 +54,28 @@ def test_approval_deadline_migration_preserves_history(tmp_path: Path) -> None:
                 async with sessions.begin() as db:
                     run = await create_run(db, 1, input_text=label)
                     token = (await claim_run(db, run.id)).lease_token
-                    approval = await create_approval_request(
+                    interrupt = await persist_interrupt(
                         db,
                         run.id,
                         token,
                         label,
-                        [
-                            {
-                                "name": "inspect",
-                                "arguments_hash": "a" * 64,
-                            },
-                        ],
+                        InterruptKind.TOOL_APPROVAL,
+                        {
+                            "actions": [
+                                {
+                                    "name": "inspect",
+                                    "arguments_hash": "a" * 64,
+                                },
+                            ],
+                        },
                         ttl_seconds=60,
                     )
                     if label == "approved":
-                        await decide_approval(db, run.id, 1, ApprovalDecision.APPROVE)
+                        await resolve_interrupt(db, run.id, 1, InterruptDecision.APPROVE)
                     elif label == "expired":
-                        approval.expires_at = shanghai_now(naive=True) - timedelta(seconds=1)
+                        interrupt.expires_at = shanghai_now(naive=True) - timedelta(seconds=1)
                         await db.flush()
-                        assert await expire_approvals(db) == 1
+                        assert await expire_interrupts(db) == 1
         finally:
             await engine.dispose()
 
@@ -83,8 +86,7 @@ def test_approval_deadline_migration_preserves_history(tmp_path: Path) -> None:
         history = db.execute("SELECT id, state, expires_at, decision FROM yp_run_approval WHERE state != 'pending' ORDER BY id").fetchall()
         runs = db.execute("SELECT id, state, failure_code, version, event_seq FROM yp_agent_run ORDER BY id").fetchall()
         event_count = db.execute("SELECT count(*) FROM yp_agent_run_event").fetchone()
-    migrate("upgrade", "head")
-    migrate("check")
+    migrate("upgrade", "095")
     with sqlite3.connect(database) as db:
         assert db.execute("SELECT expires_at FROM yp_run_approval WHERE state = 'pending'").fetchone() == (None,)
         assert db.execute("SELECT id, state, expires_at, decision FROM yp_run_approval WHERE state != 'pending' ORDER BY id").fetchall() == history
@@ -96,6 +98,8 @@ def test_approval_deadline_migration_preserves_history(tmp_path: Path) -> None:
             == runs
         )
         assert db.execute("SELECT count(*) FROM yp_agent_run_event").fetchone() == event_count
+    migrate("upgrade", "head")
+    migrate("check")
     migrate("downgrade", "068", succeeds=False)
     with sqlite3.connect(database) as db:
         db.execute("UPDATE yp_run_approval SET state = 'cancelled' WHERE state = 'pending'")

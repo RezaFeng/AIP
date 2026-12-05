@@ -1,6 +1,6 @@
 import { useCallback, useState } from "react";
 import { Alert, Button, Empty, Skeleton, Tag } from "antd";
-import { ApiError, getRunApproval, getRunMessages, request, type RunApproval, type SessionRun } from "../api";
+import { ApiError, getRunInterrupt, getRunMessages, request, type RunInterrupt, type SessionRun } from "../api";
 import { elapsedLabel } from "../components/chat-format";
 import { MessageContent } from "../components/MessageContent";
 import MessageFiles from "../components/MessageFiles";
@@ -32,23 +32,36 @@ function IoDetails({ run, active }: { run: SessionRun; active: boolean }) {
   </>;
 }
 
-const approvals: Record<RunApproval["state"], string> = {
-  pending: "待审批", approved: "已批准", rejected: "已拒绝", expired: "已过期",
-  cancelled: "已取消", resolved: "已处理",
+const interruptStates: Record<RunInterrupt["state"], string> = {
+  pending: "待确认", expired: "已过期", cancelled: "已取消", resolved: "已处理",
 };
 
-function ApprovalDetails({ run }: { run: SessionRun }) {
-  const load = useCallback(() => getRunApproval(run.id).catch(failure => {
+function InterruptDetails({ run }: { run: SessionRun }) {
+  const load = useCallback(() => getRunInterrupt(run.id).catch(failure => {
     if (failure instanceof ApiError && failure.status === 404) return null;
     throw failure;
   }), [run.id, run.state]);
   const { data, error, loading, refresh } = useResourceQuery(load, null);
   if (error) return <ReadError error={error} retry={refresh} />;
   if (loading) return <Skeleton active paragraph={{ rows: 2 }} />;
-  if (!data) return <p>当前无可读取的审批记录。可从会话查看审批操作。</p>;
+  if (!data) return <p>当前无可读取的中断记录。</p>;
+  if (data.kind === "user_question" && data.payload.question) {
+    const question = data.payload.question;
+    const answer = data.resolution?.answer;
+    return <>
+      <p>用户确认 · {interruptStates[data.state]}</p>
+      <dl className="trace-detail-fields">
+        <dt>提问</dt><dd>{question.question}</dd>
+        <dt>选项</dt><dd>{question.options.map(item => item.label).join("、")}</dd>
+        {answer?.selected?.length ? <><dt>已选</dt><dd>{answer.selected.join("、")}</dd></> : null}
+        {answer?.custom_text ? <><dt>补充</dt><dd>{answer.custom_text}</dd></> : null}
+      </dl>
+    </>;
+  }
+  const actions = data.payload.actions ?? [];
   return <>
-    <p>当前审批记录 · {approvals[data.state]}</p>
-    {data.actions.map(action => <dl className="trace-detail-fields" key={action.action_id ?? action.arguments_hash}>
+    <p>操作确认记录 · {interruptStates[data.state]}</p>
+    {actions.map(action => <dl className="trace-detail-fields" key={action.action_id ?? action.arguments_hash}>
       <dt>调用</dt><dd>{action.name}</dd>
       <dt>参数摘要</dt><dd><code>{action.arguments_hash}</code></dd>
       {Object.entries(action.preview ?? {}).map(([name, value]) => <div className="trace-detail-field" key={name}><dt>{name}</dt><dd>{value}</dd></div>)}
@@ -126,7 +139,7 @@ export default function RunTraceDetails({ node, run, active }: {
       {showModelCalls ? <ModelCalls run={run} /> : <Button size="small" onClick={() => setShowModelCalls(true)}>查看模型调用记录</Button>}
     </>}
     {node.type === "io" && <IoDetails run={run} active={active} />}
-    {node.type === "approval" && <ApprovalDetails run={run} />}
+    {node.type === "approval" && <InterruptDetails run={run} />}
     {node.call && <>
       <dl className="trace-detail-fields">
         <dt>调用 ID</dt><dd><code>{node.call.call_id}</code></dd>

@@ -15,6 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.run import RunCallFailure, RunCallKind, RunEventType, RunState
+from app.services.run_interrupts import project_interrupt_event
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
 from app.schemas.task_list import TASK_LIST_TOOL_NAME, reconcile_task_list_for_terminal_state
@@ -172,7 +173,7 @@ class RunProjection:
             activityType="y-point.run",
             content={
                 "version": 1,
-                "state": "waiting_for_approval" if outcome["type"] == "interrupt" else "cancelled" if outcome["type"] == "cancelled" else "completed",
+                "state": "interrupted" if outcome["type"] == "interrupt" else "cancelled" if outcome["type"] == "cancelled" else "completed",
             },
         )
         self.emit("RUN_FINISHED", threadId=self.thread_id, runId=self.run_id, outcome=outcome)
@@ -197,20 +198,15 @@ class RunProjection:
                         "state": source.state,
                     },
                 )
-            elif self.open and source.state == RunState.WAITING_FOR_APPROVAL:
+            elif self.open and source.state == RunState.INTERRUPTED:
                 self.finish(
                     {
                         "type": "interrupt",
                         "interrupts": [
-                            {
-                                "id": details.get("interrupt_id", self.identity(f"interrupt:{source.sequence}")),
-                                "reason": "tool_approval",
-                                "message": "工具调用需要你的确认",
-                                "metadata": {
-                                    "actions": details.get("actions", []),
-                                    "expiresAt": details.get("expires_at"),
-                                },
-                            },
+                            project_interrupt_event(
+                                details.get("interrupt_id", self.identity(f"interrupt:{source.sequence}")),
+                                details,
+                            ),
                         ],
                     },
                 )

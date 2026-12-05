@@ -320,7 +320,7 @@ def test_cleanup_preflight_prevents_partial_deletion(tmp_path: Path, monkeypatch
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("state", [RunState.QUEUED, RunState.RUNNING, RunState.WAITING_FOR_APPROVAL, RunState.CANCEL_REQUESTED])
+@pytest.mark.parametrize("state", [RunState.QUEUED, RunState.RUNNING, RunState.INTERRUPTED, RunState.CANCEL_REQUESTED])
 def test_cleanup_rejects_active_shared_attachment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: RunState) -> None:
     """同一上传在多个会话复用时，其他关联会话的未结束运行也阻止删除。"""
 

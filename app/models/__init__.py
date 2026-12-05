@@ -26,7 +26,7 @@ from app.models.agent_run_event import AgentRunEvent
 from app.models.agent_run_event_seq import AgentRunEventSequence
 from app.models.agent_run_message import AgentRunMessage
 from app.models.agent_message_attachment import AgentMessageAttachment
-from app.models.run_approval import RunApproval
+from app.models.run_interrupt import RunInterrupt
 from app.models.run_mcp_session_lease import RunMcpSessionLease
 from app.models.run_worker_heartbeat import RunWorkerHeartbeat
 from app.models.artifact import Artifact
@@ -75,7 +75,7 @@ __all__ = [
     "AgentRunEventSequence",
     "AgentRunMessage",
     "AgentMessageAttachment",
-    "RunApproval",
+    "RunInterrupt",
     "RunMcpSessionLease",
     "RunWorkerHeartbeat",
     "Artifact",

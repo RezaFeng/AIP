@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
-from app.core.enums.run import ApprovalDecision
+from app.core.enums.run import InterruptDecision
 from app.core.enums.mcp import SessionApprovalScope
 from app.core.enums.workspace import WorkspaceMode
 from app.core.response import api_response
@@ -27,9 +27,10 @@ from app.core.security import (
 from app.db.session import get_db_session
 from app.models.admin import Admin
 from app.schemas.agent_session import ArtifactId
+from app.schemas.ask_user import AskUserAnswerIn
 from app.services.workspace_stream import build_workspace_stream
 from app.services.workspace_threads import (
-    approve_workspace_thread_run,
+    resolve_workspace_run_interrupt,
     cancel_workspace_thread_turn,
     create_workspace_thread,
     delete_workspace_thread,
@@ -60,19 +61,20 @@ class ThreadUpdateIn(BaseModel):
     model_id: int | None = Field(default=None, gt=0, strict=True, description="工作区普通对话默认模型 ID", examples=[1])
 
 
-class WorkspaceApprovalAction(BaseModel):
+class WorkspaceInterruptAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     action_id: str = Field(min_length=1, max_length=128, description="待审批动作 ID")
     decision: Literal["approve", "reject", "stop"] = Field(description="单动作审批决定")
 
 
-class WorkspaceApprovalIn(BaseModel):
+class WorkspaceInterruptIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    approval_id: UUID = Field(description="预期审批请求 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
-    decision: ApprovalDecision = Field(description="审批决定", examples=["approve"])
-    decisions: list[WorkspaceApprovalAction] | None = Field(default=None, description="逐项决定列表")
+    interrupt_id: UUID = Field(description="预期中断请求 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    decision: InterruptDecision = Field(description="中断处置决定", examples=["approve"])
+    decisions: list[WorkspaceInterruptAction] | None = Field(default=None, description="逐项决定列表")
+    answer: AskUserAnswerIn | None = Field(default=None, description="用户提问中断的结构化回答")
     scope: SessionApprovalScope = Field(default=SessionApprovalScope.ONCE, description="会话放行范围", examples=["once"])
 
 
@@ -234,30 +236,31 @@ async def cancel_workspace_turn(thread_id: str, turn: int, actor: Admin = Depend
     return api_response(message="已请求停止本轮")
 
 
-@router.post("/threads/{thread_id}/runs/{run_id}/approval", summary="提交工作区轮次的工具审批决定")
-async def approve_workspace_run(
+@router.post("/threads/{thread_id}/runs/{run_id}/interrupt", summary="提交工作区轮次的中断处置决定")
+async def resolve_workspace_run(
     thread_id: str,
     run_id: str,
-    body: WorkspaceApprovalIn,
+    body: WorkspaceInterruptIn,
     actor: Admin = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """允许在所属主对话处理成员任务及普通模型 Run 的工具审批。"""
     config = get_config()
     actions = [item.model_dump(mode="json") for item in body.decisions] if body.decisions is not None else None
-    await approve_workspace_thread_run(
+    answer = body.answer.model_dump(mode="json") if body.answer is not None else None
+    await resolve_workspace_run_interrupt(
         db,
         thread_id,
         run_id,
         actor.id,
-        approval_id=body.approval_id,
+        interrupt_id=body.interrupt_id,
         decision=body.decision,
         decisions=actions,
+        answer=answer,
         scope=body.scope,
         mcp_settings=config.to_mcp_settings(),
         redis_enabled=config.REDIS_ENABLED,
     )
-    return api_response(message="工具审批已记录")
+    return api_response(message="中断处置已记录")
 
 
 @router.post("/threads/{thread_id}/dispatch", summary="按协同模式统一派发本轮任务")

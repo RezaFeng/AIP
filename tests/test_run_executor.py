@@ -58,14 +58,16 @@ from tests.artifact_fixtures import StaticCodeSandbox, build_docx_bytes, build_p
 from app.services.message_attachments import load_message_artifacts
 from app.services.run_dispatcher import dispatch_next_run, dispatch_run
 from app.services.run_execution_context import RunBudgets, RunContext
-from app.services.run_executor import AuthorizedToolsMiddleware, _approval_actions, execute_text_run
+from app.core.enums.run import InterruptKind
+from app.services.run_executor import AuthorizedToolsMiddleware, execute_text_run
+from app.services.run_interrupts import extract_graph_interrupt, resolve_interrupt
 from app.services.run_manager import (
     RunConflictError,
     RunNotFoundError,
     claim_run,
     complete_expired_run,
     create_run,
-    get_owned_approval,
+    get_owned_interrupt,
     get_owned_messages,
     get_owned_run,
     replay_events,
@@ -73,7 +75,6 @@ from app.services.run_manager import (
     request_cancel,
     timeout_run,
 )
-from app.services.session_approval import decide_approval
 from app.services.run_reconciler import reconcile_expired_runs
 from app.services.runtime_checkpoint import open_async_checkpointer, open_async_sqlite_checkpointer
 from app.services.skills import validate_package
@@ -854,16 +855,16 @@ async def exercise_approved_resume(database_path: Path, checkpoint_path: Path) -
                 cost_pricing=(Decimal("2"), Decimal("4"), "USD"),
             )
         paused = await dispatch_next_run(sessions, checkpoint_path, resolve_model=resolve_model, resolve_tools=resolve_tools, lease_seconds=2, poll_seconds=0.1)
-        assert paused.id == run.id and paused.state == "waiting_for_approval" and paused.checkpoint_id
+        assert paused.id == run.id and paused.state == "interrupted" and paused.checkpoint_id
         assert paused.model_call_count == 1
         assert paused.tool_call_count == 0
         assert paused.reported_total_tokens == 15 and paused.estimated_cost == Decimal("0.000040000000")
         async with sessions.begin() as db:
             assert all(event.tool_call_id is None for event in await replay_events(db, run.id, 1))
-            approval = await get_owned_approval(db, run.id, 1)
-            assert approval.state == "pending" and approval.actions[0]["name"] == "echo_approved"
-            assert "approved result" not in str(approval.actions)
-            await decide_approval(db, run.id, 1, "approve")
+            interrupt = await get_owned_interrupt(db, run.id, 1)
+            assert interrupt.state == "pending" and interrupt.payload["actions"][0]["name"] == "echo_approved"
+            assert "approved result" not in str(interrupt.payload)
+            await resolve_interrupt(db, run.id, 1, "approve")
         assert await dispatch_next_run(sessions, checkpoint_path, resolve_model=resolve_model) is None
         completed = await dispatch_next_run(
             sessions,
@@ -885,7 +886,7 @@ async def exercise_approved_resume(database_path: Path, checkpoint_path: Path) -
             assert [event.state for event in events if event.event_type == "state"] == [
                 "queued",
                 "running",
-                "waiting_for_approval",
+                "interrupted",
                 "running",
                 "completed",
             ]
@@ -917,9 +918,9 @@ async def exercise_approved_resume(database_path: Path, checkpoint_path: Path) -
             lease_seconds=2,
             poll_seconds=0.1,
         )
-        assert paused_again.id == revoked.id and paused_again.state == "waiting_for_approval"
+        assert paused_again.id == revoked.id and paused_again.state == "interrupted"
         async with sessions.begin() as db:
-            await decide_approval(db, revoked.id, 1, "approve")
+            await resolve_interrupt(db, revoked.id, 1, "approve")
 
         async def revoked_tools(db, run):
             """模拟审批后工具权限被撤销。"""
@@ -1001,17 +1002,17 @@ async def exercise_repeated_approvals(database_path: Path, checkpoint_path: Path
             db.add(Admin(id=1, username="repeat-approval", password="not-used", role="user", status=1, is_deleted=0))
             run = await create_run(db, 1, input_text="连续调用两次工具")
         first = await dispatch_next_run(sessions, checkpoint_path, resolve_model=resolve_model, resolve_tools=resolve_tools, lease_seconds=2, poll_seconds=0.1)
-        assert first.state == "waiting_for_approval"
+        assert first.state == "interrupted"
         async with sessions.begin() as db:
-            first_approval = await get_owned_approval(db, run.id, 1)
-            await decide_approval(db, run.id, 1, "approve")
+            first_interrupt = await get_owned_interrupt(db, run.id, 1)
+            await resolve_interrupt(db, run.id, 1, "approve")
         second = await dispatch_next_run(sessions, checkpoint_path, resolve_model=resolve_model, resolve_tools=resolve_tools, lease_seconds=2, poll_seconds=0.1)
-        assert second.state == "waiting_for_approval" and second.checkpoint_id != first.checkpoint_id
+        assert second.state == "interrupted" and second.checkpoint_id != first.checkpoint_id
         async with sessions.begin() as db:
-            second_approval = await get_owned_approval(db, run.id, 1)
-            assert second_approval.id != first_approval.id and second_approval.actions != first_approval.actions
-            assert second_approval.state == "pending"
-            await decide_approval(db, run.id, 1, "approve")
+            second_interrupt = await get_owned_interrupt(db, run.id, 1)
+            assert second_interrupt.id != first_interrupt.id and second_interrupt.payload != first_interrupt.payload
+            assert second_interrupt.state == "pending"
+            await resolve_interrupt(db, run.id, 1, "approve")
         completed = await dispatch_next_run(
             sessions,
             checkpoint_path,
@@ -1025,9 +1026,9 @@ async def exercise_repeated_approvals(database_path: Path, checkpoint_path: Path
             assert [event.state for event in await replay_events(db, run.id, 1) if event.event_type == "state"] == [
                 "queued",
                 "running",
-                "waiting_for_approval",
+                "interrupted",
                 "running",
-                "waiting_for_approval",
+                "interrupted",
                 "running",
                 "completed",
             ]
@@ -1090,15 +1091,17 @@ async def exercise_changed_approval(database_path: Path, checkpoint_path: Path) 
             db.add(Admin(id=1, username="changed-approval", password="not-used", role="user", status=1, is_deleted=0))
             run = await create_run(db, 1, input_text="调用工具")
         paused = await dispatch_next_run(sessions, checkpoint_path, resolve_model=resolve_model, resolve_tools=resolve_tools, lease_seconds=2, poll_seconds=0.1)
-        assert paused.state == "waiting_for_approval"
+        assert paused.state == "interrupted"
         async with sessions.begin() as db:
-            approval = await decide_approval(db, run.id, 1, "approve")
-            approval.actions = [
-                {
-                    "name": "echo_approved",
-                    "arguments_hash": "0" * 64,
-                },
-            ]
+            interrupt = await resolve_interrupt(db, run.id, 1, "approve")
+            interrupt.payload = {
+                "actions": [
+                    {
+                        "name": "echo_approved",
+                        "arguments_hash": "0" * 64,
+                    },
+                ],
+            }
         failed = await dispatch_next_run(sessions, checkpoint_path, resolve_model=resolve_model, resolve_tools=resolve_tools, lease_seconds=2, poll_seconds=0.1)
         assert failed.state == "failed" and failed.failure_code == "checkpoint_mismatch"
         async with open_async_sqlite_checkpointer(checkpoint_path) as checkpointer:
@@ -2860,7 +2863,7 @@ def test_worker_rejects_unusable_checkpoint_before_claim(tmp_path: Path, monkeyp
 
     monkeypatch.setattr(run_worker_module, "AsyncSessionLocal", SimpleNamespace(begin=fake_session))
     monkeypatch.setattr(run_worker_module, "recover_expired_runs", AsyncMock(return_value=0))
-    monkeypatch.setattr(run_worker_module, "expire_approvals", AsyncMock(return_value=0))
+    monkeypatch.setattr(run_worker_module, "expire_interrupts", AsyncMock(return_value=0))
     monkeypatch.setattr(run_worker_module, "dispatch_next_run", dispatch)
     with pytest.raises(OSError):
         asyncio.run(run_worker_module.run_worker(blocker / "checkpoint.sqlite", once=True))
@@ -2890,7 +2893,9 @@ def test_approval_actions_hide_arguments() -> None:
             ),
         ],
     )
-    actions = _approval_actions(snapshot)
+    kind, _, payload = extract_graph_interrupt(snapshot)
+    actions = payload["actions"]
+    assert kind == InterruptKind.TOOL_APPROVAL
     assert len(actions) == 1 and actions[0]["name"] == "search"
     assert len(actions[0]["arguments_hash"]) == 64
     assert "private-secret" not in str(actions)
@@ -3088,11 +3093,11 @@ def test_worker_text_artifact_approval_resume(tmp_path: Path, monkeypatch: pytes
             await run_worker_module.run_worker(checkpoint_path, once=True)
             async with sessions.begin() as db:
                 paused = await db.get(AgentRun, run.id)
-                assert paused.state == "waiting_for_approval" and paused.tool_call_count == 0
-                approval = await get_owned_approval(db, run.id, 1)
-                assert approval.actions[0]["name"] == "protected_read"
-                assert "private note" not in str(approval.actions)
-                await decide_approval(db, run.id, 1, "approve")
+                assert paused.state == "interrupted" and paused.tool_call_count == 0
+                interrupt = await get_owned_interrupt(db, run.id, 1)
+                assert interrupt.payload["actions"][0]["name"] == "protected_read"
+                assert "private note" not in str(interrupt.payload)
+                await resolve_interrupt(db, run.id, 1, "approve")
             await run_worker_module.run_worker(checkpoint_path, once=True)
             async with sessions() as db:
                 completed = await db.get(AgentRun, run.id)

@@ -64,18 +64,18 @@ def _method_imported_names(path: Path, class_name: str, method_name: str) -> set
 def test_sdk_adapter_and_provider_contracts_exist() -> None:
     """确认 mcp_sdk_adapter、McpToolProvider 与 WorkerToolResolver 协议到位且移除函数挂属性。"""
     from app.services import mcp_provider, mcp_sdk_adapter
-    from app.services.tool_registry import ApprovalPauseAware
+    from app.services.tool_registry import InterruptPauseAware
     from app.services.worker_tools import WorkerToolResolver, make_worker_tool_resolver
 
     for symbol in ("McpTransportControl", "CancellableClientSession", "ManagedMcpSession", "bind_transport_control"):
         assert hasattr(mcp_sdk_adapter, symbol)
     provider = mcp_provider.McpToolProvider()
-    for method in ("call", "pause_for_approval", "close_run", "aclose"):
+    for method in ("call", "pause_for_interrupt", "close_run", "aclose"):
         assert callable(getattr(provider, method))
 
     resolver = make_worker_tool_resolver(None, mcp_provider=provider)
     assert isinstance(resolver, WorkerToolResolver)
-    assert isinstance(resolver, ApprovalPauseAware)
+    assert isinstance(resolver, InterruptPauseAware)
     assert not hasattr(resolver, "mcp_sessions")
 
 
@@ -201,9 +201,9 @@ def test_watch_run_cancels_when_model_or_provider_revoked(tmp_path: Path, revoke
 
 def test_run_manager_fail_run_mcp_session_lost_transitions_run_and_approval(tmp_path: Path) -> None:
     """run_manager.fail_run_mcp_session_lost 统一收敛失主 Run 与挂起审批状态。"""
-    from app.core.enums.run import ApprovalState, RunRuntimeFailureReason
-    from app.models.run_approval import RunApproval
-    from app.services.run_manager import create_approval_request, fail_run_mcp_session_lost
+    from app.core.enums.run import InterruptKind, InterruptState, RunRuntimeFailureReason
+    from app.models.run_interrupt import RunInterrupt
+    from app.services.run_manager import create_interrupt_request, fail_run_mcp_session_lost
 
     async def exercise() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'fail_lost.db'}")
@@ -215,15 +215,22 @@ def test_run_manager_fail_run_mcp_session_lost_transitions_run_and_approval(tmp_
                 db.add(Admin(id=1, username="lost-owner", password="unused", role="user", status=1, is_deleted=0))
                 run = await create_run(db, 1, input_text="lost run")
                 claimed = await claim_run(db, run.id)
-                created_approval = await create_approval_request(db, run.id, claimed.lease_token, "ckpt-1", [{"name": "t", "arguments_hash": "a" * 64}])
+                created_interrupt = await create_interrupt_request(
+                    db,
+                    run.id,
+                    claimed.lease_token,
+                    "ckpt-1",
+                    kind=InterruptKind.TOOL_APPROVAL,
+                    payload={"actions": [{"name": "t", "arguments_hash": "a" * 64}]},
+                )
             async with sessions.begin() as db:
                 changed = await fail_run_mcp_session_lost(db, run.id)
                 assert changed is True
                 updated = await db.get(AgentRun, run.id)
                 assert updated.state == RunState.FAILED
                 assert updated.failure_code == RunRuntimeFailureReason.MCP_SESSION_LOST
-                approval = await db.get(RunApproval, created_approval.id)
-                assert approval.state == ApprovalState.CANCELLED
+                interrupt = await db.get(RunInterrupt, created_interrupt.id)
+                assert interrupt.state == InterruptState.CANCELLED
         finally:
             await engine.dispose()
 

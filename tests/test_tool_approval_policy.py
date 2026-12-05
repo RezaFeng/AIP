@@ -182,7 +182,7 @@ def test_disabling_approval_applies_to_existing_agent_next_run(tmp_path: Path, m
     from app.models.agent_config import AgentConfig
     from app.models.agent_run import AgentRun
     from app.models.mcp_connection import McpConnection
-    from app.models.run_approval import RunApproval
+    from app.models.run_interrupt import RunInterrupt
     from app.models.tool import AgentTool, RunTool, ToolInvocation, UserTool
     from app.services.run_executor import execute_text_run
     from app.services.run_manager import create_run
@@ -317,7 +317,7 @@ def test_disabling_approval_applies_to_existing_agent_next_run(tmp_path: Path, m
                 old_run = await create_run(db, 1, agent_id=10, input_text="旧一轮查询")
                 await snapshot_run_tools(db, old_run.id, 10, 1)
             waiting = await execute(old_run.id)
-            assert waiting.state == "waiting_for_approval"
+            assert waiting.state == "interrupted"
             assert invoked == []
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                 response = await client.put(
@@ -378,16 +378,16 @@ def test_disabling_approval_applies_to_existing_agent_next_run(tmp_path: Path, m
                 assert response.status_code == 200, response.text
             async with sessions.begin() as db:
                 assert (await db.get(AgentRun, tightened.id)).state == "cancelled"
-                assert (await db.get(AgentRun, old_run.id)).state == "waiting_for_approval"
-                old_approval = await db.scalar(select(RunApproval).where(RunApproval.run_id == old_run.id))
-                assert old_approval.state == "pending" and old_approval.decided_at is None
-                assert await db.scalar(select(RunApproval.id).where(RunApproval.run_id == run.id)) is None
+                assert (await db.get(AgentRun, old_run.id)).state == "interrupted"
+                old_approval = await db.scalar(select(RunInterrupt).where(RunInterrupt.run_id == old_run.id))
+                assert old_approval.state == "pending" and old_approval.resolved_at is None
+                assert await db.scalar(select(RunInterrupt.id).where(RunInterrupt.run_id == run.id)) is None
                 invocation = await db.scalar(select(ToolInvocation).where(ToolInvocation.run_id == run.id))
                 assert invocation.state == "completed" and invocation.tool_version == 1
                 next_run = await create_run(db, 1, agent_id=10, input_text="重新开启审批后的查询")
                 await snapshot_run_tools(db, next_run.id, 10, 1)
             next_result = await execute(next_run.id)
-            assert next_result.state == "waiting_for_approval"
+            assert next_result.state == "interrupted"
             assert invoked == ["lookup"]
         finally:
             app.dependency_overrides.pop(get_db_session, None)

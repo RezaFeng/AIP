@@ -35,16 +35,16 @@ from app.services.run_manager import (
     append_tool_event,
     claim_run,
     complete_run,
-    create_approval_request,
     create_run,
     fail_run,
     get_event_seq,
     request_cancel,
     reserve_tool_call,
-    resume_approved_run,
+    resume_interrupted_run,
     timeout_run,
 )
-from app.services.session_approval import decide_approval
+from app.core.enums.run import InterruptKind
+from app.services.run_interrupts import persist_interrupt, resolve_interrupt
 from app.services.run_recovery import can_rewind_failed_run
 from app.services.runtime_adapter import RuntimeRunConfig, build_system_prompt
 from app.services.tool_registry import ToolContext
@@ -378,12 +378,13 @@ def test_task_list_ag_ui_projection_approval_and_terminal_states(tmp_path: Path)
             assert ack["revision"] == 1
 
             async with sessions.begin() as db:
-                approval = await create_approval_request(
+                interrupt = await persist_interrupt(
                     db,
                     claimed.id,
                     token,
-                    checkpoint_id="ckpt-1",
-                    actions=[{"name": "write_tool", "arguments_hash": "a" * 64}],
+                    "ckpt-1",
+                    InterruptKind.TOOL_APPROVAL,
+                    {"actions": [{"name": "write_tool", "arguments_hash": "a" * 64}]},
                 )
                 projection_mid, frames_mid = await load_projection(db, claimed)
                 events_mid = validate_frames(frames_mid)
@@ -394,8 +395,8 @@ def test_task_list_ag_ui_projection_approval_and_terminal_states(tmp_path: Path)
                 assert task_events_mid[0]["content"]["items"][1]["status"] == "in_progress"
                 assert projection_mid.identity("task-list") == task_events_mid[0]["messageId"]
 
-                await decide_approval(db, claimed.id, 1, "approve")
-                resumed = await resume_approved_run(db, claimed.id)
+                await resolve_interrupt(db, claimed.id, 1, "approve")
+                resumed = await resume_interrupted_run(db, claimed.id)
                 resumed_token = resumed.lease_token
 
             async with sessions.begin() as db:

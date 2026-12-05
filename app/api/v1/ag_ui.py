@@ -15,7 +15,7 @@ from app.services.session_runs import build_run_stream, create_session_run, get_
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums.common import MessageRole
-from app.core.enums.run import AgUiConflictReason, ApprovalState, SessionSubmissionReason
+from app.core.enums.run import AgUiConflictReason, InterruptState, RunState, SessionSubmissionReason
 from app.core.enums.mcp import SessionApprovalScope
 from app.core.response import api_response
 from app.core.security import get_current_admin
@@ -24,15 +24,16 @@ from app.models.admin import Admin
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
 from app.models.agent_run_message import AgentRunMessage
-from app.models.run_approval import RunApproval
+from app.models.run_interrupt import RunInterrupt
 from app.schemas.agent_session import SessionRunCreateIn
 from app.services.ag_ui_projection import load_projection, register_ag_ui_delivery_hook
 from app.services.agent_access import can_use_agent
 from app.services.session_models import inherited_messages
 from app.services.ag_ui_history import protocol_conflict, public_history, public_message_id_exists
 from app.services.run_event_stream import notify_run_event
+from app.services.run_interrupts import resolve_interrupt
 from app.services.run_manager import RunConflictError, get_event_seq
-from app.services.session_approval import decide_approval, session_policy_output
+from app.services.session_approval import session_policy_output
 
 register_ag_ui_delivery_hook()
 
@@ -217,22 +218,22 @@ async def resume_agent(agent_id: int, body: RunAgentInput, request: Request, act
     if len(body.resume) != 1 or body.forwarded_props:
         raise protocol_conflict("审批恢复仅接受一条 resume，且不接受 forwardedProps")
     entry = body.resume[0]
-    approval = await db.get(RunApproval, entry.interrupt_id)
-    if approval is None or approval.owner_id != actor.id:
-        raise CustomException(status_code=404, custom_code=10002, detail="审批不存在")
-    run = await get_authorized_run(db, approval.run_id, actor.id)
+    interrupt = await db.get(RunInterrupt, entry.interrupt_id)
+    if interrupt is None or interrupt.owner_id != actor.id:
+        raise CustomException(status_code=404, custom_code=10002, detail="中断不存在")
+    run = await get_authorized_run(db, interrupt.run_id, actor.id)
     if run.agent_id != agent_id or run.session_id != body.thread_id:
         raise protocol_conflict("中断不属于当前会话")
     supplied = [message.model_dump(mode="json", by_alias=True, exclude_none=True) for message in body.messages]
     resume_user = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER))
     pause_events = (
         await db.scalars(
-            select(AgentRunEvent).where(AgentRunEvent.run_id == run.id, AgentRunEvent.state == "waiting_for_approval").order_by(AgentRunEvent.sequence),
+            select(AgentRunEvent).where(AgentRunEvent.run_id == run.id, AgentRunEvent.state == RunState.INTERRUPTED).order_by(AgentRunEvent.sequence),
         )
     ).all()
-    pause_event = next((event for event in pause_events if (event.details or {}).get("interrupt_id") == approval.id), None)
+    pause_event = next((event for event in pause_events if (event.details or {}).get("interrupt_id") == interrupt.id), None)
     if pause_event is None:
-        raise protocol_conflict("审批缺少对应的公开中断事件")
+        raise protocol_conflict("中断缺少对应的公开事件")
     if supplied != await public_history(
         db,
         body.thread_id,
@@ -242,11 +243,11 @@ async def resume_agent(agent_id: int, body: RunAgentInput, request: Request, act
     ):
         raise protocol_conflict("恢复历史与服务器公开历史不一致", reason=AgUiConflictReason.HISTORY_MISMATCH)
     payload = entry.payload or {}
-    if not isinstance(payload, dict) or set(payload) - {"decision", "decisions", "scope"}:
-        raise protocol_conflict("审批 payload 只接受 decision、逐项 decisions 与会话 scope")
+    if not isinstance(payload, dict) or set(payload) - {"decision", "decisions", "scope", "answer"}:
+        raise protocol_conflict("中断 payload 只接受 decision、逐项 decisions、answer 与会话 scope")
     decision = "reject" if entry.status == "cancelled" else payload.get("decision")
-    if decision not in ("approve", "reject", "reject_continue", "stop", "resolve"):
-        raise protocol_conflict("恢复时必须明确审批决定")
+    if decision not in ("approve", "reject", "reject_continue", "stop", "resolve", "answer"):
+        raise protocol_conflict("恢复时必须明确中断决定")
     try:
         scope = SessionApprovalScope(payload.get("scope", SessionApprovalScope.ONCE))
     except (ValueError, TypeError):
@@ -255,7 +256,7 @@ async def resume_agent(agent_id: int, body: RunAgentInput, request: Request, act
     if (
         body.run_id == run.ag_ui_run_id
         or any(frame["event"]["type"] == "RUN_STARTED" and frame["event"]["runId"] == body.run_id for frame in frames)
-        and approval.ag_ui_run_id != body.run_id
+        and interrupt.ag_ui_run_id != body.run_id
     ):
         raise protocol_conflict("恢复必须使用新的 runId")
     cursor = next(
@@ -264,28 +265,29 @@ async def resume_agent(agent_id: int, body: RunAgentInput, request: Request, act
             for frame in frames
             if frame["event"]["type"] == "RUN_FINISHED"
             and frame["event"].get("outcome", {}).get("type") == "interrupt"
-            and frame["event"]["outcome"]["interrupts"][0]["id"] == approval.id
+            and frame["event"]["outcome"]["interrupts"][0]["id"] == interrupt.id
         ),
         None,
     )
     if cursor is None:
-        raise protocol_conflict("审批中断尚未持久化")
-    pending = approval.state == ApprovalState.PENDING
-    if pending or approval.ag_ui_run_id == body.run_id:
+        raise protocol_conflict("运行中断尚未持久化")
+    pending = interrupt.state == InterruptState.PENDING
+    if pending or interrupt.ag_ui_run_id == body.run_id:
         try:
-            await decide_approval(
+            await resolve_interrupt(
                 db,
                 run.id,
                 actor.id,
                 decision,
-                expected_approval_id=approval.id,
+                expected_interrupt_id=interrupt.id,
                 decisions=payload.get("decisions"),
+                answer=payload.get("answer"),
                 scope=scope,
                 settings=get_config().to_mcp_settings(),
             )
         except (RunConflictError, ValueError):
-            raise protocol_conflict("审批已变化或逐项决定无效，请刷新后重试") from None
-        approval.ag_ui_run_id = body.run_id
+            raise protocol_conflict("中断已变化或提交参数无效，请刷新后重试") from None
+        interrupt.ag_ui_run_id = body.run_id
         latest_seq = await get_event_seq(db, run.id)
         if pending and run.state == "cancelled":
             state_event = await db.scalar(select(AgentRunEvent).where(AgentRunEvent.run_id == run.id, AgentRunEvent.sequence == latest_seq))

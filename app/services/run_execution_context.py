@@ -21,7 +21,7 @@ from app.core.settings import AppSettings
 from app.models.agent_run import AgentRun
 from app.models.artifact import Artifact
 from app.models.model_catalog import ModelCatalog
-from app.models.run_approval import RunApproval
+from app.models.run_interrupt import RunInterrupt
 from app.services.knowledge_policy import verified_knowledge_answer
 from app.services.runtime_adapter import RuntimeRunConfig
 from app.services.skill_reports import required_report_delivered, required_report_skill_ids
@@ -96,7 +96,7 @@ class RunExecutionContext:
     tools: list[BaseTool]
     interrupt_on: dict[str, bool]
     skill_files: dict[str, str]
-    approval: RunApproval | None
+    interrupt: RunInterrupt | None
     denied_names: set[str]
     original_calls: set[str]
     session_allowed_names: set[str]

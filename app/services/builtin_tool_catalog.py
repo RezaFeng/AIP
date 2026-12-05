@@ -48,6 +48,12 @@ BUILTIN_TOOL_CATALOG: tuple[BuiltinToolEntry, ...] = (
         tier="system",
     ),
     BuiltinToolEntry(
+        model_name="ask_user",
+        display_name="向用户确认",
+        description="在缺少关键决策时向用户发起单题选项确认并挂起等待恢复",
+        tier="system",
+    ),
+    BuiltinToolEntry(
         model_name="search_skills",
         display_name="检索可用技能",
         description="按关键词检索当前用户可见的已发布 Skill 目录",

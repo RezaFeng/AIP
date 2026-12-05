@@ -234,7 +234,7 @@ def test_switch_preserves_completed_history_and_model_snapshots(tmp_path: Path) 
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("state", [RunState.QUEUED, RunState.RUNNING, RunState.WAITING_FOR_APPROVAL, RunState.CANCEL_REQUESTED])
+@pytest.mark.parametrize("state", [RunState.QUEUED, RunState.RUNNING, RunState.INTERRUPTED, RunState.CANCEL_REQUESTED])
 def test_switch_rejects_all_active_states(tmp_path: Path, state: RunState) -> None:
     """排队、执行、待审批和取消中的 Run 都不能通过切换绕开。"""
 

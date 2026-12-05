@@ -26,10 +26,11 @@ from app.core.config import get_config
 from app.models.admin import Admin
 from app.models.agent_run import AgentRun
 from app.models.base import Base, shanghai_now
+from app.core.enums.run import InterruptKind
 from app.services import mcp_tools, mcp_stdio
 from app.services.mcp_sessions import RunMcpSessions, McpSessionLostError, expire_mcp_owners
-from app.services.run_manager import claim_run, create_run, create_approval_request, resume_approved_run, request_cancel
-from app.services.session_approval import decide_approval
+from app.services.run_interrupts import persist_interrupt, resolve_interrupt
+from app.services.run_manager import claim_run, create_run, resume_interrupted_run, request_cancel
 from app.services.tool_delivery import ToolNotSentError
 
 
@@ -166,22 +167,25 @@ def test_http_sessions_survive_approval_and_isolate_users_runs(tmp_path, monkeyp
                 second = text(await call(pool, run, url, schema, "opened"))
                 assert first.split(":")[0] == second.split(":")[0] and ":2:opened" in second
                 async with sessions.begin() as db:
-                    approval = await create_approval_request(
+                    interrupt = await persist_interrupt(
                         db,
                         run.id,
                         run.lease_token,
                         "checkpoint",
-                        [
-                            {
-                                "name": "inspect",
-                                "arguments_hash": "a" * 64,
-                            }
-                        ],
+                        InterruptKind.TOOL_APPROVAL,
+                        {
+                            "actions": [
+                                {
+                                    "name": "inspect",
+                                    "arguments_hash": "a" * 64,
+                                }
+                            ],
+                        },
                     )
-                    await decide_approval(db, run.id, 1, "reject_continue", expected_approval_id=approval.id)
+                    await resolve_interrupt(db, run.id, 1, "reject_continue", expected_interrupt_id=interrupt.id)
                 await pool.sweep()
                 async with sessions.begin() as db:
-                    run = await resume_approved_run(db, run.id)
+                    run = await resume_interrupted_run(db, run.id)
                 third = text(await call(pool, run, url, schema, "read"))
                 assert ":3:read" in third and third.split(":")[0] == first.split(":")[0]
                 with pytest.raises(ToolNotSentError):
@@ -361,21 +365,24 @@ def test_stdio_run_reuse_and_protocol_cleanup(tmp_path, monkeypatch, stop):
             try:
                 assert text(await call(pool, run, url, schema, "open", settings=mcp_settings)) == "stdio:1:open"
                 async with sessions.begin() as db:
-                    approval = await create_approval_request(
+                    interrupt = await persist_interrupt(
                         db,
                         run.id,
                         run.lease_token,
                         "paused",
-                        [
-                            {
-                                "name": "inspect",
-                                "arguments_hash": "a" * 64,
-                            }
-                        ],
+                        InterruptKind.TOOL_APPROVAL,
+                        {
+                            "actions": [
+                                {
+                                    "name": "inspect",
+                                    "arguments_hash": "a" * 64,
+                                }
+                            ],
+                        },
                     )
-                    await decide_approval(db, run.id, 1, "approve", expected_approval_id=approval.id, settings=mcp_settings)
+                    await resolve_interrupt(db, run.id, 1, "approve", expected_interrupt_id=interrupt.id, settings=mcp_settings)
                 async with sessions.begin() as db:
-                    run = await resume_approved_run(db, run.id)
+                    run = await resume_interrupted_run(db, run.id)
                 assert text(await call(pool, run, url, schema, "read", settings=mcp_settings)) == "stdio:2:read"
                 assert len(processes) == 1
                 if stop == "timeout":
@@ -574,25 +581,25 @@ def test_real_worker_routing_preserves_http_state_across_approval(tmp_path, monk
                     resolve_tools=make_worker_tool_resolver(sessions, mcp_sessions=pool),
                     mcp_worker_id=pool.worker_id,
                 )
-                assert paused.state == "waiting_for_approval", paused.failure_code
+                assert paused.state == "interrupted", paused.failure_code
                 assert len(pool.entries) == 1 and len(requests) > 0
                 async with sessions.begin() as db:
-                    from app.services.run_manager import get_owned_approval
+                    from app.services.run_manager import get_owned_interrupt
 
-                    saved_approval = await get_owned_approval(db, run.id, 1)
-                    assert saved_approval.expires_at is None
+                    saved_interrupt = await get_owned_interrupt(db, run.id, 1)
+                    assert saved_interrupt.expires_at is None
                 # 用已经过去一年的本地计时模拟长时间人工等待，连接本身保持真实。
                 from sqlalchemy import select
                 from app.models.run_mcp_session_lease import RunMcpSessionLease
                 from app.services.mcp_sessions import cleanup_abandoned_sessions
 
                 entry = next(iter(pool.entries.values()))
-                assert entry.approval_paused_at is not None
+                assert entry.interrupt_paused_at is not None
                 deletions_before_wait = len(deleted)
                 waited = 365 * 86400
                 entry.created -= waited
                 entry.touched -= waited
-                entry.approval_paused_at -= waited
+                entry.interrupt_paused_at -= waited
                 async with sessions.begin() as db:
                     receipt = await db.scalar(select(RunMcpSessionLease))
                     receipt.expires_at = shanghai_now(naive=True) - timedelta(days=365)
@@ -602,8 +609,8 @@ def test_real_worker_routing_preserves_http_state_across_approval(tmp_path, monk
                 async with sessions.begin() as db:
                     receipt = await db.scalar(select(RunMcpSessionLease))
                     assert receipt.expires_at > shanghai_now(naive=True)
-                    assert (await db.get(AgentRun, run.id)).state == "waiting_for_approval"
-                    await decide_approval(db, run.id, 1, "approve")
+                    assert (await db.get(AgentRun, run.id)).state == "interrupted"
+                    await resolve_interrupt(db, run.id, 1, "approve")
                 assert (
                     await dispatch_next_run(
                         sessions,
@@ -710,9 +717,9 @@ def test_real_write_timeout_keeps_unknown_result_and_never_replays(tmp_path, mon
                     mcp_worker_id=pool.worker_id,
                     settings=app_settings,
                 )
-                assert paused.state == "waiting_for_approval"
+                assert paused.state == "interrupted"
                 async with sessions.begin() as db:
-                    await decide_approval(db, run.id, 1, "approve", settings=app_settings.mcp)
+                    await resolve_interrupt(db, run.id, 1, "approve", settings=app_settings.mcp)
                 result = await dispatch_next_run(
                     sessions,
                     checkpoint,
@@ -888,17 +895,20 @@ def test_resource_reaper_preserves_waiting_mcp_owner(tmp_path: Path, monkeypatch
         async with database(tmp_path / "resources.db") as sessions:
             run = await running(sessions)
             async with sessions.begin() as db:
-                await create_approval_request(
+                await persist_interrupt(
                     db,
                     run.id,
                     run.lease_token,
                     "resource-checkpoint",
-                    [
-                        {
-                            "name": "inspect",
-                            "arguments_hash": "a" * 64,
-                        },
-                    ],
+                    InterruptKind.TOOL_APPROVAL,
+                    {
+                        "actions": [
+                            {
+                                "name": "inspect",
+                                "arguments_hash": "a" * 64,
+                            },
+                        ],
+                    },
                 )
                 stored = await db.get(AgentRun, run.id)
                 stored.mcp_worker_id = "resource-owner"

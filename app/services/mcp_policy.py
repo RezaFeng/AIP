@@ -185,7 +185,7 @@ async def cancel_tightened_tool_runs(
         .join(UserToolVersion, (UserToolVersion.tool_id == RunTool.tool_id) & (UserToolVersion.version == RunTool.tool_version))
         .where(
             UserTool.kind == ToolKind.MCP,
-            AgentRun.state.in_([RunState.QUEUED, RunState.RUNNING, RunState.WAITING_FOR_APPROVAL]),
+            AgentRun.state.in_([RunState.QUEUED, RunState.RUNNING, RunState.INTERRUPTED]),
         )
     )
     if tool_id is not None:

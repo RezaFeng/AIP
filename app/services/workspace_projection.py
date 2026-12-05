@@ -744,7 +744,7 @@ async def workspace_continuation_state(db: AsyncSession, thread: WorkspaceThread
                 AgentSession.workspace_thread_id == thread.id,
                 AgentSession.workspace_turn == active_turn,
                 AgentSession.owner_id == owner_id,
-                AgentRun.state == RunState.WAITING_FOR_APPROVAL,
+                AgentRun.state == RunState.INTERRUPTED,
                 AgentRun.is_deleted == 0,
             )
             .limit(1)
@@ -756,7 +756,7 @@ async def workspace_continuation_state(db: AsyncSession, thread: WorkspaceThread
                 WorkspaceDispatch.thread_id == thread.id,
                 WorkspaceDispatch.turn == active_turn,
                 AgentRun.owner_id == owner_id,
-                AgentRun.state == RunState.WAITING_FOR_APPROVAL,
+                AgentRun.state == RunState.INTERRUPTED,
                 AgentRun.is_deleted == 0,
             )
             .limit(1)

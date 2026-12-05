@@ -60,7 +60,7 @@ class _Entry:
     queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=1))
     created: float = field(default_factory=time.monotonic)
     touched: float = field(default_factory=time.monotonic)
-    approval_paused_at: float | None = None
+    interrupt_paused_at: float | None = None
     task: asyncio.Task | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -134,7 +134,7 @@ class RunMcpSessions:
             now = time.monotonic()
             entry.created = now
             entry.touched = now
-            entry.approval_paused_at = None
+            entry.interrupt_paused_at = None
             entry.task = asyncio.create_task(self._serve(entry, factory, config, credentials))
 
     async def invoke(
@@ -186,7 +186,7 @@ class RunMcpSessions:
                             self.entries.pop(key, None)
                 raise
             now = time.monotonic()
-            self._resume_after_approval(run_id, now)
+            self._resume_after_interrupt(run_id, now)
             stale = entry.task is not None and (
                 entry.task.done()
                 or now - entry.touched >= self.settings.session_idle_seconds
@@ -330,21 +330,21 @@ class RunMcpSessions:
                         else:
                             await db.execute(update(RunMcpSessionLease).where(RunMcpSessionLease.id == resource_id).values(retired=True))
 
-    def pause_for_approval(self, run_id: str) -> None:
-        """人工审批等待不消耗既有协议会话的空闲或累计预算。"""
+    def pause_for_interrupt(self, run_id: str) -> None:
+        """人工中断等待不消耗既有协议会话的空闲或累计预算。"""
         now = time.monotonic()
         for entry in self.entries.values():
-            if entry.run_id == run_id and entry.approval_paused_at is None:
-                entry.approval_paused_at = now
+            if entry.run_id == run_id and entry.interrupt_paused_at is None:
+                entry.interrupt_paused_at = now
 
-    def _resume_after_approval(self, run_id: str, now: float) -> None:
+    def _resume_after_interrupt(self, run_id: str, now: float) -> None:
         """恢复原连接的有效计时，不重建协议会话或清零此前已用预算。"""
         for entry in self.entries.values():
-            if entry.run_id == run_id and entry.approval_paused_at is not None:
-                waited = max(0.0, now - entry.approval_paused_at)
+            if entry.run_id == run_id and entry.interrupt_paused_at is not None:
+                waited = max(0.0, now - entry.interrupt_paused_at)
                 entry.created += waited
                 entry.touched += waited
-                entry.approval_paused_at = None
+                entry.interrupt_paused_at = None
 
     async def close_run(self, run_id: str, *, lost: bool = False) -> None:
         """取消会触发协议尽力通知及传输退出；不能撤回远端副作用。"""
@@ -385,11 +385,11 @@ class RunMcpSessions:
                     await fail_lost_session(db, run_id)
                 continue
             now = time.monotonic()
-            waiting = run.state == RunState.WAITING_FOR_APPROVAL
+            waiting = run.state == RunState.INTERRUPTED
             if waiting:
-                self.pause_for_approval(run_id)
+                self.pause_for_interrupt(run_id)
             else:
-                self._resume_after_approval(run_id, now)
+                self._resume_after_interrupt(run_id, now)
             entries = [entry for entry in self.entries.values() if entry.run_id == run_id]
             expired_entries = [
                 entry
@@ -418,7 +418,7 @@ class RunMcpSessions:
                     .where(
                         AgentRun.id == run_id,
                         AgentRun.mcp_worker_id == self.worker_id,
-                        AgentRun.state.in_((RunState.RUNNING, RunState.WAITING_FOR_APPROVAL)),
+                        AgentRun.state.in_((RunState.RUNNING, RunState.INTERRUPTED)),
                     )
                     .values(mcp_owner_expires_at=heartbeat_at + timedelta(seconds=30))
                 )
@@ -529,7 +529,7 @@ async def expire_mcp_owners(db) -> int:
             .where(
                 AgentRun.mcp_worker_id.is_not(None),
                 AgentRun.mcp_owner_expires_at <= shanghai_now(naive=True),
-                AgentRun.state.in_((RunState.RUNNING, RunState.WAITING_FOR_APPROVAL)),
+                AgentRun.state.in_((RunState.RUNNING, RunState.INTERRUPTED)),
             )
             .limit(100)
         )

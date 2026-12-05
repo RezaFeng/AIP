@@ -232,12 +232,12 @@ def test_unified_workspace_approval_supports_member_runs(tmp_path, monkeypatch):
             checkpoint = tmp_path / "checkpoint.db"
 
             run = await execute_text_run(sessions, run_id, model, checkpoint, resolve_tools=tools)
-            assert run.state == RunState.WAITING_FOR_APPROVAL, run.failure_code
+            assert run.state == RunState.INTERRUPTED, run.failure_code
 
-            approval = (await client.get(f"/api/v1/runs/{run_id}/approval", headers=headers)).json()["data"]
-            payload = {"approval_id": approval["id"], "decision": "approve", "scope": "once"}
-            assert (await client.post(other_url + f"/runs/{run_id}/approval", headers=headers, json=payload)).status_code == 404
-            assert (await client.post(url + f"/runs/{run_id}/approval", headers=headers, json=payload)).status_code == 200
+            interrupt = (await client.get(f"/api/v1/runs/{run_id}/interrupt", headers=headers)).json()["data"]
+            payload = {"interrupt_id": interrupt["id"], "decision": "approve", "scope": "once"}
+            assert (await client.post(other_url + f"/runs/{run_id}/interrupt", headers=headers, json=payload)).status_code == 404
+            assert (await client.post(url + f"/runs/{run_id}/interrupt", headers=headers, json=payload)).status_code == 200
 
             resumed = await execute_text_run(sessions, run_id, model, checkpoint, resolve_tools=tools, resume=True)
             assert resumed.state == RunState.COMPLETED, resumed.failure_code

@@ -2,14 +2,14 @@ import { useEffect, useState } from "react";
 import { Alert, Button, Spin, Tag } from "antd";
 import { Bot, Square } from "lucide-react";
 import { emptyProcess, processAnswer, type ProcessState } from "../ag-ui";
-import { approveWorkspaceRun, cancelRun, getRunMessages, type RunMessage, type SessionRun } from "../api";
+import { cancelRun, getRunMessages, resolveWorkspaceRunInterrupt, type RunMessage, type SessionRun } from "../api";
 import { modelAccessFailures } from "../model-failures";
 import { terminalRunStates } from "../run-diagnostics";
 import MessageActions from "./MessageActions";
 import { MessageContent } from "./MessageContent";
 import MessageFiles from "./MessageFiles";
 import RunActivity, { HistoricalRunActivity } from "./RunActivity";
-import RunApproval from "./RunApproval";
+import RunInterruptPanel from "./RunInterruptPanel";
 import RunDiagnosticStatus from "./RunDiagnosticStatus";
 import RunMetrics from "./RunMetrics";
 import RunToolResults from "./RunToolResults";
@@ -18,7 +18,7 @@ import StreamingMessage from "./StreamingMessage";
 const stateLabels: Record<string, string> = {
   queued: "排队中",
   running: "运行中",
-  waiting_for_approval: "等待审批",
+  interrupted: "等待确认",
   cancel_requested: "取消中",
   completed: "已完成",
   failed: "运行失败",
@@ -27,9 +27,9 @@ const stateLabels: Record<string, string> = {
 };
 
 const failureLabels: Record<string, string> = {
-  approval_rejected: "你已拒绝本次工具调用，本轮运行已取消",
+  interrupt_cancelled: "你已拒绝本次操作或停止确认，本轮运行已取消",
   mcp_session_lost: "MCP 会话已丢失或过期，请核实此前操作结果后再发起新任务。",
-  approval_expired: "工具审批已过期，请重新发起请求",
+  interrupt_expired: "运行确认已过期，请重新发起请求",
   queue_timeout: "排队已超时，请重新发送",
   lease_expired: "执行租约已过期，本轮运行已结束",
   provider_timeout: "模型供应商响应超时，可稍后重试或切换模型",
@@ -173,15 +173,17 @@ export default function WorkspaceRunCard({
         </>}
         <MessageFiles files={reply?.artifacts ?? []} generated />
         {run?.context_budget && !reply && <RunToolResults runId={runId} active={live} />}
-        {currentState === "waiting_for_approval" && (
-          <RunApproval
+        {currentState === "interrupted" && (
+          <RunInterruptPanel
             runId={runId}
+            refreshKey={run?.event_seq}
             onRefreshRun={() => setRevision(value => value + 1)}
-            onResume={async (approvalId, decision, decisions, scope) => {
-              await approveWorkspaceRun(threadId, runId, {
-                approval_id: approvalId,
+            onResume={async (interruptId, decision, decisions, scope, answer) => {
+              await resolveWorkspaceRunInterrupt(threadId, runId, {
+                interrupt_id: interruptId,
                 decision,
                 decisions,
+                ...(answer ? { answer } : {}),
                 ...(kind === "member" && scope ? { scope } : {}),
               });
               onApproved?.();

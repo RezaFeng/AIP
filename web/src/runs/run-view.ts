@@ -3,7 +3,7 @@ import type { RunCall } from "../api";
 import { serverTime } from "../components/chat-format";
 
 export const runLabels: Record<string, string> = {
-  queued: "排队中", running: "运行中", waiting_for_approval: "等待审批", cancel_requested: "取消中",
+  queued: "排队中", running: "运行中", interrupted: "等待确认", cancel_requested: "取消中",
   completed: "已完成", failed: "失败", cancelled: "已取消", timed_out: "已超时",
 };
 
@@ -78,7 +78,7 @@ export function recordTraceFrame(trace: TraceEvents, { event, sequence }: AgUiFr
     const state = event.content.state;
     if (typeof state !== "string" || !runLabels[state]) return false;
     if (state === "running" && trace.startedAt === undefined) trace.startedAt = time;
-    if (state === "waiting_for_approval") return false;
+    if (state === "interrupted") return false;
     const id = "event-" + sequence;
     trace.nodes.set(id, { id, type: "state", label: runLabels[state], time, sequence });
   } else if (event.type === "ACTIVITY_SNAPSHOT" && event.activityType === "y-point.call") {

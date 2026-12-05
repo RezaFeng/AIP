@@ -396,7 +396,7 @@ async def prune_tool_resources(sessions: async_sessionmaker[AsyncSession], *, se
             (
                 await db.scalars(
                     select(AgentRun.id).where(
-                        AgentRun.state.in_((RunState.RUNNING, RunState.WAITING_FOR_APPROVAL)),
+                        AgentRun.state.in_((RunState.RUNNING, RunState.INTERRUPTED)),
                         AgentRun.mcp_worker_id.is_not(None),
                         AgentRun.mcp_owner_expires_at > shanghai_now(naive=True),
                     ),

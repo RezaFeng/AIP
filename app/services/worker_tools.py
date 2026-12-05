@@ -47,7 +47,9 @@ from app.services.script_sandbox import ScriptInputRejected, run_script
 from app.services.session_approval import is_session_tool_allowed
 from app.services.session_files import list_session_files_tool, read_session_file_tool, session_files_prompt_fragment
 from app.services.skill_package_runtime import managed_script_resources, run_skill_script_resources, unmanaged_skill_scripts
+from app.schemas.ask_user import ASK_USER_TOOL_NAME
 from app.schemas.task_list import TASK_LIST_TOOL_NAME
+from app.services.ask_user import ASK_USER_PROMPT_FRAGMENT, ask_user_tool
 from app.services.skill_reports import skill_document_tool
 from app.services.task_list import TASK_LIST_PROMPT_FRAGMENT, task_list_tool
 from app.services.tool_arguments import MCPCallTimeoutError, ScriptInputToolError, ToolArgumentsError, tool_argument_error_content, validate_tool_arguments
@@ -1084,6 +1086,30 @@ class TaskListToolSource:
                 display_name="更新任务清单",
                 prompt_fragment=TASK_LIST_PROMPT_FRAGMENT,
                 consumes_tool_budget=False,
+                uses_execution_slot=False,
+            ),
+        )
+
+
+class AskUserToolSource:
+    """为支持工具调用的运行提供向用户提问挂起确认工具。"""
+
+    async def specs(self, _db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
+        if not _supports_tools(context.model):
+            return ()
+        return (
+            ToolSpec(
+                name=ASK_USER_TOOL_NAME,
+                factory=ask_user_tool,
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+                call_kind=RunCallKind.TOOL,
+                display_name="向用户确认",
+                prompt_fragment=ASK_USER_PROMPT_FRAGMENT,
+                consumes_tool_budget=False,
+                uses_execution_slot=False,
             ),
         )
 
@@ -1101,6 +1127,7 @@ def default_tool_sources() -> tuple[ToolSource, ...]:
         SkillScriptRunnerToolSource(),
         DynamicSkillToolSource(),
         TaskListToolSource(),
+        AskUserToolSource(),
         ToolResultReaderSource(),
         ScriptToolSource(),
         McpToolSource(),
@@ -1142,10 +1169,9 @@ class WorkerToolResolver:
                 registry.register(spec)
         return await registry.resolve(db, run, self._sessions, settings=self._settings)
 
-    def pause_for_approval(self, run_id: str) -> None:
-        """在进入审批挂起阶段时通知关联的 MCP 会话暂停超时计时。"""
+    def pause_for_interrupt(self, run_id: str) -> None:
         if self._mcp_provider is not None:
-            self._mcp_provider.pause_for_approval(run_id)
+            self._mcp_provider.pause_for_interrupt(run_id)
 
 
 def make_worker_tool_resolver(

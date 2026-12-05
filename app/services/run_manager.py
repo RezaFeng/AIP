@@ -5,12 +5,11 @@
 
 """运行任务的持久化状态、租约和事件游标管理。"""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 from types import EllipsisType
-import re
 from uuid import uuid4
 
 from sqlalchemy import or_, select, update
@@ -19,7 +18,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.run import (
-    ApprovalState,
+    InterruptKind,
+    InterruptState,
     RunEventType,
     RunCallFailure,
     RunCallKind,
@@ -39,7 +39,7 @@ from app.models.agent_run_event_seq import AgentRunEventSequence
 from app.models.agent_run_message import AgentRunMessage
 from app.models.agent_session import AgentSession
 from app.models.artifact import Artifact
-from app.models.run_approval import RunApproval
+from app.models.run_interrupt import RunInterrupt
 from app.models.tool import ToolInvocation
 from app.models.base import shanghai_now
 from app.schemas.task_list import reconcile_task_list_for_terminal_state
@@ -138,8 +138,8 @@ async def allocate_event_sequences(db: AsyncSession, run_id: str, count: int = 1
 TERMINAL_STATES = frozenset({RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED, RunState.TIMED_OUT})
 ALLOWED_TRANSITIONS = {
     RunState.QUEUED: frozenset({RunState.RUNNING, RunState.CANCELLED, RunState.TIMED_OUT, RunState.FAILED}),
-    RunState.RUNNING: frozenset({RunState.WAITING_FOR_APPROVAL, RunState.COMPLETED, RunState.FAILED, RunState.CANCEL_REQUESTED, RunState.TIMED_OUT}),
-    RunState.WAITING_FOR_APPROVAL: frozenset({RunState.RUNNING, RunState.CANCELLED, RunState.TIMED_OUT, RunState.FAILED}),
+    RunState.RUNNING: frozenset({RunState.INTERRUPTED, RunState.COMPLETED, RunState.FAILED, RunState.CANCEL_REQUESTED, RunState.TIMED_OUT}),
+    RunState.INTERRUPTED: frozenset({RunState.RUNNING, RunState.CANCELLED, RunState.TIMED_OUT, RunState.FAILED}),
     RunState.CANCEL_REQUESTED: frozenset({RunState.CANCELLED, RunState.FAILED, RunState.TIMED_OUT}),
 }
 
@@ -854,9 +854,13 @@ async def complete_run(
     if run is None:
         raise RunNotFoundError("运行不存在")
     if final_text is not None:
-        resolved = (await db.scalars(select(RunApproval).where(RunApproval.run_id == run_id, RunApproval.state == ApprovalState.RESOLVED))).all()
+        resolved = (await db.scalars(select(RunInterrupt).where(RunInterrupt.run_id == run_id, RunInterrupt.state == InterruptState.RESOLVED))).all()
         rejected = [
-            action["name"] for approval in resolved for action, decision in zip(approval.actions, approval.decisions or [], strict=True) if decision == "reject"
+            action["name"]
+            for interrupt in resolved
+            if interrupt.kind == InterruptKind.TOOL_APPROVAL
+            for action, decision in zip(interrupt.payload.get("actions", []), (interrupt.resolution or {}).get("decisions", []), strict=True)
+            if decision == "reject"
         ]
         if rejected:
             events = (await db.scalars(select(AgentRunEvent).where(AgentRunEvent.run_id == run_id))).all()
@@ -961,7 +965,7 @@ async def fail_run(db: AsyncSession, run_id: str, lease_token: str, failure_code
 async def fail_run_mcp_session_lost(db: AsyncSession, run_id: str, *, expired_only: bool = False) -> bool:
     """将失去独占 MCP 会话的运行直接收口为失败，并取消挂起的审批请求。"""
     run = await db.get(AgentRun, run_id)
-    if run is None or run.state not in {RunState.RUNNING, RunState.WAITING_FOR_APPROVAL}:
+    if run is None or run.state not in {RunState.RUNNING, RunState.INTERRUPTED}:
         return False
     await transition_run_state(
         db,
@@ -972,7 +976,7 @@ async def fail_run_mcp_session_lost(db: AsyncSession, run_id: str, *, expired_on
         require_expired_mcp_owner=expired_only,
     )
     await db.execute(
-        update(RunApproval).where(RunApproval.run_id == run_id, RunApproval.state == ApprovalState.PENDING).values(state=ApprovalState.CANCELLED)
+        update(RunInterrupt).where(RunInterrupt.run_id == run_id, RunInterrupt.state == InterruptState.PENDING).values(state=InterruptState.CANCELLED)
     )
     return True
 
@@ -995,17 +999,17 @@ async def timeout_run(db: AsyncSession, run_id: str, lease_token: str, failure_c
     )
 
 
-async def pause_for_approval(db: AsyncSession, run_id: str, lease_token: str, checkpoint_id: str) -> AgentRun:
-    """保存检查点引用并释放执行器租约，等待审批。"""
+async def pause_for_interrupt(db: AsyncSession, run_id: str, lease_token: str, checkpoint_id: str) -> AgentRun:
+    """保存检查点引用并释放执行器租约，等待人工中断处置。"""
     if not checkpoint_id:
-        raise ValueError("审批前必须保存检查点")
+        raise ValueError("中断前必须保存检查点")
     run = await db.get(AgentRun, run_id)
     if run is None:
         raise RunNotFoundError("运行不存在")
     return await transition_run_state(
         db,
         run,
-        RunState.WAITING_FOR_APPROVAL,
+        RunState.INTERRUPTED,
         now=shanghai_now(naive=True),
         lease_token=lease_token,
         checkpoint_id=checkpoint_id,
@@ -1013,139 +1017,127 @@ async def pause_for_approval(db: AsyncSession, run_id: str, lease_token: str, ch
     )
 
 
-async def create_approval_request(
+async def create_interrupt_request(
     db: AsyncSession,
     run_id: str,
     lease_token: str,
     checkpoint_id: str,
-    actions: list[dict],
     *,
+    kind: InterruptKind,
+    payload: dict,
+    graph_interrupt_id: str | None = None,
+    event_details_builder: Callable[[str, dict, str | None], dict] | None = None,
     ttl_seconds: int | None = None,
-) -> RunApproval:
-    """同事务保存人工审批，默认不设截止时间；显式 TTL 仅保留内部兼容。"""
-    if not actions or len(actions) > 20 or ttl_seconds is not None and ttl_seconds <= 0:
-        raise ValueError("无效的审批动作或到期时长")
-    allowed = {
-        "name",
-        "arguments_hash",
-        "resource_id",
-        "preview",
-        "call_id",
-        "action_id",
-        "tool_id",
-        "tool_version",
-        "content_hash",
-        "connection_id",
-        "remote_name",
-        "remote_scope",
-    }
-    if any(
-        not isinstance(action, dict)
-        or set(action) - allowed
-        or not isinstance(action.get("name"), str)
-        or not 1 <= len(action["name"]) <= 128
-        or not isinstance(action.get("arguments_hash"), str)
-        or re.fullmatch(r"[0-9a-f]{64}", action["arguments_hash"]) is None
-        for action in actions
-    ):
-        raise ValueError("无效的审批动作摘要")
+) -> RunInterrupt:
+    """同事务保存运行中断请求，默认不设截止时间；显式 TTL 仅保留内部兼容。"""
+    if ttl_seconds is not None and ttl_seconds <= 0:
+        raise ValueError("无效的中断到期时长")
+    if not isinstance(payload, dict):
+        raise ValueError("无效的中断载荷")
     run = await db.get(AgentRun, run_id)
     if run is None or run.state != RunState.RUNNING or run.lease_token != lease_token:
         raise RunConflictError("执行器未持有运行租约")
-    await pause_for_approval(db, run_id, lease_token, checkpoint_id)
-    approval = RunApproval(
+    await pause_for_interrupt(db, run_id, lease_token, checkpoint_id)
+    interrupt = RunInterrupt(
         id=str(uuid4()),
         run_id=run_id,
         owner_id=run.owner_id,
         checkpoint_id=checkpoint_id,
-        actions=actions,
-        state=ApprovalState.PENDING,
+        graph_interrupt_id=graph_interrupt_id,
+        kind=kind,
+        payload=payload,
+        state=InterruptState.PENDING,
         expires_at=shanghai_now(naive=True) + timedelta(seconds=ttl_seconds) if ttl_seconds is not None else None,
     )
-    db.add(approval)
+    db.add(interrupt)
     await db.flush()
     latest_seq = await get_event_seq(db, run_id)
     state_event = await db.scalar(select(AgentRunEvent).where(AgentRunEvent.run_id == run_id, AgentRunEvent.sequence == latest_seq))
-    state_event.details = {
-        "version": 1,
-        "interrupt_id": approval.id,
-        "expires_at": approval.expires_at.isoformat() if approval.expires_at is not None else None,
-        "actions": actions,
-    }
+    expires_iso = interrupt.expires_at.isoformat() if interrupt.expires_at is not None else None
+    state_event.details = (
+        event_details_builder(interrupt.id, payload, expires_iso)
+        if event_details_builder is not None
+        else {
+            "version": 1,
+            "kind": str(kind),
+            "interrupt_id": interrupt.id,
+            "expires_at": expires_iso,
+        }
+    )
     await db.flush()
-    return approval
+    return interrupt
 
 
-async def get_owned_approval(db: AsyncSession, run_id: str, owner_id: int) -> RunApproval:
-    """读取当前用户所属运行的最新审批请求。"""
+async def get_owned_interrupt(db: AsyncSession, run_id: str, owner_id: int) -> RunInterrupt:
+    """读取当前用户所属运行的最新中断请求。"""
     await get_owned_run(db, run_id, owner_id)
-    statement = select(RunApproval).where(RunApproval.run_id == run_id, RunApproval.owner_id == owner_id)
-    approval = await db.scalar(statement.order_by(RunApproval.create_time.desc(), RunApproval.id.desc()).limit(1))
-    if approval is None:
-        raise RunNotFoundError("审批请求不存在")
-    return approval
+    statement = select(RunInterrupt).where(RunInterrupt.run_id == run_id, RunInterrupt.owner_id == owner_id)
+    interrupt = await db.scalar(statement.order_by(RunInterrupt.create_time.desc(), RunInterrupt.id.desc()).limit(1))
+    if interrupt is None:
+        raise RunNotFoundError("中断请求不存在")
+    return interrupt
 
 
-async def expire_approvals(db: AsyncSession, *, limit: int = 100) -> int:
-    """将到期审批和仍在等待的关联运行一起转为终态。"""
+async def expire_interrupts(db: AsyncSession, *, limit: int = 100) -> int:
+    """将到期中断和仍在等待的关联运行一起转为终态。"""
     if not 1 <= limit <= 1000:
-        raise ValueError("无效的审批回收数量")
+        raise ValueError("无效的中断回收数量")
     now = shanghai_now(naive=True)
     statement = (
-        select(RunApproval)
-        .where(RunApproval.state == ApprovalState.PENDING, RunApproval.expires_at <= now)
-        .order_by(RunApproval.expires_at, RunApproval.id)
+        select(RunInterrupt)
+        .where(RunInterrupt.state == InterruptState.PENDING, RunInterrupt.expires_at <= now)
+        .order_by(RunInterrupt.expires_at, RunInterrupt.id)
         .limit(limit)
     )
     count = 0
-    for approval in (await db.scalars(statement)).all():
+    for interrupt in (await db.scalars(statement)).all():
         result = await db.execute(
-            update(RunApproval)
-            .where(RunApproval.id == approval.id, RunApproval.state == ApprovalState.PENDING)
-            .values(state=ApprovalState.EXPIRED)
+            update(RunInterrupt)
+            .where(RunInterrupt.id == interrupt.id, RunInterrupt.state == InterruptState.PENDING)
+            .values(state=InterruptState.EXPIRED)
             .execution_options(synchronize_session=False),
         )
         if result.rowcount != 1:
             continue
-        run = await db.get(AgentRun, approval.run_id)
-        if run is not None and run.state == RunState.WAITING_FOR_APPROVAL and run.checkpoint_id == approval.checkpoint_id:
-            await transition_run_state(db, run, RunState.TIMED_OUT, now=now, failure_code="approval_expired")
+        run = await db.get(AgentRun, interrupt.run_id)
+        if run is not None and run.state == RunState.INTERRUPTED and run.checkpoint_id == interrupt.checkpoint_id:
+            await transition_run_state(db, run, RunState.TIMED_OUT, now=now, failure_code="interrupt_expired")
         count += 1
     return count
 
 
-async def resume_approved_run(db: AsyncSession, run_id: str, *, lease_seconds: int = 30) -> AgentRun:
-    """仅在匹配当前检查点的审批已同意时分配新租约。"""
+async def resume_interrupted_run(db: AsyncSession, run_id: str, *, lease_seconds: int = 30) -> AgentRun:
+    """仅在匹配当前检查点的中断已处置解决时分配新租约。"""
     run = await db.get(AgentRun, run_id)
     if run is None:
         raise RunNotFoundError("运行不存在")
-    approval = await db.scalar(select(RunApproval).where(RunApproval.run_id == run_id, RunApproval.checkpoint_id == run.checkpoint_id))
-    if approval is None or approval.state not in {ApprovalState.APPROVED, ApprovalState.RESOLVED}:
-        raise RunConflictError("审批尚未同意")
+    interrupt = await db.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run_id, RunInterrupt.checkpoint_id == run.checkpoint_id))
+    if interrupt is None or interrupt.state != InterruptState.RESOLVED:
+        raise RunConflictError("中断尚未处置")
     for guard in iter_run_claim_guards():
         await guard(db, run)
     resumed = await transition_run_state(db, run, RunState.RUNNING, now=shanghai_now(naive=True), lease_token=str(uuid4()), lease_seconds=lease_seconds)
-    if approval.ag_ui_run_id:
+    if interrupt.ag_ui_run_id:
         latest_seq = await get_event_seq(db, run_id)
         state_event = await db.scalar(select(AgentRunEvent).where(AgentRunEvent.run_id == run_id, AgentRunEvent.sequence == latest_seq))
         state_event.details = {
-            "protocol_run_id": approval.ag_ui_run_id,
+            "protocol_run_id": interrupt.ag_ui_run_id,
         }
         await db.flush()
     return resumed
 
 
 async def request_cancel(db: AsyncSession, run_id: str, owner_id: int) -> AgentRun:
-    """由所有者请求取消；排队或待审批任务直接结束，运行中任务等待执行器确认。"""
+    """由所有者请求取消；排队或中断中任务直接结束，运行中任务等待执行器确认。"""
     run = await get_owned_run(db, run_id, owner_id)
     for _ in range(5):
         if run.state in TERMINAL_STATES or run.state == RunState.CANCEL_REQUESTED:
             return run
-        if run.state == RunState.WAITING_FOR_APPROVAL:
+        if run.state == RunState.INTERRUPTED:
             await db.execute(
-                update(RunApproval)
-                .where(RunApproval.run_id == run_id, RunApproval.state == ApprovalState.PENDING)
-                .values(state=ApprovalState.CANCELLED)
+                update(RunInterrupt)
+                .where(RunInterrupt.run_id == run_id, RunInterrupt.state == InterruptState.PENDING)
+                .values(state=InterruptState.CANCELLED)
                 .execution_options(synchronize_session=False),
             )
         state = RunState.CANCEL_REQUESTED if run.state == RunState.RUNNING else RunState.CANCELLED

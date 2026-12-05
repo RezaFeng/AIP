@@ -18,9 +18,11 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
 from app.models.agent_run_event_seq import AgentRunEventSequence
-from app.models.run_approval import RunApproval
+from app.models.run_interrupt import RunInterrupt
 from app.models.base import Base, shanghai_now
 from app.services import run_manager as run_manager_module
+from app.core.enums.run import InterruptKind, InterruptState, RunState
+from app.services.run_interrupts import persist_interrupt, resolve_interrupt
 from app.services.run_manager import (
     RunConflictError,
     RunNotFoundError,
@@ -31,20 +33,18 @@ from app.services.run_manager import (
     append_tool_event,
     claim_run,
     complete_run,
-    create_approval_request,
     create_run,
     get_event_seq,
     get_owned_run,
     heartbeat_run,
-    expire_approvals,
+    expire_interrupts,
     expire_queued_runs,
     recover_expired_runs,
     replay_events,
     request_cancel,
     reserve_tool_call,
-    resume_approved_run,
+    resume_interrupted_run,
 )
-from app.services.session_approval import decide_approval
 
 
 async def exercise_run_manager(database_path: Path) -> None:
@@ -81,34 +81,37 @@ async def exercise_run_manager(database_path: Path) -> None:
                 await append_text_delta(db, run_id, "wrong-token", "private")
             heartbeat = await heartbeat_run(db, run_id, token)
             assert heartbeat.version == 2
-            await create_approval_request(
+            await persist_interrupt(
                 db,
                 run_id,
                 token,
                 "checkpoint-1",
-                [
-                    {
-                        "name": "search",
-                        "arguments_hash": "a" * 64,
-                    },
-                ],
+                InterruptKind.TOOL_APPROVAL,
+                {
+                    "actions": [
+                        {
+                            "name": "search",
+                            "arguments_hash": "a" * 64,
+                        },
+                    ],
+                },
             )
             paused = await get_owned_run(db, run_id, 1)
-            assert paused.state == "waiting_for_approval" and paused.lease_token is None
+            assert paused.state == "interrupted" and paused.lease_token is None
             with pytest.raises(RunConflictError):
                 await complete_run(db, run_id, token)
         async with sessions.begin() as db:
             with pytest.raises(RunConflictError):
-                await resume_approved_run(db, run_id)
-            assert (await decide_approval(db, run_id, 1, "approve")).state == "approved"
-            resumed = await resume_approved_run(db, run_id)
+                await resume_interrupted_run(db, run_id)
+            assert (await resolve_interrupt(db, run_id, 1, "approve")).state == InterruptState.RESOLVED
+            resumed = await resume_interrupted_run(db, run_id)
             assert resumed.thread_id == first.thread_id and resumed.lease_token != token
             completed = await complete_run(db, run_id, resumed.lease_token, checkpoint_id="checkpoint-2")
             assert completed.state == "completed" and completed.checkpoint_id == "checkpoint-2"
             assert completed.active_thread_id is None
         async with sessions.begin() as db:
             events = await replay_events(db, run_id, 1, after=2, limit=20)
-            assert [event.state for event in events] == ["waiting_for_approval", "running", "completed", "completed"]
+            assert [event.state for event in events] == ["interrupted", "running", "completed", "completed"]
             assert [event.sequence for event in events] == [3, 4, 5, 6]
             assert events[-1].event_type == "delivery_completed"
             assert await replay_events(db, run_id, 1, after=6) == []
@@ -421,29 +424,32 @@ async def exercise_approval_expiry(database_path: Path) -> None:
         async with sessions.begin() as db:
             run = await create_run(db, 1)
             token = (await claim_run(db, run.id)).lease_token
-            approval = await create_approval_request(
+            interrupt = await persist_interrupt(
                 db,
                 run.id,
                 token,
                 "checkpoint-1",
-                [
-                    {
-                        "name": "search",
-                        "arguments_hash": "a" * 64,
-                    },
-                ],
+                InterruptKind.TOOL_APPROVAL,
+                {
+                    "actions": [
+                        {
+                            "name": "search",
+                            "arguments_hash": "a" * 64,
+                        },
+                    ],
+                },
             )
-            approval_id = approval.id
+            interrupt_id = interrupt.id
             with pytest.raises(RunConflictError):
-                await resume_approved_run(db, run.id)
+                await resume_interrupted_run(db, run.id)
         async with sessions.begin() as db:
-            await db.execute(update(RunApproval).where(RunApproval.id == approval_id).values(expires_at=shanghai_now(naive=True) - timedelta(seconds=1)))
-            assert await expire_approvals(db) == 1
+            await db.execute(update(RunInterrupt).where(RunInterrupt.id == interrupt_id).values(expires_at=shanghai_now(naive=True) - timedelta(seconds=1)))
+            assert await expire_interrupts(db) == 1
         async with sessions.begin() as db:
-            assert (await db.get(RunApproval, approval_id)).state == "expired"
+            assert (await db.get(RunInterrupt, interrupt_id)).state == InterruptState.EXPIRED
             timed_out = await get_owned_run(db, run.id, 1)
-            assert timed_out.state == "timed_out" and timed_out.failure_code == "approval_expired"
-            assert await expire_approvals(db) == 0
+            assert timed_out.state == "timed_out" and timed_out.failure_code == "interrupt_expired"
+            assert await expire_interrupts(db) == 0
     finally:
         await engine.dispose()
 
@@ -455,8 +461,6 @@ def test_approval_expiry(tmp_path: Path) -> None:
 
 def test_approval_wait_has_no_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """用户长时间未决定时保持待审批，且之后仍可批准并恢复。"""
-    from app.core.enums.run import ApprovalState, RunState
-
     async def exercise() -> None:
         """模拟等待一年后回收巡检与用户批准，覆盖真实审批状态转换。"""
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'approval-no-deadline.db'}")
@@ -467,29 +471,32 @@ def test_approval_wait_has_no_deadline(tmp_path: Path, monkeypatch: pytest.Monke
             async with sessions.begin() as db:
                 run = await create_run(db, 1, require_mcp_approval=True)
                 token = (await claim_run(db, run.id)).lease_token
-                approval = await create_approval_request(
+                interrupt = await persist_interrupt(
                     db,
                     run.id,
                     token,
                     "checkpoint-no-deadline",
-                    [
-                        {
-                            "name": "mcp:search",
-                            "arguments_hash": "a" * 64,
-                        },
-                    ],
+                    InterruptKind.TOOL_APPROVAL,
+                    {
+                        "actions": [
+                            {
+                                "name": "mcp:search",
+                                "arguments_hash": "a" * 64,
+                            },
+                        ],
+                    },
                 )
-                run_id, approval_id = run.id, approval.id
+                run_id, interrupt_id = run.id, interrupt.id
             future = shanghai_now(naive=True) + timedelta(days=365)
             monkeypatch.setattr(run_manager_module, "shanghai_now", lambda **kwargs: future)
             async with sessions.begin() as db:
-                assert await expire_approvals(db) == 0
+                assert await expire_interrupts(db) == 0
                 waiting = await db.get(AgentRun, run_id)
-                pending = await db.get(RunApproval, approval_id)
-                assert waiting.state == RunState.WAITING_FOR_APPROVAL
-                assert pending.state == ApprovalState.PENDING and pending.expires_at is None
-                await decide_approval(db, run_id, 1, "approve")
-                resumed = await resume_approved_run(db, run_id)
+                pending = await db.get(RunInterrupt, interrupt_id)
+                assert waiting.state == RunState.INTERRUPTED
+                assert pending.state == InterruptState.PENDING and pending.expires_at is None
+                await resolve_interrupt(db, run_id, 1, "approve")
+                resumed = await resume_interrupted_run(db, run_id)
                 assert resumed.state == RunState.RUNNING
         finally:
             await engine.dispose()

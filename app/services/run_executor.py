@@ -7,7 +7,6 @@
 
 import asyncio
 import hashlib
-import hmac
 import json
 import time
 from collections.abc import Awaitable, Callable, Sequence
@@ -29,7 +28,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage, ToolMessage, get_buffer_string
 from langchain_core.tools import BaseTool
 from langgraph.types import Command
-from langgraph.errors import GraphRecursionError
+from langgraph.errors import GraphBubbleUp, GraphRecursionError
 from deepagents.backends.utils import create_file_data
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -37,7 +36,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ContextBudgetScope, ModelCapability, ModelThinkingMode, ModelOutputLimitReason, UpstreamRetryOperation
 from app.core.enums.run import (
-    ApprovalState,
     RunEventType,
     RunCallKind,
     RunCallFailure,
@@ -68,14 +66,16 @@ from app.services.tool_result_cache import resolve_tool_result_cache
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
+from app.models.agent_run_event import AgentRunEvent
 from app.models.tool import ToolInvocation
 from app.models.agent_run_message import AgentRunMessage
 from app.models.model_call_record import ModelCallRecord
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
-from app.models.run_approval import RunApproval
+from app.models.run_interrupt import RunInterrupt
+from app.schemas.ask_user import ASK_USER_TOOL_NAME
 from app.services.context_budget import ATTACHMENT_MARKER, estimate_context_budget
-from app.services.tool_registry import ApprovalPauseAware
+from app.services.tool_registry import InterruptPauseAware
 from app.services.prompt_assembly import UntrustedDocument, build_untrusted_context_message
 from app.services.run_execution_context import (
     LoopOutcome,
@@ -90,13 +90,14 @@ from app.services.run_execution_context import (
     default_post_turn_processors,
 )
 from app.services.session_approval import allowed_session_tools
-from app.services.run_approval_policy import approval_preview, bind_actions, denied_in_run, denied_tool_names
+from app.services.run_approval_policy import denied_in_run, denied_tool_names
 from app.services.agent_access import can_access_run_agent
 from app.services.artifact_intent import requested_artifact_suffixes
 from app.services.ag_ui_projection import register_ag_ui_delivery_hook
 from app.services.message_attachments import AttachmentContextUnavailable, load_model_attachment_context, load_model_image_context
 from app.services.model_stream import public_reasoning_text
 from app.services.run_event_stream import RunEventBuffer, notify_run_event
+from app.services.run_interrupts import extract_graph_interrupt, get_interrupt_handler, persist_interrupt
 from app.services.run_manager import (
     CostBudgetExceeded,
     ModelCallBudgetExceeded,
@@ -110,14 +111,13 @@ from app.services.run_manager import (
     append_model_boundary,
     claim_run,
     complete_run,
-    create_approval_request,
     fail_run,
     heartbeat_run,
     request_cancel,
     record_model_tokens,
     record_model_cost,
     reserve_tool_call,
-    resume_approved_run,
+    resume_interrupted_run,
     timeout_run,
 )
 from app.services.session_models import handoff_messages
@@ -519,8 +519,19 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
         return response
 
     async def awrap_tool_call(self, request: ToolCallRequest, handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]]) -> ToolMessage | Command:
-        """同一运行的突发调用先限流排队，再领取跨进程名额；排队不占数据库连接和工具租约。"""
+        async def run_call() -> ToolMessage | Command:
+            token = CURRENT_TOOL_CALL_ID.set(str(uuid5(NAMESPACE_URL, f"{self.run_id}:{request.tool_call['id']}")))
+            verified_token = CURRENT_VERIFIED_TOOL.set(None)
+            try:
+                return await self._execute_authorized_tool_call(request, handler)
+            finally:
+                CURRENT_VERIFIED_TOOL.reset(verified_token)
+                CURRENT_TOOL_CALL_ID.reset(token)
+
         async with self.tool_call_semaphore:
+            spec = self.tool_specs.get(request.tool_call["name"])
+            if spec is not None and not spec.uses_execution_slot:
+                return await run_call()
             owner_id = self.owner_id
             if owner_id is None:
                 async with self.sessions() as db:
@@ -536,13 +547,7 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                 self.tool_timeout_seconds,
                 settings=self.context.settings.run,
             ):
-                token = CURRENT_TOOL_CALL_ID.set(str(uuid5(NAMESPACE_URL, f"{self.run_id}:{request.tool_call['id']}")))
-                verified_token = CURRENT_VERIFIED_TOOL.set(None)
-                try:
-                    return await self._execute_authorized_tool_call(request, handler)
-                finally:
-                    CURRENT_VERIFIED_TOOL.reset(verified_token)
-                    CURRENT_TOOL_CALL_ID.reset(token)
+                return await run_call()
 
     async def _execute_authorized_tool_call(
         self,
@@ -563,6 +568,13 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
         if self.active_skill_allowed_tools is not None and tool_name in self.managed_tool_names and tool_name not in self.active_skill_allowed_tools:
             return ToolMessage(
                 content=f"当前激活 Skill 的 allowed-tools 未授权调用工具 {tool_name}，本次未执行。",
+                tool_call_id=request.tool_call["id"],
+                name=tool_name,
+                status="error",
+            )
+        if tool_name == ASK_USER_TOOL_NAME and len(_batch_tool_calls(request.state, request.tool_call.get("id"))) > 1:
+            return ToolMessage(
+                content="ask_user 禁止在同一轮与其他工具或第二个 ask_user 并行调用。请先完成当前需要自动执行的工具，或在下一轮单独调用一次 ask_user 向用户确认。",
                 tool_call_id=request.tool_call["id"],
                 name=tool_name,
                 status="error",
@@ -686,18 +698,33 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                 )
             if spec is None or spec.consumes_tool_budget:
                 await reserve_tool_call(db, self.run_id, self.lease_token)
-            await append_tool_event(
-                db,
-                self.run_id,
-                self.lease_token,
-                RunEventType.TOOL_STARTED,
-                tool_call_id,
-                event_name,
-                skill_phase=skill_phase,
-                call_kind=call_kind,
-                display_name=display_name,
+            existing_started = (
+                await db.scalar(
+                    select(AgentRunEvent.id)
+                    .where(
+                        AgentRunEvent.run_id == self.run_id,
+                        AgentRunEvent.tool_call_id == tool_call_id,
+                        AgentRunEvent.event_type == RunEventType.TOOL_STARTED,
+                    )
+                    .limit(1),
+                )
+                if spec is not None and not spec.uses_execution_slot
+                else None
             )
-        await notify_run_event(self.run_id, redis_enabled=self.context.settings.run.redis_enabled)
+            if existing_started is None:
+                await append_tool_event(
+                    db,
+                    self.run_id,
+                    self.lease_token,
+                    RunEventType.TOOL_STARTED,
+                    tool_call_id,
+                    event_name,
+                    skill_phase=skill_phase,
+                    call_kind=call_kind,
+                    display_name=display_name,
+                )
+        if existing_started is None:
+            await notify_run_event(self.run_id, redis_enabled=self.context.settings.run.redis_enabled)
 
         async def invoke_tool() -> ToolMessage | Command:
             """历史原文采用有界分页，其余工具保持原始处理链路。"""
@@ -712,6 +739,8 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
         else:
             try:
                 result = await asyncio.wait_for(invoke_tool(), timeout=call_timeout)
+            except GraphBubbleUp:
+                raise
             except BaseException as exc:
                 confirmed_success = False
                 is_write_effect = invocation_effect == ToolEffect.WRITE or (spec is not None and spec.effect == ToolEffect.WRITE)
@@ -873,55 +902,15 @@ def _record_runtime_call(
     )
 
 
-def _approval_actions(snapshot, *, secret_key: str = "change-me") -> list[dict]:
-    """提取中断中的工具名和参数摘要，丢弃可能包含凭据的原始参数。"""
-    actions = []
-    calls = next(
-        (
-            message.tool_calls
-            for message in reversed((getattr(snapshot, "values", {}) or {}).get("messages", []))
-            if isinstance(message, AIMessage) and message.tool_calls
-        ),
-        [],
-    )
-    used_calls = set()
-    for task in snapshot.tasks:
-        for interrupt in task.interrupts:
-            value = interrupt.value
-            if not isinstance(value, dict) or not isinstance(value.get("action_requests"), list):
-                raise ValueError("不支持的审批中断格式")
-            for action in value["action_requests"]:
-                if not isinstance(action, dict) or not isinstance(action.get("name"), str) or not isinstance(action.get("args"), dict):
-                    raise ValueError("不支持的审批动作格式")
-                arguments = json.dumps(action["args"], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-                digest = hmac.new(secret_key.encode(), arguments.encode(), hashlib.sha256).hexdigest()
-                approved_action = {
-                    "name": action["name"],
-                    "arguments_hash": digest,
-                }
-                preview = approval_preview(action["args"])
-                if preview:
-                    approved_action["preview"] = preview
-                for call in calls:
-                    if call["id"] not in used_calls and call["name"] == action["name"] and call["args"] == action["args"]:
-                        approved_action["call_id"] = call["id"]
-                        used_calls.add(call["id"])
-                        break
-                actions.append(approved_action)
-    if not actions:
-        raise ValueError("审批中断没有待审核动作")
-    return actions
-
-
-def _approval_matches(actual: list[dict], approved: list[dict]) -> bool:
-    """兼容旧版仅保存摘要的审批，同时核对新版资源 ID。"""
-    return len(actual) == len(approved) and all(
-        item.get("name") == saved.get("name")
-        and item.get("arguments_hash") == saved.get("arguments_hash")
-        and ("resource_id" not in saved or item.get("resource_id") == saved["resource_id"])
-        and ("action_id" not in saved or item.get("action_id") == saved["action_id"])
-        for item, saved in zip(actual, approved, strict=True)
-    )
+def _batch_tool_calls(state: object, call_id: str | None) -> list[dict]:
+    if not call_id or state is None:
+        return []
+    messages = state.get("messages", []) if isinstance(state, dict) else getattr(state, "messages", [])
+    for message in reversed(messages or ()):
+        if isinstance(message, AIMessage) and message.tool_calls:
+            if any(call.get("id") == call_id for call in message.tool_calls):
+                return list(message.tool_calls)
+    return []
 
 
 async def _stream_model_text(
@@ -1420,7 +1409,7 @@ async def prepare_run_context(
             candidate = await db.get(AgentRun, run_id)
             if candidate is not None and candidate.mcp_worker_id is not None and candidate.mcp_worker_id != mcp_worker_id:
                 raise RunConflictError("MCP 会话属于另一 Worker，禁止跨进程恢复")
-            run = await (resume_approved_run(db, run_id, lease_seconds=lease_seconds) if resume else claim_run(db, run_id, lease_seconds=lease_seconds))
+            run = await (resume_interrupted_run(db, run_id, lease_seconds=lease_seconds) if resume else claim_run(db, run_id, lease_seconds=lease_seconds))
             claimed = True
             lease_token = run.lease_token
             thread_id = run.thread_id
@@ -1520,13 +1509,13 @@ async def prepare_run_context(
             tool_specs = extra["tool_specs"]
             skill_allowed_tools = _compute_skill_allowed_tools(skill_files, tools, aliases, extra["available_tools"])
             skill_files = {path: content + catalog if path.endswith("/SKILL.md") else content for path, content in skill_files.items()}
-            approval = (
-                await db.scalar(select(RunApproval).where(RunApproval.run_id == run_id, RunApproval.checkpoint_id == run.checkpoint_id))
+            interrupt = (
+                await db.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run_id, RunInterrupt.checkpoint_id == run.checkpoint_id))
                 if resume
                 else None
             )
             denied_names = await denied_tool_names(db, run_id, (tool.name for tool in tools))
-            original_calls = {action.get("call_id") for action in approval.actions} if approval is not None else set()
+            original_calls = {action.get("call_id") for action in (interrupt.payload or {}).get("actions", [])} if interrupt is not None else set()
             session_allowed_names = set(await allowed_session_tools(db, run, settings=active_settings.mcp))
             has_knowledge_tool = any(spec.call_kind == RunCallKind.KNOWLEDGE for spec in tool_specs.values())
             knowledge_scope = await load_knowledge_scope(db, run) if has_knowledge_tool else ""
@@ -1657,7 +1646,7 @@ async def prepare_run_context(
         tools=tools,
         interrupt_on=interrupt_on,
         skill_files=skill_files,
-        approval=approval,
+        interrupt=interrupt,
         denied_names=denied_names,
         original_calls=original_calls,
         session_allowed_names=session_allowed_names,
@@ -1716,23 +1705,30 @@ async def reconcile_checkpoint(ctx: RunExecutionContext, runtime: DeepAgentsRunt
             snapshot = await runtime.state()
             actual_checkpoint_id = snapshot.config.get("configurable", {}).get("checkpoint_id")
             expected_checkpoint_id = actual_checkpoint_id
-    # 检查点可能先于业务事务提交；恢复审批还须核对已批准动作与当前工具授权。
-    actions: list[dict] = []
     if ctx.resume:
+        if ctx.interrupt is None or not snapshot.next:
+            return await _finish_interrupted(ctx.sessions, ctx.run_id, ctx.lease_token, "checkpoint_mismatch", redis_enabled=ctx.settings.run.redis_enabled)
         try:
-            actions = _approval_actions(snapshot, secret_key=ctx.settings.run.secret_key) if snapshot.next else []
-            async with ctx.sessions() as db:
-                actions = await bind_actions(db, ctx.run_id, actual_checkpoint_id, actions, secret_key=ctx.settings.run.secret_key)
+            kind, graph_interrupt_id, raw_payload = extract_graph_interrupt(snapshot, secret_key=ctx.settings.run.secret_key)
         except ValueError:
             return await _finish_interrupted(ctx.sessions, ctx.run_id, ctx.lease_token, "checkpoint_mismatch", redis_enabled=ctx.settings.run.redis_enabled)
-        allowed_names = {tool.name for tool in ctx.tools if ctx.interrupt_on.get(tool.name)}
-        checkpoint_valid = (
-            actual_checkpoint_id == ctx.run.checkpoint_id
-            and ctx.approval is not None
-            and ctx.approval.state in {ApprovalState.APPROVED, ApprovalState.RESOLVED}
-            and _approval_matches(actions, ctx.approval.actions)
-            and all(action["name"] in allowed_names for action in actions)
-        )
+        handler = get_interrupt_handler(ctx.interrupt.kind)
+        async with ctx.sessions() as db:
+            checkpoint_valid = bool(
+                actual_checkpoint_id == ctx.run.checkpoint_id
+                and (not ctx.interrupt.graph_interrupt_id or not graph_interrupt_id or ctx.interrupt.graph_interrupt_id == graph_interrupt_id)
+                and await handler.verify_checkpoint(
+                    db,
+                    ctx.run,
+                    ctx.interrupt,
+                    actual_checkpoint_id,
+                    kind,
+                    raw_payload,
+                    tools=ctx.tools,
+                    interrupt_on=ctx.interrupt_on,
+                    secret_key=ctx.settings.run.secret_key,
+                )
+            )
     else:
         checkpoint_valid = actual_checkpoint_id == expected_checkpoint_id
     if not checkpoint_valid:
@@ -1744,47 +1740,21 @@ async def reconcile_checkpoint(ctx: RunExecutionContext, runtime: DeepAgentsRunt
                 history_seed = await handoff_messages(db, ctx.run, workspace_thread_id=ctx.workspace_thread_id)
             else:
                 history_seed = await cancelled_messages_since(db, ctx.run, expected_run)
-    if ctx.resume and ctx.approval is not None and ctx.approval.decisions:
-        async with ctx.sessions.begin() as db:
-            for index, (action, decision) in enumerate(zip(ctx.approval.actions, ctx.approval.decisions, strict=True)):
-                if decision == "reject":
-                    await append_tool_event(
-                        db,
-                        ctx.run_id,
-                        ctx.lease_token,
-                        RunEventType.TOOL_FAILED,
-                        str(uuid5(NAMESPACE_URL, f"{ctx.run_id}:{action.get('call_id', action.get('action_id', index))}")),
-                        action["name"],
-                        failure_code=RunCallFailure.USER_REJECTED,
-                    )
     previous_message_count = len(snapshot.values.get("messages", [])) + len(history_seed) + len(ctx.context_messages)
-    invocation = (
-        Command(
-            resume={
-                "decisions": [
-                    {
-                        "type": decision,
-                        **(
-                            {
-                                "message": "用户拒绝了本次操作，工具未执行。继续整理已完成的结果；本轮禁止更换调用 ID、参数或等价工具绕过拒绝。",
-                            }
-                            if decision == "reject"
-                            else {}
-                        ),
-                    }
-                    for decision in (ctx.approval.decisions or ["approve"] * len(actions))
-                ],
-            },
-        )
-        if ctx.resume
-        else {
+    if ctx.resume:
+        assert ctx.interrupt is not None
+        handler = get_interrupt_handler(ctx.interrupt.kind)
+        async with ctx.sessions.begin() as db:
+            await handler.before_resume(db, ctx.run, ctx.interrupt, lease_token=ctx.lease_token)
+        invocation = handler.build_resume_command(ctx.interrupt)
+    else:
+        invocation = {
             "messages": [
                 *history_seed,
                 *ctx.context_messages,
                 HumanMessage(content=ctx.input_content),
             ],
         }
-    )
     if not ctx.resume:
         previous_files = snapshot.values.get("files") or {}
         invocation["files"] = {
@@ -1870,12 +1840,20 @@ async def run_loop(
         messages = snapshot.values.get("messages", [])
         new_messages = messages[prepared.previous_message_count :]
         if snapshot.next:
-            actions = _approval_actions(snapshot, secret_key=ctx.settings.run.secret_key)
+            kind, graph_interrupt_id, raw_payload = extract_graph_interrupt(snapshot, secret_key=ctx.settings.run.secret_key)
             async with ctx.sessions.begin() as db:
-                actions = await bind_actions(db, ctx.run_id, checkpoint_id, actions, secret_key=ctx.settings.run.secret_key)
-                await create_approval_request(db, ctx.run_id, ctx.lease_token, checkpoint_id, actions)
-                if isinstance(ctx.resolve_tools, ApprovalPauseAware):
-                    ctx.resolve_tools.pause_for_approval(ctx.run_id)
+                await persist_interrupt(
+                    db,
+                    ctx.run_id,
+                    ctx.lease_token,
+                    checkpoint_id,
+                    kind,
+                    raw_payload,
+                    graph_interrupt_id=graph_interrupt_id,
+                    secret_key=ctx.settings.run.secret_key,
+                )
+                if isinstance(ctx.resolve_tools, InterruptPauseAware):
+                    ctx.resolve_tools.pause_for_interrupt(ctx.run_id)
                 _record_runtime_call(db, ctx.run, ctx.catalog_model, ctx.started, failure=None, messages=new_messages)
                 paused_run = await db.get(AgentRun, ctx.run_id)
             await notify_run_event(ctx.run_id, redis_enabled=ctx.settings.run.redis_enabled)

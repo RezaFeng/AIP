@@ -14,7 +14,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelThinkingMode, UpstreamRetryOperation
 from app.core.enums.run import (
-    ApprovalState,
+    InterruptKind,
+    InterruptState,
     RunCallFailure,
     RunCallKind,
     RunCallStatus,
@@ -116,33 +117,22 @@ class ApprovalActionOut(BaseModel):
     resource_name: str | None = Field(default=None, description="当前仍归属审批人的目标文件名", examples=["notes.txt"])
 
 
-class ApprovalOut(BaseModel):
+class InterruptOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
-    id: str = Field(description="审批请求 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    id: str = Field(description="中断请求 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     run_id: str = Field(description="所属运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
-    actions: list[ApprovalActionOut] = Field(
-        description="待审批的工具及参数摘要",
-        examples=[
-            [
-                {
-                    "name": "web_search",
-                    "arguments_hash": "a" * 64,
-                },
-            ],
-        ],
-    )
-    state: ApprovalState = Field(description="审批状态", examples=["pending"])
-    decision: str | None = Field(default=None, description="显式审批动作，旧版 reject 仍停止整个任务")
-    decisions: list[str] | None = Field(default=None, description="按展示顺序持久化的逐项决定")
-    scope: SessionApprovalScope = Field(default=SessionApprovalScope.ONCE, description="本次决定附带的会话放行范围", examples=["once"])
+    kind: InterruptKind = Field(default=InterruptKind.TOOL_APPROVAL, description="中断类型", examples=["tool_approval"])
+    state: InterruptState = Field(description="中断状态", examples=["pending"])
+    payload: dict = Field(description="按中断类型存储的结构化上下文载荷")
+    resolution: dict | None = Field(default=None, description="用户提交的结构化处置结果")
     allowed_scopes: list[SessionApprovalScope] = Field(
         default_factory=lambda: [SessionApprovalScope.ONCE],
-        description="当前审批可选择的会话范围，强制约束不可覆盖",
+        description="当前中断可选择的会话范围，强制约束不可覆盖",
         examples=[["once"]],
     )
-    expires_at: datetime | None = Field(description="审批到期时间，空值表示等待用户决定，无审批倒计时", examples=[None])
-    decided_at: datetime | None = Field(description="审批决定时间", examples=["2026-10-22T22:30:00"])
+    expires_at: datetime | None = Field(description="中断到期时间，空值表示等待用户决定，无超时倒计时", examples=[None])
+    resolved_at: datetime | None = Field(description="中断处置时间", examples=["2026-10-22T22:30:00"])
 
 
 class RunDiagnosticsOut(BaseModel):

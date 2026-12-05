@@ -14,9 +14,9 @@ from urllib.parse import urlsplit
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums.run import ApprovalState
+from app.core.enums.run import InterruptKind, InterruptState
 from app.core.enums.tool import ToolKind
-from app.models.run_approval import RunApproval
+from app.models.run_interrupt import RunInterrupt
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.tool_definitions import model_tool_name
 
@@ -84,8 +84,21 @@ async def bind_actions(
 
 async def _denial_context(db: AsyncSession, run_id: str):
     """一次读取拒绝审计和固定工具版本，避免模型调用前按工具重复查询。"""
-    approvals = (await db.scalars(select(RunApproval).where(RunApproval.run_id == run_id, RunApproval.state == ApprovalState.RESOLVED))).all()
-    denied = [action for approval in approvals for action, decision in zip(approval.actions, approval.decisions or [], strict=True) if decision == "reject"]
+    interrupts = (
+        await db.scalars(
+            select(RunInterrupt).where(
+                RunInterrupt.run_id == run_id,
+                RunInterrupt.kind == InterruptKind.TOOL_APPROVAL,
+                RunInterrupt.state == InterruptState.RESOLVED,
+            ),
+        )
+    ).all()
+    denied = [
+        action
+        for item in interrupts
+        for action, decision in zip((item.payload or {}).get("actions") or [], (item.resolution or {}).get("decisions") or [], strict=True)
+        if decision == "reject"
+    ]
     versions = {}
     if denied:
         rows = (
@@ -97,7 +110,7 @@ async def _denial_context(db: AsyncSession, run_id: str):
             )
         ).all()
         versions = {model_tool_name(tool): (tool, version) for tool, version in rows}
-    return approvals, denied, versions
+    return interrupts, denied, versions
 
 
 def _is_denied(name: str, denied: list[dict], versions: dict) -> bool:
@@ -134,14 +147,14 @@ async def denied_in_run(
     secret_key: str = "change-me",
 ) -> bool:
     """执行前重查拒绝记录；本批精确批准的原调用除外，不能换 ID 或参数。"""
-    approvals, denied, versions = await _denial_context(db, run_id)
+    interrupts, denied, versions = await _denial_context(db, run_id)
     if call_id is not None and arguments is not None:
         encoded = json.dumps(arguments, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         digest = hmac.new(secret_key.encode(), encoded.encode(), hashlib.sha256).hexdigest()
         if any(
             action.get("call_id") == call_id and action["name"] == name and action["arguments_hash"] == digest and decision == "approve"
-            for approval in approvals
-            for action, decision in zip(approval.actions, approval.decisions or [], strict=True)
+            for item in interrupts
+            for action, decision in zip((item.payload or {}).get("actions") or [], (item.resolution or {}).get("decisions") or [], strict=True)
         ):
             return False
     return _is_denied(name, denied, versions)

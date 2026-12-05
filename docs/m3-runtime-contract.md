@@ -12,8 +12,8 @@
 | 当前状态 | 允许的后续状态 | 条件 |
 | --- | --- | --- |
 | `queued` | `running`, `cancelled`, `timed_out` | 原子领取且未过排队期限；所有者取消；排队期限到期 |
-| `running` | `waiting_for_approval`, `completed`, `failed`, `cancel_requested`, `timed_out` | 保存审批及检查点；回答与完成同事务；受控故障；取消信号；执行时限 |
-| `waiting_for_approval` | `running`, `cancelled`, `failed`, `timed_out` | 批准或拒绝后继续且检查点与动作摘要匹配；停止或取消；MCP 会话丢失等受控故障；仅历史显式限期审批保留到期兼容 |
+| `running` | `interrupted`, `completed`, `failed`, `cancel_requested`, `timed_out` | 保存 `RunInterrupt` 及检查点；回答与完成同事务；受控故障；取消信号；执行时限 |
+| `interrupted` | `running`, `cancelled`, `failed`, `timed_out` | 处置中断后继续且检查点、原生 `graph_interrupt_id` 与载荷匹配；停止或取消；MCP 会话丢失等受控故障；到期触发 `interrupt_expired` |
 | `cancel_requested` | `cancelled`, `failed`, `timed_out` | 执行器确认停止；租约过期或受控故障；执行超时 |
 
 `completed`、`failed`、`cancelled`、`timed_out` 是终态。状态更新以版本号和租约条件原子执行，并在同一业务事务中追加状态事件。过期租约默认进入 `failed/lease_expired`，不自动重放模型或工具。只有可证明无工具、当前 Run 已结束的检查点允许补写最终回答。
@@ -25,7 +25,7 @@
 1. 创建事务同时写入 Run、用户 Message 与序号为 1 的 `queued` Event；提交后 worker 才能发现任务。
    AG-UI 将协议 `runId` 映射为内部 `request_key=ag-ui:<runId>`，同一所有者的提交键有唯一约束；并发提交撞上约束时，API 回滚并按提交键重新核对输入与配置，完全一致才返回已有 Run，否则返回 409。无匹配提交键的其他约束失败不会被当作幂等成功。
 2. 领取事务写入租约、`running` 状态与事件。工具计数和 `tool_started` 同事务；工具结束单独写 `tool_completed` 或 `tool_failed`。取消或崩溃后允许只存在开始事件。
-3. LangGraph Checkpoint 保存完整运行时状态；业务库只记录对应的 `checkpoint_id`。审批中断的检查点先持久化，再由业务事务写入审批摘要、检查点 ID 与 `waiting_for_approval` 状态。
+3. LangGraph Checkpoint 保存完整运行时状态；业务库只记录对应的 `checkpoint_id`。中断（`tool_approval` / `user_question`）的检查点先持久化，再由 `app/services/run_interrupts.py` 经策略注册表写入 `RunInterrupt`（含 `graph_interrupt_id`）与 `interrupted` 状态。
 4. 完成事务同时写入最终 assistant Message、`completed` 状态与事件。检查点和业务库不能跨库原子提交；若检查点已完成而业务事务未提交，仅在归属标记匹配、`tool_count=0`、图无待执行步骤且末尾为非空最终回答时补偿。
 5. 检查点缺失、提前前进或审批摘要不匹配时停止继续执行，并记录脱敏 `checkpoint_mismatch`。若检查点归属同一会话已终结的失败 Run，且能证明该轮未调用工具或仅执行安全只读调用，下一轮可从最近确认点或首轮空起点分支，不重放失败轮次。Skill 文件读取与只读附件列表核对全部已计数开始事件，可保留 worker 中断后缺少结束事件的只读边界。用户 Tool 还须核对固定版本为 read、版本摘要一致、调用结束事件与审计状态和数量一致；未知结果、外部写入、缺失或矛盾审计均不放行。明确失败且该轮没有生成产物记录的 render_skill_document 可与这些只读调用一并放弃。检查点归属、所有者、Agent、会话、线程及时间顺序继续逐项核对，原 Run、事件与检查点保留，失败输入不自动带入新轮。
 

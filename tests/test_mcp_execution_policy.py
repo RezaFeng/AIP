@@ -21,8 +21,8 @@ from app.models.admin import Admin
 from app.models.base import Base
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
 from app.services.run_executor import execute_text_run
+from app.services.run_interrupts import resolve_interrupt
 from app.services.run_manager import create_run
-from app.services.session_approval import decide_approval
 from app.services.worker_tools import make_worker_tool_resolver
 
 
@@ -153,10 +153,10 @@ def test_approved_write_executes_once_and_keeps_delivery_state(tmp_path: Path, m
                 "poll_seconds": 0.05,
             }
             paused = await execute_text_run(sessions, run.id, model, tmp_path / "checkpoints.db", **options)
-            assert paused.state == "waiting_for_approval"
+            assert paused.state == "interrupted"
             assert calls == []
             async with sessions.begin() as db:
-                await decide_approval(db, run.id, 1, "approve")
+                await resolve_interrupt(db, run.id, 1, "approve")
             result = await execute_text_run(sessions, run.id, model, tmp_path / "checkpoints.db", resume=True, **options)
             assert len(calls) == (0 if outcome in ("not_sent", "prior_unknown") else 1), "批准后的 MCP 写操作未执行，或被重复执行"
             async with sessions() as db:

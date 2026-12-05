@@ -75,9 +75,9 @@ Accept: text/event-stream
 
 | 操作 | 当前入口与兼容规则 |
 | --- | --- |
-| 新对话提交、审批恢复 | 统一使用 `POST /api/v1/agents/{agent_id}/ag-ui`；旧 `POST /api/v1/runs`、`POST /api/v1/agents/{agent_id}/sessions/{session_id}/runs` 和 `POST /api/v1/runs/{run_id}/approval` 已不注册。 |
+| 新对话提交、中断恢复 | 统一使用 `POST /api/v1/agents/{agent_id}/ag-ui`；旧 `POST /api/v1/runs`、`POST /api/v1/agents/{agent_id}/sessions/{session_id}/runs` 和 `/approval` 接口已移除。 |
 | 会话公开历史 | 使用 `GET /api/v1/agents/{agent_id}/ag-ui/threads/{session_id}`；旧 `GET /api/v1/agents/{agent_id}/sessions/{session_id}/messages` 已不注册。 |
-| 运行读取与控制 | `GET /api/v1/runs/{run_id}`、`GET /api/v1/runs/{run_id}/messages`、`GET /api/v1/runs/{run_id}/approval`、`POST /api/v1/runs/{run_id}/cancel` 继续支持；单轮消息查询不替代会话协议历史。 |
+| 运行读取与控制 | `GET /api/v1/runs/{run_id}`、`GET /api/v1/runs/{run_id}/messages`、`GET /api/v1/runs/{run_id}/interrupt`、`POST /api/v1/runs/{run_id}/cancel` 继续支持；单轮消息查询不替代会话协议历史。 |
 | 会话运行与统计 | `GET /api/v1/agents/{agent_id}/sessions/{session_id}/runs` 和 `GET /api/v1/agents/{agent_id}/sessions/{session_id}/metrics` 继续支持；会话创建、编辑及附件检查仍使用会话管理接口。 |
 | 观察与重连 | Run 的 `/ag-ui/snapshot`、`/stream-ticket`、`/stream` 继续支持，使用协议线游标；不承担新对话提交。 |
 
@@ -129,7 +129,7 @@ Accept: text/event-stream
 
 审批 payload 可增加 `scope`：省略或 `once` 仅批准本次；`tool` 批准当前同一 MCP 工具并保存会话放行；`all` 批准本次并保存本轮可授予的已选 MCP 工具集合。非 once 仅可与 approve 搭配，使用前读取审批接口的 `allowed_scopes`；部署、本轮及共享强制约束无法覆盖。服务器同时持久化审批 scope 与会话策略，重试时范围也必须相同。工具和连接版本变化不继承旧授权，线程快照的 `approvalPolicy` 提供脱敏摘要，查看与撤销接口见 [会话放行](tools.md#对话内放行与撤销)。
 
-上面的 `messages` 必须替换为中断时的完整公开历史。`decision` 支持 `approve`、`reject_continue`、`stop` 和 `resolve`；旧 `reject` 与 `status=cancelled` 仍停止整轮。`resolve` 必须按动作顺序携带完整 `decisions=[{action_id,decision}]`，每项为 `approve/reject/stop`，任一 stop 优先终止。恢复只接受一条 resume，不能改写参数，仍不接受 forwardedProps；新消息版本模式不改变审批恢复契约。服务器重新验证当前审批 ID 和归属，并将新协议 ID 与决定一起持久化；同一请求重试可重放对应的协议 attempt。工作台使用同一个 AG-UI POST 回答审批；新消息和审批恢复都固定原请求输入及身份后重试。
+上面的 `messages` 必须替换为中断时的完整公开历史。`decision` 支持 `approve`、`reject_continue`、`stop`、`resolve` 与 `answer`；旧 `reject` 与 `status=cancelled` 仍停止整轮。`resolve` 必须按动作顺序携带完整 `decisions=[{action_id,decision}]`，每项为 `approve/reject/stop`，任一 stop 优先终止。当中断由 `ask_user` 发起时，`RUN_FINISHED` 的 `interrupts[0].reason` 为 `user_question`、`metadata.question` 携带单题选项结构，恢复时使用 `decision="answer"` 并携带 `answer={"selected":[...],"custom_text":...}`（也可使用 `decision="stop"` 停止任务）。恢复只接受一条 resume，不能改写参数，仍不接受 forwardedProps；新消息版本模式不改变审批恢复契约。服务器重新验证当前审批 ID 和归属，并将新协议 ID 与决定一起持久化；同一请求重试可重放对应的协议 attempt。工作台使用同一个 AG-UI POST 回答审批；新消息和审批恢复都固定原请求输入及身份后重试。
 
 ## 原生工作台的持久化观察扩展
 
@@ -191,7 +191,7 @@ GET 观察流可以跨越多次审批 attempt。它还有两个命名 SSE 通知
 | 选择模型 | `GET /api/v1/workspace/models` 返回可用的已验证文本模型、供应商及能力。线程 `model_id` 为空时优先用平台默认可用模型。 |
 | 统一发送 | `POST /api/v1/workspace/threads/{id}/dispatch` 统一承载 `mode`（`auto`、`collaborate`、`manual`）、`request_id`（UUID 幂等键）、`expected_version`、`message` 及附件/Skill 参数；`manual` 模式必填 `agent_id`，返回 `{turn}`（201）。 |
 | 单流实时观察 | `POST /api/v1/workspace/threads/{id}/stream-ticket` 签发绑定到主对话路径的短期 HttpOnly Cookie；`GET /api/v1/workspace/threads/{id}/stream?after=<ws_seq>&run_cursors=<json>` 在单连接上多路复用推送 `workspace.event`、`workspace.run_frame`、`workspace.run_state`、`workspace.run_resource`、`workspace.run_denied`，支持 `Last-Event-ID` 断点续传，闲时推送 `workspace.idle` 并自动收尾退出（空闲零轮询，仅页签聚焦回切时做条件快照对账）。 |
-| 统一审批 | `POST /api/v1/workspace/threads/{id}/runs/{run_id}/approval` 统一处理当前主对话下普通对话与成员任务的审批（支持 `scope`），落库后同时触发 Run 与主对话事件唤醒。 |
+| 统一中断处置 | `POST /api/v1/workspace/threads/{id}/runs/{run_id}/interrupt` 统一处理当前主对话下普通对话与成员任务的中断处置（工具审批含 `scope`，或 `ask_user` 回答），落库后同时触发 Run 与主对话事件唤醒。 |
 
 同一主对话同时执行一轮。原请求重试复用原 `request_id` 与负载并返回原 `turn`；篡改载荷、使用旧版本或在途派发均返回 `409`。
 
@@ -203,7 +203,7 @@ GET 观察流可以跨越多次审批 attempt。它还有两个命名 SSE 通知
 
 在工作区发送中英文 Agent 目录查询请求（不限 `auto`/`collaborate`/`manual` 模式，后端统一作为意图唯一真相源识别）会记录目录查询轮次。快照在对应的 `coordination` 项返回 `catalog`，按读取时的权限列出本人和获共享的 Agent。目录查询可以在后台任务运行时完成，不创建模型 Run。停用的成员在目录中标记为「已停用」。
 
-普通对话轮次的 `agent_id` 和 `session_id` 为空。通过 `GET /api/v1/runs/{run_id}/messages` 读取正文与产物，实时状态与普通/成员卡片均由主对话多路复用流（`workspace-stream.ts` + `WorkspaceRunCard.tsx`）统一驱动。每个 Run 记录实际使用的模型，切换模型后携带同一主对话中此前普通轮次的有界文本历史。工具能力已验证的模型自动可用内置文件工具，普通对话与成员审批统一经 `/workspace/threads/{id}/runs/{run_id}/approval` 提交。
+普通对话轮次的 `agent_id` 和 `session_id` 为空。通过 `GET /api/v1/runs/{run_id}/messages` 读取正文与产物，实时状态与普通/成员卡片均由主对话多路复用流（`workspace-stream.ts` + `WorkspaceRunCard.tsx`）统一驱动。每个 Run 记录实际使用的模型，切换模型后携带同一主对话中此前普通轮次的有界文本历史。工具能力已验证的模型自动可用内置文件工具，普通对话与成员中断统一经 `/workspace/threads/{id}/runs/{run_id}/interrupt` 提交。
 
 已选的工作区模型同时用于语义分派。返回分工未通过结构、授权候选或历史来源校验时，最多纠正重试一次。汇总模型按块 ID 选择成员交付的原子句块，服务端逐条核验并回填完整原句，在 `summary.citations` 与 `rejected_citations` 中输出溯源结果。
 

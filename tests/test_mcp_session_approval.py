@@ -17,7 +17,7 @@ from sqlalchemy import select
 from app.api.v1 import ag_ui as endpoint
 from app.core.config import get_config
 from app.core.enums.common import Visibility
-from app.core.enums.run import ApprovalDecision, ApprovalState, RunCallFailure, RunEventType, RunState
+from app.core.enums.run import InterruptDecision, InterruptState, RunCallFailure, RunEventType, RunState
 from app.core.enums.tool import RecoveryPolicy, ToolApprovalMode, ToolEffect, ToolEffectSource, ToolInvocationState, ToolKind
 from app.core.enums.mcp import McpTransport, SessionApprovalScope, SessionApprovalMode
 from app.models.agent_run import AgentRun
@@ -25,7 +25,8 @@ from app.models.agent_run_event import AgentRunEvent
 from app.models.mcp_connection import McpConnection
 from app.models.tool import AgentTool, ToolInvocation, UserTool, UserToolVersion
 from app.services.run_executor import execute_text_run
-from app.services.session_approval import allowed_session_tools, decide_approval
+from app.services.run_interrupts import resolve_interrupt
+from app.services.session_approval import allowed_session_tools
 from app.services.worker_tools import make_worker_tool_resolver
 from tests.test_ag_ui import environment
 
@@ -204,8 +205,8 @@ def test_scope_http_resume_allows_later_calls_and_revoke_is_versioned(tmp_path, 
                 "poll_seconds": 0.05,
             }
             paused = await execute_text_run(sessions, run_id, model, tmp_path / "checkpoints.db", **options)
-            assert paused.state == RunState.WAITING_FOR_APPROVAL and not calls
-            approval_response = await client.get(f"/api/v1/runs/{run_id}/approval", headers=headers)
+            assert paused.state == RunState.INTERRUPTED and not calls
+            approval_response = await client.get(f"/api/v1/runs/{run_id}/interrupt", headers=headers)
             approval = approval_response.json()["data"]
             assert approval["allowed_scopes"] == ["once", "tool", "all"]
             thread = (await client.get(f"{URL}/threads/session", headers=headers)).json()["data"]
@@ -234,14 +235,14 @@ def test_scope_http_resume_allows_later_calls_and_revoke_is_versioned(tmp_path, 
             assert (await client.post(URL, headers=headers, json=body)).status_code == 409
             result = await execute_text_run(sessions, run_id, model, tmp_path / "checkpoints.db", resume=True, **options)
             assert calls == (["click_1", "click_1"] if scope == SessionApprovalScope.TOOL else ["click_1", "click_1", "click_2"])
-            assert result.state == (RunState.WAITING_FOR_APPROVAL if scope == SessionApprovalScope.TOOL else RunState.COMPLETED), result.failure_code
+            assert result.state == (RunState.INTERRUPTED if scope == SessionApprovalScope.TOOL else RunState.COMPLETED), result.failure_code
             async with sessions() as db:
                 events = (await db.scalars(select(AgentRunEvent).where(AgentRunEvent.run_id == run_id))).all()
                 assert sum(event.event_type == RunEventType.APPROVAL_POLICY_CHANGED for event in events) == 1
                 assert sum(event.event_type == RunEventType.MCP_APPROVAL_ALLOWED for event in events) >= 1
             if scope == SessionApprovalScope.TOOL:
                 async with sessions.begin() as db:
-                    await decide_approval(db, run_id, 1, ApprovalDecision.APPROVE)
+                    await resolve_interrupt(db, run_id, 1, InterruptDecision.APPROVE)
                 final = await execute_text_run(sessions, run_id, model, tmp_path / "checkpoints.db", resume=True, **options)
                 assert final.state == RunState.COMPLETED
             followup_id = await submit(client, headers, 2)
@@ -299,7 +300,7 @@ def test_session_grants_cannot_override_constraints_or_tool_changes(tmp_path, mo
             }
             await execute_text_run(sessions, run_id, model, tmp_path / "checkpoints.db", **options)
             async with sessions.begin() as db:
-                await decide_approval(db, run_id, 1, ApprovalDecision.APPROVE, scope=SessionApprovalScope.ALL, settings=get_config().to_mcp_settings())
+                await resolve_interrupt(db, run_id, 1, InterruptDecision.APPROVE, scope=SessionApprovalScope.ALL, settings=get_config().to_mcp_settings())
             async with sessions() as db:
                 assert len(await allowed_session_tools(db, await db.get(AgentRun, run_id), settings=get_config().to_mcp_settings())) == 2
             if constraint == "deployment":
@@ -354,7 +355,7 @@ def test_http_rejects_unauthorized_session_grants_without_mutating_approval(tmp_
                     else:
                         for tool_id in (1, 2):
                             (await db.get(UserTool, tool_id)).owner_id = 2
-            approval = (await client.get(f"/api/v1/runs/{run_id}/approval", headers=headers)).json()["data"]
+            approval = (await client.get(f"/api/v1/runs/{run_id}/interrupt", headers=headers)).json()["data"]
             if constraint in ("deployment", "caller", "shared"):
                 assert approval["allowed_scopes"] == ["once"]
             if constraint == "all_disabled":
@@ -380,8 +381,8 @@ def test_http_rejects_unauthorized_session_grants_without_mutating_approval(tmp_
                 },
             )
             assert response.status_code == 409, response.text
-            current = (await client.get(f"/api/v1/runs/{run_id}/approval", headers=headers)).json()["data"]
-            assert current["state"] == ApprovalState.PENDING and current["scope"] == SessionApprovalScope.ONCE
+            current = (await client.get(f"/api/v1/runs/{run_id}/interrupt", headers=headers)).json()["data"]
+            assert current["state"] == InterruptState.PENDING and current["resolution"] is None
             policy = (await client.get(POLICY, headers=headers)).json()["data"]
             assert policy["mode"] == SessionApprovalMode.ASK and policy["version"] == 1 and not policy["tools"]
             assert not calls
@@ -421,9 +422,9 @@ def test_revocation_after_model_response_prevents_unapproved_side_effect(tmp_pat
                 "poll_seconds": 0.05,
             }
             paused = await execute_text_run(sessions, run_id, model, tmp_path / "checkpoints.db", **options)
-            assert paused.state == RunState.WAITING_FOR_APPROVAL
+            assert paused.state == RunState.INTERRUPTED
             async with sessions.begin() as db:
-                await decide_approval(db, run_id, 1, ApprovalDecision.APPROVE, scope=SessionApprovalScope.TOOL)
+                await resolve_interrupt(db, run_id, 1, InterruptDecision.APPROVE, scope=SessionApprovalScope.TOOL)
             result = await execute_text_run(sessions, run_id, model, tmp_path / "checkpoints.db", resume=True, **options)
             assert result.state == RunState.FAILED
             assert calls == ["click_1"], "撤销后仍执行了未经本次明确批准的调用"

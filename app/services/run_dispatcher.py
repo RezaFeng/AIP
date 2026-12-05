@@ -15,14 +15,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql import ColumnElement
 
-from app.core.enums.run import ApprovalState, RunState
+from app.core.enums.run import InterruptState, RunState
 from app.core.settings import AppSettings
 from app.models.admin import Admin
 from app.models.agent_run import AgentRun
 from app.models.base import shanghai_now
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
-from app.models.run_approval import RunApproval
+from app.models.run_interrupt import RunInterrupt
 from app.services.agent_access import can_access_run_agent
 from app.services.model_adapter import build_chat_model
 from app.services.run_executor import ModelResolver, ToolResolver, execute_text_run
@@ -174,15 +174,15 @@ class DatabaseRunQueue:
             approved_rows = []
             if include_approved:
                 approved = (
-                    select(RunApproval.id)
+                    select(RunInterrupt.id)
                     .where(
-                        RunApproval.run_id == AgentRun.id,
-                        RunApproval.checkpoint_id == AgentRun.checkpoint_id,
-                        RunApproval.state.in_((ApprovalState.APPROVED, ApprovalState.RESOLVED)),
+                        RunInterrupt.run_id == AgentRun.id,
+                        RunInterrupt.checkpoint_id == AgentRun.checkpoint_id,
+                        RunInterrupt.state == InterruptState.RESOLVED,
                     )
                     .exists()
                 )
-                approved_predicate = and_(AgentRun.state == RunState.WAITING_FOR_APPROVAL, approved)
+                approved_predicate = and_(AgentRun.state == RunState.INTERRUPTED, approved)
                 approved_rows = (
                     await db.execute(
                         self._build_state_query(
@@ -239,7 +239,7 @@ async def dispatch_run(
             checkpoint_path,
             resolve_model=resolve_model,
             resolve_tools=resolve_tools,
-            resume=state == RunState.WAITING_FOR_APPROVAL,
+            resume=state == RunState.INTERRUPTED,
             timeout_seconds=timeout_seconds,
             lease_seconds=lease_seconds,
             poll_seconds=poll_seconds,
