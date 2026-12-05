@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
 from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.security import get_current_admin
@@ -184,7 +185,18 @@ async def prepare_script(skill_id: int, body: SkillScriptTestIn, actor: Admin = 
 @router.post("/{skill_id}/draft/scripts/test", summary="在隔离沙箱中试运行当前 Skill 草稿脚本")
 async def test_script(skill_id: int, body: SkillScriptTestIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """只读挂载精确包资源，参数验证、并发名额和执行上限沿用 Tool 治理。"""
-    data = await test_draft_script(db, skill_id, actor.id, body.expected_revision, body.path, body.arguments)
+    config = get_config()
+    data = await test_draft_script(
+        db,
+        skill_id,
+        actor.id,
+        body.expected_revision,
+        body.path,
+        body.arguments,
+        settings=config.to_script_sandbox_settings(),
+        run_settings=config.to_run_runtime_settings(),
+        artifact_settings=config.to_artifact_settings(),
+    )
     return api_response(data=data, datetime_format=False)
 
 

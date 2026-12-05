@@ -903,10 +903,11 @@ def test_resource_reaper_preserves_waiting_mcp_owner(tmp_path: Path, monkeypatch
                 stored = await db.get(AgentRun, run.id)
                 stored.mcp_worker_id = "resource-owner"
                 stored.mcp_owner_expires_at = shanghai_now(naive=True) + timedelta(seconds=30)
-            tool_resources.mark_resource_directory(directory, -int(time.time()), mcp_run_id=run.id)
+            sb_settings = get_config().to_script_sandbox_settings()
+            tool_resources.mark_resource_directory(directory, -int(time.time()), mcp_run_id=run.id, settings=sb_settings)
             labels = {
                 "y-point.managed": "tool",
-                "y-point.scope": tool_resources.resource_scope(),
+                "y-point.scope": tool_resources.resource_scope(sb_settings),
                 "y-point.deadline": "1",
                 "y-point.mcp-run-id": run.id,
             }
@@ -931,7 +932,7 @@ def test_resource_reaper_preserves_waiting_mcp_owner(tmp_path: Path, monkeypatch
                 return b""
 
             monkeypatch.setattr(tool_resources, "_docker_metadata", docker_metadata)
-            result = await tool_resources.prune_tool_resources(sessions)
+            result = await tool_resources.prune_tool_resources(sessions, settings=sb_settings)
             assert result["containers"] == result["directories"] == 0
             assert directory.exists() and not removed
             async with sessions.begin() as db:
@@ -941,7 +942,7 @@ def test_resource_reaper_preserves_waiting_mcp_owner(tmp_path: Path, monkeypatch
                 else:
                     stored = await db.get(AgentRun, run.id)
                     stored.mcp_owner_expires_at = shanghai_now(naive=True) - timedelta(seconds=1)
-            result = await tool_resources.prune_tool_resources(sessions)
+            result = await tool_resources.prune_tool_resources(sessions, settings=sb_settings)
             assert result["containers"] == result["directories"] == 1
             assert not directory.exists() and removed == ["aaaaaaaaaaaa"]
 

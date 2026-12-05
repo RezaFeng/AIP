@@ -14,8 +14,8 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.config import get_config
 from app.core.custom_exception import CustomException
+from app.core.settings import ArtifactStorageSettings, RunRuntimeSettings, ScriptSandboxSettings
 from app.core.enums.common import Visibility
 from app.core.enums.tool import ToolEnvironmentState, ToolKind, ToolLeaseKind
 from app.models.skill import Skill, SkillVersion
@@ -406,18 +406,23 @@ async def test_draft_script(
     expected_revision: int,
     path: str,
     arguments: dict,
+    *,
+    settings: ScriptSandboxSettings | None = None,
+    run_settings: RunRuntimeSettings | None = None,
+    artifact_settings: ArtifactStorageSettings | None = None,
 ) -> dict:
     """在隔离沙箱中试运行当前草稿脚本并记录包摘要验证状态。"""
+    active = settings or ScriptSandboxSettings()
     item, draft = await get_owned_draft(db, skill_id, owner_id, expected_revision)
     try:
         binding, version = await _script_binding(db, item, draft, path)
         Draft202012Validator(version.input_schema).validate(arguments)
-        await pin_script_image(db, version)
-        environment = await require_script_environment(version)
-        resources = {entry_path: await read_resource(db, item.owner_id, entry) for entry_path, entry in draft.files.items()}
+        await pin_script_image(db, version, settings=active)
+        environment = await require_script_environment(version, settings=active)
+        resources = {entry_path: await read_resource(db, item.owner_id, entry, settings=artifact_settings) for entry_path, entry in draft.files.items()}
         sessions = async_sessionmaker(db.bind, expire_on_commit=False)
-        timeout = get_config().SCRIPT_TEST_TIMEOUT_SECONDS
-        async with tool_execution_slot(sessions, owner_id, None, ToolLeaseKind.CALL, timeout):
+        timeout = active.test_timeout_seconds
+        async with tool_execution_slot(sessions, owner_id, None, ToolLeaseKind.CALL, timeout, settings=run_settings):
             result = await asyncio.wait_for(
                 run_script(
                     version.script_language,
@@ -427,6 +432,7 @@ async def test_draft_script(
                     environment=environment,
                     package_files=resources,
                     entrypoint=path,
+                    settings=active,
                 ),
                 timeout=timeout,
             )

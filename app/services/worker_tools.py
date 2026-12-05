@@ -721,7 +721,7 @@ class ScriptToolSource(_UserToolSourceBase):
                             )
                 validate_tool_arguments(selected_version.input_schema, arguments)
                 language, source = selected_version.script_language, selected_version.source_code
-                environment = await require_script_environment(selected_version)
+                environment = await require_script_environment(selected_version, settings=active_settings.script_sandbox)
             except (ToolArgumentsError, ToolNotSentError):
                 raise
             except asyncio.CancelledError as exc:

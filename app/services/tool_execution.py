@@ -22,8 +22,8 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import InstrumentedAttribute
 
-from app.core.config import get_config
 from app.core.enums.tool import ToolLeaseKind
+from app.core.settings import RunRuntimeSettings
 from app.models.base import shanghai_now
 from app.models.tool_execution import ToolExecutionGate, ToolExecutionLease
 
@@ -47,14 +47,20 @@ class ToolCapacityError(ValueError):
     """并发名额已满；调用立即拒绝，准备任务保留排队状态。"""
 
 
-def preparation_owner_has_capacity(owner_id: InstrumentedAttribute[int], now: datetime) -> ColumnElement[bool]:
+def preparation_owner_has_capacity(
+    owner_id: InstrumentedAttribute[int],
+    now: datetime,
+    *,
+    settings: RunRuntimeSettings | None = None,
+) -> ColumnElement[bool]:
     """候选查询跳过准备名额已满的用户，实际占用时再加锁核对。"""
+    active = settings or RunRuntimeSettings()
     occupied = select(func.count()).where(
         ToolExecutionLease.kind == ToolLeaseKind.PREPARATION,
         ToolExecutionLease.owner_id == owner_id,
         ToolExecutionLease.expires_at > now,
     ).scalar_subquery()
-    return occupied < get_config().TOOL_PREPARATION_USER_LIMIT
+    return occupied < active.tool_preparation_user_limit
 
 
 async def lock_tool_capacity(db: AsyncSession) -> None:
@@ -75,20 +81,28 @@ async def lock_tool_capacity(db: AsyncSession) -> None:
     await db.execute(update(ToolExecutionGate).where(ToolExecutionGate.id == 1).values(revision=ToolExecutionGate.revision + 1))
 
 
-async def acquire_tool_slot(db: AsyncSession, owner_id: int, run_id: str | None, kind: ToolLeaseKind, timeout_seconds: int) -> str:
+async def acquire_tool_slot(
+    db: AsyncSession,
+    owner_id: int,
+    run_id: str | None,
+    kind: ToolLeaseKind,
+    timeout_seconds: int,
+    *,
+    settings: RunRuntimeSettings | None = None,
+) -> str:
     """原子核对各级上限并占用名额，调用方必须提交当前事务。"""
     await lock_tool_capacity(db)
     now = shanghai_now(naive=True)
     await db.execute(delete(ToolExecutionLease).where(ToolExecutionLease.expires_at <= now))
-    config = get_config()
+    active = settings or RunRuntimeSettings()
     if kind == ToolLeaseKind.CALL:
-        limits = [(None, config.TOOL_CALL_GLOBAL_LIMIT), (ToolExecutionLease.owner_id == owner_id, config.TOOL_CALL_USER_LIMIT)]
+        limits = [(None, active.tool_call_global_limit), (ToolExecutionLease.owner_id == owner_id, active.tool_call_user_limit)]
         if run_id is not None:
-            limits.append((ToolExecutionLease.run_id == run_id, config.TOOL_CALL_RUN_LIMIT))
+            limits.append((ToolExecutionLease.run_id == run_id, active.tool_call_run_limit))
     else:
         limits = [
-            (None, config.TOOL_PREPARATION_GLOBAL_LIMIT),
-            (ToolExecutionLease.owner_id == owner_id, config.TOOL_PREPARATION_USER_LIMIT),
+            (None, active.tool_preparation_global_limit),
+            (ToolExecutionLease.owner_id == owner_id, active.tool_preparation_user_limit),
         ]
     for condition, limit in limits:
         query = select(ToolExecutionLease.id).where(ToolExecutionLease.kind == kind)
@@ -119,13 +133,21 @@ async def release_tool_slot(sessions: async_sessionmaker[AsyncSession], token: s
 
 
 @asynccontextmanager
-async def tool_execution_slot(sessions: async_sessionmaker[AsyncSession], owner_id: int, run_id: str | None, kind: ToolLeaseKind, timeout_seconds: int):
+async def tool_execution_slot(
+    sessions: async_sessionmaker[AsyncSession],
+    owner_id: int,
+    run_id: str | None,
+    kind: ToolLeaseKind,
+    timeout_seconds: int,
+    *,
+    settings: RunRuntimeSettings | None = None,
+):
     """在成功、异常及取消路径释放名额，强杀后依靠持久化到期时间回收。"""
     started = perf_counter()
     channel = "run" if run_id is not None else "api"
     try:
         async with sessions.begin() as db:
-            token = await acquire_tool_slot(db, owner_id, run_id, kind, timeout_seconds)
+            token = await acquire_tool_slot(db, owner_id, run_id, kind, timeout_seconds, settings=settings)
     except ToolCapacityError:
         logger.info("tool_admission kind={} channel={} outcome=capacity_rejected elapsed_ms={}", kind, channel, round((perf_counter() - started) * 1000))
         raise

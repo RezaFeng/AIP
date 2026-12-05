@@ -22,8 +22,8 @@ from packaging.utils import parse_wheel_filename
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.config import BASE_DIR, get_config
 from app.core.enums.tool import ToolEnvironmentFailure, ToolEnvironmentState, ToolLeaseKind
+from app.core.settings import BASE_DIR, RunRuntimeSettings, ScriptSandboxSettings
 from app.models.base import shanghai_now
 from app.models.tool import UserTool, UserToolVersion
 from app.models.tool_execution import ToolExecutionLease
@@ -116,9 +116,10 @@ def environment_output(version: UserToolVersion) -> dict:
     }
 
 
-def environment_root() -> Path:
+def environment_root(settings: ScriptSandboxSettings | None = None) -> Path:
     """解析仅由服务端配置的环境存储目录。"""
-    root = Path(get_config().SCRIPT_DEPENDENCY_STORAGE_DIR).expanduser()
+    active = settings or ScriptSandboxSettings()
+    root = Path(active.dependency_storage_dir).expanduser()
     root = root if root.is_absolute() else BASE_DIR / root
     if root.is_symlink():
         raise EnvironmentBuildError(ToolEnvironmentFailure.CONFIGURATION_ERROR)
@@ -189,11 +190,11 @@ def _environment_signature(root: Path) -> tuple[int, int, int, int]:
     return count, total_bytes, max_mtime_ns, max_ctime_ns
 
 
-def _verify_environment(key: str, manifest: list[dict]) -> Path:
+def _verify_environment(key: str, manifest: list[dict], *, settings: ScriptSandboxSettings | None = None) -> Path:
     """确认缓存目录完整且未被替换后返回可只读挂载的目录。"""
     if re.fullmatch(r"[a-f0-9]{64}", key or "") is None or not isinstance(manifest, list):
         raise EnvironmentBuildError(ToolEnvironmentFailure.INVALID_ARTIFACT)
-    path = environment_root() / key
+    path = environment_root(settings) / key
     if path.is_symlink() or not path.is_dir():
         _VERIFIED_ENV_CACHE.pop(key, None)
         raise EnvironmentBuildError(ToolEnvironmentFailure.INVALID_ARTIFACT)
@@ -213,14 +214,15 @@ def _verify_environment(key: str, manifest: list[dict]) -> Path:
     return path
 
 
-async def pin_script_image(db: AsyncSession, version: UserToolVersion) -> None:
+async def pin_script_image(db: AsyncSession, version: UserToolVersion, *, settings: ScriptSandboxSettings | None = None) -> None:
     """在所有者显式试运行前原子固定无额外依赖版本的镜像，已有绑定永不覆盖。"""
     if version.requirements or version.environment_image is not None:
         return
     if version.verified:
         raise SandboxConfigurationError("历史已验证版本未固定镜像，请先创建新版本再试运行；Tool 可重新准备环境，Skill 请更新草稿并发布新版")
+    active = settings or ScriptSandboxSettings()
     try:
-        metadata = json.loads(await docker_output("image", "inspect", get_config().SCRIPT_SANDBOX_IMAGE))
+        metadata = json.loads(await docker_output("image", "inspect", active.image))
         image = metadata[0]["Id"]
         if re.fullmatch(r"sha256:[a-f0-9]{64}", image) is None:
             raise ValueError("沙箱镜像 ID 无效")
@@ -238,7 +240,7 @@ async def pin_script_image(db: AsyncSession, version: UserToolVersion) -> None:
     await db.refresh(version)
 
 
-async def require_script_environment(version: UserToolVersion) -> ScriptEnvironment:
+async def require_script_environment(version: UserToolVersion, *, settings: ScriptSandboxSettings | None = None) -> ScriptEnvironment:
     """执行前验证该 Tool 版本的依赖状态、固定镜像及文件摘要。"""
     if not version.requirements:
         if re.fullmatch(r"sha256:[a-f0-9]{64}", version.environment_image or "") is None:
@@ -250,7 +252,7 @@ async def require_script_environment(version: UserToolVersion) -> ScriptEnvironm
         if re.fullmatch(r"sha256:[a-f0-9]{64}", version.environment_image or "") is None:
             raise EnvironmentBuildError(ToolEnvironmentFailure.INVALID_ARTIFACT)
         if version.requirements:
-            site = await asyncio.to_thread(_verify_environment, version.environment_key, version.environment_manifest)
+            site = await asyncio.to_thread(_verify_environment, version.environment_key, version.environment_manifest, settings=settings)
     except (EnvironmentBuildError, OSError) as exc:
         raise SandboxConfigurationError("依赖环境缺失或校验失败，请重新准备环境") from exc
     if is_verified_image_cached(version.environment_image):
@@ -336,20 +338,26 @@ def _preparation_error(command: list[str], errors: bytes) -> EnvironmentBuildErr
 
 
 @asynccontextmanager
-async def _package_network(image: str):
+async def _package_network(image: str, *, settings: ScriptSandboxSettings | None = None):
     """通过隔离网络和域名白名单代理获取 wheel，退出时回收临时网络。"""
-    config = get_config()
-    host = urlsplit(config.SCRIPT_DEPENDENCY_INDEX_URL).hostname
-    allowed = sorted({item.lower().rstrip(".") for item in [*config.SCRIPT_DEPENDENCY_ALLOWED_HOSTS, host]})
+    active = settings or ScriptSandboxSettings()
+    host = urlsplit(active.dependency_index_url).hostname
+    allowed = sorted({item.lower().rstrip(".") for item in [*active.dependency_allowed_hosts, host]})
     if any(not isinstance(item, str) or re.fullmatch(r"[A-Za-z0-9.-]+", item) is None for item in allowed):
         raise EnvironmentBuildError(ToolEnvironmentFailure.CONFIGURATION_ERROR)
     network = f"yp-deps-net-{uuid4().hex}"
     proxy = f"yp-deps-proxy-{uuid4().hex}"
-    script = Path(config.SCRIPT_PACKAGE_PROXY_FILE).expanduser()
+    script = Path(active.package_proxy_file).expanduser()
     if not script.is_absolute():
         script = BASE_DIR / script
     try:
-        await docker_output("network", "create", *resource_labels(config.SCRIPT_DEPENDENCY_BUILD_TIMEOUT_SECONDS), "--internal", network)
+        await docker_output(
+            "network",
+            "create",
+            *resource_labels(active.dependency_build_timeout_seconds, settings=active),
+            "--internal",
+            network,
+        )
         await docker_output(
             "run",
             "--detach",
@@ -358,7 +366,7 @@ async def _package_network(image: str):
             "--log-driver=none",
             "--name",
             proxy,
-            *resource_labels(config.SCRIPT_DEPENDENCY_BUILD_TIMEOUT_SECONDS),
+            *resource_labels(active.dependency_build_timeout_seconds, settings=active),
             "--network=bridge",
             "--read-only",
             "--cap-drop=ALL",
@@ -375,7 +383,7 @@ async def _package_network(image: str):
             "timeout",
             "-s",
             "KILL",
-            str(max(10, min(config.SCRIPT_DEPENDENCY_BUILD_TIMEOUT_SECONDS, 1800)) + 15),
+            str(max(10, min(active.dependency_build_timeout_seconds, 1800)) + 15),
             "python",
             "-B",
             "/proxy.py",
@@ -404,8 +412,18 @@ async def _package_network(image: str):
             pass
 
 
-async def _run_preparer(image: str, stage: Path, mounts: list[str], command: list[str], network: str | None, name: str) -> None:
+async def _run_preparer(
+    image: str,
+    stage: Path,
+    mounts: list[str],
+    command: list[str],
+    network: str | None,
+    name: str,
+    *,
+    settings: ScriptSandboxSettings | None = None,
+) -> None:
     """在有界容器内下载或离线安装 wheel，退出与取消时清理容器。"""
+    active = settings or ScriptSandboxSettings()
     process = await asyncio.create_subprocess_exec(
         "docker",
         "run",
@@ -414,7 +432,7 @@ async def _run_preparer(image: str, stage: Path, mounts: list[str], command: lis
         "--log-driver=none",
         "--name",
         name,
-        *resource_labels(get_config().SCRIPT_DEPENDENCY_BUILD_TIMEOUT_SECONDS),
+        *resource_labels(active.dependency_build_timeout_seconds, settings=active),
         f"--network={network}" if network else "--network=none",
         "--read-only",
         "--cap-drop=ALL",
@@ -431,7 +449,7 @@ async def _run_preparer(image: str, stage: Path, mounts: list[str], command: lis
         "timeout",
         "-s",
         "KILL",
-        str(max(10, min(get_config().SCRIPT_DEPENDENCY_BUILD_TIMEOUT_SECONDS, 1800)) + 5),
+        str(max(10, min(active.dependency_build_timeout_seconds, 1800)) + 5),
         *command,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -455,11 +473,23 @@ async def _run_preparer(image: str, stage: Path, mounts: list[str], command: lis
         await asyncio.gather(readers, return_exceptions=True)
 
 
-async def _build_environment(requirements: list[str], image: str, spec_hash: str) -> tuple[str, list[dict], list[dict]]:
+async def _build_environment(
+    requirements: list[str],
+    image: str,
+    spec_hash: str,
+    *,
+    settings: ScriptSandboxSettings | None = None,
+) -> tuple[str, list[dict], list[dict]]:
     """先获取 wheel，再在禁网容器中按完整哈希锁安装并保存只读缓存。"""
-    config = get_config()
-    root = environment_root()
-    async with async_managed_workspace(root, "build-", config.SCRIPT_DEPENDENCY_BUILD_TIMEOUT_SECONDS, reserve_bytes=BUILD_RESERVATION_BYTES) as directory:
+    active = settings or ScriptSandboxSettings()
+    root = environment_root(active)
+    async with async_managed_workspace(
+        root,
+        "build-",
+        active.dependency_build_timeout_seconds,
+        reserve_bytes=BUILD_RESERVATION_BYTES,
+        settings=active,
+    ) as directory:
         stage = Path(directory)
         wheels, site = stage / "wheels", stage / "site"
         wheels.mkdir(mode=0o777)
@@ -486,26 +516,26 @@ async def _build_environment(requirements: list[str], image: str, spec_hash: str
             "-r",
             "/requirements.txt",
         ]
-        if config.SCRIPT_DEPENDENCY_ALLOW_NETWORK:
-            index = urlsplit(config.SCRIPT_DEPENDENCY_INDEX_URL)
+        if active.dependency_allow_network:
+            index = urlsplit(active.dependency_index_url)
             if index.scheme != "https" or not index.hostname or index.port not in (None, 443) or index.username or index.password or index.fragment:
                 raise EnvironmentBuildError(ToolEnvironmentFailure.CONFIGURATION_ERROR)
-            command.extend(["--index-url", config.SCRIPT_DEPENDENCY_INDEX_URL])
+            command.extend(["--index-url", active.dependency_index_url])
         else:
             command.append("--no-index")
-        if config.SCRIPT_DEPENDENCY_WHEELHOUSE:
-            offline = Path(config.SCRIPT_DEPENDENCY_WHEELHOUSE).expanduser()
+        if active.dependency_wheelhouse:
+            offline = Path(active.dependency_wheelhouse).expanduser()
             offline = (offline if offline.is_absolute() else BASE_DIR / offline).resolve()
             if not offline.is_dir():
                 raise EnvironmentBuildError(ToolEnvironmentFailure.CONFIGURATION_ERROR)
             mounts.extend(["--mount", f"type=bind,src={offline},dst=/offline,readonly"])
             command.append("--find-links=/offline")
-        if config.SCRIPT_DEPENDENCY_ALLOW_NETWORK:
+        if active.dependency_allow_network:
             command.extend(["--proxy", "http://package-proxy:8765"])
-            async with _package_network(image) as network:
-                await _run_preparer(image, stage, mounts, command, network, f"yp-deps-{uuid4().hex}")
+            async with _package_network(image, settings=active) as network:
+                await _run_preparer(image, stage, mounts, command, network, f"yp-deps-{uuid4().hex}", settings=active)
         else:
-            await _run_preparer(image, stage, mounts, command, None, f"yp-deps-{uuid4().hex}")
+            await _run_preparer(image, stage, mounts, command, None, f"yp-deps-{uuid4().hex}", settings=active)
         lock = []
         for wheel in sorted(wheels.iterdir()):
             if wheel.suffix != ".whl" or wheel.is_symlink():
@@ -545,8 +575,8 @@ async def _build_environment(requirements: list[str], image: str, spec_hash: str
             "-r",
             "/requirements.txt",
         ]
-        await _run_preparer(image, stage, mounts, command, None, f"yp-deps-{uuid4().hex}")
-        mark_resource_directory(site, config.SCRIPT_DEPENDENCY_BUILD_TIMEOUT_SECONDS)
+        await _run_preparer(image, stage, mounts, command, None, f"yp-deps-{uuid4().hex}", settings=active)
+        mark_resource_directory(site, active.dependency_build_timeout_seconds, settings=active)
         manifest = await asyncio.to_thread(_file_manifest, site)
         key = hashlib.sha256(f"{spec_hash}:{uuid4().hex}".encode()).hexdigest()
         destination = root / key
@@ -555,10 +585,16 @@ async def _build_environment(requirements: list[str], image: str, spec_hash: str
         return key, lock, manifest
 
 
-async def prepare_next_tool_environment(sessions: async_sessionmaker[AsyncSession]) -> bool:
+async def prepare_next_tool_environment(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    settings: ScriptSandboxSettings | None = None,
+    run_settings: RunRuntimeSettings | None = None,
+) -> bool:
     """用数据库租约领取一个当前版本任务，支持崩溃恢复、缓存复用和取消清理。"""
-    config = get_config()
-    timeout = max(10, min(config.SCRIPT_DEPENDENCY_BUILD_TIMEOUT_SECONDS, 1800))
+    active = settings or ScriptSandboxSettings()
+    active_run = run_settings or RunRuntimeSettings()
+    timeout = max(10, min(active.dependency_build_timeout_seconds, 1800))
     now = shanghai_now(naive=True)
     async with sessions.begin() as db:
         await db.execute(
@@ -581,7 +617,7 @@ async def prepare_next_tool_environment(sessions: async_sessionmaker[AsyncSessio
                 UserTool.is_deleted == 0,
                 UserTool.current_version == UserToolVersion.version,
                 UserToolVersion.environment_state == ToolEnvironmentState.PENDING,
-                preparation_owner_has_capacity(UserTool.owner_id, now),
+                preparation_owner_has_capacity(UserTool.owner_id, now, settings=active_run),
             )
             .order_by(UserToolVersion.id)
             .limit(1),
@@ -590,7 +626,7 @@ async def prepare_next_tool_environment(sessions: async_sessionmaker[AsyncSessio
             return False
         try:
             owner_id = await db.scalar(select(UserTool.owner_id).where(UserTool.id == version.tool_id))
-            slot_token = await acquire_tool_slot(db, owner_id, None, ToolLeaseKind.PREPARATION, timeout)
+            slot_token = await acquire_tool_slot(db, owner_id, None, ToolLeaseKind.PREPARATION, timeout, settings=active_run)
         except ToolCapacityError:
             return False
         token = str(uuid4())
@@ -614,7 +650,7 @@ async def prepare_next_tool_environment(sessions: async_sessionmaker[AsyncSessio
     result = {}
     try:
         async with asyncio.timeout(timeout):
-            metadata = json.loads(await docker_output("image", "inspect", config.SCRIPT_SANDBOX_IMAGE))
+            metadata = json.loads(await docker_output("image", "inspect", active.image))
             image = metadata[0]["Id"]
             if re.fullmatch(r"sha256:[a-f0-9]{64}", image) is None:
                 raise EnvironmentBuildError(ToolEnvironmentFailure.IMAGE_UNAVAILABLE)
@@ -638,13 +674,13 @@ async def prepare_next_tool_environment(sessions: async_sessionmaker[AsyncSessio
                 )
             if cached is not None:
                 try:
-                    await asyncio.to_thread(_verify_environment, cached.environment_key, cached.environment_manifest)
+                    await asyncio.to_thread(_verify_environment, cached.environment_key, cached.environment_manifest, settings=active)
                 except (OSError, EnvironmentBuildError):
                     cached = None
             if cached is not None:
                 key, lock, manifest = cached.environment_key, cached.environment_lock, cached.environment_manifest
             else:
-                key, lock, manifest = await _build_environment(requirements, image, spec_hash)
+                key, lock, manifest = await _build_environment(requirements, image, spec_hash, settings=active)
             result = {
                 "environment_state": ToolEnvironmentState.READY,
                 "environment_image": image,

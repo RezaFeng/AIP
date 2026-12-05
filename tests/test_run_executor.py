@@ -76,7 +76,6 @@ from app.services.run_manager import (
 from app.services.session_approval import decide_approval
 from app.services.run_reconciler import reconcile_expired_runs
 from app.services.runtime_checkpoint import open_async_checkpointer, open_async_sqlite_checkpointer
-from app.services import runtime_checkpoint
 from app.services.skills import validate_package
 
 
@@ -163,7 +162,7 @@ def failing_tool(secret: str) -> str:
     raise RuntimeError("private-tool-error")
 
 
-async def exercise_completed_run(database_path: Path, checkpoint_path: Path) -> None:
+async def exercise_completed_run(database_path: Path, checkpoint_path: Path, *, settings: AppSettings | None = None) -> None:
     """验证用户输入、检查点与最终回答形成可读取的持久化结果。"""
     engine = create_async_engine(f"sqlite+aiosqlite:///{database_path}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -184,6 +183,7 @@ async def exercise_completed_run(database_path: Path, checkpoint_path: Path) -> 
             checkpoint_path,
             lease_seconds=2,
             poll_seconds=0.1,
+            settings=settings,
         )
         assert completed.state == "completed" and completed.checkpoint_id
         async with sessions.begin() as db:
@@ -217,6 +217,7 @@ async def exercise_completed_run(database_path: Path, checkpoint_path: Path) -> 
             checkpoint_path,
             lease_seconds=2,
             poll_seconds=0.1,
+            settings=settings,
         )
         assert next_result.state == "completed" and next_result.checkpoint_id != completed.checkpoint_id
     finally:
@@ -224,20 +225,18 @@ async def exercise_completed_run(database_path: Path, checkpoint_path: Path) -> 
 
 
 @pytest.mark.skipif(not os.environ.get("YPOINT_TEST_POSTGRES_CHECKPOINT_DSN"), reason="需显式提供隔离 PostgreSQL 检查点库")
-def test_completed_run_with_postgres_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_completed_run_with_postgres_checkpoint(tmp_path: Path) -> None:
     """业务 Run 在不同检查点连接上完成并继续同一线程。"""
-    monkeypatch.setattr(
-        runtime_checkpoint,
-        "get_config",
-        lambda: SimpleNamespace(CHECKPOINT_BACKEND="postgres", CHECKPOINT_POSTGRES_DSN=os.environ["YPOINT_TEST_POSTGRES_CHECKPOINT_DSN"]),
+    pg_settings = AppSettings(
+        run=RunRuntimeSettings(checkpoint_backend="postgres", checkpoint_postgres_dsn=os.environ["YPOINT_TEST_POSTGRES_CHECKPOINT_DSN"]),
     )
 
     async def exercise() -> None:
         """在隔离环境执行异步场景：业务 Run 在不同检查点连接上完成并继续同一线程。"""
         checkpoint_path = tmp_path / "unused.sqlite"
-        async with open_async_checkpointer(checkpoint_path) as checkpointer:
+        async with open_async_checkpointer(checkpoint_path, settings=pg_settings.run) as checkpointer:
             await checkpointer.setup()
-        await exercise_completed_run(tmp_path / "runs.db", checkpoint_path)
+        await exercise_completed_run(tmp_path / "runs.db", checkpoint_path, settings=pg_settings)
         assert not checkpoint_path.exists()
 
     asyncio.run(exercise())
@@ -1898,7 +1897,7 @@ def test_cancel_after_generated_artifact_is_staged(tmp_path: Path, monkeypatch: 
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         root = tmp_path / "artifacts"
         root.mkdir(mode=0o700)
-        monkeypatch.setattr(code_execution_tool_module, "artifact_root", lambda: root)
+        monkeypatch.setattr(code_execution_tool_module, "artifact_root", lambda *_args, **_kwargs: root)
         second_call_started = asyncio.Event()
         model_stopped = asyncio.Event()
 
@@ -3122,8 +3121,8 @@ def test_worker_lists_owned_text_artifacts_without_approval(tmp_path: Path, monk
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         root = tmp_path / "private-artifacts"
         root.mkdir(mode=0o700)
-        monkeypatch.setattr(code_execution_tool_module, "artifact_root", lambda: root)
-        monkeypatch.setattr(session_files_module, "artifact_root", lambda: root)
+        monkeypatch.setattr(code_execution_tool_module, "artifact_root", lambda *_args, **_kwargs: root)
+        monkeypatch.setattr(session_files_module, "artifact_root", lambda *_args, **_kwargs: root)
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
@@ -3248,7 +3247,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         root = tmp_path / "private-artifacts"
         root.mkdir(mode=0o700)
-        monkeypatch.setattr(code_execution_tool_module, "artifact_root", lambda: root)
+        monkeypatch.setattr(code_execution_tool_module, "artifact_root", lambda *_args, **_kwargs: root)
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
@@ -3675,7 +3674,7 @@ def test_model_created_office_file_is_published_with_assistant_message(
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         root = tmp_path / "private-artifacts"
         root.mkdir(mode=0o700)
-        monkeypatch.setattr(code_execution_tool_module, "artifact_root", lambda: root)
+        monkeypatch.setattr(code_execution_tool_module, "artifact_root", lambda *_args, **_kwargs: root)
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
@@ -4497,10 +4496,11 @@ def test_external_tool_capacity_failure_is_finalized(tmp_path: Path, monkeypatch
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
+            app_settings = get_config().to_app_settings()
             async with sessions.begin() as db:
                 db.add(Admin(id=1, username="capacity-review-user", password="not-used", role=UserRole.USER))
-                run = await create_run(db, 1, input_text="读取审查契约")
-                token = await acquire_tool_slot(db, 2, "another-run", ToolLeaseKind.CALL, 30)
+                run = await create_run(db, 1, input_text="读取审查契约", run_settings=app_settings.run)
+                token = await acquire_tool_slot(db, 2, "another-run", ToolLeaseKind.CALL, 30, settings=app_settings.run)
             model = ScriptedModel(
                 responses=[
                     AIMessage(
@@ -4515,7 +4515,7 @@ def test_external_tool_capacity_failure_is_finalized(tmp_path: Path, monkeypatch
                     ),
                 ],
             )
-            result = await execute_text_run(sessions, run.id, model, tmp_path / "checkpoints.db", resolve_tools=resolve_tools)
+            result = await execute_text_run(sessions, run.id, model, tmp_path / "checkpoints.db", resolve_tools=resolve_tools, settings=app_settings)
             assert result.state == RunState.FAILED and result.failure_code == RunRuntimeFailureReason.TOOL_CAPACITY
             assert result.tool_call_count == 0 and result.lease_token is None
             async with sessions() as db:

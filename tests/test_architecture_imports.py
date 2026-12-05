@@ -196,3 +196,57 @@ def test_enums_package_has_no_barrel_reexports() -> None:
             if module_name == "app.core.enums":
                 violations.append(f"{rel}:{lineno} -> {module_name}")
     assert not violations, "发现直接导入 app.core.enums 根模块:\n" + "\n".join(violations)
+
+
+def _is_get_config_call(node: ast.Call) -> bool:
+    """判断调用节点是否直接调用或经属性访问调用 get_config。"""
+    if isinstance(node.func, ast.Name):
+        return node.func.id == "get_config"
+    if isinstance(node.func, ast.Attribute):
+        return node.func.attr == "get_config"
+    return False
+
+
+def _collect_module_level_get_config_calls(node: ast.AST, found: list[int]) -> None:
+    """在模块作用域收集 get_config() 调用行号，跳过函数与 Lambda 体内执行路径。"""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        return
+    if isinstance(node, ast.Call) and _is_get_config_call(node):
+        found.append(node.lineno)
+    for child in ast.iter_child_nodes(node):
+        _collect_module_level_get_config_calls(child, found)
+
+
+def test_services_never_import_or_call_get_config() -> None:
+    """服务层禁止导入 app.core.config 或调用 get_config()，配置必须经领域配置对象显式注入。"""
+    violations: list[str] = []
+    for path in sorted((APP_ROOT / "services").rglob("*.py")):
+        rel = path.relative_to(APP_ROOT.parent)
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "app.core.config" or alias.name.startswith("app.core.config."):
+                        violations.append(f"{rel}:{node.lineno} import {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                if node.module and (node.module == "app.core.config" or node.module.startswith("app.core.config.")):
+                    violations.append(f"{rel}:{node.lineno} from {node.module} import ...")
+                elif any(alias.name == "get_config" for alias in node.names):
+                    violations.append(f"{rel}:{node.lineno} import get_config")
+            elif isinstance(node, ast.Call) and _is_get_config_call(node):
+                violations.append(f"{rel}:{node.lineno} call get_config()")
+    assert not violations, "服务层存在违例配置访问:\n" + "\n".join(violations)
+
+
+def test_no_module_level_get_config_in_services_or_api() -> None:
+    """服务层与接口层禁止在模块导入期调用 get_config()，避免冻结全局状态与测试隔离冲突。"""
+    violations: list[str] = []
+    for subpkg in ("services", "api"):
+        for path in sorted((APP_ROOT / subpkg).rglob("*.py")):
+            rel = path.relative_to(APP_ROOT.parent)
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            lines: list[int] = []
+            _collect_module_level_get_config_calls(tree, lines)
+            for lineno in sorted(lines):
+                violations.append(f"{rel}:{lineno}")
+    assert not violations, "模块顶层存在 get_config() 调用:\n" + "\n".join(violations)

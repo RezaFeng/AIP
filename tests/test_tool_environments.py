@@ -85,7 +85,15 @@ async def _execute_dependency_run(sessions, tool_id: int, tmp_path: Path) -> Non
             AIMessage(content="42"),
         ],
     )
-    result = await execute_text_run(sessions, run.id, model, tmp_path / "checkpoints.db", resolve_tools=make_worker_tool_resolver(sessions))
+    app_settings = get_config().to_app_settings()
+    result = await execute_text_run(
+        sessions,
+        run.id,
+        model,
+        tmp_path / "checkpoints.db",
+        resolve_tools=make_worker_tool_resolver(sessions, settings=app_settings),
+        settings=app_settings,
+    )
     assert result.state == "completed", result.failure_code
     async with sessions() as db:
         invocation = await db.scalar(select(ToolInvocation).where(ToolInvocation.run_id == run.id))
@@ -220,7 +228,8 @@ def test_dependency_api_offline_prepare_test_cache_and_versioning(tmp_path: Path
                     },
                 )
                 assert tested.status_code == 409
-                assert await prepare_next_tool_environment(sessions)
+                sb_settings = get_config().to_script_sandbox_settings()
+                assert await prepare_next_tool_environment(sessions, settings=sb_settings)
                 full = (await client.get(f"/api/v1/tools/{tool_id}", headers=owner)).json()["data"]
                 assert full["environment"]["state"] == "ready", full
                 assert {(item["name"], item["version"]) for item in full["environment"]["locked_requirements"]} == {
@@ -267,7 +276,7 @@ def test_dependency_api_offline_prepare_test_cache_and_versioning(tmp_path: Path
                         },
                     )
                     assert copied.status_code == 201
-                    assert await prepare_next_tool_environment(sessions)
+                    assert await prepare_next_tool_environment(sessions, settings=sb_settings)
                     cached_id = copied.json()["data"]["id"]
                     cached = (await client.get(f"/api/v1/tools/{cached_id}", headers=owner)).json()["data"]
                     assert cached["environment"]["state"] == "ready", cached
@@ -283,7 +292,7 @@ def test_dependency_api_offline_prepare_test_cache_and_versioning(tmp_path: Path
                 assert changed.json()["data"]["visibility"] == "private"
                 assert changed.json()["data"]["verified"] is False
                 assert changed.json()["data"]["environment"]["state"] == "pending"
-                assert await prepare_next_tool_environment(sessions)
+                assert await prepare_next_tool_environment(sessions, settings=sb_settings)
                 failed = (await client.get(f"/api/v1/tools/{tool_id}", headers=owner)).json()["data"]
                 assert failed["environment"]["state"] == "failed"
                 assert failed["environment"]["failure_code"] == "dependencies_unavailable"
@@ -314,7 +323,7 @@ def test_dependency_api_offline_prepare_test_cache_and_versioning(tmp_path: Path
                 )
                 assert retried.status_code == 200
                 assert retried.json()["data"]["environment"]["state"] == "pending"
-                assert await prepare_next_tool_environment(sessions)
+                assert await prepare_next_tool_environment(sessions, settings=sb_settings)
                 tested = await client.post(
                     f"/api/v1/tools/{tool_id}/test",
                     headers=owner,
@@ -328,15 +337,22 @@ def test_dependency_api_offline_prepare_test_cache_and_versioning(tmp_path: Path
                     old = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == tool_id, UserToolVersion.version == 1))
                     current = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == tool_id, UserToolVersion.version == 3))
                     assert old.environment_lock != current.environment_lock
-                    environment = await require_script_environment(old)
-                    assert json.loads(await run_script("python", payload["source_code"], {}, 10, environment=environment))["value"] == 42
+                    environment = await require_script_environment(old, settings=sb_settings)
+                    assert json.loads(await run_script("python", payload["source_code"], {}, 10, environment=environment, settings=sb_settings))["value"] == 42
                     with pytest.raises(ValueError, match="脚本执行失败"):
-                        await run_script("python", "import socket; socket.create_connection(('1.1.1.1',80),timeout=1)", {}, 10, environment=environment)
+                        await run_script(
+                            "python",
+                            "import socket; socket.create_connection(('1.1.1.1',80),timeout=1)",
+                            {},
+                            10,
+                            environment=environment,
+                            settings=sb_settings,
+                        )
                     (environment.site / "yp_demo.py").unlink()
                     (environment.site / "yp_demo.py").write_text("VALUE = 123", encoding="utf-8")
                     with pytest.raises(SandboxConfigurationError, match="校验失败"):
-                        await require_script_environment(old)
-                    current_environment = await require_script_environment(current)
+                        await require_script_environment(old, settings=sb_settings)
+                    current_environment = await require_script_environment(current, settings=sb_settings)
                     old_key = current.environment_key
                     old_lock = list(current.environment_lock)
                     (current_environment.site / "yp_demo.py").unlink()
@@ -362,7 +378,7 @@ def test_dependency_api_offline_prepare_test_cache_and_versioning(tmp_path: Path
                 assert repaired.json()["data"]["verified"] is False
                 assert repaired.json()["data"]["enabled"] is False
                 assert repaired.json()["data"]["environment"]["state"] == "pending"
-                assert await prepare_next_tool_environment(sessions)
+                assert await prepare_next_tool_environment(sessions, settings=sb_settings)
                 async with sessions() as db:
                     previous = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == tool_id, UserToolVersion.version == 3))
                     fixed = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == tool_id, UserToolVersion.version == 4))
@@ -370,7 +386,7 @@ def test_dependency_api_offline_prepare_test_cache_and_versioning(tmp_path: Path
                     assert previous.environment_lock == old_lock
                     assert fixed.environment_key != old_key
                     assert fixed.environment_state == ToolEnvironmentState.READY
-                    await require_script_environment(fixed)
+                    await require_script_environment(fixed, settings=sb_settings)
                 retested = await client.post(
                     f"/api/v1/tools/{tool_id}/test",
                     headers=owner,
@@ -447,9 +463,10 @@ def test_dependency_job_lease_and_cancellation(tmp_path: Path, monkeypatch: pyte
 
             monkeypatch.setattr(tool_environments, "docker_output", image_metadata)
             monkeypatch.setattr(tool_environments, "_build_environment", blocked_build)
-            task = asyncio.create_task(prepare_next_tool_environment(sessions))
+            sb_settings = get_config().to_script_sandbox_settings()
+            task = asyncio.create_task(prepare_next_tool_environment(sessions, settings=sb_settings))
             await asyncio.wait_for(started.wait(), timeout=10)
-            assert await prepare_next_tool_environment(sessions) is False
+            assert await prepare_next_tool_environment(sessions, settings=sb_settings) is False
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
@@ -461,7 +478,7 @@ def test_dependency_job_lease_and_cancellation(tmp_path: Path, monkeypatch: pyte
                 version.environment_state = ToolEnvironmentState.BUILDING
                 version.environment_lease_token = "old-token"
                 version.environment_lease_expires_at = shanghai_now(naive=True) - timedelta(seconds=1)
-            assert await prepare_next_tool_environment(sessions) is False
+            assert await prepare_next_tool_environment(sessions, settings=sb_settings) is False
             async with sessions() as db:
                 version = await db.scalar(select(UserToolVersion))
                 assert version.environment_state == ToolEnvironmentState.FAILED
@@ -533,7 +550,7 @@ def test_ready_environment_rejects_missing_pinned_image(tmp_path: Path, monkeypa
 
     monkeypatch.setattr(tool_environments, "docker_output", missing_image)
     with pytest.raises(SandboxConfigurationError, match="固定.*镜像"):
-        asyncio.run(require_script_environment(version))
+        asyncio.run(require_script_environment(version, settings=config.to_script_sandbox_settings()))
     assert inspected == [("image", "inspect", version.environment_image)]
 
 
@@ -617,11 +634,11 @@ def test_dependency_download_recovers_from_temporary_index_failure(tmp_path: Pat
     thread.start()
 
     @asynccontextmanager
-    async def local_network(image):
+    async def local_network(image, **_kwargs):
         """在测试边界将受限下载网络替换为回环包索引。"""
         yield "test-network"
 
-    async def local_preparer(image, stage, mounts, command, network, name):
+    async def local_preparer(image, stage, mounts, command, network, name, **_kwargs):
         """保留正式 pip 参数与完整构建流程，仅将容器挂载映射为宿主临时路径。"""
         mapped = list(command)
         mapped[0] = str(pip_root / "bin" / "python")
@@ -639,11 +656,12 @@ def test_dependency_download_recovers_from_temporary_index_failure(tmp_path: Pat
 
     monkeypatch.setattr(tool_environments, "_package_network", local_network)
     monkeypatch.setattr(tool_environments, "_run_preparer", local_preparer)
+    sb_settings = config.to_script_sandbox_settings()
     try:
-        key, lock, manifest = asyncio.run(tool_environments._build_environment(["retry-demo==1.0"], "unused", "test-spec"))
+        key, lock, manifest = asyncio.run(tool_environments._build_environment(["retry-demo==1.0"], "unused", "test-spec", settings=sb_settings))
         assert PackageIndex.attempts == 2
         assert [(item["name"], item["version"]) for item in lock] == [("retry-demo", "1.0")]
-        site = tool_environments._verify_environment(key, manifest)
+        site = tool_environments._verify_environment(key, manifest, settings=sb_settings)
         assert (site / "retry_demo.py").read_text() == "VALUE = 42\n"
     finally:
         server.shutdown()
@@ -694,11 +712,21 @@ def test_preparation_cancellation_removes_containers_and_network(tmp_path: Path,
         name = f"yp-deps-test-{uuid4().hex}"
         networks = []
 
+        sb_settings = config.to_script_sandbox_settings()
+
         async def prepare() -> None:
             """复用正式代理和准备容器，运行可被取消的受控等待。"""
-            async with tool_environments._package_network(image) as network:
+            async with tool_environments._package_network(image, settings=sb_settings) as network:
                 networks.append(network)
-                await tool_environments._run_preparer(image, tmp_path, [], ["python", "-c", "import time; time.sleep(60)"], network, name)
+                await tool_environments._run_preparer(
+                    image,
+                    tmp_path,
+                    [],
+                    ["python", "-c", "import time; time.sleep(60)"],
+                    network,
+                    name,
+                    settings=sb_settings,
+                )
 
         task = asyncio.create_task(prepare())
         try:
@@ -750,27 +778,28 @@ def test_verify_environment_caches_by_key_and_mtime_and_invalidates_on_change(tm
         return original_manifest(root)
 
     monkeypatch.setattr(tool_environments, "_file_manifest", counted_manifest)
-    assert tool_environments._verify_environment(key, manifest) == env_dir.resolve()
+    sb_settings = config.to_script_sandbox_settings()
+    assert tool_environments._verify_environment(key, manifest, settings=sb_settings) == env_dir.resolve()
     assert calls == 1
-    assert tool_environments._verify_environment(key, manifest) == env_dir.resolve()
+    assert tool_environments._verify_environment(key, manifest, settings=sb_settings) == env_dir.resolve()
     assert calls == 1
 
     extra = env_dir / "tampered.py"
     extra.write_text("VALUE = 2\n", encoding="utf-8")
     with pytest.raises(tool_environments.EnvironmentBuildError):
-        tool_environments._verify_environment(key, manifest)
+        tool_environments._verify_environment(key, manifest, settings=sb_settings)
     assert calls == 2
 
     extra.unlink()
     os.utime(env_dir, (1, 1))
     os.utime(mod_file, (1, 1))
-    assert tool_environments._verify_environment(key, manifest) == env_dir.resolve()
+    assert tool_environments._verify_environment(key, manifest, settings=sb_settings) == env_dir.resolve()
     assert calls == 3
 
     mod_file.write_text("VALUE = 9\n", encoding="utf-8")
     os.utime(mod_file, (2, 2))
     with pytest.raises(tool_environments.EnvironmentBuildError):
-        tool_environments._verify_environment(key, manifest)
+        tool_environments._verify_environment(key, manifest, settings=sb_settings)
     assert calls == 4
 
     shutil.rmtree(env_dir)
@@ -778,4 +807,4 @@ def test_verify_environment_caches_by_key_and_mtime_and_invalidates_on_change(tm
     real_other.mkdir()
     env_dir.symlink_to(real_other)
     with pytest.raises(tool_environments.EnvironmentBuildError):
-        tool_environments._verify_environment(key, manifest)
+        tool_environments._verify_environment(key, manifest, settings=sb_settings)

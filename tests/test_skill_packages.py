@@ -28,7 +28,6 @@ from app.models.base import Base
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
 from app.models.skill_package import SkillDraft, SkillVersionFile
 from app.models.tool import RunTool, UserTool, UserToolVersion
-from app.services import skill_packages as packages
 from app.services.artifact_store import ArtifactValidationError
 from app.services.skill_package_runtime import load_run_skill_files, managed_script_resources, snapshot_skill_scripts
 from app.services.skill_reports import template_for_version
@@ -41,7 +40,7 @@ async def isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """在临时业务库及私有目录执行真实 HTTP 契约，不接触用户数据。"""
     root = tmp_path / "resources"
     root.mkdir()
-    monkeypatch.setattr(packages, "artifact_root", lambda: root)
+    monkeypatch.setattr(packages, "artifact_root", lambda *_args, **_kwargs: root)
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'packages.db'}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     async with engine.begin() as connection:
@@ -811,7 +810,7 @@ def test_skill_access_and_publish_service_layer_direct(tmp_path: Path, monkeypat
 
     root = tmp_path / "service-resources"
     root.mkdir()
-    monkeypatch.setattr(packages, "artifact_root", lambda: root)
+    monkeypatch.setattr(packages, "artifact_root", lambda *_args, **_kwargs: root)
 
     async def exercise() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'service_layer.db'}")

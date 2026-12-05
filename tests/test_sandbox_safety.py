@@ -345,7 +345,18 @@ print(json.dumps({'uid': os.getuid(), 'readonly': readonly,
                  'nofile': resource.getrlimit(resource.RLIMIT_NOFILE),
                  'privileges': 'NoNewPrivs:\\t1' in open('/proc/self/status').read()}))
 """
-    result = json.loads(asyncio.run(run_script(ScriptLanguage.PYTHON, source, {}, 10, environment=ScriptEnvironment(actual_sandbox_image))))
+    result = json.loads(
+        asyncio.run(
+            run_script(
+                ScriptLanguage.PYTHON,
+                source,
+                {},
+                10,
+                environment=ScriptEnvironment(actual_sandbox_image),
+                settings=config.to_script_sandbox_settings(),
+            )
+        )
+    )
     assert result == {
         "uid": 65534,
         "readonly": True,
@@ -633,7 +644,8 @@ def test_async_managed_workspace_runs_blocking_io_in_thread(tmp_path: Path, monk
 
     async def exercise() -> None:
         created_path: Path | None = None
-        async with tool_resources.async_managed_workspace(tmp_path / "sandbox", "run-", 10) as directory:
+        sb_settings = get_config().to_script_sandbox_settings()
+        async with tool_resources.async_managed_workspace(tmp_path / "sandbox", "run-", 10, settings=sb_settings) as directory:
             created_path = Path(directory)
             assert created_path.is_dir()
         assert created_path is not None and not created_path.exists()

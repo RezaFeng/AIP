@@ -129,9 +129,17 @@ async def _prepare(
             raise CustomException(status_code=400, custom_code=10005, detail="MCP Tool 必须关联已保存的 MCP 连接")
         await bind_connection(db, fields, owner_id)
         try:
-            mcp_settings = get_config().to_mcp_settings()
+            config = get_config()
+            mcp_settings = config.to_mcp_settings()
             sessions = async_sessionmaker(db.bind, expire_on_commit=False)
-            async with tool_execution_slot(sessions, owner_id, None, ToolLeaseKind.CALL, mcp_settings.discovery_timeout_seconds):
+            async with tool_execution_slot(
+                sessions,
+                owner_id,
+                None,
+                ToolLeaseKind.CALL,
+                mcp_settings.discovery_timeout_seconds,
+                settings=config.to_run_runtime_settings(),
+            ):
                 found = await discover_mcp_tools(fields["mcp_config"], fields["encrypted_credentials"], settings=mcp_settings)
         except ToolCapacityError as exc:
             raise CustomException(status_code=429, custom_code=10005, detail=str(exc)) from exc
@@ -373,9 +381,11 @@ async def test_tool(tool_id: int, body: ToolTestIn, actor: Admin = Depends(get_c
     if version.requirements and version.environment_state != ToolEnvironmentState.READY:
         raise CustomException(status_code=409, custom_code=10005, detail="依赖环境尚未准备成功，请查看进度或重试")
     try:
+        config = get_config()
+        sandbox_settings = config.to_script_sandbox_settings()
         Draft202012Validator(version.input_schema).validate(body.arguments)
-        await pin_script_image(db, version)
-        environment = await require_script_environment(version)
+        await pin_script_image(db, version, settings=sandbox_settings)
+        environment = await require_script_environment(version, settings=sandbox_settings)
         options = (
             {
                 "environment": environment,
@@ -384,9 +394,12 @@ async def test_tool(tool_id: int, body: ToolTestIn, actor: Admin = Depends(get_c
             else {}
         )
         sessions = async_sessionmaker(db.bind, expire_on_commit=False)
-        timeout = get_config().SCRIPT_TEST_TIMEOUT_SECONDS
-        async with tool_execution_slot(sessions, actor.id, None, ToolLeaseKind.CALL, timeout):
-            result = await asyncio.wait_for(run_script(version.script_language, version.source_code, body.arguments, timeout, **options), timeout=timeout)
+        timeout = sandbox_settings.test_timeout_seconds
+        async with tool_execution_slot(sessions, actor.id, None, ToolLeaseKind.CALL, timeout, settings=config.to_run_runtime_settings()):
+            result = await asyncio.wait_for(
+                run_script(version.script_language, version.source_code, body.arguments, timeout, settings=sandbox_settings, **options),
+                timeout=timeout,
+            )
     except ToolCapacityError as exc:
         raise CustomException(status_code=429, custom_code=10005, detail=str(exc)) from exc
     except (SandboxConfigurationError, SandboxExecutionError) as exc:

@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.custom_exception import CustomException
 from app.core.enums.run import RunState
 from app.core.enums.workspace import WorkspaceCoordination, WorkspaceFollowup
-from app.core.settings import McpSettings, WorkspaceSettings
+from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings, WorkspaceSettings
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
@@ -87,6 +87,8 @@ async def create_workspace_run(
     skill_ids: list[int] | None = None,
     require_mcp_approval: bool = False,
     mcp_settings: McpSettings | None = None,
+    run_settings: RunRuntimeSettings | None = None,
+    artifact_settings: ArtifactStorageSettings | None = None,
 ) -> AgentRun:
     """保存同轮成员任务，沿用正式会话创建时的资源、模型及审批快照。"""
     session_id = session_id or str(uuid4())
@@ -121,7 +123,9 @@ async def create_workspace_run(
         protocol_run_id=session_id,
         protocol_user_message_id=str(uuid4()),
         commit=False,
+        artifact_settings=artifact_settings,
         mcp_settings=mcp_settings,
+        run_settings=run_settings,
     )
     run.workspace_source_ids = source_ids or None
     if bounded:
@@ -212,6 +216,8 @@ async def dispatch_followup(
     runs: list[AgentRun],
     *,
     mcp_settings: McpSettings | None = None,
+    run_settings: RunRuntimeSettings | None = None,
+    artifact_settings: ArtifactStorageSettings | None = None,
 ) -> bool:
     """同事务保存补证与复核，两者各只创建一次。"""
     request = dispatch.followup
@@ -257,6 +263,8 @@ async def dispatch_followup(
                 bounded=True,
                 require_mcp_approval=True,
                 mcp_settings=mcp_settings,
+                run_settings=run_settings,
+                artifact_settings=artifact_settings,
             )
             evidence.workspace_step = max((run.workspace_step or 0 for run in runs), default=0) + 1
             review = await create_workspace_run(
@@ -272,6 +280,8 @@ async def dispatch_followup(
                 bounded=True,
                 require_mcp_approval=True,
                 mcp_settings=mcp_settings,
+                run_settings=run_settings,
+                artifact_settings=artifact_settings,
             )
             review.workspace_step = evidence.workspace_step + 1
             review.workspace_predecessor_id = evidence.id
@@ -461,6 +471,8 @@ async def coordinate_workspace_turn(
     *,
     settings: WorkspaceSettings | None = None,
     mcp_settings: McpSettings | None = None,
+    run_settings: RunRuntimeSettings | None = None,
+    artifact_settings: ArtifactStorageSettings | None = None,
     redis_enabled: bool = False,
 ) -> bool:
     """Worker 拾取可推进的主轮次，补证原子派发，汇总按租约恢复。"""
@@ -511,7 +523,15 @@ async def coordinate_workspace_turn(
                 seq = await record_workspace_event(db, identity[0], "turn_cancelled", turn=identity[1])
                 return True, (identity[0], seq)
             runs = await workspace_runs(db, thread.id, owner.id, dispatch.turn)
-            if await dispatch_followup(db, dispatch, owner, runs, mcp_settings=mcp_settings):
+            if await dispatch_followup(
+                db,
+                dispatch,
+                owner,
+                runs,
+                mcp_settings=mcp_settings,
+                run_settings=run_settings,
+                artifact_settings=artifact_settings,
+            ):
                 dispatch.lease_token = None
                 dispatch.lease_until = None
                 updated_runs = await workspace_runs(db, thread.id, owner.id, dispatch.turn)

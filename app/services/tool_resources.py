@@ -22,9 +22,9 @@ from loguru import logger
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
 
-from app.core.config import BASE_DIR, get_config
 from app.core.enums.run import RunCallFailure, RunState
 from app.core.enums.tool import ToolInvocationState
+from app.core.settings import BASE_DIR, ScriptSandboxSettings, resolve_sandbox_root
 from app.models.agent_run import AgentRun
 from app.models.base import shanghai_now
 from app.models.tool import ToolInvocation, UserToolVersion
@@ -71,24 +71,25 @@ class ToolStorageCapacityError(ValueError):
     """存储预算或剩余磁盘不满足准备条件。"""
 
 
-def dependency_root() -> Path:
+def dependency_root(settings: ScriptSandboxSettings | None = None) -> Path:
     """返回所有 API、worker 必须共享的依赖缓存目录。"""
-    path = Path(get_config().SCRIPT_DEPENDENCY_STORAGE_DIR).expanduser()
+    active = settings or ScriptSandboxSettings()
+    path = Path(active.dependency_storage_dir).expanduser()
     return (path if path.is_absolute() else BASE_DIR / path).resolve()
 
 
-def resource_scope() -> str:
+def resource_scope(settings: ScriptSandboxSettings | None = None) -> str:
     """同一共享目录使用相同资源标签，隔离测试与其他部署。"""
-    return hashlib.sha256(str(dependency_root()).encode()).hexdigest()[:24]
+    return hashlib.sha256(str(dependency_root(settings)).encode()).hexdigest()[:24]
 
 
-def resource_labels(timeout_seconds: int, *, mcp_run_id: str | None = None) -> list[str]:
+def resource_labels(timeout_seconds: int, *, mcp_run_id: str | None = None, settings: ScriptSandboxSettings | None = None) -> list[str]:
     """容器和网络保存可核对的作用域及最晚清理时间。"""
     return [
         "--label",
         "y-point.managed=tool",
         "--label",
-        f"y-point.scope={resource_scope()}",
+        f"y-point.scope={resource_scope(settings)}",
         "--label",
         f"y-point.deadline={int(time.time()) + timeout_seconds + 30}",
         *(["--label", f"y-point.mcp-run-id={mcp_run_id}"] if mcp_run_id is not None else []),
@@ -107,9 +108,10 @@ def _directory_bytes(path: Path) -> int:
     return total
 
 
-def storage_status() -> dict:
+def storage_status(settings: ScriptSandboxSettings | None = None) -> dict:
     """返回应用预算、预留和文件系统余量，避免误称为操作系统硬配额。"""
-    root = dependency_root()
+    active = settings or ScriptSandboxSettings()
+    root = dependency_root(active)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     occupied = 0
     for child in root.iterdir():
@@ -122,25 +124,31 @@ def storage_status() -> dict:
             except (OSError, ValueError, KeyError, TypeError):
                 reserved = BUILD_RESERVATION_BYTES
         occupied += max(size, reserved)
-    config = get_config()
     free = shutil.disk_usage(root).free
     return {
         "accounted_bytes": occupied,
-        "budget_bytes": config.TOOL_STORAGE_MAX_BYTES,
+        "budget_bytes": active.storage_max_bytes,
         "free_bytes": free,
-        "min_free_bytes": config.TOOL_STORAGE_MIN_FREE_BYTES,
-        "warning": occupied >= config.TOOL_STORAGE_MAX_BYTES * 0.8 or free < config.TOOL_STORAGE_MIN_FREE_BYTES,
+        "min_free_bytes": active.storage_min_free_bytes,
+        "warning": occupied >= active.storage_max_bytes * 0.8 or free < active.storage_min_free_bytes,
     }
 
 
-def mark_resource_directory(directory: Path, timeout_seconds: int, *, reserve_bytes: int = 0, mcp_run_id: str | None = None) -> None:
+def mark_resource_directory(
+    directory: Path,
+    timeout_seconds: int,
+    *,
+    reserve_bytes: int = 0,
+    mcp_run_id: str | None = None,
+    settings: ScriptSandboxSettings | None = None,
+) -> None:
     """为临时目录和待发布缓存记录清理边界，覆盖重命名后尚未提交数据库时的强杀窗口。"""
     (directory / RESOURCE_MARKER).write_text(
         json.dumps(
             {
                 "deadline": int(time.time()) + timeout_seconds + 30,
                 "reserved_bytes": reserve_bytes,
-                "scope": resource_scope(),
+                "scope": resource_scope(settings),
                 "mcp_run_id": mcp_run_id,
             },
         ),
@@ -153,20 +161,21 @@ def _acquire_workspace(
     timeout_seconds: int,
     reserve_bytes: int,
     mcp_run_id: str | None,
+    settings: ScriptSandboxSettings | None = None,
 ) -> str:
     """在共享文件锁下校验配额并创建带过期标记的工作目录。"""
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    lock_path = dependency_root() / ".capacity.lock"
+    lock_path = dependency_root(settings) / ".capacity.lock"
     lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with lock_path.open("a+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if reserve_bytes:
-            status = storage_status()
+            status = storage_status(settings)
             if status["accounted_bytes"] + reserve_bytes > status["budget_bytes"] or (status["free_bytes"] - reserve_bytes < status["min_free_bytes"]):
                 logger.warning("工具依赖存储预算或剩余容量不足，拒绝新的准备任务")
                 raise ToolStorageCapacityError("依赖存储容量不足，请联系维护者清理未引用资源或扩容")
         directory = Path(tempfile.mkdtemp(prefix=prefix, dir=root))
-        mark_resource_directory(directory, timeout_seconds, reserve_bytes=reserve_bytes, mcp_run_id=mcp_run_id)
+        mark_resource_directory(directory, timeout_seconds, reserve_bytes=reserve_bytes, mcp_run_id=mcp_run_id, settings=settings)
     return str(directory)
 
 
@@ -261,9 +270,17 @@ async def was_oom_killed(name: str) -> bool:
 
 
 @contextmanager
-def managed_workspace(root: Path, prefix: str, timeout_seconds: int, *, reserve_bytes: int = 0, mcp_run_id: str | None = None):
+def managed_workspace(
+    root: Path,
+    prefix: str,
+    timeout_seconds: int,
+    *,
+    reserve_bytes: int = 0,
+    mcp_run_id: str | None = None,
+    settings: ScriptSandboxSettings | None = None,
+):
     """在共享文件锁下预留最坏构建空间，所有退出路径清除本轮目录。"""
-    directory = _acquire_workspace(root, prefix, timeout_seconds, reserve_bytes, mcp_run_id)
+    directory = _acquire_workspace(root, prefix, timeout_seconds, reserve_bytes, mcp_run_id, settings)
     try:
         yield directory
     finally:
@@ -271,9 +288,17 @@ def managed_workspace(root: Path, prefix: str, timeout_seconds: int, *, reserve_
 
 
 @asynccontextmanager
-async def async_managed_workspace(root: Path, prefix: str, timeout_seconds: int, *, reserve_bytes: int = 0, mcp_run_id: str | None = None):
+async def async_managed_workspace(
+    root: Path,
+    prefix: str,
+    timeout_seconds: int,
+    *,
+    reserve_bytes: int = 0,
+    mcp_run_id: str | None = None,
+    settings: ScriptSandboxSettings | None = None,
+):
     """在线程中执行文件锁、容量核查与目录清理，避免阻塞异步事件循环。"""
-    directory = await asyncio.to_thread(_acquire_workspace, root, prefix, timeout_seconds, reserve_bytes, mcp_run_id)
+    directory = await asyncio.to_thread(_acquire_workspace, root, prefix, timeout_seconds, reserve_bytes, mcp_run_id, settings)
     try:
         yield directory
     finally:
@@ -284,7 +309,10 @@ async def _docker_metadata(*arguments: str, missing_ok: bool = False) -> bytes:
     """读取有界 Docker 元数据，故障向调用者报告并留待下轮重试。"""
     process = await asyncio.create_subprocess_exec("docker", *arguments, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
-        output, errors, _ = await asyncio.wait_for(asyncio.gather(read_bounded_output(process.stdout), read_bounded_output(process.stderr), process.wait()), timeout=10)
+        output, errors, _ = await asyncio.wait_for(
+            asyncio.gather(read_bounded_output(process.stdout), read_bounded_output(process.stderr), process.wait()),
+            timeout=10,
+        )
         if process.returncode:
             if missing_ok and any(marker in errors.lower() for marker in (b"no such", b"not found")):
                 return b""
@@ -296,14 +324,21 @@ async def _docker_metadata(*arguments: str, missing_ok: bool = False) -> bytes:
             await process.wait()
 
 
-def _prune_directories(referenced: set[str], active_lease: bool, scope: str, cutoff: float, active_mcp_runs: set[str]) -> int:
+def _prune_directories(
+    referenced: set[str],
+    active_lease: bool,
+    scope: str,
+    cutoff: float,
+    active_mcp_runs: set[str],
+    *,
+    settings: ScriptSandboxSettings | None = None,
+) -> int:
     """在线程中持共享文件锁删除过期目录，避免磁盘扫描和锁等待阻塞 worker 心跳。"""
+    active = settings or ScriptSandboxSettings()
     removed = 0
-    root = dependency_root()
+    root = dependency_root(active)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    sandbox_root = Path(get_config().SCRIPT_SANDBOX_STORAGE_DIR).expanduser()
-    if not sandbox_root.is_absolute():
-        sandbox_root = BASE_DIR / sandbox_root
+    sandbox_root = resolve_sandbox_root(active.storage_dir)
     with (root / ".capacity.lock").open("a+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         for parent in (root, sandbox_root):
@@ -336,11 +371,11 @@ def _prune_directories(referenced: set[str], active_lease: bool, scope: str, cut
     return removed
 
 
-async def prune_tool_resources(sessions: async_sessionmaker[AsyncSession]) -> dict:
+async def prune_tool_resources(sessions: async_sessionmaker[AsyncSession], *, settings: ScriptSandboxSettings | None = None) -> dict:
     """仅回收本部署已过期资源，保留所有历史版本引用的环境。"""
-    config = get_config()
-    cutoff = time.time() - config.TOOL_RESOURCE_GRACE_SECONDS
-    scope = resource_scope()
+    active = settings or ScriptSandboxSettings()
+    cutoff = time.time() - active.resource_grace_seconds
+    scope = resource_scope(active)
     removed = {
         "containers": 0,
         "networks": 0,
@@ -391,8 +426,8 @@ async def prune_tool_resources(sessions: async_sessionmaker[AsyncSession]) -> di
             command = ("rm", "-f", identifier) if category == "containers" else ("network", "rm", identifier)
             if await _docker_metadata(*command, missing_ok=True):
                 removed[category] += 1
-    removed["directories"] = await asyncio.to_thread(_prune_directories, referenced, building is not None, scope, cutoff, active_mcp_runs)
-    status = await asyncio.to_thread(storage_status)
+    removed["directories"] = await asyncio.to_thread(_prune_directories, referenced, building is not None, scope, cutoff, active_mcp_runs, settings=active)
+    status = await asyncio.to_thread(storage_status, active)
     if status["warning"]:
         logger.warning(
             "工具依赖存储告警：预留及占用 {} 字节，预算 {} 字节，可用 {} 字节",

@@ -149,7 +149,7 @@ async def _execute_container_script(
         "--log-driver=none",
         "--name",
         container_name,
-        *resource_labels(timeout_seconds),
+        *resource_labels(timeout_seconds, settings=active),
         "--label",
         "y-point.operation=script",
         "--interactive",
@@ -246,7 +246,11 @@ async def run_script(
     if language not in ScriptLanguage or timeout_seconds <= 0:
         raise ValueError("脚本运行配置无效")
     if args is not None:
-        if not isinstance(args, list) or len(args) > 32 or any(not isinstance(item, str) or "\x00" in item or len(item.encode("utf-8")) > 4096 for item in args):
+        if (
+            not isinstance(args, list)
+            or len(args) > 32
+            or any(not isinstance(item, str) or "\x00" in item or len(item.encode("utf-8")) > 4096 for item in args)
+        ):
             raise ValueError("脚本命令行参数无效")
     input_bytes = json.dumps(arguments, ensure_ascii=False).encode()
     if len(input_bytes) > 64 * 1024:
@@ -266,7 +270,7 @@ async def run_script(
             settings=active,
         )
     sandbox_root = resolve_sandbox_root(active.storage_dir)
-    async with async_managed_workspace(sandbox_root, "run-", timeout_seconds) as directory:
+    async with async_managed_workspace(sandbox_root, "run-", timeout_seconds, settings=active) as directory:
         filename, mount = await asyncio.to_thread(
             _prepare_script_workspace,
             directory,

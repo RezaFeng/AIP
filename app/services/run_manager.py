@@ -32,7 +32,7 @@ from app.core.enums.tool import BuiltinCapability, ToolInvocationState
 from app.core.enums.skill import SkillActivityPhase
 from app.core.enums.knowledge import KnowledgeAnswerMode
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
-from app.core.config import get_config
+from app.core.settings import ArtifactStorageSettings, RunRuntimeSettings
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
 from app.models.agent_run_event_seq import AgentRunEventSequence
@@ -174,6 +174,7 @@ async def create_run(
     require_mcp_approval: bool = False,
     max_estimated_cost: Decimal | None = None,
     cost_pricing: tuple[Decimal, Decimal, str] | None = None,
+    run_settings: RunRuntimeSettings | None = None,
 ) -> AgentRun:
     """创建运行及配置快照；省略超时和输出额度采用默认值，显式空值跟随供应商。"""
     if owner_id <= 0 or request_key is not None and (not request_key or len(request_key) > 128):
@@ -199,16 +200,16 @@ async def create_run(
         else agent_builtin_capabilities
     )
     normalized_capabilities = list(dict.fromkeys(BuiltinCapability(item).value for item in raw_capabilities))
-    config = get_config()
+    active_run = run_settings or RunRuntimeSettings()
     if model_timeout_seconds is ...:
-        model_timeout_seconds = config.AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS
-    tool_timeout_seconds = config.AGENT_DEFAULT_TOOL_TIMEOUT_SECONDS if tool_timeout_seconds is None else tool_timeout_seconds
-    if model_timeout_seconds is not None and not 1 <= model_timeout_seconds <= config.AGENT_MAX_MODEL_TIMEOUT_SECONDS:
-        raise ValueError(f"模型生成超时秒数必须在 1 到 {config.AGENT_MAX_MODEL_TIMEOUT_SECONDS} 之间")
-    if not 1 <= tool_timeout_seconds <= config.AGENT_MAX_TOOL_TIMEOUT_SECONDS:
-        raise ValueError(f"单次工具执行超时秒数必须在 1 到 {config.AGENT_MAX_TOOL_TIMEOUT_SECONDS} 之间")
+        model_timeout_seconds = active_run.agent_default_model_timeout_seconds
+    tool_timeout_seconds = active_run.agent_default_tool_timeout_seconds if tool_timeout_seconds is None else tool_timeout_seconds
+    if model_timeout_seconds is not None and not 1 <= model_timeout_seconds <= active_run.agent_max_model_timeout_seconds:
+        raise ValueError(f"模型生成超时秒数必须在 1 到 {active_run.agent_max_model_timeout_seconds} 之间")
+    if not 1 <= tool_timeout_seconds <= active_run.agent_max_tool_timeout_seconds:
+        raise ValueError(f"单次工具执行超时秒数必须在 1 到 {active_run.agent_max_tool_timeout_seconds} 之间")
     if agent_max_output_tokens is ...:
-        agent_max_output_tokens = config.AGENT_DEFAULT_MAX_OUTPUT_TOKENS
+        agent_max_output_tokens = active_run.agent_default_max_output_tokens
     if max_queue_wait_seconds is not None and not 1 <= max_queue_wait_seconds <= 86400:
         raise ValueError("排队等待秒数必须在 1 到 86400 之间")
     if type(publish_answer_artifact) is not bool:
@@ -863,7 +864,15 @@ async def _append_delivery(db: AsyncSession, run: AgentRun, final_text: str | No
     await db.flush()
 
 
-async def complete_run(db: AsyncSession, run_id: str, lease_token: str, *, checkpoint_id: str | None = None, final_text: str | None = None) -> AgentRun:
+async def complete_run(
+    db: AsyncSession,
+    run_id: str,
+    lease_token: str,
+    *,
+    checkpoint_id: str | None = None,
+    final_text: str | None = None,
+    artifact_settings: ArtifactStorageSettings | None = None,
+) -> AgentRun:
     """由持有租约的执行器在同一事务保存最终回答和完成状态。"""
     if final_text is not None and (not final_text.strip() or len(final_text) > 262144):
         raise ValueError("最终回答为空或超过长度限制")
@@ -902,7 +911,7 @@ async def complete_run(db: AsyncSession, run_id: str, lease_token: str, *, check
         )
     ).all()
     if pending:
-        retention_days = get_config().ARTIFACT_RETENTION_DAYS
+        retention_days = (artifact_settings or ArtifactStorageSettings()).retention_days
         if retention_days < 1:
             raise ValueError("文件保留天数必须大于零")
         expires_at = shanghai_now(naive=True) + timedelta(days=retention_days)

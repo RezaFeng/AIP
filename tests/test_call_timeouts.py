@@ -68,7 +68,7 @@ def test_mcp_call_deadline_covers_all_phases(monkeypatch: pytest.MonkeyPatch, mo
         await asyncio.sleep(0.05 if mode == "combined" else 0.3 if mode == name else 0)
 
     @asynccontextmanager
-    async def connection(url, token, read_timeout):
+    async def connection(url, token, read_timeout, **_kwargs):
         """模拟 MCP 传输生命周期，仅验证正式客户端入口的计时和资源清理。"""
         timeouts.append(read_timeout)
         try:
@@ -107,7 +107,7 @@ def test_mcp_call_deadline_covers_all_phases(monkeypatch: pytest.MonkeyPatch, mo
                 },
             )
 
-    async def discover(session):
+    async def discover(session, **_kwargs):
         """模拟正式调用前的工具结构复核。"""
         await phase("discover")
         return [
@@ -138,6 +138,7 @@ def test_mcp_call_deadline_covers_all_phases(monkeypatch: pytest.MonkeyPatch, mo
                 300,
                 schema,
                 result_handler=handle_result,
+                settings=get_config().to_mcp_settings(),
             )
         else:
             with pytest.raises(TimeoutError):
@@ -149,6 +150,7 @@ def test_mcp_call_deadline_covers_all_phases(monkeypatch: pytest.MonkeyPatch, mo
                     300,
                     schema,
                     result_handler=handle_result,
+                    settings=get_config().to_mcp_settings(),
                 )
         assert timeouts == [0.12] and connection_closed == [True] and session_closed == [True]
         if mode == "initialize":
@@ -165,7 +167,7 @@ def test_mcp_discovery_and_sdk_timeout_normalization(monkeypatch: pytest.MonkeyP
     closed = []
 
     @asynccontextmanager
-    async def stalled_connection(config, credentials, read_timeout):
+    async def stalled_connection(config, credentials, read_timeout, **_kwargs):
         """模拟建连阶段停滞，不启动真实网络请求。"""
         assert read_timeout == 0.03
         try:
@@ -179,7 +181,7 @@ def test_mcp_discovery_and_sdk_timeout_normalization(monkeypatch: pytest.MonkeyP
     async def exercise() -> None:
         """验证总时限及 SDK 标准超时均进入同一可操作类别。"""
         with pytest.raises(TimeoutError):
-            await mcp_tools.discover_mcp_tools({"transport": "streamable_http", "url": "https://mcp.example/mcp"})
+            await mcp_tools.discover_mcp_tools({"transport": "streamable_http", "url": "https://mcp.example/mcp"}, settings=get_config().to_mcp_settings())
         assert closed == [True]
         for error in (
             httpx.ReadTimeout("private-detail"),
@@ -210,7 +212,7 @@ def test_knowledge_api_and_agent_use_configured_timeout(monkeypatch: pytest.Monk
             stopped.append(True)
 
     @asynccontextmanager
-    async def slot(sessions, owner, run, kind, timeout):
+    async def slot(sessions, owner, run, kind, timeout, **_kwargs):
         """记录请求所用资源预算与退出，避免将固定 60 秒遗留在并发租约。"""
         leases.append(timeout)
         try:
@@ -249,6 +251,7 @@ def test_knowledge_api_and_agent_use_configured_timeout(monkeypatch: pytest.Monk
             run_id="run-id",
             owner_id=1,
             require_active=AsyncMock(return_value=SimpleNamespace(tool_timeout_seconds=1)),
+            settings=get_config().to_app_settings(),
         )
         search = knowledge_tool.knowledge_search_tool(context)
         with pytest.raises(TimeoutError):

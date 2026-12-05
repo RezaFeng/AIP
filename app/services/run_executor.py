@@ -541,7 +541,14 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                     if run is None:
                         raise PermissionError("运行不存在")
                     owner_id = run.owner_id
-            async with tool_execution_slot(self.sessions, owner_id, self.run_id, ToolLeaseKind.CALL, self.tool_timeout_seconds):
+            async with tool_execution_slot(
+                self.sessions,
+                owner_id,
+                self.run_id,
+                ToolLeaseKind.CALL,
+                self.tool_timeout_seconds,
+                settings=self.context.settings.run,
+            ):
                 token = CURRENT_TOOL_CALL_ID.set(str(uuid5(NAMESPACE_URL, f"{self.run_id}:{request.tool_call['id']}")))
                 verified_token = CURRENT_VERIFIED_TOOL.set(None)
                 try:
@@ -1949,7 +1956,14 @@ async def finalize_run(
                             for offset in range(0, len(final_text), 2048)
                         ],
                     )
-                final_result = await complete_run(db, ctx.run_id, ctx.lease_token, checkpoint_id=outcome.checkpoint_id, final_text=final_text)
+                final_result = await complete_run(
+                    db,
+                    ctx.run_id,
+                    ctx.lease_token,
+                    checkpoint_id=outcome.checkpoint_id,
+                    final_text=final_text,
+                    artifact_settings=ctx.settings.artifact,
+                )
                 _record_runtime_call(db, ctx.run, ctx.catalog_model, ctx.started, failure=None, messages=outcome.new_messages)
     await notify_run_event(ctx.run_id, redis_enabled=ctx.settings.run.redis_enabled)
     assert final_result is not None

@@ -210,7 +210,12 @@ async def _discover_saved(db: AsyncSession, item: McpConnection, actor_id: int) 
     cfg = get_config()
     try:
         async with tool_execution_slot(
-            async_sessionmaker(db.bind, expire_on_commit=False), actor_id, None, ToolLeaseKind.CALL, cfg.MCP_DISCOVERY_TIMEOUT_SECONDS
+            async_sessionmaker(db.bind, expire_on_commit=False),
+            actor_id,
+            None,
+            ToolLeaseKind.CALL,
+            cfg.MCP_DISCOVERY_TIMEOUT_SECONDS,
+            settings=cfg.to_run_runtime_settings(),
         ):
             return await discover_mcp_tools(item.config, item.encrypted_credentials, settings=cfg.to_mcp_settings())
     except ToolCapacityError as exc:

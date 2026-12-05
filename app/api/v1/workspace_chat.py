@@ -271,6 +271,8 @@ async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(ge
         body,
         settings=config.to_workspace_settings(),
         mcp_settings=config.to_mcp_settings(),
+        run_settings=config.to_run_runtime_settings(),
+        artifact_settings=config.to_artifact_settings(),
         redis_enabled=config.REDIS_ENABLED,
     )
     return api_response(code=status_code, http_code=status_code, data=data)

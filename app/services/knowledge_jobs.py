@@ -467,7 +467,7 @@ async def process_next_knowledge_job(sessions: async_sessionmaker[AsyncSession],
                         (KnowledgeJob.state == KnowledgeJobState.UPLOADED) & (eligible | superseded),
                         KnowledgeJob.state == KnowledgeJobState.CANCEL_REQUESTED,
                     ),
-                    or_(discard, preparation_owner_has_capacity(KnowledgeJob.owner_id, now)),
+                    or_(discard, preparation_owner_has_capacity(KnowledgeJob.owner_id, now, settings=active.run)),
                 )
                 .order_by(KnowledgeJob.id)
                 .limit(1),
@@ -489,7 +489,7 @@ async def process_next_knowledge_job(sessions: async_sessionmaker[AsyncSession],
             return True
         deadline = job.retry_deadline_at
         try:
-            slot = await acquire_tool_slot(db, job.owner_id, None, ToolLeaseKind.PREPARATION, KNOWLEDGE_JOB_TIMEOUT)
+            slot = await acquire_tool_slot(db, job.owner_id, None, ToolLeaseKind.PREPARATION, KNOWLEDGE_JOB_TIMEOUT, settings=active.run)
         except ToolCapacityError:
             return False
         lease, job_id = str(uuid4()), job.id

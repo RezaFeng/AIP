@@ -18,7 +18,7 @@ from app.core.enums.run import RunState
 from app.core.enums.tool import BuiltinCapability
 from app.core.enums.mcp import SessionApprovalScope
 from app.core.enums.workspace import WorkspaceCoordination, WorkspaceExecution, WorkspaceMode
-from app.core.settings import McpSettings, WorkspaceSettings
+from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings, WorkspaceSettings
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
@@ -419,6 +419,8 @@ async def _create_fallback_run(
     *,
     settings: WorkspaceSettings | None = None,
     mcp_settings: McpSettings | None = None,
+    run_settings: RunRuntimeSettings | None = None,
+    artifact_settings: ArtifactStorageSettings | None = None,
 ) -> AgentRun:
     """创建普通模型 Run，沿用会话的附件校验和内置工具审批。"""
     active = settings or WorkspaceSettings()
@@ -432,7 +434,7 @@ async def _create_fallback_run(
         raise CustomException(status_code=400, custom_code=10006, detail="模型上下文附件必须是未重复的消息附件")
     artifacts = await uploaded_artifacts(db, thread.owner_id, body.artifact_ids)
     if artifacts:
-        await check_context_files(artifacts, context_ids, model)
+        await check_context_files(artifacts, context_ids, model, settings=artifact_settings)
     has_tools = ModelCapability.TOOLS in (model.verified_capabilities or [])
     run = await create_run(
         db,
@@ -440,6 +442,7 @@ async def _create_fallback_run(
         model_id=model.id,
         input_text=body.message,
         agent_builtin_capabilities=[BuiltinCapability.CODE_EXECUTION.value] if (active.code_sandbox_enabled and has_tools) else [],
+        run_settings=run_settings,
     )
     run.ag_ui_run_id = str(body.request_id)
     if body.skill_ids:
@@ -498,6 +501,8 @@ async def _continue_workspace_turn(
     *,
     settings: WorkspaceSettings | None = None,
     mcp_settings: McpSettings | None = None,
+    run_settings: RunRuntimeSettings | None = None,
+    artifact_settings: ArtifactStorageSettings | None = None,
     redis_enabled: bool = False,
 ) -> tuple[int, dict]:
     """创建关联续跑轮次，保留已完成的阶段和匹配计划。"""
@@ -556,6 +561,8 @@ async def _continue_workspace_turn(
             body.model_copy(update=dict(message=text, artifact_ids=attachments, context_artifact_ids=context)),
             settings=settings,
             mcp_settings=mcp_settings,
+            run_settings=run_settings,
+            artifact_settings=artifact_settings,
         )
         fallback.workspace_source_ids = retries[0].workspace_source_ids
         dispatch.fallback_run_id = fallback.id
@@ -603,6 +610,8 @@ async def _continue_workspace_turn(
                 context_artifact_ids=context,
                 bounded=coordinating,
                 mcp_settings=mcp_settings,
+                run_settings=run_settings,
+                artifact_settings=artifact_settings,
             )
             new_run.workspace_step = previous.workspace_step
             new_run.workspace_predecessor_id = prior.id if prior else None
@@ -629,6 +638,8 @@ async def _dispatch_manual_turn(
     *,
     settings: WorkspaceSettings | None = None,
     mcp_settings: McpSettings | None = None,
+    run_settings: RunRuntimeSettings | None = None,
+    artifact_settings: ArtifactStorageSettings | None = None,
     redis_enabled: bool = False,
 ) -> tuple[int, dict]:
     """在指定成员模式下沿用同一派发契约写入轮次并创建成员运行。"""
@@ -685,6 +696,8 @@ async def _dispatch_manual_turn(
         bounded=False,
         skill_ids=body.skill_ids,
         mcp_settings=mcp_settings,
+        run_settings=run_settings,
+        artifact_settings=artifact_settings,
     )
     seq = await record_workspace_event(
         db,
@@ -708,6 +721,8 @@ async def dispatch_workspace_turn(
     *,
     settings: WorkspaceSettings | None = None,
     mcp_settings: McpSettings | None = None,
+    run_settings: RunRuntimeSettings | None = None,
+    artifact_settings: ArtifactStorageSettings | None = None,
     redis_enabled: bool = False,
 ) -> tuple[int, dict]:
     """先完成只读语义决策，再原子保存全部子任务和执行快照。"""
@@ -748,6 +763,8 @@ async def dispatch_workspace_turn(
             fingerprint,
             settings=active,
             mcp_settings=mcp_settings,
+            run_settings=run_settings,
+            artifact_settings=artifact_settings,
             redis_enabled=redis_enabled,
         )
     source_ids_for_continue = None
@@ -773,6 +790,8 @@ async def dispatch_workspace_turn(
                 body.resume_turn,
                 settings=active,
                 mcp_settings=mcp_settings,
+                run_settings=run_settings,
+                artifact_settings=artifact_settings,
                 redis_enabled=redis_enabled,
             )
         if len(targets) > 1:
@@ -787,6 +806,8 @@ async def dispatch_workspace_turn(
                 targets[0],
                 settings=active,
                 mcp_settings=mcp_settings,
+                run_settings=run_settings,
+                artifact_settings=artifact_settings,
                 redis_enabled=redis_enabled,
             )
         recent = await workspace_history(db, thread_id, actor.id, body.expected_version)
@@ -959,7 +980,15 @@ async def dispatch_workspace_turn(
     await initialize_workspace_budget(db, thread.id, dispatch.turn, settings=active)
     created_run_ids: list[str] = []
     if not decision.assignments:
-        run = await _create_fallback_run(db, thread, body, settings=active, mcp_settings=mcp_settings)
+        run = await _create_fallback_run(
+            db,
+            thread,
+            body,
+            settings=active,
+            mcp_settings=mcp_settings,
+            run_settings=run_settings,
+            artifact_settings=artifact_settings,
+        )
         run.workspace_source_ids = source_ids or None
         dispatch.fallback_run_id = run.id
         created_run_ids.append(run.id)
@@ -992,6 +1021,8 @@ async def dispatch_workspace_turn(
             bounded=coordinating,
             skill_ids=body.skill_ids,
             mcp_settings=mcp_settings,
+            run_settings=run_settings,
+            artifact_settings=artifact_settings,
         )
         created_run_ids.append(run.id)
         if sequential:

@@ -8,6 +8,7 @@
 import asyncio
 import json
 
+from app.core.config import get_config
 from app.db.session import AsyncSessionLocal, close_db
 from app.services.tool_resources import prune_tool_resources
 
@@ -15,7 +16,7 @@ from app.services.tool_resources import prune_tool_resources
 async def reconcile() -> dict:
     """完成资源核对，并在所有退出路径关闭数据库连接。"""
     try:
-        return await prune_tool_resources(AsyncSessionLocal)
+        return await prune_tool_resources(AsyncSessionLocal, settings=get_config().to_script_sandbox_settings())
     finally:
         await close_db()
 

@@ -490,9 +490,10 @@ async def read_knowledge_pdf_page(
     key, actor_id = artifact.storage_key, actor.id
     sessions = async_sessionmaker(db.bind, expire_on_commit=False)
     await db.rollback()
-    artifact_settings = get_config().to_artifact_settings()
+    config = get_config()
+    artifact_settings = config.to_artifact_settings()
     try:
-        async with tool_execution_slot(sessions, actor_id, None, ToolLeaseKind.CALL, 45):
+        async with tool_execution_slot(sessions, actor_id, None, ToolLeaseKind.CALL, 45, settings=config.to_run_runtime_settings()):
             content = await read_blob(artifact_root(artifact_settings), key, max_bytes=artifact_read_max_bytes(artifact_settings), settings=artifact_settings)
             image = await asyncio.wait_for(render_pdf_page_isolated(content, citation["page"]), timeout=40)
     except ToolCapacityError:
@@ -599,7 +600,7 @@ async def search_knowledge_base(
     knowledge_settings = config.to_knowledge_settings()
     try:
         timeout = knowledge_settings.search_timeout_seconds
-        async with tool_execution_slot(sessions, actor.id, None, ToolLeaseKind.CALL, timeout):
+        async with tool_execution_slot(sessions, actor.id, None, ToolLeaseKind.CALL, timeout, settings=config.to_run_runtime_settings()):
             result = await asyncio.wait_for(search_knowledge(sessions, actor.id, indices, body, settings=knowledge_settings), timeout=timeout)
     except ToolCapacityError:
         raise CustomException(status_code=429, custom_code=10005, detail="知识检索资源并发已满") from None
@@ -631,13 +632,14 @@ async def test_embedding_model(model_id: int, actor: Admin = Depends(require_adm
         model, provider = await load_embedding_model(db, model_id, verified=False)
         probed_identity = embedding_identity(model, provider)
         sessions = async_sessionmaker(db.bind, expire_on_commit=False)
-        async with tool_execution_slot(sessions, actor.id, None, ToolLeaseKind.CALL, 60):
+        config = get_config()
+        async with tool_execution_slot(sessions, actor.id, None, ToolLeaseKind.CALL, 60, settings=config.to_run_runtime_settings()):
             result = await embed_texts(
                 model,
                 provider,
                 ["知识检索验证", "文档引用核对"],
                 dimensions=None,
-                timeout_seconds=get_config().KNOWLEDGE_EMBEDDING_TIMEOUT_SECONDS,
+                timeout_seconds=config.KNOWLEDGE_EMBEDDING_TIMEOUT_SECONDS,
             )
         dimensions = len(result.vectors[0])
     except KnowledgeProcessingError as exc:

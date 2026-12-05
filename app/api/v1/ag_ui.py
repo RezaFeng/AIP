@@ -196,6 +196,7 @@ async def submit_agent_input(
         protocol_user_message_id=body.messages[-1].id,
         artifact_settings=config.to_artifact_settings(),
         mcp_settings=config.to_mcp_settings(),
+        run_settings=config.to_run_runtime_settings(),
     )
     business_run_id = run.id
     response = await build_run_stream(

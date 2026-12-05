@@ -25,6 +25,7 @@ from app.core.enums.common import Visibility
 from app.core.enums.tool import RecoveryPolicy, ScriptLanguage, ToolEffect, ToolKind
 from app.core.enums.skill import SkillFileKind
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
+from app.core.settings import ArtifactStorageSettings
 from app.models.artifact import Artifact
 from app.models.skill import Skill, SkillVersion
 from app.models.base import shanghai_now
@@ -82,7 +83,7 @@ def package_digest(files: dict) -> str:
     return hashlib.sha256(json.dumps(entries, ensure_ascii=False).encode()).hexdigest()
 
 
-async def read_resource(db: AsyncSession, owner_id: int, entry: dict) -> bytes:
+async def read_resource(db: AsyncSession, owner_id: int, entry: dict, *, settings: ArtifactStorageSettings | None = None) -> bytes:
     """仅按受控清单读取同所有者资源，核对状态、大小和摘要。"""
     item = await db.get(Artifact, entry["artifact_id"])
     if (
@@ -97,7 +98,7 @@ async def read_resource(db: AsyncSession, owner_id: int, entry: dict) -> bytes:
     ):
         raise ValueError("Skill 文件资源不可用或已变化")
     try:
-        data = await read_blob(artifact_root(), item.storage_key, max_bytes=MAX_RESOURCE_BYTES)
+        data = await read_blob(artifact_root(settings), item.storage_key, max_bytes=MAX_RESOURCE_BYTES, settings=settings)
     except (OSError, BotoCoreError, ClientError):
         raise ValueError("Skill 文件正文暂不可读，请稍后重试") from None
     if len(data) != item.byte_size or hashlib.sha256(data).hexdigest() != item.sha256:

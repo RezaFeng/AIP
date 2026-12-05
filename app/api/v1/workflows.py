@@ -293,6 +293,8 @@ async def execute_workflow(
                 f"第 {position} 步任务：\n{task}\n{instruction}\n\n用户原始需求：\n{body.input}",
                 bounded=True,
                 mcp_settings=config.to_mcp_settings(),
+                run_settings=config.to_run_runtime_settings(),
+                artifact_settings=config.to_artifact_settings(),
             )
             run.workspace_step = position
             run.workspace_predecessor_id = predecessor_id
