@@ -23,6 +23,8 @@ class McpToolProvider:
         expected_schema: dict,
         expected_read_only: bool,
         expected_annotations: dict | None,
+        expected_output_schema: dict | None = None,
+        progress_callback=None,
         session_identity: dict,
         result_handler,
     ) -> str:
@@ -36,6 +38,8 @@ class McpToolProvider:
             expected_schema,
             expected_read_only=expected_read_only,
             expected_annotations=expected_annotations,
+            expected_output_schema=expected_output_schema,
+            progress_callback=progress_callback,
             session_pool=self._sessions,
             session_identity=session_identity,
             result_handler=result_handler,

@@ -76,6 +76,7 @@ def _output(tool: UserTool, version: UserToolVersion | None = None) -> dict:
         data.update(
             {
                 "input_schema": version.input_schema,
+                "output_schema": version.output_schema,
                 "effect": version.effect,
                 "effect_source": version.effect_source or "legacy",
                 "approval_mode": version.approval_mode or ("always" if version.requires_approval else "inherit"),

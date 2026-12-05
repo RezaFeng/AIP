@@ -135,6 +135,19 @@ class ManagedMcpSession:
         """分页读取远端工具目录。"""
         return await self.session.list_tools(cursor=cursor)
 
-    async def call_tool(self, name: str, *, arguments: dict, read_timeout_seconds: timedelta | None = None):
-        """执行远端 MCP 工具调用。"""
-        return await self.session.call_tool(name, arguments=arguments, read_timeout_seconds=read_timeout_seconds)
+    async def call_tool(
+        self,
+        name: str,
+        *,
+        arguments: dict,
+        read_timeout_seconds: timedelta | None = None,
+        progress_callback=None,
+    ):
+        """执行远端 MCP 工具调用，并在提供进度回调时透传。"""
+        kwargs: dict[str, Any] = {
+            "arguments": arguments,
+            "read_timeout_seconds": read_timeout_seconds,
+        }
+        if progress_callback is not None:
+            kwargs["progress_callback"] = progress_callback
+        return await self.session.call_tool(name, **kwargs)

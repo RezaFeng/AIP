@@ -467,6 +467,7 @@ class RunEventType(StrEnum):
     MODEL_ATTEMPT_FINISHED = "model_attempt_finished"
     DELIVERY_COMPLETED = "delivery_completed"
     TOOL_STARTED = "tool_started"
+    TOOL_PROGRESS = "tool_progress"
     TOOL_COMPLETED = "tool_completed"
     TOOL_FAILED = "tool_failed"
     MEMORY_RETRIEVED = "memory_retrieved"

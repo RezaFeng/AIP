@@ -1,9 +1,6 @@
 # -*- coding: utf-8 -*-
-# @Time    : 2026-11-23 22:00:00
-# @Author  : yangyuexiong
-# @File    : run_mcp_resource.py
 
-"""仅供 Worker 回收远端 MCP 会话的加密资源凭单，不对模型或公开接口暴露。"""
+"""仅供 Worker 回收远端 MCP 会话的加密租约凭单，不对模型或公开接口暴露。"""
 
 from datetime import datetime
 from sqlalchemy import Boolean, String, Text
@@ -11,8 +8,8 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.models.base import CustomBaseModel, ShanghaiDateTime
 
 
-class RunMcpResource(CustomBaseModel):
-    __table_name__ = "run_mcp_resource"
+class RunMcpSessionLease(CustomBaseModel):
+    __table_name__ = "run_mcp_session_lease"
     __enable_auto_id__ = False
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="远端会话回收凭单 ID")

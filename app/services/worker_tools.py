@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import stat
+import time
 from collections.abc import Awaitable, Callable, Sequence
 
 from botocore.exceptions import BotoCoreError, ClientError
@@ -52,12 +53,15 @@ from app.services.attachment_text import GENERATED_CONTEXT_MEDIA_TYPES, extract_
 from app.services.call_timeouts import effective_tool_timeout
 from app.services.knowledge_tool import knowledge_search_tool
 from app.services.mcp_access import can_borrow_credentials
+from app.services.mcp_auth import assemble_headers
 from app.services.mcp_policy import tool_callability
 from app.services.mcp_provider import McpToolProvider
-from app.services.mcp_results import deliver_mcp_result
+from app.services.mcp_results import deliver_mcp_result, redact_result
 from app.services.memory_retrieval import MEMORY_TOOL_NAME, memory_search_tool, record_memory_search
 from app.services.presentation_artifacts import ArtifactSlide, render_presentation_artifact
 from app.services.private_blob_store import read_blob, using_s3
+from app.services.provider_credentials import decrypt_credentials
+from app.services.run_event_stream import notify_run_event
 from app.services.run_manager import _append_running_event
 from app.services.script_sandbox import ScriptInputRejected, run_script
 from app.services.session_approval import is_session_tool_allowed
@@ -1080,6 +1084,8 @@ class McpToolSource(_UserToolSourceBase):
                 credentials = selected_version.encrypted_credentials
                 remote_name = selected_version.mcp_tool_name
                 expected_schema = selected_version.input_schema
+                expected_output_schema = selected_version.output_schema
+                lease_token = run.lease_token
                 validate_tool_arguments(selected_version.input_schema, arguments)
             except (ToolArgumentsError, ToolNotSentError):
                 raise
@@ -1089,13 +1095,53 @@ class McpToolSource(_UserToolSourceBase):
             except Exception as exc:
                 raise ToolNotSentError("工具执行前核对失败，业务调用尚未发送") from exc
 
+            model_name = model_tool_name(selected)
+            active_call_id = CURRENT_TOOL_CALL_ID.get() or ""
+            key, sensitive_headers = decrypt_credentials(credentials)
+            progress_secrets = [
+                key,
+                *sensitive_headers.values(),
+                *(assemble_headers(config, credentials, require_key=False).values() if config.get("transport") != "stdio" else []),
+            ]
+            progress_state = {"count": 0, "last_at": 0.0}
+
+            async def on_progress(progress: float, total: float | None, message: str | None) -> None:
+                """节流并脱敏转发 MCP 远端进度通知，异常不影响主调用。"""
+                if progress_state["count"] >= 20:
+                    return
+                now_tick = time.monotonic()
+                terminal = total is not None and progress >= total
+                if progress_state["count"] > 0 and not terminal and now_tick - progress_state["last_at"] < 0.5:
+                    return
+                progress_state["count"] += 1
+                progress_state["last_at"] = now_tick
+                try:
+                    clean_message = str(redact_result(message, secrets=progress_secrets))[:256] if message is not None else None
+                    async with sessions.begin() as event_db:
+                        await _append_running_event(
+                            event_db,
+                            run.id,
+                            lease_token,
+                            RunEventType.TOOL_PROGRESS,
+                            tool_call_id=active_call_id,
+                            tool_name=model_name,
+                            details={
+                                "progress": progress,
+                                "total": total,
+                                "message": clean_message,
+                            },
+                        )
+                    await notify_run_event(run.id)
+                except Exception:
+                    return
+
             async def deliver(response):
                 """使用已确认成功的响应交付结果，不重新执行远端操作。"""
                 await _confirm_invocation_success(sessions, tool_ctx.run_id)
                 return await deliver_mcp_result(
                     response,
                     tool_ctx,
-                    tool_name=model_tool_name(selected),
+                    tool_name=model_name,
                     config=config,
                     credentials=credentials,
                 )
@@ -1111,11 +1157,13 @@ class McpToolSource(_UserToolSourceBase):
                     expected_schema=expected_schema,
                     expected_read_only=is_read_only,
                     expected_annotations=selected_version.mcp_annotations,
+                    expected_output_schema=expected_output_schema,
+                    progress_callback=on_progress,
                     result_handler=deliver,
                     session_identity={
                         "run_id": run.id,
                         "owner_id": run.owner_id,
-                        "lease_token": run.lease_token,
+                        "lease_token": lease_token,
                         "connection_id": selected_version.mcp_connection_id or f"tool:{selected.id}",
                         "config_version": selected_version.mcp_connection_version or selected_version.version,
                         "tool_id": selected.id,

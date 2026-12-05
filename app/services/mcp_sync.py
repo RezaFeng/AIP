@@ -100,6 +100,8 @@ async def connection_preview(db: AsyncSession, connection: McpConnection, remote
         if found is not None:
             if version.input_schema != found["input_schema"]:
                 changes.append("schema")
+            if version.output_schema != found.get("output_schema"):
+                changes.append("output_schema")
             if (version.mcp_annotations or {}) != (found.get("annotations") or {}):
                 changes.append("annotations")
             if version.mcp_config != connection.config or version.encrypted_credentials != connection.encrypted_credentials:

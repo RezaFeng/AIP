@@ -49,6 +49,7 @@ class UserToolVersion(CustomBaseModel):
     version: Mapped[int] = mapped_column(Integer, nullable=False, comment="版本号")
     content_hash: Mapped[str] = mapped_column(String(64), nullable=False, comment="执行定义 SHA256")
     input_schema: Mapped[dict] = mapped_column(JSON, nullable=False, comment="工具输入 JSON Schema")
+    output_schema: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="MCP 工具输出 JSON Schema")
     effect: Mapped[str] = mapped_column(String(16), nullable=False, comment="只读或外部写入")
     recovery_policy: Mapped[str] = mapped_column(String(24), nullable=False, default=RecoveryPolicy.MANUAL, comment="调用恢复策略")
     approval_mode: Mapped[str | None] = mapped_column(String(16), nullable=True, comment="工具审批覆盖，空值兼容历史布尔设置")

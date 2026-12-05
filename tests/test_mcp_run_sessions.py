@@ -578,7 +578,7 @@ def test_real_worker_routing_preserves_http_state_across_approval(tmp_path, monk
                     assert saved_approval.expires_at is None
                 # 用已经过去一年的本地计时模拟长时间人工等待，连接本身保持真实。
                 from sqlalchemy import select
-                from app.models.run_mcp_resource import RunMcpResource
+                from app.models.run_mcp_session_lease import RunMcpSessionLease
                 from app.services.mcp_sessions import cleanup_abandoned_sessions
 
                 entry = next(iter(pool.entries.values()))
@@ -589,13 +589,13 @@ def test_real_worker_routing_preserves_http_state_across_approval(tmp_path, monk
                 entry.touched -= waited
                 entry.approval_paused_at -= waited
                 async with sessions.begin() as db:
-                    receipt = await db.scalar(select(RunMcpResource))
+                    receipt = await db.scalar(select(RunMcpSessionLease))
                     receipt.expires_at = shanghai_now(naive=True) - timedelta(days=365)
                 await pool.sweep()
                 assert len(pool.entries) == 1 and len(deleted) == deletions_before_wait
                 assert await cleanup_abandoned_sessions(sessions) == 0
                 async with sessions.begin() as db:
-                    receipt = await db.scalar(select(RunMcpResource))
+                    receipt = await db.scalar(select(RunMcpSessionLease))
                     assert receipt.expires_at > shanghai_now(naive=True)
                     assert (await db.get(AgentRun, run.id)).state == "waiting_for_approval"
                     await decide_approval(db, run.id, 1, "approve")
@@ -739,7 +739,7 @@ def test_concurrent_calls_share_one_session_and_serialize_state(tmp_path, monkey
 def test_other_worker_cleans_encrypted_http_resource_without_business_replay(tmp_path, monkeypatch, mode):
     """失主会话由其他 Worker 用加密凭单 DELETE；失败节流后重试，不重新握手或执行业务。"""
     from sqlalchemy import select
-    from app.models.run_mcp_resource import RunMcpResource
+    from app.models.run_mcp_session_lease import RunMcpSessionLease
     from app.services.mcp_sessions import cleanup_abandoned_sessions
 
     async def exercise():
@@ -751,7 +751,7 @@ def test_other_worker_cleans_encrypted_http_resource_without_business_replay(tmp
             try:
                 await call(pool, run, url, schema)
                 async with sessions.begin() as db:
-                    receipt = await db.scalar(select(RunMcpResource))
+                    receipt = await db.scalar(select(RunMcpSessionLease))
                     assert receipt is not None and url not in receipt.encrypted_payload and '"session_id"' not in receipt.encrypted_payload
                     if mode == "retired":
                         receipt.retired = True
@@ -770,13 +770,13 @@ def test_other_worker_cleans_encrypted_http_resource_without_business_replay(tmp
                     monkeypatch.setattr(mcp_tools, "terminate_mcp_session", unreachable)
                     assert await cleanup_abandoned_sessions(sessions) == 0
                     async with sessions.begin() as db:
-                        pending = await db.get(RunMcpResource, receipt.id)
+                        pending = await db.get(RunMcpSessionLease, receipt.id)
                         assert pending.next_attempt_at > shanghai_now(naive=True)
                         pending.next_attempt_at = shanghai_now(naive=True) - timedelta(seconds=1)
                     monkeypatch.setattr(mcp_tools, "terminate_mcp_session", original)
                 assert await cleanup_abandoned_sessions(sessions) == 1
                 async with sessions() as db:
-                    assert await db.scalar(select(RunMcpResource)) is None
+                    assert await db.scalar(select(RunMcpSessionLease)) is None
                 assert len(deleted) == 1
                 assert sum(item.get("method") == "tools/call" for item in requests) == 1
                 assert sum(item.get("method") == "initialize" for item in requests) == 2

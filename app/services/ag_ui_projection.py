@@ -256,6 +256,19 @@ class RunProjection:
                 call_kind=details.get("call_kind"),
                 display_name=details.get("display_name"),
             )
+        elif kind == RunEventType.TOOL_PROGRESS:
+            self.emit(
+                "CUSTOM",
+                name="y-point.tool.progress",
+                value={
+                    "version": 1,
+                    "toolCallId": source.tool_call_id,
+                    "toolName": source.tool_name,
+                    "progress": details.get("progress"),
+                    "total": details.get("total"),
+                    "message": details.get("message"),
+                },
+            )
         elif kind in (RunEventType.TOOL_COMPLETED, RunEventType.TOOL_FAILED):
             status = "succeeded" if kind == RunEventType.TOOL_COMPLETED else "interrupted" if source.failure_code == RunCallFailure.RESULT_UNKNOWN else "failed"
             result = {

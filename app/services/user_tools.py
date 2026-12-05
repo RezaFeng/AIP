@@ -94,6 +94,16 @@ def validate_tool_definition(kind: str, name: str, fields: dict) -> tuple[str, s
         remote_name = fields.get("mcp_tool_name")
         if not fields.get("mcp_connection_id") or not isinstance(fields.get("mcp_config"), dict) or not isinstance(remote_name, str) or not remote_name or len(remote_name) > 128:
             raise ValueError("MCP Tool 需要有效的共享连接与远端工具名")
+        output_schema = fields.get("output_schema")
+        if output_schema is not None:
+            if not isinstance(output_schema, dict) or output_schema.get("type") != "object":
+                raise ValueError("MCP Tool 输出结构必须是对象型 JSON Schema（type: object）")
+            if len(json.dumps(output_schema, ensure_ascii=False).encode()) > MAX_SCHEMA_BYTES:
+                raise ValueError("MCP Tool 输出结构不能超过 16 KiB")
+            try:
+                Draft202012Validator.check_schema(output_schema)
+            except SchemaError as exc:
+                raise ValueError("MCP Tool 输出 JSON Schema 无效") from exc
         if fields.get("source_code") or fields.get("script_language"):
             raise ValueError("MCP Tool 不能包含脚本源码")
         if fields.get("visibility") == Visibility.PUBLIC and fields.get("encrypted_credentials") and not fields.get("share_credentials"):
@@ -132,6 +142,7 @@ def version_fields(body: dict, previous: UserToolVersion | None = None) -> dict:
     keys = (
         "requirements",
         "input_schema",
+        "output_schema",
         "script_language",
         "source_code",
         "mcp_url",

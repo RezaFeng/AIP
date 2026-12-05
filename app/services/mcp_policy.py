@@ -203,13 +203,17 @@ def prepare_mcp_effect(fields: dict, remote: dict, owner_id: int, previous: User
     from app.models.base import shanghai_now
 
     fields["input_schema"] = remote["input_schema"]
+    fields["output_schema"] = remote.get("output_schema")
     fields["mcp_annotations"] = dict(remote.get("annotations") or {})
     hint = remote.get("read_only")
     if hint is not None:
         fields["mcp_annotations"]["readOnlyHint"] = hint
     fingerprint = hashlib.sha256(
         json.dumps(
-            {key: fields.get(key) for key in ("input_schema", "mcp_annotations", "mcp_config", "mcp_url", "mcp_tool_name", "encrypted_credentials")},
+            {
+                key: fields.get(key)
+                for key in ("input_schema", "output_schema", "mcp_annotations", "mcp_config", "mcp_url", "mcp_tool_name", "encrypted_credentials")
+            },
             sort_keys=True,
             ensure_ascii=False,
         ).encode(),

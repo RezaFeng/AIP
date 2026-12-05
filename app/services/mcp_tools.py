@@ -6,13 +6,16 @@
 """通过标准 MCP HTTP 或受控 stdio 发现和调用工具。"""
 
 import asyncio
-import json
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from itertools import islice
+import json
 from urllib.parse import urlsplit
 
 import anyio
 import httpx
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError
 from loguru import logger
 from mcp import McpError
 from mcp.client.streamable_http import streamable_http_client
@@ -243,6 +246,19 @@ async def _discover_session(session: ClientSession) -> list[dict]:
                 "read_only": item.annotations.readOnlyHint if item.annotations is not None and "readOnlyHint" in item.annotations.model_fields_set else None,
                 "annotations": annotations,
             }
+            output_schema = getattr(item, "outputSchema", None)
+            if output_schema is not None:
+                if (
+                    not isinstance(output_schema, dict)
+                    or output_schema.get("type") != "object"
+                    or len(json.dumps(output_schema, ensure_ascii=False).encode()) > 16 * 1024
+                ):
+                    raise ValueError("MCP 工具输出结构无效或超限")
+                try:
+                    Draft202012Validator.check_schema(output_schema)
+                except SchemaError as exc:
+                    raise ValueError("MCP 工具输出 JSON Schema 无效") from exc
+                tool["output_schema"] = output_schema
             total_bytes += len(json.dumps(tool, ensure_ascii=False).encode()) + 2
             if len(tools) >= config.MCP_DISCOVERY_MAX_TOOLS or total_bytes > config.MCP_DISCOVERY_MAX_BYTES:
                 raise ValueError("MCP 发现工具数量或总字节超限")
@@ -304,6 +320,8 @@ async def invoke_mcp_tool(
     *,
     expected_read_only: bool = False,
     expected_annotations: dict | None = None,
+    expected_output_schema: dict | None = None,
+    progress_callback=None,
     session_pool=None,
     session_identity: dict | None = None,
     result_handler=None,
@@ -332,10 +350,17 @@ async def invoke_mcp_tool(
                 and remote["read_only"] is False
                 or expected_annotations is not None
                 and remote.get("annotations", {}) != expected_annotations
+                or expected_output_schema is not None
+                and remote.get("output_schema") != expected_output_schema
             ):
                 raise ValueError("MCP 工具结构已变化，请发布新版本")
             sent = True
-            return await session.call_tool(name, arguments=arguments, read_timeout_seconds=timedelta(seconds=timeout))
+            return await session.call_tool(
+                name,
+                arguments=arguments,
+                read_timeout_seconds=timedelta(seconds=timeout),
+                progress_callback=progress_callback,
+            )
 
         if session_pool is not None and session_identity is not None:
             response = await session_pool.invoke(
@@ -357,6 +382,42 @@ async def invoke_mcp_tool(
                     response = await operation(session)
         payload = response.model_dump(mode="json")
         if not response.isError:
+            if expected_output_schema is not None:
+                structured = payload.get("structuredContent")
+                if isinstance(structured, dict):
+                    errors = list(islice(Draft202012Validator(expected_output_schema).iter_errors(structured), 9))
+                    issues = [
+                        {
+                            "path": "/" + "/".join(str(part)[:80].replace("~", "~0").replace("/", "~1") for part in err.absolute_path)[:256],
+                            "rule": str(err.validator)[:64],
+                        }
+                        for err in errors[:8]
+                    ]
+                else:
+                    errors = []
+                    issues = [{"path": "/", "rule": "type"}]
+                if issues:
+                    if expected_read_only:
+                        raise MCPReadToolError(
+                            json.dumps(
+                                {
+                                    "error": "invalid_output_schema",
+                                    "message": "远端只读工具返回的结构化输出不符合已声明的 outputSchema，本次调用未成功。",
+                                    "retryable": True,
+                                    "issues": issues,
+                                    "truncated": len(errors) > 8,
+                                },
+                                ensure_ascii=False,
+                            )
+                        )
+                    payload = {
+                        **payload,
+                        "output_schema_valid": False,
+                        "output_schema_issues": issues,
+                        "output_schema_notice": "远端写操作已成功返回，但 structuredContent 不符合声明的 outputSchema；请核实业务结果，不要重复写操作。",
+                    }
+                else:
+                    payload = {**payload, "output_schema_valid": True}
             return await result_handler(payload)
         from app.services.mcp_results import redact_result
 

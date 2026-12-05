@@ -23,7 +23,7 @@ from uuid import uuid4
 from app.core.config import get_config
 from app.core.enums import RunState
 from app.models.agent_run import AgentRun
-from app.models.run_mcp_resource import RunMcpResource
+from app.models.run_mcp_session_lease import RunMcpSessionLease
 from app.models.base import shanghai_now
 from app.services.mcp_tools import _is_mcp_timeout, _is_session_terminated
 from app.services.run_manager import TERMINAL_STATES, RunConflictError, fail_run_mcp_session_lost
@@ -282,7 +282,7 @@ class RunMcpSessions:
                     )
                     async with self.sessions.begin() as db:
                         db.add(
-                            RunMcpResource(
+                            RunMcpSessionLease(
                                 id=resource_id,
                                 run_id=entry.run_id,
                                 encrypted_payload=_cipher().encrypt(payload.encode()).decode(),
@@ -329,9 +329,9 @@ class RunMcpSessions:
                 with suppress(Exception):
                     async with self.sessions.begin() as db:
                         if managed_session is not None and managed_session.terminated:
-                            await db.execute(delete(RunMcpResource).where(RunMcpResource.id == resource_id))
+                            await db.execute(delete(RunMcpSessionLease).where(RunMcpSessionLease.id == resource_id))
                         else:
-                            await db.execute(update(RunMcpResource).where(RunMcpResource.id == resource_id).values(retired=True))
+                            await db.execute(update(RunMcpSessionLease).where(RunMcpSessionLease.id == resource_id).values(retired=True))
 
     def pause_for_approval(self, run_id: str) -> None:
         """人工审批等待不消耗既有协议会话的空闲或累计预算。"""
@@ -427,8 +427,8 @@ class RunMcpSessions:
                 )
                 if waiting and renewed.rowcount == 1:
                     await db.execute(
-                        update(RunMcpResource)
-                        .where(RunMcpResource.run_id == run_id, RunMcpResource.retired.is_(False))
+                        update(RunMcpSessionLease)
+                        .where(RunMcpSessionLease.run_id == run_id, RunMcpSessionLease.retired.is_(False))
                         .values(expires_at=heartbeat_at + timedelta(seconds=get_config().MCP_SESSION_MAX_SECONDS))
                     )
 
@@ -467,13 +467,13 @@ async def cleanup_abandoned_sessions(sessions) -> int:
     async with sessions() as db:
         rows = (
             await db.scalars(
-                select(RunMcpResource)
-                .join(AgentRun, AgentRun.id == RunMcpResource.run_id)
+                select(RunMcpSessionLease)
+                .join(AgentRun, AgentRun.id == RunMcpSessionLease.run_id)
                 .where(
-                    RunMcpResource.next_attempt_at <= now,
+                    RunMcpSessionLease.next_attempt_at <= now,
                     or_(
-                        RunMcpResource.retired.is_(True),
-                        and_(RunMcpResource.expires_at <= now, AgentRun.mcp_owner_expires_at.is_(None)),
+                        RunMcpSessionLease.retired.is_(True),
+                        and_(RunMcpSessionLease.expires_at <= now, AgentRun.mcp_owner_expires_at.is_(None)),
                         AgentRun.state.in_(TERMINAL_STATES),
                         AgentRun.mcp_owner_expires_at <= now,
                     ),
@@ -500,10 +500,10 @@ async def cleanup_abandoned_sessions(sessions) -> int:
                     from loguru import logger
 
                     logger.warning("MCP 远端会话回收已超过重试期限 run_id={} resource_id={}", resource.run_id, resource.id)
-                await db.execute(delete(RunMcpResource).where(RunMcpResource.id == resource.id))
+                await db.execute(delete(RunMcpSessionLease).where(RunMcpSessionLease.id == resource.id))
                 cleaned += 1
             else:
-                await db.execute(update(RunMcpResource).where(RunMcpResource.id == resource.id).values(next_attempt_at=now + timedelta(seconds=60)))
+                await db.execute(update(RunMcpSessionLease).where(RunMcpSessionLease.id == resource.id).values(next_attempt_at=now + timedelta(seconds=60)))
     return cleaned
 
 

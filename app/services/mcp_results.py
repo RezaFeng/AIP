@@ -81,6 +81,8 @@ async def deliver_mcp_result(response: dict, context, *, tool_name: str, config,
         "structured_collections": {key: len(value) for key, value in list((payload.get("structuredContent") or {}).items())[:16] if isinstance(value, list)}
         if isinstance(payload.get("structuredContent"), dict)
         else {},
+        "structured_content_present": isinstance(payload.get("structuredContent"), dict),
+        **({"output_schema_valid": payload["output_schema_valid"]} if "output_schema_valid" in payload else {}),
     }
     return await deliver_large_result(
         payload,
