@@ -183,8 +183,8 @@ GET 观察流可以跨越多次审批 attempt。它还有两个命名 SSE 通知
 | 操作 | 接口与返回 |
 | --- | --- |
 | 选择成员 | `GET /api/v1/workspace/agents` 返回已启用的本人或获共享 Agent 的 ID、名称和描述。 |
-| 创建与查询 | `POST /api/v1/workspace/threads` 接收客户端 UUID 字段 `id`，重试返回原主对话。GET 同路径支持 `offset` 和 `archived`，默认返回未归档对话，每页 30 条。 |
-| 读取快照 | `GET /api/v1/workspace/threads/{id}` 返回标题、版本、`archived`、普通对话的 `model_id` 和可访问的轮次。每项给出 `turn`、`agent_id`、`session_id`、`run_id`、本次运行的 `model_id` 和状态。 |
+| 创建与查询 | `POST /api/v1/workspace/threads` 接收客户端 UUID 字段 `id`，重试返回原主对话。GET 同路径接收键集 `cursor`、`limit`（默认 30，1–100）和 `archived`，返回 `{items, next_cursor}`。 |
+| 读取快照 | `GET /api/v1/workspace/threads/{id}` 默认最多返回最近 20 轮（`limit` 范围 1–50），给出标题、版本、`archived`、普通对话 `model_id`、`page_turns`、`next_before` 与轻量轮询 `cursor`。 |
 | 分页和更新 | Web 每页读取 20 轮，API 可用 `limit` 指定 1–50 轮。使用上一页的 `next_before` 作为 `before_turn` 读取较早轮次。固定查询参数并带回 `cursor`，服务端重新投影并核验当前授权后，如页面数据相同则返回 `unchanged: true` 和游标。各页保留主对话的当前活跃轮次。 |
 | 管理 | `PUT /api/v1/workspace/threads/{id}` 接收 `expected_version` 和待更新的 `title`、`archived` 或 `model_id`。`DELETE /api/v1/workspace/threads/{id}?expected_version=…` 逻辑删除，保留正式 Run 和文件。存在未结束 Run 时须先完成或取消，再归档、删除或切换模型。 |
 | 选择模型 | `GET /api/v1/workspace/models` 返回可用的已验证文本模型、供应商及能力。线程 `model_id` 为空时优先用平台默认可用模型。 |
@@ -199,17 +199,17 @@ GET 观察流可以跨越多次审批 attempt。它还有两个命名 SSE 通知
 
 用户只选择模式并发送消息。「自动匹配」优先选择能独立交付的成员，任务包含独立职责时允许分工。「多方协作」按需求优先选择互补成员。服务端先检查本人和指定共享权限、启用状态、模型和供应商状态与已验证文本能力，再用文本模型依据问题、成员名称及职责描述匹配。路由可复用当前主对话最近的公开交付节选，并记录选中的来源 Run ID。成员在编辑页可配置工作区别名。自动匹配可使用 `@名称或别名：任务` 明确指派，遇到重名会要求明确选择。每个子任务收到本轮原始消息、所选附件，以及多人任务中的具体分工。
 
-`POST /api/v1/workspace/threads/{id}/dispatch` 接收 `mode`（`auto` 或 `collaborate`）、`request_id`（UUID）、`expected_version`、`message` 和可选的两组附件 ID。「多方协作」可用 `member_ids` 限定参与范围，并设置 `consult_all: true` 向至少两位选定成员发送同题。语义选人按授权目录分批匹配，单轮可派发的成员数量无固定上限。每轮同时最多执行两个成员任务，实际并发取决于 Worker 容量。已有相关成员但缺少其执行所需的信息时返回具体业务问题。「自动匹配」找不到合适成员时创建普通模型 Run，「多方协作」会提示无可用参与者。提交本轮的全部 Run、原始消息和版本在同一事务中完成。相同请求重试返回同一轮。
+`POST /api/v1/workspace/threads/{id}/dispatch` 接收 `mode`（`auto` 或 `collaborate`）、`request_id`（UUID）、`expected_version`、`message` 和可选的两组附件 ID。「多方协作」可用 `member_ids` 限定参与范围，并设置 `consult_all: true` 向至少两位选定成员发送同题。每轮同时最多执行两个成员任务，实际并发取决于 Worker 容量。已有相关成员但缺少其执行所需的信息时返回具体业务问题。「自动匹配」找不到合适成员时创建普通模型 Run，「多方协作」会提示无可用参与者。提交本轮的全部 Run、原始消息和版本在同一事务中完成。相同请求重试返回同一轮。
 
 在工作区发送「有什么 Agent」会记录目录查询轮次。快照在对应的 `coordination` 项返回 `catalog`，按读取时的权限列出本人和获共享的 Agent。目录查询可以在后台任务运行时完成，不创建模型 Run。停用的成员在目录中标记为「已停用」。
 
 普通对话轮次的 `agent_id` 和 `session_id` 为空。通过 `GET /api/v1/runs/{run_id}/messages` 读取回复、附件和产物，沿用 Run AG-UI 快照与流读取过程。每个 Run 记录实际使用的模型，切换模型后携带同一主对话中此前普通轮次的有界文本历史。工具能力已验证的模型自动可用内置文件工具。需要确认的读取通过 `POST /api/v1/workspace/threads/{id}/runs/{run_id}/approval` 提交 `approval_id`、`decision` 和可选的逐项 `decisions`。
 
-已选的工作区模型同时用于语义分派。返回分工未通过结构、授权候选或历史来源校验时，最多纠正重试一次，两次请求都计入整轮额度。成员仍使用各自 Agent 的模型快照。对账汇总的 `summary.reconciliation` 按原值保留指标、期间、单位、口径、数值、可选台账名和来源 Run。复核 Run 作为解释与来源保存，补证 Run 提供明确归属的新增原值时可参与复算。
+已选的工作区模型同时用于语义分派。返回分工未通过结构、授权候选或历史来源校验时，最多纠正重试一次，路由请求消耗独立的 `routing_calls` 配额，不挤占成员 `calls` 额度；所有模型调用（路由、成员、汇总）均先按估算值写入预留流水并在收到上游 `usage_metadata` 后按实结算退还差额（缺失用量或异常中断时保留保守预留）。汇总模型按块 ID 选择成员交付的原子句块，服务端逐条核验并回填完整原句，在 `summary.citations` 与 `rejected_citations` 中输出溯源结果。
 
-路由优先使用平台默认的可用且已验证文本模型，其次按模型 ID 选择。候选每 24 个一组做语义初筛，最多同时处理三组，再对入围成员作最终决策。用户消息和候选的职责摘要会发给该模型。
+路由优先使用平台默认的可用且已验证文本模型，其次按模型 ID 选择。批前先批量预载成员名称、别名、描述与已启用 Tool/Skill 摘要，超过 `ROUTING_RECALL_TOP_K`（12）时按确定性词法/BM25 相关性及精确提及保底筛选候选后单次请求模型，并将召回候选列表落盘到 `routing`。
 
-两种模式都可按任务依赖选择顺序执行。工作区快照用 `step` 表示顺序，用 `waiting_for_predecessor` 标记尚在等待的步骤。Worker 等前序 Run 完成后才领取下一步。下一步继承本轮前序步骤的最终答复，可用已获授权的内置文件工具读取前序产物。上游取消、失败或超时后，剩余依赖步骤停止并记录 `workspace_dependency_failed`。各步骤独立使用其 Agent 的模型、工具和审批。
+两种模式都可按任务依赖选择顺序执行。工作区快照用 `step` 表示顺序，用 `waiting_for_predecessor` 标记尚在等待的步骤。Worker 等前序 Run 完成后才领取下一步。前序交付和引用交付统一按目标模型 `context_window` 与估算 Token 预算进行自适应分配；首跑与续跑使用同一份边界，超预算交付按段落/句界折叠首尾并指引模型调用 `read_workspace_delivery` 按 `run_id` 分页读取完整正文。上游取消、失败或超时后，剩余依赖步骤停止并记录 `workspace_dependency_failed`。各步骤独立使用其 Agent 的模型、工具和审批。
 
 语义路由按用户期望的最终交付拆分阶段。开发一个功能可以依序匹配需求、实现、验证三个阶段。明确要求先出方案时，派发截至方案。各阶段的预期交付随路由计划保存。快照的 `uncovered` 按轮次列出当前候选无法覆盖的阶段。
 
@@ -220,7 +220,7 @@ GET 观察流可以跨越多次审批 attempt。它还有两个命名 SSE 通知
 
 ### 交付引用、汇总与成员补证
 
-- 工作区快照按轮次返回 `coordination`。汇总提供原始 Run 来源、未取得的结果与可选综合答复。撤销来源授权后，系统隐藏相应原答及依赖它的答复和文件。汇总模型出错时，仍可从原始任务卡查看获授权的交付。
+- 工作区快照按轮次返回 `coordination`。汇总提供原始 Run 来源、未取得的结果、`citations` 句子级溯源与可选综合答复。撤销来源授权后，系统隐藏相应原答、关联 `citations` 及依赖它的答复和文件。汇总模型出错时，仍可从原始任务卡查看获授权的交付。
 - 需要追查或交叉复核、且已选中两位成员时，可按路由决策启用本轮补证。支持 Tool 调用的成员可用 `request_workspace_evidence` 请求本轮另一位成员提供具体证据。每轮接受一条请求，Worker 最多追加一次补证和一次复核，并记录请求人与相关 Run ID。复核仅在补证 Run 成功后领取。
 - `POST /api/v1/workspace/threads/{id}/turns/{turn}/cancel` 停止整轮，已返回的原答仍可查看。各 Agent 的审批和单任务取消继续使用现有 Run 接口。
 - 可通过 `WORKSPACE_CHAT_DISPATCH_ENABLED=false` 停止新轮次派发，通过 `WORKSPACE_CHAT_FOLLOWUP_ENABLED=false` 关闭新轮次的补证能力。既有任务由 Worker 按其持久化决策推进。
