@@ -109,7 +109,7 @@ def test_missing_script_fields_can_be_repaired_in_same_run(tmp_path: Path, monke
 
         monkeypatch.setattr(tool_environments, "_docker_output", inspect_test_image)
         monkeypatch.setattr(worker_tools, "run_script", sandbox)
-        monkeypatch.setattr(worker_tools, "invoke_mcp_tool", remote)
+        monkeypatch.setattr("app.services.mcp_provider.invoke_mcp_tool", remote)
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)

@@ -21,13 +21,12 @@ from cryptography.fernet import Fernet
 from uuid import uuid4
 
 from app.core.config import get_config
-from app.core.enums import ApprovalState, RunState, RunRuntimeFailureReason
+from app.core.enums import RunState
 from app.models.agent_run import AgentRun
-from app.models.run_approval import RunApproval
 from app.models.run_mcp_resource import RunMcpResource
 from app.models.base import shanghai_now
 from app.services.mcp_tools import _is_mcp_timeout, _is_session_terminated
-from app.services.run_manager import TERMINAL_STATES, RunConflictError, _change_state
+from app.services.run_manager import TERMINAL_STATES, RunConflictError, fail_run_mcp_session_lost
 from app.services.tool_delivery import ToolNotSentError
 
 
@@ -265,11 +264,11 @@ class RunMcpSessions:
         """连接、SDK 及每次操作都在拥有者任务中；单次超时保留会话继续服务。"""
         pending = None
         resource_id = None
-        control = None
+        managed_session = None
         try:
             async with factory() as session:
-                control = getattr(session, "_cancel_remote", None)
-                session_id = control.get_session_id() if hasattr(control, "get_session_id") else None
+                managed_session = session
+                session_id = session.session_id
                 if session_id:
                     now = shanghai_now(naive=True)
                     resource_id = str(uuid4())
@@ -278,7 +277,7 @@ class RunMcpSessions:
                             "url": config,
                             "credentials": credentials,
                             "session_id": session_id,
-                            "protocol_version": session._protocol_version,
+                            "protocol_version": session.protocol_version,
                         }
                     )
                     async with self.sessions.begin() as db:
@@ -329,7 +328,7 @@ class RunMcpSessions:
                 # 已确认删除才丢弃凭单；数据库不可用时保留给其他 Worker，不覆盖业务结果。
                 with suppress(Exception):
                     async with self.sessions.begin() as db:
-                        if getattr(control, "terminated", False):
+                        if managed_session is not None and managed_session.terminated:
                             await db.execute(delete(RunMcpResource).where(RunMcpResource.id == resource_id))
                         else:
                             await db.execute(update(RunMcpResource).where(RunMcpResource.id == resource_id).values(retired=True))
@@ -362,7 +361,7 @@ class RunMcpSessions:
         await _stop_tasks(tasks)
 
     async def sweep(self) -> None:
-        """审批期间暂停资源计时并保活归属，持续检查撤权、连接丢失和终态。"""
+        """审批期间暂停资源计时并保活归属，批量核对 Run 状态、归属与会话超时。"""
         for run_id in list(self.lost):
             async with self.sessions.begin() as db:
                 await fail_lost_session(db, run_id)
@@ -370,30 +369,19 @@ class RunMcpSessions:
                 if run is None or run.state in TERMINAL_STATES:
                     self.lost.discard(run_id)
         run_ids = {entry.run_id for entry in self.entries.values()}
+        if not run_ids:
+            return
+        async with self.sessions() as db:
+            rows = (await db.scalars(select(AgentRun).where(AgentRun.id.in_(run_ids)))).all()
+        runs = {item.id: item for item in rows}
         for run_id in run_ids:
-            async with self.sessions() as db:
-                run = await db.get(AgentRun, run_id)
-                if run is None or run.state in TERMINAL_STATES or run.state == RunState.CANCEL_REQUESTED or run.mcp_worker_id != self.worker_id:
-                    close = True
-                else:
-                    from app.models.admin import Admin
-                    from app.models.model_catalog import ModelCatalog
-                    from app.models.provider_connection import ProviderConnection
-                    from app.services.user_tools import load_run_tools
-                    from app.services.agent_access import can_access_run_agent
-
-                    try:
-                        await load_run_tools(db, run_id, run.owner_id)
-                        user = await db.get(Admin, run.owner_id)
-                        close = user is None or user.status != 1 or user.is_deleted != 0
-                        close = close or not await can_access_run_agent(db, run.agent_id, run.owner_id)
-                        if run.model_id is not None:
-                            model = await db.get(ModelCatalog, run.model_id)
-                            provider = await db.get(ProviderConnection, model.provider_id) if model is not None else None
-                            close = close or model is None or model.status != 1 or model.is_deleted != 0
-                            close = close or provider is None or provider.status != 1 or provider.is_deleted != 0
-                    except Exception:
-                        close = True
+            run = runs.get(run_id)
+            close = (
+                run is None
+                or run.state in TERMINAL_STATES
+                or run.state == RunState.CANCEL_REQUESTED
+                or run.mcp_worker_id != self.worker_id
+            )
             if close:
                 await self.close_run(run_id, lost=True)
                 async with self.sessions.begin() as db:
@@ -529,19 +517,7 @@ async def maintain_abandoned_sessions(sessions) -> None:
 
 async def fail_lost_session(db, run_id: str, *, expired_only: bool = False) -> None:
     """会话丢失不把 Run 重新排队；已执行写操作仍保留未知结果审计。"""
-    run = await db.get(AgentRun, run_id)
-    if run is not None and run.state in {RunState.RUNNING, RunState.WAITING_FOR_APPROVAL}:
-        await _change_state(
-            db,
-            run,
-            RunState.FAILED,
-            now=shanghai_now(naive=True),
-            failure_code=RunRuntimeFailureReason.MCP_SESSION_LOST,
-            require_expired_mcp_owner=expired_only,
-        )
-        await db.execute(
-            update(RunApproval).where(RunApproval.run_id == run_id, RunApproval.state == ApprovalState.PENDING).values(state=ApprovalState.CANCELLED)
-        )
+    await fail_run_mcp_session_lost(db, run_id, expired_only=expired_only)
 
 
 async def expire_mcp_owners(db) -> int:

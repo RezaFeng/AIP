@@ -507,7 +507,7 @@ def test_public_mcp_without_credentials_can_be_invoked(tmp_path: Path, monkeypat
         }
         return '{"ok": true}'
 
-    monkeypatch.setattr("app.services.worker_tools.invoke_mcp_tool", fake_invoke)
+    monkeypatch.setattr("app.services.mcp_provider.invoke_mcp_tool", fake_invoke)
     monkeypatch.setattr(get_config(), "MCP_TRUSTED_READ_ENDPOINTS", ["https://mcp.deepwiki.com/mcp"])
 
     async def exercise() -> None:

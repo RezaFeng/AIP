@@ -390,6 +390,7 @@ def test_stdio_run_reuse_and_protocol_cleanup(tmp_path, monkeypatch, stop):
                 elif stop == "revoked":
                     async with sessions.begin() as db:
                         (await db.get(Admin, 1)).status = 0
+                        await request_cancel(db, run.id, 1)
                     await pool.sweep()
                     assert not pool.entries and processes[0].returncode is not None and len(removed) == 1
                 else:

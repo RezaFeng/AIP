@@ -128,7 +128,7 @@ def test_dynamic_graph_loads_only_matching_schemas_and_replaces_group(tmp_path, 
                 executed.append(int(remote_name.removeprefix("query_")))
                 return "查到订单"
 
-            monkeypatch.setattr("app.services.worker_tools.invoke_mcp_tool", fake_invoke)
+            monkeypatch.setattr("app.services.mcp_provider.invoke_mcp_tool", fake_invoke)
 
             model = SearchModel(
                 responses=[

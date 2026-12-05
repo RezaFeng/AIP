@@ -53,8 +53,8 @@ from app.services.call_timeouts import effective_tool_timeout
 from app.services.knowledge_tool import knowledge_search_tool
 from app.services.mcp_access import can_borrow_credentials
 from app.services.mcp_policy import tool_callability
+from app.services.mcp_provider import McpToolProvider
 from app.services.mcp_results import deliver_mcp_result
-from app.services.mcp_tools import invoke_mcp_tool
 from app.services.memory_retrieval import MEMORY_TOOL_NAME, memory_search_tool, record_memory_search
 from app.services.presentation_artifacts import ArtifactSlide, render_presentation_artifact
 from app.services.private_blob_store import read_blob, using_s3
@@ -1040,7 +1040,7 @@ class McpToolSource(_UserToolSourceBase):
 
     def _make_runner(self, source_context: ToolSourceContext, run: AgentRun, definition: UserTool, tool_name: str):
         sessions = source_context.sessions
-        mcp_sessions = source_context.mcp_sessions
+        mcp_provider = source_context.mcp_provider if source_context.mcp_provider is not None else McpToolProvider()
         tool_id = definition.id
 
         async def invoke(**arguments):
@@ -1092,17 +1092,16 @@ class McpToolSource(_UserToolSourceBase):
 
             is_read_only = selected_version.effect == ToolEffect.READ
             try:
-                return await invoke_mcp_tool(
-                    config,
-                    remote_name,
-                    arguments,
-                    credentials,
-                    timeout,
-                    expected_schema,
+                return await mcp_provider.call(
+                    config=config,
+                    tool_name=remote_name,
+                    arguments=arguments,
+                    encrypted_credentials=credentials,
+                    timeout_seconds=timeout,
+                    expected_schema=expected_schema,
                     expected_read_only=is_read_only,
                     expected_annotations=selected_version.mcp_annotations,
                     result_handler=deliver,
-                    session_pool=mcp_sessions,
                     session_identity={
                         "run_id": run.id,
                         "owner_id": run.owner_id,
@@ -1127,8 +1126,7 @@ class McpToolSource(_UserToolSourceBase):
                 ) from None
             except TimeoutError:
                 if not is_read_only:
-                    if mcp_sessions is not None:
-                        await mcp_sessions.close_run(run.id)
+                    await mcp_provider.close_run(run.id)
                     raise
                 raise MCPCallTimeoutError(
                     json.dumps(
@@ -1303,23 +1301,44 @@ def default_tool_sources() -> tuple[ToolSource, ...]:
     )
 
 
-def make_worker_tool_resolver(
-    sessions: async_sessionmaker[AsyncSession],
-    *,
-    mcp_sessions=None,
-    sources: Sequence[ToolSource] | None = None,
-) -> ToolResolver:
-    """遍历 ToolSource 注册表并解析本次 Run 获准使用的工具及其审批配置。"""
+class WorkerToolResolver:
+    """解析本次 Run 获准使用的工具并向外暴露显式的审批计时暂停契约。"""
 
-    async def resolve_tools(db: AsyncSession, run: AgentRun) -> tuple[list[BaseTool], dict[str, bool]]:
+    def __init__(
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        *,
+        mcp_provider: McpToolProvider | None = None,
+        sources: Sequence[ToolSource] | None = None,
+    ) -> None:
+        self._sessions = sessions
+        self._mcp_provider = mcp_provider
+        self._sources = sources
+
+    async def __call__(self, db: AsyncSession, run: AgentRun) -> tuple[list[BaseTool], dict[str, bool]]:
+        """遍历 ToolSource 注册表并解析本次 Run 获准使用的工具及其审批配置。"""
         model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
-        source_context = ToolSourceContext(sessions=sessions, mcp_sessions=mcp_sessions, model=model)
-        active_sources = sources if sources is not None else (*default_tool_sources(), *iter_tool_sources())
+        source_context = ToolSourceContext(sessions=self._sessions, mcp_provider=self._mcp_provider, model=model)
+        active_sources = self._sources if self._sources is not None else (*default_tool_sources(), *iter_tool_sources())
         registry = ToolRegistry()
         for source in active_sources:
             for spec in await source.specs(db, run, context=source_context):
                 registry.register(spec)
-        return await registry.resolve(db, run, sessions)
+        return await registry.resolve(db, run, self._sessions)
 
-    resolve_tools.mcp_sessions = mcp_sessions
-    return resolve_tools
+    def pause_for_approval(self, run_id: str) -> None:
+        """在进入审批挂起阶段时通知关联的 MCP 会话暂停超时计时。"""
+        if self._mcp_provider is not None:
+            self._mcp_provider.pause_for_approval(run_id)
+
+
+def make_worker_tool_resolver(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    mcp_sessions=None,
+    mcp_provider: McpToolProvider | None = None,
+    sources: Sequence[ToolSource] | None = None,
+) -> WorkerToolResolver:
+    """构造带强类型 MCP 供应器与审批暂停感知能力的工具解析器。"""
+    provider = mcp_provider if mcp_provider is not None else (McpToolProvider(mcp_sessions) if mcp_sessions is not None else None)
+    return WorkerToolResolver(sessions, mcp_provider=provider, sources=sources)

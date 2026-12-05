@@ -220,7 +220,7 @@ def test_disabling_approval_applies_to_existing_agent_next_run(tmp_path: Path, m
 
     monkeypatch.setattr("app.api.v1.tools.discover_mcp_tools", discover)
     monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "1.1.1.1")
-    monkeypatch.setattr("app.services.worker_tools.invoke_mcp_tool", invoke)
+    monkeypatch.setattr("app.services.mcp_provider.invoke_mcp_tool", invoke)
 
     async def exercise() -> None:
         """复现页面保存工具后直接返回原 Agent 继续对话的调用链。"""

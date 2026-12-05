@@ -519,7 +519,7 @@ def test_worker_uses_pinned_connection(tmp_path: Path, monkeypatch: pytest.Monke
         )
         return "工具执行成功"
 
-    monkeypatch.setattr("app.services.worker_tools.invoke_mcp_tool", invoke)
+    monkeypatch.setattr("app.services.mcp_provider.invoke_mcp_tool", invoke)
 
     class Model(FakeMessagesListChatModel):
         def bind_tools(self, tools, **kwargs):

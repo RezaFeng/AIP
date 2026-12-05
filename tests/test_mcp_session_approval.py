@@ -163,7 +163,7 @@ def local_stream(monkeypatch, calls, lost=False):
         return "操作完成"
 
     monkeypatch.setattr(endpoint, "build_run_stream", stream)
-    monkeypatch.setattr("app.services.worker_tools.invoke_mcp_tool", invoke)
+    monkeypatch.setattr("app.services.mcp_provider.invoke_mcp_tool", invoke)
     monkeypatch.setattr(get_config(), "MCP_FORCE_APPROVAL", False)
     monkeypatch.setattr(get_config(), "MCP_SESSION_ALLOW_ALL", True)
 

@@ -8,7 +8,7 @@
 import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 
 from langchain_core.tools import BaseTool
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -92,12 +92,19 @@ ToolCallAuthorizer = Callable[
 ToolResultHook = Callable[[AsyncSession, ToolContext | None, str, Any], Awaitable[None]]
 
 
+@runtime_checkable
+class ApprovalPauseAware(Protocol):
+    """标识支持在审批挂起阶段暂停底层有状态资源计时的组件。"""
+
+    def pause_for_approval(self, run_id: str) -> None: ...
+
+
 @dataclass(frozen=True, slots=True)
 class ToolSourceContext:
     """工具提供者收集本轮 ToolSpec 时的共享只读上下文。"""
 
     sessions: async_sessionmaker[AsyncSession]
-    mcp_sessions: Any = None
+    mcp_provider: Any = None
     model: ModelCatalog | None = None
 
 

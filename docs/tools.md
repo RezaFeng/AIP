@@ -538,7 +538,7 @@ AG-UI `resume.payload` 的项目扩展：
 
 常驻 Worker 为每个 Run 持有独立协议会话，隔离键包含实际用户、Run、连接、固定连接版本，以及配置/凭据的 HMAC 指纹。相同连接的不同远端函数可以复用一份状态；不同 Run 或用户不能继承。若同一 Run 的同一连接出现不一致的固定连接版本或凭据，不跨版本继承状态，须统一版本并重新发起任务。页面发现和发布预检仍使用短连接，不进入业务 Run 池。
 
-资源生命周期由 `RunMcpSessions` 统一持有。每个连接的 SDK、HTTP 任务组或 stdio 子进程在同一个拥有者任务中进入与退出；同连接的调用串行，仍逐次核对远端 Schema/注解、当前用户及 Tool/连接/凭据授权。每次调用沿用 Agent 与 MCP 单次时限的较小值，排队等待也计入时限。连接累计接收预算仍为 `MCP_RESPONSE_MAX_BYTES`，不会因下一次调用清零；空闲与累计存活、每 Run/Worker 数量上限见配置文档。
+资源生命周期由 `RunMcpSessions`（[mcp_sessions.py](../app/services/mcp_sessions.py)）统一持有，`McpToolProvider`（[mcp_provider.py](../app/services/mcp_provider.py)）和 `WorkerToolResolver`（[worker_tools.py](../app/services/worker_tools.py)）封装工具执行与审批计时暂停协议，SDK 私有取消与目录缓存适配集中由 [mcp_sdk_adapter.py](../app/services/mcp_sdk_adapter.py) 托管。`RunMcpSessions.sweep()` 仅批量校验 `AgentRun` 状态、归属与会话超时，失主收敛通过 `fail_run_mcp_session_lost`（[run_manager.py](../app/services/run_manager.py)）；用户/Agent/模型/供应商运行期间撤权统一由 `_watch_run`（[run_executor.py](../app/services/run_executor.py)）与写侧取消触发。每个连接的 SDK、HTTP 任务组或 stdio 子进程在同一个拥有者任务中进入与退出；同连接的调用串行，仍逐次核对远端 Schema/注解、当前用户及 Tool/连接/凭据授权。每次调用沿用 Agent 与 MCP 单次时限的较小值，排队等待也计入时限。连接累计接收预算仍为 `MCP_RESPONSE_MAX_BYTES`，不会因下一次调用清零；空闲与累计存活、每 Run/Worker 数量上限见配置文档。
 
 审批释放业务执行租约，但保留数据库 `mcp_worker_id` 归属和独立资源心跳。调度器仅让拥有者 Worker 恢复；其他 Worker 可继续领取其他任务。人工审批不设截止时间，`GET /api/v1/runs/{run_id}/approval` 的 `expires_at=null` 表示持续等待用户决定。等待不消耗既有会话的空闲或累计存活预算；恢复时继续计算剩余预算，不重建会话或清零已经使用的额度。首次 MCP 调用之前的审批尚无会话资源，仍可由任意 Worker 领取。Worker `--once` 退出也会清理会话，因此需要跨审批保活的部署应使用常驻模式。
 

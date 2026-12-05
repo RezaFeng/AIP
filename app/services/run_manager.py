@@ -137,7 +137,7 @@ TERMINAL_STATES = frozenset({RunState.COMPLETED, RunState.FAILED, RunState.CANCE
 ALLOWED_TRANSITIONS = {
     RunState.QUEUED: frozenset({RunState.RUNNING, RunState.CANCELLED, RunState.TIMED_OUT, RunState.FAILED}),
     RunState.RUNNING: frozenset({RunState.WAITING_FOR_APPROVAL, RunState.COMPLETED, RunState.FAILED, RunState.CANCEL_REQUESTED, RunState.TIMED_OUT}),
-    RunState.WAITING_FOR_APPROVAL: frozenset({RunState.RUNNING, RunState.CANCELLED, RunState.TIMED_OUT}),
+    RunState.WAITING_FOR_APPROVAL: frozenset({RunState.RUNNING, RunState.CANCELLED, RunState.TIMED_OUT, RunState.FAILED}),
     RunState.CANCEL_REQUESTED: frozenset({RunState.CANCELLED, RunState.FAILED, RunState.TIMED_OUT}),
 }
 
@@ -942,6 +942,25 @@ async def fail_run(db: AsyncSession, run_id: str, lease_token: str, failure_code
         checkpoint_id=checkpoint_id,
         require_lease=True,
     )
+
+
+async def fail_run_mcp_session_lost(db: AsyncSession, run_id: str, *, expired_only: bool = False) -> bool:
+    """将失去独占 MCP 会话的运行直接收口为失败，并取消挂起的审批请求。"""
+    run = await db.get(AgentRun, run_id)
+    if run is None or run.state not in {RunState.RUNNING, RunState.WAITING_FOR_APPROVAL}:
+        return False
+    await _change_state(
+        db,
+        run,
+        RunState.FAILED,
+        now=shanghai_now(naive=True),
+        failure_code=RunRuntimeFailureReason.MCP_SESSION_LOST,
+        require_expired_mcp_owner=expired_only,
+    )
+    await db.execute(
+        update(RunApproval).where(RunApproval.run_id == run_id, RunApproval.state == ApprovalState.PENDING).values(state=ApprovalState.CANCELLED)
+    )
+    return True
 
 
 async def timeout_run(db: AsyncSession, run_id: str, lease_token: str, failure_code: str = RunTimeoutReason.EXECUTION) -> AgentRun:

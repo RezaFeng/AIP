@@ -56,7 +56,7 @@ def test_approved_write_executes_once_and_keeps_delivery_state(tmp_path: Path, m
             raise ConnectionError("private upstream connection closed")
         return '{"ticket_id": "T-1"}'
 
-    monkeypatch.setattr("app.services.worker_tools.invoke_mcp_tool", invoke)
+    monkeypatch.setattr("app.services.mcp_provider.invoke_mcp_tool", invoke)
 
     async def exercise() -> None:
         """创建隔离数据库，经过申请审批、批准和检查点恢复执行。"""

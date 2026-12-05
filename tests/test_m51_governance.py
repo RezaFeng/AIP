@@ -675,7 +675,7 @@ def test_external_write_injects_idempotency_and_never_replays(tmp_path, monkeypa
             raise TimeoutError("remote result lost")
         return '{"created": true}'
 
-    monkeypatch.setattr("app.services.worker_tools.invoke_mcp_tool", remote)
+    monkeypatch.setattr("app.services.mcp_provider.invoke_mcp_tool", remote)
 
     async def exercise():
         """依次提交、审批、执行和恢复，核对实际调用次数及审计状态。"""

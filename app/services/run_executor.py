@@ -81,8 +81,10 @@ from app.models.tool import ToolInvocation
 from app.models.agent_run_message import AgentRunMessage
 from app.models.model_call_record import ModelCallRecord
 from app.models.model_catalog import ModelCatalog
+from app.models.provider_connection import ProviderConnection
 from app.models.run_approval import RunApproval
 from app.services.context_budget import ATTACHMENT_MARKER, estimate_context_budget
+from app.services.tool_registry import ApprovalPauseAware
 from app.services.prompt_assembly import UntrustedDocument, build_untrusted_context_message
 from app.services.run_execution_context import (
     AuthorizedToolsConfig,
@@ -943,8 +945,21 @@ async def _watch_run(
                     should_cancel = True
                 else:
                     user = await db.get(Admin, run.owner_id)
+                    invalid_model = False
+                    if run.model_id is not None:
+                        model = await db.get(ModelCatalog, run.model_id)
+                        provider = await db.get(ProviderConnection, model.provider_id) if model is not None else None
+                        invalid_model = (
+                            model is None
+                            or model.status != 1
+                            or model.is_deleted != 0
+                            or provider is None
+                            or provider.status != 1
+                            or provider.is_deleted != 0
+                        )
                     if (
                         user is None or user.status != 1 or user.is_deleted != 0
+                        or invalid_model
                         or not await can_access_run_agent(db, run.agent_id, run.owner_id)
                         or not await can_read_workspace_sources(db, run)
                     ):
@@ -1683,10 +1698,9 @@ async def run_loop(
             actions = _approval_actions(snapshot)
             async with ctx.sessions.begin() as db:
                 actions = await bind_actions(db, ctx.run_id, checkpoint_id, actions)
-                mcp_pool = getattr(ctx.resolve_tools, "mcp_sessions", None)
                 await create_approval_request(db, ctx.run_id, ctx.lease_token, checkpoint_id, actions)
-                if mcp_pool is not None:
-                    mcp_pool.pause_for_approval(ctx.run_id)
+                if isinstance(ctx.resolve_tools, ApprovalPauseAware):
+                    ctx.resolve_tools.pause_for_approval(ctx.run_id)
                 _record_runtime_call(db, ctx.run, ctx.catalog_model, ctx.started, failure=None, messages=new_messages)
                 paused_run = await db.get(AgentRun, ctx.run_id)
             await notify_run_event(ctx.run_id)

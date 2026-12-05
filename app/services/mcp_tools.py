@@ -7,79 +7,30 @@
 
 import asyncio
 import json
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from urllib.parse import urlsplit
 
-import httpx
 import anyio
+import httpx
 from loguru import logger
-from mcp.types import (
-    CancelledNotification,
-    CancelledNotificationParams,
-    ClientNotification,
-    ServerNotification,
-    ToolListChangedNotification,
-)
-from mcp import ClientSession as SDKClientSession, McpError
+from mcp import McpError
 from mcp.client.streamable_http import streamable_http_client
 
 from app.core.config import get_config
 from app.core.enums import McpTransport
 from app.services.mcp_auth import assemble_headers
+from app.services.mcp_sdk_adapter import (
+    CancellableClientSession,
+    ManagedMcpSession,
+    McpTransportControl,
+    bind_transport_control,
+)
 from app.services.mcp_stdio import stdio_connection
 from app.services.outbound_policy import McpEndpointDenied, async_resolve_mcp_endpoint
 from app.services.provider_credentials import decrypt_credentials
 from app.services.tool_arguments import MCPReadToolError
 from app.services.tool_delivery import ToolNotSentError, ToolNotSentTimeoutError, mark_request_not_sent
-
-
-class CancellableClientSession(SDKClientSession):
-    """适配锁定的 SDK 1.30.0：超时或取消时尽力发送准确请求 ID 的取消通知。"""
-
-    async def send_request(self, request, result_type, **kwargs):
-        """同连接由池串行执行，SDK 请求编号在调用前绑定；通知失败不覆盖原异常。"""
-        request_id = self._request_id
-        try:
-            return await super().send_request(request, result_type, **kwargs)
-        except BaseException:
-            if request.root.method == "initialize":
-                raise
-
-            async def notify_cancel():
-                """独立限时控制任务不被内外两层业务超时的重复 cancel 截断。"""
-                with anyio.CancelScope(shield=True):
-                    with anyio.move_on_after(1):
-                        try:
-                            sender = getattr(self, "_cancel_remote", None)
-                            if sender is not None:
-                                await sender(request_id, getattr(self, "_protocol_version", None))
-                            else:
-                                await self.send_notification(
-                                    ClientNotification(
-                                        CancelledNotification(
-                                            method="notifications/cancelled",
-                                            params=CancelledNotificationParams(requestId=request_id, reason="Client cancelled or timed out"),
-                                        )
-                                    )
-                                )
-                        except Exception:
-                            pass
-
-            control = asyncio.create_task(notify_cancel())
-            while not control.done():
-                try:
-                    await asyncio.shield(control)
-                except asyncio.CancelledError:
-                    continue
-            raise
-
-    async def _received_notification(self, notification: ServerNotification) -> None:
-        """收到工具目录变更通知时清空当前会话缓存，下次调用重新核对远端结构。"""
-        if isinstance(notification.root, ToolListChangedNotification):
-            self._tool_cache = None
-        await super()._received_notification(notification)
-
 
 ClientSession = CancellableClientSession
 
@@ -88,15 +39,11 @@ ClientSession = CancellableClientSession
 async def open_mcp_session(config: dict, encrypted_credentials: str | None, timeout, *, mcp_run_id: str | None = None):
     """协议连接的进入和退出由同一拥有者任务完成。"""
     connection = _mcp_connection(config, encrypted_credentials, timeout, mcp_run_id=mcp_run_id) if mcp_run_id is not None else _mcp_connection(config, encrypted_credentials, timeout)
-    async with connection as (read, write, cancel_remote):
+    async with connection as (read, write, control):
         async with ClientSession(read, write, read_timeout_seconds=timedelta(seconds=timeout)) as session:
-            session._cancel_remote = cancel_remote
-            session._tool_cache = None
+            bind_transport_control(session, control)
             initialized = await session.initialize()
-            session._protocol_version = getattr(initialized, "protocolVersion", None)
-            if cancel_remote is not None:
-                cancel_remote.protocol_version = session._protocol_version
-            yield session
+            yield ManagedMcpSession(session, control, protocol_version=getattr(initialized, "protocolVersion", None))
 
 
 class _BoundedResponseStream(httpx.AsyncByteStream):
@@ -244,10 +191,9 @@ async def _mcp_connection(config: dict, encrypted_credentials: str | None, read_
                     },
                 )
 
-            cancel_remote.get_session_id = streams[2]
-            cancel_remote.terminated = False
+            control = McpTransportControl(cancel_remote=cancel_remote, get_session_id=streams[2])
             try:
-                yield streams[0], streams[1], cancel_remote
+                yield streams[0], streams[1], control
             finally:
                 session_id = streams[2]()
                 if session_id:
@@ -259,12 +205,10 @@ async def _mcp_connection(config: dict, encrypted_credentials: str | None, read_
                                     timeout=3,
                                     headers={
                                         "Mcp-Session-Id": session_id,
-                                        **(
-                                            {"Mcp-Protocol-Version": cancel_remote.protocol_version} if getattr(cancel_remote, "protocol_version", None) else {}
-                                        ),
+                                        **({"Mcp-Protocol-Version": control.protocol_version} if control.protocol_version else {}),
                                     },
                                 )
-                                cancel_remote.terminated = response.status_code in {200, 204, 404, 405}
+                                control.terminated = response.status_code in {200, 204, 404, 405}
                             except Exception:
                                 pass
 
@@ -373,17 +317,14 @@ async def invoke_mcp_tool(
     try:
         timeout = min(timeout_seconds, get_config().MCP_CALL_TIMEOUT_SECONDS)
 
-        async def operation(session):
+        async def operation(session: ManagedMcpSession):
             """优先复用会话内已校验的工具目录，变更通知或新建会话后再重新核对。"""
             nonlocal sent
             sent = False
-            cached = getattr(session, "_tool_cache", None)
-            if cached is None:
+            if session.tool_cache is None:
                 discovered = await _discover_session(session)
-                cached = {item["name"]: item for item in discovered}
-                with suppress(AttributeError):
-                    session._tool_cache = cached
-            remote = cached.get(name)
+                session.tool_cache = {item["name"]: item for item in discovered}
+            remote = session.tool_cache.get(name)
             if (
                 remote is None
                 or remote["input_schema"] != expected_schema

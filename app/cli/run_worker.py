@@ -219,13 +219,14 @@ async def run_worker(
     async with open_async_checkpointer(checkpoint_path) as checkpointer:
         await checkpointer.setup()
     worker_id = str(uuid4()) if not once else None
+    from app.services.mcp_provider import McpToolProvider
     from app.services.mcp_sessions import RunMcpSessions, expire_mcp_owners, maintain_abandoned_sessions, cleanup_abandoned_sessions
 
     mcp_pool = RunMcpSessions(AsyncSessionLocal, worker_id or str(uuid4()))
     config = get_config()
     health_file = Path(config.WORKER_HEALTH_FILE) if config.WORKER_HEALTH_FILE and not once else None
     root = artifact_path or artifact_root()
-    resolve_tools = make_worker_tool_resolver(AsyncSessionLocal, mcp_sessions=mcp_pool)
+    resolve_tools = make_worker_tool_resolver(AsyncSessionLocal, mcp_provider=McpToolProvider(mcp_pool))
     heartbeat_task = None
     resource_task = None
     if worker_id is not None:
