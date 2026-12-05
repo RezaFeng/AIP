@@ -23,10 +23,17 @@ def tool_schemas(tools: list[BaseTool | dict] | None) -> str:
     return json.dumps([convert_to_openai_tool(tool) for tool in tools or []], ensure_ascii=False)
 
 
+def _extract_message_text(content: object) -> str:
+    """提取消息内容或结构化文本块中的纯文本，忽略缓存断点等控制字段。"""
+    if isinstance(content, list):
+        return "\n".join(block.get("text", "") for block in content if isinstance(block, dict) and block.get("type") == "text")
+    return str(content)
+
+
 def count_context_tokens(messages: list[BaseMessage], *, tools: list[BaseTool | dict] | None = None) -> int:
     """沿用 SDK 近似计数，并补齐中文正文、调用参数和工具 Schema 的保守估计。"""
     baseline = count_tokens_approximately(messages, tools=tools, use_usage_metadata_scaling=False)
-    text = tool_schemas(tools) + "".join(str(message.content) + str(getattr(message, "tool_calls", [])) for message in messages)
+    text = tool_schemas(tools) + "".join(_extract_message_text(message.content) + str(getattr(message, "tool_calls", [])) for message in messages)
     return baseline + math.ceil(sum(not character.isascii() for character in text) * 0.55)
 
 
@@ -42,18 +49,14 @@ def estimate_context_budget(messages, system_message, tools, *, context_window, 
     """为摘要前或实际发送前的完整请求生成不含正文的占用分解。"""
     current_index = next((i for i in range(len(messages) - 1, -1, -1) if isinstance(messages[i], HumanMessage)), len(messages))
     parts = {
-        "system": str(system_message.content) if system_message else "",
+        "system": _extract_message_text(system_message.content) if system_message else "",
         "tools": tool_schemas(tools),
         "history": "",
         "current_input": "",
         "attachments": "",
     }
     for index, message in enumerate(messages):
-        content = message.content
-        if isinstance(content, list):
-            text = "\n".join(block.get("text", "") for block in content if isinstance(block, dict) and block.get("type") == "text")
-        else:
-            text = str(content)
+        text = _extract_message_text(message.content)
         if index == current_index:
             user, separator, attachments = text.partition(ATTACHMENT_MARKER)
             parts["current_input"] += user

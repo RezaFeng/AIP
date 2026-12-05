@@ -45,7 +45,7 @@ Agent 会话通过 AG-UI 提交。工作区的自动匹配和多方协作通过�
 | `app/services/run_event_stream.py` | 流式文本与思考事件内存合并刷盘及 Redis Pub/Sub 唤醒订阅。 |
 | `app/services/agent_access.py` | Agent 所有者与指定用户授权检查，供会话、Run、SSE 和 worker 复用。 |
 | `app/cli/run_worker.py`、`app/services/run_dispatcher.py`、`run_executor.py`、`run_execution_context.py` | 独立 Worker 进程通过 `RunQueue`/`DatabaseRunQueue` 批量领取队列任务（配合 `SchedulingPolicy` 与 `(state, create_time, id)` 复合索引）。`run_executor.py` 按准备、检查点对账、执行循环和终态交付四阶段调度，配合 `run_execution_context.py` 中的 `RunExecutionContext`、`AuthorizedToolsConfig` 与可插拔 `PostTurnProcessor` 处理器统一收敛异常与交付规则（已知结果的工具异常转为脱敏错误 `ToolMessage` 交回模型，仅 `RESULT_UNKNOWN` 写操作与运行级冲突终止整轮）。Worker 也负责知识索引、工具环境准备等后台任务。 |
-| `app/services/runtime_adapter.py`、`prompt_assembly.py` | 配置 DeepAgents 工具、检查点线程和长会话摘要（摘要调用计入 Run 预算）；`prompt_assembly.py` 统一使用随机防逃逸边界和结构化来源元数据封装不可信外部资料。 |
+| `app/services/runtime_adapter.py`、`prompt_assembly.py` | 配置 DeepAgents 工具、检查点线程和长会话摘要（摘要调用计入 Run 预算）；`build_system_prompt` 将系统提示固定为静态前缀并复用 DeepAgents 内置 Prompt Caching 中间件，动态知识目录与外部资料经 `prompt_assembly.py` 的随机防逃逸边界封装进本轮上下文消息。 |
 | `app/services/runtime_checkpoint.py` | 打开独立的 LangGraph SQLite 或 PostgreSQL Checkpointer。 |
 | `app/services/artifact_store.py`、`message_attachments.py`、`attachment_text.py` | 私有文件存储、消息附件引用、常见文件文本提取和清理。 |
 | `app/services/tool_registry.py`、`artifact_renderers.py`、`worker_tools.py` | 统一 `ToolSource` / `ToolSpec` 元数据契约与 `ToolRegistry` 注册表，各内置及用户 Tool 来源装配，生成常见格式文件并按会话授权读写产物；单次调用经 `CURRENT_VERIFIED_TOOL` 复用已核对的工具版本快照，避免与授权阶段重复查库。 |
