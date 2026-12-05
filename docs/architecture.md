@@ -8,7 +8,7 @@
 
 管理员配置模型供应商和用户。登录用户可在 Agent Studio 配置自己的 Agent，也可通过 Playground 进入本人或获共享 Agent 的会话。工作区对话提供自动匹配、指定 Agent 和多方协作。需要重复执行固定分工时，用户可在 Workflow 目录手动编辑和发布串行步骤。
 
-Agent 会话通过 AG-UI 提交。工作区的自动匹配和多方协作通过派发接口创建轮次和成员 Run，Workflow 执行同样写入工作区轮次。独立 Worker 从数据库领取 Run，保存检查点、最终消息和可回放的公开事件。刷新或断线后，工作台通过快照和协议线游标恢复观察。
+Agent 会话通过 AG-UI 提交。工作区的自动匹配、指定 Agent 与多方协作统一通过派发接口创建轮次与 Run，Workflow 执行同样写入工作区轮次。独立 Worker 从数据库领取 Run，保存检查点、最终消息和可回放的公开事件。工作区主对话持久化领域事件并经单条多路复用 SSE 流同步所有活跃成员与汇总进展，刷新或断线后通过轻量快照与事件游标无缝恢复。
 
 | 业务环节 | 当前能力 |
 | --- | --- |
@@ -37,12 +37,12 @@ Agent 会话通过 AG-UI 提交。工作区的自动匹配和多方协作通过�
 | `app/api/v1`、`app/schemas` | HTTP 路由、认证与授权、请求校验、公开响应和 SSE 协议。 |
 | `app/api/v1/ag_ui.py` | 对话提交、审批恢复、能力查询与会话公开历史的 HTTP 入口。 |
 | `app/api/v1/agent_sessions.py`、`app/services/session_runs.py` | 会话创建/编辑/删除、模型切换、附件检查、Run 列表、统计与会话审批策略；`session_runs.py` 承载建 Run 事务供 AG-UI 与工作区编排复用，保持 `api → services → models/core` 单向依赖（由 [test_architecture_imports.py](../tests/test_architecture_imports.py) 约束）。 |
-| `app/api/v1/workspace_chat.py`、`app/api/v1/workflows.py` | 工作区线程、协作派发和历史查询，以及 Workflow 草稿、发布和执行。 |
-| `app/services/workspace_coordination.py`、`workspace_routing.py`、`workspace_budget.py`、`workspace_handoff.py`、`workspace_hooks.py`、`workspace_projection.py` | 确定性 Top-K 预召回与单次语义路由（独立路由预算并落盘召回审计），按目标模型上下文 Token 预算组装前序与引用交付（超限折叠并开放 `read_workspace_delivery` 按需分页读取），Chunk-ID 句子级校验并按原文原句回填 `citations`；`workspace_budget.py` 通过 `WorkspaceBudgetReservation` 实行估算预留与按上游实耗结算退还，`workspace_hooks.py` 挂载预算预留/结算、并发槽与失败级联策略，`workspace_projection.py` 提供默认 20 轮分页投影、轻量续跑状态探测与 O(1) 批量权限预取。 |
+| `app/api/v1/workspace_chat.py`、`app/api/v1/workflows.py` | 工作区主对话统一派发（自动/协作/指定成员）、统一审批、历史分页及单流 SSE 观察入口，以及 Workflow 草稿、发布和执行。 |
+| `app/services/workspace_coordination.py`、`workspace_routing.py`、`workspace_budget.py`、`workspace_handoff.py`、`workspace_hooks.py`、`workspace_projection.py`、`workspace_stream.py` | 确定性 Top-K 预召回与单次语义路由（独立路由预算并落盘召回审计），按目标模型上下文 Token 预算组装前序与引用交付（超限折叠并开放 `read_workspace_delivery` 按需分页读取），Chunk-ID 句子级校验并按原文原句回填 `citations`；`workspace_budget.py` 实行估算预留与实耗结算，`workspace_hooks.py` 挂载预算、并发槽、失败级联与事件落库钩子，`workspace_projection.py` 提供默认 20 轮分页投影、`event_seq` 与 O(1) 批量权限预取，`workspace_stream.py` 持久化 `WorkspaceThreadEvent` 并提供单连接多路复用主对话事件与活跃 Run 帧的 SSE 服务。 |
 | `app/api/v1/runs.py`、`app/services/platform_runs.py`、`run_model_calls.py` | Run 状态、消息、审批读取、调用与模型尝试、取消、协议快照和观察流。管理员平台列表使用受限投影，Run 详情单独校验访问权。 |
 | `app/services/model_adapter.py` | 将已启用的供应商与模型配置转换为 LangChain 聊天模型。 |
 | `app/services/run_manager.py`、`run_hooks.py` | Run 状态、幂等键、租约、消息和事件队列事务（事件序号由 `yp_agent_run_event_seq` 维护）；`run_hooks.py` 提供模型调用前预留、响应后用量结算（`ModelCallSettler`）、领取槽位检查、状态变更通知和调度阻塞谓词扩展点。 |
-| `app/services/run_event_stream.py` | 流式文本与思考事件内存合并刷盘及 Redis Pub/Sub 唤醒订阅。 |
+| `app/services/run_event_stream.py` | 流式文本与思考事件内存合并刷盘及 Redis Pub/Sub 单运行/多通道动态唤醒订阅。 |
 | `app/services/agent_access.py` | Agent 所有者与指定用户授权检查，供会话、Run、SSE 和 worker 复用。 |
 | `app/cli/run_worker.py`、`app/services/run_dispatcher.py`、`run_executor.py`、`run_execution_context.py` | 独立 Worker 进程通过 `RunQueue`/`DatabaseRunQueue` 批量领取队列任务（配合 `SchedulingPolicy` 与 `(state, create_time, id)` 复合索引）。`run_executor.py` 按准备、检查点对账、执行循环和终态交付四阶段调度，配合 `run_execution_context.py` 中的 `RunExecutionContext`、`AuthorizedToolsConfig` 与可插拔 `PostTurnProcessor` 处理器统一收敛异常与交付规则（已知结果的工具异常转为脱敏错误 `ToolMessage` 交回模型，仅 `RESULT_UNKNOWN` 写操作与运行级冲突终止整轮）。Worker 也负责知识索引、工具环境准备等后台任务。 |
 | `app/services/runtime_adapter.py`、`prompt_assembly.py` | 配置 DeepAgents 工具、检查点线程和长会话摘要（摘要调用计入 Run 预算）；`build_system_prompt` 将系统提示固定为静态前缀并复用 DeepAgents 内置 Prompt Caching 中间件，动态知识目录与外部资料经 `prompt_assembly.py` 的随机防逃逸边界封装进本轮上下文消息。 |
