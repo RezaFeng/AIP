@@ -271,7 +271,7 @@ async def remote_server(monkeypatch, *, error=False):
             if task.done():
                 await task
             await asyncio.sleep(0.01)
-    monkeypatch.setattr(mcp_tools, "validate_mcp_url", lambda url: "127.0.0.1")
+    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "127.0.0.1")
     try:
         yield f"http://127.0.0.1:{sock.getsockname()[1]}/mcp", calls
     finally:

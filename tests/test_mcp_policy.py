@@ -128,7 +128,7 @@ def test_read_confirmation_versions_sharing_and_callability(tmp_path: Path, monk
         return [remote]
 
     monkeypatch.setattr("app.api.v1.tools.discover_mcp_tools", discover)
-    monkeypatch.setattr("app.services.user_tools.validate_mcp_url", lambda url: "127.0.0.1")
+    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "127.0.0.1")
 
     async def exercise() -> None:
         """私有库中执行真实接口，保留版本历史和按使用者过滤的目录。"""
@@ -491,7 +491,7 @@ def test_official_mcp_http_protocol_preserves_delivery_evidence(monkeypatch: pyt
         self.transport = httpx.ASGITransport(app=unreliable)
 
     monkeypatch.setattr(mcp_tools._PinnedMcpTransport, "__init__", initialize_transport)
-    monkeypatch.setattr(mcp_tools, "validate_mcp_url", lambda url: "127.0.0.1")
+    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "127.0.0.1")
 
     async def exercise() -> None:
         """正式 SDK 执行发现与调用，证明预检失败和发送后断线可被区分。"""

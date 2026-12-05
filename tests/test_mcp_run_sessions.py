@@ -106,7 +106,7 @@ async def http_server(monkeypatch):
             if task.done():
                 await task
             await asyncio.sleep(0.01)
-    monkeypatch.setattr(mcp_tools, "validate_mcp_url", lambda url: "127.0.0.1")
+    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "127.0.0.1")
     try:
         yield f"http://127.0.0.1:{port}/mcp", requests, deleted, entered
     finally:
@@ -963,7 +963,7 @@ def test_session_caches_tools_list_invalidates_on_notification_and_owns_once(tmp
                     if task.done():
                         await task
                     await asyncio.sleep(0.01)
-            monkeypatch.setattr(mcp_tools, "validate_mcp_url", lambda url: "127.0.0.1")
+            monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "127.0.0.1")
             url = f"http://127.0.0.1:{port}/mcp"
             schema = (await mcp_tools.discover_mcp_tools(url))[0]["input_schema"]
             requests.clear()
@@ -1023,7 +1023,7 @@ def test_connection_stateful_config_default_and_override(monkeypatch) -> None:
     from app.schemas.mcp_connection import McpConnectionCreateIn
     from app.services.mcp_connections import connection_config, connection_output
 
-    monkeypatch.setattr("app.services.user_tools.validate_mcp_url", lambda url: "93.184.216.34")
+    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "93.184.216.34")
     created = McpConnectionCreateIn(
         name="stateless_svc",
         transport="streamable_http",

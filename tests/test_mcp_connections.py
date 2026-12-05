@@ -58,7 +58,7 @@ def test_shared_connection_api_and_revocation(tmp_path: Path, monkeypatch: pytes
             "test": PROFILE,
         },
     )
-    monkeypatch.setattr("app.services.user_tools.validate_mcp_url", lambda url: "1.1.1.1")
+    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "1.1.1.1")
     received = []
 
     async def discover(target, secret):

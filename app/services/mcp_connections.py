@@ -16,6 +16,7 @@ from app.models.mcp_connection import McpConnection
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.provider_credentials import decrypt_credentials, encrypt_credentials
 from app.services.mcp_auth import auth_config, http_credentials
+from app.services.outbound_policy import async_resolve_mcp_endpoint, resolve_mcp_endpoint
 
 
 def stdio_profiles() -> dict[str, dict]:
@@ -42,15 +43,14 @@ def stdio_profiles() -> dict[str, dict]:
     return profiles
 
 
-def connection_config(data: dict, previous: McpConnection | None = None) -> dict:
+def connection_config(data: dict, previous: McpConnection | None = None, *, validate_url: bool = True) -> dict:
     """校验互斥字段，发布不含凭据的完整传输快照。"""
-    from app.services.user_tools import validate_mcp_url
-
     stateful = bool(data["stateful"]) if "stateful" in data else bool(previous.config.get("stateful", False) if previous else False)
     if data["transport"] == McpTransport.STREAMABLE_HTTP:
         if not data.get("url") or data.get("stdio_profile") or data.get("args") or data.get("env"):
             raise ValueError("HTTP 连接需要 URL，不能填写 stdio 配置、参数或环境变量")
-        validate_mcp_url(data["url"])
+        if validate_url:
+            resolve_mcp_endpoint(data["url"])
         if (
             previous
             and previous.config["transport"] == McpTransport.STREAMABLE_HTTP
@@ -96,12 +96,12 @@ def connection_config(data: dict, previous: McpConnection | None = None) -> dict
     }
 
 
-def credentials_for(data: dict, previous: McpConnection | None = None) -> str | None:
+def credentials_for(data: dict, previous: McpConnection | None = None, *, config: dict | None = None) -> str | None:
     """凭据只加密写入；同传输的空值保留，显式清除或替换会触发撤销。"""
     if data["transport"] == McpTransport.STREAMABLE_HTTP:
-        config = connection_config(data, previous)
+        resolved_config = config if config is not None else connection_config(data, previous)
         same_transport = previous and previous.config["transport"] == McpTransport.STREAMABLE_HTTP
-        return http_credentials(data, config, previous.encrypted_credentials if same_transport else None, previous.config if same_transport else None)
+        return http_credentials(data, resolved_config, previous.encrypted_credentials if same_transport else None, previous.config if same_transport else None)
     if data.get("clear_credentials"):
         if data.get("bearer_token") or data.get("env"):
             raise ValueError("清除凭据与替换凭据不能同时提交")
@@ -111,6 +111,20 @@ def credentials_for(data: dict, previous: McpConnection | None = None) -> str | 
     if previous and previous.config["transport"] == data["transport"]:
         return previous.encrypted_credentials
     return None
+
+
+async def prepare_connection_payload(data: dict, previous: McpConnection | None = None) -> tuple[dict, str | None]:
+    """在持有数据库行锁之外执行单次异步出站 DNS 校验并构造连接配置与密文凭据。"""
+    config = connection_config(data, previous, validate_url=False)
+    if config["transport"] == McpTransport.STREAMABLE_HTTP:
+        await async_resolve_mcp_endpoint(data["url"])
+    secret = credentials_for(data, previous, config=config)
+    _, env = decrypt_credentials(secret)
+    if config["transport"] == McpTransport.STREAMABLE_HTTP and env:
+        config["sensitive_header_names"] = sorted(env)
+    if config["transport"] == McpTransport.STDIO and env and not set(env) <= set(config.get("env_keys", [])):
+        raise ValueError("当前凭据不适用于新启动配置，请替换或清除凭据")
+    return config, secret
 
 
 def connection_output(item: McpConnection) -> dict:

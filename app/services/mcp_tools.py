@@ -27,7 +27,7 @@ from mcp.client.streamable_http import streamable_http_client
 from app.core.config import get_config
 from app.core.enums import McpTransport, ToolResultDelivery
 from app.services.mcp_stdio import stdio_connection
-from app.services.user_tools import McpEndpointDenied, validate_mcp_url
+from app.services.outbound_policy import McpEndpointDenied, async_resolve_mcp_endpoint
 from app.services.provider_credentials import decrypt_credentials
 from app.services.tool_arguments import MCPReadToolError
 from app.services.tool_delivery import ToolNotSentError, ToolNotSentTimeoutError, mark_request_not_sent
@@ -187,7 +187,7 @@ async def _mcp_http_client(url: str | dict, bearer_token: str | None, read_timeo
         url = url["url"]
     else:
         headers = {"Authorization": f"Bearer {bearer_token}"} if bearer_token else {}
-    address = await asyncio.to_thread(validate_mcp_url, url)
+    address = await async_resolve_mcp_endpoint(url)
     parts = urlsplit(url)
     async with httpx.AsyncClient(
         headers={**headers, "Accept-Encoding": "identity"},

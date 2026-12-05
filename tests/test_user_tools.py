@@ -1122,7 +1122,7 @@ def test_mcp_modern_client_lifecycle_and_timeout(monkeypatch: pytest.MonkeyPatch
         seen.append(http_client)
         yield "read", "write", lambda: None
 
-    monkeypatch.setattr(mcp_tools, "validate_mcp_url", lambda url: "1.1.1.1")
+    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "1.1.1.1")
     monkeypatch.setattr(mcp_tools, "streamable_http_client", fake_stream)
 
     async def exercise() -> None:

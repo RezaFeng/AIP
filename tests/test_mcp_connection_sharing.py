@@ -50,7 +50,7 @@ def test_connection_selection_sharing_revocation_and_upgrade(tmp_path: Path, mon
             },
         },
     )
-    monkeypatch.setattr("app.services.user_tools.validate_mcp_url", lambda url: "127.0.0.1")
+    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url: "127.0.0.1")
     definitions = [
         {
             "name": f"search_{index}",

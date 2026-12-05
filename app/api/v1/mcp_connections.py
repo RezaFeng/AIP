@@ -25,15 +25,14 @@ from app.schemas.mcp_connection import McpConnectionCreateIn, McpConnectionUpdat
 from app.services.identity import audit
 from app.services.mcp_connections import (
     cancel_connection_runs,
-    connection_config,
     connection_output,
-    credentials_for,
     owned_connection,
+    prepare_connection_payload,
     stdio_profiles,
 )
 from app.services.mcp_tools import discover_mcp_tools
+from app.services.outbound_policy import McpEndpointDenied
 from app.services.tool_execution import ToolCapacityError, tool_execution_slot
-from app.services.user_tools import McpEndpointDenied
 
 router = APIRouter(prefix="/mcp-connections", tags=["mcp-connections"])
 
@@ -80,14 +79,7 @@ async def create_connection(body: McpConnectionCreateIn, actor: Admin = Depends(
     data = body.model_dump(exclude_none=True, exclude_unset=True)
     data.setdefault("transport", body.transport)
     try:
-        config = connection_config(data)
-        secret = credentials_for(data)
-        if config["transport"] == "streamable_http":
-            from app.services.provider_credentials import decrypt_credentials
-
-            _, headers = decrypt_credentials(secret)
-            if headers:
-                config["sensitive_header_names"] = sorted(headers)
+        config, secret = await prepare_connection_payload(data)
     except McpEndpointDenied as exc:
         logger.warning("MCP 出站拒绝 owner_id={} reason={}", actor.id, str(exc))
         raise CustomException(status_code=400, custom_code=10005, detail=str(exc)) from exc
@@ -122,27 +114,21 @@ async def update_connection(
     db: AsyncSession = Depends(get_db_session),
 ):
     """普通更新保留旧工具快照，凭据轮换及权限收紧立即影响已有运行。"""
-    item = await owned_connection(db, connection_id, actor.id, lock=True)
-    if item.version != body.expected_version:
+    preview = await owned_connection(db, connection_id, actor.id, lock=False)
+    if preview.version != body.expected_version:
         raise CustomException(status_code=409, custom_code=10005, detail="MCP 连接版本已变化，请刷新后重试")
     data = body.model_dump(exclude_none=True, exclude_unset=True)
     data.setdefault("transport", body.transport)
     try:
-        config = connection_config(data, item)
-        secret = credentials_for(data, item)
-        # 保留凭据时仍需按新配置核对环境变量白名单。
-        from app.services.provider_credentials import decrypt_credentials
-
-        _, env = decrypt_credentials(secret)
-        if config["transport"] == "streamable_http" and env:
-            config["sensitive_header_names"] = sorted(env)
-        if config["transport"] == "stdio" and env and not set(env) <= set(config.get("env_keys", [])):
-            raise ValueError("当前凭据不适用于新启动配置，请替换或清除凭据")
+        config, secret = await prepare_connection_payload(data, preview)
     except McpEndpointDenied as exc:
-        logger.warning("MCP 出站拒绝 owner_id={} connection_id={} reason={}", item.owner_id, item.id, str(exc))
+        logger.warning("MCP 出站拒绝 owner_id={} connection_id={} reason={}", preview.owner_id, preview.id, str(exc))
         raise CustomException(status_code=400, custom_code=10005, detail=str(exc)) from exc
     except ValueError as exc:
         raise CustomException(status_code=400, custom_code=10005, detail=str(exc)) from exc
+    item = await owned_connection(db, connection_id, actor.id, lock=True)
+    if item.version != body.expected_version:
+        raise CustomException(status_code=409, custom_code=10005, detail="MCP 连接版本已变化，请刷新后重试")
     rotated = secret != item.encrypted_credentials
     scope_changed = any(config.get(key) != item.config.get(key) for key in ("auth_type", "api_key_header", "headers"))
     # 旧 HTTP 配置升级为显式 none/bearer 不改变数据范围。
