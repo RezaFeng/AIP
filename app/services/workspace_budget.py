@@ -11,7 +11,7 @@ from uuid import uuid4
 from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_config
+from app.core.settings import WorkspaceSettings
 from app.models.model_catalog import ModelCatalog
 from app.models.workspace_thread import WorkspaceBudgetReservation, WorkspaceThread, WorkspaceTurnBudget
 
@@ -48,7 +48,14 @@ def extract_message_usage(message: object) -> tuple[int | None, int | None, int 
     return total, valid_input, valid_output
 
 
-async def initialize_workspace_budget(db: AsyncSession, thread_id: str, turn: int, *, before_claim: bool = False) -> bool:
+async def initialize_workspace_budget(
+    db: AsyncSession,
+    thread_id: str,
+    turn: int,
+    *,
+    before_claim: bool = False,
+    settings: WorkspaceSettings | None = None,
+) -> bool:
     """持有主对话写锁时初始化预算，路由阶段先校验当前版本再锁定。"""
     if before_claim:
         locked = await db.execute(
@@ -60,16 +67,16 @@ async def initialize_workspace_budget(db: AsyncSession, thread_id: str, turn: in
         if not locked.rowcount:
             return False
     if await db.get(WorkspaceTurnBudget, (thread_id, turn)) is None:
-        config = get_config()
+        active = settings or WorkspaceSettings()
         db.add(
             WorkspaceTurnBudget(
                 thread_id=thread_id,
                 turn=turn,
-                max_calls=config.WORKSPACE_CHAT_MAX_MODEL_CALLS,
-                max_routing_calls=config.WORKSPACE_CHAT_MAX_ROUTING_CALLS,
-                max_tokens=config.WORKSPACE_CHAT_MAX_RESERVED_TOKENS,
-                max_cost=config.WORKSPACE_CHAT_MAX_RESERVED_COST,
-                currency=config.WORKSPACE_CHAT_BUDGET_CURRENCY,
+                max_calls=active.max_model_calls,
+                max_routing_calls=active.max_routing_calls,
+                max_tokens=active.max_reserved_tokens,
+                max_cost=active.max_reserved_cost,
+                currency=active.budget_currency,
             ),
         )
         await db.flush()
@@ -82,12 +89,13 @@ def _estimate_reservation_usage(
     *,
     estimated_input_tokens: int | None,
     max_output_tokens: int | None,
+    default_max_output_tokens: int | None = None,
 ) -> tuple[int, Decimal]:
     """按输入估算值与输出上限预留合理额度，缺失估算与窗口时回退保守失败。"""
     window = model.context_window if model is not None else None
     if not window and estimated_input_tokens is None and (budget.max_tokens is not None or budget.max_cost is not None):
         raise WorkspaceBudgetExceeded("模型缺少可用于整轮预算的上下文窗口")
-    default_out = get_config().AGENT_DEFAULT_MAX_OUTPUT_TOKENS
+    default_out = default_max_output_tokens if default_max_output_tokens is not None else WorkspaceSettings().default_max_output_tokens
     raw_output = max_output_tokens if max_output_tokens is not None and max_output_tokens > 0 else default_out
     est_output = min(raw_output, window) if window else raw_output
     if estimated_input_tokens is not None and estimated_input_tokens >= 0:
@@ -121,6 +129,7 @@ async def reserve_workspace_model(
     run_id: str | None = None,
     reservation_id: str | None = None,
     call_scope: str | None = None,
+    default_max_output_tokens: int | None = None,
 ) -> str | None:
     """按估算上界预留额度并写入待结算流水，返回用于后续结算退还的流水 ID。"""
     budget = await db.get(WorkspaceTurnBudget, identity)
@@ -133,6 +142,7 @@ async def reserve_workspace_model(
         model,
         estimated_input_tokens=estimated_input_tokens,
         max_output_tokens=max_output_tokens,
+        default_max_output_tokens=default_max_output_tokens,
     )
     reserved_cost = WorkspaceTurnBudget.reserved_cost + cost
     if db.bind.dialect.name == "sqlite":

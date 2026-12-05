@@ -88,7 +88,7 @@ def test_hybrid_tool_search_and_keyword_fallback(tmp_path, monkeypatch, use_http
         url = urlsplit(endpoint)
         assert url.scheme == "http" and url.hostname == "127.0.0.1" and not url.username
 
-    async def embed(model, provider, texts, *, dimensions):
+    async def embed(model, provider, texts, *, dimensions, **_kwargs):
         """按输入控制相似性与故障。"""
         assert dimensions == 2
         if texts == [TITLE]:
@@ -103,18 +103,27 @@ def test_hybrid_tool_search_and_keyword_fallback(tmp_path, monkeypatch, use_http
                 monkeypatch.setattr(memory_embeddings, "embed_texts", embed)
             memory_id = await create_memory(client, headers, TITLE, FACT)
             other_id = await create_memory(client, headers, "发布日志", "每次上线后的经验总结要归档。")
-            assert not await memory_embeddings.process_next_memory_embedding(sessions)
+            assert not await memory_embeddings.process_next_memory_embedding(sessions, settings=get_config().to_knowledge_settings())
             await set_preferences(client, headers, extract=False)
             checkpoint = tmp_path / "hybrid.db"
 
             async def search(text):
                 """观察本轮显式记忆工具返回。"""
-                _, observed = await _query(client, headers, sessions, checkpoint, RUN_PATH, "请查询个人记忆", tool_query=text)
+                _, observed = await _query(
+                    client,
+                    headers,
+                    sessions,
+                    checkpoint,
+                    RUN_PATH,
+                    "请查询个人记忆",
+                    tool_query=text,
+                    settings=get_config().to_app_settings(),
+                )
                 return observed[0]
 
             assert (await search("惯用版式")) == NO_MATCH_RESULT
-            assert await memory_embeddings.process_next_memory_embedding(sessions)
-            assert await memory_embeddings.process_next_memory_embedding(sessions)
+            assert await memory_embeddings.process_next_memory_embedding(sessions, settings=get_config().to_knowledge_settings())
+            assert await memory_embeddings.process_next_memory_embedding(sessions, settings=get_config().to_knowledge_settings())
             assert (await _stored_vector(sessions, memory_id)) == ([1, 0], 1)
             assert [hit["id"] for hit in (await search("惯用版式"))["hits"]] == [memory_id]
             assert {hit["id"] for hit in (await search(PARAPHRASE))["hits"]} == {memory_id, other_id}
@@ -146,7 +155,7 @@ def test_hybrid_auto_injection_threshold_and_revocation(tmp_path, monkeypatch):
             delivered = []
             revoke = False
 
-            async def embed(model, provider, texts, *, dimensions):
+            async def embed(model, provider, texts, *, dimensions, **_kwargs):
                 """为近似主题返回低于自动注入门槛的向量。"""
                 if revoke:
                     await set_preferences(client, headers, use=False)
@@ -164,8 +173,8 @@ def test_hybrid_auto_injection_threshold_and_revocation(tmp_path, monkeypatch):
                     return ChatResult(generations=[ChatGeneration(message=AIMessage(content="完成。"))])
 
             monkeypatch.setattr(memory_embeddings, "embed_texts", embed)
-            assert await memory_embeddings.process_next_memory_embedding(sessions)
-            assert await memory_embeddings.process_next_memory_embedding(sessions)
+            assert await memory_embeddings.process_next_memory_embedding(sessions, settings=get_config().to_knowledge_settings())
+            assert await memory_embeddings.process_next_memory_embedding(sessions, settings=get_config().to_knowledge_settings())
             for question in (PARAPHRASE, NEARBY, PARTIAL_TITLE, PARAPHRASE):
                 await complete_turn(
                     client,
@@ -175,6 +184,7 @@ def test_hybrid_auto_injection_threshold_and_revocation(tmp_path, monkeypatch):
                     f"{SESSION_ROOT}/{target_session}/runs",
                     question,
                     ProbeModel(responses=[]),
+                    settings=get_config().to_app_settings(),
                 )
                 revoke = len(delivered) == 3
             assert delivered == [True, False, False, False]
@@ -193,7 +203,7 @@ def test_stale_embedding_result_cannot_publish_over_a_correction(tmp_path, monke
             started = asyncio.Event()
             release = asyncio.Event()
 
-            async def embed(model, provider, texts, *, dimensions):
+            async def embed(model, provider, texts, *, dimensions, **_kwargs):
                 """旧版本等待更正，新版本响应另一向量。"""
                 if FACT in texts[0]:
                     started.set()
@@ -203,16 +213,18 @@ def test_stale_embedding_result_cannot_publish_over_a_correction(tmp_path, monke
 
             monkeypatch.setattr(memory_embeddings, "embed_texts", embed)
             async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
-                old = tasks.create_task(memory_embeddings.process_next_memory_embedding(sessions))
+                old = tasks.create_task(
+                    memory_embeddings.process_next_memory_embedding(sessions, settings=get_config().to_knowledge_settings())
+                )
                 await started.wait()
-                assert not await memory_embeddings.process_next_memory_embedding(sessions)
+                assert not await memory_embeddings.process_next_memory_embedding(sessions, settings=get_config().to_knowledge_settings())
                 response = await client.put(
                     f"{MEMORIES}/{memory_id}",
                     headers=headers,
                     json=dict(title=TITLE, memory_text="使用四个分栏", expected_version=1),
                 )
                 assert response.status_code == 200, response.text
-                assert await memory_embeddings.process_next_memory_embedding(sessions)
+                assert await memory_embeddings.process_next_memory_embedding(sessions, settings=get_config().to_knowledge_settings())
                 release.set()
             assert not old.result()
             assert (await _stored_vector(sessions, memory_id)) == ([0, 1], 2)
@@ -248,18 +260,18 @@ def test_live_memory_injection_quality(tmp_path, monkeypatch):
     async def exercise():
         """只从当前配置库读取模型连接，所有样本、Run、租约和事件使用临时数据库。"""
         async with AsyncSessionLocal() as db:
-            target = await memory_embeddings.memory_embedding_model(db)
+            target = await memory_embeddings.memory_embedding_model(db, settings=get_config().to_knowledge_settings())
         assert target is not None, "请先配置并验证 MEMORY_EMBEDDING_MODEL_ID"
         timings = []
 
-        async def live_target(db):
+        async def live_target(db, **_kwargs):
             """在隔离库流程中复用只读加载的目标连接和向量空间。"""
             return target
 
         monkeypatch.setattr(memory_embeddings, "memory_embedding_model", live_target)
         monkeypatch.setattr(memory_retrieval, "memory_embedding_model", live_target)
 
-        async def live_embed(model, provider, texts, *, dimensions):
+        async def live_embed(model, provider, texts, *, dimensions, **_kwargs):
             """向实际供应商提交本次虚构样本并记录请求耗时，包含超时退出。"""
             start = perf_counter()
             completed = False
@@ -284,13 +296,21 @@ def test_live_memory_injection_quality(tmp_path, monkeypatch):
                 assert await process_next_memory_job(sessions, resolve_model=resolve)
             await set_preferences(client, headers)
             for _ in facts:
-                assert await memory_embeddings.process_next_memory_embedding(sessions), "固定样本向量未就绪"
+                assert await memory_embeddings.process_next_memory_embedding(sessions, settings=get_config().to_knowledge_settings()), "固定样本向量未就绪"
             controls = [(f"请按我的{title}写一份草稿。", title) for title, _ in facts]
             results = []
             for query, expected in (*paraphrases, *nearby_tasks, *controls):
                 session = (await client.post(SESSION_ROOT, headers=headers, json=dict(title="独立样本"))).json()["data"]["id"]
                 timings.clear()
-                run_id = await complete_turn(client, headers, sessions, checkpoint, f"{SESSION_ROOT}/{session}/runs", query)
+                run_id = await complete_turn(
+                    client,
+                    headers,
+                    sessions,
+                    checkpoint,
+                    f"{SESSION_ROOT}/{session}/runs",
+                    query,
+                    settings=get_config().to_app_settings(),
+                )
                 response = await client.get(f"/api/v1/runs/{run_id}/memory-retrievals", headers=headers)
                 assert response.status_code == 200
                 titles = [ref["title"] for event in response.json()["data"] for ref in event["references"]]

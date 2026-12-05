@@ -20,10 +20,10 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums.model import ModelCapability
 from app.core.enums.workspace import WorkspaceExecution, WorkspaceMode
+from app.core.settings import WorkspaceSettings
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.services.context_budget import estimate_text_tokens
@@ -293,9 +293,16 @@ def degraded_workspace_name_match(message: str, members: list[dict]) -> Decision
     return None
 
 
-async def workspace_text_models(db: AsyncSession, model_id: int | None = None, *, lock: bool = False) -> list[tuple[ModelCatalog, ProviderConnection]]:
+async def workspace_text_models(
+    db: AsyncSession,
+    model_id: int | None = None,
+    *,
+    lock: bool = False,
+    default_max_output_tokens: int | None = None,
+) -> list[tuple[ModelCatalog, ProviderConnection]]:
     """按默认优先顺序读取能用于普通对话的已验证文本模型。"""
-    minimum_window = get_config().AGENT_DEFAULT_MAX_OUTPUT_TOKENS + CONTEXT_OVERHEAD_TOKENS + MIN_CONTEXT_INPUT_TOKENS
+    default_out = default_max_output_tokens if default_max_output_tokens is not None else WorkspaceSettings().default_max_output_tokens
+    minimum_window = default_out + CONTEXT_OVERHEAD_TOKENS + MIN_CONTEXT_INPUT_TOKENS
     statement = (
         select(ModelCatalog, ProviderConnection)
         .join(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
@@ -325,8 +332,10 @@ async def plan_workspace_tasks(
     *,
     budget_identity: tuple[str, int] | None = None,
     preferred_model_id: int | None = None,
+    settings: WorkspaceSettings | None = None,
 ) -> Decision:
     """基于确定性 Top-K 预召回筛选固定窗口候选后单次调用路由模型选择成员。"""
+    default_out = (settings or WorkspaceSettings()).default_max_output_tokens
     direct = exact_workspace_mention(message, members) or exact_workspace_name_prefix(message, members)
     if direct is not None:
         direct._recall_meta = {
@@ -337,9 +346,9 @@ async def plan_workspace_tasks(
         return direct
     if not members:
         return Decision(assignments=[], question="", reason_type="fallback", reason="无可用成员")
-    models = await workspace_text_models(db, preferred_model_id) if preferred_model_id is not None else []
+    models = await workspace_text_models(db, preferred_model_id, default_max_output_tokens=default_out) if preferred_model_id is not None else []
     if not models:
-        models = await workspace_text_models(db)
+        models = await workspace_text_models(db, default_max_output_tokens=default_out)
     if not models:
         fallback = degraded_workspace_name_match(message, members)
         if fallback is not None:
@@ -377,8 +386,9 @@ async def plan_workspace_tasks(
                     pair[0],
                     routing=True,
                     estimated_input_tokens=est_input,
-                    max_output_tokens=4096,
+                    max_output_tokens=default_out,
                     call_scope="routing",
+                    default_max_output_tokens=default_out,
                 )
         reply = await model.ainvoke(messages)
         if reservation_id is not None:

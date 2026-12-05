@@ -16,6 +16,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.workspace_threads import require_workspace_dispatch
+from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums.workspace import WorkspaceExecution, WorkspaceMode
 from app.core.response import api_response
@@ -250,7 +251,8 @@ async def execute_workflow(
     }
     if await _existing_execution(db, owner_id, thread_id, fingerprint):
         return _response(result)
-    require_workspace_dispatch()
+    workspace_settings = get_config().to_workspace_settings()
+    require_workspace_dispatch(workspace_settings)
     snapshot = workflow.published
     if snapshot is None or snapshot["version"] != body.published_version:
         raise _conflict("Workflow 发布版本已更新，请刷新后运行")
@@ -274,7 +276,7 @@ async def execute_workflow(
         )
         db.add(dispatch)
         await db.flush()
-        await initialize_workspace_budget(db, thread_id, 1)
+        await initialize_workspace_budget(db, thread_id, 1, settings=workspace_settings)
         agents = await _available_agents(db, owner_id, steps, runnable=True)
         predecessor_id = None
         for position, step in enumerate(steps, 1):

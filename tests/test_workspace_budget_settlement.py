@@ -143,7 +143,7 @@ def test_settlement_is_idempotent_and_missing_usage_or_crash_stays_fail_closed(t
             identity = (tid, 1)
             model = ModelCatalog(id=99, context_window=32000, input_price=Decimal("1"), output_price=Decimal("2"), price_currency="USD")
             async with sessions.begin() as db:
-                assert await initialize_workspace_budget(db, *identity, before_claim=True)
+                assert await initialize_workspace_budget(db, *identity, before_claim=True, settings=get_config().to_workspace_settings())
                 res_id = await reserve_workspace_model(
                     db,
                     identity,

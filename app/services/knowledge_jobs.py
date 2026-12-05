@@ -27,6 +27,7 @@ from app.core.enums.knowledge import (
     KnowledgePdfLayout,
 )
 from app.core.enums.artifact import ArtifactState
+from app.core.settings import AppSettings
 from app.models.admin import Admin
 from app.models.artifact import Artifact
 from app.models.base import shanghai_datetime, shanghai_now
@@ -112,8 +113,9 @@ async def _watch_job(sessions, job_id: int, lease: str) -> None:
         await _job_stage(sessions, job_id, lease)
 
 
-async def _build_knowledge_index(sessions, job_id: int, lease: str) -> None:
+async def _build_knowledge_index(sessions, job_id: int, lease: str, *, settings: AppSettings | None = None) -> None:
     """按固定清单处理完整代，所有片段和活动指针在一次事务发布。"""
+    active = settings or AppSettings()
     await _job_stage(sessions, job_id, lease, KnowledgeJobState.PARSING)
     async with sessions() as db:
         job = await db.get(KnowledgeJob, job_id)
@@ -131,7 +133,7 @@ async def _build_knowledge_index(sessions, job_id: int, lease: str) -> None:
                 raise KnowledgeProcessingError(KnowledgeFailure.STORAGE_UNAVAILABLE)
             options = configuration.get("document_options", {}).get(str(document.id), {})
             is_pdf = version.media_type == "application/pdf"
-            runtime = configuration.get("pdf_runtime") or pdf_runtime_configuration() if is_pdf else None
+            runtime = configuration.get("pdf_runtime") or pdf_runtime_configuration(active.knowledge) if is_pdf else None
             fingerprint = processing_fingerprint(
                 {
                     "parser": PDF_PARSER_VERSION if is_pdf else ROUTED_PARSER_VERSION if version.media_type in ROUTED_MEDIA_TYPES else TABLE_PARSER_VERSION,
@@ -152,7 +154,12 @@ async def _build_knowledge_index(sessions, job_id: int, lease: str) -> None:
             ):
                 parsed = ParsedKnowledge(version.extracted_text, version.blocks, version.processing_metadata or {})
             else:
-                content = await read_blob(artifact_root(), artifact.storage_key, max_bytes=artifact_read_max_bytes())
+                content = await read_blob(
+                    artifact_root(active.artifact),
+                    artifact.storage_key,
+                    max_bytes=artifact_read_max_bytes(),
+                    settings=active.artifact,
+                )
                 parsed = None
         if parsed is None:
             if is_pdf:
@@ -274,7 +281,13 @@ async def _build_knowledge_index(sessions, job_id: int, lease: str) -> None:
                     raise KnowledgeProcessingError(code) from None
                 raise
             try:
-                result = await embed_texts(model, provider, [chunk.retrieval_text or chunk.content for chunk in batch], dimensions=identity["dimensions"])
+                result = await embed_texts(
+                    model,
+                    provider,
+                    [chunk.retrieval_text or chunk.content for chunk in batch],
+                    dimensions=identity["dimensions"],
+                    timeout_seconds=active.knowledge.embedding_timeout_seconds,
+                )
             except EmbeddingTemporaryError as exc:
                 if offset or enhanced:
                     exc.allow_requeue = False
@@ -420,8 +433,9 @@ async def _fail_knowledge_job(
         await _finish_unpublished_job(db, job, code, fault)
 
 
-async def process_next_knowledge_job(sessions: async_sessionmaker[AsyncSession]) -> bool:
+async def process_next_knowledge_job(sessions: async_sessionmaker[AsyncSession], *, settings: AppSettings | None = None) -> bool:
     """原子领取一个持久化任务，跨进程复用资源名额并处理到期重试。"""
+    active = settings or AppSettings()
     now = shanghai_now(naive=True)
     async with sessions.begin() as db:
         expired = (
@@ -501,7 +515,7 @@ async def process_next_knowledge_job(sessions: async_sessionmaker[AsyncSession])
             await db.execute(delete(ToolExecutionLease).where(ToolExecutionLease.token == slot))
             return False
     task, watcher = (
-        asyncio.create_task(_build_knowledge_index(sessions, job_id, lease)),
+        asyncio.create_task(_build_knowledge_index(sessions, job_id, lease, settings=active)),
         asyncio.create_task(_watch_job(sessions, job_id, lease)),
     )
     try:
@@ -534,8 +548,9 @@ async def process_next_knowledge_job(sessions: async_sessionmaker[AsyncSession])
     return True
 
 
-async def prune_deleted_knowledge_blobs(sessions) -> int:
+async def prune_deleted_knowledge_blobs(sessions, *, settings: AppSettings | None = None) -> int:
     """逻辑删除先阻断读取，后台有界清除原始 Blob 并保留脱敏引用元数据。"""
+    active = settings or AppSettings()
     async with sessions() as db:
         artifacts = (
             await db.scalars(
@@ -550,7 +565,7 @@ async def prune_deleted_knowledge_blobs(sessions) -> int:
     removed = 0
     for artifact in artifacts:
         try:
-            await delete_blob(artifact_root(), artifact.storage_key)
+            await delete_blob(artifact_root(active.artifact), artifact.storage_key, settings=active.artifact)
             async with sessions.begin() as db:
                 await db.execute(update(Artifact).where(Artifact.id == artifact.id).values(state=ArtifactState.DELETED, is_deleted=1))
             removed += 1

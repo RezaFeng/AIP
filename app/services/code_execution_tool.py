@@ -161,13 +161,13 @@ def code_execution_tool(context: ToolContext, *, backend: CodeSandboxBackend | N
         if total_bytes > max_input_bytes:
             raise ToolException(f"挂载到 /input 的文件总大小超过 {max_input_bytes} 字节限制")
 
-        root = artifact_root()
+        root = artifact_root(settings.artifact)
         used_names: set[str] = set()
         input_files: list[CodeInputFile] = []
         mounted_summary: list[dict[str, str | int]] = []
         for art_id, orig_name, key, expected_size, expected_sha in to_read:
             try:
-                blob = await read_blob(root, key, max_bytes=max_input_bytes)
+                blob = await read_blob(root, key, max_bytes=max_input_bytes, settings=settings.artifact)
             except Exception:
                 raise ToolException(f"读取输入文件 {orig_name} 失败") from None
             if len(blob) != expected_size or hashlib.sha256(blob).hexdigest() != expected_sha:
@@ -215,6 +215,8 @@ def code_execution_tool(context: ToolContext, *, backend: CodeSandboxBackend | N
                     out_file.content,
                     root,
                     replace_pending=True,
+                    settings=settings.artifact,
+                    redis_enabled=settings.run.redis_enabled,
                 )
                 staged_outputs.append(
                     {

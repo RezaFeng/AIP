@@ -1458,15 +1458,25 @@ async def prepare_run_context(
                     assignment_docs, assignment_guidance = await workspace_assignment_context(db, run)
                     if assignment_docs:
                         context_messages.append(build_untrusted_context_message(assignment_docs, guidance=assignment_guidance))
-                    handoff_docs = await workspace_handoff_documents(db, run)
+                    handoff_docs = await workspace_handoff_documents(
+                        db,
+                        run,
+                        default_max_output_tokens=active_settings.run.agent_default_max_output_tokens,
+                    )
                     if handoff_docs:
                         context_messages.append(build_untrusted_context_message(handoff_docs, guidance=HANDOFF_ARTIFACT_GUIDANCE))
             except WorkspaceHandoffUnavailable:
                 return await fail_run(db, run_id, lease_token, RunRuntimeFailureReason.WORKSPACE_HANDOFF_UNAVAILABLE)
             if not resume:
                 try:
-                    attachment_context = await asyncio.wait_for(load_model_attachment_context(db, run_id, run.owner_id), timeout=min(10, lease_seconds / 2))
-                    image_blocks = await asyncio.wait_for(load_model_image_context(db, run_id, run.owner_id), timeout=min(10, lease_seconds / 2))
+                    attachment_context = await asyncio.wait_for(
+                        load_model_attachment_context(db, run_id, run.owner_id, settings=active_settings.artifact),
+                        timeout=min(10, lease_seconds / 2),
+                    )
+                    image_blocks = await asyncio.wait_for(
+                        load_model_image_context(db, run_id, run.owner_id, settings=active_settings.artifact),
+                        timeout=min(10, lease_seconds / 2),
+                    )
                 except (AttachmentContextUnavailable, TimeoutError):
                     return await fail_run(db, run_id, lease_token, "attachment_unavailable")
                 if attachment_context is not None:

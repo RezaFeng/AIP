@@ -99,7 +99,7 @@ async def _cancel_index_jobs(db: AsyncSession, knowledge_base_id: int) -> None:
 @router.post("", summary="创建私有知识库")
 async def create_knowledge_base(body: KnowledgeCreateIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """校验分块和嵌入配置，创建默认私有且尚无索引的知识库。"""
-    await validate_knowledge_configuration(db, body.model_dump())
+    await validate_knowledge_configuration(db, body.model_dump(), settings=get_config().to_knowledge_settings())
     item = KnowledgeBase(owner_id=actor.id, **body.model_dump())
     db.add(item)
     await db.flush()
@@ -216,10 +216,11 @@ async def update_knowledge_base(
     """完整替换配置，模型或维度改变时必须成功构建新代后切换。"""
     item = await require_knowledge_base(db, knowledge_base_id, actor.id, manage=True, lock=True)
     values = body.model_dump(exclude={"expected_revision"})
-    await validate_knowledge_configuration(db, values)
+    settings = get_config().to_knowledge_settings()
+    await validate_knowledge_configuration(db, values, settings=settings)
     for key, value in values.items():
         setattr(item, key, value)
-    job = await enqueue_knowledge_index(db, item, body.expected_revision)
+    job = await enqueue_knowledge_index(db, item, body.expected_revision, settings=settings)
     audit(db, "knowledge.updated", actor_id=actor.id, target_id=item.id)
     await db.commit()
     return api_response(
@@ -317,9 +318,20 @@ async def _upload_knowledge_document(
         options = KnowledgeDocumentOptions.model_validate_json(processing_options) if processing_options is not None else None
     except ValidationError:
         raise CustomException(status_code=422, custom_code=10006, detail="文档处理选项无效，请检查策略、工作表名称及表头行数") from None
+    config = get_config()
+    artifact_settings = config.to_artifact_settings()
+    knowledge_settings = config.to_knowledge_settings()
     saved = None
     try:
-        saved = await save_upload(file, actor_id, artifact_root(), max_bytes=10 * 1024 * 1024, allow_csv=True, allow_knowledge=True)
+        saved = await save_upload(
+            file,
+            actor_id,
+            artifact_root(artifact_settings),
+            max_bytes=10 * 1024 * 1024,
+            allow_csv=True,
+            allow_knowledge=True,
+            settings=artifact_settings,
+        )
         artifact, _ = saved
         if artifact.media_type not in SUPPORTED_KNOWLEDGE_TYPES:
             raise CustomException(
@@ -351,7 +363,7 @@ async def _upload_knowledge_document(
             )
             previous_options = KnowledgeDocumentOptions.model_validate(document.processing_options or {})
             if previous.sha256 == artifact.sha256 and (options is None or previous_options == options):
-                await delete_blob(artifact_root(), artifact.storage_key)
+                await delete_blob(artifact_root(artifact_settings), artifact.storage_key, settings=artifact_settings)
                 saved[1].unlink(missing_ok=True)
                 return {
                     "document": document.to_dict(),
@@ -378,7 +390,7 @@ async def _upload_knowledge_document(
             raise CustomException(status_code=422, custom_code=10006, detail="PDF 提取方式仅适用于 PDF 文件")
         if options is not None:
             document.processing_options = options.model_dump(mode="json")
-        await enforce_owner_quota(db, actor_id, add_count=1, add_bytes=artifact.byte_size)
+        await enforce_owner_quota(db, actor_id, add_count=1, add_bytes=artifact.byte_size, settings=artifact_settings)
         artifact.expires_at = None
         db.add(artifact)
         db.add(
@@ -392,7 +404,7 @@ async def _upload_knowledge_document(
                 byte_size=artifact.byte_size,
             ),
         )
-        job = await enqueue_knowledge_index(db, item, expected_revision)
+        job = await enqueue_knowledge_index(db, item, expected_revision, settings=knowledge_settings)
         audit(db, "knowledge.document_uploaded", actor_id=actor_id, target_id=document.id)
         await db.commit()
         return {
@@ -405,7 +417,7 @@ async def _upload_knowledge_document(
         await db.rollback()
         if saved is not None:
             with suppress(Exception):
-                await delete_blob(artifact_root(), saved[0].storage_key)
+                await delete_blob(artifact_root(artifact_settings), saved[0].storage_key, settings=artifact_settings)
                 saved[1].unlink(missing_ok=True)
         if isinstance(exc, ArtifactValidationError):
             raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
@@ -478,9 +490,10 @@ async def read_knowledge_pdf_page(
     key, actor_id = artifact.storage_key, actor.id
     sessions = async_sessionmaker(db.bind, expire_on_commit=False)
     await db.rollback()
+    artifact_settings = get_config().to_artifact_settings()
     try:
         async with tool_execution_slot(sessions, actor_id, None, ToolLeaseKind.CALL, 45):
-            content = await read_blob(artifact_root(), key, max_bytes=artifact_read_max_bytes())
+            content = await read_blob(artifact_root(artifact_settings), key, max_bytes=artifact_read_max_bytes(artifact_settings), settings=artifact_settings)
             image = await asyncio.wait_for(render_pdf_page_isolated(content, citation["page"]), timeout=40)
     except ToolCapacityError:
         raise CustomException(status_code=429, custom_code=10005, detail="PDF 预览并发已满，请稍后重试") from None
@@ -527,7 +540,7 @@ async def delete_knowledge_document(
     if document is None or document.knowledge_base_id != item.id or document.is_deleted != 0:
         raise CustomException(status_code=404, custom_code=10002, detail="知识文档不存在")
     await _cancel_index_jobs(db, item.id)
-    job, rebuild_reason = await remove_knowledge_document(db, item, document, expected_revision)
+    job, rebuild_reason = await remove_knowledge_document(db, item, document, expected_revision, settings=get_config().to_knowledge_settings())
     await cancel_knowledge_runs(db, item.id)
     audit(db, "knowledge.document_deleted", actor_id=actor.id, target_id=document_id)
     await db.commit()
@@ -550,7 +563,7 @@ async def rebuild_knowledge_index(
 ):
     """保存当前配置和完整文档版本清单，构建失败不替换既有活动代。"""
     item = await require_knowledge_base(db, knowledge_base_id, actor.id, manage=True, lock=True)
-    job = await enqueue_knowledge_index(db, item, body.expected_revision)
+    job = await enqueue_knowledge_index(db, item, body.expected_revision, settings=get_config().to_knowledge_settings())
     await db.commit()
     return api_response(
         http_code=202,
@@ -582,10 +595,12 @@ async def search_knowledge_base(
     item = await require_knowledge_base(db, knowledge_base_id, actor.id)
     indices = [item.active_index_id] if item.active_index_id is not None else []
     sessions = async_sessionmaker(db.bind, expire_on_commit=False)
+    config = get_config()
+    knowledge_settings = config.to_knowledge_settings()
     try:
-        timeout = get_config().KNOWLEDGE_SEARCH_TIMEOUT_SECONDS
+        timeout = knowledge_settings.search_timeout_seconds
         async with tool_execution_slot(sessions, actor.id, None, ToolLeaseKind.CALL, timeout):
-            result = await asyncio.wait_for(search_knowledge(sessions, actor.id, indices, body), timeout=timeout)
+            result = await asyncio.wait_for(search_knowledge(sessions, actor.id, indices, body, settings=knowledge_settings), timeout=timeout)
     except ToolCapacityError:
         raise CustomException(status_code=429, custom_code=10005, detail="知识检索资源并发已满") from None
     except TimeoutError:
@@ -617,7 +632,13 @@ async def test_embedding_model(model_id: int, actor: Admin = Depends(require_adm
         probed_identity = embedding_identity(model, provider)
         sessions = async_sessionmaker(db.bind, expire_on_commit=False)
         async with tool_execution_slot(sessions, actor.id, None, ToolLeaseKind.CALL, 60):
-            result = await embed_texts(model, provider, ["知识检索验证", "文档引用核对"], dimensions=None)
+            result = await embed_texts(
+                model,
+                provider,
+                ["知识检索验证", "文档引用核对"],
+                dimensions=None,
+                timeout_seconds=get_config().KNOWLEDGE_EMBEDDING_TIMEOUT_SECONDS,
+            )
         dimensions = len(result.vectors[0])
     except KnowledgeProcessingError as exc:
         failure = exc.code

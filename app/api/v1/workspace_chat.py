@@ -120,12 +120,13 @@ async def list_threads(
 @router.get("/models", summary="查询工作区普通对话可用模型")
 async def list_workspace_models(actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """返回模型标识、供应商名称及已经验证的能力。"""
-    return api_response(data=await list_available_workspace_models(db), is_pop=False)
+    return api_response(data=await list_available_workspace_models(db, settings=get_config().to_workspace_settings()), is_pop=False)
 
 
 @router.put("/threads/{thread_id}", summary="重命名、归档、恢复或切换主对话模型")
 async def update_thread(thread_id: str, body: ThreadUpdateIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """按版本保存会话属性，切换模型仅影响后续普通对话。"""
+    config = get_config()
     changes = body.model_dump(exclude_unset=True, exclude={"expected_version"})
     data = await update_workspace_thread(
         db,
@@ -136,6 +137,8 @@ async def update_thread(thread_id: str, body: ThreadUpdateIn, actor: Admin = Dep
         title=body.title,
         archived=body.archived,
         model_id=body.model_id,
+        settings=config.to_workspace_settings(),
+        redis_enabled=config.REDIS_ENABLED,
     )
     return api_response(data=data)
 
@@ -220,13 +223,14 @@ async def stream_workspace_thread(
         after=after,
         last_event_id=last_event_id,
         raw_run_cursors=run_cursors,
+        redis_enabled=get_config().REDIS_ENABLED,
     )
 
 
 @router.post("/threads/{thread_id}/turns/{turn}/cancel", summary="停止工作区整轮任务")
 async def cancel_workspace_turn(thread_id: str, turn: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """原子停止后续派发、汇总和本轮尚未结束的任务。"""
-    await cancel_workspace_thread_turn(db, thread_id, turn, actor.id)
+    await cancel_workspace_thread_turn(db, thread_id, turn, actor.id, redis_enabled=get_config().REDIS_ENABLED)
     return api_response(message="已请求停止本轮")
 
 
@@ -249,6 +253,7 @@ async def approve_workspace_run(
         decision=body.decision,
         decisions=actions,
         scope=body.scope,
+        redis_enabled=get_config().REDIS_ENABLED,
     )
     return api_response(message="工具审批已记录")
 
@@ -256,5 +261,13 @@ async def approve_workspace_run(
 @router.post("/threads/{thread_id}/dispatch", summary="按协同模式统一派发本轮任务")
 async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """先完成只读语义决策，再原子保存全部子任务和执行快照。"""
-    status_code, data = await dispatch_workspace_turn(db, thread_id, actor, body)
+    config = get_config()
+    status_code, data = await dispatch_workspace_turn(
+        db,
+        thread_id,
+        actor,
+        body,
+        settings=config.to_workspace_settings(),
+        redis_enabled=config.REDIS_ENABLED,
+    )
     return api_response(code=status_code, http_code=status_code, data=data)

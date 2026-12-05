@@ -118,7 +118,7 @@ def test_workspace_budget_allows_exact_sqlite_cost_boundary(tmp_path, monkeypatc
             identity = (thread_id, 1)
             model = ModelCatalog(context_window=400, input_price=Decimal(1), output_price=Decimal(3), price_currency="USD")
             async with sessions.begin() as db:
-                assert await initialize_workspace_budget(db, *identity, before_claim=True)
+                assert await initialize_workspace_budget(db, *identity, before_claim=True, settings=get_config().to_workspace_settings())
             for _ in range(3):
                 async with sessions.begin() as db:
                     await reserve_workspace_model(db, identity, model)
@@ -276,12 +276,14 @@ def test_workspace_sales_spreadsheet_tool(tmp_path, monkeypatch):
             response = await client.post(url + "/dispatch", headers=headers, json=task())
             assert response.status_code == 201, response.text
             turn = (await client.get(url, headers=headers)).json()["data"]["turns"][0]
+            app_settings = get_config().to_app_settings()
             run = await execute_text_run(
                 sessions,
                 turn["run_id"],
                 model,
                 tmp_path / "checkpoint.db",
-                resolve_tools=make_worker_tool_resolver(sessions, code_sandbox_backend=sandbox),
+                resolve_tools=make_worker_tool_resolver(sessions, code_sandbox_backend=sandbox, settings=app_settings),
+                settings=app_settings,
             )
             assert run.state == RunState.COMPLETED, run.failure_code
             stream_resp = await client.get(f"/api/v1/runs/{turn['run_id']}/stream", headers=headers)
@@ -525,9 +527,11 @@ def test_auto_chat_with_model_switch_history_and_file(tmp_path, monkeypatch):
             from tests.artifact_fixtures import StaticCodeSandbox, build_xlsx_bytes
 
             dialog_xlsx = build_xlsx_bytes([("问答", [["问题", "在吗？"], ["回答", "在的，随时可以聊天。"]])])
+            app_settings = get_config().to_app_settings()
             file_tools = make_worker_tool_resolver(
                 sessions,
                 code_sandbox_backend=StaticCodeSandbox([[CodeOutputFile(filename="对话.xlsx", content=dialog_xlsx)]]),
+                settings=app_settings,
             )
             call = {
                 "name": "execute_python",
@@ -535,7 +539,7 @@ def test_auto_chat_with_model_switch_history_and_file(tmp_path, monkeypatch):
                 "args": dict(code="print('build 对话.xlsx')"),
             }
             file_model = FileModel(responses=[AIMessage(content="", tool_calls=[call]), AIMessage(content="已生成问答文件。")])
-            run = await execute_text_run(sessions, turns[-1]["run_id"], file_model, checkpoint, resolve_tools=file_tools)
+            run = await execute_text_run(sessions, turns[-1]["run_id"], file_model, checkpoint, resolve_tools=file_tools, settings=app_settings)
             assert run.state == RunState.COMPLETED, run.failure_code
             history = await client.get(f"/api/v1/runs/{run.id}/messages", headers=headers)
             files = history.json()["data"][-1]["artifacts"]

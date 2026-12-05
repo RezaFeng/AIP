@@ -43,6 +43,7 @@ def knowledge_search_tool(context: ToolContext) -> BaseTool:
                 [row.index_id for row in rows if row.index_id is not None],
                 request,
                 run_id=context.run_id,
+                settings=settings.knowledge,
             )
         async with context.sessions() as db:
             run = await context.require_active(db, enabled=lambda run: run.id == context.run_id)

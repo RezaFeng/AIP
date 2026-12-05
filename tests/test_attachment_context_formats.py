@@ -15,7 +15,6 @@ from reportlab.pdfgen import canvas
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.config import get_config
 from app.models.admin import Admin
 from app.models.agent_message_attachment import AgentMessageAttachment
 from app.models.agent_run_message import AgentRunMessage
@@ -127,10 +126,9 @@ def test_unreadable_or_oversized_document_is_rejected(monkeypatch: pytest.Monkey
     page.save()
     with pytest.raises(ValueError, match="文本"):
         extract_context_text(blank.getvalue(), "application/pdf")
-    monkeypatch.setattr(get_config(), "ATTACHMENT_CONTEXT_MAX_BYTES", 1024)
     large = build_docx_bytes("x" * 1025)
     with pytest.raises(ValueError, match="上限"):
-        extract_context_text(large, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        extract_context_text(large, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", max_bytes=1024)
 
 
 def test_attachment_text_accepts_twenty_mib_and_rejects_overflow() -> None:
@@ -149,7 +147,7 @@ def test_attachment_context_budget_includes_metadata_and_all_files(tmp_path: Pat
 
     async def exercise() -> None:
         """使用真实私有文件验证 worker 与预检查共用的上下文组装逻辑。"""
-        monkeypatch.setattr(message_attachments, "artifact_root", lambda: tmp_path)
+        monkeypatch.setattr(message_attachments, "artifact_root", lambda *_args, **_kwargs: tmp_path)
         payload = b"x" * (10 * 1024 * 1024)
         first, _ = await save_upload(UploadFile(file=io.BytesIO(payload), filename="first.txt"), 1, tmp_path)
         second, _ = await save_upload(UploadFile(file=io.BytesIO(payload), filename="second.txt"), 1, tmp_path)

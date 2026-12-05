@@ -15,14 +15,14 @@ from openpyxl import load_workbook
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
-from app.core.config import get_config
+from app.core.settings import ArtifactStorageSettings
 from app.services.knowledge_formats import PPTX_MEDIA_TYPE
 from app.services.knowledge_slides import parse_pptx_knowledge
 
 
-def context_max_bytes() -> int:
+def context_max_bytes(settings: ArtifactStorageSettings | None = None) -> int:
     """读取附件正文及元数据的合计字节预算。"""
-    return get_config().ATTACHMENT_CONTEXT_MAX_BYTES
+    return (settings if settings is not None else ArtifactStorageSettings()).attachment_context_max_bytes
 
 
 CONTEXT_MEDIA_TYPES = frozenset(
@@ -65,8 +65,9 @@ class _HTMLText(HTMLParser):
             self.lines.append(data)
 
 
-def _bounded_text(lines) -> str:
+def _bounded_text(lines, *, max_bytes: int | None = None) -> str:
     """收集文档非空行，拒绝空文本、过多行或超过字节上限的内容。"""
+    limit = context_max_bytes() if max_bytes is None else max_bytes
     collected = []
     size = 0
     for index, line in enumerate(lines):
@@ -76,22 +77,22 @@ def _bounded_text(lines) -> str:
         if not line:
             continue
         size += len(line.encode("utf-8")) + (1 if collected else 0)
-        if size > context_max_bytes():
-            raise ValueError(f"文档提取文本超过 {context_max_bytes() / (1024 * 1024):g} MiB 上限")
+        if size > limit:
+            raise ValueError(f"文档提取文本超过 {limit / (1024 * 1024):g} MiB 上限")
         collected.append(line)
     if not collected:
         raise ValueError("文档没有可提取的文本")
     return "\n".join(collected)
 
 
-def extract_context_text(content: bytes, media_type: str) -> str:
+def extract_context_text(content: bytes, media_type: str, *, max_bytes: int | None = None) -> str:
     """提取有界文本上下文；不默默截断未读完的文档。"""
     if media_type in {"text/plain", "text/markdown", "text/csv", "application/json"}:
-        return _bounded_text(content.decode("utf-8").splitlines())
+        return _bounded_text(content.decode("utf-8").splitlines(), max_bytes=max_bytes)
     if media_type == "text/html":
         parser = _HTMLText()
         parser.feed(content.decode("utf-8"))
-        return _bounded_text("".join(parser.lines).splitlines())
+        return _bounded_text("".join(parser.lines).splitlines(), max_bytes=max_bytes)
     if media_type == PPTX_MEDIA_TYPE:
         parsed = parse_pptx_knowledge(content)
 
@@ -107,7 +108,7 @@ def extract_context_text(content: bytes, media_type: str) -> str:
                     yield heading
                 yield from parsed.text[block["start"] : block["end"]].splitlines()
 
-        return _bounded_text(slide_lines())
+        return _bounded_text(slide_lines(), max_bytes=max_bytes)
     if media_type == "application/pdf":
         try:
             reader = PdfReader(io.BytesIO(content), strict=True)
@@ -116,7 +117,7 @@ def extract_context_text(content: bytes, media_type: str) -> str:
         if reader.is_encrypted or not 1 <= len(reader.pages) <= 50:
             raise ValueError("PDF 已加密、为空或超过 50 页")
         try:
-            return _bounded_text(line for page in reader.pages for line in (page.extract_text() or "").splitlines())
+            return _bounded_text((line for page in reader.pages for line in (page.extract_text() or "").splitlines()), max_bytes=max_bytes)
         except PdfReadError as exc:
             raise ValueError("PDF 文件无法提取文本") from exc
     if media_type == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
@@ -131,7 +132,7 @@ def extract_context_text(content: bytes, media_type: str) -> str:
                     for row in block.rows:
                         yield "\t".join(cell.text for cell in row.cells)
 
-        return _bounded_text(document_lines())
+        return _bounded_text(document_lines(), max_bytes=max_bytes)
     if media_type == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
         workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=True, keep_links=False)
         try:
@@ -147,7 +148,7 @@ def extract_context_text(content: bytes, media_type: str) -> str:
                     for row in sheet.iter_rows(values_only=True):
                         yield "\t".join("" if value is None else str(value) for value in row)
 
-            return _bounded_text(workbook_lines())
+            return _bounded_text(workbook_lines(), max_bytes=max_bytes)
         finally:
             workbook.close()
     raise ValueError("附件格式不能作为模型文本上下文")

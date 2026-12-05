@@ -15,7 +15,7 @@ from urllib.parse import quote
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_config
+from app.core.settings import KnowledgeSettings
 from app.core.enums.model import ModelCapability, ProviderKind
 from app.core.enums.knowledge import KnowledgeFailure
 from app.models.model_catalog import ModelCatalog
@@ -111,6 +111,7 @@ async def embed_texts(
     *,
     dimensions: int | None,
     client: httpx.AsyncClient | None = None,
+    timeout_seconds: float | None = None,
 ) -> EmbeddingResult:
     """批量输入有界且关闭隐式截断，网络及响应错误只公开脱敏类别。"""
     if not 1 <= len(texts) <= EMBEDDING_BATCH_SIZE or any(not value.strip() or len(value.encode()) > 8192 for value in texts):
@@ -143,15 +144,17 @@ async def embed_texts(
             "input": texts,
             "encoding_format": "float",
         }
+    configured_timeout = timeout_seconds if timeout_seconds is not None else KnowledgeSettings().embedding_timeout_seconds
+    effective_timeout = min(provider.timeout_seconds, configured_timeout)
     owned = client is None
     if owned:
         client = httpx.AsyncClient(
-            timeout=min(provider.timeout_seconds, get_config().KNOWLEDGE_EMBEDDING_TIMEOUT_SECONDS),
+            timeout=effective_timeout,
             trust_env=False,
             follow_redirects=False,
         )
     try:
-        async with asyncio.timeout(min(provider.timeout_seconds, get_config().KNOWLEDGE_EMBEDDING_TIMEOUT_SECONDS)):
+        async with asyncio.timeout(effective_timeout):
             async with client.stream("POST", url, headers=headers, json=payload) as response:
                 if response.status_code != 200:
                     code = (

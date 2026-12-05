@@ -20,6 +20,7 @@ from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunState, SessionModelReason, SessionSubmissionReason
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.security import utc_now
+from app.core.settings import ArtifactStorageSettings
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_message_attachment import AgentMessageAttachment
@@ -188,7 +189,13 @@ async def save_run_attachments(db: AsyncSession, run_id: str, artifacts: list[Ar
     )
 
 
-async def check_context_files(artifacts: list[Artifact], context_ids: set[str], model: ModelCatalog) -> int:
+async def check_context_files(
+    artifacts: list[Artifact],
+    context_ids: set[str],
+    model: ModelCatalog,
+    *,
+    settings: ArtifactStorageSettings | None = None,
+) -> int:
     """在提交前复用完整文本提取预算；图片能力与格式分别核对。"""
     context = [item for item in artifacts if item.id in context_ids]
     images = [item for item in context if item.media_type in IMAGE_CONTEXT_MEDIA_TYPES]
@@ -198,15 +205,19 @@ async def check_context_files(artifacts: list[Artifact], context_ids: set[str], 
         raise CustomException(status_code=409, custom_code=10005, detail="当前模型未验证视觉能力，请切换模型或取消图片上下文")
     if len(images) > 2:
         raise CustomException(status_code=400, custom_code=10006, detail="单轮最多读取两张图片")
-    if sum(item.byte_size for item in context if item.media_type in {"text/plain", "text/markdown"}) > context_max_bytes():
-        raise CustomException(status_code=413, custom_code=10005, detail=f"文本上下文附件超过 {context_max_bytes() / (1024 * 1024):g} MiB 限制")
+    limit_bytes = context_max_bytes(settings)
+    if sum(item.byte_size for item in context if item.media_type in {"text/plain", "text/markdown"}) > limit_bytes:
+        raise CustomException(status_code=413, custom_code=10005, detail=f"文本上下文附件超过 {limit_bytes / (1024 * 1024):g} MiB 限制")
     try:
-        text = await asyncio.wait_for(build_attachment_context([item for item in context if item.media_type in CONTEXT_MEDIA_TYPES]), timeout=10)
+        text = await asyncio.wait_for(
+            build_attachment_context([item for item in context if item.media_type in CONTEXT_MEDIA_TYPES], settings=settings),
+            timeout=10,
+        )
     except (ValueError, TimeoutError) as exc:
         raise CustomException(
             status_code=400,
             custom_code=10006,
-            detail=f"附件正文无法读取或超过 {context_max_bytes() / (1024 * 1024):g} MiB，请拆分文档或改用知识库",
+            detail=f"附件正文无法读取或超过 {limit_bytes / (1024 * 1024):g} MiB，请拆分文档或改用知识库",
         ) from exc
     return len((text or "").encode())
 
@@ -221,6 +232,7 @@ async def create_session_run(
     commit: bool = True,
     protocol_run_id: str | None = None,
     protocol_user_message_id: str | None = None,
+    artifact_settings: ArtifactStorageSettings | None = None,
 ) -> AgentRun:
     """同事务保存 AG-UI 提交的配置快照、用户消息、Run 和调度意图。"""
     owner_id = actor.id
@@ -266,7 +278,7 @@ async def create_session_run(
     thread_id = str(uuid4()) if reset_thread else session.thread_id
     artifacts = await uploaded_artifacts(db, owner_id, body.artifact_ids)
     if artifacts:
-        await check_context_files(artifacts, context_ids, model)
+        await check_context_files(artifacts, context_ids, model, settings=artifact_settings)
     options = dict(
         agent_id=agent_id,
         session_id=session_id,
@@ -367,6 +379,7 @@ async def build_run_stream(
     after: int = 0,
     last_event_id: str | None = None,
     stop_at_interrupt: bool = False,
+    redis_enabled: bool = False,
 ) -> StreamingResponse:
     """共享标准 POST 与持久化 GET 的鉴权流实现，保留持续撤权检查。"""
     run = await get_authorized_run(db, run_id, actor.id)
@@ -411,7 +424,7 @@ async def build_run_stream(
         cursor = projection.source_sequence
         pending_frames = initial_frames
         last_activity = last_heartbeat = time.monotonic()
-        async with RunEventSubscription(run_id) as subscription:
+        async with RunEventSubscription(run_id, redis_enabled=redis_enabled) as subscription:
             while not await request.is_disconnected():
                 run = await authorized_run()
                 if run is None:

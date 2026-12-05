@@ -13,10 +13,10 @@ from collections import defaultdict
 from sqlalchemy import literal, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums.run import RunState
 from app.core.enums.knowledge import KnowledgeProcessingMode, KnowledgeIndexState, KnowledgeJobState, KnowledgeRerank, KnowledgeSearchMode
+from app.core.settings import KnowledgeSettings
 from app.models.admin import Admin
 from app.models.agent_run import AgentRun
 from app.models.base import shanghai_now
@@ -72,7 +72,12 @@ async def require_knowledge_base(db: AsyncSession, identifier: int, actor_id: in
     return item
 
 
-async def validate_knowledge_configuration(db: AsyncSession, values: dict) -> dict:
+async def validate_knowledge_configuration(
+    db: AsyncSession,
+    values: dict,
+    *,
+    settings: KnowledgeSettings | None = None,
+) -> dict:
     """混合模式必须独立验证嵌入模型，并固定影响索引的身份和预算。"""
     configuration = {
         key: str(values[key]) if key == "embedding_cost_budget" and values[key] is not None else values[key]
@@ -86,7 +91,7 @@ async def validate_knowledge_configuration(db: AsyncSession, values: dict) -> di
         if configuration["embedding_cost_budget"] is not None and model.input_price is None:
             raise CustomException(status_code=409, custom_code=10005, detail="启用嵌入费用预算前须配置输入价格")
         configuration["embedding_identity"] = embedding_identity(model, provider)
-    configuration["pdf_runtime"] = pdf_runtime_configuration()
+    configuration["pdf_runtime"] = pdf_runtime_configuration(settings)
     for key, default in (
         ("processing_mode", KnowledgeProcessingMode.AUTO),
         ("processing_model_id", None),
@@ -122,7 +127,12 @@ async def _advance_knowledge_revision(db: AsyncSession, item: KnowledgeBase, exp
     await db.flush()
 
 
-async def _prepare_knowledge_index(db: AsyncSession, item: KnowledgeBase) -> tuple[dict, list[int]]:
+async def _prepare_knowledge_index(
+    db: AsyncSession,
+    item: KnowledgeBase,
+    *,
+    settings: KnowledgeSettings | None = None,
+) -> tuple[dict, list[int]]:
     """读取当前有效文档并校验索引配置，返回固定配置与文档版本清单。"""
     versions = (
         await db.scalars(
@@ -138,7 +148,11 @@ async def _prepare_knowledge_index(db: AsyncSession, item: KnowledgeBase) -> tup
     ).all()
     if len(versions) > MAX_KNOWLEDGE_DOCUMENTS or sum(version.byte_size for version in versions) > MAX_KNOWLEDGE_BYTES:
         raise CustomException(status_code=413, custom_code=10005, detail="知识库文档数量或总容量超限")
-    configuration = await validate_knowledge_configuration(db, {column.key: getattr(item, column.key) for column in item.__table__.columns})
+    configuration = await validate_knowledge_configuration(
+        db,
+        {column.key: getattr(item, column.key) for column in item.__table__.columns},
+        settings=settings,
+    )
     options = (
         await db.execute(
             select(KnowledgeDocument.id, KnowledgeDocument.processing_options).where(KnowledgeDocument.id.in_([version.document_id for version in versions])),
@@ -179,10 +193,16 @@ async def _save_knowledge_index(db: AsyncSession, item: KnowledgeBase, configura
     return job
 
 
-async def enqueue_knowledge_index(db: AsyncSession, item: KnowledgeBase, expected_revision: int) -> KnowledgeJob:
+async def enqueue_knowledge_index(
+    db: AsyncSession,
+    item: KnowledgeBase,
+    expected_revision: int,
+    *,
+    settings: KnowledgeSettings | None = None,
+) -> KnowledgeJob:
     """先 CAS 更新期望代，再校验完整配置并保存文档快照与持久化调度意图。"""
     await _advance_knowledge_revision(db, item, expected_revision)
-    configuration, version_ids = await _prepare_knowledge_index(db, item)
+    configuration, version_ids = await _prepare_knowledge_index(db, item, settings=settings)
     return await _save_knowledge_index(db, item, configuration, version_ids)
 
 
@@ -191,13 +211,15 @@ async def remove_knowledge_document(
     item: KnowledgeBase,
     document: KnowledgeDocument,
     expected_revision: int,
+    *,
+    settings: KnowledgeSettings | None = None,
 ) -> tuple[KnowledgeJob | None, str | None]:
     """删除与模型可用性解耦；配置有效时自动重建，无效时返回人工重建原因。"""
     await _advance_knowledge_revision(db, item, expected_revision)
     document.is_deleted = 1
     await db.flush()
     try:
-        configuration, version_ids = await _prepare_knowledge_index(db, item)
+        configuration, version_ids = await _prepare_knowledge_index(db, item, settings=settings)
     except CustomException as exc:
         if exc.status_code != 409 or exc.custom_code != 10005:
             raise
@@ -315,8 +337,10 @@ async def search_knowledge(
     body: KnowledgeSearchIn,
     *,
     run_id: str | None = None,
+    settings: KnowledgeSettings | None = None,
 ) -> dict:
     """固定代检索，授权先于召回，外部嵌入后再次鉴权并写脱敏实际引用审计。"""
+    active = settings or KnowledgeSettings()
     if not body.query.strip():
         raise CustomException(status_code=400, custom_code=10006, detail="检索问题不能为空白")
     started = time.monotonic()
@@ -340,7 +364,13 @@ async def search_knowledge(
                 model, provider = await load_embedding_model(db, identity["model_id"])
                 if embedding_identity(model, provider) != identity:
                     raise CustomException(status_code=409, custom_code=10005, detail="嵌入模型身份已变化，请重建索引")
-            result = await embed_texts(model, provider, [body.query], dimensions=identity["dimensions"])
+            result = await embed_texts(
+                model,
+                provider,
+                [body.query],
+                dimensions=identity["dimensions"],
+                timeout_seconds=active.embedding_timeout_seconds,
+            )
         except KnowledgeProcessingError as exc:
             raise CustomException(status_code=409, custom_code=10005, detail=f"知识检索暂不可用：{exc.code}") from None
         embedding_usage.append(
@@ -359,7 +389,7 @@ async def search_knowledge(
                 result.vectors[0],
                 80,
                 body.min_similarity,
-                get_config().KNOWLEDGE_VECTOR_BACKEND,
+                active.vector_backend,
             )
         for rank, (identifier, _) in enumerate(candidates, 1):
             ranks[identifier] += 1 / (60 + rank)

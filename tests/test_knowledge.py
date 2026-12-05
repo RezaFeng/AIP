@@ -95,8 +95,9 @@ async def _upload(client, headers, kb, filename, content, *, document_id=None):
 
 async def _drain(sessions):
     """使用正式任务执行函数处理本测试的有界队列。"""
+    settings = get_config().to_app_settings()
     for _ in range(30):
-        if not await process_next_knowledge_job(sessions):
+        if not await process_next_knowledge_job(sessions, settings=settings):
             return
     raise AssertionError("知识任务未在预算内排空")
 
@@ -291,7 +292,7 @@ def test_index_update_dedup_failure_retry_delete_and_history(tmp_path, monkeypat
             assert (await _search(client, owner, kb["id"], "报销期限"))["no_answer"]
             assert (await client.get(f"/api/v1/knowledge-bases/{kb['id']}/citations/{old_hit['chunk_id']}", headers=owner)).status_code == 404
             await _drain(sessions)
-            assert await prune_deleted_knowledge_blobs(sessions) == 3
+            assert await prune_deleted_knowledge_blobs(sessions, settings=get_config().to_app_settings()) == 3
             async with sessions() as db:
                 assert await db.scalar(select(func.count()).select_from(ToolExecutionLease)) == 0
                 assert (await db.get(KnowledgeIndex, old_hit["index_id"])).state == KnowledgeIndexState.READY
@@ -396,7 +397,7 @@ def test_hybrid_fixed_space_budget_and_revocation_during_embedding(tmp_path, mon
     """混合召回绑定固定模型空间，预算拒绝保留旧代，嵌入等待时撤权不泄漏结果。"""
     monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
 
-    async def fake_embedding(model, provider, texts, *, dimensions):
+    async def fake_embedding(model, provider, texts, *, dimensions, **_kwargs):
         """受控单位向量只测试融合和事务，不能当作真实上游验收。"""
         return EmbeddingResult([[1.0, 0.0] for _ in texts], len(texts), None)
 
@@ -425,14 +426,16 @@ def test_hybrid_fixed_space_budget_and_revocation_during_embedding(tmp_path, mon
             ).status_code == 200
             started, continue_embedding = asyncio.Event(), asyncio.Event()
 
-            async def waiting(model, provider, texts, *, dimensions):
+            async def waiting(model, provider, texts, *, dimensions, **_kwargs):
                 """模拟远端等待，允许中途撤销知识库授权。"""
                 started.set()
                 await continue_embedding.wait()
                 return await fake_embedding(model, provider, texts, dimensions=dimensions)
 
             monkeypatch.setattr(knowledge_service, "embed_texts", waiting)
-            pending = asyncio.create_task(search_knowledge(sessions, 2, [old_index], KnowledgeSearchIn(query="报销")))
+            pending = asyncio.create_task(
+                search_knowledge(sessions, 2, [old_index], KnowledgeSearchIn(query="报销"), settings=get_config().to_knowledge_settings())
+            )
             await started.wait()
             assert (await client.delete(f"/api/v1/knowledge-bases/{kb['id']}/shares/2", headers=alice)).status_code == 200
             continue_embedding.set()

@@ -14,8 +14,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from app.core.config import get_config
 from app.core.enums.knowledge import KnowledgeFailure, KnowledgePdfExtraction, KnowledgePdfLayout, KnowledgePdfMode, KnowledgePdfPageKind, KnowledgeSourceKind
+from app.core.settings import KnowledgeSettings
 from app.services.knowledge_formats import MAX_TEXT_CHARACTERS, KnowledgeProcessingError, ParsedKnowledge, normalize_knowledge_text
 
 PDF_PARSER_VERSION = "pdf-layout-ocr-v2"
@@ -24,17 +24,17 @@ MAX_PDF_PIXELS = 12000000
 MAX_OCR_BYTES = 8 * 1024 * 1024
 
 
-def pdf_runtime_configuration() -> dict:
+def pdf_runtime_configuration(settings: KnowledgeSettings | None = None) -> dict:
     """固定会影响证据和质量的配置，使重试与解析缓存沿用同一处理参数。"""
-    config = get_config()
+    active = settings or KnowledgeSettings()
     return {
         "version": PDF_PARSER_VERSION,
-        "ocr_enabled": config.KNOWLEDGE_PDF_OCR_ENABLED,
-        "ocr_command": config.KNOWLEDGE_PDF_OCR_COMMAND,
-        "languages": config.KNOWLEDGE_PDF_OCR_LANGUAGES,
-        "min_confidence": config.KNOWLEDGE_PDF_OCR_MIN_CONFIDENCE,
-        "max_ocr_pages": config.KNOWLEDGE_PDF_OCR_MAX_PAGES,
-        "dpi": config.KNOWLEDGE_PDF_OCR_DPI,
+        "ocr_enabled": active.pdf_ocr_enabled,
+        "ocr_command": active.pdf_ocr_command,
+        "languages": active.pdf_ocr_languages,
+        "min_confidence": active.pdf_ocr_min_confidence,
+        "max_ocr_pages": active.pdf_ocr_max_pages,
+        "dpi": active.pdf_ocr_dpi,
     }
 
 
@@ -225,13 +225,13 @@ def _native_evidence(page, words: list[dict]) -> list[tuple[str, list[float], Kn
     return [(text, [box[0] - origin_x, box[1] - origin_y, box[2] - origin_x, box[3] - origin_y], layout, table) for text, box, layout, table in ordered]
 
 
-def parse_pdf_knowledge(content: bytes, options: dict | None = None) -> ParsedKnowledge:
+def parse_pdf_knowledge(content: bytes, options: dict | None = None, *, settings: KnowledgeSettings | None = None) -> ParsedKnowledge:
     """按页判断文字、扫描、混合与空白，OCR 不可靠时整份文档拒绝发布。"""
     import pdfplumber
     from pypdf import PdfReader
 
     options = dict(options or {})
-    runtime = options.pop("_pdf_runtime", None) or pdf_runtime_configuration()
+    runtime = options.pop("_pdf_runtime", None) or pdf_runtime_configuration(settings)
     mode = KnowledgePdfMode(options.get("pdf_mode", KnowledgePdfMode.AUTO))
     reader = PdfReader(io.BytesIO(content), strict=True)
     if reader.is_encrypted or not 1 <= len(reader.pages) <= MAX_PDF_PAGES:

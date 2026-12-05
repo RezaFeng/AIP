@@ -12,13 +12,13 @@ from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunState
 from app.core.enums.tool import BuiltinCapability
 from app.core.enums.mcp import SessionApprovalScope
 from app.core.enums.workspace import WorkspaceCoordination, WorkspaceExecution, WorkspaceMode
+from app.core.settings import WorkspaceSettings
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
@@ -106,9 +106,9 @@ async def ensure_idle(db: AsyncSession, thread: WorkspaceThread) -> None:
         raise protocol_conflict("请先完成或取消当前轮次")
 
 
-def require_workspace_dispatch() -> None:
+def require_workspace_dispatch(settings: WorkspaceSettings | None = None) -> None:
     """允许暂停新任务派发，历史及在途任务仍按现有权限处理。"""
-    if not get_config().WORKSPACE_CHAT_DISPATCH_ENABLED:
+    if not (settings or WorkspaceSettings()).dispatch_enabled:
         raise CustomException(status_code=503, custom_code=10005, detail="工作区暂时停止派发新任务")
 
 
@@ -212,9 +212,10 @@ async def list_workspace_threads(
     }
 
 
-async def list_available_workspace_models(db: AsyncSession) -> list[dict]:
+async def list_available_workspace_models(db: AsyncSession, *, settings: WorkspaceSettings | None = None) -> list[dict]:
     """返回工作区普通对话可用的已验证文本模型。"""
-    models = await workspace_text_models(db)
+    default_out = (settings or WorkspaceSettings()).default_max_output_tokens
+    models = await workspace_text_models(db, default_max_output_tokens=default_out)
     return [
         {
             "id": model.id,
@@ -236,8 +237,11 @@ async def update_workspace_thread(
     title: str | None,
     archived: bool | None,
     model_id: int | None,
+    settings: WorkspaceSettings | None = None,
+    redis_enabled: bool = False,
 ) -> dict:
     """按版本保存会话属性并同步工作区更新事件。"""
+    active = settings or WorkspaceSettings()
     thread = await owned_thread(db, thread_id, owner_id)
     if any(item is None for item in changes.values()):
         raise protocol_conflict("标题、归档状态和模型不能为空")
@@ -249,7 +253,7 @@ async def update_workspace_thread(
         raise protocol_conflict("主对话已更新，请刷新后操作")
     if archived is True or model_id is not None:
         await ensure_idle(db, thread)
-    if model_id is not None and not await workspace_text_models(db, model_id, lock=True):
+    if model_id is not None and not await workspace_text_models(db, model_id, lock=True, default_max_output_tokens=active.default_max_output_tokens):
         raise protocol_conflict("所选模型暂不可用，请选择其他模型")
     audit(db, "workspace.thread_updated", actor_id=owner_id, subject=thread_id)
     seq = await record_workspace_event(
@@ -263,7 +267,7 @@ async def update_workspace_thread(
         },
     )
     await db.commit()
-    await notify_workspace_event(thread_id, seq)
+    await notify_workspace_event(thread_id, seq, redis_enabled=redis_enabled)
     await db.refresh(thread)
     return thread_header(thread)
 
@@ -305,7 +309,14 @@ async def get_workspace_thread_snapshot(
     )
 
 
-async def cancel_workspace_thread_turn(db: AsyncSession, thread_id: str, turn: int, owner_id: int) -> None:
+async def cancel_workspace_thread_turn(
+    db: AsyncSession,
+    thread_id: str,
+    turn: int,
+    owner_id: int,
+    *,
+    redis_enabled: bool = False,
+) -> None:
     """原子停止后续派发、汇总和本轮尚未结束的任务。"""
     await owned_thread(db, thread_id, owner_id)
     cancelled = await db.execute(
@@ -322,9 +333,9 @@ async def cancel_workspace_thread_turn(db: AsyncSession, thread_id: str, turn: i
     audit(db, "workspace.turn_cancelled", actor_id=owner_id, subject=thread_id)
     seq = await record_workspace_event(db, thread_id, "turn_cancelled", turn=turn)
     await db.commit()
-    await notify_workspace_event(thread_id, seq)
+    await notify_workspace_event(thread_id, seq, redis_enabled=redis_enabled)
     for run in runs:
-        await notify_run_event(run.id, await get_event_seq(db, run.id))
+        await notify_run_event(run.id, await get_event_seq(db, run.id), redis_enabled=redis_enabled)
 
 
 async def approve_workspace_thread_run(
@@ -337,6 +348,7 @@ async def approve_workspace_thread_run(
     decision: str,
     decisions: list[dict] | None,
     scope: SessionApprovalScope,
+    redis_enabled: bool = False,
 ) -> None:
     """在主对话内校验归属后提交成员或普通对话运行审批决定。"""
     thread = await owned_thread(db, thread_id, owner_id)
@@ -382,8 +394,8 @@ async def approve_workspace_thread_run(
         payload={"run_id": run.id, "decision": decision},
     )
     await db.commit()
-    await notify_run_event(run.id, await get_event_seq(db, run.id))
-    await notify_workspace_event(thread_id, seq)
+    await notify_run_event(run.id, await get_event_seq(db, run.id), redis_enabled=redis_enabled)
+    await notify_workspace_event(thread_id, seq, redis_enabled=redis_enabled)
 
 
 async def _dispatch_replay(db: AsyncSession, thread_id: str, request_id: Any, fingerprint: str) -> tuple[int, dict] | None:
@@ -398,9 +410,10 @@ async def _dispatch_replay(db: AsyncSession, thread_id: str, request_id: Any, fi
     }
 
 
-async def _create_fallback_run(db: AsyncSession, thread: WorkspaceThread, body: Any) -> AgentRun:
+async def _create_fallback_run(db: AsyncSession, thread: WorkspaceThread, body: Any, *, settings: WorkspaceSettings | None = None) -> AgentRun:
     """创建普通模型 Run，沿用会话的附件校验和内置工具审批。"""
-    models = await workspace_text_models(db, thread.model_id, lock=True)
+    active = settings or WorkspaceSettings()
+    models = await workspace_text_models(db, thread.model_id, lock=True, default_max_output_tokens=active.default_max_output_tokens)
     if not models:
         detail = "所选模型暂不可用，请选择其他模型" if thread.model_id else "缺少可用的已验证文本模型，请检查模型目录"
         raise protocol_conflict(detail)
@@ -417,7 +430,7 @@ async def _create_fallback_run(db: AsyncSession, thread: WorkspaceThread, body: 
         thread.owner_id,
         model_id=model.id,
         input_text=body.message,
-        agent_builtin_capabilities=[BuiltinCapability.CODE_EXECUTION.value] if (get_config().CODE_SANDBOX_ENABLED and has_tools) else [],
+        agent_builtin_capabilities=[BuiltinCapability.CODE_EXECUTION.value] if (active.code_sandbox_enabled and has_tools) else [],
     )
     run.ag_ui_run_id = str(body.request_id)
     if body.skill_ids:
@@ -427,7 +440,14 @@ async def _create_fallback_run(db: AsyncSession, thread: WorkspaceThread, body: 
     return run
 
 
-async def _record_workspace_catalog(db: AsyncSession, thread: WorkspaceThread, body: Any, fingerprint: str) -> tuple[int, dict]:
+async def _record_workspace_catalog(
+    db: AsyncSession,
+    thread: WorkspaceThread,
+    body: Any,
+    fingerprint: str,
+    *,
+    redis_enabled: bool = False,
+) -> tuple[int, dict]:
     """在主对话记录目录查询，无需 Worker 执行。"""
     if not await claim_thread(db, thread, body.expected_version):
         existing = await _dispatch_replay(db, thread.id, body.request_id, fingerprint)
@@ -455,11 +475,21 @@ async def _record_workspace_catalog(db: AsyncSession, thread: WorkspaceThread, b
         payload={"mode": body.mode, "run_ids": [], "catalog": True},
     )
     await db.commit()
-    await notify_workspace_event(thread.id, seq)
+    await notify_workspace_event(thread.id, seq, redis_enabled=redis_enabled)
     return 201, dict(turn=body.expected_version)
 
 
-async def _continue_workspace_turn(db: AsyncSession, thread: WorkspaceThread, actor: Admin, body: Any, fingerprint: str, turn: int) -> tuple[int, dict]:
+async def _continue_workspace_turn(
+    db: AsyncSession,
+    thread: WorkspaceThread,
+    actor: Admin,
+    body: Any,
+    fingerprint: str,
+    turn: int,
+    *,
+    settings: WorkspaceSettings | None = None,
+    redis_enabled: bool = False,
+) -> tuple[int, dict]:
     """创建关联续跑轮次，保留已完成的阶段和匹配计划。"""
     if not await claim_thread(db, thread, body.expected_version):
         existing = await _dispatch_replay(db, thread.id, body.request_id, fingerprint)
@@ -505,7 +535,7 @@ async def _continue_workspace_turn(db: AsyncSession, thread: WorkspaceThread, ac
         routing=dict(plan, resumed_from=turn, reused_run_ids=reuse_ids),
     )
     db.add(dispatch)
-    await initialize_workspace_budget(db, thread.id, dispatch.turn)
+    await initialize_workspace_budget(db, thread.id, dispatch.turn, settings=settings)
     if ordinary:
         if not retries:
             raise protocol_conflict("原轮次已经结束")
@@ -514,6 +544,7 @@ async def _continue_workspace_turn(db: AsyncSession, thread: WorkspaceThread, ac
             db,
             thread,
             body.model_copy(update=dict(message=text, artifact_ids=attachments, context_artifact_ids=context)),
+            settings=settings,
         )
         fallback.workspace_source_ids = retries[0].workspace_source_ids
         dispatch.fallback_run_id = fallback.id
@@ -573,16 +604,25 @@ async def _continue_workspace_turn(db: AsyncSession, thread: WorkspaceThread, ac
         payload={"mode": dispatch.mode, "run_ids": created_run_ids, "resumed_from": turn},
     )
     await db.commit()
-    await notify_workspace_event(thread.id, seq)
+    await notify_workspace_event(thread.id, seq, redis_enabled=redis_enabled)
     return 201, dict(turn=dispatch.turn)
 
 
-async def _dispatch_manual_turn(db: AsyncSession, thread: WorkspaceThread, actor: Admin, body: Any, fingerprint: str) -> tuple[int, dict]:
+async def _dispatch_manual_turn(
+    db: AsyncSession,
+    thread: WorkspaceThread,
+    actor: Admin,
+    body: Any,
+    fingerprint: str,
+    *,
+    settings: WorkspaceSettings | None = None,
+    redis_enabled: bool = False,
+) -> tuple[int, dict]:
     """在指定成员模式下沿用同一派发契约写入轮次并创建成员运行。"""
     agent = await db.get(AgentConfig, body.agent_id)
     if agent is None or agent.is_deleted or not await can_use_agent(db, agent.id, actor.id):
         raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
-    require_workspace_dispatch()
+    require_workspace_dispatch(settings)
     if not await claim_thread(db, thread, body.expected_version):
         existing = await _dispatch_replay(db, thread.id, body.request_id, fingerprint)
         if existing:
@@ -617,7 +657,7 @@ async def _dispatch_manual_turn(db: AsyncSession, thread: WorkspaceThread, actor
             ),
         ),
     )
-    await initialize_workspace_budget(db, thread.id, body.expected_version)
+    await initialize_workspace_budget(db, thread.id, body.expected_version, settings=settings)
     created_run = await create_workspace_run(
         db,
         thread.id,
@@ -640,14 +680,23 @@ async def _dispatch_manual_turn(db: AsyncSession, thread: WorkspaceThread, actor
         payload={"mode": WorkspaceMode.MANUAL, "run_ids": [created_run.id]},
     )
     await db.commit()
-    await notify_workspace_event(thread.id, seq)
+    await notify_workspace_event(thread.id, seq, redis_enabled=redis_enabled)
     return 201, {
         "turn": body.expected_version,
     }
 
 
-async def dispatch_workspace_turn(db: AsyncSession, thread_id: str, actor: Admin, body: Any) -> tuple[int, dict]:
+async def dispatch_workspace_turn(
+    db: AsyncSession,
+    thread_id: str,
+    actor: Admin,
+    body: Any,
+    *,
+    settings: WorkspaceSettings | None = None,
+    redis_enabled: bool = False,
+) -> tuple[int, dict]:
     """先完成只读语义决策，再原子保存全部子任务和执行快照。"""
+    active = settings or WorkspaceSettings()
     thread = await owned_thread(db, thread_id, actor.id)
     legacy_fields = {"member_ids", "consult_all"} if not body.member_ids and not body.consult_all else set()
     if body.resume_turn is None:
@@ -673,10 +722,10 @@ async def dispatch_workspace_turn(db: AsyncSession, thread_id: str, actor: Admin
     elif body.agent_id is not None:
         raise protocol_conflict("仅指定成员模式允许传入 agent_id")
     if is_catalog:
-        return await _record_workspace_catalog(db, thread, body, fingerprint)
-    require_workspace_dispatch()
+        return await _record_workspace_catalog(db, thread, body, fingerprint, redis_enabled=redis_enabled)
+    require_workspace_dispatch(active)
     if body.mode == WorkspaceMode.MANUAL and not continuing:
-        return await _dispatch_manual_turn(db, thread, actor, body, fingerprint)
+        return await _dispatch_manual_turn(db, thread, actor, body, fingerprint, settings=active, redis_enabled=redis_enabled)
     source_ids_for_continue = None
     if body.resume_turn is not None and not continuing:
         raise protocol_conflict("继续原轮次时请使用「继续执行」")
@@ -691,7 +740,16 @@ async def dispatch_workspace_turn(db: AsyncSession, thread_id: str, actor: Admin
         if body.resume_turn is not None:
             if body.resume_turn not in targets:
                 raise protocol_conflict("该轮次已继续或当前无法继续，请刷新后查看")
-            return await _continue_workspace_turn(db, thread, actor, body, fingerprint, body.resume_turn)
+            return await _continue_workspace_turn(
+                db,
+                thread,
+                actor,
+                body,
+                fingerprint,
+                body.resume_turn,
+                settings=active,
+                redis_enabled=redis_enabled,
+            )
         if len(targets) > 1:
             return 200, dict(question="有多个未完成的轮次，请展开对应轮次并选择「继续执行」。", continuation_options=targets)
         if targets:
@@ -792,7 +850,7 @@ async def dispatch_workspace_turn(db: AsyncSession, thread_id: str, actor: Admin
             reason="同题征询指定成员",
         )
     else:
-        if not await initialize_workspace_budget(db, thread.id, body.expected_version, before_claim=True):
+        if not await initialize_workspace_budget(db, thread.id, body.expected_version, before_claim=True, settings=active):
             existing = await _dispatch_replay(db, thread.id, body.request_id, fingerprint)
             if existing:
                 return existing
@@ -806,9 +864,10 @@ async def dispatch_workspace_turn(db: AsyncSession, thread_id: str, actor: Admin
             recent,
             budget_identity=(thread.id, body.expected_version),
             preferred_model_id=thread.model_id,
+            settings=active,
         )
     if decision.agent_catalog and not decision.assignments and not body.artifact_ids and not body.context_artifact_ids:
-        return await _record_workspace_catalog(db, thread, body, fingerprint)
+        return await _record_workspace_catalog(db, thread, body, fingerprint, redis_enabled=redis_enabled)
     if decision.question or (not continuing and not decision.assignments and (body.mode == WorkspaceMode.COLLABORATE or decision.missing)):
         return 200, {
             "question": decision.question
@@ -842,7 +901,7 @@ async def dispatch_workspace_turn(db: AsyncSession, thread_id: str, actor: Admin
         request_id=str(body.request_id),
         fingerprint=fingerprint,
         coordination=WorkspaceCoordination.PENDING if coordinating else None,
-        allow_followup=len(decision.assignments) == 2 and decision.allow_followup and get_config().WORKSPACE_CHAT_FOLLOWUP_ENABLED,
+        allow_followup=len(decision.assignments) == 2 and decision.allow_followup and active.followup_enabled,
         routing=dict(
             policy_version=4,
             reason_type=decision.reason_type if decision.assignments else "fallback",
@@ -862,10 +921,10 @@ async def dispatch_workspace_turn(db: AsyncSession, thread_id: str, actor: Admin
         ),
     )
     db.add(dispatch)
-    await initialize_workspace_budget(db, thread.id, dispatch.turn)
+    await initialize_workspace_budget(db, thread.id, dispatch.turn, settings=active)
     created_run_ids: list[str] = []
     if not decision.assignments:
-        run = await _create_fallback_run(db, thread, body)
+        run = await _create_fallback_run(db, thread, body, settings=active)
         run.workspace_source_ids = source_ids or None
         dispatch.fallback_run_id = run.id
         created_run_ids.append(run.id)
@@ -911,7 +970,7 @@ async def dispatch_workspace_turn(db: AsyncSession, thread_id: str, actor: Admin
         payload={"mode": dispatch.mode, "run_ids": created_run_ids},
     )
     await db.commit()
-    await notify_workspace_event(thread.id, seq)
+    await notify_workspace_event(thread.id, seq, redis_enabled=redis_enabled)
     return 201, {
         "turn": body.expected_version,
     }

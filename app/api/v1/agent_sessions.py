@@ -12,6 +12,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_config
 from app.core.enums.run import SessionModelReason
 from app.core.custom_exception import CustomException
 from app.core.response import api_response
@@ -328,13 +329,14 @@ async def check_attachments(
     if len(context_ids) != len(body.context_artifact_ids) or not context_ids <= set(body.artifact_ids):
         raise CustomException(status_code=400, custom_code=10006, detail="上下文文件须属于消息附件且不可重复")
     model = await validate_session_model(db, agent, await effective_session_model(db, session, agent))
+    artifact_settings = get_config().to_artifact_settings()
     items = await uploaded_artifacts(db, actor.id, body.artifact_ids)
-    size = await check_context_files(items, context_ids, model)
+    size = await check_context_files(items, context_ids, model, settings=artifact_settings)
     return api_response(
         data={
             "valid": True,
             "context_bytes": size,
-            "max_context_bytes": context_max_bytes(),
+            "max_context_bytes": context_max_bytes(artifact_settings),
         },
     )
 

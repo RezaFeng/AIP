@@ -22,7 +22,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import undefer
 
-from app.core.config import get_config
+from app.core.settings import AppSettings
 from app.core.enums.common import MessageRole
 from app.core.enums.run import RunEventType
 from app.core.enums.memory import MemoryRetrievalStatus, MemoryScope, MemorySource, MemoryUseMode
@@ -122,7 +122,8 @@ async def _semantic_rank(
     automatic: bool = False,
 ) -> list[PersonalMemory]:
     """同一向量空间内为有限候选计算相似度，上游故障时返回空语义召回。"""
-    if not candidates or not query.strip() or get_config().MEMORY_EMBEDDING_MODEL_ID is None:
+    knowledge_settings = (getattr(context, "settings", None) or AppSettings()).knowledge
+    if not candidates or not query.strip() or knowledge_settings.memory_embedding_model_id is None:
         return []
     timeout = AUTOMATIC_SEMANTIC_SECONDS if automatic else SEARCH_SEMANTIC_SECONDS
     threshold = AUTOMATIC_MIN_SIMILARITY if automatic else SEARCH_MIN_SIMILARITY
@@ -130,14 +131,14 @@ async def _semantic_rank(
         async with asyncio.timeout(timeout):
             async with context.sessions() as db:
                 run = await context.require_active(db, enabled=lambda current: current.session_id is not None)
-                target = await memory_embedding_model(db)
+                target = await memory_embedding_model(db, settings=knowledge_settings)
                 if target is None:
                     return []
                 rows = await _current_rows(db, run, {row.id for row in candidates}, revision=revision, embedding_space=target.space)
             vectors = [(row, rows[row.id, row.version].embedding) for row in candidates if (row.id, row.version) in rows]
             if not vectors:
                 return []
-            query_vector = await embed_memory_text(context.sessions, target, query, timeout=timeout)
+            query_vector = await embed_memory_text(context.sessions, target, query, timeout=timeout, settings=knowledge_settings)
             scored = [
                 (math.fsum(a * b for a, b in zip(vector, query_vector, strict=True)), row)
                 for row, vector in vectors

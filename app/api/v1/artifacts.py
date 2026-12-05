@@ -16,10 +16,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from urllib.parse import quote
 
+from app.core.config import get_config
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.security import get_current_admin, require_admin
+from app.core.settings import ArtifactStorageSettings
 from app.db.session import get_db_session
 from app.models.admin import Admin
 from app.models.agent_run import AgentRun
@@ -73,7 +75,7 @@ async def _owned_artifact(db: AsyncSession, artifact_id: str, owner_id: int, *, 
     return artifact
 
 
-async def _cleanup_failed_uploads(saved: list[tuple[Artifact, Path]], root: Path) -> None:
+async def _cleanup_failed_uploads(saved: list[tuple[Artifact, Path]], root: Path, settings: ArtifactStorageSettings) -> None:
     """逐项尝试清理整批文件，保留上传或提交时的原始错误。"""
     for item, path in saved:
         try:
@@ -81,7 +83,7 @@ async def _cleanup_failed_uploads(saved: list[tuple[Artifact, Path]], root: Path
         except OSError as exc:
             logger.warning("上传回滚后的本地清理失败：{}", type(exc).__name__)
         try:
-            await delete_blob(root, item.storage_key)
+            await delete_blob(root, item.storage_key, settings=settings)
         except Exception as exc:
             logger.warning("上传回滚后的对象清理失败：{}", type(exc).__name__)
 
@@ -94,26 +96,27 @@ async def upload_artifacts(
     db: AsyncSession = Depends(get_db_session),
 ):
     """校验并持久化本批文件；任一失败时清理本批写入。"""
+    settings = get_config().to_artifact_settings()
     length = request.headers.get("content-length")
-    if length is not None and length.isdecimal() and int(length) > MAX_FILES * upload_max_bytes() + 1024 * 1024:
+    if length is not None and length.isdecimal() and int(length) > MAX_FILES * upload_max_bytes(settings) + 1024 * 1024:
         raise CustomException(status_code=413, custom_code=10005, detail="上传请求超过大小限制")
     if not 1 <= len(files) <= MAX_FILES:
         raise CustomException(status_code=400, custom_code=10006, detail="每批只允许上传 1 到 5 个文件")
-    root = artifact_root()
+    root = artifact_root(settings)
     saved: list[tuple[Artifact, Path]] = []
     try:
         for file in files:
-            saved.append(await save_upload(file, actor.id, root))
-        await enforce_owner_quota(db, actor.id, add_count=len(saved), add_bytes=sum((item.byte_size for item, _ in saved)))
+            saved.append(await save_upload(file, actor.id, root, settings=settings))
+        await enforce_owner_quota(db, actor.id, add_count=len(saved), add_bytes=sum((item.byte_size for item, _ in saved)), settings=settings)
         db.add_all([item for item, _ in saved])
         await db.commit()
     except ArtifactValidationError as exc:
         await db.rollback()
-        await _cleanup_failed_uploads(saved, root)
+        await _cleanup_failed_uploads(saved, root, settings)
         raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
     except BaseException:
         await db.rollback()
-        await _cleanup_failed_uploads(saved, root)
+        await _cleanup_failed_uploads(saved, root, settings)
         raise
     return api_response(
         http_code=201,
@@ -139,7 +142,8 @@ async def list_development_files(
     db: AsyncSession = Depends(get_db_session),
 ):
     """仅开发环境管理员可盘点自己的上传物及产物，返回原名与磁盘名而不返回绝对路径。"""
-    result = await list_cleanup_files(db, actor.id, agent_id=agent_id, session_id=session_id, page=page, page_size=page_size)
+    settings = get_config().to_artifact_settings()
+    result = await list_cleanup_files(db, actor.id, agent_id=agent_id, session_id=session_id, page=page, page_size=page_size, settings=settings)
     response = api_response(data=result.model_dump(mode="json"), is_pop=False)
     response.headers["Cache-Control"] = "no-store"
     return response
@@ -148,7 +152,8 @@ async def list_development_files(
 @router.post("/dev-files/delete", summary="开发环境按名称批量物理删除本地文件")
 async def delete_development_files(body: ArtifactCleanupIn, actor: Admin = Depends(require_admin), db: AsyncSession = Depends(get_db_session)):
     """清理本人文件并撤销记录访问；原名歧义、受保护资源及未结束任务在整批删除前拒绝。"""
-    result = await cleanup_files(db, actor.id, body.filenames)
+    settings = get_config().to_artifact_settings()
+    result = await cleanup_files(db, actor.id, body.filenames, settings=settings)
     response = api_response(data=result.model_dump(mode="json"))
     response.headers["Cache-Control"] = "no-store"
     return response
@@ -207,8 +212,9 @@ async def preview_artifact(artifact_id: str, actor: Admin = Depends(get_current_
     item = await _owned_artifact(db, artifact_id, actor.id)
     if item.media_type not in PREVIEW_MEDIA_TYPES:
         raise CustomException(status_code=415, custom_code=10006, detail="暂不支持该类型的预览，请下载原件查看")
+    settings = get_config().to_artifact_settings()
     try:
-        content = await read_blob(artifact_root(), item.storage_key, max_bytes=artifact_read_max_bytes())
+        content = await read_blob(artifact_root(settings), item.storage_key, max_bytes=artifact_read_max_bytes(settings), settings=settings)
     except (OSError, ValueError, BotoCoreError, ClientError):
         raise CustomException(status_code=404, custom_code=10002, detail="文件不存在") from None
     try:
@@ -226,9 +232,10 @@ async def preview_artifact(artifact_id: str, actor: Admin = Depends(get_current_
 async def download_artifact(artifact_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """逐次校验所有权后返回文件字节流，下载响应保留文件媒体类型。"""
     item = await _owned_artifact(db, artifact_id, actor.id)
-    if using_s3():
+    settings = get_config().to_artifact_settings()
+    if using_s3(settings):
         try:
-            content = await read_blob(artifact_root(), item.storage_key, max_bytes=artifact_read_max_bytes())
+            content = await read_blob(artifact_root(settings), item.storage_key, max_bytes=artifact_read_max_bytes(settings), settings=settings)
         except (OSError, ValueError, BotoCoreError, ClientError):
             raise CustomException(status_code=404, custom_code=10002, detail="文件不存在") from None
         return Response(
@@ -240,7 +247,7 @@ async def download_artifact(artifact_id: str, actor: Admin = Depends(get_current
                 "Cache-Control": "private, no-store",
             },
         )
-    path = storage_path(artifact_root(), item.storage_key)
+    path = storage_path(artifact_root(settings), item.storage_key)
     if not path.is_file() or path.is_symlink():
         raise CustomException(status_code=404, custom_code=10002, detail="文件不存在")
     return FileResponse(
@@ -266,8 +273,9 @@ async def delete_artifact(artifact_id: str, actor: Admin = Depends(get_current_a
     item.state = ArtifactState.DELETED
     item.is_deleted = 1
     await db.commit()
+    settings = get_config().to_artifact_settings()
     try:
-        await delete_blob(artifact_root(), item.storage_key)
+        await delete_blob(artifact_root(settings), item.storage_key, settings=settings)
     except (OSError, BotoCoreError, ClientError) as exc:
         logger.warning("已撤销文件 {} 的访问，但文件清理失败：{}", artifact_id, type(exc).__name__)
     return api_response(
@@ -287,8 +295,9 @@ async def read_tool_result_page(
 ):
     """每页重验所有者、保留期限及摘要，不访问远端也不公开存储键。"""
     await _owned_artifact(db, artifact_id, actor.id)
+    settings = get_config().to_artifact_settings()
     try:
-        page = await read_result_page(db, artifact_id, actor.id, offset=offset, expected_sha256=expected_sha256)
+        page = await read_result_page(db, artifact_id, actor.id, offset=offset, expected_sha256=expected_sha256, settings=settings)
     except ValueError:
         raise CustomException(status_code=409, custom_code=10003, detail="结果不可读取、摘要不符或偏移无效") from None
     response = api_response(data=page, is_pop=False)

@@ -146,6 +146,7 @@ async def build_workspace_stream(
     after: int = 0,
     last_event_id: str | None = None,
     raw_run_cursors: str | None = None,
+    redis_enabled: bool = False,
 ) -> StreamingResponse:
     """在单条持久 SSE 上回放并实时多路复用主对话领域事件与全部活跃 Run 帧。"""
     thread = await db.get(WorkspaceThread, thread_id)
@@ -209,7 +210,7 @@ async def build_workspace_stream(
         referenced_run_ids: set[str] = set(run_cursors.keys())
         last_activity = last_heartbeat = time.monotonic()
 
-        async with MultiChannelEventSubscription((workspace_thread_channel(thread_id),)) as subscription:
+        async with MultiChannelEventSubscription((workspace_thread_channel(thread_id),), redis_enabled=redis_enabled) as subscription:
             while not await request.is_disconnected():
                 current_thread = await authorized_thread()
                 if current_thread is None:

@@ -21,7 +21,7 @@ from tests.test_knowledge import KnowledgeModel
 NO_MATCH_RESULT = dict(status="no_match", hits=[], message="本次查询未找到相关的个人记忆。")
 
 
-async def _query(client, headers, sessions, checkpoint, path, query, *, tool_query=None, use_tool=True):
+async def _query(client, headers, sessions, checkpoint, path, query, *, tool_query=None, use_tool=True, settings=None):
     """提交一轮会话并捕获真实模型输入边界处的检索结果。"""
     response = await submit_agent_run(
         client,
@@ -72,7 +72,14 @@ async def _query(client, headers, sessions, checkpoint, path, query, *, tool_que
 
     model = ProbeModel(responses=[])
     async with asyncio.timeout(10):
-        result = await execute_text_run(sessions, run_id, model, checkpoint, resolve_tools=make_worker_tool_resolver(sessions))
+        result = await execute_text_run(
+            sessions,
+            run_id,
+            model,
+            checkpoint,
+            resolve_tools=make_worker_tool_resolver(sessions, settings=settings),
+            settings=settings,
+        )
     assert result.state == "completed", result.failure_code
     return f"/api/v1/runs/{run_id}/memory-retrievals", observed
 

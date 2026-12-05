@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.custom_exception import CustomException
 from app.core.enums.run import RunState
 from app.core.enums.workspace import WorkspaceCoordination, WorkspaceFollowup
+from app.core.settings import WorkspaceSettings
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
@@ -435,8 +436,14 @@ async def summarize_workspace(model, request: str, sources: list[dict], missing:
     }
 
 
-async def coordinate_workspace_turn(sessions: async_sessionmaker[AsyncSession]) -> bool:
+async def coordinate_workspace_turn(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    settings: WorkspaceSettings | None = None,
+    redis_enabled: bool = False,
+) -> bool:
     """Worker 拾取可推进的主轮次，补证原子派发，汇总按租约恢复。"""
+    active = settings or WorkspaceSettings()
     now = shanghai_now(naive=True)
     child_busy = (
         select(AgentRun.id)
@@ -495,9 +502,9 @@ async def coordinate_workspace_turn(sessions: async_sessionmaker[AsyncSession]) 
             historical = [await db.get(AgentRun, run_id) for run_id in historical_ids]
             historical = [run for run in historical if run is not None and run.owner_id == owner.id]
             sources, missing = await summary_sources(db, dispatch, owner.id, [*historical, *runs])
-            models = await workspace_text_models(db, thread.model_id)
+            models = await workspace_text_models(db, thread.model_id, default_max_output_tokens=active.default_max_output_tokens)
             if not models and thread.model_id is not None:
-                models = await workspace_text_models(db)
+                models = await workspace_text_models(db, default_max_output_tokens=active.default_max_output_tokens)
             summary_model_meta = models[0][0] if models and sources else None
             try:
                 model = build_chat_model(*models[0], max_output_tokens=1800) if models and sources else None
@@ -515,6 +522,7 @@ async def coordinate_workspace_turn(sessions: async_sessionmaker[AsyncSession]) 
                         estimated_input_tokens=est_input,
                         max_output_tokens=1800,
                         call_scope="summary",
+                        default_max_output_tokens=active.default_max_output_tokens,
                     )
                 except WorkspaceBudgetExceeded as exc:
                     model = None
@@ -566,5 +574,5 @@ async def coordinate_workspace_turn(sessions: async_sessionmaker[AsyncSession]) 
 
     changed, event_signal = await _finish_coordination()
     if event_signal is not None:
-        await notify_workspace_event(*event_signal)
+        await notify_workspace_event(*event_signal, redis_enabled=redis_enabled)
     return changed

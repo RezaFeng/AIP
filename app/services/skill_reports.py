@@ -29,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.enums.common import Visibility
 from app.core.enums.tool import ToolFeedbackFailure
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
+from app.core.settings import AppSettings
 from app.models.artifact import Artifact
 from app.models.skill import RunSkill, Skill
 from app.models.skill_template import SkillTemplate
@@ -409,7 +410,8 @@ def skill_document_tool(context: ToolContext):
                 raise ValueError("模板文件不可用")
             if source.owner_id != available[0].owner_id or source.status != 1:
                 raise ValueError("模板文件归属无效")
-            raw = await read_blob(artifact_root(), source.storage_key, max_bytes=MAX_TEMPLATE_BYTES)
+            active_settings = getattr(context, "settings", None) or AppSettings()
+            raw = await read_blob(artifact_root(active_settings.artifact), source.storage_key, max_bytes=MAX_TEMPLATE_BYTES, settings=active_settings.artifact)
             if hashlib.sha256(raw).hexdigest() != source.sha256:
                 raise ValueError("模板完整性校验失败")
             schema = template.fields_schema
@@ -480,8 +482,10 @@ def skill_document_tool(context: ToolContext):
             context.lease_token,
             filename,
             data,
-            artifact_root(),
+            artifact_root(active_settings.artifact),
             template_source=provenance,
+            settings=active_settings.artifact,
+            redis_enabled=active_settings.run.redis_enabled,
         )
         return json.dumps(
             {

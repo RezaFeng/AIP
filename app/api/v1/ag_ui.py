@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.session_runs import build_run_stream, create_session_run, get_authorized_run, get_visible_session, load_session_message_details
+from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums.common import MessageRole
 from app.core.enums.run import AgUiConflictReason, ApprovalState, SessionSubmissionReason
@@ -183,6 +184,7 @@ async def submit_agent_input(
         user_message = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == existing.id, AgentRunMessage.role == MessageRole.USER))
         if user_message.ag_ui_message_id != body.messages[-1].id:
             raise protocol_conflict("幂等重试的用户消息 ID 已变化", reason=SessionSubmissionReason.REQUEST_CONFLICT)
+    config = get_config()
     run = await create_session_run(
         agent_id,
         body.thread_id,
@@ -192,9 +194,17 @@ async def submit_agent_input(
         commit=True,
         protocol_run_id=body.run_id,
         protocol_user_message_id=body.messages[-1].id,
+        artifact_settings=config.to_artifact_settings(),
     )
     business_run_id = run.id
-    response = await build_run_stream(business_run_id, request, actor, db, stop_at_interrupt=True)
+    response = await build_run_stream(
+        business_run_id,
+        request,
+        actor,
+        db,
+        stop_at_interrupt=True,
+        redis_enabled=config.REDIS_ENABLED,
+    )
     response.headers["X-Y-Point-Run-ID"] = business_run_id
     response.headers["X-Y-Point-After"] = "0"
     return response
@@ -271,12 +281,21 @@ async def resume_agent(agent_id: int, body: RunAgentInput, request: Request, act
             state_event.details = {
                 "protocol_run_id": body.run_id,
             }
+        config = get_config()
         await db.commit()
-        await notify_run_event(run.id, latest_seq)
+        await notify_run_event(run.id, latest_seq, redis_enabled=config.REDIS_ENABLED)
     else:
         raise protocol_conflict("审批已由另一请求决定")
     business_run_id = run.id
-    response = await build_run_stream(business_run_id, request, actor, db, after=cursor, stop_at_interrupt=True)
+    response = await build_run_stream(
+        business_run_id,
+        request,
+        actor,
+        db,
+        after=cursor,
+        stop_at_interrupt=True,
+        redis_enabled=config.REDIS_ENABLED,
+    )
     response.headers["X-Y-Point-Run-ID"] = business_run_id
     response.headers["X-Y-Point-After"] = str(cursor)
     return response

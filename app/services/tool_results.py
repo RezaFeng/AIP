@@ -87,8 +87,10 @@ async def deliver_large_result(payload, data: bytes, context: ToolContext, *, so
             context.lease_token,
             f"{tool_kind}-result-{hashlib.sha256(call_id.encode()).hexdigest()[:24]}.json",
             data,
-            artifact_root(),
+            artifact_root(active.artifact),
             tool_result=source,
+            settings=active.artifact,
+            redis_enabled=active.run.redis_enabled,
         )
         result.update(
             {
@@ -182,9 +184,10 @@ async def read_result_page(
     digest = item.sha256
     if expected_sha256 is not None and expected_sha256 != digest:
         raise ValueError("结果摘要不匹配，请重新获取引用")
-    max_bytes, preview_bytes = _result_limits(item.tool_result.get("tool_kind"), settings)
+    active = settings or AppSettings()
+    max_bytes, preview_bytes = _result_limits(item.tool_result.get("tool_kind"), active)
     try:
-        content = await read_blob(artifact_root(), item.storage_key, max_bytes=max_bytes)
+        content = await read_blob(artifact_root(active.artifact), item.storage_key, max_bytes=max_bytes, settings=active.artifact)
     except Exception:
         raise ValueError("结果正文不可用或超过当前读取预算，请重新核实引用") from None
     await db.refresh(item)

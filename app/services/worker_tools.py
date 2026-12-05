@@ -293,7 +293,7 @@ class SessionFileToolSource:
                 effect=ToolEffect.READ,
                 recovery=RecoveryPolicy.SAFE,
                 display_name="列出会话文件",
-                prompt_fragment=session_files_prompt_fragment(),
+                prompt_fragment=session_files_prompt_fragment(context.settings.artifact),
             ),
             ToolSpec(
                 name="read_session_file",

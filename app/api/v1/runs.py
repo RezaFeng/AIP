@@ -144,7 +144,7 @@ async def cancel_run(run_id: str, actor: Admin = Depends(get_current_admin), db:
         await db.rollback()
         raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from None
     event_seq = await get_event_seq(db, run.id)
-    await notify_run_event(run.id, event_seq)
+    await notify_run_event(run.id, event_seq, redis_enabled=get_config().REDIS_ENABLED)
     return api_response(data=_run_data(run, event_seq), datetime_format=False)
 
 
@@ -288,4 +288,4 @@ async def stream_events(
     db: AsyncSession = Depends(get_db_session),
 ):
     """从持久化游标补发标准事件；订阅断开不取消 Worker。"""
-    return await build_run_stream(run_id, request, actor, db, after=after, last_event_id=last_event_id)
+    return await build_run_stream(run_id, request, actor, db, after=after, last_event_id=last_event_id, redis_enabled=get_config().REDIS_ENABLED)

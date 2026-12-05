@@ -17,7 +17,7 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.config import get_config
+from app.core.settings import KnowledgeSettings
 from app.core.custom_exception import CustomException
 from app.core.enums.model import UpstreamRetryOperation
 from app.core.enums.memory import MemoryScope
@@ -47,9 +47,9 @@ class MemoryEmbeddingModel:
     space: str
 
 
-async def memory_embedding_model(db: AsyncSession) -> MemoryEmbeddingModel | None:
+async def memory_embedding_model(db: AsyncSession, *, settings: KnowledgeSettings | None = None) -> MemoryEmbeddingModel | None:
     """仅使用明确配置且已验证维度的嵌入模型。"""
-    model_id = get_config().MEMORY_EMBEDDING_MODEL_ID
+    model_id = (settings or KnowledgeSettings()).memory_embedding_model_id
     if model_id is None:
         return None
     try:
@@ -67,15 +67,23 @@ async def embed_memory_text(
     text: str,
     *,
     timeout: float,
+    settings: KnowledgeSettings | None = None,
 ) -> list[float]:
     """执行一次嵌入请求，短暂故障触发个人记忆独立冷却。"""
+    active = settings or KnowledgeSettings()
     provider_id = target.provider.id
     async with sessions.begin() as db:
         probe = await claim_recovery_probe(db, provider_id, OPERATION)
     failure = None
     try:
         async with asyncio.timeout(timeout):
-            result = await embed_texts(target.model, target.provider, [text], dimensions=target.model.embedding_dimensions)
+            result = await embed_texts(
+                target.model,
+                target.provider,
+                [text],
+                dimensions=target.model.embedding_dimensions,
+                timeout_seconds=active.embedding_timeout_seconds,
+            )
         return result.vectors[0]
     except EmbeddingTemporaryError as exc:
         failure = exc
@@ -124,14 +132,19 @@ async def _claim_memory(db: AsyncSession, target: MemoryEmbeddingModel, now, lea
     return row if claimed.rowcount == 1 else None
 
 
-async def process_next_memory_embedding(sessions: async_sessionmaker[AsyncSession]) -> bool:
+async def process_next_memory_embedding(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    settings: KnowledgeSettings | None = None,
+) -> bool:
     """处理一个记忆版本，发布前复核授权、版本、租约及向量空间。"""
-    if get_config().MEMORY_EMBEDDING_MODEL_ID is None:
+    active = settings or KnowledgeSettings()
+    if active.memory_embedding_model_id is None:
         return False
     now = shanghai_now(naive=True)
     lease = now + timedelta(seconds=INDEX_LEASE_SECONDS)
     async with sessions.begin() as db:
-        target = await memory_embedding_model(db)
+        target = await memory_embedding_model(db, settings=active)
         if target is None:
             return False
         row = await _claim_memory(db, target, now, lease)
@@ -143,11 +156,11 @@ async def process_next_memory_embedding(sessions: async_sessionmaker[AsyncSessio
         PersonalMemory.embedding_available_at == lease,
     )
     async with sessions() as db:
-        current = await memory_embedding_model(db)
+        current = await memory_embedding_model(db, settings=active)
         if current is None or current.space != target.space or not await db.scalar(select(PersonalMemory.id).where(*held, *_indexable())):
             return False
     try:
-        vector = await embed_memory_text(sessions, current, f"{row.title}\n{row.memory_text}", timeout=INDEX_TIMEOUT_SECONDS)
+        vector = await embed_memory_text(sessions, current, f"{row.title}\n{row.memory_text}", timeout=INDEX_TIMEOUT_SECONDS, settings=active)
     except EMBEDDING_ERRORS as exc:
         retry_at = shanghai_now(naive=True) + timedelta(seconds=INDEX_FAILURE_DELAY_SECONDS)
         async with sessions.begin() as db:
@@ -155,7 +168,7 @@ async def process_next_memory_embedding(sessions: async_sessionmaker[AsyncSessio
         logger.info("个人记忆向量生成延后 error_type={}", type(exc).__name__)
         return False
     async with sessions.begin() as db:
-        current = await memory_embedding_model(db)
+        current = await memory_embedding_model(db, settings=active)
         if current is None or current.space != target.space or shanghai_now(naive=True) >= lease:
             return False
         published = await db.execute(

@@ -10,10 +10,10 @@ from langchain_core.tools import BaseTool, ToolException, tool
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_config
 from app.core.enums.run import RunState
 from app.core.enums.tool import ToolFeedbackFailure
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
+from app.core.settings import ArtifactStorageSettings
 from app.models.agent_message_attachment import AgentMessageAttachment
 from app.models.agent_run import AgentRun
 from app.models.agent_run_message import AgentRunMessage
@@ -33,12 +33,13 @@ from app.services.workspace_handoff import (
 )
 
 
-def session_files_prompt_fragment() -> str:
+def session_files_prompt_fragment(settings: ArtifactStorageSettings | None = None) -> str:
     """按当前平台附件上下文预算生成统一会话文件读取提示。"""
+    max_bytes = (settings if settings is not None else ArtifactStorageSettings()).attachment_context_max_bytes
     return (
         "\n当用户要求查看、修改、分析或引用本会话（或工作区交接步骤）中的历史上传附件及先前生成的文件时，"
         "先用 list_session_files 列出可用文件与 ID，再用 read_session_file(artifact_id, offset=0, max_chars=8000) 分段读取正文。"
-        f"当前平台附件提取文本与元信息的合计预算为 {get_config().ATTACHMENT_CONTEXT_MAX_BYTES} 字节，由平台校验。"
+        f"当前平台附件提取文本与元信息的合计预算为 {max_bytes} 字节，由平台校验。"
         "本轮直接附带在用户消息‘参考文件内容’中的短文本可直接使用，超长或多轮历史文件通过 read_session_file 按分页游标读完再下结论。"
     )
 
@@ -237,11 +238,22 @@ def read_session_file_tool(context: ToolContext) -> BaseTool:
                 )
             key, filename, media_type, origin = item.storage_key, item.filename, item.media_type, item.source
             byte_size, expected_hash = item.byte_size, item.sha256
+        artifact_settings = context.settings.artifact if hasattr(context, "settings") else ArtifactStorageSettings()
         try:
-            content = await read_blob(artifact_root(), key, max_bytes=artifact_read_max_bytes())
+            content = await read_blob(
+                artifact_root(artifact_settings),
+                key,
+                max_bytes=artifact_read_max_bytes(artifact_settings),
+                settings=artifact_settings,
+            )
             if len(content) != byte_size or hashlib.sha256(content).hexdigest() != expected_hash:
                 raise ValueError("文件不可读取")
-            extracted = await asyncio.to_thread(extract_context_text, content, media_type)
+            extracted = await asyncio.to_thread(
+                extract_context_text,
+                content,
+                media_type,
+                max_bytes=artifact_settings.attachment_context_max_bytes,
+            )
         except Exception:
             raise ValueError("文件不可读取") from None
         if offset > len(extracted):

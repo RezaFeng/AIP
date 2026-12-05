@@ -6,7 +6,7 @@ from datetime import timedelta
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.config import get_config
+from app.core.settings import WorkspaceSettings
 from app.models.base import shanghai_now
 from app.models.workspace_thread import (
     WorkspaceBudgetReservation,
@@ -20,11 +20,12 @@ from app.models.workspace_thread import (
 async def prune_deleted_workspace_data(
     sessions: async_sessionmaker[AsyncSession],
     *,
+    settings: WorkspaceSettings | None = None,
     retention_days: int | None = None,
     batch_size: int = 100,
 ) -> dict[str, int]:
     """按批清理超过保留期的已删除主对话派发、预算、结算流水和领域事件。"""
-    days = get_config().WORKSPACE_DELETED_RETENTION_DAYS if retention_days is None else retention_days
+    days = retention_days if retention_days is not None else (settings or WorkspaceSettings()).deleted_retention_days
     if days < 0 or not 1 <= batch_size <= 1000:
         raise ValueError("无效的工作区清理参数")
     now = shanghai_now(naive=True)

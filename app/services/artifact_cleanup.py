@@ -13,9 +13,9 @@ from loguru import logger
 from sqlalchemy import func, or_, select, union
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums.artifact import ArtifactCleanupResult, ArtifactOrigin, ArtifactState
+from app.core.settings import ArtifactStorageSettings
 from app.models.agent_config import AgentConfig
 from app.models.agent_message_attachment import AgentMessageAttachment
 from app.models.agent_run import AgentRun
@@ -31,11 +31,12 @@ from app.services.private_blob_store import using_s3
 from app.services.run_manager import TERMINAL_STATES
 
 
-def require_local_development() -> None:
+def require_local_development(settings: ArtifactStorageSettings | None = None) -> None:
     """只允许开发环境的本地存储操作，不触及生产配置或远端对象存储。"""
-    if not get_config().IS_DEV:
+    active = settings if settings is not None else ArtifactStorageSettings()
+    if not active.is_dev:
         raise CustomException(status_code=403, custom_code=403, detail="文件盘点与物理清理仅在 development 环境开放")
-    if using_s3():
+    if using_s3(active):
         raise CustomException(status_code=409, custom_code=10005, detail="开发文件清理仅支持本地文件存储")
 
 
@@ -66,9 +67,10 @@ async def list_cleanup_files(
     session_id: str | None,
     page: int,
     page_size: int,
+    settings: ArtifactStorageSettings | None = None,
 ) -> ArtifactCleanupPageOut:
     """按 Agent 或会话汇总本人上传引用和生成记录，包含历史已删除、过期及缺失文件。"""
-    require_local_development()
+    require_local_development(settings)
     if (agent_id is None) == (session_id is None):
         raise CustomException(status_code=400, custom_code=10006, detail="agent_id 和 session_id 必须且只能提供一个")
     if agent_id is not None:
@@ -95,7 +97,7 @@ async def list_cleanup_files(
     files = list(
         await db.scalars(select(Artifact).where(*conditions).order_by(Artifact.create_time, Artifact.id).offset((page - 1) * page_size).limit(page_size)),
     )
-    root = artifact_root()
+    root = artifact_root(settings)
     items = []
     for file in files:
         items.append(
@@ -148,9 +150,15 @@ def _unlink_local_file(path: Path) -> ArtifactCleanupResult:
     return ArtifactCleanupResult.DELETED
 
 
-async def cleanup_files(db: AsyncSession, owner_id: int, filenames: list[str]) -> ArtifactCleanupOut:
+async def cleanup_files(
+    db: AsyncSession,
+    owner_id: int,
+    filenames: list[str],
+    *,
+    settings: ArtifactStorageSettings | None = None,
+) -> ArtifactCleanupOut:
     """整批预检并撤销访问后逐项物理删除，保留元数据与历史引用供追溯及失败重试。"""
-    require_local_development()
+    require_local_development(settings)
     matches = list(
         await db.scalars(
             select(Artifact)
@@ -180,7 +188,7 @@ async def cleanup_files(db: AsyncSession, owner_id: int, filenames: list[str]) -
     if knowledge is not None:
         raise CustomException(status_code=409, custom_code=10005, detail="知识库原始文件须通过知识文档删除接口管理")
     await _require_idle_files(db, files, owner_id)
-    root = artifact_root()
+    root = artifact_root(settings)
     for file in files:
         path = storage_path(root, file.storage_key)
         try:

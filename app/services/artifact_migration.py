@@ -13,6 +13,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.artifact import ArtifactState
+from app.core.settings import ArtifactStorageSettings
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.services.artifact_store import artifact_read_max_bytes, ArtifactValidationError, storage_path
@@ -24,19 +25,25 @@ def _matches(content: bytes, artifact: Artifact) -> bool:
     return len(content) == artifact.byte_size and hashlib.sha256(content).hexdigest() == artifact.sha256
 
 
-async def _read_remote(root: Path, artifact: Artifact) -> bytes | None:
+async def _read_remote(root: Path, artifact: Artifact, *, settings: ArtifactStorageSettings | None = None) -> bytes | None:
     """有界读取待核验的远端文件，不存在时返回空值。"""
     try:
-        return await read_blob(root, artifact.storage_key, max_bytes=artifact_read_max_bytes())
+        return await read_blob(root, artifact.storage_key, max_bytes=artifact_read_max_bytes(settings), settings=settings)
     except ClientError as exc:
         if exc.response.get("Error", {}).get("Code") in {"NoSuchKey", "NotFound", "404"}:
             return None
         raise
 
 
-async def migrate_local_artifacts_to_s3(sessions: async_sessionmaker[AsyncSession], root: Path, *, batch_size: int = 100) -> tuple[int, int]:
+async def migrate_local_artifacts_to_s3(
+    sessions: async_sessionmaker[AsyncSession],
+    root: Path,
+    *,
+    batch_size: int = 100,
+    settings: ArtifactStorageSettings | None = None,
+) -> tuple[int, int]:
     """保留本地正文，远端已存在时只验证；首次上传后再次读取核对。"""
-    if not using_s3():
+    if not using_s3(settings):
         raise ValueError("迁移前必须启用 S3 存储后端")
     if not 1 <= batch_size <= 1000:
         raise ValueError("无效的迁移批量")
@@ -60,7 +67,7 @@ async def migrate_local_artifacts_to_s3(sessions: async_sessionmaker[AsyncSessio
         if not rows:
             return uploaded, verified
         for artifact in rows:
-            remote = await _read_remote(root, artifact)
+            remote = await _read_remote(root, artifact, settings=settings)
             if remote is not None:
                 if not _matches(remote, artifact):
                     raise ArtifactValidationError(f"远端文件摘要不一致：{artifact.id}")
@@ -70,16 +77,16 @@ async def migrate_local_artifacts_to_s3(sessions: async_sessionmaker[AsyncSessio
             if path.is_symlink() or not path.is_file():
                 raise ArtifactValidationError(f"本地文件不存在：{artifact.id}")
             with path.open("rb") as stream:
-                content = stream.read(artifact_read_max_bytes() + 1)
+                content = stream.read(artifact_read_max_bytes(settings) + 1)
             if not _matches(content, artifact):
                 raise ArtifactValidationError(f"本地文件摘要不一致：{artifact.id}")
-            await store_blob(root, artifact.storage_key, path)
+            await store_blob(root, artifact.storage_key, path, settings=settings)
             try:
-                copied = await _read_remote(root, artifact)
+                copied = await _read_remote(root, artifact, settings=settings)
                 if copied is None or not _matches(copied, artifact):
                     raise ArtifactValidationError(f"远端上传校验失败：{artifact.id}")
             except BaseException:
-                await delete_blob(root, artifact.storage_key)
+                await delete_blob(root, artifact.storage_key, settings=settings)
                 raise
             uploaded += 1
         last_id = rows[-1].id

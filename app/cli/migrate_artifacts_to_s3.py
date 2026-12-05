@@ -8,6 +8,7 @@
 import argparse
 import asyncio
 
+from app.core.config import get_config
 from app.db.session import AsyncSessionLocal, close_db
 from app.services.artifact_migration import migrate_local_artifacts_to_s3
 from app.services.artifact_store import artifact_root
@@ -15,8 +16,9 @@ from app.services.artifact_store import artifact_root
 
 async def _run(batch_size: int) -> None:
     """执行本地有效文件到 S3 的验证式迁移并输出统计。"""
+    settings = get_config().to_artifact_settings()
     try:
-        uploaded, verified = await migrate_local_artifacts_to_s3(AsyncSessionLocal, artifact_root(), batch_size=batch_size)
+        uploaded, verified = await migrate_local_artifacts_to_s3(AsyncSessionLocal, artifact_root(settings), batch_size=batch_size, settings=settings)
         print(f"上传 {uploaded} 个文件；验证已有远端文件 {verified} 个。")
     finally:
         await close_db()

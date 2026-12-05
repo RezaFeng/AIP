@@ -10,10 +10,10 @@ import json
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_config
 from app.core.enums.common import MessageRole
 from app.core.enums.run import RunState
 from app.core.enums.workspace import WorkspaceExecution
+from app.core.settings import RunRuntimeSettings
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
 from app.models.agent_run_message import AgentRunMessage
@@ -251,6 +251,7 @@ async def workspace_handoff_documents(
     *,
     context_window: int | None = None,
     max_output_tokens: int | None = None,
+    default_max_output_tokens: int | None = None,
 ) -> list[UntrustedDocument]:
     """按目标模型上下文 Token 预算组装同轮前序与跨轮引用交付，超限交付折叠并指向按需读取工具。"""
     predecessors = await workspace_predecessors(db, run)
@@ -357,7 +358,8 @@ async def workspace_handoff_documents(
         model = await db.get(ModelCatalog, run.model_id)
         effective_window = model.context_window if model is not None else None
     window = effective_window if effective_window and effective_window > 0 else DEFAULT_HANDOFF_CONTEXT_WINDOW
-    output_reserve = max_output_tokens if max_output_tokens is not None else (run.agent_max_output_tokens or get_config().AGENT_DEFAULT_MAX_OUTPUT_TOKENS)
+    default_out = default_max_output_tokens if default_max_output_tokens is not None else RunRuntimeSettings().agent_default_max_output_tokens
+    output_reserve = max_output_tokens if max_output_tokens is not None else (run.agent_max_output_tokens or default_out)
     available_input = max(window - output_reserve, MIN_HANDOFF_TOKEN_BUDGET)
     total_budget = max(MIN_HANDOFF_TOKEN_BUDGET, min(MAX_HANDOFF_TOKEN_BUDGET, int(available_input * HANDOFF_BUDGET_RATIO)))
 

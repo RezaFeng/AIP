@@ -8,6 +8,7 @@ from langchain_core.tools import BaseTool, StructuredTool, ToolException
 from sqlalchemy import update
 
 from app.core.enums.run import RunEventType, RunState, TaskItemStatus
+from app.core.settings import AppSettings
 from app.models.agent_run import AgentRun
 from app.models.base import shanghai_now
 from app.schemas.task_list import (
@@ -68,7 +69,8 @@ def task_list_tool(context: ToolContext) -> BaseTool:
                 tool_name=TASK_LIST_TOOL_NAME,
                 details=snapshot,
             )
-        await notify_run_event(context.run_id)
+        redis_enabled = (getattr(context, "settings", None) or AppSettings()).run.redis_enabled
+        await notify_run_event(context.run_id, redis_enabled=redis_enabled)
         items = snapshot["items"]
         return json.dumps(
             {
