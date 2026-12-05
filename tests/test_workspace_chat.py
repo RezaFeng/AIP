@@ -12,7 +12,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import func, select
 
-from app.core.enums import RunState
+from app.core.enums.run import RunState
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
 from app.models.agent_session import AgentSession
@@ -412,7 +412,7 @@ def test_router_large_catalog_and_unknown_candidates(tmp_path, monkeypatch):
     from langchain_core.messages import AIMessage
 
     from app.core.custom_exception import CustomException
-    from app.core.enums import WorkspaceMode
+    from app.core.enums.workspace import WorkspaceMode
     from app.services import workspace_routing
 
     class Router:
@@ -748,7 +748,7 @@ def test_workspace_runs_dependent_roles_in_order(tmp_path, monkeypatch):
 def test_worker_coordinates_independent_workspace_turns_concurrently(tmp_path, monkeypatch):
     """两轮汇总同时等待模型，第三轮在空出汇总槽位后继续。"""
     from app.cli import run_worker as worker_module
-    from app.core.enums import WorkspaceCoordination
+    from app.core.enums.workspace import WorkspaceCoordination
     from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread
     from app.services import workspace_coordination
 
@@ -1090,7 +1090,7 @@ def test_workspace_continue_reuses_completed_steps(tmp_path, monkeypatch):
 
 def test_workspace_continue_asks_for_target_and_checks_unknown_writes(tmp_path, monkeypatch):
     """多轮未完成时待用户指定，外部结果未知时禁止重放。"""
-    from app.core.enums import RunCallFailure, RunEventType
+    from app.core.enums.run import RunCallFailure, RunEventType
     from app.models.agent_run_event import AgentRunEvent
     from app.services.workspace_routing import Assignment, Decision
 

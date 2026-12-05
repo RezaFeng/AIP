@@ -14,7 +14,8 @@ from openai import BadRequestError
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_openai import AzureChatOpenAI
 
-from app.core.enums import ModelThinkingMode, ProviderKind, RunModelFailureReason
+from app.core.enums.model import ModelThinkingMode, ProviderKind
+from app.core.enums.run import RunModelFailureReason
 from app.core.custom_exception import CustomException
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection

@@ -20,7 +20,7 @@ from langchain_core.tools import tool
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.enums import RunModelFailureReason, RunState, RunTimeoutReason
+from app.core.enums.run import RunModelFailureReason, RunState, RunTimeoutReason
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run_message import AgentRunMessage

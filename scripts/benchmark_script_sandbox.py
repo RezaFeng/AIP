@@ -20,7 +20,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import get_config
-from app.core.enums import ScriptLanguage, ToolLeaseKind
+from app.core.enums.tool import ScriptLanguage, ToolLeaseKind
 from app.models.base import Base
 from app.models.tool_execution import ToolExecutionGate, ToolExecutionLease
 from app.services import script_sandbox

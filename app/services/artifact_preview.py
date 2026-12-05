@@ -18,7 +18,8 @@ from docx.text.paragraph import Paragraph
 from openpyxl import load_workbook
 from pypdf import PdfReader
 
-from app.core.enums import ArtifactPreviewKind, KnowledgeContentRole
+from app.core.enums.knowledge import KnowledgeContentRole
+from app.core.enums.artifact import ArtifactPreviewKind
 from app.schemas.artifact import ArtifactPreviewOut, ArtifactPreviewSheet
 from app.services.knowledge_formats import PPTX_MEDIA_TYPE
 from app.services.knowledge_slides import parse_pptx_knowledge

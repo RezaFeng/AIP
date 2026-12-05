@@ -12,7 +12,8 @@ from sqlalchemy import JSON, Boolean, Index, Integer, Numeric, String, Text, Uni
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.config import get_config
-from app.core.enums import KnowledgeAnswerMode, ModelThinkingMode
+from app.core.enums.model import ModelThinkingMode
+from app.core.enums.knowledge import KnowledgeAnswerMode
 from app.models.base import CustomBaseModel, ShanghaiDateTime
 
 

@@ -7,7 +7,7 @@ from typing import Any
 from langchain_core.tools import BaseTool, StructuredTool, ToolException
 from sqlalchemy import update
 
-from app.core.enums import RunEventType, RunState, TaskItemStatus
+from app.core.enums.run import RunEventType, RunState, TaskItemStatus
 from app.models.agent_run import AgentRun
 from app.models.base import shanghai_now
 from app.schemas.task_list import (

@@ -10,7 +10,7 @@ import posixpath
 import zipfile
 from xml.etree import ElementTree as ET
 
-from app.core.enums import KnowledgeContentRole, KnowledgeFailure, KnowledgeSourceKind
+from app.core.enums.knowledge import KnowledgeContentRole, KnowledgeFailure, KnowledgeSourceKind
 from app.services.knowledge_formats import KnowledgeProcessingError, ParsedKnowledge, normalize_knowledge_text
 from app.services.knowledge_sources import MAX_SOURCE_NODES, SourceKnowledgeBuilder, source_table_text
 

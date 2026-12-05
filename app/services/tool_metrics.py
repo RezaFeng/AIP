@@ -6,7 +6,8 @@ from contextlib import suppress
 
 from loguru import logger
 
-from app.core.enums import RunCallKind, ToolEffect, ToolKind, ToolResultCacheOutcome
+from app.core.enums.run import RunCallKind
+from app.core.enums.tool import ToolEffect, ToolKind, ToolResultCacheOutcome
 
 
 def record_tool_execution_metric(

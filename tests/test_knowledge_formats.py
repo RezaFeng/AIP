@@ -15,7 +15,7 @@ import pytest
 from sqlalchemy import select
 
 from app.core.config import get_config
-from app.core.enums import KnowledgeContentRole, KnowledgeFailure, KnowledgeJobState, KnowledgeSourceKind
+from app.core.enums.knowledge import KnowledgeContentRole, KnowledgeFailure, KnowledgeJobState, KnowledgeSourceKind
 from app.models.knowledge import KnowledgeChunk, KnowledgeDocumentVersion, KnowledgeJob
 from app.services import knowledge_enrichment, knowledge_jobs
 from app.services.artifact_store import ArtifactValidationError, validate_file

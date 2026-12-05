@@ -10,7 +10,7 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
-from app.core.enums import ArtifactCleanupResult, ArtifactOrigin, ArtifactState
+from app.core.enums.artifact import ArtifactCleanupResult, ArtifactOrigin, ArtifactState
 
 CleanupFilename = Annotated[str, StringConstraints(strict=True, min_length=1, max_length=255)]
 

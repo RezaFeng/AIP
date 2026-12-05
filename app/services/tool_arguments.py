@@ -11,7 +11,7 @@ from itertools import islice
 from jsonschema import Draft202012Validator
 from langchain_core.tools import ToolException
 
-from app.core.enums import ToolFeedbackFailure
+from app.core.enums.tool import ToolFeedbackFailure
 
 MAX_ARGUMENT_ISSUES = 8
 

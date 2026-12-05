@@ -15,7 +15,7 @@ import tempfile
 from pathlib import Path
 
 from app.core.config import get_config
-from app.core.enums import KnowledgeFailure, KnowledgePdfExtraction, KnowledgePdfLayout, KnowledgePdfMode, KnowledgePdfPageKind, KnowledgeSourceKind
+from app.core.enums.knowledge import KnowledgeFailure, KnowledgePdfExtraction, KnowledgePdfLayout, KnowledgePdfMode, KnowledgePdfPageKind, KnowledgeSourceKind
 from app.services.knowledge_formats import MAX_TEXT_CHARACTERS, KnowledgeProcessingError, ParsedKnowledge, normalize_knowledge_text
 
 PDF_PARSER_VERSION = "pdf-layout-ocr-v2"

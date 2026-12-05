@@ -12,7 +12,8 @@ from jsonschema.exceptions import SchemaError
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 
-from app.core.enums import RecoveryPolicy, ScriptLanguage, ToolApprovalMode, ToolEffect, ToolKind, Visibility
+from app.core.enums.common import Visibility
+from app.core.enums.tool import RecoveryPolicy, ScriptLanguage, ToolApprovalMode, ToolEffect, ToolKind
 from app.models.tool import UserTool, UserToolVersion
 
 TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")

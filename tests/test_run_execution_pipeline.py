@@ -12,7 +12,8 @@ from langchain_core.messages import AIMessage
 from langgraph.errors import GraphRecursionError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.enums import MessageRole, RunModelFailureReason, RunRuntimeFailureReason, RunState, RunTimeoutReason
+from app.core.enums.common import MessageRole
+from app.core.enums.run import RunModelFailureReason, RunRuntimeFailureReason, RunState, RunTimeoutReason
 from app.models.admin import Admin
 from app.models.agent_run import AgentRun
 from app.models.base import Base

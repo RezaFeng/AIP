@@ -22,7 +22,7 @@ from openpyxl.worksheet.table import Table
 from sqlalchemy import func, select
 
 from app.core.config import get_config
-from app.core.enums import KnowledgeFailure, KnowledgeJobState
+from app.core.enums.knowledge import KnowledgeFailure, KnowledgeJobState
 from app.models.knowledge import KnowledgeChunk, KnowledgeDocument, KnowledgeDocumentVersion, KnowledgeEnrichmentCache, KnowledgeJob
 from app.models.model_catalog import ModelCatalog
 from app.schemas.knowledge import KnowledgeCreateIn, KnowledgeDocumentOptions
@@ -60,7 +60,7 @@ def _workbook() -> bytes:
 
 def test_knowledge_queue_skips_owner_with_full_preparation_quota(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """某用户的准备名额已满时，其他用户的排队索引仍可领取。"""
-    from app.core.enums import ToolLeaseKind
+    from app.core.enums.tool import ToolLeaseKind
     from app.services import knowledge_jobs
     from app.services.tool_execution import acquire_tool_slot, release_tool_slot
 

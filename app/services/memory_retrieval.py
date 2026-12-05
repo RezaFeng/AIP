@@ -23,7 +23,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import undefer
 
 from app.core.config import get_config
-from app.core.enums import MemoryRetrievalStatus, MemoryScope, MemorySource, MemoryUseMode, MessageRole, RunEventType
+from app.core.enums.common import MessageRole
+from app.core.enums.run import RunEventType
+from app.core.enums.memory import MemoryRetrievalStatus, MemoryScope, MemorySource, MemoryUseMode
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
 from app.models.agent_run_message import AgentRunMessage

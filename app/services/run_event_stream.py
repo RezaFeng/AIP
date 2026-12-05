@@ -13,7 +13,7 @@ from redis.exceptions import RedisError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_config
-from app.core.enums import RunEventType
+from app.core.enums.run import RunEventType
 from app.db.redis_client import get_redis_pool
 from app.services.run_manager import RunningEventDraft, append_running_events
 

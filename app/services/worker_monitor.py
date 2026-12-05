@@ -11,7 +11,7 @@ from sqlalchemy import case, delete, extract, func, literal_column, select, upda
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from app.core.enums import RunEventType, RunState
+from app.core.enums.run import RunEventType, RunState
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
 from app.models.base import shanghai_datetime, shanghai_now

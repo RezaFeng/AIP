@@ -10,7 +10,7 @@ from datetime import datetime
 from sqlalchemy import Integer, JSON, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.core.enums import SessionApprovalScope
+from app.core.enums.mcp import SessionApprovalScope
 from app.models.base import CustomBaseModel, ShanghaiDateTime
 
 

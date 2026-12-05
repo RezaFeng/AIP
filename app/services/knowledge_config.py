@@ -12,7 +12,7 @@ import re
 import yaml
 from yaml.nodes import MappingNode, ScalarNode, SequenceNode
 
-from app.core.enums import KnowledgeFailure, KnowledgeSourceKind
+from app.core.enums.knowledge import KnowledgeFailure, KnowledgeSourceKind
 from app.services.knowledge_formats import KnowledgeProcessingError, ParsedKnowledge
 from app.services.knowledge_sources import MAX_SOURCE_DEPTH, MAX_SOURCE_NODES, SourceKnowledgeBuilder
 

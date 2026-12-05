@@ -3,7 +3,7 @@
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums import RunModelFailureReason
+from app.core.enums.run import RunModelFailureReason
 from app.models.base import shanghai_now
 from app.models.model_catalog import ModelCatalog
 

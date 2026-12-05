@@ -24,7 +24,7 @@ from langchain_google_genai.chat_models import (
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 
-from app.core.enums import ModelCapability, ModelProbeFailure, ProviderKind
+from app.core.enums.model import ModelCapability, ModelProbeFailure, ProviderKind
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.schemas.provider import ModelTestOut, ProbeCapability

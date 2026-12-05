@@ -17,7 +17,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import undefer
 
 from app.core.config import get_config
-from app.core.enums import KnowledgeFailure, ModelCapability, ProviderKind
+from app.core.enums.model import ModelCapability, ProviderKind
+from app.core.enums.knowledge import KnowledgeFailure
 from app.models.model_catalog import ModelCatalog
 from app.models.personal_memory import PersonalMemory
 from app.models.provider_connection import ProviderConnection

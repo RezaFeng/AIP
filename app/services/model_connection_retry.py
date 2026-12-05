@@ -24,7 +24,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_config
-from app.core.enums import RunEventType, RunModelAttemptStatus, UpstreamRetryOperation
+from app.core.enums.model import UpstreamRetryOperation
+from app.core.enums.run import RunEventType, RunModelAttemptStatus
 from app.services.model_adapter import classify_model_failure
 from app.services.provider_retry_cooldown import claim_recovery_probe, finish_recovery_probe, open_cooldown
 from app.services.retry_policy import RETRYABLE_HTTP_STATUSES, retry_after_seconds, retry_delay_seconds

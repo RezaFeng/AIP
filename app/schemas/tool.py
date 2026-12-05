@@ -9,7 +9,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.core.enums import RecoveryPolicy, ScriptLanguage, ToolApprovalMode, ToolEffect, ToolKind, Visibility
+from app.core.enums.common import Visibility
+from app.core.enums.tool import RecoveryPolicy, ScriptLanguage, ToolApprovalMode, ToolEffect, ToolKind
 
 
 class _ToolDisplayNameIn(BaseModel):

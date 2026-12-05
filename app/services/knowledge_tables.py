@@ -15,7 +15,7 @@ from datetime import date, datetime, time
 from openpyxl import load_workbook
 from openpyxl.utils import column_index_from_string, get_column_letter, range_boundaries
 
-from app.core.enums import KnowledgeFailure, KnowledgeSourceKind
+from app.core.enums.knowledge import KnowledgeFailure, KnowledgeSourceKind
 from app.schemas.knowledge import KnowledgeDocumentOptions
 from app.services.knowledge_formats import MAX_TEXT_CHARACTERS, KnowledgeProcessingError, ParsedKnowledge
 

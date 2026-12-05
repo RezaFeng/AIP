@@ -10,7 +10,8 @@ import pytest
 from langchain_core.messages import AIMessage
 
 from app.core.config import get_config
-from app.core.enums import Visibility, WorkspaceMode
+from app.core.enums.common import Visibility
+from app.core.enums.workspace import WorkspaceMode
 from app.models.agent_config import AgentConfig
 from app.models.model_catalog import ModelCatalog
 from app.models.skill import AgentSkill, Skill, SkillVersion

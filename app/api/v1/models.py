@@ -8,7 +8,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
-from app.core.enums import ModelProbeFailure, ModelCapability
+from app.core.enums.model import ModelProbeFailure, ModelCapability
 from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.security import get_current_admin, require_admin

@@ -175,3 +175,24 @@ def test_app_module_dependency_graph_is_acyclic() -> None:
             strongconnect(module)
 
     assert not cycles, "模块依赖图存在强连通环:\n" + "\n".join(" <-> ".join(cycle) for cycle in cycles)
+
+
+def test_enums_package_has_no_barrel_reexports() -> None:
+    """核心枚举包必须按领域拆分且保持 __init__.py 为空，禁止根模块重导出。"""
+    assert not (APP_ROOT / "core" / "enums.py").exists()
+    init_path = APP_ROOT / "core" / "enums" / "__init__.py"
+    assert init_path.is_file()
+    init_tree = ast.parse(init_path.read_text(encoding="utf-8"), filename=str(init_path))
+    non_doc_nodes = [
+        node
+        for node in init_tree.body
+        if not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str))
+    ]
+    assert not non_doc_nodes, "app/core/enums/__init__.py 必须为空且禁止重导出"
+    violations: list[str] = []
+    for path in sorted(APP_ROOT.rglob("*.py")):
+        rel = path.relative_to(APP_ROOT.parent)
+        for lineno, module_name in _imported_modules(path):
+            if module_name == "app.core.enums":
+                violations.append(f"{rel}:{lineno} -> {module_name}")
+    assert not violations, "发现直接导入 app.core.enums 根模块:\n" + "\n".join(violations)

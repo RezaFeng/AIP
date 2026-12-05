@@ -10,7 +10,7 @@ from datetime import datetime
 from sqlalchemy import Boolean, Integer, JSON, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.core.enums import RecoveryPolicy, ToolEnvironmentState
+from app.core.enums.tool import RecoveryPolicy, ToolEnvironmentState
 from app.models.base import CustomBaseModel, ShanghaiDateTime
 
 

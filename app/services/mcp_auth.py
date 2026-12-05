@@ -7,7 +7,7 @@
 
 import re
 
-from app.core.enums import McpAuthType
+from app.core.enums.mcp import McpAuthType
 from app.services.provider_credentials import decrypt_credentials, encrypt_credentials
 
 _RESERVED = {

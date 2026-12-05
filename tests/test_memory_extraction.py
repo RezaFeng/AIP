@@ -83,7 +83,7 @@ def test_completed_opted_in_turn_creates_one_grounded_memory(tmp_path):
 def test_worker_extracts_memories_concurrently_and_deduplicates(tmp_path, monkeypatch):
     """两个提炼请求可同时等待同一供应商，同一用户的重复偏好只发布一次。"""
     from app.cli import run_worker as worker_module
-    from app.core.enums import MemoryExtractionState
+    from app.core.enums.memory import MemoryExtractionState
     from app.models.personal_memory import MemoryExtractionJob
     from app.services.memory_extraction import process_next_memory_job
 

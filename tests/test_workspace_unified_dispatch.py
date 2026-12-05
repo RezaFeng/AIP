@@ -9,7 +9,7 @@ from langchain_core.messages import AIMessage
 from sqlalchemy import func, select
 
 from app.core.config import get_config
-from app.core.enums import RunState
+from app.core.enums.run import RunState
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
 from app.models.agent_share import AgentShare

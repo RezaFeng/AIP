@@ -14,7 +14,7 @@ from pydantic import TypeAdapter
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums import RunCallFailure, RunCallKind, RunEventType, RunState
+from app.core.enums.run import RunCallFailure, RunCallKind, RunEventType, RunState
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
 from app.schemas.task_list import TASK_LIST_TOOL_NAME, reconcile_task_list_for_terminal_state

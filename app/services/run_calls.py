@@ -10,7 +10,9 @@ import re
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums import RunCallFailure, RunCallKind, RunCallStatus, RunEventType, ToolKind, Visibility
+from app.core.enums.common import Visibility
+from app.core.enums.run import RunCallFailure, RunCallKind, RunCallStatus, RunEventType
+from app.core.enums.tool import ToolKind
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
 from app.models.knowledge import KnowledgeBase, RunKnowledgeBase

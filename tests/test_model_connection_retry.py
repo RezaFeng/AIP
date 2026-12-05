@@ -20,7 +20,8 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import get_config
-from app.core.enums import RunEventType, UpstreamRetryOperation
+from app.core.enums.model import UpstreamRetryOperation
+from app.core.enums.run import RunEventType
 from app.models.admin import Admin
 from app.models.agent_run import AgentRun
 from app.models.base import Base, shanghai_now

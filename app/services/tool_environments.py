@@ -23,7 +23,7 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import BASE_DIR, get_config
-from app.core.enums import ToolEnvironmentFailure, ToolEnvironmentState, ToolLeaseKind
+from app.core.enums.tool import ToolEnvironmentFailure, ToolEnvironmentState, ToolLeaseKind
 from app.models.base import shanghai_now
 from app.models.tool import UserTool, UserToolVersion
 from app.models.tool_execution import ToolExecutionLease

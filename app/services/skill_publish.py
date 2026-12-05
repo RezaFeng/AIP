@@ -16,7 +16,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import ToolEnvironmentState, ToolKind, ToolLeaseKind, Visibility
+from app.core.enums.common import Visibility
+from app.core.enums.tool import ToolEnvironmentState, ToolKind, ToolLeaseKind
 from app.models.skill import Skill, SkillVersion
 from app.models.skill_package import SkillDraft, SkillScript, SkillVersionFile
 from app.models.skill_template import SkillTemplate

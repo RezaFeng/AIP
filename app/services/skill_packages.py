@@ -21,7 +21,10 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums import ArtifactOrigin, ArtifactState, RecoveryPolicy, ScriptLanguage, SkillFileKind, ToolEffect, ToolKind, Visibility
+from app.core.enums.common import Visibility
+from app.core.enums.tool import RecoveryPolicy, ScriptLanguage, ToolEffect, ToolKind
+from app.core.enums.skill import SkillFileKind
+from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.models.artifact import Artifact
 from app.models.skill import Skill, SkillVersion
 from app.models.base import shanghai_now

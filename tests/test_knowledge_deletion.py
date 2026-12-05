@@ -14,7 +14,8 @@ from sqlalchemy import func, select
 
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import ArtifactState, KnowledgeIndexState, KnowledgeJobState, KnowledgeProcessingMode, KnowledgeSearchMode
+from app.core.enums.knowledge import KnowledgeIndexState, KnowledgeJobState, KnowledgeProcessingMode, KnowledgeSearchMode
+from app.core.enums.artifact import ArtifactState
 from app.models.artifact import Artifact
 from app.models.knowledge import KnowledgeBase, KnowledgeDocument, KnowledgeDocumentVersion, KnowledgeIndex, KnowledgeJob
 from app.models.model_catalog import ModelCatalog

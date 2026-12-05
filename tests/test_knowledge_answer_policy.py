@@ -20,7 +20,9 @@ from langchain_core.messages import AIMessage, ToolMessage
 from sqlalchemy import select
 
 from app.core.config import get_config
-from app.core.enums import KnowledgeAnswerMode, MessageRole, RunState
+from app.core.enums.common import MessageRole
+from app.core.enums.run import RunState
+from app.core.enums.knowledge import KnowledgeAnswerMode
 from app.models.agent_run import AgentRun
 from app.models.agent_run_message import AgentRunMessage
 from app.models.knowledge import KnowledgeRetrieval, RunKnowledgeBase

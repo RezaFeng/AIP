@@ -11,7 +11,9 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import tool
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.enums import KnowledgeAnswerMode, RecoveryPolicy, RunCallKind, RunState, ToolEffect
+from app.core.enums.run import RunCallKind, RunState
+from app.core.enums.tool import RecoveryPolicy, ToolEffect
+from app.core.enums.knowledge import KnowledgeAnswerMode
 from app.models.admin import Admin
 from app.models.base import Base
 from app.services.context_budget import estimate_context_budget

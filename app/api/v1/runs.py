@@ -10,7 +10,9 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums import ArtifactState, PlatformRunWindow, RunState, SessionApprovalScope
+from app.core.enums.run import PlatformRunWindow, RunState
+from app.core.enums.mcp import SessionApprovalScope
+from app.core.enums.artifact import ArtifactState
 from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.config import get_config

@@ -28,7 +28,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import get_config
-from app.core.enums import RecoveryPolicy, RunEventType, ToolEffect, ToolKind
+from app.core.enums.run import RunEventType
+from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind
 from app.models.admin import Admin
 from app.models.agent_run_event import AgentRunEvent
 from app.models.base import Base

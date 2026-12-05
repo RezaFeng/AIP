@@ -15,7 +15,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import KnowledgeProcessingMode, KnowledgeIndexState, KnowledgeJobState, KnowledgeRerank, KnowledgeSearchMode, RunState
+from app.core.enums.run import RunState
+from app.core.enums.knowledge import KnowledgeProcessingMode, KnowledgeIndexState, KnowledgeJobState, KnowledgeRerank, KnowledgeSearchMode
 from app.models.admin import Admin
 from app.models.agent_run import AgentRun
 from app.models.base import shanghai_now

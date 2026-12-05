@@ -16,7 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
-from app.core.enums import ToolEffect, ToolResultCacheOutcome
+from app.core.enums.tool import ToolEffect, ToolResultCacheOutcome
 from app.db.redis_client import get_redis_pool
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig

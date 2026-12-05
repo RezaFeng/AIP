@@ -13,7 +13,7 @@ from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums import UserRole
+from app.core.enums.common import UserRole
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.db.session import get_db_session

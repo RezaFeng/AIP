@@ -14,7 +14,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
-from app.core.enums import ArtifactState, ToolKind, ToolResultDelivery, ToolResultScope
+from app.core.enums.tool import ToolKind, ToolResultDelivery, ToolResultScope
+from app.core.enums.artifact import ArtifactState
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.services.artifact_store import artifact_root, can_access_result_source, stage_generated_artifact

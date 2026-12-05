@@ -9,7 +9,8 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.enums import ApprovalDecision, RunRuntimeFailureReason, RunState, WorkspaceCoordination
+from app.core.enums.run import ApprovalDecision, RunRuntimeFailureReason, RunState
+from app.core.enums.workspace import WorkspaceCoordination
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun

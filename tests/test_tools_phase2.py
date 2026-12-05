@@ -15,7 +15,9 @@ from langchain_core.tools import ToolException
 from sqlalchemy import select
 
 from app.core.config import get_config
-from app.core.enums import ArtifactOrigin, ArtifactState, BuiltinCapability, RunEventType, RunState
+from app.core.enums.run import RunEventType, RunState
+from app.core.enums.tool import BuiltinCapability
+from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.models.agent_config import AgentConfig
 from app.models.agent_message_attachment import AgentMessageAttachment
 from app.models.agent_run import AgentRun

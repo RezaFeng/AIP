@@ -5,7 +5,8 @@
 import asyncio
 from uuid import uuid4
 
-from app.core.enums import MessageRole, RunState
+from app.core.enums.common import MessageRole
+from app.core.enums.run import RunState
 from app.models.agent_run import AgentRun
 from app.models.agent_run_message import AgentRunMessage
 from app.models.agent_session import AgentSession

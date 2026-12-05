@@ -24,7 +24,8 @@ from langgraph.types import Command
 from app.services.context_budget import count_context_tokens, estimate_context_budget
 from langchain_core.exceptions import ContextOverflowError
 from app.core.config import get_config
-from app.core.enums import KnowledgeAnswerMode, RunCallKind
+from app.core.enums.run import RunCallKind
+from app.core.enums.knowledge import KnowledgeAnswerMode
 from app.services.knowledge_policy import knowledge_answer_rules
 from app.models.agent_run import AgentRun
 from app.schemas.runtime_file import RuntimeTextFileReadIn

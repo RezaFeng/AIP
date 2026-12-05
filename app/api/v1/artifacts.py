@@ -16,7 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from urllib.parse import quote
 
-from app.core.enums import ArtifactOrigin, ArtifactState
+from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.security import get_current_admin, require_admin

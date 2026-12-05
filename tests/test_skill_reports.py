@@ -22,7 +22,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.password import hash_password
-from app.core.enums import ArtifactOrigin, ArtifactState, ModelCapability, ProviderKind, RunEventType, UserRole
+from app.core.enums.common import UserRole
+from app.core.enums.model import ModelCapability, ProviderKind
+from app.core.enums.run import RunEventType
+from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.db.session import get_db_session
 from app.main import app
 from app.models.admin import Admin

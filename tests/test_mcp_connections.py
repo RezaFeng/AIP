@@ -608,7 +608,7 @@ def test_worker_uses_pinned_connection(tmp_path: Path, monkeypatch: pytest.Monke
                 invocation = await db.scalar(select(ToolInvocation).where(ToolInvocation.run_id == run.id))
                 assert invocation.state == "completed"
                 from app.models.agent_run_event import AgentRunEvent
-                from app.core.enums import RunEventType
+                from app.core.enums.run import RunEventType
                 from app.services.run_calls import load_run_calls
 
                 event = await db.scalar(select(AgentRunEvent).where(AgentRunEvent.run_id == run.id, AgentRunEvent.event_type == RunEventType.TOOL_STARTED))

@@ -19,7 +19,10 @@ from langchain_core.messages import AIMessageChunk
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.enums import ModelThinkingMode, RunModelFailureReason, RunCallKind, RunEventType, RunState, ToolKind, Visibility
+from app.core.enums.common import Visibility
+from app.core.enums.model import ModelThinkingMode
+from app.core.enums.run import RunModelFailureReason, RunCallKind, RunEventType, RunState
+from app.core.enums.tool import ToolKind
 from app.models.admin import Admin
 from app.models.agent_run_event import AgentRunEvent
 from app.models.base import Base, shanghai_now

@@ -21,7 +21,7 @@ from mcp import McpError
 from mcp.client.streamable_http import streamable_http_client
 
 from app.core.config import get_config
-from app.core.enums import McpTransport
+from app.core.enums.mcp import McpTransport
 from app.services.mcp_auth import assemble_headers
 from app.services.mcp_results import redact_result
 from app.services.mcp_sdk_adapter import (

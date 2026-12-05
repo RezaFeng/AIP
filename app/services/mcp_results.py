@@ -9,7 +9,7 @@ import json
 import re
 
 from app.core.config import get_config
-from app.core.enums import ToolKind, ToolResultDelivery, ToolResultScope
+from app.core.enums.tool import ToolKind, ToolResultDelivery, ToolResultScope
 from app.services.mcp_auth import assemble_headers
 from app.services.provider_credentials import decrypt_credentials
 from app.services.tool_execution import CURRENT_TOOL_CALL_ID

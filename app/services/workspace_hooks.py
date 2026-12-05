@@ -8,7 +8,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql import ColumnElement
 
-from app.core.enums import RunRuntimeFailureReason, RunState, WorkspaceCoordination
+from app.core.enums.run import RunRuntimeFailureReason, RunState
+from app.core.enums.workspace import WorkspaceCoordination
 from app.models.agent_run import AgentRun
 from app.models.agent_session import AgentSession
 from app.models.model_catalog import ModelCatalog

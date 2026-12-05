@@ -12,7 +12,7 @@ from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import ToolException
 
-from app.core.enums import RunCallKind, RunEventType, RunState, TaskItemStatus
+from app.core.enums.run import RunCallKind, RunEventType, RunState, TaskItemStatus
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
 from app.models.model_catalog import ModelCatalog

@@ -13,15 +13,10 @@ from typing import Any, Protocol, runtime_checkable
 from langchain_core.tools import BaseTool
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.enums import (
-    ModelCapability,
-    RecoveryPolicy,
-    RunCallKind,
-    RunState,
-    SkillActivityPhase,
-    ToolEffect,
-    ToolKind,
-)
+from app.core.enums.model import ModelCapability
+from app.core.enums.run import RunCallKind, RunState
+from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind
+from app.core.enums.skill import SkillActivityPhase
 from app.models.admin import Admin
 from app.models.agent_run import AgentRun
 from app.models.base import shanghai_now

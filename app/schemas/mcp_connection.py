@@ -7,7 +7,8 @@
 
 from typing import Annotated
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from app.core.enums import McpAuthType, McpSyncAction, McpTransport, RecoveryPolicy, ToolApprovalMode, ToolEffect
+from app.core.enums.tool import RecoveryPolicy, ToolApprovalMode, ToolEffect
+from app.core.enums.mcp import McpAuthType, McpSyncAction, McpTransport
 
 
 class McpConnectionCreateIn(BaseModel):

@@ -15,7 +15,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
-from app.core.enums import ApprovalState, ToolKind
+from app.core.enums.run import ApprovalState
+from app.core.enums.tool import ToolKind
 from app.models.run_approval import RunApproval
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.tool_definitions import model_tool_name

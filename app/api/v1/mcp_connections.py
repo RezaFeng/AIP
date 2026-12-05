@@ -15,7 +15,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import McpOperationKind, ToolLeaseKind
+from app.core.enums.tool import ToolLeaseKind
+from app.core.enums.mcp import McpOperationKind
 from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session

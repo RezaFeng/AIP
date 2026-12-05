@@ -17,7 +17,8 @@ from langchain_core.tools import tool
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.enums import MessageRole, RunEventType, RunState, UserRole
+from app.core.enums.common import MessageRole, UserRole
+from app.core.enums.run import RunEventType, RunState
 from app.models.admin import Admin
 from app.models.agent_run import AgentRun
 from app.models.agent_run_message import AgentRunMessage

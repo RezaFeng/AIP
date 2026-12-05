@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import ArtifactCleanupResult, ArtifactOrigin, ArtifactState
+from app.core.enums.artifact import ArtifactCleanupResult, ArtifactOrigin, ArtifactState
 from app.models.agent_config import AgentConfig
 from app.models.agent_message_attachment import AgentMessageAttachment
 from app.models.agent_run import AgentRun

@@ -21,7 +21,7 @@ from cryptography.fernet import Fernet
 from uuid import uuid4
 
 from app.core.config import get_config
-from app.core.enums import RunState
+from app.core.enums.run import RunState
 from app.models.agent_run import AgentRun
 from app.models.run_mcp_session_lease import RunMcpSessionLease
 from app.models.base import shanghai_now

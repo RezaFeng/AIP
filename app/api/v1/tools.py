@@ -17,7 +17,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_config
-from app.core.enums import McpTransport, RecoveryPolicy, ToolEffect, ToolEnvironmentState, ToolKind, ToolLeaseKind, Visibility
+from app.core.enums.common import Visibility
+from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolEnvironmentState, ToolKind, ToolLeaseKind
+from app.core.enums.mcp import McpTransport
 from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.security import get_current_admin, require_admin

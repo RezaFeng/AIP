@@ -6,7 +6,7 @@
 """Skill 草稿编辑、发布、版本恢复及脚本试运行契约。"""
 
 from pydantic import BaseModel, ConfigDict, Field
-from app.core.enums import Visibility
+from app.core.enums.common import Visibility
 
 
 class SkillPackageCreateIn(BaseModel):

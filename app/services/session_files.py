@@ -11,7 +11,9 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
-from app.core.enums import ArtifactOrigin, ArtifactState, RunState, ToolFeedbackFailure
+from app.core.enums.run import RunState
+from app.core.enums.tool import ToolFeedbackFailure
+from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.models.agent_message_attachment import AgentMessageAttachment
 from app.models.agent_run import AgentRun
 from app.models.agent_run_message import AgentRunMessage

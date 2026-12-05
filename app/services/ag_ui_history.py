@@ -12,7 +12,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums import AgUiConflictReason, MessageRole, SessionSubmissionReason
+from app.core.enums.common import MessageRole
+from app.core.enums.run import AgUiConflictReason, SessionSubmissionReason
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event_seq import AgentRunEventSequence
 from app.models.agent_run_message import AgentRunMessage

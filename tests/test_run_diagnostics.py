@@ -14,10 +14,10 @@ from uuid import uuid4
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.enums import RunDiagnosticPhase as Phase
-from app.core.enums import RunDiagnosticReason as Reason
-from app.core.enums import RunEventType as Event
-from app.core.enums import RunState
+from app.core.enums.run import RunDiagnosticPhase as Phase
+from app.core.enums.run import RunDiagnosticReason as Reason
+from app.core.enums.run import RunEventType as Event
+from app.core.enums.run import RunState
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
 from app.models.base import Base, shanghai_datetime, shanghai_now

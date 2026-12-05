@@ -23,7 +23,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import ModelCapability, ProviderKind, SessionModelReason
+from app.core.enums.model import ModelCapability, ProviderKind
+from app.core.enums.run import SessionModelReason
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.main import app

@@ -17,7 +17,8 @@ from uuid import uuid4
 import pytest
 
 from app.core.config import get_config
-from app.core.enums import ModelCapability, ProviderKind, UserRole
+from app.core.enums.common import UserRole
+from app.core.enums.model import ModelCapability, ProviderKind
 from app.models.admin import Admin
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection

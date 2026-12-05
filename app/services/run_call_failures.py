@@ -11,7 +11,8 @@ import json
 import httpx
 from langchain_core.tools import ToolException
 
-from app.core.enums import RunCallFailure, ToolFeedbackFailure
+from app.core.enums.run import RunCallFailure
+from app.core.enums.tool import ToolFeedbackFailure
 from app.services.tool_resources import SandboxConfigurationError, SandboxExecutionError
 from app.services.tool_arguments import ScriptInputToolError, ToolArgumentsError
 from app.services.tool_delivery import request_not_sent

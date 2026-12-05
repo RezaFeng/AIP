@@ -8,7 +8,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums import UserRole
+from app.core.enums.common import UserRole
 from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.security import require_admin

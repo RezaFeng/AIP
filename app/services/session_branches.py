@@ -14,7 +14,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import MessageRole, RunEventType, RunState
+from app.core.enums.common import MessageRole
+from app.core.enums.run import RunEventType, RunState
 from app.models.agent_message_attachment import AgentMessageAttachment
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent

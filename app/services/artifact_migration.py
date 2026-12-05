@@ -12,7 +12,7 @@ from botocore.exceptions import ClientError
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.enums import ArtifactState
+from app.core.enums.artifact import ArtifactState
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.services.artifact_store import artifact_read_max_bytes, ArtifactValidationError, storage_path

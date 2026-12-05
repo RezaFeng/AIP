@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums import ToolCallability
+from app.core.enums.tool import ToolCallability
 from app.models.mcp_connection import AgentMcpTool, McpConnection
 from app.models.tool import AgentTool, UserTool, UserToolVersion
 from app.services.mcp_access import connection_share, require_group_access

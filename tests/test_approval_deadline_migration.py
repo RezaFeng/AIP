@@ -15,7 +15,7 @@ from datetime import timedelta
 
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.enums import ApprovalDecision
+from app.core.enums.run import ApprovalDecision
 from app.models.base import shanghai_now
 from app.services.run_manager import claim_run, create_approval_request, create_run, expire_approvals
 from app.services.session_approval import decide_approval

@@ -11,7 +11,10 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums import ArtifactOrigin, MessageRole, RunEventType, RunState, ToolEffect, ToolInvocationState
+from app.core.enums.common import MessageRole
+from app.core.enums.run import RunEventType, RunState
+from app.core.enums.tool import ToolEffect, ToolInvocationState
+from app.core.enums.artifact import ArtifactOrigin
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
 from app.models.agent_run_message import AgentRunMessage

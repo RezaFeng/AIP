@@ -8,7 +8,7 @@ import re
 
 import httpx
 
-from app.core.enums import ProviderKind
+from app.core.enums.model import ProviderKind
 from app.core.custom_exception import CustomException
 from app.models.provider_connection import ProviderConnection
 from app.schemas.provider import ConnectionTestOut

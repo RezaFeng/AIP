@@ -11,7 +11,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums import ToolBlockReason, ToolKind, Visibility
+from app.core.enums.common import Visibility
+from app.core.enums.tool import ToolBlockReason, ToolKind
 from app.models.mcp_connection import McpConnection, McpConnectionShare
 from app.models.tool import UserTool, UserToolVersion
 

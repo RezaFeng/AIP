@@ -15,7 +15,8 @@ from pydantic import Field, SecretStr, field_validator, model_validator
 from urllib.parse import quote_plus
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from app.core.enums import KnowledgeVectorBackend, McpToolSchemaMode
+from app.core.enums.mcp import McpToolSchemaMode
+from app.core.enums.knowledge import KnowledgeVectorBackend
 
 
 class Environment(str, Enum):

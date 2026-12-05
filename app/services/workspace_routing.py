@@ -22,7 +22,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import ModelCapability, WorkspaceExecution, WorkspaceMode
+from app.core.enums.model import ModelCapability
+from app.core.enums.workspace import WorkspaceExecution, WorkspaceMode
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.services.context_budget import estimate_text_tokens

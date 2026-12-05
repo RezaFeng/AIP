@@ -10,7 +10,8 @@ from uuid import uuid4
 from langchain_core.messages import AIMessage
 from sqlalchemy import func, select
 
-from app.core.enums import RunState, WorkspaceMode
+from app.core.enums.run import RunState
+from app.core.enums.workspace import WorkspaceMode
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
 from app.models.agent_run_message import AgentRunMessage

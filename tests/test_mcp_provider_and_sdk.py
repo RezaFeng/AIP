@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.enums import RunState
+from app.core.enums.run import RunState
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
@@ -201,7 +201,7 @@ def test_watch_run_cancels_when_model_or_provider_revoked(tmp_path: Path, revoke
 
 def test_run_manager_fail_run_mcp_session_lost_transitions_run_and_approval(tmp_path: Path) -> None:
     """run_manager.fail_run_mcp_session_lost 统一收敛失主 Run 与挂起审批状态。"""
-    from app.core.enums import ApprovalState, RunRuntimeFailureReason
+    from app.core.enums.run import ApprovalState, RunRuntimeFailureReason
     from app.models.run_approval import RunApproval
     from app.services.run_manager import create_approval_request, fail_run_mcp_session_lost
 

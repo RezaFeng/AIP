@@ -15,7 +15,7 @@ import sys
 import tempfile
 import zipfile
 
-from app.core.enums import KnowledgeContentRole, KnowledgeFailure, KnowledgeSourceKind
+from app.core.enums.knowledge import KnowledgeContentRole, KnowledgeFailure, KnowledgeSourceKind
 from app.services.knowledge_config import parse_configuration
 from app.services.knowledge_formats import (
     MAX_PARSER_BYTES,

@@ -12,7 +12,9 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.enums import MessageRole, RunState, WorkspaceCoordination, WorkspaceExecution, WorkspaceMode
+from app.core.enums.common import MessageRole
+from app.core.enums.run import RunState
+from app.core.enums.workspace import WorkspaceCoordination, WorkspaceExecution, WorkspaceMode
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run_message import AgentRunMessage

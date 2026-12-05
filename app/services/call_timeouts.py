@@ -6,7 +6,7 @@
 """统一 Agent 单次工具预算与部署分类时限的合成规则。"""
 
 from app.core.config import get_config
-from app.core.enums import ToolKind
+from app.core.enums.tool import ToolKind
 
 
 def effective_tool_timeout(agent_timeout: int, *, kind: ToolKind | None = None, tool_name: str | None = None) -> int:

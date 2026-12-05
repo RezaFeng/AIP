@@ -11,12 +11,10 @@ from decimal import Decimal
 from pydantic import BaseModel, ConfigDict, Field
 
 
-from app.core.enums import (
-    SessionApprovalScope,
-    KnowledgeAnswerMode,
-    ModelThinkingMode,
+from app.core.enums.common import MessageRole
+from app.core.enums.model import ModelThinkingMode, UpstreamRetryOperation
+from app.core.enums.run import (
     ApprovalState,
-    MessageRole,
     RunCallFailure,
     RunCallKind,
     RunCallStatus,
@@ -24,8 +22,9 @@ from app.core.enums import (
     RunDiagnosticReason,
     RunModelAttemptStatus,
     RunState,
-    UpstreamRetryOperation,
 )
+from app.core.enums.mcp import SessionApprovalScope
+from app.core.enums.knowledge import KnowledgeAnswerMode
 from app.schemas.artifact import ArtifactReferenceOut, GeneratedArtifactReferenceOut
 from app.schemas.task_list import TaskListSnapshotOut
 

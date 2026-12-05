@@ -15,15 +15,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums import (
-    ArtifactOrigin,
-    ArtifactState,
-    MessageRole,
-    ModelCapability,
-    RunState,
-    SessionModelReason,
-    SessionSubmissionReason,
-)
+from app.core.enums.common import MessageRole
+from app.core.enums.model import ModelCapability
+from app.core.enums.run import RunState, SessionModelReason, SessionSubmissionReason
+from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.security import utc_now
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig

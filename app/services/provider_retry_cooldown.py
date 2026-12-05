@@ -13,7 +13,7 @@ from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums import UpstreamRetryOperation
+from app.core.enums.model import UpstreamRetryOperation
 from app.models.base import shanghai_now
 from app.models.provider_retry_cooldown import ProviderRetryCooldown
 

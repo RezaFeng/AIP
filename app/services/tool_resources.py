@@ -23,7 +23,8 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
 
 from app.core.config import BASE_DIR, get_config
-from app.core.enums import RunCallFailure, RunState, ToolInvocationState
+from app.core.enums.run import RunCallFailure, RunState
+from app.core.enums.tool import ToolInvocationState
 from app.models.agent_run import AgentRun
 from app.models.base import shanghai_now
 from app.models.tool import ToolInvocation, UserToolVersion

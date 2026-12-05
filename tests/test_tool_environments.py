@@ -36,7 +36,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import get_config
-from app.core.enums import ToolEnvironmentFailure, ToolEnvironmentState
+from app.core.enums.tool import ToolEnvironmentFailure, ToolEnvironmentState
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app

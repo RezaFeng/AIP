@@ -8,7 +8,8 @@
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums import ModelThinkingMode, RunEventType, RunState
+from app.core.enums.model import ModelThinkingMode
+from app.core.enums.run import RunEventType, RunState
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
 from app.schemas.run import RunMetricsOut

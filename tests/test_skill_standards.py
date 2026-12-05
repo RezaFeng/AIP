@@ -13,7 +13,9 @@ from langchain_core.messages import AIMessage, ToolMessage
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.enums import ModelCapability, ProviderKind, ScriptLanguage, ToolEffect, ToolKind, UserRole, Visibility
+from app.core.enums.common import UserRole, Visibility
+from app.core.enums.model import ModelCapability, ProviderKind
+from app.core.enums.tool import ScriptLanguage, ToolEffect, ToolKind
 from app.core.password import hash_password
 from app.core.security import get_current_admin
 from app.db.session import get_db_session

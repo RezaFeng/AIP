@@ -16,7 +16,7 @@ from PIL import Image, ImageChops
 from sqlalchemy import select
 
 from app.core.config import get_config
-from app.core.enums import KnowledgeFailure, KnowledgeJobState, KnowledgePdfExtraction
+from app.core.enums.knowledge import KnowledgeFailure, KnowledgeJobState, KnowledgePdfExtraction
 from app.models.knowledge import KnowledgeChunk, KnowledgeDocumentVersion, KnowledgeJob
 from app.services.knowledge_pdf import _normalize_pdf_line
 from scripts.generate_knowledge_pdf_fixtures import make_pdf_fixture

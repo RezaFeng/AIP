@@ -17,7 +17,9 @@ from langchain_core.messages import AIMessage, ToolMessage
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.enums import ModelCapability, ProviderKind, RunEventType, RunState, UserRole
+from app.core.enums.common import UserRole
+from app.core.enums.model import ModelCapability, ProviderKind
+from app.core.enums.run import RunEventType, RunState
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_message_attachment import AgentMessageAttachment

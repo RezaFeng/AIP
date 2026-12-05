@@ -9,7 +9,8 @@ from uuid import uuid4
 
 from sqlalchemy import event
 
-from app.core.enums import RunState, WorkspaceCoordination, WorkspaceMode
+from app.core.enums.run import RunState
+from app.core.enums.workspace import WorkspaceCoordination, WorkspaceMode
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
 from app.models.agent_session import AgentSession

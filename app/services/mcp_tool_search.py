@@ -17,7 +17,7 @@ from langchain_core.tools import BaseTool, tool
 from langgraph.types import Command
 from pydantic import BaseModel, Field
 
-from app.core.enums import RecoveryPolicy, ToolEffect, ToolKind
+from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind
 from app.services.run_approval_policy import denied_tool_names
 from app.services.tool_definitions import model_tool_name, tool_display_name
 from app.services.tool_registry import ToolContext, ToolSpec, attach_tool_spec

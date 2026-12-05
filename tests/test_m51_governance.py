@@ -24,7 +24,8 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import get_config
-from app.core.enums import RecoveryPolicy, ToolEffect, ToolKind, ToolLeaseKind, UserRole, Visibility
+from app.core.enums.common import UserRole, Visibility
+from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind, ToolLeaseKind
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app
@@ -521,7 +522,7 @@ def test_multiple_processes_do_not_oversell_and_expired_slot_is_reclaimed(tmp_pa
 import asyncio, sys
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 from app.services.tool_execution import acquire_tool_slot, ToolCapacityError
-from app.core.enums import ToolLeaseKind
+from app.core.enums.tool import ToolLeaseKind
 async def exercise():
     '''在独立进程中争抢数据库工具名额并报告结果。'''
     engine = create_async_engine(sys.argv[1])

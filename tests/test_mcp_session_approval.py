@@ -16,23 +16,10 @@ from sqlalchemy import select
 
 from app.api.v1 import ag_ui as endpoint
 from app.core.config import get_config
-from app.core.enums import (
-    ApprovalDecision,
-    ApprovalState,
-    McpTransport,
-    RecoveryPolicy,
-    RunCallFailure,
-    RunEventType,
-    RunState,
-    SessionApprovalScope,
-    SessionApprovalMode,
-    ToolApprovalMode,
-    ToolEffect,
-    ToolEffectSource,
-    ToolInvocationState,
-    ToolKind,
-    Visibility,
-)
+from app.core.enums.common import Visibility
+from app.core.enums.run import ApprovalDecision, ApprovalState, RunCallFailure, RunEventType, RunState
+from app.core.enums.tool import RecoveryPolicy, ToolApprovalMode, ToolEffect, ToolEffectSource, ToolInvocationState, ToolKind
+from app.core.enums.mcp import McpTransport, SessionApprovalScope, SessionApprovalMode
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
 from app.models.mcp_connection import McpConnection

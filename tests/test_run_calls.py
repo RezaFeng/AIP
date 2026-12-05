@@ -14,7 +14,7 @@ from uuid import uuid4
 import httpx
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.enums import RunCallStatus, RunEventType, RunState
+from app.core.enums.run import RunCallStatus, RunEventType, RunState
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.main import app

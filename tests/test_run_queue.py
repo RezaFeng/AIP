@@ -13,7 +13,7 @@ from uuid import uuid4
 from sqlalchemy import event, inspect
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.enums import ApprovalState, RunState
+from app.core.enums.run import ApprovalState, RunState
 from app.db.session import check_mapped_schema
 from app.models.admin import Admin
 from app.models.agent_run import AgentRun

@@ -13,7 +13,8 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.config import get_config
-from app.core.enums import RunState, ToolEnvironmentState, ToolKind
+from app.core.enums.run import RunState
+from app.core.enums.tool import ToolEnvironmentState, ToolKind
 from app.db.session import AsyncSessionLocal, close_db
 from app.models.agent_run import AgentRun
 from app.models.base import shanghai_now

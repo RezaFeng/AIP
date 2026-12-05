@@ -19,7 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.services import skill_packages as packages, skill_publish
-from app.core.enums import Visibility
+from app.core.enums.common import Visibility
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.main import app

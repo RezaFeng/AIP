@@ -21,7 +21,8 @@ from reportlab.pdfgen.canvas import Canvas
 from sqlalchemy import func, select, update
 
 from app.core.config import get_config
-from app.core.enums import KnowledgeFailure, KnowledgeIndexState, KnowledgeJobState, UpstreamRetryOperation
+from app.core.enums.model import UpstreamRetryOperation
+from app.core.enums.knowledge import KnowledgeFailure, KnowledgeIndexState, KnowledgeJobState
 from app.models.base import shanghai_now
 from app.models.knowledge import KnowledgeChunk, KnowledgeDocumentVersion, KnowledgeIndex, KnowledgeJob
 from app.models.provider_connection import ProviderConnection
@@ -342,7 +343,8 @@ def test_worker_process_restart_and_concurrent_claim(tmp_path, monkeypatch):
 def test_revision_upload_limit_and_embedding_probe_permissions(tmp_path, monkeypatch):
     """并发旧版本拒绝、无长度上传有界、嵌入探测仅管理员且失败撤销验证。"""
     from app.api.v1 import knowledge as knowledge_api
-    from app.core.enums import ModelCapability, UserRole
+    from app.core.enums.common import UserRole
+    from app.core.enums.model import ModelCapability
     from app.models.admin import Admin
     from app.models.artifact import Artifact
     from app.models.model_catalog import ModelCatalog

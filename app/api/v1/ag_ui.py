@@ -13,7 +13,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.session_runs import build_run_stream, create_session_run, get_authorized_run, get_visible_session, load_session_message_details
 from app.core.custom_exception import CustomException
-from app.core.enums import SessionApprovalScope, AgUiConflictReason, ApprovalState, MessageRole, SessionSubmissionReason
+from app.core.enums.common import MessageRole
+from app.core.enums.run import AgUiConflictReason, ApprovalState, SessionSubmissionReason
+from app.core.enums.mcp import SessionApprovalScope
 from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session

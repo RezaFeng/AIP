@@ -8,7 +8,7 @@ from datetime import datetime
 from sqlalchemy import BigInteger, Index, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.core.enums import UserRole
+from app.core.enums.common import UserRole
 from app.core.password import hash_password, verify_password
 from app.models.base import CustomBaseModel, ShanghaiDateTime
 

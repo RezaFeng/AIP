@@ -11,7 +11,7 @@ from sqlalchemy import JSON, Boolean, Index, Integer, String, Text, true
 from sqlalchemy.dialects.mysql import DATETIME
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.core.enums import MemoryExtractionState, MemorySource
+from app.core.enums.memory import MemoryExtractionState, MemorySource
 from app.models.base import CustomBaseModel, ShanghaiDateTime
 
 MEMORY_DATETIME = ShanghaiDateTime().with_variant(DATETIME(fsp=6), "mysql")

@@ -9,7 +9,8 @@ from uuid import uuid4
 
 from sqlalchemy import delete, select
 
-from app.core.enums import MessageRole, RunState
+from app.core.enums.common import MessageRole
+from app.core.enums.run import RunState
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
 from app.models.agent_run_message import AgentRunMessage

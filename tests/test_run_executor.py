@@ -30,7 +30,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.v1.runs import stream_events
 from app.core.config import get_config
-from app.core.enums import RunEventType, RunModelFailureReason, RunRuntimeFailureReason, RunState, RunTimeoutReason, UserRole
+from app.core.enums.common import UserRole
+from app.core.enums.run import RunEventType, RunModelFailureReason, RunRuntimeFailureReason, RunState, RunTimeoutReason
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app
@@ -4458,7 +4459,7 @@ def test_parallel_tools_are_scheduled_within_capacity(
 
 def test_external_tool_capacity_failure_is_finalized(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """其他运行占满资源时应直接保存明确故障，不能让未知故障码抛异常后等待租约过期。"""
-    from app.core.enums import ToolLeaseKind
+    from app.core.enums.tool import ToolLeaseKind
     from app.services.tool_execution import acquire_tool_slot, release_tool_slot
 
     monkeypatch.setattr(get_config(), "TOOL_CALL_GLOBAL_LIMIT", 1)

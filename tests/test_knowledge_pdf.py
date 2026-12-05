@@ -18,7 +18,7 @@ import pytest
 from sqlalchemy import select
 
 from app.core.config import get_config
-from app.core.enums import KnowledgeFailure, KnowledgeJobState, KnowledgePdfExtraction
+from app.core.enums.knowledge import KnowledgeFailure, KnowledgeJobState, KnowledgePdfExtraction
 from app.models.knowledge import KnowledgeChunk, KnowledgeDocumentVersion, KnowledgeJob
 from app.services import knowledge_enrichment, knowledge_pdf
 from app.services.knowledge_parser import KnowledgeProcessingError, chunk_knowledge, parse_knowledge, parse_knowledge_isolated, render_pdf_page_isolated

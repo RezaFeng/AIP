@@ -26,7 +26,10 @@ from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.enums import ArtifactOrigin, ArtifactState, MessageRole, RunEventType, RunState, ToolKind, Visibility
+from app.core.enums.common import MessageRole, Visibility
+from app.core.enums.run import RunEventType, RunState
+from app.core.enums.tool import ToolKind
+from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.config import BASE_DIR, get_config
 from app.models.admin import Admin
 from app.models.agent_run import AgentRun

@@ -487,7 +487,7 @@ def test_actual_deepagents_stream_conforms(tmp_path: Path) -> None:
 
 def test_unknown_external_write_and_cancellation(tmp_path: Path) -> None:
     """外部写入未确认和取消均不伪造成功结果，参数生成结束不决定执行状态。"""
-    from app.core.enums import RunCallFailure, RunCallKind
+    from app.core.enums.run import RunCallFailure, RunCallKind
     from app.services.run_manager import acknowledge_cancel, request_cancel
 
     async def exercise() -> None:

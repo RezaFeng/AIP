@@ -16,7 +16,7 @@ from langchain_core.messages import AIMessage
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core.config import get_config
-from app.core.enums import RunState
+from app.core.enums.run import RunState
 from app.db.session import check_mapped_schema
 from app.models.model_catalog import ModelCatalog
 from app.models.workspace_thread import WorkspaceTurnBudget

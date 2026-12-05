@@ -13,7 +13,7 @@ from langchain_core.tools import ToolException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.enums import Visibility
+from app.core.enums.common import Visibility
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app

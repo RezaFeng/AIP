@@ -14,19 +14,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError
 
 from app.core.custom_exception import CustomException
-from app.core.enums import (
-    McpOperationKind,
-    McpOperationStatus,
-    RecoveryPolicy,
-    ToolApprovalMode,
-    McpSyncAction,
-    McpSyncState,
-    ToolCallability,
-    ToolBlockReason,
-    ToolEffectSource,
-    ToolKind,
-    Visibility,
-)
+from app.core.enums.common import Visibility
+from app.core.enums.tool import RecoveryPolicy, ToolApprovalMode, ToolCallability, ToolBlockReason, ToolEffectSource, ToolKind
+from app.core.enums.mcp import McpOperationKind, McpOperationStatus, McpSyncAction, McpSyncState
 from app.models.agent_config import AgentConfig
 from app.models.mcp_connection import McpConnection, McpOperation
 from app.models.mcp_connection import AgentMcpTool

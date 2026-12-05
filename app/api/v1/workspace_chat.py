@@ -13,7 +13,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
-from app.core.enums import ApprovalDecision, SessionApprovalScope, WorkspaceMode
+from app.core.enums.run import ApprovalDecision
+from app.core.enums.mcp import SessionApprovalScope
+from app.core.enums.workspace import WorkspaceMode
 from app.core.response import api_response
 from app.core.security import (
     STREAM_COOKIE_NAME,

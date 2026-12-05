@@ -13,7 +13,7 @@ from sqlalchemy.dialects.mysql import MEDIUMTEXT
 from sqlalchemy.dialects.mysql import DATETIME
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.core.enums import KnowledgeJobState, KnowledgeIndexState, KnowledgeSearchMode, KnowledgeProcessingMode
+from app.core.enums.knowledge import KnowledgeJobState, KnowledgeIndexState, KnowledgeSearchMode, KnowledgeProcessingMode
 from app.models.base import CustomBaseModel, ShanghaiDateTime
 
 

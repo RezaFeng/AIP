@@ -19,7 +19,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from app.cli.sandbox_images import image_references
 from app.core.config import get_config
-from app.core.enums import RunCallFailure, ScriptLanguage, ToolEffect, ToolEnvironmentState, ToolKind, ToolLeaseKind, Visibility
+from app.core.enums.common import Visibility
+from app.core.enums.run import RunCallFailure
+from app.core.enums.tool import ScriptLanguage, ToolEffect, ToolEnvironmentState, ToolKind, ToolLeaseKind
 from app.models.base import Base, shanghai_now
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.models.tool_execution import ToolExecutionLease

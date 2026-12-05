@@ -74,7 +74,7 @@ def test_branch_rejects_unproven_history_and_revoked_access(tmp_path, monkeypatc
     """逐项验证跨用户、共享撤权、配置版本、早期副作用和审计缺口。"""
     from sqlalchemy import delete, func, select
 
-    from app.core.enums import RunCallFailure, RunEventType
+    from app.core.enums.run import RunCallFailure, RunEventType
     from app.models.agent_config import AgentConfig
     from app.models.agent_run_event import AgentRunEvent
     from app.models.agent_session import AgentSession

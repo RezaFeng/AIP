@@ -11,7 +11,9 @@ from sqlalchemy import JSON, Boolean, Integer, Numeric, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.config import get_config
-from app.core.enums import BuiltinCapability, KnowledgeAnswerMode, ModelThinkingMode
+from app.core.enums.model import ModelThinkingMode
+from app.core.enums.tool import BuiltinCapability
+from app.core.enums.knowledge import KnowledgeAnswerMode
 from app.models.base import CustomBaseModel
 
 

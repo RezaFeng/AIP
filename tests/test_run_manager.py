@@ -455,7 +455,7 @@ def test_approval_expiry(tmp_path: Path) -> None:
 
 def test_approval_wait_has_no_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """用户长时间未决定时保持待审批，且之后仍可批准并恢复。"""
-    from app.core.enums import ApprovalState, RunState
+    from app.core.enums.run import ApprovalState, RunState
 
     async def exercise() -> None:
         """模拟等待一年后回收巡检与用户批准，覆盖真实审批状态转换。"""

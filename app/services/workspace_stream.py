@@ -11,7 +11,8 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums import RunState, WorkspaceCoordination
+from app.core.enums.run import RunState
+from app.core.enums.workspace import WorkspaceCoordination
 from app.core.security import utc_now
 from app.models.admin import Admin
 from app.models.agent_run import AgentRun

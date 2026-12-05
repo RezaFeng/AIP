@@ -15,8 +15,9 @@ from loguru import logger
 from sqlalchemy import bindparam, delete, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.enums import (
-    ArtifactState,
+from app.core.enums.model import UpstreamRetryOperation
+from app.core.enums.tool import ToolLeaseKind
+from app.core.enums.knowledge import (
     KnowledgeFailure,
     KnowledgeIndexState,
     KnowledgeJobState,
@@ -24,9 +25,8 @@ from app.core.enums import (
     KnowledgeProcessingMode,
     KnowledgePdfExtraction,
     KnowledgePdfLayout,
-    ToolLeaseKind,
-    UpstreamRetryOperation,
 )
+from app.core.enums.artifact import ArtifactState
 from app.models.admin import Admin
 from app.models.artifact import Artifact
 from app.models.base import shanghai_datetime, shanghai_now

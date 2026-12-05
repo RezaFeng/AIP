@@ -10,7 +10,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums import MessageRole, ModelCapability, RunState, SessionModelReason
+from app.core.enums.common import MessageRole
+from app.core.enums.model import ModelCapability
+from app.core.enums.run import RunState, SessionModelReason
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
 from app.models.agent_run_message import AgentRunMessage

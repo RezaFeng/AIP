@@ -9,7 +9,7 @@ from getpass import getpass
 
 from sqlalchemy import func, select
 
-from app.core.enums import UserRole
+from app.core.enums.common import UserRole
 from app.db.session import AsyncSessionLocal, close_db
 from app.models.admin import Admin
 from app.services.identity import audit, ensure_unique_identity, set_user_password

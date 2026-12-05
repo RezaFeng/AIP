@@ -20,7 +20,7 @@ from mcp.types import ErrorData
 from app.api.v1 import knowledge as knowledge_api
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import ToolKind
+from app.core.enums.tool import ToolKind
 from app.schemas.knowledge import KnowledgeSearchIn
 from app.services import knowledge_tool, mcp_tools
 from app.services.call_timeouts import effective_tool_timeout
@@ -28,7 +28,8 @@ from app.services.embedding_adapter import embed_texts
 from app.services.knowledge_parser import KnowledgeProcessingError
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
-from app.core.enums import KnowledgeFailure, ProviderKind
+from app.core.enums.model import ProviderKind
+from app.core.enums.knowledge import KnowledgeFailure
 
 
 def test_category_timeouts_use_agent_and_deployment_limits(monkeypatch: pytest.MonkeyPatch) -> None:

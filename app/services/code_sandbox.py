@@ -12,7 +12,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from app.core.config import get_config
-from app.core.enums import RunCallFailure
+from app.core.enums.run import RunCallFailure
 from app.services.artifact_store import MAX_FILES, MAX_GENERATED_FILE_BYTES
 from app.services.script_sandbox import SANDBOX_ROOT
 from app.services.tool_resources import (

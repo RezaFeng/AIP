@@ -26,7 +26,9 @@ from langchain_core.tools import ToolException, tool
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums import ArtifactOrigin, ArtifactState, ToolFeedbackFailure, Visibility
+from app.core.enums.common import Visibility
+from app.core.enums.tool import ToolFeedbackFailure
+from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.models.artifact import Artifact
 from app.models.skill import RunSkill, Skill
 from app.models.skill_template import SkillTemplate

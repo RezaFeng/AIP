@@ -5,7 +5,7 @@
 
 """为结构化文档统一生成有界规范原文、证据位置及解析摘要。"""
 
-from app.core.enums import KnowledgeFailure
+from app.core.enums.knowledge import KnowledgeFailure
 from app.services.knowledge_formats import MAX_TEXT_CHARACTERS, KnowledgeProcessingError, ParsedKnowledge, ROUTED_PARSER_VERSION, normalize_knowledge_text
 
 MAX_SOURCE_BYTES = 8192

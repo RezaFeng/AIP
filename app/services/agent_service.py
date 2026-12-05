@@ -6,7 +6,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums import McpOperationKind, ModelCapability, ModelThinkingMode
+from app.core.enums.model import ModelCapability, ModelThinkingMode
+from app.core.enums.mcp import McpOperationKind
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun

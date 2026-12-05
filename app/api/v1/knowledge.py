@@ -16,7 +16,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import KnowledgeIndexState, KnowledgeJobState, ModelCapability, ToolLeaseKind, KnowledgePdfMode, ArtifactState, KnowledgeSourceKind
+from app.core.enums.model import ModelCapability
+from app.core.enums.tool import ToolLeaseKind
+from app.core.enums.knowledge import KnowledgeIndexState, KnowledgeJobState, KnowledgePdfMode, KnowledgeSourceKind
+from app.core.enums.artifact import ArtifactState
 from app.core.response import api_response
 from app.core.security import get_current_admin, require_admin
 from app.db.session import get_db_session

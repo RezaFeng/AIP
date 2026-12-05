@@ -16,7 +16,9 @@ from langchain_core.messages import ToolMessage
 from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.enums import RecoveryPolicy, SessionApprovalMode, ToolEffect, ToolKind, Visibility
+from app.core.enums.common import Visibility
+from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind
+from app.core.enums.mcp import SessionApprovalMode
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun

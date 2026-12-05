@@ -17,7 +17,8 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.custom_exception import CustomException
-from app.core.enums import RunState, WorkspaceCoordination, WorkspaceFollowup
+from app.core.enums.run import RunState
+from app.core.enums.workspace import WorkspaceCoordination, WorkspaceFollowup
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun

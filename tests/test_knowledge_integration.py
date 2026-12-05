@@ -16,7 +16,8 @@ import pytest
 from sqlalchemy import func, select, text, update
 
 from app.core.config import get_config
-from app.core.enums import KnowledgeVectorBackend, UserRole
+from app.core.enums.common import UserRole
+from app.core.enums.knowledge import KnowledgeVectorBackend
 from app.models.admin import Admin
 from app.models.agent_run_message import AgentRunMessage
 from app.models.knowledge import KnowledgeChunk, KnowledgeDocumentVersion, KnowledgeRetrieval

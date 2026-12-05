@@ -19,7 +19,9 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import get_config
-from app.core.enums import ArtifactCleanupResult, ArtifactOrigin, ArtifactState, MessageRole, RunState, UserRole
+from app.core.enums.common import MessageRole, UserRole
+from app.core.enums.run import RunState
+from app.core.enums.artifact import ArtifactCleanupResult, ArtifactOrigin, ArtifactState
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app

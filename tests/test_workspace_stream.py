@@ -9,7 +9,8 @@ from uuid import uuid4
 from langchain_core.messages import AIMessage
 from sqlalchemy import select
 
-from app.core.enums import RunState, WorkspaceCoordination
+from app.core.enums.run import RunState
+from app.core.enums.workspace import WorkspaceCoordination
 from app.core.security import make_stream_ticket, make_workspace_stream_ticket
 from app.models.agent_config import AgentConfig
 from app.models.agent_share import AgentShare

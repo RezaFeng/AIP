@@ -11,7 +11,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import McpTransport, RunState, Visibility
+from app.core.enums.common import Visibility
+from app.core.enums.run import RunState
+from app.core.enums.mcp import McpTransport
 from app.models.agent_run import AgentRun
 from app.models.mcp_connection import McpConnection
 from app.models.tool import RunTool, UserToolVersion

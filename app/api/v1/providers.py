@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums import ProviderKind
+from app.core.enums.model import ProviderKind
 from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.security import require_admin

@@ -13,7 +13,8 @@ import pytest
 from sqlalchemy import func, select, update
 
 from app.api.v1 import ag_ui as endpoint
-from app.core.enums import AgUiConflictReason, ApprovalDecision, MessageRole, RunState, SessionModelReason, SessionSubmissionReason
+from app.core.enums.common import MessageRole
+from app.core.enums.run import AgUiConflictReason, ApprovalDecision, RunState, SessionModelReason, SessionSubmissionReason
 from app.models.agent_run import AgentRun
 from app.models.agent_run_message import AgentRunMessage
 from app.models.agent_run_public_history import AgentRunPublicHistory

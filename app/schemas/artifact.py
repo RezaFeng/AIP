@@ -7,7 +7,7 @@
 
 from datetime import datetime
 
-from app.core.enums import ArtifactOrigin, ArtifactPreviewKind, ArtifactState
+from app.core.enums.artifact import ArtifactOrigin, ArtifactPreviewKind, ArtifactState
 
 from pydantic import BaseModel, ConfigDict, Field
 

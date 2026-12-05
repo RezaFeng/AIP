@@ -10,7 +10,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints
 from app.core.config import get_config
 from app.schemas.runtime_limits import ModelTimeout
-from app.core.enums import ModelCapability, ModelProbeFailure, ProviderKind
+from app.core.enums.model import ModelCapability, ModelProbeFailure, ProviderKind
 
 
 Capability = ModelCapability

@@ -8,7 +8,8 @@
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums import RunState, ToolCallability, ToolKind
+from app.core.enums.run import RunState
+from app.core.enums.tool import ToolCallability, ToolKind
 from app.core.custom_exception import CustomException
 from app.models.agent_run import AgentRun
 from app.models.tool import RunTool, UserTool, UserToolVersion

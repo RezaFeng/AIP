@@ -854,7 +854,7 @@ def test_queued_call_rechecks_cancellation_before_sending(tmp_path, monkeypatch)
 def test_resource_reaper_preserves_waiting_mcp_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str) -> None:
     """通用回收不误删待审批 MCP 容器和凭据目录，取消或失主后仍回收。"""
     import time
-    from app.core.enums import RunState
+    from app.core.enums.run import RunState
     from app.services import tool_resources
 
     async def exercise() -> None:

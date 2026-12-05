@@ -17,7 +17,8 @@ from sqlalchemy import or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums import ScriptLanguage, ToolCallability, Visibility
+from app.core.enums.common import Visibility
+from app.core.enums.tool import ScriptLanguage, ToolCallability
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
 from app.models.skill_package import SkillScript
 from app.models.skill_template import SkillTemplate

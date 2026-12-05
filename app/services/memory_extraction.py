@@ -19,8 +19,10 @@ from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
-from app.core.enums import MemoryExtractionState as State
-from app.core.enums import MemoryScope, MemorySource, MessageRole, UpstreamRetryOperation
+from app.core.enums.memory import MemoryExtractionState as State
+from app.core.enums.common import MessageRole
+from app.core.enums.model import UpstreamRetryOperation
+from app.core.enums.memory import MemoryScope, MemorySource
 from app.models.agent_run import AgentRun
 from app.models.agent_run_message import AgentRunMessage
 from app.models.base import shanghai_now

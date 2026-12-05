@@ -13,7 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
-from app.core.enums import RunCallFailure, ScriptLanguage
+from app.core.enums.run import RunCallFailure
+from app.core.enums.tool import ScriptLanguage
 from app.services.tool_resources import (
     SandboxConfigurationError,
     SandboxExecutionError,

@@ -16,24 +16,22 @@ from uuid import uuid4
 from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums import (
+from app.core.enums.common import MessageRole
+from app.core.enums.model import ModelThinkingMode
+from app.core.enums.run import (
     ApprovalState,
-    ArtifactOrigin,
-    ArtifactState,
-    BuiltinCapability,
-    MessageRole,
-    ModelThinkingMode,
-    KnowledgeAnswerMode,
     RunEventType,
     RunCallFailure,
     RunCallKind,
-    SkillActivityPhase,
     RunModelFailureReason,
     RunRuntimeFailureReason,
     RunState,
     RunTimeoutReason,
-    ToolInvocationState,
 )
+from app.core.enums.tool import BuiltinCapability, ToolInvocationState
+from app.core.enums.skill import SkillActivityPhase
+from app.core.enums.knowledge import KnowledgeAnswerMode
+from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.config import get_config
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent

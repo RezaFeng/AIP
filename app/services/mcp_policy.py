@@ -11,19 +11,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
-from app.core.enums import (
-    RecoveryPolicy,
-    McpApprovalConstraint,
-    RunState,
-    ToolApprovalMode,
-    ToolBlockReason,
-    ToolCallability,
-    ToolEffect,
-    ToolEffectSource,
-    ToolEnvironmentState,
-    ToolKind,
-    Visibility,
-)
+from app.core.enums.common import Visibility
+from app.core.enums.run import RunState
+from app.core.enums.tool import RecoveryPolicy, ToolApprovalMode, ToolBlockReason, ToolCallability, ToolEffect, ToolEffectSource, ToolEnvironmentState, ToolKind
+from app.core.enums.mcp import McpApprovalConstraint
 from app.models.agent_run import AgentRun
 from app.models.base import shanghai_now
 from app.models.mcp_connection import McpConnection

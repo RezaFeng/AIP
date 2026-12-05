@@ -12,7 +12,7 @@ import httpx
 import pytest
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
 
-from app.core.enums import ModelCapability, ModelProbeFailure, ProviderKind
+from app.core.enums.model import ModelCapability, ModelProbeFailure, ProviderKind
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.services.model_probe import probe_model

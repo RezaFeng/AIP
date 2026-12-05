@@ -11,7 +11,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
-from app.core.enums import MessageRole, RunState, WorkspaceExecution
+from app.core.enums.common import MessageRole
+from app.core.enums.run import RunState
+from app.core.enums.workspace import WorkspaceExecution
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
 from app.models.agent_run_message import AgentRunMessage

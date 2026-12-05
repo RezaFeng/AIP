@@ -14,7 +14,9 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums import MemoryScope, MemoryState, MessageRole, RunState
+from app.core.enums.common import MessageRole
+from app.core.enums.run import RunState
+from app.core.enums.memory import MemoryScope, MemoryState
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun

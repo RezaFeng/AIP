@@ -11,16 +11,9 @@ from sqlalchemy.orm import aliased
 
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import (
-    ApprovalDecision,
-    ApprovalState,
-    RunEventType,
-    RunState,
-    SessionApprovalMode,
-    SessionApprovalScope,
-    ToolCallability,
-    ToolKind,
-)
+from app.core.enums.run import ApprovalDecision, ApprovalState, RunEventType, RunState
+from app.core.enums.tool import ToolCallability, ToolKind
+from app.core.enums.mcp import SessionApprovalMode, SessionApprovalScope
 from app.models.agent_run import AgentRun
 from app.models.agent_run_event import AgentRunEvent
 from app.models.agent_session import AgentSession

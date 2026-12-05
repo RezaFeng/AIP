@@ -12,7 +12,8 @@ from pydantic import Field
 from sqlalchemy import select
 
 from app.core.config import get_config
-from app.core.enums import ArtifactOrigin, ArtifactState, BuiltinCapability
+from app.core.enums.tool import BuiltinCapability
+from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.models.agent_message_attachment import AgentMessageAttachment
 from app.models.agent_run_message import AgentRunMessage
 from app.models.artifact import Artifact

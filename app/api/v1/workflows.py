@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.workspace_threads import require_workspace_dispatch
 from app.core.custom_exception import CustomException
-from app.core.enums import WorkspaceExecution, WorkspaceMode
+from app.core.enums.workspace import WorkspaceExecution, WorkspaceMode
 from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session

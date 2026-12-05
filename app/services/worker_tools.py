@@ -16,20 +16,11 @@ from sqlalchemy import func, or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_config
-from app.core.enums import (
-    BuiltinCapability,
-    ModelCapability,
-    RecoveryPolicy,
-    RunCallKind,
-    RunEventType,
-    RunState,
-    SkillActivityPhase,
-    ToolEffect,
-    ToolFeedbackFailure,
-    ToolKind,
-    ToolInvocationState,
-    Visibility,
-)
+from app.core.enums.common import Visibility
+from app.core.enums.model import ModelCapability
+from app.core.enums.run import RunCallKind, RunEventType, RunState
+from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolEffect, ToolFeedbackFailure, ToolKind, ToolInvocationState
+from app.core.enums.skill import SkillActivityPhase
 from app.models.agent_run import AgentRun
 from app.models.knowledge import RunKnowledgeBase
 from app.models.model_catalog import ModelCatalog

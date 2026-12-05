@@ -6,7 +6,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from app.core.enums import RunState, TaskItemStatus
+from app.core.enums.run import RunState, TaskItemStatus
 
 TASK_LIST_TOOL_NAME = "update_task_list"
 MAX_TASK_ITEMS = 20

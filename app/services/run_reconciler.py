@@ -15,7 +15,8 @@ from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.enums import MessageRole, RunState
+from app.core.enums.common import MessageRole
+from app.core.enums.run import RunState
 from app.models.admin import Admin
 from app.models.agent_run import AgentRun
 from app.models.agent_run_message import AgentRunMessage

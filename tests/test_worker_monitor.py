@@ -21,7 +21,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.cli import run_worker as run_worker_module
-from app.core.enums import RunDiagnosticPhase, RunEventType
+from app.core.enums.run import RunDiagnosticPhase, RunEventType
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app

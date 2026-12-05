@@ -14,7 +14,9 @@ from langgraph.types import Command
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.enums import ArtifactOrigin, ArtifactState, MessageRole, RunState
+from app.core.enums.common import MessageRole
+from app.core.enums.run import RunState
+from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.models.agent_run import AgentRun
 from app.models.artifact import Artifact
 from app.models.model_catalog import ModelCatalog

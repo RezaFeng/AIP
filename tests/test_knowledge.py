@@ -22,17 +22,10 @@ from pypdf import PdfWriter
 from sqlalchemy import func, select
 
 from app.core.config import get_config
-from app.core.enums import (
-    KnowledgeFailure,
-    KnowledgeIndexState,
-    KnowledgeJobState,
-    ModelCapability,
-    ProviderKind,
-    RunEventType,
-    RunState,
-    RunTimeoutReason,
-    UserRole,
-)
+from app.core.enums.common import UserRole
+from app.core.enums.model import ModelCapability, ProviderKind
+from app.core.enums.run import RunEventType, RunState, RunTimeoutReason
+from app.core.enums.knowledge import KnowledgeFailure, KnowledgeIndexState, KnowledgeJobState
 from app.models.admin import Admin
 from app.models.artifact import Artifact
 from app.models.agent_run import AgentRun

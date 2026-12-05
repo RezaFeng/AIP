@@ -10,7 +10,7 @@ from typing import Annotated
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-from app.core.enums import MemoryRetrievalStatus, MemoryScope, MemorySource, MemoryState, MemoryUseMode
+from app.core.enums.memory import MemoryRetrievalStatus, MemoryScope, MemorySource, MemoryState, MemoryUseMode
 
 
 def valid_memory_text(value: str) -> str:

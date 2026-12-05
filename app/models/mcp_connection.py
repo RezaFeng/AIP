@@ -8,7 +8,7 @@
 from sqlalchemy import Boolean, Integer, JSON, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.core.enums import ToolApprovalMode
+from app.core.enums.tool import ToolApprovalMode
 from app.models.base import CustomBaseModel
 
 

@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import InstrumentedAttribute
 
 from app.core.config import get_config
-from app.core.enums import ToolLeaseKind
+from app.core.enums.tool import ToolLeaseKind
 from app.models.base import shanghai_now
 from app.models.tool_execution import ToolExecutionGate, ToolExecutionLease
 

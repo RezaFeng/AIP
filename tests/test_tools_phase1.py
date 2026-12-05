@@ -12,16 +12,11 @@ import pytest
 from langchain_core.tools import ToolException
 
 from app.core.config import get_config
-from app.core.enums import (
-    ArtifactOrigin,
-    ArtifactState,
-    KnowledgeIndexState,
-    KnowledgeSearchMode,
-    MessageRole,
-    RunCallKind,
-    RunEventType,
-    ToolKind,
-)
+from app.core.enums.common import MessageRole
+from app.core.enums.run import RunCallKind, RunEventType
+from app.core.enums.tool import ToolKind
+from app.core.enums.knowledge import KnowledgeIndexState, KnowledgeSearchMode
+from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.models.agent_message_attachment import AgentMessageAttachment
 from app.models.agent_run import AgentRun
 from app.models.agent_run_message import AgentRunMessage

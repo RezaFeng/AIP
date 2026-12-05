@@ -20,7 +20,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.custom_exception import CustomException
-from app.core.enums import ArtifactOrigin, ArtifactState, RecoveryPolicy, RunEventType, RunState, RunTimeoutReason, ToolEffect, ToolInvocationState, ToolKind, Visibility
+from app.core.enums.common import Visibility
+from app.core.enums.run import RunEventType, RunState, RunTimeoutReason
+from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolInvocationState, ToolKind
+from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_session import AgentSession

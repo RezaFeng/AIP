@@ -8,7 +8,7 @@
 import unicodedata
 from dataclasses import dataclass, field
 
-from app.core.enums import KnowledgeFailure
+from app.core.enums.knowledge import KnowledgeFailure
 
 MAX_TEXT_CHARACTERS = 500000
 MAX_PARSER_BYTES = 8 * 1024 * 1024

@@ -12,7 +12,9 @@ from uuid import uuid4
 from sqlalchemy import func, select
 
 from app.core.config import get_config
-from app.core.enums import PlatformRunWindow, RunEventType, RunModelAttemptStatus, RunState, UpstreamRetryOperation, UserRole
+from app.core.enums.common import UserRole
+from app.core.enums.model import UpstreamRetryOperation
+from app.core.enums.run import PlatformRunWindow, RunEventType, RunModelAttemptStatus, RunState
 from app.models.admin import Admin
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun

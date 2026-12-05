@@ -12,7 +12,7 @@ from string import punctuation
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums import KnowledgeAnswerMode
+from app.core.enums.knowledge import KnowledgeAnswerMode
 from app.core.custom_exception import CustomException
 from app.models.agent_run import AgentRun
 from app.models.knowledge import KnowledgeBase, KnowledgeChunk, KnowledgeDocument, KnowledgeDocumentVersion, KnowledgeRetrieval, RunKnowledgeBase

@@ -17,7 +17,8 @@ import pytest
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.enums import ModelCapability, RunState, SessionModelReason
+from app.core.enums.model import ModelCapability
+from app.core.enums.run import RunState, SessionModelReason
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app

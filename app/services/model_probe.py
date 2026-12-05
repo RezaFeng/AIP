@@ -9,7 +9,7 @@ from urllib.parse import quote
 
 import httpx
 
-from app.core.enums import ProviderKind
+from app.core.enums.model import ProviderKind
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
 from app.schemas.provider import ModelTestOut

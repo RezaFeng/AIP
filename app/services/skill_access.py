@@ -5,7 +5,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums import Visibility
+from app.core.enums.common import Visibility
 from app.models.skill import Skill, SkillVersion
 from app.models.skill_package import SkillDraft
 from app.services.identity import audit

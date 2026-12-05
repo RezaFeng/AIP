@@ -19,7 +19,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
-from app.core.enums import MemoryScope, UpstreamRetryOperation
+from app.core.enums.model import UpstreamRetryOperation
+from app.core.enums.memory import MemoryScope
 from app.models.admin import Admin
 from app.models.base import shanghai_now
 from app.models.model_catalog import ModelCatalog

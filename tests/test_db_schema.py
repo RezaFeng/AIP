@@ -134,7 +134,7 @@ async def _assert_tool_slot_processes(url: URL) -> None:
     script = """
 import asyncio, os
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
-from app.core.enums import ToolLeaseKind
+from app.core.enums.tool import ToolLeaseKind
 from app.services.tool_execution import acquire_tool_slot, ToolCapacityError
 async def exercise():
     '''在独立进程中争抢数据库工具名额并报告结果。'''

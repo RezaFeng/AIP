@@ -13,7 +13,9 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 
 
 from app.core.config import get_config
-from app.core.enums import BuiltinCapability, KnowledgeAnswerMode, ModelThinkingMode
+from app.core.enums.model import ModelThinkingMode
+from app.core.enums.tool import BuiltinCapability
+from app.core.enums.knowledge import KnowledgeAnswerMode
 from app.schemas.runtime_limits import ModelTimeout, ToolTimeout, OutputTokens
 
 

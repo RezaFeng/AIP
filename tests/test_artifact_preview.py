@@ -20,7 +20,7 @@ from pypdf import PdfWriter
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.v1 import artifacts as artifact_api
-from app.core.enums import ArtifactOrigin, ArtifactPreviewKind, ArtifactState
+from app.core.enums.artifact import ArtifactOrigin, ArtifactPreviewKind, ArtifactState
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.main import app

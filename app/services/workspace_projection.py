@@ -11,7 +11,8 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from app.core.enums import RunState, WorkspaceCoordination
+from app.core.enums.run import RunState
+from app.core.enums.workspace import WorkspaceCoordination
 from app.models.agent_config import AgentConfig
 from app.models.agent_run import AgentRun
 from app.models.agent_session import AgentSession

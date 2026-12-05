@@ -12,7 +12,7 @@ import unicodedata
 from sqlalchemy import bindparam, delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums import KnowledgeVectorBackend
+from app.core.enums.knowledge import KnowledgeVectorBackend
 from app.models.knowledge import KnowledgeChunk, KnowledgeDocument
 
 
