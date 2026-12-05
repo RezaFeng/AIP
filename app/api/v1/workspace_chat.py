@@ -3,7 +3,7 @@
 # @Author  : yangyuexiong
 # @File    : workspace_chat.py
 
-"""工作区主对话、指定成员和单任务 AG-UI 提交。"""
+"""工作区主对话及统一轮次派发入口。"""
 
 import base64
 import binascii
@@ -11,10 +11,9 @@ import json
 from datetime import datetime
 from hashlib import sha256
 from typing import Literal
-from uuid import UUID, uuid4, uuid5
+from uuid import UUID, uuid4
 
-from ag_ui.core import RunAgentInput
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -23,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.services.session_runs import check_context_files, save_run_attachments, uploaded_artifacts
 from app.services.skills import snapshot_run_skills
 from app.core.config import get_config
-from app.core.enums import ApprovalDecision, ModelCapability, RunState, WorkspaceCoordination, WorkspaceExecution, WorkspaceMode
+from app.core.enums import ApprovalDecision, ModelCapability, RunState, SessionApprovalScope, WorkspaceCoordination, WorkspaceExecution, WorkspaceMode
 from app.schemas.agent_session import ArtifactId
 from app.models.model_catalog import ModelCatalog
 from app.models.provider_connection import ProviderConnection
@@ -40,7 +39,7 @@ from app.services.workspace_projection import (
     workspace_continuation_state,
     workspace_thread_snapshot_page,
 )
-from app.api.v1.ag_ui import protocol_conflict, submit_agent_input
+from app.api.v1.ag_ui import protocol_conflict
 from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.security import get_current_admin
@@ -55,7 +54,8 @@ from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread
 from app.services.agent_access import can_use_agent
 from app.services.identity import audit
 from app.services.personal_memory import purge_session_memories
-from app.services.run_manager import TERMINAL_STATES, RunConflictError, create_run, decide_approval, request_cancel
+from app.services.run_event_stream import notify_run_event
+from app.services.run_manager import TERMINAL_STATES, RunConflictError, create_run, decide_approval, get_event_seq, request_cancel
 from app.services.workspace_budget import initialize_workspace_budget
 
 register_workspace_run_hooks()
@@ -91,6 +91,7 @@ class WorkspaceApprovalIn(BaseModel):
     approval_id: UUID = Field(description="本次待审批请求 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     decision: ApprovalDecision = Field(description="本次审批决定", examples=["approve"])
     decisions: list[WorkspaceApprovalAction] | None = Field(default=None, description="按原顺序提交的逐项决定", examples=[[]])
+    scope: SessionApprovalScope = Field(default=SessionApprovalScope.ONCE, description="会话放行范围", examples=["once"])
 
 
 async def owned_thread(db: AsyncSession, thread_id: str, owner_id: int) -> WorkspaceThread:
@@ -352,7 +353,7 @@ async def cancel_workspace_turn(thread_id: str, turn: int, actor: Admin = Depend
     return api_response(message="已请求停止本轮")
 
 
-@router.post("/threads/{thread_id}/runs/{run_id}/approval", summary="提交工作区普通对话的工具审批决定")
+@router.post("/threads/{thread_id}/runs/{run_id}/approval", summary="提交工作区轮次的工具审批决定")
 async def approve_workspace_run(
     thread_id: str,
     run_id: str,
@@ -360,92 +361,55 @@ async def approve_workspace_run(
     actor: Admin = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """仅允许在所属主对话处理普通模型 Run 的单次审批。"""
+    """允许在所属主对话处理成员任务及普通模型 Run 的工具审批。"""
     thread = await owned_thread(db, thread_id, actor.id)
     require_active_thread(thread)
+    children = select(AgentSession.id).where(
+        AgentSession.workspace_thread_id == thread_id,
+        AgentSession.owner_id == actor.id,
+        AgentSession.is_deleted == 0,
+    )
+    fallback = select(WorkspaceDispatch.fallback_run_id).where(
+        WorkspaceDispatch.thread_id == thread_id,
+        WorkspaceDispatch.fallback_run_id.is_not(None),
+    )
     run = await db.scalar(
-        select(AgentRun)
-        .join(WorkspaceDispatch, WorkspaceDispatch.fallback_run_id == AgentRun.id)
-        .where(WorkspaceDispatch.thread_id == thread_id, AgentRun.id == run_id, AgentRun.owner_id == actor.id),
+        select(AgentRun).where(
+            AgentRun.id == run_id,
+            AgentRun.owner_id == actor.id,
+            or_(AgentRun.session_id.in_(children), AgentRun.id.in_(fallback)),
+        ),
     )
     if run is None or not await workspace_run_visible(db, run):
         raise CustomException(status_code=404, custom_code=10002, detail="运行不存在")
+    if body.scope != SessionApprovalScope.ONCE and run.session_id is None:
+        raise protocol_conflict("普通对话仅支持单次审批")
     try:
         actions = [item.model_dump(mode="json") for item in body.decisions] if body.decisions is not None else None
-        await decide_approval(db, run.id, actor.id, body.decision, expected_approval_id=str(body.approval_id), decisions=actions)
+        await decide_approval(
+            db,
+            run.id,
+            actor.id,
+            body.decision,
+            expected_approval_id=str(body.approval_id),
+            decisions=actions,
+            scope=body.scope,
+        )
     except (RunConflictError, ValueError):
         raise protocol_conflict("审批已变化或逐项决定无效，请刷新后重试") from None
     await db.commit()
+    await notify_run_event(run.id, await get_event_seq(db, run.id))
     return api_response(message="工具审批已记录")
-
-
-@router.post("/threads/{thread_id}/ag-ui", summary="向指定工作区成员提交本轮任务")
-async def submit_turn(
-    thread_id: UUID,
-    body: RunAgentInput,
-    request: Request,
-    actor: Admin = Depends(get_current_admin),
-    db: AsyncSession = Depends(get_db_session),
-):
-    """原子占用主对话版本，建立子会话与正式 Run，并返回其公开协议流。"""
-    thread = await owned_thread(db, str(thread_id), actor.id)
-    require_active_thread(thread)
-    if body.thread_id != thread.id or body.resume or len(body.messages) != 1 or not isinstance(body.forwarded_props, dict):
-        raise protocol_conflict("工作区发言需要本轮用户消息、指定成员和主对话版本")
-    props = dict(body.forwarded_props)
-    agent_id = props.pop("agent_id", None)
-    version = props.pop("expected_thread_version", None)
-    if type(agent_id) is not int or agent_id < 1 or type(version) is not int or version < 1 or "expected_session_version" in props:
-        raise protocol_conflict("指定成员或主对话版本无效")
-    agent = await db.get(AgentConfig, agent_id)
-    if agent is None or agent.is_deleted or not await can_use_agent(db, agent_id, actor.id):
-        raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
-    session_id = str(uuid5(thread_id, body.run_id))
-    source_ids = None
-    # 条件更新串行化同一主对话的创建；失败的校验随请求事务一起回滚。
-    claim = await claim_thread(db, thread, version)
-    session = await db.get(AgentSession, session_id)
-    if session is not None:
-        if claim or session.agent_id != agent_id or session.workspace_turn != version or session.workspace_thread_id != thread.id:
-            raise protocol_conflict("重复提交的轮次、成员或版本已变化")
-        await db.rollback()
-        await db.refresh(actor)
-    else:
-        require_workspace_dispatch()
-        if not claim:
-            raise protocol_conflict("主对话已更新，请刷新后提交")
-        await ensure_idle(db, thread)
-        await initialize_workspace_budget(db, thread.id, version)
-        content = body.messages[0].content
-        if not isinstance(content, str) or not content.strip():
-            raise protocol_conflict("请输入本轮任务")
-        title_from_first_message(thread, content.strip())
-        recent = await workspace_history(db, thread.id, actor.id, version)
-        source_ids = [item["run_id"] for item in recent if item["agent_id"] == agent_id][:1]
-        session = AgentSession(
-            id=session_id,
-            workspace_thread_id=thread.id,
-            workspace_turn=version,
-            owner_id=actor.id,
-            agent_id=agent_id,
-            thread_id=str(uuid4()),
-            title=content.strip()[:128],
-            model_id=agent.default_model_id,
-        )
-        db.add(session)
-        await db.flush()
-    props["expected_session_version"] = 1
-    child = body.model_copy(update=dict(thread_id=session_id, forwarded_props=props))
-    return await submit_agent_input(agent_id, child, request, actor, db, workspace=True, workspace_source_ids=source_ids)
 
 
 class DispatchIn(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    mode: Literal[WorkspaceMode.AUTO, WorkspaceMode.COLLABORATE] = Field(description="主对话协同模式", examples=["auto"])
+    mode: Literal[WorkspaceMode.AUTO, WorkspaceMode.COLLABORATE, WorkspaceMode.MANUAL] = Field(description="主对话协同模式", examples=["auto"])
     request_id: UUID = Field(description="本次请求的稳定 UUID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     expected_version: int = Field(ge=1, strict=True, description="主对话版本", examples=[1])
     message: str = Field(min_length=1, max_length=32768, description="用户任务或问题", examples=["生成本月销售额明细"])
+    agent_id: int | None = Field(default=None, gt=0, strict=True, description="指定成员模式下的智能体 ID", examples=[1])
     artifact_ids: list[ArtifactId] = Field(default_factory=list, max_length=5, description="本轮用户上传的附件", examples=[[]])
     context_artifact_ids: list[ArtifactId] = Field(default_factory=list, max_length=5, description="允许读取正文的附件", examples=[[]])
     member_ids: list[int] = Field(default_factory=list, description="协作可使用的参与者范围", examples=[[1, 2]])
@@ -599,7 +563,77 @@ async def continue_workspace_turn(db: AsyncSession, thread: WorkspaceThread, act
     return api_response(code=201, http_code=201, data=dict(turn=dispatch.turn))
 
 
-@router.post("/threads/{thread_id}/dispatch", summary="按协同模式语义匹配并派发本轮任务")
+async def dispatch_manual_turn(
+    db: AsyncSession,
+    thread: WorkspaceThread,
+    actor: Admin,
+    body: DispatchIn,
+    fingerprint: str,
+):
+    """在指定成员模式下沿用同一派发契约写入轮次并创建成员运行。"""
+    agent = await db.get(AgentConfig, body.agent_id)
+    if agent is None or agent.is_deleted or not await can_use_agent(db, agent.id, actor.id):
+        raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
+    require_workspace_dispatch()
+    if not await claim_thread(db, thread, body.expected_version):
+        existing = await dispatch_response(db, thread.id, body, fingerprint)
+        if existing:
+            return existing
+        raise protocol_conflict("主对话已更新，请刷新后发送")
+    await ensure_idle(db, thread)
+    agent = await db.get(AgentConfig, body.agent_id, with_for_update=True, populate_existing=True)
+    if agent is None or agent.is_deleted or not agent.enabled or not await can_use_agent(db, agent.id, actor.id):
+        raise protocol_conflict("指定成员当前不可用，请重新选择")
+    title_from_first_message(thread, body.message)
+    recent = await workspace_history(db, thread.id, actor.id, body.expected_version)
+    source_ids = [item["run_id"] for item in recent if item["agent_id"] == agent.id][:1]
+    task_label = body.message[:128]
+    db.add(
+        WorkspaceDispatch(
+            thread_id=thread.id,
+            turn=body.expected_version,
+            mode=WorkspaceMode.MANUAL,
+            message=body.message,
+            request_id=str(body.request_id),
+            fingerprint=fingerprint,
+            coordination=None,
+            allow_followup=False,
+            routing=dict(
+                policy_version=4,
+                reason_type="manual",
+                agent_ids=[agent.id],
+                candidate_versions={agent.id: agent.version},
+                assignments=[dict(agent_id=agent.id, task=task_label)],
+                source_run_ids=source_ids,
+            ),
+        ),
+    )
+    await initialize_workspace_budget(db, thread.id, body.expected_version)
+    await create_workspace_run(
+        db,
+        thread.id,
+        body.expected_version,
+        actor,
+        agent,
+        task_label,
+        body.message,
+        source_ids=source_ids,
+        artifact_ids=body.artifact_ids,
+        context_artifact_ids=body.context_artifact_ids,
+        bounded=False,
+        skill_ids=body.skill_ids,
+    )
+    await db.commit()
+    return api_response(
+        code=201,
+        http_code=201,
+        data={
+            "turn": body.expected_version,
+        },
+    )
+
+
+@router.post("/threads/{thread_id}/dispatch", summary="按协同模式统一派发本轮任务")
 async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """先完成只读语义决策，再原子保存全部子任务和执行快照。"""
     thread = await owned_thread(db, thread_id, actor.id)
@@ -608,13 +642,22 @@ async def route_turn(thread_id: str, body: DispatchIn, actor: Admin = Depends(ge
         legacy_fields.add("resume_turn")
     if not body.skill_ids:
         legacy_fields.add("skill_ids")
+    if body.agent_id is None:
+        legacy_fields.add("agent_id")
     fingerprint = sha256(body.model_dump_json(exclude=legacy_fields).encode()).hexdigest()
     existing = await dispatch_response(db, thread.id, body, fingerprint)
     if existing:
         return existing
+    if body.mode == WorkspaceMode.MANUAL:
+        if body.agent_id is None or body.member_ids or body.consult_all or body.resume_turn is not None:
+            raise protocol_conflict("指定成员模式参数无效")
+    elif body.agent_id is not None:
+        raise protocol_conflict("仅指定成员模式允许传入 agent_id")
     require_active_thread(thread)
     if thread.version != body.expected_version:
         raise protocol_conflict("主对话已更新，请刷新后发送")
+    if body.mode == WorkspaceMode.MANUAL:
+        return await dispatch_manual_turn(db, thread, actor, body, fingerprint)
     if not body.artifact_ids and not body.context_artifact_ids and body.resume_turn is None and is_workspace_catalog_request(body.message):
         return await record_workspace_catalog(db, thread, body, fingerprint)
     require_workspace_dispatch()

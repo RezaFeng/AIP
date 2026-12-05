@@ -140,9 +140,6 @@ async def submit_agent_input(
     request: Request,
     actor: Admin,
     db: AsyncSession,
-    *,
-    workspace: bool = False,
-    workspace_source_ids: list[str] | None = None,
 ):
     """校验协议输入并为指定作用域的会话提交正式运行。"""
     if body.protocol_version not in (None, "1.0"):
@@ -150,7 +147,7 @@ async def submit_agent_input(
     if not 1 <= len(body.run_id) <= 96 or body.parent_run_id or body.tools or body.context or body.state not in (None, {}):
         raise protocol_conflict("当前入口不接受子运行、客户端工具、上下文或非空状态")
     session = await get_visible_session(db, agent_id, body.thread_id, actor.id)
-    if session.workspace_thread_id and not workspace and not body.resume:
+    if session.workspace_thread_id and not body.resume:
         raise protocol_conflict("请从所属工作区主对话提交新轮次")
     if body.resume:
         return await resume_agent(agent_id, body, request, actor, db)
@@ -190,7 +187,6 @@ async def submit_agent_input(
             raise protocol_conflict("消息历史与服务器公开历史不一致，请读取 threads 快照后重试", reason=AgUiConflictReason.HISTORY_MISMATCH)
         duplicate_id = message_id in {message["id"] for message in expected}
     else:
-        # 附带的客户端旧消息不参与校验或执行；只读服务器会话和本次用户输入。
         duplicate_id = False if existing is not None else await public_message_id_exists(db, body.thread_id, actor.id, message_id)
     if duplicate_id:
         raise protocol_conflict("用户消息 ID 与历史重复", reason=AgUiConflictReason.MESSAGE_ID_CONFLICT)
@@ -204,13 +200,10 @@ async def submit_agent_input(
         draft,
         actor,
         db,
-        commit=not workspace_source_ids,
+        commit=True,
         protocol_run_id=body.run_id,
         protocol_user_message_id=body.messages[-1].id,
     )
-    if workspace_source_ids:
-        run.workspace_source_ids = workspace_source_ids
-        await db.commit()
     business_run_id = run.id
     response = await build_run_stream(business_run_id, request, actor, db, stop_at_interrupt=True)
     response.headers["X-Y-Point-Run-ID"] = business_run_id
