@@ -10,7 +10,7 @@ import httpx
 
 from app.core.enums.model import ProviderKind
 from app.core.custom_exception import CustomException
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ProviderConnection
 from app.schemas.provider import ConnectionTestOut
 from app.services.bedrock_probe import probe_bedrock_provider
 from app.services.probe_retry import request_with_probe_retry

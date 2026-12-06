@@ -25,8 +25,8 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
 from app.core.settings import RunRuntimeSettings
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.services import runtime_checkpoint
 from app.services.model_adapter import build_chat_model
 from app.services.runtime_checkpoint import open_async_checkpointer, open_async_sqlite_checkpointer

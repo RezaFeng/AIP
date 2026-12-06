@@ -26,10 +26,10 @@ from app.core.enums.common import UserRole
 from app.core.enums.model import ModelCapability, ProviderKind
 from app.core.enums.run import RunEventType, RunState, RunTimeoutReason
 from app.core.enums.knowledge import KnowledgeFailure, KnowledgeIndexState, KnowledgeJobState
-from app.models.admin import Admin
+from app.models.auth import Admin
 from app.models.artifact import Artifact
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event import AgentRunEvent
+from app.models.run import AgentRun
+from app.models.run import AgentRunEvent
 from app.models.base import shanghai_now
 from app.models.knowledge import (
     KnowledgeChunk,
@@ -39,9 +39,9 @@ from app.models.knowledge import (
     KnowledgeRetrieval,
     RunKnowledgeBase,
 )
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.models.tool_execution import ToolExecutionLease
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
+from app.models.tool import ToolExecutionLease
 from app.schemas.knowledge import KnowledgeSearchIn
 from app.services import knowledge as knowledge_service, knowledge_jobs
 from app.services.embedding_adapter import EmbeddingResult, embed_texts, normalize_vectors

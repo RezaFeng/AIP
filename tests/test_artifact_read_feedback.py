@@ -20,16 +20,16 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.core.enums.common import UserRole
 from app.core.enums.model import ModelCapability, ProviderKind
 from app.core.enums.run import RunEventType, RunState
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_message_attachment import AgentMessageAttachment
-from app.models.agent_run_event import AgentRunEvent
-from app.models.agent_run_message import AgentRunMessage
-from app.models.agent_session import AgentSession
+from app.models.auth import Admin
+from app.models.agent import AgentConfig
+from app.models.run import AgentMessageAttachment
+from app.models.run import AgentRunEvent
+from app.models.run import AgentRunMessage
+from app.models.session import AgentSession
 from app.models.base import Base
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.models.run_artifact_read import RunArtifactRead
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
+from app.models.run import RunArtifactRead
 from app.services import message_attachments, session_files, worker_tools
 from app.services.artifact_store import save_upload
 from app.services.run_executor import execute_text_run

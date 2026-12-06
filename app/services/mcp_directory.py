@@ -11,10 +11,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.custom_exception import CustomException
 from app.core.enums.tool import ToolKind
 from app.core.settings import McpSettings
-from app.models.admin import Admin
-from app.models.agent_run import AgentRun
+from app.models.auth import Admin
+from app.models.run import AgentRun
 from app.models.base import shanghai_now
-from app.models.mcp_connection import McpConnection, McpConnectionShare
+from app.models.mcp import McpConnection, McpConnectionShare
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.identity import audit
 from app.services.mcp_access import connection_share

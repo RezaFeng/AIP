@@ -1,17 +1,11 @@
 # -*- coding: utf-8 -*-
-# @Time    : 2026-12-02 13:25:17
-# @Author  : yangyuexiong
-# @File    : workspace_thread.py
-
-"""工作区私有主对话。"""
 
 from datetime import datetime
 
-from sqlalchemy import JSON, BigInteger, Boolean, Index, Integer, String, Text, UniqueConstraint, false
+from sqlalchemy import BigInteger, Boolean, Index, Integer, JSON, String, Text, UniqueConstraint, false
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import CustomBaseModel, ShanghaiDateTime, shanghai_now
-
 
 class WorkspaceThread(CustomBaseModel):
     __table_name__ = "workspace_thread"

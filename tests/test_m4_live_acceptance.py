@@ -23,10 +23,10 @@ from app.core.config import get_config
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
+from app.models.auth import Admin
 from app.models.base import Base
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.services.run_dispatcher import dispatch_next_run
 from app.services.worker_tools import make_worker_tool_resolver
 

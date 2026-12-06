@@ -19,8 +19,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.enums.common import MessageRole
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.settings import ArtifactStorageSettings
-from app.models.agent_message_attachment import AgentMessageAttachment
-from app.models.agent_run_message import AgentRunMessage
+from app.models.run import AgentMessageAttachment
+from app.models.run import AgentRunMessage
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.services.attachment_text import CONTEXT_MEDIA_TYPES, context_max_bytes, extract_context_text

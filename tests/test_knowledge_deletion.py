@@ -18,8 +18,8 @@ from app.core.enums.knowledge import KnowledgeIndexState, KnowledgeJobState, Kno
 from app.core.enums.artifact import ArtifactState
 from app.models.artifact import Artifact
 from app.models.knowledge import KnowledgeBase, KnowledgeDocument, KnowledgeDocumentVersion, KnowledgeIndex, KnowledgeJob
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.services import knowledge as knowledge_service, knowledge_jobs
 from app.services.embedding_adapter import EmbeddingResult
 from app.services.knowledge_jobs import process_next_knowledge_job, prune_deleted_knowledge_blobs

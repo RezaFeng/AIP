@@ -19,8 +19,8 @@ from app.core.settings import ArtifactStorageSettings, RunRuntimeSettings, Scrip
 from app.core.enums.common import Visibility
 from app.core.enums.tool import ToolEnvironmentState, ToolKind, ToolLeaseKind
 from app.models.skill import Skill, SkillVersion
-from app.models.skill_package import SkillDraft, SkillScript, SkillVersionFile
-from app.models.skill_template import SkillTemplate
+from app.models.skill import SkillDraft, SkillScript, SkillVersionFile
+from app.models.skill import SkillTemplate
 from app.models.tool import UserTool, UserToolVersion
 from app.schemas.skill_package import SkillDraftUpdateIn
 from app.services.artifact_store import ArtifactValidationError

@@ -14,12 +14,12 @@ from app.core.enums.common import MessageRole
 from app.core.enums.run import RunState
 from app.core.enums.workspace import WorkspaceExecution
 from app.core.settings import RunRuntimeSettings
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
-from app.models.agent_run_message import AgentRunMessage
-from app.models.agent_session import AgentSession
-from app.models.model_catalog import ModelCatalog
-from app.models.workspace_thread import WorkspaceDispatch
+from app.models.agent import AgentConfig
+from app.models.run import AgentRun
+from app.models.run import AgentRunMessage
+from app.models.session import AgentSession
+from app.models.provider import ModelCatalog
+from app.models.workspace import WorkspaceDispatch
 from app.services.agent_access import can_use_agent
 from app.services.context_budget import estimate_text_tokens
 from app.services.prompt_assembly import UntrustedDocument, wrap_untrusted_documents

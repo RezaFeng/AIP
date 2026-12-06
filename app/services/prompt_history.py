@@ -13,7 +13,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from loguru import logger
 
 from app.core.custom_exception import CustomException
-from app.models.prompt_history import PromptVersion
+from app.models.agent import PromptVersion
 
 def prompt_record(agent_id: int, version: int, content: str, editor_id: int) -> PromptVersion:
     """固定原文的字节指纹，包括换行和空白。"""

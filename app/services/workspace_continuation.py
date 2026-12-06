@@ -14,10 +14,10 @@ from app.core.custom_exception import CustomException
 from app.core.enums.common import MessageRole
 from app.core.enums.run import RunCallFailure, RunState
 from app.core.enums.tool import ToolEffect, ToolInvocationState
-from app.models.agent_message_attachment import AgentMessageAttachment
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event import AgentRunEvent
-from app.models.agent_run_message import AgentRunMessage
+from app.models.run import AgentMessageAttachment
+from app.models.run import AgentRun
+from app.models.run import AgentRunEvent
+from app.models.run import AgentRunMessage
 from app.models.tool import ToolInvocation, UserToolVersion
 
 

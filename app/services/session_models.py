@@ -13,19 +13,19 @@ from app.core.custom_exception import CustomException
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunState, SessionModelReason
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
-from app.models.agent_run_message import AgentRunMessage
-from app.models.agent_session import AgentSession
+from app.models.agent import AgentConfig
+from app.models.run import AgentRun
+from app.models.run import AgentRunMessage
+from app.models.session import AgentSession
 from app.models.knowledge import AgentKnowledgeBase
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.models.workspace_thread import WorkspaceDispatch
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
+from app.models.workspace import WorkspaceDispatch
 from app.services.model_availability import model_availability_notice
 from app.services.run_recovery import cancelled_run_messages
 from app.services.model_adapter import thinking_request_options, validate_output_token_setting
 from app.models.skill import AgentSkill
-from app.models.mcp_connection import AgentMcpTool
+from app.models.mcp import AgentMcpTool
 from app.models.tool import AgentTool
 from app.schemas.agent_session import SessionModelOptionOut
 from app.services.runtime_adapter import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS

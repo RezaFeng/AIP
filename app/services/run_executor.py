@@ -63,16 +63,16 @@ from app.services.tool_delivery import request_not_sent
 from app.services.tool_execution import CURRENT_TOOL_CALL_ID, CURRENT_VERIFIED_TOOL, ToolCapacityError, tool_execution_slot
 from app.services.tool_metrics import record_tool_execution_metric
 from app.services.tool_result_cache import resolve_tool_result_cache
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event import AgentRunEvent
+from app.models.auth import Admin
+from app.models.agent import AgentConfig
+from app.models.run import AgentRun
+from app.models.run import AgentRunEvent
 from app.models.tool import ToolInvocation
-from app.models.agent_run_message import AgentRunMessage
-from app.models.model_call_record import ModelCallRecord
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.models.run_interrupt import RunInterrupt
+from app.models.run import AgentRunMessage
+from app.models.run import ModelCallRecord
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
+from app.models.run import RunInterrupt
 from app.schemas.ask_user import ASK_USER_TOOL_NAME
 from app.services.context_budget import ATTACHMENT_MARKER, estimate_context_budget
 from app.services.tool_registry import InterruptPauseAware
@@ -122,7 +122,7 @@ from app.services.run_manager import (
 )
 from app.services.session_models import handoff_messages
 from app.services.skill_reports import activate_skill_report, required_report_skill_ids
-from app.models.workspace_thread import WorkspaceDispatch
+from app.models.workspace import WorkspaceDispatch
 from app.services.runtime_checkpoint import open_async_checkpointer
 from app.services.mcp_tool_search import DEFERRED_USER_TOOL_THRESHOLD, McpToolState, make_tool_search, selected_mcp_tools
 from app.services.runtime_adapter import CONVERSATION_SUMMARY_PROMPT, MODEL_REQUEST_PREPARED, DeepAgentsRuntimeAdapter, RuntimeAdapter, RuntimeRunConfig

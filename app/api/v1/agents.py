@@ -12,7 +12,7 @@ from app.core.config import get_config
 from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
-from app.models.admin import Admin
+from app.models.auth import Admin
 from app.schemas.agent import AgentCreateIn, AgentShareIn, AgentUpdateIn
 from app.schemas.mcp_connection import AgentToolUpgradeIn
 from app.schemas.runtime_limits import RuntimeLimitsOut

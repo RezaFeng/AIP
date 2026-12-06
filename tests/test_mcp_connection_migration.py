@@ -14,7 +14,7 @@ import sys
 
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 
-from app.models.mcp_connection import McpConnection
+from app.models.mcp import McpConnection
 from app.models.tool import UserToolVersion
 
 

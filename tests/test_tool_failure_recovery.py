@@ -24,15 +24,15 @@ from app.core.enums.common import Visibility
 from app.core.enums.run import RunEventType, RunState, RunTimeoutReason
 from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolInvocationState, ToolKind
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_session import AgentSession
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event import AgentRunEvent
+from app.models.auth import Admin
+from app.models.agent import AgentConfig
+from app.models.session import AgentSession
+from app.models.run import AgentRun
+from app.models.run import AgentRunEvent
 from app.models.artifact import Artifact
 from app.models.base import Base
 from app.models.skill import RunSkill, Skill, SkillVersion
-from app.models.skill_template import SkillTemplate
+from app.models.skill import SkillTemplate
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
 from app.services.run_executor import _can_rewind_failed_run, execute_text_run
 from app.services.run_manager import claim_run, create_run

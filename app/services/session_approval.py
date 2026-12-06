@@ -14,9 +14,9 @@ from app.core.enums.run import RunEventType
 from app.core.enums.tool import ToolCallability, ToolKind
 from app.core.enums.mcp import SessionApprovalMode, SessionApprovalScope
 from app.core.settings import McpSettings
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event import AgentRunEvent
-from app.models.agent_session import AgentSession
+from app.models.run import AgentRun
+from app.models.run import AgentRunEvent
+from app.models.session import AgentSession
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.identity import audit
 from app.services.mcp_policy import tool_callability

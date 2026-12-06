@@ -22,12 +22,12 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.core.config import get_config
 from app.core.enums.model import UpstreamRetryOperation
 from app.core.enums.run import RunEventType
-from app.models.admin import Admin
-from app.models.agent_run import AgentRun
+from app.models.auth import Admin
+from app.models.run import AgentRun
 from app.models.base import Base, shanghai_now
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.models.provider_retry_cooldown import ProviderRetryCooldown
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
+from app.models.provider import ProviderRetryCooldown
 from app.services.model_adapter import build_chat_model
 from app.services.model_connection_retry import invoke_model_with_connection_retry
 from app.services.provider_retry_cooldown import UpstreamCoolingDown

@@ -17,10 +17,10 @@ from app.core.enums.run import RunCallKind, RunEventType
 from app.core.enums.tool import ToolKind
 from app.core.enums.knowledge import KnowledgeIndexState, KnowledgeSearchMode
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
-from app.models.agent_message_attachment import AgentMessageAttachment
-from app.models.agent_run import AgentRun
-from app.models.agent_run_message import AgentRunMessage
-from app.models.agent_session import AgentSession
+from app.models.run import AgentMessageAttachment
+from app.models.run import AgentRun
+from app.models.run import AgentRunMessage
+from app.models.session import AgentSession
 from app.models.artifact import Artifact
 from app.models.knowledge import (
     KnowledgeBase,
@@ -31,7 +31,7 @@ from app.models.knowledge import (
     KnowledgeRetrieval,
     RunKnowledgeBase,
 )
-from app.models.run_artifact_read import RunArtifactRead
+from app.models.run import RunArtifactRead
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.artifact_store import artifact_root, stage_generated_artifact, storage_path
 from app.services.builtin_tool_catalog import list_builtin_tools

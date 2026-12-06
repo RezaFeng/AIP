@@ -12,13 +12,13 @@ from sqlalchemy import func, select
 
 from app.core.enums.run import RunState
 from app.core.enums.workspace import WorkspaceMode
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
-from app.models.agent_run_message import AgentRunMessage
-from app.models.audit_event import AuditEvent
+from app.models.agent import AgentConfig
+from app.models.run import AgentRun
+from app.models.run import AgentRunMessage
+from app.models.auth import AuditEvent
 from app.models.base import shanghai_now
-from app.models.model_catalog import ModelCatalog
-from app.models.workspace_thread import (
+from app.models.provider import ModelCatalog
+from app.models.workspace import (
     WorkspaceDispatch,
     WorkspaceThread,
     WorkspaceThreadEvent,

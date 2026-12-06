@@ -14,11 +14,11 @@ from sqlalchemy import select
 from app.core.enums.tool import BuiltinCapability
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.settings import AppSettings
-from app.models.agent_message_attachment import AgentMessageAttachment
-from app.models.agent_run_message import AgentRunMessage
+from app.models.run import AgentMessageAttachment
+from app.models.run import AgentRunMessage
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
-from app.models.run_artifact_read import RunArtifactRead
+from app.models.run import RunArtifactRead
 from app.services.artifact_store import (
     ArtifactValidationError,
     artifact_root,

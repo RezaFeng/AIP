@@ -13,10 +13,10 @@ import pytest
 from sqlalchemy import func, select
 
 from app.core.enums.run import RunState
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
-from app.models.agent_session import AgentSession
-from app.models.agent_share import AgentShare
+from app.models.agent import AgentConfig
+from app.models.run import AgentRun
+from app.models.session import AgentSession
+from app.models.agent import AgentShare
 from tests.test_ag_ui import environment
 from tests.test_ag_ui_version_history import request_body
 
@@ -216,7 +216,7 @@ def test_semantic_dispatch_single_multiple_and_clarification(tmp_path, monkeypat
 
     from langchain_core.messages import AIMessage
 
-    from app.models.workspace_thread import WorkspaceThread
+    from app.models.workspace import WorkspaceThread
     from app.services import workspace_routing
 
     class Router:
@@ -266,7 +266,7 @@ def test_semantic_dispatch_rolls_back_partial_batch(tmp_path, monkeypatch):
     """第二个成员在派发前失去授权时，首个子任务也不可见或执行。"""
     from app.services import workspace_threads
     from app.services.workspace_routing import Assignment, Decision
-    from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread
+    from app.models.workspace import WorkspaceDispatch, WorkspaceThread
 
     async def exercise():
         """在独立事务撤销第二个成员，验证整轮回滚后可以重试。"""
@@ -344,7 +344,7 @@ def test_auto_chat_with_model_switch_history_and_file(tmp_path, monkeypatch):
     from openpyxl import load_workbook
 
     from app.core.config import get_config
-    from app.models.model_catalog import ModelCatalog
+    from app.models.provider import ModelCatalog
     from app.services import workspace_routing
     from app.services.run_executor import execute_text_run
     from app.services.worker_tools import make_worker_tool_resolver
@@ -642,7 +642,7 @@ def test_worker_coordinates_independent_workspace_turns_concurrently(tmp_path, m
     """两轮汇总同时等待模型，第三轮在空出汇总槽位后继续。"""
     from app.cli import run_worker as worker_module
     from app.core.enums.workspace import WorkspaceCoordination
-    from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread
+    from app.models.workspace import WorkspaceDispatch, WorkspaceThread
     from app.services import workspace_coordination
 
     async def exercise():
@@ -984,7 +984,7 @@ def test_workspace_continue_reuses_completed_steps(tmp_path, monkeypatch):
 def test_workspace_continue_asks_for_target_and_checks_unknown_writes(tmp_path, monkeypatch):
     """多轮未完成时待用户指定，外部结果未知时禁止重放。"""
     from app.core.enums.run import RunCallFailure, RunEventType
-    from app.models.agent_run_event import AgentRunEvent
+    from app.models.run import AgentRunEvent
     from app.services.workspace_routing import Assignment, Decision
 
     async def plan(db, mode, message, members, recent, **kwargs):

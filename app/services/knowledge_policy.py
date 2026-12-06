@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.knowledge import KnowledgeAnswerMode
 from app.core.custom_exception import CustomException
-from app.models.agent_run import AgentRun
+from app.models.run import AgentRun
 from app.models.knowledge import KnowledgeBase, KnowledgeChunk, KnowledgeDocument, KnowledgeDocumentVersion, KnowledgeRetrieval, RunKnowledgeBase
 from app.services.knowledge import allowed_knowledge_indices, knowledge_access, read_knowledge_citation
 from app.services.model_stream import model_json_text

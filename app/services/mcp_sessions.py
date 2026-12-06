@@ -22,8 +22,8 @@ from uuid import uuid4
 
 from app.core.enums.run import RunState
 from app.core.settings import McpSettings
-from app.models.agent_run import AgentRun
-from app.models.run_mcp_session_lease import RunMcpSessionLease
+from app.models.run import AgentRun
+from app.models.run import RunMcpSessionLease
 from app.models.base import shanghai_now
 from app.services import mcp_tools
 from app.services.mcp_tools import is_mcp_timeout, is_session_terminated

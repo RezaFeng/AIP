@@ -18,7 +18,7 @@ from fastapi import UploadFile
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.v1 import artifacts as artifact_api
-from app.models.admin import Admin
+from app.models.auth import Admin
 from app.models.base import Base
 from app.models.artifact import Artifact
 from app.services import private_blob_store

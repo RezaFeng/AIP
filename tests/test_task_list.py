@@ -13,9 +13,9 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import ToolException
 
 from app.core.enums.run import RunCallKind, RunEventType, RunState, TaskItemStatus
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event import AgentRunEvent
-from app.models.model_catalog import ModelCatalog
+from app.models.run import AgentRun
+from app.models.run import AgentRunEvent
+from app.models.provider import ModelCatalog
 from app.schemas.run import RunOut
 from app.schemas.task_list import (
     MAX_TASK_ITEMS,

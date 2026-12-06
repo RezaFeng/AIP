@@ -26,7 +26,7 @@ from app.core.enums.tool import ToolEnvironmentFailure, ToolEnvironmentState, To
 from app.core.settings import BASE_DIR, RunRuntimeSettings, ScriptSandboxSettings
 from app.models.base import shanghai_now
 from app.models.tool import UserTool, UserToolVersion
-from app.models.tool_execution import ToolExecutionLease
+from app.models.tool import ToolExecutionLease
 from app.services.script_sandbox import ScriptEnvironment
 from app.services.tool_definitions import normalize_requirements
 from app.services.tool_resources import (

@@ -1,123 +1,108 @@
 # -*- coding: utf-8 -*-
-# @Time    : 2026-10-20 14:55:26
-# @Author  : yangyuexiong
-# @File    : __init__.py
 
-# 新增模型后，请在这里导入，供 Alembic 自动发现
-from app.models.workspace_thread import WorkspaceThread, WorkspaceThreadEvent
+from app.models.agent import AgentConfig, AgentShare, PromptEvaluation, PromptVersion
+from app.models.artifact import Artifact, ArtifactSource
+from app.models.auth import Admin, AuditEvent, AuthAttempt, AuthSession
+from app.models.knowledge import (
+    AgentKnowledgeBase,
+    KnowledgeBase,
+    KnowledgeChunk,
+    KnowledgeDocument,
+    KnowledgeDocumentVersion,
+    KnowledgeEnrichmentCache,
+    KnowledgeIndex,
+    KnowledgeJob,
+    KnowledgeRetrieval,
+    KnowledgeShare,
+    RunKnowledgeBase,
+)
+from app.models.mcp import AgentMcpTool, McpConnection, McpConnectionShare, McpOperation
+from app.models.memory import MemoryExtractionAgent, MemoryExtractionJob, MemorySettings, PersonalMemory, PersonalMemoryVersion
+from app.models.provider import ModelCatalog, ProviderConnection, ProviderRetryCooldown
+from app.models.run import (
+    AgentMessageAttachment,
+    AgentRun,
+    AgentRunEvent,
+    AgentRunEventSequence,
+    AgentRunMessage,
+    AgentRunPublicHistory,
+    ModelCallRecord,
+    RunArtifactRead,
+    RunInterrupt,
+    RunMcpSessionLease,
+    RunWorkerHeartbeat,
+)
+from app.models.scheduler import ApsTask
+from app.models.session import AgentSession
+from app.models.skill import AgentSkill, RunSkill, Skill, SkillDraft, SkillScript, SkillTemplate, SkillVersion, SkillVersionFile
+from app.models.tool import AgentTool, RunTool, ToolExecutionGate, ToolExecutionLease, ToolInvocation, UserTool, UserToolVersion
 from app.models.workflow import Workflow
-from app.models.admin import Admin
-from app.models.aps_task import ApsTask
-from app.models.auth_session import AuthSession
-from app.models.auth_attempt import AuthAttempt
-from app.models.audit_event import AuditEvent
-from app.models.provider_connection import ProviderConnection
-from app.models.provider_retry_cooldown import ProviderRetryCooldown
-from app.models.personal_memory import MemoryExtractionJob, MemorySettings, PersonalMemory, PersonalMemoryVersion
-from app.models.model_catalog import ModelCatalog
-from app.models.model_call_record import ModelCallRecord
-from app.models.agent_run_public_history import AgentRunPublicHistory
-from app.models.agent_run import AgentRun
-from app.models.agent_config import AgentConfig
-from app.models.prompt_history import PromptEvaluation, PromptVersion
-from app.models.agent_share import AgentShare
-from app.models.agent_session import AgentSession
-from app.models.agent_run_event import AgentRunEvent
-from app.models.agent_run_event_seq import AgentRunEventSequence
-from app.models.agent_run_message import AgentRunMessage
-from app.models.agent_message_attachment import AgentMessageAttachment
-from app.models.run_interrupt import RunInterrupt
-from app.models.run_mcp_session_lease import RunMcpSessionLease
-from app.models.run_worker_heartbeat import RunWorkerHeartbeat
-from app.models.artifact import Artifact
-from app.models.artifact_source import ArtifactSource
-from app.models.run_artifact_read import RunArtifactRead
-from app.models.skill import Skill, SkillVersion, AgentSkill, RunSkill
-from app.models.skill_template import SkillTemplate
-from app.models.skill_package import SkillDraft, SkillVersionFile, SkillScript
-from app.models.tool_execution import ToolExecutionGate, ToolExecutionLease
-from app.models.mcp_connection import AgentMcpTool, McpConnection, McpConnectionShare, McpOperation
-from app.models.tool import UserTool, UserToolVersion, AgentTool, RunTool, ToolInvocation
+from app.models.workspace import WorkspaceDispatch, WorkspaceThread, WorkspaceThreadEvent
 
 __all__ = [
-    "WorkspaceThread",
-    "WorkspaceThreadEvent",
-    "Workflow",
-    "PromptEvaluation",
-    "PromptVersion",
-    "McpConnection",
-    "McpConnectionShare",
-    "AgentMcpTool",
-    "McpOperation",
-    "SkillTemplate",
-    "SkillDraft",
-    "SkillVersionFile",
-    "SkillScript",
     "Admin",
-    "ApsTask",
-    "AuthSession",
-    "AuthAttempt",
-    "AuditEvent",
-    "ProviderConnection",
-    "ProviderRetryCooldown",
-    "MemorySettings",
-    "MemoryExtractionJob",
-    "PersonalMemory",
-    "PersonalMemoryVersion",
-    "ModelCatalog",
-    "ModelCallRecord",
-    "AgentRun",
-    "AgentRunPublicHistory",
     "AgentConfig",
-    "AgentShare",
-    "AgentSession",
+    "AgentKnowledgeBase",
+    "AgentMcpTool",
+    "AgentMessageAttachment",
+    "AgentRun",
     "AgentRunEvent",
     "AgentRunEventSequence",
     "AgentRunMessage",
-    "AgentMessageAttachment",
-    "RunInterrupt",
-    "RunMcpSessionLease",
-    "RunWorkerHeartbeat",
+    "AgentRunPublicHistory",
+    "AgentSession",
+    "AgentShare",
+    "AgentSkill",
+    "AgentTool",
+    "ApsTask",
     "Artifact",
     "ArtifactSource",
-    "RunArtifactRead",
-    "Skill",
-    "SkillVersion",
-    "AgentSkill",
-    "RunSkill",
-    "UserTool",
-    "UserToolVersion",
-    "AgentTool",
-    "RunTool",
-    "ToolInvocation",
-    "ToolExecutionGate",
-    "ToolExecutionLease",
-]
-
-from app.models.knowledge import (
-    KnowledgeBase,
-    KnowledgeShare,
-    KnowledgeDocument,
-    KnowledgeDocumentVersion,
-    KnowledgeIndex,
-    KnowledgeChunk,
-    KnowledgeJob,
-    AgentKnowledgeBase,
-    RunKnowledgeBase,
-    KnowledgeRetrieval,
-    KnowledgeEnrichmentCache,
-)
-
-__all__ += [
+    "AuditEvent",
+    "AuthAttempt",
+    "AuthSession",
     "KnowledgeBase",
-    "KnowledgeShare",
+    "KnowledgeChunk",
     "KnowledgeDocument",
     "KnowledgeDocumentVersion",
-    "KnowledgeIndex",
-    "KnowledgeChunk",
-    "KnowledgeJob",
-    "AgentKnowledgeBase",
-    "RunKnowledgeBase",
-    "KnowledgeRetrieval",
     "KnowledgeEnrichmentCache",
+    "KnowledgeIndex",
+    "KnowledgeJob",
+    "KnowledgeRetrieval",
+    "KnowledgeShare",
+    "McpConnection",
+    "McpConnectionShare",
+    "McpOperation",
+    "MemoryExtractionAgent",
+    "MemoryExtractionJob",
+    "MemorySettings",
+    "ModelCallRecord",
+    "ModelCatalog",
+    "PersonalMemory",
+    "PersonalMemoryVersion",
+    "PromptEvaluation",
+    "PromptVersion",
+    "ProviderConnection",
+    "ProviderRetryCooldown",
+    "RunArtifactRead",
+    "RunInterrupt",
+    "RunKnowledgeBase",
+    "RunMcpSessionLease",
+    "RunSkill",
+    "RunTool",
+    "RunWorkerHeartbeat",
+    "Skill",
+    "SkillDraft",
+    "SkillScript",
+    "SkillTemplate",
+    "SkillVersion",
+    "SkillVersionFile",
+    "ToolExecutionGate",
+    "ToolExecutionLease",
+    "ToolInvocation",
+    "UserTool",
+    "UserToolVersion",
+    "Workflow",
+    "WorkspaceDispatch",
+    "WorkspaceThread",
+    "WorkspaceThreadEvent",
 ]

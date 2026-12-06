@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.custom_exception import CustomException
 from app.core.enums.common import Visibility
 from app.models.skill import Skill, SkillVersion
-from app.models.skill_package import SkillDraft
+from app.models.skill import SkillDraft
 from app.services.identity import audit
 from app.services.skill_packages import export_version_zip, package_digest, read_resource
 from app.services.skill_reports import template_key

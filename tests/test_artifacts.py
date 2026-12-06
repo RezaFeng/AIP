@@ -30,9 +30,9 @@ from app.core.settings import ArtifactStorageSettings
 from app.core.middleware import ArtifactUploadLimitMiddleware
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
+from app.models.auth import Admin
 from app.models.artifact import Artifact
-from app.models.agent_run import AgentRun
+from app.models.run import AgentRun
 from app.models.base import Base, shanghai_now
 from app.services.artifact_store import ArtifactValidationError, prune_artifacts, publish_generated_artifact, publish_pending_answers
 from app.services.run_manager import claim_run, complete_run, create_run, replay_events

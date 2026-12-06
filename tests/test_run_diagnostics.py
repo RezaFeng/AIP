@@ -18,8 +18,8 @@ from app.core.enums.run import RunDiagnosticPhase as Phase
 from app.core.enums.run import RunDiagnosticReason as Reason
 from app.core.enums.run import RunEventType as Event
 from app.core.enums.run import RunState
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event import AgentRunEvent
+from app.models.run import AgentRun
+from app.models.run import AgentRunEvent
 from app.models.base import Base, shanghai_datetime, shanghai_now
 from app.services.run_diagnostics import ACTIVE_EVENT_LIMIT, read_run_diagnostics
 from app.services.run_manager import (

@@ -29,11 +29,11 @@ from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind, ToolLeaseK
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
-from app.models.agent_run import AgentRun
+from app.models.auth import Admin
+from app.models.run import AgentRun
 from app.models.base import Base, shanghai_now
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
-from app.models.tool_execution import ToolExecutionLease
+from app.models.tool import ToolExecutionLease
 from app.core.enums.run import InterruptKind
 from app.services.mcp_tools import _PinnedMcpTransport, _discover_session
 from app.services.run_interrupts import persist_interrupt, resolve_interrupt

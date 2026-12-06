@@ -24,7 +24,7 @@ from app.core.enums.run import RunCallFailure
 from app.core.enums.tool import ScriptLanguage, ToolEffect, ToolEnvironmentState, ToolKind, ToolLeaseKind
 from app.models.base import Base, shanghai_now
 from app.models.tool import RunTool, UserTool, UserToolVersion
-from app.models.tool_execution import ToolExecutionLease
+from app.models.tool import ToolExecutionLease
 from app.services import script_sandbox, tool_environments
 from app.services.run_call_failures import tool_exception_failure
 from app.services.script_sandbox import SandboxConfigurationError, SandboxExecutionError, ScriptEnvironment, run_script
@@ -453,7 +453,7 @@ def test_legacy_verified_version_requires_new_version_instead_of_rewriting_histo
 def test_legacy_tool_prepares_new_version_without_rewriting_old_image(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, language: ScriptLanguage) -> None:
     """旧版无镜像绑定时允许准备新版，旧版验证与镜像记录保持原样。"""
     from app.api.v1.tools import retry_tool_environment
-    from app.models.admin import Admin
+    from app.models.auth import Admin
     from app.schemas.tool import ToolEnvironmentRetryIn
 
     docker = AsyncMock()

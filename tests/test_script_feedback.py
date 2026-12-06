@@ -19,9 +19,9 @@ from app.core.config import get_config
 from app.core.enums.common import UserRole, Visibility
 from app.core.enums.run import RunCallFailure, RunEventType, RunState
 from app.core.enums.tool import ScriptLanguage, ToolEffect, ToolFeedbackFailure, ToolInvocationState, ToolKind
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run_event import AgentRunEvent
+from app.models.auth import Admin
+from app.models.agent import AgentConfig
+from app.models.run import AgentRunEvent
 from app.models.base import Base
 from app.models.tool import AgentTool, ToolInvocation, UserTool, UserToolVersion
 from app.services import worker_tools

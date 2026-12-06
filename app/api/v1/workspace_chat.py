@@ -25,7 +25,7 @@ from app.core.security import (
     make_workspace_stream_ticket,
 )
 from app.db.session import get_db_session
-from app.models.admin import Admin
+from app.models.auth import Admin
 from app.schemas.agent_session import ArtifactId
 from app.schemas.ask_user import AskUserAnswerIn
 from app.services.workspace_stream import build_workspace_stream

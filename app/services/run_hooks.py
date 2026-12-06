@@ -7,7 +7,7 @@ from typing import Protocol
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import ColumnElement
 
-from app.models.agent_run import AgentRun
+from app.models.run import AgentRun
 
 
 class RunClaimGuard(Protocol):

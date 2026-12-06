@@ -17,12 +17,12 @@ from sqlalchemy.sql import ColumnElement
 
 from app.core.enums.run import InterruptState, RunState
 from app.core.settings import AppSettings
-from app.models.admin import Admin
-from app.models.agent_run import AgentRun
+from app.models.auth import Admin
+from app.models.run import AgentRun
 from app.models.base import shanghai_now
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.models.run_interrupt import RunInterrupt
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
+from app.models.run import RunInterrupt
 from app.services.agent_access import can_access_run_agent
 from app.services.model_adapter import build_chat_model
 from app.services.run_executor import ModelResolver, ToolResolver, execute_text_run

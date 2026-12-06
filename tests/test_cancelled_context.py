@@ -19,9 +19,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums.common import MessageRole, UserRole
 from app.core.enums.run import RunEventType, RunState
-from app.models.admin import Admin
-from app.models.agent_run import AgentRun
-from app.models.agent_run_message import AgentRunMessage
+from app.models.auth import Admin
+from app.models.run import AgentRun
+from app.models.run import AgentRunMessage
 from app.models.base import Base
 from app.services import run_recovery as recovery_module
 from app.services.run_executor import execute_text_run

@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
-from app.models.admin import Admin
+from app.models.auth import Admin
 from app.schemas.personal_memory import MemoryCorrection, MemoryFields, MemoryPreferencesUpdate
 from app.services import personal_memory
 

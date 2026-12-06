@@ -14,7 +14,7 @@ from langchain.agents.middleware.types import ToolCallRequest
 from langchain_core.messages import ToolMessage
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.models.admin import Admin
+from app.models.auth import Admin
 from app.models.base import Base
 from app.services.run_execution_context import RunBudgets, RunContext
 from app.services.run_executor import AuthorizedToolsMiddleware

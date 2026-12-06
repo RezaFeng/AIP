@@ -229,7 +229,7 @@ def test_ag_ui_upload_pptx_reaches_model_and_generates_previewable_pptx(tmp_path
                     "request_key": "pptx-read",
                 },
             )
-            from app.models.agent_run import AgentRun
+            from app.models.run import AgentRun
             from app.services.run_manager import claim_run
 
             async with sessions.begin() as db:

@@ -20,9 +20,9 @@ from app.core.enums.common import Visibility
 from app.core.enums.run import InterruptDecision, InterruptState, RunCallFailure, RunEventType, RunState
 from app.core.enums.tool import RecoveryPolicy, ToolApprovalMode, ToolEffect, ToolEffectSource, ToolInvocationState, ToolKind
 from app.core.enums.mcp import McpTransport, SessionApprovalScope, SessionApprovalMode
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event import AgentRunEvent
-from app.models.mcp_connection import McpConnection
+from app.models.run import AgentRun
+from app.models.run import AgentRunEvent
+from app.models.mcp import McpConnection
 from app.models.tool import AgentTool, ToolInvocation, UserTool, UserToolVersion
 from app.services.run_executor import execute_text_run
 from app.services.run_interrupts import resolve_interrupt
@@ -392,7 +392,7 @@ def test_http_rejects_unauthorized_session_grants_without_mutating_approval(tmp_
 
 def test_revocation_after_model_response_prevents_unapproved_side_effect(tmp_path, monkeypatch):
     """模型前读到的放行若在工具执行前撤销，不得据旧内存集合执行副作用。"""
-    from app.models.agent_session import AgentSession
+    from app.models.session import AgentSession
     from app.services.session_approval import revoke_session_grants
 
     calls = []

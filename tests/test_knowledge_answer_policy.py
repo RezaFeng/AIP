@@ -23,8 +23,8 @@ from app.core.config import get_config
 from app.core.enums.common import MessageRole
 from app.core.enums.run import RunState
 from app.core.enums.knowledge import KnowledgeAnswerMode
-from app.models.agent_run import AgentRun
-from app.models.agent_run_message import AgentRunMessage
+from app.models.run import AgentRun
+from app.models.run import AgentRunMessage
 from app.models.knowledge import KnowledgeRetrieval, RunKnowledgeBase
 from app.services.knowledge_policy import KNOWLEDGE_INSUFFICIENT, load_knowledge_scope
 from app.services.run_executor import execute_text_run

@@ -24,7 +24,7 @@ from app.core.enums.artifact import ArtifactOrigin, ArtifactPreviewKind, Artifac
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
+from app.models.auth import Admin
 from app.models.artifact import Artifact
 from app.models.base import Base, shanghai_now
 from app.services import artifact_preview as preview_service

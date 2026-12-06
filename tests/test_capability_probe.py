@@ -18,8 +18,8 @@ from botocore.exceptions import ClientError, NoCredentialsError
 from langchain_core.messages import AIMessage, AIMessageChunk
 from langchain_google_genai.chat_models import GoogleAPIError, GoogleAuthenticationError, GoogleRateLimitError
 
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.services.capability_probe import probe_capability
 from app.services.model_probe import probe_model
 from app.services.provider_probe import probe_provider

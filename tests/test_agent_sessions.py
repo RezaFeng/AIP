@@ -25,15 +25,15 @@ from app.core.password import hash_password
 from app.api.v1 import artifacts as artifact_api
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
-from app.models.agent_message_attachment import AgentMessageAttachment
-from app.models.agent_session import AgentSession
+from app.models.auth import Admin
+from app.models.agent import AgentConfig
+from app.models.run import AgentRun
+from app.models.run import AgentMessageAttachment
+from app.models.session import AgentSession
 from app.models.artifact import Artifact
 from app.models.base import Base
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from tests.artifact_fixtures import build_docx_bytes, build_pdf_bytes, build_xlsx_bytes
 from app.services.artifact_store import publish_pending_answers
 from app.services.run_dispatcher import dispatch_next_run

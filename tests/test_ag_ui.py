@@ -21,14 +21,14 @@ from app.api.v1 import ag_ui as ag_ui_api
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event import AgentRunEvent
-from app.models.agent_session import AgentSession
+from app.models.auth import Admin
+from app.models.agent import AgentConfig
+from app.models.run import AgentRun
+from app.models.run import AgentRunEvent
+from app.models.session import AgentSession
 from app.models.base import Base
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.services.ag_ui_projection import RunProjection, load_projection
 from app.services.run_manager import (
     append_model_boundary,

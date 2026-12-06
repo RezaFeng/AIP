@@ -14,8 +14,8 @@ from app.core.enums.common import Visibility
 from app.core.enums.run import RunState
 from app.core.enums.mcp import McpTransport
 from app.core.settings import McpSettings
-from app.models.agent_run import AgentRun
-from app.models.mcp_connection import McpConnection
+from app.models.run import AgentRun
+from app.models.mcp import McpConnection
 from app.models.tool import RunTool, UserToolVersion
 from app.core.credentials import decrypt_credentials, encrypt_credentials
 from app.services.mcp_auth import auth_config, http_credentials

@@ -11,14 +11,14 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums.run import InterruptDecision, InterruptKind, RunRuntimeFailureReason, RunState
 from app.core.enums.workspace import WorkspaceCoordination
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
-from app.models.agent_session import AgentSession
+from app.models.auth import Admin
+from app.models.agent import AgentConfig
+from app.models.run import AgentRun
+from app.models.session import AgentSession
 from app.models.base import Base
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
+from app.models.workspace import WorkspaceDispatch, WorkspaceThread
 from app.services.run_dispatcher import find_next_run
 from app.services.run_hooks import (
     register_run_claim_guard,

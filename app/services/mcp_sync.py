@@ -18,9 +18,9 @@ from app.core.enums.common import Visibility
 from app.core.enums.tool import RecoveryPolicy, ToolApprovalMode, ToolCallability, ToolBlockReason, ToolEffectSource, ToolKind
 from app.core.enums.mcp import McpOperationKind, McpOperationStatus, McpSyncAction, McpSyncState
 from app.core.settings import McpSettings
-from app.models.agent_config import AgentConfig
-from app.models.mcp_connection import McpConnection, McpOperation
-from app.models.mcp_connection import AgentMcpTool
+from app.models.agent import AgentConfig
+from app.models.mcp import McpConnection, McpOperation
+from app.models.mcp import AgentMcpTool
 from app.models.tool import AgentTool, UserTool, UserToolVersion
 from app.services.identity import audit
 from app.services.agent_mcp import agent_tool_rows

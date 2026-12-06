@@ -24,7 +24,7 @@ from sqlalchemy import func, select
 from app.core.config import get_config
 from app.core.enums.knowledge import KnowledgeFailure, KnowledgeJobState
 from app.models.knowledge import KnowledgeChunk, KnowledgeDocument, KnowledgeDocumentVersion, KnowledgeEnrichmentCache, KnowledgeJob
-from app.models.model_catalog import ModelCatalog
+from app.models.provider import ModelCatalog
 from app.schemas.knowledge import KnowledgeCreateIn, KnowledgeDocumentOptions
 from app.services import knowledge_enrichment
 from app.services.knowledge_jobs import process_next_knowledge_job
@@ -514,8 +514,8 @@ def test_processing_retry_reuses_successful_batches_and_preserves_reservation(tm
 @pytest.mark.parametrize("action", ["cancel", "disable-owner", "supersede"])
 def test_processing_wait_obeys_cancel_user_and_revision(tmp_path, monkeypatch, action: str) -> None:
     """模型等待期间的取消、停用和新代都能终止任务，不保存半成品或泄露名额。"""
-    from app.models.admin import Admin
-    from app.models.tool_execution import ToolExecutionLease
+    from app.models.auth import Admin
+    from app.models.tool import ToolExecutionLease
 
     monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
 

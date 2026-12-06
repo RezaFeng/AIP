@@ -16,8 +16,8 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from app.core.enums.run import RunState
 from app.core.enums.workspace import WorkspaceCoordination
 from app.db.session import check_mapped_schema
-from app.models.agent_config import AgentConfig
-from app.models.workspace_thread import WorkspaceDispatch
+from app.models.agent import AgentConfig
+from app.models.workspace import WorkspaceDispatch
 from app.services import workspace_coordination
 from app.services.run_executor import execute_text_run
 from tests.test_ag_ui import environment

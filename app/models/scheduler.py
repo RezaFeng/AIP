@@ -1,13 +1,9 @@
 # -*- coding: utf-8 -*-
-# @Time    : 2026-10-20 14:55:26
-# @Author  : yangyuexiong
-# @File    : aps_task.py
 
 from sqlalchemy import JSON, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import CustomBaseModel
-
 
 class ApsTask(CustomBaseModel):
     __table_name__ = "aps_tasks"

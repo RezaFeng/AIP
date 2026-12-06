@@ -15,9 +15,9 @@ from app.core.enums.run import RunState
 from app.core.enums.tool import RecoveryPolicy, ToolApprovalMode, ToolBlockReason, ToolCallability, ToolEffect, ToolEffectSource, ToolEnvironmentState, ToolKind
 from app.core.enums.mcp import McpApprovalConstraint
 from app.core.settings import McpSettings
-from app.models.agent_run import AgentRun
+from app.models.run import AgentRun
 from app.models.base import shanghai_now
-from app.models.mcp_connection import McpConnection
+from app.models.mcp import McpConnection
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.mcp_access import can_access_tool, can_borrow_credentials, inspect_connection_validity
 from app.services.run_manager import request_cancel

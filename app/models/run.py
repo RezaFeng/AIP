@@ -1,0 +1,309 @@
+# -*- coding: utf-8 -*-
+
+from datetime import datetime
+from decimal import Decimal
+
+from sqlalchemy import BigInteger, Boolean, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.core.config import get_config
+from app.core.enums.knowledge import KnowledgeAnswerMode
+from app.core.enums.model import ModelThinkingMode
+from app.core.enums.run import InterruptKind, InterruptState
+from app.models.base import CustomBaseModel, ShanghaiDateTime
+
+class AgentRun(CustomBaseModel):
+    __table_name__ = "agent_run"
+    __table_args__ = (
+        UniqueConstraint("owner_id", "request_key", name="uq_yp_agent_run_owner_request_key"),
+        UniqueConstraint("active_thread_id", name="uq_yp_agent_run_active_thread_id"),
+        Index("uq_yp_agent_run_workspace_predecessor", "workspace_predecessor_id", unique=True),
+        Index("ix_yp_agent_run_created_id", "create_time", "id"),
+        Index("ix_yp_agent_run_state_created_id", "state", "create_time", "id"),
+        {
+            "comment": "智能体运行任务表",
+        },
+    )
+
+    __enable_auto_id__ = False
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="运行 ID")
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="运行所属用户 ID")
+    agent_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="关联智能体 ID")
+    session_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="关联会话 ID")
+    workspace_step: Mapped[int | None] = mapped_column(Integer, comment="工作区串行执行步骤序号")
+    workspace_predecessor_id: Mapped[str | None] = mapped_column(String(36), comment="需要成功完成的前序工作区运行 ID")
+    workspace_source_ids: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True), comment="工作区授权交付资料的来源运行 ID")
+    agent_config_version: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="提交时智能体配置版本")
+    agent_system_prompt: Mapped[str | None] = mapped_column(Text, nullable=True, comment="提交时系统指令快照")
+    prompt_version: Mapped[int | None] = mapped_column(Integer, comment="提交时系统指令版本")
+    agent_temperature: Mapped[Decimal | None] = mapped_column(Numeric(3, 2), nullable=True, comment="提交时生成温度快照")
+    agent_max_output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="提交时最大输出 Token 数快照")
+    context_budget: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True, comment="最后模型请求的脱敏上下文预算分解")
+    task_list: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True, comment="运行期动态任务清单最新快照")
+    model_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="运行时模型 ID")
+    agent_knowledge_mode: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=KnowledgeAnswerMode.AUTO,
+        server_default=KnowledgeAnswerMode.AUTO,
+        comment="提交时知识回答模式快照",
+    )
+    agent_thinking_mode: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=ModelThinkingMode.AUTO,
+        server_default=ModelThinkingMode.AUTO,
+        comment="提交时模型思考模式快照",
+    )
+    agent_builtin_capabilities: Mapped[list[str]] = mapped_column(
+        JSON,
+        nullable=False,
+        default=list,
+        comment="提交时固定的平台内置能力快照",
+    )
+    model_timeout_seconds: Mapped[int | None] = mapped_column(
+        Integer().evaluates_none(),
+        nullable=True,
+        default=lambda: get_config().AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS,
+        comment="单次模型生成超时秒数，空值不设置平台倒计时",
+    )
+    tool_timeout_seconds: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=lambda: get_config().AGENT_DEFAULT_TOOL_TIMEOUT_SECONDS,
+        comment="单次工具执行超时秒数",
+    )
+    max_queue_wait_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="排队等待最长秒数")
+    queue_expires_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, index=True, comment="排队等待截止时间")
+    publish_answer_artifact: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0", comment="是否将最终回答发布为文本产物")
+    answer_artifact_retry_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="回答产物下次补发时间")
+    max_model_calls: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="本次运行允许的模型调用次数上限")
+    model_call_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="已开始的模型调用次数")
+    max_total_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="本次运行允许的上游总 Token 上限")
+    reported_total_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="本次运行上游已报告的总 Token 数")
+    max_estimated_cost: Mapped[Decimal | None] = mapped_column(Numeric(18, 6), nullable=True, comment="本次运行估算成本上限")
+    estimated_cost: Mapped[Decimal] = mapped_column(
+        Numeric(24, 12),
+        nullable=False,
+        default=Decimal("0"),
+        server_default="0",
+        comment="启用预算时的累计估算成本",
+    )
+    cost_input_price: Mapped[Decimal | None] = mapped_column(Numeric(14, 6), nullable=True, comment="创建运行时每百万输入 Token 价格")
+    cost_output_price: Mapped[Decimal | None] = mapped_column(Numeric(14, 6), nullable=True, comment="创建运行时每百万输出 Token 价格")
+    cost_currency: Mapped[str | None] = mapped_column(String(3), nullable=True, comment="创建运行时价格币种")
+    require_mcp_approval: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, comment="本轮使用者要求所有 MCP 调用均审批")
+    max_tool_calls: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="本次运行允许的工具调用次数上限")
+    tool_call_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="已开始的工具调用次数")
+    thread_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="检查点线程 ID")
+    active_thread_id: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="未结束运行占用的检查点线程 ID")
+    request_key: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="用户提交幂等键")
+    ag_ui_run_id: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="标准 AG-UI 请求指定的首轮协议运行 ID")
+    state: Mapped[str] = mapped_column(String(32), nullable=False, comment="运行状态")
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=0, comment="并发更新版本号")
+    lease_token: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="执行器租约令牌")
+    lease_expires_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="执行器租约到期时间")
+    mcp_worker_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="持有本轮 MCP 会话的 Worker 启动身份")
+    mcp_owner_expires_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="MCP 资源拥有者心跳到期；过期不转移远端状态")
+    heartbeat_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="执行器最近心跳时间")
+    checkpoint_id: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="最近持久化检查点 ID")
+    failure_code: Mapped[str | None] = mapped_column(String(32), nullable=True, comment="脱敏运行故障类别")
+
+
+class AgentRunEvent(CustomBaseModel):
+    __table_name__ = "agent_run_event"
+    __table_args__ = (
+        UniqueConstraint("run_id", "sequence", name="uq_yp_agent_run_event_run_sequence"),
+        Index("ix_run_event_run_type_state_seq", "run_id", "event_type", "state", "sequence"),
+        Index("ix_run_event_run_call_type_seq", "run_id", "tool_call_id", "event_type", "sequence"),
+        Index("ix_run_event_type_created", "event_type", "create_time"),
+        {
+            "comment": "智能体运行事件表",
+        },
+    )
+
+    run_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="所属运行 ID")
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False, comment="运行内单调事件序号")
+    protocol_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="事件协议版本")
+    event_type: Mapped[str] = mapped_column(String(32), nullable=False, comment="事件类型")
+    state: Mapped[str] = mapped_column(String(32), nullable=False, comment="事件发生后的运行状态")
+    failure_code: Mapped[str | None] = mapped_column(String(32), nullable=True, comment="脱敏运行故障类别")
+    content: Mapped[str | None] = mapped_column(Text, nullable=True, comment="可公开的模型文本增量")
+    tool_call_id: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="服务端生成的工具调用关联 ID")
+    tool_name: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="已授权工具名称")
+    details: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="公开事件的版本化结构数据，不含原始工具参数或私有思考")
+    artifact_id: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="已发布生成产物 ID")
+
+
+class AgentRunEventSequence(CustomBaseModel):
+    __table_name__ = "agent_run_event_seq"
+    __table_args__ = (
+        {
+            "comment": "智能体运行事件序号表",
+        },
+    )
+
+    __enable_auto_id__ = False
+    __enable_audit_columns__ = False
+
+    run_id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="所属运行 ID")
+    latest_seq: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="最新已分配事件序号")
+
+
+class AgentRunMessage(CustomBaseModel):
+    __table_name__ = "agent_run_message"
+    __table_args__ = (
+        UniqueConstraint("run_id", "role", name="uq_yp_agent_run_message_run_role"),
+        {
+            "comment": "智能体运行可见消息表",
+        },
+    )
+
+    run_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="所属运行 ID")
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="消息所属用户 ID")
+    role: Mapped[str] = mapped_column(String(16), nullable=False, comment="消息角色：user 或 assistant")
+    ag_ui_message_id: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="公开 AG-UI 消息 ID，用于完整历史一致性校验")
+    content: Mapped[str] = mapped_column(Text, nullable=False, comment="用户输入或最终可见回答")
+
+
+class AgentMessageAttachment(CustomBaseModel):
+    __table_name__ = "agent_message_attachment"
+    __table_args__ = (
+        UniqueConstraint("message_id", "artifact_id", name="uq_yp_agent_message_attachment_message_artifact"),
+        UniqueConstraint("message_id", "position", name="uq_yp_agent_message_attachment_message_position"),
+        {
+            "comment": "会话用户消息的上传文件引用",
+        },
+    )
+
+    message_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="所属消息 ID")
+    artifact_id: Mapped[str] = mapped_column(String(36), nullable=False, comment="上传文件 ID")
+    position: Mapped[int] = mapped_column(Integer, nullable=False, comment="消息内展示顺序")
+    filename: Mapped[str] = mapped_column(String(255), nullable=False, comment="提交时文件名快照")
+    media_type: Mapped[str] = mapped_column(String(128), nullable=False, comment="提交时文件类型快照")
+    byte_size: Mapped[int] = mapped_column(BigInteger, nullable=False, comment="提交时文件大小快照")
+    included_in_context: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, comment="是否将文本内容送入本轮模型上下文")
+
+
+class AgentRunPublicHistory(CustomBaseModel):
+    __table_name__ = "agent_run_public_history"
+    __table_args__ = (
+        {
+            "comment": "运行公开消息投影缓存",
+        },
+    )
+
+    __enable_auto_id__ = False
+
+    __enable_audit_columns__ = False
+
+    run_id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="所属业务 Run")
+    event_seq: Mapped[int] = mapped_column(Integer, nullable=False, comment="公开消息覆盖的源事件上界")
+    projection_version: Mapped[int] = mapped_column(Integer, nullable=False, comment="公开投影实现版本")
+    messages: Mapped[list] = mapped_column(JSON, nullable=False, comment="仅从公开事件投影得到的协议消息")
+
+
+class RunInterrupt(CustomBaseModel):
+    __table_name__ = "run_interrupt"
+    __table_args__ = (
+        UniqueConstraint("run_id", "checkpoint_id", name="uq_yp_run_interrupt_run_checkpoint"),
+        {
+            "comment": "运行人工中断请求表",
+        },
+    )
+
+    __enable_auto_id__ = False
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="中断请求 ID")
+    run_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="所属运行 ID")
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="中断所属用户 ID")
+    checkpoint_id: Mapped[str] = mapped_column(String(128), nullable=False, comment="中断对应的检查点 ID")
+    graph_interrupt_id: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="LangGraph 原生中断 ID")
+    ag_ui_run_id: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="中断恢复请求的新 AG-UI 协议运行 ID")
+    kind: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default=InterruptKind.TOOL_APPROVAL,
+        server_default=InterruptKind.TOOL_APPROVAL,
+        comment="中断类型",
+    )
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False, comment="按中断类型存储的结构化上下文载荷")
+    resolution: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="用户提交的结构化处置结果")
+    state: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=InterruptState.PENDING,
+        comment="中断状态：pending、resolved、cancelled 或 expired",
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="中断到期时间，空值表示等待用户决定")
+    resolved_by: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="作出处置决定的用户 ID")
+    resolved_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="中断处置时间")
+
+
+class RunArtifactRead(CustomBaseModel):
+    __table_name__ = "run_artifact_read"
+    __table_args__ = (
+        {
+            "comment": "运行已读取的旧生成产物",
+        },
+    )
+
+    run_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="读取发生的运行 ID")
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="运行所有者 ID")
+    source_artifact_id: Mapped[str] = mapped_column(String(36), nullable=False, comment="已读取的旧产物 ID")
+
+
+class RunMcpSessionLease(CustomBaseModel):
+    __table_name__ = "run_mcp_session_lease"
+    __enable_auto_id__ = False
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="远端会话回收凭单 ID")
+    run_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="所属业务 Run")
+    encrypted_payload: Mapped[str] = mapped_column(Text, nullable=False, comment="以部署密钥加密的回收地址、凭据、会话 ID 和协议版本")
+    retired: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, comment="本地会话已退出但远端尚未确认删除")
+    expires_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), nullable=False, comment="会话最长存活截止时间")
+    next_attempt_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), nullable=False, comment="下次尽力回收时间")
+
+
+class RunWorkerHeartbeat(CustomBaseModel):
+    """记录一次 worker 启动周期的最后存活时间。"""
+
+    __table_name__ = "run_worker_heartbeat"
+    __table_args__ = (
+        {
+            "comment": "运行执行器心跳表",
+        },
+    )
+
+    __enable_auto_id__ = False
+    __enable_audit_columns__ = False
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="执行器启动实例 ID")
+    started_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), nullable=False, comment="执行器启动时间")
+    last_seen_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), nullable=False, index=True, comment="最近心跳时间")
+    stopped_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="正常退出时间")
+
+
+class ModelCallRecord(CustomBaseModel):
+    __table_name__ = "model_call_record"
+    __table_args__ = (
+        {
+            "comment": "模型调用诊断记录表",
+        },
+    )
+
+    actor_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="发起调用的用户 ID")
+    provider_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="调用时的供应商连接 ID")
+    model_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="调用时的模型 ID")
+    run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="关联运行 ID")
+    external_id: Mapped[str] = mapped_column(String(255), nullable=False, comment="调用时的供应商模型 ID")
+    call_type: Mapped[str] = mapped_column(String(32), nullable=False, comment="调用类型")
+    available: Mapped[bool] = mapped_column(Boolean, nullable=False, comment="调用是否成功")
+    latency_ms: Mapped[int] = mapped_column(Integer, nullable=False, comment="调用耗时毫秒数")
+    upstream_status_code: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="上游 HTTP 状态码")
+    failure: Mapped[str | None] = mapped_column(String(32), nullable=True, comment="脱敏后的故障类别")
+    input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="上游报告的输入 Token 数")
+    output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="上游报告的输出 Token 数")
+    estimated_cost: Mapped[Decimal | None] = mapped_column(Numeric(24, 12), nullable=True, comment="估算调用成本")
+    price_currency: Mapped[str | None] = mapped_column(String(3), nullable=True, comment="估算成本币种")

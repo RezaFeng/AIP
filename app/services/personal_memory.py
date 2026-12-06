@@ -17,14 +17,14 @@ from app.core.custom_exception import CustomException
 from app.core.enums.common import MessageRole
 from app.core.enums.run import RunState
 from app.core.enums.memory import MemoryScope, MemoryState
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
-from app.models.agent_run_message import AgentRunMessage
-from app.models.agent_session import AgentSession
-from app.models.agent_share import AgentShare
+from app.models.auth import Admin
+from app.models.agent import AgentConfig
+from app.models.run import AgentRun
+from app.models.run import AgentRunMessage
+from app.models.session import AgentSession
+from app.models.agent import AgentShare
 from app.models.base import shanghai_now
-from app.models.personal_memory import MemoryExtractionAgent, MemoryExtractionJob, MemorySettings, PersonalMemory, PersonalMemoryVersion
+from app.models.memory import MemoryExtractionAgent, MemoryExtractionJob, MemorySettings, PersonalMemory, PersonalMemoryVersion
 from app.schemas.personal_memory import (
     MemoryCorrection,
     MemoryFields,

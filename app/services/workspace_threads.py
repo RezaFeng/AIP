@@ -19,16 +19,16 @@ from app.core.enums.tool import BuiltinCapability
 from app.core.enums.mcp import SessionApprovalScope
 from app.core.enums.workspace import WorkspaceCoordination, WorkspaceExecution, WorkspaceMode
 from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings, WorkspaceSettings
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
-from app.models.agent_session import AgentSession
+from app.models.auth import Admin
+from app.models.agent import AgentConfig
+from app.models.run import AgentRun
+from app.models.session import AgentSession
 from app.models.base import shanghai_now
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.models.skill import AgentSkill, Skill
 from app.models.tool import AgentTool, UserTool
-from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread
+from app.models.workspace import WorkspaceDispatch, WorkspaceThread
 from app.services.ag_ui_history import protocol_conflict
 from app.services.agent_access import can_use_agent
 from app.services.identity import audit

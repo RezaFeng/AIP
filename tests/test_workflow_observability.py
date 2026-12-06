@@ -15,14 +15,14 @@ from app.core.config import get_config
 from app.core.enums.common import UserRole
 from app.core.enums.model import UpstreamRetryOperation
 from app.core.enums.run import PlatformRunWindow, RunEventType, RunModelAttemptStatus, RunState
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event_seq import AgentRunEventSequence
-from app.models.agent_session import AgentSession
-from app.models.agent_share import AgentShare
+from app.models.auth import Admin
+from app.models.agent import AgentConfig
+from app.models.run import AgentRun
+from app.models.run import AgentRunEventSequence
+from app.models.session import AgentSession
+from app.models.agent import AgentShare
 from app.models.base import shanghai_now
-from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread
+from app.models.workspace import WorkspaceDispatch, WorkspaceThread
 from app.services.run_manager import append_model_attempt, claim_run, complete_run, reserve_model_call
 from app.services.workspace_handoff import workspace_handoff_text
 from tests.test_ag_ui import environment

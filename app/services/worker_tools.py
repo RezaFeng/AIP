@@ -21,15 +21,15 @@ from app.core.enums.run import RunCallKind, RunEventType, RunState
 from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolEffect, ToolFeedbackFailure, ToolKind, ToolInvocationState
 from app.core.enums.skill import SkillActivityPhase
 from app.core.settings import AppSettings
-from app.models.agent_run import AgentRun
+from app.models.run import AgentRun
 from app.models.knowledge import RunKnowledgeBase
-from app.models.model_catalog import ModelCatalog
-from app.models.personal_memory import MemorySettings
+from app.models.provider import ModelCatalog
+from app.models.memory import MemorySettings
 from app.models.skill import RunSkill, Skill, SkillVersion
-from app.models.skill_package import SkillScript
-from app.models.skill_template import SkillTemplate
+from app.models.skill import SkillScript
+from app.models.skill import SkillTemplate
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
-from app.models.workspace_thread import WorkspaceDispatch
+from app.models.workspace import WorkspaceDispatch
 from app.services.call_timeouts import effective_tool_timeout
 from app.services.code_execution_tool import CODE_EXECUTION_PROMPT_FRAGMENT, code_execution_tool
 from app.services.code_sandbox import CodeSandboxBackend

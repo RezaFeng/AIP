@@ -32,7 +32,7 @@ from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.settings import AppSettings
 from app.models.artifact import Artifact
 from app.models.skill import RunSkill, Skill
-from app.models.skill_template import SkillTemplate
+from app.models.skill import SkillTemplate
 from app.services.artifact_store import artifact_root, stage_generated_artifact
 from app.services.private_blob_store import read_blob
 from app.services.skills import package_path, selected_skills

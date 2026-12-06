@@ -17,10 +17,10 @@ from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
-from app.models.admin import Admin
-from app.models.agent_run import AgentRun
-from app.models.prompt_history import PromptEvaluation
-from app.models.provider_connection import ProviderConnection
+from app.models.auth import Admin
+from app.models.run import AgentRun
+from app.models.agent import PromptEvaluation
+from app.models.provider import ProviderConnection
 from app.services.agent_service import get_owned_agent, require_available_text_model
 from app.services.model_adapter import build_chat_model
 from app.services.prompt_history import compare_samples, read_version

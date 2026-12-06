@@ -12,8 +12,8 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError, CredentialRetrievalError, NoCredentialsError, PartialCredentialsError
 
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.schemas.provider import ConnectionTestOut, ModelTestOut
 from app.services.probe_retry import PROBE_RETRY_DELAY_SECONDS, RETRYABLE_UPSTREAM_STATUSES
 

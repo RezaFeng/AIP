@@ -16,10 +16,10 @@ from app.core.config import get_config
 from app.core.enums.run import RunState
 from app.core.enums.tool import ToolEnvironmentState, ToolKind
 from app.db.session import AsyncSessionLocal, close_db
-from app.models.agent_run import AgentRun
+from app.models.run import AgentRun
 from app.models.base import shanghai_now
 from app.models.tool import RunTool, UserTool, UserToolVersion
-from app.models.tool_execution import ToolExecutionLease
+from app.models.tool import ToolExecutionLease
 from app.services.tool_environments import docker_output
 
 

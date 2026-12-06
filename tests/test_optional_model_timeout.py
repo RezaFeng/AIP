@@ -18,12 +18,12 @@ from app.core.config import BaseConfig, get_config
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
+from app.models.auth import Admin
+from app.models.agent import AgentConfig
+from app.models.run import AgentRun
 from app.models.base import Base
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.services.run_executor import execute_text_run
 from app.services.run_manager import RunConflictError, create_run
 from tests.ag_ui_helpers import submit_agent_run

@@ -14,12 +14,12 @@ from app.core.custom_exception import CustomException
 from app.core.enums.run import RunState
 from app.core.enums.workspace import WorkspaceCoordination
 from app.core.security import utc_now
-from app.models.admin import Admin
-from app.models.agent_run import AgentRun
-from app.models.agent_session import AgentSession
+from app.models.auth import Admin
+from app.models.run import AgentRun
+from app.models.session import AgentSession
 from app.models.artifact import Artifact
-from app.models.auth_session import AuthSession
-from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread, WorkspaceThreadEvent
+from app.models.auth import AuthSession
+from app.models.workspace import WorkspaceDispatch, WorkspaceThread, WorkspaceThreadEvent
 from app.schemas.run import RunOut
 from app.services.ag_ui_projection import EVENT_ADAPTER, RunProjection, load_projection
 from app.services.agent_access import can_access_run_agent

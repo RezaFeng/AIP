@@ -16,8 +16,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums.run import RunEventType
 from app.db.session import check_mapped_schema
-from app.models.agent_run_event import AgentRunEvent
-from app.models.agent_run_event_seq import AgentRunEventSequence
+from app.models.run import AgentRunEvent
+from app.models.run import AgentRunEventSequence
 from app.models.base import Base
 from app.services import run_event_stream as stream_module
 from app.services.run_event_stream import RunEventBuffer, RunEventSubscription, notify_run_event, run_event_channel

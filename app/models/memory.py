@@ -1,13 +1,8 @@
 # -*- coding: utf-8 -*-
-# @Time    : 2026-12-01 13:05:55
-# @Author  : yangyuexiong
-# @File    : personal_memory.py
-
-"""持久化用户独立管理的记忆、旧版本和使用设置。"""
 
 from datetime import datetime
 
-from sqlalchemy import JSON, Boolean, Index, Integer, String, Text, true
+from sqlalchemy import Boolean, Index, Integer, JSON, String, Text, true
 from sqlalchemy.dialects.mysql import DATETIME
 from sqlalchemy.orm import Mapped, mapped_column
 

@@ -15,9 +15,9 @@ from app.core.enums.common import MessageRole
 from app.core.enums.run import RunEventType, RunState
 from app.core.enums.tool import ToolEffect, ToolInvocationState
 from app.core.enums.artifact import ArtifactOrigin
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event import AgentRunEvent
-from app.models.agent_run_message import AgentRunMessage
+from app.models.run import AgentRun
+from app.models.run import AgentRunEvent
+from app.models.run import AgentRunMessage
 from app.models.artifact import Artifact
 from app.models.skill import RunSkill
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion

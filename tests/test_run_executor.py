@@ -36,17 +36,17 @@ from app.core.settings import AppSettings, RunRuntimeSettings
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_share import AgentShare
-from app.models.agent_session import AgentSession
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event import AgentRunEvent
+from app.models.auth import Admin
+from app.models.agent import AgentConfig
+from app.models.agent import AgentShare
+from app.models.session import AgentSession
+from app.models.run import AgentRun
+from app.models.run import AgentRunEvent
 from app.models.artifact import Artifact
 from app.models.base import Base, shanghai_now
-from app.models.model_call_record import ModelCallRecord
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.run import ModelCallRecord
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.models.skill import RunSkill, Skill, SkillVersion
 from app.cli import run_worker as run_worker_module
 from app.services import code_execution_tool as code_execution_tool_module
@@ -3118,8 +3118,8 @@ def test_worker_lists_owned_text_artifacts_without_approval(tmp_path: Path, monk
 
     async def exercise() -> None:
         """在隔离环境执行异步场景：文件列表只提供元数据，仍计入工具预算并记录脱敏事件。"""
-        from app.models.agent_message_attachment import AgentMessageAttachment
-        from app.models.agent_run_message import AgentRunMessage
+        from app.models.run import AgentMessageAttachment
+        from app.models.run import AgentRunMessage
         from app.services import session_files as session_files_module
 
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'artifact-list.db'}")
@@ -4402,7 +4402,7 @@ def test_parallel_tools_are_scheduled_within_capacity(
     """复现模型同轮发出十一个调用，在现有全局、用户与单 Run 上限内排队完成而非抢满自有名额。"""
     from sqlalchemy import func
 
-    from app.models.tool_execution import ToolExecutionLease
+    from app.models.tool import ToolExecutionLease
 
     for name, value in zip(("TOOL_CALL_GLOBAL_LIMIT", "TOOL_CALL_USER_LIMIT", "TOOL_CALL_RUN_LIMIT"), limits, strict=True):
         monkeypatch.setattr(get_config(), name, value)

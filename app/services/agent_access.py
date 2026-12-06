@@ -8,8 +8,8 @@
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.agent_config import AgentConfig
-from app.models.agent_share import AgentShare
+from app.models.agent import AgentConfig
+from app.models.agent import AgentShare
 
 
 async def can_use_agent(db: AsyncSession, agent_id: int, user_id: int) -> bool:

@@ -275,7 +275,7 @@ def test_custom_tool_source_plugin_dispatches_prompt_availability_and_hooks(tmp_
                     return tools, interrupt_on
 
                 async with sessions() as db:
-                    from app.models.agent_run import AgentRun
+                    from app.models.run import AgentRun
 
                     queued = await db.get(AgentRun, run_id)
                     queued_specs = await ProbeToolSource().specs(db, queued, context=ToolSourceContext(sessions=sessions))

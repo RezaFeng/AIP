@@ -22,13 +22,13 @@ from app.core.enums.run import RunState, SessionModelReason
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
-from app.models.agent_session import AgentSession
+from app.models.auth import Admin
+from app.models.agent import AgentConfig
+from app.models.run import AgentRun
+from app.models.session import AgentSession
 from app.models.base import Base
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.models.tool import AgentTool
 from app.services import session_models as session_models_module
 from app.services.run_executor import execute_text_run
@@ -648,7 +648,7 @@ def test_stored_model_http_timeout_recovery_and_switch(tmp_path: Path) -> None:
 
     from sqlalchemy import select
 
-    from app.models.model_call_record import ModelCallRecord
+    from app.models.run import ModelCallRecord
     from app.services.run_dispatcher import dispatch_next_run
 
     async def exercise() -> None:

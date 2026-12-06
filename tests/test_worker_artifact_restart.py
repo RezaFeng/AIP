@@ -14,7 +14,7 @@ from pathlib import Path
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.models.admin import Admin
+from app.models.auth import Admin
 from app.models.artifact import Artifact
 from app.models.base import Base
 from app.services.message_attachments import load_message_artifacts

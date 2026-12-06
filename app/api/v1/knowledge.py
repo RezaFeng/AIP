@@ -23,7 +23,7 @@ from app.core.enums.artifact import ArtifactState
 from app.core.response import api_response
 from app.core.security import get_current_admin, require_admin
 from app.db.session import get_db_session
-from app.models.admin import Admin
+from app.models.auth import Admin
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.models.knowledge import (
@@ -35,8 +35,8 @@ from app.models.knowledge import (
     KnowledgeRetrieval,
     KnowledgeShare,
 )
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.schemas.knowledge import KnowledgeCreateIn, KnowledgeRevisionIn, KnowledgeSearchIn, KnowledgeShareIn, KnowledgeUpdateIn
 from app.services.agent_access import can_access_run_agent
 from app.services.artifact_store import ArtifactValidationError, artifact_read_max_bytes, artifact_root, enforce_owner_quota, save_upload

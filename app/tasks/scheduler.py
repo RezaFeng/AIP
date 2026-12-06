@@ -15,7 +15,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 from sqlalchemy import select
 
 from app.db.session import AsyncSessionLocal
-from app.models.aps_task import ApsTask
+from app.models.scheduler import ApsTask
 from app.tasks import tasks as TaskDict
 
 scheduler = AsyncIOScheduler()

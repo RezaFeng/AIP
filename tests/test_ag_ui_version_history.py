@@ -15,10 +15,10 @@ from sqlalchemy import func, select, update
 from app.api.v1 import ag_ui as endpoint
 from app.core.enums.common import MessageRole
 from app.core.enums.run import AgUiConflictReason, InterruptDecision, InterruptKind, RunState, SessionModelReason, SessionSubmissionReason
-from app.models.agent_run import AgentRun
-from app.models.agent_run_message import AgentRunMessage
-from app.models.agent_run_public_history import AgentRunPublicHistory
-from app.models.agent_session import AgentSession
+from app.models.run import AgentRun
+from app.models.run import AgentRunMessage
+from app.models.run import AgentRunPublicHistory
+from app.models.session import AgentSession
 from app.services import ag_ui_history as history
 from app.services.run_interrupts import persist_interrupt, resolve_interrupt
 from app.services.run_manager import append_text_delta, claim_run, complete_run, get_event_seq, resume_interrupted_run

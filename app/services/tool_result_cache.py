@@ -18,9 +18,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.enums.tool import ToolEffect, ToolResultCacheOutcome
 from app.core.settings import RunRuntimeSettings
 from app.db.redis_client import get_redis_pool
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
+from app.models.auth import Admin
+from app.models.agent import AgentConfig
+from app.models.run import AgentRun
 from app.services.tool_registry import ToolSpec
 
 CACHE_IO_TIMEOUT_SECONDS = 0.075

@@ -26,10 +26,10 @@ from app.core.settings import AppSettings
 from app.core.enums.common import MessageRole
 from app.core.enums.run import RunEventType
 from app.core.enums.memory import MemoryRetrievalStatus, MemoryScope, MemorySource, MemoryUseMode
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event import AgentRunEvent
-from app.models.agent_run_message import AgentRunMessage
-from app.models.personal_memory import MemorySettings, PersonalMemory
+from app.models.run import AgentRun
+from app.models.run import AgentRunEvent
+from app.models.run import AgentRunMessage
+from app.models.memory import MemorySettings, PersonalMemory
 from app.schemas.personal_memory import MemoryRetrievalOut, MemoryRetrievalReference
 from app.services.context_budget import estimate_context_budget
 from app.services.knowledge_backend import knowledge_tokens

@@ -23,8 +23,8 @@ from app.core.enums.common import Visibility
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.run import RunModelFailureReason, RunCallKind, RunEventType, RunState
 from app.core.enums.tool import ToolKind
-from app.models.admin import Admin
-from app.models.agent_run_event import AgentRunEvent
+from app.models.auth import Admin
+from app.models.run import AgentRunEvent
 from app.models.base import Base, shanghai_now
 from app.models.tool import RunTool, UserTool
 from app.services.model_stream import ReasoningChatOpenAI, public_reasoning_text
@@ -296,8 +296,8 @@ def test_session_http_restores_failed_text_from_public_events(tmp_path: Path) ->
     from app.core.security import get_current_admin
     from app.db.session import get_db_session
     from app.main import app
-    from app.models.agent_config import AgentConfig
-    from app.models.agent_session import AgentSession
+    from app.models.agent import AgentConfig
+    from app.models.session import AgentSession
     from app.services.run_manager import fail_run
 
     async def exercise() -> None:

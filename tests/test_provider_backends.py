@@ -15,8 +15,8 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_openai import AzureChatOpenAI
 
 from app.core.config import get_config
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.services import bedrock_probe
 from app.services.model_adapter import build_chat_model
 from app.services.model_probe import probe_model

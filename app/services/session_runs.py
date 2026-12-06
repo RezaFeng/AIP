@@ -21,17 +21,17 @@ from app.core.enums.run import RunState, SessionModelReason, SessionSubmissionRe
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.security import utc_now
 from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_message_attachment import AgentMessageAttachment
-from app.models.agent_run import AgentRun
-from app.models.agent_run_message import AgentRunMessage
-from app.models.agent_session import AgentSession
+from app.models.auth import Admin
+from app.models.agent import AgentConfig
+from app.models.run import AgentMessageAttachment
+from app.models.run import AgentRun
+from app.models.run import AgentRunMessage
+from app.models.session import AgentSession
 from app.models.artifact import Artifact
-from app.models.auth_session import AuthSession
+from app.models.auth import AuthSession
 from app.models.base import shanghai_now
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.schemas.agent_session import SessionMessageOut, SessionRunCreateIn
 from app.schemas.run import RunOut
 from app.services.ag_ui_projection import EVENT_ADAPTER, load_projection

@@ -18,10 +18,10 @@ from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.enums.common import MessageRole
 from app.core.enums.run import RunState
 from app.core.settings import AppSettings
-from app.models.agent_run import AgentRun
+from app.models.run import AgentRun
 from app.models.artifact import Artifact
-from app.models.model_catalog import ModelCatalog
-from app.models.run_interrupt import RunInterrupt
+from app.models.provider import ModelCatalog
+from app.models.run import RunInterrupt
 from app.services.knowledge_policy import verified_knowledge_answer
 from app.services.runtime_adapter import RuntimeRunConfig
 from app.services.skill_reports import required_report_delivered, required_report_skill_ids

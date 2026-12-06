@@ -22,10 +22,10 @@ from app.core.enums.workspace import WorkspaceExecution, WorkspaceMode
 from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
+from app.models.auth import Admin
+from app.models.agent import AgentConfig
 from app.models.workflow import Workflow
-from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread
+from app.models.workspace import WorkspaceDispatch, WorkspaceThread
 from app.services.agent_access import can_use_agent
 from app.services.run_manager import RunConflictError
 from app.services.session_models import validate_session_model

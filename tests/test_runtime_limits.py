@@ -19,8 +19,8 @@ from app.core.config import BaseConfig, get_config
 from app.core.middleware import ArtifactUploadLimitMiddleware
 from app.core.security import get_current_admin
 from app.main import app
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
+from app.models.auth import Admin
+from app.models.agent import AgentConfig
 from app.models.base import Base
 from app.schemas.agent import AgentCreateIn, AgentUpdateIn
 from app.schemas.provider import ProviderUpdateIn

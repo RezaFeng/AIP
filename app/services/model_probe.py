@@ -10,8 +10,8 @@ from urllib.parse import quote
 import httpx
 
 from app.core.enums.model import ProviderKind
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.schemas.provider import ModelTestOut
 from app.services.bedrock_probe import probe_bedrock_model
 from app.services.probe_retry import request_with_probe_retry

@@ -23,10 +23,10 @@ from app.core.enums.common import Visibility
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
+from app.models.auth import Admin
 from app.models.base import Base
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
-from app.models.skill_package import SkillDraft, SkillVersionFile
+from app.models.skill import SkillDraft, SkillVersionFile
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.artifact_store import ArtifactValidationError
 from app.services.skill_package_runtime import load_run_skill_files, managed_script_resources, snapshot_skill_scripts
@@ -510,7 +510,7 @@ def test_legacy_write_and_template_endpoints_removed(tmp_path, monkeypatch) -> N
 def test_published_package_script_executes_in_real_sandbox_and_records_calls(tmp_path, monkeypatch) -> None:
     """受控模型在真实 Docker 沙箱读取固定包资料并调用脚本，留下调用与版本证据。"""
     from langchain_core.messages import AIMessage
-    from app.models.agent_config import AgentConfig
+    from app.models.agent import AgentConfig
     from app.models.tool import ToolInvocation
     from app.services.run_calls import load_run_calls
     from app.services.run_executor import execute_text_run

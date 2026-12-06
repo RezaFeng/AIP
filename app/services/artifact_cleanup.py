@@ -16,14 +16,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.custom_exception import CustomException
 from app.core.enums.artifact import ArtifactCleanupResult, ArtifactOrigin, ArtifactState
 from app.core.settings import ArtifactStorageSettings
-from app.models.agent_config import AgentConfig
-from app.models.agent_message_attachment import AgentMessageAttachment
-from app.models.agent_run import AgentRun
-from app.models.agent_run_message import AgentRunMessage
-from app.models.agent_session import AgentSession
+from app.models.agent import AgentConfig
+from app.models.run import AgentMessageAttachment
+from app.models.run import AgentRun
+from app.models.run import AgentRunMessage
+from app.models.session import AgentSession
 from app.models.artifact import Artifact
 from app.models.knowledge import KnowledgeDocumentVersion
-from app.models.run_artifact_read import RunArtifactRead
+from app.models.run import RunArtifactRead
 from app.schemas.artifact_cleanup import ArtifactCleanupFileOut, ArtifactCleanupItemOut, ArtifactCleanupOut, ArtifactCleanupPageOut
 from app.services.artifact_store import artifact_root, storage_path
 from app.services.identity import audit

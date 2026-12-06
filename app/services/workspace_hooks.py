@@ -10,9 +10,9 @@ from sqlalchemy.sql import ColumnElement
 
 from app.core.enums.run import RunRuntimeFailureReason, RunState
 from app.core.enums.workspace import WorkspaceCoordination
-from app.models.agent_run import AgentRun
-from app.models.agent_session import AgentSession
-from app.models.workspace_thread import WorkspaceDispatch
+from app.models.run import AgentRun
+from app.models.session import AgentSession
+from app.models.workspace import WorkspaceDispatch
 from app.services.run_hooks import (
     register_run_claim_guard,
     register_run_dispatch_filter,

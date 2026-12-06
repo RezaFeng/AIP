@@ -5,7 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.run import RunModelFailureReason
 from app.models.base import shanghai_now
-from app.models.model_catalog import ModelCatalog
+from app.models.provider import ModelCatalog
 
 MODEL_AVAILABILITY_MESSAGES = {
     RunModelFailureReason.NOT_FOUND: '当前供应商未找到该模型或接口（404）。请管理员核对供应商模型 ID、接口地址、部署状态及 API Key 的模型授权，修复后在“模型与供应商”测试文本调用。重建 Agent 或会话无法解决此问题。',

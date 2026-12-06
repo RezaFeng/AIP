@@ -16,10 +16,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.password import hash_password, verify_password
 from app.core.custom_exception import CustomException
 from app.core.security import REFRESH_DAYS, new_refresh_token, utc_now, validate_password
-from app.models.admin import Admin
-from app.models.audit_event import AuditEvent
-from app.models.auth_attempt import AuthAttempt
-from app.models.auth_session import AuthSession
+from app.models.auth import Admin
+from app.models.auth import AuditEvent
+from app.models.auth import AuthAttempt
+from app.models.auth import AuthSession
 
 
 def audit(db: AsyncSession, action: str, actor_id: int | None = None, target_id: int | None = None, subject: str | None = None) -> None:

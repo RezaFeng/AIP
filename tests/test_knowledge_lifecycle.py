@@ -25,9 +25,9 @@ from app.core.enums.model import UpstreamRetryOperation
 from app.core.enums.knowledge import KnowledgeFailure, KnowledgeIndexState, KnowledgeJobState
 from app.models.base import shanghai_now
 from app.models.knowledge import KnowledgeChunk, KnowledgeDocumentVersion, KnowledgeIndex, KnowledgeJob
-from app.models.provider_connection import ProviderConnection
-from app.models.provider_retry_cooldown import ProviderRetryCooldown
-from app.models.tool_execution import ToolExecutionLease
+from app.models.provider import ProviderConnection
+from app.models.provider import ProviderRetryCooldown
+from app.models.tool import ToolExecutionLease
 from app.services import knowledge_jobs
 from app.services.embedding_adapter import EmbeddingResult
 from app.services.knowledge_jobs import process_next_knowledge_job
@@ -345,9 +345,9 @@ def test_revision_upload_limit_and_embedding_probe_permissions(tmp_path, monkeyp
     from app.api.v1 import knowledge as knowledge_api
     from app.core.enums.common import UserRole
     from app.core.enums.model import ModelCapability
-    from app.models.admin import Admin
+    from app.models.auth import Admin
     from app.models.artifact import Artifact
-    from app.models.model_catalog import ModelCatalog
+    from app.models.provider import ModelCatalog
     from app.services.knowledge_parser import KnowledgeProcessingError
 
     monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))

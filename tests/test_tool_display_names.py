@@ -55,7 +55,7 @@ def test_tool_display_name_api_and_stable_model_identity(tmp_path, monkeypatch) 
     from app.core.security import get_current_admin
     from app.db.session import get_db_session
     from app.main import app
-    from app.models.admin import Admin
+    from app.models.auth import Admin
     from app.models.base import Base
     from app.models.tool import UserTool, UserToolVersion
 

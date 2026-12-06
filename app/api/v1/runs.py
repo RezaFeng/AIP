@@ -23,7 +23,7 @@ from app.core.security import (
     require_admin,
 )
 from app.db.session import get_db_session
-from app.models.admin import Admin
+from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.schemas.run import (
     PlatformRunResponse,

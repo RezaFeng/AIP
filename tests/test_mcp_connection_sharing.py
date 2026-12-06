@@ -22,12 +22,12 @@ from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
-from app.models.agent_run import AgentRun
+from app.models.auth import Admin
+from app.models.run import AgentRun
 from app.models.base import Base
-from app.models.mcp_connection import AgentMcpTool
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.mcp import AgentMcpTool
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.models.skill import AgentSkill, Skill, SkillVersion
 from app.models.tool import AgentTool, RunTool
 from app.services.session_models import requires_tools

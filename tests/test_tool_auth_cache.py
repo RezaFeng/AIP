@@ -19,12 +19,12 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.core.enums.common import Visibility
 from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind
 from app.core.enums.mcp import SessionApprovalMode
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
-from app.models.agent_session import AgentSession
+from app.models.auth import Admin
+from app.models.agent import AgentConfig
+from app.models.run import AgentRun
+from app.models.session import AgentSession
 from app.models.base import Base
-from app.models.mcp_connection import McpConnection
+from app.models.mcp import McpConnection
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.run_execution_context import RunAuthorizationSnapshot, RunBudgets, RunContext
 from app.services.run_executor import AuthorizedToolsMiddleware

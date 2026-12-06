@@ -50,7 +50,7 @@ if __name__ == "__main__" and not {"-h", "--help"}.intersection(sys.argv[1:]):
 from app.db.session import AsyncSessionLocal, close_db
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
 from app.services.artifact_store import artifact_root, prune_artifacts, publish_pending_answers
-from app.models.agent_run import AgentRun
+from app.models.run import AgentRun
 from app.services.run_dispatcher import DatabaseRunQueue, RunQueue, dispatch_next_run, dispatch_run
 from app.services.run_executor import ToolResolver
 from app.services.workspace_coordination import coordinate_workspace_turn

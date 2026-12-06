@@ -21,8 +21,8 @@ from app.core.enums.common import Visibility
 from app.core.enums.tool import ScriptLanguage, ToolCallability
 from app.core.settings import McpSettings, resolve_sandbox_root
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
-from app.models.skill_package import SkillScript
-from app.models.skill_template import SkillTemplate
+from app.models.skill import SkillScript
+from app.models.skill import SkillTemplate
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.mcp_policy import tool_callability
 from app.services.agent_mcp import agent_tool_rows

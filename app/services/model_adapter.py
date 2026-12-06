@@ -17,8 +17,8 @@ from langchain_openai import AzureChatOpenAI
 from app.core.enums.model import ModelThinkingMode, ProviderKind
 from app.core.enums.run import RunModelFailureReason
 from app.core.custom_exception import CustomException
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.core.credentials import decrypt_credentials
 from app.services.model_stream import ReasoningChatOpenAI as ChatOpenAI
 

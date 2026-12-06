@@ -10,10 +10,10 @@ from langchain_core.messages import AIMessage
 
 from app.core.enums.common import Visibility
 from app.core.enums.workspace import WorkspaceMode
-from app.models.agent_config import AgentConfig
+from app.models.agent import AgentConfig
 from app.models.skill import AgentSkill, Skill, SkillVersion
 from app.models.tool import AgentTool, UserTool, UserToolVersion
-from app.models.workspace_thread import WorkspaceDispatch
+from app.models.workspace import WorkspaceDispatch
 from app.services import workspace_routing
 from tests.test_ag_ui import environment
 

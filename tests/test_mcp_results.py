@@ -25,7 +25,7 @@ from app.core.config import get_config
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
+from app.models.auth import Admin
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.models.tool import RunTool, UserTool, UserToolVersion, ToolInvocation

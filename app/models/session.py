@@ -1,15 +1,9 @@
 # -*- coding: utf-8 -*-
-# @Time    : 2026-10-26 22:23:43
-# @Author  : yangyuexiong
-# @File    : agent_session.py
-
-"""私有 Agent 的对话会话、当前模型及执行线程。"""
 
 from sqlalchemy import Boolean, Index, Integer, JSON, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import CustomBaseModel
-
 
 class AgentSession(CustomBaseModel):
     __table_name__ = "agent_session"

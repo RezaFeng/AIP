@@ -28,7 +28,7 @@ from app.core.enums.knowledge import (
 )
 from app.core.enums.artifact import ArtifactState
 from app.core.settings import AppSettings
-from app.models.admin import Admin
+from app.models.auth import Admin
 from app.models.artifact import Artifact
 from app.models.base import shanghai_datetime, shanghai_now
 from app.models.knowledge import (
@@ -40,7 +40,7 @@ from app.models.knowledge import (
     KnowledgeJob,
     KnowledgeEnrichmentCache,
 )
-from app.models.tool_execution import ToolExecutionLease
+from app.models.tool import ToolExecutionLease
 from app.services.artifact_store import artifact_read_max_bytes, artifact_root
 from app.services.embedding_adapter import EMBEDDING_BATCH_SIZE, EmbeddingTemporaryError, embed_texts, embedding_identity, load_embedding_model
 from app.services.knowledge import MAX_INDEX_CHUNKS, TERMINAL_KNOWLEDGE_JOBS

@@ -29,8 +29,8 @@ from app.core.settings import ArtifactStorageSettings
 from app.models.artifact import Artifact
 from app.models.skill import Skill, SkillVersion
 from app.models.base import shanghai_now
-from app.models.skill_package import SkillDraft, SkillScript, SkillVersionFile
-from app.models.skill_template import SkillTemplate
+from app.models.skill import SkillDraft, SkillScript, SkillVersionFile
+from app.models.skill import SkillTemplate
 from app.models.tool import UserToolVersion
 from app.services.artifact_store import artifact_root, enforce_owner_quota, scan_file, validate_file
 from app.services.private_blob_store import delete_blob, read_blob, store_blob, using_s3

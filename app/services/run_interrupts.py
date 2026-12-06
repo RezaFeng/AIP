@@ -18,11 +18,11 @@ from app.core.enums.artifact import ArtifactState
 from app.core.enums.mcp import SessionApprovalScope
 from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunCallFailure, RunEventType, RunState
 from app.core.settings import McpSettings
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event import AgentRunEvent
+from app.models.run import AgentRun
+from app.models.run import AgentRunEvent
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
-from app.models.run_interrupt import RunInterrupt
+from app.models.run import RunInterrupt
 from app.schemas.ask_user import AskUserQuestionIn, validate_ask_user_answer
 from app.schemas.run import InterruptOut
 from app.services.run_approval_policy import approval_preview, bind_actions

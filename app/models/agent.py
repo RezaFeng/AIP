@@ -1,21 +1,16 @@
 # -*- coding: utf-8 -*-
-# @Time    : 2026-10-26 11:00:31
-# @Author  : yangyuexiong
-# @File    : agent_config.py
 
-"""用户私有 Agent 的可编辑配置。"""
-
+from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import JSON, Boolean, Integer, Numeric, String, Text
+from sqlalchemy import Boolean, Integer, JSON, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.config import get_config
+from app.core.enums.knowledge import KnowledgeAnswerMode
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.tool import BuiltinCapability
-from app.core.enums.knowledge import KnowledgeAnswerMode
-from app.models.base import CustomBaseModel
-
+from app.models.base import CustomBaseModel, ShanghaiDateTime, shanghai_now
 
 class AgentConfig(CustomBaseModel):
     __table_name__ = "agent_config"
@@ -79,3 +74,53 @@ class AgentConfig(CustomBaseModel):
         comment="Agent 启用的平台内置能力列表",
     )
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="配置版本号")
+
+
+class AgentShare(CustomBaseModel):
+    __table_name__ = "agent_share"
+    __table_args__ = (
+        UniqueConstraint("agent_id", "user_id", name="uq_yp_agent_share_agent_user"),
+        {
+            "comment": "智能体指定用户授权表",
+        },
+    )
+
+    agent_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="被共享智能体 ID")
+    user_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="获授权用户 ID")
+
+
+class PromptVersion(CustomBaseModel):
+    __table_name__ = "prompt_version"
+    __table_args__ = (
+        {
+            "comment": "智能体系统指令不可变版本",
+        },
+    )
+
+    __enable_auto_id__ = False
+    __enable_audit_columns__ = False
+
+    agent_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False, comment="智能体 ID")
+    version: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False, comment="系统指令版本")
+    content: Mapped[str] = mapped_column(Text, comment="保存时的指令全文")
+    digest: Mapped[str] = mapped_column(String(64), comment="指令全文 SHA-256")
+    editor_id: Mapped[int | None] = mapped_column(Integer, comment="修改人，迁移基线为空")
+    saved_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), default=shanghai_now, comment="版本记录时间")
+
+
+class PromptEvaluation(CustomBaseModel):
+    __table_name__ = "prompt_evaluation"
+    __table_args__ = (
+        {
+            "comment": "智能体私有提示词对比报告",
+        },
+    )
+
+    __enable_auto_id__ = False
+    __enable_audit_columns__ = False
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="评测报告 ID")
+    agent_id: Mapped[int] = mapped_column(Integer, index=True, comment="智能体 ID")
+    report: Mapped[dict] = mapped_column(JSON, comment="版本、模型参数、固定样本与逐项结果")
+    revision: Mapped[int] = mapped_column(Integer, default=1, comment="人工复核版本")
+    saved_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), default=shanghai_now, comment="报告保存时间")

@@ -19,11 +19,11 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from app.api.v1 import ag_ui as ag_ui_endpoint
 from app.core.enums.run import InterruptKind, InterruptState, RunEventType, RunState
 from app.db.session import check_mapped_schema
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event import AgentRunEvent
-from app.models.model_catalog import ModelCatalog
-from app.models.run_interrupt import RunInterrupt
-from app.models.tool_execution import ToolExecutionLease
+from app.models.run import AgentRun
+from app.models.run import AgentRunEvent
+from app.models.provider import ModelCatalog
+from app.models.run import RunInterrupt
+from app.models.tool import ToolExecutionLease
 from app.services.run_executor import execute_text_run
 from app.services.worker_tools import make_worker_tool_resolver
 from tests.test_ag_ui import environment

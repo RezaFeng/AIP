@@ -15,10 +15,10 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event import AgentRunEvent
-from app.models.agent_run_event_seq import AgentRunEventSequence
-from app.models.run_interrupt import RunInterrupt
+from app.models.run import AgentRun
+from app.models.run import AgentRunEvent
+from app.models.run import AgentRunEventSequence
+from app.models.run import RunInterrupt
 from app.models.base import Base, shanghai_now
 from app.services import run_manager as run_manager_module
 from app.core.enums.run import InterruptKind, InterruptState, RunState

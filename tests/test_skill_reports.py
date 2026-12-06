@@ -28,14 +28,14 @@ from app.core.enums.run import RunEventType
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
-from app.models.agent_run_event import AgentRunEvent
+from app.models.auth import Admin
+from app.models.run import AgentRunEvent
 from app.models.artifact import Artifact
 from app.models.base import Base
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.models.skill import RunSkill
-from app.models.skill_template import SkillTemplate
+from app.models.skill import SkillTemplate
 from app.services import code_execution_tool as code_execution_tool_module, skill_packages as packages, skill_reports, message_attachments, worker_tools
 from app.services.code_sandbox import CodeOutputFile
 from app.api.v1 import artifacts as artifact_api

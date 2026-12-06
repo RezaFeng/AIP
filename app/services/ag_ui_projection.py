@@ -16,8 +16,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.run import RunCallFailure, RunCallKind, RunEventType, RunState
 from app.services.run_interrupts import project_interrupt_event
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event import AgentRunEvent
+from app.models.run import AgentRun
+from app.models.run import AgentRunEvent
 from app.schemas.task_list import TASK_LIST_TOOL_NAME, reconcile_task_list_for_terminal_state
 from app.services.run_call_failures import call_failure_message
 from app.services.run_hooks import register_delivery_message_id_resolver

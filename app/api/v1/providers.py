@@ -12,10 +12,10 @@ from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.security import require_admin
 from app.db.session import get_db_session
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.auth import Admin
+from app.models.agent import AgentConfig
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.schemas.provider import DiscoveredModelOut, ModelDiscoveryOut, ProviderCreateIn, ProviderKindOut, ProviderOut, ProviderUpdateIn
 from app.services.catalog import commit_catalog, flush_catalog, get_provider_or_404, set_provider_credentials
 from app.services.identity import audit

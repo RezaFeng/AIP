@@ -9,8 +9,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.run import RunEventType, RunModelAttemptStatus, RunState
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event import AgentRunEvent
+from app.models.run import AgentRun
+from app.models.run import AgentRunEvent
 from app.models.base import shanghai_now
 from app.schemas.run import RunModelCallOut, RunModelCallPage
 from app.services.run_manager import get_event_seq

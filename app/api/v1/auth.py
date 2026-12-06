@@ -16,8 +16,8 @@ from app.core.response import api_response
 from app.core.security import ACCESS_TOKEN_SECONDS, BROWSER_ACCESS_TOKEN_SECONDS, REFRESH_DAYS
 from app.core.security import get_current_admin, make_access_token, new_refresh_token, unauthorized, utc_now
 from app.db.session import get_db_session
-from app.models.admin import Admin
-from app.models.auth_session import AuthSession
+from app.models.auth import Admin
+from app.models.auth import AuthSession
 from app.schemas.auth import LoginIn, PasswordChangeIn, ProfileUpdateIn, RefreshIn, TokenOut, UserOut
 from app.services.identity import (
     audit,

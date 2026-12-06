@@ -14,8 +14,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums.common import MessageRole
 from app.core.enums.run import RunModelFailureReason, RunRuntimeFailureReason, RunState, RunTimeoutReason
-from app.models.admin import Admin
-from app.models.agent_run import AgentRun
+from app.models.auth import Admin
+from app.models.run import AgentRun
 from app.models.base import Base
 from app.services.run_call_failures import ToolExecutionError
 from app.services.run_execution_context import (

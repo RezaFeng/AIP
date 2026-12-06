@@ -38,13 +38,13 @@ from app.core.middleware import _mask_fields
 from app.db import redis_client
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_share import AgentShare
+from app.models.auth import Admin
+from app.models.agent import AgentConfig
+from app.models.agent import AgentShare
 from app.models.artifact import Artifact
 from app.models.base import Base, shanghai_now
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.models.skill import AgentSkill, Skill, SkillVersion
 from app.models.tool import AgentTool, RunTool, ToolInvocation, UserTool, UserToolVersion
 from app.services.run_executor import execute_text_run

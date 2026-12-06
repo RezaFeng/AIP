@@ -21,9 +21,9 @@ from app.core.middleware import _mask_fields
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
+from app.models.auth import Admin
 from app.models.base import Base
-from app.models.mcp_connection import McpConnection
+from app.models.mcp import McpConnection
 from app.models.tool import UserTool, UserToolVersion, RunTool
 from app.services import mcp_stdio, mcp_tools
 from app.services.mcp_access import can_borrow_credentials
@@ -258,7 +258,7 @@ def test_shared_connection_api_and_revocation(tmp_path: Path, monkeypatch: pytes
                 async with sessions() as db:
                     with pytest.raises(CustomException):
                         await load_run_tools(db, run_id, 1)
-                    from app.models.agent_run import AgentRun
+                    from app.models.run import AgentRun
 
                     assert (await db.get(AgentRun, run_id)).state == "cancelled"
                 # 保存新 Tool 版本后恢复授权，禁用和删除仍会阻止执行。
@@ -612,7 +612,7 @@ def test_worker_uses_pinned_connection(tmp_path: Path, monkeypatch: pytest.Monke
             async with sessions() as db:
                 invocation = await db.scalar(select(ToolInvocation).where(ToolInvocation.run_id == run.id))
                 assert invocation.state == "completed"
-                from app.models.agent_run_event import AgentRunEvent
+                from app.models.run import AgentRunEvent
                 from app.core.enums.run import RunEventType
                 from app.services.run_calls import load_run_calls
 
@@ -722,7 +722,7 @@ def test_stdio_real_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode
 
 def test_connection_revocation_only_cancels_matching_run_versions(tmp_path: Path) -> None:
     """同一 Tool 改绑连接后，撤销旧连接不能取消已采用新连接的运行。"""
-    from app.models.agent_run import AgentRun
+    from app.models.run import AgentRun
     from app.services.mcp_connections import cancel_connection_runs
 
     async def exercise():

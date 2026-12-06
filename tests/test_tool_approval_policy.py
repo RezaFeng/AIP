@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
+from app.models.auth import Admin
 from app.models.base import Base
 from app.models.tool import UserToolVersion
 
@@ -179,10 +179,10 @@ def test_disabling_approval_applies_to_existing_agent_next_run(tmp_path: Path, m
     from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
     from langchain_core.messages import AIMessage
 
-    from app.models.agent_config import AgentConfig
-    from app.models.agent_run import AgentRun
-    from app.models.mcp_connection import McpConnection
-    from app.models.run_interrupt import RunInterrupt
+    from app.models.agent import AgentConfig
+    from app.models.run import AgentRun
+    from app.models.mcp import McpConnection
+    from app.models.run import RunInterrupt
     from app.models.tool import AgentTool, RunTool, ToolInvocation, UserTool
     from app.services.run_executor import execute_text_run
     from app.services.run_manager import create_run

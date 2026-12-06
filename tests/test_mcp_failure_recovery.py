@@ -13,8 +13,8 @@ from mcp.types import CallToolResult, TextContent
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.models.admin import Admin
-from app.models.agent_run_event import AgentRunEvent
+from app.models.auth import Admin
+from app.models.run import AgentRunEvent
 from app.models.base import Base
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
 from app.services import mcp_tools

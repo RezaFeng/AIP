@@ -18,8 +18,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.settings import KnowledgeSettings
 from app.core.enums.model import ModelCapability, ProviderKind
 from app.core.enums.knowledge import KnowledgeFailure
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.services.knowledge_parser import KnowledgeProcessingError
 from app.services.provider_probe import provider_request_headers
 from app.services.retry_policy import RETRYABLE_HTTP_STATUSES, retry_after_seconds

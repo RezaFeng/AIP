@@ -26,7 +26,7 @@ from langchain_core.exceptions import ContextOverflowError
 from app.core.enums.run import RunCallKind
 from app.core.enums.knowledge import KnowledgeAnswerMode
 from app.services.knowledge_policy import knowledge_answer_rules
-from app.models.agent_run import AgentRun
+from app.models.run import AgentRun
 from app.schemas.runtime_file import RuntimeTextFileReadIn
 from app.services.prompt_assembly import UNTRUSTED_DATA_SYSTEM_RULE
 from app.services.tool_registry import get_tool_spec

@@ -21,11 +21,11 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
+from app.models.auth import Admin
 from app.models.base import Base
 from app.models.skill import AgentSkill, RunSkill
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.services import skill_packages as packages
 from app.services.skill_package_runtime import load_run_skill_files, snapshot_run_skills
 from app.services.runtime_adapter import DeepAgentsRuntimeAdapter, RuntimeRunConfig
@@ -354,9 +354,9 @@ def test_skill_api_and_run_authorization(tmp_path: Path, monkeypatch: pytest.Mon
 def test_selected_skills_only_locks_on_explicit_write_and_read_auth_is_lightweight(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """读取路径不加 FOR UPDATE，read_file 仅做轻量鉴权且不重载 SkillVersion 或触发 N+1。"""
     from sqlalchemy import event
-    from app.models.agent_config import AgentConfig
+    from app.models.agent import AgentConfig
     from app.models.skill import Skill, SkillVersion
-    from app.models.skill_template import SkillTemplate
+    from app.models.skill import SkillTemplate
     from app.services import run_executor
     from app.services.run_executor import execute_text_run
     from app.services.run_manager import create_run

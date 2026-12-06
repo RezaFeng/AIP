@@ -10,9 +10,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.core.custom_exception import CustomException
 from app.core.enums.common import Visibility
 from app.core.enums.tool import RecoveryPolicy, ToolBlockReason, ToolCallability, ToolEffect, ToolKind
-from app.models.admin import Admin
+from app.models.auth import Admin
 from app.models.base import Base
-from app.models.mcp_connection import McpConnection, McpConnectionShare
+from app.models.mcp import McpConnection, McpConnectionShare
 from app.models.tool import UserTool, UserToolVersion
 from app.services.mcp_access import (
     can_access_tool,

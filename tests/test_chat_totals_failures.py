@@ -18,10 +18,10 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums.run import RunCallFailure, RunEventType, RunState
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
-from app.models.admin import Admin
-from app.models.agent_run_event import AgentRunEvent
-from app.models.agent_run import AgentRun
-from app.models.agent_run_message import AgentRunMessage
+from app.models.auth import Admin
+from app.models.run import AgentRunEvent
+from app.models.run import AgentRun
+from app.models.run import AgentRunMessage
 from app.models.base import Base, shanghai_now
 from app.services.run_call_failures import ToolExecutionError, call_failure_message, tool_exception_failure, tool_result_failure
 from app.services.run_calls import load_run_calls

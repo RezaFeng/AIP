@@ -19,8 +19,8 @@ from sqlalchemy.exc import IntegrityError
 from app.core.enums.model import ModelCapability, ModelThinkingMode, ProviderKind
 from app.core.enums.knowledge import KnowledgeFailure, KnowledgeJobState
 from app.models.knowledge import KnowledgeEnrichmentCache, KnowledgeJob
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.services.knowledge_parser import KnowledgeProcessingError
 from app.services.model_adapter import build_chat_model
 

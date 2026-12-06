@@ -20,13 +20,13 @@ from app.core.enums.run import RunCallKind, RunEventType
 from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolInvocationState, ToolKind, ToolResultCacheOutcome
 from app.core.settings import AppSettings, RunRuntimeSettings
 from app.db import redis_client
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
+from app.models.auth import Admin
+from app.models.agent import AgentConfig
+from app.models.run import AgentRun
 from app.models.base import Base, shanghai_now
-from app.models.agent_run_event import AgentRunEvent
+from app.models.run import AgentRunEvent
 from app.models.skill import RunSkill, Skill, SkillVersion
-from app.models.skill_package import SkillScript
+from app.models.skill import SkillScript
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
 from app.services.run_execution_context import RunAuthorizationSnapshot, RunBudgets, RunContext
 from app.services.run_executor import AuthorizedToolsMiddleware

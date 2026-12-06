@@ -19,9 +19,9 @@ import pytest
 from app.core.config import get_config
 from app.core.enums.common import UserRole
 from app.core.enums.model import ModelCapability, ProviderKind
-from app.models.admin import Admin
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.auth import Admin
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.services.tool_environments import prepare_next_tool_environment
 from tests.test_m51_governance import _database, _http_platform
 from tests.test_tool_environments import _wheel

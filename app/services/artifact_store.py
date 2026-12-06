@@ -31,15 +31,15 @@ from app.core.enums.run import RunEventType, RunState
 from app.core.enums.tool import ToolKind
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.settings import BASE_DIR, ArtifactStorageSettings
-from app.models.admin import Admin
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event import AgentRunEvent
-from app.models.agent_run_message import AgentRunMessage
+from app.models.auth import Admin
+from app.models.run import AgentRun
+from app.models.run import AgentRunEvent
+from app.models.run import AgentRunMessage
 from app.models.artifact import Artifact
 from app.models.skill import Skill
-from app.models.artifact_source import ArtifactSource
+from app.models.artifact import ArtifactSource
 from app.models.base import shanghai_now
-from app.models.run_artifact_read import RunArtifactRead
+from app.models.run import RunArtifactRead
 from app.models.tool import UserTool
 from app.services.agent_access import can_access_run_agent
 from app.services.knowledge_formats import KNOWLEDGE_EXTRA_MEDIA_TYPES, PPTX_MEDIA_TYPE

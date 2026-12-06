@@ -14,7 +14,7 @@ from app.core.config import get_config
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
+from app.models.auth import Admin
 from app.models.base import Base
 from app.services import mcp_connections
 from app.services.outbound_policy import McpEndpointDenied, async_resolve_mcp_endpoint, resolve_mcp_endpoint

@@ -19,11 +19,11 @@ from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunCallKind, RunState
 from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind
 from app.core.enums.skill import SkillActivityPhase
-from app.models.admin import Admin
-from app.models.agent_run import AgentRun
+from app.models.auth import Admin
+from app.models.run import AgentRun
 from app.models.base import shanghai_now
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.services.agent_access import can_access_run_agent
 
 RESERVED_TOOL_NAMES = frozenset({"ls", "read_file", "write_file", "edit_file", "glob", "grep", "execute", "task", "write_todos", "tool_search"})

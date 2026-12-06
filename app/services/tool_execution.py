@@ -25,7 +25,7 @@ from sqlalchemy.orm import InstrumentedAttribute
 from app.core.enums.tool import ToolLeaseKind
 from app.core.settings import RunRuntimeSettings
 from app.models.base import shanghai_now
-from app.models.tool_execution import ToolExecutionGate, ToolExecutionLease
+from app.models.tool import ToolExecutionGate, ToolExecutionLease
 
 
 @dataclass(frozen=True, slots=True)

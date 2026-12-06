@@ -1,16 +1,10 @@
 # -*- coding: utf-8 -*-
-# @Time    : 2026-11-19 09:12:01
-# @Author  : yangyuexiong
-# @File    : mcp_connection.py
-
-"""复用 MCP 连接及其当前发布策略，执行配置由 Tool 版本固定。"""
 
 from sqlalchemy import Boolean, Integer, JSON, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.enums.tool import ToolApprovalMode
 from app.models.base import CustomBaseModel
-
 
 class McpConnection(CustomBaseModel):
     __table_name__ = "mcp_connection"

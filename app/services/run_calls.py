@@ -13,11 +13,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.enums.common import Visibility
 from app.core.enums.run import RunCallFailure, RunCallKind, RunCallStatus, RunEventType
 from app.core.enums.tool import ToolKind
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event import AgentRunEvent
+from app.models.run import AgentRun
+from app.models.run import AgentRunEvent
 from app.models.knowledge import KnowledgeBase, RunKnowledgeBase
 from app.models.skill import Skill, RunSkill
-from app.models.skill_package import SkillScript
+from app.models.skill import SkillScript
 from app.models.tool import RunTool, UserTool
 from app.services.tool_definitions import model_tool_name, tool_display_name
 from app.schemas.ask_user import ASK_USER_TOOL_NAME

@@ -10,12 +10,12 @@ from sqlalchemy import event
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums.run import RunState
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
+from app.models.auth import Admin
+from app.models.agent import AgentConfig
+from app.models.run import AgentRun
 from app.models.base import Base, shanghai_now
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.services.run_manager import claim_run, create_run
 
 APP_SERVICES = Path(__file__).resolve().parent.parent / "app" / "services"
@@ -202,7 +202,7 @@ def test_watch_run_cancels_when_model_or_provider_revoked(tmp_path: Path, revoke
 def test_run_manager_fail_run_mcp_session_lost_transitions_run_and_approval(tmp_path: Path) -> None:
     """run_manager.fail_run_mcp_session_lost 统一收敛失主 Run 与挂起审批状态。"""
     from app.core.enums.run import InterruptKind, InterruptState, RunRuntimeFailureReason
-    from app.models.run_interrupt import RunInterrupt
+    from app.models.run import RunInterrupt
     from app.services.run_manager import create_interrupt_request, fail_run_mcp_session_lost
 
     async def exercise() -> None:

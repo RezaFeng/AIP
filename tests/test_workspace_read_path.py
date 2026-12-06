@@ -7,10 +7,10 @@ from uuid import uuid4
 
 from app.core.enums.common import MessageRole
 from app.core.enums.run import RunState
-from app.models.agent_run import AgentRun
-from app.models.agent_run_message import AgentRunMessage
-from app.models.agent_session import AgentSession
-from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread
+from app.models.run import AgentRun
+from app.models.run import AgentRunMessage
+from app.models.session import AgentSession
+from app.models.workspace import WorkspaceDispatch, WorkspaceThread
 from app.services import workspace_handoff, workspace_routing
 from app.services.workspace_handoff import workspace_history
 from tests.test_ag_ui import environment

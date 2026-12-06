@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.run import InterruptKind, InterruptState
 from app.core.enums.tool import ToolKind
-from app.models.run_interrupt import RunInterrupt
+from app.models.run import RunInterrupt
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.tool_definitions import model_tool_name
 

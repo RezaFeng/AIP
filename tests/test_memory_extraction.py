@@ -17,7 +17,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from sqlalchemy import func, select
 
 from app.services.run_executor import execute_text_run
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ProviderConnection
 from app.models.base import shanghai_now
 from tests.ag_ui_helpers import submit_agent_run
 from tests.test_ag_ui import environment
@@ -84,7 +84,7 @@ def test_worker_extracts_memories_concurrently_and_deduplicates(tmp_path, monkey
     """两个提炼请求可同时等待同一供应商，同一用户的重复偏好只发布一次。"""
     from app.cli import run_worker as worker_module
     from app.core.enums.memory import MemoryExtractionState
-    from app.models.personal_memory import MemoryExtractionJob
+    from app.models.memory import MemoryExtractionJob
     from app.services.memory_extraction import process_next_memory_job
 
     async def exercise():
@@ -145,8 +145,8 @@ def test_worker_extracts_memories_concurrently_and_deduplicates(tmp_path, monkey
 
 def test_extraction_sources_filter_runs_and_revoke_inflight(tmp_path):
     """指定来源排除未选对话，变更授权后不发布在途结果。"""
-    from app.models.agent_config import AgentConfig
-    from app.models.agent_session import AgentSession
+    from app.models.agent import AgentConfig
+    from app.models.session import AgentSession
     from app.services.memory_extraction import process_next_memory_job
 
     async def exercise():

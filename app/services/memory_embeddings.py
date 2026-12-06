@@ -21,11 +21,11 @@ from app.core.settings import KnowledgeSettings
 from app.core.custom_exception import CustomException
 from app.core.enums.model import UpstreamRetryOperation
 from app.core.enums.memory import MemoryScope
-from app.models.admin import Admin
+from app.models.auth import Admin
 from app.models.base import shanghai_now
-from app.models.model_catalog import ModelCatalog
-from app.models.personal_memory import MemorySettings, PersonalMemory
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ModelCatalog
+from app.models.memory import MemorySettings, PersonalMemory
+from app.models.provider import ProviderConnection
 from app.services.embedding_adapter import EmbeddingTemporaryError, embed_texts, embedding_identity, load_embedding_model
 from app.services.knowledge_parser import KnowledgeProcessingError
 from app.services.personal_memory import active_memory, usable_agent

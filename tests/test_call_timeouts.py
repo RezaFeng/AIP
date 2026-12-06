@@ -27,8 +27,8 @@ from app.services import knowledge_tool, mcp_tools
 from app.services.call_timeouts import effective_tool_timeout
 from app.services.embedding_adapter import embed_texts
 from app.services.knowledge_parser import KnowledgeProcessingError
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.core.enums.model import ProviderKind
 from app.core.enums.knowledge import KnowledgeFailure
 

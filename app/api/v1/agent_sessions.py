@@ -18,10 +18,10 @@ from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
-from app.models.agent_session import AgentSession
+from app.models.auth import Admin
+from app.models.agent import AgentConfig
+from app.models.run import AgentRun
+from app.models.session import AgentSession
 from app.services.agent_access import can_use_agent
 from app.schemas.agent_session import (
     SessionCreateIn,

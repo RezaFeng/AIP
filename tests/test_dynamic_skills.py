@@ -17,15 +17,15 @@ from app.core.enums.common import Visibility
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
-from app.models.agent_session import AgentSession
+from app.models.auth import Admin
+from app.models.agent import AgentConfig
+from app.models.run import AgentRun
+from app.models.session import AgentSession
 from app.models.base import Base
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
-from app.models.workspace_thread import WorkspaceThread
+from app.models.workspace import WorkspaceThread
 from app.services.run_manager import claim_run, create_run
 from app.services.tool_registry import ToolContext, ToolSourceContext
 from app.services.worker_tools import DynamicSkillToolSource, make_worker_tool_resolver

@@ -17,7 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.main import app  # noqa: F401
-from app.models.admin import Admin
+from app.models.auth import Admin
 from app.models.base import Base
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
 from app.services.run_executor import execute_text_run

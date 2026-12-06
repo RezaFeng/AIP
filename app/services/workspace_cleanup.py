@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.settings import WorkspaceSettings
 from app.models.base import shanghai_now
-from app.models.workspace_thread import (
+from app.models.workspace import (
     WorkspaceDispatch,
     WorkspaceThread,
     WorkspaceThreadEvent,

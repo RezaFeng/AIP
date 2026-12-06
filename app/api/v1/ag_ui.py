@@ -20,11 +20,11 @@ from app.core.enums.mcp import SessionApprovalScope
 from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
-from app.models.admin import Admin
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event import AgentRunEvent
-from app.models.agent_run_message import AgentRunMessage
-from app.models.run_interrupt import RunInterrupt
+from app.models.auth import Admin
+from app.models.run import AgentRun
+from app.models.run import AgentRunEvent
+from app.models.run import AgentRunMessage
+from app.models.run import RunInterrupt
 from app.schemas.agent_session import SessionRunCreateIn
 from app.services.ag_ui_projection import load_projection, register_ag_ui_delivery_hook
 from app.services.agent_access import can_use_agent

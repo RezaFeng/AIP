@@ -23,11 +23,11 @@ from app.core.enums.memory import MemoryExtractionState as State
 from app.core.enums.common import MessageRole
 from app.core.enums.model import UpstreamRetryOperation
 from app.core.enums.memory import MemoryScope, MemorySource
-from app.models.agent_run import AgentRun
-from app.models.agent_run_message import AgentRunMessage
+from app.models.run import AgentRun
+from app.models.run import AgentRunMessage
 from app.models.base import shanghai_now
-from app.models.model_catalog import ModelCatalog
-from app.models.personal_memory import MemoryExtractionAgent, MemoryExtractionJob, MemorySettings, PersonalMemory
+from app.models.provider import ModelCatalog
+from app.models.memory import MemoryExtractionAgent, MemoryExtractionJob, MemorySettings, PersonalMemory
 from app.services.knowledge_backend import knowledge_tokens
 from app.services.model_connection_retry import model_retry_hint
 from app.services.personal_memory import active_memory, visible_source_run

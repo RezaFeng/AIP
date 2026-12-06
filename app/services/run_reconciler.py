@@ -17,10 +17,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.common import MessageRole
 from app.core.enums.run import RunState
-from app.models.admin import Admin
+from app.models.auth import Admin
 from app.core.settings import RunRuntimeSettings
-from app.models.agent_run import AgentRun
-from app.models.agent_run_message import AgentRunMessage
+from app.models.run import AgentRun
+from app.models.run import AgentRunMessage
 from app.models.base import shanghai_now
 from app.services.run_manager import RunConflictError, complete_expired_run
 from app.services.runtime_checkpoint import open_async_checkpointer

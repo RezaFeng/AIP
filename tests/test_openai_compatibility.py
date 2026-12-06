@@ -13,8 +13,8 @@ import pytest
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
 
 from app.core.enums.model import ModelCapability, ModelProbeFailure, ProviderKind
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.services.model_probe import probe_model
 from app.services.model_stream import ReasoningChatOpenAI, public_reasoning_text
 
@@ -276,7 +276,7 @@ def test_provider_update_preserves_unchanged_connection_verification(changes, ex
                 db.add_all([actor, provider, model])
                 await db.commit()
                 if linked:
-                    from app.models.agent_config import AgentConfig
+                    from app.models.agent import AgentConfig
 
                     db.add(AgentConfig(id=1, owner_id=1, name="audit agent", default_model_id=1, is_deleted=0))
                     await db.commit()
@@ -632,7 +632,7 @@ def test_inconclusive_probe_preserves_previous_capability_evidence(monkeypatch, 
     import app.api.v1.models as models_api
     from app.models import Admin
     from app.models.base import Base
-    from app.models.model_call_record import ModelCallRecord
+    from app.models.run import ModelCallRecord
     from app.schemas.provider import CapabilityTestIn, ModelTestOut
     from sqlalchemy import select
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine

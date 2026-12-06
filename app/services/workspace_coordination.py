@@ -20,12 +20,12 @@ from app.core.custom_exception import CustomException
 from app.core.enums.run import RunState
 from app.core.enums.workspace import WorkspaceCoordination, WorkspaceFollowup
 from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings, WorkspaceSettings
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
-from app.models.agent_session import AgentSession
+from app.models.auth import Admin
+from app.models.agent import AgentConfig
+from app.models.run import AgentRun
+from app.models.session import AgentSession
 from app.models.base import shanghai_now
-from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread
+from app.models.workspace import WorkspaceDispatch, WorkspaceThread
 from app.schemas.agent_session import SessionRunCreateIn
 from app.services.context_budget import count_context_tokens
 from app.services.knowledge_policy import markdown_literal

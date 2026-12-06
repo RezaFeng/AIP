@@ -11,11 +11,11 @@ from sqlalchemy import event
 
 from app.core.enums.run import RunState
 from app.core.enums.workspace import WorkspaceCoordination, WorkspaceMode
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
-from app.models.agent_session import AgentSession
-from app.models.agent_share import AgentShare
-from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread
+from app.models.agent import AgentConfig
+from app.models.run import AgentRun
+from app.models.session import AgentSession
+from app.models.agent import AgentShare
+from app.models.workspace import WorkspaceDispatch, WorkspaceThread
 from tests.test_ag_ui import environment
 
 

@@ -25,13 +25,13 @@ from app.core.enums.run import RunDiagnosticPhase, RunEventType
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
-from app.models.agent_run import AgentRun
-from app.models.agent_run_message import AgentRunMessage
+from app.models.auth import Admin
+from app.models.run import AgentRun
+from app.models.run import AgentRunMessage
 from app.models.base import Base, shanghai_now
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.models.run_worker_heartbeat import RunWorkerHeartbeat
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
+from app.models.run import RunWorkerHeartbeat
 from app.services.run_diagnostics import read_run_diagnostics
 from app.services.run_manager import claim_run, create_run, get_event_seq, replay_events
 from app.services.worker_monitor import inspect_worker_status, prune_worker_heartbeats, register_worker, stop_worker, touch_worker

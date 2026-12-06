@@ -20,8 +20,8 @@ from app.core.enums.mcp import McpOperationKind
 from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
-from app.models.admin import Admin
-from app.models.mcp_connection import McpConnection, McpConnectionShare
+from app.models.auth import Admin
+from app.models.mcp import McpConnection, McpConnectionShare
 from app.schemas.mcp_connection import McpConnectionCreateIn, McpConnectionUpdateIn, McpConnectionShareIn, McpSyncIn
 from app.services.identity import audit
 from app.services.mcp_access import connection_share

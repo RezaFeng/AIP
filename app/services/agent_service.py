@@ -9,14 +9,14 @@ from app.core.custom_exception import CustomException
 from app.core.enums.model import ModelCapability, ModelThinkingMode
 from app.core.enums.mcp import McpOperationKind
 from app.core.settings import McpSettings
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run import AgentRun
-from app.models.agent_share import AgentShare
+from app.models.auth import Admin
+from app.models.agent import AgentConfig
+from app.models.run import AgentRun
+from app.models.agent import AgentShare
 from app.models.knowledge import AgentKnowledgeBase
-from app.models.mcp_connection import AgentMcpTool
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.mcp import AgentMcpTool
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.models.skill import AgentSkill
 from app.models.tool import AgentTool, UserTool
 from app.schemas.agent import AgentCreateIn, AgentOut, AgentPageOut, AgentShareOut, AgentUpdateIn, SharedAgentOut

@@ -30,10 +30,10 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.core.config import get_config
 from app.core.enums.run import RunEventType
 from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind
-from app.models.admin import Admin
-from app.models.agent_run_event import AgentRunEvent
+from app.models.auth import Admin
+from app.models.run import AgentRunEvent
 from app.models.base import Base
-from app.models.mcp_connection import McpConnection
+from app.models.mcp import McpConnection
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services import mcp_tools
 from app.services.ag_ui_projection import load_projection
@@ -50,7 +50,7 @@ def test_run_mcp_session_lease_model_and_087_migration_roundtrip(tmp_path: Path)
     """验证 RunMcpSessionLease 重命名、UserToolVersion.output_schema 字段与 087 迁移双向回退。"""
     import importlib
     from app import models as app_models
-    from app.models.run_mcp_session_lease import RunMcpSessionLease
+    from app.models.run import RunMcpSessionLease
 
     assert RunMcpSessionLease.__tablename__ == "yp_run_mcp_session_lease"
     assert hasattr(app_models, "RunMcpSessionLease")

@@ -9,7 +9,7 @@ from sqlalchemy import update
 
 from app.core.enums.run import RunEventType, RunState, TaskItemStatus
 from app.core.settings import AppSettings
-from app.models.agent_run import AgentRun
+from app.models.run import AgentRun
 from app.models.base import shanghai_now
 from app.schemas.task_list import (
     MAX_TASK_LIST_UPDATES_PER_RUN,

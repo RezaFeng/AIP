@@ -12,10 +12,10 @@ from sqlalchemy import select
 from app.core.enums.run import RunState
 from app.core.enums.workspace import WorkspaceCoordination
 from app.core.security import make_stream_ticket, make_workspace_stream_ticket
-from app.models.agent_config import AgentConfig
-from app.models.agent_share import AgentShare
-from app.models.auth_session import AuthSession
-from app.models.workspace_thread import WorkspaceThread, WorkspaceThreadEvent
+from app.models.agent import AgentConfig
+from app.models.agent import AgentShare
+from app.models.auth import AuthSession
+from app.models.workspace import WorkspaceThread, WorkspaceThreadEvent
 from app.services import workspace_coordination, workspace_routing
 from app.services.run_executor import execute_text_run
 from app.services.worker_tools import make_worker_tool_resolver
@@ -87,7 +87,7 @@ def test_workspace_stream_ticket_isolation_and_idle_close(tmp_path):
             async with sessions() as db:
                 auth_session = await db.scalar(select(AuthSession).where(AuthSession.admin_id == 1))
                 assert auth_session is not None
-                from app.models.admin import Admin
+                from app.models.auth import Admin
 
                 admin = await db.get(Admin, 1)
                 wrong_run_ticket = make_stream_ticket(admin, auth_session.id, "some-run-id")

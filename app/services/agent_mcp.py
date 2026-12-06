@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.custom_exception import CustomException
 from app.core.enums.tool import ToolCallability
 from app.core.settings import McpSettings
-from app.models.mcp_connection import AgentMcpTool, McpConnection
+from app.models.mcp import AgentMcpTool, McpConnection
 from app.models.tool import AgentTool, UserTool, UserToolVersion
 from app.services.mcp_access import connection_share, require_group_access
 from app.services.mcp_policy import tool_callability

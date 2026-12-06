@@ -14,9 +14,9 @@ from sqlalchemy import inspect
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.db.session import check_mapped_schema
-from app.models.agent_session import AgentSession
+from app.models.session import AgentSession
 from app.models.base import shanghai_now
-from app.models.workspace_thread import WorkspaceThread
+from app.models.workspace import WorkspaceThread
 from tests.test_ag_ui import environment
 
 

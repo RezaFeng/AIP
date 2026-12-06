@@ -14,11 +14,11 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.models.admin import Admin
-from app.models.agent_run_event import AgentRunEvent
+from app.models.auth import Admin
+from app.models.run import AgentRunEvent
 from app.models.base import Base
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.services.model_adapter import build_chat_model
 from app.services.run_executor import execute_text_run
 from app.services.run_manager import create_run

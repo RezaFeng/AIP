@@ -13,8 +13,8 @@ from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.security import require_admin
 from app.db.session import get_db_session
-from app.models.admin import Admin
-from app.models.audit_event import AuditEvent
+from app.models.auth import Admin
+from app.models.auth import AuditEvent
 from app.schemas.auth import AuditOut, PasswordResetIn, UserCreateIn, UserOut, UserPage, UserUpdateIn
 from app.services.identity import audit, ensure_unique_identity, revoke_sessions, set_user_password
 

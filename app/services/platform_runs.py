@@ -11,7 +11,7 @@ from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.run import PlatformRunWindow, RunState
-from app.models.agent_run import AgentRun
+from app.models.run import AgentRun
 from app.models.base import TZ, shanghai_now
 from app.schemas.run import PlatformRunOut, PlatformRunPage, PlatformRunTotals
 

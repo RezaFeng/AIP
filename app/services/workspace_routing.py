@@ -24,8 +24,8 @@ from app.core.custom_exception import CustomException
 from app.core.enums.model import ModelCapability
 from app.core.enums.workspace import WorkspaceExecution, WorkspaceMode
 from app.core.settings import WorkspaceSettings
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.services.model_adapter import build_chat_model
 from app.services.model_stream import model_json_text
 from app.services.runtime_adapter import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS

@@ -25,8 +25,8 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 
 from app.core.enums.model import ModelCapability, ModelProbeFailure, ProviderKind
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
 from app.schemas.provider import ModelTestOut, ProbeCapability
 from app.services.model_adapter import build_chat_model
 from app.services.bedrock_probe import bedrock_failure

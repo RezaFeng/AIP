@@ -8,7 +8,7 @@
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.artifact_source import ArtifactSource
+from app.models.artifact import ArtifactSource
 
 
 async def load_read_source_artifact_ids(db: AsyncSession, owner_id: int, target_ids: list[str]) -> dict[str, list[str]]:

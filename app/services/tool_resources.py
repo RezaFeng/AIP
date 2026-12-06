@@ -25,10 +25,10 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
 from app.core.enums.run import RunCallFailure, RunState
 from app.core.enums.tool import ToolInvocationState
 from app.core.settings import BASE_DIR, ScriptSandboxSettings, resolve_sandbox_root
-from app.models.agent_run import AgentRun
+from app.models.run import AgentRun
 from app.models.base import shanghai_now
 from app.models.tool import ToolInvocation, UserToolVersion
-from app.models.tool_execution import ToolExecutionLease
+from app.models.tool import ToolExecutionLease
 
 BUILD_RESERVATION_BYTES = 512 * 1024 * 1024
 MAX_OUTPUT_BYTES = 64 * 1024

@@ -15,15 +15,15 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.core.enums.common import MessageRole
 from app.core.enums.run import RunState
 from app.core.enums.workspace import WorkspaceCoordination, WorkspaceExecution, WorkspaceMode
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_run_message import AgentRunMessage
-from app.models.agent_session import AgentSession
-from app.models.agent_share import AgentShare
+from app.models.auth import Admin
+from app.models.agent import AgentConfig
+from app.models.run import AgentRunMessage
+from app.models.session import AgentSession
+from app.models.agent import AgentShare
 from app.models.base import Base
-from app.models.model_catalog import ModelCatalog
-from app.models.provider_connection import ProviderConnection
-from app.models.workspace_thread import WorkspaceDispatch, WorkspaceThread
+from app.models.provider import ModelCatalog
+from app.models.provider import ProviderConnection
+from app.models.workspace import WorkspaceDispatch, WorkspaceThread
 from app.services import workspace_routing
 from app.services.context_budget import ATTACHMENT_MARKER, estimate_context_budget
 from app.services.prompt_assembly import UNTRUSTED_DATA_SYSTEM_RULE, UntrustedDocument, wrap_untrusted_documents

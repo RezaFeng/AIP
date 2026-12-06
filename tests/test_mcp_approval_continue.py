@@ -16,9 +16,9 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.models.admin import Admin
-from app.models.agent_run import AgentRun
-from app.models.agent_run_message import AgentRunMessage
+from app.models.auth import Admin
+from app.models.run import AgentRun
+from app.models.run import AgentRunMessage
 from app.models.base import Base, shanghai_now
 from app.core.enums.run import InterruptKind, InterruptState
 from app.services.run_dispatcher import dispatch_next_run

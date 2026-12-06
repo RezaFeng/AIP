@@ -23,8 +23,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 import uvicorn
 
 from app.core.config import get_config
-from app.models.admin import Admin
-from app.models.agent_run import AgentRun
+from app.models.auth import Admin
+from app.models.run import AgentRun
 from app.models.base import Base, shanghai_now
 from app.core.enums.run import InterruptKind
 from app.services import mcp_tools, mcp_stdio
@@ -489,7 +489,7 @@ def test_real_worker_routing_preserves_http_state_across_approval(tmp_path, monk
             schema = (await mcp_tools.discover_mcp_tools({"transport": "streamable_http", "url": url}))[0]["input_schema"]
             async with sessions.begin() as db:
                 # 两个固定 Tool 共享同一远端连接，但审批策略不同。
-                from app.models.mcp_connection import McpConnection
+                from app.models.mcp import McpConnection
 
                 db.add(
                     McpConnection(
@@ -590,7 +590,7 @@ def test_real_worker_routing_preserves_http_state_across_approval(tmp_path, monk
                     assert saved_interrupt.expires_at is None
                 # 用已经过去一年的本地计时模拟长时间人工等待，连接本身保持真实。
                 from sqlalchemy import select
-                from app.models.run_mcp_session_lease import RunMcpSessionLease
+                from app.models.run import RunMcpSessionLease
                 from app.services.mcp_sessions import cleanup_abandoned_sessions
 
                 entry = next(iter(pool.entries.values()))
@@ -766,7 +766,7 @@ def test_concurrent_calls_share_one_session_and_serialize_state(tmp_path, monkey
 def test_other_worker_cleans_encrypted_http_resource_without_business_replay(tmp_path, monkeypatch, mode):
     """失主会话由其他 Worker 用加密凭单 DELETE；失败节流后重试，不重新握手或执行业务。"""
     from sqlalchemy import select
-    from app.models.run_mcp_session_lease import RunMcpSessionLease
+    from app.models.run import RunMcpSessionLease
     from app.services.mcp_sessions import cleanup_abandoned_sessions
 
     async def exercise():
@@ -1145,8 +1145,8 @@ def test_mcp_call_timeout_returns_error_to_model_without_killing_session(tmp_pat
     """单次 MCP 调用超时只把错误返回给模型并保留底层会话，后续调用继续成功。"""
     from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
     from langchain_core.messages import AIMessage, ToolMessage
-    from app.models.model_catalog import ModelCatalog
-    from app.models.provider_connection import ProviderConnection
+    from app.models.provider import ModelCatalog
+    from app.models.provider import ProviderConnection
     from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
     from app.services.run_executor import execute_text_run
     from app.services.worker_tools import make_worker_tool_resolver

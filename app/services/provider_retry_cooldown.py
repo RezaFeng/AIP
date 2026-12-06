@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.model import UpstreamRetryOperation
 from app.models.base import shanghai_now
-from app.models.provider_retry_cooldown import ProviderRetryCooldown
+from app.models.provider import ProviderRetryCooldown
 
 COOLDOWN_LIMIT_SECONDS = 120
 RECOVERY_PROBE_SECONDS = 30

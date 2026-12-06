@@ -12,10 +12,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.core.enums.run import RunEventType, RunState
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event import AgentRunEvent
+from app.models.run import AgentRun
+from app.models.run import AgentRunEvent
 from app.models.base import shanghai_datetime, shanghai_now
-from app.models.run_worker_heartbeat import RunWorkerHeartbeat
+from app.models.run import RunWorkerHeartbeat
 
 WORKER_STALE_SECONDS = 20
 WORKER_HEARTBEAT_RETENTION_DAYS = 30

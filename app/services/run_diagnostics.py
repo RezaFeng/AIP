@@ -11,8 +11,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.run import RunDiagnosticPhase, RunDiagnosticReason, RunEventType, RunState
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event import AgentRunEvent
+from app.models.run import AgentRun
+from app.models.run import AgentRunEvent
 from app.models.base import shanghai_datetime, shanghai_now
 from app.schemas.run import RunDiagnosticsOut
 from app.services.run_manager import TERMINAL_STATES, get_event_seq

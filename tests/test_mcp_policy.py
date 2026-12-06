@@ -21,9 +21,9 @@ from app.core.config import get_config
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
+from app.models.auth import Admin
 from app.models.base import Base
-from app.models.mcp_connection import McpConnection
+from app.models.mcp import McpConnection
 from app.models.tool import UserTool, UserToolVersion
 from app.services import mcp_tools
 from app.services.mcp_policy import approval_policy
@@ -262,8 +262,8 @@ def test_read_confirmation_versions_sharing_and_callability(tmp_path: Path, monk
                 )
                 assert forbidden.status_code == 400 and "不能" in forbidden.text
                 # 按连接继承的策略通过正式接口收紧，并保留旧 Run 的审批事实。
-                from app.models.agent_config import AgentConfig
-                from app.models.agent_run import AgentRun
+                from app.models.agent import AgentConfig
+                from app.models.run import AgentRun
                 from app.models.tool import AgentTool, RunTool
                 from app.services.run_manager import create_run
                 from app.services.user_tools import snapshot_run_tools
@@ -573,7 +573,7 @@ def test_official_mcp_http_protocol_preserves_delivery_evidence(monkeypatch: pyt
 
 def test_legacy_run_keeps_stronger_approval_when_current_policy_relaxes(tmp_path: Path) -> None:
     """旧快照为空时不因当前版本放宽而自动批准，也不被无关更新误取消。"""
-    from app.models.agent_run import AgentRun
+    from app.models.run import AgentRun
     from app.models.tool import RunTool
     from app.services.mcp_policy import cancel_tightened_tool_runs
     from app.services.run_manager import claim_run, create_run

@@ -40,8 +40,8 @@ from app.core.enums.tool import ToolEnvironmentFailure, ToolEnvironmentState
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
+from app.models.auth import Admin
+from app.models.agent import AgentConfig
 from app.models.base import Base, shanghai_now
 from app.models.tool import AgentTool, ToolInvocation, UserTool, UserToolVersion
 from app.services import tool_environments

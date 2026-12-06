@@ -12,7 +12,7 @@ from app.core.enums.run import RunState
 from app.core.enums.tool import ToolCallability, ToolKind
 from app.core.settings import McpSettings
 from app.core.custom_exception import CustomException
-from app.models.agent_run import AgentRun
+from app.models.run import AgentRun
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.agent_mcp import agent_tool_rows, connection_bindings
 from app.services.mcp_access import can_access_tool, can_borrow_credentials, require_group_access

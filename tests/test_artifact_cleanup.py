@@ -25,17 +25,17 @@ from app.core.enums.artifact import ArtifactCleanupResult, ArtifactOrigin, Artif
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app
-from app.models.admin import Admin
-from app.models.agent_config import AgentConfig
-from app.models.agent_message_attachment import AgentMessageAttachment
-from app.models.agent_run import AgentRun
-from app.models.agent_run_message import AgentRunMessage
-from app.models.agent_session import AgentSession
+from app.models.auth import Admin
+from app.models.agent import AgentConfig
+from app.models.run import AgentMessageAttachment
+from app.models.run import AgentRun
+from app.models.run import AgentRunMessage
+from app.models.session import AgentSession
 from app.models.artifact import Artifact
-from app.models.audit_event import AuditEvent
+from app.models.auth import AuditEvent
 from app.models.base import Base, shanghai_now
 from app.models.knowledge import KnowledgeDocumentVersion
-from app.models.run_artifact_read import RunArtifactRead
+from app.models.run import RunArtifactRead
 from app.services import artifact_cleanup
 
 BASE = "/api/v1/artifacts/dev-files"

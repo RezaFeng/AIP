@@ -14,10 +14,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.custom_exception import CustomException
 from app.core.enums.common import MessageRole
 from app.core.enums.run import AgUiConflictReason, SessionSubmissionReason
-from app.models.agent_run import AgentRun
-from app.models.agent_run_event_seq import AgentRunEventSequence
-from app.models.agent_run_message import AgentRunMessage
-from app.models.agent_run_public_history import AgentRunPublicHistory
+from app.models.run import AgentRun
+from app.models.run import AgentRunEventSequence
+from app.models.run import AgentRunMessage
+from app.models.run import AgentRunPublicHistory
 from app.services.ag_ui_projection import load_projection, projection_messages
 from app.services.run_manager import TERMINAL_STATES
 from app.services.session_models import inherited_messages
