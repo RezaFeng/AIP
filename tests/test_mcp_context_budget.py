@@ -18,9 +18,9 @@ from app.models.run import AgentRun
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.schemas.agent import AgentCreateIn
-from app.services.context_budget import count_context_tokens, estimate_context_budget, tool_schemas
-from app.services.run_executor import execute_text_run
-from app.services.run_manager import create_run
+from app.services.runtime.context_budget import count_context_tokens, estimate_context_budget, tool_schemas
+from app.services.runtime.executor import execute_text_run
+from app.services.runtime.manager import create_run
 from tests.test_mcp_run_sessions import database
 
 

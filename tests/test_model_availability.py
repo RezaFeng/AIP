@@ -20,10 +20,10 @@ from app.models.base import Base
 from app.models.provider import ModelCatalog
 from app.models.run import ModelCallRecord
 from app.models.provider import ProviderConnection
-from app.services.model_probe import probe_model
-from app.services.model_stream import ReasoningChatOpenAI
-from app.services.run_executor import execute_text_run
-from app.services.run_manager import create_run
+from app.services.providers.model_probe import probe_model
+from app.services.providers.model_stream import ReasoningChatOpenAI
+from app.services.runtime.executor import execute_text_run
+from app.services.runtime.manager import create_run
 
 
 @pytest.mark.parametrize(('status','expected'), [(404,'model_not_found'), (401,'model_authentication'), (403,'model_access_denied')])
@@ -103,7 +103,7 @@ def test_model_failure_blocks_selection_until_retested(tmp_path: Path, monkeypat
 def test_transient_and_stale_results_do_not_block_model(tmp_path: Path) -> None:
     """限流/网络故障不形成永久阻断，旧配置的拒绝不能覆盖新配置。"""
     from sqlalchemy import update
-    from app.services.model_availability import record_model_availability
+    from app.services.providers.model_availability import record_model_availability
 
     async def exercise():
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'stale.db'}")

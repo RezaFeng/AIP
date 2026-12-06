@@ -27,13 +27,14 @@ from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.skill import AgentSkill, Skill
 from app.models.tool import AgentTool, UserTool, UserToolVersion
-from app.services import skill_packages as packages, worker_tools
-from app.services.run_executor import execute_text_run
-from app.services.run_manager import create_run
-from app.services.skill_package_runtime import snapshot_run_skills
-from app.services.skills import parse_skill_frontmatter
-from app.services.user_tools import snapshot_run_tools
-from app.services.worker_tools import make_worker_tool_resolver
+import app.services.skills.packages as packages
+import app.services.tools.worker_tools as worker_tools
+from app.services.runtime.executor import execute_text_run
+from app.services.runtime.manager import create_run
+from app.services.skills.package_runtime import snapshot_run_skills
+from app.services.skills.service import parse_skill_frontmatter
+from app.services.tools.user_tools import snapshot_run_tools
+from app.services.tools.worker_tools import make_worker_tool_resolver
 from tests.test_skills import SkillModel
 
 
@@ -285,7 +286,7 @@ def test_community_skill_script_executes_without_ypoint_yaml_and_enforces_auth(t
             async with sessions.begin() as db:
                 (await db.get(Skill, skill_id)).enabled = False
 
-            from app.services.skill_package_runtime import run_skill_script_resources
+            from app.services.skills.package_runtime import run_skill_script_resources
 
             async with sessions() as db:
                 with pytest.raises(PermissionError):
@@ -403,8 +404,8 @@ def test_allowed_tools_intersects_with_agent_authorized_tools(tmp_path: Path, mo
                 await snapshot_run_skills(db, run.id, 1, 1)
                 await snapshot_run_tools(db, run.id, 1, 1)
 
-            from app.services import tool_environments
-            from app.services.script_sandbox import ScriptEnvironment
+            import app.services.tools.environments as tool_environments
+            from app.services.tools.script_sandbox import ScriptEnvironment
 
             async def fake_env(version):
                 return ScriptEnvironment(version.environment_image, None)

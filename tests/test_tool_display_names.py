@@ -262,13 +262,13 @@ def test_skill_dependencies_use_stable_calling_identity(monkeypatch) -> None:
     from app.core.custom_exception import CustomException
     from app.models.skill import SkillVersion
     from app.models.tool import UserTool
-    from app.services.skill_package_runtime import require_dependencies
-    from app.services.tool_definitions import model_tool_name
+    from app.services.skills.package_runtime import require_dependencies
+    from app.services.tools.definitions import model_tool_name
 
     definition = UserTool(id=1, owner_id=1, name="tool_abc", display_name="天气查询")
     required = model_tool_name(definition)
     monkeypatch.setattr(
-        "app.services.skill_package_runtime.execution_config",
+        "app.services.skills.package_runtime.execution_config",
         lambda files: {
             "required_tools": [required],
         },

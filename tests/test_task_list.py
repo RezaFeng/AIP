@@ -25,10 +25,10 @@ from app.schemas.task_list import (
     normalize_task_list,
     reconcile_task_list_for_terminal_state,
 )
-from app.services.ag_ui_projection import RunProjection, load_projection, projection_messages
-from app.services.run_calls import load_run_calls
-from app.services.run_executor import execute_text_run
-from app.services.run_manager import (
+from app.services.runtime.ag_ui_projection import RunProjection, load_projection, projection_messages
+from app.services.runtime.calls import load_run_calls
+from app.services.runtime.executor import execute_text_run
+from app.services.runtime.manager import (
     acknowledge_cancel,
     append_model_boundary,
     append_text_delta,
@@ -44,11 +44,11 @@ from app.services.run_manager import (
     timeout_run,
 )
 from app.core.enums.run import InterruptKind
-from app.services.run_interrupts import persist_interrupt, resolve_interrupt
-from app.services.run_recovery import can_rewind_failed_run
-from app.services.runtime_adapter import RuntimeRunConfig, build_system_prompt
-from app.services.tool_registry import ToolContext
-from app.services.worker_tools import TaskListToolSource, make_worker_tool_resolver
+from app.services.runtime.interrupts import persist_interrupt, resolve_interrupt
+from app.services.runtime.recovery import can_rewind_failed_run
+from app.services.runtime.adapter import RuntimeRunConfig, build_system_prompt
+from app.services.tools.registry import ToolContext
+from app.services.tools.worker_tools import TaskListToolSource, make_worker_tool_resolver
 from tests.test_ag_ui import environment, validate_frames
 
 

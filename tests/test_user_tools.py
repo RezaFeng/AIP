@@ -47,23 +47,23 @@ from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.skill import AgentSkill, Skill, SkillVersion
 from app.models.tool import AgentTool, RunTool, ToolInvocation, UserTool, UserToolVersion
-from app.services.run_executor import execute_text_run
-from app.services.run_manager import claim_run, create_run, fail_run
-from app.services import mcp_tools
-from app.services.mcp_tools import _PinnedMcpTransport
-from app.services.script_sandbox import SandboxConfigurationError, run_script
-from app.services.tool_environments import docker_output
-from app.services.outbound_policy import resolve_mcp_endpoint as validate_mcp_url
-from app.services.skill_package_runtime import snapshot_run_skills
-from app.services.skills import validate_package
-from app.services.tool_definitions import (
+from app.services.runtime.executor import execute_text_run
+from app.services.runtime.manager import claim_run, create_run, fail_run
+import app.services.mcp.tools as mcp_tools
+from app.services.mcp.tools import _PinnedMcpTransport
+from app.services.tools.script_sandbox import SandboxConfigurationError, run_script
+from app.services.tools.environments import docker_output
+from app.services.providers.outbound_policy import resolve_mcp_endpoint as validate_mcp_url
+from app.services.skills.package_runtime import snapshot_run_skills
+from app.services.skills.service import validate_package
+from app.services.tools.definitions import (
     model_tool_name,
     skill_tool_catalog,
     tool_name_aliases,
     validate_tool_definition,
 )
-from app.services.user_tools import snapshot_run_tools
-from app.services.worker_tools import make_worker_tool_resolver
+from app.services.tools.user_tools import snapshot_run_tools
+from app.services.tools.worker_tools import make_worker_tool_resolver
 
 
 class ToolModel(FakeMessagesListChatModel):
@@ -506,7 +506,7 @@ def test_public_mcp_without_credentials_can_be_invoked(tmp_path: Path, monkeypat
         }
         return '{"ok": true}'
 
-    monkeypatch.setattr("app.services.mcp_provider.invoke_mcp_tool", fake_invoke)
+    monkeypatch.setattr("app.services.mcp.provider.invoke_mcp_tool", fake_invoke)
     monkeypatch.setattr(get_config(), "MCP_TRUSTED_READ_ENDPOINTS", ["https://mcp.deepwiki.com/mcp"])
 
     async def exercise() -> None:
@@ -602,7 +602,7 @@ def test_script_tool_runs_without_skill(tmp_path: Path, monkeypatch: pytest.Monk
         metric_logs = []
         metric_sink = None
         if measure_reuse:
-            metric_sink = logger.add(metric_logs.append, filter=lambda record: record["name"] == "app.services.tool_metrics")
+            metric_sink = logger.add(metric_logs.append, filter=lambda record: record["name"] == "app.services.tools.metrics")
         if result_case == "retention":
             monkeypatch.setattr(get_config(), "SCRIPT_RESULT_MAX_BYTES", 16 * 1024)
         elif result_case == "capture":
@@ -830,7 +830,7 @@ def test_private_script_result_cache(tmp_path: Path, monkeypatch: pytest.MonkeyP
         monkeypatch.setattr(config, "TOOL_RESULT_CACHE_KEY", SecretStr("ab" * 32))
         monkeypatch.setattr(redis_client, "redis_pool", redis)
         logs = []
-        sink = logger.add(logs.append, filter=lambda record: record["name"] == "app.services.tool_metrics")
+        sink = logger.add(logs.append, filter=lambda record: record["name"] == "app.services.tools.metrics")
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'cache-runs.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         resolver = make_worker_tool_resolver(sessions)
@@ -1124,7 +1124,7 @@ def test_mcp_modern_client_lifecycle_and_timeout(monkeypatch: pytest.MonkeyPatch
         seen.append(http_client)
         yield "read", "write", lambda: None
 
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
+    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
     monkeypatch.setattr(mcp_tools, "streamable_http_client", fake_stream)
 
     async def exercise() -> None:
@@ -1289,7 +1289,7 @@ def test_mcp_loopback_discovery_and_call_over_real_http(monkeypatch) -> None:
     from mcp.server.fastmcp import FastMCP
     from mcp.types import ToolAnnotations
 
-    from app.services.mcp_tools import discover_mcp_tools, invoke_mcp_tool
+    from app.services.mcp.tools import discover_mcp_tools, invoke_mcp_tool
 
     async def exercise():
         """启动隔离 MCP 服务，并在成功或异常后关闭监听和后台任务。"""

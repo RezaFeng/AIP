@@ -53,9 +53,9 @@ from app.schemas.provider import (
     ProviderUpdateIn,
 )
 from app.core.credentials import decrypt_credentials, encrypt_credentials
-from app.services.model_adapter import build_chat_model
-from app.services.model_probe import probe_model
-from app.services.provider_probe import normalize_base_url, probe_provider
+from app.services.providers.model_adapter import build_chat_model
+from app.services.providers.model_probe import probe_model
+from app.services.providers.provider_probe import normalize_base_url, probe_provider
 
 
 PASSWORD = "StrongPassword123"

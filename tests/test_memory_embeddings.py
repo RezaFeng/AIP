@@ -22,10 +22,10 @@ from app.core.enums.knowledge import KnowledgeFailure
 from app.models.provider import ModelCatalog
 from app.models.memory import PersonalMemory
 from app.models.provider import ProviderConnection
-from app.services import memory_embeddings
-from app.services.embedding_adapter import EmbeddingResult
-from app.services.knowledge_parser import KnowledgeProcessingError
-from app.services.memory_extraction import process_next_memory_job
+import app.services.memory.embeddings as memory_embeddings
+from app.services.providers.embedding_adapter import EmbeddingResult
+from app.services.knowledge.parser import KnowledgeProcessingError
+from app.services.memory.extraction import process_next_memory_job
 from tests.test_ag_ui import environment
 from tests.test_knowledge import KnowledgeModel
 from tests.test_memory_extraction import MEMORIES, complete_turn, set_preferences
@@ -238,8 +238,8 @@ def test_live_memory_injection_quality(tmp_path, monkeypatch):
     from time import perf_counter
 
     from app.db.session import AsyncSessionLocal
-    from app.services import memory_retrieval
-    from app.services.embedding_adapter import embed_texts
+    import app.services.memory.retrieval as memory_retrieval
+    from app.services.providers.embedding_adapter import embed_texts
 
     facts = (
         (TITLE, FACT),

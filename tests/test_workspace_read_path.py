@@ -11,8 +11,9 @@ from app.models.run import AgentRun
 from app.models.run import AgentRunMessage
 from app.models.session import AgentSession
 from app.models.workspace import WorkspaceDispatch, WorkspaceThread
-from app.services import workspace_handoff, workspace_routing
-from app.services.workspace_handoff import workspace_history
+import app.services.workspace.handoff as workspace_handoff
+import app.services.workspace.routing as workspace_routing
+from app.services.workspace.handoff import workspace_history
 from tests.test_ag_ui import environment
 from tests.test_workspace_projection import _capture_sql, _seed_multi_turn_workspace
 
@@ -145,12 +146,12 @@ def test_dispatch_continue_uses_lightweight_state_and_single_history_query(tmp_p
                 history_calls += 1
                 return await orig_history(*args, **kwargs)
 
-            monkeypatch.setattr("app.services.workspace_threads.workspace_history", counted_history)
+            monkeypatch.setattr("app.services.workspace.threads.workspace_history", counted_history)
 
             async def forbid_full_snapshot(*_args, **_kwargs):
                 raise AssertionError("继续执行路径不应调用完整 workspace_snapshot")
 
-            monkeypatch.setattr("app.services.workspace_projection.workspace_snapshot", forbid_full_snapshot)
+            monkeypatch.setattr("app.services.workspace.projection.workspace_snapshot", forbid_full_snapshot)
 
             resp = await client.post(
                 f"/api/v1/workspace/threads/{thread_id}/dispatch",

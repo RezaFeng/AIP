@@ -28,12 +28,12 @@ from app.models.run import AgentRunEvent
 from app.models.skill import RunSkill, Skill, SkillVersion
 from app.models.skill import SkillScript
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
-from app.services.run_execution_context import RunAuthorizationSnapshot, RunBudgets, RunContext
-from app.services.run_executor import AuthorizedToolsMiddleware
-from app.services.run_manager import claim_run, create_run
-from app.services.tool_registry import ToolCachePolicy, ToolCallAuthResult, ToolContext, ToolSourceContext, ToolSpec
-from app.services.tool_result_cache import resolve_tool_result_cache
-from app.services.worker_tools import McpToolSource, ScriptToolSource
+from app.services.runtime.execution_context import RunAuthorizationSnapshot, RunBudgets, RunContext
+from app.services.runtime.executor import AuthorizedToolsMiddleware
+from app.services.runtime.manager import claim_run, create_run
+from app.services.tools.registry import ToolCachePolicy, ToolCallAuthResult, ToolContext, ToolSourceContext, ToolSpec
+from app.services.tools.result_cache import resolve_tool_result_cache
+from app.services.tools.worker_tools import McpToolSource, ScriptToolSource
 
 
 class _MemoryRedis:
@@ -223,7 +223,7 @@ def test_middleware_executes_single_auth_and_emits_unified_metrics(tmp_path: Pat
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'mw.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         metric_logs: list[str] = []
-        sink = logger.add(metric_logs.append, filter=lambda record: record["name"] == "app.services.tool_metrics")
+        sink = logger.add(metric_logs.append, filter=lambda record: record["name"] == "app.services.tools.metrics")
         auth_calls = 0
         handler_calls = 0
         try:

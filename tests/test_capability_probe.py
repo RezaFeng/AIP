@@ -20,9 +20,9 @@ from langchain_google_genai.chat_models import GoogleAPIError, GoogleAuthenticat
 
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
-from app.services.capability_probe import probe_capability
-from app.services.model_probe import probe_model
-from app.services.provider_probe import probe_provider
+from app.services.providers.capability_probe import probe_capability
+from app.services.providers.model_probe import probe_model
+from app.services.providers.provider_probe import probe_provider
 
 
 class FakeChatModel:

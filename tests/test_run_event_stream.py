@@ -19,10 +19,10 @@ from app.db.session import check_mapped_schema
 from app.models.run import AgentRunEvent
 from app.models.run import AgentRunEventSequence
 from app.models.base import Base
-from app.services import run_event_stream as stream_module
-from app.services.run_event_stream import RunEventBuffer, RunEventSubscription, notify_run_event, run_event_channel
-from app.services.run_executor import _stream_model_text
-from app.services.run_manager import claim_run, complete_run, create_run, get_event_seq, replay_events
+import app.services.runtime.event_stream as stream_module
+from app.services.runtime.event_stream import RunEventBuffer, RunEventSubscription, notify_run_event, run_event_channel
+from app.services.runtime.executor import _stream_model_text
+from app.services.runtime.manager import claim_run, complete_run, create_run, get_event_seq, replay_events
 
 
 def test_stream_buffer_coalesces_deltas_and_bounds_chunks(tmp_path: Path) -> None:

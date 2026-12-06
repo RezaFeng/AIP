@@ -17,8 +17,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums.run import InterruptDecision, InterruptKind
 from app.models.base import shanghai_now
-from app.services.run_interrupts import persist_interrupt, resolve_interrupt
-from app.services.run_manager import claim_run, create_run, expire_interrupts
+from app.services.runtime.interrupts import persist_interrupt, resolve_interrupt
+from app.services.runtime.manager import claim_run, create_run, expire_interrupts
 
 
 def test_approval_deadline_migration_preserves_history(tmp_path: Path) -> None:

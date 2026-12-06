@@ -35,11 +35,11 @@ from app.models.base import Base, shanghai_now
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
 from app.models.tool import ToolExecutionLease
 from app.core.enums.run import InterruptKind
-from app.services.mcp_tools import _PinnedMcpTransport, _discover_session
-from app.services.run_interrupts import persist_interrupt, resolve_interrupt
-from app.services.run_manager import claim_run, create_run
-from app.services.tool_execution import ToolCapacityError, acquire_tool_slot, release_tool_slot, tool_execution_slot
-from app.services.tool_resources import (
+from app.services.mcp.tools import _PinnedMcpTransport, _discover_session
+from app.services.runtime.interrupts import persist_interrupt, resolve_interrupt
+from app.services.runtime.manager import claim_run, create_run
+from app.services.tools.execution import ToolCapacityError, acquire_tool_slot, release_tool_slot, tool_execution_slot
+from app.services.tools.resources import (
     BUILD_RESERVATION_BYTES,
     ToolStorageCapacityError,
     managed_workspace,
@@ -48,9 +48,9 @@ from app.services.tool_resources import (
     resource_scope,
     storage_status,
 )
-from app.services.user_tools import load_run_tools
-from app.services.run_executor import execute_text_run
-from app.services.worker_tools import make_worker_tool_resolver
+from app.services.tools.user_tools import load_run_tools
+from app.services.runtime.executor import execute_text_run
+from app.services.tools.worker_tools import make_worker_tool_resolver
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage
 
@@ -224,7 +224,7 @@ def test_mcp_discovery_rejects_unbounded_pages_and_schema(monkeypatch) -> None:
 def test_mcp_credentials_rotate_clear_revoke_and_cancel_old_runs(tmp_path, monkeypatch) -> None:
     """轮换及清除连接凭据并重绑定工具，远端失联时仍可撤销，跨用户不可管理密钥。"""
     tokens = []
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
+    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
 
     async def discover(config, secret, **_kwargs):
         """模拟有凭据和匿名发现，记录实际使用的密钥。"""
@@ -522,7 +522,7 @@ def test_multiple_processes_do_not_oversell_and_expired_slot_is_reclaimed(tmp_pa
     script = """
 import asyncio, sys
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
-from app.services.tool_execution import acquire_tool_slot, ToolCapacityError
+from app.services.tools.execution import acquire_tool_slot, ToolCapacityError
 from app.core.enums.tool import ToolLeaseKind
 async def exercise():
     '''在独立进程中争抢数据库工具名额并报告结果。'''
@@ -678,7 +678,7 @@ def test_external_write_injects_idempotency_and_never_replays(tmp_path, monkeypa
             raise TimeoutError("remote result lost")
         return '{"created": true}'
 
-    monkeypatch.setattr("app.services.mcp_provider.invoke_mcp_tool", remote)
+    monkeypatch.setattr("app.services.mcp.provider.invoke_mcp_tool", remote)
 
     async def exercise():
         """依次提交、审批、执行和恢复，核对实际调用次数及审计状态。"""
@@ -758,7 +758,7 @@ def test_external_write_injects_idempotency_and_never_replays(tmp_path, monkeypa
 
 def test_credential_revoke_closes_approval_and_signals_running_run(tmp_path, monkeypatch) -> None:
     """撤销凭据同时关闭待审批 Run，执行中的 Run 收到跨进程可见的取消请求。"""
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
+    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
 
     async def discover(config, secret, **_kwargs):
         """提供真实 API 所需的只读工具发现信息。"""
@@ -842,7 +842,7 @@ def test_credential_revoke_closes_approval_and_signals_running_run(tmp_path, mon
 
 def test_write_contract_requires_admin_evidence_and_resets_for_new_version(tmp_path, monkeypatch) -> None:
     """普通用户不能自行开放外部写，管理员验收只适用于指定不可变版本。"""
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
+    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
 
     async def discover(config, secret, **_kwargs):
         """发现具有明确字符串幂等键的外部写工具。"""
@@ -926,7 +926,7 @@ def test_write_contract_requires_admin_evidence_and_resets_for_new_version(tmp_p
 def test_mcp_discovery_api_rejects_capacity_without_contacting_upstream(tmp_path, monkeypatch) -> None:
     """连接发现与正式调用共享名额，容量满时返回 429 且不请求远端，旧工具发现接口已删除。"""
     monkeypatch.setattr(get_config(), "TOOL_CALL_USER_LIMIT", 1)
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
+    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
     contacted = []
 
     async def discover(config, secret, **_kwargs):
@@ -962,13 +962,13 @@ def test_sigkill_host_reclaims_real_container_proxy_network_and_directory(tmp_pa
     root = tmp_path / "kill-environments"
     monkeypatch.setattr(config, "SCRIPT_DEPENDENCY_STORAGE_DIR", str(root))
     monkeypatch.setattr(config, "TOOL_STORAGE_MIN_FREE_BYTES", 0)
-    monkeypatch.setattr("app.services.tool_resources.BASE_DIR", tmp_path)
+    monkeypatch.setattr("app.services.tools.resources.BASE_DIR", tmp_path)
     script = """
 import asyncio, os
 from pathlib import Path
 from app.services import script_sandbox
-from app.services.tool_environments import _package_network
-from app.services.tool_resources import managed_workspace, dependency_root
+from app.services.tools.environments import _package_network
+from app.services.tools.resources import managed_workspace, dependency_root
 from app.core.config import get_config
 async def exercise():
     '''创建真实资源后等待父进程强杀宿主。'''
@@ -1020,7 +1020,7 @@ asyncio.run(exercise())
         await asyncio.to_thread(process.wait, timeout=10)
         assert docker("ps", "-q"), "强杀后应存在待核对的容器"
         now = time.time()
-        monkeypatch.setattr("app.services.tool_resources.time.time", lambda: now + 1000)
+        monkeypatch.setattr("app.services.tools.resources.time.time", lambda: now + 1000)
         async with _database(tmp_path) as sessions:
             result = await prune_tool_resources(sessions)
             assert result["containers"] == 1
@@ -1048,7 +1048,7 @@ def test_mcp_sdk_authenticated_discovery_rotation_and_failures(tmp_path: Path, m
     from mcp.types import ToolAnnotations
     from starlette.responses import PlainTextResponse
 
-    from app.services import mcp_tools
+    import app.services.mcp.tools as mcp_tools
 
     server = FastMCP(
         "governance-auth",
@@ -1090,7 +1090,7 @@ def test_mcp_sdk_authenticated_discovery_rotation_and_failures(tmp_path: Path, m
         self.max_bytes = get_config().MCP_RESPONSE_MAX_BYTES
         self.transport = httpx.ASGITransport(app=authenticated)
 
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
+    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
     monkeypatch.setattr(_PinnedMcpTransport, "__init__", initialize_transport)
 
     async def exercise():

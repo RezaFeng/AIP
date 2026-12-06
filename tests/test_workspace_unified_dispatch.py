@@ -14,7 +14,7 @@ from app.models.agent import AgentConfig
 from app.models.run import AgentRun
 from app.models.agent import AgentShare
 from app.models.workspace import WorkspaceDispatch
-from app.services.run_executor import execute_text_run
+from app.services.runtime.executor import execute_text_run
 from tests.test_ag_ui import environment
 from tests.test_knowledge import KnowledgeModel
 

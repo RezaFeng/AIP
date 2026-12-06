@@ -24,10 +24,10 @@ from app.models.run import AgentRun
 from app.models.run import AgentRunEvent
 from app.models.mcp import McpConnection
 from app.models.tool import AgentTool, ToolInvocation, UserTool, UserToolVersion
-from app.services.run_executor import execute_text_run
-from app.services.run_interrupts import resolve_interrupt
-from app.services.session_approval import allowed_session_tools
-from app.services.worker_tools import make_worker_tool_resolver
+from app.services.runtime.executor import execute_text_run
+from app.services.runtime.interrupts import resolve_interrupt
+from app.services.runtime.session_approval import allowed_session_tools
+from app.services.tools.worker_tools import make_worker_tool_resolver
 from tests.test_ag_ui import environment
 
 URL = "/api/v1/agents/1/ag-ui"
@@ -150,7 +150,7 @@ def local_stream(monkeypatch, calls, lost=False):
         return "操作完成"
 
     monkeypatch.setattr(endpoint, "build_run_stream", stream)
-    monkeypatch.setattr("app.services.mcp_provider.invoke_mcp_tool", invoke)
+    monkeypatch.setattr("app.services.mcp.provider.invoke_mcp_tool", invoke)
     monkeypatch.setattr(get_config(), "MCP_FORCE_APPROVAL", False)
     monkeypatch.setattr(get_config(), "MCP_SESSION_ALLOW_ALL", True)
 
@@ -393,7 +393,7 @@ def test_http_rejects_unauthorized_session_grants_without_mutating_approval(tmp_
 def test_revocation_after_model_response_prevents_unapproved_side_effect(tmp_path, monkeypatch):
     """模型前读到的放行若在工具执行前撤销，不得据旧内存集合执行副作用。"""
     from app.models.session import AgentSession
-    from app.services.session_approval import revoke_session_grants
+    from app.services.runtime.session_approval import revoke_session_grants
 
     calls = []
     local_stream(monkeypatch, calls)

@@ -16,7 +16,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from sqlalchemy import func, select
 
-from app.services.run_executor import execute_text_run
+from app.services.runtime.executor import execute_text_run
 from app.models.provider import ProviderConnection
 from app.models.base import shanghai_now
 from tests.ag_ui_helpers import submit_agent_run
@@ -55,7 +55,7 @@ async def list_memories(client, headers):
 
 def test_completed_opted_in_turn_creates_one_grounded_memory(tmp_path):
     """只发布有用户原话依据的长期偏好，重复轮询不重复写入。"""
-    from app.services.memory_extraction import process_next_memory_job
+    from app.services.memory.extraction import process_next_memory_job
 
     async def exercise():
         """用受控供应商输出验证聊天到个人记忆的交付。"""
@@ -85,7 +85,7 @@ def test_worker_extracts_memories_concurrently_and_deduplicates(tmp_path, monkey
     from app.cli import run_worker as worker_module
     from app.core.enums.memory import MemoryExtractionState
     from app.models.memory import MemoryExtractionJob
-    from app.services.memory_extraction import process_next_memory_job
+    from app.services.memory.extraction import process_next_memory_job
 
     async def exercise():
         """通过常驻 Worker 执行真实领取与发布，仅控制模型返回时机。"""
@@ -147,7 +147,7 @@ def test_extraction_sources_filter_runs_and_revoke_inflight(tmp_path):
     """指定来源排除未选对话，变更授权后不发布在途结果。"""
     from app.models.agent import AgentConfig
     from app.models.session import AgentSession
-    from app.services.memory_extraction import process_next_memory_job
+    from app.services.memory.extraction import process_next_memory_job
 
     async def exercise():
         """两个 Agent 通过同一账号提交消息并切换提炼来源。"""
@@ -215,7 +215,7 @@ def test_extraction_over_http_retries_rate_limit(tmp_path):
         pytest.skip("未启动本地 IT-06 模拟供应商")
     url = urlsplit(endpoint)
     assert url.scheme == "http" and url.hostname == "127.0.0.1" and not url.username
-    from app.services.memory_extraction import process_next_memory_job
+    from app.services.memory.extraction import process_next_memory_job
 
     async def exercise():
         """运行正常模型解析和任务领取，在公开 API 核对发布。"""
@@ -243,7 +243,7 @@ def test_extraction_over_http_retries_rate_limit(tmp_path):
 
 def test_relevant_extracted_memory_is_injected_with_a_revocable_reference(tmp_path):
     """另一会话自动获得偏好，删除来源后旧引用不可用。"""
-    from app.services.memory_extraction import process_next_memory_job
+    from app.services.memory.extraction import process_next_memory_job
 
     async def exercise():
         """通过模型输入、Run 使用记录和来源删除验证自动注入。"""
@@ -298,7 +298,7 @@ def test_relevant_extracted_memory_is_injected_with_a_revocable_reference(tmp_pa
 
 def test_clearing_memory_while_extraction_waits_invalidates_the_result(tmp_path):
     """彻底清除后，任何旧的已发送请求及清除前的历史都无法重建记忆。"""
-    from app.services.memory_extraction import process_next_memory_job
+    from app.services.memory.extraction import process_next_memory_job
 
     async def exercise():
         """在正式模型输入边界暂停，再通过公开接口清除。"""
@@ -336,7 +336,7 @@ def test_clearing_memory_while_extraction_waits_invalidates_the_result(tmp_path)
 
 def test_extraction_respects_opt_in_sensitive_input_and_existing_correction(tmp_path):
     """只处理开启后的非敏感原话，后台提炼不得覆盖用户更正。"""
-    from app.services.memory_extraction import process_next_memory_job
+    from app.services.memory.extraction import process_next_memory_job
 
     async def exercise():
         """以时间边界、供应商实收输入和管理结果验证提炼策略。"""
@@ -386,7 +386,7 @@ def test_extraction_respects_opt_in_sensitive_input_and_existing_correction(tmp_
 )
 def test_extraction_judges_preference_semantics_with_original_evidence(tmp_path, text, expected_input, candidates, expected_fact):
     """验证片段、模型空结果和逐字证据校验在真实任务流程生效。"""
-    from app.services.memory_extraction import process_next_memory_job
+    from app.services.memory.extraction import process_next_memory_job
 
     async def exercise():
         """从完成对话一直验证到公开记忆列表。"""
@@ -418,7 +418,7 @@ def test_extraction_judges_preference_semantics_with_original_evidence(tmp_path,
 
 def test_interrupted_worker_releases_job_to_next_worker_after_lease(tmp_path, monkeypatch):
     """宕机后可以重新领取任务，运行中的租约阻止重复投递。"""
-    from app.services import memory_extraction
+    import app.services.memory.extraction as memory_extraction
 
     async def exercise():
         """暂停第一个供应商请求，模拟进程中断及租约到期。"""

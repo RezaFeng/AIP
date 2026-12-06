@@ -28,9 +28,9 @@ from app.models.knowledge import KnowledgeChunk, KnowledgeDocumentVersion, Knowl
 from app.models.provider import ProviderConnection
 from app.models.provider import ProviderRetryCooldown
 from app.models.tool import ToolExecutionLease
-from app.services import knowledge_jobs
-from app.services.embedding_adapter import EmbeddingResult
-from app.services.knowledge_jobs import process_next_knowledge_job
+import app.services.knowledge.jobs as knowledge_jobs
+from app.services.providers.embedding_adapter import EmbeddingResult
+from app.services.knowledge.jobs import process_next_knowledge_job
 from tests.test_knowledge import _create_kb, _drain, _search, _seed_models, _upload
 from tests.test_m51_governance import _database, _http_platform
 
@@ -348,7 +348,7 @@ def test_revision_upload_limit_and_embedding_probe_permissions(tmp_path, monkeyp
     from app.models.auth import Admin
     from app.models.artifact import Artifact
     from app.models.provider import ModelCatalog
-    from app.services.knowledge_parser import KnowledgeProcessingError
+    from app.services.knowledge.parser import KnowledgeProcessingError
 
     monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
 

@@ -16,7 +16,7 @@ from app.models.auth import Admin
 from app.schemas.agent import AgentCreateIn, AgentShareIn, AgentUpdateIn
 from app.schemas.mcp_connection import AgentToolUpgradeIn
 from app.schemas.runtime_limits import RuntimeLimitsOut
-from app.services.agent_service import (
+from app.services.agents.service import (
     apply_agent_tool_upgrades,
     create_agent_config,
     delete_agent_config,
@@ -32,7 +32,7 @@ from app.services.agent_service import (
     serialize_agent,
     update_agent_config,
 )
-from app.services.artifact_store import MAX_FILES
+from app.services.artifacts.store import MAX_FILES
 
 router = APIRouter(prefix="/agents", tags=["agents"])
 

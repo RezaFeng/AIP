@@ -14,7 +14,8 @@ from app.models.run import AgentRun
 from app.models.session import AgentSession
 from app.models.agent import AgentShare
 from app.models.workspace import WorkspaceDispatch, WorkspaceThread
-from app.services import workspace_coordination, workspace_handoff
+import app.services.workspace.coordination as workspace_coordination
+import app.services.workspace.handoff as workspace_handoff
 from tests.test_ag_ui import environment
 
 

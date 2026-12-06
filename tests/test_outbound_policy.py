@@ -16,8 +16,8 @@ from app.db.session import get_db_session
 from app.main import app
 from app.models.auth import Admin
 from app.models.base import Base
-from app.services import mcp_connections
-from app.services.outbound_policy import McpEndpointDenied, async_resolve_mcp_endpoint, resolve_mcp_endpoint
+import app.services.mcp.connections as mcp_connections
+from app.services.providers.outbound_policy import McpEndpointDenied, async_resolve_mcp_endpoint, resolve_mcp_endpoint
 
 
 def test_outbound_policy_blocks_private_unless_approved(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -25,7 +25,7 @@ def test_outbound_policy_blocks_private_unless_approved(monkeypatch: pytest.Monk
     config = get_config()
     monkeypatch.setattr(config, "MCP_PRIVATE_ENDPOINTS", {})
     monkeypatch.setattr(
-        "app.services.outbound_policy.socket.getaddrinfo",
+        "app.services.providers.outbound_policy.socket.getaddrinfo",
         lambda host, port, type=0: [(0, 0, 0, "", ("169.254.169.254", port))],
     )
     with pytest.raises(McpEndpointDenied):
@@ -33,7 +33,7 @@ def test_outbound_policy_blocks_private_unless_approved(monkeypatch: pytest.Monk
 
     monkeypatch.setattr(config, "MCP_PRIVATE_ENDPOINTS", {"https://internal.example/mcp": ["10.1.2.3"]})
     monkeypatch.setattr(
-        "app.services.outbound_policy.socket.getaddrinfo",
+        "app.services.providers.outbound_policy.socket.getaddrinfo",
         lambda host, port, type=0: [(0, 0, 0, "", ("10.1.2.3", port))],
     )
     mcp_settings = config.to_mcp_settings()
@@ -60,7 +60,7 @@ def test_mcp_connection_api_resolves_dns_once_async_before_lock(tmp_path: Path, 
         return await original_owned(db, connection_id, owner_id, lock=lock)
 
     monkeypatch.setattr(get_config(), "CREDENTIAL_ENCRYPTION_KEY", Fernet.generate_key().decode())
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", fake_resolve)
+    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", fake_resolve)
     monkeypatch.setattr("app.api.v1.mcp_connections.owned_connection", tracked_owned)
 
     async def exercise() -> None:
@@ -125,7 +125,7 @@ def test_credentials_for_reuses_prebuilt_config_without_re_resolving(monkeypatch
         return "93.184.216.34"
 
     monkeypatch.setattr(get_config(), "CREDENTIAL_ENCRYPTION_KEY", Fernet.generate_key().decode())
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", counting_validate)
+    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", counting_validate)
     payload = {
         "transport": "streamable_http",
         "url": "https://mcp.example.com/mcp",

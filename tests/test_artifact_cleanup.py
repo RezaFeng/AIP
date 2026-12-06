@@ -36,7 +36,7 @@ from app.models.auth import AuditEvent
 from app.models.base import Base, shanghai_now
 from app.models.knowledge import KnowledgeDocumentVersion
 from app.models.run import RunArtifactRead
-from app.services import artifact_cleanup
+import app.services.artifacts.cleanup as artifact_cleanup
 
 BASE = "/api/v1/artifacts/dev-files"
 

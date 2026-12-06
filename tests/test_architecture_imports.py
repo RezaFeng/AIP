@@ -57,10 +57,10 @@ def test_run_core_never_imports_workspace_modules() -> None:
         "app.services.workspace",
         "app.models.workspace",
     )
-    for filename in ("run_manager.py", "run_dispatcher.py"):
-        path = APP_ROOT / "services" / filename
+    for rel_path in ("runtime/manager.py", "runtime/dispatcher.py"):
+        path = APP_ROOT / "services" / rel_path
         hits = [
-            f"{filename}:{lineno} -> {mod}"
+            f"{rel_path}:{lineno} -> {mod}"
             for lineno, mod in _imported_modules(path)
             if any(mod == prefix or mod.startswith(prefix) for prefix in forbidden)
         ]
@@ -250,3 +250,89 @@ def test_no_module_level_get_config_in_services_or_api() -> None:
             for lineno in sorted(lines):
                 violations.append(f"{rel}:{lineno}")
     assert not violations, "模块顶层存在 get_config() 调用:\n" + "\n".join(violations)
+
+
+def _assert_empty_init(init_path: Path) -> None:
+    """断言包的 __init__.py 仅允许文档字符串，禁止任何可运行或重导出语句。"""
+    assert init_path.is_file(), f"缺少 __init__.py: {init_path}"
+    init_tree = ast.parse(init_path.read_text(encoding="utf-8"), filename=str(init_path))
+    non_doc = [
+        node
+        for node in init_tree.body
+        if not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str))
+    ]
+    assert not non_doc, f"{init_path.relative_to(APP_ROOT.parent)} 必须保持为空且禁止桶式重导出"
+
+
+def test_services_organized_into_domain_subpackages() -> None:
+    """服务层必须按已登记业务域分包，禁止平铺散落与桶式重导出。"""
+    allowed_domains = {
+        "agents",
+        "artifacts",
+        "knowledge",
+        "mcp",
+        "memory",
+        "providers",
+        "runtime",
+        "skills",
+        "tools",
+        "workspace",
+    }
+    services_dir = APP_ROOT / "services"
+    _assert_empty_init(services_dir / "__init__.py")
+    loose_files = [p.name for p in sorted(services_dir.glob("*.py")) if p.name != "__init__.py"]
+    assert not loose_files, f"app/services/ 根目录禁止平铺业务文件: {loose_files}"
+
+    subdirs = {p.name for p in services_dir.iterdir() if p.is_dir() and p.name != "__pycache__"}
+    assert subdirs == allowed_domains, f"app/services/ 子包集合与登记域不一致: {subdirs ^ allowed_domains}"
+
+    for domain in sorted(allowed_domains):
+        dom_dir = services_dir / domain
+        _assert_empty_init(dom_dir / "__init__.py")
+        nested = [p.name for p in dom_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
+        assert not nested, f"app/services/{domain}/ 不允许更深层嵌套子包: {nested}"
+
+    bare_targets = {"app.services", *(f"app.services.{dom}" for dom in allowed_domains)}
+    violations: list[str] = []
+    for path in sorted(APP_ROOT.rglob("*.py")):
+        rel = path.relative_to(APP_ROOT.parent)
+        for lineno, module_name in _imported_modules(path):
+            if module_name in bare_targets:
+                violations.append(f"{rel}:{lineno} -> {module_name}")
+    assert not violations, "禁止直接导入服务包本身，必须导入具体模块:\n" + "\n".join(violations)
+
+
+def test_models_api_schemas_stay_flat_and_isolated() -> None:
+    """models/api.v1/schemas 保持单层扁平组织；ORM 模型模块除 base 外禁止互相引用。"""
+    for rel_dir in ("models", "api/v1", "schemas"):
+        target = APP_ROOT / rel_dir
+        nested = [p.name for p in target.iterdir() if p.is_dir() and p.name != "__pycache__"]
+        assert not nested, f"app/{rel_dir}/ 须保持单层扁平，禁止子包: {nested}"
+
+    violations: list[str] = []
+    for path in sorted((APP_ROOT / "models").glob("*.py")):
+        if path.name in ("__init__.py", "base.py"):
+            continue
+        for lineno, module_name in _imported_modules(path):
+            if module_name.startswith("app.models.") and module_name != "app.models.base":
+                violations.append(f"{path.name}:{lineno} -> {module_name}")
+    assert not violations, "app/models 模块之间除 base 外禁止相互导入:\n" + "\n".join(violations)
+
+
+def test_domain_internal_boundaries() -> None:
+    """内部解析器、适配器与底层探测实现禁止跨业务域直接导入。"""
+    internal_rules = (
+        ("knowledge", {"app.services.knowledge.pdf", "app.services.knowledge.html", "app.services.knowledge.tables", "app.services.knowledge.sources"}),
+        ("mcp", {"app.services.mcp.sdk_adapter", "app.services.mcp.stdio"}),
+        ("providers", {"app.services.providers.bedrock_probe", "app.services.providers.probe_retry"}),
+    )
+    violations: list[str] = []
+    for path in sorted(APP_ROOT.rglob("*.py")):
+        rel = path.relative_to(APP_ROOT.parent)
+        parts = rel.parts
+        owner_domain = parts[2] if len(parts) >= 4 and parts[1] == "services" else None
+        for lineno, module_name in _imported_modules(path):
+            for allowed_domain, protected in internal_rules:
+                if owner_domain != allowed_domain and module_name in protected:
+                    violations.append(f"{rel}:{lineno} -> {module_name}")
+    assert not violations, "发现跨业务域越界导入内部实现模块:\n" + "\n".join(violations)

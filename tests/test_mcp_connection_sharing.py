@@ -30,9 +30,9 @@ from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.skill import AgentSkill, Skill, SkillVersion
 from app.models.tool import AgentTool, RunTool
-from app.services.session_models import requires_tools
-from app.services.run_manager import create_run
-from app.services.user_tools import load_run_tools, snapshot_run_tools
+from app.services.runtime.session_models import requires_tools
+from app.services.runtime.manager import create_run
+from app.services.tools.user_tools import load_run_tools, snapshot_run_tools
 
 
 @pytest.mark.parametrize("transport", ["streamable_http", "stdio"])
@@ -50,7 +50,7 @@ def test_connection_selection_sharing_revocation_and_upgrade(tmp_path: Path, mon
             },
         },
     )
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
+    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
     definitions = [
         {
             "name": f"search_{index}",

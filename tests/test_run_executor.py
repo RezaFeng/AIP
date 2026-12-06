@@ -49,19 +49,19 @@ from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.skill import RunSkill, Skill, SkillVersion
 from app.cli import run_worker as run_worker_module
-from app.services import code_execution_tool as code_execution_tool_module
-from app.services import run_executor as run_executor_module
-from app.services import worker_tools as worker_tools_module
-from app.services.artifact_store import prune_artifacts, save_upload
-from app.services.code_sandbox import CodeOutputFile
+import app.services.tools.code_execution as code_execution_tool_module
+import app.services.runtime.executor as run_executor_module
+import app.services.tools.worker_tools as worker_tools_module
+from app.services.artifacts.store import prune_artifacts, save_upload
+from app.services.tools.code_sandbox import CodeOutputFile
 from tests.artifact_fixtures import StaticCodeSandbox, build_docx_bytes, build_pdf_bytes, build_pptx_bytes, build_xlsx_bytes
-from app.services.message_attachments import load_message_artifacts
-from app.services.run_dispatcher import dispatch_next_run, dispatch_run
-from app.services.run_execution_context import RunBudgets, RunContext
+from app.services.artifacts.message_attachments import load_message_artifacts
+from app.services.runtime.dispatcher import dispatch_next_run, dispatch_run
+from app.services.runtime.execution_context import RunBudgets, RunContext
 from app.core.enums.run import InterruptKind
-from app.services.run_executor import AuthorizedToolsMiddleware, execute_text_run
-from app.services.run_interrupts import extract_graph_interrupt, resolve_interrupt
-from app.services.run_manager import (
+from app.services.runtime.executor import AuthorizedToolsMiddleware, execute_text_run
+from app.services.runtime.interrupts import extract_graph_interrupt, resolve_interrupt
+from app.services.runtime.manager import (
     RunConflictError,
     RunNotFoundError,
     claim_run,
@@ -75,9 +75,9 @@ from app.services.run_manager import (
     request_cancel,
     timeout_run,
 )
-from app.services.run_reconciler import reconcile_expired_runs
-from app.services.runtime_checkpoint import open_async_checkpointer, open_async_sqlite_checkpointer
-from app.services.skills import validate_package
+from app.services.runtime.reconciler import reconcile_expired_runs
+from app.services.runtime.checkpoint import open_async_checkpointer, open_async_sqlite_checkpointer
+from app.services.skills.service import validate_package
 
 
 class ScriptedModel(FakeMessagesListChatModel):
@@ -3120,7 +3120,7 @@ def test_worker_lists_owned_text_artifacts_without_approval(tmp_path: Path, monk
         """在隔离环境执行异步场景：文件列表只提供元数据，仍计入工具预算并记录脱敏事件。"""
         from app.models.run import AgentMessageAttachment
         from app.models.run import AgentRunMessage
-        from app.services import session_files as session_files_module
+        import app.services.runtime.session_files as session_files_module
 
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'artifact-list.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -4279,7 +4279,7 @@ def test_model_call_diagnostics_after_successful_tools(tmp_path: Path, monkeypat
 
     monkeypatch.setattr(get_config(), "AGENT_MODEL_CONNECTION_MAX_RETRIES", 0)
     records = []
-    sink = logger.add(records.append, filter=lambda record: record["name"] == "app.services.run_executor")
+    sink = logger.add(records.append, filter=lambda record: record["name"] == "app.services.runtime.executor")
 
     class ReviewModel(ScriptedModel):
         """先返回三次只读调用，再模拟校验后下一次模型长时间未返回。"""
@@ -4481,7 +4481,7 @@ def test_parallel_tools_are_scheduled_within_capacity(
 def test_external_tool_capacity_failure_is_finalized(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """其他运行占满资源时应直接保存明确故障，不能让未知故障码抛异常后等待租约过期。"""
     from app.core.enums.tool import ToolLeaseKind
-    from app.services.tool_execution import acquire_tool_slot, release_tool_slot
+    from app.services.tools.execution import acquire_tool_slot, release_tool_slot
 
     monkeypatch.setattr(get_config(), "TOOL_CALL_GLOBAL_LIMIT", 1)
 

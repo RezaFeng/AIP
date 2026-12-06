@@ -23,8 +23,8 @@ from app.models.session import AgentSession
 from app.models.agent import AgentShare
 from app.models.base import shanghai_now
 from app.models.workspace import WorkspaceDispatch, WorkspaceThread
-from app.services.run_manager import append_model_attempt, claim_run, complete_run, reserve_model_call
-from app.services.workspace_handoff import workspace_handoff_text
+from app.services.runtime.manager import append_model_attempt, claim_run, complete_run, reserve_model_call
+from app.services.workspace.handoff import workspace_handoff_text
 from tests.test_ag_ui import environment
 
 

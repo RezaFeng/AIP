@@ -20,8 +20,9 @@ from sqlalchemy import select
 from app.core.config import get_config
 from app.core.enums.knowledge import KnowledgeFailure, KnowledgeJobState, KnowledgePdfExtraction
 from app.models.knowledge import KnowledgeChunk, KnowledgeDocumentVersion, KnowledgeJob
-from app.services import knowledge_enrichment, knowledge_pdf
-from app.services.knowledge_parser import KnowledgeProcessingError, chunk_knowledge, parse_knowledge, parse_knowledge_isolated, render_pdf_page_isolated
+import app.services.knowledge.enrichment as knowledge_enrichment
+import app.services.knowledge.pdf as knowledge_pdf
+from app.services.knowledge.parser import KnowledgeProcessingError, chunk_knowledge, parse_knowledge, parse_knowledge_isolated, render_pdf_page_isolated
 from scripts.generate_knowledge_pdf_fixtures import make_pdf_fixture
 from tests.test_knowledge import _create_kb, _drain, _search, _upload
 from tests.test_knowledge_processing import TableExplanationModel, _configure_model
@@ -207,7 +208,7 @@ def test_pdf_http_preview_cache_options_and_revocation(tmp_path, monkeypatch) ->
                 """相同指纹重建应使用解析缓存，不再次调用解析器。"""
                 raise AssertionError("缓存重建不应重新解析")
 
-            from app.services import knowledge_jobs
+            import app.services.knowledge.jobs as knowledge_jobs
 
             original = knowledge_jobs.parse_knowledge_isolated
             monkeypatch.setattr(knowledge_jobs, "parse_knowledge_isolated", forbidden)
@@ -439,7 +440,7 @@ def test_pdf_small_image_page_is_not_silently_skipped(monkeypatch) -> None:
 @pytest.mark.parametrize("interruption", ["cancel", "timeout"])
 def test_pdf_parser_interruption_removes_private_temp_and_children(tmp_path, monkeypatch, interruption: str) -> None:
     """取消和超时终止解析进程与模拟 OCR 子进程，并删除中间图片目录。"""
-    from app.services import knowledge_parser
+    import app.services.knowledge.parser as knowledge_parser
 
     marker = tmp_path / "process.json"
     script = tmp_path / "parser.py"
@@ -502,7 +503,7 @@ def test_pdf_failed_reparse_does_not_change_published_metadata(tmp_path, monkeyp
     """重建更新了解析缓存后失败，活动代的逐页摘要和证据仍属于原已发布结果。"""
     from dataclasses import replace
 
-    from app.services import knowledge_jobs
+    import app.services.knowledge.jobs as knowledge_jobs
 
     monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
     original_parse = knowledge_jobs.parse_knowledge_isolated

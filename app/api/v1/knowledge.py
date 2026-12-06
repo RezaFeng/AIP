@@ -38,11 +38,11 @@ from app.models.knowledge import (
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.schemas.knowledge import KnowledgeCreateIn, KnowledgeRevisionIn, KnowledgeSearchIn, KnowledgeShareIn, KnowledgeUpdateIn
-from app.services.agent_access import can_access_run_agent
-from app.services.artifact_store import ArtifactValidationError, artifact_read_max_bytes, artifact_root, enforce_owner_quota, save_upload
-from app.services.embedding_adapter import embed_texts, embedding_identity, load_embedding_model
-from app.services.identity import audit
-from app.services.knowledge import (
+from app.services.agents.access import can_access_run_agent
+from app.services.artifacts.store import ArtifactValidationError, artifact_read_max_bytes, artifact_root, enforce_owner_quota, save_upload
+from app.services.providers.embedding_adapter import embed_texts, embedding_identity, load_embedding_model
+from app.services.agents.identity import audit
+from app.services.knowledge.service import (
     TERMINAL_KNOWLEDGE_JOBS,
     cancel_knowledge_runs,
     enqueue_knowledge_index,
@@ -54,14 +54,14 @@ from app.services.knowledge import (
     search_knowledge,
     validate_knowledge_configuration,
 )
-from app.services.knowledge_jobs import KNOWLEDGE_MAX_ATTEMPTS
-from app.services.knowledge_parser import KnowledgeProcessingError, render_pdf_page_isolated
+from app.services.knowledge.jobs import KNOWLEDGE_MAX_ATTEMPTS
+from app.services.knowledge.parser import KnowledgeProcessingError, render_pdf_page_isolated
 from app.schemas.knowledge import KnowledgeDocumentOptions
 from pydantic import ValidationError
-from app.services.knowledge_formats import ROUTED_MEDIA_TYPES
-from app.services.private_blob_store import delete_blob, read_blob
-from app.services.run_manager import RunNotFoundError, get_owned_run
-from app.services.tool_execution import ToolCapacityError, tool_execution_slot
+from app.services.knowledge.formats import ROUTED_MEDIA_TYPES
+from app.services.artifacts.private_blob_store import delete_blob, read_blob
+from app.services.runtime.manager import RunNotFoundError, get_owned_run
+from app.services.tools.execution import ToolCapacityError, tool_execution_slot
 
 router = APIRouter(prefix="/knowledge-bases", tags=["knowledge"])
 embedding_router = APIRouter(prefix="/models", tags=["models"])

@@ -49,30 +49,30 @@ if __name__ == "__main__" and not {"-h", "--help"}.intersection(sys.argv[1:]):
 
 from app.db.session import AsyncSessionLocal, close_db
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
-from app.services.artifact_store import artifact_root, prune_artifacts, publish_pending_answers
+from app.services.artifacts.store import artifact_root, prune_artifacts, publish_pending_answers
 from app.models.run import AgentRun
-from app.services.run_dispatcher import DatabaseRunQueue, RunQueue, dispatch_next_run, dispatch_run
-from app.services.run_executor import ToolResolver
-from app.services.workspace_coordination import coordinate_workspace_turn
-from app.services.workspace_cleanup import prune_deleted_workspace_data
-from app.services.run_manager import expire_interrupts, expire_queued_runs, recover_expired_runs
-from app.services.run_reconciler import reconcile_expired_runs
-from app.services.runtime_checkpoint import open_async_checkpointer
-from app.services.worker_monitor import WORKER_STALE_SECONDS, prune_worker_heartbeats, register_worker, stop_worker, touch_worker
-from app.services.worker_tools import make_worker_tool_resolver
-from app.services.ag_ui_projection import register_ag_ui_delivery_hook
-from app.services.workspace_hooks import register_workspace_run_hooks
+from app.services.runtime.dispatcher import DatabaseRunQueue, RunQueue, dispatch_next_run, dispatch_run
+from app.services.runtime.executor import ToolResolver
+from app.services.workspace.coordination import coordinate_workspace_turn
+from app.services.workspace.cleanup import prune_deleted_workspace_data
+from app.services.runtime.manager import expire_interrupts, expire_queued_runs, recover_expired_runs
+from app.services.runtime.reconciler import reconcile_expired_runs
+from app.services.runtime.checkpoint import open_async_checkpointer
+from app.services.runtime.worker_monitor import WORKER_STALE_SECONDS, prune_worker_heartbeats, register_worker, stop_worker, touch_worker
+from app.services.tools.worker_tools import make_worker_tool_resolver
+from app.services.runtime.ag_ui_projection import register_ag_ui_delivery_hook
+from app.services.workspace.hooks import register_workspace_run_hooks
 
 register_workspace_run_hooks()
 register_ag_ui_delivery_hook()
-from app.services.mcp_provider import McpToolProvider
-from app.services.mcp_sessions import RunMcpSessions, expire_mcp_owners, maintain_abandoned_sessions, cleanup_abandoned_sessions
-from app.services.tool_environments import prepare_next_tool_environment
-from app.services.tool_resources import prune_tool_resources
-from app.services.knowledge_jobs import process_next_knowledge_job, prune_deleted_knowledge_blobs
-from app.services.memory_embeddings import process_next_memory_embedding
-from app.services.memory_extraction import process_next_memory_job, prune_memory_job_metadata
-from app.services.personal_memory import prune_inactive_memories
+from app.services.mcp.provider import McpToolProvider
+from app.services.mcp.sessions import RunMcpSessions, expire_mcp_owners, maintain_abandoned_sessions, cleanup_abandoned_sessions
+from app.services.tools.environments import prepare_next_tool_environment
+from app.services.tools.resources import prune_tool_resources
+from app.services.knowledge.jobs import process_next_knowledge_job, prune_deleted_knowledge_blobs
+from app.services.memory.embeddings import process_next_memory_embedding
+from app.services.memory.extraction import process_next_memory_job, prune_memory_job_metadata
+from app.services.memory.service import prune_inactive_memories
 
 HEARTBEAT_PRUNE_INTERVAL_SECONDS = 3600
 

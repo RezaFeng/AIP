@@ -43,14 +43,15 @@ from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.tool import ToolExecutionLease
 from app.schemas.knowledge import KnowledgeSearchIn
-from app.services import knowledge as knowledge_service, knowledge_jobs
-from app.services.embedding_adapter import EmbeddingResult, embed_texts, normalize_vectors
-from app.services.knowledge import read_knowledge_citation, search_knowledge
-from app.services.knowledge_jobs import process_next_knowledge_job, prune_deleted_knowledge_blobs
-from app.services.knowledge_parser import KnowledgeProcessingError, chunk_knowledge, parse_knowledge, parse_knowledge_isolated
-from app.services.run_executor import execute_text_run
-from app.services.run_manager import claim_run, fail_run
-from app.services.worker_tools import make_worker_tool_resolver
+import app.services.knowledge.service as knowledge_service
+import app.services.knowledge.jobs as knowledge_jobs
+from app.services.providers.embedding_adapter import EmbeddingResult, embed_texts, normalize_vectors
+from app.services.knowledge.service import read_knowledge_citation, search_knowledge
+from app.services.knowledge.jobs import process_next_knowledge_job, prune_deleted_knowledge_blobs
+from app.services.knowledge.parser import KnowledgeProcessingError, chunk_knowledge, parse_knowledge, parse_knowledge_isolated
+from app.services.runtime.executor import execute_text_run
+from app.services.runtime.manager import claim_run, fail_run
+from app.services.tools.worker_tools import make_worker_tool_resolver
 from tests.test_m51_governance import _database, _http_platform
 
 EVALUATION = json.loads((Path(__file__).parent / "fixtures" / "m6_retrieval.json").read_text())
@@ -540,7 +541,7 @@ def test_agent_shared_permissions_run_snapshot_and_retrieval_audit(tmp_path, mon
                 tools, _ = await make_worker_tool_resolver(sessions)(db, run)
                 assert "search_knowledge_base" not in {tool.name for tool in tools}
                 assert not (await db.scalars(select(RunKnowledgeBase).where(RunKnowledgeBase.run_id == run_id))).all()
-            from app.services.run_manager import fail_run
+            from app.services.runtime.manager import fail_run
 
             async with sessions.begin() as db:
                 await fail_run(db, run_id, run.lease_token, "runtime_error")

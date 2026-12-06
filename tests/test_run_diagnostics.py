@@ -21,8 +21,8 @@ from app.core.enums.run import RunState
 from app.models.run import AgentRun
 from app.models.run import AgentRunEvent
 from app.models.base import Base, shanghai_datetime, shanghai_now
-from app.services.run_diagnostics import ACTIVE_EVENT_LIMIT, read_run_diagnostics
-from app.services.run_manager import (
+from app.services.runtime.diagnostics import ACTIVE_EVENT_LIMIT, read_run_diagnostics
+from app.services.runtime.manager import (
     acknowledge_cancel,
     append_model_attempt,
     append_tool_event,
@@ -34,8 +34,8 @@ from app.services.run_manager import (
     resume_interrupted_run,
 )
 from app.core.enums.run import InterruptKind
-from app.services.run_interrupts import persist_interrupt, resolve_interrupt
-from app.services.worker_monitor import inspect_worker_status, register_worker
+from app.services.runtime.interrupts import persist_interrupt, resolve_interrupt
+from app.services.runtime.worker_monitor import inspect_worker_status, register_worker
 
 
 def test_run_diagnostics_phases(tmp_path: Path) -> None:

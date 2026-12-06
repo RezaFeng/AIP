@@ -27,11 +27,11 @@ from app.models.base import Base
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.tool import AgentTool, RunTool, UserTool, UserToolVersion
-from app.services.mcp_auth import assemble_headers, auth_config, http_credentials, normalize_headers
+from app.services.mcp.auth import assemble_headers, auth_config, http_credentials, normalize_headers
 from app.core.credentials import decrypt_credentials
-from app.services.run_manager import create_run
-from app.services.tool_definitions import model_tool_name
-from app.services.user_tools import snapshot_run_tools
+from app.services.runtime.manager import create_run
+from app.services.tools.definitions import model_tool_name
+from app.services.tools.user_tools import snapshot_run_tools
 
 SCHEMA = {
     "type": "object",
@@ -200,7 +200,7 @@ def test_mcp_official_protocol_shares_auth_for_discovery_and_call(monkeypatch, m
     from mcp.server.fastmcp import FastMCP
     from mcp.server.transport_security import TransportSecuritySettings
     from mcp.types import ToolAnnotations
-    from app.services import mcp_tools
+    import app.services.mcp.tools as mcp_tools
 
     monkeypatch.setattr(get_config(), "CREDENTIAL_ENCRYPTION_KEY", Fernet.generate_key().decode())
     server = FastMCP("headers", stateless_http=True, json_response=True, transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
@@ -236,7 +236,7 @@ def test_mcp_official_protocol_shares_auth_for_discovery_and_call(monkeypatch, m
         self.transport = httpx.ASGITransport(app=observe)
 
     monkeypatch.setattr(mcp_tools._PinnedMcpTransport, "__init__", transport)
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
+    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
     data = {
         "auth_type": mode,
         "api_key_header": "X-Custom-Key",
@@ -290,7 +290,7 @@ def test_mcp_official_protocol_shares_auth_for_discovery_and_call(monkeypatch, m
 def test_sync_publish_upgrade_idempotency_and_revocation(tmp_path: Path, monkeypatch) -> None:
     """实际接口贯穿差异、部分发布、重试、Agent 选择升级、租户撤销与旧快照。"""
     monkeypatch.setattr(get_config(), "CREDENTIAL_ENCRYPTION_KEY", Fernet.generate_key().decode())
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
+    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
     definitions = [remote("search"), remote("unknown", read=None)]
     discoveries = []
 

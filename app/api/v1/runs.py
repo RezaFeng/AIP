@@ -35,12 +35,12 @@ from app.schemas.run import (
     WorkerStatusResponse,
 )
 from app.schemas.personal_memory import MemoryRetrievalResponse
-from app.services.ag_ui_projection import load_projection
-from app.services.memory_retrieval import list_memory_retrievals
-from app.services.message_attachments import load_message_artifacts, load_message_attachments
-from app.services.run_event_stream import notify_run_event
-from app.services.run_interrupts import interrupt_output
-from app.services.run_manager import (
+from app.services.runtime.ag_ui_projection import load_projection
+from app.services.memory.retrieval import list_memory_retrievals
+from app.services.artifacts.message_attachments import load_message_artifacts, load_message_attachments
+from app.services.runtime.event_stream import notify_run_event
+from app.services.runtime.interrupts import interrupt_output
+from app.services.runtime.manager import (
     RunConflictError,
     RunNotFoundError,
     get_event_seq,
@@ -49,12 +49,12 @@ from app.services.run_manager import (
     get_owned_run,
     request_cancel,
 )
-from app.services.session_runs import build_run_stream, get_authorized_run
-from app.services.worker_monitor import inspect_worker_status
-from app.services.run_calls import load_run_calls
-from app.services.run_model_calls import list_run_model_calls
-from app.services.platform_runs import list_platform_runs
-from app.services.run_diagnostics import read_run_diagnostics
+from app.services.runtime.session_runs import build_run_stream, get_authorized_run
+from app.services.runtime.worker_monitor import inspect_worker_status
+from app.services.runtime.calls import load_run_calls
+from app.services.runtime.model_calls import list_run_model_calls
+from app.services.runtime.platform_runs import list_platform_runs
+from app.services.runtime.diagnostics import read_run_diagnostics
 
 router = APIRouter(prefix="/runs", tags=["runs"])
 

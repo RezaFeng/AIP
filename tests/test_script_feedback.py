@@ -24,12 +24,12 @@ from app.models.agent import AgentConfig
 from app.models.run import AgentRunEvent
 from app.models.base import Base
 from app.models.tool import AgentTool, ToolInvocation, UserTool, UserToolVersion
-from app.services import worker_tools
-from app.services.run_executor import execute_text_run
-from app.services.run_manager import create_run
-from app.services.script_sandbox import run_script
-from app.services.tool_environments import docker_output
-from app.services.user_tools import snapshot_run_tools
+import app.services.tools.worker_tools as worker_tools
+from app.services.runtime.executor import execute_text_run
+from app.services.runtime.manager import create_run
+from app.services.tools.script_sandbox import run_script
+from app.services.tools.environments import docker_output
+from app.services.tools.user_tools import snapshot_run_tools
 
 SOURCE = """import json, sys
 payload = json.load(sys.stdin)

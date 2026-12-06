@@ -35,15 +35,15 @@ from app.models.run import AgentRunEvent
 from app.models.base import Base
 from app.models.mcp import McpConnection
 from app.models.tool import RunTool, UserTool, UserToolVersion
-from app.services import mcp_tools
-from app.services.ag_ui_projection import load_projection
-from app.services.mcp_sdk_adapter import CancellableClientSession, ManagedMcpSession
-from app.services.mcp_sync import connection_preview
-from app.services.run_executor import execute_text_run
-from app.services.run_manager import create_run
-from app.services.tool_arguments import MCPReadToolError
-from app.services.tool_delivery import ToolNotSentError
-from app.services.worker_tools import make_worker_tool_resolver
+import app.services.mcp.tools as mcp_tools
+from app.services.runtime.ag_ui_projection import load_projection
+from app.services.mcp.sdk_adapter import CancellableClientSession, ManagedMcpSession
+from app.services.mcp.sync import connection_preview
+from app.services.runtime.executor import execute_text_run
+from app.services.runtime.manager import create_run
+from app.services.tools.arguments import MCPReadToolError
+from app.services.tools.delivery import ToolNotSentError
+from app.services.tools.worker_tools import make_worker_tool_resolver
 
 
 def test_run_mcp_session_lease_model_and_087_migration_roundtrip(tmp_path: Path) -> None:
@@ -221,7 +221,7 @@ def test_mcp_list_changed_notification_invalidates_cached_tools_end_to_end(monke
 def test_mcp_output_schema_discovery_persistence_validation_and_delivery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """发现阶段提取并持久化 outputSchema；调用后按契约校验 structuredContent 并区分读写错误处理。"""
     import httpx
-    from app.services.mcp_tools import _PinnedMcpTransport
+    from app.services.mcp.tools import _PinnedMcpTransport
 
     class StructuredReply(BaseModel):
         status: str
@@ -240,7 +240,7 @@ def test_mcp_output_schema_discovery_persistence_validation_and_delivery(tmp_pat
         return StructuredReply(status="paid", count=2)
 
     application = server.streamable_http_app()
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
+    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
 
     def init_transport(self, host, address, *, scheme="https", port=None, **_kwargs):
         self.host = host
@@ -430,10 +430,10 @@ def test_mcp_progress_callback_throttles_sanitizes_emits_ag_ui_and_preserves_dea
         return "unreachable"
 
     import httpx
-    from app.services.mcp_tools import _PinnedMcpTransport
+    from app.services.mcp.tools import _PinnedMcpTransport
 
     application = server.streamable_http_app()
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
+    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
 
     def init_transport(self, host, address, *, scheme="https", port=None, **_kwargs):
         self.host = host

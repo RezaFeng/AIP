@@ -20,9 +20,10 @@ from app.models.artifact import Artifact
 from app.models.knowledge import KnowledgeBase, KnowledgeDocument, KnowledgeDocumentVersion, KnowledgeIndex, KnowledgeJob
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
-from app.services import knowledge as knowledge_service, knowledge_jobs
-from app.services.embedding_adapter import EmbeddingResult
-from app.services.knowledge_jobs import process_next_knowledge_job, prune_deleted_knowledge_blobs
+import app.services.knowledge.service as knowledge_service
+import app.services.knowledge.jobs as knowledge_jobs
+from app.services.providers.embedding_adapter import EmbeddingResult
+from app.services.knowledge.jobs import process_next_knowledge_job, prune_deleted_knowledge_blobs
 from tests.test_knowledge import _create_kb, _drain, _search, _seed_models, _upload
 from tests.test_m51_governance import _database, _http_platform
 

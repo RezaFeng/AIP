@@ -16,9 +16,10 @@ from app.models.agent import AgentConfig
 from app.models.agent import AgentShare
 from app.models.auth import AuthSession
 from app.models.workspace import WorkspaceThread, WorkspaceThreadEvent
-from app.services import workspace_coordination, workspace_routing
-from app.services.run_executor import execute_text_run
-from app.services.worker_tools import make_worker_tool_resolver
+import app.services.workspace.coordination as workspace_coordination
+import app.services.workspace.routing as workspace_routing
+from app.services.runtime.executor import execute_text_run
+from app.services.tools.worker_tools import make_worker_tool_resolver
 from tests.test_ag_ui import environment
 from tests.test_knowledge import KnowledgeModel
 
@@ -136,7 +137,7 @@ def test_workspace_stream_multiplexes_runs_and_replays_by_cursor(tmp_path, monke
         async def ainvoke(self, _messages):
             return AIMessage(content='{"synthesis":"综合完成。","citations":["S1-1"]}')
 
-    monkeypatch.setattr("app.services.workspace_threads.plan_workspace_tasks", plan)
+    monkeypatch.setattr("app.services.workspace.threads.plan_workspace_tasks", plan)
     monkeypatch.setattr(workspace_coordination, "build_chat_model", lambda *args, **kwargs: Summary())
 
     async def exercise():
@@ -243,7 +244,7 @@ def test_workspace_stream_live_followup_and_revocation(tmp_path, monkeypatch):
             allow_followup=True,
         )
 
-    monkeypatch.setattr("app.services.workspace_threads.plan_workspace_tasks", plan)
+    monkeypatch.setattr("app.services.workspace.threads.plan_workspace_tasks", plan)
 
     async def exercise():
         async with environment(tmp_path) as (sessions, client, headers):

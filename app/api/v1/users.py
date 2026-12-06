@@ -16,7 +16,7 @@ from app.db.session import get_db_session
 from app.models.auth import Admin
 from app.models.auth import AuditEvent
 from app.schemas.auth import AuditOut, PasswordResetIn, UserCreateIn, UserOut, UserPage, UserUpdateIn
-from app.services.identity import audit, ensure_unique_identity, revoke_sessions, set_user_password
+from app.services.agents.identity import audit, ensure_unique_identity, revoke_sessions, set_user_password
 
 
 router = APIRouter(prefix="/users", tags=["users"])

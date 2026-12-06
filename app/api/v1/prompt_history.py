@@ -21,9 +21,9 @@ from app.models.auth import Admin
 from app.models.run import AgentRun
 from app.models.agent import PromptEvaluation
 from app.models.provider import ProviderConnection
-from app.services.agent_service import get_owned_agent, require_available_text_model
-from app.services.model_adapter import build_chat_model
-from app.services.prompt_history import compare_samples, read_version
+from app.services.agents.service import get_owned_agent, require_available_text_model
+from app.services.providers.model_adapter import build_chat_model
+from app.services.agents.prompt_history import compare_samples, read_version
 
 router = APIRouter(prefix="/agents/{agent_id}/prompts", tags=["系统指令版本"])
 

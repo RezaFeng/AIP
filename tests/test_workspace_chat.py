@@ -46,7 +46,7 @@ async def create(client, headers):
 def test_workspace_submit_and_recover(tmp_path):
     """覆盖父子关联、幂等、旧会话隔离、正文回读和多个轮次。"""
     from langchain_core.messages import AIMessage
-    from app.services.run_executor import execute_text_run
+    from app.services.runtime.executor import execute_text_run
     from tests.test_knowledge import KnowledgeModel
 
     async def exercise():
@@ -140,9 +140,9 @@ def test_workspace_sales_spreadsheet_tool(tmp_path, monkeypatch):
     from openpyxl import load_workbook
 
     from app.core.config import get_config
-    from app.services.code_sandbox import CodeOutputFile
-    from app.services.run_executor import execute_text_run
-    from app.services.worker_tools import make_worker_tool_resolver
+    from app.services.tools.code_sandbox import CodeOutputFile
+    from app.services.runtime.executor import execute_text_run
+    from app.services.tools.worker_tools import make_worker_tool_resolver
     from tests.artifact_fixtures import StaticCodeSandbox, build_xlsx_bytes
     from tests.test_knowledge import KnowledgeModel
 
@@ -217,7 +217,7 @@ def test_semantic_dispatch_single_multiple_and_clarification(tmp_path, monkeypat
     from langchain_core.messages import AIMessage
 
     from app.models.workspace import WorkspaceThread
-    from app.services import workspace_routing
+    import app.services.workspace.routing as workspace_routing
 
     class Router:
         """采集模型实际收到的候选及模式，回复预定分工。"""
@@ -264,8 +264,8 @@ def test_semantic_dispatch_single_multiple_and_clarification(tmp_path, monkeypat
 
 def test_semantic_dispatch_rolls_back_partial_batch(tmp_path, monkeypatch):
     """第二个成员在派发前失去授权时，首个子任务也不可见或执行。"""
-    from app.services import workspace_threads
-    from app.services.workspace_routing import Assignment, Decision
+    import app.services.workspace.threads as workspace_threads
+    from app.services.workspace.routing import Assignment, Decision
     from app.models.workspace import WorkspaceDispatch, WorkspaceThread
 
     async def exercise():
@@ -304,7 +304,7 @@ def test_router_large_catalog_and_unknown_candidates(tmp_path, monkeypatch):
 
     from app.core.custom_exception import CustomException
     from app.core.enums.workspace import WorkspaceMode
-    from app.services import workspace_routing
+    import app.services.workspace.routing as workspace_routing
 
     class Router:
         """模拟从大目录末页命中抽象名称的角色。"""
@@ -345,9 +345,9 @@ def test_auto_chat_with_model_switch_history_and_file(tmp_path, monkeypatch):
 
     from app.core.config import get_config
     from app.models.provider import ModelCatalog
-    from app.services import workspace_routing
-    from app.services.run_executor import execute_text_run
-    from app.services.worker_tools import make_worker_tool_resolver
+    import app.services.workspace.routing as workspace_routing
+    from app.services.runtime.executor import execute_text_run
+    from app.services.tools.worker_tools import make_worker_tool_resolver
     from tests.test_knowledge import KnowledgeModel
 
     class Router:
@@ -412,7 +412,7 @@ def test_auto_chat_with_model_switch_history_and_file(tmp_path, monkeypatch):
             assert submitted.status_code == 201, submitted.text
             turns = (await client.get(url, headers=headers)).json()["data"]["turns"]
             assert [item["model_id"] for item in turns] == [1, 2]
-            from app.services.code_sandbox import CodeOutputFile
+            from app.services.tools.code_sandbox import CodeOutputFile
             from tests.artifact_fixtures import StaticCodeSandbox, build_xlsx_bytes
 
             dialog_xlsx = build_xlsx_bytes([("问答", [["问题", "在吗？"], ["回答", "在的，随时可以聊天。"]])])
@@ -446,7 +446,7 @@ def test_auto_chat_with_model_switch_history_and_file(tmp_path, monkeypatch):
 def test_workspace_conversation_lifecycle(tmp_path):
     """会话管理受所有权和版本约束，归档可恢复，删除保留运行记录。"""
     from langchain_core.messages import AIMessage
-    from app.services.run_executor import execute_text_run
+    from app.services.runtime.executor import execute_text_run
     from tests.test_knowledge import KnowledgeModel
 
     async def exercise():
@@ -495,8 +495,8 @@ def test_workspace_model_tool_read_requires_approval(tmp_path, monkeypatch):
     from langchain_core.messages import AIMessage
 
     from app.core.config import get_config
-    from app.services.run_executor import execute_text_run
-    from app.services.worker_tools import make_worker_tool_resolver
+    from app.services.runtime.executor import execute_text_run
+    from app.services.tools.worker_tools import make_worker_tool_resolver
     from tests.test_knowledge import KnowledgeModel
 
     monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
@@ -554,9 +554,9 @@ def test_workspace_runs_dependent_roles_in_order(tmp_path, monkeypatch):
     import pytest
     from langchain_core.messages import AIMessage
 
-    from app.services import workspace_routing
-    from app.services.run_dispatcher import dispatch_next_run
-    from app.services.run_manager import RunConflictError, claim_run
+    import app.services.workspace.routing as workspace_routing
+    from app.services.runtime.dispatcher import dispatch_next_run
+    from app.services.runtime.manager import RunConflictError, claim_run
     from tests.test_knowledge import KnowledgeModel
 
     class Router:
@@ -643,7 +643,7 @@ def test_worker_coordinates_independent_workspace_turns_concurrently(tmp_path, m
     from app.cli import run_worker as worker_module
     from app.core.enums.workspace import WorkspaceCoordination
     from app.models.workspace import WorkspaceDispatch, WorkspaceThread
-    from app.services import workspace_coordination
+    import app.services.workspace.coordination as workspace_coordination
 
     async def exercise():
         """用持久化轮次验证并发上限、补位及租约发布。"""
@@ -706,9 +706,10 @@ def test_workspace_evidence_and_review_are_durable(tmp_path, monkeypatch):
     """用正式 Worker 工具验证补证、复核、租约竞争及结果汇总。"""
     from langchain_core.messages import AIMessage
 
-    from app.services import workspace_coordination, workspace_routing
-    from app.services.run_dispatcher import dispatch_next_run
-    from app.services.worker_tools import make_worker_tool_resolver
+    import app.services.workspace.coordination as workspace_coordination
+    import app.services.workspace.routing as workspace_routing
+    from app.services.runtime.dispatcher import dispatch_next_run
+    from app.services.tools.worker_tools import make_worker_tool_resolver
     from tests.test_knowledge import KnowledgeModel
 
     async def plan(*args, **kwargs):
@@ -727,7 +728,7 @@ def test_workspace_evidence_and_review_are_durable(tmp_path, monkeypatch):
             assert "凭据 R17" in messages[-1].content and "差额核实为 20" in messages[-1].content
             return AIMessage(content='{"synthesis":"核实确认。","citations":["S4-1"]}')
 
-    monkeypatch.setattr("app.services.workspace_threads.plan_workspace_tasks", plan)
+    monkeypatch.setattr("app.services.workspace.threads.plan_workspace_tasks", plan)
     monkeypatch.setattr(workspace_coordination, "build_chat_model", lambda *args, **kwargs: Summary())
 
     async def exercise():
@@ -788,8 +789,9 @@ def test_workspace_history_sources_redact_after_revocation(tmp_path, monkeypatch
     """后续轮次读取历史答复，撤权时同时隐藏汇总、衍生答复和公开流。"""
     from langchain_core.messages import AIMessage
 
-    from app.services import workspace_coordination, workspace_routing
-    from app.services.run_executor import execute_text_run
+    import app.services.workspace.coordination as workspace_coordination
+    import app.services.workspace.routing as workspace_routing
+    from app.services.runtime.executor import execute_text_run
     from tests.test_knowledge import KnowledgeModel
 
     async def plan(db, mode, message, candidates, recent, **kwargs):
@@ -811,7 +813,7 @@ def test_workspace_history_sources_redact_after_revocation(tmp_path, monkeypatch
             assert "STABLE-713" in str([message.content for message in messages])
             return super()._generate(messages, *args, **kwargs)
 
-    monkeypatch.setattr("app.services.workspace_threads.plan_workspace_tasks", plan)
+    monkeypatch.setattr("app.services.workspace.threads.plan_workspace_tasks", plan)
     monkeypatch.setattr(workspace_coordination, "build_chat_model", lambda *args, **kwargs: None)
 
     async def exercise():
@@ -854,15 +856,15 @@ def test_workspace_history_sources_redact_after_revocation(tmp_path, monkeypatch
 
 def test_workspace_scoped_consultation_slots_and_round_cancel(tmp_path, monkeypatch):
     """限定同题征询范围，最多领取两个任务，并整轮终止所有后续处理。"""
-    from app.services.run_manager import acknowledge_cancel, claim_run
-    from app.services.run_dispatcher import dispatch_next_run
-    from app.services.workspace_coordination import coordinate_workspace_turn
+    from app.services.runtime.manager import acknowledge_cancel, claim_run
+    from app.services.runtime.dispatcher import dispatch_next_run
+    from app.services.workspace.coordination import coordinate_workspace_turn
 
     async def invalid_router(*args, **kwargs):
         """同题征询直接使用参与者范围。"""
         raise AssertionError("同题征询不需要语义分流")
 
-    monkeypatch.setattr("app.services.workspace_threads.plan_workspace_tasks", invalid_router)
+    monkeypatch.setattr("app.services.workspace.threads.plan_workspace_tasks", invalid_router)
 
     async def exercise():
         """通过 HTTP 提交并用两个事务占用运行名额。"""
@@ -903,7 +905,7 @@ def test_workspace_scoped_consultation_slots_and_round_cancel(tmp_path, monkeypa
 
 def test_workspace_continue_reuses_completed_steps(tmp_path, monkeypatch):
     """停止后输入继续，保留已交付的阶段并恢复剩余任务。"""
-    from app.services.workspace_routing import Decision
+    from app.services.workspace.routing import Decision
 
     async def plan(db, mode, message, members, recent, **kwargs):
         """只接受原始需求，确保继续命令不进入语义路由。"""
@@ -914,14 +916,14 @@ def test_workspace_continue_reuses_completed_steps(tmp_path, monkeypatch):
             assignments=[dict(agent_id=1, task="整理需求"), dict(agent_id=2, task="实现登录"), dict(agent_id=3, task="验证登录")],
         ))
 
-    monkeypatch.setattr("app.services.workspace_threads.plan_workspace_tasks", plan)
+    monkeypatch.setattr("app.services.workspace.threads.plan_workspace_tasks", plan)
 
     async def exercise():
         """模拟第一阶段完成后停止，验证续跑轮次与原始交付关系。"""
         from langchain_core.messages import AIMessage
 
-        from app.services.run_dispatcher import dispatch_next_run
-        from app.services.workspace_coordination import coordinate_workspace_turn
+        from app.services.runtime.dispatcher import dispatch_next_run
+        from app.services.workspace.coordination import coordinate_workspace_turn
         from tests.test_knowledge import KnowledgeModel
 
         class StepModel(KnowledgeModel):
@@ -972,7 +974,7 @@ def test_workspace_continue_reuses_completed_steps(tmp_path, monkeypatch):
             for step in (development, verification):
                 run = await dispatch_next_run(sessions, tmp_path / "checkpoint.db", resolve_model=resolve_model)
                 assert run.id == step["run_id"] and run.state == RunState.COMPLETED
-            monkeypatch.setattr("app.services.workspace_coordination.build_chat_model", lambda *args, **kwargs: None)
+            monkeypatch.setattr("app.services.workspace.coordination.build_chat_model", lambda *args, **kwargs: None)
             assert await coordinate_workspace_turn(sessions)
             completed = (await client.get(url, headers=headers)).json()["data"]
             summary = completed["coordination"]["2"]["summary"]
@@ -985,13 +987,13 @@ def test_workspace_continue_asks_for_target_and_checks_unknown_writes(tmp_path, 
     """多轮未完成时待用户指定，外部结果未知时禁止重放。"""
     from app.core.enums.run import RunCallFailure, RunEventType
     from app.models.run import AgentRunEvent
-    from app.services.workspace_routing import Assignment, Decision
+    from app.services.workspace.routing import Assignment, Decision
 
     async def plan(db, mode, message, members, recent, **kwargs):
         """每条原始任务派给同一个可用成员。"""
         return Decision(assignments=[Assignment(agent_id=1, task=message)], question="")
 
-    monkeypatch.setattr("app.services.workspace_threads.plan_workspace_tasks", plan)
+    monkeypatch.setattr("app.services.workspace.threads.plan_workspace_tasks", plan)
 
     async def exercise():
         """通过真实接口覆盖无上下文、多个候选和外部操作结果未知。"""
@@ -1009,7 +1011,7 @@ def test_workspace_continue_asks_for_target_and_checks_unknown_writes(tmp_path, 
             assert ambiguous.json()["data"]["continuation_options"] == [2, 1]
             snapshot = (await client.get(url, headers=headers)).json()["data"]
             async with sessions.begin() as db:
-                from app.services.run_manager import allocate_event_sequences
+                from app.services.runtime.manager import allocate_event_sequences
 
                 run = await db.get(AgentRun, snapshot["turns"][0]["run_id"])
                 seq = await allocate_event_sequences(db, run.id, 1)
@@ -1037,7 +1039,7 @@ def test_workspace_agent_catalog_is_authorized_and_needs_no_run(tmp_path, monkey
         """目录查询直接使用业务数据。"""
         raise AssertionError("目录查询依赖了路由模型")
 
-    monkeypatch.setattr("app.services.workspace_threads.plan_workspace_tasks", unexpected_plan)
+    monkeypatch.setattr("app.services.workspace.threads.plan_workspace_tasks", unexpected_plan)
 
     async def exercise():
         """目录包含停用成员，过滤未共享和已删除成员。"""
@@ -1073,7 +1075,7 @@ def test_workspace_semantic_dispatch_accepts_more_than_three_assignments(tmp_pat
     import json
 
     from langchain_core.messages import AIMessage
-    from app.services import workspace_routing
+    import app.services.workspace.routing as workspace_routing
 
     class Router:
         """为四个独立业务职责选择不同成员。"""

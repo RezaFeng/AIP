@@ -16,7 +16,7 @@ from app.models.run import AgentRun
 from app.models.base import Base, shanghai_now
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
-from app.services.run_manager import claim_run, create_run
+from app.services.runtime.manager import claim_run, create_run
 
 APP_SERVICES = Path(__file__).resolve().parent.parent / "app" / "services"
 
@@ -63,9 +63,10 @@ def _method_imported_names(path: Path, class_name: str, method_name: str) -> set
 
 def test_sdk_adapter_and_provider_contracts_exist() -> None:
     """确认 mcp_sdk_adapter、McpToolProvider 与 WorkerToolResolver 协议到位且移除函数挂属性。"""
-    from app.services import mcp_provider, mcp_sdk_adapter
-    from app.services.tool_registry import InterruptPauseAware
-    from app.services.worker_tools import WorkerToolResolver, make_worker_tool_resolver
+    import app.services.mcp.provider as mcp_provider
+    import app.services.mcp.sdk_adapter as mcp_sdk_adapter
+    from app.services.tools.registry import InterruptPauseAware
+    from app.services.tools.worker_tools import WorkerToolResolver, make_worker_tool_resolver
 
     for symbol in ("McpTransportControl", "CancellableClientSession", "ManagedMcpSession", "bind_transport_control"):
         assert hasattr(mcp_sdk_adapter, symbol)
@@ -81,11 +82,11 @@ def test_sdk_adapter_and_provider_contracts_exist() -> None:
 
 def test_private_sdk_and_session_sweep_couplings_removed() -> None:
     """确认 mcp_tools 与 mcp_sessions 不再直接操作 SDK 私有字段，sweep 不再耦合权限查询。"""
-    mcp_tools_attrs = _accessed_attributes(APP_SERVICES / "mcp_tools.py")
+    mcp_tools_attrs = _accessed_attributes(APP_SERVICES / "mcp" / "tools.py")
     for private_name in ("_request_id", "_cancel_remote", "_protocol_version", "_tool_cache"):
         assert private_name not in mcp_tools_attrs
 
-    mcp_sessions_path = APP_SERVICES / "mcp_sessions.py"
+    mcp_sessions_path = APP_SERVICES / "mcp" / "sessions.py"
     mcp_sessions_imports = _imported_names(mcp_sessions_path)
     for forbidden_import in ("transition_run_state", "Admin", "ModelCatalog", "ProviderConnection", "can_access_run_agent"):
         assert forbidden_import not in mcp_sessions_imports
@@ -95,13 +96,13 @@ def test_private_sdk_and_session_sweep_couplings_removed() -> None:
     for private_name in ("_cancel_remote", "_protocol_version"):
         assert private_name not in mcp_sessions_attrs
 
-    executor_attrs = _accessed_attributes(APP_SERVICES / "run_executor.py")
+    executor_attrs = _accessed_attributes(APP_SERVICES / "runtime" / "executor.py")
     assert "mcp_sessions" not in executor_attrs
 
 
 def test_sweep_batches_agent_run_queries_and_calls_fail_run_mcp_session_lost(tmp_path: Path) -> None:
     """sweep 单次批量查询 AgentRun，不发 N+1 查询，并经 run_manager 公开函数收敛丢失会话。"""
-    from app.services.mcp_sessions import RunMcpSessions, _Entry
+    from app.services.mcp.sessions import RunMcpSessions, _Entry
 
     async def exercise() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'sweep.db'}")
@@ -165,7 +166,7 @@ def test_sweep_batches_agent_run_queries_and_calls_fail_run_mcp_session_lost(tmp
 @pytest.mark.parametrize("revoke_target", ["model", "provider"])
 def test_watch_run_cancels_when_model_or_provider_revoked(tmp_path: Path, revoke_target: str) -> None:
     """运行期间模型或供应商被停用或删除时，_watch_run 触发跨进程取消并停止执行任务。"""
-    from app.services.run_executor import _watch_run
+    from app.services.runtime.executor import _watch_run
 
     async def exercise() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / f'watch_{revoke_target}.db'}")
@@ -203,7 +204,7 @@ def test_run_manager_fail_run_mcp_session_lost_transitions_run_and_approval(tmp_
     """run_manager.fail_run_mcp_session_lost 统一收敛失主 Run 与挂起审批状态。"""
     from app.core.enums.run import InterruptKind, InterruptState, RunRuntimeFailureReason
     from app.models.run import RunInterrupt
-    from app.services.run_manager import create_interrupt_request, fail_run_mcp_session_lost
+    from app.services.runtime.manager import create_interrupt_request, fail_run_mcp_session_lost
 
     async def exercise() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'fail_lost.db'}")

@@ -28,9 +28,9 @@ uv run yp dev
 
 | 目录 | 内容 |
 | --- | --- |
-| `app/api/v1`、`app/schemas` | HTTP 路由、认证授权和接口契约。 |
-| `app/services` | 模型、Agent、Run、Skill、Tool、知识库及文件业务。 |
-| `app/models`、`app/db` | 业务模型和数据库连接。 |
+| `app/api/v1`、`app/schemas` | HTTP 路由、认证授权和接口契约（单层按资源划分，禁止子包）。 |
+| `app/services/<domain>` | 按 10 个核心业务域分包的业务逻辑层（`agents`、`artifacts`、`knowledge`、`mcp`、`memory`、`providers`、`runtime`、`skills`、`tools`、`workspace`）。 |
+| `app/models`、`app/db` | 按领域聚合根合并的业务模型（单层扁平）和数据库连接。 |
 | `migrations` | Alembic 迁移与结构比较。 |
 | `web/src` | React 页面、组件、交互及样式。 |
 | `tests`、`web/scripts` | 服务端回归和浏览器验证脚本。 |
@@ -48,7 +48,8 @@ Python：
 - 单行最多 160 字符；结构需要换行时，同层参数或元素逐项独占一行，语法允许时保留尾逗号。非空字典字面量使用多行。
 - 跨模块的有限业务取值按领域拆分为 `app/core/enums/<domain>.py`（保持 `app/core/enums/__init__.py` 为空并由调用方直接按子模块导入）；新增配置按参数前缀追加到 `app/core/config.py` 对应分组并映射进 `app/core/settings.py` 冻结领域配置对象，由 `app/api/` 或 `app/cli/` 装配注入 `app/services/`（服务层禁止导入或调用 `get_config()`）。
 - Schema 字段提供中文 `description` 和有效 `examples`；模型字段和表提供中文注释。
-- 持久化模型沿用 `CustomBaseModel` 与显式表名/表配置布局；新增或变更结构提供对应 Alembic 迁移。关联采用现有 ID/关联表及业务校验约定。
+- 持久化模型沿用 `CustomBaseModel` 与显式表名/表配置布局；按领域聚合根收拢在 `app/models/<domain>.py`（单层扁平，除 `base.py` 外禁止模型模块间互相导入，并在 `app/models/__init__.py` 登记），新增或变更结构提供对应 Alembic 迁移。关联采用现有 ID/关联表及业务校验约定。
+- 服务层按业务域拆分为 `app/services/<domain>/<module>.py`，禁止在 `app/services/` 根目录平铺新业务文件，且 `app/services/__init__.py` 与所有 `<domain>/__init__.py` 必须保持空白禁止桶式重导出；外部模块禁止跨包导入内部解析器或底层适配器（具体边界守卫见 `tests/test_architecture_imports.py`）。
 
 前端：
 

@@ -26,10 +26,10 @@ from app.core.enums.knowledge import KnowledgeFailure, KnowledgeJobState
 from app.models.knowledge import KnowledgeChunk, KnowledgeDocument, KnowledgeDocumentVersion, KnowledgeEnrichmentCache, KnowledgeJob
 from app.models.provider import ModelCatalog
 from app.schemas.knowledge import KnowledgeCreateIn, KnowledgeDocumentOptions
-from app.services import knowledge_enrichment
-from app.services.knowledge_jobs import process_next_knowledge_job
-from app.services.knowledge_parser import KnowledgeProcessingError, chunk_knowledge, parse_knowledge, parse_knowledge_isolated
-from app.services.knowledge_tables import XLSX_MEDIA_TYPE
+import app.services.knowledge.enrichment as knowledge_enrichment
+from app.services.knowledge.jobs import process_next_knowledge_job
+from app.services.knowledge.parser import KnowledgeProcessingError, chunk_knowledge, parse_knowledge, parse_knowledge_isolated
+from app.services.knowledge.tables import XLSX_MEDIA_TYPE
 from tests.test_knowledge import _create_kb, _drain, _search, _seed_models, _upload
 from tests.test_m51_governance import _database, _http_platform
 
@@ -61,8 +61,8 @@ def _workbook() -> bytes:
 def test_knowledge_queue_skips_owner_with_full_preparation_quota(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """某用户的准备名额已满时，其他用户的排队索引仍可领取。"""
     from app.core.enums.tool import ToolLeaseKind
-    from app.services import knowledge_jobs
-    from app.services.tool_execution import acquire_tool_slot, release_tool_slot
+    import app.services.knowledge.jobs as knowledge_jobs
+    from app.services.tools.execution import acquire_tool_slot, release_tool_slot
 
     async def exercise() -> None:
         """使用真实数据库名额和队列领取，仅替换索引构建。"""
@@ -625,9 +625,10 @@ def test_processing_batches_fit_small_context_without_splitting_evidence() -> No
 
 def test_hybrid_embeds_explanations_but_cites_original_evidence(tmp_path, monkeypatch) -> None:
     """混合检索向量包含解释，引用仍是原始偏移，标准供应商不接收不支持的思考参数。"""
-    from app.services import knowledge as knowledge_service, knowledge_jobs
-    from app.services.embedding_adapter import EmbeddingResult
-    from app.services.model_adapter import thinking_request_options
+    import app.services.knowledge.service as knowledge_service
+    import app.services.knowledge.jobs as knowledge_jobs
+    from app.services.providers.embedding_adapter import EmbeddingResult
+    from app.services.providers.model_adapter import thinking_request_options
 
     monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
     explanations = TableExplanationModel()
@@ -670,8 +671,8 @@ def test_hybrid_embeds_explanations_but_cites_original_evidence(tmp_path, monkey
 @pytest.mark.parametrize("change", ["during-processing", "during-embedding", "reported-budget"])
 def test_processing_final_publication_rechecks_identity_and_actual_usage(tmp_path, monkeypatch, change: str) -> None:
     """加工或嵌入等待时修改模型、实际用量超预算，均禁止发布已失效构建。"""
-    from app.services import knowledge_jobs
-    from app.services.embedding_adapter import EmbeddingResult
+    import app.services.knowledge.jobs as knowledge_jobs
+    from app.services.providers.embedding_adapter import EmbeddingResult
 
     monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
 
@@ -760,8 +761,8 @@ def test_optional_knowledge_budget_validation(field: str) -> None:
 def test_unlimited_knowledge_tokens_keep_usage_and_independent_cost_limits(tmp_path, monkeypatch, scenario: str) -> None:
     """通过正式路由及 worker 验证空额度超过旧默认仍发布，独立费用在请求前后均拦截。"""
     from app.models.knowledge import KnowledgeBase, KnowledgeIndex
-    from app.services import knowledge_jobs
-    from app.services.embedding_adapter import EmbeddingResult
+    import app.services.knowledge.jobs as knowledge_jobs
+    from app.services.providers.embedding_adapter import EmbeddingResult
 
     monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
 

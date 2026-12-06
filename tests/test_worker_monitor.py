@@ -32,9 +32,9 @@ from app.models.base import Base, shanghai_now
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.run import RunWorkerHeartbeat
-from app.services.run_diagnostics import read_run_diagnostics
-from app.services.run_manager import claim_run, create_run, get_event_seq, replay_events
-from app.services.worker_monitor import inspect_worker_status, prune_worker_heartbeats, register_worker, stop_worker, touch_worker
+from app.services.runtime.diagnostics import read_run_diagnostics
+from app.services.runtime.manager import claim_run, create_run, get_event_seq, replay_events
+from app.services.runtime.worker_monitor import inspect_worker_status, prune_worker_heartbeats, register_worker, stop_worker, touch_worker
 
 
 def test_worker_does_not_recover_leases_when_checkpoint_store_is_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

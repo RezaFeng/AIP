@@ -23,12 +23,13 @@ from app.models.workspace import (
     WorkspaceThread,
     WorkspaceThreadEvent,
 )
-from app.services import workspace_coordination, workspace_routing
-from app.services.prompt_assembly import build_untrusted_context_message
-from app.services.run_executor import execute_text_run
-from app.services.worker_tools import make_worker_tool_resolver
-from app.services.workspace_continuation import is_workspace_continue
-from app.services.workspace_handoff import workspace_assignment_context
+import app.services.workspace.coordination as workspace_coordination
+import app.services.workspace.routing as workspace_routing
+from app.services.runtime.prompt_assembly import build_untrusted_context_message
+from app.services.runtime.executor import execute_text_run
+from app.services.tools.worker_tools import make_worker_tool_resolver
+from app.services.workspace.continuation import is_workspace_continue
+from app.services.workspace.handoff import workspace_assignment_context
 from tests.test_ag_ui import environment
 from tests.test_knowledge import KnowledgeModel
 
@@ -89,7 +90,7 @@ def test_followup_evidence_uses_untrusted_boundary_and_requires_approval(tmp_pat
             allow_followup=True,
         )
 
-    monkeypatch.setattr("app.services.workspace_threads.plan_workspace_tasks", plan)
+    monkeypatch.setattr("app.services.workspace.threads.plan_workspace_tasks", plan)
 
     async def exercise():
         async with environment(tmp_path) as (sessions, client, headers):
@@ -340,7 +341,7 @@ def test_global_continuous_turn_indexes_across_renames_and_pagination(tmp_path):
 
 def test_deleted_workspace_thread_retention_purge(tmp_path):
     """验证逻辑删除记录 deleted_at 并在超过保留期后物理清理派发、预算、流水与事件表（#56）。"""
-    from app.services.workspace_cleanup import prune_deleted_workspace_data
+    from app.services.workspace.cleanup import prune_deleted_workspace_data
 
     async def exercise():
         async with environment(tmp_path) as (sessions, client, headers):

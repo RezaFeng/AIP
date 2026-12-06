@@ -15,7 +15,7 @@ from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.models.auth import Admin
 from app.schemas.personal_memory import MemoryCorrection, MemoryFields, MemoryPreferencesUpdate
-from app.services import personal_memory
+import app.services.memory.service as personal_memory
 
 router = APIRouter(prefix="/memories", tags=["个人记忆"])
 

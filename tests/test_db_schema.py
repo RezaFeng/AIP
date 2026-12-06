@@ -36,9 +36,9 @@ from app.models.artifact import Artifact
 from app.models.base import Base, shanghai_now
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
-from app.services.run_dispatcher import dispatch_next_run
-from app.services.runtime_checkpoint import open_async_checkpointer
-from app.services.run_manager import (
+from app.services.runtime.dispatcher import dispatch_next_run
+from app.services.runtime.checkpoint import open_async_checkpointer
+from app.services.runtime.manager import (
     RunConflictError,
     acknowledge_cancel,
     claim_run,
@@ -135,7 +135,7 @@ async def _assert_tool_slot_processes(url: URL) -> None:
 import asyncio, os
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 from app.core.enums.tool import ToolLeaseKind
-from app.services.tool_execution import acquire_tool_slot, ToolCapacityError
+from app.services.tools.execution import acquire_tool_slot, ToolCapacityError
 async def exercise():
     '''在独立进程中争抢数据库工具名额并报告结果。'''
     engine = create_async_engine(os.environ["YPOINT_SLOT_TEST_URL"])

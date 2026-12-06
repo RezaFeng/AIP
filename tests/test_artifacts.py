@@ -23,7 +23,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.v1 import artifacts as artifact_api
-from app.services import artifact_store
+import app.services.artifacts.store as artifact_store
 from app.core.password import hash_password
 from app.core.config import get_config
 from app.core.settings import ArtifactStorageSettings
@@ -34,8 +34,8 @@ from app.models.auth import Admin
 from app.models.artifact import Artifact
 from app.models.run import AgentRun
 from app.models.base import Base, shanghai_now
-from app.services.artifact_store import ArtifactValidationError, prune_artifacts, publish_generated_artifact, publish_pending_answers
-from app.services.run_manager import claim_run, complete_run, create_run, replay_events
+from app.services.artifacts.store import ArtifactValidationError, prune_artifacts, publish_generated_artifact, publish_pending_answers
+from app.services.runtime.manager import claim_run, complete_run, create_run, replay_events
 
 
 def office_bytes(kind: str) -> bytes:

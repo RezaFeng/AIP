@@ -44,14 +44,14 @@ from app.models.auth import Admin
 from app.models.agent import AgentConfig
 from app.models.base import Base, shanghai_now
 from app.models.tool import AgentTool, ToolInvocation, UserTool, UserToolVersion
-from app.services import tool_environments
-from app.services.run_executor import execute_text_run
-from app.services.run_manager import create_run
-from app.services.user_tools import snapshot_run_tools
-from app.services.worker_tools import make_worker_tool_resolver
-from app.services.script_sandbox import SandboxConfigurationError, run_script
-from app.services.tool_definitions import normalize_requirements
-from app.services.tool_environments import prepare_next_tool_environment, require_script_environment
+import app.services.tools.environments as tool_environments
+from app.services.runtime.executor import execute_text_run
+from app.services.runtime.manager import create_run
+from app.services.tools.user_tools import snapshot_run_tools
+from app.services.tools.worker_tools import make_worker_tool_resolver
+from app.services.tools.script_sandbox import SandboxConfigurationError, run_script
+from app.services.tools.definitions import normalize_requirements
+from app.services.tools.environments import prepare_next_tool_environment, require_script_environment
 
 
 class DependencyModel(FakeMessagesListChatModel):

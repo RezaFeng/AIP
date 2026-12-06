@@ -35,13 +35,13 @@ from app.models.base import Base
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from tests.artifact_fixtures import build_docx_bytes, build_pdf_bytes, build_xlsx_bytes
-from app.services.artifact_store import publish_pending_answers
-from app.services.run_dispatcher import dispatch_next_run
-from app.services import runtime_adapter as runtime_adapter_module
-from app.services import run_dispatcher as run_dispatcher_module
-from app.services import message_attachments as message_attachments_module
-from app.services import worker_tools as worker_tools_module
-from app.services.run_executor import execute_text_run
+from app.services.artifacts.store import publish_pending_answers
+from app.services.runtime.dispatcher import dispatch_next_run
+import app.services.runtime.adapter as runtime_adapter_module
+import app.services.runtime.dispatcher as run_dispatcher_module
+import app.services.artifacts.message_attachments as message_attachments_module
+import app.services.tools.worker_tools as worker_tools_module
+from app.services.runtime.executor import execute_text_run
 
 
 class SessionModel(FakeMessagesListChatModel):
@@ -245,7 +245,7 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
         monkeypatch.setattr(run_dispatcher_module, "build_chat_model", capture_model)
         artifact_root = tmp_path / "artifacts"
         artifact_root.mkdir(mode=0o700)
-        from app.services import session_files as session_files_module
+        import app.services.runtime.session_files as session_files_module
 
         monkeypatch.setattr(artifact_api, "artifact_root", lambda: artifact_root)
         monkeypatch.setattr(message_attachments_module, "artifact_root", lambda: artifact_root)

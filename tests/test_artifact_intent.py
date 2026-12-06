@@ -7,7 +7,7 @@
 
 import pytest
 
-from app.services.artifact_intent import requested_artifact_suffixes
+from app.services.artifacts.intent import requested_artifact_suffixes
 
 
 @pytest.mark.parametrize(

@@ -22,10 +22,11 @@ from app.models.agent import AgentConfig
 from app.models.run import AgentRunEvent
 from app.models.base import Base
 from app.models.tool import AgentTool, ToolInvocation, UserTool, UserToolVersion
-from app.services import tool_environments, worker_tools
-from app.services.run_executor import execute_text_run
-from app.services.run_manager import create_run
-from app.services.user_tools import snapshot_run_tools
+import app.services.tools.environments as tool_environments
+import app.services.tools.worker_tools as worker_tools
+from app.services.runtime.executor import execute_text_run
+from app.services.runtime.manager import create_run
+from app.services.tools.user_tools import snapshot_run_tools
 
 
 def report_schema() -> dict:
@@ -109,7 +110,7 @@ def test_missing_script_fields_can_be_repaired_in_same_run(tmp_path: Path, monke
 
         monkeypatch.setattr(tool_environments, "docker_output", inspect_test_image)
         monkeypatch.setattr(worker_tools, "run_script", sandbox)
-        monkeypatch.setattr("app.services.mcp_provider.invoke_mcp_tool", remote)
+        monkeypatch.setattr("app.services.mcp.provider.invoke_mcp_tool", remote)
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
@@ -236,7 +237,7 @@ def test_missing_script_fields_can_be_repaired_in_same_run(tmp_path: Path, monke
 
 def test_argument_feedback_is_bounded_and_contains_no_values() -> None:
     """大量嵌套类型错误只返回有限字段路径与规则，不回显私有业务值。"""
-    from app.services.tool_arguments import ToolArgumentsError, validate_tool_arguments
+    from app.services.tools.arguments import ToolArgumentsError, validate_tool_arguments
 
     schema = {
         "type": "object",
@@ -265,7 +266,7 @@ def test_argument_feedback_is_bounded_and_contains_no_values() -> None:
 def test_only_argument_errors_are_recoverable() -> None:
     """依赖、授权及外部执行错误不能被参数修正通道误吞或泄露给模型。"""
     from langchain_core.tools import ToolException
-    from app.services.tool_arguments import is_tool_argument_error, tool_argument_error_content
+    from app.services.tools.arguments import is_tool_argument_error, tool_argument_error_content
 
     error = ToolException("PRIVATE-UPSTREAM-ERROR")
     with pytest.raises(ToolException) as caught:

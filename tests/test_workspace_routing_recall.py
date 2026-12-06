@@ -14,7 +14,7 @@ from app.models.agent import AgentConfig
 from app.models.skill import AgentSkill, Skill, SkillVersion
 from app.models.tool import AgentTool, UserTool, UserToolVersion
 from app.models.workspace import WorkspaceDispatch
-from app.services import workspace_routing
+import app.services.workspace.routing as workspace_routing
 from tests.test_ag_ui import environment
 
 

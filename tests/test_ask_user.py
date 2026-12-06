@@ -24,8 +24,8 @@ from app.models.run import AgentRunEvent
 from app.models.provider import ModelCatalog
 from app.models.run import RunInterrupt
 from app.models.tool import ToolExecutionLease
-from app.services.run_executor import execute_text_run
-from app.services.worker_tools import make_worker_tool_resolver
+from app.services.runtime.executor import execute_text_run
+from app.services.tools.worker_tools import make_worker_tool_resolver
 from tests.test_ag_ui import environment
 from tests.test_knowledge import KnowledgeModel
 

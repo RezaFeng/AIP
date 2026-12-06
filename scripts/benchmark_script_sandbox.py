@@ -23,10 +23,10 @@ from app.core.config import get_config
 from app.core.enums.tool import ScriptLanguage, ToolLeaseKind
 from app.models.base import Base
 from app.models.tool import ToolExecutionGate, ToolExecutionLease
-from app.services import script_sandbox
-from app.services.script_sandbox import ScriptEnvironment, run_script
-from app.services.tool_execution import ToolCapacityError, tool_execution_slot
-from app.services.tool_resources import resource_scope
+import app.services.tools.script_sandbox as script_sandbox
+from app.services.tools.script_sandbox import ScriptEnvironment, run_script
+from app.services.tools.execution import ToolCapacityError, tool_execution_slot
+from app.services.tools.resources import resource_scope
 
 SOURCE = """import json, resource, sys, time
 arguments = json.load(sys.stdin)

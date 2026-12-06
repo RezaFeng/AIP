@@ -19,8 +19,8 @@ from app.models.base import Base
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.workspace import WorkspaceDispatch, WorkspaceThread
-from app.services.run_dispatcher import find_next_run
-from app.services.run_hooks import (
+from app.services.runtime.dispatcher import find_next_run
+from app.services.runtime.hooks import (
     register_run_claim_guard,
     register_run_dispatch_filter,
     register_run_state_listener,
@@ -28,16 +28,16 @@ from app.services.run_hooks import (
     unregister_run_dispatch_filter,
     unregister_run_state_listener,
 )
-from app.services.run_interrupts import persist_interrupt, resolve_interrupt
-from app.services.run_manager import (
+from app.services.runtime.interrupts import persist_interrupt, resolve_interrupt
+from app.services.runtime.manager import (
     RunConflictError,
     claim_run,
     create_run,
     fail_run,
     resume_interrupted_run,
 )
-from app.services.session_runs import create_session_run
-from app.services.workspace_hooks import register_workspace_run_hooks
+from app.services.runtime.session_runs import create_session_run
+from app.services.workspace.hooks import register_workspace_run_hooks
 
 
 async def _setup_db(tmp_path: Path, name: str):

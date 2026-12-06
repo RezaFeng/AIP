@@ -25,9 +25,9 @@ from app.models.auth import Admin
 from app.models.base import Base
 from app.models.mcp import McpConnection
 from app.models.tool import UserTool, UserToolVersion
-from app.services import mcp_tools
-from app.services.mcp_policy import approval_policy
-from app.services.tool_delivery import ToolNotSentError
+import app.services.mcp.tools as mcp_tools
+from app.services.mcp.policy import approval_policy
+from app.services.tools.delivery import ToolNotSentError
 
 
 @pytest.mark.parametrize(
@@ -128,7 +128,7 @@ def test_read_confirmation_versions_sharing_and_callability(tmp_path: Path, monk
         return [remote]
 
     monkeypatch.setattr("app.api.v1.tools.discover_mcp_tools", discover)
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
+    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
 
     async def exercise() -> None:
         """私有库中执行真实接口，保留版本历史和按使用者过滤的目录。"""
@@ -265,8 +265,8 @@ def test_read_confirmation_versions_sharing_and_callability(tmp_path: Path, monk
                 from app.models.agent import AgentConfig
                 from app.models.run import AgentRun
                 from app.models.tool import AgentTool, RunTool
-                from app.services.run_manager import create_run
-                from app.services.user_tools import snapshot_run_tools
+                from app.services.runtime.manager import create_run
+                from app.services.tools.user_tools import snapshot_run_tools
 
                 remote["read_only"] = True
                 connection_draft = {
@@ -465,7 +465,7 @@ def test_official_mcp_http_protocol_preserves_delivery_evidence(monkeypatch: pyt
     from mcp.server.fastmcp import FastMCP
     from mcp.server.transport_security import TransportSecuritySettings
 
-    from app.services.tool_delivery import request_not_sent
+    from app.services.tools.delivery import request_not_sent
 
     server = FastMCP(
         "ticket-delivery",
@@ -516,7 +516,7 @@ def test_official_mcp_http_protocol_preserves_delivery_evidence(monkeypatch: pyt
         self.transport = httpx.ASGITransport(app=unreliable)
 
     monkeypatch.setattr(mcp_tools._PinnedMcpTransport, "__init__", initialize_transport)
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
+    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
 
     async def exercise() -> None:
         """正式 SDK 执行发现与调用，证明预检失败和发送后断线可被区分。"""
@@ -575,9 +575,9 @@ def test_legacy_run_keeps_stronger_approval_when_current_policy_relaxes(tmp_path
     """旧快照为空时不因当前版本放宽而自动批准，也不被无关更新误取消。"""
     from app.models.run import AgentRun
     from app.models.tool import RunTool
-    from app.services.mcp_policy import cancel_tightened_tool_runs
-    from app.services.run_manager import claim_run, create_run
-    from app.services.worker_tools import make_worker_tool_resolver
+    from app.services.mcp.policy import cancel_tightened_tool_runs
+    from app.services.runtime.manager import claim_run, create_run
+    from app.services.tools.worker_tools import make_worker_tool_resolver
 
     async def exercise() -> None:
         """真实解析固定旧版本及当前发布策略，验证历史待审批语义。"""
@@ -623,7 +623,7 @@ def test_legacy_run_keeps_stronger_approval_when_current_policy_relaxes(tmp_path
 
 def test_outer_timeout_keeps_preflight_not_sent_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
     """正式执行器的 wait_for 在握手阶段取消时，未发送证据不会丢失。"""
-    from app.services.tool_delivery import request_not_sent
+    from app.services.tools.delivery import request_not_sent
 
     class SlowSession:
         """在握手处等待取消，不能发送业务请求。"""

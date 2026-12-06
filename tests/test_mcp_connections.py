@@ -25,12 +25,13 @@ from app.models.auth import Admin
 from app.models.base import Base
 from app.models.mcp import McpConnection
 from app.models.tool import UserTool, UserToolVersion, RunTool
-from app.services import mcp_stdio, mcp_tools
-from app.services.mcp_access import can_borrow_credentials
-from app.services.mcp_connections import connection_config
+import app.services.mcp.stdio as mcp_stdio
+import app.services.mcp.tools as mcp_tools
+from app.services.mcp.access import can_borrow_credentials
+from app.services.mcp.connections import connection_config
 from app.core.credentials import decrypt_credentials, encrypt_credentials
-from app.services.run_manager import create_run
-from app.services.user_tools import load_run_tools
+from app.services.runtime.manager import create_run
+from app.services.tools.user_tools import load_run_tools
 
 PROFILE = {
     "image": "sha256:" + "a" * 64,
@@ -59,7 +60,7 @@ def test_shared_connection_api_and_revocation(tmp_path: Path, monkeypatch: pytes
             "test": PROFILE,
         },
     )
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
+    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
     received = []
 
     async def discover(target, secret, **_kwargs):
@@ -375,7 +376,7 @@ def test_stdio_sdk_transport_and_cleanup(tmp_path: Path, monkeypatch: pytest.Mon
                 settings=mcp_settings,
             )
             assert "中文内容" in result
-            from app.services.tool_arguments import MCPReadToolError
+            from app.services.tools.arguments import MCPReadToolError
 
             with pytest.raises(MCPReadToolError):
                 await mcp_tools.invoke_mcp_tool(
@@ -490,8 +491,8 @@ def test_worker_uses_pinned_connection(tmp_path: Path, monkeypatch: pytest.Monke
     """实际 DeepAgents 图经 Worker 读取固定连接配置，保留审批和调用审计。"""
     from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
     from langchain_core.messages import AIMessage
-    from app.services.run_executor import execute_text_run
-    from app.services.worker_tools import make_worker_tool_resolver
+    from app.services.runtime.executor import execute_text_run
+    from app.services.tools.worker_tools import make_worker_tool_resolver
     from app.models.tool import ToolInvocation
 
     observed = []
@@ -524,7 +525,7 @@ def test_worker_uses_pinned_connection(tmp_path: Path, monkeypatch: pytest.Monke
         )
         return "工具执行成功"
 
-    monkeypatch.setattr("app.services.mcp_provider.invoke_mcp_tool", invoke)
+    monkeypatch.setattr("app.services.mcp.provider.invoke_mcp_tool", invoke)
 
     class Model(FakeMessagesListChatModel):
         def bind_tools(self, tools, **kwargs):
@@ -614,7 +615,7 @@ def test_worker_uses_pinned_connection(tmp_path: Path, monkeypatch: pytest.Monke
                 assert invocation.state == "completed"
                 from app.models.run import AgentRunEvent
                 from app.core.enums.run import RunEventType
-                from app.services.run_calls import load_run_calls
+                from app.services.runtime.calls import load_run_calls
 
                 event = await db.scalar(select(AgentRunEvent).where(AgentRunEvent.run_id == run.id, AgentRunEvent.event_type == RunEventType.TOOL_STARTED))
                 assert event.tool_name == "user_tool_3_reader"
@@ -723,7 +724,7 @@ def test_stdio_real_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode
 def test_connection_revocation_only_cancels_matching_run_versions(tmp_path: Path) -> None:
     """同一 Tool 改绑连接后，撤销旧连接不能取消已采用新连接的运行。"""
     from app.models.run import AgentRun
-    from app.services.mcp_connections import cancel_connection_runs
+    from app.services.mcp.connections import cancel_connection_runs
 
     async def exercise():
         """按 Run 固定的 Tool 版本筛选，分别验证所有者及借用者的取消范围。"""

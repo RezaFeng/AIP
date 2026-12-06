@@ -20,7 +20,7 @@ from app.models.run import AgentRun
 from app.models.base import shanghai_now
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.models.tool import ToolExecutionLease
-from app.services.tool_environments import docker_output
+from app.services.tools.environments import docker_output
 
 
 async def image_references(sessions: async_sessionmaker) -> dict:

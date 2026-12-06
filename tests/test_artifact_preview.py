@@ -27,8 +27,8 @@ from app.main import app
 from app.models.auth import Admin
 from app.models.artifact import Artifact
 from app.models.base import Base, shanghai_now
-from app.services import artifact_preview as preview_service
-from app.services.artifact_preview import DOCX_MEDIA_TYPE, XLSX_MEDIA_TYPE, build_artifact_preview
+import app.services.artifacts.preview as preview_service
+from app.services.artifacts.preview import DOCX_MEDIA_TYPE, XLSX_MEDIA_TYPE, build_artifact_preview
 from tests.artifact_fixtures import build_pdf_bytes
 
 

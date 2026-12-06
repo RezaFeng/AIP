@@ -19,9 +19,9 @@ from app.models.run import AgentRun
 from app.models.run import AgentRunMessage
 from app.models.run import AgentRunPublicHistory
 from app.models.session import AgentSession
-from app.services import ag_ui_history as history
-from app.services.run_interrupts import persist_interrupt, resolve_interrupt
-from app.services.run_manager import append_text_delta, claim_run, complete_run, get_event_seq, resume_interrupted_run
+import app.services.runtime.ag_ui_history as history
+from app.services.runtime.interrupts import persist_interrupt, resolve_interrupt
+from app.services.runtime.manager import append_text_delta, claim_run, complete_run, get_event_seq, resume_interrupted_run
 from tests.test_ag_ui import environment
 
 URL = "/api/v1/agents/1/ag-ui"
@@ -324,7 +324,7 @@ def test_approval_history_is_not_cached_as_terminal(tmp_path, monkeypatch):
 def test_many_runs_warm_history_does_not_replay_events(tmp_path, monkeypatch):
     """多轮历史首次按 Run 重建，后续新数据库会话直接复用持久化公开消息。"""
     from time import perf_counter
-    from app.services.run_manager import create_run
+    from app.services.runtime.manager import create_run
 
     async def exercise():
         """在隔离数据库和 HTTP 客户端中执行本场景的回归断言。"""

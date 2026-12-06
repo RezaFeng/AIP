@@ -30,8 +30,8 @@ from app.models.knowledge import KnowledgeDocumentVersion
 from app.models.base import shanghai_now
 from app.schemas.artifact import ArtifactOut
 from app.schemas.artifact_cleanup import ArtifactCleanupIn
-from app.services.artifact_cleanup import cleanup_files, list_cleanup_files
-from app.services.artifact_store import (
+from app.services.artifacts.cleanup import cleanup_files, list_cleanup_files
+from app.services.artifacts.store import (
     MAX_FILES,
     artifact_read_max_bytes,
     upload_max_bytes,
@@ -42,12 +42,12 @@ from app.services.artifact_store import (
     save_upload,
     storage_path,
 )
-from app.services.artifact_sources import load_read_source_artifact_ids
-from app.services.artifact_preview import PREVIEW_MEDIA_TYPES, build_artifact_preview
-from app.services.message_attachments import load_run_context_artifact_ids
-from app.services.private_blob_store import delete_blob, read_blob, using_s3
-from app.services.tool_results import read_result_page
-from app.services.workspace_handoff import workspace_origin, workspace_run_visible
+from app.services.artifacts.sources import load_read_source_artifact_ids
+from app.services.artifacts.preview import PREVIEW_MEDIA_TYPES, build_artifact_preview
+from app.services.artifacts.message_attachments import load_run_context_artifact_ids
+from app.services.artifacts.private_blob_store import delete_blob, read_blob, using_s3
+from app.services.tools.results import read_result_page
+from app.services.workspace.handoff import workspace_origin, workspace_run_visible
 
 router = APIRouter(prefix="/artifacts", tags=["artifacts"])
 

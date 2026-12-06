@@ -16,9 +16,9 @@ from app.core.custom_exception import CustomException
 from app.core.enums.run import RunCallKind, RunState
 from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind
 from app.models.tool import RunTool, UserTool, UserToolVersion
-from app.services.run_executor import execute_text_run
-from app.services.runtime_adapter import RuntimeRunConfig
-from app.services.tool_registry import (
+from app.services.runtime.executor import execute_text_run
+from app.services.runtime.adapter import RuntimeRunConfig
+from app.services.tools.registry import (
     ToolCallAuthResult,
     ToolContext,
     ToolRegistry,
@@ -28,8 +28,8 @@ from app.services.tool_registry import (
     register_tool_source,
     unregister_tool_source,
 )
-from app.services.user_tools import load_run_tool
-from app.services.worker_tools import make_worker_tool_resolver
+from app.services.tools.user_tools import load_run_tool
+from app.services.tools.worker_tools import make_worker_tool_resolver
 from tests.ag_ui_helpers import submit_agent_run
 from tests.test_ag_ui import environment
 

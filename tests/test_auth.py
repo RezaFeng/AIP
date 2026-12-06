@@ -399,7 +399,7 @@ def test_auth_workflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 def test_browser_cookie_restores_concurrently_and_revokes_stream_session(tmp_path: Path) -> None:
     """验证 HTTPS Cookie 属性、跨源拒绝、并发恢复、令牌期限及已签发票据的撤销。"""
     from app.core.security import BROWSER_ACCESS_TOKEN_SECONDS
-    from app.services.run_manager import create_run
+    from app.services.runtime.manager import create_run
     from tests.test_m51_governance import _database, _http_platform
 
     async def exercise() -> None:

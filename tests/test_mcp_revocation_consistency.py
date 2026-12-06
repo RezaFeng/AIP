@@ -14,7 +14,7 @@ from app.models.auth import Admin
 from app.models.base import Base
 from app.models.mcp import McpConnection, McpConnectionShare
 from app.models.tool import UserTool, UserToolVersion
-from app.services.mcp_access import (
+from app.services.mcp.access import (
     can_access_tool,
     can_borrow_credentials,
     connection_valid,
@@ -22,8 +22,8 @@ from app.services.mcp_access import (
     shared_tool_ids,
     tool_share,
 )
-from app.services.mcp_policy import tool_callability
-from app.services.mcp_sync import connection_preview
+from app.services.mcp.policy import tool_callability
+from app.services.mcp.sync import connection_preview
 
 
 @asynccontextmanager

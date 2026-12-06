@@ -30,10 +30,12 @@ from app.models.base import Base
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.run import RunArtifactRead
-from app.services import message_attachments, session_files, worker_tools
-from app.services.artifact_store import save_upload
-from app.services.run_executor import execute_text_run
-from app.services.run_manager import create_run
+import app.services.artifacts.message_attachments as message_attachments
+import app.services.runtime.session_files as session_files
+import app.services.tools.worker_tools as worker_tools
+from app.services.artifacts.store import save_upload
+from app.services.runtime.executor import execute_text_run
+from app.services.runtime.manager import create_run
 
 
 class AttachmentReaderModel(FakeMessagesListChatModel):

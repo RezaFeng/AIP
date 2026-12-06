@@ -10,8 +10,8 @@ import asyncio
 
 from app.core.config import get_config
 from app.db.session import AsyncSessionLocal, close_db
-from app.services.artifact_migration import migrate_local_artifacts_to_s3
-from app.services.artifact_store import artifact_root
+from app.services.artifacts.migration import migrate_local_artifacts_to_s3
+from app.services.artifacts.store import artifact_root
 
 
 async def _run(batch_size: int) -> None:

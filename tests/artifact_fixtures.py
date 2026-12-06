@@ -117,7 +117,7 @@ class StaticCodeSandbox:
         self.calls: list[tuple[str, list[Any]]] = []
 
     async def execute(self, code: str, *, input_files: Sequence[Any], timeout_seconds: int) -> Any:
-        from app.services.code_sandbox import CodeExecutionResult
+        from app.services.tools.code_sandbox import CodeExecutionResult
 
         self.calls.append((code, list(input_files)))
         item = self._responses.pop(0) if len(self._responses) > 1 else self._responses[0]

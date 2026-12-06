@@ -29,17 +29,17 @@ from app.models.run import AgentRun
 from app.models.tool import ToolInvocation, UserTool, UserToolVersion
 from app.schemas.tool import ToolCreateIn, ToolTestIn, ToolUpdateIn, ToolEnvironmentRetryIn, ToolCredentialRevokeIn
 from app.schemas.tool import ToolWriteContractVerifyIn
-from app.services.builtin_tool_catalog import list_builtin_tools
-from app.services.identity import audit
-from app.services.mcp_tools import discover_mcp_tools
-from app.services.mcp_access import can_access_tool, shared_tool_ids
-from app.services.mcp_connections import bind_connection
-from app.services.mcp_policy import cancel_tightened_tool_runs, prepare_mcp_effect, tool_callability_snapshot
-from app.services.script_sandbox import SandboxExecutionError, SandboxConfigurationError, run_script
-from app.services.tool_definitions import model_tool_name, tool_display_name, validate_tool_definition, version_fields
-from app.services.tool_environments import pin_script_image, environment_output, initial_environment_fields, require_script_environment
-from app.services.user_tools import cancel_tool_runs
-from app.services.tool_execution import ToolCapacityError, tool_execution_slot
+from app.services.tools.builtin_catalog import list_builtin_tools
+from app.services.agents.identity import audit
+from app.services.mcp.tools import discover_mcp_tools
+from app.services.mcp.access import can_access_tool, shared_tool_ids
+from app.services.mcp.connections import bind_connection
+from app.services.mcp.policy import cancel_tightened_tool_runs, prepare_mcp_effect, tool_callability_snapshot
+from app.services.tools.script_sandbox import SandboxExecutionError, SandboxConfigurationError, run_script
+from app.services.tools.definitions import model_tool_name, tool_display_name, validate_tool_definition, version_fields
+from app.services.tools.environments import pin_script_image, environment_output, initial_environment_fields, require_script_environment
+from app.services.tools.user_tools import cancel_tool_runs
+from app.services.tools.execution import ToolCapacityError, tool_execution_slot
 
 router = APIRouter(prefix="/tools", tags=["tools"])
 

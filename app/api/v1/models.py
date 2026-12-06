@@ -30,12 +30,12 @@ from app.schemas.provider import (
     ModelOut,
     ModelUpdateIn,
 )
-from app.services.catalog import commit_catalog, flush_catalog, get_model_or_404, get_provider_or_404
-from app.services.capability_probe import probe_capability
-from app.services.identity import audit
-from app.services.model_probe import probe_model
-from app.services.model_availability import model_availability_notice, record_model_availability
-from app.services.runtime_adapter import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
+from app.services.agents.catalog import commit_catalog, flush_catalog, get_model_or_404, get_provider_or_404
+from app.services.providers.capability_probe import probe_capability
+from app.services.agents.identity import audit
+from app.services.providers.model_probe import probe_model
+from app.services.providers.model_availability import model_availability_notice, record_model_availability
+from app.services.runtime.adapter import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
 
 
 router = APIRouter(prefix="/models", tags=["models"])

@@ -26,9 +26,9 @@ from app.models.base import Base
 from app.models.skill import AgentSkill, RunSkill
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
-from app.services import skill_packages as packages
-from app.services.skill_package_runtime import load_run_skill_files, snapshot_run_skills
-from app.services.runtime_adapter import DeepAgentsRuntimeAdapter, RuntimeRunConfig
+import app.services.skills.packages as packages
+from app.services.skills.package_runtime import load_run_skill_files, snapshot_run_skills
+from app.services.runtime.adapter import DeepAgentsRuntimeAdapter, RuntimeRunConfig
 from deepagents.backends.utils import create_file_data
 
 
@@ -357,10 +357,10 @@ def test_selected_skills_only_locks_on_explicit_write_and_read_auth_is_lightweig
     from app.models.agent import AgentConfig
     from app.models.skill import Skill, SkillVersion
     from app.models.skill import SkillTemplate
-    from app.services import run_executor
-    from app.services.run_executor import execute_text_run
-    from app.services.run_manager import create_run
-    from app.services.skills import authorize_run_skill_read, selected_skills
+    import app.services.runtime.executor as run_executor
+    from app.services.runtime.executor import execute_text_run
+    from app.services.runtime.manager import create_run
+    from app.services.skills.service import authorize_run_skill_read, selected_skills
 
     async def exercise() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'lock_and_reload.db'}")

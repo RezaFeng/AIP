@@ -16,15 +16,18 @@ from pptx.util import Inches
 from sqlalchemy import select
 
 from app.api.v1 import artifacts as artifact_api
-from app.services import code_execution_tool as code_execution_tool_module, message_attachments, session_files, worker_tools
-from app.services.artifact_intent import requested_artifact_suffixes
-from app.services.artifact_preview import build_artifact_preview
-from app.services.artifact_store import ArtifactValidationError, validate_file
-from app.services.attachment_text import extract_context_text
-from app.services.code_sandbox import CodeOutputFile
-from app.services.knowledge_formats import PPTX_MEDIA_TYPE
-from app.services.run_executor import execute_text_run
-from app.services.run_manager import get_owned_messages
+import app.services.tools.code_execution as code_execution_tool_module
+import app.services.artifacts.message_attachments as message_attachments
+import app.services.runtime.session_files as session_files
+import app.services.tools.worker_tools as worker_tools
+from app.services.artifacts.intent import requested_artifact_suffixes
+from app.services.artifacts.preview import build_artifact_preview
+from app.services.artifacts.store import ArtifactValidationError, validate_file
+from app.services.artifacts.attachment_text import extract_context_text
+from app.services.tools.code_sandbox import CodeOutputFile
+from app.services.knowledge.formats import PPTX_MEDIA_TYPE
+from app.services.runtime.executor import execute_text_run
+from app.services.runtime.manager import get_owned_messages
 from app.models.artifact import Artifact
 from tests.ag_ui_helpers import submit_agent_run
 from tests.artifact_fixtures import StaticCodeSandbox, build_docx_bytes, build_pptx_bytes
@@ -99,7 +102,8 @@ def test_presentation_excludes_hidden_content_and_external_links() -> None:
 
 def test_presentation_bounds_and_invalid_input(tmp_path: Path, monkeypatch) -> None:
     """非法包体、预览截断及文本预算上限均有明确结果，不伪造成功文件。"""
-    from app.services import artifact_preview, attachment_text
+    import app.services.artifacts.preview as artifact_preview
+    import app.services.artifacts.attachment_text as attachment_text
 
     file = tmp_path / "fake.pptx"
     file.write_bytes(b"not-office")
@@ -230,7 +234,7 @@ def test_ag_ui_upload_pptx_reaches_model_and_generates_previewable_pptx(tmp_path
                 },
             )
             from app.models.run import AgentRun
-            from app.services.run_manager import claim_run
+            from app.services.runtime.manager import claim_run
 
             async with sessions.begin() as db:
                 run = await claim_run(db, next_run.json()["data"]["id"])

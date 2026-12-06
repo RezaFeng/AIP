@@ -133,8 +133,8 @@ assert 'Noto' in font
         script = """
 import asyncio, json
 from app.core.config import get_config
-from app.services.script_sandbox import run_script
-from app.services.tool_environments import _package_network
+from app.services.tools.script_sandbox import run_script
+from app.services.tools.environments import _package_network
 async def exercise():
     source = 'import json,sys; value=json.load(sys.stdin); print(json.dumps({"answer":value["value"]+1}))'
     result = await run_script('python', source, {'value': 41}, 10)

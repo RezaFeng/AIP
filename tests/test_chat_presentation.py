@@ -27,11 +27,11 @@ from app.models.auth import Admin
 from app.models.run import AgentRunEvent
 from app.models.base import Base, shanghai_now
 from app.models.tool import RunTool, UserTool
-from app.services.model_stream import ReasoningChatOpenAI, public_reasoning_text
-from app.services.run_calls import load_run_calls
-from app.services.run_executor import _stream_model_text
-from app.services.run_manager import RunConflictError, append_reasoning_delta, append_text_delta, claim_run, complete_run, create_run, replay_events
-from app.services.run_presentation import load_run_presentation
+from app.services.providers.model_stream import ReasoningChatOpenAI, public_reasoning_text
+from app.services.runtime.calls import load_run_calls
+from app.services.runtime.executor import _stream_model_text
+from app.services.runtime.manager import RunConflictError, append_reasoning_delta, append_text_delta, claim_run, complete_run, create_run, replay_events
+from app.services.runtime.presentation import load_run_presentation
 
 
 @pytest.mark.parametrize("enabled", [True, False])
@@ -298,7 +298,7 @@ def test_session_http_restores_failed_text_from_public_events(tmp_path: Path) ->
     from app.main import app
     from app.models.agent import AgentConfig
     from app.models.session import AgentSession
-    from app.services.run_manager import fail_run
+    from app.services.runtime.manager import fail_run
 
     async def exercise() -> None:
         """使用隔离身份依赖和数据库验证 HTTP 契约、游标及权限，不读取生产数据。"""

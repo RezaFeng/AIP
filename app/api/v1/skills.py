@@ -13,7 +13,7 @@ from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.models.auth import Admin
-from app.services.skill_access import (
+from app.services.skills.access import (
     build_skill_export_zip,
     delete_owned_skill,
     get_skill_version,
@@ -21,8 +21,8 @@ from app.services.skill_access import (
     list_visible_skills,
     serialize_skill_output,
 )
-from app.services.skill_packages import pack_package_zip
-from app.services.skills import TEMPLATE
+from app.services.skills.packages import pack_package_zip
+from app.services.skills.service import TEMPLATE
 
 router = APIRouter(prefix="/skills", tags=["skills"])
 

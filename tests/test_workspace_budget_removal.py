@@ -18,8 +18,8 @@ from app.core.enums.workspace import WorkspaceCoordination
 from app.db.session import check_mapped_schema
 from app.models.agent import AgentConfig
 from app.models.workspace import WorkspaceDispatch
-from app.services import workspace_coordination
-from app.services.run_executor import execute_text_run
+import app.services.workspace.coordination as workspace_coordination
+from app.services.runtime.executor import execute_text_run
 from tests.test_ag_ui import environment
 from tests.test_knowledge import KnowledgeModel
 

@@ -18,8 +18,8 @@ from app.models.session import AgentSession
 from app.models.agent import AgentShare
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog
-from app.services.worker_tools import make_worker_tool_resolver
-from app.services.workspace_handoff import workspace_handoff_documents
+from app.services.tools.worker_tools import make_worker_tool_resolver
+from app.services.workspace.handoff import workspace_handoff_documents
 from tests.test_ag_ui import environment
 
 

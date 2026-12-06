@@ -15,7 +15,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.services.workspace_threads import require_workspace_dispatch
+from app.services.workspace.threads import require_workspace_dispatch
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums.workspace import WorkspaceExecution, WorkspaceMode
@@ -26,11 +26,11 @@ from app.models.auth import Admin
 from app.models.agent import AgentConfig
 from app.models.workflow import Workflow
 from app.models.workspace import WorkspaceDispatch, WorkspaceThread
-from app.services.agent_access import can_use_agent
-from app.services.run_manager import RunConflictError
-from app.services.session_models import validate_session_model
-from app.services.workspace_coordination import create_workspace_run
-from app.services.workspace_hooks import register_workspace_run_hooks
+from app.services.agents.access import can_use_agent
+from app.services.runtime.manager import RunConflictError
+from app.services.runtime.session_models import validate_session_model
+from app.services.workspace.coordination import create_workspace_run
+from app.services.workspace.hooks import register_workspace_run_hooks
 
 register_workspace_run_hooks()
 

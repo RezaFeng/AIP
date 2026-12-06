@@ -25,8 +25,8 @@ from app.models.session import AgentSession
 from app.models.agent import AgentShare
 from app.models.base import Base
 from app.models.knowledge import KnowledgeBase, KnowledgeShare, RunKnowledgeBase
-from app.services.run_calls import load_run_calls
-from app.services.run_manager import allocate_event_sequences, create_run, claim_run, complete_run
+from app.services.runtime.calls import load_run_calls
+from app.services.runtime.manager import allocate_event_sequences, create_run, claim_run, complete_run
 
 
 async def add_event(db, run, call_id: str, name: str, event_type: RunEventType) -> None:

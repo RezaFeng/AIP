@@ -26,9 +26,9 @@ from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
 from app.models.workspace import WorkspaceThread
-from app.services.run_manager import claim_run, create_run
-from app.services.tool_registry import ToolContext, ToolSourceContext
-from app.services.worker_tools import DynamicSkillToolSource, make_worker_tool_resolver
+from app.services.runtime.manager import claim_run, create_run
+from app.services.tools.registry import ToolContext, ToolSourceContext
+from app.services.tools.worker_tools import DynamicSkillToolSource, make_worker_tool_resolver
 
 
 async def _setup_base_entities(sessions: async_sessionmaker, *, count: int = 20) -> tuple[list[int], int]:
@@ -228,8 +228,8 @@ def test_workspace_dispatch_fallback_supports_temp_skill_ids(tmp_path: Path, mon
     """工作区主对话回退普通模型 Run 时同样支持临时挂载 skill_ids。"""
 
     async def exercise() -> None:
-        from app.services import workspace_threads
-        from app.services.workspace_routing import Decision
+        import app.services.workspace.threads as workspace_threads
+        from app.services.workspace.routing import Decision
 
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'dynamic-ws.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)

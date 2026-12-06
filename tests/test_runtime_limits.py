@@ -24,10 +24,10 @@ from app.models.agent import AgentConfig
 from app.models.base import Base
 from app.schemas.agent import AgentCreateIn, AgentUpdateIn
 from app.schemas.provider import ProviderUpdateIn
-from app.services import message_attachments
-from app.services.artifact_store import ArtifactValidationError, save_upload
-from app.services.attachment_text import extract_context_text
-from app.services.run_manager import create_run
+import app.services.artifacts.message_attachments as message_attachments
+from app.services.artifacts.store import ArtifactValidationError, save_upload
+from app.services.artifacts.attachment_text import extract_context_text
+from app.services.runtime.manager import create_run
 
 
 def test_environment_limits_and_default_consistency(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -23,10 +23,11 @@ from app.core.custom_exception import CustomException
 from app.core.enums.tool import ToolKind
 from app.core.settings import AppSettings, KnowledgeSettings, McpSettings, ScriptSandboxSettings
 from app.schemas.knowledge import KnowledgeSearchIn
-from app.services import knowledge_tool, mcp_tools
-from app.services.call_timeouts import effective_tool_timeout
-from app.services.embedding_adapter import embed_texts
-from app.services.knowledge_parser import KnowledgeProcessingError
+import app.services.knowledge.tool as knowledge_tool
+import app.services.mcp.tools as mcp_tools
+from app.services.providers.call_timeouts import effective_tool_timeout
+from app.services.providers.embedding_adapter import embed_texts
+from app.services.knowledge.parser import KnowledgeProcessingError
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.core.enums.model import ProviderKind

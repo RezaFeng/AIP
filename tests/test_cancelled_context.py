@@ -23,9 +23,9 @@ from app.models.auth import Admin
 from app.models.run import AgentRun
 from app.models.run import AgentRunMessage
 from app.models.base import Base
-from app.services import run_recovery as recovery_module
-from app.services.run_executor import execute_text_run
-from app.services.run_manager import (
+import app.services.runtime.recovery as recovery_module
+from app.services.runtime.executor import execute_text_run
+from app.services.runtime.manager import (
     append_model_boundary,
     append_reasoning_delta,
     append_text_delta,
@@ -36,7 +36,7 @@ from app.services.run_manager import (
     request_cancel,
     acknowledge_cancel,
 )
-from app.services.run_recovery import CANCELLED_CONTEXT_NOTE, cancelled_messages_since, cancelled_run_messages
+from app.services.runtime.recovery import CANCELLED_CONTEXT_NOTE, cancelled_messages_since, cancelled_run_messages
 from tests.test_run_executor import ScriptedModel
 
 

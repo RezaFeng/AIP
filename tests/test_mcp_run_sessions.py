@@ -27,11 +27,12 @@ from app.models.auth import Admin
 from app.models.run import AgentRun
 from app.models.base import Base, shanghai_now
 from app.core.enums.run import InterruptKind
-from app.services import mcp_tools, mcp_stdio
-from app.services.mcp_sessions import RunMcpSessions, McpSessionLostError, expire_mcp_owners
-from app.services.run_interrupts import persist_interrupt, resolve_interrupt
-from app.services.run_manager import claim_run, create_run, resume_interrupted_run, request_cancel
-from app.services.tool_delivery import ToolNotSentError
+import app.services.mcp.tools as mcp_tools
+import app.services.mcp.stdio as mcp_stdio
+from app.services.mcp.sessions import RunMcpSessions, McpSessionLostError, expire_mcp_owners
+from app.services.runtime.interrupts import persist_interrupt, resolve_interrupt
+from app.services.runtime.manager import claim_run, create_run, resume_interrupted_run, request_cancel
+from app.services.tools.delivery import ToolNotSentError
 
 
 @asynccontextmanager
@@ -108,7 +109,7 @@ async def http_server(monkeypatch):
             if task.done():
                 await task
             await asyncio.sleep(0.01)
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
+    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
     try:
         yield f"http://127.0.0.1:{port}/mcp", requests, deleted, entered
     finally:
@@ -299,7 +300,7 @@ def test_http_timeout_sends_cancel_keeps_session_and_continues(tmp_path, monkeyp
 @pytest.mark.parametrize("stop", ["cancel", "timeout", "expired", "revoked"])
 def test_stdio_run_reuse_and_protocol_cleanup(tmp_path, monkeypatch, stop):
     """真实子进程跨审批延续状态；取消/超时真实收包且进程、管道、临时凭据均回收。"""
-    from app.services.mcp_connections import connection_config
+    from app.services.mcp.connections import connection_config
 
     profile = {
         "image": "sha256:" + "a" * 64,
@@ -474,8 +475,8 @@ def test_real_worker_routing_preserves_http_state_across_approval(tmp_path, monk
     from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
     from langchain_core.messages import AIMessage
     from app.models.tool import RunTool, UserTool, UserToolVersion
-    from app.services.run_dispatcher import dispatch_next_run
-    from app.services.worker_tools import make_worker_tool_resolver
+    from app.services.runtime.dispatcher import dispatch_next_run
+    from app.services.tools.worker_tools import make_worker_tool_resolver
 
     class Model(FakeMessagesListChatModel):
         """仅替换模型上游，MCP 与调度均使用正式实现。"""
@@ -584,14 +585,14 @@ def test_real_worker_routing_preserves_http_state_across_approval(tmp_path, monk
                 assert paused.state == "interrupted", paused.failure_code
                 assert len(pool.entries) == 1 and len(requests) > 0
                 async with sessions.begin() as db:
-                    from app.services.run_manager import get_owned_interrupt
+                    from app.services.runtime.manager import get_owned_interrupt
 
                     saved_interrupt = await get_owned_interrupt(db, run.id, 1)
                     assert saved_interrupt.expires_at is None
                 # 用已经过去一年的本地计时模拟长时间人工等待，连接本身保持真实。
                 from sqlalchemy import select
                 from app.models.run import RunMcpSessionLease
-                from app.services.mcp_sessions import cleanup_abandoned_sessions
+                from app.services.mcp.sessions import cleanup_abandoned_sessions
 
                 entry = next(iter(pool.entries.values()))
                 assert entry.interrupt_paused_at is not None
@@ -646,8 +647,8 @@ def test_real_write_timeout_keeps_unknown_result_and_never_replays(tmp_path, mon
     from langchain_core.messages import AIMessage
     from sqlalchemy import select
     from app.models.tool import RunTool, UserTool, UserToolVersion, ToolInvocation
-    from app.services.run_dispatcher import dispatch_next_run
-    from app.services.worker_tools import make_worker_tool_resolver
+    from app.services.runtime.dispatcher import dispatch_next_run
+    from app.services.tools.worker_tools import make_worker_tool_resolver
 
     class Model(FakeMessagesListChatModel):
         """调用慢写工具，然后应由平台终止。"""
@@ -767,7 +768,7 @@ def test_other_worker_cleans_encrypted_http_resource_without_business_replay(tmp
     """失主会话由其他 Worker 用加密凭单 DELETE；失败节流后重试，不重新握手或执行业务。"""
     from sqlalchemy import select
     from app.models.run import RunMcpSessionLease
-    from app.services.mcp_sessions import cleanup_abandoned_sessions
+    from app.services.mcp.sessions import cleanup_abandoned_sessions
 
     async def exercise():
         async with database(tmp_path / "orphan.db") as sessions, http_server(monkeypatch) as (url, requests, deleted, _):
@@ -882,7 +883,7 @@ def test_resource_reaper_preserves_waiting_mcp_owner(tmp_path: Path, monkeypatch
     """通用回收不误删待审批 MCP 容器和凭据目录，取消或失主后仍回收。"""
     import time
     from app.core.enums.run import RunState
-    from app.services import tool_resources
+    import app.services.tools.resources as tool_resources
 
     async def exercise() -> None:
         """用隔离数据库和受控 Docker 元数据运行真实资源回收逻辑。"""
@@ -1002,7 +1003,7 @@ def test_session_caches_tools_list_invalidates_on_notification_and_owns_once(tmp
                     if task.done():
                         await task
                     await asyncio.sleep(0.01)
-            monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
+            monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
             url = f"http://127.0.0.1:{port}/mcp"
             schema = (await mcp_tools.discover_mcp_tools({"transport": "streamable_http", "url": url}))[0]["input_schema"]
             requests.clear()
@@ -1060,9 +1061,9 @@ def test_connection_stateful_config_default_and_override(monkeypatch) -> None:
     """连接配置默认声明为无状态，支持显式配置为有状态。"""
     from types import SimpleNamespace
     from app.schemas.mcp_connection import McpConnectionCreateIn
-    from app.services.mcp_connections import connection_config, connection_output
+    from app.services.mcp.connections import connection_config, connection_output
 
-    monkeypatch.setattr("app.services.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "93.184.216.34")
+    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "93.184.216.34")
     created = McpConnectionCreateIn(
         name="stateless_svc",
         transport="streamable_http",
@@ -1148,8 +1149,8 @@ def test_mcp_call_timeout_returns_error_to_model_without_killing_session(tmp_pat
     from app.models.provider import ModelCatalog
     from app.models.provider import ProviderConnection
     from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
-    from app.services.run_executor import execute_text_run
-    from app.services.worker_tools import make_worker_tool_resolver
+    from app.services.runtime.executor import execute_text_run
+    from app.services.tools.worker_tools import make_worker_tool_resolver
 
     async def exercise():
         async with database(tmp_path / "timeout_run.db") as sessions, http_server(monkeypatch) as (url, requests, deleted, entered):

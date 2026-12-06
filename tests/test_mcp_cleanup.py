@@ -15,7 +15,8 @@ from app.main import app
 from app.models.auth import Admin
 from app.models.base import Base
 from app.schemas import tool as tool_schemas
-from app.services import mcp_connections, mcp_tools
+import app.services.mcp.connections as mcp_connections
+import app.services.mcp.tools as mcp_tools
 
 
 def test_deprecated_mcp_symbols_removed() -> None:

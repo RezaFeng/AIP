@@ -17,11 +17,11 @@ from app.models.auth import Admin
 from app.models.run import AgentRunEvent
 from app.models.base import Base
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
-from app.services import mcp_tools
-from app.services.run_executor import execute_text_run
-from app.services.run_manager import create_run
-from app.services.run_calls import load_run_calls
-from app.services.worker_tools import make_worker_tool_resolver
+import app.services.mcp.tools as mcp_tools
+from app.services.runtime.executor import execute_text_run
+from app.services.runtime.manager import create_run
+from app.services.runtime.calls import load_run_calls
+from app.services.tools.worker_tools import make_worker_tool_resolver
 
 SCHEMA = {
     "type": "object",
@@ -170,7 +170,7 @@ def test_mcp_write_errors_still_stop_and_read_feedback_is_bounded(monkeypatch: p
 
     async def exercise():
         """只读反馈保持有界，写工具沿用终止语义。"""
-        from app.services.tool_arguments import MCPReadToolError
+        from app.services.tools.arguments import MCPReadToolError
 
         async def handle_result(payload):
             return json.dumps(payload, ensure_ascii=False)

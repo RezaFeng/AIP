@@ -21,16 +21,16 @@ from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.models.auth import Admin
 from app.schemas.skill_package import SkillDraftRevisionIn, SkillDraftStartIn, SkillDraftUpdateIn, SkillPackageCreateIn, SkillScriptTestIn
-from app.services.artifact_preview import PREVIEW_MEDIA_TYPES, build_artifact_preview
-from app.services.skill_access import (
+from app.services.artifacts.preview import PREVIEW_MEDIA_TYPES, build_artifact_preview
+from app.services.skills.access import (
     build_skill_export_zip,
     load_skill_workspace,
     read_skill_file_payload,
     serialize_draft_output,
     serialize_skill_output,
 )
-from app.services.skill_packages import MAX_PACKAGE_BYTES, MAX_RESOURCE_BYTES
-from app.services.skill_publish import (
+from app.services.skills.packages import MAX_PACKAGE_BYTES, MAX_RESOURCE_BYTES
+from app.services.skills.publish import (
     create_skill_package,
     import_skill_package,
     prepare_draft_script,

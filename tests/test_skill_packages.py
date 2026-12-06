@@ -18,7 +18,8 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.services import skill_packages as packages, skill_publish
+import app.services.skills.packages as packages
+import app.services.skills.publish as skill_publish
 from app.core.enums.common import Visibility
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
@@ -28,9 +29,9 @@ from app.models.base import Base
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
 from app.models.skill import SkillDraft, SkillVersionFile
 from app.models.tool import RunTool, UserTool, UserToolVersion
-from app.services.artifact_store import ArtifactValidationError
-from app.services.skill_package_runtime import load_run_skill_files, managed_script_resources, snapshot_skill_scripts
-from app.services.skill_reports import template_for_version
+from app.services.artifacts.store import ArtifactValidationError
+from app.services.skills.package_runtime import load_run_skill_files, managed_script_resources, snapshot_skill_scripts
+from app.services.skills.reports import template_for_version
 from tests.test_skill_reports import SCHEMA, template_bytes
 from tests.test_skills import skill_text
 
@@ -512,12 +513,12 @@ def test_published_package_script_executes_in_real_sandbox_and_records_calls(tmp
     from langchain_core.messages import AIMessage
     from app.models.agent import AgentConfig
     from app.models.tool import ToolInvocation
-    from app.services.run_calls import load_run_calls
-    from app.services.run_executor import execute_text_run
-    from app.services.run_manager import create_run
-    from app.services.skill_package_runtime import snapshot_run_skills
-    from app.services.tool_definitions import model_tool_name
-    from app.services.worker_tools import make_worker_tool_resolver
+    from app.services.runtime.calls import load_run_calls
+    from app.services.runtime.executor import execute_text_run
+    from app.services.runtime.manager import create_run
+    from app.services.skills.package_runtime import snapshot_run_skills
+    from app.services.tools.definitions import model_tool_name
+    from app.services.tools.worker_tools import make_worker_tool_resolver
     from tests.test_skills import SkillModel
 
     async def exercise():
@@ -614,7 +615,7 @@ def test_published_package_script_executes_in_real_sandbox_and_records_calls(tmp
                     AIMessage(content="固定包结果为42"),
                 ],
             )
-            from app.services import worker_tools
+            import app.services.tools.worker_tools as worker_tools
 
             runtime_results = []
             sandbox = worker_tools.run_script
@@ -653,7 +654,7 @@ def test_published_package_script_executes_in_real_sandbox_and_records_calls(tmp
 def test_required_tools_are_explicit_and_unambiguous() -> None:
     """声明工具不会授权新能力，缺失与重名都阻止关联。"""
     from app.core.custom_exception import CustomException
-    from app.services.skill_package_runtime import require_dependencies
+    from app.services.skills.package_runtime import require_dependencies
 
     async def exercise():
         """直接检查发布包与可授权工具集合的匹配关系。"""
@@ -726,7 +727,7 @@ def test_invalid_template_syntax_is_a_publish_blocker_not_server_error(tmp_path,
 
 def test_managed_script_resources_reuses_content_hash_readonly_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """包资源按 content_hash 落成只读共享目录，后续调用直接复用且不重复读取资源存储。"""
-    from app.services import skill_package_runtime
+    import app.services.skills.package_runtime as skill_package_runtime
 
     sandbox_dir = str(tmp_path / "sandbox")
 
@@ -806,7 +807,7 @@ def test_skill_routers_have_no_cross_router_imports() -> None:
 def test_skill_access_and_publish_service_layer_direct(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """不经 HTTP 层即可直接复用 skill_access 与 skill_publish 服务能力。"""
     from app.schemas.skill_package import SkillDraftUpdateIn
-    from app.services import skill_access
+    import app.services.skills.access as skill_access
 
     root = tmp_path / "service-resources"
     root.mkdir()

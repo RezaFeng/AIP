@@ -16,9 +16,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models.auth import Admin
 from app.models.base import Base
-from app.services.run_execution_context import RunBudgets, RunContext
-from app.services.run_executor import AuthorizedToolsMiddleware
-from app.services.run_manager import claim_run, create_run
+from app.services.runtime.execution_context import RunBudgets, RunContext
+from app.services.runtime.executor import AuthorizedToolsMiddleware
+from app.services.runtime.manager import claim_run, create_run
 
 
 def test_history_long_line_is_paged_without_losing_source(tmp_path: Path) -> None:
@@ -97,7 +97,7 @@ def test_history_long_line_is_paged_without_losing_source(tmp_path: Path) -> Non
 
 def test_history_snapshot_does_not_chase_appended_archive() -> None:
     """摘要继续往同一历史文件追加内容时，本轮分页仍能走到首次读取快照的末尾。"""
-    from app.services.conversation_history import read_conversation_history
+    from app.services.runtime.conversation_history import read_conversation_history
 
     path = "/conversation_history/current.md"
     state = {
@@ -138,7 +138,7 @@ def test_history_snapshot_does_not_chase_appended_archive() -> None:
 
 def test_history_legacy_lines_and_invalid_paging_arguments() -> None:
     """兼容旧式行数组，拒绝越权路径和无效分页参数，超出末尾返回 EOF。"""
-    from app.services.conversation_history import read_conversation_history
+    from app.services.runtime.conversation_history import read_conversation_history
 
     path = "/conversation_history/current.md"
     state = {

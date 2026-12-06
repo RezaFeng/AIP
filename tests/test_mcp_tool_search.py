@@ -21,13 +21,13 @@ from app.models.run import AgentRun
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
-from app.services.mcp_tool_search import search_score, selected_mcp_tools
-from app.services.run_dispatcher import dispatch_next_run
-from app.services.run_executor import execute_text_run
-from app.services.run_interrupts import resolve_interrupt
-from app.services.run_manager import create_run
-from app.services.worker_tools import McpToolSource, make_worker_tool_resolver
-from app.services import mcp_tools
+from app.services.mcp.tool_search import search_score, selected_mcp_tools
+from app.services.runtime.dispatcher import dispatch_next_run
+from app.services.runtime.executor import execute_text_run
+from app.services.runtime.interrupts import resolve_interrupt
+from app.services.runtime.manager import create_run
+from app.services.tools.worker_tools import McpToolSource, make_worker_tool_resolver
+import app.services.mcp.tools as mcp_tools
 from tests.test_mcp_results import remote_server
 from tests.test_mcp_run_sessions import database
 
@@ -129,7 +129,7 @@ def test_dynamic_graph_loads_only_matching_schemas_and_replaces_group(tmp_path, 
                 executed.append(int(remote_name.removeprefix("query_")))
                 return "查到订单"
 
-            monkeypatch.setattr("app.services.mcp_provider.invoke_mcp_tool", fake_invoke)
+            monkeypatch.setattr("app.services.mcp.provider.invoke_mcp_tool", fake_invoke)
 
             model = SearchModel(
                 responses=[
@@ -282,8 +282,8 @@ def test_selection_is_scoped_to_run_and_search_handles_chinese():
 def test_search_paging_duplicate_names_fixed_version_and_revocation(tmp_path, monkeypatch):
     """同名工具按 ID 区分，只返回 Run v1；分页不泄露未授权工具，撤权后拒绝搜索。"""
     from langchain.tools import ToolRuntime
-    from app.services.mcp_tool_search import make_tool_search
-    from app.services.tool_registry import ToolContext
+    from app.services.mcp.tool_search import make_tool_search
+    from app.services.tools.registry import ToolContext
     from tests.test_mcp_run_sessions import running
 
     async def exercise():
@@ -348,7 +348,7 @@ def test_search_paging_duplicate_names_fixed_version_and_revocation(tmp_path, mo
                 await search.coroutine("*", runtime)
             async with sessions.begin() as db:
                 (await db.get(UserTool, 2)).enabled = True
-            from app.services import mcp_tool_search
+            import app.services.mcp.tool_search as mcp_tool_search
 
             original_load = mcp_tool_search.load_run_tools
             reads = []
@@ -431,10 +431,10 @@ def test_dynamic_single_loaded_schema_still_obeys_context_budget(tmp_path, monke
 @pytest.mark.parametrize("kind", ["openai", "openai_compatible", "ollama", "anthropic", "azure_openai", "gemini", "bedrock"])
 def test_search_uses_existing_provider_tool_schema_adapters(monkeypatch, kind):
     """实际 SDK 仅构造并序列化普通函数声明，不发送付费或真实云请求。"""
-    from app.services.model_adapter import build_chat_model
-    from app.services.mcp_tool_search import make_tool_search
+    from app.services.providers.model_adapter import build_chat_model
+    from app.services.mcp.tool_search import make_tool_search
     from app.core.credentials import encrypt_credentials
-    from app.services.tool_registry import ToolContext
+    from app.services.tools.registry import ToolContext
 
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "fixture-only")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "fixture-only")
