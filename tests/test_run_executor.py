@@ -51,7 +51,7 @@ from app.models.skill import RunSkill, Skill, SkillVersion
 from app.cli import run_worker as run_worker_module
 import app.services.tools.code_execution as code_execution_tool_module
 import app.services.runtime.executor as run_executor_module
-import app.services.tools.worker_tools as worker_tools_module
+import app.services.runtime.worker_tools as worker_tools_module
 from app.services.artifacts.store import prune_artifacts, save_upload
 from app.services.tools.code_sandbox import CodeOutputFile
 from tests.artifact_fixtures import StaticCodeSandbox, build_docx_bytes, build_pdf_bytes, build_pptx_bytes, build_xlsx_bytes
@@ -3120,7 +3120,7 @@ def test_worker_lists_owned_text_artifacts_without_approval(tmp_path: Path, monk
         """在隔离环境执行异步场景：文件列表只提供元数据，仍计入工具预算并记录脱敏事件。"""
         from app.models.run import AgentMessageAttachment
         from app.models.run import AgentRunMessage
-        import app.services.runtime.session_files as session_files_module
+        import app.services.sessions.files as session_files_module
 
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'artifact-list.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)

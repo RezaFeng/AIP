@@ -33,7 +33,7 @@ from app.services.runtime.executor import AuthorizedToolsMiddleware
 from app.services.runtime.manager import claim_run, create_run
 from app.services.tools.registry import ToolCachePolicy, ToolCallAuthResult, ToolContext, ToolSourceContext, ToolSpec
 from app.services.tools.result_cache import resolve_tool_result_cache
-from app.services.tools.worker_tools import McpToolSource, ScriptToolSource
+from app.services.runtime.worker_tools import McpToolSource, ScriptToolSource
 
 
 class _MemoryRedis:

@@ -27,7 +27,7 @@ import app.services.workspace.coordination as workspace_coordination
 import app.services.workspace.routing as workspace_routing
 from app.services.runtime.prompt_assembly import build_untrusted_context_message
 from app.services.runtime.executor import execute_text_run
-from app.services.tools.worker_tools import make_worker_tool_resolver
+from app.services.runtime.worker_tools import make_worker_tool_resolver
 from app.services.workspace.continuation import is_workspace_continue
 from app.services.workspace.handoff import workspace_assignment_context
 from tests.test_ag_ui import environment

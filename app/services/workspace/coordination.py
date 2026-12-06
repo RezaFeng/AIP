@@ -34,7 +34,7 @@ from app.services.providers.model_stream import model_json_text
 from app.services.runtime.event_stream import notify_workspace_event
 from app.services.runtime.manager import TERMINAL_STATES, RunConflictError
 from app.services.workspace.stream import record_workspace_event
-from app.services.runtime.session_runs import create_session_run
+from app.services.sessions.runs import create_session_run
 from app.services.tools.registry import ToolContext
 from app.services.workspace.handoff import workspace_answer, workspace_origin, workspace_run_visible
 from app.services.workspace.hooks import register_workspace_run_hooks

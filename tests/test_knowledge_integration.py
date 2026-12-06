@@ -27,7 +27,7 @@ from app.services.knowledge.backend import vector_candidates
 from app.services.knowledge.jobs import prune_deleted_knowledge_blobs
 from app.services.providers.model_adapter import build_chat_model
 from app.services.runtime.executor import execute_text_run
-from app.services.tools.worker_tools import make_worker_tool_resolver
+from app.services.runtime.worker_tools import make_worker_tool_resolver
 from tests.test_knowledge import EVALUATION, _create_kb, _drain, _search, _seed_models, _upload
 from tests.test_m51_governance import _database, _http_platform
 

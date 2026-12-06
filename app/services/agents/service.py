@@ -30,7 +30,7 @@ from app.services.mcp.agent_binding import (
     validate_binding_versions,
     validate_connection_selection,
 )
-from app.services.agents.identity import audit
+from app.services.auth.identity import audit
 from app.services.knowledge.service import agent_knowledge_ids, selected_knowledge_bases
 from app.services.mcp.sync import agent_upgrade_preview, apply_agent_upgrades, replay_operation
 from app.services.providers.model_adapter import thinking_request_options, validate_output_token_setting
@@ -38,7 +38,7 @@ from app.services.providers.model_availability import model_availability_notice
 from app.services.agents.prompt_history import prompt_record
 from app.services.runtime.manager import TERMINAL_STATES, request_cancel
 from app.services.runtime.adapter import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
-from app.services.runtime.session_runs import check_cost_pricing
+from app.services.sessions.runs import check_cost_pricing
 from app.services.skills.package_runtime import check_agent_dependencies
 from app.services.skills.service import agent_skill_rows, selected_skills
 from app.services.tools.user_tools import selected_tools

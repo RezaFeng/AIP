@@ -40,7 +40,7 @@ from app.services.runtime.dispatcher import dispatch_next_run
 import app.services.runtime.adapter as runtime_adapter_module
 import app.services.runtime.dispatcher as run_dispatcher_module
 import app.services.artifacts.message_attachments as message_attachments_module
-import app.services.tools.worker_tools as worker_tools_module
+import app.services.runtime.worker_tools as worker_tools_module
 from app.services.runtime.executor import execute_text_run
 
 
@@ -245,11 +245,11 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
         monkeypatch.setattr(run_dispatcher_module, "build_chat_model", capture_model)
         artifact_root = tmp_path / "artifacts"
         artifact_root.mkdir(mode=0o700)
-        import app.services.runtime.session_files as session_files_module
+        import app.services.sessions.files as session_files_module
 
-        monkeypatch.setattr(artifact_api, "artifact_root", lambda: artifact_root)
-        monkeypatch.setattr(message_attachments_module, "artifact_root", lambda: artifact_root)
-        monkeypatch.setattr(session_files_module, "artifact_root", lambda: artifact_root)
+        monkeypatch.setattr(artifact_api, "artifact_root", lambda _settings=None: artifact_root)
+        monkeypatch.setattr(message_attachments_module, "artifact_root", lambda _settings=None: artifact_root)
+        monkeypatch.setattr(session_files_module, "artifact_root", lambda _settings=None: artifact_root)
         SessionModel.seen_inputs.clear()
         SessionModel.seen_tool_results.clear()
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'sessions.db'}")

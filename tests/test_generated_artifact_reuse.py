@@ -27,13 +27,13 @@ from app.models.base import Base, shanghai_now
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 import app.services.tools.code_execution as code_execution_tool_module
-import app.services.runtime.session_files as session_files_module
-import app.services.tools.worker_tools as worker_tools
+import app.services.sessions.files as session_files_module
+import app.services.runtime.worker_tools as worker_tools
 from app.services.artifacts.sources import load_read_source_artifact_ids
 from app.services.tools.code_sandbox import CodeOutputFile
 from app.services.artifacts.message_attachments import load_message_artifacts
 from app.services.runtime.manager import claim_run, complete_run, create_run, get_owned_messages
-from app.services.tools.worker_tools import make_worker_tool_resolver
+from app.services.runtime.worker_tools import make_worker_tool_resolver
 from tests.artifact_fixtures import StaticCodeSandbox, build_docx_bytes, build_pdf_bytes, build_xlsx_bytes
 
 

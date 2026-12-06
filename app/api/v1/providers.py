@@ -17,8 +17,8 @@ from app.models.agent import AgentConfig
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.schemas.provider import DiscoveredModelOut, ModelDiscoveryOut, ProviderCreateIn, ProviderKindOut, ProviderOut, ProviderUpdateIn
-from app.services.agents.catalog import commit_catalog, flush_catalog, get_provider_or_404, set_provider_credentials
-from app.services.agents.identity import audit
+from app.services.providers.catalog import commit_catalog, flush_catalog, get_provider_or_404, set_provider_credentials
+from app.services.auth.identity import audit
 from app.services.providers.provider_probe import normalize_base_url, probe_provider
 
 

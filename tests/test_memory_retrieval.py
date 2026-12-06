@@ -13,7 +13,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import tool
 
 from app.services.runtime.executor import execute_text_run
-from app.services.tools.worker_tools import make_worker_tool_resolver
+from app.services.runtime.worker_tools import make_worker_tool_resolver
 from tests.ag_ui_helpers import submit_agent_run
 from tests.test_ag_ui import environment
 from tests.test_knowledge import KnowledgeModel

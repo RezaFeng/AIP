@@ -28,7 +28,7 @@ from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
 from app.models.workspace import WorkspaceThread
 from app.services.runtime.manager import claim_run, create_run
 from app.services.tools.registry import ToolContext, ToolSourceContext
-from app.services.tools.worker_tools import DynamicSkillToolSource, make_worker_tool_resolver
+from app.services.runtime.worker_tools import DynamicSkillToolSource, make_worker_tool_resolver
 
 
 async def _setup_base_entities(sessions: async_sessionmaker, *, count: int = 20) -> tuple[list[int], int]:

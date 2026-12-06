@@ -28,13 +28,13 @@ from app.models.provider import ProviderConnection
 from app.models.skill import AgentSkill, Skill
 from app.models.tool import AgentTool, UserTool, UserToolVersion
 import app.services.skills.packages as packages
-import app.services.tools.worker_tools as worker_tools
+import app.services.runtime.worker_tools as worker_tools
 from app.services.runtime.executor import execute_text_run
 from app.services.runtime.manager import create_run
 from app.services.skills.package_runtime import snapshot_run_skills
 from app.services.skills.service import parse_skill_frontmatter
 from app.services.tools.user_tools import snapshot_run_tools
-from app.services.tools.worker_tools import make_worker_tool_resolver
+from app.services.runtime.worker_tools import make_worker_tool_resolver
 from tests.test_skills import SkillModel
 
 

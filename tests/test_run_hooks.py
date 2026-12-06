@@ -36,7 +36,7 @@ from app.services.runtime.manager import (
     fail_run,
     resume_interrupted_run,
 )
-from app.services.runtime.session_runs import create_session_run
+from app.services.sessions.runs import create_session_run
 from app.services.workspace.hooks import register_workspace_run_hooks
 
 

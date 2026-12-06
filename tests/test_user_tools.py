@@ -53,7 +53,7 @@ import app.services.mcp.tools as mcp_tools
 from app.services.mcp.tools import _PinnedMcpTransport
 from app.services.tools.script_sandbox import SandboxConfigurationError, run_script
 from app.services.tools.environments import docker_output
-from app.services.providers.outbound_policy import resolve_mcp_endpoint as validate_mcp_url
+from app.services.mcp.outbound_policy import resolve_mcp_endpoint as validate_mcp_url
 from app.services.skills.package_runtime import snapshot_run_skills
 from app.services.skills.service import validate_package
 from app.services.tools.definitions import (
@@ -63,7 +63,7 @@ from app.services.tools.definitions import (
     validate_tool_definition,
 )
 from app.services.tools.user_tools import snapshot_run_tools
-from app.services.tools.worker_tools import make_worker_tool_resolver
+from app.services.runtime.worker_tools import make_worker_tool_resolver
 
 
 class ToolModel(FakeMessagesListChatModel):
@@ -1124,7 +1124,7 @@ def test_mcp_modern_client_lifecycle_and_timeout(monkeypatch: pytest.MonkeyPatch
         seen.append(http_client)
         yield "read", "write", lambda: None
 
-    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
+    monkeypatch.setattr("app.services.mcp.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
     monkeypatch.setattr(mcp_tools, "streamable_http_client", fake_stream)
 
     async def exercise() -> None:

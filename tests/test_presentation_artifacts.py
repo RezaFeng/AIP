@@ -18,8 +18,8 @@ from sqlalchemy import select
 from app.api.v1 import artifacts as artifact_api
 import app.services.tools.code_execution as code_execution_tool_module
 import app.services.artifacts.message_attachments as message_attachments
-import app.services.runtime.session_files as session_files
-import app.services.tools.worker_tools as worker_tools
+import app.services.sessions.files as session_files
+import app.services.runtime.worker_tools as worker_tools
 from app.services.artifacts.intent import requested_artifact_suffixes
 from app.services.artifacts.preview import build_artifact_preview
 from app.services.artifacts.store import ArtifactValidationError, validate_file

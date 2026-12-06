@@ -48,7 +48,7 @@ from app.services.runtime.interrupts import persist_interrupt, resolve_interrupt
 from app.services.runtime.recovery import can_rewind_failed_run
 from app.services.runtime.adapter import RuntimeRunConfig, build_system_prompt
 from app.services.tools.registry import ToolContext
-from app.services.tools.worker_tools import TaskListToolSource, make_worker_tool_resolver
+from app.services.runtime.worker_tools import TaskListToolSource, make_worker_tool_resolver
 from tests.test_ag_ui import environment, validate_frames
 
 

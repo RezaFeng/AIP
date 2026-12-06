@@ -28,7 +28,7 @@ from app.models.run import RunInterrupt
 from app.models.tool import ToolInvocation
 from app.services.runtime.reconciler import CheckpointReadModel
 from app.services.runtime.checkpoint import open_async_checkpointer
-from app.services.runtime.session_models import MAX_HANDOFF_CHARACTERS, MAX_HANDOFF_TURNS, inherited_messages
+from app.services.sessions.models import MAX_HANDOFF_CHARACTERS, MAX_HANDOFF_TURNS, inherited_messages
 
 
 def branch_conflict(detail: str) -> CustomException:

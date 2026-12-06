@@ -518,7 +518,7 @@ def test_published_package_script_executes_in_real_sandbox_and_records_calls(tmp
     from app.services.runtime.manager import create_run
     from app.services.skills.package_runtime import snapshot_run_skills
     from app.services.tools.definitions import model_tool_name
-    from app.services.tools.worker_tools import make_worker_tool_resolver
+    from app.services.runtime.worker_tools import make_worker_tool_resolver
     from tests.test_skills import SkillModel
 
     async def exercise():
@@ -615,7 +615,7 @@ def test_published_package_script_executes_in_real_sandbox_and_records_calls(tmp
                     AIMessage(content="固定包结果为42"),
                 ],
             )
-            import app.services.tools.worker_tools as worker_tools
+            import app.services.runtime.worker_tools as worker_tools
 
             runtime_results = []
             sandbox = worker_tools.run_script

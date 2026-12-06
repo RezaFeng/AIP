@@ -16,7 +16,7 @@ from app.models.run import AgentRun
 from app.models.base import shanghai_now
 from app.models.mcp import McpConnection, McpConnectionShare
 from app.models.tool import RunTool, UserTool, UserToolVersion
-from app.services.agents.identity import audit
+from app.services.auth.identity import audit
 from app.services.mcp.access import connection_share
 from app.services.mcp.connections import owned_connection
 from app.services.mcp.policy import tool_callability_snapshot

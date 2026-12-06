@@ -35,7 +35,7 @@ from app.services.runtime.manager import (
     get_owned_run,
     transition_run_state,
 )
-from app.services.runtime.session_approval import prepare_session_grant, save_session_grant
+from app.services.sessions.approval import prepare_session_grant, save_session_grant
 
 
 class InterruptHandler(Protocol):

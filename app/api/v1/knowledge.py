@@ -41,7 +41,7 @@ from app.schemas.knowledge import KnowledgeCreateIn, KnowledgeRevisionIn, Knowle
 from app.services.agents.access import can_access_run_agent
 from app.services.artifacts.store import ArtifactValidationError, artifact_read_max_bytes, artifact_root, enforce_owner_quota, save_upload
 from app.services.providers.embedding_adapter import embed_texts, embedding_identity, load_embedding_model
-from app.services.agents.identity import audit
+from app.services.auth.identity import audit
 from app.services.knowledge.service import (
     TERMINAL_KNOWLEDGE_JOBS,
     cancel_knowledge_runs,

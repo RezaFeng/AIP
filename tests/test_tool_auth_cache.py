@@ -29,9 +29,9 @@ from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.runtime.execution_context import RunAuthorizationSnapshot, RunBudgets, RunContext
 from app.services.runtime.executor import AuthorizedToolsMiddleware
 from app.services.runtime.manager import claim_run, create_run
-from app.services.runtime.session_approval import allowed_session_tools, is_session_tool_allowed
+from app.services.sessions.approval import allowed_session_tools, is_session_tool_allowed
 from app.services.tools.registry import get_tool_spec
-from app.services.tools.worker_tools import make_worker_tool_resolver
+from app.services.runtime.worker_tools import make_worker_tool_resolver
 
 
 @contextlib.contextmanager
@@ -123,11 +123,11 @@ async def _seed_script_tools(sessions, count: int) -> tuple[object, list[tuple[U
 def test_tool_call_reuses_verified_snapshot_without_full_catalog_or_duplicate_lookup(tmp_path: Path, monkeypatch) -> None:
     """单次脚本工具调用只按 tool_id 查询一次 yp_run_tool，不扫描 Run 全部绑定也不重复查库。"""
     monkeypatch.setattr(
-        "app.services.tools.worker_tools.run_script",
+        "app.services.runtime.worker_tools.run_script",
         lambda *_args, **_kwargs: asyncio.sleep(0, result=json.dumps({"ok": True})),
     )
     monkeypatch.setattr(
-        "app.services.tools.worker_tools.require_script_environment",
+        "app.services.runtime.worker_tools.require_script_environment",
         lambda *_args, **_kwargs: asyncio.sleep(0, result=None),
     )
 

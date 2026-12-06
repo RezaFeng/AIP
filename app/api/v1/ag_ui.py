@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.services.runtime.session_runs import build_run_stream, create_session_run, get_authorized_run, get_visible_session, load_session_message_details
+from app.services.sessions.runs import build_run_stream, create_session_run, get_authorized_run, get_visible_session, load_session_message_details
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
 from app.core.enums.common import MessageRole
@@ -28,12 +28,12 @@ from app.models.run import RunInterrupt
 from app.schemas.agent_session import SessionRunCreateIn
 from app.services.runtime.ag_ui_projection import load_projection, register_ag_ui_delivery_hook
 from app.services.agents.access import can_use_agent
-from app.services.runtime.session_models import inherited_messages
-from app.services.runtime.ag_ui_history import protocol_conflict, public_history, public_message_id_exists
+from app.services.sessions.models import inherited_messages
+from app.services.sessions.ag_ui_history import protocol_conflict, public_history, public_message_id_exists
 from app.services.runtime.event_stream import notify_run_event
 from app.services.runtime.interrupts import resolve_interrupt
 from app.services.runtime.manager import RunConflictError, get_event_seq
-from app.services.runtime.session_approval import session_policy_output
+from app.services.sessions.approval import session_policy_output
 
 register_ag_ui_delivery_hook()
 

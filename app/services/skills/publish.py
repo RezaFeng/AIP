@@ -24,7 +24,7 @@ from app.models.skill import SkillTemplate
 from app.models.tool import UserTool, UserToolVersion
 from app.schemas.skill_package import SkillDraftUpdateIn
 from app.services.artifacts.store import ArtifactValidationError
-from app.services.agents.identity import audit
+from app.services.auth.identity import audit
 from app.services.tools.script_sandbox import run_script
 from app.services.skills.access import get_owned_skill
 from app.services.skills.packages import (

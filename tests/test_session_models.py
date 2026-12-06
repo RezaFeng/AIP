@@ -30,9 +30,9 @@ from app.models.base import Base
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.tool import AgentTool
-import app.services.runtime.session_models as session_models_module
+import app.services.sessions.models as session_models_module
 from app.services.runtime.executor import execute_text_run
-from app.services.runtime.session_models import effective_session_model, handoff_messages
+from app.services.sessions.models import effective_session_model, handoff_messages
 from tests.test_agent_sessions import FailingSessionModel, SessionModel
 
 

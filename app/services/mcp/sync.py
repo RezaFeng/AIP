@@ -22,7 +22,7 @@ from app.models.agent import AgentConfig
 from app.models.mcp import McpConnection, McpOperation
 from app.models.mcp import AgentMcpTool
 from app.models.tool import AgentTool, UserTool, UserToolVersion
-from app.services.agents.identity import audit
+from app.services.auth.identity import audit
 from app.services.mcp.agent_binding import agent_tool_rows
 from app.services.mcp.access import can_access_tool, connection_revocation_invalidity, require_group_access
 from app.services.mcp.connections import bind_connection

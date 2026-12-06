@@ -20,7 +20,7 @@ from app.models.run import AgentRunMessage
 from app.models.run import AgentRunPublicHistory
 from app.services.runtime.ag_ui_projection import load_projection, projection_messages
 from app.services.runtime.manager import TERMINAL_STATES
-from app.services.runtime.session_models import inherited_messages
+from app.services.sessions.models import inherited_messages
 
 # 修改投影消息的身份、结构或内容时递增，避免复用旧实现的派生结果。
 PUBLIC_HISTORY_PROJECTION_VERSION = 2

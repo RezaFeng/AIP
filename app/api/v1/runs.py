@@ -23,6 +23,7 @@ from app.core.security import (
     require_admin,
 )
 from app.db.session import get_db_session
+from app.models.artifact import Artifact
 from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.schemas.run import (
@@ -49,7 +50,7 @@ from app.services.runtime.manager import (
     get_owned_run,
     request_cancel,
 )
-from app.services.runtime.session_runs import build_run_stream, get_authorized_run
+from app.services.sessions.runs import build_run_stream, get_authorized_run
 from app.services.runtime.worker_monitor import inspect_worker_status
 from app.services.runtime.calls import load_run_calls
 from app.services.runtime.model_calls import list_run_model_calls

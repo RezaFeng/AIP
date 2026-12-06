@@ -51,7 +51,7 @@ from app.services.knowledge.jobs import process_next_knowledge_job, prune_delete
 from app.services.knowledge.parser import KnowledgeProcessingError, chunk_knowledge, parse_knowledge, parse_knowledge_isolated
 from app.services.runtime.executor import execute_text_run
 from app.services.runtime.manager import claim_run, fail_run
-from app.services.tools.worker_tools import make_worker_tool_resolver
+from app.services.runtime.worker_tools import make_worker_tool_resolver
 from tests.test_m51_governance import _database, _http_platform
 
 EVALUATION = json.loads((Path(__file__).parent / "fixtures" / "m6_retrieval.json").read_text())

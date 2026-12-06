@@ -49,11 +49,11 @@ from app.core.enums.mcp import McpToolSchemaMode
 from app.core.enums.skill import SkillActivityPhase
 from app.core.enums.knowledge import KnowledgeAnswerMode
 from app.core.settings import AppSettings
-from app.services.providers.call_timeouts import effective_tool_timeout
+from app.services.tools.call_timeouts import effective_tool_timeout
 from app.services.runtime.conversation_history import conversation_history_paths as _conversation_history_paths, read_conversation_history
 from app.services.providers.model_availability import record_model_availability
 from app.services.providers.model_adapter import classify_model_failure, is_model_context_overflow
-from app.services.providers.model_connection_retry import ModelRetryWindowExpired, invoke_model_with_connection_retry
+from app.services.runtime.model_connection_retry import ModelRetryWindowExpired, invoke_model_with_connection_retry
 from app.services.tools.arguments import ScriptInputToolError, ToolArgumentsError, is_tool_argument_error
 from app.services.runtime.call_failures import ToolExecutionError, call_failure_message, tool_exception_failure, tool_result_failure
 from app.services.knowledge.policy import load_knowledge_scope
@@ -89,7 +89,7 @@ from app.services.runtime.execution_context import (
     ToolResolver,
     default_post_turn_processors,
 )
-from app.services.runtime.session_approval import allowed_session_tools
+from app.services.sessions.approval import allowed_session_tools
 from app.services.runtime.approval_policy import denied_in_run, denied_tool_names
 from app.services.agents.access import can_access_run_agent
 from app.services.artifacts.intent import requested_artifact_suffixes
@@ -120,7 +120,7 @@ from app.services.runtime.manager import (
     resume_interrupted_run,
     timeout_run,
 )
-from app.services.runtime.session_models import handoff_messages
+from app.services.sessions.models import handoff_messages
 from app.services.skills.reports import activate_skill_report, required_report_skill_ids
 from app.models.workspace import WorkspaceDispatch
 from app.services.runtime.checkpoint import open_async_checkpointer

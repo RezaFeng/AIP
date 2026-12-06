@@ -23,7 +23,7 @@ from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
 from app.services.runtime.executor import execute_text_run
 from app.services.runtime.interrupts import resolve_interrupt
 from app.services.runtime.manager import create_run
-from app.services.tools.worker_tools import make_worker_tool_resolver
+from app.services.runtime.worker_tools import make_worker_tool_resolver
 
 
 class TicketModel(FakeMessagesListChatModel):

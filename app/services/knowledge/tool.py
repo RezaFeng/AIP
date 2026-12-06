@@ -12,7 +12,7 @@ from langchain_core.tools import BaseTool, ToolException, tool
 from sqlalchemy import select
 
 from app.core.settings import AppSettings
-from app.services.providers.call_timeouts import effective_tool_timeout
+from app.services.tools.call_timeouts import effective_tool_timeout
 from app.models.knowledge import RunKnowledgeBase
 from app.schemas.knowledge import KnowledgeSearchIn
 from app.services.knowledge.service import read_knowledge_chunk_context, search_knowledge

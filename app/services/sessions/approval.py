@@ -18,7 +18,7 @@ from app.models.run import AgentRun
 from app.models.run import AgentRunEvent
 from app.models.session import AgentSession
 from app.models.tool import RunTool, UserTool, UserToolVersion
-from app.services.agents.identity import audit
+from app.services.auth.identity import audit
 from app.services.mcp.policy import tool_callability
 from app.services.runtime.manager import (
     RunConflictError,

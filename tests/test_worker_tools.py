@@ -28,12 +28,12 @@ from app.models.base import Base, shanghai_now
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 import app.services.tools.code_execution as code_execution_tool_module
-import app.services.runtime.session_files as session_files_module
-import app.services.tools.worker_tools as worker_tools_module
+import app.services.sessions.files as session_files_module
+import app.services.runtime.worker_tools as worker_tools_module
 from app.services.artifacts.store import save_upload
 from app.services.tools.code_sandbox import CodeOutputFile
 from app.services.runtime.manager import claim_run, create_run, request_cancel
-from app.services.tools.worker_tools import make_worker_tool_resolver
+from app.services.runtime.worker_tools import make_worker_tool_resolver
 from app.services.tools.registry import ToolRegistry, ToolSpec
 from tests.artifact_fixtures import StaticCodeSandbox, build_pdf_bytes, build_xlsx_bytes
 
@@ -47,8 +47,8 @@ def test_text_artifact_tool_rechecks_authorization(tmp_path: Path, monkeypatch: 
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         root = tmp_path / "private-artifacts"
         root.mkdir(mode=0o700)
-        monkeypatch.setattr(code_execution_tool_module, "artifact_root", lambda: root)
-        monkeypatch.setattr(session_files_module, "artifact_root", lambda: root)
+        monkeypatch.setattr(code_execution_tool_module, "artifact_root", lambda _settings=None: root)
+        monkeypatch.setattr(session_files_module, "artifact_root", lambda _settings=None: root)
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
@@ -131,6 +131,7 @@ def test_text_artifact_tool_rechecks_authorization(tmp_path: Path, monkeypatch: 
                 tools, interrupt_on = await resolver(db, enabled)
             assert interrupt_on == {}
             assert {item.name for item in tools} == {
+                "ask_user",
                 "list_session_files",
                 "read_session_file",
                 "update_task_list",

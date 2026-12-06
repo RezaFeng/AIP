@@ -31,8 +31,8 @@ from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.run import RunArtifactRead
 import app.services.artifacts.message_attachments as message_attachments
-import app.services.runtime.session_files as session_files
-import app.services.tools.worker_tools as worker_tools
+import app.services.sessions.files as session_files
+import app.services.runtime.worker_tools as worker_tools
 from app.services.artifacts.store import save_upload
 from app.services.runtime.executor import execute_text_run
 from app.services.runtime.manager import create_run

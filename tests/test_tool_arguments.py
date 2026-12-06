@@ -23,7 +23,7 @@ from app.models.run import AgentRunEvent
 from app.models.base import Base
 from app.models.tool import AgentTool, ToolInvocation, UserTool, UserToolVersion
 import app.services.tools.environments as tool_environments
-import app.services.tools.worker_tools as worker_tools
+import app.services.runtime.worker_tools as worker_tools
 from app.services.runtime.executor import execute_text_run
 from app.services.runtime.manager import create_run
 from app.services.tools.user_tools import snapshot_run_tools

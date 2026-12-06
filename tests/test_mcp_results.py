@@ -38,7 +38,7 @@ from app.services.runtime.manager import create_run, request_cancel
 from app.services.tools.execution import CURRENT_TOOL_CALL_ID
 from app.services.tools.registry import ToolContext
 from app.services.tools.results import read_result_page, result_reader_tool
-from app.services.tools.worker_tools import make_worker_tool_resolver
+from app.services.runtime.worker_tools import make_worker_tool_resolver
 from tests.test_mcp_approval_continue import Model
 from tests.test_mcp_run_sessions import database, running
 
@@ -274,7 +274,7 @@ async def remote_server(monkeypatch, *, error=False):
             if task.done():
                 await task
             await asyncio.sleep(0.01)
-    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
+    monkeypatch.setattr("app.services.mcp.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
     try:
         yield f"http://127.0.0.1:{sock.getsockname()[1]}/mcp", calls
     finally:

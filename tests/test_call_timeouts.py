@@ -25,7 +25,7 @@ from app.core.settings import AppSettings, KnowledgeSettings, McpSettings, Scrip
 from app.schemas.knowledge import KnowledgeSearchIn
 import app.services.knowledge.tool as knowledge_tool
 import app.services.mcp.tools as mcp_tools
-from app.services.providers.call_timeouts import effective_tool_timeout
+from app.services.tools.call_timeouts import effective_tool_timeout
 from app.services.providers.embedding_adapter import embed_texts
 from app.services.knowledge.parser import KnowledgeProcessingError
 from app.models.provider import ModelCatalog

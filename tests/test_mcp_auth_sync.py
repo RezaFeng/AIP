@@ -236,7 +236,7 @@ def test_mcp_official_protocol_shares_auth_for_discovery_and_call(monkeypatch, m
         self.transport = httpx.ASGITransport(app=observe)
 
     monkeypatch.setattr(mcp_tools._PinnedMcpTransport, "__init__", transport)
-    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
+    monkeypatch.setattr("app.services.mcp.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
     data = {
         "auth_type": mode,
         "api_key_header": "X-Custom-Key",
@@ -290,7 +290,7 @@ def test_mcp_official_protocol_shares_auth_for_discovery_and_call(monkeypatch, m
 def test_sync_publish_upgrade_idempotency_and_revocation(tmp_path: Path, monkeypatch) -> None:
     """实际接口贯穿差异、部分发布、重试、Agent 选择升级、租户撤销与旧快照。"""
     monkeypatch.setattr(get_config(), "CREDENTIAL_ENCRYPTION_KEY", Fernet.generate_key().decode())
-    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
+    monkeypatch.setattr("app.services.mcp.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
     definitions = [remote("search"), remote("unknown", read=None)]
     discoveries = []
 

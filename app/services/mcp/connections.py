@@ -19,7 +19,7 @@ from app.models.mcp import McpConnection
 from app.models.tool import RunTool, UserToolVersion
 from app.core.credentials import decrypt_credentials, encrypt_credentials
 from app.services.mcp.auth import auth_config, http_credentials
-import app.services.providers.outbound_policy as outbound_policy
+import app.services.mcp.outbound_policy as outbound_policy
 from app.services.runtime.manager import request_cancel
 
 

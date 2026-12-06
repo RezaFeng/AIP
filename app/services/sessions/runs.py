@@ -57,7 +57,7 @@ from app.services.runtime.manager import (
     replay_events,
 )
 from app.services.runtime.presentation import load_run_presentation
-from app.services.runtime.session_models import effective_session_model, session_model_conflict, validate_session_model
+from app.services.sessions.models import effective_session_model, session_model_conflict, validate_session_model
 from app.services.skills.package_runtime import snapshot_run_skills
 from app.services.tools.user_tools import snapshot_run_tools
 from app.services.workspace.handoff import can_read_workspace_sources, workspace_run_visible

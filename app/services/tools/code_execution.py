@@ -24,14 +24,14 @@ from app.services.artifacts.store import (
     artifact_root,
     stage_generated_artifact,
 )
-from app.services.providers.call_timeouts import effective_tool_timeout
+from app.services.tools.call_timeouts import effective_tool_timeout
 from app.services.tools.code_sandbox import (
     CodeInputFile,
     CodeSandboxBackend,
     DockerCodeSandbox,
 )
 from app.services.artifacts.private_blob_store import read_blob
-from app.services.runtime.session_files import find_readable_session_file
+from app.services.sessions.files import find_readable_session_file
 from app.services.tools.registry import ToolContext
 
 CODE_EXECUTION_PROMPT_FRAGMENT = (

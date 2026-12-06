@@ -36,7 +36,7 @@ from app.services.runtime.executor import execute_text_run
 from app.services.runtime.manager import append_tool_event, claim_run, complete_run, create_run, fail_run, reserve_tool_call
 from app.services.runtime.recovery import can_rewind_failed_run
 from app.services.tools.registry import ToolContext
-from app.services.tools.worker_tools import CodeExecutionToolSource, make_worker_tool_resolver
+from app.services.runtime.worker_tools import CodeExecutionToolSource, make_worker_tool_resolver
 from tests.test_ag_ui import environment
 from tests.test_run_executor import ScriptedModel
 

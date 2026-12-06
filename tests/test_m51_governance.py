@@ -50,7 +50,7 @@ from app.services.tools.resources import (
 )
 from app.services.tools.user_tools import load_run_tools
 from app.services.runtime.executor import execute_text_run
-from app.services.tools.worker_tools import make_worker_tool_resolver
+from app.services.runtime.worker_tools import make_worker_tool_resolver
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage
 
@@ -224,7 +224,7 @@ def test_mcp_discovery_rejects_unbounded_pages_and_schema(monkeypatch) -> None:
 def test_mcp_credentials_rotate_clear_revoke_and_cancel_old_runs(tmp_path, monkeypatch) -> None:
     """轮换及清除连接凭据并重绑定工具，远端失联时仍可撤销，跨用户不可管理密钥。"""
     tokens = []
-    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
+    monkeypatch.setattr("app.services.mcp.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
 
     async def discover(config, secret, **_kwargs):
         """模拟有凭据和匿名发现，记录实际使用的密钥。"""
@@ -758,7 +758,7 @@ def test_external_write_injects_idempotency_and_never_replays(tmp_path, monkeypa
 
 def test_credential_revoke_closes_approval_and_signals_running_run(tmp_path, monkeypatch) -> None:
     """撤销凭据同时关闭待审批 Run，执行中的 Run 收到跨进程可见的取消请求。"""
-    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
+    monkeypatch.setattr("app.services.mcp.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
 
     async def discover(config, secret, **_kwargs):
         """提供真实 API 所需的只读工具发现信息。"""
@@ -842,7 +842,7 @@ def test_credential_revoke_closes_approval_and_signals_running_run(tmp_path, mon
 
 def test_write_contract_requires_admin_evidence_and_resets_for_new_version(tmp_path, monkeypatch) -> None:
     """普通用户不能自行开放外部写，管理员验收只适用于指定不可变版本。"""
-    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
+    monkeypatch.setattr("app.services.mcp.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
 
     async def discover(config, secret, **_kwargs):
         """发现具有明确字符串幂等键的外部写工具。"""
@@ -926,7 +926,7 @@ def test_write_contract_requires_admin_evidence_and_resets_for_new_version(tmp_p
 def test_mcp_discovery_api_rejects_capacity_without_contacting_upstream(tmp_path, monkeypatch) -> None:
     """连接发现与正式调用共享名额，容量满时返回 429 且不请求远端，旧工具发现接口已删除。"""
     monkeypatch.setattr(get_config(), "TOOL_CALL_USER_LIMIT", 1)
-    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
+    monkeypatch.setattr("app.services.mcp.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
     contacted = []
 
     async def discover(config, secret, **_kwargs):
@@ -1090,7 +1090,7 @@ def test_mcp_sdk_authenticated_discovery_rotation_and_failures(tmp_path: Path, m
         self.max_bytes = get_config().MCP_RESPONSE_MAX_BYTES
         self.transport = httpx.ASGITransport(app=authenticated)
 
-    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
+    monkeypatch.setattr("app.services.mcp.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
     monkeypatch.setattr(_PinnedMcpTransport, "__init__", initialize_transport)
 
     async def exercise():

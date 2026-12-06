@@ -18,7 +18,7 @@ from app.core.settings import (
     ScriptSandboxSettings,
 )
 from app.models.run import AgentRun
-from app.services.providers.call_timeouts import effective_tool_timeout
+from app.services.tools.call_timeouts import effective_tool_timeout
 from app.services.runtime.event_stream import RunEventBuffer
 from app.services.runtime.execution_context import (
     RunAuthorizationSnapshot,

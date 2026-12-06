@@ -142,7 +142,7 @@ def test_workspace_sales_spreadsheet_tool(tmp_path, monkeypatch):
     from app.core.config import get_config
     from app.services.tools.code_sandbox import CodeOutputFile
     from app.services.runtime.executor import execute_text_run
-    from app.services.tools.worker_tools import make_worker_tool_resolver
+    from app.services.runtime.worker_tools import make_worker_tool_resolver
     from tests.artifact_fixtures import StaticCodeSandbox, build_xlsx_bytes
     from tests.test_knowledge import KnowledgeModel
 
@@ -347,7 +347,7 @@ def test_auto_chat_with_model_switch_history_and_file(tmp_path, monkeypatch):
     from app.models.provider import ModelCatalog
     import app.services.workspace.routing as workspace_routing
     from app.services.runtime.executor import execute_text_run
-    from app.services.tools.worker_tools import make_worker_tool_resolver
+    from app.services.runtime.worker_tools import make_worker_tool_resolver
     from tests.test_knowledge import KnowledgeModel
 
     class Router:
@@ -496,7 +496,7 @@ def test_workspace_model_tool_read_requires_approval(tmp_path, monkeypatch):
 
     from app.core.config import get_config
     from app.services.runtime.executor import execute_text_run
-    from app.services.tools.worker_tools import make_worker_tool_resolver
+    from app.services.runtime.worker_tools import make_worker_tool_resolver
     from tests.test_knowledge import KnowledgeModel
 
     monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
@@ -709,7 +709,7 @@ def test_workspace_evidence_and_review_are_durable(tmp_path, monkeypatch):
     import app.services.workspace.coordination as workspace_coordination
     import app.services.workspace.routing as workspace_routing
     from app.services.runtime.dispatcher import dispatch_next_run
-    from app.services.tools.worker_tools import make_worker_tool_resolver
+    from app.services.runtime.worker_tools import make_worker_tool_resolver
     from tests.test_knowledge import KnowledgeModel
 
     async def plan(*args, **kwargs):

@@ -8,7 +8,7 @@ from app.core.custom_exception import CustomException
 from app.core.enums.common import Visibility
 from app.models.skill import Skill, SkillVersion
 from app.models.skill import SkillDraft
-from app.services.agents.identity import audit
+from app.services.auth.identity import audit
 from app.services.skills.packages import export_version_zip, package_digest, read_resource
 from app.services.skills.reports import template_key
 from app.services.skills.service import package_path, selected_skills

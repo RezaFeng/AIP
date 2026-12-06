@@ -19,7 +19,7 @@ from app.db.session import get_db_session
 from app.models.auth import Admin
 from app.models.auth import AuthSession
 from app.schemas.auth import LoginIn, PasswordChangeIn, ProfileUpdateIn, RefreshIn, TokenOut, UserOut
-from app.services.agents.identity import (
+from app.services.auth.identity import (
     audit,
     check_login_limit,
     check_user_password,

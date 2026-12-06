@@ -59,7 +59,7 @@ from app.services.runtime.manager import expire_interrupts, expire_queued_runs, 
 from app.services.runtime.reconciler import reconcile_expired_runs
 from app.services.runtime.checkpoint import open_async_checkpointer
 from app.services.runtime.worker_monitor import WORKER_STALE_SECONDS, prune_worker_heartbeats, register_worker, stop_worker, touch_worker
-from app.services.tools.worker_tools import make_worker_tool_resolver
+from app.services.runtime.worker_tools import make_worker_tool_resolver
 from app.services.runtime.ag_ui_projection import register_ag_ui_delivery_hook
 from app.services.workspace.hooks import register_workspace_run_hooks
 

@@ -32,7 +32,7 @@ from app.services.mcp.sdk_adapter import (
     bind_transport_control,
 )
 from app.services.mcp.stdio import stdio_connection
-from app.services.providers.outbound_policy import McpEndpointDenied, async_resolve_mcp_endpoint
+from app.services.mcp.outbound_policy import McpEndpointDenied, async_resolve_mcp_endpoint
 from app.services.tools.arguments import MCPReadToolError
 from app.services.tools.delivery import ToolNotSentError, ToolNotSentTimeoutError, mark_request_not_sent
 

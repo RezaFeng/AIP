@@ -23,7 +23,7 @@ from app.db.session import get_db_session
 from app.models.auth import Admin
 from app.models.mcp import McpConnection, McpConnectionShare
 from app.schemas.mcp_connection import McpConnectionCreateIn, McpConnectionUpdateIn, McpConnectionShareIn, McpSyncIn
-from app.services.agents.identity import audit
+from app.services.auth.identity import audit
 from app.services.mcp.access import connection_share
 from app.services.mcp.connections import (
     cancel_connection_runs,
@@ -36,7 +36,7 @@ from app.services.mcp.directory import cancel_shared_runs, connection_directory,
 from app.services.mcp.policy import cancel_tightened_tool_runs
 from app.services.mcp.sync import apply_connection_sync, connection_preview, replay_operation
 from app.services.mcp.tools import discover_mcp_tools
-from app.services.providers.outbound_policy import McpEndpointDenied
+from app.services.mcp.outbound_policy import McpEndpointDenied
 from app.core.credentials import decrypt_credentials
 from app.services.tools.execution import ToolCapacityError, tool_execution_slot
 

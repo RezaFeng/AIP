@@ -60,7 +60,7 @@ def test_shared_connection_api_and_revocation(tmp_path: Path, monkeypatch: pytes
             "test": PROFILE,
         },
     )
-    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
+    monkeypatch.setattr("app.services.mcp.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
     received = []
 
     async def discover(target, secret, **_kwargs):
@@ -492,7 +492,7 @@ def test_worker_uses_pinned_connection(tmp_path: Path, monkeypatch: pytest.Monke
     from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
     from langchain_core.messages import AIMessage
     from app.services.runtime.executor import execute_text_run
-    from app.services.tools.worker_tools import make_worker_tool_resolver
+    from app.services.runtime.worker_tools import make_worker_tool_resolver
     from app.models.tool import ToolInvocation
 
     observed = []

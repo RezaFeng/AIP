@@ -29,7 +29,7 @@ from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog
 from app.models.memory import MemoryExtractionAgent, MemoryExtractionJob, MemorySettings, PersonalMemory
 from app.services.knowledge.backend import knowledge_tokens
-from app.services.providers.model_connection_retry import model_retry_hint
+from app.services.runtime.model_connection_retry import model_retry_hint
 from app.services.memory.service import active_memory, visible_source_run
 from app.services.providers.retry_cooldown import UpstreamCoolingDown, claim_recovery_probe, finish_recovery_probe, open_cooldown
 from app.services.providers.retry_policy import retry_delay_seconds

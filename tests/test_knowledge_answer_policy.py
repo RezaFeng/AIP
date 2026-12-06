@@ -29,7 +29,7 @@ from app.models.knowledge import KnowledgeRetrieval, RunKnowledgeBase
 from app.services.knowledge.policy import KNOWLEDGE_INSUFFICIENT, load_knowledge_scope
 from app.services.runtime.executor import execute_text_run
 from app.services.runtime.manager import RunConflictError, create_run
-from app.services.tools.worker_tools import make_worker_tool_resolver
+from app.services.runtime.worker_tools import make_worker_tool_resolver
 from tests.test_knowledge import KnowledgeModel, _create_kb, _drain, _seed_models, _upload
 from tests.test_m51_governance import _database, _http_platform
 

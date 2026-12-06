@@ -30,7 +30,7 @@ from app.models.skill import SkillScript
 from app.models.skill import SkillTemplate
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
 from app.models.workspace import WorkspaceDispatch
-from app.services.providers.call_timeouts import effective_tool_timeout
+from app.services.tools.call_timeouts import effective_tool_timeout
 from app.services.tools.code_execution import CODE_EXECUTION_PROMPT_FRAGMENT, code_execution_tool
 from app.services.tools.code_sandbox import CodeSandboxBackend
 from app.services.knowledge.tool import knowledge_context_tool, knowledge_search_tool
@@ -44,8 +44,8 @@ from app.core.credentials import decrypt_credentials
 from app.services.runtime.event_stream import notify_run_event
 from app.services.runtime.manager import append_running_event
 from app.services.tools.script_sandbox import ScriptInputRejected, run_script
-from app.services.runtime.session_approval import is_session_tool_allowed
-from app.services.runtime.session_files import list_session_files_tool, read_session_file_tool, session_files_prompt_fragment
+from app.services.sessions.approval import is_session_tool_allowed
+from app.services.sessions.files import list_session_files_tool, read_session_file_tool, session_files_prompt_fragment
 from app.services.skills.package_runtime import managed_script_resources, run_skill_script_resources, unmanaged_skill_scripts
 from app.schemas.ask_user import ASK_USER_TOOL_NAME
 from app.schemas.task_list import TASK_LIST_TOOL_NAME

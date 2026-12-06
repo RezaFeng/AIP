@@ -128,7 +128,7 @@ def test_read_confirmation_versions_sharing_and_callability(tmp_path: Path, monk
         return [remote]
 
     monkeypatch.setattr("app.api.v1.tools.discover_mcp_tools", discover)
-    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
+    monkeypatch.setattr("app.services.mcp.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
 
     async def exercise() -> None:
         """私有库中执行真实接口，保留版本历史和按使用者过滤的目录。"""
@@ -516,7 +516,7 @@ def test_official_mcp_http_protocol_preserves_delivery_evidence(monkeypatch: pyt
         self.transport = httpx.ASGITransport(app=unreliable)
 
     monkeypatch.setattr(mcp_tools._PinnedMcpTransport, "__init__", initialize_transport)
-    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
+    monkeypatch.setattr("app.services.mcp.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
 
     async def exercise() -> None:
         """正式 SDK 执行发现与调用，证明预检失败和发送后断线可被区分。"""
@@ -577,7 +577,7 @@ def test_legacy_run_keeps_stronger_approval_when_current_policy_relaxes(tmp_path
     from app.models.tool import RunTool
     from app.services.mcp.policy import cancel_tightened_tool_runs
     from app.services.runtime.manager import claim_run, create_run
-    from app.services.tools.worker_tools import make_worker_tool_resolver
+    from app.services.runtime.worker_tools import make_worker_tool_resolver
 
     async def exercise() -> None:
         """真实解析固定旧版本及当前发布策略，验证历史待审批语义。"""

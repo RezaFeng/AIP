@@ -29,7 +29,7 @@ uv run yp dev
 | 目录 | 内容 |
 | --- | --- |
 | `app/api/v1`、`app/schemas` | HTTP 路由、认证授权和接口契约（单层按资源划分，禁止子包）。 |
-| `app/services/<domain>` | 按 10 个核心业务域分包的业务逻辑层（`agents`、`artifacts`、`knowledge`、`mcp`、`memory`、`providers`、`runtime`、`skills`、`tools`、`workspace`）。 |
+| `app/services/<domain>` | 按 12 个核心业务域分包的业务逻辑层（`agents`、`artifacts`、`auth`、`knowledge`、`mcp`、`memory`、`providers`、`runtime`、`sessions`、`skills`、`tools`、`workspace`）。 |
 | `app/models`、`app/db` | 按领域聚合根合并的业务模型（单层扁平）和数据库连接。 |
 | `migrations` | Alembic 迁移与结构比较。 |
 | `web/src` | React 页面、组件、交互及样式。 |

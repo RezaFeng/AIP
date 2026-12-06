@@ -40,12 +40,12 @@ import app.services.tools.code_execution as code_execution_tool_module
 import app.services.skills.packages as packages
 import app.services.skills.reports as skill_reports
 import app.services.artifacts.message_attachments as message_attachments
-import app.services.tools.worker_tools as worker_tools
+import app.services.runtime.worker_tools as worker_tools
 from app.services.tools.code_sandbox import CodeOutputFile
 from app.api.v1 import artifacts as artifact_api
 from app.services.skills.package_runtime import load_run_skill_files
 from app.services.runtime.executor import execute_text_run
-from app.services.tools.worker_tools import make_worker_tool_resolver
+from app.services.runtime.worker_tools import make_worker_tool_resolver
 from tests.artifact_fixtures import StaticCodeSandbox, build_docx_bytes
 from tests.test_skills import SkillModel, skill_text
 

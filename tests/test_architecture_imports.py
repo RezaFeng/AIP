@@ -269,11 +269,13 @@ def test_services_organized_into_domain_subpackages() -> None:
     allowed_domains = {
         "agents",
         "artifacts",
+        "auth",
         "knowledge",
         "mcp",
         "memory",
         "providers",
         "runtime",
+        "sessions",
         "skills",
         "tools",
         "workspace",
@@ -336,3 +338,25 @@ def test_domain_internal_boundaries() -> None:
                 if owner_domain != allowed_domain and module_name in protected:
                     violations.append(f"{rel}:{lineno} -> {module_name}")
     assert not violations, "发现跨业务域越界导入内部实现模块:\n" + "\n".join(violations)
+
+
+def test_foundation_service_domains_never_depend_upward() -> None:
+    """基础域（auth、providers）禁止反向依赖上层编排或工具域。"""
+    services_dir = APP_ROOT / "services"
+    auth_forbidden = tuple(
+        f"app.services.{p.name}"
+        for p in sorted(services_dir.iterdir())
+        if p.is_dir() and p.name not in ("__pycache__", "auth")
+    )
+    _assert_no_forbidden_imports(services_dir / "auth", auth_forbidden)
+    _assert_no_forbidden_imports(
+        services_dir / "providers",
+        (
+            "app.services.runtime",
+            "app.services.sessions",
+            "app.services.agents",
+            "app.services.workspace",
+            "app.services.mcp",
+            "app.services.tools",
+        ),
+    )

@@ -28,7 +28,7 @@ from app.models.base import Base
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.services.runtime.dispatcher import dispatch_next_run
-from app.services.tools.worker_tools import make_worker_tool_resolver
+from app.services.runtime.worker_tools import make_worker_tool_resolver
 
 
 @pytest.mark.skipif(os.environ.get("YPOINT_TEST_OLLAMA_M4") != "1", reason="Requires local Ollama")

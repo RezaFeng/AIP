@@ -33,7 +33,7 @@ def test_tool_approval_defaults_and_version_updates(tmp_path: Path, monkeypatch:
         ]
 
     monkeypatch.setattr("app.api.v1.tools.discover_mcp_tools", discover)
-    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
+    monkeypatch.setattr("app.services.mcp.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
 
     async def exercise() -> None:
         """通过真实 HTTP 接口创建及更新工具，并检查数据库中的历史版本。"""
@@ -187,7 +187,7 @@ def test_disabling_approval_applies_to_existing_agent_next_run(tmp_path: Path, m
     from app.services.runtime.executor import execute_text_run
     from app.services.runtime.manager import create_run
     from app.services.tools.user_tools import snapshot_run_tools
-    from app.services.tools.worker_tools import make_worker_tool_resolver
+    from app.services.runtime.worker_tools import make_worker_tool_resolver
 
     class LookupModel(FakeMessagesListChatModel):
         """提供固定工具调用，复用真实图而不访问模型服务。"""
@@ -219,7 +219,7 @@ def test_disabling_approval_applies_to_existing_agent_next_run(tmp_path: Path, m
         ]
 
     monkeypatch.setattr("app.api.v1.tools.discover_mcp_tools", discover)
-    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
+    monkeypatch.setattr("app.services.mcp.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
     monkeypatch.setattr("app.services.mcp.provider.invoke_mcp_tool", invoke)
 
     async def exercise() -> None:

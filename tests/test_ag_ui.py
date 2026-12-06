@@ -630,7 +630,7 @@ def test_standard_cancelled_resume_has_its_own_run(tmp_path: Path) -> None:
 def test_standard_retry_recovers_a_concurrent_submission_conflict(tmp_path: Path, monkeypatch) -> None:
     """唯一协议入口在创建事务冲突后返回原运行，不重复保存用户消息或递增会话版本。"""
     from sqlalchemy.exc import IntegrityError
-    import app.services.runtime.session_runs as session_runs
+    import app.services.sessions.runs as session_runs
     from tests.ag_ui_helpers import submit_agent_run
 
     async def exercise() -> None:

@@ -26,7 +26,7 @@ from app.services.runtime.dispatcher import dispatch_next_run
 from app.services.runtime.executor import execute_text_run
 from app.services.runtime.interrupts import resolve_interrupt
 from app.services.runtime.manager import create_run
-from app.services.tools.worker_tools import McpToolSource, make_worker_tool_resolver
+from app.services.runtime.worker_tools import McpToolSource, make_worker_tool_resolver
 import app.services.mcp.tools as mcp_tools
 from tests.test_mcp_results import remote_server
 from tests.test_mcp_run_sessions import database

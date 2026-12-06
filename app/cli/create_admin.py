@@ -12,7 +12,7 @@ from sqlalchemy import func, select
 from app.core.enums.common import UserRole
 from app.db.session import AsyncSessionLocal, close_db
 from app.models.auth import Admin
-from app.services.agents.identity import audit, ensure_unique_identity, set_user_password
+from app.services.auth.identity import audit, ensure_unique_identity, set_user_password
 
 
 async def create_first_admin(username: str, mail: str | None, password: str) -> None:

@@ -66,7 +66,7 @@ def test_sdk_adapter_and_provider_contracts_exist() -> None:
     import app.services.mcp.provider as mcp_provider
     import app.services.mcp.sdk_adapter as mcp_sdk_adapter
     from app.services.tools.registry import InterruptPauseAware
-    from app.services.tools.worker_tools import WorkerToolResolver, make_worker_tool_resolver
+    from app.services.runtime.worker_tools import WorkerToolResolver, make_worker_tool_resolver
 
     for symbol in ("McpTransportControl", "CancellableClientSession", "ManagedMcpSession", "bind_transport_control"):
         assert hasattr(mcp_sdk_adapter, symbol)

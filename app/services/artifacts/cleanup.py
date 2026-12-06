@@ -26,7 +26,7 @@ from app.models.knowledge import KnowledgeDocumentVersion
 from app.models.run import RunArtifactRead
 from app.schemas.artifact_cleanup import ArtifactCleanupFileOut, ArtifactCleanupItemOut, ArtifactCleanupOut, ArtifactCleanupPageOut
 from app.services.artifacts.store import artifact_root, storage_path
-from app.services.agents.identity import audit
+from app.services.auth.identity import audit
 from app.services.artifacts.private_blob_store import using_s3
 from app.services.runtime.manager import TERMINAL_STATES
 

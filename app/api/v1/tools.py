@@ -30,7 +30,7 @@ from app.models.tool import ToolInvocation, UserTool, UserToolVersion
 from app.schemas.tool import ToolCreateIn, ToolTestIn, ToolUpdateIn, ToolEnvironmentRetryIn, ToolCredentialRevokeIn
 from app.schemas.tool import ToolWriteContractVerifyIn
 from app.services.tools.builtin_catalog import list_builtin_tools
-from app.services.agents.identity import audit
+from app.services.auth.identity import audit
 from app.services.mcp.tools import discover_mcp_tools
 from app.services.mcp.access import can_access_tool, shared_tool_ids
 from app.services.mcp.connections import bind_connection

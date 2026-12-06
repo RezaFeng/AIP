@@ -109,7 +109,7 @@ async def http_server(monkeypatch):
             if task.done():
                 await task
             await asyncio.sleep(0.01)
-    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
+    monkeypatch.setattr("app.services.mcp.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
     try:
         yield f"http://127.0.0.1:{port}/mcp", requests, deleted, entered
     finally:
@@ -476,7 +476,7 @@ def test_real_worker_routing_preserves_http_state_across_approval(tmp_path, monk
     from langchain_core.messages import AIMessage
     from app.models.tool import RunTool, UserTool, UserToolVersion
     from app.services.runtime.dispatcher import dispatch_next_run
-    from app.services.tools.worker_tools import make_worker_tool_resolver
+    from app.services.runtime.worker_tools import make_worker_tool_resolver
 
     class Model(FakeMessagesListChatModel):
         """仅替换模型上游，MCP 与调度均使用正式实现。"""
@@ -648,7 +648,7 @@ def test_real_write_timeout_keeps_unknown_result_and_never_replays(tmp_path, mon
     from sqlalchemy import select
     from app.models.tool import RunTool, UserTool, UserToolVersion, ToolInvocation
     from app.services.runtime.dispatcher import dispatch_next_run
-    from app.services.tools.worker_tools import make_worker_tool_resolver
+    from app.services.runtime.worker_tools import make_worker_tool_resolver
 
     class Model(FakeMessagesListChatModel):
         """调用慢写工具，然后应由平台终止。"""
@@ -1003,7 +1003,7 @@ def test_session_caches_tools_list_invalidates_on_notification_and_owns_once(tmp
                     if task.done():
                         await task
                     await asyncio.sleep(0.01)
-            monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
+            monkeypatch.setattr("app.services.mcp.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
             url = f"http://127.0.0.1:{port}/mcp"
             schema = (await mcp_tools.discover_mcp_tools({"transport": "streamable_http", "url": url}))[0]["input_schema"]
             requests.clear()
@@ -1063,7 +1063,7 @@ def test_connection_stateful_config_default_and_override(monkeypatch) -> None:
     from app.schemas.mcp_connection import McpConnectionCreateIn
     from app.services.mcp.connections import connection_config, connection_output
 
-    monkeypatch.setattr("app.services.providers.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "93.184.216.34")
+    monkeypatch.setattr("app.services.mcp.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "93.184.216.34")
     created = McpConnectionCreateIn(
         name="stateless_svc",
         transport="streamable_http",
@@ -1150,7 +1150,7 @@ def test_mcp_call_timeout_returns_error_to_model_without_killing_session(tmp_pat
     from app.models.provider import ProviderConnection
     from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
     from app.services.runtime.executor import execute_text_run
-    from app.services.tools.worker_tools import make_worker_tool_resolver
+    from app.services.runtime.worker_tools import make_worker_tool_resolver
 
     async def exercise():
         async with database(tmp_path / "timeout_run.db") as sessions, http_server(monkeypatch) as (url, requests, deleted, entered):
