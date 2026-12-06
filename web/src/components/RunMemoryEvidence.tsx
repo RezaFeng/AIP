@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Alert, Button, Tag } from "antd";
-import { listRunMemoryRetrievals, type MemoryRetrieval } from "../memory-api";
+import { listRunMemoryRetrievals, type MemoryRetrieval } from "@/features/memories/memory-api";
 
 const statusLabel = {
   hit: "已向模型提供",

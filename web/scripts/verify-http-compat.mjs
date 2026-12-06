@@ -5,7 +5,7 @@ import { chromium } from "playwright";
 
 // 使用非 localhost 的 HTTP 来源，实际触发浏览器的非安全上下文限制。
 const base = process.env.WEB_BASE_URL || "http://ypoint-http.test:18080";
-const source = await readFile(new URL("../src/browser-compat.ts", import.meta.url), "utf8");
+const source = await readFile(new URL("../src/lib/browser-compat.ts", import.meta.url), "utf8");
 const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 } }).outputText;
 const browser = await chromium.launch({
   headless: true,

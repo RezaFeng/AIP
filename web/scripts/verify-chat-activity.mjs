@@ -199,7 +199,7 @@ try {
     await writeFile(join(directory, 'totals.html'), `<!doctype html><html><body><div id="root"></div><script type="module">
       import React from 'react';
       import { createRoot } from 'react-dom/client';
-      import SessionMetrics from '/src/components/SessionMetrics.tsx';
+      import SessionMetrics from '/src/features/sessions/SessionMetrics.tsx';
       function Harness() {
         const [session, setSession] = React.useState('a');
         const [revision, setRevision] = React.useState(0);

@@ -1,8 +1,8 @@
-import { modelAccessFailures } from "../model-failures";
+import { modelAccessFailures } from "@/lib/model-failures";
 import { useEffect, useId, useState } from "react";
 import { Alert, Button } from "antd";
 import { Activity, CheckCircle2, ChevronDown, CircleDashed, CircleHelp, XCircle } from "lucide-react";
-import { emptyProcess, observeProcess, type ProcessState, reduceProcess } from "../ag-ui";
+import { emptyProcess, observeProcess, type ProcessState, reduceProcess } from "@/lib/ag-ui";
 import RunCalls from "./RunCalls";
 import RunMemoryEvidence from "./RunMemoryEvidence";
 import RunTaskList from "./RunTaskList";

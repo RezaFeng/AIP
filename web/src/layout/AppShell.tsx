@@ -2,9 +2,9 @@ import { Suspense, useEffect, useLayoutEffect, useRef, useState, type MouseEvent
 import { Breadcrumb, Button, Drawer, Dropdown, Layout, Menu, Spin, Tooltip, type MenuProps } from "antd";
 import { ChevronDown, ChevronRight, Menu as MenuIcon, PanelLeftClose, PanelLeftOpen, UserRound, X } from "lucide-react";
 import { BrowserRouter, Link, useLocation, useNavigate, useNavigationType, useRoutes, type NavigateOptions } from "react-router-dom";
-import type { User } from "../api";
-import { useThemePreference } from "../ThemeProvider";
-import { useMediaMatch } from "../hooks/useMediaMatch";
+import type { User } from "@/lib/api";
+import { useThemePreference } from "@/ThemeProvider";
+import { useMediaMatch } from "@/hooks/useMediaMatch";
 import { accountDestinations, appRoutes, currentRoute, navigationGroups, routeBreadcrumbs } from "./app-routes";
 import { PageLocationContext, playgroundEntryHref, type LocatedPage } from "./page-location";
 import { SessionViewProvider } from "./session-view-state";

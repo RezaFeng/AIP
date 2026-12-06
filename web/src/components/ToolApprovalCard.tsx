@@ -5,8 +5,8 @@ import type {
   InterruptDecision,
   RunInterrupt,
   SessionApprovalScope,
-} from "../api";
-import { serverTime } from "./chat-format";
+} from "@/lib/api";
+import { serverTime } from "@/lib/chat-format";
 
 const formatDeadline = (value: string) => {
   const ts = serverTime(value);

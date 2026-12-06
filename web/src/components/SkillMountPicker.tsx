@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Select } from "antd";
-import { listSkills, type Skill } from "../api";
+import { listSkills, type Skill } from "@/lib/api";
 
 type Props = {
   value: number[];

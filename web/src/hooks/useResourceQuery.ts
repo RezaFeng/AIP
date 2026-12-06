@@ -4,7 +4,7 @@
 // @File    : useResourceQuery.ts
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError } from "../api";
+import { ApiError } from "@/lib/api";
 
 /** 保留上次成功结果，隔离关闭页面及重叠请求的迟到响应。 */
 export function useResourceQuery<T>(load: () => Promise<T>, initial: T, active = true) {

@@ -77,7 +77,7 @@ try {
     });
     await page.goto(`${base}/agents/11/sessions/activity`);
     const reducerChecks = await page.evaluate(async () => {
-      const { emptyProcess, reduceProcess } = await import('/src/ag-ui.ts');
+      const { emptyProcess, reduceProcess } = await import('/src/lib/ag-ui.ts');
       let state = reduceProcess(emptyProcess(), { sequence: 1, event: { type: 'RUN_STARTED', threadId: 't', runId: 'r' } });
       state = reduceProcess(state, { sequence: 2, event: { type: 'RUN_FINISHED', threadId: 't', runId: 'r', outcome: { type: 'success' } } });
       state = reduceProcess(state, { sequence: 3, event: { type: 'RUN_ERROR', message: 'late failure', code: 'late' } });

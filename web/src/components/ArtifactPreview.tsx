@@ -2,9 +2,9 @@ import ToolResultPreview from "./ToolResultPreview";
 import { useEffect, useState } from "react";
 import { Alert, Button, Drawer, Empty, Spin, Tabs, Tooltip } from "antd";
 import { Download } from "lucide-react";
-import { getArtifactPreview, type ArtifactPreview as Preview, type MessageArtifact } from "../api";
+import { getArtifactPreview, type ArtifactPreview as Preview, type MessageArtifact } from "@/lib/api";
 import { CopyButton, MessageContent } from "./MessageContent";
-import "../styles/artifact-preview.css";
+import "@/styles/artifact-preview.css";
 
 function columnName(index: number): string {
   let value = index + 1, result = "";

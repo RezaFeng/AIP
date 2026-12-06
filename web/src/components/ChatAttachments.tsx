@@ -1,9 +1,9 @@
 import { App as AntApp, Alert, Button, Checkbox, Spin, Tag, Tooltip, Upload } from "antd";
 import { FilePlus2, Paperclip, RotateCcw, X } from "lucide-react";
-import { uploadChatFile, type UploadedArtifact } from "../api";
+import { uploadChatFile, type UploadedArtifact } from "@/lib/api";
 
-import { createClientId } from "../browser-compat";
-import { formatMiB, useRuntimeLimits } from "../runtime-limits";
+import { createClientId } from "@/lib/browser-compat";
+import { formatMiB, useRuntimeLimits } from "@/lib/runtime-limits";
 
 export type ChatFile = { key: string; file: File; state: "uploading" | "ready" | "failed"; started?: boolean; artifact?: UploadedArtifact; context: boolean; error?: string };
 const contextTypes = new Set(["text/plain", "text/markdown", "application/pdf", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/vnd.openxmlformats-officedocument.presentationml.presentation", "image/png", "image/jpeg"]);

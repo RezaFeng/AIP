@@ -8,7 +8,7 @@ import {
   type InterruptDecision,
   type RunInterrupt,
   type SessionApprovalScope,
-} from "../api";
+} from "@/lib/api";
 import ToolApprovalCard from "./ToolApprovalCard";
 import UserQuestionCard from "./UserQuestionCard";
 

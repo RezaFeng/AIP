@@ -1,28 +1,28 @@
 import { lazy, type ReactNode } from "react";
 import { Activity, Bot, BookOpen, Database, FlaskConical, History, LayoutDashboard, LibraryBig, MessageSquareText, NotebookPen, Plug, Settings2, UsersRound, Workflow, Wrench, type LucideIcon } from "lucide-react";
 import { generatePath, matchRoutes, Navigate, type Params } from "react-router-dom";
-import type { User } from "../api";
+import type { User } from "@/lib/api";
 import { agentDirectoryHref, playgroundEntryHref, resourceDirectoryHref, sessionDirectoryParams, type PageLocation } from "./page-location";
-import { historyReturnHref } from "../runs/run-view";
+import { historyReturnHref } from "@/features/runs/run-view";
 
-const Agents = lazy(() => import("../Agents"));
-const Overview = lazy(() => import("../Overview"));
-const AgentStudio = lazy(() => import("../agents/AgentStudio"));
-const ModelCatalog = lazy(() => import("../ModelCatalog"));
-const WorkspaceChat = lazy(() => import("../WorkspaceChat"));
-const Workflows = lazy(() => import("../workflows/Workflows"));
-const Playground = lazy(() => import("../Playground"));
-const Sessions = lazy(() => import("../Sessions"));
-const Skills = lazy(() => import("../Skills"));
-const SkillWorkspace = lazy(() => import("../SkillWorkspace"));
-const Tools = lazy(() => import("../Tools"));
-const Knowledge = lazy(() => import("../Knowledge"));
-const RunMonitor = lazy(() => import("../RunMonitor"));
-const ExecutionHistory = lazy(() => import("../runs/ExecutionHistory"));
-const RunTrace = lazy(() => import("../runs/RunTrace"));
-const Memories = lazy(() => import("../Memories"));
-const Users = lazy(() => import("../Users"));
-const AccountSettings = lazy(() => import("../AccountSettings"));
+const Agents = lazy(() => import("@/features/agents/Agents"));
+const Overview = lazy(() => import("@/features/overview/Overview"));
+const AgentStudio = lazy(() => import("@/features/agents/AgentStudio"));
+const ModelCatalog = lazy(() => import("@/features/models/ModelCatalog"));
+const WorkspaceChat = lazy(() => import("@/features/workspace/WorkspaceChat"));
+const Workflows = lazy(() => import("@/features/workflows/Workflows"));
+const Playground = lazy(() => import("@/features/sessions/Playground"));
+const Sessions = lazy(() => import("@/features/sessions/Sessions"));
+const Skills = lazy(() => import("@/features/skills/Skills"));
+const SkillWorkspace = lazy(() => import("@/features/skills/SkillWorkspace"));
+const Tools = lazy(() => import("@/features/tools/Tools"));
+const Knowledge = lazy(() => import("@/features/knowledge/Knowledge"));
+const RunMonitor = lazy(() => import("@/features/runs/RunMonitor"));
+const ExecutionHistory = lazy(() => import("@/features/runs/ExecutionHistory"));
+const RunTrace = lazy(() => import("@/features/runs/RunTrace"));
+const Memories = lazy(() => import("@/features/memories/Memories"));
+const Users = lazy(() => import("@/features/auth/Users"));
+const AccountSettings = lazy(() => import("@/features/auth/AccountSettings"));
 
 type Page = {
   path: string;

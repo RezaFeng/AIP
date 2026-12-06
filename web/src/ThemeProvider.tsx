@@ -2,7 +2,7 @@ import { App as AntApp, ConfigProvider, theme } from "antd";
 import type { ThemeConfig } from "antd";
 import { createContext, useContext, useEffect, useLayoutEffect, useState, type ReactNode } from "react";
 
-import { useMediaMatch } from "./hooks/useMediaMatch";
+import { useMediaMatch } from "@/hooks/useMediaMatch";
 
 const storageKey = "yp.theme";
 export type ThemePreference = "system" | "light" | "dark";

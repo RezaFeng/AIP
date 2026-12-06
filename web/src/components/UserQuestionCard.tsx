@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Alert, Button, Checkbox, Input, Radio, Space } from "antd";
-import type { AskUserAnswer, InterruptDecision, RunInterrupt } from "../api";
-import { serverTime } from "./chat-format";
+import type { AskUserAnswer, InterruptDecision, RunInterrupt } from "@/lib/api";
+import { serverTime } from "@/lib/chat-format";
 
 const formatDeadline = (value: string) => {
   const ts = serverTime(value);

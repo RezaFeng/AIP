@@ -1,9 +1,9 @@
 import { lazy, Suspense, useRef, useState } from "react";
 import { App as AntApp, Button, Tooltip } from "antd";
 import { Download, Eye, FileText } from "lucide-react";
-import { downloadArtifact, type MessageArtifact } from "../api";
+import { downloadArtifact, type MessageArtifact } from "@/lib/api";
 
-import { fileSizeLabel } from "./chat-format";
+import { fileSizeLabel } from "@/lib/chat-format";
 
 const ArtifactPreview = lazy(() => import("./ArtifactPreview"));
 

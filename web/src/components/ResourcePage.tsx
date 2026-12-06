@@ -1,7 +1,7 @@
 import { useEffect, type ReactNode } from "react";
 import { Alert, Button, Card, Empty, Grid, List, Pagination, Skeleton, Table, Tag } from "antd";
 import type { ColumnsType, TableProps } from "antd/es/table";
-import "../styles/resources.css";
+import "@/styles/resources.css";
 
 export function PageHeader({ title, description, actions }: { title: string; description?: string; actions?: ReactNode }) {
   return <header className="resource-page-heading">

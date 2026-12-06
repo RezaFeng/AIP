@@ -8,6 +8,7 @@
     "build": "tsc -b && vite build",
     "preview": "vite preview --host 127.0.0.1",
     "typecheck": "tsc -b --pretty false",
+    "check:arch": "node scripts/check-architecture.mjs",
     "verify:agents": "node scripts/verify-agents.mjs",
     "verify:models": "node scripts/verify-models.mjs",
     "verify:session-branches": "node scripts/verify-session-branches.mjs",

@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
 import { Button, Modal, Tooltip } from "antd";
 import { Clock3, Gauge } from "lucide-react";
-import type { RunMetrics as Metrics, SessionRun } from "../api";
-import { request } from "../api";
+import type { RunMetrics as Metrics, SessionRun } from "@/lib/api";
+import { request } from "@/lib/api";
 import ContextBudgetNotice from "./ContextBudgetNotice";
-import { elapsedLabel, serverTime } from "./chat-format";
+import { elapsedLabel, serverTime } from "@/lib/chat-format";
 
 function Snapshot({ agentId, runId, label }: { agentId: number; runId: string; label: string }) {
   const [snapshot, setSnapshot] = useState<string | null>(null);

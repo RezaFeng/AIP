@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Alert, Button, Spin } from "antd";
-import { getToolResultPage, type MessageArtifact, type ToolResultPage } from "../api";
+import { getToolResultPage, type MessageArtifact, type ToolResultPage } from "@/lib/api";
 
 export default function ToolResultPreview({ file }: { file: MessageArtifact }) {
   const [page, setPage] = useState<ToolResultPage | null>(null);

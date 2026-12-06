@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { Button, Tooltip } from "antd";
 import { BookOpen, CheckCircle2, CircleDashed, CircleHelp, ListChecks, NotebookPen, Puzzle, PlugZap, Wrench, XCircle } from "lucide-react";
-import { ApiError, getRunCalls, type RunCall } from "../api";
+import { ApiError, getRunCalls, type RunCall } from "@/lib/api";
 
-import { elapsedLabel, serverTime } from "./chat-format";
+import { elapsedLabel, serverTime } from "@/lib/chat-format";
 
 const kinds = {
   mcp: { label: "MCP", Icon: PlugZap }, skill: { label: "Skill", Icon: Puzzle }, tool: { label: "Tool", Icon: Wrench },

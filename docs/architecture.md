@@ -33,7 +33,7 @@ Agent 会话通过 AG-UI 提交。工作区的自动匹配、指定 Agent 与多
 
 | 模块 | 职责 |
 | --- | --- |
-| `web/src/layout`、`web/src/agents`、`web/src/workflows`、`web/src/runs` | React 工作台的导航、Agent Studio、Workflow、执行历史与追踪。浏览器使用同源认证，访问令牌保存在内存中。 |
+| `web/src/layout`、`web/src/features/*`、`web/src/lib`、`web/src/components` | Feature-First 两层前端工作台：`layout/` 负责导航壳与路由装配，`features/` 按 12 个业务域聚合页面与私有子组件，`lib/` 负责 API/AG-UI/诊断等跨业务域客户端，`components/` 放跨领域共享 UI。浏览器使用同源认证，访问令牌保存在内存中。 |
 | `app/api/v1`、`app/schemas` | HTTP 路由、认证与授权、请求校验、公开响应和 SSE 协议。 |
 | `app/api/v1/ag_ui.py` | 对话提交、审批恢复、能力查询与会话公开历史的 HTTP 入口。 |
 | `app/api/v1/agents.py`、`app/api/v1/prompt_history.py`、`app/services/agents/service.py` | `agents/service.py` 承载智能体配置、可用模型校验、共享授权与工具升级逻辑，供 `agents.py` 与 `prompt_history.py` 复用。 |

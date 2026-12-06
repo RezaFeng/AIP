@@ -1,6 +1,6 @@
 import { useEffect, useId, useState } from "react";
 import { CheckCircle2, ChevronDown, Circle, Loader2, MinusCircle, XCircle } from "lucide-react";
-import type { TaskItemStatus, TaskListSnapshot } from "../ag-ui";
+import type { TaskItemStatus, TaskListSnapshot } from "@/lib/ag-ui";
 
 function TaskStatusIcon({ status }: { status: TaskItemStatus }) {
   if (status === "completed") return <CheckCircle2 size={15} className="run-task-icon run-task-icon-completed" aria-hidden="true" />;

@@ -1,6 +1,6 @@
-import type { RunDiagnosticPhase, SessionRun } from "../api";
-import { terminalRunStates } from "../run-diagnostics";
-import { elapsedLabel, serverTime } from "./chat-format";
+import type { RunDiagnosticPhase, SessionRun } from "@/lib/api";
+import { terminalRunStates } from "@/lib/run-diagnostics";
+import { elapsedLabel, serverTime } from "@/lib/chat-format";
 
 const phases: Record<RunDiagnosticPhase, string> = {
   queued: "排队中",

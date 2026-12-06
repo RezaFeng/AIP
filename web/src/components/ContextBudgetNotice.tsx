@@ -1,5 +1,5 @@
 import { Alert, Descriptions } from "antd";
-import type { ContextBudget } from "../api";
+import type { ContextBudget } from "@/lib/api";
 
 const names: Record<string, string> = { system: "系统提示", tools: "工具 Schema", history: "历史及工具结果", current_input: "当前输入", attachments: "参考附件", images: "图片预留" };
 export default function ContextBudgetNotice({ budget }: { budget?: ContextBudget | null }) {

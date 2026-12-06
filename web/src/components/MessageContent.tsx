@@ -4,10 +4,10 @@ import { Check, Copy } from "lucide-react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeHighlight from "rehype-highlight";
-import "../styles/message-content.css";
-import RunKnowledgeEvidence from "../knowledge/RunKnowledgeEvidence";
+import "@/styles/message-content.css";
+import RunKnowledgeEvidence from "@/features/knowledge/RunKnowledgeEvidence";
 import remarkLegacyCitation from "./remarkLegacyCitation";
-import { copyText } from "../browser-compat";
+import { copyText } from "@/lib/browser-compat";
 
 export function CopyButton({ text, label = "复制消息" }: { text: string; label?: string }) {
   const { message } = AntApp.useApp();

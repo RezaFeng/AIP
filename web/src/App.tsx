@@ -1,9 +1,9 @@
 import { Component, lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import { App as AntApp, Button, Spin } from "antd";
-import { clearSession, getMe, logout, type User } from "./api";
+import { clearSession, getMe, logout, type User } from "@/lib/api";
 
-const Login = lazy(() => import("./Login"));
-const AppShell = lazy(() => import("./layout/AppShell"));
+const Login = lazy(() => import("@/features/auth/Login"));
+const AppShell = lazy(() => import("@/layout/AppShell"));
 
 function AppLoading({ label }: { label: string }) {
   return <div className="app-restoring" role="status" aria-label={label}><Spin /></div>;

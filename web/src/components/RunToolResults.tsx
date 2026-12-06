@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Button } from "antd";
-import { listRunArtifacts, type MessageArtifact } from "../api";
+import { listRunArtifacts, type MessageArtifact } from "@/lib/api";
 import MessageFiles from "./MessageFiles";
 
 export default function RunToolResults({ runId, active, allArtifacts = false, callId }: { runId: string; active: boolean; allArtifacts?: boolean; callId?: string }) {
