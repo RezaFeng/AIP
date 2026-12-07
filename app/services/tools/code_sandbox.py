@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from app.core.enums.run import RunCallFailure
 from app.core.settings import CodeSandboxSettings, ScriptSandboxSettings, resolve_sandbox_root
-from app.services.artifacts.store import MAX_FILES, MAX_GENERATED_FILE_BYTES
+from app.services.artifacts.store import MAX_GENERATED_FILE_BYTES
 from app.services.tools.resources import (
     SandboxConfigurationError,
     SandboxExecutionError,
@@ -246,8 +246,6 @@ def _collect_output_files(output_dir: Path) -> list[CodeOutputFile]:
         if st.st_size == 0 or st.st_size > MAX_GENERATED_FILE_BYTES:
             raise ValueError(f"输出文件为空或超过单文件 10 MiB 限制: {entry.name}")
         collected.append(CodeOutputFile(filename=entry.name, content=entry.read_bytes()))
-        if len(collected) > MAX_FILES:
-            raise ValueError(f"单次最多生成 {MAX_FILES} 个文件")
     return collected
 
 

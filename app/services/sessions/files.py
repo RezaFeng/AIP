@@ -52,7 +52,7 @@ def session_files_prompt_fragment(settings: ArtifactStorageSettings | None = Non
     max_bytes = (settings if settings is not None else ArtifactStorageSettings()).attachment_context_max_bytes
     return (
         "\n文件分两层："
-        "中间草稿/大纲/数据/脚本写 /workspace（write_workspace_file 支持子目录与 append=True，read/list_workspace_file 查看，不占交付配额）；"
+        "中间草稿/大纲/数据/脚本写 /workspace（write_workspace_file 支持子目录与 append=True，read/list_workspace_file 查看，不混入用户交付卡片）；"
         "最终交付用 list/read_session_file 读附件，纯文本交付用 write_session_file(filename, content)，撤回待定交付用 delete_session_file。"
         f"附件提取预算 {max_bytes} 字节；超长或历史文件请分页读完再结论。"
     )
@@ -386,7 +386,7 @@ def delete_session_file_tool(context: ToolContext) -> BaseTool:
 
     @tool(
         "delete_session_file",
-        description="撤回本轮待发布生成文件（PENDING），释放交付配额。",
+        description="撤回本轮待发布生成文件（PENDING）。",
     )
     async def delete_session_file(artifact_id: str) -> str:
         clean_id = artifact_id.strip() if isinstance(artifact_id, str) else ""

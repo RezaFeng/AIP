@@ -47,7 +47,7 @@ from app.services.artifacts.private_blob_store import delete_blob, old_blob_batc
 from app.services.runtime.event_stream import notify_run_event
 from app.services.runtime.manager import allocate_event_sequences
 
-MAX_FILES = 20
+MAX_FILES = 5
 
 
 def upload_max_bytes(settings: ArtifactStorageSettings | None = None) -> int:
@@ -640,15 +640,6 @@ async def stage_generated_artifact(
                 await db.execute(delete(ArtifactSource).where(ArtifactSource.target_artifact_id == current_existing.id))
                 artifact = current_existing
             else:
-                count = await db.scalar(
-                    select(func.count(Artifact.id)).where(
-                        Artifact.run_id == run_id,
-                        Artifact.source == ArtifactOrigin.GENERATED,
-                        Artifact.state == ArtifactState.PENDING,
-                    ),
-                )
-                if tool_result is None and count >= MAX_FILES:
-                    raise ArtifactValidationError("单轮生成文件超过数量限制")
                 if tool_result is not None:
                     if not await can_access_run_agent(db, run.agent_id, owner_id) or not await can_access_result_source(db, run_id, owner_id, tool_result):
                         raise ArtifactValidationError("结果来源授权已失效")

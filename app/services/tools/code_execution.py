@@ -42,7 +42,7 @@ from app.services.tools.registry import ToolContext
 
 CODE_EXECUTION_PROMPT_FRAGMENT = (
     "\n数据分析、绘图或生成 DOCX/XLSX/PPTX/PDF/图片时用 execute_python（纯文本交付直接用 write_session_file）：\n"
-    "- 同轮共享常驻 Python 内核与持久化 /workspace（子目录与变量跨调用保留，不占交付配额）；"
+    "- 同轮共享常驻 Python 内核与持久化 /workspace（子目录与变量跨调用保留）；"
     "附件与前序产物挂载在只读 /input/，历史文件可用 input_artifact_ids 挂载。\n"
     "- 仅 /output/<文件名> 或 publish_files 指定文件成为最终交付物；中间图表/草稿留 /workspace/。\n"
     "- 长文档请先用 write_workspace_file（可用 append=True）写结构化内容到 /workspace/，图表存 /workspace/figs/，"
@@ -128,7 +128,7 @@ def code_execution_tool(context: ToolContext, *, backend: CodeSandboxBackend | N
         ] = None,
         publish_files: Annotated[
             list[str] | None,
-            Field(default=None, max_length=20, description="可选，成功后发布为交付物的 /workspace 相对路径"),
+            Field(default=None, description="可选，成功后发布为交付物的 /workspace 相对路径"),
         ] = None,
     ) -> str:
         max_input_bytes = settings.code_sandbox.max_input_bytes
@@ -136,8 +136,6 @@ def code_execution_tool(context: ToolContext, *, backend: CodeSandboxBackend | N
         if len(extra_ids) > 10:
             raise ToolException("单次最多额外指定 10 个输入文件")
         publish_list = list(dict.fromkeys(item.strip() for item in (publish_files or []) if isinstance(item, str) and item.strip()))
-        if len(publish_list) > 20:
-            raise ToolException("单次最多发布 20 个工作区文件")
 
         async with context.sessions() as db:
             run = await context.require_active(

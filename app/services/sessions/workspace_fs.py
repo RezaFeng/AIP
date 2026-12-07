@@ -179,7 +179,7 @@ def write_workspace_file_tool(context: ToolContext) -> BaseTool:
 
     @tool(
         "write_workspace_file",
-        description="写入或追加 /workspace 中间文本文件（支持子目录，不占交付配额）。",
+        description="写入或追加 /workspace 中间文本文件（支持子目录，不混入最终交付列表）。",
     )
     async def write_workspace_file(
         path: Annotated[str, Field(description="相对路径，如 drafts/outline.md")],

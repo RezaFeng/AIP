@@ -147,8 +147,8 @@ def test_workspace_fs_tools_nested_append_and_zero_artifact_quota(tmp_path: Path
     asyncio.run(scenario())
 
 
-def test_deliverable_quota_is_20_mirror_to_workspace_and_delete_pending(tmp_path: Path) -> None:
-    assert MAX_FILES == 20
+def test_no_per_run_deliverable_cap_upload_limit_preserved_and_delete_pending(tmp_path: Path) -> None:
+    assert MAX_FILES == 5
     assert McpSettings().result_preview_bytes == 32768
     assert RunRuntimeSettings().script_result_preview_bytes == 32768
 
@@ -157,6 +157,10 @@ def test_deliverable_quota_is_20_mirror_to_workspace_and_delete_pending(tmp_path
         try:
             writer = write_session_file_tool(ctx)
             deleter = delete_session_file_tool(ctx)
+
+            for idx in range(25):
+                batch_item = json.loads(await writer.ainvoke({"filename": f"chapter_{idx}.md", "content": f"# 第 {idx} 章\n正文"}))
+                assert batch_item["filename"] == f"chapter_{idx}.md"
 
             created = json.loads(await writer.ainvoke({"filename": "summary.md", "content": "# 交付\n正文"}))
             artifact_id = created["artifact_id"]
