@@ -29,9 +29,9 @@ flowchart LR
 
 - **KV-Cache 前缀稳定性**：系统提示词前缀与静态工具声明在单轮运行内保持确定性顺序；当需要动态追加工具时仅采用追加模式，不改写已有前缀顺序。
 - **自适应 MCP 工具加载**：当本轮授权动态工具（MCP 与脚本工具）总数不超过 `20` 时，首拍直接静态绑定全部工具参数结构；超过 `20` 时启用单次 SQL 检索的 `tool_search` 按需加载，并将已加载名称持久化至 `HarnessState["loaded_tool_names"]`。
-- **两级上下文裁剪**：每拍 `model_step` 仅执行一次上下文预算计量与观测写入：
-  - 第一级（零模型调用观测遮蔽）：估算输入超过 `input_budget` 的 `65%` 时，保留最近 `6` 条工具返回原文，将更早超过 `1200` 字符的 `ToolMessage` 替换为指向 `read_tool_result` / `read_session_file` 的紧凑占位指针。
-  - 第二级（结构化前缀摘要）：遮蔽后仍超过 `85%` 时，将早期对话前缀压缩为结构化摘要存入 `HarnessState["summary"]`。
+- **两级上下文裁剪**：每拍 `model_step` 仅执行一次上下文预算计量与观测写入；即使 `ModelCatalog.context_window` 为空，仍以默认工作预算 `DEFAULT_COMPACTION_INPUT_BUDGET`（`64000` tokens）触发裁剪而不误报 `ContextOverflowError`：
+  - 第一级（零模型调用观测遮蔽）：估算输入超过工作预算的 `55%` 时，保留最近 `6` 条工具返回与对应调用参数原文，将更早超过 `1200` 字符的 `ToolMessage` 与 `AIMessage.tool_calls` 中超过 `2000` 字符的长参数（如脚本代码或正文）折叠为指向 `/workspace` 或 `read_tool_result` 的紧凑占位指针。
+  - 第二级（结构化前缀摘要）：遮蔽后仍超过工作预算的 `85%` 时，将早期对话前缀压缩为结构化摘要存入 `HarnessState["summary"]`。
 - **Skill 状态持久化**：`load_skill` 激活的工具约束持久化于 `HarnessState["active_skill_allowed_tools"]`，跨越中断恢复后继续生效；Skill 文件包资产直接从不可变 `RunSkill` 快照读取。
 - **源码索引**：`app/services/runtime/context_engine.py`、`app/services/mcp/tool_search.py`、`app/services/memory/retrieval.py`。
 
@@ -40,17 +40,17 @@ flowchart LR
 - **控制面工具集合**：`update_task_list`、`tool_search`、`search_skills`、`load_skill`。
   - 始终在 `control_step` 执行，不获取 `tool_call_semaphore`，不扣减 `tool_call_count` 业务工具配额。
   - 当模型在同一条 `AIMessage` 中并行发起 `update_task_list` 与需要人工审批的 MCP 工具时，`control_step` 先完成任务清单持久化与 SSE `y-point.tasks` 推送，随后进入 `action_step` 触发审批挂起。
-- **数据面工具集合**：`ask_user`、`delegate_to_agent`、`write_session_file`、`list_session_files`、`read_session_file`、`read_tool_result`、`execute_python`、`run_skill_script`、`render_skill_document`、知识库与记忆检索工具、用户脚本工具与 `RunMcpTool`。
-  - 单次 MCP 调用通过调用期 `ContextVar` 复用已校验的 `RunMcpTool` 快照。
+- **数据面工具集合**：`ask_user`、`delegate_to_agent`、`write_workspace_file`、`read_workspace_file`、`list_workspace_files`、`write_session_file`、`delete_session_file`、`list_session_files`、`read_session_file`、`read_tool_result`、`execute_python`、`run_skill_script`、`render_skill_document`、知识库与记忆检索工具、用户脚本工具与 `RunMcpTool`。
+  - 单次 MCP 调用通过调用期 `ContextVar` 复用已校验的 `RunMcpTool` 快照；内联工具结果预览预算默认 `32768` 字节（`MCP_RESULT_PREVIEW_BYTES` / `SCRIPT_RESULT_PREVIEW_BYTES`，`app/core/settings.py`），超限时 `bounded_preview`（`app/services/tools/results.py`）保留单字符串 2000 字符与列表前 10 项摘要。
   - 审批拒绝匹配统一使用 `call_id` 与紧凑 JSON（`separators=(",", ":")`）的 `arguments_hash`（见 `app/services/runtime/approval_policy.py` 与 `app/services/runtime/interrupts.py`）。
-  - 工具抛出 `ToolException` 或参数/沙箱校验错误时，经 `redact_result` 脱敏后返回有界真实诊断文本（上限 `2000` 字符）供模型自主修正。
+  - 工具抛出 `ToolException` 或参数/沙箱校验错误时，经 `redact_result` 脱敏后返回有界真实诊断文本（上限 `2000` 字符）供模型自主修正；`HarnessToolPipeline` 对连续 2 次以上无文件变动且无交付产物的 `execute_python` 调用注入 `harness_notice` 提示改用 `/workspace` 模块化写入。
 
-## 4. 统一会话文件层与沙箱数据通路
+## 4. 两层文件系统（持久化 `/workspace` 与交付产物）及有状态热内核沙箱
 
 - **实时流式交付**：常规对话与文件生成均实时推送 `TEXT_DELTA`，不基于用户原文正则做事前流压制或事后拦截；仅当运行显式绑定带模板输出契约的 `RunSkill` 时执行结构化模板校验。
-- **零容器轻量写文件**：内置系统工具 `write_session_file`（`app/services/sessions/files.py`）支持直接创建/更新 `.md`、`.txt`、`.json`、`.csv`、`.tsv`、`.html`、`.xml`、`.yaml`、`.yml`、`.svg`、`.sql`、`.py`、`.js`、`.ts` 会话产物并立即发布 `ARTIFACT_PUBLISHED`。
-- **同轮文件可见性**：`list_session_files` 与 `read_session_file` 可读取作用域内已完成历史运行及当前运行中（`AgentRun.id == run.id`）的生成产物与上传附件。
-- **沙箱与大工具结果打通**：`execute_python`（`app/services/tools/code_execution.py`、`app/services/tools/code_sandbox.py`）将授权会话附件、生成文件及超阈值落盘的 MCP `tool_result` 产物统一挂载至容器 `/input`，容器默认工作目录固定为 `/output`（临时目录 `TMPDIR=/work`），空文件或格式超限错误转为可自愈 `ToolException`。`read_tool_result`（`app/services/tools/results.py`）默认分页窗口 `8000` 字符（上限 `16000`）。
+- **持久化工作区（`/workspace`）**：`app/services/sessions/workspace_fs.py` 为每个会话/工作区主对话维护持久化隔离目录（`write_workspace_file` 支持子目录与 `append=True` 分段写入、`read_workspace_file`、`list_workspace_files`），用于保存大纲、草稿、结构化数据、图表素材与辅助脚本，**不占用用户交付物配额**并在跨调用与跨轮次间持续可见。
+- **用户最终交付文件（Artifact）**：单轮交付上限 `MAX_FILES = 20`（`app/services/artifacts/store.py`）。纯文本交付使用 `write_session_file`（同步镜像一份到 `/workspace/<filename>`），支持 `delete_session_file` 撤回本轮 `PENDING` 待发布产物；`list_session_files` 与 `read_session_file` 可读取作用域内历史及当前运行文件。
+- **按 Run 保活的有状态 Python 热内核**：`DockerCodeSandbox`（`app/services/tools/code_sandbox.py`）实现 `StatefulWorkspaceSandbox` 与 `RunSessionCloseAware`（由 `WorkerToolResolver.close_run` 在运行结束时统一回收），容器运行 UID 与宿主机/Worker 进程对齐（`sandbox_user_spec()`）消除子目录权限冲突；同轮多次 `execute_python` 复用同一常驻容器与 Python 命名空间，工作目录固定为 `/workspace`，输入通过 `.yp-inputs.json` 增量同步至 `/input`（`/workspace/inputs/`），仅 `/output/<filename>` 或 `publish_files` 显式指定文件进入交付物暂存。`read_tool_result`（`app/services/tools/results.py`）默认分页窗口 `8000` 字符（上限 `16000`）。
 
 ## 5. 已提交检查点分支状态机
 

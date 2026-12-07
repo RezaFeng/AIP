@@ -90,7 +90,7 @@ class McpSettings:
     force_approval: bool = False
     response_max_bytes: int = 1024 * 1024
     result_max_bytes: int = 8 * 1024 * 1024
-    result_preview_bytes: int = 8192
+    result_preview_bytes: int = 32768
     session_idle_seconds: int = 300
     session_max_seconds: int = 3600
     session_max_per_run: int = 8
@@ -154,7 +154,7 @@ class RunRuntimeSettings:
     tool_preparation_global_limit: int = 2
     tool_preparation_user_limit: int = 1
     script_result_max_bytes: int = 64 * 1024
-    script_result_preview_bytes: int = 8192
+    script_result_preview_bytes: int = 32768
     tool_result_cache_enabled: bool = False
     tool_result_cache_key: str = ""
     tool_result_cache_ttl_seconds: int = 60

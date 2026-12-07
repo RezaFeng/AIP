@@ -143,6 +143,7 @@ class HarnessToolPipeline:
         self.session_allowed_names = session_allowed_names
         self.resuming_call_ids = set(resuming_call_ids)
         self.approved_call_ids: set[str] = set()
+        self._consecutive_noop_code_calls = 0
         self.memory_context = memory_context
         self.tools_by_name: dict[str, BaseTool] = {item.name: item for item in tools}
         if skill_files and "read_file" not in self.tools_by_name:
@@ -675,4 +676,37 @@ class HarnessToolPipeline:
                 duration_ms=(time.perf_counter() - exec_started) * 1000,
                 owner_id=owner_id,
             )
+        result = self._apply_noop_code_guard(tool_name, result)
         return result, newly_allowed_skill_tools
+
+    def _apply_noop_code_guard(self, tool_name: str, msg: ToolMessage) -> ToolMessage:
+        if tool_name != "execute_python":
+            return msg
+        if msg.status == "error" or not isinstance(msg.content, str):
+            self._consecutive_noop_code_calls = 0
+            return msg
+        try:
+            payload = json.loads(msg.content)
+        except (TypeError, ValueError):
+            return msg
+        if not isinstance(payload, dict):
+            return msg
+        exit_code = payload.get("exit_code")
+        artifacts = payload.get("artifacts")
+        changed_files = payload.get("workspace_changed_files")
+        has_artifacts = isinstance(artifacts, list) and len(artifacts) > 0
+        has_workspace_changes = isinstance(changed_files, list) and len(changed_files) > 0
+        if exit_code == 0 and not has_artifacts and not has_workspace_changes:
+            self._consecutive_noop_code_calls += 1
+            if self._consecutive_noop_code_calls >= 2:
+                updated = dict(payload)
+                updated["harness_notice"] = (
+                    f"连续 {self._consecutive_noop_code_calls} 次 execute_python 返回 exit_code=0 且未产生任何 /workspace 文件变动或 /output 交付物"
+                    "（常见原因为单次长脚本触发模型输出长度截断或仅执行了测试打印）。"
+                    "请改用模块化流程：先通过 write_workspace_file（长文使用 append=True）将结构化正文写入 /workspace/，"
+                    "再用简短脚本读取该文件生成最终交付物到 /output/。"
+                )
+                return msg.model_copy(update={"content": json.dumps(updated, ensure_ascii=False)})
+        else:
+            self._consecutive_noop_code_calls = 0
+        return msg

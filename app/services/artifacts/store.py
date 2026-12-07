@@ -47,7 +47,7 @@ from app.services.artifacts.private_blob_store import delete_blob, old_blob_batc
 from app.services.runtime.event_stream import notify_run_event
 from app.services.runtime.manager import allocate_event_sequences
 
-MAX_FILES = 5
+MAX_FILES = 20
 
 
 def upload_max_bytes(settings: ArtifactStorageSettings | None = None) -> int:

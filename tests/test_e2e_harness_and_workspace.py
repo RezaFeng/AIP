@@ -12,7 +12,7 @@ from app.core.enums.mcp import McpSelectionMode
 from app.core.enums.run import InterruptDecision, InterruptKind, RunState
 from app.core.enums.tool import ToolApprovalMode, ToolEffect
 from app.core.enums.workspace import WorkspaceCoordination
-from app.core.settings import AppSettings, ArtifactStorageSettings
+from app.core.settings import AppSettings, ArtifactStorageSettings, McpSettings
 from app.models.agent import AgentConfig
 from app.models.artifact import Artifact
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool, RunMcpTool
@@ -37,7 +37,7 @@ class _FakeMcpProvider:
 
     async def call(self, *, tool_name: str, arguments: dict, result_handler, **_kwargs) -> str:
         self.calls.append((tool_name, dict(arguments)))
-        return await result_handler(self.payload)
+        return await result_handler({"content": [{"type": "text", "text": self.payload}]})
 
 
 def test_e2e_single_agent_task_list_mcp_approval_and_markdown_file_delivery(tmp_path: Path) -> None:
@@ -45,7 +45,10 @@ def test_e2e_single_agent_task_list_mcp_approval_and_markdown_file_delivery(tmp_
         artifact_dir = tmp_path / "artifacts"
         artifact_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(artifact_dir, 0o700)
-        settings = AppSettings(artifact=ArtifactStorageSettings(storage_dir=str(artifact_dir)))
+        settings = AppSettings(
+            artifact=ArtifactStorageSettings(storage_dir=str(artifact_dir)),
+            mcp=McpSettings(result_preview_bytes=4096),
+        )
 
         async with environment(tmp_path) as (sessions, _client, _headers):
             async with sessions.begin() as db:

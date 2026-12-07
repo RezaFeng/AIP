@@ -39,9 +39,9 @@ def bounded_preview(value, max_bytes: int):
         if isinstance(item, dict):
             return {key: compact(value, depth + 1) for key, value in list(item.items())[:8]}
         if isinstance(item, list):
-            return [compact(value, depth + 1) for value in item[:3]]
+            return [compact(value, depth + 1) for value in item[:10]]
         if isinstance(item, str):
-            return item[:256]
+            return item[:2000]
         return item
 
     preview = compact(value)

@@ -122,6 +122,8 @@ async def deliver_mcp_result(response: dict, context, *, tool_name: str, config,
         )
     if raw_bytes <= limit and len(text.encode()) <= limit:
         return text
+    payload_dict = payload if isinstance(payload, dict) else {}
+    structured = payload_dict.get("structuredContent")
     metadata = {
         "tool_kind": ToolKind.MCP,
         "tool_name": tool_name,
@@ -131,12 +133,12 @@ async def deliver_mcp_result(response: dict, context, *, tool_name: str, config,
         "received_complete": True,
         "remote_dataset_complete": None,
         "redacted": payload != response,
-        "top_level_content_blocks": len(payload.get("content", [])),
-        "structured_collections": {key: len(value) for key, value in list((payload.get("structuredContent") or {}).items())[:16] if isinstance(value, list)}
-        if isinstance(payload.get("structuredContent"), dict)
+        "top_level_content_blocks": len(payload_dict.get("content", [])) if isinstance(payload_dict.get("content"), list) else 0,
+        "structured_collections": {key: len(value) for key, value in list(structured.items())[:16] if isinstance(value, list)}
+        if isinstance(structured, dict)
         else {},
-        "structured_content_present": isinstance(payload.get("structuredContent"), dict),
-        **({"output_schema_valid": payload["output_schema_valid"]} if "output_schema_valid" in payload else {}),
+        "structured_content_present": isinstance(structured, dict),
+        **({"output_schema_valid": payload_dict["output_schema_valid"]} if "output_schema_valid" in payload_dict else {}),
     }
     return await deliver_large_result(
         payload,

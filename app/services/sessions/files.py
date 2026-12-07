@@ -4,11 +4,12 @@
 import asyncio
 import hashlib
 import json
+import os
 from collections.abc import Set as AbstractSet
 from pathlib import Path
 
 from langchain_core.tools import BaseTool, ToolException, tool
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.run import RunState
@@ -18,7 +19,7 @@ from app.core.settings import AppSettings, ArtifactStorageSettings
 from app.models.run import AgentMessageAttachment
 from app.models.run import AgentRun
 from app.models.run import AgentRunMessage
-from app.models.artifact import Artifact
+from app.models.artifact import Artifact, ArtifactSource
 from app.models.base import shanghai_now
 from app.models.run import RunArtifactRead
 from app.models.workspace import WorkspaceDispatch
@@ -29,13 +30,15 @@ from app.services.artifacts.store import (
     artifact_root,
     can_access_result_source,
     stage_generated_artifact,
+    storage_path,
 )
 from app.services.artifacts.attachment_text import (
     GENERATED_CONTEXT_MEDIA_TYPES,
     UTF8_TEXT_MEDIA_TYPES,
     extract_context_text,
 )
-from app.services.artifacts.private_blob_store import read_blob
+from app.services.artifacts.private_blob_store import delete_blob, read_blob, using_s3
+from app.services.sessions.workspace_fs import resolve_run_workspace_dir
 from app.services.tools.registry import ToolContext
 from app.services.workspace.handoff import (
     WorkspaceHandoffUnavailable,
@@ -48,12 +51,10 @@ from app.services.workspace.handoff import (
 def session_files_prompt_fragment(settings: ArtifactStorageSettings | None = None) -> str:
     max_bytes = (settings if settings is not None else ArtifactStorageSettings()).attachment_context_max_bytes
     return (
-        "\n当用户要求查看、修改、分析或引用本会话（或工作区交接步骤）中的上传附件及生成文件时，"
-        "使用 list_session_files 列出可用文件与 ID，使用 read_session_file(artifact_id, offset=0, max_chars=8000) 分段读取正文。"
-        "当需要输出 Markdown、TXT、JSON、CSV、TSV、HTML、XML、YAML、SVG 或代码等纯文本交付文件时，"
-        "直接调用 write_session_file(filename, content, overwrite=True) 立即保存，无需启动代码沙箱。"
-        f"当前平台附件提取文本与元信息的合计预算为 {max_bytes} 字节。"
-        "本轮直接附带在用户消息‘参考文件内容’中的短文本可直接使用，超长或多轮历史文件通过 read_session_file 按分页游标读完再下结论。"
+        "\n文件分两层："
+        "中间草稿/大纲/数据/脚本写 /workspace（write_workspace_file 支持子目录与 append=True，read/list_workspace_file 查看，不占交付配额）；"
+        "最终交付用 list/read_session_file 读附件，纯文本交付用 write_session_file(filename, content)，撤回待定交付用 delete_session_file。"
+        f"附件提取预算 {max_bytes} 字节；超长或历史文件请分页读完再结论。"
     )
 
 
@@ -340,7 +341,8 @@ def write_session_file_tool(context: ToolContext) -> BaseTool:
             raise ToolException("content 不能为空")
         data = content.encode("utf-8")
         async with context.sessions() as db:
-            await context.require_active(db, enabled=lambda current: current.id == context.run_id)
+            run = await context.require_active(db, enabled=lambda current: current.id == context.run_id)
+            workspace_dir = await resolve_run_workspace_dir(db, run, settings)
         try:
             artifact = await stage_generated_artifact(
                 context.sessions,
@@ -356,10 +358,12 @@ def write_session_file_tool(context: ToolContext) -> BaseTool:
             )
         except ArtifactValidationError as exc:
             raise ToolException(str(exc)) from None
+        await asyncio.to_thread(_mirror_deliverable_to_workspace, workspace_dir, clean_name, data)
         return json.dumps(
             {
                 "artifact_id": artifact.id,
                 "filename": artifact.filename,
+                "workspace_path": f"/workspace/{artifact.filename}",
                 "media_type": artifact.media_type,
                 "byte_size": artifact.byte_size,
                 "state": artifact.state,
@@ -369,3 +373,64 @@ def write_session_file_tool(context: ToolContext) -> BaseTool:
 
     write_session_file.handle_tool_error = True
     return write_session_file
+
+
+def _mirror_deliverable_to_workspace(workspace_dir: Path, filename: str, data: bytes) -> None:
+    target = workspace_dir / filename
+    target.write_bytes(data)
+    os.chmod(target, 0o644)
+
+
+def delete_session_file_tool(context: ToolContext) -> BaseTool:
+    settings = getattr(context, "settings", None) or AppSettings()
+
+    @tool(
+        "delete_session_file",
+        description="撤回本轮待发布生成文件（PENDING），释放交付配额。",
+    )
+    async def delete_session_file(artifact_id: str) -> str:
+        clean_id = artifact_id.strip() if isinstance(artifact_id, str) else ""
+        if not clean_id:
+            raise ToolException("artifact_id 不能为空")
+        storage_key: str | None = None
+        filename = ""
+        async with context.sessions.begin() as db:
+            await context.require_active(db, enabled=lambda current: current.id == context.run_id)
+            item = await db.scalar(
+                select(Artifact).where(
+                    Artifact.id == clean_id,
+                    Artifact.run_id == context.run_id,
+                    Artifact.owner_id == context.owner_id,
+                    Artifact.source == ArtifactOrigin.GENERATED,
+                    Artifact.state == ArtifactState.PENDING,
+                    Artifact.tool_result.is_(None),
+                    Artifact.is_deleted == 0,
+                    Artifact.status == 1,
+                )
+            )
+            if item is None:
+                raise ToolException("未找到本轮可撤回的待发布交付文件（仅支持删除本轮 PENDING 状态生成产物）")
+            storage_key = item.storage_key
+            filename = item.filename
+            await db.execute(delete(ArtifactSource).where(ArtifactSource.target_artifact_id == item.id))
+            await db.delete(item)
+        if storage_key:
+            root = artifact_root(settings.artifact)
+            try:
+                if using_s3(settings.artifact):
+                    await delete_blob(root, storage_key, settings=settings.artifact)
+                else:
+                    storage_path(root, storage_key).unlink(missing_ok=True)
+            except OSError:
+                pass
+        return json.dumps(
+            {
+                "deleted": True,
+                "artifact_id": clean_id,
+                "filename": filename,
+            },
+            ensure_ascii=False,
+        )
+
+    delete_session_file.handle_tool_error = True
+    return delete_session_file
