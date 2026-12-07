@@ -35,7 +35,7 @@ Worker 从业务库领取排队 Run，并在有效租约内调用 DeepAgents。�
 | `execute_python` | `.txt`、`.md`、`.html`、`.json`、`.csv`、`.png`、`.jpg`、`.docx`、`.xlsx`、`.pptx`、`.pdf` 等平台支持格式 | 见 [code_sandbox.py](../app/services/code_sandbox.py) 与 [code_execution_tool.py](../app/services/code_execution_tool.py)；由 `CODE_SANDBOX_ENABLED`、`AgentRun.agent_builtin_capabilities`（`BuiltinCapability.CODE_EXECUTION`）与模型工具能力门控，自动只读挂载 `/input/` 并采集 `/output/`（同名 `PENDING` 原位覆盖），内置常用数据科学、办公套件与公文中文字体，PPT/PPTX 需求仍须交付真实 `.pptx`（见 [PowerPoint 支持](artifacts.md#对话中的-powerpoint-演示文稿)）。 |
 | `render_skill_document` | `.docx` | 按本轮固定 Skill 版本的模板及独立字段契约渲染；有多个模板时必须指定 `template_name`。适用流程、模板发布和版本规则见[对话附件与 Skill 固定模板产物](skills.md#对话附件与-skill-固定模板产物)。 |
 
-生成产物单文件最多 10 MiB、每轮最多 5 个；HTML 下载使用附件方式，不作为站内可信页面执行。Agent 会话中，用户明确要求生成或导出文件时，worker 在完成前核对本轮模型工具暂存的产物；若指定 TXT、Markdown、HTML、JSON、CSV、DOCX、PDF、XLSX 或 PPTX，还会核对格式。首次只有文字且剩余预算足以调用生成工具并回复时，运行时在同一 Run 内最多补一次内部纠正回合；这会增加模型调用与用量，内部提示只保存在检查点，不成为业务消息。校验前不公开本轮文字增量；最终缺失或格式不符则返回 `failed/artifact_required`，不追加助手最终消息，失败后同一会话仍可继续提交。该判定基于明确的文字指令，不能覆盖所有含糊表达；也不会把 `publish_answer_artifact` 的异步 TXT 回答导出当作模型生成的文件。前端仅在助手消息的 `artifacts` 非空时展示产物，并以授权下载接口确认当前可用性。生成文件的实际类型由服务端校验，不能只依据扩展名展示预览。
+生成产物单文件最多 10 MiB、每轮最多 5 个；HTML 下载使用附件方式，不作为站内可信页面执行。模型可在运行期随时通过 `write_session_file`、`execute_python` 或 `render_skill_document` 暂存产物，同轮内的 `list_session_files`、`read_session_file` 及 `/input/` 挂载均可见，运行正常完成时统一发布为 `READY` 可下载产物，且不再阻塞实时文字流式输出。前端仅在助手消息的 `artifacts` 非空时展示产物，并以授权下载接口确认当前可用性。详见 [Agent Harness 与多 Agent 运行时规范](agent-harness-spec-261207.md)。
 
 ### 会话内模型切换
 

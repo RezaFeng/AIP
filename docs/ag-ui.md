@@ -221,6 +221,6 @@ GET 观察流可以跨越多次审批 attempt。它还有两个命名 SSE 通知
 ### 交付引用、汇总与成员补证
 
 - 工作区快照按轮次返回 `coordination`。汇总提供原始 Run 来源、未取得的结果、`citations` 句子级溯源与可选综合答复。撤销来源授权后，系统隐藏相应原答、关联 `citations` 及依赖它的答复和文件。汇总模型出错时，仍可从原始任务卡查看获授权的交付。
-- 需要追查或交叉复核、且已选中两位成员时，可按路由决策启用本轮补证。支持 Tool 调用的成员可用 `request_workspace_evidence` 请求本轮另一位成员提供具体证据。每轮接受一条请求，Worker 最多追加一次补证和一次复核，并记录请求人与相关 Run ID；补证与复核轮将原始请求与同伴问题封装进非信任上下文边界并强制 `require_mcp_approval=True`。复核仅在补证 Run 成功后领取。
+- 自动匹配与多方协作统一由主控编排运行（Lead Orchestrator）承载，需要专职能力时通过 `delegate_to_agent` 挂起于 `InterruptKind.DELEGATION` 检查点并并行或分波次委派给授权成员 Agent，成员全部完成后由 `on_workspace_run_state_changed` 自动唤醒恢复并综合交付。详见 [Agent Harness 与多 Agent 运行时规范](agent-harness-spec-261207.md) 与 `app/services/workspace/orchestrator.py`。
 - `POST /api/v1/workspace/threads/{id}/turns/{turn}/cancel` 停止整轮并写入 `workspace.turn_cancelled` 审计事件，已返回的原答仍可查看。各 Agent 的审批和单任务取消继续使用现有 Run 接口。
 - 可通过 `WORKSPACE_CHAT_DISPATCH_ENABLED=false` 停止新轮次派发，通过 `WORKSPACE_CHAT_FOLLOWUP_ENABLED=false` 关闭新轮次的补证能力。既有任务由 Worker 按其持久化决策推进。

@@ -20,7 +20,7 @@
 
 > 阅读附件中的 PPTX，总结为五页季度汇报，生成可下载的 .pptx，包含经营数据表格和每页演讲者备注。
 
-用户明确要求 PPT、PPTX、PowerPoint 或演示文稿时，运行交付校验要求实际 `.pptx` 产物；DOCX、大纲或代码块不能替代。模型首次未生成时，在现有预算允许的情况下进行一次内部纠正；最终仍缺失时返回 `artifact_required`。文件沿用既有暂存、租约、完成事务、来源记录及授权下载流程；后续轮次可通过同会话产物读取工具提取内容后生成新版，不保证复刻原文件的视觉版式。
+会话内生成文本、Markdown、JSON、CSV、HTML 等文件由零容器内置工具 `write_session_file` 直接写入；二进制文档（DOCX/PDF/XLSX/PPTX）与图表由 `execute_python` 沙箱写入 `/output` 或由 Skill 模板工具 `render_skill_document` 生成。详见 [Agent Harness 与多 Agent 运行时规范](agent-harness-spec-261207.md) 与 `app/services/sessions/files.py`。
 
 生成文件卡片的「预览」按页展示文字、表格行列和单独标记的演讲者备注。预览最多 20 个有可提取内容的可见页，共享 100000 字符预算，超出时提示截断；它是隔离的只读内容预览，图片、图表、动画与原始版式请下载后使用 PowerPoint 或兼容软件查看。预览和下载每次重新授权，不生成公开文件链接。
 
