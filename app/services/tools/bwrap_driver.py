@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import os
 import shutil
@@ -25,6 +26,7 @@ from app.services.tools.sandbox_provider import (
     build_safe_tar_gz,
     extract_safe_tar_gz,
     truncate_text,
+    validate_output_filename,
     validate_sandbox_relpath,
 )
 
@@ -106,16 +108,6 @@ def _probe_bwrap_mode(bwrap_bin: str | None) -> str:
     return "none"
 
 
-def _clear_dir(directory: Path) -> None:
-    if not directory.is_dir():
-        return
-    for entry in directory.iterdir():
-        if entry.is_dir() and not entry.is_symlink():
-            shutil.rmtree(entry, ignore_errors=True)
-        else:
-            entry.unlink(missing_ok=True)
-
-
 def _read_bounded(path: Path, max_bytes: int) -> tuple[str, bool]:
     if not path.is_file() or path.is_symlink():
         return "", False
@@ -124,10 +116,10 @@ def _read_bounded(path: Path, max_bytes: int) -> tuple[str, bool]:
     return raw[:max_bytes].decode("utf-8", errors="replace"), len(raw) > max_bytes
 
 
-def _collect_outputs(output_dir: Path) -> list[SandboxOutputFile]:
-    collected: list[SandboxOutputFile] = []
+def _snapshot_outputs(output_dir: Path) -> dict[str, tuple[int, int, str]]:
+    snapshot: dict[str, tuple[int, int, str]] = {}
     if not output_dir.is_dir() or output_dir.is_symlink():
-        return collected
+        return snapshot
     for entry in sorted(output_dir.iterdir(), key=lambda p: p.name):
         if entry.name.startswith("."):
             continue
@@ -136,9 +128,27 @@ def _collect_outputs(output_dir: Path) -> list[SandboxOutputFile]:
         st = entry.lstat()
         if not stat.S_ISREG(st.st_mode):
             continue
-        if st.st_size <= 0 or st.st_size > MAX_OUTPUT_FILE_BYTES:
-            raise ValueError(f"输出文件为空或超过单文件 10 MiB 限制: {entry.name}")
-        collected.append(SandboxOutputFile(filename=entry.name, content=entry.read_bytes()))
+        digest = ""
+        if 0 < st.st_size <= MAX_OUTPUT_FILE_BYTES:
+            digest = hashlib.sha256(entry.read_bytes()).hexdigest()
+        snapshot[entry.name] = (st.st_size, st.st_mtime_ns, digest)
+    return snapshot
+
+
+def _collect_changed_outputs(
+    output_dir: Path,
+    before: dict[str, tuple[int, int, str]],
+) -> list[SandboxOutputFile]:
+    after = _snapshot_outputs(output_dir)
+    collected: list[SandboxOutputFile] = []
+    for name in sorted(after):
+        meta = after[name]
+        if before.get(name) == meta:
+            continue
+        size = meta[0]
+        if size <= 0 or size > MAX_OUTPUT_FILE_BYTES:
+            raise ValueError(f"输出文件为空或超过单文件 10 MiB 限制: {name}")
+        collected.append(SandboxOutputFile(filename=name, content=(output_dir / name).read_bytes()))
     return collected
 
 
@@ -262,13 +272,14 @@ class LocalBwrapInstance:
         self._seq += 1
         seq = self._seq
 
-        def _prep() -> None:
-            _clear_dir(self.output_dir)
+        def _prep() -> dict[str, tuple[int, int, str]]:
+            before_out = _snapshot_outputs(self.output_dir)
             (self.ctrl_dir / "cell.py").write_text(code, encoding="utf-8")
             (self.ctrl_dir / "stdout").unlink(missing_ok=True)
             (self.ctrl_dir / "stderr").unlink(missing_ok=True)
+            return before_out
 
-        await asyncio.to_thread(_prep)
+        before_outputs = await asyncio.to_thread(_prep)
         assert proc.stdin is not None and proc.stdout is not None
         cell_path = "/ctrl/cell.py" if self._bwrap_mode != "none" else str(self.ctrl_dir / "cell.py")
         try:
@@ -288,8 +299,7 @@ class LocalBwrapInstance:
         def _collect() -> tuple[str, bool, str, bool, list[SandboxOutputFile]]:
             out_t, out_tr = _read_bounded(self.ctrl_dir / "stdout", MAX_STDOUT_BYTES)
             err_t, err_tr = _read_bounded(self.ctrl_dir / "stderr", MAX_STDERR_BYTES)
-            files = _collect_outputs(self.output_dir) if exit_code == 0 else []
-            _clear_dir(self.output_dir)
+            files = _collect_changed_outputs(self.output_dir, before_outputs) if exit_code == 0 else []
             return out_t, out_tr, err_t, err_tr, files
 
         out_t, out_tr, err_t, err_tr, files = await asyncio.to_thread(_collect)
@@ -326,7 +336,7 @@ class LocalBwrapInstance:
             )
         cwd_inside = f"/workspace/{rel_cwd}" if rel_cwd else "/workspace"
         host_cwd = self.workspace_dir / rel_cwd if rel_cwd else self.workspace_dir
-        await asyncio.to_thread(_clear_dir, self.output_dir)
+        before_outputs = await asyncio.to_thread(_snapshot_outputs, self.output_dir)
         started = time.perf_counter()
         if self._bwrap_mode == "none":
             rewritten = command.replace("/output", str(self.output_dir)).replace("/workspace", str(self.workspace_dir)).replace("/input", str(self.inputs_dir))
@@ -354,8 +364,7 @@ class LocalBwrapInstance:
         exit_code = proc.returncode if proc.returncode is not None else 1
         out_t, out_tr = truncate_text(raw_out.decode("utf-8", errors="replace"), MAX_STDOUT_BYTES)
         err_t, err_tr = truncate_text(raw_err.decode("utf-8", errors="replace"), MAX_STDERR_BYTES)
-        files = await asyncio.to_thread(_collect_outputs, self.output_dir) if exit_code == 0 else []
-        await asyncio.to_thread(_clear_dir, self.output_dir)
+        files = await asyncio.to_thread(_collect_changed_outputs, self.output_dir, before_outputs) if exit_code == 0 else []
         return SandboxExecResult(
             exit_code=exit_code,
             stdout=out_t,
@@ -405,6 +414,19 @@ class LocalBwrapInstance:
             target = self._safe_host_path(rel_path, allow_inputs=True)
             if not target.is_file() or target.is_symlink():
                 raise FileNotFoundError(f"工作区文件不存在：{rel_path}")
+            return target.read_bytes()
+
+        return await asyncio.to_thread(_do)
+
+    async def read_output_file(self, filename: str) -> bytes:
+        clean = validate_output_filename(filename)
+
+        def _do() -> bytes:
+            target = self.output_dir / clean
+            if target.is_symlink():
+                raise ValueError(f"禁止输出符号链接文件: {clean}")
+            if not target.is_file():
+                raise FileNotFoundError(f"输出目录文件不存在：/output/{clean}")
             return target.read_bytes()
 
         return await asyncio.to_thread(_do)

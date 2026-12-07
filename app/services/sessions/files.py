@@ -52,7 +52,7 @@ from app.services.workspace.handoff import (
 def session_files_prompt_fragment(settings: ArtifactStorageSettings | None = None) -> str:
     max_bytes = (settings if settings is not None else ArtifactStorageSettings()).attachment_context_max_bytes
     return (
-        "\n文件分两层：草稿/中间文件用 write/read/list_workspace_file（/workspace，不入交付卡片）；"
+        "\n文件分两层：/workspace 草稿与脚本用 write/edit/read/list_workspace_file（局部修改用 edit_workspace_file，勿用 sed，不入交付卡片）；"
         "交付层用 list/read_session_file 读附件、write_session_file 写纯文本、delete_session_file 撤回待定产物。"
         f"附件预算 {max_bytes} 字节。"
     )

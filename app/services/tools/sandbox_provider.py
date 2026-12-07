@@ -59,6 +59,17 @@ def validate_sandbox_relpath(relative_path: str, *, allow_inputs: bool = False) 
     return "/".join(parts)
 
 
+def validate_output_filename(raw_name: str) -> str:
+    if not isinstance(raw_name, str):
+        raise ValueError("输出文件名必须为字符串")
+    cleaned = raw_name.strip()
+    if not cleaned or "/" in cleaned or "\\" in cleaned or "\x00" in cleaned:
+        raise ValueError("输出文件名不能包含路径分隔符或非法字符")
+    if cleaned in {".", ".."} or cleaned.startswith("."):
+        raise ValueError("输出文件名不合法")
+    return cleaned
+
+
 def truncate_text(raw: str, max_bytes: int) -> tuple[str, bool]:
     encoded = raw.encode("utf-8", errors="replace")
     if len(encoded) <= max_bytes:
@@ -129,6 +140,8 @@ class SandboxInstance(Protocol):
     async def write_file(self, rel_path: str, data: bytes, *, append: bool = False) -> int: ...
 
     async def read_file(self, rel_path: str) -> bytes: ...
+
+    async def read_output_file(self, filename: str) -> bytes: ...
 
     async def list_files(self, *, include_inputs: bool = True) -> list[SandboxFileEntry]: ...
 

@@ -151,6 +151,54 @@ def _write_text_file(workspace_dir: Path, relative_path: str, content: str, *, a
     }
 
 
+def _apply_exact_text_edit(current: str, old_text: str, new_text: str, *, replace_all: bool) -> tuple[str, int]:
+    if not isinstance(old_text, str) or not old_text:
+        raise ValueError("old_text 不能为空")
+    if not isinstance(new_text, str):
+        raise ValueError("new_text 必须为字符串")
+    if old_text == new_text:
+        raise ValueError("new_text 与 old_text 相同，无需修改")
+    occurrences = current.count(old_text)
+    if occurrences == 0:
+        raise ValueError("未在文件中找到匹配的 old_text，请先用 read_workspace_file 核对原文")
+    if occurrences > 1 and not replace_all:
+        raise ValueError(f"old_text 在文件中出现 {occurrences} 次，请补充上下文使其唯一或设 replace_all=True")
+    updated = current.replace(old_text, new_text) if replace_all else current.replace(old_text, new_text, 1)
+    return updated, occurrences if replace_all else 1
+
+
+def _edit_text_file(
+    workspace_dir: Path,
+    relative_path: str,
+    old_text: str,
+    new_text: str,
+    *,
+    replace_all: bool,
+) -> dict[str, str | int]:
+    target, rel_posix = resolve_workspace_subpath(workspace_dir, relative_path, allow_inputs=False)
+    if not target.is_file() or target.is_symlink():
+        raise ValueError(f"工作区文件不存在：{rel_posix}")
+    st = target.lstat()
+    if st.st_size > MAX_WORKSPACE_TEXT_BYTES:
+        raise ValueError("该文件体积过大，请通过 execute_python 处理")
+    current = target.read_bytes().decode("utf-8", errors="replace")
+    updated, replaced = _apply_exact_text_edit(current, old_text, new_text, replace_all=replace_all)
+    data = updated.encode("utf-8")
+    if len(data) > MAX_WORKSPACE_TEXT_BYTES:
+        raise ValueError(f"单个工作区文本文件不能超过 {MAX_WORKSPACE_TEXT_BYTES} 字节")
+    _, total_bytes = _workspace_usage(workspace_dir)
+    if total_bytes - st.st_size + len(data) > MAX_WORKSPACE_BYTES:
+        raise ValueError(f"工作区总容量不能超过 {MAX_WORKSPACE_BYTES} 字节")
+    target.write_bytes(data)
+    os.chmod(target, 0o644)
+    return {
+        "path": rel_posix,
+        "workspace_path": f"/workspace/{rel_posix}",
+        "replacements": replaced,
+        "byte_size": len(data),
+    }
+
+
 def _read_text_file(workspace_dir: Path, relative_path: str, *, offset: int, max_chars: int) -> dict[str, str | int | bool | None]:
     target, rel_posix = resolve_workspace_subpath(workspace_dir, relative_path, allow_inputs=True)
     if not target.is_file() or target.is_symlink():
@@ -229,6 +277,78 @@ def write_workspace_file_tool(
 
     write_workspace_file.handle_tool_error = True
     return write_workspace_file
+
+
+def edit_workspace_file_tool(
+    context: ToolContext,
+    *,
+    sandbox_manager: SandboxSessionManager | None = None,
+) -> BaseTool:
+    settings = getattr(context, "settings", None) or AppSettings()
+
+    @tool(
+        "edit_workspace_file",
+        description="精确替换 /workspace 文本文件局部内容（改代码或改稿优先用此工具，勿用 sed）。",
+    )
+    async def edit_workspace_file(
+        path: Annotated[str, Field(description="相对路径")],
+        old_text: Annotated[str, Field(description="待替换原文片段")],
+        new_text: Annotated[str, Field(description="替换后新文本")],
+        replace_all: Annotated[bool, Field(default=False, description="是否替换全部匹配")] = False,
+    ) -> str:
+        if sandbox_manager is not None:
+            try:
+                rel_posix = validate_sandbox_relpath(path, allow_inputs=False)
+            except ValueError as exc:
+                raise ToolException(str(exc)) from None
+            async with context.sessions() as db:
+                run = await context.require_active(db, enabled=lambda current: current.id == context.run_id)
+            handle = await sandbox_manager.acquire_for_run(context.sessions, run, settings)
+            try:
+                raw = await handle.instance.read_file(rel_posix)
+            except FileNotFoundError:
+                raise ToolException(f"工作区文件不存在：{rel_posix}") from None
+            if len(raw) > MAX_WORKSPACE_TEXT_BYTES:
+                raise ToolException("该文件体积过大，请通过 execute_python 处理")
+            current = raw.decode("utf-8", errors="replace")
+            try:
+                updated, replaced = _apply_exact_text_edit(current, old_text, new_text, replace_all=bool(replace_all))
+            except ValueError as exc:
+                raise ToolException(str(exc)) from None
+            data = updated.encode("utf-8")
+            if len(data) > MAX_WORKSPACE_TEXT_BYTES:
+                raise ToolException(f"单个工作区文本文件不能超过 {MAX_WORKSPACE_TEXT_BYTES} 字节")
+            try:
+                byte_size = await handle.instance.write_file(rel_posix, data, append=False)
+            except ValueError as exc:
+                raise ToolException(str(exc)) from None
+            return json.dumps(
+                {
+                    "path": rel_posix,
+                    "workspace_path": f"/workspace/{rel_posix}",
+                    "replacements": replaced,
+                    "byte_size": byte_size,
+                },
+                ensure_ascii=False,
+            )
+        async with context.sessions() as db:
+            run = await context.require_active(db, enabled=lambda current: current.id == context.run_id)
+            workspace_dir = await resolve_run_workspace_dir(db, run, settings)
+        try:
+            result = await asyncio.to_thread(
+                _edit_text_file,
+                workspace_dir,
+                path,
+                old_text,
+                new_text,
+                replace_all=bool(replace_all),
+            )
+        except ValueError as exc:
+            raise ToolException(str(exc)) from None
+        return json.dumps(result, ensure_ascii=False)
+
+    edit_workspace_file.handle_tool_error = True
+    return edit_workspace_file
 
 
 def read_workspace_file_tool(

@@ -40,13 +40,19 @@ from app.services.tools.code_sandbox import (
     StatefulWorkspaceSandbox,
 )
 from app.services.tools.registry import ToolContext
-from app.services.tools.sandbox_provider import SandboxInstance, SandboxOutputFile, validate_sandbox_relpath
+from app.services.tools.sandbox_provider import (
+    SandboxInstance,
+    SandboxOutputFile,
+    validate_output_filename,
+    validate_sandbox_relpath,
+)
 from app.services.tools.sandbox_sessions import ManagedSandboxHandle, SandboxSessionManager
 
 CODE_EXECUTION_PROMPT_FRAGMENT = (
-    "\n计算、绘图、Shell 或生成 DOCX/XLSX/PPTX/PDF/图片用 execute_python / execute_bash（纯文本直接 write_session_file）："
-    "同会话共享常驻沙箱（持久 Python 内核 + 无外网 Bash + /workspace，只读 /input/）；"
-    "仅 /output/<文件名> 或 publish_files 为交付物，长稿先 write_workspace_file 再渲染；"
+    "\n计算、绘图或生成 DOCX/XLSX/PPTX/PDF/图片优先用常驻内核 execute_python"
+    "（execute_bash 仅限系统命令，勿跑内联 Python 或 grep/sed 改稿；纯文本交付直接 write_session_file）："
+    "同会话共享沙箱（/workspace 读写，/input/ 只读）；"
+    "/output/<文件名> 持久保留可回读自检，新增或修改自动暂存为交付物（也可用 publish_files）；"
     "预装 pandas/matplotlib/openpyxl/python-docx/python-pptx/reportlab/pypdf 及 soe_fonts。"
 )
 
@@ -204,14 +210,31 @@ async def collect_publish_outputs_from_instance(
     outputs: list[SandboxOutputFile] = []
     seen_names: set[str] = set()
     for rel_raw in publish_files:
-        rel_posix = validate_sandbox_relpath(rel_raw, allow_inputs=False)
-        try:
-            raw = await instance.read_file(rel_posix)
-        except FileNotFoundError:
-            raise ValueError(f"publish_files 指定的工作区文件不存在：{rel_posix}") from None
+        cleaned = rel_raw.strip() if isinstance(rel_raw, str) else ""
+        if cleaned.startswith("/output/"):
+            out_name = validate_output_filename(cleaned.removeprefix("/output/"))
+            try:
+                raw = await instance.read_output_file(out_name)
+            except FileNotFoundError:
+                raise ValueError(f"publish_files 指定的输出文件不存在：/output/{out_name}") from None
+            display_path = f"/output/{out_name}"
+        else:
+            rel_posix = validate_sandbox_relpath(rel_raw, allow_inputs=False)
+            display_path = rel_posix
+            out_name = Path(rel_posix).name
+            try:
+                raw = await instance.read_file(rel_posix)
+            except FileNotFoundError:
+                if rel_posix.startswith("output/") and "/" not in rel_posix.removeprefix("output/"):
+                    out_name = validate_output_filename(rel_posix.removeprefix("output/"))
+                    try:
+                        raw = await instance.read_output_file(out_name)
+                    except FileNotFoundError:
+                        raise ValueError(f"publish_files 指定的工作区文件不存在：{rel_posix}") from None
+                else:
+                    raise ValueError(f"publish_files 指定的工作区文件不存在：{rel_posix}") from None
         if len(raw) == 0 or len(raw) > MAX_GENERATED_FILE_BYTES:
-            raise ValueError(f"publish_files 指定的文件为空或超过 10 MiB 限制：{rel_posix}")
-        out_name = Path(rel_posix).name
+            raise ValueError(f"publish_files 指定的文件为空或超过 10 MiB 限制：{display_path}")
         if out_name in seen_names:
             continue
         seen_names.add(out_name)

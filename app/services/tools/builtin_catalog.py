@@ -48,6 +48,12 @@ BUILTIN_TOOL_CATALOG: tuple[BuiltinToolEntry, ...] = (
         tier="system",
     ),
     BuiltinToolEntry(
+        model_name="edit_workspace_file",
+        display_name="编辑工作区文件",
+        description="精确替换会话沙箱 /workspace 文本文件的局部片段",
+        tier="system",
+    ),
+    BuiltinToolEntry(
         model_name="read_workspace_file",
         display_name="读取工作区文件",
         description="分页读取会话沙箱 /workspace 文本文件",

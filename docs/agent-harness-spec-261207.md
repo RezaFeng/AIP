@@ -40,22 +40,22 @@ flowchart LR
 - **控制面工具集合**：`update_task_list`、`tool_search`、`search_skills`、`load_skill`。
   - 始终在 `control_step` 执行，不获取 `tool_call_semaphore`，不扣减 `tool_call_count` 业务工具配额。
   - 当模型在同一条 `AIMessage` 中并行发起 `update_task_list` 与需要人工审批的 MCP 工具时，`control_step` 先完成任务清单持久化与 SSE `y-point.tasks` 推送，随后进入 `action_step` 触发审批挂起。
-- **数据面工具集合**：`ask_user`、`delegate_to_agent`、`write_workspace_file`、`read_workspace_file`、`list_workspace_files`、`write_session_file`、`delete_session_file`、`list_session_files`、`read_session_file`、`read_tool_result`、`execute_python`、`run_skill_script`、`render_skill_document`、知识库与记忆检索工具、用户脚本工具与 `RunMcpTool`。
+- **数据面工具集合**：`ask_user`、`delegate_to_agent`、`write_workspace_file`、`edit_workspace_file`、`read_workspace_file`、`list_workspace_files`、`write_session_file`、`delete_session_file`、`list_session_files`、`read_session_file`、`read_tool_result`、`execute_python`、`execute_bash`、`run_skill_script`、`render_skill_document`、知识库与记忆检索工具、用户脚本工具与 `RunMcpTool`。
   - 单次 MCP 调用通过调用期 `ContextVar` 复用已校验的 `RunMcpTool` 快照；内联工具结果预览预算默认 `32768` 字节（`MCP_RESULT_PREVIEW_BYTES` / `SCRIPT_RESULT_PREVIEW_BYTES`，`app/core/settings.py`），超限时 `bounded_preview`（`app/services/tools/results.py`）保留单字符串 2000 字符与列表前 10 项摘要。
   - 审批拒绝匹配统一使用 `call_id` 与紧凑 JSON（`separators=(",", ":")`）的 `arguments_hash`（见 `app/services/runtime/approval_policy.py` 与 `app/services/runtime/interrupts.py`）。
-  - 工具抛出 `ToolException` 或参数/沙箱校验错误时，经 `redact_result` 脱敏后返回有界真实诊断文本（上限 `2000` 字符）供模型自主修正；`HarnessToolPipeline` 对连续 2 次以上无文件变动且无交付产物的 `execute_python` 调用注入 `harness_notice` 提示改用 `/workspace` 模块化写入。
+  - 未知或未装配工具名不中断整轮运行，而是直接返回附带当前合法工具清单的 `ToolMessage(status="error")` 供模型自愈重试；工具抛出 `ToolException` 或参数/沙箱校验错误时，经 `redact_result` 脱敏后返回有界真实诊断文本（上限 `2000` 字符）；`HarnessToolPipeline` 对连续 2 次以上无文件变动且无交付产物的 `execute_python` 调用注入 `harness_notice` 提示改用 `/workspace` 模块化写入。
 
 ## 4. 两层文件系统（持久化 `/workspace` 与交付产物）及有状态热内核沙箱
 
 - **实时流式交付**：常规对话与文件生成均实时推送 `TEXT_DELTA`，不基于用户原文正则做事前流压制或事后拦截；仅当运行显式绑定带模板输出契约的 `RunSkill` 时执行结构化模板校验。
-- **持久化工作区（`/workspace`）**：`app/services/sessions/workspace_fs.py` 为每个会话/工作区主对话维护持久化隔离目录（`write_workspace_file` 支持子目录与 `append=True` 分段写入、`read_workspace_file`、`list_workspace_files`），用于保存大纲、草稿、结构化数据、图表素材与辅助脚本，在跨调用与跨轮次间持续可见且不混入用户交付卡片。
+- **持久化工作区（`/workspace`）**：`app/services/sessions/workspace_fs.py` 为每个会话/工作区主对话维护持久化隔离目录（`write_workspace_file` 支持子目录与 `append=True` 分段写入、`edit_workspace_file` 支持唯一性校验的局部精确替换、`read_workspace_file`、`list_workspace_files`），用于保存大纲、草稿、结构化数据、图表素材与辅助脚本，在跨调用与跨轮次间持续可见且不混入用户交付卡片。
 - **用户最终交付文件（Artifact）**：单轮生成交付不设人工文件数量上限，仅受单文件体积上限（`MAX_GENERATED_FILE_BYTES`）与用户存储总配额（`enforce_owner_quota`）约束；`MAX_FILES = 5`（`app/services/artifacts/store.py`）仅用于 HTTP 单批附件上传限额。纯文本交付使用 `write_session_file`（同步镜像一份到 `/workspace/<filename>`），支持 `delete_session_file` 撤回本轮 `PENDING` 待发布产物；`list_session_files` 与 `read_session_file` 可读取作用域内历史及当前运行文件。
 - **会话级有状态沙箱与双模驱动**：详细控制面/数据面分离、业务容器移除 `docker.sock`、`SandboxLease` 跨轮复用与空闲休眠快照以及 `execute_python` / `execute_bash` / `/workspace` 统一接口见 [独立沙箱服务与会话级有状态沙箱架构规范](sandbox-architecture-spec-261207.md)。`read_tool_result`（`app/services/tools/results.py`）默认分页窗口 `8000` 字符（上限 `16000`）。
 
-## 5. 已提交检查点分支状态机
+## 5. 追加式检查点磁带与悬空调用自愈状态机
 
-- `AgentSession.committed_checkpoint_id`（`app/models/session.py`，迁移 `migrations/versions/100_session_committed_checkpoint_and_delegation.py`）作为会话检查点单一真相源，仅在 `complete_run`（`app/services/runtime/manager.py`）成功提交且 `session.thread_id == run.thread_id` 时推进。
-- 每轮非恢复运行显式从 `committed_checkpoint_id` 分支启动，并注入 `cancelled_messages_since`（`app/services/runtime/conversation_history.py`）以保留被用户主动停止轮次的局部文本；失败、取消或超时的运行不会污染下一轮检查点基线。
+- `AgentSession.committed_checkpoint_id`（`app/models/session.py`，迁移 `migrations/versions/100_session_committed_checkpoint_and_delegation.py`）记录当前会话线程最新已提交或已自愈闭合的检查点指针；`fail_run` 本身不推进该指针，避免写入未闭合的悬空工具调用。
+- 当同一 `thread_id` 上存在前序未完成轮次（`FAILED` / `CANCELLED` / `TIMED_OUT`）且已向检查点写入中间工具步骤时，`reconcile_checkpoint`（`app/services/runtime/executor.py`）不再回滚抹除已完成的工具轨迹，而是调用 `build_tape_healing_updates`（`app/services/runtime/conversation_history.py`）与 `HarnessRuntimeAdapter.update_messages`（`app/services/runtime/adapter.py`）对尾部未闭合的 `AIMessage.tool_calls` 补齐错误 `ToolMessage` 与状态收尾 `AIMessage`（附带未发布 `PENDING` 产物提示），清空残留挂起节点并推进 `committed_checkpoint_id`；未写入检查点的排队取消轮次则按时间序以种子消息补入。
 - 租约过期补偿与历史纯文本分支读取直接通过原生检查点存储完成（`app/services/runtime/reconciler.py`、`app/services/sessions/branches.py`）。
 
 ## 6. TaskList 单一真相源与终端同步

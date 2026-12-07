@@ -34,8 +34,8 @@ stateDiagram-v2
 
 | 工具 / 通路 | 职责 | 源码指针 |
 | --- | --- | --- |
-| `execute_python` | 在会话沙箱常驻 Jupyter IPython 内核中执行 Python（跨轮保留变量与导入），`/output/` 与 `publish_files` 暂存为最终交付物 | `app/services/tools/code_execution.py` |
-| `execute_bash` | 在同一会话沙箱的 `/workspace` 中执行受控无外网 Bash 命令链，支持文件/文档工具链与 `/output/` 交付物采集 | `app/services/tools/bash_execution.py` |
-| `write/read/list_workspace_file` | 经沙箱 `execd` 文件接口读写 `/workspace` 中间文件，彻底摆脱 Worker 本地宿主机路径依赖 | `app/services/sessions/workspace_fs.py` |
+| `execute_python` | 在会话沙箱常驻 Jupyter IPython 内核中执行 Python（跨轮保留变量与导入），`/output/` 持久保留并按 `(size, mtime_ns, sha256)` 增量差量采集，支持 `publish_files`（含 `/output/<文件名>`） | `app/services/tools/code_execution.py` |
+| `execute_bash` | 在同一会话沙箱的 `/workspace` 中执行受控无外网 Bash 命令链，与 `execute_python` 共享 `/output/` 持久化增量采集与 `publish_files` | `app/services/tools/bash_execution.py` |
+| `write/edit/read/list_workspace_file` | 经沙箱 `execd` 文件接口读写与局部精确编辑 `/workspace` 中间文件，彻底摆脱 Worker 本地宿主机路径依赖 | `app/services/sessions/workspace_fs.py` |
 | `run_script` | 用户自定义脚本与 Skill 包内脚本经 `SandboxProvider.run_ephemeral_command` 隔离运行 | `app/services/tools/script_sandbox.py` |
 | 镜像构建与部署 | `Dockerfile.code-sandbox` 预装公文字体、办公库、Python Jupyter 内核（`--name python`）与 CLI 工具；`ypoint_cli/deploy.py` 统一构建与编排 | `Dockerfile.code-sandbox`, `sandbox/code_interpreter_entrypoint.sh`, `docker-compose.sandbox.yml` |

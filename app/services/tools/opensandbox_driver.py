@@ -34,6 +34,7 @@ from app.services.tools.sandbox_provider import (
     SandboxFileEntry,
     SandboxOutputFile,
     truncate_text,
+    validate_output_filename,
     validate_sandbox_relpath,
 )
 
@@ -83,12 +84,10 @@ class OpenSandboxInstance:
             opts=RunCommandOpts(working_directory="/workspace", timeout=timedelta(seconds=timeout_seconds)),
         )
 
-    async def _clear_output_dir(self) -> None:
-        await self._run_helper_cmd("mkdir -p /workspace/inputs /output && find /output -mindepth 1 -delete", timeout_seconds=15)
-
-    async def _collect_output_files(self) -> list[SandboxOutputFile]:
+    async def _snapshot_output_dir(self) -> dict[str, tuple[int, int, str]]:
         py_src = (
-            "import json, os, stat\n"
+            "import hashlib, json, os, stat\n"
+            "os.makedirs('/output', exist_ok=True)\n"
             "out = []\n"
             "for n in sorted(os.listdir('/output')):\n"
             "  if n.startswith('.'):\n"
@@ -99,7 +98,17 @@ class OpenSandboxInstance:
             "    raise SystemExit(f'symlink:{n}')\n"
             "  if not stat.S_ISREG(st.st_mode):\n"
             "    continue\n"
-            "  out.append([n, st.st_size])\n"
+            "  digest = ''\n"
+            f"  if 0 < st.st_size <= {MAX_OUTPUT_FILE_BYTES}:\n"
+            "    h = hashlib.sha256()\n"
+            "    with open(p, 'rb') as fp:\n"
+            "      while True:\n"
+            "        chunk = fp.read(65536)\n"
+            "        if not chunk:\n"
+            "          break\n"
+            "        h.update(chunk)\n"
+            "    digest = h.hexdigest()\n"
+            "  out.append([n, st.st_size, st.st_mtime_ns, digest])\n"
             "print(json.dumps(out))\n"
         )
         probe = await self._run_helper_cmd(f"python -c {shlex.quote(py_src)}", timeout_seconds=15)
@@ -107,16 +116,25 @@ class OpenSandboxInstance:
         if exit_code != 0:
             if "symlink:" in stderr:
                 raise ValueError(f"禁止输出符号链接文件: {stderr.strip()}")
-            return []
+            return {}
         entries = json.loads(stdout.strip() or "[]")
+        return {str(name): (int(size), int(mtime_ns), str(digest)) for name, size, mtime_ns, digest in entries}
+
+    async def _collect_changed_output_files(
+        self,
+        before: dict[str, tuple[int, int, str]],
+    ) -> list[SandboxOutputFile]:
+        after = await self._snapshot_output_dir()
         collected: list[SandboxOutputFile] = []
-        for name, size in entries:
+        for name in sorted(after):
+            meta = after[name]
+            if before.get(name) == meta:
+                continue
+            size = meta[0]
             if size <= 0 or size > MAX_OUTPUT_FILE_BYTES:
                 raise ValueError(f"输出文件为空或超过单文件 10 MiB 限制: {name}")
             raw = await self._sandbox.files.read_bytes(f"/output/{name}")
             collected.append(SandboxOutputFile(filename=name, content=raw))
-        if collected:
-            await self._clear_output_dir()
         return collected
 
     async def exec_python(self, code: str, *, timeout_seconds: int) -> SandboxExecResult:
@@ -126,7 +144,7 @@ class OpenSandboxInstance:
             raise ValueError("Python 代码不能超过 64 KiB")
         if timeout_seconds <= 0:
             raise ValueError("代码执行超时配置无效")
-        await self._clear_output_dir()
+        before_outputs = await self._snapshot_output_dir()
         started = time.perf_counter()
         try:
             execution = await asyncio.wait_for(
@@ -141,7 +159,7 @@ class OpenSandboxInstance:
         exit_code, raw_out, raw_err = _format_execution_streams(execution)
         stdout, stdout_trunc = truncate_text(raw_out, MAX_STDOUT_BYTES)
         stderr, stderr_trunc = truncate_text(raw_err, MAX_STDERR_BYTES)
-        outputs = await self._collect_output_files() if exit_code == 0 else []
+        outputs = await self._collect_changed_output_files(before_outputs) if exit_code == 0 else []
         return SandboxExecResult(
             exit_code=exit_code,
             stdout=stdout,
@@ -175,7 +193,7 @@ class OpenSandboxInstance:
             else:
                 rel = validate_sandbox_relpath(cleaned_cwd, allow_inputs=True)
                 safe_cwd = f"/workspace/{rel}"
-        await self._clear_output_dir()
+        before_outputs = await self._snapshot_output_dir()
         started = time.perf_counter()
         try:
             execution = await asyncio.wait_for(
@@ -197,7 +215,7 @@ class OpenSandboxInstance:
         exit_code, raw_out, raw_err = _format_execution_streams(execution)
         stdout, stdout_trunc = truncate_text(raw_out, MAX_STDOUT_BYTES)
         stderr, stderr_trunc = truncate_text(raw_err, MAX_STDERR_BYTES)
-        outputs = await self._collect_output_files() if exit_code == 0 else []
+        outputs = await self._collect_changed_output_files(before_outputs) if exit_code == 0 else []
         return SandboxExecResult(
             exit_code=exit_code,
             stdout=stdout,
@@ -232,6 +250,30 @@ class OpenSandboxInstance:
             return await self._sandbox.files.read_bytes(f"/workspace/{clean}")
         except Exception as exc:
             raise FileNotFoundError(f"工作区文件不存在：{clean}") from exc
+
+    async def read_output_file(self, filename: str) -> bytes:
+        clean = validate_output_filename(filename)
+        py_src = (
+            "import os, stat\n"
+            f"p = os.path.join('/output', {clean!r})\n"
+            "if not os.path.lexists(p):\n"
+            "  raise SystemExit(2)\n"
+            "st = os.lstat(p)\n"
+            "if stat.S_ISLNK(st.st_mode):\n"
+            "  raise SystemExit(3)\n"
+            "if not stat.S_ISREG(st.st_mode):\n"
+            "  raise SystemExit(2)\n"
+        )
+        probe = await self._run_helper_cmd(f"python -c {shlex.quote(py_src)}", timeout_seconds=10)
+        exit_code, _, _ = _format_execution_streams(probe)
+        if exit_code == 3:
+            raise ValueError(f"禁止输出符号链接文件: {clean}")
+        if exit_code != 0:
+            raise FileNotFoundError(f"输出目录文件不存在：/output/{clean}")
+        try:
+            return await self._sandbox.files.read_bytes(f"/output/{clean}")
+        except Exception as exc:
+            raise FileNotFoundError(f"输出目录文件不存在：/output/{clean}") from exc
 
     async def list_files(self, *, include_inputs: bool = True) -> list[SandboxFileEntry]:
         inc_flag = "True" if include_inputs else "False"

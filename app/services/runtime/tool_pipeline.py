@@ -292,7 +292,15 @@ class HarnessToolPipeline:
                 CURRENT_VERIFIED_TOOL.reset(verified_token)
                 CURRENT_TOOL_CALL_ID.reset(token)
 
-        if control_plane or (spec is not None and not spec.uses_execution_slot):
+        is_unknown_or_unbound = (
+            (call["name"] not in self.allowed_names and call["name"] != "read_file")
+            or (
+                call["name"] not in self.tools_by_name
+                and call["name"] not in self.deferred_tools
+                and call["name"] != "read_file"
+            )
+        )
+        if control_plane or is_unknown_or_unbound or (spec is not None and not spec.uses_execution_slot):
             return await run_inner()
 
         async with self.tool_call_semaphore:
@@ -325,12 +333,32 @@ class HarnessToolPipeline:
         tool_name = call["name"]
         call_id = call["id"]
         args = call.get("args", {}) or {}
-        if tool_name not in self.allowed_names and tool_name != "read_file":
-            raise PermissionError("运行未授权该工具")
-        if tool_name in self.deferred_tools and tool_name not in selected_mcp_tools(state, self.run_id):
+        if (
+            tool_name in self.deferred_tools
+            and tool_name in self.allowed_names
+            and tool_name not in selected_mcp_tools(state, self.run_id)
+        ):
             return (
                 ToolMessage(
                     content="该工具尚未加载。先用 tool_search 搜索其用途或完整调用标识，取得完整参数 Schema 后再调用；本次未执行。",
+                    tool_call_id=call_id,
+                    name=tool_name,
+                    status="error",
+                ),
+                None,
+            )
+        if (tool_name not in self.allowed_names and tool_name != "read_file") or (
+            tool_name != "read_file" and self.tools_by_name.get(tool_name) is None
+        ):
+            available_names = sorted(self.tools_by_name.keys())
+            available_str = ", ".join(available_names) if available_names else "无"
+            deferred_hint = "（另有延迟加载工具可通过 tool_search 按关键词检索）" if self.deferred_tools else ""
+            return (
+                ToolMessage(
+                    content=(
+                        f"工具 '{tool_name}' 不存在或当前运行未启用，本次调用未执行。"
+                        f"当前可直接调用的工具：{available_str}{deferred_hint}。请改用上述合法工具名称重试。"
+                    ),
                     tool_call_id=call_id,
                     name=tool_name,
                     status="error",
@@ -386,7 +414,21 @@ class HarnessToolPipeline:
 
         tool_obj = self.tools_by_name.get(tool_name)
         if tool_obj is None:
-            raise PermissionError("运行未装配该工具")
+            available_names = sorted(self.tools_by_name.keys())
+            available_str = ", ".join(available_names) if available_names else "无"
+            deferred_hint = "（另有延迟加载工具可通过 tool_search 按关键词检索）" if self.deferred_tools else ""
+            return (
+                ToolMessage(
+                    content=(
+                        f"工具 '{tool_name}' 未装配或不可用，本次调用未执行。"
+                        f"当前可直接调用的工具：{available_str}{deferred_hint}。请改用上述合法工具名称重试。"
+                    ),
+                    tool_call_id=call_id,
+                    name=tool_name,
+                    status="error",
+                ),
+                None,
+            )
 
         tool_call_id = CURRENT_TOOL_CALL_ID.get() or str(uuid5(NAMESPACE_URL, f"{self.run_id}:{call_id}"))
         spec = self.tool_specs.get(tool_name)

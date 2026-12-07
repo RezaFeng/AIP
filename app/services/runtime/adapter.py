@@ -133,6 +133,20 @@ class HarnessRuntimeAdapter:
     async def state(self) -> Any:
         return await self.agent.aget_state(self.config)
 
+    async def update_messages(
+        self,
+        messages: Sequence[BaseMessage],
+        *,
+        as_node: str = "model",
+        heal_tag: str | None = None,
+    ) -> str | None:
+        base_meta = dict(self.config.get("metadata") or {})
+        current_rid = str(base_meta.get("run_id") or "")
+        base_meta["run_id"] = heal_tag or f"heal:{current_rid}"
+        heal_config: RunnableConfig = {**self.config, "metadata": base_meta}
+        updated_cfg = await self.agent.aupdate_state(heal_config, {"messages": list(messages)}, as_node=as_node)
+        return updated_cfg.get("configurable", {}).get("checkpoint_id")
+
     async def rewind_to_empty_start(self) -> bool:
         history = self.agent.aget_state_history(self.config, filter={"source": "input"})
         async for snapshot in history:

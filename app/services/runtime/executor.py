@@ -54,7 +54,10 @@ from app.services.runtime.call_failures import ToolExecutionError
 from app.services.runtime.checkpoint import open_async_checkpointer
 from app.services.runtime.context_budget import ATTACHMENT_MARKER, PreparedModelInput, estimate_context_budget
 from app.services.runtime.context_engine import STATIC_DYNAMIC_TOOL_THRESHOLD, summary_messages_without_images
-from app.services.runtime.conversation_history import cancelled_messages_since
+from app.services.runtime.conversation_history import (
+    build_tape_healing_updates,
+    load_incomplete_runs_since,
+)
 from app.services.runtime.event_stream import RunEventBuffer, notify_run_event
 from app.services.runtime.execution_context import (
     LoopOutcome,
@@ -1050,6 +1053,7 @@ async def reconcile_checkpoint(ctx: RunExecutionContext, runtime: HarnessRuntime
             await handler.before_resume(db, ctx.run, ctx.interrupt, lease_token=ctx.lease_token)
         return PreparedInvocation(invocation=handler.build_resume_command(ctx.interrupt), previous_message_count=previous_message_count)
 
+    latest_checkpoint_run_id = (snapshot.metadata or {}).get("run_id") if snapshot is not None else None
     async with ctx.sessions() as db:
         expected_checkpoint_id: str | None = None
         expected_run: AgentRun | None = None
@@ -1070,22 +1074,71 @@ async def reconcile_checkpoint(ctx: RunExecutionContext, runtime: HarnessRuntime
         )
         if expected_checkpoint_id is None and expected_run is not None:
             expected_checkpoint_id = expected_run.checkpoint_id
+        incomplete_runs = await load_incomplete_runs_since(db, ctx.run, expected_run)
 
-    if expected_checkpoint_id is not None:
-        runtime.config["configurable"]["checkpoint_id"] = expected_checkpoint_id
-        snapshot = await runtime.state()
-        actual_checkpoint_id = snapshot.config.get("configurable", {}).get("checkpoint_id")
-        if actual_checkpoint_id != expected_checkpoint_id:
-            return await _finish_interrupted(ctx.sessions, ctx.run_id, ctx.lease_token, "checkpoint_mismatch", redis_enabled=ctx.settings.run.redis_enabled)
-    elif actual_checkpoint_id is not None:
-        if await runtime.rewind_to_empty_start():
+    incomplete_ids = {rec.run.id for rec in incomplete_runs}
+    has_unhealed_tape = (
+        bool(incomplete_runs)
+        and actual_checkpoint_id is not None
+        and actual_checkpoint_id != expected_checkpoint_id
+        and (latest_checkpoint_run_id in incomplete_ids or latest_checkpoint_run_id is None)
+    )
+
+    if has_unhealed_tape:
+        state_updates, extra_seed = build_tape_healing_updates(
+            snapshot.values.get("messages", []),
+            incomplete_runs,
+            latest_checkpoint_run_id=latest_checkpoint_run_id,
+        )
+        if state_updates:
+            await runtime.update_messages(
+                state_updates,
+                as_node="model",
+                heal_tag=f"heal:{incomplete_runs[-1].run.id}",
+            )
             snapshot = await runtime.state()
+            healed_checkpoint_id = snapshot.config.get("configurable", {}).get("checkpoint_id")
+            if ctx.run.session_id is not None and healed_checkpoint_id:
+                async with ctx.sessions.begin() as db:
+                    session = await db.get(AgentSession, ctx.run.session_id)
+                    if session is not None and session.thread_id == ctx.thread_id:
+                        session.committed_checkpoint_id = healed_checkpoint_id
+        history_seed = extra_seed
+    else:
+        if expected_checkpoint_id is not None:
+            runtime.config["configurable"]["checkpoint_id"] = expected_checkpoint_id
+            snapshot = await runtime.state()
+            actual_checkpoint_id = snapshot.config.get("configurable", {}).get("checkpoint_id")
+            if actual_checkpoint_id != expected_checkpoint_id:
+                return await _finish_interrupted(
+                    ctx.sessions,
+                    ctx.run_id,
+                    ctx.lease_token,
+                    "checkpoint_mismatch",
+                    redis_enabled=ctx.settings.run.redis_enabled,
+                )
+        elif actual_checkpoint_id is not None:
+            if await runtime.rewind_to_empty_start():
+                snapshot = await runtime.state()
 
-    async with ctx.sessions() as db:
-        if expected_run is None and (ctx.run.session_id is not None or ctx.workspace_thread_id is not None):
-            history_seed = await handoff_messages(db, ctx.run, workspace_thread_id=ctx.workspace_thread_id)
-        else:
-            history_seed = await cancelled_messages_since(db, ctx.run, expected_run)
+        existing_msg_ids = {str(getattr(m, "id", "")) for m in snapshot.values.get("messages", [])}
+        unrecorded_incomplete = [
+            rec
+            for rec in incomplete_runs
+            if f"healed:{rec.run.id}:assistant" not in existing_msg_ids
+            and f"incomplete:{rec.run.id}:assistant" not in existing_msg_ids
+        ]
+        async with ctx.sessions() as db:
+            if expected_run is None and (ctx.run.session_id is not None or ctx.workspace_thread_id is not None):
+                history_seed = await handoff_messages(db, ctx.run, workspace_thread_id=ctx.workspace_thread_id)
+                non_cancelled = [rec for rec in unrecorded_incomplete if rec.run.state != RunState.CANCELLED]
+                if non_cancelled:
+                    _, extra_non_cancelled = build_tape_healing_updates([], non_cancelled, latest_checkpoint_run_id=None)
+                    history_seed = [*history_seed, *extra_non_cancelled]
+            elif unrecorded_incomplete:
+                _, history_seed = build_tape_healing_updates([], unrecorded_incomplete, latest_checkpoint_run_id=None)
+            else:
+                history_seed = []
     previous_message_count = len(snapshot.values.get("messages", [])) + len(history_seed) + len(ctx.context_messages)
     invocation = {
         "messages": [*history_seed, *ctx.context_messages, HumanMessage(content=ctx.input_content)],

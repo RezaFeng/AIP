@@ -56,6 +56,7 @@ from app.services.sessions.files import (
     write_session_file_tool,
 )
 from app.services.sessions.workspace_fs import (
+    edit_workspace_file_tool,
     list_workspace_files_tool,
     read_workspace_file_tool,
     write_workspace_file_tool,
@@ -395,6 +396,15 @@ class SessionFileToolSource:
                 effect=ToolEffect.READ,
                 recovery=RecoveryPolicy.IDEMPOTENT,
                 display_name="写入工作区文件",
+            ),
+            ToolSpec(
+                name="edit_workspace_file",
+                factory=lambda tool_context: edit_workspace_file_tool(tool_context, sandbox_manager=context.sandbox_manager),
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.IDEMPOTENT,
+                display_name="编辑工作区文件",
             ),
             ToolSpec(
                 name="read_workspace_file",

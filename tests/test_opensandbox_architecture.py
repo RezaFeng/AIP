@@ -129,6 +129,9 @@ class _InMemorySandboxInstance:
             raise FileNotFoundError(rel_path)
         return self.files[rel_path]
 
+    async def read_output_file(self, filename: str) -> bytes:
+        raise FileNotFoundError(filename)
+
     async def list_files(self, *, include_inputs: bool = True) -> list[SandboxFileEntry]:
         items: list[SandboxFileEntry] = []
         for path, raw in sorted(self.files.items()):
