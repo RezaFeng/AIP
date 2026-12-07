@@ -5,15 +5,16 @@ import asyncio
 import hashlib
 import json
 from collections.abc import Set as AbstractSet
+from pathlib import Path
 
 from langchain_core.tools import BaseTool, ToolException, tool
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.run import RunState
 from app.core.enums.tool import ToolFeedbackFailure
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
-from app.core.settings import ArtifactStorageSettings
+from app.core.settings import AppSettings, ArtifactStorageSettings
 from app.models.run import AgentMessageAttachment
 from app.models.run import AgentRun
 from app.models.run import AgentRunMessage
@@ -21,8 +22,19 @@ from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.models.run import RunArtifactRead
 from app.models.workspace import WorkspaceDispatch
-from app.services.artifacts.store import artifact_read_max_bytes, artifact_root, can_access_result_source
-from app.services.artifacts.attachment_text import GENERATED_CONTEXT_MEDIA_TYPES, extract_context_text
+from app.services.artifacts.store import (
+    ArtifactValidationError,
+    GENERATED_TEXT_MEDIA_TYPES,
+    artifact_read_max_bytes,
+    artifact_root,
+    can_access_result_source,
+    stage_generated_artifact,
+)
+from app.services.artifacts.attachment_text import (
+    GENERATED_CONTEXT_MEDIA_TYPES,
+    UTF8_TEXT_MEDIA_TYPES,
+    extract_context_text,
+)
 from app.services.artifacts.private_blob_store import read_blob
 from app.services.tools.registry import ToolContext
 from app.services.workspace.handoff import (
@@ -34,12 +46,13 @@ from app.services.workspace.handoff import (
 
 
 def session_files_prompt_fragment(settings: ArtifactStorageSettings | None = None) -> str:
-    """按当前平台附件上下文预算生成统一会话文件读取提示。"""
     max_bytes = (settings if settings is not None else ArtifactStorageSettings()).attachment_context_max_bytes
     return (
-        "\n当用户要求查看、修改、分析或引用本会话（或工作区交接步骤）中的历史上传附件及先前生成的文件时，"
-        "先用 list_session_files 列出可用文件与 ID，再用 read_session_file(artifact_id, offset=0, max_chars=8000) 分段读取正文。"
-        f"当前平台附件提取文本与元信息的合计预算为 {max_bytes} 字节，由平台校验。"
+        "\n当用户要求查看、修改、分析或引用本会话（或工作区交接步骤）中的上传附件及生成文件时，"
+        "使用 list_session_files 列出可用文件与 ID，使用 read_session_file(artifact_id, offset=0, max_chars=8000) 分段读取正文。"
+        "当需要输出 Markdown、TXT、JSON、CSV、TSV、HTML、XML、YAML、SVG 或代码等纯文本交付文件时，"
+        "直接调用 write_session_file(filename, content, overwrite=True) 立即保存，无需启动代码沙箱。"
+        f"当前平台附件提取文本与元信息的合计预算为 {max_bytes} 字节。"
         "本轮直接附带在用户消息‘参考文件内容’中的短文本可直接使用，超长或多轮历史文件通过 read_session_file 按分页游标读完再下结论。"
     )
 
@@ -72,10 +85,12 @@ async def _list_scoped_session_files(db: AsyncSession, run: AgentRun, context: T
             .where(
                 scope,
                 AgentRun.owner_id == context.owner_id,
-                AgentRun.state == RunState.COMPLETED,
+                or_(
+                    and_(AgentRun.state == RunState.COMPLETED, Artifact.state == ArtifactState.READY),
+                    and_(AgentRun.id == run.id, Artifact.state.in_((ArtifactState.READY, ArtifactState.PENDING))),
+                ),
                 Artifact.owner_id == context.owner_id,
                 Artifact.source == ArtifactOrigin.GENERATED,
-                Artifact.state == ArtifactState.READY,
                 Artifact.status == 1,
                 Artifact.is_deleted == 0,
                 or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
@@ -135,7 +150,6 @@ async def find_readable_session_file(
     common = [
         Artifact.id == artifact_id,
         Artifact.owner_id == context.owner_id,
-        Artifact.state == ArtifactState.READY,
         Artifact.status == 1,
         Artifact.is_deleted == 0,
         Artifact.byte_size <= (artifact_read_max_bytes() if max_bytes is None else max_bytes),
@@ -151,7 +165,10 @@ async def find_readable_session_file(
             scope,
             Artifact.source == ArtifactOrigin.GENERATED,
             AgentRun.owner_id == context.owner_id,
-            AgentRun.state == RunState.COMPLETED,
+            or_(
+                and_(AgentRun.state == RunState.COMPLETED, Artifact.state == ArtifactState.READY),
+                and_(AgentRun.id == run.id, Artifact.state.in_((ArtifactState.READY, ArtifactState.PENDING))),
+            ),
         )
     )
     if generated is not None:
@@ -171,6 +188,7 @@ async def find_readable_session_file(
                 *common,
                 scope,
                 Artifact.source == ArtifactOrigin.UPLOAD,
+                Artifact.state == ArtifactState.READY,
                 AgentRun.owner_id == context.owner_id,
             )
             .limit(1)
@@ -248,12 +266,15 @@ def read_session_file_tool(context: ToolContext) -> BaseTool:
             )
             if len(content) != byte_size or hashlib.sha256(content).hexdigest() != expected_hash:
                 raise ValueError("文件不可读取")
-            extracted = await asyncio.to_thread(
-                extract_context_text,
-                content,
-                media_type,
-                max_bytes=artifact_settings.attachment_context_max_bytes,
-            )
+            if media_type in UTF8_TEXT_MEDIA_TYPES:
+                extracted = content.decode("utf-8")
+            else:
+                extracted = await asyncio.to_thread(
+                    extract_context_text,
+                    content,
+                    media_type,
+                    max_bytes=artifact_settings.attachment_context_max_bytes,
+                )
         except Exception:
             raise ValueError("文件不可读取") from None
         if offset > len(extracted):
@@ -291,3 +312,60 @@ def read_session_file_tool(context: ToolContext) -> BaseTool:
 
     read_session_file.handle_tool_error = True
     return read_session_file
+
+
+def write_session_file_tool(context: ToolContext) -> BaseTool:
+    settings = getattr(context, "settings", None) or AppSettings()
+
+    @tool(
+        "write_session_file",
+        description="直接创建或更新会话纯文本交付文件（支持 .md/.txt/.json/.csv/.tsv/.html/.xml/.yaml/.yml/.svg/.sql/.py/.js/.ts），无需容器即可交付下载。",
+    )
+    async def write_session_file(filename: str, content: str, overwrite: bool = True) -> str:
+        clean_name = filename.strip() if isinstance(filename, str) else ""
+        if (
+            not clean_name
+            or "/" in clean_name
+            or "\\" in clean_name
+            or "\x00" in clean_name
+            or Path(clean_name).name != clean_name
+            or clean_name in {".", ".."}
+        ):
+            raise ToolException("filename 必须是单级合法文件名，不能包含路径分隔符")
+        suffix = Path(clean_name).suffix.lower()
+        if suffix not in GENERATED_TEXT_MEDIA_TYPES:
+            allowed = ", ".join(sorted(GENERATED_TEXT_MEDIA_TYPES))
+            raise ToolException(f"write_session_file 仅支持文本交付格式（{allowed}）；如需生成 DOCX/XLSX/PPTX/PDF 或图片请使用 execute_python")
+        if not isinstance(content, str) or not content:
+            raise ToolException("content 不能为空")
+        data = content.encode("utf-8")
+        async with context.sessions() as db:
+            await context.require_active(db, enabled=lambda current: current.id == context.run_id)
+        try:
+            artifact = await stage_generated_artifact(
+                context.sessions,
+                context.run_id,
+                context.owner_id,
+                context.lease_token,
+                clean_name,
+                data,
+                artifact_root(settings.artifact),
+                replace_pending=bool(overwrite),
+                settings=settings.artifact,
+                redis_enabled=settings.run.redis_enabled,
+            )
+        except ArtifactValidationError as exc:
+            raise ToolException(str(exc)) from None
+        return json.dumps(
+            {
+                "artifact_id": artifact.id,
+                "filename": artifact.filename,
+                "media_type": artifact.media_type,
+                "byte_size": artifact.byte_size,
+                "state": artifact.state,
+            },
+            ensure_ascii=False,
+        )
+
+    write_session_file.handle_tool_error = True
+    return write_session_file

@@ -46,7 +46,7 @@ from app.services.runtime.event_stream import notify_run_event
 from app.services.runtime.manager import append_running_event
 from app.services.tools.script_sandbox import ScriptInputRejected, run_script
 from app.services.sessions.approval import is_session_mcp_tool_allowed
-from app.services.sessions.files import list_session_files_tool, read_session_file_tool, session_files_prompt_fragment
+from app.services.sessions.files import list_session_files_tool, read_session_file_tool, session_files_prompt_fragment, write_session_file_tool
 from app.services.skills.package_runtime import managed_script_resources, run_skill_script_resources, unmanaged_skill_scripts
 from app.schemas.ask_user import ASK_USER_TOOL_NAME
 from app.schemas.task_list import TASK_LIST_TOOL_NAME
@@ -337,6 +337,16 @@ class SessionFileToolSource:
                 recovery=RecoveryPolicy.SAFE,
                 display_name="读取会话文件",
             ),
+            ToolSpec(
+                name="write_session_file",
+                factory=write_session_file_tool,
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.IDEMPOTENT,
+                staged=True,
+                display_name="写入会话文件",
+            ),
         )
 
 
@@ -434,7 +444,7 @@ class CodeExecutionToolSource:
                 enabled=lambda current: current.model_id is not None
                 and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ()),
                 requires_approval=False,
-                effect=ToolEffect.WRITE,
+                effect=ToolEffect.READ,
                 recovery=RecoveryPolicy.IDEMPOTENT,
                 staged=True,
                 prompt_fragment=CODE_EXECUTION_PROMPT_FRAGMENT,

@@ -35,7 +35,23 @@ CONTEXT_MEDIA_TYPES = frozenset(
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     },
 )
-GENERATED_CONTEXT_MEDIA_TYPES = CONTEXT_MEDIA_TYPES | frozenset({"text/markdown", "text/html", "text/csv", "application/json"})
+UTF8_TEXT_MEDIA_TYPES = frozenset(
+    {
+        "text/plain",
+        "text/markdown",
+        "text/csv",
+        "text/tab-separated-values",
+        "application/json",
+        "application/xml",
+        "application/yaml",
+        "image/svg+xml",
+        "application/sql",
+        "text/x-python",
+        "text/javascript",
+        "text/typescript",
+    }
+)
+GENERATED_CONTEXT_MEDIA_TYPES = CONTEXT_MEDIA_TYPES | UTF8_TEXT_MEDIA_TYPES | frozenset({"text/html"})
 
 
 class _HTMLText(HTMLParser):
@@ -87,7 +103,7 @@ def _bounded_text(lines, *, max_bytes: int | None = None) -> str:
 
 def extract_context_text(content: bytes, media_type: str, *, max_bytes: int | None = None) -> str:
     """提取有界文本上下文；不默默截断未读完的文档。"""
-    if media_type in {"text/plain", "text/markdown", "text/csv", "application/json"}:
+    if media_type in UTF8_TEXT_MEDIA_TYPES:
         return _bounded_text(content.decode("utf-8").splitlines(), max_bytes=max_bytes)
     if media_type == "text/html":
         parser = _HTMLText()

@@ -22,6 +22,7 @@ from app.models.run import RunArtifactRead
 from app.services.artifacts.store import (
     ArtifactValidationError,
     artifact_root,
+    can_access_result_source,
     stage_generated_artifact,
 )
 from app.services.tools.call_timeouts import effective_tool_timeout
@@ -35,14 +36,17 @@ from app.services.sessions.files import find_readable_session_file
 from app.services.tools.registry import ToolContext
 
 CODE_EXECUTION_PROMPT_FRAGMENT = (
-    "\n当需要数据分析、统计计算、绘制图表，或生成 TXT/Markdown/HTML/JSON/CSV/PNG/JPG/DOCX/XLSX/PPTX/PDF 等可下载文件时，"
-    "使用 execute_python 在安全无网络容器中运行 Python：\n"
-    "- 本轮附件及先前生成文件已挂载到只读目录 /input/，新生成的文件请务必保存到 /output/（仅采集顶层常规文件）；"
+    "\n当需要数据分析、统计计算、绘制图表，或生成 PNG/JPG/DOCX/XLSX/PPTX/PDF 等二进制文件时，"
+    "使用 execute_python 在无网络容器中运行 Python（纯文本 Markdown/TXT/JSON/CSV/HTML 总结文件直接调用 write_session_file）：\n"
+    "- 本轮附件、当前运行已生成文件及大体积 MCP 工具结果快照已自动挂载到只读目录 /input/；"
+    "当前工作目录已固定为 /output/，直接写入相对路径或 /output/ 的常规文件都会成为最终交付产物；"
     "若需要读取同会话较早轮次或工作区前序产物，可在 input_artifact_ids 中传入 list_session_files 返回的 ID。\n"
-    "- 容器内预装 pandas、numpy、scipy、matplotlib、pillow、openpyxl、python-docx、python-pptx、reportlab、pypdf、markdown、beautifulsoup4；"
-    "并预装宋体/仿宋/楷体/黑体/微软雅黑等公文常用字体及 fontconfig 映射。"
-    "生成 ReportLab 中文 PDF 时可直接调用 import soe_fonts; fonts = soe_fonts.register_reportlab_fonts() 注册并使用（如 'FangSong'、'SimSun'、'KaiTi'、'SimHei'）。\n"
-    "- 若返回结果 exit_code 非 0，请根据 stderr 堆栈修复代码后重试；若平台存在固定 Skill 模板，仍必须调用 render_skill_document，不可用 execute_python 替代模板工具。"
+    "- 容器内预装 pandas、numpy、scipy、matplotlib、pillow、openpyxl、python-docx、python-pptx、"
+    "reportlab、pypdf、markdown、beautifulsoup4；并预装宋体/仿宋/楷体/黑体/微软雅黑等公文常用字体及 fontconfig 映射。"
+    "生成 ReportLab 中文 PDF 时可直接调用 import soe_fonts; fonts = soe_fonts.register_reportlab_fonts() "
+    "注册并使用（如 'FangSong'、'SimSun'、'KaiTi'、'SimHei'）。\n"
+    "- 若返回结果 exit_code 非 0，请根据 stderr 堆栈修复代码后重试；"
+    "若平台存在固定 Skill 模板，仍必须调用 render_skill_document，不可用 execute_python 替代模板工具。"
 )
 
 
@@ -115,10 +119,10 @@ def code_execution_tool(context: ToolContext, *, backend: CodeSandboxBackend | N
                         Artifact.run_id == run.id,
                         Artifact.owner_id == context.owner_id,
                         Artifact.source == ArtifactOrigin.GENERATED,
-                        Artifact.state == ArtifactState.PENDING,
-                        Artifact.tool_result.is_(None),
+                        Artifact.state.in_((ArtifactState.PENDING, ArtifactState.READY)),
                         Artifact.status == 1,
                         Artifact.is_deleted == 0,
+                        Artifact.byte_size <= max_input_bytes,
                     )
                     .order_by(Artifact.create_time, Artifact.id),
                 )
@@ -130,6 +134,8 @@ def code_execution_tool(context: ToolContext, *, backend: CodeSandboxBackend | N
 
             for item in [*attached_items, *staged_items]:
                 if item.expires_at is not None and item.expires_at <= now:
+                    continue
+                if item.tool_result is not None and not await can_access_result_source(db, item.run_id, run.owner_id, item.tool_result):
                     continue
                 if item.id not in seen_artifact_ids:
                     seen_artifact_ids.add(item.id)
@@ -177,8 +183,11 @@ def code_execution_tool(context: ToolContext, *, backend: CodeSandboxBackend | N
             mounted_summary.append({"artifact_id": art_id, "filename": safe_name, "path": f"/input/{safe_name}", "byte_size": len(blob)})
 
         timeout_seconds = effective_tool_timeout(run.tool_timeout_seconds, tool_name="execute_python", settings=settings)
-        async with asyncio.timeout(timeout_seconds + 5):
-            execution = await sandbox.execute(code, input_files=input_files, timeout_seconds=timeout_seconds)
+        try:
+            async with asyncio.timeout(timeout_seconds + 5):
+                execution = await sandbox.execute(code, input_files=input_files, timeout_seconds=timeout_seconds)
+        except ValueError as exc:
+            raise ToolException(str(exc)) from None
 
         async with context.sessions.begin() as db:
             active_run = await context.require_active(

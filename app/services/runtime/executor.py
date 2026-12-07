@@ -91,7 +91,6 @@ from app.services.runtime.execution_context import (
 from app.services.sessions.approval import allowed_session_tools
 from app.services.runtime.approval_policy import denied_in_run, denied_tool_names
 from app.services.agents.access import can_access_run_agent
-from app.services.artifacts.intent import requested_artifact_suffixes
 from app.services.runtime.ag_ui_projection import register_ag_ui_delivery_hook
 from app.services.artifacts.message_attachments import AttachmentContextUnavailable, load_model_attachment_context, load_model_image_context
 from app.services.providers.model_stream import public_reasoning_text
@@ -1499,13 +1498,7 @@ async def prepare_run_context(
             if isinstance(resolved_tools, str):
                 return await fail_run(db, run_id, lease_token, resolved_tools)
             tools, interrupt_on, deferred_tools, aliases, extra = resolved_tools
-            enforce_artifact = bool(required_report_ids) or (
-                (run.session_id is not None or workspace_thread_id is not None)
-                and any(tool.name == "execute_python" for tool in tools)
-            )
-            required_artifact_suffixes = requested_artifact_suffixes(input_text) if enforce_artifact else None
-            if required_report_ids:
-                required_artifact_suffixes = (required_artifact_suffixes or frozenset()) | {".docx"}
+            required_artifact_suffixes = frozenset({".docx"}) if required_report_ids else None
             catalog = extra["catalog"]
             tool_specs = extra["tool_specs"]
             skill_allowed_tools = _compute_skill_allowed_tools(skill_files, tools, aliases, extra["available_tools"])

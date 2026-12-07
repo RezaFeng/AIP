@@ -30,6 +30,12 @@ BUILTIN_TOOL_CATALOG: tuple[BuiltinToolEntry, ...] = (
         tier="system",
     ),
     BuiltinToolEntry(
+        model_name="write_session_file",
+        display_name="写入会话文件",
+        description="直接创建或更新 Markdown、文本、JSON、CSV、HTML 等会话交付文件",
+        tier="system",
+    ),
+    BuiltinToolEntry(
         model_name="read_tool_result",
         display_name="分页读取工具结果",
         description="按字符偏移分段读取大工具结果或大 MCP 响应快照",

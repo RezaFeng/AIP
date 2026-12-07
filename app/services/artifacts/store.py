@@ -70,10 +70,20 @@ MEDIA_TYPES = {
     ".jpeg": "image/jpeg",
 }
 GENERATED_TEXT_MEDIA_TYPES = {
+    ".txt": "text/plain",
     ".md": "text/markdown",
     ".html": "text/html",
     ".csv": "text/csv",
+    ".tsv": "text/tab-separated-values",
     ".json": "application/json",
+    ".xml": "application/xml",
+    ".yaml": "application/yaml",
+    ".yml": "application/yaml",
+    ".svg": "image/svg+xml",
+    ".sql": "application/sql",
+    ".py": "text/x-python",
+    ".js": "text/javascript",
+    ".ts": "text/typescript",
 }
 
 
@@ -148,7 +158,7 @@ def validate_file(path: Path, filename: str, *, generated: bool = False, allow_c
         }
     if suffix not in allowed_types:
         raise ArtifactValidationError("不支持的文件格式")
-    if suffix in {".txt", ".md", ".html", ".htm", ".csv", ".json", ".yml", ".yaml"}:
+    if suffix in GENERATED_TEXT_MEDIA_TYPES or suffix in {".txt", ".htm"}:
         try:
             content = path.read_text(encoding="utf-8")
         except UnicodeError as exc:
@@ -554,7 +564,13 @@ async def stage_generated_artifact(
             and existing.filename == filename
             and existing.template_source == template_source
         )
-        if existing.sha256 == digest and existing.filename == filename and existing.state == target_state and existing.template_source == template_source and existing.tool_result == tool_result:
+        if (
+            existing.sha256 == digest
+            and existing.filename == filename
+            and existing.state == target_state
+            and existing.template_source == template_source
+            and existing.tool_result == tool_result
+        ):
             return existing
         if not can_replace:
             raise ArtifactValidationError("同名生成文件内容冲突")
