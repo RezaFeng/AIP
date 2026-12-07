@@ -1,69 +1,40 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-11-23 18:00:00
-# @Author  : yangyuexiong
-# @File    : mcp_access.py
-
-"""统一连接摘要、工具子集和凭据借用授权，不向接收者提供连接配置。"""
-
 from dataclasses import dataclass
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.custom_exception import CustomException
 from app.core.enums.common import Visibility
-from app.core.enums.tool import ToolBlockReason, ToolKind
-from app.models.mcp import McpConnection, McpConnectionShare
-from app.models.tool import UserTool, UserToolVersion
+from app.core.enums.mcp import McpSelectionMode
+from app.core.enums.tool import ToolBlockReason
+from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionShare, McpConnectionTool
+from app.models.tool import UserTool
 
 
 @dataclass(frozen=True, slots=True)
 class ConnectionInvalidity:
-    """描述 MCP 连接及其绑定版本不可用的统一原因与引导动作。"""
-
     reason: ToolBlockReason
     message: str
     action: str
 
 
-def connection_revocation_invalidity(version: UserToolVersion | None, connection: McpConnection) -> ConnectionInvalidity | None:
-    """检查工具版本绑定的连接配置或凭据是否已被撤权。"""
-    if version is None:
-        return None
-    if (version.mcp_connection_version or 0) <= (connection.config_revoked_through or 0):
-        return ConnectionInvalidity(ToolBlockReason.CREDENTIALS_REVOKED, "连接数据范围配置已撤销", "按当前连接重新发布工具")
-    if version.encrypted_credentials and (version.mcp_connection_version or 0) <= (connection.credentials_revoked_through or 0):
-        return ConnectionInvalidity(ToolBlockReason.CREDENTIALS_REVOKED, "连接凭据已轮换，此版本已撤销", "使用新凭据重新发布工具")
-    return None
-
-
 def inspect_connection_validity(
-    version: UserToolVersion | None,
     connection: McpConnection | None,
     *,
     owner_id: int | None = None,
 ) -> ConnectionInvalidity | None:
-    """按单一真相源核验连接有效性、启用状态及版本撤权代次。"""
     if connection is None or connection.is_deleted != 0 or connection.status != 1 or (owner_id is not None and connection.owner_id != owner_id):
-        return ConnectionInvalidity(ToolBlockReason.CONNECTION_UNAVAILABLE, "MCP 连接授权已失效", "请所有者检查连接并重新发布")
+        return ConnectionInvalidity(ToolBlockReason.CONNECTION_UNAVAILABLE, "MCP 连接不可用", "请检查 MCP 连接状态")
     if not connection.enabled:
         return ConnectionInvalidity(ToolBlockReason.CONNECTION_DISABLED, "MCP 连接已停用", "请所有者启用连接")
-    return connection_revocation_invalidity(version, connection)
+    return None
 
 
-def connection_valid(
-    version: UserToolVersion | None,
-    connection: McpConnection | None,
-    *,
-    owner_id: int | None = None,
-) -> ToolBlockReason | None:
-    """返回连接或固定版本的首个不可用原因；通过所有校验则返回 None。"""
-    invalidity = inspect_connection_validity(version, connection, owner_id=owner_id)
+def connection_valid(connection: McpConnection | None, *, owner_id: int | None = None) -> ToolBlockReason | None:
+    invalidity = inspect_connection_validity(connection, owner_id=owner_id)
     return invalidity.reason if invalidity is not None else None
 
 
 async def connection_share(db: AsyncSession, connection_id: int, actor_id: int) -> McpConnectionShare | None:
-    """读取当前仍存在的指定用户授权；删除后所有执行入口立即失权。"""
     return await db.scalar(
         select(McpConnectionShare).where(
             McpConnectionShare.connection_id == connection_id,
@@ -74,80 +45,46 @@ async def connection_share(db: AsyncSession, connection_id: int, actor_id: int) 
     )
 
 
-async def shared_tool_ids(db: AsyncSession, actor_id: int) -> set[int]:
-    """为目录查询收集明确授权的工具 ID，执行前仍须核对实际连接和版本。"""
-    shares = await db.scalars(
-        select(McpConnectionShare)
-        .join(McpConnection, McpConnection.id == McpConnectionShare.connection_id)
-        .where(
-            McpConnectionShare.user_id == actor_id,
-            McpConnectionShare.is_deleted == 0,
-            McpConnectionShare.status == 1,
-            McpConnection.is_deleted == 0,
-            McpConnection.status == 1,
-            McpConnection.enabled.is_(True),
-        )
-    )
-    allowed = {(share.connection_id, tool_id) for share in shares for tool_id in share.tool_ids}
-    if not allowed:
-        return set()
-    pairs = await db.execute(
-        select(UserTool, UserToolVersion)
-        .join(UserToolVersion, (UserToolVersion.tool_id == UserTool.id) & (UserToolVersion.version == UserTool.current_version))
-        .where(UserTool.id.in_([tool_id for _, tool_id in allowed]))
-    )
-    ids = set()
-    for tool, version in pairs:
-        if (version.mcp_connection_id, tool.id) in allowed and await tool_share(db, tool, version, actor_id) is not None:
-            ids.add(tool.id)
-    return ids
-
-
-async def tool_share(db: AsyncSession, tool: UserTool, version: UserToolVersion | None, actor_id: int) -> McpConnectionShare | None:
-    """指定用户授权只覆盖该连接所有者发布的 MCP 工具及其明确子集。"""
-    if tool.kind != ToolKind.MCP or version is None or version.mcp_connection_id is None:
-        return None
-    connection = await db.get(McpConnection, version.mcp_connection_id)
-    if connection_valid(version, connection, owner_id=tool.owner_id) is not None:
-        return None
-    share = await connection_share(db, connection.id, actor_id)
-    return share if share and tool.id in share.tool_ids else None
-
-
-async def can_access_tool(db: AsyncSession, tool: UserTool, version: UserToolVersion | None, actor_id: int) -> bool:
-    """工具所有者、公开可见性和明确的连接工具授权是独立的访问来源。"""
-    return tool.owner_id == actor_id or tool.visibility == Visibility.PUBLIC or await tool_share(db, tool, version, actor_id) is not None
-
-
-async def can_borrow_credentials(db: AsyncSession, tool: UserTool, version: UserToolVersion, actor_id: int) -> bool:
-    """凭据借用单独校验；指定用户授权不要求向所有公开用户开放凭据。"""
-    if tool.owner_id == actor_id or not version.encrypted_credentials:
-        return True
-    share = await tool_share(db, tool, version, actor_id)
-    if share and share.allow_credentials:
-        return True
-    if tool.visibility != Visibility.PUBLIC:
+def share_allows_tool(share: McpConnectionShare | None, remote_name: str) -> bool:
+    if share is None:
         return False
-    current = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == tool.id, UserToolVersion.version == tool.current_version))
-    if current is None or not current.share_credentials:
-        return False
-    if version.mcp_connection_id is None:
+    if share.selection_mode == McpSelectionMode.ALL:
         return True
-    connection = await db.get(McpConnection, version.mcp_connection_id)
-    return bool(connection and connection_valid(version, connection, owner_id=tool.owner_id) is None and connection.share_credentials)
+    return remote_name in (share.allowed_tool_names or ())
 
 
-async def require_group_access(db: AsyncSession, connection_id: int, tool_id: int, actor_id: int) -> None:
-    """连接来源必须仍获明确授权；共享 Agent 不转授连接或工具子集。"""
-    connection = await db.get(McpConnection, connection_id)
-    if connection_valid(None, connection) is None:
-        if connection.owner_id == actor_id:
-            return
-        share = await connection_share(db, connection_id, actor_id)
-        if share and tool_id in share.tool_ids:
-            return
-    raise CustomException(
-        status_code=409,
-        custom_code=10005,
-        detail=f"MCP 连接 #{connection_id} 的工具 #{tool_id} 未授权或已停用，请连接所有者授权该工具子集；共享 Agent 不包含连接权限",
-    )
+def binding_allows_tool(binding: AgentMcpConnection, remote_name: str) -> bool:
+    if binding.selection_mode == McpSelectionMode.ALL:
+        return True
+    return remote_name in (binding.allowed_tool_names or ())
+
+
+def can_borrow_connection_credentials(connection: McpConnection, share: McpConnectionShare | None, actor_id: int) -> bool:
+    if connection.owner_id == actor_id or not connection.encrypted_credentials:
+        return True
+    if share is not None and share.allow_credentials:
+        return True
+    return bool(connection.share_credentials)
+
+
+def filter_authorized_connection_tools(
+    catalog_tools: list[McpConnectionTool],
+    *,
+    is_owner: bool,
+    share: McpConnectionShare | None,
+    binding: AgentMcpConnection | None = None,
+) -> list[McpConnectionTool]:
+    result: list[McpConnectionTool] = []
+    for item in catalog_tools:
+        if not item.enabled or item.is_deleted != 0:
+            continue
+        if not is_owner and not share_allows_tool(share, item.remote_name):
+            continue
+        if binding is not None and not binding_allows_tool(binding, item.remote_name):
+            continue
+        result.append(item)
+    return result
+
+
+def can_access_script_tool(tool: UserTool, actor_id: int) -> bool:
+    return tool.owner_id == actor_id or tool.visibility == Visibility.PUBLIC

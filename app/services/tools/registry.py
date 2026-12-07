@@ -80,6 +80,8 @@ class ToolCallAuthResult:
     record_invocation: bool = False
     tool_id: int | None = None
     tool_version: int | None = None
+    mcp_connection_id: int | None = None
+    mcp_tool_name: str | None = None
     invocation_effect: ToolEffect = ToolEffect.READ
 
 

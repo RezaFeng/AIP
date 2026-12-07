@@ -12,13 +12,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.common import Visibility
 from app.core.enums.run import RunCallFailure, RunCallKind, RunCallStatus, RunEventType
-from app.core.enums.tool import ToolKind
 from app.models.run import AgentRun
 from app.models.run import AgentRunEvent
 from app.models.knowledge import KnowledgeBase, RunKnowledgeBase
+from app.models.mcp import RunMcpTool
 from app.models.skill import Skill, RunSkill
 from app.models.skill import SkillScript
 from app.models.tool import RunTool, UserTool
+from app.services.mcp.agent_binding import mcp_model_tool_name
 from app.services.tools.definitions import model_tool_name, tool_display_name
 from app.schemas.ask_user import ASK_USER_TOOL_NAME
 from app.schemas.run import RunCallOut
@@ -99,8 +100,11 @@ async def load_run_calls(db: AsyncSession, owner_id: int, run_ids: list[str]) ->
         visible = not skill.is_deleted and skill.enabled and (skill.owner_id == owner_id or skill.visibility == Visibility.PUBLIC)
         script_names[(fixed.run_id, model_tool_name(tool))] = f"{skill.name}@v{version} / {binding.path}" if visible else "Skill 脚本（已不可用）"
     user_tools = (await db.execute(select(RunTool.run_id, UserTool).join(UserTool, UserTool.id == RunTool.tool_id).where(RunTool.run_id.in_(run_ids)))).all()
-    mcp_names = {(run_id, model_tool_name(tool)) for run_id, tool in user_tools if tool.kind == ToolKind.MCP}
+    mcp_rows = list((await db.scalars(select(RunMcpTool).where(RunMcpTool.run_id.in_(run_ids)))).all())
+    mcp_names = {(row.run_id, mcp_model_tool_name(row.connection_id, row.remote_name)) for row in mcp_rows}
     tool_names = {(run_id, model_tool_name(tool)): tool_display_name(tool) for run_id, tool in user_tools}
+    for row in mcp_rows:
+        tool_names[(row.run_id, mcp_model_tool_name(row.connection_id, row.remote_name))] = row.display_name
     grouped: dict[str, dict[str, RunCallOut]] = {}
     for event, run_state in rows:
         calls = grouped.setdefault(event.run_id, {})
@@ -129,7 +133,7 @@ async def load_run_calls(db: AsyncSession, owner_id: int, run_ids: list[str]) ->
             recorded_kind = (event.details or {}).get("call_kind")
             if (
                 recorded_kind in (RunCallKind.TOOL, RunCallKind.MCP)
-                and tool_name.startswith("user_tool_")
+                and (tool_name.startswith("user_tool_") or tool_name.startswith("mcp_"))
                 and (event.run_id, tool_name) not in script_names
                 and isinstance(recorded_name, str)
                 and recorded_name

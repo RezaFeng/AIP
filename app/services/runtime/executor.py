@@ -547,7 +547,10 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
             )
         if tool_name == ASK_USER_TOOL_NAME and len(_batch_tool_calls(request.state, request.tool_call.get("id"))) > 1:
             return ToolMessage(
-                content="ask_user 禁止在同一轮与其他工具或第二个 ask_user 并行调用。请先完成当前需要自动执行的工具，或在下一轮单独调用一次 ask_user 向用户确认。",
+                content=(
+                    "ask_user 禁止在同一轮与其他工具或第二个 ask_user 并行调用。"
+                    "请先完成当前需要自动执行的工具，或在下一轮单独调用一次 ask_user 向用户确认。"
+                ),
                 tool_call_id=request.tool_call["id"],
                 name=tool_name,
                 status="error",
@@ -627,7 +630,10 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                     skill_phase = auth.skill_phase
                 if auth.call_timeout is not None:
                     call_timeout = auth.call_timeout
-                if auth.record_invocation and auth.tool_id is not None and auth.tool_version is not None:
+                if auth.record_invocation and (
+                    (auth.tool_id is not None and auth.tool_version is not None)
+                    or (auth.mcp_connection_id is not None and auth.mcp_tool_name is not None)
+                ):
                     invocation_id = CURRENT_TOOL_CALL_ID.get()
                     invocation_effect = auth.invocation_effect
                     existing = await db.scalar(select(ToolInvocation).where(ToolInvocation.run_id == self.run_id, ToolInvocation.call_id == invocation_id))
@@ -637,16 +643,19 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                         json.dumps(request.tool_call.get("args", {}), sort_keys=True, ensure_ascii=False, default=str).encode(),
                     ).hexdigest()
                     if invocation_effect == ToolEffect.WRITE:
-                        unknown = await db.scalar(
-                            select(ToolInvocation.id)
-                            .where(
-                                ToolInvocation.run_id == self.run_id,
-                                ToolInvocation.tool_id == auth.tool_id,
-                                ToolInvocation.arguments_hash == arguments_hash,
-                                ToolInvocation.state == ToolInvocationState.UNKNOWN,
-                            )
-                            .limit(1),
+                        unknown_query = select(ToolInvocation.id).where(
+                            ToolInvocation.run_id == self.run_id,
+                            ToolInvocation.arguments_hash == arguments_hash,
+                            ToolInvocation.state == ToolInvocationState.UNKNOWN,
                         )
+                        if auth.mcp_connection_id is not None:
+                            unknown_query = unknown_query.where(
+                                ToolInvocation.mcp_connection_id == auth.mcp_connection_id,
+                                ToolInvocation.mcp_tool_name == auth.mcp_tool_name,
+                            )
+                        else:
+                            unknown_query = unknown_query.where(ToolInvocation.tool_id == auth.tool_id)
+                        unknown = await db.scalar(unknown_query.limit(1))
                         if unknown is not None:
                             raise PermissionError("同一写操作已有结果未知记录，禁止更换调用 ID 自动补做")
                     db.add(
@@ -655,6 +664,8 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                             call_id=invocation_id,
                             tool_id=auth.tool_id,
                             tool_version=auth.tool_version,
+                            mcp_connection_id=auth.mcp_connection_id,
+                            mcp_tool_name=auth.mcp_tool_name,
                             state=ToolInvocationState.RUNNING,
                             arguments_hash=arguments_hash,
                             is_deleted=0,

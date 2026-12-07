@@ -1,58 +1,43 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-11-02 14:52:58
-# @Author  : yangyuexiong
-# @File    : tools.py
-
-"""用户脚本与 MCP Tool 的发布、可见性和试运行接口。"""
-
-import hashlib
+import asyncio
 from uuid import uuid4
 
-import asyncio
-
-from jsonschema import Draft202012Validator, ValidationError
 from fastapi import APIRouter, Depends
+from jsonschema import Draft202012Validator, ValidationError
 from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_config
-from app.core.enums.common import Visibility
-from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolEnvironmentState, ToolKind, ToolLeaseKind
-from app.core.enums.mcp import McpTransport
 from app.core.custom_exception import CustomException
+from app.core.enums.common import Visibility
+from app.core.enums.tool import ToolEnvironmentState, ToolKind, ToolLeaseKind
 from app.core.response import api_response
-from app.core.security import get_current_admin, require_admin
+from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.models.auth import Admin
 from app.models.run import AgentRun
 from app.models.tool import ToolInvocation, UserTool, UserToolVersion
-from app.schemas.tool import ToolCreateIn, ToolTestIn, ToolUpdateIn, ToolEnvironmentRetryIn, ToolCredentialRevokeIn
-from app.schemas.tool import ToolWriteContractVerifyIn
-from app.services.tools.builtin_catalog import list_builtin_tools
+from app.schemas.tool import ToolCreateIn, ToolEnvironmentRetryIn, ToolTestIn, ToolUpdateIn
 from app.services.auth.identity import audit
-from app.services.mcp.tools import discover_mcp_tools
-from app.services.mcp.access import can_access_tool, shared_tool_ids
-from app.services.mcp.connections import bind_connection
-from app.services.mcp.policy import cancel_tightened_tool_runs, prepare_mcp_effect, tool_callability_snapshot
-from app.services.tools.script_sandbox import SandboxExecutionError, SandboxConfigurationError, run_script
+from app.services.mcp.access import can_access_script_tool
+from app.services.mcp.policy import tool_callability_snapshot
+from app.services.tools.builtin_catalog import list_builtin_tools
 from app.services.tools.definitions import model_tool_name, tool_display_name, validate_tool_definition, version_fields
-from app.services.tools.environments import pin_script_image, environment_output, initial_environment_fields, require_script_environment
-from app.services.tools.user_tools import cancel_tool_runs
+from app.services.tools.environments import environment_output, initial_environment_fields, pin_script_image, require_script_environment
 from app.services.tools.execution import ToolCapacityError, tool_execution_slot
+from app.services.tools.script_sandbox import SandboxConfigurationError, SandboxExecutionError, run_script
+from app.services.tools.user_tools import cancel_tool_runs
 
 router = APIRouter(prefix="/tools", tags=["tools"])
 
 
 async def _version(db: AsyncSession, tool: UserTool) -> UserToolVersion:
-    """读取用户 Tool 当前不可变版本。"""
     return await db.scalar(
         select(UserToolVersion).where(UserToolVersion.tool_id == tool.id, UserToolVersion.version == tool.current_version),
     )
 
 
 def _output(tool: UserTool, version: UserToolVersion | None = None) -> dict:
-    """向他人隐藏脚本源码、MCP 连接地址和凭据。"""
     data = {
         "id": tool.id,
         "owner_id": tool.owner_id,
@@ -64,31 +49,16 @@ def _output(tool: UserTool, version: UserToolVersion | None = None) -> dict:
         "visibility": tool.visibility,
         "enabled": tool.enabled,
         "current_version": tool.current_version,
-        "credentials_revoked_through": tool.credentials_revoked_through,
     }
     if version is not None:
         data.update(
             {
                 "input_schema": version.input_schema,
-                "output_schema": version.output_schema,
                 "effect": version.effect,
-                "effect_source": version.effect_source or "legacy",
-                "approval_mode": version.approval_mode or ("always" if version.requires_approval else "inherit"),
-                "mcp_annotations": version.mcp_annotations,
-                "read_confirmation": version.read_confirmation,
                 "recovery_policy": version.recovery_policy,
-                "write_contract_verified": version.write_contract_verified,
-                "idempotency_key_field": version.idempotency_key_field,
                 "requires_approval": version.requires_approval,
                 "script_language": version.script_language,
                 "source_code": version.source_code,
-                "mcp_connection_id": version.mcp_connection_id,
-                "mcp_connection_version": version.mcp_connection_version,
-                "mcp_transport": (version.mcp_config or {}).get("transport", McpTransport.STREAMABLE_HTTP) if tool.kind == ToolKind.MCP else None,
-                "mcp_url": version.mcp_url,
-                "mcp_tool_name": version.mcp_tool_name,
-                "has_credentials": bool(version.encrypted_credentials),
-                "share_credentials": version.share_credentials,
                 "content_hash": version.content_hash,
                 "verified": version.verified,
                 "requirements": version.requirements,
@@ -99,88 +69,57 @@ def _output(tool: UserTool, version: UserToolVersion | None = None) -> dict:
 
 
 async def _callable_output(db: AsyncSession, tool: UserTool, actor_id: int) -> dict:
-    """管理详情和目录共享同一预检，非所有者仅得到安全元数据。"""
     version = await _version(db, tool)
     data = _output(tool, version if tool.owner_id == actor_id else None)
-    data.update(await tool_callability_snapshot(db, tool, version, actor_id, settings=get_config().to_mcp_settings()))
+    data.update(tool_callability_snapshot(tool, version, actor_id))
     if version is not None:
         data["effect"] = version.effect
-        data["effect_source"] = version.effect_source or "legacy"
         if data["callability"]["policy"]:
             data["requires_approval"] = data["callability"]["policy"]["requires_approval"]
     return data
 
 
 async def _owned(db: AsyncSession, tool_id: int, actor_id: int, lock: bool = False) -> UserTool:
-    """查找由当前用户创建且尚未删除的 Tool。"""
-    statement = select(UserTool).where(UserTool.id == tool_id, UserTool.owner_id == actor_id, UserTool.is_deleted == 0, UserTool.skill_id.is_(None))
+    statement = select(UserTool).where(
+        UserTool.id == tool_id,
+        UserTool.owner_id == actor_id,
+        UserTool.is_deleted == 0,
+        UserTool.skill_id.is_(None),
+        UserTool.kind == ToolKind.SCRIPT,
+    )
     tool = await db.scalar(statement.with_for_update() if lock else statement)
     if tool is None:
         raise CustomException(status_code=404, custom_code=10002, detail="Tool 不存在")
     return tool
 
 
-async def _prepare(
-    kind: str, name: str, fields: dict, db: AsyncSession, owner_id: int, previous: UserToolVersion | None = None
-) -> tuple[dict, str, bool, str]:
-    """验证 Tool 执行定义，MCP 输入结构必须通过已保存连接从远端发现取得。"""
-    if kind == ToolKind.MCP:
-        if not fields.get("mcp_connection_id"):
-            raise CustomException(status_code=400, custom_code=10005, detail="MCP Tool 必须关联已保存的 MCP 连接")
-        await bind_connection(db, fields, owner_id)
-        try:
-            config = get_config()
-            mcp_settings = config.to_mcp_settings()
-            sessions = async_sessionmaker(db.bind, expire_on_commit=False)
-            async with tool_execution_slot(
-                sessions,
-                owner_id,
-                None,
-                ToolLeaseKind.CALL,
-                mcp_settings.discovery_timeout_seconds,
-                settings=config.to_run_runtime_settings(),
-            ):
-                found = await discover_mcp_tools(fields["mcp_config"], fields["encrypted_credentials"], settings=mcp_settings)
-        except ToolCapacityError as exc:
-            raise CustomException(status_code=429, custom_code=10005, detail=str(exc)) from exc
-        except Exception as exc:
-            raise CustomException(status_code=409, custom_code=10005, detail="MCP 连接或工具发现失败") from exc
-        remote = next((item for item in found if item["name"] == fields["mcp_tool_name"]), None)
-        if remote is None:
-            raise CustomException(status_code=409, custom_code=10005, detail="MCP 工具不存在")
-        try:
-            prepare_mcp_effect(fields, remote, owner_id, previous)
-        except ValueError as exc:
-            raise CustomException(status_code=400, custom_code=10005, detail=str(exc)) from exc
+def _prepare(kind: str, name: str, fields: dict) -> tuple[dict, str, bool, str]:
     try:
         effect, _, approval, digest = validate_tool_definition(kind, name, fields)
     except ValueError as exc:
         raise CustomException(status_code=400, custom_code=10005, detail=str(exc)) from exc
-    fields.pop("visibility")
     fields.pop("effect", None)
     fields.pop("requires_approval", None)
     return fields, effect, approval, digest
 
 
-@router.get("/catalog", summary="列出当前用户可选 Tool")
+@router.get("/catalog", summary="列出当前用户可选脚本 Tool")
 async def list_tool_catalog(actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    """内置 Tool 对所有用户可见，用户 Tool 按私有或公开策略筛选。"""
-    granted_ids = await shared_tool_ids(db, actor.id)
     items = (
         await db.scalars(
             select(UserTool)
             .where(
                 UserTool.is_deleted == 0,
                 UserTool.skill_id.is_(None),
-                or_(UserTool.owner_id == actor.id, (UserTool.visibility == Visibility.PUBLIC) & UserTool.enabled.is_(True), UserTool.id.in_(granted_ids)),
+                UserTool.kind == ToolKind.SCRIPT,
+                or_(UserTool.owner_id == actor.id, (UserTool.visibility == Visibility.PUBLIC) & UserTool.enabled.is_(True)),
             )
             .order_by(UserTool.id.desc()),
         )
     ).all()
-    builtins = list_builtin_tools()
     return api_response(
         data={
-            "builtin": builtins,
+            "builtin": list_builtin_tools(),
             "user_tools": [await _callable_output(db, item, actor.id) for item in items],
         },
         datetime_format=False,
@@ -189,7 +128,6 @@ async def list_tool_catalog(actor: Admin = Depends(get_current_admin), db: Async
 
 @router.get("/runs/{run_id}/calls", summary="查询本轮 Tool 调用记录")
 async def list_tool_calls(run_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    """仅向 Run 所有者返回脱敏的用户 Tool 调用状态。"""
     run = await db.get(AgentRun, run_id)
     if run is None or run.owner_id != actor.id:
         raise CustomException(status_code=404, custom_code=10002, detail="运行不存在")
@@ -200,6 +138,8 @@ async def list_tool_calls(run_id: str, actor: Admin = Depends(get_current_admin)
                 "call_id": item.call_id,
                 "tool_id": item.tool_id,
                 "tool_version": item.tool_version,
+                "mcp_connection_id": item.mcp_connection_id,
+                "mcp_tool_name": item.mcp_tool_name,
                 "state": item.state,
                 "failure_code": item.failure_code,
                 "create_time": item.create_time.isoformat(),
@@ -211,31 +151,24 @@ async def list_tool_calls(run_id: str, actor: Admin = Depends(get_current_admin)
     )
 
 
-@router.post("", summary="创建 Tool")
+@router.post("", summary="创建脚本 Tool")
 async def create_tool(body: ToolCreateIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    """脚本先私有试运行；MCP 发现成功后可直接发布。"""
-    if body.kind == ToolKind.SCRIPT and body.visibility != Visibility.PRIVATE:
+    if body.visibility != Visibility.PRIVATE:
         raise CustomException(status_code=409, custom_code=10005, detail="脚本需先私有创建并试运行")
     try:
-        fields = version_fields(
-            {
-                **body.model_dump(exclude_unset=True),
-                "visibility": body.visibility,
-            },
-            None,
-        )
+        fields = version_fields(body.model_dump(exclude_unset=True), None)
     except ValueError as exc:
         raise CustomException(status_code=400, custom_code=10005, detail=str(exc)) from exc
     name = body.name or f"tool_{uuid4().hex[:16]}"
-    fields, effect, approval, digest = await _prepare(body.kind, name, fields, db, actor.id)
+    fields, effect, approval, digest = _prepare(body.kind, name, fields)
     tool = UserTool(
         owner_id=actor.id,
         name=name,
         display_name=body.display_name or name,
         description=body.description,
-        kind=body.kind,
+        kind=ToolKind.SCRIPT,
         visibility=body.visibility,
-        enabled=body.kind == ToolKind.MCP,
+        enabled=False,
         current_version=1,
         is_deleted=0,
         status=1,
@@ -249,7 +182,7 @@ async def create_tool(body: ToolCreateIn, actor: Admin = Depends(get_current_adm
                 version=1,
                 effect=effect,
                 requires_approval=approval,
-                verified=body.kind == ToolKind.MCP,
+                verified=False,
                 content_hash=digest,
                 is_deleted=0,
                 status=1,
@@ -265,24 +198,23 @@ async def create_tool(body: ToolCreateIn, actor: Admin = Depends(get_current_adm
     return api_response(http_code=201, code=201, data=await _callable_output(db, tool, actor.id), datetime_format=False)
 
 
-@router.get("/{tool_id}", summary="查询 Tool 详情")
+@router.get("/{tool_id}", summary="查询脚本 Tool 详情")
 async def get_tool(tool_id: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    """公开 Tool 对所有用户可见，但源码和连接配置仅返回创建者。"""
     tool = await db.get(UserTool, tool_id)
     if (
         tool is None
         or tool.skill_id is not None
+        or tool.kind != ToolKind.SCRIPT
         or tool.is_deleted != 0
         or tool.owner_id != actor.id
-        and (not tool.enabled or not await can_access_tool(db, tool, await _version(db, tool), actor.id))
+        and (not tool.enabled or not can_access_script_tool(tool, actor.id))
     ):
         raise CustomException(status_code=404, custom_code=10002, detail="Tool 不存在")
     return api_response(data=await _callable_output(db, tool, actor.id), datetime_format=False)
 
 
-@router.put("/{tool_id}", summary="更新 Tool 并发布新版本")
+@router.put("/{tool_id}", summary="更新脚本 Tool 并发布新版本")
 async def update_tool(tool_id: int, body: ToolUpdateIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    """使用期望版本保护并发编辑，旧版 Agent 关联保持固定。"""
     tool = await _owned(db, tool_id, actor.id, lock=True)
     if tool.current_version != body.expected_version:
         raise CustomException(status_code=409, custom_code=10005, detail="Tool 版本已变化")
@@ -292,38 +224,20 @@ async def update_tool(tool_id: int, body: ToolUpdateIn, actor: Admin = Depends(g
     previous = await _version(db, tool)
     visibility = changes.get("visibility", tool.visibility)
     try:
-        fields = version_fields(
-            {
-                **changes,
-                "visibility": visibility,
-            },
-            previous,
-        )
+        fields = version_fields(changes, previous)
     except ValueError as exc:
         raise CustomException(status_code=400, custom_code=10005, detail=str(exc)) from exc
-    fields, effect, approval, digest = await _prepare(tool.kind, tool.name, fields, db, actor.id, previous)
-    if (tool.visibility == Visibility.PUBLIC and visibility == Visibility.PRIVATE) or (
-        previous.encrypted_credentials and previous.share_credentials and not fields["share_credentials"]
-    ):
+    fields, effect, approval, digest = _prepare(tool.kind, tool.name, fields)
+    if tool.visibility == Visibility.PUBLIC and visibility == Visibility.PRIVATE:
         await cancel_tool_runs(db, tool, others_only=True)
     if changes.get("enabled") is False:
         await cancel_tool_runs(db, tool)
     execution_changed = any(
         fields[key] != getattr(previous, key)
-        for key in (
-            "requirements",
-            "input_schema",
-            "script_language",
-            "source_code",
-            "mcp_connection_id",
-            "mcp_connection_version",
-            "mcp_config",
-            "mcp_tool_name",
-            "encrypted_credentials",
-        )
+        for key in ("requirements", "input_schema", "script_language", "source_code")
     )
-    verified = tool.kind == ToolKind.MCP or previous.verified and not execution_changed
-    if tool.kind == ToolKind.SCRIPT and not verified:
+    verified = previous.verified and not execution_changed
+    if not verified:
         visibility = Visibility.PRIVATE
     if "display_name" in changes:
         tool.display_name = changes["display_name"]
@@ -348,8 +262,6 @@ async def update_tool(tool_id: int, body: ToolUpdateIn, actor: Admin = Depends(g
     )
     audit(db, "tool.updated", actor_id=actor.id, target_id=tool.id)
     try:
-        await db.flush()
-        await cancel_tightened_tool_runs(db, tool_id=tool.id, settings=get_config().to_mcp_settings())
         await db.commit()
     except IntegrityError:
         await db.rollback()
@@ -357,9 +269,8 @@ async def update_tool(tool_id: int, body: ToolUpdateIn, actor: Admin = Depends(g
     return api_response(data=await _callable_output(db, tool, actor.id), datetime_format=False)
 
 
-@router.delete("/{tool_id}", summary="删除我的 Tool")
+@router.delete("/{tool_id}", summary="删除我的脚本 Tool")
 async def delete_tool(tool_id: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    """逻辑删除并立即禁止新的 Tool 调用。"""
     tool = await _owned(db, tool_id, actor.id, lock=True)
     await cancel_tool_runs(db, tool)
     tool.is_deleted = 1
@@ -371,13 +282,10 @@ async def delete_tool(tool_id: int, actor: Admin = Depends(get_current_admin), d
     return api_response(message="Tool 已删除")
 
 
-@router.post("/{tool_id}/test", summary="在隔离环境中试运行我的 Tool")
+@router.post("/{tool_id}/test", summary="在隔离环境中试运行我的脚本 Tool")
 async def test_tool(tool_id: int, body: ToolTestIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    """仅允许创建者试运行；MCP 工具按正式调用策略审批，不提供直接试运行。"""
     tool = await _owned(db, tool_id, actor.id)
     version = await _version(db, tool)
-    if tool.kind != ToolKind.SCRIPT:
-        raise CustomException(status_code=409, custom_code=10005, detail="MCP Tool 请在 Agent 对话中审批调用")
     if version.requirements and version.environment_state != ToolEnvironmentState.READY:
         raise CustomException(status_code=409, custom_code=10005, detail="依赖环境尚未准备成功，请查看进度或重试")
     try:
@@ -386,13 +294,7 @@ async def test_tool(tool_id: int, body: ToolTestIn, actor: Admin = Depends(get_c
         Draft202012Validator(version.input_schema).validate(body.arguments)
         await pin_script_image(db, version, settings=sandbox_settings)
         environment = await require_script_environment(version, settings=sandbox_settings)
-        options = (
-            {
-                "environment": environment,
-            }
-            if environment is not None
-            else {}
-        )
+        options = {"environment": environment} if environment is not None else {}
         sessions = async_sessionmaker(db.bind, expire_on_commit=False)
         timeout = sandbox_settings.test_timeout_seconds
         async with tool_execution_slot(sessions, actor.id, None, ToolLeaseKind.CALL, timeout, settings=config.to_run_runtime_settings()):
@@ -416,34 +318,23 @@ async def test_tool(tool_id: int, body: ToolTestIn, actor: Admin = Depends(get_c
     tool.enabled = True
     audit(db, "tool.verified", actor_id=actor.id, target_id=tool.id)
     await db.commit()
-    return api_response(
-        data={
-            "result": result,
-        },
-        datetime_format=False,
-    )
+    return api_response(data={"result": result}, datetime_format=False)
 
 
-@router.post("/{tool_id}/environment/retry", summary="重试或重新准备我的 Tool 依赖环境")
+@router.post("/{tool_id}/environment/retry", summary="重试或重新准备我的脚本 Tool 依赖环境")
 async def retry_tool_environment(
     tool_id: int,
     body: ToolEnvironmentRetryIn,
     actor: Admin = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """失败版本重新排队；已就绪环境通过新版本重建，保留旧版依赖锁。"""
     tool = await _owned(db, tool_id, actor.id, lock=True)
     if tool.current_version != body.expected_version:
         raise CustomException(status_code=409, custom_code=10005, detail="Tool 版本已变化")
     version = await _version(db, tool)
     if version.environment_state == ToolEnvironmentState.READY or (not version.requirements and (version.environment_image is not None or version.verified)):
-        fields = version_fields(
-            {
-                "visibility": Visibility.PRIVATE,
-            },
-            version,
-        )
-        fields, effect, approval, digest = await _prepare(tool.kind, tool.name, fields, None, db, actor.id)
+        fields = version_fields({}, version)
+        fields, effect, approval, digest = _prepare(tool.kind, tool.name, fields)
         tool.current_version += 1
         tool.visibility = Visibility.PRIVATE
         tool.enabled = False
@@ -469,65 +360,3 @@ async def retry_tool_environment(
     audit(db, "tool.environment_retried", actor_id=actor.id, target_id=tool.id)
     await db.commit()
     return api_response(data=await _callable_output(db, tool, actor.id), datetime_format=False)
-
-
-@router.post("/{tool_id}/credentials/revoke", summary="撤销我的 MCP Tool 历史凭据")
-async def revoke_tool_credentials(
-    tool_id: int,
-    body: ToolCredentialRevokeIn,
-    actor: Admin = Depends(get_current_admin),
-    db: AsyncSession = Depends(get_db_session),
-):
-    """不访问远端即可禁用凭据并取消关联运行，恢复须显式替换或清除密钥。"""
-    tool = await _owned(db, tool_id, actor.id, lock=True)
-    if tool.kind != ToolKind.MCP:
-        raise CustomException(status_code=400, custom_code=10005, detail="仅 MCP Tool 支持凭据撤销")
-    if tool.current_version != body.expected_version:
-        raise CustomException(status_code=409, custom_code=10005, detail="Tool 版本已变化")
-    tool.credentials_revoked_through = tool.current_version
-    tool.enabled = False
-    cancelled = await cancel_tool_runs(db, tool, credentials_only=True)
-    audit(db, "tool.credentials_revoked", actor_id=actor.id, target_id=tool.id)
-    await db.commit()
-    return api_response(
-        data={
-            "tool_id": tool.id,
-            "credentials_revoked_through": tool.credentials_revoked_through,
-            "cancelled_runs": cancelled,
-        },
-        datetime_format=False,
-    )
-
-
-@router.post("/{tool_id}/write-contract/verify", summary="验收指定版本的外部写恢复契约")
-async def verify_tool_write_contract(
-    tool_id: int,
-    body: ToolWriteContractVerifyIn,
-    actor: Admin = Depends(require_admin),
-    db: AsyncSession = Depends(get_db_session),
-):
-    """管理员核对重复写入与返回丢失证据后，允许该固定版本执行幂等写操作。"""
-    tool = await db.scalar(select(UserTool).where(UserTool.id == tool_id, UserTool.is_deleted == 0).with_for_update())
-    if tool is None:
-        raise CustomException(status_code=404, custom_code=10002, detail="Tool 不存在")
-    if tool.current_version != body.expected_version:
-        raise CustomException(status_code=409, custom_code=10005, detail="Tool 版本已变化")
-    version = await _version(db, tool)
-    if (
-        tool.kind != ToolKind.MCP
-        or version.effect != ToolEffect.WRITE
-        or (version.recovery_policy != RecoveryPolicy.IDEMPOTENT or not version.idempotency_key_field)
-    ):
-        raise CustomException(status_code=400, custom_code=10005, detail="当前版本未声明完整的外部写幂等契约")
-    version.write_contract_verified = True
-    version.write_contract_evidence_hash = hashlib.sha256(body.evidence_reference.encode()).hexdigest()
-    audit(db, "tool.write_contract_verified", actor_id=actor.id, target_id=tool.id)
-    await db.commit()
-    return api_response(
-        data={
-            "tool_id": tool.id,
-            "version": version.version,
-            "write_contract_verified": True,
-        },
-        datetime_format=False,
-    )

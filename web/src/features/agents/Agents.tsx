@@ -43,7 +43,6 @@ import {
 import { EnabledStatus, PageHeader, ResourceCollection, ResourceEmpty } from "@/components/ResourcePage";
 import PromptHistory from "./PromptHistory";
 import "@/styles/agents.css";
-import { AgentToolUpgrades } from "@/features/tools/McpToolSync";
 
 type DirectoryAgent = Agent | SharedAgent;
 type Tab = "my" | "shared";
@@ -391,7 +390,6 @@ export default function Agents() {
             { key: "welcome", label: "欢迎语", children: detail.agent.welcome_message || "未设置" },
           ]} />
         )}
-        {detail?.kind === "my" && !detailLoading && !detailError && <AgentToolUpgrades key={`upgrades:${detail.agent.id}`} agentId={detail.agent.id} onChanged={refresh} />}
         {detail?.kind === "my" && !detailLoading && !detailError && <AgentShares key={`shares:${detail.agent.id}`} agentId={detail.agent.id} />}
       </Drawer>
 

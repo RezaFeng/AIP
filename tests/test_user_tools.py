@@ -493,100 +493,6 @@ def test_terminal_run_marks_unfinished_tool_call_unknown(tmp_path: Path) -> None
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("requires_approval", [False, True])
-def test_public_mcp_without_credentials_can_be_invoked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requires_approval: bool) -> None:
-    """已登记的公开 MCP 保留版本审批要求，其他用户无需绑定凭据。"""
-
-    async def fake_invoke(url, name, arguments, token, timeout, schema, **kwargs):
-        """代替外部 MCP 服务，保留运行时授权检查。"""
-        assert timeout == 120
-        assert token is None and arguments == {
-            "repoName": "modelcontextprotocol/python-sdk",
-        }
-        return '{"ok": true}'
-
-    monkeypatch.setattr("app.services.mcp.provider.invoke_mcp_tool", fake_invoke)
-    monkeypatch.setattr(get_config(), "MCP_TRUSTED_READ_ENDPOINTS", ["https://mcp.deepwiki.com/mcp"])
-
-    async def exercise() -> None:
-        """在隔离业务库中领取 Run 并执行真实注册的用户 Tool。"""
-        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'public-mcp.db'}")
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-            async with sessions.begin() as db:
-                db.add_all(
-                    [
-                        Admin(id=1, username="mcp-owner", password="unused", role="user", status=1, is_deleted=0),
-                        Admin(id=2, username="mcp-user", password="unused", role="user", status=1, is_deleted=0),
-                        UserTool(
-                            id=3,
-                            owner_id=1,
-                            name="wiki_structure",
-                            description="读取公开文档结构",
-                            kind="mcp",
-                            visibility="public",
-                            enabled=True,
-                            current_version=1,
-                            status=1,
-                            is_deleted=0,
-                        ),
-                        UserToolVersion(
-                            tool_id=3,
-                            version=1,
-                            content_hash="a" * 64,
-                            input_schema={
-                                "type": "object",
-                                "properties": {
-                                    "repoName": {
-                                        "type": "string",
-                                    },
-                                },
-                                "required": ["repoName"],
-                            },
-                            effect="read",
-                            effect_source="remote_read",
-                            requires_approval=requires_approval,
-                            verified=True,
-                            mcp_config={"transport": "streamable_http", "url": "https://mcp.deepwiki.com/mcp"},
-                            mcp_url="https://mcp.deepwiki.com/mcp",
-                            mcp_tool_name="read_wiki_structure",
-                            share_credentials=False,
-                            status=1,
-                            is_deleted=0,
-                        ),
-                    ],
-                )
-                await db.flush()
-                run = await create_run(db, 2, input_text="read wiki")
-                db.add(
-                    RunTool(
-                        run_id=run.id,
-                        tool_id=3,
-                        tool_version=1,
-                        content_hash="a" * 64,
-                        status=1,
-                        is_deleted=0,
-                    ),
-                )
-            async with sessions.begin() as db:
-                claimed = await claim_run(db, run.id)
-                tools, approvals = await make_worker_tool_resolver(sessions, settings=get_config().to_app_settings())(db, claimed)
-                assert approvals.get("user_tool_3_wiki_structure", False) is requires_approval
-            tool = next(item for item in tools if item.name == "user_tool_3_wiki_structure")
-            result = await tool.ainvoke(
-                {
-                    "repoName": "modelcontextprotocol/python-sdk",
-                },
-            )
-            assert result == '{"ok": true}'
-        finally:
-            await engine.dispose()
-
-    asyncio.run(exercise())
-
-
 @pytest.mark.parametrize(
     "use_skill,short_name,result_case",
     [(False, False, "small"), (False, True, "small"), (True, True, "small"), (False, False, "stored"), (False, False, "retention"), (False, False, "capture")],
@@ -654,7 +560,6 @@ def test_script_tool_runs_without_skill(tmp_path: Path, monkeypatch: pytest.Monk
                             script_language="python",
                             source_code=f"import json, sys\na = json.load(sys.stdin)\nprint(json.dumps({{'result': {expression}}}, ensure_ascii=False))\n",
                             environment_image=json.loads(await docker_output("image", "inspect", get_config().SCRIPT_SANDBOX_IMAGE))[0]["Id"],
-                            share_credentials=False,
                             status=1,
                             is_deleted=0,
                         ),

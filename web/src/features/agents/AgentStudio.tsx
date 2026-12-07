@@ -58,7 +58,6 @@ function StudioEditor({ initialAgent, limits }: { initialAgent: Agent | null; li
   const section = sectionKeys.find(key => key === sectionParam) ?? "basic";
   const [form] = Form.useForm<AgentDraft>();
   const [agent, setAgent] = useState(initialAgent);
-  const savedAgent = useRef(initialAgent);
   const [initialDraft] = useState(() => studioDraft(initialAgent, limits));
   const [draft, setDraft] = useState(initialDraft);
   const [invalidSections, setInvalidSections] = useState<StudioSection[]>([]);
@@ -133,29 +132,11 @@ function StudioEditor({ initialAgent, limits }: { initialAgent: Agent | null; li
     const next = { ...studioDraft(current, limits), ...changes };
     form.setFieldsValue({ ...next, workspace_aliases: next.workspace_aliases ?? [] });
     setDraft(next);
-    savedAgent.current = current;
     setAgent(current);
     setLatest(null);
     setConflictOpen(false);
     setError("");
     setInvalidSections([]);
-  }
-
-  async function refreshAfterUpgrade() {
-    if (!agent) return;
-    try {
-      const current = await getAgent(agent.id);
-      const saved = savedAgent.current;
-      if (!mounted.current || busy.current || !saved || current.version <= saved.version) return;
-      if (changedFields(normalizeDraft(form.getFieldsValue(true)), normalizeDraft(studioDraft(saved, limits))).length) {
-        setLatest(current);
-      } else {
-        loadDraft(current);
-      }
-      void directories.toolDirectory.refresh();
-    } catch (failure) {
-      if (mounted.current) setError(failureText(failure, "工具升级后读取配置失败"));
-    }
   }
 
   async function save(thenDebug = false) {
@@ -271,9 +252,8 @@ function StudioEditor({ initialAgent, limits }: { initialAgent: Agent | null; li
         onValuesChange={(_, values) => setDraft(values)}
         onFieldsChange={(_, fields) => setInvalidSections(fields.filter(field => field.errors?.length)
           .flatMap(field => sectionForField(field.name[0]) ?? []))}>
-        <StudioFields agent={agent} draft={draft} form={form} limits={limits} section={section} saving={saving}
-          directories={directories} dirty={dirty || Boolean(latest)} onToolsUpgraded={() => void refreshAfterUpgrade()}
-          onOpenMemory={() => confirmLeave(() => navigate("/memories"))} />
+        <StudioFields agent={agent} draft={draft} form={form} limits={limits} section={section}
+          directories={directories} onOpenMemory={() => confirmLeave(() => navigate("/memories"))} />
       </Form>
 
       <aside className="studio-preview" aria-label="当前草稿摘要">

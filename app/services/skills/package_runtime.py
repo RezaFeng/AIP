@@ -23,9 +23,8 @@ from app.core.settings import McpSettings, resolve_sandbox_root
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
 from app.models.skill import SkillScript
 from app.models.skill import SkillTemplate
-from app.models.tool import RunTool, UserTool, UserToolVersion
-from app.services.mcp.policy import tool_callability
-from app.services.mcp.agent_binding import agent_tool_rows
+from app.models.tool import AgentTool, RunTool, UserTool, UserToolVersion
+from app.services.mcp.policy import script_tool_callability
 from app.services.skills.packages import MAX_PACKAGE_BYTES, MAX_PACKAGE_FILES, execution_config, read_resource
 from app.services.skills.service import agent_skill_rows, package_path, parse_skill_frontmatter, selected_skills
 from app.services.tools.definitions import model_tool_name
@@ -64,7 +63,7 @@ async def snapshot_skill_scripts(
     settings: McpSettings | None = None,
 ) -> None:
     """在创建 Run 的事务中固定包内脚本，检查本轮外部依赖实际可调用。"""
-    links = await agent_tool_rows(db, agent_id) if agent_id is not None else []
+    links = list((await db.scalars(select(AgentTool).where(AgentTool.agent_id == agent_id).order_by(AgentTool.id))).all()) if agent_id is not None else []
     tools = list(await db.scalars(select(UserTool).where(UserTool.id.in_([row.tool_id for row in links]), UserTool.skill_id.is_(None))))
     by_id = {tool.id: tool for tool in tools}
     verified_tools = []
@@ -73,7 +72,7 @@ async def snapshot_skill_scripts(
         if tool is None:
             continue
         fixed = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == tool.id, UserToolVersion.version == link.tool_version))
-        decision = await tool_callability(db, tool, fixed, actor_id, settings=settings)
+        decision = script_tool_callability(tool, fixed, actor_id)
         if decision["status"] != ToolCallability.BLOCKED:
             verified_tools.append(tool)
     versions = []

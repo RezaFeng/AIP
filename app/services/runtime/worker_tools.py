@@ -23,21 +23,21 @@ from app.core.enums.skill import SkillActivityPhase
 from app.core.settings import AppSettings
 from app.models.run import AgentRun
 from app.models.knowledge import RunKnowledgeBase
-from app.models.mcp import McpConnection
+from app.models.mcp import RunMcpTool
 from app.models.provider import ModelCatalog
 from app.models.memory import MemorySettings
 from app.models.skill import RunSkill, Skill, SkillVersion
 from app.models.skill import SkillScript
 from app.models.skill import SkillTemplate
-from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
+from app.models.tool import RunTool, ToolInvocation, UserTool
 from app.models.workspace import WorkspaceDispatch
 from app.services.tools.call_timeouts import effective_tool_timeout
 from app.services.tools.code_execution import CODE_EXECUTION_PROMPT_FRAGMENT, code_execution_tool
 from app.services.tools.code_sandbox import CodeSandboxBackend
 from app.services.knowledge.tool import knowledge_context_tool, knowledge_search_tool
-from app.services.mcp.access import can_borrow_credentials, inspect_connection_validity
+from app.services.mcp.agent_binding import load_run_mcp_tool, load_run_mcp_tools, mcp_model_tool_name
 from app.services.mcp.auth import assemble_headers
-from app.services.mcp.policy import tool_callability
+from app.services.mcp.policy import script_tool_callability
 from app.services.mcp.provider import McpToolProvider
 from app.services.mcp.results import deliver_mcp_result, redact_result
 from app.services.memory.retrieval import MEMORY_TOOL_NAME, memory_search_tool, record_memory_search
@@ -45,7 +45,7 @@ from app.core.credentials import decrypt_credentials
 from app.services.runtime.event_stream import notify_run_event
 from app.services.runtime.manager import append_running_event
 from app.services.tools.script_sandbox import ScriptInputRejected, run_script
-from app.services.sessions.approval import is_session_tool_allowed
+from app.services.sessions.approval import is_session_mcp_tool_allowed
 from app.services.sessions.files import list_session_files_tool, read_session_file_tool, session_files_prompt_fragment
 from app.services.skills.package_runtime import managed_script_resources, run_skill_script_resources, unmanaged_skill_scripts
 from app.schemas.ask_user import ASK_USER_TOOL_NAME
@@ -180,31 +180,13 @@ async def _authorize_user_tool_call(
     tool_id: int,
     settings: AppSettings | None = None,
 ) -> ToolCallAuthResult:
-    """按单一 tool_id 复核本轮固定授权、会话放行及调用展示元数据。"""
     active = settings if settings is not None else AppSettings()
     try:
         item, version = await load_run_tool(db, run.id, run.owner_id, tool_id, run=run, settings=active.mcp)
     except Exception as exc:
         raise PermissionError("Tool 授权已失效") from exc
-    tool_name = model_tool_name(item)
-    if tool_name in session_allowed_names and request_call_id not in approved_call_ids:
-        if not await is_session_tool_allowed(db, run, item, version, settings=active.mcp):
-            raise PermissionError("会话放行已撤销或策略已变化，请重新确认工具调用")
-        await append_running_event(
-            db,
-            run.id,
-            lease_token,
-            RunEventType.MCP_APPROVAL_ALLOWED,
-            tool_name=tool_name,
-            tool_call_id=tool_call_id,
-            details={
-                "tool_id": item.id,
-                "tool_version": version.version,
-                "source": "session",
-            },
-        )
     display_name = tool_display_name(item)
-    call_kind = RunCallKind.MCP if item.kind == ToolKind.MCP else RunCallKind.TOOL
+    call_kind = RunCallKind.TOOL
     skill_phase = None
     if item.skill_id is not None:
         binding = await db.execute(
@@ -223,8 +205,7 @@ async def _authorize_user_tool_call(
             call_kind = RunCallKind.SKILL
             skill_phase = SkillActivityPhase.SCRIPT
             display_name = f"{skill.name}@v{fixed.skill_version} / {script.path}"
-    base_timeout = effective_tool_timeout(run.tool_timeout_seconds, kind=item.kind, settings=settings)
-    call_timeout = base_timeout + 2 if base_timeout is not None and item.kind == ToolKind.MCP else base_timeout
+    call_timeout = effective_tool_timeout(run.tool_timeout_seconds, kind=ToolKind.SCRIPT, settings=settings)
     CURRENT_VERIFIED_TOOL.set(
         VerifiedToolSnapshot(
             run_id=run.id,
@@ -243,6 +224,54 @@ async def _authorize_user_tool_call(
         tool_id=item.id,
         tool_version=version.version,
         invocation_effect=version.effect,
+    )
+
+
+async def _authorize_mcp_tool_call(
+    db: AsyncSession,
+    run: AgentRun,
+    tool_call_id: str,
+    request_call_id: str,
+    lease_token: str,
+    session_allowed_names: frozenset[str] | set[str],
+    approved_call_ids: frozenset[str] | set[str],
+    *,
+    connection_id: int,
+    remote_name: str,
+    settings: AppSettings | None = None,
+) -> ToolCallAuthResult:
+    active = settings if settings is not None else AppSettings()
+    try:
+        row, connection = await load_run_mcp_tool(db, run.id, run.owner_id, connection_id, remote_name, run=run, settings=active.mcp)
+    except Exception as exc:
+        raise PermissionError("MCP 工具授权已失效") from exc
+    tool_name = mcp_model_tool_name(row.connection_id, row.remote_name)
+    if tool_name in session_allowed_names and request_call_id not in approved_call_ids:
+        if not await is_session_mcp_tool_allowed(db, run, row, connection, settings=active.mcp):
+            raise PermissionError("会话放行已撤销或策略已变化，请重新确认工具调用")
+        await append_running_event(
+            db,
+            run.id,
+            lease_token,
+            RunEventType.MCP_APPROVAL_ALLOWED,
+            tool_name=tool_name,
+            tool_call_id=tool_call_id,
+            details={
+                "connection_id": row.connection_id,
+                "remote_name": row.remote_name,
+                "source": "session",
+            },
+        )
+    base_timeout = effective_tool_timeout(run.tool_timeout_seconds, kind=ToolKind.MCP, settings=settings)
+    call_timeout = base_timeout + 2 if base_timeout is not None else None
+    return ToolCallAuthResult(
+        call_kind=RunCallKind.MCP,
+        display_name=row.display_name,
+        call_timeout=call_timeout,
+        record_invocation=True,
+        mcp_connection_id=row.connection_id,
+        mcp_tool_name=row.remote_name,
+        invocation_effect=ToolEffect(row.effect),
     )
 
 
@@ -535,19 +564,10 @@ class SkillScriptRunnerToolSource:
 
 
 class ToolResultReaderSource:
-    """当存在脚本或 MCP 工具时提供大结果分段读取工具。"""
-
     async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
-        has_external = (
-            await db.scalar(
-                select(RunTool.id)
-                .join(UserTool, UserTool.id == RunTool.tool_id)
-                .where(RunTool.run_id == run.id, UserTool.kind.in_((ToolKind.MCP, ToolKind.SCRIPT)))
-                .limit(1),
-            )
-            is not None
-        )
-        if not has_external and not await _run_unmanaged_skill_script_entries(db, run.id):
+        has_script = await db.scalar(select(RunTool.id).where(RunTool.run_id == run.id).limit(1)) is not None
+        has_mcp = await db.scalar(select(RunMcpTool.id).where(RunMcpTool.run_id == run.id).limit(1)) is not None
+        if not has_script and not has_mcp and not await _run_unmanaged_skill_script_entries(db, run.id):
             return ()
         return (
             ToolSpec(
@@ -562,8 +582,6 @@ class ToolResultReaderSource:
 
 
 class _UserToolSourceBase:
-    """脚本与 MCP 用户工具来源的共享装配、单记录复核与审批构建基类。"""
-
     tool_kind: ToolKind
     defer_schema: bool = False
     call_kind: RunCallKind = RunCallKind.TOOL
@@ -577,11 +595,11 @@ class _UserToolSourceBase:
         result: list[ToolSpec] = []
         for definition, version in selected_pairs:
             tool_name = model_tool_name(definition)
-            schema = self._sanitized_schema(version)
+            schema = dict(version.input_schema)
             requires_approval = approval_policies.get(definition.id)
             if requires_approval is None:
-                decision = await tool_callability(db, definition, version, run.owner_id, require_all=run.require_mcp_approval, settings=context.settings.mcp)
-                requires_approval = bool(decision["policy"]["requires_approval"] or version.approval_mode is None and version.requires_approval)
+                decision = script_tool_callability(definition, version, run.owner_id)
+                requires_approval = bool(decision["policy"]["requires_approval"] if decision["policy"] else version.requires_approval)
             runner = self._make_runner(context, run, definition, tool_name)
             description = f"工具名称：{tool_display_name(definition)}。{definition.description}"
             tool_id = definition.id
@@ -637,7 +655,6 @@ class _UserToolSourceBase:
                             version.content_hash,
                             version.environment_image or "",
                             version.environment_key or "",
-                            version.mcp_tool_name or "",
                         )
                     ),
                 )
@@ -665,13 +682,6 @@ class _UserToolSourceBase:
                 ),
             )
         return result
-
-    def _sanitized_schema(self, version: UserToolVersion) -> dict:
-        schema = dict(version.input_schema)
-        if version.idempotency_key_field:
-            schema["properties"] = {key: value for key, value in schema.get("properties", {}).items() if key != version.idempotency_key_field}
-            schema["required"] = [key for key in schema.get("required", []) if key != version.idempotency_key_field]
-        return schema
 
     def _make_runner(self, context: ToolSourceContext, run: AgentRun, definition: UserTool, tool_name: str):
         raise NotImplementedError
@@ -766,65 +776,126 @@ class ScriptToolSource(_UserToolSourceBase):
         return invoke
 
 
-class McpToolSource(_UserToolSourceBase):
-    """装配并执行远端或容器 stdio MCP 工具，统一幂等键与凭据校验。"""
+class McpToolSource:
+    async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
+        rows = await load_run_mcp_tools(db, run.id, run.owner_id, run=run, settings=context.settings.mcp)
+        if not rows:
+            return ()
+        result: list[ToolSpec] = []
+        for row, connection in rows:
+            tool_name = mcp_model_tool_name(row.connection_id, row.remote_name)
+            schema = dict(row.input_schema)
+            description = f"工具名称：{row.display_name}。{row.description}"
+            runner = self._make_runner(context, run, row, tool_name)
+            conn_id = row.connection_id
+            remote_name = row.remote_name
 
-    tool_kind = ToolKind.MCP
-    defer_schema = True
-    call_kind = RunCallKind.MCP
+            async def authorize_call(
+                auth_db: AsyncSession,
+                auth_run: AgentRun,
+                tool_call_id: str,
+                request_call_id: str,
+                lease_token: str,
+                session_allowed_names: frozenset[str] | set[str],
+                approved_call_ids: frozenset[str] | set[str],
+                *,
+                _connection_id: int = conn_id,
+                _remote_name: str = remote_name,
+                _settings: AppSettings = context.settings,
+            ) -> ToolCallAuthResult:
+                return await _authorize_mcp_tool_call(
+                    auth_db,
+                    auth_run,
+                    tool_call_id,
+                    request_call_id,
+                    lease_token,
+                    session_allowed_names,
+                    approved_call_ids,
+                    connection_id=_connection_id,
+                    remote_name=_remote_name,
+                    settings=_settings,
+                )
 
-    def _make_runner(self, source_context: ToolSourceContext, run: AgentRun, definition: UserTool, tool_name: str):
+            def build_tool(
+                _tool_ctx: ToolContext,
+                *,
+                _runner=runner,
+                _name: str = tool_name,
+                _description: str = description,
+                _schema: dict = schema,
+            ) -> BaseTool:
+                return StructuredTool.from_function(
+                    coroutine=_runner,
+                    name=_name,
+                    description=_description,
+                    args_schema=_schema,
+                    handle_tool_error=tool_argument_error_content,
+                )
+
+            effect = ToolEffect(row.effect)
+            cache_policy = (
+                ToolCachePolicy(
+                    namespace=ToolKind.MCP.value,
+                    version_token=f"{row.connection_id}:{connection.version}:{row.remote_name}",
+                )
+                if effect == ToolEffect.READ
+                else None
+            )
+            result.append(
+                ToolSpec(
+                    name=tool_name,
+                    factory=build_tool,
+                    enabled=lambda current: current.id == run.id,
+                    requires_approval=bool(row.requires_approval),
+                    effect=effect,
+                    recovery=RecoveryPolicy.SAFE if effect == ToolEffect.READ else RecoveryPolicy.MANUAL,
+                    call_kind=RunCallKind.MCP,
+                    display_name=row.display_name,
+                    defer_schema=True,
+                    tool_id=row.connection_tool_id,
+                    tool_kind=ToolKind.MCP,
+                    record_invocation=True,
+                    policy_verified=True,
+                    require_active_on_resolve=False,
+                    authorize_call=authorize_call,
+                    cache_policy=cache_policy,
+                )
+            )
+        return result
+
+    def _make_runner(self, source_context: ToolSourceContext, run: AgentRun, row: RunMcpTool, tool_name: str):
         sessions = source_context.sessions
         active_settings = source_context.settings
         mcp_provider = source_context.mcp_provider if source_context.mcp_provider is not None else McpToolProvider(settings=active_settings.mcp)
-        tool_id = definition.id
+        connection_id = row.connection_id
+        remote_name = row.remote_name
 
         async def invoke(**arguments):
-            """执行前按单一 tool_id 复用或复核 MCP 授权、凭据借用及参数结构。"""
             tool_ctx = ToolContext(sessions, run.id, run.owner_id, run.lease_token, settings=active_settings)
-            verified = CURRENT_VERIFIED_TOOL.get()
             try:
-                if verified is not None and verified.run_id == run.id and verified.tool_id == tool_id:
-                    selected, selected_version = verified.tool, verified.version
-                    timeout = effective_tool_timeout(verified.tool_timeout_seconds, kind=selected.kind, settings=active_settings)
-                else:
-                    async with sessions() as current_db:
-                        current = await tool_ctx.require_active(current_db, enabled=lambda item: item.id == run.id)
-                        selected, selected_version = await load_run_tool(current_db, run.id, run.owner_id, tool_id, run=current)
-                        timeout = effective_tool_timeout(current.tool_timeout_seconds, kind=selected.kind, settings=active_settings)
-                        if not await can_borrow_credentials(current_db, selected, selected_version, run.owner_id):
-                            raise ValueError("MCP 凭据未授权共享")
-                if selected_version.effect == ToolEffect.WRITE:
-                    call_id = CURRENT_TOOL_CALL_ID.get()
-                    if call_id is None:
-                        raise ValueError("外部写工具必须经过正式执行上下文")
-                    if selected_version.recovery_policy == RecoveryPolicy.IDEMPOTENT:
-                        if not selected_version.idempotency_key_field or not selected_version.write_contract_verified:
-                            raise ValueError("幂等写工具缺少已验收的幂等恢复契约")
-                        arguments = {
-                            **arguments,
-                            selected_version.idempotency_key_field: call_id,
-                        }
-                config = selected_version.mcp_config
-                credentials = selected_version.encrypted_credentials
-                config_version = selected_version.mcp_connection_version or selected_version.version
-                if selected_version.mcp_connection_id is not None:
-                    async with sessions() as conn_db:
-                        live_connection = await conn_db.get(McpConnection, selected_version.mcp_connection_id)
-                    invalidity = inspect_connection_validity(selected_version, live_connection, owner_id=selected.owner_id)
-                    if invalidity is not None:
-                        raise ValueError(invalidity.message)
-                    assert live_connection is not None
-                    config = dict(live_connection.config)
-                    credentials = live_connection.encrypted_credentials
-                    config_version = live_connection.version
-                if not isinstance(config, dict):
-                    raise ValueError("MCP 工具缺少有效的连接配置")
-                remote_name = selected_version.mcp_tool_name
-                expected_schema = selected_version.input_schema
-                expected_output_schema = selected_version.output_schema
+                async with sessions() as current_db:
+                    current = await tool_ctx.require_active(current_db, enabled=lambda item: item.id == run.id)
+                    fixed, live_connection = await load_run_mcp_tool(
+                        current_db,
+                        run.id,
+                        run.owner_id,
+                        connection_id,
+                        remote_name,
+                        run=current,
+                        settings=active_settings.mcp,
+                    )
+                    timeout = effective_tool_timeout(current.tool_timeout_seconds, kind=ToolKind.MCP, settings=active_settings)
+                if fixed.effect == ToolEffect.WRITE and CURRENT_TOOL_CALL_ID.get() is None:
+                    raise ValueError("外部写工具必须经过正式执行上下文")
+                config = dict(live_connection.config)
+                credentials = live_connection.encrypted_credentials
+                config_version = live_connection.version
+                expected_schema = fixed.input_schema
+                expected_output_schema = fixed.output_schema
+                expected_annotations = fixed.annotations
+                is_read_only = fixed.effect == ToolEffect.READ
                 lease_token = run.lease_token
-                validate_tool_arguments(selected_version.input_schema, arguments)
+                validate_tool_arguments(expected_schema, arguments)
             except (ToolArgumentsError, ToolNotSentError):
                 raise
             except asyncio.CancelledError as exc:
@@ -833,7 +904,6 @@ class McpToolSource(_UserToolSourceBase):
             except Exception as exc:
                 raise ToolNotSentError("工具执行前核对失败，业务调用尚未发送") from exc
 
-            model_name = model_tool_name(selected)
             active_call_id = CURRENT_TOOL_CALL_ID.get() or ""
             key, sensitive_headers = decrypt_credentials(credentials)
             progress_secrets = [
@@ -844,7 +914,6 @@ class McpToolSource(_UserToolSourceBase):
             progress_state = {"count": 0, "last_at": 0.0}
 
             async def on_progress(progress: float, total: float | None, message: str | None) -> None:
-                """节流并脱敏转发 MCP 远端进度通知，异常不影响主调用。"""
                 if progress_state["count"] >= 20:
                     return
                 now_tick = time.monotonic()
@@ -862,7 +931,7 @@ class McpToolSource(_UserToolSourceBase):
                             lease_token,
                             RunEventType.TOOL_PROGRESS,
                             tool_call_id=active_call_id,
-                            tool_name=model_name,
+                            tool_name=tool_name,
                             details={
                                 "progress": progress,
                                 "total": total,
@@ -874,17 +943,15 @@ class McpToolSource(_UserToolSourceBase):
                     return
 
             async def deliver(response):
-                """使用已确认成功的响应交付结果，不重新执行远端操作。"""
                 await _confirm_invocation_success(sessions, tool_ctx.run_id)
                 return await deliver_mcp_result(
                     response,
                     tool_ctx,
-                    tool_name=model_name,
+                    tool_name=tool_name,
                     config=config,
                     credentials=credentials,
                 )
 
-            is_read_only = selected_version.effect == ToolEffect.READ
             try:
                 return await mcp_provider.call(
                     config=config,
@@ -894,7 +961,7 @@ class McpToolSource(_UserToolSourceBase):
                     timeout_seconds=timeout,
                     expected_schema=expected_schema,
                     expected_read_only=is_read_only,
-                    expected_annotations=selected_version.mcp_annotations,
+                    expected_annotations=expected_annotations,
                     expected_output_schema=expected_output_schema,
                     progress_callback=on_progress,
                     result_handler=deliver,
@@ -902,9 +969,9 @@ class McpToolSource(_UserToolSourceBase):
                         "run_id": run.id,
                         "owner_id": run.owner_id,
                         "lease_token": lease_token,
-                        "connection_id": selected_version.mcp_connection_id or f"tool:{selected.id}",
+                        "connection_id": connection_id,
                         "config_version": config_version,
-                        "tool_id": selected.id,
+                        "tool_id": fixed.connection_tool_id,
                     },
                 )
             except ToolNotSentTimeoutError:

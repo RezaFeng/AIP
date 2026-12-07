@@ -1,30 +1,21 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-11-19 09:12:01
-# @Author  : yangyuexiong
-# @File    : mcp_connections.py
-
-"""连接配置发布、凭据保护和执行前授权，多个 Tool 复用同一策略。"""
-
 import re
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.custom_exception import CustomException
-from app.core.enums.common import Visibility
-from app.core.enums.run import RunState
-from app.core.enums.mcp import McpTransport
-from app.core.settings import McpSettings
-from app.models.run import AgentRun
-from app.models.mcp import McpConnection
-from app.models.tool import RunTool, UserToolVersion
 from app.core.credentials import decrypt_credentials, encrypt_credentials
+from app.core.custom_exception import CustomException
+from app.core.enums.mcp import McpTransport
+from app.core.enums.run import RunState
+from app.core.settings import McpSettings
+from app.models.mcp import McpConnection, RunMcpTool
+from app.models.run import AgentRun
 from app.services.mcp.auth import auth_config, http_credentials
 import app.services.mcp.outbound_policy as outbound_policy
 from app.services.runtime.manager import request_cancel
 
 
 def stdio_profiles(settings: McpSettings | None = None) -> dict[str, dict]:
-    """检查管理员提供的固定镜像和命令，不允许用户指定镜像或宿主机程序。"""
     profiles = dict((settings or McpSettings()).stdio_profiles)
     for name, profile in profiles.items():
         image = profile.get("image", "")
@@ -54,7 +45,6 @@ def connection_config(
     validate_url: bool = True,
     settings: McpSettings | None = None,
 ) -> dict:
-    """校验互斥字段，发布不含凭据的完整传输快照。"""
     stateful = bool(data["stateful"]) if "stateful" in data else bool(previous.config.get("stateful", False) if previous else False)
     if data["transport"] == McpTransport.STREAMABLE_HTTP:
         if not data.get("url") or data.get("stdio_profile") or data.get("args") or data.get("env"):
@@ -113,7 +103,6 @@ def credentials_for(
     config: dict | None = None,
     settings: McpSettings | None = None,
 ) -> str | None:
-    """凭据只加密写入；同传输的空值保留，显式清除或替换会触发撤销。"""
     if data["transport"] == McpTransport.STREAMABLE_HTTP:
         resolved_config = config if config is not None else connection_config(data, previous, settings=settings)
         same_transport = previous and previous.config["transport"] == McpTransport.STREAMABLE_HTTP
@@ -135,7 +124,6 @@ async def prepare_connection_payload(
     *,
     settings: McpSettings | None = None,
 ) -> tuple[dict, str | None]:
-    """在持有数据库行锁之外执行单次异步出站 DNS 校验并构造连接配置与密文凭据。"""
     config = connection_config(data, previous, validate_url=False, settings=settings)
     if config["transport"] == McpTransport.STREAMABLE_HTTP:
         await outbound_policy.async_resolve_mcp_endpoint(data["url"], settings=settings)
@@ -148,11 +136,10 @@ async def prepare_connection_payload(
     return config, secret
 
 
-def connection_output(item: McpConnection) -> dict:
-    """仅向所有者返回公开连接配置和凭据存在标记。"""
+def connection_output(item: McpConnection, *, tools: list[dict] | None = None) -> dict:
     token, secret_headers = decrypt_credentials(item.encrypted_credentials)
     http = item.config["transport"] == McpTransport.STREAMABLE_HTTP
-    return {
+    payload = {
         "id": item.id,
         "name": item.name,
         "version": item.version,
@@ -165,18 +152,18 @@ def connection_output(item: McpConnection) -> dict:
         "header_names": sorted((item.config.get("headers") or {}).keys()),
         "sensitive_header_names": sorted(secret_headers) if http else [],
         "has_auth_key": bool(token) if http else False,
-        "config_revoked_through": item.config_revoked_through or 0,
         "url": item.config.get("url"),
         "stdio_profile": item.config.get("stdio_profile"),
         "args": item.config.get("user_args", []),
         "has_credentials": bool(item.encrypted_credentials),
         "share_credentials": item.share_credentials,
-        "credentials_revoked_through": item.credentials_revoked_through,
     }
+    if tools is not None:
+        payload["tools"] = tools
+    return payload
 
 
 async def owned_connection(db: AsyncSession, connection_id: int, owner_id: int, *, lock: bool = False) -> McpConnection:
-    """连接管理和发布仅接受自己的连接，跨用户按不存在处理。"""
     query = select(McpConnection).where(McpConnection.id == connection_id, McpConnection.owner_id == owner_id, McpConnection.is_deleted == 0)
     item = await db.scalar(query.with_for_update() if lock else query)
     if item is None:
@@ -184,35 +171,8 @@ async def owned_connection(db: AsyncSession, connection_id: int, owner_id: int, 
     return item
 
 
-async def bind_connection(db: AsyncSession, fields: dict, owner_id: int) -> None:
-    """发布时固定共享连接的配置及凭据，后续普通配置更新不改变旧版工具。"""
-    item = await owned_connection(db, fields["mcp_connection_id"], owner_id)
-    if not item.enabled:
-        raise CustomException(status_code=409, custom_code=10005, detail="MCP 连接已停用")
-    if fields.get("visibility") == Visibility.PUBLIC and item.encrypted_credentials and not item.share_credentials:
-        raise CustomException(status_code=409, custom_code=10005, detail="公开工具前须允许共享连接凭据")
-    fields.update(
-        {
-            "mcp_connection_version": item.version,
-            "connection_approval_mode": item.approval_mode,
-            "mcp_config": dict(item.config),
-            "mcp_url": item.config.get("url"),
-            "encrypted_credentials": item.encrypted_credentials,
-            "share_credentials": item.share_credentials,
-        }
-    )
-
-
 async def cancel_connection_runs(db: AsyncSession, item: McpConnection, *, others_only: bool = False) -> None:
-    """连接策略收紧时取消所有相关活动运行，包括等待审批的运行。"""
-    matching_runs = (
-        select(RunTool.run_id)
-        .join(
-            UserToolVersion,
-            (UserToolVersion.tool_id == RunTool.tool_id) & (UserToolVersion.version == RunTool.tool_version),
-        )
-        .where(UserToolVersion.mcp_connection_id == item.id)
-    )
+    matching_runs = select(RunMcpTool.run_id).where(RunMcpTool.connection_id == item.id)
     query = select(AgentRun).where(AgentRun.id.in_(matching_runs))
     if others_only:
         query = query.where(AgentRun.owner_id != item.owner_id)

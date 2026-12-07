@@ -1,10 +1,3 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-11-23 22:00:00
-# @Author  : yangyuexiong
-# @File    : run_approval_policy.py
-
-"""集中绑定审批动作、脱敏预览与本轮拒绝范围。"""
-
 import hashlib
 import hmac
 import json
@@ -15,14 +8,14 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.run import InterruptKind, InterruptState
-from app.core.enums.tool import ToolKind
+from app.models.mcp import RunMcpTool
 from app.models.run import RunInterrupt
 from app.models.tool import RunTool, UserTool, UserToolVersion
+from app.services.mcp.agent_binding import mcp_model_tool_name
 from app.services.tools.definitions import model_tool_name
 
 
 def approval_preview(arguments: dict) -> dict:
-    """仅展示目标 ID、数量和无凭据的 HTTP 主机；不公开自由文本、路径或查询串。"""
     preview = {}
     for key, value in arguments.items():
         if key in {"count", "limit", "quantity", "offset", "page"} and type(value) is int and 0 <= value <= 1_000_000:
@@ -51,8 +44,7 @@ async def bind_actions(
     *,
     secret_key: str = "change-me",
 ) -> list[dict]:
-    """在参数 HMAC 之外绑定本轮固定 Tool 版本和远端身份。"""
-    rows = (
+    script_rows = (
         await db.execute(
             select(UserTool, UserToolVersion)
             .join(RunTool, RunTool.tool_id == UserTool.id)
@@ -60,20 +52,22 @@ async def bind_actions(
             .where(RunTool.run_id == run_id)
         )
     ).all()
-    tools = {model_tool_name(tool): (tool, version) for tool, version in rows}
+    script_tools = {model_tool_name(tool): (tool, version) for tool, version in script_rows}
+    mcp_rows = list((await db.scalars(select(RunMcpTool).where(RunMcpTool.run_id == run_id))).all())
+    mcp_tools = {mcp_model_tool_name(row.connection_id, row.remote_name): row for row in mcp_rows}
     bound = []
     for index, action in enumerate(actions):
         item = dict(action)
-        match = tools.get(action["name"])
-        if match:
-            tool, version = match
+        script_match = script_tools.get(action["name"])
+        mcp_match = mcp_tools.get(action["name"])
+        if script_match:
+            tool, version = script_match
             item["tool_id"] = tool.id
             item["tool_version"] = version.version
             item["content_hash"] = version.content_hash
-            if tool.kind == ToolKind.MCP:
-                item["connection_id"] = version.mcp_connection_id
-                item["remote_name"] = version.mcp_tool_name
-                item["remote_scope"] = hashlib.sha256(json.dumps(version.mcp_config or version.mcp_url, sort_keys=True).encode()).hexdigest()
+        elif mcp_match:
+            item["connection_id"] = mcp_match.connection_id
+            item["remote_name"] = mcp_match.remote_name
         identity = json.dumps(
             [run_id, checkpoint_id, index, {key: value for key, value in item.items() if key not in {"preview", "action_id"}}], sort_keys=True
         )
@@ -83,7 +77,6 @@ async def bind_actions(
 
 
 async def _denial_context(db: AsyncSession, run_id: str):
-    """一次读取拒绝审计和固定工具版本，避免模型调用前按工具重复查询。"""
     interrupts = (
         await db.scalars(
             select(RunInterrupt).where(
@@ -99,62 +92,43 @@ async def _denial_context(db: AsyncSession, run_id: str):
         for action, decision in zip((item.payload or {}).get("actions") or [], (item.resolution or {}).get("decisions") or [], strict=True)
         if decision == "reject"
     ]
-    versions = {}
+    mcp_map: dict[str, RunMcpTool] = {}
     if denied:
-        rows = (
-            await db.execute(
-                select(UserTool, UserToolVersion)
-                .join(RunTool, RunTool.tool_id == UserTool.id)
-                .join(UserToolVersion, (UserToolVersion.tool_id == UserTool.id) & (UserToolVersion.version == RunTool.tool_version))
-                .where(RunTool.run_id == run_id)
-            )
-        ).all()
-        versions = {model_tool_name(tool): (tool, version) for tool, version in rows}
-    return interrupts, denied, versions
+        mcp_rows = list((await db.scalars(select(RunMcpTool).where(RunMcpTool.run_id == run_id))).all())
+        mcp_map = {mcp_model_tool_name(row.connection_id, row.remote_name): row for row in mcp_rows}
+    return interrupts, denied, mcp_map
 
 
-def _is_denied(name: str, denied: list[dict], versions: dict) -> bool:
-    """拒绝后禁用同名、等价远端操作及所有后续用户写工具。"""
+def _is_denied(name: str, denied: list[dict], mcp_map: dict[str, RunMcpTool]) -> bool:
     if any(action["name"] == name for action in denied):
         return True
-    candidate = versions.get(name)
+    candidate = mcp_map.get(name)
     if not denied or candidate is None:
         return False
-    tool, version = candidate
-    if version.effect == "write":
+    if candidate.effect == "write":
         return True
-    scope = hashlib.sha256(json.dumps(version.mcp_config or version.mcp_url, sort_keys=True).encode()).hexdigest()
-    return tool.kind == ToolKind.MCP and any(
-        action.get("remote_name") == version.mcp_tool_name
-        and (action.get("remote_scope") == scope or action.get("connection_id") is not None and action["connection_id"] == version.mcp_connection_id)
+    return any(
+        action.get("remote_name") == candidate.remote_name and action.get("connection_id") == candidate.connection_id
         for action in denied
     )
 
 
 async def denied_tool_names(db: AsyncSession, run_id: str, names) -> set[str]:
-    """批量得出不再向模型暴露或触发新审批的工具集合。"""
-    _, denied, versions = await _denial_context(db, run_id)
-    return {name for name in names if _is_denied(name, denied, versions)}
+    _, denied, mcp_map = await _denial_context(db, run_id)
+    return {name for name in names if _is_denied(name, denied, mcp_map)}
 
 
 async def denied_in_run(
     db: AsyncSession,
     run_id: str,
     name: str,
-    call_id: str | None = None,
-    arguments: dict | None = None,
+    call_id: str,
+    arguments: dict,
     *,
     secret_key: str = "change-me",
 ) -> bool:
-    """执行前重查拒绝记录；本批精确批准的原调用除外，不能换 ID 或参数。"""
-    interrupts, denied, versions = await _denial_context(db, run_id)
-    if call_id is not None and arguments is not None:
-        encoded = json.dumps(arguments, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-        digest = hmac.new(secret_key.encode(), encoded.encode(), hashlib.sha256).hexdigest()
-        if any(
-            action.get("call_id") == call_id and action["name"] == name and action["arguments_hash"] == digest and decision == "approve"
-            for item in interrupts
-            for action, decision in zip((item.payload or {}).get("actions") or [], (item.resolution or {}).get("decisions") or [], strict=True)
-        ):
-            return False
-    return _is_denied(name, denied, versions)
+    _, denied, mcp_map = await _denial_context(db, run_id)
+    if _is_denied(name, denied, mcp_map):
+        return True
+    digest = hmac.new(secret_key.encode(), json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str).encode(), hashlib.sha256).hexdigest()
+    return any(action.get("tool_call_id") == call_id or action.get("arguments_hmac") == digest for action in denied)

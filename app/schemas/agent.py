@@ -13,28 +13,34 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 
 
 from app.core.config import get_config
+from app.core.enums.mcp import McpSelectionMode
 from app.core.enums.model import ModelThinkingMode
-from app.core.enums.tool import BuiltinCapability
+from app.core.enums.tool import BuiltinCapability, ToolApprovalMode
 from app.core.enums.knowledge import KnowledgeAnswerMode
 from app.schemas.runtime_limits import ModelTimeout, ToolTimeout, OutputTokens
+from pydantic import model_validator
 
 
 AgentName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
 WorkspaceAlias = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
 
 
-class AgentMcpToolIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    tool_id: int = Field(gt=0, description="选择的已发布工具 ID", examples=[1])
-    tool_version: int = Field(ge=1, description="明确选择的工具版本，已有绑定升级须通过差异确认", examples=[1])
-
-
 class AgentMcpConnectionIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    connection_id: int = Field(gt=0, description="拥有或明确共享的 MCP 连接 ID", examples=[1])
-    tools: list[AgentMcpToolIn] = Field(min_length=1, description="明确选择的工具子集，不自动包含新增工具")
+    connection_id: int = Field(gt=0)
+    selection_mode: McpSelectionMode = Field(default=McpSelectionMode.ALL)
+    allowed_tool_names: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(default_factory=list, max_length=128)
+    approval_mode: ToolApprovalMode = Field(default=ToolApprovalMode.INHERIT)
+
+    @model_validator(mode="after")
+    def normalize_selection(self):
+        self.allowed_tool_names = list(dict.fromkeys(self.allowed_tool_names))
+        if self.selection_mode == McpSelectionMode.ALL:
+            self.allowed_tool_names = []
+        elif not self.allowed_tool_names:
+            raise ValueError("指定白名单模式至少需要选择一个 MCP 工具")
+        return self
 
 
 class AgentCreateIn(BaseModel):
@@ -129,7 +135,11 @@ class AgentUpdateIn(BaseModel):
     max_tool_calls: int | None = Field(default=None, ge=1, le=100, description="每轮工具调用次数上限；null 清除上限", examples=[5])
     max_total_tokens: int | None = Field(default=None, ge=1, le=10000000, description="每轮上游报告的总 Token 上限；null 清除上限", examples=[10000])
     enabled: bool | None = Field(default=None, description="是否启用", examples=[False])
-    builtin_capabilities: list[BuiltinCapability] | None = Field(default=None, description="替换平台内置能力开关，空列表清除，省略保留", examples=[["code_execution"]])
+    builtin_capabilities: list[BuiltinCapability] | None = Field(
+        default=None,
+        description="替换平台内置能力开关，空列表清除，省略保留",
+        examples=[["code_execution"]],
+    )
     skill_ids: list[int] | None = Field(default=None, description="替换关联的 Skill ID 列表", examples=[[1, 2]])
 
     @field_validator("builtin_capabilities")

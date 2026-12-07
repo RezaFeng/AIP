@@ -3,9 +3,8 @@ import { Alert, Button, Form, Input, InputNumber, Select, Space, Switch, Typogra
 import { toolDisplayName, type Agent, type AgentDraft, type AgentModelOption } from "@/lib/api";
 import { HistoryPanel } from "./PromptHistory";
 import ModelSelector from "@/components/ModelSelector";
-import { callabilityNotice, callabilityText, checkedTime } from "@/features/tools/ToolCallability";
+import { callabilityText, checkedTime } from "@/features/tools/ToolCallability";
 import { McpConnectionPicker } from "@/features/tools/McpConnectionAccess";
-import { AgentToolUpgrades } from "@/features/tools/McpToolSync";
 import type { RuntimeLimits } from "@/lib/runtime-limits";
 import type { useStudioDirectories } from "./useStudioDirectories";
 import { studioSections, type StudioSection } from "./studio-draft";
@@ -37,17 +36,14 @@ function StudioSectionPanel({ name, current, children }: {
   </section>;
 }
 
-export default function StudioFields({ agent, draft, limits, section, form, directories, saving, dirty, onOpenMemory, onToolsUpgraded }: {
+export default function StudioFields({ agent, draft, limits, section, form, directories, onOpenMemory }: {
   agent: Agent | null;
   draft: AgentDraft;
   limits: RuntimeLimits;
   section: StudioSection;
   form: FormInstance<AgentDraft>;
   directories: ReturnType<typeof useStudioDirectories>;
-  saving: boolean;
-  dirty: boolean;
   onOpenMemory: () => void;
-  onToolsUpgraded: () => void;
 }) {
   const [historyOpened, setHistoryOpened] = useState(false);
   const { models, toolDirectory, skills, knowledge } = directories;
@@ -146,28 +142,30 @@ export default function StudioFields({ agent, draft, limits, section, form, dire
           <Typography.Text type="secondary">{toolDirectory.loading ? "正在核对工具状态…" : `目录查询时间：${checkedTime(toolDirectory.loadedAt)}`}</Typography.Text>
         </Space>
         {toolDirectory.error && <Alert type="warning" showIcon message={`工具目录加载失败：${toolDirectory.error}`} description="已有选择及上次成功结果已保留，状态可能过期；请刷新工具状态后重试，也可移除关联。" />}
-        <Form.Item name="tool_ids" label="Tool" extra={`目录展示当前发布版本的预检；现有关联保持固定版本，下方可检查并升级已保存的关联。${callabilityNotice} 不按固定数量限制；实际执行前按工具 Schema、系统提示、历史、附件及输出预留核对上下文预算。部署启用 MCP 按需加载时，模型先搜索本轮授权集合，再加载匹配工具的参数声明。`}>
-          <Select mode="multiple" loading={toolDirectory.loading} optionFilterProp="label" placeholder="选择可用 Tool"
+        <Form.Item name="tool_ids" label="脚本工具">
+          <Select mode="multiple" loading={toolDirectory.loading} optionFilterProp="label" placeholder="选择脚本工具"
             options={[...tools.map(item => ({ value: item.id,
               disabled: (!item.callability || item.callability.status === "blocked" || toolDirectory.loading || Boolean(toolDirectory.error)) && !selectedToolIds.includes(item.id),
-              label: `${toolDisplayName(item)} · 当前发布 v${item.current_version} · ${callabilityText(item.callability)} · ${item.description}` })),
+              label: `${toolDisplayName(item)} · v${item.current_version} · ${callabilityText(item.callability)} · ${item.description}` })),
               ...selectedToolIds.filter(id => !tools.some(item => item.id === id)).map(id => ({ value: id,
-                label: `工具 #${id} · ${toolDirectory.loading || toolDirectory.error ? "状态待核对，保留原关联" : "当前不可访问"}` }))]} />
+                label: `工具 #${id} · ${toolDirectory.loading || toolDirectory.error ? "待核对" : "不可访问"}` }))]} />
         </Form.Item>
-        {selectedToolIds.length > 0 && <details className="studio-disclosure"><summary>查看已选 Tool 的当前发布状态</summary>{selectedToolIds.map(id => {
+        {selectedToolIds.length > 0 && <details className="studio-disclosure"><summary>查看已选工具状态</summary>{selectedToolIds.map(id => {
           const tool = tools.find(item => item.id === id);
           return <Typography.Paragraph key={id}>
-            <Typography.Text strong>{tool ? `${toolDisplayName(tool)} · 当前发布 v${tool.current_version}` : `工具 #${id}`}</Typography.Text><br />
-            {tool ? <>{callabilityText(tool.callability)}<br />判断时间：{checkedTime(tool.callability_checked_at)}</>
-              : toolDirectory.loading || toolDirectory.error ? "状态待核对，原关联已保留。" : "当前不可访问，请所有者授权或移除此工具。"}
+            <Typography.Text strong>{tool ? `${toolDisplayName(tool)} · v${tool.current_version}` : `工具 #${id}`}</Typography.Text><br />
+            {tool ? <>{callabilityText(tool.callability)}<br />{checkedTime(tool.callability_checked_at)}</>
+              : toolDirectory.loading || toolDirectory.error ? "待核对" : "当前不可访问"}
           </Typography.Paragraph>;
         })}</details>}
-      {agent && <AgentToolUpgrades agentId={agent.id} onChanged={onToolsUpgraded} disabled={dirty || saving} showPinnedVersions />}
-      {agent && dirty && <p className="studio-field-note">保存草稿后可升级工具版本。</p>}
     </StudioSectionPanel>
     <StudioSectionPanel name="mcp" current={section}>
-        <Form.Item name="mcp_connections" label="MCP 连接工具" extra="仅关联明确选择的已发布工具；远端新增工具不会自动加入。与直接 Tool 选择相同版本时去重，可在 Tools 中检查已保存关联的升级。"
-          rules={[{ validator: async (_, value?: AgentDraft["mcp_connections"]) => { if ((value || []).some(group => !group.tools.length)) throw new Error("请为每个连接选择至少一个工具，或移除该连接"); } }]}>
+        <Form.Item name="mcp_connections" label="MCP 连接"
+          rules={[{ validator: async (_, value?: AgentDraft["mcp_connections"]) => {
+            if ((value || []).some(group => group.selection_mode === "selected" && !group.allowed_tool_names.length)) {
+              throw new Error("指定白名单模式至少需要选择一个工具");
+            }
+          } }]}>
           <McpConnectionPicker active />
         </Form.Item>
     </StudioSectionPanel>

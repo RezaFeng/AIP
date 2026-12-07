@@ -332,31 +332,24 @@ export type ToolEnvironment = {
   locked_requirements: { name: string; version: string; sha256: string }[];
 };
 export type ToolApprovalMode = "inherit" | "writes" | "always" | "never";
+export type McpSelectionMode = "all" | "selected";
 export type ToolCallability = {
   status: "direct" | "approval_required" | "blocked"; reason: string | null; message: string; action: string | null;
   policy: { tool_policy_version?: number; connection_policy_version?: number | null; mode: string; source: string; requires_approval: boolean; constraints: string[] } | null;
 };
 export type UserTool = {
   id: number; owner_id: number; name: string; display_name?: string; model_name: string; description: string;
-  kind: "script" | "mcp"; visibility: "private" | "public"; enabled: boolean; current_version: number;
+  kind: "script"; visibility: "private" | "public"; enabled: boolean; current_version: number;
   input_schema?: Record<string, unknown>; script_language?: "python" | "bash" | null;
-  mcp_connection_id?: number | null; mcp_connection_version?: number | null; mcp_transport?: "streamable_http" | "stdio" | null;
-  source_code?: string | null; mcp_url?: string | null; mcp_tool_name?: string | null;
-  has_credentials?: boolean; share_credentials?: boolean; requires_approval?: boolean;
+  source_code?: string | null; requires_approval?: boolean;
   verified?: boolean; requirements?: string[]; environment?: ToolEnvironment;
-  approval_mode?: ToolApprovalMode; effect?: "read" | "write"; effect_source?: string; callability?: ToolCallability; callability_checked_at?: string;
-  recovery_policy?: "safe" | "manual" | "idempotent"; idempotency_key_field?: string | null;
-  read_confirmation?: { reason: string; definition_hash: string } | null;
+  callability?: ToolCallability; callability_checked_at?: string;
 };
 export const toolDisplayName = (tool: UserTool): string => tool.display_name || tool.name;
 export type ToolDraft = {
-  name?: string; display_name?: string; description: string; kind: "script" | "mcp"; visibility: "private" | "public";
+  name?: string; display_name?: string; description: string; kind: "script"; visibility: "private" | "public";
   input_schema?: Record<string, unknown> | null; script_language?: "python" | "bash" | null;
-  mcp_connection_id?: number | null;
-  source_code?: string | null; mcp_tool_name?: string | null;
-  share_credentials?: boolean; requires_approval?: boolean; requirements?: string[];
-  approval_mode?: ToolApprovalMode; effect?: "read" | "write"; read_only_reason?: string;
-  recovery_policy?: "manual" | "idempotent"; idempotency_key_field?: string;
+  source_code?: string | null; requires_approval?: boolean; requirements?: string[];
 };
 export type BuiltinTool = {
   model_name: string;
@@ -386,16 +379,26 @@ export const deleteUserTool = (id: number): Promise<void> => request(`/tools/${i
 export const testUserTool = (id: number, args: Record<string, unknown>): Promise<{ result: string }> =>
   request(`/tools/${id}/test`, { method: "POST", body: JSON.stringify({ arguments: args }) });
 
+export type McpConnectionTool = {
+  id: number; connection_id: number; remote_name: string; description: string;
+  input_schema: Record<string, unknown>; output_schema?: Record<string, unknown> | null;
+  annotations?: Record<string, unknown>; effect: "read" | "write"; enabled: boolean; synced_at?: string | null;
+  callability?: ToolCallability;
+};
 export type McpConnection = {
-  auth_type?: "none" | "bearer" | "api_key"; api_key_header?: string | null; header_names?: string[]; sensitive_header_names?: string[]; has_auth_key?: boolean; config_revoked_through?: number;
+  auth_type?: "none" | "bearer" | "api_key"; api_key_header?: string | null; header_names?: string[]; sensitive_header_names?: string[]; has_auth_key?: boolean;
   id: number; name: string; version: number; transport: "streamable_http" | "stdio";
   url: string | null; stdio_profile: string | null; args: string[]; enabled: boolean; stateful?: boolean;
-  has_credentials: boolean; share_credentials: boolean; credentials_revoked_through: number; approval_mode?: Exclude<ToolApprovalMode, "inherit">;
+  has_credentials: boolean; share_credentials: boolean; approval_mode?: Exclude<ToolApprovalMode, "inherit">;
+  tools?: McpConnectionTool[];
 };
 export type McpConnectionDraft = {
   auth_type?: "none" | "bearer" | "api_key"; api_key?: string; api_key_header?: string; headers?: Record<string, string>; sensitive_headers?: Record<string, string | null>;
   name: string; transport: "streamable_http" | "stdio"; url?: string; stdio_profile?: string;
   args?: string[]; env?: Record<string, string>; bearer_token?: string; share_credentials: boolean; enabled: boolean; stateful?: boolean; approval_mode?: Exclude<ToolApprovalMode, "inherit">;
+};
+export type McpSyncResult = {
+  connection_id: number; total: number; added: number; updated: number; disabled: number; tools: McpConnectionTool[];
 };
 export const listMcpConnections = (): Promise<McpConnection[]> => request("/mcp-connections");
 export const listMcpStdioProfiles = (): Promise<{ name: string; env_keys: string[] }[]> => request("/mcp-connections/stdio-profiles");
@@ -405,6 +408,7 @@ export const updateMcpConnection = (id: number, draft: McpConnectionDraft & { ex
   request(`/mcp-connections/${id}`, { method: "PUT", body: JSON.stringify(draft) });
 export const deleteMcpConnection = (id: number): Promise<void> => request(`/mcp-connections/${id}`, { method: "DELETE" });
 export const discoverMcpConnection = (id: number): Promise<DiscoveredTool[]> => request(`/mcp-connections/${id}/discover`, { method: "POST" });
+export const syncMcpConnection = (id: number): Promise<McpSyncResult> => request(`/mcp-connections/${id}/sync`, { method: "POST" });
 
 export type SkillReportTemplate = { template_key?: string; artifact_id: string; filename: string; sha256: string; fields_schema: Record<string, unknown> };
 export type Skill = {
@@ -482,7 +486,7 @@ export const deleteAgent = (agentId: number): Promise<void> => request(`/agents/
 export type SessionApprovalScope = "once" | "tool" | "all";
 export type SessionApprovalPolicy = {
   mode: "ask" | "allow_tools" | "allow_all"; version: number;
-  tools: { tool_id: number; tool_version: number; name: string }[];
+  tools: { tool_id: number; connection_id?: number; remote_name?: string; name: string }[];
   allow_all_available: boolean; force_approval: boolean;
 };
 export type AgentSession = {
@@ -754,34 +758,29 @@ export const testSkillScript = (id: number, revision: number, path: string, args
 export const previewSkillFile = (id: number, path: string, version?: number): Promise<ArtifactPreview> => request(`/skills/${id}/files/preview?${new URLSearchParams({ path, ...(version === undefined ? {} : { version: String(version) }) })}`);
 
 
-export type McpSyncRow = {
-  tool_id: number | null; remote_name: string; display_name: string; current_version: number | null;
-  state: "added" | "changed" | "removed" | "unchanged"; changes: string[]; schema: unknown; previous_schema: unknown;
-  annotations: Record<string, unknown>; previous_annotations: Record<string, unknown>;
-  requires_read_confirmation: boolean; requires_idempotency_verification: boolean; approval_mode: string;
+export type AgentMcpConnection = {
+  connection_id: number;
+  selection_mode: McpSelectionMode;
+  allowed_tool_names: string[];
+  approval_mode?: ToolApprovalMode;
 };
-export type McpSyncPreview = { connection_id: number; connection_version: number; preview_hash: string; items: McpSyncRow[] };
-export type McpSyncSelection = { remote_name: string; tool_id: number | null; expected_version: number | null; action: "publish" | "disable";
-  read_only_reason?: string; effect?: "write"; recovery_policy?: "manual" };
-export type McpSyncRequest = { request_id: string; expected_version: number; preview_hash: string; selections: McpSyncSelection[] };
-export type McpBatchResult = { request_id: string; agent_version?: number; items: { tool_id: number | null; remote_name?: string; version?: number; status: string; message?: string }[] };
-export type AgentToolUpgradeRow = { tool_id: number; display_name: string; model_name: string | null; current_version: number; target_version: number;
-  changed: boolean; changes: string[]; previous_schema: unknown; schema: unknown; callability: ToolCallability; requires_read_confirmation: boolean };
-export type AgentToolUpgradePreview = { agent_id: number; agent_version: number; preview_hash: string; items: AgentToolUpgradeRow[] };
-export type AgentToolUpgradeRequest = { request_id: string; expected_version: number; preview_hash: string;
-  selections: { tool_id: number; expected_version: number; target_version: number }[] };
-export const previewMcpSync = (id: number): Promise<McpSyncPreview> => request(`/mcp-connections/${id}/sync-preview`, { method: "POST" });
-export const applyMcpSync = (id: number, body: McpSyncRequest): Promise<McpBatchResult> => request(`/mcp-connections/${id}/sync`, { method: "POST", body: JSON.stringify(body) });
-export const previewAgentToolUpgrades = (id: number): Promise<AgentToolUpgradePreview> => request(`/agents/${id}/tool-upgrades`);
-export const applyAgentToolUpgrades = (id: number, body: AgentToolUpgradeRequest): Promise<McpBatchResult> => request(`/agents/${id}/tool-upgrades`, { method: "POST", body: JSON.stringify(body) });
-
-export type AgentMcpConnection = { connection_id: number; tools: { tool_id: number; tool_version: number }[] };
-export type McpConnectionSummary = { version?: number; share_version?: number | null; callability_checked_at?: string; id: number; name: string; owner_id: number; enabled: boolean; can_edit: boolean; allow_credentials: boolean;
-  tools: { tool_id: number; display_name: string; model_name: string; tool_version: number; mcp_connection_version?: number | null; callability_checked_at?: string; callability: ToolCallability }[] };
-export type McpConnectionShare = { user_id: number; username: string; version: number; tool_ids: number[]; allow_credentials: boolean };
+export type McpConnectionSummary = {
+  id: number; name: string; version: number; owner_id: number; enabled: boolean;
+  approval_mode: Exclude<ToolApprovalMode, "inherit">; can_edit: boolean;
+  share_version?: number | null; share_selection_mode?: McpSelectionMode; allow_credentials: boolean;
+  tools: (McpConnectionTool & { callability: ToolCallability })[];
+};
+export type McpConnectionShare = {
+  user_id: number; username: string; version: number;
+  selection_mode: McpSelectionMode; allowed_tool_names: string[]; allow_credentials: boolean;
+};
 export const listMcpConnectionCatalog = (): Promise<McpConnectionSummary[]> => request("/mcp-connections/catalog");
 export const listMcpConnectionShares = (id: number): Promise<McpConnectionShare[]> => request(`/mcp-connections/${id}/shares`);
-export const saveMcpConnectionShare = (id: number, userId: number, body: { expected_version: number; tool_ids: number[]; allow_credentials: boolean }): Promise<McpConnectionShare> =>
+export const saveMcpConnectionShare = (
+  id: number,
+  userId: number,
+  body: { expected_version: number; selection_mode: McpSelectionMode; allowed_tool_names: string[]; allow_credentials: boolean },
+): Promise<McpConnectionShare> =>
   request(`/mcp-connections/${id}/shares/${userId}`, { method: "PUT", body: JSON.stringify(body) });
 export const revokeMcpConnectionShare = (id: number, share: McpConnectionShare): Promise<void> =>
   request(`/mcp-connections/${id}/shares/${share.user_id}?expected_version=${share.version}`, { method: "DELETE" });

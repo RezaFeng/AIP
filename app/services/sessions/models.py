@@ -25,7 +25,7 @@ from app.services.providers.model_availability import model_availability_notice
 from app.services.runtime.recovery import cancelled_run_messages
 from app.services.providers.model_adapter import thinking_request_options, validate_output_token_setting
 from app.models.skill import AgentSkill
-from app.models.mcp import AgentMcpTool
+from app.models.mcp import AgentMcpConnection
 from app.models.tool import AgentTool
 from app.schemas.agent_session import SessionModelOptionOut
 from app.services.runtime.adapter import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
@@ -65,7 +65,7 @@ async def effective_session_model(db: AsyncSession, session: AgentSession, agent
 
 async def requires_tools(db: AsyncSession, agent_id: int) -> bool:
     """配置了 Tool、Skill 或知识库的 Agent 要求已验证工具能力。"""
-    for binding in (AgentTool, AgentMcpTool, AgentSkill, AgentKnowledgeBase):
+    for binding in (AgentTool, AgentMcpConnection, AgentSkill, AgentKnowledgeBase):
         if await db.scalar(select(binding.id).where(binding.agent_id == agent_id).limit(1)) is not None:
             return True
     return False

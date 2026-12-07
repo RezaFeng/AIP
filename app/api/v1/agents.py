@@ -14,10 +14,8 @@ from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.models.auth import Admin
 from app.schemas.agent import AgentCreateIn, AgentShareIn, AgentUpdateIn
-from app.schemas.mcp_connection import AgentToolUpgradeIn
 from app.schemas.runtime_limits import RuntimeLimitsOut
 from app.services.agents.service import (
-    apply_agent_tool_upgrades,
     create_agent_config,
     delete_agent_config,
     get_owned_agent,
@@ -26,7 +24,6 @@ from app.services.agents.service import (
     list_agent_share_users,
     list_owned_agents,
     list_shared_agents_for_user,
-    preview_agent_tool_upgrades,
     revoke_agent_share_access,
     search_agent_share_targets,
     serialize_agent,
@@ -141,20 +138,5 @@ async def update_agent(agent_id: int, body: AgentUpdateIn, actor: Admin = Depend
 
 @router.delete("/{agent_id}", summary="删除我的智能体")
 async def delete_agent(agent_id: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    """逻辑删除当前用户的 Agent，保留配置记录供后续运行引用。"""
     await delete_agent_config(db, agent_id, actor.id)
     return api_response(message="智能体已删除")
-
-
-@router.get("/{agent_id}/tool-upgrades", summary="预览 Agent 工具版本升级")
-async def preview_tool_upgrades(agent_id: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    """仅所有者可预览，展示已授权工具的 Schema 与审批变化。"""
-    return api_response(data=await preview_agent_tool_upgrades(db, agent_id, actor.id, settings=get_config().to_mcp_settings()), is_pop=False)
-
-
-@router.post("/{agent_id}/tool-upgrades", summary="确认并升级选定 Agent 工具版本")
-async def confirm_tool_upgrades(
-    agent_id: int, body: AgentToolUpgradeIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)
-):
-    """使用 Agent 期望版本和幂等回执，旧 Run 仍保留原工具版本。"""
-    return api_response(data=await apply_agent_tool_upgrades(db, agent_id, actor.id, body, settings=get_config().to_mcp_settings()), is_pop=False)

@@ -1,125 +1,254 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-11-23 18:00:00
-# @Author  : yangyuexiong
-# @File    : agent_mcp.py
-
-"""Agent 连接选择固定为已发布工具版本，统一重复和冲突处理。"""
+import hashlib
+import re
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums.tool import ToolCallability
+from app.core.enums.mcp import McpSelectionMode
 from app.core.settings import McpSettings
-from app.models.mcp import AgentMcpTool, McpConnection
-from app.models.tool import AgentTool, UserTool, UserToolVersion
-from app.services.mcp.access import connection_share, require_group_access
-from app.services.mcp.policy import tool_callability
+from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool, RunMcpTool
+from app.models.run import AgentRun
+from app.services.mcp.access import (
+    can_borrow_connection_credentials,
+    connection_share,
+    filter_authorized_connection_tools,
+    inspect_connection_validity,
+    share_allows_tool,
+)
+from app.services.mcp.policy import mcp_approval_policy
 
 
-def binding_conflict(tool_id: int) -> CustomException:
-    """提示用户统一直接选择和连接选择的固定版本。"""
-    return CustomException(
-        status_code=409, custom_code=10005, detail=f"工具 #{tool_id} 在直接选择或连接选择中版本冲突，请统一版本后重试；升级请使用工具版本升级入口"
+def mcp_model_tool_name(connection_id: int, remote_name: str) -> str:
+    prefix = f"mcp_{connection_id}_"
+    sanitized = re.sub(r"[^a-zA-Z0-9_-]+", "_", remote_name).strip("_") or "tool"
+    candidate = f"{prefix}{sanitized}"
+    if sanitized == remote_name and len(candidate) <= 64:
+        return candidate
+    suffix = hashlib.sha256(remote_name.encode()).hexdigest()[:8]
+    max_body = max(1, 64 - len(prefix) - len(suffix) - 1)
+    return f"{prefix}{sanitized[:max_body]}_{suffix}"
+
+
+def mcp_display_name(connection_name: str, remote_name: str) -> str:
+    return f"{connection_name} · {remote_name}"[:128]
+
+
+async def agent_mcp_connections(db: AsyncSession, agent_id: int) -> list[AgentMcpConnection]:
+    return list(
+        (
+            await db.scalars(
+                select(AgentMcpConnection)
+                .where(AgentMcpConnection.agent_id == agent_id, AgentMcpConnection.is_deleted == 0)
+                .order_by(AgentMcpConnection.id)
+            )
+        ).all()
     )
 
 
-async def connection_bindings(db: AsyncSession, agent_id: int) -> list[AgentMcpTool]:
-    """读取 Agent 明确固定的连接工具子集。"""
-    return list(await db.scalars(select(AgentMcpTool).where(AgentMcpTool.agent_id == agent_id).order_by(AgentMcpTool.id)))
-
-
-async def agent_tool_rows(db: AsyncSession, agent_id: int, *, direct_only: bool = False) -> list:
-    """展开直接关联与连接选择；相同版本去重，不同版本明确拒绝。"""
-    rows = list(await db.scalars(select(AgentTool).where(AgentTool.agent_id == agent_id).order_by(AgentTool.id)))
-    if direct_only:
-        return rows
-    grouped = await connection_bindings(db, agent_id)
-    validate_binding_versions({row.tool_id: row.tool_version for row in rows}, grouped)
-    merged = {row.tool_id: row for row in rows}
-    for row in grouped:
-        merged.setdefault(row.tool_id, row)
-    return list(merged.values())
-
-
-async def connection_selection_output(db: AsyncSession, agent_id: int) -> list[dict]:
-    """按连接输出选择，保持旧客户端 tool_ids 仅包含直接关联。"""
-    groups = {}
-    for row in await connection_bindings(db, agent_id):
-        groups.setdefault(row.connection_id, []).append(
-            {
-                "tool_id": row.tool_id,
-                "tool_version": row.tool_version,
-            }
-        )
+async def agent_mcp_connection_output(db: AsyncSession, agent_id: int) -> list[dict]:
     return [
         {
-            "connection_id": connection_id,
-            "tools": tools,
+            "connection_id": row.connection_id,
+            "selection_mode": row.selection_mode,
+            "allowed_tool_names": list(row.allowed_tool_names or ()),
+            "approval_mode": row.approval_mode,
         }
-        for connection_id, tools in groups.items()
+        for row in await agent_mcp_connections(db, agent_id)
     ]
 
 
-async def validate_connection_selection(
+async def validate_agent_mcp_connections(
     db: AsyncSession,
     selections: list[dict],
     actor_id: int,
-    *,
-    existing: list | None = None,
-    settings: McpSettings | None = None,
 ) -> list[dict]:
-    """保存前验证摘要可见、工具属于连接、版本已发布以及实际使用权限。"""
-    seen_connections = set()
-    seen_tools = set()
-    old = {(row.connection_id, row.tool_id): row.tool_version for row in existing or []}
-    bindings = []
-    for group in selections:
-        connection_id = group["connection_id"]
+    seen_connections: set[int] = set()
+    validated: list[dict] = []
+    for item in selections:
+        connection_id = item["connection_id"]
         if connection_id in seen_connections:
-            raise CustomException(status_code=400, custom_code=10005, detail="连接选择不能重复")
+            raise CustomException(status_code=400, custom_code=10005, detail="MCP 连接不能重复绑定")
         seen_connections.add(connection_id)
         connection = await db.get(McpConnection, connection_id)
-        if (
-            connection is None
-            or connection.is_deleted != 0
-            or connection.status != 1
-            or (connection.owner_id != actor_id and await connection_share(db, connection_id, actor_id) is None)
-        ):
-            raise CustomException(status_code=404, custom_code=10002, detail=f"MCP 连接 #{connection_id} 未授权，请所有者共享连接及工具子集")
-        for selected in group["tools"]:
-            tool_id, number = selected["tool_id"], selected["tool_version"]
-            await require_group_access(db, connection_id, tool_id, actor_id)
-            if tool_id in seen_tools:
-                raise CustomException(status_code=400, custom_code=10005, detail="连接选择中的工具不能重复")
-            seen_tools.add(tool_id)
-            tool = await db.get(UserTool, tool_id)
-            version = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == tool_id, UserToolVersion.version == number))
-            if tool is None or tool.skill_id is not None or version is None or version.mcp_connection_id != connection_id:
-                raise CustomException(status_code=409, custom_code=10005, detail=f"工具 #{tool_id} 不属于所选连接或版本不可用，请刷新目录")
-            if (connection_id, tool_id) in old and old[connection_id, tool_id] != number:
-                raise binding_conflict(tool_id)
-            decision = await tool_callability(db, tool, version, actor_id, settings=settings)
-            if decision["status"] == ToolCallability.BLOCKED:
-                raise CustomException(
-                    status_code=409, custom_code=10005, detail=f"连接 #{connection_id} 工具 #{tool_id}：{decision['message']}；{decision['action']}"
-                )
-            bindings.append(
-                {
-                    "connection_id": connection_id,
-                    "tool_id": tool_id,
-                    "tool_version": number,
-                }
+        invalidity = inspect_connection_validity(connection)
+        if invalidity is not None:
+            raise CustomException(status_code=409, custom_code=10005, detail=f"MCP 连接 #{connection_id}：{invalidity.message}")
+        assert connection is not None
+        is_owner = connection.owner_id == actor_id
+        share = None if is_owner else await connection_share(db, connection_id, actor_id)
+        if not is_owner and share is None:
+            raise CustomException(status_code=404, custom_code=10002, detail=f"MCP 连接 #{connection_id} 未授权")
+        if not can_borrow_connection_credentials(connection, share, actor_id):
+            raise CustomException(status_code=409, custom_code=10005, detail=f"MCP 连接 #{connection_id} 未授权借用凭据")
+        mode = item.get("selection_mode") or McpSelectionMode.ALL
+        allowed_names = sorted(set(item.get("allowed_tool_names") or ())) if mode == McpSelectionMode.SELECTED else []
+        if mode == McpSelectionMode.SELECTED:
+            if not allowed_names:
+                raise CustomException(status_code=400, custom_code=10005, detail="指定白名单模式至少需要选择一个工具")
+            catalog_rows = list(
+                (
+                    await db.scalars(
+                        select(McpConnectionTool).where(
+                            McpConnectionTool.connection_id == connection_id,
+                            McpConnectionTool.is_deleted == 0,
+                            McpConnectionTool.enabled.is_(True),
+                        )
+                    )
+                ).all()
             )
-    return bindings
+            authorized_names = {tool.remote_name for tool in filter_authorized_connection_tools(catalog_rows, is_owner=is_owner, share=share)}
+            missing = [name for name in allowed_names if name not in authorized_names]
+            if missing:
+                raise CustomException(status_code=409, custom_code=10005, detail=f"连接 #{connection_id} 工具不可用或未授权：{', '.join(missing)}")
+        validated.append(
+            {
+                "connection_id": connection_id,
+                "selection_mode": mode,
+                "allowed_tool_names": allowed_names,
+                "approval_mode": item.get("approval_mode") or "inherit",
+            }
+        )
+    return validated
 
 
-def validate_binding_versions(direct: dict[int, int], grouped: list) -> None:
-    """相同工具同版本去重，不同版本拒绝，避免顺序决定权限。"""
-    versions = dict(direct)
-    for row in grouped:
-        tool_id = row["tool_id"] if isinstance(row, dict) else row.tool_id
-        number = row["tool_version"] if isinstance(row, dict) else row.tool_version
-        if tool_id in versions and versions[tool_id] != number:
-            raise binding_conflict(tool_id)
-        versions[tool_id] = number
+async def snapshot_run_mcp_tools(
+    db: AsyncSession,
+    run_id: str,
+    agent_id: int,
+    actor_id: int,
+    *,
+    settings: McpSettings | None = None,
+) -> list[RunMcpTool]:
+    bindings = await agent_mcp_connections(db, agent_id)
+    if not bindings:
+        return []
+    run = await db.get(AgentRun, run_id)
+    require_all = bool(run and run.require_mcp_approval)
+    created: list[RunMcpTool] = []
+    for binding in bindings:
+        connection = await db.get(McpConnection, binding.connection_id)
+        invalidity = inspect_connection_validity(connection)
+        if invalidity is not None:
+            raise CustomException(status_code=409, custom_code=10005, detail=f"MCP 连接 #{binding.connection_id}：{invalidity.message}")
+        assert connection is not None
+        is_owner = connection.owner_id == actor_id
+        share = None if is_owner else await connection_share(db, connection.id, actor_id)
+        if not is_owner and share is None:
+            raise CustomException(status_code=409, custom_code=10005, detail=f"MCP 连接 #{connection.id} 未授权，请所有者共享后重试")
+        if not can_borrow_connection_credentials(connection, share, actor_id):
+            raise CustomException(status_code=409, custom_code=10005, detail=f"MCP 连接 #{connection.id} 未授权借用凭据")
+        catalog_rows = list(
+            (
+                await db.scalars(
+                    select(McpConnectionTool)
+                    .where(McpConnectionTool.connection_id == connection.id, McpConnectionTool.is_deleted == 0, McpConnectionTool.enabled.is_(True))
+                    .order_by(McpConnectionTool.remote_name)
+                )
+            ).all()
+        )
+        selected = filter_authorized_connection_tools(catalog_rows, is_owner=is_owner, share=share, binding=binding)
+        if binding.selection_mode == McpSelectionMode.SELECTED:
+            selected_names = {item.remote_name for item in selected}
+            missing = [name for name in (binding.allowed_tool_names or ()) if name not in selected_names]
+            if missing:
+                raise CustomException(status_code=409, custom_code=10005, detail=f"连接 {connection.name} 的工具已失效或未同步：{', '.join(missing)}")
+        for tool in selected:
+            policy = mcp_approval_policy(
+                connection,
+                effect=tool.effect,
+                actor_id=actor_id,
+                binding_approval_mode=binding.approval_mode,
+                require_all=require_all,
+                settings=settings,
+            )
+            snapshot = RunMcpTool(
+                run_id=run_id,
+                connection_id=connection.id,
+                connection_tool_id=tool.id,
+                remote_name=tool.remote_name,
+                display_name=mcp_display_name(connection.name, tool.remote_name),
+                description=tool.description or tool.remote_name,
+                input_schema=tool.input_schema,
+                output_schema=tool.output_schema,
+                annotations=dict(tool.annotations or {}),
+                effect=tool.effect,
+                requires_approval=bool(policy["requires_approval"]),
+                approval_policy=policy,
+                is_deleted=0,
+                status=1,
+            )
+            db.add(snapshot)
+            created.append(snapshot)
+    return created
+
+
+async def _validate_run_mcp_tool(
+    db: AsyncSession,
+    row: RunMcpTool,
+    actor_id: int,
+    *,
+    run: AgentRun | None = None,
+    settings: McpSettings | None = None,
+) -> tuple[RunMcpTool, McpConnection]:
+    connection = await db.get(McpConnection, row.connection_id)
+    invalidity = inspect_connection_validity(connection)
+    if invalidity is not None:
+        raise CustomException(status_code=409, custom_code=10005, detail=invalidity.message)
+    assert connection is not None
+    is_owner = connection.owner_id == actor_id
+    share = None if is_owner else await connection_share(db, connection.id, actor_id)
+    if not is_owner and (share is None or not share_allows_tool(share, row.remote_name)):
+        raise CustomException(status_code=409, custom_code=10005, detail="MCP 工具授权已失效")
+    if not can_borrow_connection_credentials(connection, share, actor_id):
+        raise CustomException(status_code=409, custom_code=10005, detail="MCP 凭据未授权共享")
+    active_run = run if run is not None else await db.get(AgentRun, row.run_id)
+    binding_mode = (row.approval_policy or {}).get("mode") if (row.approval_policy or {}).get("source") == "agent" else "inherit"
+    policy = mcp_approval_policy(
+        connection,
+        effect=row.effect,
+        actor_id=actor_id,
+        binding_approval_mode=binding_mode or "inherit",
+        require_all=bool(active_run and active_run.require_mcp_approval),
+        settings=settings,
+    )
+    if row.requires_approval is False and policy["requires_approval"]:
+        raise CustomException(status_code=409, custom_code=10005, detail="MCP 审批策略已收紧，请重新提交运行")
+    return row, connection
+
+
+async def load_run_mcp_tools(
+    db: AsyncSession,
+    run_id: str,
+    actor_id: int,
+    *,
+    run: AgentRun | None = None,
+    settings: McpSettings | None = None,
+) -> list[tuple[RunMcpTool, McpConnection]]:
+    rows = list((await db.scalars(select(RunMcpTool).where(RunMcpTool.run_id == run_id).order_by(RunMcpTool.id))).all())
+    if not rows:
+        return []
+    active_run = run if run is not None else await db.get(AgentRun, run_id)
+    return [await _validate_run_mcp_tool(db, row, actor_id, run=active_run, settings=settings) for row in rows]
+
+
+async def load_run_mcp_tool(
+    db: AsyncSession,
+    run_id: str,
+    actor_id: int,
+    connection_id: int,
+    remote_name: str,
+    *,
+    run: AgentRun | None = None,
+    settings: McpSettings | None = None,
+) -> tuple[RunMcpTool, McpConnection]:
+    row = await db.scalar(
+        select(RunMcpTool).where(
+            RunMcpTool.run_id == run_id,
+            RunMcpTool.connection_id == connection_id,
+            RunMcpTool.remote_name == remote_name,
+        )
+    )
+    if row is None:
+        raise CustomException(status_code=409, custom_code=10005, detail="MCP 工具授权已失效")
+    return await _validate_run_mcp_tool(db, row, actor_id, run=run, settings=settings)

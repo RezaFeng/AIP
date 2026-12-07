@@ -12,11 +12,10 @@ import uvicorn
 
 from app.core.config import get_config
 from app.core.enums.run import RunCallFailure
-from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolEffectSource, ToolKind
+from app.core.enums.tool import ToolEffect
 from app.core.settings import McpSettings
 from app.models.auth import Admin
-from app.models.mcp import McpConnection
-from app.models.tool import RunTool, UserTool, UserToolVersion
+from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
 from app.services.mcp.provider import McpToolProvider
 from app.services.mcp.results import redact_result
 from app.services.mcp.sessions import McpSessionLostError, RunMcpSessions
@@ -307,47 +306,30 @@ def test_runtime_reads_live_connection_ssot_and_allows_nonbreaking_schema_update
                         approval_mode="never",
                     )
                     db.add(conn)
-                    tool = UserTool(
+                    catalog_tool = McpConnectionTool(
                         id=1,
-                        owner_id=1,
-                        name="tool_browser_status",
-                        display_name="browser · browser_status",
+                        connection_id=1,
+                        remote_name="browser_status",
                         description="Old description",
-                        kind=ToolKind.MCP,
-                        visibility="private",
-                        enabled=True,
-                        current_version=1,
-                    )
-                    db.add(tool)
-                    stale_config = {"transport": "streamable_http", "url": "http://127.0.0.1:1/stale", "stateful": False, "auth_type": "none", "headers": {}}
-                    old_schema = {"type": "object", "properties": {}, "title": "old_title"}
-                    version = UserToolVersion(
-                        tool_id=1,
-                        version=1,
-                        content_hash="hash-1",
+                        input_schema={"type": "object", "properties": {}, "title": "old_title"},
+                        annotations={},
                         effect=ToolEffect.WRITE,
-                        effect_source=ToolEffectSource.UNKNOWN,
-                        recovery_policy=RecoveryPolicy.MANUAL,
-                        requires_approval=False,
-                        verified=True,
-                        mcp_connection_id=1,
-                        mcp_connection_version=1,
-                        mcp_config=stale_config,
-                        mcp_url="http://127.0.0.1:1/stale",
-                        mcp_tool_name="browser_status",
-                        input_schema=old_schema,
-                        mcp_annotations={},
+                        enabled=True,
                     )
-                    db.add(version)
+                    db.add(catalog_tool)
                     run = await create_run(db, 1, input_text="check browser")
                     await claim_run(db, run.id)
                     db.add(
-                        RunTool(
+                        RunMcpTool(
                             run_id=run.id,
-                            tool_id=1,
-                            tool_version=1,
-                            mcp_connection_id=1,
-                            content_hash="hash-1",
+                            connection_id=1,
+                            connection_tool_id=1,
+                            remote_name="browser_status",
+                            display_name="browser · browser_status",
+                            description="Old description",
+                            input_schema={"type": "object", "properties": {}, "title": "old_title"},
+                            annotations={},
+                            effect=ToolEffect.WRITE,
                             requires_approval=False,
                             approval_policy={"requires_approval": False},
                         )
@@ -362,7 +344,7 @@ def test_runtime_reads_live_connection_ssot_and_allows_nonbreaking_schema_update
                     async with sessions() as db:
                         run_row = await db.get(type(run), run.id)
                         tools, _ = await resolver(db, run_row)
-                    browser_tool = next(t for t in tools if t.name == "user_tool_1_tool_browser_status")
+                    browser_tool = next(t for t in tools if t.name == "mcp_1_browser_status")
                     token = CURRENT_TOOL_CALL_ID.set("call-ssot-1")
                     try:
                         output = await browser_tool.ainvoke({})

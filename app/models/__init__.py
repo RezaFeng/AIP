@@ -16,7 +16,7 @@ from app.models.knowledge import (
     KnowledgeShare,
     RunKnowledgeBase,
 )
-from app.models.mcp import AgentMcpTool, McpConnection, McpConnectionShare, McpOperation
+from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionShare, McpConnectionTool, RunMcpTool
 from app.models.memory import MemoryExtractionAgent, MemoryExtractionJob, MemorySettings, PersonalMemory, PersonalMemoryVersion
 from app.models.provider import ModelCatalog, ProviderConnection, ProviderRetryCooldown
 from app.models.run import (
@@ -42,7 +42,7 @@ __all__ = [
     "Admin",
     "AgentConfig",
     "AgentKnowledgeBase",
-    "AgentMcpTool",
+    "AgentMcpConnection",
     "AgentMessageAttachment",
     "AgentRun",
     "AgentRunEvent",
@@ -70,7 +70,7 @@ __all__ = [
     "KnowledgeShare",
     "McpConnection",
     "McpConnectionShare",
-    "McpOperation",
+    "McpConnectionTool",
     "MemoryExtractionAgent",
     "MemoryExtractionJob",
     "MemorySettings",
@@ -85,6 +85,7 @@ __all__ = [
     "RunArtifactRead",
     "RunInterrupt",
     "RunKnowledgeBase",
+    "RunMcpTool",
     "RunSkill",
     "RunTool",
     "RunWorkerHeartbeat",

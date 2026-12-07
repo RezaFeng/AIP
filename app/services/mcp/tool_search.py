@@ -1,10 +1,3 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-11-23
-# @Author  : Codex
-# @File    : mcp_tool_search.py
-
-"""在 Run 固定工具集合内搜索，并持久化下一次模型请求的 MCP Schema 选择。"""
-
 import json
 import re
 from typing import Annotated, NotRequired
@@ -18,6 +11,7 @@ from langgraph.types import Command
 from pydantic import BaseModel, Field
 
 from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind
+from app.services.mcp.agent_binding import load_run_mcp_tools, mcp_model_tool_name
 from app.services.runtime.approval_policy import denied_tool_names
 from app.services.tools.definitions import model_tool_name, tool_display_name
 from app.services.tools.registry import ToolContext, ToolSpec, attach_tool_spec
@@ -46,7 +40,6 @@ TOOL_SEARCH_SPEC = ToolSpec(
 
 
 def merge_selection(previous: dict | None, current: dict | None) -> dict:
-    """在同一运行内按最近使用顺序累加去重已搜索工具，并维持有界窗口。"""
     if not isinstance(current, dict) or not isinstance(current.get("run_id"), str):
         return previous if isinstance(previous, dict) else {}
     run_id = current["run_id"]
@@ -63,13 +56,10 @@ def merge_selection(previous: dict | None, current: dict | None) -> dict:
 
 
 class McpToolState(AgentState):
-    """只允许平台工具写入的检查点状态；不从用户输入接受选择。"""
-
     mcp_tool_selection: NotRequired[Annotated[dict, OmitFromInput, merge_selection]]
 
 
 def selected_mcp_tools(state: dict, run_id: str) -> frozenset[str]:
-    """只接受当前 Run 的加载选择，跨轮历史不会自动授予 Schema。"""
     selection = state.get("mcp_tool_selection") or {}
     if selection.get("run_id") != run_id:
         return frozenset()
@@ -77,20 +67,12 @@ def selected_mcp_tools(state: dict, run_id: str) -> frozenset[str]:
 
 
 class ToolSearchInput(BaseModel):
-    """限制搜索与返回规模；此上限不是 Agent 可关联工具总数限制。"""
-
-    query: str = Field(
-        min_length=1,
-        max_length=512,
-        description="用途关键词、工具名称、远端函数名或完整模型调用标识；* 列出本轮允许的工具",
-        examples=["查询订单", "user_tool_12_search", "*"],
-    )
-    limit: int = Field(default=5, ge=1, le=10, description="本次最多加载的 MCP/脚本工具数", examples=[1, 5])
-    offset: int = Field(default=0, ge=0, le=100000, description="匹配结果偏移；翻页继续累加加载，同轮最多保留 20 个工具", examples=[0])
+    query: str = Field(min_length=1, max_length=512)
+    limit: int = Field(default=5, ge=1, le=10)
+    offset: int = Field(default=0, ge=0, le=100000)
 
 
 def search_score(query: str, fields: list[str]) -> int:
-    """按精确名称、词项和中文双字片段排序，不依赖外部索引或嵌入服务。"""
     normalized = query.strip().casefold()
     if normalized == "*":
         return 1
@@ -107,46 +89,69 @@ def search_score(query: str, fields: list[str]) -> int:
 
 
 def make_tool_search(context: ToolContext, fixed_tools: dict[str, BaseTool]) -> BaseTool:
-    """只持有运行解析后的 MCP 工具对象，搜索不发现远端、不创建新 Tool。"""
-
     @tool("tool_search", args_schema=ToolSearchInput)
     async def tool_search(query: str, runtime: ToolRuntime, limit: int = 5, offset: int = 0) -> Command:
         """搜索本轮已授权的工具，将匹配工具的完整 Schema 累加加载到下一次模型请求。搜索不执行业务操作。"""
         async with context.sessions() as db:
             await context.require_active(db, enabled=lambda current: True)
-            available = await load_run_tools(db, context.run_id, context.owner_id)
+            available_scripts = await load_run_tools(db, context.run_id, context.owner_id)
+            available_mcp = await load_run_mcp_tools(db, context.run_id, context.owner_id)
             denied = await denied_tool_names(db, context.run_id, fixed_tools)
-            matches = []
-            for definition, version in available:
+            matches: list[tuple[int, str, dict]] = []
+            for definition, version in available_scripts:
                 name = model_tool_name(definition)
                 if name not in fixed_tools or name in denied:
                     continue
                 display = tool_display_name(definition)
-                remote = version.mcp_tool_name or "" if definition.kind == ToolKind.MCP else ""
-                score = search_score(query, [name, definition.name, display, remote, fixed_tools[name].description])
+                score = search_score(query, [name, definition.name, display, "", fixed_tools[name].description])
                 if score:
                     matches.append(
                         (
                             score,
+                            name,
                             {
                                 "name": name,
                                 "display_name": display,
-                                "kind": definition.kind,
+                                "kind": ToolKind.SCRIPT,
                                 "tool_id": definition.id,
                                 "tool_version": version.version,
-                                "connection_id": version.mcp_connection_id,
-                                "remote_name": remote,
+                                "connection_id": None,
+                                "remote_name": "",
+                                "description": fixed_tools[name].description[:240],
+                            },
+                        )
+                    )
+            for row, _conn in available_mcp:
+                name = mcp_model_tool_name(row.connection_id, row.remote_name)
+                if name not in fixed_tools or name in denied:
+                    continue
+                score = search_score(query, [name, row.remote_name, row.display_name, row.remote_name, fixed_tools[name].description])
+                if score:
+                    matches.append(
+                        (
+                            score,
+                            name,
+                            {
+                                "name": name,
+                                "display_name": row.display_name,
+                                "kind": ToolKind.MCP,
+                                "tool_id": None,
+                                "tool_version": None,
+                                "connection_id": row.connection_id,
+                                "remote_name": row.remote_name,
                                 "description": fixed_tools[name].description[:240],
                             },
                         )
                     )
         async with context.sessions() as db:
             await context.require_active(db, enabled=lambda current: True)
-            current_names = {model_tool_name(definition) for definition, _ in await load_run_tools(db, context.run_id, context.owner_id)}
+            current_names = {model_tool_name(definition) for definition, _ in await load_run_tools(db, context.run_id, context.owner_id)} | {
+                mcp_model_tool_name(row.connection_id, row.remote_name) for row, _ in await load_run_mcp_tools(db, context.run_id, context.owner_id)
+            }
             denied = await denied_tool_names(db, context.run_id, fixed_tools)
-        matches = [entry for entry in matches if entry[1]["name"] in current_names and entry[1]["name"] not in denied]
-        matches.sort(key=lambda entry: (-entry[0], entry[1]["tool_id"]))
-        results = [entry[1] for entry in matches[offset : offset + limit]]
+        matches = [entry for entry in matches if entry[2]["name"] in current_names and entry[2]["name"] not in denied]
+        matches.sort(key=lambda entry: (-entry[0], entry[1]))
+        results = [entry[2] for entry in matches[offset : offset + limit]]
         names = [entry["name"] for entry in results]
         content = json.dumps(
             {
@@ -165,8 +170,15 @@ def make_tool_search(context: ToolContext, fixed_tools: dict[str, BaseTool]) -> 
                     "run_id": context.run_id,
                     "names": names,
                 },
-                "messages": [ToolMessage(content=content, name="tool_search", tool_call_id=runtime.tool_call_id)],
-            }
+                "messages": [
+                    ToolMessage(
+                        content=content,
+                        tool_call_id=runtime.tool_call_id,
+                        name="tool_search",
+                    ),
+                ],
+            },
         )
 
-    return attach_tool_spec(tool_search, TOOL_SEARCH_SPEC)
+    attach_tool_spec(tool_search, TOOL_SEARCH_SPEC)
+    return tool_search

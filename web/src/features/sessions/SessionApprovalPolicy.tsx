@@ -47,7 +47,7 @@ export default function SessionApprovalPolicy({ agentId, sessionId, revision }: 
       {policy?.force_approval && <Alert type="info" showIcon message="部署已强制审批，会话放行暂不生效" />}
       <Typography.Text type="secondary">仅覆盖确认时的工具集合和版本，不自动包含新增工具。授权失效、版本或审批配置变化后需重新确认；撤销不撤回已经执行或单次明确批准的调用。</Typography.Text>
       {policy?.tools.map(tool => <Space key={tool.tool_id} wrap>
-        <span>{tool.name} · v{tool.tool_version}</span>
+        <span>{tool.name}</span>
         <Button disabled={busy} onClick={() => void revoke(tool.tool_id)} aria-label={`撤销 ${tool.name} 的会话放行`}>撤销此工具</Button>
       </Space>)}
       <Space wrap>

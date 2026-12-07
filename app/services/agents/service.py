@@ -7,32 +7,26 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.model import ModelCapability, ModelThinkingMode
-from app.core.enums.mcp import McpOperationKind
 from app.core.settings import McpSettings
 from app.models.auth import Admin
 from app.models.agent import AgentConfig
 from app.models.run import AgentRun
 from app.models.agent import AgentShare
 from app.models.knowledge import AgentKnowledgeBase
-from app.models.mcp import AgentMcpTool
+from app.models.mcp import AgentMcpConnection
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.skill import AgentSkill
 from app.models.tool import AgentTool, UserTool
 from app.schemas.agent import AgentCreateIn, AgentOut, AgentPageOut, AgentShareOut, AgentUpdateIn, SharedAgentOut
-from app.schemas.mcp_connection import AgentToolUpgradeIn
 from app.services.agents.access import can_use_agent
 from app.services.mcp.agent_binding import (
-    agent_tool_rows,
-    binding_conflict,
-    connection_bindings,
-    connection_selection_output,
-    validate_binding_versions,
-    validate_connection_selection,
+    agent_mcp_connection_output,
+    agent_mcp_connections,
+    validate_agent_mcp_connections,
 )
 from app.services.auth.identity import audit
 from app.services.knowledge.service import agent_knowledge_ids, selected_knowledge_bases
-from app.services.mcp.sync import agent_upgrade_preview, apply_agent_upgrades, replay_operation
 from app.services.providers.model_adapter import thinking_request_options, validate_output_token_setting
 from app.services.providers.model_availability import model_availability_notice
 from app.services.agents.prompt_history import prompt_record
@@ -40,15 +34,14 @@ from app.services.runtime.manager import TERMINAL_STATES, request_cancel
 from app.services.runtime.adapter import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
 from app.services.skills.package_runtime import check_agent_dependencies
 from app.services.skills.service import agent_skill_rows, selected_skills
-from app.services.tools.user_tools import selected_tools
+from app.services.tools.user_tools import agent_tool_rows, selected_tools
 
 
 async def serialize_agent(db: AsyncSession, agent: AgentConfig) -> dict:
-    """输出 Agent 配置与关联 Skill、Tool、MCP 连接及知识库标识。"""
     data = AgentOut.model_validate(agent).model_dump(mode="json")
     data["skill_ids"] = [row.skill_id for row in await agent_skill_rows(db, agent.id)]
-    data["tool_ids"] = [row.tool_id for row in await agent_tool_rows(db, agent.id, direct_only=True)]
-    data["mcp_connections"] = await connection_selection_output(db, agent.id)
+    data["tool_ids"] = [row.tool_id for row in await agent_tool_rows(db, agent.id)]
+    data["mcp_connections"] = await agent_mcp_connection_output(db, agent.id)
     data["knowledge_base_ids"] = await agent_knowledge_ids(db, agent.id)
     return data
 
@@ -104,12 +97,10 @@ async def create_agent_config(db: AsyncSession, actor_id: int, body: AgentCreate
     model = await require_available_text_model(db, body.default_model_id, body.max_output_tokens, body.thinking_mode)
     skills = await selected_skills(db, body.skill_ids, actor_id, lock=True)
     tools = await selected_tools(db, body.tool_ids, actor_id)
-    grouped = await validate_connection_selection(db, [group.model_dump() for group in body.mcp_connections], actor_id, settings=settings)
-    validate_binding_versions({tool.id: tool.current_version for tool in tools}, grouped)
-    grouped_tools = list(await db.scalars(select(UserTool).where(UserTool.id.in_([row["tool_id"] for row in grouped]))))
-    await check_agent_dependencies(db, skills, list({tool.id: tool for tool in tools + grouped_tools}.values()))
+    mcp_bindings = await validate_agent_mcp_connections(db, [group.model_dump() for group in body.mcp_connections], actor_id)
+    await check_agent_dependencies(db, skills, tools)
     knowledge = await selected_knowledge_bases(db, body.knowledge_base_ids, actor_id)
-    if (tools or grouped or knowledge) and ModelCapability.TOOLS not in (model.verified_capabilities or []):
+    if (tools or mcp_bindings or knowledge) and ModelCapability.TOOLS not in (model.verified_capabilities or []):
         raise CustomException(status_code=409, custom_code=10005, detail="默认模型尚未通过工具调用能力验证")
     agent = AgentConfig(
         owner_id=actor_id,
@@ -124,7 +115,7 @@ async def create_agent_config(db: AsyncSession, actor_id: int, body: AgentCreate
     db.add(prompt_record(agent.id, agent.prompt_version, agent.system_prompt, actor_id))
     db.add_all([AgentSkill(agent_id=agent.id, skill_id=item.id, skill_version=item.current_version, is_deleted=0, status=1) for item in skills])
     db.add_all([AgentTool(agent_id=agent.id, tool_id=item.id, tool_version=item.current_version, is_deleted=0, status=1) for item in tools])
-    db.add_all([AgentMcpTool(agent_id=agent.id, **row, is_deleted=0, status=1) for row in grouped])
+    db.add_all([AgentMcpConnection(agent_id=agent.id, **row, is_deleted=0, status=1) for row in mcp_bindings])
     db.add_all([AgentKnowledgeBase(agent_id=agent.id, knowledge_base_id=item.id) for item in knowledge])
     audit(db, "agent.created", actor_id=actor_id, target_id=agent.id)
     await db.commit()
@@ -250,12 +241,8 @@ async def update_agent_config(db: AsyncSession, agent_id: int, actor_id: int, bo
     requested_groups = changes.pop("mcp_connections", None)
     if requested_groups is None and "mcp_connections" in body.model_fields_set:
         raise CustomException(status_code=400, custom_code=10005, detail="连接选择不能为 null，请用空列表清除")
-    existing_groups = await connection_bindings(db, agent_id)
-    grouped = (
-        await validate_connection_selection(db, requested_groups, actor_id, existing=existing_groups, settings=settings)
-        if requested_groups is not None
-        else None
-    )
+    existing_groups = await agent_mcp_connections(db, agent_id)
+    grouped = await validate_agent_mcp_connections(db, requested_groups, actor_id) if requested_groups is not None else None
     requested_tool_ids = changes.pop("tool_ids", None)
     selected_user_tools = await selected_tools(db, requested_tool_ids, actor_id) if requested_tool_ids is not None else None
     if requested_skill_ids is None and "skill_ids" in body.model_fields_set:
@@ -284,23 +271,16 @@ async def update_agent_config(db: AsyncSession, agent_id: int, actor_id: int, bo
             changes.get("max_output_tokens", agent.max_output_tokens),
             changes.get("thinking_mode", agent.thinking_mode),
         )
-    pinned_direct = {row.tool_id: row.tool_version for row in await agent_tool_rows(db, agent_id, direct_only=True)}
-    pinned_all = {row.tool_id: row.tool_version for row in await agent_tool_rows(db, agent_id)}
+    pinned_direct = {row.tool_id: row.tool_version for row in await agent_tool_rows(db, agent_id)}
     direct_versions = (
-        {item.id: pinned_all.get(item.id, item.current_version) for item in selected_user_tools} if selected_user_tools is not None else pinned_direct
+        {item.id: pinned_direct.get(item.id, item.current_version) for item in selected_user_tools} if selected_user_tools is not None else pinned_direct
     )
-    if grouped is not None:
-        for row in grouped:
-            if row["tool_id"] in pinned_all and pinned_all[row["tool_id"]] != row["tool_version"]:
-                raise binding_conflict(row["tool_id"])
     selected_groups = grouped if grouped is not None else existing_groups
-    validate_binding_versions(direct_versions, selected_groups)
-    linked_ids = set(direct_versions) | {row["tool_id"] if isinstance(row, dict) else row.tool_id for row in selected_groups}
-    linked_tools = list(await db.scalars(select(UserTool).where(UserTool.id.in_(linked_ids))))
+    linked_tools = list(await db.scalars(select(UserTool).where(UserTool.id.in_(set(direct_versions))))) if direct_versions else []
     linked_skills = selected if selected is not None else await agent_skill_rows(db, agent_id)
     await check_agent_dependencies(db, linked_skills, linked_tools)
     linked_knowledge = knowledge if knowledge is not None else await agent_knowledge_ids(db, agent_id)
-    if linked_tools or linked_knowledge:
+    if linked_tools or selected_groups or linked_knowledge:
         current_model = await db.get(ModelCatalog, changes.get("default_model_id", agent.default_model_id))
         if current_model is None or ModelCapability.TOOLS not in (current_model.verified_capabilities or []):
             raise CustomException(status_code=409, custom_code=10005, detail="默认模型尚未通过工具调用能力验证")
@@ -328,17 +308,16 @@ async def update_agent_config(db: AsyncSession, agent_id: int, actor_id: int, bo
             await db.execute(delete(AgentSkill).where(AgentSkill.agent_id == agent_id))
             db.add_all([AgentSkill(agent_id=agent.id, skill_id=item.id, skill_version=item.current_version, is_deleted=0, status=1) for item in selected])
         if selected_user_tools is not None:
-            pinned = pinned_all
             await db.execute(delete(AgentTool).where(AgentTool.agent_id == agent_id))
             db.add_all(
                 [
-                    AgentTool(agent_id=agent.id, tool_id=item.id, tool_version=pinned.get(item.id, item.current_version), is_deleted=0, status=1)
+                    AgentTool(agent_id=agent.id, tool_id=item.id, tool_version=pinned_direct.get(item.id, item.current_version), is_deleted=0, status=1)
                     for item in selected_user_tools
                 ],
             )
         if grouped is not None:
-            await db.execute(delete(AgentMcpTool).where(AgentMcpTool.agent_id == agent_id))
-            db.add_all([AgentMcpTool(agent_id=agent.id, **row, is_deleted=0, status=1) for row in grouped])
+            await db.execute(delete(AgentMcpConnection).where(AgentMcpConnection.agent_id == agent_id))
+            db.add_all([AgentMcpConnection(agent_id=agent.id, **row, is_deleted=0, status=1) for row in grouped])
         if knowledge is not None:
             await db.execute(delete(AgentKnowledgeBase).where(AgentKnowledgeBase.agent_id == agent_id))
             db.add_all([AgentKnowledgeBase(agent_id=agent.id, knowledge_base_id=item.id) for item in knowledge])
@@ -378,29 +357,3 @@ async def delete_agent_config(db: AsyncSession, agent_id: int, actor_id: int) ->
             await request_cancel(db, run_id, owner_id)
     audit(db, "agent.deleted", actor_id=actor_id, target_id=agent_id)
     await db.commit()
-
-
-async def preview_agent_tool_upgrades(db: AsyncSession, agent_id: int, actor_id: int, *, settings: McpSettings | None = None) -> dict:
-    """仅所有者可预览已授权工具版本升级导致的 Schema 与审批变化。"""
-    agent = await get_owned_agent(db, agent_id, actor_id)
-    return await agent_upgrade_preview(db, agent, settings=settings)
-
-
-async def apply_agent_tool_upgrades(db: AsyncSession, agent_id: int, actor_id: int, body: AgentToolUpgradeIn, *, settings: McpSettings | None = None) -> dict:
-    """以幂等操作回执提交选定 Agent 工具版本升级。"""
-    agent = await get_owned_agent(db, agent_id, actor_id)
-    replay = await replay_operation(db, actor_id, McpOperationKind.AGENT_UPGRADE, agent_id, body)
-    if replay is not None:
-        return replay
-    try:
-        result = await apply_agent_upgrades(db, agent, body, settings=settings)
-        await db.commit()
-    except (IntegrityError, CustomException) as exc:
-        await db.rollback()
-        replay = await replay_operation(db, actor_id, McpOperationKind.AGENT_UPGRADE, agent_id, body)
-        if replay is not None:
-            return replay
-        if isinstance(exc, CustomException):
-            raise
-        raise CustomException(status_code=409, custom_code=10005, detail="升级发生并发变化，请重新预览") from None
-    return result
