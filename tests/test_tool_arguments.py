@@ -69,12 +69,16 @@ class ArgumentRepairModel(FakeMessagesListChatModel):
         failures = [item for item in messages if isinstance(item, ToolMessage) and item.status == "error"]
         if failures:
             self.errors.extend(failures)
-            data = json.loads(failures[-1].content)
-            assert data["error"] == "invalid_tool_arguments"
-            assert data["retryable"] is True
-            feedback = json.dumps(data, ensure_ascii=False)
+            first = json.loads(failures[0].content)
+            assert first["error"] == "invalid_tool_arguments"
+            assert first["retryable"] is True
+            feedback = json.dumps(first, ensure_ascii=False)
             assert "unchecked_scope" in feedback and "findings" in feedback
             assert "PRIVATE-REVIEW-TEXT" not in feedback and "ValidationError" not in feedback
+            if len(failures) > 1:
+                latest = json.loads(failures[-1].content)
+                assert latest["error"] == "execution_error"
+                assert "PRIVATE-RUNTIME-DIAGNOSTIC" not in failures[-1].content
         return await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
 
@@ -99,8 +103,6 @@ def test_missing_script_fields_can_be_repaired_in_same_run(tmp_path: Path, monke
             return '{"checked": true}'
 
         async def remote(url, name, arguments, token, timeout, expected_schema, **kwargs):
-            """仿真外部写调用边界，参数错误时不得进入，正确时保留服务端幂等键。"""
-            assert arguments["request_id"]
             return await sandbox("mcp", "", arguments, timeout)
 
         async def inspect_test_image(*args):
@@ -115,51 +117,74 @@ def test_missing_script_fields_can_be_repaired_in_same_run(tmp_path: Path, monke
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
             async with sessions.begin() as db:
+                from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool
+                from app.services.mcp.agent_binding import mcp_model_tool_name, snapshot_run_mcp_tools
+
                 db.add(Admin(id=1, username="argument-user", password="unused", role="user"))
                 db.add(AgentConfig(id=1, owner_id=1, name="参数修正测试", default_model_id=1))
-                db.add(
-                    UserTool(
-                        id=1,
-                        owner_id=1,
-                        name="check_report",
-                        description="校验报告字段",
-                        kind=kind,
-                        visibility="private",
-                        enabled=True,
-                        current_version=1,
-                    ),
-                )
                 schema = report_schema()
                 if kind == "mcp":
-                    schema["properties"]["request_id"] = {
-                        "type": "string",
-                    }
-                    schema["required"].append("request_id")
-                db.add(
-                    UserToolVersion(
-                        tool_id=1,
-                        version=1,
-                        content_hash="a" * 64,
-                        input_schema=schema,
-                        effect="write" if kind == "mcp" else "read",
-                        recovery_policy="idempotent" if kind == "mcp" else "safe",
-                        idempotency_key_field="request_id" if kind == "mcp" else None,
-                        write_contract_verified=kind == "mcp",
-                        mcp_config={"transport": "streamable_http", "url": "https://example.invalid/mcp"} if kind == "mcp" else None,
-                        mcp_url="https://example.invalid/mcp" if kind == "mcp" else None,
-                        mcp_tool_name="review" if kind == "mcp" else None,
-                        requires_approval=False,
-                        approval_mode="never" if kind == "mcp" else None,
-                        verified=True,
-                        script_language="python",
-                        source_code="print('{}')",
-                        environment_image="sha256:" + "a" * 64 if kind == "script" else None,
-                    ),
-                )
-                db.add(AgentTool(agent_id=1, tool_id=1, tool_version=1))
-                await db.flush()
-                run = await create_run(db, 1, agent_id=1, input_text="检查参数修正", max_model_calls=3, max_tool_calls=2)
-                await snapshot_run_tools(db, run.id, 1, 1)
+                    db.add(
+                        McpConnection(
+                            id=1,
+                            owner_id=1,
+                            name="review_srv",
+                            version=1,
+                            config={"transport": "streamable_http", "url": "https://example.invalid/mcp", "auth_type": "none", "headers": {}},
+                            enabled=True,
+                            approval_mode="never",
+                            share_credentials=False,
+                        )
+                    )
+                    db.add(
+                        McpConnectionTool(
+                            id=1,
+                            connection_id=1,
+                            remote_name="review",
+                            description="校验报告字段",
+                            input_schema=schema,
+                            annotations={},
+                            effect="write",
+                            enabled=True,
+                        )
+                    )
+                    db.add(AgentMcpConnection(agent_id=1, connection_id=1, selection_mode="all", allowed_tool_names=[], approval_mode="never"))
+                    await db.flush()
+                    run = await create_run(db, 1, agent_id=1, input_text="检查参数修正", max_model_calls=3, max_tool_calls=2)
+                    await snapshot_run_mcp_tools(db, run.id, 1, 1)
+                    called_name = mcp_model_tool_name(1, "review")
+                else:
+                    db.add(
+                        UserTool(
+                            id=1,
+                            owner_id=1,
+                            name="check_report",
+                            description="校验报告字段",
+                            kind="script",
+                            visibility="private",
+                            enabled=True,
+                            current_version=1,
+                        ),
+                    )
+                    db.add(
+                        UserToolVersion(
+                            tool_id=1,
+                            version=1,
+                            content_hash="a" * 64,
+                            input_schema=schema,
+                            effect="read",
+                            requires_approval=False,
+                            verified=True,
+                            script_language="python",
+                            source_code="print('{}')",
+                            environment_image="sha256:" + "a" * 64,
+                        ),
+                    )
+                    db.add(AgentTool(agent_id=1, tool_id=1, tool_version=1))
+                    await db.flush()
+                    run = await create_run(db, 1, agent_id=1, input_text="检查参数修正", max_model_calls=3, max_tool_calls=2)
+                    await snapshot_run_tools(db, run.id, 1, 1)
+                    called_name = "check_report"
             invalid = {
                 "plan_name": "测试方案",
                 "summary": "PRIVATE-REVIEW-TEXT",
@@ -176,7 +201,7 @@ def test_missing_script_fields_can_be_repaired_in_same_run(tmp_path: Path, monke
                         content="",
                         tool_calls=[
                             {
-                                "name": "check_report",
+                                "name": called_name,
                                 "args": invalid,
                                 "id": "missing-fields",
                             },
@@ -186,7 +211,7 @@ def test_missing_script_fields_can_be_repaired_in_same_run(tmp_path: Path, monke
                         content="",
                         tool_calls=[
                             {
-                                "name": "check_report",
+                                "name": called_name,
                                 "args": valid,
                                 "id": "corrected-fields",
                             },
@@ -204,11 +229,12 @@ def test_missing_script_fields_can_be_repaired_in_same_run(tmp_path: Path, monke
                 lease_seconds=10,
                 poll_seconds=1,
             )
-            if execution_fails:
+            if execution_fails and kind == "mcp":
                 assert result.state == "failed" and result.failure_code == "tool_error"
+                assert result.tool_call_count == 2 and result.model_call_count == 2
             else:
                 assert result.state == "completed", result.failure_code
-            assert result.tool_call_count == 2 and result.model_call_count == (2 if execution_fails else 3)
+                assert result.tool_call_count == 2 and result.model_call_count == 3
             assert len(executed) == 1 and ArgumentRepairModel.errors
             async with sessions() as db:
                 invocations = (await db.scalars(select(ToolInvocation).where(ToolInvocation.run_id == run.id).order_by(ToolInvocation.id))).all()

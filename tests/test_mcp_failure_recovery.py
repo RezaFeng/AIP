@@ -16,7 +16,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.models.auth import Admin
 from app.models.run import AgentRunEvent
 from app.models.base import Base
-from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
+from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
+from app.models.tool import ToolInvocation
+from app.services.mcp.agent_binding import mcp_model_tool_name
 import app.services.mcp.tools as mcp_tools
 from app.services.runtime.executor import execute_text_run
 from app.services.runtime.manager import create_run
@@ -110,26 +112,54 @@ def test_mcp_failure_in_real_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPat
             async with sessions.begin() as db:
                 db.add_all([
                     Admin(id=1, username="mcp-owner", password="unused", status=1, is_deleted=0),
-                    UserTool(id=3, owner_id=1, name="context7", description="查询文档", kind="mcp", visibility="private", current_version=1, enabled=True),
-                    UserToolVersion(
-                        tool_id=3, version=1, content_hash="a" * 64, input_schema=SCHEMA, effect="read", recovery_policy="safe",
-                        requires_approval=False, verified=True,
-                        mcp_config={"transport": "streamable_http", "url": "https://mcp.example.com/mcp"},
-                        mcp_url="https://mcp.example.com/mcp", mcp_tool_name="query-docs",
+                    McpConnection(
+                        id=1,
+                        owner_id=1,
+                        name="context7",
+                        version=1,
+                        config={"transport": "streamable_http", "url": "https://mcp.example.com/mcp", "auth_type": "none", "headers": {}},
+                        enabled=True,
+                        approval_mode="never",
+                        share_credentials=False,
+                    ),
+                    McpConnectionTool(
+                        id=3,
+                        connection_id=1,
+                        remote_name="query-docs",
+                        description="查询文档",
+                        input_schema=SCHEMA,
+                        annotations={"readOnlyHint": True},
+                        effect="read",
+                        enabled=True,
                     ),
                 ])
                 run = await create_run(db, 1, input_text="查询文档")
-                db.add(RunTool(run_id=run.id, tool_id=3, tool_version=1, content_hash="a" * 64, requires_approval=False))
+                db.add(
+                    RunMcpTool(
+                        run_id=run.id,
+                        connection_id=1,
+                        connection_tool_id=3,
+                        remote_name="query-docs",
+                        display_name="context7 · query-docs",
+                        description="查询文档",
+                        input_schema=SCHEMA,
+                        annotations={"readOnlyHint": True},
+                        effect="read",
+                        requires_approval=False,
+                        approval_policy={"requires_approval": False},
+                    )
+                )
+            tool_name = mcp_model_tool_name(1, "query-docs")
             model = Model(responses=[
                 AIMessage(content="", tool_calls=[{
-                    "name": "user_tool_3_context7",
+                    "name": tool_name,
                     "args": {
                         "libraryId": "/old/library",
                     },
                     "id": "old-call",
                 }]),
                 AIMessage(content="", tool_calls=[{
-                    "name": "user_tool_3_context7",
+                    "name": tool_name,
                     "args": {
                         "libraryId": "/websites/fastapi_tiangolo",
                     },

@@ -25,9 +25,11 @@ from app.models.agent import AgentConfig
 from app.models.run import AgentRun
 from app.models.base import Base, shanghai_now
 from app.models.run import AgentRunEvent
+from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
 from app.models.skill import RunSkill, Skill, SkillVersion
 from app.models.skill import SkillScript
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
+from app.services.mcp.agent_binding import mcp_model_tool_name
 from app.services.runtime.execution_context import RunAuthorizationSnapshot, RunBudgets, RunContext
 from app.services.runtime.executor import AuthorizedToolsMiddleware
 from app.services.runtime.manager import claim_run, create_run
@@ -103,8 +105,6 @@ def test_tool_cache_policy_covers_readonly_script_skill_and_mcp_excludes_write(t
                         SkillVersion(skill_id=5, version=1, content_hash="1" * 64, files={"SKILL.md": "skill_ro_pkg"}, manifest=[]),
                         SkillScript(skill_id=5, package_hash="1" * 64, path="scripts/ro.py", tool_id=1, tool_version=1),
                         UserTool(id=1, owner_id=1, name="skill_ro", description="skill read", kind=ToolKind.SCRIPT, visibility=Visibility.PRIVATE, skill_id=5),
-                        UserTool(id=2, owner_id=1, name="mcp_ro", description="mcp read", kind=ToolKind.MCP, visibility=Visibility.PRIVATE),
-                        UserTool(id=3, owner_id=1, name="mcp_rw", description="mcp write", kind=ToolKind.MCP, visibility=Visibility.PRIVATE),
                         UserToolVersion(
                             tool_id=1,
                             version=1,
@@ -117,29 +117,35 @@ def test_tool_cache_policy_covers_readonly_script_skill_and_mcp_excludes_write(t
                             script_language="python",
                             source_code="print('{}')",
                         ),
-                        UserToolVersion(
-                            tool_id=2,
+                        McpConnection(
+                            id=1,
+                            owner_id=1,
+                            name="srv",
                             version=1,
-                            content_hash="2" * 64,
-                            input_schema={"type": "object", "properties": {"q": {"type": "string"}}},
-                            effect=ToolEffect.READ,
-                            requires_approval=False,
-                            verified=True,
-                            mcp_config={"transport": "streamable_http", "url": "https://example.com/mcp"},
-                            mcp_url="https://example.com/mcp",
-                            mcp_tool_name="read_item",
+                            config={"transport": "streamable_http", "url": "https://example.com/mcp", "auth_type": "none", "headers": {}},
+                            enabled=True,
+                            approval_mode="writes",
+                            share_credentials=False,
                         ),
-                        UserToolVersion(
-                            tool_id=3,
-                            version=1,
-                            content_hash="3" * 64,
+                        McpConnectionTool(
+                            id=2,
+                            connection_id=1,
+                            remote_name="read_item",
+                            description="mcp read",
+                            input_schema={"type": "object", "properties": {"q": {"type": "string"}}},
+                            annotations={"readOnlyHint": True},
+                            effect=ToolEffect.READ,
+                            enabled=True,
+                        ),
+                        McpConnectionTool(
+                            id=3,
+                            connection_id=1,
+                            remote_name="write_item",
+                            description="mcp write",
                             input_schema={"type": "object", "properties": {"id": {"type": "integer"}}},
+                            annotations={},
                             effect=ToolEffect.WRITE,
-                            requires_approval=True,
-                            verified=True,
-                            mcp_config={"transport": "streamable_http", "url": "https://example.com/mcp"},
-                            mcp_url="https://example.com/mcp",
-                            mcp_tool_name="write_item",
+                            enabled=True,
                         ),
                     ]
                 )
@@ -148,8 +154,30 @@ def test_tool_cache_policy_covers_readonly_script_skill_and_mcp_excludes_write(t
                     [
                         RunSkill(run_id=run.id, skill_id=5, skill_version=1),
                         RunTool(run_id=run.id, tool_id=1, tool_version=1, content_hash="1" * 64),
-                        RunTool(run_id=run.id, tool_id=2, tool_version=1, content_hash="2" * 64),
-                        RunTool(run_id=run.id, tool_id=3, tool_version=1, content_hash="3" * 64),
+                        RunMcpTool(
+                            run_id=run.id,
+                            connection_id=1,
+                            connection_tool_id=2,
+                            remote_name="read_item",
+                            display_name="srv · read_item",
+                            description="mcp read",
+                            input_schema={"type": "object", "properties": {"q": {"type": "string"}}},
+                            annotations={"readOnlyHint": True},
+                            effect=ToolEffect.READ,
+                            requires_approval=False,
+                        ),
+                        RunMcpTool(
+                            run_id=run.id,
+                            connection_id=1,
+                            connection_tool_id=3,
+                            remote_name="write_item",
+                            display_name="srv · write_item",
+                            description="mcp write",
+                            input_schema={"type": "object", "properties": {"id": {"type": "integer"}}},
+                            annotations={},
+                            effect=ToolEffect.WRITE,
+                            requires_approval=True,
+                        ),
                     ]
                 )
             async with sessions() as db:
@@ -159,8 +187,8 @@ def test_tool_cache_policy_covers_readonly_script_skill_and_mcp_excludes_write(t
                 mcp_specs = await McpToolSource().specs(db, run, context=ctx)
 
                 skill_spec = next(item for item in script_specs if item.tool_id == 1)
-                mcp_ro_spec = next(item for item in mcp_specs if item.tool_id == 2)
-                mcp_rw_spec = next(item for item in mcp_specs if item.tool_id == 3)
+                mcp_ro_spec = next(item for item in mcp_specs if item.name == mcp_model_tool_name(1, "read_item"))
+                mcp_rw_spec = next(item for item in mcp_specs if item.name == mcp_model_tool_name(1, "write_item"))
 
                 assert skill_spec.cache_policy is not None and skill_spec.cache_policy.namespace == ToolKind.SCRIPT.value
                 assert mcp_ro_spec.cache_policy is not None and mcp_ro_spec.cache_policy.namespace == ToolKind.MCP.value
@@ -234,18 +262,25 @@ def test_middleware_executes_single_auth_and_emits_unified_metrics(tmp_path: Pat
                     [
                         Admin(id=1, username="owner", password="x", role="user", update_time=shanghai_now()),
                         AgentConfig(id=1, owner_id=1, name="A1", default_model_id=1, version=1),
-                        UserTool(id=7, owner_id=1, name="lookup_snapshot", description="read", kind=ToolKind.MCP, visibility=Visibility.PRIVATE),
-                        UserToolVersion(
-                            tool_id=7,
+                        McpConnection(
+                            id=1,
+                            owner_id=1,
+                            name="srv",
                             version=1,
-                            content_hash="7" * 64,
+                            config={"transport": "streamable_http", "url": "https://example.com/mcp", "auth_type": "none", "headers": {}},
+                            enabled=True,
+                            approval_mode="writes",
+                            share_credentials=False,
+                        ),
+                        McpConnectionTool(
+                            id=7,
+                            connection_id=1,
+                            remote_name="lookup",
+                            description="read",
                             input_schema={"type": "object"},
+                            annotations={"readOnlyHint": True},
                             effect=ToolEffect.READ,
-                            requires_approval=False,
-                            verified=True,
-                            mcp_config={"transport": "streamable_http", "url": "https://example.com/mcp"},
-                            mcp_url="https://example.com/mcp",
-                            mcp_tool_name="lookup",
+                            enabled=True,
                         ),
                     ]
                 )

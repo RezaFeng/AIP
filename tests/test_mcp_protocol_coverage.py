@@ -29,16 +29,16 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import get_config
 from app.core.enums.run import RunEventType
-from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind
+from app.core.enums.tool import ToolEffect
 from app.models.auth import Admin
 from app.models.run import AgentRunEvent
 from app.models.base import Base
-from app.models.mcp import McpConnection
-from app.models.tool import RunTool, UserTool, UserToolVersion
+from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
 import app.services.mcp.tools as mcp_tools
+from app.services.mcp.agent_binding import mcp_model_tool_name
+from app.services.mcp.sync import sync_connection_tools
 from app.services.runtime.ag_ui_projection import load_projection
 from app.services.mcp.sdk_adapter import CancellableClientSession, ManagedMcpSession
-from app.services.mcp.sync import connection_preview
 from app.services.runtime.executor import execute_text_run
 from app.services.runtime.manager import create_run
 from app.services.tools.arguments import MCPReadToolError
@@ -54,7 +54,8 @@ def test_run_mcp_session_lease_removed_and_output_schema_persisted(tmp_path: Pat
     assert not hasattr(app_models, "RunMcpResource")
     with pytest.raises(ModuleNotFoundError):
         importlib.import_module("app.models.run_mcp_resource")
-    assert "output_schema" in UserToolVersion.__table__.columns
+    assert "output_schema" in McpConnectionTool.__table__.columns
+    assert "output_schema" in RunMcpTool.__table__.columns
 
     database = tmp_path / "087_098.db"
     environment = {
@@ -367,29 +368,14 @@ def test_mcp_output_schema_discovery_persistence_validation_and_delivery(tmp_pat
                 async with sessions.begin() as db:
                     db.add(Admin(id=1, username="sync-owner", password="unused", role="user", status=1, is_deleted=0))
                     conn_row = McpConnection(id=1, owner_id=1, name="c1", version=1, config=config, enabled=True, share_credentials=False)
-                    tool_row = UserTool(
-                        id=1, owner_id=1, name="check_order", description="d", kind=ToolKind.MCP, visibility="private", current_version=1, enabled=True
-                    )
-                    ver_row = UserToolVersion(
-                        tool_id=1,
-                        version=1,
-                        content_hash="a" * 64,
-                        input_schema=remote["input_schema"],
-                        output_schema=remote["output_schema"],
-                        effect=ToolEffect.READ,
-                        recovery_policy=RecoveryPolicy.SAFE,
-                        requires_approval=False,
-                        verified=True,
-                        mcp_connection_id=1,
-                        mcp_connection_version=1,
-                        mcp_config=config,
-                        mcp_tool_name="check_order",
-                    )
-                    db.add_all([conn_row, tool_row, ver_row])
+                    db.add(conn_row)
                     await db.flush()
+                    first_sync = await sync_connection_tools(db, conn_row, [remote])
+                    assert first_sync["added"] == 1
                     changed_remote = [{**remote, "output_schema": {**remote["output_schema"], "required": ["status"]}}]
-                    preview = await connection_preview(db, conn_row, changed_remote)
-                    assert "output_schema" in preview["items"][0]["changes"]
+                    second_sync = await sync_connection_tools(db, conn_row, changed_remote)
+                    assert second_sync["updated"] == 1
+                    assert second_sync["tools"][0]["output_schema"]["required"] == ["status"]
             finally:
                 await engine.dispose()
 
@@ -452,40 +438,40 @@ def test_mcp_progress_callback_throttles_sanitizes_emits_ag_ui_and_preserves_dea
                     db.add(Admin(id=1, username="prog-owner", password="unused", role="user", status=1, is_deleted=0))
                     db.add(McpConnection(id=1, owner_id=1, name="prog-conn", version=1, config=config, enabled=True, share_credentials=False))
                     db.add(
-                        UserTool(
+                        McpConnectionTool(
                             id=1,
-                            owner_id=1,
-                            name="long_job",
+                            connection_id=1,
+                            remote_name="long_job",
                             description="long job",
-                            kind=ToolKind.MCP,
-                            visibility="private",
-                            current_version=1,
+                            input_schema=remote["input_schema"],
+                            output_schema=remote.get("output_schema"),
+                            annotations={"readOnlyHint": True},
+                            effect=ToolEffect.READ,
                             enabled=True,
                         )
                     )
+                    run_fast = await create_run(db, 1, input_text="fast")
                     db.add(
-                        UserToolVersion(
-                            tool_id=1,
-                            version=1,
-                            content_hash="b" * 64,
+                        RunMcpTool(
+                            run_id=run_fast.id,
+                            connection_id=1,
+                            connection_tool_id=1,
+                            remote_name="long_job",
+                            display_name="prog-conn · long_job",
+                            description="long job",
                             input_schema=remote["input_schema"],
                             output_schema=remote.get("output_schema"),
+                            annotations={"readOnlyHint": True},
                             effect=ToolEffect.READ,
-                            recovery_policy=RecoveryPolicy.SAFE,
                             requires_approval=False,
-                            verified=True,
-                            mcp_connection_id=1,
-                            mcp_connection_version=1,
-                            mcp_config=config,
-                            mcp_tool_name="long_job",
+                            approval_policy={"requires_approval": False},
                         )
                     )
-                    run_fast = await create_run(db, 1, input_text="fast")
-                    db.add(RunTool(run_id=run_fast.id, tool_id=1, tool_version=1, content_hash="b" * 64, requires_approval=False))
 
+                long_job_name = mcp_model_tool_name(1, "long_job")
                 model_fast = ProgressModel(
                     responses=[
-                        AIMessage(content="", tool_calls=[{"id": "call-fast", "name": "user_tool_1_long_job", "args": {"mode": "fast"}}]),
+                        AIMessage(content="", tool_calls=[{"id": "call-fast", "name": long_job_name, "args": {"mode": "fast"}}]),
                         AIMessage(content="ok"),
                     ]
                 )
@@ -518,7 +504,7 @@ def test_mcp_progress_callback_throttles_sanitizes_emits_ag_ui_and_preserves_dea
                     ]
                     assert progress_frames
                     assert progress_frames[0]["value"]["toolCallId"] == events[0].tool_call_id
-                    assert progress_frames[0]["value"]["toolName"] == "user_tool_1_long_job"
+                    assert progress_frames[0]["value"]["toolName"] == long_job_name
 
                 with pytest.raises(TimeoutError):
                     monkeypatch.setattr(get_config(), "MCP_CALL_TIMEOUT_SECONDS", 0.3)

@@ -21,7 +21,7 @@ from app.services.mcp.policy import mcp_approval_policy
 
 def mcp_model_tool_name(connection_id: int, remote_name: str) -> str:
     prefix = f"mcp_{connection_id}_"
-    sanitized = re.sub(r"[^a-zA-Z0-9_-]+", "_", remote_name).strip("_") or "tool"
+    sanitized = re.sub(r"[^a-z0-9_]+", "_", remote_name.lower()).strip("_") or "tool"
     candidate = f"{prefix}{sanitized}"
     if sanitized == remote_name and len(candidate) <= 64:
         return candidate

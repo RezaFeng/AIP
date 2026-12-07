@@ -1,10 +1,3 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-11-23 10:00:00
-# @Author  : yangyuexiong
-# @File    : test_mcp_execution_policy.py
-
-"""验证 MCP 执行许可独立于恢复能力，结果未知不自动重放。"""
-
 import asyncio
 import hashlib
 import json
@@ -16,41 +9,31 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.main import app  # noqa: F401
 from app.models.auth import Admin
 from app.models.base import Base
-from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
+from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
+from app.models.tool import ToolInvocation
+from app.services.mcp.agent_binding import mcp_model_tool_name
 from app.services.runtime.executor import execute_text_run
 from app.services.runtime.interrupts import resolve_interrupt
 from app.services.runtime.manager import create_run
 from app.services.runtime.worker_tools import make_worker_tool_resolver
+from app.services.tools.delivery import ToolNotSentError
 
 
 class TicketModel(FakeMessagesListChatModel):
-    """通过真实运行图申请创建工单，不请求模型供应商。"""
-
     def bind_tools(self, tools, *, tool_choice=None, **kwargs):
-        """保留正式工具及审批链路，返回固定模型消息。"""
         return self
 
 
 @pytest.mark.parametrize("outcome", ["success", "response_lost", "not_sent", "prior_unknown"])
-@pytest.mark.parametrize("recovery", ["manual", "idempotent"])
-def test_approved_write_executes_once_and_keeps_delivery_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str, recovery: str) -> None:
-    """无幂等参数的写工具批准后调用一次，响应丢失时记录未知且不补做。"""
+def test_approved_write_executes_once_and_keeps_delivery_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
     calls = []
 
     async def invoke(url, name, arguments, token, timeout, expected_schema, **kwargs):
-        """在远端副作用发生的位置计数，模拟成功或返回前断线。"""
         assert name == "create_ticket"
-        assert arguments["title"] == "修复登录问题"
-        if recovery == "manual":
-            assert set(arguments) == {"title"}, "普通写不得注入未声明的幂等参数"
-        else:
-            assert set(arguments) == {"title", "request_id"} and arguments["request_id"]
+        assert arguments == {"title": "修复登录问题"}
         if outcome == "not_sent":
-            from app.services.tools.delivery import ToolNotSentError
-
             raise ToolNotSentError("业务调用尚未发送")
         calls.append(dict(arguments))
         if outcome == "response_lost":
@@ -60,9 +43,14 @@ def test_approved_write_executes_once_and_keeps_delivery_state(tmp_path: Path, m
     monkeypatch.setattr("app.services.mcp.provider.invoke_mcp_tool", invoke)
 
     async def exercise() -> None:
-        """创建隔离数据库，经过申请审批、批准和检查点恢复执行。"""
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'mcp-write.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
+        schema = {
+            "type": "object",
+            "properties": {"title": {"type": "string"}},
+            "required": ["title"],
+            "additionalProperties": False,
+        }
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
@@ -70,65 +58,56 @@ def test_approved_write_executes_once_and_keeps_delivery_state(tmp_path: Path, m
                 db.add_all(
                     [
                         Admin(id=1, username="ticket-owner", password="unused", role="user", status=1, is_deleted=0),
-                        UserTool(
-                            id=3,
+                        McpConnection(
+                            id=1,
                             owner_id=1,
-                            name="create_ticket",
-                            description="创建一张工单",
-                            kind="mcp",
-                            visibility="private",
-                            enabled=True,
-                            current_version=1,
-                        ),
-                        UserToolVersion(
-                            tool_id=3,
+                            name="tickets",
                             version=1,
-                            content_hash="a" * 64,
-                            input_schema={
-                                "type": "object",
-                                "properties": {
-                                    "title": {
-                                        "type": "string",
-                                    },
-                                },
-                                "required": ["title"],
-                                "additionalProperties": False,
-                            },
-                            effect="write",
-                            recovery_policy=recovery,
-                            idempotency_key_field="request_id" if recovery == "idempotent" else None,
-                            requires_approval=True,
+                            config={"transport": "streamable_http", "url": "https://mcp.example.com/mcp", "auth_type": "none", "headers": {}},
+                            enabled=True,
                             approval_mode="always",
-                            verified=True,
-                            write_contract_verified=recovery == "idempotent",
-                            mcp_config={"transport": "streamable_http", "url": "https://mcp.example.com/mcp"},
-                            mcp_url="https://mcp.example.com/mcp",
-                            mcp_tool_name="create_ticket",
+                            share_credentials=False,
                         ),
-                    ],
+                        McpConnectionTool(
+                            id=3,
+                            connection_id=1,
+                            remote_name="create_ticket",
+                            description="创建一张工单",
+                            input_schema=schema,
+                            annotations={},
+                            effect="write",
+                            enabled=True,
+                        ),
+                    ]
                 )
-                if recovery == "idempotent":
-                    version = next(item for item in db.new if isinstance(item, UserToolVersion))
-                    version.input_schema["properties"]["request_id"] = {
-                        "type": "string",
-                    }
-                    version.input_schema["required"].append("request_id")
                 run = await create_run(db, 1, input_text="创建一张登录问题工单")
-                db.add(RunTool(run_id=run.id, tool_id=3, tool_version=1, content_hash="a" * 64, requires_approval=True))
+                db.add(
+                    RunMcpTool(
+                        run_id=run.id,
+                        connection_id=1,
+                        connection_tool_id=3,
+                        remote_name="create_ticket",
+                        display_name="tickets · create_ticket",
+                        description="创建一张工单",
+                        input_schema=schema,
+                        annotations={},
+                        effect="write",
+                        requires_approval=True,
+                        approval_policy={"mode": "always", "requires_approval": True},
+                    )
+                )
                 if outcome == "prior_unknown":
-                    arguments = {
-                        "title": "修复登录问题",
-                    }
+                    arguments = {"title": "修复登录问题"}
                     db.add(
                         ToolInvocation(
                             run_id=run.id,
                             call_id="previous-unknown-operation",
-                            tool_id=3,
-                            tool_version=1,
+                            mcp_connection_id=1,
+                            mcp_tool_name="create_ticket",
                             state="unknown",
                             arguments_hash=hashlib.sha256(json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest(),
                             failure_code="external_result_unknown",
-                        ),
+                        )
                     )
             model = TicketModel(
                 responses=[
@@ -136,16 +115,14 @@ def test_approved_write_executes_once_and_keeps_delivery_state(tmp_path: Path, m
                         content="",
                         tool_calls=[
                             {
-                                "name": "user_tool_3_create_ticket",
-                                "args": {
-                                    "title": "修复登录问题",
-                                },
+                                "name": mcp_model_tool_name(1, "create_ticket"),
+                                "args": {"title": "修复登录问题"},
                                 "id": "create-one-ticket",
-                            },
+                            }
                         ],
                     ),
                     AIMessage(content="已创建工单 T-1"),
-                ],
+                ]
             )
             options = {
                 "resolve_tools": make_worker_tool_resolver(sessions),
@@ -158,7 +135,7 @@ def test_approved_write_executes_once_and_keeps_delivery_state(tmp_path: Path, m
             async with sessions.begin() as db:
                 await resolve_interrupt(db, run.id, 1, "approve")
             result = await execute_text_run(sessions, run.id, model, tmp_path / "checkpoints.db", resume=True, **options)
-            assert len(calls) == (0 if outcome in ("not_sent", "prior_unknown") else 1), "批准后的 MCP 写操作未执行，或被重复执行"
+            assert len(calls) == (0 if outcome in ("not_sent", "prior_unknown") else 1)
             async with sessions() as db:
                 invocations = (await db.scalars(select(ToolInvocation).where(ToolInvocation.run_id == run.id))).all()
                 assert len(invocations) == 1

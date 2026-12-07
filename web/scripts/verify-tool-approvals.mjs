@@ -9,27 +9,28 @@ try {
     const context = await browser.newContext({ viewport: { width, height: 1000 }, reducedMotion: "reduce" });
     await context.addInitScript(() => sessionStorage.setItem("yp.access_token", "fixture-token"));
     const page = await context.newPage();
-    const errors = [], unexpected = [], saved = [];
+    const errors = [], unexpected = [], saved = [], connSaves = [];
     const items = [];
+    let connections = [{ id: 1, name: "共享文档服务", transport: "streamable_http", version: 1, url: "http://fixture.invalid/mcp", enabled: true, approval_mode: "writes", args: [], tools: [] }];
     page.on("pageerror", error => errors.push(error.message));
     await page.route("**/api/v1/**", async route => {
       const req = route.request(), path = new URL(req.url()).pathname, method = req.method();
       const send = data => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ code: 200, message: "操作成功", data }) });
       if (path === "/api/v1/auth/me") return send({ id: 1, username: "tester", role: "admin" });
       if (path === "/api/v1/tools/catalog") return send({ builtin: [], user_tools: items });
-      if (path === "/api/v1/mcp-connections") return send([{ id: 1, name: "共享文档服务", transport: "streamable_http", version: 1, enabled: true, approval_mode: "writes" }]);
+      if (path === "/api/v1/mcp-connections" && method === "GET") return send(connections);
       if (path === "/api/v1/mcp-connections/stdio-profiles") return send([]);
-      if (path === "/api/v1/mcp-connections/1/discover") return send(["lookup", "lookup_alt"].map(name => ({ name, description: "查询", input_schema: { type: "object" }, read_only: true })));
+      if (path === "/api/v1/mcp-connections/1" && method === "PUT") {
+        const body = req.postDataJSON();
+        connSaves.push(body);
+        connections = [{ ...connections[0], ...body, version: connections[0].version + 1 }];
+        return send(connections[0]);
+      }
       if (path === "/api/v1/tools" && method === "POST") {
         const draft = req.postDataJSON();
         saved.push(draft);
         const id = items.length + 1;
         const item = { ...draft, id, name: `tool_fixture_${id}`, model_name: `user_tool_${id}_tool_fixture_${id}`, owner_id: 1, current_version: 1, verified: true, enabled: true };
-        if (item.kind === "mcp") {
-          item.effect = "read"; item.effect_source = "remote_read";
-          item.requires_approval = item.approval_mode === "always";
-          item.callability = { status: item.requires_approval ? "approval_required" : "direct", message: item.requires_approval ? "审批后可调用" : "可直接调用", reason: null, action: null, policy: null };
-        }
         items.push(item);
         return send(item);
       }
@@ -42,73 +43,32 @@ try {
           assert.equal(changes.expected_version, items[index].current_version);
           saved.push(changes);
           items[index] = { ...items[index], ...changes, current_version: items[index].current_version + 1 };
-          if (items[index].kind === "mcp") {
-            items[index].requires_approval = items[index].approval_mode === "always";
-            items[index].callability = { status: items[index].requires_approval ? "approval_required" : "direct", message: items[index].requires_approval ? "审批后可调用" : "可直接调用", reason: null, action: null, policy: null };
-          }
           return send(items[index]);
         }
       }
       unexpected.push(`${method} ${path}`);
       return route.fulfill({ status: 404, body: "unexpected fixture request" });
     });
-    await page.goto(`${base}/tools`);
+
+    await page.goto(`${base}/mcp-connections`);
+    await page.getByRole("button", { name: "编辑连接", exact: true }).click();
+    const connDrawer = page.getByRole("dialog", { name: "编辑 MCP 连接", exact: true });
+    const approvalSelect = connDrawer.getByRole("combobox", { name: "连接默认审批策略", exact: true });
+    await connDrawer.locator(".ant-select").filter({ has: approvalSelect }).click();
+    await page.locator(".ant-select-dropdown:visible .ant-select-item-option-content").getByText("每次调用均审批", { exact: true }).click();
+    await connDrawer.getByRole("button", { name: "保存连接", exact: true }).click();
+    await connDrawer.waitFor({ state: "hidden" });
+    assert.equal(connSaves.at(-1).approval_mode, "always");
+
+    await page.getByRole("tab", { name: "工具列表", exact: true }).click();
     const toggle = page.getByRole("switch", { name: "调用前需要审批", exact: true });
     const drawer = page.locator(".ant-drawer-open");
-    const save = async () => {
-      await drawer.getByRole("button", { name: /保\s*存|确认发布/ }).click();
-      await drawer.waitFor({ state: "hidden" });
-    };
-    const approvalSelect = page.getByRole("combobox", { name: "工具审批策略", exact: true });
-    const choosePolicy = async label => {
-      await drawer.locator(".ant-select").filter({ has: approvalSelect }).click();
-      await page.locator(".ant-select-dropdown:visible .ant-select-item-option-content").getByText(label, { exact: true }).click();
-    };
-    await page.getByRole("tab", { name: "MCP 连接", exact: true }).click();
-    await page.getByRole("button", { name: "测试连接并发现工具", exact: true }).click();
-    for (const requiresApproval of [false, true]) {
-      await page.getByRole("button", { name: "发布为工具", exact: true }).first().click();
-      await approvalSelect.waitFor();
-      assert.equal(await toggle.count(), 0, "MCP 使用分层策略而非免审批开关");
-      await page.getByLabel("显示名称", { exact: true }).fill(requiresApproval ? "confirmed_lookup" : "direct_lookup");
-      await page.getByLabel("用途", { exact: true }).fill("读取公开资料");
-      await drawer.getByText(`MCP 连接：共享文档服务，远端函数：${requiresApproval ? "lookup_alt" : "lookup"}`, { exact: true }).waitFor();
-      if (requiresApproval) await choosePolicy("每次调用均审批");
-      await approvalSelect.scrollIntoViewIfNeeded();
-      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
-      await page.screenshot({ path: screenshotPath(`web-tool-approval-${requiresApproval}-${width}.png`), animations: "disabled" });
-      await save();
-      assert.equal(saved.at(-1).approval_mode, requiresApproval ? "always" : "inherit", "保存显式审批覆盖或继承");
-      assert.equal(saved.at(-1).requires_approval, undefined, "避免新旧审批字段冲突");
-      assert.equal(saved.at(-1).mcp_connection_id, 1);
-      assert.equal(saved.at(-1).mcp_url, undefined);
-      await page.getByRole("button", { name: "查看工具", exact: true }).nth(requiresApproval ? 1 : 0).waitFor();
-    }
-    await page.getByRole("tab", { name: "工具列表", exact: true }).click();
-    const edit = async index => {
-      const buttons = width < 768 ? page.locator(".resource-mobile-list").getByRole("button", { name: "编辑", exact: true }) : page.getByRole("button", { name: "编辑", exact: true });
-      await buttons.nth(index).click();
-      await approvalSelect.waitFor();
-    };
-    await edit(1);
-    await drawer.getByText("每次调用均审批", { exact: true }).waitFor();
-    await page.getByLabel("用途", { exact: true }).fill("更新用途并保留审批");
-    await save();
-    assert.equal(saved.at(-1).approval_mode, "always");
-    await edit(1);
-    await choosePolicy("写入和未知操作需审批");
-    await save();
-    assert.equal(saved.at(-1).approval_mode, "writes");
-    await edit(1);
-    await drawer.getByText("写入和未知操作需审批", { exact: true }).waitFor();
-    await drawer.getByRole("button", { name: "Close", exact: true }).click();
-    await drawer.waitFor({ state: "hidden" });
     await page.getByRole("button", { name: "新建脚本工具", exact: true }).click();
-    assert.equal(await toggle.getAttribute("aria-checked"), "false", "新脚本工具默认关闭单工具审批");
-    await drawer.getByText(/保存后下一轮对话生效/).waitFor();
+    assert.equal(await toggle.getAttribute("aria-checked"), "false");
     await page.getByLabel("显示名称", { exact: true }).fill("script_approval");
-    await page.getByLabel("用途", { exact: true }).fill("验证脚本兼容审批开关");
+    await page.getByLabel("用途", { exact: true }).fill("验证脚本审批开关");
     await toggle.click();
+    await page.screenshot({ path: screenshotPath(`web-tool-approval-${width}.png`), animations: "disabled" });
     await Promise.all([
       page.waitForResponse(response => response.url().endsWith("/api/v1/tools") && response.request().method() === "POST"),
       drawer.getByRole("button", { name: /保\s*存/ }).click(),
@@ -119,6 +79,6 @@ try {
     assert.deepEqual(errors, []);
     assert.deepEqual(unexpected, []);
     await context.close();
-    console.log(`${width}px：MCP 默认继承、显式审批、编辑保留与覆盖及脚本兼容保存请求通过`);
   }
+  console.log("MCP 连接审批策略与脚本审批开关浏览器回归通过");
 } finally { await browser.close(); }

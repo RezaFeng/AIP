@@ -41,8 +41,8 @@ const shared = {
   enabled: true,
   owner_id: 7,
 };
-const toolOptions = Array.from({ length: 20 }, (_, index) => ({ id: 31 + index, owner_id: 1, name: `tool_${index}`, display_name: index === 0 ? "天气查询 Weather" : `批量工具 ${index}`, model_name: `user_tool_${31 + index}_tool_${index}`, description: index === 0 ? "查询实时天气" : "批量绑定验证", kind: "mcp", visibility: "private", enabled: true, current_version: 1, callability: { status: index % 2 ? "approval_required" : "direct", message: index % 2 ? "审批后可调用" : "可直接调用", reason: null, action: null, policy: null } }));
-const blockedTool = { ...toolOptions[0], id: 91, name: "blocked_tool", display_name: "凭据已撤销工具", callability: { status: "blocked", reason: "credentials_revoked", message: "此工具版本的凭据已撤销", action: "替换凭据并重新发布工具", policy: null } };
+const toolOptions = Array.from({ length: 20 }, (_, index) => ({ id: 31 + index, owner_id: 1, name: `tool_${index}`, display_name: index === 0 ? "天气查询 Weather" : `批量工具 ${index}`, model_name: `user_tool_${31 + index}_tool_${index}`, description: index === 0 ? "查询实时天气" : "批量绑定验证", kind: "script", visibility: "private", enabled: true, current_version: 1, callability: { status: index % 2 ? "approval_required" : "direct", message: index % 2 ? "审批后可调用" : "可直接调用", reason: null, action: null, policy: null } }));
+const blockedTool = { ...toolOptions[0], id: 91, name: "blocked_tool", display_name: "已停用工具", callability: { status: "blocked", reason: "disabled", message: "此工具已停用", action: "启用工具后可调用", policy: null } };
 const models = [{ id: 1, display_name: "主要模型", context_window: 8192 }];
 const envelope = (data) => ({ code: 200, message: "操作成功", data });
 

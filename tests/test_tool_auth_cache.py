@@ -17,21 +17,22 @@ from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums.common import Visibility
-from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind
 from app.core.enums.mcp import SessionApprovalMode
-from app.models.auth import Admin
+from app.core.enums.tool import ToolEffect, ToolKind
 from app.models.agent import AgentConfig
+from app.models.auth import Admin
+from app.models.base import Base
+from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
 from app.models.run import AgentRun
 from app.models.session import AgentSession
-from app.models.base import Base
-from app.models.mcp import McpConnection
 from app.models.tool import RunTool, UserTool, UserToolVersion
+from app.services.mcp.agent_binding import mcp_model_tool_name
 from app.services.runtime.execution_context import RunAuthorizationSnapshot, RunBudgets, RunContext
 from app.services.runtime.executor import AuthorizedToolsMiddleware
 from app.services.runtime.manager import claim_run, create_run
-from app.services.sessions.approval import allowed_session_tools, is_session_tool_allowed
-from app.services.tools.registry import get_tool_spec
 from app.services.runtime.worker_tools import make_worker_tool_resolver
+from app.services.sessions.approval import allowed_session_tools, is_session_mcp_tool_allowed
+from app.services.tools.registry import get_tool_spec
 
 
 @contextlib.contextmanager
@@ -96,7 +97,6 @@ async def _seed_script_tools(sessions, count: int) -> tuple[object, list[tuple[U
                 environment_image=f"sha256:{'0' * 64}",
                 input_schema={"type": "object", "properties": {}, "additionalProperties": False},
                 effect=ToolEffect.READ,
-                recovery_policy=RecoveryPolicy.SAFE,
                 requires_approval=False,
                 verified=True,
                 is_deleted=0,
@@ -185,8 +185,6 @@ def test_tool_call_reuses_verified_snapshot_without_full_catalog_or_duplicate_lo
 
 
 def test_single_tool_session_approval_check_avoids_full_run_tool_scan(tmp_path: Path) -> None:
-    """is_session_tool_allowed 只针对当前工具复核放行，不扫描 yp_run_tool 并在撤销后立即生效。"""
-
     async def exercise() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'session-check.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -222,64 +220,45 @@ def test_single_tool_session_approval_check_avoids_full_run_tool_scan(tmp_path: 
                     agent_max_output_tokens=1024,
                     input_text="run",
                 )
-                tools: list[tuple[UserTool, UserToolVersion]] = []
+                run_rows: list[RunMcpTool] = []
                 for idx in range(1, 5):
-                    tool = UserTool(
-                        owner_id=1,
-                        name=f"mcp_{idx}",
-                        display_name=f"MCP工具{idx}",
+                    conn_tool = McpConnectionTool(
+                        connection_id=conn_row.id,
+                        remote_name=f"remote_{idx}",
                         description="d",
-                        kind=ToolKind.MCP,
-                        visibility=Visibility.PRIVATE,
-                        enabled=True,
-                        current_version=1,
-                        status=1,
-                        is_deleted=0,
-                    )
-                    db.add(tool)
-                    await db.flush()
-                    version = UserToolVersion(
-                        tool_id=tool.id,
-                        version=1,
-                        content_hash=str(idx) * 64,
-                        mcp_connection_id=conn_row.id,
-                        mcp_connection_version=1,
-                        mcp_tool_name=f"remote_{idx}",
                         input_schema={"type": "object", "properties": {}, "additionalProperties": False},
                         effect=ToolEffect.WRITE,
-                        recovery_policy=RecoveryPolicy.IDEMPOTENT,
-                        idempotency_key_field="req_id",
-                        write_contract_verified=True,
-                        requires_approval=False,
-                        verified=True,
+                        enabled=True,
                         is_deleted=0,
                         status=1,
                     )
-                    db.add(version)
-                    db.add(
-                        RunTool(
-                            run_id=run.id,
-                            tool_id=tool.id,
-                            tool_version=1,
-                            mcp_connection_id=conn_row.id,
-                            content_hash=str(idx) * 64,
-                            requires_approval=False,
-                            is_deleted=0,
-                            status=1,
-                        ),
+                    db.add(conn_tool)
+                    await db.flush()
+                    run_row = RunMcpTool(
+                        run_id=run.id,
+                        connection_id=conn_row.id,
+                        connection_tool_id=conn_tool.id,
+                        remote_name=conn_tool.remote_name,
+                        display_name=f"MCP工具{idx}",
+                        description=conn_tool.description,
+                        input_schema=conn_tool.input_schema,
+                        effect=ToolEffect.WRITE,
+                        requires_approval=True,
+                        approval_policy={"source": "connection", "mode": "always"},
+                        is_deleted=0,
+                        status=1,
                     )
-                    tools.append((tool, version))
+                    db.add(run_row)
+                    run_rows.append(run_row)
                 sess.approval_policy = {
                     "mode": SessionApprovalMode.ALLOW_TOOLS,
                     "tools": [
                         {
-                            "tool_id": tools[0][0].id,
-                            "tool_version": 1,
-                            "content_hash": tools[0][1].content_hash,
-                            "policy_version": 1,
                             "connection_id": conn_row.id,
-                            "connection_version": 1,
-                            "name": tools[0][0].display_name,
+                            "remote_name": run_rows[0].remote_name,
+                            "connection_tool_id": run_rows[0].connection_tool_id,
+                            "connection_version": conn_row.version,
+                            "name": run_rows[0].display_name,
                         },
                     ],
                 }
@@ -287,22 +266,23 @@ def test_single_tool_session_approval_check_avoids_full_run_tool_scan(tmp_path: 
 
             async with sessions() as db:
                 current_run = await db.get(AgentRun, run.id)
-                t1, v1 = tools[0]
-                t2, v2 = tools[1]
+                current_conn = await db.get(McpConnection, conn_row.id)
+                r1, r2 = run_rows[0], run_rows[1]
                 with _capture_sql(engine) as sqls:
-                    assert await is_session_tool_allowed(db, current_run, t1, v1) is True
-                    assert await is_session_tool_allowed(db, current_run, t2, v2) is False
-                assert all("yp_run_tool" not in sql for sql in sqls)
+                    assert await is_session_mcp_tool_allowed(db, current_run, r1, current_conn) is True
+                    assert await is_session_mcp_tool_allowed(db, current_run, r2, current_conn) is False
+                assert all("yp_run_mcp_tool" not in sql for sql in sqls)
 
                 allowed_map = await allowed_session_tools(db, current_run)
-                assert list(allowed_map) == [f"user_tool_{t1.id}_mcp_1"]
+                assert list(allowed_map) == [mcp_model_tool_name(conn_row.id, r1.remote_name)]
 
             async with sessions.begin() as db:
                 current_sess = await db.get(AgentSession, "sess-mcp")
                 current_sess.archived = True
             async with sessions() as db:
                 current_run = await db.get(AgentRun, run.id)
-                assert await is_session_tool_allowed(db, current_run, tools[0][0], tools[0][1]) is False
+                current_conn = await db.get(McpConnection, conn_row.id)
+                assert await is_session_mcp_tool_allowed(db, current_run, run_rows[0], current_conn) is False
         finally:
             await engine.dispose()
 

@@ -19,14 +19,11 @@ from langchain_core.messages import AIMessageChunk
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.enums.common import Visibility
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.run import RunModelFailureReason, RunCallKind, RunEventType, RunState
-from app.core.enums.tool import ToolKind
 from app.models.auth import Admin
 from app.models.run import AgentRunEvent
 from app.models.base import Base, shanghai_now
-from app.models.tool import RunTool, UserTool
 from app.services.providers.model_stream import ReasoningChatOpenAI, public_reasoning_text
 from app.services.runtime.calls import load_run_calls
 from app.services.runtime.executor import _stream_model_text
@@ -216,12 +213,24 @@ def test_call_timing_mcp_and_missing_usage(tmp_path: Path) -> None:
                 run.create_time = origin
                 run.update_time = origin + timedelta(hours=1)
                 run.state = RunState.COMPLETED
-                tool = UserTool(id=1, owner_id=1, name="lookup", description="检索", kind=ToolKind.MCP, visibility=Visibility.PRIVATE)
-                db.add_all([tool, RunTool(run_id=run.id, tool_id=1, tool_version=1, content_hash="x" * 64)])
+                from app.models.mcp import RunMcpTool
+
+                db.add(
+                    RunMcpTool(
+                        run_id=run.id,
+                        connection_id=1,
+                        remote_name="lookup",
+                        display_name="srv · lookup",
+                        description="检索",
+                        input_schema={"type": "object"},
+                        annotations={},
+                        effect="read",
+                    )
+                )
                 call_id = str(uuid4())
                 rows = [
-                    (RunEventType.TOOL_STARTED, "user_tool_1_lookup", call_id, 1),
-                    (RunEventType.TOOL_COMPLETED, "user_tool_1_lookup", call_id, 3.5),
+                    (RunEventType.TOOL_STARTED, "mcp_1_lookup", call_id, 1),
+                    (RunEventType.TOOL_COMPLETED, "mcp_1_lookup", call_id, 3.5),
                     (RunEventType.TOOL_FAILED, "skill:report@v1", str(uuid4()), 4),
                     (RunEventType.STATE, None, None, 10),
                 ]

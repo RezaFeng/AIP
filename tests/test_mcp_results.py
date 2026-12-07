@@ -28,7 +28,9 @@ from app.main import app
 from app.models.auth import Admin
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
-from app.models.tool import RunTool, UserTool, UserToolVersion, ToolInvocation
+from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
+from app.models.tool import ToolInvocation
+from app.services.mcp.agent_binding import mcp_model_tool_name
 import app.services.mcp.tools as mcp_tools
 from app.services.mcp.results import deliver_mcp_result, redact_result
 from app.core.credentials import encrypt_credentials
@@ -303,25 +305,45 @@ def test_formal_worker_large_write_success_or_unknown_without_replay(tmp_path, m
             remote = (await mcp_tools.discover_mcp_tools({"transport": "streamable_http", "url": url}))[0]
             async with sessions.begin() as db:
                 db.add(
-                    UserTool(id=9, owner_id=1, name="large_write", description="创建订单", kind="mcp", visibility="private", enabled=True, current_version=1)
+                    McpConnection(
+                        id=1,
+                        owner_id=1,
+                        name="orders",
+                        version=1,
+                        config={"transport": "streamable_http", "url": url, "auth_type": "none", "headers": {}},
+                        enabled=True,
+                        approval_mode="writes",
+                        share_credentials=False,
+                    )
                 )
                 db.add(
-                    UserToolVersion(
-                        tool_id=9,
-                        version=1,
-                        content_hash="9" * 64,
+                    McpConnectionTool(
+                        id=9,
+                        connection_id=1,
+                        remote_name="create_orders",
+                        description="创建订单",
                         input_schema=remote["input_schema"],
+                        annotations={},
                         effect="write",
-                        recovery_policy="manual",
-                        requires_approval=True,
-                        verified=True,
-                        mcp_config={"transport": "streamable_http", "url": url},
-                        mcp_url=url,
-                        mcp_tool_name="create_orders",
+                        enabled=True,
                     )
                 )
                 run = await create_run(db, 1, input_text="创建一次订单并说明结果", tool_timeout_seconds=1 if mode == "delivery_timeout" else 120)
-                db.add(RunTool(run_id=run.id, tool_id=9, tool_version=1, content_hash="9" * 64, requires_approval=True))
+                db.add(
+                    RunMcpTool(
+                        run_id=run.id,
+                        connection_id=1,
+                        connection_tool_id=9,
+                        remote_name="create_orders",
+                        display_name="orders · create_orders",
+                        description="创建订单",
+                        input_schema=remote["input_schema"],
+                        annotations={},
+                        effect="write",
+                        requires_approval=True,
+                        approval_policy={"mode": "writes", "requires_approval": True},
+                    )
+                )
             if mode == "transport_limit":
                 monkeypatch.setattr(get_config(), "MCP_RESPONSE_MAX_BYTES", 8192)
             model = Model(
@@ -330,7 +352,7 @@ def test_formal_worker_large_write_success_or_unknown_without_replay(tmp_path, m
                         content="",
                         tool_calls=[
                             {
-                                "name": "user_tool_9_large_write",
+                                "name": mcp_model_tool_name(1, "create_orders"),
                                 "args": {},
                                 "id": "once",
                             }

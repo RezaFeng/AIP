@@ -164,6 +164,22 @@ def mcp_tool_callability(
     require_all: bool = False,
     settings: McpSettings | None = None,
 ) -> dict:
+    if connection.is_deleted not in (0, None) or connection.status not in (1, None) or not connection.enabled:
+        return {
+            "status": ToolCallability.BLOCKED,
+            "reason": ToolBlockReason.DISABLED,
+            "message": "MCP 连接已停用",
+            "action": "请所有者启用连接",
+            "policy": None,
+        }
+    if tool.is_deleted not in (0, None) or not tool.enabled:
+        return {
+            "status": ToolCallability.BLOCKED,
+            "reason": ToolBlockReason.DISABLED,
+            "message": "工具已下线或停用",
+            "action": "请重新同步连接工具",
+            "policy": None,
+        }
     policy = mcp_approval_policy(
         connection,
         effect=tool.effect,

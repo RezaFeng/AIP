@@ -16,14 +16,13 @@ from sqlalchemy import select
 
 from app.api.v1 import ag_ui as endpoint
 from app.core.config import get_config
-from app.core.enums.common import Visibility
+from app.core.enums.mcp import McpSelectionMode, McpTransport, SessionApprovalMode, SessionApprovalScope
 from app.core.enums.run import InterruptDecision, InterruptState, RunCallFailure, RunEventType, RunState
-from app.core.enums.tool import RecoveryPolicy, ToolApprovalMode, ToolEffect, ToolEffectSource, ToolInvocationState, ToolKind
-from app.core.enums.mcp import McpTransport, SessionApprovalScope, SessionApprovalMode
-from app.models.run import AgentRun
-from app.models.run import AgentRunEvent
-from app.models.mcp import McpConnection
-from app.models.tool import AgentTool, ToolInvocation, UserTool, UserToolVersion
+from app.core.enums.tool import ToolApprovalMode, ToolEffect, ToolInvocationState
+from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool
+from app.models.run import AgentRun, AgentRunEvent
+from app.models.tool import ToolInvocation
+from app.services.mcp.agent_binding import mcp_model_tool_name
 from app.services.runtime.executor import execute_text_run
 from app.services.runtime.interrupts import resolve_interrupt
 from app.services.sessions.approval import allowed_session_tools
@@ -43,7 +42,6 @@ class ConversationModel(FakeMessagesListChatModel):
 
 
 async def add_tools(sessions, mode=ToolApprovalMode.ALWAYS, owner_id=1):
-    """为会话关联两个已验证、无幂等字段的 MCP 写工具。"""
     async with sessions.begin() as db:
         db.add(
             McpConnection(
@@ -53,48 +51,37 @@ async def add_tools(sessions, mode=ToolApprovalMode.ALWAYS, owner_id=1):
                 config={
                     "transport": McpTransport.STREAMABLE_HTTP,
                     "url": "https://mcp.invalid/mcp",
+                    "auth_type": "none",
+                    "headers": {},
                 },
                 approval_mode=mode,
                 version=1,
                 enabled=True,
+                share_credentials=False,
             )
         )
         for tool_id in (1, 2):
             db.add(
-                UserTool(
+                McpConnectionTool(
                     id=tool_id,
-                    owner_id=owner_id,
-                    name=f"click_{tool_id}",
-                    kind=ToolKind.MCP,
+                    connection_id=1,
+                    remote_name=f"click_{tool_id}",
                     description="浏览器点击",
-                    visibility=Visibility.PUBLIC,
-                    enabled=True,
-                    current_version=1,
-                )
-            )
-            db.add(
-                UserToolVersion(
-                    tool_id=tool_id,
-                    version=1,
-                    content_hash=str(tool_id) * 64,
-                    input_schema={
-                        "type": "object",
-                        "properties": {},
-                    },
+                    input_schema={"type": "object", "properties": {}},
+                    annotations={},
                     effect=ToolEffect.WRITE,
-                    effect_source=ToolEffectSource.UNKNOWN,
-                    recovery_policy=RecoveryPolicy.MANUAL,
-                    requires_approval=True,
-                    approval_mode=ToolApprovalMode.INHERIT,
-                    verified=True,
-                    mcp_connection_id=1,
-                    mcp_connection_version=1,
-                    mcp_config={"transport": "streamable_http", "url": "https://mcp.invalid/mcp"},
-                    mcp_url="https://mcp.invalid/mcp",
-                    mcp_tool_name=f"click_{tool_id}",
+                    enabled=True,
                 )
             )
-            db.add(AgentTool(agent_id=1, tool_id=tool_id, tool_version=1))
+        db.add(
+            AgentMcpConnection(
+                agent_id=1,
+                connection_id=1,
+                selection_mode=McpSelectionMode.ALL,
+                allowed_tool_names=[],
+                approval_mode=ToolApprovalMode.INHERIT,
+            )
+        )
 
 
 async def submit(client, headers, version=1):
@@ -122,12 +109,11 @@ async def submit(client, headers, version=1):
 
 
 def call(tool_id, identity):
-    """生成无参数的固定工具调用，使用不同调用 ID 验证后续授权。"""
     return AIMessage(
         content="",
         tool_calls=[
             {
-                "name": f"user_tool_{tool_id}_click_{tool_id}",
+                "name": mcp_model_tool_name(1, f"click_{tool_id}"),
                 "args": {},
                 "id": identity,
             }
@@ -270,7 +256,7 @@ def test_scope_http_resume_allows_later_calls_and_revoke_is_versioned(tmp_path, 
                 assert [tool["tool_id"] for tool in partial.json()["data"]["tools"]] == [1]
                 async with sessions() as db:
                     remaining = await allowed_session_tools(db, await db.get(AgentRun, run_id))
-                    assert set(remaining) == {"user_tool_1_click_1"}
+                    assert set(remaining) == {mcp_model_tool_name(1, "click_1")}
                 assert (await client.delete(f"{POLICY}?expected_version=2", headers=headers)).status_code == 409
                 revoke_version = 3
             revoked = await client.delete(f"{POLICY}?expected_version={revoke_version}", headers=headers)
@@ -312,8 +298,7 @@ def test_session_grants_cannot_override_constraints_or_tool_changes(tmp_path, mo
                     if constraint == "caller":
                         (await db.get(AgentRun, run_id)).require_mcp_approval = True
                     elif constraint == "shared":
-                        for tool_id in (1, 2):
-                            (await db.get(UserTool, tool_id)).owner_id = 2
+                        (await db.get(McpConnection, 1)).owner_id = 2
                     else:
                         (await db.get(McpConnection, 1)).version += 1
             async with sessions() as db:
@@ -353,8 +338,7 @@ def test_http_rejects_unauthorized_session_grants_without_mutating_approval(tmp_
                     if constraint == "caller":
                         (await db.get(AgentRun, run_id)).require_mcp_approval = True
                     else:
-                        for tool_id in (1, 2):
-                            (await db.get(UserTool, tool_id)).owner_id = 2
+                        (await db.get(McpConnection, 1)).owner_id = 2
             approval = (await client.get(f"/api/v1/runs/{run_id}/interrupt", headers=headers)).json()["data"]
             if constraint in ("deployment", "caller", "shared"):
                 assert approval["allowed_scopes"] == ["once"]
