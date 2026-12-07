@@ -16,6 +16,7 @@
 | 配置管理员、供应商与模型 | [认证、授权与模型配置](authentication-and-models.md) |
 | 调整附件容量、超时、Token 与预算 | [配置与运行限额](configuration.md) |
 | 了解代码组织与核心对象 | [架构与业务](architecture.md) |
+| 了解 Agent Harness 与多 Agent 架构规范 | [Agent Harness 与多 Agent 运行时规范](agent-harness-spec-261207.md) |
 
 ## 使用与接口
 
@@ -42,7 +43,6 @@
 | [数据库迁移与测试](testing.md) | Alembic、结构检查、定向回归与静态检查。 |
 | [Docker 部署逐步讲解](deployment-walkthrough.md) | 从 Dockerfile、Shell 入口到 Compose、数据卷、资源与日志。 |
 | [部署架构与配置参考](deployment.md) | 进程、环境、沙箱权限、日志、迁移、升级、备份与剩余边界。 |
-| [DeepAgents 兼容说明](deepagents-compatibility.md) | 固定依赖与适配范围。 |
 | [运行时契约](m3-runtime-contract.md) | Run 执行、持久化、实时流及恢复约定。 |
 | [Tool 治理契约](m5-governance-contract.md) | 权限、审批、外部写、并发与资源治理。 |
 | [知识库契约](m6-knowledge-contract.md) | 知识索引、检索与 Agent 接入约定。 |
