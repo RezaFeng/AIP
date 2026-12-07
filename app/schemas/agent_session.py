@@ -18,6 +18,7 @@ from app.core.enums.run import RunState, SessionModelReason
 from app.core.enums.mcp import SessionApprovalMode
 from app.schemas.artifact import ArtifactReferenceOut, GeneratedArtifactReferenceOut
 from app.schemas.run import RunMetricsOut, RunCallOut, RunOut
+from app.schemas.task_list import TaskListSnapshotOut
 
 
 SessionTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
@@ -161,6 +162,7 @@ class SessionMessageOut(BaseModel):
     run_state: RunState | None = Field(default=None, description="消息所属轮次的当前状态，用于标识未完成内容", examples=["failed"])
     failure_code: str | None = Field(default=None, description="消息所属轮次的脱敏故障类别", examples=["model_output_limit_exceeded"])
     metrics: RunMetricsOut | None = Field(default=None, description="本轮耗时和累计已报告用量", examples=[None])
+    task_list: TaskListSnapshotOut | None = Field(default=None, description="本轮动态任务清单最新快照", examples=[None])
     calls: list[RunCallOut] = Field(default_factory=list, description="消息所属运行实际调用的脱敏名称和状态；失败轮次可由用户消息恢复调用记录", examples=[[]])
     create_time: datetime = Field(description="消息创建时间", examples=["2026-10-26T22:00:00"])
     attachments: list[ArtifactReferenceOut] = Field(default_factory=list, description="用户消息引用的上传文件", examples=[[]])

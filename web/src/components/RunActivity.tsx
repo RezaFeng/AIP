@@ -2,14 +2,14 @@ import { modelAccessFailures } from "@/lib/model-failures";
 import { useEffect, useId, useState } from "react";
 import { Alert, Button } from "antd";
 import { Activity, CheckCircle2, ChevronDown, CircleDashed, CircleHelp, XCircle } from "lucide-react";
-import { emptyProcess, observeProcess, type ProcessState, reduceProcess } from "@/lib/ag-ui";
+import { emptyProcess, observeProcess, type ProcessState, reduceProcess, type TaskListSnapshot } from "@/lib/ag-ui";
 import RunCalls from "./RunCalls";
 import RunMemoryEvidence from "./RunMemoryEvidence";
 import RunTaskList from "./RunTaskList";
 import { MessageContent } from "./MessageContent";
 
-export default function RunActivity({ state, runId, active = false, onProgress, defaultExpanded = false }: {
-  state: ProcessState; runId: string; active?: boolean; onProgress?: () => void; defaultExpanded?: boolean;
+export default function RunActivity({ state, runId, active = false, onProgress, defaultExpanded = false, hideTaskList = false }: {
+  state: ProcessState; runId: string; active?: boolean; onProgress?: () => void; defaultExpanded?: boolean; hideTaskList?: boolean;
 }) {
   const [choice, setChoice] = useState<boolean | null>(null);
   const id = useId();
@@ -27,14 +27,14 @@ export default function RunActivity({ state, runId, active = false, onProgress, 
     : running?.kind === "call" ? `正在执行 ${running.call.name}` : reasoning ? "模型处理中" : "正在处理";
   const Icon = state.status === "failed" ? XCircle : state.status === "cancelled" || state.status === "interrupted" ? CircleHelp
     : active ? CircleDashed : CheckCircle2;
-  const hasTasks = Boolean(state.taskList?.items.length);
+  const hasTasks = !hideTaskList && Boolean(state.taskList?.items.length);
   useEffect(() => { onProgress?.(); }, [state.cursor, expanded, onProgress]);
   if (!entries.length && !active && !attention && !state.usedAutomaticMemory && !hasTasks) return null;
   if (!entries.length && !active && !attention && !state.usedAutomaticMemory && hasTasks) {
     return <RunTaskList taskList={state.taskList} active={active} defaultExpanded={defaultExpanded} onToggle={onProgress} />;
   }
   return <>
-    <RunTaskList taskList={state.taskList} active={active} defaultExpanded={defaultExpanded} onToggle={onProgress} />
+    {!hideTaskList && <RunTaskList taskList={state.taskList} active={active} defaultExpanded={defaultExpanded} onToggle={onProgress} />}
     <section className="run-activity" aria-label="Agent 处理过程" data-process-status={state.status}>
     <button className="run-activity-toggle" type="button" aria-expanded={expanded} aria-controls={id} onClick={() => setChoice(!expanded)}>
       <Icon size={16} aria-hidden="true" /><span className="run-activity-title">{label}</span>
@@ -63,17 +63,19 @@ export default function RunActivity({ state, runId, active = false, onProgress, 
   </>;
 }
 
-export function HistoricalRunActivity({ runId, defaultOpen = false }: { runId: string; defaultOpen?: boolean }) {
+export function HistoricalRunActivity({ runId, defaultOpen = false, taskList }: { runId: string; defaultOpen?: boolean; taskList?: TaskListSnapshot | null }) {
   const [open, setOpen] = useState(defaultOpen);
   const id = useId();
+  const hasExternalTaskList = Boolean(taskList?.items.length);
   return <div className="run-history">
+    {hasExternalTaskList && <RunTaskList taskList={taskList ?? undefined} />}
     {!defaultOpen && <Button type="text" size="small" icon={<Activity size={15} />} aria-expanded={open} aria-controls={id}
       onClick={() => setOpen(current => !current)}>处理过程</Button>}
-    <div id={id} hidden={!open}>{open && <HistoricalActivityContent runId={runId} />}</div>
+    <div id={id} hidden={!open}>{open && <HistoricalActivityContent runId={runId} hideTaskList={hasExternalTaskList} />}</div>
   </div>;
 }
 
-function HistoricalActivityContent({ runId }: { runId: string }) {
+function HistoricalActivityContent({ runId, hideTaskList = false }: { runId: string; hideTaskList?: boolean }) {
   const [state, setState] = useState(emptyProcess);
   const [error, setError] = useState(false);
   const [revision, setRevision] = useState(0);
@@ -86,6 +88,7 @@ function HistoricalActivityContent({ runId }: { runId: string }) {
       onFrame: frame => setState(current => reduceProcess(current, frame)),
       onRun: run => { setLoading(false); setState(current => ({
         ...current,
+        taskList: current.taskList ?? run.task_list ?? undefined,
         errorCode: run.failure_code || current.errorCode,
         status: run.state === "completed" ? "succeeded" : run.state === "cancelled" ? "cancelled"
           : ["failed", "timed_out"].includes(run.state) ? "failed" : current.status,
@@ -96,7 +99,7 @@ function HistoricalActivityContent({ runId }: { runId: string }) {
   }, [runId, revision]);
   return error ? <Alert type="warning" showIcon message="处理过程暂时无法读取" action={<Button size="small" onClick={() => setRevision(value => value + 1)}>重试</Button>} />
     : loading ? <p role="status">正在读取执行活动…</p>
-    : state.entries.length || state.usedAutomaticMemory || state.taskList?.items.length || state.status === "failed"
-      ? <RunActivity runId={runId} state={state} defaultExpanded />
+    : state.entries.length || state.usedAutomaticMemory || (!hideTaskList && state.taskList?.items.length) || state.status === "failed"
+      ? <RunActivity runId={runId} state={state} defaultExpanded hideTaskList={hideTaskList} />
       : <p>没有已记录的执行活动。</p>;
 }

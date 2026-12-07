@@ -66,7 +66,7 @@ const failureLabels: Record<string, string> = {
   workspace_handoff_unavailable: "前序步骤的交付或访问权限已变化，本步骤无法继续",
   tool_error: "工具执行失败，请展开失败的工具调用查看原因，并检查工具参数、服务状态或配置",
   summary_error: "上下文摘要失败", checkpoint_mismatch: "会话状态不一致", attachment_unavailable: "附件不可用",
-  artifact_required: "需要文件", context_window_exceeded: "超出模型上下文窗口",
+  context_window_exceeded: "超出模型上下文窗口",
 };
 
 function RunStateLabel({ state }: { state: string }) {
@@ -106,7 +106,7 @@ const MessageHistory = memo(function MessageHistory({ items, pendingRunId, inspe
       <div className="session-message-avatar">{item.role === "assistant" ? <Bot size={18} /> : "我"}</div>
       <div className="session-message-main">
         <div className="session-message-meta"><strong>{item.role === "assistant" ? "Agent" : "我"}</strong>{item.role === "assistant" && item.model_id && <Tooltip title={[item.provider_name, item.model_name || `模型 #${item.model_id}`].filter(Boolean).join(" · ")}><span className="session-message-model">{item.model_name || `模型 #${item.model_id}`}</span></Tooltip>}{item.inherited ? <small>继承自分支起点</small> : <time dateTime={item.create_time}>{displayTime(item.create_time)}</time>}</div>
-        {item.role === "assistant" && !item.inherited && item.run_id !== inspectedRunId && <HistoricalRunActivity runId={item.run_id} />}
+        {item.role === "assistant" && !item.inherited && item.run_id !== inspectedRunId && <HistoricalRunActivity runId={item.run_id} taskList={item.task_list} />}
         <div className="session-message-content">{item.role === "assistant" ? streamCache.current?.runId === item.run_id ? <StreamingMessage key={item.run_id} runId={item.run_id} text={item.content} initialText={streamCache.current.text} active={false} /> : <MessageContent text={item.content} runId={item.run_id} /> : item.content}</div>
         <MessageActions text={item.content}
           onBranch={item.role === "assistant" && item.run_state === "completed" && !item.inherited && onBranch ? () => onBranch(item.run_id) : undefined} />
@@ -117,11 +117,11 @@ const MessageHistory = memo(function MessageHistory({ items, pendingRunId, inspe
         {item.role === "assistant" && !item.inherited && <RunMetrics metrics={item.metrics} runId={item.run_id} ownedAgent={ownedAgent} />}
       </div>
     </div>
-    {item.role === "user" && (item.partial_content || item.calls?.length || item.reasoning_content || item.metrics?.elapsed_ms !== null && item.metrics?.elapsed_ms !== undefined) && !answered.has(item.run_id) && item.run_id !== pendingRunId ? <div className="session-message session-message-assistant" data-call-run={item.run_id} data-trace-run={item.run_id}>
+    {item.role === "user" && (item.partial_content || item.calls?.length || item.reasoning_content || item.task_list?.items.length || item.metrics?.elapsed_ms !== null && item.metrics?.elapsed_ms !== undefined) && !answered.has(item.run_id) && item.run_id !== pendingRunId ? <div className="session-message session-message-assistant" data-call-run={item.run_id} data-trace-run={item.run_id}>
       <div className="session-message-avatar"><Bot size={18} /></div>
       <div className="session-message-main"><div className="session-message-meta"><strong>Agent</strong></div>
         <PartialRunNotice state={item.run_state} failureCode={item.failure_code} />
-        {item.run_id !== inspectedRunId && <HistoricalRunActivity runId={item.run_id} />}
+        {item.run_id !== inspectedRunId && <HistoricalRunActivity runId={item.run_id} taskList={item.task_list} />}
         {item.partial_content && <><div className="session-message-content"><MessageContent text={item.partial_content} runId={item.run_id} /></div><MessageActions text={item.partial_content} copyLabel="复制未完成内容" /></>}
         {traceOrigin && item.run_id && <Link className="session-trace-link" to={runHref(item.run_id)} state={traceOrigin}>查看执行追踪</Link>}
         <RunMetrics metrics={item.metrics} runId={item.run_id} ownedAgent={ownedAgent} />
@@ -210,6 +210,7 @@ export default function Sessions() {
   const mounted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const pendingResume = useRef<RunAgentInput | null>(null);
+  const processRef = useRef<{ runId: string; state: ProcessState } | null>(null);
   const [streamRevision, setStreamRevision] = useState(0);
   useEffect(() => () => {
     terminalStream.current?.();
@@ -529,14 +530,21 @@ export default function Sessions() {
   useEffect(() => {
     if (!activeRun || !sessionId || activeRun.session_id !== sessionId) return;
     const runId = activeRun.id;
-    let state = emptyProcess();
-    setStreamText(null);
-    setProcess({ runId, state });
+    const preserved = processRef.current?.runId === runId ? processRef.current.state : null;
+    let state: ProcessState = preserved
+      ? { ...preserved, taskList: preserved.taskList ?? activeRun.task_list ?? undefined }
+      : { ...emptyProcess(), taskList: activeRun.task_list ?? undefined };
+    if (!preserved) {
+      setStreamText(null);
+      processRef.current = { runId, state };
+      setProcess({ runId, state });
+    }
     const initial = pendingStream.current?.runId === runId ? pendingStream.current : undefined;
     if (initial) pendingStream.current = null;
     const stop = observeProcess(runId, {
       onFrame: (frame, replay) => {
         state = reduceProcess(state, frame);
+        processRef.current = { runId, state };
         setProcess({ runId, state });
         setStreamText({ runId, text: processAnswer(state) });
         const event = frame.event;
@@ -567,6 +575,11 @@ export default function Sessions() {
         }
       },
       onRun: current => {
+        if (current.task_list && !state.taskList) {
+          state = { ...state, taskList: current.task_list };
+          processRef.current = { runId, state };
+          setProcess({ runId, state });
+        }
         publishRun(current);
         diagnosticPoll.current?.refresh();
       },

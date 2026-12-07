@@ -109,7 +109,6 @@ def reconcile_task_list_for_terminal_state(
     snapshot: dict[str, Any] | None,
     state: RunState | str,
 ) -> tuple[dict[str, Any] | None, bool]:
-    """运行进入终态时收敛残留 in_progress 项，未开始的 pending 保持不变。"""
     if not isinstance(snapshot, dict) or not isinstance(snapshot.get("items"), list):
         return snapshot, False
     try:
@@ -120,13 +119,28 @@ def reconcile_task_list_for_terminal_state(
     if target_status is None:
         return snapshot, False
     changed = False
+    had_in_progress = False
     reconciled_items: list[dict[str, Any]] = []
     for item in snapshot["items"]:
         if isinstance(item, dict) and item.get("status") == TaskItemStatus.IN_PROGRESS.value:
             reconciled_items.append({**item, "status": target_status.value})
             changed = True
+            had_in_progress = True
+        elif (
+            target_run_state == RunState.COMPLETED
+            and isinstance(item, dict)
+            and item.get("status") == TaskItemStatus.PENDING.value
+        ):
+            reconciled_items.append({**item, "status": TaskItemStatus.COMPLETED.value})
+            changed = True
         else:
             reconciled_items.append(dict(item) if isinstance(item, dict) else item)
+    if target_run_state in {RunState.FAILED, RunState.TIMED_OUT} and not had_in_progress:
+        for index, item in enumerate(reconciled_items):
+            if isinstance(item, dict) and item.get("status") == TaskItemStatus.PENDING.value:
+                reconciled_items[index] = {**item, "status": TaskItemStatus.FAILED.value}
+                changed = True
+                break
     if not changed:
         return snapshot, False
     return {**snapshot, "items": reconciled_items}, True

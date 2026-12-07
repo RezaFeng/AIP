@@ -46,7 +46,6 @@ const failureLabels: Record<string, string> = {
   summary_error: "上下文摘要失败",
   checkpoint_mismatch: "会话状态不一致",
   attachment_unavailable: "附件不可用",
-  artifact_required: "需要文件",
   context_window_exceeded: "超出模型上下文窗口",
 };
 
@@ -129,7 +128,9 @@ export default function WorkspaceRunCard({
 
   const userMsg = messages.find(item => item.role === "user");
   const reply = messages.find(item => item.role === "assistant");
-  const activeProcess = process ?? emptyProcess();
+  const activeProcess = process
+    ? { ...process, taskList: process.taskList ?? run?.task_list ?? undefined }
+    : emptyProcess();
   const streamAnswer = process ? processAnswer(process) : "";
   const text = reply?.content || streamAnswer;
 
@@ -155,7 +156,7 @@ export default function WorkspaceRunCard({
           ? <Spin size="small" aria-label="等待回复" />
           : process
             ? <RunActivity state={activeProcess} runId={runId} active={live} />
-            : <HistoricalRunActivity runId={runId} />}
+            : <HistoricalRunActivity runId={runId} taskList={run?.task_list} />}
         {!live && currentState !== "completed" && (
           <Alert
             className="session-partial-notice"

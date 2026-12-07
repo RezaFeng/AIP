@@ -510,7 +510,7 @@ async def load_session_message_details(db: AsyncSession, agent_id: int, session_
     calls = await load_run_calls(db, owner_id, list({item.run_id for item in messages}))
     presentation = await load_run_presentation(db, owner_id, list({item.run_id for item in messages}))
     model_rows = await db.execute(
-        select(AgentRun.id, AgentRun.model_id, ModelCatalog.display_name, ProviderConnection.name)
+        select(AgentRun.id, AgentRun.model_id, AgentRun.task_list, ModelCatalog.display_name, ProviderConnection.name)
         .outerjoin(ModelCatalog, ModelCatalog.id == AgentRun.model_id)
         .outerjoin(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
         .where(AgentRun.id.in_({item.run_id for item in messages})),
@@ -523,6 +523,7 @@ async def load_session_message_details(db: AsyncSession, agent_id: int, session_
         data["model_id"] = label.model_id if label else None
         data["model_name"] = label.display_name if label else None
         data["provider_name"] = label.name if label else None
+        data["task_list"] = label.task_list if label else None
         data["attachments"] = by_message.get(item.id, [])
         data["artifacts"] = by_artifact.get(item.id, [])
         data["calls"] = [call.model_dump(mode="json") for call in calls.get(item.run_id, [])]

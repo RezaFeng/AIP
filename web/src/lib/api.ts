@@ -561,6 +561,7 @@ export type SessionMessage = {
   run_state?: string | null;
   failure_code?: string | null;
   metrics?: RunMetrics | null;
+  task_list?: TaskListSnapshot | null;
 };
 export type RunDiagnosticPhase = "queued" | "interrupted" | "waiting_for_model" | "model_responding" | "executing_tool" | "cancelling" | "executor_lease_expired" | "terminal" | "unknown";
 export type RunDiagnostics = {
