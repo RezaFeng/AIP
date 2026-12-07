@@ -29,7 +29,7 @@ from app.models.workspace import WorkspaceDispatch, WorkspaceThread
 from app.services.agents.access import can_use_agent
 from app.services.runtime.manager import RunConflictError
 from app.services.sessions.models import validate_session_model
-from app.services.workspace.coordination import create_workspace_run
+from app.services.workspace.orchestrator import create_workspace_run
 from app.services.workspace.hooks import register_workspace_run_hooks
 
 register_workspace_run_hooks()

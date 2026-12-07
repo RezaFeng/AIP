@@ -21,7 +21,7 @@ from app.models.artifact import Artifact
 from app.models.auth import AuthSession
 from app.models.workspace import WorkspaceDispatch, WorkspaceThread, WorkspaceThreadEvent
 from app.schemas.run import RunOut
-from app.services.runtime.ag_ui_projection import EVENT_ADAPTER, RunProjection, load_projection
+from app.services.runtime.ag_ui_projection import RunProjection, load_projection
 from app.services.agents.access import can_access_run_agent
 from app.services.runtime.event_stream import MultiChannelEventSubscription, run_event_channel, workspace_thread_channel
 from app.services.runtime.manager import TERMINAL_STATES, RunConflictError, get_event_seq, replay_events
@@ -209,12 +209,14 @@ async def build_workspace_stream(
         denied_ids: set[str] = set()
         referenced_run_ids: set[str] = set(run_cursors.keys())
         last_activity = last_heartbeat = time.monotonic()
+        last_auth_at = 0.0
 
         async with MultiChannelEventSubscription((workspace_thread_channel(thread_id),), redis_enabled=redis_enabled) as subscription:
             while not await request.is_disconnected():
                 current_thread = await authorized_thread()
                 if current_thread is None:
                     break
+                last_auth_at = time.monotonic()
 
                 outgoing: list[tuple[str, str | None, dict]] = []
                 ws_events = (
@@ -323,7 +325,6 @@ async def build_workspace_stream(
                     latest_run_seq = await get_event_seq(db, rid)
                     for frame in entry.pending_frames:
                         if frame["sequence"] > entry.after:
-                            EVENT_ADAPTER.validate_python(frame["event"])
                             outgoing.append(
                                 (
                                     "workspace.run_frame",
@@ -362,7 +363,6 @@ async def build_workspace_stream(
                             )
                         for frame in entry.projection.feed(ev):
                             if frame["sequence"] > entry.after:
-                                EVENT_ADAPTER.validate_python(frame["event"])
                                 outgoing.append(
                                     (
                                         "workspace.run_frame",
@@ -382,14 +382,22 @@ async def build_workspace_stream(
                     entry.terminal_drained = await is_run_drained(run, entry.source_cursor)
 
                 for event_name, event_id, data in outgoing:
-                    if await authorized_thread() is None or await request.is_disconnected():
+                    if await request.is_disconnected():
                         return
+                    if time.monotonic() - last_auth_at >= 2.0:
+                        if await authorized_thread() is None:
+                            return
+                        last_auth_at = time.monotonic()
                     prefix = f"id: {event_id}\n" if event_id is not None else ""
                     yield f"{prefix}event: {event_name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
-                refreshed_thread = await authorized_thread()
-                if refreshed_thread is None:
-                    return
+                if outgoing or time.monotonic() - last_auth_at >= 2.0:
+                    refreshed_thread = await authorized_thread()
+                    if refreshed_thread is None:
+                        return
+                    last_auth_at = time.monotonic()
+                else:
+                    refreshed_thread = current_thread
                 if (
                     not active_runs
                     and not pending_coordination

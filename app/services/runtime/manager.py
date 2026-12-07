@@ -443,6 +443,7 @@ async def transition_run_state(
     failure_code: str | None = None,
     require_lease: bool = False,
     require_expired_lease: bool = False,
+    notify_listeners: bool = True,
 ) -> AgentRun:
     """通过版本条件原子改变状态，并在同一事务追加一个脱敏事件。"""
     if state not in ALLOWED_TRANSITIONS.get(run.state, ()):
@@ -504,8 +505,9 @@ async def transition_run_state(
     )
     await db.flush()
     await db.refresh(run)
-    for listener in iter_run_state_listeners():
-        await listener(db, run, state, now)
+    if notify_listeners:
+        for listener in iter_run_state_listeners():
+            await listener(db, run, state, now)
     return run
 
 
@@ -810,14 +812,16 @@ async def complete_run(
             note = f"\n\n本轮执行记录：{done} 次工具调用已完成；{len(rejected)} 项操作已拒绝且未执行；{unknown} 项外部操作结果未知。"
             note += "拒绝不会回滚此前已发生的操作；若需执行已拒绝操作，请明确发起新任务。"
             final_text = final_text[: 262144 - len(note)] + note
+    completed_at = shanghai_now(naive=True)
     completed = await transition_run_state(
         db,
         run,
         RunState.COMPLETED,
-        now=shanghai_now(naive=True),
+        now=completed_at,
         lease_token=lease_token,
         checkpoint_id=checkpoint_id,
         require_lease=True,
+        notify_listeners=False,
     )
     if final_text is not None:
         db.add(AgentRunMessage(run_id=run_id, owner_id=run.owner_id, role=MessageRole.ASSISTANT, content=final_text))
@@ -854,6 +858,8 @@ async def complete_run(
         if session is not None and session.thread_id == completed.thread_id:
             session.committed_checkpoint_id = checkpoint_id
     await _append_delivery(db, completed, final_text)
+    for listener in iter_run_state_listeners():
+        await listener(db, completed, RunState.COMPLETED, completed_at)
     return completed
 
 
@@ -863,7 +869,16 @@ async def complete_expired_run(db: AsyncSession, run_id: str, *, checkpoint_id: 
     run = await db.get(AgentRun, run_id)
     if run is None:
         raise RunNotFoundError("运行不存在")
-    completed = await transition_run_state(db, run, RunState.COMPLETED, now=shanghai_now(naive=True), checkpoint_id=checkpoint_id, require_expired_lease=True)
+    completed_at = shanghai_now(naive=True)
+    completed = await transition_run_state(
+        db,
+        run,
+        RunState.COMPLETED,
+        now=completed_at,
+        checkpoint_id=checkpoint_id,
+        require_expired_lease=True,
+        notify_listeners=False,
+    )
     db.add(AgentRunMessage(run_id=run_id, owner_id=run.owner_id, role=MessageRole.ASSISTANT, content=final_text))
     if completed.session_id:
         session = await db.get(AgentSession, completed.session_id)
@@ -871,6 +886,8 @@ async def complete_expired_run(db: AsyncSession, run_id: str, *, checkpoint_id: 
             session.committed_checkpoint_id = checkpoint_id
     await db.flush()
     await _append_delivery(db, completed, final_text)
+    for listener in iter_run_state_listeners():
+        await listener(db, completed, RunState.COMPLETED, completed_at)
     return completed
 
 

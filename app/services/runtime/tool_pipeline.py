@@ -239,7 +239,13 @@ class HarnessToolPipeline:
                     )
                 )
                 continue
-            msg, skill_allowed = await self._run_single_call(state, call, batch_size=len(ai_msg.tool_calls), control_plane=False)
+            msg, skill_allowed = await self._run_single_call(
+                state,
+                call,
+                batch_size=len(ai_msg.tool_calls),
+                action_batch_size=len(calls),
+                control_plane=False,
+            )
             out_messages.append(msg)
             if skill_allowed is not None:
                 if active_skill_allowed is None:
@@ -264,6 +270,7 @@ class HarnessToolPipeline:
         *,
         batch_size: int,
         control_plane: bool,
+        action_batch_size: int = 1,
     ) -> tuple[ToolMessage, frozenset[str] | None]:
         spec = self.tool_specs.get(call["name"])
 
@@ -272,7 +279,13 @@ class HarnessToolPipeline:
             verified_token = CURRENT_VERIFIED_TOOL.set(None)
             verified_mcp_token = CURRENT_VERIFIED_MCP_TOOL.set(None)
             try:
-                return await self._execute_authorized_call(state, call, batch_size=batch_size, control_plane=control_plane)
+                return await self._execute_authorized_call(
+                    state,
+                    call,
+                    batch_size=batch_size,
+                    action_batch_size=action_batch_size,
+                    control_plane=control_plane,
+                )
             finally:
                 CURRENT_VERIFIED_MCP_TOOL.reset(verified_mcp_token)
                 CURRENT_VERIFIED_TOOL.reset(verified_token)
@@ -306,6 +319,7 @@ class HarnessToolPipeline:
         *,
         batch_size: int,
         control_plane: bool,
+        action_batch_size: int = 1,
     ) -> tuple[ToolMessage, frozenset[str] | None]:
         tool_name = call["name"]
         call_id = call["id"]
@@ -337,6 +351,19 @@ class HarnessToolPipeline:
             return (
                 ToolMessage(
                     content="ask_user 禁止在同一轮与其他工具或第二个 ask_user 并行调用。请先完成自动工具或下一轮单独调用 ask_user。",
+                    tool_call_id=call_id,
+                    name=tool_name,
+                    status="error",
+                ),
+                None,
+            )
+        if tool_name == "delegate_to_agent" and action_batch_size > 1:
+            return (
+                ToolMessage(
+                    content=(
+                        "delegate_to_agent 禁止在同一轮与其他执行类工具并行调用"
+                        "（允许与 update_task_list 同时调用）；请在单次 delegate_to_agent 的 tasks 数组中批量委派多位成员。"
+                    ),
                     tool_call_id=call_id,
                     name=tool_name,
                     status="error",

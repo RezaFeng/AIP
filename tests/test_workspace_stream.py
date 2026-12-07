@@ -1,7 +1,3 @@
-# -*- coding: utf-8 -*-
-
-"""验证工作区领域事件持久化、票据隔离与单条多路复用 SSE 事件流。"""
-
 import asyncio
 import json
 from uuid import uuid4
@@ -10,22 +6,19 @@ from langchain_core.messages import AIMessage
 from sqlalchemy import select
 
 from app.core.enums.run import RunState
-from app.core.enums.workspace import WorkspaceCoordination
 from app.core.security import make_stream_ticket, make_workspace_stream_ticket
-from app.models.agent import AgentConfig
-from app.models.agent import AgentShare
-from app.models.auth import AuthSession
-from app.models.workspace import WorkspaceThread, WorkspaceThreadEvent
-import app.services.workspace.coordination as workspace_coordination
-import app.services.workspace.routing as workspace_routing
-from app.services.runtime.executor import execute_text_run
+from app.models.agent import AgentConfig, AgentShare
+from app.models.auth import Admin, AuthSession
+from app.models.run import AgentRun
+from app.models.workspace import WorkspaceDispatch, WorkspaceThread, WorkspaceThreadEvent
+from app.services.runtime.dispatcher import dispatch_next_run
 from app.services.runtime.worker_tools import make_worker_tool_resolver
+from app.services.workspace.orchestrator import DELEGATE_TO_AGENT_TOOL
 from tests.test_ag_ui import environment
 from tests.test_knowledge import KnowledgeModel
 
 
 def parse_sse_blocks(text: str) -> list[dict]:
-    """解析完整 SSE 响应中的所有事件块，忽略注释心跳行。"""
     blocks: list[dict] = []
     current: dict[str, str] = {}
     for raw_line in text.splitlines():
@@ -56,7 +49,6 @@ def parse_sse_blocks(text: str) -> list[dict]:
 
 
 async def create_thread(client, headers) -> tuple[str, str]:
-    """创建工作区主对话并返回接口前缀与 ID。"""
     thread_id = str(uuid4())
     url = "/api/v1/workspace/threads"
     response = await client.post(url, headers=headers, json={"id": thread_id})
@@ -65,8 +57,6 @@ async def create_thread(client, headers) -> tuple[str, str]:
 
 
 def test_workspace_stream_ticket_isolation_and_idle_close(tmp_path):
-    """验证工作区流票据作用域隔离、非本人拒绝以及空闲对话立即闭合。"""
-
     async def exercise():
         async with environment(tmp_path) as (sessions, client, headers):
             url, thread_id = await create_thread(client, headers)
@@ -88,8 +78,6 @@ def test_workspace_stream_ticket_isolation_and_idle_close(tmp_path):
             async with sessions() as db:
                 auth_session = await db.scalar(select(AuthSession).where(AuthSession.admin_id == 1))
                 assert auth_session is not None
-                from app.models.auth import Admin
-
                 admin = await db.get(Admin, 1)
                 wrong_run_ticket = make_stream_ticket(admin, auth_session.id, "some-run-id")
                 ws_ticket = make_workspace_stream_ticket(admin, auth_session.id, thread_id)
@@ -121,25 +109,7 @@ def test_workspace_stream_ticket_isolation_and_idle_close(tmp_path):
     asyncio.run(exercise())
 
 
-def test_workspace_stream_multiplexes_runs_and_replays_by_cursor(tmp_path, monkeypatch):
-    """验证单条 SSE 多路复用多成员与汇总事件，并支持 Last-Event-ID 与 run_cursors 无重不漏续传。"""
-
-    async def plan(*_args, **_kwargs):
-        return workspace_routing.Decision(
-            assignments=[
-                workspace_routing.Assignment(agent_id=1, task="查销售"),
-                workspace_routing.Assignment(agent_id=2, task="查成本"),
-            ],
-            question="",
-        )
-
-    class Summary:
-        async def ainvoke(self, _messages):
-            return AIMessage(content='{"synthesis":"综合完成。","citations":["S1-1"]}')
-
-    monkeypatch.setattr("app.services.workspace.threads.plan_workspace_tasks", plan)
-    monkeypatch.setattr(workspace_coordination, "build_chat_model", lambda *args, **kwargs: Summary())
-
+def test_workspace_stream_multiplexes_lead_and_delegated_runs_by_cursor(tmp_path):
     async def exercise():
         async with environment(tmp_path) as (sessions, client, headers):
             async with sessions.begin() as db:
@@ -158,16 +128,45 @@ def test_workspace_stream_multiplexes_runs_and_replays_by_cursor(tmp_path, monke
             )
             assert dispatched.status_code == 201, dispatched.text
 
-            snap = (await client.get(url, headers=headers)).json()["data"]
-            assert snap["event_seq"] >= 1
-            run1_id = snap["turns"][0]["run_id"]
-            run2_id = snap["turns"][1]["run_id"]
-
-            await asyncio.gather(
-                execute_text_run(sessions, run1_id, KnowledgeModel(responses=[AIMessage(content="销售 100")]), tmp_path / "cp.db"),
-                execute_text_run(sessions, run2_id, KnowledgeModel(responses=[AIMessage(content="成本 40")]), tmp_path / "cp.db"),
+            lead_model = KnowledgeModel(
+                responses=[
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": "del-stream-1",
+                                "name": DELEGATE_TO_AGENT_TOOL,
+                                "args": {
+                                    "tasks": [
+                                        {"agent_id": 1, "task": "查销售", "instruction": "查询销售额"},
+                                        {"agent_id": 2, "task": "查成本", "instruction": "查询成本"},
+                                    ]
+                                },
+                            }
+                        ],
+                    ),
+                    AIMessage(content="综合完成：销售 100，成本 40。"),
+                ]
             )
-            assert await workspace_coordination.coordinate_workspace_turn(sessions)
+            member_models = {
+                1: KnowledgeModel(responses=[AIMessage(content="销售 100")]),
+                2: KnowledgeModel(responses=[AIMessage(content="成本 40")]),
+            }
+
+            async def resolve_model(_db, run: AgentRun):
+                return lead_model if run.agent_id is None else member_models[run.agent_id]
+
+            cp_path = tmp_path / "cp.db"
+            resolver = make_worker_tool_resolver(sessions)
+            for _ in range(4):
+                res = await dispatch_next_run(sessions, cp_path, resolve_model=resolve_model, resolve_tools=resolver)
+                assert res is not None
+
+            snap = (await client.get(url, headers=headers)).json()["data"]
+            assert len(snap["turns"]) == 3
+            lead_id = next(t["run_id"] for t in snap["turns"] if t["agent_id"] is None)
+            run1_id = next(t["run_id"] for t in snap["turns"] if t["agent_id"] == 1)
+            run2_id = next(t["run_id"] for t in snap["turns"] if t["agent_id"] == 2)
 
             async with sessions() as db:
                 thread = await db.get(WorkspaceThread, thread_id)
@@ -182,13 +181,11 @@ def test_workspace_stream_multiplexes_runs_and_replays_by_cursor(tmp_path, monke
                 assert [ev.sequence for ev in stored_events] == list(range(1, len(stored_events) + 1))
                 types = [ev.event_type for ev in stored_events]
                 assert "turn_created" in types
-                assert "run_state" in types
+                assert "turn_dispatched" in types
+                assert "delegation_resolved" in types
                 assert "coordination_completed" in types
 
-            invalid_id = await client.get(
-                url + "/stream",
-                headers={**headers, "Last-Event-ID": "bad-format"},
-            )
+            invalid_id = await client.get(url + "/stream", headers={**headers, "Last-Event-ID": "bad-format"})
             assert invalid_id.status_code == 400
             too_far = await client.get(url + "/stream", headers=headers, params={"after": 999999})
             assert too_far.status_code == 400
@@ -199,7 +196,7 @@ def test_workspace_stream_multiplexes_runs_and_replays_by_cursor(tmp_path, monke
             ws_events = [ev for ev in events if ev["event"] == "workspace.event"]
             run_frames = [ev for ev in events if ev["event"] == "workspace.run_frame"]
             assert [ev["data"]["sequence"] for ev in ws_events] == list(range(1, len(ws_events) + 1))
-            assert {frame["data"]["run_id"] for frame in run_frames} == {run1_id, run2_id}
+            assert {frame["data"]["run_id"] for frame in run_frames} == {lead_id, run1_id, run2_id}
             assert any(
                 frame["data"]["event"].get("type") == "TEXT_MESSAGE_CONTENT" and "销售 100" in frame["data"]["event"].get("delta", "")
                 for frame in run_frames
@@ -213,12 +210,13 @@ def test_workspace_stream_multiplexes_runs_and_replays_by_cursor(tmp_path, monke
             assert events[-1]["event"] == "workspace.idle"
 
             cut_ws_seq = ws_events[1]["data"]["sequence"]
+            lead_max_seq = max(f["data"]["sequence"] for f in run_frames if f["data"]["run_id"] == lead_id)
             r1_max_seq = max(f["data"]["sequence"] for f in run_frames if f["data"]["run_id"] == run1_id)
             r2_cut_seq = 1
             resumed_resp = await client.get(
                 url + "/stream",
                 headers={**headers, "Last-Event-ID": f"{thread_id}:{cut_ws_seq}"},
-                params={"run_cursors": json.dumps({run1_id: r1_max_seq, run2_id: r2_cut_seq})},
+                params={"run_cursors": json.dumps({lead_id: lead_max_seq, run1_id: r1_max_seq, run2_id: r2_cut_seq})},
             )
             assert resumed_resp.status_code == 200
             resumed_events = parse_sse_blocks(resumed_resp.text)
@@ -231,21 +229,7 @@ def test_workspace_stream_multiplexes_runs_and_replays_by_cursor(tmp_path, monke
     asyncio.run(exercise())
 
 
-def test_workspace_stream_live_followup_and_revocation(tmp_path, monkeypatch):
-    """验证流打开期间动态新增补证任务与共享撤权即时感知。"""
-
-    async def plan(*_args, **_kwargs):
-        return workspace_routing.Decision(
-            assignments=[
-                workspace_routing.Assignment(agent_id=1, task="查销售额"),
-                workspace_routing.Assignment(agent_id=2, task="核对退款"),
-            ],
-            question="",
-            allow_followup=True,
-        )
-
-    monkeypatch.setattr("app.services.workspace.threads.plan_workspace_tasks", plan)
-
+def test_workspace_stream_revocation_hides_unshared_member_frames(tmp_path):
     async def exercise():
         async with environment(tmp_path) as (sessions, client, headers):
             async with sessions.begin() as db:
@@ -264,23 +248,40 @@ def test_workspace_stream_live_followup_and_revocation(tmp_path, monkeypatch):
                 },
             )
             assert created.status_code == 201
-            snap = (await client.get(url, headers=headers)).json()["data"]
-            tool_call = {
-                "name": "request_workspace_evidence",
-                "args": {"target_agent_id": 1, "question": "补充凭据"},
-                "id": "ev-1",
-            }
-            for turn in snap["turns"]:
-                if turn["agent_id"] == 2:
-                    model = KnowledgeModel(responses=[AIMessage(content="", tool_calls=[tool_call]), AIMessage(content="等待凭据")])
-                else:
-                    model = KnowledgeModel(responses=[AIMessage(content="销售初查 100")])
-                done = await execute_text_run(sessions, turn["run_id"], model, tmp_path / "cp.db", resolve_tools=make_worker_tool_resolver(sessions))
-                assert done.state == RunState.COMPLETED, done.failure_code
+            lead_model = KnowledgeModel(
+                responses=[
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": "del-revoke-1",
+                                "name": DELEGATE_TO_AGENT_TOOL,
+                                "args": {
+                                    "tasks": [
+                                        {"agent_id": 1, "task": "查销售", "instruction": "查销售"},
+                                        {"agent_id": 2, "task": "查财务", "instruction": "查财务"},
+                                    ]
+                                },
+                            }
+                        ],
+                    )
+                ]
+            )
+            resolver = make_worker_tool_resolver(sessions)
+            async with sessions() as db:
+                dispatch = await db.get(WorkspaceDispatch, (thread_id, 1))
+                lead_id = dispatch.fallback_run_id
 
-            assert await workspace_coordination.coordinate_workspace_turn(sessions)
-            snap_after_followup = (await client.get(url, headers=headers)).json()["data"]
-            assert len(snap_after_followup["turns"]) == 4
+            paused = await dispatch_next_run(
+                sessions,
+                tmp_path / "cp-rev.db",
+                resolve_model=lambda _db, _run: asyncio.sleep(0, result=lead_model),
+                resolve_tools=resolver,
+            )
+            assert paused is not None and paused.id == lead_id and paused.state == RunState.INTERRUPTED
+
+            snap = (await client.get(url, headers=headers)).json()["data"]
+            shared_run_id = next(t["run_id"] for t in snap["turns"] if t["agent_id"] == 2)
 
             cancel_resp = await client.post(url + "/turns/1/cancel", headers=headers)
             assert cancel_resp.status_code == 200
@@ -294,21 +295,15 @@ def test_workspace_stream_live_followup_and_revocation(tmp_path, monkeypatch):
             assert stream_resp.status_code == 200
             events = parse_sse_blocks(stream_resp.text)
             ws_types = [ev["data"]["event_type"] for ev in events if ev["event"] == "workspace.event"]
-            assert "followup_dispatched" in ws_types
+            assert "turn_dispatched" in ws_types
             assert "turn_cancelled" in ws_types
             assert "thread_updated" in ws_types
             revoked_frames = [
                 ev
                 for ev in events
-                if ev["event"] == "workspace.run_frame" and ev["data"]["run_id"] == next(t["run_id"] for t in snap["turns"] if t["agent_id"] == 2)
+                if ev["event"] == "workspace.run_frame" and ev["data"]["run_id"] == shared_run_id
             ]
             assert revoked_frames == []
             assert events[-1]["event"] == "workspace.idle"
-
-            async with sessions() as db:
-                row = await db.scalar(
-                    select(WorkspaceThreadEvent).where(WorkspaceThreadEvent.thread_id == thread_id).order_by(WorkspaceThreadEvent.sequence.desc()),
-                )
-                assert row is not None and row.sequence == len(ws_types)
 
     asyncio.run(exercise())

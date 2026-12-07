@@ -12,7 +12,6 @@ from app.models.run import AgentRunMessage
 from app.models.session import AgentSession
 from app.models.workspace import WorkspaceDispatch, WorkspaceThread
 import app.services.workspace.handoff as workspace_handoff
-import app.services.workspace.routing as workspace_routing
 from app.services.workspace.handoff import workspace_history
 from tests.test_ag_ui import environment
 from tests.test_workspace_projection import _capture_sql, _seed_multi_turn_workspace
@@ -91,15 +90,6 @@ def test_workspace_history_avoids_n_plus_one_queries(tmp_path) -> None:
 
 
 def test_dispatch_continue_uses_lightweight_state_and_single_history_query(tmp_path, monkeypatch) -> None:
-    """继续指令走轻量续跑状态探测且 route_turn 至多调用一次 workspace_history。"""
-    from langchain_core.messages import AIMessage
-
-    class EmptyRouter:
-        async def ainvoke(self, _messages):
-            return AIMessage(content='{"assignments":[],"question":""}')
-
-    monkeypatch.setattr(workspace_routing, "build_chat_model", lambda *args, **kwargs: EmptyRouter())
-
     async def exercise() -> None:
         async with environment(tmp_path) as (sessions, client, headers):
             thread_id = str(uuid4())

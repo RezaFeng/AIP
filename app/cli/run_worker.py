@@ -53,7 +53,6 @@ from app.services.artifacts.store import artifact_root, prune_artifacts, publish
 from app.models.run import AgentRun
 from app.services.runtime.dispatcher import DatabaseRunQueue, RunQueue, dispatch_next_run, dispatch_run
 from app.services.runtime.executor import ToolResolver
-from app.services.workspace.coordination import coordinate_workspace_turn
 from app.services.workspace.cleanup import prune_deleted_workspace_data
 from app.services.runtime.manager import expire_interrupts, expire_queued_runs, recover_expired_runs
 from app.services.runtime.reconciler import reconcile_expired_runs
@@ -312,14 +311,6 @@ async def run_worker(
                     if run is not None:
                         logger.info("运行 {} 结束，状态 {}", run.id, run.state)
                     await _publish_answers(root, app_settings.artifact, redis_enabled=app_settings.run.redis_enabled)
-                    await coordinate_workspace_turn(
-                        AsyncSessionLocal,
-                        settings=app_settings.workspace,
-                        mcp_settings=app_settings.mcp,
-                        run_settings=app_settings.run,
-                        artifact_settings=app_settings.artifact,
-                        redis_enabled=app_settings.run.redis_enabled,
-                    )
                     return
                 if dispatch_task is None:
                     dispatch_task = asyncio.create_task(
@@ -339,18 +330,6 @@ async def run_worker(
                         asyncio.create_task(_memory_cleanup_loop(idle_seconds)),
                     ))
                     queues = [
-                        (
-                            lambda sessions: coordinate_workspace_turn(
-                                sessions,
-                                settings=app_settings.workspace,
-                                mcp_settings=app_settings.mcp,
-                                run_settings=app_settings.run,
-                                artifact_settings=app_settings.artifact,
-                                redis_enabled=app_settings.run.redis_enabled,
-                            ),
-                            "工作区汇总",
-                            config.WORKER_WORKSPACE_COORDINATION_CONCURRENCY,
-                        ),
                         (process_next_memory_job, "记忆提炼", config.WORKER_MEMORY_EXTRACTION_CONCURRENCY),
                         (
                             lambda sessions: process_next_knowledge_job(sessions, settings=app_settings),

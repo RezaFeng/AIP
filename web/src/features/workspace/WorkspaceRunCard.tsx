@@ -55,6 +55,7 @@ export type WorkspaceRunCardProps = {
   kind: "member" | "model";
   name: string;
   state: string;
+  interruptKind?: string | null;
   failureCode?: string | null;
   process?: ProcessState;
   run?: SessionRun;
@@ -70,6 +71,7 @@ export default function WorkspaceRunCard({
   kind,
   name,
   state,
+  interruptKind,
   failureCode,
   process,
   run,
@@ -131,6 +133,9 @@ export default function WorkspaceRunCard({
   const activeProcess = process
     ? { ...process, taskList: process.taskList ?? run?.task_list ?? undefined }
     : emptyProcess();
+  const isDelegationWait =
+    currentState === "interrupted" &&
+    (interruptKind === "delegation" || activeProcess.interruptReason === "delegation");
   const streamAnswer = process ? processAnswer(process) : "";
   const text = reply?.content || streamAnswer;
 
@@ -174,7 +179,7 @@ export default function WorkspaceRunCard({
         </>}
         <MessageFiles files={reply?.artifacts ?? []} generated />
         {run?.context_budget && !reply && <RunToolResults runId={runId} active={live} />}
-        {currentState === "interrupted" && (
+        {currentState === "interrupted" && !isDelegationWait && (
           <RunInterruptPanel
             runId={runId}
             refreshKey={run?.event_seq}
@@ -194,7 +199,7 @@ export default function WorkspaceRunCard({
         {run && <RunMetrics run={run} active={live} />}
         <div className="sessions-run-status">
           <Tag color={terminalRunStates.has(currentState) ? currentState === "completed" ? "success" : "error" : "processing"}>
-            {stateLabels[currentState] || currentState}
+            {isDelegationWait ? "等待成员交付" : (stateLabels[currentState] || currentState)}
           </Tag>
           {run && <RunDiagnosticStatus run={run} />}
           {live && (

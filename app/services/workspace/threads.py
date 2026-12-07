@@ -24,10 +24,6 @@ from app.models.agent import AgentConfig
 from app.models.run import AgentRun
 from app.models.session import AgentSession
 from app.models.base import shanghai_now
-from app.models.provider import ModelCatalog
-from app.models.provider import ProviderConnection
-from app.models.skill import AgentSkill, Skill
-from app.models.tool import AgentTool, UserTool
 from app.models.workspace import WorkspaceDispatch, WorkspaceThread
 from app.services.sessions.ag_ui_history import protocol_conflict
 from app.services.agents.access import can_use_agent
@@ -39,23 +35,22 @@ from app.services.runtime.interrupts import resolve_interrupt
 from app.services.sessions.runs import check_context_files, save_run_attachments, uploaded_artifacts
 from app.services.skills.package_runtime import snapshot_run_skills
 from app.services.workspace.continuation import ensure_workspace_retry_safe, is_workspace_continue, workspace_retry_input
-from app.services.workspace.coordination import create_workspace_run, workspace_runs
 from app.services.workspace.handoff import workspace_history, workspace_origin, workspace_run_visible
 from app.services.workspace.hooks import register_workspace_run_hooks
+from app.services.workspace.orchestrator import (
+    build_lead_orchestrator_prompt,
+    create_workspace_run,
+    is_workspace_catalog_request,
+    load_workspace_member_roster,
+    workspace_runs,
+    workspace_text_models,
+)
 from app.services.workspace.projection import (
-    accessible_agent_ids,
     resolve_visible_run_ids,
     thread_header,
     workspace_agent_catalog,
     workspace_continuation_state,
     workspace_thread_snapshot_page,
-)
-from app.services.workspace.routing import (
-    Assignment,
-    Decision,
-    is_workspace_catalog_request,
-    plan_workspace_tasks,
-    workspace_text_models,
 )
 from app.services.workspace.stream import record_workspace_event
 
@@ -417,12 +412,12 @@ async def _create_fallback_run(
     thread: WorkspaceThread,
     body: Any,
     *,
+    system_prompt: str = "",
     settings: WorkspaceSettings | None = None,
     mcp_settings: McpSettings | None = None,
     run_settings: RunRuntimeSettings | None = None,
     artifact_settings: ArtifactStorageSettings | None = None,
 ) -> AgentRun:
-    """创建普通模型 Run，沿用会话的附件校验和内置工具审批。"""
     active = settings or WorkspaceSettings()
     models = await workspace_text_models(db, thread.model_id, lock=True, default_max_output_tokens=active.default_max_output_tokens)
     if not models:
@@ -436,11 +431,18 @@ async def _create_fallback_run(
     if artifacts:
         await check_context_files(artifacts, context_ids, model, settings=artifact_settings)
     has_tools = ModelCapability.TOOLS in (model.verified_capabilities or [])
+    max_out = (
+        min(active.default_max_output_tokens, max(1024, model.context_window // 4))
+        if model.context_window
+        else active.default_max_output_tokens
+    )
     run = await create_run(
         db,
         thread.owner_id,
         model_id=model.id,
         input_text=body.message,
+        agent_system_prompt=system_prompt,
+        agent_max_output_tokens=max_out,
         agent_builtin_capabilities=[BuiltinCapability.CODE_EXECUTION.value] if (active.code_sandbox_enabled and has_tools) else [],
         run_settings=run_settings,
     )
@@ -823,208 +825,78 @@ async def dispatch_workspace_turn(
         or (body.consult_all and len(scope) < 2)
     ):
         raise protocol_conflict("协作范围或同题征询选项无效")
-    rows = await db.execute(
-        select(
-            AgentConfig.id,
-            AgentConfig.name,
-            AgentConfig.owner_id,
-            AgentConfig.description,
-            AgentConfig.workspace_aliases,
-            AgentConfig.version,
-            ModelCatalog.verified_capabilities,
-        )
-        .join(ModelCatalog, ModelCatalog.id == AgentConfig.default_model_id)
-        .join(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
-        .where(
-            AgentConfig.id.in_(accessible_agent_ids(actor.id)),
-            AgentConfig.enabled.is_(True),
-            ModelCatalog.status == 1,
-            ModelCatalog.is_deleted == 0,
-            ModelCatalog.availability_failure.is_(None),
-            ProviderConnection.is_deleted == 0,
-            ProviderConnection.status == 1,
-        )
-        .order_by(AgentConfig.id),
-    )
-    candidates = []
-    versions = {}
-    for agent_id, name, agent_owner_id, description, aliases, version, capabilities in rows:
-        if ModelCapability.TEXT in (capabilities or []) and (not scope or agent_id in scope):
-            candidates.append(
-                dict(
-                    id=agent_id,
-                    name=name,
-                    aliases=aliases or [],
-                    description=(description or "")[:500],
-                    tool_summaries=[],
-                    skill_summaries=[],
-                    model_capabilities=capabilities,
-                    owned_by_actor=agent_owner_id == actor.id,
-                ),
-            )
-            versions[agent_id] = version
+    candidates, versions = await load_workspace_member_roster(db, actor.id, scope=scope or None)
     if scope and scope != versions.keys():
         raise protocol_conflict("协作范围内有成员当前不可用，请重新选择")
-    if versions:
-        tool_rows = (
-            await db.execute(
-                select(AgentTool.agent_id, UserTool.display_name, UserTool.name, UserTool.description)
-                .join(UserTool, UserTool.id == AgentTool.tool_id)
-                .where(AgentTool.agent_id.in_(versions), UserTool.enabled.is_(True), UserTool.is_deleted == 0)
-                .order_by(AgentTool.agent_id, UserTool.id),
-            )
-        ).all()
-        skill_rows = (
-            await db.execute(
-                select(AgentSkill.agent_id, Skill.name, Skill.description)
-                .join(Skill, Skill.id == AgentSkill.skill_id)
-                .where(AgentSkill.agent_id.in_(versions), Skill.enabled.is_(True), Skill.is_deleted == 0)
-                .order_by(AgentSkill.agent_id, Skill.id),
-            )
-        ).all()
-        tools_by_agent: dict[int, list[str]] = {}
-        for aid, display_name, tool_name, tool_desc in tool_rows:
-            tools_by_agent.setdefault(aid, []).append(f"{display_name or tool_name}: {(tool_desc or '')[:120]}")
-        skills_by_agent: dict[int, list[str]] = {}
-        for aid, skill_name, skill_desc in skill_rows:
-            skills_by_agent.setdefault(aid, []).append(f"{skill_name}: {(skill_desc or '')[:120]}")
-        for candidate in candidates:
-            cid = candidate["id"]
-            candidate["tool_summaries"] = tools_by_agent.get(cid, [])[:16]
-            candidate["skill_summaries"] = skills_by_agent.get(cid, [])[:16]
+    if not continuing and body.mode == WorkspaceMode.COLLABORATE and not candidates:
+        return 200, {
+            "question": "没有找到可参与协作的 Agent，可切换为自动匹配继续对话。",
+        }
     if recent is None:
         recent = await workspace_history(db, thread_id, actor.id, body.expected_version)
-    if source_ids_for_continue is not None:
-        decision = Decision(assignments=[], question="", source_run_ids=source_ids_for_continue, reason_type="fallback", reason="延续对话上下文")
-    elif body.consult_all:
-        decision = Decision(
-            assignments=[Assignment(agent_id=agent_id, task="独立回答本轮问题") for agent_id in body.member_ids],
-            question="",
-            reason_type="consult_all",
-            reason="同题征询指定成员",
-        )
-    else:
-        decision = await plan_workspace_tasks(
-            db,
-            body.mode,
-            body.message,
-            candidates,
-            recent,
-            preferred_model_id=thread.model_id,
-            settings=active,
-        )
-    if decision.agent_catalog and not decision.assignments and not body.artifact_ids and not body.context_artifact_ids:
-        return await _record_workspace_catalog(db, thread, body, fingerprint, redis_enabled=redis_enabled)
-    if decision.question or (not continuing and not decision.assignments and (body.mode == WorkspaceMode.COLLABORATE or decision.missing)):
-        return 200, {
-            "question": decision.question
-            or (
-                "未找到能处理以下阶段的 Agent：" + "、".join(decision.missing)
-                if decision.missing
-                else "没有找到可参与协作的 Agent，可切换为自动匹配继续对话。"
-            ),
-        }
     if not await claim_thread(db, thread, body.expected_version):
         existing = await _dispatch_replay(db, thread.id, body.request_id, fingerprint)
         if existing:
             return existing
-        raise protocol_conflict("匹配期间主对话已更新，请刷新后发送")
+        raise protocol_conflict("主对话已更新，请刷新后发送")
     await ensure_idle(db, thread)
-    source_ids = decision.source_run_ids
+    source_ids = list(source_ids_for_continue or ())
     if source_ids:
         visible_sources = await resolve_visible_run_ids(db, actor.id, source_ids)
         if any(source_id not in visible_sources for source_id in source_ids):
             raise protocol_conflict("引用的历史交付权限已变化，请重新发送")
     title_from_first_message(thread, body.message)
-    multiple = len(decision.assignments) > 1
-    sequential = multiple and decision.execution == WorkspaceExecution.SEQUENTIAL
-    coordinating = multiple or bool(source_ids and decision.assignments)
-    recall = getattr(decision, "_recall_meta", {}) or {}
+    effective_mode = WorkspaceMode.AUTO if continuing else body.mode
+    lead_prompt = build_lead_orchestrator_prompt(
+        candidates,
+        mode=effective_mode,
+        consult_all=body.consult_all,
+        recent=recent,
+    )
+    lead_run = await _create_fallback_run(
+        db,
+        thread,
+        body,
+        system_prompt=lead_prompt,
+        settings=active,
+        mcp_settings=mcp_settings,
+        run_settings=run_settings,
+        artifact_settings=artifact_settings,
+    )
+    lead_run.workspace_source_ids = source_ids or None
     dispatch = WorkspaceDispatch(
         thread_id=thread_id,
         turn=body.expected_version,
-        mode=WorkspaceMode.AUTO if continuing else body.mode,
+        mode=effective_mode,
         message=body.message,
         request_id=str(body.request_id),
         fingerprint=fingerprint,
-        coordination=WorkspaceCoordination.PENDING if coordinating else None,
-        allow_followup=len(decision.assignments) == 2 and decision.allow_followup and active.followup_enabled,
-        routing=dict(
-            policy_version=4,
-            reason_type=decision.reason_type if decision.assignments else "fallback",
-            reason=decision.reason,
-            candidate_count=len(candidates),
-            recall_applied=bool(recall.get("recall_applied", False)),
-            recalled_agent_ids=recall.get("recalled_agent_ids", [item["id"] for item in candidates]),
-            recall_candidates=recall.get("recall_candidates", []),
-            agent_ids=[item.agent_id for item in decision.assignments],
-            candidate_versions={item.agent_id: versions[item.agent_id] for item in decision.assignments},
-            assignments=[item.model_dump() for item in decision.assignments],
-            missing=decision.missing,
-            source_run_ids=source_ids,
-            member_ids=body.member_ids,
-            consult_all=body.consult_all,
-            execution=decision.execution,
-        ),
+        coordination=WorkspaceCoordination.PENDING,
+        allow_followup=False,
+        fallback_run_id=lead_run.id,
+        routing={
+            "policy_version": 5,
+            "reason_type": "consult_all" if body.consult_all else ("fallback" if continuing else "semantic"),
+            "reason": "同题征询指定成员" if body.consult_all else ("延续对话上下文" if continuing else "主控编排与按需委派"),
+            "candidate_count": len(candidates),
+            "allowed_agent_ids": [item["id"] for item in candidates],
+            "agent_ids": [],
+            "candidate_versions": versions,
+            "assignments": [],
+            "missing": [],
+            "source_run_ids": source_ids,
+            "member_ids": body.member_ids,
+            "consult_all": body.consult_all,
+            "execution": WorkspaceExecution.PARALLEL,
+        },
     )
     db.add(dispatch)
-    created_run_ids: list[str] = []
-    if not decision.assignments:
-        run = await _create_fallback_run(
-            db,
-            thread,
-            body,
-            settings=active,
-            mcp_settings=mcp_settings,
-            run_settings=run_settings,
-            artifact_settings=artifact_settings,
-        )
-        run.workspace_source_ids = source_ids or None
-        dispatch.fallback_run_id = run.id
-        created_run_ids.append(run.id)
-    agents = {}
-    for assignment in sorted(decision.assignments, key=lambda item: item.agent_id):
-        agent = await db.get(AgentConfig, assignment.agent_id, with_for_update=True, populate_existing=True)
-        if (
-            agent is None
-            or agent.is_deleted
-            or not agent.enabled
-            or agent.version != versions.get(assignment.agent_id)
-            or not await can_use_agent(db, assignment.agent_id, actor.id)
-        ):
-            raise protocol_conflict("匹配的成员配置或共享权限已变化，请重新发送")
-        agents[agent.id] = agent
-    predecessor_id = None
-    for position, assignment in enumerate(decision.assignments, start=1):
-        agent = agents[assignment.agent_id]
-        run = await create_workspace_run(
-            db,
-            thread.id,
-            body.expected_version,
-            actor,
-            agent,
-            assignment.task,
-            body.message,
-            source_ids=source_ids,
-            artifact_ids=body.artifact_ids,
-            context_artifact_ids=body.context_artifact_ids,
-            bounded=coordinating,
-            skill_ids=body.skill_ids,
-            mcp_settings=mcp_settings,
-            run_settings=run_settings,
-            artifact_settings=artifact_settings,
-        )
-        created_run_ids.append(run.id)
-        if sequential:
-            run.workspace_step = position
-            run.workspace_predecessor_id = predecessor_id
-            predecessor_id = run.id
     seq = await record_workspace_event(
         db,
         thread.id,
         "turn_created",
         turn=body.expected_version,
-        payload={"mode": dispatch.mode, "run_ids": created_run_ids},
+        payload={"mode": dispatch.mode, "run_ids": [lead_run.id]},
     )
     await db.commit()
     await notify_workspace_event(thread.id, seq, redis_enabled=redis_enabled)

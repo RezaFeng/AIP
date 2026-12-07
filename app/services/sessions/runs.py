@@ -411,16 +411,17 @@ async def build_run_stream(
         return None
 
     async def event_stream():
-        """回放与实时事件逐帧核对授权；断开观察连接不会取消后台任务。"""
         encoder = EventEncoder()
         cursor = projection.source_sequence
         pending_frames = initial_frames
         last_activity = last_heartbeat = time.monotonic()
+        last_auth_at = 0.0
         async with RunEventSubscription(run_id, redis_enabled=redis_enabled) as subscription:
             while not await request.is_disconnected():
                 run = await authorized_run()
                 if run is None:
                     break
+                last_auth_at = time.monotonic()
                 latest_seq = await get_event_seq(db, run_id)
                 outgoing = [("protocol", frame) for frame in pending_frames if frame["sequence"] > after]
                 pending_frames = []
@@ -447,9 +448,13 @@ async def build_run_stream(
                         )
                     outgoing.extend(("protocol", frame) for frame in projection.feed(event) if frame["sequence"] > after)
                 for name, data in outgoing:
-                    run = await authorized_run()
-                    if run is None or await request.is_disconnected():
+                    if await request.is_disconnected():
                         return
+                    if time.monotonic() - last_auth_at >= 2.0:
+                        run = await authorized_run()
+                        if run is None:
+                            return
+                        last_auth_at = time.monotonic()
                     if name == "protocol":
                         yield f"id: {run_id}:{data['sequence']}\n" + encoder.encode(EVENT_ADAPTER.validate_python(data["event"]))
                         if stop_at_interrupt and data["event"]["type"] in ("RUN_FINISHED", "RUN_ERROR"):

@@ -23,7 +23,7 @@ type Mode = "auto" | "collaborate" | "manual";
 const modeLabels = { auto: "自动匹配", collaborate: "多方协作", manual: "指定 Agent" };
 type Turn = {
   mode?: Mode; message?: string; title: string; turn: number; agent_id: number | null; session_id: string | null;
-  name: string; run_id: string; state: string; step?: number | null; waiting_for_predecessor?: boolean; failure_code?: string | null;
+  name: string; run_id: string; state: string; interrupt_kind?: string | null; step?: number | null; waiting_for_predecessor?: boolean; failure_code?: string | null;
 };
 type SummarySource = { run_id: string; turn: number; name: string; task: string; state: string };
 type Coordination = {
@@ -218,7 +218,7 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
       onThreadEvent: event => {
         latestEventSeq.current = Math.max(latestEventSeq.current, event.sequence);
         if (event.event_type === "thread_updated") onChanged();
-        if (["turn_created", "followup_dispatched", "coordination_completed", "turn_cancelled", "thread_updated"].includes(event.event_type)) {
+        if (["turn_created", "turn_dispatched", "delegation_resolved", "followup_dispatched", "coordination_completed", "turn_cancelled", "thread_updated"].includes(event.event_type)) {
           refresh(n => n + 1);
         }
       },
@@ -440,9 +440,14 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
         const canContinue = snapshot?.continuable_turns?.includes(number) && !snapshot.archived && !running;
         const uncovered = snapshot?.uncovered?.[number];
         const busy = coordination?.state === "pending" || turns.some(turn => !terminalRunStates.has(turn.state));
-        const pendingInterrupts = turns.filter(turn => turn.state === "interrupted").length;
+        const isActionableInterrupt = (turn: Turn) =>
+          turn.state === "interrupted" &&
+          turn.interrupt_kind !== "delegation" &&
+          runProcesses[turn.run_id]?.interruptReason !== "delegation";
+        const pendingInterrupts = turns.filter(isActionableInterrupt).length;
         const allWaiting = busy && turns.every(turn => terminalRunStates.has(turn.state)
           || turn.state === "interrupted" || turn.waiting_for_predecessor) && pendingInterrupts > 0;
+        const hasLeadRun = turns.some(turn => turn.agent_id === null);
         const orderedTurns = turns.some(turn => turn.step != null)
           ? [...turns].sort((a, b) => (a.step ?? Infinity) - (b.step ?? Infinity)) : turns;
         const completedSteps = workflow ? turns.filter(turn => turn.state === "completed").length : 0;
@@ -501,17 +506,19 @@ function Conversation({ id, onChanged }: { id: string; onChanged: (archived?: bo
                   {turn.state === "queued" && turn.waiting_for_predecessor ? <p className="workspace-step-status">等待前序步骤完成</p>
                     : turn.failure_code === "workspace_dependency_failed" ? <p className="workspace-step-status">前序步骤未成功，本步骤已跳过</p>
                     : <WorkspaceRunCard threadId={id} runId={turn.run_id} kind="member" name={turn.name} state={turn.state}
+                      interruptKind={turn.interrupt_kind}
                       failureCode={turn.failure_code} process={runProcesses[turn.run_id]} run={runSnapshots[turn.run_id]}
                       resourceRevision={runResourceRev[turn.run_id]} denied={Boolean(deniedRuns[turn.run_id])}
                       onState={reportState} onApproved={() => { setStreamRequested(true); refresh(n => n + 1); }} />}
                 </> : <WorkspaceRunCard threadId={id} runId={turn.run_id} kind="model" name={turn.name} state={turn.state}
+                  interruptKind={turn.interrupt_kind}
                   failureCode={turn.failure_code} process={runProcesses[turn.run_id]} run={runSnapshots[turn.run_id]}
                   resourceRevision={runResourceRev[turn.run_id]} denied={Boolean(deniedRuns[turn.run_id])}
                   onState={reportState} onApproved={() => { setStreamRequested(true); refresh(n => n + 1); }} />}
               </div>)}
-              {summary && <section className="workspace-round-result" aria-label="本轮汇总">
+              {summary && (!hasLeadRun || summary.sources.length > 0 || summary.missing.length > 0) && <section className="workspace-round-result" aria-label="本轮汇总">
                 <strong>本轮汇总</strong>
-                {summary.answer ? <MessageContent text={summary.answer} /> : summary.sources.length > 0 && <p>可查看各成员已交付的结果。</p>}
+                {!hasLeadRun && (summary.answer ? <MessageContent text={summary.answer} /> : summary.sources.length > 0 && <p>可查看各成员已交付的结果。</p>)}
                 {summary.sources.length > 0 && <ul>{summary.sources.map((source, sourceIndex) => <li key={source.run_id}>
                   <Button type="link" onClick={() => showSource(source)}>
                     [{sourceIndex + 1}] {source.name}{source.turn !== number && ` · 历史交付`}{source.task && ` · ${source.task}`}

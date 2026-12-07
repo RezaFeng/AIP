@@ -591,7 +591,7 @@ export type WorkerStatus = {
   avg_tool_duration_ms?: number | null;
   tool_sample_count?: number;
 };
-export type InterruptKind = "tool_approval" | "user_question";
+export type InterruptKind = "tool_approval" | "user_question" | "delegation";
 export type InterruptState = "pending" | "resolved" | "cancelled" | "expired";
 export type InterruptDecision = "approve" | "reject" | "reject_continue" | "stop" | "resolve" | "answer";
 export type InterruptActionDecision = { action_id: string; decision: "approve" | "reject" | "stop" };

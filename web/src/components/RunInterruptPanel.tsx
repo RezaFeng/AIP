@@ -109,6 +109,10 @@ export default function RunInterruptPanel({
     );
   }
 
+  if (interrupt.kind === "delegation") {
+    return null;
+  }
+
   return (
     <>
       {error && <Alert type="error" showIcon message={error} />}

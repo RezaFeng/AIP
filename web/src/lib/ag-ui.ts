@@ -32,6 +32,7 @@ export type ProcessState = {
   answerId: string | null; previewId: string | null; errorCode?: string;
   usedAutomaticMemory?: boolean;
   taskList?: TaskListSnapshot;
+  interruptReason?: string;
 };
 export type AgUiFrame = { sequence: number; event: Event };
 export const emptyProcess = (): ProcessState => ({
@@ -49,12 +50,19 @@ export function reduceProcess(state: ProcessState, frame: AgUiFrame): ProcessSta
   if (event.type === "RUN_STARTED") {
     next.protocolRunId = event.runId;
     next.status = "running";
+    next.interruptReason = undefined;
   } else if (event.type === "RUN_ERROR") {
     next.status = "failed";
     next.errorCode = event.code;
   } else if (event.type === "RUN_FINISHED") {
     next.status = state.status === "failed" ? "failed" : event.outcome?.type === "interrupt" ? "interrupted"
       : event.outcome?.type === "cancelled" ? "cancelled" : "succeeded";
+    if (event.outcome?.type === "interrupt") {
+      const outcome = event.outcome as { interrupts?: Array<{ reason?: string }> };
+      next.interruptReason = outcome.interrupts?.[0]?.reason;
+    } else {
+      next.interruptReason = undefined;
+    }
   } else if ((event.type === "TEXT_MESSAGE_START" || event.type === "REASONING_MESSAGE_START")) {
     if (!next.entries.some(entry => entry.id === event.messageId)) next.entries.push(event.type === "TEXT_MESSAGE_START"
       ? { id: event.messageId, kind: "text", text: "", active: true }

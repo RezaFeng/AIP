@@ -76,7 +76,8 @@ from app.services.tools.registry import (
 from app.services.tools.definitions import model_tool_name, tool_display_name
 from app.services.tools.results import deliver_script_result, result_reader_tool
 from app.services.tools.user_tools import load_run_tool, load_run_tools
-from app.services.workspace.coordination import FOLLOWUP_TOOL, eligible_followup_members, workspace_evidence_tool
+from app.core.enums.workspace import WorkspaceCoordination
+from app.services.workspace.orchestrator import DELEGATE_TO_AGENT_TOOL, workspace_delegation_tool
 from app.services.workspace.handoff import (
     can_read_workspace_sources,
     workspace_answer,
@@ -366,32 +367,44 @@ class SessionFileToolSource:
         )
 
 
-class WorkspaceEvidenceToolSource:
-    """为工作区主轮次汇总阶段提供幂等的成员补证工具。"""
-
+class WorkspaceDelegationToolSource:
     async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
-        if not _supports_tools(context.model):
+        if not _supports_tools(context.model) or run.agent_id is not None or run.session_id is not None:
             return ()
-        peers = await eligible_followup_members(db, run)
-        if not peers:
+        dispatch = await db.scalar(select(WorkspaceDispatch).where(WorkspaceDispatch.fallback_run_id == run.id))
+        if dispatch is None or dispatch.coordination != WorkspaceCoordination.PENDING:
             return ()
+        routing = dispatch.routing or {}
+        allowed_ids = frozenset(
+            int(item)
+            for item in (routing.get("allowed_agent_ids") or ())
+            if isinstance(item, int) and item > 0
+        )
+        if not allowed_ids:
+            return ()
+        thread_id = dispatch.thread_id
+        turn = dispatch.turn
 
-        def evidence_factory(tool_ctx: ToolContext) -> BaseTool:
-            """提供本轮可接收补证请求的成员。"""
-            evidence = workspace_evidence_tool(tool_ctx)
-            labels = "、".join(f"{member.name}（ID {member.id}）" for member in peers)
-            evidence.description += f" 可选成员：{labels}。"
-            return evidence
+        def delegation_factory(tool_ctx: ToolContext) -> BaseTool:
+            return workspace_delegation_tool(
+                tool_ctx,
+                thread_id=thread_id,
+                turn=turn,
+                allowed_agent_ids=allowed_ids,
+            )
 
         return (
             ToolSpec(
-                name=FOLLOWUP_TOOL,
-                factory=evidence_factory,
+                name=DELEGATE_TO_AGENT_TOOL,
+                factory=delegation_factory,
                 enabled=lambda current: current.id == run.id,
                 requires_approval=False,
-                effect=ToolEffect.WRITE,
+                effect=ToolEffect.READ,
                 recovery=RecoveryPolicy.IDEMPOTENT,
-                staged=True,
+                call_kind=RunCallKind.TOOL,
+                display_name="委派专职成员",
+                consumes_tool_budget=False,
+                uses_execution_slot=False,
             ),
         )
 
@@ -1235,7 +1248,7 @@ def default_tool_sources() -> tuple[ToolSource, ...]:
     return (
         KnowledgeToolSource(),
         SessionFileToolSource(),
-        WorkspaceEvidenceToolSource(),
+        WorkspaceDelegationToolSource(),
         MemoryToolSource(),
         WorkspaceDeliveryToolSource(),
         CodeExecutionToolSource(),

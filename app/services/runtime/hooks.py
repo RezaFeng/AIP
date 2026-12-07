@@ -7,7 +7,7 @@ from typing import Protocol
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import ColumnElement
 
-from app.models.run import AgentRun
+from app.models.run import AgentRun, RunInterrupt
 
 
 class RunClaimGuard(Protocol):
@@ -29,14 +29,17 @@ class RunDispatchFilter(Protocol):
 
 
 class DeliveryMessageIdResolver(Protocol):
-    """交付屏障持久化时解析公开消息 ID 的扩展协议。"""
-
     async def __call__(self, db: AsyncSession, run: AgentRun, final_text: str | None) -> str | None: ...
+
+
+class InterruptPersistedListener(Protocol):
+    async def __call__(self, db: AsyncSession, interrupt: RunInterrupt) -> None: ...
 
 
 _RUN_CLAIM_GUARDS: dict[str, RunClaimGuard] = {}
 _RUN_STATE_LISTENERS: dict[str, RunStateListener] = {}
 _RUN_DISPATCH_FILTERS: dict[str, RunDispatchFilter] = {}
+_INTERRUPT_PERSISTED_LISTENERS: dict[str, InterruptPersistedListener] = {}
 _DELIVERY_MESSAGE_ID_RESOLVER: DeliveryMessageIdResolver | None = None
 
 
@@ -98,5 +101,16 @@ def unregister_delivery_message_id_resolver() -> None:
 
 
 def get_delivery_message_id_resolver() -> DeliveryMessageIdResolver | None:
-    """返回当前注册的交付公开消息 ID 解析器。"""
     return _DELIVERY_MESSAGE_ID_RESOLVER
+
+
+def register_interrupt_persisted_listener(name: str, listener: InterruptPersistedListener) -> None:
+    _INTERRUPT_PERSISTED_LISTENERS[name] = listener
+
+
+def unregister_interrupt_persisted_listener(name: str) -> None:
+    _INTERRUPT_PERSISTED_LISTENERS.pop(name, None)
+
+
+def iter_interrupt_persisted_listeners() -> tuple[InterruptPersistedListener, ...]:
+    return tuple(_INTERRUPT_PERSISTED_LISTENERS.values())

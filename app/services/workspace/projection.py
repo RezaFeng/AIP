@@ -11,10 +11,10 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from app.core.enums.run import RunState
+from app.core.enums.run import InterruptKind, InterruptState, RunState
 from app.core.enums.workspace import WorkspaceCoordination
 from app.models.agent import AgentConfig
-from app.models.run import AgentRun
+from app.models.run import AgentRun, RunInterrupt
 from app.models.session import AgentSession
 from app.models.agent import AgentShare
 from app.models.provider import ModelCatalog
@@ -630,7 +630,22 @@ async def workspace_snapshot(
             },
         )
 
-    data["turns"] = sorted(turns, key=lambda turn: turn["turn"])
+    interrupted_run_ids = [row["run_id"] for row in turns if row["state"] == RunState.INTERRUPTED]
+    interrupt_kinds: dict[str, str] = {}
+    if interrupted_run_ids:
+        intr_rows = (
+            await db.execute(
+                select(RunInterrupt.run_id, RunInterrupt.kind)
+                .where(RunInterrupt.run_id.in_(interrupted_run_ids), RunInterrupt.state == InterruptState.PENDING)
+                .order_by(RunInterrupt.create_time.desc(), RunInterrupt.id.desc())
+            )
+        ).all()
+        for rid, kind in intr_rows:
+            interrupt_kinds.setdefault(rid, kind)
+    for row in turns:
+        row["interrupt_kind"] = interrupt_kinds.get(row["run_id"])
+
+    data["turns"] = sorted(turns, key=lambda turn: (turn["turn"], 0 if turn["agent_id"] is None else 1, turn.get("step") or 0))
     data["coordination"] = {}
     data["uncovered"] = {}
     data["resumed_from"] = {}
@@ -740,6 +755,12 @@ async def workspace_continuation_state(db: AsyncSession, thread: WorkspaceThread
         child_wait = (
             select(AgentRun.id)
             .join(AgentSession, AgentSession.id == AgentRun.session_id)
+            .join(
+                RunInterrupt,
+                (RunInterrupt.run_id == AgentRun.id)
+                & (RunInterrupt.state == InterruptState.PENDING)
+                & (RunInterrupt.kind != InterruptKind.DELEGATION),
+            )
             .where(
                 AgentSession.workspace_thread_id == thread.id,
                 AgentSession.workspace_turn == active_turn,
@@ -752,6 +773,12 @@ async def workspace_continuation_state(db: AsyncSession, thread: WorkspaceThread
         fallback_wait = (
             select(AgentRun.id)
             .join(WorkspaceDispatch, WorkspaceDispatch.fallback_run_id == AgentRun.id)
+            .join(
+                RunInterrupt,
+                (RunInterrupt.run_id == AgentRun.id)
+                & (RunInterrupt.state == InterruptState.PENDING)
+                & (RunInterrupt.kind != InterruptKind.DELEGATION),
+            )
             .where(
                 WorkspaceDispatch.thread_id == thread.id,
                 WorkspaceDispatch.turn == active_turn,

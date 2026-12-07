@@ -90,9 +90,9 @@ BUILTIN_TOOL_CATALOG: tuple[BuiltinToolEntry, ...] = (
         tier="system",
     ),
     BuiltinToolEntry(
-        model_name="request_workspace_evidence",
-        display_name="请求成员补证",
-        description="在工作区协作汇总阶段向本轮其他成员发起补充证据请求",
+        model_name="delegate_to_agent",
+        display_name="委派专职成员",
+        description="由工作区主控编排智能体并行或分波次委派任务给授权专职成员 Agent 执行",
         tier="system",
     ),
     BuiltinToolEntry(

@@ -20,14 +20,12 @@ from app.main import app
 from app.models.auth import Admin
 from app.models.agent import AgentConfig
 from app.models.run import AgentRun
-from app.models.session import AgentSession
 from app.models.base import Base
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
-from app.models.workspace import WorkspaceThread
 from app.services.runtime.manager import claim_run, create_run
-from app.services.tools.registry import ToolContext, ToolSourceContext
+from app.services.tools.registry import ToolSourceContext
 from app.services.runtime.worker_tools import DynamicSkillToolSource, make_worker_tool_resolver
 
 
@@ -225,12 +223,7 @@ def test_remove_16_limit_search_and_temp_mount_apis(tmp_path: Path) -> None:
 
 
 def test_workspace_dispatch_fallback_supports_temp_skill_ids(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """工作区主对话回退普通模型 Run 时同样支持临时挂载 skill_ids。"""
-
     async def exercise() -> None:
-        import app.services.workspace.threads as workspace_threads
-        from app.services.workspace.routing import Decision
-
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'dynamic-ws.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
 
@@ -238,11 +231,7 @@ def test_workspace_dispatch_fallback_supports_temp_skill_ids(tmp_path: Path, mon
             async with sessions() as db:
                 yield db
 
-        async def empty_plan(*_args, **_kwargs):
-            return Decision(assignments=[], question="", source_run_ids=[])
-
         app.dependency_overrides[get_db_session] = session_override
-        monkeypatch.setattr(workspace_threads, "plan_workspace_tasks", empty_plan)
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)

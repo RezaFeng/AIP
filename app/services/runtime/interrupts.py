@@ -11,7 +11,7 @@ from uuid import NAMESPACE_URL, uuid5
 from langchain_core.messages import AIMessage
 from langchain_core.tools import BaseTool
 from langgraph.types import Command
-from sqlalchemy import or_, select, update
+from sqlalchemy import or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.artifact import ArtifactState
@@ -19,18 +19,17 @@ from app.core.enums.mcp import SessionApprovalScope
 from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunCallFailure, RunEventType, RunState
 from app.core.settings import McpSettings
 from app.models.run import AgentRun
-from app.models.run import AgentRunEvent
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.models.run import RunInterrupt
 from app.schemas.ask_user import AskUserQuestionIn, validate_ask_user_answer
 from app.schemas.run import InterruptOut
 from app.services.runtime.approval_policy import approval_preview, bind_actions
+from app.services.runtime.hooks import iter_interrupt_persisted_listeners
 from app.services.runtime.manager import (
     RunConflictError,
     append_tool_event,
     create_interrupt_request,
-    get_event_seq,
     get_owned_interrupt,
     get_owned_run,
     transition_run_state,
@@ -470,16 +469,136 @@ class UserQuestionInterruptHandler:
         }
 
 
+class DelegationInterruptHandler:
+    kind = InterruptKind.DELEGATION
+
+    async def prepare_payload(
+        self,
+        db: AsyncSession,
+        run_id: str,
+        checkpoint_id: str,
+        raw_payload: dict,
+        *,
+        secret_key: str,
+    ) -> dict:
+        thread_id = raw_payload.get("thread_id")
+        turn = raw_payload.get("turn")
+        child_run_ids = raw_payload.get("child_run_ids")
+        if (
+            not isinstance(thread_id, str)
+            or not thread_id
+            or type(turn) is not int
+            or turn < 1
+            or not isinstance(child_run_ids, list)
+            or not child_run_ids
+            or any(not isinstance(item, str) or not item for item in child_run_ids)
+        ):
+            raise ValueError("无效的委派中断载荷")
+        return {
+            "thread_id": thread_id,
+            "turn": turn,
+            "child_run_ids": list(dict.fromkeys(child_run_ids)),
+        }
+
+    def event_details(self, interrupt_id: str, payload: dict, expires_at: str | None) -> dict:
+        return {
+            "version": 1,
+            "kind": InterruptKind.DELEGATION.value,
+            "interrupt_id": interrupt_id,
+            "expires_at": expires_at,
+            "thread_id": payload.get("thread_id"),
+            "turn": payload.get("turn"),
+            "child_run_ids": payload.get("child_run_ids") or [],
+        }
+
+    async def enrich_output(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        data: dict,
+        owner_id: int,
+        *,
+        mcp_settings: McpSettings,
+    ) -> dict:
+        data["allowed_scopes"] = []
+        return data
+
+    async def validate_and_resolve(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        interrupt: RunInterrupt,
+        decision: str,
+        *,
+        decisions: list[dict] | None,
+        answer: dict | None,
+        scope: SessionApprovalScope,
+        mcp_settings: McpSettings,
+    ) -> tuple[InterruptState, dict, dict, bool]:
+        raise ValueError("委派中断由成员运行完成后自动恢复，不支持人工提交")
+
+    async def verify_checkpoint(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        interrupt: RunInterrupt,
+        checkpoint_id: str,
+        kind: InterruptKind,
+        raw_payload: dict,
+        *,
+        tools: Sequence[BaseTool],
+        interrupt_on: dict[str, bool],
+        secret_key: str,
+    ) -> bool:
+        if kind != InterruptKind.DELEGATION:
+            return False
+        resolution = interrupt.resolution or {}
+        saved = interrupt.payload or {}
+        return (
+            checkpoint_id == run.checkpoint_id
+            and interrupt.state == InterruptState.RESOLVED
+            and isinstance(resolution.get("results"), list)
+            and raw_payload.get("thread_id") == saved.get("thread_id")
+            and raw_payload.get("turn") == saved.get("turn")
+            and raw_payload.get("child_run_ids") == saved.get("child_run_ids")
+        )
+
+    async def before_resume(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        interrupt: RunInterrupt,
+        *,
+        lease_token: str,
+    ) -> None:
+        return None
+
+    def build_resume_command(self, interrupt: RunInterrupt) -> Command:
+        results = (interrupt.resolution or {}).get("results") or []
+        if interrupt.graph_interrupt_id:
+            return Command(resume={interrupt.graph_interrupt_id: results})
+        return Command(resume=results)
+
+    def project_ag_ui(self, interrupt_id: str, details: dict) -> dict:
+        return {
+            "id": interrupt_id,
+            "reason": InterruptKind.DELEGATION.value,
+            "message": "正在等待协作成员完成交付",
+            "metadata": {
+                "kind": InterruptKind.DELEGATION.value,
+                "childRunIds": details.get("child_run_ids", []),
+            },
+        }
+
+
 _INTERRUPT_HANDLERS: dict[InterruptKind, InterruptHandler] = {}
 
 
 def register_interrupt_handler(handler: InterruptHandler) -> None:
-    """按中断类型幂等注册处理器。"""
     _INTERRUPT_HANDLERS[handler.kind] = handler
 
 
 def get_interrupt_handler(kind: str | InterruptKind) -> InterruptHandler:
-    """获取指定中断类型的处理器，未知类型显式失败。"""
     parsed = InterruptKind(kind)
     handler = _INTERRUPT_HANDLERS.get(parsed)
     if handler is None:
@@ -489,21 +608,29 @@ def get_interrupt_handler(kind: str | InterruptKind) -> InterruptHandler:
 
 register_interrupt_handler(ToolApprovalInterruptHandler())
 register_interrupt_handler(UserQuestionInterruptHandler())
+register_interrupt_handler(DelegationInterruptHandler())
 
 
 def extract_graph_interrupt(snapshot: Any, *, secret_key: str = "change-me") -> tuple[InterruptKind, str | None, dict]:
-    """从检查点提取单批中断类型、原生 LangGraph 中断 ID 与原始载荷。"""
     questions: list[tuple[str | None, dict]] = []
+    delegations: list[tuple[str | None, dict]] = []
     has_actions = False
     for task in snapshot.tasks:
         for item in task.interrupts:
             value = item.value
             if isinstance(value, dict) and value.get("kind") == InterruptKind.USER_QUESTION:
                 questions.append((getattr(item, "id", None), {k: v for k, v in value.items() if k != "kind"}))
+            elif isinstance(value, dict) and value.get("kind") == InterruptKind.DELEGATION:
+                delegations.append((getattr(item, "id", None), {k: v for k, v in value.items() if k != "kind"}))
             elif isinstance(value, dict) and isinstance(value.get("action_requests"), list):
                 has_actions = True
             else:
                 raise ValueError("不支持的中断格式")
+    if delegations:
+        if has_actions or questions or len(delegations) != 1:
+            raise ValueError("不支持混合或多项委派中断")
+        graph_interrupt_id, raw_delegation = delegations[0]
+        return InterruptKind.DELEGATION, str(graph_interrupt_id) if graph_interrupt_id else None, raw_delegation
     if questions:
         if has_actions or len(questions) != 1:
             raise ValueError("不支持混合或多项提问中断")
@@ -526,10 +653,9 @@ async def persist_interrupt(
     secret_key: str = "change-me",
     ttl_seconds: int | None = None,
 ) -> RunInterrupt:
-    """按注册策略准备载荷并原子创建 RunInterrupt 与 STATE(interrupted) 事件。"""
     handler = get_interrupt_handler(kind)
     payload = await handler.prepare_payload(db, run_id, checkpoint_id, raw_payload, secret_key=secret_key)
-    return await create_interrupt_request(
+    created = await create_interrupt_request(
         db,
         run_id,
         lease_token,
@@ -540,6 +666,9 @@ async def persist_interrupt(
         event_details_builder=handler.event_details,
         ttl_seconds=ttl_seconds,
     )
+    for listener in iter_interrupt_persisted_listeners():
+        await listener(db, created)
+    return created
 
 
 async def interrupt_output(
