@@ -8,11 +8,9 @@
 import asyncio
 import json
 import math
-import re
 from typing import Annotated
 from uuid import NAMESPACE_URL, uuid5
 
-from langchain.agents.middleware.types import ModelRequest
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool, tool
 from loguru import logger
@@ -31,7 +29,7 @@ from app.models.run import AgentRunEvent
 from app.models.run import AgentRunMessage
 from app.models.memory import MemorySettings, PersonalMemory
 from app.schemas.personal_memory import MemoryRetrievalOut, MemoryRetrievalReference
-from app.services.runtime.context_budget import estimate_context_budget
+from app.services.runtime.context_budget import PreparedModelInput, estimate_context_budget
 from app.services.knowledge.backend import knowledge_tokens
 from app.services.memory.embeddings import EMBEDDING_ERRORS, embed_memory_text, memory_embedding_model
 from app.services.memory.service import active_memory, usable_agent
@@ -51,7 +49,6 @@ SEARCH_MIN_SIMILARITY = 0.72
 AUTOMATIC_MIN_SIMILARITY = 0.83
 RANK_OFFSET = 20
 CHECKPOINT_TEXT = "个人记忆检索引用仅在本轮授权读取时可用。"
-WEEKLY_REPORT_SIGNATURE = re.compile(r"(?:周报|每周汇报)(?:的|默认|固定|用什么)?(?:签名|落款)")
 
 
 def _scope(run: AgentRun):
@@ -76,26 +73,8 @@ def _match_score(query_terms: set[str], title: str, body: str) -> int:
     return 2 * len(title_matches) + len(body_matches)
 
 
-def _normalize_search_text(text: str) -> str:
-    """将写周报语境下的落款和签名统一为主题词。"""
-    return WEEKLY_REPORT_SIGNATURE.sub("周报签名", text)
-
-
-def _match_rank(item: PersonalMemory, query_terms: set[str], normalized_terms: set[str]) -> tuple[int, int]:
-    """原词命中排在同义词补充命中之前，两者使用同一个相关性门槛。"""
-    exact_score = _match_score(query_terms, item.title, item.memory_text)
-    if exact_score:
-        return exact_score, 0
-    title = _normalize_search_text(item.title)
-    body = _normalize_search_text(item.memory_text)
-    if normalized_terms == query_terms and title == item.title and body == item.memory_text:
-        return 0, 0
-    return 0, _match_score(normalized_terms, title, body)
-
-
 def _automatic_title_score(title: str, query_terms: set[str]) -> int:
-    """关键词独立触发自动注入时，要求查询覆盖规范化标题的全部词项。"""
-    title_terms = set(knowledge_tokens(_normalize_search_text(title)))
+    title_terms = set(knowledge_tokens(title))
     return len(title_terms) if len(title_terms) >= 2 and title_terms <= query_terms else 0
 
 
@@ -189,13 +168,12 @@ async def _select_memory(context: ToolContext, query: str) -> dict:
         revision = preferences.revision if preferences and preferences.allow_use else None
     candidates = [item for item, row_revision in rows if row_revision == revision]
     query_terms = set(knowledge_tokens(query))
-    normalized_terms = set(knowledge_tokens(_normalize_search_text(query)))
     ranked = sorted(
-        ((item, _match_rank(item, query_terms, normalized_terms)) for item in candidates),
+        ((item, _match_score(query_terms, item.title, item.memory_text)) for item in candidates),
         key=lambda pair: pair[1],
         reverse=True,
     )
-    keyword = [item for item, rank in ranked if any(rank)]
+    keyword = [item for item, score in ranked if score]
     semantic = await _semantic_rank(context, candidates, revision, query)
     references = [[item.id, item.version] for item in _fuse_ranks(keyword, semantic)[:MAX_HITS]]
     return {
@@ -285,7 +263,7 @@ def _model_hit(row: PersonalMemory) -> dict:
     }
 
 
-async def prepare_memory_request(context: ToolContext, request: ModelRequest, input_budget: int | None) -> ModelRequest:
+async def prepare_memory_request(context: ToolContext, request: PreparedModelInput, input_budget: int | None) -> PreparedModelInput:
     """仅向本轮紧邻的模型请求提供仍授权的版本，超预算时保留降级状态。"""
     messages = list(request.messages)
     candidate_messages: list[tuple[int, ToolMessage, dict]] = []
@@ -323,7 +301,7 @@ async def prepare_memory_request(context: ToolContext, request: ModelRequest, in
     return request.override(messages=messages)
 
 
-async def _prepare_automatic(context: ToolContext, request: ModelRequest, input_budget: int | None) -> ModelRequest:
+async def _prepare_automatic(context: ToolContext, request: PreparedModelInput, input_budget: int | None) -> PreparedModelInput:
     """仅为本轮初始请求装配高相关的有效衍生记忆，并记录脱敏引用。"""
     if not request.messages or not isinstance(request.messages[-1], HumanMessage):
         return request
@@ -343,7 +321,7 @@ async def _prepare_automatic(context: ToolContext, request: ModelRequest, input_
                 if not query or "个人记忆" in query:
                     return request
                 query = query[:1200]
-                terms = set(knowledge_tokens(_normalize_search_text(query)))
+                terms = set(knowledge_tokens(query))
                 if len(terms) < 2:
                     return request
                 rows = await _candidate_rows(db, run, automatic=True)
@@ -426,7 +404,7 @@ async def _fill_model_results(
     db: AsyncSession,
     context: ToolContext,
     run: AgentRun,
-    request: ModelRequest,
+    request: PreparedModelInput,
     baseline: list,
     candidates: list[tuple[int, ToolMessage, dict]],
     input_budget: int | None,

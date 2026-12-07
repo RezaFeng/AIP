@@ -36,7 +36,7 @@ from app.services.runtime.manager import (
     request_cancel,
     acknowledge_cancel,
 )
-from app.services.runtime.recovery import CANCELLED_CONTEXT_NOTE, cancelled_messages_since, cancelled_run_messages
+from app.services.runtime.conversation_history import CANCELLED_CONTEXT_NOTE, cancelled_messages_since, cancelled_run_messages
 from tests.test_run_executor import ScriptedModel
 
 

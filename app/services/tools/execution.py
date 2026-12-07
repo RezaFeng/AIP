@@ -30,8 +30,6 @@ from app.models.tool import ToolExecutionGate, ToolExecutionLease
 
 @dataclass(frozen=True, slots=True)
 class VerifiedToolSnapshot:
-    """单次工具调用已通过授权复核的快照，仅在当次调用上下文内复用。"""
-
     run_id: str
     tool_id: int
     tool: Any
@@ -39,8 +37,19 @@ class VerifiedToolSnapshot:
     tool_timeout_seconds: int | None
 
 
+@dataclass(frozen=True, slots=True)
+class VerifiedMcpToolSnapshot:
+    run_id: str
+    connection_id: int
+    remote_name: str
+    row: Any
+    connection: Any
+    tool_timeout_seconds: int | None
+
+
 CURRENT_TOOL_CALL_ID: ContextVar[str | None] = ContextVar("tool_call_id", default=None)
 CURRENT_VERIFIED_TOOL: ContextVar[VerifiedToolSnapshot | None] = ContextVar("verified_tool_snapshot", default=None)
+CURRENT_VERIFIED_MCP_TOOL: ContextVar[VerifiedMcpToolSnapshot | None] = ContextVar("verified_mcp_tool_snapshot", default=None)
 
 
 class ToolCapacityError(ValueError):

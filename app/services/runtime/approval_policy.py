@@ -130,5 +130,12 @@ async def denied_in_run(
     _, denied, mcp_map = await _denial_context(db, run_id)
     if _is_denied(name, denied, mcp_map):
         return True
-    digest = hmac.new(secret_key.encode(), json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str).encode(), hashlib.sha256).hexdigest()
-    return any(action.get("tool_call_id") == call_id or action.get("arguments_hmac") == digest for action in denied)
+    digest = hmac.new(
+        secret_key.encode(),
+        json.dumps(arguments, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str).encode(),
+        hashlib.sha256,
+    ).hexdigest()
+    return any(
+        action.get("call_id") == call_id or (action.get("name") == name and action.get("arguments_hash") == digest)
+        for action in denied
+    )

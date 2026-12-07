@@ -1,86 +1,116 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-11-11 15:21:36
-# @Author  : yangyuexiong
-# @File    : conversation_history.py
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
-"""当前线程摘要历史的授权路径与有界分页视图。"""
+from app.core.enums.common import MessageRole
+from app.core.enums.run import RunEventType, RunState
+from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage
+from app.services.runtime.manager import get_event_seq
 
-from pathlib import PurePosixPath
-
-from langchain_core.messages import ToolMessage
-
-HISTORY_PAGE_MAX_CHARS = 8192
-HISTORY_VIEW_LINE_CHARS = 512
-
-
-def conversation_history_paths(state: dict) -> frozenset[str]:
-    """只返回当前线程直接位于历史目录、实际存在且路径规范的 Markdown 文件。"""
-    files = state.get("files")
-    if not isinstance(files, dict):
-        return frozenset()
-    paths = frozenset(
-        path
-        for path in files
-        if isinstance(path, str)
-        and PurePosixPath(path).parent == PurePosixPath("/conversation_history")
-        and PurePosixPath(path).suffix == ".md"
-        and str(PurePosixPath(path)) == path
-    )
-    return paths
+MAX_CANCELLED_CONTEXT_TURNS = 100
+MAX_CANCELLED_CONTEXT_CHARACTERS = 262144
+CANCELLED_CONTEXT_NOTE = (
+    "[本轮由用户主动取消，以上仅为已向用户公开的未完成正文，不代表最终回答或任务已完成。"
+    "尚未闭合的中间工具调用已从上下文移除，不得自动续跑旧调用。"
+    "取消不撤销已发生的操作；涉及外部写入时先核实结果，结果未确认时不得重做。"
+    "用户随后要求继续或追问时，结合原提问与上述正文衔接；没有生成文件不等于没有对话上下文。]"
+)
 
 
-def read_conversation_history(state: dict, tool_call: dict, snapshots: dict[str, list[str]]) -> ToolMessage:
-    """以稳定的软换行视图分页，限制整个响应长度，并明确返回后续 offset，不改写原始历史。"""
-    arguments = tool_call.get("args", {})
-    path = arguments.get("file_path")
-    offset = arguments.get("offset", 0)
-    limit = arguments.get("limit", 2000)
+async def cancelled_run_messages(
+    db: AsyncSession,
+    run: AgentRun,
+    user_message: AgentRunMessage,
+    *,
+    max_characters: int = MAX_CANCELLED_CONTEXT_CHARACTERS,
+) -> list[BaseMessage]:
     if (
-        not isinstance(path, str)
-        or path not in conversation_history_paths(state)
-        or not isinstance(offset, int)
-        or isinstance(offset, bool)
-        or offset < 0
-        or not isinstance(limit, int)
-        or isinstance(limit, bool)
-        or limit <= 0
+        run.state != RunState.CANCELLED
+        or user_message.run_id != run.id
+        or user_message.owner_id != run.owner_id
+        or user_message.role != MessageRole.USER
     ):
-        return ToolMessage(
-            content="历史文件未授权或分页参数无效；offset 必须为非负整数，limit 必须为正整数。",
-            tool_call_id=tool_call["id"],
-            name="read_file",
-            status="error",
-        )
-    data = state["files"][path]
-    source_lines = data.get("content") if isinstance(data, dict) else None
-    if isinstance(source_lines, str):
-        source_lines = source_lines.split("\n")
-    if not isinstance(source_lines, list) or any(not isinstance(line, str) for line in source_lines):
-        return ToolMessage(content="当前历史文件内容不可读。", tool_call_id=tool_call["id"], name="read_file", status="error")
-    if path not in snapshots:
-        snapshot = []
-        for line in source_lines:
-            snapshot.extend(line[index : index + HISTORY_VIEW_LINE_CHARS] for index in range(0, len(line), HISTORY_VIEW_LINE_CHARS))
-            if not line:
-                snapshot.append("")
-        snapshots[path] = snapshot
-    lines = snapshots[path]
-    end = min(len(lines), offset + limit)
-    rows = []
+        return []
+    truncated_note = "[较长的已公开正文因上下文容量限制截断。]"
+    remaining = max_characters - len(user_message.content) - len(CANCELLED_CONTEXT_NOTE) - len(truncated_note) - 2
+    if remaining < 0:
+        return []
+    parts = []
     size = 0
-    next_offset = min(offset, len(lines))
-    for index in range(offset, end):
-        row = f"{index + 1:6}\t{lines[index]}"
-        if size + len(row) + 1 > HISTORY_PAGE_MAX_CHARS - 512:
-            break
-        rows.append(row)
-        size += len(row) + 1
-        next_offset = index + 1
-    position = f"next_offset={next_offset}" if next_offset < len(lines) else "EOF"
-    description = (
-        f"本轮历史原文快照分页视图：超长行每 {HISTORY_VIEW_LINE_CHARS} 字符软换行，offset 为该视图的零基行号；"
-        f"本次读取 [{min(offset, len(lines))}, {next_offset})，当前共 {len(lines)} 行，{position}。"
-        "若有 next_offset，请保持 file_path 不变并用该 offset 继续；本页不代表已读完全文。"
+    separated = False
+    latest_seq = await get_event_seq(db, run.id)
+    events = await db.stream_scalars(
+        select(AgentRunEvent)
+        .where(
+            AgentRunEvent.run_id == run.id,
+            AgentRunEvent.sequence <= latest_seq,
+            AgentRunEvent.event_type.in_((RunEventType.TEXT_DELTA, RunEventType.MODEL_STARTED)),
+        )
+        .order_by(AgentRunEvent.sequence),
     )
-    content = description + "\n" + "\n".join(rows)
-    return ToolMessage(content=content, tool_call_id=tool_call["id"], name="read_file")
+    try:
+        async for event in events:
+            if event.event_type == RunEventType.MODEL_STARTED:
+                separated = bool(parts)
+                continue
+            if not event.content:
+                continue
+            content = ("\n\n" if separated else "") + event.content
+            separated = False
+            if size + len(content) > remaining:
+                parts.append(content[: remaining - size])
+                parts.append(truncated_note)
+                break
+            parts.append(content)
+            size += len(content)
+    finally:
+        await events.close()
+    public_text = "".join(parts)
+    return [
+        HumanMessage(content=user_message.content, id=f"cancelled:{run.id}:user"),
+        AIMessage(content=(public_text + "\n\n" if public_text else "") + CANCELLED_CONTEXT_NOTE, id=f"cancelled:{run.id}:assistant"),
+    ]
+
+
+async def cancelled_messages_since(db: AsyncSession, run: AgentRun, previous_run: AgentRun | None) -> list[BaseMessage]:
+    current_id = await db.scalar(select(AgentRunMessage.id).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER))
+    if current_id is None:
+        return []
+    statement = (
+        select(AgentRun, AgentRunMessage)
+        .join(AgentRunMessage, AgentRunMessage.run_id == AgentRun.id)
+        .where(
+            AgentRun.owner_id == run.owner_id,
+            AgentRun.agent_id == run.agent_id,
+            AgentRun.session_id == run.session_id,
+            AgentRun.thread_id == run.thread_id,
+            AgentRun.state == RunState.CANCELLED,
+            AgentRunMessage.owner_id == run.owner_id,
+            AgentRunMessage.role == MessageRole.USER,
+            AgentRunMessage.id < current_id,
+        )
+    )
+    if previous_run is not None:
+        previous_id = await db.scalar(
+            select(AgentRunMessage.id).where(AgentRunMessage.run_id == previous_run.id, AgentRunMessage.role == MessageRole.USER),
+        )
+        if previous_id is None:
+            return []
+        statement = statement.where(AgentRunMessage.id > previous_id)
+    rows = (await db.execute(statement.order_by(AgentRunMessage.id.desc()).limit(MAX_CANCELLED_CONTEXT_TURNS + 1))).all()
+    omitted_note = "上下文容量限制：部分较早的取消轮次未携带，需要时请用户补充。"
+    available_characters = MAX_CANCELLED_CONTEXT_CHARACTERS - len(omitted_note)
+    selected = []
+    size = 0
+    for cancelled, message in rows[:MAX_CANCELLED_CONTEXT_TURNS]:
+        messages = await cancelled_run_messages(db, cancelled, message, max_characters=available_characters - size)
+        if not messages:
+            break
+        selected.append(messages)
+        size += sum(len(item.content) for item in messages)
+    result = []
+    if len(selected) < len(rows):
+        result.append(HumanMessage(content=omitted_note))
+    for messages in reversed(selected):
+        result.extend(messages)
+    return result

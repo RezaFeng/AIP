@@ -7,7 +7,6 @@
 
 from uuid import uuid4
 
-from deepagents import create_deep_agent
 from langchain_core.messages import AIMessage, HumanMessage
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -26,7 +25,7 @@ from app.models.artifact import Artifact
 from app.models.knowledge import KnowledgeRetrieval
 from app.models.run import RunInterrupt
 from app.models.tool import ToolInvocation
-from app.services.runtime.reconciler import CheckpointReadModel
+from app.services.runtime.adapter import build_readonly_checkpoint_graph
 from app.services.runtime.checkpoint import open_async_checkpointer
 from app.services.sessions.models import MAX_HANDOFF_CHARACTERS, MAX_HANDOFF_TURNS, inherited_messages
 
@@ -50,7 +49,7 @@ async def verify_checkpoint(run: AgentRun, history: list[dict], *, settings: Run
     }
     try:
         async with open_async_checkpointer(path, settings=active) as saver:
-            graph = create_deep_agent(model=CheckpointReadModel(), tools=[], checkpointer=saver)
+            graph = build_readonly_checkpoint_graph(saver)
             snapshot = await graph.aget_state(key)
     except Exception as exc:
         raise branch_conflict("无法读取来源检查点，请核对检查点存储") from exc

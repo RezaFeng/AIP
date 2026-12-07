@@ -37,4 +37,5 @@ def downgrade() -> None:
     inspector = sa.inspect(bind)
     columns = {col["name"] for col in inspector.get_columns("yp_agent_session")}
     if "committed_checkpoint_id" in columns:
-        op.drop_column("yp_agent_session", "committed_checkpoint_id")
+        with op.batch_alter_table("yp_agent_session") as batch_op:
+            batch_op.drop_column("committed_checkpoint_id")

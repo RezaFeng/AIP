@@ -56,7 +56,13 @@ from app.services.runtime.task_list import TASK_LIST_PROMPT_FRAGMENT, task_list_
 from app.services.tools.arguments import MCPCallTimeoutError, ScriptInputToolError, ToolArgumentsError, tool_argument_error_content, validate_tool_arguments
 from app.services.tools.delivery import ToolNotSentError, ToolNotSentTimeoutError, mark_request_not_sent
 from app.services.tools.environments import require_script_environment
-from app.services.tools.execution import CURRENT_TOOL_CALL_ID, CURRENT_VERIFIED_TOOL, VerifiedToolSnapshot
+from app.services.tools.execution import (
+    CURRENT_TOOL_CALL_ID,
+    CURRENT_VERIFIED_MCP_TOOL,
+    CURRENT_VERIFIED_TOOL,
+    VerifiedMcpToolSnapshot,
+    VerifiedToolSnapshot,
+)
 from app.services.tools.registry import (
     ToolCachePolicy,
     ToolCallAuthResult,
@@ -264,6 +270,16 @@ async def _authorize_mcp_tool_call(
         )
     base_timeout = effective_tool_timeout(run.tool_timeout_seconds, kind=ToolKind.MCP, settings=settings)
     call_timeout = base_timeout + 2 if base_timeout is not None else None
+    CURRENT_VERIFIED_MCP_TOOL.set(
+        VerifiedMcpToolSnapshot(
+            run_id=run.id,
+            connection_id=row.connection_id,
+            remote_name=row.remote_name,
+            row=row,
+            connection=connection,
+            tool_timeout_seconds=run.tool_timeout_seconds,
+        )
+    )
     return ToolCallAuthResult(
         call_kind=RunCallKind.MCP,
         display_name=row.display_name,
@@ -883,18 +899,29 @@ class McpToolSource:
         async def invoke(**arguments):
             tool_ctx = ToolContext(sessions, run.id, run.owner_id, run.lease_token, settings=active_settings)
             try:
-                async with sessions() as current_db:
-                    current = await tool_ctx.require_active(current_db, enabled=lambda item: item.id == run.id)
-                    fixed, live_connection = await load_run_mcp_tool(
-                        current_db,
-                        run.id,
-                        run.owner_id,
-                        connection_id,
-                        remote_name,
-                        run=current,
-                        settings=active_settings.mcp,
-                    )
-                    timeout = effective_tool_timeout(current.tool_timeout_seconds, kind=ToolKind.MCP, settings=active_settings)
+                verified = CURRENT_VERIFIED_MCP_TOOL.get()
+                if (
+                    verified is not None
+                    and verified.run_id == run.id
+                    and verified.connection_id == connection_id
+                    and verified.remote_name == remote_name
+                ):
+                    fixed = verified.row
+                    live_connection = verified.connection
+                    timeout = effective_tool_timeout(verified.tool_timeout_seconds, kind=ToolKind.MCP, settings=active_settings)
+                else:
+                    async with sessions() as current_db:
+                        current = await tool_ctx.require_active(current_db, enabled=lambda item: item.id == run.id)
+                        fixed, live_connection = await load_run_mcp_tool(
+                            current_db,
+                            run.id,
+                            run.owner_id,
+                            connection_id,
+                            remote_name,
+                            run=current,
+                            settings=active_settings.mcp,
+                        )
+                        timeout = effective_tool_timeout(current.tool_timeout_seconds, kind=ToolKind.MCP, settings=active_settings)
                 if fixed.effect == ToolEffect.WRITE and CURRENT_TOOL_CALL_ID.get() is None:
                     raise ValueError("外部写工具必须经过正式执行上下文")
                 config = dict(live_connection.config)
