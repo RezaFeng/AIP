@@ -23,7 +23,7 @@ COPY --from=uv /uv /usr/local/bin/uv
 ENV UV_LINK_MODE=copy UV_COMPILE_BYTECODE=1 UV_PYTHON_DOWNLOADS=never UV_DEFAULT_INDEX=${PIP_INDEX_URL}
 WORKDIR /app
 COPY pyproject.toml uv.lock README.md ./
-RUN --mount=type=cache,target=/root/.cache/uv uv sync --locked --no-dev --no-install-project
+RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev --no-install-project
 
 # 4. 最终运行阶段：从新的 Python 基础镜像开始，安装文档处理所需的系统组件。
 # ca-certificates：访问 HTTPS 服务时验证证书
