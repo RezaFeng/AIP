@@ -233,7 +233,14 @@ class BaseConfig(BaseSettings):
     SCRIPT_SANDBOX_TMPFS_MIB: int = Field(default=8, ge=1, le=512, description="单个脚本容器临时目录容量 MiB，计入内存使用", examples=[16])
     SCRIPT_SANDBOX_NOFILE_LIMIT: int = Field(default=256, ge=64, le=65536, description="单个脚本进程打开文件描述符上限", examples=[256])
 
-    CODE_SANDBOX_ENABLED: bool = Field(default=True, description="是否全局允许模型调用内置 execute_python 代码沙箱")
+    CODE_SANDBOX_ENABLED: bool = Field(default=True, description="是否全局允许模型调用内置代码与命令行沙箱")
+    SANDBOX_BACKEND: str = Field(default="auto", description="沙箱驱动模式：auto / opensandbox / bwrap")
+    SANDBOX_SERVICE_URL: str = Field(default="", description="独立 OpenSandbox 服务地址，如 http://sandbox:8090")
+    SANDBOX_SERVICE_API_KEY: str = Field(default="", description="OpenSandbox 服务认证密钥")
+    SANDBOX_IDLE_TTL_SECONDS: int = Field(default=1200, ge=30, le=86400, description="会话沙箱空闲休眠阈值（秒）")
+    SANDBOX_WARM_POOL_MAX_IDLE: int = Field(default=1, ge=0, le=32, description="OpenSandbox 预热池空闲实例数")
+    SANDBOX_NETWORK_DENY_DEFAULT: bool = Field(default=True, description="是否对沙箱实例启用默认拒绝外网策略")
+    SANDBOX_OCI_RUNTIME: str = Field(default="", description="可选 OCI 隔离运行时，如 runsc（gVisor）")
     CODE_SANDBOX_IMAGE: str = Field(default="y-point-code-sandbox:1", min_length=1, description="内置 Python 代码执行沙箱镜像名称或摘要")
     CODE_SANDBOX_TIMEOUT_SECONDS: int = Field(default=60, gt=0, le=600, description="单次内置 Python 代码执行时限（秒）")
     CODE_SANDBOX_MEMORY_MIB: int = Field(default=512, ge=128, le=8192, description="单次代码沙箱内存上限 MiB")
@@ -564,9 +571,11 @@ class BaseConfig(BaseSettings):
         )
 
     def to_code_sandbox_settings(self) -> CodeSandboxSettings:
-        """导出不可变的内置 Python 代码沙箱配置快照。"""
         return CodeSandboxSettings(
             enabled=self.CODE_SANDBOX_ENABLED,
+            backend=self.SANDBOX_BACKEND,
+            service_url=self.SANDBOX_SERVICE_URL,
+            service_api_key=self.SANDBOX_SERVICE_API_KEY,
             image=self.CODE_SANDBOX_IMAGE,
             timeout_seconds=self.CODE_SANDBOX_TIMEOUT_SECONDS,
             memory_mib=self.CODE_SANDBOX_MEMORY_MIB,
@@ -575,6 +584,10 @@ class BaseConfig(BaseSettings):
             tmpfs_mib=self.CODE_SANDBOX_TMPFS_MIB,
             nofile_limit=self.CODE_SANDBOX_NOFILE_LIMIT,
             max_input_bytes=self.CODE_SANDBOX_MAX_INPUT_BYTES,
+            idle_ttl_seconds=self.SANDBOX_IDLE_TTL_SECONDS,
+            warm_pool_max_idle=self.SANDBOX_WARM_POOL_MAX_IDLE,
+            enable_network_deny_policy=self.SANDBOX_NETWORK_DENY_DEFAULT,
+            oci_runtime=self.SANDBOX_OCI_RUNTIME,
             storage_dir=self.SCRIPT_SANDBOX_STORAGE_DIR,
             dependency_storage_dir=self.SCRIPT_DEPENDENCY_STORAGE_DIR,
         )

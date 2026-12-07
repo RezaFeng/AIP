@@ -1,10 +1,10 @@
 from datetime import datetime
 
-from sqlalchemy import Boolean, Integer, JSON, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Index, Integer, JSON, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.core.enums.tool import RecoveryPolicy, ToolEnvironmentState
-from app.models.base import CustomBaseModel, ShanghaiDateTime
+from app.core.enums.tool import RecoveryPolicy, SandboxLeaseState, ToolEnvironmentState
+from app.models.base import CustomBaseModel, ShanghaiDateTime, shanghai_now
 
 
 class UserTool(CustomBaseModel):
@@ -119,3 +119,26 @@ class ToolExecutionLease(CustomBaseModel):
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
     run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     expires_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), nullable=False, index=True)
+
+
+class SandboxLease(CustomBaseModel):
+    __table_name__ = "sandbox_lease"
+    __table_args__ = (
+        Index("ix_yp_sandbox_lease_state_idle", "state", "idle_expires_at"),
+        {"comment": "会话级有状态沙箱租约与休眠快照"},
+    )
+
+    scope_key: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    session_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    workspace_thread_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    provider: Mapped[str] = mapped_column(String(24), nullable=False)
+    sandbox_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    jupyter_context_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    state: Mapped[str] = mapped_column(String(24), nullable=False, default=SandboxLeaseState.ACTIVE, index=True)
+    snapshot_storage_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    snapshot_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    snapshot_bytes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    synced_inputs: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    last_active_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), nullable=False, default=lambda: shanghai_now(naive=True))
+    idle_expires_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, index=True)

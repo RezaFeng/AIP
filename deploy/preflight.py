@@ -8,6 +8,7 @@
 import os
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -45,10 +46,20 @@ def main() -> None:
         if not os.access(path, os.W_OK):
             raise SystemExit("持久化目录不可写，请检查部署 UID/GID 和挂载权限")
     if os.getenv("YPOINT_SANDBOX_REQUIRED") == "1":
-        for command in (["docker", "version"], ["docker", "image", "inspect", config.SCRIPT_SANDBOX_IMAGE]):
-            result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False)
-            if result.returncode:
-                raise SystemExit("Docker 沙箱不可用：检查 socket 权限及 SCRIPT_SANDBOX_IMAGE 是否已构建")
+        service_url = (config.SANDBOX_SERVICE_URL or "").strip()
+        if service_url:
+            health_url = f"{service_url.rstrip('/')}/health"
+            try:
+                with urllib.request.urlopen(health_url, timeout=10) as resp:
+                    if resp.status != 200:
+                        raise SystemExit(f"独立沙箱服务健康检查失败：{health_url} HTTP {resp.status}")
+            except Exception as exc:
+                raise SystemExit(f"独立沙箱服务不可达：{health_url} ({type(exc).__name__})") from None
+        else:
+            for command in (["docker", "version"], ["docker", "image", "inspect", config.SCRIPT_SANDBOX_IMAGE]):
+                result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False)
+                if result.returncode:
+                    raise SystemExit("Docker 沙箱不可用：检查 socket 权限及 SCRIPT_SANDBOX_IMAGE 是否已构建")
         if not Path(config.SCRIPT_PACKAGE_PROXY_FILE).is_file():
             raise SystemExit("依赖代理脚本不存在，请重新执行部署 init 同步受信任脚本")
 

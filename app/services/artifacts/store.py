@@ -40,7 +40,7 @@ from app.models.skill import Skill
 from app.models.artifact import ArtifactSource
 from app.models.base import shanghai_now
 from app.models.run import RunArtifactRead
-from app.models.tool import UserTool
+from app.models.tool import SandboxLease, UserTool
 from app.services.agents.access import can_access_run_agent
 from app.services.knowledge.formats import KNOWLEDGE_EXTRA_MEDIA_TYPES, PPTX_MEDIA_TYPE
 from app.services.artifacts.private_blob_store import delete_blob, old_blob_batches, store_blob, using_s3
@@ -785,6 +785,14 @@ async def _remove_unreferenced_local_files(sessions: async_sessionmaker[AsyncSes
             if keys
             else set()
         )
+        if keys:
+            referenced.update(
+                (
+                    await db.scalars(
+                        select(SandboxLease.snapshot_storage_key).where(SandboxLease.snapshot_storage_key.in_(keys))
+                    )
+                ).all()
+            )
     removed = 0
     for path in paths:
         if path.name not in referenced:
@@ -856,6 +864,14 @@ async def prune_artifacts(
                     if old_keys
                     else set()
                 )
+                if old_keys:
+                    referenced.update(
+                        (
+                            await db.scalars(
+                                select(SandboxLease.snapshot_storage_key).where(SandboxLease.snapshot_storage_key.in_(old_keys))
+                            )
+                        ).all()
+                    )
             for key in old_keys:
                 if key not in referenced:
                     await delete_blob(root, key, settings=settings)

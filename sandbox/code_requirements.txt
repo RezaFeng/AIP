@@ -10,3 +10,5 @@ reportlab==4.4.0
 pypdf==6.2.0
 markdown==3.8
 beautifulsoup4==4.13.4
+ipykernel>=6.29,<7
+notebook>=7.2,<8

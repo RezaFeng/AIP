@@ -35,7 +35,7 @@ LABEL org.opencontainers.image.title="Y-Point API and worker" \
 RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
     && apt-get update -o Acquire::Retries=3 \
     && apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
-      ca-certificates libstdc++6 fontconfig fonts-noto-cjk \
+      ca-certificates libstdc++6 fontconfig fonts-noto-cjk bubblewrap \
       tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 ypoint \

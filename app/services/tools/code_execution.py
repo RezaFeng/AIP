@@ -3,19 +3,21 @@ import hashlib
 import json
 import os
 import stat
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Annotated
 
 from langchain_core.tools import BaseTool, ToolException, tool
 from pydantic import Field
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.enums.tool import BuiltinCapability
 from app.core.settings import AppSettings
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
-from app.models.run import AgentMessageAttachment, AgentRunMessage, RunArtifactRead
+from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage, RunArtifactRead
 from app.services.artifacts.private_blob_store import read_blob
 from app.services.artifacts.store import (
     ArtifactValidationError,
@@ -35,24 +37,21 @@ from app.services.tools.code_sandbox import (
     CodeInputFile,
     CodeOutputFile,
     CodeSandboxBackend,
-    DockerCodeSandbox,
     StatefulWorkspaceSandbox,
 )
 from app.services.tools.registry import ToolContext
+from app.services.tools.sandbox_provider import SandboxInstance, SandboxOutputFile, validate_sandbox_relpath
+from app.services.tools.sandbox_sessions import ManagedSandboxHandle, SandboxSessionManager
 
 CODE_EXECUTION_PROMPT_FRAGMENT = (
-    "\n数据分析、绘图或生成 DOCX/XLSX/PPTX/PDF/图片时用 execute_python（纯文本交付直接用 write_session_file）：\n"
-    "- 同轮共享常驻 Python 内核与持久化 /workspace（子目录与变量跨调用保留）；"
-    "附件与前序产物挂载在只读 /input/，历史文件可用 input_artifact_ids 挂载。\n"
-    "- 仅 /output/<文件名> 或 publish_files 指定文件成为最终交付物；中间图表/草稿留 /workspace/。\n"
-    "- 长文档请先用 write_workspace_file（可用 append=True）写结构化内容到 /workspace/，图表存 /workspace/figs/，"
-    "再用简短脚本渲染到 /output/，避免单次巨型代码触发输出截断。\n"
-    "- 预装 pandas/numpy/matplotlib/pillow/openpyxl/python-docx/python-pptx/reportlab/pypdf 及公文中文字体"
-    "（PDF 可 import soe_fonts; soe_fonts.register_reportlab_fonts()）；固定 Skill 模板仍用 render_skill_document。"
+    "\n计算、绘图、Shell 或生成 DOCX/XLSX/PPTX/PDF/图片用 execute_python / execute_bash（纯文本直接 write_session_file）："
+    "同会话共享常驻沙箱（持久 Python 内核 + 无外网 Bash + /workspace，只读 /input/）；"
+    "仅 /output/<文件名> 或 publish_files 为交付物，长稿先 write_workspace_file 再渲染；"
+    "预装 pandas/matplotlib/openpyxl/python-docx/python-pptx/reportlab/pypdf 及 soe_fonts。"
 )
 
 
-def _safe_input_filename(raw_name: str, used: set[str]) -> str:
+def safe_input_filename(raw_name: str, used: set[str]) -> str:
     candidate = Path(raw_name).name.replace("\x00", "").strip()
     if not candidate or candidate in {".", ".."}:
         candidate = "input_file"
@@ -68,6 +67,192 @@ def _safe_input_filename(raw_name: str, used: set[str]) -> str:
             used.add(numbered)
             return numbered
         index += 1
+
+
+async def collect_run_input_artifacts(
+    db: AsyncSession,
+    run: AgentRun,
+    context: ToolContext,
+    *,
+    extra_ids: Sequence[str],
+    max_input_bytes: int,
+) -> tuple[list[tuple[str, str, str, int, str]], list[str]]:
+    now = shanghai_now(naive=True)
+    attached_items = (
+        await db.scalars(
+            select(Artifact)
+            .join(AgentMessageAttachment, AgentMessageAttachment.artifact_id == Artifact.id)
+            .join(AgentRunMessage, AgentRunMessage.id == AgentMessageAttachment.message_id)
+            .where(
+                AgentRunMessage.run_id == run.id,
+                Artifact.owner_id == context.owner_id,
+                Artifact.source == ArtifactOrigin.UPLOAD,
+                Artifact.state == ArtifactState.READY,
+                Artifact.status == 1,
+                Artifact.is_deleted == 0,
+                Artifact.byte_size <= max_input_bytes,
+            )
+            .order_by(AgentMessageAttachment.position),
+        )
+    ).all()
+    staged_items = (
+        await db.scalars(
+            select(Artifact)
+            .where(
+                Artifact.run_id == run.id,
+                Artifact.owner_id == context.owner_id,
+                Artifact.source == ArtifactOrigin.GENERATED,
+                Artifact.state.in_((ArtifactState.PENDING, ArtifactState.READY)),
+                Artifact.status == 1,
+                Artifact.is_deleted == 0,
+                Artifact.byte_size <= max_input_bytes,
+            )
+            .order_by(Artifact.create_time, Artifact.id),
+        )
+    ).all()
+
+    ordered_artifacts: list[Artifact] = []
+    seen_artifact_ids: set[str] = set()
+    lineage_ids: list[str] = []
+
+    for item in [*attached_items, *staged_items]:
+        if item.expires_at is not None and item.expires_at <= now:
+            continue
+        if item.tool_result is not None and not await can_access_result_source(db, item.run_id, run.owner_id, item.tool_result):
+            continue
+        if item.id not in seen_artifact_ids:
+            seen_artifact_ids.add(item.id)
+            ordered_artifacts.append(item)
+
+    for requested_id in extra_ids:
+        if requested_id in seen_artifact_ids:
+            continue
+        found = await find_readable_session_file(
+            db,
+            run,
+            context,
+            requested_id,
+            media_types=None,
+            max_bytes=max_input_bytes,
+        )
+        if found is None:
+            raise ToolException(f"文件 {requested_id} 不存在或无权挂载到本次代码沙箱，请先调用 list_session_files 核对可用 ID")
+        seen_artifact_ids.add(found.id)
+        ordered_artifacts.append(found)
+        lineage_ids.append(found.id)
+
+    rows = [(item.id, item.filename, item.storage_key, item.byte_size, item.sha256) for item in ordered_artifacts]
+    return rows, lineage_ids
+
+
+async def sync_artifacts_to_sandbox(
+    handle: ManagedSandboxHandle,
+    manager: SandboxSessionManager,
+    context: ToolContext,
+    to_read: Sequence[tuple[str, str, str, int, str]],
+    *,
+    settings: AppSettings,
+) -> list[dict[str, str | int]]:
+    max_input_bytes = settings.code_sandbox.max_input_bytes
+    root = artifact_root(settings.artifact)
+    used_names: set[str] = set()
+    mounted_summary: list[dict[str, str | int]] = []
+    new_synced = dict(handle.synced_inputs)
+    changed = False
+
+    for art_id, orig_name, key, expected_size, expected_sha in to_read:
+        safe_name = safe_input_filename(orig_name, used_names)
+        existing = new_synced.get(safe_name)
+        if (
+            isinstance(existing, dict)
+            and existing.get("artifact_id") == art_id
+            and existing.get("sha256") == expected_sha
+            and existing.get("byte_size") == expected_size
+        ):
+            mounted_summary.append({"artifact_id": art_id, "filename": safe_name, "path": f"/input/{safe_name}", "byte_size": expected_size})
+            continue
+        try:
+            blob = await read_blob(root, key, max_bytes=max_input_bytes, settings=settings.artifact)
+        except Exception:
+            raise ToolException(f"读取输入文件 {orig_name} 失败") from None
+        if len(blob) != expected_size or hashlib.sha256(blob).hexdigest() != expected_sha:
+            raise ToolException(f"输入文件 {orig_name} 完整性校验失败")
+        await handle.instance.write_file(f"inputs/{safe_name}", blob, append=False)
+        new_synced[safe_name] = {
+            "artifact_id": art_id,
+            "sha256": expected_sha,
+            "byte_size": expected_size,
+        }
+        changed = True
+        mounted_summary.append({"artifact_id": art_id, "filename": safe_name, "path": f"/input/{safe_name}", "byte_size": expected_size})
+
+    if changed:
+        handle.synced_inputs = new_synced
+        await manager.save_synced_inputs(
+            context.sessions,
+            handle.lease_id,
+            new_synced,
+            settings.code_sandbox.idle_ttl_seconds,
+        )
+    return mounted_summary
+
+
+async def collect_publish_outputs_from_instance(
+    instance: SandboxInstance,
+    publish_files: Sequence[str],
+) -> list[SandboxOutputFile]:
+    outputs: list[SandboxOutputFile] = []
+    seen_names: set[str] = set()
+    for rel_raw in publish_files:
+        rel_posix = validate_sandbox_relpath(rel_raw, allow_inputs=False)
+        try:
+            raw = await instance.read_file(rel_posix)
+        except FileNotFoundError:
+            raise ValueError(f"publish_files 指定的工作区文件不存在：{rel_posix}") from None
+        if len(raw) == 0 or len(raw) > MAX_GENERATED_FILE_BYTES:
+            raise ValueError(f"publish_files 指定的文件为空或超过 10 MiB 限制：{rel_posix}")
+        out_name = Path(rel_posix).name
+        if out_name in seen_names:
+            continue
+        seen_names.add(out_name)
+        outputs.append(SandboxOutputFile(filename=out_name, content=raw))
+    return outputs
+
+
+async def stage_sandbox_outputs(
+    context: ToolContext,
+    outputs: Sequence[CodeOutputFile | SandboxOutputFile],
+    *,
+    settings: AppSettings,
+) -> tuple[list[dict[str, str | int]], list[dict[str, str]]]:
+    root = artifact_root(settings.artifact)
+    staged_outputs: list[dict[str, str | int]] = []
+    skipped_outputs: list[dict[str, str]] = []
+    for out_file in outputs:
+        try:
+            artifact = await stage_generated_artifact(
+                context.sessions,
+                context.run_id,
+                context.owner_id,
+                context.lease_token,
+                out_file.filename,
+                out_file.content,
+                root,
+                replace_pending=True,
+                settings=settings.artifact,
+                redis_enabled=settings.run.redis_enabled,
+            )
+            staged_outputs.append(
+                {
+                    "artifact_id": artifact.id,
+                    "filename": artifact.filename,
+                    "media_type": artifact.media_type,
+                    "byte_size": artifact.byte_size,
+                }
+            )
+        except ArtifactValidationError as exc:
+            skipped_outputs.append({"filename": out_file.filename, "reason": str(exc)})
+    return staged_outputs, skipped_outputs
 
 
 def _load_inputs_manifest(workspace_dir: Path) -> dict[str, dict[str, str | int]]:
@@ -112,23 +297,28 @@ def _read_publish_files(workspace_dir: Path, publish_files: list[str]) -> list[C
     return outputs
 
 
-def code_execution_tool(context: ToolContext, *, backend: CodeSandboxBackend | None = None) -> BaseTool:
+def code_execution_tool(
+    context: ToolContext,
+    *,
+    backend: CodeSandboxBackend | None = None,
+    sandbox_manager: SandboxSessionManager | None = None,
+) -> BaseTool:
     settings = getattr(context, "settings", None) or AppSettings()
-    sandbox = backend if backend is not None else DockerCodeSandbox(settings.code_sandbox)
+    manager = sandbox_manager if sandbox_manager is not None else (SandboxSessionManager(settings=settings) if backend is None else None)
 
     @tool(
         "execute_python",
-        description="无网络常驻 Python 内核（工作目录 /workspace，只读输入 /input/，最终交付写 /output/ 或 publish_files）。",
+        description="会话常驻 Python 内核（/workspace，只读 /input/，交付写 /output/ 或 publish_files）。",
     )
     async def execute_python(
         code: Annotated[str, Field(description="Python 代码")],
         input_artifact_ids: Annotated[
             list[str] | None,
-            Field(default=None, max_length=10, description="可选，额外挂载到 /input/ 的 artifact_id"),
+            Field(default=None, max_length=10, description="额外挂载 /input/ 的 ID"),
         ] = None,
         publish_files: Annotated[
             list[str] | None,
-            Field(default=None, description="可选，成功后发布为交付物的 /workspace 相对路径"),
+            Field(default=None, description="发布交付的相对路径"),
         ] = None,
     ) -> str:
         max_input_bytes = settings.code_sandbox.max_input_bytes
@@ -143,77 +333,16 @@ def code_execution_tool(context: ToolContext, *, backend: CodeSandboxBackend | N
                 enabled=lambda current: current.id == context.run_id
                 and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ()),
             )
-            now = shanghai_now(naive=True)
-            attached_items = (
-                await db.scalars(
-                    select(Artifact)
-                    .join(AgentMessageAttachment, AgentMessageAttachment.artifact_id == Artifact.id)
-                    .join(AgentRunMessage, AgentRunMessage.id == AgentMessageAttachment.message_id)
-                    .where(
-                        AgentRunMessage.run_id == run.id,
-                        Artifact.owner_id == context.owner_id,
-                        Artifact.source == ArtifactOrigin.UPLOAD,
-                        Artifact.state == ArtifactState.READY,
-                        Artifact.status == 1,
-                        Artifact.is_deleted == 0,
-                        Artifact.byte_size <= max_input_bytes,
-                    )
-                    .order_by(AgentMessageAttachment.position),
-                )
-            ).all()
-            staged_items = (
-                await db.scalars(
-                    select(Artifact)
-                    .where(
-                        Artifact.run_id == run.id,
-                        Artifact.owner_id == context.owner_id,
-                        Artifact.source == ArtifactOrigin.GENERATED,
-                        Artifact.state.in_((ArtifactState.PENDING, ArtifactState.READY)),
-                        Artifact.status == 1,
-                        Artifact.is_deleted == 0,
-                        Artifact.byte_size <= max_input_bytes,
-                    )
-                    .order_by(Artifact.create_time, Artifact.id),
-                )
-            ).all()
-
-            ordered_artifacts: list[Artifact] = []
-            seen_artifact_ids: set[str] = set()
-            lineage_ids: list[str] = []
-
-            for item in [*attached_items, *staged_items]:
-                if item.expires_at is not None and item.expires_at <= now:
-                    continue
-                if item.tool_result is not None and not await can_access_result_source(db, item.run_id, run.owner_id, item.tool_result):
-                    continue
-                if item.id not in seen_artifact_ids:
-                    seen_artifact_ids.add(item.id)
-                    ordered_artifacts.append(item)
-
-            for requested_id in extra_ids:
-                if requested_id in seen_artifact_ids:
-                    continue
-                found = await find_readable_session_file(
-                    db,
-                    run,
-                    context,
-                    requested_id,
-                    media_types=None,
-                    max_bytes=max_input_bytes,
-                )
-                if found is None:
-                    raise ToolException(f"文件 {requested_id} 不存在或无权挂载到本次代码沙箱，请先调用 list_session_files 核对可用 ID")
-                seen_artifact_ids.add(found.id)
-                ordered_artifacts.append(found)
-                lineage_ids.append(found.id)
-
-            to_read = [
-                (item.id, item.filename, item.storage_key, item.byte_size, item.sha256)
-                for item in ordered_artifacts
-            ]
+            to_read, lineage_ids = await collect_run_input_artifacts(
+                db,
+                run,
+                context,
+                extra_ids=extra_ids,
+                max_input_bytes=max_input_bytes,
+            )
             workspace_dir = (
                 await resolve_run_workspace_dir(db, run, settings)
-                if isinstance(sandbox, StatefulWorkspaceSandbox)
+                if backend is not None and isinstance(backend, StatefulWorkspaceSandbox)
                 else None
             )
 
@@ -226,13 +355,39 @@ def code_execution_tool(context: ToolContext, *, backend: CodeSandboxBackend | N
         mounted_summary: list[dict[str, str | int]] = []
         timeout_seconds = effective_tool_timeout(run.tool_timeout_seconds, tool_name="execute_python", settings=settings)
         workspace_changed_files: list[str] = []
+        all_outputs: list[CodeOutputFile | SandboxOutputFile] = []
 
-        if isinstance(sandbox, StatefulWorkspaceSandbox) and workspace_dir is not None:
+        if backend is None:
+            assert manager is not None
+            handle = await manager.acquire_for_run(context.sessions, run, settings)
+            mounted_summary = await sync_artifacts_to_sandbox(handle, manager, context, to_read, settings=settings)
+            before_files = {item.path: item.byte_size for item in await handle.instance.list_files(include_inputs=False)}
+            try:
+                async with asyncio.timeout(timeout_seconds + 5):
+                    execution = await handle.instance.exec_python(code, timeout_seconds=timeout_seconds)
+            except ValueError as exc:
+                raise ToolException(str(exc)) from None
+            after_files = {item.path: item.byte_size for item in await handle.instance.list_files(include_inputs=False)}
+            workspace_changed_files = sorted(
+                rel_path for rel_path, size in after_files.items() if before_files.get(rel_path) != size
+            )
+            all_outputs.extend(execution.output_files)
+            if execution.exit_code == 0 and publish_list:
+                try:
+                    extra_outputs = await collect_publish_outputs_from_instance(handle.instance, publish_list)
+                except ValueError as exc:
+                    raise ToolException(str(exc)) from None
+                existing_names = {item.filename for item in all_outputs}
+                for item in extra_outputs:
+                    if item.filename not in existing_names:
+                        all_outputs.append(item)
+                        existing_names.add(item.filename)
+        elif isinstance(backend, StatefulWorkspaceSandbox) and workspace_dir is not None:
             inputs_dir = workspace_dir / "inputs"
             manifest = await asyncio.to_thread(_load_inputs_manifest, workspace_dir)
             new_manifest: dict[str, dict[str, str | int]] = {}
             for art_id, orig_name, key, expected_size, expected_sha in to_read:
-                safe_name = _safe_input_filename(orig_name, used_names)
+                safe_name = safe_input_filename(orig_name, used_names)
                 existing = manifest.get(safe_name)
                 cached_target = inputs_dir / safe_name
                 if (
@@ -264,7 +419,7 @@ def code_execution_tool(context: ToolContext, *, backend: CodeSandboxBackend | N
             before_snap = await asyncio.to_thread(snapshot_workspace_files, workspace_dir, include_inputs=False)
             try:
                 async with asyncio.timeout(timeout_seconds + 5):
-                    execution = await sandbox.execute_in_workspace(
+                    execution = await backend.execute_in_workspace(
                         code,
                         run_id=context.run_id,
                         workspace_dir=workspace_dir,
@@ -278,6 +433,17 @@ def code_execution_tool(context: ToolContext, *, backend: CodeSandboxBackend | N
                 for rel_path, meta in sorted(after_snap.items())
                 if before_snap.get(rel_path) != meta
             ]
+            all_outputs.extend(execution.output_files)
+            if execution.exit_code == 0 and publish_list:
+                try:
+                    extra_outputs = await asyncio.to_thread(_read_publish_files, workspace_dir, publish_list)
+                except ValueError as exc:
+                    raise ToolException(str(exc)) from None
+                existing_names = {item.filename for item in all_outputs}
+                for item in extra_outputs:
+                    if item.filename not in existing_names:
+                        all_outputs.append(item)
+                        existing_names.add(item.filename)
         else:
             input_files: list[CodeInputFile] = []
             for art_id, orig_name, key, expected_size, expected_sha in to_read:
@@ -287,14 +453,15 @@ def code_execution_tool(context: ToolContext, *, backend: CodeSandboxBackend | N
                     raise ToolException(f"读取输入文件 {orig_name} 失败") from None
                 if len(blob) != expected_size or hashlib.sha256(blob).hexdigest() != expected_sha:
                     raise ToolException(f"输入文件 {orig_name} 完整性校验失败")
-                safe_name = _safe_input_filename(orig_name, used_names)
+                safe_name = safe_input_filename(orig_name, used_names)
                 input_files.append(CodeInputFile(filename=safe_name, content=blob))
                 mounted_summary.append({"artifact_id": art_id, "filename": safe_name, "path": f"/input/{safe_name}", "byte_size": len(blob)})
             try:
                 async with asyncio.timeout(timeout_seconds + 5):
-                    execution = await sandbox.execute(code, input_files=input_files, timeout_seconds=timeout_seconds)
+                    execution = await backend.execute(code, input_files=input_files, timeout_seconds=timeout_seconds)
             except ValueError as exc:
                 raise ToolException(str(exc)) from None
+            all_outputs.extend(execution.output_files)
 
         async with context.sessions.begin() as db:
             active_run = await context.require_active(
@@ -318,44 +485,7 @@ def code_execution_tool(context: ToolContext, *, backend: CodeSandboxBackend | N
                     if src_id not in existing_reads:
                         db.add(RunArtifactRead(run_id=active_run.id, owner_id=context.owner_id, source_artifact_id=src_id))
 
-        all_outputs = list(execution.output_files)
-        if execution.exit_code == 0 and publish_list and workspace_dir is not None:
-            try:
-                extra_outputs = await asyncio.to_thread(_read_publish_files, workspace_dir, publish_list)
-            except ValueError as exc:
-                raise ToolException(str(exc)) from None
-            existing_names = {item.filename for item in all_outputs}
-            for item in extra_outputs:
-                if item.filename not in existing_names:
-                    all_outputs.append(item)
-                    existing_names.add(item.filename)
-
-        staged_outputs: list[dict[str, str | int]] = []
-        skipped_outputs: list[dict[str, str]] = []
-        for out_file in all_outputs:
-            try:
-                artifact = await stage_generated_artifact(
-                    context.sessions,
-                    context.run_id,
-                    context.owner_id,
-                    context.lease_token,
-                    out_file.filename,
-                    out_file.content,
-                    root,
-                    replace_pending=True,
-                    settings=settings.artifact,
-                    redis_enabled=settings.run.redis_enabled,
-                )
-                staged_outputs.append(
-                    {
-                        "artifact_id": artifact.id,
-                        "filename": artifact.filename,
-                        "media_type": artifact.media_type,
-                        "byte_size": artifact.byte_size,
-                    }
-                )
-            except ArtifactValidationError as exc:
-                skipped_outputs.append({"filename": out_file.filename, "reason": str(exc)})
+        staged_outputs, skipped_outputs = await stage_sandbox_outputs(context, all_outputs, settings=settings)
 
         payload: dict[str, object] = {
             "exit_code": execution.exit_code,

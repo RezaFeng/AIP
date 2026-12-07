@@ -22,7 +22,7 @@ from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import BASE_DIR, BaseConfig, get_config, normalize_env, resolve_env_files
-from app.core.settings import AppSettings, ArtifactStorageSettings, ScriptSandboxSettings
+from app.core.settings import AppSettings, ArtifactStorageSettings
 from app.core.worker_logging import WorkerLogCapture
 
 
@@ -68,6 +68,7 @@ from app.services.mcp.provider import McpToolProvider
 from app.services.mcp.sessions import RunMcpSessions
 from app.services.tools.environments import prepare_next_tool_environment
 from app.services.tools.resources import prune_tool_resources
+from app.services.tools.sandbox_sessions import SandboxSessionManager, hibernate_expired_sandboxes
 from app.services.knowledge.jobs import process_next_knowledge_job, prune_deleted_knowledge_blobs
 from app.services.memory.embeddings import process_next_memory_embedding
 from app.services.memory.extraction import process_next_memory_job, prune_memory_job_metadata
@@ -102,18 +103,24 @@ async def _background_job_loop(
         await asyncio.sleep(idle_seconds)
 
 
-async def _tool_resource_loop(settings: ScriptSandboxSettings) -> None:
-    """定期核对强杀残留与容量，不依赖对话队列是否空闲。"""
+async def _tool_resource_loop(settings: AppSettings, sandbox_manager: SandboxSessionManager) -> None:
     while True:
         try:
-            resources = await prune_tool_resources(AsyncSessionLocal, settings=settings)
+            resources = await prune_tool_resources(AsyncSessionLocal, settings=settings.script_sandbox)
             if any(resources[key] for key in ("containers", "networks", "directories", "unknown_invocations")):
                 logger.info("工具资源核对完成：{}", resources)
+            hibernated = await hibernate_expired_sandboxes(
+                AsyncSessionLocal,
+                provider=sandbox_manager.provider,
+                settings=settings,
+            )
+            if hibernated["hibernated"] or hibernated["destroyed"]:
+                logger.info("空闲会话沙箱休眠回收完成：{}", hibernated)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.error("工具资源核对失败：{}", type(exc).__name__)
-        await asyncio.sleep(settings.resource_reconcile_seconds)
+        await asyncio.sleep(settings.script_sandbox.resource_reconcile_seconds)
 
 
 async def _knowledge_cleanup_loop(idle_seconds: float, settings: AppSettings) -> None:
@@ -241,9 +248,15 @@ async def run_worker(
         await checkpointer.setup()
     worker_id = str(uuid4()) if not once else None
     mcp_pool = RunMcpSessions(settings=app_settings.mcp)
+    sandbox_manager = SandboxSessionManager(settings=app_settings)
     health_file = Path(config.WORKER_HEALTH_FILE) if config.WORKER_HEALTH_FILE and not once else None
     root = artifact_path or artifact_root(app_settings.artifact)
-    resolve_tools = make_worker_tool_resolver(AsyncSessionLocal, mcp_provider=McpToolProvider(mcp_pool, settings=app_settings.mcp), settings=app_settings)
+    resolve_tools = make_worker_tool_resolver(
+        AsyncSessionLocal,
+        mcp_provider=McpToolProvider(mcp_pool, settings=app_settings.mcp),
+        sandbox_manager=sandbox_manager,
+        settings=app_settings,
+    )
     heartbeat_task = None
     resource_task = None
     if worker_id is not None:
@@ -252,7 +265,7 @@ async def run_worker(
         if health_file is not None:
             health_file.write_text(worker_id, encoding="utf-8")
         heartbeat_task = asyncio.create_task(_heartbeat_loop(worker_id, heartbeat_seconds))
-        resource_task = asyncio.create_task(_tool_resource_loop(app_settings.script_sandbox))
+        resource_task = asyncio.create_task(_tool_resource_loop(app_settings, sandbox_manager))
     dispatch_task = None
     background_tasks: list[asyncio.Task[None]] = []
     try:
@@ -374,6 +387,7 @@ async def run_worker(
             task.cancel()
         await asyncio.gather(*background_tasks, return_exceptions=True)
         await mcp_pool.aclose()
+        await sandbox_manager.aclose()
         if health_file is not None:
             health_file.unlink(missing_ok=True)
         if resource_task is not None:

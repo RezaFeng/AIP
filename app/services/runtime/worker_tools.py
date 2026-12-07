@@ -31,9 +31,11 @@ from app.models.skill import SkillScript
 from app.models.skill import SkillTemplate
 from app.models.tool import RunTool, ToolInvocation, UserTool
 from app.models.workspace import WorkspaceDispatch
+from app.services.tools.bash_execution import bash_execution_tool
 from app.services.tools.call_timeouts import effective_tool_timeout
 from app.services.tools.code_execution import CODE_EXECUTION_PROMPT_FRAGMENT, code_execution_tool
-from app.services.tools.code_sandbox import CodeSandboxBackend, DockerCodeSandbox
+from app.services.tools.code_sandbox import CodeSandboxBackend
+from app.services.tools.sandbox_sessions import SandboxSessionManager
 from app.services.knowledge.tool import knowledge_context_tool, knowledge_search_tool
 from app.services.mcp.agent_binding import load_run_mcp_tool, load_run_mcp_tools, mcp_model_tool_name
 from app.services.mcp.auth import assemble_headers
@@ -368,7 +370,7 @@ class SessionFileToolSource:
             ),
             ToolSpec(
                 name="write_session_file",
-                factory=write_session_file_tool,
+                factory=lambda tool_context: write_session_file_tool(tool_context, sandbox_manager=context.sandbox_manager),
                 enabled=lambda current: current.id == run.id,
                 requires_approval=False,
                 effect=ToolEffect.READ,
@@ -387,7 +389,7 @@ class SessionFileToolSource:
             ),
             ToolSpec(
                 name="write_workspace_file",
-                factory=write_workspace_file_tool,
+                factory=lambda tool_context: write_workspace_file_tool(tool_context, sandbox_manager=context.sandbox_manager),
                 enabled=lambda current: current.id == run.id,
                 requires_approval=False,
                 effect=ToolEffect.READ,
@@ -396,7 +398,7 @@ class SessionFileToolSource:
             ),
             ToolSpec(
                 name="read_workspace_file",
-                factory=read_workspace_file_tool,
+                factory=lambda tool_context: read_workspace_file_tool(tool_context, sandbox_manager=context.sandbox_manager),
                 enabled=lambda current: current.id == run.id,
                 requires_approval=False,
                 effect=ToolEffect.READ,
@@ -405,7 +407,7 @@ class SessionFileToolSource:
             ),
             ToolSpec(
                 name="list_workspace_files",
-                factory=list_workspace_files_tool,
+                factory=lambda tool_context: list_workspace_files_tool(tool_context, sandbox_manager=context.sandbox_manager),
                 enabled=lambda current: current.id == run.id,
                 requires_approval=False,
                 effect=ToolEffect.READ,
@@ -505,8 +507,6 @@ class WorkspaceDeliveryToolSource:
 
 
 class CodeExecutionToolSource:
-    """为具备代码执行内置能力且启用沙箱的 Run 提供隔离 Python 执行工具。"""
-
     async def specs(self, _db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
         if not _supports_tools(context.model):
             return ()
@@ -517,14 +517,33 @@ class CodeExecutionToolSource:
         return (
             ToolSpec(
                 name="execute_python",
-                factory=lambda tool_context: code_execution_tool(tool_context, backend=context.code_sandbox_backend),
+                factory=lambda tool_context: code_execution_tool(
+                    tool_context,
+                    backend=context.code_sandbox_backend,
+                    sandbox_manager=context.sandbox_manager,
+                ),
                 enabled=lambda current: current.model_id is not None
                 and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ()),
                 requires_approval=False,
                 effect=ToolEffect.READ,
                 recovery=RecoveryPolicy.IDEMPOTENT,
                 staged=True,
+                display_name="Python 代码执行",
                 prompt_fragment=CODE_EXECUTION_PROMPT_FRAGMENT,
+            ),
+            ToolSpec(
+                name="execute_bash",
+                factory=lambda tool_context: bash_execution_tool(
+                    tool_context,
+                    sandbox_manager=context.sandbox_manager,
+                ),
+                enabled=lambda current: current.model_id is not None
+                and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ()),
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.IDEMPOTENT,
+                staged=True,
+                display_name="沙箱 Bash 命令",
             ),
         )
 
@@ -620,6 +639,7 @@ class SkillScriptRunnerToolSource:
                         args=cli_args,
                         allow_plain_output=True,
                         settings=tool_ctx.settings.script_sandbox,
+                        sandbox_provider=context.sandbox_manager.provider if context.sandbox_manager is not None else None,
                     )
                 except ScriptInputRejected as exc:
                     raise ScriptInputToolError(
@@ -840,6 +860,7 @@ class ScriptToolSource(_UserToolSourceBase):
                     **options,
                     **package_options,
                     settings=active_settings.script_sandbox,
+                    sandbox_provider=source_context.sandbox_manager.provider if source_context.sandbox_manager is not None else None,
                 )
             except ScriptInputRejected as exc:
                 if selected_version.effect != ToolEffect.READ:
@@ -1312,8 +1333,6 @@ def default_tool_sources() -> tuple[ToolSource, ...]:
 
 
 class WorkerToolResolver:
-    """解析本次 Run 获准使用的工具并向外暴露显式的审批计时暂停契约。"""
-
     def __init__(
         self,
         sessions: async_sessionmaker[AsyncSession],
@@ -1321,26 +1340,28 @@ class WorkerToolResolver:
         mcp_provider: McpToolProvider | None = None,
         sources: Sequence[ToolSource] | None = None,
         code_sandbox_backend: CodeSandboxBackend | None = None,
+        sandbox_manager: SandboxSessionManager | None = None,
         settings: AppSettings | None = None,
     ) -> None:
         self._sessions = sessions
         self._mcp_provider = mcp_provider
         self._sources = sources
         self._settings = settings if settings is not None else AppSettings()
-        self._code_sandbox_backend = (
-            code_sandbox_backend
-            if code_sandbox_backend is not None
-            else DockerCodeSandbox(self._settings.code_sandbox)
+        self._code_sandbox_backend = code_sandbox_backend
+        self._sandbox_manager = (
+            sandbox_manager
+            if sandbox_manager is not None
+            else (SandboxSessionManager(settings=self._settings) if code_sandbox_backend is None else None)
         )
 
     async def __call__(self, db: AsyncSession, run: AgentRun) -> tuple[list[BaseTool], dict[str, bool]]:
-        """遍历 ToolSource 注册表并解析本次 Run 获准使用的工具及其审批配置。"""
         model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
         source_context = ToolSourceContext(
             sessions=self._sessions,
             mcp_provider=self._mcp_provider,
             model=model,
             code_sandbox_backend=self._code_sandbox_backend,
+            sandbox_manager=self._sandbox_manager,
             settings=self._settings,
         )
         active_sources = self._sources if self._sources is not None else (*default_tool_sources(), *iter_tool_sources())
@@ -1355,8 +1376,12 @@ class WorkerToolResolver:
             if self._mcp_provider is not None:
                 await self._mcp_provider.close_run(run_id)
         finally:
-            if isinstance(self._code_sandbox_backend, RunSessionCloseAware):
-                await self._code_sandbox_backend.close_run(run_id)
+            try:
+                if self._sandbox_manager is not None:
+                    await self._sandbox_manager.close_run(run_id)
+            finally:
+                if isinstance(self._code_sandbox_backend, RunSessionCloseAware):
+                    await self._code_sandbox_backend.close_run(run_id)
 
 
 def make_worker_tool_resolver(
@@ -1366,9 +1391,9 @@ def make_worker_tool_resolver(
     mcp_provider: McpToolProvider | None = None,
     sources: Sequence[ToolSource] | None = None,
     code_sandbox_backend: CodeSandboxBackend | None = None,
+    sandbox_manager: SandboxSessionManager | None = None,
     settings: AppSettings | None = None,
 ) -> WorkerToolResolver:
-    """构造带强类型 MCP 供应器与审批暂停感知能力的工具解析器。"""
     active_settings = settings or AppSettings()
     provider = mcp_provider if mcp_provider is not None else (McpToolProvider(mcp_sessions, settings=active_settings.mcp) if mcp_sessions is not None else None)
     return WorkerToolResolver(
@@ -1376,5 +1401,6 @@ def make_worker_tool_resolver(
         mcp_provider=provider,
         sources=sources,
         code_sandbox_backend=code_sandbox_backend,
+        sandbox_manager=sandbox_manager,
         settings=settings,
     )

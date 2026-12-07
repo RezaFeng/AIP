@@ -36,6 +36,30 @@ BUILTIN_TOOL_CATALOG: tuple[BuiltinToolEntry, ...] = (
         tier="system",
     ),
     BuiltinToolEntry(
+        model_name="delete_session_file",
+        display_name="删除待发布文件",
+        description="撤回本轮待发布生成产物",
+        tier="system",
+    ),
+    BuiltinToolEntry(
+        model_name="write_workspace_file",
+        display_name="写入工作区文件",
+        description="写入或追加会话沙箱 /workspace 中间文本文件",
+        tier="system",
+    ),
+    BuiltinToolEntry(
+        model_name="read_workspace_file",
+        display_name="读取工作区文件",
+        description="分页读取会话沙箱 /workspace 文本文件",
+        tier="system",
+    ),
+    BuiltinToolEntry(
+        model_name="list_workspace_files",
+        display_name="列出工作区文件",
+        description="列出会话沙箱 /workspace 内文件清单及大小",
+        tier="system",
+    ),
+    BuiltinToolEntry(
         model_name="read_tool_result",
         display_name="分页读取工具结果",
         description="按字符偏移分段读取大工具结果或大 MCP 响应快照",
@@ -98,7 +122,14 @@ BUILTIN_TOOL_CATALOG: tuple[BuiltinToolEntry, ...] = (
     BuiltinToolEntry(
         model_name="execute_python",
         display_name="Python 代码执行",
-        description="在无网络受限容器中运行 Python 进行数据分析、图表绘制与各类文档产物生成",
+        description="在独立无外网会话沙箱常驻 Python 内核中运行数据分析、绘图与文档生成",
+        tier="capability",
+        capability_key="code_execution",
+    ),
+    BuiltinToolEntry(
+        model_name="execute_bash",
+        display_name="沙箱 Bash 命令",
+        description="在独立无外网会话沙箱 /workspace 中执行受控 Bash 命令",
         tier="capability",
         capability_key="code_execution",
     ),

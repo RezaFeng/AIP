@@ -62,9 +62,10 @@ class ScriptSandboxSettings:
 
 @dataclass(frozen=True, slots=True)
 class CodeSandboxSettings:
-    """内置 execute_python 无网络代码沙箱资源配置。"""
-
     enabled: bool = True
+    backend: str = "auto"
+    service_url: str = ""
+    service_api_key: str = ""
     image: str = "y-point-code-sandbox:1"
     timeout_seconds: int = 60
     memory_mib: int = 512
@@ -73,6 +74,10 @@ class CodeSandboxSettings:
     tmpfs_mib: int = 64
     nofile_limit: int = 512
     max_input_bytes: int = 50 * 1024 * 1024
+    idle_ttl_seconds: int = 1200
+    warm_pool_max_idle: int = 1
+    enable_network_deny_policy: bool = True
+    oci_runtime: str = ""
     storage_dir: str = ".run-private/tool-sandbox"
     dependency_storage_dir: str = ".run-private/tool-dependencies"
 

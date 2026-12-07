@@ -13,7 +13,7 @@ from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.run import RunState
-from app.core.enums.tool import ToolFeedbackFailure
+from app.core.enums.tool import BuiltinCapability, ToolFeedbackFailure
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.settings import AppSettings, ArtifactStorageSettings
 from app.models.run import AgentMessageAttachment
@@ -40,6 +40,7 @@ from app.services.artifacts.attachment_text import (
 from app.services.artifacts.private_blob_store import delete_blob, read_blob, using_s3
 from app.services.sessions.workspace_fs import resolve_run_workspace_dir
 from app.services.tools.registry import ToolContext
+from app.services.tools.sandbox_sessions import SandboxSessionManager
 from app.services.workspace.handoff import (
     WorkspaceHandoffUnavailable,
     can_read_workspace_sources,
@@ -51,10 +52,9 @@ from app.services.workspace.handoff import (
 def session_files_prompt_fragment(settings: ArtifactStorageSettings | None = None) -> str:
     max_bytes = (settings if settings is not None else ArtifactStorageSettings()).attachment_context_max_bytes
     return (
-        "\n文件分两层："
-        "中间草稿/大纲/数据/脚本写 /workspace（write_workspace_file 支持子目录与 append=True，read/list_workspace_file 查看，不混入用户交付卡片）；"
-        "最终交付用 list/read_session_file 读附件，纯文本交付用 write_session_file(filename, content)，撤回待定交付用 delete_session_file。"
-        f"附件提取预算 {max_bytes} 字节；超长或历史文件请分页读完再结论。"
+        "\n文件分两层：草稿/中间文件用 write/read/list_workspace_file（/workspace，不入交付卡片）；"
+        "交付层用 list/read_session_file 读附件、write_session_file 写纯文本、delete_session_file 撤回待定产物。"
+        f"附件预算 {max_bytes} 字节。"
     )
 
 
@@ -315,12 +315,16 @@ def read_session_file_tool(context: ToolContext) -> BaseTool:
     return read_session_file
 
 
-def write_session_file_tool(context: ToolContext) -> BaseTool:
+def write_session_file_tool(
+    context: ToolContext,
+    *,
+    sandbox_manager: SandboxSessionManager | None = None,
+) -> BaseTool:
     settings = getattr(context, "settings", None) or AppSettings()
 
     @tool(
         "write_session_file",
-        description="直接创建或更新会话纯文本交付文件（支持 .md/.txt/.json/.csv/.tsv/.html/.xml/.yaml/.yml/.svg/.sql/.py/.js/.ts），无需容器即可交付下载。",
+        description="创建或更新会话纯文本交付文件（.md/.txt/.json/.csv/.html/.yaml/.py 等）。",
     )
     async def write_session_file(filename: str, content: str, overwrite: bool = True) -> str:
         clean_name = filename.strip() if isinstance(filename, str) else ""
@@ -342,7 +346,7 @@ def write_session_file_tool(context: ToolContext) -> BaseTool:
         data = content.encode("utf-8")
         async with context.sessions() as db:
             run = await context.require_active(db, enabled=lambda current: current.id == context.run_id)
-            workspace_dir = await resolve_run_workspace_dir(db, run, settings)
+            workspace_dir = await resolve_run_workspace_dir(db, run, settings) if sandbox_manager is None else None
         try:
             artifact = await stage_generated_artifact(
                 context.sessions,
@@ -358,7 +362,15 @@ def write_session_file_tool(context: ToolContext) -> BaseTool:
             )
         except ArtifactValidationError as exc:
             raise ToolException(str(exc)) from None
-        await asyncio.to_thread(_mirror_deliverable_to_workspace, workspace_dir, clean_name, data)
+        if sandbox_manager is not None:
+            if (
+                settings.code_sandbox.enabled
+                and BuiltinCapability.CODE_EXECUTION.value in (run.agent_builtin_capabilities or ())
+            ):
+                handle = await sandbox_manager.acquire_for_run(context.sessions, run, settings)
+                await handle.instance.write_file(clean_name, data, append=False)
+        elif workspace_dir is not None:
+            await asyncio.to_thread(_mirror_deliverable_to_workspace, workspace_dir, clean_name, data)
         return json.dumps(
             {
                 "artifact_id": artifact.id,

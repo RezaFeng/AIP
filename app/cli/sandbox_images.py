@@ -5,6 +5,7 @@
 
 """供部署入口读取沙箱镜像引用；查询失败即返回非零，不执行删除。"""
 
+import argparse
 import asyncio
 import json
 import re
@@ -23,20 +24,25 @@ from app.models.tool import ToolExecutionLease
 from app.services.tools.environments import docker_output
 
 
-async def image_references(sessions: async_sessionmaker) -> dict:
-    """保留明确的历史镜像引用，区分不可执行的未绑定旧版本与真正缺失的引用。"""
-    metadata = json.loads(await docker_output("image", "inspect", get_config().SCRIPT_SANDBOX_IMAGE))
-    current = metadata[0]["Id"]
-    if re.fullmatch(r"sha256:[a-f0-9]{64}", current) is None:
+async def _resolve_image_id(tag: str, overrides: dict[str, str]) -> str:
+    if tag in overrides:
+        identifier = overrides[tag]
+    else:
+        metadata = json.loads(await docker_output("image", "inspect", tag))
+        identifier = metadata[0]["Id"]
+    if re.fullmatch(r"sha256:[a-f0-9]{64}", identifier) is None:
         raise ValueError("配置沙箱镜像 ID 无效")
+    return identifier
+
+
+async def image_references(sessions: async_sessionmaker, *, image_ids: dict[str, str] | None = None) -> dict:
+    overrides = image_ids or {}
+    current = await _resolve_image_id(get_config().SCRIPT_SANDBOX_IMAGE, overrides)
     images = {
         current: ["deployment-config"],
     }
     for profile in get_config().MCP_STDIO_PROFILES.values():
-        metadata = json.loads(await docker_output("image", "inspect", profile["image"]))
-        identifier = metadata[0]["Id"]
-        if re.fullmatch(r"sha256:[a-f0-9]{64}", identifier) is None:
-            raise ValueError("MCP stdio 镜像 ID 无效")
+        identifier = await _resolve_image_id(profile["image"], overrides)
         images.setdefault(identifier, []).append("mcp-profile")
     unresolved = 0
     unresolved_details = []
@@ -86,11 +92,18 @@ async def image_references(sessions: async_sessionmaker) -> dict:
 
 
 def main() -> None:
-    """仅输出结构化引用快照，数据库和 Docker 异常不能降级为空列表。"""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--image-id", action="append", default=[])
+    args = parser.parse_args()
+    overrides: dict[str, str] = {}
+    for entry in args.image_id:
+        if "=" in entry:
+            tag, digest = entry.split("=", 1)
+            overrides[tag] = digest
+
     async def collect() -> dict:
-        """在成功与失败后关闭数据库连接。"""
         try:
-            return await image_references(AsyncSessionLocal)
+            return await image_references(AsyncSessionLocal, image_ids=overrides)
         finally:
             await close_db()
 

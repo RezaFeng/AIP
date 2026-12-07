@@ -50,7 +50,7 @@ flowchart LR
 - **实时流式交付**：常规对话与文件生成均实时推送 `TEXT_DELTA`，不基于用户原文正则做事前流压制或事后拦截；仅当运行显式绑定带模板输出契约的 `RunSkill` 时执行结构化模板校验。
 - **持久化工作区（`/workspace`）**：`app/services/sessions/workspace_fs.py` 为每个会话/工作区主对话维护持久化隔离目录（`write_workspace_file` 支持子目录与 `append=True` 分段写入、`read_workspace_file`、`list_workspace_files`），用于保存大纲、草稿、结构化数据、图表素材与辅助脚本，在跨调用与跨轮次间持续可见且不混入用户交付卡片。
 - **用户最终交付文件（Artifact）**：单轮生成交付不设人工文件数量上限，仅受单文件体积上限（`MAX_GENERATED_FILE_BYTES`）与用户存储总配额（`enforce_owner_quota`）约束；`MAX_FILES = 5`（`app/services/artifacts/store.py`）仅用于 HTTP 单批附件上传限额。纯文本交付使用 `write_session_file`（同步镜像一份到 `/workspace/<filename>`），支持 `delete_session_file` 撤回本轮 `PENDING` 待发布产物；`list_session_files` 与 `read_session_file` 可读取作用域内历史及当前运行文件。
-- **按 Run 保活的有状态 Python 热内核**：`DockerCodeSandbox`（`app/services/tools/code_sandbox.py`）实现 `StatefulWorkspaceSandbox` 与 `RunSessionCloseAware`（由 `WorkerToolResolver.close_run` 在运行结束时统一回收），容器运行 UID 与宿主机/Worker 进程对齐（`sandbox_user_spec()`）消除子目录权限冲突；同轮多次 `execute_python` 复用同一常驻容器与 Python 命名空间，工作目录固定为 `/workspace`，输入通过 `.yp-inputs.json` 增量同步至 `/input`（`/workspace/inputs/`），仅 `/output/<filename>` 或 `publish_files` 显式指定文件进入交付物暂存。`read_tool_result`（`app/services/tools/results.py`）默认分页窗口 `8000` 字符（上限 `16000`）。
+- **会话级有状态沙箱与双模驱动**：详细控制面/数据面分离、业务容器移除 `docker.sock`、`SandboxLease` 跨轮复用与空闲休眠快照以及 `execute_python` / `execute_bash` / `/workspace` 统一接口见 [独立沙箱服务与会话级有状态沙箱架构规范](sandbox-architecture-spec-261207.md)。`read_tool_result`（`app/services/tools/results.py`）默认分页窗口 `8000` 字符（上限 `16000`）。
 
 ## 5. 已提交检查点分支状态机
 

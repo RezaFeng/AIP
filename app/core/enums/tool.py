@@ -153,3 +153,15 @@ class BuiltinCapability(StrEnum):
     """Agent 可配置的平台内置能力标识。"""
 
     CODE_EXECUTION = "code_execution"
+
+
+class SandboxLeaseState(StrEnum):
+    ACTIVE = "active"
+    HIBERNATED = "hibernated"
+    DESTROYED = "destroyed"
+
+
+class SandboxBackendMode(StrEnum):
+    AUTO = "auto"
+    OPENSANDBOX = "opensandbox"
+    BWRAP = "bwrap"

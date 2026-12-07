@@ -17,6 +17,7 @@
 | 调整附件容量、超时、Token 与预算 | [配置与运行限额](configuration.md) |
 | 了解代码组织与核心对象 | [架构与业务](architecture.md) |
 | 了解 Agent Harness 与多 Agent 架构规范 | [Agent Harness 与多 Agent 运行时规范](agent-harness-spec-261207.md) |
+| 了解独立沙箱与会话级有状态沙箱架构 | [独立沙箱服务与会话级有状态沙箱架构规范](sandbox-architecture-spec-261207.md) |
 
 ## 使用与接口
 

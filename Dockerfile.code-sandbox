@@ -16,7 +16,11 @@ RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.l
       libfreetype6 \
       libjpeg62-turbo \
       libpng16-16 \
-      zlib1g && \
+      zlib1g \
+      procps \
+      zip \
+      unzip \
+      poppler-utils && \
     rm -rf /var/lib/apt/lists/*
 
 RUN mkdir -p /usr/share/fonts/soe && \
@@ -35,13 +39,20 @@ RUN fc-cache -fv
 COPY sandbox/code_requirements.txt /opt/code-sandbox/code_requirements.txt
 COPY sandbox/matplotlibrc /opt/code-sandbox/matplotlibrc
 COPY sandbox/soe_fonts.py /opt/code-sandbox/soe_fonts.py
+COPY sandbox/code_interpreter_entrypoint.sh /opt/code-interpreter/code-interpreter.sh
 
 ARG PIP_INDEX_URL=https://pypi.org/simple
 
 RUN python -m pip install --no-cache-dir -i "${PIP_INDEX_URL}" -r /opt/code-sandbox/code_requirements.txt && \
-    mkdir -p /app /input /output /work && \
-    chmod -R a+rX /opt/code-sandbox /usr/share/fonts/soe && \
-    chmod 0755 /app /input /output /work
+    python -m ipykernel install --sys-prefix --name python --display-name "Python" && \
+    groupadd --gid 10001 ypoint && \
+    useradd --uid 10001 --gid 10001 --no-create-home ypoint && \
+    mkdir -p /app /workspace /workspace/inputs /output /work && \
+    ln -sfn /workspace/inputs /input && \
+    chmod 0755 /opt/code-interpreter/code-interpreter.sh && \
+    chmod -R a+rX /opt/code-sandbox /usr/share/fonts/soe /opt/code-interpreter && \
+    chmod 0755 /app && \
+    chmod 0777 /workspace /workspace/inputs /output /work
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -49,7 +60,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     XDG_CACHE_HOME=/tmp/.cache \
     MPLCONFIGDIR=/tmp/matplotlib \
     MATPLOTLIBRC=/opt/code-sandbox/matplotlibrc \
-    PYTHONPATH=/opt/code-sandbox
+    PYTHONPATH=/opt/code-sandbox \
+    JUPYTER_HOST=http://127.0.0.1:44771 \
+    JUPYTER_PORT=44771
 
-WORKDIR /work
-USER 65534:65534
+WORKDIR /workspace
+USER 10001:10001

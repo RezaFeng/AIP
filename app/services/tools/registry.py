@@ -105,6 +105,7 @@ class ToolSourceContext:
     mcp_provider: Any = None
     model: ModelCatalog | None = None
     code_sandbox_backend: Any = None
+    sandbox_manager: Any = None
     settings: AppSettings = field(default_factory=AppSettings)
 
 

@@ -26,6 +26,7 @@ from app.services.tools.resources import (
     resource_labels,
     was_oom_killed,
 )
+from app.services.tools.sandbox_provider import SandboxProvider
 
 
 @dataclass(frozen=True)
@@ -225,6 +226,73 @@ async def _execute_container_script(
         await asyncio.gather(*readers, return_exceptions=True)
 
 
+def _collect_package_dir_files(package_dir: Path, max_files: int, max_bytes: int) -> dict[str, bytes]:
+    collected: dict[str, bytes] = {}
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(package_dir, followlinks=False):
+        for fname in sorted(filenames):
+            full = Path(dirpath) / fname
+            if full.is_symlink() or not full.is_file():
+                continue
+            rel = full.relative_to(package_dir).as_posix()
+            safe_rel = _safe_package_entry(rel)
+            raw = full.read_bytes()
+            total += len(raw)
+            if len(collected) + 1 > max_files or total > max_bytes:
+                raise ValueError("脚本资源包超过限制")
+            collected[safe_rel] = raw
+    return collected
+
+
+async def _execute_provider_script(
+    provider: SandboxProvider,
+    language: str,
+    filename: str,
+    files: dict[str, bytes],
+    input_bytes: bytes,
+    timeout_seconds: int,
+    environment: ScriptEnvironment | None,
+    *,
+    args: list[str] | None = None,
+    allow_plain_output: bool = False,
+    settings: ScriptSandboxSettings,
+) -> str:
+    image = environment.image if environment is not None else settings.image
+    cli_args = list(args or ())
+    interpreter = (
+        [ScriptLanguage.PYTHON, "-B", f"/app/{filename}", *cli_args]
+        if language == ScriptLanguage.PYTHON
+        else [ScriptLanguage.BASH, f"/app/{filename}", *cli_args]
+    )
+    returncode, output, errors = await provider.run_ephemeral_command(
+        image=image,
+        command=interpreter,
+        files=files,
+        stdin_bytes=input_bytes,
+        timeout_seconds=timeout_seconds,
+    )
+    if returncode != 0:
+        missing = re.search(rb"ModuleNotFoundError: No module named '([a-zA-Z0-9_.]+)'", errors)
+        if missing:
+            module = missing.group(1).decode("ascii")
+            raise SandboxConfigurationError(f"沙箱镜像缺少依赖 {module}，请在 Tool 中声明对应安装包并保存、准备环境后重新试运行")
+        if returncode == 1 and not output:
+            try:
+                feedback = errors.decode("utf-8").removesuffix("\n")
+            except UnicodeDecodeError:
+                feedback = ""
+            if feedback and len(feedback) <= 512 and feedback.isprintable():
+                raise ScriptInputRejected(feedback)
+        raise SandboxExecutionError(RunCallFailure.SCRIPT_FAILED, "脚本执行失败")
+    try:
+        result = json.loads(output)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        if allow_plain_output:
+            return json.dumps({"stdout": output.decode("utf-8", errors="replace")}, ensure_ascii=False)
+        raise SandboxExecutionError(RunCallFailure.INVALID_OUTPUT, "脚本必须输出一个 JSON 值") from exc
+    return json.dumps(result, ensure_ascii=False)
+
+
 async def run_script(
     language: str,
     source: str,
@@ -240,8 +308,8 @@ async def run_script(
     max_package_files: int = 128,
     max_package_bytes: int = 10 * 1024 * 1024,
     settings: ScriptSandboxSettings | None = None,
+    sandbox_provider: SandboxProvider | None = None,
 ) -> str:
-    """在无网络、只读、非特权容器中执行脚本并返回有界 JSON 结果。"""
     active = settings if settings is not None else ScriptSandboxSettings()
     if language not in ScriptLanguage or timeout_seconds <= 0:
         raise ValueError("脚本运行配置无效")
@@ -255,6 +323,32 @@ async def run_script(
     input_bytes = json.dumps(arguments, ensure_ascii=False).encode()
     if len(input_bytes) > 64 * 1024:
         raise ValueError("脚本输入超过 64 KiB")
+    if sandbox_provider is not None and (environment is None or environment.site is None):
+        if package_dir is not None:
+            filename = await asyncio.to_thread(_verify_package_dir_entrypoint, package_dir, entrypoint, source)
+            files = await asyncio.to_thread(_collect_package_dir_files, package_dir, max_package_files, max_package_bytes)
+        elif package_files is not None:
+            filename = _safe_package_entry(entrypoint)
+            if not filename.startswith("scripts/") or package_files.get(filename) != source.encode("utf-8"):
+                raise ValueError("包内脚本入口与固定版本不一致")
+            if len(package_files) > max_package_files or sum(map(len, package_files.values())) > max_package_bytes:
+                raise ValueError("脚本资源包超过限制")
+            files = {_safe_package_entry(k): v for k, v in package_files.items()}
+        else:
+            filename = "main.py" if language == ScriptLanguage.PYTHON else "main.sh"
+            files = {filename: source.encode("utf-8")}
+        return await _execute_provider_script(
+            sandbox_provider,
+            language,
+            filename,
+            files,
+            input_bytes,
+            timeout_seconds,
+            environment,
+            args=args,
+            allow_plain_output=allow_plain_output,
+            settings=active,
+        )
     if package_dir is not None:
         filename = await asyncio.to_thread(_verify_package_dir_entrypoint, package_dir, entrypoint, source)
         mount = f"type=bind,src={package_dir},dst=/app,readonly"

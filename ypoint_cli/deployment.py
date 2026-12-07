@@ -100,6 +100,66 @@ def redis_configuration(directory: Path, previous: dict[str, str], application: 
     return path, password
 
 
+def _render_opensandbox_toml(api_key: str, *, oci_runtime: str = "") -> str:
+    lines = [
+        "[server]",
+        'host = "0.0.0.0"',
+        "port = 8090",
+        f'api_key = "{api_key}"',
+        "max_sandbox_timeout_seconds = 86400",
+        "",
+        "[log]",
+        'level = "INFO"',
+        "",
+        "[runtime]",
+        'type = "docker"',
+        'execd_image = "opensandbox/execd:release-1.3.0"',
+        "",
+        "[docker]",
+        'network_mode = "bridge"',
+        'host_ip = "host.docker.internal"',
+        "port_range_min = 40000",
+        "port_range_max = 45000",
+        "no_new_privileges = true",
+        "pids_limit = 256",
+        "",
+        "[ingress]",
+        'mode = "direct"',
+        "",
+        "[egress]",
+        'image = "opensandbox/egress:release-1.3.0"',
+        'mode = "dns"',
+        "",
+    ]
+    clean_oci = oci_runtime.strip()
+    if clean_oci:
+        runtime_type = "gvisor" if "runsc" in clean_oci else "kata"
+        lines.extend(
+            [
+                "[secure_runtime]",
+                f'type = "{runtime_type}"',
+                f'docker_runtime = "{clean_oci}"',
+                "",
+            ]
+        )
+    return "\n".join(lines)
+
+
+def _write_opensandbox_config(path: Path, api_key: str, uid: int, gid: int, *, oci_runtime: str = "") -> None:
+    content = _render_opensandbox_toml(api_key, oci_runtime=oci_runtime)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, prefix=".opensandbox.", delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            os.fchmod(stream.fileno(), 0o600)
+            if os.getuid() == 0:
+                os.fchown(stream.fileno(), uid, gid)
+            stream.write(content)
+            stream.flush()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
 def initialize(args: argparse.Namespace, directory: Path, *, root: Path = ROOT) -> None:
     """生成部署配置并升级旧版 Redis 配置；协议切换保留现有业务凭据。"""
     if any(char in str(directory) for char in ("\n", "\r", '"', "'", "$")):
@@ -182,29 +242,44 @@ def initialize(args: argparse.Namespace, directory: Path, *, root: Path = ROOT) 
                 os.chown(path, uid, gid)
     if not redis_path.exists():
         private_file(redis_path, f"REDISCLI_AUTH={redis_password}\n", uid, gid)
+    opensandbox_config_path = directory / "opensandbox.toml"
+    sandbox_api_key = application.get("SANDBOX_SERVICE_API_KEY") or secrets.token_urlsafe(36)
+    sandbox_oci_runtime = application.get("SANDBOX_OCI_RUNTIME", "")
     if all(existing):
         compose_updates = {
             "YPOINT_HTTPS_ENABLED": f"'{str(https).lower()}'",
             "YPOINT_REDIS_ENV": f"'{redis_path}'",
+            "YPOINT_OPENSANDBOX_CONFIG": f"'{opensandbox_config_path}'",
         }
+        app_updates: dict[str, str] = {}
         if "YPOINT_REDIS_ENV" not in previous and application.get("REDIS_HOST", "redis") == "redis":
-            update_private_values(
-                files[1],
+            app_updates.update(
                 {
                     "REDIS_ENABLED": "True",
                     "REDIS_HOST": "redis",
                     "REDIS_PORT": "6379",
                     "REDIS_PWD": redis_password,
                     "REDIS_DB": application.get("REDIS_DB", "0"),
-                },
+                }
             )
+        if not application.get("SANDBOX_SERVICE_API_KEY"):
+            app_updates["SANDBOX_SERVICE_API_KEY"] = sandbox_api_key
+        if not application.get("SANDBOX_BACKEND"):
+            app_updates["SANDBOX_BACKEND"] = "opensandbox"
+        if not application.get("SANDBOX_SERVICE_URL"):
+            app_updates["SANDBOX_SERVICE_URL"] = "http://sandbox:8090"
+        if not application.get("CODE_SANDBOX_IMAGE"):
+            app_updates["CODE_SANDBOX_IMAGE"] = "y-point-code-sandbox:1"
         for key, value in (("YPOINT_BIND_IP", args.bind_ip), ("YPOINT_HTTP_PORT", args.http_port), ("YPOINT_HTTPS_PORT", args.https_port)):
             if value is not None:
                 compose_updates[key] = f"'{value}'"
         update_private_values(files[0], compose_updates)
         if args.https is not None or certificates or "STREAM_COOKIE_SECURE" not in read_private_values(files[1]):
-            update_private_values(files[1], {"STREAM_COOKIE_SECURE": str(https)})
-        print("保留现有数据库密码、JWT 密钥和供应商加密密钥；补齐 Redis 部署配置，同步协议与 SSE Cookie 配置。")
+            app_updates["STREAM_COOKIE_SECURE"] = str(https)
+        if app_updates:
+            update_private_values(files[1], app_updates)
+        _write_opensandbox_config(opensandbox_config_path, sandbox_api_key, uid, gid, oci_runtime=sandbox_oci_runtime)
+        print("保留现有数据库密码、JWT 密钥和供应商加密密钥；补齐 Redis 与 OpenSandbox 部署配置，同步协议与 SSE Cookie 配置。")
     else:
         password = secrets.token_urlsafe(36)
         values = {
@@ -213,6 +288,7 @@ def initialize(args: argparse.Namespace, directory: Path, *, root: Path = ROOT) 
             "CREDENTIAL_ENCRYPTION_KEY": base64.urlsafe_b64encode(secrets.token_bytes(32)).decode(),
             "DB_PASSWORD": password,
             "REDIS_PASSWORD": redis_password,
+            "SANDBOX_SERVICE_API_KEY": sandbox_api_key,
             "DATA_DIR": str(data),
             "STREAM_COOKIE_SECURE": str(https),
         }
@@ -228,6 +304,7 @@ def initialize(args: argparse.Namespace, directory: Path, *, root: Path = ROOT) 
             "YPOINT_APP_ENV": str(directory / "application.env"),
             "YPOINT_DB_ENV": str(directory / "database.env"),
             "YPOINT_REDIS_ENV": str(redis_path),
+            "YPOINT_OPENSANDBOX_CONFIG": str(opensandbox_config_path),
             "YPOINT_DATA_DIR": str(data),
             "YPOINT_TLS_DIR": str(tls),
             "YPOINT_BIND_IP": str(args.bind_ip or "127.0.0.1"),
@@ -245,6 +322,7 @@ def initialize(args: argparse.Namespace, directory: Path, *, root: Path = ROOT) 
         private_file(directory / "application.env", template, uid, gid)
         private_file(directory / "database.env", f"POSTGRES_USER=y_point\nPOSTGRES_DB=y_point\nPOSTGRES_PASSWORD={password}\n", uid, gid)
         private_file(directory / "compose.env", "".join(f"{key}='{value}'\n" for key, value in compose.items()), uid, gid)
+        _write_opensandbox_config(opensandbox_config_path, sandbox_api_key, uid, gid, oci_runtime=sandbox_oci_runtime)
     # 两个服务通过同一路径向引擎提交受信任的代理脚本；原子替换避免读到半份文件。
     proxy = data / "runtime/package_proxy.py"
     temporary = proxy.with_suffix(".tmp")

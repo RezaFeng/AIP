@@ -5,6 +5,7 @@
 
 """私有 Agent 的会话、运行提交和消息历史接口。"""
 
+from contextlib import suppress
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Query
@@ -17,7 +18,7 @@ from app.core.enums.run import SessionModelReason
 from app.core.custom_exception import CustomException
 from app.core.response import api_response
 from app.core.security import get_current_admin
-from app.db.session import get_db_session
+from app.db.session import AsyncSessionLocal, get_db_session
 from app.models.auth import Admin
 from app.models.agent import AgentConfig
 from app.models.run import AgentRun
@@ -41,6 +42,7 @@ from app.services.runtime.manager import get_event_seqs
 from app.services.sessions.branches import branch_conflict, branch_history
 from app.services.runtime.presentation import load_session_metrics
 from app.services.sessions.models import effective_session_model, session_model_conflict, session_model_options, validate_session_model
+from app.services.tools.sandbox_sessions import destroy_scope_sandbox
 from app.services.sessions.runs import (
     check_context_files,
     ensure_session_idle,
@@ -311,6 +313,13 @@ async def delete_session(agent_id: int, session_id: str, actor: Admin = Depends(
     audit(db, "session.deleted", actor_id=actor.id, target_id=agent_id, subject=session_id)
     await purge_session_memories(db, actor.id, session_id)
     await db.commit()
+    with suppress(Exception):
+        await destroy_scope_sandbox(
+            AsyncSessionLocal,
+            owner_id=actor.id,
+            session_id=session_id,
+            settings=get_config().to_app_settings(),
+        )
     return api_response(message="会话已删除")
 
 

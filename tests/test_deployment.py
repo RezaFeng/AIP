@@ -93,9 +93,14 @@ def test_compose_sandbox_is_explicit_and_keeps_server_configuration(tmp_path: Pa
             mounts = {volume["target"] for volume in server["volumes"]}
             assert "/run/config/application.env" in mounts
             assert str(directory / "data") in mounts
-            assert ("/var/run/docker.sock" in mounts) == sandbox
+            assert "/var/run/docker.sock" not in mounts
             assert "ports" not in server
             assert server["logging"]["driver"] == "local"
+        assert ("sandbox" in config["services"]) == sandbox
+        if sandbox:
+            sandbox_mounts = {volume["target"] for volume in config["services"]["sandbox"]["volumes"]}
+            assert "/var/run/docker.sock" in sandbox_mounts
+            assert "/etc/opensandbox/config.toml" in sandbox_mounts
         web = config["services"]["web"]
         assert web["environment"]["YPOINT_HTTPS_ENABLED"] == str(https).lower()
         assert {port["target"] for port in web["ports"]} == ({8080, 8443} if https else {8080})

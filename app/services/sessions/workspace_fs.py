@@ -15,6 +15,8 @@ from app.core.settings import AppSettings, resolve_sandbox_root
 from app.models.run import AgentRun
 from app.models.workspace import WorkspaceDispatch
 from app.services.tools.registry import ToolContext
+from app.services.tools.sandbox_provider import validate_sandbox_relpath
+from app.services.tools.sandbox_sessions import SandboxSessionManager
 
 MAX_WORKSPACE_FILES = 128
 MAX_WORKSPACE_BYTES = 100 * 1024 * 1024
@@ -174,7 +176,11 @@ def _read_text_file(workspace_dir: Path, relative_path: str, *, offset: int, max
     }
 
 
-def write_workspace_file_tool(context: ToolContext) -> BaseTool:
+def write_workspace_file_tool(
+    context: ToolContext,
+    *,
+    sandbox_manager: SandboxSessionManager | None = None,
+) -> BaseTool:
     settings = getattr(context, "settings", None) or AppSettings()
 
     @tool(
@@ -188,6 +194,30 @@ def write_workspace_file_tool(context: ToolContext) -> BaseTool:
     ) -> str:
         if not isinstance(content, str) or not content:
             raise ToolException("content 不能为空")
+        if sandbox_manager is not None:
+            data = content.encode("utf-8")
+            if len(data) > MAX_WORKSPACE_TEXT_BYTES:
+                raise ToolException(f"单次写入内容不能超过 {MAX_WORKSPACE_TEXT_BYTES} 字节")
+            try:
+                rel_posix = validate_sandbox_relpath(path, allow_inputs=False)
+            except ValueError as exc:
+                raise ToolException(str(exc)) from None
+            async with context.sessions() as db:
+                run = await context.require_active(db, enabled=lambda current: current.id == context.run_id)
+            handle = await sandbox_manager.acquire_for_run(context.sessions, run, settings)
+            try:
+                byte_size = await handle.instance.write_file(rel_posix, data, append=bool(append))
+            except ValueError as exc:
+                raise ToolException(str(exc)) from None
+            return json.dumps(
+                {
+                    "path": rel_posix,
+                    "workspace_path": f"/workspace/{rel_posix}",
+                    "byte_size": byte_size,
+                    "mode": "append" if append else "overwrite",
+                },
+                ensure_ascii=False,
+            )
         async with context.sessions() as db:
             run = await context.require_active(db, enabled=lambda current: current.id == context.run_id)
             workspace_dir = await resolve_run_workspace_dir(db, run, settings)
@@ -201,7 +231,11 @@ def write_workspace_file_tool(context: ToolContext) -> BaseTool:
     return write_workspace_file
 
 
-def read_workspace_file_tool(context: ToolContext) -> BaseTool:
+def read_workspace_file_tool(
+    context: ToolContext,
+    *,
+    sandbox_manager: SandboxSessionManager | None = None,
+) -> BaseTool:
     settings = getattr(context, "settings", None) or AppSettings()
 
     @tool(
@@ -215,6 +249,39 @@ def read_workspace_file_tool(context: ToolContext) -> BaseTool:
     ) -> str:
         if type(offset) is not int or offset < 0 or type(max_chars) is not int or not 1 <= max_chars <= 16000:
             raise ToolException("offset 须为非负整数且 max_chars 须在 1 至 16000 之间")
+        if sandbox_manager is not None:
+            try:
+                rel_posix = validate_sandbox_relpath(path, allow_inputs=True)
+            except ValueError as exc:
+                raise ToolException(str(exc)) from None
+            async with context.sessions() as db:
+                run = await context.require_active(db, enabled=lambda current: current.id == context.run_id)
+            handle = await sandbox_manager.acquire_for_run(context.sessions, run, settings)
+            try:
+                raw = await handle.instance.read_file(rel_posix)
+            except FileNotFoundError:
+                raise ToolException(f"工作区文件不存在：{rel_posix}") from None
+            if len(raw) > MAX_WORKSPACE_TEXT_BYTES:
+                raise ToolException("该文件体积过大，请通过 execute_python 处理")
+            text = raw.decode("utf-8", errors="replace")
+            if offset > len(text):
+                raise ToolException("offset 超出文件总字符长度")
+            chunk = text[offset : offset + max_chars]
+            end_offset = offset + len(chunk)
+            has_more = end_offset < len(text)
+            return json.dumps(
+                {
+                    "path": rel_posix,
+                    "workspace_path": f"/workspace/{rel_posix}",
+                    "total_chars": len(text),
+                    "offset": offset,
+                    "end_offset": end_offset,
+                    "has_more": has_more,
+                    "next_offset": end_offset if has_more else None,
+                    "content": chunk,
+                },
+                ensure_ascii=False,
+            )
         async with context.sessions() as db:
             run = await context.require_active(db, enabled=lambda current: current.id == context.run_id)
             workspace_dir = await resolve_run_workspace_dir(db, run, settings)
@@ -228,7 +295,11 @@ def read_workspace_file_tool(context: ToolContext) -> BaseTool:
     return read_workspace_file
 
 
-def list_workspace_files_tool(context: ToolContext) -> BaseTool:
+def list_workspace_files_tool(
+    context: ToolContext,
+    *,
+    sandbox_manager: SandboxSessionManager | None = None,
+) -> BaseTool:
     settings = getattr(context, "settings", None) or AppSettings()
 
     @tool(
@@ -238,7 +309,25 @@ def list_workspace_files_tool(context: ToolContext) -> BaseTool:
     async def list_workspace_files() -> str:
         async with context.sessions() as db:
             run = await context.require_active(db, enabled=lambda current: current.id == context.run_id)
-            workspace_dir = await resolve_run_workspace_dir(db, run, settings)
+            if sandbox_manager is None:
+                workspace_dir = await resolve_run_workspace_dir(db, run, settings)
+            else:
+                workspace_dir = None
+        if sandbox_manager is not None:
+            handle = await sandbox_manager.acquire_for_run(context.sessions, run, settings)
+            entries = await handle.instance.list_files(include_inputs=True)
+            return json.dumps(
+                [
+                    {
+                        "path": item.path,
+                        "workspace_path": f"/workspace/{item.path}",
+                        "byte_size": item.byte_size,
+                    }
+                    for item in entries
+                ],
+                ensure_ascii=False,
+            )
+        assert workspace_dir is not None
         snap = await asyncio.to_thread(snapshot_workspace_files, workspace_dir, include_inputs=True)
         return json.dumps(
             [

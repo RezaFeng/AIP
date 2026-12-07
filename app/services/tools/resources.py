@@ -355,7 +355,7 @@ def _prune_directories(
                     expired = metadata["scope"] == scope and metadata["deadline"] < cutoff and metadata.get("mcp_run_id") not in active_mcp_runs
                 except (ValueError, KeyError, OSError, TypeError):
                     continue
-                if expired and not active_lease:
+                if expired:
                     remove_tree(path)
                     removed += 1
         packages_dir = sandbox_root / "packages"
@@ -403,28 +403,31 @@ async def prune_tool_resources(sessions: async_sessionmaker[AsyncSession], *, se
             ).all(),
         )
     filters = ["--filter", "label=y-point.managed=tool", "--filter", f"label=y-point.scope={scope}"]
-    for category, listing in (("containers", ("ps", "-aq")), ("networks", ("network", "ls", "-q"))):
-        identifiers = (await _docker_metadata(*listing, *filters)).decode().split()
-        for identifier in identifiers:
-            if re.fullmatch(r"[a-f0-9]{12,64}", identifier) is None:
-                continue
-            inspect_args = ("inspect", identifier) if category == "containers" else ("network", "inspect", identifier)
-            metadata = await _docker_metadata(*inspect_args, missing_ok=True)
-            if not metadata:
-                continue
-            item = json.loads(metadata)[0]
-            labels = item.get("Config", {}).get("Labels", {}) if category == "containers" else item.get("Labels", {})
-            if labels.get("y-point.scope") != scope or labels.get("y-point.managed") != "tool":
-                continue
-            try:
-                deadline = int(labels["y-point.deadline"])
-            except (KeyError, ValueError):
-                continue
-            if deadline >= cutoff or labels.get("y-point.mcp-run-id") in active_mcp_runs:
-                continue
-            command = ("rm", "-f", identifier) if category == "containers" else ("network", "rm", identifier)
-            if await _docker_metadata(*command, missing_ok=True):
-                removed[category] += 1
+    try:
+        for category, listing in (("containers", ("ps", "-aq")), ("networks", ("network", "ls", "-q"))):
+            identifiers = (await _docker_metadata(*listing, *filters)).decode().split()
+            for identifier in identifiers:
+                if re.fullmatch(r"[a-f0-9]{12,64}", identifier) is None:
+                    continue
+                inspect_args = ("inspect", identifier) if category == "containers" else ("network", "inspect", identifier)
+                metadata = await _docker_metadata(*inspect_args, missing_ok=True)
+                if not metadata:
+                    continue
+                item = json.loads(metadata)[0]
+                labels = item.get("Config", {}).get("Labels", {}) if category == "containers" else item.get("Labels", {})
+                if labels.get("y-point.scope") != scope or labels.get("y-point.managed") != "tool":
+                    continue
+                try:
+                    deadline = int(labels["y-point.deadline"])
+                except (KeyError, ValueError):
+                    continue
+                if deadline >= cutoff or labels.get("y-point.mcp-run-id") in active_mcp_runs:
+                    continue
+                command = ("rm", "-f", identifier) if category == "containers" else ("network", "rm", identifier)
+                if await _docker_metadata(*command, missing_ok=True):
+                    removed[category] += 1
+    except OSError:
+        pass
     removed["directories"] = await asyncio.to_thread(_prune_directories, referenced, building is not None, scope, cutoff, active_mcp_runs, settings=active)
     status = await asyncio.to_thread(storage_status, active)
     if status["warning"]:

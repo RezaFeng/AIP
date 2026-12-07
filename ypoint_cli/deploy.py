@@ -40,9 +40,39 @@ def retain_sandbox_image(image: str, *, allow_missing: bool = False, root: Path 
     run(["docker", "image", "tag", identifier, f"y-point-script-sandbox-pinned:{identifier.removeprefix('sha256:')}"], root=root)
 
 
-def sandbox_image_references(compose: list[str], *, root: Path = ROOT, blockers: list[str] | None = None, report: bool = True) -> dict[str, list[str]]:
-    """收集同 Docker 内部署引用；预览可收集阻止原因，实际清理必须完整通过核对。"""
-    commands = [[*compose, "exec", "-T", "api", "python", "-m", "app.cli.sandbox_images"]]
+OPENSANDBOX_IMAGES = (
+    "opensandbox/server:release-1.3.0",
+    "opensandbox/execd:release-1.3.0",
+    "opensandbox/egress:release-1.3.0",
+)
+OPENSANDBOX_MIRROR_PREFIX = "sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/"
+
+
+def ensure_opensandbox_images(*, root: Path = ROOT) -> None:
+    for image in OPENSANDBOX_IMAGES:
+        check = subprocess.run(["docker", "image", "inspect", image], cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if check.returncode == 0:
+            continue
+        try:
+            run(["docker", "pull", image], root=root)
+        except subprocess.CalledProcessError:
+            mirror = f"{OPENSANDBOX_MIRROR_PREFIX}{image}"
+            run(["docker", "pull", mirror], root=root)
+            run(["docker", "tag", mirror, image], root=root)
+
+
+def sandbox_image_references(
+    compose: list[str],
+    *,
+    root: Path = ROOT,
+    blockers: list[str] | None = None,
+    report: bool = True,
+    image_overrides: dict[str, str] | None = None,
+) -> dict[str, list[str]]:
+    extra_args: list[str] = []
+    for tag, digest in (image_overrides or {}).items():
+        extra_args.extend(["--image-id", f"{tag}={digest}"])
+    commands = [[*compose, "exec", "-T", "api", "python", "-m", "app.cli.sandbox_images", *extra_args]]
     containers = set()
     for service in ("api", "worker"):
         listed = run(
@@ -53,7 +83,7 @@ def sandbox_image_references(compose: list[str], *, root: Path = ROOT, blockers:
         if any(re.fullmatch(r"[a-f0-9]{12,64}", identifier) is None for identifier in listed):
             raise ValueError("Docker 返回无效的部署容器 ID，停止清理")
         containers.update(listed)
-    commands.extend(["docker", "exec", identifier, "python", "-m", "app.cli.sandbox_images"] for identifier in sorted(containers))
+    commands.extend(["docker", "exec", identifier, "python", "-m", "app.cli.sandbox_images", *extra_args] for identifier in sorted(containers))
     protected = {}
     unbound = set()
     for command in commands:
@@ -98,12 +128,12 @@ def sandbox_image_references(compose: list[str], *, root: Path = ROOT, blockers:
 
 
 def prune_sandbox_images(image: str, *, compose: list[str], dry_run: bool = False, root: Path = ROOT) -> None:
-    """先预览并核对历史引用，仅移除未引用的受管标签；缺少数据库证据时拒绝删除。"""
     blockers = [] if dry_run else None
-    protected = sandbox_image_references(compose, root=root, blockers=blockers)
     identifier = run(["docker", "image", "inspect", image, "--format", "{{.Id}}"], capture=True, root=root).strip()
     if re.fullmatch(r"sha256:[a-f0-9]{64}", identifier) is None:
         raise ValueError("Docker 未返回有效的当前沙箱镜像 ID，停止清理")
+    overrides = {image: identifier}
+    protected = sandbox_image_references(compose, root=root, blockers=blockers, image_overrides=overrides)
     references = run(
         ["docker", "image", "ls", "--filter", "reference=y-point-script-sandbox-pinned:*", "--format", "{{.Repository}}:{{.Tag}}"],
         capture=True,
@@ -131,8 +161,7 @@ def prune_sandbox_images(image: str, *, compose: list[str], dry_run: bool = Fals
     if dry_run:
         return
     for reference, expected in obsolete:
-        # 每次删除前重新核对，避免长时间预检期间新增引用或标签移动。
-        fresh = sandbox_image_references(compose, root=root, report=False)
+        fresh = sandbox_image_references(compose, root=root, report=False, image_overrides=overrides)
         actual = run(["docker", "image", "inspect", reference, "--format", "{{.Id}}"], capture=True, root=root).strip()
         current = run(["docker", "image", "inspect", image, "--format", "{{.Id}}"], capture=True, root=root).strip()
         if actual != expected or current != identifier:
@@ -231,20 +260,23 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> None:
         config = json.loads(execute([*compose, "config", "--format", "json"], capture=True))
         print("[3/5] 准备运行镜像", flush=True)
         if args.sandbox:
+            ensure_opensandbox_images(root=root)
             image = config["services"]["api"]["environment"]["SCRIPT_SANDBOX_IMAGE"]
+            code_image = config["services"]["api"]["environment"].get("CODE_SANDBOX_IMAGE", "y-point-code-sandbox:1")
             if not args.skip_build:
                 retain_sandbox_image(image, allow_missing=True, root=root)
                 execute(["docker", "build", "-f", str(root / "Dockerfile.sandbox"), "-t", image, str(root)])
+                execute(["docker", "build", "-f", str(root / "Dockerfile.code-sandbox"), "-t", code_image, str(root)])
             retain_sandbox_image(image, root=root)
         if not args.skip_build:
             execute([*compose, "build"])
-        print("[4/5] 启动数据库、Redis、迁移、API、worker 和 Web，等待健康检查", flush=True)
+        print("[4/5] 启动数据库、Redis、独立沙箱服务、迁移、API、worker 和 Web，等待健康检查", flush=True)
         execute([*compose, "up", "-d", "--no-build", "--wait", "--wait-timeout", str(args.wait_timeout)])
         print("[5/5] 查看服务状态", flush=True)
         execute([*compose, "ps"])
     except subprocess.CalledProcessError as error:
         print(f"部署中止：命令退出码 {error.returncode}；已保留配置、数据和容器，便于修复后重新执行。", file=sys.stderr)
-        print(f"查看日志：{shlex.join([*compose, 'logs', '--tail', '100', 'api', 'worker', 'web', 'db', 'redis'])}", file=sys.stderr)
+        print(f"查看日志：{shlex.join([*compose, 'logs', '--tail', '100', 'api', 'worker', 'sandbox', 'web', 'db', 'redis'])}", file=sys.stderr)
         raise SystemExit(error.returncode) from error
 
     if should_prune:
