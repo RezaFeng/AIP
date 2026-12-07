@@ -93,8 +93,6 @@ class AgentRun(CustomBaseModel):
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=0, comment="并发更新版本号")
     lease_token: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="执行器租约令牌")
     lease_expires_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="执行器租约到期时间")
-    mcp_worker_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="持有本轮 MCP 会话的 Worker 启动身份")
-    mcp_owner_expires_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="MCP 资源拥有者心跳到期；过期不转移远端状态")
     heartbeat_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="执行器最近心跳时间")
     checkpoint_id: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="最近持久化检查点 ID")
     failure_code: Mapped[str | None] = mapped_column(String(32), nullable=True, comment="脱敏运行故障类别")
@@ -241,18 +239,6 @@ class RunArtifactRead(CustomBaseModel):
     run_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="读取发生的运行 ID")
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="运行所有者 ID")
     source_artifact_id: Mapped[str] = mapped_column(String(36), nullable=False, comment="已读取的旧产物 ID")
-
-
-class RunMcpSessionLease(CustomBaseModel):
-    __table_name__ = "run_mcp_session_lease"
-    __enable_auto_id__ = False
-
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="远端会话回收凭单 ID")
-    run_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="所属业务 Run")
-    encrypted_payload: Mapped[str] = mapped_column(Text, nullable=False, comment="以部署密钥加密的回收地址、凭据、会话 ID 和协议版本")
-    retired: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, comment="本地会话已退出但远端尚未确认删除")
-    expires_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), nullable=False, comment="会话最长存活截止时间")
-    next_attempt_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), nullable=False, comment="下次尽力回收时间")
 
 
 class RunWorkerHeartbeat(CustomBaseModel):

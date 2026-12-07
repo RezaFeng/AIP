@@ -1,10 +1,3 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-11-10 01:41:53
-# @Author  : yangyuexiong
-# @File    : tool_arguments.py
-
-"""提供执行前参数校验及只读脚本主动拒绝输入的受控反馈。"""
-
 import json
 from itertools import islice
 
@@ -16,24 +9,26 @@ from app.core.enums.tool import ToolFeedbackFailure
 MAX_ARGUMENT_ISSUES = 8
 
 
-class MCPReadToolError(ToolException):
-    """只读 MCP 已返回错误结果，允许模型读取有界反馈并决定是否修正参数。"""
+class MCPToolError(ToolException):
+    pass
+
+
+MCPReadToolError = MCPToolError
 
 
 class MCPCallTimeoutError(ToolException):
-    """单次 MCP 调用超过时限时作为结构化错误返回给模型，保留底层协议会话。"""
+    pass
 
 
 class ScriptInputToolError(ToolException):
-    """只读脚本主动拒绝输入后的有界反馈，脚本已经执行。"""
+    pass
 
 
 class ToolArgumentsError(ToolException):
-    """仅表示尚未执行工具的参数结构错误，不包含上游或脚本运行异常。"""
+    pass
 
 
 def validate_tool_arguments(schema: dict, arguments: dict) -> None:
-    """严格执行原 Schema，错误只返回字段路径、规则和缺少的字段名。"""
     errors = list(islice(Draft202012Validator(schema).iter_errors(arguments), MAX_ARGUMENT_ISSUES + 1))
     if not errors:
         return
@@ -61,14 +56,12 @@ def validate_tool_arguments(schema: dict, arguments: dict) -> None:
 
 
 def tool_argument_error_content(error: ToolException) -> str:
-    """仅将参数、只读脚本拒绝、只读错误及单次 MCP 超时反馈给模型，其余异常沿用原失败处理。"""
-    if not isinstance(error, (ToolArgumentsError, ScriptInputToolError, MCPReadToolError, MCPCallTimeoutError)):
+    if not isinstance(error, (ToolArgumentsError, ScriptInputToolError, MCPToolError, MCPCallTimeoutError)):
         raise error
     return str(error)
 
 
 def is_tool_argument_error(content: object) -> bool:
-    """识别已转换的有界参数错误，以便审计独立保留该失败类别。"""
     if not isinstance(content, str) or len(content) > 16 * 1024:
         return False
     try:
@@ -76,3 +69,13 @@ def is_tool_argument_error(content: object) -> bool:
     except (ValueError, TypeError):
         return False
     return isinstance(payload, dict) and payload.get("error") == ToolFeedbackFailure.INVALID_ARGUMENTS and payload.get("retryable") is True
+
+
+def is_confirmed_tool_error(content: object) -> bool:
+    if not isinstance(content, str) or len(content) > 16 * 1024:
+        return False
+    try:
+        payload = json.loads(content)
+    except (ValueError, TypeError):
+        return False
+    return isinstance(payload, dict) and payload.get("error") == ToolFeedbackFailure.REMOTE_ERROR and payload.get("confirmed_failure") is True

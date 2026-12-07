@@ -53,7 +53,7 @@ from app.services.runtime.conversation_history import conversation_history_paths
 from app.services.providers.model_availability import record_model_availability
 from app.services.providers.model_adapter import classify_model_failure, is_model_context_overflow
 from app.services.runtime.model_connection_retry import ModelRetryWindowExpired, invoke_model_with_connection_retry
-from app.services.tools.arguments import ScriptInputToolError, ToolArgumentsError, is_tool_argument_error
+from app.services.tools.arguments import ScriptInputToolError, ToolArgumentsError, is_confirmed_tool_error, is_tool_argument_error
 from app.services.runtime.call_failures import ToolExecutionError, call_failure_message, tool_exception_failure, tool_result_failure
 from app.services.knowledge.policy import load_knowledge_scope
 from app.services.memory.retrieval import prepare_memory_request
@@ -74,7 +74,7 @@ from app.models.provider import ProviderConnection
 from app.models.run import RunInterrupt
 from app.schemas.ask_user import ASK_USER_TOOL_NAME
 from app.services.runtime.context_budget import ATTACHMENT_MARKER, estimate_context_budget
-from app.services.tools.registry import InterruptPauseAware
+from app.services.tools.registry import RunSessionCloseAware
 from app.services.runtime.prompt_assembly import UntrustedDocument, build_untrusted_context_message
 from app.services.runtime.execution_context import (
     LoopOutcome,
@@ -731,6 +731,18 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                                 invocation.state = ToolInvocationState.UNKNOWN if result_unknown else ToolInvocationState.FAILED
                                 invocation.failure_code = RunCallFailure.RESULT_UNKNOWN if result_unknown else failure_code
                 effective_failure = None if confirmed_success else (RunCallFailure.RESULT_UNKNOWN if result_unknown else failure_code)
+                if not confirmed_success:
+                    logger.warning(
+                        "工具执行失败 run_id={} tool={} call_id={} failure_code={} result_unknown={} exc_type={} cause_type={} duration_ms={:.1f}",
+                        self.run_id,
+                        tool_name,
+                        tool_call_id,
+                        effective_failure,
+                        result_unknown,
+                        type(exc).__name__,
+                        type(exc.__cause__).__name__ if exc.__cause__ is not None else None,
+                        (time.perf_counter() - exec_started) * 1000,
+                    )
                 with suppress(RunConflictError):
                     async with self.sessions.begin() as db:
                         await append_tool_event(
@@ -782,7 +794,24 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
                 cache_outcome = ToolResultCacheOutcome.UNAVAILABLE
         event_type = RunEventType.TOOL_FAILED if isinstance(result, ToolMessage) and result.status == "error" else RunEventType.TOOL_COMPLETED
         argument_error = event_type == RunEventType.TOOL_FAILED and is_tool_argument_error(result.content)
-        result_unknown = invocation_id is not None and invocation_effect == ToolEffect.WRITE and event_type == RunEventType.TOOL_FAILED and not argument_error
+        confirmed_error = event_type == RunEventType.TOOL_FAILED and is_confirmed_tool_error(result.content)
+        result_unknown = (
+            invocation_id is not None
+            and invocation_effect == ToolEffect.WRITE
+            and event_type == RunEventType.TOOL_FAILED
+            and not argument_error
+            and not confirmed_error
+        )
+        if event_type == RunEventType.TOOL_FAILED:
+            logger.warning(
+                "工具返回错误结果 run_id={} tool={} call_id={} failure_code={} result_unknown={} duration_ms={:.1f}",
+                self.run_id,
+                tool_name,
+                tool_call_id,
+                RunCallFailure.RESULT_UNKNOWN if result_unknown else tool_result_failure(result.content),
+                result_unknown,
+                (time.perf_counter() - exec_started) * 1000,
+            )
         async with self.sessions.begin() as db:
             if spec is not None and spec.on_result is not None:
                 await spec.on_result(db, self.memory_context, tool_call_id, result)
@@ -805,11 +834,17 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
             if invocation_id is not None:
                 invocation = await db.scalar(select(ToolInvocation).where(ToolInvocation.run_id == self.run_id, ToolInvocation.call_id == invocation_id))
                 invocation.state = (
-                    (ToolInvocationState.UNKNOWN if invocation_effect == ToolEffect.WRITE and not argument_error else ToolInvocationState.FAILED)
+                    (
+                        ToolInvocationState.UNKNOWN
+                        if invocation_effect == ToolEffect.WRITE and not argument_error and not confirmed_error
+                        else ToolInvocationState.FAILED
+                    )
                     if event_type == RunEventType.TOOL_FAILED
                     else ToolInvocationState.COMPLETED
                 )
-                invocation.failure_code = tool_result_failure(result.content) if event_type == RunEventType.TOOL_FAILED else None
+                invocation.failure_code = (
+                    RunCallFailure.RESULT_UNKNOWN if result_unknown else tool_result_failure(result.content)
+                ) if event_type == RunEventType.TOOL_FAILED else None
         await notify_run_event(self.run_id, redis_enabled=self.context.settings.run.redis_enabled)
         if spec is not None and not history_read:
             record_tool_execution_metric(
@@ -1348,7 +1383,6 @@ async def prepare_run_context(
     resolve_model: ModelResolver | None = None,
     resolve_tools: ToolResolver | None = None,
     resume: bool = False,
-    mcp_worker_id: str | None = None,
     timeout_seconds: float | None = None,
     lease_seconds: int = 30,
     poll_seconds: float = 5,
@@ -1365,9 +1399,6 @@ async def prepare_run_context(
     claimed = False
     try:
         async with sessions.begin() as db:
-            candidate = await db.get(AgentRun, run_id)
-            if candidate is not None and candidate.mcp_worker_id is not None and candidate.mcp_worker_id != mcp_worker_id:
-                raise RunConflictError("MCP 会话属于另一 Worker，禁止跨进程恢复")
             run = await (resume_interrupted_run(db, run_id, lease_seconds=lease_seconds) if resume else claim_run(db, run_id, lease_seconds=lease_seconds))
             claimed = True
             lease_token = run.lease_token
@@ -1808,8 +1839,6 @@ async def run_loop(
                     graph_interrupt_id=graph_interrupt_id,
                     secret_key=ctx.settings.run.secret_key,
                 )
-                if isinstance(ctx.resolve_tools, InterruptPauseAware):
-                    ctx.resolve_tools.pause_for_interrupt(ctx.run_id)
                 _record_runtime_call(db, ctx.run, ctx.catalog_model, ctx.started, failure=None, messages=new_messages)
                 paused_run = await db.get(AgentRun, ctx.run_id)
             await notify_run_event(ctx.run_id, redis_enabled=ctx.settings.run.redis_enabled)
@@ -1900,14 +1929,12 @@ async def execute_text_run(
     resolve_model: ModelResolver | None = None,
     resolve_tools: ToolResolver | None = None,
     resume: bool = False,
-    mcp_worker_id: str | None = None,
     timeout_seconds: float | None = None,
     lease_seconds: int = 30,
     poll_seconds: float = 5,
     processors: Sequence[PostTurnProcessor] | None = None,
     settings: AppSettings | None = None,
 ) -> AgentRun:
-    """编排运行准备、检查点对账、图流执行、轮后处理器与统一异常终态收敛。"""
     ctx = await prepare_run_context(
         sessions,
         run_id,
@@ -1915,7 +1942,6 @@ async def execute_text_run(
         resolve_model=resolve_model,
         resolve_tools=resolve_tools,
         resume=resume,
-        mcp_worker_id=mcp_worker_id,
         timeout_seconds=timeout_seconds,
         lease_seconds=lease_seconds,
         poll_seconds=poll_seconds,
@@ -1971,3 +1997,7 @@ async def execute_text_run(
             return await finalize_run(ctx, outcome, active_processors)
     except (Exception, asyncio.CancelledError) as exc:
         return await _handle_execution_exception(ctx, exc)
+    finally:
+        if isinstance(ctx.resolve_tools, RunSessionCloseAware):
+            with suppress(Exception):
+                await ctx.resolve_tools.close_run(ctx.run_id)

@@ -39,8 +39,7 @@ def mock_mcp(monkeypatch: pytest.MonkeyPatch, mode: str, calls: list) -> None:
     """替换连接和 SDK 会话，保留生产调用、错误转换与图执行路径。"""
 
     @asynccontextmanager
-    async def connection(*args):
-        """提供不连接网络的上下文。"""
+    async def connection(*args, **kwargs):
         async with asyncio.TaskGroup():
             yield None, None, None
 
@@ -64,8 +63,7 @@ def mock_mcp(monkeypatch: pytest.MonkeyPatch, mode: str, calls: list) -> None:
             text = "private-remote-" * 2000 if mode == "large" else REDIRECT if error else "FastAPI documentation"
             return CallToolResult(isError=error, content=[TextContent(type="text", text=text)])
 
-    async def discover(session):
-        """返回固定只读契约。"""
+    async def discover(session, **kwargs):
         return [
             {
                 "name": "query-docs",
@@ -97,7 +95,8 @@ def test_mcp_failure_in_real_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPat
             if feedback:
                 payload = json.loads(feedback[-1].content)
                 assert payload["error"] == "remote_error"
-                assert REDIRECT in feedback[-1].content
+                if mode == "redirect":
+                    assert REDIRECT in feedback[-1].content
                 observed.append(payload)
             return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
@@ -149,8 +148,9 @@ def test_mcp_failure_in_real_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPat
                 assert all(secret not in public for secret in (REDIRECT, "/old/library", "private-upstream", "private.invalid"))
                 assert invocations[0].state == "failed" and invocations[0].failure_code == "remote_error"
                 if mode == "http":
-                    assert result.state == "failed" and result.failure_code == "tool_error"
-                    assert calls == ["/old/library"]
+                    assert result.state == "completed" and result.failure_code is None
+                    assert invocations[0].state == "failed" and invocations[0].failure_code == "remote_error"
+                    assert calls == ["/old/library", "/websites/fastapi_tiangolo"]
                 else:
                     assert result.state == "completed" and result.failure_code is None
                     assert calls == ["/old/library", "/websites/fastapi_tiangolo"]
@@ -164,18 +164,16 @@ def test_mcp_failure_in_real_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
 @pytest.mark.parametrize("read_only,mode", [(False, "redirect"), (True, "large")])
 def test_mcp_write_errors_still_stop_and_read_feedback_is_bounded(monkeypatch: pytest.MonkeyPatch, read_only: bool, mode: str) -> None:
-    """写工具不转换为可继续的反馈，过大远端错误不透传到模型。"""
     calls = []
     mock_mcp(monkeypatch, mode, calls)
 
     async def exercise():
-        """只读反馈保持有界，写工具沿用终止语义。"""
-        from app.services.tools.arguments import MCPReadToolError
+        from app.services.tools.arguments import MCPToolError
 
         async def handle_result(payload):
             return json.dumps(payload, ensure_ascii=False)
 
-        with pytest.raises(MCPReadToolError if read_only else ValueError) as failure:
+        with pytest.raises(MCPToolError) as failure:
             await mcp_tools.invoke_mcp_tool(
                 {"transport": "streamable_http", "url": "https://mcp.example.com/mcp"},
                 "query-docs",
@@ -188,11 +186,14 @@ def test_mcp_write_errors_still_stop_and_read_feedback_is_bounded(monkeypatch: p
                 expected_read_only=read_only,
                 result_handler=handle_result,
             )
+        payload = json.loads(str(failure.value))
+        assert payload["error"] == "remote_error" and payload["confirmed_failure"] is True
         if read_only:
-            payload = json.loads(str(failure.value))
             assert payload["truncated"] is True and "remote_result" not in payload
             assert "private-remote" not in str(failure.value)
             assert len(str(failure.value).encode()) < 16 * 1024
+        else:
+            assert REDIRECT in str(failure.value)
         assert calls == ["/old/library"]
 
     asyncio.run(exercise())

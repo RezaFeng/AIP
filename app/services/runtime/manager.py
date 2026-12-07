@@ -443,7 +443,6 @@ async def transition_run_state(
     failure_code: str | None = None,
     require_lease: bool = False,
     require_expired_lease: bool = False,
-    require_expired_mcp_owner: bool = False,
 ) -> AgentRun:
     """通过版本条件原子改变状态，并在同一事务追加一个脱敏事件。"""
     if state not in ALLOWED_TRANSITIONS.get(run.state, ()):
@@ -477,8 +476,6 @@ async def transition_run_state(
     statement = update(AgentRun).where(AgentRun.id == run.id, AgentRun.version == run.version, AgentRun.state == run.state)
     if require_lease:
         statement = statement.where(AgentRun.lease_token == lease_token, AgentRun.lease_expires_at > now)
-    if require_expired_mcp_owner:
-        statement = statement.where(AgentRun.mcp_owner_expires_at <= now)
     if require_expired_lease:
         statement = statement.where(AgentRun.lease_expires_at <= now)
     if run.state == RunState.QUEUED and state == RunState.RUNNING:
@@ -902,25 +899,6 @@ async def fail_run(db: AsyncSession, run_id: str, lease_token: str, failure_code
         checkpoint_id=checkpoint_id,
         require_lease=True,
     )
-
-
-async def fail_run_mcp_session_lost(db: AsyncSession, run_id: str, *, expired_only: bool = False) -> bool:
-    """将失去独占 MCP 会话的运行直接收口为失败，并取消挂起的审批请求。"""
-    run = await db.get(AgentRun, run_id)
-    if run is None or run.state not in {RunState.RUNNING, RunState.INTERRUPTED}:
-        return False
-    await transition_run_state(
-        db,
-        run,
-        RunState.FAILED,
-        now=shanghai_now(naive=True),
-        failure_code=RunRuntimeFailureReason.MCP_SESSION_LOST,
-        require_expired_mcp_owner=expired_only,
-    )
-    await db.execute(
-        update(RunInterrupt).where(RunInterrupt.run_id == run_id, RunInterrupt.state == InterruptState.PENDING).values(state=InterruptState.CANCELLED)
-    )
-    return True
 
 
 async def timeout_run(db: AsyncSession, run_id: str, lease_token: str, failure_code: str = RunTimeoutReason.EXECUTION) -> AgentRun:

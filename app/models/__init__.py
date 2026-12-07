@@ -29,7 +29,6 @@ from app.models.run import (
     ModelCallRecord,
     RunArtifactRead,
     RunInterrupt,
-    RunMcpSessionLease,
     RunWorkerHeartbeat,
 )
 from app.models.scheduler import ApsTask
@@ -86,7 +85,6 @@ __all__ = [
     "RunArtifactRead",
     "RunInterrupt",
     "RunKnowledgeBase",
-    "RunMcpSessionLease",
     "RunSkill",
     "RunTool",
     "RunWorkerHeartbeat",

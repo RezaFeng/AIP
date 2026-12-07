@@ -64,9 +64,10 @@ def tool_result_failure(content: object) -> RunCallFailure:
 
 
 def tool_exception_failure(error: BaseException) -> RunCallFailure:
-    """按异常类型生成原因码，任务组包装只在原因一致时解包。"""
     if request_not_sent(error) and isinstance(error.__cause__, Exception):
         return tool_exception_failure(error.__cause__)
+    if type(error).__name__ == "McpSessionLostError":
+        return RunCallFailure.CONNECTION_FAILED
     if isinstance(error, BaseExceptionGroup):
         reasons = {tool_exception_failure(item) for item in error.exceptions}
         return next(iter(reasons)) if len(reasons) == 1 else RunCallFailure.EXECUTION_ERROR
@@ -100,6 +101,7 @@ def tool_exception_failure(error: BaseException) -> RunCallFailure:
             "脚本输出超过 64 KiB": RunCallFailure.RESPONSE_LIMIT,
             "MCP 结果超过 64 KiB": RunCallFailure.RESPONSE_LIMIT,
             "MCP 传输超过接收字节上限": RunCallFailure.RESPONSE_LIMIT,
+            "MCP 响应编码或声明长度超过接收限制": RunCallFailure.RESPONSE_LIMIT,
             "MCP 工具结构已变化，请发布新版本": RunCallFailure.TOOL_CHANGED,
             "MCP 工具执行失败": RunCallFailure.REMOTE_ERROR,
             "MCP 凭据未授权共享": RunCallFailure.PERMISSION_DENIED,

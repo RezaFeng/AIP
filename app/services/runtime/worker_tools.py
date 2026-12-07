@@ -23,6 +23,7 @@ from app.core.enums.skill import SkillActivityPhase
 from app.core.settings import AppSettings
 from app.models.run import AgentRun
 from app.models.knowledge import RunKnowledgeBase
+from app.models.mcp import McpConnection
 from app.models.provider import ModelCatalog
 from app.models.memory import MemorySettings
 from app.models.skill import RunSkill, Skill, SkillVersion
@@ -34,7 +35,7 @@ from app.services.tools.call_timeouts import effective_tool_timeout
 from app.services.tools.code_execution import CODE_EXECUTION_PROMPT_FRAGMENT, code_execution_tool
 from app.services.tools.code_sandbox import CodeSandboxBackend
 from app.services.knowledge.tool import knowledge_context_tool, knowledge_search_tool
-from app.services.mcp.access import can_borrow_credentials
+from app.services.mcp.access import can_borrow_credentials, inspect_connection_validity
 from app.services.mcp.auth import assemble_headers
 from app.services.mcp.policy import tool_callability
 from app.services.mcp.provider import McpToolProvider
@@ -805,9 +806,20 @@ class McpToolSource(_UserToolSourceBase):
                             selected_version.idempotency_key_field: call_id,
                         }
                 config = selected_version.mcp_config
+                credentials = selected_version.encrypted_credentials
+                config_version = selected_version.mcp_connection_version or selected_version.version
+                if selected_version.mcp_connection_id is not None:
+                    async with sessions() as conn_db:
+                        live_connection = await conn_db.get(McpConnection, selected_version.mcp_connection_id)
+                    invalidity = inspect_connection_validity(selected_version, live_connection, owner_id=selected.owner_id)
+                    if invalidity is not None:
+                        raise ValueError(invalidity.message)
+                    assert live_connection is not None
+                    config = dict(live_connection.config)
+                    credentials = live_connection.encrypted_credentials
+                    config_version = live_connection.version
                 if not isinstance(config, dict):
                     raise ValueError("MCP 工具缺少有效的连接配置")
-                credentials = selected_version.encrypted_credentials
                 remote_name = selected_version.mcp_tool_name
                 expected_schema = selected_version.input_schema
                 expected_output_schema = selected_version.output_schema
@@ -891,7 +903,7 @@ class McpToolSource(_UserToolSourceBase):
                         "owner_id": run.owner_id,
                         "lease_token": lease_token,
                         "connection_id": selected_version.mcp_connection_id or f"tool:{selected.id}",
-                        "config_version": selected_version.mcp_connection_version or selected_version.version,
+                        "config_version": config_version,
                         "tool_id": selected.id,
                     },
                 )
@@ -1169,9 +1181,9 @@ class WorkerToolResolver:
                 registry.register(spec)
         return await registry.resolve(db, run, self._sessions, settings=self._settings)
 
-    def pause_for_interrupt(self, run_id: str) -> None:
+    async def close_run(self, run_id: str) -> None:
         if self._mcp_provider is not None:
-            self._mcp_provider.pause_for_interrupt(run_id)
+            await self._mcp_provider.close_run(run_id)
 
 
 def make_worker_tool_resolver(

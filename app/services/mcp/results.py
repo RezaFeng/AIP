@@ -1,53 +1,108 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-11-23
-# @Author  : Codex
-# @File    : mcp_results.py
-
-"""交付 MCP 成功响应的有界预览、私有快照和可校验的连续读取。"""
-
 import json
 import re
 
+from app.core.credentials import decrypt_credentials
 from app.core.enums.tool import ToolKind, ToolResultDelivery, ToolResultScope
 from app.core.settings import AppSettings
 from app.services.mcp.auth import assemble_headers
-from app.core.credentials import decrypt_credentials
 from app.services.tools.execution import CURRENT_TOOL_CALL_ID
 from app.services.tools.results import deliver_large_result, dump_result
 
+_SENSITIVE_KEY_EXACT = frozenset(
+    {
+        "authorization",
+        "proxyauthorization",
+        "cookie",
+        "setcookie",
+        "password",
+        "passwd",
+        "secret",
+        "clientsecret",
+        "apikey",
+        "xapikey",
+        "token",
+        "accesstoken",
+        "refreshtoken",
+        "idtoken",
+        "bearertoken",
+        "authtoken",
+        "sessiontoken",
+        "privatekey",
+        "headers",
+        "requestheaders",
+        "responseheaders",
+    }
+)
+_SAFE_TOKEN_KEYS = frozenset(
+    {
+        "nextpagetoken",
+        "pagetoken",
+        "paginationtoken",
+        "tokencount",
+        "tokens",
+        "inputtokens",
+        "outputtokens",
+        "totaltokens",
+        "prompttokens",
+        "completiontokens",
+    }
+)
+
+
+def _is_sensitive_key(key: str) -> bool:
+    normalized = re.sub(r"[^a-z0-9]", "", key.lower())
+    if normalized in _SAFE_TOKEN_KEYS:
+        return False
+    if normalized in _SENSITIVE_KEY_EXACT:
+        return True
+    return bool(re.search(r"(authorization|cookie|password|passwd|secret|apikey|privatekey)$", normalized)) or bool(
+        re.search(r"(access|refresh|auth|bearer|session|api|csrf)token$", normalized)
+    )
+
+
+def _scrub_plain_text(value: str, secrets: tuple[str, ...]) -> str:
+    for secret in secrets:
+        value = value.replace(secret, "[已脱敏]")
+    value = re.sub(r"(?im)^(authorization|proxy-authorization|cookie|set-cookie)\s*[:=].*$", r"\1=[已脱敏]", value)
+    value = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [已脱敏]", value)
+    value = re.sub(r"(?i)(authorization|cookie|password|api[_-]?key|access[_-]?token|secret)\s*[:=]\s*[^\s,;]+", r"\1=[已脱敏]", value)
+    return value
+
 
 def redact_result(value, *, secrets=(), depth=0):
-    """移除敏感字段和实际连接凭据，不将远端返回当作可信指令。"""
     if depth > 48:
         raise ValueError("MCP 结果结构过深")
+    normalized_secrets = tuple(sorted({s for s in secrets if isinstance(s, str) and s}, key=len, reverse=True))
     if isinstance(value, dict):
         return {
-            redact_result(str(key), secrets=secrets, depth=depth + 1): "[已脱敏]"
-            if re.search(r"authorization|cookie|password|secret|token|api.?key|headers", str(key), re.I)
-            and str(key).lower().replace("_", "") not in {"nextpagetoken", "pagetoken", "paginationtoken"}
-            else redact_result(item, secrets=secrets, depth=depth + 1)
+            redact_result(str(key), secrets=normalized_secrets, depth=depth + 1): "[已脱敏]"
+            if _is_sensitive_key(str(key))
+            else redact_result(item, secrets=normalized_secrets, depth=depth + 1)
             for key, item in value.items()
         }
     if isinstance(value, list):
-        return [redact_result(item, secrets=secrets, depth=depth + 1) for item in value]
+        return [redact_result(item, secrets=normalized_secrets, depth=depth + 1) for item in value]
     if isinstance(value, str):
-        for secret in sorted(set(filter(None, secrets)), key=len, reverse=True):
-            value = value.replace(secret, "[已脱敏]")
-        # TextContent 内可能是 JSON，仍按字段脱敏；非 JSON 错误文本不在成功结果通道保存。
-        if value.lstrip().startswith(("{", "[")):
+        scrubbed = value
+        for secret in normalized_secrets:
+            scrubbed = scrubbed.replace(secret, "[已脱敏]")
+        stripped = scrubbed.lstrip()
+        if stripped.startswith(("{", "[")):
             try:
-                return dump_result(redact_result(json.loads(value), secrets=secrets, depth=depth + 1))
+                parsed = json.loads(scrubbed)
+            except ValueError:
+                return _scrub_plain_text(scrubbed, ())
+            except RecursionError:
+                return "[结构过深或无法安全解析的 JSON 文本已隐藏]"
+            try:
+                return dump_result(redact_result(parsed, secrets=normalized_secrets, depth=depth + 1))
             except (ValueError, RecursionError):
                 return "[结构过深或无法安全解析的 JSON 文本已隐藏]"
-        value = re.sub(r"(?im)^(authorization|proxy-authorization|cookie|set-cookie)\s*[:=].*$", r"\1=[已脱敏]", value)
-        value = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [已脱敏]", value)
-        value = re.sub(r"(?i)(authorization|cookie|password|api[_-]?key|access[_-]?token|secret)\s*[:=]\s*[^\s,;]+", r"\1=[已脱敏]", value)
-        return value
+        return _scrub_plain_text(scrubbed, ())
     return value
 
 
 async def deliver_mcp_result(response: dict, context, *, tool_name: str, config, credentials) -> str:
-    """只接收成功响应；保存失败返回成功证据和交付限制，不重做远端写操作。"""
     limit = (getattr(context, "settings", None) or AppSettings()).mcp.result_preview_bytes
     try:
         raw_bytes = len(dump_result(response).encode())

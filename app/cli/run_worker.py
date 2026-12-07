@@ -66,7 +66,7 @@ from app.services.workspace.hooks import register_workspace_run_hooks
 register_workspace_run_hooks()
 register_ag_ui_delivery_hook()
 from app.services.mcp.provider import McpToolProvider
-from app.services.mcp.sessions import RunMcpSessions, expire_mcp_owners, maintain_abandoned_sessions, cleanup_abandoned_sessions
+from app.services.mcp.sessions import RunMcpSessions
 from app.services.tools.environments import prepare_next_tool_environment
 from app.services.tools.resources import prune_tool_resources
 from app.services.knowledge.jobs import process_next_knowledge_job, prune_deleted_knowledge_blobs
@@ -145,13 +145,11 @@ async def _dispatch_runs(
     checkpoint_path: Path,
     *,
     resolve_tools: ToolResolver,
-    mcp_worker_id: str,
     concurrency: int,
     idle_seconds: float,
     run_queue: RunQueue | None = None,
     settings: AppSettings | None = None,
 ) -> None:
-    """填充本进程的执行槽，单次批量领取最多可用槽位数量的任务。"""
     queue = run_queue or DatabaseRunQueue(AsyncSessionLocal)
     running: dict[asyncio.Task[AgentRun | None], str] = {}
     deferred_ids: set[str] = set()
@@ -168,7 +166,6 @@ async def _dispatch_runs(
                     await queue.claim_batch(
                         slots,
                         include_approved=True,
-                        mcp_worker_id=mcp_worker_id,
                         exclude_ids=exclude_ids,
                     )
                     if slots > 0
@@ -182,7 +179,6 @@ async def _dispatch_runs(
                             run_id,
                             state,
                             resolve_tools=resolve_tools,
-                            mcp_worker_id=mcp_worker_id,
                             settings=settings,
                         ),
                     )
@@ -245,7 +241,7 @@ async def run_worker(
     async with open_async_checkpointer(checkpoint_path, settings=app_settings.run) as checkpointer:
         await checkpointer.setup()
     worker_id = str(uuid4()) if not once else None
-    mcp_pool = RunMcpSessions(AsyncSessionLocal, worker_id or str(uuid4()), settings=app_settings.mcp)
+    mcp_pool = RunMcpSessions(settings=app_settings.mcp)
     health_file = Path(config.WORKER_HEALTH_FILE) if config.WORKER_HEALTH_FILE and not once else None
     root = artifact_path or artifact_root(app_settings.artifact)
     resolve_tools = make_worker_tool_resolver(AsyncSessionLocal, mcp_provider=McpToolProvider(mcp_pool, settings=app_settings.mcp), settings=app_settings)
@@ -258,8 +254,6 @@ async def run_worker(
             health_file.write_text(worker_id, encoding="utf-8")
         heartbeat_task = asyncio.create_task(_heartbeat_loop(worker_id, heartbeat_seconds))
         resource_task = asyncio.create_task(_tool_resource_loop(app_settings.script_sandbox))
-    mcp_task = None
-    mcp_cleanup_task = None
     dispatch_task = None
     background_tasks: list[asyncio.Task[None]] = []
     try:
@@ -267,9 +261,7 @@ async def run_worker(
         while True:
             try:
                 reconciled = await reconcile_expired_runs(AsyncSessionLocal, checkpoint_path, settings=app_settings.run)
-                if mcp_task is None:
-                    mcp_task = asyncio.create_task(mcp_pool.maintain())
-                    mcp_cleanup_task = asyncio.create_task(maintain_abandoned_sessions(AsyncSessionLocal, settings=app_settings.mcp))
+                await mcp_pool.sweep()
                 if once:
                     await prepare_next_tool_environment(AsyncSessionLocal, settings=app_settings.script_sandbox, run_settings=app_settings.run)
                     await prune_deleted_knowledge_blobs(AsyncSessionLocal, settings=app_settings)
@@ -279,7 +271,6 @@ async def run_worker(
                     await process_next_memory_embedding(AsyncSessionLocal, settings=app_settings.knowledge)
                 prune_due = last_prune_at is None or time.monotonic() - last_prune_at >= HEARTBEAT_PRUNE_INTERVAL_SECONDS
                 async with AsyncSessionLocal.begin() as db:
-                    await expire_mcp_owners(db)
                     recovered = await recover_expired_runs(db)
                     expired = await expire_interrupts(db)
                     queue_expired = await expire_queued_runs(db)
@@ -315,7 +306,6 @@ async def run_worker(
                         AsyncSessionLocal,
                         checkpoint_path,
                         resolve_tools=resolve_tools,
-                        mcp_worker_id=mcp_pool.worker_id,
                         settings=app_settings,
                     )
                     await mcp_pool.sweep()
@@ -336,7 +326,6 @@ async def run_worker(
                         _dispatch_runs(
                             checkpoint_path,
                             resolve_tools=resolve_tools,
-                            mcp_worker_id=mcp_pool.worker_id,
                             concurrency=config.WORKER_RUN_CONCURRENCY,
                             idle_seconds=idle_seconds,
                             settings=app_settings,
@@ -405,19 +394,7 @@ async def run_worker(
         for task in background_tasks:
             task.cancel()
         await asyncio.gather(*background_tasks, return_exceptions=True)
-        if mcp_task is not None:
-            mcp_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await mcp_task
         await mcp_pool.aclose()
-        if mcp_cleanup_task is not None:
-            mcp_cleanup_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await mcp_cleanup_task
-            try:
-                await cleanup_abandoned_sessions(AsyncSessionLocal, settings=app_settings.mcp)
-            except Exception as exc:
-                logger.error("MCP 退出回收失败：{}", type(exc).__name__)
         if health_file is not None:
             health_file.unlink(missing_ok=True)
         if resource_task is not None:

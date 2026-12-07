@@ -117,14 +117,6 @@ def test_database_run_queue_batch_order_affinity_and_policy(tmp_path: Path) -> N
                             create_time=base_time + timedelta(seconds=3),
                         ),
                         AgentRun(
-                            id="run-4-other-worker",
-                            owner_id=1,
-                            thread_id="t4",
-                            state=RunState.QUEUED,
-                            mcp_worker_id="worker-b",
-                            create_time=base_time + timedelta(seconds=4),
-                        ),
-                        AgentRun(
                             id="run-5-expired",
                             owner_id=1,
                             thread_id="t5",
@@ -133,11 +125,10 @@ def test_database_run_queue_batch_order_affinity_and_policy(tmp_path: Path) -> N
                             create_time=base_time + timedelta(seconds=5),
                         ),
                         AgentRun(
-                            id="run-6-same-worker",
+                            id="run-6-next",
                             owner_id=1,
                             thread_id="t6",
                             state=RunState.QUEUED,
-                            mcp_worker_id="worker-a",
                             create_time=base_time + timedelta(seconds=6),
                         ),
                         AgentRun(
@@ -152,19 +143,18 @@ def test_database_run_queue_batch_order_affinity_and_policy(tmp_path: Path) -> N
                 )
 
             queue = DatabaseRunQueue(sessions, policies=[_OwnerBlockPolicy(2)])
-            batch = await queue.claim_batch(10, include_approved=True, mcp_worker_id="worker-a")
+            batch = await queue.claim_batch(10, include_approved=True)
             assert batch == [
                 ("run-1-approved", RunState.INTERRUPTED),
                 ("run-2-queued", RunState.QUEUED),
-                ("run-6-same-worker", RunState.QUEUED),
+                ("run-6-next", RunState.QUEUED),
             ]
             limited = await queue.claim_batch(
                 2,
                 include_approved=False,
-                mcp_worker_id="worker-a",
                 exclude_ids={"run-2-queued"},
             )
-            assert limited == [("run-6-same-worker", RunState.QUEUED)]
+            assert limited == [("run-6-next", RunState.QUEUED)]
         finally:
             await engine.dispose()
 

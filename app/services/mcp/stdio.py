@@ -18,6 +18,7 @@ from mcp.types import JSONRPCMessage
 
 from app.core.settings import McpSettings, ScriptSandboxSettings, resolve_sandbox_root
 from app.services.mcp.connections import stdio_profiles
+from app.services.mcp.sdk_adapter import McpTransportControl
 from app.services.tools.resources import managed_workspace, resource_labels
 
 
@@ -219,7 +220,7 @@ async def stdio_connection(
             await send_reader.aclose()
 
         try:
-            yield receive, send, cancel_remote
+            yield receive, send, McpTransportControl(cancel_remote=cancel_remote)
             if failure:
                 raise ValueError(failure[0])
         finally:

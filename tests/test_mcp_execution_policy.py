@@ -166,7 +166,7 @@ def test_approved_write_executes_once_and_keeps_delivery_state(tmp_path: Path, m
                     assert result.state == "completed", result.failure_code
                     assert invocations[0].state == "completed"
                 elif outcome == "not_sent":
-                    assert result.state == "failed"
+                    assert result.state == "completed"
                     assert invocations[0].state == "failed"
                     assert invocations[0].failure_code != "external_result_unknown"
                 else:

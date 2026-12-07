@@ -46,20 +46,17 @@ from app.services.tools.delivery import ToolNotSentError
 from app.services.runtime.worker_tools import make_worker_tool_resolver
 
 
-def test_run_mcp_session_lease_model_and_087_migration_roundtrip(tmp_path: Path) -> None:
-    """验证 RunMcpSessionLease 重命名、UserToolVersion.output_schema 字段与 087 迁移双向回退。"""
+def test_run_mcp_session_lease_removed_and_output_schema_persisted(tmp_path: Path) -> None:
     import importlib
     from app import models as app_models
-    from app.models.run import RunMcpSessionLease
 
-    assert RunMcpSessionLease.__tablename__ == "yp_run_mcp_session_lease"
-    assert hasattr(app_models, "RunMcpSessionLease")
+    assert not hasattr(app_models, "RunMcpSessionLease")
     assert not hasattr(app_models, "RunMcpResource")
     with pytest.raises(ModuleNotFoundError):
         importlib.import_module("app.models.run_mcp_resource")
     assert "output_schema" in UserToolVersion.__table__.columns
 
-    database = tmp_path / "087.db"
+    database = tmp_path / "087_098.db"
     environment = {
         **os.environ,
         "DB_BACKEND": "sqlite",
@@ -78,25 +75,17 @@ def test_run_mcp_session_lease_model_and_087_migration_roundtrip(tmp_path: Path)
         assert result.returncode == 0, result.stdout + result.stderr
         return result
 
-    migrate("upgrade", "086")
-    with sqlite3.connect(database) as db:
-        db.execute(
-            "INSERT INTO yp_run_mcp_resource (id,run_id,encrypted_payload,retired,expires_at,next_attempt_at,"
-            "create_time,update_time,create_timestamp,update_timestamp) "
-            "VALUES ('lease-1','run-1','enc-payload',0,'2026-12-05','2026-12-05',1,1,1,1)"
-        )
     migrate("upgrade", "087")
     with sqlite3.connect(database) as db:
-        row = db.execute("SELECT id, run_id, encrypted_payload FROM yp_run_mcp_session_lease").fetchone()
-        assert row == ("lease-1", "run-1", "enc-payload")
         cols = {item[1] for item in db.execute("PRAGMA table_info(yp_user_tool_version)").fetchall()}
         assert "output_schema" in cols
-
-    migrate("downgrade", "086")
-    with sqlite3.connect(database) as db:
-        row = db.execute("SELECT id, run_id, encrypted_payload FROM yp_run_mcp_resource").fetchone()
-        assert row == ("lease-1", "run-1", "enc-payload")
     migrate("upgrade", "head")
+    with sqlite3.connect(database) as db:
+        tables = {item[0] for item in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        assert "yp_run_mcp_session_lease" not in tables
+        run_cols = {item[1] for item in db.execute("PRAGMA table_info(yp_agent_run)").fetchall()}
+        assert "mcp_worker_id" not in run_cols
+        assert "mcp_owner_expires_at" not in run_cols
     migrate("check")
 
 

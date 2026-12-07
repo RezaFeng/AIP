@@ -2,18 +2,16 @@
 
 import ast
 import asyncio
-from datetime import timedelta
 from pathlib import Path
 
 import pytest
-from sqlalchemy import event
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums.run import RunState
 from app.models.auth import Admin
 from app.models.agent import AgentConfig
 from app.models.run import AgentRun
-from app.models.base import Base, shanghai_now
+from app.models.base import Base
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.services.runtime.manager import claim_run, create_run
@@ -62,21 +60,20 @@ def _method_imported_names(path: Path, class_name: str, method_name: str) -> set
 
 
 def test_sdk_adapter_and_provider_contracts_exist() -> None:
-    """确认 mcp_sdk_adapter、McpToolProvider 与 WorkerToolResolver 协议到位且移除函数挂属性。"""
     import app.services.mcp.provider as mcp_provider
     import app.services.mcp.sdk_adapter as mcp_sdk_adapter
-    from app.services.tools.registry import InterruptPauseAware
+    from app.services.tools.registry import RunSessionCloseAware
     from app.services.runtime.worker_tools import WorkerToolResolver, make_worker_tool_resolver
 
     for symbol in ("McpTransportControl", "CancellableClientSession", "ManagedMcpSession", "bind_transport_control"):
         assert hasattr(mcp_sdk_adapter, symbol)
     provider = mcp_provider.McpToolProvider()
-    for method in ("call", "pause_for_interrupt", "close_run", "aclose"):
+    for method in ("call", "close_run", "aclose"):
         assert callable(getattr(provider, method))
 
     resolver = make_worker_tool_resolver(None, mcp_provider=provider)
     assert isinstance(resolver, WorkerToolResolver)
-    assert isinstance(resolver, InterruptPauseAware)
+    assert isinstance(resolver, RunSessionCloseAware)
     assert not hasattr(resolver, "mcp_sessions")
 
 
@@ -100,65 +97,41 @@ def test_private_sdk_and_session_sweep_couplings_removed() -> None:
     assert "mcp_sessions" not in executor_attrs
 
 
-def test_sweep_batches_agent_run_queries_and_calls_fail_run_mcp_session_lost(tmp_path: Path) -> None:
-    """sweep 单次批量查询 AgentRun，不发 N+1 查询，并经 run_manager 公开函数收敛丢失会话。"""
+def test_sweep_evicts_expired_entries_without_db_queries() -> None:
+    import time
+    from app.core.settings import McpSettings
     from app.services.mcp.sessions import RunMcpSessions, _Entry
 
     async def exercise() -> None:
-        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'sweep.db'}")
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
-        selects: list[str] = []
-
-        @event.listens_for(engine.sync_engine, "before_cursor_execute")
-        def record_sql(_conn, _cursor, statement, _parameters, _context, _executemany):
-            normalized = " ".join(statement.lower().split())
-            if normalized.startswith("select") and "yp_agent_run" in normalized:
-                selects.append(normalized)
-
-        try:
-            async with engine.begin() as conn:
-                await conn.run_sync(Base.metadata.create_all)
-            async with sessions.begin() as db:
-                db.add(Admin(id=1, username="sweep-owner", password="unused", role="user", status=1, is_deleted=0))
-                run_alive = await create_run(db, 1, input_text="keep alive")
-                await claim_run(db, run_alive.id)
-                run_alive.mcp_worker_id = "worker-a"
-                run_alive.mcp_owner_expires_at = shanghai_now(naive=True) + timedelta(seconds=30)
-
-                run_second = await create_run(db, 1, input_text="second alive")
-                await claim_run(db, run_second.id)
-                run_second.mcp_worker_id = "worker-a"
-                run_second.mcp_owner_expires_at = shanghai_now(naive=True) + timedelta(seconds=30)
-
-                run_cancelled = await create_run(db, 1, input_text="cancel requested")
-                await claim_run(db, run_cancelled.id)
-                run_cancelled.mcp_worker_id = "worker-a"
-                run_cancelled.mcp_owner_expires_at = shanghai_now(naive=True) + timedelta(seconds=30)
-                run_cancelled.state = RunState.CANCEL_REQUESTED
-
-            pool = RunMcpSessions(sessions, "worker-a")
-            task_alive = asyncio.create_task(asyncio.sleep(10))
-            task_second = asyncio.create_task(asyncio.sleep(10))
-            task_cancelled = asyncio.create_task(asyncio.sleep(10))
-            pool.entries[(1, run_alive.id, 1, "a")] = _Entry(run_id=run_alive.id, key=(1, run_alive.id, 1, "a"), task=task_alive)
-            pool.entries[(1, run_second.id, 1, "b")] = _Entry(run_id=run_second.id, key=(1, run_second.id, 1, "b"), task=task_second)
-
-            selects.clear()
-            await pool.sweep()
-            assert len(selects) == 1
-            assert (1, run_alive.id, 1, "a") in pool.entries
-            assert (1, run_second.id, 1, "b") in pool.entries
-
-            pool.entries[(1, run_cancelled.id, 1, "c")] = _Entry(run_id=run_cancelled.id, key=(1, run_cancelled.id, 1, "c"), task=task_cancelled)
-            await pool.sweep()
-            assert (1, run_cancelled.id, 1, "c") not in pool.entries
-
-            async with sessions() as db:
-                refreshed = await db.get(AgentRun, run_cancelled.id)
-                assert refreshed is not None and refreshed.state == RunState.CANCEL_REQUESTED
-            await pool.aclose()
-        finally:
-            await engine.dispose()
+        pool = RunMcpSessions(settings=McpSettings(session_idle_seconds=5, session_max_seconds=60))
+        task_alive = asyncio.create_task(asyncio.sleep(10))
+        task_idle = asyncio.create_task(asyncio.sleep(10))
+        now = time.monotonic()
+        pool.entries[(1, "run-alive", 1, "a")] = _Entry(
+            run_id="run-alive",
+            key=(1, "run-alive", 1, "a"),
+            session=object(),
+            task=task_alive,
+            stop_event=asyncio.Event(),
+            created=now,
+            touched=now,
+        )
+        pool.entries[(1, "run-idle", 1, "b")] = _Entry(
+            run_id="run-idle",
+            key=(1, "run-idle", 1, "b"),
+            session=object(),
+            task=task_idle,
+            stop_event=asyncio.Event(),
+            created=now - 20,
+            touched=now - 10,
+        )
+        await pool.sweep()
+        assert (1, "run-alive", 1, "a") in pool.entries
+        assert (1, "run-idle", 1, "b") not in pool.entries
+        task_alive.cancel()
+        task_idle.cancel()
+        await asyncio.gather(task_alive, task_idle, return_exceptions=True)
+        await pool.aclose()
 
     asyncio.run(exercise())
 
@@ -194,44 +167,6 @@ def test_watch_run_cancels_when_model_or_provider_revoked(tmp_path: Path, revoke
             async with sessions() as db:
                 updated = await db.get(AgentRun, run.id)
                 assert updated is not None and updated.state == RunState.CANCEL_REQUESTED
-        finally:
-            await engine.dispose()
-
-    asyncio.run(exercise())
-
-
-def test_run_manager_fail_run_mcp_session_lost_transitions_run_and_approval(tmp_path: Path) -> None:
-    """run_manager.fail_run_mcp_session_lost 统一收敛失主 Run 与挂起审批状态。"""
-    from app.core.enums.run import InterruptKind, InterruptState, RunRuntimeFailureReason
-    from app.models.run import RunInterrupt
-    from app.services.runtime.manager import create_interrupt_request, fail_run_mcp_session_lost
-
-    async def exercise() -> None:
-        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'fail_lost.db'}")
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
-        try:
-            async with engine.begin() as conn:
-                await conn.run_sync(Base.metadata.create_all)
-            async with sessions.begin() as db:
-                db.add(Admin(id=1, username="lost-owner", password="unused", role="user", status=1, is_deleted=0))
-                run = await create_run(db, 1, input_text="lost run")
-                claimed = await claim_run(db, run.id)
-                created_interrupt = await create_interrupt_request(
-                    db,
-                    run.id,
-                    claimed.lease_token,
-                    "ckpt-1",
-                    kind=InterruptKind.TOOL_APPROVAL,
-                    payload={"actions": [{"name": "t", "arguments_hash": "a" * 64}]},
-                )
-            async with sessions.begin() as db:
-                changed = await fail_run_mcp_session_lost(db, run.id)
-                assert changed is True
-                updated = await db.get(AgentRun, run.id)
-                assert updated.state == RunState.FAILED
-                assert updated.failure_code == RunRuntimeFailureReason.MCP_SESSION_LOST
-                interrupt = await db.get(RunInterrupt, created_interrupt.id)
-                assert interrupt.state == InterruptState.CANCELLED
         finally:
             await engine.dispose()
 

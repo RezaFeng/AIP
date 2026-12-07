@@ -355,8 +355,11 @@ def test_formal_worker_large_write_success_or_unknown_without_replay(tmp_path, m
             async with sessions() as db:
                 invocation = await db.scalar(select(ToolInvocation).where(ToolInvocation.run_id == run.id))
                 items = (await db.scalars(select(Artifact).where(Artifact.run_id == run.id))).all()
-            if mode in {"remote_error", "transport_limit"}:
+            if mode == "transport_limit":
                 assert result.state in {"failed", "timed_out"} and invocation.state == "unknown"
+                assert not items
+            elif mode == "remote_error":
+                assert result.state == "completed" and invocation.state == "failed" and invocation.failure_code == "remote_error"
                 assert not items
             elif mode == "delivery_timeout":
                 assert result.state == "timed_out" and invocation.state == "completed" and invocation.failure_code is None

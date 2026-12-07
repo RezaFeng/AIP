@@ -64,14 +64,11 @@ class SchedulingPolicy(Protocol):
 
 
 class RunQueue(Protocol):
-    """持久化或可扩展运行队列的批量领取接口。"""
-
     async def claim_batch(
         self,
         limit: int,
         *,
         include_approved: bool,
-        mcp_worker_id: str | None = None,
         exclude_ids: Collection[str] = (),
     ) -> list[tuple[str, RunState]]:
         """批量检索按创建时间排序的可领取运行。"""
@@ -110,19 +107,12 @@ class DatabaseRunQueue:
         state_predicate: ColumnElement[bool],
         *,
         limit: int,
-        mcp_worker_id: str | None,
         exclude_ids: Collection[str],
         blocked_predicates: tuple[ColumnElement[bool], ...],
     ):
-        """构造命中 (state, create_time, id) 复合索引的单状态候选查询。"""
-        affinity = (
-            or_(AgentRun.mcp_worker_id.is_(None), AgentRun.mcp_worker_id == mcp_worker_id)
-            if mcp_worker_id
-            else AgentRun.mcp_worker_id.is_(None)
-        )
-        statement = (
-            select(AgentRun.id, AgentRun.state, AgentRun.create_time)
-            .where(state_predicate, affinity, *(~predicate for predicate in blocked_predicates))
+        statement = select(AgentRun.id, AgentRun.state, AgentRun.create_time).where(
+            state_predicate,
+            *(~predicate for predicate in blocked_predicates),
         )
         if exclude_ids:
             statement = statement.where(AgentRun.id.not_in(exclude_ids))
@@ -136,7 +126,6 @@ class DatabaseRunQueue:
         limit: int,
         *,
         include_approved: bool,
-        mcp_worker_id: str | None = None,
         exclude_ids: Collection[str] = (),
     ) -> list[tuple[str, RunState]]:
         """分状态利用复合索引一次批量检索最多 limit 个待处理运行。"""
@@ -165,7 +154,6 @@ class DatabaseRunQueue:
                         db,
                         queued_predicate,
                         limit=limit,
-                        mcp_worker_id=mcp_worker_id,
                         exclude_ids=exclude_ids,
                         blocked_predicates=blocked_predicates,
                     ),
@@ -189,7 +177,6 @@ class DatabaseRunQueue:
                             db,
                             approved_predicate,
                             limit=limit,
-                            mcp_worker_id=mcp_worker_id,
                             exclude_ids=exclude_ids,
                             blocked_predicates=blocked_predicates,
                         ),
@@ -203,14 +190,11 @@ async def find_next_run(
     sessions: async_sessionmaker[AsyncSession],
     *,
     include_approved: bool,
-    mcp_worker_id: str | None = None,
     exclude_ids: Collection[str] = (),
 ) -> tuple[str, RunState] | None:
-    """查找最早可领取的运行，跳过本进程已提交到执行槽的任务。"""
     batch = await DatabaseRunQueue(sessions).claim_batch(
         1,
         include_approved=include_approved,
-        mcp_worker_id=mcp_worker_id,
         exclude_ids=exclude_ids,
     )
     return batch[0] if batch else None
@@ -227,10 +211,8 @@ async def dispatch_run(
     timeout_seconds: float | None = None,
     lease_seconds: int = 30,
     poll_seconds: float = 5,
-    mcp_worker_id: str | None = None,
     settings: AppSettings | None = None,
 ) -> AgentRun | None:
-    """原子领取或恢复指定运行，由数据库租约解决跨进程竞争。"""
     try:
         return await execute_text_run(
             sessions,
@@ -243,7 +225,6 @@ async def dispatch_run(
             timeout_seconds=timeout_seconds,
             lease_seconds=lease_seconds,
             poll_seconds=poll_seconds,
-            mcp_worker_id=mcp_worker_id,
             settings=settings,
         )
     except RunConflictError:
@@ -259,11 +240,9 @@ async def dispatch_next_run(
     timeout_seconds: float | None = None,
     lease_seconds: int = 30,
     poll_seconds: float = 5,
-    mcp_worker_id: str | None = None,
     settings: AppSettings | None = None,
 ) -> AgentRun | None:
-    """扫描并执行一个待处理运行。"""
-    candidate = await find_next_run(sessions, include_approved=resolve_tools is not None, mcp_worker_id=mcp_worker_id)
+    candidate = await find_next_run(sessions, include_approved=resolve_tools is not None)
     if candidate is None:
         return None
     return await dispatch_run(
@@ -275,6 +254,5 @@ async def dispatch_next_run(
         timeout_seconds=timeout_seconds,
         lease_seconds=lease_seconds,
         poll_seconds=poll_seconds,
-        mcp_worker_id=mcp_worker_id,
         settings=settings,
     )

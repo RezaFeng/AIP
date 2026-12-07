@@ -91,8 +91,8 @@ ToolResultHook = Callable[[AsyncSession, ToolContext | None, str, Any], Awaitabl
 
 
 @runtime_checkable
-class InterruptPauseAware(Protocol):
-    def pause_for_interrupt(self, run_id: str) -> None: ...
+class RunSessionCloseAware(Protocol):
+    async def close_run(self, run_id: str) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)

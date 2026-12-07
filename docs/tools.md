@@ -534,23 +534,13 @@ AG-UI `resume.payload` 的项目扩展：
 
 有拒绝的最终回答附加根据持久化事件计算的记录，区分已完成调用、已拒绝且未执行、结果未知，并说明拒绝不会回滚此前副作用。人工拒绝不消耗一次真实工具执行次数。最终文字不能替代远端业务结果核实。
 
-### Run 内 MCP 会话与跨审批恢复
+### Run 内 MCP 会话与运行期执行
 
-常驻 Worker 为每个 Run 持有独立协议会话，隔离键包含实际用户、Run、连接、固定连接版本，以及配置/凭据的 HMAC 指纹。相同连接的不同远端函数可以复用一份状态；不同 Run 或用户不能继承。若同一 Run 的同一连接出现不一致的固定连接版本或凭据，不跨版本继承状态，须统一版本并重新发起任务。页面发现和发布预检仍使用短连接，不进入业务 Run 池。
+常驻 Worker 为每个 Run 在进程内维护独立的轻量化客户端池，入口分别为 [sessions.py](../app/services/mcp/sessions.py)（`RunMcpSessions`）、[provider.py](../app/services/mcp/provider.py)（`McpToolProvider`）、[sdk_adapter.py](../app/services/mcp/sdk_adapter.py)（取消通知、目录缓存与 `notifications/tools/list_changed` 监听）、[tools.py](../app/services/mcp/tools.py)（传输限流、兼容性校验与错误回传）以及 [worker_tools.py](../app/services/runtime/worker_tools.py)（`McpToolSource` 与 `WorkerToolResolver`）。
 
-资源生命周期由 `RunMcpSessions`（[mcp_sessions.py](../app/services/mcp_sessions.py)）统一持有，`McpToolProvider`（[mcp_provider.py](../app/services/mcp_provider.py)）和 `WorkerToolResolver`（[worker_tools.py](../app/services/worker_tools.py)）封装工具执行与审批计时暂停协议，SDK 私有取消、进度回调转发与 `notifications/tools/list_changed` 目录缓存失效均集中由 [mcp_sdk_adapter.py](../app/services/mcp_sdk_adapter.py) 托管。发现与版本发布同样固定可选的 `output_schema`，并在交付前按 `Draft202012Validator` 校验 `structuredContent`；远端运行中产生的进度通知经脱敏与节流后记录为 `RunEventType.TOOL_PROGRESS`（AG-UI 自定义事件 `y-point.tool.progress`），不延长单次超时预算。`RunMcpSessions.sweep()` 仅批量校验 `AgentRun` 状态、归属与会话超时，失主收敛通过 `fail_run_mcp_session_lost`（[run_manager.py](../app/services/run_manager.py)）；用户/Agent/模型/供应商运行期间撤权统一由 `_watch_run`（[run_executor.py](../app/services/run_executor.py)）与写侧取消触发。每个连接的 SDK、HTTP 任务组或 stdio 子进程在同一个拥有者任务中进入与退出；同连接的调用串行，仍逐次核对远端 Schema/注解、当前用户及 Tool/连接/凭据授权。每次调用沿用 Agent 与 MCP 单次时限的较小值，排队等待也计入时限。连接累计接收预算仍为 `MCP_RESPONSE_MAX_BYTES`，不会因下一次调用清零；空闲与累计存活、每 Run/Worker 数量上限见配置文档。
+运行期以实时的 `McpConnection` 作为连接配置与凭据的单一真相源；每次 HTTP 响应独立按 `MCP_RESPONSE_MAX_BYTES` 限流；结果脱敏在 [results.py](../app/services/mcp/results.py) 中仅针对连接凭据与敏感鉴权字段执行，普通文本不会被误清空。无状态 Streamable HTTP 连接支持同连接并发调用与断连透明重建；有状态连接（服务端协商 `Mcp-Session-Id` 或 `stdio`）在同一 Run 内串行复用。Run 结束或中断退出时由 [executor.py](../app/services/runtime/executor.py) 统一调用 `close_run` 释放资源（HTTP 尽力发送 `DELETE`，`stdio` 回收容器与临时目录），不维护跨 Worker 的数据库 MCP 归属租约表。
 
-人工中断释放业务执行租约，但保留数据库 `mcp_worker_id` 归属和独立资源心跳。调度器仅让拥有者 Worker 恢复；其他 Worker 可继续领取其他任务。人工中断不设截止时间，`GET /api/v1/runs/{run_id}/interrupt` 的 `expires_at=null` 表示持续等待用户决定。等待不消耗既有会话的空闲或累计存活预算；恢复时继续计算剩余预算，不重建会话或清零已经使用的额度。首次 MCP 调用之前的中断尚无会话资源，仍可由任意 Worker 领取。Worker `--once` 退出也会清理会话，因此需要跨中断保活的部署应使用常驻模式。
-
-成功、失败、取消、用户/Agent/Tool/连接/凭据撤权、有效资源预算到期和正常进程退出都会触发回收。人工审批等待不会因平台倒计时结束，仍占用协议会话资源配额；通用资源回收保留有健康拥有者的 MCP 容器、临时凭据目录和 HTTP 会话，取消或失主后继续回收。拥有者每 2 秒巡检并续约至 30 秒；Worker 崩溃后，其他健康 Worker 将失主 Run 标为 `failed/mcp_session_lost`，不把它重新排队。HTTP 404、传输断开、会话失效或配置改变也不能悄悄新建状态继续原任务。浏览器页签和登录状态不可由数据库检查点还原；核实此前操作后再发起新 Run。
-
-HTTP 会话初始化后、首次业务调用前，将地址、认证、远端会话 ID 和协商协议版本写入加密回收凭单 `yp_run_mcp_session_lease`（[run_mcp_session_lease.py](../app/models/run_mcp_session_lease.py) `RunMcpSessionLease`）。正常退出发送限时 DELETE；确认成功、不存在或服务端不支持 DELETE 后丢弃凭单，其他失败保留给独立回收循环。其他 Worker 使用凭单只发送 DELETE，不初始化、不执行工具；每次最多 8 项，每项最多 3 秒，失败 60 秒后再试，截止后最多再保留 24 小时。初始化返回与凭单落库之间的崩溃窗口、服务端不支持 DELETE、不可达或拒绝旧凭据时，无法保证远端资源立即释放，仍需服务端自己的会话过期策略。平台不把清理请求成功解释为回滚业务。
-
-stdio 正常退出会关闭 stdin、回收管道任务、删除容器和凭据临时目录。强杀宿主时沿用部署作用域与累计截止标签，由现有资源核对回收；默认还有 30 秒标签余量、300 秒宽限和最多一个核对周期，不能把“Run 已结束”称为“孤儿容器已即时消失”。stdio 失主回收应在目标 Docker 环境验证。禁网、固定镜像、只读根文件系统和无业务目录挂载继续独立生效。
-
-针对锁定 SDK 1.30.0，平台在超时/取消时按原请求 ID 直接发送 `notifications/cancelled`：HTTP 限时 POST，stdio 持写锁写入并 `drain`，避免只入本地 SDK 队列就退出。初始化请求不发送取消通知。取消和关闭都是尽力控制动作，不撤回远端已发生的副作用；已发送的外部写仍保留结果未知审计，不因会话关闭而自动重放。
-
-旧 `reject` 保留停止整轮的语义；历史未记录的逐项决定不补造。存在新版审批决定、Run 资源归属或待清理凭单时，迁移会阻止有损回退；须先按迁移要求停止任务、完成资源清理并备份或迁出相关记录。业务库升级与所有 API/Worker 的版本切换须安排在同一发布流程。
+远端工具返回 `isError=True` 时视为已确认的业务失败，经凭据脱敏与长度裁剪后通过 `MCPToolError`（[arguments.py](../app/services/tools/arguments.py)）交回模型自我修正；写操作仅在请求发出后发生传输断开或超时等结果不明异常时记为 `result_unknown`，所有工具失败均输出脱敏的结构化服务端日志。
 
 <a id="静态工具上下文预算"></a>
 
