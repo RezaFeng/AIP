@@ -87,19 +87,22 @@ class OpenSandboxInstance:
         await self._run_helper_cmd("mkdir -p /workspace/inputs /output && find /output -mindepth 1 -delete", timeout_seconds=15)
 
     async def _collect_output_files(self) -> list[SandboxOutputFile]:
-        probe = await self._run_helper_cmd(
-            "python -c \"import json, os, stat; "
-            "out=[]; "
+        py_src = (
+            "import json, os, stat\n"
+            "out = []\n"
             "for n in sorted(os.listdir('/output')):\n"
-            "  if n.startswith('.'): continue\n"
-            "  p=os.path.join('/output', n)\n"
-            "  st=os.lstat(p)\n"
-            "  if stat.S_ISLNK(st.st_mode): raise SystemExit(f'symlink:{n}')\n"
-            "  if not stat.S_ISREG(st.st_mode): continue\n"
+            "  if n.startswith('.'):\n"
+            "    continue\n"
+            "  p = os.path.join('/output', n)\n"
+            "  st = os.lstat(p)\n"
+            "  if stat.S_ISLNK(st.st_mode):\n"
+            "    raise SystemExit(f'symlink:{n}')\n"
+            "  if not stat.S_ISREG(st.st_mode):\n"
+            "    continue\n"
             "  out.append([n, st.st_size])\n"
-            "print(json.dumps(out))\"",
-            timeout_seconds=15,
+            "print(json.dumps(out))\n"
         )
+        probe = await self._run_helper_cmd(f"python -c {shlex.quote(py_src)}", timeout_seconds=15)
         exit_code, stdout, stderr = _format_execution_streams(probe)
         if exit_code != 0:
             if "symlink:" in stderr:
@@ -232,22 +235,26 @@ class OpenSandboxInstance:
 
     async def list_files(self, *, include_inputs: bool = True) -> list[SandboxFileEntry]:
         inc_flag = "True" if include_inputs else "False"
-        probe = await self._run_helper_cmd(
-            "python -c \"import json, os, stat; "
-            f"inc={inc_flag}; base='/workspace'; out=[]; "
+        py_src = (
+            "import json, os, stat\n"
+            f"inc = {inc_flag}\n"
+            "base = '/workspace'\n"
+            "out = []\n"
             "for d, dirs, files in os.walk(base, followlinks=False):\n"
             "  rel_d = os.path.relpath(d, base)\n"
             "  dirs[:] = [x for x in sorted(dirs) if not x.startswith('.yp-') and (inc or rel_d != '.' or x != 'inputs')]\n"
             "  for f in sorted(files):\n"
-            "    if f.startswith('.yp-'): continue\n"
+            "    if f.startswith('.yp-'):\n"
+            "      continue\n"
             "    p = os.path.join(d, f)\n"
-            "    if os.path.islink(p): continue\n"
+            "    if os.path.islink(p):\n"
+            "      continue\n"
             "    st = os.lstat(p)\n"
             "    if stat.S_ISREG(st.st_mode):\n"
             "      out.append([os.path.relpath(p, base).replace(os.sep, '/'), st.st_size])\n"
-            "print(json.dumps(out))\"",
-            timeout_seconds=15,
+            "print(json.dumps(out))\n"
         )
+        probe = await self._run_helper_cmd(f"python -c {shlex.quote(py_src)}", timeout_seconds=15)
         exit_code, stdout, _ = _format_execution_streams(probe)
         if exit_code != 0:
             return []
@@ -256,25 +263,32 @@ class OpenSandboxInstance:
 
     async def export_workspace_tar(self) -> bytes:
         tmp_archive = "/tmp/.yp-ws-export.tar.gz"
-        script = (
-            "python -c \"import os, stat, tarfile; "
-            "base='/workspace'; count=0; total=0; "
-            f"tf=tarfile.open('{tmp_archive}', 'w:gz')\n"
+        py_src = (
+            "import os, stat, tarfile\n"
+            "base = '/workspace'\n"
+            "count = 0\n"
+            "total = 0\n"
+            f"tf = tarfile.open('{tmp_archive}', 'w:gz')\n"
             "for d, dirs, files in os.walk(base, followlinks=False):\n"
             "  rel_d = os.path.relpath(d, base)\n"
             "  dirs[:] = [x for x in sorted(dirs) if not x.startswith('.yp-') and not (rel_d == '.' and x == 'inputs')]\n"
             "  for f in sorted(files):\n"
-            "    if f.startswith('.yp-'): continue\n"
+            "    if f.startswith('.yp-'):\n"
+            "      continue\n"
             "    p = os.path.join(d, f)\n"
-            "    if os.path.islink(p): continue\n"
+            "    if os.path.islink(p):\n"
+            "      continue\n"
             "    st = os.lstat(p)\n"
-            "    if not stat.S_ISREG(st.st_mode): continue\n"
-            "    count += 1; total += st.st_size\n"
-            f"    if count > {MAX_WORKSPACE_FILES} or total > {MAX_WORKSPACE_BYTES}: raise SystemExit(2)\n"
+            "    if not stat.S_ISREG(st.st_mode):\n"
+            "      continue\n"
+            "    count += 1\n"
+            "    total += st.st_size\n"
+            f"    if count > {MAX_WORKSPACE_FILES} or total > {MAX_WORKSPACE_BYTES}:\n"
+            "      raise SystemExit(2)\n"
             "    tf.add(p, arcname=os.path.relpath(p, base).replace(os.sep, '/'))\n"
-            "tf.close()\""
+            "tf.close()\n"
         )
-        res = await self._run_helper_cmd(script, timeout_seconds=30)
+        res = await self._run_helper_cmd(f"python -c {shlex.quote(py_src)}", timeout_seconds=30)
         exit_code, _, _ = _format_execution_streams(res)
         if exit_code != 0:
             raise ValueError("导出工作区快照失败或超出容量上限")
@@ -290,21 +304,25 @@ class OpenSandboxInstance:
         tmp_archive = "/tmp/.yp-ws-import.tar.gz"
         await self._sandbox.files.write_file(tmp_archive, archive, mode=600)
         try:
-            script = (
-                "python -c \"import os, posixpath, tarfile; "
-                f"tf=tarfile.open('{tmp_archive}', 'r:gz')\n"
+            py_src = (
+                "import os, posixpath, tarfile\n"
+                f"tf = tarfile.open('{tmp_archive}', 'r:gz')\n"
                 "for m in tf.getmembers():\n"
-                "  if m.isdir(): continue\n"
-                "  if not m.isfile() or m.issym() or m.islnk(): raise SystemExit(2)\n"
+                "  if m.isdir():\n"
+                "    continue\n"
+                "  if not m.isfile() or m.issym() or m.islnk():\n"
+                "    raise SystemExit(2)\n"
                 "  rel = posixpath.normpath(m.name.lstrip('./'))\n"
                 "  head = rel.split('/')[0]\n"
-                "  if rel.startswith('/') or rel.startswith('..') or head in ('inputs', '') or head.startswith('.yp-'): raise SystemExit(2)\n"
+                "  if rel.startswith('/') or rel.startswith('..') or head in ('inputs', '') or head.startswith('.yp-'):\n"
+                "    raise SystemExit(2)\n"
                 "  dst = os.path.join('/workspace', rel)\n"
                 "  os.makedirs(os.path.dirname(dst), exist_ok=True)\n"
-                "  with tf.extractfile(m) as src, open(dst, 'wb') as out: out.write(src.read())\n"
-                "tf.close()\""
+                "  with tf.extractfile(m) as src, open(dst, 'wb') as out:\n"
+                "    out.write(src.read())\n"
+                "tf.close()\n"
             )
-            res = await self._run_helper_cmd(script, timeout_seconds=30)
+            res = await self._run_helper_cmd(f"python -c {shlex.quote(py_src)}", timeout_seconds=30)
             exit_code, _, _ = _format_execution_streams(res)
             if exit_code != 0:
                 raise ValueError("恢复工作区快照失败")
