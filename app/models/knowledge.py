@@ -6,9 +6,8 @@
 """知识库、不可变文档与索引代、处理任务及运行检索引用。"""
 
 from datetime import datetime
-from decimal import Decimal
 
-from sqlalchemy import Integer, JSON, Numeric, String, Text, UniqueConstraint, event
+from sqlalchemy import Integer, JSON, String, Text, UniqueConstraint, event
 from sqlalchemy.dialects.mysql import MEDIUMTEXT
 from sqlalchemy.dialects.mysql import DATETIME
 from sqlalchemy.orm import Mapped, mapped_column
@@ -37,12 +36,10 @@ class KnowledgeBase(CustomBaseModel):
     chunk_size: Mapped[int] = mapped_column(Integer, nullable=False, default=800, comment="规范提取文本的分块字符上限")
     chunk_overlap: Mapped[int] = mapped_column(Integer, nullable=False, default=100, comment="相邻片段重叠字符数")
     embedding_token_budget: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="单次构建的嵌入输入预算，空值不限制累计 Token")
-    embedding_cost_budget: Mapped[Decimal | None] = mapped_column(Numeric(18, 6), nullable=True, comment="单次构建的嵌入估算费用上限")
 
     processing_mode: Mapped[str] = mapped_column(String(16), nullable=False, default=KnowledgeProcessingMode.AUTO, comment="原文或增强加工策略")
     processing_model_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="独立配置的文档加工模型 ID")
     processing_token_budget: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="单次构建跨重试的加工预留 Token 上限，空值不限制累计 Token")
-    processing_cost_budget: Mapped[Decimal | None] = mapped_column(Numeric(18, 6), nullable=True, comment="单次构建加工估算费用上限，按模型币种")
 
 
 class KnowledgeShare(CustomBaseModel):
@@ -196,13 +193,11 @@ class KnowledgeJob(CustomBaseModel):
     progress: Mapped[list] = mapped_column(JSON, nullable=False, default=list, comment="阶段履历及明确跳过原因")
     reserved_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0, comment="跨重试保守预留的嵌入输入用量")
     embedding_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0, comment="上游已报告嵌入输入用量")
-    estimated_cost: Mapped[Decimal | None] = mapped_column(Numeric(18, 6), nullable=True, comment="已报告输入用量对应的估算费用")
 
     processing_reserved_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0, comment="跨重试加工输入和输出保守预留用量")
     processing_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="加工模型累计已报告 Token，未报告为空")
     processing_call_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, comment="已发起文档加工模型调用数，含失败请求")
-    processing_estimated_cost: Mapped[Decimal | None] = mapped_column(Numeric(18, 6), nullable=True, comment="加工模型累计已报告用量的估算费用")
-    processing_usage: Mapped[list] = mapped_column(JSON, nullable=False, default=list, comment="加工模型逐次用量、币种和耗时，不保存提示与响应")
+    processing_usage: Mapped[list] = mapped_column(JSON, nullable=False, default=list, comment="加工模型逐次用量和耗时，不保存提示与响应")
 
 
 class AgentKnowledgeBase(CustomBaseModel):
@@ -250,7 +245,7 @@ class KnowledgeRetrieval(CustomBaseModel):
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="实际检索用户 ID")
     query_hash: Mapped[str] = mapped_column(String(64), nullable=False, comment="查询正文 SHA256")
     references: Mapped[list] = mapped_column(JSON, nullable=False, comment="实际返回的索引及片段引用，不含正文")
-    embedding_usage: Mapped[list] = mapped_column(JSON, nullable=False, default=list, comment="本次各模型嵌入用量及估算费用")
+    embedding_usage: Mapped[list] = mapped_column(JSON, nullable=False, default=list, comment="本次各模型嵌入用量")
     hit_count: Mapped[int] = mapped_column(Integer, nullable=False, comment="实际返回命中数")
     byte_count: Mapped[int] = mapped_column(Integer, nullable=False, comment="实际交付片段字节数")
     latency_ms: Mapped[int] = mapped_column(Integer, nullable=False, comment="检索耗时毫秒数")

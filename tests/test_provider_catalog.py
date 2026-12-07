@@ -304,7 +304,7 @@ async def exercise_catalog(database: Path | str | URL, monkeypatch: pytest.Monke
             imported_ids = [model["id"] for model in imported_models]
             assert [model["external_id"] for model in imported_models] == ["model-1", "model-2"]
             assert imported_models[0]["display_name"] == "model-1"
-            assert imported_models[0]["capabilities"] == [] and imported_models[0]["input_price"] is None
+            assert imported_models[0]["capabilities"] == []
             assert imported_models[1]["display_name"] == "Second Model"
             assert imported_models[1]["context_window"] == 8192
             assert all(model["capabilities_verified"] is False for model in imported_models)
@@ -453,7 +453,6 @@ async def exercise_catalog(database: Path | str | URL, monkeypatch: pytest.Monke
             assert created_model.status_code == 201, created_model.text
             model_id = created_model.json()["data"]["id"]
             assert created_model.json()["data"]["capabilities_verified"] is False
-            assert created_model.json()["data"]["price_currency"] == "USD"
             assert (await client.get("/api/v1/models/available", headers=user_headers)).json()["data"] == []
             assert (
                 await client.post(
@@ -482,8 +481,6 @@ async def exercise_catalog(database: Path | str | URL, monkeypatch: pytest.Monke
                     upstream_status_code=200,
                     input_tokens=10,
                     output_tokens=5,
-                    estimated_cost=Decimal("0.000040"),
-                    price_currency="USD",
                 )
 
             monkeypatch.setattr(models_api, "probe_model", fake_model_probe)
@@ -492,12 +489,10 @@ async def exercise_catalog(database: Path | str | URL, monkeypatch: pytest.Monke
             assert model_test.json()["data"]["available"] is True
             assert model_test.json()["data"]["upstream_status_code"] == 200
             assert model_test.json()["data"]["input_tokens"] == 10
-            assert model_test.json()["data"]["estimated_cost"] == "0.000040"
             record_id = model_test.json()["data"]["record_id"]
             async with sessions() as db:
                 record = await db.get(ModelCallRecord, record_id)
                 assert record.actor_id == 1 and record.model_id == model_id
-                assert record.estimated_cost == Decimal("0.000040000000")
                 assert record.failure is None
             assert "top-secret-credential" not in model_test.text
             assert (await client.get(f"/api/v1/models/{model_id}", headers=root_headers)).json()["data"]["capabilities_verified"] is False
@@ -529,7 +524,6 @@ async def exercise_catalog(database: Path | str | URL, monkeypatch: pytest.Monke
             assert calls.status_code == 200 and calls.json()["data"]["total"] == 2
             assert len(calls.json()["data"]["records"]) == 1
             assert calls.json()["data"]["records"][0]["failure"] == "rate_limit"
-            assert calls.json()["data"]["records"][0]["estimated_cost"] is None
             assert "top-secret-credential" not in calls.text
             older_calls = await client.get(
                 calls_path,
@@ -539,7 +533,7 @@ async def exercise_catalog(database: Path | str | URL, monkeypatch: pytest.Monke
                     "size": 1,
                 },
             )
-            assert older_calls.json()["data"]["records"][0]["estimated_cost"] == "0.000040000000"
+            assert older_calls.json()["data"]["records"][0]["input_tokens"] == 10
 
             failing_capabilities = {"tools"}
 
@@ -912,9 +906,6 @@ async def exercise_model_probe() -> None:
         provider_id=1,
         external_id="chat-1",
         display_name="Chat 1",
-        input_price=Decimal("2.000000"),
-        output_price=Decimal("4.000000"),
-        price_currency="USD",
     )
     provider = ProviderConnection(
         id=1,
@@ -960,8 +951,6 @@ async def exercise_model_probe() -> None:
         assert result.available is True and result.failure is None
         assert result.upstream_status_code == 200 and result.latency_ms >= 0
         assert result.input_tokens == 10 and result.output_tokens == 5
-        assert result.estimated_cost == Decimal("0.000040") and result.price_currency == "USD"
-        assert result.model_dump(mode="json")["estimated_cost"] == "0.000040"
         assert "pong" not in result.model_dump_json()
 
     model_attempts = 0
@@ -998,15 +987,6 @@ async def exercise_model_probe() -> None:
         result = await probe_model(model, provider, client)
         assert result.available is True
         assert result.input_tokens is None and result.output_tokens is None
-        assert result.estimated_cost is None and result.price_currency is None
-
-    provider.kind = "openai_compatible"
-    model.output_price = None
-    async with httpx.AsyncClient(transport=httpx.MockTransport(compatible_success)) as client:
-        result = await probe_model(model, provider, client)
-        assert result.input_tokens == 10 and result.output_tokens == 5
-        assert result.estimated_cost is None and result.price_currency is None
-    model.output_price = Decimal("4.000000")
 
     provider.kind = "ollama"
     provider.encrypted_credentials = encrypt_credentials(None, {})
@@ -1063,7 +1043,7 @@ async def exercise_model_probe() -> None:
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(anthropic_success)) as client:
         result = await probe_model(model, provider, client)
-        assert result.available is True and result.estimated_cost == Decimal("0.000040")
+        assert result.available is True and result.input_tokens == 10 and result.output_tokens == 5
 
     provider.kind = "openai_compatible"
     for status, expected in [

@@ -38,7 +38,6 @@ from app.services.providers.model_availability import model_availability_notice
 from app.services.agents.prompt_history import prompt_record
 from app.services.runtime.manager import TERMINAL_STATES, request_cancel
 from app.services.runtime.adapter import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
-from app.services.sessions.runs import check_cost_pricing
 from app.services.skills.package_runtime import check_agent_dependencies
 from app.services.skills.service import agent_skill_rows, selected_skills
 from app.services.tools.user_tools import selected_tools
@@ -103,7 +102,6 @@ async def get_owned_agent(db: AsyncSession, agent_id: int, owner_id: int) -> Age
 async def create_agent_config(db: AsyncSession, actor_id: int, body: AgentCreateIn, *, settings: McpSettings | None = None) -> dict:
     """验证默认模型与关联资源后创建私有 Agent 配置。"""
     model = await require_available_text_model(db, body.default_model_id, body.max_output_tokens, body.thinking_mode)
-    check_cost_pricing(model, body.max_estimated_cost)
     skills = await selected_skills(db, body.skill_ids, actor_id, lock=True)
     tools = await selected_tools(db, body.tool_ids, actor_id)
     grouped = await validate_connection_selection(db, [group.model_dump() for group in body.mcp_connections], actor_id, settings=settings)
@@ -279,14 +277,13 @@ async def update_agent_config(db: AsyncSession, agent_id: int, actor_id: int, bo
         raise CustomException(status_code=400, custom_code=10005, detail="必填配置不能为空")
     if "builtin_capabilities" in changes:
         changes["builtin_capabilities"] = [item.value for item in body.builtin_capabilities or ()]
-    if {"default_model_id", "max_output_tokens", "thinking_mode", "max_estimated_cost"} & changes.keys() or changes.get("enabled") is True:
-        model = await require_available_text_model(
+    if {"default_model_id", "max_output_tokens", "thinking_mode"} & changes.keys() or changes.get("enabled") is True:
+        await require_available_text_model(
             db,
             changes.get("default_model_id", agent.default_model_id),
             changes.get("max_output_tokens", agent.max_output_tokens),
             changes.get("thinking_mode", agent.thinking_mode),
         )
-        check_cost_pricing(model, changes.get("max_estimated_cost", agent.max_estimated_cost))
     pinned_direct = {row.tool_id: row.tool_version for row in await agent_tool_rows(db, agent_id, direct_only=True)}
     pinned_all = {row.tool_id: row.tool_version for row in await agent_tool_rows(db, agent_id)}
     direct_versions = (

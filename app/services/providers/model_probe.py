@@ -4,7 +4,6 @@
 # @File    : model_probe.py
 
 import time
-from decimal import Decimal
 from urllib.parse import quote
 
 import httpx
@@ -106,7 +105,6 @@ async def probe_model(model: ModelCatalog, provider: ProviderConnection, client:
             failure = "invalid_response"
         input_tokens = None
         output_tokens = None
-        estimated_cost = None
         if failure is None:
             try:
                 data = (
@@ -144,8 +142,6 @@ async def probe_model(model: ModelCatalog, provider: ProviderConnection, client:
                         input_tokens = reported_input
                     if type(reported_output) is int and reported_output >= 0:
                         output_tokens = reported_output
-                    if input_tokens is not None and output_tokens is not None and model.input_price is not None and model.output_price is not None:
-                        estimated_cost = (Decimal(input_tokens) * model.input_price + Decimal(output_tokens) * model.output_price) / 1000000
             except (ValueError, TypeError):
                 failure = "invalid_response"
         return ModelTestOut(
@@ -156,8 +152,6 @@ async def probe_model(model: ModelCatalog, provider: ProviderConnection, client:
             upstream_status_code=status,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
-            estimated_cost=estimated_cost,
-            price_currency=model.price_currency if estimated_cost is not None else None,
             failure=failure,
         )
     except httpx.TimeoutException:

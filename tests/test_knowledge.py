@@ -400,13 +400,13 @@ def test_hybrid_fixed_space_budget_and_revocation_during_embedding(tmp_path, mon
 
     async def fake_embedding(model, provider, texts, *, dimensions, **_kwargs):
         """受控单位向量只测试融合和事务，不能当作真实上游验收。"""
-        return EmbeddingResult([[1.0, 0.0] for _ in texts], len(texts), None)
+        return EmbeddingResult([[1.0, 0.0] for _ in texts], len(texts))
 
     monkeypatch.setattr(knowledge_jobs, "embed_texts", fake_embedding)
     monkeypatch.setattr(knowledge_service, "embed_texts", fake_embedding)
 
     async def exercise():
-        """分别核对成本保护、共享撤销与模型身份变化。"""
+        """分别核对预算保护、共享撤销与模型身份变化。"""
         async with _database(tmp_path) as sessions, _http_platform(sessions) as (client, headers):
             alice, bob = headers
             await _seed_models(sessions)

@@ -27,8 +27,8 @@ try {
     let denied = false;
     page.on('pageerror', error => errors.push(error.message));
     const base = { id: 1, owner_id: 1, name: '分类文档知识库', revision: 5, active_index_id: 2, search_mode: 'keyword', embedding_model_id: null, description: null,
-      chunk_size: 800, chunk_overlap: 100, embedding_token_budget: null, embedding_cost_budget: null, processing_mode: 'auto', processing_model_id: null,
-      processing_token_budget: null, processing_cost_budget: null, create_time: now, update_time: now };
+      chunk_size: 800, chunk_overlap: 100, embedding_token_budget: null, processing_mode: 'auto', processing_model_id: null,
+      processing_token_budget: null, create_time: now, update_time: now };
     const documents = formats.map((item, index) => ({ id: index + 1, filename: `policy.${item.format}`, current_version: 1, update_time: now }));
     await page.route('**/api/v1/**', async route => {
       const request = route.request(), path = new URL(request.url()).pathname;

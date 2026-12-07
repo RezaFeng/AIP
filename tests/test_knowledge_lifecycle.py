@@ -274,7 +274,7 @@ def test_worker_process_restart_and_concurrent_claim(tmp_path, monkeypatch):
                 [
                     "import asyncio",
                     "from pathlib import Path",
-                    "from app.services import knowledge_jobs",
+                    "import app.services.knowledge.jobs as knowledge_jobs",
                     "from app.cli.run_worker import run_worker",
                     "async def waiting(*args):",
                     '    """模拟进程在解析阶段中断。"""',
@@ -403,7 +403,7 @@ def test_revision_upload_limit_and_embedding_probe_permissions(tmp_path, monkeyp
 
             async def probe(*args, **kwargs):
                 """模拟独立探测读取到实际三维向量。"""
-                return EmbeddingResult([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], 12, None)
+                return EmbeddingResult([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], 12)
 
             generic_probe = await client.post(
                 "/api/v1/models/2/capabilities/test",

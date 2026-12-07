@@ -34,7 +34,7 @@ async def exercise_http_backends() -> None:
         encrypted_credentials=encrypt_credentials("azure-secret", {}),
         timeout_seconds=5,
     )
-    model = ModelCatalog(id=1, provider_id=1, external_id="chat-deployment", input_price=Decimal("2"), output_price=Decimal("4"))
+    model = ModelCatalog(id=1, provider_id=1, external_id="chat-deployment")
     unavailable = await probe_provider(azure)
     assert unavailable.failure == "model_list_unavailable" and unavailable.models == []
 
@@ -64,7 +64,6 @@ async def exercise_http_backends() -> None:
     async with httpx.AsyncClient(transport=httpx.MockTransport(azure_success)) as client:
         result = await probe_model(model, azure, client)
     assert result.available is True and result.input_tokens == 8 and result.output_tokens == 3
-    assert result.estimated_cost == Decimal("0.000028")
 
     def azure_denied(request: httpx.Request) -> httpx.Response:
         """模拟 Azure 拒绝密钥并检查原始错误不会返回。"""
@@ -150,7 +149,7 @@ async def exercise_http_backends() -> None:
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(gemini_success)) as client:
         result = await probe_model(model, gemini, client)
-    assert result.available is True and result.estimated_cost == Decimal("0.000028")
+    assert result.available is True and result.input_tokens == 8 and result.output_tokens == 3
 
     def no_text(request: httpx.Request) -> httpx.Response:
         """拒绝 Gemini 仅返回候选壳而没有文本的响应。"""
@@ -235,7 +234,7 @@ class FakeBedrockClient:
 async def exercise_bedrock(monkeypatch: pytest.MonkeyPatch) -> None:
     """验证 Bedrock 的发现、Converse、凭据失败及网关重试。"""
     provider = ProviderConnection(id=3, kind="bedrock", region="us-east-1", timeout_seconds=5)
-    model = ModelCatalog(id=3, provider_id=3, external_id="amazon.nova-micro-v1:0", input_price=Decimal("2"), output_price=Decimal("4"))
+    model = ModelCatalog(id=3, provider_id=3, external_id="amazon.nova-micro-v1:0")
     fake = FakeBedrockClient()
     monkeypatch.setattr(bedrock_probe, "_bedrock_client", lambda provider, service: fake)
     discovered = await probe_provider(provider)
@@ -243,7 +242,6 @@ async def exercise_bedrock(monkeypatch: pytest.MonkeyPatch) -> None:
     assert discovered.model_names[model.external_id] == "Nova Micro"
     result = await probe_model(model, provider)
     assert result.available is True and result.input_tokens == 8 and result.output_tokens == 3
-    assert result.estimated_cost == Decimal("0.000028")
 
     def missing_credentials(provider: ProviderConnection, service: str):
         """模拟当前环境未提供 AWS 身份。"""

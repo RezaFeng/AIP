@@ -53,10 +53,10 @@ def test_document_deletion_ignores_disabled_processing_model(tmp_path, monkeypat
     asyncio.run(exercise())
 
 
-async def _fixed_embeddings(model, provider, texts, *, dimensions) -> EmbeddingResult:
+async def _fixed_embeddings(model, provider, texts, *, dimensions, **_kwargs) -> EmbeddingResult:
     """用确定性单位向量验证索引事务，不请求真实供应商。"""
     assert dimensions == 2
-    return EmbeddingResult([[1.0, 0.0] for _ in texts], len(texts), None)
+    return EmbeddingResult([[1.0, 0.0] for _ in texts], len(texts))
 
 
 @pytest.mark.parametrize("model_id", [1, 2], ids=["processing", "embedding"])

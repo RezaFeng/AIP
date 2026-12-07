@@ -203,7 +203,6 @@ export default function StudioFields({ agent, draft, limits, section, form, dire
             <Form.Item name="max_tool_calls" label="工具调用上限" extra="留空不设本轮次数上限；Skill 文件读取与失败调用也计数。"><InputNumber min={1} max={100} precision={0} className="agent-number-input" /></Form.Item>
           </div>
           <Form.Item name="max_total_tokens" label="每轮总 Token 上限" extra="留空不设本轮累计上限；填写后累计每次请求的输入和输出，反复发送的历史也计入。依赖供应商用量报告，单次请求可能越过剩余额度。"><InputNumber min={1} max={10000000} precision={0} className="agent-number-input" /></Form.Item>
-          <Form.Item name="max_estimated_cost" label="每轮估算成本上限" extra="留空不设本轮成本上限；按模型价格和币种估算，需配置完整价格并能取得用量。单次请求可能越过剩余额度，不等于供应商账单硬限额。"><InputNumber min={0.000001} precision={6} stringMode className="agent-number-input" /></Form.Item>
     </StudioSectionPanel>
   </>;
 }

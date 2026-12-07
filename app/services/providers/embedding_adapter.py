@@ -9,7 +9,6 @@ import asyncio
 import json
 import math
 from dataclasses import dataclass
-from decimal import Decimal
 from urllib.parse import quote
 
 import httpx
@@ -45,7 +44,6 @@ class EmbeddingResult:
 
     vectors: list[list[float]]
     tokens: int | None
-    cost: Decimal | None
 
 
 async def load_embedding_model(db: AsyncSession, model_id: int, *, verified: bool = True) -> tuple[ModelCatalog, ProviderConnection]:
@@ -186,8 +184,7 @@ async def embed_texts(
         vectors = normalize_vectors(raw, len(texts), dimensions)
         if tokens is not None and (type(tokens) is not int or tokens < 0):
             raise KnowledgeProcessingError(KnowledgeFailure.INVALID_EMBEDDING)
-        cost = Decimal(tokens) * model.input_price / Decimal(1000000) if tokens is not None and model.input_price is not None else None
-        return EmbeddingResult(vectors, tokens, cost)
+        return EmbeddingResult(vectors, tokens)
     except (httpx.TimeoutException, TimeoutError):
         raise KnowledgeProcessingError(KnowledgeFailure.TIMEOUT) from None
     except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError) as exc:

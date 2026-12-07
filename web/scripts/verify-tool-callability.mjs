@@ -26,7 +26,7 @@ try {
       callability: direct, callability_checked_at: "2026-11-23T18:00:00+08:00" };
     let agent = { id: 11, name: "查询助手", description: null, welcome_message: null, default_model_id: 1, enabled: true, version: 1,
       system_prompt: "查询", temperature: "1.00", max_output_tokens: null, model_timeout_seconds: null, tool_timeout_seconds: 120,
-      thinking_mode: "auto", knowledge_mode: "auto", max_model_calls: null, max_tool_calls: null, max_total_tokens: null, max_estimated_cost: null,
+      thinking_mode: "auto", knowledge_mode: "auto", max_model_calls: null, max_tool_calls: null, max_total_tokens: null,
       knowledge_base_ids: [], skill_ids: [], tool_ids: [1], mcp_connections: [{ connection_id: 1, tools: [{ tool_id: 1, tool_version: 1 }] }] };
     let failTools = false, failConnections = false, failDetail = false, missingConnection = false, holdDetail = false;
     let releaseDetail, detailArrived;

@@ -76,14 +76,6 @@ class AgentCreateIn(BaseModel):
     max_model_calls: int | None = Field(default=None, ge=1, le=100, description="每轮模型调用次数上限", examples=[3])
     max_tool_calls: int | None = Field(default=None, ge=1, le=100, description="每轮工具调用次数上限", examples=[5])
     max_total_tokens: int | None = Field(default=None, ge=1, le=10000000, description="每轮上游报告的总 Token 上限", examples=[10000])
-    max_estimated_cost: Decimal | None = Field(
-        default=None,
-        ge=Decimal("0.000001"),
-        max_digits=18,
-        decimal_places=6,
-        description="每轮按模型价格估算的成本上限",
-        examples=["0.010000"],
-    )
     enabled: bool = Field(default=True, description="是否启用", examples=[True])
     builtin_capabilities: list[BuiltinCapability] = Field(
         default_factory=lambda: [BuiltinCapability.CODE_EXECUTION],
@@ -136,14 +128,6 @@ class AgentUpdateIn(BaseModel):
     max_model_calls: int | None = Field(default=None, ge=1, le=100, description="每轮模型调用次数上限；null 清除上限", examples=[3])
     max_tool_calls: int | None = Field(default=None, ge=1, le=100, description="每轮工具调用次数上限；null 清除上限", examples=[5])
     max_total_tokens: int | None = Field(default=None, ge=1, le=10000000, description="每轮上游报告的总 Token 上限；null 清除上限", examples=[10000])
-    max_estimated_cost: Decimal | None = Field(
-        default=None,
-        ge=Decimal("0.000001"),
-        max_digits=18,
-        decimal_places=6,
-        description="每轮估算成本上限；null 清除上限",
-        examples=["0.010000"],
-    )
     enabled: bool | None = Field(default=None, description="是否启用", examples=[False])
     builtin_capabilities: list[BuiltinCapability] | None = Field(default=None, description="替换平台内置能力开关，空列表清除，省略保留", examples=[["code_execution"]])
     skill_ids: list[int] | None = Field(default=None, description="替换关联的 Skill ID 列表", examples=[[1, 2]])
@@ -181,7 +165,6 @@ class AgentOut(BaseModel):
     max_model_calls: int | None = Field(description="每轮模型调用次数上限", examples=[3])
     max_tool_calls: int | None = Field(description="每轮工具调用次数上限", examples=[5])
     max_total_tokens: int | None = Field(description="每轮上游报告的总 Token 上限", examples=[10000])
-    max_estimated_cost: Decimal | None = Field(description="每轮估算成本上限", examples=["0.010000"])
     enabled: bool = Field(description="是否启用", examples=[True])
     builtin_capabilities: list[BuiltinCapability] = Field(default_factory=list, description="Agent 启用的平台内置能力列表", examples=[["code_execution"]])
     version: int = Field(description="配置版本号", examples=[1])

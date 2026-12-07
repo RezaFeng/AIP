@@ -2,7 +2,6 @@
 """会话 Run 创建、附件检查与幂等重试事务服务。"""
 
 import asyncio
-from decimal import Decimal
 import json
 import time
 from uuid import uuid4
@@ -61,12 +60,6 @@ from app.services.sessions.models import effective_session_model, session_model_
 from app.services.skills.package_runtime import snapshot_run_skills
 from app.services.tools.user_tools import snapshot_run_tools
 from app.services.workspace.handoff import can_read_workspace_sources, workspace_run_visible
-
-
-def check_cost_pricing(model: ModelCatalog, max_estimated_cost: Decimal | None) -> None:
-    """启用估算成本预算时要求当前模型有完整价格。"""
-    if max_estimated_cost is not None and (model.input_price is None or model.output_price is None):
-        raise CustomException(status_code=409, custom_code=10005, detail="估算成本预算要求模型配置输入和输出价格")
 
 
 async def get_usable_agent(db: AsyncSession, agent_id: int, owner_id: int) -> AgentConfig:
@@ -257,7 +250,6 @@ async def create_session_run(
     if body.model_id is not None and body.model_id != model_id:
         raise session_model_conflict(SessionModelReason.SELECTION, "会话模型已变化，请刷新后重试", version=session.version)
     model = await validate_session_model(db, agent, model_id)
-    check_cost_pricing(model, agent.max_estimated_cost)
     previous_model_id = await db.scalar(
         select(AgentRun.model_id)
         .where(
@@ -303,8 +295,6 @@ async def create_session_run(
         max_model_calls=agent.max_model_calls,
         max_tool_calls=agent.max_tool_calls,
         max_total_tokens=agent.max_total_tokens,
-        max_estimated_cost=agent.max_estimated_cost,
-        cost_pricing=(model.input_price, model.output_price, model.price_currency) if agent.max_estimated_cost is not None else None,
     )
     try:
         claim = await db.execute(

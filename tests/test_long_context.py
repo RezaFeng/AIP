@@ -301,8 +301,6 @@ def test_long_session_summarizes_without_changing_visible_messages(tmp_path: Pat
                         input_text=text,
                         max_model_calls=3,
                         max_total_tokens=500,
-                        max_estimated_cost=Decimal("0.010000"),
-                        cost_pricing=(Decimal("1"), Decimal("1"), "USD"),
                     )
                 result = await execute_text_run(sessions, run.id, model, checkpoint)
                 assert result.state == "completed", result.failure_code
@@ -311,7 +309,6 @@ def test_long_session_summarizes_without_changing_visible_messages(tmp_path: Pat
             assert TrackingModel.normal_calls >= 2
             assert completed_runs[-1].model_call_count >= 2
             assert all(run.reported_total_tokens == run.model_call_count * 25 for run in completed_runs)
-            assert all(run.estimated_cost == Decimal(run.model_call_count * 25) / 1_000_000 for run in completed_runs)
             async with sessions() as db:
                 messages = (await db.scalars(select(AgentRunMessage).where(AgentRunMessage.owner_id == 1).order_by(AgentRunMessage.id))).all()
                 assert [message.content for message in messages if message.role == "user"] == inputs

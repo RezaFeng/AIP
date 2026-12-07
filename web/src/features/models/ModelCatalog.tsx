@@ -174,9 +174,8 @@ function ModelEditor({ open, model, providers, initialProvider, onClose, onSaved
     form.resetFields();
     form.setFieldsValue(model ? {
       provider_id: model.provider_id, external_id: model.external_id, display_name: model.display_name,
-      capabilities: model.capabilities, context_window: model.context_window, input_price: model.input_price,
-      output_price: model.output_price, price_currency: model.price_currency, enabled: model.status === 1,
-    } : { provider_id: initialProvider, capabilities: defaultChatCapabilities(providers.find(item => item.id === initialProvider)?.kind), price_currency: "USD", enabled: true });
+      capabilities: model.capabilities, context_window: model.context_window, enabled: model.status === 1,
+    } : { provider_id: initialProvider, capabilities: defaultChatCapabilities(providers.find(item => item.id === initialProvider)?.kind), enabled: true });
   }, [form, initialProvider, model, open, providers]);
 
   useEffect(() => {
@@ -229,8 +228,7 @@ function ModelEditor({ open, model, providers, initialProvider, onClose, onSaved
       const draft: ModelDraft = {
         provider_id: values.provider_id, external_id: values.external_id, display_name: values.display_name,
         capabilities: values.capabilities || [], context_window: values.context_window || null,
-        input_price: values.input_price || null, output_price: values.output_price || null,
-        price_currency: values.price_currency, status: values.enabled ? 1 : 0,
+        status: values.enabled ? 1 : 0,
       };
       if (model) {
         const changes: Partial<ModelDraft> = {};
@@ -238,9 +236,6 @@ function ModelEditor({ open, model, providers, initialProvider, onClose, onSaved
         if (draft.display_name !== model.display_name) changes.display_name = draft.display_name;
         if (JSON.stringify(draft.capabilities) !== JSON.stringify(model.capabilities)) changes.capabilities = draft.capabilities;
         if (draft.context_window !== model.context_window) changes.context_window = draft.context_window;
-        if (draft.input_price !== model.input_price) changes.input_price = draft.input_price;
-        if (draft.output_price !== model.output_price) changes.output_price = draft.output_price;
-        if (draft.price_currency !== model.price_currency) changes.price_currency = draft.price_currency;
         if (draft.status !== model.status) changes.status = draft.status;
         if (Object.keys(changes).length === 0) { onSaved(); return; }
         await updateModel(model.id, changes);
@@ -272,11 +267,6 @@ function ModelEditor({ open, model, providers, initialProvider, onClose, onSaved
       <Form.Item name="display_name" label="显示名称" rules={[{ required: true, whitespace: true }]}><Input maxLength={128} /></Form.Item>
       <Form.Item name="capabilities" label="声明能力" extra="嵌入模型请选择「嵌入」，保存后通过「验证能力 → 验证嵌入」独立验证；Agent 对话使用文本能力，调用工具还需工具能力。推理摘要仅验证 OpenAI Responses 的公开摘要，与兼容模型的公开思考文本不同；历史声明可手动移除。"><Select mode="multiple" options={capabilities.map(item => ({ ...item, disabled: item.value === "reasoning_summary" && !supportsSummary && !declaredCapabilities.includes(item.value) }))} /></Form.Item>
       <Form.Item name="context_window" label="上下文窗口（Token）" extra="填写当前部署实际允许的窗口，包含输入与输出。留空表示未知，平台无法据此可靠预检；调大此值不会扩容模型。"><InputNumber min={1} precision={0} className="catalog-full-input" /></Form.Item>
-      <div className="catalog-form-row">
-        <Form.Item name="input_price" label="输入价格 / 百万 Token" extra="留空表示价格未知；0 表示按零价格估算。与输出价格一起用于 Agent 成本预算。"><InputNumber min={0} precision={6} stringMode className="catalog-full-input" /></Form.Item>
-        <Form.Item name="output_price" label="输出价格 / 百万 Token" extra="按下方币种、每百万 Token 填写；供应商单独计价的项目需核对，估算不等于实际账单。"><InputNumber min={0} precision={6} stringMode className="catalog-full-input" /></Form.Item>
-      </div>
-      <Form.Item name="price_currency" label="币种" rules={[{ required: true, pattern: /^[A-Z]{3}$/, message: "请输入三位大写币种代码" }]}><Input maxLength={3} /></Form.Item>
       <Form.Item name="enabled" label="启用" valuePropName="checked"><Switch /></Form.Item>
     </Form>
   </Drawer>;
@@ -432,7 +422,7 @@ export default function ModelCatalog() {
     { title: "模型", key: "name", render: (_, row) => <div className="catalog-primary"><strong>{row.display_name}{row.is_default && <Tag color="blue">默认</Tag>}</strong><span>{row.external_id}</span></div> },
     { title: "连接", key: "provider", width: 150, render: (_, row) => <div className="catalog-primary"><strong>{providerName(row.provider_id)}</strong><span>#{row.provider_id}</span></div> },
     { title: "能力", key: "capabilities", width: 190, render: (_, row) => <CapabilityTags model={row} /> },
-    { title: "窗口 / 价格", key: "pricing", width: 175, render: (_, row) => <div className="catalog-primary"><span>{row.context_window?.toLocaleString() || "未设置"} Token</span><span>{row.input_price && row.output_price ? `${row.price_currency} ${row.input_price} / ${row.output_price}` : "未设置价格"}</span></div> },
+    { title: "上下文窗口", key: "context_window", width: 140, render: (_, row) => <span>{row.context_window ? `${row.context_window.toLocaleString()} Token` : "未设置"}</span> },
     { title: "状态", key: "status", width: 90, render: (_, row) => <Tooltip title={row.availability_failure ? modelAccessFailures[row.availability_failure] : undefined}><Tag color={row.availability_failure ? "error" : row.status !== 1 || !providerEnabled(row.provider_id) ? "default" : modelAvailability(row) !== "待验证" ? "success" : "warning"}>{row.status !== 1 || !providerEnabled(row.provider_id) ? "停用" : modelAvailability(row)}</Tag></Tooltip> },
     { title: "操作", key: "actions", width: 150, render: (_, row) => modelActions(row) },
   ];

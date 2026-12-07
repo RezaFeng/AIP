@@ -6,7 +6,6 @@
 import asyncio
 import re
 import time
-from decimal import Decimal
 
 import anthropic
 import httpx
@@ -172,9 +171,6 @@ async def _probe_reasoning_summary(model: ModelCatalog, provider: ProviderConnec
     finally:
         if own_client:
             await client.aclose()
-    cost = None
-    if input_tokens is not None and output_tokens is not None and model.input_price is not None and model.output_price is not None:
-        cost = (Decimal(input_tokens) * model.input_price + Decimal(output_tokens) * model.output_price) / 1_000_000
     return ModelTestOut(
         model_id=model.id,
         external_id=model.external_id,
@@ -183,8 +179,6 @@ async def _probe_reasoning_summary(model: ModelCatalog, provider: ProviderConnec
         upstream_status_code=status,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
-        estimated_cost=cost,
-        price_currency=model.price_currency if cost is not None else None,
         failure=failure,
     )
 
@@ -329,9 +323,6 @@ async def probe_capability(
     output_tokens = usage.get("output_tokens") if isinstance(usage, dict) else None
     input_tokens = input_tokens if type(input_tokens) is int and input_tokens >= 0 else None
     output_tokens = output_tokens if type(output_tokens) is int and output_tokens >= 0 else None
-    cost = None
-    if input_tokens is not None and output_tokens is not None and model.input_price is not None and model.output_price is not None:
-        cost = (Decimal(input_tokens) * model.input_price + Decimal(output_tokens) * model.output_price) / 1_000_000
     return ModelTestOut(
         model_id=model.id,
         external_id=model.external_id,
@@ -340,7 +331,5 @@ async def probe_capability(
         upstream_status_code=status,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
-        estimated_cost=cost,
-        price_currency=model.price_currency if cost is not None else None,
         failure=failure,
     )

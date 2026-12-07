@@ -80,26 +80,22 @@ async def validate_knowledge_configuration(
 ) -> dict:
     """混合模式必须独立验证嵌入模型，并固定影响索引的身份和预算。"""
     configuration = {
-        key: str(values[key]) if key == "embedding_cost_budget" and values[key] is not None else values[key]
-        for key in ("search_mode", "embedding_model_id", "chunk_size", "chunk_overlap", "embedding_token_budget", "embedding_cost_budget")
+        key: values[key]
+        for key in ("search_mode", "embedding_model_id", "chunk_size", "chunk_overlap", "embedding_token_budget")
     }
     if configuration["search_mode"] == KnowledgeSearchMode.HYBRID:
         try:
             model, provider = await load_embedding_model(db, configuration["embedding_model_id"])
         except KnowledgeProcessingError:
             raise CustomException(status_code=409, custom_code=10005, detail="嵌入模型未通过独立验证或当前不可用") from None
-        if configuration["embedding_cost_budget"] is not None and model.input_price is None:
-            raise CustomException(status_code=409, custom_code=10005, detail="启用嵌入费用预算前须配置输入价格")
         configuration["embedding_identity"] = embedding_identity(model, provider)
     configuration["pdf_runtime"] = pdf_runtime_configuration(settings)
     for key, default in (
         ("processing_mode", KnowledgeProcessingMode.AUTO),
         ("processing_model_id", None),
         ("processing_token_budget", None),
-        ("processing_cost_budget", None),
     ):
-        value = values.get(key, default)
-        configuration[key] = str(value) if key == "processing_cost_budget" and value is not None else value
+        configuration[key] = values.get(key, default)
     if configuration["processing_mode"] == KnowledgeProcessingMode.ENHANCED and configuration["processing_model_id"] is None:
         raise CustomException(status_code=409, custom_code=10005, detail="增强理解必须指定文档加工模型")
     if configuration["processing_model_id"] is not None:
@@ -107,8 +103,6 @@ async def validate_knowledge_configuration(
             model, provider = await load_processing_model(db, configuration["processing_model_id"])
         except KnowledgeProcessingError:
             raise CustomException(status_code=409, custom_code=10005, detail="文档加工模型未通过文本验证或当前不可用") from None
-        if configuration["processing_cost_budget"] is not None and (model.input_price is None or model.output_price is None):
-            raise CustomException(status_code=409, custom_code=10005, detail="启用加工费用预算前须配置模型输入和输出价格")
         configuration["processing_identity"] = processing_identity(model, provider)
     return configuration
 
@@ -378,7 +372,6 @@ async def search_knowledge(
                 "model_id": model.id,
                 "dimensions": identity["dimensions"],
                 "tokens": result.tokens,
-                "cost": str(result.cost) if result.cost is not None else None,
             },
         )
         async with sessions() as db:

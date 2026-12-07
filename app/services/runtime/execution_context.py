@@ -3,7 +3,6 @@
 
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from decimal import Decimal
 from pathlib import Path
 from typing import Protocol
 
@@ -38,9 +37,6 @@ class RunBudgets:
     tool_timeout_seconds: int
     model_timeout_seconds: int | None = None
     max_total_tokens: int | None = None
-    max_estimated_cost: Decimal | None = None
-    cost_input_price: Decimal | None = None
-    cost_output_price: Decimal | None = None
     recursion_limit: int = 9999
     tool_call_concurrency: int = 2
     lease_seconds: int = 30
@@ -172,7 +168,6 @@ class RunExecutionContext:
         return (
             not self.strict_knowledge
             and self.context.budgets.max_total_tokens is None
-            and self.context.budgets.max_estimated_cost is None
             and self.required_artifact_suffixes is None
         )
 

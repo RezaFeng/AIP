@@ -40,7 +40,6 @@ export type Agent = {
   max_model_calls: number | null;
   max_tool_calls: number | null;
   max_total_tokens: number | null;
-  max_estimated_cost: string | null;
   enabled: boolean;
   version: number;
   builtin_capabilities?: BuiltinCapability[];
@@ -68,9 +67,6 @@ export type Model = {
   availability_failure?: string | null;
   availability_checked_at?: string | null;
   context_window: number | null;
-  input_price: string | null;
-  output_price: string | null;
-  price_currency: string;
   is_default: boolean;
   status: number | null;
 };
@@ -114,9 +110,6 @@ export type ModelDraft = {
   display_name: string;
   capabilities: string[];
   context_window?: number | null;
-  input_price?: string | null;
-  output_price?: string | null;
-  price_currency: string;
   status: number;
 };
 export type ProbeResult = { available: boolean; latency_ms: number; upstream_status_code: number | null; failure: string | null };
@@ -323,7 +316,6 @@ export type AgentDraft = {
   max_model_calls?: number | null;
   max_tool_calls?: number | null;
   max_total_tokens?: number | null;
-  max_estimated_cost?: string | null;
   enabled: boolean;
   builtin_capabilities?: BuiltinCapability[];
   skill_ids?: number[];
@@ -575,10 +567,9 @@ export type RunDiagnostics = {
   queue_wait_ms: number | null;
 };
 export type SessionRun = { context_budget?: ContextBudget | null; task_list?: TaskListSnapshot | null; agent_builtin_capabilities?: BuiltinCapability[]; publish_answer_artifact?: boolean; agent_knowledge_mode?: KnowledgeAnswerMode; reported_total_tokens?: number; model_id?: number | null; id: string; session_id: string | null; agent_id: number | null; state: string; failure_code: string | null; create_time: string; update_time: string;
-  event_seq?: number; diagnostics?: RunDiagnostics; estimated_cost?: string; cost_currency?: string | null;
+  event_seq?: number; diagnostics?: RunDiagnostics;
   prompt_version?: number | null; model_call_count?: number; max_model_calls?: number | null;
   tool_call_count?: number; max_tool_calls?: number | null; max_total_tokens?: number | null;
-  max_estimated_cost?: string | null;
 };
 export type RunMessage = Pick<SessionMessage, "role" | "content" | "create_time" | "attachments" | "artifacts">;
 export type WorkerStatus = {

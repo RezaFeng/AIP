@@ -66,10 +66,6 @@ class TokenBudgetExceeded(Exception):
     """表示上游报告的 Token 用量已达到本次运行上限。"""
 
 
-class CostBudgetExceeded(Exception):
-    """表示本次运行的估算成本已达到上限。"""
-
-
 class ToolCallBudgetExceeded(Exception):
     """表示本次运行已用完允许的工具调用次数。"""
 
@@ -170,8 +166,6 @@ async def create_run(
     max_total_tokens: int | None = None,
     max_tool_calls: int | None = None,
     require_mcp_approval: bool = False,
-    max_estimated_cost: Decimal | None = None,
-    cost_pricing: tuple[Decimal, Decimal, str] | None = None,
     run_settings: RunRuntimeSettings | None = None,
 ) -> AgentRun:
     """创建运行及配置快照；省略超时和输出额度采用默认值，显式空值跟随供应商。"""
@@ -216,13 +210,6 @@ async def create_run(
         raise ValueError("模型调用次数上限必须在 1 到 100 之间")
     if max_total_tokens is not None and not 1 <= max_total_tokens <= 10_000_000:
         raise ValueError("总 Token 上限必须在 1 到 10000000 之间")
-    if max_estimated_cost is not None and (
-        not isinstance(max_estimated_cost, Decimal)
-        or not max_estimated_cost.is_finite()
-        or not Decimal("0.000001") <= max_estimated_cost <= Decimal("999999999999.999999")
-        or max_estimated_cost.as_tuple().exponent < -6
-    ):
-        raise ValueError("估算成本上限必须是正数且最多保留 6 位小数")
     if max_tool_calls is not None and not 1 <= max_tool_calls <= 100:
         raise ValueError("工具调用次数上限必须在 1 到 100 之间")
     if request_key is not None:
@@ -245,7 +232,6 @@ async def create_run(
                 or existing.publish_answer_artifact != publish_answer_artifact
                 or existing.max_model_calls != max_model_calls
                 or existing.max_total_tokens != max_total_tokens
-                or existing.max_estimated_cost != max_estimated_cost
                 or existing.max_tool_calls != max_tool_calls
                 or existing.require_mcp_approval != require_mcp_approval
                 or thread_id is not None
@@ -259,14 +245,6 @@ async def create_run(
                 if saved_input != input_text:
                     raise RunConflictError("同一提交键的用户输入不一致")
             return existing
-    if max_estimated_cost is not None and (
-        cost_pricing is None
-        or len(cost_pricing) != 3
-        or any(not isinstance(price, Decimal) or not price.is_finite() or price < 0 for price in cost_pricing[:2])
-        or not isinstance(cost_pricing[2], str)
-        or len(cost_pricing[2]) != 3
-    ):
-        raise ValueError("启用成本预算前必须配置模型输入、输出价格和币种")
     if thread_id is not None:
         session = await db.scalar(select(AgentSession).where(AgentSession.thread_id == thread_id))
         historical_session = await db.scalar(select(AgentRun.session_id).where(AgentRun.thread_id == thread_id, AgentRun.session_id.is_not(None)).limit(1))
@@ -322,11 +300,6 @@ async def create_run(
         model_call_count=0,
         max_total_tokens=max_total_tokens,
         reported_total_tokens=0,
-        max_estimated_cost=max_estimated_cost,
-        estimated_cost=Decimal("0"),
-        cost_input_price=cost_pricing[0] if max_estimated_cost is not None else None,
-        cost_output_price=cost_pricing[1] if max_estimated_cost is not None else None,
-        cost_currency=cost_pricing[2] if max_estimated_cost is not None else None,
         max_tool_calls=max_tool_calls,
         require_mcp_approval=require_mcp_approval,
         tool_call_count=0,
@@ -353,7 +326,6 @@ async def reserve_model_call(db: AsyncSession, run_id: str, lease_token: str) ->
             AgentRun.lease_expires_at > now,
             or_(AgentRun.max_model_calls.is_(None), AgentRun.model_call_count < AgentRun.max_model_calls),
             or_(AgentRun.max_total_tokens.is_(None), AgentRun.reported_total_tokens < AgentRun.max_total_tokens),
-            or_(AgentRun.max_estimated_cost.is_(None), AgentRun.estimated_cost < AgentRun.max_estimated_cost),
         )
         .values(model_call_count=AgentRun.model_call_count + 1)
     )
@@ -371,16 +343,6 @@ async def reserve_model_call(db: AsyncSession, run_id: str, lease_token: str) ->
         and run.reported_total_tokens >= run.max_total_tokens
     ):
         raise TokenBudgetExceeded("总 Token 用量已达上限")
-    if (
-        run is not None
-        and run.state == RunState.RUNNING
-        and run.lease_token == lease_token
-        and run.lease_expires_at is not None
-        and run.lease_expires_at > now
-        and run.max_estimated_cost is not None
-        and run.estimated_cost >= run.max_estimated_cost
-    ):
-        raise CostBudgetExceeded("估算成本已达上限")
     if (
         run is not None
         and run.state == RunState.RUNNING
@@ -410,24 +372,6 @@ async def record_model_tokens(db: AsyncSession, run_id: str, lease_token: str, t
     run = await db.get(AgentRun, run_id)
     await db.refresh(run)
     return run.max_total_tokens is not None and run.reported_total_tokens > run.max_total_tokens
-
-
-async def record_model_cost(db: AsyncSession, run_id: str, lease_token: str, cost: Decimal) -> bool:
-    """按有效租约累计单次模型估算成本，并返回响应是否超过上限。"""
-    if not isinstance(cost, Decimal) or not cost.is_finite() or cost < 0:
-        raise ValueError("无效的模型估算成本")
-    now = shanghai_now(naive=True)
-    statement = (
-        update(AgentRun)
-        .where(AgentRun.id == run_id, AgentRun.state == RunState.RUNNING, AgentRun.lease_token == lease_token, AgentRun.lease_expires_at > now)
-        .values(estimated_cost=AgentRun.estimated_cost + cost)
-    )
-    result = await db.execute(statement.execution_options(synchronize_session=False))
-    if result.rowcount != 1:
-        raise RunConflictError("执行器租约已失效")
-    run = await db.get(AgentRun, run_id)
-    await db.refresh(run)
-    return run.max_estimated_cost is not None and run.estimated_cost > run.max_estimated_cost
 
 
 async def reserve_tool_call(db: AsyncSession, run_id: str, lease_token: str) -> None:
@@ -943,8 +887,6 @@ async def fail_run(db: AsyncSession, run_id: str, lease_token: str, failure_code
         "tool_call_budget_exceeded",
         "token_budget_exceeded",
         "token_usage_unavailable",
-        "cost_budget_exceeded",
-        "cost_usage_unavailable",
     }:
         raise ValueError("不允许的运行故障类别")
     run = await db.get(AgentRun, run_id)

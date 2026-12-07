@@ -28,7 +28,6 @@ const owned = {
   max_model_calls: null,
   max_tool_calls: null,
   max_total_tokens: null,
-  max_estimated_cost: null,
   enabled: true,
   version: 2,
   update_time: "2026-10-29T09:00:00",
@@ -343,7 +342,7 @@ try {
     await openStudioSection(layout, "运行设置");
     assert.equal(await layout.evaluate(() => document.documentElement.scrollWidth), width);
     assert.equal(await layout.getByRole("complementary", { name: "当前草稿摘要" }).isVisible(), width >= 1260);
-    await layout.getByRole("spinbutton", { name: "每轮估算成本上限" }).fill("0.02");
+    await layout.getByRole("spinbutton", { name: "每轮总 Token 上限" }).fill("20000");
     await layout.getByRole("button", { name: /^保\s*存$/ }).click();
     await layout.getByRole("status").filter({ hasText: /^已保存$/ }).waitFor();
     await layout.locator(".ant-message-notice").first().waitFor({ state: "hidden" });

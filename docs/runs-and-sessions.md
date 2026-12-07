@@ -70,7 +70,7 @@ Agent 的 `default_model_id` 只决定新会话的初始模型；`yp_agent_sessi
 
 会话更新与 AG-UI 提交均使用版本比较，所有线程中的活动 Run 都阻止切换。相同协议 `runId` 和相同完整输入重试优先返回原 Run，即使之后会话已切换模型；若 `forwardedProps.model_id` 与原 Run 不一致，则返回 409。未提供预期模型或版本字段时，会话仍使用自身保存的模型。
 
-冲突保留 HTTP 409 和业务码 `10005`，并以 `data.reason` 区分 `session_busy`、`session_archived`、`session_version_changed`、`session_model_changed`、`model_unavailable`、`model_capability_mismatch`、`model_context_insufficient`、`model_pricing_missing` 和 `model_thinking_mode_unsupported`。收到版本或选择冲突后应刷新会话与运行状态，保留输入草稿后再提交。
+冲突保留 HTTP 409 和业务码 `10005`，并以 `data.reason` 区分 `session_busy`、`session_archived`、`session_version_changed`、`session_model_changed`、`model_unavailable`、`model_capability_mismatch`、`model_context_insufficient` 和 `model_thinking_mode_unsupported`。收到版本或选择冲突后应刷新会话与运行状态，保留输入草稿后再提交。
 
 ### 对话产物内容预览
 

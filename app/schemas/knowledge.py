@@ -5,7 +5,6 @@
 
 """知识库管理、索引任务和有界检索的输入契约。"""
 
-from decimal import Decimal
 from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
@@ -59,14 +58,6 @@ class KnowledgeCreateIn(BaseModel):
         description="单次索引嵌入输入预算，空值不限制累计 Token",
         examples=[None, 200000],
     )
-    embedding_cost_budget: Decimal | None = Field(
-        default=None,
-        gt=0,
-        max_digits=18,
-        decimal_places=6,
-        description="模型配置币种下的单次嵌入估算成本上限",
-        examples=["0.100000"],
-    )
 
     processing_mode: KnowledgeProcessingMode = Field(default=KnowledgeProcessingMode.AUTO, description="自动、保留原文或增强理解", examples=["auto"])
     processing_model_id: int | None = Field(default=None, gt=0, description="文档加工文本模型，独立于嵌入及 Agent 模型", examples=[4])
@@ -76,14 +67,6 @@ class KnowledgeCreateIn(BaseModel):
         le=2000000,
         description="本次构建跨重试的加工预留 Token 上限，空值不限制累计 Token",
         examples=[None, 100000],
-    )
-    processing_cost_budget: Decimal | None = Field(
-        default=None,
-        gt=0,
-        max_digits=18,
-        decimal_places=6,
-        description="按加工模型币种计算的单次加工估算费用上限",
-        examples=["0.500000"],
     )
 
     @model_validator(mode="after")

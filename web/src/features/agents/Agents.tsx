@@ -386,7 +386,7 @@ export default function Agents() {
               { key: "thinking", label: "模型思考", children: detail.agent.thinking_mode === "enabled" ? "启用思考" : detail.agent.thinking_mode === "disabled" ? "关闭思考" : "跟随模型" },
               { key: "builtin_capabilities", label: "内置能力", children: detail.agent.builtin_capabilities?.includes("code_execution") ? "代码执行（execute_python）" : "未启用" },
               { key: "timeouts", label: "模型 / 工具超时", children: `${detail.agent.model_timeout_seconds == null ? "跟随供应商" : `${detail.agent.model_timeout_seconds} 秒`} / ${detail.agent.tool_timeout_seconds} 秒` },
-              { key: "budget", label: "每轮预算", children: `模型 ${detail.agent.max_model_calls ?? "不限"} 次 · 工具 ${detail.agent.max_tool_calls ?? "不限"} 次 · Token ${detail.agent.max_total_tokens ?? "不限"} · 成本 ${detail.agent.max_estimated_cost ?? "不限"}` },
+              { key: "budget", label: "每轮预算", children: `模型 ${detail.agent.max_model_calls ?? "不限"} 次 · 工具 ${detail.agent.max_tool_calls ?? "不限"} 次 · Token ${detail.agent.max_total_tokens ?? "不限"}` },
             ] : [{ key: "owner", label: "所有者", children: `用户 #${detail.agent.owner_id}` }]),
             { key: "welcome", label: "欢迎语", children: detail.agent.welcome_message || "未设置" },
           ]} />

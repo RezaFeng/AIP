@@ -417,143 +417,6 @@ async def exercise_token_budget(database_path: Path, checkpoint_path: Path) -> N
         await engine.dispose()
 
 
-async def exercise_cost_budget(database_path: Path, checkpoint_path: Path) -> None:
-    """验证价格快照、超限、用量缺失与达到成本上限后的停止规则。"""
-    engine = create_async_engine(f"sqlite+aiosqlite:///{database_path}")
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-    pricing = (Decimal("2"), Decimal("4"), "USD")
-    usage = {
-        "input_tokens": 10,
-        "output_tokens": 5,
-        "total_tokens": 15,
-    }
-
-    async def resolve_tools(db, run):
-        """提供无需审批的受控工具，验证后续模型调用被拦截。"""
-        return [echo_approved], {}
-
-    try:
-        async with engine.begin() as connection:
-            await connection.run_sync(Base.metadata.create_all)
-        async with sessions.begin() as db:
-            db.add(Admin(id=1, username="cost-user", password="not-used", role="user", status=1, is_deleted=0))
-            db.add(
-                ProviderConnection(
-                    id=7,
-                    name="cost-provider",
-                    name_key="cost-provider",
-                    kind="ollama",
-                    base_url="http://127.0.0.1:11434/v1",
-                    creator_id=1,
-                    timeout_seconds=30,
-                    status=1,
-                    is_deleted=0,
-                ),
-            )
-            db.add(
-                ModelCatalog(
-                    id=7,
-                    provider_id=7,
-                    external_id="cost-model",
-                    display_name="Cost Model",
-                    creator_id=1,
-                    capabilities=["text"],
-                    verified_capabilities=[],
-                    input_price=pricing[0],
-                    output_price=pricing[1],
-                    price_currency="USD",
-                    status=1,
-                    is_deleted=0,
-                ),
-            )
-            allowed = await create_run(db, 1, model_id=7, input_text="预算内回答", max_estimated_cost=Decimal("0.000040"), cost_pricing=pricing)
-        async with sessions.begin() as db:
-            model = await db.get(ModelCatalog, 7)
-            model.input_price = Decimal("20")
-            model.output_price = Decimal("40")
-        completed = await execute_text_run(
-            sessions,
-            allowed.id,
-            ScriptedModel(responses=[AIMessage(content="done", usage_metadata=usage)]),
-            checkpoint_path,
-            lease_seconds=2,
-            poll_seconds=0.1,
-        )
-        assert completed.state == "completed" and completed.estimated_cost == Decimal("0.000040000000")
-        assert completed.cost_input_price == pricing[0] and completed.cost_output_price == pricing[1]
-        assert completed.cost_currency == "USD"
-        async with sessions() as db:
-            events = await replay_events(db, allowed.id, 1)
-            assert "".join(event.content for event in events if event.event_type == "text_delta") == "done"
-            record = await db.scalar(select(ModelCallRecord).where(ModelCallRecord.run_id == allowed.id))
-            assert record.estimated_cost == Decimal("0.000040000000")
-
-        async with sessions.begin() as db:
-            exceeded = await create_run(db, 1, model_id=7, input_text="超过预算", max_estimated_cost=Decimal("0.000039"), cost_pricing=pricing)
-        rejected = await execute_text_run(
-            sessions,
-            exceeded.id,
-            ScriptedModel(responses=[AIMessage(content="private-answer", usage_metadata=usage)]),
-            checkpoint_path,
-            lease_seconds=2,
-            poll_seconds=0.1,
-        )
-        assert rejected.state == "failed" and rejected.failure_code == "cost_budget_exceeded"
-        assert rejected.estimated_cost == Decimal("0.000040000000") and rejected.model_call_count == 1
-        async with sessions() as db:
-            assert [message.role for message in await get_owned_messages(db, exceeded.id, 1)] == ["user"]
-            assert not any(event.event_type == "text_delta" for event in await replay_events(db, exceeded.id, 1))
-
-        async with sessions.begin() as db:
-            unknown = await create_run(db, 1, model_id=7, input_text="缺少用量", max_estimated_cost=Decimal("0.000100"), cost_pricing=pricing)
-        unavailable = await execute_text_run(
-            sessions,
-            unknown.id,
-            ScriptedModel(responses=[AIMessage(content="answer without usage")]),
-            checkpoint_path,
-            lease_seconds=2,
-            poll_seconds=0.1,
-        )
-        assert unavailable.state == "failed" and unavailable.failure_code == "cost_usage_unavailable"
-        assert unavailable.estimated_cost == 0 and unavailable.model_call_count == 1
-        async with sessions() as db:
-            assert not any(event.event_type == "text_delta" for event in await replay_events(db, unknown.id, 1))
-
-        async with sessions.begin() as db:
-            looping = await create_run(db, 1, model_id=7, input_text="工具后继续", max_estimated_cost=Decimal("0.000040"), cost_pricing=pricing)
-        stopped = await execute_text_run(
-            sessions,
-            looping.id,
-            ScriptedModel(
-                responses=[
-                    AIMessage(
-                        content="",
-                        usage_metadata=usage,
-                        tool_calls=[
-                            {
-                                "name": "echo_approved",
-                                "args": {
-                                    "text": "result",
-                                },
-                                "id": "cost-tool",
-                            },
-                        ],
-                    ),
-                    AIMessage(content="must not be returned", usage_metadata=usage),
-                ],
-            ),
-            checkpoint_path,
-            resolve_tools=resolve_tools,
-            lease_seconds=2,
-            poll_seconds=0.1,
-        )
-        assert stopped.state == "failed" and stopped.failure_code == "cost_budget_exceeded"
-        assert stopped.estimated_cost == Decimal("0.000040000000")
-        assert stopped.model_call_count == 1 and stopped.tool_call_count == 1
-    finally:
-        await engine.dispose()
-
-
 async def exercise_tool_call_budget(database_path: Path, checkpoint_path: Path) -> None:
     """验证超出工具次数预算的调用不执行，并保留已开始次数。"""
     engine = create_async_engine(f"sqlite+aiosqlite:///{database_path}")
@@ -851,14 +714,12 @@ async def exercise_approved_resume(database_path: Path, checkpoint_path: Path) -
                 max_model_calls=2,
                 max_tool_calls=1,
                 max_total_tokens=30,
-                max_estimated_cost=Decimal("0.000080"),
-                cost_pricing=(Decimal("2"), Decimal("4"), "USD"),
             )
         paused = await dispatch_next_run(sessions, checkpoint_path, resolve_model=resolve_model, resolve_tools=resolve_tools, lease_seconds=2, poll_seconds=0.1)
         assert paused.id == run.id and paused.state == "interrupted" and paused.checkpoint_id
         assert paused.model_call_count == 1
         assert paused.tool_call_count == 0
-        assert paused.reported_total_tokens == 15 and paused.estimated_cost == Decimal("0.000040000000")
+        assert paused.reported_total_tokens == 15
         async with sessions.begin() as db:
             assert all(event.tool_call_id is None for event in await replay_events(db, run.id, 1))
             interrupt = await get_owned_interrupt(db, run.id, 1)
@@ -877,7 +738,7 @@ async def exercise_approved_resume(database_path: Path, checkpoint_path: Path) -
         assert completed.id == run.id and completed.state == "completed"
         assert completed.model_call_count == 2
         assert completed.tool_call_count == 1
-        assert completed.reported_total_tokens == 30 and completed.estimated_cost == Decimal("0.000080000000")
+        assert completed.reported_total_tokens == 30
         async with sessions() as db:
             messages = await get_owned_messages(db, run.id, 1)
             assert [(message.role, message.content) for message in messages] == [("user", "请先调用工具"), ("assistant", "tool completed")]
@@ -2127,9 +1988,6 @@ async def exercise_runtime_call_records(database_path: Path, checkpoint_path: Pa
                     creator_id=1,
                     capabilities=["text"],
                     verified_capabilities=[],
-                    input_price=Decimal("2"),
-                    output_price=Decimal("4"),
-                    price_currency="USD",
                     status=1,
                     is_deleted=0,
                 ),
@@ -2185,10 +2043,8 @@ async def exercise_runtime_call_records(database_path: Path, checkpoint_path: Pa
             records = (await db.scalars(select(ModelCallRecord).order_by(ModelCallRecord.id))).all()
             assert [record.run_id for record in records] == [first.id, second.id, failed.id]
             assert [(record.input_tokens, record.output_tokens) for record in records] == [(10, 5), (20, 8), (None, None)]
-            assert records[0].estimated_cost == Decimal("0.000040000000")
-            assert records[1].estimated_cost == Decimal("0.000072000000")
             assert records[2].available is False and records[2].failure == "model_error"
-            assert records[2].estimated_cost is None and all(record.call_type == "runtime_run" for record in records)
+            assert all(record.call_type == "runtime_run" for record in records)
             assert all("private-upstream-error" not in str(record.__dict__) for record in records)
     finally:
         await engine.dispose()
@@ -2787,11 +2643,6 @@ def test_model_call_budget(tmp_path: Path) -> None:
 def test_token_budget(tmp_path: Path) -> None:
     """运行上游报告 Token 预算的完整执行测试。"""
     asyncio.run(exercise_token_budget(tmp_path / "runs.db", tmp_path / "checkpoints.db"))
-
-
-def test_cost_budget(tmp_path: Path) -> None:
-    """运行估算成本预算的完整执行测试。"""
-    asyncio.run(exercise_cost_budget(tmp_path / "runs.db", tmp_path / "checkpoints.db"))
 
 
 def test_tool_call_budget(tmp_path: Path) -> None:

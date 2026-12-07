@@ -9,9 +9,9 @@ const browser = await chromium.launch({ headless: true, ...(process.env.CHROME_P
 const output = await screenshotDirectory(process.env.KNOWLEDGE_SCREENSHOT_DIR);
 const now = "2026-11-03 20:30:00";
 const envelope = (data, code = 200, message = "操作成功") => ({ code, message, data });
-const seed = { id: 1, owner_id: 1, name: "员工制度知识库", description: "员工手册、差旅与报销制度，让每个问题都有据可查。", revision: 3, active_index_id: 2, search_mode: "hybrid", embedding_model_id: 2, chunk_size: 800, chunk_overlap: 100, embedding_token_budget: 200000, embedding_cost_budget: null, create_time: now, update_time: now };
+const seed = { id: 1, owner_id: 1, name: "员工制度知识库", description: "员工手册、差旅与报销制度，让每个问题都有据可查。", revision: 3, active_index_id: 2, search_mode: "hybrid", embedding_model_id: 2, chunk_size: 800, chunk_overlap: 100, embedding_token_budget: 200000, create_time: now, update_time: now };
 const citation = { citation: "kb:1:i:2:c:16", knowledge_base_id: 1, index_id: 2, document_id: 1, document_version: 1, chunk_id: 16, filename: "员工手册（差旅及报销制度）.md", sha256: "a".repeat(64), start_offset: 1441, end_offset: 1486, page: null, heading: "第六章 报销流程", content: "出差结束后 15 个工作日内提交报销申请。逾期超过 30 天须书面说明，超过 90 天原则上不予报销。" };
-const jobSeed = { id: 2, index_id: 2, owner_id: 1, state: "completed", attempts: 1, lease_expires_at: null, failure_code: null, progress: [{ stage: "uploaded", time: now }, { stage: "embedding", skipped: false, time: now }, { stage: "completed", time: now }], reserved_tokens: 0, embedding_tokens: 300, estimated_cost: null, create_time: now, update_time: now };
+const jobSeed = { id: 2, index_id: 2, owner_id: 1, state: "completed", attempts: 1, lease_expires_at: null, failure_code: null, progress: [{ stage: "uploaded", time: now }, { stage: "embedding", skipped: false, time: now }, { stage: "completed", time: now }], reserved_tokens: 0, embedding_tokens: 300, create_time: now, update_time: now };
 
 async function fixture(page, opts = {}) {
   const calls = [];
@@ -120,7 +120,7 @@ async function fixture(page, opts = {}) {
     if (path === "/agents/11/ag-ui/threads/session-a") return send([{ id: 1, role: "assistant", run_id: "run-kb", content: opts.answer || "请在 15 个工作日内提交，参考 kb:1:i:2:c:16。", create_time: now, attachments: [], artifacts: [] }]);
     if (path === "/agents/11/sessions/session-a/runs") return send({ items: [], total: 0, page: 1, page_size: 20 });
     if (path === "/runs/run-kb/knowledge-retrievals") return send(opts.noRetrieval ? [] : [{ id: 1, run_id: "run-kb", references: opts.noHits ? [] : [citation], hit_count: opts.noHits ? 0 : 1, byte_count: opts.noHits ? 0 : 150, latency_ms: 20, embedding_usage: [{ model_id: 2, dimensions: 768, tokens: 12, cost: null }] }]);
-    const agent = { id: 11, name: "员工助手", description: "制度问答", system_prompt: "引用资料回答", welcome_message: "欢迎", default_model_id: 1, temperature: "1", max_output_tokens: 4096, thinking_mode: "auto", model_timeout_seconds: 120, tool_timeout_seconds: 120, max_model_calls: null, max_tool_calls: null, max_total_tokens: null, max_estimated_cost: null, enabled: true, version: 2, skill_ids: [], tool_ids: [], knowledge_base_ids: [1], update_time: now };
+    const agent = { id: 11, name: "员工助手", description: "制度问答", system_prompt: "引用资料回答", welcome_message: "欢迎", default_model_id: 1, temperature: "1", max_output_tokens: 4096, thinking_mode: "auto", model_timeout_seconds: 120, tool_timeout_seconds: 120, max_model_calls: null, max_tool_calls: null, max_total_tokens: null, enabled: true, version: 2, skill_ids: [], tool_ids: [], knowledge_base_ids: [1], update_time: now };
     if (path === "/agents" && method === "GET") return send({ items: [agent], total: 1, page: 1, page_size: 20 });
     if (path === "/agents/shared") return send([]);
     if (path === "/agents/11" && method === "GET") return send(agent);

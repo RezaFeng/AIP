@@ -5,7 +5,6 @@
 
 import asyncio
 import time
-from decimal import Decimal
 from typing import Any
 
 import boto3
@@ -156,9 +155,6 @@ async def probe_bedrock_model(model: ModelCatalog, provider: ProviderConnection)
         failure = "authentication"
     except BotoCoreError as exc:
         failure = "timeout" if "Timeout" in type(exc).__name__ else "network"
-    cost = None
-    if input_tokens is not None and output_tokens is not None and model.input_price is not None and model.output_price is not None:
-        cost = (Decimal(input_tokens) * model.input_price + Decimal(output_tokens) * model.output_price) / 1_000_000
     return ModelTestOut(
         model_id=model.id,
         external_id=model.external_id,
@@ -167,7 +163,5 @@ async def probe_bedrock_model(model: ModelCatalog, provider: ProviderConnection)
         upstream_status_code=status,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
-        estimated_cost=cost,
-        price_currency=model.price_currency if cost is not None else None,
         failure=failure,
     )

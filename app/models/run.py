@@ -82,17 +82,6 @@ class AgentRun(CustomBaseModel):
     model_call_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="已开始的模型调用次数")
     max_total_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="本次运行允许的上游总 Token 上限")
     reported_total_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="本次运行上游已报告的总 Token 数")
-    max_estimated_cost: Mapped[Decimal | None] = mapped_column(Numeric(18, 6), nullable=True, comment="本次运行估算成本上限")
-    estimated_cost: Mapped[Decimal] = mapped_column(
-        Numeric(24, 12),
-        nullable=False,
-        default=Decimal("0"),
-        server_default="0",
-        comment="启用预算时的累计估算成本",
-    )
-    cost_input_price: Mapped[Decimal | None] = mapped_column(Numeric(14, 6), nullable=True, comment="创建运行时每百万输入 Token 价格")
-    cost_output_price: Mapped[Decimal | None] = mapped_column(Numeric(14, 6), nullable=True, comment="创建运行时每百万输出 Token 价格")
-    cost_currency: Mapped[str | None] = mapped_column(String(3), nullable=True, comment="创建运行时价格币种")
     require_mcp_approval: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, comment="本轮使用者要求所有 MCP 调用均审批")
     max_tool_calls: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="本次运行允许的工具调用次数上限")
     tool_call_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="已开始的工具调用次数")
@@ -305,5 +294,3 @@ class ModelCallRecord(CustomBaseModel):
     failure: Mapped[str | None] = mapped_column(String(32), nullable=True, comment="脱敏后的故障类别")
     input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="上游报告的输入 Token 数")
     output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="上游报告的输出 Token 数")
-    estimated_cost: Mapped[Decimal | None] = mapped_column(Numeric(24, 12), nullable=True, comment="估算调用成本")
-    price_currency: Mapped[str | None] = mapped_column(String(3), nullable=True, comment="估算成本币种")

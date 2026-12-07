@@ -36,8 +36,8 @@ try {
     let denied = false;
     page.on('pageerror', error => errors.push(error.message));
     const base = { id: 1, owner_id: 1, name: 'PDF 制度库', revision: 3, active_index_id: 2, search_mode: 'keyword', embedding_model_id: null, description: null,
-      chunk_size: 800, chunk_overlap: 100, embedding_token_budget: null, embedding_cost_budget: null, processing_mode: 'original', processing_model_id: null,
-      processing_token_budget: null, processing_cost_budget: null, create_time: now, update_time: now };
+      chunk_size: 800, chunk_overlap: 100, embedding_token_budget: null, processing_mode: 'original', processing_model_id: null,
+      processing_token_budget: null, create_time: now, update_time: now };
     const document = { id: 1, knowledge_base_id: 1, filename: '报销扫描件.pdf', current_version: 1, processing_options: { pdf_mode: 'auto' }, update_time: now };
     const evidence = { citation: 'kb:1:i:2:c:16', knowledge_base_id: 1, index_id: 2, document_id: 1, document_version: 1, chunk_id: 16, filename: document.filename,
       sha256: 'a'.repeat(64), start_offset: 0, end_offset: 32, page: 1, heading: '第 1 页', content: 'Hotel allowance: 5000 CNY per trip.', knowledge_notes: null,
@@ -48,7 +48,7 @@ try {
     }
     const confidence = evidence.source_locator.confidence;
     const job = { id: 2, index_id: 2, state: 'failed', owner_id: 1, attempts: 1, failure_code: 'ocr_low_confidence', progress: [], reserved_tokens: 0, embedding_tokens: 0,
-      estimated_cost: null, processing_call_count: 0, processing_reserved_tokens: 0, processing_usage: [], create_time: now, update_time: now };
+      processing_call_count: 0, processing_reserved_tokens: 0, processing_usage: [], create_time: now, update_time: now };
     await page.route('**/api/v1/**', async route => {
       const request = route.request(), path = new URL(request.url()).pathname;
       requests.push({ path, raw: request.postData() || '', auth: request.headers().authorization });

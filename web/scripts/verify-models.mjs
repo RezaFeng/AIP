@@ -15,7 +15,7 @@ function fixture(page, options = {}) {
   let providers = [{ id: 1, name: "本地 Ollama", kind: "ollama", base_url: "http://127.0.0.1:11434/v1", has_api_key: false, has_custom_headers: false, api_version: null, region: null, timeout_seconds: 15, remark: null, status: 1 }];
   if (options.officialProvider) providers.push({ ...providers[0], id: 2, name: "官方 OpenAI", kind: "openai", base_url: "https://api.openai.com/v1" });
   if (options.discovery) providers.push({ ...providers[0], id: 9, name: "远程连接" });
-  let models = [{ id: 3, provider_id: 1, external_id: "llama3.2", display_name: "Llama 3.2", capabilities: ["text", "streaming", "tools", "structured_output", "vision", "reasoning_summary"], verified_capabilities: [], capabilities_verified: false, context_window: 8192, input_price: null, output_price: null, price_currency: "USD", is_default: false, status: 1 }];
+  let models = [{ id: 3, provider_id: 1, external_id: "llama3.2", display_name: "Llama 3.2", capabilities: ["text", "streaming", "tools", "structured_output", "vision", "reasoning_summary"], verified_capabilities: [], capabilities_verified: false, context_window: 8192, is_default: false, status: 1 }];
   if (options.capabilities) models = [{ ...models[0], capabilities: options.capabilities }];
   if (options.modelDisabled) models = [{ ...models[0], status: 0 }];
   if (options.providerDisabled) providers = providers.map(item => ({ ...item, status: 0 }));

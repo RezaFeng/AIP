@@ -77,8 +77,6 @@ async def model_environment(tmp_path: Path):
                         verified_capabilities=[ModelCapability.TEXT, ModelCapability.TOOLS],
                         capabilities=[ModelCapability.TEXT, ModelCapability.TOOLS],
                         context_window=32768,
-                        input_price=Decimal("1"),
-                        output_price=Decimal("2"),
                         creator_id=1,
                         status=1,
                         is_deleted=0,
@@ -261,9 +259,9 @@ def test_switch_rejects_all_active_states(tmp_path: Path, state: RunState) -> No
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("issue", ["disabled", "provider", "text", "tools", "context", "pricing", "archived", "version"])
+@pytest.mark.parametrize("issue", ["disabled", "provider", "text", "tools", "context", "archived", "version"])
 def test_switch_capability_budget_and_concurrency_guards(tmp_path: Path, issue: str) -> None:
-    """候选目录和写入校验一致，拒绝不可用、能力、窗口、价格与版本冲突。"""
+    """候选目录和写入校验一致，拒绝不可用、能力、窗口与版本冲突。"""
 
     async def exercise() -> None:
         """分别制造配置不兼容，检查失败没有旋转线程。"""
@@ -271,7 +269,6 @@ def test_switch_capability_budget_and_concurrency_guards(tmp_path: Path, issue: 
             path, session = await new_session(client, alice)
             async with sessions.begin() as db:
                 model = await db.get(ModelCatalog, 2)
-                agent = await db.get(AgentConfig, 1)
                 if issue == "disabled":
                     model.status = 0
                 elif issue == "provider":
@@ -283,9 +280,6 @@ def test_switch_capability_budget_and_concurrency_guards(tmp_path: Path, issue: 
                     db.add(AgentTool(agent_id=1, tool_id=123, tool_version=1))
                 elif issue == "context":
                     model.context_window = 4096
-                elif issue == "pricing":
-                    agent.max_estimated_cost = Decimal("0.1")
-                    model.input_price = None
                 elif issue == "archived":
                     (await db.get(AgentSession, session["id"])).archived = True
             result = await client.put(

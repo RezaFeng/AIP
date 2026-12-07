@@ -3,7 +3,6 @@
 # @Author  : yangyuexiong
 # @File    : provider.py
 
-from decimal import Decimal
 from datetime import datetime
 from typing import Annotated, Literal
 
@@ -104,9 +103,6 @@ class ModelCreateIn(BaseModel):
     display_name: DisplayName = Field(description="模型显示名称", examples=["GPT-4o mini"])
     capabilities: list[Capability] = Field(default_factory=list, description="模型支持的能力，留空表示待配置", examples=[["text", "streaming"]])
     context_window: int | None = Field(default=None, gt=0, description="上下文窗口大小（令牌数）", examples=[128000])
-    input_price: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=6, description="输入价格", examples=["0.000150"])
-    output_price: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=6, description="输出价格", examples=["0.000600"])
-    price_currency: str = Field(default="USD", pattern=r"^[A-Z]{3}$", description="价格币种（三位大写代码）", examples=["USD"])
     status: Literal[0, 1] = Field(default=1, description="状态：1 启用，0 停用", examples=[1])
 
 
@@ -115,9 +111,6 @@ class ModelUpdateIn(BaseModel):
     display_name: DisplayName | None = Field(default=None, description="模型显示名称", examples=["GPT-4o mini"])
     capabilities: list[Capability] | None = Field(default=None, description="模型支持的能力，空列表表示待配置", examples=[["text", "tools"]])
     context_window: int | None = Field(default=None, gt=0, description="上下文窗口大小（令牌数）", examples=[128000])
-    input_price: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=6, description="输入价格", examples=["0.000150"])
-    output_price: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=6, description="输出价格", examples=["0.000600"])
-    price_currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$", description="价格币种（三位大写代码）", examples=["USD"])
     status: Literal[0, 1] | None = Field(default=None, description="状态：1 启用，0 停用", examples=[0])
 
 
@@ -135,9 +128,6 @@ class ModelOut(BaseModel):
     availability_checked_at: datetime | None = Field(default=None, description="最近模型访问状态核验时间", examples=["2026-11-19T18:00:00"])
     embedding_dimensions: int | None = Field(default=None, description="独立嵌入探测通过的实际向量维度", examples=[768])
     context_window: int | None = Field(description="上下文窗口大小（令牌数）", examples=[128000])
-    input_price: Decimal | None = Field(description="输入价格", examples=["0.000150"])
-    output_price: Decimal | None = Field(description="输出价格", examples=["0.000600"])
-    price_currency: str = Field(description="价格币种（三位大写代码）", examples=["USD"])
     is_default: bool = Field(description="是否为默认模型", examples=[True])
     status: int | None = Field(description="状态：1 启用，0 停用", examples=[1])
     creator_id: int = Field(description="创建人 ID", examples=[1])
@@ -156,9 +146,6 @@ class ModelImportItem(BaseModel):
     display_name: DisplayName | None = Field(default=None, description="模型显示名称；省略时使用模型 ID", examples=["GPT-4o mini"])
     capabilities: list[Capability] = Field(default_factory=list, description="模型支持的能力，留空表示待配置", examples=[["text"]])
     context_window: int | None = Field(default=None, gt=0, description="上下文窗口大小（令牌数）", examples=[128000])
-    input_price: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=6, description="输入价格", examples=["0.000150"])
-    output_price: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=6, description="输出价格", examples=["0.000600"])
-    price_currency: str = Field(default="USD", pattern=r"^[A-Z]{3}$", description="价格币种（三位大写代码）", examples=["USD"])
     status: Literal[0, 1] = Field(default=1, description="状态：1 启用，0 停用", examples=[1])
 
 
@@ -233,8 +220,6 @@ class ModelTestOut(BaseModel):
     upstream_status_code: int | None = Field(default=None, description="上游 HTTP 状态码", examples=[200])
     input_tokens: int | None = Field(default=None, description="上游报告的输入 Token 数", examples=[24])
     output_tokens: int | None = Field(default=None, description="上游报告的输出 Token 数", examples=[8])
-    estimated_cost: Decimal | None = Field(default=None, description="依据模型单价估算的调用成本", examples=["0.000004"])
-    price_currency: str | None = Field(default=None, description="估算成本的币种", examples=["USD"])
     failure: ModelProbeFailure | None = Field(default=None, description="测试失败原因；output_limit 表示输出预算耗尽、尚无法判定能力", examples=["rate_limit"])
 
 
@@ -274,8 +259,6 @@ class ModelCallOut(BaseModel):
     failure: str | None = Field(description="脱敏后的故障类别", examples=["rate_limit"])
     input_tokens: int | None = Field(description="上游报告的输入 Token 数", examples=[24])
     output_tokens: int | None = Field(description="上游报告的输出 Token 数", examples=[8])
-    estimated_cost: Decimal | None = Field(description="依据模型单价估算的调用成本", examples=["0.000004"])
-    price_currency: str | None = Field(description="估算成本的币种", examples=["USD"])
     create_time: datetime = Field(description="调用记录创建时间", examples=["2026-10-22T14:43:17"])
 
 

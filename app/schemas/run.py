@@ -6,7 +6,6 @@
 """运行资源与交付元数据的公开响应结构。"""
 
 from datetime import datetime
-from decimal import Decimal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -60,9 +59,6 @@ class RunOut(BaseModel):
     model_call_count: int = Field(description="本次运行已开始的模型调用次数", examples=[1])
     max_total_tokens: int | None = Field(description="本次运行上游报告的总 Token 上限", examples=[10000])
     reported_total_tokens: int = Field(description="本次运行上游已报告的总 Token 数", examples=[1250])
-    max_estimated_cost: Decimal | None = Field(description="本次运行估算成本上限", examples=["0.010000"])
-    estimated_cost: Decimal = Field(description="启用成本预算时累计的估算成本", examples=["0.000250000000"])
-    cost_currency: str | None = Field(description="成本预算的价格币种", examples=["USD"])
     require_mcp_approval: bool = Field(default=False, description="本轮使用者是否要求全部 MCP 调用审批", examples=[False])
     max_tool_calls: int | None = Field(description="本次运行的工具调用次数上限", examples=[5])
     tool_call_count: int = Field(description="本次运行已开始的工具调用次数", examples=[2])

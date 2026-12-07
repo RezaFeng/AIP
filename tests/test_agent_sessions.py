@@ -281,8 +281,6 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                             verified_capabilities=["text", "tools"],
                             capabilities_verified=True,
                             context_window=32768,
-                            input_price=Decimal("1.5"),
-                            output_price=Decimal("2"),
                             creator_id=1,
                             status=1,
                             is_deleted=0,
@@ -296,8 +294,6 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                             verified_capabilities=["text"],
                             capabilities_verified=True,
                             context_window=8192,
-                            input_price=Decimal("1.5"),
-                            output_price=Decimal("2"),
                             creator_id=1,
                             status=1,
                             is_deleted=0,
@@ -960,7 +956,6 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                         json={
                             "expected_version": 2,
                             "max_total_tokens": 10000,
-                            "max_estimated_cost": "0.010000",
                         },
                     )
                     assert budget_config.status_code == 200, budget_config.text
@@ -977,14 +972,12 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                     budget_id = budget_run.json()["data"]["id"]
                     assert budget_run.json()["data"]["agent_config_version"] == 3
                     assert budget_run.json()["data"]["max_total_tokens"] == 10000
-                    assert budget_run.json()["data"]["max_estimated_cost"] == "0.010000"
                     cleared = await client.put(
                         f"/api/v1/agents/{agent_id}",
                         headers=alice,
                         json={
                             "expected_version": 3,
                             "max_total_tokens": None,
-                            "max_estimated_cost": None,
                         },
                     )
                     assert cleared.status_code == 200
@@ -1001,9 +994,6 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                     async with sessions() as db:
                         saved_budget = await db.get(AgentRun, budget_id)
                         assert saved_budget.max_total_tokens == 10000
-                        assert saved_budget.max_estimated_cost == Decimal("0.010000")
-                        assert saved_budget.cost_input_price == Decimal("1.500000")
-                        assert saved_budget.cost_output_price == Decimal("2.000000")
                     assert (await client.post(f"/api/v1/runs/{budget_id}/cancel", headers=alice)).status_code == 200
                     renamed = await client.put(
                         f"{base}/{second_id}",

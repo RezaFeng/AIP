@@ -8,7 +8,6 @@
 import asyncio
 from contextlib import suppress
 from datetime import timedelta
-from decimal import Decimal
 from uuid import uuid4
 
 from loguru import logger
@@ -239,7 +238,7 @@ async def _build_knowledge_index(sessions, job_id: int, lease: str, *, settings:
         chunk.search_terms = " ".join(knowledge_tokens(chunk.retrieval_text or chunk.content))
     async with sessions() as db:
         previous = await db.get(KnowledgeJob, job_id)
-        tokens, cost, reserved = previous.embedding_tokens, previous.estimated_cost, previous.reserved_tokens
+        tokens, reserved = previous.embedding_tokens, previous.reserved_tokens
     if configuration["search_mode"] == KnowledgeSearchMode.HYBRID and chunks:
         await _job_stage(sessions, job_id, lease, KnowledgeJobState.EMBEDDING)
         async with sessions() as db:
@@ -248,14 +247,8 @@ async def _build_knowledge_index(sessions, job_id: int, lease: str, *, settings:
             if embedding_identity(model, provider) != identity:
                 raise KnowledgeProcessingError(KnowledgeFailure.MODEL_UNAVAILABLE)
         conservative_tokens = sum(len((chunk.retrieval_text or chunk.content).encode()) for chunk in chunks)
-        budget = configuration["embedding_cost_budget"]
         token_budget = configuration["embedding_token_budget"]
-        if (
-            token_budget is not None
-            and conservative_tokens + reserved > token_budget
-            or budget is not None
-            and (model.input_price is None or Decimal(conservative_tokens + reserved) * model.input_price / Decimal(1000000) > Decimal(budget))
-        ):
+        if token_budget is not None and conservative_tokens + reserved > token_budget:
             raise KnowledgeProcessingError(KnowledgeFailure.BUDGET_EXCEEDED)
         for offset in range(0, len(chunks), EMBEDDING_BATCH_SIZE):
             await _job_stage(sessions, job_id, lease)
@@ -299,15 +292,13 @@ async def _build_knowledge_index(sessions, job_id: int, lease: str, *, settings:
             for chunk, vector in zip(batch, result.vectors, strict=True):
                 chunk.embedding = vector
             tokens += result.tokens or 0
-            if result.cost is not None:
-                cost = (cost or Decimal(0)) + result.cost
             async with sessions.begin() as db:
                 await db.execute(
                     update(KnowledgeJob)
                     .where(KnowledgeJob.id == job_id, KnowledgeJob.lease_token == lease)
-                    .values(embedding_tokens=tokens, estimated_cost=cost),
+                    .values(embedding_tokens=tokens),
                 )
-            if (token_budget is not None and tokens > token_budget) or (budget is not None and cost is not None and cost > Decimal(budget)):
+            if token_budget is not None and tokens > token_budget:
                 raise KnowledgeProcessingError(KnowledgeFailure.BUDGET_EXCEEDED)
     else:
         await _job_stage(sessions, job_id, lease, KnowledgeJobState.EMBEDDING, skipped=True)
@@ -333,11 +324,7 @@ async def _build_knowledge_index(sessions, job_id: int, lease: str, *, settings:
             if processing_identity(model, provider) != identity:
                 raise KnowledgeProcessingError(KnowledgeFailure.MODEL_UNAVAILABLE)
             token_budget = configuration["processing_token_budget"]
-            if (token_budget is not None and (job.processing_tokens or 0) > token_budget) or (
-                configuration["processing_cost_budget"] is not None
-                and job.processing_estimated_cost is not None
-                and job.processing_estimated_cost > Decimal(configuration["processing_cost_budget"])
-            ):
+            if token_budget is not None and (job.processing_tokens or 0) > token_budget:
                 raise KnowledgeProcessingError(KnowledgeFailure.BUDGET_EXCEEDED)
         await remove_keyword_rows(db, index_id)
         db.add_all(chunks)

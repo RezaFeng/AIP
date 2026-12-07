@@ -219,16 +219,12 @@ async def exercise_capabilities() -> None:
         provider_id=1,
         external_id="chat-1",
         display_name="Chat 1",
-        input_price=Decimal("2.000000"),
-        output_price=Decimal("4.000000"),
-        price_currency="USD",
     )
     provider = ProviderConnection(id=1, timeout_seconds=5)
     for capability in ("text", "streaming", "tools"):
         result = await probe_capability(model, provider, capability, FakeChatModel())
         assert result.available is True and result.failure is None
         assert result.input_tokens == 12 and result.output_tokens == 4
-        assert result.estimated_cost == Decimal("0.000040")
     assert (await probe_capability(model, provider, "tools", FakeChatModel(tool_calls=False))).failure == "invalid_response"
     assert (await probe_capability(model, provider, "streaming", FakeChatModel(stream_text=False))).failure == "invalid_response"
     malformed = await probe_capability(model, provider, "streaming", MalformedStreamChatModel())
@@ -306,7 +302,7 @@ async def exercise_reasoning_summary(monkeypatch) -> None:
     from app.core.credentials import encrypt_credentials
 
     monkeypatch.setattr(get_config(), "CREDENTIAL_ENCRYPTION_KEY", Fernet.generate_key().decode())
-    model = ModelCatalog(id=1, provider_id=1, external_id="reasoning-model", input_price=Decimal("2"), output_price=Decimal("4"), price_currency="USD")
+    model = ModelCatalog(id=1, provider_id=1, external_id="reasoning-model")
     provider = ProviderConnection(
         id=1,
         kind="openai",
@@ -349,7 +345,7 @@ async def exercise_reasoning_summary(monkeypatch) -> None:
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(successful)) as client:
         result = await probe_capability(model, provider, "reasoning_summary", response_client=client)
-    assert result.available is True and result.estimated_cost == Decimal("0.000040")
+    assert result.available is True and result.input_tokens == 10 and result.output_tokens == 5
     assert "public summary" not in result.model_dump_json() and "hidden reasoning" not in result.model_dump_json()
     assert requests[0].url.path == "/v1/responses"
     assert requests[0].headers["authorization"] == "Bearer probe-secret"

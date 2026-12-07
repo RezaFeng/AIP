@@ -131,7 +131,6 @@ export default function RunTraceDetails({ node, run, active }: {
         {run.max_model_calls != null && <><dt>模型调用上限</dt><dd>{run.max_model_calls}</dd></>}
         {run.max_tool_calls != null && <><dt>工具调用上限</dt><dd>{run.max_tool_calls}</dd></>}
         {run.max_total_tokens != null && <><dt>Token 上限</dt><dd>{run.max_total_tokens.toLocaleString("zh-CN")}</dd></>}
-        {run.max_estimated_cost != null && <><dt>估算费用上限</dt><dd>{run.max_estimated_cost} {run.cost_currency}</dd></>}
         {run.failure_code && <><dt>错误码</dt><dd><code>{run.failure_code}</code></dd></>}
       </dl>
     </>}

@@ -11,11 +11,9 @@ export type KnowledgeDraft = {
   chunk_size: number;
   chunk_overlap: number;
   embedding_token_budget: number | null;
-  embedding_cost_budget: string | null;
   processing_mode: KnowledgeProcessingMode;
   processing_model_id: number | null;
   processing_token_budget: number | null;
-  processing_cost_budget: string | null;
 };
 export type KnowledgeBase = KnowledgeDraft & {
   id: number;
@@ -48,10 +46,8 @@ export type KnowledgeJob = {
   processing_reserved_tokens?: number;
   processing_tokens?: number | null;
   processing_call_count?: number;
-  processing_estimated_cost?: string | null;
-  processing_usage?: { model_id: number; total_tokens: number | null; cost: string | null; currency: string; elapsed_ms: number; failure_code: string | null }[];
+  processing_usage?: { model_id: number; total_tokens: number | null; elapsed_ms: number; failure_code: string | null }[];
   embedding_tokens: number;
-  estimated_cost: string | null;
   create_time: string;
   update_time: string;
 };
@@ -146,6 +142,6 @@ export const testEmbeddingModel = (id: number): Promise<{ success: boolean; fail
 export type KnowledgeReference = Pick<KnowledgeCitation, "knowledge_base_id" | "index_id" | "chunk_id" | "document_id" | "document_version">;
 export type KnowledgeRetrieval = {
   id: number; run_id: string; references: KnowledgeReference[]; hit_count: number; byte_count: number; latency_ms: number;
-  embedding_usage: { model_id: number; dimensions: number; tokens: number; cost: string | null }[];
+  embedding_usage: { model_id: number; dimensions: number; tokens: number }[];
 };
 export const listRunKnowledgeRetrievals = (runId: string, afterId = 0): Promise<KnowledgeRetrieval[]> => request(`/runs/${encodeURIComponent(runId)}/knowledge-retrievals?after_id=${afterId}`);

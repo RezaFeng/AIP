@@ -74,7 +74,7 @@ def test_knowledge_queue_skips_owner_with_full_preparation_quota(tmp_path: Path,
                 held = await acquire_tool_slot(db, 1, None, ToolLeaseKind.PREPARATION, 180)
             built = []
 
-            async def build(_sessions, job_id, _lease):
+            async def build(_sessions, job_id, _lease, **_kwargs):
                 """记录领取的任务，保留真实的准备名额释放流程。"""
                 built.append(job_id)
 
@@ -229,15 +229,6 @@ class TableExplanationModel:
         )
 
 
-async def _configure_model(sessions) -> None:
-    """设置加工价格，验证加工和嵌入独立记账且币种不会混合。"""
-    await _seed_models(sessions)
-    async with sessions.begin() as db:
-        model = await db.get(ModelCatalog, 1)
-        model.input_price = Decimal("1")
-        model.output_price = Decimal("2")
-
-
 def test_table_http_worker_enrichment_retrieval_preview_cache_and_permissions(tmp_path, monkeypatch) -> None:
     """完整 XLSX 链路保留原文、定位和生成解释，重建复用缓存，预览和引用逐次鉴权。"""
     monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "files"))
@@ -248,7 +239,7 @@ def test_table_http_worker_enrichment_retrieval_preview_cache_and_permissions(tm
         """使用正式 multipart、任务、检索、预览和引用路由验证持久化行为。"""
         async with _database(tmp_path) as sessions, _http_platform(sessions) as (client, headers):
             owner, stranger = headers
-            await _configure_model(sessions)
+            await _seed_models(sessions)
             kb = await _create_kb(client, owner, processing_mode="enhanced", processing_model_id=1)
             response = await client.post(
                 f"/api/v1/knowledge-bases/{kb['id']}/documents",
@@ -279,8 +270,7 @@ def test_table_http_worker_enrichment_retrieval_preview_cache_and_permissions(tm
                 job = await db.get(KnowledgeJob, upload["job_id"])
                 assert job.state == KnowledgeJobState.COMPLETED
                 assert job.processing_call_count == 1 and job.processing_tokens == 120
-                assert job.embedding_tokens == 0 and job.processing_estimated_cost > 0
-                assert job.processing_usage[0]["currency"] == "USD"
+                assert job.embedding_tokens == 0
                 assert "3800" not in json.dumps(job.processing_usage)
             preview_url = f"/api/v1/knowledge-bases/{kb['id']}/documents/{upload['document']['id']}/processing-preview"
             preview = await client.get(preview_url + "?limit=1", headers=owner)
@@ -325,7 +315,7 @@ def test_processing_failure_preserves_previous_index_and_counts_usage(tmp_path, 
         """先发布可用原文，再以失败加工任务验证活动代保持稳定。"""
         async with _database(tmp_path) as sessions, _http_platform(sessions) as (client, headers):
             owner = headers[0]
-            await _configure_model(sessions)
+            await _seed_models(sessions)
             kb = await _create_kb(client, owner)
             await _upload(client, owner, kb, "原有.txt", "原有规则继续可用".encode())
             await _drain(sessions)
@@ -486,7 +476,7 @@ def test_processing_retry_reuses_successful_batches_and_preserves_reservation(tm
         """以较小片段构造多批证据，通过正式重试接口恢复。"""
         async with _database(tmp_path) as sessions, _http_platform(sessions) as (client, headers):
             owner = headers[0]
-            await _configure_model(sessions)
+            await _seed_models(sessions)
             kb = await _create_kb(client, owner, processing_mode="enhanced", processing_model_id=1, chunk_size=200, chunk_overlap=0)
             text = "供应商,单价,说明\n" + "\n".join(f"供应商{number},{3800 + number}," + "完整记录" * 12 for number in range(15))
             uploaded = await _upload(client, owner, kb, "多批.csv", text.encode())
@@ -534,7 +524,7 @@ def test_processing_wait_obeys_cancel_user_and_revision(tmp_path, monkeypatch, a
         monkeypatch.setattr(knowledge_enrichment, "build_chat_model", lambda *args, **kwargs: WaitingModel())
         async with _database(tmp_path) as sessions, _http_platform(sessions) as (client, headers):
             owner = headers[0]
-            await _configure_model(sessions)
+            await _seed_models(sessions)
             kb = await _create_kb(client, owner, processing_mode="enhanced", processing_model_id=1)
             uploaded = await _upload(client, owner, kb, "等待.csv", "名称,单价\n甲,3800\n".encode())
             task = asyncio.create_task(process_next_knowledge_job(sessions))
@@ -642,7 +632,7 @@ def test_hybrid_embeds_explanations_but_cites_original_evidence(tmp_path, monkey
     async def embed(model, provider, texts, **options):
         """记录正式构建输入，使用固定单位向量隔离外部嵌入服务。"""
         embedded.extend(texts)
-        return EmbeddingResult([[1.0, 0.0] for _ in texts], len(texts), None)
+        return EmbeddingResult([[1.0, 0.0] for _ in texts], len(texts))
 
     monkeypatch.setattr(knowledge_enrichment, "build_chat_model", build)
     monkeypatch.setattr(knowledge_jobs, "embed_texts", embed)
@@ -652,7 +642,7 @@ def test_hybrid_embeds_explanations_but_cites_original_evidence(tmp_path, monkey
         """完整索引后执行真实检索，验证两类模型计量与证据边界。"""
         async with _database(tmp_path) as sessions, _http_platform(sessions) as (client, headers):
             owner = headers[0]
-            await _configure_model(sessions)
+            await _seed_models(sessions)
             kb = await _create_kb(client, owner, search_mode="hybrid", embedding_model_id=2, processing_mode="enhanced", processing_model_id=1)
             await _upload(client, owner, kb, "报价.csv", "供应商,单价\n甲,3800\n".encode())
             await _drain(sessions)
@@ -679,7 +669,7 @@ def test_processing_final_publication_rechecks_identity_and_actual_usage(tmp_pat
     async def exercise() -> None:
         """在外部调用返回边界变更模型，使用正式 worker 观察最终失败类别。"""
         async with _database(tmp_path) as sessions, _http_platform(sessions) as (client, headers):
-            await _configure_model(sessions)
+            await _seed_models(sessions)
 
             async def invalidate() -> None:
                 """模拟管理员在等待期间切换供应商模型身份。"""
@@ -707,7 +697,7 @@ def test_processing_final_publication_rechecks_identity_and_actual_usage(tmp_pat
                 """模拟向量返回时加工模型已改变，覆盖发布前最后一次身份校验。"""
                 if change == "during-embedding":
                     await invalidate()
-                return EmbeddingResult([[1.0, 0.0] for _ in texts], len(texts), None)
+                return EmbeddingResult([[1.0, 0.0] for _ in texts], len(texts))
 
             monkeypatch.setattr(knowledge_enrichment, "build_chat_model", lambda *args, **kwargs: ChangedModel())
             monkeypatch.setattr(knowledge_jobs, "embed_texts", embed)
@@ -754,12 +744,8 @@ def test_optional_knowledge_budget_validation(field: str) -> None:
             KnowledgeCreateIn(name="错误额度", **values)
 
 
-@pytest.mark.parametrize(
-    "scenario",
-    ["unlimited", "processing-reserved-cost", "processing-actual-cost", "embedding-reserved-cost", "embedding-actual-cost"],
-)
-def test_unlimited_knowledge_tokens_keep_usage_and_independent_cost_limits(tmp_path, monkeypatch, scenario: str) -> None:
-    """通过正式路由及 worker 验证空额度超过旧默认仍发布，独立费用在请求前后均拦截。"""
+def test_unlimited_knowledge_tokens_keep_usage(tmp_path, monkeypatch) -> None:
+    """通过正式路由及 worker 验证空额度超过旧默认仍正常发布且保留用量。"""
     from app.models.knowledge import KnowledgeBase, KnowledgeIndex
     import app.services.knowledge.jobs as knowledge_jobs
     from app.services.providers.embedding_adapter import EmbeddingResult
@@ -782,9 +768,9 @@ def test_unlimited_knowledge_tokens_keep_usage_and_independent_cost_limits(tmp_p
     model, embedded = HighUsageModel(), []
 
     async def embed(model, provider, texts, **options):
-        """报告超过旧二十万额度的嵌入用量，提供独立费用以验证发布边界。"""
+        """报告超过旧二十万额度的嵌入用量以验证无限制发布边界。"""
         embedded.extend(texts)
-        return EmbeddingResult([[1.0, 0.0] for _ in texts], 300000, Decimal("0.300000"))
+        return EmbeddingResult([[1.0, 0.0] for _ in texts], 300000)
 
     monkeypatch.setattr(knowledge_enrichment, "build_chat_model", lambda *args, **kwargs: model)
     monkeypatch.setattr(knowledge_jobs, "embed_texts", embed)
@@ -793,10 +779,7 @@ def test_unlimited_knowledge_tokens_keep_usage_and_independent_cost_limits(tmp_p
         """先保存有限额度再清空，验证数据库、任务快照与执行阶段的一致语义。"""
         async with _database(tmp_path) as sessions, _http_platform(sessions) as (client, headers):
             owner = headers[0]
-            await _configure_model(sessions)
-            async with sessions.begin() as db:
-                embedding_model = await db.get(ModelCatalog, 2)
-                embedding_model.input_price = Decimal("1")
+            await _seed_models(sessions)
             kb = await _create_kb(
                 client,
                 owner,
@@ -808,14 +791,10 @@ def test_unlimited_knowledge_tokens_keep_usage_and_independent_cost_limits(tmp_p
                 embedding_token_budget=200000,
             )
             values = {key: kb[key] for key in KnowledgeCreateIn.model_fields}
-            processing_cost = "0.000001" if scenario == "processing-reserved-cost" else "0.010000" if scenario == "processing-actual-cost" else None
-            embedding_cost = "0.000001" if scenario == "embedding-reserved-cost" else "0.010000" if scenario == "embedding-actual-cost" else None
             values.update(
                 {
                     "processing_token_budget": None,
                     "embedding_token_budget": None,
-                    "processing_cost_budget": processing_cost,
-                    "embedding_cost_budget": embedding_cost,
                     "expected_revision": kb["revision"],
                 },
             )
@@ -825,11 +804,10 @@ def test_unlimited_knowledge_tokens_keep_usage_and_independent_cost_limits(tmp_p
             assert kb["processing_token_budget"] is None and kb["embedding_token_budget"] is None
             await _drain(sessions)
             uploaded = await _upload(client, owner, kb, "报价.csv", "供应商,单价\n甲,3800\n".encode())
-            if scenario == "unlimited":
-                async with sessions.begin() as db:
-                    job = await db.get(KnowledgeJob, uploaded["job_id"])
-                    job.processing_reserved_tokens = 100001
-                    job.reserved_tokens = 200001
+            async with sessions.begin() as db:
+                job = await db.get(KnowledgeJob, uploaded["job_id"])
+                job.processing_reserved_tokens = 100001
+                job.reserved_tokens = 200001
             await _drain(sessions)
             async with sessions() as db:
                 job = await db.get(KnowledgeJob, uploaded["job_id"])
@@ -837,16 +815,11 @@ def test_unlimited_knowledge_tokens_keep_usage_and_independent_cost_limits(tmp_p
                 saved = await db.get(KnowledgeBase, kb["id"])
                 assert saved.processing_token_budget is None and saved.embedding_token_budget is None
                 assert index.configuration["processing_token_budget"] is None and index.configuration["embedding_token_budget"] is None
-                if scenario == "unlimited":
-                    assert job.state == KnowledgeJobState.COMPLETED
-                    assert job.processing_tokens == 120020 and job.embedding_tokens == 300000
-                    assert job.processing_reserved_tokens > 100001 and job.reserved_tokens > 200001
-                    assert job.processing_call_count == 1 and job.processing_usage
-                    assert saved.active_index_id == index.id
-                else:
-                    assert job.state == KnowledgeJobState.FAILED and job.failure_code == KnowledgeFailure.BUDGET_EXCEEDED
-                    assert saved.active_index_id != index.id
-                assert model.calls == (0 if scenario == "processing-reserved-cost" else 1)
-                assert bool(embedded) == (scenario in {"unlimited", "processing-actual-cost", "embedding-actual-cost"})
+                assert job.state == KnowledgeJobState.COMPLETED
+                assert job.processing_tokens == 120020 and job.embedding_tokens == 300000
+                assert job.processing_reserved_tokens > 100001 and job.reserved_tokens > 200001
+                assert job.processing_call_count == 1 and job.processing_usage
+                assert saved.active_index_id == index.id
+                assert model.calls == 1 and bool(embedded)
 
     asyncio.run(exercise())

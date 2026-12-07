@@ -52,9 +52,6 @@ async def create_model(body: ModelCreateIn, actor: Admin = Depends(require_admin
         capabilities=list(dict.fromkeys(body.capabilities)),
         capabilities_verified=False,
         context_window=body.context_window,
-        input_price=body.input_price,
-        output_price=body.output_price,
-        price_currency=body.price_currency,
         is_default=False,
         status=body.status,
         is_deleted=0,
@@ -94,9 +91,6 @@ async def import_models(body: ModelImportIn, actor: Admin = Depends(require_admi
         model.availability_failure = None
         model.availability_checked_at = None
         model.context_window = item.context_window
-        model.input_price = item.input_price
-        model.output_price = item.output_price
-        model.price_currency = item.price_currency
         model.status = item.status
         model.is_default = False
         model.default_slot = None
@@ -185,8 +179,6 @@ async def test_model(model_id: int, actor: Admin = Depends(require_admin), db: A
         failure=result.failure,
         input_tokens=result.input_tokens,
         output_tokens=result.output_tokens,
-        estimated_cost=result.estimated_cost,
-        price_currency=result.price_currency,
     )
     db.add(record)
     await db.flush()
@@ -222,8 +214,6 @@ async def test_model_capability(model_id: int, body: CapabilityTestIn, actor: Ad
         failure=result.failure,
         input_tokens=result.input_tokens,
         output_tokens=result.output_tokens,
-        estimated_cost=result.estimated_cost,
-        price_currency=result.price_currency,
     )
     db.add(record)
     await db.flush()
@@ -281,10 +271,10 @@ async def update_model(model_id: int, body: ModelUpdateIn, actor: Admin = Depend
         linked = await db.scalar(select(AgentConfig.id).where(AgentConfig.default_model_id == model.id, AgentConfig.is_deleted == 0).limit(1))
         if linked is not None:
             raise CustomException(status_code=409, custom_code=10005, detail="模型仍被 Agent 引用，请先更换其默认模型")
-    for name in ("external_id", "display_name", "context_window", "input_price", "output_price", "price_currency", "status"):
+    for name in ("external_id", "display_name", "context_window", "status"):
         if name in fields:
             value = getattr(body, name)
-            if name in {"external_id", "display_name", "price_currency", "status"} and value is None:
+            if name in {"external_id", "display_name", "status"} and value is None:
                 raise CustomException(status_code=400, custom_code=10005, detail="必填字段不能为空")
             setattr(model, name, value.strip() if name in {"external_id", "display_name"} else value)
     if "capabilities" in fields:

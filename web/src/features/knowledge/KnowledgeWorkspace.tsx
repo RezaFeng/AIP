@@ -31,7 +31,7 @@ const failures: Record<string, string> = {
   invalid_knowledge: "加工模型返回了缺失、越界或截断的结果，旧索引保持不变，请核对模型后重试。",
   invalid_structure: "文档结构无效，请检查表格字段、配置重复键/循环别名/不支持的标签，或 PPTX 内部结构。",
   invalid_embedding: "嵌入响应不符合要求，请重新验证模型。", model_unavailable: "处理模型不可用，请检查模型与供应商配置。",
-  budget_exceeded: "超出 Token 或费用预算，请调整预算或文档。", storage_unavailable: "文档存储不可用，请检查私有存储。",
+  budget_exceeded: "超出 Token 预算，请调整预算或文档。", storage_unavailable: "文档存储不可用，请检查私有存储。",
 };
 export const isActiveKnowledgeJob = (job: KnowledgeJob) => !["completed", "failed", "cancelled"].includes(job.state);
 const jobLabel = (state: string) => states[state as KnowledgeJobState]?.label || state;
@@ -253,10 +253,8 @@ export default function KnowledgeWorkspace({ id, user, onBack, onUnavailable, on
           { key: "processing-calls", label: "加工模型调用", children: selectedJob.processing_call_count ?? 0 },
           { key: "processing-tokens", label: "加工已报告 Token", children: selectedJob.processing_tokens == null ? "未报告" : selectedJob.processing_tokens.toLocaleString() },
           { key: "processing-reserved", label: "加工预留 Token", children: (selectedJob.processing_reserved_tokens ?? 0).toLocaleString() },
-          { key: "processing-cost", label: "加工估算费用", children: selectedJob.processing_estimated_cost ? `${selectedJob.processing_estimated_cost} ${selectedJob.processing_usage?.[0]?.currency || ""}` : "未报告" },
           { key: "tokens", label: "嵌入 Token", children: selectedJob.embedding_tokens.toLocaleString() },
           { key: "reserved", label: "预留 Token", children: selectedJob.reserved_tokens.toLocaleString() },
-          { key: "cost", label: "估算成本", children: selectedJob.estimated_cost ?? "未记录" },
         ]} /><Timeline items={selectedJob.progress.map((progress, index) => ({ key: index, color: progress.stage === "failed" ? "red" : "blue", children: <div><strong>{jobLabel(progress.stage)}{progress.skipped ? " · 已跳过" : ""}</strong><div className="kb-muted">{progress.time}</div></div> }))} />
         {selectedJob.state === "uploaded" && <Alert type="info" showIcon message="等待 worker 领取" description="处理没有固定完成时间；若阶段长期不变，请检查独立 worker 的启动情况与日志。" />}
       </div> : <Empty description="任务不在最近列表中，请刷新或查看其他任务" />}

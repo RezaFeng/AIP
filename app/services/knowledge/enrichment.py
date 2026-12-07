@@ -59,7 +59,7 @@ async def load_processing_model(db, model_id: int) -> tuple[ModelCatalog, Provid
 
 
 def processing_identity(model: ModelCatalog, provider: ProviderConnection) -> dict:
-    """固定连接、生成参数及价格身份，缓存不含凭据，凭据轮换仍可继续。"""
+    """固定连接及生成参数身份，缓存不含凭据，凭据轮换仍可继续。"""
     return {
         "model_id": model.id,
         "provider_id": provider.id,
@@ -69,9 +69,6 @@ def processing_identity(model: ModelCatalog, provider: ProviderConnection) -> di
         "api_version": provider.api_version,
         "region": provider.region,
         "context_window": model.context_window,
-        "input_price": str(model.input_price) if model.input_price is not None else None,
-        "output_price": str(model.output_price) if model.output_price is not None else None,
-        "currency": model.price_currency,
         "prompt_version": ENRICHMENT_VERSION,
     }
 
@@ -103,29 +100,16 @@ def validate_knowledge_notes(content: str, positions: list[int]) -> dict:
         raise KnowledgeProcessingError(KnowledgeFailure.INVALID_KNOWLEDGE) from None
 
 
-def _estimated_cost(input_tokens: int, output_tokens: int, identity: dict) -> Decimal | None:
-    """只有输入输出价格都已配置时才提供同币种估算。"""
-    if identity["input_price"] is None or identity["output_price"] is None:
-        return None
-    return (Decimal(input_tokens) * Decimal(identity["input_price"]) + Decimal(output_tokens) * Decimal(identity["output_price"])) / Decimal(1000000)
-
-
 async def _reserve_processing(sessions, job_id: int, lease: str, configuration: dict, input_tokens: int) -> None:
     """请求前持久化跨重试保守预留，失败或超时不返还已发起调用的预算。"""
     amount = input_tokens + MAX_ENRICHMENT_OUTPUT
-    identity = configuration["processing_identity"]
     async with sessions.begin() as db:
         job = await db.scalar(select(KnowledgeJob).where(KnowledgeJob.id == job_id).with_for_update())
         if job is None or job.lease_token != lease or job.state != KnowledgeJobState.ENRICHING:
             raise KnowledgeProcessingError(KnowledgeFailure.CANCELLED)
         reserved = job.processing_reserved_tokens + amount
-        limit = configuration["processing_cost_budget"]
-        # 全部预留按较高单价计算，覆盖上游未报告及失败请求，避免跨重试绕过预算。
-        maximum_price = max(Decimal(identity["input_price"] or 0), Decimal(identity["output_price"] or 0))
         token_budget = configuration["processing_token_budget"]
-        if (token_budget is not None and max(reserved, (job.processing_tokens or 0) + amount) > token_budget) or (
-            limit is not None and Decimal(reserved) * maximum_price / Decimal(1000000) > Decimal(limit)
-        ):
+        if token_budget is not None and max(reserved, (job.processing_tokens or 0) + amount) > token_budget:
             raise KnowledgeProcessingError(KnowledgeFailure.BUDGET_EXCEEDED)
         job.processing_reserved_tokens = reserved
         job.processing_call_count += 1
@@ -135,21 +119,16 @@ async def _record_processing(sessions, job_id: int, lease: str, identity: dict, 
     """记录调用用量和结果类别，不保存文档、提示、响应原文或凭据。"""
     usage = getattr(message, "usage_metadata", None) or {}
     reported = usage.get("total_tokens")
-    cost = _estimated_cost(usage["input_tokens"], usage["output_tokens"], identity) if "input_tokens" in usage and "output_tokens" in usage else None
     async with sessions.begin() as db:
         job = await db.scalar(select(KnowledgeJob).where(KnowledgeJob.id == job_id, KnowledgeJob.lease_token == lease).with_for_update())
         if job is None:
             return
         if type(reported) is int and reported >= 0:
             job.processing_tokens = (job.processing_tokens or 0) + reported
-        if cost is not None:
-            job.processing_estimated_cost = (job.processing_estimated_cost or Decimal(0)) + cost
         job.processing_usage = list(job.processing_usage or []) + [
             {
                 "model_id": identity["model_id"],
                 "total_tokens": reported,
-                "cost": str(cost) if cost is not None else None,
-                "currency": identity["currency"],
                 "elapsed_ms": int((time.monotonic() - started) * 1000),
                 "failure_code": failure,
             },

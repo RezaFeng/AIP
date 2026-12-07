@@ -207,7 +207,6 @@ class SessionModelReason(StrEnum):
     UNAVAILABLE = "model_unavailable"
     CAPABILITY = "model_capability_mismatch"
     CONTEXT = "model_context_insufficient"
-    PRICING = "model_pricing_missing"
     BUSY = "session_busy"
     ARCHIVED = "session_archived"
     VERSION = "session_version_changed"

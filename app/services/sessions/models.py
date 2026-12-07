@@ -97,14 +97,11 @@ def model_issue(
     minimum_window = (agent.max_output_tokens or 0) + CONTEXT_OVERHEAD_TOKENS + MIN_CONTEXT_INPUT_TOKENS
     if model.context_window is not None and model.context_window < minimum_window:
         return SessionModelReason.CONTEXT, "模型上下文窗口无法容纳输出上限和最低输入空间"
-    missing_price = any(value is None for value in (model.input_price, model.output_price, model.price_currency))
-    if agent.max_estimated_cost is not None and missing_price:
-        return SessionModelReason.PRICING, "启用成本预算前必须配置目标模型的输入、输出价格和币种"
     return None
 
 
 async def validate_session_model(db: AsyncSession, agent: AgentConfig, model_id: int) -> ModelCatalog:
-    """写入前锁定模型并复核状态、能力、窗口及费用配置。"""
+    """写入前锁定模型并复核状态、能力及窗口配置。"""
     model = await db.get(ModelCatalog, model_id, with_for_update=True, populate_existing=True)
     provider = await db.get(ProviderConnection, model.provider_id) if model is not None else None
     issue = model_issue(model, provider, agent, await requires_tools(db, agent.id))

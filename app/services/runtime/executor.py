@@ -12,7 +12,6 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
-from decimal import Decimal
 from functools import partial
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
@@ -99,7 +98,6 @@ from app.services.providers.model_stream import public_reasoning_text
 from app.services.runtime.event_stream import RunEventBuffer, notify_run_event
 from app.services.runtime.interrupts import extract_graph_interrupt, get_interrupt_handler, persist_interrupt
 from app.services.runtime.manager import (
-    CostBudgetExceeded,
     ModelCallBudgetExceeded,
     RunConflictError,
     RunningEventDraft,
@@ -115,7 +113,6 @@ from app.services.runtime.manager import (
     heartbeat_run,
     request_cancel,
     record_model_tokens,
-    record_model_cost,
     reserve_tool_call,
     resume_interrupted_run,
     timeout_run,
@@ -180,16 +177,12 @@ class TokenUsageUnavailableError(Exception):
     """表示开启 Token 预算后上游模型未报告完整用量。"""
 
 
-class CostUsageUnavailableError(Exception):
-    """表示开启成本预算后上游模型未报告完整输入和输出用量。"""
-
-
 class SummaryModelError(Exception):
     """摘要模型失败，当前线程最新检查点可能尚未提交到业务消息。"""
 
 
 def _reported_model_usage(response: ModelResponse | ExtendedModelResponse | AIMessage) -> tuple[int | None, int | None, int | None]:
-    """分别汇总本次响应的总量和可计价的输入、输出 Token。"""
+    """分别汇总本次响应的总量和输入、输出 Token。"""
     messages = (
         [response] if isinstance(response, AIMessage) else (response.model_response.result if isinstance(response, ExtendedModelResponse) else response.result)
     )
@@ -236,31 +229,17 @@ async def _account_model_response(
     run_id: str,
     lease_token: str,
     max_total_tokens: int | None,
-    max_estimated_cost: Decimal | None,
-    cost_input_price: Decimal | None,
-    cost_output_price: Decimal | None,
 ) -> None:
-    """保存模型用量并校验运行的累计 Token 与成本预算。"""
-    tokens, input_tokens, output_tokens = _reported_model_usage(response)
-    cost = None
-    if max_estimated_cost is not None and input_tokens is not None and output_tokens is not None:
-        assert cost_input_price is not None and cost_output_price is not None
-        cost = (Decimal(input_tokens) * cost_input_price + Decimal(output_tokens) * cost_output_price) / 1_000_000
-    token_exceeded = cost_exceeded = False
-    if tokens is not None or cost is not None:
+    """保存模型用量并校验运行的累计 Token 预算。"""
+    tokens, _, _ = _reported_model_usage(response)
+    token_exceeded = False
+    if tokens is not None:
         async with sessions.begin() as db:
-            if tokens is not None:
-                token_exceeded = await record_model_tokens(db, run_id, lease_token, tokens)
-            if cost is not None:
-                cost_exceeded = await record_model_cost(db, run_id, lease_token, cost)
+            token_exceeded = await record_model_tokens(db, run_id, lease_token, tokens)
     if tokens is None and max_total_tokens is not None:
         raise TokenUsageUnavailableError("上游未报告完整 Token 用量")
-    if cost is None and max_estimated_cost is not None:
-        raise CostUsageUnavailableError("上游未报告完整可计价用量")
     if token_exceeded:
         raise TokenBudgetExceeded("总 Token 用量已超过上限")
-    if cost_exceeded:
-        raise CostBudgetExceeded("估算成本已超过上限")
 
 
 class ModelExecutionTimeout(TimeoutError):
@@ -368,9 +347,6 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
         self.memory_context = memory_context
         self.model_usage = model_usage if model_usage is not None else []
         self.max_total_tokens = context.budgets.max_total_tokens
-        self.max_estimated_cost = context.budgets.max_estimated_cost
-        self.cost_input_price = context.budgets.cost_input_price
-        self.cost_output_price = context.budgets.cost_output_price
         self.skill_paths = context.authorization.skill_paths
         self.history_read_snapshots: dict[str, list[str]] = {}
         self.tool_specs = dict(context.authorization.tool_specs)
@@ -509,9 +485,6 @@ class AuthorizedToolsMiddleware(AgentMiddleware):
             self.run_id,
             self.lease_token,
             self.max_total_tokens,
-            self.max_estimated_cost,
-            self.cost_input_price,
-            self.cost_output_price,
         )
         for message in model_response.result:
             if isinstance(message, AIMessage):
@@ -876,12 +849,6 @@ def _record_runtime_call(
             input_tokens = (input_tokens or 0) + reported_input
         if type(reported_output) is int and reported_output >= 0:
             output_tokens = (output_tokens or 0) + reported_output
-    estimated_cost = None
-    input_price = run.cost_input_price if run.max_estimated_cost is not None else catalog_model.input_price
-    output_price = run.cost_output_price if run.max_estimated_cost is not None else catalog_model.output_price
-    currency = run.cost_currency if run.max_estimated_cost is not None else catalog_model.price_currency
-    if input_tokens is not None and output_tokens is not None and input_price is not None and output_price is not None:
-        estimated_cost = (Decimal(input_tokens) * input_price + Decimal(output_tokens) * output_price) / 1000000
     db.add(
         ModelCallRecord(
             actor_id=run.owner_id,
@@ -896,8 +863,6 @@ def _record_runtime_call(
             failure=failure,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
-            estimated_cost=estimated_cost,
-            price_currency=currency if estimated_cost is not None else None,
         ),
     )
 
@@ -1118,8 +1083,6 @@ EXECUTION_EXCEPTION_POLICIES: tuple[_ExceptionPolicy, ...] = (
     _ExceptionPolicy(SummaryModelError, RunModelFailureReason.SUMMARY),
     _ExceptionPolicy(TokenBudgetExceeded, "token_budget_exceeded"),
     _ExceptionPolicy(TokenUsageUnavailableError, "token_usage_unavailable"),
-    _ExceptionPolicy(CostBudgetExceeded, "cost_budget_exceeded"),
-    _ExceptionPolicy(CostUsageUnavailableError, "cost_usage_unavailable"),
     _ExceptionPolicy(ToolCallBudgetExceeded, "tool_call_budget_exceeded"),
     _ExceptionPolicy(ToolCapacityError, RunRuntimeFailureReason.TOOL_CAPACITY),
     _ExceptionPolicy(ToolExecutionError, RunRuntimeFailureReason.TOOL),
@@ -1234,7 +1197,6 @@ async def _summarize_history(ctx: RunExecutionContext, messages: list[BaseMessag
         HttpTimeoutError,
         ModelCallBudgetExceeded,
         TokenBudgetExceeded,
-        CostBudgetExceeded,
         RunConflictError,
     ):
         raise
@@ -1248,9 +1210,6 @@ async def _summarize_history(ctx: RunExecutionContext, messages: list[BaseMessag
         ctx.run_id,
         ctx.lease_token,
         ctx.run.max_total_tokens,
-        ctx.run.max_estimated_cost,
-        ctx.run.cost_input_price,
-        ctx.run.cost_output_price,
     )
     _check_model_output(response, ctx.model_usage)
     summary = str(response.text).strip()
@@ -1616,9 +1575,6 @@ async def prepare_run_context(
             tool_timeout_seconds=run.tool_timeout_seconds,
             model_timeout_seconds=run.model_timeout_seconds,
             max_total_tokens=run.max_total_tokens,
-            max_estimated_cost=run.max_estimated_cost,
-            cost_input_price=run.cost_input_price,
-            cost_output_price=run.cost_output_price,
             recursion_limit=active_settings.run.recursion_limit,
             tool_call_concurrency=active_settings.run.tool_call_concurrency,
             lease_seconds=lease_seconds,

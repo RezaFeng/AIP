@@ -93,7 +93,7 @@ def test_hybrid_tool_search_and_keyword_fallback(tmp_path, monkeypatch, use_http
         assert dimensions == 2
         if texts == [TITLE]:
             raise KnowledgeProcessingError(KnowledgeFailure.UPSTREAM)
-        return EmbeddingResult([[0, 1] if texts[0].startswith("发布日志") else [1, 0]], None, None)
+        return EmbeddingResult([[0, 1] if texts[0].startswith("发布日志") else [1, 0]], None)
 
     async def exercise():
         """检查工具实际收到的内容与 HTTP 失败后的命中。"""
@@ -160,7 +160,7 @@ def test_hybrid_auto_injection_threshold_and_revocation(tmp_path, monkeypatch):
                 if revoke:
                     await set_preferences(client, headers, use=False)
                 vector = [0.8, 0.6] if texts[0] in (NEARBY, PARTIAL_TITLE) else [1, 0]
-                return EmbeddingResult([vector], None, None)
+                return EmbeddingResult([vector], None)
 
             class ProbeModel(KnowledgeModel):
                 """从最终系统消息中检查记忆。"""
@@ -208,8 +208,8 @@ def test_stale_embedding_result_cannot_publish_over_a_correction(tmp_path, monke
                 if FACT in texts[0]:
                     started.set()
                     await release.wait()
-                    return EmbeddingResult([[1, 0]], None, None)
-                return EmbeddingResult([[0, 1]], None, None)
+                    return EmbeddingResult([[1, 0]], None)
+                return EmbeddingResult([[0, 1]], None)
 
             monkeypatch.setattr(memory_embeddings, "embed_texts", embed)
             async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:

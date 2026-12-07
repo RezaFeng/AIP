@@ -16,14 +16,14 @@ try {
     page.on('pageerror', error => errors.push(error.message));
     let denied = false, previewIndex = 2, indexedVersion = 1;
     let knowledge = { id: 1, owner_id: 1, name: '采购资料', revision: 3, active_index_id: 2, search_mode: 'keyword', embedding_model_id: null,
-      processing_mode: 'enhanced', processing_model_id: 1, processing_token_budget: 100000, processing_cost_budget: null,
-      description: null, chunk_size: 800, chunk_overlap: 100, embedding_token_budget: 200000, embedding_cost_budget: null, create_time: now, update_time: now };
+      processing_mode: 'enhanced', processing_model_id: 1, processing_token_budget: 100000,
+      description: null, chunk_size: 800, chunk_overlap: 100, embedding_token_budget: 200000, create_time: now, update_time: now };
     const documents = [{ id: 1, knowledge_base_id: 1, filename: '报价.xlsx', current_version: 2, processing_options: { header_rows: 2, sheet_names: ['报价'] }, update_time: now }];
     const evidence = { citation: 'kb:1:i:2:c:16', knowledge_base_id: 1, index_id: 2, document_id: 1, document_version: 1, chunk_id: 16, filename: '报价.xlsx', sha256: 'a'.repeat(64),
       start_offset: 0, end_offset: 35, page: null, heading: '报价 · A1:C8', content: '供应商[A]="甲公司"；单价（元）[B]="3800"；数量（吨）[C]="50"',
       knowledge_notes: '采购定价依据，单价单位为元，数量单位为吨。', source_locator: { kind: 'table', format: 'xlsx', sheet: '报价', range: 'A3:C3', header_range: 'A1:C2', columns: ['A', 'B', 'C'], hidden_excluded: true } };
     const job = { id: 2, index_id: 2, owner_id: 1, state: 'completed', attempts: 1, failure_code: null, progress: [{ stage: 'enriching', time: now }, { stage: 'completed', time: now }],
-      reserved_tokens: 0, embedding_tokens: 0, estimated_cost: null, processing_call_count: 2, processing_tokens: 120, processing_reserved_tokens: 3500, processing_estimated_cost: '0.000140', processing_usage: [{ currency: 'USD' }], create_time: now, update_time: now };
+      reserved_tokens: 0, embedding_tokens: 0, processing_call_count: 2, processing_tokens: 120, processing_reserved_tokens: 3500, processing_usage: [{}], create_time: now, update_time: now };
     await page.route('**/api/v1/**', async route => {
       const request = route.request(), url = new URL(request.url()), path = url.pathname, method = request.method();
       const raw = request.postData() || '';
@@ -103,7 +103,7 @@ try {
     const settings = page.getByRole('dialog', { name: '知识库设置' });
     await settings.locator('.ant-form-item').filter({ hasText: '文档处理方式' }).locator('.ant-select-selector').click();
     await page.locator('.ant-select-dropdown:visible').getByText('保留原文 · 不调用加工模型', { exact: true }).click();
-    check((await settings.innerText()).includes('不产生加工模型费用'), `${width} 原文模式说明`);
+    check((await settings.innerText()).includes('按结构保留证据，不调用加工模型'), `${width} 原文模式说明`);
     await settings.getByRole('button', { name: '保存并重建' }).click();
     await settings.waitFor({ state: 'hidden' });
     const update = requests.findLast(row => row.method === 'PUT');

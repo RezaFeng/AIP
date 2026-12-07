@@ -29,7 +29,6 @@ from app.services.runtime.execution_context import (
 )
 from app.services.runtime.executor import (
     AuthorizedToolsMiddleware,
-    CostUsageUnavailableError,
     EXECUTION_EXCEPTION_POLICIES,
     LeaseMonitorError,
     ModelExecutionTimeout,
@@ -45,7 +44,6 @@ from app.services.runtime.executor import (
     run_loop,
 )
 from app.services.runtime.manager import (
-    CostBudgetExceeded,
     ModelCallBudgetExceeded,
     RunConflictError,
     TokenBudgetExceeded,
@@ -93,7 +91,7 @@ def _make_context(sessions, run: AgentRun, lease_token: str) -> RunExecutionCont
         tools=[],
         interrupt_on={},
         skill_files={},
-        approval=None,
+        interrupt=None,
         denied_names=set(),
         original_calls=set(),
         session_allowed_names=set(),
@@ -147,8 +145,6 @@ def test_run_context_initializes_middleware_cleanly(tmp_path: Path) -> None:
         (lambda: SummaryModelError("summary"), RunModelFailureReason.SUMMARY),
         (lambda: TokenBudgetExceeded("tokens"), "token_budget_exceeded"),
         (lambda: TokenUsageUnavailableError("no usage"), "token_usage_unavailable"),
-        (lambda: CostBudgetExceeded("cost"), "cost_budget_exceeded"),
-        (lambda: CostUsageUnavailableError("no cost"), "cost_usage_unavailable"),
         (lambda: ToolCallBudgetExceeded("tools"), "tool_call_budget_exceeded"),
         (lambda: ToolCapacityError("capacity"), RunRuntimeFailureReason.TOOL_CAPACITY),
         (lambda: ToolExecutionError("tool_error", "bad"), RunRuntimeFailureReason.TOOL),
@@ -162,7 +158,7 @@ def test_run_context_initializes_middleware_cleanly(tmp_path: Path) -> None:
 )
 def test_execution_exception_policies_map_all_categories(tmp_path: Path, exc_factory, expected_code: str) -> None:
     """统一异常映射表能将全部执行异常精确收敛到对应故障码，且超时子类优先于通用 TimeoutError。"""
-    assert len(EXECUTION_EXCEPTION_POLICIES) == 16
+    assert len(EXECUTION_EXCEPTION_POLICIES) == 14
 
     async def exercise() -> None:
         engine, sessions, run_id = await _init_db(tmp_path, "exc.db")

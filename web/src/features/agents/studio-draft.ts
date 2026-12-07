@@ -16,7 +16,7 @@ export const studioSections = {
   memory: { label: "记忆", description: "查看账号记忆与 Agent 的使用范围。", fields: {} },
   runtime: { label: "运行设置", description: "配置单次调用超时和每轮执行预算。", fields: {
     model_timeout_seconds: "模型超时", tool_timeout_seconds: "工具超时", max_model_calls: "模型调用上限",
-    max_tool_calls: "工具调用上限", max_total_tokens: "总 Token 上限", max_estimated_cost: "估算成本上限",
+    max_tool_calls: "工具调用上限", max_total_tokens: "总 Token 上限",
   } },
 } satisfies Record<string, { label: string; description: string; fields: Partial<Record<keyof AgentDraft, string>> }>;
 
@@ -50,7 +50,6 @@ export function studioDraft(agent: Agent | null, limits: RuntimeLimits): AgentDr
     max_model_calls: agent?.max_model_calls ?? null,
     max_tool_calls: agent?.max_tool_calls ?? null,
     max_total_tokens: agent?.max_total_tokens ?? null,
-    max_estimated_cost: agent?.max_estimated_cost ?? null,
     enabled: agent?.enabled ?? true,
     builtin_capabilities: agent?.builtin_capabilities ?? ["code_execution"],
     skill_ids: agent?.skill_ids ?? [],
@@ -73,13 +72,12 @@ export function normalizeDraft(draft: AgentDraft): AgentDraft {
     max_model_calls: draft.max_model_calls ?? null,
     max_tool_calls: draft.max_tool_calls ?? null,
     max_total_tokens: draft.max_total_tokens ?? null,
-    max_estimated_cost: draft.max_estimated_cost ?? null,
   };
 }
 
 function sameField(field: keyof AgentDraft, left: AgentDraft, right: AgentDraft) {
   const a = left[field], b = right[field];
-  if (field === "temperature" || field === "max_estimated_cost") {
+  if (field === "temperature") {
     return (a == null ? null : Number(a)) === (b == null ? null : Number(b));
   }
   return JSON.stringify(a) === JSON.stringify(b);

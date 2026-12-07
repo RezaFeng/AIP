@@ -567,3 +567,42 @@ def test_alembic_ignores_only_independently_managed_checkpoint_tables(tmp_path: 
     assert "yp_deployment_unexpected" in drift.stdout + drift.stderr
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT COUNT(*) FROM checkpoints").fetchone()[0] == 0
+
+
+def test_drop_cost_budget_and_pricing_migration_roundtrip(tmp_path: Path) -> None:
+    """验证 097 迁移可干净移除全部金额与定价列并支持无损降级重升。"""
+    database = tmp_path / "cost-drop-migration.db"
+    env = os.environ.copy()
+    env.update(
+        {
+            "DB_BACKEND": "sqlite",
+            "SQLITE_DATABASE": str(database),
+        },
+    )
+    root = Path(__file__).resolve().parents[1]
+
+    def migrate(*args: str) -> None:
+        """在隔离测试环境执行指定 Alembic 迁移命令。"""
+        subprocess.run([sys.executable, "-m", "alembic", *args], cwd=root, env=env, check=True, capture_output=True, text=True)
+
+    migrate("upgrade", "096")
+    migrate("upgrade", "097")
+
+    async def verify_head_schema() -> None:
+        """检查 097 结构与当前 ORM 完全一致。"""
+        engine = create_async_engine(f"sqlite+aiosqlite:///{database}")
+        try:
+            async with engine.connect() as connection:
+                await connection.run_sync(check_mapped_schema)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(verify_head_schema())
+    migrate("downgrade", "096")
+    with sqlite3.connect(database) as connection:
+        model_columns = {row[1] for row in connection.execute("PRAGMA table_info(yp_model_catalog)")}
+        assert {"input_price", "output_price", "price_currency"} <= model_columns
+        run_columns = {row[1] for row in connection.execute("PRAGMA table_info(yp_agent_run)")}
+        assert {"max_estimated_cost", "estimated_cost", "cost_input_price", "cost_output_price", "cost_currency"} <= run_columns
+    migrate("upgrade", "head")
+    asyncio.run(verify_head_schema())

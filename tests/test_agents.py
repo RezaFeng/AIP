@@ -94,10 +94,10 @@ def test_agent_limits_backfill(tmp_path: Path) -> None:
     with sqlite3.connect(database) as connection:
         row = connection.execute(
             """SELECT name, version, model_timeout_seconds, tool_timeout_seconds,
-                max_model_calls, max_tool_calls, max_total_tokens, max_estimated_cost
+                max_model_calls, max_tool_calls, max_total_tokens
                 FROM yp_agent_config WHERE id = 1""",
         ).fetchone()
-    assert row == ("旧配置", 4, 120, 120, None, None, None, None)
+    assert row == ("旧配置", 4, 120, 120, None, None, None)
 
 
 def test_private_agent_crud(tmp_path: Path) -> None:
@@ -218,22 +218,12 @@ def test_private_agent_crud(tmp_path: Path) -> None:
                         },
                     )
                     assert crowded.status_code == 409
-                    unpriced = await client.post(
-                        "/api/v1/agents",
-                        headers=alice,
-                        json={
-                            **payload,
-                            "max_estimated_cost": "0.010000",
-                        },
-                    )
-                    assert unpriced.status_code == 409
                     for field, invalid_value in (
                         ("model_timeout_seconds", get_config().AGENT_MAX_MODEL_TIMEOUT_SECONDS + 1),
                         ("tool_timeout_seconds", 0),
                         ("max_model_calls", 101),
                         ("max_tool_calls", 0),
                         ("max_total_tokens", 0),
-                        ("max_estimated_cost", "0.0000001"),
                     ):
                         rejected = await client.post(
                             "/api/v1/agents",
@@ -251,7 +241,7 @@ def test_private_agent_crud(tmp_path: Path) -> None:
                     assert agent["temperature"] == "0.70" and agent["enabled"] is True
                     assert agent["model_timeout_seconds"] == 60 and agent["tool_timeout_seconds"] == 30
                     assert agent["max_model_calls"] == 3 and agent["max_tool_calls"] == 5
-                    assert agent["max_total_tokens"] == 10000 and agent["max_estimated_cost"] is None
+                    assert agent["max_total_tokens"] == 10000
                     agent_id = agent["id"]
                     assert (
                         await client.put(
@@ -339,16 +329,6 @@ def test_private_agent_crud(tmp_path: Path) -> None:
                             },
                         )
                     ).status_code == 400
-                    assert (
-                        await client.put(
-                            f"/api/v1/agents/{agent_id}",
-                            headers=alice,
-                            json={
-                                "expected_version": 2,
-                                "max_estimated_cost": "0.020000",
-                            },
-                        )
-                    ).status_code == 409
                     assert (
                         await client.put(
                             f"/api/v1/agents/{agent_id}",

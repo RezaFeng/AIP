@@ -16,7 +16,7 @@ try {
     let shares = [{ user_id: 2, username: "teammate", version: 3, tool_ids: [1, 2], allow_credentials: true }];
     let agent = { id: 11, name: "连接助手", description: null, welcome_message: null, default_model_id: 1, enabled: true, version: 1, system_prompt: "查询",
       temperature: "1.00", max_output_tokens: null, model_timeout_seconds: null, tool_timeout_seconds: 120, thinking_mode: "auto", knowledge_mode: "auto",
-      max_model_calls: null, max_tool_calls: null, max_total_tokens: null, max_estimated_cost: null, knowledge_base_ids: [], skill_ids: [], tool_ids: [],
+      max_model_calls: null, max_tool_calls: null, max_total_tokens: null, knowledge_base_ids: [], skill_ids: [], tool_ids: [],
       mcp_connections: [{ connection_id: 1, tools: [{ tool_id: 1, tool_version: 1 }] }] };
     await page.route("**/api/v1/**", async route => {
       const req = route.request(), url = new URL(req.url()), path = url.pathname, method = req.method();
