@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 import hashlib
 import hmac
@@ -7,9 +7,11 @@ import json
 import time
 from typing import Any
 
+import httpx
+
 from app.core.enums.mcp import McpTransport
 from app.core.settings import McpSettings
-from app.services.mcp.tools import is_mcp_timeout, is_session_terminated
+from app.services.mcp.tools import is_mcp_timeout, is_session_terminated, is_transport_closed
 from app.services.tools.delivery import ToolNotSentError
 
 
@@ -89,6 +91,12 @@ class RunMcpSessions:
                 self.entries.pop(entry.key, None)
         await self._stop_entry_task(entry)
 
+    async def _close_entry_if_same(self, entry: _Entry, session: Any) -> None:
+        async with entry.init_lock:
+            if entry.session is not session:
+                return
+            await self._close_entry(entry)
+
     async def _start_entry(self, entry: _Entry, factory) -> None:
         await self._stop_entry_task(entry)
         async with self.lock:
@@ -131,19 +139,19 @@ class RunMcpSessions:
             if isinstance(exc, BaseException):
                 raise exc
 
-    async def _ensure_session(self, entry: _Entry, factory) -> Any:
+    async def _ensure_session(self, entry: _Entry, factory) -> tuple[Any, asyncio.Event | None]:
         now = time.monotonic()
         if not self._is_entry_expired(entry, now):
-            return entry.session
+            return entry.session, entry.done_event
         async with entry.init_lock:
             now = time.monotonic()
             if not self._is_entry_expired(entry, now):
-                return entry.session
+                return entry.session, entry.done_event
             if entry.task is not None and entry.stateful:
                 await self.close_run(entry.run_id, lost=True)
                 raise McpSessionLostError("MCP 有状态会话已失效，请核实已执行结果后发起新任务")
             await self._start_entry(entry, factory)
-            return entry.session
+            return entry.session, entry.done_event
 
     async def invoke(
         self,
@@ -160,6 +168,7 @@ class RunMcpSessions:
         tool_id: int | None = None,
         stateful: bool | None = None,
         call_timeout: float | None = None,
+        can_retry: Callable[[], bool] | None = None,
     ):
         if self.closed or run_id in self.lost:
             raise McpSessionLostError("MCP 会话已关闭或过期，请核实已执行结果后发起新任务")
@@ -193,10 +202,9 @@ class RunMcpSessions:
         for sibling in stale_siblings:
             await self._stop_entry_task(sibling)
 
-        async def _execute_once(session: Any):
+        async def _execute_once(session: Any, done_event: asyncio.Event | None):
             entry.in_flight += 1
             entry.touched = time.monotonic()
-            done_event = entry.done_event
             op_task = asyncio.create_task(operation(session))
             watch_task = asyncio.create_task(done_event.wait()) if done_event is not None else None
             try:
@@ -233,43 +241,61 @@ class RunMcpSessions:
                 entry.in_flight = max(0, entry.in_flight - 1)
                 entry.touched = time.monotonic()
 
-        async def _run_with_mode(session: Any):
+        async def _run_with_mode(session: Any, done_event: asyncio.Event | None):
             if entry.stateful:
                 async with entry.serial_lock:
-                    return await _execute_once(session)
-            return await _execute_once(session)
+                    return await _execute_once(session, done_event)
+            return await _execute_once(session, done_event)
 
-        session = await self._ensure_session(entry, factory)
+        def _can_retry_stateless(exc: Exception) -> bool:
+            if entry.stateful:
+                return False
+            if is_session_terminated(exc):
+                return True
+            if can_retry is not None and not can_retry():
+                return False
+            return is_transport_closed(exc) or isinstance(exc, (McpSessionLostError, httpx.HTTPError))
+
+        session, session_done = await self._ensure_session(entry, factory)
         try:
-            return await _run_with_mode(session)
+            return await _run_with_mode(session, session_done)
         except TimeoutError:
             raise
         except Exception as exc:
-            if not entry.stateful and is_session_terminated(exc):
-                async with entry.init_lock:
-                    if entry.session is session or self._is_entry_expired(entry, time.monotonic()):
-                        await self._start_entry(entry, factory)
-                    restarted = entry.session
+            if _can_retry_stateless(exc):
+                async with self.lock:
+                    if self.closed or run_id in self.lost:
+                        raise McpSessionLostError("MCP 会话已被清理，业务调用尚未发送") from exc
+                    active_entry = self.entries.get(key)
+                    if active_entry is None:
+                        active_entry = entry
+                        self.entries[key] = entry
+                async with active_entry.init_lock:
+                    if active_entry.session is session or self._is_entry_expired(active_entry, time.monotonic()):
+                        await self._start_entry(active_entry, factory)
+                    restarted, restarted_done = active_entry.session, active_entry.done_event
                 try:
-                    return await _run_with_mode(restarted)
+                    return await _run_with_mode(restarted, restarted_done)
                 except TimeoutError:
                     raise
                 except BaseException:
-                    await self._close_entry(entry)
+                    await self._close_entry_if_same(active_entry, restarted)
                     raise
             if entry.stateful and is_session_terminated(exc):
                 await self.close_run(run_id, lost=True)
                 raise McpSessionLostError("MCP 远端会话已终止，业务调用尚未发送") from exc
+            if isinstance(exc, ValueError):
+                raise
             if entry.stateful:
                 await self.close_run(run_id, lost=True)
             else:
-                await self._close_entry(entry)
+                await self._close_entry_if_same(entry, session)
             raise
         except BaseException:
             if entry.stateful:
                 await self.close_run(run_id, lost=True)
             else:
-                await self._close_entry(entry)
+                await self._close_entry_if_same(entry, session)
             raise
 
     async def close_run(self, run_id: str, *, lost: bool = False) -> None:

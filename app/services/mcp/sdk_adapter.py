@@ -106,14 +106,34 @@ class ManagedMcpSession:
         self.control = control
         self._protocol_version = protocol_version
         self.tool_cache: dict[str, dict] | None = None
+        self._discover_task: asyncio.Task[dict[str, dict]] | None = None
         if isinstance(control, McpTransportControl) and protocol_version is not None:
             control.protocol_version = protocol_version
         if isinstance(session, CancellableClientSession):
             session.on_tool_list_changed(self.invalidate_tool_cache)
 
     def invalidate_tool_cache(self) -> None:
-        """清除当前会话的远端工具目录缓存。"""
         self.tool_cache = None
+        self._discover_task = None
+
+    async def get_tool_cache(self, loader) -> dict[str, dict]:
+        if self.tool_cache is not None:
+            return self.tool_cache
+        task = self._discover_task
+        if task is None or task.done():
+            async def _load() -> dict[str, dict]:
+                result = await loader()
+                self.tool_cache = result
+                return result
+
+            task = asyncio.create_task(_load())
+            task.add_done_callback(lambda finished: finished.exception() if not finished.cancelled() else None)
+            self._discover_task = task
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if self._discover_task is task and task.done():
+                self._discover_task = None
 
     @property
     def session_id(self) -> str | None:

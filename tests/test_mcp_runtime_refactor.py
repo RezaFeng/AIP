@@ -398,3 +398,157 @@ def test_breaking_schema_and_readonly_downgrade_still_rejected() -> None:
 def test_mcp_session_lost_error_maps_to_explicit_failure_code() -> None:
     err = McpSessionLostError("MCP 会话已失效")
     assert tool_exception_failure(err) == RunCallFailure.CONNECTION_FAILED
+
+
+def test_stateless_closed_resource_rebuilds_without_killing_concurrent_sibling() -> None:
+    import anyio
+    import httpx
+
+    async def exercise() -> None:
+        pool = RunMcpSessions(settings=_settings())
+        starts = 0
+        first_fail_gate = asyncio.Event()
+        second_started = asyncio.Event()
+
+        class _FakeSession:
+            def __init__(self, generation: int) -> None:
+                self.generation = generation
+                self.session_id = None
+                self.tool_cache = None
+
+        @asynccontextmanager
+        async def factory():
+            nonlocal starts
+            starts += 1
+            yield _FakeSession(starts)
+
+        async def op_first(session: _FakeSession) -> str:
+            if session.generation == 1:
+                await second_started.wait()
+                first_fail_gate.set()
+                raise anyio.ClosedResourceError()
+            return f"ok-first-gen-{session.generation}"
+
+        async def op_second(session: _FakeSession) -> str:
+            if session.generation == 1:
+                second_started.set()
+                await first_fail_gate.wait()
+                await asyncio.sleep(5)
+            return f"ok-second-gen-{session.generation}"
+
+        config = {"transport": "streamable_http", "url": "http://127.0.0.1:9999/mcp", "stateful": False}
+        common = dict(
+            run_id="run-rebuild-1",
+            owner_id=1,
+            lease_token="lease-1",
+            connection_id=1,
+            config=config,
+            credentials=None,
+            factory=factory,
+            config_version=1,
+            can_retry=lambda: True,
+        )
+        try:
+            r1, r2 = await asyncio.gather(
+                pool.invoke(**common, operation=op_first),
+                pool.invoke(**common, operation=op_second),
+            )
+            assert r1 == "ok-first-gen-2"
+            assert r2 == "ok-second-gen-2"
+            assert starts == 2
+
+            sent_flag = False
+            post_send_attempts = 0
+
+            async def op_post_send_closed(session: _FakeSession) -> str:
+                nonlocal sent_flag, post_send_attempts
+                post_send_attempts += 1
+                sent_flag = True
+                raise anyio.ClosedResourceError()
+
+            with pytest.raises(anyio.ClosedResourceError):
+                await pool.invoke(
+                    run_id="run-rebuild-2",
+                    owner_id=1,
+                    lease_token="lease-2",
+                    connection_id=1,
+                    config=config,
+                    credentials=None,
+                    factory=factory,
+                    config_version=1,
+                    operation=op_post_send_closed,
+                    can_retry=lambda: not sent_flag,
+                )
+            assert post_send_attempts == 1
+
+            sent_http = False
+
+            async def op_post_send_error(session: _FakeSession) -> str:
+                nonlocal sent_http
+                sent_http = True
+                raise httpx.RemoteProtocolError("server disconnected mid-response")
+
+            with pytest.raises(httpx.RemoteProtocolError):
+                await pool.invoke(
+                    run_id="run-rebuild-3",
+                    owner_id=1,
+                    lease_token="lease-3",
+                    connection_id=1,
+                    config=config,
+                    credentials=None,
+                    factory=factory,
+                    config_version=1,
+                    operation=op_post_send_error,
+                    can_retry=lambda: not sent_http,
+                )
+        finally:
+            await pool.aclose()
+
+    asyncio.run(exercise())
+
+
+def test_cold_start_concurrent_calls_coalesce_single_list_tools_rpc() -> None:
+    from mcp.types import ListToolsResult, Tool as McpTool
+    from app.services.mcp.sdk_adapter import ManagedMcpSession
+
+    async def exercise() -> None:
+        list_calls = 0
+
+        class _SlowInnerSession:
+            async def list_tools(self, *, cursor=None):
+                nonlocal list_calls
+                list_calls += 1
+                await asyncio.sleep(0.05)
+                return ListToolsResult(
+                    tools=[
+                        McpTool(
+                            name="browser_status",
+                            description="status",
+                            inputSchema={"type": "object", "properties": {}},
+                        )
+                    ]
+                )
+
+            async def call_tool(self, name, **kwargs):
+                return CallToolResult(isError=False, content=[TextContent(type="text", text=f"called:{name}")])
+
+        managed = ManagedMcpSession(_SlowInnerSession())
+        settings = _settings()
+
+        async def fetch():
+            async def _load() -> dict[str, dict]:
+                discovered = await mcp_tools._discover_session(managed, settings=settings)
+                return {item["name"]: item for item in discovered}
+
+            return await managed.get_tool_cache(_load)
+
+        results = await asyncio.gather(*(fetch() for _ in range(4)))
+        assert list_calls == 1
+        assert all("browser_status" in item for item in results)
+
+        managed.invalidate_tool_cache()
+        refreshed = await fetch()
+        assert list_calls == 2
+        assert "browser_status" in refreshed
+
+    asyncio.run(exercise())

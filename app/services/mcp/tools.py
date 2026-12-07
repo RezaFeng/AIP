@@ -303,10 +303,20 @@ def is_mcp_timeout(exc: Exception) -> bool:
 
 
 def is_session_terminated(exc: BaseException) -> bool:
-    """识别远端 HTTP 404 导致的会话终止，避免将未执行的调用误判为结果未知。"""
     if isinstance(exc, BaseExceptionGroup):
         return bool(exc.exceptions) and all(is_session_terminated(item) for item in exc.exceptions)
     return isinstance(exc, McpError) and exc.error.code == 32600 and exc.error.message == "Session terminated"
+
+
+def is_transport_closed(exc: BaseException) -> bool:
+    if isinstance(exc, BaseExceptionGroup):
+        return bool(exc.exceptions) and any(is_transport_closed(item) for item in exc.exceptions)
+    if isinstance(exc, (anyio.ClosedResourceError, anyio.BrokenResourceError, anyio.EndOfStream)):
+        return True
+    cause = exc.__cause__
+    if cause is not None and cause is not exc:
+        return is_transport_closed(cause)
+    return False
 
 
 @asynccontextmanager
@@ -386,12 +396,20 @@ async def invoke_mcp_tool(
         async def operation(session: ManagedMcpSession):
             nonlocal sent
             sent = False
-            tool_cache = getattr(session, "tool_cache", None)
-            if tool_cache is None:
-                discovered = await _discover_session(session, settings=active)
-                tool_cache = {item["name"]: item for item in discovered}
-                if hasattr(session, "tool_cache"):
-                    session.tool_cache = tool_cache
+            get_cache = getattr(session, "get_tool_cache", None)
+            if callable(get_cache):
+                async def _load_cache() -> dict[str, dict]:
+                    discovered = await _discover_session(session, settings=active)
+                    return {item["name"]: item for item in discovered}
+
+                tool_cache = await get_cache(_load_cache)
+            else:
+                tool_cache = getattr(session, "tool_cache", None)
+                if tool_cache is None:
+                    discovered = await _discover_session(session, settings=active)
+                    tool_cache = {item["name"]: item for item in discovered}
+                    if hasattr(session, "tool_cache"):
+                        session.tool_cache = tool_cache
             remote = tool_cache.get(name)
             if (
                 remote is None
@@ -424,6 +442,7 @@ async def invoke_mcp_tool(
                 ),
                 operation=operation,
                 call_timeout=timeout,
+                can_retry=lambda: (not sent) or expected_read_only,
             )
         else:
             async with _mcp_deadline(timeout):
