@@ -304,7 +304,7 @@ Tool 列表的状态标签可点击或用键盘展开原因、修复动作、策
 
 连接使用 SDK 的 `streamable_http_client` 和显式管理的 `httpx.AsyncClient`。支持 HTTP 和 HTTPS，默认端口分别为 80 和 443，也可显式指定端口。地址禁止内嵌用户名、密码或 fragment。Bearer、API Key 与敏感 Headers 通过独立字段填写。
 
-默认允许公网地址。内网和回环需在 API 与 Worker 的 `MCP_PRIVATE_ENDPOINTS` 中同时登记完整端点 URL 及允许的 IP。发现、执行和回收共用地址复核，连接固定到校验通过的 IP，保留原 Host 和 HTTPS 的 TLS 域名，拒绝重定向。地址约束和配置示例见 [MCP 审批部署约束](configuration.md#mcp-审批部署约束)。
+默认允许公网与内网地址（可通过 API 与 Worker 一致的 `MCP_ALLOW_PRIVATE_NETWORKS` 与 `MCP_ALLOWED_PRIVATE_CIDRS` 收敛或指定允许的内网 CIDR 网段）。发现、执行和回收共用地址复核，连接固定到校验通过的 IP，保留原 Host 和 HTTPS 的 TLS 域名，拒绝重定向。地址约束和配置示例见 [MCP 审批部署约束](configuration.md#mcp-审批部署约束)。
 
 同时支持以下受控 stdio 传输；两种传输共用 SDK `ClientSession` 的初始化协商、工具发现、Schema 复核、审批、读写治理和结果处理。协议版本由所安装 SDK 与服务端协商，不以传输名称推断协议版本。每次连接在 SDK 解析前累计限制接收 1 MiB，拒绝压缩响应及超预算的声明长度；结果解析后仍保留 64 KiB 上限。发现支持有界分页，默认最多 128 个工具、总量 256 KiB，单个名称/描述/Schema 分别限制为 128 B/4 KiB/16 KiB，并拒绝重复工具名和循环游标。
 

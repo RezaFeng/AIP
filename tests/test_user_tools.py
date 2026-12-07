@@ -429,8 +429,7 @@ def test_mcp_address_is_pinned_to_resolved_ip(monkeypatch: pytest.MonkeyPatch) -
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
 
     monkeypatch.setattr(socket, "getaddrinfo", private_address)
-    monkeypatch.setattr(get_config(), "MCP_PRIVATE_ENDPOINTS", {"https://mcp.example.com/mcp": ["127.0.0.1"]})
-    assert validate_mcp_url("https://mcp.example.com/mcp") == "127.0.0.1"
+    assert validate_mcp_url("https://mcp.example.com/mcp", settings=get_config().to_mcp_settings()) == "127.0.0.1"
 
     async def exercise() -> None:
         """截获固定 IP 的请求，不访问外部服务。"""
@@ -573,7 +572,7 @@ def test_public_mcp_without_credentials_can_be_invoked(tmp_path: Path, monkeypat
                 )
             async with sessions.begin() as db:
                 claimed = await claim_run(db, run.id)
-                tools, approvals = await make_worker_tool_resolver(sessions)(db, claimed)
+                tools, approvals = await make_worker_tool_resolver(sessions, settings=get_config().to_app_settings())(db, claimed)
                 assert approvals.get("user_tool_3_wiki_structure", False) is requires_approval
             tool = next(item for item in tools if item.name == "user_tool_3_wiki_structure")
             result = await tool.ainvoke(
@@ -1133,11 +1132,11 @@ def test_mcp_modern_client_lifecycle_and_timeout(monkeypatch: pytest.MonkeyPatch
 
         config = {"transport": "streamable_http", "url": "https://mcp.example.com/mcp"}
         secret = encrypt_credentials("test-token", {})
-        async with mcp_tools._mcp_connection(config, secret, 7) as streams:
+        async with mcp_tools._mcp_connection(config, secret, 7, settings=get_config().to_mcp_settings()) as streams:
             assert streams[:2] == ("read", "write")
         assert seen[-1].is_closed
         with pytest.raises(RuntimeError):
-            async with mcp_tools._mcp_connection(config, secret, 7):
+            async with mcp_tools._mcp_connection(config, secret, 7, settings=get_config().to_mcp_settings()):
                 raise RuntimeError("session failed")
         assert seen[-1].is_closed
 
@@ -1252,8 +1251,10 @@ def test_mcp_transport_pins_scheme_host_and_port(scheme, port, address, host) ->
 
 
 @pytest.mark.parametrize("scheme", ["http", "https"])
-def test_mcp_private_dns_requires_the_approved_endpoint_and_ip(monkeypatch, scheme) -> None:
-    """HTTP 与 HTTPS 均拒绝未批准地址、多地址变更和禁止网段。"""
+def test_mcp_private_dns_policy_and_hard_blocks(monkeypatch, scheme) -> None:
+    """HTTP 与 HTTPS 默认放行内网、支持开关/CIDR 收敛，并始终拒绝禁止网段。"""
+    from app.core.settings import McpSettings
+
     endpoint = f"{scheme}://mcp.example.com:8080/mcp"
     for private in ("127.0.0.1", "10.0.0.1", "192.168.1.2", "::1", "fc00::1"):
         monkeypatch.setattr(
@@ -1261,26 +1262,46 @@ def test_mcp_private_dns_requires_the_approved_endpoint_and_ip(monkeypatch, sche
             "getaddrinfo",
             lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (private, 8080))],
         )
-        monkeypatch.setattr(get_config(), "MCP_PRIVATE_ENDPOINTS", {})
-        with pytest.raises(ValueError, match="须由管理员批准"):
-            validate_mcp_url(endpoint)
-        monkeypatch.setattr(get_config(), "MCP_PRIVATE_ENDPOINTS", {endpoint: [private]})
-        assert validate_mcp_url(endpoint) == private
-        with pytest.raises(ValueError, match="须由管理员批准"):
-            validate_mcp_url(endpoint + "/other")
-    for prohibited in ("169.254.169.254", "ff02::1", "0.0.0.0"):
-        monkeypatch.setattr(get_config(), "MCP_PRIVATE_ENDPOINTS", {endpoint: [prohibited]})
-        monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (prohibited, 8080))])
-        with pytest.raises(ValueError, match="禁止访问"):
-            validate_mcp_url(endpoint)
-    monkeypatch.setattr(get_config(), "MCP_PRIVATE_ENDPOINTS", {endpoint: ["10.0.0.1"]})
+        assert validate_mcp_url(endpoint, settings=McpSettings(allow_private_networks=True)) == private
+        with pytest.raises(ValueError, match="内网访问未启用"):
+            validate_mcp_url(endpoint, settings=McpSettings(allow_private_networks=False))
+
     monkeypatch.setattr(
         socket,
         "getaddrinfo",
-        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 8080)) for address in ("10.0.0.1", "1.1.1.1")],
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.2", 8080))],
     )
-    with pytest.raises(ValueError, match="登记不一致"):
-        validate_mcp_url(endpoint)
+    assert (
+        validate_mcp_url(
+            endpoint,
+            settings=McpSettings(allow_private_networks=False, allowed_private_cidrs=("192.168.0.0/16",)),
+        )
+        == "192.168.1.2"
+    )
+    with pytest.raises(ValueError, match="允许的网段范围内"):
+        validate_mcp_url(
+            endpoint,
+            settings=McpSettings(allow_private_networks=True, allowed_private_cidrs=("10.0.0.0/8",)),
+        )
+
+    for prohibited in ("169.254.169.254", "ff02::1", "0.0.0.0"):
+        monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (prohibited, 8080))])
+        with pytest.raises(ValueError, match="禁止访问"):
+            validate_mcp_url(
+                endpoint,
+                settings=McpSettings(allow_private_networks=True, allowed_private_cidrs=("0.0.0.0/0", "::/0")),
+            )
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 8080)) for address in ("10.0.0.1", "172.16.0.1")],
+    )
+    with pytest.raises(ValueError, match="允许的网段范围内"):
+        validate_mcp_url(
+            endpoint,
+            settings=McpSettings(allow_private_networks=True, allowed_private_cidrs=("10.0.0.0/8",)),
+        )
 
 
 def test_mcp_loopback_discovery_and_call_over_real_http(monkeypatch) -> None:
@@ -1312,13 +1333,14 @@ def test_mcp_loopback_discovery_and_call_over_real_http(monkeypatch) -> None:
                             await task
                             raise RuntimeError("测试 MCP 服务未启动")
                         await asyncio.sleep(0.01)
+                from app.core.settings import McpSettings
+
                 target = {
                     "transport": "streamable_http",
                     "url": f"http://127.0.0.1:{port}/mcp",
                 }
-                with pytest.raises(ValueError, match="须由管理员批准"):
-                    await discover_mcp_tools(target)
-                monkeypatch.setattr(get_config(), "MCP_PRIVATE_ENDPOINTS", {target["url"]: ["127.0.0.1"]})
+                with pytest.raises(ValueError, match="内网访问未启用"):
+                    await discover_mcp_tools(target, settings=McpSettings(allow_private_networks=False))
                 tools = await discover_mcp_tools(target)
                 assert [item["name"] for item in tools] == ["echo"]
                 class InlinePool:

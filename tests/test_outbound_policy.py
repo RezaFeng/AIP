@@ -20,18 +20,34 @@ import app.services.mcp.connections as mcp_connections
 from app.services.mcp.outbound_policy import McpEndpointDenied, async_resolve_mcp_endpoint, resolve_mcp_endpoint
 
 
-def test_outbound_policy_blocks_private_unless_approved(monkeypatch: pytest.MonkeyPatch) -> None:
-    """出站策略拒绝未批准内网和链路本地地址，并允许管理员白名单地址。"""
+def test_outbound_policy_private_network_and_cidr_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    """出站策略默认放行内网地址、支持开关与 CIDR 过滤，且始终硬拒绝链路本地等危险网段。"""
     config = get_config()
-    monkeypatch.setattr(config, "MCP_PRIVATE_ENDPOINTS", {})
+    monkeypatch.setattr(config, "MCP_ALLOW_PRIVATE_NETWORKS", True)
+    monkeypatch.setattr(config, "MCP_ALLOWED_PRIVATE_CIDRS", [])
+
     monkeypatch.setattr(
         "app.services.mcp.outbound_policy.socket.getaddrinfo",
         lambda host, port, type=0: [(0, 0, 0, "", ("169.254.169.254", port))],
     )
-    with pytest.raises(McpEndpointDenied):
+    with pytest.raises(McpEndpointDenied, match="禁止访问"):
         resolve_mcp_endpoint("https://metadata.example/mcp", settings=config.to_mcp_settings())
 
-    monkeypatch.setattr(config, "MCP_PRIVATE_ENDPOINTS", {"https://internal.example/mcp": ["10.1.2.3"]})
+    monkeypatch.setattr(
+        "app.services.mcp.outbound_policy.socket.getaddrinfo",
+        lambda host, port, type=0: [(0, 0, 0, "", ("192.168.1.20", port))],
+    )
+    assert resolve_mcp_endpoint("http://internal.example/mcp", settings=config.to_mcp_settings()) == "192.168.1.20"
+    assert asyncio.run(async_resolve_mcp_endpoint("http://internal.example/mcp", settings=config.to_mcp_settings())) == "192.168.1.20"
+
+    monkeypatch.setattr(config, "MCP_ALLOW_PRIVATE_NETWORKS", False)
+    with pytest.raises(McpEndpointDenied, match="内网访问未启用"):
+        resolve_mcp_endpoint("http://internal.example/mcp", settings=config.to_mcp_settings())
+
+    monkeypatch.setattr(config, "MCP_ALLOWED_PRIVATE_CIDRS", ["10.0.0.0/8"])
+    with pytest.raises(McpEndpointDenied, match="允许的网段范围内"):
+        resolve_mcp_endpoint("http://internal.example/mcp", settings=config.to_mcp_settings())
+
     monkeypatch.setattr(
         "app.services.mcp.outbound_policy.socket.getaddrinfo",
         lambda host, port, type=0: [(0, 0, 0, "", ("10.1.2.3", port))],

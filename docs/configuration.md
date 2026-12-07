@@ -239,7 +239,7 @@ Agent 编辑页 → 运行设置提供“模型思考模式”：`auto`（跟随
 
 ## MCP 审批部署约束
 
-HTTP MCP 默认可连接公网地址。内网和回环服务需由部署管理员在 `MCP_PRIVATE_ENDPOINTS` 中登记完整 URL 及允许的 IP 列表，例如 `{"http://tools.internal/mcp":["10.0.0.8"]}`。发现、执行及回收共用策略，固定连接到通过校验的解析地址。解析结果含未登记地址时拒绝。链路本地、未指定、组播及保留地址受硬限制。升级已有内网连接前，请在 API 和 Worker 配置中同时登记。
+HTTP MCP 默认支持公网与内网服务（`MCP_ALLOW_PRIVATE_NETWORKS=True`、`MCP_ALLOWED_PRIVATE_CIDRS=[]`），便于内网 B 端开箱直接接入；如需收紧为公网多租户部署或仅放行指定内网段，可将 `MCP_ALLOW_PRIVATE_NETWORKS` 设为 `False` 或配置 `MCP_ALLOWED_PRIVATE_CIDRS`（例如 `["192.168.0.0/16","10.0.0.0/8"]`）。发现、执行及回收共用策略，固定连接到通过校验的解析地址；配置 CIDR 列表时仅放行命中网段的内网地址。链路本地、未指定、组播及保留地址始终受硬限制拦截。调整策略后请在 API 和 Worker 配置中保持一致。
 
 `MCP_TRUSTED_READ_ENDPOINTS` 默认为空。管理员可登记完整 HTTPS MCP 端点，例如 `["https://tools.example.com/mcp"]`，允许使用者按基础策略采信该固定执行版本的远端只读声明。撤销信任并重启 API 和 Worker 后，旧免审快照无法继续调用受影响的工具，需要重新提交运行。
 

@@ -96,7 +96,8 @@ class McpSettings:
     session_max_per_worker: int = 64
     stdio_profiles: Mapping[str, Any] = field(default_factory=dict)
     session_allow_all: bool = True
-    private_endpoints: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    allow_private_networks: bool = True
+    allowed_private_cidrs: tuple[str, ...] = ()
     trusted_read_endpoints: tuple[str, ...] = ()
     secret_key: str = "change-me"
     sandbox_storage_dir: str = ".run-private/tool-sandbox"

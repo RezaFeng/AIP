@@ -6,6 +6,7 @@
 import os
 from enum import Enum
 from functools import lru_cache
+from ipaddress import ip_network
 from pathlib import Path
 from typing import List, Optional
 
@@ -279,10 +280,15 @@ class BaseConfig(BaseSettings):
         ],
     )
     MCP_SESSION_ALLOW_ALL: bool = Field(default=True, description="允许用户在审批时授权本会话当前已选 MCP 工具集合", examples=[True])
-    MCP_PRIVATE_ENDPOINTS: dict[str, list[str]] = Field(
-        default_factory=dict,
-        description="管理员批准的 MCP 内网端点，键为完整 URL，值为该端点允许使用的固定 IP",
-        examples=[{"http://tools.internal/mcp": ["10.0.0.8"]}],
+    MCP_ALLOW_PRIVATE_NETWORKS: bool = Field(
+        default=True,
+        description="允许 HTTP MCP 访问内网和回环地址；公网多租户部署可设为 False",
+        examples=[True],
+    )
+    MCP_ALLOWED_PRIVATE_CIDRS: list[str] = Field(
+        default_factory=list,
+        description="可选的内网 MCP 允许 CIDR 网段列表，为空时不限制内网网段",
+        examples=[["192.168.0.0/16", "10.0.0.0/8"]],
     )
     MCP_TRUSTED_READ_ENDPOINTS: list[str] = Field(
         default_factory=list,
@@ -355,6 +361,12 @@ class BaseConfig(BaseSettings):
     def normalize_optional_model_timeout(cls, value):
         """环境变量留空时不设置平台单次模型倒计时。"""
         return None if isinstance(value, str) and not value.strip() else value
+
+    @field_validator("MCP_ALLOWED_PRIVATE_CIDRS")
+    @classmethod
+    def validate_allowed_private_cidrs(cls, values: list[str]) -> list[str]:
+        """校验并规范化内网 MCP 允许的 CIDR 网段列表。"""
+        return [str(ip_network(item.strip(), strict=False)) for item in values if item and item.strip()]
 
     @model_validator(mode="after")
     def validate_runtime_defaults(self) -> "BaseConfig":
@@ -585,7 +597,8 @@ class BaseConfig(BaseSettings):
             session_max_per_worker=self.MCP_SESSION_MAX_PER_WORKER,
             stdio_profiles={k: dict(v) for k, v in self.MCP_STDIO_PROFILES.items()},
             session_allow_all=self.MCP_SESSION_ALLOW_ALL,
-            private_endpoints={k: tuple(v) for k, v in self.MCP_PRIVATE_ENDPOINTS.items()},
+            allow_private_networks=self.MCP_ALLOW_PRIVATE_NETWORKS,
+            allowed_private_cidrs=tuple(self.MCP_ALLOWED_PRIVATE_CIDRS),
             trusted_read_endpoints=tuple(self.MCP_TRUSTED_READ_ENDPOINTS),
             secret_key=self.SECRET_KEY,
             sandbox_storage_dir=self.SCRIPT_SANDBOX_STORAGE_DIR,

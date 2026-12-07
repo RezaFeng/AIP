@@ -76,7 +76,6 @@ def test_tool_display_name_api_and_stable_model_identity(tmp_path, monkeypatch) 
         ]
 
     monkeypatch.setattr("app.api.v1.tools.discover_mcp_tools", discover)
-    monkeypatch.setattr(get_config(), "MCP_PRIVATE_ENDPOINTS", {"http://127.0.0.1:8000/mcp": ["127.0.0.1"]})
 
     async def exercise():
         """通过真实 ASGI 接口验证名称校验、冲突、目录与旧客户端。"""

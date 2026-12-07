@@ -4,7 +4,7 @@
 
 import asyncio
 import socket
-from ipaddress import ip_address
+from ipaddress import ip_address, ip_network
 from urllib.parse import urlsplit
 
 from app.core.settings import McpSettings
@@ -15,7 +15,7 @@ class McpEndpointDenied(ValueError):
 
 
 def resolve_mcp_endpoint(url: str, *, settings: McpSettings | None = None) -> str:
-    """解析实际端口并固定到公网地址，内网端点必须匹配管理员登记的 URL 和 IP。"""
+    """解析实际端口并固定到校验后的地址；内网默认放行，可按开关或 CIDR 网段收敛。"""
     try:
         parts = urlsplit(url)
         port = parts.port
@@ -38,16 +38,19 @@ def resolve_mcp_endpoint(url: str, *, settings: McpSettings | None = None) -> st
         raise ValueError("MCP 域名无法解析") from exc
     if not addresses:
         raise ValueError("MCP 域名无法解析")
-    approved = {ip_address(value) for value in (settings or McpSettings()).private_endpoints.get(url, [])}
+    active = settings if settings is not None else McpSettings()
+    allowed_networks = tuple(ip_network(cidr, strict=False) for cidr in active.allowed_private_cidrs)
     resolved = [ip_address(entry[4][0].split("%", 1)[0]) for entry in addresses]
     resolved = [getattr(address, "ipv4_mapped", None) or address for address in resolved]
     for address in resolved:
         if address.is_link_local or address.is_unspecified or address.is_multicast or (address.is_reserved and not address.is_loopback):
             raise McpEndpointDenied("MCP 地址解析到禁止访问的网络目标")
-        if not address.is_global and address not in approved:
-            raise McpEndpointDenied("MCP 内网端点须由管理员批准")
-        if approved and address not in approved:
-            raise McpEndpointDenied("MCP 端点解析地址与管理员登记不一致")
+        if not address.is_global:
+            if allowed_networks:
+                if not any(address in network for network in allowed_networks):
+                    raise McpEndpointDenied("MCP 内网地址不在部署允许的网段范围内")
+            elif not active.allow_private_networks:
+                raise McpEndpointDenied("MCP 内网访问未启用，请联系管理员配置允许网段")
     return str(resolved[0])
 
 
