@@ -5,8 +5,10 @@
 # USER 65534:65534  默认使用指定的非 root 用户和用户组
 
 FROM python:3.12-slim-bookworm
+ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple
 COPY sandbox/requirements.txt /opt/sandbox/requirements.txt
-RUN python -m pip install --no-cache-dir -r /opt/sandbox/requirements.txt
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python -m pip install -i "${PIP_INDEX_URL}" -r /opt/sandbox/requirements.txt
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 USER 65534:65534

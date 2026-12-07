@@ -41,9 +41,10 @@ COPY sandbox/matplotlibrc /opt/code-sandbox/matplotlibrc
 COPY sandbox/soe_fonts.py /opt/code-sandbox/soe_fonts.py
 COPY sandbox/code_interpreter_entrypoint.sh /opt/code-interpreter/code-interpreter.sh
 
-ARG PIP_INDEX_URL=https://pypi.org/simple
+ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple
 
-RUN python -m pip install --no-cache-dir -i "${PIP_INDEX_URL}" -r /opt/code-sandbox/code_requirements.txt && \
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python -m pip install -i "${PIP_INDEX_URL}" -r /opt/code-sandbox/code_requirements.txt && \
     python -m ipykernel install --sys-prefix --name python --display-name "Python" && \
     groupadd --gid 10001 ypoint && \
     useradd --uid 10001 --gid 10001 --no-create-home ypoint && \

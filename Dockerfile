@@ -18,8 +18,9 @@ FROM ${DOCKER_CLI_IMAGE} AS docker-cli
 # --no-install-project：当前项目按源码运行，这里只安装它需要的依赖。
 # type=cache：复用下载缓存，加快后续构建
 FROM ${PYTHON_IMAGE} AS dependencies
+ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple
 COPY --from=uv /uv /usr/local/bin/uv
-ENV UV_LINK_MODE=copy UV_COMPILE_BYTECODE=1 UV_PYTHON_DOWNLOADS=never
+ENV UV_LINK_MODE=copy UV_COMPILE_BYTECODE=1 UV_PYTHON_DOWNLOADS=never UV_DEFAULT_INDEX=${PIP_INDEX_URL}
 WORKDIR /app
 COPY pyproject.toml uv.lock README.md ./
 RUN --mount=type=cache,target=/root/.cache/uv uv sync --locked --no-dev --no-install-project
