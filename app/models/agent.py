@@ -6,10 +6,10 @@ from decimal import Decimal
 from sqlalchemy import Boolean, Integer, JSON, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.core.config import get_config
 from app.core.enums.knowledge import KnowledgeAnswerMode
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.tool import BuiltinCapability
+from app.core.settings import RunRuntimeSettings
 from app.models.base import CustomBaseModel, ShanghaiDateTime, shanghai_now
 
 class AgentConfig(CustomBaseModel):
@@ -33,7 +33,7 @@ class AgentConfig(CustomBaseModel):
     max_output_tokens: Mapped[int | None] = mapped_column(
         Integer().evaluates_none(),
         nullable=True,
-        default=lambda: get_config().AGENT_DEFAULT_MAX_OUTPUT_TOKENS,
+        default=RunRuntimeSettings().agent_default_max_output_tokens,
         comment="单次最大输出 Token 数，空值跟随供应商",
     )
     knowledge_mode: Mapped[str] = mapped_column(
@@ -53,13 +53,13 @@ class AgentConfig(CustomBaseModel):
     model_timeout_seconds: Mapped[int | None] = mapped_column(
         Integer().evaluates_none(),
         nullable=True,
-        default=lambda: get_config().AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS,
+        default=RunRuntimeSettings().agent_default_model_timeout_seconds,
         comment="单次模型生成超时秒数，空值不设置平台倒计时",
     )
     tool_timeout_seconds: Mapped[int] = mapped_column(
         Integer,
         nullable=False,
-        default=lambda: get_config().AGENT_DEFAULT_TOOL_TIMEOUT_SECONDS,
+        default=RunRuntimeSettings().agent_default_tool_timeout_seconds,
         comment="单次工具执行超时秒数",
     )
     max_model_calls: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="每轮模型调用次数上限")

@@ -160,10 +160,9 @@ class RunDiagnosticReason(StrEnum):
 
 
 class InterruptKind(StrEnum):
-    """运行中断类型。"""
-
     TOOL_APPROVAL = "tool_approval"
     USER_QUESTION = "user_question"
+    DELEGATION = "delegation"
 
 
 class InterruptState(StrEnum):

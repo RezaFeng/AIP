@@ -849,12 +849,15 @@ async def complete_run(
                 ),
             )
         await db.flush()
+    if completed.session_id and checkpoint_id:
+        session = await db.get(AgentSession, completed.session_id)
+        if session is not None and session.thread_id == completed.thread_id:
+            session.committed_checkpoint_id = checkpoint_id
     await _append_delivery(db, completed, final_text)
     return completed
 
 
 async def complete_expired_run(db: AsyncSession, run_id: str, *, checkpoint_id: str, final_text: str) -> AgentRun:
-    """仅凭已结束且归属明确的检查点，原子补写过期运行的最终回答。"""
     if not checkpoint_id or not final_text.strip() or len(final_text) > 262144:
         raise ValueError("无效的补偿检查点或最终回答")
     run = await db.get(AgentRun, run_id)
@@ -862,13 +865,16 @@ async def complete_expired_run(db: AsyncSession, run_id: str, *, checkpoint_id: 
         raise RunNotFoundError("运行不存在")
     completed = await transition_run_state(db, run, RunState.COMPLETED, now=shanghai_now(naive=True), checkpoint_id=checkpoint_id, require_expired_lease=True)
     db.add(AgentRunMessage(run_id=run_id, owner_id=run.owner_id, role=MessageRole.ASSISTANT, content=final_text))
+    if completed.session_id:
+        session = await db.get(AgentSession, completed.session_id)
+        if session is not None and session.thread_id == completed.thread_id:
+            session.committed_checkpoint_id = checkpoint_id
     await db.flush()
     await _append_delivery(db, completed, final_text)
     return completed
 
 
 async def fail_run(db: AsyncSession, run_id: str, lease_token: str, failure_code: str, *, checkpoint_id: str | None = None) -> AgentRun:
-    """由持有租约的执行器记录分类故障，不保存原始异常信息。"""
     if failure_code not in {
         *RunModelFailureReason,
         "checkpoint_error",
@@ -876,7 +882,6 @@ async def fail_run(db: AsyncSession, run_id: str, lease_token: str, failure_code
         "runtime_error",
         "attachment_unavailable",
         "context_window_exceeded",
-        "artifact_required",
         *RunRuntimeFailureReason,
         "lease_monitor_error",
         "agent_access_revoked",

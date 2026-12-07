@@ -6,10 +6,10 @@ from decimal import Decimal
 from sqlalchemy import BigInteger, Boolean, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.core.config import get_config
 from app.core.enums.knowledge import KnowledgeAnswerMode
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.run import InterruptKind, InterruptState
+from app.core.settings import RunRuntimeSettings
 from app.models.base import CustomBaseModel, ShanghaiDateTime
 
 class AgentRun(CustomBaseModel):
@@ -65,13 +65,13 @@ class AgentRun(CustomBaseModel):
     model_timeout_seconds: Mapped[int | None] = mapped_column(
         Integer().evaluates_none(),
         nullable=True,
-        default=lambda: get_config().AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS,
+        default=RunRuntimeSettings().agent_default_model_timeout_seconds,
         comment="单次模型生成超时秒数，空值不设置平台倒计时",
     )
     tool_timeout_seconds: Mapped[int] = mapped_column(
         Integer,
         nullable=False,
-        default=lambda: get_config().AGENT_DEFAULT_TOOL_TIMEOUT_SECONDS,
+        default=RunRuntimeSettings().agent_default_tool_timeout_seconds,
         comment="单次工具执行超时秒数",
     )
     max_queue_wait_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="排队等待最长秒数")
