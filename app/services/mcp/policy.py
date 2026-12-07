@@ -15,10 +15,10 @@ from app.core.enums.tool import (
 )
 from app.core.settings import McpSettings
 from app.models.base import shanghai_now
-from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
+from app.models.mcp import McpConnection, McpConnectionShare, McpConnectionTool, RunMcpTool
 from app.models.run import AgentRun
 from app.models.tool import UserTool, UserToolVersion
-from app.services.mcp.access import can_access_script_tool
+from app.services.mcp.access import can_access_script_tool, can_borrow_connection_credentials, inspect_connection_validity
 from app.services.runtime.manager import request_cancel
 
 
@@ -160,24 +160,34 @@ def mcp_tool_callability(
     tool: McpConnectionTool,
     actor_id: int,
     *,
+    share: McpConnectionShare | None = None,
     binding_approval_mode: str = ToolApprovalMode.INHERIT,
     require_all: bool = False,
     settings: McpSettings | None = None,
 ) -> dict:
-    if connection.is_deleted not in (0, None) or connection.status not in (1, None) or not connection.enabled:
+    invalidity = inspect_connection_validity(connection)
+    if invalidity is not None:
         return {
             "status": ToolCallability.BLOCKED,
-            "reason": ToolBlockReason.DISABLED,
-            "message": "MCP 连接已停用",
-            "action": "请所有者启用连接",
+            "reason": invalidity.reason,
+            "message": invalidity.message,
+            "action": invalidity.action,
             "policy": None,
         }
-    if tool.is_deleted not in (0, None) or not tool.enabled:
+    if tool.is_deleted != 0 or not tool.enabled:
         return {
             "status": ToolCallability.BLOCKED,
             "reason": ToolBlockReason.DISABLED,
             "message": "工具已下线或停用",
             "action": "请重新同步连接工具",
+            "policy": None,
+        }
+    if not can_borrow_connection_credentials(connection, share, actor_id):
+        return {
+            "status": ToolCallability.BLOCKED,
+            "reason": ToolBlockReason.CREDENTIALS_NOT_SHARED,
+            "message": "未授权借用连接凭据",
+            "action": "请所有者在连接共享中授予凭据借用权限",
             "policy": None,
         }
     policy = mcp_approval_policy(

@@ -4,11 +4,12 @@ from pathlib import Path
 
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.enums.tool import ToolApprovalMode, ToolCallability, ToolEffect, ToolKind
+from app.core.enums.mcp import McpSelectionMode
+from app.core.enums.tool import ToolApprovalMode, ToolBlockReason, ToolCallability, ToolEffect, ToolKind
 from app.core.settings import McpSettings
 from app.models.auth import Admin
 from app.models.base import Base
-from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
+from app.models.mcp import McpConnection, McpConnectionShare, McpConnectionTool, RunMcpTool
 from app.models.run import AgentRun
 from app.models.tool import UserTool, UserToolVersion
 from app.services.mcp.policy import cancel_tightened_mcp_runs, mcp_approval_policy, mcp_tool_callability, script_tool_callability
@@ -26,7 +27,15 @@ async def _db(path: Path):
         await engine.dispose()
 
 
-def _conn(*, owner_id: int = 1, approval_mode: str = ToolApprovalMode.WRITES, enabled: bool = True, encrypted_credentials: str | None = None) -> McpConnection:
+def _conn(
+    *,
+    owner_id: int = 1,
+    approval_mode: str = ToolApprovalMode.WRITES,
+    enabled: bool = True,
+    encrypted_credentials: str | None = None,
+    is_deleted: int = 0,
+    status: int = 1,
+) -> McpConnection:
     return McpConnection(
         id=1,
         owner_id=owner_id,
@@ -37,10 +46,12 @@ def _conn(*, owner_id: int = 1, approval_mode: str = ToolApprovalMode.WRITES, en
         enabled=enabled,
         approval_mode=approval_mode,
         share_credentials=False,
+        is_deleted=is_deleted,
+        status=status,
     )
 
 
-def _tool(*, effect: str = ToolEffect.WRITE, enabled: bool = True) -> McpConnectionTool:
+def _tool(*, effect: str = ToolEffect.WRITE, enabled: bool = True, is_deleted: int = 0, status: int = 1) -> McpConnectionTool:
     return McpConnectionTool(
         id=1,
         connection_id=1,
@@ -50,6 +61,8 @@ def _tool(*, effect: str = ToolEffect.WRITE, enabled: bool = True) -> McpConnect
         annotations={"readOnlyHint": effect == ToolEffect.READ},
         effect=effect,
         enabled=enabled,
+        is_deleted=is_deleted,
+        status=status,
     )
 
 
@@ -94,6 +107,35 @@ def test_mcp_and_script_callability_checks() -> None:
     disabled_conn = _conn(enabled=False)
     blocked = mcp_tool_callability(disabled_conn, _tool(effect=ToolEffect.READ), 1, settings=settings)
     assert blocked["status"] == ToolCallability.BLOCKED
+    assert blocked["reason"] == ToolBlockReason.CONNECTION_DISABLED
+
+    deleted_conn = _conn(is_deleted=1)
+    unavailable = mcp_tool_callability(deleted_conn, _tool(effect=ToolEffect.READ), 1, settings=settings)
+    assert unavailable["status"] == ToolCallability.BLOCKED
+    assert unavailable["reason"] == ToolBlockReason.CONNECTION_UNAVAILABLE
+
+    disabled_tool = mcp_tool_callability(_conn(), _tool(effect=ToolEffect.READ, enabled=False), 1, settings=settings)
+    assert disabled_tool["status"] == ToolCallability.BLOCKED
+    assert disabled_tool["reason"] == ToolBlockReason.DISABLED
+
+    cred_conn = _conn(encrypted_credentials="enc-secret", approval_mode=ToolApprovalMode.WRITES)
+    unshared_creds = mcp_tool_callability(cred_conn, _tool(effect=ToolEffect.READ), 2, settings=settings)
+    assert unshared_creds["status"] == ToolCallability.BLOCKED
+    assert unshared_creds["reason"] == ToolBlockReason.CREDENTIALS_NOT_SHARED
+
+    share_with_creds = McpConnectionShare(
+        connection_id=1,
+        user_id=2,
+        version=1,
+        selection_mode=McpSelectionMode.ALL,
+        allowed_tool_names=[],
+        allow_credentials=True,
+        is_deleted=0,
+        status=1,
+    )
+    shared_allowed = mcp_tool_callability(cred_conn, _tool(effect=ToolEffect.READ), 2, share=share_with_creds, settings=settings)
+    assert shared_allowed["status"] == ToolCallability.APPROVAL_REQUIRED
+    assert shared_allowed["reason"] is None
 
     active_conn = _conn(approval_mode=ToolApprovalMode.NEVER)
     direct = mcp_tool_callability(active_conn, _tool(effect=ToolEffect.WRITE), 1, settings=settings)

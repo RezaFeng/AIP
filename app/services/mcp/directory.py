@@ -50,7 +50,7 @@ async def connection_directory(db: AsyncSession, actor_id: int, *, settings: Mcp
         tools = []
         for tool in visible_tools:
             serialized = serialize_connection_tool(tool)
-            serialized["callability"] = mcp_tool_callability(item, tool, actor_id, settings=settings)
+            serialized["callability"] = mcp_tool_callability(item, tool, actor_id, share=share, settings=settings)
             tools.append(serialized)
         result.append(
             {
