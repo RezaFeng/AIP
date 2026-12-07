@@ -1,5 +1,6 @@
 import asyncio
 import json
+import secrets
 import shlex
 import time
 from contextlib import suppress
@@ -355,6 +356,7 @@ class OpenSandboxProvider:
             env={
                 "JUPYTER_HOST": "http://127.0.0.1:44771",
                 "JUPYTER_PORT": "44771",
+                "JUPYTER_TOKEN": secrets.token_hex(16),
                 "TMPDIR": "/tmp",
                 "MPLCONFIGDIR": "/tmp/matplotlib",
             },
@@ -381,6 +383,7 @@ class OpenSandboxProvider:
     async def create_session_sandbox(self, *, scope_key: str, ttl_seconds: int) -> OpenSandboxInstance:
         timeout = timedelta(seconds=max(120, ttl_seconds))
         pool = await self._ensure_pool()
+        sandbox: Sandbox | None = None
         try:
             if pool is not None:
                 sandbox = await pool.acquire(
@@ -408,6 +411,11 @@ class OpenSandboxProvider:
             )
             return OpenSandboxInstance(sandbox, interpreter, context)
         except Exception as exc:
+            if sandbox is not None:
+                with suppress(Exception):
+                    await sandbox.kill()
+                with suppress(Exception):
+                    await sandbox.close()
             raise SandboxConfigurationError(f"独立 OpenSandbox 会话沙箱创建失败：{exc}") from None
 
     async def connect_session_sandbox(self, sandbox_id: str, *, context_id: str | None) -> OpenSandboxInstance | None:
