@@ -8,11 +8,10 @@ const browser = await chromium.launch({ headless: true, ...(process.env.CHROME_P
 
 async function fixture(page, options = {}) {
   const now = new Date().toISOString();
-  let run = { id: "run-approval", session_id: "session-a", agent_id: 11, state: options.live ? "running" : "waiting_for_approval", failure_code: null, create_time: now, update_time: now };
-  let approval = { id: "approval-1", run_id: run.id, state: options.expired ? "expired" : "pending", actions: [{ name: "user_tool_22_mcp_docs_query", arguments_hash: "a".repeat(64), action_id: "action-one", preview: { order_id: "order-7", quantity: 2 }, resource_name: null }], expires_at: options.expired || options.deadline ? new Date(Date.now() + 3600000).toISOString() : null, decided_at: null };
-  if (options.mixed) approval.actions.push({ name: "delete_orders", arguments_hash: "b".repeat(64), action_id: "action-two", preview: { order_id: "order-8" } });
+  let run = { id: "run-approval", session_id: "session-a", agent_id: 11, state: options.live ? "running" : "interrupted", failure_code: null, create_time: now, update_time: now };
+  let approval = { id: "approval-1", run_id: run.id, kind: "tool_approval", state: options.expired ? "expired" : "pending", payload: { actions: [{ name: "user_tool_22_mcp_docs_query", arguments_hash: "a".repeat(64), action_id: "action-one", preview: { order_id: "order-7", quantity: 2 }, resource_name: null }] }, resolution: null, allowed_scopes: options.scopes || ["once"], expires_at: options.expired || options.deadline ? new Date(Date.now() + 3600000).toISOString() : null, resolved_at: null };
+  if (options.mixed) approval.payload.actions.push({ name: "delete_orders", arguments_hash: "b".repeat(64), action_id: "action-two", preview: { order_id: "order-8" } });
   let policy = { mode: "ask", version: 1, tools: [], allow_all_available: true, force_approval: false };
-  if (options.scopes) approval.allowed_scopes = options.scopes;
   const calls = [];
   let releaseDecision;
   const decisionGate = options.hold ? new Promise(resolve => { releaseDecision = resolve; }) : Promise.resolve();
@@ -53,7 +52,7 @@ async function fixture(page, options = {}) {
     else if (path.endsWith("/runs")) data = { items: [run], total: 1, page: 1, page_size: 20 };
     else if (path.endsWith("/snapshot")) data = { run, events: [], next_after: 0, latest_sequence: 0, has_more: false };
     else if (path.endsWith("/stream-ticket")) data = { expires_in: 300 };
-    else if (path.endsWith("/approval") && method === "GET") {
+    else if (path.endsWith("/interrupt") && method === "GET") {
       if (loadFailures > 0) { loadFailures--; status = 503; }
       else data = approval;
     } else if (path.endsWith("/ag-ui") && method === "POST") {
@@ -69,7 +68,7 @@ async function fixture(page, options = {}) {
           policy = { ...policy, mode: body.resume[0].payload.scope === "all" ? "allow_all" : "allow_tools", version: policy.version + 1,
             tools: [{ tool_id: 22, tool_version: 1, name: "浏览器点击" }] };
         }
-        approval = { ...approval, state: decision === "approve" ? "approved" : ["reject_continue", "resolve"].includes(decision) ? "resolved" : "rejected", decision, decided_at: now };
+        approval = { ...approval, state: "resolved", resolution: { decision }, resolved_at: now };
         if (["reject", "stop"].includes(decision)) run = { ...run, state: "cancelled", failure_code: "approval_rejected" };
         return agUiPost(route, run);
       }
@@ -88,7 +87,7 @@ async function fixture(page, options = {}) {
     recoverLoad: () => { loadFailures = 0; },
     async transition(state, nextApproval = false) {
       run = { ...run, state };
-      if (nextApproval) approval = { ...approval, id: "approval-2", state: "pending", decided_at: null };
+      if (nextApproval) approval = { ...approval, id: "approval-2", state: "pending", resolution: null, resolved_at: null };
       await page.waitForFunction(() => window.approvalStreams.some(stream => !stream.closed));
       await page.evaluate(state => {
         window.approvalSequence = (window.approvalSequence || 0) + 1;
@@ -108,7 +107,7 @@ try {
     const page = await browser.newPage({ viewport: { width, height: 900 } });
     const state = await fixture(page, { hold: true });
     const approve = page.getByRole("button", { name: "同意执行", exact: true });
-    await page.getByText("等待审批", { exact: true }).first().waitFor();
+    await page.getByText("等待确认", { exact: true }).first().waitFor();
     await approve.waitFor();
     await page.getByText("等待你的决定，不设审批时限", { exact: true }).waitFor();
     assert.equal(await page.getByText("审批截止：", { exact: false }).count(), 0);
@@ -127,7 +126,7 @@ try {
     assert.deepEqual(state.calls.find(call => call.path.endsWith("/ag-ui")).body.resume[0], { interruptId: "approval-1", status: "resolved", payload: { decision: "approve" } });
     await state.transition("running");
     await page.getByRole("region", { name: "工具审批" }).waitFor({ state: "hidden" });
-    await state.transition("waiting_for_approval", true);
+    await state.transition("interrupted", true);
     await approve.waitFor();
     await page.getByRole("button", { name: "停止整个任务", exact: true }).click();
     await page.getByText("已取消", { exact: true }).first().waitFor();
@@ -168,7 +167,7 @@ try {
     const page = await browser.newPage();
     const state = await fixture(page, { live: true });
     assert.equal(await page.getByRole("button", { name: "同意执行", exact: true }).count(), 0);
-    await state.transition("waiting_for_approval");
+    await state.transition("interrupted");
     await page.getByRole("button", { name: "同意执行", exact: true }).waitFor();
     assert.equal(state.calls.filter(call => call.path.endsWith("/ag-ui")).length, 0);
     await page.close();

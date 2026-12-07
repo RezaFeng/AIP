@@ -397,13 +397,13 @@ export const testUserTool = (id: number, args: Record<string, unknown>): Promise
 export type McpConnection = {
   auth_type?: "none" | "bearer" | "api_key"; api_key_header?: string | null; header_names?: string[]; sensitive_header_names?: string[]; has_auth_key?: boolean; config_revoked_through?: number;
   id: number; name: string; version: number; transport: "streamable_http" | "stdio";
-  url: string | null; stdio_profile: string | null; args: string[]; enabled: boolean;
+  url: string | null; stdio_profile: string | null; args: string[]; enabled: boolean; stateful?: boolean;
   has_credentials: boolean; share_credentials: boolean; credentials_revoked_through: number; approval_mode?: Exclude<ToolApprovalMode, "inherit">;
 };
 export type McpConnectionDraft = {
   auth_type?: "none" | "bearer" | "api_key"; api_key?: string; api_key_header?: string; headers?: Record<string, string>; sensitive_headers?: Record<string, string | null>;
   name: string; transport: "streamable_http" | "stdio"; url?: string; stdio_profile?: string;
-  args?: string[]; env?: Record<string, string>; bearer_token?: string; share_credentials: boolean; enabled: boolean; approval_mode?: Exclude<ToolApprovalMode, "inherit">;
+  args?: string[]; env?: Record<string, string>; bearer_token?: string; share_credentials: boolean; enabled: boolean; stateful?: boolean; approval_mode?: Exclude<ToolApprovalMode, "inherit">;
 };
 export const listMcpConnections = (): Promise<McpConnection[]> => request("/mcp-connections");
 export const listMcpStdioProfiles = (): Promise<{ name: string; env_keys: string[] }[]> => request("/mcp-connections/stdio-profiles");
@@ -574,7 +574,7 @@ export type RunDiagnostics = {
   phase_started_at: string | null;
   queue_wait_ms: number | null;
 };
-export type SessionRun = { context_budget?: ContextBudget | null; task_list?: TaskListSnapshot | null; publish_answer_artifact?: boolean; agent_knowledge_mode?: KnowledgeAnswerMode; reported_total_tokens?: number; model_id?: number | null; id: string; session_id: string | null; agent_id: number | null; state: string; failure_code: string | null; create_time: string; update_time: string;
+export type SessionRun = { context_budget?: ContextBudget | null; task_list?: TaskListSnapshot | null; agent_builtin_capabilities?: BuiltinCapability[]; publish_answer_artifact?: boolean; agent_knowledge_mode?: KnowledgeAnswerMode; reported_total_tokens?: number; model_id?: number | null; id: string; session_id: string | null; agent_id: number | null; state: string; failure_code: string | null; create_time: string; update_time: string;
   event_seq?: number; diagnostics?: RunDiagnostics; estimated_cost?: string; cost_currency?: string | null;
   prompt_version?: number | null; model_call_count?: number; max_model_calls?: number | null;
   tool_call_count?: number; max_tool_calls?: number | null; max_total_tokens?: number | null;

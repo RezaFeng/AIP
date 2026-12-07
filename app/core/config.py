@@ -576,6 +576,7 @@ class BaseConfig(BaseSettings):
             nofile_limit=self.CODE_SANDBOX_NOFILE_LIMIT,
             max_input_bytes=self.CODE_SANDBOX_MAX_INPUT_BYTES,
             storage_dir=self.SCRIPT_SANDBOX_STORAGE_DIR,
+            dependency_storage_dir=self.SCRIPT_DEPENDENCY_STORAGE_DIR,
         )
 
     def to_mcp_settings(self) -> McpSettings:
@@ -602,6 +603,7 @@ class BaseConfig(BaseSettings):
             trusted_read_endpoints=tuple(self.MCP_TRUSTED_READ_ENDPOINTS),
             secret_key=self.SECRET_KEY,
             sandbox_storage_dir=self.SCRIPT_SANDBOX_STORAGE_DIR,
+            dependency_storage_dir=self.SCRIPT_DEPENDENCY_STORAGE_DIR,
         )
 
     def to_knowledge_settings(self) -> KnowledgeSettings:

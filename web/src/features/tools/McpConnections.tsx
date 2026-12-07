@@ -11,8 +11,8 @@ import { EnabledStatus } from "@/components/ResourcePage";
 import "@/styles/mcp-connections.css";
 
 type Draft = { item: McpConnection | null; name: string; transport: "streamable_http" | "stdio"; url: string; profile: string;
-  args: string; env: string; token: string; shared: boolean; enabled: boolean; clear: boolean; authType: "none" | "bearer" | "api_key"; keyHeader: string; headers: string; secrets: string; approvalMode: "writes" | "always" | "never" };
-const blank = (): Draft => ({ item: null, name: "", transport: "streamable_http", url: "", profile: "", args: "[]", env: "{}", token: "", shared: false, enabled: true, clear: false, authType: "bearer", keyHeader: "X-API-Key", headers: "", secrets: "{}", approvalMode: "writes" });
+  args: string; env: string; token: string; shared: boolean; enabled: boolean; stateful: boolean; clear: boolean; authType: "none" | "bearer" | "api_key"; keyHeader: string; headers: string; secrets: string; approvalMode: "writes" | "always" | "never" };
+const blank = (): Draft => ({ item: null, name: "", transport: "streamable_http", url: "", profile: "", args: "[]", env: "{}", token: "", shared: false, enabled: true, stateful: false, clear: false, authType: "bearer", keyHeader: "X-API-Key", headers: "", secrets: "{}", approvalMode: "writes" });
 const errorText = (error: unknown) => error instanceof Error ? error.message : "操作失败";
 
 type Props = {
@@ -42,7 +42,7 @@ export default function McpConnections({ userId, tools, catalogLoading, catalogE
     setSaving(true); setSaveError("");
     try {
       if (!draft.name.trim()) throw new Error("请填写连接名称");
-      const body: McpConnectionDraft = { name: draft.name.trim(), transport: draft.transport, enabled: draft.enabled, share_credentials: draft.shared, approval_mode: draft.approvalMode };
+      const body: McpConnectionDraft = { name: draft.name.trim(), transport: draft.transport, enabled: draft.enabled, stateful: draft.stateful, share_credentials: draft.shared, approval_mode: draft.approvalMode };
       if (draft.transport === "streamable_http") {
         body.url = draft.url.trim();
         body.auth_type = draft.authType;
@@ -69,7 +69,7 @@ export default function McpConnections({ userId, tools, catalogLoading, catalogE
   }
   function edit(item: McpConnection) {
     setSaveError(""); setDraft({ item, name: item.name, transport: item.transport, url: item.url || "", profile: item.stdio_profile || "",
-      args: JSON.stringify(item.args, null, 2), env: "{}", token: "", shared: item.share_credentials, enabled: item.enabled, clear: false, authType: item.auth_type || (item.has_credentials ? "bearer" : "none"), keyHeader: item.api_key_header || "X-API-Key", headers: "", secrets: "{}", approvalMode: item.approval_mode || "writes" });
+      args: JSON.stringify(item.args, null, 2), env: "{}", token: "", shared: item.share_credentials, enabled: item.enabled, stateful: Boolean(item.stateful), clear: false, authType: item.auth_type || (item.has_credentials ? "bearer" : "none"), keyHeader: item.api_key_header || "X-API-Key", headers: "", secrets: "{}", approvalMode: item.approval_mode || "writes" });
   }
   return <section className="resource-surface mcp-directory" aria-label="MCP 连接管理" aria-busy={loading}>
       <Space direction="vertical" size={16} style={{ width: "100%" }}>
@@ -91,6 +91,7 @@ export default function McpConnections({ userId, tools, catalogLoading, catalogE
               <div><h2>{item.name}</h2><p>{item.url || item.stdio_profile}</p></div>
             </div>
             <Space wrap size="small"><Tag>{item.transport === "stdio" ? "stdio" : "Streamable HTTP"}</Tag>
+              {item.stateful && <Tag>有状态会话</Tag>}
               <Tag>v{item.version}</Tag><EnabledStatus enabled={item.enabled} /></Space>
           </header>
           <Space wrap className="mcp-row-actions"><Button onClick={() => edit(item)}>编辑连接</Button><McpConnectionShares connection={item} />
@@ -163,6 +164,7 @@ export default function McpConnections({ userId, tools, catalogLoading, catalogE
         <label>默认审批策略<Select aria-label="连接默认审批策略" style={{ width: "100%" }} value={draft.approvalMode}
           onChange={approvalMode => update({ approvalMode })} options={[{ value: "writes", label: "写入和未知操作需审批（默认）" }, { value: "always", label: "每次调用均审批" }, { value: "never", label: "无需审批（强制约束除外）" }]} /></label>
         <Typography.Text type="secondary">审批以工具覆盖或连接默认配置为准，幂等契约仅用于恢复。部署、本轮要求及他人使用可强制审批；收紧策略会停止原先免审批的相关运行。</Typography.Text>
+        <label className="resource-switch-row">会话内保持服务端状态<Switch aria-label="MCP 有状态会话" checked={draft.stateful} onChange={stateful => update({ stateful })} /></label>
         <label className="resource-switch-row">允许公开工具使用连接凭据<Switch aria-label="共享 MCP 连接凭据" checked={draft.shared} onChange={shared => update({ shared })} /></label>
         <label className="resource-switch-row">启用连接<Switch aria-label="启用 MCP 连接" checked={draft.enabled} onChange={enabled => update({ enabled })} /></label>
       </Space>}

@@ -7,6 +7,7 @@ import MessageFiles from "@/components/MessageFiles";
 import RunCalls from "@/components/RunCalls";
 import RunMemoryEvidence from "@/components/RunMemoryEvidence";
 import RunMetrics from "@/components/RunMetrics";
+import RunTaskList from "@/components/RunTaskList";
 import RunToolResults from "@/components/RunToolResults";
 import { useResourceQuery } from "@/hooks/useResourceQuery";
 import RunKnowledgeEvidence from "@/features/knowledge/RunKnowledgeEvidence";
@@ -124,7 +125,9 @@ export default function RunTraceDetails({ node, run, active }: {
     {node.detail && <code className="trace-id">{node.detail}</code>}
     {node.type === "run" && <>
       <RunMetrics run={run} active={active} />
+      {run.task_list?.items?.length ? <RunTaskList taskList={run.task_list} active={active} defaultExpanded /> : null}
       <dl className="trace-detail-fields">
+        {run.agent_builtin_capabilities?.length ? <><dt>内置能力</dt><dd>{run.agent_builtin_capabilities.map(item => item === "code_execution" ? "代码执行（execute_python）" : item).join("、")}</dd></> : null}
         {run.max_model_calls != null && <><dt>模型调用上限</dt><dd>{run.max_model_calls}</dd></>}
         {run.max_tool_calls != null && <><dt>工具调用上限</dt><dd>{run.max_tool_calls}</dd></>}
         {run.max_total_tokens != null && <><dt>Token 上限</dt><dd>{run.max_total_tokens.toLocaleString("zh-CN")}</dd></>}

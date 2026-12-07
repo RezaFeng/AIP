@@ -13,6 +13,26 @@ import "@/styles/skill-workspace.css";
 const textPath = (path: string) => /\.(md|txt|py|sh|json|ya?ml|csv)$/i.test(path);
 const errorText = (failure: unknown) => failure instanceof Error ? failure.message : "操作失败，请重试";
 const configExample = JSON.stringify({ templates: { "assets/templates/report.docx": "assets/schemas/report.schema.json" }, scripts: {}, required_tools: [] }, null, 2);
+function parseAllowedTools(markdown: string): string[] {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(markdown);
+  if (!match) return [];
+  const lines = match[1].split(/\r?\n/);
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index];
+    const header = /^allowed[-_]tools\s*:\s*(.*)$/i.exec(line);
+    if (!header) continue;
+    const inline = header[1].trim().replace(/^\[|\]$/g, "");
+    if (inline) return inline.split(/[\s,]+/).map((item) => item.replace(/^['"]|['"]$/g, "")).filter(Boolean);
+    const items: string[] = [];
+    for (let cursor = index + 1; cursor < lines.length; cursor++) {
+      const item = /^\s*-\s+(.+)$/.exec(lines[cursor]);
+      if (!item) break;
+      items.push(item[1].trim().replace(/^['"]|['"]$/g, ""));
+    }
+    return items.filter(Boolean);
+  }
+  return [];
+}
 function treeOf(files: SkillFile[]): DataNode[] {
   const root: DataNode[] = [];
   for (const file of files) {
@@ -49,6 +69,7 @@ function SkillEditor({ id }: { id: number }) {
   const [report, setReport] = useState<SkillValidation | null>(null); const [configText, setConfigText] = useState("");
   const [newPath, setNewPath] = useState(""); const [pathDialog, setPathDialog] = useState<"new" | "rename" | null>(null);
   const [scriptPath, setScriptPath] = useState<string>(); const [argumentsText, setArgumentsText] = useState("{}"); const [testResult, setTestResult] = useState("");
+  const [skillMarkdown, setSkillMarkdown] = useState("");
   const [compare, setCompare] = useState<{ version: number; content: string } | null>(null);
   const fileInput = useRef<HTMLInputElement>(null); const directoryInput = useRef<HTMLInputElement>(null); const zipInput = useRef<HTMLInputElement>(null);
   const [uploadDir, setUploadDir] = useState("references");
@@ -96,6 +117,14 @@ function SkillEditor({ id }: { id: number }) {
       : previewSkillFile(id, path, version).then((result) => { if (active) setPreview(result); })).catch((failure) => { if (active) setFileError(errorText(failure)); }).finally(() => { if (active) setFileLoading(false); });
     return () => { active = false; if (image) URL.revokeObjectURL(image); };
   }, [id, path, version, draft?.revision, isText, selected?.sha256]);
+  useEffect(() => {
+    let active = true;
+    const hasEntry = files.some((item) => item.path === "SKILL.md");
+    if (!hasEntry) { setSkillMarkdown(""); return; }
+    void readSkillFile(id, "SKILL.md", version).then((blob) => blob.text()).then((text) => { if (active) setSkillMarkdown(text); }).catch(() => { if (active) setSkillMarkdown(""); });
+    return () => { active = false; };
+  }, [id, version, draft?.revision, files.some((item) => item.path === "SKILL.md")]);
+  const allowedTools = useMemo(() => parseAllowedTools(version === undefined && "SKILL.md" in edits ? edits["SKILL.md"] : skillMarkdown), [version, edits, skillMarkdown]);
   async function perform(action: () => Promise<void>) {
     if (busy) return; setBusy(true); setError("");
     try { await action(); } catch (failure) { setError(errorText(failure)); } finally { setBusy(false); }
@@ -210,8 +239,9 @@ function SkillEditor({ id }: { id: number }) {
         {editable ? <><Input.TextArea aria-label="Skill 执行配置" className="skill-config-editor" rows={16} disabled={busy} value={edits["y-point.yaml"] ?? configText} placeholder={configExample} onChange={(event) => { const value = event.target.value; setConfigText(value); setEdits((current) => ({ ...current, "y-point.yaml": value })); setReport(null); }} />
           <Space wrap><Button disabled={busy} onClick={() => { if (configText) return; setConfigText(configExample); setEdits((current) => ({ ...current, "y-point.yaml": configExample })); }}>填入模板关联示例</Button><Button type="primary" disabled={busy} onClick={() => void perform(async () => { await validate(); })}>保存配置并校验</Button></Space></> : <p>请在文件工作区查看 y-point.yaml。</p>}
         <div className="skill-contracts">{Object.entries(report?.config.templates || {}).map(([template, schema]) => <div key={template}><Tag color="purple">模板</Tag><Button type="link" onClick={() => { setPath(template); setTab("files"); }}>{template}</Button><span>字段契约：{schema}</span></div>)}
-          {(report?.config.required_tools || []).map((name) => <Tag key={name} color="blue">必需工具：{name}</Tag>)}</div>
-        <Alert type="info" showIcon message="外部工具需在 Agent 中显式关联" description="脚本只读挂载此包、默认无网络，执行能力与批准规则复用 Tool；脚本返回 JSON，文档产物交给模板生成工具。" />
+          {(report?.config.required_tools || []).map((name) => <Tag key={name} color="blue">必需工具：{name}</Tag>)}
+          {allowedTools.map((name) => <Tag key={`allowed:${name}`} color="geekblue">allowed-tools：{name}</Tag>)}</div>
+        <Alert type="info" showIcon message="外部工具需在 Agent 中显式关联" description="支持 SKILL.md 的 allowed-tools 声明与脚本包内受控执行；脚本只读挂载此包、默认无网络，执行能力与批准规则复用 Tool。" />
       </section> },
       { key: "test", label: "脚本试运行", children: <section className="skill-workspace-panel">
         <h3>验证完整包中的脚本</h3><p>选择已声明脚本，准备依赖后试运行。完整包任一文件变化后需要重新验证。</p>

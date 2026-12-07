@@ -37,7 +37,7 @@ try {
     const origin = new Date().toISOString();
     const session = { id: 'activity', agent_id: 11, title: 'AG-UI 过程验证', archived: false, version: 1, model_id: 4, create_time: origin, update_time: origin };
     let run = { id: 'run-live', session_id: session.id, agent_id: 11, model_id: 4, state: 'running', failure_code: null, reported_total_tokens: 0, create_time: origin, update_time: origin };
-    let approval = { id: 'approval-1', run_id: run.id, state: 'pending', actions: [{ name: '生成报告', arguments_hash: 'a'.repeat(64) }], expires_at: new Date(Date.now() + 3600000).toISOString(), decided_at: null };
+    let approval = { id: 'approval-1', run_id: run.id, kind: 'tool_approval', state: 'pending', payload: { actions: [{ name: '生成报告', arguments_hash: 'a'.repeat(64) }] }, resolution: null, allowed_scopes: ['once'], expires_at: new Date(Date.now() + 3600000).toISOString(), resolved_at: null };
     let completed = false;
     const answer = '## 审查结论\n\n已核对资料，报告已生成。';
     await page.route('**/api/v1/**', async route => {
@@ -65,11 +65,11 @@ try {
         const body = route.request().postDataJSON();
         assert.equal(body.resume[0].interruptId, approval.id);
         assert.equal(body.resume[0].payload.decision, 'approve');
-        approval = { ...approval, state: 'approved' };
+        approval = { ...approval, state: 'resolved', resolution: { decision: 'approve' } };
         const after = frames.findLast(frame => frame.event.type === 'RUN_FINISHED' && frame.event.outcome?.type === 'interrupt').sequence;
         return route.fulfill({ status: 307, headers: { location: `${streamUrl}?after=${after}` } });
       }
-      else if (path.endsWith('/run-live/approval')) data = approval;
+      else if (path.endsWith('/run-live/interrupt')) data = approval;
       else if (path.endsWith('/run-live')) data = run;
       else if (path.endsWith('/knowledge-retrievals')) data = [];
       else { unexpected.push(path); return route.abort(); }
@@ -124,7 +124,7 @@ try {
     send({ type: 'ACTIVITY_SNAPSHOT', messageId: 'activity-1', activityType: 'y-point.call', content: { ...call, status: 'succeeded', finishedAt: Date.now(), summary: '已加载技能说明' } });
     await page.getByText('已加载技能说明', { exact: true }).waitFor();
     check(await page.locator('[data-call-id="tool-1"]').count() === 1, 'reconnect replay does not duplicate calls');
-    run = { ...run, state: 'waiting_for_approval' };
+    run = { ...run, state: 'interrupted' };
     send({ type: 'RUN_FINISHED', threadId: session.id, runId: 'attempt-1', outcome: { type: 'interrupt', interrupts: [{ id: approval.id, reason: 'tool_approval', message: '请确认' }] } });
     await page.getByRole('button', { name: '同意执行', exact: true }).click();
     run = { ...run, state: 'running' };

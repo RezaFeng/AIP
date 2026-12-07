@@ -74,6 +74,7 @@ class CodeSandboxSettings:
     nofile_limit: int = 512
     max_input_bytes: int = 50 * 1024 * 1024
     storage_dir: str = ".run-private/tool-sandbox"
+    dependency_storage_dir: str = ".run-private/tool-dependencies"
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +102,7 @@ class McpSettings:
     trusted_read_endpoints: tuple[str, ...] = ()
     secret_key: str = "change-me"
     sandbox_storage_dir: str = ".run-private/tool-sandbox"
+    dependency_storage_dir: str = ".run-private/tool-dependencies"
 
 
 @dataclass(frozen=True, slots=True)

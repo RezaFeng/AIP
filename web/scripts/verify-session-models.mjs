@@ -39,7 +39,7 @@ async function fixture(page) {
     if (path.endsWith('/sessions/models') && method === 'GET') return send(session);
     if (path.endsWith('/sessions/models') && method === 'PUT') {
       if (busyConflict) {
-        run = { id: 'busy-run', session_id: 'models', agent_id: 11, model_id: 1, state: 'waiting_for_approval', failure_code: null, create_time: now, update_time: now };
+        run = { id: 'busy-run', session_id: 'models', agent_id: 11, model_id: 1, state: 'interrupted', failure_code: null, create_time: now, update_time: now };
         return send({ reason: 'session_busy' }, 409, '会话仍有未结束的运行，请等待本轮结束后操作');
       }
       assert.equal(body.expected_version, session.version); assertions++;
@@ -54,7 +54,7 @@ async function fixture(page) {
       session = { ...session, version: session.version + 1 };
       return agUiPost(route, run);
     }
-    if (path.endsWith('/approval')) return send({ id: 'busy-approval', run_id: 'busy-run', state: 'pending', actions: [], expires_at: new Date(Date.now() + 3600000).toISOString(), decided_at: null });
+    if (path.endsWith('/interrupt')) return send({ id: 'busy-approval', run_id: 'busy-run', kind: 'tool_approval', state: 'pending', payload: { actions: [] }, resolution: null, allowed_scopes: ['once'], expires_at: new Date(Date.now() + 3600000).toISOString(), resolved_at: null });
     if (path.endsWith('/calls')) return send([]);
     if (path.endsWith('/snapshot')) return send({ run: run || { id: path.split('/')[4], state: 'completed' }, events: [], latest_sequence: 0, next_after: 0, has_more: false });
     if (path.endsWith('/stream-ticket')) return send({ expires_in: 300 });

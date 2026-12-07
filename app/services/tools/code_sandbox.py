@@ -12,7 +12,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from app.core.enums.run import RunCallFailure
-from app.core.settings import CodeSandboxSettings, resolve_sandbox_root
+from app.core.settings import CodeSandboxSettings, ScriptSandboxSettings, resolve_sandbox_root
 from app.services.artifacts.store import MAX_FILES, MAX_GENERATED_FILE_BYTES
 from app.services.tools.resources import (
     SandboxConfigurationError,
@@ -152,8 +152,12 @@ class DockerCodeSandbox:
 
         settings = self._settings
         image = settings.image
+        resource_settings = ScriptSandboxSettings(
+            storage_dir=settings.storage_dir,
+            dependency_storage_dir=settings.dependency_storage_dir,
+        )
         sandbox_root = resolve_sandbox_root(settings.storage_dir)
-        async with async_managed_workspace(sandbox_root, "code-", timeout_seconds) as directory:
+        async with async_managed_workspace(sandbox_root, "code-", timeout_seconds, settings=resource_settings) as directory:
             script_mount, input_mount, output_mount = await asyncio.to_thread(
                 _prepare_code_workspace,
                 directory,
@@ -170,7 +174,7 @@ class DockerCodeSandbox:
                 "--log-driver=none",
                 "--name",
                 container_name,
-                *resource_labels(timeout_seconds),
+                *resource_labels(timeout_seconds, settings=resource_settings),
                 "--label",
                 "y-point.operation=code_execution",
                 "--network=none",

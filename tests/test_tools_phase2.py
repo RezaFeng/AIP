@@ -18,7 +18,7 @@ from app.core.config import get_config
 from app.core.enums.run import RunEventType, RunState
 from app.core.enums.tool import BuiltinCapability
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
-from app.core.settings import AppSettings, CodeSandboxSettings
+from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings
 from app.models.agent import AgentConfig
 from app.models.run import AgentMessageAttachment
 from app.models.run import AgentRun
@@ -228,7 +228,8 @@ def test_execute_python_mounts_inputs_stages_and_overwrites_pending_outputs(tmp_
 
     async def exercise() -> None:
         async with environment(tmp_path) as (sessions, _, _):
-            root = artifact_root()
+            artifact_settings = ArtifactStorageSettings(storage_dir=str(tmp_path / "artifacts"))
+            root = artifact_root(artifact_settings)
             upload_bytes = "部门,预算\n研发,120\n".encode("utf-8")
             other_bytes = b"forbidden content"
             upload_key = uuid4().hex
@@ -367,7 +368,7 @@ def test_execute_python_mounts_inputs_stages_and_overwrites_pending_outputs(tmp_
                 seen_codes=[],
                 seen_inputs=[],
             )
-            ctx = ToolContext(sessions, claimed.id, 1, claimed.lease_token)
+            ctx = ToolContext(sessions, claimed.id, 1, claimed.lease_token, settings=AppSettings(artifact=artifact_settings))
             tool_fn = code_execution_tool(ctx, backend=backend)
 
             with pytest.raises(ToolException):
@@ -495,6 +496,8 @@ def test_real_docker_code_sandbox_generates_soe_chinese_artifacts(tmp_path: Path
         pytest.skip(f"沙箱镜像 {image} 尚未构建")
     sandbox_dir = tmp_path / "code-sandbox"
     sandbox_dir.mkdir(mode=0o755)
+    dep_dir = tmp_path / "tool-dependencies"
+    dep_dir.mkdir(mode=0o700)
 
     script = """
 import pathlib
@@ -545,7 +548,13 @@ c.save()
 """
 
     async def exercise() -> None:
-        backend = DockerCodeSandbox(CodeSandboxSettings(image=image, storage_dir=str(sandbox_dir)))
+        backend = DockerCodeSandbox(
+            CodeSandboxSettings(
+                image=image,
+                storage_dir=str(sandbox_dir),
+                dependency_storage_dir=str(dep_dir),
+            ),
+        )
         result = await backend.execute(
             script,
             input_files=[CodeInputFile(filename="metrics.csv", content="项目,数值\n营收,100\n利润,45\n".encode("utf-8"))],
@@ -553,9 +562,60 @@ c.save()
         )
         assert result.exit_code == 0, result.stderr
         assert "TOTAL: 145" in result.stdout
+        assert (dep_dir / ".capacity.lock").is_file()
         by_name = {item.filename: item.content for item in result.output_files}
         assert set(by_name) == {"chart.png", "report.xlsx", "report.docx", "report.pptx", "report.pdf"}
         assert by_name["chart.png"].startswith(b"\x89PNG\r\n\x1a\n")
         assert by_name["report.pdf"].startswith(b"%PDF-")
 
     asyncio.run(exercise())
+
+
+def test_docker_code_sandbox_uses_configured_dependency_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """DockerCodeSandbox 的工作目录锁与资源标签必须遵循注入的 dependency_storage_dir，避免写只读根文件系统。"""
+    import app.services.tools.code_sandbox as code_sandbox_module
+
+    sandbox_dir = tmp_path / "sandbox"
+    dep_dir = tmp_path / "deps"
+    seen_commands: list[tuple[str, ...]] = []
+
+    class FakeProcess:
+        def __init__(self) -> None:
+            self.returncode = 0
+            self.stdout = asyncio.StreamReader()
+            self.stderr = asyncio.StreamReader()
+            self.stdout.feed_data(b"ok\n")
+            self.stdout.feed_eof()
+            self.stderr.feed_eof()
+
+        async def wait(self) -> int:
+            return 0
+
+        def kill(self) -> None:
+            pass
+
+    async def fake_exec(*args: str, **_kwargs):
+        seen_commands.append(args)
+        return FakeProcess()
+
+    async def fake_remove(_name: str) -> None:
+        return None
+
+    monkeypatch.setattr(code_sandbox_module.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(code_sandbox_module, "remove_container", fake_remove)
+
+    async def exercise() -> None:
+        backend = DockerCodeSandbox(
+            CodeSandboxSettings(
+                storage_dir=str(sandbox_dir),
+                dependency_storage_dir=str(dep_dir),
+            ),
+        )
+        result = await backend.execute("print('ok')", input_files=[], timeout_seconds=10)
+        assert result.exit_code == 0
+        assert (dep_dir / ".capacity.lock").is_file()
+
+    asyncio.run(exercise())
+    assert seen_commands
+    expected_scope = hashlib.sha256(str(dep_dir.resolve()).encode()).hexdigest()[:24]
+    assert f"y-point.scope={expected_scope}" in seen_commands[0]

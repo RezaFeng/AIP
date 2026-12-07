@@ -16,7 +16,7 @@ import anyio
 from mcp.shared.message import SessionMessage
 from mcp.types import JSONRPCMessage
 
-from app.core.settings import McpSettings, resolve_sandbox_root
+from app.core.settings import McpSettings, ScriptSandboxSettings, resolve_sandbox_root
 from app.services.mcp.connections import stdio_profiles
 from app.services.tools.resources import managed_workspace, resource_labels
 
@@ -64,6 +64,10 @@ async def stdio_connection(
 ):
     """用有界 JSON-RPC 管道连接容器，禁止自动拉镜像、网络及业务目录挂载。"""
     active = settings if settings is not None else McpSettings()
+    resource_settings = ScriptSandboxSettings(
+        storage_dir=active.sandbox_storage_dir,
+        dependency_storage_dir=active.dependency_storage_dir,
+    )
     profile = stdio_profiles(active).get(config.get("stdio_profile"))
     if profile is None or any(config.get(key) != profile.get(key, []) for key in ("image", "command", "env_keys")):
         raise ValueError("stdio 启动配置已变化，请重新发布连接和工具")
@@ -74,7 +78,7 @@ async def stdio_connection(
     name = "yp-mcp-" + uuid4().hex
     receive_writer, receive = anyio.create_memory_object_stream(0)
     send, send_reader = anyio.create_memory_object_stream(0)
-    with managed_workspace(resolve_sandbox_root(active.sandbox_storage_dir), "mcp-", timeout, mcp_run_id=mcp_run_id) as directory:
+    with managed_workspace(resolve_sandbox_root(active.sandbox_storage_dir), "mcp-", timeout, mcp_run_id=mcp_run_id, settings=resource_settings) as directory:
         env_path = Path(directory) / "mcp.env"
         env_path.write_text("".join(f"{key}={value}\n" for key, value in env.items()))
         os.chmod(env_path, 0o600)
@@ -88,7 +92,7 @@ async def stdio_connection(
             "--log-driver=none",
             "--name",
             name,
-            *resource_labels(timeout, mcp_run_id=mcp_run_id),
+            *resource_labels(timeout, mcp_run_id=mcp_run_id, settings=resource_settings),
             "--network=none",
             "--read-only",
             "--cap-drop=ALL",

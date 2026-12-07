@@ -70,7 +70,7 @@ export function recordTraceFrame(trace: TraceEvents, { event, sequence }: AgUiFr
   } else if (event.type === "RUN_FINISHED" || event.type === "RUN_ERROR") {
     const interrupt = event.type === "RUN_FINISHED" && event.outcome?.type === "interrupt";
     const id = "event-" + sequence;
-    const label = interrupt ? "等待工具审批" : event.type === "RUN_ERROR" ? "执行未完成"
+    const label = interrupt ? "等待确认" : event.type === "RUN_ERROR" ? "执行未完成"
       : event.outcome?.type === "cancelled" ? "协议尝试取消" : "协议尝试结束";
     trace.nodes.set(id, { id, type: interrupt ? "approval" : "attempt", label, time, sequence,
       detail: event.type === "RUN_ERROR" ? event.code : trace.attempt ? trace.nodes.get(trace.attempt)?.detail : undefined });

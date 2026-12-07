@@ -14,7 +14,7 @@ const terminal = { id: "trace-order-validation", agent_id: 11, session_id: sessi
   create_time: now, update_time: ended, event_seq: 13, model_call_count: 2, tool_call_count: 2, reported_total_tokens: 1984,
   diagnostics: { phase: "terminal", phase_started_at: ended, observed_at: ended, reason_code: null, queue_wait_ms: 1000 } };
 const ordinary = { ...terminal, id: "model-direct", agent_id: null, session_id: null, diagnostics: undefined, model_call_count: 1 };
-const approval = { ...terminal, id: "pending-check", state: "waiting_for_approval", diagnostics: undefined };
+const approval = { ...terminal, id: "pending-check", state: "interrupted", diagnostics: undefined };
 const call = { call_id: "order-check", kind: "mcp", name: "validate_order", status: "succeeded", started_at: "2026-12-01T09:30:01+08:00",
   finished_at: "2026-12-01T09:30:04+08:00", elapsed_ms: 3000, sequence: 4 };
 const failed = { call_id: "policy-check", kind: "knowledge", name: "退款规则检索", status: "failed", started_at: "2026-12-01T09:30:04+08:00",
@@ -107,8 +107,9 @@ async function fixture(page, role = "user") {
     if (suffix === "/calls") return send(id === ordinary.id ? [] : [call, failed]);
     if (suffix === "/messages") return send(runMessages);
     if (suffix === "/knowledge-retrievals") return send([]);
-    if (suffix === "/approval") return send({ id: "approval-1", run_id: id, state: run.state === "waiting_for_approval" ? "pending" : "approved",
-      actions: [{ name: "validate_order", arguments_hash: "masked-digest", preview: { operation: "校验订单" } }], expires_at: null, decided_at: ended });
+    if (suffix === "/interrupt") return send({ id: "approval-1", run_id: id, kind: "tool_approval", state: run.state === "interrupted" ? "pending" : "resolved",
+      payload: { actions: [{ name: "validate_order", arguments_hash: "masked-digest", preview: { operation: "校验订单" } }] },
+      resolution: run.state === "interrupted" ? null : { decision: "approve" }, allowed_scopes: ["once"], expires_at: null, resolved_at: ended });
     if (suffix === "/ag-ui/snapshot") {
       const all = id === ordinary.id ? [] : frames(run);
       const after = Number(searchParams.get("after"));
@@ -178,7 +179,7 @@ try {
     await details.getByText("查看失败原因").click();
     await details.getByText("知识库暂时不可用。").waitFor();
     await close();
-    await timeline.getByRole("button", { name: /等待工具审批/ }).click();
+    await timeline.getByRole("button", { name: /等待确认/ }).click();
     await details.getByText("masked-digest", { exact: true }).waitFor();
     await close();
     const tree = width >= 1230 ? page.getByRole("navigation", { name: "事件树" }) : timeline;
@@ -278,7 +279,7 @@ try {
   const liveFixture = await fixture(live);
   const initialStream = live.waitForRequest(request => new URL(request.url()).pathname.endsWith("/pending-check/stream"));
   await live.goto(base + "/runs/" + approval.id);
-  await live.getByRole("region", { name: "运行标识" }).getByText("等待审批", { exact: true }).waitFor();
+  await live.getByRole("region", { name: "运行标识" }).getByText("等待确认", { exact: true }).waitFor();
   await initialStream;
   liveFixture.complete();
   await live.getByRole("region", { name: "运行标识" }).getByText("已完成", { exact: true }).waitFor();
