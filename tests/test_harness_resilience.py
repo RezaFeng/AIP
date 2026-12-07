@@ -17,9 +17,12 @@ from app.models.auth import Admin
 from app.models.base import CustomBaseModel
 from app.models.run import AgentRun
 from app.models.session import AgentSession
+from app.services.runtime.ag_ui_projection import register_ag_ui_delivery_hook
 from app.services.runtime.executor import execute_text_run
 from app.services.runtime.manager import claim_run, create_run, request_cancel
+from app.services.sessions.ag_ui_history import public_history
 from app.services.sessions.files import write_session_file_tool
+from app.services.sessions.runs import load_session_message_details
 from app.services.sessions.workspace_fs import (
     edit_workspace_file_tool,
     read_workspace_file_tool,
@@ -523,6 +526,92 @@ def test_edit_workspace_file_exact_match_and_uniqueness_guards(tmp_path: Path) -
                 assert read_final["content"].count("x = 2") == 2
         finally:
             await manager.aclose()
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_streamed_run_delivery_message_id_matches_public_history_and_exposes_artifacts(tmp_path: Path) -> None:
+    db_path = tmp_path / "agui-delivery.db"
+    settings = _make_settings(tmp_path)
+    register_ag_ui_delivery_hook()
+
+    async def scenario() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as conn:
+            await conn.run_sync(CustomBaseModel.metadata.create_all)
+        try:
+            async with sessions.begin() as db:
+                db.add(Admin(id=1, username="tester", password="x", role="admin"))
+                db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
+                db.add(AgentSession(id="s-agui", owner_id=1, agent_id=1, thread_id="t-agui", title="demo"))
+                run = await create_run(
+                    db,
+                    1,
+                    input_text="生成报告文件",
+                    agent_id=1,
+                    session_id="s-agui",
+                    thread_id="t-agui",
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=1024,
+                )
+
+            async def resolve_tools(_db, active_run: AgentRun):
+                ctx = ToolContext(sessions, active_run.id, active_run.owner_id, active_run.lease_token, settings=settings)
+                w_sess = write_session_file_tool(ctx)
+                attach_tool_spec(
+                    w_sess,
+                    ToolSpec(
+                        name="write_session_file",
+                        factory=write_session_file_tool,
+                        enabled=lambda _r: True,
+                        requires_approval=False,
+                        effect=ToolEffect.READ,
+                        recovery=RecoveryPolicy.IDEMPOTENT,
+                        staged=True,
+                    ),
+                )
+                return [w_sess], {}
+
+            model = ScriptedChatModel(
+                responses=[
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": "tc-report",
+                                "name": "write_session_file",
+                                "args": {"filename": "report.md", "content": "# 报告正文\n"},
+                            }
+                        ],
+                    ),
+                    AIMessage(content="报告已生成，请查收下载。"),
+                ]
+            )
+            result = await execute_text_run(
+                sessions,
+                run.id,
+                model,
+                settings.run.checkpoint_sqlite_path,
+                resolve_tools=resolve_tools,
+                settings=settings,
+            )
+            assert result.state == RunState.COMPLETED
+
+            async with sessions() as db:
+                hist = await public_history(db, "s-agui", 1)
+                details = await load_session_message_details(db, 1, "s-agui", 1)
+
+            matched_assistants = [m for m in hist if m.get("role") == "assistant" and m.get("id") in details]
+            assert len(matched_assistants) == 1
+            matched = details[matched_assistants[0]["id"]]
+            assert len(matched["artifacts"]) == 1
+            assert matched["artifacts"][0]["filename"] == "report.md"
+            assert matched["artifacts"][0]["available"] is True
+        finally:
             await engine.dispose()
 
     asyncio.run(scenario())

@@ -82,4 +82,4 @@ flowchart LR
 ## 8. SSE 流式热路径优化
 
 - `app/services/sessions/runs.py` 与 `app/services/workspace/stream.py` 将 `authorized_run` / `authorized_thread` 鉴权外提到批次唤醒层并按 `2.0s` 时间窗口复用校验，消除逐帧数据库回滚与重复鉴权 SQL；去除已校验帧的二次 Pydantic 校验。
-- `app/services/runtime/ag_ui_projection.py` 在 `complete_run` 终态交付钩子中直接接收运行期已知的 `last_text_id`，避免终态全量重查事件表。
+- `app/services/runtime/ag_ui_projection.py` 的 `resolve_ag_ui_delivery_message_id` 复用 `load_projection` 单一真相源，确保 `AgentRunMessage.ag_ui_message_id` 与 `public_history` 确定性一致。

@@ -416,20 +416,8 @@ def projection_messages(frames: list[dict]) -> list[dict]:
 
 
 async def resolve_ag_ui_delivery_message_id(db: AsyncSession, run: AgentRun, final_text: str | None) -> str | None:
-    projection = RunProjection(run)
-    rows = (
-        await db.scalars(
-            select(AgentRunEvent)
-            .where(
-                AgentRunEvent.run_id == run.id,
-                AgentRunEvent.event_type.in_((RunEventType.MODEL_STARTED, RunEventType.MODEL_FINISHED, RunEventType.TEXT_DELTA)),
-            )
-            .order_by(AgentRunEvent.sequence),
-        )
-    ).all()
-    for event in rows:
-        projection.feed(event)
-    return projection.last_text_id if final_text == projection.last_text else projection.identity("final-answer")
+    projection, _ = await load_projection(db, run)
+    return projection.last_text_id if final_text and final_text == projection.last_text else projection.identity("final-answer")
 
 
 def register_ag_ui_delivery_hook() -> None:
