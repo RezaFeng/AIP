@@ -2,9 +2,9 @@
 *
 !Dockerfile
 !Dockerfile.sandbox
+!Dockerfile.code-sandbox
 !pyproject.toml
 !uv.lock
-!README.md
 !alembic.ini
 !app/
 !app/**

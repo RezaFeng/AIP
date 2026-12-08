@@ -246,3 +246,194 @@ def test_no_prune_requires_sandbox_before_mutation(docker_probe, capsys) -> None
         deploy_all.main(["--no-prune-sandbox-images"])
     assert error.value.code == 2
     assert not calls
+
+
+def _prepare_fake_repo(root: Path, *, with_dist: bool = True, with_node_modules: bool = True) -> None:
+    files = {
+        "Dockerfile": "FROM python:3.12-slim-bookworm\n",
+        "pyproject.toml": "[project]\nname = 'y-point'\n",
+        "uv.lock": "version = 1\n",
+        "web/Dockerfile": "FROM nginx:1.28-alpine\n",
+        "Dockerfile.sandbox": "FROM python:3.12-slim-bookworm\n",
+        "Dockerfile.code-sandbox": "FROM python:3.12-slim-bookworm\n",
+        "sandbox/requirements.txt": "requests==2.32.0\n",
+        "sandbox/code_requirements.txt": "numpy==2.0.0\n",
+        "sandbox/fonts/99-chinese-soe-fonts.conf": "<fontconfig/>\n",
+        "sandbox/matplotlibrc": "backend: Agg\n",
+        "sandbox/soe_fonts.py": "FONTS = []\n",
+        "sandbox/code_interpreter_entrypoint.sh": "#!/bin/sh\n",
+        "web/package.json": '{"name": "web"}\n',
+        "web/package-lock.json": '{"lockfileVersion": 3}\n',
+        "web/index.html": "<div id='root'></div>\n",
+        "web/vite.config.ts": "export default {};\n",
+        "web/tsconfig.json": "{}\n",
+        "web/src/main.tsx": "console.log('ok');\n",
+        "web/public/brand.png": "png",
+    }
+    for rel, content in files.items():
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    if with_node_modules:
+        marker = root / "web/node_modules/.package-lock.json"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("{}", encoding="utf-8")
+    if with_dist:
+        dist_index = root / "web/dist/index.html"
+        dist_index.parent.mkdir(parents=True, exist_ok=True)
+        dist_index.write_text("<div id='root'></div>", encoding="utf-8")
+        newer = max(p.stat().st_mtime_ns for p in (root / "web").rglob("*") if p.is_file()) + 1_000_000_000
+        import os
+
+        os.utime(dist_index, ns=(newer, newer))
+        if with_node_modules:
+            os.utime(root / "web/node_modules/.package-lock.json", ns=(newer, newer))
+
+
+def test_local_deploy_skips_unchanged_builds_and_restarts_running_services(docker_probe, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    calls, config = docker_probe
+    config["services"]["api"]["image"] = "y-point-server:local"
+    config["services"]["web"]["image"] = "y-point-web:local"
+    _prepare_fake_repo(tmp_path)
+    labels = {
+        "y-point-server:local": deploy_all.dependency_fingerprint(tmp_path, deploy_all.SERVER_LOCAL_INPUTS),
+        "y-point-web:local": deploy_all.dependency_fingerprint(tmp_path, deploy_all.WEB_LOCAL_INPUTS),
+        "custom-script-sandbox:9": deploy_all.dependency_fingerprint(tmp_path, deploy_all.SCRIPT_SANDBOX_INPUTS),
+        "y-point-code-sandbox:1": deploy_all.dependency_fingerprint(tmp_path, deploy_all.CODE_SANDBOX_INPUTS),
+    }
+
+    def invoke(command: list[str], **kwargs) -> subprocess.CompletedProcess:
+        calls.append((list(command), kwargs))
+        if command[-3:] == ["config", "--format", "json"]:
+            output = json.dumps(config)
+        elif command[:3] == ["docker", "image", "inspect"] and any("Config.Labels" in part for part in command):
+            output = labels.get(command[3], "")
+        elif command[:3] == ["docker", "image", "inspect"]:
+            output = "sha256:" + "a" * 64
+        elif command[-5:] == ["ps", "-q", "--status", "running", "api", "worker"][-5:]:
+            output = "abc123456789\ndef123456789\n"
+        else:
+            output = ""
+        return subprocess.CompletedProcess(command, 0, stdout=output, stderr="")
+
+    monkeypatch.setattr(deploy_all.subprocess, "run", invoke)
+    deploy_all.main(["--sandbox", "--no-prune-sandbox-images"], root=tmp_path)
+    commands = [command for command, _ in calls]
+    assert not any(command[:2] == ["docker", "build"] for command in commands)
+    assert not any(command[-1] == "build" for command in commands)
+    assert not any(command[0] == "npm" for command in commands)
+    restart_indices = [idx for idx, command in enumerate(commands) if command[-3:] == ["restart", "api", "worker"]]
+    up_indices = [idx for idx, command in enumerate(commands) if "up" in command and "--wait" in command]
+    assert len(restart_indices) == 1
+    assert len(up_indices) == 2
+    assert up_indices[0] < restart_indices[0] < up_indices[1]
+
+
+def test_local_deploy_rebuilds_only_server_when_uv_lock_changes(docker_probe, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    calls, config = docker_probe
+    config["services"]["api"]["image"] = "y-point-server:local"
+    config["services"]["web"]["image"] = "y-point-web:local"
+    _prepare_fake_repo(tmp_path)
+    server_hash = deploy_all.dependency_fingerprint(tmp_path, deploy_all.SERVER_LOCAL_INPUTS)
+    web_hash = deploy_all.dependency_fingerprint(tmp_path, deploy_all.WEB_LOCAL_INPUTS)
+    labels = {
+        "y-point-server:local": "stale-hash",
+        "y-point-web:local": web_hash,
+        "custom-script-sandbox:9": deploy_all.dependency_fingerprint(tmp_path, deploy_all.SCRIPT_SANDBOX_INPUTS),
+        "y-point-code-sandbox:1": deploy_all.dependency_fingerprint(tmp_path, deploy_all.CODE_SANDBOX_INPUTS),
+    }
+
+    def invoke(command: list[str], **kwargs) -> subprocess.CompletedProcess:
+        calls.append((list(command), kwargs))
+        if command[-3:] == ["config", "--format", "json"]:
+            output = json.dumps(config)
+        elif command[:3] == ["docker", "image", "inspect"] and any("Config.Labels" in part for part in command):
+            output = labels.get(command[3], "")
+        elif command[:3] == ["docker", "image", "inspect"]:
+            output = "sha256:" + "a" * 64
+        else:
+            output = ""
+        return subprocess.CompletedProcess(command, 0, stdout=output, stderr="")
+
+    monkeypatch.setattr(deploy_all.subprocess, "run", invoke)
+    deploy_all.main(["--sandbox", "--no-prune-sandbox-images"], root=tmp_path)
+    commands = [command for command, _ in calls]
+    assert not any(command[:2] == ["docker", "build"] for command in commands)
+    assert not any(command[0] == "npm" for command in commands)
+    build_calls = [(command, kwargs) for command, kwargs in calls if command[-1] == "build"]
+    assert len(build_calls) == 1
+    assert build_calls[0][1]["env"]["YPOINT_SERVER_DEPS_HASH"] == server_hash
+    assert build_calls[0][1]["env"]["YPOINT_WEB_DEPS_HASH"] == web_hash
+    assert not any(command[-3:] == ["restart", "api", "worker"] for command in commands)
+
+
+def test_local_deploy_builds_missing_web_dist_on_host_unless_skip_build(docker_probe, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    calls, config = docker_probe
+    config["services"]["api"]["image"] = "y-point-server:local"
+    config["services"]["web"]["image"] = "y-point-web:local"
+    _prepare_fake_repo(tmp_path, with_dist=False, with_node_modules=False)
+    labels = {
+        "y-point-server:local": deploy_all.dependency_fingerprint(tmp_path, deploy_all.SERVER_LOCAL_INPUTS),
+        "y-point-web:local": deploy_all.dependency_fingerprint(tmp_path, deploy_all.WEB_LOCAL_INPUTS),
+    }
+
+    def invoke(command: list[str], **kwargs) -> subprocess.CompletedProcess:
+        calls.append((list(command), kwargs))
+        if command[-3:] == ["config", "--format", "json"]:
+            output = json.dumps(config)
+        elif command[:3] == ["docker", "image", "inspect"] and any("Config.Labels" in part for part in command):
+            output = labels.get(command[3], "")
+        elif command[:3] == ["docker", "image", "inspect"]:
+            output = "sha256:" + "a" * 64
+        else:
+            output = ""
+        return subprocess.CompletedProcess(command, 0, stdout=output, stderr="")
+
+    monkeypatch.setattr(deploy_all.subprocess, "run", invoke)
+    deploy_all.main([], root=tmp_path)
+    commands = [command for command, _ in calls]
+    assert ["npm", "--prefix", str(tmp_path / "web"), "ci", "--no-audit", "--no-fund"] in commands
+    assert ["npm", "--prefix", str(tmp_path / "web"), "run", "build"] in commands
+    assert not any("--env-file" in command and command[-1] == "build" for command in commands)
+
+    calls.clear()
+    deploy_all.main(["--skip-build"], root=tmp_path)
+    assert not any(command[0] == "npm" for command, _ in calls)
+
+
+def test_force_build_rebuilds_matching_images_and_rejects_skip_build_conflict(docker_probe, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    calls, config = docker_probe
+    with pytest.raises(SystemExit) as error:
+        deploy_all.main(["--skip-build", "--force-build"], root=tmp_path)
+    assert error.value.code == 2
+    assert not calls
+
+    config["services"]["api"]["image"] = "y-point-server:local"
+    config["services"]["web"]["image"] = "y-point-web:local"
+    _prepare_fake_repo(tmp_path)
+    labels = {
+        "y-point-server:local": deploy_all.dependency_fingerprint(tmp_path, deploy_all.SERVER_LOCAL_INPUTS),
+        "y-point-web:local": deploy_all.dependency_fingerprint(tmp_path, deploy_all.WEB_LOCAL_INPUTS),
+        "custom-script-sandbox:9": deploy_all.dependency_fingerprint(tmp_path, deploy_all.SCRIPT_SANDBOX_INPUTS),
+        "y-point-code-sandbox:1": deploy_all.dependency_fingerprint(tmp_path, deploy_all.CODE_SANDBOX_INPUTS),
+    }
+
+    def invoke(command: list[str], **kwargs) -> subprocess.CompletedProcess:
+        calls.append((list(command), kwargs))
+        if command[-3:] == ["config", "--format", "json"]:
+            output = json.dumps(config)
+        elif command[:3] == ["docker", "image", "inspect"] and any("Config.Labels" in part for part in command):
+            output = labels.get(command[3], "")
+        elif command[:3] == ["docker", "image", "inspect"]:
+            output = "sha256:" + "a" * 64
+        else:
+            output = ""
+        return subprocess.CompletedProcess(command, 0, stdout=output, stderr="")
+
+    monkeypatch.setattr(deploy_all.subprocess, "run", invoke)
+    deploy_all.main(["--sandbox", "--no-prune-sandbox-images", "--force-build"], root=tmp_path)
+    commands = [command for command, _ in calls]
+    docker_builds = [command for command in commands if command[:2] == ["docker", "build"]]
+    assert len(docker_builds) == 2
+    assert ["npm", "--prefix", str(tmp_path / "web"), "run", "build"] in commands
+    assert any("--env-file" in command and command[-1] == "build" for command in commands)

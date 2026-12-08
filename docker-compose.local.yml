@@ -1,0 +1,65 @@
+x-local-server: &local-server
+  build:
+    target: runtime-base
+    args:
+      YPOINT_DEPS_HASH: ${YPOINT_SERVER_DEPS_HASH:-}
+  volumes:
+    - type: bind
+      source: ./app
+      target: /app/app
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ./migrations
+      target: /app/migrations
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ./sandbox
+      target: /app/sandbox
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ./deploy
+      target: /app/deploy
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ./alembic.ini
+      target: /app/alembic.ini
+      read_only: true
+      bind:
+        create_host_path: false
+
+services:
+  migrate:
+    <<: *local-server
+
+  api:
+    <<: *local-server
+
+  worker:
+    <<: *local-server
+
+  web:
+    build:
+      target: runtime-base
+      args:
+        YPOINT_DEPS_HASH: ${YPOINT_WEB_DEPS_HASH:-}
+    volumes:
+      - type: bind
+        source: ./web/dist
+        target: /usr/share/nginx/html
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./deploy/nginx
+        target: /opt/y-point
+        read_only: true
+        bind:
+          create_host_path: false

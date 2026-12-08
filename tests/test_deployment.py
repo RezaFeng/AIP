@@ -481,3 +481,48 @@ def test_orphaned_redis_credentials_do_not_trigger_new_database_keys(tmp_path: P
     assert path.read_text() == "REDISCLI_AUTH=preserved-password\n"
     assert not (directory / "application.env").exists()
     assert not (directory / "database.env").exists()
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="需要 Docker Compose")
+def test_local_overlay_mounts_host_sources_and_keeps_non_local_immutable(tmp_path: Path) -> None:
+    local_dir = tmp_path / "local"
+    assert initialize(local_dir, "--environment", "local").returncode == 0
+    local_result = subprocess.run(
+        [*CLI, "compose", "--environment", "local", "--directory", str(local_dir), "--", "config", "--format", "json"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert local_result.returncode == 0, local_result.stderr
+    local_services = json.loads(local_result.stdout)["services"]
+    for service in ("migrate", "api", "worker"):
+        server = local_services[service]
+        assert server["build"]["target"] == "runtime-base"
+        ro_mounts = {volume["target"] for volume in server["volumes"] if volume.get("read_only")}
+        assert {"/app/app", "/app/migrations", "/app/sandbox", "/app/deploy", "/app/alembic.ini"} <= ro_mounts
+    web = local_services["web"]
+    assert web["build"]["target"] == "runtime-base"
+    web_ro_mounts = {volume["target"] for volume in web["volumes"] if volume.get("read_only")}
+    assert {"/usr/share/nginx/html", "/opt/y-point"} <= web_ro_mounts
+
+    for environment in ("staging", "production"):
+        env_dir = tmp_path / environment
+        assert initialize(env_dir, "--environment", environment).returncode == 0
+        result = subprocess.run(
+            [*CLI, "compose", "--environment", environment, "--directory", str(env_dir), "--", "config", "--format", "json"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        services = json.loads(result.stdout)["services"]
+        for service in ("migrate", "api", "worker"):
+            mounts = {volume["target"] for volume in services[service].get("volumes", [])}
+            assert "/app/app" not in mounts
+            assert services[service]["build"].get("target") != "runtime-base"
+        web_mounts = {volume["target"] for volume in services["web"].get("volumes", [])}
+        assert "/usr/share/nginx/html" not in web_mounts
+        assert "/opt/y-point" not in web_mounts
+        assert services["web"]["build"].get("target") != "runtime-base"

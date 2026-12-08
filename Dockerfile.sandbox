@@ -11,4 +11,6 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     python -m pip install -i "${PIP_INDEX_URL}" -r /opt/sandbox/requirements.txt
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
+ARG YPOINT_DEPS_HASH=""
+LABEL io.ypoint.deps.sha256="${YPOINT_DEPS_HASH}"
 USER 65534:65534

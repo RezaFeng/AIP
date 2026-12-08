@@ -6,7 +6,9 @@
 """一键完成 Docker 部署检查、初始化、构建和健康等待，复用统一配置模块的私有配置与环境选择。"""
 
 import argparse
+import hashlib
 import json
+import os
 import re
 import shlex
 import shutil
@@ -18,13 +20,81 @@ from pathlib import Path
 from ypoint_cli import deployment
 
 ROOT = Path(__file__).resolve().parents[1]
+DEPS_HASH_LABEL = "io.ypoint.deps.sha256"
+SERVER_LOCAL_INPUTS = ("Dockerfile", "pyproject.toml", "uv.lock")
+WEB_LOCAL_INPUTS = ("web/Dockerfile",)
+SCRIPT_SANDBOX_INPUTS = ("Dockerfile.sandbox", "sandbox/requirements.txt")
+CODE_SANDBOX_INPUTS = (
+    "Dockerfile.code-sandbox",
+    "sandbox/code_requirements.txt",
+    "sandbox/fonts/99-chinese-soe-fonts.conf",
+    "sandbox/matplotlibrc",
+    "sandbox/soe_fonts.py",
+    "sandbox/code_interpreter_entrypoint.sh",
+)
 
 
-def run(command: list[str], *, capture: bool = False, root: Path = ROOT) -> str:
+def run(command: list[str], *, capture: bool = False, root: Path = ROOT, env: dict[str, str] | None = None) -> str:
     """打印可复现命令并执行；配置 JSON 仅在内存读取，不把私有值输出到终端。"""
     print(f"$ {shlex.join(command)}", flush=True)
-    completed = subprocess.run(command, cwd=root, check=True, text=True, capture_output=capture)
+    kwargs = {"cwd": root, "check": True, "text": True, "capture_output": capture}
+    if env is not None:
+        kwargs["env"] = {**os.environ, **env}
+    completed = subprocess.run(command, **kwargs)
     return completed.stdout if capture else ""
+
+
+def dependency_fingerprint(root: Path, relative_paths: tuple[str, ...]) -> str:
+    digest = hashlib.sha256()
+    for rel in sorted(relative_paths):
+        digest.update(rel.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update((root / rel).read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def image_matches_fingerprint(image: str, expected_hash: str, *, root: Path = ROOT) -> bool:
+    result = subprocess.run(
+        ["docker", "image", "inspect", image, "--format", f'{{{{index .Config.Labels "{DEPS_HASH_LABEL}"}}}}'],
+        cwd=root,
+        text=True,
+        capture_output=True,
+    )
+    return result.returncode == 0 and result.stdout.strip() == expected_hash
+
+
+def ensure_local_web_dist(root: Path, *, force: bool = False) -> bool:
+    web_dir = root / "web"
+    dist_index = web_dir / "dist/index.html"
+    inputs = [
+        path
+        for path in (
+            web_dir / "package.json",
+            web_dir / "package-lock.json",
+            web_dir / "index.html",
+            web_dir / "vite.config.ts",
+            *sorted(web_dir.glob("tsconfig*.json")),
+        )
+        if path.is_file()
+    ]
+    for directory in (web_dir / "src", web_dir / "public"):
+        if directory.is_dir():
+            inputs.extend(path for path in directory.rglob("*") if path.is_file())
+    if not force and dist_index.is_file():
+        dist_mtime = dist_index.stat().st_mtime_ns
+        if all(path.stat().st_mtime_ns <= dist_mtime for path in inputs):
+            return False
+    if shutil.which("npm") is None:
+        raise RuntimeError("local 模式需要宿主机安装 Node.js/npm 以构建 web/dist，或先构建 web/dist 后使用 --skip-build")
+    lockfile = web_dir / "package-lock.json"
+    marker = web_dir / "node_modules/.package-lock.json"
+    if not (web_dir / "node_modules").is_dir() or (
+        lockfile.is_file() and (not marker.is_file() or lockfile.stat().st_mtime_ns > marker.stat().st_mtime_ns)
+    ):
+        run(["npm", "--prefix", str(web_dir), "ci", "--no-audit", "--no-fund"], root=root)
+    run(["npm", "--prefix", str(web_dir), "run", "build"], root=root)
+    return True
 
 
 def retain_sandbox_image(image: str, *, allow_missing: bool = False, root: Path = ROOT) -> None:
@@ -212,7 +282,9 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> None:
         help="需配合 --sandbox；关闭默认的部署后镜像清理，保留所有历史标签",
     )
     parser.set_defaults(prune_sandbox_images=None)
-    parser.add_argument("--skip-build", action="store_true", help="复用已有镜像；跳过应用和沙箱镜像构建")
+    build_mode = parser.add_mutually_exclusive_group()
+    build_mode.add_argument("--skip-build", action="store_true", help="复用已有镜像与前端产物；跳过应用、沙箱镜像与 web/dist 构建")
+    build_mode.add_argument("--force-build", action="store_true", help="忽略依赖指纹缓存，强制重新构建镜像与前端产物")
     parser.add_argument("--wait-timeout", type=positive_integer, default=180, help="健康等待秒数，默认 180")
     parser.add_argument("--create-admin", metavar="USERNAME", help="服务就绪后交互创建首位管理员；仅首次部署需要")
     args = parser.parse_args(argv)
@@ -240,8 +312,8 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> None:
         if value is not None:
             initialize.extend([flag, str(value)])
 
-    def execute(command: list[str], *, capture: bool = False) -> str:
-        return run(command, capture=capture, root=root)
+    def execute(command: list[str], *, capture: bool = False, env: dict[str, str] | None = None) -> str:
+        return run(command, capture=capture, root=root, env=env)
 
     compose: list[str] = []
 
@@ -264,14 +336,41 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> None:
             image = config["services"]["api"]["environment"]["SCRIPT_SANDBOX_IMAGE"]
             code_image = config["services"]["api"]["environment"].get("CODE_SANDBOX_IMAGE", "y-point-code-sandbox:1")
             if not args.skip_build:
-                retain_sandbox_image(image, allow_missing=True, root=root)
-                execute(["docker", "build", "-f", str(root / "Dockerfile.sandbox"), "-t", image, str(root)])
-                execute(["docker", "build", "-f", str(root / "Dockerfile.code-sandbox"), "-t", code_image, str(root)])
+                script_hash = dependency_fingerprint(root, SCRIPT_SANDBOX_INPUTS)
+                code_hash = dependency_fingerprint(root, CODE_SANDBOX_INPUTS)
+                if args.force_build or not image_matches_fingerprint(image, script_hash, root=root):
+                    retain_sandbox_image(image, allow_missing=True, root=root)
+                    execute(["docker", "build", "--build-arg", f"YPOINT_DEPS_HASH={script_hash}", "-f", str(root / "Dockerfile.sandbox"), "-t", image, str(root)])
+                if args.force_build or not image_matches_fingerprint(code_image, code_hash, root=root):
+                    execute(["docker", "build", "--build-arg", f"YPOINT_DEPS_HASH={code_hash}", "-f", str(root / "Dockerfile.code-sandbox"), "-t", code_image, str(root)])
             retain_sandbox_image(image, root=root)
+        server_rebuilt = False
         if not args.skip_build:
-            execute([*compose, "build"])
+            if args.environment == "local":
+                ensure_local_web_dist(root, force=args.force_build)
+                server_image = config["services"]["api"].get("image", "y-point-server:local")
+                web_image = config["services"]["web"].get("image", "y-point-web:local")
+                server_hash = dependency_fingerprint(root, SERVER_LOCAL_INPUTS)
+                web_hash = dependency_fingerprint(root, WEB_LOCAL_INPUTS)
+                need_server = args.force_build or not image_matches_fingerprint(server_image, server_hash, root=root)
+                need_web = args.force_build or not image_matches_fingerprint(web_image, web_hash, root=root)
+                if need_server or need_web:
+                    execute(
+                        [*compose, "build"],
+                        env={"YPOINT_SERVER_DEPS_HASH": server_hash, "YPOINT_WEB_DEPS_HASH": web_hash},
+                    )
+                    server_rebuilt = need_server
+            else:
+                execute([*compose, "build"])
+                server_rebuilt = True
         print("[4/5] 启动数据库、Redis、独立沙箱服务、迁移、API、worker 和 Web，等待健康检查", flush=True)
+        already_running = False
+        if args.environment == "local" and not server_rebuilt:
+            already_running = bool(execute([*compose, "ps", "-q", "--status", "running", "api", "worker"], capture=True).split())
         execute([*compose, "up", "-d", "--no-build", "--wait", "--wait-timeout", str(args.wait_timeout)])
+        if args.environment == "local" and not server_rebuilt and already_running:
+            execute([*compose, "restart", "api", "worker"])
+            execute([*compose, "up", "-d", "--no-build", "--wait", "--wait-timeout", str(args.wait_timeout)])
         print("[5/5] 查看服务状态", flush=True)
         execute([*compose, "ps"])
     except subprocess.CalledProcessError as error:

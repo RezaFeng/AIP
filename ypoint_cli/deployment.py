@@ -344,6 +344,8 @@ def compose_command(environment: str, directory: Path, *, sandbox: bool = False,
     if not config.is_file():
         raise ValueError("请先执行 yp init 生成本环境的私有部署配置")
     command = ["docker", "compose", "--env-file", str(config), "-f", str(root / "docker-compose.yml")]
+    if environment == "local":
+        command.extend(["-f", str(root / "docker-compose.local.yml")])
     if environment == "production":
         command.extend(["-f", str(root / "docker-compose.production.yml")])
     if configured_https(read_private_values(config)):
