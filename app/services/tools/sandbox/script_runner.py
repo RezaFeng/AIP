@@ -15,7 +15,6 @@ from app.services.tools.sandbox.resources import (
     MAX_OUTPUT_BYTES,
     SandboxConfigurationError,
     SandboxExecutionError,
-    clear_verified_image_cache,
 )
 
 
@@ -208,13 +207,6 @@ FAILURE_MESSAGES = {
 }
 
 
-class EnvironmentBuildError(ValueError):
-    def __init__(self, code: ToolEnvironmentFailure, detail: str | None = None) -> None:
-        super().__init__(FAILURE_MESSAGES[code])
-        self.code = code
-        self.detail = detail
-
-
 def initial_environment_fields(requirements: list[str], previous: UserToolVersion | None = None) -> dict:
     fields = {key: None for key in ENVIRONMENT_FIELDS}
     fields["environment_state"] = ToolEnvironmentState.READY if requirements else ToolEnvironmentState.NOT_REQUIRED
@@ -247,10 +239,6 @@ def environment_output(version: UserToolVersion) -> dict:
         "message": message,
         "locked_requirements": version.environment_lock or [],
     }
-
-
-def clear_environment_verify_cache() -> None:
-    clear_verified_image_cache()
 
 
 async def pin_script_image(

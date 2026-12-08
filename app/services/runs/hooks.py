@@ -77,21 +77,12 @@ def register_delivery_message_id_resolver(resolver: DeliveryMessageIdResolver) -
     _DELIVERY_MESSAGE_ID_RESOLVER = resolver
 
 
-def unregister_delivery_message_id_resolver() -> None:
-    global _DELIVERY_MESSAGE_ID_RESOLVER
-    _DELIVERY_MESSAGE_ID_RESOLVER = None
-
-
 def get_delivery_message_id_resolver() -> DeliveryMessageIdResolver | None:
     return _DELIVERY_MESSAGE_ID_RESOLVER
 
 
 def register_interrupt_persisted_listener(name: str, listener: InterruptPersistedListener) -> None:
     _INTERRUPT_PERSISTED_LISTENERS[name] = listener
-
-
-def unregister_interrupt_persisted_listener(name: str) -> None:
-    _INTERRUPT_PERSISTED_LISTENERS.pop(name, None)
 
 
 def iter_interrupt_persisted_listeners() -> tuple[InterruptPersistedListener, ...]:

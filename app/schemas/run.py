@@ -1,10 +1,3 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-10-22 22:21:38
-# @Author  : yangyuexiong
-# @File    : run.py
-
-"""运行资源与交付元数据的公开响应结构。"""
-
 from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -29,7 +22,6 @@ from app.schemas.task_list import TaskListSnapshotOut
 
 
 class RunMetricsOut(BaseModel):
-    """本轮提交到终态的耗时及上游累计已报告用量。"""
 
     prompt_version: int | None = Field(default=None, description="本轮系统指令版本，历史快照为空", examples=[1, None])
     context_budget: dict | None = Field(default=None, description="最后完整模型请求的脱敏预算分解", examples=[None])
@@ -70,7 +62,6 @@ class RunOut(BaseModel):
 
     @classmethod
     def from_run(cls, run: object, event_seq: int) -> "RunOut":
-        """结合运行行与独立序列表水位构造对外运行响应。"""
         payload = {field: getattr(run, field) for field in cls.model_fields if field != "event_seq"}
         payload["event_seq"] = event_seq
         return cls.model_validate(payload)
@@ -100,15 +91,6 @@ class RunMessageOut(BaseModel):
     artifacts: list[GeneratedArtifactReferenceOut] = Field(default_factory=list, description="助手消息关联的生成产物", examples=[[]])
 
 
-class ApprovalActionOut(BaseModel):
-    name: str = Field(description="待审批工具名称", examples=["web_search"])
-    arguments_hash: str = Field(description="工具参数的服务端 HMAC-SHA256 摘要", examples=["a" * 64])
-    action_id: str | None = Field(default=None, description="绑定检查点、调用、参数及版本的动作 ID")
-    preview: dict | None = Field(default=None, description="经白名单脱敏的目标与数量预览，省略敏感及自由文本参数")
-    resource_id: str | None = Field(default=None, description="可安全展示的目标文件 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
-    resource_name: str | None = Field(default=None, description="当前仍归属审批人的目标文件名", examples=["notes.txt"])
-
-
 class InterruptOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -128,7 +110,6 @@ class InterruptOut(BaseModel):
 
 
 class RunDiagnosticsOut(BaseModel):
-    """一次采样可确认的运行阶段和时间。"""
 
     phase: RunDiagnosticPhase = Field(description="当前可确认的诊断阶段", examples=["waiting_for_model", "unknown"])
     reason_code: RunDiagnosticReason | None = Field(description="可确认的诊断原因，终态原因使用运行原字段", examples=[None, "insufficient_evidence"])
@@ -138,7 +119,6 @@ class RunDiagnosticsOut(BaseModel):
 
 
 class RunDetailOut(RunOut):
-    """本人运行详情，包含只读诊断。"""
 
     diagnostics: RunDiagnosticsOut = Field(
         description="仅运行详情附带的诊断快照",
@@ -155,7 +135,6 @@ class RunDetailOut(RunOut):
 
 
 class RunDetailResponse(BaseModel):
-    """运行详情成功响应。"""
 
     code: int = Field(description="业务状态码", examples=[200])
     message: str = Field(description="业务状态说明", examples=["操作成功"])
@@ -178,7 +157,6 @@ class WorkerStatusOut(BaseModel):
 
 
 class WorkerStatusResponse(BaseModel):
-    """管理员运行监控成功响应。"""
 
     code: int = Field(description="业务状态码", examples=[200])
     message: str = Field(description="业务状态说明", examples=["操作成功"])
@@ -186,7 +164,6 @@ class WorkerStatusResponse(BaseModel):
 
 
 class RunModelCallOut(BaseModel):
-    """脱敏后的单次平台模型尝试，旧记录允许缺少结果。"""
 
     sequence: int = Field(description="模型尝试起始事件序号", examples=[3])
     model_id: int | None = Field(description="模型目录 ID，历史记录可能为空", examples=[1, None])
@@ -224,7 +201,6 @@ class RunModelCallResponse(BaseModel):
 
 
 class PlatformRunOut(BaseModel):
-    """平台列表中无需读取运行内容即可查看的最少字段。"""
 
     id: str = Field(description="运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     state: RunState = Field(description="运行当前状态", examples=["completed"])

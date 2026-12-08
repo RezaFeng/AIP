@@ -260,7 +260,13 @@ class WorkerToolResolver:
         for source in active_sources:
             for spec in await source.specs(db, run, context=source_context):
                 registry.register(spec)
-        tools, interrupt_on = await registry.resolve(db, run, self._sessions, settings=self._settings)
+        tools, interrupt_on = await registry.resolve(
+            db,
+            run,
+            self._sessions,
+            settings=self._settings,
+            sandbox_manager=self._sandbox_manager,
+        )
         available_tools = [item for item, _ in run_tools]
         finalized = finalize_resolved_toolset(
             sessions=self._sessions,

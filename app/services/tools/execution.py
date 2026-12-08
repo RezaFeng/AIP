@@ -192,21 +192,6 @@ class ToolCapacityError(ValueError):
     pass
 
 
-def preparation_owner_has_capacity(
-    owner_id: InstrumentedAttribute[int],
-    now: datetime,
-    *,
-    settings: RunRuntimeSettings | None = None,
-) -> ColumnElement[bool]:
-    active = settings or RunRuntimeSettings()
-    occupied = select(func.count()).where(
-        ToolExecutionLease.kind == ToolLeaseKind.PREPARATION,
-        ToolExecutionLease.owner_id == owner_id,
-        ToolExecutionLease.expires_at > now,
-    ).scalar_subquery()
-    return occupied < active.tool_preparation_user_limit
-
-
 async def lock_tool_capacity(db: AsyncSession) -> None:
     table = ToolExecutionGate.__table__
     values = {

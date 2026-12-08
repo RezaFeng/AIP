@@ -28,6 +28,7 @@ class ToolContext:
     owner_id: int
     lease_token: str
     settings: AppSettings = field(default_factory=AppSettings)
+    sandbox_manager: Any = None
 
     async def require_active(self, db: AsyncSession, *, enabled: Callable[[AgentRun], bool]) -> AgentRun:
         run = await db.get(AgentRun, self.run_id)
@@ -93,6 +94,7 @@ class ToolSourceContext:
     model: ModelCatalog | None = None
     sandbox_manager: Any = None
     settings: AppSettings = field(default_factory=AppSettings)
+    sandbox_manager: Any = None
     run_tools: Sequence[Any] | None = None
     run_mcp_tools: Sequence[Any] | None = None
     skill_files: Mapping[str, str] | None = None
@@ -206,11 +208,19 @@ class ToolRegistry:
         sessions: async_sessionmaker[AsyncSession],
         *,
         settings: AppSettings | None = None,
+        sandbox_manager: Any = None,
     ) -> tuple[list[BaseTool], dict[str, bool]]:
         selected = [spec for spec in self._specs.values() if spec.enabled(run)]
         if not selected:
             return [], {}
-        context = ToolContext(sessions, run.id, run.owner_id, run.lease_token, settings=settings if settings is not None else AppSettings())
+        context = ToolContext(
+            sessions,
+            run.id,
+            run.owner_id,
+            run.lease_token,
+            settings=settings if settings is not None else AppSettings(),
+            sandbox_manager=sandbox_manager,
+        )
         active_required = [spec for spec in selected if spec.require_active_on_resolve]
         if active_required:
             await context.require_active(db, enabled=lambda current: all(spec.enabled(current) for spec in active_required))

@@ -1,102 +1,31 @@
-import asyncio
-import hashlib
 import json
+from contextlib import suppress
 from langchain_core.tools import BaseTool, ToolException, tool
 from pathlib import Path
 from pydantic import Field
-from sqlalchemy import and_, delete, or_, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import delete, select
 from typing import Annotated
 
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
-from app.core.enums.run import RunState
 from app.core.enums.tool import ToolFeedbackFailure
 from app.core.settings import AppSettings, ArtifactStorageSettings
 from app.models.artifact import Artifact, ArtifactSource
-from app.models.base import shanghai_now
-from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage, RunArtifactRead
-from app.services.artifacts.attachment_text import (
-    UTF8_TEXT_MEDIA_TYPES,
-    extract_context_text,
+from app.models.run import RunArtifactRead
+from app.services.artifacts.private_blob_store import delete_blob
+from app.services.artifacts.session_scope import (
+    find_readable_session_file,
+    list_scoped_session_files,
+    read_extracted_artifact_text,
 )
-from app.services.artifacts.private_blob_store import delete_blob, read_blob, using_s3
 from app.services.artifacts.store import (
     ArtifactValidationError,
     MAX_GENERATED_FILE_BYTES,
-    artifact_read_max_bytes,
     artifact_root,
-    can_access_result_source,
     stage_generated_artifact,
-    storage_path,
 )
 from app.services.tools.registry import ToolContext
 from app.services.tools.sandbox.provider import validate_sandbox_relpath
-from app.services.tools.sandbox.sessions import (
-    SandboxSessionManager,
-    find_readable_session_file,
-    session_file_run_scope,
-)
-from app.services.workspace.handoff import workspace_run_visible
-
-
-async def _list_scoped_session_files(db: AsyncSession, run: AgentRun, context: ToolContext, *, limit: int = 50) -> list[Artifact]:
-    scope = await session_file_run_scope(db, run)
-    now = shanghai_now(naive=True)
-    generated = (
-        await db.scalars(
-            select(Artifact)
-            .join(AgentRun, Artifact.run_id == AgentRun.id)
-            .where(
-                scope,
-                AgentRun.owner_id == context.owner_id,
-                or_(
-                    and_(AgentRun.state == RunState.COMPLETED, Artifact.state == ArtifactState.READY),
-                    and_(AgentRun.id == run.id, Artifact.state.in_((ArtifactState.READY, ArtifactState.PENDING))),
-                ),
-                Artifact.owner_id == context.owner_id,
-                Artifact.source == ArtifactOrigin.GENERATED,
-                Artifact.status == 1,
-                Artifact.is_deleted == 0,
-                or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
-            )
-            .order_by(Artifact.create_time.desc(), Artifact.id.desc())
-            .limit(limit),
-        )
-    ).all()
-    uploads = (
-        await db.execute(
-            select(Artifact, AgentRun)
-            .join(AgentMessageAttachment, AgentMessageAttachment.artifact_id == Artifact.id)
-            .join(AgentRunMessage, AgentRunMessage.id == AgentMessageAttachment.message_id)
-            .join(AgentRun, AgentRun.id == AgentRunMessage.run_id)
-            .where(
-                scope,
-                AgentRun.owner_id == context.owner_id,
-                Artifact.owner_id == context.owner_id,
-                Artifact.source == ArtifactOrigin.UPLOAD,
-                Artifact.state == ArtifactState.READY,
-                Artifact.status == 1,
-                Artifact.is_deleted == 0,
-                or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
-            )
-            .order_by(Artifact.create_time.desc(), Artifact.id.desc())
-            .limit(limit),
-        )
-    ).all()
-    candidates: dict[str, Artifact] = {}
-    for item in generated:
-        if item.tool_result is not None and not await can_access_result_source(db, item.run_id, run.owner_id, item.tool_result):
-            continue
-        owner_run = await db.get(AgentRun, item.run_id)
-        if owner_run is None or not await workspace_run_visible(db, owner_run):
-            continue
-        candidates[item.id] = item
-    for item, owner_run in uploads:
-        if not await workspace_run_visible(db, owner_run):
-            continue
-        candidates.setdefault(item.id, item)
-    ordered = sorted(candidates.values(), key=lambda item: (item.create_time, item.id), reverse=True)
-    return ordered[:limit]
+from app.services.tools.sandbox.sessions import SandboxSessionManager, resolve_tool_sandbox_manager
 
 
 def list_session_files_tool(context: ToolContext) -> BaseTool:
@@ -112,7 +41,7 @@ def list_session_files_tool(context: ToolContext) -> BaseTool:
     async def list_session_files() -> str:
         async with context.sessions() as db:
             run = await context.require_active(db, enabled=lambda current: current.id == context.run_id)
-            items = await _list_scoped_session_files(db, run, context)
+            items = await list_scoped_session_files(db, run, context.owner_id)
         return json.dumps(
             [
                 {
@@ -165,23 +94,14 @@ def read_session_file_tool(context: ToolContext) -> BaseTool:
             byte_size, expected_hash = item.byte_size, item.sha256
         artifact_settings = context.settings.artifact if hasattr(context, "settings") else ArtifactStorageSettings()
         try:
-            content = await read_blob(
-                artifact_root(artifact_settings),
+            extracted = await read_extracted_artifact_text(
                 key,
-                max_bytes=artifact_read_max_bytes(artifact_settings),
+                expected_sha256=expected_hash,
+                expected_size=byte_size,
+                media_type=media_type,
+                root=artifact_root(artifact_settings),
                 settings=artifact_settings,
             )
-            if len(content) != byte_size or hashlib.sha256(content).hexdigest() != expected_hash:
-                raise ValueError("文件不可读取")
-            if media_type in UTF8_TEXT_MEDIA_TYPES:
-                extracted = content.decode("utf-8")
-            else:
-                extracted = await asyncio.to_thread(
-                    extract_context_text,
-                    content,
-                    media_type,
-                    max_bytes=artifact_settings.attachment_context_max_bytes,
-                )
         except Exception:
             raise ValueError("文件不可读取") from None
         if offset > len(extracted):
@@ -227,7 +147,7 @@ def publish_workspace_file_tool(
     sandbox_manager: SandboxSessionManager | None = None,
 ) -> BaseTool:
     settings = getattr(context, "settings", None) or AppSettings()
-    manager = sandbox_manager if sandbox_manager is not None else SandboxSessionManager(settings=settings)
+    manager = resolve_tool_sandbox_manager(context, sandbox_manager)
 
     @tool(
         "publish_workspace_file",
@@ -350,14 +270,8 @@ def delete_session_file_tool(context: ToolContext) -> BaseTool:
             await db.execute(delete(ArtifactSource).where(ArtifactSource.target_artifact_id == item.id))
             await db.delete(item)
         if storage_key:
-            root = artifact_root(settings.artifact)
-            try:
-                if using_s3(settings.artifact):
-                    await delete_blob(root, storage_key, settings=settings.artifact)
-                else:
-                    storage_path(root, storage_key).unlink(missing_ok=True)
-            except OSError:
-                pass
+            with suppress(OSError, ValueError):
+                await delete_blob(artifact_root(settings.artifact), storage_key, settings=settings.artifact)
         return json.dumps(
             {
                 "deleted": True,

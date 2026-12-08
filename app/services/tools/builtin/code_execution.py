@@ -8,6 +8,7 @@ from pydantic import Field
 
 from app.core.enums.tool import BuiltinCapability
 from app.core.settings import AppSettings
+from app.services.artifacts.session_scope import normalize_extra_input_ids
 from app.services.tools.execution import effective_tool_timeout
 from app.services.tools.registry import ToolContext
 from app.services.tools.sandbox.provider import (
@@ -16,7 +17,7 @@ from app.services.tools.sandbox.provider import (
     SandboxInstance,
     validate_sandbox_relpath,
 )
-from app.services.tools.sandbox.sessions import SandboxSessionManager
+from app.services.tools.sandbox.sessions import SandboxSessionManager, resolve_tool_sandbox_manager
 
 
 async def run_sandbox_execution(
@@ -85,7 +86,7 @@ def code_execution_tool(
     sandbox_manager: SandboxSessionManager | None = None,
 ) -> BaseTool:
     settings = getattr(context, "settings", None) or AppSettings()
-    manager = sandbox_manager if sandbox_manager is not None else SandboxSessionManager(settings=settings)
+    manager = resolve_tool_sandbox_manager(context, sandbox_manager)
 
     @tool(
         "execute_python",
@@ -106,9 +107,10 @@ def code_execution_tool(
             Field(default=None, max_length=10, description="可选；额外只读挂载至 /input/ 的历史已固化文件或跨成员交付 artifact_id 列表（最多 10 个，来自 list_session_files）"),
         ] = None,
     ) -> str:
-        extra_ids = list(dict.fromkeys(item.strip() for item in (input_artifact_ids or []) if isinstance(item, str) and item.strip()))
-        if len(extra_ids) > 10:
-            raise ToolException("单次最多额外指定 10 个输入文件")
+        try:
+            extra_ids = normalize_extra_input_ids(input_artifact_ids)
+        except ValueError as exc:
+            raise ToolException(str(exc)) from None
         return await run_sandbox_execution(
             context,
             manager,
@@ -141,7 +143,7 @@ def bash_execution_tool(
     sandbox_manager: SandboxSessionManager | None = None,
 ) -> BaseTool:
     settings = getattr(context, "settings", None) or AppSettings()
-    manager = sandbox_manager if sandbox_manager is not None else SandboxSessionManager(settings=settings)
+    manager = resolve_tool_sandbox_manager(context, sandbox_manager)
 
     @tool(
         "execute_bash",
@@ -166,9 +168,10 @@ def bash_execution_tool(
             raise ToolException("待执行的 Bash 命令不能为空")
         if len(command.encode("utf-8")) > MAX_CODE_BYTES:
             raise ToolException("Bash 命令不能超过 64 KiB")
-        extra_ids = list(dict.fromkeys(item.strip() for item in (input_artifact_ids or []) if isinstance(item, str) and item.strip()))
-        if len(extra_ids) > 10:
-            raise ToolException("单次最多额外指定 10 个输入文件")
+        try:
+            extra_ids = normalize_extra_input_ids(input_artifact_ids)
+        except ValueError as exc:
+            raise ToolException(str(exc)) from None
         try:
             clean_cwd = _normalize_bash_cwd(cwd)
         except ValueError as exc:

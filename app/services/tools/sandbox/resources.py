@@ -6,7 +6,6 @@ import re
 import shutil
 import tempfile
 import time
-from collections import OrderedDict
 from contextlib import asynccontextmanager, contextmanager
 from loguru import logger
 from pathlib import Path
@@ -24,34 +23,6 @@ from app.models.tool import ToolExecutionLease, ToolInvocation, UserToolVersion
 BUILD_RESERVATION_BYTES = 512 * 1024 * 1024
 MAX_OUTPUT_BYTES = 64 * 1024
 RESOURCE_MARKER = ".yp-resource.json"
-_MAX_IMAGE_CACHE_ENTRIES = 256
-_IMAGE_CACHE_TTL_SECONDS = 60.0
-_VERIFIED_IMAGE_CACHE: OrderedDict[str, float] = OrderedDict()
-
-
-def is_verified_image_cached(image: str) -> bool:
-    now = time.monotonic()
-    expires = _VERIFIED_IMAGE_CACHE.get(image)
-    if expires is None or expires <= now:
-        _VERIFIED_IMAGE_CACHE.pop(image, None)
-        return False
-    _VERIFIED_IMAGE_CACHE.move_to_end(image)
-    return True
-
-
-def cache_verified_image(image: str) -> None:
-    _VERIFIED_IMAGE_CACHE[image] = time.monotonic() + _IMAGE_CACHE_TTL_SECONDS
-    _VERIFIED_IMAGE_CACHE.move_to_end(image)
-    while len(_VERIFIED_IMAGE_CACHE) > _MAX_IMAGE_CACHE_ENTRIES:
-        _VERIFIED_IMAGE_CACHE.popitem(last=False)
-
-
-def invalidate_verified_image(image: str) -> None:
-    _VERIFIED_IMAGE_CACHE.pop(image, None)
-
-
-def clear_verified_image_cache() -> None:
-    _VERIFIED_IMAGE_CACHE.clear()
 
 
 class ToolStorageCapacityError(ValueError):
@@ -66,18 +37,6 @@ def dependency_root(settings: ScriptSandboxSettings | None = None) -> Path:
 
 def resource_scope(settings: ScriptSandboxSettings | None = None) -> str:
     return hashlib.sha256(str(dependency_root(settings)).encode()).hexdigest()[:24]
-
-
-def resource_labels(timeout_seconds: int, *, mcp_run_id: str | None = None, settings: ScriptSandboxSettings | None = None) -> list[str]:
-    return [
-        "--label",
-        "y-point.managed=tool",
-        "--label",
-        f"y-point.scope={resource_scope(settings)}",
-        "--label",
-        f"y-point.deadline={int(time.time()) + timeout_seconds + 30}",
-        *(["--label", f"y-point.mcp-run-id={mcp_run_id}"] if mcp_run_id is not None else []),
-    ]
 
 
 def _directory_bytes(path: Path) -> int:
@@ -193,11 +152,6 @@ async def read_bounded_stream(stream: asyncio.StreamReader, *, max_bytes: int = 
         else:
             truncated = True
     return bytes(result), truncated
-
-
-async def read_bounded_output(stream: asyncio.StreamReader) -> bytes:
-    data, _ = await read_bounded_stream(stream, max_bytes=MAX_OUTPUT_BYTES, truncate=False)
-    return data
 
 
 @contextmanager

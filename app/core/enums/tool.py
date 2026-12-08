@@ -1,32 +1,25 @@
-# -*- coding: utf-8 -*-
-"""Tool 来源、策略、环境准备、结果缓存与内置能力枚举。"""
-
 from enum import StrEnum
 
 
 class ToolKind(StrEnum):
-    """工具执行来源。"""
 
     SCRIPT = "script"
     MCP = "mcp"
 
 
 class ScriptLanguage(StrEnum):
-    """沙箱支持的脚本语言。"""
 
     PYTHON = "python"
     BASH = "bash"
 
 
 class ToolEffect(StrEnum):
-    """工具的副作用类别。"""
 
     READ = "read"
     WRITE = "write"
 
 
 class ToolApprovalMode(StrEnum):
-    """MCP 所有者的审批默认或工具覆盖方式。"""
 
     INHERIT = "inherit"
     WRITES = "writes"
@@ -34,19 +27,7 @@ class ToolApprovalMode(StrEnum):
     NEVER = "never"
 
 
-class ToolEffectSource(StrEnum):
-    """MCP 读写判断的证据来源，未知不等于已证实写入。"""
-
-    REMOTE_READ = "remote_read"
-    REMOTE_WRITE = "remote_write"
-    OWNER_READ = "owner_read"
-    OWNER_WRITE = "owner_write"
-    UNKNOWN = "unknown"
-    LEGACY = "legacy"
-
-
 class ToolCallability(StrEnum):
-    """当前使用者基于配置和权限的可调用状态。"""
 
     DIRECT = "direct"
     APPROVAL_REQUIRED = "approval_required"
@@ -54,7 +35,6 @@ class ToolCallability(StrEnum):
 
 
 class ToolBlockReason(StrEnum):
-    """工具元数据预检的稳定阻断原因。"""
 
     ACCESS_DENIED = "access_denied"
     DISABLED = "disabled"
@@ -69,7 +49,6 @@ class ToolBlockReason(StrEnum):
 
 
 class RecoveryPolicy(StrEnum):
-    """工具执行后的恢复策略。"""
 
     SAFE = "safe"
     IDEMPOTENT = "idempotent"
@@ -78,7 +57,6 @@ class RecoveryPolicy(StrEnum):
 
 
 class ToolResultCacheOutcome(StrEnum):
-    """统一只读工具结果缓存的命中与旁路结果。"""
 
     HIT = "hit"
     MISS = "miss"
@@ -87,7 +65,6 @@ class ToolResultCacheOutcome(StrEnum):
 
 
 class ToolInvocationState(StrEnum):
-    """用户工具调用的审计状态。"""
 
     RUNNING = "running"
     COMPLETED = "completed"
@@ -96,7 +73,6 @@ class ToolInvocationState(StrEnum):
 
 
 class ToolFeedbackFailure(StrEnum):
-    """工具可反馈给模型修正的输入问题，执行与审计状态分别判断。"""
 
     INVALID_ARGUMENTS = "invalid_tool_arguments"
     SCRIPT_INPUT_REJECTED = "script_input_rejected"
@@ -105,7 +81,6 @@ class ToolFeedbackFailure(StrEnum):
 
 
 class ToolEnvironmentState(StrEnum):
-    """用户脚本依赖环境的准备状态。"""
 
     NOT_REQUIRED = "not_required"
     PENDING = "pending"
@@ -115,7 +90,6 @@ class ToolEnvironmentState(StrEnum):
 
 
 class ToolEnvironmentFailure(StrEnum):
-    """向所有者公开的脱敏环境准备失败类别。"""
 
     IMAGE_UNAVAILABLE = "image_unavailable"
     DEPENDENCIES_UNAVAILABLE = "dependencies_unavailable"
@@ -129,28 +103,24 @@ class ToolEnvironmentFailure(StrEnum):
 
 
 class ToolLeaseKind(StrEnum):
-    """工具执行及依赖准备的并发资源类别。"""
 
     CALL = "call"
     PREPARATION = "preparation"
 
 
 class ToolResultDelivery(StrEnum):
-    """已确认成功的工具结果交付状态。"""
 
     STORED = "stored"
     UNAVAILABLE = "unavailable"
 
 
 class ToolResultScope(StrEnum):
-    """已保存结果覆盖的输出范围。"""
 
     MCP_RESPONSE_REDACTED = "single_response_redacted"
     SCRIPT_OUTPUT = "single_script_output"
 
 
 class BuiltinCapability(StrEnum):
-    """Agent 可配置的平台内置能力标识。"""
 
     CODE_EXECUTION = "code_execution"
 

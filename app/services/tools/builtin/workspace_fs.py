@@ -6,7 +6,7 @@ from typing import Annotated
 from app.core.settings import AppSettings
 from app.services.tools.registry import ToolContext
 from app.services.tools.sandbox.provider import MAX_WORKSPACE_TEXT_BYTES, validate_sandbox_relpath
-from app.services.tools.sandbox.sessions import SandboxSessionManager
+from app.services.tools.sandbox.sessions import SandboxSessionManager, resolve_tool_sandbox_manager
 
 
 def _apply_exact_text_edit(current: str, old_text: str, new_text: str, *, replace_all: bool) -> tuple[str, int]:
@@ -25,17 +25,13 @@ def _apply_exact_text_edit(current: str, old_text: str, new_text: str, *, replac
     return updated, occurrences if replace_all else 1
 
 
-def _resolve_manager(settings: AppSettings, sandbox_manager: SandboxSessionManager | None) -> SandboxSessionManager:
-    return sandbox_manager if sandbox_manager is not None else SandboxSessionManager(settings=settings)
-
-
 def write_workspace_file_tool(
     context: ToolContext,
     *,
     sandbox_manager: SandboxSessionManager | None = None,
 ) -> BaseTool:
     settings = getattr(context, "settings", None) or AppSettings()
-    manager = _resolve_manager(settings, sandbox_manager)
+    manager = resolve_tool_sandbox_manager(context, sandbox_manager)
 
     @tool(
         "write_workspace_file",
@@ -89,7 +85,7 @@ def edit_workspace_file_tool(
     sandbox_manager: SandboxSessionManager | None = None,
 ) -> BaseTool:
     settings = getattr(context, "settings", None) or AppSettings()
-    manager = _resolve_manager(settings, sandbox_manager)
+    manager = resolve_tool_sandbox_manager(context, sandbox_manager)
 
     @tool(
         "edit_workspace_file",
@@ -150,7 +146,7 @@ def read_workspace_file_tool(
     sandbox_manager: SandboxSessionManager | None = None,
 ) -> BaseTool:
     settings = getattr(context, "settings", None) or AppSettings()
-    manager = _resolve_manager(settings, sandbox_manager)
+    manager = resolve_tool_sandbox_manager(context, sandbox_manager)
 
     @tool(
         "read_workspace_file",
@@ -210,7 +206,7 @@ def list_workspace_files_tool(
     sandbox_manager: SandboxSessionManager | None = None,
 ) -> BaseTool:
     settings = getattr(context, "settings", None) or AppSettings()
-    manager = _resolve_manager(settings, sandbox_manager)
+    manager = resolve_tool_sandbox_manager(context, sandbox_manager)
 
     @tool(
         "list_workspace_files",

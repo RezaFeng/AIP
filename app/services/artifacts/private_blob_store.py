@@ -1,11 +1,5 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-10-24 22:48:04
-# @Author  : yangyuexiong
-# @File    : private_blob_store.py
-
-"""以随机键访问本地私有目录或私有 S3 兼容对象存储。"""
-
 import asyncio
+import os
 from collections.abc import AsyncIterator
 from datetime import datetime
 from pathlib import Path
@@ -17,13 +11,11 @@ from app.core.settings import ArtifactStorageSettings
 
 
 def _check_key(key: str) -> None:
-    """存储键只能是服务端生成的 32 位小写十六进制值。"""
     if len(key) != 32 or any(char not in "0123456789abcdef" for char in key):
         raise ValueError("文件存储键无效")
 
 
 def _object_key(key: str, settings: ArtifactStorageSettings | None = None) -> str:
-    """将随机键限制在本服务的对象前缀下。"""
     _check_key(key)
     prefix = (settings if settings is not None else ArtifactStorageSettings()).s3_prefix
     if not prefix or not prefix.endswith("/") or prefix.startswith("/") or ".." in prefix.split("/"):
@@ -32,7 +24,6 @@ def _object_key(key: str, settings: ArtifactStorageSettings | None = None) -> st
 
 
 def using_s3(settings: ArtifactStorageSettings | None = None) -> bool:
-    """显式选择对象存储，拒绝未知存储模式。"""
     backend = (settings if settings is not None else ArtifactStorageSettings()).storage_backend
     if backend not in {"local", "s3"}:
         raise ValueError("文件存储后端无效")
@@ -40,7 +31,6 @@ def using_s3(settings: ArtifactStorageSettings | None = None) -> bool:
 
 
 def _client(settings: ArtifactStorageSettings | None = None):
-    """使用显式密钥或部署环境的 IAM 凭据链创建 S3 客户端。"""
     active = settings if settings is not None else ArtifactStorageSettings()
     if not active.s3_bucket:
         raise ValueError("未配置私有对象存储桶")
@@ -64,7 +54,6 @@ def _client(settings: ArtifactStorageSettings | None = None):
 
 
 async def store_blob(root: Path, key: str, path: Path, *, settings: ArtifactStorageSettings | None = None) -> None:
-    """写入私有对象；本地文件路径由调用方在事务失败时清理。"""
     active = settings if settings is not None else ArtifactStorageSettings()
     if not using_s3(active):
         return
@@ -79,8 +68,24 @@ async def store_blob(root: Path, key: str, path: Path, *, settings: ArtifactStor
     )
 
 
+async def write_bytes_blob(root: Path, key: str, data: bytes, *, settings: ArtifactStorageSettings | None = None) -> None:
+    active = settings if settings is not None else ArtifactStorageSettings()
+    _check_key(key)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp_path = root / f".{key}.tmp"
+    descriptor = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "wb") as stream:
+        stream.write(data)
+    if using_s3(active):
+        try:
+            await store_blob(root, key, tmp_path, settings=active)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+    else:
+        os.replace(tmp_path, root / key)
+
+
 async def read_blob(root: Path, key: str, *, max_bytes: int, settings: ArtifactStorageSettings | None = None) -> bytes:
-    """有界读取私有对象；调用方先完成所有权和状态检查。"""
     active = settings if settings is not None else ArtifactStorageSettings()
     _check_key(key)
     if not using_s3(active):
@@ -90,9 +95,7 @@ async def read_blob(root: Path, key: str, *, max_bytes: int, settings: ArtifactS
         with path.open("rb") as stream:
             content = stream.read(max_bytes + 1)
     else:
-
         def fetch() -> bytes:
-            """有界读取 S3 对象正文，并确保关闭远端响应流。"""
             response = _client(active).get_object(Bucket=active.s3_bucket, Key=_object_key(key, active))
             body = response["Body"]
             try:
@@ -107,7 +110,6 @@ async def read_blob(root: Path, key: str, *, max_bytes: int, settings: ArtifactS
 
 
 async def delete_blob(root: Path, key: str, *, settings: ArtifactStorageSettings | None = None) -> None:
-    """删除随机键对应的私有文件或对象。"""
     active = settings if settings is not None else ArtifactStorageSettings()
     _check_key(key)
     if not using_s3(active):
@@ -122,7 +124,6 @@ async def old_blob_batches(
     batch_size: int,
     settings: ArtifactStorageSettings | None = None,
 ) -> AsyncIterator[list[str]]:
-    """分页列出本服务前缀下的旧对象，不将全桶键载入内存。"""
     active = settings if settings is not None else ArtifactStorageSettings()
     if not using_s3(active):
         return

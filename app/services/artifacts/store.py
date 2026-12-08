@@ -1,10 +1,3 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-10-23 15:24:18
-# @Author  : yangyuexiong
-# @File    : artifact_store.py
-
-"""管理受限上传及私有文件路径。"""
-
 import hashlib
 import asyncio
 import os
@@ -51,7 +44,6 @@ MAX_FILES = 5
 
 
 def upload_max_bytes(settings: ArtifactStorageSettings | None = None) -> int:
-    """读取当前对话上传文件的字节上限。"""
     return (settings if settings is not None else ArtifactStorageSettings()).upload_max_bytes
 
 
@@ -88,11 +80,10 @@ GENERATED_TEXT_MEDIA_TYPES = {
 
 
 class ArtifactValidationError(ValueError):
-    """上传文件不符合格式或大小限制。"""
+    pass
 
 
 def artifact_root(settings: ArtifactStorageSettings | None = None) -> Path:
-    """解析不公开的文件目录并限制目录访问权限。"""
     configured = Path((settings if settings is not None else ArtifactStorageSettings()).storage_dir).expanduser()
     root = configured if configured.is_absolute() else BASE_DIR / configured
     if root.is_symlink() or root.parent.is_symlink():
@@ -104,14 +95,12 @@ def artifact_root(settings: ArtifactStorageSettings | None = None) -> Path:
 
 
 def storage_path(root: Path, key: str) -> Path:
-    """仅使用服务端生成的随机键定位文件。"""
     if len(key) != 32 or any(char not in "0123456789abcdef" for char in key):
         raise ArtifactValidationError("无效的文件存储键")
     return root / key
 
 
 def _validate_office(path: Path, suffix: str) -> None:
-    """检查 Office 容器结构和解压上限，不执行其中内容。"""
     try:
         with zipfile.ZipFile(path) as archive:
             infos = archive.infolist()
@@ -192,7 +181,6 @@ def validate_file(path: Path, filename: str, *, generated: bool = False, allow_c
 
 
 async def scan_file(path: Path, *, settings: ArtifactStorageSettings | None = None) -> None:
-    """按配置调用 ClamAV；启用时无扫描器、超时或错误均拒绝文件。"""
     if not (settings if settings is not None else ArtifactStorageSettings()).require_malware_scan:
         return
     scanner = shutil.which("clamscan")
@@ -220,7 +208,6 @@ async def enforce_owner_quota(
     add_bytes: int,
     settings: ArtifactStorageSettings | None = None,
 ) -> None:
-    """锁定所有者记录后核算仍有效文件的数量与字节数。"""
     active = settings if settings is not None else ArtifactStorageSettings()
     if active.owner_max_files < 1 or active.owner_max_bytes < 1:
         raise ArtifactValidationError("文件配额配置无效")
@@ -249,7 +236,6 @@ async def _cleanup_uncommitted_blob(
     remote_attempted: bool,
     settings: ArtifactStorageSettings | None = None,
 ) -> None:
-    """清理失败写入；清理故障交由孤儿扫描重试，不覆盖原始异常。"""
     for path in (root / f".{key}.tmp", storage_path(root, key)):
         try:
             path.unlink(missing_ok=True)
@@ -263,7 +249,6 @@ async def _cleanup_uncommitted_blob(
 
 
 def artifact_read_max_bytes(settings: ArtifactStorageSettings | None = None) -> int:
-    """兼顾上传附件与独立生成产物的读取上限。"""
     return max(upload_max_bytes(settings), MAX_GENERATED_FILE_BYTES)
 
 
@@ -276,7 +261,6 @@ async def save_upload(
     allow_csv: bool = False,
     settings: ArtifactStorageSettings | None = None,
 ) -> tuple[Artifact, Path]:
-    """限量写入临时文件，校验后原子转入私有目录。"""
     active = settings if settings is not None else ArtifactStorageSettings()
     max_bytes = upload_max_bytes(active) if max_bytes is None else max_bytes
     filename = file.filename or ""
@@ -342,7 +326,6 @@ async def publish_generated_artifact(
     settings: ArtifactStorageSettings | None = None,
     redis_enabled: bool = False,
 ) -> Artifact:
-    """在已完成 Run 下幂等发布经过格式校验的生成文件。"""
     active = settings if settings is not None else ArtifactStorageSettings()
     if not publication_key or len(publication_key) > 128 or not content or len(content) > MAX_GENERATED_FILE_BYTES:
         raise ArtifactValidationError("产物发布参数无效或文件超过 10 MiB")
@@ -458,36 +441,7 @@ async def publish_generated_artifact(
         raise
 
 
-async def stage_generated_text_artifact(
-    sessions: async_sessionmaker[AsyncSession],
-    run_id: str,
-    owner_id: int,
-    lease_token: str,
-    filename: str,
-    content: str,
-    root: Path,
-    *,
-    settings: ArtifactStorageSettings | None = None,
-    redis_enabled: bool = False,
-) -> Artifact:
-    """保留 TXT 工具的暂存入口与发布键。"""
-    if Path(filename).suffix.lower() != ".txt":
-        raise ArtifactValidationError("生成文件必须是 TXT")
-    return await stage_generated_artifact(
-        sessions,
-        run_id,
-        owner_id,
-        lease_token,
-        filename,
-        content.encode("utf-8"),
-        root,
-        settings=settings,
-        redis_enabled=redis_enabled,
-    )
-
-
 async def can_access_result_source(db: AsyncSession, run_id: str | None, owner_id: int, source: dict) -> bool:
-    """对脚本快照重验共享 Agent 和跨所有者脚本的当前可见性。"""
     if source.get("tool_kind") != ToolKind.SCRIPT:
         return True
     run = await db.get(AgentRun, run_id) if run_id is not None else None
@@ -520,7 +474,6 @@ async def stage_generated_artifact(
     settings: ArtifactStorageSettings | None = None,
     redis_enabled: bool = False,
 ) -> Artifact:
-    """幂等暂存生成文件，并即时私有发布已确认成功的工具结果。"""
     active = settings if settings is not None else ArtifactStorageSettings()
     suffix = Path(filename).suffix.lower()
     if suffix not in MEDIA_TYPES | GENERATED_TEXT_MEDIA_TYPES or len(filename) > 120:
@@ -532,7 +485,6 @@ async def stage_generated_artifact(
     digest = hashlib.sha256(data).hexdigest()
 
     async def existing_artifact() -> Artifact | None:
-        """按运行和发布键读取已有产物以判断幂等复用。"""
         async with sessions() as db:
             item = await db.scalar(select(Artifact).where(Artifact.run_id == run_id, Artifact.publication_key == publication_key))
             if item is not None and tool_result is not None:
@@ -713,7 +665,6 @@ async def stage_generated_artifact(
 
 
 async def _remove_unreferenced_local_files(sessions: async_sessionmaker[AsyncSession], paths: list[Path], *, limit: int) -> int:
-    """按文件存储键批量核对引用，最多删除本批中的 limit 个孤儿。"""
     keys = [path.name for path in paths if not path.name.endswith(".tmp")]
     async with sessions() as db:
         referenced = (
@@ -746,7 +697,6 @@ async def prune_artifacts(
     limit: int = 1000,
     settings: ArtifactStorageSettings | None = None,
 ) -> tuple[int, int]:
-    """撤销过期文件并清理宽限期外、未被业务库引用的孤儿文件。"""
     if not 1 <= limit <= 1000:
         raise ValueError("无效的文件清理批量")
     now = shanghai_now(naive=True)

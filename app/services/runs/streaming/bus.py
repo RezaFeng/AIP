@@ -92,13 +92,6 @@ def _read_local_stream_after(stream_key: str, after_id: str) -> list[tuple[str, 
     return [(eid, payload) for eid, payload in bucket.entries if int(eid.split("-", 1)[0]) > after_seq]
 
 
-def _local_stream_tail_id(stream_key: str) -> str:
-    bucket = _LOCAL_STREAMS.get(stream_key)
-    if bucket is None or not bucket.entries:
-        return "0-0"
-    return bucket.entries[-1][0]
-
-
 def _decode_stream_entry(raw_fields: dict) -> dict | None:
     raw = raw_fields.get(b"data") if b"data" in raw_fields else raw_fields.get("data")
     if raw is None:

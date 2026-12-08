@@ -1,8 +1,3 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-10-21 16:46:46
-# @Author  : yangyuexiong
-# @File    : security.py
-
 import hashlib
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -30,12 +25,10 @@ bearer_scheme = HTTPBearer(auto_error=False, scheme_name="BearerAuth")
 
 
 def utc_now() -> datetime:
-    """返回用于令牌和会话有效期比较的 UTC 时间。"""
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 def validate_password(password: str) -> None:
-    """校验新密码的长度和字符组成。"""
     if (
         len(password) < 12
         or len(password.encode()) > 72
@@ -47,13 +40,11 @@ def validate_password(password: str) -> None:
 
 
 def new_refresh_token() -> tuple[str, str]:
-    """生成刷新令牌原文及供数据库保存的摘要。"""
     token = secrets.token_urlsafe(48)
     return token, hashlib.sha256(token.encode()).hexdigest()
 
 
 def make_access_token(admin: Admin, session_id: str, *, expires_in: int = ACCESS_TOKEN_SECONDS) -> str:
-    """为指定用户和会话签发访问令牌。"""
     now = datetime.now(timezone.utc)
     return jwt.encode(
         {
@@ -71,7 +62,6 @@ def make_access_token(admin: Admin, session_id: str, *, expires_in: int = ACCESS
 
 
 def make_stream_ticket(admin: Admin, session_id: str, run_id: str) -> str:
-    """签发仅能订阅指定 Run 的短期 SSE Cookie 凭证。"""
     now = datetime.now(timezone.utc)
     return jwt.encode(
         {
@@ -90,7 +80,6 @@ def make_stream_ticket(admin: Admin, session_id: str, run_id: str) -> str:
 
 
 def make_workspace_stream_ticket(admin: Admin, session_id: str, thread_id: str) -> str:
-    """签发仅能订阅指定工作区主对话的短期 SSE Cookie 凭证。"""
     now = datetime.now(timezone.utc)
     return jwt.encode(
         {
@@ -109,7 +98,6 @@ def make_workspace_stream_ticket(admin: Admin, session_id: str, thread_id: str) 
 
 
 def unauthorized() -> CustomException:
-    """构造统一格式的未授权业务异常。"""
     return CustomException(status_code=401, custom_code=401, detail="未授权或令牌已失效")
 
 
@@ -118,7 +106,6 @@ async def get_current_admin(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     db: AsyncSession = Depends(get_db_session),
 ) -> Admin:
-    """校验 Bearer 令牌、用户状态及数据库会话，并返回当前用户。"""
     if credentials is None:
         raise unauthorized()
     try:
@@ -143,7 +130,6 @@ async def get_current_admin(
 
 
 async def _verified_admin(request: Request, db: AsyncSession, admin_id: int, session_id: str, token_version: int, expires_at: int) -> Admin:
-    """核对用户、登录会话和令牌版本，并保存 SSE 续流所需状态。"""
     admin = await db.get(Admin, admin_id)
     auth_session = await db.get(AuthSession, session_id)
     if (
@@ -171,7 +157,6 @@ async def _verified_stream_cookie(
     claim_key: str,
     expected_value: str,
 ) -> Admin:
-    """校验证书类型与作用域标识绑定的短期 SSE Cookie。"""
     ticket = request.cookies.get(STREAM_COOKIE_NAME)
     if not ticket:
         raise unauthorized()
@@ -201,7 +186,6 @@ async def get_stream_admin(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     db: AsyncSession = Depends(get_db_session),
 ) -> Admin:
-    """SSE 可使用原有 Bearer 或指定 Run 的短期 HttpOnly Cookie。"""
     if credentials is not None:
         return await get_current_admin(request, credentials, db)
     return await _verified_stream_cookie(request, db, expected_type="stream", claim_key="rid", expected_value=run_id)
@@ -213,23 +197,15 @@ async def get_workspace_stream_admin(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     db: AsyncSession = Depends(get_db_session),
 ) -> Admin:
-    """工作区 SSE 可使用原有 Bearer 或绑定到指定主对话的短期 Cookie。"""
     if credentials is not None:
         return await get_current_admin(request, credentials, db)
     return await _verified_stream_cookie(request, db, expected_type="workspace_stream", claim_key="tid", expected_value=thread_id)
 
 
 async def require_admin(admin: Admin = Depends(get_current_admin)) -> Admin:
-    """检查当前用户是否具有管理员角色。"""
     if admin.role != UserRole.ADMIN:
         raise CustomException(status_code=403, custom_code=403, detail="需要管理员权限")
     return admin
-
-
-def authorize_owner(admin: Admin, owner_id: int) -> None:
-    """仅允许资源所有者或管理员访问指定资源。"""
-    if admin.role != UserRole.ADMIN and admin.id != owner_id:
-        raise CustomException(status_code=404, custom_code=10002, detail="资源不存在")
 
 
 check_admin_existence = get_current_admin

@@ -178,7 +178,6 @@ def test_dependency_free_versions_pin_once_and_never_follow_mutable_tag(tmp_path
         try:
             async with sessions() as db:
                 for index, language in enumerate((ScriptLanguage.PYTHON, ScriptLanguage.BASH), start=1):
-                    tool_environments.clear_environment_verify_cache()
                     version = UserToolVersion(
                         tool_id=index,
                         version=1,
