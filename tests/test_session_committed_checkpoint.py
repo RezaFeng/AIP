@@ -168,10 +168,10 @@ def test_migration_100_backfills_committed_checkpoint_id(tmp_path: Path) -> None
                     text(
                         "INSERT INTO yp_agent_run "
                         "(id, owner_id, agent_id, session_id, thread_id, state, version, checkpoint_id, "
-                        "agent_knowledge_mode, agent_thinking_mode, agent_builtin_capabilities, tool_timeout_seconds, "
+                        "agent_thinking_mode, agent_builtin_capabilities, tool_timeout_seconds, "
                         "publish_answer_artifact, model_call_count, reported_total_tokens, require_mcp_approval, tool_call_count, "
                         "create_time, update_time, create_timestamp, update_timestamp, is_deleted, status) "
-                        "VALUES ('r1', 1, 1, 's1', 't1', 'completed', 1, 'ckpt-old', 'auto', 'auto', '[]', 120, 0, 0, 0, 0, 0, "
+                        "VALUES ('r1', 1, 1, 's1', 't1', 'completed', 1, 'ckpt-old', 'auto', '[]', 120, 0, 0, 0, 0, 0, "
                         "'2026-12-07 10:01:00', '2026-12-07 10:01:00', 1, 1, 0, 1)"
                     )
                 )
@@ -179,10 +179,10 @@ def test_migration_100_backfills_committed_checkpoint_id(tmp_path: Path) -> None
                     text(
                         "INSERT INTO yp_agent_run "
                         "(id, owner_id, agent_id, session_id, thread_id, state, version, checkpoint_id, "
-                        "agent_knowledge_mode, agent_thinking_mode, agent_builtin_capabilities, tool_timeout_seconds, "
+                        "agent_thinking_mode, agent_builtin_capabilities, tool_timeout_seconds, "
                         "publish_answer_artifact, model_call_count, reported_total_tokens, require_mcp_approval, tool_call_count, "
                         "create_time, update_time, create_timestamp, update_timestamp, is_deleted, status) "
-                        "VALUES ('r2', 1, 1, 's1', 't1', 'failed', 1, 'ckpt-bad', 'auto', 'auto', '[]', 120, 0, 0, 0, 0, 0, "
+                        "VALUES ('r2', 1, 1, 's1', 't1', 'failed', 1, 'ckpt-bad', 'auto', '[]', 120, 0, 0, 0, 0, 0, "
                         "'2026-12-07 10:02:00', '2026-12-07 10:02:00', 2, 2, 0, 1)"
                     )
                 )

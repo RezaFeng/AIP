@@ -197,7 +197,7 @@ def test_upload_and_context_use_live_configuration(tmp_path: Path, monkeypatch: 
 
 
 def test_multipart_limit_follows_upload_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
-    """配置改变后同步限制声明长度及流式请求，保留知识库和 Skill 的独立预算。"""
+    """配置改变后同步限制声明长度及流式请求，保留 Skill 的独立预算。"""
     monkeypatch.setattr(get_config(), "ARTIFACT_UPLOAD_MAX_BYTES", 1024)
     limit = 5 * 1024 + 1024 * 1024
 

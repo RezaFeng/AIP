@@ -49,4 +49,4 @@ python3 -m ypoint_cli deploy --environment production --sandbox --http \
 10. **理解 Redis 启动：`deploy/redis-entrypoint.sh`。** 使用镜像内普通用户运行，从独立私有环境文件读取随机密码，将带认证、AOF 持久化和内存上限的 Redis 配置写入 tmpfs，再前台启动服务。密码不放在进程命令参数中，健康检查通过 `REDISCLI_AUTH` 认证；详见 [Redis 配置](deployment.md#redis-连接持久化与容量)。
 11. **管理镜像和日志。** `:local` 是默认值，初始化按环境生成镜像标签；可以在 `compose.env` 修改 `YPOINT_SERVER_IMAGE` / `YPOINT_WEB_IMAGE`。标准流由 Docker `local` 驱动按每容器 `20m × 5` 轮转压缩；这不限制整个磁盘。Nginx 请求 ID 对应 API 的 `rid`，Run ID 关联后台执行，业务审计保存在数据库；更新前需要备份数据库、文件和同一套密钥。
 
-一键脚本复用上述流程。手动执行的主线是 `init → config --quiet → build → up --wait → 首次创建管理员`，完整操作以 [部署手册](deployment-guide.md) 为准。基础镜像包含 PDFium、Tesseract 中英文语言包和中文字体；迁移/升级、沙箱权限及日志保留边界见 [配置参考](deployment.md)。部署就绪不代表真实模型、容量或目标环境总验收完成。
+一键脚本复用上述流程。手动执行的主线是 `init → config --quiet → build → up --wait → 首次创建管理员`，完整操作以 [部署手册](deployment-guide.md) 为准。基础镜像包含系统证书、原生运行库和中文字体；迁移/升级、沙箱权限及日志保留边界见 [配置参考](deployment.md)。部署就绪不代表真实模型、容量或目标环境总验收完成。

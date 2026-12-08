@@ -95,7 +95,6 @@ def _make_context(sessions, run: AgentRun, lease_token: str) -> RunExecutionCont
         denied_names=set(),
         original_calls=set(),
         session_allowed_names=set(),
-        knowledge_question="hello",
         required_report_ids=[],
         required_artifact_suffixes=None,
         input_content="hello",

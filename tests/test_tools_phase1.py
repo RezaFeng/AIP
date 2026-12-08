@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""验证 #66 Phase 1：遗留工具清理、统一会话文件分页读取、累加 tool_search、简化 read_tool_result、知识上下文扩展与内置工具目录 SSOT。"""
+"""验证 #66 Phase 1：遗留工具清理、统一会话文件分页读取、累加 tool_search、简化 read_tool_result 与内置工具目录 SSOT。"""
 
 import asyncio
 import hashlib
@@ -15,22 +15,12 @@ from app.core.config import get_config
 from app.core.enums.common import MessageRole
 from app.core.enums.run import RunCallKind, RunEventType
 from app.core.enums.tool import ToolKind
-from app.core.enums.knowledge import KnowledgeIndexState, KnowledgeSearchMode
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.models.run import AgentMessageAttachment
 from app.models.run import AgentRun
 from app.models.run import AgentRunMessage
 from app.models.session import AgentSession
 from app.models.artifact import Artifact
-from app.models.knowledge import (
-    KnowledgeBase,
-    KnowledgeChunk,
-    KnowledgeDocument,
-    KnowledgeDocumentVersion,
-    KnowledgeIndex,
-    KnowledgeRetrieval,
-    RunKnowledgeBase,
-)
 from app.models.run import RunArtifactRead
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.artifacts.store import artifact_root, stage_generated_artifact, storage_path
@@ -51,7 +41,7 @@ from app.services.sessions.files import list_session_files_tool, read_session_fi
 from app.services.tools.execution import CURRENT_TOOL_CALL_ID
 from app.services.tools.registry import ToolContext
 from app.services.tools.results import deliver_script_result, result_reader_tool
-from app.services.runtime.worker_tools import KnowledgeToolSource, ScriptToolSource, make_worker_tool_resolver
+from app.services.runtime.worker_tools import ScriptToolSource, make_worker_tool_resolver
 from tests.test_ag_ui import environment
 
 
@@ -69,12 +59,9 @@ def test_legacy_tools_removed_and_builtin_catalog_unified(tmp_path: Path) -> Non
             assert "read_text_artifact" not in names
             assert "list_session_artifacts" not in names
             assert "read_generated_artifact" not in names
-            assert {"list_session_files", "read_session_file", "read_tool_result", "update_task_list", "search_knowledge_base", "read_knowledge_context"} <= names
+            assert {"list_session_files", "read_session_file", "read_tool_result", "update_task_list"} <= names
             by_name = {item["model_name"]: item for item in builtin}
             assert by_name["list_session_files"]["tier"] == "system"
-            assert by_name["search_knowledge_base"]["tier"] == "capability"
-            assert by_name["search_knowledge_base"]["capability_key"] == "knowledge_search"
-            assert by_name["read_knowledge_context"]["capability_key"] == "knowledge_search"
             assert builtin == list_builtin_tools()
 
             async with sessions.begin() as db:
@@ -438,173 +425,5 @@ def test_simplified_read_tool_result_verifies_hash_internally(tmp_path: Path) ->
 
             with pytest.raises(ToolException, match="不完整"):
                 await reader.coroutine(artifact_id=artifact_id, offset=0)
-
-    asyncio.run(exercise())
-
-
-def test_read_knowledge_context_and_rewind_safety(tmp_path: Path) -> None:
-    """read_knowledge_context 返回前后邻近块并记录检索证据；只读新工具均允许失败回退。"""
-
-    async def exercise() -> None:
-        async with environment(tmp_path) as (sessions, _, _):
-            async with sessions.begin() as db:
-                kb = KnowledgeBase(
-                    id=10,
-                    owner_id=1,
-                    name="规章制度库",
-                    description="制度",
-                    status=1,
-                    is_deleted=0,
-                )
-                doc = KnowledgeDocument(
-                    id=20,
-                    knowledge_base_id=10,
-                    filename="handbook.md",
-                    current_version=1,
-                    status=1,
-                    is_deleted=0,
-                )
-                ver = KnowledgeDocumentVersion(
-                    id=30,
-                    document_id=20,
-                    version=1,
-                    artifact_id=str(uuid4()),
-                    sha256="b" * 64,
-                    filename="handbook.md",
-                    media_type="text/markdown",
-                    byte_size=128,
-                    extracted_text="段落0\n段落1\n段落2\n段落3",
-                    processing_metadata={},
-                    status=1,
-                    is_deleted=0,
-                )
-                idx = KnowledgeIndex(
-                    id=40,
-                    knowledge_base_id=10,
-                    revision=1,
-                    state=KnowledgeIndexState.READY,
-                    configuration={"search_mode": KnowledgeSearchMode.KEYWORD},
-                    document_versions=[30],
-                    processing_metadata={},
-                    chunk_count=4,
-                    status=1,
-                    is_deleted=0,
-                )
-                kb.active_index_id = 40
-                db.add_all([kb, doc, ver, idx])
-                await db.flush()
-                chunks = [
-                    KnowledgeChunk(
-                        id=100 + pos,
-                        index_id=40,
-                        document_id=20,
-                        document_version_id=30,
-                        position=pos,
-                        content=f"这是第 {pos} 段完整内容",
-                        search_terms=f"第 {pos} 段",
-                        start_offset=pos * 20,
-                        end_offset=(pos + 1) * 20,
-                        status=1,
-                        is_deleted=0,
-                    )
-                    for pos in range(4)
-                ]
-                db.add_all(chunks)
-
-                other_kb = KnowledgeBase(
-                    id=11,
-                    owner_id=2,
-                    name="他人知识库",
-                    description="他人",
-                    status=1,
-                    is_deleted=0,
-                )
-                other_doc = KnowledgeDocument(id=21, knowledge_base_id=11, filename="x.md", current_version=1, status=1, is_deleted=0)
-                other_ver = KnowledgeDocumentVersion(
-                    id=31,
-                    document_id=21,
-                    version=1,
-                    artifact_id=str(uuid4()),
-                    sha256="c" * 64,
-                    filename="x.md",
-                    media_type="text/markdown",
-                    byte_size=16,
-                    extracted_text="secret",
-                    processing_metadata={},
-                    status=1,
-                    is_deleted=0,
-                )
-                other_idx = KnowledgeIndex(
-                    id=41,
-                    knowledge_base_id=11,
-                    revision=1,
-                    state=KnowledgeIndexState.READY,
-                    configuration={"search_mode": KnowledgeSearchMode.KEYWORD},
-                    document_versions=[31],
-                    processing_metadata={},
-                    chunk_count=1,
-                    status=1,
-                    is_deleted=0,
-                )
-                other_chunk = KnowledgeChunk(
-                    id=200,
-                    index_id=41,
-                    document_id=21,
-                    document_version_id=31,
-                    position=0,
-                    content="机密内容",
-                    search_terms="机密",
-                    start_offset=0,
-                    end_offset=4,
-                    status=1,
-                    is_deleted=0,
-                )
-                db.add_all([other_kb, other_doc, other_ver, other_idx, other_chunk])
-                await db.flush()
-
-                run = await create_run(
-                    db,
-                    1,
-                    input_text="扩展知识上下文",
-                    session_id=None,
-                    agent_id=1,
-                    agent_config_version=1,
-                    agent_system_prompt="",
-                    agent_temperature=0.1,
-                    agent_max_output_tokens=None,
-                    model_id=1,
-                )
-                db.add(RunKnowledgeBase(run_id=run.id, knowledge_base_id=10, index_id=40))
-                claimed = await claim_run(db, run.id)
-
-                tools, _ = await make_worker_tool_resolver(sessions, sources=(KnowledgeToolSource(),))(db, claimed)
-                by_name = {tool.name: tool for tool in tools}
-                assert "search_knowledge_base" in by_name
-                assert "read_knowledge_context" in by_name
-
-            ctx_result = json.loads(await by_name["read_knowledge_context"].coroutine(chunk_id=101, before=1, after=1))
-            assert ctx_result["target_chunk_id"] == 101
-            assert [item["position"] for item in ctx_result["chunks"]] == [0, 1, 2]
-            assert ctx_result["chunks"][2]["content"] == "这是第 2 段完整内容"
-
-            with pytest.raises(ToolException):
-                await by_name["read_knowledge_context"].coroutine(chunk_id=200, before=1, after=1)
-
-            async with sessions.begin() as db:
-                retrievals = (
-                    await db.scalars(__import__("sqlalchemy").select(KnowledgeRetrieval).where(KnowledgeRetrieval.run_id == claimed.id))
-                ).all()
-                assert len(retrievals) == 1
-                assert len(retrievals[0].references) == 3
-
-                for idx_call, t_name in enumerate(("list_session_files", "read_session_file", "read_knowledge_context")):
-                    cid = str(uuid4())
-                    await reserve_tool_call(db, claimed.id, claimed.lease_token)
-                    await append_tool_event(db, claimed.id, claimed.lease_token, RunEventType.TOOL_STARTED, cid, t_name)
-                    await append_tool_event(db, claimed.id, claimed.lease_token, RunEventType.TOOL_COMPLETED, cid, t_name)
-                failed = await fail_run(db, claimed.id, claimed.lease_token, "model_error")
-                assert await can_rewind_failed_run(db, failed) is True
-                calls = await load_run_calls(db, 1, [failed.id])
-                assert any(item.kind == RunCallKind.KNOWLEDGE for item in calls[failed.id])
 
     asyncio.run(exercise())

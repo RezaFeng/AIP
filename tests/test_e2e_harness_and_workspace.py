@@ -27,7 +27,7 @@ from app.services.runtime.manager import create_run
 from app.services.runtime.worker_tools import make_worker_tool_resolver
 from app.services.workspace.orchestrator import DELEGATE_TO_AGENT_TOOL
 from tests.test_ag_ui import environment
-from tests.fake_models import ScriptedChatModel as KnowledgeModel
+from tests.fake_models import ScriptedChatModel
 
 
 class _FakeMcpProvider:
@@ -115,7 +115,7 @@ def test_e2e_single_agent_task_list_mcp_approval_and_markdown_file_delivery(tmp_
             mcp_provider = _FakeMcpProvider(large_mcp_data)
             resolver = make_worker_tool_resolver(sessions, mcp_provider=mcp_provider, settings=settings)
 
-            model = KnowledgeModel(
+            model = ScriptedChatModel(
                 responses=[
                     AIMessage(
                         content="",
@@ -249,7 +249,7 @@ def test_e2e_workspace_collaborate_lead_delegation_and_synthesis(tmp_path: Path)
                 assert dispatch is not None and dispatch.fallback_run_id is not None
                 lead_id = dispatch.fallback_run_id
 
-            lead_model = KnowledgeModel(
+            lead_model = ScriptedChatModel(
                 responses=[
                     AIMessage(
                         content="",
@@ -280,8 +280,8 @@ def test_e2e_workspace_collaborate_lead_delegation_and_synthesis(tmp_path: Path)
                 ]
             )
             member_models = {
-                1: KnowledgeModel(responses=[AIMessage(content="业务验收全部通过。")]),
-                2: KnowledgeModel(responses=[AIMessage(content="性能压测与稳定性检查均达标，无高危风险。")]),
+                1: ScriptedChatModel(responses=[AIMessage(content="业务验收全部通过。")]),
+                2: ScriptedChatModel(responses=[AIMessage(content="性能压测与稳定性检查均达标，无高危风险。")]),
             }
 
             async def resolve_model(_db, run: AgentRun):

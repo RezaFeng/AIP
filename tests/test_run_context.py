@@ -12,7 +12,6 @@ from app.core.enums.tool import ToolKind
 from app.core.settings import (
     AppSettings,
     CodeSandboxSettings,
-    KnowledgeSettings,
     McpSettings,
     RunRuntimeSettings,
     ScriptSandboxSettings,
@@ -122,10 +121,8 @@ def test_effective_tool_timeout_uses_injected_settings() -> None:
     settings = AppSettings(
         mcp=McpSettings(call_timeout_seconds=77),
         script_sandbox=ScriptSandboxSettings(execution_timeout_seconds=33),
-        knowledge=KnowledgeSettings(search_timeout_seconds=22),
         code_sandbox=CodeSandboxSettings(timeout_seconds=44),
     )
     assert effective_tool_timeout(120, kind=ToolKind.MCP, settings=settings) == 77
     assert effective_tool_timeout(120, kind=ToolKind.SCRIPT, settings=settings) == 33
-    assert effective_tool_timeout(120, tool_name="search_knowledge_base", settings=settings) == 22
     assert effective_tool_timeout(120, tool_name="execute_python", settings=settings) == 44

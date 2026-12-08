@@ -586,7 +586,7 @@ def test_can_rewind_failed_run_ignores_task_list_events(tmp_path: Path) -> None:
                     claimed_read.lease_token,
                     RunEventType.TOOL_STARTED,
                     r_id,
-                    "search_knowledge_base",
+                    "read_session_file",
                 )
                 await append_tool_event(
                     db,
@@ -594,7 +594,7 @@ def test_can_rewind_failed_run_ignores_task_list_events(tmp_path: Path) -> None:
                     claimed_read.lease_token,
                     RunEventType.TOOL_COMPLETED,
                     r_id,
-                    "search_knowledge_base",
+                    "read_session_file",
                 )
                 failed_read = await fail_run(db, claimed_read.id, claimed_read.lease_token, "model_error")
                 assert await can_rewind_failed_run(db, failed_read) is True

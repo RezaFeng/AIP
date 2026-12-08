@@ -21,7 +21,7 @@ from app.services.runtime.worker_tools import make_worker_tool_resolver
 from app.services.workspace.hooks import register_workspace_run_hooks
 from app.services.workspace.orchestrator import DELEGATE_TO_AGENT_TOOL, create_workspace_run
 from tests.test_ag_ui import environment
-from tests.fake_models import ScriptedChatModel as KnowledgeModel
+from tests.fake_models import ScriptedChatModel
 
 
 async def _create_thread(client, headers) -> tuple[str, str]:
@@ -100,7 +100,7 @@ def test_workflow_sequential_steps_and_dependency_failure_cascade(tmp_path: Path
             assert len(runs) == 2
             step1, step2 = runs
             assert step2.workspace_predecessor_id == step1.id
-            done1 = await execute_text_run(sessions, step1.id, KnowledgeModel(responses=[AIMessage(content="")]), tmp_path / "cp-wf.db")
+            done1 = await execute_text_run(sessions, step1.id, ScriptedChatModel(responses=[AIMessage(content="")]), tmp_path / "cp-wf.db")
             assert done1.state == RunState.FAILED
             async with sessions() as db:
                 refreshed2 = await db.get(AgentRun, step2.id)
@@ -148,7 +148,7 @@ def test_catalog_shortcut_and_direct_lead_reply_complete_cleanly(tmp_path: Path)
             done = await execute_text_run(
                 sessions,
                 lead_id,
-                KnowledgeModel(responses=[AIMessage(content="你好，请问有什么可以帮您？")]),
+                ScriptedChatModel(responses=[AIMessage(content="你好，请问有什么可以帮您？")]),
                 tmp_path / "cp-direct.db",
                 resolve_tools=make_worker_tool_resolver(sessions),
             )
@@ -186,7 +186,7 @@ def test_lead_orchestrator_delegates_suspends_and_auto_resumes_idempotently(tmp_
                 assert dispatch is not None and dispatch.fallback_run_id is not None
                 lead_id = dispatch.fallback_run_id
 
-            lead_model = KnowledgeModel(
+            lead_model = ScriptedChatModel(
                 responses=[
                     AIMessage(
                         content="",
@@ -217,8 +217,8 @@ def test_lead_orchestrator_delegates_suspends_and_auto_resumes_idempotently(tmp_
                 ]
             )
             member_models = {
-                1: KnowledgeModel(responses=[AIMessage(content="本月销售额 100 万。")]),
-                2: KnowledgeModel(responses=[AIMessage(content="本月成本 40 万。")]),
+                1: ScriptedChatModel(responses=[AIMessage(content="本月销售额 100 万。")]),
+                2: ScriptedChatModel(responses=[AIMessage(content="本月成本 40 万。")]),
             }
 
             async def resolve_model(_db, run: AgentRun):
@@ -306,7 +306,7 @@ def test_fast_child_completion_before_persist_interrupt_resolves_immediately(tmp
                 lead_id = lead.id
                 lease_token = lead.lease_token
 
-            done_child = await execute_text_run(sessions, child_id, KnowledgeModel(responses=[AIMessage(content="已完成")]), tmp_path / "cp-fast.db")
+            done_child = await execute_text_run(sessions, child_id, ScriptedChatModel(responses=[AIMessage(content="已完成")]), tmp_path / "cp-fast.db")
             assert done_child.state == RunState.COMPLETED
 
             async with sessions.begin() as db:
@@ -344,7 +344,7 @@ def test_cancel_workspace_turn_cancels_interrupted_lead_and_children_with_audit(
                 dispatch = await db.get(WorkspaceDispatch, (thread_id, 1))
                 lead_id = dispatch.fallback_run_id
 
-            lead_model = KnowledgeModel(
+            lead_model = ScriptedChatModel(
                 responses=[
                     AIMessage(
                         content="",
@@ -416,7 +416,7 @@ def test_sse_stream_hoists_auth_checks_out_of_inner_frame_loop(tmp_path: Path) -
             done = await execute_text_run(
                 sessions,
                 lead_id,
-                KnowledgeModel(responses=[AIMessage(content="这是一段用于验证单批次多帧推送的回复文本。" * 20)]),
+                ScriptedChatModel(responses=[AIMessage(content="这是一段用于验证单批次多帧推送的回复文本。" * 20)]),
                 tmp_path / "cp-sse.db",
                 resolve_tools=make_worker_tool_resolver(sessions),
             )

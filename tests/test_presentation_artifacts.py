@@ -25,7 +25,7 @@ from app.services.artifacts.preview import build_artifact_preview
 from app.services.artifacts.store import ArtifactValidationError, validate_file
 from app.services.artifacts.attachment_text import extract_context_text
 from app.services.tools.sandbox_provider import SandboxOutputFile
-from app.services.knowledge.formats import PPTX_MEDIA_TYPE
+from app.services.artifacts.pptx_extract import PPTX_MEDIA_TYPE
 from app.services.runtime.executor import execute_text_run
 from app.services.runtime.manager import get_owned_messages
 from app.models.artifact import Artifact

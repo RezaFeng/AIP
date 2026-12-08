@@ -3,7 +3,7 @@
 # @Author  : yangyuexiong
 # @File    : test_call_timeouts.py
 
-"""验证分类调用时限、MCP 完整生命周期及知识检索请求的取消。"""
+"""验证分类调用时限与 MCP 完整生命周期。"""
 
 import asyncio
 from contextlib import asynccontextmanager

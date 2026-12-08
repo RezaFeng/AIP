@@ -16,7 +16,7 @@ from app.models.agent import AgentShare
 from app.models.workspace import WorkspaceDispatch
 from app.services.runtime.executor import execute_text_run
 from tests.test_ag_ui import environment
-from tests.fake_models import ScriptedChatModel as KnowledgeModel
+from tests.fake_models import ScriptedChatModel
 
 
 async def create_thread(client, headers) -> tuple[str, str]:
@@ -131,7 +131,7 @@ def test_unified_manual_dispatch_idempotency_validation_and_handoff(tmp_path):
             first_exec = await execute_text_run(
                 sessions,
                 first_run_id,
-                KnowledgeModel(responses=[AIMessage(content="首轮交付")]),
+                ScriptedChatModel(responses=[AIMessage(content="首轮交付")]),
                 tmp_path / "checkpoint.db",
             )
             assert first_exec.state == RunState.COMPLETED, first_exec.failure_code
@@ -163,7 +163,7 @@ def test_unified_manual_dispatch_idempotency_validation_and_handoff(tmp_path):
             second_exec = await execute_text_run(
                 sessions,
                 second_run_id,
-                KnowledgeModel(responses=[AIMessage(content="补充完成")]),
+                ScriptedChatModel(responses=[AIMessage(content="补充完成")]),
                 tmp_path / "checkpoint.db",
             )
             assert second_exec.state == RunState.COMPLETED, second_exec.failure_code
@@ -228,7 +228,7 @@ def test_unified_workspace_approval_supports_member_runs(tmp_path, monkeypatch):
                 return [protected_read], {"protected_read": True}
 
             call = {"name": "protected_read", "args": {"artifact_id": artifact_id}, "id": str(uuid4())}
-            model = KnowledgeModel(responses=[AIMessage(content="", tool_calls=[call]), AIMessage(content="读取完成")])
+            model = ScriptedChatModel(responses=[AIMessage(content="", tool_calls=[call]), AIMessage(content="读取完成")])
             checkpoint = tmp_path / "checkpoint.db"
 
             run = await execute_text_run(sessions, run_id, model, checkpoint, resolve_tools=tools)

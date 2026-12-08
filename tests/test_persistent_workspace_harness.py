@@ -318,7 +318,6 @@ def test_context_compaction_active_when_context_window_none_and_folds_old_tool_c
                 tool_specs={},
                 allowed_names=frozenset(),
                 skill_files={},
-                memory_context=None,
                 summarizer=None,
                 budget_observer=observer,
             )

@@ -14,7 +14,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from app.core.config import get_config
 from app.models.run import AgentRun
 from tests.test_ag_ui import environment
-from tests.fake_models import ScriptedChatModel as KnowledgeModel, complete_turn
+from tests.fake_models import ScriptedChatModel, complete_turn
 
 ROOT = "/api/v1/agents/1/sessions"
 HISTORY = "/api/v1/agents/1/ag-ui/threads"
@@ -46,7 +46,7 @@ def test_branch_from_earlier_checkpoint(tmp_path, monkeypatch):
             assert (await client.post(f"{path}/{later}/branches", headers=headers, json=body)).status_code == 409
             assert (await client.delete(f"{ROOT}/session", headers=headers)).status_code == 409
 
-            class Probe(KnowledgeModel):
+            class Probe(ScriptedChatModel):
                 """观察新线程实际发送的用户消息。"""
 
                 async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):

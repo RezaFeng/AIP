@@ -46,10 +46,10 @@ async def add_event(db, run, call_id: str, name: str, event_type: RunEventType) 
 
 
 def test_call_summary_status_names_and_permissions(tmp_path: Path) -> None:
-    """实际调用才展示，保留重复调用结果，知识库撤权不公开名称。"""
+    """实际调用才展示，保留重复调用结果。"""
 
     async def exercise() -> None:
-        """使用隔离数据库检查历史调用与当前知识库访问权。"""
+        """使用隔离数据库检查历史调用摘要与权限隔离。"""
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'calls.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         try:

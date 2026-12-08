@@ -27,7 +27,7 @@ from app.models.tool import ToolExecutionLease
 from app.services.runtime.executor import execute_text_run
 from app.services.runtime.worker_tools import make_worker_tool_resolver
 from tests.test_ag_ui import environment
-from tests.fake_models import ScriptedChatModel as KnowledgeModel
+from tests.fake_models import ScriptedChatModel
 
 
 def _fast_stream(monkeypatch) -> None:
@@ -37,7 +37,7 @@ def _fast_stream(monkeypatch) -> None:
     monkeypatch.setattr(ag_ui_endpoint, "build_run_stream", stream)
 
 
-class RecordingResumeModel(KnowledgeModel):
+class RecordingResumeModel(ScriptedChatModel):
     """记录恢复后收到的工具结果消息，验证用户输入与纠偏提示交回模型。"""
 
     seen_tool_messages: list[ToolMessage] = []
@@ -163,7 +163,7 @@ def test_ask_user_interrupt_ag_ui_resume_single_tool_event_and_no_slot(tmp_path:
             assert submit.status_code == 200, submit.text
             run_id = submit.headers["X-Y-Point-Run-ID"]
 
-            first_model = KnowledgeModel(
+            first_model = ScriptedChatModel(
                 responses=[
                     AIMessage(
                         content="",
@@ -438,7 +438,7 @@ def test_ask_user_stop_and_workspace_interrupt_endpoint(tmp_path: Path, monkeypa
             paused_stop = await execute_text_run(
                 sessions,
                 stop_run_id,
-                KnowledgeModel(
+                ScriptedChatModel(
                     responses=[
                         AIMessage(
                             content="",
@@ -501,7 +501,7 @@ def test_ask_user_stop_and_workspace_interrupt_endpoint(tmp_path: Path, monkeypa
             ws_paused = await execute_text_run(
                 sessions,
                 ws_run_id,
-                KnowledgeModel(
+                ScriptedChatModel(
                     responses=[
                         AIMessage(
                             content="",

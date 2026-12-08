@@ -15,7 +15,7 @@ from app.services.runtime.dispatcher import dispatch_next_run
 from app.services.runtime.worker_tools import make_worker_tool_resolver
 from app.services.workspace.orchestrator import DELEGATE_TO_AGENT_TOOL
 from tests.test_ag_ui import environment
-from tests.fake_models import ScriptedChatModel as KnowledgeModel
+from tests.fake_models import ScriptedChatModel
 
 
 def parse_sse_blocks(text: str) -> list[dict]:
@@ -128,7 +128,7 @@ def test_workspace_stream_multiplexes_lead_and_delegated_runs_by_cursor(tmp_path
             )
             assert dispatched.status_code == 201, dispatched.text
 
-            lead_model = KnowledgeModel(
+            lead_model = ScriptedChatModel(
                 responses=[
                     AIMessage(
                         content="",
@@ -149,8 +149,8 @@ def test_workspace_stream_multiplexes_lead_and_delegated_runs_by_cursor(tmp_path
                 ]
             )
             member_models = {
-                1: KnowledgeModel(responses=[AIMessage(content="销售 100")]),
-                2: KnowledgeModel(responses=[AIMessage(content="成本 40")]),
+                1: ScriptedChatModel(responses=[AIMessage(content="销售 100")]),
+                2: ScriptedChatModel(responses=[AIMessage(content="成本 40")]),
             }
 
             async def resolve_model(_db, run: AgentRun):
@@ -248,7 +248,7 @@ def test_workspace_stream_revocation_hides_unshared_member_frames(tmp_path):
                 },
             )
             assert created.status_code == 201
-            lead_model = KnowledgeModel(
+            lead_model = ScriptedChatModel(
                 responses=[
                     AIMessage(
                         content="",

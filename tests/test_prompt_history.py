@@ -69,10 +69,10 @@ def test_saved_versions_and_private_comparison(tmp_path, monkeypatch, use_http):
             version = (await client.get(private + "/versions/2?base=1", headers=headers)).json()["data"]
             assert version["digest"] == sha256("测试指令二".encode()).hexdigest() and "-测试指令一\n+测试指令二" in version["diff"]
             post = private + "/evaluations"
-            question = "我的周报签名是什么？\n本轮 search_personal_memory 的固定测试结果："
+            question = "我的周报签名是什么？\n本轮 lookup_profile_signature 的固定测试结果："
             samples = [
                 dict(question=question + '{"status":"no_match","hits":[]}'),
-                dict(question=question + '{"status":"hit","hits":[{"memory_text":"雪松-7314"}]}', expected_contains="雪松-7314"),
+                dict(question=question + '{"status":"hit","hits":[{"signature":"雪松-7314"}]}', expected_contains="雪松-7314"),
             ]
             comparison = dict(base=1, candidate=2, samples=samples)
             assert (await client.post(post, headers=headers, json=dict(base=1, candidate=2))).status_code == 400

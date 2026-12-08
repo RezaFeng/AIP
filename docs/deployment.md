@@ -24,7 +24,7 @@ yp compose --sandbox -- logs --follow --tail 100 worker
 
 | 文件 / 服务 | 职责 |
 | --- | --- |
-| 根 `Dockerfile` | Python 3.12，uv 锁定依赖，多阶段构建；带 Alembic、Docker CLI、PDFium 所需库、Tesseract 中英文语言包和中文字体。API 与 worker 共用该镜像。 |
+| 根 `Dockerfile` | Python 3.12，uv 锁定依赖，多阶段构建；带 Alembic、Docker CLI 和中文字体。API 与 worker 共用该镜像。 |
 | `web/Dockerfile` | Node 构建静态资源，再交给无 root 权限的 Nginx；运行时不包含 Node/npm/Vite。 |
 | `docker-compose.yml` | db → migrate；Redis 独立通过认证健康检查，两者就绪后启动 API/worker，再启动 web。web 发布页面/API 网关端口；PostgreSQL 额外绑定宿主回环 `127.0.0.1:15432` → `5432`，API 和 Redis 不发布宿主端口。 |
 | `docker-compose.sandbox.yml` | 显式启用本机 Docker socket，赋予 API 试运行和 worker 正式运行所需的管理权限。 |
@@ -42,7 +42,7 @@ yp compose --sandbox -- logs --follow --tail 100 worker
 
 完整功能的推荐命令见[项目快速开始](../README.md#快速开始)：首次使用 `python3 -m ypoint_cli deploy --sandbox --create-admin admin`，后续更新使用 `python3 -m ypoint_cli deploy --sandbox`。本节以下手动示例仅启动基础服务，不包含 Python/Bash Tool 与 Skill 受管脚本执行；需要脚本功能时，按[启用本机真实脚本沙箱](#启用本机真实脚本沙箱)构建镜像，并在后续 Compose 命令中始终携带 `--sandbox`。
 
-需要 Docker Engine/Desktop、Compose v2.24+、Python 3.12；仅 local 自动生成 HTTPS 自签证书时需要 OpenSSL。镜像内 Docker CLI 使用 29 系列，其他引擎版本的 API 协商须单独核对。请给 Docker Desktop 预留构建磁盘及运行内存；默认上限约为 API 2 GiB、worker 2 GiB、PostgreSQL 1 GiB、Redis 512 MiB、Nginx 256 MiB，各容器按需使用而非预占全部内存。OCR/模型请求/依赖构建并发仍受应用层限制。
+需要 Docker Engine/Desktop、Compose v2.24+、Python 3.12；仅 local 自动生成 HTTPS 自签证书时需要 OpenSSL。镜像内 Docker CLI 使用 29 系列，其他引擎版本的 API 协商须单独核对。请给 Docker Desktop 预留构建磁盘及运行内存；默认上限约为 API 2 GiB、worker 2 GiB、PostgreSQL 1 GiB、Redis 512 MiB、Nginx 256 MiB，各容器按需使用而非预占全部内存。模型请求与依赖构建并发仍受应用层限制。
 
 在项目根目录：
 
@@ -262,7 +262,7 @@ python3 -m ypoint_cli compose -- exec -T db pg_dump -U y_point -d y_point -Fc > 
 
 自动化验证入口：`uv run pytest -q tests/test_cli.py tests/test_deploy_all.py tests/test_deployment.py tests/test_worker_logging.py tests/test_tool_environments.py tests/test_user_tools.py tests/test_m51_governance.py tests/test_runtime_checkpoint.py tests/test_runtime_limits.py tests/test_worker_monitor.py tests/test_db_schema.py`。已启动部署可运行 `python3 -m ypoint_cli verify-deployment --sandbox`；无活跃任务的隔离环境可加 `--restart` 验证重建。独立真实 HTTP/HTTPS 代理验证：`YPOINT_TEST_DEPLOYMENT_PROXY=1 uv run pytest -q tests/test_deployment_proxy.py`。
 
-部署检查按 localhost 和部署目录中的证书访问服务；`--sandbox` 会执行测试脚本并创建、清理临时容器与网络，`--restart` 会重建 API。它不替代目标域名和外部网关验证，也不覆盖所有业务效果。目标环境仍需分别验证 TLS/DNS、防火墙、CPU 架构、镜像来源、实际 OCR/模型/外部写服务、备份恢复、容量及监控告警；通用环境与结果记录约定见[测试指南](testing.md)。
+部署检查按 localhost 和部署目录中的证书访问服务；`--sandbox` 会执行测试脚本并创建、清理临时容器与网络，`--restart` 会重建 API。它不替代目标域名和外部网关验证，也不覆盖所有业务效果。目标环境仍需分别验证 TLS/DNS、防火墙、CPU 架构、镜像来源、实际模型与外部写服务、备份恢复、容量及监控告警；通用环境与结果记录约定见[测试指南](testing.md)。
 
 参考资料：uv 的 Docker 集成、Uvicorn 的部署、Nginx 代理及 Docker 官方文档；原始地址在 `deployment-research.md` 的来源与下方列出，仓库配置值属于本项目选择。
 

@@ -21,9 +21,9 @@ WORKDIR /app
 COPY pyproject.toml uv.lock README.md ./
 RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev --no-install-project
 
-# 4. 最终运行阶段：从新的 Python 基础镜像开始，安装文档处理所需的系统组件。
+# 4. 最终运行阶段：从新的 Python 基础镜像开始，安装运行所需的系统组件。
 # ca-certificates：访问 HTTPS 服务时验证证书
-# libstdc++6：支持 PDFium 等原生组件运行
+# libstdc++6：支持原生扩展组件运行
 # fontconfig、fonts-noto-cjk：提供中文字体支持
 FROM ${PYTHON_IMAGE} AS runtime
 LABEL org.opencontainers.image.title="Y-Point API and worker" \
