@@ -33,8 +33,8 @@ from app.services.harness.graph import RunAuthorizationSnapshot, RunBudgets, Run
 from app.services.harness.prompts import build_system_prompt
 from app.services.runs.lifecycle import claim_run, create_run
 from app.services.tools.builtin.session_files import delete_session_file_tool, publish_workspace_file_tool
-from app.services.tools.builtin.workspace_fs import (
-    list_workspace_files_tool,
+from app.services.tools.builtin.workspace import (
+    glob_workspace_files_tool,
     read_workspace_file_tool,
     write_workspace_file_tool,
 )
@@ -101,7 +101,7 @@ def test_workspace_fs_tools_nested_append_and_zero_artifact_quota(tmp_path: Path
         try:
             writer = write_workspace_file_tool(ctx)
             reader = read_workspace_file_tool(ctx)
-            lister = list_workspace_files_tool(ctx)
+            globber = glob_workspace_files_tool(ctx)
 
             for bad_path in ("", "../escape.md", "/etc/passwd", ".yp-inputs.json", "a\\b.md"):
                 with pytest.raises(ToolException):
@@ -120,12 +120,13 @@ def test_workspace_fs_tools_nested_append_and_zero_artifact_quota(tmp_path: Path
             for idx in range(9):
                 await writer.ainvoke({"path": f"notes/part_{idx}.txt", "content": f"note-{idx}"})
 
-            read_back = json.loads(await reader.ainvoke({"path": "drafts/outline.md", "offset": 0, "max_chars": 8000}))
-            assert read_back["content"] == "# 第一章\n背景\n## 第二章\n制度\n"
+            read_back = json.loads(await reader.ainvoke({"path": "drafts/outline.md", "start_line": 1, "max_lines": 50}))
+            assert read_back["content"] == "   1\t# 第一章\n   2\t背景\n   3\t## 第二章\n   4\t制度"
+            assert read_back["total_lines"] == 4
             assert read_back["has_more"] is False
 
-            listed = json.loads(await lister.ainvoke({}))
-            paths = {item["path"] for item in listed}
+            listed = json.loads(await globber.ainvoke({}))
+            paths = {item["path"] for item in listed["files"]}
             assert "drafts/outline.md" in paths
             assert "notes/part_8.txt" in paths
 
@@ -252,12 +253,12 @@ def test_code_execution_workspace_changed_files_and_input_hydration(tmp_path: Pa
                 ]
             )
             manager = provider.manager(settings=settings)
-            lister = list_workspace_files_tool(ctx, sandbox_manager=manager)
+            globber = glob_workspace_files_tool(ctx, sandbox_manager=manager)
             tool_fn = code_execution_tool(ctx, sandbox_manager=manager)
             publisher = publish_workspace_file_tool(ctx, sandbox_manager=manager)
 
-            listed = json.loads(await lister.ainvoke({}))
-            assert listed == []
+            listed = json.loads(await globber.ainvoke({}))
+            assert listed["files"] == []
             inst = next(iter(provider._instances.values()))
             assert [e.path for e in await inst.list_input_files()] == ["source.csv"]
 

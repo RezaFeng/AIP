@@ -28,9 +28,10 @@ from app.services.tools.builtin.session_files import (
     read_session_file_tool,
 )
 from app.services.tools.builtin.task_list import build_task_list_spec
-from app.services.tools.builtin.workspace_fs import (
+from app.services.tools.builtin.workspace import (
     edit_workspace_file_tool,
-    list_workspace_files_tool,
+    glob_workspace_files_tool,
+    grep_workspace_files_tool,
     read_workspace_file_tool,
     write_workspace_file_tool,
 )
@@ -43,18 +44,22 @@ def supports_tools(model: ModelCatalog | None) -> bool:
     return model is not None and ModelCapability.TOOLS in (model.verified_capabilities or [])
 
 
+async def has_workspace_file_access(db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> bool:
+    if not supports_tools(context.model):
+        return False
+    workspace_chat = run.session_id is None and await db.scalar(
+        select(WorkspaceDispatch.thread_id).where(WorkspaceDispatch.fallback_run_id == run.id),
+    )
+    has_code_exec = (
+        context.settings.code_sandbox.enabled
+        and BuiltinCapability.CODE_EXECUTION.value in (run.agent_builtin_capabilities or ())
+    )
+    return not (run.session_id is None and not workspace_chat and not has_code_exec)
+
+
 class SessionFileToolSource:
     async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
-        if not supports_tools(context.model):
-            return ()
-        workspace_chat = run.session_id is None and await db.scalar(
-            select(WorkspaceDispatch.thread_id).where(WorkspaceDispatch.fallback_run_id == run.id),
-        )
-        has_code_exec = (
-            context.settings.code_sandbox.enabled
-            and BuiltinCapability.CODE_EXECUTION.value in (run.agent_builtin_capabilities or ())
-        )
-        if run.session_id is None and not workspace_chat and not has_code_exec:
+        if not await has_workspace_file_access(db, run, context=context):
             return ()
         return (
             ToolSpec(
@@ -94,6 +99,14 @@ class SessionFileToolSource:
                 recovery=RecoveryPolicy.IDEMPOTENT,
                 display_name="删除待发布文件",
             ),
+        )
+
+
+class WorkspaceToolSource:
+    async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
+        if not await has_workspace_file_access(db, run, context=context):
+            return ()
+        return (
             ToolSpec(
                 name="write_workspace_file",
                 factory=lambda tool_context: write_workspace_file_tool(tool_context, sandbox_manager=context.sandbox_manager),
@@ -122,13 +135,22 @@ class SessionFileToolSource:
                 display_name="读取工作区文件",
             ),
             ToolSpec(
-                name="list_workspace_files",
-                factory=lambda tool_context: list_workspace_files_tool(tool_context, sandbox_manager=context.sandbox_manager),
+                name="glob_workspace_files",
+                factory=lambda tool_context: glob_workspace_files_tool(tool_context, sandbox_manager=context.sandbox_manager),
                 enabled=lambda current: current.id == run.id,
                 requires_approval=False,
                 effect=ToolEffect.READ,
                 recovery=RecoveryPolicy.SAFE,
-                display_name="列出工作区文件",
+                display_name="匹配工作区文件",
+            ),
+            ToolSpec(
+                name="grep_workspace_files",
+                factory=lambda tool_context: grep_workspace_files_tool(tool_context, sandbox_manager=context.sandbox_manager),
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+                display_name="检索工作区内容",
             ),
         )
 

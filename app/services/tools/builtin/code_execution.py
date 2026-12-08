@@ -151,8 +151,8 @@ def bash_execution_tool(
             "在当前会话沙箱中执行非交互式 Bash 命令（默认工作目录 /workspace，无外网访问）。\n"
             "环境特性：每次调用启动独立子 Shell，/workspace 中的文件改动持久保留，但单次命令内的 cd 与导出环境变量不跨调用保留；"
             "外部上传附件与按需挂载的历史文件位于独立只读目录 /input/<文件名>；沙箱无外网连接，curl、wget、pip install、apt、npm install 等联网命令将失败。\n"
-            "工具选择与交付规范：读写、局部编辑与列举 /workspace 文本文件时优先使用专用结构化工具"
-            "（read_workspace_file、write_workspace_file、edit_workspace_file、list_workspace_files），避免使用 cat、head、sed、awk 或重定向拼接文件；"
+            "工具选择与交付规范：检索、读取与局部编辑 /workspace 文本文件时优先使用专用结构化工具"
+            "（glob_workspace_files、grep_workspace_files、read_workspace_file、write_workspace_file、edit_workspace_file），避免使用 find、grep、cat、head、sed、awk 或重定向拼接文件；"
             "数据分析、绘图及生成 Office/PDF 二进制文件优先使用常驻内核 execute_python；本工具生成在 /workspace 下的最终文件请通过唯一入口 publish_workspace_file 发布交付。"
         ),
     )

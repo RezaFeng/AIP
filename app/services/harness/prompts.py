@@ -260,14 +260,15 @@ def build_tool_usage_section(
         "write_workspace_file",
         "edit_workspace_file",
         "read_workspace_file",
-        "list_workspace_files",
+        "glob_workspace_files",
+        "grep_workspace_files",
         "publish_workspace_file",
     }
     if tool_names & sandbox_tools:
         bullets.append(
-            "- 专用文件工具与沙箱路径：读写、检索与编辑工作区文件时优先使用专用结构化工具"
-            "（read_workspace_file、write_workspace_file、edit_workspace_file、list_workspace_files），"
-            "避免使用 execute_bash 执行脆弱的文件拼接或覆盖改写。"
+            "- 专用文件工具与沙箱路径：探索、检索、读取与编辑工作区文件时优先使用专用结构化工具"
+            "（先用 glob_workspace_files / grep_workspace_files 定位文件与行号，再用 read_workspace_file 按行号范围读取，最后用 edit_workspace_file 精确修改并去除行号前缀），"
+            "避免使用 execute_bash 执行脆弱的 find/grep/cat/sed 拼接或覆盖改写。"
             "沙箱内 /input 为外部上传与挂载资料的独立只读目录，/workspace 为同会话持久化读写工作目录"
             "（所有草稿、图表与生成文档均保存在 /workspace，确认定稿后通过唯一入口 publish_workspace_file 发布为用户可下载交付物），"
             "已挂载 Skill 包的静态资产同步位于 /workspace/skills/<skill_name>/。"

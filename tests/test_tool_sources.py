@@ -314,7 +314,7 @@ def test_all_builtin_tools_have_rich_ssot_schemas_and_zero_builtin_prompt_fragme
     import app.services.tools.builtin.session_files as session_files_mod
     import app.services.tools.builtin.task_list as task_list_mod
     import app.services.tools.builtin.tool_results as tool_results_mod
-    import app.services.tools.builtin.workspace_fs as workspace_fs_mod
+    import app.services.tools.builtin.workspace as workspace_mod
     from app.core.enums.tool import BuiltinCapability
     from app.models.provider import ModelCatalog
     from app.models.run import AgentRun
@@ -325,6 +325,7 @@ def test_all_builtin_tools_have_rich_ssot_schemas_and_zero_builtin_prompt_fragme
         SessionFileToolSource,
         SkillToolSource,
         TaskListToolSource,
+        WorkspaceToolSource,
     )
     from app.services.tools.sources_managed import SkillScriptRunnerToolSource
     from app.services.workspace.handoff import read_workspace_delivery_tool
@@ -412,6 +413,7 @@ def test_all_builtin_tools_have_rich_ssot_schemas_and_zero_builtin_prompt_fragme
                 specs: list[ToolSpec] = []
                 for source in (
                     SessionFileToolSource(),
+                    WorkspaceToolSource(),
                     CodeExecutionToolSource(),
                     SkillToolSource(),
                     SkillScriptRunnerToolSource(),
@@ -440,7 +442,8 @@ def test_all_builtin_tools_have_rich_ssot_schemas_and_zero_builtin_prompt_fragme
                 "write_workspace_file",
                 "edit_workspace_file",
                 "read_workspace_file",
-                "list_workspace_files",
+                "glob_workspace_files",
+                "grep_workspace_files",
                 "execute_python",
                 "execute_bash",
                 "update_task_list",

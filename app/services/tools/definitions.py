@@ -58,19 +58,25 @@ BUILTIN_TOOL_CATALOG: tuple[BuiltinToolEntry, ...] = (
     BuiltinToolEntry(
         model_name="edit_workspace_file",
         display_name="编辑工作区文件",
-        description="精确替换会话沙箱 /workspace 文本文件的局部片段",
+        description="精确替换会话沙箱 /workspace 文本文件片段并返回带行号上下文预览",
         tier="system",
     ),
     BuiltinToolEntry(
         model_name="read_workspace_file",
         display_name="读取工作区文件",
-        description="分页读取会话沙箱 /workspace 文本文件",
+        description="按行号范围分页读取会话沙箱 /workspace 文本文件",
         tier="system",
     ),
     BuiltinToolEntry(
-        model_name="list_workspace_files",
-        display_name="列出工作区文件",
-        description="列出会话沙箱 /workspace 内文件清单及大小",
+        model_name="glob_workspace_files",
+        display_name="匹配工作区文件",
+        description="按通配符与目录范围检索会话沙箱 /workspace 文件清单（按修改时间倒序）",
+        tier="system",
+    ),
+    BuiltinToolEntry(
+        model_name="grep_workspace_files",
+        display_name="检索工作区内容",
+        description="按正则表达式或字面量检索会话沙箱 /workspace 文本内容与行号上下文",
         tier="system",
     ),
     BuiltinToolEntry(

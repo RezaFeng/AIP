@@ -23,8 +23,8 @@ from app.models.session import AgentSession
 from app.models.tool import SandboxLease
 from app.services.runs.lifecycle import claim_run, complete_run, create_run
 from app.services.tools.builtin.session_files import publish_workspace_file_tool
-from app.services.tools.builtin.workspace_fs import (
-    list_workspace_files_tool,
+from app.services.tools.builtin.workspace import (
+    glob_workspace_files_tool,
     read_workspace_file_tool,
     write_workspace_file_tool,
 )
@@ -331,13 +331,13 @@ def test_conversation_sandbox_cross_turn_reuse_bash_and_hibernation_restore(tmp_
             run3 = await _new_claimed_run(sessions, "s-conv", "turn 3 after hibernation")
             ctx3 = ToolContext(sessions, run3.id, 1, run3.lease_token, settings=settings)
             ws_read3 = read_workspace_file_tool(ctx3, sandbox_manager=manager)
-            ws_list3 = list_workspace_files_tool(ctx3, sandbox_manager=manager)
+            ws_glob3 = glob_workspace_files_tool(ctx3, sandbox_manager=manager)
             bash_tool3 = bash_execution_tool(ctx3, sandbox_manager=manager)
 
             read_back = json.loads(await ws_read3.ainvoke({"path": "drafts/outline.md"}))
-            assert read_back["content"] == "# 大纲\n第一编\n"
-            listed = json.loads(await ws_list3.ainvoke({}))
-            assert {item["path"] for item in listed} >= {"drafts/outline.md", "figs/a.txt", "notes/bash.txt"}
+            assert read_back["content"] == "   1\t# 大纲\n   2\t第一编"
+            listed = json.loads(await ws_glob3.ainvoke({}))
+            assert {item["path"] for item in listed["files"]} >= {"drafts/outline.md", "figs/a.txt", "notes/bash.txt"}
             b3 = json.loads(await bash_tool3.ainvoke({"command": "CAT:notes/bash.txt"}))
             assert b3["stdout"] == "from-bash"
             assert len(backend.created_ids) == 2

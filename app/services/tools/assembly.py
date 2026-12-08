@@ -36,6 +36,7 @@ from app.services.tools.sources_builtin import (
     TaskListToolSource,
     WorkspaceDelegationToolSource,
     WorkspaceDeliveryToolSource,
+    WorkspaceToolSource,
     supports_tools,
 )
 from app.services.tools.sources_managed import (
@@ -68,6 +69,7 @@ __all__ = [
     "WorkerToolResolver",
     "WorkspaceDelegationToolSource",
     "WorkspaceDeliveryToolSource",
+    "WorkspaceToolSource",
     "authorize_mcp_tool_call",
     "authorize_user_tool_call",
     "collect_tool_specs",
@@ -85,6 +87,7 @@ __all__ = [
 def default_tool_sources() -> tuple[ToolSource, ...]:
     return (
         SessionFileToolSource(),
+        WorkspaceToolSource(),
         WorkspaceDelegationToolSource(),
         WorkspaceDeliveryToolSource(),
         CodeExecutionToolSource(),

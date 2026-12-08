@@ -22,7 +22,7 @@ from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import claim_run, create_run, request_cancel
 from app.services.sessions.history import load_session_message_details, public_history
 from app.services.tools.builtin.session_files import publish_workspace_file_tool
-from app.services.tools.builtin.workspace_fs import (
+from app.services.tools.builtin.workspace import (
     edit_workspace_file_tool,
     read_workspace_file_tool,
     write_workspace_file_tool,
@@ -534,7 +534,7 @@ def test_readonly_input_reconciliation_and_zero_deliverable_loopback(tmp_path: P
             assert res3["mounted_inputs"] == []
         finally:
             await manager.aclose()
-            await provider.aclose()
+            await backend.aclose()
             await engine.dispose()
 
     asyncio.run(scenario())

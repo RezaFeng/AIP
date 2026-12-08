@@ -199,3 +199,238 @@ def test_local_bwrap_backend_implements_sandbox_backend_and_grep_files(tmp_path:
             await backend.aclose()
 
     asyncio.run(scenario())
+
+
+async def _create_workspace_run_env(tmp_path: Path):
+    from decimal import Decimal
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from app.core.enums.tool import BuiltinCapability
+    from app.core.settings import AppSettings, ArtifactStorageSettings, RunRuntimeSettings
+    from app.models.agent import AgentConfig
+    from app.models.auth import Admin
+    from app.models.base import CustomBaseModel
+    from app.models.session import AgentSession
+    from app.services.runs.lifecycle import claim_run, create_run
+    from app.services.tools.registry import ToolContext
+    from app.services.tools.sandbox.sessions import SandboxSessionManager
+
+    db_path = tmp_path / "ws_tools.db"
+    art_dir = tmp_path / "artifacts"
+    sbx_dir = tmp_path / "sandbox"
+    art_dir.mkdir(parents=True, exist_ok=True)
+    sbx_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(art_dir, 0o700)
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    async with engine.begin() as conn:
+        await conn.run_sync(CustomBaseModel.metadata.create_all)
+
+    settings = AppSettings(
+        artifact=ArtifactStorageSettings(storage_dir=str(art_dir)),
+        code_sandbox=CodeSandboxSettings(backend="bwrap", storage_dir=str(sbx_dir)),
+        run=RunRuntimeSettings(secret_key="ws-ergonomics-secret"),
+    )
+    async with sessions.begin() as db:
+        db.add(Admin(id=1, username="tester", password="x", role="admin"))
+        db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
+        db.add(AgentSession(id="s-ws", owner_id=1, agent_id=1, thread_id="t-ws", title="ws"))
+        run = await create_run(
+            db,
+            1,
+            input_text="workspace tools",
+            agent_id=1,
+            session_id="s-ws",
+            thread_id="t-ws",
+            agent_config_version=1,
+            agent_system_prompt="",
+            agent_temperature=Decimal("1"),
+            agent_max_output_tokens=1024,
+            agent_builtin_capabilities=(BuiltinCapability.CODE_EXECUTION.value,),
+        )
+        claimed = await claim_run(db, run.id)
+    ctx = ToolContext(sessions, claimed.id, 1, claimed.lease_token, settings=settings)
+    backend = LocalBwrapBackend(settings.code_sandbox)
+    manager = SandboxSessionManager(backend=backend, settings=settings)
+    return engine, sessions, claimed, ctx, settings, manager
+
+
+def test_read_workspace_file_line_numbers_truncation_empty_and_binary_guard(tmp_path: Path) -> None:
+    from langchain_core.tools import ToolException
+
+    from app.services.tools.builtin.workspace import (
+        read_workspace_file_tool,
+        write_workspace_file_tool,
+    )
+
+    async def scenario() -> None:
+        engine, sessions, claimed, ctx, settings, manager = await _create_workspace_run_env(tmp_path)
+        try:
+            writer = write_workspace_file_tool(ctx, sandbox_manager=manager)
+            reader = read_workspace_file_tool(ctx, sandbox_manager=manager)
+
+            w_res = json.loads(
+                await writer.ainvoke(
+                    {"path": "/workspace/notes/sample.txt", "content": "alpha\nbeta\ngamma\ndelta\nepsilon\n"}
+                )
+            )
+            assert w_res["path"] == "notes/sample.txt"
+            assert w_res["total_lines"] == 5
+
+            page1 = json.loads(await reader.ainvoke({"path": "notes/sample.txt", "start_line": 2, "max_lines": 2}))
+            assert page1["total_lines"] == 5
+            assert page1["start_line"] == 2
+            assert page1["end_line"] == 3
+            assert page1["has_more"] is True
+            assert page1["next_start_line"] == 4
+            assert page1["content"] == "   2\tbeta\n   3\tgamma"
+
+            long_line = "X" * 2500
+            await writer.ainvoke({"path": "notes/minified.json", "content": f"{long_line}\nsecond\n"})
+            mini = json.loads(await reader.ainvoke({"path": "notes/minified.json"}))
+            assert "单行超长已截断，原长 2500 字符" in mini["content"]
+            assert "   2\tsecond" in mini["content"]
+
+            big_lines = "\n".join(f"line-{idx:03d}-" + ("A" * 480) for idx in range(1, 201)) + "\n"
+            await writer.ainvoke({"path": "notes/budget.txt", "content": big_lines})
+            budget_page = json.loads(await reader.ainvoke({"path": "notes/budget.txt", "start_line": 1, "max_lines": 200}))
+            assert budget_page["has_more"] is True
+            assert budget_page["end_line"] < 200
+            assert budget_page["next_start_line"] == budget_page["end_line"] + 1
+            assert len(budget_page["content"]) <= 32000
+
+            handle = await manager.acquire_for_run(sessions, claimed, settings)
+            await handle.instance.write_file("notes/empty.txt", b"")
+            empty_res = json.loads(await reader.ainvoke({"path": "notes/empty.txt"}))
+            assert empty_res["total_lines"] == 0
+            assert empty_res["end_line"] == 0
+            assert empty_res["has_more"] is False
+            assert empty_res["next_start_line"] is None
+            assert empty_res["content"] == ""
+
+            with pytest.raises(ToolException, match="5"):
+                await reader.coroutine(path="notes/sample.txt", start_line=10, max_lines=10)
+
+            await handle.instance.write_file("reports/demo.docx", b"PK\x03\x04binary-docx")
+            with pytest.raises(ToolException, match="execute_python"):
+                await reader.coroutine(path="reports/demo.docx")
+        finally:
+            await manager.aclose()
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_edit_workspace_file_crlf_preservation_line_prefix_hint_and_preview(tmp_path: Path) -> None:
+    from langchain_core.tools import ToolException
+
+    from app.services.tools.builtin.workspace import edit_workspace_file_tool
+
+    async def scenario() -> None:
+        engine, sessions, claimed, ctx, settings, manager = await _create_workspace_run_env(tmp_path)
+        try:
+            handle = await manager.acquire_for_run(sessions, claimed, settings)
+            raw_crlf = "line1\r\nline2\r\ntarget = 1\r\nline4\r\nline5\r\n".encode("utf-8")
+            await handle.instance.write_file("scripts/app.py", raw_crlf)
+
+            editor = edit_workspace_file_tool(ctx, sandbox_manager=manager)
+
+            with pytest.raises(ToolException, match="行号前缀"):
+                await editor.coroutine(
+                    path="scripts/app.py",
+                    old_text="   3\ttarget = 1",
+                    new_text="target = 2",
+                )
+            assert await handle.instance.read_file("scripts/app.py") == raw_crlf
+
+            edited = json.loads(
+                await editor.ainvoke(
+                    {
+                        "path": "/workspace/scripts/app.py",
+                        "old_text": "line2\ntarget = 1",
+                        "new_text": "line2\ntarget = 42",
+                    }
+                )
+            )
+            assert edited["replacements"] == 1
+            assert edited["first_edit_line"] == 2
+            assert edited["total_lines"] == 5
+            assert "   3\ttarget = 42" in edited["preview"]
+
+            saved = await handle.instance.read_file("scripts/app.py")
+            assert saved == b"line1\r\nline2\r\ntarget = 42\r\nline4\r\nline5\r\n"
+        finally:
+            await manager.aclose()
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_glob_and_grep_workspace_files_tools_including_mtime_order_and_skills(tmp_path: Path) -> None:
+    from langchain_core.tools import ToolException
+
+    from app.services.tools.builtin.workspace import (
+        glob_workspace_files_tool,
+        grep_workspace_files_tool,
+        write_workspace_file_tool,
+    )
+
+    async def scenario() -> None:
+        engine, sessions, claimed, ctx, settings, manager = await _create_workspace_run_env(tmp_path)
+        try:
+            writer = write_workspace_file_tool(ctx, sandbox_manager=manager)
+            globber = glob_workspace_files_tool(ctx, sandbox_manager=manager)
+            grepper = grep_workspace_files_tool(ctx, sandbox_manager=manager)
+
+            await writer.ainvoke({"path": "drafts/older.md", "content": "# 旧稿\n关键字：Alpha\n"})
+            await writer.ainvoke({"path": "skills/demo/references/spec.md", "content": "# 规范\n公式：fn(a[0]) = 1\n"})
+            await writer.ainvoke({"path": "drafts/newer.py", "content": "VALUE = 'Alpha'\n"})
+
+            handle = await manager.acquire_for_run(sessions, claimed, settings)
+            ws_dir = handle.instance.workspace_dir
+            os.utime(ws_dir / "drafts/older.md", ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+            os.utime(ws_dir / "skills/demo/references/spec.md", ns=(1_750_000_000_000_000_000, 1_750_000_000_000_000_000))
+            os.utime(ws_dir / "drafts/newer.py", ns=(1_800_000_000_000_000_000, 1_800_000_000_000_000_000))
+
+            all_listed = json.loads(await globber.ainvoke({}))
+            assert all_listed["total_matches"] == 3
+            assert all_listed["truncated"] is False
+            assert [f["path"] for f in all_listed["files"]] == [
+                "drafts/newer.py",
+                "skills/demo/references/spec.md",
+                "drafts/older.md",
+            ]
+
+            md_only = json.loads(await globber.ainvoke({"pattern": "**/*.md", "path": "skills/demo"}))
+            assert [f["path"] for f in md_only["files"]] == ["skills/demo/references/spec.md"]
+
+            grep_fixed = json.loads(
+                await grepper.ainvoke(
+                    {
+                        "pattern": "fn(a[0])",
+                        "path": "skills/demo",
+                        "fixed_strings": True,
+                        "context_lines": 1,
+                    }
+                )
+            )
+            assert grep_fixed["matched_files"] == 1
+            assert grep_fixed["matches"][0]["path"] == "skills/demo/references/spec.md"
+            assert grep_fixed["matches"][0]["lines"] == ["1-# 规范", "2:公式：fn(a[0]) = 1"]
+
+            grep_files = json.loads(
+                await grepper.ainvoke({"pattern": "alpha", "case_sensitive": False, "output_mode": "files_with_matches"})
+            )
+            assert [f["path"] for f in grep_files["files"]] == ["drafts/newer.py", "drafts/older.md"]
+
+            with pytest.raises(ToolException):
+                await grepper.coroutine(pattern="[invalid")
+
+            with pytest.raises(ToolException):
+                await grepper.coroutine(pattern="alpha", path="no/such/path")
+        finally:
+            await manager.aclose()
+            await engine.dispose()
+
+    asyncio.run(scenario())

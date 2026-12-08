@@ -32,7 +32,7 @@ from app.services.artifacts.store import artifact_root, storage_path
 from app.services.tools.definitions import list_builtin_tools
 from app.services.tools.builtin.code_execution import code_execution_tool
 from app.services.tools.builtin.session_files import publish_workspace_file_tool
-from app.services.tools.builtin.workspace_fs import write_workspace_file_tool
+from app.services.tools.builtin.workspace import write_workspace_file_tool
 from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import (
     append_tool_event,

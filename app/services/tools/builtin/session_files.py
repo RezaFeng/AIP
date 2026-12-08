@@ -35,7 +35,7 @@ def list_session_files_tool(context: ToolContext) -> BaseTool:
             "列出本会话及已授权工作区协作步骤内可用的用户上传附件与已生成交付物清单，返回各文件的 artifact_id、filename、media_type、origin 与 byte_size。\n"
             "调用时机：本轮用户上传的短文本附件已直接内联在消息上下文的 <environment_context>（参考文件内容）中，无需重复查询；"
             "仅当需要查阅历史轮次文件、工作区前序交付产物、大附件 ID（供 read_session_file 读取或传给 execute_python 的 input_artifact_ids）时调用。"
-            "若本轮未涉及任何附件或历史文件请勿盲目调用；查看沙箱 /workspace 本地工作文件请改用 list_workspace_files。"
+            "若本轮未涉及任何附件或历史文件请勿盲目调用；查看沙箱 /workspace 本地工作文件请改用 glob_workspace_files。"
         ),
     )
     async def list_session_files() -> str:
