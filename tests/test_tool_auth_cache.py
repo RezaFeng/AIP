@@ -11,7 +11,6 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from langchain.agents.middleware.types import ToolCallRequest
 from langchain_core.messages import ToolMessage
 from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -19,6 +18,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.core.enums.common import Visibility
 from app.core.enums.mcp import SessionApprovalMode
 from app.core.enums.tool import ToolEffect, ToolKind
+from app.core.settings import AppSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import Base
@@ -27,10 +27,9 @@ from app.models.run import AgentRun
 from app.models.session import AgentSession
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.mcp.agent_binding import mcp_model_tool_name
-from app.services.harness.context import RunAuthorizationSnapshot, RunBudgets, RunContext
-from app.services.harness.engine import AuthorizedToolsMiddleware
 from app.services.runs.lifecycle import claim_run, create_run
 from app.services.tools.assembly import make_worker_tool_resolver
+from app.services.tools.call_runner import execute_governed_tool_call
 from app.services.runs.approval import allowed_session_tools, is_session_mcp_tool_allowed
 from app.services.tools.registry import get_tool_spec
 
@@ -140,31 +139,41 @@ def test_tool_call_reuses_verified_snapshot_without_full_catalog_or_duplicate_lo
             claimed, items = await _seed_script_tools(sessions, 5)
             resolver = make_worker_tool_resolver(sessions)
             async with sessions() as db:
-                tools, _ = await resolver(db, claimed)
+                toolset = await resolver(db, claimed)
+            tools = toolset.tools
             target_tool = next(tool for tool in tools if tool.name == f"user_tool_{items[0][0].id}_script_1")
             tool_specs = {tool.name: get_tool_spec(tool) for tool in tools if get_tool_spec(tool) is not None}
-            middleware = AuthorizedToolsMiddleware(
-                RunContext(
+            allowed_names = frozenset(tool.name for tool in tools)
+            tools_by_name = {tool.name: tool for tool in tools}
+            semaphore = asyncio.Semaphore(2)
+            settings = AppSettings()
+
+            async def call_governed():
+                return await execute_governed_tool_call(
+                    sessions=sessions,
                     run_id=claimed.id,
                     owner_id=claimed.owner_id,
                     lease_token=claimed.lease_token,
-                    thread_id=claimed.thread_id or claimed.id,
-                    budgets=RunBudgets(tool_timeout_seconds=10),
-                    authorization=RunAuthorizationSnapshot(
-                        allowed_names=frozenset(tool.name for tool in tools),
-                        tool_specs=tool_specs,
-                    ),
-                ),
-                sessions=sessions,
-            )
+                    settings=settings,
+                    state={},
+                    call={"name": target_tool.name, "id": str(uuid4()), "args": {}},
+                    tools_by_name=tools_by_name,
+                    tool_specs=tool_specs,
+                    allowed_names=allowed_names,
+                    deferred_tools={},
+                    managed_tool_names=frozenset(),
+                    active_skill_allowed=None,
+                    session_allowed_names=frozenset(),
+                    approved_call_ids=set(),
+                    tool_call_semaphore=semaphore,
+                    tool_timeout_seconds=10,
+                    batch_size=1,
+                    action_batch_size=1,
+                    control_plane=False,
+                )
 
-            async def call_target(req: ToolCallRequest) -> ToolMessage:
-                result = await target_tool.ainvoke(req.tool_call["args"])
-                return ToolMessage(content=str(result), tool_call_id=req.tool_call["id"], name=req.tool_call["name"])
-
-            req = ToolCallRequest(tool_call={"name": target_tool.name, "id": str(uuid4()), "args": {}}, tool=target_tool, state={}, runtime=None)
             with _capture_sql(engine) as sqls:
-                msg = await middleware.awrap_tool_call(req, call_target)
+                msg = await call_governed()
 
             assert isinstance(msg, ToolMessage) and msg.status != "error"
             assert "true" in msg.content
@@ -175,9 +184,8 @@ def test_tool_call_reuses_verified_snapshot_without_full_catalog_or_duplicate_lo
             async with sessions.begin() as db:
                 disabled = await db.scalar(select(UserTool).where(UserTool.id == items[0][0].id))
                 disabled.enabled = False
-            req2 = ToolCallRequest(tool_call={"name": target_tool.name, "id": str(uuid4()), "args": {}}, tool=target_tool, state={}, runtime=None)
             with pytest.raises(PermissionError, match="Tool 授权已失效"):
-                await middleware.awrap_tool_call(req2, call_target)
+                await call_governed()
         finally:
             await engine.dispose()
 

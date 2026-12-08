@@ -14,7 +14,6 @@ from pathlib import Path
 
 import httpx
 import pytest
-from deepagents import create_deep_agent
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.messages import HumanMessage, get_buffer_string
@@ -33,7 +32,7 @@ from app.models.provider import ProviderConnection
 from app.services.worker.dispatcher import dispatch_next_run
 from app.services.harness.graph import open_async_checkpointer
 from app.services.artifacts.store import ArtifactValidationError, artifact_root, storage_path, validate_file
-from app.services.harness.engine import _summary_messages_without_images
+from app.services.harness.context import summary_messages_without_images
 
 
 class VisionModel(FakeMessagesListChatModel):
@@ -74,7 +73,7 @@ def test_image_validation_and_summary_redaction(tmp_path: Path) -> None:
             ],
         ),
     ]
-    summary_input = get_buffer_string(_summary_messages_without_images(history))
+    summary_input = get_buffer_string(summary_messages_without_images(history))
     assert "Describe the picture" in summary_input
     assert "Reference image.png" in summary_input
     assert "SECRET_IMAGE_CONTENT" not in summary_input

@@ -20,7 +20,6 @@ import app.services.tools.builtin.code_execution as code_execution_tool_module
 import app.services.artifacts.message_attachments as message_attachments
 import app.services.tools.builtin.session_files as session_files
 import app.services.tools.assembly as worker_tools
-from app.services.artifacts.intent import requested_artifact_suffixes
 from app.services.artifacts.preview import build_artifact_preview
 from app.services.artifacts.store import ArtifactValidationError, validate_file
 from app.services.artifacts.attachment_text import extract_context_text

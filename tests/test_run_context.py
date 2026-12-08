@@ -19,9 +19,13 @@ from app.core.settings import (
 from app.models.run import AgentRun
 from app.services.tools.execution import effective_tool_timeout
 from app.services.runs.streaming.bus import RunEventBuffer
-from app.services.harness.context import RunAuthorizationSnapshot, RunBudgets, RunContext
-from app.services.harness.engine import AuthorizedToolsMiddleware
-from app.services.harness.context import RuntimeRunConfig
+from app.services.harness.graph import (
+    HarnessToolScheduler,
+    RunAuthorizationSnapshot,
+    RunBudgets,
+    RunContext,
+    RuntimeRunConfig,
+)
 
 
 def test_base_config_exports_frozen_domain_settings() -> None:
@@ -91,14 +95,21 @@ def test_run_context_is_immutable_and_initializes_middleware() -> None:
     with pytest.raises(FrozenInstanceError):
         context.budgets.tool_timeout_seconds = 999
 
-    middleware = AuthorizedToolsMiddleware(context, sessions=MagicMock())
-    assert middleware.allowed_names == frozenset({"t1"})
-    assert middleware.tool_aliases == {"alias_t1": "t1"}
-    assert middleware.tool_timeout_seconds == 15
-    assert middleware.tool_call_semaphore._value == 3
-    assert middleware.skill_paths == frozenset({"/skills/demo/SKILL.md"})
-    assert middleware.deferred_tools == {}
-    assert middleware.session_allowed_names == set()
+    scheduler = HarnessToolScheduler(
+        context,
+        sessions=MagicMock(),
+        tools=[],
+        interrupt_on={},
+        session_allowed_names=(),
+        resuming_call_ids=set(),
+    )
+    assert scheduler.allowed_names == frozenset({"t1"})
+    assert context.authorization.tool_aliases == {"alias_t1": "t1", "ignored": "missing"}
+    assert scheduler.tool_timeout_seconds == 15
+    assert scheduler.tool_call_semaphore._value == 3
+    assert context.authorization.skill_paths == frozenset({"/skills/demo/SKILL.md"})
+    assert scheduler.deferred_tools == {}
+    assert scheduler.session_allowed_names == frozenset()
 
 
 def test_runtime_run_config_and_event_buffer_use_injected_settings() -> None:

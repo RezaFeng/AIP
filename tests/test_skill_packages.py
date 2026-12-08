@@ -31,9 +31,14 @@ from app.models.skill import SkillDraft, SkillVersionFile
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.artifacts.store import ArtifactValidationError
 from app.services.skills.package_runtime import load_run_skill_files, managed_script_resources, snapshot_skill_scripts
-from app.services.skills.reports import template_for_version
-from tests.test_skill_reports import SCHEMA, template_bytes
+from tests.artifact_fixtures import build_docx_bytes
 from tests.test_skills import skill_text
+
+SCHEMA = {"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"]}
+
+
+def template_bytes(text: str = "模板示例") -> bytes:
+    return build_docx_bytes(text)
 
 
 @asynccontextmanager
@@ -92,7 +97,6 @@ def test_workspace_publish_isolation_and_zip_roundtrip(tmp_path, monkeypatch) ->
         async with isolated(tmp_path, monkeypatch) as (client, sessions, root):
             identifier = await create(client)
             prefix = f"/api/v1/skills/{identifier}"
-            config = "templates:\n  assets/templates/report.docx: assets/schemas/report.json\n"
             save = await client.put(
                 prefix + "/draft",
                 json={
@@ -100,7 +104,6 @@ def test_workspace_publish_isolation_and_zip_roundtrip(tmp_path, monkeypatch) ->
                     "files": {
                         "references/policy.md": "原始准则",
                         "assets/schemas/report.json": json.dumps(SCHEMA),
-                        "y-point.yaml": config,
                     },
                 },
             )
@@ -130,11 +133,10 @@ def test_workspace_publish_isolation_and_zip_roundtrip(tmp_path, monkeypatch) ->
             )
             assert published.status_code == 201, published.text
             async with sessions.begin() as db:
-                assert len(list(await db.scalars(select(SkillVersionFile)))) == 5
+                version_files = list(await db.scalars(select(SkillVersionFile)))
+                assert len(version_files) == 4
                 db.add(RunSkill(run_id="old-run", skill_id=identifier, skill_version=1))
-                fixed = await template_for_version(db, identifier, 1, "assets/templates/report.docx")
-                assert fixed is not None
-                assert (await template_for_version(db, identifier, 1, "report.docx")).id == fixed.id
+                assert any(item.path == "assets/templates/report.docx" for item in version_files)
             response = await client.put(
                 prefix + "/draft",
                 json={

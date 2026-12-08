@@ -315,7 +315,6 @@ def test_selection_is_scoped_to_run_and_search_handles_chinese():
 
 
 def test_search_paging_duplicate_names_and_revocation(tmp_path, monkeypatch):
-    from langchain.tools import ToolRuntime
     from app.services.mcp.tool_search import make_tool_search
     from app.services.tools.registry import ToolContext
     from tests.test_mcp_run_sessions import running
@@ -357,23 +356,22 @@ def test_search_paging_duplicate_names_and_revocation(tmp_path, monkeypatch):
             names = [mcp_model_tool_name(1, "search"), mcp_model_tool_name(2, "search")]
             tools = {name: StructuredTool.from_function(coroutine=read, name=name, description="订单搜索") for name in names}
             search = make_tool_search(ToolContext(sessions, run.id, 1, run.lease_token), tools)
-            runtime = ToolRuntime(state={}, context=None, config={}, stream_writer=lambda message: None, tool_call_id="search-pages", store=None)
             assert "runtime" not in search.args
             pages = []
             for offset in (0, 1):
-                result = await search.coroutine("search", runtime, limit=1, offset=offset)
-                payload = json.loads(result.update["messages"][0].content)
+                content, _artifact = await search.coroutine("search", limit=1, offset=offset)
+                payload = json.loads(content)
                 assert payload["total_matches"] == 2
                 assert payload["results"][0]["remote_name"] == "search"
                 assert payload["next_offset"] == (1 if offset == 0 else None)
                 pages.append(payload["loaded_names"])
             assert pages == [[names[0]], [names[1]]]
-            missing = await search.coroutine("private-marker", runtime)
-            assert not missing.update["mcp_tool_selection"]["names"]
+            _missing_content, missing_artifact = await search.coroutine("private-marker")
+            assert not missing_artifact["loaded_names"]
             async with sessions.begin() as db:
                 (await db.get(McpConnection, 2)).enabled = False
             with pytest.raises(CustomException):
-                await search.coroutine("*", runtime)
+                await search.coroutine("*")
 
     asyncio.run(exercise())
 

@@ -34,7 +34,7 @@ from app.models.auth import Admin
 from app.models.artifact import Artifact
 from app.models.run import AgentRun
 from app.models.base import Base, shanghai_now
-from app.services.artifacts.store import ArtifactValidationError, prune_artifacts, publish_generated_artifact, publish_pending_answers
+from app.services.artifacts.store import ArtifactValidationError, prune_artifacts, publish_generated_artifact
 from app.services.runs.lifecycle import claim_run, complete_run, create_run, replay_events
 
 
@@ -431,80 +431,6 @@ def test_mysql_concurrent_artifact_quota(monkeypatch: pytest.MonkeyPatch, max_fi
                 async with admin_engine.connect() as db:
                     await db.execute(text(f"DROP DATABASE `{name}`"))
             await admin_engine.dispose()
-
-    asyncio.run(exercise())
-
-
-@pytest.mark.parametrize(
-    "failure",
-    [
-        ArtifactValidationError("temporary quota failure"),
-        OSError("temporary disk failure"),
-        S3UploadFailedError("temporary transfer failure"),
-        ClientError(
-            {
-                "Error": {
-                    "Code": "ServiceUnavailable",
-                    "Message": "unavailable",
-                },
-            },
-            "PutObject",
-        ),
-    ],
-    ids=["validation", "local-storage", "s3-transfer", "s3-service"],
-)
-def test_answer_publication_failure_does_not_starve_later_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception) -> None:
-    """失败 Run 退避后，下一轮有限批量仍能处理后续 Run。"""
-    import asyncio
-
-    async def exercise() -> None:
-        """在隔离环境执行异步场景：失败 Run 退避后，下一轮有限批量仍能处理后续 Run。"""
-        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'answers.db'}")
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
-        root = tmp_path / "private"
-        root.mkdir(mode=0o700)
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-            async with sessions.begin() as db:
-                db.add(Admin(id=1, username="answers-owner", password="not-used", role="user", status=1, is_deleted=0))
-                first = await create_run(db, 1, input_text="first", publish_answer_artifact=True)
-                claimed = await claim_run(db, first.id)
-                await complete_run(db, first.id, claimed.lease_token, final_text="first answer")
-                second = await create_run(db, 1, input_text="second", publish_answer_artifact=True)
-                claimed = await claim_run(db, second.id)
-                await complete_run(db, second.id, claimed.lease_token, final_text="second answer")
-                await db.execute(update(AgentRun).where(AgentRun.id == first.id).values(update_time=shanghai_now(naive=True) - timedelta(days=1)))
-            attempts = []
-            unavailable = True
-
-            async def publish(_sessions, run_id, *_args, **_kwargs):
-                """发布测试生成产物以验证幂等与清理行为。"""
-                attempts.append(run_id)
-                if unavailable and run_id == first.id:
-                    raise failure
-
-            monkeypatch.setattr(artifact_store, "publish_generated_artifact", publish)
-            assert await publish_pending_answers(sessions, root, limit=1) == 0
-            async with sessions() as db:
-                failed = await db.get(AgentRun, first.id)
-                assert failed.answer_artifact_retry_at > shanghai_now(naive=True)
-            assert await publish_pending_answers(sessions, root, limit=1) == 1
-            assert attempts == [first.id, second.id]
-            unavailable = False
-            async with sessions.begin() as db:
-                await db.execute(
-                    update(AgentRun)
-                    .where(AgentRun.id == first.id)
-                    .values(
-                        answer_artifact_retry_at=shanghai_now(naive=True) - timedelta(seconds=1),
-                        update_time=shanghai_now(naive=True) - timedelta(days=1),
-                    ),
-                )
-            assert await publish_pending_answers(sessions, root, limit=1) == 1
-            assert attempts == [first.id, second.id, first.id]
-        finally:
-            await engine.dispose()
 
     asyncio.run(exercise())
 

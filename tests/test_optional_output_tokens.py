@@ -39,7 +39,8 @@ import app.services.providers.model_adapter as model_adapter
 from app.services.providers.model_adapter import build_chat_model
 from app.services.worker.dispatcher import resolve_stored_model
 from app.services.runs.lifecycle import RunConflictError, create_run
-from app.services.harness.context import CONTEXT_OVERHEAD_TOKENS, RuntimeRunConfig
+from app.core.settings import CONTEXT_OVERHEAD_TOKENS
+from app.services.harness.graph import RuntimeRunConfig
 from app.services.sessions.model_policy import model_issue
 
 

@@ -22,14 +22,14 @@ flowchart LR
 | 节点 / 模块 | 职责 | 源码指针 |
 | --- | --- | --- |
 | `model` | 单次增量上下文预算计量（工具 Schema 与消息指标缓存）、跨供应商消息清洗、两级上下文裁剪、KV-Cache 稳定工具绑定、原生流式推理与响应前重试 | `app/services/harness/prompts.py`, `app/services/harness/context.py`, `app/services/harness/graph.py`, `app/services/providers/invocation.py` |
-| `control` | 依据 `ToolSpec.control_plane` 免并发槽、不扣减业务工具配额、先于任何审批挂起立即执行控制面工具并持久化推送 | `app/services/harness/graph.py`, `app/services/tools/call_runner.py` |
-| `action` | 单调用粒度 `langgraph.types.interrupt()` 审批/提问/委派挂起、`asyncio.gather` 受控并发槽执行与确定性结果归并、脱敏诊断错误回传 | `app/services/harness/graph.py`, `app/services/tools/call_runner.py`, `app/services/runs/interrupts.py` |
-| 运行生命周期、租约监护与工具源装配 | 运行准备与检查点自愈、执行循环与终态结算、单连接 JOIN 租约监护、内置与受管工具源单遍装配（`ResolvedToolset`） | `app/services/harness/engine.py`, `app/services/worker/monitor.py`, `app/services/tools/sources_builtin.py`, `app/services/tools/sources_managed.py`, `app/services/tools/assembly.py` |
+| `control` | 依据 `ToolSpec.control_plane` 免并发槽、不扣减业务工具配额、先于任何审批挂起立即执行控制面工具，并通过通用 `ControlStateExtractor` 协议回写状态 | `app/services/harness/graph.py`, `app/services/tools/registry.py`, `app/services/tools/call_runner.py` |
+| `action` | 单调用粒度 `langgraph.types.interrupt()` 审批/提问/委派挂起、`asyncio.gather` 受控并发槽执行（经 LangChain `RunnableConfig` 显式透传 `ToolInvocationRuntime`，无全局 `ContextVar`）与确定性结果归并、脱敏诊断错误回传 | `app/services/harness/graph.py`, `app/services/tools/call_runner.py`, `app/services/tools/execution.py`, `app/services/runs/interrupts.py` |
+| 运行生命周期、租约监护与工具源装配 | 运行准备与检查点自愈、执行循环与终态结算、单连接 JOIN 租约监护、内置与受管工具源单遍装配（`ResolvedToolset`、`resolve_run_toolset`） | `app/services/harness/engine.py`, `app/services/worker/monitor.py`, `app/services/tools/sources_builtin.py`, `app/services/tools/sources_managed.py`, `app/services/tools/assembly.py` |
 
 ## 2. 上下文引擎、开源提示词结构与自适应 MCP 工具暴露
 
 - **KV-Cache 前缀稳定性与工具 Schema 单一真相源（SSOT）**：`app/services/harness/prompts.py` 采用模块化静态系统提示（参考 Claude Code 开源结构：`# 系统与安全边界`、`# 执行任务`、`# 审慎执行操作`、`# 完整交付与收尾`、`# 工具使用策略`、`# 结果汇报与沟通风格`、`# 当前运行时模型`、`# 可用技能目录`、`# 智能体指令`），静态前缀与工具声明顺序在同轮内完全稳定；`# 执行任务` 与具体工具解耦，`# 工具使用策略` 仅承担按 `tool_names` 裁剪的跨工具路由原则，各内置工具的完整触发边界、运行时环境契约与参数语义统一由工具自身 `description` 与参数 `Field` Schema 声明（内置工具零 `prompt_fragment` 拼接，`ToolSpec.prompt_fragment` 仅保留给外部自定义 `ToolSource` 插件）；参考附件、工作区交接、压缩历史摘要与尾部任务/延迟工具提醒分别通过 `<environment_context>`、`<compacted_history_summary>` 与 `<system-reminder>` 在消息层注入，不改写 `SystemMessage`。
-- **自适应 MCP 工具加载**：当本轮授权动态工具（MCP 与脚本工具）总数不超过 `20` 时，首拍直接静态绑定全部工具参数结构；超过 `20` 时启用单次 SQL 检索的 `tool_search` 按需加载（通过 `response_format="content_and_artifact"` 返回结构化 `loaded_names` 元数据），并将未加载延迟工具名称通过 `<system-reminder>` 告知模型，已加载名称持久化至 `HarnessState["mcp_tool_selection"]`。
+- **自适应 MCP 工具加载**：远端 MCP 统一采用 Streamable HTTP 传输（`app/services/mcp/`）；当本轮授权动态工具（MCP 与脚本工具）总数不超过 `20` 时，首拍直接静态绑定全部工具参数结构；超过 `20` 时启用单次 SQL 检索的 `tool_search` 按需加载（通过 `response_format="content_and_artifact"` 返回结构化 `loaded_names` 元数据），并将未加载延迟工具名称通过 `<system-reminder>` 告知模型，已加载名称由 `app/services/tools/registry.py` 中的 `merge_deferred_tool_selection` / `selected_deferred_tools` 统一归并持久化至 `HarnessState["mcp_tool_selection"]`（`app/services/harness/` 零反向依赖 `app/services/mcp/`）。
 - **增量预算与跨供应商清洗**：`app/services/harness/context.py` 缓存编译后的 OpenAI 工具 Schema（UTF-8 `ensure_ascii=False` 避免 CJK 字符双计）与弱引用单消息指标；`sanitize_messages_for_model` 在每次模型请求前剥离供应商私有 thinking/reasoning 块与元数据，支撑同一 `thread_id` 检查点磁带无缝跨供应商模型切换。
 - **两级上下文裁剪**：每拍 `model` 仅执行一次上下文预算计量与观测写入；即使 `ModelCatalog.context_window` 为空，仍以默认工作预算 `DEFAULT_COMPACTION_INPUT_BUDGET`（`64000` tokens）触发裁剪而不误报 `ContextOverflowError`：
   - 第一级（零模型调用观测遮蔽）：估算输入超过工作预算的 `55%` 时，保留最近 `6` 条工具返回与对应调用参数原文，将更早超过 `1200` 字符的 `ToolMessage` 与 `AIMessage.tool_calls` 中超过 `2000` 字符的长参数折叠为指向 `/workspace` 或 `read_tool_result` 的紧凑占位指针。
@@ -51,7 +51,7 @@ flowchart LR
 
 ## 4. 两层文件系统（只读 `/input`、持久化 `/workspace` 与显式交付）及有状态热内核沙箱
 
-- **只读输入与持久化工作区（`/input` 与 `/workspace`）**：`SandboxSessionManager`（`app/services/tools/sandbox/sessions.py`）在每次获取沙箱句柄时执行声明式挂载与差量清理——独立顶层只读 `/input` 仅挂载外部不可变输入（用户上传附件、本轮超大工具输出快照与通过 `input_artifact_ids` 显式引入的已发布历史产物），绝不将当前会话生成的交付物回投影到 `/input`；`/workspace/skills/<skill_name>/` 同步挂载已装技能静态资产。`app/services/tools/builtin/workspace_fs.py` 与 `code_execution.py` 统一在持久化读写目录 `/workspace` 中工作，中间草稿与运行产物在跨调用与跨轮次间持续可见且不混入用户交付卡片。
+- **只读输入与持久化工作区（`/input` 与 `/workspace`）**：`app/services/artifacts/session_scope.py` 作为会话文件作用域解析、只读 `/input` 清单组装与文本提取缓存的单一真相源；`SandboxSessionManager`（`app/services/tools/sandbox/sessions.py`）在每次获取沙箱句柄时执行声明式挂载与差量清理——独立顶层只读 `/input` 仅挂载外部不可变输入（用户上传附件、本轮超大工具输出快照与通过 `input_artifact_ids` 显式引入的已发布历史产物），绝不将当前会话生成的交付物回投影到 `/input`；`/workspace/skills/<skill_name>/` 按运行单次水合已装技能静态资产。`app/services/tools/builtin/workspace_fs.py` 与 `code_execution.py` 统一在持久化读写目录 `/workspace` 中工作，中间草稿与运行产物在跨调用与跨轮次间持续可见且不混入用户交付卡片。
 - **单一显式交付出口（Artifact）**：单轮生成交付不设人工文件数量上限，仅受单文件体积上限（`MAX_GENERATED_FILE_BYTES`）与用户存储总配额（`enforce_owner_quota`）约束。`publish_workspace_file`（`app/services/tools/builtin/session_files.py`）是沙箱文件发布为可下载 `PENDING` 交付物的唯一入口（支持文本与二进制文件、同名原位更新及 `delete_session_file` 撤回）；`execute_python` 与 `execute_bash` 专注在 `/workspace` 中执行代码与命令并返回 `/workspace` 变更清单；`list_session_files` 与 `read_session_file` 读取作用域内历史及当前运行文件。
 - **会话级有状态沙箱与双模驱动**：详细控制面/数据面分离、业务容器移除 `docker.sock` 与 `docker-cli`、原生 `execd` 文件接口与 Redis 预热池以及 `SandboxLease` 休眠状态机见 [独立沙箱服务与会话级有状态沙箱架构规范](sandbox-architecture-spec-261208.md)。`read_tool_result`（`app/services/tools/builtin/tool_results.py`）默认分页窗口 `8000` 字符（上限 `16000`）。
 

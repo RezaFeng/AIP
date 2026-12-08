@@ -31,7 +31,7 @@ from app.models.provider import ProviderConnection
 from app.services.harness.engine import execute_text_run
 from app.services.providers.model_adapter import build_chat_model
 from app.services.runs.lifecycle import create_run
-from app.services.harness.context import RuntimeRunConfig
+from app.services.harness.graph import RuntimeRunConfig
 
 
 class TrackingModel(FakeMessagesListChatModel):

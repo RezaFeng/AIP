@@ -8,7 +8,6 @@ from pathlib import Path
 
 import httpx
 import pytest
-from langchain.agents.middleware.types import ToolCallRequest
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -17,11 +16,12 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums.run import RunCallFailure, RunRuntimeFailureReason, RunState, RunTimeoutReason
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
+from app.core.settings import AppSettings
 from app.models.auth import Admin
 from app.models.base import Base
-from app.services.harness.context import RunAuthorizationSnapshot, RunBudgets, RunContext
-from app.services.harness.engine import AuthorizedToolsMiddleware, execute_text_run
+from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import RunConflictError, claim_run, create_run
+from app.services.tools.call_runner import execute_governed_tool_call
 from app.services.tools.execution import ToolNotSentError
 from app.services.tools.registry import ToolSpec, attach_tool_spec
 
@@ -211,24 +211,36 @@ def test_write_tool_behavior_not_sent_vs_result_unknown_and_run_conflict(tmp_pat
                 run_conflict = await create_run(db, 1, input_text="租约冲突")
             async with sessions.begin() as db:
                 claimed = await claim_run(db, run_conflict.id, lease_seconds=30)
-            middleware = AuthorizedToolsMiddleware(
-                RunContext(
+            class _ConflictTool:
+                name = "fixture"
+
+                async def ainvoke(self, _payload, config=None):
+                    del config
+                    raise RunConflictError("lease lost")
+
+            with pytest.raises(RunConflictError):
+                await execute_governed_tool_call(
+                    sessions=sessions,
                     run_id=run_conflict.id,
                     owner_id=run_conflict.owner_id,
                     lease_token=claimed.lease_token,
-                    thread_id=run_conflict.thread_id or run_conflict.id,
-                    budgets=RunBudgets(tool_timeout_seconds=5),
-                    authorization=RunAuthorizationSnapshot(allowed_names=frozenset({"fixture"})),
-                ),
-                sessions=sessions,
-            )
-
-            async def raise_conflict(_req):
-                raise RunConflictError("lease lost")
-
-            req = ToolCallRequest(tool_call={"name": "fixture", "id": "c-conflict", "args": {}}, tool=None, state={}, runtime=None)
-            with pytest.raises(RunConflictError):
-                await middleware._execute_authorized_tool_call(req, raise_conflict)
+                    settings=AppSettings(),
+                    state={},
+                    call={"name": "fixture", "id": "c-conflict", "args": {}},
+                    tools_by_name={"fixture": _ConflictTool()},
+                    tool_specs={},
+                    allowed_names=frozenset({"fixture"}),
+                    deferred_tools={},
+                    managed_tool_names=frozenset(),
+                    active_skill_allowed=None,
+                    session_allowed_names=frozenset(),
+                    approved_call_ids=set(),
+                    tool_call_semaphore=asyncio.Semaphore(2),
+                    tool_timeout_seconds=5,
+                    batch_size=1,
+                    action_batch_size=1,
+                    control_plane=False,
+                )
         finally:
             await engine.dispose()
 

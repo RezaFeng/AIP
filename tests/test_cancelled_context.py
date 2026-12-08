@@ -23,7 +23,7 @@ from app.models.auth import Admin
 from app.models.run import AgentRun
 from app.models.run import AgentRunMessage
 from app.models.base import Base
-import app.services.runtime.recovery as recovery_module
+import app.services.harness.context as recovery_module
 from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import (
     append_model_boundary,
@@ -36,8 +36,19 @@ from app.services.runs.lifecycle import (
     request_cancel,
     acknowledge_cancel,
 )
-from app.services.harness.context import CANCELLED_CONTEXT_NOTE, cancelled_messages_since, cancelled_run_messages
+from app.services.harness.context import (
+    CANCELLED_CONTEXT_NOTE,
+    build_tape_healing_updates,
+    cancelled_run_messages,
+    load_incomplete_runs_since,
+)
 from tests.test_run_executor import ScriptedModel
+
+
+async def cancelled_messages_since(db, run, previous_completed):
+    records = await load_incomplete_runs_since(db, run, previous_completed)
+    _, seed = build_tape_healing_updates([], records, latest_checkpoint_run_id=None)
+    return seed
 
 
 @asynccontextmanager

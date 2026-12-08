@@ -19,12 +19,13 @@ from unittest.mock import AsyncMock
 import httpx
 import jwt
 import pytest
-from deepagents import create_deep_agent
 from fastapi import UploadFile
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import tool
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import interrupt as langgraph_interrupt
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -56,9 +57,8 @@ from app.services.artifacts.store import prune_artifacts, save_upload
 from tests.artifact_fixtures import StaticCodeSandbox, build_docx_bytes, build_pdf_bytes, build_pptx_bytes, build_xlsx_bytes
 from app.services.artifacts.message_attachments import load_message_artifacts
 from app.services.worker.dispatcher import dispatch_next_run, dispatch_run
-from app.services.harness.context import RunBudgets, RunContext
 from app.core.enums.run import InterruptKind
-from app.services.harness.engine import AuthorizedToolsMiddleware, execute_text_run
+from app.services.harness.engine import execute_text_run
 from app.services.runs.interrupts import extract_graph_interrupt, resolve_interrupt
 from app.services.runs.lifecycle import (
     RunConflictError,
@@ -75,8 +75,46 @@ from app.services.runs.lifecycle import (
     timeout_run,
 )
 from app.services.worker.reconciler import reconcile_expired_runs
-from app.services.harness.graph import open_async_checkpointer, open_async_sqlite_checkpointer
+from app.services.harness.graph import (
+    HarnessState,
+    RunBudgets,
+    RunContext,
+    build_readonly_checkpoint_graph,
+    open_async_checkpointer,
+    open_async_sqlite_checkpointer,
+)
 from app.services.skills.service import validate_package
+
+
+def _build_test_checkpoint_graph(*, model, tools=(), interrupt_on=None, checkpointer=None):
+    by_name = {item.name: item for item in tools}
+    gated = dict(interrupt_on or {})
+
+    async def model_node(state: HarnessState):
+        reply = await model.ainvoke(state["messages"])
+        return {"messages": [reply]}
+
+    async def action_node(state: HarnessState):
+        last = state["messages"][-1]
+        if gated and any(gated.get(call["name"]) for call in last.tool_calls):
+            langgraph_interrupt({"action_requests": [{"name": c["name"], "args": c.get("args", {})} for c in last.tool_calls]})
+        out = []
+        for call in last.tool_calls:
+            res = await by_name[call["name"]].ainvoke(call.get("args", {}))
+            out.append(ToolMessage(content=str(res), tool_call_id=call["id"], name=call["name"]))
+        return {"messages": out}
+
+    def route(state: HarnessState):
+        last = state["messages"][-1]
+        return "action" if isinstance(last, AIMessage) and last.tool_calls else END
+
+    graph = StateGraph(HarnessState)
+    graph.add_node("model", model_node)
+    graph.add_node("action", action_node)
+    graph.add_edge(START, "model")
+    graph.add_conditional_edges("model", route, {"action": "action", END: END})
+    graph.add_edge("action", "model")
+    return graph.compile(checkpointer=checkpointer)
 
 
 class ScriptedModel(FakeMessagesListChatModel):
@@ -751,14 +789,7 @@ async def exercise_approved_resume(database_path: Path, checkpoint_path: Path) -
                 "completed",
             ]
         async with open_async_sqlite_checkpointer(checkpoint_path) as checkpointer:
-            agent = create_deep_agent(
-                model=ScriptedModel(responses=[AIMessage(content="unused")]),
-                tools=[echo_approved],
-                interrupt_on={
-                    "echo_approved": True,
-                },
-                checkpointer=checkpointer,
-            )
+            agent = build_readonly_checkpoint_graph(checkpointer)
             snapshot = await agent.aget_state(
                 {
                     "configurable": {
@@ -791,14 +822,7 @@ async def exercise_approved_resume(database_path: Path, checkpoint_path: Path) -
         async with sessions() as db:
             assert [message.role for message in await get_owned_messages(db, revoked.id, 1)] == ["user"]
         async with open_async_sqlite_checkpointer(checkpoint_path) as checkpointer:
-            agent = create_deep_agent(
-                model=ScriptedModel(responses=[AIMessage(content="unused")]),
-                tools=[echo_approved],
-                interrupt_on={
-                    "echo_approved": True,
-                },
-                checkpointer=checkpointer,
-            )
+            agent = build_readonly_checkpoint_graph(checkpointer)
             snapshot = await agent.aget_state(
                 {
                     "configurable": {
@@ -894,14 +918,7 @@ async def exercise_repeated_approvals(database_path: Path, checkpoint_path: Path
             ]
             assert (await get_owned_messages(db, run.id, 1))[-1].content == "both completed"
         async with open_async_sqlite_checkpointer(checkpoint_path) as checkpointer:
-            agent = create_deep_agent(
-                model=ScriptedModel(responses=[AIMessage(content="unused")]),
-                tools=[echo_approved],
-                interrupt_on={
-                    "echo_approved": True,
-                },
-                checkpointer=checkpointer,
-            )
+            agent = build_readonly_checkpoint_graph(checkpointer)
             snapshot = await agent.aget_state(
                 {
                     "configurable": {
@@ -965,14 +982,7 @@ async def exercise_changed_approval(database_path: Path, checkpoint_path: Path) 
         failed = await dispatch_next_run(sessions, checkpoint_path, resolve_model=resolve_model, resolve_tools=resolve_tools, lease_seconds=2, poll_seconds=0.1)
         assert failed.state == "failed" and failed.failure_code == "checkpoint_mismatch"
         async with open_async_sqlite_checkpointer(checkpoint_path) as checkpointer:
-            agent = create_deep_agent(
-                model=ScriptedModel(responses=[AIMessage(content="unused")]),
-                tools=[echo_approved],
-                interrupt_on={
-                    "echo_approved": True,
-                },
-                checkpointer=checkpointer,
-            )
+            agent = build_readonly_checkpoint_graph(checkpointer)
             snapshot = await agent.aget_state(
                 {
                     "configurable": {
@@ -1012,7 +1022,7 @@ async def exercise_checkpoint_reconciliation(database_path: Path, checkpoint_pat
                     poll_seconds=0.1,
                 )
         async with open_async_sqlite_checkpointer(checkpoint_path) as checkpointer:
-            agent = create_deep_agent(model=ScriptedModel(responses=[AIMessage(content="unused")]), tools=[], checkpointer=checkpointer)
+            agent = build_readonly_checkpoint_graph(checkpointer)
             snapshot = await agent.aget_state(
                 {
                     "configurable": {
@@ -1056,7 +1066,7 @@ async def exercise_checkpoint_reconciliation(database_path: Path, checkpoint_pat
             foreign = await create_run(db, 1, input_text="检查归属")
             await claim_run(db, foreign.id)
         async with open_async_sqlite_checkpointer(checkpoint_path) as checkpointer:
-            agent = create_deep_agent(model=ScriptedModel(responses=[AIMessage(content="不属于该运行")]), tools=[], checkpointer=checkpointer)
+            agent = _build_test_checkpoint_graph(model=ScriptedModel(responses=[AIMessage(content="不属于该运行")]), tools=[], checkpointer=checkpointer)
             await agent.ainvoke(
                 {
                     "messages": [
@@ -1089,7 +1099,7 @@ async def exercise_checkpoint_reconciliation(database_path: Path, checkpoint_pat
             legacy = await create_run(db, 1, input_text="旧版检查点")
             await claim_run(db, legacy.id)
         async with open_async_sqlite_checkpointer(checkpoint_path) as checkpointer:
-            agent = create_deep_agent(model=ScriptedModel(responses=[AIMessage(content="旧版回答")]), tools=[], checkpointer=checkpointer)
+            agent = _build_test_checkpoint_graph(model=ScriptedModel(responses=[AIMessage(content="旧版回答")]), tools=[], checkpointer=checkpointer)
             await agent.ainvoke(
                 {
                     "messages": [
@@ -1121,7 +1131,7 @@ async def exercise_checkpoint_reconciliation(database_path: Path, checkpoint_pat
             pending = await create_run(db, 1, input_text="审批工具")
             await claim_run(db, pending.id)
         async with open_async_sqlite_checkpointer(checkpoint_path) as checkpointer:
-            agent = create_deep_agent(
+            agent = _build_test_checkpoint_graph(
                 model=ScriptedModel(
                     responses=[
                         AIMessage(
@@ -1176,7 +1186,7 @@ async def exercise_checkpoint_reconciliation(database_path: Path, checkpoint_pat
             tool_run = await create_run(db, 1, input_text="调用工具后回答")
             await claim_run(db, tool_run.id)
         async with open_async_sqlite_checkpointer(checkpoint_path) as checkpointer:
-            agent = create_deep_agent(
+            agent = _build_test_checkpoint_graph(
                 model=ScriptedModel(
                     responses=[
                         AIMessage(
@@ -2072,7 +2082,7 @@ async def exercise_checkpoint_mismatch(database_path: Path, checkpoint_path: Pat
             checkpoint_path.unlink()
         else:
             async with open_async_sqlite_checkpointer(checkpoint_path) as checkpointer:
-                agent = create_deep_agent(model=ScriptedModel(responses=[AIMessage(content="unrecorded answer")]), tools=[], checkpointer=checkpointer)
+                agent = _build_test_checkpoint_graph(model=ScriptedModel(responses=[AIMessage(content="unrecorded answer")]), tools=[], checkpointer=checkpointer)
                 config = {
                     "configurable": {
                         "thread_id": first.thread_id,
@@ -4493,86 +4503,4 @@ def test_connection_retry_preserves_tools_and_model_budget(tmp_path: Path, monke
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize(
-    ("requested", "files"),
-    [
-        (
-            "/conversation_history/other-thread.md",
-            {
-                "/conversation_history/current-thread.md": {},
-            },
-        ),
-        (
-            "/etc/passwd",
-            {
-                "/etc/passwd": {},
-            },
-        ),
-        (
-            "/conversation_history/../private.md",
-            {
-                "/conversation_history/../private.md": {},
-            },
-        ),
-        (
-            "/conversation_history/media/image.md",
-            {
-                "/conversation_history/media/image.md": {},
-            },
-        ),
-        (
-            "/conversation_history/current-thread.txt",
-            {
-                "/conversation_history/current-thread.txt": {},
-            },
-        ),
-        (
-            "/conversation_history//current-thread.md",
-            {
-                "/conversation_history//current-thread.md": {},
-            },
-        ),
-        ("/conversation_history/current-thread.md", None),
-    ],
-    ids=["other-thread", "host-file", "parent-traversal", "nested-file", "wrong-type", "noncanonical", "no-history"],
-)
-def test_history_read_rejects_unscoped_paths(requested: str, files: dict | None) -> None:
-    """历史读取只允许当前线程虚拟文件的规范路径，拒绝其他线程、宿主文件和路径穿越。"""
-    from langchain.agents.middleware.types import ToolCallRequest
 
-    async def exercise() -> None:
-        """在数据库和文件处理前验证拒绝结果，不能调用底层读取器。"""
-        sessions = AsyncMock()
-        handler = AsyncMock()
-        middleware = AuthorizedToolsMiddleware(
-            RunContext(
-                run_id="test-run",
-                owner_id=1,
-                lease_token="lease",
-                thread_id="test-thread",
-                budgets=RunBudgets(tool_timeout_seconds=30),
-            ),
-            sessions=sessions,
-        )
-        result = await middleware._execute_authorized_tool_call(
-            ToolCallRequest(
-                tool_call={
-                    "name": "read_file",
-                    "args": {
-                        "file_path": requested,
-                    },
-                    "id": "unscoped-history",
-                },
-                tool=None,
-                state={
-                    "files": files,
-                },
-                runtime=None,
-            ),
-            handler,
-        )
-        assert isinstance(result, ToolMessage) and result.status == "error"
-        handler.assert_not_called()
-        sessions.assert_not_called()
-
-    asyncio.run(exercise())

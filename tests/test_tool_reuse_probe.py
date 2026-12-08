@@ -30,9 +30,8 @@ from app.models.skill import RunSkill, Skill, SkillVersion
 from app.models.skill import SkillScript
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
 from app.services.mcp.agent_binding import mcp_model_tool_name
-from app.services.harness.context import RunAuthorizationSnapshot, RunBudgets, RunContext
-from app.services.harness.engine import AuthorizedToolsMiddleware
 from app.services.runs.lifecycle import claim_run, create_run
+from app.services.tools.call_runner import execute_governed_tool_call
 from app.services.tools.registry import ToolCachePolicy, ToolCallAuthResult, ToolContext, ToolSourceContext, ToolSpec
 from app.services.tools.result_cache import resolve_tool_result_cache
 from app.services.tools.assembly import McpToolSource, ScriptToolSource
@@ -61,6 +60,12 @@ class _MemoryRedis:
 
     async def publish(self, channel: str, message: str):
         return 0
+
+    async def xadd(self, stream_key: str, fields: dict, **_kwargs):
+        return "1-0"
+
+    async def expire(self, key: str, ttl: int):
+        return True
 
 
 def test_pilot_probe_and_script_cache_removed() -> None:
@@ -251,7 +256,10 @@ def test_middleware_executes_single_auth_and_emits_unified_metrics(tmp_path: Pat
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'mw.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         metric_logs: list[str] = []
-        sink = logger.add(metric_logs.append, filter=lambda record: record["name"] == "app.services.tools.execution")
+        sink = logger.add(
+            metric_logs.append,
+            filter=lambda record: record["name"] == "app.services.tools.execution" and "tool_execution_metric" in record["message"],
+        )
         auth_calls = 0
         handler_calls = 0
         try:
@@ -319,38 +327,48 @@ def test_middleware_executes_single_auth_and_emits_unified_metrics(tmp_path: Pat
                 authorize_call=authorize_call,
                 cache_policy=ToolCachePolicy(namespace="mcp", version_token="7:1:hash:lookup"),
             )
-            middleware = AuthorizedToolsMiddleware(
-                RunContext(
+            class _FakeLookupTool:
+                name = spec.name
+
+                async def ainvoke(self, payload, config=None):
+                    del config
+                    nonlocal handler_calls
+                    handler_calls += 1
+                    return ToolMessage(
+                        content=json.dumps({"answer": f"secret-body:{payload['args']['query']}"}),
+                        tool_call_id=payload["id"],
+                        name=spec.name,
+                    )
+
+            tools_by_name = {spec.name: _FakeLookupTool()}
+            semaphore = asyncio.Semaphore(2)
+
+            async def invoke_cached(call_id: str, query: str) -> ToolMessage:
+                return await execute_governed_tool_call(
+                    sessions=sessions,
                     run_id=claimed.id,
                     owner_id=claimed.owner_id,
                     lease_token=claimed.lease_token,
-                    thread_id=claimed.thread_id or claimed.id,
-                    budgets=RunBudgets(tool_timeout_seconds=10),
-                    authorization=RunAuthorizationSnapshot(
-                        allowed_names=frozenset({spec.name}),
-                        tool_specs={spec.name: spec},
-                    ),
                     settings=mw_settings,
-                ),
-                sessions=sessions,
-            )
-
-            class _FakeRequest:
-                def __init__(self, call_id: str, query: str) -> None:
-                    self.tool_call = {"name": spec.name, "id": call_id, "args": {"query": query}}
-                    self.state = {"messages": []}
-
-            async def fake_handler(request):
-                nonlocal handler_calls
-                handler_calls += 1
-                return ToolMessage(
-                    content=json.dumps({"answer": f"secret-body:{request.tool_call['args']['query']}"}),
-                    tool_call_id=request.tool_call["id"],
-                    name=spec.name,
+                    state={"messages": []},
+                    call={"name": spec.name, "id": call_id, "args": {"query": query}},
+                    tools_by_name=tools_by_name,
+                    tool_specs={spec.name: spec},
+                    allowed_names=frozenset({spec.name}),
+                    deferred_tools={},
+                    managed_tool_names=frozenset(),
+                    active_skill_allowed=None,
+                    session_allowed_names=frozenset(),
+                    approved_call_ids=set(),
+                    tool_call_semaphore=semaphore,
+                    tool_timeout_seconds=10,
+                    batch_size=1,
+                    action_batch_size=1,
+                    control_plane=False,
                 )
 
-            first = await middleware.awrap_tool_call(_FakeRequest("call-1", "SECRET-QUERY"), fake_handler)
-            second = await middleware.awrap_tool_call(_FakeRequest("call-2", "SECRET-QUERY"), fake_handler)
+            first = await invoke_cached("call-1", "SECRET-QUERY")
+            second = await invoke_cached("call-2", "SECRET-QUERY")
 
             assert auth_calls == 2
             assert handler_calls == 1

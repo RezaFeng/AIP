@@ -14,8 +14,6 @@ from pathlib import Path
 import httpx
 import pytest
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
-from langchain_core.messages import AIMessage, ToolMessage
-from langgraph.checkpoint.memory import InMemorySaver
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.password import hash_password
@@ -28,9 +26,6 @@ from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 import app.services.skills.packages as packages
 from app.services.skills.package_runtime import load_run_skill_files, snapshot_run_skills
-from app.services.harness.context import RuntimeRunConfig
-from app.services.harness.graph import DeepAgentsRuntimeAdapter
-from deepagents.backends.utils import create_file_data
 
 
 def skill_text(name: str, body: str = "步骤") -> str:
@@ -44,63 +39,6 @@ class SkillModel(FakeMessagesListChatModel):
     def bind_tools(self, tools, *, tool_choice=None, **kwargs):
         """让测试直接返回预先设置的工具调用。"""
         return self
-
-
-def test_runtime_adapter_loads_skill_on_demand() -> None:
-    """正式适配器注册元数据并允许模型按需读取关联文件。"""
-
-    async def exercise() -> None:
-        """执行一轮模型读取 Skill 文件的真实图。"""
-        path = "/skills/sample/SKILL.md"
-        model = SkillModel(
-            responses=[
-                AIMessage(
-                    content="",
-                    tool_calls=[
-                        {
-                            "name": "read_file",
-                            "args": {
-                                "file_path": path,
-                            },
-                            "id": "skill-read",
-                        },
-                    ],
-                ),
-                AIMessage(content="done"),
-            ],
-        )
-        config = RuntimeRunConfig("run", 1, "skill-runtime", None, ())
-        runtime = DeepAgentsRuntimeAdapter(
-            config,
-            model=model,
-            tools=[],
-            interrupt_on={},
-            checkpointer=InMemorySaver(),
-            middleware=[],
-            skill_files={
-                path: skill_text("sample"),
-            },
-        )
-        async for _ in runtime.events(
-            {
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": "use sample",
-                    },
-                ],
-                "files": {
-                    path: create_file_data(skill_text("sample")),
-                },
-                "skills_metadata": None,
-            },
-        ):
-            pass
-        state = await runtime.state()
-        assert [item["name"] for item in state.values["skills_metadata"]] == ["sample"]
-        assert any(isinstance(item, ToolMessage) and "测试说明" in str(item.content) for item in state.values["messages"])
-
-    asyncio.run(exercise())
 
 
 def test_zip_rejects_unsafe_entries() -> None:

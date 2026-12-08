@@ -78,7 +78,7 @@ def test_standard_anthropic_skill_roundtrip_without_ypoint_yaml(tmp_path: Path, 
     """无 y-point.yaml 的标准社区 Skill 可直接导入、校验、发布与字节无损往返导出。"""
     root = tmp_path / "artifacts"
     root.mkdir()
-    monkeypatch.setattr(packages, "artifact_root", lambda: root)
+    monkeypatch.setattr(packages, "artifact_root", lambda *_args, **_kwargs: root)
 
     async def exercise() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'std.db'}")
@@ -155,7 +155,7 @@ def test_community_skill_script_executes_without_ypoint_yaml_and_enforces_auth(t
 
     root = tmp_path / "artifacts"
     root.mkdir()
-    monkeypatch.setattr(packages, "artifact_root", lambda: root)
+    monkeypatch.setattr(packages, "artifact_root", lambda *_args, **_kwargs: root)
     sandbox_dir = str(tmp_path / "sandbox")
     skill_settings = AppSettings(script_sandbox=ScriptSandboxSettings(storage_dir=sandbox_dir))
 
@@ -305,7 +305,7 @@ def test_allowed_tools_intersects_with_agent_authorized_tools(tmp_path: Path, mo
 
     root = tmp_path / "artifacts"
     root.mkdir()
-    monkeypatch.setattr(packages, "artifact_root", lambda: root)
+    monkeypatch.setattr(packages, "artifact_root", lambda *_args, **_kwargs: root)
     scoped_settings = AppSettings(script_sandbox=ScriptSandboxSettings(storage_dir=str(tmp_path / "sandbox")))
 
     async def exercise() -> None:
@@ -439,7 +439,7 @@ def test_allowed_tools_intersects_with_agent_authorized_tools(tmp_path: Path, mo
                 responses=[
                     AIMessage(
                         content="",
-                        tool_calls=[{"name": "read_file", "args": {"file_path": "/skills/scoped-skill/SKILL.md"}, "id": "read-scoped"}],
+                        tool_calls=[{"name": "load_skill", "args": {"skill": "scoped-skill"}, "id": "read-scoped"}],
                     ),
                     AIMessage(
                         content="",

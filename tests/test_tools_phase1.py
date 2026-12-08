@@ -27,7 +27,7 @@ from app.services.artifacts.store import artifact_root, stage_generated_artifact
 from app.services.tools.definitions import list_builtin_tools
 from app.services.mcp.tool_search import MAX_LOADED_DEFERRED_TOOLS, merge_selection
 from app.services.runs.queries import load_run_calls
-from app.services.harness.engine import resolve_prepared_tools
+from app.services.tools.assembly import resolve_run_toolset
 from app.services.runs.lifecycle import (
     append_tool_event,
     claim_run,
@@ -36,9 +36,7 @@ from app.services.runs.lifecycle import (
     fail_run,
     reserve_tool_call,
 )
-from app.services.runtime.recovery import can_rewind_failed_run
 from app.services.tools.builtin.session_files import list_session_files_tool, read_session_file_tool
-from app.services.tools.execution import CURRENT_TOOL_CALL_ID
 from app.services.tools.registry import ToolContext
 from app.services.tools.builtin.tool_results import deliver_script_result, result_reader_tool
 from app.services.tools.assembly import ScriptToolSource, make_worker_tool_resolver
@@ -347,21 +345,24 @@ def test_cumulative_tool_search_merge_and_script_deferral(tmp_path: Path, monkey
                     db.add(RunTool(run_id=claimed.id, tool_id=500 + idx, tool_version=1, content_hash=digest, requires_approval=False))
                 await db.flush()
 
-                tools, _, deferred, _, extra = await resolve_prepared_tools(
+                toolset = await resolve_run_toolset(
                     db,
                     sessions,
                     claimed,
                     claimed.lease_token,
                     make_worker_tool_resolver(sessions, sources=(ScriptToolSource(),)),
                     resume=False,
+                    settings=get_config().to_app_settings(),
                 )
+                assert not isinstance(toolset, str)
+                tools = toolset.tools
+                deferred = toolset.deferred_tools
                 assert any(tool.name == "tool_search" for tool in tools)
                 assert len(deferred) == 12
                 search_tool = next(tool for tool in tools if tool.name == "tool_search")
 
-            runtime = SimpleNamespace(tool_call_id="call-search-script")
-            cmd = await search_tool.coroutine(query="script_batch_3", runtime=runtime, limit=2, offset=0)
-            payload = json.loads(cmd.update["messages"][0].content)
+            content, _artifact = await search_tool.coroutine(query="script_batch_3", limit=2, offset=0)
+            payload = json.loads(content)
             assert any(item["name"].endswith("script_batch_3") for item in payload["results"])
 
     asyncio.run(exercise())
@@ -405,11 +406,9 @@ def test_simplified_read_tool_result_verifies_hash_internally(tmp_path: Path) ->
 
             ctx = ToolContext(sessions, claimed.id, 1, claimed.lease_token)
             big_payload = json.dumps({"items": ["值" * 300 for _ in range(25)]}, ensure_ascii=False)
-            token = CURRENT_TOOL_CALL_ID.set(str(uuid4()))
-            try:
-                delivered = json.loads(await deliver_script_result(big_payload, ctx, tool_id=601, tool_name="big_script"))
-            finally:
-                CURRENT_TOOL_CALL_ID.reset(token)
+            delivered = json.loads(
+                await deliver_script_result(big_payload, ctx, tool_id=601, tool_name="big_script", call_id=str(uuid4()))
+            )
             assert delivered["delivery"] == "stored"
             artifact_id = delivered["artifact_id"]
 

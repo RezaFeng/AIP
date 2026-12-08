@@ -29,7 +29,6 @@ from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.skill import RunSkill
 from app.services.providers.model_adapter import thinking_request_options
-from app.services.harness.engine import _can_rewind_failed_run
 from app.services.sessions.model_policy import model_issue
 
 
@@ -180,53 +179,6 @@ def test_thinking_mode_api_snapshot_and_compatibility(tmp_path: Path) -> None:
         finally:
             app.dependency_overrides.pop(get_db_session, None)
             app.dependency_overrides.pop(get_current_admin, None)
-            await engine.dispose()
-
-    asyncio.run(exercise())
-
-
-@pytest.mark.parametrize(
-    "tool_name,has_skill,allow",
-    [
-        ("list_session_files", False, True),
-        ("skill:review@v1", True, True),
-        ("skill:review@v1", False, False),
-        ("render_skill_document", True, False),
-        ("execute_script", True, False),
-        ("unknown_tool", True, False),
-    ],
-)
-def test_rewind_readonly_allowlist(tmp_path: Path, tool_name: str, has_skill: bool, allow: bool) -> None:
-    """仅允许有完整计数证据的只读调用，生成、脚本和未知工具不能自动回退。"""
-
-    async def exercise() -> None:
-        """持久化工具事件并调用生产恢复判定，不伪造运行时返回值。"""
-        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'rewind.db'}")
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-            async with sessions.begin() as db:
-                run = AgentRun(id="failed-run", owner_id=1, thread_id="failed-thread", state="failed", tool_call_count=1)
-                db.add(run)
-                if has_skill:
-                    db.add(RunSkill(run_id=run.id, skill_id=1, skill_version=1))
-                for sequence, event_type in ((1, "tool_started"), (2, "tool_completed")):
-                    db.add(
-                        AgentRunEvent(
-                            run_id=run.id,
-                            sequence=sequence,
-                            event_type=event_type,
-                            state="running",
-                            tool_call_id="read-call",
-                            tool_name=tool_name,
-                        ),
-                    )
-                await db.flush()
-                assert await _can_rewind_failed_run(db, run) is allow
-                run.tool_call_count = 2
-                assert await _can_rewind_failed_run(db, run) is False
-        finally:
             await engine.dispose()
 
     asyncio.run(exercise())

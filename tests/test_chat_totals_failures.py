@@ -12,12 +12,12 @@ from pathlib import Path
 
 import httpx
 import pytest
-from langchain.agents.middleware.types import ToolCallRequest
 from langchain_core.messages import ToolMessage
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums.run import RunCallFailure, RunEventType, RunState
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
+from app.core.settings import AppSettings
 from app.models.auth import Admin
 from app.models.run import AgentRunEvent
 from app.models.run import AgentRun
@@ -30,8 +30,7 @@ from app.services.tools.failures import (
     tool_result_failure,
 )
 from app.services.runs.queries import load_run_calls
-from app.services.harness.context import RunAuthorizationSnapshot, RunBudgets, RunContext
-from app.services.harness.engine import AuthorizedToolsMiddleware, ToolExecutionTimeoutError
+from app.services.tools.call_runner import ToolExecutionTimeoutError, execute_governed_tool_call
 from app.services.runs.lifecycle import append_tool_event, claim_run, create_run
 import app.services.runs.queries as run_presentation
 from app.services.runs.queries import load_session_metrics
@@ -105,60 +104,70 @@ def test_failure_event_and_summary_roundtrip(tmp_path: Path, mode: str) -> None:
                     ),
                 }
             )
-            middleware = AuthorizedToolsMiddleware(
-                RunContext(
-                    run_id=run.id,
-                    owner_id=run.owner_id,
-                    lease_token=claimed.lease_token,
-                    thread_id=run.thread_id or run.id,
-                    budgets=RunBudgets(tool_timeout_seconds=1),
-                    authorization=RunAuthorizationSnapshot(
-                        allowed_names=frozenset({"fixture_tool"}),
-                        tool_specs=specs,
-                    ),
-                ),
-                sessions=sessions,
-            )
             payload = {
                 "error": "script_input_rejected" if mode == "script-rejected" else "invalid_tool_arguments",
                 "message": "private-output",
                 "retryable": True,
             }
 
-            async def handler(request):
-                """返回受控输入错误或含敏感正文的异常，均不能直接公开。"""
-                if mode in {"exception", "write-exception"}:
-                    raise PermissionError("private-token")
-                if mode in {"timeout", "write-timeout"}:
-                    await asyncio.sleep(10)
-                return ToolMessage(
-                    content="private-output" if mode == "unknown-result" else json.dumps(payload),
-                    status="error",
-                    tool_call_id=request.tool_call["id"],
+            class _FakeFixtureTool:
+                name = "fixture_tool"
+
+                async def ainvoke(self, call_payload, config=None):
+                    del config
+                    if mode in {"exception", "write-exception"}:
+                        raise PermissionError("private-token")
+                    if mode in {"timeout", "write-timeout"}:
+                        await asyncio.sleep(10)
+                    return ToolMessage(
+                        content="private-output" if mode == "unknown-result" else json.dumps(payload),
+                        status="error",
+                        tool_call_id=call_payload["id"],
+                        name="fixture_tool",
+                    )
+
+            call = {
+                "name": "fixture_tool",
+                "id": "model-call",
+                "args": {
+                    "secret": "private-input",
+                },
+            }
+
+            async def run_call():
+                return await execute_governed_tool_call(
+                    sessions=sessions,
+                    run_id=run.id,
+                    owner_id=run.owner_id,
+                    lease_token=claimed.lease_token,
+                    settings=AppSettings(),
+                    state={},
+                    call=call,
+                    tools_by_name={"fixture_tool": _FakeFixtureTool()},
+                    tool_specs=specs,
+                    allowed_names=frozenset({"fixture_tool"}),
+                    deferred_tools={},
+                    managed_tool_names=frozenset(),
+                    active_skill_allowed=None,
+                    session_allowed_names=frozenset(),
+                    approved_call_ids=set(),
+                    tool_call_semaphore=asyncio.Semaphore(2),
+                    tool_timeout_seconds=1,
+                    batch_size=1,
+                    action_batch_size=1,
+                    control_plane=False,
                 )
 
-            request = ToolCallRequest(
-                tool_call={
-                    "name": "fixture_tool",
-                    "id": "model-call",
-                    "args": {
-                        "secret": "private-input",
-                    },
-                },
-                tool=None,
-                state={},
-                runtime=None,
-            )
             if mode == "write-exception":
                 with pytest.raises(ToolExecutionError):
-                    await middleware._execute_authorized_tool_call(request, handler)
+                    await run_call()
                 expected = RunCallFailure.RESULT_UNKNOWN
             elif mode == "write-timeout":
                 with pytest.raises(ToolExecutionTimeoutError):
-                    await middleware._execute_authorized_tool_call(request, handler)
+                    await run_call()
                 expected = RunCallFailure.RESULT_UNKNOWN
             elif mode in {"exception", "timeout"}:
-                tool_message = await middleware._execute_authorized_tool_call(request, handler)
+                tool_message = await run_call()
                 assert isinstance(tool_message, ToolMessage)
                 assert tool_message.status == "error"
                 expected = RunCallFailure.PERMISSION_DENIED if mode == "exception" else RunCallFailure.TIMEOUT
@@ -166,7 +175,7 @@ def test_failure_event_and_summary_roundtrip(tmp_path: Path, mode: str) -> None:
                 assert body["error"] == expected.value
                 assert all(secret not in tool_message.content for secret in ["private-token", "private-input", "private-output"])
             else:
-                await middleware._execute_authorized_tool_call(request, handler)
+                await run_call()
                 expected = tool_result_failure("private-output" if mode == "unknown-result" else json.dumps(payload))
             async with sessions.begin() as db:
                 calls = (await load_run_calls(db, 1, [run.id]))[run.id]
