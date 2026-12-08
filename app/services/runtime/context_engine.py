@@ -1,7 +1,7 @@
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 import json
-from typing import Annotated, Any, TypedDict
+from typing import Annotated, Any, NotRequired, TypedDict
 
 from langchain_core.exceptions import ContextOverflowError
 from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage
@@ -20,7 +20,6 @@ from app.services.memory.retrieval import prepare_memory_request
 from app.services.runtime.approval_policy import denied_tool_names
 from app.services.runtime.context_budget import PreparedModelInput, count_context_tokens, estimate_context_budget
 from app.services.runtime.prompt_assembly import UNTRUSTED_DATA_SYSTEM_RULE
-from app.services.sessions.approval import allowed_session_tools
 from app.services.skills.service import parse_skill_frontmatter
 from app.services.tools.registry import ToolContext, ToolSpec, get_tool_spec
 
@@ -39,6 +38,7 @@ class HarnessState(TypedDict):
     mcp_tool_selection: Annotated[dict, merge_selection]
     active_skill_state: dict
     summary: str
+    consecutive_noop_code_calls: NotRequired[int]
 
 
 @dataclass(frozen=True)
@@ -310,6 +310,16 @@ def _find_safe_summary_split(messages: Sequence[BaseMessage], keep_count: int) -
     return split
 
 
+def _state_has_untrusted_data(messages: Sequence[BaseMessage]) -> bool:
+    for msg in messages:
+        kwargs = getattr(msg, "additional_kwargs", None)
+        if isinstance(kwargs, dict) and kwargs.get("has_untrusted_data"):
+            return True
+        if "<<<UNTRUSTED_DATA:" in str(msg.content):
+            return True
+    return False
+
+
 async def prepare_step_context(
     state: HarnessState,
     *,
@@ -321,8 +331,6 @@ async def prepare_step_context(
     tool_specs: Mapping[str, ToolSpec],
     allowed_names: frozenset[str],
     skill_files: Mapping[str, str],
-    session_allowed_names: set[str],
-    mcp_settings: Any,
     memory_context: ToolContext | None,
     summarizer: Callable[[list[BaseMessage]], Awaitable[str]] | None,
     budget_observer: Callable[[dict], Awaitable[None]] | None,
@@ -330,13 +338,10 @@ async def prepare_step_context(
     async with sessions() as db:
         denied_tools = await denied_tool_names(db, run_id, allowed_names)
         current_run = await db.get(AgentRun, run_id)
-        allowed = await allowed_session_tools(db, current_run, settings=mcp_settings) if current_run else {}
         if current_run is not None:
             for name, spec in tool_specs.items():
                 if name in allowed_names and spec.is_available is not None and not await spec.is_available(db, current_run):
                     denied_tools.add(name)
-        session_allowed_names.clear()
-        session_allowed_names.update(allowed)
 
     selected = selected_mcp_tools(state, run_id)
     candidates = [tool for tool in all_tools if tool.name not in deferred_tools]
@@ -352,7 +357,7 @@ async def prepare_step_context(
         if tool.name not in denied_tools and (tool.name in allowed_names or (tool.name == "read_file" and bool(skill_files)))
     ]
 
-    has_untrusted_msg = any("<<<UNTRUSTED_DATA:" in str(msg.content) for msg in state.get("messages", ()))
+    has_untrusted_msg = _state_has_untrusted_data(state.get("messages", ()))
     base_prompt = build_system_prompt(config, skill_files=skill_files, has_untrusted_data=has_untrusted_msg)
     rolling_summary = (state.get("summary") or "").strip()
     if rolling_summary:

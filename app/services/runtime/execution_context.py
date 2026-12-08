@@ -78,7 +78,7 @@ class RunExecutionContext:
     interrupt: RunInterrupt | None
     denied_names: set[str]
     original_calls: set[str]
-    session_allowed_names: set[str]
+    session_allowed_names: frozenset[str]
     knowledge_question: str
     required_report_ids: list[int]
     input_content: str | list[dict]

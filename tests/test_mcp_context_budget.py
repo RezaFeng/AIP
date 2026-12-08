@@ -131,3 +131,36 @@ def test_actual_graph_accepts_17_tools_but_blocks_one_huge_schema(tmp_path, larg
                 assert len(AgentCreateIn(name="17工具", default_model_id=1, tool_ids=list(range(1, 18))).tool_ids) == 17
 
     asyncio.run(exercise())
+
+
+def test_context_budget_cache_matches_uncached_baseline():
+    from langchain_core.messages.utils import count_tokens_approximately
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+    import math
+
+    async def sample(query: str = "") -> str:
+        return query
+
+    tools = [StructuredTool.from_function(coroutine=sample, name=f"cached_tool_{i}", description=f"中文工具{i}") for i in range(4)]
+    sys_msg = SystemMessage(content="系统规则与指令")
+    messages = [
+        HumanMessage(content="第一轮中文提问"),
+        AIMessage(content="第一轮回答", tool_calls=[{"id": "c1", "name": "cached_tool_0", "args": {"query": "abc"}}]),
+        HumanMessage(content="第二轮补充问题"),
+    ]
+    raw_tools_json = json.dumps([convert_to_openai_tool(t) for t in tools], ensure_ascii=False)
+    assert tool_schemas(tools) == raw_tools_json
+    assert tool_schemas(tools) == raw_tools_json
+
+    all_msgs = [sys_msg, *messages]
+    expected_baseline = count_tokens_approximately(all_msgs, tools=tools, use_usage_metadata_scaling=False)
+    expected_text = raw_tools_json + "".join(str(m.content) + str(getattr(m, "tool_calls", [])) for m in all_msgs)
+    expected_tokens = expected_baseline + math.ceil(sum(not ch.isascii() for ch in expected_text) * 0.55)
+    expected_bytes = len(json.dumps([m.model_dump(mode="json") for m in all_msgs], ensure_ascii=False).encode()) + len(raw_tools_json.encode())
+
+    b1 = estimate_context_budget(messages, sys_msg, tools, context_window=8192, output_reserve=1024, input_limit=6000)
+    b2 = estimate_context_budget(messages, sys_msg, tools, context_window=8192, output_reserve=1024, input_limit=6000)
+    assert b1 == b2
+    assert b1["estimated_input_tokens"] == expected_tokens
+    assert b1["serialized_input_bytes"] == expected_bytes
+    assert count_context_tokens(all_msgs, tools=tools) == expected_tokens

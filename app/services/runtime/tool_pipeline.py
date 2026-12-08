@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Iterable
 from contextlib import suppress
 import hashlib
 import json
@@ -122,7 +123,7 @@ class HarnessToolPipeline:
         tools: list[BaseTool],
         interrupt_on: dict[str, bool],
         skill_files: dict[str, str],
-        session_allowed_names: set[str],
+        session_allowed_names: Iterable[str],
         resuming_call_ids: set[str],
         memory_context: ToolContext | None = None,
     ) -> None:
@@ -140,10 +141,9 @@ class HarnessToolPipeline:
         self.skill_allowed_tools = dict(context.authorization.skill_allowed_tools)
         self.managed_tool_names = frozenset(name for name, spec in self.tool_specs.items() if spec.tool_id is not None)
         self.interrupt_on = dict(interrupt_on)
-        self.session_allowed_names = session_allowed_names
+        self.session_allowed_names: frozenset[str] = frozenset(session_allowed_names)
         self.resuming_call_ids = set(resuming_call_ids)
         self.approved_call_ids: set[str] = set()
-        self._consecutive_noop_code_calls = 0
         self.memory_context = memory_context
         self.tools_by_name: dict[str, BaseTool] = {item.name: item for item in tools}
         if skill_files and "read_file" not in self.tools_by_name:
@@ -164,12 +164,16 @@ class HarnessToolPipeline:
             msg, skill_allowed = await self._run_single_call(state, call, batch_size=len(ai_msg.tool_calls), control_plane=True)
             out_messages.append(msg)
             if call["name"] == "tool_search" and msg.status != "error":
-                try:
-                    parsed = json.loads(str(msg.content))
-                    if isinstance(parsed, dict) and isinstance(parsed.get("loaded_names"), list):
-                        loaded_names.extend(n for n in parsed["loaded_names"] if isinstance(n, str))
-                except (TypeError, ValueError):
-                    pass
+                artifact = getattr(msg, "artifact", None)
+                if isinstance(artifact, dict) and isinstance(artifact.get("loaded_names"), list):
+                    loaded_names.extend(n for n in artifact["loaded_names"] if isinstance(n, str))
+                else:
+                    try:
+                        parsed = json.loads(str(msg.content))
+                        if isinstance(parsed, dict) and isinstance(parsed.get("loaded_names"), list):
+                            loaded_names.extend(n for n in parsed["loaded_names"] if isinstance(n, str))
+                    except (TypeError, ValueError):
+                        pass
             if skill_allowed is not None:
                 if active_skill_allowed is None:
                     active_skill_allowed = set(skill_allowed)
@@ -194,8 +198,7 @@ class HarnessToolPipeline:
             current_run = await db.get(AgentRun, self.run_id)
             denied_names = await denied_tool_names(db, self.run_id, self.allowed_names)
             allowed = await allowed_session_tools(db, current_run, settings=self.context.settings.mcp) if current_run else {}
-            self.session_allowed_names.clear()
-            self.session_allowed_names.update(allowed)
+            self.session_allowed_names = frozenset(allowed)
 
         approval_calls: list[dict] = []
         for call in calls:
@@ -227,26 +230,54 @@ class HarnessToolPipeline:
                 else:
                     rejected_ids.add(call["id"])
 
-        out_messages: list[ToolMessage] = []
-        active_skill_allowed = self._state_skill_allowed_tools(state)
-        for call in calls:
+        indexed_results: dict[int, tuple[ToolMessage, frozenset[str] | None]] = {}
+        runnable: list[tuple[int, dict[str, Any]]] = []
+        for idx, call in enumerate(calls):
             if call["id"] in rejected_ids:
-                out_messages.append(
+                indexed_results[idx] = (
                     ToolMessage(
                         content="用户已拒绝该操作；该工具未执行，请根据已完成的结果继续或向用户说明。",
                         tool_call_id=call["id"],
                         name=call["name"],
                         status="error",
-                    )
+                    ),
+                    None,
                 )
-                continue
-            msg, skill_allowed = await self._run_single_call(
+            else:
+                runnable.append((idx, call))
+
+        if len(runnable) == 1:
+            idx, call = runnable[0]
+            indexed_results[idx] = await self._run_single_call(
                 state,
                 call,
                 batch_size=len(ai_msg.tool_calls),
                 action_batch_size=len(calls),
                 control_plane=False,
             )
+        elif runnable:
+            gathered = await asyncio.gather(
+                *(
+                    self._run_single_call(
+                        state,
+                        call,
+                        batch_size=len(ai_msg.tool_calls),
+                        action_batch_size=len(calls),
+                        control_plane=False,
+                    )
+                    for _, call in runnable
+                )
+            )
+            for (idx, _), outcome in zip(runnable, gathered, strict=True):
+                indexed_results[idx] = outcome
+
+        out_messages: list[ToolMessage] = []
+        active_skill_allowed = self._state_skill_allowed_tools(state)
+        noop_count = int(state.get("consecutive_noop_code_calls") or 0)
+        initial_noop = noop_count
+        for idx, call in enumerate(calls):
+            msg, skill_allowed = indexed_results[idx]
+            msg, noop_count = self._apply_noop_code_guard(call["name"], msg, noop_count)
             out_messages.append(msg)
             if skill_allowed is not None:
                 if active_skill_allowed is None:
@@ -256,6 +287,8 @@ class HarnessToolPipeline:
         result: dict[str, Any] = {"messages": out_messages}
         if active_skill_allowed is not None:
             result["active_skill_state"] = {"run_id": self.run_id, "allowed_tools": sorted(active_skill_allowed)}
+        if noop_count != initial_noop:
+            result["consecutive_noop_code_calls"] = noop_count
         return result
 
     def _state_skill_allowed_tools(self, state: HarnessState) -> set[str] | None:
@@ -718,37 +751,35 @@ class HarnessToolPipeline:
                 duration_ms=(time.perf_counter() - exec_started) * 1000,
                 owner_id=owner_id,
             )
-        result = self._apply_noop_code_guard(tool_name, result)
         return result, newly_allowed_skill_tools
 
-    def _apply_noop_code_guard(self, tool_name: str, msg: ToolMessage) -> ToolMessage:
+    def _apply_noop_code_guard(self, tool_name: str, msg: ToolMessage, noop_count: int) -> tuple[ToolMessage, int]:
         if tool_name != "execute_python":
-            return msg
+            return msg, noop_count
         if msg.status == "error" or not isinstance(msg.content, str):
-            self._consecutive_noop_code_calls = 0
-            return msg
+            return msg, 0
         try:
             payload = json.loads(msg.content)
         except (TypeError, ValueError):
-            return msg
+            return msg, noop_count
         if not isinstance(payload, dict):
-            return msg
+            return msg, noop_count
         exit_code = payload.get("exit_code")
         artifacts = payload.get("artifacts")
         changed_files = payload.get("workspace_changed_files")
         has_artifacts = isinstance(artifacts, list) and len(artifacts) > 0
         has_workspace_changes = isinstance(changed_files, list) and len(changed_files) > 0
         if exit_code == 0 and not has_artifacts and not has_workspace_changes:
-            self._consecutive_noop_code_calls += 1
-            if self._consecutive_noop_code_calls >= 2:
+            noop_count += 1
+            if noop_count >= 2:
                 updated = dict(payload)
                 updated["harness_notice"] = (
-                    f"连续 {self._consecutive_noop_code_calls} 次 execute_python 返回 exit_code=0 且未产生任何 /workspace 文件变动或 /output 交付物"
+                    f"连续 {noop_count} 次 execute_python 返回 exit_code=0 且未产生任何 /workspace 文件变动或 /output 交付物"
                     "（常见原因为单次长脚本触发模型输出长度截断或仅执行了测试打印）。"
                     "请改用模块化流程：先通过 write_workspace_file（长文使用 append=True）将结构化正文写入 /workspace/，"
                     "再用简短脚本读取该文件生成最终交付物到 /output/。"
                 )
-                return msg.model_copy(update={"content": json.dumps(updated, ensure_ascii=False)})
+                return msg.model_copy(update={"content": json.dumps(updated, ensure_ascii=False)}), noop_count
         else:
-            self._consecutive_noop_code_calls = 0
-        return msg
+            noop_count = 0
+        return msg, noop_count

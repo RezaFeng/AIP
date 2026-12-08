@@ -318,8 +318,6 @@ def test_context_compaction_active_when_context_window_none_and_folds_old_tool_c
                 tool_specs={},
                 allowed_names=frozenset(),
                 skill_files={},
-                session_allowed_names=set(),
-                mcp_settings=settings.mcp,
                 memory_context=None,
                 summarizer=None,
                 budget_observer=observer,
@@ -403,7 +401,7 @@ def test_noop_execute_python_circuit_hint_in_tool_pipeline(tmp_path: Path) -> No
                 resuming_call_ids=set(),
             )
 
-            def state_with_call(cid: str) -> dict:
+            def state_with_call(cid: str, noop_count: int = 0) -> dict:
                 return {
                     "messages": [
                         HumanMessage(content="go"),
@@ -412,19 +410,23 @@ def test_noop_execute_python_circuit_hint_in_tool_pipeline(tmp_path: Path) -> No
                     "mcp_tool_selection": {},
                     "active_skill_state": {},
                     "summary": "",
+                    "consecutive_noop_code_calls": noop_count,
                 }
 
-            out1 = await pipeline.execute_action_calls(state_with_call("c1"), {})
+            out1 = await pipeline.execute_action_calls(state_with_call("c1", 0), {})
             body1 = json.loads(str(out1["messages"][0].content))
             assert "harness_notice" not in body1
+            assert out1["consecutive_noop_code_calls"] == 1
 
-            out2 = await pipeline.execute_action_calls(state_with_call("c2"), {})
+            out2 = await pipeline.execute_action_calls(state_with_call("c2", out1["consecutive_noop_code_calls"]), {})
             body2 = json.loads(str(out2["messages"][0].content))
             assert "harness_notice" in body2
+            assert out2["consecutive_noop_code_calls"] == 2
 
-            out3 = await pipeline.execute_action_calls(state_with_call("c3"), {})
+            out3 = await pipeline.execute_action_calls(state_with_call("c3", out2["consecutive_noop_code_calls"]), {})
             body3 = json.loads(str(out3["messages"][0].content))
             assert "harness_notice" not in body3
+            assert out3["consecutive_noop_code_calls"] == 0
         finally:
             await engine.dispose()
 

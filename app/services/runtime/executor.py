@@ -339,27 +339,38 @@ async def _watch_run(
         try:
             should_cancel = False
             async with sessions.begin() as db:
-                run = await db.get(AgentRun, run_id)
+                row = (
+                    await db.execute(
+                        select(
+                            AgentRun,
+                            Admin.status.label("user_status"),
+                            Admin.is_deleted.label("user_deleted"),
+                            ModelCatalog.status.label("model_status"),
+                            ModelCatalog.is_deleted.label("model_deleted"),
+                            ProviderConnection.status.label("provider_status"),
+                            ProviderConnection.is_deleted.label("provider_deleted"),
+                        )
+                        .outerjoin(Admin, Admin.id == AgentRun.owner_id)
+                        .outerjoin(ModelCatalog, ModelCatalog.id == AgentRun.model_id)
+                        .outerjoin(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
+                        .where(AgentRun.id == run_id)
+                    )
+                ).first()
+                run = row[0] if row is not None else None
                 if run is None or run.state != RunState.RUNNING or run.lease_token != lease_token:
                     should_cancel = True
                 else:
-                    user = await db.get(Admin, run.owner_id)
                     invalid_model = False
                     if run.model_id is not None:
-                        model = await db.get(ModelCatalog, run.model_id)
-                        provider = await db.get(ProviderConnection, model.provider_id) if model is not None else None
                         invalid_model = (
-                            model is None
-                            or model.status != 1
-                            or model.is_deleted != 0
-                            or provider is None
-                            or provider.status != 1
-                            or provider.is_deleted != 0
+                            row.model_status != 1
+                            or row.model_deleted != 0
+                            or row.provider_status != 1
+                            or row.provider_deleted != 0
                         )
                     if (
-                        user is None
-                        or user.status != 1
-                        or user.is_deleted != 0
+                        row.user_status != 1
+                        or row.user_deleted != 0
                         or invalid_model
                         or not await can_access_run_agent(db, run.agent_id, run.owner_id)
                         or not await can_read_workspace_sources(db, run)
@@ -887,7 +898,7 @@ async def prepare_run_context(
             )
             denied_names = await denied_tool_names(db, run_id, (item.name for item in tools))
             original_calls = {action.get("call_id") for action in (interrupt.payload or {}).get("actions", [])} if interrupt is not None else set()
-            session_allowed_names = set(await allowed_session_tools(db, run, settings=active_settings.mcp))
+            session_allowed_names = frozenset(await allowed_session_tools(db, run, settings=active_settings.mcp))
             has_knowledge_tool = any(spec.call_kind == RunCallKind.KNOWLEDGE for spec in tool_specs.values())
             knowledge_scope = await load_knowledge_scope(db, run) if has_knowledge_tool else ""
             if not resume and knowledge_scope:
@@ -1366,8 +1377,6 @@ async def execute_text_run(
                     tool_specs=ctx.context.authorization.tool_specs,
                     allowed_names=ctx.context.authorization.allowed_names,
                     skill_files=ctx.skill_files,
-                    session_allowed_names=ctx.session_allowed_names,
-                    mcp_settings=ctx.settings.mcp,
                     memory_context=memory_ctx,
                     summarizer=partial(_summarize_history, ctx),
                     budget_observer=partial(_observe_context_budget, ctx.sessions, ctx.run_id, ctx.lease_token),

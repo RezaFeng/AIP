@@ -402,3 +402,99 @@ def test_denied_in_run_matches_call_id_and_compact_arguments_hash(tmp_path: Path
             await engine.dispose()
 
     asyncio.run(scenario())
+
+
+def test_parallel_action_tool_calls_overlap_and_preserve_order(tmp_path: Path) -> None:
+    import time
+
+    db_path = tmp_path / "parallel-tools.db"
+    ckpt_path = tmp_path / "checkpoints-parallel.sqlite"
+    art_dir = tmp_path / "artifacts-parallel"
+    art_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    settings = AppSettings(
+        run=RunRuntimeSettings(checkpoint_sqlite_path=ckpt_path, secret_key="test-secret", tool_call_run_limit=3),
+        artifact=ArtifactStorageSettings(storage_dir=str(art_dir)),
+    )
+
+    async def scenario() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as conn:
+            await conn.run_sync(CustomBaseModel.metadata.create_all)
+        try:
+            async with sessions.begin() as db:
+                db.add(Admin(id=1, username="tester", password="x", role="admin"))
+                db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
+                db.add(AgentSession(id="s-par", owner_id=1, agent_id=1, thread_id="t-par", title="demo"))
+                run = await create_run(
+                    db,
+                    1,
+                    input_text="run three queries",
+                    agent_id=1,
+                    session_id="s-par",
+                    thread_id="t-par",
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=1024,
+                )
+
+            active_now = 0
+            max_concurrent = 0
+            call_starts: list[float] = []
+            call_ends: list[float] = []
+
+            async def resolve_tools(_db, active_run: AgentRun):
+                @tool("slow_query", description="并发慢查询")
+                async def slow_query(label: str, delay_ms: int) -> str:
+                    nonlocal active_now, max_concurrent
+                    call_starts.append(time.perf_counter())
+                    active_now += 1
+                    max_concurrent = max(max_concurrent, active_now)
+                    try:
+                        await asyncio.sleep(delay_ms / 1000.0)
+                        return f"done:{label}"
+                    finally:
+                        active_now -= 1
+                        call_ends.append(time.perf_counter())
+
+                attach_tool_spec(
+                    slow_query,
+                    ToolSpec(
+                        name="slow_query",
+                        factory=lambda _c: slow_query,
+                        enabled=lambda current: current.id == active_run.id,
+                        requires_approval=False,
+                        effect=ToolEffect.READ,
+                        recovery=RecoveryPolicy.SAFE,
+                    ),
+                )
+                return [slow_query], {}
+
+            model = ScriptedChatModel(
+                seen_messages=[],
+                bound_tool_names=[],
+                responses=[
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {"id": "p-1", "name": "slow_query", "args": {"label": "first", "delay_ms": 140}},
+                            {"id": "p-2", "name": "slow_query", "args": {"label": "second", "delay_ms": 80}},
+                            {"id": "p-3", "name": "slow_query", "args": {"label": "third", "delay_ms": 120}},
+                        ],
+                    ),
+                    AIMessage(content="全部并发完成"),
+                ],
+            )
+            result = await execute_text_run(sessions, run.id, model, ckpt_path, resolve_tools=resolve_tools, settings=settings)
+            batch_elapsed_ms = (max(call_ends) - min(call_starts)) * 1000
+            assert result.state == RunState.COMPLETED
+            assert max_concurrent >= 2
+            assert batch_elapsed_ms < 280
+            tool_msgs = [m for m in model.seen_messages[1] if isinstance(m, ToolMessage)]
+            assert [m.tool_call_id for m in tool_msgs] == ["p-1", "p-2", "p-3"]
+            assert [m.content for m in tool_msgs] == ["done:first", "done:second", "done:third"]
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())

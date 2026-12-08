@@ -85,8 +85,9 @@ def make_tool_search(context: ToolContext, fixed_tools: dict[str, BaseTool]) -> 
         "tool_search",
         description="搜索本轮已授权的工具，将匹配工具的完整 Schema 累加加载到下一次模型请求。搜索不执行业务操作。",
         args_schema=ToolSearchInput,
+        response_format="content_and_artifact",
     )
-    async def tool_search(query: str, limit: int = 5, offset: int = 0) -> str:
+    async def tool_search(query: str, limit: int = 5, offset: int = 0) -> tuple[str, dict[str, list[str]]]:
         async with context.sessions() as db:
             await context.require_active(db, enabled=lambda current: True)
             available_scripts = await load_run_tools(db, context.run_id, context.owner_id)
@@ -141,7 +142,7 @@ def make_tool_search(context: ToolContext, fixed_tools: dict[str, BaseTool]) -> 
         matches.sort(key=lambda entry: (-entry[0], entry[1]))
         results = [entry[2] for entry in matches[offset : offset + limit]]
         names = [entry["name"] for entry in results]
-        return json.dumps(
+        content = json.dumps(
             {
                 "results": results,
                 "total_matches": len(matches),
@@ -152,6 +153,7 @@ def make_tool_search(context: ToolContext, fixed_tools: dict[str, BaseTool]) -> 
             },
             ensure_ascii=False,
         )
+        return content, {"loaded_names": names}
 
     attach_tool_spec(tool_search, TOOL_SEARCH_SPEC)
     return tool_search

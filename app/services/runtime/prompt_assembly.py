@@ -1,10 +1,7 @@
-# -*- coding: utf-8 -*-
-"""统一不可信外部资料封装、随机边界防逃逸与来源元数据组装。"""
-
-import json
-import secrets
 from collections.abc import Sequence
 from dataclasses import dataclass
+import json
+import secrets
 
 from langchain_core.messages import HumanMessage
 
@@ -17,8 +14,6 @@ UNTRUSTED_DATA_SYSTEM_RULE = (
 
 @dataclass(frozen=True, slots=True)
 class UntrustedDocument:
-    """描述进入模型上下文的不可信资料片段及其结构化来源元数据。"""
-
     source_type: str
     content: str
     source_agent_id: int | None = None
@@ -32,12 +27,10 @@ class UntrustedDocument:
 
 
 def _sanitize_boundary(text: str, token: str) -> str:
-    """转义正文或元数据里出现过的边界令牌，防止不可信内容提前闭合封装块。"""
     return text.replace(token, f"{token}_escaped")
 
 
 def _document_metadata(doc: UntrustedDocument, token: str) -> dict[str, object]:
-    """抽取结构化来源元数据并对字符串字段做同边界转义。"""
     raw: dict[str, object] = {
         "source_type": doc.source_type,
     }
@@ -64,7 +57,6 @@ def wrap_untrusted_documents(
     guidance: str | None = None,
     boundary: str | None = None,
 ) -> str:
-    """将一条或多条外部资料封装在随机边界与来源头之内，不与用户输入混写。"""
     if not documents:
         return ""
     token = boundary or secrets.token_hex(8)
@@ -85,6 +77,11 @@ def build_untrusted_context_message(
     prefix: str = "",
     boundary: str | None = None,
 ) -> HumanMessage:
-    """生成仅承载封装后不可信资料的独立消息，保持用户原始输入消息纯净。"""
     wrapped = wrap_untrusted_documents(documents, guidance=guidance, boundary=boundary)
-    return HumanMessage(content=f"{prefix}{wrapped}")
+    return HumanMessage(
+        content=f"{prefix}{wrapped}",
+        additional_kwargs={
+            "has_untrusted_data": True,
+            "is_attachment_context": any(doc.source_type == "user_attachment" for doc in documents),
+        },
+    )
