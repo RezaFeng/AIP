@@ -48,12 +48,11 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     python -m ipykernel install --sys-prefix --name python --display-name "Python" && \
     groupadd --gid 10001 ypoint && \
     useradd --uid 10001 --gid 10001 --no-create-home ypoint && \
-    mkdir -p /app /workspace /workspace/inputs /output /work && \
-    ln -sfn /workspace/inputs /input && \
+    mkdir -p /app /workspace /input /work && \
     chmod 0755 /opt/code-interpreter/code-interpreter.sh && \
     chmod -R a+rX /opt/code-sandbox /usr/share/fonts/soe /opt/code-interpreter && \
     chmod 0755 /app && \
-    chmod 0777 /workspace /workspace/inputs /output /work
+    chmod 0777 /workspace /input /work
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

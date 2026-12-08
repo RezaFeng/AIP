@@ -268,8 +268,8 @@ def build_tool_usage_section(
             "- 专用文件工具与沙箱路径：读写、检索与编辑工作区文件时优先使用专用结构化工具"
             "（read_workspace_file、write_workspace_file、edit_workspace_file、list_workspace_files），"
             "避免使用 execute_bash 执行脆弱的文件拼接或覆盖改写。"
-            "沙箱内 /workspace 为同会话持久化读写工作目录，/input 为本轮只读输入附件目录，"
-            "/output 下新增或修改的文件自动暂存为可下载交付物（亦可调用 publish_workspace_file 发布 /workspace 中的文件），"
+            "沙箱内 /input 为外部上传与挂载资料的独立只读目录，/workspace 为同会话持久化读写工作目录"
+            "（所有草稿、图表与生成文档均保存在 /workspace，确认定稿后通过唯一入口 publish_workspace_file 发布为用户可下载交付物），"
             "已挂载 Skill 包的静态资产同步位于 /workspace/skills/<skill_name>/。"
         )
     if tool_names & {"load_skill", "search_skills", "tool_search"} or has_skills:

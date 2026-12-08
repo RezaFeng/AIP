@@ -32,8 +32,8 @@ Worker 从业务库领取排队 Run，并在有效租约内调用 DeepAgents。�
 
 | 模型生成工具 | 产物格式 | 实现与边界 |
 | --- | --- | --- |
-| `execute_python` | `.txt`、`.md`、`.html`、`.json`、`.csv`、`.png`、`.jpg`、`.docx`、`.xlsx`、`.pptx`、`.pdf` 等平台支持格式 | 见 [code_execution.py](../app/services/tools/builtin/code_execution.py) 与 [sessions.py](../app/services/tools/sandbox/sessions.py)；由 `CODE_SANDBOX_ENABLED`、`AgentRun.agent_builtin_capabilities`（`BuiltinCapability.CODE_EXECUTION`）与模型工具能力门控，自动只读挂载 `/input/` 并采集 `/output/`（同名 `PENDING` 原位覆盖），内置常用数据科学、办公套件与公文中文字体，PPT/PPTX 需求仍须交付真实 `.pptx`（见 [PowerPoint 支持](artifacts.md#对话中的-powerpoint-演示文稿)）。 |
-生成产物单文件最多 10 MiB、每轮不设人工数量上限；HTML 下载使用附件方式，不作为站内可信页面执行。模型可在运行期通过 `publish_workspace_file`、`execute_python` 或 `execute_bash` 暂存产物，同轮内的 `list_session_files`、`read_session_file` 及 `/input/` 挂载均可见，运行正常完成时统一发布为 `READY` 可下载产物，且不再阻塞实时文字流式输出。前端仅在助手消息的 `artifacts` 非空时展示产物，并以授权下载接口确认当前可用性。详见 [Agent Harness 与多 Agent 运行时规范](agent-harness-spec-261208.md)。
+| `execute_python` / `execute_bash` | `.txt`、`.md`、`.html`、`.json`、`.csv`、`.png`、`.jpg`、`.docx`、`.xlsx`、`.pptx`、`.pdf` 等平台支持格式 | 见 [code_execution.py](../app/services/tools/builtin/code_execution.py) 与 [sessions.py](../app/services/tools/sandbox/sessions.py)；由 `CODE_SANDBOX_ENABLED`、`AgentRun.agent_builtin_capabilities`（`BuiltinCapability.CODE_EXECUTION`）与模型工具能力门控，由 `SandboxSessionManager` 声明式挂载只读外部输入至顶层 `/input/`，所有中间文件与最终文件均写入持久化 `/workspace` 并由 `publish_workspace_file` 显式暂存交付（同名 `PENDING` 原位覆盖），内置常用数据科学、办公套件与公文中文字体，PPT/PPTX 需求仍须交付真实 `.pptx`（见 [PowerPoint 支持](artifacts.md#对话中的-powerpoint-演示文稿)）。 |
+生成产物单文件最多 10 MiB、每轮不设人工数量上限；HTML 下载使用附件方式，不作为站内可信页面执行。模型在 `/workspace` 完成文件编写或生成后，统一通过 `publish_workspace_file` 暂存为本轮 `PENDING` 交付物（同名文件原位更新，且绝不回投影到只读 `/input/`），同轮内的 `list_session_files` 与 `read_session_file` 均可查看已暂存产物，运行正常完成时统一发布为 `READY` 可下载产物，且不再阻塞实时文字流式输出。前端仅在助手消息的 `artifacts` 非空时展示产物，并以授权下载接口确认当前可用性。详见 [Agent Harness 与多 Agent 运行时规范](agent-harness-spec-261208.md)。
 
 ### 会话内模型切换
 

@@ -784,12 +784,12 @@ def build_incomplete_status_note(record: IncompleteRunRecord) -> str:
     if record.pending_filenames:
         joined = ", ".join(record.pending_filenames)
         pending_clause = (
-            f"；该轮已生成但尚未正式发布的文件（{joined}）仍保留在沙箱 /output/ 或 /workspace/ 中，"
-            "无需重跑脚本即可核验或通过 publish_files 重新提交交付"
+            f"；该轮已生成但尚未正式发布的文件（{joined}）仍保留在沙箱 /workspace/ 中，"
+            "无需重跑脚本即可核验或通过 publish_workspace_file 重新提交交付"
         )
     return (
         f"[上一轮运行未正常结束（{reason_label}）{pending_clause}。"
-        "此前已执行的工具调用结果与沙箱 /workspace、/output 文件现场均完整保留；"
+        "此前已执行的工具调用结果与沙箱 /workspace 文件现场均完整保留；"
         "请先核实当前状态并直接衔接继续，勿盲目重复已完成的写入。]"
     )
 

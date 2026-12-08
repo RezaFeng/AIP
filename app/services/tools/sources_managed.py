@@ -223,8 +223,8 @@ class SkillScriptRunnerToolSource:
                     "在独立、临时、无外网且只读的脚本沙箱中运行当前已挂载 Skill 包内 scripts/ 下的 Python 或 Bash 脚本。\n"
                     "参数来源：请先通过 load_skill 读取目标 Skill 以确认其 skill_id、脚本相对路径（如 scripts/run.py）及入参约定；"
                     "arguments 以 JSON 形式通过标准输入（stdin）传入脚本，cli_args 作为命令行位置参数传入。\n"
-                    "环境边界：本工具运行于隔离临时脚本沙箱，不挂载会话的 /workspace 与 /output 目录；"
-                    "若需运行会读写 /workspace 或 /output 文件的 Skill 脚本，请改用 execute_python 或 execute_bash 执行 /workspace/skills/<技能名>/scripts/...。"
+                    "环境边界：本工具运行于隔离临时脚本沙箱，不挂载会话的 /workspace 与 /input 目录；"
+                    "若需运行会读写 /workspace 文件的 Skill 脚本，请改用 execute_python 或 execute_bash 执行 /workspace/skills/<技能名>/scripts/...。"
                 ),
             )
             async def run_skill_script(

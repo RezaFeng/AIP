@@ -59,7 +59,7 @@ def write_workspace_file_tool(
         if len(data) > MAX_WORKSPACE_TEXT_BYTES:
             raise ToolException(f"单次写入内容不能超过 {MAX_WORKSPACE_TEXT_BYTES} 字节")
         try:
-            rel_posix = validate_sandbox_relpath(path, allow_inputs=False)
+            rel_posix = validate_sandbox_relpath(path)
         except ValueError as exc:
             raise ToolException(str(exc)) from None
         async with context.sessions() as db:
@@ -106,7 +106,7 @@ def edit_workspace_file_tool(
         replace_all: Annotated[bool, Field(default=False, description="为 True 时替换文件中全部匹配项；为 False（默认）时要求仅唯一匹配一次")] = False,
     ) -> str:
         try:
-            rel_posix = validate_sandbox_relpath(path, allow_inputs=False)
+            rel_posix = validate_sandbox_relpath(path)
         except ValueError as exc:
             raise ToolException(str(exc)) from None
         async with context.sessions() as db:
@@ -155,20 +155,20 @@ def read_workspace_file_tool(
     @tool(
         "read_workspace_file",
         description=(
-            "按字符偏移分页读取会话沙箱 /workspace 内的 UTF-8 文本文件（同时支持读取已挂载的 inputs/<文件名> 文本文件）。\n"
+            "按字符偏移分页读取会话沙箱 /workspace 内的 UTF-8 文本文件（包含已挂载的 skills/<技能名>/ 静态参考文本）。\n"
             "返回 JSON 包含 total_chars、offset、end_offset、has_more、next_offset 与 content；若 has_more 为 True，可按返回的 next_offset 续读后续分片。\n"
-            "边界说明：仅支持读取单个文件（查看目录列表请调用 list_workspace_files）；二进制文件或超大文件请通过 execute_python 解析，按 artifact_id 读取会话附件或交付物请调用 read_session_file。"
+            "边界说明：仅支持读取 /workspace 内的单个文件（查看目录列表请调用 list_workspace_files）；外部上传附件位于只读 /input/<文件名>，可通过 execute_python 读取或按 artifact_id 调用 read_session_file 读取。"
         ),
     )
     async def read_workspace_file(
-        path: Annotated[str, Field(description="相对于 /workspace 的文件路径（可包含 inputs/<文件名> 或 skills/<技能名>/...）")],
+        path: Annotated[str, Field(description="相对于 /workspace 的文件路径（如 drafts/outline.md 或 skills/<技能名>/...）")],
         offset: Annotated[int, Field(default=0, ge=0, description="起始字符偏移量（非负整数，默认 0）")] = 0,
         max_chars: Annotated[int, Field(default=8000, ge=1, le=16000, description="单次最多读取字符数（1 至 16000，默认 8000）")] = 8000,
     ) -> str:
         if type(offset) is not int or offset < 0 or type(max_chars) is not int or not 1 <= max_chars <= 16000:
             raise ToolException("offset 须为非负整数且 max_chars 须在 1 至 16000 之间")
         try:
-            rel_posix = validate_sandbox_relpath(path, allow_inputs=True)
+            rel_posix = validate_sandbox_relpath(path)
         except ValueError as exc:
             raise ToolException(str(exc)) from None
         async with context.sessions() as db:
@@ -215,7 +215,7 @@ def list_workspace_files_tool(
     @tool(
         "list_workspace_files",
         description=(
-            "列出会话沙箱 /workspace 目录中当前存在的所有文件相对路径、沙箱路径与字节大小（包含已同步的 inputs/ 输入文件与已挂载的 skills/<技能名>/ 静态资产）。\n"
+            "列出会话沙箱 /workspace 目录中当前存在的所有工作区文件相对路径、沙箱路径与字节大小（包含已挂载的 skills/<技能名>/ 静态资产，不含外部只读 /input 目录）。\n"
             "职责边界：查看沙箱内中间草稿、脚本或待发布的本地文件时使用本工具；若需查询会话级用户上传附件或已发布交付产物的 artifact_id，请改用 list_session_files。"
         ),
     )
@@ -223,7 +223,7 @@ def list_workspace_files_tool(
         async with context.sessions() as db:
             run = await context.require_active(db, enabled=lambda current: current.id == context.run_id)
         handle = await manager.acquire_for_run(context.sessions, run, settings)
-        entries = await handle.instance.list_files(include_inputs=True)
+        entries = await handle.instance.list_files()
         return json.dumps(
             [
                 {

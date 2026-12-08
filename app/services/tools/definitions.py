@@ -40,7 +40,7 @@ BUILTIN_TOOL_CATALOG: tuple[BuiltinToolEntry, ...] = (
     BuiltinToolEntry(
         model_name="publish_workspace_file",
         display_name="发布工作区文件",
-        description="将 /workspace 或 /output 中的任意文本或二进制文件发布为可下载交付物卡片",
+        description="将 /workspace 中的任意文本或二进制文件发布为可下载交付物卡片",
         tier="system",
     ),
     BuiltinToolEntry(

@@ -26,16 +26,14 @@ from app.db.redis_client import get_redis_pool
 from app.services.tools.sandbox.provider import (
     MAX_CODE_BYTES,
     MAX_COMMAND_BYTES,
-    MAX_OUTPUT_FILE_BYTES,
     MAX_STDERR_BYTES,
     MAX_STDOUT_BYTES,
     MAX_WORKSPACE_BYTES,
     MAX_WORKSPACE_FILES,
     SandboxExecResult,
     SandboxFileEntry,
-    SandboxOutputFile,
     truncate_text,
-    validate_output_filename,
+    validate_input_filename,
     validate_sandbox_relpath,
 )
 from app.services.tools.sandbox.resources import SandboxConfigurationError, SandboxExecutionError
@@ -98,42 +96,6 @@ class OpenSandboxInstance:
             opts=RunCommandOpts(working_directory="/workspace", timeout=timedelta(seconds=timeout_seconds)),
         )
 
-    async def _snapshot_output_dir(self) -> dict[str, tuple[int, str]]:
-        try:
-            entries = await self._sandbox.files.list_directory(DirectoryListEntry(path="/output", depth=1))
-        except SandboxException as exc:
-            if _is_sandbox_missing_error(exc):
-                return {}
-            raise
-        snapshot: dict[str, tuple[int, str]] = {}
-        for entry in entries:
-            name = Path(entry.path).name
-            if not name or name.startswith("."):
-                continue
-            if entry.entry_type == "symlink":
-                raise ValueError(f"禁止输出符号链接文件: {name}")
-            if entry.entry_type != "file":
-                continue
-            snapshot[name] = (int(entry.size), entry.modified_at.isoformat())
-        return snapshot
-
-    async def _collect_changed_output_files(
-        self,
-        before: dict[str, tuple[int, str]],
-    ) -> list[SandboxOutputFile]:
-        after = await self._snapshot_output_dir()
-        collected: list[SandboxOutputFile] = []
-        for name in sorted(after):
-            meta = after[name]
-            if before.get(name) == meta:
-                continue
-            size = meta[0]
-            if size <= 0 or size > MAX_OUTPUT_FILE_BYTES:
-                raise ValueError(f"输出文件为空或超过单文件 10 MiB 限制: {name}")
-            raw = await self._sandbox.files.read_bytes(f"/output/{name}")
-            collected.append(SandboxOutputFile(filename=name, content=raw))
-        return collected
-
     async def exec_python(self, code: str, *, timeout_seconds: int) -> SandboxExecResult:
         if not isinstance(code, str) or not code.strip():
             raise ValueError("待执行的 Python 代码不能为空")
@@ -141,7 +103,6 @@ class OpenSandboxInstance:
             raise ValueError("Python 代码不能超过 64 KiB")
         if timeout_seconds <= 0:
             raise ValueError("代码执行超时配置无效")
-        before_outputs = await self._snapshot_output_dir()
         started = time.perf_counter()
         try:
             execution = await asyncio.wait_for(
@@ -156,7 +117,6 @@ class OpenSandboxInstance:
         exit_code, raw_out, raw_err = _format_execution_streams(execution)
         stdout, stdout_trunc = truncate_text(raw_out, MAX_STDOUT_BYTES)
         stderr, stderr_trunc = truncate_text(raw_err, MAX_STDERR_BYTES)
-        outputs = await self._collect_changed_output_files(before_outputs) if exit_code == 0 else []
         return SandboxExecResult(
             exit_code=exit_code,
             stdout=stdout,
@@ -164,7 +124,6 @@ class OpenSandboxInstance:
             stdout_truncated=stdout_trunc,
             stderr_truncated=stderr_trunc,
             duration_ms=duration_ms,
-            output_files=outputs,
         )
 
     async def exec_bash(
@@ -185,12 +144,11 @@ class OpenSandboxInstance:
         if cwd and cwd.strip() != "/workspace":
             cleaned_cwd = cwd.strip()
             if cleaned_cwd.startswith("/workspace/"):
-                rel = validate_sandbox_relpath(cleaned_cwd.removeprefix("/workspace/"), allow_inputs=True)
+                rel = validate_sandbox_relpath(cleaned_cwd.removeprefix("/workspace/"))
                 safe_cwd = f"/workspace/{rel}"
             else:
-                rel = validate_sandbox_relpath(cleaned_cwd, allow_inputs=True)
+                rel = validate_sandbox_relpath(cleaned_cwd)
                 safe_cwd = f"/workspace/{rel}"
-        before_outputs = await self._snapshot_output_dir()
         started = time.perf_counter()
         try:
             execution = await asyncio.wait_for(
@@ -212,7 +170,6 @@ class OpenSandboxInstance:
         exit_code, raw_out, raw_err = _format_execution_streams(execution)
         stdout, stdout_trunc = truncate_text(raw_out, MAX_STDOUT_BYTES)
         stderr, stderr_trunc = truncate_text(raw_err, MAX_STDERR_BYTES)
-        outputs = await self._collect_changed_output_files(before_outputs) if exit_code == 0 else []
         return SandboxExecResult(
             exit_code=exit_code,
             stdout=stdout,
@@ -220,12 +177,10 @@ class OpenSandboxInstance:
             stdout_truncated=stdout_trunc,
             stderr_truncated=stderr_trunc,
             duration_ms=duration_ms,
-            output_files=outputs,
         )
 
     async def write_file(self, rel_path: str, data: bytes, *, append: bool = False) -> int:
-        allow_inputs = rel_path.startswith("inputs/")
-        clean = validate_sandbox_relpath(rel_path, allow_inputs=allow_inputs)
+        clean = validate_sandbox_relpath(rel_path)
         full_path = f"/workspace/{clean}"
         parent = str(Path(full_path).parent)
         if parent != "/workspace":
@@ -243,32 +198,13 @@ class OpenSandboxInstance:
         return len(payload)
 
     async def read_file(self, rel_path: str) -> bytes:
-        clean = validate_sandbox_relpath(rel_path, allow_inputs=True)
+        clean = validate_sandbox_relpath(rel_path)
         try:
             return await self._sandbox.files.read_bytes(f"/workspace/{clean}")
         except Exception as exc:
             raise FileNotFoundError(f"工作区文件不存在：{clean}") from exc
 
-    async def read_output_file(self, filename: str) -> bytes:
-        clean = validate_output_filename(filename)
-        full_path = f"/output/{clean}"
-        try:
-            info_map = await self._sandbox.files.get_file_info([full_path])
-        except Exception as exc:
-            raise FileNotFoundError(f"输出目录文件不存在：/output/{clean}") from exc
-        info = info_map.get(full_path)
-        if info is None:
-            raise FileNotFoundError(f"输出目录文件不存在：/output/{clean}")
-        if info.entry_type == "symlink":
-            raise ValueError(f"禁止输出符号链接文件: {clean}")
-        if info.entry_type != "file":
-            raise FileNotFoundError(f"输出目录文件不存在：/output/{clean}")
-        try:
-            return await self._sandbox.files.read_bytes(full_path)
-        except Exception as exc:
-            raise FileNotFoundError(f"输出目录文件不存在：/output/{clean}") from exc
-
-    async def list_files(self, *, include_inputs: bool = True) -> list[SandboxFileEntry]:
+    async def list_files(self) -> list[SandboxFileEntry]:
         try:
             entries = await self._sandbox.files.search(SearchEntry(path="/workspace", pattern="*"))
         except SandboxException as exc:
@@ -286,9 +222,36 @@ class OpenSandboxInstance:
             parts = rel.split("/")
             if not rel or any(part.startswith(".yp-") for part in parts):
                 continue
-            if not include_inputs and parts[0] == "inputs":
-                continue
             items.append(SandboxFileEntry(path=rel, byte_size=int(entry.size)))
+        items.sort(key=lambda item: item.path)
+        return items
+
+    async def write_input_file(self, filename: str, data: bytes) -> int:
+        clean = validate_input_filename(filename)
+        full_path = f"/input/{clean}"
+        with suppress(Exception):
+            await self._sandbox.files.delete_files([full_path])
+        await self._sandbox.files.write_file(full_path, data, mode=444)
+        return len(data)
+
+    async def delete_input_file(self, filename: str) -> None:
+        clean = validate_input_filename(filename)
+        with suppress(Exception):
+            await self._sandbox.files.delete_files([f"/input/{clean}"])
+
+    async def list_input_files(self) -> list[SandboxFileEntry]:
+        try:
+            entries = await self._sandbox.files.list_directory(DirectoryListEntry(path="/input", depth=1))
+        except SandboxException as exc:
+            if _is_sandbox_missing_error(exc):
+                return []
+            raise
+        items: list[SandboxFileEntry] = []
+        for entry in entries:
+            name = Path(entry.path).name
+            if not name or name.startswith(".") or entry.entry_type != "file":
+                continue
+            items.append(SandboxFileEntry(path=name, byte_size=int(entry.size)))
         items.sort(key=lambda item: item.path)
         return items
 
@@ -301,8 +264,7 @@ class OpenSandboxInstance:
             "total = 0\n"
             f"tf = tarfile.open('{tmp_archive}', 'w:gz')\n"
             "for d, dirs, files in os.walk(base, followlinks=False):\n"
-            "  rel_d = os.path.relpath(d, base)\n"
-            "  dirs[:] = [x for x in sorted(dirs) if not x.startswith('.yp-') and not (rel_d == '.' and x == 'inputs')]\n"
+            "  dirs[:] = [x for x in sorted(dirs) if not x.startswith('.yp-')]\n"
             "  for f in sorted(files):\n"
             "    if f.startswith('.yp-'):\n"
             "      continue\n"
@@ -345,7 +307,7 @@ class OpenSandboxInstance:
                 "    raise SystemExit(2)\n"
                 "  rel = posixpath.normpath(m.name.lstrip('./'))\n"
                 "  head = rel.split('/')[0]\n"
-                "  if rel.startswith('/') or rel.startswith('..') or head in ('inputs', '') or head.startswith('.yp-'):\n"
+                "  if rel.startswith('/') or rel.startswith('..') or not head or head.startswith('.yp-'):\n"
                 "    raise SystemExit(2)\n"
                 "  dst = os.path.join('/workspace', rel)\n"
                 "  os.makedirs(os.path.dirname(dst), exist_ok=True)\n"
@@ -465,15 +427,15 @@ class OpenSandboxProvider:
                 )
             interpreter = await CodeInterpreter.create(sandbox=sandbox, ready_timeout=timedelta(seconds=30))
             context = await interpreter.codes.create_context(SupportedLanguage.PYTHON)
+            await sandbox.commands.run(
+                "if [ -L /input ]; then rm -f /input; fi; rm -rf /workspace/inputs /output 2>/dev/null || true; mkdir -p /workspace /input",
+                opts=RunCommandOpts(working_directory="/workspace", timeout=timedelta(seconds=10)),
+            )
             await sandbox.files.create_directories(
                 [
-                    WriteEntry(path="/workspace/inputs", mode=755),
-                    WriteEntry(path="/output", mode=755),
+                    WriteEntry(path="/workspace", mode=755),
+                    WriteEntry(path="/input", mode=755),
                 ]
-            )
-            await sandbox.commands.run(
-                "ln -sfn /workspace/inputs /input 2>/dev/null || true",
-                opts=RunCommandOpts(working_directory="/workspace", timeout=timedelta(seconds=10)),
             )
             return OpenSandboxInstance(sandbox, interpreter, context)
         except Exception as exc:

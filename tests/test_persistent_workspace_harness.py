@@ -103,7 +103,7 @@ def test_workspace_fs_tools_nested_append_and_zero_artifact_quota(tmp_path: Path
             reader = read_workspace_file_tool(ctx)
             lister = list_workspace_files_tool(ctx)
 
-            for bad_path in ("", "../escape.md", "/etc/passwd", ".yp-inputs.json", "inputs/injected.txt", "a\\b.md"):
+            for bad_path in ("", "../escape.md", "/etc/passwd", ".yp-inputs.json", "a\\b.md"):
                 with pytest.raises(ToolException):
                     await writer.coroutine(path=bad_path, content="x")
 
@@ -183,13 +183,48 @@ def test_no_per_run_deliverable_cap_upload_limit_preserved_and_delete_pending(tm
     asyncio.run(scenario())
 
 
-def test_code_execution_publish_files_and_workspace_changed_files(tmp_path: Path) -> None:
+def test_code_execution_workspace_changed_files_and_input_hydration(tmp_path: Path) -> None:
     async def scenario() -> None:
         engine, sessions, claimed, ctx, settings = await _setup_active_run(tmp_path)
         try:
             buf = io.BytesIO()
             Image.new("RGB", (4, 4), color=(30, 80, 140)).save(buf, format="PNG")
             chart_png = buf.getvalue()
+
+            upload_key = "a" * 32
+            upload_bytes = b"col1,col2\n1,2\n"
+            (tmp_path / "artifacts" / upload_key).write_bytes(upload_bytes)
+            from app.models.run import AgentMessageAttachment, AgentRunMessage
+            import hashlib
+
+            async with sessions.begin() as db:
+                upload_art = Artifact(
+                    id="u-upload-1",
+                    owner_id=1,
+                    run_id=None,
+                    source=ArtifactOrigin.UPLOAD,
+                    state="ready",
+                    filename="source.csv",
+                    media_type="text/csv",
+                    byte_size=len(upload_bytes),
+                    sha256=hashlib.sha256(upload_bytes).hexdigest(),
+                    storage_key=upload_key,
+                    status=1,
+                    is_deleted=0,
+                )
+                db.add(upload_art)
+                msg_id = await db.scalar(select(AgentRunMessage.id).where(AgentRunMessage.run_id == claimed.id))
+                db.add(
+                    AgentMessageAttachment(
+                        message_id=msg_id,
+                        artifact_id=upload_art.id,
+                        position=0,
+                        filename=upload_art.filename,
+                        media_type=upload_art.media_type,
+                        byte_size=upload_art.byte_size,
+                        included_in_context=True,
+                    )
+                )
 
             class FakeProvider(StaticCodeSandbox):
                 async def create_session_sandbox(self, *, scope_key: str, ttl_seconds: int):
@@ -213,21 +248,34 @@ def test_code_execution_publish_files_and_workspace_changed_files(tmp_path: Path
                         stdout_truncated=False,
                         stderr_truncated=False,
                         duration_ms=25,
-                        output_files=[],
                     ),
                 ]
             )
             manager = provider.manager(settings=settings)
+            lister = list_workspace_files_tool(ctx, sandbox_manager=manager)
             tool_fn = code_execution_tool(ctx, sandbox_manager=manager)
+            publisher = publish_workspace_file_tool(ctx, sandbox_manager=manager)
+
+            listed = json.loads(await lister.ainvoke({}))
+            assert listed == []
+            inst = next(iter(provider._instances.values()))
+            assert [e.path for e in await inst.list_input_files()] == ["source.csv"]
+
             res = json.loads(await tool_fn.ainvoke({"code": "make_chart()"}))
             assert res["exit_code"] == 0
             assert "figs/chart.png" in res["workspace_changed_files"]
-            assert res["artifacts"] == []
+            assert "artifacts" not in res
 
-            res2 = json.loads(await tool_fn.ainvoke({"code": "pass", "publish_files": ["figs/chart.png"]}))
+            pub = json.loads(await publisher.ainvoke({"path": "figs/chart.png"}))
+            assert pub["filename"] == "chart.png"
+
+            async with sessions.begin() as db:
+                art = await db.get(Artifact, "u-upload-1")
+                art.state = "deleted"
+            res2 = json.loads(await tool_fn.ainvoke({"code": "pass"}))
             assert res2["exit_code"] == 0
-            assert len(res2["artifacts"]) == 1
-            assert res2["artifacts"][0]["filename"] == "chart.png"
+            assert res2["mounted_inputs"] == []
+            assert await inst.list_input_files() == []
         finally:
             await engine.dispose()
 

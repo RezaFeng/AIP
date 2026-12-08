@@ -1,7 +1,6 @@
 import asyncio
 import hashlib
 import json
-from collections.abc import Set as AbstractSet
 from langchain_core.tools import BaseTool, ToolException, tool
 from pathlib import Path
 from pydantic import Field
@@ -16,9 +15,7 @@ from app.core.settings import AppSettings, ArtifactStorageSettings
 from app.models.artifact import Artifact, ArtifactSource
 from app.models.base import shanghai_now
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage, RunArtifactRead
-from app.models.workspace import WorkspaceDispatch
 from app.services.artifacts.attachment_text import (
-    GENERATED_CONTEXT_MEDIA_TYPES,
     UTF8_TEXT_MEDIA_TYPES,
     extract_context_text,
 )
@@ -33,30 +30,13 @@ from app.services.artifacts.store import (
     storage_path,
 )
 from app.services.tools.registry import ToolContext
-from app.services.tools.sandbox.provider import validate_output_filename, validate_sandbox_relpath
-from app.services.tools.sandbox.sessions import SandboxSessionManager
-from app.services.workspace.handoff import (
-    WorkspaceHandoffUnavailable,
-    can_read_workspace_sources,
-    workspace_predecessors,
-    workspace_run_visible,
+from app.services.tools.sandbox.provider import validate_sandbox_relpath
+from app.services.tools.sandbox.sessions import (
+    SandboxSessionManager,
+    find_readable_session_file,
+    session_file_run_scope,
 )
-
-
-async def session_file_run_scope(db: AsyncSession, run: AgentRun):
-    if not await can_read_workspace_sources(db, run):
-        raise WorkspaceHandoffUnavailable("交付资料的访问权限已变化")
-    source_ids = set(run.workspace_source_ids or ())
-    source_ids.update(item.id for item in await workspace_predecessors(db, run))
-    if run.session_id is not None:
-        return or_(AgentRun.session_id == run.session_id, AgentRun.id.in_(source_ids))
-    thread_id = await db.scalar(select(WorkspaceDispatch.thread_id).where(WorkspaceDispatch.fallback_run_id == run.id))
-    if thread_id is None:
-        raise ValueError("当前运行未关联会话")
-    return or_(
-        AgentRun.id.in_(source_ids),
-        AgentRun.id.in_(select(WorkspaceDispatch.fallback_run_id).where(WorkspaceDispatch.thread_id == thread_id)),
-    )
+from app.services.workspace.handoff import workspace_run_visible
 
 
 async def _list_scoped_session_files(db: AsyncSession, run: AgentRun, context: ToolContext, *, limit: int = 50) -> list[Artifact]:
@@ -119,72 +99,6 @@ async def _list_scoped_session_files(db: AsyncSession, run: AgentRun, context: T
     return ordered[:limit]
 
 
-async def find_readable_session_file(
-    db: AsyncSession,
-    run: AgentRun,
-    context: ToolContext,
-    artifact_id: str,
-    *,
-    media_types: AbstractSet[str] | None = GENERATED_CONTEXT_MEDIA_TYPES,
-    max_bytes: int | None = None,
-) -> Artifact | None:
-    scope = await session_file_run_scope(db, run)
-    now = shanghai_now(naive=True)
-    common = [
-        Artifact.id == artifact_id,
-        Artifact.owner_id == context.owner_id,
-        Artifact.status == 1,
-        Artifact.is_deleted == 0,
-        Artifact.byte_size <= (artifact_read_max_bytes() if max_bytes is None else max_bytes),
-        or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
-    ]
-    if media_types is not None:
-        common.append(Artifact.media_type.in_(media_types))
-    generated = await db.scalar(
-        select(Artifact)
-        .join(AgentRun, Artifact.run_id == AgentRun.id)
-        .where(
-            *common,
-            scope,
-            Artifact.source == ArtifactOrigin.GENERATED,
-            AgentRun.owner_id == context.owner_id,
-            or_(
-                and_(AgentRun.state == RunState.COMPLETED, Artifact.state == ArtifactState.READY),
-                and_(AgentRun.id == run.id, Artifact.state.in_((ArtifactState.READY, ArtifactState.PENDING))),
-            ),
-        )
-    )
-    if generated is not None:
-        owner_run = await db.get(AgentRun, generated.run_id)
-        if owner_run is None or not await workspace_run_visible(db, owner_run):
-            return None
-        if generated.tool_result is not None and not await can_access_result_source(db, generated.run_id, run.owner_id, generated.tool_result):
-            return None
-        return generated
-    uploaded = (
-        await db.execute(
-            select(Artifact, AgentRun)
-            .join(AgentMessageAttachment, AgentMessageAttachment.artifact_id == Artifact.id)
-            .join(AgentRunMessage, AgentRunMessage.id == AgentMessageAttachment.message_id)
-            .join(AgentRun, AgentRun.id == AgentRunMessage.run_id)
-            .where(
-                *common,
-                scope,
-                Artifact.source == ArtifactOrigin.UPLOAD,
-                Artifact.state == ArtifactState.READY,
-                AgentRun.owner_id == context.owner_id,
-            )
-            .limit(1)
-        )
-    ).first()
-    if uploaded is None:
-        return None
-    upload_item, owner_run = uploaded
-    if not await workspace_run_visible(db, owner_run):
-        return None
-    return upload_item
-
-
 def list_session_files_tool(context: ToolContext) -> BaseTool:
     @tool(
         "list_session_files",
@@ -234,7 +148,7 @@ def read_session_file_tool(context: ToolContext) -> BaseTool:
             raise ToolException("offset 须为非负整数且 max_chars 须在 1 至 16000 之间")
         async with context.sessions() as db:
             run = await context.require_active(db, enabled=lambda current: current.id == context.run_id)
-            item = await find_readable_session_file(db, run, context, artifact_id)
+            item = await find_readable_session_file(db, run, context.owner_id, artifact_id)
             if item is None:
                 raise ToolException(
                     json.dumps(
@@ -277,7 +191,7 @@ def read_session_file_tool(context: ToolContext) -> BaseTool:
         has_more = end_offset < len(extracted)
         async with context.sessions.begin() as db:
             run = await context.require_active(db, enabled=lambda current: current.id == context.run_id)
-            verified = await find_readable_session_file(db, run, context, artifact_id)
+            verified = await find_readable_session_file(db, run, context.owner_id, artifact_id)
             if verified is None:
                 raise ValueError("文件不可读取")
             already_recorded = await db.scalar(
@@ -318,14 +232,13 @@ def publish_workspace_file_tool(
     @tool(
         "publish_workspace_file",
         description=(
-            "将沙箱 /workspace（或 /output）中已存在的文本或二进制文件发布为用户可见的可下载交付物卡片（PENDING 状态产物）。\n"
-            "何时必须调用：仅在对话正文中提及 /workspace/... 路径无法让用户下载文件；凡用户要求的报告、图表、表格、文档或成品文件在 /workspace 中生成或实质更新后，须及时调用本工具正式发布。\n"
-            "何时避免调用：切勿发布临时草稿、调试日志、零散片段或仍在高频编辑中的中间版本以免向界面刷出多余卡片；"
-            "由 execute_python 或 execute_bash 写入 /output/<文件名> 或通过 publish_files 指定的文件已自动暂存为交付物，除非需要通过 filename 重命名或重新发布更新版本，否则无需重复调用本工具。"
+            "将沙箱 /workspace 中已存在的文本或二进制文件发布为用户可见的可下载交付物卡片（全局唯一交付发布入口，暂存为 PENDING 产物并在本轮完成后固化）。\n"
+            "何时必须调用：仅在对话正文中提及 /workspace/... 路径无法让用户下载文件；凡用户要求的报告、图表、表格、文档或成品文件在 /workspace 中生成并自检无误后，必须调用本工具正式发布。\n"
+            "何时避免调用：切勿发布临时草稿、调试日志、零散片段或仍在高频编辑中的中间版本以免向界面刷出多余卡片；同一文件定稿更新后再调用本工具覆盖更新（overwrite=True）。"
         ),
     )
     async def publish_workspace_file(
-        path: Annotated[str, Field(description="已存在的 /workspace 相对路径（如 reports/summary.md）或 /output/<文件名>")],
+        path: Annotated[str, Field(description="已存在的 /workspace 相对路径（如 reports/summary.md 或 report.docx）")],
         filename: Annotated[str | None, Field(default=None, description="可选；展示给用户的单级交付文件名（不含路径分隔符），缺省时沿用原文件名")] = None,
         overwrite: Annotated[bool, Field(default=True, description="为 True（默认）时覆盖本轮同名待发布交付物")] = True,
     ) -> str:
@@ -337,36 +250,17 @@ def publish_workspace_file_tool(
 
         async with context.sessions() as db:
             run = await context.require_active(db, enabled=lambda current: current.id == context.run_id)
+        try:
+            rel_posix = validate_sandbox_relpath(cleaned)
+        except ValueError as exc:
+            raise ToolException(str(exc)) from None
         handle = await manager.acquire_for_run(context.sessions, run, settings)
-
-        if cleaned.startswith("/output/"):
-            try:
-                out_name = validate_output_filename(cleaned.removeprefix("/output/"))
-                data = await handle.instance.read_output_file(out_name)
-            except (ValueError, FileNotFoundError) as exc:
-                raise ToolException(str(exc)) from None
-            source_path = f"/output/{out_name}"
-            default_name = out_name
-        else:
-            try:
-                rel_posix = validate_sandbox_relpath(cleaned, allow_inputs=False)
-            except ValueError as exc:
-                raise ToolException(str(exc)) from None
-            source_path = f"/workspace/{rel_posix}"
-            default_name = Path(rel_posix).name
-            try:
-                data = await handle.instance.read_file(rel_posix)
-            except FileNotFoundError:
-                if rel_posix.startswith("output/") and "/" not in rel_posix.removeprefix("output/"):
-                    try:
-                        out_name = validate_output_filename(rel_posix.removeprefix("output/"))
-                        data = await handle.instance.read_output_file(out_name)
-                        source_path = f"/output/{out_name}"
-                        default_name = out_name
-                    except (ValueError, FileNotFoundError) as exc:
-                        raise ToolException(str(exc)) from None
-                else:
-                    raise ToolException(f"工作区文件不存在：{rel_posix}") from None
+        source_path = f"/workspace/{rel_posix}"
+        default_name = Path(rel_posix).name
+        try:
+            data = await handle.instance.read_file(rel_posix)
+        except FileNotFoundError:
+            raise ToolException(f"工作区文件不存在：{rel_posix}") from None
 
         if len(data) == 0 or len(data) > MAX_GENERATED_FILE_BYTES:
             raise ToolException(f"待发布文件为空或超过 {MAX_GENERATED_FILE_BYTES} 字节限制：{source_path}")

@@ -2,6 +2,7 @@
 """测试辅助真实 Office/PDF 字节生成器，仅供测试样例构造使用。"""
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from io import BytesIO
 from typing import Any
 
@@ -109,21 +110,26 @@ def build_pptx_bytes(slides: Sequence[dict[str, Any]]) -> bytes:
     return buf.getvalue()
 
 
+@dataclass(frozen=True)
+class RecordedInput:
+    filename: str
+    content: bytes
+
+
 class _StaticSandboxInstance:
     def __init__(self, provider: "StaticCodeSandbox", sandbox_id: str) -> None:
         self._provider = provider
         self.sandbox_id = sandbox_id
         self.context_id: str | None = f"ctx-{sandbox_id}"
         self.files: dict[str, bytes] = {}
-        self.outputs: dict[str, bytes] = {}
+        self.inputs: dict[str, bytes] = {}
 
     async def exec_python(self, code: str, *, timeout_seconds: int):
-        from app.services.tools.sandbox.provider import SandboxExecResult, SandboxOutputFile
+        from app.services.tools.sandbox.provider import SandboxExecResult
 
         input_files = [
-            SandboxOutputFile(filename=path.removeprefix("inputs/"), content=raw)
-            for path, raw in sorted(self.files.items())
-            if path.startswith("inputs/")
+            RecordedInput(filename=name, content=raw)
+            for name, raw in sorted(self.inputs.items())
         ]
         self._provider.calls.append((code, input_files))
         item = self._provider._responses.pop(0) if len(self._provider._responses) > 1 else self._provider._responses[0]
@@ -131,6 +137,9 @@ class _StaticSandboxInstance:
             item = item(code, input_files)
         if isinstance(item, SandboxExecResult):
             return item
+        if isinstance(item, dict):
+            for rel_path, raw in item.items():
+                self.files[rel_path] = raw
         return SandboxExecResult(
             exit_code=0,
             stdout="ok\n",
@@ -138,7 +147,6 @@ class _StaticSandboxInstance:
             stdout_truncated=False,
             stderr_truncated=False,
             duration_ms=10,
-            output_files=list(item),
         )
 
     async def exec_bash(self, command: str, *, cwd: str = "/workspace", timeout_seconds: int, env=None):
@@ -151,7 +159,6 @@ class _StaticSandboxInstance:
             stdout_truncated=False,
             stderr_truncated=False,
             duration_ms=5,
-            output_files=[],
         )
 
     async def write_file(self, rel_path: str, data: bytes, *, append: bool = False) -> int:
@@ -166,18 +173,27 @@ class _StaticSandboxInstance:
             raise FileNotFoundError(rel_path)
         return self.files[rel_path]
 
-    async def read_output_file(self, filename: str) -> bytes:
-        if filename not in self.outputs:
-            raise FileNotFoundError(filename)
-        return self.outputs[filename]
-
-    async def list_files(self, *, include_inputs: bool = True):
+    async def list_files(self):
         from app.services.tools.sandbox.provider import SandboxFileEntry
 
         return [
             SandboxFileEntry(path=p, byte_size=len(raw))
             for p, raw in sorted(self.files.items())
-            if include_inputs or not p.startswith("inputs/")
+        ]
+
+    async def write_input_file(self, filename: str, data: bytes) -> int:
+        self.inputs[filename] = data
+        return len(data)
+
+    async def delete_input_file(self, filename: str) -> None:
+        self.inputs.pop(filename, None)
+
+    async def list_input_files(self):
+        from app.services.tools.sandbox.provider import SandboxFileEntry
+
+        return [
+            SandboxFileEntry(path=name, byte_size=len(raw))
+            for name, raw in sorted(self.inputs.items())
         ]
 
     async def export_workspace_tar(self) -> bytes:

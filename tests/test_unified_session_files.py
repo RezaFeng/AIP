@@ -180,7 +180,6 @@ def test_code_execution_mounts_mcp_tool_result_and_handles_validation_error(tmp_
                     stdout_truncated=False,
                     stderr_truncated=False,
                     duration_ms=10,
-                    output_files=[],
                 )
 
             provider = StaticCodeSandbox([_handler])

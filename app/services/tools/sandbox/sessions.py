@@ -2,29 +2,40 @@ import hashlib
 import os
 import re
 import time
+from collections.abc import Sequence, Set as AbstractSet
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from loguru import logger
 from pathlib import Path
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from uuid import uuid4
 
+from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.enums.run import RunState
 from app.core.enums.tool import SandboxBackendMode, SandboxLeaseState
 from app.core.settings import AppSettings
+from app.models.artifact import Artifact
 from app.models.base import shanghai_now
-from app.models.run import AgentRun
+from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage, RunArtifactRead
 from app.models.session import AgentSession
 from app.models.tool import SandboxLease
 from app.models.workspace import WorkspaceDispatch
+from app.services.artifacts.attachment_text import GENERATED_CONTEXT_MEDIA_TYPES
 from app.services.artifacts.private_blob_store import delete_blob, read_blob, store_blob, using_s3
-from app.services.artifacts.store import artifact_root, storage_path
+from app.services.artifacts.store import artifact_read_max_bytes, artifact_root, can_access_result_source, storage_path
+from app.services.skills.package_runtime import load_run_skill_package_bytes
 from app.services.tools.sandbox.bwrap import LocalBwrapProvider
 from app.services.tools.sandbox.opensandbox import OpenSandboxProvider
 from app.services.tools.sandbox.provider import MAX_WORKSPACE_BYTES, SandboxInstance, SandboxProvider
+from app.services.workspace.handoff import (
+    WorkspaceHandoffUnavailable,
+    can_read_workspace_sources,
+    workspace_predecessors,
+    workspace_run_visible,
+)
 
 
 LEASE_RENEW_THROTTLE_SECONDS = 60.0
@@ -51,12 +62,113 @@ class SandboxScope:
     persistent: bool
 
 
+def safe_input_filename(raw_name: str, used: set[str]) -> str:
+    candidate = Path(raw_name).name.replace("\x00", "").strip().lstrip(".")
+    if not candidate or candidate in {".", ".."}:
+        candidate = "input_file"
+    if candidate not in used:
+        used.add(candidate)
+        return candidate
+    stem = Path(candidate).stem or "file"
+    suffix = Path(candidate).suffix
+    index = 2
+    while True:
+        numbered = f"{stem}_{index}{suffix}"
+        if numbered not in used:
+            used.add(numbered)
+            return numbered
+        index += 1
+
+
+async def session_file_run_scope(db: AsyncSession, run: AgentRun):
+    if not await can_read_workspace_sources(db, run):
+        raise WorkspaceHandoffUnavailable("交付资料的访问权限已变化")
+    source_ids = set(run.workspace_source_ids or ())
+    source_ids.update(item.id for item in await workspace_predecessors(db, run))
+    if run.session_id is not None:
+        return or_(AgentRun.session_id == run.session_id, AgentRun.id.in_(source_ids))
+    thread_id = await db.scalar(select(WorkspaceDispatch.thread_id).where(WorkspaceDispatch.fallback_run_id == run.id))
+    if thread_id is not None:
+        return or_(
+            AgentRun.id.in_(source_ids),
+            AgentRun.id.in_(select(WorkspaceDispatch.fallback_run_id).where(WorkspaceDispatch.thread_id == thread_id)),
+        )
+    return or_(AgentRun.id == run.id, AgentRun.id.in_(source_ids))
+
+
+async def find_readable_session_file(
+    db: AsyncSession,
+    run: AgentRun,
+    owner_id: int,
+    artifact_id: str,
+    *,
+    media_types: AbstractSet[str] | None = GENERATED_CONTEXT_MEDIA_TYPES,
+    max_bytes: int | None = None,
+) -> Artifact | None:
+    scope = await session_file_run_scope(db, run)
+    now = shanghai_now(naive=True)
+    common = [
+        Artifact.id == artifact_id,
+        Artifact.owner_id == owner_id,
+        Artifact.status == 1,
+        Artifact.is_deleted == 0,
+        Artifact.byte_size <= (artifact_read_max_bytes() if max_bytes is None else max_bytes),
+        or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
+    ]
+    if media_types is not None:
+        common.append(Artifact.media_type.in_(media_types))
+    generated = await db.scalar(
+        select(Artifact)
+        .join(AgentRun, Artifact.run_id == AgentRun.id)
+        .where(
+            *common,
+            scope,
+            Artifact.source == ArtifactOrigin.GENERATED,
+            AgentRun.owner_id == owner_id,
+            or_(
+                and_(AgentRun.state == RunState.COMPLETED, Artifact.state == ArtifactState.READY),
+                and_(AgentRun.id == run.id, Artifact.state.in_((ArtifactState.READY, ArtifactState.PENDING))),
+            ),
+        )
+    )
+    if generated is not None:
+        owner_run = await db.get(AgentRun, generated.run_id)
+        if owner_run is None or not await workspace_run_visible(db, owner_run):
+            return None
+        if generated.tool_result is not None and not await can_access_result_source(db, generated.run_id, run.owner_id, generated.tool_result):
+            return None
+        return generated
+    uploaded = (
+        await db.execute(
+            select(Artifact, AgentRun)
+            .join(AgentMessageAttachment, AgentMessageAttachment.artifact_id == Artifact.id)
+            .join(AgentRunMessage, AgentRunMessage.id == AgentMessageAttachment.message_id)
+            .join(AgentRun, AgentRun.id == AgentRunMessage.run_id)
+            .where(
+                *common,
+                scope,
+                Artifact.source == ArtifactOrigin.UPLOAD,
+                Artifact.state == ArtifactState.READY,
+                AgentRun.owner_id == owner_id,
+            )
+            .limit(1)
+        )
+    ).first()
+    if uploaded is None:
+        return None
+    upload_item, owner_run = uploaded
+    if not await workspace_run_visible(db, owner_run):
+        return None
+    return upload_item
+
+
 @dataclass(slots=True)
 class ManagedSandboxHandle:
     lease_id: int
     scope: SandboxScope
     instance: SandboxInstance
     synced_inputs: dict[str, dict[str, str | int]]
+    mounted_inputs: list[dict[str, str | int]] = field(default_factory=list)
     last_renewed_at: float = 0.0
 
 
@@ -104,6 +216,9 @@ class SandboxSessionManager:
         sessions: async_sessionmaker[AsyncSession],
         run: AgentRun,
         settings: AppSettings | None = None,
+        *,
+        extra_input_ids: Sequence[str] = (),
+        hydrate: bool = True,
     ) -> ManagedSandboxHandle:
         active_settings = settings if settings is not None else self._settings
         ttl_seconds = max(60, active_settings.code_sandbox.idle_ttl_seconds)
@@ -121,6 +236,8 @@ class SandboxSessionManager:
                     self._active_instances.pop(cached_handle.instance.sandbox_id, None)
                     cached_handle = None
             if cached_handle is not None:
+                if hydrate:
+                    await self._hydrate_handle(sessions, run, cached_handle, active_settings, extra_input_ids=extra_input_ids)
                 return cached_handle
 
         async with sessions() as db:
@@ -182,7 +299,264 @@ class SandboxSessionManager:
             last_renewed_at=now_mono,
         )
         self._run_handles[run.id] = handle
+        if hydrate:
+            await self._hydrate_handle(sessions, run, handle, active_settings, extra_input_ids=extra_input_ids)
         return handle
+
+    async def _hydrate_handle(
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        run: AgentRun,
+        handle: ManagedSandboxHandle,
+        settings: AppSettings,
+        *,
+        extra_input_ids: Sequence[str] = (),
+    ) -> None:
+        max_input_bytes = settings.code_sandbox.max_input_bytes
+        requested_extra = list(dict.fromkeys(item.strip() for item in extra_input_ids if isinstance(item, str) and item.strip()))
+        if len(requested_extra) > 10:
+            raise ValueError("单次最多额外指定 10 个输入文件")
+
+        now = shanghai_now(naive=True)
+        ordered_artifacts: list[Artifact] = []
+        seen_ids: set[str] = set()
+        new_lineage_ids: list[str] = []
+
+        async with sessions() as db:
+            current_uploads = (
+                await db.scalars(
+                    select(Artifact)
+                    .join(AgentMessageAttachment, AgentMessageAttachment.artifact_id == Artifact.id)
+                    .join(AgentRunMessage, AgentRunMessage.id == AgentMessageAttachment.message_id)
+                    .where(
+                        AgentRunMessage.run_id == run.id,
+                        Artifact.owner_id == run.owner_id,
+                        Artifact.source == ArtifactOrigin.UPLOAD,
+                        Artifact.state == ArtifactState.READY,
+                        Artifact.status == 1,
+                        Artifact.is_deleted == 0,
+                        Artifact.byte_size <= max_input_bytes,
+                    )
+                    .order_by(AgentMessageAttachment.position),
+                )
+            ).all()
+            for item in current_uploads:
+                if item.expires_at is not None and item.expires_at <= now:
+                    continue
+                if item.id not in seen_ids:
+                    seen_ids.add(item.id)
+                    ordered_artifacts.append(item)
+
+            for requested_id in requested_extra:
+                if requested_id in seen_ids:
+                    continue
+                raw_art = await db.get(Artifact, requested_id)
+                if (
+                    raw_art is not None
+                    and raw_art.run_id == run.id
+                    and raw_art.owner_id == run.owner_id
+                    and raw_art.source == ArtifactOrigin.GENERATED
+                    and raw_art.tool_result is None
+                ):
+                    raise ValueError(f"文件 {raw_art.filename} 是本轮工作区生成的产物，请直接在 /workspace 中读写，无需挂载到 /input")
+                found = await find_readable_session_file(
+                    db,
+                    run,
+                    run.owner_id,
+                    requested_id,
+                    media_types=None,
+                    max_bytes=max_input_bytes,
+                )
+                if found is None:
+                    raise ValueError(f"文件 {requested_id} 不存在或无权挂载到本次代码沙箱，请先调用 list_session_files 核对可用 ID")
+                if found.state != ArtifactState.READY:
+                    raise ValueError(f"文件 {found.filename} 尚未固化完成，请直接在 /workspace 中读写")
+                seen_ids.add(found.id)
+                ordered_artifacts.append(found)
+                new_lineage_ids.append(found.id)
+
+            mandatory_bytes = sum(item.byte_size for item in ordered_artifacts)
+            if mandatory_bytes > max_input_bytes:
+                raise ValueError(f"挂载到 /input 的文件总大小超过 {max_input_bytes} 字节限制")
+            running_bytes = mandatory_bytes
+
+            prior_read_ids = (
+                await db.scalars(
+                    select(RunArtifactRead.source_artifact_id)
+                    .where(RunArtifactRead.run_id == run.id, RunArtifactRead.owner_id == run.owner_id)
+                    .order_by(RunArtifactRead.id)
+                )
+            ).all()
+            for prev_id in prior_read_ids:
+                if prev_id in seen_ids:
+                    continue
+                found = await find_readable_session_file(
+                    db,
+                    run,
+                    run.owner_id,
+                    prev_id,
+                    media_types=None,
+                    max_bytes=max_input_bytes,
+                )
+                if (
+                    found is None
+                    or found.state != ArtifactState.READY
+                    or (found.run_id == run.id and found.source == ArtifactOrigin.GENERATED and found.tool_result is None)
+                ):
+                    continue
+                if running_bytes + found.byte_size <= max_input_bytes:
+                    seen_ids.add(found.id)
+                    ordered_artifacts.append(found)
+                    running_bytes += found.byte_size
+
+            tool_result_items = (
+                await db.scalars(
+                    select(Artifact)
+                    .where(
+                        Artifact.run_id == run.id,
+                        Artifact.owner_id == run.owner_id,
+                        Artifact.source == ArtifactOrigin.GENERATED,
+                        Artifact.tool_result.is_not(None),
+                        Artifact.state == ArtifactState.READY,
+                        Artifact.status == 1,
+                        Artifact.is_deleted == 0,
+                        Artifact.byte_size <= max_input_bytes,
+                    )
+                    .order_by(Artifact.create_time, Artifact.id),
+                )
+            ).all()
+            for item in tool_result_items:
+                if item.id in seen_ids or (item.expires_at is not None and item.expires_at <= now):
+                    continue
+                if not await can_access_result_source(db, item.run_id, run.owner_id, item.tool_result):
+                    continue
+                if running_bytes + item.byte_size <= max_input_bytes:
+                    seen_ids.add(item.id)
+                    ordered_artifacts.append(item)
+                    running_bytes += item.byte_size
+
+            try:
+                scope = await session_file_run_scope(db, run)
+            except WorkspaceHandoffUnavailable:
+                scope = None
+            if scope is not None:
+                history_uploads = (
+                    await db.execute(
+                        select(Artifact, AgentRun)
+                        .join(AgentMessageAttachment, AgentMessageAttachment.artifact_id == Artifact.id)
+                        .join(AgentRunMessage, AgentRunMessage.id == AgentMessageAttachment.message_id)
+                        .join(AgentRun, AgentRun.id == AgentRunMessage.run_id)
+                        .where(
+                            scope,
+                            AgentRun.owner_id == run.owner_id,
+                            AgentRun.id != run.id,
+                            Artifact.owner_id == run.owner_id,
+                            Artifact.source == ArtifactOrigin.UPLOAD,
+                            Artifact.state == ArtifactState.READY,
+                            Artifact.status == 1,
+                            Artifact.is_deleted == 0,
+                            Artifact.byte_size <= max_input_bytes,
+                            or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
+                        )
+                        .order_by(AgentRun.create_time.desc(), AgentMessageAttachment.position),
+                    )
+                ).all()
+                for item, owner_run in history_uploads:
+                    if item.id in seen_ids:
+                        continue
+                    if not await workspace_run_visible(db, owner_run):
+                        continue
+                    if running_bytes + item.byte_size <= max_input_bytes:
+                        seen_ids.add(item.id)
+                        ordered_artifacts.append(item)
+                        running_bytes += item.byte_size
+
+            skill_blobs = await load_run_skill_package_bytes(db, run.id, run.owner_id)
+
+        if new_lineage_ids:
+            async with sessions.begin() as db:
+                existing_reads = set(
+                    (
+                        await db.scalars(
+                            select(RunArtifactRead.source_artifact_id).where(
+                                RunArtifactRead.run_id == run.id,
+                                RunArtifactRead.owner_id == run.owner_id,
+                                RunArtifactRead.source_artifact_id.in_(new_lineage_ids),
+                            )
+                        )
+                    ).all()
+                )
+                for src_id in new_lineage_ids:
+                    if src_id not in existing_reads:
+                        db.add(RunArtifactRead(run_id=run.id, owner_id=run.owner_id, source_artifact_id=src_id))
+
+        root = artifact_root(settings.artifact)
+        used_names: set[str] = set()
+        desired_inputs: list[tuple[str, Artifact]] = [
+            (safe_input_filename(item.filename, used_names), item) for item in ordered_artifacts
+        ]
+        desired_names = {safe_name for safe_name, _ in desired_inputs}
+        new_synced = dict(handle.synced_inputs)
+        changed = False
+
+        for old_key in list(new_synced.keys()):
+            if old_key.startswith("skill:"):
+                continue
+            if old_key not in desired_names:
+                await handle.instance.delete_input_file(old_key)
+                del new_synced[old_key]
+                changed = True
+
+        mounted_summary: list[dict[str, str | int]] = []
+        for safe_name, item in desired_inputs:
+            existing = new_synced.get(safe_name)
+            if (
+                isinstance(existing, dict)
+                and existing.get("artifact_id") == item.id
+                and existing.get("sha256") == item.sha256
+                and existing.get("byte_size") == item.byte_size
+            ):
+                mounted_summary.append(
+                    {"artifact_id": item.id, "filename": safe_name, "path": f"/input/{safe_name}", "byte_size": item.byte_size}
+                )
+                continue
+            try:
+                blob = await read_blob(root, item.storage_key, max_bytes=max_input_bytes, settings=settings.artifact)
+            except Exception:
+                raise ValueError(f"读取输入文件 {item.filename} 失败") from None
+            if len(blob) != item.byte_size or hashlib.sha256(blob).hexdigest() != item.sha256:
+                raise ValueError(f"输入文件 {item.filename} 完整性校验失败")
+            await handle.instance.write_input_file(safe_name, blob)
+            new_synced[safe_name] = {
+                "artifact_id": item.id,
+                "sha256": item.sha256,
+                "byte_size": item.byte_size,
+            }
+            changed = True
+            mounted_summary.append(
+                {"artifact_id": item.id, "filename": safe_name, "path": f"/input/{safe_name}", "byte_size": item.byte_size}
+            )
+
+        for virtual_path, raw_blob in skill_blobs.items():
+            rel_skill_path = virtual_path.lstrip("/")
+            digest = hashlib.sha256(raw_blob).hexdigest()
+            sync_key = f"skill:{rel_skill_path}"
+            existing_skill = new_synced.get(sync_key)
+            if isinstance(existing_skill, dict) and existing_skill.get("sha256") == digest and existing_skill.get("byte_size") == len(raw_blob):
+                continue
+            await handle.instance.write_file(rel_skill_path, raw_blob, append=False)
+            new_synced[sync_key] = {"sha256": digest, "byte_size": len(raw_blob)}
+            changed = True
+
+        handle.mounted_inputs = mounted_summary
+        if changed:
+            handle.synced_inputs = new_synced
+            await self.save_synced_inputs(
+                sessions,
+                handle.lease_id,
+                new_synced,
+                settings.code_sandbox.idle_ttl_seconds,
+            )
 
     async def _touch_active_lease(
         self,

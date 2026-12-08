@@ -36,8 +36,8 @@ stateDiagram-v2
 
 | 工具 / 通路 | 职责 | 源码指针 |
 | --- | --- | --- |
-| `execute_python` / `execute_bash` | 共用统一执行管线 `run_sandbox_execution`（输入挂载、增量 `/output/` 采集、`/workspace` 差量统计与 `publish_files` 交付），分别在会话沙箱常驻 Jupyter Python 内核与受控无外网 Bash 中执行 | `app/services/tools/builtin/code_execution.py`, `app/services/tools/builtin/code_execution.py` |
-| `write/edit/read/list_workspace_file` | 统一经 `SandboxSessionManager` 调用 `execd` 原生文件接口读写与局部精确编辑 `/workspace`，支持跨轮次与多成员共享 | `app/services/tools/builtin/workspace_fs.py` |
-| `publish_workspace_file` | 将 `/workspace` 或 `/output` 中的文本/二进制文件发布为可下载会话产物（`PENDING -> READY`），支持 `delete_session_file` 撤回 | `app/services/tools/builtin/session_files.py` |
+| `execute_python` / `execute_bash` | 共用统一执行管线 `run_sandbox_execution`（经 `SandboxSessionManager` 声明式同步只读 `/input` 与 `/workspace/skills/` 并统计 `/workspace` 差量变更），分别在会话沙箱常驻 Jupyter Python 内核与受控无外网 Bash 中执行 | `app/services/tools/builtin/code_execution.py`, `app/services/tools/sandbox/sessions.py` |
+| `write/edit/read/list_workspace_file` | 统一经 `SandboxSessionManager`（首次获取自动水合只读 `/input` 与 `/workspace/skills/`）调用 `execd` 原生文件接口读写与局部精确编辑 `/workspace`，支持跨轮次与多成员共享 | `app/services/tools/builtin/workspace_fs.py` |
+| `publish_workspace_file` | 沙箱产物发布唯一入口：将 `/workspace` 中的文本/二进制文件发布为可下载会话产物（`PENDING -> READY`），支持同名原位更新与 `delete_session_file` 撤回 | `app/services/tools/builtin/session_files.py` |
 | `run_script` | 用户自定义脚本、工具试运行（`POST /api/v1/tools/{id}/test`）与 Skill 包内脚本统一经 `SandboxProvider.run_ephemeral_command` 隔离运行 | `app/services/tools/sandbox/script_runner.py` |
 | 镜像构建与部署 | `Dockerfile.code-sandbox` 预装公文字体、办公库、Python Jupyter 内核（`--name python`）与 CLI 工具；`ypoint_cli/deploy.py` 与 `app/cli/sandbox_images.py` 统一构建与校验 | `Dockerfile.code-sandbox`, `sandbox/code_interpreter_entrypoint.sh`, `docker-compose.sandbox.yml` |

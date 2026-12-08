@@ -12,13 +12,6 @@ MAX_STDERR_BYTES = 8 * 1024
 MAX_WORKSPACE_FILES = 128
 MAX_WORKSPACE_BYTES = 100 * 1024 * 1024
 MAX_WORKSPACE_TEXT_BYTES = 2 * 1024 * 1024
-MAX_OUTPUT_FILE_BYTES = 10 * 1024 * 1024
-
-
-@dataclass(frozen=True, slots=True)
-class SandboxOutputFile:
-    filename: str
-    content: bytes
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,10 +28,9 @@ class SandboxExecResult:
     stdout_truncated: bool
     stderr_truncated: bool
     duration_ms: int
-    output_files: list[SandboxOutputFile]
 
 
-def validate_sandbox_relpath(relative_path: str, *, allow_inputs: bool = False) -> str:
+def validate_sandbox_relpath(relative_path: str) -> str:
     if not isinstance(relative_path, str):
         raise ValueError("path 必须为相对路径字符串")
     normalized = relative_path.strip()
@@ -55,19 +47,17 @@ def validate_sandbox_relpath(relative_path: str, *, allow_inputs: bool = False) 
         raise ValueError("path 不允许包含 . 或 .. 路径段")
     if parts[0].startswith(".yp-"):
         raise ValueError("path 不允许访问系统内部元数据文件")
-    if parts[0] == "inputs" and not allow_inputs:
-        raise ValueError("inputs/ 为只读输入挂载目录，请写入其他工作区子路径")
     return "/".join(parts)
 
 
-def validate_output_filename(raw_name: str) -> str:
+def validate_input_filename(raw_name: str) -> str:
     if not isinstance(raw_name, str):
-        raise ValueError("输出文件名必须为字符串")
+        raise ValueError("输入文件名必须为字符串")
     cleaned = raw_name.strip()
     if not cleaned or "/" in cleaned or "\\" in cleaned or "\x00" in cleaned:
-        raise ValueError("输出文件名不能包含路径分隔符或非法字符")
+        raise ValueError("输入文件名不能包含路径分隔符或非法字符")
     if cleaned in {".", ".."} or cleaned.startswith("."):
-        raise ValueError("输出文件名不合法")
+        raise ValueError("输入文件名不合法")
     return cleaned
 
 
@@ -84,7 +74,7 @@ def build_safe_tar_gz(files: dict[str, bytes]) -> bytes:
     count = 0
     with tarfile.open(fileobj=buf, mode="w:gz") as archive:
         for rel_path, content in sorted(files.items()):
-            clean = validate_sandbox_relpath(rel_path, allow_inputs=False)
+            clean = validate_sandbox_relpath(rel_path)
             count += 1
             total += len(content)
             if count > MAX_WORKSPACE_FILES or total > MAX_WORKSPACE_BYTES:
@@ -108,7 +98,7 @@ def extract_safe_tar_gz(archive_bytes: bytes) -> dict[str, bytes]:
             if not member.isfile() or member.issym() or member.islnk():
                 raise ValueError(f"快照包含不允许的条目类型：{member.name}")
             clean_name = member.name.lstrip("./")
-            clean = validate_sandbox_relpath(posixpath.normpath(clean_name), allow_inputs=False)
+            clean = validate_sandbox_relpath(posixpath.normpath(clean_name))
             if member.size < 0 or member.size > MAX_WORKSPACE_BYTES:
                 raise ValueError(f"快照文件体积非法：{clean}")
             stream = archive.extractfile(member)
@@ -142,9 +132,13 @@ class SandboxInstance(Protocol):
 
     async def read_file(self, rel_path: str) -> bytes: ...
 
-    async def read_output_file(self, filename: str) -> bytes: ...
+    async def list_files(self) -> list[SandboxFileEntry]: ...
 
-    async def list_files(self, *, include_inputs: bool = True) -> list[SandboxFileEntry]: ...
+    async def write_input_file(self, filename: str, data: bytes) -> int: ...
+
+    async def delete_input_file(self, filename: str) -> None: ...
+
+    async def list_input_files(self) -> list[SandboxFileEntry]: ...
 
     async def export_workspace_tar(self) -> bytes: ...
 

@@ -24,13 +24,15 @@ from app.models.run import AgentMessageAttachment
 from app.models.run import AgentRun
 from app.models.run import AgentRunMessage
 from app.models.session import AgentSession
-from app.models.artifact import Artifact
+from app.models.artifact import Artifact, ArtifactSource
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.run import RunArtifactRead
 from app.services.artifacts.store import artifact_root, storage_path
 from app.services.tools.definitions import list_builtin_tools
 from app.services.tools.builtin.code_execution import code_execution_tool
+from app.services.tools.builtin.session_files import publish_workspace_file_tool
+from app.services.tools.builtin.workspace_fs import write_workspace_file_tool
 from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import (
     append_tool_event,
@@ -40,20 +42,19 @@ from app.services.runs.lifecycle import (
     fail_run,
     reserve_tool_call,
 )
-from app.services.runtime.recovery import can_rewind_failed_run
 from app.services.tools.registry import ToolContext
-from app.services.tools.sandbox.provider import SandboxExecResult, SandboxOutputFile
+from app.services.tools.sandbox.provider import SandboxExecResult
 from app.services.tools.assembly import CodeExecutionToolSource, make_worker_tool_resolver
-from tests.artifact_fixtures import StaticCodeSandbox
+from tests.artifact_fixtures import RecordedInput, StaticCodeSandbox
 from tests.test_ag_ui import environment
-from tests.test_run_executor import ScriptedModel
+from tests.test_harness_resilience import ScriptedChatModel as ScriptedModel
 
 
 @dataclass
 class RecordingSandboxBackend:
     next_result: SandboxExecResult
     seen_codes: list[str]
-    seen_inputs: list[list[SandboxOutputFile]]
+    seen_inputs: list[list[RecordedInput]]
 
     def manager(self, settings=None):
         def _handler(code: str, inputs):
@@ -207,19 +208,19 @@ def test_code_execution_source_gating_and_run_snapshot(tmp_path: Path, monkeypat
                     await claim_run(db, item.id)
 
             backend = RecordingSandboxBackend(
-                next_result=SandboxExecResult(exit_code=0, stdout="", stderr="", stdout_truncated=False, stderr_truncated=False, duration_ms=10, output_files=[]),
+                next_result=SandboxExecResult(exit_code=0, stdout="", stderr="", stdout_truncated=False, stderr_truncated=False, duration_ms=10),
                 seen_codes=[],
                 seen_inputs=[],
             )
             resolver = make_worker_tool_resolver(sessions, sources=(CodeExecutionToolSource(),), sandbox_manager=backend.manager())
             async with sessions() as db:
-                tools_ok, approvals_ok = await resolver(db, enabled_run)
-                tools_off, _ = await resolver(db, disabled_run)
-                tools_text, _ = await resolver(db, text_model_run)
-                assert [t.name for t in tools_ok] == ["execute_python", "execute_bash"]
-                assert approvals_ok == {}
-                assert tools_off == []
-                assert tools_text == []
+                resolved_ok = await resolver(db, enabled_run)
+                resolved_off = await resolver(db, disabled_run)
+                resolved_text = await resolver(db, text_model_run)
+                assert [t.name for t in resolved_ok.tools] == ["execute_python", "execute_bash"]
+                assert resolved_ok.interrupt_on == {}
+                assert resolved_off.tools == []
+                assert resolved_text.tools == []
 
                 disabled_resolver = make_worker_tool_resolver(
                     sessions,
@@ -227,7 +228,8 @@ def test_code_execution_source_gating_and_run_snapshot(tmp_path: Path, monkeypat
                     sandbox_manager=backend.manager(),
                     settings=AppSettings(code_sandbox=CodeSandboxSettings(enabled=False)),
                 )
-                assert await disabled_resolver(db, enabled_run) == ([], {})
+                disabled_resolved = await disabled_resolver(db, enabled_run)
+                assert disabled_resolved.tools == [] and disabled_resolved.interrupt_on == {}
 
     asyncio.run(exercise())
 
@@ -372,27 +374,36 @@ def test_execute_python_mounts_inputs_stages_and_overwrites_pending_outputs(tmp_
                     stdout_truncated=False,
                     stderr_truncated=False,
                     duration_ms=42,
-                    output_files=[SandboxOutputFile(filename="report.md", content=b"# Draft 1\n")],
                 ),
                 seen_codes=[],
                 seen_inputs=[],
             )
             app_settings = AppSettings(artifact=artifact_settings)
+            manager = backend.manager(settings=app_settings)
             ctx = ToolContext(sessions, claimed.id, 1, claimed.lease_token, settings=app_settings)
-            tool_fn = code_execution_tool(ctx, sandbox_manager=backend.manager(settings=app_settings))
+            tool_fn = code_execution_tool(ctx, sandbox_manager=manager)
+            ws_writer = write_workspace_file_tool(ctx, sandbox_manager=manager)
+            publisher = publish_workspace_file_tool(ctx, sandbox_manager=manager)
 
             with pytest.raises(ToolException):
                 await tool_fn.coroutine(code="print(1)", input_artifact_ids=[other_art.id])
 
             res1 = json.loads(await tool_fn.coroutine(code="print('v1')", input_artifact_ids=[history_art.id]))
             assert res1["exit_code"] == 0
-            assert len(res1["artifacts"]) == 1
-            first_id = res1["artifacts"][0]["artifact_id"]
+            assert "artifacts" not in res1
             mounted_names = {item["filename"] for item in res1["mounted_inputs"]}
             assert "sales.csv" in mounted_names
             assert "notes.md" in mounted_names
             assert not any(".." in name for name in mounted_names)
 
+            await ws_writer.ainvoke({"path": "report.md", "content": "# Draft 1\n"})
+            pub1 = json.loads(await publisher.ainvoke({"path": "report.md"}))
+            first_id = pub1["artifact_id"]
+
+            with pytest.raises(ToolException):
+                await tool_fn.coroutine(code="print('reject pending')", input_artifact_ids=[first_id])
+
+            await ws_writer.ainvoke({"path": "report.md", "content": "# Final Report v2\n"})
             backend.next_result = SandboxExecResult(
                 exit_code=0,
                 stdout="v2 ok\n",
@@ -400,19 +411,24 @@ def test_execute_python_mounts_inputs_stages_and_overwrites_pending_outputs(tmp_
                 stdout_truncated=False,
                 stderr_truncated=False,
                 duration_ms=25,
-                output_files=[SandboxOutputFile(filename="report.md", content=b"# Final Report v2\n")],
             )
             res2 = json.loads(await tool_fn.coroutine(code="print('v2')"))
-            assert len(res2["artifacts"]) == 1
-            second_id = res2["artifacts"][0]["artifact_id"]
+            assert res2["exit_code"] == 0
+            assert not any(item["filename"] == "report.md" for item in res2["mounted_inputs"])
+            assert not any(f.filename == "report.md" for f in backend.seen_inputs[-1])
+            assert any(f.filename == "notes.md" for f in backend.seen_inputs[-1])
+
+            pub2 = json.loads(await publisher.ainvoke({"path": "report.md", "overwrite": True}))
+            second_id = pub2["artifact_id"]
             assert second_id == first_id
-            assert any(f.filename == "report.md" and f.content == b"# Draft 1\n" for f in backend.seen_inputs[-1])
 
             async with sessions() as db:
                 stored = await db.get(Artifact, second_id)
                 assert storage_path(root, stored.storage_key).read_bytes() == b"# Final Report v2\n"
                 reads = (await db.scalars(select(RunArtifactRead).where(RunArtifactRead.run_id == claimed.id))).all()
                 assert any(r.source_artifact_id == history_art.id for r in reads)
+                links = (await db.scalars(select(ArtifactSource).where(ArtifactSource.target_artifact_id == second_id))).all()
+                assert any(link.source_artifact_id == history_art.id for link in links)
 
             backend.next_result = SandboxExecResult(
                 exit_code=1,
@@ -421,12 +437,11 @@ def test_execute_python_mounts_inputs_stages_and_overwrites_pending_outputs(tmp_
                 stdout_truncated=False,
                 stderr_truncated=True,
                 duration_ms=8,
-                output_files=[],
             )
             err_res = json.loads(await tool_fn.coroutine(code="1 / 0"))
             assert err_res["exit_code"] == 1
             assert "ZeroDivisionError" in err_res["stderr"]
-            assert err_res["artifacts"] == []
+            assert "artifacts" not in err_res
 
     asyncio.run(exercise())
 
@@ -459,40 +474,5 @@ def test_delivery_enforcement_and_rewind_safety_with_execute_python(tmp_path: Pa
                 resolve_tools=make_worker_tool_resolver(sessions),
             )
             assert disabled_done.state == RunState.COMPLETED
-
-            async with sessions.begin() as db:
-                safe_fail = await create_run(db, 1, input_text="安全回退", model_id=1, agent_builtin_capabilities=["code_execution"])
-                claimed_safe = await claim_run(db, safe_fail.id)
-                cid = str(uuid4())
-                await reserve_tool_call(db, claimed_safe.id, claimed_safe.lease_token)
-                await append_tool_event(db, claimed_safe.id, claimed_safe.lease_token, RunEventType.TOOL_STARTED, cid, "execute_python")
-                await append_tool_event(db, claimed_safe.id, claimed_safe.lease_token, RunEventType.TOOL_FAILED, cid, "execute_python")
-                failed_safe = await fail_run(db, claimed_safe.id, claimed_safe.lease_token, "model_error")
-                assert await can_rewind_failed_run(db, failed_safe) is True
-
-                staged_fail = await create_run(db, 1, input_text="已有产物", model_id=1, agent_builtin_capabilities=["code_execution"])
-                claimed_staged = await claim_run(db, staged_fail.id)
-                cid2 = str(uuid4())
-                await reserve_tool_call(db, claimed_staged.id, claimed_staged.lease_token)
-                await append_tool_event(db, claimed_staged.id, claimed_staged.lease_token, RunEventType.TOOL_STARTED, cid2, "execute_python")
-                await append_tool_event(db, claimed_staged.id, claimed_staged.lease_token, RunEventType.TOOL_COMPLETED, cid2, "execute_python")
-                db.add(
-                    Artifact(
-                        id=str(uuid4()),
-                        owner_id=1,
-                        run_id=claimed_staged.id,
-                        source=ArtifactOrigin.GENERATED,
-                        state=ArtifactState.PENDING,
-                        filename="chart.png",
-                        media_type="image/png",
-                        byte_size=64,
-                        sha256="a" * 64,
-                        storage_key=uuid4().hex,
-                        status=1,
-                        is_deleted=0,
-                    )
-                )
-                failed_staged = await fail_run(db, claimed_staged.id, claimed_staged.lease_token, "model_error")
-                assert await can_rewind_failed_run(db, failed_staged) is False
 
     asyncio.run(exercise())

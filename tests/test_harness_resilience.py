@@ -28,7 +28,7 @@ from app.services.tools.builtin.workspace_fs import (
     write_workspace_file_tool,
 )
 from app.services.tools.sandbox.bwrap import LocalBwrapProvider
-from app.services.tools.builtin.code_execution import collect_publish_outputs_from_instance
+from app.services.tools.builtin.code_execution import code_execution_tool
 from app.services.tools.registry import ToolContext, ToolSpec, attach_tool_spec
 from app.services.tools.sandbox.sessions import SandboxSessionManager
 
@@ -407,42 +407,135 @@ def test_cancelled_interrupt_dangling_tool_call_heals_cleanly(tmp_path: Path) ->
     asyncio.run(scenario())
 
 
-def test_persistent_output_dir_incremental_diff_and_republish(tmp_path: Path) -> None:
+def test_readonly_input_reconciliation_and_zero_deliverable_loopback(tmp_path: Path) -> None:
+    import hashlib
+    from sqlalchemy import select
+    from app.core.enums.artifact import ArtifactOrigin
+    from app.core.enums.tool import BuiltinCapability
+    from app.models.artifact import Artifact
+    from app.models.run import AgentMessageAttachment, AgentRunMessage
+
+    db_path = tmp_path / "reconcile-input.db"
+    settings = _make_settings(tmp_path)
+
     async def scenario() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as conn:
+            await conn.run_sync(CustomBaseModel.metadata.create_all)
         provider = LocalBwrapProvider(CodeSandboxSettings(backend="bwrap", storage_dir=str(tmp_path / "bwrap-root")))
-        instance = await provider.create_session_sandbox(scope_key="u1:session:s-out", ttl_seconds=600)
+        manager = SandboxSessionManager(settings=settings, provider=provider)
         try:
-            res1 = await instance.exec_python(
-                "from pathlib import Path\nPath('/output/report.txt').write_text('v1', encoding='utf-8')\nprint('ok1')\n",
-                timeout_seconds=30,
-            )
-            assert res1.exit_code == 0
-            assert [f.filename for f in res1.output_files] == ["report.txt"]
-            assert res1.output_files[0].content == b"v1"
+            upload_bytes = b"k,v\n1,2\n"
+            upload_key = "b" * 32
+            (Path(settings.artifact.storage_dir) / upload_key).write_bytes(upload_bytes)
+            async with sessions.begin() as db:
+                db.add(Admin(id=1, username="tester", password="x", role="admin"))
+                db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
+                db.add(AgentSession(id="s-out", owner_id=1, agent_id=1, thread_id="t-out", title="demo"))
+                upload_art = Artifact(
+                    id="u-reconcile-1",
+                    owner_id=1,
+                    run_id=None,
+                    source=ArtifactOrigin.UPLOAD,
+                    state="ready",
+                    filename="data.csv",
+                    media_type="text/csv",
+                    byte_size=len(upload_bytes),
+                    sha256=hashlib.sha256(upload_bytes).hexdigest(),
+                    storage_key=upload_key,
+                    status=1,
+                    is_deleted=0,
+                )
+                db.add(upload_art)
+                run = await create_run(
+                    db,
+                    1,
+                    input_text="build report",
+                    agent_id=1,
+                    session_id="s-out",
+                    thread_id="t-out",
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=1024,
+                    agent_builtin_capabilities=[BuiltinCapability.CODE_EXECUTION.value],
+                )
+                msg_id = await db.scalar(select(AgentRunMessage.id).where(AgentRunMessage.run_id == run.id))
+                db.add(
+                    AgentMessageAttachment(
+                        message_id=msg_id,
+                        artifact_id=upload_art.id,
+                        position=0,
+                        filename=upload_art.filename,
+                        media_type=upload_art.media_type,
+                        byte_size=upload_art.byte_size,
+                        included_in_context=True,
+                    )
+                )
+                claimed = await claim_run(db, run.id)
 
-            res2 = await instance.exec_python(
-                "from pathlib import Path\nprint('read:', Path('/output/report.txt').read_text(encoding='utf-8'))\n",
-                timeout_seconds=30,
-            )
-            assert res2.exit_code == 0
-            assert "read: v1" in res2.stdout
-            assert res2.output_files == []
+            ctx = ToolContext(sessions, claimed.id, 1, claimed.lease_token, settings=settings)
+            py_tool = code_execution_tool(ctx, sandbox_manager=manager)
+            pub_tool = publish_workspace_file_tool(ctx, sandbox_manager=manager)
 
-            res3 = await instance.exec_python(
-                "from pathlib import Path\nPath('/output/report.txt').write_text('v2', encoding='utf-8')\nprint('ok3')\n",
-                timeout_seconds=30,
+            res1 = json.loads(
+                await py_tool.ainvoke(
+                    {
+                        "code": (
+                            "from pathlib import Path\n"
+                            "assert Path('/input/data.csv').read_text() == 'k,v\\n1,2\\n'\n"
+                            "Path('/workspace/report.txt').write_text('v1', encoding='utf-8')\n"
+                            "print('ok1')\n"
+                        )
+                    }
+                )
             )
-            assert res3.exit_code == 0
-            assert [f.filename for f in res3.output_files] == ["report.txt"]
-            assert res3.output_files[0].content == b"v2"
+            assert res1["exit_code"] == 0
+            assert "report.txt" in res1["workspace_changed_files"]
 
-            republished = await collect_publish_outputs_from_instance(instance, ["/output/report.txt"])
-            assert len(republished) == 1
-            assert republished[0].filename == "report.txt"
-            assert republished[0].content == b"v2"
+            pub1 = json.loads(await pub_tool.ainvoke({"path": "report.txt"}))
+            assert pub1["filename"] == "report.txt"
+
+            res2 = json.loads(
+                await py_tool.ainvoke(
+                    {
+                        "code": (
+                            "from pathlib import Path\n"
+                            "Path('/workspace/report.txt').write_text('v2', encoding='utf-8')\n"
+                            "assert not Path('/input/report.txt').exists()\n"
+                            "assert Path('/workspace/report.txt').read_text(encoding='utf-8') == 'v2'\n"
+                            "print('ok2')\n"
+                        )
+                    }
+                )
+            )
+            assert res2["exit_code"] == 0
+            assert "ok2" in res2["stdout"]
+            assert [m["filename"] for m in res2["mounted_inputs"]] == ["data.csv"]
+
+            async with sessions.begin() as db:
+                art = await db.get(Artifact, "u-reconcile-1")
+                art.state = "deleted"
+
+            res3 = json.loads(
+                await py_tool.ainvoke(
+                    {
+                        "code": (
+                            "from pathlib import Path\n"
+                            "assert not Path('/input/data.csv').exists()\n"
+                            "print('pruned')\n"
+                        )
+                    }
+                )
+            )
+            assert res3["exit_code"] == 0
+            assert "pruned" in res3["stdout"]
+            assert res3["mounted_inputs"] == []
         finally:
-            await instance.destroy()
+            await manager.aclose()
             await provider.aclose()
+            await engine.dispose()
 
     asyncio.run(scenario())
 
@@ -492,13 +585,13 @@ def test_edit_workspace_file_exact_match_and_uniqueness_guards(tmp_path: Path) -
                         {
                             "path": "drafts/script.py",
                             "old_text": "out = '/tmp/a'",
-                            "new_text": "out = '/output/final.docx'",
+                            "new_text": "out = '/workspace/final.docx'",
                         }
                     )
                 )
                 assert res_one["replacements"] == 1
                 read_after = json.loads(await r_tool.ainvoke({"path": "drafts/script.py"}))
-                assert "out = '/output/final.docx'" in read_after["content"]
+                assert "out = '/workspace/final.docx'" in read_after["content"]
 
                 err_missing = await e_tool.ainvoke(
                     {"path": "drafts/script.py", "old_text": "not_found_text", "new_text": "z"}

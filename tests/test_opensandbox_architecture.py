@@ -22,6 +22,7 @@ from app.models.base import CustomBaseModel, shanghai_now
 from app.models.session import AgentSession
 from app.models.tool import SandboxLease
 from app.services.runs.lifecycle import claim_run, complete_run, create_run
+from app.services.tools.builtin.session_files import publish_workspace_file_tool
 from app.services.tools.builtin.workspace_fs import (
     list_workspace_files_tool,
     read_workspace_file_tool,
@@ -35,7 +36,6 @@ from app.services.tools.sandbox.resources import RESOURCE_MARKER, prune_tool_res
 from app.services.tools.sandbox.provider import (
     SandboxExecResult,
     SandboxFileEntry,
-    SandboxOutputFile,
     build_safe_tar_gz,
     extract_safe_tar_gz,
 )
@@ -51,13 +51,13 @@ class _InMemorySandboxInstance:
         self.sandbox_id = sandbox_id
         self.context_id: str | None = f"ctx-{sandbox_id}"
         self.files: dict[str, bytes] = {}
+        self.inputs: dict[str, bytes] = {}
         self.py_ns: dict[str, object] = {}
         self.destroyed = False
         self.renewed_count = 0
         self._registry = provider_registry
 
     async def exec_python(self, code: str, *, timeout_seconds: int) -> SandboxExecResult:
-        out_files: list[SandboxOutputFile] = []
         stdout_lines: list[str] = []
 
         def fake_print(*args: object) -> None:
@@ -69,13 +69,9 @@ class _InMemorySandboxInstance:
         def read_ws(rel: str) -> str:
             return self.files[rel].decode("utf-8")
 
-        def save_output(name: str, text: str) -> None:
-            out_files.append(SandboxOutputFile(filename=name, content=text.encode("utf-8")))
-
         self.py_ns["print"] = fake_print
         self.py_ns["write_ws"] = write_ws
         self.py_ns["read_ws"] = read_ws
-        self.py_ns["save_output"] = save_output
         exec(compile(code, "<test-python>", "exec"), self.py_ns, self.py_ns)
         return SandboxExecResult(
             exit_code=0,
@@ -84,7 +80,6 @@ class _InMemorySandboxInstance:
             stdout_truncated=False,
             stderr_truncated=False,
             duration_ms=5,
-            output_files=out_files,
         )
 
     async def exec_bash(
@@ -95,13 +90,11 @@ class _InMemorySandboxInstance:
         timeout_seconds: int,
         env: dict[str, str] | None = None,
     ) -> SandboxExecResult:
-        out_files: list[SandboxOutputFile] = []
         stdout = ""
-        if command.startswith("WRITE_AND_EXPORT:"):
-            _, rel, text, out_name = command.split(":", 3)
+        if command.startswith("WRITE_WS:"):
+            _, rel, text = command.split(":", 2)
             self.files[rel] = text.encode("utf-8")
-            out_files.append(SandboxOutputFile(filename=out_name, content=text.encode("utf-8")))
-            stdout = f"exported {out_name}"
+            stdout = f"wrote {rel}"
         elif command.startswith("CAT:"):
             rel = command.split(":", 1)[1].strip()
             stdout = self.files[rel].decode("utf-8")
@@ -114,7 +107,6 @@ class _InMemorySandboxInstance:
             stdout_truncated=False,
             stderr_truncated=False,
             duration_ms=4,
-            output_files=out_files,
         )
 
     async def write_file(self, rel_path: str, data: bytes, *, append: bool = False) -> int:
@@ -129,20 +121,21 @@ class _InMemorySandboxInstance:
             raise FileNotFoundError(rel_path)
         return self.files[rel_path]
 
-    async def read_output_file(self, filename: str) -> bytes:
-        raise FileNotFoundError(filename)
+    async def list_files(self) -> list[SandboxFileEntry]:
+        return [SandboxFileEntry(path=path, byte_size=len(raw)) for path, raw in sorted(self.files.items())]
 
-    async def list_files(self, *, include_inputs: bool = True) -> list[SandboxFileEntry]:
-        items: list[SandboxFileEntry] = []
-        for path, raw in sorted(self.files.items()):
-            if not include_inputs and path.startswith("inputs/"):
-                continue
-            items.append(SandboxFileEntry(path=path, byte_size=len(raw)))
-        return items
+    async def write_input_file(self, filename: str, data: bytes) -> int:
+        self.inputs[filename] = data
+        return len(data)
+
+    async def delete_input_file(self, filename: str) -> None:
+        self.inputs.pop(filename, None)
+
+    async def list_input_files(self) -> list[SandboxFileEntry]:
+        return [SandboxFileEntry(path=name, byte_size=len(raw)) for name, raw in sorted(self.inputs.items())]
 
     async def export_workspace_tar(self) -> bytes:
-        payload = {k: v for k, v in self.files.items() if not k.startswith("inputs/")}
-        return build_safe_tar_gz(payload)
+        return build_safe_tar_gz(dict(self.files))
 
     async def import_workspace_tar(self, archive: bytes) -> None:
         extracted = extract_safe_tar_gz(archive)
@@ -254,6 +247,7 @@ def test_conversation_sandbox_cross_turn_reuse_bash_and_hibernation_restore(tmp_
             ws_write = write_workspace_file_tool(ctx1, sandbox_manager=manager)
             py_tool = code_execution_tool(ctx1, sandbox_manager=manager)
             bash_tool = bash_execution_tool(ctx1, sandbox_manager=manager)
+            pub_tool1 = publish_workspace_file_tool(ctx1, sandbox_manager=manager)
 
             w_res = json.loads(await ws_write.ainvoke({"path": "drafts/outline.md", "content": "# 大纲\n第一编\n"}))
             assert w_res["path"] == "drafts/outline.md"
@@ -267,11 +261,14 @@ def test_conversation_sandbox_cross_turn_reuse_bash_and_hibernation_restore(tmp_
             assert "PY1_OK" in py1["stdout"]
 
             b1 = json.loads(
-                await bash_tool.ainvoke({"command": "WRITE_AND_EXPORT:notes/bash.txt:from-bash:bash_deliverable.txt"})
+                await bash_tool.ainvoke({"command": "WRITE_WS:notes/bash.txt:from-bash"})
             )
             assert b1["exit_code"] == 0
-            assert len(b1["artifacts"]) == 1
-            assert b1["artifacts"][0]["filename"] == "bash_deliverable.txt"
+            assert "notes/bash.txt" in b1["workspace_changed_files"]
+            pub1 = json.loads(
+                await pub_tool1.ainvoke({"path": "notes/bash.txt", "filename": "bash_deliverable.txt"})
+            )
+            assert pub1["filename"] == "bash_deliverable.txt"
 
             async with sessions.begin() as db:
                 await complete_run(
@@ -289,14 +286,17 @@ def test_conversation_sandbox_cross_turn_reuse_bash_and_hibernation_restore(tmp_
             run2 = await _new_claimed_run(sessions, "s-conv", "turn 2")
             ctx2 = ToolContext(sessions, run2.id, 1, run2.lease_token, settings=settings)
             py_tool2 = code_execution_tool(ctx2, sandbox_manager=manager)
+            pub_tool2 = publish_workspace_file_tool(ctx2, sandbox_manager=manager)
             py2 = json.loads(
                 await py_tool2.ainvoke(
-                    {"code": "print(shared_counter, read_ws('notes/bash.txt'))\nsave_output('turn2.txt', 'turn2-ok')"}
+                    {"code": "print(shared_counter, read_ws('notes/bash.txt'))\nwrite_ws('turn2.txt', 'turn2-ok')"}
                 )
             )
             assert py2["exit_code"] == 0
             assert "99 from-bash" in py2["stdout"]
-            assert len(py2["artifacts"]) == 1 and py2["artifacts"][0]["filename"] == "turn2.txt"
+            assert "turn2.txt" in py2["workspace_changed_files"]
+            pub2 = json.loads(await pub_tool2.ainvoke({"path": "turn2.txt"}))
+            assert pub2["filename"] == "turn2.txt"
             assert len(provider.created_ids) == 1
 
             async with sessions.begin() as db:
@@ -382,8 +382,12 @@ def test_real_bwrap_provider_stateful_python_bash_and_snapshot_roundtrip(tmp_pat
         inst1 = await provider.create_session_sandbox(scope_key="u1:session:bwrap-test", ttl_seconds=120)
         try:
             await inst1.write_file("drafts/note.txt", b"hello-bwrap")
+            await inst1.write_input_file("brief.txt", b"readonly-data")
+            assert [e.path for e in await inst1.list_input_files()] == ["brief.txt"]
+            assert all("brief.txt" not in entry.path for entry in await inst1.list_files())
+
             py1 = await inst1.exec_python(
-                "import os\nos.makedirs('figs', exist_ok=True)\nstate_val = 7 * 6\nopen('figs/v.txt', 'w').write(str(state_val))\nprint('VAL', state_val)\n",
+                "import os\nfrom pathlib import Path\nassert Path('/input/brief.txt').read_text() == 'readonly-data'\ntry:\n    Path('/input/hack.txt').write_text('x')\n    raise AssertionError('/input must be read-only')\nexcept OSError:\n    pass\nos.makedirs('figs', exist_ok=True)\nstate_val = 7 * 6\nopen('figs/v.txt', 'w').write(str(state_val))\nprint('VAL', state_val)\n",
                 timeout_seconds=15,
             )
             assert py1.exit_code == 0, py1.stderr
@@ -393,14 +397,20 @@ def test_real_bwrap_provider_stateful_python_bash_and_snapshot_roundtrip(tmp_pat
             assert py2.exit_code == 0, py2.stderr
             assert "AGAIN 42" in py2.stdout
 
-            b1 = await inst1.exec_bash("cat drafts/note.txt && cp figs/v.txt /output/result.txt", timeout_seconds=15)
+            b1 = await inst1.exec_bash("cat drafts/note.txt && cat /input/brief.txt && cp figs/v.txt /workspace/result.txt", timeout_seconds=15)
             assert b1.exit_code == 0, b1.stderr
             assert "hello-bwrap" in b1.stdout
-            assert [f.filename for f in b1.output_files] == ["result.txt"]
-            assert b1.output_files[0].content == b"42"
+            assert "readonly-data" in b1.stdout
+            assert await inst1.read_file("result.txt") == b"42"
+
+            b_ro = await inst1.exec_bash("echo nope > /input/nope.txt", timeout_seconds=15)
+            assert b_ro.exit_code != 0
 
             archive = await inst1.export_workspace_tar()
             assert len(archive) > 0
+
+            await inst1.delete_input_file("brief.txt")
+            assert await inst1.list_input_files() == []
         finally:
             await inst1.destroy()
 
@@ -409,6 +419,8 @@ def test_real_bwrap_provider_stateful_python_bash_and_snapshot_roundtrip(tmp_pat
             await inst2.import_workspace_tar(archive)
             assert await inst2.read_file("drafts/note.txt") == b"hello-bwrap"
             assert await inst2.read_file("figs/v.txt") == b"42"
+            assert await inst2.read_file("result.txt") == b"42"
+            assert await inst2.list_input_files() == []
         finally:
             await inst2.destroy()
             await provider.aclose()

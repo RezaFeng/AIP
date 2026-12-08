@@ -49,10 +49,10 @@ flowchart LR
   - 审批拒绝匹配统一使用 `call_id` 与紧凑 JSON（`separators=(",", ":")`）的 `arguments_hash`（见 `app/services/runs/approval.py` 与 `app/services/runs/interrupts.py`）。
   - 未知或未装配工具名返回附带当前合法工具清单的 `ToolMessage(status="error")` 供模型自愈重试；工具抛出 `ToolException` 或参数/沙箱校验错误时，经 `redact_result` 脱敏后返回有界真实诊断文本（上限 `2000` 字符）。
 
-## 4. 两层文件系统（持久化 `/workspace` 与交付产物）及有状态热内核沙箱
+## 4. 两层文件系统（只读 `/input`、持久化 `/workspace` 与显式交付）及有状态热内核沙箱
 
-- **持久化工作区（`/workspace`）**：`app/services/tools/builtin/workspace_fs.py` 统一经 `SandboxSessionManager` 为每个会话/工作区主对话维护持久化隔离目录（`write_workspace_file`、`edit_workspace_file`、`read_workspace_file`、`list_workspace_files`），在跨调用与跨轮次间持续可见且不混入用户交付卡片。
-- **用户最终交付文件（Artifact）**：单轮生成交付不设人工文件数量上限，仅受单文件体积上限（`MAX_GENERATED_FILE_BYTES`）与用户存储总配额（`enforce_owner_quota`）约束。工作区文件通过 `publish_workspace_file`（`app/services/tools/builtin/session_files.py`）发布为可下载的 `PENDING` 交付物（支持文本与二进制文件，支持 `delete_session_file` 撤回）；`execute_python` 与 `execute_bash` 共享 `/output/` 持久化增量差量采集与 `publish_files` 发布链路；`list_session_files` 与 `read_session_file` 读取作用域内历史及当前运行文件。
+- **只读输入与持久化工作区（`/input` 与 `/workspace`）**：`SandboxSessionManager`（`app/services/tools/sandbox/sessions.py`）在每次获取沙箱句柄时执行声明式挂载与差量清理——独立顶层只读 `/input` 仅挂载外部不可变输入（用户上传附件、本轮超大工具输出快照与通过 `input_artifact_ids` 显式引入的已发布历史产物），绝不将当前会话生成的交付物回投影到 `/input`；`/workspace/skills/<skill_name>/` 同步挂载已装技能静态资产。`app/services/tools/builtin/workspace_fs.py` 与 `code_execution.py` 统一在持久化读写目录 `/workspace` 中工作，中间草稿与运行产物在跨调用与跨轮次间持续可见且不混入用户交付卡片。
+- **单一显式交付出口（Artifact）**：单轮生成交付不设人工文件数量上限，仅受单文件体积上限（`MAX_GENERATED_FILE_BYTES`）与用户存储总配额（`enforce_owner_quota`）约束。`publish_workspace_file`（`app/services/tools/builtin/session_files.py`）是沙箱文件发布为可下载 `PENDING` 交付物的唯一入口（支持文本与二进制文件、同名原位更新及 `delete_session_file` 撤回）；`execute_python` 与 `execute_bash` 专注在 `/workspace` 中执行代码与命令并返回 `/workspace` 变更清单；`list_session_files` 与 `read_session_file` 读取作用域内历史及当前运行文件。
 - **会话级有状态沙箱与双模驱动**：详细控制面/数据面分离、业务容器移除 `docker.sock` 与 `docker-cli`、原生 `execd` 文件接口与 Redis 预热池以及 `SandboxLease` 休眠状态机见 [独立沙箱服务与会话级有状态沙箱架构规范](sandbox-architecture-spec-261208.md)。`read_tool_result`（`app/services/tools/builtin/tool_results.py`）默认分页窗口 `8000` 字符（上限 `16000`）。
 
 ## 5. 追加式检查点磁带与悬空调用自愈状态机

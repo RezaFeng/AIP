@@ -27,11 +27,10 @@ from app.models.artifact import Artifact
 from app.models.base import Base, shanghai_now
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
-import app.services.tools.builtin.code_execution as code_execution_tool_module
+import app.services.tools.sandbox.sessions as sandbox_sessions_module
 import app.services.tools.builtin.session_files as session_files_module
 import app.services.tools.assembly as worker_tools_module
 from app.services.artifacts.store import save_upload
-from app.services.tools.sandbox.provider import SandboxOutputFile
 from app.services.runs.lifecycle import claim_run, create_run, request_cancel
 from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.tools.registry import ToolRegistry, ToolSpec
@@ -47,7 +46,7 @@ def test_text_artifact_tool_rechecks_authorization(tmp_path: Path, monkeypatch: 
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         root = tmp_path / "private-artifacts"
         root.mkdir(mode=0o700)
-        monkeypatch.setattr(code_execution_tool_module, "artifact_root", lambda _settings=None: root)
+        monkeypatch.setattr(sandbox_sessions_module, "artifact_root", lambda _settings=None: root)
         monkeypatch.setattr(session_files_module, "artifact_root", lambda _settings=None: root)
         try:
             async with engine.begin() as connection:
@@ -117,12 +116,12 @@ def test_text_artifact_tool_rechecks_authorization(tmp_path: Path, monkeypatch: 
             xlsx_bytes = build_xlsx_bytes([("Summary", [["Item", "Value"], ["Result", "generated"]])])
             sandbox = StaticCodeSandbox(
                 [
-                    [SandboxOutputFile(filename="summary.txt", content=b"generated summary")],
-                    [SandboxOutputFile(filename="summary.txt", content=b"revised summary")],
-                    [
-                        SandboxOutputFile(filename="summary.pdf", content=pdf_bytes),
-                        SandboxOutputFile(filename="summary.xlsx", content=xlsx_bytes),
-                    ],
+                    {"summary.txt": b"generated summary"},
+                    {"summary.txt": b"revised summary"},
+                    {
+                        "summary.pdf": pdf_bytes,
+                        "summary.xlsx": xlsx_bytes,
+                    },
                 ],
             )
             resolver = make_worker_tool_resolver(sessions, sandbox_manager=sandbox.manager())
@@ -165,16 +164,24 @@ def test_text_artifact_tool_rechecks_authorization(tmp_path: Path, monkeypatch: 
             )
             assert result["filename"] == "owned.txt" and result["content"] == "owned text" and result["origin"] == "upload"
             exec_tool = next(item for item in tools if item.name == "execute_python")
-            first_exec = json.loads(await exec_tool.ainvoke({"code": "open('/output/summary.txt', 'w').write('generated summary')"}))
-            created = first_exec["artifacts"][0]
-            second_exec = json.loads(await exec_tool.ainvoke({"code": "open('/output/summary.txt', 'w').write('revised summary')"}))
-            assert second_exec["artifacts"][0]["artifact_id"] == created["artifact_id"]
+            pub_tool = next(item for item in tools if item.name == "publish_workspace_file")
+            first_exec = json.loads(await exec_tool.ainvoke({"code": "open('/workspace/summary.txt', 'w').write('generated summary')"}))
+            assert "summary.txt" in first_exec["workspace_changed_files"]
+            created = json.loads(await pub_tool.ainvoke({"path": "summary.txt"}))
+            second_exec = json.loads(await exec_tool.ainvoke({"code": "open('/workspace/summary.txt', 'w').write('revised summary')"}))
+            assert all(item["filename"] != "summary.txt" for item in second_exec["mounted_inputs"])
+            updated = json.loads(await pub_tool.ainvoke({"path": "summary.txt", "overwrite": True}))
+            assert updated["artifact_id"] == created["artifact_id"]
             async with sessions() as db:
                 staged = await db.get(Artifact, created["artifact_id"])
                 assert staged.state == "pending" and staged.run_id == enabled.id
                 assert (root / staged.storage_key).read_text() == "revised summary"
             office_exec = json.loads(await exec_tool.ainvoke({"code": "build office outputs"}))
-            office_by_name = {item["filename"]: item for item in office_exec["artifacts"]}
+            assert {"summary.pdf", "summary.xlsx"} <= set(office_exec["workspace_changed_files"])
+            office_by_name = {
+                name: json.loads(await pub_tool.ainvoke({"path": name}))
+                for name in ("summary.pdf", "summary.xlsx")
+            }
             async with sessions() as db:
                 assert (await db.get(Artifact, office_by_name["summary.pdf"]["artifact_id"])).media_type == "application/pdf"
                 assert (await db.get(Artifact, office_by_name["summary.xlsx"]["artifact_id"])).media_type == (

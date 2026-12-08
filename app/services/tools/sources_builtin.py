@@ -50,7 +50,11 @@ class SessionFileToolSource:
         workspace_chat = run.session_id is None and await db.scalar(
             select(WorkspaceDispatch.thread_id).where(WorkspaceDispatch.fallback_run_id == run.id),
         )
-        if run.session_id is None and not workspace_chat:
+        has_code_exec = (
+            context.settings.code_sandbox.enabled
+            and BuiltinCapability.CODE_EXECUTION.value in (run.agent_builtin_capabilities or ())
+        )
+        if run.session_id is None and not workspace_chat and not has_code_exec:
             return ()
         return (
             ToolSpec(

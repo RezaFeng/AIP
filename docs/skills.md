@@ -130,7 +130,7 @@ Skill 正文定义何时使用、取数步骤和产物要求；模板是该 Skil
 3. 在 Agent 中重新保存该 Skill 关联，固定包含模板的版本，并关联正文需要的业务工具；选择已验证 `tools` 能力的模型。之后更新正文或模板，已有 Agent 绑定和已提交 Run 继续使用原版本。
 4. 用户正常发送业务任务。若任务需要本地材料，可在输入区添加或拖入文件，勾选“供模型读取”；支持 TXT、Markdown、PDF、DOCX、XLSX、PNG/JPEG，每轮最多 5 个、单文件上限默认 20 MiB、由部署配置控制。若数据来自业务工具，则无需上传附件。
 5. worker 固定本轮 Skill 版本，模型按任务读取 `SKILL.md`。正文附带该版本所有模板文件名、Skill ID、各自字段契约及受控生成方式；模型按正文的适用条件选取模板，调用实际授权的业务工具或读取材料，组织所选模板的报告字段。上传多个模板不代表每次任务都要生成全部模板。
-6. 若需产出 DOCX/PDF/XLSX/PPTX 等文档，模型在沙箱中直接读取 `/workspace/skills/<skill_name>/assets/` 下的静态参考资产并通过 `execute_python` / `execute_bash` 写入 `/output/` 或经 `publish_workspace_file` 发布交付物。
+6. 若需产出 DOCX/PDF/XLSX/PPTX 等文档，模型在沙箱中直接读取 `/workspace/skills/<skill_name>/assets/` 下的静态参考资产，通过 `execute_python` / `execute_bash` 将结果写入 `/workspace` 后，统一经 `publish_workspace_file` 发布交付物。
 7. 成功读取模板 Skill 正文后，运行会登记该 Skill 的模板交付要求。每个已执行模板 Skill 至少须交付一个来源匹配的 DOCX；具体需生成哪些报告由正文和任务要求决定。文字、通用 DOCX 和其他版本模板不能替代。缺少产物时在预算内进行一次纠正尝试，仍未交付则明确失败。完成后发布文件，助手消息提供来源、预览和下载。
 
 Skill 正文示例（`func1` 应是已关联且可用的业务工具名称；运行时会提供实际调用名称）：
@@ -183,6 +183,6 @@ Skill 正文示例（`func1` 应是已关联且可用的业务工具名称；运
 
 附件预检查只说明当前状态允许提交；正式 AG-UI 入口仍按所选模式校验会话版本或完整公开历史，并核对协议身份、预期模型及附件，Worker 执行前继续检查内容与授权。不能将预检查响应作为绕过正式提交校验的凭据。图片上下文最多两张，要求当前模型已验证视觉能力。
 
-数据链路为：`SkillVersion`（`SKILL.md`、`references/`、`scripts/`、`assets/`） → 本轮 `yp_run_skill` 版本快照 → 模型经 `load_skill` 按需读取说明与参考资料，沙箱将静态资产同步到 `/workspace/skills/<skill_name>/` → 业务工具或沙箱脚本生成结果写入 `/output` 或 `/workspace` → `yp_artifact` 暂存 → Run 完成发布 → 助手消息。Skill 包二进制资产沿用私有文件存储，`yp_artifact.source=skill_resource`，不随普通上传保留期过期，受所有者文件配额约束；历史版本资源不能通过通用文件删除接口单独移除。
+数据链路为：`SkillVersion`（`SKILL.md`、`references/`、`scripts/`、`assets/`） → 本轮 `yp_run_skill` 版本快照 → 模型经 `load_skill` 按需读取说明与参考资料，沙箱将静态资产同步到 `/workspace/skills/<skill_name>/` → 业务工具或沙箱脚本生成结果写入 `/workspace` → `publish_workspace_file` 暂存为 `yp_artifact` → Run 完成发布 → 助手消息。Skill 包二进制资产沿用私有文件存储，`yp_artifact.source=skill_resource`，不随普通上传保留期过期，受所有者文件配额约束；历史版本资源不能通过通用文件删除接口单独移除。
 
 文本上下文提取后的正文连同文件标识合计受 `ATTACHMENT_CONTEXT_MAX_BYTES` 控制，默认 **20 MiB**；发送前与 worker 使用同一提取预算，超限明确拒绝，不静默截断。长材料需拆分后分批上传。长文档分段读取与覆盖证明、完整 Word 分页版式预览尚未提供。完整 Skill ZIP 可携带模板及字段契约跨环境迁移；脚本执行环境及其试运行验证不会随 ZIP 迁移，需在目标环境重新准备并验证。 20 MiB 是 UTF-8 字节预算，不代表模型一定容纳同等大小的输入；实际仍受所选模型上下文窗口及解析格式约束（最多 5000 行，PDF 最多 50 页，XLSX 最多 5 表、每表 1000 行/100 列）。
