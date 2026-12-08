@@ -527,19 +527,24 @@ class OpenSandboxProvider:
             connection_config=self._connection_config,
         )
         try:
-            unique_dirs: set[str] = {"/app"}
+            work_dir = "/tmp/yp-app"
+            unique_dirs: set[str] = {work_dir}
             write_entries: list[WriteEntry] = []
             for rel, raw in files.items():
-                target = rel if rel.startswith("/") else f"/app/{rel}"
+                clean = rel.lstrip("/")
+                if clean.startswith("app/"):
+                    clean = clean.removeprefix("app/")
+                target = f"{work_dir}/{clean}"
                 unique_dirs.add(str(Path(target).parent))
                 write_entries.append(WriteEntry(path=target, data=raw, mode=644))
             await sandbox.files.create_directories([WriteEntry(path=d, mode=755) for d in sorted(unique_dirs)])
             stdin_path = "/tmp/.yp-stdin"
             write_entries.append(WriteEntry(path=stdin_path, data=stdin_bytes, mode=600))
             await sandbox.files.write_files(write_entries)
-            cmdline = " ".join(shlex.quote(part) for part in command) + f" < {stdin_path}"
+            rewritten = [part.replace("/app/", f"{work_dir}/") for part in command]
+            cmdline = " ".join(shlex.quote(part) for part in rewritten) + f" < {stdin_path}"
             execution = await asyncio.wait_for(
-                sandbox.commands.run(cmdline, opts=RunCommandOpts(working_directory="/app", timeout=timedelta(seconds=timeout_seconds))),
+                sandbox.commands.run(cmdline, opts=RunCommandOpts(working_directory=work_dir, timeout=timedelta(seconds=timeout_seconds))),
                 timeout=timeout_seconds + 2,
             )
             exit_code, stdout, stderr = _format_execution_streams(execution)
