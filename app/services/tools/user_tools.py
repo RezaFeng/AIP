@@ -1,4 +1,4 @@
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
@@ -21,11 +21,18 @@ async def agent_tool_rows(db: AsyncSession, agent_id: int) -> list[AgentTool]:
 async def selected_tools(db: AsyncSession, tool_ids: list[int], actor_id: int) -> list[UserTool]:
     if len(tool_ids) != len(set(tool_ids)):
         raise CustomException(status_code=400, custom_code=10005, detail="关联的 Tool 不能重复")
-    items = list(await db.scalars(select(UserTool).where(UserTool.id.in_(tool_ids)).with_for_update())) if tool_ids else []
+    if not tool_ids:
+        return []
+    items = list(await db.scalars(select(UserTool).where(UserTool.id.in_(tool_ids)).with_for_update()))
     if len(items) != len(tool_ids):
         raise CustomException(status_code=404, custom_code=10002, detail="Tool 不存在或不可用")
+    pairs = [(item.id, item.current_version) for item in items]
+    versions = (
+        await db.scalars(select(UserToolVersion).where(tuple_(UserToolVersion.tool_id, UserToolVersion.version).in_(pairs)))
+    ).all()
+    versions_by_pair = {(version.tool_id, version.version): version for version in versions}
     for item in items:
-        version = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == item.id, UserToolVersion.version == item.current_version))
+        version = versions_by_pair.get((item.id, item.current_version))
         if (
             item.is_deleted != 0
             or item.skill_id is not None
@@ -56,10 +63,16 @@ async def snapshot_run_tools(db: AsyncSession, run_id: str, agent_id: int, actor
         )
     ).all()
     by_id = {item.id: item for item in items}
-    for row in rows:
-        if row.tool_id not in by_id:
-            continue
-        version = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == row.tool_id, UserToolVersion.version == row.tool_version))
+    active_rows = [row for row in rows if row.tool_id in by_id]
+    if not active_rows:
+        return
+    pairs = list({(row.tool_id, row.tool_version) for row in active_rows})
+    versions = (
+        await db.scalars(select(UserToolVersion).where(tuple_(UserToolVersion.tool_id, UserToolVersion.version).in_(pairs)))
+    ).all()
+    versions_by_pair = {(version.tool_id, version.version): version for version in versions}
+    for row in active_rows:
+        version = versions_by_pair.get((row.tool_id, row.tool_version))
         if version is None or not version.verified or not can_access_script_tool(by_id[row.tool_id], actor_id):
             continue
         decision = script_tool_callability(by_id[row.tool_id], version, actor_id)

@@ -18,6 +18,7 @@ MAX_WORKSPACE_TEXT_BYTES = 2 * 1024 * 1024
 class SandboxFileEntry:
     path: str
     byte_size: int
+    mtime_ns: int = 0
 
 
 @dataclass(frozen=True, slots=True)

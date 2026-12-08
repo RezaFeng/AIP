@@ -530,13 +530,19 @@ async def prepare_step_context(
     summarizer: Callable[[list[BaseMessage]], Awaitable[str]] | None,
     budget_observer: Callable[[dict], Awaitable[None]] | None,
 ) -> tuple[PreparedModelInput, list[RemoveMessage], str | None]:
+    availability_checks = [
+        (name, spec.is_available)
+        for name, spec in tool_specs.items()
+        if name in allowed_names and spec.is_available is not None
+    ]
     async with sessions() as db:
         denied_tools = await denied_tool_names(db, run_id, allowed_names)
-        current_run = await db.get(AgentRun, run_id)
-        if current_run is not None:
-            for name, spec in tool_specs.items():
-                if name in allowed_names and spec.is_available is not None and not await spec.is_available(db, current_run):
-                    denied_tools.add(name)
+        if availability_checks:
+            current_run = await db.get(AgentRun, run_id)
+            if current_run is not None:
+                for name, check_available in availability_checks:
+                    if not await check_available(db, current_run):
+                        denied_tools.add(name)
 
     selected = selected_deferred_tools(state, run_id)
     candidates = [tool for tool in all_tools if tool.name not in deferred_tools]

@@ -82,6 +82,13 @@ def _is_sandbox_missing_error(exc: Exception) -> bool:
     return any(token in detail for token in ("404", "not found", "does not exist", "expired", "terminated"))
 
 
+def _entry_mtime_ns(entry: object) -> int:
+    modified_at = getattr(entry, "modified_at", None)
+    if modified_at is None:
+        return 0
+    return int(modified_at.timestamp() * 1_000_000_000)
+
+
 class OpenSandboxInstance:
     def __init__(self, sandbox: Sandbox, interpreter: CodeInterpreter, context: CodeContext) -> None:
         self._sandbox = sandbox
@@ -222,7 +229,7 @@ class OpenSandboxInstance:
             parts = rel.split("/")
             if not rel or any(part.startswith(".yp-") for part in parts):
                 continue
-            items.append(SandboxFileEntry(path=rel, byte_size=int(entry.size)))
+            items.append(SandboxFileEntry(path=rel, byte_size=int(entry.size), mtime_ns=_entry_mtime_ns(entry)))
         items.sort(key=lambda item: item.path)
         return items
 
@@ -251,7 +258,7 @@ class OpenSandboxInstance:
             name = Path(entry.path).name
             if not name or name.startswith(".") or entry.entry_type != "file":
                 continue
-            items.append(SandboxFileEntry(path=name, byte_size=int(entry.size)))
+            items.append(SandboxFileEntry(path=name, byte_size=int(entry.size), mtime_ns=_entry_mtime_ns(entry)))
         items.sort(key=lambda item: item.path)
         return items
 

@@ -389,7 +389,13 @@ class LocalBwrapInstance:
                 except FileNotFoundError:
                     continue
                 if stat.S_ISREG(st.st_mode):
-                    items.append(SandboxFileEntry(path=full.relative_to(base).as_posix(), byte_size=st.st_size))
+                    items.append(
+                        SandboxFileEntry(
+                            path=full.relative_to(base).as_posix(),
+                            byte_size=st.st_size,
+                            mtime_ns=int(st.st_mtime_ns),
+                        )
+                    )
         return items
 
     async def list_files(self) -> list[SandboxFileEntry]:
@@ -438,7 +444,7 @@ class LocalBwrapInstance:
                 except FileNotFoundError:
                     continue
                 if stat.S_ISREG(st.st_mode):
-                    items.append(SandboxFileEntry(path=entry.name, byte_size=st.st_size))
+                    items.append(SandboxFileEntry(path=entry.name, byte_size=st.st_size, mtime_ns=int(st.st_mtime_ns)))
             return items
 
         return await asyncio.to_thread(_do)

@@ -8,7 +8,7 @@ from app.models.auth import Admin
 from app.models.mcp import McpConnection, McpConnectionShare, McpConnectionTool, RunMcpTool
 from app.models.run import AgentRun
 from app.services.auth.identity import audit
-from app.services.mcp.access import can_borrow_connection_credentials, connection_share, filter_authorized_connection_tools
+from app.services.mcp.access import can_borrow_connection_credentials, filter_authorized_connection_tools
 from app.services.mcp.connections import owned_connection
 from app.services.mcp.policy import mcp_tool_callability
 from app.services.mcp.sync import serialize_connection_tool
@@ -32,20 +32,42 @@ async def connection_directory(db: AsyncSession, actor_id: int, *, settings: Mcp
             .order_by(McpConnection.id.desc())
         )
     ).all()
+    if not connections:
+        return []
+    conn_ids = [item.id for item in connections]
+    non_owned_ids = [item.id for item in connections if item.owner_id != actor_id]
+    shares_by_conn: dict[int, McpConnectionShare] = {}
+    if non_owned_ids:
+        shares = (
+            await db.scalars(
+                select(McpConnectionShare).where(
+                    McpConnectionShare.connection_id.in_(non_owned_ids),
+                    McpConnectionShare.user_id == actor_id,
+                    McpConnectionShare.is_deleted == 0,
+                    McpConnectionShare.status == 1,
+                )
+            )
+        ).all()
+        shares_by_conn = {share.connection_id: share for share in shares}
+    catalog_rows = (
+        await db.scalars(
+            select(McpConnectionTool)
+            .where(
+                McpConnectionTool.connection_id.in_(conn_ids),
+                McpConnectionTool.is_deleted == 0,
+                McpConnectionTool.enabled.is_(True),
+            )
+            .order_by(McpConnectionTool.connection_id, McpConnectionTool.remote_name)
+        )
+    ).all()
+    catalog_by_conn: dict[int, list[McpConnectionTool]] = {}
+    for tool in catalog_rows:
+        catalog_by_conn.setdefault(tool.connection_id, []).append(tool)
     result = []
     for item in connections:
         is_owner = item.owner_id == actor_id
-        share = None if is_owner else await connection_share(db, item.id, actor_id)
-        catalog_rows = list(
-            (
-                await db.scalars(
-                    select(McpConnectionTool)
-                    .where(McpConnectionTool.connection_id == item.id, McpConnectionTool.is_deleted == 0, McpConnectionTool.enabled.is_(True))
-                    .order_by(McpConnectionTool.remote_name)
-                )
-            ).all()
-        )
-        visible_tools = filter_authorized_connection_tools(catalog_rows, is_owner=is_owner, share=share)
+        share = None if is_owner else shares_by_conn.get(item.id)
+        visible_tools = filter_authorized_connection_tools(catalog_by_conn.get(item.id, []), is_owner=is_owner, share=share)
         allow_creds = can_borrow_connection_credentials(item, share, actor_id)
         tools = []
         for tool in visible_tools:

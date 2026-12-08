@@ -47,15 +47,15 @@ async def run_sandbox_execution(
     except ValueError as exc:
         raise ToolException(str(exc)) from None
 
-    before_files = {item.path: item.byte_size for item in await handle.instance.list_files()}
+    before_files = {item.path: (item.byte_size, item.mtime_ns) for item in await handle.instance.list_files()}
     try:
         async with asyncio.timeout(timeout_seconds + 5):
             execution = await runner(handle.instance, timeout_seconds)
     except ValueError as exc:
         raise ToolException(str(exc)) from None
-    after_files = {item.path: item.byte_size for item in await handle.instance.list_files()}
+    after_files = {item.path: (item.byte_size, item.mtime_ns) for item in await handle.instance.list_files()}
     workspace_changed_files = sorted(
-        rel_path for rel_path, size in after_files.items() if before_files.get(rel_path) != size
+        rel_path for rel_path, sig in after_files.items() if before_files.get(rel_path) != sig
     )
 
     async with context.sessions() as db:
