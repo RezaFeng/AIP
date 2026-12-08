@@ -13,17 +13,16 @@ Agent 会话通过 AG-UI 提交。工作区的自动匹配、指定 Agent 与多
 | 业务环节 | 当前能力 |
 | --- | --- |
 | 身份与模型 | 用户、会话和资源授权；供应商名称唯一、凭据加密及冲突回滚；模型接入、能力探测、用量及估算成本记录。 |
-| Agent 与对话 | Agent 配置版本、模型思考偏好、知识回答模式（智能融合/仅知识库）、可空输出额度和运行快照；多会话隔离、多轮检查点续聊、会话内模型切换、指定用户共享与撤权；长会话摘要、窗口预算和原文分页回读。 |
+| Agent 与对话 | Agent 配置版本、模型思考偏好、可空输出额度和运行快照；多会话隔离、多轮检查点续聊、会话内模型切换、指定用户共享与撤权；长会话摘要、窗口预算和原文分页回读。 |
 | 工作区协作 | 同一线程可以切换对话模式。派发前复核可用成员，按轮持久化分工、成员 Run 和来源。后续成员可获得已授权的前序交付。汇总引用可定位到来源 Run。 |
 | Workflow | 草稿版本用于并发比较。发布版固定步骤顺序、Agent ID 与指令。执行创建工作区线程与顺序依赖，沿用 Run 的预算、授权、审批和交付机制。 |
 | Skill | 标准文件包工作区，支持草稿/校验/发布、参考资料、完整 ZIP、多个模板独立契约、受管脚本沙箱及 Agent/Run 版本固定；报告 Skill ID、模板名称和字段错误支持在原运行预算内修正，候选仅来自本轮有权限的固定绑定。 |
 | Tool | 私有或公开的 Python/Bash 脚本及 MCP 工具。MCP 支持 Streamable HTTP 和固定镜像中的受控 stdio，内网和回环 HTTP 端点需匹配部署登记的 URL 与 IP。多个 Tool 可复用同一连接。Agent 可直接关联 Tool，Run 调用时复核授权并记录脱敏状态。 |
 | Tool 治理 | MCP 凭据轮换、清除与撤销；传输及发现限额；跨进程调用与依赖准备名额；外部写幂等契约验收及结果不明禁止重放；资源核对和存储预算。 |
-| 知识库 | 私有或指定只读共享；TXT/Markdown/DOCX 按文本结构处理，XLSX/CSV 保留完整记录和单元格来源，PDF 支持按页提取、本地 OCR、质量检查及原页核对；HTML 提取静态主文，JSON/YAML 保留配置路径与字段类型，PPTX 区分正文、表格及备注；可独立配置文本模型生成检索解释；后台索引、关键词/向量混合检索、发布代加工预览及固定引用，支持撤权、删除、取消与恢复。 |
 | Run 执行 | 数据库队列、幂等提交、租约与心跳、取消/超时/失败终态、审批基础协议、单次模型/工具时限及图步数预算；模型响应前连接失败有限重试、上下文与输出截断分类、工具并发排队和参数同轮纠正；worker 故障后按条件恢复已完成的无工具运行。 |
 | 文件与产物 | 私有上传和授权下载；TXT、PDF、DOCX、XLSX、PPTX 等附件上下文及图片输入；模型生成常见格式文件、会话内按需读取旧产物并记录来源关系；开发环境管理员可按 Agent/会话盘点本人文件，并按名称批量清理本地正文。 |
 | 观测与统计 | 概览提供本人 Agent、共享 Agent 和选定会话统计。执行历史提供会话 Run 和管理员平台视图。Execution Trace 关联状态、事件时间线、调用、审批、输入输出、文件及工作区成员；逐次模型记录可检查已报告用量、首数据和脱敏失败分类。 |
-| 实时与恢复 | 持久化事件、SSE、快照和游标补发；失败、超时或取消后保留已公开的未完成正文；审计可证明安全的只读调用（含完整结束的知识检索）及无产物失败报告支持继续对话；助手消息关联产物，上传附件保留在用户消息中。 |
+| 实时与恢复 | 持久化事件、SSE、快照和游标补发；失败、超时或取消后保留已公开的未完成正文；审计可证明安全的只读调用及无产物失败报告支持继续对话；助手消息关联产物，上传附件保留在用户消息中。 |
 
 核心业务闭环：用户通过 `POST /api/v1/agents/{agent_id}/ag-ui` 携带 `forwardedProps.expected_session_version` 仅提交新用户消息；省略版本或传 `null` 时须提交完整公开历史及新用户消息。业务事务保存输入、排队状态和首个事件，Worker 领取后按模型配置执行并持续写入事件。完成时最终消息、运行内生成文件与交付屏障同事务提交，协议投影再输出成功终态；工作台通过标准 POST 流展示过程，并从 `/ag-ui/threads/{session_id}` 同步公开历史及交付信息。失败历史保留最后模型片段为未完成正文；下一轮在安全条件满足时从已确认检查点或干净起点继续。上传文件正文留在私有存储，访问时重新校验所有权和有效期；Skill 文本包另存于业务数据库。
 
@@ -46,17 +45,16 @@ Agent 会话通过 AG-UI 提交。工作区的自动匹配、指定 Agent 与多
 | `app/services/runtime/event_stream.py` | 流式文本与思考事件内存合并刷盘及 Redis Pub/Sub 单运行/多通道动态唤醒订阅。 |
 | `app/services/agents/access.py` | Agent 所有者与指定用户授权检查，供会话、Run、SSE 和 worker 复用。 |
 | `app/cli/run_worker.py`、`app/services/runtime/dispatcher.py`、`executor.py`、`execution_context.py`、`worker_tools.py` | 独立 Worker 进程通过 `RunQueue`/`DatabaseRunQueue` 批量领取队列任务（配合 `SchedulingPolicy` 与 `(state, create_time, id)` 复合索引）。`runtime/executor.py` 按准备、检查点对账、执行循环和终态交付四阶段调度，配合 `RunExecutionContext`、`RunContext` 与可插拔 `PostTurnProcessor` 处理器统一收敛异常与交付规则；`runtime/worker_tools.py` 承担 Worker 运行期全平台工具装配入口。 |
-| `app/services/runtime/adapter.py`、`prompt_assembly.py` | 配置 DeepAgents 工具、检查点线程和长会话摘要（摘要调用计入 Run 预算）；`build_system_prompt` 将系统提示固定为静态前缀并复用 DeepAgents 内置 Prompt Caching 中间件，动态知识目录与外部资料经 `prompt_assembly.py` 的随机防逃逸边界封装进本轮上下文消息。 |
+| `app/services/runtime/adapter.py`、`prompt_assembly.py` | 配置 DeepAgents 工具、检查点线程和长会话摘要（摘要调用计入 Run 预算）；`build_system_prompt` 将系统提示固定为静态前缀并复用 DeepAgents 内置 Prompt Caching 中间件，外部资料经 `prompt_assembly.py` 的随机防逃逸边界封装进本轮上下文消息。 |
 | `app/services/runtime/checkpoint.py` | 打开独立的 LangGraph SQLite 或 PostgreSQL Checkpointer。 |
 | `app/services/artifacts/`（`store.py`、`message_attachments.py`、`attachment_text.py` 等） | 私有文件存储、消息附件引用、常见文件文本提取和清理。 |
 | `app/services/tools/`（`registry.py`、`code_execution.py`、`code_sandbox.py`） | 统一 `ToolSource` / `ToolSpec` 元数据契约与 `ToolRegistry` 注册表，管理按 `BuiltinCapability` 门控的无网络受限代码沙箱 `execute_python`（对应 `Dockerfile.code-sandbox`）与按会话授权读写产物；单次调用经 `CURRENT_VERIFIED_TOOL` 复用已核对的工具版本快照，避免与授权阶段重复查库。 |
 | `app/services/tools/`（`definitions.py`、`user_tools.py`、`environments.py`、`resources.py`） | `definitions.py` 定义纯 Tool 命名、Schema、依赖规范与定义校验契约；`user_tools.py` 负责授权与运行快照，`resources.py` 管理容器输出限额与工作区资源生命周期，`environments.py` 负责依赖准备与缓存校验。 |
 | `app/services/tools/script_sandbox.py`、`app/services/mcp/tools.py`、`mcp/stdio.py` | 在 Docker 中执行脚本；通过标准 HTTP 或容器 stdio 发现和调用 MCP 工具，按会话缓存工具目录并在 `list_changed` 时失效，统一处理协议与结果限额。 |
 | `app/services/mcp/`（`access.py`、`connections.py`、`policy.py`）与 `sessions/approval.py` | `mcp/access.py` 提供连接有效性、授权与撤权校验唯一入口；管理 MCP 连接（含 `stateful` 标记）、固定执行配置与凭据，并计算分层审批、会话放行与按单工具核查的 `is_session_tool_allowed`。 |
-| `app/services/knowledge/`（`service.py`、`jobs.py`、`parser.py`、`backend.py`）与 `providers/embedding_adapter.py` | 知识库授权、完整索引代、检索审计、可恢复后台解析/原子发布、文档结构解析、原生全文/向量后端与独立嵌入适配；`knowledge/{pdf,html,tables,sources}` 仅限领域包内部调用。 |
 | `ypoint_cli` | `yp` 命令实现；开发启动、部署初始化、Compose 转发与部署检查。入口与参数见[统一 CLI](cli.md)。 |
 | `app/services/mcp/`（`tool_search.py`、`sessions.py`、`results.py`） | 在固定授权集合内搜索并加载 Schema；按单次归属更新与 `stateful` 标记管理 Run 内协议会话与大结果私有快照。 |
-| `app/core/enums/` | 跨模块业务类型、状态、角色、可见性和策略的按领域分文件枚举（`common`、`artifact`、`memory`、`knowledge`、`mcp`、`model`、`run`、`skill`、`tool`、`workspace`）。 |
+| `app/core/enums/` | 跨模块业务类型、状态、角色、可见性和策略的按领域分文件枚举（`common`、`artifact`、`mcp`、`model`、`run`、`skill`、`tool`、`workspace`）。 |
 | `app/core/settings.py`、`app/core/credentials.py` | 按领域划分的不可变冻结配置快照（`AppSettings` 及其子域配置）与凭据加解密基础原语，由上层装配入口注入 `app/services/`。 |
 | `app/models`、`app/db`、`migrations/versions` | 业务表、数据库连接及 Alembic 迁移。 |
 

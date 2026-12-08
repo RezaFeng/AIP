@@ -2,7 +2,7 @@
 
 [文档总览](README.md) · [工作区对话](ag-ui.md#工作区指定-agent-对话) · [运行与追踪](runs-and-sessions.md#执行历史与-execution-trace)
 
-Workflow 将可重复的任务保存为固定顺序的 Agent 步骤。例如，可以让第一个 Agent 从知识库提取数据，由第二个 Agent 根据前序交付核对差异并出具报告。
+Workflow 将可重复的任务保存为固定顺序的 Agent 步骤。例如，可以让第一个 Agent 汇总上游数据，由第二个 Agent 根据前序交付核对差异并出具报告。
 
 ## 创建、发布与运行
 

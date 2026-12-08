@@ -22,7 +22,7 @@ Web 使用同源登录并携带 `X-YP-Browser: 1`。访问令牌有效期 15 分
 
 1. `POST /api/v1/providers` 创建连接；`POST /api/v1/providers/{provider_id}/test` 检查发现能力，`GET /api/v1/providers/{provider_id}/available-models` 读取候选模型。供应商不提供模型列表时可手动录入外部 ID。
 2. `POST /api/v1/models/import` 批量导入，或 `POST /api/v1/models` 单独创建；导入请求最多 100 个模型。
-3. `POST /api/v1/models/{model_id}/test` 测试最小文本调用；`POST /api/v1/models/{model_id}/capabilities/test` 逐项验证 `text`、`streaming`、`tools`、`structured_output`、`vision` 或 `reasoning_summary`。探测可能产生上游费用。页面也可通过「验证能力 → 一键验证已声明能力」确认后依次调用现有接口，展示逐项结果并支持停止后续验证；嵌入能力使用独立的 `embedding-test` 接口，详见[模型与供应商页面](web-model-catalog-page.md#一键验证已声明能力)。
+3. `POST /api/v1/models/{model_id}/test` 测试最小文本调用；`POST /api/v1/models/{model_id}/capabilities/test` 逐项验证 `text`、`streaming`、`tools`、`structured_output`、`vision` 或 `reasoning_summary`。探测可能产生上游费用。页面也可通过「验证能力 → 一键验证已声明能力」确认后依次调用现有接口，展示逐项结果并支持停止后续验证，详见[模型与供应商页面](web-model-catalog-page.md#一键验证已声明能力)。
 
 能力验证每项最多请求 1024 个输出 Token，为推理与最终答案共用的输出预算留出空间；最小文本连通测试仍使用较小预算。上游明确返回 `length`、`max_tokens` 等截断终态，或 Responses 返回 `incomplete` 且原因为 `max_output_tokens` 时，验证结果为 `output_limit`（输出预算耗尽、暂无法判定），保留已有的该项验证，不把未验证能力标为通过，也不因预算耗尽自动追加请求。其他失败继续按原有单项规则更新验证结果。验证调用的实际费用取决于上游生成用量。
 

@@ -32,7 +32,7 @@ cd /srv/y-point
 
 ## 2. 一键部署
 
-以下部署、协议切换及更新示例均包含 `--sandbox`，用于运行 Python/Bash Tool 和 Skill 受管脚本。它会让受信任的 API/worker 管理宿主 Docker，适用于自己控制的本机或单机环境；正式多租户执行的隔离要求见[沙箱说明](#可选本机脚本沙箱)。只需要聊天、知识库和内置文件生成时，可按该节明确选择无沙箱部署。
+以下部署、协议切换及更新示例均包含 `--sandbox`，用于运行 Python/Bash Tool 和 Skill 受管脚本。它会让受信任的 API/worker 管理宿主 Docker，适用于自己控制的本机或单机环境；正式多租户执行的隔离要求见[沙箱说明](#可选本机脚本沙箱)。只需要聊天和内置文件生成时，可按该节明确选择无沙箱部署。
 
 ### 本机 Docker 模拟生产
 
@@ -101,7 +101,7 @@ python3 -m ypoint_cli deploy --sandbox
 仅运行基础功能时，可以明确选择：
 
 ```bash
-# 仅聊天、知识库、内置文件生成等功能；不包含自定义脚本执行。
+# 仅聊天、内置文件生成等功能；不包含自定义脚本执行。
 python3 -m ypoint_cli deploy --create-admin admin
 ```
 

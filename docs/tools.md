@@ -434,7 +434,7 @@ AG-UI `resume.payload` 的项目扩展：
 
 ### 工具上下文预算
 
-Agent 的 Tool 关联不再按 16 个封顶；远端发现数量限制、Skill/知识库关联限制和模型单次输入窗口仍分别生效。17 个小工具可以正常使用，一个巨大的 Schema 也可能超过窗口。默认 `static` 模式向模型提供当前 Run 获准使用的完整静态集合；配置 `MCP_TOOL_SCHEMA_MODE=dynamic` 后，仅在本轮固定授权集合内搜索并按需加载 Schema，详见[工具搜索与按需 Schema](#mcp-工具搜索与按需-schema)。
+Agent 的 Tool 关联不再按 16 个封顶；远端发现数量限制、Skill 关联限制和模型单次输入窗口仍分别生效。17 个小工具可以正常使用，一个巨大的 Schema 也可能超过窗口。默认 `static` 模式向模型提供当前 Run 获准使用的完整静态集合；配置 `MCP_TOOL_SCHEMA_MODE=dynamic` 后，仅在本轮固定授权集合内搜索并按需加载 Schema，详见[工具搜索与按需 Schema](#mcp-工具搜索与按需-schema)。
 
 `context_budget` 随 `GET /api/v1/runs/{run_id}` 返回；会话历史的轮次 `metrics` 同时包含最后一次估算。前端可展开“上下文估算”，查看系统提示、工具 Schema、历史及工具结果、当前输入、参考附件、图片预留的近似 Token 和字节分解，以及输出预留、有效输入上限和超限建议。只保存数值，不保存请求正文或 Schema 内容；组件分解不包含共同消息封装，不能简单当作精确分词结果求和或用于计费。
 
@@ -478,7 +478,7 @@ GET /api/v1/artifacts/{artifact_id}/result-page?expected_sha256=<sha256>&offset=
 
 ## MCP 工具搜索与按需 Schema
 
-默认 `MCP_TOOL_SCHEMA_MODE=static`，保留每次向模型绑定本轮全部有效工具 Schema 的行为。工具较多时，维护者可在 API/Worker 的一致配置中设为 `dynamic`。此设置只改变模型接收哪些参数声明；Agent 关联、RunTool 固定版本、当前用户授权、凭据借用、审批和实际执行入口沿用原规则。内置系统工具（目录唯一数据源见 [builtin_tool_catalog.py](../app/services/builtin_tool_catalog.py)）与知识库工具仍按原方式绑定；当已绑定用户 Tool 超过 10 个时，脚本工具亦与 MCP 工具一并按需延迟加载。
+默认 `MCP_TOOL_SCHEMA_MODE=static`，保留每次向模型绑定本轮全部有效工具 Schema 的行为。工具较多时，维护者可在 API/Worker 的一致配置中设为 `dynamic`。此设置只改变模型接收哪些参数声明；Agent 关联、RunTool 固定版本、当前用户授权、凭据借用、审批和实际执行入口沿用原规则。内置系统工具（目录唯一数据源见 [builtin_catalog.py](../app/services/tools/builtin_catalog.py)）仍按原方式绑定；当已绑定用户 Tool 超过 10 个时，脚本工具亦与 MCP 工具一并按需延迟加载。
 
 动态模式存在延迟加载工具时提供平台工具 `tool_search`。模型调用 `tool_search(query, limit=5, offset=0)`，搜索本轮已解析且仍有权限的 MCP/脚本 Tool 集合；不扫描全站工具、不调用远端发现、不连接未关联的连接，也不执行业务操作。
 

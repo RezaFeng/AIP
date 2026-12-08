@@ -6,7 +6,7 @@
 
 **可自行部署的 AI Agent 运行平台，覆盖 Agent 配置、调试、多方协作和执行追踪。**
 
-Y-Point 提供 React 工作台和 FastAPI 服务端。开发者可在 Agent Studio 配置模型、知识库、Skill、Tool 和运行预算，在 Playground 调试多轮会话与工具调用，将可重复的任务发布为 Workflow。独立 Worker 执行任务，浏览器通过 AG-UI 1.0 和 SSE 展示公开执行过程、恢复会话及处理审批。执行历史可追踪到单次 Run 及其模型调用。
+Y-Point 提供 React 工作台和 FastAPI 服务端。开发者可在 Agent Studio 配置模型、Skill、Tool 和运行预算，在 Playground 调试多轮会话与工具调用，将可重复的任务发布为 Workflow。独立 Worker 执行任务，浏览器通过 AG-UI 1.0 和 SSE 展示公开执行过程、恢复会话及处理审批。执行历史可追踪到单次 Run 及其模型调用。
 
 [快速开始](#快速开始) · [文档](docs/README.md) · [部署手册](docs/deployment-guide.md) · [参与贡献](CONTRIBUTING.md) · [MIT 许可证](LICENSE)
 
@@ -15,13 +15,12 @@ Y-Point 提供 React 工作台和 FastAPI 服务端。开发者可在 Agent Stud
 | 能力 | 说明 |
 | --- | --- |
 | 多模型接入 | 支持 OpenAI、兼容 OpenAI 协议的服务、Anthropic、Ollama、Azure OpenAI、Gemini 和 Bedrock，提供模型发现、能力验证及用量记录。 |
-| Agent Studio 与 Playground | Agent 目录默认显示卡片，支持表格视图和指定用户共享。Studio 分区管理提示词、模型、工具、知识库和预算，并提供个人记忆入口。Playground 可选择本人或获共享的 Agent，进入会话查看流式响应、审批、执行阶段和文件。会话可切换模型。 |
+| Agent Studio 与 Playground | Agent 目录默认显示卡片，支持表格视图和指定用户共享。Studio 分区管理提示词、模型、工具和预算。Playground 可选择本人或获共享的 Agent，进入会话查看流式响应、审批、执行阶段和文件。会话可切换模型。 |
 | 工作区对话 | 支持自动匹配、指定 Agent 和多方协作。自动匹配可回退到普通模型对话。多方任务可交接已授权的前序答复和文件，并查看带来源的汇总或各成员交付。 |
 | Workflow | 手动配置 1～20 个串行 Agent 步骤，保存草稿并发布。运行时固定发布版本，按请求 ID 防止重复派发，并在工作区对话中查看步骤与交付。 |
-| 知识库与可追溯检索 | 处理文本、Office、PDF、HTML 和配置文件，支持本地 OCR、关键词与向量混合检索，区分原文证据与模型解释。 |
 | Skill 与报告模板 | 管理可版本固定的 Skill 文件包、参考资料和脚本；通过 DOCX 模板与字段契约交付报告。 |
 | Tool 与 MCP | 运行沙箱中的 Python/Bash Tool，或接入 Streamable HTTP 和受控 stdio MCP 服务。支持按连接授权工具子集、固定版本、调用预检、审批、按需加载工具 Schema 和大结果私有留存。 |
-| 个人记忆与文件交付 | 按适用范围使用及管理个人记忆。会话支持上传附件、授权读取历史文件、预览和下载生成产物。 |
+| 文件交付 | 会话支持上传附件、授权读取历史文件、预览和下载生成产物。 |
 | 概览与执行追踪 | 概览展示 Agent 和选定会话的活动。Execution Trace 展示 Run 状态、耗时、已报告 Token、公开事件、工具调用及脱敏的模型请求尝试。管理员另可查看平台执行统计、历史和 Worker 队列状态。 |
 
 功能与使用边界见 [架构与业务概览](docs/architecture.md)、[Workflow](docs/workflows.md) 和 [会话与运行](docs/runs-and-sessions.md)。
@@ -48,14 +47,14 @@ python3 -m ypoint_cli deploy --sandbox --create-admin admin
 
 三种入口调用同一套 CLI 实现，后续的子命令与参数一致。例如，显式使用 HTTP 部署可执行 `uv run yp deploy --sandbox --http`，也可换用 `yp deploy --sandbox --http` 或 `python3 -m ypoint_cli deploy --sandbox --http`。
 
-**`--sandbox` 是脚本工具和 MCP stdio 容器执行的必要参数**：它为 API/worker 接入宿主 Docker，用于脚本依赖准备、试运行及正式执行；只部署聊天、知识库和内置文件生成时可省略，Python/Bash Tool、Skill 受管脚本与 MCP stdio 将不可用。此方式适用于受信任的本机或单机环境，正式多租户隔离要求见[沙箱部署说明](docs/deployment-guide.md#可选本机脚本沙箱)。
+**`--sandbox` 是脚本工具和 MCP stdio 容器执行的必要参数**：它为 API/worker 接入宿主 Docker，用于脚本依赖准备、试运行及正式执行；只部署聊天和内置文件生成时可省略，Python/Bash Tool、Skill 受管脚本与 MCP stdio 将不可用。此方式适用于受信任的本机或单机环境，正式多租户隔离要求见[沙箱部署说明](docs/deployment-guide.md#可选本机脚本沙箱)。
 
 启动后打开 **http://127.0.0.1:18080**，使用刚创建的管理员账号登录。密码在终端中输入，不作为命令参数传递。新部署默认 HTTP，不需要证书；已有部署保留原协议和配置。
 
 首次登录后：
 
 1. 在模型管理中创建供应商连接，录入或发现模型，并验证所需能力。
-2. 在 Agent Studio 创建 Agent，选择可用模型，按需关联知识库、Skill、Tool 或 MCP 连接。
+2. 在 Agent Studio 创建 Agent，选择可用模型，按需关联 Skill、Tool 或 MCP 连接。
 3. 在 Playground 选择 Agent 并创建会话，发送消息或上传资料，从对话过程或执行历史打开 Run 详情。
 4. 在工作区对话尝试自动匹配或多方协作。需要重复执行固定分工时，从 Workflow 目录创建、发布并运行。
 
@@ -113,7 +112,7 @@ flowchart LR
     API <--> DB[("业务数据库 · 队列、会话、Workflow、Run 与事件")]
     Worker["独立 Worker · 领取任务、执行 Agent、构建索引"] <--> DB
     Worker --> Models["模型供应商 / 本地模型"]
-    Worker --> Tools["Tool 沙箱 / MCP / Skill / 知识检索"]
+    Worker --> Tools["Tool 沙箱 / MCP / Skill"]
     Worker <--> Checkpoints[("LangGraph 检查点")]
     API --> Files[("私有文件存储")]
     Worker --> Files
@@ -137,7 +136,7 @@ API 校验身份和资源权限，并在业务数据库中保存请求、排队�
 | 配置与模型 | [运行限额与参数](docs/configuration.md) · [认证、授权与模型](docs/authentication-and-models.md) |
 | 对话与文件 | [Run、会话与恢复](docs/runs-and-sessions.md) · [AG-UI 与处理过程](docs/ag-ui.md) · [文件存储与附件](docs/artifacts.md) |
 | Agent 调试与编排 | [Agent Studio](docs/web-agent-page.md) · [Playground 与会话工作台](docs/web-sessions-page.md) · [Workflow](docs/workflows.md) |
-| 扩展助手能力 | [Skill 与报告模板](docs/skills.md) · [Tool、沙箱与 MCP](docs/tools.md) · [知识库与检索](docs/knowledge-base.md) |
+| 扩展助手能力 | [Skill 与报告模板](docs/skills.md) · [Tool、沙箱与 MCP](docs/tools.md) |
 | 开发与验证 | [架构与模块](docs/architecture.md) · [数据库与测试](docs/testing.md) · [贡献指南](CONTRIBUTING.md) |
 
 对话提交、审批恢复与公开历史统一使用 AG-UI；当前入口、Run 查询与控制接口及兼容规则见[接口兼容边界](docs/ag-ui.md#接口兼容边界)。

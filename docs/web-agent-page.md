@@ -2,7 +2,7 @@
 
 Agent 目录包括「我的 Agent / 共享给我」、筛选、卡片和表格切换、详情抽屉、删除与指定用户授权。默认显示卡片视图。共享视图使用服务端安全摘要。卡片、表格和详情均可进入[会话页](web-sessions-page.md)。
 
-创建和编辑分别进入 `/agents/new` 和 `/agents/{agentId}/studio`。Agent Studio 将基本信息、模型、系统指令、Tools、MCP Servers、Skills、知识库、记忆和运行设置分区。记忆分区说明适用范围并指向账户配置。保存会校验各分区，遇到版本冲突可对比本地与服务端配置。已有 Agent 可从 Studio 进入调试。
+创建和编辑分别进入 `/agents/new` 和 `/agents/{agentId}/studio`。Agent Studio 将基本信息、模型、系统指令、Tools、MCP Servers、Skills 和运行设置分区。保存会校验各分区，遇到版本冲突可对比本地与服务端配置。已有 Agent 可从 Studio 进入调试。
 
 ## 接口交接
 

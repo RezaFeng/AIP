@@ -35,14 +35,14 @@ flowchart LR
   - 第一级（零模型调用观测遮蔽）：估算输入超过工作预算的 `55%` 时，保留最近 `6` 条工具返回与对应调用参数原文，将更早超过 `1200` 字符的 `ToolMessage` 与 `AIMessage.tool_calls` 中超过 `2000` 字符的长参数折叠为指向 `/workspace` 或 `read_tool_result` 的紧凑占位指针。
   - 第二级（结构化前缀摘要）：遮蔽后仍超过工作预算的 `85%` 时，将早期对话前缀压缩为结构化摘要存入 `HarnessState["summary"]`。
 - **Skill 与防护状态持久化**：`load_skill` 激活的工具约束持久化于 `HarnessState["active_skill_state"]`，连续无产出 `execute_python` 计数持久化于 `HarnessState["consecutive_noop_code_calls"]`；Skill 文件包资产直接从不可变 `RunSkill` 快照读取。
-- **源码索引**：`app/services/runtime/context_engine.py`、`app/services/runtime/context_budget.py`、`app/services/mcp/tool_search.py`、`app/services/memory/retrieval.py`。
+- **源码索引**：`app/services/runtime/context_engine.py`、`app/services/runtime/context_budget.py`、`app/services/mcp/tool_search.py`。
 
 ## 3. 控制面与数据面分层调度
 
 - **控制面工具集合**：`update_task_list`、`tool_search`、`search_skills`、`load_skill`。
   - 始终在 `control_step` 执行，不获取 `tool_call_semaphore`，不扣减 `tool_call_count` 业务工具配额。
   - 当模型在同一条 `AIMessage` 中并行发起 `update_task_list` 与需要人工审批的 MCP 工具时，`control_step` 先完成任务清单持久化与 SSE `y-point.tasks` 推送，随后进入 `action_step` 触发审批挂起。
-- **数据面工具集合**：`ask_user`、`delegate_to_agent`、`write_workspace_file`、`edit_workspace_file`、`read_workspace_file`、`list_workspace_files`、`publish_workspace_file`、`delete_session_file`、`list_session_files`、`read_session_file`、`read_tool_result`、`execute_python`、`execute_bash`、`run_skill_script`、`render_skill_document`、知识库与记忆检索工具、用户脚本工具与 `RunMcpTool`。
+- **数据面工具集合**：`ask_user`、`delegate_to_agent`、`write_workspace_file`、`edit_workspace_file`、`read_workspace_file`、`list_workspace_files`、`publish_workspace_file`、`delete_session_file`、`list_session_files`、`read_session_file`、`read_tool_result`、`execute_python`、`execute_bash`、`run_skill_script`、`render_skill_document`、用户脚本工具与 `RunMcpTool`。
   - 同拍内通过预检与审批门控的独立工具调用通过 `asyncio.gather` 在 `tool_call_semaphore` 限流下并发执行，并按原始 `ai_msg.tool_calls` 确定性顺序归并 `ToolMessage`。
   - 会话已放行工具集合以不可变 `frozenset[str]` 在 `action_step` 单点加载，不再跨层共享可变 `set`。
   - 审批拒绝匹配统一使用 `call_id` 与紧凑 JSON（`separators=(",", ":")`）的 `arguments_hash`（见 `app/services/runtime/approval_policy.py` 与 `app/services/runtime/interrupts.py`）。

@@ -10,7 +10,7 @@ flowchart TD
     API --> DB[(业务 Run、公开事件、最终消息)]
     Worker[独立 Worker] <--> DB
     Worker --> Runtime[DeepAgents / LangGraph]
-    Runtime --> Capabilities[模型 / Tools / Skills / 知识库]
+    Runtime --> Capabilities[模型 / Tools / Skills]
     DB --> Adapter[AG-UI 确定性投影]
     Adapter --> SSE[标准 POST 流 / 可恢复 GET 观察流]
     SSE --> UI
@@ -161,7 +161,7 @@ GET 观察流可以跨越多次审批 attempt。它还有两个命名 SSE 通知
 | 任务进度 | `ACTIVITY_SNAPSHOT(activityType=y-point.tasks)`，使用固定 `messageId` 覆盖最新清单并由终态一致性收敛；规范与实现见 `app/schemas/task_list.py`、`app/services/task_list.py` 与 `web/src/components/RunTaskList.tsx`。 |
 | 外部写结果未知 | 显示“结果未确认”，不伪装成功或提供自动重放。取消中的在途工具也不合成成功结果。 |
 | Skill | 根据固定资源和脚本关联标记“已加载技能说明 / 已读取技能资料 / 技能脚本已完成”，显示固定版本；不声称整个 Skill 已完成。 |
-| 知识库与 MCP | 工具类型由授权执行元数据确认；知识库来源仍走现有授权证据入口，工具卡片不复制原始检索内容。 |
+| MCP 与工具调用 | 工具类型由授权执行元数据确认；工具卡片不复制原始敏感结果内容。 |
 | 文件 | 运行内发布使用 `y-point.artifact.available`；下载、预览、查看详情始终重新授权。 |
 | 用量 | `y-point.run.metrics` 是明确标注业务 Run 范围的累计公开计数。当前不发送可能混入前次审批 attempt 用量的标准终态 usage。 |
 

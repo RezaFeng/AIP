@@ -30,8 +30,6 @@
 | [文件存储与附件](artifacts.md) | 上传与下载、存储后端、授权、保留期限和开发环境清理。 |
 | [Skill 文件包与报告模板](skills.md) | 草稿与发布、文件包、脚本、固定版本、DOCX 模板及字段契约。 |
 | [Tool、脚本沙箱与 MCP](tools.md) | Tool 生命周期、依赖准备、执行链、离线 wheel、授权和治理。 |
-| [知识库与检索](knowledge-base.md) | 文档格式、PDF/OCR、索引发布、混合检索、引用、删除与恢复。 |
-| [个人记忆](personal-memory.md) | 手动管理、适用范围、开关、更正历史与彻底清除。 |
 
 各主题保留接口路径、示例、状态与错误边界。在线 OpenAPI 需要启动开发 API 后访问 `/docs`；生产配置默认关闭接口文档。
 
@@ -46,11 +44,10 @@
 | [部署架构与配置参考](deployment.md) | 进程、环境、沙箱权限、日志、迁移、升级、备份与剩余边界。 |
 | [运行时契约](m3-runtime-contract.md) | Run 执行、持久化、实时流及恢复约定。 |
 | [Tool 治理契约](m5-governance-contract.md) | 权限、审批、外部写、并发与资源治理。 |
-| [知识库契约](m6-knowledge-contract.md) | 知识索引、检索与 Agent 接入约定。 |
 
 ## 前端实现参考
 
-- [Agent 目录与 Studio](web-agent-page.md)、[供应商与模型管理](web-model-catalog-page.md)、[Playground 与会话工作台](web-sessions-page.md)、[知识库页面](web-knowledge-page.md)。
+- [Agent 目录与 Studio](web-agent-page.md)、[供应商与模型管理](web-model-catalog-page.md)、[Playground 与会话工作台](web-sessions-page.md)。
 - [设计简报](web-design-brief.md)、[布局规范](web-layout-spec.md)、[组件约定](web-component-guidelines.md)。
 
 ## 设计与调研

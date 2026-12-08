@@ -2,7 +2,7 @@
 
 首次部署和一键脚本操作见 **[部署手册](deployment-guide.md)**；本文说明文件职责、配置和设计边界。逐步学习提要见 [Docker 部署逐步讲解](deployment-walkthrough.md#部署文件与执行过程)。
 
-本方案把前端 Nginx、API、worker、PostgreSQL、Redis 拆成独立服务，用同一套 Compose 在单机交付。前后端独立构建与升级，首次部署可以放在同一台机器；不把 Vite、API、worker 塞进一个容器。默认 PostgreSQL 16 同时保存业务表和独立的 LangGraph 检查点表，原始文件及工具目录单独持久化。当前向量后端为 exact，不要求安装 pgvector。默认部署启用 Redis 连接池并提供独立 Redis 服务；Run 队列、租约和 worker 心跳仍使用业务数据库，未改用 Redis/Celery，也不引入 supervisor。
+本方案把前端 Nginx、API、worker、PostgreSQL、Redis 拆成独立服务，用同一套 Compose 在单机交付。前后端独立构建与升级，首次部署可以放在同一台机器；不把 Vite、API、worker 塞进一个容器。默认 PostgreSQL 16 同时保存业务表和独立的 LangGraph 检查点表，原始文件及工具目录单独持久化。默认部署启用 Redis 连接池并提供独立 Redis 服务；Run 队列、租约和 worker 心跳仍使用业务数据库，未改用 Redis/Celery，也不引入 supervisor。
 
 本文说明 Docker 部署拓扑、配置、升级与运维边界。使用入口见[部署手册](deployment-guide.md)，设计资料见 [Docker 部署调研](deployment-research.md)。
 
@@ -104,7 +104,7 @@ Linux socket 的 GID 与运行用户不同时，初始化可传 `--docker-gid <g
 
 **权限边界：**socket 访问能管理整个宿主 Docker，挂成只读、降低容器用户权限或限制自身 Linux capabilities 都不能把 Docker API 变成只读接口。该覆盖文件适用于用户控制的本机模拟环境；正式多租户/公网执行应先采用专用执行主机或专用 Docker 引擎及相应鉴权隔离。当前项目没有独立的远程沙箱管理服务，不能用增加一个普通 socket proxy 就宣称完成了强隔离。
 
-用户脚本容器沿用禁网、只读根、无 capabilities、非 root、资源上限与超时，不挂载 socket。脚本、依赖准备及受信任下载代理容器显式使用 `--log-driver=none`；有界输出仍通过 attach 管道交给既有业务审计，避免临时容器另写无界 daemon 日志。没有启用覆盖配置时，聊天、知识库等不依赖 Docker 的能力仍可使用；脚本试运行/依赖准备/正式执行不可用，资源核对可能报告 Docker 不可达。
+用户脚本容器沿用禁网、只读根、无 capabilities、非 root、资源上限与超时，不挂载 socket。脚本、依赖准备及受信任下载代理容器显式使用 `--log-driver=none`；有界输出仍通过 attach 管道交给既有业务审计，避免临时容器另写无界 daemon 日志。没有启用覆盖配置时，聊天等不依赖 Docker 的能力仍可使用；脚本试运行/依赖准备/正式执行不可用，资源核对可能报告 Docker 不可达。
 
 ## 环境与配置
 
@@ -209,7 +209,7 @@ python3 -m ypoint_cli compose -- up -d api worker
 | worker 日志与子进程标准流 | `WORKER_LOG_STDOUT=True`，含现有 Run ID/故障码；本地 `uv run yp dev`（或激活环境后的 `yp dev`、`make dev`）默认仍写原容量受控日志文件。 | Docker `local` 驱动轮转；不产生容器内 `.logs/worker.log`。 |
 | PostgreSQL 日志 | stderr，不启用数据库内部 logging collector，不开启 SQL 全语句日志。 | Docker `local` 驱动轮转。 |
 | Redis 日志 | stdout，仅服务启动、持久化与故障等运行信息；不启用 MONITOR 或命令明细日志。 | Docker `local` 驱动轮转。 |
-| 业务审计 | 认证/资源操作、Run 事件、模型调用、ToolInvocation 与知识检索记录保存在 PostgreSQL；请求 ID用于 HTTP 排查，Run ID用于执行链追踪。 | 随数据库备份和业务保留策略管理；不能用容器日志代替业务审计，也未宣称实现统一 request_id 到每张审计表的关联。 |
+| 业务审计 | 认证/资源操作、Run 事件、模型调用与 ToolInvocation 记录保存在 PostgreSQL；请求 ID用于 HTTP 排查，Run ID用于执行链追踪。 | 随数据库备份和业务保留策略管理；不能用容器日志代替业务审计，也未宣称实现统一 request_id 到每张审计表的关联。 |
 
 每容器默认 `max-size=20m`、`max-file=5`、压缩开启，按日志量约保留 100 MiB 的消息，而非保证保留固定天数或提供整个磁盘硬配额。修改阈值需重建容器；应用自行写其他文件不受该驱动约束。删除或重建容器后，旧容器日志不保证保留；正式跨发布追踪需先接入日志采集/远端聚合，临时诊断可在维护前导出所需范围日志到受限备份位置。Nginx 错误日志保留代理诊断，可能包含请求行；不要把凭据放进 URL。
 
