@@ -32,7 +32,7 @@ from app.services.runtime.event_stream import (
     run_event_channel,
     run_stream_key,
 )
-from app.services.runtime.executor import _stream_model_text
+from app.services.runtime.model_execution import stream_model_text
 from app.services.runtime.manager import (
     claim_run,
     complete_run,
@@ -92,7 +92,7 @@ def test_stream_buffer_coalesces_deltas_and_bounds_chunks(tmp_path: Path) -> Non
                     )
                     yield ("updates", {"model": {}})
 
-            await _stream_model_text(
+            await stream_model_text(
                 Runtime(),
                 {},
                 sessions,
@@ -147,7 +147,7 @@ def test_stream_buffer_flushes_live_without_pg_writes_and_persists_on_cancel(tmp
                     await asyncio.sleep(10)
 
             task = asyncio.create_task(
-                _stream_model_text(
+                stream_model_text(
                     SlowRuntime(),
                     {},
                     sessions,
@@ -209,7 +209,7 @@ def test_live_delta_to_pg_commit_projection_parity(tmp_path: Path) -> None:
                     yield ("updates", {"model": {}})
 
             task = asyncio.create_task(
-                _stream_model_text(
+                stream_model_text(
                     TwoChunkRuntime(),
                     {},
                     sessions,

@@ -139,7 +139,7 @@ def test_sweep_evicts_expired_entries_without_db_queries() -> None:
 @pytest.mark.parametrize("revoke_target", ["model", "provider"])
 def test_watch_run_cancels_when_model_or_provider_revoked(tmp_path: Path, revoke_target: str) -> None:
     """运行期间模型或供应商被停用或删除时，_watch_run 触发跨进程取消并停止执行任务。"""
-    from app.services.runtime.executor import _watch_run
+    from app.services.runtime.executor import watch_run
 
     async def exercise() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / f'watch_{revoke_target}.db'}")
@@ -160,7 +160,7 @@ def test_watch_run_cancels_when_model_or_provider_revoked(tmp_path: Path, revoke
                     (await db.get(ProviderConnection, 1)).is_deleted = 1
 
             worker_task = asyncio.create_task(asyncio.sleep(10))
-            await _watch_run(sessions, run.id, claimed.lease_token, worker_task, poll_seconds=0.01, lease_seconds=30)
+            await watch_run(sessions, run.id, claimed.lease_token, worker_task, poll_seconds=0.01, lease_seconds=30)
             with pytest.raises(asyncio.CancelledError):
                 await worker_task
             assert worker_task.cancelled()

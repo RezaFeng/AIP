@@ -20,7 +20,7 @@
 
 > 阅读附件中的 PPTX，总结为五页季度汇报，生成可下载的 .pptx，包含经营数据表格和每页演讲者备注。
 
-会话内中间草稿、大纲、结构化数据与图表素材通过 `write_workspace_file` 保存在持久化 `/workspace` 中，与用户交付列表分离；纯文本最终交付文件由零容器内置工具 `write_session_file` 直接写入（支持 `delete_session_file` 撤回待发布产物）；二进制文档（DOCX/PDF/XLSX/PPTX）与图表由 `execute_python` 沙箱写入 `/output` 或由 Skill 模板工具 `render_skill_document` 生成。详见 [Agent Harness 与多 Agent 运行时规范](agent-harness-spec-261207.md) 与 `app/services/sessions/files.py`。
+会话内中间草稿、大纲、结构化数据与图表素材通过 `write_workspace_file` / `edit_workspace_file` 保存在持久化 `/workspace` 中，与用户交付列表分离；任意 `/workspace` 或 `/output` 文件可通过 `publish_workspace_file`（支持 `delete_session_file` 撤回待发布产物）发布为可下载产物，二进制文档（DOCX/PDF/XLSX/PPTX）与图表亦可由 `execute_python` / `execute_bash` 写入 `/output` 或由 Skill 模板工具 `render_skill_document` 生成。详见 [Agent Harness 与多 Agent 运行时规范](agent-harness-spec-261208.md) 与 `app/services/sessions/files.py`。
 
 生成文件卡片的「预览」按页展示文字、表格行列和单独标记的演讲者备注。预览最多 20 个有可提取内容的可见页，共享 100000 字符预算，超出时提示截断；它是隔离的只读内容预览，图片、图表、动画与原始版式请下载后使用 PowerPoint 或兼容软件查看。预览和下载每次重新授权，不生成公开文件链接。
 

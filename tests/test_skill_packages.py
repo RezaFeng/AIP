@@ -615,10 +615,10 @@ def test_published_package_script_executes_in_real_sandbox_and_records_calls(tmp
                     AIMessage(content="固定包结果为42"),
                 ],
             )
-            import app.services.runtime.worker_tools as worker_tools
+            import app.services.runtime.tool_sources_managed as managed_tools
 
             runtime_results = []
-            sandbox = worker_tools.run_script
+            sandbox = managed_tools.run_script
 
             async def record_sandbox(*args, **kwargs):
                 """保持真实沙箱执行并记录本轮脚本结果，核对旧包资料仍为原值。"""
@@ -626,7 +626,7 @@ def test_published_package_script_executes_in_real_sandbox_and_records_calls(tmp
                 runtime_results.append(json.loads(response))
                 return response
 
-            monkeypatch.setattr(worker_tools, "run_script", record_sandbox)
+            monkeypatch.setattr(managed_tools, "run_script", record_sandbox)
             result = await execute_text_run(
                 sessions,
                 run.id,

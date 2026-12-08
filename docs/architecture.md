@@ -27,7 +27,7 @@ Agent 会话通过 AG-UI 提交。工作区的自动匹配、指定 Agent 与多
 
 核心业务闭环：用户通过 `POST /api/v1/agents/{agent_id}/ag-ui` 携带 `forwardedProps.expected_session_version` 仅提交新用户消息；省略版本或传 `null` 时须提交完整公开历史及新用户消息。业务事务保存输入、排队状态和首个事件，Worker 领取后按模型配置执行并持续写入事件。完成时最终消息、运行内生成文件与交付屏障同事务提交，协议投影再输出成功终态；工作台通过标准 POST 流展示过程，并从 `/ag-ui/threads/{session_id}` 同步公开历史及交付信息。失败历史保留最后模型片段为未完成正文；下一轮在安全条件满足时从已确认检查点或干净起点继续。上传文件正文留在私有存储，访问时重新校验所有权和有效期；Skill 文本包另存于业务数据库。
 
-当前使用说明见[文档总览](README.md)，Agent Harness 与多 Agent 编排规范见[Agent Harness 与多 Agent 运行时规范](agent-harness-spec-261207.md)。
+当前使用说明见[文档总览](README.md)，Agent Harness 与多 Agent 编排规范见[Agent Harness 与多 Agent 运行时规范](agent-harness-spec-261208.md)。
 
 ## 模块与数据边界
 

@@ -242,7 +242,9 @@ def test_community_skill_script_executes_without_ypoint_yaml_and_enforces_auth(t
                 assert (kwargs["package_dir"] / "references/factor.txt").read_text().strip() == "6"
                 return json.dumps({"answer": arguments["x"] * 6})
 
-            monkeypatch.setattr(worker_tools, "run_script", fake_run_script)
+            import app.services.runtime.tool_sources_managed as managed_tools
+
+            monkeypatch.setattr(managed_tools, "run_script", fake_run_script)
             model = SkillModel(
                 responses=[
                     AIMessage(
@@ -404,18 +406,18 @@ def test_allowed_tools_intersects_with_agent_authorized_tools(tmp_path: Path, mo
                 await snapshot_run_skills(db, run.id, 1, 1)
                 await snapshot_run_tools(db, run.id, 1, 1)
 
-            import app.services.tools.environments as tool_environments
+            import app.services.runtime.tool_sources_managed as managed_tools
             from app.services.tools.script_sandbox import ScriptEnvironment
 
-            async def fake_env(version):
+            async def fake_env(version, **_kwargs):
                 return ScriptEnvironment(version.environment_image, None)
 
-            monkeypatch.setattr(worker_tools, "require_script_environment", fake_env)
+            monkeypatch.setattr(managed_tools, "require_script_environment", fake_env)
 
             async def fake_run_script(language, source, arguments, timeout_seconds, **kwargs):
                 return '{"ok":true}'
 
-            monkeypatch.setattr(worker_tools, "run_script", fake_run_script)
+            monkeypatch.setattr(managed_tools, "run_script", fake_run_script)
 
             tool_feedback: list[ToolMessage] = []
             resolved_tool_names: list[set[str]] = []

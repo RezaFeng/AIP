@@ -161,7 +161,7 @@ def build_system_prompt(
     if config.system_prompt and config.system_prompt.strip():
         sections.append(config.system_prompt.strip())
     if config.has_knowledge_tool or config.knowledge_mode == KnowledgeAnswerMode.KNOWLEDGE_ONLY:
-        sections.append(knowledge_answer_rules(config.knowledge_mode, has_knowledge=config.has_knowledge_tool))
+        sections.append(knowledge_answer_rules(config.knowledge_mode, tool_available=config.has_knowledge_tool))
     for fragment in config.tool_prompt_fragments:
         cleaned = fragment.strip()
         if cleaned and cleaned not in sections:

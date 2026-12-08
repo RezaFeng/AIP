@@ -26,7 +26,7 @@ from app.models.run import AgentRunEvent
 from app.models.base import Base, shanghai_now
 from app.services.providers.model_stream import ReasoningChatOpenAI, public_reasoning_text
 from app.services.runtime.calls import load_run_calls
-from app.services.runtime.executor import _stream_model_text
+from app.services.runtime.model_execution import stream_model_text
 from app.services.runtime.manager import RunConflictError, append_reasoning_delta, append_text_delta, claim_run, complete_run, create_run, replay_events
 from app.services.runtime.presentation import load_run_presentation
 
@@ -130,7 +130,7 @@ def test_sdk_reasoning_stream_replay_and_metrics(tmp_path: Path, enabled: bool, 
                             ),
                         )
 
-                await _stream_model_text(Runtime(), {}, sessions, run.id, token, publish_reasoning=enabled)
+                await stream_model_text(Runtime(), {}, sessions, run.id, token, publish_reasoning=enabled)
             async with sessions.begin() as db:
                 await complete_run(db, run.id, token, checkpoint_id="checkpoint-fixture", final_text="最终回答")
             async with sessions() as db:

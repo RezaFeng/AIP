@@ -37,7 +37,7 @@ from app.services.artifacts.store import artifact_root, stage_generated_artifact
 from app.services.tools.builtin_catalog import list_builtin_tools
 from app.services.mcp.tool_search import MAX_LOADED_DEFERRED_TOOLS, merge_selection
 from app.services.runtime.calls import load_run_calls
-from app.services.runtime.executor import _resolve_prepared_tools
+from app.services.runtime.run_preparation import resolve_prepared_tools
 from app.services.runtime.manager import (
     append_tool_event,
     claim_run,
@@ -360,7 +360,7 @@ def test_cumulative_tool_search_merge_and_script_deferral(tmp_path: Path, monkey
                     db.add(RunTool(run_id=claimed.id, tool_id=500 + idx, tool_version=1, content_hash=digest, requires_approval=False))
                 await db.flush()
 
-                tools, _, deferred, _, extra = await _resolve_prepared_tools(
+                tools, _, deferred, _, extra = await resolve_prepared_tools(
                     db,
                     sessions,
                     claimed,

@@ -80,7 +80,7 @@ def test_build_system_prompt_keeps_static_prefix_invariant_across_knowledge_and_
 def test_dynamic_knowledge_scope_enters_untrusted_context_message_not_system_prompt(tmp_path: Path, monkeypatch) -> None:
     """授权知识库目录仅在首轮上下文作为不可信文档传入，保持系统提示与静态规则分离。"""
     sample_scope = '[{"knowledge_base_id":1,"name":"财务制度库","searchable":true,"document_name_examples":["报销规范.pdf"]}]'
-    monkeypatch.setattr("app.services.runtime.executor.load_knowledge_scope", lambda *_a, **_k: asyncio.sleep(0, result=sample_scope))
+    monkeypatch.setattr("app.services.runtime.run_preparation.load_knowledge_scope", lambda *_a, **_k: asyncio.sleep(0, result=sample_scope))
 
     async def exercise() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'caching.db'}")
