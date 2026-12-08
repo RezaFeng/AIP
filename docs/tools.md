@@ -91,11 +91,11 @@ sequenceDiagram
 | 阶段 | 核心代码 | 行为 |
 | --- | --- | --- |
 | 请求与授权 | [tools.py](../app/api/v1/tools.py)：`create_tool`、`update_tool`、`get_tool`；[security.py](../app/core/security.py)：`get_current_admin` | 开发前端 `/api/v1` 经 Vite 代理到 API。API 验证 Bearer、用户/登录会话及资源访问权；校验参数结构、Python 语法和依赖声明后，将 Tool 与版本分别写入 `yp_user_tool`、`yp_user_tool_version`。 |
-| 后台领取 | [run_worker.py](../app/cli/run_worker.py)：`_tool_environment_loop`；[tool_environments.py](../app/services/tool_environments.py)：`prepare_next_tool_environment` | 独立异步任务扫描当前版本的 `pending` 记录，通过条件更新领取，保存租约和尝试次数，避免重复领取；异常退出后的过期租约标为 `failed/worker_interrupted`，由所有者重试。 |
-| 缓存与安装 | `tool_environments.py`：`_build_environment`、`_package_network`、`_run_preparer` | 按依赖声明、实际镜像 ID、CPU 架构和系统识别缓存，校验完整后复用；新环境先下载兼容 wheel，再在禁网容器中按完整版本与 SHA-256 锁安装，发布安装文件清单及独立缓存目录。 |
-| 试运行验证 | `tools.py`：`test_tool`；`tool_environments.py`：`require_script_environment`、`_verify_environment` | 仅创建者可调用，先按 JSON Schema 校验参数，再确认环境状态、固定镜像 ID 格式、目录和文件摘要；执行成功后重新确认版本未变化，才写验证状态、启用状态和审计。 |
-| 沙箱与响应 | [script_sandbox.py](../app/services/script_sandbox.py)：`run_script` | 源码写入临时文件，Docker CLI 启动一次性容器，只读挂载源码和依赖目录；经标准输入传 JSON，检查退出码及标准输出 JSON，再返回序列化的结果字符串。 |
-| 正式对话 | [worker_tools.py](../app/services/worker_tools.py)：`make_worker_tool_resolver`；[run_executor.py](../app/services/run_executor.py)：`AuthorizedToolsMiddleware` | 模型触发 Tool 后，按实际对话用户复核 Run、租约、版本和权限，验证参数与环境，再复用 `run_script`；结果进入模型上下文，调用过程写脱敏事件和审计。 |
+| 后台领取 | [run_worker.py](../app/cli/run_worker.py)；[script_runner.py](../app/services/tools/sandbox/script_runner.py)：`pin_script_image` | 独立异步任务与受控预构建镜像白名单策略协同管理脚本环境记录，保存固定镜像标识与状态，避免运行期在业务容器内构建依赖。 |
+| 缓存与安装 | `script_runner.py`：`initial_environment_fields`、`environment_output` | 按受控镜像标识与版本记录复用已验证的脚本运行环境，不再在业务容器内动态安装依赖。 |
+| 试运行验证 | `tools.py`：`test_tool`；`script_runner.py`：`require_script_environment` | 仅创建者可调用，先按 JSON Schema 校验参数，再确认环境状态与固定镜像标识；执行成功后重新确认版本未变化，才写验证状态、启用状态和审计。 |
+| 沙箱与响应 | [script_runner.py](../app/services/tools/sandbox/script_runner.py)：`run_script` | 通过统一 `SandboxProvider` 在独立沙箱中执行脚本；经标准输入传 JSON，检查退出码及标准输出 JSON，再返回序列化的结果字符串。 |
+| 正式对话 | [tool_assembly.py](../app/services/harness/tool_assembly.py)：`make_worker_tool_resolver`；[tool_step.py](../app/services/harness/tool_step.py)：`HarnessToolPipeline` | 模型触发 Tool 后，按实际对话用户复核 Run、租约、版本和权限，验证参数与环境，再复用 `run_script`；结果进入模型上下文，调用过程写脱敏事件和审计。 |
 
 依赖环境由固定基础镜像中的 Python 解释器和独立安装目录组成。准备时，`pip download --only-binary=:all:` 获取直接及传递依赖，生成精确版本和 wheel 哈希锁；另一个禁网容器使用 `pip install --no-index --no-deps --ignore-installed --require-hashes --no-compile --target=/site` 安装。已安装文件发布到 `SCRIPT_DEPENDENCY_STORAGE_DIR/<environment_key>/`，版本记录保存依赖锁、镜像 ID 和文件清单。宽泛约束也会复用已有锁定缓存，需要不同版本时应修改约束；新版本不会覆盖旧版环境。
 
@@ -220,7 +220,7 @@ uv run python -m scripts.benchmark_script_sandbox --concurrency 8 --waves 3 --us
 
 ### 只读工具统一结果缓存与执行指标
 
-系统通过 `ToolSpec.cache_policy`（`ToolCachePolicy`，见 [tool_registry.py](../app/services/tool_registry.py)）与统一执行中间件流水线（[tool_result_cache.py](../app/services/tool_result_cache.py)、[tool_metrics.py](../app/services/tool_metrics.py)、[run_executor.py](../app/services/run_executor.py)）为所有 `ToolEffect.READ` 用户工具（独立脚本、Skill 绑定脚本及只读 MCP 工具）提供可选的短期 Redis 密文结果缓存与全量脱敏执行指标，写工具自动排除。
+系统通过 `ToolSpec.cache_policy`（`ToolCachePolicy`，见 [registry.py](../app/services/tools/registry.py)）与统一执行中间件流水线（[result_cache.py](../app/services/tools/result_cache.py)、[execution.py](../app/services/tools/execution.py)、[tool_step.py](../app/services/harness/tool_step.py)）为所有 `ToolEffect.READ` 用户工具（独立脚本、Skill 绑定脚本及只读 MCP 工具）提供可选的短期 Redis 密文结果缓存与全量脱敏执行指标，写工具自动排除。
 
 | 配置 | 用途 |
 | --- | --- |
@@ -464,7 +464,7 @@ MCP 结果使用以下三层预算。
 
 结果复用私有 Artifact 存储（本地或私有 S3）。只有 Run 所有者可以读取或下载。脚本快照还复核当前 Agent 授权和跨所有者脚本的公开状态。每 Run 的 MCP 和脚本共用默认 20 次留存名额，按累计发布数量计算。文件计入用户容量和数量配额，按 `ARTIFACT_RETENTION_DAYS` 到期清理。确认成功后即可私有发布并发出产物事件，即使后续回答失败，所有者仍可在有效授权和保留期内核实。并发发布用行锁和 Run 版本保护名额。
 
-模型工具 `read_tool_result(artifact_id, offset=0)` 只读取当前 Run 的已保存结果（服务端内部强制校验存储完整性与 SHA-256 摘要，详见 [tool_results.py](../app/services/tool_results.py)）。Run 取消后停止模型读取，已经发布的快照仍按用户权限和期限提供核实。用户界面通过以下接口逐段预览。
+模型工具 `read_tool_result(artifact_id, offset=0)` 只读取当前 Run 的已保存结果（服务端内部强制校验存储完整性与 SHA-256 摘要，详见 [tool_results.py](../app/services/tools/builtin/tool_results.py)）。Run 取消后停止模型读取，已经发布的快照仍按用户权限和期限提供核实。用户界面通过以下接口逐段预览。
 
 ```text
 GET /api/v1/artifacts/{artifact_id}/result-page?expected_sha256=<sha256>&offset=0
@@ -485,7 +485,7 @@ GET /api/v1/artifacts/{artifact_id}/result-page?expected_sha256=<sha256>&offset=
 - `query` 为 1—512 字符，可填用途关键词、显示名称、内部名称、远端函数名或完整模型调用标识；`*` 可列出本轮允许搜索的工具。排序采用本地名称/关键词和中文片段匹配，空白查询返回无匹配。
 - `limit` 为 1—10，默认 5；`offset` 为非负偏移，最大 100000，仅控制单次搜索页大小。
 - 搜索结果包含稳定模型标识、Tool ID、Run 固定工具版本、连接 ID（若适用）、远端函数名和有界用途摘要，不返回地址、凭据或完整参数 Schema。
-- 同轮连续或并行搜索通过 `merge_selection`（见 [mcp_tool_search.py](../app/services/mcp_tool_search.py)）按最近使用顺序累加去重并保留最近 20 个已加载工具；猜测尚未加载的调用标识只收到未执行反馈。
+- 同轮连续或并行搜索通过 `merge_selection`（见 [tool_search.py](../app/services/mcp/tool_search.py)）按最近使用顺序累加去重并保留最近 20 个已加载工具；猜测尚未加载的调用标识只收到未执行反馈。
 - 选择保存在图检查点中并绑定当前 Run ID，跨审批恢复会重新核对固定版本与权限，同一线程的新 Run 不自动继承上一轮选择；已拒绝工具不进入搜索结果或后续绑定。
 - 同名工具用 `user_tool_<id>_<name>` 区分；Skill `required_tools` 不因搜索而新增权限。
 

@@ -25,7 +25,7 @@
 1. 创建事务同时写入 Run、用户 Message 与序号为 1 的 `queued` Event；提交后 worker 才能发现任务。
    AG-UI 将协议 `runId` 映射为内部 `request_key=ag-ui:<runId>`，同一所有者的提交键有唯一约束；并发提交撞上约束时，API 回滚并按提交键重新核对输入与配置，完全一致才返回已有 Run，否则返回 409。无匹配提交键的其他约束失败不会被当作幂等成功。
 2. 领取事务写入租约、`running` 状态与事件。工具计数和 `tool_started` 同事务；工具结束单独写 `tool_completed` 或 `tool_failed`。取消或崩溃后允许只存在开始事件。
-3. LangGraph Checkpoint 保存完整运行时状态；业务库只记录对应的 `checkpoint_id`。中断（`tool_approval` / `user_question`）的检查点先持久化，再由 `app/services/run_interrupts.py` 经策略注册表写入 `RunInterrupt`（含 `graph_interrupt_id`）与 `interrupted` 状态。
+3. LangGraph Checkpoint 保存完整运行时状态；业务库只记录对应的 `checkpoint_id`。中断（`tool_approval` / `user_question`）的检查点先持久化，再由 `app/services/runs/interrupts.py` 经策略注册表写入 `RunInterrupt`（含 `graph_interrupt_id`）与 `interrupted` 状态。
 4. 完成事务同时写入最终 assistant Message、`completed` 状态与事件。检查点和业务库不能跨库原子提交；若检查点已完成而业务事务未提交，仅在归属标记匹配、`tool_count=0`、图无待执行步骤且末尾为非空最终回答时补偿。
 5. 检查点缺失、提前前进或审批摘要不匹配时停止继续执行，并记录脱敏 `checkpoint_mismatch`。若检查点归属同一会话已终结的失败 Run，且能证明该轮未调用工具或仅执行安全只读调用，下一轮可从最近确认点或首轮空起点分支，不重放失败轮次。Skill 文件读取与只读附件列表核对全部已计数开始事件，可保留 worker 中断后缺少结束事件的只读边界。用户 Tool 还须核对固定版本为 read、版本摘要一致、调用结束事件与审计状态和数量一致；未知结果、外部写入、缺失或矛盾审计均不放行。明确失败且该轮没有生成产物记录的 render_skill_document 可与这些只读调用一并放弃。检查点归属、所有者、Agent、会话、线程及时间顺序继续逐项核对，原 Run、事件与检查点保留，失败输入不自动带入新轮。
 
@@ -43,7 +43,7 @@
 
 - 模型和工具调用在开始前按有效租约计数。Token 与估算成本在上游响应后累计，单次请求可能超额。排队期限只约束 `queued`；人工审批默认无截止时间，等待期间不消耗 MCP 空闲或累计有效存活预算，资源数量配额与拥有者心跳继续生效。
 - 运行中取消先进入 `cancel_requested`，由 worker 取消协程后确认终态；阻塞的外部工具必须自行支持取消或受单次工具时限约束。若取消与超时终态竞争，执行器遇到版本冲突后有限次重读：已提交的取消请求优先被确认，已提交的超时终态不被后到取消改写；每次状态转换只追加一个连续序号的事件。
-- Tool Registry 声明启用条件、读写属性、恢复策略和是否审批；执行器统一计数并记录脱敏事件。会话及工作区文件统一通过 `list_session_files` 与分页 `read_session_file`（见 [session_files.py](../app/services/session_files.py)）只读访问，每次执行均核对租约、作用域、可见性与摘要。
+- Tool Registry 声明启用条件、读写属性、恢复策略和是否审批；执行器统一计数并记录脱敏事件。会话及工作区文件统一通过 `list_session_files` 与分页 `read_session_file`（见 [session_files.py](../app/services/tools/builtin/session_files.py)）只读访问，每次执行均核对租约、作用域、可见性与摘要。
 - 平台内置工具的 `ToolRegistry.register` 要求写操作经过审批，或采用暂存且幂等的交付方式。用户 MCP Tool 由固定版本工具链装配，普通写可使用 `manual` 并按有效审批策略执行一次；声明 `idempotent` 时另需逐版本契约验收。执行许可与恢复能力分别判断，结果未知不自动重放，检查点恢复不授予外部写操作的重试许可。
 - `RuntimeRunConfig` 固定本次 Run 的归属、线程、模型和工具名；`DeepAgentsRuntimeAdapter` 只负责图的创建、状态读取和事件流。平台执行器负责数据库事务、授权、取消、超时和恢复决策。
 

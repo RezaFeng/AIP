@@ -60,6 +60,7 @@ npm --prefix web run build
 
 | 变更范围 | 主要测试文件 |
 | --- | --- |
+| 服务域分层边界、Harness 运行时与任务清单 | `test_architecture_imports.py`、`test_harness_graph_runtime.py`、`test_task_list.py`、`test_opensandbox_architecture.py`、`test_worker_tools.py` |
 | MCP 连接、鉴权与同步 | `test_mcp_connections.py`、`test_mcp_auth_sync.py`、`test_tool_display_names.py` |
 | MCP 连接共享与固定版本 | `test_mcp_connection_sharing.py`、`test_agents.py`、`test_user_tools.py` |
 | MCP 审批与对话放行 | `test_mcp_policy.py`、`test_mcp_execution_policy.py`、`test_mcp_session_approval.py`、`test_mcp_approval_continue.py` |

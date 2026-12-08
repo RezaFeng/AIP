@@ -124,7 +124,7 @@ API 校验身份和资源权限，并在业务数据库中保存请求、排队�
 
 默认 Docker 部署使用 PostgreSQL，本地开发默认使用 SQLite，业务数据库也支持 MySQL。LangGraph 检查点独立配置，保存多轮执行状态。私有文件正文在本地目录或 S3，下载和预览逐次授权。默认 Docker 部署同时提供启用认证和持久化的 Redis，Run 队列由业务数据库维护。
 
-主要技术：Python 3.12+、FastAPI、SQLAlchemy / Alembic、DeepAgents / LangGraph、React、TypeScript、Ant Design、Vite。模块职责与数据边界见 [架构文档](docs/architecture.md)。
+主要技术：Python 3.12+、FastAPI、SQLAlchemy / Alembic、LangGraph、React、TypeScript、Ant Design、Vite。模块职责与数据边界见 [架构文档](docs/architecture.md)。
 
 ## 文档导航
 
