@@ -1,19 +1,15 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-11-13 10:11:53
-# @Author  : yangyuexiong
-# @File    : knowledge_slides.py
-
-"""按演示文稿清单读取 PPTX 正文、表格与备注，仅访问包内已有 XML。"""
-
+from dataclasses import dataclass, field
+from enum import StrEnum
 import io
 import posixpath
-import zipfile
+import unicodedata
 from xml.etree import ElementTree as ET
+import zipfile
 
-from app.core.enums.knowledge import KnowledgeContentRole, KnowledgeFailure, KnowledgeSourceKind
-from app.services.knowledge.formats import KnowledgeProcessingError, ParsedKnowledge, normalize_knowledge_text
-from app.services.knowledge.sources import MAX_SOURCE_NODES, SourceKnowledgeBuilder, source_table_text
-
+PPTX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+MAX_TEXT_CHARACTERS = 500000
+MAX_SOURCE_BYTES = 8192
+MAX_SOURCE_NODES = 20000
 PRESENTATION_NS = "http://schemas.openxmlformats.org/presentationml/2006/main"
 DRAWING_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
 RELATIONSHIP_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -24,27 +20,99 @@ NS = {
 EXCLUDED_PLACEHOLDERS = frozenset({"dt", "ftr", "hdr", "sldNum"})
 
 
+class SlideContentRole(StrEnum):
+    HEADING = "heading"
+    TEXT = "text"
+    TABLE = "table"
+    NOTES = "notes"
+
+
+@dataclass(frozen=True)
+class ParsedPptx:
+    text: str
+    blocks: list[dict]
+    metadata: dict = field(default_factory=dict)
+
+
+def _normalize_text(text: str) -> str:
+    text = unicodedata.normalize("NFC", text.replace("\r\n", "\n").replace("\r", "\n"))
+    return "\n".join((line.rstrip() for line in text.replace("\x00", "").splitlines())).strip()
+
+
+class _SlideBuilder:
+    def __init__(self) -> None:
+        self.parts: list[str] = []
+        self.blocks: list[dict] = []
+        self.offset = 0
+        self.metadata: dict = {
+            "format": "pptx",
+        }
+
+    def append(self, text: str, source: dict, *, heading: str | None = None, page: int | None = None) -> None:
+        text = _normalize_text(text)
+        if not text:
+            return
+        if len(text.encode()) > MAX_SOURCE_BYTES or len(self.blocks) >= 10000:
+            raise ValueError("PPTX 内容超过大小限制")
+        if self.parts:
+            self.parts.append("\n")
+            self.offset += 1
+        start = self.offset
+        self.offset += len(text)
+        if self.offset > MAX_TEXT_CHARACTERS:
+            raise ValueError("PPTX 内容超过字符限制")
+        self.parts.append(text)
+        self.blocks.append(
+            {
+                "start": start,
+                "end": self.offset,
+                "page": page,
+                "heading": heading[:512] if heading else None,
+                "source_locator": source,
+            },
+        )
+
+    def append_text(self, text: str, source: dict, *, heading: str | None = None, page: int | None = None) -> None:
+        text = _normalize_text(text)
+        for start in range(0, len(text), 2000):
+            self.append(text[start : start + 2000], dict(source), heading=heading, page=page)
+
+    def finish(self) -> ParsedPptx:
+        if not self.blocks:
+            raise ValueError("PPTX 没有可提取的文本")
+        self.metadata["block_count"] = len(self.blocks)
+        return ParsedPptx("".join(self.parts), self.blocks, self.metadata)
+
+
+def _table_row_text(table: int, row: int, values: list[str], headers: list[str] | None = None) -> str:
+    columns = []
+    for index, value in enumerate(values, 1):
+        label = f"列{index}"
+        if headers is not None and len(headers) == len(values) and headers[index - 1]:
+            label += f"（{headers[index - 1]}）"
+        columns.append(f"{label}={value or '[空单元格]'}")
+    return f"表{table}；行{row}；" + "；".join(columns)
+
+
 def _read_xml(archive: zipfile.ZipFile, name: str):
-    """在解析前拒绝 DTD/实体声明和非 UTF-8 XML，禁止包外资源解析。"""
     try:
         text = archive.read(name).decode("utf-8-sig")
         if "<!DOCTYPE" in text.upper() or "<!ENTITY" in text.upper():
-            raise KnowledgeProcessingError(KnowledgeFailure.INVALID_STRUCTURE)
+            raise ValueError("PPTX XML 结构无效")
         root = ET.fromstring(text)
         pending, count = [(root, 0)], 0
         while pending:
             node, depth = pending.pop()
             count += 1
             if count > MAX_SOURCE_NODES or depth > 48:
-                raise KnowledgeProcessingError(KnowledgeFailure.SIZE_LIMIT)
+                raise ValueError("PPTX XML 超过节点限制")
             pending.extend((child, depth + 1) for child in node)
         return root
     except (KeyError, UnicodeError, ET.ParseError):
-        raise KnowledgeProcessingError(KnowledgeFailure.INVALID_STRUCTURE) from None
+        raise ValueError("PPTX XML 结构无效") from None
 
 
 def _relationships(archive: zipfile.ZipFile, part: str) -> dict:
-    """解析内部部件关系，外部目标仅记录为不可读取，不发出网络请求。"""
     directory, filename = posixpath.split(part)
     relation_file = posixpath.join(directory, "_rels", filename + ".rels")
     if relation_file not in archive.namelist():
@@ -53,20 +121,19 @@ def _relationships(archive: zipfile.ZipFile, part: str) -> dict:
     for row in _read_xml(archive, relation_file):
         identity = row.get("Id")
         if not identity or identity in seen:
-            raise KnowledgeProcessingError(KnowledgeFailure.INVALID_STRUCTURE)
+            raise ValueError("PPTX 关系表无效")
         seen.add(identity)
         target = row.get("Target", "")
         if row.get("TargetMode") == "External":
             continue
         resolved = posixpath.normpath(target.lstrip("/") if target.startswith("/") else posixpath.join(directory, target))
         if not target or ":" in target or "\\" in target or resolved.startswith("../") or resolved not in archive.namelist():
-            raise KnowledgeProcessingError(KnowledgeFailure.INVALID_STRUCTURE)
+            raise ValueError("PPTX 关系目标无效")
         result[identity] = (row.get("Type", "").rsplit("/", 1)[-1], resolved)
     return result
 
 
 def _shape_text(shape) -> str:
-    """按段落保留文本运行及显式换行，不读取图表缓存或替代文本当作正文。"""
     parts = []
     for paragraph in shape.findall("./p:txBody/a:p", NS):
         line = []
@@ -76,22 +143,10 @@ def _shape_text(shape) -> str:
             elif item.tag == f"{{{DRAWING_NS}}}br":
                 line.append("\n")
         parts.append("".join(line))
-    return normalize_knowledge_text("\n".join(parts))
-
-
-def _shapes(tree):
-    """展开分组的对象顺序，不将位置顺序宣称为复杂版面的阅读顺序。"""
-    for shape in tree:
-        if _shape_identity(shape)[2]:
-            continue
-        if shape.tag == f"{{{PRESENTATION_NS}}}grpSp":
-            yield from _shapes(shape)
-        elif shape.tag in {f"{{{PRESENTATION_NS}}}sp", f"{{{PRESENTATION_NS}}}graphicFrame"}:
-            yield shape
+    return _normalize_text("\n".join(parts))
 
 
 def _shape_identity(shape) -> tuple[str, str | None, bool]:
-    """读取形状标识与占位符类型，隐藏对象不会进入正文或备注。"""
     identity = shape.find(".//p:cNvPr", NS)
     placeholder = shape.find(".//p:ph", NS)
     return (
@@ -101,8 +156,17 @@ def _shape_identity(shape) -> tuple[str, str | None, bool]:
     )
 
 
-def _slide_units(root, builder: SourceKnowledgeBuilder, page: int, title: str, *, notes: bool = False) -> None:
-    """正文与备注分别形成证据；表格按完整行保存，不猜测合并单元格含义。"""
+def _shapes(tree):
+    for shape in tree:
+        if _shape_identity(shape)[2]:
+            continue
+        if shape.tag == f"{{{PRESENTATION_NS}}}grpSp":
+            yield from _shapes(shape)
+        elif shape.tag in {f"{{{PRESENTATION_NS}}}sp", f"{{{PRESENTATION_NS}}}graphicFrame"}:
+            yield shape
+
+
+def _slide_units(root, builder: _SlideBuilder, page: int, title: str, *, notes: bool = False) -> None:
     tree = root.find("./p:cSld/p:spTree", NS)
     if tree is None:
         return
@@ -111,9 +175,9 @@ def _slide_units(root, builder: SourceKnowledgeBuilder, page: int, title: str, *
         identity, placeholder, hidden = _shape_identity(shape)
         if hidden or placeholder in EXCLUDED_PLACEHOLDERS or notes and placeholder == "sldImg":
             continue
-        role = KnowledgeContentRole.NOTES if notes else KnowledgeContentRole.HEADING if placeholder in {"title", "ctrTitle"} else KnowledgeContentRole.TEXT
+        role = SlideContentRole.NOTES if notes else SlideContentRole.HEADING if placeholder in {"title", "ctrTitle"} else SlideContentRole.TEXT
         source = {
-            "kind": KnowledgeSourceKind.SLIDE,
+            "kind": "slide",
             "format": "pptx",
             "slide": page,
             "slide_title": title,
@@ -128,14 +192,14 @@ def _slide_units(root, builder: SourceKnowledgeBuilder, page: int, title: str, *
             table_number += 1
             rows = table.findall("a:tr", NS)
             if len(rows) > 2000:
-                raise KnowledgeProcessingError(KnowledgeFailure.SIZE_LIMIT)
+                raise ValueError("PPTX 表格行数超过限制")
             properties = table.find("a:tblPr", NS)
             has_header = properties is not None and properties.get("firstRow") in {"1", "true"}
             headers = None
             for number, row in enumerate(rows, 1):
                 cells = row.findall("a:tc", NS)
                 if len(cells) > 128:
-                    raise KnowledgeProcessingError(KnowledgeFailure.SIZE_LIMIT)
+                    raise ValueError("PPTX 表格列数超过限制")
                 values = [
                     "\n".join("".join(item.text or "" for item in paragraph.findall(".//a:t", NS)) for paragraph in cell.findall(".//a:p", NS))
                     for cell in cells
@@ -144,7 +208,7 @@ def _slide_units(root, builder: SourceKnowledgeBuilder, page: int, title: str, *
                     continue
                 locator = {
                     **source,
-                    "role": KnowledgeContentRole.NOTES if notes else KnowledgeContentRole.TABLE,
+                    "role": SlideContentRole.NOTES if notes else SlideContentRole.TABLE,
                     "table": table_number,
                     "row": number,
                     "merged_cells": any(
@@ -157,36 +221,35 @@ def _slide_units(root, builder: SourceKnowledgeBuilder, page: int, title: str, *
                 }
                 if number == 1 and has_header and not locator["merged_cells"]:
                     headers = values
-                text = source_table_text(table_number, number, values, headers if number > 1 and not locator["merged_cells"] else None)
-                builder.append(text, locator, heading=f"第 {page} 页 · {title}" + (" · 演讲者备注" if notes else ""), page=page)
+                row_text = _table_row_text(table_number, number, values, headers if number > 1 and not locator["merged_cells"] else None)
+                builder.append(row_text, locator, heading=f"第 {page} 页 · {title}" + (" · 演讲者备注" if notes else ""), page=page)
 
 
-def parse_pptx_knowledge(content: bytes) -> ParsedKnowledge:
-    """按 sldIdLst 实际顺序读取可见幻灯片及关联备注，不执行宏或嵌入对象。"""
-    builder = SourceKnowledgeBuilder("pptx")
+def parse_pptx_slides(content: bytes) -> ParsedPptx:
+    builder = _SlideBuilder()
     hidden = notes_count = unsupported = 0
     try:
         with zipfile.ZipFile(io.BytesIO(content)) as archive:
             infos = archive.infolist()
             names = [item.filename for item in infos]
             if len(infos) > 1000 or len(set(names)) != len(names) or sum(item.file_size for item in infos) > 32 * 1024 * 1024:
-                raise KnowledgeProcessingError(KnowledgeFailure.SIZE_LIMIT)
+                raise ValueError("PPTX 文件大小超过限制")
             if any("vbaproject.bin" in name.casefold() or ".." in name.split("/") or "\\" in name or name.startswith("/") for name in names):
-                raise KnowledgeProcessingError(KnowledgeFailure.INVALID_STRUCTURE)
+                raise ValueError("PPTX 文件结构无效")
             presentation = "ppt/presentation.xml"
             slides = _read_xml(archive, presentation).findall("./p:sldIdLst/p:sldId", NS)
             if not slides:
-                raise KnowledgeProcessingError(KnowledgeFailure.INVALID_STRUCTURE)
+                raise ValueError("PPTX 缺少幻灯片内容")
             if len(slides) > 200:
-                raise KnowledgeProcessingError(KnowledgeFailure.SIZE_LIMIT)
+                raise ValueError("PPTX 幻灯片页数超过限制")
             relationships = _relationships(archive, presentation)
             for page, slide in enumerate(slides, 1):
                 relation = relationships.get(slide.get(f"{{{RELATIONSHIP_NS}}}id"))
                 if relation is None or relation[0] != "slide":
-                    raise KnowledgeProcessingError(KnowledgeFailure.INVALID_STRUCTURE)
+                    raise ValueError("PPTX 幻灯片引用无效")
                 root = _read_xml(archive, relation[1])
                 if root.tag != f"{{{PRESENTATION_NS}}}sld":
-                    raise KnowledgeProcessingError(KnowledgeFailure.INVALID_STRUCTURE)
+                    raise ValueError("PPTX 幻灯片结构无效")
                 if root.get("show", "1") in {"0", "false"}:
                     hidden += 1
                     continue
@@ -205,11 +268,11 @@ def parse_pptx_knowledge(content: bytes) -> ParsedKnowledge:
                         beginning = len(builder.blocks)
                         notes_root = _read_xml(archive, target)
                         if notes_root.tag != f"{{{PRESENTATION_NS}}}notes":
-                            raise KnowledgeProcessingError(KnowledgeFailure.INVALID_STRUCTURE)
+                            raise ValueError("PPTX 备注结构无效")
                         _slide_units(notes_root, builder, page, title or "未命名幻灯片", notes=True)
                         notes_count += len(builder.blocks) - beginning
     except (zipfile.BadZipFile, OSError, RuntimeError, EOFError):
-        raise KnowledgeProcessingError(KnowledgeFailure.PARSE_FAILED) from None
+        raise ValueError("PPTX 文件损坏或无法解析") from None
     builder.metadata.update(
         {
             "slide_count": len(slides),

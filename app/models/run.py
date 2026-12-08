@@ -6,7 +6,6 @@ from decimal import Decimal
 from sqlalchemy import BigInteger, Boolean, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.core.enums.knowledge import KnowledgeAnswerMode
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.run import InterruptKind, InterruptState
 from app.core.settings import RunRuntimeSettings
@@ -42,13 +41,6 @@ class AgentRun(CustomBaseModel):
     context_budget: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True, comment="最后模型请求的脱敏上下文预算分解")
     task_list: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True, comment="运行期动态任务清单最新快照")
     model_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="运行时模型 ID")
-    agent_knowledge_mode: Mapped[str] = mapped_column(
-        String(16),
-        nullable=False,
-        default=KnowledgeAnswerMode.AUTO,
-        server_default=KnowledgeAnswerMode.AUTO,
-        comment="提交时知识回答模式快照",
-    )
     agent_thinking_mode: Mapped[str] = mapped_column(
         String(16),
         nullable=False,

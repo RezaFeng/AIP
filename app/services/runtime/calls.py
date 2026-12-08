@@ -14,7 +14,6 @@ from app.core.enums.common import Visibility
 from app.core.enums.run import RunCallFailure, RunCallKind, RunCallStatus, RunEventType
 from app.models.run import AgentRun
 from app.models.run import AgentRunEvent
-from app.models.knowledge import KnowledgeBase, RunKnowledgeBase
 from app.models.mcp import RunMcpTool
 from app.models.skill import Skill, RunSkill
 from app.models.skill import SkillScript
@@ -24,7 +23,6 @@ from app.services.tools.definitions import model_tool_name, tool_display_name
 from app.schemas.ask_user import ASK_USER_TOOL_NAME
 from app.schemas.run import RunCallOut
 from app.schemas.task_list import TASK_LIST_TOOL_NAME
-from app.services.knowledge.service import knowledge_access
 from app.services.runtime.manager import TERMINAL_STATES
 from app.services.runtime.call_failures import call_failure_message, FAILURE_MESSAGES
 
@@ -54,25 +52,6 @@ async def load_run_calls(db: AsyncSession, owner_id: int, run_ids: list[str]) ->
             ),
         )
     ).all()
-    knowledge_runs = {event.run_id for event, _ in rows if event.tool_name in ("search_knowledge_base", "read_knowledge_context")}
-    knowledge_names: dict[str, list[str]] = {}
-    if knowledge_runs:
-        targets = (
-            await db.execute(
-                select(RunKnowledgeBase.run_id, KnowledgeBase.name)
-                .outerjoin(
-                    KnowledgeBase,
-                    and_(KnowledgeBase.id == RunKnowledgeBase.knowledge_base_id, knowledge_access(owner_id)),
-                )
-                .where(
-                    RunKnowledgeBase.run_id.in_(knowledge_runs),
-                    RunKnowledgeBase.index_id.is_not(None),
-                )
-                .order_by(RunKnowledgeBase.id),
-            )
-        ).all()
-        for run_id, name in targets:
-            knowledge_names.setdefault(run_id, []).append(name or "知识库（已不可用）")
     script_names = {}
     managed = (
         await db.execute(
@@ -113,11 +92,6 @@ async def load_run_calls(db: AsyncSession, owner_id: int, run_ids: list[str]) ->
             tool_name = event.tool_name or "未命名工具"
             if tool_name.startswith("skill:"):
                 kind, name = RunCallKind.SKILL, tool_name.removeprefix("skill:")
-            elif tool_name in ("search_knowledge_base", "read_knowledge_context"):
-                kind = RunCallKind.KNOWLEDGE
-                name = (event.details or {}).get("display_name") or "、".join(knowledge_names.get(event.run_id, [])) or "知识库检索"
-            elif tool_name == "search_personal_memory":
-                kind, name = RunCallKind.MEMORY, "个人记忆检索"
             elif tool_name == TASK_LIST_TOOL_NAME or (event.details or {}).get("call_kind") == RunCallKind.PLAN:
                 kind, name = RunCallKind.PLAN, (event.details or {}).get("display_name") or "任务规划"
             elif tool_name == ASK_USER_TOOL_NAME:

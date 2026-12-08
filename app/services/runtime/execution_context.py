@@ -13,7 +13,6 @@ from app.core.enums.run import RunRuntimeFailureReason, RunState
 from app.core.settings import AppSettings
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, RunInterrupt
-from app.services.knowledge.policy import verified_knowledge_answer
 from app.services.runtime.context_engine import RuntimeRunConfig
 from app.services.skills.reports import required_report_delivered, required_report_skill_ids
 from app.services.tools.registry import ToolContext, ToolSpec
@@ -42,8 +41,6 @@ class RunAuthorizationSnapshot:
     skill_paths: frozenset[str] = frozenset()
     skill_allowed_tools: Mapping[str, frozenset[str]] = field(default_factory=dict)
     deferred_tools: Mapping[str, BaseTool] = field(default_factory=dict)
-    strict_knowledge: bool = False
-    knowledge_scope: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,7 +76,6 @@ class RunExecutionContext:
     denied_names: set[str]
     original_calls: set[str]
     session_allowed_names: frozenset[str]
-    knowledge_question: str
     required_report_ids: list[int]
     input_content: str | list[dict]
     runtime_config: RuntimeRunConfig
@@ -107,14 +103,6 @@ class RunExecutionContext:
         return self.context.workspace_thread_id
 
     @property
-    def strict_knowledge(self) -> bool:
-        return self.context.authorization.strict_knowledge
-
-    @property
-    def knowledge_scope(self) -> str:
-        return self.context.authorization.knowledge_scope
-
-    @property
     def tool_specs(self) -> Mapping[str, ToolSpec]:
         return self.context.authorization.tool_specs
 
@@ -135,7 +123,7 @@ class RunExecutionContext:
         return self.context.settings
 
     def publish_text_live(self) -> bool:
-        return not self.strict_knowledge and self.context.budgets.max_total_tokens is None
+        return self.context.budgets.max_total_tokens is None
 
     def should_emit_buffered_text(self) -> bool:
         return not self.publish_text_live()
@@ -217,19 +205,5 @@ class SkillReportDeliveryProcessor:
         return FinalizeCheckResult(final_text=final_text)
 
 
-class StrictKnowledgeProcessor:
-    def allow_empty_final_text(self, ctx: RunExecutionContext) -> bool:
-        return ctx.strict_knowledge
-
-    async def before_finalize(self, _ctx: RunExecutionContext, *, attempt: int) -> PostTurnDecision | None:
-        return None
-
-    async def on_finalize(self, db: AsyncSession, ctx: RunExecutionContext, final_text: str) -> FinalizeCheckResult:
-        if not ctx.strict_knowledge:
-            return FinalizeCheckResult(final_text=final_text)
-        verified = await verified_knowledge_answer(db, ctx.run, ctx.knowledge_question, final_text)
-        return FinalizeCheckResult(final_text=verified)
-
-
 def default_post_turn_processors() -> tuple[PostTurnProcessor, ...]:
-    return (SkillReportDeliveryProcessor(), StrictKnowledgeProcessor())
+    return (SkillReportDeliveryProcessor(),)

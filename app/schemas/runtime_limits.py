@@ -51,8 +51,6 @@ class RuntimeLimitsOut(BaseModel):
     mcp_connect_timeout_seconds: int = Field(description="MCP HTTP 建连、写入及连接池等待时限", examples=[10])
     mcp_discovery_timeout_seconds: int = Field(description="单次 MCP 工具发现时限", examples=[15])
     mcp_call_timeout_seconds: int = Field(description="单次正式 MCP 调用时限", examples=[120])
-    knowledge_search_timeout_seconds: int = Field(description="单次知识库检索时限", examples=[60])
-    knowledge_embedding_timeout_seconds: int = Field(description="单批嵌入请求时限", examples=[60])
     script_execution_timeout_seconds: int = Field(description="单次正式脚本执行时限", examples=[30])
     script_test_timeout_seconds: int = Field(description="脚本试运行时限", examples=[10])
     default_model_timeout_seconds: int | None = Field(description="新建 Agent 默认单次模型超时秒数；null 不设置平台倒计时", examples=[120, None])

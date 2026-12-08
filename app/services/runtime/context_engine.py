@@ -9,19 +9,15 @@ from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.graph import add_messages
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.enums.knowledge import KnowledgeAnswerMode
 from app.core.enums.mcp import McpToolSchemaMode
-from app.core.enums.run import RunCallKind
 from app.models.run import AgentRun
 from app.schemas.runtime_file import RuntimeTextFileReadIn
-from app.services.knowledge.policy import knowledge_answer_rules
 from app.services.mcp.tool_search import merge_selection, selected_mcp_tools
-from app.services.memory.retrieval import prepare_memory_request
 from app.services.runtime.approval_policy import denied_tool_names
 from app.services.runtime.context_budget import PreparedModelInput, count_context_tokens, estimate_context_budget
 from app.services.runtime.prompt_assembly import UNTRUSTED_DATA_SYSTEM_RULE
 from app.services.skills.service import parse_skill_frontmatter
-from app.services.tools.registry import ToolContext, ToolSpec, get_tool_spec
+from app.services.tools.registry import ToolSpec, get_tool_spec
 
 STATIC_DYNAMIC_TOOL_THRESHOLD = 20
 MIN_CONTEXT_INPUT_TOKENS = 512
@@ -53,10 +49,7 @@ class RuntimeRunConfig:
     max_output_tokens: int | None = None
     model_name: str | None = None
     model_external_id: str | None = None
-    knowledge_mode: KnowledgeAnswerMode = KnowledgeAnswerMode.AUTO
-    knowledge_scope: str = ""
     tool_prompt_fragments: tuple[str, ...] = ()
-    has_knowledge_tool: bool = False
     recursion_limit: int = 9999
 
     @classmethod
@@ -68,17 +61,13 @@ class RuntimeRunConfig:
         context_window: int | None = None,
         model_name: str | None = None,
         model_external_id: str | None = None,
-        knowledge_scope: str = "",
         recursion_limit: int = 9999,
     ) -> "RuntimeRunConfig":
         fragments: list[str] = []
-        has_knowledge_tool = False
         for tool in tools:
             spec = get_tool_spec(tool)
             if spec is None:
                 continue
-            if spec.call_kind == RunCallKind.KNOWLEDGE:
-                has_knowledge_tool = True
             if spec.prompt_fragment and spec.prompt_fragment not in fragments:
                 fragments.append(spec.prompt_fragment)
         return cls(
@@ -92,10 +81,7 @@ class RuntimeRunConfig:
             max_output_tokens=run.agent_max_output_tokens,
             model_name=model_name,
             model_external_id=model_external_id,
-            knowledge_mode=KnowledgeAnswerMode(run.agent_knowledge_mode or KnowledgeAnswerMode.AUTO),
-            knowledge_scope=knowledge_scope,
             tool_prompt_fragments=tuple(fragments),
-            has_knowledge_tool=has_knowledge_tool,
             recursion_limit=recursion_limit,
         )
 
@@ -160,8 +146,6 @@ def build_system_prompt(
     sections: list[str] = []
     if config.system_prompt and config.system_prompt.strip():
         sections.append(config.system_prompt.strip())
-    if config.has_knowledge_tool or config.knowledge_mode == KnowledgeAnswerMode.KNOWLEDGE_ONLY:
-        sections.append(knowledge_answer_rules(config.knowledge_mode, tool_available=config.has_knowledge_tool))
     for fragment in config.tool_prompt_fragments:
         cleaned = fragment.strip()
         if cleaned and cleaned not in sections:
@@ -331,7 +315,6 @@ async def prepare_step_context(
     tool_specs: Mapping[str, ToolSpec],
     allowed_names: frozenset[str],
     skill_files: Mapping[str, str],
-    memory_context: ToolContext | None,
     summarizer: Callable[[list[BaseMessage]], Awaitable[str]] | None,
     budget_observer: Callable[[dict], Awaitable[None]] | None,
 ) -> tuple[PreparedModelInput, list[RemoveMessage], str | None]:
@@ -390,8 +373,6 @@ async def prepare_step_context(
                 system_message = SystemMessage(content=merged_prompt)
 
     prepared = PreparedModelInput(messages=working_messages, system_message=system_message, tools=visible_tools)
-    if memory_context is not None:
-        prepared = await prepare_memory_request(memory_context, prepared, input_budget)
 
     output_reserve = (
         config.max_output_tokens

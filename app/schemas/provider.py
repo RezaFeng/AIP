@@ -126,7 +126,6 @@ class ModelOut(BaseModel):
     capabilities_verified: bool = Field(description="能力是否已验证", examples=[False])
     availability_failure: str | None = Field(default=None, description="最近确认的模型访问故障，与历史能力验证独立", examples=[None, "model_not_found"])
     availability_checked_at: datetime | None = Field(default=None, description="最近模型访问状态核验时间", examples=["2026-11-19T18:00:00"])
-    embedding_dimensions: int | None = Field(default=None, description="独立嵌入探测通过的实际向量维度", examples=[768])
     context_window: int | None = Field(description="上下文窗口大小（令牌数）", examples=[128000])
     is_default: bool = Field(description="是否为默认模型", examples=[True])
     status: int | None = Field(description="状态：1 启用，0 停用", examples=[1])

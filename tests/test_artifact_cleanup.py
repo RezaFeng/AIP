@@ -34,7 +34,6 @@ from app.models.session import AgentSession
 from app.models.artifact import Artifact
 from app.models.auth import AuditEvent
 from app.models.base import Base, shanghai_now
-from app.models.knowledge import KnowledgeDocumentVersion
 from app.models.run import RunArtifactRead
 import app.services.artifacts.cleanup as artifact_cleanup
 
@@ -126,21 +125,9 @@ async def cleanup_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             record(7, "重复.txt")
             record(8, "重复.txt")
             record(9, "unused.txt")
-            record(10, "knowledge.txt")
             record(11, "pending-failed.txt", run=failed_run, source=ArtifactOrigin.GENERATED, state=ArtifactState.PENDING)
             expired = record(12, "expired.txt", run=runs[0], source=ArtifactOrigin.GENERATED)
             expired.expires_at = shanghai_now(naive=True) - timedelta(days=1)
-            db.add(
-                KnowledgeDocumentVersion(
-                    document_id=1,
-                    version=1,
-                    artifact_id=files[10].id,
-                    filename=files[10].filename,
-                    sha256=files[10].sha256,
-                    media_type=files[10].media_type,
-                    byte_size=files[10].byte_size,
-                ),
-            )
             for message_index, indices in ((0, (1, 7, 8)), (1, (1,))):
                 for position, index in enumerate(indices):
                     file = files[index]
@@ -298,7 +285,7 @@ def test_cleanup_physical_delete_revoke_and_retry(tmp_path: Path, monkeypatch: p
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("target,expected", [("重复.txt", 409), ("other-user.txt", 404), ("template.txt", 409), ("knowledge.txt", 409), ("missing.txt", 404)])
+@pytest.mark.parametrize("target,expected", [("重复.txt", 409), ("other-user.txt", 404), ("template.txt", 409), ("missing.txt", 404)])
 def test_cleanup_preflight_prevents_partial_deletion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str, expected: int) -> None:
     """歧义、跨用户、不可变资源或未知名称在整批删除前拒绝，有效文件也不被先删。"""
 

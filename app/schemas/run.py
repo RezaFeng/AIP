@@ -24,7 +24,6 @@ from app.core.enums.run import (
     RunState,
 )
 from app.core.enums.mcp import SessionApprovalScope
-from app.core.enums.knowledge import KnowledgeAnswerMode
 from app.schemas.artifact import ArtifactReferenceOut, GeneratedArtifactReferenceOut
 from app.schemas.task_list import TaskListSnapshotOut
 
@@ -47,7 +46,6 @@ class RunOut(BaseModel):
     session_id: str | None = Field(description="关联的会话 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     agent_config_version: int | None = Field(description="提交时的智能体配置版本", examples=[1])
     prompt_version: int | None = Field(default=None, description="提交时系统指令版本，旧运行仅有历史快照", examples=[1, None])
-    agent_knowledge_mode: KnowledgeAnswerMode = Field(description="提交时知识回答模式快照", examples=["auto", "knowledge_only"])
     agent_thinking_mode: ModelThinkingMode = Field(description="提交时模型思考模式快照", examples=["auto"])
     agent_builtin_capabilities: list[str] = Field(default_factory=list, description="提交时固定的平台内置能力快照", examples=[["code_execution"]])
     model_timeout_seconds: int | None = Field(description="单次模型生成最长秒数；null 不设置平台倒计时", examples=[60, None])
@@ -84,7 +82,7 @@ class RunCallOut(BaseModel):
 
     call_id: str = Field(description="本轮调用关联 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     kind: RunCallKind = Field(description="调用类型", examples=["skill"])
-    name: str = Field(description="公开调用名称；知识库名称按当前权限过滤", examples=["travel-policy@v1"])
+    name: str = Field(description="公开调用名称", examples=["travel-policy@v1"])
     status: RunCallStatus = Field(description="单次调用状态，不等同于整轮运行状态", examples=["succeeded"])
     sequence: int = Field(description="本次调用首次公开事件的序号", examples=[3])
     started_at: datetime | None = Field(default=None, description="收到调用开始事件的时间，未知时为空", examples=["2026-11-11T21:00:00"])

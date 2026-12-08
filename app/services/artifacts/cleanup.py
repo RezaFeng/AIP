@@ -22,7 +22,6 @@ from app.models.run import AgentRun
 from app.models.run import AgentRunMessage
 from app.models.session import AgentSession
 from app.models.artifact import Artifact
-from app.models.knowledge import KnowledgeDocumentVersion
 from app.models.run import RunArtifactRead
 from app.schemas.artifact_cleanup import ArtifactCleanupFileOut, ArtifactCleanupItemOut, ArtifactCleanupOut, ArtifactCleanupPageOut
 from app.services.artifacts.store import artifact_root, storage_path
@@ -184,9 +183,6 @@ async def cleanup_files(
         if file.id not in selected_ids:
             files.append(file)
             selected_ids.add(file.id)
-    knowledge = await db.scalar(select(KnowledgeDocumentVersion.id).where(KnowledgeDocumentVersion.artifact_id.in_(selected_ids)).limit(1))
-    if knowledge is not None:
-        raise CustomException(status_code=409, custom_code=10005, detail="知识库原始文件须通过知识文档删除接口管理")
     await _require_idle_files(db, files, owner_id)
     root = artifact_root(settings)
     for file in files:

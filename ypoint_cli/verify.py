@@ -69,7 +69,7 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> None:
         except HTTPError as error:
             assert error.code == 308
             assert error.headers["Location"] == https + "/agents"
-    for path in ("/", "/agents", "/agents/1/sessions", "/knowledge-bases"):
+    for path in ("/", "/agents", "/agents/1/sessions"):
         body, headers = check(path)
         assert b'<div id="root">' in body and "no-cache" in headers["Cache-Control"]
     body, headers = check("/api/v1/health")
@@ -119,16 +119,12 @@ asyncio.run(check_redis())
     assert request_id in logs
     runtime = """
 import subprocess
-import pdfplumber
-import pypdfium2
 from PIL import Image
-languages = subprocess.check_output(['tesseract', '--list-langs'], text=True)
-assert {'chi_sim', 'eng'}.issubset(languages.splitlines())
 font = subprocess.check_output(['fc-match', 'sans:lang=zh-cn'], text=True)
 assert 'Noto' in font
 """
     compose("exec", "-T", "worker", "python", "-c", runtime)
-    print("迁移结构、专属心跳、镜像 PDF/OCR 依赖、日志轮转与请求 ID 追踪通过。")
+    print("迁移结构、专属心跳、日志轮转与请求 ID 追踪通过。")
     if args.sandbox:
         script = """
 import asyncio, json

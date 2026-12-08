@@ -12,7 +12,6 @@ from app.models.auth import Admin
 from app.models.agent import AgentConfig
 from app.models.run import AgentRun
 from app.models.agent import AgentShare
-from app.models.knowledge import AgentKnowledgeBase
 from app.models.mcp import AgentMcpConnection
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
@@ -26,7 +25,6 @@ from app.services.mcp.agent_binding import (
     validate_agent_mcp_connections,
 )
 from app.services.auth.identity import audit
-from app.services.knowledge.service import agent_knowledge_ids, selected_knowledge_bases
 from app.services.providers.model_adapter import thinking_request_options, validate_output_token_setting
 from app.services.providers.model_availability import model_availability_notice
 from app.services.agents.prompt_history import prompt_record
@@ -42,7 +40,6 @@ async def serialize_agent(db: AsyncSession, agent: AgentConfig) -> dict:
     data["skill_ids"] = [row.skill_id for row in await agent_skill_rows(db, agent.id)]
     data["tool_ids"] = [row.tool_id for row in await agent_tool_rows(db, agent.id)]
     data["mcp_connections"] = await agent_mcp_connection_output(db, agent.id)
-    data["knowledge_base_ids"] = await agent_knowledge_ids(db, agent.id)
     return data
 
 
@@ -99,12 +96,11 @@ async def create_agent_config(db: AsyncSession, actor_id: int, body: AgentCreate
     tools = await selected_tools(db, body.tool_ids, actor_id)
     mcp_bindings = await validate_agent_mcp_connections(db, [group.model_dump() for group in body.mcp_connections], actor_id)
     await check_agent_dependencies(db, skills, tools)
-    knowledge = await selected_knowledge_bases(db, body.knowledge_base_ids, actor_id)
-    if (tools or mcp_bindings or knowledge) and ModelCapability.TOOLS not in (model.verified_capabilities or []):
+    if (tools or mcp_bindings) and ModelCapability.TOOLS not in (model.verified_capabilities or []):
         raise CustomException(status_code=409, custom_code=10005, detail="默认模型尚未通过工具调用能力验证")
     agent = AgentConfig(
         owner_id=actor_id,
-        **body.model_dump(exclude={"skill_ids", "tool_ids", "mcp_connections", "knowledge_base_ids"}),
+        **body.model_dump(exclude={"skill_ids", "tool_ids", "mcp_connections"}),
         version=1,
         is_deleted=0,
         status=1,
@@ -116,7 +112,6 @@ async def create_agent_config(db: AsyncSession, actor_id: int, body: AgentCreate
     db.add_all([AgentSkill(agent_id=agent.id, skill_id=item.id, skill_version=item.current_version, is_deleted=0, status=1) for item in skills])
     db.add_all([AgentTool(agent_id=agent.id, tool_id=item.id, tool_version=item.current_version, is_deleted=0, status=1) for item in tools])
     db.add_all([AgentMcpConnection(agent_id=agent.id, **row, is_deleted=0, status=1) for row in mcp_bindings])
-    db.add_all([AgentKnowledgeBase(agent_id=agent.id, knowledge_base_id=item.id) for item in knowledge])
     audit(db, "agent.created", actor_id=actor_id, target_id=agent.id)
     await db.commit()
     await db.refresh(agent)
@@ -232,10 +227,6 @@ async def update_agent_config(db: AsyncSession, agent_id: int, actor_id: int, bo
     """使用期望版本原子更新智能体配置，避免覆盖并发编辑。"""
     agent = await get_owned_agent(db, agent_id, actor_id)
     changes = body.model_dump(exclude_unset=True, exclude={"expected_version"})
-    requested_knowledge_ids = changes.pop("knowledge_base_ids", None)
-    knowledge = await selected_knowledge_bases(db, requested_knowledge_ids, actor_id) if requested_knowledge_ids is not None else None
-    if requested_knowledge_ids is None and "knowledge_base_ids" in body.model_fields_set:
-        raise CustomException(status_code=400, custom_code=10005, detail="知识库列表不能为空")
     requested_skill_ids = changes.pop("skill_ids", None)
     selected = await selected_skills(db, requested_skill_ids, actor_id, lock=True) if requested_skill_ids is not None else None
     requested_groups = changes.pop("mcp_connections", None)
@@ -255,7 +246,6 @@ async def update_agent_config(db: AsyncSession, agent_id: int, actor_id: int, bo
         "default_model_id",
         "temperature",
         "thinking_mode",
-        "knowledge_mode",
         "tool_timeout_seconds",
         "enabled",
         "builtin_capabilities",
@@ -279,12 +269,11 @@ async def update_agent_config(db: AsyncSession, agent_id: int, actor_id: int, bo
     linked_tools = list(await db.scalars(select(UserTool).where(UserTool.id.in_(set(direct_versions))))) if direct_versions else []
     linked_skills = selected if selected is not None else await agent_skill_rows(db, agent_id)
     await check_agent_dependencies(db, linked_skills, linked_tools)
-    linked_knowledge = knowledge if knowledge is not None else await agent_knowledge_ids(db, agent_id)
-    if linked_tools or selected_groups or linked_knowledge:
+    if linked_tools or selected_groups:
         current_model = await db.get(ModelCatalog, changes.get("default_model_id", agent.default_model_id))
         if current_model is None or ModelCapability.TOOLS not in (current_model.verified_capabilities or []):
             raise CustomException(status_code=409, custom_code=10005, detail="默认模型尚未通过工具调用能力验证")
-    if changes or selected is not None or selected_user_tools is not None or grouped is not None or knowledge is not None:
+    if changes or selected is not None or selected_user_tools is not None or grouped is not None:
         prompt_changed = "system_prompt" in changes and changes["system_prompt"] != agent.system_prompt
         if prompt_changed:
             changes["prompt_version"] = agent.prompt_version + 1
@@ -318,9 +307,6 @@ async def update_agent_config(db: AsyncSession, agent_id: int, actor_id: int, bo
         if grouped is not None:
             await db.execute(delete(AgentMcpConnection).where(AgentMcpConnection.agent_id == agent_id))
             db.add_all([AgentMcpConnection(agent_id=agent.id, **row, is_deleted=0, status=1) for row in grouped])
-        if knowledge is not None:
-            await db.execute(delete(AgentKnowledgeBase).where(AgentKnowledgeBase.agent_id == agent_id))
-            db.add_all([AgentKnowledgeBase(agent_id=agent.id, knowledge_base_id=item.id) for item in knowledge])
         audit(db, "agent.updated", actor_id=actor_id, target_id=agent_id)
         await db.commit()
         await db.refresh(agent)

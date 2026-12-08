@@ -29,9 +29,6 @@ class UpstreamRetryOperation(StrEnum):
 
     CHAT = "chat"
     SUMMARY = "summary"
-    KNOWLEDGE_EMBEDDING = "knowledge_embedding"
-    MEMORY_EXTRACTION = "memory_extraction"
-    MEMORY_EMBEDDING = "memory_embedding"
 
 
 class ModelOutputLimitReason(StrEnum):
@@ -47,7 +44,6 @@ class ModelCapability(StrEnum):
     """模型声明或实际验证的能力。"""
 
     TEXT = "text"
-    EMBEDDING = "embedding"
     VISION = "vision"
     TOOLS = "tools"
     STREAMING = "streaming"

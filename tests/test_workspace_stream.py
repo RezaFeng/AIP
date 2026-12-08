@@ -15,7 +15,7 @@ from app.services.runtime.dispatcher import dispatch_next_run
 from app.services.runtime.worker_tools import make_worker_tool_resolver
 from app.services.workspace.orchestrator import DELEGATE_TO_AGENT_TOOL
 from tests.test_ag_ui import environment
-from tests.test_knowledge import KnowledgeModel
+from tests.fake_models import ScriptedChatModel as KnowledgeModel
 
 
 def parse_sse_blocks(text: str) -> list[dict]:

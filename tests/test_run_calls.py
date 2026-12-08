@@ -24,7 +24,6 @@ from app.models.run import AgentRunEvent
 from app.models.session import AgentSession
 from app.models.agent import AgentShare
 from app.models.base import Base
-from app.models.knowledge import KnowledgeBase, KnowledgeShare, RunKnowledgeBase
 from app.services.runtime.calls import load_run_calls
 from app.services.runtime.manager import allocate_event_sequences, create_run, claim_run, complete_run
 
@@ -63,30 +62,16 @@ def test_call_summary_status_names_and_permissions(tmp_path: Path) -> None:
                         Admin(id=2, username="other", password="unused-test-hash", status=1, is_deleted=0),
                     ],
                 )
-                db.add_all(
-                    [
-                        KnowledgeBase(id=1, owner_id=1, name="差旅制度"),
-                        KnowledgeBase(id=2, owner_id=1, name="没有索引的知识库"),
-                        KnowledgeBase(id=3, owner_id=2, name="不得公开的知识库"),
-                        KnowledgeBase(id=4, owner_id=2, name="共享规则"),
-                    ],
-                )
-                share = KnowledgeShare(knowledge_base_id=4, user_id=1)
-                db.add(share)
                 run = await create_run(db, 1)
                 untouched = await create_run(db, 1)
                 active = await create_run(db, 1)
                 foreign = await create_run(db, 2)
                 run.state = RunState.FAILED
                 active.state = RunState.RUNNING
-                for identifier, index_id in [(1, 10), (2, None), (3, 30), (4, 40)]:
-                    db.add(RunKnowledgeBase(run_id=run.id, knowledge_base_id=identifier, index_id=index_id))
-                db.add(RunKnowledgeBase(run_id=untouched.id, knowledge_base_id=1, index_id=10))
                 for name, result in [
                     ("skill:travel-policy@v2", RunEventType.TOOL_COMPLETED),
                     ("user_tool_8_calculate_cost", RunEventType.TOOL_FAILED),
                     ("user_tool_8_calculate_cost", RunEventType.TOOL_COMPLETED),
-                    ("search_knowledge_base", RunEventType.TOOL_COMPLETED),
                     ("list_session_files", None),
                 ]:
                     call_id = str(uuid4())
@@ -102,31 +87,22 @@ def test_call_summary_status_names_and_permissions(tmp_path: Path) -> None:
                     "travel-policy@v2",
                     "calculate_cost",
                     "calculate_cost",
-                    "差旅制度、知识库（已不可用）、共享规则",
                     "list_session_files",
                 ]
                 assert [row.status for row in rows] == [
                     RunCallStatus.SUCCEEDED,
                     RunCallStatus.FAILED,
                     RunCallStatus.SUCCEEDED,
-                    RunCallStatus.SUCCEEDED,
                     RunCallStatus.INTERRUPTED,
                 ]
-                assert [row.kind for row in rows] == ["skill", "tool", "tool", "knowledge", "tool"]
-                assert len({row.call_id for row in rows}) == 5
+                assert [row.kind for row in rows] == ["skill", "tool", "tool", "tool"]
+                assert len({row.call_id for row in rows}) == 4
                 assert [row.sequence for row in rows] == sorted(row.sequence for row in rows)
                 assert untouched.id not in calls
                 assert foreign.id not in calls
                 assert calls[active.id][0].status == RunCallStatus.RUNNING
                 assert "不应公开" not in str([row.model_dump() for row in rows])
                 assert await load_run_calls(db, 1, []) == {}
-            async with sessions.begin() as db:
-                record = await db.get(KnowledgeShare, share.id)
-                record.is_deleted = 1
-            async with sessions() as db:
-                calls = await load_run_calls(db, 1, [run.id])
-                assert "共享规则" not in calls[run.id][3].name
-                assert "差旅制度" in calls[run.id][3].name
         finally:
             await engine.dispose()
 

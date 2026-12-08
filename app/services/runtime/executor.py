@@ -259,7 +259,7 @@ async def _await_stream_with_watcher(ctx: RunExecutionContext, runtime: HarnessR
             ctx.lease_token,
             publish_text=ctx.publish_text_live(),
             check_skill_reports=any(spec.checks_skill_reports for spec in ctx.tool_specs.values()),
-            publish_reasoning=not ctx.strict_knowledge and ctx.run.agent_thinking_mode != ModelThinkingMode.DISABLED,
+            publish_reasoning=ctx.run.agent_thinking_mode != ModelThinkingMode.DISABLED,
             flush_interval_ms=ctx.settings.run.stream_flush_interval_ms,
             flush_max_chars=ctx.settings.run.stream_flush_max_chars,
             redis_enabled=ctx.settings.run.redis_enabled,
@@ -446,7 +446,6 @@ async def execute_text_run(
     try:
         async with open_async_checkpointer(checkpoint_path, settings=ctx.context.settings.run) as checkpointer:
             def build_runtime() -> HarnessRuntimeAdapter:
-                memory_ctx = ctx.context.tool_context(ctx.sessions) if ctx.run.session_id is not None else None
                 pipeline = HarnessToolPipeline(
                     ctx.context,
                     sessions=ctx.sessions,
@@ -455,7 +454,6 @@ async def execute_text_run(
                     skill_files=ctx.skill_files,
                     session_allowed_names=ctx.session_allowed_names,
                     resuming_call_ids=ctx.original_calls,
-                    memory_context=memory_ctx,
                 )
                 return HarnessRuntimeAdapter(
                     ctx.runtime_config,
@@ -469,7 +467,6 @@ async def execute_text_run(
                     tool_specs=ctx.context.authorization.tool_specs,
                     allowed_names=ctx.context.authorization.allowed_names,
                     skill_files=ctx.skill_files,
-                    memory_context=memory_ctx,
                     summarizer=partial(summarize_history, ctx),
                     budget_observer=partial(observe_context_budget, ctx.sessions, ctx.run_id, ctx.lease_token),
                 )

@@ -122,7 +122,7 @@ class RunProjection:
         call_kind: str | None = None,
         display_name: str | None = None,
     ) -> None:
-        kind = "skill" if name.startswith("skill:") else "knowledge" if "knowledge" in name else "mcp" if "mcp" in name else "tool"
+        kind = "skill" if name.startswith("skill:") else "mcp" if "mcp" in name else "tool"
         previous = self.tools.get(call_id, {})
         kind = call_kind or previous.get("kind") or kind
         name = display_name or previous.get("name") or name
@@ -366,13 +366,6 @@ class RunProjection:
             )
             if source.tool_call_id not in self.hidden_call_ids:
                 self.activity(source.tool_call_id, source.tool_name, status, failure_code=source.failure_code, skill_phase=details.get("skill_phase"))
-        elif kind == RunEventType.MEMORY_AUTO_INJECTED:
-            self.emit(
-                "ACTIVITY_SNAPSHOT",
-                messageId=self.identity("automatic-memory"),
-                activityType="y-point.memory",
-                content=dict(version=1, mode="automatic"),
-            )
         elif kind == RunEventType.ARTIFACT_PUBLISHED:
             self.emit(
                 "CUSTOM",

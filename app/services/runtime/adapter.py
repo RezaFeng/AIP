@@ -20,7 +20,7 @@ from app.services.runtime.context_engine import (
     prepare_step_context,
 )
 from app.services.runtime.tool_pipeline import CONTROL_PLANE_TOOLS, HarnessToolPipeline, latest_tool_calling_message
-from app.services.tools.registry import ToolContext, ToolSpec
+from app.services.tools.registry import ToolSpec
 
 __all__ = [
     "CONTEXT_OVERHEAD_TOKENS",
@@ -66,7 +66,6 @@ class HarnessRuntimeAdapter:
         tool_specs: Mapping[str, ToolSpec],
         allowed_names: frozenset[str],
         skill_files: Mapping[str, str],
-        memory_context: ToolContext | None = None,
         summarizer: Callable[[list[BaseMessage]], Awaitable[str]] | None = None,
         budget_observer: Callable[[dict], Awaitable[None]] | None = None,
     ) -> None:
@@ -87,7 +86,6 @@ class HarnessRuntimeAdapter:
                 tool_specs=tool_specs,
                 allowed_names=allowed_names,
                 skill_files=skill_files,
-                memory_context=memory_context,
                 summarizer=summarizer,
                 budget_observer=budget_observer,
             )

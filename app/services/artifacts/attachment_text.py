@@ -16,8 +16,7 @@ from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
 from app.core.settings import ArtifactStorageSettings
-from app.services.knowledge.formats import PPTX_MEDIA_TYPE
-from app.services.knowledge.slides import parse_pptx_knowledge
+from app.services.artifacts.pptx_extract import PPTX_MEDIA_TYPE, parse_pptx_slides
 
 
 def context_max_bytes(settings: ArtifactStorageSettings | None = None) -> int:
@@ -110,7 +109,7 @@ def extract_context_text(content: bytes, media_type: str, *, max_bytes: int | No
         parser.feed(content.decode("utf-8"))
         return _bounded_text("".join(parser.lines).splitlines(), max_bytes=max_bytes)
     if media_type == PPTX_MEDIA_TYPE:
-        parsed = parse_pptx_knowledge(content)
+        parsed = parse_pptx_slides(content)
 
         def slide_lines():
             """按页码和正文、备注身份标记可见文字，保留表格的行列标签。"""

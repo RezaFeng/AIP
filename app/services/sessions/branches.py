@@ -22,7 +22,6 @@ from app.models.run import AgentRunEventSequence
 from app.models.run import AgentRunMessage
 from app.models.session import AgentSession
 from app.models.artifact import Artifact
-from app.models.knowledge import KnowledgeRetrieval
 from app.models.run import RunInterrupt
 from app.models.tool import ToolInvocation
 from app.services.runtime.adapter import build_readonly_checkpoint_graph
@@ -116,11 +115,10 @@ async def branch_history(
         select(AgentMessageAttachment.id).join(AgentRunMessage, AgentRunMessage.id == AgentMessageAttachment.message_id).where(AgentRunMessage.run_id.in_(ids)),
         select(Artifact.id).where(Artifact.run_id.in_(ids)),
         select(ToolInvocation.id).where(ToolInvocation.run_id.in_(ids)),
-        select(KnowledgeRetrieval.id).where(KnowledgeRetrieval.run_id.in_(ids)),
         select(RunInterrupt.id).where(RunInterrupt.run_id.in_(ids)),
     ):
         if await db.scalar(statement.limit(1)) is not None:
-            raise branch_conflict("来源历史含工具、审批、知识或文件操作，请选择更早的纯文本回复")
+            raise branch_conflict("来源历史含工具、审批或文件操作，请选择更早的纯文本回复")
     terminal_delivery = (
         (AgentRunEvent.sequence == AgentRunEventSequence.latest_seq)
         & (AgentRunEvent.state == RunState.COMPLETED)

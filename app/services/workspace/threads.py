@@ -28,7 +28,6 @@ from app.models.workspace import WorkspaceDispatch, WorkspaceThread
 from app.services.sessions.ag_ui_history import protocol_conflict
 from app.services.agents.access import can_use_agent
 from app.services.auth.identity import audit
-from app.services.memory.service import purge_session_memories
 from app.services.runtime.event_stream import notify_run_event, notify_workspace_event
 from app.services.runtime.manager import TERMINAL_STATES, RunConflictError, create_run, get_event_seq, request_cancel
 from app.services.runtime.interrupts import resolve_interrupt
@@ -267,14 +266,11 @@ async def update_workspace_thread(
 
 
 async def delete_workspace_thread(db: AsyncSession, thread_id: str, owner_id: int, expected_version: int) -> None:
-    """逻辑删除主对话及其子会话并清理记忆，保留运行与文件。"""
     thread = await owned_thread(db, thread_id, owner_id)
     if not await claim_thread(db, thread, expected_version, require_active=False, archived=True, is_deleted=1, deleted_at=shanghai_now(naive=True)):
         raise protocol_conflict("主对话已更新，请刷新后操作")
     await ensure_idle(db, thread)
     conditions = (AgentSession.workspace_thread_id == thread_id, AgentSession.owner_id == owner_id, AgentSession.is_deleted == 0)
-    for session_id in await db.scalars(select(AgentSession.id).where(*conditions)):
-        await purge_session_memories(db, owner_id, session_id)
     await db.execute(
         update(AgentSession).where(*conditions).values(archived=True, is_deleted=1, version=AgentSession.version + 1),
     )

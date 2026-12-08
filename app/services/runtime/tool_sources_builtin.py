@@ -1,7 +1,6 @@
 from collections.abc import Sequence
 import json
 
-from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool, ToolException, tool
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,16 +10,12 @@ from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunCallKind, RunState
 from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolEffect
 from app.core.enums.workspace import WorkspaceCoordination
-from app.models.knowledge import RunKnowledgeBase
-from app.models.memory import MemorySettings
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
 from app.models.skill import RunSkill, Skill, SkillScript, SkillTemplate, SkillVersion
 from app.models.workspace import WorkspaceDispatch
 from app.schemas.ask_user import ASK_USER_TOOL_NAME
 from app.schemas.task_list import TASK_LIST_TOOL_NAME
-from app.services.knowledge.tool import knowledge_context_tool, knowledge_search_tool
-from app.services.memory.retrieval import MEMORY_TOOL_NAME, memory_search_tool, record_memory_search
 from app.services.runtime.ask_user import ASK_USER_PROMPT_FRAGMENT, ask_user_tool
 from app.services.runtime.task_list import TASK_LIST_PROMPT_FRAGMENT, task_list_tool
 from app.services.sessions.files import (
@@ -48,12 +43,6 @@ from app.services.workspace.handoff import (
 )
 from app.services.workspace.orchestrator import DELEGATE_TO_AGENT_TOOL, workspace_delegation_tool
 
-MEMORY_PROMPT_FRAGMENT = (
-    "\n用户明确要求查个人记忆，或根据会话语境询问自己已保存的设置时，调用 search_personal_memory，参数填精简主题词。"
-    "只有本轮工具返回的 hits 可以作为已检索个人记忆的依据。"
-    "空结果按工具的 message 说明本次查询情况，不能据此断言用户从未保存过相关记忆或推翻历史命中。"
-    "历史工具消息仅保留引用占位，不代表当时没有命中，也不能作为本轮个人事实的依据。"
-)
 SKILL_REPORT_PROMPT_FRAGMENT = (
     "\n若 Skill 定义了 DOCX 报告模板，先读取该 Skill 的 SKILL.md 及字段契约，"
     "按 Skill 正文中的流程调用业务工具获取数据，或读取用户提供的材料，再用 render_skill_document 生成模板产物。"
@@ -64,16 +53,6 @@ SKILL_REPORT_PROMPT_FRAGMENT = (
 
 def supports_tools(model: ModelCatalog | None) -> bool:
     return model is not None and ModelCapability.TOOLS in (model.verified_capabilities or [])
-
-
-async def _memory_tool_available(db: AsyncSession, run: AgentRun) -> bool:
-    preferences = await db.get(MemorySettings, run.owner_id)
-    return bool(preferences and preferences.allow_use)
-
-
-async def _record_memory_result(db: AsyncSession, memory_context: ToolContext | None, call_id: str, result: object) -> None:
-    if memory_context is not None and isinstance(result, ToolMessage) and isinstance(result.artifact, dict):
-        await record_memory_search(db, memory_context, call_id, result.artifact)
 
 
 def _read_workspace_delivery(context: ToolContext) -> BaseTool:
@@ -113,35 +92,6 @@ def _read_workspace_delivery(context: ToolContext) -> BaseTool:
 
     read_workspace_delivery.handle_tool_error = True
     return read_workspace_delivery
-
-
-class KnowledgeToolSource:
-    async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
-        enabled = await db.scalar(select(RunKnowledgeBase.id).where(RunKnowledgeBase.run_id == run.id).limit(1)) is not None
-        if not enabled:
-            return ()
-        return (
-            ToolSpec(
-                name="search_knowledge_base",
-                factory=knowledge_search_tool,
-                enabled=lambda current: current.id == run.id,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.SAFE,
-                call_kind=RunCallKind.KNOWLEDGE,
-                display_name="知识库检索",
-            ),
-            ToolSpec(
-                name="read_knowledge_context",
-                factory=knowledge_context_tool,
-                enabled=lambda current: current.id == run.id,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.SAFE,
-                call_kind=RunCallKind.KNOWLEDGE,
-                display_name="知识库上下文读取",
-            ),
-        )
 
 
 class SessionFileToolSource:
@@ -269,30 +219,6 @@ class WorkspaceDelegationToolSource:
                 display_name="委派专职成员",
                 consumes_tool_budget=False,
                 uses_execution_slot=False,
-            ),
-        )
-
-
-class MemoryToolSource:
-    async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
-        if not supports_tools(context.model) or run.session_id is None:
-            return ()
-        preferences = await db.get(MemorySettings, run.owner_id)
-        if preferences is None or not preferences.allow_use:
-            return ()
-        return (
-            ToolSpec(
-                name=MEMORY_TOOL_NAME,
-                factory=memory_search_tool,
-                enabled=lambda current: current.session_id is not None,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.SAFE,
-                call_kind=RunCallKind.MEMORY,
-                display_name="个人记忆检索",
-                prompt_fragment=MEMORY_PROMPT_FRAGMENT,
-                is_available=_memory_tool_available,
-                on_result=_record_memory_result,
             ),
         )
 

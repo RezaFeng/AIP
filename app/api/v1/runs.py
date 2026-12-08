@@ -18,7 +18,6 @@ from app.core.security import (
 from app.db.session import get_db_session
 from app.models.artifact import Artifact
 from app.models.auth import Admin
-from app.schemas.personal_memory import MemoryRetrievalResponse
 from app.schemas.run import (
     PlatformRunResponse,
     RunDetailResponse,
@@ -29,7 +28,6 @@ from app.schemas.run import (
     WorkerStatusResponse,
 )
 from app.services.artifacts.message_attachments import load_message_artifacts, load_message_attachments
-from app.services.memory.retrieval import list_memory_retrievals
 from app.services.runtime.ag_ui_projection import load_projection, replay_live_deltas_into_projection
 from app.services.runtime.calls import load_run_calls
 from app.services.runtime.diagnostics import read_run_diagnostics
@@ -102,20 +100,6 @@ async def cancel_run(run_id: str, actor: Admin = Depends(get_current_admin), db:
     event_seq = await get_event_seq(db, run.id)
     await notify_run_event(run.id, event_seq, redis_enabled=get_config().REDIS_ENABLED)
     return api_response(data=_run_data(run, event_seq), datetime_format=False)
-
-
-@router.get("/{run_id}/memory-retrievals", summary="查询本轮个人记忆检索记录", response_model=MemoryRetrievalResponse)
-async def read_memory_retrievals(
-    run_id: str,
-    after: int = Query(0, ge=0, description="上一页的最后记录序号", examples=[0]),
-    actor: Admin = Depends(get_current_admin),
-    db: AsyncSession = Depends(get_db_session),
-):
-    run = await get_authorized_run(db, run_id, actor.id)
-    rows = await list_memory_retrievals(db, run, after)
-    response = api_response(data=[row.model_dump(mode="json") for row in rows], datetime_format=False, is_pop=False)
-    response.headers["Cache-Control"] = "private, no-store"
-    return response
 
 
 @router.get("/{run_id}/messages", summary="查询文本运行消息")

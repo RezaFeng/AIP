@@ -270,9 +270,7 @@ def test_services_organized_into_domain_subpackages() -> None:
         "agents",
         "artifacts",
         "auth",
-        "knowledge",
         "mcp",
-        "memory",
         "providers",
         "runtime",
         "sessions",
@@ -324,7 +322,6 @@ def test_models_api_schemas_stay_flat_and_isolated() -> None:
 def test_domain_internal_boundaries() -> None:
     """内部解析器、适配器与底层探测实现禁止跨业务域直接导入。"""
     internal_rules = (
-        ("knowledge", {"app.services.knowledge.pdf", "app.services.knowledge.html", "app.services.knowledge.tables", "app.services.knowledge.sources"}),
         ("mcp", {"app.services.mcp.sdk_adapter", "app.services.mcp.stdio"}),
         ("providers", {"app.services.providers.bedrock_probe", "app.services.providers.probe_retry"}),
     )

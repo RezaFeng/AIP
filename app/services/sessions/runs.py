@@ -35,7 +35,6 @@ from app.services.artifacts.message_attachments import (
     load_message_artifacts,
     load_message_attachments,
 )
-from app.services.knowledge.service import snapshot_run_knowledge
 from app.services.runtime.ag_ui_projection import EVENT_ADAPTER, load_projection, replay_live_deltas_into_projection
 from app.services.runtime.calls import load_run_calls
 from app.services.runtime.event_stream import LiveStreamSubscription, run_stream_key
@@ -196,7 +195,7 @@ async def check_context_files(
         raise CustomException(
             status_code=400,
             custom_code=10006,
-            detail=f"附件正文无法读取或超过 {limit_bytes / (1024 * 1024):g} MiB，请拆分文档或改用知识库",
+            detail=f"附件正文无法读取或超过 {limit_bytes / (1024 * 1024):g} MiB，请拆分文档后重试",
         ) from exc
     return len((text or "").encode())
 
@@ -273,7 +272,6 @@ async def create_session_run(
         agent_temperature=agent.temperature,
         agent_max_output_tokens=agent.max_output_tokens,
         agent_thinking_mode=agent.thinking_mode,
-        agent_knowledge_mode=agent.knowledge_mode,
         agent_builtin_capabilities=list(agent.builtin_capabilities or []),
         model_timeout_seconds=agent.model_timeout_seconds,
         tool_timeout_seconds=agent.tool_timeout_seconds,
@@ -303,7 +301,6 @@ async def create_session_run(
             user_message.ag_ui_message_id = protocol_user_message_id
         await snapshot_run_skills(db, run.id, agent_id, owner_id, extra_skill_ids=body.skill_ids, settings=mcp_settings)
         await snapshot_run_tools(db, run.id, agent_id, owner_id, settings=mcp_settings)
-        await snapshot_run_knowledge(db, run.id, agent_id, owner_id)
         if artifacts:
             await save_run_attachments(db, run.id, artifacts, context_ids)
         if commit:

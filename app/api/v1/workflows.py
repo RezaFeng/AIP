@@ -41,7 +41,7 @@ class WorkflowStepIn(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     agent_id: int = Field(gt=0, strict=True, description="执行该步骤的智能体 ID", examples=[1])
-    task: str = Field(min_length=1, max_length=2000, description="交给该智能体的步骤指令", examples=["从知识库提取需要核对的数据"])
+    task: str = Field(min_length=1, max_length=2000, description="交给该智能体的步骤指令", examples=["整理需要核对的数据明细"])
 
 
 class WorkflowDraftIn(BaseModel):
@@ -56,7 +56,7 @@ class WorkflowDraftIn(BaseModel):
             [
                 {
                     "agent_id": 1,
-                    "task": "从知识库提取需要核对的数据",
+                    "task": "整理需要核对的数据明细",
                 },
             ],
         ],

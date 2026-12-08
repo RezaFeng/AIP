@@ -42,7 +42,7 @@ from app.models.base import shanghai_now
 from app.models.run import RunArtifactRead
 from app.models.tool import SandboxLease, UserTool
 from app.services.agents.access import can_access_run_agent
-from app.services.knowledge.formats import KNOWLEDGE_EXTRA_MEDIA_TYPES, PPTX_MEDIA_TYPE
+from app.services.artifacts.pptx_extract import PPTX_MEDIA_TYPE
 from app.services.artifacts.private_blob_store import delete_blob, old_blob_batches, store_blob, using_s3
 from app.services.runtime.event_stream import notify_run_event
 from app.services.runtime.manager import allocate_event_sequences
@@ -142,23 +142,20 @@ def _validate_office(path: Path, suffix: str) -> None:
         raise ArtifactValidationError("Office 文件损坏或不可读取") from exc
 
 
-def validate_file(path: Path, filename: str, *, generated: bool = False, allow_csv: bool = False, allow_knowledge: bool = False) -> str:
-    """核验扩展名和实际文件结构，返回可信媒体类型。"""
+def validate_file(path: Path, filename: str, *, generated: bool = False, allow_csv: bool = False) -> str:
     if not filename or len(filename) > 255 or filename in {".", ".."}:
         raise ArtifactValidationError("文件名无效")
     if Path(filename).name != filename or any(ord(char) < 32 for char in filename) or "\\" in filename:
         raise ArtifactValidationError("文件名包含非法字符")
     suffix = Path(filename).suffix.lower()
     allowed_types = MEDIA_TYPES | GENERATED_TEXT_MEDIA_TYPES if generated else MEDIA_TYPES
-    if allow_knowledge:
-        allowed_types = allowed_types | KNOWLEDGE_EXTRA_MEDIA_TYPES
     if allow_csv:
         allowed_types = allowed_types | {
             ".csv": "text/csv",
         }
     if suffix not in allowed_types:
         raise ArtifactValidationError("不支持的文件格式")
-    if suffix in GENERATED_TEXT_MEDIA_TYPES or suffix in {".txt", ".htm"}:
+    if suffix in GENERATED_TEXT_MEDIA_TYPES or suffix == ".txt":
         try:
             content = path.read_text(encoding="utf-8")
         except UnicodeError as exc:
@@ -277,7 +274,6 @@ async def save_upload(
     *,
     max_bytes: int | None = None,
     allow_csv: bool = False,
-    allow_knowledge: bool = False,
     settings: ArtifactStorageSettings | None = None,
 ) -> tuple[Artifact, Path]:
     """限量写入临时文件，校验后原子转入私有目录。"""
@@ -301,7 +297,7 @@ async def save_upload(
                 stream.write(chunk)
         if total == 0:
             raise ArtifactValidationError("文件不能为空")
-        media_type = validate_file(temporary, filename, allow_csv=allow_csv, allow_knowledge=allow_knowledge)
+        media_type = validate_file(temporary, filename, allow_csv=allow_csv)
         await scan_file(temporary, settings=active)
         if using_s3(active):
             remote_attempted = True

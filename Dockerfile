@@ -25,7 +25,6 @@ RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev --no-ins
 # ca-certificates：访问 HTTPS 服务时验证证书
 # libstdc++6：支持 PDFium 等原生组件运行
 # fontconfig、fonts-noto-cjk：提供中文字体支持
-# tesseract-ocr和语言包：识别图片中的中英文文字
 FROM ${PYTHON_IMAGE} AS runtime
 LABEL org.opencontainers.image.title="Y-Point API and worker" \
       org.opencontainers.image.authors="yangyuexiong"
@@ -33,7 +32,6 @@ RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.l
     && apt-get update -o Acquire::Retries=3 \
     && apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
       ca-certificates libstdc++6 fontconfig fonts-noto-cjk bubblewrap \
-      tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 ypoint \
     && useradd --uid 10001 --gid 10001 --no-create-home ypoint

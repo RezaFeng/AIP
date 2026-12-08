@@ -54,8 +54,6 @@ def test_environment_limits_and_default_consistency(monkeypatch: pytest.MonkeyPa
         "MCP_CONNECT_TIMEOUT_SECONDS",
         "MCP_DISCOVERY_TIMEOUT_SECONDS",
         "MCP_CALL_TIMEOUT_SECONDS",
-        "KNOWLEDGE_SEARCH_TIMEOUT_SECONDS",
-        "KNOWLEDGE_EMBEDDING_TIMEOUT_SECONDS",
         "SCRIPT_EXECUTION_TIMEOUT_SECONDS",
         "SCRIPT_TEST_TIMEOUT_SECONDS",
     ):
@@ -151,8 +149,6 @@ def test_authenticated_limits_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
                     "mcp_connect_timeout_seconds",
                     "mcp_discovery_timeout_seconds",
                     "mcp_call_timeout_seconds",
-                    "knowledge_search_timeout_seconds",
-                    "knowledge_embedding_timeout_seconds",
                     "script_execution_timeout_seconds",
                     "script_test_timeout_seconds",
                     "default_model_timeout_seconds",
@@ -172,31 +168,29 @@ def test_upload_and_context_use_live_configuration(tmp_path: Path, monkeypatch: 
     """非默认的小容量覆盖上传、提取与 worker 累计正文及元数据检查。"""
     monkeypatch.setattr(get_config(), "ARTIFACT_UPLOAD_MAX_BYTES", 1024)
     monkeypatch.setattr(get_config(), "ATTACHMENT_CONTEXT_MAX_BYTES", 1024)
-    monkeypatch.setattr(message_attachments, "artifact_root", lambda: tmp_path)
+    monkeypatch.setattr(message_attachments, "artifact_root", lambda *_args, **_kwargs: tmp_path)
 
     async def exercise() -> None:
-        """使用真实临时 Blob 验证边界，避免只验证提示文字。"""
-        first, _ = await save_upload(UploadFile(file=io.BytesIO(b"x" * 600), filename="first.txt"), 1, tmp_path)
-        second, _ = await save_upload(UploadFile(file=io.BytesIO(b"x" * 600), filename="second.txt"), 1, tmp_path)
-        assert "x" * 600 in await message_attachments.build_attachment_context([first])
+        first, _ = await save_upload(UploadFile(file=io.BytesIO(b"x" * 600), filename="first.txt"), 1, tmp_path, settings=get_config().to_artifact_settings())
+        second, _ = await save_upload(UploadFile(file=io.BytesIO(b"x" * 600), filename="second.txt"), 1, tmp_path, settings=get_config().to_artifact_settings())
+        assert "x" * 600 in await message_attachments.build_attachment_context([first], settings=get_config().to_artifact_settings())
         with pytest.raises(message_attachments.AttachmentContextUnavailable):
-            await message_attachments.build_attachment_context([first, second])
-        first_context = await message_attachments.build_attachment_context([first])
-        second_context = await message_attachments.build_attachment_context([second])
+            await message_attachments.build_attachment_context([first, second], settings=get_config().to_artifact_settings())
+        first_context = await message_attachments.build_attachment_context([first], settings=get_config().to_artifact_settings())
+        second_context = await message_attachments.build_attachment_context([second], settings=get_config().to_artifact_settings())
         serialized_bytes = len(first_context.encode()) + len(second_context.encode())
         monkeypatch.setattr(get_config(), "ATTACHMENT_CONTEXT_MAX_BYTES", serialized_bytes)
         with pytest.raises(message_attachments.AttachmentContextUnavailable):
-            await message_attachments.build_attachment_context([first, second])
+            await message_attachments.build_attachment_context([first, second], settings=get_config().to_artifact_settings())
         monkeypatch.setattr(get_config(), "ATTACHMENT_CONTEXT_MAX_BYTES", serialized_bytes + 1)
-        assert len((await message_attachments.build_attachment_context([first, second])).encode()) == serialized_bytes + 1
+        assert len((await message_attachments.build_attachment_context([first, second], settings=get_config().to_artifact_settings())).encode()) == serialized_bytes + 1
         monkeypatch.setattr(get_config(), "ATTACHMENT_CONTEXT_MAX_BYTES", 1024)
         with pytest.raises(ArtifactValidationError):
-            await save_upload(UploadFile(file=io.BytesIO(b"x" * 1025), filename="overflow.txt"), 1, tmp_path)
-        assert extract_context_text(b"x" * 1024, "text/plain") == "x" * 1024
+            await save_upload(UploadFile(file=io.BytesIO(b"x" * 1025), filename="overflow.txt"), 1, tmp_path, settings=get_config().to_artifact_settings())
+        assert extract_context_text(b"x" * 1024, "text/plain", max_bytes=get_config().to_artifact_settings().attachment_context_max_bytes) == "x" * 1024
         with pytest.raises(ValueError):
-            extract_context_text(b"x" * 1025, "text/plain")
-        # 显式指定的知识库上传限额独立于对话配置。
-        independent, _ = await save_upload(UploadFile(file=io.BytesIO(b"x" * 1025), filename="knowledge.txt"), 1, tmp_path, max_bytes=2048)
+            extract_context_text(b"x" * 1025, "text/plain", max_bytes=get_config().to_artifact_settings().attachment_context_max_bytes)
+        independent, _ = await save_upload(UploadFile(file=io.BytesIO(b"x" * 1025), filename="override.txt"), 1, tmp_path, max_bytes=2048, settings=get_config().to_artifact_settings())
         assert independent.byte_size == 1025
 
     asyncio.run(exercise())
@@ -239,7 +233,6 @@ def test_multipart_limit_follows_upload_configuration(monkeypatch: pytest.Monkey
             assert (await client.post("/api/v1/artifacts/uploads", content=b"x" * limit)).status_code == 204
             assert (await client.post("/api/v1/artifacts/uploads", content=b"x" * (limit + 1))).status_code == 413
             assert (await client.post("/api/v1/artifacts/uploads", content=streamed())).status_code == 413
-            assert (await client.post("/api/v1/knowledge-bases/1/documents", content=b"x" * (limit + 1))).status_code == 204
             assert (await client.post("/api/v1/skills/1/draft/files", content=b"x" * (limit + 1))).status_code == 204
 
     asyncio.run(exercise())
@@ -261,12 +254,15 @@ def test_run_and_orm_defaults_preserve_existing_configuration(tmp_path: Path, mo
                 await connection.run_sync(Base.metadata.create_all)
             async with sessions.begin() as db:
                 db.add(Admin(id=1, username="limits-user", password="not-used"))
-                agent = AgentConfig(owner_id=1, name="默认参数", default_model_id=1)
+                agent = AgentConfig(
+                    owner_id=1,
+                    **AgentCreateIn(name="默认参数", default_model_id=1).model_dump(exclude={"skill_ids", "tool_ids", "mcp_connections", "builtin_capabilities"}),
+                )
                 existing = AgentConfig(owner_id=1, name="已存参数", default_model_id=1, max_output_tokens=2048, model_timeout_seconds=60)
                 db.add_all([agent, existing])
                 await db.flush()
                 assert (agent.max_output_tokens, agent.model_timeout_seconds, agent.tool_timeout_seconds) == (8192, 300, 240)
-                run = await create_run(db, 1, input_text="默认运行参数")
+                run = await create_run(db, 1, input_text="默认运行参数", run_settings=config.to_run_runtime_settings())
                 assert (run.agent_max_output_tokens, run.model_timeout_seconds, run.tool_timeout_seconds) == (8192, 300, 240)
                 snapshot_id, existing_id = run.id, existing.id
             monkeypatch.setattr(config, "AGENT_DEFAULT_MAX_OUTPUT_TOKENS", 16384)
@@ -302,34 +298,34 @@ def test_runtime_default_migration_preserves_rows(tmp_path: Path) -> None:
         """仅迁移测试数据库，不读取或改写本地业务库。"""
         subprocess.run([sys.executable, "-m", "alembic", action, revision], cwd=root, env=env, capture_output=True, check=True, text=True)
 
-    async def seed() -> tuple[int, str]:
-        """在旧版真实表结构中写入一组明确的历史参数。"""
-        engine = create_async_engine(f"sqlite+aiosqlite:///{database}")
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
-        try:
-            async with sessions.begin() as db:
-                db.add(Admin(id=1, username="migration-user", password="not-used"))
-                agent = AgentConfig(
-                    owner_id=1,
-                    name="历史配置",
-                    default_model_id=1,
-                    max_output_tokens=2048,
-                    model_timeout_seconds=60,
-                    tool_timeout_seconds=30,
-                )
-                db.add(agent)
-                run = await create_run(db, 1, input_text="保留快照", model_timeout_seconds=75, tool_timeout_seconds=45, agent_max_output_tokens=3072)
-                return agent.id, run.id
-        finally:
-            await engine.dispose()
+    def seed() -> tuple[int, str]:
+        with sqlite3.connect(database) as connection:
+            connection.execute(
+                "INSERT INTO yp_admin (id, username, password, is_tourist, create_time, update_time, create_timestamp, update_timestamp) "
+                "VALUES (1, 'migration-user', 'not-used', 0, '2026-01-01', '2026-01-01', 1, 1)",
+            )
+            cursor = connection.execute(
+                "INSERT INTO yp_agent_config "
+                "(owner_id, name, system_prompt, default_model_id, temperature, max_output_tokens, model_timeout_seconds, tool_timeout_seconds, enabled, version, create_time, update_time, create_timestamp, update_timestamp) "
+                "VALUES (1, '历史配置', '', 1, 1, 2048, 60, 30, 1, 1, '2026-01-01', '2026-01-01', 1, 1)",
+            )
+            agent_id = int(cursor.lastrowid)
+            run_id = "run-default-migration-1"
+            connection.execute(
+                "INSERT INTO yp_agent_run "
+                "(id, owner_id, thread_id, state, version, event_seq, agent_max_output_tokens, model_timeout_seconds, tool_timeout_seconds, create_time, update_time, create_timestamp, update_timestamp) "
+                "VALUES (?, 1, 'thread-1', 'queued', 0, 1, 3072, 75, 45, '2026-01-01', '2026-01-01', 1, 1)",
+                (run_id,),
+            )
+            return agent_id, run_id
 
-    migrate("upgrade", "head")
-    agent_id, run_id = asyncio.run(seed())
+    migrate("upgrade", "048")
+    agent_id, run_id = seed()
     migrate("downgrade", "046")
-    for action, revision, expected_default in (("upgrade", "head", None), ("downgrade", "046", "'120'"), ("upgrade", "head", None)):
+    for action, revision, expected_default in (("upgrade", "048", None), ("downgrade", "046", "'120'"), ("upgrade", "head", None)):
         migrate(action, revision)
         with sqlite3.connect(database) as connection:
-            if revision == "head":
+            if revision in {"048", "head"}:
                 assert connection.execute("SELECT thinking_mode FROM yp_agent_config WHERE id=?", (agent_id,)).fetchone() == ("auto",)
                 assert connection.execute("SELECT agent_thinking_mode FROM yp_agent_run WHERE id=?", (run_id,)).fetchone() == ("auto",)
             for table in ("yp_agent_config", "yp_agent_run"):

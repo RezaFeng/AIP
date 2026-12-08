@@ -13,7 +13,7 @@ import os
 import signal
 import sys
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 from uuid import uuid4
@@ -68,10 +68,6 @@ from app.services.mcp.provider import McpToolProvider
 from app.services.mcp.sessions import RunMcpSessions
 from app.services.tools.resources import prune_tool_resources
 from app.services.tools.sandbox_sessions import SandboxSessionManager, hibernate_expired_sandboxes
-from app.services.knowledge.jobs import process_next_knowledge_job, prune_deleted_knowledge_blobs
-from app.services.memory.embeddings import process_next_memory_embedding
-from app.services.memory.extraction import process_next_memory_job, prune_memory_job_metadata
-from app.services.memory.service import prune_inactive_memories
 
 HEARTBEAT_PRUNE_INTERVAL_SECONDS = 3600
 
@@ -85,21 +81,6 @@ async def _heartbeat_loop(worker_id: str, heartbeat_seconds: float) -> None:
                 await touch_worker(db, worker_id)
         except Exception as exc:
             logger.error("执行器心跳写入失败：{}", type(exc).__name__)
-
-
-async def _background_job_loop(
-    process_job: Callable[[async_sessionmaker[AsyncSession]], Awaitable[bool]],
-    job_name: str,
-    idle_seconds: float,
-) -> None:
-    """在一个执行槽内逐个领取后台任务，无可用任务时按间隔轮询。"""
-    while True:
-        try:
-            if await process_job(AsyncSessionLocal):
-                continue
-        except Exception as exc:
-            logger.error("{}调度失败：{}", job_name, type(exc).__name__)
-        await asyncio.sleep(idle_seconds)
 
 
 async def _tool_resource_loop(settings: AppSettings, sandbox_manager: SandboxSessionManager) -> None:
@@ -120,30 +101,6 @@ async def _tool_resource_loop(settings: AppSettings, sandbox_manager: SandboxSes
         except Exception as exc:
             logger.error("工具资源核对失败：{}", type(exc).__name__)
         await asyncio.sleep(settings.script_sandbox.resource_reconcile_seconds)
-
-
-async def _knowledge_cleanup_loop(idle_seconds: float, settings: AppSettings) -> None:
-    """定期清理已删除的知识库原文。"""
-    while True:
-        try:
-            await prune_deleted_knowledge_blobs(AsyncSessionLocal, settings=settings)
-        except Exception as exc:
-            logger.error("知识库原文清理失败：{}", type(exc).__name__)
-        await asyncio.sleep(idle_seconds)
-
-
-async def _memory_cleanup_loop(idle_seconds: float) -> None:
-    """定期清理失效记忆及历史提炼任务元数据。"""
-    while True:
-        try:
-            async with AsyncSessionLocal.begin() as db:
-                await prune_inactive_memories(db)
-            await prune_memory_job_metadata(AsyncSessionLocal)
-        except Exception as exc:
-            logger.error("个人记忆清理失败：{}", type(exc).__name__)
-            await asyncio.sleep(idle_seconds)
-        else:
-            await asyncio.sleep(60)
 
 
 async def _dispatch_runs(
@@ -274,11 +231,7 @@ async def run_worker(
                 reconciled = await reconcile_expired_runs(AsyncSessionLocal, checkpoint_path, settings=app_settings.run)
                 await mcp_pool.sweep()
                 if once:
-                    await prune_deleted_knowledge_blobs(AsyncSessionLocal, settings=app_settings)
                     await prune_deleted_workspace_data(AsyncSessionLocal, settings=app_settings.workspace, app_settings=app_settings)
-                    await process_next_knowledge_job(AsyncSessionLocal, settings=app_settings)
-                    await process_next_memory_job(AsyncSessionLocal)
-                    await process_next_memory_embedding(AsyncSessionLocal, settings=app_settings.knowledge)
                 prune_due = last_prune_at is None or time.monotonic() - last_prune_at >= HEARTBEAT_PRUNE_INTERVAL_SECONDS
                 async with AsyncSessionLocal.begin() as db:
                     recovered = await recover_expired_runs(db)
@@ -333,33 +286,11 @@ async def run_worker(
                             settings=app_settings,
                         ),
                     )
-                    background_tasks.extend((
+                    background_tasks.append(
                         asyncio.create_task(
                             _answer_publication_loop(root, idle_seconds, app_settings.artifact, redis_enabled=app_settings.run.redis_enabled),
                         ),
-                        asyncio.create_task(_knowledge_cleanup_loop(idle_seconds, app_settings)),
-                        asyncio.create_task(_memory_cleanup_loop(idle_seconds)),
-                    ))
-                    queues = [
-                        (process_next_memory_job, "记忆提炼", config.WORKER_MEMORY_EXTRACTION_CONCURRENCY),
-                        (
-                            lambda sessions: process_next_knowledge_job(sessions, settings=app_settings),
-                            "知识索引",
-                            config.WORKER_KNOWLEDGE_INDEX_CONCURRENCY,
-                        ),
-                    ]
-                    if app_settings.knowledge.memory_embedding_model_id is not None:
-                        queues.append(
-                            (
-                                lambda sessions: process_next_memory_embedding(sessions, settings=app_settings.knowledge),
-                                "记忆向量补建",
-                                config.WORKER_MEMORY_EMBEDDING_CONCURRENCY,
-                            )
-                        )
-                    for process_job, job_name, concurrency in queues:
-                        for _ in range(concurrency):
-                            background_tasks.append(asyncio.create_task(_background_job_loop(process_job, job_name, idle_seconds)))
-                        logger.info("{}并发上限 {}", job_name, concurrency)
+                    )
                     logger.info("执行器已启动，运行并发上限 {}", config.WORKER_RUN_CONCURRENCY)
             except Exception as exc:
                 # 独立执行器只记录异常类别，避免将凭据或消息正文写入日志。

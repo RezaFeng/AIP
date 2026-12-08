@@ -73,8 +73,6 @@ class RunCallKind(StrEnum):
 
     SKILL = "skill"
     TOOL = "tool"
-    KNOWLEDGE = "knowledge"
-    MEMORY = "memory"
     MCP = "mcp"
     PLAN = "plan"
 
@@ -131,9 +129,6 @@ class RunEventType(StrEnum):
     TOOL_COMPLETED = "tool_completed"
     TOOL_FAILED = "tool_failed"
     TASK_LIST_UPDATED = "task_list_updated"
-    MEMORY_RETRIEVED = "memory_retrieved"
-    MEMORY_CONTEXT_PREPARED = "memory_context_prepared"
-    MEMORY_AUTO_INJECTED = "memory_auto_injected"
     ARTIFACT_PUBLISHED = "artifact_published"
 
 

@@ -16,7 +16,6 @@ from app.core.config import get_config
 from app.core.enums.mcp import McpSelectionMode
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.tool import BuiltinCapability, ToolApprovalMode
-from app.core.enums.knowledge import KnowledgeAnswerMode
 from app.schemas.runtime_limits import ModelTimeout, ToolTimeout, OutputTokens
 from pydantic import model_validator
 
@@ -59,11 +58,6 @@ class AgentCreateIn(BaseModel):
         description="单次最大输出 Token 数；null 表示不向供应商指定额度，创建时省略使用平台默认值",
         examples=[4096, None],
     )
-    knowledge_mode: KnowledgeAnswerMode = Field(
-        default=KnowledgeAnswerMode.AUTO,
-        description="知识回答模式；auto 按相关性检索并自然回答一般问题，knowledge_only 仅依据知识库证据回答",
-        examples=["auto", "knowledge_only"],
-    )
     thinking_mode: ModelThinkingMode = Field(
         default=ModelThinkingMode.AUTO,
         description="思考模式；auto 跟随上游，enabled/disabled 要求兼容服务支持 enable_thinking",
@@ -99,8 +93,6 @@ class AgentCreateIn(BaseModel):
 
     mcp_connections: list[AgentMcpConnectionIn] = Field(default_factory=list, description="按连接选择的已发布工具及固定版本")
 
-    knowledge_base_ids: list[int] = Field(default_factory=list, max_length=8, description="关联的授权知识库 ID，不随 Agent 共享权限", examples=[[1, 2]])
-
 
 class AgentUpdateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -118,11 +110,6 @@ class AgentUpdateIn(BaseModel):
         default=None,
         description="单次最大输出 Token 数；null 表示不向供应商指定额度，省略则保留原值",
         examples=[4096, None],
-    )
-    knowledge_mode: KnowledgeAnswerMode | None = Field(
-        default=None,
-        description="知识回答模式；省略保留原值，不允许显式为空",
-        examples=["auto", "knowledge_only"],
     )
     thinking_mode: ModelThinkingMode | None = Field(
         default=None,
@@ -151,8 +138,6 @@ class AgentUpdateIn(BaseModel):
 
     mcp_connections: list[AgentMcpConnectionIn] | None = Field(default=None, description="替换连接工具选择，空列表清除，省略保留")
 
-    knowledge_base_ids: list[int] | None = Field(default=None, max_length=8, description="替换关联的知识库 ID 列表", examples=[[1, 2]])
-
 
 class AgentOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -168,7 +153,6 @@ class AgentOut(BaseModel):
     default_model_id: int = Field(description="默认模型 ID", examples=[1])
     temperature: Decimal = Field(description="生成温度", examples=["0.70"])
     max_output_tokens: int | None = Field(description="单次最大输出 Token 数；null 表示由供应商决定", examples=[4096, None])
-    knowledge_mode: KnowledgeAnswerMode = Field(description="知识回答模式", examples=["auto", "knowledge_only"])
     thinking_mode: ModelThinkingMode = Field(description="模型思考模式", examples=["auto"])
     model_timeout_seconds: int | None = Field(description="单次模型生成超时秒数；null 不设置平台倒计时", examples=[60, None])
     tool_timeout_seconds: int = Field(description="单次工具执行超时秒数", examples=[30])
@@ -180,7 +164,6 @@ class AgentOut(BaseModel):
     version: int = Field(description="配置版本号", examples=[1])
     skill_ids: list[int] = Field(default_factory=list, description="关联的 Skill ID", examples=[[1, 2]])
     tool_ids: list[int] = Field(default_factory=list, description="直接关联的用户 Tool ID", examples=[[1, 2]])
-    knowledge_base_ids: list[int] = Field(default_factory=list, description="关联知识库 ID", examples=[[1, 2]])
     mcp_connections: list[AgentMcpConnectionIn] = Field(default_factory=list, description="按连接明确固定的工具版本")
     create_time: datetime = Field(description="创建时间", examples=["2026-10-26T11:00:00"])
     update_time: datetime = Field(description="更新时间", examples=["2026-10-26T11:00:00"])

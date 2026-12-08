@@ -26,7 +26,6 @@ from app.db.session import get_db_session
 from app.models.auth import Admin
 from app.models.run import AgentRun
 from app.models.artifact import Artifact
-from app.models.knowledge import KnowledgeDocumentVersion
 from app.models.base import shanghai_now
 from app.schemas.artifact import ArtifactOut
 from app.schemas.artifact_cleanup import ArtifactCleanupIn
@@ -267,9 +266,6 @@ async def delete_artifact(artifact_id: str, actor: Admin = Depends(get_current_a
     item = await _owned_artifact(db, artifact_id, actor.id, check_result_source=False)
     if item.source == ArtifactOrigin.SKILL_RESOURCE:
         raise CustomException(status_code=409, custom_code=10005, detail="Skill 模板是不可变版本资源，不能单独删除")
-    knowledge_version = await db.scalar(select(KnowledgeDocumentVersion.id).where(KnowledgeDocumentVersion.artifact_id == artifact_id).limit(1))
-    if knowledge_version is not None:
-        raise CustomException(status_code=409, custom_code=10005, detail="知识库原始文件须通过知识文档删除接口管理")
     item.state = ArtifactState.DELETED
     item.is_deleted = 1
     await db.commit()

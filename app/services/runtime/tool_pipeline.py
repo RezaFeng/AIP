@@ -55,7 +55,6 @@ from app.services.tools.execution import (
     tool_execution_slot,
 )
 from app.services.tools.metrics import record_tool_execution_metric
-from app.services.tools.registry import ToolContext
 from app.services.tools.result_cache import resolve_tool_result_cache
 
 CONTROL_PLANE_TOOLS = frozenset({"update_task_list", "tool_search", "search_skills", "load_skill"})
@@ -125,7 +124,6 @@ class HarnessToolPipeline:
         skill_files: dict[str, str],
         session_allowed_names: Iterable[str],
         resuming_call_ids: set[str],
-        memory_context: ToolContext | None = None,
     ) -> None:
         self.context = context
         self.sessions = sessions
@@ -144,7 +142,6 @@ class HarnessToolPipeline:
         self.session_allowed_names: frozenset[str] = frozenset(session_allowed_names)
         self.resuming_call_ids = set(resuming_call_ids)
         self.approved_call_ids: set[str] = set()
-        self.memory_context = memory_context
         self.tools_by_name: dict[str, BaseTool] = {item.name: item for item in tools}
         if skill_files and "read_file" not in self.tools_by_name:
             self.tools_by_name["read_file"] = build_skill_read_file_tool(skill_files)
@@ -703,7 +700,7 @@ class HarnessToolPipeline:
         )
         async with self.sessions.begin() as db:
             if spec is not None and spec.on_result is not None:
-                await spec.on_result(db, self.memory_context, tool_call_id, result)
+                await spec.on_result(db, None, tool_call_id, result)
             await append_tool_event(
                 db,
                 self.run_id,

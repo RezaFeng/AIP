@@ -45,8 +45,6 @@ SENSITIVE_FIELDS = {
     "files",
     "query",
     "extractedtext",
-    "evidencereference",
-    "memorytext",
     "samples",
 }
 
@@ -66,17 +64,14 @@ class ArtifactUploadLimitMiddleware:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """拒绝超限请求，包括未声明 Content-Length 的流式上传。"""
         path, method = scope.get("path", ""), scope.get("method")
-        knowledge_upload = path.startswith("/api/v1/knowledge-bases/") and "/documents" in path and method in ("POST", "PUT")
         artifact_upload = path == "/api/v1/artifacts/uploads" and method == "POST"
         skill_upload = path.startswith("/api/v1/skills/") and method in ("POST", "PUT")
-        if scope["type"] != "http" or not (artifact_upload or knowledge_upload or skill_upload):
+        if scope["type"] != "http" or not (artifact_upload or skill_upload):
             await self.app(scope, receive, send)
             return
         headers = _decode_headers(scope.get("headers", []))
         content_length = headers.get("content-length")
         request_limit = 5 * get_config().ARTIFACT_UPLOAD_MAX_BYTES + 1024 * 1024
-        if knowledge_upload:
-            request_limit = 11 * 1024 * 1024
         if skill_upload:
             request_limit = 33 * 1024 * 1024
         if self.max_bytes is not None:
@@ -270,8 +265,7 @@ class RequestLoggingMiddleware:
         body = b""
         route = path.rstrip("/")
         private_body = (
-            route == "/api/v1/memories"
-            or route.startswith(("/api/v1/memories/", "/api/v1/workspace/threads/"))
+            route.startswith("/api/v1/workspace/threads/")
             or route.startswith("/api/v1/agents/") and route.endswith("/ag-ui")
         )
         if not private_body and self._should_read_body(method, headers):

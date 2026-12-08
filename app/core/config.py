@@ -16,12 +16,10 @@ from urllib.parse import quote_plus
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.enums.mcp import McpToolSchemaMode
-from app.core.enums.knowledge import KnowledgeVectorBackend
 from app.core.settings import (
     AppSettings,
     ArtifactStorageSettings,
     CodeSandboxSettings,
-    KnowledgeSettings,
     McpSettings,
     RunRuntimeSettings,
     ScriptSandboxSettings,
@@ -181,9 +179,6 @@ class BaseConfig(BaseSettings):
     WORKER_HEALTH_FILE: str = Field(default="", description="当前 worker 心跳标识文件，留空不写入，容器探针逐进程核对", examples=["/tmp/y-point-worker-id"])
     WORKER_RUN_CONCURRENCY: int = Field(default=10, ge=1, description="单个 Worker 同时执行的对话运行上限", examples=[4, 1])
     WORKER_WORKSPACE_COORDINATION_CONCURRENCY: int = Field(default=8, ge=1, description="单个 Worker 同时推进的工作区汇总轮次上限", examples=[2, 1])
-    WORKER_MEMORY_EXTRACTION_CONCURRENCY: int = Field(default=8, ge=1, description="单个 Worker 同时执行的记忆提炼任务上限", examples=[2, 1])
-    WORKER_MEMORY_EMBEDDING_CONCURRENCY: int = Field(default=8, ge=1, description="单个 Worker 同时执行的记忆向量补建任务上限", examples=[1, 2])
-    WORKER_KNOWLEDGE_INDEX_CONCURRENCY: int = Field(default=4, ge=1, description="单个 Worker 同时执行的知识索引任务上限", examples=[1, 2])
     WORKER_TOOL_ENVIRONMENT_CONCURRENCY: int = Field(default=4, ge=1, description="单个 Worker 同时准备的工具依赖环境上限", examples=[1, 2])
 
     # AGENT配置参数
@@ -303,27 +298,6 @@ class BaseConfig(BaseSettings):
         examples=[["https://tools.example.com/mcp"]],
     )
 
-    # 知识库配置参数
-    KNOWLEDGE_VECTOR_BACKEND: KnowledgeVectorBackend = Field(
-        default=KnowledgeVectorBackend.EXACT,
-        description="知识向量距离后端，pgvector 须在 PostgreSQL 显式安装",
-        examples=["exact"],
-    )
-    KNOWLEDGE_SEARCH_TIMEOUT_SECONDS: int = Field(default=60, gt=0, description="单次知识检索时限，HTTP 与 Agent 共用", examples=[60])
-    KNOWLEDGE_EMBEDDING_TIMEOUT_SECONDS: int = Field(default=60, gt=0, description="单批嵌入请求时限，检索及索引共用", examples=[60])
-
-    KNOWLEDGE_PDF_OCR_ENABLED: bool = Field(default=True, description="允许 PDF 扫描页使用本地 OCR，仍须安装引擎和语言包", examples=[True])
-    KNOWLEDGE_PDF_OCR_COMMAND: str = Field(default="tesseract", min_length=1, description="本地 Tesseract 可执行文件名称或绝对路径", examples=["tesseract"])
-    KNOWLEDGE_PDF_OCR_LANGUAGES: str = Field(
-        default="chi_sim+eng",
-        pattern=r"^[A-Za-z0-9_]+(?:\+[A-Za-z0-9_]+)*$",
-        description="本地 OCR 语言包组合，缺失时明确失败，不自动下载",
-        examples=["chi_sim+eng"],
-    )
-    KNOWLEDGE_PDF_OCR_MIN_CONFIDENCE: int = Field(default=60, ge=0, le=100, description="PDF 页 OCR 字符加权最低置信度，低于阈值不发布", examples=[60])
-    KNOWLEDGE_PDF_OCR_MAX_PAGES: int = Field(default=20, ge=1, le=50, description="单份 PDF 最多执行 OCR 的页数", examples=[20])
-    KNOWLEDGE_PDF_OCR_DPI: int = Field(default=180, ge=120, le=240, description="PDF OCR 渲染分辨率，另受单页像素上限约束", examples=[180])
-
     # TOOL配置参数
     TOOL_CALL_GLOBAL_LIMIT: int = Field(default=16, ge=1, le=1024, description="全部进程的工具调用并发上限", examples=[16])
     TOOL_CALL_USER_LIMIT: int = Field(default=4, ge=1, le=1024, description="单用户工具调用并发上限", examples=[4])
@@ -340,9 +314,6 @@ class BaseConfig(BaseSettings):
 
     # SSE 票据 Cookie 配置参数
     STREAM_COOKIE_SECURE: bool | None = Field(default=None, description="SSE 票据 Cookie 是否仅通过 HTTPS 发送；未配置时由应用环境决定")
-
-    # 个人记忆配置参数
-    MEMORY_EMBEDDING_MODEL_ID: int | None = Field(default=None, gt=0, description="显式指定个人记忆使用的已验证嵌入模型 ID", examples=[None, 12])
 
     # 工作区对话配置参数
     WORKSPACE_CHAT_DISPATCH_ENABLED: bool = Field(default=True, description="允许工作区提交新轮次", examples=[True])
@@ -619,21 +590,6 @@ class BaseConfig(BaseSettings):
             dependency_storage_dir=self.SCRIPT_DEPENDENCY_STORAGE_DIR,
         )
 
-    def to_knowledge_settings(self) -> KnowledgeSettings:
-        """导出不可变的知识库与记忆嵌入配置快照。"""
-        return KnowledgeSettings(
-            vector_backend=self.KNOWLEDGE_VECTOR_BACKEND,
-            search_timeout_seconds=self.KNOWLEDGE_SEARCH_TIMEOUT_SECONDS,
-            embedding_timeout_seconds=self.KNOWLEDGE_EMBEDDING_TIMEOUT_SECONDS,
-            pdf_ocr_enabled=self.KNOWLEDGE_PDF_OCR_ENABLED,
-            pdf_ocr_command=self.KNOWLEDGE_PDF_OCR_COMMAND,
-            pdf_ocr_languages=self.KNOWLEDGE_PDF_OCR_LANGUAGES,
-            pdf_ocr_min_confidence=self.KNOWLEDGE_PDF_OCR_MIN_CONFIDENCE,
-            pdf_ocr_max_pages=self.KNOWLEDGE_PDF_OCR_MAX_PAGES,
-            pdf_ocr_dpi=self.KNOWLEDGE_PDF_OCR_DPI,
-            memory_embedding_model_id=self.MEMORY_EMBEDDING_MODEL_ID,
-        )
-
     def to_workspace_settings(self) -> WorkspaceSettings:
         """导出不可变的工作区协作配置快照。"""
         return WorkspaceSettings(
@@ -682,7 +638,6 @@ class BaseConfig(BaseSettings):
             script_sandbox=self.to_script_sandbox_settings(),
             code_sandbox=self.to_code_sandbox_settings(),
             mcp=self.to_mcp_settings(),
-            knowledge=self.to_knowledge_settings(),
             workspace=self.to_workspace_settings(),
         )
 

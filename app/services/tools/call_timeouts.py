@@ -22,8 +22,6 @@ def effective_tool_timeout(
         return min(agent_timeout, active.mcp.call_timeout_seconds)
     if kind == ToolKind.SCRIPT:
         return min(agent_timeout, active.script_sandbox.execution_timeout_seconds)
-    if tool_name in {"search_knowledge_base", "read_knowledge_context"}:
-        return min(agent_timeout, active.knowledge.search_timeout_seconds)
     if tool_name == "execute_python":
         return min(agent_timeout, active.code_sandbox.timeout_seconds)
     return agent_timeout

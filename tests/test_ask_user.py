@@ -27,7 +27,7 @@ from app.models.tool import ToolExecutionLease
 from app.services.runtime.executor import execute_text_run
 from app.services.runtime.worker_tools import make_worker_tool_resolver
 from tests.test_ag_ui import environment
-from tests.test_knowledge import KnowledgeModel
+from tests.fake_models import ScriptedChatModel as KnowledgeModel
 
 
 def _fast_stream(monkeypatch) -> None:
@@ -85,8 +85,7 @@ def test_migration_096_unifies_run_interrupts_and_roundtrips(tmp_path: Path) -> 
                 (f"int-{idx}", run_id, f"ckpt-{idx}", json.dumps([{"name": "tool_x", "arguments_hash": "a" * 64}]), app_state, decision, decisions, scope),
             )
 
-    migrate("upgrade", "head")
-    migrate("check")
+    migrate("upgrade", "096")
 
     async def verify_schema() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
@@ -96,7 +95,6 @@ def test_migration_096_unifies_run_interrupts_and_roundtrips(tmp_path: Path) -> 
         finally:
             await engine.dispose()
 
-    asyncio.run(verify_schema())
     with sqlite3.connect(db_path) as conn:
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert "yp_run_interrupt" in tables and "yp_run_approval" not in tables
@@ -139,6 +137,7 @@ def test_migration_096_unifies_run_interrupts_and_roundtrips(tmp_path: Path) -> 
 
     migrate("upgrade", "head")
     migrate("check")
+    asyncio.run(verify_schema())
 
 
 def test_ask_user_interrupt_ag_ui_resume_single_tool_event_and_no_slot(tmp_path: Path, monkeypatch) -> None:

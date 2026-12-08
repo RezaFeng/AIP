@@ -121,9 +121,13 @@ def test_active_thread_migration_backfills_only_unfinished_runs(tmp_path: Path) 
             await engine.dispose()
 
     asyncio.run(seed())
-    migrate("upgrade", "head")
-    asyncio.run(inspect_rows())
-    migrate("downgrade", "-1")
+    migrate("upgrade", "028")
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT state, active_thread_id FROM yp_agent_run ORDER BY id").fetchall() == [
+            ("queued", "shared-thread"),
+            ("completed", None),
+        ]
+    migrate("downgrade", "027")
     migrate("upgrade", "head")
     migrate("check")
     asyncio.run(inspect_rows())
@@ -404,9 +408,6 @@ async def _exercise_isolated_migrations(
                         assert protocol[0]["type"] == "RUN_STARTED"
                         assert protocol[-1]["type"] == "RUN_FINISHED"
                         assert (await client.get(f"/api/v1/runs/{run_id}/ag-ui/snapshot", headers=outsider)).status_code == 404
-                        from tests.test_knowledge_integration import exercise_native_knowledge
-
-                        await exercise_native_knowledge(client, sessions, owned, outsider)
                         removed = await client.delete(f"/api/v1/artifacts/{file_id}", headers=owned)
                         assert removed.status_code == 200, removed.text
                         assert (await client.get(f"/api/v1/artifacts/{file_id}/download", headers=owned)).status_code == 404
@@ -470,8 +471,7 @@ def test_multi_template_migration_preserves_legacy_and_guards_downgrade(tmp_path
             "(skill_id, skill_version, artifact_id, fields_schema, create_time, update_time, create_timestamp, update_timestamp) "
             "VALUES (1, 2, 'legacy', '{}', '2026-11-05', '2026-11-05', 1, 1)",
         )
-    migrate("upgrade", "head")
-    migrate("check")
+    migrate("upgrade", "045")
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT template_key, artifact_id FROM yp_skill_template").fetchall() == [("报告模板.docx", "legacy")]
         connection.execute(
@@ -487,8 +487,7 @@ def test_multi_template_migration_preserves_legacy_and_guards_downgrade(tmp_path
         assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "045"
         connection.execute("DELETE FROM yp_skill_template WHERE template_key = 'other.docx'")
     migrate("downgrade", "044")
-    migrate("upgrade", "head")
-    migrate("check")
+    migrate("upgrade", "045")
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT template_key, artifact_id FROM yp_skill_template").fetchall() == [("报告模板.docx", "legacy")]
 
@@ -509,8 +508,7 @@ def test_skill_package_migration_guards_downgrade(tmp_path: Path) -> None:
         """只在隔离数据库上运行迁移命令。"""
         return subprocess.run([sys.executable, "-m", "alembic", *args], cwd=root, env=env, check=check, capture_output=True, text=True)
 
-    migrate("upgrade", "head")
-    migrate("check")
+    migrate("upgrade", "046")
     with sqlite3.connect(database) as connection:
         connection.execute(
             "INSERT INTO yp_skill_draft "
@@ -551,6 +549,8 @@ def test_alembic_ignores_only_independently_managed_checkpoint_tables(tmp_path: 
             timeout=60,
         )
 
+    assert migrate("upgrade", "098").returncode == 0
+    assert migrate("downgrade", "054").returncode == 0
     upgraded = migrate("upgrade", "head")
     assert upgraded.returncode == 0, upgraded.stderr
     with sqlite3.connect(database) as connection:
@@ -558,8 +558,6 @@ def test_alembic_ignores_only_independently_managed_checkpoint_tables(tmp_path: 
             connection.execute(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY)")
     clean = migrate("check")
     assert clean.returncode == 0, clean.stderr
-    assert migrate("downgrade", "054").returncode == 0
-    assert migrate("upgrade", "head").returncode == 0
     with sqlite3.connect(database) as connection:
         connection.execute("CREATE TABLE yp_deployment_unexpected (id INTEGER PRIMARY KEY)")
     drift = migrate("check")
@@ -597,7 +595,11 @@ def test_drop_cost_budget_and_pricing_migration_roundtrip(tmp_path: Path) -> Non
         finally:
             await engine.dispose()
 
-    asyncio.run(verify_head_schema())
+    with sqlite3.connect(database) as connection:
+        model_columns = {row[1] for row in connection.execute("PRAGMA table_info(yp_model_catalog)")}
+        assert not ({"input_price", "output_price", "price_currency"} & model_columns)
+        run_columns = {row[1] for row in connection.execute("PRAGMA table_info(yp_agent_run)")}
+        assert not ({"max_estimated_cost", "estimated_cost", "cost_input_price", "cost_output_price", "cost_currency"} & run_columns)
     migrate("downgrade", "096")
     with sqlite3.connect(database) as connection:
         model_columns = {row[1] for row in connection.execute("PRAGMA table_info(yp_model_catalog)")}

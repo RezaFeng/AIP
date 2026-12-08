@@ -250,7 +250,6 @@ def test_cooldown_isolated_admission_and_recovery(tmp_path: Path, monkeypatch: p
             assert requests == ["429"]
             assert await send(recover, provider_id=2) == "OK"
             assert await send(recover, operation=UpstreamRetryOperation.SUMMARY) == "OK"
-            assert await send(recover, operation=UpstreamRetryOperation.KNOWLEDGE_EMBEDDING) == "OK"
             async with sessions.begin() as db:
                 row = await db.get(ProviderRetryCooldown, (1, UpstreamRetryOperation.CHAT))
                 row.blocked_until = shanghai_now(naive=True) - timedelta(seconds=1)
@@ -264,7 +263,7 @@ def test_cooldown_isolated_admission_and_recovery(tmp_path: Path, monkeypatch: p
                     probe_release.set()
             assert recovered.result() == "OK"
             assert await send(recover) == "OK"
-            assert requests == ["429", "200", "200", "200", "200", "200"]
+            assert requests == ["429", "200", "200", "200", "200"]
         finally:
             await engine.dispose()
 

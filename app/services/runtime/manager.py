@@ -30,7 +30,6 @@ from app.core.enums.run import (
 )
 from app.core.enums.tool import BuiltinCapability, ToolInvocationState
 from app.core.enums.skill import SkillActivityPhase
-from app.core.enums.knowledge import KnowledgeAnswerMode
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.settings import ArtifactStorageSettings, RunRuntimeSettings
 from app.models.run import AgentRun
@@ -153,7 +152,6 @@ async def create_run(
     agent_temperature: Decimal | None = None,
     agent_max_output_tokens: int | None | EllipsisType = ...,
     agent_thinking_mode: str = ModelThinkingMode.AUTO,
-    agent_knowledge_mode: str = KnowledgeAnswerMode.AUTO,
     agent_builtin_capabilities: list[str] | None = None,
     thread_id: str | None = None,
     request_key: str | None = None,
@@ -185,7 +183,6 @@ async def create_run(
     if input_text is not None and (not input_text.strip() or len(input_text) > 32768):
         raise ValueError("用户输入为空或超过长度限制")
     agent_thinking_mode = ModelThinkingMode(agent_thinking_mode)
-    agent_knowledge_mode = KnowledgeAnswerMode(agent_knowledge_mode)
     raw_capabilities = (
         [BuiltinCapability.CODE_EXECUTION.value]
         if agent_builtin_capabilities is None
@@ -224,7 +221,6 @@ async def create_run(
                 or existing.agent_temperature != agent_temperature
                 or existing.agent_max_output_tokens != agent_max_output_tokens
                 or existing.agent_thinking_mode != agent_thinking_mode
-                or existing.agent_knowledge_mode != agent_knowledge_mode
                 or (existing.agent_builtin_capabilities or []) != normalized_capabilities
                 or existing.model_timeout_seconds != model_timeout_seconds
                 or existing.tool_timeout_seconds != tool_timeout_seconds
@@ -285,7 +281,6 @@ async def create_run(
         agent_temperature=agent_temperature,
         agent_max_output_tokens=agent_max_output_tokens,
         agent_thinking_mode=agent_thinking_mode,
-        agent_knowledge_mode=agent_knowledge_mode,
         agent_builtin_capabilities=normalized_capabilities,
         request_key=request_key,
         model_timeout_seconds=model_timeout_seconds,

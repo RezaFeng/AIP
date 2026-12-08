@@ -6,7 +6,6 @@ from decimal import Decimal
 from sqlalchemy import Boolean, Integer, JSON, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.core.enums.knowledge import KnowledgeAnswerMode
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.tool import BuiltinCapability
 from app.core.settings import RunRuntimeSettings
@@ -35,13 +34,6 @@ class AgentConfig(CustomBaseModel):
         nullable=True,
         default=RunRuntimeSettings().agent_default_max_output_tokens,
         comment="单次最大输出 Token 数，空值跟随供应商",
-    )
-    knowledge_mode: Mapped[str] = mapped_column(
-        String(16),
-        nullable=False,
-        default=KnowledgeAnswerMode.AUTO,
-        server_default=KnowledgeAnswerMode.AUTO,
-        comment="知识回答模式：auto 智能融合，knowledge_only 仅知识库",
     )
     thinking_mode: Mapped[str] = mapped_column(
         String(16),

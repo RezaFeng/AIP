@@ -14,8 +14,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from app.core.config import get_config
 from app.models.run import AgentRun
 from tests.test_ag_ui import environment
-from tests.test_knowledge import KnowledgeModel
-from tests.test_memory_extraction import complete_turn
+from tests.fake_models import ScriptedChatModel as KnowledgeModel, complete_turn
 
 ROOT = "/api/v1/agents/1/sessions"
 HISTORY = "/api/v1/agents/1/ag-ui/threads"

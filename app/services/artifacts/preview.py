@@ -18,11 +18,9 @@ from docx.text.paragraph import Paragraph
 from openpyxl import load_workbook
 from pypdf import PdfReader
 
-from app.core.enums.knowledge import KnowledgeContentRole
 from app.core.enums.artifact import ArtifactPreviewKind
 from app.schemas.artifact import ArtifactPreviewOut, ArtifactPreviewSheet
-from app.services.knowledge.formats import PPTX_MEDIA_TYPE
-from app.services.knowledge.slides import parse_pptx_knowledge
+from app.services.artifacts.pptx_extract import PPTX_MEDIA_TYPE, SlideContentRole, parse_pptx_slides
 
 MAX_PREVIEW_CHARS = 100_000
 MAX_PREVIEW_ROWS = 200
@@ -165,7 +163,7 @@ def _pdf_html(content: bytes, budget: _PreviewBudget) -> str:
 def _presentation_html(content: bytes, budget: _PreviewBudget) -> str:
     """按幻灯片顺序生成隔离内容卡片，明确标记演讲者备注并转义全部文字。"""
     _check_office(content)
-    parsed = parse_pptx_knowledge(content)
+    parsed = parse_pptx_slides(content)
     pages: dict[int, list[dict]] = {}
     for block in parsed.blocks:
         pages.setdefault(block["page"], []).append(block)
@@ -184,11 +182,10 @@ def _presentation_html(content: bytes, budget: _PreviewBudget) -> str:
                 budget.truncated = True
                 break
             role = block["source_locator"]["role"]
-            if role == KnowledgeContentRole.NOTES and not notes:
+            if role == SlideContentRole.NOTES and not notes:
                 parts.append("<h3>演讲者备注</h3>")
                 notes = True
-            # 页标题已经展示，正文和表格保留来源中的完整阅读顺序。
-            if role == KnowledgeContentRole.HEADING:
+            if role == SlideContentRole.HEADING:
                 continue
             value = html.escape(budget.take(parsed.text[block["start"] : block["end"]]))
             parts.append(f"<pre>{value}</pre>")

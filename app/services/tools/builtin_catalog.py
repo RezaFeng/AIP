@@ -139,27 +139,6 @@ BUILTIN_TOOL_CATALOG: tuple[BuiltinToolEntry, ...] = (
         tier="capability",
         capability_key="code_execution",
     ),
-    BuiltinToolEntry(
-        model_name="search_knowledge_base",
-        display_name="知识库检索",
-        description="检索当前运行关联的知识库授权片段并返回定位引用",
-        tier="capability",
-        capability_key="knowledge_search",
-    ),
-    BuiltinToolEntry(
-        model_name="read_knowledge_context",
-        display_name="知识片段扩展",
-        description="按片段标识读取命中知识块前后的连续原文上下文",
-        tier="capability",
-        capability_key="knowledge_search",
-    ),
-    BuiltinToolEntry(
-        model_name="search_personal_memory",
-        display_name="个人记忆检索",
-        description="在个人会话中检索用户已保存的个人记忆条目",
-        tier="capability",
-        capability_key="personal_memory",
-    ),
 )
 
 

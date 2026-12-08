@@ -8,13 +8,10 @@ from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
 from app.services.mcp.provider import McpToolProvider
 from app.services.runtime.tool_sources_builtin import (
-    MEMORY_PROMPT_FRAGMENT,
     SKILL_REPORT_PROMPT_FRAGMENT,
     AskUserToolSource,
     CodeExecutionToolSource,
     DynamicSkillToolSource,
-    KnowledgeToolSource,
-    MemoryToolSource,
     SessionFileToolSource,
     SkillReportToolSource,
     TaskListToolSource,
@@ -38,14 +35,11 @@ from app.services.tools.sandbox_sessions import SandboxSessionManager
 ToolResolver = Callable[[AsyncSession, AgentRun], Awaitable[tuple[list[BaseTool], dict[str, bool]]]]
 
 __all__ = [
-    "MEMORY_PROMPT_FRAGMENT",
     "SKILL_REPORT_PROMPT_FRAGMENT",
     "AskUserToolSource",
     "CodeExecutionToolSource",
     "DynamicSkillToolSource",
-    "KnowledgeToolSource",
     "McpToolSource",
-    "MemoryToolSource",
     "ScriptToolSource",
     "SessionFileToolSource",
     "SkillReportToolSource",
@@ -68,10 +62,8 @@ __all__ = [
 
 def default_tool_sources() -> tuple[ToolSource, ...]:
     return (
-        KnowledgeToolSource(),
         SessionFileToolSource(),
         WorkspaceDelegationToolSource(),
-        MemoryToolSource(),
         WorkspaceDeliveryToolSource(),
         CodeExecutionToolSource(),
         SkillReportToolSource(),

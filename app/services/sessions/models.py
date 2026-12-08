@@ -17,7 +17,6 @@ from app.models.agent import AgentConfig
 from app.models.run import AgentRun
 from app.models.run import AgentRunMessage
 from app.models.session import AgentSession
-from app.models.knowledge import AgentKnowledgeBase
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.workspace import WorkspaceDispatch
@@ -64,8 +63,7 @@ async def effective_session_model(db: AsyncSession, session: AgentSession, agent
 
 
 async def requires_tools(db: AsyncSession, agent_id: int) -> bool:
-    """配置了 Tool、Skill 或知识库的 Agent 要求已验证工具能力。"""
-    for binding in (AgentTool, AgentMcpConnection, AgentSkill, AgentKnowledgeBase):
+    for binding in (AgentTool, AgentMcpConnection, AgentSkill):
         if await db.scalar(select(binding.id).where(binding.agent_id == agent_id).limit(1)) is not None:
             return True
     return False

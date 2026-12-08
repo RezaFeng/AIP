@@ -17,7 +17,6 @@ from app.core.enums.workspace import WorkspaceCoordination, WorkspaceMode
 from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings, WorkspaceSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
-from app.models.knowledge import AgentKnowledgeBase, KnowledgeBase
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
@@ -215,7 +214,6 @@ async def load_workspace_member_roster(
                     "tool_summaries": [],
                     "skill_summaries": [],
                     "mcp_summaries": [],
-                    "knowledge_summaries": [],
                     "owned_by_actor": agent_owner_id == owner_id,
                 }
             )
@@ -251,14 +249,6 @@ async def load_workspace_member_roster(
             .order_by(AgentMcpConnection.agent_id, McpConnection.id, McpConnectionTool.id),
         )
     ).all()
-    kb_rows = (
-        await db.execute(
-            select(AgentKnowledgeBase.agent_id, KnowledgeBase.name, KnowledgeBase.description)
-            .join(KnowledgeBase, KnowledgeBase.id == AgentKnowledgeBase.knowledge_base_id)
-            .where(AgentKnowledgeBase.agent_id.in_(versions), KnowledgeBase.is_deleted == 0)
-            .order_by(AgentKnowledgeBase.agent_id, KnowledgeBase.id),
-        )
-    ).all()
 
     tools_by_agent: dict[int, list[str]] = {}
     for aid, display_name, tool_name, tool_desc in tool_rows:
@@ -273,16 +263,12 @@ async def load_workspace_member_roster(
         bucket = mcp_by_agent.setdefault(aid, [])
         if summary not in bucket:
             bucket.append(summary)
-    kb_by_agent: dict[int, list[str]] = {}
-    for aid, kb_name, kb_desc in kb_rows:
-        kb_by_agent.setdefault(aid, []).append(f"{kb_name}: {(kb_desc or '')[:100]}")
 
     for member in roster:
         cid = member["id"]
         member["tool_summaries"] = tools_by_agent.get(cid, [])[:16]
         member["skill_summaries"] = skills_by_agent.get(cid, [])[:16]
         member["mcp_summaries"] = mcp_by_agent.get(cid, [])[:16]
-        member["knowledge_summaries"] = kb_by_agent.get(cid, [])[:12]
     return roster, versions
 
 
@@ -309,8 +295,8 @@ def build_lead_orchestrator_prompt(
         )
     else:
         sections.append(
-            "当前为「自动匹配」模式：日常问候、简单问答或无需专职成员工具/知识库的问题请直接作答；"
-            "若任务命中名册中某位或多位成员的专业职责、MCP 工具、脚本工具、Skill 或知识库，请调用 delegate_to_agent 委派执行并汇总结果。"
+            "当前为「自动匹配」模式：日常问候、简单问答或无需专职成员工具的问题请直接作答；"
+            "若任务命中名册中某位或多位成员的专业职责、MCP 工具、脚本工具或 Skill，请调用 delegate_to_agent 委派执行并汇总结果。"
         )
     sections.append(
         "委派规则：单次 delegate_to_agent 可批量并行派发互不依赖的任务；如需分阶段依赖（先查数再复核），可在第一波结果返回后再发起下一波 delegate_to_agent。"
@@ -336,8 +322,6 @@ def build_lead_orchestrator_prompt(
                 entry["skills"] = item["skill_summaries"]
             if item["mcp_summaries"]:
                 entry["mcp"] = item["mcp_summaries"]
-            if item["knowledge_summaries"]:
-                entry["knowledge_bases"] = item["knowledge_summaries"]
             roster_payload.append(entry)
         sections.append("可用专职成员名册：\n" + json.dumps(roster_payload, ensure_ascii=False))
     else:

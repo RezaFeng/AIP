@@ -6,7 +6,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from app.core.enums.knowledge import KnowledgeVectorBackend
 from app.core.enums.mcp import McpToolSchemaMode
 
 BASE_DIR = Path(__file__).resolve().parents[2]
@@ -111,22 +110,6 @@ class McpSettings:
 
 
 @dataclass(frozen=True, slots=True)
-class KnowledgeSettings:
-    """知识库向量检索、PDF OCR 与个人记忆嵌入配置。"""
-
-    vector_backend: KnowledgeVectorBackend = KnowledgeVectorBackend.EXACT
-    search_timeout_seconds: int = 60
-    embedding_timeout_seconds: int = 60
-    pdf_ocr_enabled: bool = True
-    pdf_ocr_command: str = "tesseract"
-    pdf_ocr_languages: str = "chi_sim+eng"
-    pdf_ocr_min_confidence: int = 60
-    pdf_ocr_max_pages: int = 20
-    pdf_ocr_dpi: int = 180
-    memory_embedding_model_id: int | None = None
-
-
-@dataclass(frozen=True, slots=True)
 class WorkspaceSettings:
     """工作区主对话调度与清理保留配置。"""
 
@@ -182,7 +165,6 @@ class AppSettings:
     script_sandbox: ScriptSandboxSettings = field(default_factory=ScriptSandboxSettings)
     code_sandbox: CodeSandboxSettings = field(default_factory=CodeSandboxSettings)
     mcp: McpSettings = field(default_factory=McpSettings)
-    knowledge: KnowledgeSettings = field(default_factory=KnowledgeSettings)
     workspace: WorkspaceSettings = field(default_factory=WorkspaceSettings)
 
 

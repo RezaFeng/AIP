@@ -21,7 +21,7 @@ from app.services.runtime.worker_tools import make_worker_tool_resolver
 from app.services.workspace.hooks import register_workspace_run_hooks
 from app.services.workspace.orchestrator import DELEGATE_TO_AGENT_TOOL, create_workspace_run
 from tests.test_ag_ui import environment
-from tests.test_knowledge import KnowledgeModel
+from tests.fake_models import ScriptedChatModel as KnowledgeModel
 
 
 async def _create_thread(client, headers) -> tuple[str, str]:
