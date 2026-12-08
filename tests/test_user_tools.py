@@ -66,7 +66,7 @@ from app.services.tools.assembly import make_worker_tool_resolver
 
 
 class ToolModel(FakeMessagesListChatModel):
-    """允许真实 DeepAgents 图绑定脚本 Tool 的假模型。"""
+    """允许真实 Harness 图绑定脚本 Tool 的假模型。"""
 
     tool_messages: list[ToolMessage] = []
 

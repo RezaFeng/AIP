@@ -34,7 +34,7 @@ def skill_text(name: str, body: str = "步骤") -> str:
 
 
 class SkillModel(FakeMessagesListChatModel):
-    """允许 DeepAgents 绑定文件读取工具的假模型。"""
+    """允许 Harness 运行时绑定工具的假模型。"""
 
     def bind_tools(self, tools, *, tool_choice=None, **kwargs):
         """让测试直接返回预先设置的工具调用。"""
@@ -77,7 +77,7 @@ def test_skill_api_and_run_authorization(tmp_path: Path, monkeypatch: pytest.Mon
     """私有 Skill 不可跨用户关联；公开版本固定并在撤权后拒绝运行加载。"""
     root = tmp_path / "artifacts"
     root.mkdir(mode=0o700)
-    monkeypatch.setattr(packages, "artifact_root", lambda: root)
+    monkeypatch.setattr(packages, "artifact_root", lambda *_args, **_kwargs: root)
 
     async def exercise() -> None:
         """使用隔离业务库与真实 HTTP 接口完成授权链。"""
@@ -291,15 +291,17 @@ def test_skill_api_and_run_authorization(tmp_path: Path, monkeypatch: pytest.Mon
 
 
 def test_selected_skills_only_locks_on_explicit_write_and_read_auth_is_lightweight(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """读取路径不加 FOR UPDATE，read_file 仅做轻量鉴权且不重载 SkillVersion 或触发 N+1。"""
+    """读取路径不加 FOR UPDATE，load_skill 仅做轻量鉴权且不重复批量加载全部 Skill。"""
+    from langchain_core.messages import AIMessage
+    from langchain_core.tools import ToolException
     from sqlalchemy import event
     from app.models.agent import AgentConfig
     from app.models.skill import Skill, SkillVersion
-    from app.models.skill import SkillTemplate
-    import app.services.harness.engine as run_executor
+    import app.services.tools.assembly as assembly_module
     from app.services.harness.engine import execute_text_run
-    from app.services.runs.lifecycle import create_run
-    from app.services.skills.service import authorize_run_skill_read, selected_skills
+    from app.services.runs.lifecycle import claim_run, create_run
+    from app.services.skills.service import selected_skills
+    from app.services.tools.assembly import make_worker_tool_resolver
 
     async def exercise() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'lock_and_reload.db'}")
@@ -371,15 +373,6 @@ def test_selected_skills_only_locks_on_explicit_write_and_read_auth_is_lightweig
                         ),
                     )
                     db.add(RunSkill(run_id="batch-run", skill_id=idx, skill_version=1))
-                db.add(
-                    SkillTemplate(
-                        skill_id=2,
-                        skill_version=1,
-                        template_key="assets/templates/a.docx",
-                        artifact_id="art-1",
-                        fields_schema={"type": "object", "properties": {"title": {"type": "string"}}},
-                    ),
-                )
                 db.add(AgentConfig(id=1, owner_id=1, name="Agent", default_model_id=1, enabled=True, version=1))
                 db.add(AgentSkill(agent_id=1, skill_id=1, skill_version=1))
 
@@ -397,43 +390,44 @@ def test_selected_skills_only_locks_on_explicit_write_and_read_auth_is_lightweig
                 assert for_update_calls == [True]
 
                 executed_sql.clear()
-                auth = await authorize_run_skill_read(db, "batch-run", 1, "/skills/batch-skill-1/SKILL.md")
-                assert auth.skill_id == 1 and auth.skill_name == "batch-skill-1" and auth.skill_version == 1
-                assert len(executed_sql) == 1
-                assert "yp_skill_version" not in executed_sql[0].lower()
-                assert "yp_skill_template" not in executed_sql[0].lower()
-
-                executed_sql.clear()
                 loaded = await load_run_skill_files(db, "batch-run", 1)
                 assert len(loaded) == 10
                 assert len(executed_sql) <= 6
 
             async with sessions.begin() as db:
-                (await db.get(Skill, 1)).enabled = False
+                revoked_run = await create_run(db, 1, agent_id=1, model_id=1, input_text="停用 Skill 鉴权")
+                await snapshot_run_skills(db, revoked_run.id, 1, 1)
+                claimed_revoked = await claim_run(db, revoked_run.id)
+            resolver = make_worker_tool_resolver(sessions)
             async with sessions() as db:
-                with pytest.raises(PermissionError):
-                    await authorize_run_skill_read(db, "batch-run", 1, "/skills/batch-skill-1/SKILL.md")
+                revoked_toolset = await resolver(db, claimed_revoked)
+            load_skill_tool = next(t for t in revoked_toolset.tools if t.name == "load_skill")
+            async with sessions.begin() as db:
+                (await db.get(Skill, 1)).enabled = False
+            with pytest.raises(ToolException, match="Skill 授权已失效或不可用"):
+                await load_skill_tool.ainvoke({"skill": "batch-skill-1"})
+
             async with sessions.begin() as db:
                 (await db.get(Skill, 1)).enabled = True
                 run = await create_run(db, 1, agent_id=1, model_id=1, input_text="读取 Skill")
                 await snapshot_run_skills(db, run.id, 1, 1)
 
             load_calls = 0
-            original_loader = run_executor.load_run_skill_files
+            original_loader = assembly_module.load_run_skill_files
 
             async def counted_loader(db, run_id, owner_id):
                 nonlocal load_calls
                 load_calls += 1
                 return await original_loader(db, run_id, owner_id)
 
-            monkeypatch.setattr(run_executor, "load_run_skill_files", counted_loader)
+            monkeypatch.setattr(assembly_module, "load_run_skill_files", counted_loader)
             model = SkillModel(
                 responses=[
                     AIMessage(
                         content="",
                         tool_calls=[
-                            {"name": "read_file", "args": {"file_path": "/skills/batch-skill-1/SKILL.md"}, "id": "r1"},
-                            {"name": "read_file", "args": {"file_path": "/skills/batch-skill-1/references/note.md"}, "id": "r2"},
+                            {"name": "load_skill", "args": {"skill": "batch-skill-1"}, "id": "r1"},
+                            {"name": "load_skill", "args": {"skill": "batch-skill-1", "path": "references/note.md"}, "id": "r2"},
                         ],
                     ),
                     AIMessage(content="完成读取"),
@@ -444,6 +438,7 @@ def test_selected_skills_only_locks_on_explicit_write_and_read_auth_is_lightweig
                 run.id,
                 model=model,
                 checkpoint_path=tmp_path / "cp.db",
+                resolve_tools=make_worker_tool_resolver(sessions),
                 lease_seconds=10,
                 poll_seconds=0.2,
             )

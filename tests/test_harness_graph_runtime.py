@@ -48,20 +48,21 @@ class ScriptedChatModel(FakeMessagesListChatModel):
         return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
 
-def test_app_has_zero_deepagents_or_high_level_langchain_imports() -> None:
-    root = Path(__file__).resolve().parents[1] / "app"
+def test_repo_has_zero_deepagents_or_high_level_langchain_imports() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
     violations: list[str] = []
-    for path in sorted(root.rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name == "deepagents" or alias.name.startswith("deepagents.") or alias.name == "langchain" or alias.name.startswith("langchain."):
-                        violations.append(f"{path}:{node.lineno} -> {alias.name}")
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                mod = node.module
-                if mod == "deepagents" or mod.startswith("deepagents.") or mod == "langchain" or mod.startswith("langchain."):
-                    violations.append(f"{path}:{node.lineno} -> {mod}")
+    for base in (repo_root / "app", repo_root / "tests"):
+        for path in sorted(base.rglob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "deepagents" or alias.name.startswith("deepagents.") or alias.name == "langchain" or alias.name.startswith("langchain."):
+                            violations.append(f"{path}:{node.lineno} -> {alias.name}")
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    mod = node.module
+                    if mod == "deepagents" or mod.startswith("deepagents.") or mod == "langchain" or mod.startswith("langchain."):
+                        violations.append(f"{path}:{node.lineno} -> {mod}")
     assert not violations, "\n".join(violations)
 
 

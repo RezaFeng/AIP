@@ -19,7 +19,7 @@ Y-Point 提供 React 工作台和 FastAPI 服务端。开发者可在 Agent Stud
 | 工作区对话 | 支持自动匹配、指定 Agent 和多方协作。自动匹配可回退到普通模型对话。多方任务可交接已授权的前序答复和文件，并查看带来源的汇总或各成员交付。 |
 | Workflow | 手动配置 1～20 个串行 Agent 步骤，保存草稿并发布。运行时固定发布版本，按请求 ID 防止重复派发，并在工作区对话中查看步骤与交付。 |
 | Skill 与报告模板 | 管理可版本固定的 Skill 文件包、参考资料和脚本；通过 DOCX 模板与字段契约交付报告。 |
-| Tool 与 MCP | 运行沙箱中的 Python/Bash Tool，或接入 Streamable HTTP 和受控 stdio MCP 服务。支持按连接授权工具子集、固定版本、调用预检、审批、按需加载工具 Schema 和大结果私有留存。 |
+| Tool 与 MCP | 运行沙箱中的 Python/Bash Tool，或接入远端 Streamable HTTP MCP 服务。支持按连接授权工具子集、固定版本、调用预检、审批、按需加载工具 Schema 和大结果私有留存。 |
 | 文件交付 | 会话支持上传附件、授权读取历史文件、预览和下载生成产物。 |
 | 概览与执行追踪 | 概览展示 Agent 和选定会话的活动。Execution Trace 展示 Run 状态、耗时、已报告 Token、公开事件、工具调用及脱敏的模型请求尝试。管理员另可查看平台执行统计、历史和 Worker 队列状态。 |
 
@@ -47,7 +47,7 @@ python3 -m ypoint_cli deploy --sandbox --create-admin admin
 
 三种入口调用同一套 CLI 实现，后续的子命令与参数一致。例如，显式使用 HTTP 部署可执行 `uv run yp deploy --sandbox --http`，也可换用 `yp deploy --sandbox --http` 或 `python3 -m ypoint_cli deploy --sandbox --http`。
 
-**`--sandbox` 是脚本工具和 MCP stdio 容器执行的必要参数**：它为 API/worker 接入宿主 Docker，用于脚本依赖准备、试运行及正式执行；只部署聊天和内置文件生成时可省略，Python/Bash Tool、Skill 受管脚本与 MCP stdio 将不可用。此方式适用于受信任的本机或单机环境，正式多租户隔离要求见[沙箱部署说明](docs/deployment-guide.md#可选本机脚本沙箱)。
+**`--sandbox` 是代码执行与脚本工具沙箱运行的必要参数**：它启动独立 OpenSandbox 控制面服务并构建沙箱镜像，用于代码执行、脚本依赖准备、试运行及正式执行；只部署纯聊天时可省略，Python/Bash Tool 与 Skill 受管脚本将不可用。详细架构与部署边界见[沙箱部署说明](docs/deployment-guide.md#可选本机脚本沙箱)。
 
 启动后打开 **http://127.0.0.1:18080**，使用刚创建的管理员账号登录。密码在终端中输入，不作为命令参数传递。新部署默认 HTTP，不需要证书；已有部署保留原协议和配置。
 

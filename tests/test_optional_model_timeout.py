@@ -110,7 +110,7 @@ def test_optional_model_timeout_http_and_run_snapshot(tmp_path: Path, monkeypatc
 
 
 class TimeoutProbeModel(FakeMessagesListChatModel):
-    """执行真实 DeepAgents 图，仅在模型边界模拟等待和上游超时。"""
+    """执行真实 Harness 图，仅在模型边界模拟等待和上游超时。"""
 
     outcome: str
 

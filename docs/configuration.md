@@ -161,7 +161,6 @@ Agent 编辑页 → 运行设置提供“模型思考模式”：`auto`（跟随
 | `MCP_CONNECT_TIMEOUT_SECONDS` | 10 秒，正整数，不能清空/设 0。 | MCP 建连、写入和连接池等待有独立限制；整次调用的预算较大也不能覆盖较短的建连限制。 |
 | `MCP_DISCOVERY_TIMEOUT_SECONDS` | 15 秒，正整数。 | 页面发现工具时的总时限，含握手和分页；与对话中的正式调用时限独立。 |
 | `MCP_CALL_TIMEOUT_SECONDS` | 120 秒，正整数。 | 正式 MCP 总预算为 `min(Agent.tool_timeout_seconds, 此值)`，含初始化、契约复核及调用；进度通知不会刷新总预算。 |
-| `MCP_STDIO_PROFILES` | `{}`，JSON 对象。 | stdio 固定镜像和启动配置；API/Worker 保持一致，镜像提前导入。配置和禁网限制见 [MCP Tool](tools.md#mcp-tool)。 |
 | `SCRIPT_EXECUTION_TIMEOUT_SECONDS` / `SCRIPT_TEST_TIMEOUT_SECONDS` | 正式 30 秒 / 页面试运行 10 秒，均为正整数。 | 正式 Tool 和 Skill 脚本采用 `min(Agent.tool_timeout_seconds, 正式时限)`；试运行独立使用测试时限。依赖环境构建还有独立的 `SCRIPT_DEPENDENCY_BUILD_TIMEOUT_SECONDS=180`，不是脚本运行时限。 |
 | `AGENT_MODEL_CONNECTION_MAX_RETRIES` / `AGENT_MODEL_CONNECTION_RETRY_DELAY_SECONDS` | 额外重试 1 次，退避基准 1 秒。范围分别为 0–3 次、0–30 秒。 | OpenAI/Anthropic SDK 及对应兼容服务在返回模型数据前，只有白名单故障允许重试。退避基准为 0 时仍遵循供应商等待提示。 |
 | `RUNTIME_RECURSION_LIMIT` | 9999，正整数。 | 单次执行/审批恢复的图步数，包含中间件及编排，不等于调用次数。通常先排查重复循环，再决定是否提高。旧 `RUN_EXECUTION_TIMEOUT_SECONDS` 已不生效。 |

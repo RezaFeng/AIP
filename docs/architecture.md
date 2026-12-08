@@ -17,7 +17,7 @@ Agent 会话通过 AG-UI 提交。工作区的自动匹配、指定 Agent 与多
 | 工作区协作 | 同一线程可以切换对话模式。派发前复核可用成员，按轮持久化分工、成员 Run 和来源。后续成员可获得已授权的前序交付。汇总引用可定位到来源 Run。 |
 | Workflow | 草稿版本用于并发比较。发布版固定步骤顺序、Agent ID 与指令。执行创建工作区线程与顺序依赖，沿用 Run 的预算、授权、审批和交付机制。 |
 | Skill | 标准 `SKILL.md` 文件包工作区，支持草稿/校验/发布、`references/` / `scripts/` / `assets/`、完整 ZIP、受管脚本沙箱及 Agent/Run 版本固定；已挂载技能静态资产自动同步至沙箱 `/workspace/skills/<skill_name>/`，并通过统一 `load_skill` / `search_skills` 按需渐进加载。 |
-| Tool | 私有或公开的 Python/Bash 脚本及 MCP 工具。MCP 支持 Streamable HTTP 和固定镜像中的受控 stdio，内网和回环 HTTP 端点需匹配部署登记的 URL 与 IP。多个 Tool 可复用同一连接。Agent 可直接关联 Tool，Run 调用时复核授权并记录脱敏状态。 |
+| Tool | 私有或公开的 Python/Bash 脚本及远端 MCP 工具。MCP 统一采用 Streamable HTTP，内网和回环 HTTP 端点需匹配部署登记的 URL 与 IP。多个 Tool 可复用同一连接。Agent 可直接关联 Tool，Run 调用时复核授权并记录脱敏状态。 |
 | Tool 治理 | MCP 凭据轮换、清除与撤销；传输及发现限额；跨进程调用与依赖准备名额；外部写幂等契约验收及结果不明禁止重放；资源核对和存储预算。 |
 | Run 执行 | 数据库队列、幂等提交、租约与心跳、取消/超时/失败终态、审批基础协议、单次模型/工具时限及图步数预算；模型响应前连接失败有限重试、上下文与输出截断分类、工具并发排队和参数同轮纠正；worker 故障后按条件恢复已完成的无工具运行。 |
 | 文件与产物 | 私有上传和授权下载；TXT、PDF、DOCX、XLSX、PPTX 等附件上下文及图片输入；模型生成常见格式文件、会话内按需读取旧产物并记录来源关系；开发环境管理员可按 Agent/会话盘点本人文件，并按名称批量清理本地正文。 |
@@ -46,7 +46,7 @@ Agent 会话通过 AG-UI 提交。工作区的自动匹配、指定 Agent 与多
 | `app/services/harness/`（`prompts.py`、`context.py`、`graph.py`、`engine.py`） | 纯净 4 文件 Agent 执行内核：`prompts.py` 负责模块化静态系统提示（参考 Claude Code 开源结构）、两段式压缩摘要与 `<environment_context>` / `<compacted_history_summary>` / `<system-reminder>` 消息层注入；`context.py` 负责 CJK 增量 Token 预算、跨供应商消息清洗（`sanitize_messages_for_model`）、两级上下文裁剪与检查点磁带自愈；`graph.py` 构建原生 LangGraph `HarnessState` 三节点图（`model` / `control` / `action`）与 Checkpointer；`engine.py` 驱动准备、检查点对账、流式执行循环与终态交付。 |
 | `app/services/artifacts/`（`store.py`、`message_attachments.py`、`attachment_text.py` 等） | 私有文件存储、消息附件引用、常见文件文本提取和清理。 |
 | `app/services/tools/`（`registry.py`、`definitions.py`、`execution.py`、`call_runner.py`、`failures.py`、`result_cache.py`、`user_tools.py`、`sources_builtin.py`、`sources_managed.py`、`assembly.py`）、`tools/builtin/`、`tools/sandbox/` | 统一 `ToolSource` / `ToolSpec` 元数据契约、`ResolvedToolset` 单遍装配（`assembly.py`、`sources_builtin.py`、`sources_managed.py`）与单调用治理管线（`call_runner.py`、`execution.py`、`result_cache.py`、`failures.py`）；`tools/builtin/` 提供任务清单、提问、会话/工作区文件、代码/Bash 执行与工具结果分页回读；`tools/sandbox/` 封装 `OpenSandboxProvider` / `LocalBwrapProvider` 双模沙箱会话、脚本运行器与资源限额。 |
-| `app/services/mcp/`（`access.py`、`connections.py`、`policy.py`、`tools.py`、`stdio.py`、`tool_search.py`、`sessions.py`、`results.py`） | `mcp/access.py` 提供连接有效性、授权与撤权校验唯一入口；管理 Streamable HTTP 与受控容器 stdio 连接（含 `stateful` 标记）、凭据与审批策略；`tool_search.py`、`sessions.py`、`results.py` 负责固定授权集合内动态搜索加载、协议会话复用与大结果私有快照。 |
+| `app/services/mcp/`（`access.py`、`connections.py`、`policy.py`、`tools.py`、`tool_search.py`、`sessions.py`、`results.py`） | `mcp/access.py` 提供连接有效性、授权与撤权校验唯一入口；管理远端 Streamable HTTP 连接（含 `stateful` 标记）、凭据与审批策略；`tool_search.py`、`sessions.py`、`results.py` 负责固定授权集合内动态搜索加载、协议会话复用与大结果私有快照。 |
 | `ypoint_cli` | `yp` 命令实现；开发启动、部署初始化、Compose 转发与部署检查。入口与参数见[统一 CLI](cli.md)。 |
 | `app/core/enums/` | 跨模块业务类型、状态、角色、可见性和策略的按领域分文件枚举（`common`、`artifact`、`mcp`、`model`、`run`、`skill`、`tool`、`workspace`）。 |
 | `app/core/settings.py`、`app/core/credentials.py` | 按领域划分的不可变冻结配置快照（`AppSettings` 及其子域配置）与凭据加解密基础原语，由上层装配入口注入 `app/services/`。 |

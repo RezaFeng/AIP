@@ -45,7 +45,7 @@ class TrackingModel(FakeMessagesListChatModel):
 
     async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
         """生成可计数的假模型回复，并按测试配置模拟摘要失败。"""
-        if any("压缩成准确的上下文摘要" in str(message.content) for message in messages):
+        if any("上下文压缩摘要" in str(message.content) for message in messages):
             type(self).summary_calls += 1
             if type(self).fail_summary:
                 raise RuntimeError("private-summary-error")
@@ -84,7 +84,7 @@ class ToolHistoryModel(FakeMessagesListChatModel):
     async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
         """在摘要调用中记录输入，并在普通调用中读取或回答项目事实。"""
         content = "\n".join(str(message.content) for message in messages)
-        if "压缩成准确的上下文摘要" in content:
+        if "上下文压缩摘要" in content:
             type(self).summary_calls += 1
             type(self).summary_prompts.append(content)
             if type(self).fail_summary:
@@ -92,7 +92,9 @@ class ToolHistoryModel(FakeMessagesListChatModel):
             answer = AIMessage(content="已完成采购简报读取；项目编号星河-27，预算18万元，交付日期2026-12-15。")
         else:
             type(self).normal_calls += 1
-            if type(self).normal_calls == 1:
+            if "预热" in str(messages[-1].content):
+                answer = AIMessage(content="预热确认")
+            elif "请读取采购简报" in str(messages[-1].content):
                 answer = AIMessage(
                     content="",
                     tool_calls=[
@@ -128,7 +130,7 @@ def test_tool_history_summary_respects_checkpoint_boundary(tmp_path: Path, failu
             """读取当前测试会话的采购项目简报。"""
             nonlocal tool_invocations
             tool_invocations += 1
-            return facts + ("补充条款：按期交付。" * 300 if failure_after_tool else "")
+            return facts + ("补充条款：按期交付。" * 45 if failure_after_tool else "")
 
         async def resolve_tools(db, run):
             """仅为当前运行提供受控的只读简报工具。"""
@@ -180,7 +182,7 @@ def test_tool_history_summary_respects_checkpoint_boundary(tmp_path: Path, failu
                             external_id="small-context",
                             display_name="Small context",
                             verified_capabilities=["text", "tools"],
-                            context_window=2048,
+                            context_window=4096,
                             creator_id=1,
                             status=1,
                             is_deleted=0,
@@ -189,6 +191,12 @@ def test_tool_history_summary_respects_checkpoint_boundary(tmp_path: Path, failu
                     ],
                 )
             model = ToolHistoryModel(responses=[AIMessage(content="fallback")])
+            if failure_after_tool:
+                for warmup_text in ("预热1：" + "甲乙丙丁" * 150, "预热2：" + "甲乙丙丁" * 150):
+                    async with sessions.begin() as db:
+                        warmup = await create_run(db, 1, input_text=warmup_text, **snapshot)
+                    warmup_res = await execute_text_run(sessions, warmup.id, model, checkpoint, resolve_tools=resolve_tools)
+                    assert warmup_res.state == "completed", warmup_res.failure_code
             first_input = "请读取采购简报并记住项目编号。"
             async with sessions.begin() as db:
                 first = await create_run(db, 1, input_text=first_input, **snapshot)
@@ -200,14 +208,20 @@ def test_tool_history_summary_respects_checkpoint_boundary(tmp_path: Path, failu
                 async with sessions() as db:
                     messages = (await db.scalars(select(AgentRunMessage).where(AgentRunMessage.run_id == first.id))).all()
                     assert [message.role for message in messages] == ["user"]
+                ToolHistoryModel.fail_summary = False
                 async with sessions.begin() as db:
                     followup = await create_run(db, 1, input_text="继续回答项目编号", **snapshot)
-                blocked = await execute_text_run(sessions, followup.id, model, checkpoint, resolve_tools=resolve_tools)
-                assert blocked.state == "failed" and blocked.failure_code == "checkpoint_mismatch"
+                healed = await execute_text_run(sessions, followup.id, model, checkpoint, resolve_tools=resolve_tools)
+                assert healed.state == "completed", healed.failure_code
                 assert tool_invocations == 1
             else:
                 assert first_result.state == "completed", first_result.failure_code
-                second_input = "请只回答采购项目编号。以下是本轮填充资料：" + "甲乙丙丁" * 250
+                mid_input = "预热补充背景：" + "甲乙丙丁" * 180
+                async with sessions.begin() as db:
+                    mid = await create_run(db, 1, input_text=mid_input, **snapshot)
+                mid_res = await execute_text_run(sessions, mid.id, model, checkpoint, resolve_tools=resolve_tools)
+                assert mid_res.state == "completed", mid_res.failure_code
+                second_input = "请只回答采购项目编号。以下是本轮填充资料：" + "甲乙丙丁" * 120
                 async with sessions.begin() as db:
                     second = await create_run(db, 1, input_text=second_input, **snapshot)
                 resumed = await execute_text_run(sessions, second.id, model, checkpoint, resolve_tools=resolve_tools)
@@ -216,8 +230,8 @@ def test_tool_history_summary_respects_checkpoint_boundary(tmp_path: Path, failu
                 assert any("星河-27" in prompt for prompt in ToolHistoryModel.summary_prompts)
                 async with sessions() as db:
                     messages = (await db.scalars(select(AgentRunMessage).where(AgentRunMessage.owner_id == 1).order_by(AgentRunMessage.id))).all()
-                    assert [message.content for message in messages if message.role == "user"] == [first_input, second_input]
-                    assert [message.content for message in messages if message.role == "assistant"] == ["星河-27", "星河-27"]
+                    assert [message.content for message in messages if message.role == "user"] == [first_input, mid_input, second_input]
+                    assert [message.content for message in messages if message.role == "assistant"][-1] == "星河-27"
         finally:
             ToolHistoryModel.fail_summary = False
             await engine.dispose()
@@ -234,7 +248,7 @@ def test_long_session_summarizes_without_changing_visible_messages(tmp_path: Pat
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         TrackingModel.summary_calls = TrackingModel.normal_calls = 0
         checkpoint = tmp_path / "checkpoint.db"
-        inputs = ["第一轮：" + "甲" * 1000, "第二轮：" + "乙" * 1000]
+        inputs = ["第一轮：" + "甲" * 300, "第二轮：" + "甲" * 300, "第三轮：" + "甲" * 300, "第四轮：" + "乙" * 450]
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
@@ -274,7 +288,7 @@ def test_long_session_summarizes_without_changing_visible_messages(tmp_path: Pat
                         external_id="small-context",
                         display_name="Small context",
                         verified_capabilities=["text"],
-                        context_window=2048,
+                        context_window=4096,
                         creator_id=1,
                         status=1,
                         is_deleted=0,
@@ -312,7 +326,7 @@ def test_long_session_summarizes_without_changing_visible_messages(tmp_path: Pat
             async with sessions() as db:
                 messages = (await db.scalars(select(AgentRunMessage).where(AgentRunMessage.owner_id == 1).order_by(AgentRunMessage.id))).all()
                 assert [message.content for message in messages if message.role == "user"] == inputs
-                assert [message.content for message in messages if message.role == "assistant"] == ["已收到", "已收到"]
+                assert [message.content for message in messages if message.role == "assistant"] == ["已收到"] * 4
             async with sessions.begin() as db:
                 impossible = await create_run(
                     db,
@@ -324,7 +338,7 @@ def test_long_session_summarizes_without_changing_visible_messages(tmp_path: Pat
                     agent_config_version=1,
                     agent_system_prompt="简洁回答",
                     agent_temperature=Decimal("1.00"),
-                    agent_max_output_tokens=1800,
+                    agent_max_output_tokens=3600,
                     input_text="输出预算过高",
                 )
             before = TrackingModel.normal_calls + TrackingModel.summary_calls
@@ -374,7 +388,7 @@ def test_summary_failure_keeps_visible_history_and_reports_failure(tmp_path: Pat
     async def generate_with_timeout(self, messages, stop=None, run_manager=None, **kwargs):
         """只在配置的摘要调用模拟超时，普通回复和后续恢复继续使用原模型。"""
         nonlocal failed_summary_attempts
-        if failure_kind != "error" and type(self).fail_summary and any("压缩成准确的上下文摘要" in str(message.content) for message in messages):
+        if failure_kind != "error" and type(self).fail_summary and any("上下文压缩摘要" in str(message.content) for message in messages):
             type(self).summary_calls += 1
             if failure_kind in {"connection_once", "connection_error", "connection_budget"}:
                 failed_summary_attempts += 1
@@ -445,7 +459,7 @@ def test_summary_failure_keeps_visible_history_and_reports_failure(tmp_path: Pat
                         external_id="small-context",
                         display_name="Small context",
                         verified_capabilities=["text"],
-                        context_window=2048,
+                        context_window=4096,
                         creator_id=1,
                         status=1,
                         is_deleted=0,
@@ -455,7 +469,9 @@ def test_summary_failure_keeps_visible_history_and_reports_failure(tmp_path: Pat
                 db.add(session)
                 await db.flush()
             model = TrackingModel(responses=[AIMessage(content="fallback")])
-            for index in range(2):
+            run_settings = get_config().to_app_settings()
+            for index in range(4):
+                is_trigger_turn = index == 3
                 async with sessions.begin() as db:
                     run = await create_run(
                         db,
@@ -468,12 +484,12 @@ def test_summary_failure_keeps_visible_history_and_reports_failure(tmp_path: Pat
                         agent_system_prompt="简洁回答",
                         agent_temperature=Decimal("1"),
                         agent_max_output_tokens=256,
-                        input_text=f"第{index + 1}轮：" + "甲" * 1000,
-                        max_model_calls=1 if failure_kind == "connection_budget" and index == 1 else 3,
+                        input_text=f"第{index + 1}轮：" + "甲" * (450 if is_trigger_turn else 300),
+                        max_model_calls=1 if failure_kind == "connection_budget" and is_trigger_turn else 3,
                         model_timeout_seconds=None if failure_kind == "nullable_provider_timeout" else 1 if failure_kind == "model_timeout" else 120,
                     )
-                TrackingModel.fail_summary = index == 1
-                result = await execute_text_run(sessions, run.id, model, checkpoint)
+                TrackingModel.fail_summary = is_trigger_turn
+                result = await execute_text_run(sessions, run.id, model, checkpoint, settings=run_settings)
                 expected_state = (
                     RunState.COMPLETED
                     if failure_kind == "connection_once"
@@ -481,10 +497,10 @@ def test_summary_failure_keeps_visible_history_and_reports_failure(tmp_path: Pat
                     if failure_kind in {"error", "connection_error", "connection_budget", "context_overflow"}
                     else RunState.TIMED_OUT
                 )
-                assert result.state == (RunState.COMPLETED if index == 0 else expected_state)
-                if index == 1 and failure_kind == "connection_once":
+                assert result.state == (expected_state if is_trigger_turn else RunState.COMPLETED)
+                if is_trigger_turn and failure_kind == "connection_once":
                     assert failed_summary_attempts == 2 and result.model_call_count == 3
-                if index == 1 and failure_kind != "connection_once":
+                if is_trigger_turn and failure_kind != "connection_once":
                     expected_failure = (
                         RunModelFailureReason.CONTEXT
                         if failure_kind == "context_overflow"
@@ -547,7 +563,7 @@ def test_summary_failure_keeps_visible_history_and_reports_failure(tmp_path: Pat
 def test_context_window_reserves_space_for_input_and_output() -> None:
     """验证上下文窗口为输入和输出预留空间且拒绝不足预算。"""
     config = RuntimeRunConfig(run_id="run", owner_id=1, thread_id="thread", model_id=1, tool_names=(), context_window=2048, max_output_tokens=256)
-    assert config.summarization_limits() == (960, 128)
+    assert config.summarization_limits() == (1088, 384)
     too_small = RuntimeRunConfig(run_id="run", owner_id=1, thread_id="thread", model_id=1, tool_names=(), context_window=2048, max_output_tokens=1800)
     try:
         too_small.summarization_limits()
@@ -753,117 +769,11 @@ def test_live_ollama_tool_history_survives_summary(tmp_path: Path) -> None:
     asyncio.run(exercise())
 
 
-def test_summarized_source_can_be_read_from_current_thread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """摘要只保留概述后，模型仍可按范围读取当前线程中的原始附件，避免生成未获取正文的空报告。"""
-    import re
-    from langchain_core.messages import ToolMessage
-
-    monkeypatch.setattr(RuntimeRunConfig, "summarization_limits", lambda self: (800, 80))
-    observed = []
-
-    class SourceRecoveryModel(TrackingModel):
-        """使用摘要提供的实际路径回读原文，强制核对工具是否可见且成功。"""
-
-        def bind_tools(self, tools, *, tool_choice=None, **kwargs):
-            """记录摘要后的模型实际可用工具，禁止测试绕过工具披露。"""
-            observed.append([item.name for item in tools])
-            return self
-
-        async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
-            """摘要故意省略关键事实，业务回答必须通过历史读取恢复事实。"""
-            if any("压缩成准确的上下文摘要" in str(message.content) for message in messages):
-                recovered_fact = any(
-                    isinstance(message, ToolMessage) and message.name == "read_file" and "设计锚固长度为12米" in str(message.content) for message in messages
-                )
-                answer = AIMessage(content="通过原文回读确认：设计锚固长度为12米" if recovered_fact else "附件已转存，请按需回读历史原文。")
-            elif any(
-                isinstance(message, ToolMessage)
-                and "设计锚固长度为12米" in str(message.content)
-                or "通过原文回读确认：设计锚固长度为12米" in str(message.content)
-                for message in messages
-            ):
-                answer = AIMessage(content="设计锚固长度为12米")
-            elif any(isinstance(message, ToolMessage) and message.name == "read_file" for message in messages):
-                answer = AIMessage(content="未获取正文")
-            else:
-                content = "\n".join(str(message.content) for message in messages)
-                match = re.search(r"/conversation_history/[^\s]+\.md", content)
-                if match is None:
-                    return ChatResult(
-                        generations=[
-                            ChatGeneration(
-                                message=AIMessage(
-                                    content="",
-                                    tool_calls=[
-                                        {
-                                            "name": "prepare_review",
-                                            "args": {},
-                                            "id": "prepare-review",
-                                        },
-                                    ],
-                                ),
-                            ),
-                        ],
-                    )
-                assert "read_file" in observed[-1], "摘要后的模型必须能发现原文读取工具"
-                answer = AIMessage(
-                    content="",
-                    tool_calls=[
-                        {
-                            "name": "read_file",
-                            "args": {
-                                "file_path": match.group(),
-                                "offset": 0,
-                                "limit": 12,
-                            },
-                            "id": "recover-source",
-                        },
-                    ],
-                )
-            return ChatResult(generations=[ChatGeneration(message=answer)])
-
-    async def exercise() -> None:
-        """通过真实摘要、虚拟文件存储、工具授权和执行器验证原文恢复。"""
-
-        @tool
-        def prepare_review() -> str:
-            """在摘要前形成完整的工具轮次，模拟读取 Skill 后开始审查。"""
-            return "审查已准备。"
-
-        async def resolve_tools(db, run):
-            """只提供用于准备审查的只读工具，历史读取由平台控制。"""
-            return [prepare_review], {}
-
-        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'recover-source.db'}")
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-            async with sessions.begin() as db:
-                db.add(Admin(id=1, username="source-recovery-owner", password="unused", role="user"))
-                run = await create_run(db, 1, input_text="设计锚固长度为12米\n" + "一般施工说明。\n" * 600, max_model_calls=5)
-            result = await execute_text_run(
-                sessions,
-                run.id,
-                SourceRecoveryModel(responses=[AIMessage(content="unused")]),
-                tmp_path / "recover-source-checkpoint.db",
-                resolve_tools=resolve_tools,
-            )
-            assert result.state == "completed", result.failure_code
-            assert result.tool_call_count == 2
-            async with sessions() as db:
-                answer = await db.scalar(select(AgentRunMessage.content).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == "assistant"))
-                assert answer == "设计锚固长度为12米"
-        finally:
-            await engine.dispose()
-
-    asyncio.run(exercise())
-
-
 @pytest.mark.parametrize("window", [65536, None])
 def test_catalog_window_reaches_runtime_model_profile(window: int | None) -> None:
     """目录中的实际部署窗口必须交给运行时检查完整请求，未设置时保留原有能力信息。"""
-    from app.services.harness.graph import DeepAgentsRuntimeAdapter
+    from unittest.mock import AsyncMock, MagicMock
+    from app.services.harness.graph import HarnessRuntimeAdapter, HarnessToolScheduler, RunContext
 
     model = TrackingModel(responses=[AIMessage(content="unused")])
     model.profile = {
@@ -879,74 +789,37 @@ def test_catalog_window_reaches_runtime_model_profile(window: int | None) -> Non
         context_window=window,
         max_output_tokens=16384,
     )
-    DeepAgentsRuntimeAdapter(config, model=model, tools=[], interrupt_on={}, checkpointer=None, middleware=[])
+    run_ctx = RunContext(run_id=config.run_id, owner_id=config.owner_id, lease_token="lease", thread_id=config.thread_id)
+    scheduler = HarnessToolScheduler(
+        run_ctx,
+        sessions=MagicMock(),
+        tools=[],
+        interrupt_on={},
+        session_allowed_names=(),
+        resuming_call_ids=set(),
+    )
+    HarnessRuntimeAdapter(
+        config,
+        model=model,
+        tools=[],
+        checkpointer=None,
+        sessions=MagicMock(),
+        tool_scheduler=scheduler,
+        model_caller=AsyncMock(),
+        deferred_tools={},
+        tool_specs={},
+        allowed_names=frozenset(),
+        skill_files={},
+    )
     assert model.profile["max_input_tokens"] == (window if window is not None else 131072)
     assert model.profile["tool_calling"] is True
 
 
-def test_runtime_read_schema_replaces_warm_media_schema() -> None:
-    """即使默认文件工具已缓存多媒体契约，模型仍只看到已授权的工具和三个文本分页字段。"""
-    from deepagents.backends import StateBackend
-    from deepagents.middleware.filesystem import FilesystemMiddleware
-    from langchain.agents.middleware.types import ModelRequest, ModelResponse
-    from langchain_core.messages import HumanMessage
-    from langchain_core.utils.function_calling import convert_to_openai_tool
-
-    from app.services.harness.graph import RuntimeSummarizationMiddleware, count_context_tokens
-
-    async def exercise() -> None:
-        """经过真实摘要包装层，检查请求工具契约及原工具对象均符合预期。"""
-        filesystem_tools = FilesystemMiddleware(backend=StateBackend()).tools
-        original = next(item for item in filesystem_tools if item.name == "read_file")
-        original_schema = convert_to_openai_tool(original)
-        assert len(original_schema["function"]["description"]) > 1000
-        model = TrackingModel(
-            responses=[AIMessage(content="unused")],
-            profile={
-                "max_input_tokens": 65536,
-            },
-        )
-        middleware = RuntimeSummarizationMiddleware(
-            allowed_names=frozenset(),
-            model=model,
-            backend=StateBackend(),
-            trigger=("tokens", 30000),
-            keep=("tokens", 1000),
-            token_counter=count_context_tokens,
-        )
-        calls = []
-
-        async def handler(request):
-            """记录经过过滤的请求，防止默认工具或缓存的媒体契约重新进入预算。"""
-            calls.append(request)
-            assert len(request.tools) == 1
-            assert request.tools[0] is not original
-            schema = convert_to_openai_tool(request.tools[0])
-            properties = schema["function"]["parameters"]["properties"]
-            assert set(properties) == {"file_path", "offset", "limit"}
-            assert properties["file_path"]["description"] == "已授权的 Skill 文件或当前会话历史文件路径"
-            assert len(schema["function"]["description"]) < 200
-            return ModelResponse(result=[AIMessage(content="完成")])
-
-        await middleware.awrap_model_call(
-            ModelRequest(model=model, messages=[HumanMessage(content="查看文本")], tools=filesystem_tools, state={}),
-            handler,
-        )
-        assert len(calls) == 1
-        assert convert_to_openai_tool(original) == original_schema
-
-    asyncio.run(exercise())
-
-
 def test_complete_request_budget_reserves_output_and_counts_system_and_tools() -> None:
     """正文单独可以装入窗口，系统指令与工具契约加入并预留输出后必须在发请求前拒绝。"""
-    from deepagents.backends import StateBackend
-    from deepagents.middleware.summarization import ContextOverflowError
-    from langchain.agents.middleware.types import ModelRequest
+    from langchain_core.exceptions import ContextOverflowError
     from langchain_core.messages import HumanMessage, SystemMessage
-    from unittest.mock import AsyncMock
-
-    from app.services.harness.graph import RuntimeSummarizationMiddleware, count_context_tokens
+    from app.services.harness.context import count_context_tokens, prepare_step_context
 
     async def exercise() -> None:
         """以不可压缩的单条消息和完整请求开销检验真正生效的预算保护。"""
@@ -956,37 +829,45 @@ def test_complete_request_budget_reserves_output_and_counts_system_and_tools() -
             """校验施工方案。"""
             return text
 
-        model = TrackingModel(
-            responses=[AIMessage(content="unused")],
-            profile={
-                "max_input_tokens": 4096,
-            },
-        )
-        middleware = RuntimeSummarizationMiddleware(
-            allowed_names=frozenset({"review_plan"}),
-            model=model,
-            backend=StateBackend(),
-            trigger=("tokens", 100000),
-            keep=("tokens", 128),
-            token_counter=count_context_tokens,
-        )
-        messages = [HumanMessage(content="施工参数。" * 100)]
-        request = ModelRequest(
-            model=model,
-            messages=messages,
-            system_message=SystemMessage(content="审查规则。" * 150),
-            tools=[review_plan],
-            model_settings={
-                "max_completion_tokens": 3072,
-            },
-            state={},
-        )
-        budget = int(4096 * 0.95) - 3072
-        assert count_context_tokens(messages) < budget
-        assert count_context_tokens(messages + [request.system_message], tools=[review_plan]) > budget
-        handler = AsyncMock()
-        with pytest.raises(ContextOverflowError):
-            await middleware.awrap_model_call(request, handler)
-        handler.assert_not_called()
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            config = RuntimeRunConfig(
+                run_id="budget-run",
+                owner_id=1,
+                thread_id="budget-thread",
+                model_id=1,
+                tool_names=("review_plan",),
+                context_window=8192,
+                max_output_tokens=5120,
+            )
+            request_budget = config.request_input_budget()
+            assert request_budget is not None
+            messages = [HumanMessage(content="施工参数。" * 100)]
+            system_text = "审查规则。" * 600
+            assert count_context_tokens(messages) < request_budget
+            assert count_context_tokens([SystemMessage(content=system_text), *messages], tools=[review_plan]) > request_budget
+            with pytest.raises(ContextOverflowError):
+                await prepare_step_context(
+                    {"messages": messages},
+                    system_prompt_text=system_text,
+                    context_window=config.context_window,
+                    max_output_tokens=config.max_output_tokens,
+                    request_input_budget=request_budget,
+                    compaction_input_budget=config.compaction_input_budget(),
+                    compaction_trigger_tokens=100000,
+                    sessions=sessions,
+                    run_id=config.run_id,
+                    all_tools=[review_plan],
+                    deferred_tools={},
+                    tool_specs={},
+                    allowed_names=frozenset({"review_plan"}),
+                    summarizer=None,
+                    budget_observer=None,
+                )
+        finally:
+            await engine.dispose()
 
     asyncio.run(exercise())

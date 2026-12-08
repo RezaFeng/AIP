@@ -1,10 +1,3 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-11-02 10:33:31
-# @Author  : yangyuexiong
-# @File    : skills.py
-
-"""说明型 Skill 包校验、版本固定和运行授权。"""
-
 import hashlib
 import json
 import re
@@ -14,12 +7,12 @@ from pathlib import PurePosixPath
 from typing import Any
 
 import yaml
-from sqlalchemy import or_, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums.common import Visibility
 from app.core.custom_exception import CustomException
-from app.models.skill import AgentSkill, RunSkill, Skill
+from app.core.enums.common import Visibility
+from app.models.skill import AgentSkill, Skill
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 MAX_FILES = 32
@@ -29,7 +22,6 @@ TEMPLATE = "---\nname: example-skill\ndescription: 简要说明何时使用这�
 
 
 def package_path(path: str) -> str:
-    """规范化包内路径，拒绝目录逃逸、隐藏文件和平台歧义。"""
     if not isinstance(path, str):
         raise ValueError("文件路径必须是字符串")
     value = unicodedata.normalize("NFC", path)
@@ -49,8 +41,6 @@ def package_path(path: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class SkillFrontmatter:
-    """解析后的 SKILL.md 标准元数据。"""
-
     name: str
     description: str
     allowed_tools: tuple[str, ...]
@@ -58,7 +48,6 @@ class SkillFrontmatter:
 
 
 def parse_skill_frontmatter(markdown: str) -> SkillFrontmatter:
-    """解析标准 SKILL.md YAML frontmatter，包括 allowed-tools 与扩展字段。"""
     match = re.match(r"\A---\s*\n(.*?)\n---\s*\n", markdown, re.DOTALL)
     if match is None:
         raise ValueError("SKILL.md 必须以 YAML frontmatter 开头")
@@ -95,7 +84,6 @@ def parse_skill_frontmatter(markdown: str) -> SkillFrontmatter:
 
 
 def validate_package(files: dict[str, str]) -> tuple[str, str, list[dict], str]:
-    """校验路径、纯文本清单及标准 SKILL.md 元数据。"""
     if not files or len(files) > MAX_FILES or "SKILL.md" not in files:
         raise ValueError("Skill 必须包含 SKILL.md，且最多 32 个文件")
     normalized = {}
@@ -129,17 +117,7 @@ def validate_package(files: dict[str, str]) -> tuple[str, str, list[dict], str]:
     return frontmatter.name, frontmatter.description, manifest, digest
 
 
-@dataclass(frozen=True, slots=True)
-class RunSkillReadAuth:
-    """单次 Skill 文件读取的轻量授权结果。"""
-
-    skill_id: int
-    skill_name: str
-    skill_version: int
-
-
 async def selected_skills(db: AsyncSession, skill_ids: list[int], owner_id: int, *, lock: bool = False) -> list[Skill]:
-    """校验当前用户能关联的启用 Skill，阻止重复关联与同名包冲突。"""
     if len(skill_ids) != len(set(skill_ids)):
         raise CustomException(status_code=400, custom_code=10005, detail="不能重复关联相同的 Skill")
     statement = select(Skill).where(Skill.id.in_(skill_ids))
@@ -155,31 +133,5 @@ async def selected_skills(db: AsyncSession, skill_ids: list[int], owner_id: int,
     return skills
 
 
-async def authorize_run_skill_read(db: AsyncSession, run_id: str, owner_id: int, virtual_path: str) -> RunSkillReadAuth:
-    """无锁复核单次 read_file 对应的 RunSkill 绑定及 Skill 当前可见启用状态。"""
-    parts = virtual_path.split("/")
-    if not virtual_path.startswith("/skills/") or len(parts) < 4 or not parts[2]:
-        raise PermissionError("Skill 文件授权已失效")
-    skill_name = parts[2]
-    row = (
-        await db.execute(
-            select(RunSkill.skill_id, RunSkill.skill_version, Skill.name)
-            .join(Skill, Skill.id == RunSkill.skill_id)
-            .where(
-                RunSkill.run_id == run_id,
-                Skill.name == skill_name,
-                Skill.is_deleted == 0,
-                Skill.enabled.is_(True),
-                or_(Skill.owner_id == owner_id, Skill.visibility == Visibility.PUBLIC),
-            )
-            .limit(1),
-        )
-    ).first()
-    if row is None:
-        raise PermissionError("Skill 授权已失效")
-    return RunSkillReadAuth(skill_id=row.skill_id, skill_name=row.name, skill_version=row.skill_version)
-
-
 async def agent_skill_rows(db: AsyncSession, agent_id: int) -> list[AgentSkill]:
-    """按关联次序读取 Agent 固定的 Skill 版本。"""
     return (await db.scalars(select(AgentSkill).where(AgentSkill.agent_id == agent_id).order_by(AgentSkill.id))).all()

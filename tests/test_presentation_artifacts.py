@@ -119,7 +119,7 @@ def test_presentation_bounds_and_invalid_input(tmp_path: Path, monkeypatch) -> N
 
 @pytest.mark.parametrize("initial_refusal", [False, True])
 def test_ag_ui_upload_pptx_reaches_model_and_generates_previewable_pptx(tmp_path: Path, monkeypatch, initial_refusal: bool) -> None:
-    """通过真实上传、AG-UI 提交、DeepAgents 和文件工具贯通上下文到可下载产物。"""
+    """通过真实上传、AG-UI 提交、Harness 和文件工具贯通上下文到可下载产物。"""
 
     async def exercise() -> None:
         """仅替换上游模型，保留真实鉴权、附件预检、数据库事务和工具执行。"""

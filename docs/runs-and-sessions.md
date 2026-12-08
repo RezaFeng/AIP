@@ -8,21 +8,15 @@
 
 对话统一通过 `POST /api/v1/agents/{agent_id}/ag-ui` 提交和审批恢复，公开历史从对应的 `/ag-ui/threads/{session_id}` 读取。一个 Run 有自己的 `run_id`、状态和从 1 开始的事件序号。同一检查点线程不能同时有两个未结束的 Run；重复提交以同一用户范围的协议 `runId` 和完整输入校验保护，内部映射为 `ag-ui:<runId>` 提交键。正常状态为 `queued → running → completed`，取消、超时或故障分别进入 `cancelled`、`timed_out`、`failed`。队列等待、模型执行、工具执行、模型/工具调用次数及 Token/估算成本均可设置上限；Run 创建时固定有效配置，超限写入脱敏 `failure_code`。Token 和成本上限依赖上游用量，不能阻止单次调用在返回用量前超额。
 
-Worker 从业务库领取排队 Run，并在有效租约内调用 DeepAgents。输入和 `queued` 事件与 Run 同事务提交；模型可见文本先写入 `yp_agent_run_event.text_delta`，然后才能经 SSE 发送。LangGraph 在独立 Checkpointer 写状态；完成时最终 `assistant` 消息、Run 的 `completed` 状态、`checkpoint_id` 和终态事件在一个业务事务中提交。前端不能把 `text_delta` 当作最终回答。模型/工具调用失败、取消或租约过期时不自动重做可能有外部副作用的工作；只有检查点能证明无业务工具的 Run 已完成时，worker 才会补写遗漏的最终结果。
+Worker 从业务库领取排队 Run，并在有效租约内驱动原生 `StateGraph(HarnessState)` 运行时（见 [engine.py](../app/services/harness/engine.py) 与 [graph.py](../app/services/harness/graph.py)）。输入和 `queued` 事件与 Run 同事务提交；模型可见文本先写入 `yp_agent_run_event.text_delta`，然后才能经 SSE 发送。LangGraph 在独立 Checkpointer 写状态；完成时最终 `assistant` 消息、Run 的 `completed` 状态、`checkpoint_id` 和终态事件在一个业务事务中提交。前端不能把 `text_delta` 当作最终回答。模型/工具调用失败、取消或租约过期时不自动重做可能有外部副作用的工作；只有检查点能证明无业务工具的 Run 已完成时，worker 才会补写遗漏的最终结果。
 
 `CHECKPOINT_BACKEND` 默认是 `sqlite`，不要求与 `DB_BACKEND` 相同。共享 PostgreSQL 检查点需设置 `CHECKPOINT_BACKEND=postgres` 和 `CHECKPOINT_POSTGRES_DSN`，检查点连接通过单独配置的 DSN 管理。默认 Docker 部署中，该 DSN 指向业务表所在的同一 PostgreSQL 数据库，检查点使用 LangGraph 自管表；单独配置 DSN 不代表已经完成数据库账号隔离。需要独立数据库或账号权限时，须在目标部署提供相应 DSN 与授权。PostgreSQL 模式不使用 `--checkpoint-db` 文件。切换 Checkpointer 不迁移旧线程，已有会话仍依赖原存储，切换前必须处理未结束 Run 和旧线程。
 
-长会话使用模型目录的 `context_window` 和 Agent 的 `max_output_tokens` 计算输入预算，并预留系统指令及工具描述空间；接近阈值时由 DeepAgents 将较早历史压缩为摘要，最近消息继续保留。摘要模型调用同样计入 Run 的调用次数、Token 和估算成本，受模型超时与预算限制。摘要只改变后续模型看到的检查点上下文，业务库中的用户和助手消息保持原文，前端通过标准公开历史读取；压缩后的历史可能丢失细节，文件仍可按需重新读取。图片按每张额外预留约 2048 个输入 Token，摘要提示仅保留图片旁的文字，不重新发送内嵌图片。窗口不足以容纳输出上限及最低输入空间时，Agent 配置返回 409；旧配置或单轮输入估算超过可用空间时以 `context_window_exceeded` 失败。Token 估算和固定开销不是供应商实际计数的保证。未配置 `context_window` 时仍依赖框架默认摘要阈值，应在模型目录填入经验证的窗口大小。
+长会话使用模型目录的 `context_window` 和 Agent 的 `max_output_tokens` 计算输入预算，并预留系统指令及工具描述空间；接近阈值时由 [context.py](../app/services/harness/context.py) 将较早历史压缩为摘要，最近消息继续保留。摘要模型调用同样计入 Run 的调用次数、Token 和估算成本，受模型超时与预算限制。摘要只改变后续模型看到的检查点上下文，业务库中的用户和助手消息保持原文，前端通过标准公开历史读取；压缩后的历史可能丢失细节，文件仍可按需重新读取。图片按每张额外预留约 2048 个输入 Token，摘要提示仅保留图片旁的文字，不重新发送内嵌图片。窗口不足以容纳输出上限及最低输入空间时，Agent 配置返回 409；旧配置或单轮输入估算超过可用空间时以 `context_window_exceeded` 失败。Token 估算和固定开销不是供应商实际计数的保证。未配置 `context_window` 时仍按默认工作预算 `DEFAULT_COMPACTION_INPUT_BUDGET` 触发裁剪，应在模型目录填入经验证的窗口大小。
 
 运行时将已登记的部署窗口传入模型 profile，完整请求预算同时包含消息、系统指令、实际开放的工具契约和预留输出；最大输出留空时仍按窗口的四分之一预留生成空间，并提前摘要，不修改 SDK 的空输出参数；中文正文及工具参数使用更保守的 Token 估算，费用和累计用量仍以上游报告为准。摘要检查只计入已授权的平台工具及精简的文本读取契约，避免未开放的默认工具消耗预算。估算仍不能代替供应商的实际分词结果。
 
 长对话上下文裁剪采用两级策略（见 [context.py](../app/services/harness/context.py)）：第一级对较早超长工具输出与长参数进行零模型调用观测遮蔽（完整结果可通过 `read_tool_result` 或 `read_session_file` 分页回读），第二级采用两段式 `<analysis>` + `<summary>` 压缩早期对话前缀并经 `<compacted_history_summary>` 注入消息层，保持静态系统提示词前缀不变。
-
-模板选择以本轮固定 Skill 版本为准。`template_name` 省略、`null`、空字符串或纯空白均视为未指定；唯一模板时直接选用，多模板时必须明确指定。名称无效、不存在或同名歧义时返回 `invalid_tool_arguments` 和当前固定版本的 `allowed_templates`，由模型修正后重新调用；不猜测模板，不回退到其他版本，也不访问名称指定的宿主路径。没有模板、权限失效、文件缺失或完整性错误仍按真实故障处理。
-
-报告工具的 `skill_id` 必须使用本轮已读取 SKILL.md 中的固定 ID，不能使用示例或猜测值。传入未绑定 ID 时，工具返回 `invalid_tool_arguments`、`/skill_id` 字段提示及 `allowed_skills`（仅包含本轮仍可访问的模板 Skill ID、固定版本和模板名），由模型在本轮预算内修正后再次调用；不查询或披露其他 Skill 是否存在，不静默替换为某个默认 Skill。正确绑定资源被禁用、撤权或损坏时仍按真实故障处理。
-
-模板渲染的 `report_data` 必须符合固定版本字段契约。字段不符时工具以错误状态返回 `invalid_tool_arguments`、字段路径、校验规则及可用/必填字段，最多反馈前 20 个字段校验问题，不包含报告字段值；模型可在本轮预算内修正后重新调用，验证失败不会生成文件。权限、模板完整性及存储故障继续中止执行，不将这类故障作为字段修正处理。
 
 摘要或普通模型调用失败时，公开消息不追加成功的助手回答，已发生的模型调用仍计入预算。失败、超时或取消前最后一次模型片段中已发布的 `text_delta` 会由 AG-UI 公开历史的 `messageDetails` 汇总为 `partial_content`，较早的中间说明保留在处理过程内，连同 `run_state/failure_code` 在原用户消息上返回；页面单独显示未完成内容、可折叠失败原因和复制操作，流式转终态、刷新及后续新轮次均保留。未产出工具步骤、任务清单或公开正文的纯预响应失败/超时轮次会在下一轮自动回退至 `committed_checkpoint_id`（不污染检查点磁带）；已产生中间工具步骤、任务清单或用户主动取消的轮次由 `build_tape_healing_updates`（[context.py](../app/services/harness/context.py)）对悬空工具调用补齐错误 `ToolMessage` 与状态收尾 `AIMessage` 后原地自愈续跑。
 

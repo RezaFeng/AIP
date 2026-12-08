@@ -45,7 +45,7 @@
 - 运行中取消先进入 `cancel_requested`，由 worker 取消协程后确认终态；阻塞的外部工具必须自行支持取消或受单次工具时限约束。若取消与超时终态竞争，执行器遇到版本冲突后有限次重读：已提交的取消请求优先被确认，已提交的超时终态不被后到取消改写；每次状态转换只追加一个连续序号的事件。
 - Tool Registry 声明启用条件、读写属性、恢复策略和是否审批；执行器统一计数并记录脱敏事件。会话及工作区文件统一通过 `list_session_files` 与分页 `read_session_file`（见 [session_files.py](../app/services/tools/builtin/session_files.py)）只读访问，每次执行均核对租约、作用域、可见性与摘要。
 - 平台内置工具的 `ToolRegistry.register` 要求写操作经过审批，或采用暂存且幂等的交付方式。用户 MCP Tool 由固定版本工具链装配，普通写可使用 `manual` 并按有效审批策略执行一次；声明 `idempotent` 时另需逐版本契约验收。执行许可与恢复能力分别判断，结果未知不自动重放，检查点恢复不授予外部写操作的重试许可。
-- `RuntimeRunConfig` 固定本次 Run 的归属、线程、模型和工具名；`DeepAgentsRuntimeAdapter` 只负责图的创建、状态读取和事件流。平台执行器负责数据库事务、授权、取消、超时和恢复决策。
+- `RuntimeRunConfig` 固定本次 Run 的归属、线程、模型和工具名；`HarnessRuntimeAdapter`（`app/services/harness/graph.py`）负责原生 LangGraph `StateGraph(HarnessState)` 图的创建、状态读取与事件流。平台执行器负责数据库事务、授权、取消、超时和恢复决策。
 
 ## 部署边界
 
@@ -72,7 +72,7 @@
 
 Skill 渐进加载统一由 `load_skill` 与 `search_skills` 承担（见 [sources_builtin.py](../app/services/tools/sources_builtin.py)），按当前用户权限与 `RunSkill` 固定版本快照读取 `SKILL.md` 与包内文本文件；已挂载 Skill 的静态资产同步位于沙箱 `/workspace/skills/<skill_name>/`。
 
-`run_recovery.can_rewind_failed_run` 统一证明旧失败轮次可被安全放弃，结合公开调用、不可变版本摘要、只读 effect、审计状态/数量以及无生成产物记录；它不执行模型或工具、不修改历史。执行器只在已有归属及时间顺序条件同时成立时选用安全起点。即使此前多次提交均因 checkpoint_mismatch 结束，只要当前检查点仍归属原始安全失败，新的提问仍能从该起点分支。首轮失败恢复不携带失败输入，用户应重新发送待完成任务；历史耗时、Token 和失败记录保留。
+失败或取消后的续聊由 `reconcile_checkpoint`（[engine.py](../app/services/harness/engine.py)）结合 `load_incomplete_runs_since` 与 `build_tape_healing_updates`（[context.py](../app/services/harness/context.py)）统一处理：纯预响应失败无悬空调用时安全回退至已确认检查点或首轮空起点，已执行工具步骤或主动取消的轮次则对悬空 `tool_calls` 补齐错误 `ToolMessage` 与状态收尾 `AIMessage` 原地自愈，不重放已有外部写操作；历史耗时、Token 和失败记录保留。
 
 ### 主动取消后的文字上下文
 

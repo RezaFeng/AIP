@@ -3,7 +3,7 @@
 # @Author  : yangyuexiong
 # @File    : test_run_executor.py
 
-"""验证 Run、消息与 DeepAgents 检查点的内部执行链路。"""
+"""验证 Run、消息与 Harness 检查点的内部执行链路。"""
 
 import asyncio
 import io
@@ -119,7 +119,7 @@ def _build_test_checkpoint_graph(*, model, tools=(), interrupt_on=None, checkpoi
 
 class ScriptedModel(FakeMessagesListChatModel):
     def bind_tools(self, tools, *, tool_choice=None, **kwargs):
-        """允许假模型接入 DeepAgents 默认工具接口。"""
+        """允许假模型接入 Harness 默认工具接口。"""
         return self
 
 
@@ -1292,7 +1292,7 @@ async def exercise_builtin_tool_denied(database_path: Path, checkpoint_path: Pat
             collision = await create_run(db, 1, input_text="测试工具重名")
 
         async def colliding_tools(db, run):
-            """模拟业务工具占用 DeepAgents 内置名称。"""
+            """模拟业务工具占用运行时内置保留名称。"""
             return [
                 echo_approved.model_copy(
                     update={
@@ -1780,7 +1780,7 @@ def test_cancel_after_generated_artifact_is_staged(tmp_path: Path, monkeypatch: 
             calls: ClassVar[int] = 0
 
             def bind_tools(self, tools, *, tool_choice=None, **kwargs):
-                """兼容 DeepAgents 的工具绑定接口。"""
+                """兼容 Harness 的工具绑定接口。"""
                 return self
 
             async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
@@ -2685,7 +2685,7 @@ def test_checkpoint_reconciliation(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
 
 def test_builtin_tool_denied(tmp_path: Path) -> None:
-    """运行 DeepAgents 内置工具授权边界测试。"""
+    """运行 Harness 内置工具授权边界测试。"""
     asyncio.run(exercise_builtin_tool_denied(tmp_path / "runs.db", tmp_path / "checkpoints.db"))
 
 

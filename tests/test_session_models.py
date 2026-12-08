@@ -145,7 +145,7 @@ def test_switch_preserves_completed_history_and_model_snapshots(tmp_path: Path) 
     """跨供应商切换两次后仍续聊，且模型、历史记录、检查点各自独立。"""
 
     async def exercise() -> None:
-        """用真实 DeepAgents 检查点和固定模型完成三轮切换。"""
+        """用真实 Harness 检查点和固定模型完成三轮切换。"""
         async with model_environment(tmp_path) as (sessions, client, alice, bob):
             path, session = await new_session(client, alice)
             assert session["model_id"] == 1

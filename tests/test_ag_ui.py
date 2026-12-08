@@ -454,8 +454,8 @@ def test_standard_post_and_resume_preserve_public_history(tmp_path: Path, monkey
     asyncio.run(exercise())
 
 
-def test_actual_deepagents_stream_conforms(tmp_path: Path) -> None:
-    """真实 DeepAgents/LangGraph 流接入受控模型后，消息边界及最终身份仍符合规范。"""
+def test_actual_harness_stream_conforms(tmp_path: Path) -> None:
+    """真实 Harness/LangGraph 流接入受控模型后，消息边界及最终身份仍符合规范。"""
     from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
     from langchain_core.messages import AIMessage
 
@@ -465,7 +465,7 @@ def test_actual_deepagents_stream_conforms(tmp_path: Path) -> None:
         """提供无网络、无付费调用的模型响应。"""
 
         def bind_tools(self, tools, *, tool_choice=None, **kwargs):
-            """允许真实 DeepAgents 构建工具绑定模型。"""
+            """允许真实 Harness 构建工具绑定模型。"""
             return self
 
     async def exercise() -> None:

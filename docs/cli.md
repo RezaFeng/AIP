@@ -104,7 +104,7 @@ uv run yp compose --environment production --sandbox -- logs --follow --tail 100
 | `--http` | 显式采用 HTTP，不需要证书；与 `--https` 互斥。 |
 | `--https` | 显式采用 HTTPS；local 可以生成自签证书，其他环境需要正式证书。 |
 | `--tls-cert PATH` / `--tls-key PATH` | 配对提供证书和私钥，单独传一项会报错；不能与 `--http` 同时使用。提供证书会启用 HTTPS。 |
-| `--sandbox` | 接入受信任的本机 Docker 并准备脚本沙箱镜像，供 Python/Bash Tool、Skill 脚本和 MCP stdio 使用。不是应用聊天沙箱；不会自动记忆，后续部署和 Compose 操作继续传入。 |
+| `--sandbox` | 启动独立 OpenSandbox 沙箱服务并准备代码/脚本沙箱镜像，供 `execute_python`、`execute_bash`、Python/Bash Tool 和 Skill 脚本使用；不会自动记忆，后续部署和 Compose 操作继续传入。 |
 | `--prune-sandbox-images` | 需与 `--sandbox` 一起使用；显式要求部署后清理无引用标签，清理失败返回非零退出码。默认沙箱部署已自动清理，但清理失败只提示。 |
 | `--no-prune-sandbox-images` | 需与 `--sandbox` 一起使用，与上一参数互斥；关闭部署后的自动清理，保留所有历史标签。 |
 | `--skip-build` | 跳过应用及沙箱镜像构建，使用已有镜像；不是跳过初始化、迁移或健康检查。 |
@@ -147,7 +147,7 @@ yp deploy --sandbox --http
 
 保留与删除规则：
 
-- 按实际镜像 ID 保留当前配置镜像、当前 MCP stdio profile 镜像，以及所有历史脚本 Tool/Skill 版本引用的镜像；包含软删除工具和历史版本，Run 的固定版本通过同一版本记录受到保护。因此启用清理后仍可能保留多个 `pinned` 镜像。
+- 按实际镜像 ID 保留当前配置镜像，以及所有历史脚本 Tool/Skill 版本引用的镜像；包含软删除工具和历史版本，Run 的固定版本通过同一版本记录受到保护。因此启用清理后仍可能保留多个 `pinned` 镜像。
 - 预检输出保留原因、关联 Tool ID/版本和候选标签；仅处理 `y-point-script-sandbox-pinned:<64 位小写十六进制摘要>`，不按创建时间判断新旧。
 - 读取当前部署及当前 Docker 上所有 Compose `api`/`worker` 容器的引用。其他容器停止、版本过旧、不是可识别的 Y-Point 服务，或数据库查询失败时，保守停止删除；不会把查询失败当作没有引用。
 - 未结束 Run、有效工具租约、正在准备环境或缺失的 Run 版本记录会阻止删除。只读预览仍列出镜像和阻止原因，将未知引用的镜像标为“保留待核对”；数据库/Docker 查询失败或快照不兼容仍返回错误，不伪造引用清单。

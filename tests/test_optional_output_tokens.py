@@ -343,47 +343,43 @@ def test_optional_output_migration(tmp_path: Path) -> None:
 
 def test_uncapped_output_still_reserves_complete_request_headroom() -> None:
     """未指定供应商输出额度时，系统指令和工具仍计入预留输出后的完整输入边界。"""
-    from unittest.mock import AsyncMock
-
-    from deepagents.backends import StateBackend
-    from deepagents.middleware.summarization import ContextOverflowError
-    from langchain.agents.middleware.types import ModelRequest
-    from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
-
-    from app.services.harness.graph import RuntimeSummarizationMiddleware, count_context_tokens
-    from tests.test_skills import SkillModel
+    from langchain_core.exceptions import ContextOverflowError
+    from langchain_core.messages import HumanMessage, SystemMessage
+    from app.services.harness.context import count_context_tokens, prepare_step_context
 
     async def exercise() -> None:
         """构造能装入原始窗口但挤占输出空间的不可压缩单条请求。"""
-        config = RuntimeRunConfig("reserve-run", 1, "reserve-thread", 1, (), context_window=8192)
-        model = SkillModel(
-            responses=[AIMessage(content="unused")],
-            profile={
-                "max_input_tokens": 8192,
-            },
-        )
-        middleware = RuntimeSummarizationMiddleware(
-            allowed_names=frozenset(),
-            input_budget=config.input_budget(),
-            model=model,
-            backend=StateBackend(),
-            trigger=("tokens", 100000),
-            keep=("tokens", 128),
-            token_counter=count_context_tokens,
-        )
-        request = ModelRequest(
-            model=model,
-            messages=[HumanMessage(content="facts " * 1000)],
-            system_message=SystemMessage(content="rules " * 3600),
-            tools=[],
-            state={},
-        )
-        count = count_context_tokens([request.system_message, *request.messages])
-        assert config.input_budget() < count < int(8192 * 0.95)
-        handler = AsyncMock()
-        with pytest.raises(ContextOverflowError):
-            await middleware.awrap_model_call(request, handler)
-        handler.assert_not_called()
-        assert getattr(model, "max_tokens", None) is None
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            config = RuntimeRunConfig("reserve-run", 1, "reserve-thread", 1, (), context_window=8192)
+            request_budget = config.request_input_budget()
+            assert request_budget is not None
+            messages = [HumanMessage(content="facts " * 1000)]
+            system_text = "rules " * 3600
+            count = count_context_tokens([SystemMessage(content=system_text), *messages])
+            assert request_budget < count < 8192
+            with pytest.raises(ContextOverflowError):
+                await prepare_step_context(
+                    {"messages": messages},
+                    system_prompt_text=system_text,
+                    context_window=config.context_window,
+                    max_output_tokens=config.max_output_tokens,
+                    request_input_budget=request_budget,
+                    compaction_input_budget=config.compaction_input_budget(),
+                    compaction_trigger_tokens=100000,
+                    sessions=sessions,
+                    run_id=config.run_id,
+                    all_tools=[],
+                    deferred_tools={},
+                    tool_specs={},
+                    allowed_names=frozenset(),
+                    summarizer=None,
+                    budget_observer=None,
+                )
+        finally:
+            await engine.dispose()
 
     asyncio.run(exercise())
