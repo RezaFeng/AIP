@@ -5,7 +5,7 @@ import { screenshotPath } from "./screenshot-paths.mjs";
 const base = process.env.WEB_BASE_URL || "http://127.0.0.1:5173";
 const browser = await chromium.launch({ headless: true, ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: "chrome" }) });
 const user = { id: 1, username: "developer", role: "admin" };
-const skill = { id: 1, owner_id: 1, name: "文档整理", description: "从参考资料整理项目文档。", category: "知识", visibility: "private", enabled: true, current_version: 2 };
+const skill = { id: 1, owner_id: 1, name: "文档整理", description: "从参考资料整理项目文档。", category: "文档", visibility: "private", enabled: true, current_version: 2 };
 const tokens = { access_token: "appearance-token", session_id: "appearance-session", expires_in: 60 };
 
 async function checkTheme(page, mode) {

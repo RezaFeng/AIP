@@ -9,8 +9,6 @@ export type RuntimeLimits = {
   mcp_connect_timeout_seconds: number;
   mcp_discovery_timeout_seconds: number;
   mcp_call_timeout_seconds: number;
-  knowledge_search_timeout_seconds: number;
-  knowledge_embedding_timeout_seconds: number;
   script_execution_timeout_seconds: number;
   script_test_timeout_seconds: number;
   default_model_timeout_seconds: number | null;

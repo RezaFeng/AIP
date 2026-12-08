@@ -48,7 +48,7 @@ try {
       if (path.endsWith("/sessions/diagnostics")) return envelope(route, session);
       if (path.endsWith("/diagnostics/runs")) return envelope(route, { items: [run], total: 1, page: 1, page_size: 20 });
       if (path.endsWith("/ag-ui/threads/diagnostics")) return envelope(route, agUiData(path, []));
-      if (path.endsWith("/models") || path.endsWith("/knowledge-retrievals")) return envelope(route, []);
+      if (path.endsWith("/models")) return envelope(route, []);
       if (path.endsWith("/runtime-limits")) return envelope(route, { max_files: 5 });
       if (path.endsWith("/metrics")) return envelope(route, { run_count: 1, active_run_count: 1, elapsed_ms: 0,
         total_tokens: null, missing_duration_runs: 0, calculated_at: at });

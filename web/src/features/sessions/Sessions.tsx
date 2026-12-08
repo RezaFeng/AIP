@@ -31,7 +31,6 @@ import RunInterruptPanel from "@/components/RunInterruptPanel";
 import SessionApprovalOptions from "./SessionApprovalOptions";
 import SessionMetrics from "./SessionMetrics";
 import SkillMountPicker from "@/components/SkillMountPicker";
-import RunKnowledgeEvidence from "@/features/knowledge/RunKnowledgeEvidence";
 import { createClientId } from "@/lib/browser-compat";
 import { agentDirectoryHref, playgroundEntryHref, sessionDirectoryParams, usePageLocation } from "@/layout/page-location";
 import { useSessionViews } from "@/layout/session-view-state";
@@ -57,7 +56,7 @@ const failureLabels: Record<string, string> = {
   provider_timeout: "模型供应商响应超时，可稍后重新发送；持续超时请检查供应商超时设置或切换模型",
   model_execution_timeout: "本次模型调用超时，可调整智能体的单次模型超时或切换模型后重试",
   execution_timeout: "运行被执行调用方的时限保护中断，可检查任务记录后重试",
-  tool_execution_timeout: "单次工具调用超时，请检查 Tool、MCP、知识检索或脚本的对应超时配置",
+  tool_execution_timeout: "单次工具调用超时，请检查 Tool、MCP 或脚本的对应超时配置",
   graph_step_limit_exceeded: "本次执行已达到图步数上限，请检查模型是否重复调用工具，或联系管理员调整步数限制",
   model_output_limit_exceeded: "模型已达到本次输出额度，回答或工具参数可能未完成。可提高智能体最大输出 Token 或留空交由供应商决定；已留空时需检查供应商默认额度与模型输出上限，必要时分批审查或切换模型",
   empty_response: "模型未返回可展示的正文，请重新发送或切换模型",
@@ -111,7 +110,6 @@ const MessageHistory = memo(function MessageHistory({ items, pendingRunId, inspe
         <MessageActions text={item.content}
           onBranch={item.role === "assistant" && item.run_state === "completed" && !item.inherited && onBranch ? () => onBranch(item.run_id) : undefined} />
         {traceOrigin && item.role === "assistant" && !item.inherited && item.run_id && <Link className="session-trace-link" to={runHref(item.run_id)} state={traceOrigin}>查看执行追踪</Link>}
-        {item.role === "assistant" && item.run_id && <RunKnowledgeEvidence runId={item.run_id} />}
         <MessageFiles files={item.attachments} />
         <MessageFiles files={item.artifacts} generated />
         {item.role === "assistant" && !item.inherited && <RunMetrics metrics={item.metrics} runId={item.run_id} ownedAgent={ownedAgent} />}
@@ -911,7 +909,7 @@ export default function Sessions() {
             {isMobile && directoryError && <Alert className="sessions-alert" type="error" showIcon message={directoryError} action={<Button size="small" onClick={refresh}>重试</Button>} />}
             {messagesError && <Alert className="sessions-alert" type="error" showIcon message={messagesError} action={<Button size="small" onClick={() => setMessageRevision((value) => value + 1)}>重试</Button>} />}
             {messagesLoading && !messages.length && !preview ? <Skeleton active paragraph={{ rows: 4 }} /> : messages.length ? <MessageHistory onBranch={branchFrom} items={messages} pendingRunId={pendingRunId} inspectedRunId={inspectorOpen ? currentRun?.id : undefined} streamCache={streamCache} ownedAgent={agent && "system_prompt" in agent ? agent.id : undefined} traceOrigin={traceOrigin} /> : !preview && !activeRun ? <div className="sessions-history-empty"><Empty description={agent?.welcome_message || "暂无消息"} /></div> : null}
-            {pendingRunId && <div className="sessions-messages"><div className="session-message session-message-assistant" data-stream-run={pendingRunId}><div className="session-message-avatar"><Bot size={18} /></div><div className="session-message-main"><div className="session-message-meta"><strong>Agent</strong>{(currentRun?.model_id ?? selected.model_id) && <span className="session-message-model">{models.find(item => item.id === (currentRun?.model_id ?? selected.model_id))?.display_name || `模型 #${currentRun?.model_id ?? selected.model_id}`}</span>}</div><PartialRunNotice state={currentRun?.state} failureCode={currentRun?.failure_code} />{!inspectorOpen && <RunActivity key={pendingRunId} runId={pendingRunId} state={process?.runId === pendingRunId ? process.state : emptyProcess()} active={activeRun?.id === pendingRunId} onProgress={followContent} />}{preview?.text && <><div className="session-message-content">{activeRun?.id === preview.runId ? <StreamingMessage key={preview.runId} runId={preview.runId} text={preview.text} onProgress={visible => { streamCache.current = { runId: preview.runId, text: visible }; followContent(); }} /> : <MessageContent text={preview.text} runId={preview.runId} />}</div><MessageActions text={preview.text} copyLabel="复制当前回复" /></>}<RunMetrics run={currentRun} active={activeRun?.id === pendingRunId} /></div></div></div>}
+            {pendingRunId && <div className="sessions-messages"><div className="session-message session-message-assistant" data-stream-run={pendingRunId}><div className="session-message-avatar"><Bot size={18} /></div><div className="session-message-main"><div className="session-message-meta"><strong>Agent</strong>{(currentRun?.model_id ?? selected.model_id) && <span className="session-message-model">{models.find(item => item.id === (currentRun?.model_id ?? selected.model_id))?.display_name || `模型 #${currentRun?.model_id ?? selected.model_id}`}</span>}</div><PartialRunNotice state={currentRun?.state} failureCode={currentRun?.failure_code} />{!inspectorOpen && <RunActivity key={pendingRunId} state={process?.runId === pendingRunId ? process.state : emptyProcess()} active={activeRun?.id === pendingRunId} onProgress={followContent} />}{preview?.text && <><div className="session-message-content">{activeRun?.id === preview.runId ? <StreamingMessage key={preview.runId} runId={preview.runId} text={preview.text} onProgress={visible => { streamCache.current = { runId: preview.runId, text: visible }; followContent(); }} /> : <MessageContent text={preview.text} runId={preview.runId} />}</div><MessageActions text={preview.text} copyLabel="复制当前回复" /></>}<RunMetrics run={currentRun} active={activeRun?.id === pendingRunId} /></div></div></div>}
             <div className="sessions-message-details">
               {activeRun?.state === "interrupted" && <RunInterruptPanel key={activeRun.id} runId={activeRun.id}
                 refreshKey={activeRun.event_seq} onResume={resumeRun} onRefreshRun={() => diagnosticPoll.current?.refresh()} />}

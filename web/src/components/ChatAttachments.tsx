@@ -47,7 +47,7 @@ export default function ChatAttachments({ items, onChange, disabled }: {
         contextTypes.has(item.artifact?.media_type || "") ? <Checkbox checked={item.context} disabled={disabled} onChange={event => onChange(current => current.map(entry => entry.key === item.key ? { ...entry, context: event.target.checked } : entry))}>供模型读取</Checkbox> : <Tag>仅附加</Tag>}
       <Tooltip title="移除附件"><Button type="text" aria-label={`移除 ${item.file.name}`} icon={<X size={16} />} disabled={disabled} onClick={() => onChange(current => current.filter(entry => entry.key !== item.key))} /></Tooltip>
     </div>)}</div>
-    {items.length > 0 && <p className="chat-file-notice">文本提取合计上限：{limits ? formatMiB(limits.context_max_bytes) : "加载中…"}；PPTX 提取可见页文字、表格和演讲者备注，不识别图片、图表；图片需要视觉模型。文件仅供本轮读取，长文档请拆分或导入知识库。</p>}
+    {items.length > 0 && <p className="chat-file-notice">文本提取合计上限：{limits ? formatMiB(limits.context_max_bytes) : "加载中…"}；PPTX 提取可见页文字、表格和演讲者备注，不识别图片、图表；图片需要视觉模型。文件仅供本轮读取，长文档请拆分后分批上传。</p>}
   </div>;
 }
 

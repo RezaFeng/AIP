@@ -71,7 +71,6 @@ try {
       }
       else if (path.endsWith('/run-live/interrupt')) data = approval;
       else if (path.endsWith('/run-live')) data = run;
-      else if (path.endsWith('/knowledge-retrievals')) data = [];
       else { unexpected.push(path); return route.abort(); }
       await route.fulfill({ contentType: 'application/json', body: JSON.stringify({ code: 200, message: '操作成功', data: agUiData(path, data) }) });
     });

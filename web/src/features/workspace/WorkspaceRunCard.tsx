@@ -160,7 +160,7 @@ export default function WorkspaceRunCard({
         {currentState === "queued"
           ? <Spin size="small" aria-label="等待回复" />
           : process
-            ? <RunActivity state={activeProcess} runId={runId} active={live} />
+            ? <RunActivity state={activeProcess} active={live} />
             : <HistoricalRunActivity runId={runId} taskList={run?.task_list} />}
         {!live && currentState !== "completed" && (
           <Alert

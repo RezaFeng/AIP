@@ -50,7 +50,7 @@ try {
             ...(nextRound ? [{ id: 3, run_id: next.id, role: 'user', content: '你好', attachments: [], artifacts: [], create_time: origin }, { id: 4, run_id: next.id, role: 'assistant', content: '你好，可以继续提问。', attachments: [], artifacts: [], metrics: { elapsed_ms: 100, total_tokens: 20 }, create_time: origin }] : [])]
             .filter(row => row.id > Number(url.searchParams.get('after') || 0));
         } else if (path.endsWith('/partial/runs')) data = { items: nextRound ? [next, run] : [run], total: nextRound ? 2 : 1, page: 1, page_size: 20 };
-        else if (path.endsWith('/calls') || path.endsWith('/knowledge-retrievals')) data = [];
+        else if (path.endsWith('/calls')) data = [];
         else if (path.endsWith('/run-partial/ag-ui/snapshot')) {
           const after = Number(url.searchParams.get('after') || 0);
           data = agUiSnapshot(run, agUiFrames(run, rows), after);

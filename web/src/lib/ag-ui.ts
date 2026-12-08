@@ -18,7 +18,7 @@ export type { TaskItemStatus, TaskListItem, TaskListSnapshot };
 const TASK_STATUSES = new Set<string>(["pending", "in_progress", "completed", "failed", "skipped"]);
 
 export type CallActivity = {
-  version: number; toolCallId: string; name: string; kind: "skill" | "knowledge" | "memory" | "mcp" | "tool";
+  version: number; toolCallId: string; name: string; kind: "skill" | "mcp" | "tool";
   status: "running" | "succeeded" | "failed" | "interrupted"; startedAt: number;
   finishedAt?: number; failureCode?: string; failureReason?: string; summary?: string;
 };
@@ -30,7 +30,6 @@ export type ProcessState = {
   cursor: number; entries: ProcessEntry[]; protocolRunId: string | null;
   status: "queued" | "running" | "interrupted" | "succeeded" | "cancelled" | "failed";
   answerId: string | null; previewId: string | null; errorCode?: string;
-  usedAutomaticMemory?: boolean;
   taskList?: TaskListSnapshot;
   interruptReason?: string;
 };
@@ -80,13 +79,11 @@ export function reduceProcess(state: ProcessState, frame: AgUiFrame): ProcessSta
     if (call.version !== 1 || typeof call.toolCallId !== "string" || typeof call.name !== "string"
       || !["running", "succeeded", "failed", "interrupted"].includes(call.status)
       || typeof call.startedAt !== "number" || !Number.isFinite(call.startedAt)
-      || !["skill", "knowledge", "memory", "mcp", "tool"].includes(call.kind)) return next;
+      || !["skill", "mcp", "tool"].includes(call.kind)) return next;
     const existing = next.entries.findIndex(entry => entry.id === event.messageId);
     const entry: ProcessEntry = { id: event.messageId, kind: "call", call };
     if (existing < 0) next.entries.push(entry);
     else next.entries[existing] = entry;
-  } else if (event.type === "ACTIVITY_SNAPSHOT" && event.activityType === "y-point.memory") {
-    next.usedAutomaticMemory = event.content.version === 1 && event.content.mode === "automatic";
   } else if (event.type === "ACTIVITY_SNAPSHOT" && event.activityType === "y-point.tasks") {
     const content = event.content as unknown as Partial<TaskListSnapshot>;
     if (

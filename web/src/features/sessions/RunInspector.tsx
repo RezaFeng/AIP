@@ -7,7 +7,6 @@ import RunActivity, { HistoricalRunActivity } from "@/components/RunActivity";
 import RunDiagnosticStatus from "@/components/RunDiagnosticStatus";
 import RunMetrics from "@/components/RunMetrics";
 import RunToolResults from "@/components/RunToolResults";
-import RunKnowledgeEvidence from "@/features/knowledge/RunKnowledgeEvidence";
 import { serverTime } from "@/lib/chat-format";
 import { runHref } from "@/features/runs/run-view";
 
@@ -41,11 +40,10 @@ export default function RunInspector({ run, process, active, status, loading, on
       </section>
       <section className="run-inspector-section"><h3>运行用量</h3><RunMetrics run={run} active={active} /></section>
       <section className="run-inspector-section"><h3>运行活动</h3>
-        {process ? <RunActivity runId={run.id} state={process} active={active} defaultExpanded />
+        {process ? <RunActivity state={process} active={active} defaultExpanded />
           : active ? <p>正在同步执行活动</p> : <HistoricalRunActivity runId={run.id} defaultOpen />}
       </section>
-      <section className="run-inspector-section"><h3>证据与产物</h3>
-        <RunKnowledgeEvidence runId={run.id} />
+      <section className="run-inspector-section"><h3>产物</h3>
         <RunToolResults runId={run.id} active={active} allArtifacts />
       </section>
     </> : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="发送消息后，这里会显示本轮执行。" />}

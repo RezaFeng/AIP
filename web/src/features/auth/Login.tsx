@@ -27,7 +27,7 @@ export default function Login({ onSuccess }: { onSuccess: (user: User) => void }
         <div className="login-brand"><img src="/brand-icon.png" alt="" className="login-icon" />
         <img src="/brand-wordmark.png" alt="Y-Point" className="login-wordmark" /></div>
         <h1>登录</h1>
-        <p className="login-description">进入你的工作区，连接 Agent、知识与工具。</p>
+        <p className="login-description">进入你的工作区，连接 Agent、技能与工具。</p>
         {error && <Alert type="error" showIcon message={error} className="login-error" />}
         <Form<Credentials> layout="vertical" onFinish={submit} requiredMark={false} disabled={busy}>
           <Form.Item name="identifier" label="用户名或邮箱" rules={[{ required: true, message: "请输入用户名或邮箱" }]}>

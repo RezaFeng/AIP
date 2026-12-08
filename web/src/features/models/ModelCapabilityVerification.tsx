@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Alert, Button, Modal, Progress, Tag, Typography } from "antd";
 import { ApiError, testModelCapability, type Model } from "@/lib/api";
-import { testEmbeddingModel } from "@/features/knowledge/knowledge-api";
 
 type CapabilityOption = { value: string; label: string };
 type VerificationItem = CapabilityOption & {
@@ -48,14 +47,9 @@ export function ModelCapabilityVerification({ model, capabilities, failureLabels
         if (stopRequested.current) break;
         updateItem(item.value, { state: "running" });
         try {
-          const result = item.value === "embedding"
-            ? await testEmbeddingModel(model.id).then(response => ({
-              available: response.success, latency_ms: response.latency_ms, failure: response.failure_code,
-              detail: response.success && response.dimensions ? `${response.dimensions} 维` : undefined,
-            }))
-            : (await testModelCapability(model.id, item.value)).result;
+          const result = (await testModelCapability(model.id, item.value)).result;
           const detail = result.available
-            ? `${result.latency_ms} ms${"detail" in result && result.detail ? ` · ${result.detail}` : ""}`
+            ? `${result.latency_ms} ms`
             : `${failureLabels[result.failure || ""] || "能力验证未通过"} · ${result.latency_ms} ms`;
           updateItem(item.value, { state: result.available ? "success" : "failure", detail });
         } catch (error) {

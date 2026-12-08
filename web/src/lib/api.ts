@@ -15,8 +15,6 @@ export type User = {
   role: string;
 };
 
-export type KnowledgeAnswerMode = "auto" | "knowledge_only";
-
 export type ModelThinkingMode = "auto" | "enabled" | "disabled";
 
 export type BuiltinCapability = "code_execution";
@@ -34,7 +32,6 @@ export type Agent = {
   temperature: string;
   max_output_tokens: number | null;
   thinking_mode: ModelThinkingMode;
-  knowledge_mode: KnowledgeAnswerMode;
   model_timeout_seconds: number | null;
   tool_timeout_seconds: number;
   max_model_calls: number | null;
@@ -46,7 +43,6 @@ export type Agent = {
   skill_ids: number[];
   tool_ids: number[];
   mcp_connections?: AgentMcpConnection[];
-  knowledge_base_ids: number[];
   create_time?: string;
   update_time: string;
 };
@@ -310,7 +306,6 @@ export type AgentDraft = {
   temperature?: string;
   max_output_tokens?: number | null;
   thinking_mode?: ModelThinkingMode;
-  knowledge_mode?: KnowledgeAnswerMode;
   model_timeout_seconds?: number | null;
   tool_timeout_seconds?: number;
   max_model_calls?: number | null;
@@ -321,7 +316,6 @@ export type AgentDraft = {
   skill_ids?: number[];
   tool_ids?: number[];
   mcp_connections?: AgentMcpConnection[];
-  knowledge_base_ids?: number[];
 };
 
 export type ToolEnvironment = {
@@ -465,12 +459,6 @@ async function saveFileResponse(response: Response, fallback: string): Promise<v
   }
 }
 
-export async function getKnowledgePdfPage(baseId: number, chunkId: number, signal?: AbortSignal): Promise<Blob> {
-  const response = await fileRequest(`/knowledge-bases/${baseId}/citations/${chunkId}/page-image`, { signal, cache: "no-store" });
-  if (!response.headers.get("Content-Type")?.startsWith("image/png")) throw new ApiError("PDF 原页响应格式无效", 502);
-  return response.blob();
-}
-
 export async function downloadArtifact(artifactId: string, filename: string): Promise<void> {
   const response = await fileRequest(`/artifacts/${encodeURIComponent(artifactId)}/download`);
   await saveFileResponse(response, filename);
@@ -524,7 +512,7 @@ export type TaskListItem = { id: string; title: string; status: TaskItemStatus }
 export type TaskListSnapshot = { version: number; revision: number; items: TaskListItem[] };
 export type RunCall = {
   call_id: string;
-  kind: "skill" | "tool" | "knowledge" | "memory" | "mcp" | "plan";
+  kind: "skill" | "tool" | "mcp" | "plan";
   name: string;
   status: "running" | "succeeded" | "failed" | "interrupted";
   sequence: number;
@@ -571,7 +559,7 @@ export type RunDiagnostics = {
   phase_started_at: string | null;
   queue_wait_ms: number | null;
 };
-export type SessionRun = { context_budget?: ContextBudget | null; task_list?: TaskListSnapshot | null; agent_builtin_capabilities?: BuiltinCapability[]; publish_answer_artifact?: boolean; agent_knowledge_mode?: KnowledgeAnswerMode; reported_total_tokens?: number; model_id?: number | null; id: string; session_id: string | null; agent_id: number | null; state: string; failure_code: string | null; create_time: string; update_time: string;
+export type SessionRun = { context_budget?: ContextBudget | null; task_list?: TaskListSnapshot | null; agent_builtin_capabilities?: BuiltinCapability[]; publish_answer_artifact?: boolean; reported_total_tokens?: number; model_id?: number | null; id: string; session_id: string | null; agent_id: number | null; state: string; failure_code: string | null; create_time: string; update_time: string;
   event_seq?: number; diagnostics?: RunDiagnostics;
   prompt_version?: number | null; model_call_count?: number; max_model_calls?: number | null;
   tool_call_count?: number; max_tool_calls?: number | null; max_total_tokens?: number | null;

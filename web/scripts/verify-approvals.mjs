@@ -46,7 +46,7 @@ async function fixture(page, options = {}) {
       data = policy;
     }
     else if (path.endsWith("/models")) data = [{ id: 1, display_name: "测试模型", provider_name: "模拟连接", verified_capabilities: ["text", "tools"], context_window: 65536, selectable: true, reason: null, notice: null }];
-    else if (path.endsWith("/calls") || path.endsWith("/knowledge-retrievals")) data = [];
+    else if (path.endsWith("/calls")) data = [];
     else if (path.endsWith("/metrics")) data = { run_count: 1, active_run_count: 1, elapsed_ms: 0, total_tokens: 0, missing_duration_runs: 0, calculated_at: now };
     else if (path.includes("/ag-ui/threads/")) data = [{ id: 1, run_id: run.id, role: "user", content: "请查阅 FastAPI 文档", attachments: [], artifacts: [], create_time: now }];
     else if (path.endsWith("/runs")) data = { items: [run], total: 1, page: 1, page_size: 20 };

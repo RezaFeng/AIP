@@ -96,7 +96,6 @@ try {
       if (path.endsWith('/ag-ui/threads/submit')) return send(state.history);
       if (path.endsWith('/agents/11/ag-ui') && request.method() === 'POST') return route.fulfill({ status: 307, headers: { location: `http://127.0.0.1:${server.address().port}/run` } });
       if (path === '/api/v1/runs/run-post') return send(state.run);
-      if (path.endsWith('/knowledge-retrievals')) return send([]);
       if (path.endsWith('/ag-ui/snapshot')) {
         const runId = path.split('/')[4];
         const run = runId === state.run.id ? state.run : { id: runId, session_id: session.id, state: 'completed' };

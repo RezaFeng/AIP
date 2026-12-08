@@ -12,7 +12,6 @@ import {
 } from "@/lib/api";
 import { PageHeader } from "@/components/ResourcePage";
 import { ModelCapabilityVerification } from "./ModelCapabilityVerification";
-import { testEmbeddingModel } from "@/features/knowledge/knowledge-api";
 import "@/styles/model-catalog.css";
 
 const chatCapabilities = [
@@ -22,11 +21,10 @@ const chatCapabilities = [
 function defaultChatCapabilities(kind?: string): string[] {
   return chatCapabilities.filter(item => item.value !== "reasoning_summary" || kind === "openai").map(item => item.value);
 }
-const capabilities = [...chatCapabilities, { value: "embedding", label: "嵌入" }];
+const capabilities = chatCapabilities;
 function modelAvailability(model: Model): string {
   if (model.availability_failure) return "暂不可用";
   if (model.verified_capabilities.includes("text")) return "可用于 Agent";
-  if (model.verified_capabilities.includes("embedding")) return "可用于知识库";
   return "待验证";
 }
 function CapabilityTags({ model }: { model: Model }) {
@@ -47,7 +45,6 @@ const failureLabels: Record<string, string> = {
   model_not_found: modelAccessFailures.model_not_found, invalid_request: "请求无效", timeout: "连接超时", network: "网络故障",
   output_limit: "输出预算耗尽，暂无法判定能力；可检查模型推理设置后重试",
   upstream: "上游故障", invalid_response: "响应无效", unsupported_capability: "能力不受支持",
-  invalid_embedding: "嵌入响应无效", model_unavailable: "嵌入模型或供应商不可用",
 };
 
 function errorText(error: unknown): string {
@@ -132,7 +129,7 @@ function ProviderEditor({ open, provider, kinds, onClose, onSaved }: {
     const required = spec?.required_fields.includes(name) && !(provider && name === "api_key" && provider.has_api_key);
     if (name === "status") return <Form.Item key={name} name="enabled" label="启用" valuePropName="checked"><Switch /></Form.Item>;
     if (name === "timeout_seconds") return <Form.Item key={name} name={name} label={fieldLabels[name]} extra="必填，新连接通常默认 15 秒。独立于 Agent 单次模型超时；长时间思考或等待首包时，应同步调整此值。" rules={[{ required: true }]}><InputNumber min={1} max={limits?.max_model_timeout_seconds} className="catalog-full-input" placeholder="例如：60" /></Form.Item>;
-    if (name === "remark") return <Form.Item key={name} name={name} label={fieldLabels[name]}><Input.TextArea rows={2} maxLength={512} placeholder="例如：用于内部知识问答，连接由平台团队维护" /></Form.Item>;
+    if (name === "remark") return <Form.Item key={name} name={name} label={fieldLabels[name]}><Input.TextArea rows={2} maxLength={512} placeholder="例如：用于团队生产环境，连接由平台团队维护" /></Form.Item>;
     if (name === "custom_headers") return <Form.Item key={name} name="custom_headers_text" label={fieldLabels[name]} extra={provider?.has_custom_headers ? "已配置；留空保留原值" : "JSON 对象，例如 {\"X-Tenant\":\"tenant\"}"}><Input.TextArea rows={3} placeholder={'{"X-Tenant": "your-team"}'} /></Form.Item>;
     return <Form.Item key={name} name={name} label={fieldLabels[name]} rules={required ? [{ required: true, whitespace: true, message: `请输入${fieldLabels[name]}` }] : undefined} extra={name === "api_key" && provider?.has_api_key ? "已配置；留空保留原值" : undefined}>
       <Input placeholder={name === "base_url" ? spec?.suggested_base_url || providerFieldHints.base_url : providerFieldHints[name]} type={name === "api_key" ? "password" : "text"} autoComplete={name === "api_key" ? "new-password" : undefined} maxLength={name === "base_url" ? 512 : name === "name" ? 128 : 64} />
@@ -254,7 +251,7 @@ function ModelEditor({ open, model, providers, initialProvider, onClose, onSaved
     <Form form={form} layout="vertical" requiredMark={false} onFinish={(values) => void save(values)}>
       <Form.Item name="provider_id" label="供应商连接" rules={[{ required: true, message: "请选择供应商连接" }]}><Select placeholder="选择连接后自动发现模型" disabled={Boolean(model)} onChange={changeProvider} options={providers.map((item) => ({ value: item.id, label: item.name, disabled: item.status !== 1 }))} /></Form.Item>
       <Form.Item name="external_id" label="供应商模型 ID" extra={model ? "供应商实际开放的模型标识；显示名称可自行命名。" : <>
-        <span role="status">{!providerId ? "先选择供应商连接，随后可搜索并选择模型，无需记忆模型 ID。" : discovering ? "正在从该连接发现模型…" : discoveryError || (discovered.length ? `已发现 ${discovered.length} 个模型，选择后自动带入 ID 和显示名称；已录入的模型不可重复选择。` : "未发现可用模型，可重试或填写供应商提供的模型标识。")}</span>
+        <span role="status">{!providerId ? "先选择供应商连接，随后可搜索并选择模型，无需手动输入模型 ID。" : discovering ? "正在从该连接发现模型…" : discoveryError || (discovered.length ? `已发现 ${discovered.length} 个模型，选择后自动带入 ID 和显示名称；已录入的模型不可重复选择。` : "未发现可用模型，可重试或填写供应商提供的模型标识。")}</span>
         {providerId && !discovering && <Button type="link" size="small" onClick={() => setDiscoveryRevision(value => value + 1)}>重新发现</Button>}
       </>} rules={[{ required: true, whitespace: true, message: "请选择或填写供应商模型 ID" }]}>
         {model ? <Input maxLength={255} /> : <AutoComplete disabled={!providerId || discovering} status={discoveryError ? "warning" : undefined}
@@ -265,7 +262,7 @@ function ModelEditor({ open, model, providers, initialProvider, onClose, onSaved
         </AutoComplete>}
       </Form.Item>
       <Form.Item name="display_name" label="显示名称" rules={[{ required: true, whitespace: true }]}><Input maxLength={128} /></Form.Item>
-      <Form.Item name="capabilities" label="声明能力" extra="嵌入模型请选择「嵌入」，保存后通过「验证能力 → 验证嵌入」独立验证；Agent 对话使用文本能力，调用工具还需工具能力。推理摘要仅验证 OpenAI Responses 的公开摘要，与兼容模型的公开思考文本不同；历史声明可手动移除。"><Select mode="multiple" options={capabilities.map(item => ({ ...item, disabled: item.value === "reasoning_summary" && !supportsSummary && !declaredCapabilities.includes(item.value) }))} /></Form.Item>
+      <Form.Item name="capabilities" label="声明能力" extra="Agent 对话使用文本能力，调用工具还需工具能力。推理摘要仅验证 OpenAI Responses 的公开摘要，与兼容模型的公开思考文本不同；历史声明可手动移除。"><Select mode="multiple" options={capabilities.map(item => ({ ...item, disabled: item.value === "reasoning_summary" && !supportsSummary && !declaredCapabilities.includes(item.value) }))} /></Form.Item>
       <Form.Item name="context_window" label="上下文窗口（Token）" extra="填写当前部署实际允许的窗口，包含输入与输出。留空表示未知，平台无法据此可靠预检；调大此值不会扩容模型。"><InputNumber min={1} precision={0} className="catalog-full-input" /></Form.Item>
       <Form.Item name="enabled" label="启用" valuePropName="checked"><Switch /></Form.Item>
     </Form>
@@ -392,11 +389,7 @@ export default function ModelCatalog() {
       <Dropdown menu={{ items: [
         { key: "all", label: "一键验证已声明能力", disabled: !capabilities.some(item => row.capabilities.includes(item.value)), onClick: () => setVerificationModel(row) },
         { type: "divider" },
-        ...capabilities.map((item) => ({ key: item.value, label: item.value === "reasoning_summary" && !supportsSummary ? "验证推理摘要（仅 OpenAI Responses）" : `验证${item.label}`, disabled: item.value === "reasoning_summary" && !supportsSummary ? true : undefined, onClick: () => void probe(`model-${row.id}`, async () => {
-          if (item.value !== "embedding") return (await testModelCapability(row.id, item.value)).result;
-          const result = await testEmbeddingModel(row.id);
-          return { available: result.success, latency_ms: result.latency_ms, failure: result.failure_code, detail: `${result.dimensions} 维` };
-        }, row.display_name) })),
+        ...capabilities.map((item) => ({ key: item.value, label: item.value === "reasoning_summary" && !supportsSummary ? "验证推理摘要（仅 OpenAI Responses）" : `验证${item.label}`, disabled: item.value === "reasoning_summary" && !supportsSummary ? true : undefined, onClick: () => void probe(`model-${row.id}`, async () => (await testModelCapability(row.id, item.value)).result, row.display_name) })),
       ] }} trigger={["click"]} disabled={verificationDisabled}>
         <Tooltip title="验证能力（可能产生上游费用）"><Button aria-label={`验证能力 ${row.display_name}`} disabled={verificationDisabled} icon={<CheckCircle2 size={16} />} loading={busy === `model-${row.id}`} /></Tooltip>
       </Dropdown>
@@ -428,7 +421,7 @@ export default function ModelCatalog() {
   ];
 
   return <div className="workspace catalog-page">
-    <PageHeader title="模型与供应商" description="统一管理模型连接，验证能力后供 Agent 与知识库使用。" actions={<Tooltip title="刷新"><Button aria-label="刷新目录" loading={loading} icon={<RefreshCw size={17} />} onClick={() => void reload()} /></Tooltip>} />
+    <PageHeader title="模型与供应商" description="统一管理模型连接，验证能力后供 Agent 使用。" actions={<Tooltip title="刷新"><Button aria-label="刷新目录" loading={loading} icon={<RefreshCw size={17} />} onClick={() => void reload()} /></Tooltip>} />
     <div className="catalog-surface">
       <Tabs activeKey={tab} onChange={key => key === "models" ? showModels(providerFilter) : setParams({})} items={[{ key: "providers", label: `供应商 (${providers.length})` }, { key: "models", label: `模型 (${models.length})` }]} />
       {error && <Alert className="catalog-alert" type="error" showIcon message={error} action={<Button size="small" onClick={() => void reload()}>重试</Button>} />}

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Alert, App as AntApp, Button, Form, Modal, Select, Skeleton } from "antd";
-import { ArrowLeft, BookOpen, Bot, Brain, Cable, Database, FileText, FlaskConical, LibraryBig, Save, SlidersHorizontal, Wrench } from "lucide-react";
+import { ArrowLeft, BookOpen, Bot, Cable, Database, FileText, FlaskConical, Save, SlidersHorizontal, Wrench } from "lucide-react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { ApiError, createAgent, getAgent, updateAgent, type Agent, type AgentDraft } from "@/lib/api";
 import { EnabledStatus } from "@/components/ResourcePage";
@@ -15,7 +15,7 @@ import "@/styles/agents.css";
 import "@/styles/agent-studio.css";
 
 const icons = { basic: Bot, model: Database, prompt: FileText, tools: Wrench, mcp: Cable,
-  skills: BookOpen, knowledge: LibraryBig, memory: Brain, runtime: SlidersHorizontal };
+  skills: BookOpen, runtime: SlidersHorizontal };
 
 function failureText(failure: unknown, fallback: string) {
   return failure instanceof Error ? failure.message : fallback;
@@ -253,7 +253,7 @@ function StudioEditor({ initialAgent, limits }: { initialAgent: Agent | null; li
         onFieldsChange={(_, fields) => setInvalidSections(fields.filter(field => field.errors?.length)
           .flatMap(field => sectionForField(field.name[0]) ?? []))}>
         <StudioFields agent={agent} draft={draft} form={form} limits={limits} section={section}
-          directories={directories} onOpenMemory={() => confirmLeave(() => navigate("/memories"))} />
+          directories={directories} />
       </Form>
 
       <aside className="studio-preview" aria-label="当前草稿摘要">
@@ -265,7 +265,6 @@ function StudioEditor({ initialAgent, limits }: { initialAgent: Agent | null; li
           <dt>Tools</dt><dd>{draft.tool_ids?.length ?? 0}</dd>
           <dt>MCP 连接</dt><dd>{draft.mcp_connections?.length ?? 0}</dd>
           <dt>Skills</dt><dd>{draft.skill_ids?.length ?? 0}</dd>
-          <dt>知识库</dt><dd>{draft.knowledge_base_ids?.length ?? 0}</dd>
         </dl>
         <p className="studio-field-note">此处随草稿更新。调试使用已保存配置。</p>
       </aside>

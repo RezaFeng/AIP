@@ -12,8 +12,6 @@ export const studioSections = {
   tools: { label: "Tools", description: "绑定内置能力与自定义脚本工具。", fields: { builtin_capabilities: "内置能力", tool_ids: "脚本工具" } },
   mcp: { label: "MCP Servers", description: "关联 MCP 连接，默认全部工具或指定白名单。", fields: { mcp_connections: "MCP 连接" } },
   skills: { label: "Skills", description: "按需为 Agent 添加已发布的技能。", fields: { skill_ids: "Skill 绑定" } },
-  knowledge: { label: "知识库", description: "选择检索来源与回答方式。", fields: { knowledge_base_ids: "知识库绑定", knowledge_mode: "知识回答模式" } },
-  memory: { label: "记忆", description: "查看账号记忆与 Agent 的使用范围。", fields: {} },
   runtime: { label: "运行设置", description: "配置单次调用超时和每轮执行预算。", fields: {
     model_timeout_seconds: "模型超时", tool_timeout_seconds: "工具超时", max_model_calls: "模型调用上限",
     max_tool_calls: "工具调用上限", max_total_tokens: "总 Token 上限",
@@ -44,7 +42,6 @@ export function studioDraft(agent: Agent | null, limits: RuntimeLimits): AgentDr
     temperature: agent?.temperature ?? "1",
     max_output_tokens: agent?.max_output_tokens ?? null,
     thinking_mode: agent?.thinking_mode ?? "auto",
-    knowledge_mode: agent?.knowledge_mode ?? "auto",
     model_timeout_seconds: agent ? agent.model_timeout_seconds ?? null : limits.default_model_timeout_seconds,
     tool_timeout_seconds: agent?.tool_timeout_seconds ?? limits.default_tool_timeout_seconds,
     max_model_calls: agent?.max_model_calls ?? null,
@@ -55,7 +52,6 @@ export function studioDraft(agent: Agent | null, limits: RuntimeLimits): AgentDr
     skill_ids: agent?.skill_ids ?? [],
     tool_ids: agent?.tool_ids ?? [],
     mcp_connections: agent?.mcp_connections ?? [],
-    knowledge_base_ids: agent?.knowledge_base_ids ?? [],
   };
 }
 

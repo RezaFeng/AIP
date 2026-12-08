@@ -8,7 +8,7 @@ export const runLabels: Record<string, string> = {
 };
 
 export const callLabels: Record<string, string> = {
-  mcp: "MCP", tool: "Tool", skill: "Skill", knowledge: "知识检索", memory: "记忆检索", plan: "任务规划",
+  mcp: "MCP", tool: "Tool", skill: "Skill", plan: "任务规划",
 };
 
 export const callStates: Record<string, string> = {

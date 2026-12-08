@@ -22,7 +22,6 @@ const owned = {
   temperature: "1.00",
   max_output_tokens: 4096,
   thinking_mode: "auto",
-  knowledge_mode: "auto",
   model_timeout_seconds: 120,
   tool_timeout_seconds: 120,
   max_model_calls: null,
@@ -95,7 +94,7 @@ async function withFixture(page, role) {
       lastUpdate = JSON.parse(route.request().postData() || "{}");
       if (rejectVersion) {
         rejectVersion = false;
-        current = { ...current, name: "服务器名称", knowledge_base_ids: [91], version: current.version + 1 };
+        current = { ...current, name: "服务器名称", skill_ids: [91], version: current.version + 1 };
         return route.fulfill({ status: 409, json: { code: 409, message: "智能体配置版本已变化" } });
       }
       assert.equal(lastUpdate.expected_version, current.version);
@@ -120,8 +119,8 @@ async function withFixture(page, role) {
     }
     if (pathname === "/api/v1/tools/catalog") return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(envelope({ builtin: [], user_tools: [...toolOptions, blockedTool] })) });
     if (pathname === "/api/v1/skills") return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(envelope([])) });
-    if (pathname === "/api/v1/agents/runtime-limits") return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(envelope({ default_max_output_tokens: 4096, max_output_tokens: 1000000, default_model_timeout_seconds: null, max_model_timeout_seconds: 3600, default_tool_timeout_seconds: 120, max_tool_timeout_seconds: 3600, recursion_limit: 9999, mcp_call_timeout_seconds: 120, knowledge_search_timeout_seconds: 120, script_execution_timeout_seconds: 120 })) });
-    if (/^\/api\/v1\/agents\/\d+\/sessions$/.test(pathname) || pathname === "/api/v1/knowledge-bases") {
+    if (pathname === "/api/v1/agents/runtime-limits") return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(envelope({ default_max_output_tokens: 4096, max_output_tokens: 1000000, default_model_timeout_seconds: null, max_model_timeout_seconds: 3600, default_tool_timeout_seconds: 120, max_tool_timeout_seconds: 3600, recursion_limit: 9999, mcp_call_timeout_seconds: 120, script_execution_timeout_seconds: 120 })) });
+    if (/^\/api\/v1\/agents\/\d+\/sessions$/.test(pathname)) {
       return route.fulfill({ json: envelope({ items: [], total: 0, page: 1, page_size: 20 }) });
     }
     const data = pathname === "/api/v1/auth/me" ? { id: 1, username: "tester", nickname: "测试用户", role }
@@ -200,7 +199,6 @@ try {
     if (name === "desktop") {
       const sections = page.getByRole("navigation", { name: "配置章节" });
       await sections.getByRole("button", { name: "Skills", exact: true }).locator("svg.lucide-book-open").waitFor();
-      await sections.getByRole("button", { name: "知识库", exact: true }).locator("svg.lucide-library-big").waitFor();
       await openStudioSection(page, "系统指令");
       await page.getByText("版本历史与评测", { exact: true }).click();
       await page.getByText("-旧指令", { exact: false }).waitFor();
@@ -221,26 +219,22 @@ try {
     await toolSelect.locator("input").press("Escape");
     await openStudioSection(page, "基本信息");
     await page.getByRole("textbox", { name: "名称" }).fill("需求分析助手新版");
-    await openStudioSection(page, "知识库");
-    await page.waitForURL("**/agents/11/studio?section=knowledge");
+    await openStudioSection(page, "Skills");
+    await page.waitForURL("**/agents/11/studio?section=skills");
     await page.goBack();
     assert.equal(await page.getByRole("textbox", { name: "名称" }).inputValue(), "需求分析助手新版");
     await page.goForward();
-    assert.equal(await page.getByRole("heading", { name: "知识库", exact: true })
+    assert.equal(await page.getByRole("heading", { name: "Skills", exact: true })
       .evaluate(heading => heading === document.activeElement), true, "切换章节后立即聚焦标题");
-    await page.getByRole("combobox", { name: "知识回答模式" }).press("ArrowDown");
-    await page.getByText("仅知识库 · 引用资料原文", { exact: true }).click();
-    await page.locator(".ant-form-item").filter({ has: page.locator("#knowledge_mode") }).screenshot({ path: `${screenshotDir}/web-agent-knowledge-mode-${name}.png` });
     await openStudioSection(page, "运行设置");
     await page.getByRole("spinbutton", { name: "单次模型超时（秒）", exact: true }).fill("");
     await page.getByRole("button", { name: /保\s*存/ }).click();
     await page.getByRole("heading", { name: "需求分析助手新版", level: 1 }).waitFor();
     assert.equal(getUpdate()?.expected_version, 2);
     assert.equal(getUpdate()?.name, "需求分析助手新版");
-    assert.equal(getUpdate()?.knowledge_mode, "knowledge_only");
     assert.deepEqual(getUpdate()?.tool_ids, toolOptions.map(tool => tool.id));
     assert.equal(getUpdate()?.model_timeout_seconds, null);
-    assert.equal(Object.keys(getUpdate()).length, 5);
+    assert.equal(Object.keys(getUpdate()).length, 4);
     await page.reload();
     await page.getByRole("heading", { name: "运行设置", exact: true }).waitFor();
     assert.equal(await page.getByRole("spinbutton", { name: "单次模型超时（秒）", exact: true }).inputValue(), "");
@@ -258,8 +252,8 @@ try {
       await conflict.getByText("保留草稿名称", { exact: true }).waitFor();
       await conflict.getByRole("radio", { name: "保留草稿值" }).check();
       await conflict.getByRole("button", { name: "合并到草稿" }).click();
-      await openStudioSection(page, "知识库");
-      await page.getByText(/知识库 #91 · 当前不可访问/).first().waitFor();
+      await openStudioSection(page, "Skills");
+      await page.getByText(/Skill #91 · 当前不可用/).first().waitFor();
       await page.getByRole("button", { name: "调试会话" }).click();
       await page.getByRole("button", { name: "保存后调试" }).click();
       await page.waitForURL("**/agents/11/sessions");
@@ -267,7 +261,7 @@ try {
       const breadcrumb = page.getByRole("navigation", { name: "当前位置" });
       assert.equal(await breadcrumb.getByRole("link", { name: "Playground", exact: true }).getAttribute("href"), "/playground");
       await page.goBack();
-      await page.waitForURL("**/agents/11/studio?section=knowledge");
+      await page.waitForURL("**/agents/11/studio?section=skills");
       await page.getByRole("navigation", { name: "当前位置" }).getByRole("link", { name: "Agent" }).click();
       await page.waitForURL("**/agents?view=table");
 
@@ -289,7 +283,6 @@ try {
       await page.waitForURL("**/agents/12/studio?section=runtime");
       await page.getByRole("heading", { name: "新建助手", level: 1 }).waitFor();
       assert.equal(getCreate()?.name, "新建助手");
-      assert.equal(getCreate()?.knowledge_mode, "auto");
       assert.equal(getCreate()?.default_model_id, 1);
       assert.equal(getCreate()?.max_output_tokens, null);
       assert.equal(getCreate()?.model_timeout_seconds, null);

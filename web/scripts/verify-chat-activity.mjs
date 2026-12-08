@@ -70,7 +70,6 @@ try {
       } else if (path.endsWith('/run-live/stream-ticket')) data = { expires_in: 300 };
       else if (path.endsWith('/run-live/stream')) return route.fulfill({ status: 307, headers: { location: streamUrl, 'Access-Control-Allow-Origin': '*' } });
       else if (path.endsWith('/run-live')) data = run;
-      else if (path.endsWith('/knowledge-retrievals')) data = [];
       else { unexpected.push(path); return route.abort(); }
       return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ code: 200, message: '操作成功', data: agUiData(path, data) }) });
     });

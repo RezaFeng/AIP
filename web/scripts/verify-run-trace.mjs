@@ -17,8 +17,8 @@ const ordinary = { ...terminal, id: "model-direct", agent_id: null, session_id: 
 const approval = { ...terminal, id: "pending-check", state: "interrupted", diagnostics: undefined };
 const call = { call_id: "order-check", kind: "mcp", name: "validate_order", status: "succeeded", started_at: "2026-12-01T09:30:01+08:00",
   finished_at: "2026-12-01T09:30:04+08:00", elapsed_ms: 3000, sequence: 4 };
-const failed = { call_id: "policy-check", kind: "knowledge", name: "退款规则检索", status: "failed", started_at: "2026-12-01T09:30:04+08:00",
-  finished_at: ended, elapsed_ms: 1000, failure_code: "tool_error", failure_reason: "知识库暂时不可用。", sequence: 8 };
+const failed = { call_id: "policy-check", kind: "tool", name: "check_refund_policy", status: "failed", started_at: "2026-12-01T09:30:04+08:00",
+  finished_at: ended, elapsed_ms: 1000, failure_code: "tool_error", failure_reason: "退款规则服务暂时不可用。", sequence: 8 };
 
 function frames(run) {
   const basic = [
@@ -106,7 +106,6 @@ async function fixture(page, role = "user") {
     }
     if (suffix === "/calls") return send(id === ordinary.id ? [] : [call, failed]);
     if (suffix === "/messages") return send(runMessages);
-    if (suffix === "/knowledge-retrievals") return send([]);
     if (suffix === "/interrupt") return send({ id: "approval-1", run_id: id, kind: "tool_approval", state: run.state === "interrupted" ? "pending" : "resolved",
       payload: { actions: [{ name: "validate_order", arguments_hash: "masked-digest", preview: { operation: "校验订单" } }] },
       resolution: run.state === "interrupted" ? null : { decision: "approve" }, allowed_scopes: ["once"], expires_at: null, resolved_at: ended });
@@ -175,9 +174,9 @@ try {
       await details.waitFor({ state: "hidden" });
     };
     await close();
-    await timeline.getByRole("button", { name: /退款规则检索/ }).click();
+    await timeline.getByRole("button", { name: /check_refund_policy/ }).click();
     await details.getByText("查看失败原因").click();
-    await details.getByText("知识库暂时不可用。").waitFor();
+    await details.getByText("退款规则服务暂时不可用。").waitFor();
     await close();
     await timeline.getByRole("button", { name: /等待确认/ }).click();
     await details.getByText("masked-digest", { exact: true }).waitFor();

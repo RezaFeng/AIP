@@ -46,7 +46,7 @@ export function sessionDirectoryParams(search: string) {
   return directory;
 }
 
-export function resourceDirectoryHref(path: "/skills" | "/knowledge-bases" | "/tools", state: unknown) {
+export function resourceDirectoryHref(path: "/skills" | "/tools", state: unknown) {
   if (typeof state === "object" && state !== null && "directorySearch" in state
     && typeof state.directorySearch === "string" && state.directorySearch.startsWith("?")) {
     return path + state.directorySearch;

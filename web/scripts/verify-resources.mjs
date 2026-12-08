@@ -17,7 +17,7 @@ try {
     let paginated = false;
     const extraSkills = Array.from({ length: 21 }, (_, index) => ({ ...skill, id: index + 3, name: `批量 Skill ${index + 1}` }));
     const extraTools = Array.from({ length: 21 }, (_, index) => ({ ...tool, id: index + 3, name: `批量 Tool ${index + 1}`, model_name: `batch_${index + 1}` }));
-    const builtin = { model_name: 'search_knowledge_base', description: '检索授权知识库', kind: 'builtin', visibility: 'builtin' };
+    const builtin = { model_name: 'execute_python', description: '在受控代码沙箱中执行 Python 代码', kind: 'builtin', visibility: 'builtin' };
     const extraBuiltins = Array.from({ length: 21 }, (_, index) => ({ ...builtin, model_name: `builtin_${index + 1}` }));
     const unexpected = [];
     await page.route('**/api/v1/**', async route => {
@@ -25,7 +25,7 @@ try {
       const send = (data, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(status === 200 ? envelope(data) : { code: status, message: data }) });
       if (path === '/api/v1/auth/me') return send({ id: 1, username: 'root', nickname: '管理员', role: 'admin' });
       if (path === '/api/v1/skills' && method === 'GET') return failList ? send('Skill 服务暂不可用', 503) : send([
-        skill, { ...skill, id: 2, owner_id: 2, name: '公开知识整理', category: '资料', visibility: 'public', enabled: false },
+        skill, { ...skill, id: 2, owner_id: 2, name: '公开文档整理', category: '资料', visibility: 'public', enabled: false },
         ...(paginated ? extraSkills : []),
       ]);
       if (path === '/api/v1/skills/1' && method === 'GET') return send(skill);
@@ -67,7 +67,7 @@ try {
     await modal.waitFor({ state: 'hidden' }); checks++;
     await page.getByRole('textbox', { name: '搜索 Skill' }).fill('不存在'); await waitText('没有匹配的 Skill，请调整筛选条件');
     await page.getByRole('textbox', { name: '搜索 Skill' }).fill('');
-    await select('Skill 归属', '我的 Skill'); await page.getByText('公开知识整理', { exact: true }).waitFor({ state: 'hidden' }); checks++;
+    await select('Skill 归属', '我的 Skill'); await page.getByText('公开文档整理', { exact: true }).waitFor({ state: 'hidden' }); checks++;
     await page.getByRole('button', { name: '导入 ZIP', exact: true }).click(); await waitText('ZIP 不超过 32 MiB，包含 SKILL.md，可携带 references、scripts 和二进制 assets。导入后先保存为私有草稿。'); await page.getByRole('button', { name: 'Close', exact: true }).click();
     failList = true; await page.getByRole('button', { name: '刷新', exact: true }).click(); await waitText('Skill 服务暂不可用');
     failList = false; await page.getByRole('button', { name: /重\s*试/ }).click(); await page.getByText('Skill 服务暂不可用', { exact: true }).waitFor({ state: 'hidden' }); checks++;
@@ -80,7 +80,7 @@ try {
     await page.getByLabel('用途', { exact: true }).fill('修改后的用途'); await page.getByRole('button', { name: /保\s*存/ }).click(); await waitText('工具版本已变化');
     assert.equal(await page.getByLabel('用途', { exact: true }).inputValue(), '修改后的用途'); checks++;
     await noOverflow(); await page.screenshot({ path: screenshotPath(`y-point-web-tools-editor-${label}.png`), fullPage: false, animations: 'disabled' }); await close();
-    await page.getByRole('tab', { name: '内置 Tool (1)' }).click(); await waitText('search_knowledge_base'); await noOverflow();
+    await page.getByRole('tab', { name: '内置 Tool (1)' }).click(); await waitText('execute_python'); await noOverflow();
     await page.getByRole('button', { name: '新建脚本工具', exact: true }).click(); await page.getByRole('button', { name: /保\s*存/ }).click(); await waitText('请填写名称和用途'); await close();
     await page.emulateMedia({ reducedMotion: 'no-preference' });
     await page.getByRole('tab', { name: '用户 Tool (2)' }).click(); await select('Tool 类型', 'MCP'); await waitText('远端天气'); await noOverflow();

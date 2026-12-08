@@ -14,7 +14,7 @@ const finalCalls = [
   call('skill-1', 'skill', 'travel-policy@v2', 'succeeded', 1),
   call('tool-1', 'tool', 'calculate_cost', 'failed', 2),
   call('tool-2', 'tool', 'calculate_cost', 'succeeded', 3),
-  call('kb-1', 'knowledge', '员工手册（差旅与报销制度）、财务规则及审批说明'.repeat(2), 'succeeded', 4),
+  call('mcp-1', 'mcp', '订单与差旅审批核验服务'.repeat(2), 'succeeded', 4),
 ];
 const historical = [call('old-skill', 'skill', 'report-helper@v1', 'succeeded', 1), call('old-unknown', 'tool', 'remote_write', 'interrupted', 3)];
 const message = (id, run_id, role, content, calls = []) => ({ id, run_id, role, content, calls, create_time: now, attachments: [], artifacts: [] });
@@ -27,7 +27,7 @@ async function fixture(page) {
   const gate = new Promise(resolve => { releaseStream = resolve; });
   const opened = new Promise(resolve => { streamOpened = resolve; });
   const paths = [], unexpected = [];
-  const events = finalCalls.map((row, index) => ({ sequence: index + 1, event_type: row.status === 'failed' ? 'tool_failed' : 'tool_completed', state: 'running', content: null, tool_call_id: row.call_id, tool_name: row.kind === 'skill' ? `skill:${row.name}` : row.kind === 'knowledge' ? 'search_knowledge_base' : `user_tool_1_${row.name}` }));
+  const events = finalCalls.map((row, index) => ({ sequence: index + 1, event_type: row.status === 'failed' ? 'tool_failed' : 'tool_completed', state: 'running', content: null, tool_call_id: row.call_id, tool_name: row.kind === 'skill' ? `skill:${row.name}` : row.kind === 'mcp' ? 'mcp_1_verify' : `user_tool_1_${row.name}` }));
   const textEvent = { sequence: 5, event_type: 'text_delta', state: 'running', content: '已完成本轮处理，工具失败不会掩盖其他成功调用。' };
   await page.route('**/api/v1/**', async route => {
     const req = route.request(), url = new URL(req.url()), path = url.pathname; paths.push(path);

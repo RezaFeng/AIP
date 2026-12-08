@@ -1,5 +1,5 @@
 import { lazy, type ReactNode } from "react";
-import { Activity, Bot, BookOpen, Database, FlaskConical, History, LayoutDashboard, LibraryBig, MessageSquareText, NotebookPen, Plug, Settings2, UsersRound, Workflow, Wrench, type LucideIcon } from "lucide-react";
+import { Activity, Bot, BookOpen, Database, FlaskConical, History, LayoutDashboard, MessageSquareText, Plug, Settings2, UsersRound, Workflow, Wrench, type LucideIcon } from "lucide-react";
 import { generatePath, matchRoutes, Navigate, type Params } from "react-router-dom";
 import type { User } from "@/lib/api";
 import { agentDirectoryHref, playgroundEntryHref, resourceDirectoryHref, sessionDirectoryParams, type PageLocation } from "./page-location";
@@ -16,11 +16,9 @@ const Sessions = lazy(() => import("@/features/sessions/Sessions"));
 const Skills = lazy(() => import("@/features/skills/Skills"));
 const SkillWorkspace = lazy(() => import("@/features/skills/SkillWorkspace"));
 const Tools = lazy(() => import("@/features/tools/Tools"));
-const Knowledge = lazy(() => import("@/features/knowledge/Knowledge"));
 const RunMonitor = lazy(() => import("@/features/runs/RunMonitor"));
 const ExecutionHistory = lazy(() => import("@/features/runs/ExecutionHistory"));
 const RunTrace = lazy(() => import("@/features/runs/RunTrace"));
-const Memories = lazy(() => import("@/features/memories/Memories"));
 const Users = lazy(() => import("@/features/auth/Users"));
 const AccountSettings = lazy(() => import("@/features/auth/AccountSettings"));
 
@@ -85,10 +83,6 @@ const groups: NavigationGroup[] = [
   {
     label: "资源",
     destinations: [
-      {
-        label: "知识库", icon: LibraryBig, page: { path: "/knowledge-bases", render: user => <Knowledge key={user.id} user={user} /> },
-        details: [{ path: "/knowledge-bases/:knowledgeId", render: user => <Knowledge key={user.id} user={user} />, title: "知识库工作区" }],
-      },
       { label: "Tool", icon: Wrench, page: { path: "/tools", render: user => <Tools key={user.id} userId={user.id} /> } },
       { label: "MCP 连接", icon: Plug, page: { path: "/mcp-connections", render: user => <Tools key={user.id} userId={user.id} section="connections" /> } },
       {
@@ -115,7 +109,6 @@ const groups: NavigationGroup[] = [
   {
     label: "账户", account: true,
     destinations: [
-      { label: "个人记忆", icon: NotebookPen, page: { path: "/memories", render: user => <Memories key={user.id} /> } },
       { label: "个人设置", icon: Settings2, page: { path: "/settings", render: user => <AccountSettings key={user.id} /> } },
     ],
   },
@@ -171,7 +164,7 @@ export function routeBreadcrumbs(
   let destinationHref = root;
   if (root === defaultPath) destinationHref = agentDirectoryHref(state);
   if (root === "/history") destinationHref = historyReturnHref(state);
-  if (root === "/skills" || root === "/knowledge-bases") destinationHref = resourceDirectoryHref(root, state);
+  if (root === "/skills") destinationHref = resourceDirectoryHref(root, state);
   breadcrumbs.push(playground ? { title: "Playground", to: playground } : { title: destination.label, to: destinationHref });
   if (route.parent) {
     const directory = sessionDirectoryParams(search).toString();

@@ -310,7 +310,7 @@ export default function Agents() {
 
   return (
     <div className="workspace agent-page">
-      <PageHeader title="Agent" description="配置专属助手，连接模型、知识与工具，开始协作。" actions={<Button type="primary" icon={<Plus size={17} />} onClick={() => openStudio()}>新建 Agent</Button>} />
+      <PageHeader title="Agent" description="配置专属助手，连接模型、技能与工具，开始协作。" actions={<Button type="primary" icon={<Plus size={17} />} onClick={() => openStudio()}>新建 Agent</Button>} />
 
       <div className="agent-page-surface">
         <Tabs
@@ -381,7 +381,6 @@ export default function Agents() {
               { key: "prompt", label: "系统指令", children: <><div className="detail-long-text">{detail.agent.system_prompt || "未设置"}</div><PromptHistory agentId={detail.agent.id} latest={detail.agent.prompt_version ?? 1} /></> },
               { key: "temperature", label: "生成温度", children: detail.agent.temperature ?? "1" },
               { key: "output", label: "最大输出", children: detail.agent.max_output_tokens == null ? "由供应商决定" : `${detail.agent.max_output_tokens} Token` },
-              { key: "knowledge_mode", label: "知识回答", children: detail.agent.knowledge_mode === "knowledge_only" ? "仅知识库" : "智能融合 · 按需检索" },
               { key: "thinking", label: "模型思考", children: detail.agent.thinking_mode === "enabled" ? "启用思考" : detail.agent.thinking_mode === "disabled" ? "关闭思考" : "跟随模型" },
               { key: "builtin_capabilities", label: "内置能力", children: detail.agent.builtin_capabilities?.includes("code_execution") ? "代码执行（execute_python）" : "未启用" },
               { key: "timeouts", label: "模型 / 工具超时", children: `${detail.agent.model_timeout_seconds == null ? "跟随供应商" : `${detail.agent.model_timeout_seconds} 秒`} / ${detail.agent.tool_timeout_seconds} 秒` },

@@ -4,12 +4,11 @@ import { Alert, Button } from "antd";
 import { Activity, CheckCircle2, ChevronDown, CircleDashed, CircleHelp, XCircle } from "lucide-react";
 import { emptyProcess, observeProcess, type ProcessState, reduceProcess, type TaskListSnapshot } from "@/lib/ag-ui";
 import RunCalls from "./RunCalls";
-import RunMemoryEvidence from "./RunMemoryEvidence";
 import RunTaskList from "./RunTaskList";
 import { MessageContent } from "./MessageContent";
 
-export default function RunActivity({ state, runId, active = false, onProgress, defaultExpanded = false, hideTaskList = false }: {
-  state: ProcessState; runId: string; active?: boolean; onProgress?: () => void; defaultExpanded?: boolean; hideTaskList?: boolean;
+export default function RunActivity({ state, active = false, onProgress, defaultExpanded = false, hideTaskList = false }: {
+  state: ProcessState; active?: boolean; onProgress?: () => void; defaultExpanded?: boolean; hideTaskList?: boolean;
 }) {
   const [choice, setChoice] = useState<boolean | null>(null);
   const id = useId();
@@ -19,7 +18,6 @@ export default function RunActivity({ state, runId, active = false, onProgress, 
   const entries = state.entries.filter(entry => entry.id !== (state.answerId || state.previewId) && (entry.kind !== "text" || Boolean(entry.text)));
   const calls = entries.filter(entry => entry.kind === "call");
   const completed = calls.filter(entry => entry.kind === "call" && entry.call.status === "succeeded").length;
-  const memoryCalls = calls.filter(entry => entry.call.kind === "memory" && entry.call.status === "succeeded").length;
   const running = [...calls].reverse().find(entry => entry.kind === "call" && entry.call.status === "running");
   const reasoning = entries.some(entry => entry.kind === "reasoning" && entry.active);
   const label = state.status === "interrupted" ? "等待工具审批" : state.status === "failed" ? "本轮运行未完成"
@@ -29,8 +27,8 @@ export default function RunActivity({ state, runId, active = false, onProgress, 
     : active ? CircleDashed : CheckCircle2;
   const hasTasks = !hideTaskList && Boolean(state.taskList?.items.length);
   useEffect(() => { onProgress?.(); }, [state.cursor, expanded, onProgress]);
-  if (!entries.length && !active && !attention && !state.usedAutomaticMemory && !hasTasks) return null;
-  if (!entries.length && !active && !attention && !state.usedAutomaticMemory && hasTasks) {
+  if (!entries.length && !active && !attention && !hasTasks) return null;
+  if (!entries.length && !active && !attention && hasTasks) {
     return <RunTaskList taskList={state.taskList} active={active} defaultExpanded={defaultExpanded} onToggle={onProgress} />;
   }
   return <>
@@ -55,9 +53,7 @@ export default function RunActivity({ state, runId, active = false, onProgress, 
             failure_reason: entry.call.failureReason || (entry.call.failureCode ? `执行未成功（${entry.call.failureCode}），请检查对应工具配置或输入。` : undefined),
           }]} />{entry.call.summary && <p className="run-activity-summary">{entry.call.summary}</p>}</>}
       </li>)}</ol>
-      {expanded && (memoryCalls > 0 || state.usedAutomaticMemory)
-        && <RunMemoryEvidence key={runId} runId={runId} refreshKey={`${state.status}:${memoryCalls}:${state.usedAutomaticMemory}`} />}
-      {!entries.length && !state.errorCode && !state.usedAutomaticMemory && <p className="run-activity-empty"><Activity size={14} aria-hidden="true" />{state.status === "failed" ? "本轮执行失败" : "等待执行器返回活动"}</p>}
+      {!entries.length && !state.errorCode && <p className="run-activity-empty"><Activity size={14} aria-hidden="true" />{state.status === "failed" ? "本轮执行失败" : "等待执行器返回活动"}</p>}
     </div>
   </section>
   </>;
@@ -99,7 +95,7 @@ function HistoricalActivityContent({ runId, hideTaskList = false }: { runId: str
   }, [runId, revision]);
   return error ? <Alert type="warning" showIcon message="处理过程暂时无法读取" action={<Button size="small" onClick={() => setRevision(value => value + 1)}>重试</Button>} />
     : loading ? <p role="status">正在读取执行活动…</p>
-    : state.entries.length || state.usedAutomaticMemory || (!hideTaskList && state.taskList?.items.length) || state.status === "failed"
-      ? <RunActivity runId={runId} state={state} defaultExpanded hideTaskList={hideTaskList} />
+    : state.entries.length || (!hideTaskList && state.taskList?.items.length) || state.status === "failed"
+      ? <RunActivity state={state} defaultExpanded hideTaskList={hideTaskList} />
       : <p>没有已记录的执行活动。</p>;
 }

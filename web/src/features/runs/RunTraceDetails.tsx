@@ -5,12 +5,10 @@ import { elapsedLabel } from "@/lib/chat-format";
 import { MessageContent } from "@/components/MessageContent";
 import MessageFiles from "@/components/MessageFiles";
 import RunCalls from "@/components/RunCalls";
-import RunMemoryEvidence from "@/components/RunMemoryEvidence";
 import RunMetrics from "@/components/RunMetrics";
 import RunTaskList from "@/components/RunTaskList";
 import RunToolResults from "@/components/RunToolResults";
 import { useResourceQuery } from "@/hooks/useResourceQuery";
-import RunKnowledgeEvidence from "@/features/knowledge/RunKnowledgeEvidence";
 import { callLabels, traceTime, type TraceNode } from "./run-view";
 
 function ReadError({ error, retry }: { error: string; retry: () => void }) {
@@ -29,7 +27,6 @@ function IoDetails({ run, active }: { run: SessionRun; active: boolean }) {
         <MessageFiles files={item.artifacts} generated />
       </section>) : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无已保存的输入或回答" />}
     <RunToolResults runId={run.id} active={active} allArtifacts />
-    <RunKnowledgeEvidence runId={run.id} />
   </>;
 }
 
@@ -150,8 +147,6 @@ export default function RunTraceDetails({ node, run, active }: {
         <dt>参数</dt><dd>{node.redacted ? "已脱敏" : "无公开参数记录"}</dd>
       </dl>
       <RunCalls calls={[node.call]} />
-      {node.call.kind === "knowledge" && <RunKnowledgeEvidence runId={run.id} />}
-      {node.call.kind === "memory" && <RunMemoryEvidence runId={run.id} refreshKey={node.call.status} />}
       <RunToolResults runId={run.id} active={node.call.status === "running" && active} callId={node.call.call_id} />
     </>}
   </div>;

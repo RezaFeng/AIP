@@ -28,7 +28,7 @@ try {
       if (path.endsWith('/sessions/source')) return send(source);
       if (branch && path.endsWith('/sessions/' + branch.id)) return send(branch);
       if (path.endsWith('/approval-policy')) return send({ mode: 'ask', version: 1, tools: [] });
-      if (path.endsWith('/models') || path.endsWith('/knowledge-retrievals') || path.endsWith('/memory-retrievals')) return send([]);
+      if (path.endsWith('/models')) return send([]);
       if (path.endsWith('/metrics')) return send({ run_count: 0, active_run_count: 0, elapsed_ms: 0, total_tokens: null, missing_duration_runs: 0, calculated_at: now });
       if (path.endsWith('/runs')) return send({ items: [], total: 0 });
       if (path.endsWith('/ag-ui/threads/source')) return send(rows);

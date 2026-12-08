@@ -12,7 +12,6 @@ const now = "2026-12-01T12:00:00";
 const agent = { id: 11, name: "需求分析助手", enabled: true, default_model_id: 1, update_time: now };
 const session = { id: "session-a", agent_id: agent.id, title: "发布前检查", archived: false, version: 1, update_time: now };
 const thread = { id: "thread-a", title: "交付复盘", archived: false, version: 1, model_id: null };
-const knowledge = { id: 3, name: "产品知识库", owner_id: 1, revision: 1, search_mode: "keyword", active_index_id: null };
 const skill = { id: 7, name: "文档审阅", owner_id: 1, enabled: true, current_version: 0 };
 const file = { path: "SKILL.md", bytes: 12, is_text: true, sha256: "fixture", package_file: true };
 const draft = { revision: 1, files: [file], settings: { visibility: "private", enabled: true } };
@@ -64,8 +63,6 @@ async function fixture(page, role) {
       ...thread, event_seq: 0, turns: [], coordination: {}, active_turn: null, continuable_turns: [], resumed_from: {}, uncovered: {},
       turn_indexes: {}, routing_reasons: {}, cursor: "fixture", before_turn: null, next_before: null, page_turns: [],
     });
-    if (path === "/knowledge-bases") return send(paging([knowledge]));
-    if (path === "/knowledge-bases/3") return send(knowledge);
     if (path === "/skills") return send([skill]);
     if (path === "/skills/7/workspace") return send({ skill, draft, readonly: false, versions: [] });
     if (path === "/skills/7/files") return route.fulfill({ contentType: "text/plain", body: "# 文档审阅" });
@@ -78,11 +75,10 @@ async function fixture(page, role) {
     if (path === "/workflows") return send({ items: [], next_before: null });
     if (path === "/workspace/agents") return send([]);
     if (path === "/runs/workers/status") return send({ queued_runs: 0, active_workers: 1, worker_available: true });
-    if (path === "/users" || path === "/memories") return send(paging());
-    if (path === "/memories/settings") return send({ allow_extraction: false, allow_use: false, revision: 1, generation: 1, extraction_agent_ids: null, cleared_at: null });
+    if (path === "/users") return send(paging());
     if ([
-      "/agents/shared", "/models/available", `${sessionDetail}/models`, "/workspace/models", "/knowledge-bases/3/documents",
-      "/knowledge-bases/3/jobs", "/models", "/providers", "/providers/kinds",
+      "/agents/shared", "/models/available", `${sessionDetail}/models`, "/workspace/models",
+      "/models", "/providers", "/providers/kinds",
     ].includes(path)) return send([]);
     unexpected.push(`${method} ${path}`);
     return send(null, 404, "未定义的测试接口");
@@ -114,8 +110,8 @@ try {
     ["/overview", "概览"], ["/agents", "Agent"], [sessionList, agent.name], [sessionDetail, session.title],
     ["/workflows", "Workflow"], ["/workflows/new", "新建 Workflow"],
     ["/playground", "Playground"], ["/history", "执行历史"], ["/history?view=platform", "执行历史"], ["/chat", "工作区对话"], [`/chat/${thread.id}`, thread.title], ["/tools", "Tool"], ["/mcp-connections", "MCP 连接"], ["/skills", "Skill"], ["/skills/7", skill.name],
-    ["/knowledge-bases", "知识库"], ["/knowledge-bases/3", knowledge.name], ["/models", "模型与供应商"],
-    ["/run-monitor", "运行监控"], ["/users", "用户"], ["/memories", "个人记忆"], ["/settings", "个人设置"],
+    ["/models", "模型与供应商"],
+    ["/run-monitor", "运行监控"], ["/users", "用户"], ["/settings", "个人设置"],
   ];
   for (const [path, title] of links) {
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, reducedMotion: "reduce" });
@@ -141,7 +137,7 @@ try {
     await checkLocation(page, "/agents", "Agent");
   }
   const nav = page.getByRole("navigation", { name: "主导航" });
-  assert.equal(await nav.getByRole("menuitem").count(), 10);
+  assert.equal(await nav.getByRole("menuitem").count(), 9);
   await nav.getByRole("link", { name: "Playground", exact: true }).click();
   await checkLocation(page, "/playground", "Playground");
   await page.goto(`${base}/agents`);
@@ -234,8 +230,8 @@ try {
   await checkLocation(page, "/chat", "工作区对话");
   const account = page.getByRole("button", { name: /账户/ });
   await account.press("Enter");
-  await page.getByRole("menuitem", { name: "个人记忆" }).click();
-  await checkLocation(page, "/memories", "个人记忆");
+  await page.getByRole("menuitem", { name: "个人设置" }).click();
+  await checkLocation(page, "/settings", "个人设置");
   assert.deepEqual(errors, []);
   assert.deepEqual(unexpected, []);
   await context.close();

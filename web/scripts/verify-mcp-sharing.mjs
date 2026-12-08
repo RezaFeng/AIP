@@ -24,8 +24,8 @@ try {
     let shares = [{ user_id: 2, username: "teammate", version: 3, selection_mode: "selected", allowed_tool_names: ["query_1", "query_2"], allow_credentials: true }];
     let agent = {
       id: 11, name: "连接助手", description: null, welcome_message: null, default_model_id: 1, enabled: true, version: 1, system_prompt: "查询",
-      temperature: "1.00", max_output_tokens: null, model_timeout_seconds: null, tool_timeout_seconds: 120, thinking_mode: "auto", knowledge_mode: "auto",
-      max_model_calls: null, max_tool_calls: null, max_total_tokens: null, knowledge_base_ids: [], skill_ids: [], tool_ids: [],
+      temperature: "1.00", max_output_tokens: null, model_timeout_seconds: null, tool_timeout_seconds: 120, thinking_mode: "auto",
+      max_model_calls: null, max_tool_calls: null, max_total_tokens: null, skill_ids: [], tool_ids: [],
       mcp_connections: [{ connection_id: 1, selection_mode: "all", allowed_tool_names: [], approval_mode: "inherit" }],
     };
     await page.route("**/api/v1/**", async route => {
@@ -52,7 +52,6 @@ try {
       if (path === "/api/v1/agents/11" && method === "PUT") { updates.push(req.postDataJSON()); agent = { ...agent, ...updates.at(-1), version: agent.version + 1 }; return send(agent); }
       if (path === "/api/v1/agents/11") return send(agent);
       if (path === "/api/v1/agents/shared" || path === "/api/v1/skills") return send([]);
-      if (path === "/api/v1/knowledge-bases") return send({ items: [], total: 0, page: 1, page_size: 100 });
       if (path === "/api/v1/models/available") return send([{ id: 1, display_name: "测试模型", context_window: 8192 }]);
       if (path === "/api/v1/agents/runtime-limits") return send({ default_max_output_tokens: null, max_output_tokens: 1000000, default_model_timeout_seconds: null, max_model_timeout_seconds: 3600, default_tool_timeout_seconds: 120, max_tool_timeout_seconds: 3600 });
       unexpected.push(`${method} ${path}`); return send([]);

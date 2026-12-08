@@ -36,17 +36,16 @@ function StudioSectionPanel({ name, current, children }: {
   </section>;
 }
 
-export default function StudioFields({ agent, draft, limits, section, form, directories, onOpenMemory }: {
+export default function StudioFields({ agent, draft, limits, section, form, directories }: {
   agent: Agent | null;
   draft: AgentDraft;
   limits: RuntimeLimits;
   section: StudioSection;
   form: FormInstance<AgentDraft>;
   directories: ReturnType<typeof useStudioDirectories>;
-  onOpenMemory: () => void;
 }) {
   const [historyOpened, setHistoryOpened] = useState(false);
-  const { models, toolDirectory, skills, knowledge } = directories;
+  const { models, toolDirectory, skills } = directories;
   const tools = toolDirectory.data.user_tools;
   const selectedToolIds = draft.tool_ids ?? [];
   const selectedModel = models.data.find(model => model.id === draft.default_model_id);
@@ -65,17 +64,6 @@ export default function StudioFields({ agent, draft, limits, section, form, dire
   for (const id of selectedSkills) {
     if (!skillOptions.some(item => item.value === id)) skillOptions.push({
       value: id, label: `Skill #${id} · ${skills.loading || skills.error ? "状态待核对" : "当前不可用"}`, disabled: false,
-    });
-  }
-
-  const selectedKnowledge = draft.knowledge_base_ids ?? [];
-  const knowledgeOptions = knowledge.data.map(item => ({
-    value: item.id, label: `${item.name}${item.active_index_id === null ? " · 未发布索引" : ""}`,
-    disabled: (knowledge.loading || Boolean(knowledge.error)) && !selectedKnowledge.includes(item.id),
-  }));
-  for (const id of selectedKnowledge) {
-    if (!knowledgeOptions.some(item => item.value === id)) knowledgeOptions.push({
-      value: id, label: `知识库 #${id} · ${knowledge.loading || knowledge.error ? "状态待核对" : "当前不可访问"}`, disabled: false,
     });
   }
 
@@ -176,25 +164,11 @@ export default function StudioFields({ agent, draft, limits, section, form, dire
           placeholder="选择已发布的 Skill" options={skillOptions} />
       </Form.Item>
     </StudioSectionPanel>
-    <StudioSectionPanel name="knowledge" current={section}>
-      <DirectoryAlert query={knowledge} label="知识库目录" />
-        <Form.Item name="knowledge_base_ids" label="知识库" extra="最多 8 个；Agent 共享不会扩大知识库权限，接收方需要单独授权。未发布索引的资料暂不参与检索。">
-          <Select mode="multiple" maxCount={8} loading={knowledge.loading} optionFilterProp="label" placeholder="关联可访问的知识库"
-            options={knowledgeOptions} />
-        </Form.Item>
-        <Form.Item name="knowledge_mode" label="知识回答模式" rules={[{ required: true }]} extra="智能融合按需检索。仅知识库展示经过校验的本轮检索原文，证据不足时提示补充资料。保存后应用于新提交的消息。">
-          <Select options={[{ value: "auto", label: "智能融合 · 按需检索" }, { value: "knowledge_only", label: "仅知识库 · 引用资料原文" }]} />
-        </Form.Item>
-    </StudioSectionPanel>
-    <StudioSectionPanel name="memory" current={section}>
-      <p>记忆设置属于当前账号。提炼开关决定是否从对话生成记忆，使用开关决定是否在后续对话中检索相关记忆。每条记忆可以限定 Agent 范围。</p>
-      <Button onClick={onOpenMemory}>管理个人记忆</Button>
-    </StudioSectionPanel>
     <StudioSectionPanel name="runtime" current={section}>
-          <p>保存后仅影响新提交的任务，当前运行使用提交时的参数。每次模型与工具调用独立计时，整轮不设总时限。单次工具取当前填写值与对应部署时限的较小值：MCP {limits.mcp_call_timeout_seconds} 秒、知识库检索 {limits.knowledge_search_timeout_seconds} 秒、脚本 {limits.script_execution_timeout_seconds} 秒。供应商请求超时独立生效；每次执行最多 {limits.recursion_limit} 个图步骤。</p>
+          <p>保存后仅影响新提交的任务，当前运行使用提交时的参数。每次模型与工具调用独立计时，整轮不设总时限。单次工具取当前填写值与对应部署时限的较小值：MCP {limits.mcp_call_timeout_seconds} 秒、脚本 {limits.script_execution_timeout_seconds} 秒。供应商请求超时独立生效；每次执行最多 {limits.recursion_limit} 个图步骤。</p>
           <div className="agent-form-pair">
             <Form.Item name="model_timeout_seconds" label="单次模型超时（秒）" extra="留空不设置平台单次调用倒计时，使用供应商连接的请求超时及上游限制；填写时包含思考、正文和工具参数生成，历史摘要也使用此值。"><InputNumber placeholder="留空跟随供应商" min={1} max={limits?.max_model_timeout_seconds} precision={0} className="agent-number-input" /></Form.Item>
-            <Form.Item name="tool_timeout_seconds" label="单次工具超时（秒）" extra="必填；MCP、知识检索和脚本还受各自部署时限约束，仅调大此值可能仍会提前超时。" rules={[{ required: true }]}><InputNumber min={1} max={limits?.max_tool_timeout_seconds} precision={0} className="agent-number-input" /></Form.Item>
+            <Form.Item name="tool_timeout_seconds" label="单次工具超时（秒）" extra="必填；MCP 和脚本还受各自部署时限约束，仅调大此值可能仍会提前超时。" rules={[{ required: true }]}><InputNumber min={1} max={limits?.max_tool_timeout_seconds} precision={0} className="agent-number-input" /></Form.Item>
           </div>
           <div className="agent-form-pair">
             <Form.Item name="max_model_calls" label="模型调用上限" extra="留空不设本轮次数上限；历史摘要、连接重试和内部纠正回合也计数。"><InputNumber min={1} max={100} precision={0} className="agent-number-input" /></Form.Item>

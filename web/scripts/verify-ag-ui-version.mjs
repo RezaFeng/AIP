@@ -48,7 +48,6 @@ try {
           messages.push({ id: 4, run_id: run.id, role: 'assistant', content: '版本模式回答', create_time: now, attachments: [], artifacts: [] });
           return agUiPost(route, run, agUiFrames(run, [], { answer: '版本模式回答' }));
         }
-        if (path.endsWith('/knowledge-retrievals')) return send([]);
         if (path.endsWith('/ag-ui/snapshot')) return send(agUiSnapshot(run || { id: 'old', state: 'completed' }, agUiFrames(run || { id: 'old', state: 'completed' }, [])));
         if (/\/runs\/[^/]+$/.test(path)) return send(run);
         throw new Error(`Unexpected request: ${req.method()} ${path}`);
