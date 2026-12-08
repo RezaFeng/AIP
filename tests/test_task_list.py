@@ -1043,3 +1043,206 @@ def test_task_list_ag_ui_projection_approval_and_terminal_states(tmp_path: Path)
                 assert db_timed_out.task_list["revision"] == 2
 
     asyncio.run(exercise())
+
+
+def test_uninitialized_multi_step_loop_emits_todowrite_reminder_after_two_action_rounds(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        async with environment(tmp_path) as (sessions, _, _):
+            async with sessions.begin() as db:
+                unit_run = await create_run(
+                    db,
+                    1,
+                    input_text="先查资料，再整理大纲，最后生成报告",
+                    session_id=None,
+                    agent_id=1,
+                    agent_config_version=1,
+                    agent_system_prompt="你是执行助手。",
+                    agent_temperature=0.1,
+                    agent_max_output_tokens=None,
+                    model_id=1,
+                )
+                claimed = await claim_run(db, unit_run.id)
+                tl_tools = (await make_worker_tool_resolver(sessions, sources=(TaskListToolSource(),))(db, claimed)).tools
+                config = RuntimeRunConfig.from_run(claimed, tl_tools)
+
+            base_prompt = build_system_prompt(agent_instructions=config.system_prompt, tool_names=config.tool_names)
+            allowed = frozenset(t.name for t in tl_tools)
+            turn_msgs = [
+                HumanMessage(content="先查资料，再整理大纲，最后生成报告"),
+                ToolMessage(content="probe result", tool_call_id="c1", name="demo_echo"),
+            ]
+
+            for steps in (0, 1):
+                prepared_early, _, _ = await prepare_step_context(
+                    {
+                        "messages": turn_msgs,
+                        "mcp_tool_selection": {},
+                        "active_skill_state": {},
+                        "summary": "",
+                        "task_list": None,
+                        "steps_since_task_update": steps,
+                    },
+                    system_prompt_text=base_prompt,
+                    context_window=config.context_window,
+                    max_output_tokens=config.max_output_tokens,
+                    request_input_budget=config.request_input_budget(),
+                    compaction_input_budget=config.compaction_input_budget(),
+                    compaction_trigger_tokens=config.compaction_summarization_limits()[0],
+                    sessions=sessions,
+                    run_id=claimed.id,
+                    all_tools=tl_tools,
+                    deferred_tools={},
+                    tool_specs={},
+                    allowed_names=allowed,
+                    summarizer=None,
+                    budget_observer=None,
+                )
+                assert "<system-reminder>" not in str(prepared_early.messages[-1].content)
+
+            prepared_nudge, _, _ = await prepare_step_context(
+                {
+                    "messages": turn_msgs,
+                    "mcp_tool_selection": {},
+                    "active_skill_state": {},
+                    "summary": "",
+                    "task_list": None,
+                    "steps_since_task_update": 2,
+                },
+                system_prompt_text=base_prompt,
+                context_window=config.context_window,
+                max_output_tokens=config.max_output_tokens,
+                request_input_budget=config.request_input_budget(),
+                compaction_input_budget=config.compaction_input_budget(),
+                compaction_trigger_tokens=config.compaction_summarization_limits()[0],
+                sessions=sessions,
+                run_id=claimed.id,
+                all_tools=tl_tools,
+                deferred_tools={},
+                tool_specs={},
+                allowed_names=allowed,
+                summarizer=None,
+                budget_observer=None,
+            )
+            assert "<system-reminder>" in str(prepared_nudge.messages[-1].content)
+            assert TASK_LIST_TOOL_NAME in str(prepared_nudge.messages[-1].content)
+            assert turn_msgs[-1].content == "probe result"
+
+            prepared_without_tool, _, _ = await prepare_step_context(
+                {
+                    "messages": turn_msgs,
+                    "mcp_tool_selection": {},
+                    "active_skill_state": {},
+                    "summary": "",
+                    "task_list": None,
+                    "steps_since_task_update": 2,
+                },
+                system_prompt_text=base_prompt,
+                context_window=config.context_window,
+                max_output_tokens=config.max_output_tokens,
+                request_input_budget=config.request_input_budget(),
+                compaction_input_budget=config.compaction_input_budget(),
+                compaction_trigger_tokens=config.compaction_summarization_limits()[0],
+                sessions=sessions,
+                run_id=claimed.id,
+                all_tools=[],
+                deferred_tools={},
+                tool_specs={},
+                allowed_names=frozenset(),
+                summarizer=None,
+                budget_observer=None,
+            )
+            assert "<system-reminder>" not in str(prepared_without_tool.messages[-1].content)
+
+            async with sessions.begin() as db:
+                await request_cancel(db, claimed.id, 1)
+                await acknowledge_cancel(db, claimed.id, claimed.lease_token)
+                exec_run = await create_run(
+                    db,
+                    1,
+                    input_text="先查资料，再整理大纲，最后生成报告",
+                    session_id="session",
+                    agent_id=1,
+                    agent_config_version=1,
+                    thread_id="checkpoint-thread",
+                    agent_system_prompt="你是执行助手。",
+                    agent_temperature=0.1,
+                    agent_max_output_tokens=None,
+                    model_id=1,
+                )
+
+            async def resolve_tools(db, active_run):
+                plan_tools = (await make_worker_tool_resolver(sessions, sources=(TaskListToolSource(),))(db, active_run)).tools
+
+                @tool("demo_echo", description="返回测试回显")
+                async def demo_echo(text: str) -> str:
+                    return f"echo:{text}"
+
+                attach_tool_spec(
+                    demo_echo,
+                    ToolSpec(
+                        name="demo_echo",
+                        factory=lambda _c: demo_echo,
+                        enabled=lambda current: current.id == active_run.id,
+                        requires_approval=False,
+                        effect=ToolEffect.READ,
+                        recovery=RecoveryPolicy.SAFE,
+                    ),
+                )
+                return [*plan_tools, demo_echo], {}
+
+            model = FakeToolBindingChatModel(
+                seen_messages=[],
+                responses=[
+                    AIMessage(
+                        content="",
+                        tool_calls=[{"id": "tc-1", "name": "demo_echo", "args": {"text": "one"}}],
+                    ),
+                    AIMessage(
+                        content="",
+                        tool_calls=[{"id": "tc-2", "name": "demo_echo", "args": {"text": "two"}}],
+                    ),
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": "tc-plan",
+                                "name": TASK_LIST_TOOL_NAME,
+                                "args": {
+                                    "tasks": [
+                                        {"id": "step-1", "title": "搜集背景资料", "status": "completed"},
+                                        {"id": "step-2", "title": "整理大纲", "status": "in_progress"},
+                                        {"id": "step-3", "title": "生成文档", "status": "pending"},
+                                    ]
+                                },
+                            },
+                            {"id": "tc-3", "name": "demo_echo", "args": {"text": "three"}},
+                        ],
+                    ),
+                    AIMessage(content="全部步骤已完成。"),
+                ],
+            )
+
+            finished = await execute_text_run(
+                sessions,
+                exec_run.id,
+                model,
+                tmp_path / "checkpoints",
+                resolve_tools=resolve_tools,
+            )
+            assert finished.state == RunState.COMPLETED
+            assert len(model.seen_messages) == 4
+            assert "<system-reminder>" not in str(model.seen_messages[0][-1].content)
+            assert "<system-reminder>" not in str(model.seen_messages[1][-1].content)
+            assert "<system-reminder>" in str(model.seen_messages[2][-1].content)
+            assert TASK_LIST_TOOL_NAME in str(model.seen_messages[2][-1].content)
+            assert "<system-reminder>" not in str(model.seen_messages[3][-1].content)
+            assert finished.task_list is not None
+            assert finished.task_list["revision"] == 2
+            assert [item["status"] for item in finished.task_list["items"]] == ["completed", "completed", "pending"]
+
+            async with sessions() as db:
+                calls = await load_run_calls(db, 1, [exec_run.id])
+                echo_calls = [item for item in calls[exec_run.id] if item.kind == RunCallKind.TOOL]
+                assert [item.task_id for item in echo_calls] == [None, None, "step-2"]
+
+    asyncio.run(exercise())

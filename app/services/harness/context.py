@@ -27,6 +27,7 @@ from app.core.enums.run import RunEventType, RunModelFailureReason, RunState
 from app.core.settings import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
 from app.models.artifact import Artifact
 from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage
+from app.schemas.task_list import TASK_LIST_TOOL_NAME
 from app.services.harness.prompts import (
     CONVERSATION_SUMMARY_PROMPT,
     append_ephemeral_reminders,
@@ -555,6 +556,7 @@ async def prepare_step_context(
 
     active_task_list = state.get("task_list")
     steps_since = int(state.get("steps_since_task_update") or 0)
+    has_task_tool = any(tool.name == TASK_LIST_TOOL_NAME for tool in visible_tools)
     unloaded_deferred = tuple(
         name for name in sorted(deferred_tools) if name not in selected and name not in denied_tools and name in allowed_names
     )
@@ -565,6 +567,7 @@ async def prepare_step_context(
             task_list=active_task_list,
             steps_since=steps_since,
             unloaded_deferred_tools=unloaded_deferred,
+            has_task_tool=has_task_tool,
         )
         if summary_text:
             return [build_compacted_summary_message(summary_text), *anchored]

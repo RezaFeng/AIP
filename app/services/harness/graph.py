@@ -23,7 +23,7 @@ from app.core.enums.model import ModelOutputLimitReason, UpstreamRetryOperation
 from app.core.enums.run import RunEventType
 from app.core.settings import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS, AppSettings, RunRuntimeSettings
 from app.models.run import AgentRun
-from app.schemas.task_list import active_task_id, has_unfinished_tasks
+from app.schemas.task_list import active_task_id
 from app.services.harness.context import (
     DEFAULT_COMPACTION_INPUT_BUDGET,
     ModelExecutionTimeout,
@@ -585,9 +585,10 @@ class HarnessToolScheduler:
                 indexed_results[idx] = outcome
 
         out_messages = [indexed_results[idx] for idx in range(len(calls))]
-        result: dict[str, Any] = {"messages": out_messages}
-        if has_unfinished_tasks(state.get("task_list")):
-            result["steps_since_task_update"] = int(state.get("steps_since_task_update") or 0) + 1
+        result: dict[str, Any] = {
+            "messages": out_messages,
+            "steps_since_task_update": int(state.get("steps_since_task_update") or 0) + 1,
+        }
         return result
 
 

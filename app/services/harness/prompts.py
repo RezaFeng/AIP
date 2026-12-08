@@ -26,7 +26,7 @@ SYSTEM_SECTION = (
 
 DOING_TASKS_SECTION = (
     "# 执行任务\n"
-    "- 准备就绪即行动：当你已掌握足够信息时立即行动，不要重复推导对话中已经确立的事实，不要反复争论用户已拍板的决定，也不要罗列你并不打算采纳的选项。需要权衡选择时，给出明确建议而非冗长普查。\n"
+    "- 准备就绪即行动：当你已掌握足够信息时立即行动，不要重复推导对话中已经确立的事实，不要反复争论用户已拍板的决定，也不要罗列你并不打算采纳的选项。需要权衡选择时，给出明确建议而非冗长普查。当请求包含 3 步及以上多阶段目标或多项连续交付物时，在首轮行动的同时调用 update_task_list 确立任务清单，不要跳过规划直接埋头多轮操作。\n"
     "- 胜任复杂目标与审慎范围：你能够协助用户完成原本复杂或耗时的高难度任务，任务规模是否过大应由用户自行判断；优先编辑已有文件而非盲目创建新文件。\n"
     "- 杜绝多余改动与过度设计：不要添加超出任务要求的功能、重构或抽象。修一个缺陷不需要顺带改造周边代码，一次性操作不需要抽辅助函数，不要为假想的未来需求做设计，也绝不留下半成品实现。\n"
     "- 边界校验与干净演进：不要为不可能发生的场景编写兜底、回退或重复校验；信任内部代码与框架契约，仅在系统边界（用户输入、外部接口）做校验。直接演进代码而非堆叠向后兼容垫片，确认无用的内容彻底删除。\n"
@@ -245,9 +245,9 @@ def build_tool_usage_section(
     ]
     if TASK_LIST_TOOL_NAME in tool_names:
         bullets.append(
-            f"- 任务清单管理：对于 3 步及以上多步骤复杂任务，使用 {TASK_LIST_TOOL_NAME} 拆解并实时跟踪进度"
-            "（1 至 2 步的直接问答无需创建任务清单）。有 pending 项时保持唯一 in_progress，每完成一项立即在下一轮将其标为 completed，"
-            "切勿把多项完成后积压到末尾批量勾选。"
+            f"- 任务清单管理：遇到 3 步及以上或“先……然后……最后……”式多阶段复杂任务时，必须在首轮行动即刻调用 {TASK_LIST_TOOL_NAME} 拆解并实时跟踪进度"
+            "（可与首轮只读探查工具并行发起，将第一步标为 in_progress、后续步骤标为 pending；1 至 2 步的直接问答无需创建任务清单）。"
+            "有 pending 项时保持唯一 in_progress，每完成一项立即在下一轮与后续工具并行将其标为 completed，切勿把多项完成后积压到末尾批量勾选。"
         )
     if "delegate_to_agent" in tool_names:
         bullets.append(
@@ -335,28 +335,42 @@ def _task_reminder_block(
     messages: list[BaseMessage],
     task_list: dict[str, Any] | None,
     steps_since: int,
+    *,
+    has_task_tool: bool = False,
 ) -> str | None:
-    if not messages or not has_unfinished_tasks(task_list):
+    if not messages:
         return None
     last_human_idx = -1
     for idx in range(len(messages) - 1, -1, -1):
         if isinstance(messages[idx], HumanMessage):
             last_human_idx = idx
             break
-    recent_window = messages[last_human_idx + 1 :][-8:] if last_human_idx >= 0 else messages[-8:]
-    recent_has_task_tool = any(
-        isinstance(msg, BaseMessage) and getattr(msg, "name", None) == TASK_LIST_TOOL_NAME
-        for msg in recent_window
-    )
-    if steps_since < TASK_LIST_REMINDER_INTERVAL and recent_has_task_tool:
-        return None
-    return (
-        "<system-reminder>\n"
-        f"{format_task_list_markdown(task_list)}\n"
-        "若当前 in_progress 步骤已完成，请在本轮与下一步工具调用一并调用 update_task_list 推进进度（保持 id 不变）；"
-        "若所有步骤均已完成，请先调用 update_task_list 将最后一步标为 completed。\n"
-        "</system-reminder>"
-    )
+    turn_messages = messages[last_human_idx + 1 :] if last_human_idx >= 0 else messages
+    if has_unfinished_tasks(task_list):
+        recent_window = turn_messages[-8:]
+        recent_has_task_tool = any(
+            isinstance(msg, BaseMessage) and getattr(msg, "name", None) == TASK_LIST_TOOL_NAME
+            for msg in recent_window
+        )
+        if steps_since < TASK_LIST_REMINDER_INTERVAL and recent_has_task_tool:
+            return None
+        return (
+            "<system-reminder>\n"
+            f"{format_task_list_markdown(task_list)}\n"
+            "若当前 in_progress 步骤已完成，请在本轮与下一步工具调用一并调用 update_task_list 推进进度（保持 id 不变）；"
+            "若所有步骤均已完成，请先调用 update_task_list 将最后一步标为 completed。\n"
+            "</system-reminder>"
+        )
+    if task_list is None and has_task_tool and steps_since >= 2:
+        has_turn_tool = any(getattr(msg, "type", None) == "tool" for msg in turn_messages)
+        has_task_call = any(getattr(msg, "name", None) == TASK_LIST_TOOL_NAME for msg in turn_messages)
+        if has_turn_tool and not has_task_call:
+            return (
+                "<system-reminder>\n"
+                "近期尚未使用 update_task_list 工具。如果你当前正在推进包含多个步骤或阶段的任务，请在本轮调用 update_task_list 建立任务清单以跟踪进度（已完成的前序步骤可标为 completed，当前正在执行的步骤标为 in_progress，后续待办标为 pending）。若当前任务仅剩最终回复且无需跟踪进度，请忽略本提示。\n"
+                "</system-reminder>"
+            )
+    return None
 
 
 def _deferred_tools_reminder_block(unloaded_deferred_tools: Sequence[str]) -> str | None:
@@ -380,8 +394,10 @@ def append_ephemeral_task_reminder(
     messages: list[BaseMessage],
     task_list: dict[str, Any] | None,
     steps_since: int,
+    *,
+    has_task_tool: bool = False,
 ) -> list[BaseMessage]:
-    block = _task_reminder_block(messages, task_list, steps_since)
+    block = _task_reminder_block(messages, task_list, steps_since, has_task_tool=has_task_tool)
     return _append_reminder_blocks(messages, [block] if block else ())
 
 
@@ -391,12 +407,13 @@ def append_ephemeral_reminders(
     task_list: dict[str, Any] | None = None,
     steps_since: int = 0,
     unloaded_deferred_tools: Sequence[str] = (),
+    has_task_tool: bool = False,
 ) -> list[BaseMessage]:
     blocks: list[str] = []
     deferred_block = _deferred_tools_reminder_block(unloaded_deferred_tools)
     if deferred_block:
         blocks.append(deferred_block)
-    task_block = _task_reminder_block(messages, task_list, steps_since)
+    task_block = _task_reminder_block(messages, task_list, steps_since, has_task_tool=has_task_tool)
     if task_block:
         blocks.append(task_block)
     return _append_reminder_blocks(messages, blocks)
