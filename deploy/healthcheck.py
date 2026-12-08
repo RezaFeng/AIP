@@ -21,7 +21,7 @@ async def check_worker() -> None:
     from app.db.session import AsyncSessionLocal, close_db
     from app.models.base import shanghai_now
     from app.models.run import RunWorkerHeartbeat
-    from app.services.runtime.worker_monitor import WORKER_STALE_SECONDS
+    from app.services.worker.monitor import WORKER_STALE_SECONDS
 
     identifier = Path(get_config().WORKER_HEALTH_FILE).read_text(encoding="utf-8").strip()
     try:
