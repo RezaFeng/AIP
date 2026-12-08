@@ -25,6 +25,7 @@ from app.models.run import AgentRunMessage
 from app.models.base import Base
 import app.services.harness.context as recovery_module
 from app.services.harness.engine import execute_text_run
+from app.services.worker.monitor import watch_run
 from app.services.runs.lifecycle import (
     append_model_boundary,
     append_reasoning_delta,
@@ -39,14 +40,13 @@ from app.services.runs.lifecycle import (
 from app.services.harness.context import (
     CANCELLED_CONTEXT_NOTE,
     build_tape_healing_updates,
-    cancelled_run_messages,
     load_incomplete_runs_since,
 )
 from tests.test_run_executor import ScriptedModel
 
 
-async def cancelled_messages_since(db, run, previous_completed):
-    records = await load_incomplete_runs_since(db, run, previous_completed)
+async def cancelled_messages_since(db, run, previous_completed, *, max_characters: int | None = None):
+    records = await load_incomplete_runs_since(db, run, previous_completed, max_characters=max_characters)
     _, seed = build_tape_healing_updates([], records, latest_checkpoint_run_id=None)
     return seed
 
@@ -67,21 +67,16 @@ async def cancelled_environment(tmp_path: Path):
 
 
 @pytest.mark.parametrize("published", [True, False])
-def test_cancelled_stream_inherits_only_published_answer(tmp_path: Path, published: bool) -> None:
-    """真实流式取消只继承已公开正文，预算保护下的正文和独立思考不得带入下一轮。"""
-
+@pytest.mark.parametrize("mode", ["cancel", "error"])
+def test_cancelled_stream_inherits_only_published_answer(tmp_path: Path, published: bool, mode: str) -> None:
     async def exercise() -> None:
-        """在正文事件已提交后取消，再观察下一次模型请求。"""
         started = asyncio.Event()
         captured: list[BaseMessage] = []
         partial = "甲方案成本较低，但建设周期较长。乙方案"
         reasoning = "独立思考内容不能作为历史回答"
 
         class StreamingModel(ScriptedModel):
-            """发出半段正文及独立思考后阻塞，等待用户取消。"""
-
             async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
-                """真实生成消息块，随后由执行器中断模型协程。"""
                 yield ChatGenerationChunk(
                     message=AIMessageChunk(
                         content=partial,
@@ -91,13 +86,13 @@ def test_cancelled_stream_inherits_only_published_answer(tmp_path: Path, publish
                     ),
                 )
                 started.set()
+                if mode == "error":
+                    await asyncio.sleep(0.05)
+                    raise RuntimeError("upstream stream interrupted")
                 await asyncio.Event().wait()
 
         class FollowupModel(ScriptedModel):
-            """捕获衔接请求，避免使用模型回答内容猜测上下文是否正确。"""
-
             async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
-                """记录发给模型的实际消息。"""
                 captured.extend(messages)
                 return await super()._agenerate(messages, stop, run_manager, **kwargs)
 
@@ -106,20 +101,30 @@ def test_cancelled_stream_inherits_only_published_answer(tmp_path: Path, publish
             async with sessions.begin() as db:
                 run = await create_run(db, 1, input_text="请比较甲乙两种方案", max_total_tokens=None if published else 10000)
             task = asyncio.create_task(
-                execute_text_run(sessions, run.id, StreamingModel(responses=[]), checkpoint, lease_seconds=2, poll_seconds=0.05),
+                execute_text_run(
+                    sessions,
+                    run.id,
+                    StreamingModel(responses=[]),
+                    checkpoint,
+                    lease_seconds=2,
+                    poll_seconds=0.05,
+                    lease_watcher=watch_run,
+                ),
             )
             await asyncio.wait_for(started.wait(), timeout=5)
-            async with asyncio.timeout(5):
-                while True:
-                    async with sessions() as db:
-                        events = await replay_events(db, run.id, 1)
-                    if any(event.event_type == RunEventType.REASONING_DELTA for event in events):
-                        break
-                    await asyncio.sleep(0.01)
-            async with sessions.begin() as db:
-                await request_cancel(db, run.id, 1)
+            if mode == "cancel":
+                async with asyncio.timeout(5):
+                    while True:
+                        async with sessions() as db:
+                            events = await replay_events(db, run.id, 1)
+                        if any(event.event_type == RunEventType.MODEL_STARTED for event in events):
+                            break
+                        await asyncio.sleep(0.01)
+                await asyncio.sleep(0.05)
+                async with sessions.begin() as db:
+                    await request_cancel(db, run.id, 1)
             result = await asyncio.wait_for(task, timeout=5)
-            assert result.state == RunState.CANCELLED
+            assert result.state == (RunState.CANCELLED if mode == "cancel" else RunState.FAILED)
             async with sessions() as db:
                 assert [message.role for message in await get_owned_messages(db, run.id, 1)] == [MessageRole.USER]
                 events = await replay_events(db, run.id, 1)
@@ -132,7 +137,10 @@ def test_cancelled_stream_inherits_only_published_answer(tmp_path: Path, publish
             assert "请比较甲乙两种方案" in context
             assert (partial in context) is published
             assert reasoning not in context
-            assert CANCELLED_CONTEXT_NOTE in context
+            if mode == "cancel":
+                assert CANCELLED_CONTEXT_NOTE in context
+            else:
+                assert ("紧接上文未完成处自然续写" if published else "在生成回复前中断") in context
             assert all(not isinstance(message, ToolMessage) and not getattr(message, "tool_calls", []) for message in captured)
 
     asyncio.run(exercise())
@@ -195,6 +203,7 @@ def test_cancelled_tool_drops_unclosed_calls_without_replaying(tmp_path: Path, s
                     resolve_tools=resolve_tools,
                     lease_seconds=2,
                     poll_seconds=0.05,
+                    lease_watcher=watch_run,
                 ),
             )
             await asyncio.wait_for(started.wait(), timeout=5)
@@ -211,14 +220,12 @@ def test_cancelled_tool_drops_unclosed_calls_without_replaying(tmp_path: Path, s
                 resolve_tools=resolve_tools,
             )
             assert executions == [tool_name]
-            if safe_read:
-                assert resumed.state == RunState.COMPLETED, resumed.failure_code
-                assert any(message.content == "请整理两种方案的比较" for message in captured)
-                assert any("我先整理已有资料，再比较成本。" in str(message.content) for message in captured)
-                assert all(not isinstance(message, ToolMessage) and not getattr(message, "tool_calls", []) for message in captured)
-            else:
-                assert resumed.state == RunState.FAILED and resumed.failure_code == "checkpoint_mismatch"
-                assert not captured
+            assert resumed.state == RunState.COMPLETED, resumed.failure_code
+            assert any(message.content == "请整理两种方案的比较" for message in captured)
+            assert any("我先整理已有资料，再比较成本。" in str(message.content) for message in captured)
+            healed_tools = [m for m in captured if isinstance(m, ToolMessage) and m.tool_call_id == "unclosed-tool-call"]
+            assert len(healed_tools) == 1
+            assert healed_tools[0].status == "error"
 
     asyncio.run(exercise())
 
@@ -260,8 +267,7 @@ def test_cancelled_history_is_scoped_ordered_and_bounded(tmp_path: Path) -> None
                 db.add(followup)
                 db.add(AgentRunMessage(run_id=followup.id, owner_id=1, role=MessageRole.USER, content="继续"))
                 await db.flush()
-                message = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id))
-                bounded = await cancelled_run_messages(db, run, message, max_characters=300)
+                bounded = await cancelled_messages_since(db, followup, None, max_characters=300)
                 assert sum(len(item.content) for item in bounded) <= 300
                 assert bounded[0].content == "保留的原问题"
                 assert "第一段。\n\n第二段。" in bounded[1].content
@@ -271,11 +277,9 @@ def test_cancelled_history_is_scoped_ordered_and_bounded(tmp_path: Path) -> None
                 assert "不能带入的思考" not in str(recovered)
                 assert (await db.get(AgentRun, run.id)).state == RunState.CANCELLED
                 assert [item.role for item in await get_owned_messages(db, run.id, 1)] == [MessageRole.USER]
-                run.state = RunState.FAILED
-                assert await cancelled_run_messages(db, run, message) == []
-                run.state = RunState.CANCELLED
+                message = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id))
                 message.owner_id = 2
-                assert await cancelled_run_messages(db, run, message) == []
+                assert await cancelled_messages_since(db, followup, None) == []
 
     asyncio.run(exercise())
 

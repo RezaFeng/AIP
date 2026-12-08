@@ -4,7 +4,7 @@ import math
 import weakref
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from anthropic import APITimeoutError as AnthropicTimeoutError
@@ -48,6 +48,7 @@ _MESSAGE_METRICS_CACHE_MAX = 2048
 MAX_CANCELLED_CONTEXT_TURNS = 100
 MAX_CANCELLED_CONTEXT_CHARACTERS = 262144
 INCOMPLETE_RUN_STATES = (RunState.CANCELLED, RunState.FAILED, RunState.TIMED_OUT)
+OMITTED_INCOMPLETE_NOTE = "[更早的未完成轮次因上下文容量限制未携带。]"
 
 CANCELLED_CONTEXT_NOTE = (
     "[本轮由用户主动取消，以上仅为已向用户公开的未完成正文，不代表最终回答或任务已完成。"
@@ -628,77 +629,116 @@ class IncompleteRunRecord:
     run: AgentRun
     user_message: AgentRunMessage
     public_text: str
-    pending_filenames: tuple[str, ...]
+    uncommitted_public_text: str = ""
+    pending_filenames: tuple[str, ...] = ()
+    omitted_older: bool = False
+    attachment_messages: tuple[BaseMessage, ...] = ()
+    image_blocks: tuple[dict[str, Any], ...] = ()
 
 
-async def _collect_streamed_public_text(db: AsyncSession, run_id: str, remaining: int = 32768) -> str:
+async def _collect_streamed_public_text(db: AsyncSession, run_id: str, remaining: int = 32768) -> tuple[str, str]:
     if remaining <= 0:
-        return ""
+        return "", ""
     truncated_note = "[较长的已公开正文因上下文容量限制截断。]"
     budget = remaining - len(truncated_note)
     if budget <= 0:
-        return ""
-    parts: list[str] = []
-    size = 0
-    separated = False
+        return "", ""
+    full_parts: list[str] = []
+    full_size = 0
+    full_truncated = False
+    full_separated = False
+    tail_parts: list[str] = []
+    tail_size = 0
+    tail_truncated = False
+    tail_separated = False
     latest_seq = await get_event_seq(db, run_id)
     events = await db.stream_scalars(
         select(AgentRunEvent)
         .where(
             AgentRunEvent.run_id == run_id,
             AgentRunEvent.sequence <= latest_seq,
-            AgentRunEvent.event_type.in_((RunEventType.TEXT_DELTA, RunEventType.MODEL_STARTED)),
+            AgentRunEvent.event_type.in_((RunEventType.TEXT_DELTA, RunEventType.MODEL_STARTED, RunEventType.MODEL_FINISHED)),
         )
         .order_by(AgentRunEvent.sequence),
     )
     try:
         async for event in events:
             if event.event_type == RunEventType.MODEL_STARTED:
-                separated = bool(parts)
+                full_separated = bool(full_parts)
+                tail_separated = bool(tail_parts)
+                continue
+            if event.event_type == RunEventType.MODEL_FINISHED:
+                tail_parts.clear()
+                tail_size = 0
+                tail_truncated = False
+                tail_separated = False
                 continue
             if not event.content:
                 continue
-            content = ("\n\n" if separated else "") + event.content
-            separated = False
-            if size + len(content) > budget:
-                parts.append(content[: budget - size])
-                parts.append(truncated_note)
-                break
-            parts.append(content)
-            size += len(content)
+            if not full_truncated:
+                full_chunk = ("\n\n" if full_separated else "") + event.content
+                full_separated = False
+                if full_size + len(full_chunk) > budget:
+                    full_parts.append(full_chunk[: budget - full_size])
+                    full_parts.append(truncated_note)
+                    full_truncated = True
+                else:
+                    full_parts.append(full_chunk)
+                    full_size += len(full_chunk)
+            if not tail_truncated:
+                tail_chunk = ("\n\n" if tail_separated else "") + event.content
+                tail_separated = False
+                if tail_size + len(tail_chunk) > budget:
+                    tail_parts.append(tail_chunk[: budget - tail_size])
+                    tail_parts.append(truncated_note)
+                    tail_truncated = True
+                else:
+                    tail_parts.append(tail_chunk)
+                    tail_size += len(tail_chunk)
     finally:
         await events.close()
-    return "".join(parts)
+    return "".join(full_parts), "".join(tail_parts)
 
 
-async def cancelled_run_messages(
-    db: AsyncSession,
-    run: AgentRun,
-    user_message: AgentRunMessage,
-    *,
-    max_characters: int = MAX_CANCELLED_CONTEXT_CHARACTERS,
-) -> list[BaseMessage]:
-    if (
-        run.state != RunState.CANCELLED
-        or user_message.run_id != run.id
-        or user_message.owner_id != run.owner_id
-        or user_message.role != MessageRole.USER
-    ):
-        return []
-    remaining = max_characters - len(user_message.content) - len(CANCELLED_CONTEXT_NOTE) - 2
-    if remaining < 0:
-        return []
-    public_text = await _collect_streamed_public_text(db, run.id, remaining)
-    return [
-        HumanMessage(content=user_message.content, id=f"cancelled:{run.id}:user"),
-        AIMessage(content=(public_text + "\n\n" if public_text else "") + CANCELLED_CONTEXT_NOTE, id=f"cancelled:{run.id}:assistant"),
-    ]
+def build_incomplete_status_note(record: IncompleteRunRecord, *, in_tape: bool = False) -> str:
+    if record.run.state == RunState.CANCELLED and not record.pending_filenames:
+        return CANCELLED_CONTEXT_NOTE
+    if record.run.state == RunState.CANCELLED:
+        reason_label = "用户主动停止"
+    else:
+        state_label = record.run.state.value if isinstance(record.run.state, RunState) else str(record.run.state)
+        reason_label = f"状态={state_label}，原因={record.run.failure_code or 'interrupted'}"
+    if record.run.tool_call_count == 0 and not record.pending_filenames:
+        effective_text = record.uncommitted_public_text if in_tape else record.public_text
+        if not effective_text.strip():
+            return (
+                f"[上一轮运行在生成回复前中断（{reason_label}），尚未执行任何工具调用或产生输出；"
+                "若用户要求继续或重试，请直接回应上一轮用户请求。]"
+            )
+        return (
+            f"[上一轮运行在流式回复中途未正常结束（{reason_label}），以上为中断前已向用户输出的部分内容；"
+            "若用户要求继续，请紧接上文未完成处自然续写，勿从头重复已输出段落。]"
+        )
+    pending_clause = ""
+    if record.pending_filenames:
+        joined = ", ".join(record.pending_filenames)
+        pending_clause = (
+            f"；该轮已生成但尚未正式发布的文件（{joined}）仍保留在沙箱 /workspace/ 中，"
+            "无需重跑脚本即可核验或通过 publish_workspace_file 重新提交交付"
+        )
+    return (
+        f"[上一轮运行未正常结束（{reason_label}）{pending_clause}。"
+        "此前已执行的工具调用结果与沙箱 /workspace 文件现场均完整保留；"
+        "请先核实当前状态并直接衔接继续，勿盲目重复已完成的写入。]"
+    )
 
 
 async def load_incomplete_runs_since(
     db: AsyncSession,
     run: AgentRun,
     previous_completed: AgentRun | None,
+    *,
+    max_characters: int | None = None,
 ) -> list[IncompleteRunRecord]:
     current_id = await db.scalar(select(AgentRunMessage.id).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER))
     if current_id is None:
@@ -727,10 +767,11 @@ async def load_incomplete_runs_since(
         if previous_id is None:
             return []
         statement = statement.where(AgentRunMessage.id > previous_id)
-    rows = list((await db.execute(statement.order_by(AgentRunMessage.id.desc()).limit(MAX_CANCELLED_CONTEXT_TURNS))).all())
-    if not rows:
+    raw_rows = list((await db.execute(statement.order_by(AgentRunMessage.id.desc()).limit(MAX_CANCELLED_CONTEXT_TURNS + 1))).all())
+    if not raw_rows:
         return []
-    rows.reverse()
+    omitted_older = len(raw_rows) > MAX_CANCELLED_CONTEXT_TURNS
+    rows = raw_rows[:MAX_CANCELLED_CONTEXT_TURNS]
     run_ids = [inc_run.id for inc_run, _ in rows]
     pending_rows = (
         await db.execute(
@@ -751,52 +792,36 @@ async def load_incomplete_runs_since(
         bucket = pending_by_run.setdefault(art_run_id, [])
         if filename not in bucket:
             bucket.append(filename)
-    remaining_chars = MAX_CANCELLED_CONTEXT_CHARACTERS
-    records: list[IncompleteRunRecord] = []
-    for inc_run, user_msg in rows:
-        per_run_budget = max(0, min(32768, remaining_chars - len(user_msg.content) - 512))
-        public_text = await _collect_streamed_public_text(db, inc_run.id, per_run_budget)
+    remaining_chars = MAX_CANCELLED_CONTEXT_CHARACTERS if max_characters is None else max_characters
+    omission_cost = len(OMITTED_INCOMPLETE_NOTE) + 2
+    selected: list[IncompleteRunRecord] = []
+    for idx, (inc_run, user_msg) in enumerate(rows):
         pending = tuple(pending_by_run.get(inc_run.id, ()))
-        if (
-            inc_run.state in (RunState.FAILED, RunState.TIMED_OUT)
-            and inc_run.tool_call_count == 0
-            and not public_text.strip()
-            and not pending
-            and not inc_run.task_list
-        ):
-            continue
-        remaining_chars = max(0, remaining_chars - len(user_msg.content) - len(public_text) - 512)
-        records.append(
-            IncompleteRunRecord(
-                run=inc_run,
-                user_message=user_msg,
-                public_text=public_text,
-                pending_filenames=pending,
-            )
+        empty_note_len = len(build_incomplete_status_note(IncompleteRunRecord(inc_run, user_msg, "", "", pending), in_tape=False))
+        text_note_len = len(build_incomplete_status_note(IncompleteRunRecord(inc_run, user_msg, "x", "x", pending), in_tape=False))
+        min_note_len = min(empty_note_len, text_note_len)
+        max_note_len = max(empty_note_len, text_note_len)
+        omission_reserve = omission_cost if (omitted_older or idx < len(rows) - 1) else 0
+        if idx > 0 and len(user_msg.content) + min_note_len + omission_reserve > remaining_chars:
+            omitted_older = True
+            break
+        per_run_budget = max(0, min(32768, remaining_chars - len(user_msg.content) - max_note_len - 2 - omission_reserve))
+        full_text, tail_text = await _collect_streamed_public_text(db, inc_run.id, per_run_budget)
+        rec = IncompleteRunRecord(
+            run=inc_run,
+            user_message=user_msg,
+            public_text=full_text,
+            uncommitted_public_text=tail_text,
+            pending_filenames=pending,
         )
-    return records
-
-
-def build_incomplete_status_note(record: IncompleteRunRecord) -> str:
-    if record.run.state == RunState.CANCELLED and not record.pending_filenames:
-        return CANCELLED_CONTEXT_NOTE
-    if record.run.state == RunState.CANCELLED:
-        reason_label = "用户主动停止"
-    else:
-        state_label = record.run.state.value if isinstance(record.run.state, RunState) else str(record.run.state)
-        reason_label = f"状态={state_label}，原因={record.run.failure_code or 'interrupted'}"
-    pending_clause = ""
-    if record.pending_filenames:
-        joined = ", ".join(record.pending_filenames)
-        pending_clause = (
-            f"；该轮已生成但尚未正式发布的文件（{joined}）仍保留在沙箱 /workspace/ 中，"
-            "无需重跑脚本即可核验或通过 publish_workspace_file 重新提交交付"
-        )
-    return (
-        f"[上一轮运行未正常结束（{reason_label}）{pending_clause}。"
-        "此前已执行的工具调用结果与沙箱 /workspace 文件现场均完整保留；"
-        "请先核实当前状态并直接衔接继续，勿盲目重复已完成的写入。]"
-    )
+        actual_note = build_incomplete_status_note(rec, in_tape=False)
+        used = len(user_msg.content) + len(actual_note) + (len(full_text) + 2 if full_text else 0)
+        remaining_chars = max(0, remaining_chars - used)
+        selected.append(rec)
+    selected.reverse()
+    if omitted_older and selected and remaining_chars >= omission_cost:
+        selected[0] = replace(selected[0], omitted_older=True)
+    return selected
 
 
 def _extract_ai_text(content: Any) -> str:
@@ -812,6 +837,43 @@ def _extract_ai_text(content: Any) -> str:
     return ""
 
 
+def split_incomplete_runs_for_tape(
+    snapshot_messages: Sequence[BaseMessage],
+    incomplete_runs: Sequence[IncompleteRunRecord],
+    *,
+    latest_checkpoint_run_id: str | None,
+) -> tuple[list[IncompleteRunRecord], list[IncompleteRunRecord]]:
+    if not incomplete_runs:
+        return [], []
+    in_tape: list[IncompleteRunRecord] = []
+    not_in_tape: list[IncompleteRunRecord] = list(incomplete_runs)
+    if snapshot_messages:
+        run_ids = [rec.run.id for rec in incomplete_runs]
+        normalized_cp_run_id = (
+            latest_checkpoint_run_id.removeprefix("heal:")
+            if isinstance(latest_checkpoint_run_id, str)
+            else None
+        )
+        if normalized_cp_run_id in run_ids:
+            split_idx = run_ids.index(normalized_cp_run_id)
+            in_tape = list(incomplete_runs[: split_idx + 1])
+            not_in_tape = list(incomplete_runs[split_idx + 1 :])
+        else:
+            human_contents = [
+                _extract_ai_text(m.content) if isinstance(m.content, list) else str(m.content)
+                for m in snapshot_messages
+                if isinstance(m, HumanMessage)
+            ]
+            matched_idx = -1
+            for idx, rec in enumerate(incomplete_runs):
+                if rec.user_message.content in human_contents:
+                    matched_idx = idx
+            if matched_idx >= 0:
+                in_tape = list(incomplete_runs[: matched_idx + 1])
+                not_in_tape = list(incomplete_runs[matched_idx + 1 :])
+    return in_tape, not_in_tape
+
+
 def build_tape_healing_updates(
     snapshot_messages: Sequence[BaseMessage],
     incomplete_runs: Sequence[IncompleteRunRecord],
@@ -820,23 +882,11 @@ def build_tape_healing_updates(
 ) -> tuple[list[BaseMessage], list[BaseMessage]]:
     if not incomplete_runs:
         return [], []
-    in_tape: list[IncompleteRunRecord] = []
-    not_in_tape: list[IncompleteRunRecord] = list(incomplete_runs)
-    if snapshot_messages:
-        run_ids = [rec.run.id for rec in incomplete_runs]
-        if latest_checkpoint_run_id in run_ids:
-            split_idx = run_ids.index(latest_checkpoint_run_id)
-            in_tape = list(incomplete_runs[: split_idx + 1])
-            not_in_tape = list(incomplete_runs[split_idx + 1 :])
-        else:
-            human_contents = [str(m.content) for m in snapshot_messages if isinstance(m, HumanMessage)]
-            matched_idx = -1
-            for idx, rec in enumerate(incomplete_runs):
-                if rec.user_message.content in human_contents:
-                    matched_idx = idx
-            if matched_idx >= 0:
-                in_tape = list(incomplete_runs[: matched_idx + 1])
-                not_in_tape = list(incomplete_runs[matched_idx + 1 :])
+    in_tape, not_in_tape = split_incomplete_runs_for_tape(
+        snapshot_messages,
+        incomplete_runs,
+        latest_checkpoint_run_id=latest_checkpoint_run_id,
+    )
 
     checkpoint_updates: list[BaseMessage] = []
     if in_tape and snapshot_messages:
@@ -871,33 +921,39 @@ def build_tape_healing_updates(
                         )
                     )
         tail_record = in_tape[-1]
-        note = build_incomplete_status_note(tail_record)
-        streamed = tail_record.public_text.strip()
         last_msg = snapshot_messages[-1]
         healed_ai_id = f"healed:{tail_record.run.id}:assistant"
-        if checkpoint_updates or isinstance(last_msg, (ToolMessage, HumanMessage)):
-            closing_text = f"{streamed}\n\n{note}" if streamed else note
-            checkpoint_updates.append(AIMessage(content=closing_text, id=healed_ai_id))
-        elif isinstance(last_msg, AIMessage):
-            existing_text = _extract_ai_text(last_msg.content)
-            body = existing_text or streamed
-            merged_text = f"{body}\n\n{note}" if body else note
-            if getattr(last_msg, "id", None):
-                checkpoint_updates.append(RemoveMessage(id=str(last_msg.id)))
-            checkpoint_updates.append(AIMessage(content=merged_text, id=healed_ai_id))
-        else:
-            closing_text = f"{streamed}\n\n{note}" if streamed else note
-            checkpoint_updates.append(AIMessage(content=closing_text, id=healed_ai_id))
+        if checkpoint_updates or getattr(last_msg, "id", None) != healed_ai_id:
+            note = build_incomplete_status_note(tail_record, in_tape=True)
+            streamed = tail_record.uncommitted_public_text.strip()
+            omission_prefix = f"{OMITTED_INCOMPLETE_NOTE}\n\n" if tail_record.omitted_older else ""
+            if checkpoint_updates or isinstance(last_msg, (ToolMessage, HumanMessage)):
+                closing_text = f"{streamed}\n\n{note}" if streamed else note
+                checkpoint_updates.append(AIMessage(content=f"{omission_prefix}{closing_text}", id=healed_ai_id))
+            elif isinstance(last_msg, AIMessage):
+                existing_text = _extract_ai_text(last_msg.content)
+                body = existing_text or streamed
+                merged_text = f"{body}\n\n{note}" if body else note
+                if getattr(last_msg, "id", None):
+                    checkpoint_updates.append(RemoveMessage(id=str(last_msg.id)))
+                checkpoint_updates.append(AIMessage(content=f"{omission_prefix}{merged_text}", id=healed_ai_id))
+            else:
+                closing_text = f"{streamed}\n\n{note}" if streamed else note
+                checkpoint_updates.append(AIMessage(content=f"{omission_prefix}{closing_text}", id=healed_ai_id))
 
     extra_seed: list[BaseMessage] = []
     for rec in not_in_tape:
-        note = build_incomplete_status_note(rec)
-        streamed = rec.public_text.strip()
-        extra_seed.append(HumanMessage(content=rec.user_message.content, id=f"incomplete:{rec.run.id}:user"))
-        extra_seed.append(
-            AIMessage(
-                content=(f"{streamed}\n\n{note}" if streamed else note),
-                id=f"incomplete:{rec.run.id}:assistant",
-            )
+        extra_seed.extend(rec.attachment_messages)
+        user_content: str | list[dict[str, Any]] = (
+            [{"type": "text", "text": rec.user_message.content}, *rec.image_blocks]
+            if rec.image_blocks
+            else rec.user_message.content
         )
+        note = build_incomplete_status_note(rec, in_tape=False)
+        streamed = rec.public_text.strip()
+        body = f"{streamed}\n\n{note}" if streamed else note
+        if rec.omitted_older:
+            body = f"{OMITTED_INCOMPLETE_NOTE}\n\n{body}"
+        extra_seed.append(HumanMessage(content=user_content, id=f"incomplete:{rec.run.id}:user"))
+        extra_seed.append(AIMessage(content=body, id=f"incomplete:{rec.run.id}:assistant"))
     return checkpoint_updates, extra_seed

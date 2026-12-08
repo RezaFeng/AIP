@@ -729,3 +729,413 @@ def test_streamed_run_delivery_message_id_matches_public_history_and_exposes_art
             await engine.dispose()
 
     asyncio.run(scenario())
+
+
+def test_pre_stream_model_error_and_attachments_preserved_on_continue(tmp_path: Path) -> None:
+    import hashlib
+    from sqlalchemy import select
+    from app.core.enums.artifact import ArtifactOrigin
+    from app.models.artifact import Artifact
+    from app.models.run import AgentMessageAttachment, AgentRunMessage
+
+    db_path = tmp_path / "pre-stream-error.db"
+    settings = _make_settings(tmp_path)
+
+    async def scenario() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as conn:
+            await conn.run_sync(CustomBaseModel.metadata.create_all)
+        try:
+            doc_bytes = "# 合同摘录\n第三条：违约金为合同总额5%。\n第五条：逾期交付按日千分之二计息。\n".encode("utf-8")
+            doc_key = "c" * 32
+            (Path(settings.artifact.storage_dir) / doc_key).write_bytes(doc_bytes)
+            async with sessions.begin() as db:
+                db.add(Admin(id=1, username="tester", password="x", role="admin"))
+                db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
+                db.add(AgentSession(id="s-pre-in", owner_id=1, agent_id=1, thread_id="t-pre-in", title="in-tape"))
+                db.add(AgentSession(id="s-pre-out", owner_id=1, agent_id=1, thread_id="t-pre-out", title="not-in-tape"))
+                upload_art = Artifact(
+                    id="u-contract-1",
+                    owner_id=1,
+                    run_id=None,
+                    source=ArtifactOrigin.UPLOAD,
+                    state="ready",
+                    filename="contract.md",
+                    media_type="text/markdown",
+                    byte_size=len(doc_bytes),
+                    sha256=hashlib.sha256(doc_bytes).hexdigest(),
+                    storage_key=doc_key,
+                    status=1,
+                    is_deleted=0,
+                )
+                db.add(upload_art)
+                run_in = await create_run(
+                    db,
+                    1,
+                    input_text="请对比违约责任第三条与第五条",
+                    agent_id=1,
+                    session_id="s-pre-in",
+                    thread_id="t-pre-in",
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=1024,
+                )
+                msg_in_id = await db.scalar(select(AgentRunMessage.id).where(AgentRunMessage.run_id == run_in.id))
+                db.add(
+                    AgentMessageAttachment(
+                        message_id=msg_in_id,
+                        artifact_id=upload_art.id,
+                        position=0,
+                        filename=upload_art.filename,
+                        media_type=upload_art.media_type,
+                        byte_size=upload_art.byte_size,
+                        included_in_context=True,
+                    )
+                )
+                run_out = await create_run(
+                    db,
+                    1,
+                    input_text="请总结合同第五条逾期条款",
+                    agent_id=1,
+                    session_id="s-pre-out",
+                    thread_id="t-pre-out",
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=1024,
+                )
+                msg_out_id = await db.scalar(select(AgentRunMessage.id).where(AgentRunMessage.run_id == run_out.id))
+                db.add(
+                    AgentMessageAttachment(
+                        message_id=msg_out_id,
+                        artifact_id=upload_art.id,
+                        position=0,
+                        filename=upload_art.filename,
+                        media_type=upload_art.media_type,
+                        byte_size=upload_art.byte_size,
+                        included_in_context=True,
+                    )
+                )
+
+            r_in = await execute_text_run(
+                sessions,
+                run_in.id,
+                ScriptedChatModel(responses=[AIMessage(content="unused")], fail_on_call=1),
+                settings.run.checkpoint_sqlite_path,
+                settings=settings,
+            )
+            assert r_in.state == RunState.FAILED and r_in.tool_call_count == 0
+
+            async with sessions.begin() as db:
+                followup_in = await create_run(
+                    db,
+                    1,
+                    input_text="继续",
+                    agent_id=1,
+                    session_id="s-pre-in",
+                    thread_id="t-pre-in",
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=1024,
+                )
+            model_in_ok = ScriptedChatModel(responses=[AIMessage(content="第三条与第五条对比如下")])
+            res_in = await execute_text_run(
+                sessions,
+                followup_in.id,
+                model_in_ok,
+                settings.run.checkpoint_sqlite_path,
+                settings=settings,
+            )
+            assert res_in.state == RunState.COMPLETED
+            seen_in = model_in_ok.seen_messages[0]
+            seen_in_text = "\n".join(str(m.content) for m in seen_in)
+            assert "违约金为合同总额5%" in seen_in_text
+            assert any(isinstance(m, HumanMessage) and m.content == "请对比违约责任第三条与第五条" for m in seen_in)
+            assert any(isinstance(m, AIMessage) and "在生成回复前中断" in str(m.content) for m in seen_in)
+            assert isinstance(seen_in[-1], HumanMessage) and seen_in[-1].content == "继续"
+
+            async def broken_resolver(_db, _run):
+                raise RuntimeError("provider unavailable")
+
+            r_out = await execute_text_run(
+                sessions,
+                run_out.id,
+                None,
+                settings.run.checkpoint_sqlite_path,
+                resolve_model=broken_resolver,
+                settings=settings,
+            )
+            assert r_out.state == RunState.FAILED and r_out.failure_code == "model_error"
+
+            async with sessions.begin() as db:
+                followup_out = await create_run(
+                    db,
+                    1,
+                    input_text="继续",
+                    agent_id=1,
+                    session_id="s-pre-out",
+                    thread_id="t-pre-out",
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=1024,
+                )
+            model_out_ok = ScriptedChatModel(responses=[AIMessage(content="第五条约定按日千分之二计息")])
+            res_out = await execute_text_run(
+                sessions,
+                followup_out.id,
+                model_out_ok,
+                settings.run.checkpoint_sqlite_path,
+                settings=settings,
+            )
+            assert res_out.state == RunState.COMPLETED
+            seen_out = model_out_ok.seen_messages[0]
+            seen_out_text = "\n".join(str(m.content) for m in seen_out)
+            assert "逾期交付按日千分之二计息" in seen_out_text
+            assert any(isinstance(m, HumanMessage) and m.content == "请总结合同第五条逾期条款" for m in seen_out)
+            assert any(isinstance(m, AIMessage) and "在生成回复前中断" in str(m.content) for m in seen_out)
+            assert isinstance(seen_out[-1], HumanMessage) and seen_out[-1].content == "继续"
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_mid_stream_multi_beat_error_heals_only_uncommitted_beat_and_consecutive_failures(tmp_path: Path) -> None:
+    from langchain_core.messages import AIMessageChunk
+    from langchain_core.outputs import ChatGenerationChunk
+
+    db_path = tmp_path / "multi-beat-stream-error.db"
+    settings = _make_settings(tmp_path)
+
+    class MultiBeatMidStreamFailModel(FakeMessagesListChatModel):
+        call_count: int = 0
+
+        def bind_tools(self, tools, *, tool_choice=None, **kwargs):
+            return self
+
+        async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+            self.call_count += 1
+            if self.call_count == 1:
+                yield ChatGenerationChunk(
+                    message=AIMessageChunk(
+                        id="beat-1-msg",
+                        content="我先调用工具核对配置。",
+                        tool_call_chunks=[
+                            {
+                                "name": "write_workspace_file",
+                                "args": json.dumps({"path": "check.txt", "content": "ok"}, ensure_ascii=False),
+                                "id": "tc-check-1",
+                                "index": 0,
+                            }
+                        ],
+                    )
+                )
+                return
+            yield ChatGenerationChunk(
+                message=AIMessageChunk(
+                    id="beat-2-msg",
+                    content="配置核对完毕：第一项正常，第二项存在",
+                )
+            )
+            raise RuntimeError("upstream stream reset")
+
+    async def scenario() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as conn:
+            await conn.run_sync(CustomBaseModel.metadata.create_all)
+        try:
+            async with sessions.begin() as db:
+                db.add(Admin(id=1, username="tester", password="x", role="admin"))
+                db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
+                db.add(AgentSession(id="s-multi", owner_id=1, agent_id=1, thread_id="t-multi", title="multi"))
+
+            async def resolve_tools(_db, active_run: AgentRun):
+                ctx = ToolContext(sessions, active_run.id, active_run.owner_id, active_run.lease_token, settings=settings)
+                w_ws = write_workspace_file_tool(ctx)
+                attach_tool_spec(
+                    w_ws,
+                    ToolSpec(
+                        name="write_workspace_file",
+                        factory=write_workspace_file_tool,
+                        enabled=lambda _r: True,
+                        requires_approval=False,
+                        effect=ToolEffect.READ,
+                        recovery=RecoveryPolicy.IDEMPOTENT,
+                    ),
+                )
+                return [w_ws], {}
+
+            async with sessions.begin() as db:
+                run1 = await create_run(
+                    db,
+                    1,
+                    input_text="请帮我核对并总结配置项",
+                    agent_id=1,
+                    session_id="s-multi",
+                    thread_id="t-multi",
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=1024,
+                )
+            r1 = await execute_text_run(
+                sessions,
+                run1.id,
+                MultiBeatMidStreamFailModel(responses=[]),
+                settings.run.checkpoint_sqlite_path,
+                resolve_tools=resolve_tools,
+                settings=settings,
+            )
+            assert r1.state == RunState.FAILED
+
+            async with sessions.begin() as db:
+                run2 = await create_run(
+                    db,
+                    1,
+                    input_text="继续",
+                    agent_id=1,
+                    session_id="s-multi",
+                    thread_id="t-multi",
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=1024,
+                )
+            r2 = await execute_text_run(
+                sessions,
+                run2.id,
+                ScriptedChatModel(responses=[AIMessage(content="unused")], fail_on_call=1),
+                settings.run.checkpoint_sqlite_path,
+                resolve_tools=resolve_tools,
+                settings=settings,
+            )
+            assert r2.state == RunState.FAILED and r2.tool_call_count == 0
+
+            async with sessions.begin() as db:
+                run3 = await create_run(
+                    db,
+                    1,
+                    input_text="继续",
+                    agent_id=1,
+                    session_id="s-multi",
+                    thread_id="t-multi",
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=1024,
+                )
+            model_ok = ScriptedChatModel(responses=[AIMessage(content="第二项存在超时风险，已补齐结论。")])
+            r3 = await execute_text_run(
+                sessions,
+                run3.id,
+                model_ok,
+                settings.run.checkpoint_sqlite_path,
+                resolve_tools=resolve_tools,
+                settings=settings,
+            )
+            assert r3.state == RunState.COMPLETED
+            seen = model_ok.seen_messages[0]
+            beat1_ais = [m for m in seen if isinstance(m, AIMessage) and m.tool_calls]
+            assert len(beat1_ais) == 1
+            assert "我先调用工具核对配置。" in str(beat1_ais[0].content)
+            assert any(isinstance(m, ToolMessage) and m.tool_call_id == "tc-check-1" for m in seen)
+            healed_r1 = [m for m in seen if isinstance(m, AIMessage) and getattr(m, "id", None) == f"healed:{run1.id}:assistant"]
+            assert len(healed_r1) == 1
+            assert "配置核对完毕：第一项正常，第二项存在" in str(healed_r1[0].content)
+            assert "我先调用工具核对配置。" not in str(healed_r1[0].content)
+            healed_r2 = [m for m in seen if isinstance(m, AIMessage) and getattr(m, "id", None) == f"healed:{run2.id}:assistant"]
+            assert len(healed_r2) == 1
+            assert "在生成回复前中断" in str(healed_r2[0].content)
+            human_texts = [str(m.content) for m in seen if isinstance(m, HumanMessage)]
+            assert human_texts == ["请帮我核对并总结配置项", "继续", "继续"]
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_execution_timeout_mid_stream_flushes_partial_text_for_continue(tmp_path: Path) -> None:
+    from langchain_core.messages import AIMessageChunk
+    from langchain_core.outputs import ChatGenerationChunk
+
+    db_path = tmp_path / "timeout-stream.db"
+    settings = _make_settings(tmp_path)
+
+    class HangingStreamModel(FakeMessagesListChatModel):
+        def bind_tools(self, tools, *, tool_choice=None, **kwargs):
+            return self
+
+        async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+            yield ChatGenerationChunk(message=AIMessageChunk(id="timeout-msg", content="已输出的前半段结论"))
+            await asyncio.Event().wait()
+
+    async def scenario() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as conn:
+            await conn.run_sync(CustomBaseModel.metadata.create_all)
+        try:
+            async with sessions.begin() as db:
+                db.add(Admin(id=1, username="tester", password="x", role="admin"))
+                db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
+                db.add(AgentSession(id="s-to", owner_id=1, agent_id=1, thread_id="t-to", title="timeout"))
+                run1 = await create_run(
+                    db,
+                    1,
+                    input_text="请分析季度营收波动",
+                    agent_id=1,
+                    session_id="s-to",
+                    thread_id="t-to",
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=1024,
+                )
+            r1 = await execute_text_run(
+                sessions,
+                run1.id,
+                HangingStreamModel(responses=[]),
+                settings.run.checkpoint_sqlite_path,
+                timeout_seconds=0.35,
+                lease_seconds=2,
+                poll_seconds=0.05,
+                settings=settings,
+            )
+            assert r1.state == RunState.TIMED_OUT
+
+            async with sessions.begin() as db:
+                run2 = await create_run(
+                    db,
+                    1,
+                    input_text="继续",
+                    agent_id=1,
+                    session_id="s-to",
+                    thread_id="t-to",
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=1024,
+                )
+            model_ok = ScriptedChatModel(responses=[AIMessage(content="后半段结论如下")])
+            r2 = await execute_text_run(
+                sessions,
+                run2.id,
+                model_ok,
+                settings.run.checkpoint_sqlite_path,
+                settings=settings,
+            )
+            assert r2.state == RunState.COMPLETED
+            seen = model_ok.seen_messages[0]
+            seen_text = "\n".join(str(m.content) for m in seen)
+            assert "请分析季度营收波动" in seen_text
+            assert "已输出的前半段结论" in seen_text
+            assert "紧接上文未完成处自然续写" in seen_text
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())

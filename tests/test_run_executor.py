@@ -57,6 +57,7 @@ from app.services.artifacts.store import prune_artifacts, save_upload
 from tests.artifact_fixtures import StaticCodeSandbox, build_docx_bytes, build_pdf_bytes, build_pptx_bytes, build_xlsx_bytes
 from app.services.artifacts.message_attachments import load_message_artifacts
 from app.services.worker.dispatcher import dispatch_next_run, dispatch_run
+from app.services.worker.monitor import watch_run
 from app.core.enums.run import InterruptKind
 from app.services.harness.engine import execute_text_run
 from app.services.runs.interrupts import extract_graph_interrupt, resolve_interrupt
@@ -2178,6 +2179,7 @@ def test_cancelled_turn_keeps_original_question_for_followup(
                         checkpoint,
                         lease_seconds=2,
                         poll_seconds=0.05,
+                        lease_watcher=watch_run,
                     ),
                 )
                 await asyncio.wait_for(SlowModel.started.wait(), timeout=5)
@@ -2187,7 +2189,7 @@ def test_cancelled_turn_keeps_original_question_for_followup(
                 assert cancelled.state == RunState.CANCELLED
             if failure_after_cancel:
                 async with sessions.begin() as db:
-                    broken = await create_run(db, 1, thread_id=thread_start.thread_id, input_text="不应保留的失败问题")
+                    broken = await create_run(db, 1, thread_id=thread_start.thread_id, input_text="随后模型报错的追问")
                 failed = await execute_text_run(sessions, broken.id, FailingModel(responses=[]), checkpoint)
                 assert failed.state == RunState.FAILED
             for index in range(2):
@@ -2206,7 +2208,11 @@ def test_cancelled_turn_keeps_original_question_for_followup(
                 human_texts = [message.content for message in captured if message.type == "human"]
                 assert human_texts.count(original_question) == 1, f"取消后原提问丢失或重复，下一轮收到：{human_texts}"
                 assert human_texts[-1] == ("继续" if index == 0 else "再补充说明")
-                assert "不应保留的失败问题" not in human_texts
+                if failure_after_cancel:
+                    assert human_texts.count("随后模型报错的追问") == 1
+                    assert any("在生成回复前中断" in str(message.content) for message in captured if message.type == "ai")
+                else:
+                    assert "随后模型报错的追问" not in human_texts
                 assert sum("本轮由用户主动取消" in str(message.content) for message in captured) == cancellations
                 if previous_success:
                     assert "之前的已完成问题" in human_texts
