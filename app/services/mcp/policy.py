@@ -94,7 +94,7 @@ def script_tool_callability(
         return blocked(ToolBlockReason.VERSION_UNAVAILABLE, "执行版本不可用", "刷新并选择已发布版本")
     if not version.verified:
         return blocked(ToolBlockReason.UNVERIFIED, "工具尚未完成验证", "请所有者先完成试运行")
-    if tool.kind == ToolKind.SCRIPT and re.fullmatch(r"sha256:[a-f0-9]{64}", version.environment_image or "") is None:
+    if tool.kind == ToolKind.SCRIPT and not (version.environment_image or "").strip():
         return blocked(ToolBlockReason.ENVIRONMENT_NOT_READY, "脚本运行镜像尚未固定", "请所有者准备并试运行新版本")
     if tool.kind == ToolKind.SCRIPT and version.requirements and version.environment_state != ToolEnvironmentState.READY:
         return blocked(ToolBlockReason.ENVIRONMENT_NOT_READY, "脚本依赖环境未就绪", "查看依赖准备进度或重试")

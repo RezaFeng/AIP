@@ -41,7 +41,7 @@ import app.services.skills.packages as packages
 import app.services.skills.reports as skill_reports
 import app.services.artifacts.message_attachments as message_attachments
 import app.services.runtime.worker_tools as worker_tools
-from app.services.tools.code_sandbox import CodeOutputFile
+from app.services.tools.sandbox_provider import SandboxOutputFile
 from app.api.v1 import artifacts as artifact_api
 from app.services.skills.package_runtime import load_run_skill_files
 from app.services.runtime.executor import execute_text_run
@@ -628,14 +628,14 @@ def test_template_review_http_worker_download_chain(tmp_path: Path, monkeypatch:
                 )
                 monkeypatch.setattr(code_execution_tool_module, "artifact_root", lambda: root)
                 generic_sandbox = StaticCodeSandbox(
-                    [[CodeOutputFile(filename="普通报告.docx", content=build_docx_bytes("没有使用固定模板"))]],
+                    [[SandboxOutputFile(filename="普通报告.docx", content=build_docx_bytes("没有使用固定模板"))]],
                 )
                 failed = await execute_text_run(
                     sessions,
                     run2,
                     checkpoint_path=tmp_path / "checkpoints.db",
                     model=generic,
-                    resolve_tools=make_worker_tool_resolver(sessions, code_sandbox_backend=generic_sandbox),
+                    resolve_tools=make_worker_tool_resolver(sessions, sandbox_manager=generic_sandbox.manager()),
                     lease_seconds=10,
                     poll_seconds=0.2,
                 )

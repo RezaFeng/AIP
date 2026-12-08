@@ -109,23 +109,29 @@ def build_pptx_bytes(slides: Sequence[dict[str, Any]]) -> bytes:
     return buf.getvalue()
 
 
-class StaticCodeSandbox:
-    """按队列或固定输出响应的测试用异步代码沙箱后端。"""
+class _StaticSandboxInstance:
+    def __init__(self, provider: "StaticCodeSandbox", sandbox_id: str) -> None:
+        self._provider = provider
+        self.sandbox_id = sandbox_id
+        self.context_id: str | None = f"ctx-{sandbox_id}"
+        self.files: dict[str, bytes] = {}
+        self.outputs: dict[str, bytes] = {}
 
-    def __init__(self, responses: Sequence[Any]) -> None:
-        self._responses = list(responses)
-        self.calls: list[tuple[str, list[Any]]] = []
+    async def exec_python(self, code: str, *, timeout_seconds: int):
+        from app.services.tools.sandbox_provider import SandboxExecResult, SandboxOutputFile
 
-    async def execute(self, code: str, *, input_files: Sequence[Any], timeout_seconds: int) -> Any:
-        from app.services.tools.code_sandbox import CodeExecutionResult
-
-        self.calls.append((code, list(input_files)))
-        item = self._responses.pop(0) if len(self._responses) > 1 else self._responses[0]
+        input_files = [
+            SandboxOutputFile(filename=path.removeprefix("inputs/"), content=raw)
+            for path, raw in sorted(self.files.items())
+            if path.startswith("inputs/")
+        ]
+        self._provider.calls.append((code, input_files))
+        item = self._provider._responses.pop(0) if len(self._provider._responses) > 1 else self._provider._responses[0]
         if callable(item):
-            item = item(code, list(input_files))
-        if isinstance(item, CodeExecutionResult):
+            item = item(code, input_files)
+        if isinstance(item, SandboxExecResult):
             return item
-        return CodeExecutionResult(
+        return SandboxExecResult(
             exit_code=0,
             stdout="ok\n",
             stderr="",
@@ -134,3 +140,84 @@ class StaticCodeSandbox:
             duration_ms=10,
             output_files=list(item),
         )
+
+    async def exec_bash(self, command: str, *, cwd: str = "/workspace", timeout_seconds: int, env=None):
+        from app.services.tools.sandbox_provider import SandboxExecResult
+
+        return SandboxExecResult(
+            exit_code=0,
+            stdout="",
+            stderr="",
+            stdout_truncated=False,
+            stderr_truncated=False,
+            duration_ms=5,
+            output_files=[],
+        )
+
+    async def write_file(self, rel_path: str, data: bytes, *, append: bool = False) -> int:
+        if append and rel_path in self.files:
+            self.files[rel_path] = self.files[rel_path] + data
+        else:
+            self.files[rel_path] = data
+        return len(self.files[rel_path])
+
+    async def read_file(self, rel_path: str) -> bytes:
+        if rel_path not in self.files:
+            raise FileNotFoundError(rel_path)
+        return self.files[rel_path]
+
+    async def read_output_file(self, filename: str) -> bytes:
+        if filename not in self.outputs:
+            raise FileNotFoundError(filename)
+        return self.outputs[filename]
+
+    async def list_files(self, *, include_inputs: bool = True):
+        from app.services.tools.sandbox_provider import SandboxFileEntry
+
+        return [
+            SandboxFileEntry(path=p, byte_size=len(raw))
+            for p, raw in sorted(self.files.items())
+            if include_inputs or not p.startswith("inputs/")
+        ]
+
+    async def export_workspace_tar(self) -> bytes:
+        return b""
+
+    async def import_workspace_tar(self, archive: bytes) -> None:
+        return None
+
+    async def renew(self, ttl_seconds: int) -> None:
+        return None
+
+    async def destroy(self) -> None:
+        self._provider._instances.pop(self.sandbox_id, None)
+
+
+class StaticCodeSandbox:
+    provider_name = "static-test"
+
+    def __init__(self, responses: Sequence[Any]) -> None:
+        self._responses = list(responses)
+        self.calls: list[tuple[str, list[Any]]] = []
+        self._instances: dict[str, _StaticSandboxInstance] = {}
+        self._counter = 0
+
+    async def create_session_sandbox(self, *, scope_key: str, ttl_seconds: int) -> _StaticSandboxInstance:
+        self._counter += 1
+        inst = _StaticSandboxInstance(self, f"static-{self._counter}")
+        self._instances[inst.sandbox_id] = inst
+        return inst
+
+    async def connect_session_sandbox(self, sandbox_id: str, *, context_id: str | None) -> _StaticSandboxInstance | None:
+        return self._instances.get(sandbox_id)
+
+    async def run_ephemeral_command(self, **kwargs):
+        return 0, b"{}", b""
+
+    async def aclose(self) -> None:
+        self._instances.clear()
+
+    def manager(self, settings=None):
+        from app.services.tools.sandbox_sessions import SandboxSessionManager
+
+        return SandboxSessionManager(provider=self, settings=settings)

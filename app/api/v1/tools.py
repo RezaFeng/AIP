@@ -25,6 +25,7 @@ from app.services.tools.builtin_catalog import list_builtin_tools
 from app.services.tools.definitions import model_tool_name, tool_display_name, validate_tool_definition, version_fields
 from app.services.tools.environments import environment_output, initial_environment_fields, pin_script_image, require_script_environment
 from app.services.tools.execution import ToolCapacityError, tool_execution_slot
+from app.services.tools.sandbox_sessions import resolve_default_sandbox_provider
 from app.services.tools.script_sandbox import SandboxConfigurationError, SandboxExecutionError, run_script
 from app.services.tools.user_tools import cancel_tool_runs
 
@@ -290,18 +291,31 @@ async def test_tool(tool_id: int, body: ToolTestIn, actor: Admin = Depends(get_c
         raise CustomException(status_code=409, custom_code=10005, detail="依赖环境尚未准备成功，请查看进度或重试")
     try:
         config = get_config()
-        sandbox_settings = config.to_script_sandbox_settings()
+        app_settings = config.to_app_settings()
+        sandbox_settings = app_settings.script_sandbox
         Draft202012Validator(version.input_schema).validate(body.arguments)
         await pin_script_image(db, version, settings=sandbox_settings)
         environment = await require_script_environment(version, settings=sandbox_settings)
         options = {"environment": environment} if environment is not None else {}
         sessions = async_sessionmaker(db.bind, expire_on_commit=False)
         timeout = sandbox_settings.test_timeout_seconds
-        async with tool_execution_slot(sessions, actor.id, None, ToolLeaseKind.CALL, timeout, settings=config.to_run_runtime_settings()):
-            result = await asyncio.wait_for(
-                run_script(version.script_language, version.source_code, body.arguments, timeout, settings=sandbox_settings, **options),
-                timeout=timeout,
-            )
+        provider = resolve_default_sandbox_provider(app_settings)
+        try:
+            async with tool_execution_slot(sessions, actor.id, None, ToolLeaseKind.CALL, timeout, settings=app_settings.run):
+                result = await asyncio.wait_for(
+                    run_script(
+                        version.script_language,
+                        version.source_code,
+                        body.arguments,
+                        timeout,
+                        settings=sandbox_settings,
+                        sandbox_provider=provider,
+                        **options,
+                    ),
+                    timeout=timeout,
+                )
+        finally:
+            await provider.aclose()
     except ToolCapacityError as exc:
         raise CustomException(status_code=429, custom_code=10005, detail=str(exc)) from exc
     except (SandboxConfigurationError, SandboxExecutionError) as exc:

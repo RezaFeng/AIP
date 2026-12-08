@@ -491,10 +491,7 @@ def test_mcp_discovery_api_rejects_capacity_without_contacting_upstream(tmp_path
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("preparation", [False, True])
-def test_sigkill_host_reclaims_real_container_proxy_network_and_directory(tmp_path, monkeypatch, preparation) -> None:
-    if subprocess.run(["docker", "image", "inspect", get_config().SCRIPT_SANDBOX_IMAGE], capture_output=True).returncode:
-        pytest.skip("需要已准备的沙箱镜像")
+def test_sigkill_host_reclaims_marked_workspace_directory(tmp_path, monkeypatch) -> None:
     root = tmp_path / "kill-environments"
     sandbox = ScriptSandboxSettings(
         dependency_storage_dir=str(root),
@@ -505,10 +502,7 @@ def test_sigkill_host_reclaims_real_container_proxy_network_and_directory(tmp_pa
     script = """
 import asyncio, os
 from pathlib import Path
-from app.core.config import get_config
 from app.core.settings import ScriptSandboxSettings
-from app.services.tools import script_sandbox
-from app.services.tools.environments import _package_network
 from app.services.tools.resources import managed_workspace, dependency_root
 async def exercise():
     sandbox = ScriptSandboxSettings(
@@ -516,52 +510,28 @@ async def exercise():
         storage_dir=str(Path(os.environ["YPOINT_KILL_ROOT"]) / ".run-private" / "tool-sandbox"),
         storage_min_free_bytes=0,
     )
-    if os.environ["YPOINT_KILL_PREPARATION"] == "1":
-        with managed_workspace(dependency_root(sandbox), "build-", 60, settings=sandbox):
-            async with _package_network(get_config().SCRIPT_SANDBOX_IMAGE, settings=sandbox):
-                print("READY", flush=True)
-                await asyncio.Event().wait()
-    else:
-        await script_sandbox.run_script("python", "import time; time.sleep(60)", {}, 60, settings=sandbox)
+    with managed_workspace(dependency_root(sandbox), "build-", 60, settings=sandbox):
+        print("READY", flush=True)
+        await asyncio.Event().wait()
 asyncio.run(exercise())
 """
     env = {
         **os.environ,
         "SCRIPT_DEPENDENCY_STORAGE_DIR": str(root),
         "YPOINT_KILL_ROOT": str(tmp_path),
-        "YPOINT_KILL_PREPARATION": "1" if preparation else "0",
     }
     process = subprocess.Popen([sys.executable, "-c", script], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    scope = resource_scope(sandbox)
-    filters = ["--filter", "label=y-point.managed=tool", "--filter", f"label=y-point.scope={scope}"]
-
-    def docker(*arguments):
-        return subprocess.check_output(["docker", *arguments, *filters], text=True).split()
 
     async def exercise():
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline:
-            containers = docker("ps", "-q")
-            if containers:
-                break
-            assert process.poll() is None, f"资源宿主提前退出: {process.stderr.read().decode(errors='replace')}"
-            await asyncio.sleep(0.1)
-        else:
-            pytest.fail("未观察到本测试容器启动")
-        if preparation:
-            output = await asyncio.wait_for(asyncio.to_thread(process.stdout.readline), timeout=10)
-            assert output.strip() == b"READY"
+        output = await asyncio.wait_for(asyncio.to_thread(process.stdout.readline), timeout=10)
+        assert output.strip() == b"READY"
         process.kill()
         await asyncio.to_thread(process.wait, timeout=10)
-        assert docker("ps", "-q"), "强杀后应存在待核对的容器"
         now = time.time()
         monkeypatch.setattr("app.services.tools.resources.time.time", lambda: now + 1000)
         async with _database(tmp_path) as sessions:
             result = await prune_tool_resources(sessions, settings=sandbox)
-            assert result["containers"] == 1
-            assert result["networks"] == (1 if preparation else 0)
             assert result["directories"] == 1
-            assert docker("ps", "-aq") == [] and docker("network", "ls", "-q") == []
 
     try:
         asyncio.run(exercise())
@@ -569,10 +539,6 @@ asyncio.run(exercise())
         if process.poll() is None:
             process.kill()
         process.communicate(timeout=10)
-        for identifier in docker("ps", "-aq"):
-            subprocess.run(["docker", "rm", "-f", identifier], capture_output=True)
-        for identifier in docker("network", "ls", "-q"):
-            subprocess.run(["docker", "network", "rm", identifier], capture_output=True)
 
 
 @pytest.mark.parametrize("endpoint", ["https://mcp.example.com/mcp", "http://mcp.example.com:8080/mcp"])

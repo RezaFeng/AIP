@@ -488,3 +488,66 @@ def test_prune_tool_resources_reaps_expired_dir_even_with_active_lease(tmp_path:
             await engine.dispose()
 
     asyncio.run(scenario())
+
+
+def test_opensandbox_connect_distinguishes_missing_vs_transient_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    from opensandbox.exceptions import SandboxApiException
+    from app.services.tools.opensandbox_driver import OpenSandboxProvider
+    from app.services.tools.resources import SandboxExecutionError
+
+    async def scenario() -> None:
+        provider = OpenSandboxProvider(CodeSandboxSettings(service_url="http://127.0.0.1:18090"))
+
+        async def _raise_404(*args, **kwargs):
+            raise SandboxApiException("not found", status_code=404)
+
+        monkeypatch.setattr("app.services.tools.opensandbox_driver.Sandbox.connect", _raise_404)
+        assert await provider.connect_session_sandbox("sbx-gone", context_id=None) is None
+
+        async def _raise_503(*args, **kwargs):
+            raise SandboxApiException("service unavailable", status_code=503)
+
+        monkeypatch.setattr("app.services.tools.opensandbox_driver.Sandbox.connect", _raise_503)
+        with pytest.raises(SandboxExecutionError):
+            await provider.connect_session_sandbox("sbx-blip", context_id=None)
+
+    asyncio.run(scenario())
+
+
+def test_sandbox_manager_caches_run_handle_and_throttles_renew(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        engine, sessions, settings, _art_dir = await _setup_db(tmp_path)
+        provider = _InMemorySandboxProvider()
+        manager = SandboxSessionManager(provider=provider, settings=settings)
+        try:
+            async with sessions.begin() as db:
+                run = await create_run(
+                    db,
+                    1,
+                    input_text="cache test",
+                    agent_id=1,
+                    session_id="s-conv",
+                    thread_id="t-conv",
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=1024,
+                )
+                claimed = await claim_run(db, run.id)
+
+            h1 = await manager.acquire_for_run(sessions, claimed, settings)
+            h2 = await manager.acquire_for_run(sessions, claimed, settings)
+            assert h1 is h2
+            assert len(provider.created_ids) == 1
+            assert provider.instances[h1.instance.sandbox_id].renewed_count == 0
+
+            await manager.close_run(claimed.id)
+            h3 = await manager.acquire_for_run(sessions, claimed, settings)
+            assert h3 is not h1
+            assert h3.instance.sandbox_id == h1.instance.sandbox_id
+            assert provider.instances[h1.instance.sandbox_id].renewed_count == 1
+        finally:
+            await manager.aclose()
+            await engine.dispose()
+
+    asyncio.run(scenario())

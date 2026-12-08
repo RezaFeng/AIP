@@ -30,6 +30,7 @@ from app.services.skills.access import (
     serialize_skill_output,
 )
 from app.services.skills.packages import MAX_PACKAGE_BYTES, MAX_RESOURCE_BYTES
+from app.services.tools.sandbox_sessions import resolve_default_sandbox_provider
 from app.services.skills.publish import (
     create_skill_package,
     import_skill_package,
@@ -184,19 +185,24 @@ async def prepare_script(skill_id: int, body: SkillScriptTestIn, actor: Admin = 
 
 @router.post("/{skill_id}/draft/scripts/test", summary="在隔离沙箱中试运行当前 Skill 草稿脚本")
 async def test_script(skill_id: int, body: SkillScriptTestIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    """只读挂载精确包资源，参数验证、并发名额和执行上限沿用 Tool 治理。"""
     config = get_config()
-    data = await test_draft_script(
-        db,
-        skill_id,
-        actor.id,
-        body.expected_revision,
-        body.path,
-        body.arguments,
-        settings=config.to_script_sandbox_settings(),
-        run_settings=config.to_run_runtime_settings(),
-        artifact_settings=config.to_artifact_settings(),
-    )
+    app_settings = config.to_app_settings()
+    provider = resolve_default_sandbox_provider(app_settings)
+    try:
+        data = await test_draft_script(
+            db,
+            skill_id,
+            actor.id,
+            body.expected_revision,
+            body.path,
+            body.arguments,
+            settings=app_settings.script_sandbox,
+            run_settings=app_settings.run,
+            artifact_settings=app_settings.artifact,
+            sandbox_provider=provider,
+        )
+    finally:
+        await provider.aclose()
     return api_response(data=data, datetime_format=False)
 
 

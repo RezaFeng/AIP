@@ -31,28 +31,30 @@ from app.models.run import RunArtifactRead
 from app.services.artifacts.store import artifact_root, storage_path
 from app.services.tools.builtin_catalog import list_builtin_tools
 from app.services.tools.code_execution import code_execution_tool
-from app.services.tools.code_sandbox import CodeExecutionResult, CodeInputFile, CodeOutputFile, DockerCodeSandbox
 from app.services.runtime.executor import execute_text_run
 from app.services.runtime.manager import append_tool_event, claim_run, complete_run, create_run, fail_run, reserve_tool_call
 from app.services.runtime.recovery import can_rewind_failed_run
 from app.services.tools.registry import ToolContext
+from app.services.tools.sandbox_provider import SandboxExecResult, SandboxOutputFile
 from app.services.runtime.worker_tools import CodeExecutionToolSource, make_worker_tool_resolver
+from tests.artifact_fixtures import StaticCodeSandbox
 from tests.test_ag_ui import environment
 from tests.test_run_executor import ScriptedModel
 
 
 @dataclass
 class RecordingSandboxBackend:
-    """捕获传入沙箱的代码与 /input 文件并返回预设结果，不启动容器。"""
-
-    next_result: CodeExecutionResult
+    next_result: SandboxExecResult
     seen_codes: list[str]
-    seen_inputs: list[list[CodeInputFile]]
+    seen_inputs: list[list[SandboxOutputFile]]
 
-    async def execute(self, code: str, *, input_files, timeout_seconds: int) -> CodeExecutionResult:
-        self.seen_codes.append(code)
-        self.seen_inputs.append(list(input_files))
-        return self.next_result
+    def manager(self, settings=None):
+        def _handler(code: str, inputs):
+            self.seen_codes.append(code)
+            self.seen_inputs.append(list(inputs))
+            return self.next_result
+
+        return StaticCodeSandbox([_handler]).manager(settings=settings)
 
 
 def test_builtin_capabilities_agent_crud_and_catalog_migration(tmp_path: Path) -> None:
@@ -198,16 +200,16 @@ def test_code_execution_source_gating_and_run_snapshot(tmp_path: Path, monkeypat
                     await claim_run(db, item.id)
 
             backend = RecordingSandboxBackend(
-                next_result=CodeExecutionResult(exit_code=0, stdout="", stderr="", stdout_truncated=False, stderr_truncated=False, duration_ms=10, output_files=[]),
+                next_result=SandboxExecResult(exit_code=0, stdout="", stderr="", stdout_truncated=False, stderr_truncated=False, duration_ms=10, output_files=[]),
                 seen_codes=[],
                 seen_inputs=[],
             )
-            resolver = make_worker_tool_resolver(sessions, sources=(CodeExecutionToolSource(),), code_sandbox_backend=backend)
+            resolver = make_worker_tool_resolver(sessions, sources=(CodeExecutionToolSource(),), sandbox_manager=backend.manager())
             async with sessions() as db:
                 tools_ok, approvals_ok = await resolver(db, enabled_run)
                 tools_off, _ = await resolver(db, disabled_run)
                 tools_text, _ = await resolver(db, text_model_run)
-                assert [t.name for t in tools_ok] == ["execute_python"]
+                assert [t.name for t in tools_ok] == ["execute_python", "execute_bash"]
                 assert approvals_ok == {}
                 assert tools_off == []
                 assert tools_text == []
@@ -215,7 +217,7 @@ def test_code_execution_source_gating_and_run_snapshot(tmp_path: Path, monkeypat
                 disabled_resolver = make_worker_tool_resolver(
                     sessions,
                     sources=(CodeExecutionToolSource(),),
-                    code_sandbox_backend=backend,
+                    sandbox_manager=backend.manager(),
                     settings=AppSettings(code_sandbox=CodeSandboxSettings(enabled=False)),
                 )
                 assert await disabled_resolver(db, enabled_run) == ([], {})
@@ -356,20 +358,21 @@ def test_execute_python_mounts_inputs_stages_and_overwrites_pending_outputs(tmp_
                 claimed = await claim_run(db, current_run.id)
 
             backend = RecordingSandboxBackend(
-                next_result=CodeExecutionResult(
+                next_result=SandboxExecResult(
                     exit_code=0,
                     stdout="v1 ok\n",
                     stderr="",
                     stdout_truncated=False,
                     stderr_truncated=False,
                     duration_ms=42,
-                    output_files=[CodeOutputFile(filename="report.md", content=b"# Draft 1\n")],
+                    output_files=[SandboxOutputFile(filename="report.md", content=b"# Draft 1\n")],
                 ),
                 seen_codes=[],
                 seen_inputs=[],
             )
-            ctx = ToolContext(sessions, claimed.id, 1, claimed.lease_token, settings=AppSettings(artifact=artifact_settings))
-            tool_fn = code_execution_tool(ctx, backend=backend)
+            app_settings = AppSettings(artifact=artifact_settings)
+            ctx = ToolContext(sessions, claimed.id, 1, claimed.lease_token, settings=app_settings)
+            tool_fn = code_execution_tool(ctx, sandbox_manager=backend.manager(settings=app_settings))
 
             with pytest.raises(ToolException):
                 await tool_fn.coroutine(code="print(1)", input_artifact_ids=[other_art.id])
@@ -383,14 +386,14 @@ def test_execute_python_mounts_inputs_stages_and_overwrites_pending_outputs(tmp_
             assert "notes.md" in mounted_names
             assert not any(".." in name for name in mounted_names)
 
-            backend.next_result = CodeExecutionResult(
+            backend.next_result = SandboxExecResult(
                 exit_code=0,
                 stdout="v2 ok\n",
                 stderr="",
                 stdout_truncated=False,
                 stderr_truncated=False,
                 duration_ms=25,
-                output_files=[CodeOutputFile(filename="report.md", content=b"# Final Report v2\n")],
+                output_files=[SandboxOutputFile(filename="report.md", content=b"# Final Report v2\n")],
             )
             res2 = json.loads(await tool_fn.coroutine(code="print('v2')"))
             assert len(res2["artifacts"]) == 1
@@ -404,7 +407,7 @@ def test_execute_python_mounts_inputs_stages_and_overwrites_pending_outputs(tmp_
                 reads = (await db.scalars(select(RunArtifactRead).where(RunArtifactRead.run_id == claimed.id))).all()
                 assert any(r.source_artifact_id == history_art.id for r in reads)
 
-            backend.next_result = CodeExecutionResult(
+            backend.next_result = SandboxExecResult(
                 exit_code=1,
                 stdout="",
                 stderr="ZeroDivisionError: division by zero\n",
@@ -486,136 +489,3 @@ def test_delivery_enforcement_and_rewind_safety_with_execute_python(tmp_path: Pa
                 assert await can_rewind_failed_run(db, failed_staged) is False
 
     asyncio.run(exercise())
-
-
-def test_real_docker_code_sandbox_generates_soe_chinese_artifacts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """真实 Docker 沙箱挂载输入并生成含国企常见中文字体的 PNG/XLSX/DOCX/PPTX/PDF 产物。"""
-    image = get_config().CODE_SANDBOX_IMAGE
-    inspect = subprocess.run(["docker", "image", "inspect", image], capture_output=True)
-    if inspect.returncode != 0:
-        pytest.skip(f"沙箱镜像 {image} 尚未构建")
-    sandbox_dir = tmp_path / "code-sandbox"
-    sandbox_dir.mkdir(mode=0o755)
-    dep_dir = tmp_path / "tool-dependencies"
-    dep_dir.mkdir(mode=0o700)
-
-    script = """
-import pathlib
-import matplotlib.pyplot as plt
-import pandas as pd
-import openpyxl
-from docx import Document
-from pptx import Presentation
-from reportlab.lib.pagesizes import A4
-from reportlab.pdfgen import canvas
-import soe_fonts
-
-df = pd.read_csv('/input/metrics.csv')
-total = int(df['数值'].sum())
-print('TOTAL:', total)
-
-fig, ax = plt.subplots()
-ax.bar(df['项目'], df['数值'])
-ax.set_title('国企季度统计分析图')
-fig.savefig('/output/chart.png')
-
-wb = openpyxl.Workbook()
-ws = wb.active
-ws.title = '统计汇总'
-ws.append(['项目', '数值'])
-for _, row in df.iterrows():
-    ws.append([row['项目'], int(row['数值'])])
-ws.append(['合计', '=SUM(B2:B3)'])
-wb.save('/output/report.xlsx')
-
-doc = Document()
-doc.add_heading('季度工作报告', level=1)
-doc.add_paragraph(f'累计数值：{total}')
-doc.save('/output/report.docx')
-
-prs = Presentation()
-slide = prs.slides.add_slide(prs.slide_layouts[0])
-slide.shapes.title.text = '汇报材料'
-prs.save('/output/report.pptx')
-
-registered = soe_fonts.register_reportlab_fonts()
-assert registered, 'missing registered SOE fonts'
-c = canvas.Canvas('/output/report.pdf', pagesize=A4)
-font_name = 'FangSong' if 'FangSong' in registered else registered[0]
-c.setFont(font_name, 14)
-c.drawString(72, 760, '关于印发季度数据分析报告的通知（国企红头标准字体测试）')
-c.save()
-"""
-
-    async def exercise() -> None:
-        backend = DockerCodeSandbox(
-            CodeSandboxSettings(
-                image=image,
-                storage_dir=str(sandbox_dir),
-                dependency_storage_dir=str(dep_dir),
-            ),
-        )
-        result = await backend.execute(
-            script,
-            input_files=[CodeInputFile(filename="metrics.csv", content="项目,数值\n营收,100\n利润,45\n".encode("utf-8"))],
-            timeout_seconds=30,
-        )
-        assert result.exit_code == 0, result.stderr
-        assert "TOTAL: 145" in result.stdout
-        assert (dep_dir / ".capacity.lock").is_file()
-        by_name = {item.filename: item.content for item in result.output_files}
-        assert set(by_name) == {"chart.png", "report.xlsx", "report.docx", "report.pptx", "report.pdf"}
-        assert by_name["chart.png"].startswith(b"\x89PNG\r\n\x1a\n")
-        assert by_name["report.pdf"].startswith(b"%PDF-")
-
-    asyncio.run(exercise())
-
-
-def test_docker_code_sandbox_uses_configured_dependency_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """DockerCodeSandbox 的工作目录锁与资源标签必须遵循注入的 dependency_storage_dir，避免写只读根文件系统。"""
-    import app.services.tools.code_sandbox as code_sandbox_module
-
-    sandbox_dir = tmp_path / "sandbox"
-    dep_dir = tmp_path / "deps"
-    seen_commands: list[tuple[str, ...]] = []
-
-    class FakeProcess:
-        def __init__(self) -> None:
-            self.returncode = 0
-            self.stdout = asyncio.StreamReader()
-            self.stderr = asyncio.StreamReader()
-            self.stdout.feed_data(b"ok\n")
-            self.stdout.feed_eof()
-            self.stderr.feed_eof()
-
-        async def wait(self) -> int:
-            return 0
-
-        def kill(self) -> None:
-            pass
-
-    async def fake_exec(*args: str, **_kwargs):
-        seen_commands.append(args)
-        return FakeProcess()
-
-    async def fake_remove(_name: str) -> None:
-        return None
-
-    monkeypatch.setattr(code_sandbox_module.asyncio, "create_subprocess_exec", fake_exec)
-    monkeypatch.setattr(code_sandbox_module, "remove_container", fake_remove)
-
-    async def exercise() -> None:
-        backend = DockerCodeSandbox(
-            CodeSandboxSettings(
-                storage_dir=str(sandbox_dir),
-                dependency_storage_dir=str(dep_dir),
-            ),
-        )
-        result = await backend.execute("print('ok')", input_files=[], timeout_seconds=10)
-        assert result.exit_code == 0
-        assert (dep_dir / ".capacity.lock").is_file()
-
-    asyncio.run(exercise())
-    assert seen_commands
-    expected_scope = hashlib.sha256(str(dep_dir.resolve()).encode()).hexdigest()[:24]
-    assert f"y-point.scope={expected_scope}" in seen_commands[0]

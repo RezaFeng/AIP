@@ -33,21 +33,17 @@ from app.services.runtime.context_engine import (
 from app.services.runtime.execution_context import RunAuthorizationSnapshot, RunBudgets, RunContext
 from app.services.runtime.manager import claim_run, create_run
 from app.services.runtime.tool_pipeline import HarnessToolPipeline
-from app.services.sessions.files import delete_session_file_tool, write_session_file_tool
+from app.services.sessions.files import delete_session_file_tool, publish_workspace_file_tool
 from app.services.sessions.workspace_fs import (
     list_workspace_files_tool,
     read_workspace_file_tool,
-    resolve_run_workspace_dir,
     write_workspace_file_tool,
 )
 from app.services.tools.code_execution import code_execution_tool
-from app.services.tools.code_sandbox import (
-    CodeExecutionResult,
-    DockerCodeSandbox,
-    StatefulWorkspaceSandbox,
-    sandbox_user_spec,
-)
 from app.services.tools.registry import ToolContext, ToolSpec
+from app.services.tools.sandbox_provider import SandboxExecResult
+from app.services.tools.sandbox_sessions import SandboxSessionManager
+from tests.artifact_fixtures import StaticCodeSandbox
 
 
 async def _setup_active_run(tmp_path: Path):
@@ -85,6 +81,7 @@ async def _setup_active_run(tmp_path: Path):
     settings = AppSettings(
         artifact=ArtifactStorageSettings(storage_dir=str(artifact_dir)),
         code_sandbox=CodeSandboxSettings(
+            backend="bwrap",
             storage_dir=str(sandbox_dir),
             dependency_storage_dir=str(dep_dir),
         ),
@@ -154,20 +151,20 @@ def test_no_per_run_deliverable_cap_upload_limit_preserved_and_delete_pending(tm
 
     async def scenario() -> None:
         engine, sessions, claimed, ctx, settings = await _setup_active_run(tmp_path)
+        manager = SandboxSessionManager(settings=settings)
         try:
-            writer = write_session_file_tool(ctx)
+            ws_writer = write_workspace_file_tool(ctx, sandbox_manager=manager)
+            publisher = publish_workspace_file_tool(ctx, sandbox_manager=manager)
             deleter = delete_session_file_tool(ctx)
 
             for idx in range(25):
-                batch_item = json.loads(await writer.ainvoke({"filename": f"chapter_{idx}.md", "content": f"# 第 {idx} 章\n正文"}))
+                await ws_writer.ainvoke({"path": f"chapter_{idx}.md", "content": f"# 第 {idx} 章\n正文"})
+                batch_item = json.loads(await publisher.ainvoke({"path": f"chapter_{idx}.md"}))
                 assert batch_item["filename"] == f"chapter_{idx}.md"
 
-            created = json.loads(await writer.ainvoke({"filename": "summary.md", "content": "# 交付\n正文"}))
+            await ws_writer.ainvoke({"path": "summary.md", "content": "# 交付\n正文"})
+            created = json.loads(await publisher.ainvoke({"path": "summary.md"}))
             artifact_id = created["artifact_id"]
-
-            async with sessions() as db:
-                ws_dir = await resolve_run_workspace_dir(db, claimed, settings)
-            assert (ws_dir / "summary.md").read_text(encoding="utf-8") == "# 交付\n正文"
 
             deleted = json.loads(await deleter.ainvoke({"artifact_id": artifact_id}))
             assert deleted["deleted"] is True
@@ -177,9 +174,11 @@ def test_no_per_run_deliverable_cap_upload_limit_preserved_and_delete_pending(tm
                 remaining = await db.get(Artifact, artifact_id)
                 assert remaining is None
 
-            recreated = json.loads(await writer.ainvoke({"filename": "summary.md", "content": "# 重写"}))
+            await ws_writer.ainvoke({"path": "summary.md", "content": "# 重写"})
+            recreated = json.loads(await publisher.ainvoke({"path": "summary.md"}))
             assert recreated["artifact_id"] != artifact_id
         finally:
+            await manager.aclose()
             await engine.dispose()
 
     asyncio.run(scenario())
@@ -189,26 +188,26 @@ def test_code_execution_publish_files_and_workspace_changed_files(tmp_path: Path
     async def scenario() -> None:
         engine, sessions, claimed, ctx, settings = await _setup_active_run(tmp_path)
         try:
-            class FakeStatefulSandbox:
-                def __init__(self) -> None:
-                    self.calls: list[tuple[str, Path]] = []
-                    self.closed: list[str] = []
+            buf = io.BytesIO()
+            Image.new("RGB", (4, 4), color=(30, 80, 140)).save(buf, format="PNG")
+            chart_png = buf.getvalue()
 
-                async def execute_in_workspace(
-                    self,
-                    code: str,
-                    *,
-                    run_id: str,
-                    workspace_dir: Path,
-                    timeout_seconds: int,
-                ) -> CodeExecutionResult:
-                    self.calls.append((run_id, workspace_dir))
-                    figs = workspace_dir / "figs"
-                    figs.mkdir(parents=True, exist_ok=True)
-                    buf = io.BytesIO()
-                    Image.new("RGB", (4, 4), color=(30, 80, 140)).save(buf, format="PNG")
-                    (figs / "chart.png").write_bytes(buf.getvalue())
-                    return CodeExecutionResult(
+            class FakeProvider(StaticCodeSandbox):
+                async def create_session_sandbox(self, *, scope_key: str, ttl_seconds: int):
+                    inst = await super().create_session_sandbox(scope_key=scope_key, ttl_seconds=ttl_seconds)
+                    orig_exec = inst.exec_python
+
+                    async def _exec(code: str, *, timeout_seconds: int):
+                        if "make_chart" in code:
+                            await inst.write_file("figs/chart.png", chart_png)
+                        return await orig_exec(code, timeout_seconds=timeout_seconds)
+
+                    inst.exec_python = _exec
+                    return inst
+
+            provider = FakeProvider(
+                [
+                    SandboxExecResult(
                         exit_code=0,
                         stdout="generated chart",
                         stderr="",
@@ -216,15 +215,11 @@ def test_code_execution_publish_files_and_workspace_changed_files(tmp_path: Path
                         stderr_truncated=False,
                         duration_ms=25,
                         output_files=[],
-                    )
-
-                async def close_run(self, run_id: str) -> None:
-                    self.closed.append(run_id)
-
-            backend = FakeStatefulSandbox()
-            assert isinstance(backend, StatefulWorkspaceSandbox)
-
-            tool_fn = code_execution_tool(ctx, backend=backend)
+                    ),
+                ]
+            )
+            manager = provider.manager(settings=settings)
+            tool_fn = code_execution_tool(ctx, sandbox_manager=manager)
             res = json.loads(await tool_fn.ainvoke({"code": "make_chart()"}))
             assert res["exit_code"] == 0
             assert "figs/chart.png" in res["workspace_changed_files"]
@@ -236,82 +231,6 @@ def test_code_execution_publish_files_and_workspace_changed_files(tmp_path: Path
             assert res2["artifacts"][0]["filename"] == "chart.png"
         finally:
             await engine.dispose()
-
-    asyncio.run(scenario())
-
-
-def test_real_docker_warm_stateful_kernel_and_uid_parity(tmp_path: Path) -> None:
-    image = get_config().CODE_SANDBOX_IMAGE
-    inspect = subprocess.run(["docker", "image", "inspect", image], capture_output=True)
-    if inspect.returncode != 0:
-        pytest.skip(f"沙箱镜像 {image} 尚未构建")
-
-    expected_user = f"{os.getuid()}:{os.getgid()}" if os.getuid() != 0 else "65534:65534"
-    assert sandbox_user_spec() == expected_user
-
-    sandbox_dir = tmp_path / "code-sandbox"
-    sandbox_dir.mkdir(mode=0o755)
-    dep_dir = tmp_path / "deps"
-    dep_dir.mkdir(mode=0o700)
-    workspace_dir = sandbox_dir / "workspaces" / "u1-session-live"
-    workspace_dir.mkdir(parents=True, mode=0o755)
-    (workspace_dir / "inputs").mkdir(parents=True, mode=0o755)
-
-    async def scenario() -> None:
-        backend = DockerCodeSandbox(
-            CodeSandboxSettings(
-                image=image,
-                storage_dir=str(sandbox_dir),
-                dependency_storage_dir=str(dep_dir),
-            )
-        )
-        run_id = "run-warm-test-1"
-        try:
-            call1 = await backend.execute_in_workspace(
-                (
-                    "import os\n"
-                    "import matplotlib.pyplot as plt\n"
-                    "from docx import Document\n"
-                    "os.makedirs('figs/sub', exist_ok=True)\n"
-                    "fig, ax = plt.subplots()\n"
-                    "ax.plot([1, 2, 3], [2, 4, 6])\n"
-                    "fig.savefig('figs/sub/chart.png')\n"
-                    "plt.close(fig)\n"
-                    "shared_doc_meta = {'title': '持久内核测试', 'sections': 3}\n"
-                    "print('CELL1_OK')\n"
-                ),
-                run_id=run_id,
-                workspace_dir=workspace_dir,
-                timeout_seconds=30,
-            )
-            assert call1.exit_code == 0, call1.stderr
-            assert "CELL1_OK" in call1.stdout
-            assert call1.output_files == []
-            assert (workspace_dir / "figs" / "sub" / "chart.png").is_file()
-
-            t0 = time.perf_counter()
-            call2 = await backend.execute_in_workspace(
-                (
-                    "doc = Document()\n"
-                    "doc.add_heading(shared_doc_meta['title'], level=1)\n"
-                    "doc.add_paragraph(f\"章节数：{shared_doc_meta['sections']}\")\n"
-                    "doc.add_picture('figs/sub/chart.png')\n"
-                    "doc.save('/output/final_report.docx')\n"
-                    "print('CELL2_OK')\n"
-                ),
-                run_id=run_id,
-                workspace_dir=workspace_dir,
-                timeout_seconds=30,
-            )
-            warm_ms = (time.perf_counter() - t0) * 1000
-            assert call2.exit_code == 0, call2.stderr
-            assert "CELL2_OK" in call2.stdout
-            assert warm_ms < 2000
-            assert [item.filename for item in call2.output_files] == ["final_report.docx"]
-            assert len(call2.output_files[0].content) > 5000
-        finally:
-            await backend.close_run(run_id)
-        assert (workspace_dir / "figs" / "sub" / "chart.png").is_file()
 
     asyncio.run(scenario())
 

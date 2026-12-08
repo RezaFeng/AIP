@@ -314,7 +314,7 @@ def build_lead_orchestrator_prompt(
         )
     sections.append(
         "委派规则：单次 delegate_to_agent 可批量并行派发互不依赖的任务；如需分阶段依赖（先查数再复核），可在第一波结果返回后再发起下一波 delegate_to_agent。"
-        "用户要求生成总结文档时，可用 write_session_file 直接生成可下载文件。"
+        "用户要求生成总结文档时，可先写入 /workspace 再用 publish_workspace_file 发布为可下载文件。"
     )
     if roster:
         roster_payload = []

@@ -34,7 +34,6 @@ from app.models.workspace import WorkspaceDispatch
 from app.services.tools.bash_execution import bash_execution_tool
 from app.services.tools.call_timeouts import effective_tool_timeout
 from app.services.tools.code_execution import CODE_EXECUTION_PROMPT_FRAGMENT, code_execution_tool
-from app.services.tools.code_sandbox import CodeSandboxBackend
 from app.services.tools.sandbox_sessions import SandboxSessionManager
 from app.services.knowledge.tool import knowledge_context_tool, knowledge_search_tool
 from app.services.mcp.agent_binding import load_run_mcp_tool, load_run_mcp_tools, mcp_model_tool_name
@@ -51,9 +50,9 @@ from app.services.sessions.approval import is_session_mcp_tool_allowed
 from app.services.sessions.files import (
     delete_session_file_tool,
     list_session_files_tool,
+    publish_workspace_file_tool,
     read_session_file_tool,
     session_files_prompt_fragment,
-    write_session_file_tool,
 )
 from app.services.sessions.workspace_fs import (
     edit_workspace_file_tool,
@@ -78,7 +77,6 @@ from app.services.tools.execution import (
     VerifiedToolSnapshot,
 )
 from app.services.tools.registry import (
-    RunSessionCloseAware,
     ToolCachePolicy,
     ToolCallAuthResult,
     ToolContext,
@@ -370,14 +368,14 @@ class SessionFileToolSource:
                 display_name="读取会话文件",
             ),
             ToolSpec(
-                name="write_session_file",
-                factory=lambda tool_context: write_session_file_tool(tool_context, sandbox_manager=context.sandbox_manager),
+                name="publish_workspace_file",
+                factory=lambda tool_context: publish_workspace_file_tool(tool_context, sandbox_manager=context.sandbox_manager),
                 enabled=lambda current: current.id == run.id,
                 requires_approval=False,
                 effect=ToolEffect.READ,
                 recovery=RecoveryPolicy.IDEMPOTENT,
                 staged=True,
-                display_name="写入会话文件",
+                display_name="发布工作区文件",
             ),
             ToolSpec(
                 name="delete_session_file",
@@ -529,7 +527,6 @@ class CodeExecutionToolSource:
                 name="execute_python",
                 factory=lambda tool_context: code_execution_tool(
                     tool_context,
-                    backend=context.code_sandbox_backend,
                     sandbox_manager=context.sandbox_manager,
                 ),
                 enabled=lambda current: current.model_id is not None
@@ -1349,7 +1346,6 @@ class WorkerToolResolver:
         *,
         mcp_provider: McpToolProvider | None = None,
         sources: Sequence[ToolSource] | None = None,
-        code_sandbox_backend: CodeSandboxBackend | None = None,
         sandbox_manager: SandboxSessionManager | None = None,
         settings: AppSettings | None = None,
     ) -> None:
@@ -1357,12 +1353,7 @@ class WorkerToolResolver:
         self._mcp_provider = mcp_provider
         self._sources = sources
         self._settings = settings if settings is not None else AppSettings()
-        self._code_sandbox_backend = code_sandbox_backend
-        self._sandbox_manager = (
-            sandbox_manager
-            if sandbox_manager is not None
-            else (SandboxSessionManager(settings=self._settings) if code_sandbox_backend is None else None)
-        )
+        self._sandbox_manager = sandbox_manager if sandbox_manager is not None else SandboxSessionManager(settings=self._settings)
 
     async def __call__(self, db: AsyncSession, run: AgentRun) -> tuple[list[BaseTool], dict[str, bool]]:
         model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
@@ -1370,7 +1361,6 @@ class WorkerToolResolver:
             sessions=self._sessions,
             mcp_provider=self._mcp_provider,
             model=model,
-            code_sandbox_backend=self._code_sandbox_backend,
             sandbox_manager=self._sandbox_manager,
             settings=self._settings,
         )
@@ -1386,12 +1376,8 @@ class WorkerToolResolver:
             if self._mcp_provider is not None:
                 await self._mcp_provider.close_run(run_id)
         finally:
-            try:
-                if self._sandbox_manager is not None:
-                    await self._sandbox_manager.close_run(run_id)
-            finally:
-                if isinstance(self._code_sandbox_backend, RunSessionCloseAware):
-                    await self._code_sandbox_backend.close_run(run_id)
+            if self._sandbox_manager is not None:
+                await self._sandbox_manager.close_run(run_id)
 
 
 def make_worker_tool_resolver(
@@ -1400,7 +1386,6 @@ def make_worker_tool_resolver(
     mcp_sessions=None,
     mcp_provider: McpToolProvider | None = None,
     sources: Sequence[ToolSource] | None = None,
-    code_sandbox_backend: CodeSandboxBackend | None = None,
     sandbox_manager: SandboxSessionManager | None = None,
     settings: AppSettings | None = None,
 ) -> WorkerToolResolver:
@@ -1410,7 +1395,6 @@ def make_worker_tool_resolver(
         sessions,
         mcp_provider=provider,
         sources=sources,
-        code_sandbox_backend=code_sandbox_backend,
         sandbox_manager=sandbox_manager,
         settings=settings,
     )

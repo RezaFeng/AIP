@@ -5,12 +5,13 @@
 
 """工作区主对话及统一轮次派发入口。"""
 
+from contextlib import suppress
 from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_config
 from app.core.enums.run import InterruptDecision
@@ -28,6 +29,7 @@ from app.db.session import get_db_session
 from app.models.auth import Admin
 from app.schemas.agent_session import ArtifactId
 from app.schemas.ask_user import AskUserAnswerIn
+from app.services.tools.sandbox_sessions import destroy_scope_sandbox
 from app.services.workspace.stream import build_workspace_stream
 from app.services.workspace.threads import (
     resolve_workspace_run_interrupt,
@@ -152,8 +154,14 @@ async def delete_thread(
     actor: Admin = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """逻辑删除主对话及其子会话，保留运行记录和导出文件。"""
     await delete_workspace_thread(db, thread_id, actor.id, expected_version)
+    with suppress(Exception):
+        await destroy_scope_sandbox(
+            async_sessionmaker(db.bind, expire_on_commit=False),
+            owner_id=actor.id,
+            workspace_thread_id=thread_id,
+            settings=get_config().to_app_settings(),
+        )
     return api_response(message="主对话已删除")
 
 

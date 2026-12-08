@@ -3,7 +3,6 @@ import json
 import os
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
 
 import pytest
 from langchain_core.tools import ToolException
@@ -13,7 +12,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.core.enums.artifact import ArtifactState
 from app.core.enums.run import RunEventType
 from app.core.enums.tool import BuiltinCapability, ToolKind
-from app.core.settings import AppSettings, ArtifactStorageSettings
+from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings
 from app.models.agent import AgentConfig
 from app.models.artifact import Artifact
 from app.models.auth import Admin
@@ -22,17 +21,22 @@ from app.models.run import AgentRunEvent
 from app.models.session import AgentSession
 from app.services.artifacts.store import stage_generated_artifact
 from app.services.runtime.manager import claim_run, complete_run, create_run
-from app.services.sessions.files import list_session_files_tool, read_session_file_tool, write_session_file_tool
+from app.services.sessions.files import list_session_files_tool, publish_workspace_file_tool, read_session_file_tool
+from app.services.sessions.workspace_fs import write_workspace_file_tool
 from app.services.tools.code_execution import code_execution_tool
-from app.services.tools.code_sandbox import CodeExecutionResult, CodeInputFile, DockerCodeSandbox
 from app.services.tools.registry import ToolContext
 from app.services.tools.results import read_result_page
+from app.services.tools.sandbox_provider import SandboxExecResult
+from app.services.tools.sandbox_sessions import SandboxSessionManager
+from tests.artifact_fixtures import StaticCodeSandbox, build_docx_bytes
 
 
 async def _setup_active_run(tmp_path: Path):
     db_path = tmp_path / "files.db"
     artifact_dir = tmp_path / "artifacts"
+    sandbox_dir = tmp_path / "sandbox"
     artifact_dir.mkdir(parents=True, exist_ok=True)
+    sandbox_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(artifact_dir, 0o700)
     engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -56,7 +60,10 @@ async def _setup_active_run(tmp_path: Path):
             agent_builtin_capabilities=[BuiltinCapability.CODE_EXECUTION.value],
         )
         claimed = await claim_run(db, run.id)
-    settings = AppSettings(artifact=ArtifactStorageSettings(storage_dir=str(artifact_dir)))
+    settings = AppSettings(
+        artifact=ArtifactStorageSettings(storage_dir=str(artifact_dir)),
+        code_sandbox=CodeSandboxSettings(backend="bwrap", storage_dir=str(sandbox_dir)),
+    )
     ctx = ToolContext(
         sessions=sessions,
         run_id=claimed.id,
@@ -67,35 +74,48 @@ async def _setup_active_run(tmp_path: Path):
     return engine, sessions, claimed, ctx, settings, artifact_dir
 
 
-def test_write_session_file_same_run_read_and_publish(tmp_path: Path) -> None:
+def test_publish_workspace_file_text_and_binary_same_run_read(tmp_path: Path) -> None:
     async def scenario() -> None:
         engine, sessions, claimed, ctx, settings, _ = await _setup_active_run(tmp_path)
+        manager = SandboxSessionManager(settings=settings)
         try:
-            writer = write_session_file_tool(ctx)
+            ws_writer = write_workspace_file_tool(ctx, sandbox_manager=manager)
+            publisher = publish_workspace_file_tool(ctx, sandbox_manager=manager)
             lister = list_session_files_tool(ctx)
             reader = read_session_file_tool(ctx)
 
-            for bad_name in ("../escape.md", "sub/file.md", "report.docx", "bin.exe", ""):
+            for bad_path in ("../escape.md", "", "missing.md"):
                 with pytest.raises(ToolException):
-                    await writer.coroutine(filename=bad_name, content="hello")
+                    await publisher.coroutine(path=bad_path)
 
             payload = "# 汇总报告\n\n  - 第一项\n  - 第二项\n"
-            created = json.loads(await writer.ainvoke({"filename": "summary.md", "content": payload}))
+            await ws_writer.ainvoke({"path": "drafts/summary.md", "content": payload})
+            created = json.loads(await publisher.ainvoke({"path": "drafts/summary.md"}))
             assert created["filename"] == "summary.md"
+            assert created["source_path"] == "/workspace/drafts/summary.md"
             assert created["media_type"] == "text/markdown"
             artifact_id = created["artifact_id"]
 
             updated_payload = "# 汇总报告 v2\n\n  - 更新条目\n"
-            updated = json.loads(await writer.ainvoke({"filename": "summary.md", "content": updated_payload, "overwrite": True}))
+            await ws_writer.ainvoke({"path": "drafts/summary.md", "content": updated_payload})
+            updated = json.loads(await publisher.ainvoke({"path": "drafts/summary.md", "overwrite": True}))
             assert updated["artifact_id"] == artifact_id
 
-            yaml_res = json.loads(await writer.ainvoke({"filename": "config.yaml", "content": "env: prod\n"}))
+            await ws_writer.ainvoke({"path": "config.yaml", "content": "env: prod\n"})
+            yaml_res = json.loads(await publisher.ainvoke({"path": "config.yaml"}))
             assert yaml_res["filename"] == "config.yaml"
+
+            handle = await manager.acquire_for_run(sessions, claimed, settings)
+            await handle.instance.write_file("reports/final.docx", build_docx_bytes("# 正式文档\n正文内容"))
+            docx_res = json.loads(await publisher.ainvoke({"path": "reports/final.docx", "filename": "正式报告.docx"}))
+            assert docx_res["filename"] == "正式报告.docx"
+            assert docx_res["media_type"] == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
             listed = json.loads(await lister.ainvoke({}))
             listed_ids = {item["artifact_id"] for item in listed}
             assert artifact_id in listed_ids
             assert yaml_res["artifact_id"] in listed_ids
+            assert docx_res["artifact_id"] in listed_ids
 
             read_back = json.loads(await reader.ainvoke({"artifact_id": artifact_id, "offset": 0, "max_chars": 8000}))
             assert read_back["content"] == updated_payload
@@ -122,6 +142,7 @@ def test_write_session_file_same_run_read_and_publish(tmp_path: Path) -> None:
                 ).all()
                 assert any(e.artifact_id == artifact_id for e in events)
         finally:
+            await manager.aclose()
             await engine.dispose()
 
     asyncio.run(scenario())
@@ -145,68 +166,30 @@ def test_code_execution_mounts_mcp_tool_result_and_handles_validation_error(tmp_
             )
             assert mcp_art.state == ArtifactState.READY
 
-            captured_inputs: list[CodeInputFile] = []
+            def _handler(code: str, inputs):
+                if "raise_value_error" in code:
+                    raise ValueError("输出文件为空或超过单文件 10 MiB 限制: empty.csv")
+                return SandboxExecResult(
+                    exit_code=0,
+                    stdout="ok",
+                    stderr="",
+                    stdout_truncated=False,
+                    stderr_truncated=False,
+                    duration_ms=10,
+                    output_files=[],
+                )
 
-            class FakeBackend:
-                async def execute(self, code: str, *, input_files, timeout_seconds: int) -> CodeExecutionResult:
-                    captured_inputs.extend(input_files)
-                    if "raise_value_error" in code:
-                        raise ValueError("输出文件为空或超过单文件 10 MiB 限制: empty.csv")
-                    return CodeExecutionResult(
-                        exit_code=0,
-                        stdout="ok",
-                        stderr="",
-                        stdout_truncated=False,
-                        stderr_truncated=False,
-                        duration_ms=10,
-                        output_files=[],
-                    )
-
-            tool_fn = code_execution_tool(ctx, backend=FakeBackend())
+            provider = StaticCodeSandbox([_handler])
+            manager = provider.manager(settings=settings)
+            tool_fn = code_execution_tool(ctx, sandbox_manager=manager)
             result = json.loads(await tool_fn.ainvoke({"code": "print('ok')"}))
             assert any(item["artifact_id"] == mcp_art.id for item in result["mounted_inputs"])
-            assert any(f.filename == "mcp_result.json" and f.content == mcp_payload for f in captured_inputs)
+            assert any(f.filename == "mcp_result.json" and f.content == mcp_payload for _, inps in provider.calls for f in inps)
 
             with pytest.raises(ToolException):
                 await tool_fn.coroutine(code="raise_value_error")
         finally:
             await engine.dispose()
-
-    asyncio.run(scenario())
-
-
-def test_docker_sandbox_uses_output_workdir_and_tmpdir() -> None:
-    async def scenario() -> None:
-        captured_cmd: list[str] = []
-
-        class FakeProc:
-            returncode = 0
-
-            def __init__(self) -> None:
-                self.stdout = asyncio.StreamReader()
-                self.stderr = asyncio.StreamReader()
-                self.stdout.feed_eof()
-                self.stderr.feed_eof()
-
-            async def wait(self) -> int:
-                return 0
-
-            def kill(self) -> None:
-                return None
-
-        async def fake_exec(*args, **kwargs):
-            captured_cmd.extend(args)
-            return FakeProc()
-
-        sandbox = DockerCodeSandbox()
-        with (
-            patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
-            patch("app.services.tools.code_sandbox.remove_container", new=AsyncMock()),
-        ):
-            await sandbox.execute("print(1)", input_files=[], timeout_seconds=10)
-
-        assert "--workdir=/output" in captured_cmd
-        assert "TMPDIR=/work" in captured_cmd
 
     asyncio.run(scenario())
 

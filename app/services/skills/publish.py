@@ -25,6 +25,7 @@ from app.models.tool import UserTool, UserToolVersion
 from app.schemas.skill_package import SkillDraftUpdateIn
 from app.services.artifacts.store import ArtifactValidationError
 from app.services.auth.identity import audit
+from app.services.tools.sandbox_provider import SandboxProvider
 from app.services.tools.script_sandbox import run_script
 from app.services.skills.access import get_owned_skill
 from app.services.skills.packages import (
@@ -410,8 +411,8 @@ async def test_draft_script(
     settings: ScriptSandboxSettings | None = None,
     run_settings: RunRuntimeSettings | None = None,
     artifact_settings: ArtifactStorageSettings | None = None,
+    sandbox_provider: SandboxProvider | None = None,
 ) -> dict:
-    """在隔离沙箱中试运行当前草稿脚本并记录包摘要验证状态。"""
     active = settings or ScriptSandboxSettings()
     item, draft = await get_owned_draft(db, skill_id, owner_id, expected_revision)
     try:
@@ -433,6 +434,7 @@ async def test_draft_script(
                     package_files=resources,
                     entrypoint=path,
                     settings=active,
+                    sandbox_provider=sandbox_provider,
                 ),
                 timeout=timeout,
             )

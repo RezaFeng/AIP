@@ -30,7 +30,7 @@ import app.services.tools.code_execution as code_execution_tool_module
 import app.services.sessions.files as session_files_module
 import app.services.runtime.worker_tools as worker_tools
 from app.services.artifacts.sources import load_read_source_artifact_ids
-from app.services.tools.code_sandbox import CodeOutputFile
+from app.services.tools.sandbox_provider import SandboxOutputFile
 from app.services.artifacts.message_attachments import load_message_artifacts
 from app.services.runtime.manager import claim_run, complete_run, create_run, get_owned_messages
 from app.services.runtime.worker_tools import make_worker_tool_resolver
@@ -46,8 +46,8 @@ def test_generated_artifacts_are_read_on_demand_with_session_scope(tmp_path: Pat
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         root = tmp_path / "artifacts"
         root.mkdir(mode=0o700)
-        monkeypatch.setattr(code_execution_tool_module, "artifact_root", lambda: root)
-        monkeypatch.setattr(session_files_module, "artifact_root", lambda: root)
+        monkeypatch.setattr(code_execution_tool_module, "artifact_root", lambda _settings=None: root)
+        monkeypatch.setattr(session_files_module, "artifact_root", lambda _settings=None: root)
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
@@ -166,9 +166,9 @@ def test_generated_artifacts_are_read_on_demand_with_session_scope(tmp_path: Pat
                 )
                 await claim_run(db, current.id)
 
-            sandbox = StaticCodeSandbox([[CodeOutputFile(filename="merged.txt", content="合并后的内容".encode("utf-8"))]])
+            sandbox = StaticCodeSandbox([[SandboxOutputFile(filename="merged.txt", content="合并后的内容".encode("utf-8"))]])
             async with sessions() as db:
-                tools, approvals = await make_worker_tool_resolver(sessions, code_sandbox_backend=sandbox)(db, current)
+                tools, approvals = await make_worker_tool_resolver(sessions, sandbox_manager=sandbox.manager())(db, current)
             assert approvals == {}
             by_name = {item.name: item for item in tools}
             listed = json.loads(await by_name["list_session_files"].ainvoke({}))
@@ -243,7 +243,8 @@ def test_generated_artifacts_are_read_on_demand_with_session_scope(tmp_path: Pat
                         "artifact_id": artifact_ids["report.pdf"],
                     },
                 )
-            assert len(json.loads(await by_name["list_session_files"].ainvoke({}))) == 3
+            listed_after = json.loads(await by_name["list_session_files"].ainvoke({}))
+            assert {item["filename"] for item in listed_after} == {"merged.txt", "report.pdf", "draft.docx", "data.xlsx"}
             async with sessions.begin() as db:
                 active = await db.get(AgentRun, current.id)
                 await complete_run(db, current.id, active.lease_token, final_text="合并文件已生成")

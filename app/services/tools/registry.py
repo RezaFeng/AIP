@@ -99,12 +99,9 @@ class RunSessionCloseAware(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class ToolSourceContext:
-    """工具提供者收集本轮 ToolSpec 时的共享只读上下文。"""
-
     sessions: async_sessionmaker[AsyncSession]
     mcp_provider: Any = None
     model: ModelCatalog | None = None
-    code_sandbox_backend: Any = None
     sandbox_manager: Any = None
     settings: AppSettings = field(default_factory=AppSettings)
 

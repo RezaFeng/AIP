@@ -66,7 +66,6 @@ register_workspace_run_hooks()
 register_ag_ui_delivery_hook()
 from app.services.mcp.provider import McpToolProvider
 from app.services.mcp.sessions import RunMcpSessions
-from app.services.tools.environments import prepare_next_tool_environment
 from app.services.tools.resources import prune_tool_resources
 from app.services.tools.sandbox_sessions import SandboxSessionManager, hibernate_expired_sandboxes
 from app.services.knowledge.jobs import process_next_knowledge_job, prune_deleted_knowledge_blobs
@@ -275,9 +274,8 @@ async def run_worker(
                 reconciled = await reconcile_expired_runs(AsyncSessionLocal, checkpoint_path, settings=app_settings.run)
                 await mcp_pool.sweep()
                 if once:
-                    await prepare_next_tool_environment(AsyncSessionLocal, settings=app_settings.script_sandbox, run_settings=app_settings.run)
                     await prune_deleted_knowledge_blobs(AsyncSessionLocal, settings=app_settings)
-                    await prune_deleted_workspace_data(AsyncSessionLocal, settings=app_settings.workspace)
+                    await prune_deleted_workspace_data(AsyncSessionLocal, settings=app_settings.workspace, app_settings=app_settings)
                     await process_next_knowledge_job(AsyncSessionLocal, settings=app_settings)
                     await process_next_memory_job(AsyncSessionLocal)
                     await process_next_memory_embedding(AsyncSessionLocal, settings=app_settings.knowledge)
@@ -308,7 +306,7 @@ async def run_worker(
                     except Exception as exc:
                         logger.error("文件清理失败：{}", type(exc).__name__)
                     try:
-                        purged_ws = await prune_deleted_workspace_data(AsyncSessionLocal, settings=app_settings.workspace)
+                        purged_ws = await prune_deleted_workspace_data(AsyncSessionLocal, settings=app_settings.workspace, app_settings=app_settings)
                         if purged_ws["threads"]:
                             logger.info("已清理 {} 条过期工作区对话记录", purged_ws["threads"])
                     except Exception as exc:
@@ -348,15 +346,6 @@ async def run_worker(
                             lambda sessions: process_next_knowledge_job(sessions, settings=app_settings),
                             "知识索引",
                             config.WORKER_KNOWLEDGE_INDEX_CONCURRENCY,
-                        ),
-                        (
-                            lambda sessions: prepare_next_tool_environment(
-                                sessions,
-                                settings=app_settings.script_sandbox,
-                                run_settings=app_settings.run,
-                            ),
-                            "依赖环境",
-                            config.WORKER_TOOL_ENVIRONMENT_CONCURRENCY,
                         ),
                     ]
                     if app_settings.knowledge.memory_embedding_model_id is not None:

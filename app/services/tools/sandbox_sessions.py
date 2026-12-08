@@ -1,6 +1,7 @@
 import hashlib
 import os
 import re
+import time
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import timedelta
@@ -17,6 +18,7 @@ from app.core.enums.tool import SandboxBackendMode, SandboxLeaseState
 from app.core.settings import AppSettings
 from app.models.base import shanghai_now
 from app.models.run import AgentRun
+from app.models.session import AgentSession
 from app.models.tool import SandboxLease
 from app.models.workspace import WorkspaceDispatch
 from app.services.artifacts.private_blob_store import delete_blob, read_blob, store_blob, using_s3
@@ -25,11 +27,13 @@ from app.services.tools.bwrap_driver import LocalBwrapProvider
 from app.services.tools.opensandbox_driver import OpenSandboxProvider
 from app.services.tools.sandbox_provider import MAX_WORKSPACE_BYTES, SandboxInstance, SandboxProvider
 
+LEASE_RENEW_THROTTLE_SECONDS = 60.0
+
 
 def resolve_default_sandbox_provider(settings: AppSettings) -> SandboxProvider:
     mode = (settings.code_sandbox.backend or SandboxBackendMode.AUTO).strip().lower()
     if mode == SandboxBackendMode.OPENSANDBOX or (mode == SandboxBackendMode.AUTO and bool(settings.code_sandbox.service_url.strip())):
-        return OpenSandboxProvider(settings.code_sandbox)
+        return OpenSandboxProvider(settings.code_sandbox, redis_enabled=settings.run.redis_enabled)
     return LocalBwrapProvider(settings.code_sandbox)
 
 
@@ -53,6 +57,7 @@ class ManagedSandboxHandle:
     scope: SandboxScope
     instance: SandboxInstance
     synced_inputs: dict[str, dict[str, str | int]]
+    last_renewed_at: float = 0.0
 
 
 async def resolve_sandbox_scope(db: AsyncSession, run: AgentRun) -> SandboxScope:
@@ -88,6 +93,7 @@ class SandboxSessionManager:
         self._provider = provider if provider is not None else resolve_default_sandbox_provider(self._settings)
         self._ephemeral_instances: dict[str, SandboxInstance] = {}
         self._active_instances: dict[str, SandboxInstance] = {}
+        self._run_handles: dict[str, ManagedSandboxHandle] = {}
 
     @property
     def provider(self) -> SandboxProvider:
@@ -101,6 +107,22 @@ class SandboxSessionManager:
     ) -> ManagedSandboxHandle:
         active_settings = settings if settings is not None else self._settings
         ttl_seconds = max(60, active_settings.code_sandbox.idle_ttl_seconds)
+        now_mono = time.monotonic()
+        cached_handle = self._run_handles.get(run.id)
+        if cached_handle is not None and cached_handle.instance.sandbox_id in self._active_instances:
+            if now_mono - cached_handle.last_renewed_at >= LEASE_RENEW_THROTTLE_SECONDS:
+                try:
+                    await cached_handle.instance.renew(ttl_seconds)
+                    now = shanghai_now(naive=True)
+                    await self._touch_active_lease(sessions, cached_handle.lease_id, now, now + timedelta(seconds=ttl_seconds))
+                    cached_handle.last_renewed_at = now_mono
+                except Exception:
+                    self._run_handles.pop(run.id, None)
+                    self._active_instances.pop(cached_handle.instance.sandbox_id, None)
+                    cached_handle = None
+            if cached_handle is not None:
+                return cached_handle
+
         async with sessions() as db:
             scope = await resolve_sandbox_scope(db, run)
             lease = await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == scope.scope_key))
@@ -152,12 +174,28 @@ class SandboxSessionManager:
         )
         if not scope.persistent:
             self._ephemeral_instances[run.id] = instance
-        return ManagedSandboxHandle(
+        handle = ManagedSandboxHandle(
             lease_id=lease_id,
             scope=scope,
             instance=instance,
             synced_inputs=synced_inputs,
+            last_renewed_at=now_mono,
         )
+        self._run_handles[run.id] = handle
+        return handle
+
+    async def _touch_active_lease(
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        lease_id: int,
+        now,
+        expires_at,
+    ) -> None:
+        async with sessions.begin() as db:
+            lease = await db.get(SandboxLease, lease_id)
+            if lease is not None and lease.state == SandboxLeaseState.ACTIVE:
+                lease.last_active_at = now
+                lease.idle_expires_at = expires_at
 
     async def _persist_active_lease(
         self,
@@ -218,6 +256,7 @@ class SandboxSessionManager:
                 lease.idle_expires_at = now + timedelta(seconds=max(60, ttl_seconds))
 
     async def close_run(self, run_id: str) -> None:
+        self._run_handles.pop(run_id, None)
         ephemeral = self._ephemeral_instances.pop(run_id, None)
         if ephemeral is not None:
             self._active_instances.pop(ephemeral.sandbox_id, None)
@@ -225,6 +264,7 @@ class SandboxSessionManager:
                 await ephemeral.destroy()
 
     async def aclose(self) -> None:
+        self._run_handles.clear()
         for inst in list(self._ephemeral_instances.values()):
             self._active_instances.pop(inst.sandbox_id, None)
             with suppress(Exception):
@@ -261,6 +301,33 @@ async def _remove_snapshot_blob(root: Path, key: str | None, settings: AppSettin
         pass
 
 
+async def _is_lease_busy(db: AsyncSession, lease: SandboxLease) -> bool:
+    active_states = (RunState.RUNNING, RunState.QUEUED, RunState.CANCEL_REQUESTED)
+    if lease.session_id:
+        busy = await db.scalar(
+            select(AgentRun.id)
+            .where(AgentRun.session_id == lease.session_id, AgentRun.state.in_(active_states))
+            .limit(1)
+        )
+        return busy is not None
+    if lease.workspace_thread_id:
+        child_sessions = select(AgentSession.id).where(AgentSession.workspace_thread_id == lease.workspace_thread_id)
+        fallback_runs = select(WorkspaceDispatch.fallback_run_id).where(
+            WorkspaceDispatch.thread_id == lease.workspace_thread_id,
+            WorkspaceDispatch.fallback_run_id.is_not(None),
+        )
+        busy = await db.scalar(
+            select(AgentRun.id)
+            .where(
+                AgentRun.state.in_(active_states),
+                (AgentRun.session_id.in_(child_sessions)) | (AgentRun.id.in_(fallback_runs)),
+            )
+            .limit(1)
+        )
+        return busy is not None
+    return False
+
+
 async def hibernate_expired_sandboxes(
     sessions: async_sessionmaker[AsyncSession],
     *,
@@ -287,24 +354,17 @@ async def hibernate_expired_sandboxes(
     root = artifact_root(settings.artifact)
     for lease in candidates:
         async with sessions() as db:
-            if lease.session_id:
-                busy = await db.scalar(
-                    select(AgentRun.id)
-                    .where(
-                        AgentRun.session_id == lease.session_id,
-                        AgentRun.state.in_((RunState.RUNNING, RunState.QUEUED, RunState.CANCEL_REQUESTED)),
-                    )
-                    .limit(1)
-                )
-                if busy is not None:
-                    counts["skipped_busy"] += 1
-                    continue
+            if await _is_lease_busy(db, lease):
+                counts["skipped_busy"] += 1
+                continue
         old_snapshot_key = lease.snapshot_storage_key
         new_snapshot_key: str | None = None
         new_snapshot_sha: str | None = None
         new_snapshot_bytes = 0
         if lease.sandbox_id:
-            inst = await provider.connect_session_sandbox(lease.sandbox_id, context_id=lease.jupyter_context_id)
+            inst = None
+            with suppress(Exception):
+                inst = await provider.connect_session_sandbox(lease.sandbox_id, context_id=lease.jupyter_context_id)
             if inst is not None:
                 if lease.session_id or lease.workspace_thread_id:
                     try:
@@ -380,7 +440,9 @@ async def destroy_scope_sandbox(
         lease.idle_expires_at = None
     try:
         if sandbox_id:
-            inst = await active_provider.connect_session_sandbox(sandbox_id, context_id=context_id)
+            inst = None
+            with suppress(Exception):
+                inst = await active_provider.connect_session_sandbox(sandbox_id, context_id=context_id)
             if inst is not None:
                 with suppress(Exception):
                     await inst.destroy()

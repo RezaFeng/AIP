@@ -53,7 +53,7 @@ import app.services.tools.code_execution as code_execution_tool_module
 import app.services.runtime.executor as run_executor_module
 import app.services.runtime.worker_tools as worker_tools_module
 from app.services.artifacts.store import prune_artifacts, save_upload
-from app.services.tools.code_sandbox import CodeOutputFile
+from app.services.tools.sandbox_provider import SandboxOutputFile
 from tests.artifact_fixtures import StaticCodeSandbox, build_docx_bytes, build_pdf_bytes, build_pptx_bytes, build_xlsx_bytes
 from app.services.artifacts.message_attachments import load_message_artifacts
 from app.services.runtime.dispatcher import dispatch_next_run, dispatch_run
@@ -1856,7 +1856,7 @@ def test_cancel_after_generated_artifact_is_staged(tmp_path: Path, monkeypatch: 
                 )
             PausedAfterArtifactModel.calls = 0
             cancel_sandbox = StaticCodeSandbox(
-                [[CodeOutputFile(filename="采购简报.txt", content="项目星河-27，预算18万元。".encode("utf-8"))]],
+                [[SandboxOutputFile(filename="采购简报.txt", content="项目星河-27，预算18万元。".encode("utf-8"))]],
             )
             task = asyncio.create_task(
                 execute_text_run(
@@ -1864,7 +1864,7 @@ def test_cancel_after_generated_artifact_is_staged(tmp_path: Path, monkeypatch: 
                     run.id,
                     PausedAfterArtifactModel(responses=[AIMessage(content="fallback")]),
                     tmp_path / "cancel-generated-checkpoint.db",
-                    resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions, code_sandbox_backend=cancel_sandbox),
+                    resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions, sandbox_manager=cancel_sandbox.manager()),
                     lease_seconds=2,
                     poll_seconds=0.05,
                 ),
@@ -3150,7 +3150,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                 )
                 run = await create_run(db, 1, model_id=1, input_text="总结文档并生成一个 .txt 文件", max_model_calls=2)
             summary_sandbox = StaticCodeSandbox(
-                [[CodeOutputFile(filename="夷陵之战摘要.txt", content="夷陵之战摘要\n蜀汉战败。".encode("utf-8"))]],
+                [[SandboxOutputFile(filename="夷陵之战摘要.txt", content="夷陵之战摘要\n蜀汉战败。".encode("utf-8"))]],
             )
             result = await execute_text_run(
                 sessions,
@@ -3173,7 +3173,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                     ],
                 ),
                 tmp_path / "generated-checkpoint.db",
-                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions, code_sandbox_backend=summary_sandbox),
+                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions, sandbox_manager=summary_sandbox.manager()),
                 lease_seconds=2,
                 poll_seconds=0.1,
             )
@@ -3201,7 +3201,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                 assert [(event.event_type, event.artifact_id) for event in events if event.artifact_id] == [("artifact_published", artifacts[0].id)]
             async with sessions.begin() as db:
                 limited = await create_run(db, 1, model_id=1, input_text="再生成一个 TXT", max_model_calls=1)
-            limited_sandbox = StaticCodeSandbox([[CodeOutputFile(filename="limited.txt", content=b"partial")]])
+            limited_sandbox = StaticCodeSandbox([[SandboxOutputFile(filename="limited.txt", content=b"partial")]])
             stopped = await execute_text_run(
                 sessions,
                 limited.id,
@@ -3222,7 +3222,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                     ],
                 ),
                 tmp_path / "limited-checkpoint.db",
-                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions, code_sandbox_backend=limited_sandbox),
+                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions, sandbox_manager=limited_sandbox.manager()),
                 lease_seconds=2,
                 poll_seconds=0.1,
             )
@@ -3315,7 +3315,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                     input_text="请生成一个 .txt 文件",
                     max_model_calls=2,
                 )
-            delivered_sandbox = StaticCodeSandbox([[CodeOutputFile(filename="delivered.txt", content="交付内容".encode("utf-8"))]])
+            delivered_sandbox = StaticCodeSandbox([[SandboxOutputFile(filename="delivered.txt", content="交付内容".encode("utf-8"))]])
             delivered_result = await execute_text_run(
                 sessions,
                 delivered.id,
@@ -3337,7 +3337,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                     ],
                 ),
                 tmp_path / "required-checkpoint.db",
-                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions, code_sandbox_backend=delivered_sandbox),
+                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions, sandbox_manager=delivered_sandbox.manager()),
                 lease_seconds=2,
                 poll_seconds=0.1,
             )
@@ -3361,7 +3361,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                     input_text="请再生成一个 .txt 文件",
                     max_model_calls=3,
                 )
-            retried_sandbox = StaticCodeSandbox([[CodeOutputFile(filename="recovered.txt", content="纠正后交付".encode("utf-8"))]])
+            retried_sandbox = StaticCodeSandbox([[SandboxOutputFile(filename="recovered.txt", content="纠正后交付".encode("utf-8"))]])
             retried_result = await execute_text_run(
                 sessions,
                 retried.id,
@@ -3384,7 +3384,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                     ],
                 ),
                 tmp_path / "required-checkpoint.db",
-                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions, code_sandbox_backend=retried_sandbox),
+                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions, sandbox_manager=retried_sandbox.manager()),
                 lease_seconds=2,
                 poll_seconds=0.1,
             )
@@ -3453,7 +3453,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                     input_text="请生成一个 .docx 文件",
                     max_model_calls=2,
                 )
-            wrong_sandbox = StaticCodeSandbox([[CodeOutputFile(filename="wrong.txt", content="正文".encode("utf-8"))]])
+            wrong_sandbox = StaticCodeSandbox([[SandboxOutputFile(filename="wrong.txt", content="正文".encode("utf-8"))]])
             wrong_result = await execute_text_run(
                 sessions,
                 wrong_format.id,
@@ -3475,7 +3475,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                     ],
                 ),
                 tmp_path / "wrong-format-checkpoint.db",
-                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions, code_sandbox_backend=wrong_sandbox),
+                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions, sandbox_manager=wrong_sandbox.manager()),
                 lease_seconds=2,
                 poll_seconds=0.1,
             )
@@ -3561,7 +3561,7 @@ def test_model_created_office_file_is_published_with_assistant_message(
                     ),
                 )
                 run = await create_run(db, 1, model_id=1, input_text=f"生成{filename}", max_model_calls=2)
-            office_sandbox = StaticCodeSandbox([[CodeOutputFile(filename=filename, content=builder())]])
+            office_sandbox = StaticCodeSandbox([[SandboxOutputFile(filename=filename, content=builder())]])
             completed = await execute_text_run(
                 sessions,
                 run.id,
@@ -3583,7 +3583,7 @@ def test_model_created_office_file_is_published_with_assistant_message(
                     ],
                 ),
                 tmp_path / "office-checkpoint.db",
-                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions, code_sandbox_backend=office_sandbox),
+                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions, sandbox_manager=office_sandbox.manager()),
                 lease_seconds=2,
                 poll_seconds=0.1,
             )

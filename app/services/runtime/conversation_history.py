@@ -96,50 +96,6 @@ async def cancelled_run_messages(
     ]
 
 
-async def cancelled_messages_since(db: AsyncSession, run: AgentRun, previous_run: AgentRun | None) -> list[BaseMessage]:
-    current_id = await db.scalar(select(AgentRunMessage.id).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER))
-    if current_id is None:
-        return []
-    statement = (
-        select(AgentRun, AgentRunMessage)
-        .join(AgentRunMessage, AgentRunMessage.run_id == AgentRun.id)
-        .where(
-            AgentRun.owner_id == run.owner_id,
-            AgentRun.agent_id == run.agent_id,
-            AgentRun.session_id == run.session_id,
-            AgentRun.thread_id == run.thread_id,
-            AgentRun.state == RunState.CANCELLED,
-            AgentRunMessage.owner_id == run.owner_id,
-            AgentRunMessage.role == MessageRole.USER,
-            AgentRunMessage.id < current_id,
-        )
-    )
-    if previous_run is not None:
-        previous_id = await db.scalar(
-            select(AgentRunMessage.id).where(AgentRunMessage.run_id == previous_run.id, AgentRunMessage.role == MessageRole.USER),
-        )
-        if previous_id is None:
-            return []
-        statement = statement.where(AgentRunMessage.id > previous_id)
-    rows = (await db.execute(statement.order_by(AgentRunMessage.id.desc()).limit(MAX_CANCELLED_CONTEXT_TURNS + 1))).all()
-    omitted_note = "上下文容量限制：部分较早的取消轮次未携带，需要时请用户补充。"
-    available_characters = MAX_CANCELLED_CONTEXT_CHARACTERS - len(omitted_note)
-    selected = []
-    size = 0
-    for cancelled, message in rows[:MAX_CANCELLED_CONTEXT_TURNS]:
-        messages = await cancelled_run_messages(db, cancelled, message, max_characters=available_characters - size)
-        if not messages:
-            break
-        selected.append(messages)
-        size += sum(len(item.content) for item in messages)
-    result = []
-    if len(selected) < len(rows):
-        result.append(HumanMessage(content=omitted_note))
-    for messages in reversed(selected):
-        result.extend(messages)
-    return result
-
-
 async def load_incomplete_runs_since(
     db: AsyncSession,
     run: AgentRun,

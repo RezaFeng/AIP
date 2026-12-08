@@ -1,11 +1,7 @@
-# 1. 基础镜像：Python 运行环境、uv 依赖管理工具和 Docker 客户端。
 ARG PYTHON_IMAGE=python:3.12-slim-bookworm
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.11.16
-ARG DOCKER_CLI_IMAGE=docker:29-cli
 
-# 2. 为工具镜像命名，后面只复制需要的可执行文件。
 FROM ${UV_IMAGE} AS uv
-FROM ${DOCKER_CLI_IMAGE} AS docker-cli
 
 # 3. 依赖构建阶段：依据锁文件安装生产依赖，生成 /app/.venv。
 # (1) 准备 Python。
@@ -47,7 +43,6 @@ RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.l
 # 从前面的阶段取出 Python 依赖和 Docker 客户端。
 # 放入后端代码、数据库迁移、沙箱和部署脚本。
 COPY --from=dependencies /app/.venv /app/.venv
-COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 WORKDIR /app
 COPY app ./app
 COPY migrations ./migrations

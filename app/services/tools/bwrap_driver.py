@@ -338,11 +338,15 @@ class LocalBwrapInstance:
         host_cwd = self.workspace_dir / rel_cwd if rel_cwd else self.workspace_dir
         before_outputs = await asyncio.to_thread(_snapshot_outputs, self.output_dir)
         started = time.perf_counter()
+        cmd, proc_env = self._wrap_command(["/bin/bash", "-c", command], cwd_inside=cwd_inside)
         if self._bwrap_mode == "none":
-            rewritten = command.replace("/output", str(self.output_dir)).replace("/workspace", str(self.workspace_dir)).replace("/input", str(self.inputs_dir))
-            cmd, proc_env = self._wrap_command(["/bin/bash", "-c", rewritten], cwd_inside=cwd_inside)
-        else:
-            cmd, proc_env = self._wrap_command(["/bin/bash", "-c", command], cwd_inside=cwd_inside)
+            proc_env.update(
+                {
+                    "WORKSPACE_DIR": str(self.workspace_dir),
+                    "OUTPUT_DIR": str(self.output_dir),
+                    "INPUT_DIR": str(self.inputs_dir),
+                }
+            )
         if env:
             proc_env.update(env)
         proc = await asyncio.create_subprocess_exec(
@@ -557,8 +561,14 @@ class LocalBwrapProvider:
                 **(env or {}),
             }
             rewritten_cmd = [
-                part.replace("/app/", "/workspace/") if inst._bwrap_mode != "none" else part.replace("/app/", f"{inst.workspace_dir}/")
-                for part in command
+                (
+                    sys.executable
+                    if idx == 0 and part == "python" and (inst._bwrap_mode == "none" or shutil.which("python") is None)
+                    else part.replace("/app/", "/workspace/")
+                    if inst._bwrap_mode != "none"
+                    else part.replace("/app/", f"{inst.workspace_dir}/")
+                )
+                for idx, part in enumerate(command)
             ]
             wrapped, merged_env = inst._wrap_command(rewritten_cmd, cwd_inside="/workspace")
             merged_env.update(proc_env)

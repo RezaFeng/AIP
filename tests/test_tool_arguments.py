@@ -105,12 +105,6 @@ def test_missing_script_fields_can_be_repaired_in_same_run(tmp_path: Path, monke
         async def remote(url, name, arguments, token, timeout, expected_schema, **kwargs):
             return await sandbox("mcp", "", arguments, timeout)
 
-        async def inspect_test_image(*args):
-            """模拟本地沙箱镜像存在，参数校验和运行时授权仍走正式路径。"""
-            assert args == ("image", "inspect", "sha256:" + "a" * 64)
-            return b""
-
-        monkeypatch.setattr(tool_environments, "docker_output", inspect_test_image)
         monkeypatch.setattr(worker_tools, "run_script", sandbox)
         monkeypatch.setattr("app.services.mcp.provider.invoke_mcp_tool", remote)
         try:

@@ -24,7 +24,7 @@ from app.services.artifacts.intent import requested_artifact_suffixes
 from app.services.artifacts.preview import build_artifact_preview
 from app.services.artifacts.store import ArtifactValidationError, validate_file
 from app.services.artifacts.attachment_text import extract_context_text
-from app.services.tools.code_sandbox import CodeOutputFile
+from app.services.tools.sandbox_provider import SandboxOutputFile
 from app.services.knowledge.formats import PPTX_MEDIA_TYPE
 from app.services.runtime.executor import execute_text_run
 from app.services.runtime.manager import get_owned_messages
@@ -196,13 +196,13 @@ def test_ag_ui_upload_pptx_reaches_model_and_generates_previewable_pptx(tmp_path
                     },
                 ],
             )
-            sandbox = StaticCodeSandbox([[CodeOutputFile(filename="季度汇报.pptx", content=generated_pptx)]])
+            sandbox = StaticCodeSandbox([[SandboxOutputFile(filename="季度汇报.pptx", content=generated_pptx)]])
             completed = await execute_text_run(
                 sessions,
                 run_id,
                 model,
                 tmp_path / "checkpoint.db",
-                resolve_tools=worker_tools.make_worker_tool_resolver(sessions, code_sandbox_backend=sandbox),
+                resolve_tools=worker_tools.make_worker_tool_resolver(sessions, sandbox_manager=sandbox.manager()),
             )
             assert completed.state == "completed" and completed.tool_call_count == 1
             model_input = "\n".join(str(message.content) for message in observed)
@@ -289,13 +289,13 @@ def test_docx_cannot_satisfy_pptx_delivery(tmp_path: Path, monkeypatch) -> None:
                 ],
             )
             run_id = accepted.json()["data"]["id"]
-            sandbox = StaticCodeSandbox([[CodeOutputFile(filename="替代.docx", content=build_docx_bytes("# 幻灯片大纲\n用 DOCX 代替"))]])
+            sandbox = StaticCodeSandbox([[SandboxOutputFile(filename="替代.docx", content=build_docx_bytes("# 幻灯片大纲\n用 DOCX 代替"))]])
             result = await execute_text_run(
                 sessions,
                 run_id,
                 model,
                 tmp_path / "checkpoint.db",
-                resolve_tools=worker_tools.make_worker_tool_resolver(sessions, code_sandbox_backend=sandbox),
+                resolve_tools=worker_tools.make_worker_tool_resolver(sessions, sandbox_manager=sandbox.manager()),
             )
             assert result.state == "failed" and result.failure_code == "artifact_required"
             async with sessions() as db:

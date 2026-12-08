@@ -30,9 +30,9 @@ BUILTIN_TOOL_CATALOG: tuple[BuiltinToolEntry, ...] = (
         tier="system",
     ),
     BuiltinToolEntry(
-        model_name="write_session_file",
-        display_name="写入会话文件",
-        description="直接创建或更新 Markdown、文本、JSON、CSV、HTML 等会话交付文件",
+        model_name="publish_workspace_file",
+        display_name="发布工作区文件",
+        description="将 /workspace 或 /output 中的任意文本或二进制文件发布为可下载交付物卡片",
         tier="system",
     ),
     BuiltinToolEntry(

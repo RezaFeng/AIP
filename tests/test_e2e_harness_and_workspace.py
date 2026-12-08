@@ -152,11 +152,21 @@ def test_e2e_single_agent_task_list_mcp_approval_and_markdown_file_delivery(tmp_
                             },
                             {
                                 "id": "tc-write-1",
-                                "name": "write_session_file",
+                                "name": "write_workspace_file",
                                 "args": {
-                                    "filename": "summary.md",
+                                    "path": "summary.md",
                                     "content": "# 2026-12 订单分析总结\n\n已成功汇总 299 笔订单数据。\n",
                                 },
+                            },
+                        ],
+                    ),
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": "tc-publish-1",
+                                "name": "publish_workspace_file",
+                                "args": {"path": "summary.md"},
                             },
                         ],
                     ),

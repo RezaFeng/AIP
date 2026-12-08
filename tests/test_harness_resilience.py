@@ -21,7 +21,7 @@ from app.services.runtime.ag_ui_projection import register_ag_ui_delivery_hook
 from app.services.runtime.executor import execute_text_run
 from app.services.runtime.manager import claim_run, create_run, request_cancel
 from app.services.sessions.ag_ui_history import public_history
-from app.services.sessions.files import write_session_file_tool
+from app.services.sessions.files import publish_workspace_file_tool
 from app.services.sessions.runs import load_session_message_details
 from app.services.sessions.workspace_fs import (
     edit_workspace_file_tool,
@@ -163,12 +163,12 @@ def test_incomplete_multi_step_runs_heal_checkpoint_tape_and_preserve_tool_histo
                         recovery=RecoveryPolicy.IDEMPOTENT,
                     ),
                 )
-                w_sess = write_session_file_tool(ctx)
+                w_sess = publish_workspace_file_tool(ctx)
                 attach_tool_spec(
                     w_sess,
                     ToolSpec(
-                        name="write_session_file",
-                        factory=write_session_file_tool,
+                        name="publish_workspace_file",
+                        factory=publish_workspace_file_tool,
                         enabled=lambda _r: True,
                         requires_approval=False,
                         effect=ToolEffect.READ,
@@ -231,8 +231,8 @@ def test_incomplete_multi_step_runs_heal_checkpoint_tape_and_preserve_tool_histo
                         tool_calls=[
                             {
                                 "id": "tc-stage",
-                                "name": "write_session_file",
-                                "args": {"filename": "draft_report.md", "content": "初稿内容"},
+                                "name": "publish_workspace_file",
+                                "args": {"path": "drafts/outline.md", "filename": "draft_report.md"},
                             }
                         ],
                     ),
@@ -561,12 +561,24 @@ def test_streamed_run_delivery_message_id_matches_public_history_and_exposes_art
 
             async def resolve_tools(_db, active_run: AgentRun):
                 ctx = ToolContext(sessions, active_run.id, active_run.owner_id, active_run.lease_token, settings=settings)
-                w_sess = write_session_file_tool(ctx)
+                w_ws = write_workspace_file_tool(ctx)
+                attach_tool_spec(
+                    w_ws,
+                    ToolSpec(
+                        name="write_workspace_file",
+                        factory=write_workspace_file_tool,
+                        enabled=lambda _r: True,
+                        requires_approval=False,
+                        effect=ToolEffect.READ,
+                        recovery=RecoveryPolicy.IDEMPOTENT,
+                    ),
+                )
+                w_sess = publish_workspace_file_tool(ctx)
                 attach_tool_spec(
                     w_sess,
                     ToolSpec(
-                        name="write_session_file",
-                        factory=write_session_file_tool,
+                        name="publish_workspace_file",
+                        factory=publish_workspace_file_tool,
                         enabled=lambda _r: True,
                         requires_approval=False,
                         effect=ToolEffect.READ,
@@ -574,7 +586,7 @@ def test_streamed_run_delivery_message_id_matches_public_history_and_exposes_art
                         staged=True,
                     ),
                 )
-                return [w_sess], {}
+                return [w_ws, w_sess], {}
 
             model = ScriptedChatModel(
                 responses=[
@@ -582,9 +594,19 @@ def test_streamed_run_delivery_message_id_matches_public_history_and_exposes_art
                         content="",
                         tool_calls=[
                             {
+                                "id": "tc-ws-report",
+                                "name": "write_workspace_file",
+                                "args": {"path": "report.md", "content": "# 报告正文\n"},
+                            }
+                        ],
+                    ),
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
                                 "id": "tc-report",
-                                "name": "write_session_file",
-                                "args": {"filename": "report.md", "content": "# 报告正文\n"},
+                                "name": "publish_workspace_file",
+                                "args": {"path": "report.md"},
                             }
                         ],
                     ),

@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.core.config import get_config
 from app.core.enums.common import UserRole, Visibility
 from app.core.enums.run import RunCallFailure, RunEventType, RunState
-from app.core.enums.tool import ScriptLanguage, ToolEffect, ToolFeedbackFailure, ToolInvocationState, ToolKind
+from app.core.enums.tool import RecoveryPolicy, ScriptLanguage, ToolEffect, ToolFeedbackFailure, ToolInvocationState, ToolKind
 from app.models.auth import Admin
 from app.models.agent import AgentConfig
 from app.models.run import AgentRunEvent
@@ -28,7 +28,6 @@ import app.services.runtime.worker_tools as worker_tools
 from app.services.runtime.executor import execute_text_run
 from app.services.runtime.manager import create_run
 from app.services.tools.script_sandbox import run_script
-from app.services.tools.environments import docker_output
 from app.services.tools.user_tools import snapshot_run_tools
 
 SOURCE = """import json, sys
@@ -67,7 +66,7 @@ def test_script_business_validation_can_be_repaired(tmp_path: Path, effect: Tool
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'feedback.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         try:
-            image = json.loads(await docker_output("image", "inspect", get_config().SCRIPT_SANDBOX_IMAGE))[0]["Id"]
+            image = get_config().SCRIPT_SANDBOX_IMAGE
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
             async with sessions.begin() as db:
@@ -91,6 +90,7 @@ def test_script_business_validation_can_be_repaired(tmp_path: Path, effect: Tool
                         version=1,
                         content_hash="a" * 64,
                         effect=effect,
+                        recovery_policy=RecoveryPolicy.MANUAL if effect == ToolEffect.WRITE else RecoveryPolicy.SAFE,
                         requires_approval=False,
                         verified=True,
                         script_language=ScriptLanguage.PYTHON,

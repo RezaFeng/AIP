@@ -31,7 +31,7 @@ import app.services.tools.code_execution as code_execution_tool_module
 import app.services.sessions.files as session_files_module
 import app.services.runtime.worker_tools as worker_tools_module
 from app.services.artifacts.store import save_upload
-from app.services.tools.code_sandbox import CodeOutputFile
+from app.services.tools.sandbox_provider import SandboxOutputFile
 from app.services.runtime.manager import claim_run, create_run, request_cancel
 from app.services.runtime.worker_tools import make_worker_tool_resolver
 from app.services.tools.registry import ToolRegistry, ToolSpec
@@ -117,15 +117,15 @@ def test_text_artifact_tool_rechecks_authorization(tmp_path: Path, monkeypatch: 
             xlsx_bytes = build_xlsx_bytes([("Summary", [["Item", "Value"], ["Result", "generated"]])])
             sandbox = StaticCodeSandbox(
                 [
-                    [CodeOutputFile(filename="summary.txt", content=b"generated summary")],
-                    [CodeOutputFile(filename="summary.txt", content=b"revised summary")],
+                    [SandboxOutputFile(filename="summary.txt", content=b"generated summary")],
+                    [SandboxOutputFile(filename="summary.txt", content=b"revised summary")],
                     [
-                        CodeOutputFile(filename="summary.pdf", content=pdf_bytes),
-                        CodeOutputFile(filename="summary.xlsx", content=xlsx_bytes),
+                        SandboxOutputFile(filename="summary.pdf", content=pdf_bytes),
+                        SandboxOutputFile(filename="summary.xlsx", content=xlsx_bytes),
                     ],
                 ],
             )
-            resolver = make_worker_tool_resolver(sessions, code_sandbox_backend=sandbox)
+            resolver = make_worker_tool_resolver(sessions, sandbox_manager=sandbox.manager())
             async with sessions() as db:
                 assert await resolver(db, plain) == ([], {})
                 tools, interrupt_on = await resolver(db, enabled)
@@ -134,8 +134,15 @@ def test_text_artifact_tool_rechecks_authorization(tmp_path: Path, monkeypatch: 
                 "ask_user",
                 "list_session_files",
                 "read_session_file",
+                "publish_workspace_file",
+                "delete_session_file",
+                "write_workspace_file",
+                "edit_workspace_file",
+                "read_workspace_file",
+                "list_workspace_files",
                 "update_task_list",
                 "execute_python",
+                "execute_bash",
             }
             list_tool, read_tool = (next(item for item in tools if item.name == name) for name in ("list_session_files", "read_session_file"))
             assert json.loads(await list_tool.ainvoke({})) == [
@@ -191,7 +198,7 @@ def test_text_artifact_tool_rechecks_authorization(tmp_path: Path, monkeypatch: 
                 ),
             )
             assert expired_result["error"] == "generated_artifact_unavailable"
-            assert json.loads(await list_tool.ainvoke({})) == []
+            assert all(item["artifact_id"] != owned.id for item in json.loads(await list_tool.ainvoke({})))
             async with sessions.begin() as db:
                 item = await db.get(type(owned), owned.id)
                 item.expires_at = shanghai_now(naive=True) + timedelta(days=1)

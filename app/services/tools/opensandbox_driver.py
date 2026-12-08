@@ -1,5 +1,4 @@
 import asyncio
-import json
 import secrets
 import shlex
 import time
@@ -10,17 +9,21 @@ from urllib.parse import urlsplit
 
 from code_interpreter import CodeInterpreter, SupportedLanguage
 from code_interpreter.models.code import CodeContext
+from loguru import logger
 from opensandbox import Sandbox
 from opensandbox._async_pool_store import InMemoryAsyncPoolStateStore
+from opensandbox.async_redis_pool_store import AsyncRedisPoolStateStore
 from opensandbox.config import ConnectionConfig
-from opensandbox.exceptions import SandboxException
+from opensandbox.exceptions import SandboxApiException, SandboxException
 from opensandbox.models.execd import Execution, RunCommandOpts
+from opensandbox.models.filesystem import DirectoryListEntry, SearchEntry, WriteEntry
 from opensandbox.models.sandboxes import NetworkPolicy, NetworkRule
 from opensandbox.pool_async import SandboxPoolAsync
 from opensandbox.pool_types import AcquirePolicy, PoolCreationSpec
 
 from app.core.enums.run import RunCallFailure
 from app.core.settings import CodeSandboxSettings
+from app.db.redis_client import get_redis_pool
 from app.services.tools.resources import SandboxConfigurationError, SandboxExecutionError
 from app.services.tools.sandbox_provider import (
     MAX_CODE_BYTES,
@@ -70,6 +73,17 @@ def _format_execution_streams(execution: Execution) -> tuple[int, str, str]:
     return exit_code, "\n".join(stdout_parts), "\n".join(stderr_parts)
 
 
+def _is_sandbox_missing_error(exc: Exception) -> bool:
+    if isinstance(exc, SandboxApiException):
+        if exc.status_code in (404, 410):
+            return True
+        code = str(getattr(exc.error, "code", "") or "").lower()
+        if any(token in code for token in ("not_found", "notfound", "expired", "terminated", "killed")):
+            return True
+    detail = str(exc).lower()
+    return any(token in detail for token in ("404", "not found", "does not exist", "expired", "terminated"))
+
+
 class OpenSandboxInstance:
     def __init__(self, sandbox: Sandbox, interpreter: CodeInterpreter, context: CodeContext) -> None:
         self._sandbox = sandbox
@@ -84,45 +98,28 @@ class OpenSandboxInstance:
             opts=RunCommandOpts(working_directory="/workspace", timeout=timedelta(seconds=timeout_seconds)),
         )
 
-    async def _snapshot_output_dir(self) -> dict[str, tuple[int, int, str]]:
-        py_src = (
-            "import hashlib, json, os, stat\n"
-            "os.makedirs('/output', exist_ok=True)\n"
-            "out = []\n"
-            "for n in sorted(os.listdir('/output')):\n"
-            "  if n.startswith('.'):\n"
-            "    continue\n"
-            "  p = os.path.join('/output', n)\n"
-            "  st = os.lstat(p)\n"
-            "  if stat.S_ISLNK(st.st_mode):\n"
-            "    raise SystemExit(f'symlink:{n}')\n"
-            "  if not stat.S_ISREG(st.st_mode):\n"
-            "    continue\n"
-            "  digest = ''\n"
-            f"  if 0 < st.st_size <= {MAX_OUTPUT_FILE_BYTES}:\n"
-            "    h = hashlib.sha256()\n"
-            "    with open(p, 'rb') as fp:\n"
-            "      while True:\n"
-            "        chunk = fp.read(65536)\n"
-            "        if not chunk:\n"
-            "          break\n"
-            "        h.update(chunk)\n"
-            "    digest = h.hexdigest()\n"
-            "  out.append([n, st.st_size, st.st_mtime_ns, digest])\n"
-            "print(json.dumps(out))\n"
-        )
-        probe = await self._run_helper_cmd(f"python -c {shlex.quote(py_src)}", timeout_seconds=15)
-        exit_code, stdout, stderr = _format_execution_streams(probe)
-        if exit_code != 0:
-            if "symlink:" in stderr:
-                raise ValueError(f"禁止输出符号链接文件: {stderr.strip()}")
-            return {}
-        entries = json.loads(stdout.strip() or "[]")
-        return {str(name): (int(size), int(mtime_ns), str(digest)) for name, size, mtime_ns, digest in entries}
+    async def _snapshot_output_dir(self) -> dict[str, tuple[int, str]]:
+        try:
+            entries = await self._sandbox.files.list_directory(DirectoryListEntry(path="/output", depth=1))
+        except SandboxException as exc:
+            if _is_sandbox_missing_error(exc):
+                return {}
+            raise
+        snapshot: dict[str, tuple[int, str]] = {}
+        for entry in entries:
+            name = Path(entry.path).name
+            if not name or name.startswith("."):
+                continue
+            if entry.entry_type == "symlink":
+                raise ValueError(f"禁止输出符号链接文件: {name}")
+            if entry.entry_type != "file":
+                continue
+            snapshot[name] = (int(entry.size), entry.modified_at.isoformat())
+        return snapshot
 
     async def _collect_changed_output_files(
         self,
-        before: dict[str, tuple[int, int, str]],
+        before: dict[str, tuple[int, str]],
     ) -> list[SandboxOutputFile]:
         after = await self._snapshot_output_dir()
         collected: list[SandboxOutputFile] = []
@@ -231,7 +228,8 @@ class OpenSandboxInstance:
         clean = validate_sandbox_relpath(rel_path, allow_inputs=allow_inputs)
         full_path = f"/workspace/{clean}"
         parent = str(Path(full_path).parent)
-        await self._run_helper_cmd(f"mkdir -p {shlex.quote(parent)}", timeout_seconds=10)
+        if parent != "/workspace":
+            await self._sandbox.files.create_directories([WriteEntry(path=parent, mode=755)])
         if append:
             existing = b""
             with suppress(Exception):
@@ -253,55 +251,46 @@ class OpenSandboxInstance:
 
     async def read_output_file(self, filename: str) -> bytes:
         clean = validate_output_filename(filename)
-        py_src = (
-            "import os, stat\n"
-            f"p = os.path.join('/output', {clean!r})\n"
-            "if not os.path.lexists(p):\n"
-            "  raise SystemExit(2)\n"
-            "st = os.lstat(p)\n"
-            "if stat.S_ISLNK(st.st_mode):\n"
-            "  raise SystemExit(3)\n"
-            "if not stat.S_ISREG(st.st_mode):\n"
-            "  raise SystemExit(2)\n"
-        )
-        probe = await self._run_helper_cmd(f"python -c {shlex.quote(py_src)}", timeout_seconds=10)
-        exit_code, _, _ = _format_execution_streams(probe)
-        if exit_code == 3:
+        full_path = f"/output/{clean}"
+        try:
+            info_map = await self._sandbox.files.get_file_info([full_path])
+        except Exception as exc:
+            raise FileNotFoundError(f"输出目录文件不存在：/output/{clean}") from exc
+        info = info_map.get(full_path)
+        if info is None:
+            raise FileNotFoundError(f"输出目录文件不存在：/output/{clean}")
+        if info.entry_type == "symlink":
             raise ValueError(f"禁止输出符号链接文件: {clean}")
-        if exit_code != 0:
+        if info.entry_type != "file":
             raise FileNotFoundError(f"输出目录文件不存在：/output/{clean}")
         try:
-            return await self._sandbox.files.read_bytes(f"/output/{clean}")
+            return await self._sandbox.files.read_bytes(full_path)
         except Exception as exc:
             raise FileNotFoundError(f"输出目录文件不存在：/output/{clean}") from exc
 
     async def list_files(self, *, include_inputs: bool = True) -> list[SandboxFileEntry]:
-        inc_flag = "True" if include_inputs else "False"
-        py_src = (
-            "import json, os, stat\n"
-            f"inc = {inc_flag}\n"
-            "base = '/workspace'\n"
-            "out = []\n"
-            "for d, dirs, files in os.walk(base, followlinks=False):\n"
-            "  rel_d = os.path.relpath(d, base)\n"
-            "  dirs[:] = [x for x in sorted(dirs) if not x.startswith('.yp-') and (inc or rel_d != '.' or x != 'inputs')]\n"
-            "  for f in sorted(files):\n"
-            "    if f.startswith('.yp-'):\n"
-            "      continue\n"
-            "    p = os.path.join(d, f)\n"
-            "    if os.path.islink(p):\n"
-            "      continue\n"
-            "    st = os.lstat(p)\n"
-            "    if stat.S_ISREG(st.st_mode):\n"
-            "      out.append([os.path.relpath(p, base).replace(os.sep, '/'), st.st_size])\n"
-            "print(json.dumps(out))\n"
-        )
-        probe = await self._run_helper_cmd(f"python -c {shlex.quote(py_src)}", timeout_seconds=15)
-        exit_code, stdout, _ = _format_execution_streams(probe)
-        if exit_code != 0:
-            return []
-        raw_items = json.loads(stdout.strip() or "[]")
-        return [SandboxFileEntry(path=item[0], byte_size=int(item[1])) for item in raw_items]
+        try:
+            entries = await self._sandbox.files.search(SearchEntry(path="/workspace", pattern="*"))
+        except SandboxException as exc:
+            if _is_sandbox_missing_error(exc):
+                return []
+            raise
+        items: list[SandboxFileEntry] = []
+        prefix = "/workspace/"
+        for entry in entries:
+            if entry.entry_type != "file":
+                continue
+            if not entry.path.startswith(prefix):
+                continue
+            rel = entry.path[len(prefix) :]
+            parts = rel.split("/")
+            if not rel or any(part.startswith(".yp-") for part in parts):
+                continue
+            if not include_inputs and parts[0] == "inputs":
+                continue
+            items.append(SandboxFileEntry(path=rel, byte_size=int(entry.size)))
+        items.sort(key=lambda item: item.path)
+        return items
 
     async def export_workspace_tar(self) -> bytes:
         tmp_archive = "/tmp/.yp-ws-export.tar.gz"
@@ -387,8 +376,9 @@ class OpenSandboxInstance:
 class OpenSandboxProvider:
     provider_name = "opensandbox"
 
-    def __init__(self, settings: CodeSandboxSettings) -> None:
+    def __init__(self, settings: CodeSandboxSettings, *, redis_enabled: bool = False) -> None:
         self._settings = settings
+        self._redis_enabled = redis_enabled
         protocol, domain = _parse_service_url(settings.service_url)
         self._connection_config = ConnectionConfig(
             domain=domain,
@@ -423,14 +413,24 @@ class OpenSandboxProvider:
             network_policy=self._network_policy(),
         )
 
+    async def _build_pool_state_store(self):
+        if self._redis_enabled:
+            try:
+                redis = await get_redis_pool()
+                return AsyncRedisPoolStateStore(redis=redis, key_prefix="ypoint:opensandbox:pool")
+            except Exception as exc:
+                logger.warning("OpenSandbox Redis 预热池状态存储不可用，降级为进程内状态存储：{}", type(exc).__name__)
+        return InMemoryAsyncPoolStateStore()
+
     async def _ensure_pool(self) -> SandboxPoolAsync | None:
         if self._settings.warm_pool_max_idle <= 0:
             return None
         if self._pool is None:
+            state_store = await self._build_pool_state_store()
             self._pool = SandboxPoolAsync(
                 pool_name="y-point-code-sandbox",
                 max_idle=self._settings.warm_pool_max_idle,
-                state_store=InMemoryAsyncPoolStateStore(),
+                state_store=state_store,
                 connection_config=self._connection_config,
                 creation_spec=self._creation_spec(),
                 idle_timeout=timedelta(seconds=max(300, self._settings.idle_ttl_seconds)),
@@ -465,8 +465,14 @@ class OpenSandboxProvider:
                 )
             interpreter = await CodeInterpreter.create(sandbox=sandbox, ready_timeout=timedelta(seconds=30))
             context = await interpreter.codes.create_context(SupportedLanguage.PYTHON)
+            await sandbox.files.create_directories(
+                [
+                    WriteEntry(path="/workspace/inputs", mode=755),
+                    WriteEntry(path="/output", mode=755),
+                ]
+            )
             await sandbox.commands.run(
-                "mkdir -p /workspace/inputs /output && ln -sfn /workspace/inputs /input 2>/dev/null || true",
+                "ln -sfn /workspace/inputs /input 2>/dev/null || true",
                 opts=RunCommandOpts(working_directory="/workspace", timeout=timedelta(seconds=10)),
             )
             return OpenSandboxInstance(sandbox, interpreter, context)
@@ -491,8 +497,10 @@ class OpenSandboxProvider:
             else:
                 context = await interpreter.codes.create_context(SupportedLanguage.PYTHON)
             return OpenSandboxInstance(sandbox, interpreter, context)
-        except Exception:
-            return None
+        except Exception as exc:
+            if _is_sandbox_missing_error(exc):
+                return None
+            raise SandboxExecutionError(RunCallFailure.CONNECTION_FAILED, f"连接会话沙箱失败：{exc}") from None
 
     async def run_ephemeral_command(
         self,
@@ -519,13 +527,16 @@ class OpenSandboxProvider:
             connection_config=self._connection_config,
         )
         try:
+            unique_dirs: set[str] = {"/app"}
+            write_entries: list[WriteEntry] = []
             for rel, raw in files.items():
                 target = rel if rel.startswith("/") else f"/app/{rel}"
-                parent = str(Path(target).parent)
-                await sandbox.commands.run(f"mkdir -p {shlex.quote(parent)}", opts=RunCommandOpts(timeout=timedelta(seconds=10)))
-                await sandbox.files.write_file(target, raw, mode=644)
+                unique_dirs.add(str(Path(target).parent))
+                write_entries.append(WriteEntry(path=target, data=raw, mode=644))
+            await sandbox.files.create_directories([WriteEntry(path=d, mode=755) for d in sorted(unique_dirs)])
             stdin_path = "/tmp/.yp-stdin"
-            await sandbox.files.write_file(stdin_path, stdin_bytes, mode=600)
+            write_entries.append(WriteEntry(path=stdin_path, data=stdin_bytes, mode=600))
+            await sandbox.files.write_files(write_entries)
             cmdline = " ".join(shlex.quote(part) for part in command) + f" < {stdin_path}"
             execution = await asyncio.wait_for(
                 sandbox.commands.run(cmdline, opts=RunCommandOpts(working_directory="/app", timeout=timedelta(seconds=timeout_seconds))),
