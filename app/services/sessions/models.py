@@ -21,13 +21,13 @@ from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.workspace import WorkspaceDispatch
 from app.services.providers.model_availability import model_availability_notice
-from app.services.runtime.conversation_history import cancelled_run_messages
+from app.services.harness.context import cancelled_run_messages
 from app.services.providers.model_adapter import thinking_request_options, validate_output_token_setting
 from app.models.skill import AgentSkill
 from app.models.mcp import AgentMcpConnection
 from app.models.tool import AgentTool
 from app.schemas.agent_session import SessionModelOptionOut
-from app.services.runtime.adapter import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
+from app.services.harness.context import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
 from app.services.workspace.handoff import workspace_run_visible
 
 MAX_HANDOFF_TURNS = 100

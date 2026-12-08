@@ -21,12 +21,17 @@ from app.schemas.tool import ToolCreateIn, ToolEnvironmentRetryIn, ToolTestIn, T
 from app.services.auth.identity import audit
 from app.services.mcp.access import can_access_script_tool
 from app.services.mcp.policy import tool_callability_snapshot
-from app.services.tools.builtin_catalog import list_builtin_tools
+from app.services.tools.definitions import list_builtin_tools
 from app.services.tools.definitions import model_tool_name, tool_display_name, validate_tool_definition, version_fields
-from app.services.tools.environments import environment_output, initial_environment_fields, pin_script_image, require_script_environment
+from app.services.tools.sandbox.script_runner import (
+    environment_output,
+    initial_environment_fields,
+    pin_script_image,
+    require_script_environment,
+)
 from app.services.tools.execution import ToolCapacityError, tool_execution_slot
-from app.services.tools.sandbox_sessions import resolve_default_sandbox_provider
-from app.services.tools.script_sandbox import SandboxConfigurationError, SandboxExecutionError, run_script
+from app.services.tools.sandbox.sessions import resolve_default_sandbox_provider
+from app.services.tools.sandbox.script_runner import SandboxConfigurationError, SandboxExecutionError, run_script
 from app.services.tools.user_tools import cancel_tool_runs
 
 router = APIRouter(prefix="/tools", tags=["tools"])

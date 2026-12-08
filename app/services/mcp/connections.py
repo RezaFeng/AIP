@@ -12,7 +12,7 @@ from app.models.mcp import McpConnection, RunMcpTool
 from app.models.run import AgentRun
 from app.services.mcp.auth import auth_config, http_credentials
 import app.services.mcp.outbound_policy as outbound_policy
-from app.services.runtime.manager import request_cancel
+from app.services.runs.lifecycle import request_cancel
 
 
 def stdio_profiles(settings: McpSettings | None = None) -> dict[str, dict]:

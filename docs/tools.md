@@ -265,7 +265,7 @@ MCP 服务与脚本工具完全解耦，模型定义见 [mcp.py](../app/models/m
 
 #### 对话内放行与撤销
 
-审批中断查询与会话放行策略逻辑见 [approval.py](../app/services/sessions/approval.py) 与 [agent_sessions.py](../app/api/v1/agent_sessions.py)，支持 `once` / `tool` / `all` 放行范围并通过 `GET/DELETE /api/v1/agents/{agent_id}/sessions/{session_id}/approval-policy` 查看与按版本撤销。
+审批中断查询与会话放行策略逻辑见 [approval.py](../app/services/runs/approval.py) 与 [agent_sessions.py](../app/api/v1/agent_sessions.py)，支持 `once` / `tool` / `all` 放行范围并通过 `GET/DELETE /api/v1/agents/{agent_id}/sessions/{session_id}/approval-policy` 查看与按版本撤销。
 
 #### 传输、安全与出站策略
 
@@ -424,11 +424,11 @@ AG-UI `resume.payload` 的项目扩展：
 
 ### Run 内 MCP 会话与运行期执行
 
-常驻 Worker 为每个 Run 在进程内维护独立的轻量化客户端池，入口分别为 [sessions.py](../app/services/mcp/sessions.py)（`RunMcpSessions`）、[provider.py](../app/services/mcp/provider.py)（`McpToolProvider`）、[sdk_adapter.py](../app/services/mcp/sdk_adapter.py)（取消通知、目录缓存与 `notifications/tools/list_changed` 监听）、[tools.py](../app/services/mcp/tools.py)（传输限流、兼容性校验与错误回传）以及 [worker_tools.py](../app/services/runtime/worker_tools.py)（`McpToolSource` 与 `WorkerToolResolver`）。
+常驻 Worker 为每个 Run 在进程内维护独立的轻量化客户端池，入口分别为 [sessions.py](../app/services/mcp/sessions.py)（`RunMcpSessions`）、[provider.py](../app/services/mcp/provider.py)（`McpToolProvider`）、[sdk_adapter.py](../app/services/mcp/sdk_adapter.py)（取消通知、目录缓存与 `notifications/tools/list_changed` 监听）、[tools.py](../app/services/mcp/tools.py)（传输限流、兼容性校验与错误回传）以及 [worker_tools.py](../app/services/harness/tool_assembly.py)（`McpToolSource` 与 `WorkerToolResolver`）。
 
-运行期以实时的 `McpConnection` 作为连接配置与凭据的单一真相源；每次 HTTP 响应独立按 `MCP_RESPONSE_MAX_BYTES` 限流；结果脱敏在 [results.py](../app/services/mcp/results.py) 中仅针对连接凭据与敏感鉴权字段执行，普通文本不会被误清空。无状态 Streamable HTTP 连接支持同连接并发调用与断连透明重建；有状态连接（服务端协商 `Mcp-Session-Id` 或 `stdio`）在同一 Run 内串行复用。Run 结束或中断退出时由 [executor.py](../app/services/runtime/executor.py) 统一调用 `close_run` 释放资源（HTTP 尽力发送 `DELETE`，`stdio` 回收容器与临时目录），不维护跨 Worker 的数据库 MCP 归属租约表。
+运行期以实时的 `McpConnection` 作为连接配置与凭据的单一真相源；每次 HTTP 响应独立按 `MCP_RESPONSE_MAX_BYTES` 限流；结果脱敏在 [results.py](../app/services/mcp/results.py) 中仅针对连接凭据与敏感鉴权字段执行，普通文本不会被误清空。无状态 Streamable HTTP 连接支持同连接并发调用与断连透明重建；有状态连接（服务端协商 `Mcp-Session-Id` 或 `stdio`）在同一 Run 内串行复用。Run 结束或中断退出时由 [executor.py](../app/services/harness/engine.py) 统一调用 `close_run` 释放资源（HTTP 尽力发送 `DELETE`，`stdio` 回收容器与临时目录），不维护跨 Worker 的数据库 MCP 归属租约表。
 
-远端工具返回 `isError=True` 时视为已确认的业务失败，经凭据脱敏与长度裁剪后通过 `MCPToolError`（[arguments.py](../app/services/tools/arguments.py)）交回模型自我修正；写操作仅在请求发出后发生传输断开或超时等结果不明异常时记为 `result_unknown`，所有工具失败均输出脱敏的结构化服务端日志。
+远端工具返回 `isError=True` 时视为已确认的业务失败，经凭据脱敏与长度裁剪后通过 `MCPToolError`（[arguments.py](../app/services/tools/execution.py)）交回模型自我修正；写操作仅在请求发出后发生传输断开或超时等结果不明异常时记为 `result_unknown`，所有工具失败均输出脱敏的结构化服务端日志。
 
 <a id="静态工具上下文预算"></a>
 
@@ -478,7 +478,7 @@ GET /api/v1/artifacts/{artifact_id}/result-page?expected_sha256=<sha256>&offset=
 
 ## MCP 工具搜索与按需 Schema
 
-默认 `MCP_TOOL_SCHEMA_MODE=static`，保留每次向模型绑定本轮全部有效工具 Schema 的行为。工具较多时，维护者可在 API/Worker 的一致配置中设为 `dynamic`。此设置只改变模型接收哪些参数声明；Agent 关联、RunTool 固定版本、当前用户授权、凭据借用、审批和实际执行入口沿用原规则。内置系统工具（目录唯一数据源见 [builtin_catalog.py](../app/services/tools/builtin_catalog.py)）仍按原方式绑定；当已绑定用户 Tool 超过 10 个时，脚本工具亦与 MCP 工具一并按需延迟加载。
+默认 `MCP_TOOL_SCHEMA_MODE=static`，保留每次向模型绑定本轮全部有效工具 Schema 的行为。工具较多时，维护者可在 API/Worker 的一致配置中设为 `dynamic`。此设置只改变模型接收哪些参数声明；Agent 关联、RunTool 固定版本、当前用户授权、凭据借用、审批和实际执行入口沿用原规则。内置系统工具（目录唯一数据源见 [builtin_catalog.py](../app/services/tools/definitions.py)）仍按原方式绑定；当已绑定用户 Tool 超过 10 个时，脚本工具亦与 MCP 工具一并按需延迟加载。
 
 动态模式存在延迟加载工具时提供平台工具 `tool_search`。模型调用 `tool_search(query, limit=5, offset=0)`，搜索本轮已解析且仍有权限的 MCP/脚本 Tool 集合；不扫描全站工具、不调用远端发现、不连接未关联的连接，也不执行业务操作。
 

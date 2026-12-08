@@ -33,10 +33,10 @@ from app.models.tool import ToolInvocation
 from app.services.mcp.agent_binding import load_run_mcp_tools, snapshot_run_mcp_tools
 from app.services.mcp.provider import McpToolProvider
 from app.services.mcp.sessions import RunMcpSessions
-from app.services.runtime.calls import load_run_calls
-from app.services.runtime.executor import execute_text_run
-from app.services.runtime.manager import claim_run, create_run
-from app.services.runtime.worker_tools import make_worker_tool_resolver
+from app.services.runs.queries import load_run_calls
+from app.services.harness.engine import execute_text_run
+from app.services.runs.lifecycle import claim_run, create_run
+from app.services.harness.tool_assembly import make_worker_tool_resolver
 
 
 @asynccontextmanager

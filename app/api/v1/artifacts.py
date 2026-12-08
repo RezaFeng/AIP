@@ -45,7 +45,7 @@ from app.services.artifacts.sources import load_read_source_artifact_ids
 from app.services.artifacts.preview import PREVIEW_MEDIA_TYPES, build_artifact_preview
 from app.services.artifacts.message_attachments import load_run_context_artifact_ids
 from app.services.artifacts.private_blob_store import delete_blob, read_blob, using_s3
-from app.services.tools.results import read_result_page
+from app.services.tools.builtin.tool_results import read_result_page
 from app.services.workspace.handoff import workspace_origin, workspace_run_visible
 
 router = APIRouter(prefix="/artifacts", tags=["artifacts"])

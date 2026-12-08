@@ -18,15 +18,12 @@ from app.models.auth import Admin
 from app.models.base import CustomBaseModel
 from app.models.run import AgentRun, AgentRunEvent, RunInterrupt
 from app.models.session import AgentSession
-from app.services.runtime.approval_policy import denied_in_run
-from app.services.runtime.context_engine import (
-    STATIC_DYNAMIC_TOOL_THRESHOLD,
-    mask_old_tool_observations,
-)
-from app.services.runtime.executor import execute_text_run
-from app.services.runtime.interrupts import resolve_interrupt
-from app.services.runtime.manager import create_run
-from app.services.runtime.task_list import build_task_list_spec
+from app.services.runs.approval import denied_in_run
+from app.services.harness.context import STATIC_DYNAMIC_TOOL_THRESHOLD, mask_old_tool_observations
+from app.services.harness.engine import execute_text_run
+from app.services.runs.interrupts import resolve_interrupt
+from app.services.runs.lifecycle import create_run
+from app.services.tools.builtin.task_list import build_task_list_spec
 from app.services.tools.registry import ToolContext, ToolSpec, attach_tool_spec
 
 

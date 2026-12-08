@@ -27,7 +27,7 @@ from app.schemas.provider import ProviderUpdateIn
 import app.services.artifacts.message_attachments as message_attachments
 from app.services.artifacts.store import ArtifactValidationError, save_upload
 from app.services.artifacts.attachment_text import extract_context_text
-from app.services.runtime.manager import create_run
+from app.services.runs.lifecycle import create_run
 
 
 def test_environment_limits_and_default_consistency(monkeypatch: pytest.MonkeyPatch) -> None:

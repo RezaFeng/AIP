@@ -15,7 +15,7 @@ from app.core.lifespan import lifespan
 from app.core.middleware import ArtifactUploadLimitMiddleware, MyMiddleware
 from app.core.exception_handlers import register_exception_handlers
 from app.core.response import api_response
-from app.services.runtime.ag_ui_projection import register_ag_ui_delivery_hook
+from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
 from app.services.workspace.hooks import register_workspace_run_hooks
 from app.api import api
 

@@ -28,9 +28,9 @@ from app.models.workspace import WorkspaceDispatch, WorkspaceThread
 from app.services.sessions.ag_ui_history import protocol_conflict
 from app.services.agents.access import can_use_agent
 from app.services.auth.identity import audit
-from app.services.runtime.event_stream import notify_run_event, notify_workspace_event
-from app.services.runtime.manager import TERMINAL_STATES, RunConflictError, create_run, get_event_seq, request_cancel
-from app.services.runtime.interrupts import resolve_interrupt
+from app.services.runs.streaming.bus import notify_run_event, notify_workspace_event
+from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError, create_run, get_event_seq, request_cancel
+from app.services.runs.interrupts import resolve_interrupt
 from app.services.sessions.runs import check_context_files, save_run_attachments, uploaded_artifacts
 from app.services.skills.package_runtime import snapshot_run_skills
 from app.services.workspace.continuation import ensure_workspace_retry_safe, is_workspace_continue, workspace_retry_input

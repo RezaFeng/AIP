@@ -36,16 +36,16 @@ from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.skill import RunSkill
 from app.models.skill import SkillTemplate
-import app.services.tools.code_execution as code_execution_tool_module
+import app.services.tools.builtin.code_execution as code_execution_tool_module
 import app.services.skills.packages as packages
 import app.services.skills.reports as skill_reports
 import app.services.artifacts.message_attachments as message_attachments
-import app.services.runtime.worker_tools as worker_tools
-from app.services.tools.sandbox_provider import SandboxOutputFile
+import app.services.harness.tool_assembly as worker_tools
+from app.services.tools.sandbox.provider import SandboxOutputFile
 from app.api.v1 import artifacts as artifact_api
 from app.services.skills.package_runtime import load_run_skill_files
-from app.services.runtime.executor import execute_text_run
-from app.services.runtime.worker_tools import make_worker_tool_resolver
+from app.services.harness.engine import execute_text_run
+from app.services.harness.tool_assembly import make_worker_tool_resolver
 from tests.artifact_fixtures import StaticCodeSandbox, build_docx_bytes
 from tests.test_skills import SkillModel, skill_text
 
@@ -1110,7 +1110,7 @@ def test_single_template_accepts_omitted_or_blank_name(template_name: str | None
 @pytest.mark.parametrize("template_name", [None, "", " ", "missing.docx", "../outside.docx", "report.docx"])
 def test_report_template_selection_error_has_scoped_choices(template_name: str | None) -> None:
     """空名称、多模板重名和无效路径只反馈当前固定版本的可选项，不猜测模板或终止整轮。"""
-    from app.services.tools.arguments import ToolArgumentsError
+    from app.services.tools.execution import ToolArgumentsError
 
     async def exercise() -> None:
         """以真实多模板记录验证错误反馈范围，另一版本与另一个 Skill 的模板不能泄漏。"""

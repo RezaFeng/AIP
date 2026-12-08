@@ -17,8 +17,8 @@ from app.core.enums.run import RunModelFailureReason, RunRuntimeFailureReason, R
 from app.models.auth import Admin
 from app.models.run import AgentRun
 from app.models.base import Base
-from app.services.runtime.call_failures import ToolExecutionError
-from app.services.runtime.execution_context import (
+from app.services.tools.failures import ToolExecutionError
+from app.services.harness.context import (
     FinalizeCheckResult,
     LoopOutcome,
     PostTurnDecision,
@@ -27,7 +27,7 @@ from app.services.runtime.execution_context import (
     RunContext,
     RunExecutionContext,
 )
-from app.services.runtime.executor import (
+from app.services.harness.engine import (
     AuthorizedToolsMiddleware,
     EXECUTION_EXCEPTION_POLICIES,
     LeaseMonitorError,
@@ -43,7 +43,7 @@ from app.services.runtime.executor import (
     reconcile_checkpoint,
     run_loop,
 )
-from app.services.runtime.manager import (
+from app.services.runs.lifecycle import (
     ModelCallBudgetExceeded,
     RunConflictError,
     TokenBudgetExceeded,
@@ -53,7 +53,7 @@ from app.services.runtime.manager import (
     get_owned_messages,
     request_cancel,
 )
-from app.services.runtime.adapter import RuntimeRunConfig
+from app.services.harness.context import RuntimeRunConfig
 from app.services.tools.execution import ToolCapacityError
 
 
@@ -233,7 +233,7 @@ def test_prepare_and_reconcile_stages_fail_fast_independently(tmp_path: Path) ->
 
 def test_run_loop_and_finalize_support_pluggable_post_turn_processors(tmp_path: Path, monkeypatch) -> None:
     """可插拔 PostTurnProcessor 能触发轮后一次重试、改写终态文本并独立拦截交付失败。"""
-    import app.services.runtime.executor as executor_module
+    import app.services.harness.engine as executor_module
 
     class CustomRetryAndRewriteProcessor:
         """首轮要求重试，终态改写助手答复或按标记阻断交付。"""

@@ -39,18 +39,18 @@ Agent 会话通过 AG-UI 提交。工作区的自动匹配、指定 Agent 与多
 | `app/api/v1/agent_sessions.py`、`app/services/sessions/runs.py`、`app/services/sessions/ag_ui_history.py` | 会话创建/编辑/删除、模型切换、附件检查与统计；`sessions/runs.py` 承载建 Run 事务、`get_authorized_run`、`build_run_stream` 与 `load_session_message_details` 供 AG-UI 与 Runs 复用，[test_architecture_imports.py](../tests/test_architecture_imports.py) 强制约束单向依赖、服务按 12 大业务域子包组织与内部模块边界、基础域（`auth`/`providers`）禁止上行依赖、models/api.v1/schemas 单层扁平、`__init__.py` 零桶式重导出、无跨模块私有导入、无函数内延迟导入、枚举按领域子模块直引、服务层零 `get_config()` 引用及全图无环（DAG）。 |
 | `app/api/v1/workspace_chat.py`、`app/api/v1/workflows.py` | 工作区主对话路由（薄接口层）、Workflow 草稿与发布执行，所有共享派发与主对话编排下沉至 `app/services/workspace/`。 |
 | `app/services/workspace/`（`threads.py`、`coordination.py`、`routing.py`、`handoff.py`、`hooks.py`、`projection.py`、`stream.py`、`cleanup.py`、`continuation.py`） | `workspace/threads.py` 承担工作区主对话生命周期、中断处置、统一轮次派发与回退编排；其余模块负责路由评分与 `routing_reasons`、Token 预算组装、Chunk-ID 引用校验、20 轮分页投影、多路复用 SSE 与定期物理清理。 |
-| `app/api/v1/runs.py`、`app/services/runtime/platform_runs.py`、`runtime/model_calls.py` | Run 状态、消息、中断读取、调用与模型尝试、取消、协议快照和观察流。管理员平台列表使用受限投影，Run 详情单独校验访问权。 |
+| `app/api/v1/runs.py`、`app/services/runs/queries.py`、`runtime/model_calls.py` | Run 状态、消息、中断读取、调用与模型尝试、取消、协议快照和观察流。管理员平台列表使用受限投影，Run 详情单独校验访问权。 |
 | `app/services/providers/model_adapter.py` | 将已启用的供应商与模型配置转换为 LangChain 聊天模型。 |
-| `app/services/runtime/manager.py`、`runtime/hooks.py` | Run 状态、幂等键、租约、消息和事件队列事务（事件序号由 `yp_agent_run_event_seq` 维护）；`runtime/hooks.py` 提供领取槽位检查、状态变更通知、调度阻塞谓词与交付消息 ID 解析扩展点。 |
-| `app/services/runtime/event_stream.py` | 流式文本与思考事件内存合并刷盘及 Redis Pub/Sub 单运行/多通道动态唤醒订阅。 |
+| `app/services/runs/lifecycle.py`、`runtime/hooks.py` | Run 状态、幂等键、租约、消息和事件队列事务（事件序号由 `yp_agent_run_event_seq` 维护）；`runtime/hooks.py` 提供领取槽位检查、状态变更通知、调度阻塞谓词与交付消息 ID 解析扩展点。 |
+| `app/services/runs/streaming/bus.py` | 流式文本与思考事件内存合并刷盘及 Redis Pub/Sub 单运行/多通道动态唤醒订阅。 |
 | `app/services/agents/access.py` | Agent 所有者与指定用户授权检查，供会话、Run、SSE 和 worker 复用。 |
-| `app/cli/run_worker.py`、`app/services/runtime/dispatcher.py`、`executor.py`、`execution_context.py`、`worker_tools.py` | 独立 Worker 进程通过 `RunQueue`/`DatabaseRunQueue` 批量领取队列任务（配合 `SchedulingPolicy` 与 `(state, create_time, id)` 复合索引）。`runtime/executor.py` 按准备、检查点对账、执行循环和终态交付四阶段调度，配合 `RunExecutionContext`、`RunContext` 与可插拔 `PostTurnProcessor` 处理器统一收敛异常与交付规则；`runtime/worker_tools.py` 承担 Worker 运行期全平台工具装配入口。 |
-| `app/services/runtime/adapter.py`、`prompt_assembly.py` | 配置 DeepAgents 工具、检查点线程和长会话摘要（摘要调用计入 Run 预算）；`build_system_prompt` 将系统提示固定为静态前缀并复用 DeepAgents 内置 Prompt Caching 中间件，外部资料经 `prompt_assembly.py` 的随机防逃逸边界封装进本轮上下文消息。 |
-| `app/services/runtime/checkpoint.py` | 打开独立的 LangGraph SQLite 或 PostgreSQL Checkpointer。 |
+| `app/cli/run_worker.py`、`app/services/worker/dispatcher.py`、`executor.py`、`execution_context.py`、`worker_tools.py` | 独立 Worker 进程通过 `RunQueue`/`DatabaseRunQueue` 批量领取队列任务（配合 `SchedulingPolicy` 与 `(state, create_time, id)` 复合索引）。`runtime/executor.py` 按准备、检查点对账、执行循环和终态交付四阶段调度，配合 `RunExecutionContext`、`RunContext` 与可插拔 `PostTurnProcessor` 处理器统一收敛异常与交付规则；`runtime/worker_tools.py` 承担 Worker 运行期全平台工具装配入口。 |
+| `app/services/harness/graph.py`、`prompt_assembly.py` | 配置 DeepAgents 工具、检查点线程和长会话摘要（摘要调用计入 Run 预算）；`build_system_prompt` 将系统提示固定为静态前缀并复用 DeepAgents 内置 Prompt Caching 中间件，外部资料经 `prompt_assembly.py` 的随机防逃逸边界封装进本轮上下文消息。 |
+| `app/services/harness/graph.py` | 打开独立的 LangGraph SQLite 或 PostgreSQL Checkpointer。 |
 | `app/services/artifacts/`（`store.py`、`message_attachments.py`、`attachment_text.py` 等） | 私有文件存储、消息附件引用、常见文件文本提取和清理。 |
 | `app/services/tools/`（`registry.py`、`code_execution.py`、`code_sandbox.py`） | 统一 `ToolSource` / `ToolSpec` 元数据契约与 `ToolRegistry` 注册表，管理按 `BuiltinCapability` 门控的无网络受限代码沙箱 `execute_python`（对应 `Dockerfile.code-sandbox`）与按会话授权读写产物；单次调用经 `CURRENT_VERIFIED_TOOL` 复用已核对的工具版本快照，避免与授权阶段重复查库。 |
 | `app/services/tools/`（`definitions.py`、`user_tools.py`、`environments.py`、`resources.py`） | `definitions.py` 定义纯 Tool 命名、Schema、依赖规范与定义校验契约；`user_tools.py` 负责授权与运行快照，`resources.py` 管理容器输出限额与工作区资源生命周期，`environments.py` 负责依赖准备与缓存校验。 |
-| `app/services/tools/script_sandbox.py`、`app/services/mcp/tools.py`、`mcp/stdio.py` | 在 Docker 中执行脚本；通过标准 HTTP 或容器 stdio 发现和调用 MCP 工具，按会话缓存工具目录并在 `list_changed` 时失效，统一处理协议与结果限额。 |
+| `app/services/tools/sandbox/script_runner.py`、`app/services/mcp/tools.py`、`mcp/stdio.py` | 在 Docker 中执行脚本；通过标准 HTTP 或容器 stdio 发现和调用 MCP 工具，按会话缓存工具目录并在 `list_changed` 时失效，统一处理协议与结果限额。 |
 | `app/services/mcp/`（`access.py`、`connections.py`、`policy.py`）与 `sessions/approval.py` | `mcp/access.py` 提供连接有效性、授权与撤权校验唯一入口；管理 MCP 连接（含 `stateful` 标记）、固定执行配置与凭据，并计算分层审批、会话放行与按单工具核查的 `is_session_tool_allowed`。 |
 | `ypoint_cli` | `yp` 命令实现；开发启动、部署初始化、Compose 转发与部署检查。入口与参数见[统一 CLI](cli.md)。 |
 | `app/services/mcp/`（`tool_search.py`、`sessions.py`、`results.py`） | 在固定授权集合内搜索并加载 Schema；按单次归属更新与 `stateful` 标记管理 Run 内协议会话与大结果私有快照。 |

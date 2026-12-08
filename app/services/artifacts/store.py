@@ -44,8 +44,8 @@ from app.models.tool import SandboxLease, UserTool
 from app.services.agents.access import can_access_run_agent
 from app.services.artifacts.pptx_extract import PPTX_MEDIA_TYPE
 from app.services.artifacts.private_blob_store import delete_blob, old_blob_batches, store_blob, using_s3
-from app.services.runtime.event_stream import notify_run_event
-from app.services.runtime.manager import allocate_event_sequences
+from app.services.runs.streaming.bus import notify_run_event
+from app.services.runs.lifecycle import allocate_event_sequences
 
 MAX_FILES = 5
 

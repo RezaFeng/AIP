@@ -36,9 +36,9 @@ from app.models.artifact import Artifact
 from app.models.base import Base, shanghai_now
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
-from app.services.runtime.dispatcher import dispatch_next_run
-from app.services.runtime.checkpoint import open_async_checkpointer
-from app.services.runtime.manager import (
+from app.services.worker.dispatcher import dispatch_next_run
+from app.services.harness.graph import open_async_checkpointer
+from app.services.runs.lifecycle import (
     RunConflictError,
     acknowledge_cancel,
     claim_run,

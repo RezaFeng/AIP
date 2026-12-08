@@ -118,7 +118,7 @@ class _StaticSandboxInstance:
         self.outputs: dict[str, bytes] = {}
 
     async def exec_python(self, code: str, *, timeout_seconds: int):
-        from app.services.tools.sandbox_provider import SandboxExecResult, SandboxOutputFile
+        from app.services.tools.sandbox.provider import SandboxExecResult, SandboxOutputFile
 
         input_files = [
             SandboxOutputFile(filename=path.removeprefix("inputs/"), content=raw)
@@ -142,7 +142,7 @@ class _StaticSandboxInstance:
         )
 
     async def exec_bash(self, command: str, *, cwd: str = "/workspace", timeout_seconds: int, env=None):
-        from app.services.tools.sandbox_provider import SandboxExecResult
+        from app.services.tools.sandbox.provider import SandboxExecResult
 
         return SandboxExecResult(
             exit_code=0,
@@ -172,7 +172,7 @@ class _StaticSandboxInstance:
         return self.outputs[filename]
 
     async def list_files(self, *, include_inputs: bool = True):
-        from app.services.tools.sandbox_provider import SandboxFileEntry
+        from app.services.tools.sandbox.provider import SandboxFileEntry
 
         return [
             SandboxFileEntry(path=p, byte_size=len(raw))
@@ -218,6 +218,6 @@ class StaticCodeSandbox:
         self._instances.clear()
 
     def manager(self, settings=None):
-        from app.services.tools.sandbox_sessions import SandboxSessionManager
+        from app.services.tools.sandbox.sessions import SandboxSessionManager
 
         return SandboxSessionManager(provider=self, settings=settings)

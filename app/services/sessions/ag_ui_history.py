@@ -7,13 +7,13 @@ from app.core.custom_exception import CustomException
 from app.core.enums.common import MessageRole
 from app.core.enums.run import AgUiConflictReason, SessionSubmissionReason
 from app.models.run import AgentRun, AgentRunEventSequence, AgentRunMessage, AgentRunPublicHistory
-from app.services.runtime.ag_ui_projection import (
+from app.services.runs.streaming.ag_ui import (
     PUBLIC_HISTORY_PROJECTION_VERSION,
     cache_public_history_messages,
     load_projection,
     projection_messages,
 )
-from app.services.runtime.manager import TERMINAL_STATES
+from app.services.runs.lifecycle import TERMINAL_STATES
 from app.services.sessions.models import inherited_messages
 
 

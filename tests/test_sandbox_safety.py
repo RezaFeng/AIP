@@ -26,10 +26,15 @@ from app.core.enums.tool import ScriptLanguage, ToolEffect, ToolEnvironmentState
 from app.models.base import Base, shanghai_now
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.models.tool import ToolExecutionLease
-import app.services.tools.script_sandbox as script_sandbox
-import app.services.tools.environments as tool_environments
-from app.services.runtime.call_failures import tool_exception_failure
-from app.services.tools.script_sandbox import SandboxConfigurationError, SandboxExecutionError, ScriptEnvironment, run_script
+import app.services.tools.sandbox.script_runner as script_sandbox
+import app.services.tools.sandbox.script_runner as tool_environments
+from app.services.tools.failures import tool_exception_failure
+from app.services.tools.sandbox.script_runner import (
+    SandboxConfigurationError,
+    SandboxExecutionError,
+    ScriptEnvironment,
+    run_script,
+)
 from ypoint_cli import deploy
 
 CURRENT = "sha256:" + "a" * 64
@@ -489,7 +494,7 @@ def test_require_script_environment_validates_pinned_image_and_failed_state() ->
 
 def test_async_managed_workspace_runs_blocking_io_in_thread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """工作区目录加锁、容量检查与清理均通过 asyncio.to_thread 执行，不阻塞事件循环。"""
-    import app.services.tools.resources as tool_resources
+    import app.services.tools.sandbox.resources as tool_resources
 
     monkeypatch.setattr(get_config(), "SCRIPT_DEPENDENCY_STORAGE_DIR", str(tmp_path / "deps"))
     thread_calls = []

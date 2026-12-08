@@ -35,10 +35,10 @@ from app.services.artifacts.message_attachments import (
     load_message_artifacts,
     load_message_attachments,
 )
-from app.services.runtime.ag_ui_projection import EVENT_ADAPTER, load_projection, replay_live_deltas_into_projection
-from app.services.runtime.calls import load_run_calls
-from app.services.runtime.event_stream import LiveStreamSubscription, run_stream_key
-from app.services.runtime.manager import (
+from app.services.runs.streaming.ag_ui import EVENT_ADAPTER, load_projection, replay_live_deltas_into_projection
+from app.services.runs.queries import load_run_calls
+from app.services.runs.streaming.bus import LiveStreamSubscription, run_stream_key
+from app.services.runs.lifecycle import (
     TERMINAL_STATES,
     RunConflictError,
     RunNotFoundError,
@@ -47,7 +47,7 @@ from app.services.runtime.manager import (
     get_owned_run,
     replay_events,
 )
-from app.services.runtime.presentation import load_run_presentation
+from app.services.runs.queries import load_run_presentation
 from app.services.sessions.models import effective_session_model, session_model_conflict, validate_session_model
 from app.services.skills.package_runtime import snapshot_run_skills
 from app.services.tools.user_tools import snapshot_run_tools

@@ -23,10 +23,10 @@ from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool
 from app.models.run import AgentRun, AgentRunEvent
 from app.models.tool import ToolInvocation
 from app.services.mcp.agent_binding import mcp_model_tool_name
-from app.services.runtime.executor import execute_text_run
-from app.services.runtime.interrupts import resolve_interrupt
-from app.services.sessions.approval import allowed_session_tools
-from app.services.runtime.worker_tools import make_worker_tool_resolver
+from app.services.harness.engine import execute_text_run
+from app.services.runs.interrupts import resolve_interrupt
+from app.services.runs.approval import allowed_session_tools
+from app.services.harness.tool_assembly import make_worker_tool_resolver
 from tests.test_ag_ui import environment
 
 URL = "/api/v1/agents/1/ag-ui"
@@ -377,7 +377,7 @@ def test_http_rejects_unauthorized_session_grants_without_mutating_approval(tmp_
 def test_revocation_after_model_response_prevents_unapproved_side_effect(tmp_path, monkeypatch):
     """模型前读到的放行若在工具执行前撤销，不得据旧内存集合执行副作用。"""
     from app.models.session import AgentSession
-    from app.services.sessions.approval import revoke_session_grants
+    from app.services.runs.approval import revoke_session_grants
 
     calls = []
     local_stream(monkeypatch, calls)

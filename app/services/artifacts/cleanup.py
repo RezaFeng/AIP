@@ -27,7 +27,7 @@ from app.schemas.artifact_cleanup import ArtifactCleanupFileOut, ArtifactCleanup
 from app.services.artifacts.store import artifact_root, storage_path
 from app.services.auth.identity import audit
 from app.services.artifacts.private_blob_store import using_s3
-from app.services.runtime.manager import TERMINAL_STATES
+from app.services.runs.lifecycle import TERMINAL_STATES
 
 
 def require_local_development(settings: ArtifactStorageSettings | None = None) -> None:

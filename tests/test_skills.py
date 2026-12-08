@@ -28,7 +28,8 @@ from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 import app.services.skills.packages as packages
 from app.services.skills.package_runtime import load_run_skill_files, snapshot_run_skills
-from app.services.runtime.adapter import DeepAgentsRuntimeAdapter, RuntimeRunConfig
+from app.services.harness.context import RuntimeRunConfig
+from app.services.harness.graph import DeepAgentsRuntimeAdapter
 from deepagents.backends.utils import create_file_data
 
 
@@ -357,9 +358,9 @@ def test_selected_skills_only_locks_on_explicit_write_and_read_auth_is_lightweig
     from app.models.agent import AgentConfig
     from app.models.skill import Skill, SkillVersion
     from app.models.skill import SkillTemplate
-    import app.services.runtime.executor as run_executor
-    from app.services.runtime.executor import execute_text_run
-    from app.services.runtime.manager import create_run
+    import app.services.harness.engine as run_executor
+    from app.services.harness.engine import execute_text_run
+    from app.services.runs.lifecycle import create_run
     from app.services.skills.service import authorize_run_skill_read, selected_skills
 
     async def exercise() -> None:

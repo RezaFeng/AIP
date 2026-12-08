@@ -28,8 +28,8 @@ from app.services.auth.identity import audit
 from app.services.providers.model_adapter import thinking_request_options, validate_output_token_setting
 from app.services.providers.model_availability import model_availability_notice
 from app.services.agents.prompt_history import prompt_record
-from app.services.runtime.manager import TERMINAL_STATES, request_cancel
-from app.services.runtime.adapter import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
+from app.services.runs.lifecycle import TERMINAL_STATES, request_cancel
+from app.services.harness.context import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
 from app.services.skills.package_runtime import check_agent_dependencies
 from app.services.skills.service import agent_skill_rows, selected_skills
 from app.services.tools.user_tools import agent_tool_rows, selected_tools

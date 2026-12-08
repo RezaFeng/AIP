@@ -24,8 +24,8 @@ from app.models.session import AgentSession
 from app.models.artifact import Artifact
 from app.models.run import RunInterrupt
 from app.models.tool import ToolInvocation
-from app.services.runtime.adapter import build_readonly_checkpoint_graph
-from app.services.runtime.checkpoint import open_async_checkpointer
+from app.services.harness.graph import build_readonly_checkpoint_graph
+from app.services.harness.graph import open_async_checkpointer
 from app.services.sessions.models import MAX_HANDOFF_CHARACTERS, MAX_HANDOFF_TURNS, inherited_messages
 
 

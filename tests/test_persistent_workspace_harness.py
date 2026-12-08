@@ -24,25 +24,25 @@ from app.models.auth import Admin
 from app.models.base import CustomBaseModel
 from app.models.session import AgentSession
 from app.services.artifacts.store import MAX_FILES
-from app.services.runtime.context_engine import (
+from app.services.harness.context import (
     DEFAULT_COMPACTION_INPUT_BUDGET,
     RuntimeRunConfig,
     mask_old_tool_observations,
     prepare_step_context,
 )
-from app.services.runtime.execution_context import RunAuthorizationSnapshot, RunBudgets, RunContext
-from app.services.runtime.manager import claim_run, create_run
-from app.services.runtime.tool_pipeline import HarnessToolPipeline
-from app.services.sessions.files import delete_session_file_tool, publish_workspace_file_tool
-from app.services.sessions.workspace_fs import (
+from app.services.harness.context import RunAuthorizationSnapshot, RunBudgets, RunContext
+from app.services.runs.lifecycle import claim_run, create_run
+from app.services.harness.tool_step import HarnessToolPipeline
+from app.services.tools.builtin.session_files import delete_session_file_tool, publish_workspace_file_tool
+from app.services.tools.builtin.workspace_fs import (
     list_workspace_files_tool,
     read_workspace_file_tool,
     write_workspace_file_tool,
 )
-from app.services.tools.code_execution import code_execution_tool
+from app.services.tools.builtin.code_execution import code_execution_tool
 from app.services.tools.registry import ToolContext, ToolSpec
-from app.services.tools.sandbox_provider import SandboxExecResult
-from app.services.tools.sandbox_sessions import SandboxSessionManager
+from app.services.tools.sandbox.provider import SandboxExecResult
+from app.services.tools.sandbox.sessions import SandboxSessionManager
 from tests.artifact_fixtures import StaticCodeSandbox
 
 

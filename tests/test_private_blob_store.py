@@ -25,7 +25,7 @@ import app.services.artifacts.private_blob_store as private_blob_store
 import app.services.artifacts.store as artifact_store
 from app.services.artifacts.migration import migrate_local_artifacts_to_s3
 from app.services.artifacts.store import prune_artifacts, publish_generated_artifact, save_upload
-from app.services.runtime.manager import claim_run, complete_run, create_run
+from app.services.runs.lifecycle import claim_run, complete_run, create_run
 
 
 class MemoryS3:

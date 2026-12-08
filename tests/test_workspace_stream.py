@@ -11,8 +11,8 @@ from app.models.agent import AgentConfig, AgentShare
 from app.models.auth import Admin, AuthSession
 from app.models.run import AgentRun
 from app.models.workspace import WorkspaceDispatch, WorkspaceThread, WorkspaceThreadEvent
-from app.services.runtime.dispatcher import dispatch_next_run
-from app.services.runtime.worker_tools import make_worker_tool_resolver
+from app.services.worker.dispatcher import dispatch_next_run
+from app.services.harness.tool_assembly import make_worker_tool_resolver
 from app.services.workspace.orchestrator import DELEGATE_TO_AGENT_TOOL
 from tests.test_ag_ui import environment
 from tests.fake_models import ScriptedChatModel

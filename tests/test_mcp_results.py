@@ -34,13 +34,13 @@ from app.services.mcp.agent_binding import mcp_model_tool_name
 import app.services.mcp.tools as mcp_tools
 from app.services.mcp.results import deliver_mcp_result, redact_result
 from app.core.credentials import encrypt_credentials
-from app.services.runtime.dispatcher import dispatch_next_run
-from app.services.runtime.interrupts import resolve_interrupt
-from app.services.runtime.manager import create_run, request_cancel
+from app.services.worker.dispatcher import dispatch_next_run
+from app.services.runs.interrupts import resolve_interrupt
+from app.services.runs.lifecycle import create_run, request_cancel
 from app.services.tools.execution import CURRENT_TOOL_CALL_ID
 from app.services.tools.registry import ToolContext
-from app.services.tools.results import read_result_page, result_reader_tool
-from app.services.runtime.worker_tools import make_worker_tool_resolver
+from app.services.tools.builtin.tool_results import read_result_page, result_reader_tool
+from app.services.harness.tool_assembly import make_worker_tool_resolver
 from tests.test_mcp_approval_continue import Model
 from tests.test_mcp_run_sessions import database, running
 
@@ -82,7 +82,7 @@ def test_result_snapshot_preview_and_storage_failure_keep_success(tmp_path, monk
                 """只模拟存储故障，不替换远端成功响应。"""
                 raise OSError("private-storage-error")
 
-            monkeypatch.setattr("app.services.tools.results.stage_generated_artifact", broken)
+            monkeypatch.setattr("app.services.tools.builtin.tool_results.stage_generated_artifact", broken)
         async with database(tmp_path / "results.db") as sessions:
             run = await running(sessions)
             app_settings = get_config().to_app_settings()
@@ -300,7 +300,7 @@ def test_formal_worker_large_write_success_or_unknown_without_replay(tmp_path, m
                 """远端已成功，随后结果文件暂存超过外层工具时限。"""
                 await asyncio.sleep(5)
 
-            monkeypatch.setattr("app.services.tools.results.stage_generated_artifact", slow_storage)
+            monkeypatch.setattr("app.services.tools.builtin.tool_results.stage_generated_artifact", slow_storage)
         async with database(tmp_path / "worker.db") as sessions, remote_server(monkeypatch, error=mode == "remote_error") as (url, calls):
             remote = (await mcp_tools.discover_mcp_tools({"transport": "streamable_http", "url": url}))[0]
             async with sessions.begin() as db:
@@ -385,7 +385,7 @@ def test_formal_worker_large_write_success_or_unknown_without_replay(tmp_path, m
                 assert not items
             elif mode == "delivery_timeout":
                 assert result.state == "timed_out" and invocation.state == "completed" and invocation.failure_code is None
-                from app.services.runtime.calls import load_run_calls
+                from app.services.runs.queries import load_run_calls
 
                 async with sessions() as db:
                     public_calls = (await load_run_calls(db, 1, [run.id]))[run.id]

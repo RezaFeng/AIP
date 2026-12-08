@@ -19,7 +19,7 @@ from app.models.session import AgentSession
 from app.models.agent import AgentShare
 from app.models.provider import ModelCatalog
 from app.models.workspace import WorkspaceDispatch, WorkspaceThread
-from app.services.runtime.manager import TERMINAL_STATES
+from app.services.runs.lifecycle import TERMINAL_STATES
 
 _TURN_PUBLIC_FIELDS = (
     "turn",

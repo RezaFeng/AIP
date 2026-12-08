@@ -1,0 +1,239 @@
+from collections.abc import Collection, Sequence
+from langchain_core.language_models.chat_models import BaseChatModel
+from pathlib import Path
+from sqlalchemy import and_, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import aliased
+from sqlalchemy.sql import ColumnElement
+from typing import Protocol
+
+from app.core.enums.run import InterruptState, RunState
+from app.core.settings import AppSettings
+from app.models.auth import Admin
+from app.models.base import shanghai_now
+from app.models.provider import ModelCatalog, ProviderConnection
+from app.models.run import AgentRun, RunInterrupt
+from app.services.agents.access import can_access_run_agent
+from app.services.harness.engine import ModelResolver, ToolResolver, execute_text_run
+from app.services.providers.model_adapter import build_chat_model
+from app.services.runs.hooks import iter_run_dispatch_filters
+from app.services.runs.lifecycle import RunConflictError
+
+
+async def resolve_stored_model(db: AsyncSession, run: AgentRun, *, output_cap: int | None = None) -> BaseChatModel:
+    user = await db.get(Admin, run.owner_id)
+    if user is None or user.status != 1 or user.is_deleted != 0 or run.model_id is None:
+        raise RunConflictError("用户或模型不可用")
+    if not await can_access_run_agent(db, run.agent_id, run.owner_id):
+        raise RunConflictError("智能体授权已撤销")
+    model = await db.get(ModelCatalog, run.model_id)
+    if model is None or model.status != 1 or model.is_deleted != 0:
+        raise RunConflictError("模型不可用")
+    provider = await db.get(ProviderConnection, model.provider_id)
+    if provider is None or provider.status != 1 or provider.is_deleted != 0:
+        raise RunConflictError("供应商连接不可用")
+    max_output_tokens = run.agent_max_output_tokens
+    if output_cap is not None:
+        max_output_tokens = min(max_output_tokens or output_cap, output_cap)
+    return build_chat_model(
+        model,
+        provider,
+        temperature=run.agent_temperature,
+        max_output_tokens=max_output_tokens,
+        thinking_mode=run.agent_thinking_mode,
+    )
+
+
+class SchedulingPolicy(Protocol):
+
+    def blocked_predicate(self) -> ColumnElement[bool]:
+        ...
+
+
+class RunQueue(Protocol):
+    async def claim_batch(
+        self,
+        limit: int,
+        *,
+        include_approved: bool,
+        exclude_ids: Collection[str] = (),
+    ) -> list[tuple[str, RunState]]:
+        ...
+
+
+class DatabaseRunQueue:
+
+    def __init__(
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        *,
+        policies: Sequence[SchedulingPolicy] | None = None,
+    ) -> None:
+        self._sessions = sessions
+        self._policies = tuple(policies) if policies is not None else None
+
+    def _blocked_predicates(self) -> tuple[ColumnElement[bool], ...]:
+        if self._policies is not None:
+            return tuple(policy.blocked_predicate() for policy in self._policies)
+        return tuple(blocked_filter() for blocked_filter in iter_run_dispatch_filters())
+
+    @staticmethod
+    def _supports_skip_locked(db: AsyncSession) -> bool:
+        bind = db.get_bind()
+        dialect = bind.dialect.name if bind is not None else ""
+        return dialect in {"postgresql", "mysql", "mariadb"}
+
+    def _build_state_query(
+        self,
+        db: AsyncSession,
+        state_predicate: ColumnElement[bool],
+        *,
+        limit: int,
+        exclude_ids: Collection[str],
+        blocked_predicates: tuple[ColumnElement[bool], ...],
+    ):
+        statement = select(AgentRun.id, AgentRun.state, AgentRun.create_time).where(
+            state_predicate,
+            *(~predicate for predicate in blocked_predicates),
+        )
+        if exclude_ids:
+            statement = statement.where(AgentRun.id.not_in(exclude_ids))
+        statement = statement.order_by(AgentRun.create_time, AgentRun.id).limit(limit)
+        if self._supports_skip_locked(db):
+            statement = statement.with_for_update(skip_locked=True)
+        return statement
+
+    async def claim_batch(
+        self,
+        limit: int,
+        *,
+        include_approved: bool,
+        exclude_ids: Collection[str] = (),
+    ) -> list[tuple[str, RunState]]:
+        if limit <= 0:
+            return []
+        blocked_predicates = self._blocked_predicates()
+        predecessor = aliased(AgentRun)
+        predecessor_completed = (
+            select(predecessor.id)
+            .where(
+                predecessor.id == AgentRun.workspace_predecessor_id,
+                predecessor.owner_id == AgentRun.owner_id,
+                predecessor.state == RunState.COMPLETED,
+            )
+            .exists()
+        )
+        queued_predicate = and_(
+            AgentRun.state == RunState.QUEUED,
+            or_(AgentRun.queue_expires_at.is_(None), AgentRun.queue_expires_at > shanghai_now(naive=True)),
+            or_(AgentRun.workspace_predecessor_id.is_(None), predecessor_completed),
+        )
+        async with self._sessions() as db:
+            queued_rows = (
+                await db.execute(
+                    self._build_state_query(
+                        db,
+                        queued_predicate,
+                        limit=limit,
+                        exclude_ids=exclude_ids,
+                        blocked_predicates=blocked_predicates,
+                    ),
+                )
+            ).all()
+            approved_rows = []
+            if include_approved:
+                approved = (
+                    select(RunInterrupt.id)
+                    .where(
+                        RunInterrupt.run_id == AgentRun.id,
+                        RunInterrupt.checkpoint_id == AgentRun.checkpoint_id,
+                        RunInterrupt.state == InterruptState.RESOLVED,
+                    )
+                    .exists()
+                )
+                approved_predicate = and_(AgentRun.state == RunState.INTERRUPTED, approved)
+                approved_rows = (
+                    await db.execute(
+                        self._build_state_query(
+                            db,
+                            approved_predicate,
+                            limit=limit,
+                            exclude_ids=exclude_ids,
+                            blocked_predicates=blocked_predicates,
+                        ),
+                    )
+                ).all()
+        merged = sorted([*queued_rows, *approved_rows], key=lambda row: (row.create_time, row.id))
+        return [(row.id, RunState(row.state)) for row in merged[:limit]]
+
+
+async def find_next_run(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    include_approved: bool,
+    exclude_ids: Collection[str] = (),
+) -> tuple[str, RunState] | None:
+    batch = await DatabaseRunQueue(sessions).claim_batch(
+        1,
+        include_approved=include_approved,
+        exclude_ids=exclude_ids,
+    )
+    return batch[0] if batch else None
+
+
+async def dispatch_run(
+    sessions: async_sessionmaker[AsyncSession],
+    checkpoint_path: Path,
+    run_id: str,
+    state: RunState,
+    *,
+    resolve_model: ModelResolver = resolve_stored_model,
+    resolve_tools: ToolResolver | None = None,
+    timeout_seconds: float | None = None,
+    lease_seconds: int = 30,
+    poll_seconds: float = 5,
+    settings: AppSettings | None = None,
+) -> AgentRun | None:
+    try:
+        return await execute_text_run(
+            sessions,
+            run_id,
+            None,
+            checkpoint_path,
+            resolve_model=resolve_model,
+            resolve_tools=resolve_tools,
+            resume=state == RunState.INTERRUPTED,
+            timeout_seconds=timeout_seconds,
+            lease_seconds=lease_seconds,
+            poll_seconds=poll_seconds,
+            settings=settings,
+        )
+    except RunConflictError:
+        return None
+
+
+async def dispatch_next_run(
+    sessions: async_sessionmaker[AsyncSession],
+    checkpoint_path: Path,
+    *,
+    resolve_model: ModelResolver = resolve_stored_model,
+    resolve_tools: ToolResolver | None = None,
+    timeout_seconds: float | None = None,
+    lease_seconds: int = 30,
+    poll_seconds: float = 5,
+    settings: AppSettings | None = None,
+) -> AgentRun | None:
+    candidate = await find_next_run(sessions, include_approved=resolve_tools is not None)
+    if candidate is None:
+        return None
+    return await dispatch_run(
+        sessions,
+        checkpoint_path,
+        *candidate,
+        resolve_model=resolve_model,
+        resolve_tools=resolve_tools,
+        timeout_seconds=timeout_seconds,
+        lease_seconds=lease_seconds,
+        poll_seconds=poll_seconds,
+        settings=settings,
+    )

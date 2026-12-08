@@ -14,8 +14,8 @@ from app.models.auth import Admin
 from app.models.base import Base
 from app.services.mcp.sessions import McpSessionLostError, RunMcpSessions
 import app.services.mcp.tools as mcp_tools
-from app.services.runtime.manager import claim_run, create_run
-from app.services.tools.delivery import ToolNotSentError
+from app.services.runs.lifecycle import claim_run, create_run
+from app.services.tools.execution import ToolNotSentError
 
 
 @asynccontextmanager

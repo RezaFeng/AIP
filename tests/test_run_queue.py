@@ -19,7 +19,7 @@ from app.models.auth import Admin
 from app.models.run import AgentRun
 from app.models.base import Base, shanghai_now
 from app.models.run import RunInterrupt
-from app.services.runtime.dispatcher import DatabaseRunQueue
+from app.services.worker.dispatcher import DatabaseRunQueue
 
 
 class _OwnerBlockPolicy:

@@ -20,10 +20,10 @@ from app.models.run import AgentRunEvent
 from app.models.run import AgentRunEventSequence
 from app.models.run import RunInterrupt
 from app.models.base import Base, shanghai_now
-import app.services.runtime.manager as run_manager_module
+import app.services.runs.lifecycle as run_manager_module
 from app.core.enums.run import InterruptKind, InterruptState, RunState
-from app.services.runtime.interrupts import persist_interrupt, resolve_interrupt
-from app.services.runtime.manager import (
+from app.services.runs.interrupts import persist_interrupt, resolve_interrupt
+from app.services.runs.lifecycle import (
     RunConflictError,
     RunNotFoundError,
     RunningEventDraft,

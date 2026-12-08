@@ -21,8 +21,8 @@ from app.models.session import AgentSession
 from app.models.provider import ModelCatalog
 from app.models.workspace import WorkspaceDispatch
 from app.services.agents.access import can_use_agent
-from app.services.runtime.context_budget import estimate_text_tokens
-from app.services.runtime.prompt_assembly import UntrustedDocument, wrap_untrusted_documents
+from app.services.harness.budget import estimate_text_tokens
+from app.services.harness.context import UntrustedDocument, wrap_untrusted_documents
 from app.services.workspace.projection import resolve_visible_run_ids
 
 DEFAULT_HANDOFF_CONTEXT_WINDOW = 32768

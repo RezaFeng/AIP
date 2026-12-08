@@ -15,15 +15,15 @@ from app.core.enums.run import RunEventType
 from app.db.session import check_mapped_schema
 from app.models.base import Base
 from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, AgentRunPublicHistory
-from app.services.runtime.ag_ui_projection import (
+from app.services.runs.streaming.ag_ui import (
     PUBLIC_HISTORY_PROJECTION_VERSION,
     RunProjection,
     load_projection,
     register_ag_ui_delivery_hook,
     replay_live_deltas_into_projection,
 )
-import app.services.runtime.event_stream as stream_module
-from app.services.runtime.event_stream import (
+import app.services.runs.streaming.bus as stream_module
+from app.services.runs.streaming.bus import (
     LiveStreamSubscription,
     RunEventBuffer,
     RunEventSubscription,
@@ -32,8 +32,8 @@ from app.services.runtime.event_stream import (
     run_event_channel,
     run_stream_key,
 )
-from app.services.runtime.model_execution import stream_model_text
-from app.services.runtime.manager import (
+from app.services.harness.model_step import stream_model_text
+from app.services.runs.lifecycle import (
     claim_run,
     complete_run,
     create_run,

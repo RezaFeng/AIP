@@ -12,7 +12,7 @@ import httpx
 from app.core.enums.mcp import McpTransport
 from app.core.settings import McpSettings
 from app.services.mcp.tools import is_mcp_timeout, is_session_terminated, is_transport_closed
-from app.services.tools.delivery import ToolNotSentError
+from app.services.tools.execution import ToolNotSentError
 
 
 class McpSessionLostError(ToolNotSentError):

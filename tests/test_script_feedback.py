@@ -24,10 +24,10 @@ from app.models.agent import AgentConfig
 from app.models.run import AgentRunEvent
 from app.models.base import Base
 from app.models.tool import AgentTool, ToolInvocation, UserTool, UserToolVersion
-import app.services.runtime.worker_tools as worker_tools
-from app.services.runtime.executor import execute_text_run
-from app.services.runtime.manager import create_run
-from app.services.tools.script_sandbox import run_script
+import app.services.harness.tool_assembly as worker_tools
+from app.services.harness.engine import execute_text_run
+from app.services.runs.lifecycle import create_run
+from app.services.tools.sandbox.script_runner import run_script
 from app.services.tools.user_tools import snapshot_run_tools
 
 SOURCE = """import json, sys

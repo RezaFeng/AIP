@@ -29,9 +29,9 @@ from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.provider import ProviderRetryCooldown
 from app.services.providers.model_adapter import build_chat_model
-from app.services.runtime.model_connection_retry import invoke_model_with_connection_retry
+from app.services.harness.model_step import invoke_model_with_connection_retry
 from app.services.providers.retry_cooldown import UpstreamCoolingDown
-from app.services.runtime.manager import claim_run, create_run, replay_events
+from app.services.runs.lifecycle import claim_run, create_run, replay_events
 
 
 @pytest.mark.parametrize("failure_phase", ["before_headers", "empty_chunk", "text_chunk", "429", "503", "401", "403", "long_retry_after"])

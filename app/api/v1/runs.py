@@ -28,12 +28,12 @@ from app.schemas.run import (
     WorkerStatusResponse,
 )
 from app.services.artifacts.message_attachments import load_message_artifacts, load_message_attachments
-from app.services.runtime.ag_ui_projection import load_projection, replay_live_deltas_into_projection
-from app.services.runtime.calls import load_run_calls
-from app.services.runtime.diagnostics import read_run_diagnostics
-from app.services.runtime.event_stream import notify_run_event
-from app.services.runtime.interrupts import interrupt_output
-from app.services.runtime.manager import (
+from app.services.runs.streaming.ag_ui import load_projection, replay_live_deltas_into_projection
+from app.services.runs.queries import load_run_calls
+from app.services.runs.queries import read_run_diagnostics
+from app.services.runs.streaming.bus import notify_run_event
+from app.services.runs.interrupts import interrupt_output
+from app.services.runs.lifecycle import (
     RunConflictError,
     RunNotFoundError,
     get_event_seq,
@@ -41,9 +41,9 @@ from app.services.runtime.manager import (
     get_owned_messages,
     request_cancel,
 )
-from app.services.runtime.model_calls import list_run_model_calls
-from app.services.runtime.platform_runs import list_platform_runs
-from app.services.runtime.worker_monitor import inspect_worker_status
+from app.services.runs.queries import list_run_model_calls
+from app.services.runs.queries import list_platform_runs
+from app.services.worker.monitor import inspect_worker_status
 from app.services.sessions.runs import build_run_stream, get_authorized_run
 
 router = APIRouter(prefix="/runs", tags=["runs"])

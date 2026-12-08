@@ -20,10 +20,10 @@ from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
 from app.models.tool import ToolInvocation
 from app.services.mcp.agent_binding import mcp_model_tool_name
 import app.services.mcp.tools as mcp_tools
-from app.services.runtime.executor import execute_text_run
-from app.services.runtime.manager import create_run
-from app.services.runtime.calls import load_run_calls
-from app.services.runtime.worker_tools import make_worker_tool_resolver
+from app.services.harness.engine import execute_text_run
+from app.services.runs.lifecycle import create_run
+from app.services.runs.queries import load_run_calls
+from app.services.harness.tool_assembly import make_worker_tool_resolver
 
 SCHEMA = {
     "type": "object",
@@ -198,7 +198,7 @@ def test_mcp_write_errors_still_stop_and_read_feedback_is_bounded(monkeypatch: p
     mock_mcp(monkeypatch, mode, calls)
 
     async def exercise():
-        from app.services.tools.arguments import MCPToolError
+        from app.services.tools.execution import MCPToolError
 
         async def handle_result(payload):
             return json.dumps(payload, ensure_ascii=False)

@@ -26,13 +26,13 @@ from app.schemas.task_list import (
     prepare_inherited_task_list,
     reconcile_task_list_for_terminal_state,
 )
-from app.services.runtime.adapter import RuntimeRunConfig, build_system_prompt
-from app.services.runtime.ag_ui_projection import RunProjection, load_projection, projection_messages
-from app.services.runtime.calls import load_run_calls
-from app.services.runtime.context_engine import TASK_LIST_REMINDER_INTERVAL, prepare_step_context
-from app.services.runtime.executor import execute_text_run
-from app.services.runtime.interrupts import persist_interrupt, resolve_interrupt
-from app.services.runtime.manager import (
+from app.services.harness.context import RuntimeRunConfig, build_system_prompt
+from app.services.runs.streaming.ag_ui import RunProjection, load_projection, projection_messages
+from app.services.runs.queries import load_run_calls
+from app.services.harness.context import TASK_LIST_REMINDER_INTERVAL, prepare_step_context
+from app.services.harness.engine import execute_text_run
+from app.services.runs.interrupts import persist_interrupt, resolve_interrupt
+from app.services.runs.lifecycle import (
     acknowledge_cancel,
     append_model_boundary,
     append_text_delta,
@@ -45,7 +45,7 @@ from app.services.runtime.manager import (
     resume_interrupted_run,
     timeout_run,
 )
-from app.services.runtime.worker_tools import TaskListToolSource, make_worker_tool_resolver
+from app.services.harness.tool_assembly import TaskListToolSource, make_worker_tool_resolver
 from app.services.tools.registry import ToolContext, ToolSpec, attach_tool_spec
 from tests.test_ag_ui import environment, validate_frames
 

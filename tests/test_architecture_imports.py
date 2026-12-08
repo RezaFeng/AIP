@@ -1,6 +1,3 @@
-# -*- coding: utf-8 -*-
-"""验证单向分层依赖及核心运行模块与工作区业务的隔离。"""
-
 import ast
 from pathlib import Path
 
@@ -8,7 +5,6 @@ APP_ROOT = Path(__file__).resolve().parent.parent / "app"
 
 
 def _imported_modules(path: Path) -> list[tuple[int, str]]:
-    """通过 AST 扫描文件内顶层与延迟导入的模块路径。"""
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     found: list[tuple[int, str]] = []
     for node in ast.walk(tree):
@@ -21,7 +17,6 @@ def _imported_modules(path: Path) -> list[tuple[int, str]]:
 
 
 def _assert_no_forbidden_imports(directory: Path, forbidden_prefixes: tuple[str, ...]) -> None:
-    """断言指定目录下所有 Python 模块均未引用禁止的上层或跨域包。"""
     violations: list[str] = []
     for path in sorted(directory.rglob("*.py")):
         rel = path.relative_to(APP_ROOT.parent)
@@ -32,43 +27,54 @@ def _assert_no_forbidden_imports(directory: Path, forbidden_prefixes: tuple[str,
 
 
 def test_services_never_import_api() -> None:
-    """服务层禁止反向依赖 FastAPI 路由与接口层。"""
     _assert_no_forbidden_imports(APP_ROOT / "services", ("app.api",))
 
 
 def test_models_never_import_api_or_services() -> None:
-    """持久化模型层禁止依赖服务层或接口层。"""
     _assert_no_forbidden_imports(APP_ROOT / "models", ("app.api", "app.services"))
 
 
 def test_schemas_never_import_api_or_services() -> None:
-    """数据契约层禁止依赖服务层或接口层。"""
     _assert_no_forbidden_imports(APP_ROOT / "schemas", ("app.api", "app.services"))
 
 
 def test_core_modules_never_import_api_or_services() -> None:
-    """核心基础设施层禁止依赖服务层或接口层。"""
     _assert_no_forbidden_imports(APP_ROOT / "core", ("app.api", "app.services"))
 
 
-def test_run_core_never_imports_workspace_modules() -> None:
-    """核心运行生命周期与调度分发模块禁止硬编码耦合工作区业务。"""
+def test_run_core_and_worker_boundaries() -> None:
     forbidden = (
         "app.services.workspace",
         "app.models.workspace",
+        "app.services.sessions",
     )
-    for rel_path in ("runtime/manager.py", "runtime/dispatcher.py"):
+    for rel_path in (
+        "runs/hooks.py",
+        "runs/lifecycle.py",
+        "runs/streaming/bus.py",
+        "worker/dispatcher.py",
+    ):
         path = APP_ROOT / "services" / rel_path
         hits = [
             f"{rel_path}:{lineno} -> {mod}"
             for lineno, mod in _imported_modules(path)
-            if any(mod == prefix or mod.startswith(prefix) for prefix in forbidden)
+            if any(mod == prefix or mod.startswith(f"{prefix}.") for prefix in forbidden)
         ]
-        assert not hits, "核心 Run 模块直接依赖工作区模块:\n" + "\n".join(hits)
+        assert not hits, "核心 Run 或调度模块越界依赖上层业务:\n" + "\n".join(hits)
+
+    services_dir = APP_ROOT / "services"
+    worker_violations: list[str] = []
+    for path in sorted(services_dir.rglob("*.py")):
+        rel = path.relative_to(services_dir)
+        if rel.parts and rel.parts[0] == "worker":
+            continue
+        for lineno, mod in _imported_modules(path):
+            if mod == "app.services.worker" or mod.startswith("app.services.worker."):
+                worker_violations.append(f"app/services/{rel}:{lineno} -> {mod}")
+    assert not worker_violations, "服务域禁止反向依赖后台 worker 调度层:\n" + "\n".join(worker_violations)
 
 
 def _all_app_modules() -> dict[str, Path]:
-    """收集 app 目录下所有 Python 模块名与路径映射。"""
     modules: dict[str, Path] = {}
     for path in sorted(APP_ROOT.rglob("*.py")):
         rel = path.relative_to(APP_ROOT)
@@ -80,7 +86,6 @@ def _all_app_modules() -> dict[str, Path]:
 
 
 def test_api_v1_routers_never_cross_import() -> None:
-    """HTTP 接口路由模块禁止横向依赖其他路由模块，共享逻辑必须下沉到服务层。"""
     violations: list[str] = []
     api_v1_dir = APP_ROOT / "api" / "v1"
     for path in sorted(api_v1_dir.glob("*.py")):
@@ -94,7 +99,6 @@ def test_api_v1_routers_never_cross_import() -> None:
 
 
 def test_no_cross_module_private_imports() -> None:
-    """跨模块禁止导入单下划线私有符号，共享能力须声明公开接口。"""
     violations: list[str] = []
     for path in sorted(APP_ROOT.rglob("*.py")):
         rel = path.relative_to(APP_ROOT.parent)
@@ -108,7 +112,6 @@ def test_no_cross_module_private_imports() -> None:
 
 
 def test_no_function_local_app_imports() -> None:
-    """函数或协程内部禁止延迟导入 app 模块以掩盖循环依赖。"""
     violations: list[str] = []
 
     def scan(node: ast.AST, rel: Path, *, in_function: bool = False) -> None:
@@ -132,7 +135,6 @@ def test_no_function_local_app_imports() -> None:
 
 
 def test_app_module_dependency_graph_is_acyclic() -> None:
-    """全应用内部模块依赖图必须是严格有向无环图，不允许任何跨模块强连通环。"""
     modules = _all_app_modules()
     edges: dict[str, set[str]] = {module: set() for module in modules}
     for module, path in modules.items():
@@ -178,7 +180,6 @@ def test_app_module_dependency_graph_is_acyclic() -> None:
 
 
 def test_enums_package_has_no_barrel_reexports() -> None:
-    """核心枚举包必须按领域拆分且保持 __init__.py 为空，禁止根模块重导出。"""
     assert not (APP_ROOT / "core" / "enums.py").exists()
     init_path = APP_ROOT / "core" / "enums" / "__init__.py"
     assert init_path.is_file()
@@ -199,7 +200,6 @@ def test_enums_package_has_no_barrel_reexports() -> None:
 
 
 def _is_get_config_call(node: ast.Call) -> bool:
-    """判断调用节点是否直接调用或经属性访问调用 get_config。"""
     if isinstance(node.func, ast.Name):
         return node.func.id == "get_config"
     if isinstance(node.func, ast.Attribute):
@@ -208,7 +208,6 @@ def _is_get_config_call(node: ast.Call) -> bool:
 
 
 def _collect_module_level_get_config_calls(node: ast.AST, found: list[int]) -> None:
-    """在模块作用域收集 get_config() 调用行号，跳过函数与 Lambda 体内执行路径。"""
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
         return
     if isinstance(node, ast.Call) and _is_get_config_call(node):
@@ -218,7 +217,6 @@ def _collect_module_level_get_config_calls(node: ast.AST, found: list[int]) -> N
 
 
 def test_services_never_import_or_call_get_config() -> None:
-    """服务层禁止导入 app.core.config 或调用 get_config()，配置必须经领域配置对象显式注入。"""
     violations: list[str] = []
     for path in sorted((APP_ROOT / "services").rglob("*.py")):
         rel = path.relative_to(APP_ROOT.parent)
@@ -239,7 +237,6 @@ def test_services_never_import_or_call_get_config() -> None:
 
 
 def test_no_module_level_get_config_in_services_or_api() -> None:
-    """服务层与接口层禁止在模块导入期调用 get_config()，避免冻结全局状态与测试隔离冲突。"""
     violations: list[str] = []
     for subpkg in ("services", "api"):
         for path in sorted((APP_ROOT / subpkg).rglob("*.py")):
@@ -253,7 +250,6 @@ def test_no_module_level_get_config_in_services_or_api() -> None:
 
 
 def _assert_empty_init(init_path: Path) -> None:
-    """断言包的 __init__.py 仅允许文档字符串，禁止任何可运行或重导出语句。"""
     assert init_path.is_file(), f"缺少 __init__.py: {init_path}"
     init_tree = ast.parse(init_path.read_text(encoding="utf-8"), filename=str(init_path))
     non_doc = [
@@ -265,17 +261,18 @@ def _assert_empty_init(init_path: Path) -> None:
 
 
 def test_services_organized_into_domain_subpackages() -> None:
-    """服务层必须按已登记业务域分包，禁止平铺散落与桶式重导出。"""
     allowed_domains = {
         "agents",
         "artifacts",
         "auth",
+        "harness",
         "mcp",
         "providers",
-        "runtime",
+        "runs",
         "sessions",
         "skills",
         "tools",
+        "worker",
         "workspace",
     }
     services_dir = APP_ROOT / "services"
@@ -286,24 +283,27 @@ def test_services_organized_into_domain_subpackages() -> None:
     subdirs = {p.name for p in services_dir.iterdir() if p.is_dir() and p.name != "__pycache__"}
     assert subdirs == allowed_domains, f"app/services/ 子包集合与登记域不一致: {subdirs ^ allowed_domains}"
 
+    bare_targets: set[str] = {"app.services"}
     for domain in sorted(allowed_domains):
         dom_dir = services_dir / domain
         _assert_empty_init(dom_dir / "__init__.py")
-        nested = [p.name for p in dom_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
-        assert not nested, f"app/services/{domain}/ 不允许更深层嵌套子包: {nested}"
+        bare_targets.add(f"app.services.{domain}")
+        for sub in sorted(p for p in dom_dir.iterdir() if p.is_dir() and p.name != "__pycache__"):
+            _assert_empty_init(sub / "__init__.py")
+            bare_targets.add(f"app.services.{domain}.{sub.name}")
+            deeper = [p.name for p in sub.iterdir() if p.is_dir() and p.name != "__pycache__"]
+            assert not deeper, f"app/services/{domain}/{sub.name}/ 超过最大嵌套深度（2层）: {deeper}"
 
-    bare_targets = {"app.services", *(f"app.services.{dom}" for dom in allowed_domains)}
     violations: list[str] = []
     for path in sorted(APP_ROOT.rglob("*.py")):
         rel = path.relative_to(APP_ROOT.parent)
         for lineno, module_name in _imported_modules(path):
             if module_name in bare_targets:
                 violations.append(f"{rel}:{lineno} -> {module_name}")
-    assert not violations, "禁止直接导入服务包本身，必须导入具体模块:\n" + "\n".join(violations)
+    assert not violations, "禁止直接导入空服务包本身，必须导入具体模块:\n" + "\n".join(violations)
 
 
 def test_models_api_schemas_stay_flat_and_isolated() -> None:
-    """models/api.v1/schemas 保持单层扁平组织；ORM 模型模块除 base 外禁止互相引用。"""
     for rel_dir in ("models", "api/v1", "schemas"):
         target = APP_ROOT / rel_dir
         nested = [p.name for p in target.iterdir() if p.is_dir() and p.name != "__pycache__"]
@@ -320,10 +320,18 @@ def test_models_api_schemas_stay_flat_and_isolated() -> None:
 
 
 def test_domain_internal_boundaries() -> None:
-    """内部解析器、适配器与底层探测实现禁止跨业务域直接导入。"""
     internal_rules = (
         ("mcp", {"app.services.mcp.sdk_adapter", "app.services.mcp.stdio"}),
         ("providers", {"app.services.providers.bedrock_probe", "app.services.providers.probe_retry"}),
+        ("tools", {"app.services.tools.sandbox.bwrap", "app.services.tools.sandbox.opensandbox"}),
+        (
+            "harness",
+            {
+                "app.services.harness.model_step",
+                "app.services.harness.tool_step",
+                "app.services.harness.builtin_sources",
+            },
+        ),
     )
     violations: list[str] = []
     for path in sorted(APP_ROOT.rglob("*.py")):
@@ -338,7 +346,6 @@ def test_domain_internal_boundaries() -> None:
 
 
 def test_foundation_service_domains_never_depend_upward() -> None:
-    """基础域（auth、providers）禁止反向依赖上层编排或工具域。"""
     services_dir = APP_ROOT / "services"
     auth_forbidden = tuple(
         f"app.services.{p.name}"
@@ -349,11 +356,15 @@ def test_foundation_service_domains_never_depend_upward() -> None:
     _assert_no_forbidden_imports(
         services_dir / "providers",
         (
-            "app.services.runtime",
+            "app.services.runs",
+            "app.services.harness",
+            "app.services.worker",
             "app.services.sessions",
             "app.services.agents",
             "app.services.workspace",
             "app.services.mcp",
             "app.services.tools",
+            "app.services.skills",
+            "app.services.artifacts",
         ),
     )

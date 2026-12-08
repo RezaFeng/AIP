@@ -19,7 +19,7 @@ from app.models.mcp import McpConnection, McpConnectionShare, McpConnectionTool,
 from app.models.run import AgentRun
 from app.models.tool import UserTool, UserToolVersion
 from app.services.mcp.access import can_access_script_tool, can_borrow_connection_credentials, inspect_connection_validity
-from app.services.runtime.manager import request_cancel
+from app.services.runs.lifecycle import request_cancel
 
 
 def mcp_approval_policy(

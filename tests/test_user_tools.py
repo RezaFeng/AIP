@@ -47,11 +47,11 @@ from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.skill import AgentSkill, Skill, SkillVersion
 from app.models.tool import AgentTool, RunTool, ToolInvocation, UserTool, UserToolVersion
-from app.services.runtime.executor import execute_text_run
-from app.services.runtime.manager import claim_run, create_run, fail_run
+from app.services.harness.engine import execute_text_run
+from app.services.runs.lifecycle import claim_run, create_run, fail_run
 import app.services.mcp.tools as mcp_tools
 from app.services.mcp.tools import _PinnedMcpTransport
-from app.services.tools.script_sandbox import SandboxConfigurationError, run_script
+from app.services.tools.sandbox.script_runner import SandboxConfigurationError, run_script
 from app.services.mcp.outbound_policy import resolve_mcp_endpoint as validate_mcp_url
 from app.services.skills.package_runtime import snapshot_run_skills
 from app.services.skills.service import validate_package
@@ -62,7 +62,7 @@ from app.services.tools.definitions import (
     validate_tool_definition,
 )
 from app.services.tools.user_tools import snapshot_run_tools
-from app.services.runtime.worker_tools import make_worker_tool_resolver
+from app.services.harness.tool_assembly import make_worker_tool_resolver
 
 
 class ToolModel(FakeMessagesListChatModel):
@@ -506,7 +506,7 @@ def test_script_tool_runs_without_skill(tmp_path: Path, monkeypatch: pytest.Monk
         metric_logs = []
         metric_sink = None
         if measure_reuse:
-            metric_sink = logger.add(metric_logs.append, filter=lambda record: record["name"] == "app.services.tools.metrics")
+            metric_sink = logger.add(metric_logs.append, filter=lambda record: record["name"] == "app.services.tools.execution")
         if result_case == "retention":
             monkeypatch.setattr(get_config(), "SCRIPT_RESULT_MAX_BYTES", 16 * 1024)
         elif result_case == "capture":
@@ -735,7 +735,7 @@ def test_private_script_result_cache(tmp_path: Path, monkeypatch: pytest.MonkeyP
         monkeypatch.setattr(config, "TOOL_RESULT_CACHE_KEY", SecretStr("ab" * 32))
         monkeypatch.setattr(redis_client, "redis_pool", redis)
         logs = []
-        sink = logger.add(logs.append, filter=lambda record: record["name"] == "app.services.tools.metrics")
+        sink = logger.add(logs.append, filter=lambda record: record["name"] == "app.services.tools.execution")
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'cache-runs.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         resolver = make_worker_tool_resolver(sessions)

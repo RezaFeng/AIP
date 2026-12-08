@@ -37,13 +37,13 @@ from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
 import app.services.mcp.tools as mcp_tools
 from app.services.mcp.agent_binding import mcp_model_tool_name
 from app.services.mcp.sync import sync_connection_tools
-from app.services.runtime.ag_ui_projection import load_projection
+from app.services.runs.streaming.ag_ui import load_projection
 from app.services.mcp.sdk_adapter import CancellableClientSession, ManagedMcpSession
-from app.services.runtime.executor import execute_text_run
-from app.services.runtime.manager import create_run
-from app.services.tools.arguments import MCPReadToolError
-from app.services.tools.delivery import ToolNotSentError
-from app.services.runtime.worker_tools import make_worker_tool_resolver
+from app.services.harness.engine import execute_text_run
+from app.services.runs.lifecycle import create_run
+from app.services.tools.execution import MCPReadToolError
+from app.services.tools.execution import ToolNotSentError
+from app.services.harness.tool_assembly import make_worker_tool_resolver
 
 
 def test_run_mcp_session_lease_removed_and_output_schema_persisted(tmp_path: Path) -> None:

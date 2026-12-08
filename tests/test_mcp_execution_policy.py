@@ -14,11 +14,11 @@ from app.models.base import Base
 from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
 from app.models.tool import ToolInvocation
 from app.services.mcp.agent_binding import mcp_model_tool_name
-from app.services.runtime.executor import execute_text_run
-from app.services.runtime.interrupts import resolve_interrupt
-from app.services.runtime.manager import create_run
-from app.services.runtime.worker_tools import make_worker_tool_resolver
-from app.services.tools.delivery import ToolNotSentError
+from app.services.harness.engine import execute_text_run
+from app.services.runs.interrupts import resolve_interrupt
+from app.services.runs.lifecycle import create_run
+from app.services.harness.tool_assembly import make_worker_tool_resolver
+from app.services.tools.execution import ToolNotSentError
 
 
 class TicketModel(FakeMessagesListChatModel):

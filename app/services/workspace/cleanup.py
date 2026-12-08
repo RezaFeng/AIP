@@ -10,7 +10,7 @@ from app.models.workspace import (
     WorkspaceThread,
     WorkspaceThreadEvent,
 )
-from app.services.tools.sandbox_sessions import destroy_scope_sandbox
+from app.services.tools.sandbox.sessions import destroy_scope_sandbox
 
 
 async def prune_deleted_workspace_data(

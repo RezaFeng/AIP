@@ -14,7 +14,7 @@ from app.core.enums.run import InterruptKind
 from app.models.agent import AgentConfig
 from app.models.base import CustomBaseModel
 from app.models.session import AgentSession
-from app.services.runtime.manager import claim_run, complete_run, create_run, fail_run
+from app.services.runs.lifecycle import claim_run, complete_run, create_run, fail_run
 
 
 def test_delegation_interrupt_kind_exists() -> None:

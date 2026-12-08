@@ -1,16 +1,11 @@
-# -*- coding: utf-8 -*-
-
-"""基于 ToolSpec 策略的统一只读工具加密结果缓存。"""
-
 import asyncio
 import base64
 import hmac
 import json
 import os
-from dataclasses import dataclass
-
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from dataclasses import dataclass
 from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,10 +13,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.enums.tool import ToolEffect, ToolResultCacheOutcome
 from app.core.settings import RunRuntimeSettings
 from app.db.redis_client import get_redis_pool
-from app.models.auth import Admin
 from app.models.agent import AgentConfig
+from app.models.auth import Admin
 from app.models.run import AgentRun
 from app.services.tools.registry import ToolSpec
+
 
 CACHE_IO_TIMEOUT_SECONDS = 0.075
 CACHE_MAX_BYTES = 8192
@@ -30,7 +26,6 @@ MAX_ARGUMENTS_BYTES = 64 * 1024
 
 @dataclass(frozen=True)
 class ToolResultCacheEntry:
-    """保存单次只读工具调用的 Redis 缓存键、加密器与写入约束。"""
 
     key: str
     cipher: AESGCM
@@ -38,7 +33,6 @@ class ToolResultCacheEntry:
     max_bytes: int
 
     async def read(self) -> tuple[ToolResultCacheOutcome, str | None]:
-        """读取并验证缓存密文，Redis 故障或密文损坏时降级回退。"""
         try:
             async with asyncio.timeout(CACHE_IO_TIMEOUT_SECONDS):
                 redis = await get_redis_pool()
@@ -56,7 +50,6 @@ class ToolResultCacheEntry:
         return ToolResultCacheOutcome.UNAVAILABLE, None
 
     async def fill(self, result: str) -> bool | None:
-        """仅缓存符合大小上限的非临时引用结果，首个写入者固定 TTL。"""
         try:
             parsed = json.loads(result)
             if isinstance(parsed, dict) and parsed.get("delivery") in {"stored", "unavailable"} and (
@@ -87,7 +80,6 @@ async def resolve_tool_result_cache(
     *,
     settings: RunRuntimeSettings | None = None,
 ) -> ToolResultCacheEntry | None:
-    """在授权校验后根据用户、Agent、Tool 版本与规范化参数构造缓存句柄。"""
     policy = spec.cache_policy
     active = settings if settings is not None else RunRuntimeSettings()
     if (

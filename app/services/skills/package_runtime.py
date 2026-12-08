@@ -28,7 +28,7 @@ from app.services.mcp.policy import script_tool_callability
 from app.services.skills.packages import MAX_PACKAGE_BYTES, MAX_PACKAGE_FILES, execution_config, read_resource
 from app.services.skills.service import agent_skill_rows, package_path, parse_skill_frontmatter, selected_skills
 from app.services.tools.definitions import model_tool_name
-from app.services.tools.resources import remove_tree
+from app.services.tools.sandbox.resources import remove_tree
 
 
 async def require_dependencies(db: AsyncSession, versions: list[SkillVersion], tools: list[UserTool]) -> None:

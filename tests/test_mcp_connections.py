@@ -20,7 +20,7 @@ from app.models.auth import Admin
 from app.models.base import Base
 from app.models.mcp import McpConnection, RunMcpTool
 from app.models.run import AgentRun
-from app.services.runtime.manager import create_run
+from app.services.runs.lifecycle import create_run
 
 
 @asynccontextmanager

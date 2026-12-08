@@ -14,13 +14,13 @@
 
 会话支持上传 `.pptx` 并勾选「供模型读取」。服务端按实际幻灯片顺序提取可见文字、表格行列和演讲者备注，保留页码与标题，明确区分正文和备注；隐藏页、隐藏对象不进入模型上下文。图片、图表、动画和嵌入对象不作语义识别，不加载外链或执行宏。当前只支持 `.pptx`，不接受旧二进制 `.ppt` 或宏格式 `.pptm`；空文件、损坏文件、超出解析及上下文预算的文件会明确报错。解析最多 200 页，提取内容和元数据仍受本轮附件总预算约束。
 
-具备已验证工具调用能力且启用 `BuiltinCapability.CODE_EXECUTION`（配置 `CODE_SANDBOX_ENABLED`）时，模型通过内置 `execute_python` 在按 Run 保活的无网络只读容器（镜像定义见 [Dockerfile.code-sandbox](../Dockerfile.code-sandbox)，持久化工作目录 `/workspace`，输入增量挂载至只读 `/input/`，仅 `/output/` 或 `publish_files` 进入最终交付物暂存，单轮交付不设人工数量上限，仅受单文件大小与用户存储总配额约束）编写 Python 代码生成真实、可编辑的 `.pptx`、`.docx`、`.xlsx`、`.pdf`、图表或文本文件；工具入口与血缘记录见 [code_execution.py](../app/services/tools/code_execution.py) 与 [workspace_fs.py](../app/services/sessions/workspace_fs.py)。
+具备已验证工具调用能力且启用 `BuiltinCapability.CODE_EXECUTION`（配置 `CODE_SANDBOX_ENABLED`）时，模型通过内置 `execute_python` 在按 Run 保活的无网络只读容器（镜像定义见 [Dockerfile.code-sandbox](../Dockerfile.code-sandbox)，持久化工作目录 `/workspace`，输入增量挂载至只读 `/input/`，仅 `/output/` 或 `publish_files` 进入最终交付物暂存，单轮交付不设人工数量上限，仅受单文件大小与用户存储总配额约束）编写 Python 代码生成真实、可编辑的 `.pptx`、`.docx`、`.xlsx`、`.pdf`、图表或文本文件；工具入口与血缘记录见 [code_execution.py](../app/services/tools/builtin/code_execution.py) 与 [workspace_fs.py](../app/services/tools/builtin/workspace_fs.py)。
 
 例如，让 Agent 执行：
 
 > 阅读附件中的 PPTX，总结为五页季度汇报，生成可下载的 .pptx，包含经营数据表格和每页演讲者备注。
 
-会话内中间草稿、大纲、结构化数据与图表素材通过 `write_workspace_file` / `edit_workspace_file` 保存在持久化 `/workspace` 中，与用户交付列表分离；任意 `/workspace` 或 `/output` 文件可通过 `publish_workspace_file`（支持 `delete_session_file` 撤回待发布产物）发布为可下载产物，二进制文档（DOCX/PDF/XLSX/PPTX）与图表亦可由 `execute_python` / `execute_bash` 写入 `/output` 或由 Skill 模板工具 `render_skill_document` 生成。详见 [Agent Harness 与多 Agent 运行时规范](agent-harness-spec-261208.md) 与 `app/services/sessions/files.py`。
+会话内中间草稿、大纲、结构化数据与图表素材通过 `write_workspace_file` / `edit_workspace_file` 保存在持久化 `/workspace` 中，与用户交付列表分离；任意 `/workspace` 或 `/output` 文件可通过 `publish_workspace_file`（支持 `delete_session_file` 撤回待发布产物）发布为可下载产物，二进制文档（DOCX/PDF/XLSX/PPTX）与图表亦可由 `execute_python` / `execute_bash` 写入 `/output` 或由 Skill 模板工具 `render_skill_document` 生成。详见 [Agent Harness 与多 Agent 运行时规范](agent-harness-spec-261208.md) 与 `app/services/tools/builtin/session_files.py`。
 
 生成文件卡片的「预览」按页展示文字、表格行列和单独标记的演讲者备注。预览最多 20 个有可提取内容的可见页，共享 100000 字符预算，超出时提示截断；它是隔离的只读内容预览，图片、图表、动画与原始版式请下载后使用 PowerPoint 或兼容软件查看。预览和下载每次重新授权，不生成公开文件链接。
 

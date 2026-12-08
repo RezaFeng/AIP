@@ -27,13 +27,13 @@ from app.models.artifact import Artifact
 from app.models.base import Base, shanghai_now
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
-import app.services.tools.code_execution as code_execution_tool_module
-import app.services.sessions.files as session_files_module
-import app.services.runtime.worker_tools as worker_tools_module
+import app.services.tools.builtin.code_execution as code_execution_tool_module
+import app.services.tools.builtin.session_files as session_files_module
+import app.services.harness.tool_assembly as worker_tools_module
 from app.services.artifacts.store import save_upload
-from app.services.tools.sandbox_provider import SandboxOutputFile
-from app.services.runtime.manager import claim_run, create_run, request_cancel
-from app.services.runtime.worker_tools import make_worker_tool_resolver
+from app.services.tools.sandbox.provider import SandboxOutputFile
+from app.services.runs.lifecycle import claim_run, create_run, request_cancel
+from app.services.harness.tool_assembly import make_worker_tool_resolver
 from app.services.tools.registry import ToolRegistry, ToolSpec
 from tests.artifact_fixtures import StaticCodeSandbox, build_pdf_bytes, build_xlsx_bytes
 

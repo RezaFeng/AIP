@@ -26,8 +26,8 @@ from app.models.tool import AgentTool, UserTool
 from app.models.workspace import WorkspaceDispatch
 from app.schemas.agent_session import SessionRunCreateIn
 from app.services.agents.access import can_use_agent
-from app.services.runtime.adapter import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
-from app.services.runtime.event_stream import notify_workspace_event
+from app.services.harness.context import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
+from app.services.runs.streaming.bus import notify_workspace_event
 from app.services.sessions.runs import create_session_run
 from app.services.tools.execution import CURRENT_TOOL_CALL_ID
 from app.services.tools.registry import ToolContext

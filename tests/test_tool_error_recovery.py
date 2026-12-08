@@ -19,10 +19,10 @@ from app.core.enums.run import RunCallFailure, RunRuntimeFailureReason, RunState
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.models.auth import Admin
 from app.models.base import Base
-from app.services.runtime.execution_context import RunAuthorizationSnapshot, RunBudgets, RunContext
-from app.services.runtime.executor import AuthorizedToolsMiddleware, execute_text_run
-from app.services.runtime.manager import RunConflictError, claim_run, create_run
-from app.services.tools.delivery import ToolNotSentError
+from app.services.harness.context import RunAuthorizationSnapshot, RunBudgets, RunContext
+from app.services.harness.engine import AuthorizedToolsMiddleware, execute_text_run
+from app.services.runs.lifecycle import RunConflictError, claim_run, create_run
+from app.services.tools.execution import ToolNotSentError
 from app.services.tools.registry import ToolSpec, attach_tool_spec
 
 

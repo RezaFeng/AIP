@@ -18,9 +18,9 @@ from app.models.session import AgentSession
 from app.models.workspace import WorkspaceDispatch, WorkspaceThread, WorkspaceThreadEvent
 from app.schemas.run import RunOut
 from app.services.agents.access import can_access_run_agent
-from app.services.runtime.ag_ui_projection import RunProjection, load_projection, replay_live_deltas_into_projection
-from app.services.runtime.event_stream import LiveStreamSubscription, run_stream_key, workspace_stream_key
-from app.services.runtime.manager import TERMINAL_STATES, RunConflictError, get_event_seq, replay_events
+from app.services.runs.streaming.ag_ui import RunProjection, load_projection, replay_live_deltas_into_projection
+from app.services.runs.streaming.bus import LiveStreamSubscription, run_stream_key, workspace_stream_key
+from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError, get_event_seq, replay_events
 from app.services.workspace.handoff import can_read_workspace_sources
 
 

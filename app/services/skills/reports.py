@@ -37,7 +37,7 @@ from app.services.artifacts.store import artifact_root, stage_generated_artifact
 from app.services.artifacts.private_blob_store import read_blob
 from app.services.skills.service import package_path, selected_skills
 from app.services.tools.registry import ToolContext
-from app.services.tools.arguments import ToolArgumentsError
+from app.services.tools.execution import ToolArgumentsError
 
 MAX_TEMPLATE_BYTES = 2 * 1024 * 1024
 

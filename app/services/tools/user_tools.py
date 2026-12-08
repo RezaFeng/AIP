@@ -10,7 +10,7 @@ from app.models.tool import AgentTool, RunTool, UserTool, UserToolVersion
 from app.services.mcp.access import can_access_script_tool
 from app.services.mcp.agent_binding import snapshot_run_mcp_tools
 from app.services.mcp.policy import script_tool_callability
-from app.services.runtime.manager import request_cancel
+from app.services.runs.lifecycle import request_cancel
 from app.services.skills.package_runtime import managed_script_resources
 
 

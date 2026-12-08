@@ -30,10 +30,10 @@ from app.models.base import Base
 from app.models.artifact import Artifact
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
-from app.services.runtime.dispatcher import dispatch_next_run
-from app.services.runtime.checkpoint import open_async_checkpointer
+from app.services.worker.dispatcher import dispatch_next_run
+from app.services.harness.graph import open_async_checkpointer
 from app.services.artifacts.store import ArtifactValidationError, artifact_root, storage_path, validate_file
-from app.services.runtime.executor import _summary_messages_without_images
+from app.services.harness.engine import _summary_messages_without_images
 
 
 class VisionModel(FakeMessagesListChatModel):

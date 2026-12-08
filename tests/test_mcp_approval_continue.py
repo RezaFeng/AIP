@@ -21,11 +21,11 @@ from app.models.run import AgentRun
 from app.models.run import AgentRunMessage
 from app.models.base import Base, shanghai_now
 from app.core.enums.run import InterruptKind, InterruptState
-from app.services.runtime.dispatcher import dispatch_next_run
-from app.services.runtime.executor import execute_text_run
-from app.services.runtime.interrupts import persist_interrupt, resolve_interrupt
-from app.services.runtime.manager import RunConflictError, create_run, get_owned_interrupt
-from app.services.runtime.approval_policy import approval_preview
+from app.services.worker.dispatcher import dispatch_next_run
+from app.services.harness.engine import execute_text_run
+from app.services.runs.interrupts import persist_interrupt, resolve_interrupt
+from app.services.runs.lifecycle import RunConflictError, create_run, get_owned_interrupt
+from app.services.runs.approval import approval_preview
 
 
 class Model(FakeMessagesListChatModel):
@@ -190,7 +190,7 @@ def test_batch_stop_and_invalid_binding_execute_nothing(tmp_path):
     """整批出现 stop 优先终止；错序、缺项、过期不能变成隐式批准。"""
 
     async def exercise():
-        from app.services.runtime.manager import claim_run, create_interrupt_request
+        from app.services.runs.lifecycle import claim_run, create_interrupt_request
 
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'batch.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)

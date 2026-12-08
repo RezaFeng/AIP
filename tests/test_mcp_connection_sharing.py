@@ -19,7 +19,7 @@ from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
 from app.services.mcp.agent_binding import load_run_mcp_tools, snapshot_run_mcp_tools
-from app.services.runtime.manager import create_run
+from app.services.runs.lifecycle import create_run
 
 
 @asynccontextmanager

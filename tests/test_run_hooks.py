@@ -19,8 +19,8 @@ from app.models.base import Base
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.workspace import WorkspaceDispatch, WorkspaceThread
-from app.services.runtime.dispatcher import find_next_run
-from app.services.runtime.hooks import (
+from app.services.worker.dispatcher import find_next_run
+from app.services.runs.hooks import (
     register_run_claim_guard,
     register_run_dispatch_filter,
     register_run_state_listener,
@@ -28,14 +28,8 @@ from app.services.runtime.hooks import (
     unregister_run_dispatch_filter,
     unregister_run_state_listener,
 )
-from app.services.runtime.interrupts import persist_interrupt, resolve_interrupt
-from app.services.runtime.manager import (
-    RunConflictError,
-    claim_run,
-    create_run,
-    fail_run,
-    resume_interrupted_run,
-)
+from app.services.runs.interrupts import persist_interrupt, resolve_interrupt
+from app.services.runs.lifecycle import RunConflictError, claim_run, create_run, fail_run, resume_interrupted_run
 from app.services.sessions.runs import create_session_run
 from app.services.workspace.hooks import register_workspace_run_hooks
 

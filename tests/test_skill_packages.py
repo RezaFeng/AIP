@@ -513,12 +513,12 @@ def test_published_package_script_executes_in_real_sandbox_and_records_calls(tmp
     from langchain_core.messages import AIMessage
     from app.models.agent import AgentConfig
     from app.models.tool import ToolInvocation
-    from app.services.runtime.calls import load_run_calls
-    from app.services.runtime.executor import execute_text_run
-    from app.services.runtime.manager import create_run
+    from app.services.runs.queries import load_run_calls
+    from app.services.harness.engine import execute_text_run
+    from app.services.runs.lifecycle import create_run
     from app.services.skills.package_runtime import snapshot_run_skills
     from app.services.tools.definitions import model_tool_name
-    from app.services.runtime.worker_tools import make_worker_tool_resolver
+    from app.services.harness.tool_assembly import make_worker_tool_resolver
     from tests.test_skills import SkillModel
 
     async def exercise():
@@ -615,7 +615,7 @@ def test_published_package_script_executes_in_real_sandbox_and_records_calls(tmp
                     AIMessage(content="固定包结果为42"),
                 ],
             )
-            import app.services.runtime.tool_sources_managed as managed_tools
+            import app.services.harness.managed_sources as managed_tools
 
             runtime_results = []
             sandbox = managed_tools.run_script

@@ -22,8 +22,8 @@ from app.models.run import ModelCallRecord
 from app.models.provider import ProviderConnection
 from app.services.providers.model_probe import probe_model
 from app.services.providers.model_stream import ReasoningChatOpenAI
-from app.services.runtime.executor import execute_text_run
-from app.services.runtime.manager import create_run
+from app.services.harness.engine import execute_text_run
+from app.services.runs.lifecycle import create_run
 
 
 @pytest.mark.parametrize(('status','expected'), [(404,'model_not_found'), (401,'model_authentication'), (403,'model_access_denied')])

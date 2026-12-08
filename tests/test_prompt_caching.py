@@ -1,7 +1,7 @@
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from app.services.runtime.adapter import RuntimeRunConfig, build_system_prompt
-from app.services.runtime.context_budget import estimate_context_budget
+from app.services.harness.context import RuntimeRunConfig, build_system_prompt
+from app.services.harness.budget import estimate_context_budget
 
 
 def test_build_system_prompt_keeps_static_prefix_invariant() -> None:

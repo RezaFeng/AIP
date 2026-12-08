@@ -29,7 +29,7 @@ from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.skill import RunSkill
 from app.services.providers.model_adapter import thinking_request_options
-from app.services.runtime.executor import _can_rewind_failed_run
+from app.services.harness.engine import _can_rewind_failed_run
 from app.services.sessions.models import model_issue
 
 

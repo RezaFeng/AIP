@@ -19,7 +19,7 @@ from mcp.types import JSONRPCMessage
 from app.core.settings import McpSettings, ScriptSandboxSettings, resolve_sandbox_root
 from app.services.mcp.connections import stdio_profiles
 from app.services.mcp.sdk_adapter import McpTransportControl
-from app.services.tools.resources import managed_workspace, resource_labels
+from app.services.tools.sandbox.resources import managed_workspace, resource_labels
 
 
 async def _remove_container(name: str) -> None:

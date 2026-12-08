@@ -34,11 +34,11 @@ from app.models.base import Base
 from app.models.skill import RunSkill, Skill, SkillVersion
 from app.models.skill import SkillTemplate
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
-from app.services.runtime.executor import _can_rewind_failed_run, execute_text_run
-from app.services.runtime.manager import claim_run, create_run
-from app.services.sessions.files import read_session_file_tool
+from app.services.harness.engine import _can_rewind_failed_run, execute_text_run
+from app.services.runs.lifecycle import claim_run, create_run
+from app.services.tools.builtin.session_files import read_session_file_tool
 from app.services.skills.reports import skill_document_tool
-from app.services.runtime.adapter import RuntimeRunConfig
+from app.services.harness.context import RuntimeRunConfig
 from app.services.tools.registry import ToolCallAuthResult, ToolContext, ToolSpec, attach_tool_spec
 from app.services.tools.definitions import model_tool_name
 from tests.test_skills import SkillModel, skill_text

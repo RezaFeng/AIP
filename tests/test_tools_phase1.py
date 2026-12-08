@@ -24,11 +24,11 @@ from app.models.artifact import Artifact
 from app.models.run import RunArtifactRead
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.artifacts.store import artifact_root, stage_generated_artifact, storage_path
-from app.services.tools.builtin_catalog import list_builtin_tools
+from app.services.tools.definitions import list_builtin_tools
 from app.services.mcp.tool_search import MAX_LOADED_DEFERRED_TOOLS, merge_selection
-from app.services.runtime.calls import load_run_calls
-from app.services.runtime.run_preparation import resolve_prepared_tools
-from app.services.runtime.manager import (
+from app.services.runs.queries import load_run_calls
+from app.services.harness.engine import resolve_prepared_tools
+from app.services.runs.lifecycle import (
     append_tool_event,
     claim_run,
     complete_run,
@@ -37,11 +37,11 @@ from app.services.runtime.manager import (
     reserve_tool_call,
 )
 from app.services.runtime.recovery import can_rewind_failed_run
-from app.services.sessions.files import list_session_files_tool, read_session_file_tool
+from app.services.tools.builtin.session_files import list_session_files_tool, read_session_file_tool
 from app.services.tools.execution import CURRENT_TOOL_CALL_ID
 from app.services.tools.registry import ToolContext
-from app.services.tools.results import deliver_script_result, result_reader_tool
-from app.services.runtime.worker_tools import ScriptToolSource, make_worker_tool_resolver
+from app.services.tools.builtin.tool_results import deliver_script_result, result_reader_tool
+from app.services.harness.tool_assembly import ScriptToolSource, make_worker_tool_resolver
 from tests.test_ag_ui import environment
 
 

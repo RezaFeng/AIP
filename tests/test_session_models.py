@@ -31,7 +31,7 @@ from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.tool import AgentTool
 import app.services.sessions.models as session_models_module
-from app.services.runtime.executor import execute_text_run
+from app.services.harness.engine import execute_text_run
 from app.services.sessions.models import effective_session_model, handoff_messages
 from tests.test_agent_sessions import FailingSessionModel, SessionModel
 
@@ -643,7 +643,7 @@ def test_stored_model_http_timeout_recovery_and_switch(tmp_path: Path) -> None:
     from sqlalchemy import select
 
     from app.models.run import ModelCallRecord
-    from app.services.runtime.dispatcher import dispatch_next_run
+    from app.services.worker.dispatcher import dispatch_next_run
 
     async def exercise() -> None:
         """用本地 SSE 服务替代外部模型，不读取或调用真实供应商。"""
@@ -748,7 +748,7 @@ def test_cancelled_session_context_survives_followup_and_model_switch(tmp_path: 
     async def exercise() -> None:
         """通过正式提交、取消和模型切换接口验证公开历史与实际模型输入。"""
         from tests.test_run_executor import SlowModel
-        from app.services.runtime.manager import append_reasoning_delta, append_text_delta, get_owned_messages
+        from app.services.runs.lifecycle import append_reasoning_delta, append_text_delta, get_owned_messages
         from app.services.runtime.recovery import CANCELLED_CONTEXT_NOTE
 
         captured: list[BaseMessage] = []

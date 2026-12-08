@@ -24,10 +24,10 @@ from app.models.base import Base
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.workspace import WorkspaceDispatch, WorkspaceThread
-from app.services.runtime.context_budget import ATTACHMENT_MARKER, estimate_context_budget
-from app.services.runtime.prompt_assembly import UNTRUSTED_DATA_SYSTEM_RULE, UntrustedDocument, wrap_untrusted_documents
-from app.services.runtime.executor import execute_text_run
-from app.services.runtime.manager import create_run
+from app.services.harness.budget import ATTACHMENT_MARKER, estimate_context_budget
+from app.services.harness.context import UNTRUSTED_DATA_SYSTEM_RULE, UntrustedDocument, wrap_untrusted_documents
+from app.services.harness.engine import execute_text_run
+from app.services.runs.lifecycle import create_run
 
 
 @asynccontextmanager

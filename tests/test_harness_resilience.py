@@ -17,21 +17,21 @@ from app.models.auth import Admin
 from app.models.base import CustomBaseModel
 from app.models.run import AgentRun
 from app.models.session import AgentSession
-from app.services.runtime.ag_ui_projection import register_ag_ui_delivery_hook
-from app.services.runtime.executor import execute_text_run
-from app.services.runtime.manager import claim_run, create_run, request_cancel
+from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
+from app.services.harness.engine import execute_text_run
+from app.services.runs.lifecycle import claim_run, create_run, request_cancel
 from app.services.sessions.ag_ui_history import public_history
-from app.services.sessions.files import publish_workspace_file_tool
+from app.services.tools.builtin.session_files import publish_workspace_file_tool
 from app.services.sessions.runs import load_session_message_details
-from app.services.sessions.workspace_fs import (
+from app.services.tools.builtin.workspace_fs import (
     edit_workspace_file_tool,
     read_workspace_file_tool,
     write_workspace_file_tool,
 )
-from app.services.tools.bwrap_driver import LocalBwrapProvider
-from app.services.tools.code_execution import collect_publish_outputs_from_instance
+from app.services.tools.sandbox.bwrap import LocalBwrapProvider
+from app.services.tools.builtin.code_execution import collect_publish_outputs_from_instance
 from app.services.tools.registry import ToolContext, ToolSpec, attach_tool_spec
-from app.services.tools.sandbox_sessions import SandboxSessionManager
+from app.services.tools.sandbox.sessions import SandboxSessionManager
 
 
 class ScriptedChatModel(FakeMessagesListChatModel):

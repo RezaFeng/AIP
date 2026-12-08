@@ -37,9 +37,9 @@ from app.models.provider import ProviderConnection
 from app.schemas.agent import AgentCreateIn
 import app.services.providers.model_adapter as model_adapter
 from app.services.providers.model_adapter import build_chat_model
-from app.services.runtime.dispatcher import resolve_stored_model
-from app.services.runtime.manager import RunConflictError, create_run
-from app.services.runtime.adapter import CONTEXT_OVERHEAD_TOKENS, RuntimeRunConfig
+from app.services.worker.dispatcher import resolve_stored_model
+from app.services.runs.lifecycle import RunConflictError, create_run
+from app.services.harness.context import CONTEXT_OVERHEAD_TOKENS, RuntimeRunConfig
 from app.services.sessions.models import model_issue
 
 
@@ -349,7 +349,7 @@ def test_uncapped_output_still_reserves_complete_request_headroom() -> None:
     from langchain.agents.middleware.types import ModelRequest
     from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
-    from app.services.runtime.adapter import RuntimeSummarizationMiddleware, count_context_tokens
+    from app.services.harness.graph import RuntimeSummarizationMiddleware, count_context_tokens
     from tests.test_skills import SkillModel
 
     async def exercise() -> None:

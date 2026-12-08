@@ -35,13 +35,13 @@ from app.schemas.agent_session import (
 )
 from app.schemas.run import RunOut
 from app.services.auth.identity import audit
-from app.services.sessions.approval import revoke_session_grants, session_policy_output
+from app.services.runs.approval import revoke_session_grants, session_policy_output
 from app.services.artifacts.message_attachments import context_max_bytes
-from app.services.runtime.manager import get_event_seqs
+from app.services.runs.lifecycle import get_event_seqs
 from app.services.sessions.branches import branch_conflict, branch_history
-from app.services.runtime.presentation import load_session_metrics
+from app.services.runs.queries import load_session_metrics
 from app.services.sessions.models import effective_session_model, session_model_conflict, session_model_options, validate_session_model
-from app.services.tools.sandbox_sessions import destroy_scope_sandbox
+from app.services.tools.sandbox.sessions import destroy_scope_sandbox
 from app.services.sessions.runs import (
     check_context_files,
     ensure_session_idle,

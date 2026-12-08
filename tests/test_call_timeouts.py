@@ -20,7 +20,7 @@ from app.core.config import get_config
 from app.core.enums.tool import ToolKind
 from app.core.settings import AppSettings, McpSettings, ScriptSandboxSettings
 import app.services.mcp.tools as mcp_tools
-from app.services.tools.call_timeouts import effective_tool_timeout
+from app.services.tools.execution import effective_tool_timeout
 
 
 def test_category_timeouts_use_agent_and_deployment_limits() -> None:

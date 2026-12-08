@@ -12,7 +12,7 @@ from app.services.mcp.access import can_borrow_connection_credentials, connectio
 from app.services.mcp.connections import owned_connection
 from app.services.mcp.policy import mcp_tool_callability
 from app.services.mcp.sync import serialize_connection_tool
-from app.services.runtime.manager import TERMINAL_STATES, request_cancel
+from app.services.runs.lifecycle import TERMINAL_STATES, request_cancel
 
 
 async def connection_directory(db: AsyncSession, actor_id: int, *, settings: McpSettings | None = None) -> list[dict]:

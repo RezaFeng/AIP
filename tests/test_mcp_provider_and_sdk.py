@@ -14,7 +14,7 @@ from app.models.run import AgentRun
 from app.models.base import Base
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
-from app.services.runtime.manager import claim_run, create_run
+from app.services.runs.lifecycle import claim_run, create_run
 
 APP_SERVICES = Path(__file__).resolve().parent.parent / "app" / "services"
 
@@ -63,7 +63,7 @@ def test_sdk_adapter_and_provider_contracts_exist() -> None:
     import app.services.mcp.provider as mcp_provider
     import app.services.mcp.sdk_adapter as mcp_sdk_adapter
     from app.services.tools.registry import RunSessionCloseAware
-    from app.services.runtime.worker_tools import WorkerToolResolver, make_worker_tool_resolver
+    from app.services.harness.tool_assembly import WorkerToolResolver, make_worker_tool_resolver
 
     for symbol in ("McpTransportControl", "CancellableClientSession", "ManagedMcpSession", "bind_transport_control"):
         assert hasattr(mcp_sdk_adapter, symbol)
@@ -139,7 +139,7 @@ def test_sweep_evicts_expired_entries_without_db_queries() -> None:
 @pytest.mark.parametrize("revoke_target", ["model", "provider"])
 def test_watch_run_cancels_when_model_or_provider_revoked(tmp_path: Path, revoke_target: str) -> None:
     """运行期间模型或供应商被停用或删除时，_watch_run 触发跨进程取消并停止执行任务。"""
-    from app.services.runtime.executor import watch_run
+    from app.services.harness.engine import watch_run
 
     async def exercise() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / f'watch_{revoke_target}.db'}")

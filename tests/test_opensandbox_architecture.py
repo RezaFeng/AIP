@@ -21,25 +21,25 @@ from app.models.auth import Admin
 from app.models.base import CustomBaseModel, shanghai_now
 from app.models.session import AgentSession
 from app.models.tool import SandboxLease
-from app.services.runtime.manager import claim_run, complete_run, create_run
-from app.services.sessions.workspace_fs import (
+from app.services.runs.lifecycle import claim_run, complete_run, create_run
+from app.services.tools.builtin.workspace_fs import (
     list_workspace_files_tool,
     read_workspace_file_tool,
     write_workspace_file_tool,
 )
-from app.services.tools.bash_execution import bash_execution_tool
-from app.services.tools.bwrap_driver import LocalBwrapProvider
-from app.services.tools.code_execution import code_execution_tool
+from app.services.tools.builtin.code_execution import bash_execution_tool
+from app.services.tools.sandbox.bwrap import LocalBwrapProvider
+from app.services.tools.builtin.code_execution import code_execution_tool
 from app.services.tools.registry import ToolContext
-from app.services.tools.resources import RESOURCE_MARKER, prune_tool_resources
-from app.services.tools.sandbox_provider import (
+from app.services.tools.sandbox.resources import RESOURCE_MARKER, prune_tool_resources
+from app.services.tools.sandbox.provider import (
     SandboxExecResult,
     SandboxFileEntry,
     SandboxOutputFile,
     build_safe_tar_gz,
     extract_safe_tar_gz,
 )
-from app.services.tools.sandbox_sessions import (
+from app.services.tools.sandbox.sessions import (
     SandboxSessionManager,
     destroy_scope_sandbox,
     hibernate_expired_sandboxes,
@@ -455,7 +455,7 @@ def test_prune_tool_resources_reaps_expired_dir_even_with_active_lease(tmp_path:
             resource_grace_seconds=1,
         )
         from app.models.tool import ToolExecutionLease
-        from app.services.tools.resources import resource_scope
+        from app.services.tools.sandbox.resources import resource_scope
 
         expired_dir = sandbox_dir / "code-expired-1"
         expired_dir.mkdir(mode=0o700)
@@ -492,8 +492,8 @@ def test_prune_tool_resources_reaps_expired_dir_even_with_active_lease(tmp_path:
 
 def test_opensandbox_connect_distinguishes_missing_vs_transient_error(monkeypatch: pytest.MonkeyPatch) -> None:
     from opensandbox.exceptions import SandboxApiException
-    from app.services.tools.opensandbox_driver import OpenSandboxProvider
-    from app.services.tools.resources import SandboxExecutionError
+    from app.services.tools.sandbox.opensandbox import OpenSandboxProvider
+    from app.services.tools.sandbox.resources import SandboxExecutionError
 
     async def scenario() -> None:
         provider = OpenSandboxProvider(CodeSandboxSettings(service_url="http://127.0.0.1:18090"))
@@ -501,13 +501,13 @@ def test_opensandbox_connect_distinguishes_missing_vs_transient_error(monkeypatc
         async def _raise_404(*args, **kwargs):
             raise SandboxApiException("not found", status_code=404)
 
-        monkeypatch.setattr("app.services.tools.opensandbox_driver.Sandbox.connect", _raise_404)
+        monkeypatch.setattr("app.services.tools.sandbox.opensandbox.Sandbox.connect", _raise_404)
         assert await provider.connect_session_sandbox("sbx-gone", context_id=None) is None
 
         async def _raise_503(*args, **kwargs):
             raise SandboxApiException("service unavailable", status_code=503)
 
-        monkeypatch.setattr("app.services.tools.opensandbox_driver.Sandbox.connect", _raise_503)
+        monkeypatch.setattr("app.services.tools.sandbox.opensandbox.Sandbox.connect", _raise_503)
         with pytest.raises(SandboxExecutionError):
             await provider.connect_session_sandbox("sbx-blip", context_id=None)
 

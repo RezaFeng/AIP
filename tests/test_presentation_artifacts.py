@@ -16,18 +16,18 @@ from pptx.util import Inches
 from sqlalchemy import select
 
 from app.api.v1 import artifacts as artifact_api
-import app.services.tools.code_execution as code_execution_tool_module
+import app.services.tools.builtin.code_execution as code_execution_tool_module
 import app.services.artifacts.message_attachments as message_attachments
-import app.services.sessions.files as session_files
-import app.services.runtime.worker_tools as worker_tools
+import app.services.tools.builtin.session_files as session_files
+import app.services.harness.tool_assembly as worker_tools
 from app.services.artifacts.intent import requested_artifact_suffixes
 from app.services.artifacts.preview import build_artifact_preview
 from app.services.artifacts.store import ArtifactValidationError, validate_file
 from app.services.artifacts.attachment_text import extract_context_text
-from app.services.tools.sandbox_provider import SandboxOutputFile
+from app.services.tools.sandbox.provider import SandboxOutputFile
 from app.services.artifacts.pptx_extract import PPTX_MEDIA_TYPE
-from app.services.runtime.executor import execute_text_run
-from app.services.runtime.manager import get_owned_messages
+from app.services.harness.engine import execute_text_run
+from app.services.runs.lifecycle import get_owned_messages
 from app.models.artifact import Artifact
 from tests.ag_ui_helpers import submit_agent_run
 from tests.artifact_fixtures import StaticCodeSandbox, build_docx_bytes, build_pptx_bytes
@@ -234,7 +234,7 @@ def test_ag_ui_upload_pptx_reaches_model_and_generates_previewable_pptx(tmp_path
                 },
             )
             from app.models.run import AgentRun
-            from app.services.runtime.manager import claim_run
+            from app.services.runs.lifecycle import claim_run
 
             async with sessions.begin() as db:
                 run = await claim_run(db, next_run.json()["data"]["id"])

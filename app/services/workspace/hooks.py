@@ -14,13 +14,13 @@ from app.models.base import shanghai_now
 from app.models.run import AgentRun, RunInterrupt
 from app.models.session import AgentSession
 from app.models.workspace import WorkspaceDispatch
-from app.services.runtime.hooks import (
+from app.services.runs.hooks import (
     register_interrupt_persisted_listener,
     register_run_claim_guard,
     register_run_dispatch_filter,
     register_run_state_listener,
 )
-from app.services.runtime.manager import TERMINAL_STATES, RunConflictError, cancel_queued_run, request_cancel
+from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError, cancel_queued_run, request_cancel
 from app.services.workspace.handoff import workspace_answer, workspace_origin, workspace_run_visible
 from app.services.workspace.orchestrator import workspace_runs
 from app.services.workspace.stream import record_workspace_event

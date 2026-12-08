@@ -1,7 +1,7 @@
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage
 
-from app.services.runtime.executor import execute_text_run
+from app.services.harness.engine import execute_text_run
 from tests.ag_ui_helpers import submit_agent_run
 
 

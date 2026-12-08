@@ -37,7 +37,7 @@ from app.services.artifacts.private_blob_store import delete_blob, read_blob, st
 from app.services.skills.reports import MAX_SKILL_TEMPLATES, validate_docx_template, validate_fields_schema
 from app.services.skills.service import package_path, validate_package
 from app.services.tools.definitions import validate_tool_definition, version_fields
-from app.services.tools.environments import environment_output
+from app.services.tools.sandbox.script_runner import environment_output
 
 MAX_PACKAGE_FILES = 128
 MAX_PACKAGE_BYTES = 32 * 1024 * 1024

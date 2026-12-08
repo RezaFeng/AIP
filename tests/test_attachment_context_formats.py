@@ -24,7 +24,7 @@ import app.services.artifacts.message_attachments as message_attachments
 from app.services.artifacts.store import save_upload
 from app.services.artifacts.attachment_text import context_max_bytes, extract_context_text
 from app.services.artifacts.message_attachments import load_message_artifacts, load_model_attachment_context, load_run_context_artifact_ids
-from app.services.runtime.manager import claim_run, complete_run, create_run
+from app.services.runs.lifecycle import claim_run, complete_run, create_run
 from tests.artifact_fixtures import build_docx_bytes, build_pdf_bytes, build_xlsx_bytes
 
 

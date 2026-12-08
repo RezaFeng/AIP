@@ -26,14 +26,14 @@ from app.models.run import AgentRunEvent
 from app.models.run import AgentRunMessage
 from app.models.run import RunInterrupt
 from app.schemas.agent_session import SessionRunCreateIn
-from app.services.runtime.ag_ui_projection import load_projection, register_ag_ui_delivery_hook
+from app.services.runs.streaming.ag_ui import load_projection, register_ag_ui_delivery_hook
 from app.services.agents.access import can_use_agent
 from app.services.sessions.models import inherited_messages
 from app.services.sessions.ag_ui_history import protocol_conflict, public_history, public_message_id_exists
-from app.services.runtime.event_stream import notify_run_event
-from app.services.runtime.interrupts import resolve_interrupt
-from app.services.runtime.manager import RunConflictError, get_event_seq
-from app.services.sessions.approval import session_policy_output
+from app.services.runs.streaming.bus import notify_run_event
+from app.services.runs.interrupts import resolve_interrupt
+from app.services.runs.lifecycle import RunConflictError, get_event_seq
+from app.services.runs.approval import session_policy_output
 
 register_ag_ui_delivery_hook()
 

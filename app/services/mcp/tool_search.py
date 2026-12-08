@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 
 from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind
 from app.services.mcp.agent_binding import load_run_mcp_tools, mcp_model_tool_name
-from app.services.runtime.approval_policy import denied_tool_names
+from app.services.runs.approval import denied_tool_names
 from app.services.tools.definitions import model_tool_name, tool_display_name
 from app.services.tools.registry import ToolContext, ToolSpec, attach_tool_spec
 from app.services.tools.user_tools import load_run_tools

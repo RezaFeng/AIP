@@ -1,19 +1,12 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-11-03 09:12:00
-# @Author  : yangyuexiong
-# @File    : tool_execution.py
-
-"""以数据库写锁和有界租约管理跨 API、worker 的工具并发。"""
-
 import asyncio
-from contextlib import asynccontextmanager
+import json
+from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from time import perf_counter
-from typing import Any
-from uuid import uuid4
-
+from itertools import islice
+from jsonschema import Draft202012Validator
+from langchain_core.tools import ToolException
 from loguru import logger
 from sqlalchemy import ColumnElement, delete, func, select, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
@@ -21,11 +14,154 @@ from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import InstrumentedAttribute
+from time import perf_counter
+from typing import Any
+from uuid import uuid4
 
-from app.core.enums.tool import ToolLeaseKind
-from app.core.settings import RunRuntimeSettings
+from app.core.enums.run import RunCallKind
+from app.core.enums.tool import ToolEffect, ToolFeedbackFailure, ToolKind, ToolLeaseKind, ToolResultCacheOutcome
+from app.core.settings import AppSettings, RunRuntimeSettings
 from app.models.base import shanghai_now
 from app.models.tool import ToolExecutionGate, ToolExecutionLease
+
+
+def effective_tool_timeout(
+    agent_timeout: int,
+    *,
+    kind: ToolKind | None = None,
+    tool_name: str | None = None,
+    settings: AppSettings | None = None,
+) -> int:
+    active = settings if settings is not None else AppSettings()
+    if kind == ToolKind.MCP:
+        return min(agent_timeout, active.mcp.call_timeout_seconds)
+    if kind == ToolKind.SCRIPT:
+        return min(agent_timeout, active.script_sandbox.execution_timeout_seconds)
+    if tool_name == "execute_python":
+        return min(agent_timeout, active.code_sandbox.timeout_seconds)
+    return agent_timeout
+
+
+MAX_ARGUMENT_ISSUES = 8
+
+
+class MCPToolError(ToolException):
+    pass
+
+
+MCPReadToolError = MCPToolError
+
+
+class MCPCallTimeoutError(ToolException):
+    pass
+
+
+class ScriptInputToolError(ToolException):
+    pass
+
+
+class ToolArgumentsError(ToolException):
+    pass
+
+
+def validate_tool_arguments(schema: dict, arguments: dict) -> None:
+    errors = list(islice(Draft202012Validator(schema).iter_errors(arguments), MAX_ARGUMENT_ISSUES + 1))
+    if not errors:
+        return
+    issues = []
+    for error in errors[:MAX_ARGUMENT_ISSUES]:
+        issue = {
+            "path": "/" + "/".join(str(part)[:80].replace("~", "~0").replace("/", "~1") for part in error.absolute_path)[:256],
+            "rule": str(error.validator)[:64],
+        }
+        if error.validator == "required" and isinstance(error.instance, dict):
+            issue["missing_fields"] = [str(field)[:80] for field in error.validator_value if field not in error.instance][:MAX_ARGUMENT_ISSUES]
+        issues.append(issue)
+    raise ToolArgumentsError(
+        json.dumps(
+            {
+                "error": ToolFeedbackFailure.INVALID_ARGUMENTS,
+                "message": "工具尚未执行。请根据工具输入 Schema 补齐或修正参数，使用新的调用 ID 再调用；不要编造缺失的业务数据。",
+                "retryable": True,
+                "issues": issues,
+                "truncated": len(errors) > MAX_ARGUMENT_ISSUES,
+            },
+            ensure_ascii=False,
+        ),
+    )
+
+
+def tool_argument_error_content(error: ToolException) -> str:
+    if not isinstance(error, (ToolArgumentsError, ScriptInputToolError, MCPToolError, MCPCallTimeoutError)):
+        raise error
+    return str(error)
+
+
+def is_tool_argument_error(content: object) -> bool:
+    if not isinstance(content, str) or len(content) > 16 * 1024:
+        return False
+    try:
+        payload = json.loads(content)
+    except (ValueError, TypeError):
+        return False
+    return isinstance(payload, dict) and payload.get("error") == ToolFeedbackFailure.INVALID_ARGUMENTS and payload.get("retryable") is True
+
+
+def is_confirmed_tool_error(content: object) -> bool:
+    if not isinstance(content, str) or len(content) > 16 * 1024:
+        return False
+    try:
+        payload = json.loads(content)
+    except (ValueError, TypeError):
+        return False
+    return isinstance(payload, dict) and payload.get("error") == ToolFeedbackFailure.REMOTE_ERROR and payload.get("confirmed_failure") is True
+
+
+class ToolNotSentError(ValueError):
+    pass
+
+
+class ToolNotSentTimeoutError(ToolNotSentError, TimeoutError):
+    pass
+
+
+def mark_request_not_sent(error: BaseException) -> None:
+    error._ypoint_request_not_sent = True
+
+
+def request_not_sent(error: BaseException) -> bool:
+    if isinstance(error, TimeoutError) and error.__cause__ is not None:
+        return request_not_sent(error.__cause__)
+    if getattr(error, "_ypoint_request_not_sent", False) is True:
+        return True
+    if isinstance(error, BaseExceptionGroup):
+        return bool(error.exceptions) and all(request_not_sent(item) for item in error.exceptions)
+    return isinstance(error, ToolNotSentError)
+
+
+def record_tool_execution_metric(
+    *,
+    tool_name: str,
+    tool_kind: ToolKind | None,
+    call_kind: RunCallKind,
+    effect: ToolEffect,
+    cache_outcome: ToolResultCacheOutcome,
+    succeeded: bool,
+    duration_ms: float,
+    owner_id: int,
+) -> None:
+    with suppress(Exception):
+        logger.info(
+            "tool_execution_metric tool_name={} tool_kind={} call_kind={} effect={} cache_outcome={} succeeded={} duration_ms={:.3f} owner_id={}",
+            tool_name,
+            tool_kind.value if tool_kind is not None else "builtin",
+            call_kind.value,
+            effect.value,
+            cache_outcome.value,
+            succeeded,
+            duration_ms,
+            owner_id,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,7 +189,7 @@ CURRENT_VERIFIED_MCP_TOOL: ContextVar[VerifiedMcpToolSnapshot | None] = ContextV
 
 
 class ToolCapacityError(ValueError):
-    """并发名额已满；调用立即拒绝，准备任务保留排队状态。"""
+    pass
 
 
 def preparation_owner_has_capacity(
@@ -62,7 +198,6 @@ def preparation_owner_has_capacity(
     *,
     settings: RunRuntimeSettings | None = None,
 ) -> ColumnElement[bool]:
-    """候选查询跳过准备名额已满的用户，实际占用时再加锁核对。"""
     active = settings or RunRuntimeSettings()
     occupied = select(func.count()).where(
         ToolExecutionLease.kind == ToolLeaseKind.PREPARATION,
@@ -73,7 +208,6 @@ def preparation_owner_has_capacity(
 
 
 async def lock_tool_capacity(db: AsyncSession) -> None:
-    """先创建再写入固定闸门行，三种数据库都在事务内持锁。"""
     table = ToolExecutionGate.__table__
     values = {
         "id": 1,
@@ -99,7 +233,6 @@ async def acquire_tool_slot(
     *,
     settings: RunRuntimeSettings | None = None,
 ) -> str:
-    """原子核对各级上限并占用名额，调用方必须提交当前事务。"""
     await lock_tool_capacity(db)
     now = shanghai_now(naive=True)
     await db.execute(delete(ToolExecutionLease).where(ToolExecutionLease.expires_at <= now))
@@ -136,7 +269,6 @@ async def acquire_tool_slot(
 
 
 async def release_tool_slot(sessions: async_sessionmaker[AsyncSession], token: str) -> None:
-    """按令牌释放名额；数据库故障时保留到期自动回收。"""
     async with sessions.begin() as db:
         await db.execute(delete(ToolExecutionLease).where(ToolExecutionLease.token == token))
 
@@ -151,7 +283,6 @@ async def tool_execution_slot(
     *,
     settings: RunRuntimeSettings | None = None,
 ):
-    """在成功、异常及取消路径释放名额，强杀后依靠持久化到期时间回收。"""
     started = perf_counter()
     channel = "run" if run_id is not None else "api"
     try:

@@ -24,8 +24,8 @@ from app.models.run import AgentRun
 from app.models.base import Base
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
-from app.services.runtime.executor import execute_text_run
-from app.services.runtime.manager import RunConflictError, create_run
+from app.services.harness.engine import execute_text_run
+from app.services.runs.lifecycle import RunConflictError, create_run
 from tests.ag_ui_helpers import submit_agent_run
 
 

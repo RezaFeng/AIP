@@ -29,8 +29,8 @@ from app.models.session import AgentSession
 from app.models.base import Base
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
-from app.services.runtime.ag_ui_projection import RunProjection, load_projection
-from app.services.runtime.manager import (
+from app.services.runs.streaming.ag_ui import RunProjection, load_projection
+from app.services.runs.lifecycle import (
     append_model_boundary,
     append_reasoning_delta,
     append_text_delta,
@@ -43,7 +43,7 @@ from app.services.runtime.manager import (
     resume_interrupted_run,
 )
 from app.core.enums.run import InterruptKind
-from app.services.runtime.interrupts import persist_interrupt, resolve_interrupt
+from app.services.runs.interrupts import persist_interrupt, resolve_interrupt
 
 SCHEMA = json.loads((Path(__file__).parent / "fixtures/ag-ui/1.0.schema.json").read_text())
 VALIDATOR = Draft202012Validator(SCHEMA)
@@ -457,7 +457,7 @@ def test_actual_deepagents_stream_conforms(tmp_path: Path) -> None:
     from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
     from langchain_core.messages import AIMessage
 
-    from app.services.runtime.executor import execute_text_run
+    from app.services.harness.engine import execute_text_run
 
     class Model(FakeMessagesListChatModel):
         """提供无网络、无付费调用的模型响应。"""
@@ -495,7 +495,7 @@ def test_actual_deepagents_stream_conforms(tmp_path: Path) -> None:
 def test_unknown_external_write_and_cancellation(tmp_path: Path) -> None:
     """外部写入未确认和取消均不伪造成功结果，参数生成结束不决定执行状态。"""
     from app.core.enums.run import RunCallFailure, RunCallKind
-    from app.services.runtime.manager import acknowledge_cancel, request_cancel
+    from app.services.runs.lifecycle import acknowledge_cancel, request_cancel
 
     async def exercise() -> None:
         """在两个真实调用跨度中验证未知结果及被取消的在途工具。"""
@@ -541,7 +541,7 @@ def test_unknown_external_write_and_cancellation(tmp_path: Path) -> None:
 
 def test_partial_answer_keeps_only_last_model_segment(tmp_path: Path) -> None:
     """失败历史将中间说明留在过程内，仅把最后模型片段作为未完成回答。"""
-    from app.services.runtime.presentation import load_run_presentation
+    from app.services.runs.queries import load_run_presentation
 
     async def exercise() -> None:
         """跨工具和模型边界写入公开文本，验证历史不会再次拼接全部中间说明。"""

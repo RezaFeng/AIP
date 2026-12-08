@@ -27,9 +27,9 @@ from langgraph.types import Command
 from app.core.settings import RunRuntimeSettings
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
-import app.services.runtime.checkpoint as runtime_checkpoint
+import app.services.harness.graph as runtime_checkpoint
 from app.services.providers.model_adapter import build_chat_model
-from app.services.runtime.checkpoint import open_async_checkpointer, open_async_sqlite_checkpointer
+from app.services.harness.graph import open_async_checkpointer, open_async_sqlite_checkpointer
 
 
 @contextmanager

@@ -6,7 +6,7 @@ from app.core.enums.tool import ToolKind, ToolResultDelivery, ToolResultScope
 from app.core.settings import AppSettings
 from app.services.mcp.auth import assemble_headers
 from app.services.tools.execution import CURRENT_TOOL_CALL_ID
-from app.services.tools.results import deliver_large_result, dump_result
+from app.services.tools.builtin.tool_results import deliver_large_result, dump_result
 
 _SENSITIVE_KEY_EXACT = frozenset(
     {

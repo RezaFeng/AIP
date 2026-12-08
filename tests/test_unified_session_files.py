@@ -20,14 +20,18 @@ from app.models.base import CustomBaseModel
 from app.models.run import AgentRunEvent
 from app.models.session import AgentSession
 from app.services.artifacts.store import stage_generated_artifact
-from app.services.runtime.manager import claim_run, complete_run, create_run
-from app.services.sessions.files import list_session_files_tool, publish_workspace_file_tool, read_session_file_tool
-from app.services.sessions.workspace_fs import write_workspace_file_tool
-from app.services.tools.code_execution import code_execution_tool
+from app.services.runs.lifecycle import claim_run, complete_run, create_run
+from app.services.tools.builtin.session_files import (
+    list_session_files_tool,
+    publish_workspace_file_tool,
+    read_session_file_tool,
+)
+from app.services.tools.builtin.workspace_fs import write_workspace_file_tool
+from app.services.tools.builtin.code_execution import code_execution_tool
 from app.services.tools.registry import ToolContext
-from app.services.tools.results import read_result_page
-from app.services.tools.sandbox_provider import SandboxExecResult
-from app.services.tools.sandbox_sessions import SandboxSessionManager
+from app.services.tools.builtin.tool_results import read_result_page
+from app.services.tools.sandbox.provider import SandboxExecResult
+from app.services.tools.sandbox.sessions import SandboxSessionManager
 from tests.artifact_fixtures import StaticCodeSandbox, build_docx_bytes
 
 
