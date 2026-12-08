@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { Alert, Button } from "antd";
 import {
   Activity,
@@ -13,16 +13,18 @@ import {
 } from "lucide-react";
 import {
   emptyProcess,
+  normalizeTaskListSnapshot,
   observeProcess,
-  pickLatestTaskList,
+  processStatusFromRunState,
   reduceProcess,
+  syncProcessWithRun,
   type ProcessEntry,
   type ProcessState,
   type TaskItemStatus,
   type TaskListSnapshot,
 } from "@/lib/ag-ui";
 import { modelAccessFailures } from "@/lib/model-failures";
-import RunCalls from "./RunCalls";
+import { RunCallRow } from "./RunCalls";
 import { MessageContent } from "./MessageContent";
 
 function renderStepIcon(status: TaskItemStatus, active: boolean) {
@@ -51,24 +53,21 @@ function renderTimelineEntries(entries: ProcessEntry[], active: boolean) {
             </details>
           ) : (
             <>
-              <RunCalls
-                calls={[
-                  {
-                    call_id: entry.call.toolCallId,
-                    kind: entry.call.kind,
-                    name: entry.call.name,
-                    status: entry.call.status,
-                    sequence: 0,
-                    task_id: entry.call.taskId ?? null,
-                    started_at: new Date(entry.call.startedAt).toISOString(),
-                    finished_at: entry.call.finishedAt ? new Date(entry.call.finishedAt).toISOString() : null,
-                    elapsed_ms: entry.call.finishedAt ? Math.max(0, entry.call.finishedAt - entry.call.startedAt) : null,
-                    failure_code: entry.call.failureCode,
-                    failure_reason:
-                      entry.call.failureReason
-                      || (entry.call.failureCode ? `执行未成功（${entry.call.failureCode}），请检查对应工具配置或输入。` : undefined),
-                  },
-                ]}
+              <RunCallRow
+                startedAtMs={entry.call.startedAt}
+                call={{
+                  call_id: entry.call.toolCallId,
+                  kind: entry.call.kind,
+                  name: entry.call.name,
+                  status: entry.call.status,
+                  sequence: 0,
+                  task_id: entry.taskId ?? null,
+                  elapsed_ms: entry.call.finishedAt ? Math.max(0, entry.call.finishedAt - entry.call.startedAt) : null,
+                  failure_code: entry.call.failureCode,
+                  failure_reason:
+                    entry.call.failureReason
+                    || (entry.call.failureCode ? `执行未成功（${entry.call.failureCode}），请检查对应工具配置或输入。` : undefined),
+                }}
               />
               {entry.call.summary && <p className="run-activity-summary">{entry.call.summary}</p>}
             </>
@@ -84,54 +83,96 @@ export default function RunActivity({
   active = false,
   onProgress,
   defaultExpanded = false,
+  expanded: controlledExpanded,
+  onToggle,
 }: {
   state: ProcessState;
   active?: boolean;
   onProgress?: () => void;
   defaultExpanded?: boolean;
+  expanded?: boolean;
+  onToggle?: (next: boolean) => void;
 }) {
   const [choice, setChoice] = useState<boolean | null>(null);
   const [stepOverrides, setStepOverrides] = useState<Record<string, boolean>>({});
   const id = useId();
   const taskItems = state.taskList?.items ?? [];
   const hasTasks = taskItems.length > 0;
-  const attention =
-    state.status === "interrupted"
-    || state.status === "failed"
-    || state.entries.some(entry => entry.kind === "call" && ["failed", "interrupted"].includes(entry.call.status))
-    || taskItems.some(item => item.status === "failed");
-  const expanded = choice ?? (defaultExpanded || active || attention);
-  const entries = state.entries.filter(
-    entry => entry.id !== (state.answerId || state.previewId) && (entry.kind !== "text" || Boolean(entry.text)),
-  );
-  const calls = entries.filter(entry => entry.kind === "call");
-  const completedCalls = calls.filter(entry => entry.kind === "call" && entry.call.status === "succeeded").length;
-  const runningCall = [...calls].reverse().find(entry => entry.kind === "call" && entry.call.status === "running");
-  const reasoning = entries.some(entry => entry.kind === "reasoning" && entry.active);
+
+  const {
+    entries,
+    completedCalls,
+    runningCall,
+    reasoning,
+    hasCallAttention,
+    prePlanEntries,
+    entriesByStep,
+  } = useMemo(() => {
+    const visible = state.entries.filter(
+      entry => entry.id !== (state.answerId || state.previewId) && (entry.kind !== "text" || Boolean(entry.text)),
+    );
+    let succeeded = 0;
+    let currentRunning: Extract<ProcessEntry, { kind: "call" }> | undefined;
+    let activeReasoning = false;
+    let callIssue = false;
+    for (const entry of visible) {
+      if (entry.kind === "call") {
+        if (entry.call.status === "succeeded") succeeded += 1;
+        else if (entry.call.status === "running") currentRunning = entry;
+        else if (entry.call.status === "failed" || entry.call.status === "interrupted") callIssue = true;
+      } else if (entry.kind === "reasoning" && entry.active) {
+        activeReasoning = true;
+      }
+    }
+    const prePlan: ProcessEntry[] = [];
+    const byStep = new Map<string, ProcessEntry[]>();
+    if (taskItems.length > 0) {
+      const stepIds = new Set(taskItems.map(item => item.id));
+      for (const entry of visible) {
+        const targetId = entry.taskId && stepIds.has(entry.taskId) ? entry.taskId : undefined;
+        if (targetId) {
+          const list = byStep.get(targetId);
+          if (list) list.push(entry);
+          else byStep.set(targetId, [entry]);
+        } else {
+          prePlan.push(entry);
+        }
+      }
+    }
+    return {
+      entries: visible,
+      completedCalls: succeeded,
+      runningCall: currentRunning,
+      reasoning: activeReasoning,
+      hasCallAttention: callIssue,
+      prePlanEntries: prePlan,
+      entriesByStep: byStep,
+    };
+  }, [state.entries, state.answerId, state.previewId, taskItems]);
 
   const completedSteps = taskItems.filter(item => item.status === "completed").length;
   const currentStep = taskItems.find(item => item.status === "in_progress");
   const failedStep = taskItems.find(item => item.status === "failed");
+  const attention =
+    state.status === "interrupted"
+    || state.status === "failed"
+    || hasCallAttention
+    || Boolean(failedStep);
+  const expanded = controlledExpanded ?? choice ?? (defaultExpanded || active || attention);
 
-  const label = hasTasks
-    ? state.status === "interrupted"
-      ? "等待工具审批"
-      : state.status === "failed"
-        ? failedStep?.title || "本轮运行未完成"
-        : state.status === "cancelled"
-          ? "本轮已取消"
-          : active
+  const label = state.status === "interrupted"
+    ? "等待工具审批"
+    : state.status === "failed"
+      ? failedStep?.title || "本轮运行未完成"
+      : state.status === "cancelled"
+        ? "本轮已取消"
+        : hasTasks
+          ? active
             ? currentStep?.title || "正在规划与执行"
             : "任务进度"
-    : state.status === "interrupted"
-      ? "等待工具审批"
-      : state.status === "failed"
-        ? "本轮运行未完成"
-        : state.status === "cancelled"
-          ? "本轮已取消"
           : !active
             ? "处理过程"
-            : runningCall?.kind === "call"
+            : runningCall
               ? `正在执行 ${runningCall.call.name}`
               : reasoning
                 ? "模型处理中"
@@ -154,27 +195,18 @@ export default function RunActivity({
           : CircleDashed
         : CheckCircle2;
 
+  const progressKey = `${entries.length}:${completedCalls}:${runningCall?.id ?? ""}:${reasoning ? 1 : 0}:${state.status}:${state.taskList?.revision ?? 0}:${expanded ? 1 : 0}`;
   useEffect(() => {
-    onProgress?.();
-  }, [state.cursor, state.taskList?.revision, expanded, onProgress]);
+    if (expanded || active) onProgress?.();
+  }, [progressKey, expanded, active, onProgress]);
 
   if (!entries.length && !active && !attention && !hasTasks) return null;
 
-  const stepIds = new Set(taskItems.map(item => item.id));
-  const prePlanEntries: ProcessEntry[] = [];
-  const entriesByStep = new Map<string, ProcessEntry[]>();
-  if (hasTasks) {
-    for (const entry of entries) {
-      const targetId = entry.taskId && stepIds.has(entry.taskId) ? entry.taskId : undefined;
-      if (targetId) {
-        const list = entriesByStep.get(targetId);
-        if (list) list.push(entry);
-        else entriesByStep.set(targetId, [entry]);
-      } else {
-        prePlanEntries.push(entry);
-      }
-    }
-  }
+  const toggleExpanded = () => {
+    const next = !expanded;
+    if (onToggle) onToggle(next);
+    else setChoice(next);
+  };
 
   return (
     <section className="run-activity" aria-label="Agent 处理过程" data-process-status={state.status}>
@@ -183,7 +215,7 @@ export default function RunActivity({
         type="button"
         aria-expanded={expanded}
         aria-controls={id}
-        onClick={() => setChoice(!expanded)}
+        onClick={toggleExpanded}
       >
         <HeaderIcon
           size={16}
@@ -273,34 +305,29 @@ export function HistoricalRunActivity({
   runId,
   defaultOpen = false,
   taskList,
+  runState,
 }: {
   runId: string;
   defaultOpen?: boolean;
   taskList?: TaskListSnapshot | null;
+  runState?: string | null;
 }) {
   const [open, setOpen] = useState(defaultOpen);
   const id = useId();
-  const validTasks = pickLatestTaskList(undefined, taskList);
-  const completedSteps = validTasks ? validTasks.items.filter(item => item.status === "completed").length : 0;
+  const validTasks = useMemo(() => normalizeTaskListSnapshot(taskList), [taskList]);
+  const collapsedStatus: ProcessState["status"] = runState
+    ? processStatusFromRunState(runState, false)
+    : validTasks?.items.some(item => item.status === "failed")
+      ? "failed"
+      : "succeeded";
 
   if (validTasks && !open) {
     return (
-      <section className="run-activity" aria-label="Agent 处理过程" data-process-status="succeeded">
-        <button
-          className="run-activity-toggle"
-          type="button"
-          aria-expanded={false}
-          aria-controls={id}
-          onClick={() => setOpen(true)}
-        >
-          <CheckCircle2 size={16} aria-hidden="true" />
-          <span className="run-activity-title">任务进度</span>
-          <span className="run-activity-count">
-            {completedSteps}/{validTasks.items.length}
-          </span>
-          <ChevronDown size={15} aria-hidden="true" />
-        </button>
-      </section>
+      <RunActivity
+        state={{ ...emptyProcess(), status: collapsedStatus, taskList: validTasks }}
+        expanded={false}
+        onToggle={next => setOpen(next)}
+      />
     );
   }
 
@@ -319,7 +346,7 @@ export function HistoricalRunActivity({
         </Button>
       )}
       <div id={id} hidden={!open}>
-        {open && <HistoricalActivityContent runId={runId} initialTaskList={validTasks} />}
+        {open && <HistoricalActivityContent runId={runId} initialTaskList={validTasks} initialStatus={collapsedStatus} />}
       </div>
     </div>
   );
@@ -328,12 +355,15 @@ export function HistoricalRunActivity({
 function HistoricalActivityContent({
   runId,
   initialTaskList,
+  initialStatus,
 }: {
   runId: string;
   initialTaskList?: TaskListSnapshot;
+  initialStatus: ProcessState["status"];
 }) {
   const [state, setState] = useState<ProcessState>(() => ({
     ...emptyProcess(),
+    status: initialStatus,
     taskList: initialTaskList,
   }));
   const [error, setError] = useState(false);
@@ -341,7 +371,7 @@ function HistoricalActivityContent({
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    setState({ ...emptyProcess(), taskList: initialTaskList });
+    setState({ ...emptyProcess(), status: initialStatus, taskList: initialTaskList });
     setError(false);
     setLoading(true);
     return observeProcess(
@@ -350,19 +380,7 @@ function HistoricalActivityContent({
         onFrame: frame => setState(current => reduceProcess(current, frame)),
         onRun: run => {
           setLoading(false);
-          setState(current => ({
-            ...current,
-            taskList: pickLatestTaskList(current.taskList, run.task_list),
-            errorCode: run.failure_code || current.errorCode,
-            status:
-              run.state === "completed"
-                ? "succeeded"
-                : run.state === "cancelled"
-                  ? "cancelled"
-                  : ["failed", "timed_out"].includes(run.state)
-                    ? "failed"
-                    : current.status,
-          }));
+          setState(current => syncProcessWithRun(current, run, false));
         },
         onConnection: fallback => setError(fallback),
         onDenied: () => {
@@ -372,7 +390,7 @@ function HistoricalActivityContent({
       },
       false,
     );
-  }, [runId, revision, initialTaskList]);
+  }, [runId, revision, initialTaskList, initialStatus]);
 
   if (error) {
     return (

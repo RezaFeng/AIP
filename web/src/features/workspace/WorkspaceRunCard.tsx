@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Alert, Button, Spin, Tag } from "antd";
 import { Bot, Square } from "lucide-react";
-import { emptyProcess, pickLatestTaskList, processAnswer, type ProcessState } from "@/lib/ag-ui";
+import { emptyProcess, processAnswer, syncProcessWithRun, type ProcessState } from "@/lib/ag-ui";
 import { cancelRun, getRunMessages, resolveWorkspaceRunInterrupt, type RunMessage, type SessionRun } from "@/lib/api";
 import { modelAccessFailures } from "@/lib/model-failures";
 import { terminalRunStates } from "@/lib/run-diagnostics";
@@ -130,9 +130,7 @@ export default function WorkspaceRunCard({
 
   const userMsg = messages.find(item => item.role === "user");
   const reply = messages.find(item => item.role === "assistant");
-  const activeProcess = process
-    ? { ...process, taskList: pickLatestTaskList(process.taskList, run?.task_list) }
-    : emptyProcess();
+  const activeProcess = process ? syncProcessWithRun(process, run, live) : emptyProcess();
   const isDelegationWait =
     currentState === "interrupted" &&
     (interruptKind === "delegation" || activeProcess.interruptReason === "delegation");
@@ -161,7 +159,7 @@ export default function WorkspaceRunCard({
           ? <Spin size="small" aria-label="等待回复" />
           : process
             ? <RunActivity state={activeProcess} active={live} />
-            : <HistoricalRunActivity runId={runId} taskList={run?.task_list} />}
+            : <HistoricalRunActivity runId={runId} taskList={run?.task_list} runState={currentState} />}
         {!live && currentState !== "completed" && (
           <Alert
             className="session-partial-notice"

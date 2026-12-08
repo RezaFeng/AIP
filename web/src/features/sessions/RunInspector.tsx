@@ -41,7 +41,7 @@ export default function RunInspector({ run, process, active, status, loading, on
       <section className="run-inspector-section"><h3>运行用量</h3><RunMetrics run={run} active={active} /></section>
       <section className="run-inspector-section"><h3>运行活动</h3>
         {process ? <RunActivity state={process} active={active} defaultExpanded />
-          : active ? <p>正在同步执行活动</p> : <HistoricalRunActivity runId={run.id} defaultOpen taskList={run.task_list} />}
+          : active ? <p>正在同步执行活动</p> : <HistoricalRunActivity runId={run.id} defaultOpen taskList={run.task_list} runState={run.state} />}
       </section>
       <section className="run-inspector-section"><h3>产物</h3>
         <RunToolResults runId={run.id} active={active} allArtifacts />

@@ -1,29 +1,20 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-10-25 13:20:00
-# @Author  : yangyuexiong
-# @File    : tool_registry.py
-
-"""为运行时工具声明权限、审批和恢复边界。"""
-
-import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
+import re
 from typing import Any, Protocol, runtime_checkable
 
 from langchain_core.tools import BaseTool
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.settings import AppSettings
-
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunCallKind, RunState
-from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind
 from app.core.enums.skill import SkillActivityPhase
+from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind
+from app.core.settings import AppSettings
 from app.models.auth import Admin
-from app.models.run import AgentRun
 from app.models.base import shanghai_now
-from app.models.provider import ModelCatalog
-from app.models.provider import ProviderConnection
+from app.models.provider import ModelCatalog, ProviderConnection
+from app.models.run import AgentRun
 from app.services.agents.access import can_access_run_agent
 
 RESERVED_TOOL_NAMES = frozenset({"ls", "read_file", "write_file", "edit_file", "glob", "grep", "execute", "task", "write_todos", "tool_search"})
@@ -39,7 +30,6 @@ class ToolContext:
     settings: AppSettings = field(default_factory=AppSettings)
 
     async def require_active(self, db: AsyncSession, *, enabled: Callable[[AgentRun], bool]) -> AgentRun:
-        """每次工具调用重新核对租约、用户、模型和当前功能开关。"""
         run = await db.get(AgentRun, self.run_id)
         owner = await db.get(Admin, self.owner_id)
         now = shanghai_now(naive=True)
@@ -71,8 +61,6 @@ class ToolContext:
 
 @dataclass(frozen=True, slots=True)
 class ToolCallAuthResult:
-    """单次工具调用前授权与审计元数据结果。"""
-
     call_kind: RunCallKind = RunCallKind.TOOL
     display_name: str | None = None
     skill_phase: SkillActivityPhase | None = None
@@ -90,6 +78,7 @@ ToolCallAuthorizer = Callable[
     Awaitable[ToolCallAuthResult],
 ]
 ToolResultHook = Callable[[AsyncSession, ToolContext | None, str, Any], Awaitable[None]]
+ControlStateExtractor = Callable[[str, Any], dict[str, Any]]
 
 
 @runtime_checkable
@@ -108,8 +97,6 @@ class ToolSourceContext:
 
 @dataclass(frozen=True)
 class ToolCachePolicy:
-    """描述可缓存只读工具的命名空间、版本令牌与缓存约束。"""
-
     namespace: str
     version_token: str
     ttl_seconds: int | None = None
@@ -141,11 +128,11 @@ class ToolSpec:
     cache_policy: ToolCachePolicy | None = None
     consumes_tool_budget: bool = True
     uses_execution_slot: bool = True
+    control_plane: bool = False
+    extract_control_state: ControlStateExtractor | None = None
 
 
 class ToolSource(Protocol):
-    """统一工具来源协议：声明本轮运行可用的工具规格及运行时策略。"""
-
     async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]: ...
 
 
@@ -153,22 +140,18 @@ _TOOL_SOURCES: dict[str, ToolSource] = {}
 
 
 def register_tool_source(name: str, source: ToolSource) -> None:
-    """按名称幂等注册外部工具来源提供者。"""
     _TOOL_SOURCES[name] = source
 
 
 def unregister_tool_source(name: str) -> None:
-    """移除已注册的外部工具来源提供者。"""
     _TOOL_SOURCES.pop(name, None)
 
 
 def iter_tool_sources() -> tuple[ToolSource, ...]:
-    """返回当前注册的全部扩展工具来源提供者。"""
     return tuple(_TOOL_SOURCES.values())
 
 
 def attach_tool_spec(tool: BaseTool, spec: ToolSpec) -> BaseTool:
-    """在已构建的工具实例上挂载不可篡改的平台规格元数据。"""
     metadata = dict(tool.metadata or {})
     metadata[TOOL_SPEC_METADATA_KEY] = spec
     tool.metadata = metadata
@@ -176,20 +159,15 @@ def attach_tool_spec(tool: BaseTool, spec: ToolSpec) -> BaseTool:
 
 
 def get_tool_spec(tool: BaseTool) -> ToolSpec | None:
-    """读取工具实例携带的平台规格元数据。"""
     spec = (getattr(tool, "metadata", None) or {}).get(TOOL_SPEC_METADATA_KEY)
     return spec if isinstance(spec, ToolSpec) else None
 
 
 class ToolRegistry:
-    """保持工具名唯一，并拒绝未声明可核对恢复策略的写工具。"""
-
     def __init__(self) -> None:
-        """初始化按名称索引的工具规格集合。"""
         self._specs: dict[str, ToolSpec] = {}
 
     def register(self, spec: ToolSpec) -> None:
-        """校验工具名称、审批与恢复声明后登记工具规格。"""
         if re.fullmatch(r"[a-z][a-z0-9_]*", spec.name) is None or spec.name in RESERVED_TOOL_NAMES:
             raise ValueError("工具名无效或与运行时内置工具冲突")
         if spec.name in self._specs:
@@ -211,7 +189,6 @@ class ToolRegistry:
         *,
         settings: AppSettings | None = None,
     ) -> tuple[list[BaseTool], dict[str, bool]]:
-        """仅实例化当前运行获准使用的工具，挂载规格元数据并返回审批配置。"""
         selected = [spec for spec in self._specs.values() if spec.enabled(run)]
         if not selected:
             return [], {}

@@ -539,6 +539,48 @@ def test_ephemeral_tail_recitation_preserves_message_history(tmp_path: Path) -> 
             assert "[Harness 任务进度锚点]" in str(prepared_inherited.messages[-1].content)
             assert inherited_messages[-1].content == "继续完成剩余步骤"
 
+            tight_config = RuntimeRunConfig.from_run(claimed, [], context_window=2048)
+            summarized_inputs: list[list] = []
+
+            async def fake_summarizer(seed: list) -> str:
+                summarized_inputs.append(list(seed))
+                return "已压缩较早历史"
+
+            long_history = [
+                HumanMessage(id="h1", content="需求背景：" + ("分析季度财务报表营收成本毛利率与现金流变化趋势；" * 12)),
+                AIMessage(id="a1", content="第一阶段记录：" + ("已核对各事业部收入口径并排查异常波动科目；" * 12)),
+                HumanMessage(id="h2", content="补充约束：" + ("对比去年同期并拆解区域渠道占比及大客户贡献；" * 12)),
+                AIMessage(id="a2", content="第二阶段记录：" + ("已完成华东华南华北核心渠道的同比环比汇总；" * 12)),
+                HumanMessage(id="h3", content="继续分析：" + ("补充重点产品线毛利结构与费用率变化说明；" * 12)),
+                AIMessage(id="a3", content="第三阶段记录：" + ("已整理研发销售管理三费明细并生成校验表；" * 12)),
+                HumanMessage(id="h4", content="请推进剩余步骤"),
+            ]
+            prepared_compacted, removals, summary_text = await prepare_step_context(
+                {
+                    "messages": long_history,
+                    "mcp_tool_selection": {},
+                    "active_skill_state": {},
+                    "summary": "",
+                    "task_list": task_snapshot,
+                    "steps_since_task_update": TASK_LIST_REMINDER_INTERVAL,
+                },
+                config=tight_config,
+                sessions=sessions,
+                run_id=claimed.id,
+                all_tools=[],
+                deferred_tools={},
+                tool_specs={},
+                allowed_names=frozenset(),
+                skill_files={},
+                summarizer=fake_summarizer,
+                budget_observer=None,
+            )
+            assert summary_text == "已压缩较早历史"
+            assert len(removals) >= 2
+            assert summarized_inputs
+            assert all("[Harness 任务进度锚点]" not in str(m.content) for m in summarized_inputs[0])
+            assert "[Harness 任务进度锚点]" in str(prepared_compacted.messages[-1].content)
+
     asyncio.run(exercise())
 
 

@@ -213,6 +213,21 @@ def test_lead_orchestrator_delegates_suspends_and_auto_resumes_idempotently(tmp_
                             },
                         ],
                     ),
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": "call-task-2",
+                                "name": "update_task_list",
+                                "args": {
+                                    "tasks": [
+                                        {"id": "t1", "title": "委派销售与成本专员", "status": "completed"},
+                                        {"id": "t2", "title": "综合汇总结论", "status": "in_progress"},
+                                    ]
+                                },
+                            }
+                        ],
+                    ),
                     AIMessage(content="综合结论：本月销售 100 万，成本 40 万，毛利 60 万。"),
                 ]
             )

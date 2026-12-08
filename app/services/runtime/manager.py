@@ -41,7 +41,7 @@ from app.models.artifact import Artifact
 from app.models.run import RunInterrupt
 from app.models.tool import ToolInvocation
 from app.models.base import shanghai_now
-from app.schemas.task_list import reconcile_task_list_for_terminal_state
+from app.schemas.task_list import TASK_LIST_TOOL_NAME, reconcile_task_list_for_terminal_state
 from app.services.runtime.hooks import (
     get_delivery_message_id_resolver,
     iter_run_claim_guards,
@@ -623,6 +623,39 @@ async def append_tool_event(
         tool_name=tool_name,
         failure_code=failure_code,
         details=details,
+    )
+
+
+async def persist_run_task_list(
+    db: AsyncSession,
+    run_id: str,
+    lease_token: str,
+    snapshot: dict,
+    *,
+    tool_call_id: str | None = None,
+) -> AgentRunEvent:
+    now = shanghai_now(naive=True)
+    result = await db.execute(
+        update(AgentRun)
+        .where(
+            AgentRun.id == run_id,
+            AgentRun.state == RunState.RUNNING,
+            AgentRun.lease_token == lease_token,
+            AgentRun.lease_expires_at > now,
+        )
+        .values(task_list=snapshot)
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount != 1:
+        raise RunConflictError("执行器租约已失效")
+    return await append_running_event(
+        db,
+        run_id,
+        lease_token,
+        RunEventType.TASK_LIST_UPDATED,
+        tool_call_id=tool_call_id,
+        tool_name=TASK_LIST_TOOL_NAME,
+        details=snapshot,
     )
 
 

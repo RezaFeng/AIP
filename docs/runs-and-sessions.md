@@ -94,7 +94,7 @@ Agent 的 `default_model_id` 只决定新会话的初始模型；`yp_agent_sessi
 
 ### 对话过程、耗时与用量
 
-工作台在处理过程中展示模型处理阶段、中间说明、工具活动、动态任务进度和执行状态。AG-UI 可继续传递供应商明确公开的 reasoning 事件，浏览器把这类事件呈现为阶段标签。动态任务拆解由 `TaskListToolSource`（`update_task_list`，免工具预算且同事务写入 `AgentRun.task_list` 与 `TASK_LIST_UPDATED` 事件）驱动并在 `_change_state()` 中随终态自动收敛，契约与实现索引见 `app/schemas/task_list.py`、`app/services/task_list.py` 及 [AG-UI](ag-ui.md#页面与公开边界)。
+工作台在处理过程中展示模型处理阶段、中间说明、工具活动、动态任务进度和执行状态。AG-UI 可继续传递供应商明确公开的 reasoning 事件，浏览器把这类事件呈现为阶段标签。动态任务拆解由 `TaskListToolSource`（`update_task_list`，免工具预算且同事务写入 `AgentRun.task_list` 与 `TASK_LIST_UPDATED` 事件）驱动并在 `transition_run_state()` 中随终态诚实收敛，契约与实现索引见 `app/schemas/task_list.py`、`app/services/runtime/task_list.py`、[Agent Harness 规范](agent-harness-spec-261208.md) 及 [AG-UI](ag-ui.md#页面与公开边界)。
 
 AG-UI 公开线程历史的 `messageDetails` 提供 `metrics.elapsed_ms` 和 `metrics.total_tokens`。耗时取提交时间到首次终态事件的实际毫秒数，包含排队、模型、工具和审批等待，不受后续元数据更新时间影响；缺少终态事件时为空。Token 为本轮所有模型生成及摘要累计已报告总数，缺失时显示「Token 未报告」；可能不包含失败请求或未报告用量的调用，不能当作完整账单，也不能把未知值当成零。运行中页面显示持续计时，完成后从公开线程历史的 `messageDetails` 恢复统计。附件和产物卡片通过已有 `byte_size` 显示文件大小。
 

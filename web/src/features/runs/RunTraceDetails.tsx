@@ -8,7 +8,7 @@ import RunActivity from "@/components/RunActivity";
 import RunCalls from "@/components/RunCalls";
 import RunMetrics from "@/components/RunMetrics";
 import RunToolResults from "@/components/RunToolResults";
-import { emptyProcess } from "@/lib/ag-ui";
+import { emptyProcess, syncProcessWithRun } from "@/lib/ag-ui";
 import { useResourceQuery } from "@/hooks/useResourceQuery";
 import { callLabels, traceTime, type TraceNode } from "./run-view";
 
@@ -125,19 +125,7 @@ export default function RunTraceDetails({ node, run, active }: {
       <RunMetrics run={run} active={active} />
       {run.task_list?.items?.length ? (
         <RunActivity
-          state={{
-            ...emptyProcess(),
-            status: active
-              ? "running"
-              : run.state === "failed" || run.state === "timed_out"
-                ? "failed"
-                : run.state === "cancelled"
-                  ? "cancelled"
-                  : run.state === "interrupted"
-                    ? "interrupted"
-                    : "succeeded",
-            taskList: run.task_list,
-          }}
+          state={syncProcessWithRun(emptyProcess(), run, active)}
           active={active}
           defaultExpanded
         />

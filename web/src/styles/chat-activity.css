@@ -47,8 +47,7 @@
 .run-activity-body { padding: 2px 12px 12px; }
 .run-activity-timeline { margin: 0; padding: 0 0 0 10px; list-style: none; }
 .run-activity-timeline > li { padding: 6px 0 2px 8px; }
-.run-activity-timeline .run-calls { margin: 0; }
-.run-activity-timeline .run-calls-heading { display: none; }
+.run-activity-timeline .run-call { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .run-activity-source, .run-activity-summary, .run-activity-empty { font-size: 12px; }
 .run-activity-summary { margin: 4px 0 6px; overflow-wrap: anywhere; }
 .run-activity-text > summary { cursor: pointer; padding: 8px 0; min-height: 40px; font-size: 13px; }
@@ -59,7 +58,7 @@
 .run-task-step { border-radius: var(--yp-radius-md, 8px); }
 .run-task-step-head { display: flex; align-items: flex-start; gap: 8px; width: 100%; padding: 6px 8px; border: 0; border-radius: var(--yp-radius-md, 8px); background: transparent; color: inherit; font: inherit; font-size: 13px; line-height: 1.5; text-align: left; }
 .run-task-step-interactive { cursor: pointer; }
-.run-task-step-interactive:hover { background: rgba(0, 0, 0, 0.03); }
+.run-task-step-interactive:hover { background: color-mix(in srgb, var(--yp-color-text) 5%, transparent); }
 .run-task-step-interactive:focus-visible { outline: 2px solid var(--yp-color-focus); outline-offset: -2px; }
 .run-task-step-title { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .run-task-step-meta { flex: none; display: inline-flex; align-items: center; gap: 4px; margin-top: 2px; font-size: 11px; color: var(--yp-color-text-muted); font-variant-numeric: tabular-nums; }

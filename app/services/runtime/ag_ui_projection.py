@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.run import RunCallFailure, RunCallKind, RunEventType, RunState
 from app.models.run import AgentRun, AgentRunEvent, AgentRunPublicHistory
-from app.schemas.task_list import TASK_LIST_TOOL_NAME, active_task_id, reconcile_task_list_for_terminal_state
+from app.schemas.task_list import TASK_LIST_TOOL_NAME, reconcile_task_list_for_terminal_state
 from app.services.providers.model_availability import MODEL_AVAILABILITY_MESSAGES
 from app.services.runtime.call_failures import call_failure_message
 from app.services.runtime.event_stream import read_uncommitted_live_deltas
@@ -127,7 +127,7 @@ class RunProjection:
         previous = self.tools.get(call_id, {})
         kind = call_kind or previous.get("kind") or kind
         name = display_name or previous.get("name") or name
-        resolved_task_id = task_id or previous.get("taskId") or active_task_id(self.task_list)
+        resolved_task_id = task_id or previous.get("taskId")
         content = {
             "version": 1,
             "toolCallId": call_id,

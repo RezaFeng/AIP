@@ -1,12 +1,10 @@
 from typing import Any
 
 from langchain_core.tools import BaseTool, StructuredTool, ToolException
-from sqlalchemy import update
 
-from app.core.enums.run import RunEventType, RunState
+from app.core.enums.run import RunCallKind
+from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.core.settings import AppSettings
-from app.models.base import shanghai_now
-from app.models.run import AgentRun
 from app.schemas.task_list import (
     MAX_TASK_LIST_UPDATES_PER_RUN,
     TASK_LIST_TOOL_NAME,
@@ -16,15 +14,43 @@ from app.schemas.task_list import (
     normalize_task_list,
 )
 from app.services.runtime.event_stream import notify_run_event
-from app.services.runtime.manager import RunConflictError, append_running_event
+from app.services.runtime.manager import persist_run_task_list
 from app.services.tools.execution import CURRENT_TOOL_CALL_ID
-from app.services.tools.registry import ToolContext
+from app.services.tools.registry import ToolContext, ToolSpec, attach_tool_spec
 
 TASK_LIST_PROMPT_FRAGMENT = (
     "\n仅 3 步以上复杂任务使用 update_task_list，简单问答禁止调用。"
     "每次提交完整清单且保持 id 不变，有 pending 时须保持唯一 in_progress；"
     "每完成一步须在下一轮与下一步工具并行更新进度，严禁末尾批量跳标 completed。"
 )
+
+
+def extract_task_list_control_state(_run_id: str, msg: Any) -> dict[str, Any]:
+    artifact = getattr(msg, "artifact", None)
+    if isinstance(artifact, dict) and isinstance(artifact.get("items"), list):
+        return {
+            "task_list": artifact,
+            "steps_since_task_update": 0,
+        }
+    return {}
+
+
+def build_task_list_spec(run_id: str) -> ToolSpec:
+    return ToolSpec(
+        name=TASK_LIST_TOOL_NAME,
+        factory=task_list_tool,
+        enabled=lambda current: current.id == run_id,
+        requires_approval=False,
+        effect=ToolEffect.READ,
+        recovery=RecoveryPolicy.SAFE,
+        call_kind=RunCallKind.PLAN,
+        display_name="更新任务清单",
+        prompt_fragment=TASK_LIST_PROMPT_FRAGMENT,
+        consumes_tool_budget=False,
+        uses_execution_slot=False,
+        control_plane=True,
+        extract_control_state=extract_task_list_control_state,
+    )
 
 
 def task_list_tool(context: ToolContext) -> BaseTool:
@@ -39,28 +65,12 @@ def task_list_tool(context: ToolContext) -> BaseTool:
                 snapshot = normalize_task_list(tasks, revision=previous_revision + 1, enforce_active_step=True)
             except ValueError as exc:
                 raise ToolException(str(exc)) from None
-            now = shanghai_now(naive=True)
-            result = await db.execute(
-                update(AgentRun)
-                .where(
-                    AgentRun.id == run.id,
-                    AgentRun.state == RunState.RUNNING,
-                    AgentRun.lease_token == context.lease_token,
-                    AgentRun.lease_expires_at > now,
-                )
-                .values(task_list=snapshot)
-                .execution_options(synchronize_session=False)
-            )
-            if result.rowcount != 1:
-                raise RunConflictError("执行器租约已失效")
-            await append_running_event(
+            await persist_run_task_list(
                 db,
                 run.id,
                 context.lease_token,
-                RunEventType.TASK_LIST_UPDATED,
+                snapshot,
                 tool_call_id=CURRENT_TOOL_CALL_ID.get(),
-                tool_name=TASK_LIST_TOOL_NAME,
-                details=snapshot,
             )
         redis_enabled = (getattr(context, "settings", None) or AppSettings()).run.redis_enabled
         await notify_run_event(context.run_id, redis_enabled=redis_enabled)
@@ -74,4 +84,4 @@ def task_list_tool(context: ToolContext) -> BaseTool:
         response_format="content_and_artifact",
     )
     tool.handle_tool_error = True
-    return tool
+    return attach_tool_spec(tool, build_task_list_spec(context.run_id))

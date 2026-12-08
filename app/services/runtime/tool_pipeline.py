@@ -22,10 +22,10 @@ from app.core.enums.tool import ToolEffect, ToolInvocationState, ToolResultCache
 from app.models.run import AgentRun, AgentRunEvent
 from app.models.tool import ToolInvocation
 from app.schemas.ask_user import ASK_USER_TOOL_NAME
-from app.schemas.task_list import TASK_LIST_TOOL_NAME, active_task_id, has_unfinished_tasks
+from app.schemas.task_list import active_task_id, has_unfinished_tasks
 from app.services.agents.access import can_access_run_agent
 from app.services.mcp.results import redact_result
-from app.services.mcp.tool_search import selected_mcp_tools
+from app.services.mcp.tool_search import merge_selection, selected_mcp_tools
 from app.services.runtime.approval_policy import denied_in_run, denied_tool_names
 from app.services.runtime.call_failures import (
     ToolExecutionError,
@@ -56,6 +56,7 @@ from app.services.tools.execution import (
     tool_execution_slot,
 )
 from app.services.tools.metrics import record_tool_execution_metric
+from app.services.tools.registry import get_tool_spec
 from app.services.tools.result_cache import resolve_tool_result_cache
 
 CONTROL_PLANE_TOOLS = frozenset({"update_task_list", "tool_search", "search_skills", "load_skill"})
@@ -147,44 +148,38 @@ class HarnessToolPipeline:
         if skill_files and "read_file" not in self.tools_by_name:
             self.tools_by_name["read_file"] = build_skill_read_file_tool(skill_files)
 
+    def _is_control_tool(self, name: str) -> bool:
+        spec = self.tool_specs.get(name)
+        return (spec is not None and spec.control_plane) or name in CONTROL_PLANE_TOOLS
+
     async def execute_control_calls(self, state: HarnessState, config: RunnableConfig) -> dict[str, Any]:
         ai_msg = latest_tool_calling_message(state.get("messages", []))
         if ai_msg is None:
             return {}
-        calls = [call for call in ai_msg.tool_calls if call["name"] in CONTROL_PLANE_TOOLS]
+        calls = [call for call in ai_msg.tool_calls if self._is_control_tool(call["name"])]
         if not calls:
             return {}
         out_messages: list[ToolMessage] = []
         state_updates: dict[str, Any] = {}
-        loaded_names: list[str] = []
         active_skill_allowed = self._state_skill_allowed_tools(state)
         for call in calls:
             msg, skill_allowed = await self._run_single_call(state, call, batch_size=len(ai_msg.tool_calls), control_plane=True)
             out_messages.append(msg)
-            if call["name"] == TASK_LIST_TOOL_NAME and msg.status != "error":
-                artifact = getattr(msg, "artifact", None)
-                if isinstance(artifact, dict) and isinstance(artifact.get("items"), list):
-                    state_updates["task_list"] = artifact
-                    state_updates["steps_since_task_update"] = 0
-            if call["name"] == "tool_search" and msg.status != "error":
-                artifact = getattr(msg, "artifact", None)
-                if isinstance(artifact, dict) and isinstance(artifact.get("loaded_names"), list):
-                    loaded_names.extend(n for n in artifact["loaded_names"] if isinstance(n, str))
-                else:
-                    try:
-                        parsed = json.loads(str(msg.content))
-                        if isinstance(parsed, dict) and isinstance(parsed.get("loaded_names"), list):
-                            loaded_names.extend(n for n in parsed["loaded_names"] if isinstance(n, str))
-                    except (TypeError, ValueError):
-                        pass
+            if msg.status != "error":
+                tool_obj = self.tools_by_name.get(call["name"])
+                spec = self.tool_specs.get(call["name"]) or (get_tool_spec(tool_obj) if tool_obj is not None else None)
+                if spec is not None and spec.extract_control_state is not None:
+                    for key, value in spec.extract_control_state(self.run_id, msg).items():
+                        if key == "mcp_tool_selection":
+                            state_updates[key] = merge_selection(state_updates.get(key), value)
+                        else:
+                            state_updates[key] = value
             if skill_allowed is not None:
                 if active_skill_allowed is None:
                     active_skill_allowed = set(skill_allowed)
                 else:
                     active_skill_allowed.update(skill_allowed)
         state_updates["messages"] = out_messages
-        if loaded_names:
-            state_updates["mcp_tool_selection"] = {"run_id": self.run_id, "names": loaded_names}
         if active_skill_allowed is not None:
             state_updates["active_skill_state"] = {"run_id": self.run_id, "allowed_tools": sorted(active_skill_allowed)}
         return state_updates
@@ -193,7 +188,7 @@ class HarnessToolPipeline:
         ai_msg = latest_tool_calling_message(state.get("messages", []))
         if ai_msg is None:
             return {}
-        calls = [call for call in ai_msg.tool_calls if call["name"] not in CONTROL_PLANE_TOOLS]
+        calls = [call for call in ai_msg.tool_calls if not self._is_control_tool(call["name"])]
         if not calls:
             return {}
 

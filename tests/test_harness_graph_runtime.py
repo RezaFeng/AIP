@@ -26,7 +26,7 @@ from app.services.runtime.context_engine import (
 from app.services.runtime.executor import execute_text_run
 from app.services.runtime.interrupts import resolve_interrupt
 from app.services.runtime.manager import create_run
-from app.services.runtime.task_list import task_list_tool
+from app.services.runtime.task_list import build_task_list_spec
 from app.services.tools.registry import ToolContext, ToolSpec, attach_tool_spec
 
 
@@ -117,20 +117,8 @@ def test_control_plane_task_list_runs_before_sibling_approval_interrupt(tmp_path
 
             async def resolve_tools(_db, active_run: AgentRun):
                 ctx = ToolContext(sessions, active_run.id, active_run.owner_id, active_run.lease_token, settings=settings)
-                tl_tool = task_list_tool(ctx)
-                attach_tool_spec(
-                    tl_tool,
-                    ToolSpec(
-                        name="update_task_list",
-                        factory=task_list_tool,
-                        enabled=lambda current: current.id == active_run.id,
-                        requires_approval=False,
-                        effect=ToolEffect.READ,
-                        recovery=RecoveryPolicy.SAFE,
-                        consumes_tool_budget=False,
-                        uses_execution_slot=False,
-                    ),
-                )
+                tl_spec = build_task_list_spec(active_run.id)
+                tl_tool = attach_tool_spec(tl_spec.factory(ctx), tl_spec)
 
                 @tool("mcp_write_record", description="写入外部记录")
                 async def mcp_write_record(project_id: str) -> str:

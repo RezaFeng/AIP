@@ -18,31 +18,54 @@ export type { TaskItemStatus, TaskListItem, TaskListSnapshot };
 const TASK_STATUSES = new Set<string>(["pending", "in_progress", "completed", "failed", "skipped"]);
 
 export type CallActivity = {
-  version: number; toolCallId: string; name: string; kind: "skill" | "mcp" | "tool";
-  status: "running" | "succeeded" | "failed" | "interrupted"; startedAt: number;
-  finishedAt?: number; failureCode?: string; failureReason?: string; summary?: string;
-  taskId?: string;
+  version: number;
+  toolCallId: string;
+  name: string;
+  kind: "skill" | "mcp" | "tool";
+  status: "running" | "succeeded" | "failed" | "interrupted";
+  startedAt: number;
+  finishedAt?: number;
+  failureCode?: string;
+  failureReason?: string;
+  summary?: string;
 };
+
+type RawCallPayload = CallActivity & { taskId?: string };
+
 export type ProcessEntry =
   | { id: string; kind: "reasoning"; active: boolean; taskId?: string }
   | { id: string; kind: "text"; text: string; active: boolean; taskId?: string }
   | { id: string; kind: "call"; call: CallActivity; taskId?: string };
+
 export type ProcessState = {
-  cursor: number; entries: ProcessEntry[]; protocolRunId: string | null;
+  cursor: number;
+  entries: ProcessEntry[];
+  pendingTurnEntryIds: string[];
+  protocolRunId: string | null;
   status: "queued" | "running" | "interrupted" | "succeeded" | "cancelled" | "failed";
-  answerId: string | null; previewId: string | null; errorCode?: string;
+  answerId: string | null;
+  previewId: string | null;
+  errorCode?: string;
   taskList?: TaskListSnapshot;
   interruptReason?: string;
 };
+
 export type AgUiFrame = { sequence: number; event: Event };
+
 export const emptyProcess = (): ProcessState => ({
-  cursor: 0, entries: [], protocolRunId: null, status: "queued", answerId: null, previewId: null,
+  cursor: 0,
+  entries: [],
+  pendingTurnEntryIds: [],
+  protocolRunId: null,
+  status: "queued",
+  answerId: null,
+  previewId: null,
 });
 
-function isValidTaskList(value: unknown): value is TaskListSnapshot {
-  if (!value || typeof value !== "object") return false;
+export function normalizeTaskListSnapshot(value: unknown): TaskListSnapshot | undefined {
+  if (!value || typeof value !== "object") return undefined;
   const candidate = value as Partial<TaskListSnapshot>;
-  return (
+  if (
     candidate.version === 1
     && typeof candidate.revision === "number"
     && Number.isInteger(candidate.revision)
@@ -56,18 +79,56 @@ function isValidTaskList(value: unknown): value is TaskListSnapshot {
         && typeof item.status === "string"
         && TASK_STATUSES.has(item.status),
     )
-  );
+  ) {
+    return { version: 1, revision: candidate.revision, items: candidate.items };
+  }
+  return undefined;
 }
 
 export function pickLatestTaskList(
-  current?: TaskListSnapshot | null,
-  incoming?: TaskListSnapshot | null,
+  current?: TaskListSnapshot,
+  incoming?: TaskListSnapshot,
 ): TaskListSnapshot | undefined {
-  const validCurrent = isValidTaskList(current) ? current : undefined;
-  const validIncoming = isValidTaskList(incoming) ? incoming : undefined;
-  if (!validCurrent) return validIncoming;
-  if (!validIncoming) return validCurrent;
-  return validIncoming.revision >= validCurrent.revision ? validIncoming : validCurrent;
+  if (!current) return incoming;
+  if (!incoming) return current;
+  return incoming.revision >= current.revision ? incoming : current;
+}
+
+export function processStatusFromRunState(
+  runState?: string | null,
+  active = false,
+): ProcessState["status"] {
+  if (active) {
+    if (runState === "queued") return "queued";
+    if (runState === "interrupted") return "interrupted";
+    return "running";
+  }
+  if (runState === "completed") return "succeeded";
+  if (runState === "cancelled") return "cancelled";
+  if (runState === "interrupted") return "interrupted";
+  if (runState === "failed" || runState === "timed_out") return "failed";
+  return "succeeded";
+}
+
+export function syncProcessWithRun(
+  state: ProcessState,
+  run?: Pick<SessionRun, "state" | "failure_code" | "task_list"> | null,
+  active = false,
+): ProcessState {
+  if (!run) return state;
+  const incomingTasks = normalizeTaskListSnapshot(run.task_list);
+  const nextTaskList = pickLatestTaskList(state.taskList, incomingTasks);
+  const nextErrorCode = run.failure_code || state.errorCode;
+  const nextStatus = !active && run.state ? processStatusFromRunState(run.state, false) : state.status;
+  if (nextTaskList === state.taskList && nextErrorCode === state.errorCode && nextStatus === state.status) {
+    return state;
+  }
+  return {
+    ...state,
+    taskList: nextTaskList,
+    errorCode: nextErrorCode,
+    status: nextStatus,
+  };
 }
 
 function activeTaskId(taskList?: TaskListSnapshot): string | undefined {
@@ -80,28 +141,36 @@ export function reduceProcess(state: ProcessState, frame: AgUiFrame): ProcessSta
   const event = frame.event;
   if (["succeeded", "cancelled", "failed", "interrupted"].includes(state.status)
     && event.type !== "RUN_STARTED" && event.type !== "RUN_ERROR") return { ...state, cursor: frame.sequence };
-  const next = { ...state, cursor: frame.sequence, entries: [...state.entries] };
+  const next: ProcessState = { ...state, cursor: frame.sequence, entries: [...state.entries] };
   if (event.type === "RUN_STARTED") {
     next.protocolRunId = event.runId;
     next.status = "running";
     next.interruptReason = undefined;
+    next.pendingTurnEntryIds = [];
   } else if (event.type === "RUN_ERROR") {
     next.status = "failed";
     next.errorCode = event.code;
+    next.pendingTurnEntryIds = [];
   } else if (event.type === "RUN_FINISHED") {
     next.status = state.status === "failed" ? "failed" : event.outcome?.type === "interrupt" ? "interrupted"
       : event.outcome?.type === "cancelled" ? "cancelled" : "succeeded";
+    next.pendingTurnEntryIds = [];
     if (event.outcome?.type === "interrupt") {
       const outcome = event.outcome as { interrupts?: Array<{ reason?: string }> };
       next.interruptReason = outcome.interrupts?.[0]?.reason;
     } else {
       next.interruptReason = undefined;
     }
-  } else if ((event.type === "TEXT_MESSAGE_START" || event.type === "REASONING_MESSAGE_START")) {
+  } else if (event.type === "TEXT_MESSAGE_START" || event.type === "REASONING_MESSAGE_START") {
     const taskId = activeTaskId(next.taskList);
-    if (!next.entries.some(entry => entry.id === event.messageId)) next.entries.push(event.type === "TEXT_MESSAGE_START"
-      ? { id: event.messageId, kind: "text", text: "", active: true, ...(taskId ? { taskId } : {}) }
-      : { id: event.messageId, kind: "reasoning", active: true, ...(taskId ? { taskId } : {}) });
+    if (!next.entries.some(entry => entry.id === event.messageId)) {
+      next.entries.push(
+        event.type === "TEXT_MESSAGE_START"
+          ? { id: event.messageId, kind: "text", text: "", active: true, ...(taskId ? { taskId } : {}) }
+          : { id: event.messageId, kind: "reasoning", active: true, ...(taskId ? { taskId } : {}) },
+      );
+      next.pendingTurnEntryIds = [...next.pendingTurnEntryIds, event.messageId];
+    }
     if (event.type === "TEXT_MESSAGE_START") next.previewId = event.messageId;
   } else if (event.type === "TEXT_MESSAGE_CONTENT") {
     next.entries = next.entries.map(entry => entry.id === event.messageId && entry.kind === "text"
@@ -111,32 +180,38 @@ export function reduceProcess(state: ProcessState, frame: AgUiFrame): ProcessSta
   } else if (event.type === "TOOL_CALL_START") {
     next.previewId = null;
   } else if (event.type === "ACTIVITY_SNAPSHOT" && event.activityType === "y-point.call") {
-    const call = event.content as unknown as CallActivity;
-    if (call.version !== 1 || typeof call.toolCallId !== "string" || typeof call.name !== "string"
-      || !["running", "succeeded", "failed", "interrupted"].includes(call.status)
-      || typeof call.startedAt !== "number" || !Number.isFinite(call.startedAt)
-      || !["skill", "mcp", "tool"].includes(call.kind)) return next;
+    const payload = event.content as unknown as RawCallPayload;
+    if (payload.version !== 1 || typeof payload.toolCallId !== "string" || typeof payload.name !== "string"
+      || !["running", "succeeded", "failed", "interrupted"].includes(payload.status)
+      || typeof payload.startedAt !== "number" || !Number.isFinite(payload.startedAt)
+      || !["skill", "mcp", "tool"].includes(payload.kind)) return next;
+    const { taskId: rawTaskId, ...call } = payload;
     const existing = next.entries.findIndex(entry => entry.id === event.messageId);
     const existingEntry = existing >= 0 ? next.entries[existing] : undefined;
-    const resolvedTaskId = typeof call.taskId === "string" && call.taskId.trim()
-      ? call.taskId
-      : existingEntry?.taskId ?? activeTaskId(next.taskList);
-    const normalizedCall: CallActivity = resolvedTaskId ? { ...call, taskId: resolvedTaskId } : call;
+    const resolvedTaskId = typeof rawTaskId === "string" && rawTaskId.trim()
+      ? rawTaskId
+      : existingEntry?.taskId;
     const entry: ProcessEntry = {
       id: event.messageId,
       kind: "call",
-      call: normalizedCall,
+      call,
       ...(resolvedTaskId ? { taskId: resolvedTaskId } : {}),
     };
     if (existing < 0) next.entries.push(entry);
     else next.entries[existing] = entry;
+    next.pendingTurnEntryIds = [];
   } else if (event.type === "ACTIVITY_SNAPSHOT" && event.activityType === "y-point.tasks") {
-    if (isValidTaskList(event.content)) {
-      next.taskList = pickLatestTaskList(next.taskList, {
-        version: 1,
-        revision: event.content.revision,
-        items: event.content.items,
-      });
+    const incoming = normalizeTaskListSnapshot(event.content);
+    if (incoming) {
+      next.taskList = pickLatestTaskList(next.taskList, incoming);
+      const nextActive = activeTaskId(next.taskList);
+      if (nextActive && next.pendingTurnEntryIds.length > 0) {
+        const pendingSet = new Set(next.pendingTurnEntryIds);
+        next.entries = next.entries.map(entry =>
+          pendingSet.has(entry.id) ? { ...entry, taskId: nextActive } : entry,
+        );
+      }
+      next.pendingTurnEntryIds = [];
     }
   } else if (event.type === "CUSTOM" && event.name === "y-point.answer") {
     const value = event.value as { messageId?: string };

@@ -15,9 +15,8 @@ from app.models.run import AgentRun
 from app.models.skill import RunSkill, Skill, SkillScript, SkillTemplate, SkillVersion
 from app.models.workspace import WorkspaceDispatch
 from app.schemas.ask_user import ASK_USER_TOOL_NAME
-from app.schemas.task_list import TASK_LIST_TOOL_NAME
 from app.services.runtime.ask_user import ASK_USER_PROMPT_FRAGMENT, ask_user_tool
-from app.services.runtime.task_list import TASK_LIST_PROMPT_FRAGMENT, task_list_tool
+from app.services.runtime.task_list import build_task_list_spec
 from app.services.sessions.files import (
     delete_session_file_tool,
     list_session_files_tool,
@@ -434,6 +433,7 @@ class DynamicSkillToolSource:
                     "若当前已挂载 Skill 不足以完成任务，可先用 search_skills 检索可见 Skill 的名称与简介（L1 目录），"
                     "确认相关后再用 load_skill 加载其完整 SKILL.md 说明（L2）。"
                 ),
+                control_plane=True,
             ),
             ToolSpec(
                 name="load_skill",
@@ -444,6 +444,7 @@ class DynamicSkillToolSource:
                 recovery=RecoveryPolicy.SAFE,
                 call_kind=RunCallKind.SKILL,
                 display_name="加载 Skill 说明",
+                control_plane=True,
             ),
         )
 
@@ -452,21 +453,7 @@ class TaskListToolSource:
     async def specs(self, _db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
         if not supports_tools(context.model):
             return ()
-        return (
-            ToolSpec(
-                name=TASK_LIST_TOOL_NAME,
-                factory=task_list_tool,
-                enabled=lambda current: current.id == run.id,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.SAFE,
-                call_kind=RunCallKind.PLAN,
-                display_name="更新任务清单",
-                prompt_fragment=TASK_LIST_PROMPT_FRAGMENT,
-                consumes_tool_budget=False,
-                uses_execution_slot=False,
-            ),
-        )
+        return (build_task_list_spec(run.id),)
 
 
 class AskUserToolSource:

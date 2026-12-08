@@ -1,7 +1,7 @@
 from collections.abc import Sequence
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.core.enums.run import RunState, TaskItemStatus
 
@@ -37,13 +37,20 @@ _INCOMPLETE_RUN_STATES = frozenset(
 
 
 class TaskListItemIn(BaseModel):
-    id: str | None = Field(default=None, description="可选稳定步骤 ID；缺省时按序号分配")
-    title: str = Field(..., description="简短命令式任务步骤标题")
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    id: str | None = Field(default=None, max_length=MAX_TASK_ID_LENGTH, description="可选稳定步骤 ID；缺省时按序号分配")
+    title: str = Field(..., min_length=1, max_length=MAX_TASK_TITLE_LENGTH, description="简短命令式任务步骤标题")
     status: TaskItemStatus = Field(..., description="任务步骤状态")
 
 
 class UpdateTaskListIn(BaseModel):
-    tasks: list[TaskListItemIn] = Field(..., description="按执行顺序排列的完整任务步骤列表（1-20 项）")
+    tasks: list[TaskListItemIn] = Field(
+        ...,
+        min_length=1,
+        max_length=MAX_TASK_ITEMS,
+        description="按执行顺序排列的完整任务步骤列表（1-20 项）",
+    )
 
 
 class TaskListItemOut(BaseModel):
@@ -66,55 +73,31 @@ def normalize_task_list(
 ) -> dict[str, Any]:
     if revision < 1:
         raise ValueError("任务清单修订号必须大于零")
-    if not 1 <= len(tasks) <= MAX_TASK_ITEMS:
-        raise ValueError(f"任务清单须包含 1 至 {MAX_TASK_ITEMS} 项")
+    try:
+        validated = UpdateTaskListIn.model_validate({"tasks": list(tasks)}).tasks
+    except ValidationError as exc:
+        raise ValueError(exc.errors()[0]["msg"]) from None
     normalized: list[dict[str, str]] = []
     seen_ids: set[str] = set()
     in_progress_count = 0
     pending_count = 0
     failed_count = 0
-    for index, raw in enumerate(tasks, start=1):
-        if isinstance(raw, TaskListItemIn):
-            raw_id = raw.id
-            raw_title = raw.title
-            raw_status = raw.status
-        elif isinstance(raw, dict):
-            raw_id = raw.get("id")
-            raw_title = raw.get("title")
-            raw_status = raw.get("status")
-        else:
-            raise ValueError("任务项格式无效")
-        if not isinstance(raw_title, str):
-            raise ValueError("任务标题必须为文本")
-        title = raw_title.strip()
-        if not title or len(title) > MAX_TASK_TITLE_LENGTH:
-            raise ValueError(f"任务标题须为 1 至 {MAX_TASK_TITLE_LENGTH} 个字符")
-        if raw_id is None:
-            item_id = str(index)
-        elif isinstance(raw_id, str):
-            item_id = raw_id.strip() or str(index)
-        else:
-            raise ValueError("任务 ID 必须为字符串")
-        if len(item_id) > MAX_TASK_ID_LENGTH:
-            raise ValueError(f"任务 ID 不能超过 {MAX_TASK_ID_LENGTH} 个字符")
+    for index, item in enumerate(validated, start=1):
+        item_id = item.id or str(index)
         if item_id in seen_ids:
             raise ValueError(f"任务 ID 重复：{item_id}")
         seen_ids.add(item_id)
-        try:
-            status = TaskItemStatus(raw_status)
-        except ValueError:
-            raise ValueError(f"无效的任务状态：{raw_status}") from None
-        if status == TaskItemStatus.IN_PROGRESS:
+        if item.status == TaskItemStatus.IN_PROGRESS:
             in_progress_count += 1
-        elif status == TaskItemStatus.PENDING:
+        elif item.status == TaskItemStatus.PENDING:
             pending_count += 1
-        elif status == TaskItemStatus.FAILED:
+        elif item.status == TaskItemStatus.FAILED:
             failed_count += 1
         normalized.append(
             {
                 "id": item_id,
-                "title": title,
-                "status": status.value,
+                "title": item.title,
+                "status": item.status.value,
             }
         )
     if in_progress_count > 1:
@@ -183,17 +166,24 @@ def prepare_inherited_task_list(
         unfinished_statuses.add(TaskItemStatus.SKIPPED.value)
     if not any(item.get("status") in unfinished_statuses for item in items):
         return None
-    inherited: list[dict[str, Any]] = []
+    inherited: list[dict[str, str]] = []
     activated = False
-    for item in items:
-        status = item.get("status")
+    for index, item in enumerate(items, start=1):
+        status = str(item.get("status") or TaskItemStatus.PENDING.value)
+        raw_id = item.get("id")
+        item_id = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else str(index)
+        title = str(item.get("title") or "").strip()
         if status in unfinished_statuses:
             next_status = TaskItemStatus.IN_PROGRESS.value if not activated else TaskItemStatus.PENDING.value
             activated = True
-            inherited.append({"id": item.get("id"), "title": item.get("title"), "status": next_status})
         else:
-            inherited.append({"id": item.get("id"), "title": item.get("title"), "status": status})
-    return normalize_task_list(inherited, revision=1)
+            next_status = status
+        inherited.append({"id": item_id, "title": title, "status": next_status})
+    return {
+        "version": 1,
+        "revision": 1,
+        "items": inherited,
+    }
 
 
 def reconcile_task_list_for_terminal_state(
