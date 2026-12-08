@@ -95,7 +95,7 @@ async def _setup_active_run(tmp_path: Path):
     return engine, sessions, claimed, ctx, settings
 
 
-def test_workspace_fs_tools_nested_append_and_zero_artifact_quota(tmp_path: Path) -> None:
+def test_workspace_tools_nested_append_and_zero_artifact_quota(tmp_path: Path) -> None:
     async def scenario() -> None:
         engine, sessions, claimed, ctx, _settings = await _setup_active_run(tmp_path)
         try:

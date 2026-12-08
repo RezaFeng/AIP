@@ -42,7 +42,7 @@ flowchart LR
 - **控制面工具集合**（由 `ToolSpec.control_plane=True` 声明）：`update_task_list`、`tool_search`、`search_skills`、`load_skill`。
   - 始终在 `control` 节点执行，不获取 `tool_call_semaphore`，不扣减 `tool_call_count` 业务工具配额。
   - 当模型在同一条 `AIMessage` 中并行发起 `update_task_list` 与需要人工审批的 MCP 工具时，`control` 先完成任务清单持久化与 SSE `y-point.tasks` 推送，随后进入 `action` 触发审批挂起。
-- **数据面工具集合**：`ask_user`、`delegate_to_agent`、`write_workspace_file`、`edit_workspace_file`、`read_workspace_file`、`list_workspace_files`、`publish_workspace_file`、`delete_session_file`、`list_session_files`、`read_session_file`、`read_tool_result`、`read_workspace_delivery`、`execute_python`、`execute_bash`、`run_skill_script`、用户脚本工具与 `RunMcpTool`。
+- **数据面工具集合**：`ask_user`、`delegate_to_agent`、`write_workspace_file`、`edit_workspace_file`、`read_workspace_file`、`glob_workspace_files`、`grep_workspace_files`、`publish_workspace_file`、`delete_session_file`、`list_session_files`、`read_session_file`、`read_tool_result`、`read_workspace_delivery`、`execute_python`、`execute_bash`、`run_skill_script`、用户脚本工具与 `RunMcpTool`。
   - 独占性中断工具（`ask_user`、`delegate_to_agent`）由 `ToolSpec.exclusive_scope` 声明，不再在调度器中硬编码工具名。
   - 同拍内通过预检与审批门控的独立工具调用通过 `asyncio.gather` 在 `tool_call_semaphore` 限流下并发执行，并按原始 `ai_msg.tool_calls` 确定性顺序归并 `ToolMessage`。
   - 会话已放行工具集合以不可变 `frozenset[str]` 在 `action` 单点加载，不再跨层共享可变 `set`。
@@ -51,7 +51,7 @@ flowchart LR
 
 ## 4. 两层文件系统（只读 `/input`、持久化 `/workspace` 与显式交付）及有状态热内核沙箱
 
-- **只读输入与持久化工作区（`/input` 与 `/workspace`）**：`app/services/artifacts/session_scope.py` 作为会话文件作用域解析、只读 `/input` 清单组装与文本提取缓存的单一真相源；`SandboxSessionManager`（`app/services/tools/sandbox/sessions.py`）在每次获取沙箱句柄时执行声明式挂载与差量清理——独立顶层只读 `/input` 仅挂载外部不可变输入（用户上传附件、本轮超大工具输出快照与通过 `input_artifact_ids` 显式引入的已发布历史产物），绝不将当前会话生成的交付物回投影到 `/input`；`/workspace/skills/<skill_name>/` 按运行单次水合已装技能静态资产。`app/services/tools/builtin/workspace_fs.py` 与 `code_execution.py` 统一在持久化读写目录 `/workspace` 中工作，中间草稿与运行产物在跨调用与跨轮次间持续可见且不混入用户交付卡片。
+- **只读输入与持久化工作区（`/input` 与 `/workspace`）**：`app/services/artifacts/session_scope.py` 作为会话文件作用域解析、只读 `/input` 清单组装与文本提取缓存的单一真相源；`SandboxSessionManager`（`app/services/tools/sandbox/sessions.py`）在每次获取沙箱句柄时执行声明式挂载与差量清理——独立顶层只读 `/input` 仅挂载外部不可变输入（用户上传附件、本轮超大工具输出快照与通过 `input_artifact_ids` 显式引入的已发布历史产物），绝不将当前会话生成的交付物回投影到 `/input`；`/workspace/skills/<skill_name>/` 按运行单次水合已装技能静态资产。`app/services/tools/builtin/workspace.py`、`app/services/tools/sandbox/grep_kernel.py` 与 `code_execution.py` 统一在持久化读写目录 `/workspace` 中工作，提供 1-based 行号视图、Glob/Grep 原生检索与带预览精确编辑，中间草稿与运行产物在跨调用与跨轮次间持续可见且不混入用户交付卡片。
 - **单一显式交付出口（Artifact）**：单轮生成交付不设人工文件数量上限，仅受单文件体积上限（`MAX_GENERATED_FILE_BYTES`）与用户存储总配额（`enforce_owner_quota`）约束。`publish_workspace_file`（`app/services/tools/builtin/session_files.py`）是沙箱文件发布为可下载 `PENDING` 交付物的唯一入口（支持文本与二进制文件、同名原位更新及 `delete_session_file` 撤回）；`execute_python` 与 `execute_bash` 专注在 `/workspace` 中执行代码与命令并返回 `/workspace` 变更清单；`list_session_files` 与 `read_session_file` 读取作用域内历史及当前运行文件。
 - **会话级有状态沙箱与双模驱动**：详细控制面/数据面分离、业务容器移除 `docker.sock` 与 `docker-cli`、原生 `execd` 文件接口与 Redis 预热池以及 `SandboxLease` 休眠状态机见 [独立沙箱服务与会话级有状态沙箱架构规范](sandbox-architecture-spec-261208.md)。`read_tool_result`（`app/services/tools/builtin/tool_results.py`）默认分页窗口 `8000` 字符（上限 `16000`）。
 

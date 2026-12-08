@@ -14,7 +14,7 @@
 
 会话支持上传 `.pptx` 并勾选「供模型读取」。服务端按实际幻灯片顺序提取可见文字、表格行列和演讲者备注，保留页码与标题，明确区分正文和备注；隐藏页、隐藏对象不进入模型上下文。图片、图表、动画和嵌入对象不作语义识别，不加载外链或执行宏。当前只支持 `.pptx`，不接受旧二进制 `.ppt` 或宏格式 `.pptm`；空文件、损坏文件、超出解析及上下文预算的文件会明确报错。解析最多 200 页，提取内容和元数据仍受本轮附件总预算约束。
 
-具备已验证工具调用能力且启用 `BuiltinCapability.CODE_EXECUTION`（配置 `CODE_SANDBOX_ENABLED`）时，模型通过内置 `execute_python` / `execute_bash` 在按会话保活的无网络只读容器（镜像定义见 [Dockerfile.code-sandbox](../Dockerfile.code-sandbox)，持久化工作目录 `/workspace`，外部输入由 `SandboxSessionManager` 声明式挂载至独立顶层只读 `/input/`，所有文件统一写入 `/workspace` 并由 `publish_workspace_file` 显式暂存为交付物，单轮交付不设人工数量上限，仅受单文件大小与用户存储总配额约束）编写代码生成真实、可编辑的 `.pptx`、`.docx`、`.xlsx`、`.pdf`、图表或文本文件；工具入口与血缘记录见 [code_execution.py](../app/services/tools/builtin/code_execution.py)、[workspace_fs.py](../app/services/tools/builtin/workspace_fs.py) 与 [session_files.py](../app/services/tools/builtin/session_files.py)。
+具备已验证工具调用能力且启用 `BuiltinCapability.CODE_EXECUTION`（配置 `CODE_SANDBOX_ENABLED`）时，模型通过内置 `execute_python` / `execute_bash` 在按会话保活的无网络只读容器（镜像定义见 [Dockerfile.code-sandbox](../Dockerfile.code-sandbox)，持久化工作目录 `/workspace`，外部输入由 `SandboxSessionManager` 声明式挂载至独立顶层只读 `/input/`，所有文件统一写入 `/workspace` 并由 `publish_workspace_file` 显式暂存为交付物，单轮交付不设人工数量上限，仅受单文件大小与用户存储总配额约束）编写代码生成真实、可编辑的 `.pptx`、`.docx`、`.xlsx`、`.pdf`、图表或文本文件；工具入口与血缘记录见 [code_execution.py](../app/services/tools/builtin/code_execution.py)、[workspace.py](../app/services/tools/builtin/workspace.py) 与 [session_files.py](../app/services/tools/builtin/session_files.py)。
 
 例如，让 Agent 执行：
 

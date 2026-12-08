@@ -434,3 +434,247 @@ def test_glob_and_grep_workspace_files_tools_including_mtime_order_and_skills(tm
             await engine.dispose()
 
     asyncio.run(scenario())
+
+
+def test_e2e_harness_run_with_mounted_skill_glob_grep_read_edit_and_publish(tmp_path: Path) -> None:
+    from decimal import Decimal
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    from langchain_core.messages import AIMessage, ToolMessage
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from app.core.enums.artifact import ArtifactOrigin, ArtifactState
+    from app.core.enums.common import Visibility
+    from app.core.enums.model import ModelCapability
+    from app.core.enums.run import RunState
+    from app.core.settings import AppSettings, ArtifactStorageSettings, RunRuntimeSettings
+    from app.models.agent import AgentConfig
+    from app.models.artifact import Artifact
+    from app.models.auth import Admin
+    from app.models.base import CustomBaseModel
+    from app.models.provider import ModelCatalog, ProviderConnection
+    from app.models.session import AgentSession
+    from app.models.skill import RunSkill, Skill, SkillVersion
+    from app.services.harness.engine import execute_text_run
+    from app.services.runs.lifecycle import create_run
+    from app.services.tools.assembly import make_worker_tool_resolver
+    from app.services.tools.sandbox.sessions import SandboxSessionManager
+
+    class MultiStepWorkspaceModel(FakeMessagesListChatModel):
+        seen_tool_outputs: list[tuple[str, str]] = []
+
+        def bind_tools(self, tools, *, tool_choice=None, **kwargs):
+            return self
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            for msg in messages:
+                if isinstance(msg, ToolMessage):
+                    entry = (str(msg.name or ""), str(msg.content))
+                    if entry not in self.seen_tool_outputs:
+                        self.seen_tool_outputs.append(entry)
+            return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+    async def scenario() -> None:
+        db_path = tmp_path / "e2e_ws.db"
+        ckpt_path = tmp_path / "checkpoints.sqlite"
+        art_dir = tmp_path / "artifacts"
+        sbx_dir = tmp_path / "sandbox"
+        art_dir.mkdir(parents=True, exist_ok=True)
+        sbx_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(art_dir, 0o700)
+
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as conn:
+            await conn.run_sync(CustomBaseModel.metadata.create_all)
+
+        settings = AppSettings(
+            artifact=ArtifactStorageSettings(storage_dir=str(art_dir)),
+            code_sandbox=CodeSandboxSettings(backend="bwrap", storage_dir=str(sbx_dir)),
+            run=RunRuntimeSettings(checkpoint_sqlite_path=ckpt_path, secret_key="e2e-ws-secret"),
+        )
+        backend = LocalBwrapBackend(settings.code_sandbox)
+        manager = SandboxSessionManager(backend=backend, settings=settings)
+
+        try:
+            async with sessions.begin() as db:
+                db.add(Admin(id=1, username="tester", password="x", role="admin", status=1, is_deleted=0))
+                db.add(
+                    ProviderConnection(
+                        id=1,
+                        name="local",
+                        name_key="local",
+                        kind="openai",
+                        base_url="http://127.0.0.1:9999/v1",
+                        creator_id=1,
+                        status=1,
+                        is_deleted=0,
+                    )
+                )
+                db.add(
+                    ModelCatalog(
+                        id=1,
+                        provider_id=1,
+                        external_id="test-model",
+                        display_name="Test Model",
+                        capabilities=[ModelCapability.TEXT.value, ModelCapability.TOOLS.value],
+                        verified_capabilities=[ModelCapability.TEXT.value, ModelCapability.TOOLS.value],
+                        context_window=65536,
+                        creator_id=1,
+                        status=1,
+                        is_deleted=0,
+                    )
+                )
+                db.add(AgentConfig(id=1, owner_id=1, name="writer", default_model_id=1, enabled=True, status=1, is_deleted=0))
+                db.add(AgentSession(id="s-e2e", owner_id=1, agent_id=1, thread_id="t-e2e", title="e2e"))
+                db.add(
+                    Skill(
+                        id=1,
+                        owner_id=1,
+                        name="policy-pack",
+                        description="制度规范包",
+                        visibility=Visibility.PRIVATE,
+                        enabled=True,
+                        current_version=1,
+                        status=1,
+                        is_deleted=0,
+                    )
+                )
+                db.add(
+                    SkillVersion(
+                        skill_id=1,
+                        version=1,
+                        content_hash="c" * 64,
+                        manifest=[],
+                        files={
+                            "SKILL.md": "---\nname: policy-pack\ndescription: 制度规范包\n---\n# 指南\n",
+                            "references/guide.md": "# 审批规范\n第一条：常规预算\n第二条：关键指标 SLA=99.95%\n第三条：结束\n",
+                        },
+                        status=1,
+                        is_deleted=0,
+                    )
+                )
+                run = await create_run(
+                    db,
+                    1,
+                    input_text="按技能包里的指标整理报告并发布",
+                    agent_id=1,
+                    session_id="s-e2e",
+                    thread_id="t-e2e",
+                    model_id=1,
+                    agent_config_version=1,
+                    agent_system_prompt="输出简洁结论。",
+                    agent_temperature=Decimal("0.1"),
+                    agent_max_output_tokens=1024,
+                )
+                db.add(RunSkill(run_id=run.id, skill_id=1, skill_version=1))
+                run_id = run.id
+
+            scripted = MultiStepWorkspaceModel(
+                responses=[
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {"id": "tc-1", "name": "glob_workspace_files", "args": {"pattern": "**/*.md", "path": "skills"}}
+                        ],
+                    ),
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": "tc-2",
+                                "name": "grep_workspace_files",
+                                "args": {"pattern": "SLA=", "path": "skills/policy-pack", "fixed_strings": True, "context_lines": 1},
+                            }
+                        ],
+                    ),
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": "tc-3",
+                                "name": "read_workspace_file",
+                                "args": {"path": "skills/policy-pack/references/guide.md", "start_line": 2, "max_lines": 3},
+                            }
+                        ],
+                    ),
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": "tc-4",
+                                "name": "write_workspace_file",
+                                "args": {"path": "reports/summary.md", "content": "# 指标摘要\n目标：TBD\n"},
+                            }
+                        ],
+                    ),
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": "tc-5",
+                                "name": "edit_workspace_file",
+                                "args": {
+                                    "path": "reports/summary.md",
+                                    "old_text": "目标：TBD",
+                                    "new_text": "目标：SLA=99.95%",
+                                },
+                            }
+                        ],
+                    ),
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": "tc-6",
+                                "name": "publish_workspace_file",
+                                "args": {"path": "reports/summary.md", "filename": "sla_summary.md"},
+                            }
+                        ],
+                    ),
+                    AIMessage(content="已依据 policy-pack 完成 SLA=99.95% 摘要并发布 sla_summary.md。"),
+                ]
+            )
+            scripted.seen_tool_outputs = []
+
+            resolver = make_worker_tool_resolver(sessions, settings=settings, sandbox_manager=manager)
+            finished = await execute_text_run(
+                sessions,
+                run_id,
+                scripted,
+                ckpt_path,
+                resolve_tools=resolver,
+                settings=settings,
+            )
+            assert finished.state == RunState.COMPLETED, finished.failure_code
+
+            by_tool = {
+                name: json.loads(body.split("\n\n<system-reminder>", 1)[0])
+                for name, body in scripted.seen_tool_outputs
+            }
+            assert any(item["path"] == "skills/policy-pack/references/guide.md" for item in by_tool["glob_workspace_files"]["files"])
+            assert by_tool["grep_workspace_files"]["matches"][0]["lines"] == [
+                "2-第一条：常规预算",
+                "3:第二条：关键指标 SLA=99.95%",
+                "4-第三条：结束",
+            ]
+            assert "   3\t第二条：关键指标 SLA=99.95%" in by_tool["read_workspace_file"]["content"]
+            assert "   2\t目标：SLA=99.95%" in by_tool["edit_workspace_file"]["preview"]
+
+            async with sessions() as db:
+                published = (
+                    await db.scalars(
+                        select(Artifact).where(
+                            Artifact.run_id == run_id,
+                            Artifact.source == ArtifactOrigin.GENERATED,
+                            Artifact.state == ArtifactState.READY,
+                        )
+                    )
+                ).all()
+                assert len(published) == 1
+                assert published[0].filename == "sla_summary.md"
+        finally:
+            await manager.aclose()
+            await engine.dispose()
+
+    asyncio.run(scenario())

@@ -65,62 +65,6 @@ def _format_numbered_lines(lines: list[str], start_line: int, end_line: int) -> 
     return "\n".join(rendered), actual_end
 
 
-def _apply_workspace_edit(
-    raw: bytes,
-    old_text: str,
-    new_text: str,
-    *,
-    replace_all: bool,
-) -> tuple[bytes, int, int, int, str]:
-    if not isinstance(old_text, str) or not old_text:
-        raise ValueError("old_text 不能为空")
-    if not isinstance(new_text, str):
-        raise ValueError("new_text 必须为字符串")
-    if old_text == new_text:
-        raise ValueError("new_text 与 old_text 相同，无需修改")
-    if is_binary_bytes(raw):
-        raise ValueError("该文件为二进制格式，无法作为纯文本编辑，请通过 execute_python 处理")
-
-    current = raw.decode("utf-8", errors="replace")
-    uses_crlf = "\r\n" in current and "\r\n" not in old_text
-    working_current = current.replace("\r\n", "\n") if uses_crlf else current
-    working_old = old_text.replace("\r\n", "\n") if uses_crlf else old_text
-    working_new = new_text.replace("\r\n", "\n") if uses_crlf else new_text
-
-    occurrences = working_current.count(working_old)
-    if occurrences == 0:
-        old_lines = working_old.splitlines(keepends=True)
-        if old_lines and any(_LINE_PREFIX_RE.match(line) for line in old_lines):
-            stripped_old = "".join(_LINE_PREFIX_RE.sub("", line, count=1) for line in old_lines)
-            if stripped_old != working_old and working_current.count(stripped_old) > 0:
-                raise ValueError(
-                    "未在文件中找到匹配的 old_text；检测到传入内容包含 read_workspace_file 的行号前缀（'行号\\t'），"
-                    "请去掉行号前缀仅保留纯原文后重试"
-                )
-        raise ValueError("未在文件中找到匹配的 old_text，请先用 read_workspace_file 核对原文")
-    if occurrences > 1 and not replace_all:
-        raise ValueError(f"old_text 在文件中出现 {occurrences} 次，请补充上下文使其唯一或设 replace_all=True")
-
-    first_pos = working_current.find(working_old)
-    first_edit_line = working_current.count("\n", 0, first_pos) + 1
-    updated_working = (
-        working_current.replace(working_old, working_new)
-        if replace_all
-        else working_current.replace(working_old, working_new, 1)
-    )
-    replaced = occurrences if replace_all else 1
-
-    updated_lines = updated_working.splitlines()
-    total_lines = len(updated_lines)
-    new_span = max(1, len(working_new.splitlines()))
-    preview_start = max(1, first_edit_line - EDIT_PREVIEW_CONTEXT_LINES)
-    preview_end = min(total_lines, first_edit_line + new_span - 1 + EDIT_PREVIEW_CONTEXT_LINES)
-    preview, _ = _format_numbered_lines(updated_lines, preview_start, preview_end) if total_lines else ("", 0)
-
-    final_text = updated_working.replace("\n", "\r\n") if uses_crlf else updated_working
-    return final_text.encode("utf-8"), replaced, first_edit_line, total_lines, preview
-
-
 def write_workspace_file_tool(
     context: ToolContext,
     *,
@@ -216,15 +160,51 @@ def edit_workspace_file_tool(
             raise ToolException(f"工作区文件不存在：{rel_posix}") from None
         if len(raw) > MAX_WORKSPACE_TEXT_BYTES:
             raise ToolException("该文件体积过大，请通过 execute_python 处理")
-        try:
-            updated_bytes, replaced, first_edit_line, total_lines, preview = _apply_workspace_edit(
-                raw,
-                old_text,
-                new_text,
-                replace_all=bool(replace_all),
-            )
-        except ValueError as exc:
-            raise ToolException(str(exc)) from None
+        if not isinstance(old_text, str) or not old_text:
+            raise ToolException("old_text 不能为空")
+        if not isinstance(new_text, str):
+            raise ToolException("new_text 必须为字符串")
+        if old_text == new_text:
+            raise ToolException("new_text 与 old_text 相同，无需修改")
+        if is_binary_bytes(raw):
+            raise ToolException("该文件为二进制格式，无法作为纯文本编辑，请通过 execute_python 处理")
+
+        current = raw.decode("utf-8", errors="replace")
+        uses_crlf = "\r\n" in current and "\r\n" not in old_text
+        working_current = current.replace("\r\n", "\n") if uses_crlf else current
+        working_old = old_text.replace("\r\n", "\n") if uses_crlf else old_text
+        working_new = new_text.replace("\r\n", "\n") if uses_crlf else new_text
+
+        occurrences = working_current.count(working_old)
+        if occurrences == 0:
+            old_lines = working_old.splitlines(keepends=True)
+            if old_lines and any(_LINE_PREFIX_RE.match(line) for line in old_lines):
+                stripped_old = "".join(_LINE_PREFIX_RE.sub("", line, count=1) for line in old_lines)
+                if stripped_old != working_old and working_current.count(stripped_old) > 0:
+                    raise ToolException(
+                        "未在文件中找到匹配的 old_text；检测到传入内容包含 read_workspace_file 的行号前缀（'行号\\t'），"
+                        "请去掉行号前缀仅保留纯原文后重试"
+                    )
+            raise ToolException("未在文件中找到匹配的 old_text，请先用 read_workspace_file 核对原文")
+        if occurrences > 1 and not replace_all:
+            raise ToolException(f"old_text 在文件中出现 {occurrences} 次，请补充上下文使其唯一或设 replace_all=True")
+
+        first_pos = working_current.find(working_old)
+        first_edit_line = working_current.count("\n", 0, first_pos) + 1
+        updated_working = (
+            working_current.replace(working_old, working_new)
+            if replace_all
+            else working_current.replace(working_old, working_new, 1)
+        )
+        replaced = occurrences if replace_all else 1
+        updated_lines = updated_working.splitlines()
+        total_lines = len(updated_lines)
+        new_span = max(1, len(working_new.splitlines()))
+        preview_start = max(1, first_edit_line - EDIT_PREVIEW_CONTEXT_LINES)
+        preview_end = min(total_lines, first_edit_line + new_span - 1 + EDIT_PREVIEW_CONTEXT_LINES)
+        preview, _ = _format_numbered_lines(updated_lines, preview_start, preview_end) if total_lines else ("", 0)
+        final_text = updated_working.replace("\n", "\r\n") if uses_crlf else updated_working
+        updated_bytes = final_text.encode("utf-8")
         if len(updated_bytes) > MAX_WORKSPACE_TEXT_BYTES:
             raise ToolException(f"单个工作区文本文件不能超过 {MAX_WORKSPACE_TEXT_BYTES} 字节")
         try:

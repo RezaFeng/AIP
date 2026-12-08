@@ -20,6 +20,7 @@ RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.l
       procps \
       zip \
       unzip \
+      ripgrep \
       poppler-utils && \
     rm -rf /var/lib/apt/lists/*
 
