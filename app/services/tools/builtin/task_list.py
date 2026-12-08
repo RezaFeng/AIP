@@ -18,9 +18,6 @@ from app.services.tools.execution import CURRENT_TOOL_CALL_ID
 from app.services.tools.registry import ToolContext, ToolSpec, attach_tool_spec
 
 
-TASK_LIST_PROMPT_FRAGMENT = ""
-
-
 def extract_task_list_control_state(_run_id: str, msg: Any) -> dict[str, Any]:
     artifact = getattr(msg, "artifact", None)
     if isinstance(artifact, dict) and isinstance(artifact.get("items"), list):

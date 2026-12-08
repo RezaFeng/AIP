@@ -11,13 +11,14 @@ from langchain_core.language_models.fake_chat_models import FakeMessagesListChat
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import BaseTool, StructuredTool
+from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from app.core.custom_exception import CustomException
 from app.core.enums.run import RunCallKind, RunState
 from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.harness.engine import execute_text_run
-from app.services.harness.context import RuntimeRunConfig
+from app.services.harness.graph import RuntimeRunConfig
 from app.services.tools.registry import (
     ToolCallAuthResult,
     ToolContext,
@@ -270,9 +271,9 @@ def test_custom_tool_source_plugin_dispatches_prompt_availability_and_hooks(tmp_
                 captured_runs: list[tuple[list[BaseTool], object]] = []
 
                 async def observing_resolver(db, run):
-                    tools, interrupt_on = await resolver(db, run)
-                    captured_runs.append((tools, run))
-                    return tools, interrupt_on
+                    resolved = await resolver(db, run)
+                    captured_runs.append((resolved.tools, run))
+                    return resolved
 
                 async with sessions() as db:
                     from app.models.run import AgentRun
@@ -302,5 +303,162 @@ def test_custom_tool_source_plugin_dispatches_prompt_availability_and_hooks(tmp_
                 assert any("请在回答前优先调用自定义探测工具。" in text for text in model.system_texts)
             finally:
                 unregister_tool_source("custom_probe")
+
+    asyncio.run(exercise())
+
+
+def test_all_builtin_tools_have_rich_ssot_schemas_and_zero_builtin_prompt_fragments(tmp_path: Path) -> None:
+    import app.services.mcp.tool_search as tool_search_mod
+    import app.services.tools.builtin.ask_user as ask_user_mod
+    import app.services.tools.builtin.code_execution as code_execution_mod
+    import app.services.tools.builtin.session_files as session_files_mod
+    import app.services.tools.builtin.task_list as task_list_mod
+    import app.services.tools.builtin.tool_results as tool_results_mod
+    import app.services.tools.builtin.workspace_fs as workspace_fs_mod
+    from app.core.enums.tool import BuiltinCapability
+    from app.models.provider import ModelCatalog
+    from app.models.run import AgentRun
+    from app.models.skill import RunSkill, Skill, SkillScript, SkillVersion
+    from app.services.tools.sources_builtin import (
+        AskUserToolSource,
+        CodeExecutionToolSource,
+        SessionFileToolSource,
+        SkillToolSource,
+        TaskListToolSource,
+    )
+    from app.services.tools.sources_managed import SkillScriptRunnerToolSource
+    from app.services.workspace.handoff import read_workspace_delivery_tool
+    from app.services.workspace.orchestrator import workspace_delegation_tool
+
+    assert not hasattr(ask_user_mod, "ASK_USER_PROMPT_FRAGMENT")
+    assert not hasattr(task_list_mod, "TASK_LIST_PROMPT_FRAGMENT")
+    assert not hasattr(code_execution_mod, "CODE_EXECUTION_PROMPT_FRAGMENT")
+    assert not hasattr(session_files_mod, "session_files_prompt_fragment")
+    assert not hasattr(tool_search_mod, "TOOL_SEARCH_PROMPT_FRAGMENT")
+    assert tool_search_mod.TOOL_SEARCH_SPEC.prompt_fragment is None
+
+    async def exercise() -> None:
+        async with environment(tmp_path) as (sessions, _, _):
+            async with sessions.begin() as db:
+                skill_mounted = Skill(
+                    id=101,
+                    owner_id=1,
+                    name="demo-skill-mounted",
+                    description="已挂载测试技能",
+                    visibility="private",
+                    enabled=True,
+                    current_version=1,
+                    status=1,
+                    is_deleted=0,
+                )
+                skill_extra = Skill(
+                    id=102,
+                    owner_id=1,
+                    name="demo-skill-extra",
+                    description="未挂载测试技能",
+                    visibility="private",
+                    enabled=True,
+                    current_version=1,
+                    status=1,
+                    is_deleted=0,
+                )
+                db.add_all([skill_mounted, skill_extra])
+                await db.flush()
+                db.add_all(
+                    [
+                        SkillVersion(
+                            skill_id=101,
+                            version=1,
+                            content_hash="a" * 64,
+                            manifest=[{"path": "scripts/run.py", "package_file": True}],
+                            files={
+                                "SKILL.md": "---\nname: demo-skill-mounted\ndescription: demo\n---\n# Demo\n",
+                                "scripts/run.py": "print('{}')\n",
+                            },
+                            status=1,
+                            is_deleted=0,
+                        ),
+                        SkillVersion(
+                            skill_id=102,
+                            version=1,
+                            content_hash="b" * 64,
+                            manifest=[],
+                            files={"SKILL.md": "---\nname: demo-skill-extra\ndescription: extra\n---\n# Extra\n"},
+                            status=1,
+                            is_deleted=0,
+                        ),
+                    ]
+                )
+                run = AgentRun(
+                    id="ssot-check-run",
+                    owner_id=1,
+                    session_id="session",
+                    agent_id=1,
+                    agent_config_version=1,
+                    thread_id="checkpoint-thread",
+                    model_id=1,
+                    agent_builtin_capabilities=[BuiltinCapability.CODE_EXECUTION.value],
+                    state=RunState.RUNNING,
+                    lease_token="lease-ssot",
+                )
+                db.add(run)
+                await db.flush()
+                db.add(RunSkill(run_id=run.id, skill_id=101, skill_version=1))
+
+            async with sessions() as db:
+                model = await db.get(ModelCatalog, 1)
+                run_obj = await db.get(AgentRun, "ssot-check-run")
+                src_ctx = ToolSourceContext(sessions=sessions, model=model)
+                specs: list[ToolSpec] = []
+                for source in (
+                    SessionFileToolSource(),
+                    CodeExecutionToolSource(),
+                    SkillToolSource(),
+                    SkillScriptRunnerToolSource(),
+                    TaskListToolSource(),
+                    AskUserToolSource(),
+                ):
+                    specs.extend(await source.specs(db, run_obj, context=src_ctx))
+
+            assert all(spec.prompt_fragment is None for spec in specs)
+            tool_ctx = ToolContext(sessions, "ssot-check-run", 1, "lease-ssot")
+            built_tools: list[BaseTool] = [spec.factory(tool_ctx) for spec in specs]
+            built_tools.extend(
+                [
+                    tool_results_mod.result_reader_tool(tool_ctx),
+                    tool_search_mod.make_tool_search(tool_ctx, {}),
+                    workspace_delegation_tool(tool_ctx, thread_id="ws-thread", turn=1, allowed_agent_ids=frozenset({1})),
+                    read_workspace_delivery_tool(tool_ctx),
+                ]
+            )
+            by_name = {item.name: item for item in built_tools}
+            expected_names = {
+                "list_session_files",
+                "read_session_file",
+                "publish_workspace_file",
+                "delete_session_file",
+                "write_workspace_file",
+                "edit_workspace_file",
+                "read_workspace_file",
+                "list_workspace_files",
+                "execute_python",
+                "execute_bash",
+                "update_task_list",
+                "ask_user",
+                "read_tool_result",
+                "tool_search",
+                "search_skills",
+                "load_skill",
+                "run_skill_script",
+                "delegate_to_agent",
+                "read_workspace_delivery",
+            }
+            assert set(by_name) == expected_names
+            for name, item in sorted(by_name.items()):
+                assert len((item.description or "").strip()) >= 60, f"{name} description too short: {item.description!r}"
+                schema = convert_to_openai_tool(item)["function"]["parameters"]
+                for prop_name, prop_schema in (schema.get("properties") or {}).items():
+                    desc = str(prop_schema.get("description") or "").strip()
+                    assert desc, f"{name}.{prop_name} missing parameter description"
 
     asyncio.run(exercise())

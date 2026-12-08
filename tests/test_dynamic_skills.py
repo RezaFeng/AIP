@@ -297,12 +297,12 @@ def test_dynamic_skill_tool_source_discovery_and_live_revocation(tmp_path: Path)
                 full_specs = await DynamicSkillToolSource().specs(db, claimed_full, context=ctx)
 
                 assert [spec.name for spec in partial_specs] == ["search_skills", "load_skill"]
-                assert any(spec.prompt_fragment and "search_skills" in spec.prompt_fragment for spec in partial_specs)
-                assert full_specs == ()
+                assert all(spec.prompt_fragment is None for spec in partial_specs)
+                assert [spec.name for spec in full_specs] == ["load_skill"]
 
             resolver = make_worker_tool_resolver(sessions)
             async with sessions() as db:
-                tools, _ = await resolver(db, claimed_partial)
+                tools = (await resolver(db, claimed_partial)).tools
             by_name = {tool.name: tool for tool in tools}
             search_tool = by_name["search_skills"]
             load_tool = by_name["load_skill"]

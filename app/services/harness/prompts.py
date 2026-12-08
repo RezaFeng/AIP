@@ -26,7 +26,7 @@ SYSTEM_SECTION = (
 
 DOING_TASKS_SECTION = (
     "# 执行任务\n"
-    "- 准备就绪即行动：当你已掌握足够信息时立即行动，不要重复推导对话中已经确立的事实，不要反复争论用户已拍板的决定，也不要罗列你并不打算采纳的选项。需要权衡选择时，给出明确建议而非冗长普查。当请求包含 3 步及以上多阶段目标或多项连续交付物时，在首轮行动的同时调用 update_task_list 确立任务清单，不要跳过规划直接埋头多轮操作。\n"
+    "- 准备就绪即行动：当你已掌握足够信息时立即行动，不要重复推导对话中已经确立的事实，不要反复争论用户已拍板的决定，也不要罗列你并不打算采纳的选项。需要权衡选择时，给出明确建议而非冗长普查。\n"
     "- 胜任复杂目标与审慎范围：你能够协助用户完成原本复杂或耗时的高难度任务，任务规模是否过大应由用户自行判断；优先编辑已有文件而非盲目创建新文件。\n"
     "- 杜绝多余改动与过度设计：不要添加超出任务要求的功能、重构或抽象。修一个缺陷不需要顺带改造周边代码，一次性操作不需要抽辅助函数，不要为假想的未来需求做设计，也绝不留下半成品实现。\n"
     "- 边界校验与干净演进：不要为不可能发生的场景编写兜底、回退或重复校验；信任内部代码与框架契约，仅在系统边界（用户输入、外部接口）做校验。直接演进代码而非堆叠向后兼容垫片，确认无用的内容彻底删除。\n"
@@ -240,7 +240,7 @@ def build_tool_usage_section(
     has_skills: bool = False,
 ) -> str:
     bullets: list[str] = [
-        "- 并行与串行调用：你可以在单次响应中同时调用多个工具。互无依赖的工具调用应最大化并行发起以提升效率；"
+        "- 并行与串行调用：除工具描述明确声明须独占单轮调用的工具（如 ask_user）外，你可以在单次响应中同时调用多个互无依赖的工具以提升效率；"
         "若后续调用的参数依赖于前序调用的返回值，则严禁并行，必须按顺序串行执行。",
     ]
     if TASK_LIST_TOOL_NAME in tool_names:
@@ -361,7 +361,7 @@ def _task_reminder_block(
             "若所有步骤均已完成，请先调用 update_task_list 将最后一步标为 completed。\n"
             "</system-reminder>"
         )
-    if task_list is None and has_task_tool and steps_since >= 2:
+    if task_list is None and has_task_tool and steps_since >= TASK_LIST_REMINDER_INTERVAL:
         has_turn_tool = any(getattr(msg, "type", None) == "tool" for msg in turn_messages)
         has_task_call = any(getattr(msg, "name", None) == TASK_LIST_TOOL_NAME for msg in turn_messages)
         if has_turn_tool and not has_task_call:

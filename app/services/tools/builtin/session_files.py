@@ -43,11 +43,6 @@ from app.services.workspace.handoff import (
 )
 
 
-def session_files_prompt_fragment(settings: ArtifactStorageSettings | None = None) -> str:
-    del settings
-    return ""
-
-
 async def session_file_run_scope(db: AsyncSession, run: AgentRun):
     if not await can_read_workspace_sources(db, run):
         raise WorkspaceHandoffUnavailable("交付资料的访问权限已变化")
@@ -193,7 +188,12 @@ async def find_readable_session_file(
 def list_session_files_tool(context: ToolContext) -> BaseTool:
     @tool(
         "list_session_files",
-        description="列出本会话及当前工作区协作步骤内可用的上传附件与已生成文件，返回 ID、名称、类型与来源。",
+        description=(
+            "列出本会话及已授权工作区协作步骤内可用的用户上传附件与已生成交付物清单，返回各文件的 artifact_id、filename、media_type、origin 与 byte_size。\n"
+            "调用时机：本轮用户上传的短文本附件已直接内联在消息上下文的 <environment_context>（参考文件内容）中，无需重复查询；"
+            "仅当需要查阅历史轮次文件、工作区前序交付产物、大附件 ID（供 read_session_file 读取或传给 execute_python 的 input_artifact_ids）时调用。"
+            "若本轮未涉及任何附件或历史文件请勿盲目调用；查看沙箱 /workspace 本地工作文件请改用 list_workspace_files。"
+        ),
     )
     async def list_session_files() -> str:
         async with context.sessions() as db:
@@ -219,9 +219,17 @@ def list_session_files_tool(context: ToolContext) -> BaseTool:
 def read_session_file_tool(context: ToolContext) -> BaseTool:
     @tool(
         "read_session_file",
-        description="按字符偏移分页读取 list_session_files 返回的上传附件或已生成文件正文。",
+        description=(
+            "按字符偏移分页读取 list_session_files 或上下文元信息提供的上传附件或已生成交付物文本正文（支持 UTF-8 文本及常见 Office/PDF 文档正文抽取）。\n"
+            "返回 JSON 包含 total_chars、offset、end_offset、has_more、next_offset 与 content；如 has_more 为 True，可按 next_offset 继续分页读取。\n"
+            "职责边界：严禁猜测不存在的 artifact_id；读取沙箱 /workspace 文本文件请用 read_workspace_file，读取返回了 delivery=stored 的超大 MCP/脚本工具输出请用 read_tool_result。"
+        ),
     )
-    async def read_session_file(artifact_id: str, offset: int = 0, max_chars: int = 8000) -> str:
+    async def read_session_file(
+        artifact_id: Annotated[str, Field(description="来自 list_session_files 或上下文附件元信息的有效文件 artifact_id")],
+        offset: Annotated[int, Field(default=0, ge=0, description="起始字符偏移量（非负整数，默认 0）")] = 0,
+        max_chars: Annotated[int, Field(default=8000, ge=1, le=16000, description="单次最多读取字符数（1 至 16000，默认 8000）")] = 8000,
+    ) -> str:
         if type(offset) is not int or offset < 0 or type(max_chars) is not int or not 1 <= max_chars <= 16000:
             raise ToolException("offset 须为非负整数且 max_chars 须在 1 至 16000 之间")
         async with context.sessions() as db:
@@ -309,12 +317,17 @@ def publish_workspace_file_tool(
 
     @tool(
         "publish_workspace_file",
-        description="将 /workspace 或 /output 文件发布为交付物下载卡片。",
+        description=(
+            "将沙箱 /workspace（或 /output）中已存在的文本或二进制文件发布为用户可见的可下载交付物卡片（PENDING 状态产物）。\n"
+            "何时必须调用：仅在对话正文中提及 /workspace/... 路径无法让用户下载文件；凡用户要求的报告、图表、表格、文档或成品文件在 /workspace 中生成或实质更新后，须及时调用本工具正式发布。\n"
+            "何时避免调用：切勿发布临时草稿、调试日志、零散片段或仍在高频编辑中的中间版本以免向界面刷出多余卡片；"
+            "由 execute_python 或 execute_bash 写入 /output/<文件名> 或通过 publish_files 指定的文件已自动暂存为交付物，除非需要通过 filename 重命名或重新发布更新版本，否则无需重复调用本工具。"
+        ),
     )
     async def publish_workspace_file(
-        path: Annotated[str, Field(description="/workspace 相对路径或 /output/<名>")],
-        filename: Annotated[str | None, Field(default=None, description="可选交付文件名")] = None,
-        overwrite: Annotated[bool, Field(default=True, description="是否覆盖同名待定产物")] = True,
+        path: Annotated[str, Field(description="已存在的 /workspace 相对路径（如 reports/summary.md）或 /output/<文件名>")],
+        filename: Annotated[str | None, Field(default=None, description="可选；展示给用户的单级交付文件名（不含路径分隔符），缺省时沿用原文件名")] = None,
+        overwrite: Annotated[bool, Field(default=True, description="为 True（默认）时覆盖本轮同名待发布交付物")] = True,
     ) -> str:
         cleaned = path.strip() if isinstance(path, str) else ""
         if not cleaned:
@@ -409,9 +422,14 @@ def delete_session_file_tool(context: ToolContext) -> BaseTool:
 
     @tool(
         "delete_session_file",
-        description="撤回本轮待发布生成文件（PENDING）。",
+        description=(
+            "按 artifact_id 撤回本轮已暂存但尚未随终态固化的待发布生成交付卡片（仅限本轮 PENDING 状态生成产物）。\n"
+            "边界说明：不可删除用户上传附件或历史已完成轮次的 READY 文件；撤回仅移除待发布交付卡片，不会删除沙箱 /workspace 内的源文件。"
+        ),
     )
-    async def delete_session_file(artifact_id: str) -> str:
+    async def delete_session_file(
+        artifact_id: Annotated[str, Field(description="本轮待撤回的 PENDING 生成产物 artifact_id")],
+    ) -> str:
         clean_id = artifact_id.strip() if isinstance(artifact_id, str) else ""
         if not clean_id:
             raise ToolException("artifact_id 不能为空")

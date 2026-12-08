@@ -1,8 +1,9 @@
 import json
 from collections.abc import Sequence
-from typing import Any
+from typing import Annotated, Any
 
 from langchain_core.tools import BaseTool, ToolException, tool
+from pydantic import Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -264,11 +265,15 @@ class SkillToolSource:
             @tool(
                 "search_skills",
                 description=(
-                    "按关键词检索当前用户可见的已发布技能目录（返回 id、名称、简介与挂载状态）。"
-                    "当某个技能参考规范或工作流可能有助于当前任务时调用；若无相关结果则直接继续推进任务，无需特意提及检索过程。"
+                    "按关键词检索当前用户可见的已发布技能目录，返回各技能的 id、name、description、visibility、current_version 与 mounted 挂载状态。\n"
+                    "调用时机：当特定专业规范、文档模板或工作流可能有助于当前任务且尚未在 <available_skills> 列出时调用；"
+                    "命中后调用 load_skill 加载完整正文。若无相关技能，直接继续推进任务，无需在回复中提及本次检索。"
                 ),
             )
-            async def search_skills(query: str = "", limit: int = 10) -> str:
+            async def search_skills(
+                query: Annotated[str, Field(default="", description="用于匹配技能名称或简介的关键词；留空字符串返回最新可用技能列表")] = "",
+                limit: Annotated[int, Field(default=10, ge=1, le=50, description="最多返回的技能条目数（1 至 50，默认 10）")] = 10,
+            ) -> str:
                 bounded_limit = max(1, min(int(limit), 50))
                 async with tool_ctx.sessions() as current_db:
                     await tool_ctx.require_active(current_db, enabled=lambda item: item.id == tool_ctx.run_id)
@@ -306,17 +311,20 @@ class SkillToolSource:
             @tool(
                 "load_skill",
                 description=(
-                    "加载一个技能的完整操作指南（SKILL.md）或包内指定参考文件（如 references/...），支持按 offset/limit 行分页。"
-                    "当当前任务与可用技能目录中的某项技能匹配时优先调用，按加载后的规范执行；若本轮上下文已加载过同一技能正文则直接遵循，勿重复调用。"
+                    "加载指定技能的完整操作指南（默认 SKILL.md）或包内其他文本参考文件（如 references/...，可用文件清单见返回结果的 files 字段）。\n"
+                    "调用规范：当任务命中 <available_skills> 或 search_skills 发现的技能时优先调用并严格按其指令执行；"
+                    "若本轮上下文已完整加载过同一技能正文则直接遵循，切勿重复加载。\n"
+                    "分页与资产说明：offset 与 limit 按文本行号分页（默认起始行 0、单次最多 2000 行，区别于文件工具的字符分页）；"
+                    "已挂载技能（mounted=True）的静态模板与资产会同步挂载至沙箱 /workspace/skills/<技能名>/ 供 execute_python 或 execute_bash 使用。"
                 ),
                 response_format="content_and_artifact",
             )
             async def load_skill(
-                skill: str | int | None = None,
-                skill_id: int | None = None,
-                path: str = "SKILL.md",
-                offset: int = 0,
-                limit: int = 2000,
+                skill: Annotated[str | int | None, Field(default=None, description="技能名称（来自 <available_skills> 或 search_skills）或整数 ID；与 skill_id 二选一")] = None,
+                skill_id: Annotated[int | None, Field(default=None, description="可选；技能整数 ID（与 skill 二选一，优先使用 skill 参数）")] = None,
+                path: Annotated[str, Field(default="SKILL.md", description="技能包内相对文本文件路径，默认 SKILL.md，可按返回 files 字段读取其他参考文件")] = "SKILL.md",
+                offset: Annotated[int, Field(default=0, ge=0, description="起始行号（从 0 开始，按行分页；续读时传入上次返回的 next_offset）")] = 0,
+                limit: Annotated[int, Field(default=2000, ge=1, description="单次最多读取的行数（默认 2000 行）")] = 2000,
             ) -> tuple[str, dict[str, Any] | None]:
                 selector = skill if skill is not None else skill_id
                 if selector is None or (isinstance(selector, str) and not selector.strip()):

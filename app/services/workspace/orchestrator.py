@@ -469,7 +469,13 @@ def workspace_delegation_tool(
     tool = StructuredTool.from_function(
         coroutine=delegate_to_agent,
         name=DELEGATE_TO_AGENT_TOOL,
-        description="将子任务并行委派给名册中的一位或多位专职成员 Agent 执行；挂起等待所有子成员完成后返回其结构化交付结果与生成文件清单。",
+        description=(
+            "将一项或多项子任务并行委派给名册中已授权的专职成员 Agent 执行；挂起等待本波次全部成员完成后，统一返回各成员的结构化答复与生成文件清单。\n"
+            "调用约束：本波次需并行派发的全部任务必须合并放入单次 delegate_to_agent(tasks=[...]) 调用中，"
+            "严禁在同一响应中发起多个 delegate_to_agent 或与其他执行类数据面工具并行（允许与 update_task_list 等控制面工具同轮调用）。\n"
+            "协作与核验规范：成员看不到你的内部思考，instruction 与 deliverable 须上下文自包含并明确边界；"
+            "切勿自己重复执行已委派给成员的检索或分析；成员返回后须核验其实际产出与文件 ID，再面向用户整合交付最终结论（信任但核验）。"
+        ),
         args_schema=DelegateToAgentIn,
     )
     tool.handle_tool_error = True

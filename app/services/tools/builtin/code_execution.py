@@ -38,9 +38,6 @@ from app.services.tools.sandbox.provider import (
 from app.services.tools.sandbox.sessions import ManagedSandboxHandle, SandboxSessionManager
 
 
-CODE_EXECUTION_PROMPT_FRAGMENT = ""
-
-
 def safe_input_filename(raw_name: str, used: set[str]) -> str:
     candidate = Path(raw_name).name.replace("\x00", "").strip()
     if not candidate or candidate in {".", ".."}:
@@ -386,17 +383,25 @@ def code_execution_tool(
 
     @tool(
         "execute_python",
-        description="会话常驻 Python 内核（/workspace，只读 /input/，交付写 /output/ 或 publish_files）。",
+        description=(
+            "在当前会话专属的常驻 Python 内核中执行代码（工作目录 /workspace，无外网访问）。\n"
+            "环境与能力：同会话内多次调用共享同一常驻内核与文件系统，已定义的变量、函数、导入及 /workspace 中间文件跨调用持久保留；"
+            "内置预装 pandas、numpy、matplotlib、openpyxl、python-docx、python-pptx、reportlab、pypdf、Pillow 及中文字体（soe_fonts），"
+            "适合数据分析、数值计算、图表绘制与生成 DOCX/XLSX/PPTX/PDF/图片等二进制交付物。\n"
+            "网络与输入输出契约：沙箱禁止外网访问，切勿在代码内执行 pip install 或请求外部 URL（外部资料须先由联网或 MCP 工具获取后再写入 /workspace 处理）；"
+            "本轮上传附件与已暂存产物自动只读挂载于 /input/<文件名>，如需读取历史会话文件请通过 input_artifact_ids 额外挂载（最多 10 个）；"
+            "代码退出码为 0 时，写入或修改在 /output/<文件名> 下的文件，以及通过 publish_files 指定的工作区相对路径，均会自动暂存为用户可下载的交付物并在返回结果的 artifacts 中列出。"
+        ),
     )
     async def execute_python(
-        code: Annotated[str, Field(description="Python 代码")],
+        code: Annotated[str, Field(description="待在常驻 Python 内核中执行的完整 Python 代码")],
         input_artifact_ids: Annotated[
             list[str] | None,
-            Field(default=None, max_length=10, description="额外挂载 /input/ 的 ID"),
+            Field(default=None, max_length=10, description="可选；额外只读挂载至 /input/ 的历史会话文件 artifact_id 列表（最多 10 个，来自 list_session_files）"),
         ] = None,
         publish_files: Annotated[
             list[str] | None,
-            Field(default=None, description="发布交付的相对路径"),
+            Field(default=None, description="可选；执行成功（exit_code=0）后需发布为用户下载卡片的 /workspace 相对路径或 /output/<文件名> 列表"),
         ] = None,
     ) -> str:
         extra_ids = list(dict.fromkeys(item.strip() for item in (input_artifact_ids or []) if isinstance(item, str) and item.strip()))
@@ -440,14 +445,22 @@ def bash_execution_tool(
 
     @tool(
         "execute_bash",
-        description="会话沙箱 /workspace 无外网 Bash（交付写 /output/ 或 publish_files）。",
+        description=(
+            "在当前会话沙箱中执行非交互式 Bash 命令（默认工作目录 /workspace，无外网访问）。\n"
+            "环境特性：每次调用启动独立子 Shell，/workspace 与 /output 中的文件改动持久保留，但单次命令内的 cd 与导出环境变量不跨调用保留；"
+            "沙箱无外网连接，curl、wget、pip install、apt、npm install 等联网命令将失败。\n"
+            "工具选择规范：读写、局部编辑与列举 /workspace 文本文件时优先使用专用结构化工具"
+            "（read_workspace_file、write_workspace_file、edit_workspace_file、list_workspace_files），避免使用 cat、head、sed、awk 或重定向拼接文件；"
+            "数据分析、绘图及生成 Office/PDF 二进制文件优先使用常驻内核 execute_python，本工具主要用于系统命令、文件打包转换或运行 /workspace/skills/<skill_name>/ 下的脚本。\n"
+            "交付机制：命令退出码为 0 时，写入 /output/<文件名> 或通过 publish_files 指定的文件会自动暂存为可下载交付物。"
+        ),
     )
     async def execute_bash(
-        command: Annotated[str, Field(description="Bash 命令")],
-        cwd: Annotated[str, Field(default="/workspace", description="工作目录")] = "/workspace",
+        command: Annotated[str, Field(description="待执行的非交互式 Bash 命令字符串（最大 64 KiB）")],
+        cwd: Annotated[str, Field(default="/workspace", description="命令执行工作目录，必须位于 /workspace 内，默认 /workspace")] = "/workspace",
         publish_files: Annotated[
             list[str] | None,
-            Field(default=None, description="发布交付的相对路径"),
+            Field(default=None, description="可选；命令成功（exit_code=0）后需发布为用户下载卡片的 /workspace 相对路径或 /output/<文件名> 列表"),
         ] = None,
     ) -> str:
         if not isinstance(command, str) or not command.strip():

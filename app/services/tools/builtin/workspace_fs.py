@@ -39,12 +39,19 @@ def write_workspace_file_tool(
 
     @tool(
         "write_workspace_file",
-        description="写入或追加 /workspace 中间文本文件（支持子目录，不自动入交付卡片；交付请用 publish_workspace_file）。",
+        description=(
+            "在会话持久化工作区 /workspace 中创建、覆写或追加 UTF-8 文本文件（自动创建子目录）。\n"
+            "使用规范：append=False（默认）将整文件覆盖已有目标；修改已有文件时优先使用 edit_workspace_file 做局部精确替换，"
+            "确需整文件覆盖已有文件前须先用 read_workspace_file 核对现有内容，避免误覆盖前序成果。\n"
+            "格式与交付边界：仅用于 UTF-8 文本文件（如 .md、.txt、.json、.csv、.py、.html），严禁将纯文本伪装写入 .docx、.xlsx、.pptx、.pdf 等二进制后缀"
+            "（二进制文档必须通过 execute_python 生成）；/workspace 文件为中间工作文件，不会自动生成用户下载卡片，确认作为最终交付物时请调用 publish_workspace_file。"
+            "除非任务需要或用户明确要求，不要擅自创建 README.md 或多余说明文档。"
+        ),
     )
     async def write_workspace_file(
-        path: Annotated[str, Field(description="相对路径，如 drafts/outline.md")],
-        content: Annotated[str, Field(description="UTF-8 文本")],
-        append: Annotated[bool, Field(default=False, description="是否追加写入")] = False,
+        path: Annotated[str, Field(description="相对于 /workspace 的目标文件路径，如 drafts/outline.md")],
+        content: Annotated[str, Field(description="待写入的非空 UTF-8 文本正文")],
+        append: Annotated[bool, Field(default=False, description="为 True 时追加到文件末尾；为 False（默认）时创建或覆写整文件")] = False,
     ) -> str:
         if not isinstance(content, str) or not content:
             raise ToolException("content 不能为空")
@@ -86,13 +93,17 @@ def edit_workspace_file_tool(
 
     @tool(
         "edit_workspace_file",
-        description="精确替换 /workspace 文本文件局部内容（改代码或改稿优先用此工具，勿用 sed）。",
+        description=(
+            "对 /workspace 中已有 UTF-8 文本文件执行精确字符串替换。修改已有脚本、数据或文稿时，始终优先使用本工具而非 write_workspace_file 整文件覆写或 execute_bash 的 sed。\n"
+            "匹配规则：若尚未查看目标文件最新原文，编辑前须先调用 read_workspace_file 核对内容；old_text 必须与原文字符、空格及缩进完全一致。"
+            "默认 replace_all=False 时要求 old_text 在文件中唯一出现一次（如出现多处请补充前后文使其唯一，或将 replace_all 设为 True 执行全文件批量替换）。"
+        ),
     )
     async def edit_workspace_file(
-        path: Annotated[str, Field(description="相对路径")],
-        old_text: Annotated[str, Field(description="待替换原文片段")],
-        new_text: Annotated[str, Field(description="替换后新文本")],
-        replace_all: Annotated[bool, Field(default=False, description="是否替换全部匹配")] = False,
+        path: Annotated[str, Field(description="相对于 /workspace 的已有文本文件路径")],
+        old_text: Annotated[str, Field(description="待替换的精确原文片段（须保留原缩进与换行）")],
+        new_text: Annotated[str, Field(description="替换后的新文本片段（须与 old_text 不同）")],
+        replace_all: Annotated[bool, Field(default=False, description="为 True 时替换文件中全部匹配项；为 False（默认）时要求仅唯一匹配一次")] = False,
     ) -> str:
         try:
             rel_posix = validate_sandbox_relpath(path, allow_inputs=False)
@@ -143,12 +154,16 @@ def read_workspace_file_tool(
 
     @tool(
         "read_workspace_file",
-        description="分页读取 /workspace 文本文件。",
+        description=(
+            "按字符偏移分页读取会话沙箱 /workspace 内的 UTF-8 文本文件（同时支持读取已挂载的 inputs/<文件名> 文本文件）。\n"
+            "返回 JSON 包含 total_chars、offset、end_offset、has_more、next_offset 与 content；若 has_more 为 True，可按返回的 next_offset 续读后续分片。\n"
+            "边界说明：仅支持读取单个文件（查看目录列表请调用 list_workspace_files）；二进制文件或超大文件请通过 execute_python 解析，按 artifact_id 读取会话附件或交付物请调用 read_session_file。"
+        ),
     )
     async def read_workspace_file(
-        path: Annotated[str, Field(description="相对路径")],
-        offset: Annotated[int, Field(default=0, ge=0, description="字符偏移")] = 0,
-        max_chars: Annotated[int, Field(default=8000, ge=1, le=16000, description="最多字符数")] = 8000,
+        path: Annotated[str, Field(description="相对于 /workspace 的文件路径（可包含 inputs/<文件名> 或 skills/<技能名>/...）")],
+        offset: Annotated[int, Field(default=0, ge=0, description="起始字符偏移量（非负整数，默认 0）")] = 0,
+        max_chars: Annotated[int, Field(default=8000, ge=1, le=16000, description="单次最多读取字符数（1 至 16000，默认 8000）")] = 8000,
     ) -> str:
         if type(offset) is not int or offset < 0 or type(max_chars) is not int or not 1 <= max_chars <= 16000:
             raise ToolException("offset 须为非负整数且 max_chars 须在 1 至 16000 之间")
@@ -199,7 +214,10 @@ def list_workspace_files_tool(
 
     @tool(
         "list_workspace_files",
-        description="列出 /workspace 文件及大小。",
+        description=(
+            "列出会话沙箱 /workspace 目录中当前存在的所有文件相对路径、沙箱路径与字节大小（包含已同步的 inputs/ 输入文件与已挂载的 skills/<技能名>/ 静态资产）。\n"
+            "职责边界：查看沙箱内中间草稿、脚本或待发布的本地文件时使用本工具；若需查询会话级用户上传附件或已发布交付产物的 artifact_id，请改用 list_session_files。"
+        ),
     )
     async def list_workspace_files() -> str:
         async with context.sessions() as db:

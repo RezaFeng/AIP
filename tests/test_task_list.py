@@ -1045,7 +1045,9 @@ def test_task_list_ag_ui_projection_approval_and_terminal_states(tmp_path: Path)
     asyncio.run(exercise())
 
 
-def test_uninitialized_multi_step_loop_emits_todowrite_reminder_after_two_action_rounds(tmp_path: Path) -> None:
+def test_uninitialized_multi_step_loop_emits_todowrite_reminder_at_interval(tmp_path: Path) -> None:
+    assert TASK_LIST_TOOL_NAME not in build_system_prompt(agent_instructions="纯文本助手。", tool_names=())
+
     async def exercise() -> None:
         async with environment(tmp_path) as (sessions, _, _):
             async with sessions.begin() as db:
@@ -1072,7 +1074,7 @@ def test_uninitialized_multi_step_loop_emits_todowrite_reminder_after_two_action
                 ToolMessage(content="probe result", tool_call_id="c1", name="demo_echo"),
             ]
 
-            for steps in (0, 1):
+            for steps in range(TASK_LIST_REMINDER_INTERVAL):
                 prepared_early, _, _ = await prepare_step_context(
                     {
                         "messages": turn_msgs,
@@ -1106,7 +1108,7 @@ def test_uninitialized_multi_step_loop_emits_todowrite_reminder_after_two_action
                     "active_skill_state": {},
                     "summary": "",
                     "task_list": None,
-                    "steps_since_task_update": 2,
+                    "steps_since_task_update": TASK_LIST_REMINDER_INTERVAL,
                 },
                 system_prompt_text=base_prompt,
                 context_window=config.context_window,
@@ -1134,7 +1136,7 @@ def test_uninitialized_multi_step_loop_emits_todowrite_reminder_after_two_action
                     "active_skill_state": {},
                     "summary": "",
                     "task_list": None,
-                    "steps_since_task_update": 2,
+                    "steps_since_task_update": TASK_LIST_REMINDER_INTERVAL,
                 },
                 system_prompt_text=base_prompt,
                 context_window=config.context_window,
@@ -1203,6 +1205,10 @@ def test_uninitialized_multi_step_loop_emits_todowrite_reminder_after_two_action
                     ),
                     AIMessage(
                         content="",
+                        tool_calls=[{"id": "tc-3", "name": "demo_echo", "args": {"text": "three"}}],
+                    ),
+                    AIMessage(
+                        content="",
                         tool_calls=[
                             {
                                 "id": "tc-plan",
@@ -1215,7 +1221,7 @@ def test_uninitialized_multi_step_loop_emits_todowrite_reminder_after_two_action
                                     ]
                                 },
                             },
-                            {"id": "tc-3", "name": "demo_echo", "args": {"text": "three"}},
+                            {"id": "tc-4", "name": "demo_echo", "args": {"text": "four"}},
                         ],
                     ),
                     AIMessage(content="全部步骤已完成。"),
@@ -1230,12 +1236,13 @@ def test_uninitialized_multi_step_loop_emits_todowrite_reminder_after_two_action
                 resolve_tools=resolve_tools,
             )
             assert finished.state == RunState.COMPLETED
-            assert len(model.seen_messages) == 4
+            assert len(model.seen_messages) == 5
             assert "<system-reminder>" not in str(model.seen_messages[0][-1].content)
             assert "<system-reminder>" not in str(model.seen_messages[1][-1].content)
-            assert "<system-reminder>" in str(model.seen_messages[2][-1].content)
-            assert TASK_LIST_TOOL_NAME in str(model.seen_messages[2][-1].content)
-            assert "<system-reminder>" not in str(model.seen_messages[3][-1].content)
+            assert "<system-reminder>" not in str(model.seen_messages[2][-1].content)
+            assert "<system-reminder>" in str(model.seen_messages[3][-1].content)
+            assert TASK_LIST_TOOL_NAME in str(model.seen_messages[3][-1].content)
+            assert "<system-reminder>" not in str(model.seen_messages[4][-1].content)
             assert finished.task_list is not None
             assert finished.task_list["revision"] == 2
             assert [item["status"] for item in finished.task_list["items"]] == ["completed", "completed", "pending"]
@@ -1243,6 +1250,6 @@ def test_uninitialized_multi_step_loop_emits_todowrite_reminder_after_two_action
             async with sessions() as db:
                 calls = await load_run_calls(db, 1, [exec_run.id])
                 echo_calls = [item for item in calls[exec_run.id] if item.kind == RunCallKind.TOOL]
-                assert [item.task_id for item in echo_calls] == [None, None, "step-2"]
+                assert [item.task_id for item in echo_calls] == [None, None, None, "step-2"]
 
     asyncio.run(exercise())

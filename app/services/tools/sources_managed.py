@@ -2,7 +2,10 @@ import asyncio
 import json
 import time
 from collections.abc import Sequence
+from typing import Annotated
+
 from langchain_core.tools import BaseTool, StructuredTool, tool
+from pydantic import Field
 from sqlalchemy import select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -216,13 +219,19 @@ class SkillScriptRunnerToolSource:
         def runner_factory(tool_ctx: ToolContext) -> BaseTool:
             @tool(
                 "run_skill_script",
-                description="在无网络只读沙箱中运行当前已授权 Skill 包内 scripts/ 下的 Python 或 Bash 脚本。",
+                description=(
+                    "在独立、临时、无外网且只读的脚本沙箱中运行当前已挂载 Skill 包内 scripts/ 下的 Python 或 Bash 脚本。\n"
+                    "参数来源：请先通过 load_skill 读取目标 Skill 以确认其 skill_id、脚本相对路径（如 scripts/run.py）及入参约定；"
+                    "arguments 以 JSON 形式通过标准输入（stdin）传入脚本，cli_args 作为命令行位置参数传入。\n"
+                    "环境边界：本工具运行于隔离临时脚本沙箱，不挂载会话的 /workspace 与 /output 目录；"
+                    "若需运行会读写 /workspace 或 /output 文件的 Skill 脚本，请改用 execute_python 或 execute_bash 执行 /workspace/skills/<技能名>/scripts/...。"
+                ),
             )
             async def run_skill_script(
-                skill_id: int,
-                path: str,
-                arguments: dict | None = None,
-                cli_args: list[str] | None = None,
+                skill_id: Annotated[int, Field(description="已挂载技能的整数 skill_id（可从 load_skill 返回结果获取）")],
+                path: Annotated[str, Field(description="技能包内位于 scripts/ 下的相对脚本路径，如 scripts/check.py")],
+                arguments: Annotated[dict | None, Field(default=None, description="可选；作为 JSON 序列化后经标准输入（stdin）传给脚本的参数对象")] = None,
+                cli_args: Annotated[list[str] | None, Field(default=None, description="可选；追加传给脚本的命令行参数字符串列表")] = None,
             ) -> str:
                 async with tool_ctx.sessions() as current_db:
                     current = await tool_ctx.require_active(current_db, enabled=lambda item: item.id == tool_ctx.run_id)
