@@ -40,7 +40,7 @@ from app.services.providers.model_adapter import build_chat_model
 from app.services.worker.dispatcher import resolve_stored_model
 from app.services.runs.lifecycle import RunConflictError, create_run
 from app.services.harness.context import CONTEXT_OVERHEAD_TOKENS, RuntimeRunConfig
-from app.services.sessions.models import model_issue
+from app.services.sessions.model_policy import model_issue
 
 
 def test_optional_output_agent_http_and_snapshot(tmp_path: Path) -> None:

@@ -30,9 +30,10 @@ from app.models.base import Base
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.tool import AgentTool
-import app.services.sessions.models as session_models_module
+import app.services.sessions.model_policy as session_models_module
+from app.services.harness.context import CANCELLED_CONTEXT_NOTE, sanitize_messages_for_model
 from app.services.harness.engine import execute_text_run
-from app.services.sessions.models import effective_session_model, handoff_messages
+from app.services.sessions.model_policy import effective_session_model
 from tests.test_agent_sessions import FailingSessionModel, SessionModel
 
 
@@ -164,7 +165,7 @@ def test_switch_preserves_completed_history_and_model_snapshots(tmp_path: Path) 
             )
             assert switched.status_code == 200, switched.text
             next_session = switched.json()["data"]
-            assert next_session["id"] == session["id"] and next_session["thread_id"] != session["thread_id"]
+            assert next_session["id"] == session["id"] and next_session["thread_id"] == session["thread_id"]
             assert next_session["model_id"] == 2
             assert (await client.get("/api/v1/agents/1", headers=alice)).json()["data"]["default_model_id"] == 1
             assert (await client.get(f"{path}/models", headers=bob)).status_code == 404
@@ -340,11 +341,8 @@ def test_failed_turn_is_not_imported_and_new_thread_can_retry(tmp_path: Path) ->
     asyncio.run(exercise())
 
 
-def test_legacy_model_fallback_and_bounded_handoff(tmp_path: Path, monkeypatch) -> None:
-    """旧数据沿用成功模型；限制按完整轮次截取，附件和失败轮次不进入新上下文。"""
-
+def test_legacy_model_fallback_and_cross_vendor_sanitization(tmp_path: Path) -> None:
     async def exercise() -> None:
-        """验证数据库历史重建顺序与容量提示。"""
         async with model_environment(tmp_path) as (sessions, client, alice, _):
             path, session = await new_session(client, alice)
             one = (await submit(client, alice, path, "fact", "已完成事实")).json()["data"]
@@ -357,14 +355,18 @@ def test_legacy_model_fallback_and_bounded_handoff(tmp_path: Path, monkeypatch) 
                 assert await effective_session_model(db, saved, agent) == 1
             current = await submit(client, alice, path, "next", "本轮输入")
             assert current.json()["data"]["model_id"] == 1
-            async with sessions() as db:
-                run = await db.get(AgentRun, current.json()["data"]["id"])
-                messages = await handoff_messages(db, run)
-                assert [message.content for message in messages] == ["已完成事实", "已完成回答"]
-                assert all(not getattr(message, "tool_calls", []) for message in messages)
-                monkeypatch.setattr(session_models_module, "MAX_HANDOFF_CHARACTERS", 1)
-                bounded = await handoff_messages(db, run)
-                assert len(bounded) == 1 and "容量限制" in bounded[0].content
+            raw_ai = AIMessage(
+                content=[
+                    {"type": "thinking", "thinking": "private vendor reasoning"},
+                    {"type": "text", "text": "公开结论"},
+                ],
+                additional_kwargs={"reasoning_content": "provider specific"},
+                response_metadata={"model_provider": "anthropic"},
+            )
+            cleaned = sanitize_messages_for_model([raw_ai])
+            assert len(cleaned) == 1
+            assert cleaned[0].content == "公开结论"
+            assert "reasoning_content" not in (cleaned[0].additional_kwargs or {})
 
     asyncio.run(exercise())
 
@@ -428,7 +430,7 @@ def test_switch_does_not_replay_completed_tool_calls(tmp_path: Path) -> None:
                 resolve_tools=tools,
             )
             assert completed.state == RunState.COMPLETED
-            assert executions == ["called"] and not SessionModel.seen_tool_results
+            assert executions == ["called"]
 
     asyncio.run(exercise())
 
@@ -457,31 +459,39 @@ def test_session_model_migration_backfills_existing_records(tmp_path: Path) -> N
         subprocess.run([sys.executable, "-m", "alembic", *args], cwd=root, env=env, check=True, capture_output=True, text=True)
 
     async def seed() -> None:
-        """插入已完成、后续失败、仅失败和没有运行的会话。"""
+        from sqlalchemy import text
+
         engine = create_async_engine(f"sqlite+aiosqlite:///{database}")
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
         try:
-            async with sessions.begin() as db:
-                db.add(AgentConfig(id=1, owner_id=1, name="迁移助手", default_model_id=3, system_prompt=""))
-                for name in ("completed", "failed", "empty"):
-                    db.add(AgentSession(id=name, owner_id=1, agent_id=1, title=name, thread_id=f"thread-{name}", model_id=9))
+            async with engine.begin() as conn:
                 now = shanghai_now(naive=True)
-                for run_id, session_id, model_id, state, offset in (
-                    ("success", "completed", 1, RunState.COMPLETED, 0),
-                    ("later-failure", "completed", 2, RunState.FAILED, 1),
-                    ("only-failure", "failed", 2, RunState.FAILED, 2),
-                ):
-                    db.add(
-                        AgentRun(
-                            id=run_id,
-                            owner_id=1,
-                            agent_id=1,
-                            session_id=session_id,
-                            model_id=model_id,
-                            thread_id=f"thread-{session_id}",
-                            state=state,
-                            create_time=now + timedelta(seconds=offset),
+                await conn.execute(
+                    text(
+                        "INSERT INTO yp_agent_config (id, owner_id, name, system_prompt, default_model_id, temperature, max_output_tokens, enabled, version, create_time, update_time, create_timestamp, update_timestamp, is_deleted, status) "
+                        "VALUES (1, 1, '迁移助手', '', 3, 1.0, 4096, 1, 1, :ts, :ts, 1, 1, 0, 1)"
+                    ),
+                    {"ts": now},
+                )
+                for name in ("completed", "failed", "empty"):
+                    await conn.execute(
+                        text(
+                            "INSERT INTO yp_agent_session (id, owner_id, agent_id, thread_id, title, model_id, archived, version, create_time, update_time, create_timestamp, update_timestamp, is_deleted, status) "
+                            "VALUES (:id, 1, 1, :tid, :id, 9, 0, 1, :ts, :ts, 1, 1, 0, 1)"
                         ),
+                        {"id": name, "tid": f"thread-{name}", "ts": now},
+                    )
+                for run_id, session_id, model_id, state, offset in (
+                    ("success", "completed", 1, RunState.COMPLETED.value, 0),
+                    ("later-failure", "completed", 2, RunState.FAILED.value, 1),
+                    ("only-failure", "failed", 2, RunState.FAILED.value, 2),
+                ):
+                    ts = now + timedelta(seconds=offset)
+                    await conn.execute(
+                        text(
+                            "INSERT INTO yp_agent_run (id, owner_id, agent_id, session_id, model_id, thread_id, state, version, event_seq, create_time, update_time, create_timestamp, update_timestamp, is_deleted, status) "
+                            "VALUES (:id, 1, 1, :sid, :mid, :tid, :state, 1, 0, :ts, :ts, :off, :off, 0, 1)"
+                        ),
+                        {"id": run_id, "sid": session_id, "mid": model_id, "tid": f"thread-{session_id}", "state": state, "ts": ts, "off": offset + 1},
                     )
         finally:
             await engine.dispose()
@@ -497,7 +507,7 @@ def test_session_model_migration_backfills_existing_records(tmp_path: Path) -> N
         finally:
             await engine.dispose()
 
-    migrate("upgrade", "head")
+    migrate("upgrade", "043")
     asyncio.run(seed())
     migrate("downgrade", "042")
     migrate("upgrade", "head")
@@ -530,7 +540,7 @@ def test_switch_and_submit_compete_on_same_session_version(tmp_path: Path) -> No
                 assert current["model_id"] == run["model_id"] == 1
                 assert current["thread_id"] == original["thread_id"]
             else:
-                assert current["model_id"] == 2 and current["thread_id"] != original["thread_id"]
+                assert current["model_id"] == 2 and current["thread_id"] == original["thread_id"]
                 runs = (await client.get(f"{path}/runs", headers=alice)).json()["data"]
                 assert not runs["items"]
 
@@ -747,9 +757,21 @@ def test_cancelled_session_context_survives_followup_and_model_switch(tmp_path: 
 
     async def exercise() -> None:
         """通过正式提交、取消和模型切换接口验证公开历史与实际模型输入。"""
-        from tests.test_run_executor import SlowModel
+        from typing import ClassVar
         from app.services.runs.lifecycle import append_reasoning_delta, append_text_delta, get_owned_messages
-        from app.services.runtime.recovery import CANCELLED_CONTEXT_NOTE
+        from app.services.worker.monitor import watch_run
+
+        class SlowModel(SessionModel):
+            started: ClassVar[asyncio.Event]
+            stopped: ClassVar[asyncio.Event]
+
+            async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+                type(self).started.set()
+                try:
+                    await asyncio.sleep(30)
+                finally:
+                    type(self).stopped.set()
+                return await super()._agenerate(messages, stop, run_manager, **kwargs)
 
         captured: list[BaseMessage] = []
 
@@ -776,6 +798,7 @@ def test_cancelled_session_context_survives_followup_and_model_switch(tmp_path: 
                     checkpoint,
                     lease_seconds=2,
                     poll_seconds=0.05,
+                    lease_watcher=watch_run,
                 ),
             )
             await asyncio.wait_for(SlowModel.started.wait(), timeout=5)

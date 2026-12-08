@@ -19,7 +19,7 @@ from app.models.run import (
 )
 from app.models.scheduler import ApsTask
 from app.models.session import AgentSession
-from app.models.skill import AgentSkill, RunSkill, Skill, SkillDraft, SkillScript, SkillTemplate, SkillVersion, SkillVersionFile
+from app.models.skill import AgentSkill, RunSkill, Skill, SkillDraft, SkillScript, SkillVersion, SkillVersionFile
 from app.models.tool import AgentTool, RunTool, ToolExecutionGate, ToolExecutionLease, ToolInvocation, UserTool, UserToolVersion
 from app.models.workflow import Workflow
 from app.models.workspace import WorkspaceDispatch, WorkspaceThread, WorkspaceThreadEvent
@@ -62,7 +62,6 @@ __all__ = [
     "Skill",
     "SkillDraft",
     "SkillScript",
-    "SkillTemplate",
     "SkillVersion",
     "SkillVersionFile",
     "ToolExecutionGate",

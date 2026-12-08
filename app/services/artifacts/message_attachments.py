@@ -304,7 +304,6 @@ async def load_message_artifacts(db: AsyncSession, owner_id: int, assistant_mess
                 "byte_size": item.byte_size,
                 "context_artifact_ids": context_by_run.get(item.run_id, []),
                 "read_source_artifact_ids": read_sources.get(item.id, []),
-                "template_source": item.template_source,
                 **(
                     {
                         "tool_result": item.tool_result,

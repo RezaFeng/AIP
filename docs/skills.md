@@ -54,7 +54,7 @@ my-skill/
 | 仅脚本型，如精确文本统计 | `scripts/*.py` 或 `.sh`，以及 `y-point.yaml.scripts` | 模型从正文的运行时映射选择受管脚本，传 JSON 输入，取得实际结果再回答。 |
 | 脚本读取资源，如固定库存汇总 | 脚本、`assets/` 内 CSV/JSON 等及脚本配置 | 脚本读取沙箱中只读挂载的固定包；数据可全部来自包内，无须用户上传附件。 |
 | 正文直接生成文档，如固定章节周报 | `SKILL.md`，可选章节说明 | 模型调用 `execute_python` 在隔离代码沙箱生成 DOCX/PDF/Markdown 等可下载文件；无须报告字段 Schema。 |
-| 固定 DOCX 或多模板报告 | `assets/templates/*.docx`、匹配的字段 Schema、`y-point.yaml.templates` | 模型按正文选择模板，并组织 `report_data` 调用 `render_skill_document`；用户无须在对话页面选择模板或手填字段。 |
+| 静态模板与二进制资产 | `assets/*`（如参考模板、样式表、字库等） | 已挂载 Skill 的全部 `assets/`、`references/`、`scripts/` 文件在运行期自动同步至沙箱 `/workspace/skills/<skill_name>/`，由模型通过标准代码沙箱工具（`execute_python` / `execute_bash`）自行读取并生成交付文件。 |
 | 用户附件审查 | 固定审查指令/清单，用户在对话上传每次变化的材料 | 读取获授权附件后审查，按要求直接回复或生成文件；用户附件不需要并入 Skill 包。 |
 | 外部工具协作 | 正文中的调用步骤，以及 Agent 显式关联的 Tool/MCP | 外部 Tool 依赖可在 `required_tools` 声明；实际授权和验证状态分别检查，不由 Skill 自动授予。 |
 
@@ -113,7 +113,7 @@ required_tools:
 
 Agent 可按需关联任意数量已发布、可见、已启用且名称不冲突的 Skill，`yp_agent_skill` 固定版本；重新保存关联才使用新发布版本。`GET /api/v1/skills` 支持 `q` 关键词检索与 `limit` 上限参数；对话发起阶段可通过会话接口、AG-UI `forwardedProps` 或工作区调度传入本轮临时 `skill_ids`，仅写入当前 `yp_run_skill` 与 `yp_run_tool`，不污染 Agent 配置。提交对话后 `yp_run_skill` 固定本轮版本，包内脚本同步生成 `yp_run_tool`；现有 Run 不随编辑或发布漂移。
 
-当用户仍存在未预挂载的可见已发布 Skill 时，[builtin_sources.py](../app/services/harness/builtin_sources.py) 中的 `DynamicSkillToolSource` 自动暴露只读工具 `search_skills`（L1 名称与简介目录检索）和 `load_skill`（L2 完整 `SKILL.md` 说明与资源清单按需加载），全部可见 Skill 已挂载时自动隐藏；worker 和每次资源/脚本/动态加载调用均实时复核当前授权，禁用、删除或转私有会立即拦截不再满足条件的访问。
+[sources_builtin.py](../app/services/tools/sources_builtin.py) 中的统一 `SkillToolSource` 提供 `load_skill`（按名称或 ID 读取已挂载或可见已发布 Skill 的 `SKILL.md` 及包内文本参考文件，支持 `offset`/`limit` 行分页）与 `search_skills`（存在未挂载可见 Skill 时自动暴露的 L1 目录关键词检索工具）；worker 和每次资源/脚本/技能加载调用均实时复核当前授权，禁用、删除或转私有会立即拦截不再满足条件的访问。
 
 Harness 在本轮受控虚拟空间提供 `/skills/{name}/{path}`，先通过 Skill 元信息匹配任务，再按需通过内置文件工具读取正文和参考文件；二进制资源由受控模板工具使用。服务端在虚拟 `SKILL.md` 末尾附加固定资源目录、模板与字段契约以及包内脚本工具名映射，不修改原文件和版本摘要。脚本调用摘要显示 `Skill 名称@版本 / scripts/路径` 及真实成功/失败状态，产物保留模板来源快照。
 
@@ -130,7 +130,7 @@ Skill 正文定义何时使用、取数步骤和产物要求；模板是该 Skil
 3. 在 Agent 中重新保存该 Skill 关联，固定包含模板的版本，并关联正文需要的业务工具；选择已验证 `tools` 能力的模型。之后更新正文或模板，已有 Agent 绑定和已提交 Run 继续使用原版本。
 4. 用户正常发送业务任务。若任务需要本地材料，可在输入区添加或拖入文件，勾选“供模型读取”；支持 TXT、Markdown、PDF、DOCX、XLSX、PNG/JPEG，每轮最多 5 个、单文件上限默认 20 MiB、由部署配置控制。若数据来自业务工具，则无需上传附件。
 5. worker 固定本轮 Skill 版本，模型按任务读取 `SKILL.md`。正文附带该版本所有模板文件名、Skill ID、各自字段契约及受控生成方式；模型按正文的适用条件选取模板，调用实际授权的业务工具或读取材料，组织所选模板的报告字段。上传多个模板不代表每次任务都要生成全部模板。
-6. 模型调用 `render_skill_document(skill_id, report_data, filename, template_name="assets/templates/xxx_template.docx")`；有多个模板时必须提供 `template_name`，单模板可省略。服务端核对本轮绑定版本及当前授权，校验结构化字段，使用私有模板填充 DOCX，保留正文、表格、页眉页脚及样式。
+6. 若需产出 DOCX/PDF/XLSX/PPTX 等文档，模型在沙箱中直接读取 `/workspace/skills/<skill_name>/assets/` 下的静态参考资产并通过 `execute_python` / `execute_bash` 写入 `/output/` 或经 `publish_workspace_file` 发布交付物。
 7. 成功读取模板 Skill 正文后，运行会登记该 Skill 的模板交付要求。每个已执行模板 Skill 至少须交付一个来源匹配的 DOCX；具体需生成哪些报告由正文和任务要求决定。文字、通用 DOCX 和其他版本模板不能替代。缺少产物时在预算内进行一次纠正尝试，仍未交付则明确失败。完成后发布文件，助手消息提供来源、预览和下载。
 
 Skill 正文示例（`func1` 应是已关联且可用的业务工具名称；运行时会提供实际调用名称）：
@@ -183,6 +183,6 @@ Skill 正文示例（`func1` 应是已关联且可用的业务工具名称；运
 
 附件预检查只说明当前状态允许提交；正式 AG-UI 入口仍按所选模式校验会话版本或完整公开历史，并核对协议身份、预期模型及附件，Worker 执行前继续检查内容与授权。不能将预检查响应作为绕过正式提交校验的凭据。图片上下文最多两张，要求当前模型已验证视觉能力。
 
-数据链路为：`SkillVersion` → `yp_skill_template(skill_id, skill_version, template_key, artifact_id, fields_schema)` → 本轮 `yp_run_skill` 版本快照 → 模型读取正文并登记 `required_report` → 业务工具取数/可选用户材料 → 字段校验/沙箱渲染 → `yp_artifact` 暂存 → Run 完成发布 → 助手消息。模板正文沿用私有文件存储，`yp_artifact.source=skill_resource`，不随普通上传保留期过期，受所有者文件配额约束；历史版本资源不能通过通用文件删除接口单独移除。文字版本更新沿用全部模板关联，替换模板创建新资源。文件名按 Unicode NFC 和不区分大小写规范化，每个版本内唯一，禁止使用目录路径；多个模板未指定名称或名称不存在时明确报错，不自动猜测。模板报告在 `yp_artifact.template_source` 保存 Skill 名称/ID/版本、模板文件名/键、模板文件 ID/摘要和结构化数据摘要；消息中的 `context_artifact_ids` 继续记录本轮提供的材料。这些是生成来源记录，不代表模型已正确审查全部事实或实际引用每一段材料。
+数据链路为：`SkillVersion`（`SKILL.md`、`references/`、`scripts/`、`assets/`） → 本轮 `yp_run_skill` 版本快照 → 模型经 `load_skill` 按需读取说明与参考资料，沙箱将静态资产同步到 `/workspace/skills/<skill_name>/` → 业务工具或沙箱脚本生成结果写入 `/output` 或 `/workspace` → `yp_artifact` 暂存 → Run 完成发布 → 助手消息。Skill 包二进制资产沿用私有文件存储，`yp_artifact.source=skill_resource`，不随普通上传保留期过期，受所有者文件配额约束；历史版本资源不能通过通用文件删除接口单独移除。
 
 文本上下文提取后的正文连同文件标识合计受 `ATTACHMENT_CONTEXT_MAX_BYTES` 控制，默认 **20 MiB**；发送前与 worker 使用同一提取预算，超限明确拒绝，不静默截断。长材料需拆分后分批上传。长文档分段读取与覆盖证明、完整 Word 分页版式预览尚未提供。完整 Skill ZIP 可携带模板及字段契约跨环境迁移；脚本执行环境及其试运行验证不会随 ZIP 迁移，需在目标环境重新准备并验证。 20 MiB 是 UTF-8 字节预算，不代表模型一定容纳同等大小的输入；实际仍受所选模型上下文窗口及解析格式约束（最多 5000 行，PDF 最多 50 页，XLSX 最多 5 表、每表 1000 行/100 列）。

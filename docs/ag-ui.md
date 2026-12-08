@@ -9,7 +9,7 @@ flowchart TD
     UI[React 工作台 / 通用协议客户端] --> API[FastAPI：授权、提交、审批、取消]
     API --> DB[(业务 Run、公开事件、最终消息)]
     Worker[独立 Worker] <--> DB
-    Worker --> Runtime[DeepAgents / LangGraph]
+    Worker --> Runtime[LangGraph Harness]
     Runtime --> Capabilities[模型 / Tools / Skills]
     DB --> Adapter[AG-UI 确定性投影]
     Adapter --> SSE[标准 POST 流 / 可恢复 GET 观察流]
@@ -20,11 +20,10 @@ HTTP 连接只负责提交与观察。断开页面、关闭 EventSource 或客�
 
 业务事件表是唯一事件源。模型边界、公开文本、工具动作和最终交付在业务事务中写入，适配器从这些事件生成标准事件；没有第二份可独立写入的协议日志。投影 ID 由持久化运行身份与源事件确定，回放保留原始时间戳。源事件序号与协议线事件序号分别计数，不能混用。
 
-- AG-UI `threadId` 对应稳定的业务会话 ID；LangGraph 的检查点 `thread_id` 可以因受控恢复或切换模型改变。
+- AG-UI `threadId` 对应稳定的业务会话 ID；同一会话复用单一 LangGraph 检查点 `thread_id` 磁带，切换模型时通过消息清洗无缝衔接，分支会话在创建时由 `seed_branch_checkpoint` 预灌注父磁带。
 - 一次业务 Run 可以经过多次审批。每次中断返回 `RUN_FINISHED(outcome=interrupt)`，继续时开启新的协议 `runId`，仍使用原业务预算和审计。审批续跑不设置 `parentRunId`。
 - 每次模型调用分别记录消息边界，公开思考与中间说明可以和工具活动交错。工具协议 ID 与工具执行审计使用同一稳定身份。
 - 完成状态、最终助手消息、模型工具生成文件和 `delivery_completed` 屏障在同一事务提交。只有处理交付屏障后才发成功终态。
-- `publish_answer_artifact` 的异步 `answer.txt` 导出属于完成后的资源更新，不向已闭合的协议 Run 追加正文或活动。
 
 ## 标准 HTTP/SSE 入口
 
@@ -55,8 +54,7 @@ Accept: text/event-stream
   "forwardedProps": {
     "expected_session_version": 1,
     "artifact_ids": [],
-    "context_artifact_ids": [],
-    "publish_answer_artifact": false
+    "context_artifact_ids": []
   }
 }
 ```
@@ -69,7 +67,7 @@ Accept: text/event-stream
 
 `runId` 长度为 1–96，用于用户范围内的幂等提交；重试须保持输入、用户消息 ID、附件及审批选项。版本模式优先识别原请求，原请求即使携带旧会话版本也可返回原 Run；使用相同 runId 改写输入会被拒绝。用户消息 ID 会被保存，最终助手消息的 ID 与实际发出的协议消息一致。响应头 `X-Y-Point-Run-ID` 返回业务 Run ID，供取消、审批、快照及资源接口使用；`X-Y-Point-After` 是本次标准流开始前的协议线游标，新提交为 0，审批恢复为对应中断游标。标准流的数据帧只包含协议事件，到当前协议 attempt 的成功、错误、取消或审批中断时结束。
 
-当前标准入口支持已有会话、纯文本输入，以及 `forwardedProps` 中的预期模型、会话版本、附件、TXT 回答导出和 `require_mcp_approval` 审批收紧选项。预期模型用于校验页面选择，不切换会话模型。非空客户端 `state/tools/context`、子 Agent 运行、其他 forwardedProps 均明确拒绝。上传文件仍先走平台上传接口。可用能力通过授权的 `GET /api/v1/agents/{agent_id}/ag-ui/capabilities` 查询；不支持加密 reasoning、客户端执行工具、WebSocket 或客户端任意状态同步。
+当前标准入口支持已有会话、纯文本输入，以及 `forwardedProps` 中的预期模型、会话版本、附件和 `require_mcp_approval` 审批收紧选项。预期模型用于校验页面选择，不切换会话模型。非空客户端 `state/tools/context`、子 Agent 运行、其他 forwardedProps 均明确拒绝。上传文件仍先走平台上传接口。可用能力通过授权的 `GET /api/v1/agents/{agent_id}/ag-ui/capabilities` 查询；不支持加密 reasoning、客户端执行工具、WebSocket 或客户端任意状态同步。
 
 ### 接口兼容边界
 

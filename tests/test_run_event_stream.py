@@ -32,7 +32,7 @@ from app.services.runs.streaming.bus import (
     run_event_channel,
     run_stream_key,
 )
-from app.services.harness.model_step import stream_model_text
+from app.services.harness.graph import stream_model_text
 from app.services.runs.lifecycle import (
     claim_run,
     complete_run,

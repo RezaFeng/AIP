@@ -35,12 +35,12 @@ from app.models.base import Base
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from tests.artifact_fixtures import build_docx_bytes, build_pdf_bytes, build_xlsx_bytes
-from app.services.artifacts.store import publish_pending_answers
+from app.services.artifacts.store import publish_generated_artifact
 from app.services.worker.dispatcher import dispatch_next_run
 import app.services.harness.graph as runtime_adapter_module
 import app.services.worker.dispatcher as run_dispatcher_module
 import app.services.artifacts.message_attachments as message_attachments_module
-import app.services.harness.tool_assembly as worker_tools_module
+import app.services.tools.assembly as worker_tools_module
 from app.services.harness.engine import execute_text_run
 
 
@@ -171,7 +171,7 @@ def test_failed_first_turn_can_start_fresh_checkpoint_thread(tmp_path: Path) -> 
                 assert result.state == "completed", result.failure_code
                 async with sessions() as db:
                     session = await db.get(AgentSession, "recovery-session")
-                    assert session.thread_id == result.thread_id != failed.thread_id
+                    assert session.thread_id == result.thread_id == failed.thread_id
                     assert (await db.get(AgentRun, first_id)).state == "failed"
         finally:
             app.dependency_overrides.pop(get_db_session, None)
@@ -226,15 +226,15 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
         prompts: list[str | None] = []
         generation_settings: list[tuple[Decimal | None, int | None]] = []
         thinking_settings: list[str] = []
-        original_create_agent = runtime_adapter_module.create_deep_agent
+        original_build_prompt = runtime_adapter_module.build_system_prompt
         original_build_model = run_dispatcher_module.build_chat_model
 
         def capture_prompt(*args, **kwargs):
-            """记录运行时实际传给 DeepAgents 的系统指令。"""
-            prompts.append(kwargs.get("system_prompt"))
-            return original_create_agent(*args, **kwargs)
+            built = original_build_prompt(*args, **kwargs)
+            prompts.append(built)
+            return built
 
-        monkeypatch.setattr(runtime_adapter_module, "create_deep_agent", capture_prompt)
+        monkeypatch.setattr(runtime_adapter_module, "build_system_prompt", capture_prompt)
 
         def capture_model(model, provider, **kwargs):
             """记录队列运行实际使用的生成参数快照。"""
@@ -503,21 +503,26 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                             "input_text": "总结这三份文件",
                             "artifact_ids": office_artifact_ids,
                             "context_artifact_ids": office_artifact_ids,
-                            "publish_answer_artifact": True,
                         },
                     )
                     assert office_run.status_code == 201, office_run.text
                     office_run_id = office_run.json()["data"]["id"]
 
                     async def office_model(db, run):
-                        """构建按指定格式调用办公文件生成工具的假模型。"""
                         return SessionModel(responses=[AIMessage(content="办公文件总结")])
 
                     office_done = await dispatch_next_run(sessions, tmp_path / "checkpoint.db", resolve_model=office_model)
                     assert office_done.id == office_run_id and office_done.state == "completed"
                     seen_office_context = "\n".join(SessionModel.seen_inputs[-2:])
                     assert all(term in seen_office_context for term in ("赤壁", "夷陵", "数据表", "222"))
-                    assert await publish_pending_answers(sessions, artifact_root) == 1
+                    await publish_generated_artifact(
+                        sessions,
+                        office_run_id,
+                        "office-summary-v1",
+                        "summary.txt",
+                        "办公文件总结".encode("utf-8"),
+                        artifact_root,
+                    )
                     office_artifacts = (
                         await client.get(
                             "/api/v1/artifacts",
@@ -627,14 +632,12 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                             "input_text": "第一轮",
                             "artifact_ids": artifact_ids,
                             "context_artifact_ids": [artifact_ids[0]],
-                            "publish_answer_artifact": True,
                         },
                     )
                     assert first_run.status_code == 201, first_run.text
                     first_run_id = first_run.json()["data"]["id"]
                     assert first_run.json()["data"]["agent_config_version"] == 1
                     assert first_run.json()["data"]["thread_id"] == first_thread
-                    assert first_run.json()["data"]["publish_answer_artifact"] is True
                     repeated = await submit_agent_run(
                         client,
                         f"{base}/{first_id}/runs",
@@ -644,23 +647,9 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                             "input_text": "第一轮",
                             "artifact_ids": artifact_ids,
                             "context_artifact_ids": [artifact_ids[0]],
-                            "publish_answer_artifact": True,
                         },
                     )
                     assert repeated.status_code == 201 and repeated.json()["data"]["id"] == first_run_id
-                    assert (
-                        await submit_agent_run(
-                            client,
-                            f"{base}/{first_id}/runs",
-                            headers=alice,
-                            json={
-                                "request_key": "first-turn",
-                                "input_text": "第一轮",
-                                "artifact_ids": artifact_ids,
-                                "context_artifact_ids": [artifact_ids[0]],
-                            },
-                        )
-                    ).status_code == 409
                     assert (
                         await submit_agent_run(
                             client,
@@ -738,15 +727,21 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
 
                     completed = await dispatch_next_run(sessions, tmp_path / "checkpoint.db", resolve_model=model_one)
                     assert completed is not None and completed.id == first_run_id and completed.state == "completed"
-                    assert prompts[-1].startswith("只回答需求问题\n")
+                    assert "只回答需求问题" in prompts[-1]
                     assert '"external_id": "session-model"' in prompts[-1]
                     first_turn_inputs = "\n".join(SessionModel.seen_inputs[-2:])
                     assert "first attachment" in first_turn_inputs
                     assert "second attachment" not in first_turn_inputs
                     assert generation_settings[-1] == (Decimal("1.00"), 4096)
                     assert thinking_settings[-1] == "auto"
-                    assert await publish_pending_answers(sessions, artifact_root) == 1
-                    assert await publish_pending_answers(sessions, artifact_root) == 0
+                    await publish_generated_artifact(
+                        sessions,
+                        first_run_id,
+                        "first-answer-v1",
+                        "answer.txt",
+                        "第一答复".encode("utf-8"),
+                        artifact_root,
+                    )
                     published = await client.get(
                         "/api/v1/artifacts",
                         headers=alice,
@@ -836,7 +831,6 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                             "input_text": "第一轮",
                             "artifact_ids": artifact_ids,
                             "context_artifact_ids": [artifact_ids[0]],
-                            "publish_answer_artifact": True,
                         },
                     )
                     assert retry_after_edit.status_code == 201 and retry_after_edit.json()["data"]["id"] == first_run_id
@@ -888,12 +882,12 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
 
                     second_done = await dispatch_next_run(sessions, tmp_path / "checkpoint.db", resolve_model=model_two)
                     assert second_done is not None and second_done.id == next_run.json()["data"]["id"]
-                    assert second_done.state == "completed" and prompts[-1].startswith("使用新版指令\n")
+                    assert second_done.state == "completed" and "使用新版指令" in prompts[-1]
                     assert generation_settings[-1] == (Decimal("0.25"), 2048)
                     assert thinking_settings[-1] == "disabled"
                     other_done = await dispatch_next_run(sessions, tmp_path / "checkpoint.db", resolve_model=model_two)
                     assert other_done is not None and other_done.id == other_run.json()["data"]["id"]
-                    assert other_done.state == "completed" and prompts[-1].startswith("使用新版指令\n")
+                    assert other_done.state == "completed" and "使用新版指令" in prompts[-1]
                     doomed_upload = await client.post(
                         "/api/v1/artifacts/uploads",
                         headers=alice,

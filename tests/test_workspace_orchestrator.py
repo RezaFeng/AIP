@@ -17,7 +17,7 @@ from app.services.worker.dispatcher import DatabaseRunQueue, dispatch_next_run
 from app.services.harness.engine import execute_text_run
 from app.services.runs.interrupts import persist_interrupt
 from app.services.runs.lifecycle import claim_run
-from app.services.harness.tool_assembly import make_worker_tool_resolver
+from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.workspace.hooks import register_workspace_run_hooks
 from app.services.workspace.orchestrator import DELEGATE_TO_AGENT_TOOL, create_workspace_run
 from tests.test_ag_ui import environment

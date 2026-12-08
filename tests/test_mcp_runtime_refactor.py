@@ -22,7 +22,7 @@ from app.services.mcp.sessions import McpSessionLostError, RunMcpSessions
 import app.services.mcp.tools as mcp_tools
 from app.services.tools.failures import tool_exception_failure
 from app.services.runs.lifecycle import claim_run, create_run
-from app.services.harness.tool_assembly import make_worker_tool_resolver
+from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.tools.execution import MCPToolError, is_confirmed_tool_error, tool_argument_error_content
 from app.services.tools.execution import CURRENT_TOOL_CALL_ID
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine

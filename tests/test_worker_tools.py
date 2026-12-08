@@ -29,11 +29,11 @@ from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 import app.services.tools.builtin.code_execution as code_execution_tool_module
 import app.services.tools.builtin.session_files as session_files_module
-import app.services.harness.tool_assembly as worker_tools_module
+import app.services.tools.assembly as worker_tools_module
 from app.services.artifacts.store import save_upload
 from app.services.tools.sandbox.provider import SandboxOutputFile
 from app.services.runs.lifecycle import claim_run, create_run, request_cancel
-from app.services.harness.tool_assembly import make_worker_tool_resolver
+from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.tools.registry import ToolRegistry, ToolSpec
 from tests.artifact_fixtures import StaticCodeSandbox, build_pdf_bytes, build_xlsx_bytes
 
@@ -127,8 +127,10 @@ def test_text_artifact_tool_rechecks_authorization(tmp_path: Path, monkeypatch: 
             )
             resolver = make_worker_tool_resolver(sessions, sandbox_manager=sandbox.manager())
             async with sessions() as db:
-                assert await resolver(db, plain) == ([], {})
-                tools, interrupt_on = await resolver(db, enabled)
+                plain_resolved = await resolver(db, plain)
+                assert plain_resolved.tools == [] and plain_resolved.interrupt_on == {}
+                enabled_resolved = await resolver(db, enabled)
+                tools, interrupt_on = enabled_resolved.tools, enabled_resolved.interrupt_on
             assert interrupt_on == {}
             assert {item.name for item in tools} == {
                 "ask_user",

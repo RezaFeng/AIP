@@ -1,30 +1,208 @@
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+import asyncio
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Annotated, Any, NotRequired, Protocol, TypedDict
+
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import Command
-from pathlib import Path
+from langgraph.graph.message import add_messages
+from langgraph.types import Command, interrupt
+from loguru import logger
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from typing import Any, Protocol
 
-from app.core.settings import RunRuntimeSettings
-from app.services.harness.budget import PreparedModelInput
+from app.core.enums.model import ModelOutputLimitReason, UpstreamRetryOperation
+from app.core.enums.run import RunEventType
+from app.core.settings import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS, AppSettings, RunRuntimeSettings
+from app.models.run import AgentRun
+from app.schemas.task_list import active_task_id, has_unfinished_tasks
 from app.services.harness.context import (
-    CONTEXT_OVERHEAD_TOKENS,
-    CONVERSATION_SUMMARY_PROMPT,
-    HarnessState,
-    MIN_CONTEXT_INPUT_TOKENS,
-    RuntimeRunConfig,
-    build_system_prompt,
+    DEFAULT_COMPACTION_INPUT_BUDGET,
+    ModelExecutionTimeout,
+    ModelProviderTimeout,
+    PreparedModelInput,
+    SummaryModelError,
     prepare_step_context,
 )
-from app.services.harness.tool_step import CONTROL_PLANE_TOOLS, HarnessToolPipeline, latest_tool_calling_message
-from app.services.tools.registry import ToolSpec
+from app.services.harness.prompts import build_system_prompt
+from app.services.mcp.tool_search import merge_selection
+from app.services.providers.invocation import ModelRetryWindowExpired, invoke_with_provider_retry, reported_model_usage
+from app.services.runs.approval import allowed_session_tools, denied_tool_names
+from app.services.runs.lifecycle import (
+    RunConflictError,
+    TokenBudgetExceeded,
+    append_model_attempt,
+    record_model_tokens,
+    reserve_model_call,
+)
+from app.services.tools.call_runner import execute_governed_tool_call
+from app.services.tools.registry import ToolContext, ToolSpec, get_tool_spec
+
+
+class TokenUsageUnavailableError(Exception):
+    pass
+
+
+class ModelOutputLimitExceeded(Exception):
+    pass
+
+
+class HarnessState(TypedDict):
+    messages: Annotated[list[AnyMessage], add_messages]
+    mcp_tool_selection: Annotated[dict, merge_selection]
+    active_skill_state: dict
+    summary: str
+    task_list: NotRequired[dict[str, Any] | None]
+    steps_since_task_update: NotRequired[int]
+
+
+@dataclass(frozen=True)
+class RuntimeRunConfig:
+    run_id: str
+    owner_id: int
+    thread_id: str
+    model_id: int | None
+    tool_names: tuple[str, ...]
+    system_prompt: str | None = None
+    context_window: int | None = None
+    max_output_tokens: int | None = None
+    model_name: str | None = None
+    model_external_id: str | None = None
+    tool_prompt_fragments: tuple[str, ...] = ()
+    recursion_limit: int = 9999
+
+    @classmethod
+    def from_run(
+        cls,
+        run: AgentRun,
+        tools: Sequence[BaseTool],
+        *,
+        context_window: int | None = None,
+        model_name: str | None = None,
+        model_external_id: str | None = None,
+        recursion_limit: int = 9999,
+    ) -> "RuntimeRunConfig":
+        fragments: list[str] = []
+        for tool in tools:
+            spec = get_tool_spec(tool)
+            if spec is None:
+                continue
+            if spec.prompt_fragment and spec.prompt_fragment not in fragments:
+                fragments.append(spec.prompt_fragment)
+        return cls(
+            run_id=run.id,
+            owner_id=run.owner_id,
+            thread_id=run.thread_id,
+            model_id=run.model_id,
+            tool_names=tuple(tool.name for tool in tools),
+            system_prompt=run.agent_system_prompt,
+            context_window=context_window,
+            max_output_tokens=run.agent_max_output_tokens,
+            model_name=model_name,
+            model_external_id=model_external_id,
+            tool_prompt_fragments=tuple(fragments),
+            recursion_limit=recursion_limit,
+        )
+
+    def input_budget(self) -> int | None:
+        if self.context_window is None:
+            return None
+        output_reserve = self.max_output_tokens if self.max_output_tokens is not None else self.context_window // 4
+        budget = self.context_window - output_reserve - CONTEXT_OVERHEAD_TOKENS
+        if budget < MIN_CONTEXT_INPUT_TOKENS:
+            raise ValueError("模型上下文窗口无法容纳输出上限和最低输入空间")
+        return budget
+
+    def request_input_budget(self) -> int | None:
+        budget = self.input_budget()
+        if budget is None:
+            return None
+        return max(MIN_CONTEXT_INPUT_TOKENS, int(budget * 0.9))
+
+    def summarization_limits(self) -> tuple[int, int] | None:
+        budget = self.input_budget()
+        if budget is None:
+            return None
+        trigger = max(MIN_CONTEXT_INPUT_TOKENS, int(budget * 0.85))
+        keep = max(256, min(int(budget * 0.3), trigger - 128))
+        return trigger, keep
+
+    def compaction_input_budget(self) -> int:
+        explicit = self.request_input_budget()
+        if explicit is not None:
+            return explicit
+        return DEFAULT_COMPACTION_INPUT_BUDGET
+
+    def compaction_summarization_limits(self) -> tuple[int, int]:
+        explicit = self.summarization_limits()
+        if explicit is not None:
+            return explicit
+        trigger = max(MIN_CONTEXT_INPUT_TOKENS, int(DEFAULT_COMPACTION_INPUT_BUDGET * 0.85))
+        keep = max(256, min(int(DEFAULT_COMPACTION_INPUT_BUDGET * 0.3), trigger - 128))
+        return trigger, keep
+
+    def graph_config(self) -> dict[str, Any]:
+        return {
+            "configurable": {
+                "thread_id": self.thread_id,
+            },
+            "recursion_limit": self.recursion_limit,
+            "metadata": {
+                "run_id": self.run_id,
+                "owner_id": self.owner_id,
+                "model_id": self.model_id,
+                "tool_count": len(self.tool_names),
+            },
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class RunBudgets:
+    tool_timeout_seconds: int
+    model_timeout_seconds: int | None = None
+    max_total_tokens: int | None = None
+    recursion_limit: int = 9999
+    tool_call_concurrency: int = 2
+    lease_seconds: int = 30
+    poll_seconds: float = 5.0
+    execution_timeout_seconds: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RunAuthorizationSnapshot:
+    allowed_names: frozenset[str] = frozenset()
+    tool_specs: Mapping[str, ToolSpec] = field(default_factory=dict)
+    tool_aliases: Mapping[str, str] = field(default_factory=dict)
+    skill_paths: frozenset[str] = frozenset()
+    skill_allowed_tools: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    deferred_tools: Mapping[str, BaseTool] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class RunContext:
+    run_id: str
+    owner_id: int | None
+    lease_token: str
+    thread_id: str
+    session_id: str | None = None
+    agent_id: int | None = None
+    workspace_thread_id: str | None = None
+    provider_id: int | None = None
+    budgets: RunBudgets = field(default_factory=lambda: RunBudgets(tool_timeout_seconds=120))
+    authorization: RunAuthorizationSnapshot = field(default_factory=RunAuthorizationSnapshot)
+    settings: AppSettings = field(default_factory=AppSettings)
+
+    def tool_context(self, sessions: async_sessionmaker[AsyncSession]) -> ToolContext:
+        assert self.owner_id is not None
+        return ToolContext(sessions, self.run_id, self.owner_id, self.lease_token, settings=self.settings)
 
 
 @asynccontextmanager
@@ -73,6 +251,346 @@ def build_readonly_checkpoint_graph(checkpointer: Any) -> Any:
     return graph.compile(checkpointer=checkpointer)
 
 
+def latest_tool_calling_message(messages: list[Any]) -> AIMessage | None:
+    for msg in reversed(messages):
+        if isinstance(msg, AIMessage) and msg.tool_calls:
+            return msg
+        if not isinstance(msg, ToolMessage):
+            return None
+    return None
+
+
+def _exception_cause_types(error: BaseException) -> list[str]:
+    names = []
+    seen = {id(error)}
+    current = error.__cause__ or error.__context__
+    while current is not None and id(current) not in seen and len(names) < 5:
+        seen.add(id(current))
+        names.append(type(current).__name__[:80])
+        current = current.__cause__ or current.__context__
+    return names
+
+
+def build_run_attempt_callbacks(
+    sessions: async_sessionmaker[AsyncSession],
+    run_id: str,
+    lease_token: str,
+) -> tuple[
+    Callable[[AsyncSession, UpstreamRetryOperation], Awaitable[int]],
+    Callable[[int], Awaitable[None]],
+    Callable[[int, dict[str, int | str | None]], Awaitable[None]],
+]:
+    async def record(event_type: RunEventType, attempt_sequence: int, trace: dict[str, int | str | None] | None = None) -> None:
+        try:
+            async with sessions.begin() as db:
+                await append_model_attempt(db, run_id, lease_token, event_type, attempt_sequence, trace=trace)
+        except RunConflictError:
+            return
+        except SQLAlchemyError as exc:
+            logger.warning("模型尝试诊断写入失败 run_id={} event_type={} error_type={}", run_id, event_type, type(exc).__name__)
+
+    async def on_attempt_start(db: AsyncSession, operation: UpstreamRetryOperation) -> int:
+        await reserve_model_call(db, run_id, lease_token)
+        return await append_model_attempt(db, run_id, lease_token, RunEventType.MODEL_ATTEMPT_STARTED, trace={"operation": operation})
+
+    async def on_first_data(attempt_sequence: int) -> None:
+        await record(RunEventType.MODEL_ATTEMPT_RESPONDING, attempt_sequence)
+
+    async def on_attempt_finish(attempt_sequence: int, outcome: dict[str, int | str | None]) -> None:
+        await record(RunEventType.MODEL_ATTEMPT_FINISHED, attempt_sequence, outcome)
+
+    return on_attempt_start, on_first_data, on_attempt_finish
+
+
+async def account_model_response(
+    message: AIMessage,
+    sessions: async_sessionmaker[AsyncSession],
+    run_id: str,
+    lease_token: str,
+    max_total_tokens: int | None,
+) -> None:
+    tokens, _, _ = reported_model_usage(message)
+    token_exceeded = False
+    if tokens is not None:
+        async with sessions.begin() as db:
+            token_exceeded = await record_model_tokens(db, run_id, lease_token, tokens)
+    if tokens is None and max_total_tokens is not None:
+        raise TokenUsageUnavailableError("上游未报告完整 Token 用量")
+    if token_exceeded:
+        raise TokenBudgetExceeded("总 Token 用量已超过上限")
+
+
+def check_model_output(message: AIMessage, model_usage: list[AIMessage]) -> None:
+    model_usage.append(AIMessage(content="", usage_metadata=message.usage_metadata))
+    metadata = message.response_metadata
+    reason = metadata.get("finish_reason") or metadata.get("stop_reason") or metadata.get("stopReason")
+    if isinstance(reason, str) and reason.casefold() in set(ModelOutputLimitReason):
+        raise ModelOutputLimitExceeded("模型输出额度耗尽，请调整智能体单次最大输出 Token")
+
+
+async def invoke_step_model(
+    *,
+    model: BaseChatModel,
+    context: RunContext,
+    sessions: async_sessionmaker[AsyncSession],
+    model_usage: list[AIMessage],
+    prepared: PreparedModelInput,
+    runnable_config: RunnableConfig,
+) -> AIMessage:
+    input_messages: list[BaseMessage] = ([prepared.system_message] if prepared.system_message is not None else []) + list(prepared.messages)
+    bound_model = model.bind_tools(prepared.tools) if prepared.tools else model
+
+    async def invoke() -> AIMessage:
+        return await bound_model.ainvoke(input_messages, config=runnable_config)
+
+    on_start, on_data, on_finish = build_run_attempt_callbacks(sessions, context.run_id, context.lease_token)
+    started = time.perf_counter()
+    model_deadline = asyncio.timeout(context.budgets.model_timeout_seconds)
+    try:
+        async with model_deadline:
+            response = await invoke_with_provider_retry(
+                invoke,
+                sessions,
+                deadline=model_deadline.when(),
+                provider_id=context.provider_id,
+                reported_usage=reported_model_usage,
+                max_retries=context.settings.run.model_retry_max_attempts,
+                retry_delay_seconds=context.settings.run.model_retry_delay_seconds,
+                log_context=f"run_id={context.run_id}",
+                on_attempt_start=on_start,
+                on_first_data=on_data,
+                on_attempt_finish=on_finish,
+            )
+    except TimeoutError as exc:
+        if not model_deadline.expired() and not isinstance(exc, ModelRetryWindowExpired):
+            logger.warning(
+                "模型上游读取超时 run_id={} elapsed_ms={} cause_types={}",
+                context.run_id,
+                round((time.perf_counter() - started) * 1000),
+                _exception_cause_types(exc),
+            )
+            raise ModelProviderTimeout("模型上游读取超时") from exc
+        raise ModelExecutionTimeout("单次模型调用超过时限") from exc
+    except Exception as exc:
+        logger.warning(
+            "模型调用失败 run_id={} elapsed_ms={} error_type={} cause_types={}",
+            context.run_id,
+            round((time.perf_counter() - started) * 1000),
+            type(exc).__name__,
+            _exception_cause_types(exc),
+        )
+        raise
+
+    aliases = {
+        name: target
+        for name, target in context.authorization.tool_aliases.items()
+        if target in context.authorization.allowed_names and name not in context.authorization.allowed_names
+    }
+    if isinstance(response, AIMessage) and response.tool_calls and aliases:
+        normalized = [{**call, "name": aliases.get(call["name"], call["name"])} for call in response.tool_calls]
+        response = response.model_copy(update={"tool_calls": normalized})
+    await account_model_response(response, sessions, context.run_id, context.lease_token, context.budgets.max_total_tokens)
+    check_model_output(response, model_usage)
+    return response
+
+
+class HarnessToolScheduler:
+    def __init__(
+        self,
+        context: RunContext,
+        *,
+        sessions: async_sessionmaker[AsyncSession],
+        tools: list[BaseTool],
+        interrupt_on: dict[str, bool],
+        session_allowed_names: Iterable[str],
+        resuming_call_ids: set[str],
+    ) -> None:
+        self.context = context
+        self.sessions = sessions
+        self.run_id = context.run_id
+        self.lease_token = context.lease_token
+        self.owner_id = context.owner_id
+        self.tool_call_semaphore = asyncio.Semaphore(context.budgets.tool_call_concurrency)
+        self.tool_timeout_seconds = context.budgets.tool_timeout_seconds
+        self.allowed_names = context.authorization.allowed_names
+        self.deferred_tools = dict(context.authorization.deferred_tools)
+        self.tool_specs = dict(context.authorization.tool_specs)
+        self.skill_allowed_tools = dict(context.authorization.skill_allowed_tools)
+        self.managed_tool_names = frozenset(name for name, spec in self.tool_specs.items() if spec.tool_id is not None)
+        self.interrupt_on = dict(interrupt_on)
+        self.session_allowed_names: frozenset[str] = frozenset(session_allowed_names)
+        self.resuming_call_ids = set(resuming_call_ids)
+        self.approved_call_ids: set[str] = set()
+        self.tools_by_name: dict[str, BaseTool] = {item.name: item for item in tools}
+
+    def is_control_tool(self, name: str) -> bool:
+        spec = self.tool_specs.get(name)
+        return bool(spec is not None and spec.control_plane)
+
+    def _state_skill_allowed_tools(self, state: HarnessState) -> set[str] | None:
+        raw = state.get("active_skill_state")
+        if isinstance(raw, dict) and raw.get("run_id") == self.run_id and isinstance(raw.get("allowed_tools"), list):
+            return {name for name in raw["allowed_tools"] if isinstance(name, str)}
+        return None
+
+    async def execute_control_calls(self, state: HarnessState, config: RunnableConfig) -> dict[str, Any]:
+        del config
+        ai_msg = latest_tool_calling_message(state.get("messages", []))
+        if ai_msg is None:
+            return {}
+        calls = [call for call in ai_msg.tool_calls if self.is_control_tool(call["name"])]
+        if not calls:
+            return {}
+        out_messages: list[ToolMessage] = []
+        state_updates: dict[str, Any] = {}
+        active_skill_allowed = self._state_skill_allowed_tools(state)
+        for call in calls:
+            msg = await execute_governed_tool_call(
+                sessions=self.sessions,
+                run_id=self.run_id,
+                owner_id=self.owner_id,
+                lease_token=self.lease_token,
+                settings=self.context.settings,
+                state=state,
+                call=call,
+                tools_by_name=self.tools_by_name,
+                tool_specs=self.tool_specs,
+                allowed_names=self.allowed_names,
+                deferred_tools=self.deferred_tools,
+                managed_tool_names=self.managed_tool_names,
+                active_skill_allowed=active_skill_allowed,
+                session_allowed_names=self.session_allowed_names,
+                approved_call_ids=self.approved_call_ids,
+                tool_call_semaphore=self.tool_call_semaphore,
+                tool_timeout_seconds=self.tool_timeout_seconds,
+                batch_size=len(ai_msg.tool_calls),
+                action_batch_size=0,
+                control_plane=True,
+                task_id=None,
+            )
+            out_messages.append(msg)
+            if msg.status != "error":
+                tool_obj = self.tools_by_name.get(call["name"])
+                spec = self.tool_specs.get(call["name"]) or (get_tool_spec(tool_obj) if tool_obj is not None else None)
+                if spec is not None and spec.extract_control_state is not None:
+                    for key, value in spec.extract_control_state(self.run_id, msg).items():
+                        if key == "mcp_tool_selection":
+                            state_updates[key] = merge_selection(state_updates.get(key), value)
+                        elif key == "activated_skill_name" and isinstance(value, str):
+                            skill_allowed = self.skill_allowed_tools.get(value)
+                            if skill_allowed is not None:
+                                if active_skill_allowed is None:
+                                    active_skill_allowed = set(skill_allowed)
+                                else:
+                                    active_skill_allowed.update(skill_allowed)
+                        else:
+                            state_updates[key] = value
+        state_updates["messages"] = out_messages
+        if active_skill_allowed is not None:
+            state_updates["active_skill_state"] = {"run_id": self.run_id, "allowed_tools": sorted(active_skill_allowed)}
+        return state_updates
+
+    async def execute_action_calls(self, state: HarnessState, config: RunnableConfig) -> dict[str, Any]:
+        del config
+        ai_msg = latest_tool_calling_message(state.get("messages", []))
+        if ai_msg is None:
+            return {}
+        calls = [call for call in ai_msg.tool_calls if not self.is_control_tool(call["name"])]
+        if not calls:
+            return {}
+
+        async with self.sessions() as db:
+            current_run = await db.get(AgentRun, self.run_id)
+            denied_names = await denied_tool_names(db, self.run_id, self.allowed_names)
+            allowed = await allowed_session_tools(db, current_run, settings=self.context.settings.mcp) if current_run else {}
+            self.session_allowed_names = frozenset(allowed)
+
+        approval_calls: list[dict] = []
+        for call in calls:
+            name = call["name"]
+            if call["id"] in self.resuming_call_ids or (
+                self.interrupt_on.get(name)
+                and call["id"] not in self.approved_call_ids
+                and name not in self.session_allowed_names
+                and name not in denied_names
+            ):
+                approval_calls.append(call)
+
+        rejected_ids: set[str] = set()
+        if approval_calls:
+            resume_payload = interrupt(
+                {
+                    "action_requests": [
+                        {"name": call["name"], "args": call.get("args", {})}
+                        for call in approval_calls
+                    ]
+                }
+            )
+            self.resuming_call_ids.clear()
+            decisions = resume_payload.get("decisions", []) if isinstance(resume_payload, dict) else []
+            for call, decision in zip(approval_calls, decisions, strict=False):
+                dec_type = decision.get("type") if isinstance(decision, dict) else str(decision)
+                if dec_type == "approve":
+                    self.approved_call_ids.add(call["id"])
+                else:
+                    rejected_ids.add(call["id"])
+
+        indexed_results: dict[int, ToolMessage] = {}
+        runnable: list[tuple[int, dict[str, Any]]] = []
+        for idx, call in enumerate(calls):
+            if call["id"] in rejected_ids:
+                indexed_results[idx] = ToolMessage(
+                    content="用户已拒绝该操作；该工具未执行，请根据已完成的结果继续或向用户说明。",
+                    tool_call_id=call["id"],
+                    name=call["name"],
+                    status="error",
+                )
+            else:
+                runnable.append((idx, call))
+
+        active_skill_allowed = self._state_skill_allowed_tools(state)
+        current_task_id = active_task_id(state.get("task_list"))
+
+        async def dispatch_one(call: dict[str, Any]) -> ToolMessage:
+            return await execute_governed_tool_call(
+                sessions=self.sessions,
+                run_id=self.run_id,
+                owner_id=self.owner_id,
+                lease_token=self.lease_token,
+                settings=self.context.settings,
+                state=state,
+                call=call,
+                tools_by_name=self.tools_by_name,
+                tool_specs=self.tool_specs,
+                allowed_names=self.allowed_names,
+                deferred_tools=self.deferred_tools,
+                managed_tool_names=self.managed_tool_names,
+                active_skill_allowed=active_skill_allowed,
+                session_allowed_names=self.session_allowed_names,
+                approved_call_ids=self.approved_call_ids,
+                tool_call_semaphore=self.tool_call_semaphore,
+                tool_timeout_seconds=self.tool_timeout_seconds,
+                batch_size=len(ai_msg.tool_calls),
+                action_batch_size=len(calls),
+                control_plane=False,
+                task_id=current_task_id,
+            )
+
+        if len(runnable) == 1:
+            idx, call = runnable[0]
+            indexed_results[idx] = await dispatch_one(call)
+        elif runnable:
+            gathered = await asyncio.gather(*(dispatch_one(call) for _, call in runnable))
+            for (idx, _), outcome in zip(runnable, gathered, strict=True):
+                indexed_results[idx] = outcome
+
+        out_messages = [indexed_results[idx] for idx in range(len(calls))]
+        result: dict[str, Any] = {"messages": out_messages}
+        if has_unfinished_tasks(state.get("task_list")):
+            result["steps_since_task_update"] = int(state.get("steps_since_task_update") or 0) + 1
+        return result
+
+
 class HarnessRuntimeAdapter:
     def __init__(
         self,
@@ -82,7 +600,7 @@ class HarnessRuntimeAdapter:
         tools: Sequence[BaseTool],
         checkpointer: Any,
         sessions: async_sessionmaker[AsyncSession],
-        tool_pipeline: HarnessToolPipeline,
+        tool_scheduler: HarnessToolScheduler,
         model_caller: Callable[[PreparedModelInput, RunnableConfig], Awaitable[AIMessage]],
         deferred_tools: Mapping[str, BaseTool],
         tool_specs: Mapping[str, ToolSpec],
@@ -96,18 +614,34 @@ class HarnessRuntimeAdapter:
         if run_config.context_window is not None:
             model.profile = {**(model.profile or {}), "max_input_tokens": run_config.context_window}
         all_tools = list(tools)
+        static_system_prompt = build_system_prompt(
+            agent_instructions=run_config.system_prompt,
+            tool_names=run_config.tool_names,
+            tool_prompt_fragments=run_config.tool_prompt_fragments,
+            skill_files=skill_files,
+            model_id=run_config.model_id,
+            model_name=run_config.model_name,
+            model_external_id=run_config.model_external_id,
+        )
+        request_input_budget = run_config.request_input_budget()
+        compaction_input_budget = run_config.compaction_input_budget()
+        compaction_trigger_tokens, _ = run_config.compaction_summarization_limits()
 
         async def model_node(state: HarnessState, config: RunnableConfig) -> dict[str, Any]:
             prepared, removals, updated_summary = await prepare_step_context(
                 state,
-                config=run_config,
+                system_prompt_text=static_system_prompt,
+                context_window=run_config.context_window,
+                max_output_tokens=run_config.max_output_tokens,
+                request_input_budget=request_input_budget,
+                compaction_input_budget=compaction_input_budget,
+                compaction_trigger_tokens=compaction_trigger_tokens,
                 sessions=sessions,
                 run_id=run_config.run_id,
                 all_tools=all_tools,
                 deferred_tools=deferred_tools,
                 tool_specs=tool_specs,
                 allowed_names=allowed_names,
-                skill_files=skill_files,
                 summarizer=summarizer,
                 budget_observer=budget_observer,
             )
@@ -124,7 +658,7 @@ class HarnessRuntimeAdapter:
             last = messages[-1]
             if not isinstance(last, AIMessage) or not last.tool_calls:
                 return END
-            if any(call["name"] in CONTROL_PLANE_TOOLS for call in last.tool_calls):
+            if any(tool_scheduler.is_control_tool(call["name"]) for call in last.tool_calls):
                 return "control"
             return "action"
 
@@ -132,14 +666,14 @@ class HarnessRuntimeAdapter:
             ai_msg = latest_tool_calling_message(state.get("messages", []))
             if ai_msg is None:
                 return "model"
-            if any(call["name"] not in CONTROL_PLANE_TOOLS for call in ai_msg.tool_calls):
+            if any(not tool_scheduler.is_control_tool(call["name"]) for call in ai_msg.tool_calls):
                 return "action"
             return "model"
 
         graph = StateGraph(HarnessState)
         graph.add_node("model", model_node)
-        graph.add_node("control", tool_pipeline.execute_control_calls)
-        graph.add_node("action", tool_pipeline.execute_action_calls)
+        graph.add_node("control", tool_scheduler.execute_control_calls)
+        graph.add_node("action", tool_scheduler.execute_action_calls)
         graph.add_edge(START, "model")
         graph.add_conditional_edges("model", route_after_model, {"control": "control", "action": "action", END: END})
         graph.add_conditional_edges("control", route_after_control, {"action": "action", "model": "model"})

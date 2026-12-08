@@ -1,7 +1,7 @@
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import re
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from langchain_core.tools import BaseTool
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -93,6 +93,9 @@ class ToolSourceContext:
     model: ModelCatalog | None = None
     sandbox_manager: Any = None
     settings: AppSettings = field(default_factory=AppSettings)
+    run_tools: Sequence[Any] | None = None
+    run_mcp_tools: Sequence[Any] | None = None
+    skill_files: Mapping[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -119,7 +122,6 @@ class ToolSpec:
     tool_id: int | None = None
     tool_kind: ToolKind | None = None
     record_invocation: bool = False
-    checks_skill_reports: bool = False
     policy_verified: bool = False
     require_active_on_resolve: bool = True
     is_available: Callable[[AsyncSession, AgentRun], Awaitable[bool]] | None = None
@@ -129,7 +131,23 @@ class ToolSpec:
     consumes_tool_budget: bool = True
     uses_execution_slot: bool = True
     control_plane: bool = False
+    exclusive_scope: Literal["turn", "action"] | None = None
     extract_control_state: ControlStateExtractor | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedToolset:
+    tools: list[BaseTool] = field(default_factory=list)
+    tool_specs: dict[str, ToolSpec] = field(default_factory=dict)
+    interrupt_on: dict[str, bool] = field(default_factory=dict)
+    deferred_tools: dict[str, BaseTool] = field(default_factory=dict)
+    aliases: dict[str, str] = field(default_factory=dict)
+    catalog: str = ""
+    skill_files: dict[str, str] = field(default_factory=dict)
+    skill_allowed_tools: dict[str, frozenset[str]] = field(default_factory=dict)
+
+
+ToolResolver = Callable[[AsyncSession, AgentRun], Awaitable[ResolvedToolset | tuple[list[BaseTool], dict[str, bool]]]]
 
 
 class ToolSource(Protocol):

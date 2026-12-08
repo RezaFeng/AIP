@@ -44,7 +44,7 @@ from app.services.runs.lifecycle import (
 from app.services.runs.queries import list_run_model_calls
 from app.services.runs.queries import list_platform_runs
 from app.services.worker.monitor import inspect_worker_status
-from app.services.sessions.runs import build_run_stream, get_authorized_run
+from app.services.runs.streaming.sse import build_run_stream, get_authorized_run
 
 router = APIRouter(prefix="/runs", tags=["runs"])
 
@@ -177,13 +177,10 @@ async def ag_ui_snapshot(
         raise CustomException(status_code=400, custom_code=10006, detail="AG-UI 游标超过快照事件数")
     selected = frames[after : after + limit]
     next_after = selected[-1]["sequence"] if selected else after
-    resources_complete = not run.publish_answer_artifact or bool(
-        await db.scalar(select(Artifact.id).where(Artifact.run_id == run_id, Artifact.publication_key == "final-answer-v1").limit(1)),
-    )
     response = api_response(
         data={
             "run": _run_data(run, latest_seq),
-            "resources_complete": resources_complete,
+            "resources_complete": True,
             "events": selected,
             "next_after": next_after,
             "latest_sequence": projection.sequence,

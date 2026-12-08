@@ -43,7 +43,7 @@ from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import create_run
 from app.services.tools.execution import MCPReadToolError
 from app.services.tools.execution import ToolNotSentError
-from app.services.harness.tool_assembly import make_worker_tool_resolver
+from app.services.tools.assembly import make_worker_tool_resolver
 
 
 def test_run_mcp_session_lease_removed_and_output_schema_persisted(tmp_path: Path) -> None:

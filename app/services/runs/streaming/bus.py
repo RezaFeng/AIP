@@ -392,7 +392,6 @@ class RunEventBuffer:
         flush_interval_ms: int = 50,
         flush_max_chars: int = 1024,
         redis_enabled: bool = False,
-        should_suppress_text: Callable[[AsyncSession], Awaitable[bool]] | None = None,
     ) -> None:
         self._sessions = sessions
         self._run_id = run_id
@@ -400,7 +399,6 @@ class RunEventBuffer:
         self._flush_interval_seconds = flush_interval_ms / 1000.0
         self._flush_max_chars = flush_max_chars
         self._redis_enabled = redis_enabled
-        self._should_suppress_text = should_suppress_text
         self._segment_id = "initial"
         self._anchor_seq = 0
         self._reasoning_ordinal = 0
@@ -412,8 +410,6 @@ class RunEventBuffer:
         self._first_buffered_at: float | None = None
         self._segment_order: list[tuple[str, str]] = []
         self._segment_chunks: dict[tuple[str, str], list[str]] = {}
-        self._suppression_checked = False
-        self._suppress_text = False
 
     def start_segment(self, segment_id: str, *, anchor_seq: int) -> None:
         self._segment_id = segment_id
@@ -449,8 +445,7 @@ class RunEventBuffer:
         await self._append(RunEventType.REASONING_DELTA, content)
 
     async def add_text(self, content: str) -> None:
-        if not self._suppress_text:
-            await self._append(RunEventType.TEXT_DELTA, content)
+        await self._append(RunEventType.TEXT_DELTA, content)
 
     async def _append(self, event_type: str, content: str) -> None:
         if not content:
@@ -465,14 +460,6 @@ class RunEventBuffer:
         if self._buffered_chars >= self._flush_max_chars or time.monotonic() - self._first_buffered_at >= self._flush_interval_seconds:
             await self.flush_live()
 
-    async def _ensure_suppression_checked(self, has_text: bool) -> None:
-        if not has_text or self._should_suppress_text is None or self._suppression_checked:
-            return
-        self._suppression_checked = True
-        async with self._sessions() as db:
-            if await self._should_suppress_text(db):
-                self._suppress_text = True
-
     async def flush_live(self) -> None:
         if not self._pending:
             return
@@ -480,11 +467,6 @@ class RunEventBuffer:
         self._pending = []
         self._buffered_chars = 0
         self._first_buffered_at = None
-        await self._ensure_suppression_checked(any(et == RunEventType.TEXT_DELTA for et, _ in pending))
-        if self._suppress_text:
-            pending = [pair for pair in pending if pair[0] != RunEventType.TEXT_DELTA]
-        if not pending:
-            return
         ts_ms = int(time.time() * 1000)
         stream_key = run_stream_key(self._run_id)
         for event_type, text in pending:

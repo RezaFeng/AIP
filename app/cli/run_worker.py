@@ -49,10 +49,10 @@ if __name__ == "__main__" and not {"-h", "--help"}.intersection(sys.argv[1:]):
 
 from app.db.session import AsyncSessionLocal, close_db
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
-from app.services.artifacts.store import artifact_root, prune_artifacts, publish_pending_answers
+from app.services.artifacts.store import artifact_root, prune_artifacts
 from app.models.run import AgentRun
 from app.services.worker.dispatcher import DatabaseRunQueue, RunQueue, dispatch_next_run, dispatch_run
-from app.services.harness.engine import ToolResolver
+from app.services.tools.registry import ToolResolver
 from app.services.workspace.cleanup import prune_deleted_workspace_data
 from app.services.runs.lifecycle import expire_interrupts, expire_queued_runs, recover_expired_runs
 from app.services.worker.reconciler import reconcile_expired_runs
@@ -64,7 +64,7 @@ from app.services.worker.monitor import (
     stop_worker,
     touch_worker,
 )
-from app.services.harness.tool_assembly import make_worker_tool_resolver
+from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
 from app.services.workspace.hooks import register_workspace_run_hooks
 
@@ -176,23 +176,6 @@ async def _dispatch_runs(
         await asyncio.gather(*running, return_exceptions=True)
 
 
-async def _publish_answers(root: Path, settings: ArtifactStorageSettings | None = None, *, redis_enabled: bool = False) -> None:
-    """发布待交付的最终回答产物。"""
-    published = await publish_pending_answers(AsyncSessionLocal, root, settings=settings, redis_enabled=redis_enabled)
-    if published:
-        logger.info("已发布 {} 个最终回答产物", published)
-
-
-async def _answer_publication_loop(root: Path, idle_seconds: float, settings: ArtifactStorageSettings, *, redis_enabled: bool = False) -> None:
-    """在独立协程补发产物，同一进程只启动一个发布循环。"""
-    while True:
-        try:
-            await _publish_answers(root, settings, redis_enabled=redis_enabled)
-        except Exception as exc:
-            logger.error("最终回答产物补发失败：{}", type(exc).__name__)
-        await asyncio.sleep(idle_seconds)
-
-
 async def run_worker(
     checkpoint_path: Path,
     *,
@@ -280,7 +263,6 @@ async def run_worker(
                     await mcp_pool.sweep()
                     if run is not None:
                         logger.info("运行 {} 结束，状态 {}", run.id, run.state)
-                    await _publish_answers(root, app_settings.artifact, redis_enabled=app_settings.run.redis_enabled)
                     return
                 if dispatch_task is None:
                     dispatch_task = asyncio.create_task(
@@ -290,11 +272,6 @@ async def run_worker(
                             concurrency=config.WORKER_RUN_CONCURRENCY,
                             idle_seconds=idle_seconds,
                             settings=app_settings,
-                        ),
-                    )
-                    background_tasks.append(
-                        asyncio.create_task(
-                            _answer_publication_loop(root, idle_seconds, app_settings.artifact, redis_enabled=app_settings.run.redis_enabled),
                         ),
                     )
                     logger.info("执行器已启动，运行并发上限 {}", config.WORKER_RUN_CONCURRENCY)

@@ -15,7 +15,7 @@ from app.models.mcp import RunMcpTool
 from app.models.run import AgentRun
 from app.models.skill import RunSkill, Skill, SkillScript, SkillVersion
 from app.models.tool import RunTool, ToolInvocation, UserTool
-from app.services.harness.builtin_sources import supports_tools
+from app.services.tools.sources_builtin import supports_tools
 from app.services.mcp.agent_binding import load_run_mcp_tool, load_run_mcp_tools, mcp_model_tool_name
 from app.services.mcp.auth import assemble_headers
 from app.services.mcp.policy import script_tool_callability
@@ -301,7 +301,7 @@ class _UserToolSourceBase:
     call_kind: RunCallKind = RunCallKind.TOOL
 
     async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
-        user_tools = await load_run_tools(db, run.id, run.owner_id, run=run, settings=context.settings.mcp)
+        user_tools = list(context.run_tools) if context.run_tools is not None else await load_run_tools(db, run.id, run.owner_id, run=run, settings=context.settings.mcp)
         selected_pairs = [(definition, version) for definition, version in user_tools if definition.kind == self.tool_kind]
         if not selected_pairs:
             return ()
@@ -490,7 +490,7 @@ class ScriptToolSource(_UserToolSourceBase):
 
 class McpToolSource:
     async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
-        rows = await load_run_mcp_tools(db, run.id, run.owner_id, run=run, settings=context.settings.mcp)
+        rows = list(context.run_mcp_tools) if context.run_mcp_tools is not None else await load_run_mcp_tools(db, run.id, run.owner_id, run=run, settings=context.settings.mcp)
         if not rows:
             return ()
         result: list[ToolSpec] = []

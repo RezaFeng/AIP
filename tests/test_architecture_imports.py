@@ -323,13 +323,13 @@ def test_domain_internal_boundaries() -> None:
     internal_rules = (
         ("mcp", {"app.services.mcp.sdk_adapter", "app.services.mcp.stdio"}),
         ("providers", {"app.services.providers.bedrock_probe", "app.services.providers.probe_retry"}),
-        ("tools", {"app.services.tools.sandbox.bwrap", "app.services.tools.sandbox.opensandbox"}),
         (
-            "harness",
+            "tools",
             {
-                "app.services.harness.model_step",
-                "app.services.harness.tool_step",
-                "app.services.harness.builtin_sources",
+                "app.services.tools.sandbox.bwrap",
+                "app.services.tools.sandbox.opensandbox",
+                "app.services.tools.sources_builtin",
+                "app.services.tools.sources_managed",
             },
         ),
     )
@@ -343,6 +343,23 @@ def test_domain_internal_boundaries() -> None:
                 if owner_domain != allowed_domain and module_name in protected:
                     violations.append(f"{rel}:{lineno} -> {module_name}")
     assert not violations, "发现跨业务域越界导入内部实现模块:\n" + "\n".join(violations)
+
+
+def test_harness_stays_pure_and_decoupled() -> None:
+    harness_dir = APP_ROOT / "services" / "harness"
+    subdirs = [p.name for p in harness_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
+    assert not subdirs, f"app/services/harness/ 禁止子目录: {subdirs}"
+    files = {p.name for p in harness_dir.glob("*.py")}
+    expected = {"__init__.py", "prompts.py", "context.py", "graph.py", "engine.py"}
+    assert files == expected, f"app/services/harness/ 仅允许 4 个内核文件: {files ^ expected}"
+    _assert_no_forbidden_imports(harness_dir, ("app.services.sessions", "app.services.worker"))
+    runs_api = APP_ROOT / "api" / "v1" / "runs.py"
+    runs_hits = [
+        f"app/api/v1/runs.py:{lineno} -> {mod}"
+        for lineno, mod in _imported_modules(runs_api)
+        if mod == "app.services.sessions" or mod.startswith("app.services.sessions.")
+    ]
+    assert not runs_hits, "app/api/v1/runs.py 禁止直接依赖 sessions 域:\n" + "\n".join(runs_hits)
 
 
 def test_foundation_service_domains_never_depend_upward() -> None:

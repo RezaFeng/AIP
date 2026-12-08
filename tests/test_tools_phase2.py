@@ -43,7 +43,7 @@ from app.services.runs.lifecycle import (
 from app.services.runtime.recovery import can_rewind_failed_run
 from app.services.tools.registry import ToolContext
 from app.services.tools.sandbox.provider import SandboxExecResult, SandboxOutputFile
-from app.services.harness.tool_assembly import CodeExecutionToolSource, make_worker_tool_resolver
+from app.services.tools.assembly import CodeExecutionToolSource, make_worker_tool_resolver
 from tests.artifact_fixtures import StaticCodeSandbox
 from tests.test_ag_ui import environment
 from tests.test_run_executor import ScriptedModel

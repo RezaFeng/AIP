@@ -44,12 +44,8 @@ from app.services.workspace.handoff import (
 
 
 def session_files_prompt_fragment(settings: ArtifactStorageSettings | None = None) -> str:
-    max_bytes = (settings if settings is not None else ArtifactStorageSettings()).attachment_context_max_bytes
-    return (
-        "\n文件统一在 /workspace：write/edit/read/list_workspace_file 读写改稿（勿用 sed）；"
-        "publish_workspace_file 发布下载卡片；list/read/delete_session_file 读历史或撤回。"
-        f"附件预算 {max_bytes} 字节。"
-    )
+    del settings
+    return ""
 
 
 async def session_file_run_scope(db: AsyncSession, run: AgentRun):

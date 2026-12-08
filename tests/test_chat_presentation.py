@@ -26,7 +26,7 @@ from app.models.run import AgentRunEvent
 from app.models.base import Base, shanghai_now
 from app.services.providers.model_stream import ReasoningChatOpenAI, public_reasoning_text
 from app.services.runs.queries import load_run_calls
-from app.services.harness.model_step import stream_model_text
+from app.services.harness.graph import stream_model_text
 from app.services.runs.lifecycle import (
     RunConflictError,
     append_reasoning_delta,

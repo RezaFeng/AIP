@@ -23,7 +23,7 @@ import app.services.mcp.tools as mcp_tools
 from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import create_run
 from app.services.runs.queries import load_run_calls
-from app.services.harness.tool_assembly import make_worker_tool_resolver
+from app.services.tools.assembly import make_worker_tool_resolver
 
 SCHEMA = {
     "type": "object",

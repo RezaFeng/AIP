@@ -12,7 +12,7 @@ import "@/styles/skill-workspace.css";
 
 const textPath = (path: string) => /\.(md|txt|py|sh|json|ya?ml|csv)$/i.test(path);
 const errorText = (failure: unknown) => failure instanceof Error ? failure.message : "操作失败，请重试";
-const configExample = JSON.stringify({ templates: { "assets/templates/report.docx": "assets/schemas/report.schema.json" }, scripts: {}, required_tools: [] }, null, 2);
+const configExample = JSON.stringify({ scripts: {}, required_tools: [] }, null, 2);
 function parseAllowedTools(markdown: string): string[] {
   const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(markdown);
   if (!match) return [];
@@ -190,7 +190,7 @@ function SkillEditor({ id }: { id: number }) {
       { key: "files", label: "文件工作区", children: <>
         {editable && <div className="skill-file-toolbar"><Space wrap>
           <Button icon={<FilePlus2 size={16} />} disabled={busy} onClick={() => { setNewPath(uploadDir ? `${uploadDir}/new.md` : "new.md"); setPathDialog("new"); }}>新建文件</Button>
-          <Select aria-label="上传目标目录" value={uploadDir} onChange={setUploadDir} options={[{ value: "", label: "根目录" }, { value: "references", label: "references/" }, { value: "scripts", label: "scripts/" }, { value: "assets/templates", label: "assets/templates/" }, { value: "assets/schemas", label: "assets/schemas/" }, { value: "assets/examples", label: "assets/examples/" }]} />
+          <Select aria-label="上传目标目录" value={uploadDir} onChange={setUploadDir} options={[{ value: "", label: "根目录" }, { value: "references", label: "references/" }, { value: "scripts", label: "scripts/" }, { value: "assets", label: "assets/" }]} />
           <Button icon={<UploadIcon size={16} />} disabled={busy} onClick={() => fileInput.current?.click()}>上传文件</Button>
           <Button disabled={busy} onClick={() => directoryInput.current?.click()}>上传目录</Button>
           <Button disabled={busy} onClick={() => modal.confirm({ title: "用 ZIP 替换整个草稿？", content: "发布版本保持固定，ZIP 将替换当前全部草稿文件。", okText: "选择 ZIP", onOk: () => zipInput.current?.click() })}>导入 ZIP</Button>
@@ -226,19 +226,10 @@ function SkillEditor({ id }: { id: number }) {
         <p>修改设置需与草稿一起发布。公开 Skill 允许其他用户查看、下载和关联当前版本。</p>
       </section> },
       { key: "execution", label: "执行与资源配置", children: <section className="skill-workspace-panel">
-        <h3>模板、脚本与外部工具</h3><p>在 y-point.yaml 声明模板对应的字段 Schema、脚本输入及固定依赖、必需的外部工具。JSON 也是合法的 YAML。</p>
-        {editable && files.some((file) => file.path.startsWith("assets/templates/") && file.path.endsWith(".docx")) && <div className="skill-template-bindings"><h4>产物模板与字段契约</h4><p>每个模板独立关联一个 Schema。模型根据 Skill 正文选用模板。</p>
-          {files.filter((file) => file.path.startsWith("assets/templates/") && file.path.endsWith(".docx")).map((file) => <label className="resource-field" key={file.path}><span>{file.path}</span>
-            <Select aria-label={`${file.path} 字段契约`} allowClear disabled={busy || !report} placeholder="选择 assets/schemas 中的 JSON 文件" value={report?.config.templates?.[file.path]} options={files.filter((item) => item.path.startsWith("assets/schemas/") && item.path.endsWith(".json")).map((item) => ({ value: item.path, label: item.path }))} onChange={(schema: string | undefined) => {
-              if (!report) return; const templates = { ...report.config.templates }; if (schema) templates[file.path] = schema; else delete templates[file.path];
-              const config = { ...report.config, templates }; const value = JSON.stringify(config, null, 2); setConfigText(value); setEdits((current) => ({ ...current, "y-point.yaml": value }));
-              setReport({ ...report, config, valid: false, errors: [], warnings: ["模板关联已修改，请保存配置并校验"] });
-            }} />
-          </label>)}
-        </div>}
+        <h3>脚本与外部工具</h3><p>在 y-point.yaml 声明包内脚本输入与固定依赖，以及必需的外部工具。JSON 也是合法的 YAML。</p>
         {editable ? <><Input.TextArea aria-label="Skill 执行配置" className="skill-config-editor" rows={16} disabled={busy} value={edits["y-point.yaml"] ?? configText} placeholder={configExample} onChange={(event) => { const value = event.target.value; setConfigText(value); setEdits((current) => ({ ...current, "y-point.yaml": value })); setReport(null); }} />
-          <Space wrap><Button disabled={busy} onClick={() => { if (configText) return; setConfigText(configExample); setEdits((current) => ({ ...current, "y-point.yaml": configExample })); }}>填入模板关联示例</Button><Button type="primary" disabled={busy} onClick={() => void perform(async () => { await validate(); })}>保存配置并校验</Button></Space></> : <p>请在文件工作区查看 y-point.yaml。</p>}
-        <div className="skill-contracts">{Object.entries(report?.config.templates || {}).map(([template, schema]) => <div key={template}><Tag color="purple">模板</Tag><Button type="link" onClick={() => { setPath(template); setTab("files"); }}>{template}</Button><span>字段契约：{schema}</span></div>)}
+          <Space wrap><Button disabled={busy} onClick={() => { if (configText) return; setConfigText(configExample); setEdits((current) => ({ ...current, "y-point.yaml": configExample })); }}>填入配置示例</Button><Button type="primary" disabled={busy} onClick={() => void perform(async () => { await validate(); })}>保存配置并校验</Button></Space></> : <p>请在文件工作区查看 y-point.yaml。</p>}
+        <div className="skill-contracts">
           {(report?.config.required_tools || []).map((name) => <Tag key={name} color="blue">必需工具：{name}</Tag>)}
           {allowedTools.map((name) => <Tag key={`allowed:${name}`} color="geekblue">allowed-tools：{name}</Tag>)}</div>
         <Alert type="info" showIcon message="外部工具需在 Agent 中显式关联" description="支持 SKILL.md 的 allowed-tools 声明与脚本包内受控执行；脚本只读挂载此包、默认无网络，执行能力与批准规则复用 Tool。" />

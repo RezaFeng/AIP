@@ -1,7 +1,8 @@
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from app.services.harness.context import RuntimeRunConfig, build_system_prompt
-from app.services.harness.budget import estimate_context_budget
+from app.services.harness.context import estimate_context_budget
+from app.services.harness.graph import RuntimeRunConfig
+from app.services.harness.prompts import build_system_prompt
 
 
 def test_build_system_prompt_keeps_static_prefix_invariant() -> None:
@@ -27,8 +28,22 @@ def test_build_system_prompt_keeps_static_prefix_invariant() -> None:
         model_external_id="claude-sonnet",
         tool_prompt_fragments=("规则A。", "规则B。"),
     )
-    prompt_a = build_system_prompt(base)
-    prompt_b = build_system_prompt(second)
+    prompt_a = build_system_prompt(
+        agent_instructions=base.system_prompt,
+        tool_names=base.tool_names,
+        tool_prompt_fragments=base.tool_prompt_fragments,
+        model_id=base.model_id,
+        model_name=base.model_name,
+        model_external_id=base.model_external_id,
+    )
+    prompt_b = build_system_prompt(
+        agent_instructions=second.system_prompt,
+        tool_names=second.tool_names,
+        tool_prompt_fragments=second.tool_prompt_fragments,
+        model_id=second.model_id,
+        model_name=second.model_name,
+        model_external_id=second.model_external_id,
+    )
     assert prompt_a == prompt_b
     assert "你是企业财务助手。" in prompt_a
     assert "规则A。" in prompt_a

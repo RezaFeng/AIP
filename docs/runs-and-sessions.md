@@ -16,7 +16,7 @@ Worker 从业务库领取排队 Run，并在有效租约内调用 DeepAgents。�
 
 运行时将已登记的部署窗口传入模型 profile，完整请求预算同时包含消息、系统指令、实际开放的工具契约和预留输出；最大输出留空时仍按窗口的四分之一预留生成空间，并提前摘要，不修改 SDK 的空输出参数；中文正文及工具参数使用更保守的 Token 估算，费用和累计用量仍以上游报告为准。摘要检查只计入已授权的平台工具及精简的文本读取契约，避免未开放的默认工具消耗预算。估算仍不能代替供应商的实际分词结果。
 
-自动摘要转存到当前线程 `/conversation_history/` 的原文可通过授权 `read_file` 分段取回。历史文件中的长行按每 512 字符软换行，每页完整响应最多 8192 字符；`offset` 为软换行视图中的零基行号，按响应的 `next_offset` 继续，见到 `EOF` 才表示本次快照已读完。首次读取固定本轮文件快照，避免后续摘要追加读取记录使分页不断增长；原历史文件保持原文，Skill 文件继续使用原有读取规则。这是摘要历史的容量保护，不等同于上传文档逐页审查的覆盖证明。
+长对话上下文裁剪采用两级策略（见 [context.py](../app/services/harness/context.py)）：第一级对较早超长工具输出与长参数进行零模型调用观测遮蔽（完整结果可通过 `read_tool_result` 或 `read_session_file` 分页回读），第二级采用两段式 `<analysis>` + `<summary>` 压缩早期对话前缀并经 `<compacted_history_summary>` 注入消息层，保持静态系统提示词前缀不变。
 
 模板选择以本轮固定 Skill 版本为准。`template_name` 省略、`null`、空字符串或纯空白均视为未指定；唯一模板时直接选用，多模板时必须明确指定。名称无效、不存在或同名歧义时返回 `invalid_tool_arguments` 和当前固定版本的 `allowed_templates`，由模型修正后重新调用；不猜测模板，不回退到其他版本，也不访问名称指定的宿主路径。没有模板、权限失效、文件缺失或完整性错误仍按真实故障处理。
 
@@ -24,18 +24,16 @@ Worker 从业务库领取排队 Run，并在有效租约内调用 DeepAgents。�
 
 模板渲染的 `report_data` 必须符合固定版本字段契约。字段不符时工具以错误状态返回 `invalid_tool_arguments`、字段路径、校验规则及可用/必填字段，最多反馈前 20 个字段校验问题，不包含报告字段值；模型可在本轮预算内修正后重新调用，验证失败不会生成文件。权限、模板完整性及存储故障继续中止执行，不将这类故障作为字段修正处理。
 
-摘要或普通模型调用失败时，公开消息不追加成功的助手回答，已发生的模型调用仍计入预算。失败、超时或取消前最后一次模型片段中已发布的 `text_delta` 会由AG-UI 公开历史的 `messageDetails` 汇总为 `partial_content`，较早的中间说明保留在处理过程内，连同 `run_state/failure_code` 在原用户消息上返回；页面单独显示未完成内容、可折叠失败原因和复制操作，流式转终态、刷新及后续新轮次均保留。失败和超时轮次的未完成正文只用于展示；主动取消轮次另按下文“主动取消后的继续对话”重建有界文字上下文。不把工具参数、内部摘要、未公开片段或私有检查点转成正文。没有已公开正文的历史不能补造。下一轮只在能证明检查点归属和工具副作用安全时继续：无工具调用、已授权 Skill 文件读取、`list_session_files` 只读文件列表、具有明确结束事件的历史文件 `read_file`、统一会话文件 `read_session_file`，以及固定版本声明为只读且调用结束事件与审计完整一致的用户 Tool 适用受控恢复。报告工具失败且该轮没有生成任何产物时，可一并放弃该失败调用；无法证明时返回 `checkpoint_mismatch`。首轮空起点与历史检查点的分支规则见“失败轮次后的继续对话”，会话 ID、历史消息和原失败状态保留，失败输入不自动带入新轮。
+摘要或普通模型调用失败时，公开消息不追加成功的助手回答，已发生的模型调用仍计入预算。失败、超时或取消前最后一次模型片段中已发布的 `text_delta` 会由 AG-UI 公开历史的 `messageDetails` 汇总为 `partial_content`，较早的中间说明保留在处理过程内，连同 `run_state/failure_code` 在原用户消息上返回；页面单独显示未完成内容、可折叠失败原因和复制操作，流式转终态、刷新及后续新轮次均保留。未产出工具步骤、任务清单或公开正文的纯预响应失败/超时轮次会在下一轮自动回退至 `committed_checkpoint_id`（不污染检查点磁带）；已产生中间工具步骤、任务清单或用户主动取消的轮次由 `build_tape_healing_updates`（[context.py](../app/services/harness/context.py)）对悬空工具调用补齐错误 `ToolMessage` 与状态收尾 `AIMessage` 后原地自愈续跑。
 
-内部领域事件 `tool_started`、`tool_completed`、`tool_failed` 保存关联 ID、授权名称、固定技能阶段及受控公开摘要，经 AG-UI 适配器投影为工具跨度、脱敏结果与执行活动，不把原始参数、结果、异常正文或文件内容塞进 SSE。具备工具能力的模型可自行调用生成工具，无需前端传 `publish_answer_artifact`；生成文件先暂存，Run 完成时与助手消息一同发布并写入 `artifact_published`。中断（`tool_approval` 与 `user_question`）通过 `GET /api/v1/runs/{run_id}/interrupt` 读取公开结构 `InterruptOut`，决定通过 `POST /api/v1/agents/{agent_id}/ag-ui` 的 `resume`（或工作区 `/interrupt`）提交，统一由 `app/services/runs/interrupts.py` 分发策略处理。可用会话放行范围以服务端返回的 `allowed_scopes` 为准，详见[MCP 审批与会话放行](tools.md#对话内放行与撤销)。产物也可用 `GET /api/v1/artifacts?run_id={run_id}` 查询，下载仍走授权文件接口。
+内部领域事件 `tool_started`、`tool_completed`、`tool_failed` 保存关联 ID、授权名称、固定技能阶段及受控公开摘要，经 AG-UI 适配器投影为工具跨度、脱敏结果与执行活动，不把原始参数、结果、异常正文或文件内容塞进 SSE。具备工具能力的模型可自行调用生成工具，生成文件先暂存，Run 完成时与助手消息一同发布并写入 `artifact_published`。中断（`tool_approval` 与 `user_question`）通过 `GET /api/v1/runs/{run_id}/interrupt` 读取公开结构 `InterruptOut`，决定通过 `POST /api/v1/agents/{agent_id}/ag-ui` 的 `resume`（或工作区 `/interrupt`）提交，统一由 `app/services/runs/interrupts.py` 分发策略处理。可用会话放行范围以服务端返回的 `allowed_scopes` 为准，详见[MCP 审批与会话放行](tools.md#对话内放行与撤销)。产物也可用 `GET /api/v1/artifacts?run_id={run_id}` 查询，下载仍走授权文件接口。
 
 具备已验证工具能力的模型可调用 `list_session_files` 查看本会话及当前授权工作区交接范围的可用文件，再用 `read_session_file(artifact_id, offset=0, max_chars=8000)` 分页读取历史上传附件或已生成产物正文（实现见 [session_files.py](../app/services/tools/builtin/session_files.py)）。读取 ID 不属于当前作用域时返回 `status=error`、`error=generated_artifact_unavailable` 的可修正提示，拒绝读取不登记产物来源。读取时再次核对当前 Run 租约、用户、会话、可见性、状态、期限、大小和 SHA-256。工具结果属于模型内部上下文，不写入公开消息或 SSE，但可能保留在检查点中；删除源文件不会自动清除已有检查点内容。
 
 | 模型生成工具 | 产物格式 | 实现与边界 |
 | --- | --- | --- |
 | `execute_python` | `.txt`、`.md`、`.html`、`.json`、`.csv`、`.png`、`.jpg`、`.docx`、`.xlsx`、`.pptx`、`.pdf` 等平台支持格式 | 见 [code_execution.py](../app/services/tools/builtin/code_execution.py) 与 [sessions.py](../app/services/tools/sandbox/sessions.py)；由 `CODE_SANDBOX_ENABLED`、`AgentRun.agent_builtin_capabilities`（`BuiltinCapability.CODE_EXECUTION`）与模型工具能力门控，自动只读挂载 `/input/` 并采集 `/output/`（同名 `PENDING` 原位覆盖），内置常用数据科学、办公套件与公文中文字体，PPT/PPTX 需求仍须交付真实 `.pptx`（见 [PowerPoint 支持](artifacts.md#对话中的-powerpoint-演示文稿)）。 |
-| `render_skill_document` | `.docx` | 按本轮固定 Skill 版本的模板及独立字段契约渲染；有多个模板时必须指定 `template_name`。适用流程、模板发布和版本规则见[对话附件与 Skill 固定模板产物](skills.md#对话附件与-skill-固定模板产物)。 |
-
-生成产物单文件最多 10 MiB、每轮不设人工数量上限；HTML 下载使用附件方式，不作为站内可信页面执行。模型可在运行期通过 `publish_workspace_file`、`execute_python`、`execute_bash` 或 `render_skill_document` 暂存产物，同轮内的 `list_session_files`、`read_session_file` 及 `/input/` 挂载均可见，运行正常完成时统一发布为 `READY` 可下载产物，且不再阻塞实时文字流式输出。前端仅在助手消息的 `artifacts` 非空时展示产物，并以授权下载接口确认当前可用性。详见 [Agent Harness 与多 Agent 运行时规范](agent-harness-spec-261208.md)。
+生成产物单文件最多 10 MiB、每轮不设人工数量上限；HTML 下载使用附件方式，不作为站内可信页面执行。模型可在运行期通过 `publish_workspace_file`、`execute_python` 或 `execute_bash` 暂存产物，同轮内的 `list_session_files`、`read_session_file` 及 `/input/` 挂载均可见，运行正常完成时统一发布为 `READY` 可下载产物，且不再阻塞实时文字流式输出。前端仅在助手消息的 `artifacts` 非空时展示产物，并以授权下载接口确认当前可用性。详见 [Agent Harness 与多 Agent 运行时规范](agent-harness-spec-261208.md)。
 
 ### 会话内模型切换
 
@@ -62,7 +60,7 @@ Agent 的 `default_model_id` 只决定新会话的初始模型；`yp_agent_sessi
 
 会话有排队、执行、等待审批或取消中的 Run 时禁止切换；归档会话和停用 Agent 同样不可切换。服务端复核使用者对 Agent 的访问权、会话所有权、模型及供应商状态、文本能力与上下文窗口；配置了 Tool、MCP 或 Skill 时还要求已验证工具调用能力。当前模型失效时明确报错，用户可选择其他可用模型，不自动回退到 Agent 默认模型。本轮附件仍按目标模型的视觉能力及既有格式、大小规则校验。
 
-显式切换到不同模型时，业务事务更新会话模型、版本和执行线程，保留会话 ID、历史消息、旧 Run 与检查点。新线程首次运行时，`session_models.handoff_messages()` 从同一用户、Agent 和会话中读取本轮之前已完成的可见文字消息，以及取消轮次的原提问、已公开正文和中断标记，转换为普通用户/助手文字消息，再交给运行时。迁移最多携带最近 100 个成功或取消轮次、262144 个字符，按整轮从最近向前保留；取消轮次的过长正文可在保留原提问与中断说明的前提下明确截断；超过容量时向模型加入省略说明，后续仍受目标模型窗口、摘要和预算限制，不能保证保留全部早期细节。
+显式切换到不同模型时，业务事务更新会话模型与版本，保持同一 `thread_id` 检查点磁带（见 [lifecycle.py](../app/services/sessions/lifecycle.py) 与 [model_policy.py](../app/services/sessions/model_policy.py)）。后续轮次直接读取该单一检查点磁带，发送模型请求前由 `sanitize_messages_for_model`（[context.py](../app/services/harness/context.py)）剥离上一供应商的私有思考块与元数据，在保留完整历史与已执行工具上下文的前提下无缝跨供应商续聊；创建分支会话时由 `seed_branch_checkpoint`（[branches.py](../app/services/sessions/branches.py)）在建分支事务中直接将父线程历史预灌注到新线程检查点。
 
 每轮构建运行时时，系统提示都会补入当前 Run 模型的 ID、目录名称和上游 `external_id`，并提示模型不要沿用历史助手的自我介绍。该提示同样作用于已经切换过的现有线程，保留 Agent 的业务角色和原有消息。目录名称表示平台接入配置，不能作为底层训练身份的独立认证；模型回答“我是谁”也不能证明路由。核对切换是否生效，应关联 `yp_agent_run.model_id`、`yp_model_call_record` 中同一 `run_id` 的 `provider_id/external_id`，必要时核对检查点响应元数据或供应商日志。
 
@@ -143,7 +141,7 @@ Agent 所有者调用 `POST /api/v1/agents/{agent_id}/shares` 并传 `{"user_id"
 | 登录 | `POST /api/v1/auth/login`；取 `data.access_token`。 | 更新用户最近登录时间，创建登录会话和审计记录；后续请求核对用户与会话。 |
 | 创建 Agent | `POST /api/v1/agents`，例如 `{"name":"需求助手","default_model_id":1,"system_prompt":"请简洁回答"}`；取 `agent_id`。 | 校验默认模型，创建 `yp_agent_config`，记录所有者、配置、`enabled` 和从 1 开始的版本；写审计。 |
 | 创建会话 | `POST /api/v1/agents/{agent_id}/sessions`，例如 `{"title":"需求讨论"}`；取 `session_id`。 | 创建 `yp_agent_session`，保存所有者、Agent 与唯一的当前 `thread_id`，初始未归档、版本 1。不同会话使用不同检查点线程。 |
-| 提交本轮 | `POST /api/v1/agents/{agent_id}/ag-ui`，携带 `forwardedProps.expected_session_version`、新消息 ID、`threadId/runId` 及附件等选项，仅提交本条用户消息；省略版本或传 `null` 时兼容完整历史提交；直接消费返回的 SSE。格式详见 [AG-UI 契约](ag-ui.md)。 | 同一事务递增会话版本、创建业务 Run、用户消息和调度事件；网络重试固定完整输入与协议身份。`publish_answer_artifact` 只控制额外的 `answer.txt` 导出，文件生成仍由任务和授权工具决定。 |
+| 提交本轮 | `POST /api/v1/agents/{agent_id}/ag-ui`，携带 `forwardedProps.expected_session_version`、新消息 ID、`threadId/runId` 及附件等选项，仅提交本条用户消息；省略版本或传 `null` 时兼容完整历史提交；直接消费返回的 SSE。格式详见 [AG-UI 契约](ag-ui.md)。 | 同一事务递增会话版本、创建业务 Run、用户消息和调度事件；网络重试固定完整输入与协议身份。 |
 | 执行与完成 | 直接消费 AG-UI POST 流；通过 `GET /api/v1/agents/{agent_id}/ag-ui/threads/{session_id}` 同步最终消息及交付信息，`GET /api/v1/runs/{run_id}` 用于核对业务状态。 | Worker 领取后写 `running` 事件，读取私有检查点；完成时最终助手消息、运行内产物、`completed` 状态、检查点引用与交付屏障同事务提交，适配器据此输出协议终态。 |
 | 继续对话 | 使用最新会话版本与具有新 ID 的用户消息，以新的协议 `runId` POST 到同一 Agent 的 AG-UI 入口；完整历史模式须先同步公开历史再追加新消息；`threadId` 保持业务会话 ID。 | 新业务 Run 的源事件序号从 1 开始，通常沿用会话当前检查点线程；受控恢复可切换执行线程，但业务会话 ID 不变。上一轮未终结时拒绝新提交。 |
 
@@ -159,7 +157,7 @@ Agent 所有者调用 `POST /api/v1/agents/{agent_id}/shares` 并传 `{"user_id"
 
 已有成功回答的会话在后续 Run 失败、取消或超时后，可以使用新的协议 `runId` 和用户消息 ID 提交下一轮。若最新检查点属于同一用户、Agent、会话和线程中已终结的轮次，且其全部工具调用满足下述只读安全条件，worker 会从更早的已确认检查点分支继续。此前已完成的对话上下文和产物保留，失败轮次不会自动重放，旧 Run、事件与检查点保留用于核对。
 
-首轮失败后也可以继续同一会话：失败轮次没有工具调用，或仅调用已授权 Skill 文件、只读文件列表、会话文件回读或固定版本声明为只读的用户 Tool 时，新请求可从空起点或最近已确认的检查点分支。Skill 读取与 `list_session_files` 沿用只读开始事件恢复边界；历史 `read_file`、`read_session_file` 必须有完整且匹配的开始/成功或失败结束事件，无结束记录不放行（详见 [engine.py](../app/services/harness/engine.py) 与 [context.py](../app/services/harness/context.py)）。产物 ID 不可用的错误 ToolMessage 可由模型同轮纠正；后续供应商超时仍独立记录 `provider_timeout`，不会因此永久阻断下一轮。用户 Tool 必须有完整且相互一致的开始/结束事件、固定版本摘要和执行审计，外部写工具、未知执行结果、缺失或矛盾审计均不放行。该轮 `render_skill_document` 仅收到明确失败事件且没有任何生成产物记录时，可与这些只读调用一并安全放弃。恢复不继承失败输入、内部补救提示或待执行工具，不重放已执行脚本，不修改原检查点或历史 Run。历史产物补救检查点的 `run_id:retry` 元数据仍追溯原 Run，并核对所有者、Agent、会话、线程及时间顺序。每次重新发送使用新的协议 `runId`、用户消息 ID 和当前会话版本；首轮任务未完成时，继续执行该任务需重新发送原任务内容。
+首轮失败后也可以在同一 `thread_id` 继续会话：若失败轮次未调用工具且未产生任务清单或已公开正文，下一轮由 `reconcile_checkpoint`（[engine.py](../app/services/harness/engine.py)）自动回退至 `committed_checkpoint_id`（或首轮空起点）干净重试；若已产生工具步骤、待发布产物或用户主动取消，则经 `build_tape_healing_updates`（[context.py](../app/services/harness/context.py)）闭合尾部悬空调用并保留已验证现场后继续执行。每次重新发送使用新的协议 `runId`、用户消息 ID 和当前会话版本。
 
 供应商连接的 `timeout_seconds` 控制 SDK 请求等待，Agent 的 `model_timeout_seconds` 为正整数时控制单次模型调用时限，留空时不设置平台倒计时且 Worker 不补默认值；普通生成、重试和历史摘要使用同一规则。整轮不再设置总倒计时，供应商与上游服务的限制仍生效。OpenAI/Anthropic SDK、HTTPX 及模型 SDK 流式数据块等待超时归为 `timed_out/provider_timeout`，仅平台单次计时实际到期时归为 `timed_out/model_execution_timeout`，历史整轮超时或内部调用方显式时限保护保留 `timed_out/execution_timeout`，工具执行超时为 `timed_out/tool_execution_timeout`，图步数耗尽为 `failed/graph_step_limit_exceeded`；Run、状态事件与调用记录同步保存原因，页面展示可操作的提示。工具执行异常为 `failed/tool_error`，可展开失败调用查看工具原因码；只读 MCP 的错误结果可反馈给模型修正，单次工具失败不一定导致整轮失败。供应商明确返回 404、401、403 时分别保存 `failed/model_not_found`、`failed/model_authentication`、`failed/model_access_denied`，调用记录同时保存 HTTP 状态；AG-UI 错误和页面提示说明模型部署、接口或凭据授权的修复路径，并将该模型标为暂不可用。管理员修复后测试文本调用，成功解除阻断；重新创建 Agent 或会话不能修复这类访问问题。其他模型错误仍为 `failed/model_error`，不向响应暴露原始 SDK 异常、请求头或凭据。连续失败时先查上游响应、供应商超时和 Agent 预算；失败后新一轮使用新的协议 `runId` 和用户消息 ID；保持原输入及旧协议身份重试只会返回原失败 Run，不会重新执行。平台不会为超时自动切换模型或重放工具。
 
@@ -186,7 +184,7 @@ Agent 所有者调用 `POST /api/v1/agents/{agent_id}/shares` 并传 `{"user_id"
 | 发送与审批 | 统一使用 AG-UI POST，并直接消费该响应的标准 SSE；新消息输入追加一条 user 消息，审批使用新 runId 和 resume。 | 业务事务与 Worker 不依赖连接存活；断流不取消运行，重新观察不创建新 Run。 |
 | 刷新、切换会话 | 读取会话列表、会话运行列表与 `GET /api/v1/agents/{agent_id}/ag-ui/threads/{session_id}`；有未结束运行时恢复观察。 | 标准历史不使用旧消息 ID 分页；`messageDetails` 按协议消息 ID 关联文件、模型和交付信息，不作为另一套正文历史。 |
 | 追平事件 | `GET /api/v1/runs/{run_id}/ag-ui/snapshot?after=<wire_sequence>&limit=200` 返回 `run`、标准事件封套、`through`、`latest_sequence`、`next_after`、`has_more`。后续页携带同一 `through`，追平后订阅 `/stream?after=<next_after>`。 | 单页最多 500 条；`through` 固定源事件上界，游标是协议线序号，不能与内部源事件序号混用。其他 Run 的 `Last-Event-ID` 或超前游标返回 400。 |
-| 终态展示 | 收到 `completed`、`failed`、`cancelled`、`timed_out` 后停止加载；完成时读取公开协议历史与交付元数据，失败时展示 `failure_code`。未启用回答导出时可关闭 `EventSource`。 | 文本增量只是预览，失败时可能没有最终助手消息。模型调用生成工具时，文件与 `completed` 同事务发布，完成后的助手消息直接携带 `artifacts`；前端按其中 `artifact_id` 下载。若 `publish_answer_artifact=true`，worker 还会异步发布 `answer.txt`，可继续等待其 `y-point.resource` 后重读消息。文件删除后历史引用保留且 `available=false`，下载返回 404。 |
+| 终态展示 | 收到 `completed`、`failed`、`cancelled`、`timed_out` 后停止加载；完成时读取公开协议历史与交付元数据，失败时展示 `failure_code` 后即可关闭 `EventSource`。 | 文本增量只是预览，失败时可能没有最终助手消息。模型调用生成工具时，文件与 `completed` 同事务发布，完成后的助手消息直接携带 `artifacts`；前端按其中 `artifact_id` 下载。文件删除后历史引用保留且 `available=false`，下载返回 404。 |
 
 会话页在提交后直接消费 AG-UI POST 流，刷新、断线或查看历史过程时读取快照并按协议线序号续接。活动 Run 同时通过详情接口刷新诊断。收到终态后从公开历史同步最终正文及交付元数据。启用 Token/成本预算或明确要求交付文件的 Run 会暂缓公开文本，直到用量或产物验证通过。
 

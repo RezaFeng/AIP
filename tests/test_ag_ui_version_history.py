@@ -19,7 +19,7 @@ from app.models.run import AgentRun
 from app.models.run import AgentRunMessage
 from app.models.run import AgentRunPublicHistory
 from app.models.session import AgentSession
-import app.services.sessions.ag_ui_history as history
+import app.services.sessions.history as history
 from app.services.runs.interrupts import persist_interrupt, resolve_interrupt
 from app.services.runs.lifecycle import (
     append_text_delta,

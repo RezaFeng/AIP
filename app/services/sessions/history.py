@@ -6,15 +6,25 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.custom_exception import CustomException
 from app.core.enums.common import MessageRole
 from app.core.enums.run import AgUiConflictReason, SessionSubmissionReason
+from app.core.settings import McpSettings
+from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunEventSequence, AgentRunMessage, AgentRunPublicHistory
+from app.models.session import AgentSession
+from app.schemas.agent_session import SessionMessageOut
+from app.services.artifacts.message_attachments import load_message_artifacts, load_message_attachments
+from app.services.runs.approval import session_policy_output
+from app.services.runs.lifecycle import TERMINAL_STATES
+from app.services.runs.queries import load_run_calls, load_run_presentation
 from app.services.runs.streaming.ag_ui import (
     PUBLIC_HISTORY_PROJECTION_VERSION,
     cache_public_history_messages,
     load_projection,
     projection_messages,
 )
-from app.services.runs.lifecycle import TERMINAL_STATES
-from app.services.sessions.models import inherited_messages
+
+
+async def inherited_messages(db: AsyncSession, session_id: str, owner_id: int) -> list[dict]:
+    return await db.scalar(select(AgentSession.branch_messages).where(AgentSession.id == session_id, AgentSession.owner_id == owner_id)) or []
 
 
 async def public_history(
@@ -95,3 +105,66 @@ def protocol_conflict(message: str, *, reason: AgUiConflictReason | SessionSubmi
             "reason": reason,
         },
     )
+
+
+async def load_session_message_details(db: AsyncSession, agent_id: int, session_id: str, owner_id: int) -> dict:
+    statement = (
+        select(AgentRunMessage)
+        .join(AgentRun, AgentRun.id == AgentRunMessage.run_id)
+        .where(
+            AgentRun.owner_id == owner_id,
+            AgentRun.agent_id == agent_id,
+            AgentRun.session_id == session_id,
+            AgentRunMessage.owner_id == owner_id,
+        )
+        .order_by(AgentRunMessage.id)
+    )
+    messages = (await db.scalars(statement)).all()
+    by_message = await load_message_attachments(db, owner_id, [item.id for item in messages])
+    by_artifact = await load_message_artifacts(db, owner_id, messages)
+    calls = await load_run_calls(db, owner_id, list({item.run_id for item in messages}))
+    presentation = await load_run_presentation(db, owner_id, list({item.run_id for item in messages}))
+    model_rows = await db.execute(
+        select(AgentRun.id, AgentRun.model_id, AgentRun.task_list, ModelCatalog.display_name, ProviderConnection.name)
+        .outerjoin(ModelCatalog, ModelCatalog.id == AgentRun.model_id)
+        .outerjoin(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
+        .where(AgentRun.id.in_({item.run_id for item in messages})),
+    )
+    model_labels = {row.id: row for row in model_rows}
+    result = {}
+    for item in messages:
+        data = SessionMessageOut.model_validate(item).model_dump(mode="json")
+        label = model_labels.get(item.run_id)
+        data["model_id"] = label.model_id if label else None
+        data["model_name"] = label.display_name if label else None
+        data["provider_name"] = label.name if label else None
+        data["task_list"] = label.task_list if label else None
+        data["attachments"] = by_message.get(item.id, [])
+        data["artifacts"] = by_artifact.get(item.id, [])
+        data["calls"] = [call.model_dump(mode="json") for call in calls.get(item.run_id, [])]
+        data.update(presentation.get(item.run_id, {}))
+        data.pop("content")
+        data.pop("role")
+        result[item.ag_ui_message_id or str(item.id)] = data
+    return result
+
+
+async def load_ag_ui_thread_history(
+    db: AsyncSession,
+    agent_id: int,
+    session: AgentSession,
+    owner_id: int,
+    *,
+    mcp_settings: McpSettings | None = None,
+) -> dict:
+    prefix = await inherited_messages(db, session.id, owner_id) if session.source_run_id else []
+    data = {
+        "inheritedMessageCount": len(prefix),
+        "threadId": session.id,
+        "version": session.version,
+        "approvalPolicy": session_policy_output(session, settings=mcp_settings),
+        "messages": await public_history(db, session.id, owner_id, prefix=prefix),
+        "messageDetails": await load_session_message_details(db, agent_id, session.id, owner_id),
+    }
+    await db.commit()
+    return data

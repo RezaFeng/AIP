@@ -95,7 +95,7 @@ sequenceDiagram
 | 缓存与安装 | `script_runner.py`：`initial_environment_fields`、`environment_output` | 按受控镜像标识与版本记录复用已验证的脚本运行环境，不再在业务容器内动态安装依赖。 |
 | 试运行验证 | `tools.py`：`test_tool`；`script_runner.py`：`require_script_environment` | 仅创建者可调用，先按 JSON Schema 校验参数，再确认环境状态与固定镜像标识；执行成功后重新确认版本未变化，才写验证状态、启用状态和审计。 |
 | 沙箱与响应 | [script_runner.py](../app/services/tools/sandbox/script_runner.py)：`run_script` | 通过统一 `SandboxProvider` 在独立沙箱中执行脚本；经标准输入传 JSON，检查退出码及标准输出 JSON，再返回序列化的结果字符串。 |
-| 正式对话 | [tool_assembly.py](../app/services/harness/tool_assembly.py)：`make_worker_tool_resolver`；[tool_step.py](../app/services/harness/tool_step.py)：`HarnessToolPipeline` | 模型触发 Tool 后，按实际对话用户复核 Run、租约、版本和权限，验证参数与环境，再复用 `run_script`；结果进入模型上下文，调用过程写脱敏事件和审计。 |
+| 正式对话 | [assembly.py](../app/services/tools/assembly.py)：`make_worker_tool_resolver`；[call_runner.py](../app/services/tools/call_runner.py)：`execute_governed_tool_call` | 模型触发 Tool 后，按实际对话用户复核 Run、租约、版本和权限，验证参数与环境，再复用 `run_script`；结果进入模型上下文，调用过程写脱敏事件和审计。 |
 
 依赖环境由固定基础镜像中的 Python 解释器和独立安装目录组成。准备时，`pip download --only-binary=:all:` 获取直接及传递依赖，生成精确版本和 wheel 哈希锁；另一个禁网容器使用 `pip install --no-index --no-deps --ignore-installed --require-hashes --no-compile --target=/site` 安装。已安装文件发布到 `SCRIPT_DEPENDENCY_STORAGE_DIR/<environment_key>/`，版本记录保存依赖锁、镜像 ID 和文件清单。宽泛约束也会复用已有锁定缓存，需要不同版本时应修改约束；新版本不会覆盖旧版环境。
 
@@ -220,7 +220,7 @@ uv run python -m scripts.benchmark_script_sandbox --concurrency 8 --waves 3 --us
 
 ### 只读工具统一结果缓存与执行指标
 
-系统通过 `ToolSpec.cache_policy`（`ToolCachePolicy`，见 [registry.py](../app/services/tools/registry.py)）与统一执行中间件流水线（[result_cache.py](../app/services/tools/result_cache.py)、[execution.py](../app/services/tools/execution.py)、[tool_step.py](../app/services/harness/tool_step.py)）为所有 `ToolEffect.READ` 用户工具（独立脚本、Skill 绑定脚本及只读 MCP 工具）提供可选的短期 Redis 密文结果缓存与全量脱敏执行指标，写工具自动排除。
+系统通过 `ToolSpec.cache_policy`（`ToolCachePolicy`，见 [registry.py](../app/services/tools/registry.py)）与统一执行中间件流水线（[result_cache.py](../app/services/tools/result_cache.py)、[execution.py](../app/services/tools/execution.py)、[call_runner.py](../app/services/tools/call_runner.py)）为所有 `ToolEffect.READ` 用户工具（独立脚本、Skill 绑定脚本及只读 MCP 工具）提供可选的短期 Redis 密文结果缓存与全量脱敏执行指标，写工具自动排除。
 
 | 配置 | 用途 |
 | --- | --- |
@@ -424,7 +424,7 @@ AG-UI `resume.payload` 的项目扩展：
 
 ### Run 内 MCP 会话与运行期执行
 
-常驻 Worker 为每个 Run 在进程内维护独立的轻量化客户端池，入口分别为 [sessions.py](../app/services/mcp/sessions.py)（`RunMcpSessions`）、[provider.py](../app/services/mcp/provider.py)（`McpToolProvider`）、[sdk_adapter.py](../app/services/mcp/sdk_adapter.py)（取消通知、目录缓存与 `notifications/tools/list_changed` 监听）、[tools.py](../app/services/mcp/tools.py)（传输限流、兼容性校验与错误回传）以及 [worker_tools.py](../app/services/harness/tool_assembly.py)（`McpToolSource` 与 `WorkerToolResolver`）。
+常驻 Worker 为每个 Run 在进程内维护独立的轻量化客户端池，入口分别为 [sessions.py](../app/services/mcp/sessions.py)（`RunMcpSessions`）、[provider.py](../app/services/mcp/provider.py)（`McpToolProvider`）、[sdk_adapter.py](../app/services/mcp/sdk_adapter.py)（取消通知、目录缓存与 `notifications/tools/list_changed` 监听）、[tools.py](../app/services/mcp/tools.py)（传输限流、兼容性校验与错误回传）以及 [assembly.py](../app/services/tools/assembly.py)（`McpToolSource` 与 `WorkerToolResolver`）。
 
 运行期以实时的 `McpConnection` 作为连接配置与凭据的单一真相源；每次 HTTP 响应独立按 `MCP_RESPONSE_MAX_BYTES` 限流；结果脱敏在 [results.py](../app/services/mcp/results.py) 中仅针对连接凭据与敏感鉴权字段执行，普通文本不会被误清空。无状态 Streamable HTTP 连接支持同连接并发调用与断连透明重建；有状态连接（服务端协商 `Mcp-Session-Id` 或 `stdio`）在同一 Run 内串行复用。Run 结束或中断退出时由 [executor.py](../app/services/harness/engine.py) 统一调用 `close_run` 释放资源（HTTP 尽力发送 `DELETE`，`stdio` 回收容器与临时目录），不维护跨 Worker 的数据库 MCP 归属租约表。
 

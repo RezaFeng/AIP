@@ -28,13 +28,13 @@ from app.models.provider import ProviderConnection
 from app.models.skill import AgentSkill, Skill
 from app.models.tool import AgentTool, UserTool, UserToolVersion
 import app.services.skills.packages as packages
-import app.services.harness.tool_assembly as worker_tools
+import app.services.tools.assembly as worker_tools
 from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import create_run
 from app.services.skills.package_runtime import snapshot_run_skills
 from app.services.skills.service import parse_skill_frontmatter
 from app.services.tools.user_tools import snapshot_run_tools
-from app.services.harness.tool_assembly import make_worker_tool_resolver
+from app.services.tools.assembly import make_worker_tool_resolver
 from tests.test_skills import SkillModel
 
 
@@ -242,7 +242,7 @@ def test_community_skill_script_executes_without_ypoint_yaml_and_enforces_auth(t
                 assert (kwargs["package_dir"] / "references/factor.txt").read_text().strip() == "6"
                 return json.dumps({"answer": arguments["x"] * 6})
 
-            import app.services.harness.managed_sources as managed_tools
+            import app.services.tools.sources_managed as managed_tools
 
             monkeypatch.setattr(managed_tools, "run_script", fake_run_script)
             model = SkillModel(
@@ -406,7 +406,7 @@ def test_allowed_tools_intersects_with_agent_authorized_tools(tmp_path: Path, mo
                 await snapshot_run_skills(db, run.id, 1, 1)
                 await snapshot_run_tools(db, run.id, 1, 1)
 
-            import app.services.harness.managed_sources as managed_tools
+            import app.services.tools.sources_managed as managed_tools
             from app.services.tools.sandbox.script_runner import ScriptEnvironment
 
             async def fake_env(version, **_kwargs):

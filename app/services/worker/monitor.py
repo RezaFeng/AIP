@@ -1,11 +1,18 @@
+import asyncio
+from contextlib import suppress
 from datetime import datetime, timedelta
 from sqlalchemy import case, delete, extract, func, literal_column, select, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
 from app.core.enums.run import RunEventType, RunState
+from app.models.auth import Admin
 from app.models.base import shanghai_datetime, shanghai_now
+from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunEvent, RunWorkerHeartbeat
+from app.services.agents.access import can_access_run_agent
+from app.services.runs.lifecycle import LeaseMonitorError, RunConflictError, heartbeat_run, request_cancel
+from app.services.workspace.handoff import can_read_workspace_sources
 
 
 WORKER_STALE_SECONDS = 20
@@ -167,3 +174,75 @@ async def _worker_metrics(db: AsyncSession, end: datetime) -> dict:
         "avg_tool_duration_ms": float(average) if average is not None else None,
         "tool_sample_count": tool_count,
     }
+
+
+async def watch_run(
+    sessions: async_sessionmaker[AsyncSession],
+    run_id: str,
+    lease_token: str,
+    task: asyncio.Task,
+    *,
+    poll_seconds: float,
+    lease_seconds: int,
+    stop_event: asyncio.Event | None = None,
+) -> None:
+    while not task.done() and (stop_event is None or not stop_event.is_set()):
+        if stop_event is None:
+            await asyncio.sleep(poll_seconds)
+        else:
+            with suppress(TimeoutError):
+                await asyncio.wait_for(stop_event.wait(), timeout=poll_seconds)
+        if task.done() or (stop_event is not None and stop_event.is_set()):
+            return
+        try:
+            should_cancel = False
+            async with sessions.begin() as db:
+                row = (
+                    await db.execute(
+                        select(
+                            AgentRun,
+                            Admin.status.label("user_status"),
+                            Admin.is_deleted.label("user_deleted"),
+                            ModelCatalog.status.label("model_status"),
+                            ModelCatalog.is_deleted.label("model_deleted"),
+                            ProviderConnection.status.label("provider_status"),
+                            ProviderConnection.is_deleted.label("provider_deleted"),
+                        )
+                        .outerjoin(Admin, Admin.id == AgentRun.owner_id)
+                        .outerjoin(ModelCatalog, ModelCatalog.id == AgentRun.model_id)
+                        .outerjoin(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
+                        .where(AgentRun.id == run_id)
+                    )
+                ).first()
+                run = row[0] if row is not None else None
+                if run is None or run.state != RunState.RUNNING or run.lease_token != lease_token:
+                    should_cancel = True
+                else:
+                    invalid_model = False
+                    if run.model_id is not None:
+                        invalid_model = (
+                            row.model_status != 1
+                            or row.model_deleted != 0
+                            or row.provider_status != 1
+                            or row.provider_deleted != 0
+                        )
+                    if (
+                        row.user_status != 1
+                        or row.user_deleted != 0
+                        or invalid_model
+                        or not await can_access_run_agent(db, run.agent_id, run.owner_id)
+                        or not await can_read_workspace_sources(db, run)
+                    ):
+                        await request_cancel(db, run_id, run.owner_id)
+                        should_cancel = True
+                    else:
+                        await heartbeat_run(db, run_id, lease_token, lease_seconds=lease_seconds)
+            if should_cancel:
+                task.cancel()
+                return
+        except RunConflictError as exc:
+            task.cancel()
+            raise LeaseMonitorError("运行租约状态已变化") from exc
+        except Exception as exc:
+            task.cancel()
+            raise LeaseMonitorError("运行租约监视失败") from exc

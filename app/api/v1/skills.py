@@ -46,14 +46,12 @@ async def download_template(actor: Admin = Depends(get_current_admin)):
     return Response(
         pack_package_zip(
             {
-                "SKILL.md": TEMPLATE + "\n参考资料见 [设计说明](references/architecture.md)。产物与脚本执行约定见 README.md。\n",
+                "SKILL.md": TEMPLATE + "\n参考资料见 [设计说明](references/architecture.md)。脚本与资产约定见 README.md。\n",
                 "references/architecture.md": "# 参考资料\n\n在此记录任务需要读取的规范、材料或接口说明。\n",
                 "scripts/validate.py": 'import json, sys\nprint(json.dumps({"valid": bool(json.load(sys.stdin))}))\n',
-                "assets/templates/README.md": "# 产物模板\n\n上传 DOCX 后，在 y-point.yaml 中关联此路径与 assets/schemas 中的字段契约。\n",
-                "assets/schemas/report.schema.json": '{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}',
-                "assets/examples/report.json": '{"title":"示例报告"}',
-                "y-point.yaml": "templates: {}\nscripts: {}\nrequired_tools: []\n",
-                "README.md": "# Skill 使用说明\n\n先编写 SKILL.md，再添加资料、模板和字段契约。脚本声明后必须试运行再发布。\n",
+                "assets/README.md": "# 静态资产\n\n在此存放静态参考文件、样板或二进制资源，启用沙箱时挂载于 /skills/<skill>/assets/。\n",
+                "y-point.yaml": "scripts: {}\nrequired_tools: []\n",
+                "README.md": "# Skill 使用说明\n\n先编写 SKILL.md，再按需补充 references/、scripts/ 与 assets/。脚本声明后须试运行再发布。\n",
             },
         ),
         media_type="application/zip",

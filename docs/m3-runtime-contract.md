@@ -27,7 +27,7 @@
 2. 领取事务写入租约、`running` 状态与事件。工具计数和 `tool_started` 同事务；工具结束单独写 `tool_completed` 或 `tool_failed`。取消或崩溃后允许只存在开始事件。
 3. LangGraph Checkpoint 保存完整运行时状态；业务库只记录对应的 `checkpoint_id`。中断（`tool_approval` / `user_question`）的检查点先持久化，再由 `app/services/runs/interrupts.py` 经策略注册表写入 `RunInterrupt`（含 `graph_interrupt_id`）与 `interrupted` 状态。
 4. 完成事务同时写入最终 assistant Message、`completed` 状态与事件。检查点和业务库不能跨库原子提交；若检查点已完成而业务事务未提交，仅在归属标记匹配、`tool_count=0`、图无待执行步骤且末尾为非空最终回答时补偿。
-5. 检查点缺失、提前前进或审批摘要不匹配时停止继续执行，并记录脱敏 `checkpoint_mismatch`。若检查点归属同一会话已终结的失败 Run，且能证明该轮未调用工具或仅执行安全只读调用，下一轮可从最近确认点或首轮空起点分支，不重放失败轮次。Skill 文件读取与只读附件列表核对全部已计数开始事件，可保留 worker 中断后缺少结束事件的只读边界。用户 Tool 还须核对固定版本为 read、版本摘要一致、调用结束事件与审计状态和数量一致；未知结果、外部写入、缺失或矛盾审计均不放行。明确失败且该轮没有生成产物记录的 render_skill_document 可与这些只读调用一并放弃。检查点归属、所有者、Agent、会话、线程及时间顺序继续逐项核对，原 Run、事件与检查点保留，失败输入不自动带入新轮。
+5. 检查点缺失、提前前进或审批摘要不匹配时停止继续执行，并记录脱敏 `checkpoint_mismatch`。纯预响应失败/超时（无工具调用、无任务清单且无公开正文）由 `reconcile_checkpoint` 回退至 `committed_checkpoint_id` 或首轮空起点干净重试；已推进工具步骤、任务清单或用户主动取消的轮次通过 `build_tape_healing_updates` 对悬空 `tool_calls` 补齐错误 `ToolMessage` 与状态收尾 `AIMessage` 后在原 `thread_id` 磁带原地自愈续跑，不重放已执行外部写调用。
 
 ## 事件协议
 
@@ -70,7 +70,7 @@
 
 ### 报告 Skill 选择纠正与安全续聊
 
-`render_skill_document` 先核对 `RunSkill` 绑定再查询所选 Skill 的当前权限。未绑定的 ID 作为 `invalid_tool_arguments` 错误 ToolMessage 返回，包含 `/skill_id`、`retryable` 和仅限当前仍可访问固定模板的 `allowed_skills`；不查询该 ID 指向的外部资源，不自动猜选其他 Skill。模型可在同一 Run 的现有模型/工具/Token/时间预算内修正并交付真实模板产物。已绑定资源撤权、文件缺失及完整性失败不被转换为参数纠正。
+Skill 渐进加载统一由 `load_skill` 与 `search_skills` 承担（见 [sources_builtin.py](../app/services/tools/sources_builtin.py)），按当前用户权限与 `RunSkill` 固定版本快照读取 `SKILL.md` 与包内文本文件；已挂载 Skill 的静态资产同步位于沙箱 `/workspace/skills/<skill_name>/`。
 
 `run_recovery.can_rewind_failed_run` 统一证明旧失败轮次可被安全放弃，结合公开调用、不可变版本摘要、只读 effect、审计状态/数量以及无生成产物记录；它不执行模型或工具、不修改历史。执行器只在已有归属及时间顺序条件同时成立时选用安全起点。即使此前多次提交均因 checkpoint_mismatch 结束，只要当前检查点仍归属原始安全失败，新的提问仍能从该起点分支。首轮失败恢复不携带失败输入，用户应重新发送待完成任务；历史耗时、Token 和失败记录保留。
 
@@ -82,7 +82,7 @@
 
 ### 历史与产物回读后超时的安全续聊
 
-`read_file` 在正式事件中以原名出现时只代表当前会话虚拟历史回读，Skill 文件仍使用 `skill:名称@版本` 事件。历史回读与 `read_session_file` 都属于平台只读路径；恢复规则必须同时覆盖这两类调用，成功和明确失败均可安全放弃，但须有完整、同名、唯一关联的开始/结束事件，并与该轮工具计数一致。名称近似、未知/未绑定工具、写工具和缺失结束事件均不适用；用户 Tool 继续要求固定只读版本与完整一致的审计，不扩大外部写入边界。
+平台文件与工具结果只读回读统一使用 `read_workspace_file`、`read_session_file` 与 `read_tool_result`；工具调用事件均记录完整的开始/结束状态、脱敏结果与执行审计。
 
 产物读取收到不可用 ID 时已返回可纠正错误 ToolMessage；若后续模型请求又发生上游读取超时，原 Run 保留 `timed_out/provider_timeout` 和工具失败事件。新 Run 可从最近成功检查点分支，保留成功轮次上下文及产物，不继承失败轮次输入、待执行工具或内部纠正消息。即使中间已有多个 `checkpoint_mismatch` 失败，新提交仍追溯当前检查点所属的真实失败轮次；连续两轮新提问都应可完成。该恢复只选择检查点，不修改原 Run 或检查点，也不重放工具。
 

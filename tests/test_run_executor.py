@@ -51,7 +51,7 @@ from app.models.skill import RunSkill, Skill, SkillVersion
 from app.cli import run_worker as run_worker_module
 import app.services.tools.builtin.code_execution as code_execution_tool_module
 import app.services.harness.engine as run_executor_module
-import app.services.harness.tool_assembly as worker_tools_module
+import app.services.tools.assembly as worker_tools_module
 from app.services.artifacts.store import prune_artifacts, save_upload
 from app.services.tools.sandbox.provider import SandboxOutputFile
 from tests.artifact_fixtures import StaticCodeSandbox, build_docx_bytes, build_pdf_bytes, build_pptx_bytes, build_xlsx_bytes

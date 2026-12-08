@@ -180,14 +180,7 @@ async def build_workspace_stream(
         if run.state not in TERMINAL_STATES:
             return False
         latest_seq = await get_event_seq(db, run.id)
-        if source_cursor < latest_seq:
-            return False
-        if run.state == RunState.COMPLETED and run.publish_answer_artifact:
-            published = await db.scalar(
-                select(Artifact.id).where(Artifact.run_id == run.id, Artifact.publication_key == "final-answer-v1").limit(1),
-            )
-            return published is not None
-        return True
+        return source_cursor >= latest_seq
 
     async def event_stream():
         ws_cursor = after

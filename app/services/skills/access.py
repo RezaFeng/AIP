@@ -10,7 +10,6 @@ from app.models.skill import Skill, SkillVersion
 from app.models.skill import SkillDraft
 from app.services.auth.identity import audit
 from app.services.skills.packages import export_version_zip, package_digest, read_resource
-from app.services.skills.reports import template_key
 from app.services.skills.service import package_path, selected_skills
 
 
@@ -28,16 +27,6 @@ def serialize_skill_output(skill: Skill, version: SkillVersion | None = None) ->
     }
     if version is not None:
         result.update(files=version.files, manifest=version.manifest, content_hash=version.content_hash)
-        templates = [
-            {
-                **entry,
-                "template_key": entry.get("template_key") or template_key(entry["filename"]),
-            }
-            for entry in version.manifest
-            if entry.get("report_template") is True
-        ]
-        result["report_templates"] = templates
-        result["report_template"] = templates[0] if len(templates) == 1 else None
     return result
 
 

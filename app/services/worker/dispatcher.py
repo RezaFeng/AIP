@@ -14,10 +14,12 @@ from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, RunInterrupt
 from app.services.agents.access import can_access_run_agent
-from app.services.harness.engine import ModelResolver, ToolResolver, execute_text_run
+from app.services.harness.engine import ModelResolver, execute_text_run
 from app.services.providers.model_adapter import build_chat_model
 from app.services.runs.hooks import iter_run_dispatch_filters
 from app.services.runs.lifecycle import RunConflictError
+from app.services.tools.registry import ToolResolver
+from app.services.worker.monitor import watch_run
 
 
 async def resolve_stored_model(db: AsyncSession, run: AgentRun, *, output_cap: int | None = None) -> BaseChatModel:
@@ -206,6 +208,7 @@ async def dispatch_run(
             timeout_seconds=timeout_seconds,
             lease_seconds=lease_seconds,
             poll_seconds=poll_seconds,
+            lease_watcher=watch_run,
             settings=settings,
         )
     except RunConflictError:

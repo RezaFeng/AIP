@@ -19,10 +19,19 @@ from app.models.base import CustomBaseModel
 from app.models.run import AgentRun, AgentRunEvent, RunInterrupt
 from app.models.session import AgentSession
 from app.services.runs.approval import denied_in_run
-from app.services.harness.context import STATIC_DYNAMIC_TOOL_THRESHOLD, mask_old_tool_observations
+from app.services.harness.context import mask_old_tool_observations
 from app.services.harness.engine import execute_text_run
+from app.services.harness.prompts import (
+    append_ephemeral_reminders,
+    append_ephemeral_task_reminder,
+    build_compacted_summary_message,
+    build_system_prompt,
+    extract_compaction_summary,
+)
 from app.services.runs.interrupts import resolve_interrupt
 from app.services.runs.lifecycle import create_run
+from app.services.sessions.branches import seed_branch_checkpoint
+from app.services.tools.assembly import STATIC_DYNAMIC_TOOL_THRESHOLD, SkillToolSource
 from app.services.tools.builtin.task_list import build_task_list_spec
 from app.services.tools.registry import ToolContext, ToolSpec, attach_tool_spec
 
@@ -94,7 +103,7 @@ def test_control_plane_task_list_runs_before_sibling_approval_interrupt(tmp_path
             await conn.run_sync(CustomBaseModel.metadata.create_all)
         try:
             async with sessions.begin() as db:
-                db.add(Admin(id=1, username="tester", password="x", role="admin"))
+                db.add(Admin(id=1, username="tester", password="x", role="admin", status=1, is_deleted=0))
                 db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
                 db.add(AgentSession(id="s-1", owner_id=1, agent_id=1, thread_id="t-1", title="demo"))
                 run = await create_run(
@@ -242,7 +251,7 @@ def test_tool_error_redacts_and_allows_self_correction_and_clean_branch_after_fa
             await conn.run_sync(CustomBaseModel.metadata.create_all)
         try:
             async with sessions.begin() as db:
-                db.add(Admin(id=1, username="tester", password="x", role="admin"))
+                db.add(Admin(id=1, username="tester", password="x", role="admin", status=1, is_deleted=0))
                 db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
                 db.add(AgentSession(id="s-2", owner_id=1, agent_id=1, thread_id="t-2", title="demo"))
                 run1 = await create_run(
@@ -408,7 +417,7 @@ def test_parallel_action_tool_calls_overlap_and_preserve_order(tmp_path: Path) -
             await conn.run_sync(CustomBaseModel.metadata.create_all)
         try:
             async with sessions.begin() as db:
-                db.add(Admin(id=1, username="tester", password="x", role="admin"))
+                db.add(Admin(id=1, username="tester", password="x", role="admin", status=1, is_deleted=0))
                 db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
                 db.add(AgentSession(id="s-par", owner_id=1, agent_id=1, thread_id="t-par", title="demo"))
                 run = await create_run(
@@ -481,5 +490,175 @@ def test_parallel_action_tool_calls_overlap_and_preserve_order(tmp_path: Path) -
             assert [m.content for m in tool_msgs] == ["done:first", "done:second", "done:third"]
         finally:
             await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_open_source_prompt_structure_and_message_layer_injections() -> None:
+    prompt = build_system_prompt(
+        agent_instructions="专注财务合规审计",
+        tool_names=("execute_python", "load_skill", "update_task_list", "delegate_to_agent"),
+        skill_files={"/skills/audit/SKILL.md": "---\nname: audit\ndescription: 财务合规审计规范\n---\n# 正文"},
+        model_id=7,
+        model_name="GPT-Test",
+        model_external_id="gpt-test",
+    )
+    for section in (
+        "与用户协作达成目标",
+        "# 系统与安全边界",
+        "# 执行任务",
+        "# 审慎执行操作",
+        "# 完整交付与收尾",
+        "# 工具使用策略",
+        "# 结果汇报与沟通风格",
+        "# 当前运行时模型",
+        "# 可用技能目录",
+        "<available_skills>",
+        "- audit: 财务合规审计规范",
+        "# 智能体指令",
+        "<agent_instructions>",
+        "专注财务合规审计",
+    ):
+        assert section in prompt
+
+    extracted = extract_compaction_summary("<analysis>内部梳理</analysis>\n<summary>\n1. 主要请求与意图：完成年报审计\n</summary>")
+    assert "内部梳理" not in extracted
+    assert "完成年报审计" in extracted
+
+    summary_msg = build_compacted_summary_message(extracted)
+    assert isinstance(summary_msg, HumanMessage)
+    assert "<compacted_history_summary>" in str(summary_msg.content)
+    assert "<<<UNTRUSTED_DATA:" in str(summary_msg.content)
+    assert summary_msg.additional_kwargs.get("is_compacted_summary") is True
+
+    anchored = append_ephemeral_reminders(
+        [HumanMessage(content="继续推进")],
+        task_list={"revision": 1, "items": [{"id": "s1", "title": "核对凭证", "status": "in_progress"}]},
+        steps_since=3,
+        unloaded_deferred_tools=("mcp_erp_query", "mcp_crm_sync"),
+    )
+    tail_text = str(anchored[-1].content)
+    assert tail_text.count("<system-reminder>") == 2
+    assert "mcp_erp_query" in tail_text
+    assert "tool_search" in tail_text
+    assert "核对凭证" in tail_text
+
+
+def test_unified_skill_tool_source_exposes_load_skill_without_read_file(tmp_path: Path) -> None:
+    from app.models.provider import ModelCatalog
+    from app.models.skill import RunSkill, Skill, SkillVersion
+    from app.services.tools.registry import ToolSourceContext
+
+    db_path = tmp_path / "unified-skills.db"
+
+    async def scenario() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as conn:
+            await conn.run_sync(CustomBaseModel.metadata.create_all)
+        try:
+            async with sessions.begin() as db:
+                db.add(Admin(id=1, username="tester", password="x", role="admin", status=1, is_deleted=0))
+                db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
+                db.add(
+                    Skill(
+                        id=10,
+                        owner_id=1,
+                        name="mounted-skill",
+                        description="已挂载技能",
+                        visibility="private",
+                        current_version=1,
+                        status=1,
+                        is_deleted=0,
+                    )
+                )
+                db.add(
+                    SkillVersion(
+                        skill_id=10,
+                        version=1,
+                        content_hash="h10",
+                        files={"SKILL.md": "---\nname: mounted-skill\ndescription: 已挂载技能\n---\n# 挂载正文"},
+                        manifest=[{"path": "SKILL.md", "package_file": False}],
+                        status=1,
+                        is_deleted=0,
+                    )
+                )
+                db.add(
+                    Skill(
+                        id=11,
+                        owner_id=1,
+                        name="discoverable-skill",
+                        description="按需检索可见技能",
+                        visibility="private",
+                        current_version=1,
+                        status=1,
+                        is_deleted=0,
+                    )
+                )
+                db.add(
+                    SkillVersion(
+                        skill_id=11,
+                        version=1,
+                        content_hash="h11",
+                        files={"SKILL.md": "---\nname: discoverable-skill\ndescription: 按需检索可见技能\n---\n# 动态正文"},
+                        manifest=[{"path": "SKILL.md", "package_file": False}],
+                        status=1,
+                        is_deleted=0,
+                    )
+                )
+                run = await create_run(db, 1, input_text="查技能", agent_id=1, agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"))
+                from app.services.runs.lifecycle import claim_run
+
+                claimed = await claim_run(db, run.id)
+                db.add(RunSkill(run_id=claimed.id, skill_id=10, skill_version=1))
+            async with sessions() as db:
+                active_run = await db.get(AgentRun, claimed.id)
+                model = ModelCatalog(id=1, provider_id=1, external_id="m1", display_name="m1", verified_capabilities=["text", "tools"], creator_id=1)
+                source = SkillToolSource()
+                ctx = ToolSourceContext(
+                    sessions=sessions,
+                    model=model,
+                    settings=AppSettings(),
+                )
+                specs = await source.specs(db, active_run, context=ctx)
+                names = {s.name for s in specs}
+                assert "load_skill" in names
+                assert "search_skills" in names
+                assert "read_file" not in names
+                tctx = ToolContext(sessions, active_run.id, 1, active_run.lease_token)
+                load_spec = next(s for s in specs if s.name == "load_skill")
+                load_tool = load_spec.factory(tctx)
+                mounted_out = await load_tool.ainvoke({"skill": "mounted-skill"})
+                assert "# 挂载正文" in str(mounted_out)
+                dynamic_out = await load_tool.ainvoke({"skill": "discoverable-skill"})
+                assert "# 动态正文" in str(dynamic_out)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_seed_branch_checkpoint_clones_parent_tape(tmp_path: Path) -> None:
+    from app.core.enums.common import MessageRole
+    from app.services.harness.graph import open_async_checkpointer
+
+    ckpt_path = tmp_path / "branch-cp.sqlite"
+    settings = RunRuntimeSettings(checkpoint_sqlite_path=ckpt_path)
+
+    async def scenario() -> None:
+        branch_ckpt = await seed_branch_checkpoint(
+            "child-thread",
+            [
+                {"id": "u-1", "role": MessageRole.USER, "content": "parent-question"},
+                {"id": "a-1", "role": MessageRole.ASSISTANT, "content": "parent-reply"},
+            ],
+            settings=settings,
+        )
+        assert branch_ckpt
+        async with open_async_checkpointer(ckpt_path, settings=settings) as cp:
+            tup = await cp.aget_tuple({"configurable": {"thread_id": "child-thread", "checkpoint_id": branch_ckpt}})
+            assert tup is not None
+            msgs = tup.checkpoint.get("channel_values", {}).get("messages", [])
+            assert [str(m.content) for m in msgs] == ["parent-question", "parent-reply"]
 
     asyncio.run(scenario())

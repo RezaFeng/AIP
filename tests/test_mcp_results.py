@@ -40,7 +40,7 @@ from app.services.runs.lifecycle import create_run, request_cancel
 from app.services.tools.execution import CURRENT_TOOL_CALL_ID
 from app.services.tools.registry import ToolContext
 from app.services.tools.builtin.tool_results import read_result_page, result_reader_tool
-from app.services.harness.tool_assembly import make_worker_tool_resolver
+from app.services.tools.assembly import make_worker_tool_resolver
 from tests.test_mcp_approval_continue import Model
 from tests.test_mcp_run_sessions import database, running
 

@@ -404,13 +404,10 @@ export const deleteMcpConnection = (id: number): Promise<void> => request(`/mcp-
 export const discoverMcpConnection = (id: number): Promise<DiscoveredTool[]> => request(`/mcp-connections/${id}/discover`, { method: "POST" });
 export const syncMcpConnection = (id: number): Promise<McpSyncResult> => request(`/mcp-connections/${id}/sync`, { method: "POST" });
 
-export type SkillReportTemplate = { template_key?: string; artifact_id: string; filename: string; sha256: string; fields_schema: Record<string, unknown> };
 export type Skill = {
   id: number; owner_id: number; name: string; description: string; category: string | null;
   visibility: "private" | "public"; enabled: boolean; current_version: number;
   files?: Record<string, string>; manifest?: { path: string; bytes: number; sha256: string }[];
-  report_templates?: SkillReportTemplate[];
-  report_template?: SkillReportTemplate | null;
 };
 export const listSkills = (params?: { q?: string; limit?: number }): Promise<Skill[]> => {
   const search = new URLSearchParams();
@@ -506,7 +503,7 @@ export type ArtifactPreview = {
 export const getArtifactPreview = (artifactId: string, signal?: AbortSignal): Promise<ArtifactPreview> =>
   request(`/artifacts/${encodeURIComponent(artifactId)}/preview`, { signal, cache: "no-store" });
 
-export type MessageArtifact = { tool_result?: ToolResultSource | null; sha256?: string; byte_size?: number; artifact_id: string; filename: string; available: boolean; included_in_context?: boolean; template_source?: { skill_id: number; skill_name?: string; skill_version: number; template_name?: string } | null };
+export type MessageArtifact = { tool_result?: ToolResultSource | null; sha256?: string; byte_size?: number; artifact_id: string; filename: string; available: boolean; included_in_context?: boolean };
 export type TaskItemStatus = "pending" | "in_progress" | "completed" | "failed" | "skipped";
 export type TaskListItem = { id: string; title: string; status: TaskItemStatus };
 export type TaskListSnapshot = { version: number; revision: number; items: TaskListItem[] };
@@ -560,7 +557,7 @@ export type RunDiagnostics = {
   phase_started_at: string | null;
   queue_wait_ms: number | null;
 };
-export type SessionRun = { context_budget?: ContextBudget | null; task_list?: TaskListSnapshot | null; agent_builtin_capabilities?: BuiltinCapability[]; publish_answer_artifact?: boolean; reported_total_tokens?: number; model_id?: number | null; id: string; session_id: string | null; agent_id: number | null; state: string; failure_code: string | null; create_time: string; update_time: string;
+export type SessionRun = { context_budget?: ContextBudget | null; task_list?: TaskListSnapshot | null; agent_builtin_capabilities?: BuiltinCapability[]; reported_total_tokens?: number; model_id?: number | null; id: string; session_id: string | null; agent_id: number | null; state: string; failure_code: string | null; create_time: string; update_time: string;
   event_seq?: number; diagnostics?: RunDiagnostics;
   prompt_version?: number | null; model_call_count?: number; max_model_calls?: number | null;
   tool_call_count?: number; max_tool_calls?: number | null; max_total_tokens?: number | null;
@@ -715,7 +712,7 @@ export const checkSessionAttachments = (agentId: number, sessionId: string, draf
 export type SkillFile = { path: string; artifact_id?: string; bytes: number; sha256: string; media_type?: string; is_text?: boolean; kind?: string; package_file?: boolean };
 export type SkillDraft = { revision: number; base_version: number; content_hash: string; files: SkillFile[]; settings: { category: string | null; visibility: "private" | "public"; enabled: boolean } };
 export type SkillWorkspaceData = { skill: Skill; draft: SkillDraft | null; readonly: boolean; versions: { version: number; content_hash: string; create_time: string; manifest: SkillFile[] }[] };
-export type SkillValidation = { revision: number; valid: boolean; errors: string[]; warnings: string[]; content_hash: string; config: { templates?: Record<string, string>; scripts?: Record<string, { description?: string; input_schema?: Record<string, unknown>; requirements?: string[]; requires_approval?: boolean }>; required_tools?: string[] }; scripts?: { path: string; verified: boolean; environment: { state: string; message?: string | null } | null }[] };
+export type SkillValidation = { revision: number; valid: boolean; errors: string[]; warnings: string[]; content_hash: string; config: { scripts?: Record<string, { description?: string; input_schema?: Record<string, unknown>; requirements?: string[]; requires_approval?: boolean }>; required_tools?: string[] }; scripts?: { path: string; verified: boolean; environment: { state: string; message?: string | null } | null }[] };
 export const createSkillPackage = (name: string, description: string): Promise<Skill> => request("/skills/packages", { method: "POST", body: JSON.stringify({ name, description }) });
 export const getSkillWorkspace = (id: number): Promise<SkillWorkspaceData> => request(`/skills/${id}/workspace`);
 export const startSkillDraft = (id: number, fromVersion?: number, expectedRevision?: number): Promise<SkillDraft> => request(`/skills/${id}/draft`, { method: "POST", body: JSON.stringify({ from_version: fromVersion, expected_revision: expectedRevision }) });

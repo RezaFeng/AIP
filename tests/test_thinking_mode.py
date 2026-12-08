@@ -30,7 +30,7 @@ from app.models.provider import ProviderConnection
 from app.models.skill import RunSkill
 from app.services.providers.model_adapter import thinking_request_options
 from app.services.harness.engine import _can_rewind_failed_run
-from app.services.sessions.models import model_issue
+from app.services.sessions.model_policy import model_issue
 
 
 @pytest.mark.parametrize("kind", [kind for kind in ProviderKind if kind != ProviderKind.OPENAI_COMPATIBLE])

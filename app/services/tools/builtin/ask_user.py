@@ -6,10 +6,7 @@ from app.schemas.ask_user import ASK_USER_TOOL_NAME, AskUserOptionIn, AskUserQue
 from app.services.tools.registry import ToolContext
 
 
-ASK_USER_PROMPT_FRAGMENT = (
-    "\n仅当缺少关键业务决策、存在多种可行方案需要用户拍板或确认核心偏好时，调用 ask_user 提出 1 个带 2 到 6 个明确选项的问题；"
-    "禁止与其它工具并行调用 ask_user，常规问答或信息已足够时禁止滥用。"
-)
+ASK_USER_PROMPT_FRAGMENT = ""
 
 
 def format_ask_user_answer(answer: object) -> str:
@@ -52,7 +49,11 @@ def ask_user_tool(_context: ToolContext) -> BaseTool:
     tool = StructuredTool.from_function(
         coroutine=ask_user,
         name=ASK_USER_TOOL_NAME,
-        description="在运行中途缺少关键决策或需用户确认方案时，发出单题 2–6 个选项的选择题挂起运行并等待用户确认后继续。",
+        description=(
+            "在运行中途提出单题 2–6 个选项的选择题以挂起并等待用户决策。"
+            "仅用于用户的回答会实质性改变下一步行动的关键分叉或高风险确认；"
+            "切勿用于存在常规默认做法、或可通过现有上下文与工具自行核实的事实——此类情形请直接采用合理默认方案、在回复中说明并继续推进。"
+        ),
         args_schema=AskUserQuestionIn,
     )
     tool.handle_tool_error = True

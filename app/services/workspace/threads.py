@@ -25,13 +25,13 @@ from app.models.run import AgentRun
 from app.models.session import AgentSession
 from app.models.base import shanghai_now
 from app.models.workspace import WorkspaceDispatch, WorkspaceThread
-from app.services.sessions.ag_ui_history import protocol_conflict
+from app.services.sessions.history import protocol_conflict
 from app.services.agents.access import can_use_agent
 from app.services.auth.identity import audit
 from app.services.runs.streaming.bus import notify_run_event, notify_workspace_event
 from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError, create_run, get_event_seq, request_cancel
 from app.services.runs.interrupts import resolve_interrupt
-from app.services.sessions.runs import check_context_files, save_run_attachments, uploaded_artifacts
+from app.services.sessions.submission import check_context_files, save_run_attachments, uploaded_artifacts
 from app.services.skills.package_runtime import snapshot_run_skills
 from app.services.workspace.continuation import ensure_workspace_retry_safe, is_workspace_continue, workspace_retry_input
 from app.services.workspace.handoff import workspace_history, workspace_origin, workspace_run_visible
@@ -432,10 +432,25 @@ async def _create_fallback_run(
         if model.context_window
         else active.default_max_output_tokens
     )
+    prior_fallback_runs = (
+        await db.scalars(
+            select(AgentRun)
+            .join(WorkspaceDispatch, WorkspaceDispatch.fallback_run_id == AgentRun.id)
+            .where(WorkspaceDispatch.thread_id == thread.id, AgentRun.owner_id == thread.owner_id)
+            .order_by(AgentRun.create_time.desc(), AgentRun.id.desc())
+        )
+    ).all()
+    stable_thread_id: str | None = None
+    if prior_fallback_runs:
+        candidate_thread_id = prior_fallback_runs[0].thread_id
+        same_thread_runs = [item for item in prior_fallback_runs if item.thread_id == candidate_thread_id]
+        if all(await workspace_run_visible(db, item) for item in same_thread_runs):
+            stable_thread_id = candidate_thread_id
     run = await create_run(
         db,
         thread.owner_id,
         model_id=model.id,
+        thread_id=stable_thread_id,
         input_text=body.message,
         agent_system_prompt=system_prompt,
         agent_max_output_tokens=max_out,

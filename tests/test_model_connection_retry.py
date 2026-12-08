@@ -28,8 +28,9 @@ from app.models.base import Base, shanghai_now
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.provider import ProviderRetryCooldown
+from app.services.harness.graph import build_run_attempt_callbacks
+from app.services.providers.invocation import invoke_with_provider_retry, reported_model_usage
 from app.services.providers.model_adapter import build_chat_model
-from app.services.harness.model_step import invoke_model_with_connection_retry
 from app.services.providers.retry_cooldown import UpstreamCoolingDown
 from app.services.runs.lifecycle import claim_run, create_run, replay_events
 
@@ -129,38 +130,45 @@ def test_sdk_tcp_reset_retry_boundary(tmp_path: Path, monkeypatch: pytest.Monkey
                     """由正式适配器发出真实流式 HTTP 请求。"""
                     return await model.ainvoke("只回复 OK", stream=True)
 
+                on_start, on_data, on_finish = build_run_attempt_callbacks(sessions, run.id, run.lease_token)
                 try:
                     async with asyncio.timeout(5):
                         if failure_phase in {"before_headers", "429", "503"}:
-                            result = await invoke_model_with_connection_retry(
+                            result = await invoke_with_provider_retry(
                                 invoke,
                                 sessions,
-                                run.id,
-                                run.lease_token,
+                                reported_usage=reported_model_usage,
                                 max_retries=1,
                                 retry_delay_seconds=0,
+                                on_attempt_start=on_start,
+                                on_first_data=on_data,
+                                on_attempt_finish=on_finish,
                             )
                             assert result.content == "OK"
                         elif failure_phase in {"empty_chunk", "text_chunk"}:
                             with pytest.raises((httpx2.ReadError, httpx2.RemoteProtocolError, APIConnectionError)) as error:
-                                await invoke_model_with_connection_retry(
+                                await invoke_with_provider_retry(
                                     invoke,
                                     sessions,
-                                    run.id,
-                                    run.lease_token,
+                                    reported_usage=reported_model_usage,
                                     max_retries=1,
                                     retry_delay_seconds=0,
+                                    on_attempt_start=on_start,
+                                    on_first_data=on_data,
+                                    on_attempt_finish=on_finish,
                                 )
                             assert not isinstance(error.value, APITimeoutError)
                         else:
                             with pytest.raises(APIStatusError):
-                                await invoke_model_with_connection_retry(
+                                await invoke_with_provider_retry(
                                     invoke,
                                     sessions,
-                                    run.id,
-                                    run.lease_token,
+                                    reported_usage=reported_model_usage,
                                     max_retries=1,
                                     retry_delay_seconds=0,
+                                    on_attempt_start=on_start,
+                                    on_first_data=on_data,
+                                    on_attempt_finish=on_finish,
                                 )
                 finally:
                     await model.async_client._client.close()
@@ -221,17 +229,20 @@ def test_cooldown_isolated_admission_and_recovery(tmp_path: Path, monkeypatch: p
             async with sessions.begin() as db:
                 run = await create_run(db, 1)
                 run = await claim_run(db, run.id)
+            on_start, on_data, on_finish = build_run_attempt_callbacks(sessions, run.id, run.lease_token)
             try:
-                return await invoke_model_with_connection_retry(
+                return await invoke_with_provider_retry(
                     invoke,
                     sessions,
-                    run.id,
-                    run.lease_token,
                     provider_id=provider_id,
                     operation=operation,
                     deadline=asyncio.get_running_loop().time() + 2,
+                    reported_usage=reported_model_usage,
                     max_retries=1,
                     retry_delay_seconds=1.0,
+                    on_attempt_start=on_start,
+                    on_first_data=on_data,
+                    on_attempt_finish=on_finish,
                 )
             except UpstreamCoolingDown:
                 async with sessions() as db:

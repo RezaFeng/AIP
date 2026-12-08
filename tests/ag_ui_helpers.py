@@ -9,7 +9,7 @@ import httpx
 from ag_ui.encoder import EventEncoder
 from fastapi.responses import StreamingResponse
 
-from app.api.v1 import ag_ui
+from app.services.sessions import submission as ag_ui
 from app.services.runs.streaming.ag_ui import EVENT_ADAPTER, load_projection
 
 

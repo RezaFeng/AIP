@@ -17,7 +17,7 @@ from app.services.mcp.agent_binding import mcp_model_tool_name
 from app.services.harness.engine import execute_text_run
 from app.services.runs.interrupts import resolve_interrupt
 from app.services.runs.lifecycle import create_run
-from app.services.harness.tool_assembly import make_worker_tool_resolver
+from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.tools.execution import ToolNotSentError
 
 

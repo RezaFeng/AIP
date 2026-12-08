@@ -25,7 +25,7 @@ from app.models.provider import ModelCatalog
 from app.models.run import RunInterrupt
 from app.models.tool import ToolExecutionLease
 from app.services.harness.engine import execute_text_run
-from app.services.harness.tool_assembly import make_worker_tool_resolver
+from app.services.tools.assembly import make_worker_tool_resolver
 from tests.test_ag_ui import environment
 from tests.fake_models import ScriptedChatModel
 

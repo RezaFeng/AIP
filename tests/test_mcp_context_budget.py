@@ -18,7 +18,7 @@ from app.models.run import AgentRun
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.schemas.agent import AgentCreateIn
-from app.services.harness.budget import count_context_tokens, estimate_context_budget, tool_schemas
+from app.services.harness.context import count_context_tokens, estimate_context_budget, tool_schemas
 from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import create_run
 from tests.test_mcp_run_sessions import database
@@ -153,9 +153,16 @@ def test_context_budget_cache_matches_uncached_baseline():
     assert tool_schemas(tools) == raw_tools_json
 
     all_msgs = [sys_msg, *messages]
-    expected_baseline = count_tokens_approximately(all_msgs, tools=tools, use_usage_metadata_scaling=False)
+    msg_baseline = count_tokens_approximately(all_msgs, use_usage_metadata_scaling=False)
+    tool_chars = 0
+    for t in tools:
+        schema = t.tool_call_schema
+        parameters = dict(schema) if isinstance(schema, dict) else dict(schema.model_json_schema())
+        parameters.pop("title", None)
+        parameters.pop("description", None)
+        tool_chars += len(json.dumps({"name": t.name, "description": t.description, "parameters": parameters}, ensure_ascii=False))
     expected_text = raw_tools_json + "".join(str(m.content) + str(getattr(m, "tool_calls", [])) for m in all_msgs)
-    expected_tokens = expected_baseline + math.ceil(sum(not ch.isascii() for ch in expected_text) * 0.55)
+    expected_tokens = msg_baseline + math.ceil(tool_chars / 4.0) + math.ceil(sum(not ch.isascii() for ch in expected_text) * 0.55)
     expected_bytes = len(json.dumps([m.model_dump(mode="json") for m in all_msgs], ensure_ascii=False).encode()) + len(raw_tools_json.encode())
 
     b1 = estimate_context_budget(messages, sys_msg, tools, context_window=8192, output_reserve=1024, input_limit=6000)

@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.model import ModelCapability, ModelThinkingMode
-from app.core.settings import McpSettings
+from app.core.settings import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS, McpSettings
 from app.models.auth import Admin
 from app.models.agent import AgentConfig
 from app.models.run import AgentRun
@@ -29,7 +29,6 @@ from app.services.providers.model_adapter import thinking_request_options, valid
 from app.services.providers.model_availability import model_availability_notice
 from app.services.agents.prompt_history import prompt_record
 from app.services.runs.lifecycle import TERMINAL_STATES, request_cancel
-from app.services.harness.context import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
 from app.services.skills.package_runtime import check_agent_dependencies
 from app.services.skills.service import agent_skill_rows, selected_skills
 from app.services.tools.user_tools import agent_tool_rows, selected_tools

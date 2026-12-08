@@ -1,9 +1,11 @@
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
+from langchain_core.messages import AIMessage
 from sqlalchemy import or_, select, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from types import EllipsisType
 from uuid import uuid4
 
@@ -26,10 +28,12 @@ from app.core.enums.tool import BuiltinCapability, ToolInvocationState
 from app.core.settings import ArtifactStorageSettings, RunRuntimeSettings
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
-from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, AgentRunMessage, RunInterrupt
+from app.models.provider import ModelCatalog
+from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, AgentRunMessage, ModelCallRecord, RunInterrupt
 from app.models.session import AgentSession
 from app.models.tool import ToolInvocation
 from app.schemas.task_list import TASK_LIST_TOOL_NAME, reconcile_task_list_for_terminal_state
+from app.services.providers.model_availability import record_model_availability
 from app.services.runs.hooks import get_delivery_message_id_resolver, iter_run_claim_guards, iter_run_state_listeners
 
 
@@ -38,6 +42,10 @@ class RunConflictError(Exception):
 
 
 class RunNotFoundError(Exception):
+    pass
+
+
+class LeaseMonitorError(Exception):
     pass
 
 
@@ -139,7 +147,6 @@ async def create_run(
     model_timeout_seconds: int | None | EllipsisType = ...,
     tool_timeout_seconds: int | None = None,
     max_queue_wait_seconds: int | None = None,
-    publish_answer_artifact: bool = False,
     max_model_calls: int | None = None,
     max_total_tokens: int | None = None,
     max_tool_calls: int | None = None,
@@ -180,8 +187,6 @@ async def create_run(
         agent_max_output_tokens = active_run.agent_default_max_output_tokens
     if max_queue_wait_seconds is not None and not 1 <= max_queue_wait_seconds <= 86400:
         raise ValueError("排队等待秒数必须在 1 到 86400 之间")
-    if type(publish_answer_artifact) is not bool:
-        raise ValueError("回答产物开关必须是布尔值")
     if max_model_calls is not None and not 1 <= max_model_calls <= 100:
         raise ValueError("模型调用次数上限必须在 1 到 100 之间")
     if max_total_tokens is not None and not 1 <= max_total_tokens <= 10_000_000:
@@ -204,7 +209,6 @@ async def create_run(
                 or existing.model_timeout_seconds != model_timeout_seconds
                 or existing.tool_timeout_seconds != tool_timeout_seconds
                 or existing.max_queue_wait_seconds != max_queue_wait_seconds
-                or existing.publish_answer_artifact != publish_answer_artifact
                 or existing.max_model_calls != max_model_calls
                 or existing.max_total_tokens != max_total_tokens
                 or existing.max_tool_calls != max_tool_calls
@@ -266,7 +270,6 @@ async def create_run(
         tool_timeout_seconds=tool_timeout_seconds,
         max_queue_wait_seconds=max_queue_wait_seconds,
         queue_expires_at=now + timedelta(seconds=max_queue_wait_seconds) if max_queue_wait_seconds is not None else None,
-        publish_answer_artifact=publish_answer_artifact,
         create_time=now,
         state=RunState.QUEUED,
         version=0,
@@ -513,6 +516,7 @@ async def expire_queued_runs(db: AsyncSession, *, limit: int = 100) -> int:
             continue
         count += 1
     return count
+
 
 
 async def heartbeat_run(db: AsyncSession, run_id: str, lease_token: str, *, lease_seconds: int = 30) -> AgentRun:
@@ -1036,6 +1040,7 @@ async def expire_interrupts(db: AsyncSession, *, limit: int = 100) -> int:
     return count
 
 
+
 async def resume_interrupted_run(db: AsyncSession, run_id: str, *, lease_seconds: int = 30) -> AgentRun:
     run = await db.get(AgentRun, run_id)
     if run is None:
@@ -1102,3 +1107,93 @@ async def recover_expired_runs(db: AsyncSession, *, limit: int = 100) -> int:
         except RunConflictError:
             continue
     return count
+
+
+def record_runtime_call(
+    db: AsyncSession,
+    run: AgentRun,
+    catalog_model: ModelCatalog | None,
+    started: float | None,
+    *,
+    failure: str | None,
+    upstream_status_code: int | None = None,
+    messages: Sequence | None = None,
+) -> None:
+    if catalog_model is None or started is None:
+        return
+    input_tokens = None
+    output_tokens = None
+    for message in messages or ():
+        if not isinstance(message, AIMessage) or not isinstance(message.usage_metadata, dict):
+            continue
+        reported_input = message.usage_metadata.get("input_tokens")
+        reported_output = message.usage_metadata.get("output_tokens")
+        if type(reported_input) is int and reported_input >= 0:
+            input_tokens = (input_tokens or 0) + reported_input
+        if type(reported_output) is int and reported_output >= 0:
+            output_tokens = (output_tokens or 0) + reported_output
+    db.add(
+        ModelCallRecord(
+            actor_id=run.owner_id,
+            provider_id=catalog_model.provider_id,
+            model_id=catalog_model.id,
+            run_id=run.id,
+            external_id=catalog_model.external_id,
+            call_type="runtime_run",
+            available=failure is None,
+            latency_ms=round((time.perf_counter() - started) * 1000),
+            upstream_status_code=upstream_status_code,
+            failure=failure,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+        )
+    )
+
+
+async def settle_interrupted_run(
+    sessions: async_sessionmaker[AsyncSession],
+    run_id: str,
+    lease_token: str,
+    failure_code: str,
+    *,
+    catalog_model: ModelCatalog | None = None,
+    started: float | None = None,
+    model_usage: Sequence | None = None,
+    upstream_status_code: int | None = None,
+) -> tuple[AgentRun, bool]:
+    for _ in range(3):
+        interrupted_result: AgentRun | None = None
+        async with sessions.begin() as db:
+            run = await db.get(AgentRun, run_id)
+            if run is None:
+                raise RunConflictError("运行已不存在")
+            try:
+                if run.state == RunState.CANCEL_REQUESTED and run.lease_token == lease_token:
+                    interrupted_result = await acknowledge_cancel(db, run_id, lease_token)
+                    record_runtime_call(db, run, catalog_model, started, failure="cancelled", messages=model_usage)
+                elif run.state == RunState.RUNNING and run.lease_token == lease_token:
+                    if failure_code in set(RunTimeoutReason):
+                        interrupted_result = await timeout_run(db, run_id, lease_token, failure_code)
+                    else:
+                        interrupted_result = await fail_run(db, run_id, lease_token, failure_code)
+                    await record_model_availability(db, catalog_model, failure=failure_code)
+                    record_runtime_call(
+                        db,
+                        run,
+                        catalog_model,
+                        started,
+                        failure=failure_code,
+                        messages=model_usage,
+                        upstream_status_code=upstream_status_code,
+                    )
+                else:
+                    return run, False
+            except RunConflictError:
+                continue
+        if interrupted_result is not None:
+            return interrupted_result, True
+    async with sessions() as db:
+        latest = await db.get(AgentRun, run_id)
+        if latest is None:
+            raise RunConflictError("运行已不存在")
+        return latest, False

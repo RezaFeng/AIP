@@ -30,11 +30,9 @@ from app.models.artifact import Artifact
 from app.models.skill import Skill, SkillVersion
 from app.models.base import shanghai_now
 from app.models.skill import SkillDraft, SkillScript, SkillVersionFile
-from app.models.skill import SkillTemplate
 from app.models.tool import UserToolVersion
 from app.services.artifacts.store import artifact_root, enforce_owner_quota, scan_file, validate_file
 from app.services.artifacts.private_blob_store import delete_blob, read_blob, store_blob, using_s3
-from app.services.skills.reports import MAX_SKILL_TEMPLATES, validate_docx_template, validate_fields_schema
 from app.services.skills.service import package_path, validate_package
 from app.services.tools.definitions import validate_tool_definition, version_fields
 from app.services.tools.sandbox.script_runner import environment_output
@@ -204,24 +202,17 @@ async def draft_texts(db: AsyncSession, skill: Skill, files: dict) -> dict[str, 
 
 
 def execution_config(texts: dict[str, str]) -> dict:
-    """解析可携带的执行配置，拒绝未知能力与无法校验的外部引用。"""
     raw = texts.get(CONFIG_PATH, "{}")
-    # 拒绝 YAML 别名，避免循环引用和高倍展开的配置进入执行定义。
     if any(isinstance(token, (yaml.tokens.AliasToken, yaml.tokens.AnchorToken)) for token in yaml.scan(raw)):
         raise ValueError("执行配置不支持 YAML 锚点和别名")
     config = yaml.safe_load(raw) or {}
-    if not isinstance(config, dict) or set(config) - {"templates", "scripts", "required_tools"}:
-        raise ValueError("y-point.yaml 只支持 templates、scripts 和 required_tools")
-    templates, scripts, required = config.get("templates", {}), config.get("scripts", {}), config.get("required_tools", [])
-    if not isinstance(templates, dict) or len(templates) > MAX_SKILL_TEMPLATES:
-        raise ValueError("templates 必须是最多 10 个模板路径到 Schema 路径的映射")
+    if not isinstance(config, dict) or set(config) - {"scripts", "required_tools"}:
+        raise ValueError("y-point.yaml 只支持 scripts 和 required_tools")
+    scripts, required = config.get("scripts", {}), config.get("required_tools", [])
     if not isinstance(scripts, dict) or len(scripts) > 8:
         raise ValueError("每个 Skill 最多配置 8 个包内脚本")
     if not isinstance(required, list) or len(required) > 16 or any(not isinstance(name, str) or len(name) > 64 for name in required):
         raise ValueError("required_tools 必须是最多 16 个工具名称")
-    for path, schema_path in templates.items():
-        package_path(path)
-        package_path(schema_path)
     for path, spec in scripts.items():
         package_path(path)
         if not isinstance(spec, dict):
@@ -229,7 +220,6 @@ def execution_config(texts: dict[str, str]) -> dict:
     if len(set(required)) != len(required) or any(not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", name) for name in required):
         raise ValueError("必需工具名称不能重复，须为已注册的工具名称")
     return {
-        "templates": templates,
         "scripts": scripts,
         "required_tools": required,
     }
@@ -255,18 +245,6 @@ async def validate_draft(db: AsyncSession, skill: Skill, draft: SkillDraft, *, c
         config = execution_config(texts)
     except (ValueError, yaml.YAMLError) as exc:
         errors.append(str(exc))
-    for path, schema_path in config.get("templates", {}).items():
-        try:
-            if package_path(path) not in draft.files or not path.startswith("assets/templates/"):
-                raise ValueError("模板必须引用 assets/templates/ 中的文件")
-            if package_path(schema_path) not in texts or not schema_path.startswith("assets/schemas/"):
-                raise ValueError("字段契约必须引用 assets/schemas/ 中的文本文件")
-            schema = validate_fields_schema(json.loads(texts[schema_path]))
-            validate_docx_template(await read_resource(db, skill.owner_id, draft.files[path]), schema)
-        except (ValueError, TypeError, KeyError) as exc:
-            errors.append(f"{path}: {exc}")
-        except Exception:
-            errors.append(f"{path}: 模板内容或字段契约无法解析，请检查 DOCX、占位符和字段类型")
     digest = package_digest(draft.files)
     for path, spec in config.get("scripts", {}).items():
         try:
@@ -291,9 +269,6 @@ async def validate_draft(db: AsyncSession, skill: Skill, draft: SkillDraft, *, c
                     raise ValueError("当前文件包内容尚未通过脚本试运行，请准备依赖并重新试运行")
         except (ValueError, TypeError) as exc:
             errors.append(f"{path}: {exc}")
-    for path in draft.files:
-        if path.startswith("assets/templates/") and path.endswith(".docx") and path not in config.get("templates", {}):
-            warnings.append(f"{path}: 尚未关联字段契约，不会成为报告模板")
     for path, text in texts.items():
         if path.endswith(".md"):
             for reference in re.findall(r"\]\(([^\s)]+)\)", text):
@@ -409,9 +384,7 @@ async def replace_draft(db: AsyncSession, draft: SkillDraft, files: dict, expect
     removed = {entry["artifact_id"] for entry in draft.files.values()} - retained
     for artifact_id in removed:
         published = await db.scalar(select(SkillVersionFile.id).where(SkillVersionFile.artifact_id == artifact_id).limit(1))
-        template = await db.scalar(select(SkillTemplate.id).where(SkillTemplate.artifact_id == artifact_id).limit(1))
-        if published is None and template is None:
+        if published is None:
             resource = await db.get(Artifact, artifact_id)
             if resource is not None:
-                # 未发布的被替换草稿资源进入既有过期清理，历史发布资源继续保留。
                 resource.expires_at = shanghai_now(naive=True)

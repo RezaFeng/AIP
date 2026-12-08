@@ -18,11 +18,7 @@ from app.services.tools.execution import CURRENT_TOOL_CALL_ID
 from app.services.tools.registry import ToolContext, ToolSpec, attach_tool_spec
 
 
-TASK_LIST_PROMPT_FRAGMENT = (
-    "\n仅 3 步以上复杂任务使用 update_task_list，简单问答禁止调用。"
-    "每次提交完整清单且保持 id 不变，有 pending 时须保持唯一 in_progress；"
-    "每完成一步须在下一轮与下一步工具并行更新进度，严禁末尾批量跳标 completed。"
-)
+TASK_LIST_PROMPT_FRAGMENT = ""
 
 
 def extract_task_list_control_state(_run_id: str, msg: Any) -> dict[str, Any]:
@@ -45,7 +41,6 @@ def build_task_list_spec(run_id: str) -> ToolSpec:
         recovery=RecoveryPolicy.SAFE,
         call_kind=RunCallKind.PLAN,
         display_name="更新任务清单",
-        prompt_fragment=TASK_LIST_PROMPT_FRAGMENT,
         consumes_tool_budget=False,
         uses_execution_slot=False,
         control_plane=True,
@@ -79,7 +74,11 @@ def task_list_tool(context: ToolContext) -> BaseTool:
     tool = StructuredTool.from_function(
         coroutine=update_task_list,
         name=TASK_LIST_TOOL_NAME,
-        description="创建或更新当前复杂任务的动态步骤进度清单；仅在 3 步及以上多步骤任务中使用，简单问答禁止调用。",
+        description=(
+            "创建并更新当前会话的任务进度清单，向用户实时呈现工作计划（仅在 3 步及以上多步骤任务中使用，简单问答禁止调用）。"
+            "每次调用须提交完整任务列表（覆盖前序清单并保持各步骤 id 不变），有 pending 步骤时始终保持唯一 in_progress，"
+            "完成一步后立即标记 completed，不要积压到末尾批量更新。"
+        ),
         args_schema=UpdateTaskListIn,
         response_format="content_and_artifact",
     )

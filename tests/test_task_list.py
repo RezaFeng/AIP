@@ -26,11 +26,12 @@ from app.schemas.task_list import (
     prepare_inherited_task_list,
     reconcile_task_list_for_terminal_state,
 )
-from app.services.harness.context import RuntimeRunConfig, build_system_prompt
+from app.services.harness.context import prepare_step_context
+from app.services.harness.engine import execute_text_run
+from app.services.harness.graph import RuntimeRunConfig
+from app.services.harness.prompts import TASK_LIST_REMINDER_INTERVAL, build_system_prompt
 from app.services.runs.streaming.ag_ui import RunProjection, load_projection, projection_messages
 from app.services.runs.queries import load_run_calls
-from app.services.harness.context import TASK_LIST_REMINDER_INTERVAL, prepare_step_context
-from app.services.harness.engine import execute_text_run
 from app.services.runs.interrupts import persist_interrupt, resolve_interrupt
 from app.services.runs.lifecycle import (
     acknowledge_cancel,
@@ -45,7 +46,7 @@ from app.services.runs.lifecycle import (
     resume_interrupted_run,
     timeout_run,
 )
-from app.services.harness.tool_assembly import TaskListToolSource, make_worker_tool_resolver
+from app.services.tools.assembly import TaskListToolSource, make_worker_tool_resolver
 from app.services.tools.registry import ToolContext, ToolSpec, attach_tool_spec
 from tests.test_ag_ui import environment, validate_frames
 
@@ -225,7 +226,8 @@ def test_task_list_tool_returns_markdown_artifact_and_enforces_limits(tmp_path: 
                 lease_token = claimed.lease_token
 
                 resolver = make_worker_tool_resolver(sessions, sources=(TaskListToolSource(),))
-                tools, interrupt_on = await resolver(db, claimed)
+                resolved = await resolver(db, claimed)
+                tools, interrupt_on = resolved.tools, resolved.interrupt_on
                 assert [t.name for t in tools] == [TASK_LIST_TOOL_NAME]
                 assert interrupt_on == {}
 
@@ -254,11 +256,20 @@ def test_task_list_tool_returns_markdown_artifact_and_enforces_limits(tmp_path: 
                     agent_max_output_tokens=None,
                     model_id=99,
                 )
-                no_tools, _ = await resolver(db, no_tool_run)
+                no_tools = (await resolver(db, no_tool_run)).tools
                 assert no_tools == []
 
-                prompt_a = build_system_prompt(RuntimeRunConfig.from_run(claimed, tools))
-                prompt_b = build_system_prompt(RuntimeRunConfig.from_run(claimed, tools))
+                cfg = RuntimeRunConfig.from_run(claimed, tools)
+                prompt_a = build_system_prompt(
+                    agent_instructions=cfg.system_prompt,
+                    tool_names=cfg.tool_names,
+                    tool_prompt_fragments=cfg.tool_prompt_fragments,
+                )
+                prompt_b = build_system_prompt(
+                    agent_instructions=cfg.system_prompt,
+                    tool_names=cfg.tool_names,
+                    tool_prompt_fragments=cfg.tool_prompt_fragments,
+                )
                 assert prompt_a == prompt_b
                 assert TASK_LIST_TOOL_NAME in prompt_a
 
@@ -407,7 +418,7 @@ def test_task_list_tool_returns_markdown_artifact_and_enforces_limits(tmp_path: 
                 )
                 capped_claimed = await claim_run(db, capped_run.id)
                 resolver = make_worker_tool_resolver(sessions, sources=(TaskListToolSource(),))
-                capped_tools, _ = await resolver(db, capped_claimed)
+                capped_tools = (await resolver(db, capped_claimed)).tools
                 capped_plan_tool = capped_tools[0]
 
             for step in range(MAX_TASK_LIST_UPDATES_PER_RUN):
@@ -477,18 +488,22 @@ def test_ephemeral_tail_recitation_preserves_message_history(tmp_path: Path) -> 
                     "task_list": task_snapshot,
                     "steps_since_task_update": 1,
                 },
-                config=config,
+                system_prompt_text=build_system_prompt(agent_instructions=config.system_prompt, tool_names=config.tool_names),
+                context_window=config.context_window,
+                max_output_tokens=config.max_output_tokens,
+                request_input_budget=config.request_input_budget(),
+                compaction_input_budget=config.compaction_input_budget(),
+                compaction_trigger_tokens=config.compaction_summarization_limits()[0],
                 sessions=sessions,
                 run_id=claimed.id,
                 all_tools=[],
                 deferred_tools={},
                 tool_specs={},
                 allowed_names=frozenset(),
-                skill_files={},
                 summarizer=None,
                 budget_observer=None,
             )
-            assert "[Harness 任务进度锚点]" not in str(prepared_fresh.messages[-1].content)
+            assert "<system-reminder>" not in str(prepared_fresh.messages[-1].content)
 
             prepared_stale, _, _ = await prepare_step_context(
                 {
@@ -499,18 +514,22 @@ def test_ephemeral_tail_recitation_preserves_message_history(tmp_path: Path) -> 
                     "task_list": task_snapshot,
                     "steps_since_task_update": TASK_LIST_REMINDER_INTERVAL,
                 },
-                config=config,
+                system_prompt_text=build_system_prompt(agent_instructions=config.system_prompt, tool_names=config.tool_names),
+                context_window=config.context_window,
+                max_output_tokens=config.max_output_tokens,
+                request_input_budget=config.request_input_budget(),
+                compaction_input_budget=config.compaction_input_budget(),
+                compaction_trigger_tokens=config.compaction_summarization_limits()[0],
                 sessions=sessions,
                 run_id=claimed.id,
                 all_tools=[],
                 deferred_tools={},
                 tool_specs={},
                 allowed_names=frozenset(),
-                skill_files={},
                 summarizer=None,
                 budget_observer=None,
             )
-            assert "[Harness 任务进度锚点]" in str(prepared_stale.messages[-1].content)
+            assert "<system-reminder>" in str(prepared_stale.messages[-1].content)
             assert "s2: 执行计算 (in_progress)" in str(prepared_stale.messages[-1].content)
             assert recent_messages[-1].content == "calc result"
             assert prepared_stale.messages[:-1] == recent_messages[:-1]
@@ -525,21 +544,25 @@ def test_ephemeral_tail_recitation_preserves_message_history(tmp_path: Path) -> 
                     "task_list": task_snapshot,
                     "steps_since_task_update": 0,
                 },
-                config=config,
+                system_prompt_text=build_system_prompt(agent_instructions=config.system_prompt, tool_names=config.tool_names),
+                context_window=config.context_window,
+                max_output_tokens=config.max_output_tokens,
+                request_input_budget=config.request_input_budget(),
+                compaction_input_budget=config.compaction_input_budget(),
+                compaction_trigger_tokens=config.compaction_summarization_limits()[0],
                 sessions=sessions,
                 run_id=claimed.id,
                 all_tools=[],
                 deferred_tools={},
                 tool_specs={},
                 allowed_names=frozenset(),
-                skill_files={},
                 summarizer=None,
                 budget_observer=None,
             )
-            assert "[Harness 任务进度锚点]" in str(prepared_inherited.messages[-1].content)
+            assert "<system-reminder>" in str(prepared_inherited.messages[-1].content)
             assert inherited_messages[-1].content == "继续完成剩余步骤"
 
-            tight_config = RuntimeRunConfig.from_run(claimed, [], context_window=2048)
+            tight_config = RuntimeRunConfig.from_run(claimed, [], context_window=6144)
             summarized_inputs: list[list] = []
 
             async def fake_summarizer(seed: list) -> str:
@@ -547,12 +570,12 @@ def test_ephemeral_tail_recitation_preserves_message_history(tmp_path: Path) -> 
                 return "已压缩较早历史"
 
             long_history = [
-                HumanMessage(id="h1", content="需求背景：" + ("分析季度财务报表营收成本毛利率与现金流变化趋势；" * 12)),
-                AIMessage(id="a1", content="第一阶段记录：" + ("已核对各事业部收入口径并排查异常波动科目；" * 12)),
-                HumanMessage(id="h2", content="补充约束：" + ("对比去年同期并拆解区域渠道占比及大客户贡献；" * 12)),
-                AIMessage(id="a2", content="第二阶段记录：" + ("已完成华东华南华北核心渠道的同比环比汇总；" * 12)),
-                HumanMessage(id="h3", content="继续分析：" + ("补充重点产品线毛利结构与费用率变化说明；" * 12)),
-                AIMessage(id="a3", content="第三阶段记录：" + ("已整理研发销售管理三费明细并生成校验表；" * 12)),
+                HumanMessage(id="h1", content="需求背景：" + ("分析季度财务报表营收成本毛利率与现金流变化趋势；" * 40)),
+                AIMessage(id="a1", content="第一阶段记录：" + ("已核对各事业部收入口径并排查异常波动科目；" * 40)),
+                HumanMessage(id="h2", content="补充约束：" + ("对比去年同期并拆解区域渠道占比及大客户贡献；" * 40)),
+                AIMessage(id="a2", content="第二阶段记录：" + ("已完成华东华南华北核心渠道的同比环比汇总；" * 40)),
+                HumanMessage(id="h3", content="继续分析：" + ("补充重点产品线毛利结构与费用率变化说明；" * 4)),
+                AIMessage(id="a3", content="第三阶段记录：" + ("已整理研发销售管理三费明细并生成校验表；" * 4)),
                 HumanMessage(id="h4", content="请推进剩余步骤"),
             ]
             prepared_compacted, removals, summary_text = await prepare_step_context(
@@ -564,22 +587,26 @@ def test_ephemeral_tail_recitation_preserves_message_history(tmp_path: Path) -> 
                     "task_list": task_snapshot,
                     "steps_since_task_update": TASK_LIST_REMINDER_INTERVAL,
                 },
-                config=tight_config,
+                system_prompt_text=build_system_prompt(agent_instructions=tight_config.system_prompt, tool_names=tight_config.tool_names),
+                context_window=tight_config.context_window,
+                max_output_tokens=tight_config.max_output_tokens,
+                request_input_budget=tight_config.request_input_budget(),
+                compaction_input_budget=tight_config.compaction_input_budget(),
+                compaction_trigger_tokens=tight_config.compaction_summarization_limits()[0],
                 sessions=sessions,
                 run_id=claimed.id,
                 all_tools=[],
                 deferred_tools={},
                 tool_specs={},
                 allowed_names=frozenset(),
-                skill_files={},
                 summarizer=fake_summarizer,
                 budget_observer=None,
             )
             assert summary_text == "已压缩较早历史"
             assert len(removals) >= 2
             assert summarized_inputs
-            assert all("[Harness 任务进度锚点]" not in str(m.content) for m in summarized_inputs[0])
-            assert "[Harness 任务进度锚点]" in str(prepared_compacted.messages[-1].content)
+            assert all("<system-reminder>" not in str(m.content) for m in summarized_inputs[0])
+            assert "<system-reminder>" in str(prepared_compacted.messages[-1].content)
 
     asyncio.run(exercise())
 
@@ -603,7 +630,7 @@ def test_step_linked_tool_calls_and_ag_ui_projection(tmp_path: Path) -> None:
                 )
 
             async def resolve_tools(db, active_run):
-                tl_tools, _ = await make_worker_tool_resolver(sessions, sources=(TaskListToolSource(),))(db, active_run)
+                tl_tools = (await make_worker_tool_resolver(sessions, sources=(TaskListToolSource(),))(db, active_run)).tools
 
                 @tool("demo_echo", description="返回测试回显")
                 async def demo_echo(text: str) -> str:
@@ -812,7 +839,7 @@ def test_cross_run_task_list_inheritance_and_clean_reset(tmp_path: Path) -> None
             assert finished_run2.task_list is not None
             assert [item["status"] for item in finished_run2.task_list["items"]] == ["completed", "completed", "completed"]
             assert model2.seen_messages
-            assert "[Harness 任务进度锚点]" in str(model2.seen_messages[0][-1].content)
+            assert "<system-reminder>" in str(model2.seen_messages[0][-1].content)
             assert "t2: 步骤二 (in_progress)" in str(model2.seen_messages[0][-1].content)
 
             async with sessions() as db:
@@ -874,7 +901,7 @@ def test_task_list_ag_ui_projection_approval_and_terminal_states(tmp_path: Path)
                 )
                 claimed = await claim_run(db, run.id)
                 token = claimed.lease_token
-                tools, _ = await make_worker_tool_resolver(sessions, sources=(TaskListToolSource(),))(db, claimed)
+                tools = (await make_worker_tool_resolver(sessions, sources=(TaskListToolSource(),))(db, claimed)).tools
                 plan_tool = tools[0]
 
             _, snap1 = await plan_tool.coroutine(
@@ -909,7 +936,7 @@ def test_task_list_ag_ui_projection_approval_and_terminal_states(tmp_path: Path)
                 resumed_token = resumed.lease_token
 
             async with sessions.begin() as db:
-                resumed_tools, _ = await make_worker_tool_resolver(sessions, sources=(TaskListToolSource(),))(db, resumed)
+                resumed_tools = (await make_worker_tool_resolver(sessions, sources=(TaskListToolSource(),))(db, resumed)).tools
                 plan_tool_resumed = resumed_tools[0]
 
             _, snap2 = await plan_tool_resumed.coroutine(
@@ -970,7 +997,7 @@ def test_task_list_ag_ui_projection_approval_and_terminal_states(tmp_path: Path)
                     model_id=1,
                 )
                 failed_claimed = await claim_run(db, failed_run.id)
-                failed_tools, _ = await make_worker_tool_resolver(sessions, sources=(TaskListToolSource(),))(db, failed_claimed)
+                failed_tools = (await make_worker_tool_resolver(sessions, sources=(TaskListToolSource(),))(db, failed_claimed)).tools
 
             await failed_tools[0].coroutine(
                 tasks=[
@@ -1005,7 +1032,7 @@ def test_task_list_ag_ui_projection_approval_and_terminal_states(tmp_path: Path)
                     model_id=1,
                 )
                 timeout_claimed = await claim_run(db, timeout_target.id)
-                timeout_tools, _ = await make_worker_tool_resolver(sessions, sources=(TaskListToolSource(),))(db, timeout_claimed)
+                timeout_tools = (await make_worker_tool_resolver(sessions, sources=(TaskListToolSource(),))(db, timeout_claimed)).tools
 
             await timeout_tools[0].coroutine(tasks=[{"id": "1", "title": "耗时步骤", "status": "in_progress"}])
 

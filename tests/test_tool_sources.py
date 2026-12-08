@@ -29,7 +29,7 @@ from app.services.tools.registry import (
     unregister_tool_source,
 )
 from app.services.tools.user_tools import load_run_tool
-from app.services.harness.tool_assembly import make_worker_tool_resolver
+from app.services.tools.assembly import make_worker_tool_resolver
 from tests.ag_ui_helpers import submit_agent_run
 from tests.test_ag_ui import environment
 

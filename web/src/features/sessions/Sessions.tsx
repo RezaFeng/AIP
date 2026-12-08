@@ -587,16 +587,6 @@ export default function Sessions() {
     return stop;
   }, [activeRun?.id, activeRun?.session_id, sessionId, streamRevision, denyRunAccess, publishRun]);
 
-  useEffect(() => {
-    if (!lastRun || lastRun.state !== "completed" || !lastRun.publish_answer_artifact) return;
-    return observeProcess(lastRun.id, {
-      onFrame: () => undefined,
-      onRun: () => setMessageRevision(value => value + 1),
-      onResource: () => setMessageRevision(value => value + 1),
-      onDenied: denyRunAccess,
-    }, true, true);
-  }, [lastRun?.id, lastRun?.state, lastRun?.publish_answer_artifact, denyRunAccess]);
-
   const currentRun = activeRun || lastRun;
   const currentProcess = process?.runId === currentRun?.id ? process?.state : undefined;
 
@@ -779,7 +769,7 @@ export default function Sessions() {
       if (!next) {
         const props = {
           model_id: selected.model_id ?? undefined,
-          expected_session_version: selected.version, publish_answer_artifact: false, require_mcp_approval: requireMcpApproval,
+          expected_session_version: selected.version, require_mcp_approval: requireMcpApproval,
           artifact_ids: files.flatMap(item => item.artifact ? [item.artifact.id] : []),
           context_artifact_ids: files.flatMap(item => item.context && item.artifact ? [item.artifact.id] : []),
           ...(tempSkillIds.length ? { skill_ids: tempSkillIds } : {}),

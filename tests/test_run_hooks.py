@@ -30,7 +30,7 @@ from app.services.runs.hooks import (
 )
 from app.services.runs.interrupts import persist_interrupt, resolve_interrupt
 from app.services.runs.lifecycle import RunConflictError, claim_run, create_run, fail_run, resume_interrupted_run
-from app.services.sessions.runs import create_session_run
+from app.services.sessions.submission import create_session_run
 from app.services.workspace.hooks import register_workspace_run_hooks
 
 

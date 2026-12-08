@@ -9,6 +9,8 @@ from typing import Any
 from app.core.enums.mcp import McpToolSchemaMode
 
 BASE_DIR = Path(__file__).resolve().parents[2]
+MIN_CONTEXT_INPUT_TOKENS = 512
+CONTEXT_OVERHEAD_TOKENS = 512
 
 
 @dataclass(frozen=True, slots=True)

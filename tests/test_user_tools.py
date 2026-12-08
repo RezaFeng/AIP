@@ -62,7 +62,7 @@ from app.services.tools.definitions import (
     validate_tool_definition,
 )
 from app.services.tools.user_tools import snapshot_run_tools
-from app.services.harness.tool_assembly import make_worker_tool_resolver
+from app.services.tools.assembly import make_worker_tool_resolver
 
 
 class ToolModel(FakeMessagesListChatModel):

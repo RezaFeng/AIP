@@ -23,6 +23,7 @@ from app.services.artifacts.store import (
     can_access_result_source,
     stage_generated_artifact,
 )
+from app.services.skills.package_runtime import load_run_skill_package_bytes
 from app.services.tools.builtin.session_files import find_readable_session_file
 from app.services.tools.execution import effective_tool_timeout
 from app.services.tools.registry import ToolContext
@@ -37,13 +38,7 @@ from app.services.tools.sandbox.provider import (
 from app.services.tools.sandbox.sessions import ManagedSandboxHandle, SandboxSessionManager
 
 
-CODE_EXECUTION_PROMPT_FRAGMENT = (
-    "\n计算、绘图或生成 DOCX/XLSX/PPTX/PDF/图片优先用常驻内核 execute_python"
-    "（execute_bash 仅限系统命令，勿跑内联 Python 或 sed 改稿）："
-    "同会话共享沙箱（/workspace 读写，/input/ 只读）；"
-    "/output/<文件名> 持久保留可回读自检，新增或修改自动暂存为交付物（也可用 publish_files）；"
-    "预装 pandas/matplotlib/openpyxl/python-docx/python-pptx/reportlab/pypdf 及 soe_fonts。"
-)
+CODE_EXECUTION_PROMPT_FRAGMENT = ""
 
 
 def safe_input_filename(raw_name: str, used: set[str]) -> str:
@@ -180,6 +175,19 @@ async def sync_artifacts_to_sandbox(
         }
         changed = True
         mounted_summary.append({"artifact_id": art_id, "filename": safe_name, "path": f"/input/{safe_name}", "byte_size": expected_size})
+
+    async with context.sessions() as db:
+        skill_blobs = await load_run_skill_package_bytes(db, context.run_id, context.owner_id)
+    for virtual_path, raw_blob in skill_blobs.items():
+        rel_skill_path = virtual_path.lstrip("/")
+        digest = hashlib.sha256(raw_blob).hexdigest()
+        sync_key = f"skill:{rel_skill_path}"
+        existing_skill = new_synced.get(sync_key)
+        if isinstance(existing_skill, dict) and existing_skill.get("sha256") == digest and existing_skill.get("byte_size") == len(raw_blob):
+            continue
+        await handle.instance.write_file(rel_skill_path, raw_blob, append=False)
+        new_synced[sync_key] = {"sha256": digest, "byte_size": len(raw_blob)}
+        changed = True
 
     if changed:
         handle.synced_inputs = new_synced

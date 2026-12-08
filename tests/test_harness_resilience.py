@@ -20,9 +20,8 @@ from app.models.session import AgentSession
 from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
 from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import claim_run, create_run, request_cancel
-from app.services.sessions.ag_ui_history import public_history
+from app.services.sessions.history import load_session_message_details, public_history
 from app.services.tools.builtin.session_files import publish_workspace_file_tool
-from app.services.sessions.runs import load_session_message_details
 from app.services.tools.builtin.workspace_fs import (
     edit_workspace_file_tool,
     read_workspace_file_tool,

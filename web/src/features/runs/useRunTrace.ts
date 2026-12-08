@@ -109,8 +109,7 @@ export function useRunTrace(id: string) {
         onDenied: revoke,
         shouldSubscribe: snapshot => {
           const current = latest ?? snapshot.run;
-          return !terminalRunStates.has(current.state)
-            || current.state === "completed" && Boolean(current.publish_answer_artifact) && !snapshot.resources_complete;
+          return !terminalRunStates.has(current.state);
         },
       });
     }

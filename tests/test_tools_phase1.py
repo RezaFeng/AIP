@@ -41,7 +41,7 @@ from app.services.tools.builtin.session_files import list_session_files_tool, re
 from app.services.tools.execution import CURRENT_TOOL_CALL_ID
 from app.services.tools.registry import ToolContext
 from app.services.tools.builtin.tool_results import deliver_script_result, result_reader_tool
-from app.services.harness.tool_assembly import ScriptToolSource, make_worker_tool_resolver
+from app.services.tools.assembly import ScriptToolSource, make_worker_tool_resolver
 from tests.test_ag_ui import environment
 
 

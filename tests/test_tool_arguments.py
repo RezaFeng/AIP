@@ -23,7 +23,7 @@ from app.models.run import AgentRunEvent
 from app.models.base import Base
 from app.models.tool import AgentTool, ToolInvocation, UserTool, UserToolVersion
 import app.services.tools.sandbox.script_runner as tool_environments
-import app.services.harness.tool_assembly as worker_tools
+import app.services.tools.assembly as worker_tools
 from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import create_run
 from app.services.tools.user_tools import snapshot_run_tools
@@ -105,7 +105,7 @@ def test_missing_script_fields_can_be_repaired_in_same_run(tmp_path: Path, monke
         async def remote(url, name, arguments, token, timeout, expected_schema, **kwargs):
             return await sandbox("mcp", "", arguments, timeout)
 
-        import app.services.harness.managed_sources as managed_tools
+        import app.services.tools.sources_managed as managed_tools
 
         monkeypatch.setattr(managed_tools, "run_script", sandbox)
         monkeypatch.setattr("app.services.mcp.provider.invoke_mcp_tool", remote)

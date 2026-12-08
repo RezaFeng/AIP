@@ -515,7 +515,6 @@ async def stage_generated_artifact(
     data: bytes,
     root: Path,
     *,
-    template_source: dict | None = None,
     tool_result: dict | None = None,
     replace_pending: bool = False,
     settings: ArtifactStorageSettings | None = None,
@@ -558,13 +557,11 @@ async def stage_generated_artifact(
             and existing.tool_result is None
             and tool_result is None
             and existing.filename == filename
-            and existing.template_source == template_source
         )
         if (
             existing.sha256 == digest
             and existing.filename == filename
             and existing.state == target_state
-            and existing.template_source == template_source
             and existing.tool_result == tool_result
         ):
             return existing
@@ -618,7 +615,6 @@ async def stage_generated_artifact(
                     current_existing.owner_id != owner_id
                     or current_existing.state != ArtifactState.PENDING
                     or current_existing.tool_result is not None
-                    or current_existing.template_source != template_source
                     or current_existing.filename != filename
                     or current_existing.is_deleted != 0
                     or current_existing.status != 1
@@ -653,7 +649,6 @@ async def stage_generated_artifact(
                     byte_size=len(data),
                     sha256=digest,
                     storage_key=key,
-                    template_source=template_source,
                     tool_result=tool_result,
                     source=ArtifactOrigin.GENERATED,
                     state=target_state,
@@ -708,7 +703,6 @@ async def stage_generated_artifact(
             and existing.sha256 == digest
             and existing.filename == filename
             and existing.state == target_state
-            and existing.template_source == template_source
             and existing.tool_result == tool_result
         ):
             return existing
@@ -716,60 +710,6 @@ async def stage_generated_artifact(
     except BaseException:
         await _cleanup_uncommitted_blob(root, key, remote_attempted=remote_attempted, settings=active)
         raise
-
-
-async def publish_pending_answers(
-    sessions: async_sessionmaker[AsyncSession],
-    root: Path,
-    *,
-    limit: int = 100,
-    settings: ArtifactStorageSettings | None = None,
-    redis_enabled: bool = False,
-) -> int:
-    """补发已完成 Run 的最终文本产物；重复扫描使用固定发布键。"""
-    if not 1 <= limit <= 1000:
-        raise ValueError("无效的产物补发数量")
-    published = 0
-    now = shanghai_now(naive=True)
-    async with sessions() as db:
-        existing = select(Artifact.id).where(Artifact.run_id == AgentRun.id, Artifact.publication_key == "final-answer-v1").exists()
-        statement = (
-            select(AgentRun.id)
-            .where(
-                AgentRun.state == RunState.COMPLETED,
-                AgentRun.publish_answer_artifact.is_(True),
-                ~existing,
-                or_(AgentRun.answer_artifact_retry_at.is_(None), AgentRun.answer_artifact_retry_at <= now),
-            )
-            .order_by(AgentRun.update_time, AgentRun.id)
-            .limit(limit)
-        )
-        run_ids = (await db.scalars(statement)).all()
-    for run_id in run_ids:
-        async with sessions() as db:
-            answer = await db.scalar(select(AgentRunMessage.content).where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.ASSISTANT))
-        if answer is None:
-            async with sessions.begin() as db:
-                await db.execute(update(AgentRun).where(AgentRun.id == run_id).values(answer_artifact_retry_at=shanghai_now(naive=True) + timedelta(hours=1)))
-            continue
-        try:
-            await publish_generated_artifact(
-                sessions,
-                run_id,
-                "final-answer-v1",
-                "answer.txt",
-                answer.encode("utf-8"),
-                root,
-                settings=settings,
-                redis_enabled=redis_enabled,
-            )
-        except (ArtifactValidationError, OSError, Boto3Error, BotoCoreError, ClientError) as exc:
-            logger.warning("运行 {} 的回答产物未发布：{}", run_id, type(exc).__name__)
-            async with sessions.begin() as db:
-                await db.execute(update(AgentRun).where(AgentRun.id == run_id).values(answer_artifact_retry_at=shanghai_now(naive=True) + timedelta(hours=1)))
-            continue
-        published += 1
-    return published
 
 
 async def _remove_unreferenced_local_files(sessions: async_sessionmaker[AsyncSession], paths: list[Path], *, limit: int) -> int:

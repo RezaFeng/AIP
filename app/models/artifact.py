@@ -36,8 +36,6 @@ class Artifact(CustomBaseModel):
 
     tool_result: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True, comment="MCP 单次响应的脱敏结果范围与调用来源")
 
-    template_source: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="生成报告固定的 Skill 与模板来源快照")
-
 
 class ArtifactSource(CustomBaseModel):
     __table_name__ = "artifact_source"

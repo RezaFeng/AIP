@@ -28,7 +28,7 @@ from app.services.worker.dispatcher import dispatch_next_run
 from app.services.harness.engine import execute_text_run
 from app.services.runs.interrupts import resolve_interrupt
 from app.services.runs.lifecycle import create_run
-from app.services.harness.tool_assembly import McpToolSource, make_worker_tool_resolver
+from app.services.tools.assembly import McpToolSource, make_worker_tool_resolver
 import app.services.mcp.tools as mcp_tools
 from tests.test_mcp_results import remote_server
 from tests.test_mcp_run_sessions import database

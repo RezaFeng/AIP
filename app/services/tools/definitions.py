@@ -116,12 +116,6 @@ BUILTIN_TOOL_CATALOG: tuple[BuiltinToolEntry, ...] = (
         tier="system",
     ),
     BuiltinToolEntry(
-        model_name="render_skill_document",
-        display_name="渲染技能模板文档",
-        description="按本轮固定 Skill 版本的 DOCX 模板与字段契约生成报告文件",
-        tier="system",
-    ),
-    BuiltinToolEntry(
         model_name="read_workspace_delivery",
         display_name="读取工作区交付",
         description="按字符偏移分页读取授权工作区前序或参考成员交付正文",

@@ -20,7 +20,6 @@ from app.core.enums.common import Visibility
 from app.core.enums.tool import ToolEnvironmentState, ToolKind, ToolLeaseKind
 from app.models.skill import Skill, SkillVersion
 from app.models.skill import SkillDraft, SkillScript, SkillVersionFile
-from app.models.skill import SkillTemplate
 from app.models.tool import UserTool, UserToolVersion
 from app.schemas.skill_package import SkillDraftUpdateIn
 from app.services.artifacts.store import ArtifactValidationError
@@ -45,7 +44,6 @@ from app.services.skills.packages import (
     validate_draft,
     version_entries,
 )
-from app.services.skills.reports import validate_fields_schema
 from app.services.skills.service import package_path, validate_package
 from app.services.tools.sandbox.script_runner import (
     environment_output,
@@ -294,30 +292,6 @@ async def publish_skill_draft(db: AsyncSession, skill_id: int, owner_id: int, ex
         manifest = [dict(entry, path=path, package_file=True) for path, entry in sorted(draft.files.items())]
         for path, entry in draft.files.items():
             db.add(SkillVersionFile(skill_id=skill_id, skill_version=next_version, path=path, artifact_id=entry["artifact_id"], sha256=entry["sha256"]))
-        for path, schema_path in report["config"].get("templates", {}).items():
-            entry = draft.files[path]
-            schema = validate_fields_schema(json.loads(texts[schema_path]))
-            manifest.append(
-                {
-                    "path": path,
-                    "filename": PurePosixPath(path).name,
-                    "bytes": entry["bytes"],
-                    "sha256": entry["sha256"],
-                    "report_template": True,
-                    "template_key": path.casefold(),
-                    "artifact_id": entry["artifact_id"],
-                    "fields_schema": schema,
-                },
-            )
-            db.add(
-                SkillTemplate(
-                    skill_id=skill_id,
-                    skill_version=next_version,
-                    template_key=path.casefold(),
-                    artifact_id=entry["artifact_id"],
-                    fields_schema=schema,
-                ),
-            )
         bindings = list(await db.scalars(select(SkillScript).where(SkillScript.skill_id == skill_id, SkillScript.package_hash == report["content_hash"])))
         for binding in bindings:
             tool = await db.get(UserTool, binding.tool_id)

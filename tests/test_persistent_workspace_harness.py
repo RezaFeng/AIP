@@ -26,13 +26,12 @@ from app.models.session import AgentSession
 from app.services.artifacts.store import MAX_FILES
 from app.services.harness.context import (
     DEFAULT_COMPACTION_INPUT_BUDGET,
-    RuntimeRunConfig,
     mask_old_tool_observations,
     prepare_step_context,
 )
-from app.services.harness.context import RunAuthorizationSnapshot, RunBudgets, RunContext
+from app.services.harness.graph import RunAuthorizationSnapshot, RunBudgets, RunContext, RuntimeRunConfig
+from app.services.harness.prompts import build_system_prompt
 from app.services.runs.lifecycle import claim_run, create_run
-from app.services.harness.tool_step import HarnessToolPipeline
 from app.services.tools.builtin.session_files import delete_session_file_tool, publish_workspace_file_tool
 from app.services.tools.builtin.workspace_fs import (
     list_workspace_files_tool,
@@ -310,122 +309,24 @@ def test_context_compaction_active_when_context_window_none_and_folds_old_tool_c
             )
             prepared, _removals, _summary = await prepare_step_context(
                 state,
-                config=run_cfg,
+                system_prompt_text=build_system_prompt(agent_instructions=run_cfg.system_prompt, tool_names=run_cfg.tool_names),
+                context_window=run_cfg.context_window,
+                max_output_tokens=run_cfg.max_output_tokens,
+                request_input_budget=run_cfg.request_input_budget(),
+                compaction_input_budget=run_cfg.compaction_input_budget(),
+                compaction_trigger_tokens=run_cfg.compaction_summarization_limits()[0],
                 sessions=sessions,
                 run_id=claimed.id,
                 all_tools=(),
                 deferred_tools={},
                 tool_specs={},
                 allowed_names=frozenset(),
-                skill_files={},
                 summarizer=None,
                 budget_observer=observer,
             )
             assert observed and observed[0]["fits"] is None
             first_ai = next(m for m in prepared.messages if isinstance(m, AIMessage))
             assert len(first_ai.tool_calls[0]["args"]["code"]) < 400
-        finally:
-            await engine.dispose()
-
-    asyncio.run(scenario())
-
-
-def test_noop_execute_python_circuit_hint_in_tool_pipeline(tmp_path: Path) -> None:
-    async def scenario() -> None:
-        engine, sessions, claimed, _ctx, settings = await _setup_active_run(tmp_path)
-        try:
-            call_counter = 0
-
-            @tool("execute_python", description="fake python runner")
-            async def fake_execute_python(code: str) -> str:
-                nonlocal call_counter
-                call_counter += 1
-                if call_counter <= 2:
-                    return json.dumps(
-                        {
-                            "exit_code": 0,
-                            "stdout": "ok",
-                            "stderr": "",
-                            "workspace_changed_files": [],
-                            "artifacts": [],
-                        },
-                        ensure_ascii=False,
-                    )
-                return json.dumps(
-                    {
-                        "exit_code": 0,
-                        "stdout": "saved",
-                        "stderr": "",
-                        "workspace_changed_files": ["drafts/out.md"],
-                        "artifacts": [],
-                    },
-                    ensure_ascii=False,
-                )
-
-            spec = ToolSpec(
-                name="execute_python",
-                factory=lambda _c: fake_execute_python,
-                enabled=lambda _r: True,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.IDEMPOTENT,
-            )
-            run_context = RunContext(
-                run_id=claimed.id,
-                owner_id=1,
-                lease_token=claimed.lease_token,
-                thread_id=claimed.thread_id,
-                budgets=RunBudgets(
-                    model_timeout_seconds=None,
-                    tool_timeout_seconds=30,
-                    max_total_tokens=None,
-                    tool_call_concurrency=2,
-                ),
-                authorization=RunAuthorizationSnapshot(
-                    allowed_names=frozenset({"execute_python"}),
-                    deferred_tools={},
-                    tool_specs={"execute_python": spec},
-                    skill_paths=frozenset(),
-                    skill_allowed_tools={},
-                ),
-                settings=settings,
-            )
-            pipeline = HarnessToolPipeline(
-                run_context,
-                sessions=sessions,
-                tools=[fake_execute_python],
-                interrupt_on={},
-                skill_files={},
-                session_allowed_names=set(),
-                resuming_call_ids=set(),
-            )
-
-            def state_with_call(cid: str, noop_count: int = 0) -> dict:
-                return {
-                    "messages": [
-                        HumanMessage(content="go"),
-                        AIMessage(content="", tool_calls=[{"id": cid, "name": "execute_python", "args": {"code": "print(1)"}}]),
-                    ],
-                    "mcp_tool_selection": {},
-                    "active_skill_state": {},
-                    "summary": "",
-                    "consecutive_noop_code_calls": noop_count,
-                }
-
-            out1 = await pipeline.execute_action_calls(state_with_call("c1", 0), {})
-            body1 = json.loads(str(out1["messages"][0].content))
-            assert "harness_notice" not in body1
-            assert out1["consecutive_noop_code_calls"] == 1
-
-            out2 = await pipeline.execute_action_calls(state_with_call("c2", out1["consecutive_noop_code_calls"]), {})
-            body2 = json.loads(str(out2["messages"][0].content))
-            assert "harness_notice" in body2
-            assert out2["consecutive_noop_code_calls"] == 2
-
-            out3 = await pipeline.execute_action_calls(state_with_call("c3", out2["consecutive_noop_code_calls"]), {})
-            body3 = json.loads(str(out3["messages"][0].content))
-            assert "harness_notice" not in body3
-            assert out3["consecutive_noop_code_calls"] == 0
         finally:
             await engine.dispose()
 

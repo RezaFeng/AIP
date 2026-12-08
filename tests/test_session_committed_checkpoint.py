@@ -200,3 +200,42 @@ def test_migration_100_backfills_committed_checkpoint_id(tmp_path: Path) -> None
             await engine2.dispose()
 
     asyncio.run(seed_and_verify())
+
+
+def test_migration_103_drops_skill_templates_and_answer_artifacts(tmp_path: Path) -> None:
+    database = tmp_path / "mig-103.db"
+    env = {
+        **os.environ,
+        "DB_BACKEND": "sqlite",
+        "SQLITE_DATABASE": str(database),
+    }
+    root = Path(__file__).resolve().parents[1]
+    proc = subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    async def inspect_schema() -> None:
+        from sqlalchemy import inspect as sa_inspect
+
+        engine = create_async_engine(f"sqlite+aiosqlite:///{database}")
+        try:
+            async with engine.connect() as conn:
+                tables = await conn.run_sync(lambda sync_conn: set(sa_inspect(sync_conn).get_table_names()))
+                assert "yp_skill_template" not in tables
+                run_cols = await conn.run_sync(lambda sync_conn: {c["name"] for c in sa_inspect(sync_conn).get_columns("yp_agent_run")})
+                assert "publish_answer_artifact" not in run_cols
+                assert "answer_artifact_retry_at" not in run_cols
+                run_skill_cols = await conn.run_sync(lambda sync_conn: {c["name"] for c in sa_inspect(sync_conn).get_columns("yp_run_skill")})
+                assert "required_report" not in run_skill_cols
+                artifact_cols = await conn.run_sync(lambda sync_conn: {c["name"] for c in sa_inspect(sync_conn).get_columns("yp_artifact")})
+                assert "template_source" not in artifact_cols
+        finally:
+            await engine.dispose()
+
+    asyncio.run(inspect_schema())

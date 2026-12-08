@@ -102,7 +102,10 @@ def search_score(query: str, fields: list[str]) -> int:
 def make_tool_search(context: ToolContext, fixed_tools: dict[str, BaseTool]) -> BaseTool:
     @tool(
         "tool_search",
-        description="搜索本轮已授权的工具，将匹配工具的完整 Schema 累加加载到下一次模型请求。搜索不执行业务操作。",
+        description=(
+            "按工具精确名称或用途关键词检索本轮已授权的延迟加载工具，并将匹配工具的完整 JSON Schema 累加加载到下一次模型请求中。"
+            "延迟加载工具在 <system-reminder> 中按名称列出，加载前无法直接调用；本工具仅做 Schema 检索加载，不执行实际业务操作。"
+        ),
         args_schema=ToolSearchInput,
         response_format="content_and_artifact",
     )

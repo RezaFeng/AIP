@@ -26,7 +26,7 @@ from app.services.mcp.agent_binding import mcp_model_tool_name
 from app.services.harness.engine import execute_text_run
 from app.services.runs.interrupts import resolve_interrupt
 from app.services.runs.approval import allowed_session_tools
-from app.services.harness.tool_assembly import make_worker_tool_resolver
+from app.services.tools.assembly import make_worker_tool_resolver
 from tests.test_ag_ui import environment
 
 URL = "/api/v1/agents/1/ag-ui"
