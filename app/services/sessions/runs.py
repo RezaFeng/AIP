@@ -410,6 +410,8 @@ async def build_run_stream(
         last_auth_at = 0.0
         need_pg_sync = True
         current_run = run
+        current_run_state = run.state
+        current_publish_answer_artifact = bool(run.publish_answer_artifact)
         async with LiveStreamSubscription({run_stream_key(run_id): live_tail_id}, redis_enabled=redis_enabled) as subscription:
             while not await request.is_disconnected():
                 outgoing: list[tuple[str, dict]] = []
@@ -448,6 +450,8 @@ async def build_run_stream(
                     if checked is None:
                         break
                     current_run = checked
+                    current_run_state = checked.state
+                    current_publish_answer_artifact = bool(checked.publish_answer_artifact)
                     last_auth_at = time.monotonic()
                     if not need_pg_sync:
                         await db.rollback()
@@ -526,6 +530,8 @@ async def build_run_stream(
                         if checked is None:
                             return
                         current_run = checked
+                        current_run_state = checked.state
+                        current_publish_answer_artifact = bool(checked.publish_answer_artifact)
                         last_auth_at = time.monotonic()
                         await db.rollback()
                     if name == "protocol":
@@ -535,10 +541,10 @@ async def build_run_stream(
                     else:
                         yield f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
-                if current_run.state in TERMINAL_STATES:
+                if current_run_state in TERMINAL_STATES:
                     latest_seq = await get_event_seq(db, run_id)
                     if cursor >= latest_seq:
-                        if current_run.state != RunState.COMPLETED or not current_run.publish_answer_artifact:
+                        if current_run_state != RunState.COMPLETED or not current_publish_answer_artifact:
                             break
                         published = await db.scalar(
                             select(Artifact.id).where(Artifact.run_id == run_id, Artifact.publication_key == "final-answer-v1").limit(1)

@@ -199,7 +199,7 @@ async def build_workspace_stream(
         last_activity = last_heartbeat = last_pg_poll_at = time.monotonic()
         last_auth_at = 0.0
         need_pg_sync = True
-        current_thread: WorkspaceThread | None = thread
+        current_thread_event_seq = int(thread.event_seq or 0)
         active_runs: list[AgentRun] = []
         pending_coordination = False
 
@@ -251,9 +251,10 @@ async def build_workspace_stream(
                     live_deltas = deferred
 
                 if need_pg_sync or time.monotonic() - last_auth_at >= 2.0:
-                    current_thread = await authorized_thread()
-                    if current_thread is None:
+                    checked_thread = await authorized_thread()
+                    if checked_thread is None:
                         break
+                    current_thread_event_seq = int(checked_thread.event_seq or 0)
                     last_auth_at = time.monotonic()
                     if not need_pg_sync:
                         await db.rollback()
@@ -500,9 +501,10 @@ async def build_workspace_stream(
                     if await request.is_disconnected():
                         return
                     if time.monotonic() - last_auth_at >= 2.0:
-                        current_thread = await authorized_thread()
-                        if current_thread is None:
+                        checked_thread = await authorized_thread()
+                        if checked_thread is None:
                             return
+                        current_thread_event_seq = int(checked_thread.event_seq or 0)
                         last_auth_at = time.monotonic()
                         await db.rollback()
                     prefix = f"id: {event_id}\n" if event_id is not None else ""
@@ -513,11 +515,9 @@ async def build_workspace_stream(
                         refreshed_thread = await authorized_thread()
                         if refreshed_thread is None:
                             return
-                        current_thread = refreshed_thread
+                        current_thread_event_seq = int(refreshed_thread.event_seq or 0)
                         last_auth_at = time.monotonic()
-                    else:
-                        refreshed_thread = current_thread
-                    if refreshed_thread is not None and ws_cursor >= int(refreshed_thread.event_seq or 0):
+                    if ws_cursor >= current_thread_event_seq:
                         yield f"event: workspace.idle\ndata: {json.dumps({'event_seq': ws_cursor})}\n\n"
                         return
 
