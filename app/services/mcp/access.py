@@ -4,7 +4,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.common import Visibility
-from app.core.enums.mcp import McpSelectionMode
+from app.core.enums.mcp import McpSelectionMode, McpTransport
 from app.core.enums.tool import ToolBlockReason
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionShare, McpConnectionTool
 from app.models.tool import UserTool
@@ -26,12 +26,13 @@ def inspect_connection_validity(
         return ConnectionInvalidity(ToolBlockReason.CONNECTION_UNAVAILABLE, "MCP 连接不可用", "请检查 MCP 连接状态")
     if not connection.enabled:
         return ConnectionInvalidity(ToolBlockReason.CONNECTION_DISABLED, "MCP 连接已停用", "请所有者启用连接")
+    if (connection.config or {}).get("transport") != McpTransport.STREAMABLE_HTTP:
+        return ConnectionInvalidity(
+            ToolBlockReason.CONNECTION_UNAVAILABLE,
+            "MCP 传输方式已下线，仅支持 Streamable HTTP",
+            "请改为 Streamable HTTP 连接",
+        )
     return None
-
-
-def connection_valid(connection: McpConnection | None, *, owner_id: int | None = None) -> ToolBlockReason | None:
-    invalidity = inspect_connection_validity(connection, owner_id=owner_id)
-    return invalidity.reason if invalidity is not None else None
 
 
 async def connection_share(db: AsyncSession, connection_id: int, actor_id: int) -> McpConnectionShare | None:

@@ -3,7 +3,6 @@ from enum import StrEnum
 
 class McpTransport(StrEnum):
     STREAMABLE_HTTP = "streamable_http"
-    STDIO = "stdio"
 
 
 class McpAuthType(StrEnum):

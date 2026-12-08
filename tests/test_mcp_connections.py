@@ -201,27 +201,21 @@ def test_mcp_connection_crud_headers_auth_and_sync_lifecycle(tmp_path: Path, mon
     asyncio.run(exercise())
 
 
-def test_mcp_stdio_profiles_and_private_network_policy(tmp_path: Path, monkeypatch) -> None:
+def test_mcp_stdio_retired_and_private_network_policy(tmp_path: Path, monkeypatch) -> None:
     async def exercise() -> None:
         cfg = get_config()
         monkeypatch.setattr(cfg, "MCP_ALLOW_PRIVATE_NETWORKS", False)
         monkeypatch.setattr(cfg, "MCP_ALLOWED_PRIVATE_CIDRS", [])
-        monkeypatch.setattr(
-            cfg,
-            "MCP_STDIO_PROFILES",
-            {"local_docs": {"image": f"mcp-docs@sha256:{'a' * 64}", "command": ["python", "-m", "docs"], "env_keys": ["API_KEY"]}},
-        )
 
-        async with _db(tmp_path / "stdio.db") as sessions:
+        async with _db(tmp_path / "mcp-policy.db") as sessions:
             async with sessions.begin() as db:
-                owner = Admin(id=1, username="stdio-owner", password="x", role="user")
+                owner = Admin(id=1, username="mcp-owner", password="x", role="user")
                 db.add(owner)
             api = _api(sessions, {"actor": owner})
 
             async with AsyncClient(transport=ASGITransport(app=api), base_url="http://test") as client:
                 profiles = await client.get("/api/v1/mcp-connections/stdio-profiles")
-                assert profiles.status_code == 200
-                assert profiles.json()["data"] == [{"name": "local_docs", "env_keys": ["API_KEY"]}]
+                assert profiles.status_code in (404, 405)
 
                 denied = await client.post(
                     "/api/v1/mcp-connections",
@@ -229,29 +223,14 @@ def test_mcp_stdio_profiles_and_private_network_policy(tmp_path: Path, monkeypat
                 )
                 assert denied.status_code == 400
 
-                bad_env = await client.post(
+                rejected_stdio = await client.post(
                     "/api/v1/mcp-connections",
                     json={
                         "name": "s1",
                         "transport": "stdio",
-                        "stdio_profile": "local_docs",
-                        "env": {"DISALLOWED_KEY": "v"},
+                        "url": "https://example.com/mcp",
                     },
                 )
-                assert bad_env.status_code == 400
-
-                ok_stdio = await client.post(
-                    "/api/v1/mcp-connections",
-                    json={
-                        "name": "s1",
-                        "transport": "stdio",
-                        "stdio_profile": "local_docs",
-                        "args": ["--readonly"],
-                        "env": {"API_KEY": "secret-env-val"},
-                    },
-                )
-                assert ok_stdio.status_code == 201, ok_stdio.text
-                assert ok_stdio.json()["data"]["has_credentials"] is True
-                assert "secret-env-val" not in ok_stdio.text
+                assert rejected_stdio.status_code in (400, 422)
 
     asyncio.run(exercise())

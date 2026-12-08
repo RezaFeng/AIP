@@ -381,21 +381,20 @@ export type McpConnectionTool = {
 };
 export type McpConnection = {
   auth_type?: "none" | "bearer" | "api_key"; api_key_header?: string | null; header_names?: string[]; sensitive_header_names?: string[]; has_auth_key?: boolean;
-  id: number; name: string; version: number; transport: "streamable_http" | "stdio";
-  url: string | null; stdio_profile: string | null; args: string[]; enabled: boolean; stateful?: boolean;
+  id: number; name: string; version: number; transport: "streamable_http";
+  url: string | null; enabled: boolean; stateful?: boolean;
   has_credentials: boolean; share_credentials: boolean; approval_mode?: Exclude<ToolApprovalMode, "inherit">;
   tools?: McpConnectionTool[];
 };
 export type McpConnectionDraft = {
   auth_type?: "none" | "bearer" | "api_key"; api_key?: string; api_key_header?: string; headers?: Record<string, string>; sensitive_headers?: Record<string, string | null>;
-  name: string; transport: "streamable_http" | "stdio"; url?: string; stdio_profile?: string;
-  args?: string[]; env?: Record<string, string>; bearer_token?: string; share_credentials: boolean; enabled: boolean; stateful?: boolean; approval_mode?: Exclude<ToolApprovalMode, "inherit">;
+  name: string; transport: "streamable_http"; url: string;
+  bearer_token?: string; share_credentials: boolean; enabled: boolean; stateful?: boolean; approval_mode?: Exclude<ToolApprovalMode, "inherit">;
 };
 export type McpSyncResult = {
   connection_id: number; total: number; added: number; updated: number; disabled: number; tools: McpConnectionTool[];
 };
 export const listMcpConnections = (): Promise<McpConnection[]> => request("/mcp-connections");
-export const listMcpStdioProfiles = (): Promise<{ name: string; env_keys: string[] }[]> => request("/mcp-connections/stdio-profiles");
 export const createMcpConnection = (draft: McpConnectionDraft): Promise<McpConnection> =>
   request("/mcp-connections", { method: "POST", body: JSON.stringify(draft) });
 export const updateMcpConnection = (id: number, draft: McpConnectionDraft & { expected_version: number; clear_credentials: boolean }): Promise<McpConnection> =>

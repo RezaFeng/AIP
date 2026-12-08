@@ -108,8 +108,8 @@ async def deliver_mcp_result(response: dict, context, *, tool_name: str, config,
         raw_bytes = len(dump_result(response).encode())
         key, sensitive_headers = decrypt_credentials(credentials)
         secrets = [key, *sensitive_headers.values()]
-        if not isinstance(config, dict) or config.get("transport") != "stdio":
-            secrets += list(assemble_headers(config if isinstance(config, dict) else {}, credentials, require_key=False).values())
+        if isinstance(config, dict):
+            secrets += list(assemble_headers(config, credentials, require_key=False).values())
         payload = redact_result(response, secrets=secrets)
         text = dump_result(payload)
     except Exception:

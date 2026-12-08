@@ -27,9 +27,6 @@ async def image_references(sessions: async_sessionmaker, *, image_ids: dict[str,
     images = {
         current: ["deployment-config"],
     }
-    for profile in get_config().MCP_STDIO_PROFILES.values():
-        identifier = _resolve_image_id(profile["image"], overrides)
-        images.setdefault(identifier, []).append("mcp-profile")
     unresolved = 0
     unresolved_details = []
     unbound_details = []

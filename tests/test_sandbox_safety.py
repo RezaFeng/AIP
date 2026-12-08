@@ -214,16 +214,6 @@ def test_dependency_free_versions_pin_once_and_never_follow_mutable_tag(tmp_path
 
 
 def test_reference_inventory_keeps_deleted_historical_versions_and_detects_legacy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        get_config(),
-        "MCP_STDIO_PROFILES",
-        {
-            "audit": {
-                "image": "test-mcp@sha256:" + "c" * 64,
-            },
-        },
-    )
-
     async def exercise() -> None:
         """在独立数据库中核对历史引用，不接触业务数据库。"""
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'references.db'}")
@@ -257,7 +247,6 @@ def test_reference_inventory_keeps_deleted_historical_versions_and_detects_legac
             assert snapshot["unresolved"] == 0
             assert snapshot["unbound_details"] == ["tool:1:v2"]
             assert snapshot["busy"] is False
-            assert snapshot["images"]["test-mcp@sha256:" + "c" * 64] == ["mcp-profile"]
             async with sessions.begin() as db:
                 db.add(RunTool(run_id="archived-run", tool_id=999, tool_version=1, content_hash="a" * 64))
                 db.add(

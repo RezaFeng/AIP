@@ -1,8 +1,3 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-10-20 14:55:26
-# @Author  : yangyuexiong
-# @File    : config.py
-
 import os
 from enum import Enum
 from functools import lru_cache
@@ -46,7 +41,6 @@ ENV_FILE_MAP = {
 
 
 def normalize_env(env: Optional[str]) -> str:
-    """将环境名称或别名规范化为受支持的配置环境。"""
     value = (env or "").strip().lower()
     mapping = {
         "dev": Environment.DEVELOPMENT.value,
@@ -62,7 +56,6 @@ def normalize_env(env: Optional[str]) -> str:
 
 
 def resolve_env_files(env_name: str) -> List[Path]:
-    """按优先级装载环境配置，开发者本地配置最后覆盖。"""
     if env_name not in ENV_FILE_MAP:
         raise ValueError(f"Unsupported ENV: {env_name}")
 
@@ -119,7 +112,6 @@ class BaseConfig(BaseSettings):
     RUN_HOST: str = "0.0.0.0"
     RUN_PORT: int = 8000
 
-    # 跨域配置：如果 allow_credentials=True，则 allow_origins 不能设置为 ["*"]，必须明确指定允许的域名。
     ALLOW_ORIGINS: list[str] = ["*"]
     ALLOW_CREDENTIALS: bool = False
     ALLOW_METHODS: list[str] = ["*"]
@@ -155,7 +147,6 @@ class BaseConfig(BaseSettings):
     CHECKPOINT_SQLITE_PATH: Path = BASE_DIR / ".run-private" / "checkpoints.sqlite"
     RUNTIME_RECURSION_LIMIT: int = Field(default=9999, ge=1, description="每次运行或恢复的 LangGraph 最大图步数，非时间限制", examples=[9999])
 
-    # 产物配置参数
     ARTIFACT_STORAGE_DIR: str = ".run-private/artifacts"
     ARTIFACT_RETENTION_DAYS: int = 30
     WORKSPACE_DELETED_RETENTION_DAYS: int = 30
@@ -172,7 +163,6 @@ class BaseConfig(BaseSettings):
     ARTIFACT_UPLOAD_MAX_BYTES: int = Field(default=20 * 1024 * 1024, gt=0, description="单个对话上传文件字节上限", examples=[20971520])
     ATTACHMENT_CONTEXT_MAX_BYTES: int = Field(default=20 * 1024 * 1024, gt=0, description="本轮附件提取文本及元数据的 UTF-8 字节上限", examples=[20971520])
 
-    # 开发日志配置参数
     WORKER_LOG_FILE: str = ".logs/worker.log"
     WORKER_LOG_MAX_BYTES: int = Field(default=50 * 1024 * 1024, gt=0, description="worker 日志文件容量上限，单位字节", examples=[52428800])
     WORKER_LOG_STDOUT: bool = Field(default=False, description="容器部署直接输出标准流，由容器日志驱动控制容量", examples=[True])
@@ -181,7 +171,6 @@ class BaseConfig(BaseSettings):
     WORKER_WORKSPACE_COORDINATION_CONCURRENCY: int = Field(default=8, ge=1, description="单个 Worker 同时推进的工作区汇总轮次上限", examples=[2, 1])
     WORKER_TOOL_ENVIRONMENT_CONCURRENCY: int = Field(default=4, ge=1, description="单个 Worker 同时准备的工具依赖环境上限", examples=[1, 2])
 
-    # AGENT配置参数
     AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS: int | None = Field(
         default=None, gt=0, description="新建 Agent 或独立 Run 的默认单次模型超时秒数，空值不设置平台倒计时", examples=[300, None]
     )
@@ -199,7 +188,6 @@ class BaseConfig(BaseSettings):
         examples=[1],
     )
 
-    # SCRIPT配置参数
     SCRIPT_SANDBOX_IMAGE: str = "y-point-script-sandbox:1"
     SCRIPT_DEPENDENCY_ALLOW_NETWORK: bool = True
     SCRIPT_DEPENDENCY_INDEX_URL: str = "https://pypi.org/simple"
@@ -245,7 +233,6 @@ class BaseConfig(BaseSettings):
     CODE_SANDBOX_NOFILE_LIMIT: int = Field(default=512, ge=64, le=65536, description="单次代码沙箱打开文件描述符上限")
     CODE_SANDBOX_MAX_INPUT_BYTES: int = Field(default=50 * 1024 * 1024, ge=1024 * 1024, le=200 * 1024 * 1024, description="单次挂载到 /input 的文件总字节上限")
 
-    # MCP配置参数
     MCP_TOOL_SCHEMA_MODE: McpToolSchemaMode = Field(
         default=McpToolSchemaMode.STATIC,
         description="MCP Schema 加载模式：static 全量，dynamic 搜索后按需加载",
@@ -267,20 +254,6 @@ class BaseConfig(BaseSettings):
     MCP_SESSION_MAX_SECONDS: int = Field(default=3600, ge=10, le=86400, description="Run MCP 会话累计有效存活时限，不包含人工审批等待")
     MCP_SESSION_MAX_PER_RUN: int = Field(default=8, ge=1, le=64, description="单 Run 同时拥有的 MCP 会话上限")
     MCP_SESSION_MAX_PER_WORKER: int = Field(default=64, ge=1, le=1024, description="单 Worker MCP 会话资源上限")
-    MCP_STDIO_PROFILES: dict[str, dict] = Field(
-        default_factory=dict,
-        description="管理员提供的 stdio 配置，键为配置名，值含固定镜像 image、command、args 和允许注入的 env_keys；无网络或宿主目录挂载",
-        examples=[
-            {
-                "local_tools": {
-                    "image": "sha256:" + "a" * 64,
-                    "command": ["python", "/app/server.py"],
-                    "args": [],
-                    "env_keys": [],
-                },
-            }
-        ],
-    )
     MCP_SESSION_ALLOW_ALL: bool = Field(default=True, description="允许用户在审批时授权本会话当前已选 MCP 工具集合", examples=[True])
     MCP_ALLOW_PRIVATE_NETWORKS: bool = Field(
         default=True,
@@ -298,7 +271,6 @@ class BaseConfig(BaseSettings):
         examples=[["https://tools.example.com/mcp"]],
     )
 
-    # TOOL配置参数
     TOOL_CALL_GLOBAL_LIMIT: int = Field(default=16, ge=1, le=1024, description="全部进程的工具调用并发上限", examples=[16])
     TOOL_CALL_USER_LIMIT: int = Field(default=4, ge=1, le=1024, description="单用户工具调用并发上限", examples=[4])
     TOOL_CALL_RUN_LIMIT: int = Field(default=2, ge=1, le=128, description="单 Run 工具调用并发上限", examples=[2])
@@ -312,10 +284,8 @@ class BaseConfig(BaseSettings):
     TOOL_RESULT_CACHE_KEY: SecretStr = Field(default=SecretStr(""), description="结果缓存使用的独立 32 字节随机密钥，以 64 个十六进制字符表示")
     TOOL_RESULT_CACHE_TTL_SECONDS: int = Field(default=60, ge=1, le=300, description="工具结果缓存固定有效期，单位为秒", examples=[60])
 
-    # SSE 票据 Cookie 配置参数
     STREAM_COOKIE_SECURE: bool | None = Field(default=None, description="SSE 票据 Cookie 是否仅通过 HTTPS 发送；未配置时由应用环境决定")
 
-    # 工作区对话配置参数
     WORKSPACE_CHAT_DISPATCH_ENABLED: bool = Field(default=True, description="允许工作区提交新轮次", examples=[True])
     WORKSPACE_CHAT_FOLLOWUP_ENABLED: bool = Field(default=True, description="允许工作区成员补证与复核", examples=[True])
 
@@ -337,18 +307,15 @@ class BaseConfig(BaseSettings):
     @field_validator("AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS", mode="before")
     @classmethod
     def normalize_optional_model_timeout(cls, value):
-        """环境变量留空时不设置平台单次模型倒计时。"""
         return None if isinstance(value, str) and not value.strip() else value
 
     @field_validator("MCP_ALLOWED_PRIVATE_CIDRS")
     @classmethod
     def validate_allowed_private_cidrs(cls, values: list[str]) -> list[str]:
-        """校验并规范化内网 MCP 允许的 CIDR 网段列表。"""
         return [str(ip_network(item.strip(), strict=False)) for item in values if item and item.strip()]
 
     @model_validator(mode="after")
     def validate_runtime_defaults(self) -> "BaseConfig":
-        """启动时拒绝默认值大于对应可配置上限的配置。"""
         for name in ("MODEL_TIMEOUT_SECONDS", "TOOL_TIMEOUT_SECONDS", "MAX_OUTPUT_TOKENS"):
             maximum = "AGENT_MAX_OUTPUT_TOKENS" if name == "MAX_OUTPUT_TOKENS" else f"AGENT_MAX_{name}"
             default = getattr(self, f"AGENT_DEFAULT_{name}")
@@ -358,67 +325,52 @@ class BaseConfig(BaseSettings):
 
     @property
     def ENV_NAME(self) -> str:
-        """返回当前环境的规范名称。"""
         return normalize_env(self.ENV)
 
     @property
     def IS_DEV(self) -> bool:
-        """判断当前是否为开发环境。"""
         return self.ENV_NAME == "development"
 
     @property
     def IS_TEST(self) -> bool:
-        """判断当前是否为测试环境。"""
         return self.ENV_NAME == "test"
 
     @property
     def IS_PROD(self) -> bool:
-        """判断当前是否为生产环境。"""
         return self.ENV_NAME == "production"
 
     @property
     def IS_STAGING(self) -> bool:
-        """判断当前是否为预发布环境。"""
         return self.ENV_NAME == "staging"
 
     @property
     def stream_cookie_secure(self) -> bool:
-        """显式协议配置优先，未配置时保留生产和预发布的 Secure Cookie 默认值。"""
         return self.STREAM_COOKIE_SECURE if self.STREAM_COOKIE_SECURE is not None else self.ENV_NAME not in {"development", "test"}
 
     @property
     def MASK_SENSITIVE_HEADERS(self) -> bool:
-        """判断当前环境是否需要屏蔽敏感请求头。"""
         return self.IS_PROD or self.IS_STAGING
 
     @property
     def redis_url(self) -> str:
-        """构建包含解码选项的 Redis 连接地址。"""
         auth = f":{self.REDIS_PWD}@" if self.REDIS_PWD else ""
         return f"redis://{auth}{self.REDIS_HOST}:{self.REDIS_PORT}/{self.REDIS_DB}?decode_responses={self.DECODE_RESPONSES}"
 
     @property
     def redis_transport_url(self) -> str:
-        """构建供任务传输层使用的 Redis 连接地址。"""
         auth = f":{self.REDIS_PWD}@" if self.REDIS_PWD else ""
         return f"redis://{auth}{self.REDIS_HOST}:{self.REDIS_PORT}/{self.REDIS_DB}"
 
     @property
     def celery_broker_url(self) -> str:
-        """返回显式配置或基于 Redis 的任务代理地址。"""
         return self.CELERY_BROKER_URL or self.redis_transport_url
 
     @property
     def celery_result_backend(self) -> str:
-        """返回显式配置或基于 Redis 的任务结果存储地址。"""
         return self.CELERY_RESULT_BACKEND or self.redis_transport_url
 
     @property
     def mysql_url(self) -> str:
-        """
-        Mysql连接(同步)
-        :return:
-        """
         return "mysql://{}:{}@{}:{}/{}".format(
             self.MYSQL_USERNAME,
             quote_plus(self.MYSQL_PASSWORD),
@@ -429,10 +381,6 @@ class BaseConfig(BaseSettings):
 
     @property
     def mysql_async_url(self) -> str:
-        """
-        Mysql连接(异步)
-        :return:
-        """
         return "mysql+asyncmy://{}:{}@{}:{}/{}".format(
             self.MYSQL_USERNAME,
             quote_plus(self.MYSQL_PASSWORD),
@@ -443,10 +391,6 @@ class BaseConfig(BaseSettings):
 
     @property
     def pg_url(self) -> str:
-        """
-        PostgreSQL(同步)
-        :return:
-        """
         return "postgres://{}:{}@{}:{}/{}".format(
             self.POSTGRESQL_USERNAME,
             quote_plus(self.POSTGRESQL_PASSWORD),
@@ -457,10 +401,6 @@ class BaseConfig(BaseSettings):
 
     @property
     def pg_async_url(self) -> str:
-        """
-        PostgreSQL(异步)
-        :return:
-        """
         return "postgresql+asyncpg://{}:{}@{}:{}/{}".format(
             self.POSTGRESQL_USERNAME,
             quote_plus(self.POSTGRESQL_PASSWORD),
@@ -471,10 +411,6 @@ class BaseConfig(BaseSettings):
 
     @property
     def sqlite_async_url(self) -> str:
-        """
-        sqlite(异步)
-        :return:
-        """
         if self.SQLITE_DATABASE == ":memory:":
             return "sqlite+aiosqlite:///:memory:"
         path = Path(self.SQLITE_DATABASE).expanduser()
@@ -484,7 +420,6 @@ class BaseConfig(BaseSettings):
 
     @property
     def database_url(self) -> str:
-        """数据库连接"""
 
         backend = (self.DB_BACKEND or "mysql").lower()
         if backend == "mysql":
@@ -496,7 +431,6 @@ class BaseConfig(BaseSettings):
         raise ValueError(f"Unsupported DB_BACKEND: {self.DB_BACKEND}")
 
     def to_artifact_settings(self) -> ArtifactStorageSettings:
-        """导出不可变的附件与产物存储配置快照。"""
         return ArtifactStorageSettings(
             storage_dir=self.ARTIFACT_STORAGE_DIR,
             retention_days=self.ARTIFACT_RETENTION_DAYS,
@@ -517,7 +451,6 @@ class BaseConfig(BaseSettings):
         )
 
     def to_script_sandbox_settings(self) -> ScriptSandboxSettings:
-        """导出不可变的受控脚本沙箱与依赖构建配置快照。"""
         return ScriptSandboxSettings(
             image=self.SCRIPT_SANDBOX_IMAGE,
             storage_dir=self.SCRIPT_SANDBOX_STORAGE_DIR,
@@ -564,7 +497,6 @@ class BaseConfig(BaseSettings):
         )
 
     def to_mcp_settings(self) -> McpSettings:
-        """导出不可变的 MCP 传输与安全策略配置快照。"""
         return McpSettings(
             tool_schema_mode=self.MCP_TOOL_SCHEMA_MODE,
             connect_timeout_seconds=self.MCP_CONNECT_TIMEOUT_SECONDS,
@@ -580,7 +512,6 @@ class BaseConfig(BaseSettings):
             session_max_seconds=self.MCP_SESSION_MAX_SECONDS,
             session_max_per_run=self.MCP_SESSION_MAX_PER_RUN,
             session_max_per_worker=self.MCP_SESSION_MAX_PER_WORKER,
-            stdio_profiles={k: dict(v) for k, v in self.MCP_STDIO_PROFILES.items()},
             session_allow_all=self.MCP_SESSION_ALLOW_ALL,
             allow_private_networks=self.MCP_ALLOW_PRIVATE_NETWORKS,
             allowed_private_cidrs=tuple(self.MCP_ALLOWED_PRIVATE_CIDRS),
@@ -591,7 +522,6 @@ class BaseConfig(BaseSettings):
         )
 
     def to_workspace_settings(self) -> WorkspaceSettings:
-        """导出不可变的工作区协作配置快照。"""
         return WorkspaceSettings(
             dispatch_enabled=self.WORKSPACE_CHAT_DISPATCH_ENABLED,
             followup_enabled=self.WORKSPACE_CHAT_FOLLOWUP_ENABLED,
@@ -601,7 +531,6 @@ class BaseConfig(BaseSettings):
         )
 
     def to_run_runtime_settings(self) -> RunRuntimeSettings:
-        """导出不可变的运行期控制与并发配置快照。"""
         return RunRuntimeSettings(
             recursion_limit=self.RUNTIME_RECURSION_LIMIT,
             stream_flush_interval_ms=self.RUN_STREAM_FLUSH_INTERVAL_MS,
@@ -631,7 +560,6 @@ class BaseConfig(BaseSettings):
         )
 
     def to_app_settings(self) -> AppSettings:
-        """导出聚合全领域快照的不可变配置对象。"""
         return AppSettings(
             run=self.to_run_runtime_settings(),
             artifact=self.to_artifact_settings(),
@@ -644,7 +572,6 @@ class BaseConfig(BaseSettings):
 
 @lru_cache
 def get_config(env: Optional[str] = None) -> BaseConfig:
-    """按环境和本地覆盖文件加载并缓存应用配置。"""
     fast_api_env = normalize_env(env or os.getenv("FAST_API_ENV", DEFAULT_ENV))
     env_files = resolve_env_files(fast_api_env)
     logger.info(f"加载配置: env={fast_api_env}, files={[str(p) for p in env_files]}")

@@ -641,7 +641,7 @@ class McpToolSource:
             progress_secrets = [
                 key,
                 *sensitive_headers.values(),
-                *(assemble_headers(config, credentials, require_key=False).values() if config.get("transport") != "stdio" else []),
+                *assemble_headers(config, credentials, require_key=False).values(),
             ]
             progress_state = {"count": 0, "last_at": 0.0}
 

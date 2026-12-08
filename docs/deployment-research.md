@@ -34,7 +34,7 @@
 
 ```bash
 python3 -m ypoint_cli compose -- config --quiet
-# 需要脚本和 MCP stdio 执行时：
+# 需要沙箱代码与脚本执行时：
 python3 -m ypoint_cli compose --sandbox -- config --quiet
 ```
 

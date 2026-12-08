@@ -101,7 +101,7 @@ sequenceDiagram
 
 所有通过试运行的脚本版本固定实际镜像 ID，而不是 `SCRIPT_SANDBOX_IMAGE` 的可变标签。准备环境时会为镜像保存 `y-point-script-sandbox-pinned:<镜像ID的64位摘要>` 标签；一键部署也会在重建沙箱前保留当前镜像，并在构建后保留新镜像，避免旧镜像因失去标签而成为默认悬空清理的目标。这不是镜像备份，强制删除、Docker Desktop 数据重置或清理所有未使用镜像仍可能删除历史版本所需镜像。
 
-`deploy --sandbox` 默认在服务健康后回收无引用的受管历史标签；当前镜像、MCP stdio profile 镜像和所有明确的历史版本引用继续保留。引用查询失败、存在未结束任务或无法确认其他 Compose 部署时停止删除，自动清理失败只提示，部署仍成功。`--prune-sandbox-images` 显式要求清理，清理失败返回非零退出码；`--no-prune-sandbox-images` 关闭自动清理。也可用 `python3 -m ypoint_cli sandbox-images` 单独预览，确认后追加 `--apply`；`uv run yp` / `yp` 支持相同参数。未绑定镜像且已禁止执行的旧版本仅提示，不阻止回收。参数与发现范围见 [沙箱镜像清理](cli.md#沙箱镜像引用预览与清理)。
+`deploy --sandbox` 默认在服务健康后回收无引用的受管历史标签；当前镜像和所有明确的历史版本引用继续保留。引用查询失败、存在未结束任务或无法确认其他 Compose 部署时停止删除，自动清理失败只提示，部署仍成功。`--prune-sandbox-images` 显式要求清理，清理失败返回非零退出码；`--no-prune-sandbox-images` 关闭自动清理。也可用 `python3 -m ypoint_cli sandbox-images` 单独预览，确认后追加 `--apply`；`uv run yp` / `yp` 支持相同参数。未绑定镜像且已禁止执行的旧版本仅提示，不阻止回收。参数与发现范围见 [沙箱镜像清理](cli.md#沙箱镜像引用预览与清理)。
 
 执行前同时验证依赖文件和固定镜像是否可用。若文件完整但固定镜像已经缺失，页面仍可能保留先前准备成功的 `ready` 状态，执行会拒绝继续，不会自动换用同名标签的新镜像。此时可以导入包含原镜像 ID 的备份；没有原镜像时，在工具页面重新准备环境，基于当前镜像生成新版本，再试运行，并在智能体设置中重新保存工具绑定。已提交运行仍固定旧版本，应重新发起运行；不要直接修改旧版本的 `environment_image` 或依赖锁。
 
@@ -139,7 +139,7 @@ print(json.dumps(result))
 | `SCRIPT_SANDBOX_TMPFS_MIB` | `8` | 1–512 MiB；`/tmp` 容量，也会占用内存。 |
 | `SCRIPT_SANDBOX_NOFILE_LIMIT` | `256` | 64–65536，每个进程的文件描述符软硬上限。 |
 
-禁网、非 root、只读、移除 capability 和禁止提权继续固定启用。依赖准备容器及 MCP stdio 有各自的资源限制，不受这组脚本参数影响。管理员应结合全局/用户/Run 并发配额计算整机预算；应用的依赖目录预算仍不是文件系统硬配额。
+禁网、非 root、只读、移除 capability 和禁止提权继续固定启用。管理员应结合全局/用户/Run 并发配额计算整机预算；应用的依赖目录预算仍不是文件系统硬配额。
 
 调用审计使用固定类别区分 `tool_timeout`、`sandbox_memory_limit`、`response_limit`、`invalid_output`、`script_failed` 和 `configuration_error`。仅在 Docker 明确报告 `OOMKilled=true` 时判定内存超限，退出码 137 本身不作为 OOM 证据；Docker 启动失败返回安全配置提示，不暴露内部日志。容器状态读取后，在成功、失败、超时及取消路径清理容器与管道；进程崩溃仍由资源核对循环兜底。
 
@@ -255,13 +255,12 @@ MCP 服务与脚本工具完全解耦，模型定义见 [mcp.py](../app/models/m
 | 接口 | 行为 |
 | --- | --- |
 | `GET /api/v1/mcp-connections` | 查询自己的连接及已同步工具列表，不返回凭据。 |
-| `POST /api/v1/mcp-connections` | 创建 Streamable HTTP 或受控 stdio 连接。 |
+| `POST /api/v1/mcp-connections` | 创建 Streamable HTTP MCP 连接。 |
 | `PUT /api/v1/mcp-connections/{id}` | 提交完整配置及 `expected_version` 更新连接；同传输未提供新凭据时保留现值；停用或凭据变更立即取消相关活动运行。 |
 | `DELETE /api/v1/mcp-connections/{id}` | 软删连接并取消相关活动运行。 |
 | `POST /api/v1/mcp-connections/{id}/discover` | 测试连接并返回远端发现结果。 |
 | `POST /api/v1/mcp-connections/{id}/sync` | 一键发现并同步更新该连接下的 `yp_mcp_connection_tool` 目录。 |
 | `GET /api/v1/mcp-connections/catalog` | 返回当前用户拥有或获共享的连接摘要、授权工具及 `callability` 预检。 |
-| `GET /api/v1/mcp-connections/stdio-profiles` | 查询管理员允许的 stdio 启动配置名及环境变量白名单。 |
 
 #### 对话内放行与撤销
 
@@ -269,7 +268,7 @@ MCP 服务与脚本工具完全解耦，模型定义见 [mcp.py](../app/models/m
 
 #### 传输、安全与出站策略
 
-连接使用 SDK `streamable_http_client` 与显式管理的 `httpx.AsyncClient`（支持 HTTP/HTTPS 及自定义端口，固定解析 IP 并拒绝重定向，配置见 `MCP_ALLOW_PRIVATE_NETWORKS`、`MCP_ALLOWED_PRIVATE_CIDRS`），以及受控无网 stdio 容器传输。每次连接响应按 `MCP_RESPONSE_MAX_BYTES` 限流；发现受 `MCP_DISCOVERY_MAX_TOOLS` / `MCP_DISCOVERY_MAX_BYTES` 约束。
+连接仅使用 SDK `streamable_http_client` 与显式管理的 `httpx.AsyncClient`（支持 HTTP/HTTPS 及自定义端口，固定解析 IP 并拒绝重定向，配置见 `MCP_ALLOW_PRIVATE_NETWORKS`、`MCP_ALLOWED_PRIVATE_CIDRS`）。每次连接响应按 `MCP_RESPONSE_MAX_BYTES` 限流；发现受 `MCP_DISCOVERY_MAX_TOOLS` / `MCP_DISCOVERY_MAX_BYTES` 约束。
 
 #### HTTP 鉴权与 Headers
 
@@ -297,7 +296,7 @@ HTTP 连接支持 `auth_type=none/bearer/api_key`；主密钥分别使用 `beare
 | `headers` | 省略保留；页面留空不提交 | 对象整体替换，`{}` 清空普通 Headers |
 | `sensitive_headers` | 省略或 `{}` 保留 | 非空值逐项合并替换；`{"X-Secret":null}` 删除该项 |
 
-`clear_credentials=true` 不允许同时提供新秘密。切换 HTTP/stdio 不保留另一传输的秘密。stdio 的 `env` 保持非空对象整体替换、空对象保留的既有语义，不能填写 HTTP 鉴权字段。可以先保存未配置主密钥的连接，实际发现和调用会明确要求补齐。
+`clear_credentials=true` 不允许同时提供新秘密。可以先保存未配置主密钥的连接，实际发现和调用会明确要求补齐。
 
 自定义 Header 名不区分大小写，拒绝大小写重复、普通/敏感冲突、主密钥 Header 冲突及 HTTP/MCP 保留字段。禁止覆盖 `Host`、`Authorization`、`Content-Type`、`Accept`、压缩/长度/连接控制字段、Cookie、来源/代理字段，以及 `Mcp-*`、`Sec-*`、`Proxy-*`、`X-Forwarded-*` 等。自定义项合计最多 16 个，每项值最多 4096 字节且须为非空可打印 ASCII；主密钥最多 8192 字节，组装后的配置请求头总量不超过 16 KiB。固定目标 IP、来源与重定向检查继续生效。
 
@@ -331,49 +330,12 @@ HTTP 连接支持 `auth_type=none/bearer/api_key`；主密钥分别使用 `beare
 
 连接更新保留历史 Tool 的固定版本与执行摘要。升级前备份并按[数据库迁移与测试](testing.md#数据库与测试)完成结构检查；存在 API Key、普通/敏感 Headers 或范围撤销记录时，迁移会阻止无法保留这些约束的回退。回退还会移除操作回执，不能继续依赖原请求 ID 的防重记录。数据库回退不能撤销远端副作用。
 
-#### stdio 受控运行
-
-stdio Server 在 API 或 Worker 发起的独立 Docker 容器中运行，通过标准输入/输出交换换行分帧的 MCP JSON-RPC 消息；标准错误作为日志丢弃并限制字节。平台不执行用户填写的宿主机命令、不自动安装包或拉取镜像。API 和 Worker 均需具备 `--sandbox` 对应的 Docker 接入和相同的管理员启动配置，镜像应提前构建并导入。
-
-维护者在环境配置中设置 `MCP_STDIO_PROFILES`，固定镜像 ID 或带摘要的镜像引用、启动命令、固定参数及可填写的环境变量白名单。例如以下结构中的镜像摘要需要替换为实际镜像：
-
-```json
-{
-  "local_tools": {
-    "image": "your-registry/mcp-server@sha256:<实际64位摘要>",
-    "command": ["python", "/app/server.py"],
-    "args": [],
-    "env_keys": ["API_KEY"]
-  }
-}
-```
-
-然后通过连接 API 创建：
-
-```json
-{
-  "name": "本地资料服务",
-  "transport": "stdio",
-  "stdio_profile": "local_tools",
-  "args": ["--read-only"],
-  "env": {"API_KEY": "仅写入的凭据"},
-  "share_credentials": false,
-  "enabled": true
-}
-```
-
-用户只能选择已配置的启动配置、追加有界字符串参数及填写白名单环境变量；敏感值应写入 `env`，不要放在启动参数中。环境变量加密保存，执行时通过权限为 `0600` 的临时 env 文件交给 Docker，不拼入命令行，临时文件在退出时删除。请求日志对 `env` 和 Bearer 字段整体脱敏。
-
-容器固定为非 root、只读根文件系统、无额外 capability、有限 CPU/内存/进程和临时目录，默认且当前仅支持 `--network=none`，不挂载业务目录或 Docker socket。需要外部网络的 MCP 优先使用 Streamable HTTP；当前 stdio 不适用于需要宿主机目录、动态安装依赖或联网的 Server。启动配置发生变化或被移除时，旧执行快照会拒绝运行，需重新发布连接和 Tool。
-
-stdio 在 SDK 解析前限制每行及累计 stdout 字节，stderr 也有累计上限，正式结果按[大结果交付](#mcp-大结果预览保存与分段读取)的留存与预览预算处理。超时、主动取消、非法消息及进程异常均回收容器、管道任务和临时文件；进程被强杀时，沿用工具资源标签和周期清理机制。旧 HTTP + SSE、WebSocket、自定义 MCP 传输及 stdio 网络/文件挂载暂不支持。
-
 ### Tool 治理与并发配额
 
 - 连接凭据轮换、清除与停用统一在 [mcp_connections.py](../app/api/v1/mcp_connections.py) 处理，并自动取消受影响的活动 Run。
 - 工具调用（含发现与试运行）共用数据库名额：默认全局/用户/Run 为 16/4/2；脚本依赖准备按全局/用户 2/1 限制。工具满额直接返回 429 或 `tool_capacity_exceeded`，审批等待不占名额。
 - 资源巡检命令：`uv run python -m app.cli.reconcile_tool_resources`。
-- 配置及默认值见 `.env.example`（`MCP_STDIO_PROFILES`、`MCP_RESPONSE_MAX_BYTES`、`MCP_DISCOVERY_MAX_TOOLS`、`MCP_DISCOVERY_MAX_BYTES`、`TOOL_CALL_*_LIMIT`、`TOOL_PREPARATION_*_LIMIT`、`TOOL_STORAGE_*`、`TOOL_RESOURCE_*`）。
+- 配置及默认值见 `.env.example`（`MCP_RESPONSE_MAX_BYTES`、`MCP_DISCOVERY_MAX_TOOLS`、`MCP_DISCOVERY_MAX_BYTES`、`TOOL_CALL_*_LIMIT`、`TOOL_PREPARATION_*_LIMIT`、`TOOL_STORAGE_*`、`TOOL_RESOURCE_*`）。
 
 ### 按连接关联 Agent 与指定用户共享
 
@@ -426,7 +388,7 @@ AG-UI `resume.payload` 的项目扩展：
 
 常驻 Worker 为每个 Run 在进程内维护独立的轻量化客户端池，入口分别为 [sessions.py](../app/services/mcp/sessions.py)（`RunMcpSessions`）、[provider.py](../app/services/mcp/provider.py)（`McpToolProvider`）、[sdk_adapter.py](../app/services/mcp/sdk_adapter.py)（取消通知、目录缓存与 `notifications/tools/list_changed` 监听）、[tools.py](../app/services/mcp/tools.py)（传输限流、兼容性校验与错误回传）以及 [assembly.py](../app/services/tools/assembly.py)（`McpToolSource` 与 `WorkerToolResolver`）。
 
-运行期以实时的 `McpConnection` 作为连接配置与凭据的单一真相源；每次 HTTP 响应独立按 `MCP_RESPONSE_MAX_BYTES` 限流；结果脱敏在 [results.py](../app/services/mcp/results.py) 中仅针对连接凭据与敏感鉴权字段执行，普通文本不会被误清空。无状态 Streamable HTTP 连接支持同连接并发调用与断连透明重建；有状态连接（服务端协商 `Mcp-Session-Id` 或 `stdio`）在同一 Run 内串行复用。Run 结束或中断退出时由 [executor.py](../app/services/harness/engine.py) 统一调用 `close_run` 释放资源（HTTP 尽力发送 `DELETE`，`stdio` 回收容器与临时目录），不维护跨 Worker 的数据库 MCP 归属租约表。
+运行期以实时的 `McpConnection` 作为连接配置与凭据的单一真相源；每次 HTTP 响应独立按 `MCP_RESPONSE_MAX_BYTES` 限流；结果脱敏在 [results.py](../app/services/mcp/results.py) 中仅针对连接凭据与敏感鉴权字段执行，普通文本不会被误清空。无状态 Streamable HTTP 连接支持同连接并发调用与断连透明重建；有状态连接（服务端协商 `Mcp-Session-Id` 或显式 `stateful=true`）在同一 Run 内串行复用。Run 结束或中断退出时由 [engine.py](../app/services/harness/engine.py) 统一调用 `close_run` 释放资源（HTTP 尽力发送 `DELETE`），不维护跨 Worker 的数据库 MCP 归属租约表。
 
 远端工具返回 `isError=True` 时视为已确认的业务失败，经凭据脱敏与长度裁剪后通过 `MCPToolError`（[arguments.py](../app/services/tools/execution.py)）交回模型自我修正；写操作仅在请求发出后发生传输断开或超时等结果不明异常时记为 `result_unknown`，所有工具失败均输出脱敏的结构化服务端日志。
 

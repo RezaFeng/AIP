@@ -93,7 +93,7 @@ def test_private_sdk_and_session_sweep_couplings_removed() -> None:
     for private_name in ("_cancel_remote", "_protocol_version"):
         assert private_name not in mcp_sessions_attrs
 
-    executor_attrs = _accessed_attributes(APP_SERVICES / "runtime" / "executor.py")
+    executor_attrs = _accessed_attributes(APP_SERVICES / "harness" / "engine.py")
     assert "mcp_sessions" not in executor_attrs
 
 
@@ -139,7 +139,7 @@ def test_sweep_evicts_expired_entries_without_db_queries() -> None:
 @pytest.mark.parametrize("revoke_target", ["model", "provider"])
 def test_watch_run_cancels_when_model_or_provider_revoked(tmp_path: Path, revoke_target: str) -> None:
     """运行期间模型或供应商被停用或删除时，_watch_run 触发跨进程取消并停止执行任务。"""
-    from app.services.harness.engine import watch_run
+    from app.services.worker.monitor import watch_run
 
     async def exercise() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / f'watch_{revoke_target}.db'}")

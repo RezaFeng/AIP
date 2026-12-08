@@ -23,7 +23,6 @@ from app.services.mcp.connections import (
     connection_output,
     owned_connection,
     prepare_connection_payload,
-    stdio_profiles,
 )
 from app.services.mcp.directory import cancel_shared_runs, connection_directory, save_connection_share, share_output
 from app.services.mcp.outbound_policy import McpEndpointDenied
@@ -71,18 +70,6 @@ async def list_connections(actor: Admin = Depends(get_current_admin), db: AsyncS
     )
     tools_map = await _connection_tools(db, [item.id for item in items])
     return api_response(data=[connection_output(item, tools=tools_map.get(item.id, [])) for item in items], is_pop=False)
-
-
-@router.get("/stdio-profiles", summary="查询允许使用的 stdio 启动配置")
-async def list_profiles(actor: Admin = Depends(get_current_admin)):
-    try:
-        profiles = stdio_profiles(settings=get_config().to_mcp_settings())
-    except ValueError as exc:
-        raise CustomException(status_code=503, custom_code=10005, detail="管理员 stdio 启动配置无效") from exc
-    return api_response(
-        data=[{"name": name, "env_keys": profile.get("env_keys", [])} for name, profile in profiles.items()],
-        is_pop=False,
-    )
 
 
 @router.post("", summary="创建 MCP 连接")

@@ -1,6 +1,3 @@
-# -*- coding: utf-8 -*-
-"""按业务领域划分的不可变运行配置快照。"""
-
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,7 +12,6 @@ CONTEXT_OVERHEAD_TOKENS = 512
 
 @dataclass(frozen=True, slots=True)
 class ArtifactStorageSettings:
-    """上传附件、私有对象存储与生成产物保留策略。"""
 
     storage_dir: str = ".run-private/artifacts"
     retention_days: int = 30
@@ -37,7 +33,6 @@ class ArtifactStorageSettings:
 
 @dataclass(frozen=True, slots=True)
 class ScriptSandboxSettings:
-    """受控脚本容器镜像、依赖构建与临时目录配置。"""
 
     image: str = "y-point-script-sandbox:1"
     storage_dir: str = ".run-private/tool-sandbox"
@@ -85,7 +80,6 @@ class CodeSandboxSettings:
 
 @dataclass(frozen=True, slots=True)
 class McpSettings:
-    """MCP 传输超时、安全边界、会话租约与端点策略。"""
 
     tool_schema_mode: McpToolSchemaMode = McpToolSchemaMode.STATIC
     connect_timeout_seconds: int = 10
@@ -101,7 +95,6 @@ class McpSettings:
     session_max_seconds: int = 3600
     session_max_per_run: int = 8
     session_max_per_worker: int = 64
-    stdio_profiles: Mapping[str, Any] = field(default_factory=dict)
     session_allow_all: bool = True
     allow_private_networks: bool = True
     allowed_private_cidrs: tuple[str, ...] = ()
@@ -113,7 +106,6 @@ class McpSettings:
 
 @dataclass(frozen=True, slots=True)
 class WorkspaceSettings:
-    """工作区主对话调度与清理保留配置。"""
 
     dispatch_enabled: bool = True
     followup_enabled: bool = True
@@ -124,7 +116,6 @@ class WorkspaceSettings:
 
 @dataclass(frozen=True, slots=True)
 class RunRuntimeSettings:
-    """运行图执行、流式刷盘、重试、并发门控与工具结果缓存配置。"""
 
     recursion_limit: int = 9999
     stream_flush_interval_ms: int = 150
@@ -154,13 +145,11 @@ class RunRuntimeSettings:
 
     @property
     def tool_call_concurrency(self) -> int:
-        """返回单次运行允许的最大并发工具调用数。"""
         return min(self.tool_call_run_limit, self.tool_call_user_limit, self.tool_call_global_limit)
 
 
 @dataclass(frozen=True, slots=True)
 class AppSettings:
-    """按运行或请求装配的不可变全领域配置聚合。"""
 
     run: RunRuntimeSettings = field(default_factory=RunRuntimeSettings)
     artifact: ArtifactStorageSettings = field(default_factory=ArtifactStorageSettings)
@@ -171,7 +160,6 @@ class AppSettings:
 
 
 def resolve_sandbox_root(storage_dir: str | Path = ".run-private/tool-sandbox") -> Path:
-    """将配置的沙箱工作目录解析为基于项目根目录的规范路径。"""
     root = Path(storage_dir).expanduser()
     if not root.is_absolute():
         return BASE_DIR / root

@@ -1,10 +1,3 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-11-02 14:52:58
-# @Author  : yangyuexiong
-# @File    : mcp_tools.py
-
-"""通过标准 MCP HTTP 或受控 stdio 发现和调用工具。"""
-
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -31,7 +24,6 @@ from app.services.mcp.sdk_adapter import (
     McpTransportControl,
     bind_transport_control,
 )
-from app.services.mcp.stdio import stdio_connection
 from app.services.mcp.outbound_policy import McpEndpointDenied, async_resolve_mcp_endpoint
 from app.services.tools.execution import MCPToolError
 from app.services.tools.execution import ToolNotSentError, ToolNotSentTimeoutError, mark_request_not_sent
@@ -48,7 +40,6 @@ async def open_mcp_session(
     mcp_run_id: str | None = None,
     settings: McpSettings | None = None,
 ):
-    """协议连接的进入和退出由同一拥有者任务完成。"""
     connection = (
         _mcp_connection(config, encrypted_credentials, timeout, mcp_run_id=mcp_run_id, settings=settings)
         if mcp_run_id is not None
@@ -124,7 +115,6 @@ class _PinnedMcpTransport(httpx.AsyncBaseTransport):
         return response
 
     async def aclose(self) -> None:
-        """关闭底层 HTTP 连接池。"""
         await self.transport.aclose()
 
 
@@ -136,7 +126,6 @@ async def _mcp_http_client(
     *,
     settings: McpSettings | None = None,
 ):
-    """业务和回收控制消息使用同样的认证、固定 IP、来源检查和限时规则。"""
     if not isinstance(config, dict):
         raise TypeError("MCP HTTP 客户端仅接受结构化连接配置字典")
     if config.get("transport") != McpTransport.STREAMABLE_HTTP:
@@ -156,28 +145,6 @@ async def _mcp_http_client(
         yield client, url
 
 
-async def terminate_mcp_session(
-    config: dict,
-    encrypted_credentials: str | None,
-    session_id: str,
-    protocol_version: str | None,
-    *,
-    settings: McpSettings | None = None,
-) -> bool:
-    """失主回收只发送 DELETE，不握手或重新调用业务；不支持删除时交由服务端过期。"""
-    async with asyncio.timeout(3):
-        async with _mcp_http_client(config, encrypted_credentials, 3, settings=settings) as (client, endpoint):
-            response = await client.delete(
-                endpoint,
-                timeout=3,
-                headers={
-                    "Mcp-Session-Id": session_id,
-                    "Mcp-Protocol-Version": protocol_version,
-                },
-            )
-            return response.status_code in {200, 204, 404, 405}
-
-
 @asynccontextmanager
 async def _mcp_connection(
     config: dict,
@@ -187,19 +154,12 @@ async def _mcp_connection(
     mcp_run_id: str | None = None,
     settings: McpSettings | None = None,
 ):
-    """管理固定解析 IP 的 HTTP 客户端及 MCP 连接生命周期。"""
     if not isinstance(config, dict):
         raise TypeError("MCP 连接仅接受结构化配置字典")
-    if config.get("transport") == McpTransport.STDIO:
-        _, env = decrypt_credentials(encrypted_credentials)
-        async with stdio_connection(config, env, read_timeout, mcp_run_id=mcp_run_id, settings=settings) as streams:
-            yield streams
-        return
     async with _mcp_http_client(config, encrypted_credentials, None if mcp_run_id is not None else read_timeout, settings=settings) as (client, endpoint):
         async with streamable_http_client(endpoint, http_client=client, terminate_on_close=False) as streams:
 
             async def cancel_remote(request_id, protocol_version):
-                """直接完成控制消息 POST，避免 SDK 队列接收后尚未发出就关闭传输。"""
                 control_headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
                 session_id = streams[2]()
                 if session_id:
@@ -226,7 +186,7 @@ async def _mcp_connection(
                     with anyio.CancelScope(shield=True):
                         with anyio.move_on_after(3):
                             try:
-                                response = await client.delete(
+                                await client.delete(
                                     endpoint,
                                     timeout=3,
                                     headers={
@@ -234,13 +194,11 @@ async def _mcp_connection(
                                         **({"Mcp-Protocol-Version": control.protocol_version} if control.protocol_version else {}),
                                     },
                                 )
-                                control.terminated = response.status_code in {200, 204, 404, 405}
                             except Exception:
                                 pass
 
 
 async def _discover_session(session: ClientSession, *, settings: McpSettings | None = None) -> list[dict]:
-    """有界分页发现，校验数量、名称、描述、Schema 与结果总大小。"""
     active = settings or McpSettings()
     tools = []
     names = set()
@@ -296,7 +254,6 @@ async def _discover_session(session: ClientSession, *, settings: McpSettings | N
 
 
 def is_mcp_timeout(exc: Exception) -> bool:
-    """识别 SDK 或任务组包装的超时，保持上层工具超时及外部写结果不明语义。"""
     if isinstance(exc, ExceptionGroup):
         return all(isinstance(item, Exception) and is_mcp_timeout(item) for item in exc.exceptions)
     return isinstance(exc, (TimeoutError, httpx.TimeoutException)) or isinstance(exc, McpError) and exc.error.code == 408
@@ -321,7 +278,6 @@ def is_transport_closed(exc: BaseException) -> bool:
 
 @asynccontextmanager
 async def _mcp_deadline(seconds: int):
-    """连接、握手、分页和调用共享单次时限，SDK 的进度通知不延长它。"""
     try:
         async with asyncio.timeout(seconds):
             yield
@@ -332,7 +288,6 @@ async def _mcp_deadline(seconds: int):
 
 
 async def discover_mcp_tools(config: dict, encrypted_credentials: str | None = None, *, settings: McpSettings | None = None) -> list[dict]:
-    """在配置的完整连接时限和传输预算内发现远端可发布工具。"""
     if not isinstance(config, dict):
         raise TypeError("MCP 发现仅接受结构化连接配置字典")
     active = settings or McpSettings()
@@ -383,7 +338,6 @@ async def invoke_mcp_tool(
     result_handler=None,
     settings: McpSettings | None = None,
 ) -> str:
-    """在单次预算内连接、核对远端工具结构并调用，成功结果统一经由 result_handler 交付。"""
     if not isinstance(config, dict):
         raise TypeError("MCP 调用仅接受结构化连接配置字典")
     if result_handler is None:

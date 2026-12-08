@@ -9,7 +9,6 @@ from typing import Any
 
 import httpx
 
-from app.core.enums.mcp import McpTransport
 from app.core.settings import McpSettings
 from app.services.mcp.tools import is_mcp_timeout, is_session_terminated, is_transport_closed
 from app.services.tools.execution import ToolNotSentError
@@ -172,8 +171,7 @@ class RunMcpSessions:
     ):
         if self.closed or run_id in self.lost:
             raise McpSessionLostError("MCP 会话已关闭或过期，请核实已执行结果后发起新任务")
-        is_stdio = isinstance(config, dict) and config.get("transport") == McpTransport.STDIO
-        entry_stateful = bool(stateful) if stateful is not None else bool(is_stdio or (isinstance(config, dict) and config.get("stateful", False)))
+        entry_stateful = bool(stateful) if stateful is not None else bool(isinstance(config, dict) and config.get("stateful", False))
         fingerprint = hmac.new(
             self.settings.secret_key.encode(),
             json.dumps([config, credentials, config_version], sort_keys=True).encode(),

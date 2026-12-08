@@ -1,9 +1,7 @@
-import re
-
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.credentials import decrypt_credentials, encrypt_credentials
+from app.core.credentials import decrypt_credentials
 from app.core.custom_exception import CustomException
 from app.core.enums.mcp import McpTransport
 from app.core.enums.run import RunState
@@ -15,29 +13,6 @@ import app.services.mcp.outbound_policy as outbound_policy
 from app.services.runs.lifecycle import request_cancel
 
 
-def stdio_profiles(settings: McpSettings | None = None) -> dict[str, dict]:
-    profiles = dict((settings or McpSettings()).stdio_profiles)
-    for name, profile in profiles.items():
-        image = profile.get("image", "")
-        command = profile.get("command")
-        args = profile.get("args", [])
-        keys = profile.get("env_keys", [])
-        if not isinstance(image, str) or not re.fullmatch(r"(?:sha256:|[a-zA-Z0-9][a-zA-Z0-9./:_-]*@sha256:)[0-9a-f]{64}", image):
-            raise ValueError(f"stdio 配置 {name} 必须固定镜像 ID 或摘要")
-        if (
-            not isinstance(command, list)
-            or not command
-            or len(command) > 32
-            or any(not isinstance(part, str) or not part or "\0" in part or len(part) > 512 for part in command)
-        ):
-            raise ValueError(f"stdio 配置 {name} 缺少有效的固定命令")
-        if not isinstance(args, list) or len(args) > 32 or any(not isinstance(part, str) or "\0" in part or len(part) > 512 for part in args):
-            raise ValueError("stdio 固定参数无效")
-        if not isinstance(keys, list) or any(not isinstance(key, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", key) for key in keys):
-            raise ValueError("stdio 环境变量白名单无效")
-    return profiles
-
-
 def connection_config(
     data: dict,
     previous: McpConnection | None = None,
@@ -45,54 +20,33 @@ def connection_config(
     validate_url: bool = True,
     settings: McpSettings | None = None,
 ) -> dict:
+    if data.get("transport", McpTransport.STREAMABLE_HTTP) != McpTransport.STREAMABLE_HTTP:
+        raise ValueError("仅支持 Streamable HTTP MCP 连接")
+    if not data.get("url"):
+        raise ValueError("HTTP 连接必须提供有效的 MCP URL")
     stateful = bool(data["stateful"]) if "stateful" in data else bool(previous.config.get("stateful", False) if previous else False)
-    if data["transport"] == McpTransport.STREAMABLE_HTTP:
-        if not data.get("url") or data.get("stdio_profile") or data.get("args") or data.get("env"):
-            raise ValueError("HTTP 连接需要 URL，不能填写 stdio 配置、参数或环境变量")
-        if validate_url:
-            outbound_policy.resolve_mcp_endpoint(data["url"], settings=settings)
-        if (
-            previous
-            and previous.config["transport"] == McpTransport.STREAMABLE_HTTP
-            and "auth_type" not in previous.config
-            and not any(key in data for key in ("auth_type", "api_key", "api_key_header", "headers", "sensitive_headers"))
-        ):
-            return {
-                "transport": McpTransport.STREAMABLE_HTTP,
-                "url": data["url"],
-                "stateful": stateful,
-            }
-        old_config = dict(previous.config) if previous and previous.config["transport"] == McpTransport.STREAMABLE_HTTP else {}
-        if old_config and "auth_type" not in old_config:
-            old_key, _ = decrypt_credentials(previous.encrypted_credentials)
-            old_config["auth_type"] = "bearer" if old_key else "none"
+    if validate_url:
+        outbound_policy.resolve_mcp_endpoint(data["url"], settings=settings)
+    if (
+        previous
+        and previous.config.get("transport") == McpTransport.STREAMABLE_HTTP
+        and "auth_type" not in previous.config
+        and not any(key in data for key in ("auth_type", "api_key", "api_key_header", "headers", "sensitive_headers"))
+    ):
         return {
             "transport": McpTransport.STREAMABLE_HTTP,
             "url": data["url"],
             "stateful": stateful,
-            **auth_config(data, old_config),
         }
-    if any(data.get(key) for key in ("url", "bearer_token", "api_key", "auth_type", "api_key_header", "headers", "sensitive_headers")):
-        raise ValueError("stdio 连接不能填写 HTTP 地址、鉴权或 Headers")
-    profile = stdio_profiles(settings).get(data.get("stdio_profile"))
-    if profile is None:
-        raise ValueError("stdio 启动配置不存在，请由管理员先配置固定镜像和命令")
-    env = data.get("env", {})
-    if not set(env) <= set(profile.get("env_keys", [])) or len(env) > 32:
-        raise ValueError("stdio 环境变量不在管理员白名单内")
-    if any(not isinstance(value, str) or "\n" in value or "\r" in value or "\0" in value or len(value) > 8192 for value in env.values()):
-        raise ValueError("stdio 环境变量值无效或过长")
-    if any("\0" in arg for arg in data.get("args", [])):
-        raise ValueError("stdio 参数包含无效字符")
+    old_config = dict(previous.config) if previous and previous.config.get("transport") == McpTransport.STREAMABLE_HTTP else {}
+    if old_config and "auth_type" not in old_config:
+        old_key, _ = decrypt_credentials(previous.encrypted_credentials)
+        old_config["auth_type"] = "bearer" if old_key else "none"
     return {
-        "transport": McpTransport.STDIO,
-        "stdio_profile": data["stdio_profile"],
-        "image": profile["image"],
-        "command": profile["command"],
-        "args": [*profile.get("args", []), *data.get("args", [])],
-        "user_args": data.get("args", []),
-        "env_keys": profile.get("env_keys", []),
+        "transport": McpTransport.STREAMABLE_HTTP,
+        "url": data["url"],
         "stateful": stateful,
+        **auth_config(data, old_config),
     }
 
 
@@ -103,19 +57,14 @@ def credentials_for(
     config: dict | None = None,
     settings: McpSettings | None = None,
 ) -> str | None:
-    if data["transport"] == McpTransport.STREAMABLE_HTTP:
-        resolved_config = config if config is not None else connection_config(data, previous, settings=settings)
-        same_transport = previous and previous.config["transport"] == McpTransport.STREAMABLE_HTTP
-        return http_credentials(data, resolved_config, previous.encrypted_credentials if same_transport else None, previous.config if same_transport else None)
-    if data.get("clear_credentials"):
-        if data.get("bearer_token") or data.get("env"):
-            raise ValueError("清除凭据与替换凭据不能同时提交")
-        return None
-    if data.get("bearer_token") or data.get("env"):
-        return encrypt_credentials(data.get("bearer_token"), data.get("env", {}))
-    if previous and previous.config["transport"] == data["transport"]:
-        return previous.encrypted_credentials
-    return None
+    resolved_config = config if config is not None else connection_config(data, previous, settings=settings)
+    same_transport = previous is not None and previous.config.get("transport") == McpTransport.STREAMABLE_HTTP
+    return http_credentials(
+        data,
+        resolved_config,
+        previous.encrypted_credentials if same_transport else None,
+        previous.config if same_transport else None,
+    )
 
 
 async def prepare_connection_payload(
@@ -125,20 +74,17 @@ async def prepare_connection_payload(
     settings: McpSettings | None = None,
 ) -> tuple[dict, str | None]:
     config = connection_config(data, previous, validate_url=False, settings=settings)
-    if config["transport"] == McpTransport.STREAMABLE_HTTP:
-        await outbound_policy.async_resolve_mcp_endpoint(data["url"], settings=settings)
+    await outbound_policy.async_resolve_mcp_endpoint(data["url"], settings=settings)
     secret = credentials_for(data, previous, config=config, settings=settings)
     _, env = decrypt_credentials(secret)
-    if config["transport"] == McpTransport.STREAMABLE_HTTP and env:
+    if env:
         config["sensitive_header_names"] = sorted(env)
-    if config["transport"] == McpTransport.STDIO and env and not set(env) <= set(config.get("env_keys", [])):
-        raise ValueError("当前凭据不适用于新启动配置，请替换或清除凭据")
     return config, secret
 
 
 def connection_output(item: McpConnection, *, tools: list[dict] | None = None) -> dict:
     token, secret_headers = decrypt_credentials(item.encrypted_credentials)
-    http = item.config["transport"] == McpTransport.STREAMABLE_HTTP
+    http = item.config.get("transport") == McpTransport.STREAMABLE_HTTP
     payload = {
         "id": item.id,
         "name": item.name,
@@ -146,15 +92,13 @@ def connection_output(item: McpConnection, *, tools: list[dict] | None = None) -
         "enabled": item.enabled,
         "stateful": bool(item.config.get("stateful", False)),
         "approval_mode": item.approval_mode,
-        "transport": item.config["transport"],
+        "transport": item.config.get("transport"),
         "auth_type": item.config.get("auth_type", "bearer" if http and token else "none"),
         "api_key_header": item.config.get("api_key_header"),
         "header_names": sorted((item.config.get("headers") or {}).keys()),
         "sensitive_header_names": sorted(secret_headers) if http else [],
         "has_auth_key": bool(token) if http else False,
         "url": item.config.get("url"),
-        "stdio_profile": item.config.get("stdio_profile"),
-        "args": item.config.get("user_args", []),
         "has_credentials": bool(item.encrypted_credentials),
         "share_credentials": item.share_credentials,
     }
