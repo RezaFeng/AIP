@@ -1,5 +1,5 @@
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import re
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -19,6 +19,30 @@ from app.services.agents.access import can_access_run_agent
 
 RESERVED_TOOL_NAMES = frozenset({"ls", "read_file", "write_file", "edit_file", "glob", "grep", "execute", "task", "write_todos", "tool_search"})
 TOOL_SPEC_METADATA_KEY = "y_point_tool_spec"
+MAX_LOADED_DEFERRED_TOOLS = 20
+
+
+def merge_deferred_tool_selection(previous: dict | None, current: dict | None) -> dict:
+    if not isinstance(current, dict) or not isinstance(current.get("run_id"), str):
+        return previous if isinstance(previous, dict) else {}
+    run_id = current["run_id"]
+    incoming = [name for name in current.get("names", []) if isinstance(name, str)]
+    if isinstance(previous, dict) and previous.get("run_id") == run_id:
+        combined = [name for name in previous.get("names", []) if isinstance(name, str) and name not in incoming]
+        combined.extend(dict.fromkeys(incoming))
+    else:
+        combined = list(dict.fromkeys(incoming))
+    return {
+        "run_id": run_id,
+        "names": combined[-MAX_LOADED_DEFERRED_TOOLS:],
+    }
+
+
+def selected_deferred_tools(state: Mapping[str, Any], run_id: str) -> frozenset[str]:
+    selection = state.get("mcp_tool_selection") or {}
+    if selection.get("run_id") != run_id:
+        return frozenset()
+    return frozenset(name for name in selection.get("names", []) if isinstance(name, str))
 
 
 @dataclass(frozen=True)
@@ -29,6 +53,10 @@ class ToolContext:
     lease_token: str
     settings: AppSettings = field(default_factory=AppSettings)
     sandbox_manager: Any = None
+    active_call_id: str | None = None
+
+    def with_call_id(self, call_id: str | None) -> "ToolContext":
+        return replace(self, active_call_id=call_id)
 
     async def require_active(self, db: AsyncSession, *, enabled: Callable[[AgentRun], bool]) -> AgentRun:
         run = await db.get(AgentRun, self.run_id)
@@ -72,6 +100,8 @@ class ToolCallAuthResult:
     mcp_connection_id: int | None = None
     mcp_tool_name: str | None = None
     invocation_effect: ToolEffect = ToolEffect.READ
+    verified_tool: Any = None
+    verified_mcp_tool: Any = None
 
 
 ToolCallAuthorizer = Callable[
@@ -79,7 +109,10 @@ ToolCallAuthorizer = Callable[
     Awaitable[ToolCallAuthResult],
 ]
 ToolResultHook = Callable[[AsyncSession, ToolContext | None, str, Any], Awaitable[None]]
-ControlStateExtractor = Callable[[str, Any], dict[str, Any]]
+ControlStateExtractor = Callable[
+    [str, Any, Mapping[str, Any], Mapping[str, frozenset[str]]],
+    dict[str, Any],
+]
 
 
 @runtime_checkable
@@ -94,7 +127,6 @@ class ToolSourceContext:
     model: ModelCatalog | None = None
     sandbox_manager: Any = None
     settings: AppSettings = field(default_factory=AppSettings)
-    sandbox_manager: Any = None
     run_tools: Sequence[Any] | None = None
     run_mcp_tools: Sequence[Any] | None = None
     skill_files: Mapping[str, str] | None = None

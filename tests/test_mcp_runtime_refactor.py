@@ -23,8 +23,13 @@ import app.services.mcp.tools as mcp_tools
 from app.services.tools.failures import tool_exception_failure
 from app.services.runs.lifecycle import claim_run, create_run
 from app.services.tools.assembly import make_worker_tool_resolver
-from app.services.tools.execution import MCPToolError, is_confirmed_tool_error, tool_argument_error_content
-from app.services.tools.execution import CURRENT_TOOL_CALL_ID
+from app.services.tools.execution import (
+    TOOL_RUNTIME_CONFIG_KEY,
+    MCPToolError,
+    ToolInvocationRuntime,
+    is_confirmed_tool_error,
+    tool_argument_error_content,
+)
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models.base import Base
@@ -343,13 +348,12 @@ def test_runtime_reads_live_connection_ssot_and_allows_nonbreaking_schema_update
                 try:
                     async with sessions() as db:
                         run_row = await db.get(type(run), run.id)
-                        tools, _ = await resolver(db, run_row)
-                    browser_tool = next(t for t in tools if t.name == "mcp_1_browser_status")
-                    token = CURRENT_TOOL_CALL_ID.set("call-ssot-1")
-                    try:
-                        output = await browser_tool.ainvoke({})
-                    finally:
-                        CURRENT_TOOL_CALL_ID.reset(token)
+                        toolset = await resolver(db, run_row)
+                    browser_tool = next(t for t in toolset.tools if t.name == "mcp_1_browser_status")
+                    output = await browser_tool.ainvoke(
+                        {},
+                        config={"configurable": {TOOL_RUNTIME_CONFIG_KEY: ToolInvocationRuntime(tool_call_id="call-ssot-1")}},
+                    )
                     assert "connected" in output
                 finally:
                     await pool.aclose()

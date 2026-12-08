@@ -21,16 +21,14 @@ from app.models.run import AgentRun, AgentRunEvent
 from app.models.tool import ToolInvocation
 from app.services.agents.access import can_access_run_agent
 from app.services.mcp.results import redact_result
-from app.services.mcp.tool_search import selected_mcp_tools
 from app.services.runs.approval import denied_in_run
 from app.services.runs.lifecycle import RunConflictError, append_tool_event, reserve_tool_call
 from app.services.runs.streaming.bus import notify_run_event
 from app.services.tools.execution import (
-    CURRENT_TOOL_CALL_ID,
-    CURRENT_VERIFIED_MCP_TOOL,
-    CURRENT_VERIFIED_TOOL,
+    TOOL_RUNTIME_CONFIG_KEY,
     ScriptInputToolError,
     ToolArgumentsError,
+    ToolInvocationRuntime,
     ToolLeaseKind,
     effective_tool_timeout,
     is_confirmed_tool_error,
@@ -45,7 +43,7 @@ from app.services.tools.failures import (
     tool_exception_failure,
     tool_result_failure,
 )
-from app.services.tools.registry import ToolSpec
+from app.services.tools.registry import ToolSpec, selected_deferred_tools
 from app.services.tools.result_cache import resolve_tool_result_cache
 
 _RETRYABLE_TOOL_FAILURES = frozenset(
@@ -121,35 +119,27 @@ async def execute_governed_tool_call(
     spec = tool_specs.get(tool_name)
 
     async def run_inner() -> ToolMessage:
-        token = CURRENT_TOOL_CALL_ID.set(str(uuid5(NAMESPACE_URL, f"{run_id}:{call['id']}")))
-        verified_token = CURRENT_VERIFIED_TOOL.set(None)
-        verified_mcp_token = CURRENT_VERIFIED_MCP_TOOL.set(None)
-        try:
-            return await _execute_authorized_call(
-                sessions=sessions,
-                run_id=run_id,
-                lease_token=lease_token,
-                settings=settings,
-                state=state,
-                call=call,
-                tools_by_name=tools_by_name,
-                tool_specs=tool_specs,
-                allowed_names=allowed_names,
-                deferred_tools=deferred_tools,
-                managed_tool_names=managed_tool_names,
-                active_skill_allowed=active_skill_allowed,
-                session_allowed_names=session_allowed_names,
-                approved_call_ids=approved_call_ids,
-                tool_timeout_seconds=tool_timeout_seconds,
-                batch_size=batch_size,
-                action_batch_size=action_batch_size,
-                control_plane=control_plane,
-                task_id=task_id,
-            )
-        finally:
-            CURRENT_VERIFIED_MCP_TOOL.reset(verified_mcp_token)
-            CURRENT_VERIFIED_TOOL.reset(verified_token)
-            CURRENT_TOOL_CALL_ID.reset(token)
+        return await _execute_authorized_call(
+            sessions=sessions,
+            run_id=run_id,
+            lease_token=lease_token,
+            settings=settings,
+            state=state,
+            call=call,
+            tools_by_name=tools_by_name,
+            tool_specs=tool_specs,
+            allowed_names=allowed_names,
+            deferred_tools=deferred_tools,
+            managed_tool_names=managed_tool_names,
+            active_skill_allowed=active_skill_allowed,
+            session_allowed_names=session_allowed_names,
+            approved_call_ids=approved_call_ids,
+            tool_timeout_seconds=tool_timeout_seconds,
+            batch_size=batch_size,
+            action_batch_size=action_batch_size,
+            control_plane=control_plane,
+            task_id=task_id,
+        )
 
     is_unknown_or_unbound = tool_name not in allowed_names or (
         tool_name not in tools_by_name and tool_name not in deferred_tools
@@ -204,7 +194,7 @@ async def _execute_authorized_call(
     if (
         tool_name in deferred_tools
         and tool_name in allowed_names
-        and tool_name not in selected_mcp_tools(state, run_id)
+        and tool_name not in selected_deferred_tools(state, run_id)
     ):
         return ToolMessage(
             content="该工具尚未加载。先用 tool_search 搜索其用途或完整调用标识，取得完整参数 Schema 后再调用；本次未执行。",
@@ -249,10 +239,12 @@ async def _execute_authorized_call(
         )
 
     tool_obj = tools_by_name[tool_name]
-    tool_call_id = CURRENT_TOOL_CALL_ID.get() or str(uuid5(NAMESPACE_URL, f"{run_id}:{call_id}"))
+    tool_call_id = str(uuid5(NAMESPACE_URL, f"{run_id}:{call_id}"))
     event_name = tool_name
     invocation_id = None
     invocation_effect = ToolEffect.READ
+    verified_tool = None
+    verified_mcp_tool = None
     call_timeout = effective_tool_timeout(tool_timeout_seconds, tool_name=tool_name, settings=settings)
     skill_phase = None
     call_kind = spec.call_kind if spec is not None else RunCallKind.TOOL
@@ -299,6 +291,8 @@ async def _execute_authorized_call(
                 skill_phase = auth.skill_phase
             if auth.call_timeout is not None:
                 call_timeout = auth.call_timeout
+            verified_tool = auth.verified_tool
+            verified_mcp_tool = auth.verified_mcp_tool
             if auth.record_invocation and (
                 (auth.tool_id is not None and auth.tool_version is not None)
                 or (auth.mcp_connection_id is not None and auth.mcp_tool_name is not None)
@@ -379,8 +373,16 @@ async def _execute_authorized_call(
         result = ToolMessage(content=cached_output, tool_call_id=call_id, name=tool_name)
     else:
         try:
+            tool_runtime = ToolInvocationRuntime(
+                tool_call_id=tool_call_id,
+                verified_tool=verified_tool,
+                verified_mcp_tool=verified_mcp_tool,
+            )
             raw_output = await asyncio.wait_for(
-                tool_obj.ainvoke({"id": call_id, "name": tool_name, "args": args, "type": "tool_call"}),
+                tool_obj.ainvoke(
+                    {"id": call_id, "name": tool_name, "args": args, "type": "tool_call"},
+                    config={"configurable": {TOOL_RUNTIME_CONFIG_KEY: tool_runtime}},
+                ),
                 timeout=call_timeout,
             )
             if isinstance(raw_output, ToolMessage):

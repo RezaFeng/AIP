@@ -23,7 +23,6 @@ from app.services.harness.context import mask_old_tool_observations
 from app.services.harness.engine import execute_text_run
 from app.services.harness.prompts import (
     append_ephemeral_reminders,
-    append_ephemeral_task_reminder,
     build_compacted_summary_message,
     build_system_prompt,
     extract_compaction_summary,

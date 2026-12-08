@@ -5,7 +5,6 @@ from app.core.credentials import decrypt_credentials
 from app.core.enums.tool import ToolKind, ToolResultDelivery, ToolResultScope
 from app.core.settings import AppSettings
 from app.services.mcp.auth import assemble_headers
-from app.services.tools.execution import CURRENT_TOOL_CALL_ID
 from app.services.tools.builtin.tool_results import deliver_large_result, dump_result
 
 _SENSITIVE_KEY_EXACT = frozenset(
@@ -102,7 +101,15 @@ def redact_result(value, *, secrets=(), depth=0):
     return value
 
 
-async def deliver_mcp_result(response: dict, context, *, tool_name: str, config, credentials) -> str:
+async def deliver_mcp_result(
+    response: dict,
+    context,
+    *,
+    tool_name: str,
+    config,
+    credentials,
+    call_id: str | None = None,
+) -> str:
     limit = (getattr(context, "settings", None) or AppSettings()).mcp.result_preview_bytes
     try:
         raw_bytes = len(dump_result(response).encode())
@@ -127,7 +134,7 @@ async def deliver_mcp_result(response: dict, context, *, tool_name: str, config,
     metadata = {
         "tool_kind": ToolKind.MCP,
         "tool_name": tool_name,
-        "call_id": CURRENT_TOOL_CALL_ID.get(),
+        "call_id": call_id if call_id is not None else getattr(context, "active_call_id", None),
         "received_bytes": raw_bytes,
         "scope": ToolResultScope.MCP_RESPONSE_REDACTED,
         "received_complete": True,

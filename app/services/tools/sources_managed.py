@@ -4,6 +4,7 @@ import time
 from collections.abc import Sequence
 from typing import Annotated
 
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, StructuredTool, tool
 from pydantic import Field
 from sqlalchemy import select, tuple_, update
@@ -35,9 +36,6 @@ from app.services.skills.package_runtime import (
 from app.services.tools.builtin.tool_results import deliver_script_result, result_reader_tool
 from app.services.tools.definitions import model_tool_name, tool_display_name
 from app.services.tools.execution import (
-    CURRENT_TOOL_CALL_ID,
-    CURRENT_VERIFIED_MCP_TOOL,
-    CURRENT_VERIFIED_TOOL,
     MCPCallTimeoutError,
     ScriptInputToolError,
     ToolArgumentsError,
@@ -46,6 +44,7 @@ from app.services.tools.execution import (
     VerifiedMcpToolSnapshot,
     VerifiedToolSnapshot,
     effective_tool_timeout,
+    extract_tool_runtime,
     mark_request_not_sent,
     tool_argument_error_content,
     validate_tool_arguments,
@@ -55,9 +54,8 @@ from app.services.tools.sandbox.script_runner import ScriptInputRejected, requir
 from app.services.tools.user_tools import load_run_tool, load_run_tools
 
 
-async def confirm_invocation_success(sessions: async_sessionmaker[AsyncSession], run_id: str) -> None:
-    call_id = CURRENT_TOOL_CALL_ID.get()
-    if call_id is None:
+async def confirm_invocation_success(sessions: async_sessionmaker[AsyncSession], run_id: str, call_id: str | None) -> None:
+    if not call_id:
         return
     async with sessions.begin() as audit_db:
         await audit_db.execute(
@@ -109,14 +107,12 @@ async def authorize_user_tool_call(
             skill_phase = SkillActivityPhase.SCRIPT
             display_name = f"{skill.name}@v{fixed.skill_version} / {script.path}"
     call_timeout = effective_tool_timeout(run.tool_timeout_seconds, kind=ToolKind.SCRIPT, settings=settings)
-    CURRENT_VERIFIED_TOOL.set(
-        VerifiedToolSnapshot(
-            run_id=run.id,
-            tool_id=item.id,
-            tool=item,
-            version=version,
-            tool_timeout_seconds=run.tool_timeout_seconds,
-        ),
+    verified = VerifiedToolSnapshot(
+        run_id=run.id,
+        tool_id=item.id,
+        tool=item,
+        version=version,
+        tool_timeout_seconds=run.tool_timeout_seconds,
     )
     return ToolCallAuthResult(
         call_kind=call_kind,
@@ -127,6 +123,7 @@ async def authorize_user_tool_call(
         tool_id=item.id,
         tool_version=version.version,
         invocation_effect=version.effect,
+        verified_tool=verified,
     )
 
 
@@ -167,15 +164,13 @@ async def authorize_mcp_tool_call(
         )
     base_timeout = effective_tool_timeout(run.tool_timeout_seconds, kind=ToolKind.MCP, settings=settings)
     call_timeout = base_timeout + 2 if base_timeout is not None else None
-    CURRENT_VERIFIED_MCP_TOOL.set(
-        VerifiedMcpToolSnapshot(
-            run_id=run.id,
-            connection_id=row.connection_id,
-            remote_name=row.remote_name,
-            row=row,
-            connection=connection,
-            tool_timeout_seconds=run.tool_timeout_seconds,
-        )
+    verified = VerifiedMcpToolSnapshot(
+        run_id=run.id,
+        connection_id=row.connection_id,
+        remote_name=row.remote_name,
+        row=row,
+        connection=connection,
+        tool_timeout_seconds=run.tool_timeout_seconds,
     )
     return ToolCallAuthResult(
         call_kind=RunCallKind.MCP,
@@ -185,6 +180,7 @@ async def authorize_mcp_tool_call(
         mcp_connection_id=row.connection_id,
         mcp_tool_name=row.remote_name,
         invocation_effect=ToolEffect(row.effect),
+        verified_mcp_tool=verified,
     )
 
 
@@ -232,7 +228,9 @@ class SkillScriptRunnerToolSource:
                 path: Annotated[str, Field(description="技能包内位于 scripts/ 下的相对脚本路径，如 scripts/check.py")],
                 arguments: Annotated[dict | None, Field(default=None, description="可选；作为 JSON 序列化后经标准输入（stdin）传给脚本的参数对象")] = None,
                 cli_args: Annotated[list[str] | None, Field(default=None, description="可选；追加传给脚本的命令行参数字符串列表")] = None,
+                runnable_config: RunnableConfig = None,
             ) -> str:
+                runtime = extract_tool_runtime(runnable_config)
                 async with tool_ctx.sessions() as current_db:
                     current = await tool_ctx.require_active(current_db, enabled=lambda item: item.id == tool_ctx.run_id)
                     timeout = effective_tool_timeout(current.tool_timeout_seconds, kind=ToolKind.SCRIPT, settings=tool_ctx.settings)
@@ -268,7 +266,14 @@ class SkillScriptRunnerToolSource:
                             ensure_ascii=False,
                         ),
                     ) from None
-                return await deliver_script_result(output, tool_ctx, tool_id=None, skill_id=skill_id, tool_name="run_skill_script")
+                return await deliver_script_result(
+                    output,
+                    tool_ctx.with_call_id(runtime.tool_call_id),
+                    tool_id=None,
+                    skill_id=skill_id,
+                    tool_name="run_skill_script",
+                    call_id=runtime.tool_call_id,
+                )
 
             return run_skill_script
 
@@ -420,9 +425,17 @@ class ScriptToolSource(_UserToolSourceBase):
         tool_id = definition.id
         active_settings = source_context.settings
 
-        async def invoke(**arguments):
-            tool_ctx = ToolContext(sessions, run.id, run.owner_id, run.lease_token, settings=active_settings)
-            verified = CURRENT_VERIFIED_TOOL.get()
+        async def invoke(runnable_config: RunnableConfig = None, **arguments):
+            runtime = extract_tool_runtime(runnable_config)
+            tool_ctx = ToolContext(
+                sessions,
+                run.id,
+                run.owner_id,
+                run.lease_token,
+                settings=active_settings,
+                active_call_id=runtime.tool_call_id,
+            )
+            verified = runtime.verified_tool
             package_options = {}
             try:
                 if verified is not None and verified.run_id == run.id and verified.tool_id == tool_id:
@@ -491,8 +504,14 @@ class ScriptToolSource(_UserToolSourceBase):
                     ),
                 ) from None
             if len(output.encode(errors="backslashreplace")) > active_settings.run.script_result_preview_bytes:
-                await confirm_invocation_success(sessions, tool_ctx.run_id)
-            return await deliver_script_result(output, tool_ctx, tool_id=selected.id, tool_name=tool_name)
+                await confirm_invocation_success(sessions, tool_ctx.run_id, runtime.tool_call_id)
+            return await deliver_script_result(
+                output,
+                tool_ctx,
+                tool_id=selected.id,
+                tool_name=tool_name,
+                call_id=runtime.tool_call_id,
+            )
 
         return invoke
 
@@ -591,10 +610,18 @@ class McpToolSource:
         connection_id = row.connection_id
         remote_name = row.remote_name
 
-        async def invoke(**arguments):
-            tool_ctx = ToolContext(sessions, run.id, run.owner_id, run.lease_token, settings=active_settings)
+        async def invoke(runnable_config: RunnableConfig = None, **arguments):
+            runtime = extract_tool_runtime(runnable_config)
+            tool_ctx = ToolContext(
+                sessions,
+                run.id,
+                run.owner_id,
+                run.lease_token,
+                settings=active_settings,
+                active_call_id=runtime.tool_call_id,
+            )
             try:
-                verified = CURRENT_VERIFIED_MCP_TOOL.get()
+                verified = runtime.verified_mcp_tool
                 if (
                     verified is not None
                     and verified.run_id == run.id
@@ -617,7 +644,7 @@ class McpToolSource:
                             settings=active_settings.mcp,
                         )
                         timeout = effective_tool_timeout(current.tool_timeout_seconds, kind=ToolKind.MCP, settings=active_settings)
-                if fixed.effect == ToolEffect.WRITE and CURRENT_TOOL_CALL_ID.get() is None:
+                if fixed.effect == ToolEffect.WRITE and runtime.tool_call_id is None:
                     raise ValueError("外部写工具必须经过正式执行上下文")
                 config = dict(live_connection.config)
                 credentials = live_connection.encrypted_credentials
@@ -636,7 +663,7 @@ class McpToolSource:
             except Exception as exc:
                 raise ToolNotSentError("工具执行前核对失败，业务调用尚未发送") from exc
 
-            active_call_id = CURRENT_TOOL_CALL_ID.get() or ""
+            active_call_id = runtime.tool_call_id or ""
             key, sensitive_headers = decrypt_credentials(credentials)
             progress_secrets = [
                 key,
@@ -675,13 +702,14 @@ class McpToolSource:
                     return
 
             async def deliver(response):
-                await confirm_invocation_success(sessions, tool_ctx.run_id)
+                await confirm_invocation_success(sessions, tool_ctx.run_id, runtime.tool_call_id)
                 return await deliver_mcp_result(
                     response,
                     tool_ctx,
                     tool_name=tool_name,
                     config=config,
                     credentials=credentials,
+                    call_id=runtime.tool_call_id,
                 )
 
             try:

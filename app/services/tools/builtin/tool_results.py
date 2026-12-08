@@ -15,7 +15,6 @@ from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.services.artifacts.private_blob_store import read_blob
 from app.services.artifacts.store import artifact_root, can_access_result_source, stage_generated_artifact
-from app.services.tools.execution import CURRENT_TOOL_CALL_ID
 from app.services.tools.registry import ToolContext
 
 
@@ -103,17 +102,26 @@ async def deliver_large_result(payload, data: bytes, context: ToolContext, *, so
     return dump_result(result)
 
 
-async def deliver_script_result(text: str, context: ToolContext, *, tool_id: int | None, tool_name: str, skill_id: int | None = None) -> str:
+async def deliver_script_result(
+    text: str,
+    context: ToolContext,
+    *,
+    tool_id: int | None,
+    tool_name: str,
+    skill_id: int | None = None,
+    call_id: str | None = None,
+) -> str:
     active = getattr(context, "settings", None) or AppSettings()
     data = text.encode(errors="backslashreplace")
     if len(data) <= active.run.script_result_preview_bytes:
         return data.decode()
+    resolved_call_id = call_id if call_id is not None else getattr(context, "active_call_id", None)
     source = {
         "tool_kind": ToolKind.SCRIPT,
         "tool_id": tool_id,
         "skill_id": skill_id,
         "tool_name": tool_name,
-        "call_id": CURRENT_TOOL_CALL_ID.get(),
+        "call_id": resolved_call_id,
         "received_bytes": len(data),
         "scope": ToolResultScope.SCRIPT_OUTPUT,
         "received_complete": True,

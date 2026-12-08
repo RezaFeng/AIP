@@ -1,7 +1,7 @@
 import asyncio
 import json
+from collections.abc import Mapping
 from contextlib import asynccontextmanager, suppress
-from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from itertools import islice
@@ -183,9 +183,24 @@ class VerifiedMcpToolSnapshot:
     tool_timeout_seconds: int | None
 
 
-CURRENT_TOOL_CALL_ID: ContextVar[str | None] = ContextVar("tool_call_id", default=None)
-CURRENT_VERIFIED_TOOL: ContextVar[VerifiedToolSnapshot | None] = ContextVar("verified_tool_snapshot", default=None)
-CURRENT_VERIFIED_MCP_TOOL: ContextVar[VerifiedMcpToolSnapshot | None] = ContextVar("verified_mcp_tool_snapshot", default=None)
+TOOL_RUNTIME_CONFIG_KEY = "yp_tool_runtime"
+
+
+@dataclass(frozen=True, slots=True)
+class ToolInvocationRuntime:
+    tool_call_id: str | None = None
+    verified_tool: VerifiedToolSnapshot | None = None
+    verified_mcp_tool: VerifiedMcpToolSnapshot | None = None
+
+
+def extract_tool_runtime(config: Mapping[str, Any] | None) -> ToolInvocationRuntime:
+    if not isinstance(config, Mapping):
+        return ToolInvocationRuntime()
+    configurable = config.get("configurable")
+    if not isinstance(configurable, Mapping):
+        return ToolInvocationRuntime()
+    runtime = configurable.get(TOOL_RUNTIME_CONFIG_KEY)
+    return runtime if isinstance(runtime, ToolInvocationRuntime) else ToolInvocationRuntime()
 
 
 class ToolCapacityError(ValueError):

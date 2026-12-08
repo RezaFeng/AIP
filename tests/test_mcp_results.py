@@ -37,7 +37,6 @@ from app.core.credentials import encrypt_credentials
 from app.services.worker.dispatcher import dispatch_next_run
 from app.services.runs.interrupts import resolve_interrupt
 from app.services.runs.lifecycle import create_run, request_cancel
-from app.services.tools.execution import CURRENT_TOOL_CALL_ID
 from app.services.tools.registry import ToolContext
 from app.services.tools.builtin.tool_results import read_result_page, result_reader_tool
 from app.services.tools.assembly import make_worker_tool_resolver
@@ -87,48 +86,53 @@ def test_result_snapshot_preview_and_storage_failure_keep_success(tmp_path, monk
             run = await running(sessions)
             app_settings = get_config().to_app_settings()
             context = ToolContext(sessions, run.id, 1, run.lease_token, settings=app_settings)
-            marker = CURRENT_TOOL_CALL_ID.set("confirmed-large-call")
-            try:
-                result = json.loads(await deliver_mcp_result(response(), context, tool_name="query", config="http://unused", credentials=None))
-                assert result["operation_succeeded"] is True
-                assert result["preview_complete"] is False
-                assert len(json.dumps(result["preview"], ensure_ascii=False).encode()) <= get_config().MCP_RESULT_PREVIEW_BYTES
-                assert "private-" not in json.dumps(result)
-                async with sessions() as db:
-                    items = (await db.scalars(select(Artifact))).all()
-                if failure:
-                    assert result["delivery"] == "unavailable" and not items
-                    assert "artifact_id" not in result
-                    return
-                assert result["delivery"] == "stored" and len(items) == 1
-                assert items[0].state == "ready" and items[0].tool_result["remote_dataset_complete"] is None
-                full = []
-                offset = 0
-                async with sessions() as db:
-                    while True:
-                        page = await read_result_page(
-                            db, result["artifact_id"], 1, offset=offset, expected_sha256=result["sha256"], run_id=run.id, settings=app_settings
-                        )
-                        full.append(page["text_fragment"])
-                        if page["next_offset"] is None:
-                            break
-                        offset = page["next_offset"]
-                    reconstructed = "".join(full)
-                    assert hashlib.sha256(reconstructed.encode()).hexdigest() == result["sha256"]
-                    data = json.loads(reconstructed)
-                    assert len(data["structuredContent"]["rows"]) == 10000
-                    assert data["structuredContent"]["password"] == "[已脱敏]"
-                    assert data["structuredContent"]["nextCursor"] == "remote-page-2"
-                    with pytest.raises(ValueError):
-                        await read_result_page(db, result["artifact_id"], 2, settings=app_settings)
-                    with pytest.raises(ValueError):
-                        await read_result_page(db, result["artifact_id"], 1, run_id="other-run", settings=app_settings)
-                    with pytest.raises(ValueError):
-                        await read_result_page(db, result["artifact_id"], 1, expected_sha256="0" * 64, settings=app_settings)
-                    with pytest.raises(ValueError):
-                        await read_result_page(db, result["artifact_id"], 1, offset=len(reconstructed) + 1, settings=app_settings)
-            finally:
-                CURRENT_TOOL_CALL_ID.reset(marker)
+            result = json.loads(
+                await deliver_mcp_result(
+                    response(),
+                    context,
+                    tool_name="query",
+                    config="http://unused",
+                    credentials=None,
+                    call_id="confirmed-large-call",
+                )
+            )
+            assert result["operation_succeeded"] is True
+            assert result["preview_complete"] is False
+            assert len(json.dumps(result["preview"], ensure_ascii=False).encode()) <= get_config().MCP_RESULT_PREVIEW_BYTES
+            assert "private-" not in json.dumps(result)
+            async with sessions() as db:
+                items = (await db.scalars(select(Artifact))).all()
+            if failure:
+                assert result["delivery"] == "unavailable" and not items
+                assert "artifact_id" not in result
+                return
+            assert result["delivery"] == "stored" and len(items) == 1
+            assert items[0].state == "ready" and items[0].tool_result["remote_dataset_complete"] is None
+            full = []
+            offset = 0
+            async with sessions() as db:
+                while True:
+                    page = await read_result_page(
+                        db, result["artifact_id"], 1, offset=offset, expected_sha256=result["sha256"], run_id=run.id, settings=app_settings
+                    )
+                    full.append(page["text_fragment"])
+                    if page["next_offset"] is None:
+                        break
+                    offset = page["next_offset"]
+                reconstructed = "".join(full)
+                assert hashlib.sha256(reconstructed.encode()).hexdigest() == result["sha256"]
+                data = json.loads(reconstructed)
+                assert len(data["structuredContent"]["rows"]) == 10000
+                assert data["structuredContent"]["password"] == "[已脱敏]"
+                assert data["structuredContent"]["nextCursor"] == "remote-page-2"
+                with pytest.raises(ValueError):
+                    await read_result_page(db, result["artifact_id"], 2, settings=app_settings)
+                with pytest.raises(ValueError):
+                    await read_result_page(db, result["artifact_id"], 1, run_id="other-run", settings=app_settings)
+                with pytest.raises(ValueError):
+                    await read_result_page(db, result["artifact_id"], 1, expected_sha256="0" * 64, settings=app_settings)
+                with pytest.raises(ValueError):
+                    await read_result_page(db, result["artifact_id"], 1, offset=len(reconstructed) + 1, settings=app_settings)
 
     asyncio.run(exercise())
 
@@ -165,13 +169,16 @@ def test_result_api_expiry_integrity_cancellation_and_owner(tmp_path, monkeypatc
         async with database(tmp_path / "api.db") as sessions:
             run = await running(sessions)
             context = ToolContext(sessions, run.id, 1, run.lease_token, settings=get_config().to_app_settings())
-            marker = CURRENT_TOOL_CALL_ID.set("api-call")
-            try:
-                result = json.loads(
-                    await deliver_mcp_result(response(), context, tool_name="query", config="http://unused", credentials=encrypt_credentials("credential", {}))
+            result = json.loads(
+                await deliver_mcp_result(
+                    response(),
+                    context,
+                    tool_name="query",
+                    config="http://unused",
+                    credentials=encrypt_credentials("credential", {}),
+                    call_id="api-call",
                 )
-            finally:
-                CURRENT_TOOL_CALL_ID.reset(marker)
+            )
 
             async with sessions.begin() as db:
                 item = await db.get(Artifact, result["artifact_id"])
@@ -423,11 +430,16 @@ def test_result_quota_concurrency_and_expired_blob_cleanup(tmp_path, monkeypatch
 
             async def deliver(call_id):
                 """同一轮两项已成功的响应竞争一个留存位置。"""
-                marker = CURRENT_TOOL_CALL_ID.set(call_id)
-                try:
-                    return json.loads(await deliver_mcp_result(response(), context, tool_name="query", config="http://unused", credentials=None))
-                finally:
-                    CURRENT_TOOL_CALL_ID.reset(marker)
+                return json.loads(
+                    await deliver_mcp_result(
+                        response(),
+                        context,
+                        tool_name="query",
+                        config="http://unused",
+                        credentials=None,
+                        call_id=call_id,
+                    )
+                )
 
             results = await asyncio.gather(deliver("one"), deliver("two"))
             assert all(item["operation_succeeded"] for item in results)

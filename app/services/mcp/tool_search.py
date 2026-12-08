@@ -1,5 +1,7 @@
+from collections.abc import Mapping
 import json
 import re
+from typing import Any
 
 from langchain_core.tools import BaseTool, tool
 from pydantic import BaseModel, Field
@@ -8,14 +10,26 @@ from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind
 from app.services.mcp.agent_binding import load_run_mcp_tools, mcp_model_tool_name
 from app.services.runs.approval import denied_tool_names
 from app.services.tools.definitions import model_tool_name, tool_display_name
-from app.services.tools.registry import ToolContext, ToolSpec, attach_tool_spec
+from app.services.tools.registry import (
+    MAX_LOADED_DEFERRED_TOOLS,
+    ToolContext,
+    ToolSpec,
+    attach_tool_spec,
+    merge_deferred_tool_selection,
+    selected_deferred_tools,
+)
 from app.services.tools.user_tools import load_run_tools
 
-MAX_LOADED_DEFERRED_TOOLS = 20
-DEFERRED_USER_TOOL_THRESHOLD = 20
+merge_selection = merge_deferred_tool_selection
+selected_mcp_tools = selected_deferred_tools
 
 
-def extract_tool_search_control_state(run_id: str, msg: object) -> dict:
+def extract_tool_search_control_state(
+    run_id: str,
+    msg: object,
+    state: Mapping[str, Any] | None = None,
+    _skill_allowed_tools: Mapping[str, frozenset[str]] | None = None,
+) -> dict:
     loaded: list[str] = []
     artifact = getattr(msg, "artifact", None)
     if isinstance(artifact, dict) and isinstance(artifact.get("loaded_names"), list):
@@ -29,7 +43,9 @@ def extract_tool_search_control_state(run_id: str, msg: object) -> dict:
             loaded = []
     if not loaded:
         return {}
-    return {"mcp_tool_selection": {"run_id": run_id, "names": loaded}}
+    previous = state.get("mcp_tool_selection") if isinstance(state, Mapping) else None
+    merged = merge_deferred_tool_selection(previous, {"run_id": run_id, "names": loaded})
+    return {"mcp_tool_selection": merged}
 
 
 TOOL_SEARCH_SPEC = ToolSpec(
@@ -44,29 +60,6 @@ TOOL_SEARCH_SPEC = ToolSpec(
     control_plane=True,
     extract_control_state=extract_tool_search_control_state,
 )
-
-
-def merge_selection(previous: dict | None, current: dict | None) -> dict:
-    if not isinstance(current, dict) or not isinstance(current.get("run_id"), str):
-        return previous if isinstance(previous, dict) else {}
-    run_id = current["run_id"]
-    incoming = [name for name in current.get("names", []) if isinstance(name, str)]
-    if isinstance(previous, dict) and previous.get("run_id") == run_id:
-        combined = [name for name in previous.get("names", []) if isinstance(name, str) and name not in incoming]
-        combined.extend(dict.fromkeys(incoming))
-    else:
-        combined = list(dict.fromkeys(incoming))
-    return {
-        "run_id": run_id,
-        "names": combined[-MAX_LOADED_DEFERRED_TOOLS:],
-    }
-
-
-def selected_mcp_tools(state: dict, run_id: str) -> frozenset[str]:
-    selection = state.get("mcp_tool_selection") or {}
-    if selection.get("run_id") != run_id:
-        return frozenset()
-    return frozenset(name for name in selection.get("names", []) if isinstance(name, str))
 
 
 class ToolSearchInput(BaseModel):

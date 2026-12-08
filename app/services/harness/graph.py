@@ -33,7 +33,6 @@ from app.services.harness.context import (
     prepare_step_context,
 )
 from app.services.harness.prompts import build_system_prompt
-from app.services.mcp.tool_search import merge_selection
 from app.services.providers.invocation import ModelRetryWindowExpired, invoke_with_provider_retry, reported_model_usage
 from app.services.runs.approval import allowed_session_tools, denied_tool_names
 from app.services.runs.lifecycle import (
@@ -44,7 +43,7 @@ from app.services.runs.lifecycle import (
     reserve_model_call,
 )
 from app.services.tools.call_runner import execute_governed_tool_call
-from app.services.tools.registry import ToolContext, ToolSpec, get_tool_spec
+from app.services.tools.registry import ToolContext, ToolSpec, get_tool_spec, merge_deferred_tool_selection
 
 
 class TokenUsageUnavailableError(Exception):
@@ -57,7 +56,7 @@ class ModelOutputLimitExceeded(Exception):
 
 class HarnessState(TypedDict):
     messages: Annotated[list[AnyMessage], add_messages]
-    mcp_tool_selection: Annotated[dict, merge_selection]
+    mcp_tool_selection: Annotated[dict, merge_deferred_tool_selection]
     active_skill_state: dict
     summary: str
     task_list: NotRequired[dict[str, Any] | None]
@@ -443,15 +442,16 @@ class HarnessToolScheduler:
             return {}
         out_messages: list[ToolMessage] = []
         state_updates: dict[str, Any] = {}
-        active_skill_allowed = self._state_skill_allowed_tools(state)
+        working_state: dict[str, Any] = dict(state)
         for call in calls:
+            active_skill_allowed = self._state_skill_allowed_tools(working_state)
             msg = await execute_governed_tool_call(
                 sessions=self.sessions,
                 run_id=self.run_id,
                 owner_id=self.owner_id,
                 lease_token=self.lease_token,
                 settings=self.context.settings,
-                state=state,
+                state=working_state,
                 call=call,
                 tools_by_name=self.tools_by_name,
                 tool_specs=self.tool_specs,
@@ -473,21 +473,16 @@ class HarnessToolScheduler:
                 tool_obj = self.tools_by_name.get(call["name"])
                 spec = self.tool_specs.get(call["name"]) or (get_tool_spec(tool_obj) if tool_obj is not None else None)
                 if spec is not None and spec.extract_control_state is not None:
-                    for key, value in spec.extract_control_state(self.run_id, msg).items():
-                        if key == "mcp_tool_selection":
-                            state_updates[key] = merge_selection(state_updates.get(key), value)
-                        elif key == "activated_skill_name" and isinstance(value, str):
-                            skill_allowed = self.skill_allowed_tools.get(value)
-                            if skill_allowed is not None:
-                                if active_skill_allowed is None:
-                                    active_skill_allowed = set(skill_allowed)
-                                else:
-                                    active_skill_allowed.update(skill_allowed)
-                        else:
-                            state_updates[key] = value
+                    extracted = spec.extract_control_state(
+                        self.run_id,
+                        msg,
+                        working_state,
+                        self.skill_allowed_tools,
+                    )
+                    if extracted:
+                        state_updates.update(extracted)
+                        working_state.update(extracted)
         state_updates["messages"] = out_messages
-        if active_skill_allowed is not None:
-            state_updates["active_skill_state"] = {"run_id": self.run_id, "allowed_tools": sorted(active_skill_allowed)}
         return state_updates
 
     async def execute_action_calls(self, state: HarnessState, config: RunnableConfig) -> dict[str, Any]:

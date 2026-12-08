@@ -4,6 +4,7 @@ import re
 import unicodedata
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, StructuredTool, ToolException
 from langgraph.types import interrupt
 from pydantic import BaseModel, ConfigDict, Field
@@ -29,7 +30,7 @@ from app.services.agents.access import can_use_agent
 from app.core.settings import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
 from app.services.runs.streaming.bus import notify_workspace_event
 from app.services.sessions.submission import create_session_run
-from app.services.tools.execution import CURRENT_TOOL_CALL_ID
+from app.services.tools.execution import extract_tool_runtime
 from app.services.tools.registry import ToolContext
 from app.services.workspace.projection import accessible_agent_ids
 from app.services.workspace.stream import record_workspace_event
@@ -349,9 +350,10 @@ def workspace_delegation_tool(
     turn: int,
     allowed_agent_ids: frozenset[int],
 ) -> BaseTool:
-    async def delegate_to_agent(tasks: list[DelegationTaskIn]) -> str:
+    async def delegate_to_agent(tasks: list[DelegationTaskIn], runnable_config: RunnableConfig = None) -> str:
         parsed = DelegateToAgentIn(tasks=tasks)
-        wave_seed = CURRENT_TOOL_CALL_ID.get() or sha256(
+        runtime = extract_tool_runtime(runnable_config)
+        wave_seed = runtime.tool_call_id or sha256(
             json.dumps([item.model_dump() for item in parsed.tasks], sort_keys=True, ensure_ascii=False).encode()
         ).hexdigest()
         deterministic_sessions = [

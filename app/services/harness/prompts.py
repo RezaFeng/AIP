@@ -390,17 +390,6 @@ def _deferred_tools_reminder_block(unloaded_deferred_tools: Sequence[str]) -> st
     )
 
 
-def append_ephemeral_task_reminder(
-    messages: list[BaseMessage],
-    task_list: dict[str, Any] | None,
-    steps_since: int,
-    *,
-    has_task_tool: bool = False,
-) -> list[BaseMessage]:
-    block = _task_reminder_block(messages, task_list, steps_since, has_task_tool=has_task_tool)
-    return _append_reminder_blocks(messages, [block] if block else ())
-
-
 def append_ephemeral_reminders(
     messages: list[BaseMessage],
     *,

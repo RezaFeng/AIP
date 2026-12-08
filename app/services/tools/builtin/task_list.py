@@ -1,5 +1,8 @@
-from langchain_core.tools import BaseTool, StructuredTool, ToolException
+from collections.abc import Mapping
 from typing import Any
+
+from langchain_core.runnables import RunnableConfig
+from langchain_core.tools import BaseTool, StructuredTool, ToolException
 
 from app.core.enums.run import RunCallKind
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
@@ -14,11 +17,16 @@ from app.schemas.task_list import (
 )
 from app.services.runs.lifecycle import persist_run_task_list
 from app.services.runs.streaming.bus import notify_run_event
-from app.services.tools.execution import CURRENT_TOOL_CALL_ID
+from app.services.tools.execution import extract_tool_runtime
 from app.services.tools.registry import ToolContext, ToolSpec, attach_tool_spec
 
 
-def extract_task_list_control_state(_run_id: str, msg: Any) -> dict[str, Any]:
+def extract_task_list_control_state(
+    _run_id: str,
+    msg: Any,
+    _state: Mapping[str, Any] | None = None,
+    _skill_allowed_tools: Mapping[str, frozenset[str]] | None = None,
+) -> dict[str, Any]:
     artifact = getattr(msg, "artifact", None)
     if isinstance(artifact, dict) and isinstance(artifact.get("items"), list):
         return {
@@ -46,7 +54,8 @@ def build_task_list_spec(run_id: str) -> ToolSpec:
 
 
 def task_list_tool(context: ToolContext) -> BaseTool:
-    async def update_task_list(tasks: list[TaskListItemIn]) -> tuple[str, dict[str, Any]]:
+    async def update_task_list(tasks: list[TaskListItemIn], runnable_config: RunnableConfig = None) -> tuple[str, dict[str, Any]]:
+        runtime = extract_tool_runtime(runnable_config)
         async with context.sessions.begin() as db:
             run = await context.require_active(db, enabled=lambda current: current.id == context.run_id)
             current_snapshot: dict[str, Any] = run.task_list if isinstance(run.task_list, dict) else {}
@@ -62,7 +71,7 @@ def task_list_tool(context: ToolContext) -> BaseTool:
                 run.id,
                 context.lease_token,
                 snapshot,
-                tool_call_id=CURRENT_TOOL_CALL_ID.get(),
+                tool_call_id=runtime.tool_call_id,
             )
         redis_enabled = (getattr(context, "settings", None) or AppSettings()).run.redis_enabled
         await notify_run_event(context.run_id, redis_enabled=redis_enabled)

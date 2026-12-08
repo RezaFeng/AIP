@@ -1,5 +1,5 @@
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Annotated, Any
 
 from langchain_core.tools import BaseTool, ToolException, tool
@@ -235,13 +235,31 @@ class CodeExecutionToolSource:
         )
 
 
-def _extract_skill_control_state(run_id: str, msg: Any) -> dict[str, Any]:
+def _extract_skill_control_state(
+    run_id: str,
+    msg: Any,
+    state: Mapping[str, Any] | None = None,
+    skill_allowed_tools: Mapping[str, frozenset[str]] | None = None,
+) -> dict[str, Any]:
     artifact = getattr(msg, "artifact", None)
-    if isinstance(artifact, dict) and isinstance(artifact.get("skill_name"), str):
-        return {
-            "activated_skill_name": artifact["skill_name"],
-        }
-    return {}
+    if not (isinstance(artifact, dict) and isinstance(artifact.get("skill_name"), str)):
+        return {}
+    skill_name = artifact["skill_name"]
+    allowed_map = skill_allowed_tools or {}
+    skill_allowed = allowed_map.get(skill_name)
+    if skill_allowed is None:
+        return {}
+    existing: set[str] = set()
+    raw = state.get("active_skill_state") if isinstance(state, Mapping) else None
+    if isinstance(raw, dict) and raw.get("run_id") == run_id and isinstance(raw.get("allowed_tools"), list):
+        existing.update(name for name in raw["allowed_tools"] if isinstance(name, str))
+    existing.update(skill_allowed)
+    return {
+        "active_skill_state": {
+            "run_id": run_id,
+            "allowed_tools": sorted(existing),
+        },
+    }
 
 
 class SkillToolSource:

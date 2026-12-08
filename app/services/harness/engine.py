@@ -67,10 +67,9 @@ from app.services.harness.graph import (
     open_async_checkpointer,
 )
 from app.services.harness.prompts import UntrustedDocument, build_untrusted_context_message
-from app.services.mcp.agent_binding import load_run_mcp_tools
 from app.services.providers.model_adapter import classify_model_failure
 from app.services.providers.model_stream import public_reasoning_text
-from app.services.runs.approval import allowed_session_tools, denied_tool_names
+from app.services.runs.approval import allowed_session_tools
 from app.services.runs.interrupts import extract_graph_interrupt, get_interrupt_handler, persist_interrupt
 from app.services.runs.lifecycle import (
     LeaseMonitorError,
@@ -92,13 +91,11 @@ from app.services.runs.lifecycle import (
     settle_interrupted_run,
 )
 from app.services.runs.streaming.bus import RunEventBuffer, notify_run_event
-from app.services.skills.package_runtime import load_run_skill_files
-from app.services.tools.assembly import finalize_resolved_toolset
+from app.services.tools.assembly import resolve_run_toolset
 from app.services.tools.call_runner import ToolExecutionTimeoutError
 from app.services.tools.execution import ToolCapacityError
 from app.services.tools.failures import ToolExecutionError
-from app.services.tools.registry import ResolvedToolset, RunSessionCloseAware, ToolResolver, ToolSpec
-from app.services.tools.user_tools import load_run_tools
+from app.services.tools.registry import RunSessionCloseAware, ToolResolver, ToolSpec
 from app.services.workspace.handoff import (
     HANDOFF_ARTIFACT_GUIDANCE,
     WorkspaceHandoffUnavailable,
@@ -135,7 +132,6 @@ class RunExecutionContext:
     interrupt_on: dict[str, bool]
     skill_files: dict[str, str]
     interrupt: RunInterrupt | None
-    denied_names: set[str]
     original_calls: set[str]
     session_allowed_names: frozenset[str]
     input_content: str | list[dict]
@@ -270,52 +266,6 @@ async def finish_interrupted(
     return result
 
 
-async def _resolve_toolset(
-    db: AsyncSession,
-    sessions: async_sessionmaker[AsyncSession],
-    run: AgentRun,
-    lease_token: str,
-    resolve_tools: ToolResolver | None,
-    *,
-    resume: bool,
-    settings: AppSettings,
-) -> ResolvedToolset | str:
-    if resolve_tools is not None:
-        try:
-            resolved = await resolve_tools(db, run)
-        except Exception:
-            return "runtime_error"
-        if isinstance(resolved, ResolvedToolset):
-            if resume and not resolved.tools:
-                return "runtime_error"
-            return resolved
-        tools, interrupt_on = resolved
-    else:
-        tools, interrupt_on = [], {}
-    try:
-        available_tools = [item for item, _ in await load_run_tools(db, run.id, run.owner_id, run=run, settings=settings.mcp)]
-        available_mcp = await load_run_mcp_tools(db, run.id, run.owner_id, run=run, settings=settings.mcp)
-    except Exception:
-        return "tool_access_revoked"
-    skill_files = await load_run_skill_files(db, run.id, run.owner_id)
-    finalized = finalize_resolved_toolset(
-        sessions=sessions,
-        run=run,
-        lease_token=lease_token,
-        tools=list(tools),
-        interrupt_on=dict(interrupt_on),
-        available_tools=available_tools,
-        available_mcp=available_mcp,
-        skill_files=skill_files,
-        settings=settings,
-    )
-    if isinstance(finalized, str):
-        return finalized
-    if resume and not finalized.tools:
-        return "runtime_error"
-    return finalized
-
-
 async def prepare_run_context(
     sessions: async_sessionmaker[AsyncSession],
     run_id: str,
@@ -386,7 +336,7 @@ async def prepare_run_context(
                     model = await resolve_model(db, run)
                 except Exception:
                     return await fail_run(db, run_id, lease_token, "model_unavailable")
-            toolset = await _resolve_toolset(
+            toolset = await resolve_run_toolset(
                 db,
                 sessions,
                 run,
@@ -404,7 +354,6 @@ async def prepare_run_context(
                 )
                 if interrupt is None:
                     return await fail_run(db, run_id, lease_token, "checkpoint_mismatch")
-            denied_names = await denied_tool_names(db, run_id, {item.name for item in toolset.tools})
             original_calls = (
                 {str(action.get("call_id")) for action in (interrupt.payload or {}).get("actions", []) if action.get("call_id")}
                 if interrupt is not None
@@ -542,7 +491,6 @@ async def prepare_run_context(
         interrupt_on=toolset.interrupt_on,
         skill_files=skill_files,
         interrupt=interrupt,
-        denied_names=denied_names,
         original_calls=original_calls,
         session_allowed_names=session_allowed_names,
         input_content=input_content,

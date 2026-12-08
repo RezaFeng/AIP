@@ -76,6 +76,7 @@ __all__ = [
     "default_tool_sources",
     "finalize_resolved_toolset",
     "make_worker_tool_resolver",
+    "resolve_run_toolset",
     "run_unmanaged_skill_script_entries",
     "supports_tools",
 ]
@@ -222,6 +223,52 @@ def finalize_resolved_toolset(
         skill_files=skill_files,
         skill_allowed_tools=skill_allowed,
     )
+
+
+async def resolve_run_toolset(
+    db: AsyncSession,
+    sessions: async_sessionmaker[AsyncSession],
+    run: AgentRun,
+    lease_token: str,
+    resolve_tools: ToolResolver | None,
+    *,
+    resume: bool,
+    settings: AppSettings,
+) -> ResolvedToolset | str:
+    if resolve_tools is not None:
+        try:
+            resolved = await resolve_tools(db, run)
+        except Exception:
+            return "runtime_error"
+        if isinstance(resolved, ResolvedToolset):
+            if resume and not resolved.tools:
+                return "runtime_error"
+            return resolved
+        tools, interrupt_on = resolved
+    else:
+        tools, interrupt_on = [], {}
+    try:
+        available_tools = [item for item, _ in await load_run_tools(db, run.id, run.owner_id, run=run, settings=settings.mcp)]
+        available_mcp = await load_run_mcp_tools(db, run.id, run.owner_id, run=run, settings=settings.mcp)
+    except Exception:
+        return "tool_access_revoked"
+    skill_files = await load_run_skill_files(db, run.id, run.owner_id)
+    finalized = finalize_resolved_toolset(
+        sessions=sessions,
+        run=run,
+        lease_token=lease_token,
+        tools=list(tools),
+        interrupt_on=dict(interrupt_on),
+        available_tools=available_tools,
+        available_mcp=available_mcp,
+        skill_files=skill_files,
+        settings=settings,
+    )
+    if isinstance(finalized, str):
+        return finalized
+    if resume and not finalized.tools:
+        return "runtime_error"
+    return finalized
 
 
 class WorkerToolResolver:

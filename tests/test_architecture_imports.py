@@ -321,7 +321,7 @@ def test_models_api_schemas_stay_flat_and_isolated() -> None:
 
 def test_domain_internal_boundaries() -> None:
     internal_rules = (
-        ("mcp", {"app.services.mcp.sdk_adapter", "app.services.mcp.stdio"}),
+        ("mcp", {"app.services.mcp.sdk_adapter"}),
         ("providers", {"app.services.providers.bedrock_probe", "app.services.providers.probe_retry"}),
         (
             "tools",
@@ -352,7 +352,7 @@ def test_harness_stays_pure_and_decoupled() -> None:
     files = {p.name for p in harness_dir.glob("*.py")}
     expected = {"__init__.py", "prompts.py", "context.py", "graph.py", "engine.py"}
     assert files == expected, f"app/services/harness/ 仅允许 4 个内核文件: {files ^ expected}"
-    _assert_no_forbidden_imports(harness_dir, ("app.services.sessions", "app.services.worker"))
+    _assert_no_forbidden_imports(harness_dir, ("app.services.sessions", "app.services.worker", "app.services.mcp"))
     runs_api = APP_ROOT / "api" / "v1" / "runs.py"
     runs_hits = [
         f"app/api/v1/runs.py:{lineno} -> {mod}"
