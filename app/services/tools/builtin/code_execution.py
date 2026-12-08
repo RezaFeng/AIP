@@ -11,7 +11,7 @@ from app.core.settings import AppSettings
 from app.services.artifacts.session_scope import normalize_extra_input_ids
 from app.services.tools.execution import effective_tool_timeout
 from app.services.tools.registry import ToolContext
-from app.services.tools.sandbox.provider import (
+from app.services.tools.sandbox.contract import (
     MAX_CODE_BYTES,
     SandboxExecResult,
     SandboxInstance,

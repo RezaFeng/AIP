@@ -25,20 +25,20 @@ from app.services.artifacts.session_scope import resolve_sandbox_input_artifacts
 from app.services.artifacts.store import artifact_root
 from app.services.skills.package_runtime import load_run_skill_package_bytes
 from app.services.tools.registry import ToolContext
-from app.services.tools.sandbox.bwrap import LocalBwrapProvider
-from app.services.tools.sandbox.opensandbox import OpenSandboxProvider
-from app.services.tools.sandbox.provider import MAX_WORKSPACE_BYTES, SandboxInstance, SandboxProvider
+from app.services.tools.sandbox.bwrap import LocalBwrapBackend
+from app.services.tools.sandbox.contract import MAX_WORKSPACE_BYTES, SandboxBackend, SandboxInstance
+from app.services.tools.sandbox.opensandbox import OpenSandboxBackend
 
 
 LEASE_RENEW_THROTTLE_SECONDS = 60.0
 _FALLBACK_MANAGERS: weakref.WeakKeyDictionary[ToolContext, "SandboxSessionManager"] = weakref.WeakKeyDictionary()
 
 
-def resolve_default_sandbox_provider(settings: AppSettings) -> SandboxProvider:
+def resolve_default_sandbox_backend(settings: AppSettings) -> SandboxBackend:
     mode = (settings.code_sandbox.backend or SandboxBackendMode.AUTO).strip().lower()
     if mode == SandboxBackendMode.OPENSANDBOX or (mode == SandboxBackendMode.AUTO and bool(settings.code_sandbox.service_url.strip())):
-        return OpenSandboxProvider(settings.code_sandbox, redis_enabled=settings.run.redis_enabled)
-    return LocalBwrapProvider(settings.code_sandbox)
+        return OpenSandboxBackend(settings.code_sandbox, redis_enabled=settings.run.redis_enabled)
+    return LocalBwrapBackend(settings.code_sandbox)
 
 
 def resolve_tool_sandbox_manager(
@@ -112,16 +112,16 @@ async def resolve_sandbox_scope(db: AsyncSession, run: AgentRun) -> SandboxScope
 
 
 class SandboxSessionManager:
-    def __init__(self, *, provider: SandboxProvider | None = None, settings: AppSettings | None = None) -> None:
+    def __init__(self, *, backend: SandboxBackend | None = None, settings: AppSettings | None = None) -> None:
         self._settings = settings if settings is not None else AppSettings()
-        self._provider = provider if provider is not None else resolve_default_sandbox_provider(self._settings)
+        self._backend = backend if backend is not None else resolve_default_sandbox_backend(self._settings)
         self._ephemeral_instances: dict[str, SandboxInstance] = {}
         self._active_instances: dict[str, SandboxInstance] = {}
         self._run_handles: dict[str, ManagedSandboxHandle] = {}
 
     @property
-    def provider(self) -> SandboxProvider:
-        return self._provider
+    def backend(self) -> SandboxBackend:
+        return self._backend
 
     async def acquire_for_run(
         self,
@@ -171,7 +171,7 @@ class SandboxSessionManager:
                 except Exception:
                     self._active_instances.pop(existing_id, None)
             if instance is None:
-                instance = await self._provider.connect_session_sandbox(existing_id, context_id=existing_ctx)
+                instance = await self._backend.connect_session_sandbox(existing_id, context_id=existing_ctx)
                 if instance is not None:
                     with suppress(Exception):
                         await instance.renew(ttl_seconds)
@@ -179,7 +179,7 @@ class SandboxSessionManager:
 
         if instance is None:
             synced_inputs = {}
-            instance = await self._provider.create_session_sandbox(scope_key=scope.scope_key, ttl_seconds=ttl_seconds)
+            instance = await self._backend.create_session_sandbox(scope_key=scope.scope_key, ttl_seconds=ttl_seconds)
             self._active_instances[instance.sandbox_id] = instance
             if snapshot_key:
                 root = artifact_root(active_settings.artifact)
@@ -335,7 +335,7 @@ class SandboxSessionManager:
                             owner_id=scope.owner_id,
                             session_id=scope.session_id,
                             workspace_thread_id=scope.workspace_thread_id,
-                            provider=self._provider.provider_name,
+                            provider=self._backend.backend_name,
                             sandbox_id=instance.sandbox_id,
                             jupyter_context_id=instance.context_id,
                             state=SandboxLeaseState.ACTIVE,
@@ -346,7 +346,7 @@ class SandboxSessionManager:
                         db.add(lease)
                         await db.flush()
                     else:
-                        lease.provider = self._provider.provider_name
+                        lease.provider = self._backend.backend_name
                         lease.sandbox_id = instance.sandbox_id
                         lease.jupyter_context_id = instance.context_id
                         lease.state = SandboxLeaseState.ACTIVE
@@ -389,7 +389,7 @@ class SandboxSessionManager:
                 await inst.destroy()
         self._ephemeral_instances.clear()
         self._active_instances.clear()
-        await self._provider.aclose()
+        await self._backend.aclose()
 
 
 async def _is_lease_busy(db: AsyncSession, lease: SandboxLease) -> bool:
@@ -422,7 +422,7 @@ async def _is_lease_busy(db: AsyncSession, lease: SandboxLease) -> bool:
 async def hibernate_expired_sandboxes(
     sessions: async_sessionmaker[AsyncSession],
     *,
-    provider: SandboxProvider,
+    backend: SandboxBackend,
     settings: AppSettings,
     limit: int = 32,
 ) -> dict[str, int]:
@@ -455,7 +455,7 @@ async def hibernate_expired_sandboxes(
         if lease.sandbox_id:
             inst = None
             with suppress(Exception):
-                inst = await provider.connect_session_sandbox(lease.sandbox_id, context_id=lease.jupyter_context_id)
+                inst = await backend.connect_session_sandbox(lease.sandbox_id, context_id=lease.jupyter_context_id)
             if inst is not None:
                 if lease.session_id or lease.workspace_thread_id:
                     try:
@@ -500,14 +500,14 @@ async def destroy_scope_sandbox(
     owner_id: int,
     session_id: str | None = None,
     workspace_thread_id: str | None = None,
-    provider: SandboxProvider | None = None,
+    backend: SandboxBackend | None = None,
     settings: AppSettings | None = None,
 ) -> None:
     if not session_id and not workspace_thread_id:
         return
     active_settings = settings if settings is not None else AppSettings()
-    active_provider = provider if provider is not None else resolve_default_sandbox_provider(active_settings)
-    owns_provider = provider is None
+    active_backend = backend if backend is not None else resolve_default_sandbox_backend(active_settings)
+    owns_backend = backend is None
     scope_key = _safe_scope_token(
         f"u{owner_id}:session:{session_id}" if session_id else f"u{owner_id}:workspace:{workspace_thread_id}"
     )
@@ -535,7 +535,7 @@ async def destroy_scope_sandbox(
         if sandbox_id:
             inst = None
             with suppress(Exception):
-                inst = await active_provider.connect_session_sandbox(sandbox_id, context_id=context_id)
+                inst = await active_backend.connect_session_sandbox(sandbox_id, context_id=context_id)
             if inst is not None:
                 with suppress(Exception):
                     await inst.destroy()
@@ -543,6 +543,6 @@ async def destroy_scope_sandbox(
             with suppress(Exception):
                 await delete_blob(artifact_root(active_settings.artifact), snapshot_key, settings=active_settings.artifact)
     finally:
-        if owns_provider:
+        if owns_backend:
             with suppress(Exception):
-                await active_provider.aclose()
+                await active_backend.aclose()

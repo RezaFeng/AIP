@@ -5,7 +5,7 @@ from typing import Annotated
 
 from app.core.settings import AppSettings
 from app.services.tools.registry import ToolContext
-from app.services.tools.sandbox.provider import MAX_WORKSPACE_TEXT_BYTES, validate_sandbox_relpath
+from app.services.tools.sandbox.contract import MAX_WORKSPACE_TEXT_BYTES, validate_sandbox_relpath
 from app.services.tools.sandbox.sessions import SandboxSessionManager, resolve_tool_sandbox_manager
 
 

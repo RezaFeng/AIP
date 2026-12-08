@@ -29,16 +29,17 @@ from app.services.tools.builtin.workspace_fs import (
     write_workspace_file_tool,
 )
 from app.services.tools.builtin.code_execution import bash_execution_tool
-from app.services.tools.sandbox.bwrap import LocalBwrapProvider
+from app.services.tools.sandbox.bwrap import LocalBwrapBackend
 from app.services.tools.builtin.code_execution import code_execution_tool
 from app.services.tools.registry import ToolContext
 from app.services.tools.sandbox.resources import RESOURCE_MARKER, prune_tool_resources
-from app.services.tools.sandbox.provider import (
+from app.services.tools.sandbox.contract import (
     SandboxExecResult,
     SandboxFileEntry,
     build_safe_tar_gz,
     extract_safe_tar_gz,
 )
+from app.services.tools.sandbox.grep_kernel import grep_bytes_map
 from app.services.tools.sandbox.sessions import (
     SandboxSessionManager,
     destroy_scope_sandbox,
@@ -124,6 +125,9 @@ class _InMemorySandboxInstance:
     async def list_files(self) -> list[SandboxFileEntry]:
         return [SandboxFileEntry(path=path, byte_size=len(raw)) for path, raw in sorted(self.files.items())]
 
+    async def grep_files(self, query):
+        return grep_bytes_map(self.files, query)
+
     async def write_input_file(self, filename: str, data: bytes) -> int:
         self.inputs[filename] = data
         return len(data)
@@ -149,8 +153,8 @@ class _InMemorySandboxInstance:
         self._registry.pop(self.sandbox_id, None)
 
 
-class _InMemorySandboxProvider:
-    provider_name = "opensandbox"
+class _InMemorySandboxBackend:
+    backend_name = "opensandbox"
 
     def __init__(self) -> None:
         self.instances: dict[str, _InMemorySandboxInstance] = {}
@@ -239,8 +243,8 @@ async def _new_claimed_run(sessions, session_id: str, prompt: str):
 def test_conversation_sandbox_cross_turn_reuse_bash_and_hibernation_restore(tmp_path: Path) -> None:
     async def scenario() -> None:
         engine, sessions, settings, art_dir = await _setup_db(tmp_path)
-        provider = _InMemorySandboxProvider()
-        manager = SandboxSessionManager(provider=provider, settings=settings)
+        backend = _InMemorySandboxBackend()
+        manager = SandboxSessionManager(backend=backend, settings=settings)
         try:
             run1 = await _new_claimed_run(sessions, "s-conv", "turn 1")
             ctx1 = ToolContext(sessions, run1.id, 1, run1.lease_token, settings=settings)
@@ -280,8 +284,8 @@ def test_conversation_sandbox_cross_turn_reuse_bash_and_hibernation_restore(tmp_
                     artifact_settings=settings.artifact,
                 )
 
-            assert len(provider.created_ids) == 1
-            assert not provider.instances["sbx-1"].destroyed
+            assert len(backend.created_ids) == 1
+            assert not backend.instances["sbx-1"].destroyed
 
             run2 = await _new_claimed_run(sessions, "s-conv", "turn 2")
             ctx2 = ToolContext(sessions, run2.id, 1, run2.lease_token, settings=settings)
@@ -297,7 +301,7 @@ def test_conversation_sandbox_cross_turn_reuse_bash_and_hibernation_restore(tmp_
             assert "turn2.txt" in py2["workspace_changed_files"]
             pub2 = json.loads(await pub_tool2.ainvoke({"path": "turn2.txt"}))
             assert pub2["filename"] == "turn2.txt"
-            assert len(provider.created_ids) == 1
+            assert len(backend.created_ids) == 1
 
             async with sessions.begin() as db:
                 await complete_run(
@@ -312,9 +316,9 @@ def test_conversation_sandbox_cross_turn_reuse_bash_and_hibernation_restore(tmp_
                 assert lease is not None
                 lease.idle_expires_at = shanghai_now(naive=True) - timedelta(minutes=5)
 
-            swept = await hibernate_expired_sandboxes(sessions, provider=provider, settings=settings)
+            swept = await hibernate_expired_sandboxes(sessions, backend=backend, settings=settings)
             assert swept["hibernated"] == 1
-            assert "sbx-1" not in provider.instances
+            assert "sbx-1" not in backend.instances
 
             async with sessions() as db:
                 lease = await db.scalar(select(SandboxLease).where(SandboxLease.session_id == "s-conv"))
@@ -336,7 +340,7 @@ def test_conversation_sandbox_cross_turn_reuse_bash_and_hibernation_restore(tmp_
             assert {item["path"] for item in listed} >= {"drafts/outline.md", "figs/a.txt", "notes/bash.txt"}
             b3 = json.loads(await bash_tool3.ainvoke({"command": "CAT:notes/bash.txt"}))
             assert b3["stdout"] == "from-bash"
-            assert len(provider.created_ids) == 2
+            assert len(backend.created_ids) == 2
 
             async with sessions.begin() as db:
                 await complete_run(
@@ -348,8 +352,8 @@ def test_conversation_sandbox_cross_turn_reuse_bash_and_hibernation_restore(tmp_
                     artifact_settings=settings.artifact,
                 )
 
-            await destroy_scope_sandbox(sessions, owner_id=1, session_id="s-conv", provider=provider, settings=settings)
-            assert "sbx-2" not in provider.instances
+            await destroy_scope_sandbox(sessions, owner_id=1, session_id="s-conv", backend=backend, settings=settings)
+            assert "sbx-2" not in backend.instances
             async with sessions() as db:
                 lease = await db.scalar(select(SandboxLease).where(SandboxLease.session_id == "s-conv"))
                 assert lease is not None and lease.state == SandboxLeaseState.DESTROYED
@@ -372,7 +376,7 @@ def test_real_bwrap_provider_stateful_python_bash_and_snapshot_roundtrip(tmp_pat
         pytest.skip("bwrap 未安装")
 
     async def scenario() -> None:
-        provider = LocalBwrapProvider(
+        provider = LocalBwrapBackend(
             CodeSandboxSettings(
                 backend="bwrap",
                 storage_dir=str(tmp_path / "sandbox"),
@@ -504,11 +508,11 @@ def test_prune_tool_resources_reaps_expired_dir_even_with_active_lease(tmp_path:
 
 def test_opensandbox_connect_distinguishes_missing_vs_transient_error(monkeypatch: pytest.MonkeyPatch) -> None:
     from opensandbox.exceptions import SandboxApiException
-    from app.services.tools.sandbox.opensandbox import OpenSandboxProvider
+    from app.services.tools.sandbox.opensandbox import OpenSandboxBackend
     from app.services.tools.sandbox.resources import SandboxExecutionError
 
     async def scenario() -> None:
-        provider = OpenSandboxProvider(CodeSandboxSettings(service_url="http://127.0.0.1:18090"))
+        provider = OpenSandboxBackend(CodeSandboxSettings(service_url="http://127.0.0.1:18090"))
 
         async def _raise_404(*args, **kwargs):
             raise SandboxApiException("not found", status_code=404)
@@ -529,8 +533,8 @@ def test_opensandbox_connect_distinguishes_missing_vs_transient_error(monkeypatc
 def test_sandbox_manager_caches_run_handle_and_throttles_renew(tmp_path: Path) -> None:
     async def scenario() -> None:
         engine, sessions, settings, _art_dir = await _setup_db(tmp_path)
-        provider = _InMemorySandboxProvider()
-        manager = SandboxSessionManager(provider=provider, settings=settings)
+        backend = _InMemorySandboxBackend()
+        manager = SandboxSessionManager(backend=backend, settings=settings)
         try:
             async with sessions.begin() as db:
                 run = await create_run(
@@ -550,14 +554,14 @@ def test_sandbox_manager_caches_run_handle_and_throttles_renew(tmp_path: Path) -
             h1 = await manager.acquire_for_run(sessions, claimed, settings)
             h2 = await manager.acquire_for_run(sessions, claimed, settings)
             assert h1 is h2
-            assert len(provider.created_ids) == 1
-            assert provider.instances[h1.instance.sandbox_id].renewed_count == 0
+            assert len(backend.created_ids) == 1
+            assert backend.instances[h1.instance.sandbox_id].renewed_count == 0
 
             await manager.close_run(claimed.id)
             h3 = await manager.acquire_for_run(sessions, claimed, settings)
             assert h3 is not h1
             assert h3.instance.sandbox_id == h1.instance.sandbox_id
-            assert provider.instances[h1.instance.sandbox_id].renewed_count == 1
+            assert backend.instances[h1.instance.sandbox_id].renewed_count == 1
         finally:
             await manager.aclose()
             await engine.dispose()

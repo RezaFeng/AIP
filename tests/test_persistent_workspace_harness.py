@@ -40,7 +40,7 @@ from app.services.tools.builtin.workspace_fs import (
 )
 from app.services.tools.builtin.code_execution import code_execution_tool
 from app.services.tools.registry import ToolContext, ToolSpec
-from app.services.tools.sandbox.provider import SandboxExecResult
+from app.services.tools.sandbox.contract import SandboxExecResult
 from app.services.tools.sandbox.sessions import SandboxSessionManager
 from tests.artifact_fixtures import StaticCodeSandbox
 

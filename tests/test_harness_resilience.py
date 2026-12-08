@@ -27,7 +27,7 @@ from app.services.tools.builtin.workspace_fs import (
     read_workspace_file_tool,
     write_workspace_file_tool,
 )
-from app.services.tools.sandbox.bwrap import LocalBwrapProvider
+from app.services.tools.sandbox.bwrap import LocalBwrapBackend
 from app.services.tools.builtin.code_execution import code_execution_tool
 from app.services.tools.registry import ToolContext, ToolSpec, attach_tool_spec
 from app.services.tools.sandbox.sessions import SandboxSessionManager
@@ -423,8 +423,8 @@ def test_readonly_input_reconciliation_and_zero_deliverable_loopback(tmp_path: P
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         async with engine.begin() as conn:
             await conn.run_sync(CustomBaseModel.metadata.create_all)
-        provider = LocalBwrapProvider(CodeSandboxSettings(backend="bwrap", storage_dir=str(tmp_path / "bwrap-root")))
-        manager = SandboxSessionManager(settings=settings, provider=provider)
+        backend = LocalBwrapBackend(CodeSandboxSettings(backend="bwrap", storage_dir=str(tmp_path / "bwrap-root")))
+        manager = SandboxSessionManager(settings=settings, backend=backend)
         try:
             upload_bytes = b"k,v\n1,2\n"
             upload_key = "b" * 32
@@ -549,8 +549,8 @@ def test_edit_workspace_file_exact_match_and_uniqueness_guards(tmp_path: Path) -
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         async with engine.begin() as conn:
             await conn.run_sync(CustomBaseModel.metadata.create_all)
-        provider = LocalBwrapProvider(CodeSandboxSettings(backend="bwrap", storage_dir=str(tmp_path / "bwrap-edit")))
-        manager = SandboxSessionManager(settings=settings, provider=provider)
+        backend = LocalBwrapBackend(CodeSandboxSettings(backend="bwrap", storage_dir=str(tmp_path / "bwrap-edit")))
+        manager = SandboxSessionManager(settings=settings, backend=backend)
         try:
             async with sessions.begin() as db:
                 db.add(Admin(id=1, username="tester", password="x", role="admin"))

@@ -24,7 +24,7 @@ from app.services.artifacts.store import (
     stage_generated_artifact,
 )
 from app.services.tools.registry import ToolContext
-from app.services.tools.sandbox.provider import validate_sandbox_relpath
+from app.services.tools.sandbox.contract import validate_sandbox_relpath
 from app.services.tools.sandbox.sessions import SandboxSessionManager, resolve_tool_sandbox_manager
 
 

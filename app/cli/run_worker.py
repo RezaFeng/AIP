@@ -97,7 +97,7 @@ async def _tool_resource_loop(settings: AppSettings, sandbox_manager: SandboxSes
                 logger.info("工具资源核对完成：{}", resources)
             hibernated = await hibernate_expired_sandboxes(
                 AsyncSessionLocal,
-                provider=sandbox_manager.provider,
+                backend=sandbox_manager.backend,
                 settings=settings,
             )
             if hibernated["hibernated"] or hibernated["destroyed"]:

@@ -30,7 +30,7 @@ from app.services.skills.access import (
     serialize_skill_output,
 )
 from app.services.skills.packages import MAX_PACKAGE_BYTES, MAX_RESOURCE_BYTES
-from app.services.tools.sandbox.sessions import resolve_default_sandbox_provider
+from app.services.tools.sandbox.sessions import resolve_default_sandbox_backend
 from app.services.skills.publish import (
     create_skill_package,
     import_skill_package,
@@ -187,7 +187,7 @@ async def prepare_script(skill_id: int, body: SkillScriptTestIn, actor: Admin = 
 async def test_script(skill_id: int, body: SkillScriptTestIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     config = get_config()
     app_settings = config.to_app_settings()
-    provider = resolve_default_sandbox_provider(app_settings)
+    backend = resolve_default_sandbox_backend(app_settings)
     try:
         data = await test_draft_script(
             db,
@@ -199,10 +199,10 @@ async def test_script(skill_id: int, body: SkillScriptTestIn, actor: Admin = Dep
             settings=app_settings.script_sandbox,
             run_settings=app_settings.run,
             artifact_settings=app_settings.artifact,
-            sandbox_provider=provider,
+            sandbox_backend=backend,
         )
     finally:
-        await provider.aclose()
+        await backend.aclose()
     return api_response(data=data, datetime_format=False)
 
 

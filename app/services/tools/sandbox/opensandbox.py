@@ -1,7 +1,9 @@
 import asyncio
+import json
 import secrets
 import shlex
 import time
+from typing import Any
 from code_interpreter import CodeInterpreter, SupportedLanguage
 from code_interpreter.models.code import CodeContext
 from contextlib import suppress
@@ -23,7 +25,7 @@ from urllib.parse import urlsplit
 from app.core.enums.run import RunCallFailure
 from app.core.settings import CodeSandboxSettings
 from app.db.redis_client import get_redis_pool
-from app.services.tools.sandbox.provider import (
+from app.services.tools.sandbox.contract import (
     MAX_CODE_BYTES,
     MAX_COMMAND_BYTES,
     MAX_STDERR_BYTES,
@@ -36,6 +38,7 @@ from app.services.tools.sandbox.provider import (
     validate_input_filename,
     validate_sandbox_relpath,
 )
+from app.services.tools.sandbox.grep_kernel import GREP_KERNEL_SOURCE, WorkspaceGrepQuery
 from app.services.tools.sandbox.resources import SandboxConfigurationError, SandboxExecutionError
 
 
@@ -233,6 +236,40 @@ class OpenSandboxInstance:
         items.sort(key=lambda item: item.path)
         return items
 
+    async def grep_files(self, query: WorkspaceGrepQuery) -> dict[str, Any]:
+        env = {
+            "YP_GREP_QUERY": json.dumps(query.to_dict(), ensure_ascii=False),
+            "YP_GREP_ROOT": "/workspace",
+        }
+        try:
+            execution = await self._sandbox.commands.run(
+                f"python -c {shlex.quote(GREP_KERNEL_SOURCE)}",
+                opts=RunCommandOpts(
+                    working_directory="/workspace",
+                    timeout=timedelta(seconds=30),
+                    envs=env,
+                ),
+            )
+        except SandboxException as exc:
+            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"沙箱内容检索失败：{exc}") from None
+        exit_code, raw_out, raw_err = _format_execution_streams(execution)
+        if exit_code != 0 or not raw_out.strip():
+            raise SandboxExecutionError(
+                RunCallFailure.REMOTE_ERROR,
+                f"沙箱内容检索失败：{raw_err.strip() or '空返回'}",
+            )
+        try:
+            payload = json.loads(raw_out)
+        except json.JSONDecodeError as exc:
+            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"沙箱内容检索输出无法解析：{exc}") from None
+        if not payload.get("ok"):
+            err_type = payload.get("error_type")
+            message = str(payload.get("message") or "检索失败")
+            if err_type == "FileNotFoundError":
+                raise FileNotFoundError(message)
+            raise ValueError(message)
+        return payload["data"]
+
     async def write_input_file(self, filename: str, data: bytes) -> int:
         clean = validate_input_filename(filename)
         full_path = f"/input/{clean}"
@@ -342,8 +379,8 @@ class OpenSandboxInstance:
             await self._sandbox.close()
 
 
-class OpenSandboxProvider:
-    provider_name = "opensandbox"
+class OpenSandboxBackend:
+    backend_name = "opensandbox"
 
     def __init__(self, settings: CodeSandboxSettings, *, redis_enabled: bool = False) -> None:
         self._settings = settings

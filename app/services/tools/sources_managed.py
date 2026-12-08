@@ -253,7 +253,7 @@ class SkillScriptRunnerToolSource:
                         args=cli_args,
                         allow_plain_output=True,
                         settings=tool_ctx.settings.script_sandbox,
-                        sandbox_provider=context.sandbox_manager.provider if context.sandbox_manager is not None else None,
+                        sandbox_backend=context.sandbox_manager.backend if context.sandbox_manager is not None else None,
                     )
                 except ScriptInputRejected as exc:
                     raise ScriptInputToolError(
@@ -486,7 +486,7 @@ class ScriptToolSource(_UserToolSourceBase):
                     **options,
                     **package_options,
                     settings=active_settings.script_sandbox,
-                    sandbox_provider=source_context.sandbox_manager.provider if source_context.sandbox_manager is not None else None,
+                    sandbox_backend=source_context.sandbox_manager.backend if source_context.sandbox_manager is not None else None,
                 )
             except ScriptInputRejected as exc:
                 if selected_version.effect != ToolEffect.READ:

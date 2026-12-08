@@ -8,10 +8,11 @@ import sys
 import time
 from contextlib import suppress
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from app.core.settings import CodeSandboxSettings, resolve_sandbox_root
-from app.services.tools.sandbox.provider import (
+from app.services.tools.sandbox.contract import (
     MAX_CODE_BYTES,
     MAX_COMMAND_BYTES,
     MAX_STDERR_BYTES,
@@ -26,6 +27,7 @@ from app.services.tools.sandbox.provider import (
     validate_input_filename,
     validate_sandbox_relpath,
 )
+from app.services.tools.sandbox.grep_kernel import WorkspaceGrepQuery, grep_directory
 
 
 _BWRAP_REPL_SOURCE = """import json
@@ -401,6 +403,9 @@ class LocalBwrapInstance:
     async def list_files(self) -> list[SandboxFileEntry]:
         return await asyncio.to_thread(self._list_sync)
 
+    async def grep_files(self, query: WorkspaceGrepQuery) -> dict[str, Any]:
+        return await asyncio.to_thread(grep_directory, self.workspace_dir, query)
+
     async def write_input_file(self, filename: str, data: bytes) -> int:
         clean = validate_input_filename(filename)
 
@@ -478,8 +483,8 @@ class LocalBwrapInstance:
             await asyncio.to_thread(shutil.rmtree, self.root_dir, True)
 
 
-class LocalBwrapProvider:
-    provider_name = "bwrap"
+class LocalBwrapBackend:
+    backend_name = "bwrap"
 
     def __init__(self, settings: CodeSandboxSettings) -> None:
         self._settings = settings

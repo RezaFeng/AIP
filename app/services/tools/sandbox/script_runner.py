@@ -9,8 +9,8 @@ from app.core.enums.run import RunCallFailure
 from app.core.enums.tool import ScriptLanguage, ToolEnvironmentFailure, ToolEnvironmentState
 from app.core.settings import CodeSandboxSettings, ScriptSandboxSettings
 from app.models.tool import UserToolVersion
-from app.services.tools.sandbox.bwrap import LocalBwrapProvider
-from app.services.tools.sandbox.provider import SandboxProvider
+from app.services.tools.sandbox.bwrap import LocalBwrapBackend
+from app.services.tools.sandbox.contract import SandboxBackend
 from app.services.tools.sandbox.resources import (
     MAX_OUTPUT_BYTES,
     SandboxConfigurationError,
@@ -69,8 +69,8 @@ def _collect_package_dir_files(package_dir: Path, max_package_files: int, max_pa
     return collected
 
 
-async def _execute_provider_script(
-    provider: SandboxProvider,
+async def _execute_backend_script(
+    backend: SandboxBackend,
     language: str,
     filename: str,
     files: dict[str, bytes],
@@ -89,7 +89,7 @@ async def _execute_provider_script(
         if language == ScriptLanguage.PYTHON
         else [ScriptLanguage.BASH, f"/app/{filename}", *cli_args]
     )
-    returncode, output, errors = await provider.run_ephemeral_command(
+    returncode, output, errors = await backend.run_ephemeral_command(
         image=image,
         command=interpreter,
         files=files,
@@ -135,7 +135,7 @@ async def run_script(
     max_package_files: int = 128,
     max_package_bytes: int = 10 * 1024 * 1024,
     settings: ScriptSandboxSettings | None = None,
-    sandbox_provider: SandboxProvider | None = None,
+    sandbox_backend: SandboxBackend | None = None,
 ) -> str:
     active = settings if settings is not None else ScriptSandboxSettings()
     if language not in ScriptLanguage or timeout_seconds <= 0:
@@ -163,11 +163,11 @@ async def run_script(
     else:
         filename = "main.py" if language == ScriptLanguage.PYTHON else "main.sh"
         files = {filename: source.encode("utf-8")}
-    owns_provider = sandbox_provider is None
-    provider = sandbox_provider if sandbox_provider is not None else LocalBwrapProvider(CodeSandboxSettings(backend="bwrap", storage_dir=active.storage_dir))
+    owns_backend = sandbox_backend is None
+    backend = sandbox_backend if sandbox_backend is not None else LocalBwrapBackend(CodeSandboxSettings(backend="bwrap", storage_dir=active.storage_dir))
     try:
-        return await _execute_provider_script(
-            provider,
+        return await _execute_backend_script(
+            backend,
             language,
             filename,
             files,
@@ -179,8 +179,8 @@ async def run_script(
             settings=active,
         )
     finally:
-        if owns_provider:
-            await provider.aclose()
+        if owns_backend:
+            await backend.aclose()
 
 
 ENVIRONMENT_FIELDS = (

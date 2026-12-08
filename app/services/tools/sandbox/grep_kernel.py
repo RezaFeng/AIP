@@ -1,0 +1,459 @@
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+from typing import Any
+
+
+DEFAULT_NOISE_DIRS = frozenset(
+    {".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules"}
+)
+BINARY_MAGIC_PREFIXES = (
+    b"PK\x03\x04",
+    b"PK\x05\x06",
+    b"%PDF-",
+    b"\x89PNG\r\n\x1a\n",
+    b"\xff\xd8\xff",
+    b"GIF87a",
+    b"GIF89a",
+)
+MAX_GREP_TEXT_FILE_BYTES = 2 * 1024 * 1024
+MAX_GREP_RESULTS_LIMIT = 200
+DEFAULT_GREP_RESULTS = 50
+MAX_GREP_CONTEXT_LINES = 5
+MAX_GREP_LINE_PREVIEW_CHARS = 300
+MAX_GREP_TOTAL_CHARS = 24000
+MAX_BRACE_EXPANSIONS = 32
+VALID_GREP_OUTPUT_MODES = frozenset({"content", "files_with_matches", "count"})
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceGrepQuery:
+    pattern: str
+    path: str = ""
+    include: str = ""
+    fixed_strings: bool = False
+    case_sensitive: bool = True
+    context_lines: int = 0
+    output_mode: str = "content"
+    max_results: int = DEFAULT_GREP_RESULTS
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pattern": self.pattern,
+            "path": self.path,
+            "include": self.include,
+            "fixed_strings": self.fixed_strings,
+            "case_sensitive": self.case_sensitive,
+            "context_lines": self.context_lines,
+            "output_mode": self.output_mode,
+            "max_results": self.max_results,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> "WorkspaceGrepQuery":
+        return cls(
+            pattern=str(raw.get("pattern", "")),
+            path=str(raw.get("path", "")),
+            include=str(raw.get("include", "")),
+            fixed_strings=bool(raw.get("fixed_strings", False)),
+            case_sensitive=bool(raw.get("case_sensitive", True)),
+            context_lines=int(raw.get("context_lines", 0)),
+            output_mode=str(raw.get("output_mode", "content")),
+            max_results=int(raw.get("max_results", DEFAULT_GREP_RESULTS)),
+        )
+
+
+def normalize_workspace_relpath(raw_path: str, *, allow_root: bool = False) -> str:
+    if not isinstance(raw_path, str):
+        raise ValueError("path 必须为相对路径字符串")
+    normalized = raw_path.strip()
+    if normalized in {"", ".", "/workspace", "/workspace/"}:
+        if allow_root:
+            return ""
+        raise ValueError("path 不能为空，且不能指向工作区根目录")
+    if normalized.startswith("/workspace/"):
+        normalized = normalized[len("/workspace/") :]
+    if (
+        not normalized
+        or normalized.startswith("/")
+        or normalized.startswith("\\")
+        or "\\" in normalized
+        or "\x00" in normalized
+    ):
+        raise ValueError("path 必须是合法的 /workspace 内相对路径")
+    parts = [part for part in normalized.split("/") if part != ""]
+    if not parts or any(part in {".", ".."} for part in parts):
+        raise ValueError("path 不允许包含 . 或 .. 路径段")
+    if any(part.startswith(".yp-") for part in parts):
+        raise ValueError("path 不允许访问系统内部元数据文件")
+    return "/".join(parts)
+
+
+def is_binary_bytes(data: bytes) -> bool:
+    if not data:
+        return False
+    head = data[:8192]
+    if b"\x00" in head:
+        return True
+    return any(head.startswith(prefix) for prefix in BINARY_MAGIC_PREFIXES)
+
+
+def is_noise_relpath(rel_path: str, *, explicit_base: str = "") -> bool:
+    parts = rel_path.split("/")
+    if any(part.startswith(".yp-") for part in parts):
+        return True
+    base_parts = explicit_base.split("/") if explicit_base else []
+    check_parts = parts[len(base_parts) :] if base_parts and parts[: len(base_parts)] == base_parts else parts
+    return any(part in DEFAULT_NOISE_DIRS for part in check_parts[:-1])
+
+
+def _expand_braces(pattern: str) -> list[str]:
+    results = [pattern]
+    while True:
+        next_results: list[str] = []
+        expanded_any = False
+        for item in results:
+            open_idx = item.find("{")
+            if open_idx == -1:
+                next_results.append(item)
+                continue
+            depth = 0
+            close_idx = -1
+            for idx in range(open_idx, len(item)):
+                ch = item[idx]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        close_idx = idx
+                        break
+            if close_idx == -1:
+                next_results.append(item)
+                continue
+            inner = item[open_idx + 1 : close_idx]
+            alternatives: list[str] = []
+            buf: list[str] = []
+            sub_depth = 0
+            for ch in inner:
+                if ch == "{":
+                    sub_depth += 1
+                    buf.append(ch)
+                elif ch == "}":
+                    sub_depth -= 1
+                    buf.append(ch)
+                elif ch == "," and sub_depth == 0:
+                    alternatives.append("".join(buf))
+                    buf = []
+                else:
+                    buf.append(ch)
+            alternatives.append("".join(buf))
+            if len(alternatives) <= 1:
+                next_results.append(item)
+                continue
+            expanded_any = True
+            prefix = item[:open_idx]
+            suffix = item[close_idx + 1 :]
+            for alt in alternatives:
+                next_results.append(f"{prefix}{alt}{suffix}")
+                if len(next_results) > MAX_BRACE_EXPANSIONS:
+                    raise ValueError("通配符大括号展开分支过多")
+        results = next_results
+        if not expanded_any:
+            return results
+
+
+def _glob_fragment_to_regex(fragment: str) -> str:
+    out: list[str] = []
+    idx = 0
+    length = len(fragment)
+    while idx < length:
+        ch = fragment[idx]
+        if ch == "*":
+            if idx + 1 < length and fragment[idx + 1] == "*":
+                if idx + 2 < length and fragment[idx + 2] == "/":
+                    out.append("(?:.*/)?")
+                    idx += 3
+                else:
+                    out.append(".*")
+                    idx += 2
+            else:
+                out.append("[^/]*")
+                idx += 1
+        elif ch == "?":
+            out.append("[^/]")
+            idx += 1
+        elif ch == "[":
+            end = idx + 1
+            if end < length and fragment[end] in {"!", "^"}:
+                end += 1
+            if end < length and fragment[end] == "]":
+                end += 1
+            while end < length and fragment[end] != "]":
+                end += 1
+            if end >= length:
+                out.append(re.escape(ch))
+                idx += 1
+            else:
+                inner = fragment[idx + 1 : end]
+                if inner.startswith("!"):
+                    inner = "^" + inner[1:]
+                out.append(f"[{inner}]")
+                idx = end + 1
+        else:
+            out.append(re.escape(ch))
+            idx += 1
+    return "".join(out)
+
+
+def compile_workspace_glob(pattern: str) -> re.Pattern[str]:
+    if not isinstance(pattern, str) or not pattern.strip():
+        raise ValueError("pattern 不能为空")
+    cleaned = pattern.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if cleaned.startswith("/workspace/"):
+        cleaned = cleaned[len("/workspace/") :]
+    cleaned = cleaned.lstrip("/")
+    if not cleaned:
+        raise ValueError("pattern 不能为空")
+    branches = _expand_braces(cleaned)
+    regex_parts: list[str] = []
+    for branch in branches:
+        body = _glob_fragment_to_regex(branch)
+        if "/" in branch:
+            regex_parts.append(f"^{body}$")
+        else:
+            regex_parts.append(f"^(?:.*/)?{body}$")
+    return re.compile("|".join(regex_parts))
+
+
+def _grep_bytes_items(
+    items: Iterable[tuple[str, int, int, bytes | Callable[[], bytes]]],
+    query: WorkspaceGrepQuery,
+    *,
+    base_exists: bool,
+) -> dict[str, Any]:
+    if not isinstance(query.pattern, str) or not query.pattern:
+        raise ValueError("pattern 不能为空")
+    if query.output_mode not in VALID_GREP_OUTPUT_MODES:
+        raise ValueError("output_mode 必须为 content、files_with_matches 或 count")
+    if type(query.context_lines) is not int or not 0 <= query.context_lines <= MAX_GREP_CONTEXT_LINES:
+        raise ValueError(f"context_lines 须为 0 至 {MAX_GREP_CONTEXT_LINES} 的整数")
+    if type(query.max_results) is not int or not 1 <= query.max_results <= MAX_GREP_RESULTS_LIMIT:
+        raise ValueError(f"max_results 须为 1 至 {MAX_GREP_RESULTS_LIMIT} 的整数")
+
+    flags = 0 if query.case_sensitive else re.IGNORECASE
+    raw_pattern = re.escape(query.pattern) if query.fixed_strings else query.pattern
+    try:
+        matcher = re.compile(raw_pattern, flags)
+    except re.error as exc:
+        raise ValueError(f"无效的正则表达式：{exc}") from None
+
+    base = normalize_workspace_relpath(query.path, allow_root=True)
+    include_re = compile_workspace_glob(query.include) if query.include.strip() else None
+
+    candidates: list[tuple[str, int, int, bytes | Callable[[], bytes]]] = []
+    matched_base = False
+    for rel, byte_size, mtime_ns, payload in items:
+        if base:
+            if rel == base:
+                matched_base = True
+            elif rel.startswith(f"{base}/"):
+                matched_base = True
+            else:
+                continue
+        if is_noise_relpath(rel, explicit_base=base):
+            continue
+        if byte_size > MAX_GREP_TEXT_FILE_BYTES:
+            continue
+        if include_re is not None:
+            rel_for_glob = rel[len(base) + 1 :] if (base and rel.startswith(f"{base}/")) else rel
+            if not (include_re.match(rel) or include_re.match(rel_for_glob)):
+                continue
+        candidates.append((rel, byte_size, mtime_ns, payload))
+
+    if base and not matched_base and not base_exists:
+        raise FileNotFoundError(f"工作区路径不存在：{base}")
+
+    candidates.sort(key=lambda item: (-item[2], item[0]))
+
+    matched_files = 0
+    total_matches = 0
+    truncated = False
+    file_entries: list[dict[str, Any]] = []
+    count_entries: list[dict[str, Any]] = []
+    content_entries: list[dict[str, Any]] = []
+    returned_matches = 0
+    total_chars = 0
+
+    for rel, _, _, payload in candidates:
+        raw = payload() if callable(payload) else payload
+        if len(raw) > MAX_GREP_TEXT_FILE_BYTES or is_binary_bytes(raw):
+            continue
+        text = raw.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        hit_indices = [idx for idx, line in enumerate(lines) if matcher.search(line) is not None]
+        if not hit_indices:
+            continue
+
+        matched_files += 1
+        total_matches += len(hit_indices)
+        workspace_path = f"/workspace/{rel}"
+
+        if query.output_mode == "files_with_matches":
+            if len(file_entries) < query.max_results:
+                file_entries.append({"path": rel, "workspace_path": workspace_path})
+            else:
+                truncated = True
+            continue
+
+        if query.output_mode == "count":
+            if len(count_entries) < query.max_results:
+                count_entries.append({"path": rel, "workspace_path": workspace_path, "count": len(hit_indices)})
+            else:
+                truncated = True
+            continue
+
+        if truncated:
+            continue
+
+        hit_set = set(hit_indices)
+        selected_hits: list[int] = []
+        for idx in hit_indices:
+            if returned_matches >= query.max_results:
+                truncated = True
+                break
+            selected_hits.append(idx)
+            returned_matches += 1
+        if not selected_hits:
+            continue
+
+        windows: list[tuple[int, int]] = []
+        line_count = len(lines)
+        for idx in selected_hits:
+            start = max(0, idx - query.context_lines)
+            end = min(line_count - 1, idx + query.context_lines)
+            if windows and start <= windows[-1][1] + 1:
+                windows[-1] = (windows[-1][0], max(windows[-1][1], end))
+            else:
+                windows.append((start, end))
+
+        formatted_lines: list[str] = []
+        for w_idx, (start, end) in enumerate(windows):
+            if w_idx > 0 and query.context_lines > 0:
+                formatted_lines.append("--")
+            for line_idx in range(start, end + 1):
+                line_text = lines[line_idx]
+                if len(line_text) > MAX_GREP_LINE_PREVIEW_CHARS:
+                    line_text = line_text[:MAX_GREP_LINE_PREVIEW_CHARS] + "..."
+                sep = ":" if line_idx in hit_set else "-"
+                entry_str = f"{line_idx + 1}{sep}{line_text}"
+                if total_chars + len(entry_str) > MAX_GREP_TOTAL_CHARS:
+                    truncated = True
+                    break
+                formatted_lines.append(entry_str)
+                total_chars += len(entry_str) + 2
+            if truncated:
+                break
+
+        if formatted_lines:
+            content_entries.append(
+                {
+                    "path": rel,
+                    "workspace_path": workspace_path,
+                    "lines": formatted_lines,
+                }
+            )
+
+    result: dict[str, Any] = {
+        "mode": query.output_mode,
+        "pattern": query.pattern,
+        "path": f"/workspace/{base}" if base else "/workspace",
+        "matched_files": matched_files,
+        "total_matches": total_matches,
+        "truncated": truncated,
+    }
+    if query.output_mode == "files_with_matches":
+        result["files"] = file_entries
+    elif query.output_mode == "count":
+        result["counts"] = count_entries
+    else:
+        result["matches"] = content_entries
+    return result
+
+
+def grep_directory(root_dir: Path, query: WorkspaceGrepQuery) -> dict[str, Any]:
+    base = normalize_workspace_relpath(query.path, allow_root=True)
+    resolved_root = root_dir.resolve()
+    base_exists = True
+    if base:
+        target = resolved_root
+        for part in base.split("/"):
+            candidate = target / part
+            if candidate.is_symlink():
+                raise ValueError("不允许访问符号链接路径")
+            target = candidate
+        if not target.exists():
+            base_exists = False
+
+    collected: list[tuple[str, int, int, Callable[[], bytes]]] = []
+    if resolved_root.is_dir():
+        for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
+            dirnames[:] = [
+                name
+                for name in sorted(dirnames)
+                if not name.startswith(".yp-") and not (Path(dirpath) / name).is_symlink()
+            ]
+            for fname in sorted(filenames):
+                if fname.startswith(".yp-"):
+                    continue
+                full = Path(dirpath) / fname
+                if full.is_symlink():
+                    continue
+                try:
+                    st = full.lstat()
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                rel = full.relative_to(resolved_root).as_posix()
+                collected.append((rel, int(st.st_size), int(st.st_mtime_ns), full.read_bytes))
+    return _grep_bytes_items(collected, query, base_exists=base_exists)
+
+
+def grep_bytes_map(
+    files: Mapping[str, bytes],
+    query: WorkspaceGrepQuery,
+    *,
+    mtimes_ns: Mapping[str, int] | None = None,
+) -> dict[str, Any]:
+    mtimes = mtimes_ns or {}
+    collected = [
+        (rel, len(raw), int(mtimes.get(rel, 0)), raw)
+        for rel, raw in sorted(files.items())
+    ]
+    return _grep_bytes_items(collected, query, base_exists=False)
+
+
+GREP_KERNEL_SOURCE = Path(__file__).read_text(encoding="utf-8") if "__file__" in globals() else ""
+
+
+if __name__ == "__main__":
+    try:
+        raw_query = json.loads(os.environ["YP_GREP_QUERY"])
+        root_path = Path(os.environ.get("YP_GREP_ROOT", "/workspace"))
+        payload = grep_directory(root_path, WorkspaceGrepQuery.from_dict(raw_query))
+        sys.stdout.write(json.dumps({"ok": True, "data": payload}, ensure_ascii=False))
+    except (FileNotFoundError, ValueError) as exc:
+        sys.stdout.write(
+            json.dumps(
+                {"ok": False, "error_type": type(exc).__name__, "message": str(exc)},
+                ensure_ascii=False,
+            )
+        )

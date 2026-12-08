@@ -125,7 +125,7 @@ class _StaticSandboxInstance:
         self.inputs: dict[str, bytes] = {}
 
     async def exec_python(self, code: str, *, timeout_seconds: int):
-        from app.services.tools.sandbox.provider import SandboxExecResult
+        from app.services.tools.sandbox.contract import SandboxExecResult
 
         input_files = [
             RecordedInput(filename=name, content=raw)
@@ -150,7 +150,7 @@ class _StaticSandboxInstance:
         )
 
     async def exec_bash(self, command: str, *, cwd: str = "/workspace", timeout_seconds: int, env=None):
-        from app.services.tools.sandbox.provider import SandboxExecResult
+        from app.services.tools.sandbox.contract import SandboxExecResult
 
         return SandboxExecResult(
             exit_code=0,
@@ -174,12 +174,17 @@ class _StaticSandboxInstance:
         return self.files[rel_path]
 
     async def list_files(self):
-        from app.services.tools.sandbox.provider import SandboxFileEntry
+        from app.services.tools.sandbox.contract import SandboxFileEntry
 
         return [
             SandboxFileEntry(path=p, byte_size=len(raw))
             for p, raw in sorted(self.files.items())
         ]
+
+    async def grep_files(self, query):
+        from app.services.tools.sandbox.grep_kernel import grep_bytes_map
+
+        return grep_bytes_map(self.files, query)
 
     async def write_input_file(self, filename: str, data: bytes) -> int:
         self.inputs[filename] = data
@@ -189,7 +194,7 @@ class _StaticSandboxInstance:
         self.inputs.pop(filename, None)
 
     async def list_input_files(self):
-        from app.services.tools.sandbox.provider import SandboxFileEntry
+        from app.services.tools.sandbox.contract import SandboxFileEntry
 
         return [
             SandboxFileEntry(path=name, byte_size=len(raw))
@@ -210,7 +215,7 @@ class _StaticSandboxInstance:
 
 
 class StaticCodeSandbox:
-    provider_name = "static-test"
+    backend_name = "static-test"
 
     def __init__(self, responses: Sequence[Any]) -> None:
         self._responses = list(responses)
@@ -236,4 +241,4 @@ class StaticCodeSandbox:
     def manager(self, settings=None):
         from app.services.tools.sandbox.sessions import SandboxSessionManager
 
-        return SandboxSessionManager(provider=self, settings=settings)
+        return SandboxSessionManager(backend=self, settings=settings)

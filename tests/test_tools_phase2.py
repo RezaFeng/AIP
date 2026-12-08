@@ -43,7 +43,7 @@ from app.services.runs.lifecycle import (
     reserve_tool_call,
 )
 from app.services.tools.registry import ToolContext
-from app.services.tools.sandbox.provider import SandboxExecResult
+from app.services.tools.sandbox.contract import SandboxExecResult
 from app.services.tools.assembly import CodeExecutionToolSource, make_worker_tool_resolver
 from tests.artifact_fixtures import RecordedInput, StaticCodeSandbox
 from tests.test_ag_ui import environment

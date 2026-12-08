@@ -2,7 +2,9 @@ import io
 import posixpath
 import tarfile
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
+
+from app.services.tools.sandbox.grep_kernel import WorkspaceGrepQuery
 
 
 MAX_CODE_BYTES = 64 * 1024
@@ -135,6 +137,8 @@ class SandboxInstance(Protocol):
 
     async def list_files(self) -> list[SandboxFileEntry]: ...
 
+    async def grep_files(self, query: WorkspaceGrepQuery) -> dict[str, Any]: ...
+
     async def write_input_file(self, filename: str, data: bytes) -> int: ...
 
     async def delete_input_file(self, filename: str) -> None: ...
@@ -151,8 +155,8 @@ class SandboxInstance(Protocol):
 
 
 @runtime_checkable
-class SandboxProvider(Protocol):
-    provider_name: str
+class SandboxBackend(Protocol):
+    backend_name: str
 
     async def create_session_sandbox(self, *, scope_key: str, ttl_seconds: int) -> SandboxInstance: ...
 

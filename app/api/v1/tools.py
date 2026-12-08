@@ -30,7 +30,7 @@ from app.services.tools.sandbox.script_runner import (
     require_script_environment,
 )
 from app.services.tools.execution import ToolCapacityError, tool_execution_slot
-from app.services.tools.sandbox.sessions import resolve_default_sandbox_provider
+from app.services.tools.sandbox.sessions import resolve_default_sandbox_backend
 from app.services.tools.sandbox.script_runner import SandboxConfigurationError, SandboxExecutionError, run_script
 from app.services.tools.user_tools import cancel_tool_runs
 
@@ -304,7 +304,7 @@ async def test_tool(tool_id: int, body: ToolTestIn, actor: Admin = Depends(get_c
         options = {"environment": environment} if environment is not None else {}
         sessions = async_sessionmaker(db.bind, expire_on_commit=False)
         timeout = sandbox_settings.test_timeout_seconds
-        provider = resolve_default_sandbox_provider(app_settings)
+        backend = resolve_default_sandbox_backend(app_settings)
         try:
             async with tool_execution_slot(sessions, actor.id, None, ToolLeaseKind.CALL, timeout, settings=app_settings.run):
                 result = await asyncio.wait_for(
@@ -314,13 +314,13 @@ async def test_tool(tool_id: int, body: ToolTestIn, actor: Admin = Depends(get_c
                         body.arguments,
                         timeout,
                         settings=sandbox_settings,
-                        sandbox_provider=provider,
+                        sandbox_backend=backend,
                         **options,
                     ),
                     timeout=timeout,
                 )
         finally:
-            await provider.aclose()
+            await backend.aclose()
     except ToolCapacityError as exc:
         raise CustomException(status_code=429, custom_code=10005, detail=str(exc)) from exc
     except (SandboxConfigurationError, SandboxExecutionError) as exc:
