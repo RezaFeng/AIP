@@ -590,8 +590,8 @@ async def append_tool_event(
     skill_phase: SkillActivityPhase | None = None,
     call_kind: RunCallKind | None = None,
     display_name: str | None = None,
+    task_id: str | None = None,
 ) -> AgentRunEvent:
-    """持久化授权工具名称、关联 ID 和受控失败原因码，不保存参数、结果或异常原文。"""
     if event_type not in {RunEventType.TOOL_STARTED, RunEventType.TOOL_COMPLETED, RunEventType.TOOL_FAILED}:
         raise ValueError("不允许的工具事件类型")
     if len(tool_call_id) != 36 or not tool_name or len(tool_name) > 128:
@@ -602,6 +602,18 @@ async def append_tool_event(
         raise ValueError("无效的技能公开阶段")
     if call_kind is not None and call_kind not in set(RunCallKind) or display_name is not None and not 1 <= len(display_name) <= 512:
         raise ValueError("无效的工具公开类型或名称")
+    if task_id is not None and not 1 <= len(task_id) <= 32:
+        raise ValueError("无效的工具步骤标识")
+    details: dict | None = None
+    if skill_phase or call_kind or display_name or task_id:
+        details = {
+            "version": 1,
+            "skill_phase": skill_phase,
+            "call_kind": call_kind,
+            "display_name": display_name,
+        }
+        if task_id is not None:
+            details["task_id"] = task_id
     return await append_running_event(
         db,
         run_id,
@@ -610,14 +622,7 @@ async def append_tool_event(
         tool_call_id=tool_call_id,
         tool_name=tool_name,
         failure_code=failure_code,
-        details={
-            "version": 1,
-            "skill_phase": skill_phase,
-            "call_kind": call_kind,
-            "display_name": display_name,
-        }
-        if skill_phase or call_kind or display_name
-        else None,
+        details=details,
     )
 
 

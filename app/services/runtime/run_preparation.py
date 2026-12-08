@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.enums.common import MessageRole
 from app.core.enums.mcp import McpToolSchemaMode
 from app.core.enums.model import ContextBudgetScope, ModelCapability
-from app.core.enums.run import RunCallKind, RunModelFailureReason, RunRuntimeFailureReason, RunState
+from app.core.enums.run import RunCallKind, RunEventType, RunModelFailureReason, RunRuntimeFailureReason, RunState
 from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind
 from app.core.settings import AppSettings
 from app.models.agent import AgentConfig
@@ -18,6 +18,7 @@ from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
 from app.models.session import AgentSession
 from app.models.workspace import WorkspaceDispatch
+from app.schemas.task_list import TASK_LIST_TOOL_NAME, prepare_inherited_task_list
 from app.services.agents.access import can_access_run_agent
 from app.services.artifacts.message_attachments import (
     AttachmentContextUnavailable,
@@ -42,7 +43,7 @@ from app.services.runtime.execution_context import (
     ToolResolver,
 )
 from app.services.runtime.interrupts import extract_graph_interrupt, get_interrupt_handler
-from app.services.runtime.manager import claim_run, fail_run, resume_interrupted_run
+from app.services.runtime.manager import append_running_event, claim_run, fail_run, resume_interrupted_run
 from app.services.runtime.model_execution import finish_interrupted, observe_context_budget
 from app.services.runtime.prompt_assembly import UntrustedDocument, build_untrusted_context_message
 from app.services.sessions.approval import allowed_session_tools
@@ -551,10 +552,41 @@ async def reconcile_checkpoint(ctx: RunExecutionContext, runtime: HarnessRuntime
                 _, history_seed = build_tape_healing_updates([], unrecorded_incomplete, latest_checkpoint_run_id=None)
             else:
                 history_seed = []
+    if incomplete_runs:
+        last_incomplete = incomplete_runs[-1].run
+        prior_task_list = last_incomplete.task_list or snapshot.values.get("task_list")
+        prior_state = last_incomplete.state
+    elif expected_run is not None:
+        prior_task_list = expected_run.task_list
+        prior_state = expected_run.state
+    else:
+        prior_task_list = snapshot.values.get("task_list")
+        prior_state = RunState.COMPLETED
+    inherited_task_list = prepare_inherited_task_list(prior_task_list, prior_state)
+    if inherited_task_list is not None:
+        inherited_event = None
+        async with ctx.sessions.begin() as db:
+            current_run = await db.get(AgentRun, ctx.run_id)
+            if current_run is not None and current_run.task_list is None:
+                current_run.task_list = inherited_task_list
+                inherited_event = await append_running_event(
+                    db,
+                    ctx.run_id,
+                    ctx.lease_token,
+                    RunEventType.TASK_LIST_UPDATED,
+                    tool_name=TASK_LIST_TOOL_NAME,
+                    details=inherited_task_list,
+                )
+            elif current_run is not None and isinstance(current_run.task_list, dict):
+                inherited_task_list = current_run.task_list
+        if inherited_event is not None:
+            await notify_run_event(ctx.run_id, redis_enabled=ctx.settings.run.redis_enabled)
     previous_message_count = len(snapshot.values.get("messages", [])) + len(history_seed) + len(ctx.context_messages)
     invocation = {
         "messages": [*history_seed, *ctx.context_messages, HumanMessage(content=ctx.input_content)],
         "mcp_tool_selection": {"run_id": ctx.run_id, "names": []},
         "active_skill_state": {"run_id": ctx.run_id, "allowed_tools": None},
+        "task_list": inherited_task_list,
+        "steps_since_task_update": 0,
     }
     return PreparedInvocation(invocation=invocation, previous_message_count=previous_message_count)

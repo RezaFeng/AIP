@@ -22,6 +22,7 @@ from app.core.enums.tool import ToolEffect, ToolInvocationState, ToolResultCache
 from app.models.run import AgentRun, AgentRunEvent
 from app.models.tool import ToolInvocation
 from app.schemas.ask_user import ASK_USER_TOOL_NAME
+from app.schemas.task_list import TASK_LIST_TOOL_NAME, active_task_id, has_unfinished_tasks
 from app.services.agents.access import can_access_run_agent
 from app.services.mcp.results import redact_result
 from app.services.mcp.tool_search import selected_mcp_tools
@@ -160,6 +161,11 @@ class HarnessToolPipeline:
         for call in calls:
             msg, skill_allowed = await self._run_single_call(state, call, batch_size=len(ai_msg.tool_calls), control_plane=True)
             out_messages.append(msg)
+            if call["name"] == TASK_LIST_TOOL_NAME and msg.status != "error":
+                artifact = getattr(msg, "artifact", None)
+                if isinstance(artifact, dict) and isinstance(artifact.get("items"), list):
+                    state_updates["task_list"] = artifact
+                    state_updates["steps_since_task_update"] = 0
             if call["name"] == "tool_search" and msg.status != "error":
                 artifact = getattr(msg, "artifact", None)
                 if isinstance(artifact, dict) and isinstance(artifact.get("loaded_names"), list):
@@ -243,6 +249,7 @@ class HarnessToolPipeline:
             else:
                 runnable.append((idx, call))
 
+        current_task_id = active_task_id(state.get("task_list"))
         if len(runnable) == 1:
             idx, call = runnable[0]
             indexed_results[idx] = await self._run_single_call(
@@ -251,6 +258,7 @@ class HarnessToolPipeline:
                 batch_size=len(ai_msg.tool_calls),
                 action_batch_size=len(calls),
                 control_plane=False,
+                task_id=current_task_id,
             )
         elif runnable:
             gathered = await asyncio.gather(
@@ -261,6 +269,7 @@ class HarnessToolPipeline:
                         batch_size=len(ai_msg.tool_calls),
                         action_batch_size=len(calls),
                         control_plane=False,
+                        task_id=current_task_id,
                     )
                     for _, call in runnable
                 )
@@ -286,6 +295,8 @@ class HarnessToolPipeline:
             result["active_skill_state"] = {"run_id": self.run_id, "allowed_tools": sorted(active_skill_allowed)}
         if noop_count != initial_noop:
             result["consecutive_noop_code_calls"] = noop_count
+        if has_unfinished_tasks(state.get("task_list")):
+            result["steps_since_task_update"] = int(state.get("steps_since_task_update") or 0) + 1
         return result
 
     def _state_skill_allowed_tools(self, state: HarnessState) -> set[str] | None:
@@ -302,6 +313,7 @@ class HarnessToolPipeline:
         batch_size: int,
         control_plane: bool,
         action_batch_size: int = 1,
+        task_id: str | None = None,
     ) -> tuple[ToolMessage, frozenset[str] | None]:
         spec = self.tool_specs.get(call["name"])
 
@@ -316,6 +328,7 @@ class HarnessToolPipeline:
                     batch_size=batch_size,
                     action_batch_size=action_batch_size,
                     control_plane=control_plane,
+                    task_id=task_id,
                 )
             finally:
                 CURRENT_VERIFIED_MCP_TOOL.reset(verified_mcp_token)
@@ -359,6 +372,7 @@ class HarnessToolPipeline:
         batch_size: int,
         control_plane: bool,
         action_batch_size: int = 1,
+        task_id: str | None = None,
     ) -> tuple[ToolMessage, frozenset[str] | None]:
         tool_name = call["name"]
         call_id = call["id"]
@@ -596,6 +610,7 @@ class HarnessToolPipeline:
                     skill_phase=skill_phase,
                     call_kind=call_kind,
                     display_name=display_name,
+                    task_id=task_id,
                 )
         if existing_started is None:
             await notify_run_event(self.run_id, redis_enabled=self.context.settings.run.redis_enabled)
@@ -655,6 +670,7 @@ class HarnessToolPipeline:
                             event_name,
                             failure_code=effective_failure,
                             skill_phase=skill_phase,
+                            task_id=task_id,
                         )
                 await notify_run_event(self.run_id, redis_enabled=self.context.settings.run.redis_enabled)
                 if spec is not None:
@@ -709,6 +725,7 @@ class HarnessToolPipeline:
                 tool_call_id,
                 event_name,
                 skill_phase=skill_phase,
+                task_id=task_id,
                 failure_code=(
                     RunCallFailure.RESULT_UNKNOWN
                     if result_unknown

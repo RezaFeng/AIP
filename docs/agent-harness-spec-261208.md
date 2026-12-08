@@ -60,10 +60,12 @@ flowchart LR
 - 当同一 `thread_id` 上存在前序未完成轮次（`FAILED` / `CANCELLED` / `TIMED_OUT`）且已向检查点写入中间工具步骤时，`reconcile_checkpoint`（`app/services/runtime/run_preparation.py`）调用 `build_tape_healing_updates`（`app/services/runtime/conversation_history.py`）与 `HarnessRuntimeAdapter.update_messages`（`app/services/runtime/adapter.py`）对尾部未闭合的 `AIMessage.tool_calls` 补齐错误 `ToolMessage` 与状态收尾 `AIMessage`，推进 `committed_checkpoint_id`。
 - 租约过期补偿与历史纯文本分支读取通过原生检查点存储完成（`app/services/runtime/reconciler.py`、`app/services/sessions/branches.py`）。
 
-## 6. TaskList 单一真相源与终端同步
+## 6. TaskList 单一真相源、尾部注意力锚点与一体化执行视图
 
-- **持久化真相源**：`AgentRun.task_list`（公开于 `RunOut.task_list`）为唯一持久化状态；终态收敛逻辑位于 `app/schemas/task_list.py`（`reconcile_task_list_for_terminal_state`）。
-- **前端连续性与常驻展示**：见 `web/src/features/sessions/Sessions.tsx`、`web/src/components/RunActivity.tsx` 与 `web/src/features/workspace/WorkspaceRunCard.tsx`。
+- **双态同步与约束**：`AgentRun.task_list`（公开于 `RunOut.task_list`）为持久化真相源，同步写入 `HarnessState["task_list"]` 与 `HarnessState["steps_since_task_update"]`（`app/schemas/task_list.py`、`app/services/runtime/task_list.py`、`app/services/runtime/tool_pipeline.py`）。`update_task_list` 采用 `response_format="content_and_artifact"` 返回结构化快照与可读清单，强校验单 `in_progress` 约束与待办激活约束（`enforce_active_step=True`）。
+- **KV-Cache 无损尾部注意力锚点**：`prepare_step_context`（`app/services/runtime/context_engine.py`）在存在未完成步骤且距上次更新满 `TASK_LIST_REMINDER_INTERVAL`（`3`）拍或当前轮次窗口缺少 `update_task_list` 回执时，仅克隆尾部消息追加临时 `[Harness 任务进度锚点]`，不改写系统提示与历史检查点消息，保持 100% KV-Cache 前缀命中。
+- **诚实终态收敛与跨轮次续跑**：`reconcile_task_list_for_terminal_state`（`app/schemas/task_list.py`）在 `COMPLETED` 仅闭合滞留 `in_progress -> completed`（不伪造未执行的 `pending`），在 `CANCELLED` 转为 `skipped`、在 `FAILED`/`TIMED_OUT` 转为 `failed`，并在有变更时单调递增 `revision`。同 `thread_id` 下一次运行启动时由 `reconcile_checkpoint`（`app/services/runtime/run_preparation.py`）调用 `prepare_inherited_task_list` 自动继承未完成清单并重激活下一步（或在前序全部终结时清空重置）。
+- **步骤级工具归属与前端合二为一**：`action_step` 在 `append_tool_event` 中写入当前激活步骤 `task_id`，经 `RunProjection.activity`（`app/services/runtime/ag_ui_projection.py`）投影为 `y-point.call` 的 `taskId` 并暴露于 `RunCallOut.task_id`（`app/schemas/run.py`、`app/services/runtime/calls.py`）。前端在 `web/src/components/RunActivity.tsx` 合并任务步骤与执行活动（删除独立 `RunTaskList`），按 `taskId` 归组展示，并通过 `pickLatestTaskList`（`web/src/lib/ag-ui.ts`）保证 `revision` 单调覆盖（同步接入 `web/src/features/sessions/Sessions.tsx`、`web/src/features/workspace/WorkspaceRunCard.tsx`、`web/src/features/runs/RunTraceDetails.tsx`）。
 
 ## 7. 多 Agent 工作区编排架构
 
@@ -81,4 +83,4 @@ flowchart LR
 - **严格 AG-UI 游标一致性**（`app/services/runtime/ag_ui_projection.py`、`app/api/v1/runs.py`、`app/services/sessions/runs.py`、`app/services/workspace/stream.py`）：
   - `LiveStreamSubscription`（`XREAD BLOCK`）在 `build_run_stream` 与 `build_workspace_stream` 中实时消费未提交 `delta` 帧（热路径 **0 次 PG 查询**，鉴权每 `2.0s` 复核一次），收到 `pg` 提交后通过 `(anchor_seq, message_key)` 与 `chunk_start` 计算 `skip_chunks` 零重复衔接；段中刷新的 `GET /ag-ui/snapshot` 通过 `replay_live_deltas_into_projection` 补齐未落库实时分片，与冷回放 `load_projection` 保持逐帧 `sequence`、`messageId` 与 `delta` 完全一致。
 - **同事务终态公开历史缓存**（`app/services/runtime/ag_ui_projection.py`、`app/services/sessions/ag_ui_history.py`）：
-  - `cache_terminal_run_public_history` 注册于核心运行状态钩子，在 `complete_run` / 终态转换同事务内写入 `AgentRunPublicHistory`（`PUBLIC_HISTORY_PROJECTION_VERSION = 2`），热读取直接命中缓存。
+  - `cache_terminal_run_public_history` 注册于核心运行状态钩子，在 `complete_run` / 终态转换同事务内写入 `AgentRunPublicHistory`（`PUBLIC_HISTORY_PROJECTION_VERSION = 3`），热读取直接命中缓存。

@@ -15,7 +15,7 @@ import MessageActions from "@/components/MessageActions";
 import MessageFiles from "@/components/MessageFiles";
 import ChatAttachments, { type ChatFile } from "@/components/ChatAttachments";
 import RunActivity, { HistoricalRunActivity } from "@/components/RunActivity";
-import { emptyProcess, observeProcess, processAnswer, reduceProcess, type ProcessState } from "@/lib/ag-ui";
+import { emptyProcess, observeProcess, pickLatestTaskList, processAnswer, reduceProcess, type ProcessState } from "@/lib/ag-ui";
 import StreamingMessage from "@/components/StreamingMessage";
 import RunToolResults from "@/components/RunToolResults";
 import RunInspector from "./RunInspector";
@@ -530,8 +530,8 @@ export default function Sessions() {
     const runId = activeRun.id;
     const preserved = processRef.current?.runId === runId ? processRef.current.state : null;
     let state: ProcessState = preserved
-      ? { ...preserved, taskList: preserved.taskList ?? activeRun.task_list ?? undefined }
-      : { ...emptyProcess(), taskList: activeRun.task_list ?? undefined };
+      ? { ...preserved, taskList: pickLatestTaskList(preserved.taskList, activeRun.task_list) }
+      : { ...emptyProcess(), taskList: pickLatestTaskList(undefined, activeRun.task_list) };
     if (!preserved) {
       setStreamText(null);
       processRef.current = { runId, state };
@@ -573,8 +573,9 @@ export default function Sessions() {
         }
       },
       onRun: current => {
-        if (current.task_list && !state.taskList) {
-          state = { ...state, taskList: current.task_list };
+        const mergedTaskList = pickLatestTaskList(state.taskList, current.task_list);
+        if (mergedTaskList && mergedTaskList !== state.taskList) {
+          state = { ...state, taskList: mergedTaskList };
           processRef.current = { runId, state };
           setProcess({ runId, state });
         }
@@ -909,7 +910,7 @@ export default function Sessions() {
             {isMobile && directoryError && <Alert className="sessions-alert" type="error" showIcon message={directoryError} action={<Button size="small" onClick={refresh}>重试</Button>} />}
             {messagesError && <Alert className="sessions-alert" type="error" showIcon message={messagesError} action={<Button size="small" onClick={() => setMessageRevision((value) => value + 1)}>重试</Button>} />}
             {messagesLoading && !messages.length && !preview ? <Skeleton active paragraph={{ rows: 4 }} /> : messages.length ? <MessageHistory onBranch={branchFrom} items={messages} pendingRunId={pendingRunId} inspectedRunId={inspectorOpen ? currentRun?.id : undefined} streamCache={streamCache} ownedAgent={agent && "system_prompt" in agent ? agent.id : undefined} traceOrigin={traceOrigin} /> : !preview && !activeRun ? <div className="sessions-history-empty"><Empty description={agent?.welcome_message || "暂无消息"} /></div> : null}
-            {pendingRunId && <div className="sessions-messages"><div className="session-message session-message-assistant" data-stream-run={pendingRunId}><div className="session-message-avatar"><Bot size={18} /></div><div className="session-message-main"><div className="session-message-meta"><strong>Agent</strong>{(currentRun?.model_id ?? selected.model_id) && <span className="session-message-model">{models.find(item => item.id === (currentRun?.model_id ?? selected.model_id))?.display_name || `模型 #${currentRun?.model_id ?? selected.model_id}`}</span>}</div><PartialRunNotice state={currentRun?.state} failureCode={currentRun?.failure_code} />{!inspectorOpen && <RunActivity key={pendingRunId} state={process?.runId === pendingRunId ? process.state : emptyProcess()} active={activeRun?.id === pendingRunId} onProgress={followContent} />}{preview?.text && <><div className="session-message-content">{activeRun?.id === preview.runId ? <StreamingMessage key={preview.runId} runId={preview.runId} text={preview.text} onProgress={visible => { streamCache.current = { runId: preview.runId, text: visible }; followContent(); }} /> : <MessageContent text={preview.text} runId={preview.runId} />}</div><MessageActions text={preview.text} copyLabel="复制当前回复" /></>}<RunMetrics run={currentRun} active={activeRun?.id === pendingRunId} /></div></div></div>}
+            {pendingRunId && <div className="sessions-messages"><div className="session-message session-message-assistant" data-stream-run={pendingRunId}><div className="session-message-avatar"><Bot size={18} /></div><div className="session-message-main"><div className="session-message-meta"><strong>Agent</strong>{(currentRun?.model_id ?? selected.model_id) && <span className="session-message-model">{models.find(item => item.id === (currentRun?.model_id ?? selected.model_id))?.display_name || `模型 #${currentRun?.model_id ?? selected.model_id}`}</span>}</div><PartialRunNotice state={currentRun?.state} failureCode={currentRun?.failure_code} />{!inspectorOpen && <RunActivity key={pendingRunId} state={process?.runId === pendingRunId ? process.state : { ...emptyProcess(), taskList: pickLatestTaskList(undefined, currentRun?.task_list) }} active={activeRun?.id === pendingRunId} onProgress={followContent} />}{preview?.text && <><div className="session-message-content">{activeRun?.id === preview.runId ? <StreamingMessage key={preview.runId} runId={preview.runId} text={preview.text} onProgress={visible => { streamCache.current = { runId: preview.runId, text: visible }; followContent(); }} /> : <MessageContent text={preview.text} runId={preview.runId} />}</div><MessageActions text={preview.text} copyLabel="复制当前回复" /></>}<RunMetrics run={currentRun} active={activeRun?.id === pendingRunId} /></div></div></div>}
             <div className="sessions-message-details">
               {activeRun?.state === "interrupted" && <RunInterruptPanel key={activeRun.id} runId={activeRun.id}
                 refreshKey={activeRun.event_seq} onResume={resumeRun} onRefreshRun={() => diagnosticPoll.current?.refresh()} />}

@@ -1,10 +1,3 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-11-04 00:59:16
-# @Author  : yangyuexiong
-# @File    : run_calls.py
-
-"""将已有公开工具事件汇总为会话可展示的脱敏调用记录。"""
-
 import re
 
 from sqlalchemy import and_, select
@@ -12,25 +5,22 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.common import Visibility
 from app.core.enums.run import RunCallFailure, RunCallKind, RunCallStatus, RunEventType
-from app.models.run import AgentRun
-from app.models.run import AgentRunEvent
 from app.models.mcp import RunMcpTool
-from app.models.skill import Skill, RunSkill
-from app.models.skill import SkillScript
+from app.models.run import AgentRun, AgentRunEvent
+from app.models.skill import RunSkill, Skill, SkillScript
 from app.models.tool import RunTool, UserTool
-from app.services.mcp.agent_binding import mcp_model_tool_name
-from app.services.tools.definitions import model_tool_name, tool_display_name
 from app.schemas.ask_user import ASK_USER_TOOL_NAME
 from app.schemas.run import RunCallOut
 from app.schemas.task_list import TASK_LIST_TOOL_NAME
+from app.services.mcp.agent_binding import mcp_model_tool_name
+from app.services.runtime.call_failures import FAILURE_MESSAGES, call_failure_message
 from app.services.runtime.manager import TERMINAL_STATES
-from app.services.runtime.call_failures import call_failure_message, FAILURE_MESSAGES
+from app.services.tools.definitions import model_tool_name, tool_display_name
 
 TOOL_EVENTS = (RunEventType.TOOL_STARTED, RunEventType.TOOL_COMPLETED, RunEventType.TOOL_FAILED)
 
 
 async def load_run_calls(db: AsyncSession, owner_id: int, run_ids: list[str]) -> dict[str, list[RunCallOut]]:
-    """批量读取已授权运行的调用事件，调用方须先复核会话或 Agent 当前访问权。"""
     if not run_ids:
         return {}
     rows = (
@@ -88,23 +78,25 @@ async def load_run_calls(db: AsyncSession, owner_id: int, run_ids: list[str]) ->
     for event, run_state in rows:
         calls = grouped.setdefault(event.run_id, {})
         call = calls.get(event.tool_call_id)
+        details = event.details or {}
+        event_task_id = details.get("task_id") if isinstance(details.get("task_id"), str) and details.get("task_id") else None
         if call is None:
             tool_name = event.tool_name or "未命名工具"
             if tool_name.startswith("skill:"):
                 kind, name = RunCallKind.SKILL, tool_name.removeprefix("skill:")
-            elif tool_name == TASK_LIST_TOOL_NAME or (event.details or {}).get("call_kind") == RunCallKind.PLAN:
-                kind, name = RunCallKind.PLAN, (event.details or {}).get("display_name") or "任务规划"
+            elif tool_name == TASK_LIST_TOOL_NAME or details.get("call_kind") == RunCallKind.PLAN:
+                kind, name = RunCallKind.PLAN, details.get("display_name") or "任务规划"
             elif tool_name == ASK_USER_TOOL_NAME:
-                kind, name = RunCallKind.TOOL, (event.details or {}).get("display_name") or "向用户确认"
+                kind, name = RunCallKind.TOOL, details.get("display_name") or "向用户确认"
             elif tool_name == "execute_python":
-                kind, name = RunCallKind.TOOL, (event.details or {}).get("display_name") or "Python 代码执行"
+                kind, name = RunCallKind.TOOL, details.get("display_name") or "Python 代码执行"
             else:
                 kind, name = (
                     RunCallKind.TOOL,
                     script_names.get((event.run_id, tool_name), tool_names.get((event.run_id, tool_name), re.sub(r"^user_tool_\d+_", "", tool_name))),
                 )
-            recorded_name = (event.details or {}).get("display_name")
-            recorded_kind = (event.details or {}).get("call_kind")
+            recorded_name = details.get("display_name")
+            recorded_kind = details.get("call_kind")
             if (
                 recorded_kind in (RunCallKind.TOOL, RunCallKind.MCP)
                 and (tool_name.startswith("user_tool_") or tool_name.startswith("mcp_"))
@@ -122,9 +114,12 @@ async def load_run_calls(db: AsyncSession, owner_id: int, run_ids: list[str]) ->
                 name=name,
                 status=RunCallStatus.INTERRUPTED if run_state in TERMINAL_STATES else RunCallStatus.RUNNING,
                 sequence=event.sequence,
+                task_id=event_task_id,
                 started_at=event.create_time if event.event_type == RunEventType.TOOL_STARTED else None,
             )
             calls[event.tool_call_id] = call
+        if call.task_id is None and event_task_id is not None:
+            call.task_id = event_task_id
         if event.event_type == RunEventType.TOOL_STARTED and call.started_at is None:
             call.started_at = event.create_time
         if event.event_type in {RunEventType.TOOL_COMPLETED, RunEventType.TOOL_FAILED}:

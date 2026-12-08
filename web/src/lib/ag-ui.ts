@@ -21,11 +21,12 @@ export type CallActivity = {
   version: number; toolCallId: string; name: string; kind: "skill" | "mcp" | "tool";
   status: "running" | "succeeded" | "failed" | "interrupted"; startedAt: number;
   finishedAt?: number; failureCode?: string; failureReason?: string; summary?: string;
+  taskId?: string;
 };
 export type ProcessEntry =
-  | { id: string; kind: "reasoning"; active: boolean }
-  | { id: string; kind: "text"; text: string; active: boolean }
-  | { id: string; kind: "call"; call: CallActivity };
+  | { id: string; kind: "reasoning"; active: boolean; taskId?: string }
+  | { id: string; kind: "text"; text: string; active: boolean; taskId?: string }
+  | { id: string; kind: "call"; call: CallActivity; taskId?: string };
 export type ProcessState = {
   cursor: number; entries: ProcessEntry[]; protocolRunId: string | null;
   status: "queued" | "running" | "interrupted" | "succeeded" | "cancelled" | "failed";
@@ -38,7 +39,41 @@ export const emptyProcess = (): ProcessState => ({
   cursor: 0, entries: [], protocolRunId: null, status: "queued", answerId: null, previewId: null,
 });
 
-/** Consume the supported AG-UI 1.0 subset without treating TOOL_CALL_END as execution success. */
+function isValidTaskList(value: unknown): value is TaskListSnapshot {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Partial<TaskListSnapshot>;
+  return (
+    candidate.version === 1
+    && typeof candidate.revision === "number"
+    && Number.isInteger(candidate.revision)
+    && Array.isArray(candidate.items)
+    && candidate.items.length > 0
+    && candidate.items.every(
+      (item): item is TaskListItem =>
+        Boolean(item)
+        && typeof item.id === "string"
+        && typeof item.title === "string"
+        && typeof item.status === "string"
+        && TASK_STATUSES.has(item.status),
+    )
+  );
+}
+
+export function pickLatestTaskList(
+  current?: TaskListSnapshot | null,
+  incoming?: TaskListSnapshot | null,
+): TaskListSnapshot | undefined {
+  const validCurrent = isValidTaskList(current) ? current : undefined;
+  const validIncoming = isValidTaskList(incoming) ? incoming : undefined;
+  if (!validCurrent) return validIncoming;
+  if (!validIncoming) return validCurrent;
+  return validIncoming.revision >= validCurrent.revision ? validIncoming : validCurrent;
+}
+
+function activeTaskId(taskList?: TaskListSnapshot): string | undefined {
+  return taskList?.items.find((item) => item.status === "in_progress")?.id;
+}
+
 export function reduceProcess(state: ProcessState, frame: AgUiFrame): ProcessState {
   if (frame.sequence <= state.cursor) return state;
   if (frame.sequence !== state.cursor + 1) throw new Error("过程事件不连续，正在从快照恢复");
@@ -63,9 +98,10 @@ export function reduceProcess(state: ProcessState, frame: AgUiFrame): ProcessSta
       next.interruptReason = undefined;
     }
   } else if ((event.type === "TEXT_MESSAGE_START" || event.type === "REASONING_MESSAGE_START")) {
+    const taskId = activeTaskId(next.taskList);
     if (!next.entries.some(entry => entry.id === event.messageId)) next.entries.push(event.type === "TEXT_MESSAGE_START"
-      ? { id: event.messageId, kind: "text", text: "", active: true }
-      : { id: event.messageId, kind: "reasoning", active: true });
+      ? { id: event.messageId, kind: "text", text: "", active: true, ...(taskId ? { taskId } : {}) }
+      : { id: event.messageId, kind: "reasoning", active: true, ...(taskId ? { taskId } : {}) });
     if (event.type === "TEXT_MESSAGE_START") next.previewId = event.messageId;
   } else if (event.type === "TEXT_MESSAGE_CONTENT") {
     next.entries = next.entries.map(entry => entry.id === event.messageId && entry.kind === "text"
@@ -81,26 +117,26 @@ export function reduceProcess(state: ProcessState, frame: AgUiFrame): ProcessSta
       || typeof call.startedAt !== "number" || !Number.isFinite(call.startedAt)
       || !["skill", "mcp", "tool"].includes(call.kind)) return next;
     const existing = next.entries.findIndex(entry => entry.id === event.messageId);
-    const entry: ProcessEntry = { id: event.messageId, kind: "call", call };
+    const existingEntry = existing >= 0 ? next.entries[existing] : undefined;
+    const resolvedTaskId = typeof call.taskId === "string" && call.taskId.trim()
+      ? call.taskId
+      : existingEntry?.taskId ?? activeTaskId(next.taskList);
+    const normalizedCall: CallActivity = resolvedTaskId ? { ...call, taskId: resolvedTaskId } : call;
+    const entry: ProcessEntry = {
+      id: event.messageId,
+      kind: "call",
+      call: normalizedCall,
+      ...(resolvedTaskId ? { taskId: resolvedTaskId } : {}),
+    };
     if (existing < 0) next.entries.push(entry);
     else next.entries[existing] = entry;
   } else if (event.type === "ACTIVITY_SNAPSHOT" && event.activityType === "y-point.tasks") {
-    const content = event.content as unknown as Partial<TaskListSnapshot>;
-    if (
-      content.version === 1
-      && typeof content.revision === "number"
-      && Number.isInteger(content.revision)
-      && Array.isArray(content.items)
-      && content.items.every(
-        (item): item is TaskListItem =>
-          Boolean(item)
-          && typeof item.id === "string"
-          && typeof item.title === "string"
-          && typeof item.status === "string"
-          && TASK_STATUSES.has(item.status),
-      )
-    ) {
-      next.taskList = { version: 1, revision: content.revision, items: content.items };
+    if (isValidTaskList(event.content)) {
+      next.taskList = pickLatestTaskList(next.taskList, {
+        version: 1,
+        revision: event.content.revision,
+        items: event.content.items,
+      });
     }
   } else if (event.type === "CUSTOM" && event.name === "y-point.answer") {
     const value = event.value as { messageId?: string };
@@ -118,7 +154,6 @@ export function processAnswer(state: ProcessState): string {
   return entry && entry.kind === "text" ? entry.text : "";
 }
 
-/** Durable replay is a Y-Point extension. A disconnected observer never cancels the worker. */
 export function observeProcess(runId: string, callbacks: {
   onFrame: (frame: AgUiFrame, replay: boolean) => void; onRun: (run: SessionRun) => void;
   onConnection?: (fallback: boolean) => void; onResource?: () => void; onDenied?: () => void;
@@ -199,7 +234,6 @@ export function observeProcess(runId: string, callbacks: {
   }
   async function consumePost(connection: AgUiStream) {
     try {
-      // A resumed attempt starts after its durable interrupt. Rebuild that prefix first.
       if (connection.after > 0) {
         let through: number | undefined;
         do {

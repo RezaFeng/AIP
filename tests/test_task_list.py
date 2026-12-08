@@ -1,64 +1,63 @@
-# -*- coding: utf-8 -*-
-"""验证动态 TaskList 校验、运行期持久化、终态收敛、预算豁免与 AG-UI 1.0 投影。"""
-
 import asyncio
-import json
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
-from langchain_core.tools import ToolException
+from langchain_core.tools import ToolException, tool
+from sqlalchemy import select
 
-from app.core.enums.run import RunCallKind, RunEventType, RunState, TaskItemStatus
-from app.models.run import AgentRun
-from app.models.run import AgentRunEvent
+from app.core.enums.run import InterruptKind, RunCallKind, RunEventType, RunState, TaskItemStatus
+from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.models.provider import ModelCatalog
+from app.models.run import AgentRun, AgentRunEvent
 from app.schemas.run import RunOut
 from app.schemas.task_list import (
     MAX_TASK_ITEMS,
     MAX_TASK_LIST_UPDATES_PER_RUN,
     MAX_TASK_TITLE_LENGTH,
     TASK_LIST_TOOL_NAME,
+    active_task_id,
+    format_task_list_markdown,
+    has_unfinished_tasks,
     normalize_task_list,
+    prepare_inherited_task_list,
     reconcile_task_list_for_terminal_state,
 )
+from app.services.runtime.adapter import RuntimeRunConfig, build_system_prompt
 from app.services.runtime.ag_ui_projection import RunProjection, load_projection, projection_messages
 from app.services.runtime.calls import load_run_calls
+from app.services.runtime.context_engine import TASK_LIST_REMINDER_INTERVAL, prepare_step_context
 from app.services.runtime.executor import execute_text_run
+from app.services.runtime.interrupts import persist_interrupt, resolve_interrupt
 from app.services.runtime.manager import (
     acknowledge_cancel,
     append_model_boundary,
     append_text_delta,
-    append_tool_event,
     claim_run,
     complete_run,
     create_run,
     fail_run,
     get_event_seq,
     request_cancel,
-    reserve_tool_call,
     resume_interrupted_run,
     timeout_run,
 )
-from app.core.enums.run import InterruptKind
-from app.services.runtime.interrupts import persist_interrupt, resolve_interrupt
-from app.services.runtime.recovery import can_rewind_failed_run
-from app.services.runtime.adapter import RuntimeRunConfig, build_system_prompt
-from app.services.tools.registry import ToolContext
 from app.services.runtime.worker_tools import TaskListToolSource, make_worker_tool_resolver
+from app.services.tools.registry import ToolContext, ToolSpec, attach_tool_spec
 from tests.test_ag_ui import environment, validate_frames
 
 
 class FakeToolBindingChatModel(FakeMessagesListChatModel):
-    """支持 bind_tools 的测试替身模型。"""
+    seen_messages: list[list] = []
 
     def bind_tools(self, tools, **kwargs):
         return self
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        self.seen_messages.append(list(messages))
         output = self._next_message(messages)
         return ChatResult(generations=[ChatGeneration(message=output)])
 
@@ -68,8 +67,7 @@ class FakeToolBindingChatModel(FakeMessagesListChatModel):
         return response
 
 
-def test_normalize_task_list_validation_and_defaults() -> None:
-    """规范化函数应分配默认顺序 ID、裁剪空白并拒绝越界或不合法输入。"""
+def test_task_list_schema_validation_reconciliation_and_inheritance() -> None:
     normalized = normalize_task_list(
         [
             {"title": "  收集上下文资料  ", "status": "completed"},
@@ -77,6 +75,7 @@ def test_normalize_task_list_validation_and_defaults() -> None:
             {"id": "step-report", "title": "生成结论摘要", "status": "pending"},
         ],
         revision=1,
+        enforce_active_step=True,
     )
     assert normalized == {
         "version": 1,
@@ -87,6 +86,13 @@ def test_normalize_task_list_validation_and_defaults() -> None:
             {"id": "step-report", "title": "生成结论摘要", "status": "pending"},
         ],
     }
+    assert active_task_id(normalized) == "step-analyze"
+    assert has_unfinished_tasks(normalized) is True
+    rendered = format_task_list_markdown(normalized)
+    assert "[✓] 1: 收集上下文资料 (completed)" in rendered
+    assert "[→] step-analyze: 分析关键指标 (in_progress)" in rendered
+    assert "[ ] step-report: 生成结论摘要 (pending)" in rendered
+    assert "1/3" in rendered
 
     with pytest.raises(ValueError):
         normalize_task_list([], revision=1)
@@ -99,7 +105,7 @@ def test_normalize_task_list_validation_and_defaults() -> None:
 
     with pytest.raises(ValueError):
         normalize_task_list(
-            [{"id": "dup", "title": "第一步", "status": "pending"}, {"id": "dup", "title": "第二步", "status": "pending"}],
+            [{"id": "dup", "title": "第一步", "status": "in_progress"}, {"id": "dup", "title": "第二步", "status": "pending"}],
             revision=1,
         )
 
@@ -109,12 +115,39 @@ def test_normalize_task_list_validation_and_defaults() -> None:
     with pytest.raises(ValueError):
         normalize_task_list([{"title": "无效状态", "status": "unknown"}], revision=1)
 
+    with pytest.raises(ValueError, match="in_progress"):
+        normalize_task_list(
+            [
+                {"id": "1", "title": "第一步", "status": "in_progress"},
+                {"id": "2", "title": "第二步", "status": "in_progress"},
+            ],
+            revision=1,
+        )
 
-def test_reconcile_task_list_for_terminal_state() -> None:
-    """终态收敛仅处理 lingering in_progress，绝不伪造 pending 步骤状态。"""
+    with pytest.raises(ValueError, match="in_progress"):
+        normalize_task_list(
+            [
+                {"id": "1", "title": "第一步", "status": "completed"},
+                {"id": "2", "title": "第二步", "status": "pending"},
+            ],
+            revision=1,
+            enforce_active_step=True,
+        )
+
+    done_all = normalize_task_list(
+        [
+            {"id": "1", "title": "第一步", "status": "completed"},
+            {"id": "2", "title": "第二步", "status": "skipped"},
+        ],
+        revision=2,
+        enforce_active_step=True,
+    )
+    assert has_unfinished_tasks(done_all) is False
+    assert active_task_id(done_all) is None
+
     snapshot = {
         "version": 1,
-        "revision": 2,
+        "revision": 3,
         "items": [
             {"id": "1", "title": "准备数据", "status": "completed"},
             {"id": "2", "title": "执行统计", "status": "in_progress"},
@@ -125,19 +158,23 @@ def test_reconcile_task_list_for_terminal_state() -> None:
 
     reconciled_done, changed_done = reconcile_task_list_for_terminal_state(snapshot, RunState.COMPLETED)
     assert changed_done is True
+    assert reconciled_done["revision"] == 4
     assert [item["status"] for item in reconciled_done["items"]] == ["completed", "completed", "pending", "skipped"]
     assert snapshot["items"][1]["status"] == "in_progress"
 
     reconciled_fail, changed_fail = reconcile_task_list_for_terminal_state(snapshot, RunState.FAILED)
     assert changed_fail is True
+    assert reconciled_fail["revision"] == 4
     assert [item["status"] for item in reconciled_fail["items"]] == ["completed", "failed", "pending", "skipped"]
 
     reconciled_timeout, changed_timeout = reconcile_task_list_for_terminal_state(snapshot, RunState.TIMED_OUT)
     assert changed_timeout is True
+    assert reconciled_timeout["revision"] == 4
     assert [item["status"] for item in reconciled_timeout["items"]] == ["completed", "failed", "pending", "skipped"]
 
     reconciled_cancel, changed_cancel = reconcile_task_list_for_terminal_state(snapshot, RunState.CANCELLED)
     assert changed_cancel is True
+    assert reconciled_cancel["revision"] == 4
     assert [item["status"] for item in reconciled_cancel["items"]] == ["completed", "skipped", "pending", "skipped"]
 
     unchanged, changed_running = reconcile_task_list_for_terminal_state(snapshot, RunState.RUNNING)
@@ -146,12 +183,28 @@ def test_reconcile_task_list_for_terminal_state() -> None:
 
     settled, changed_settled = reconcile_task_list_for_terminal_state(reconciled_done, RunState.COMPLETED)
     assert changed_settled is False
+    assert settled["revision"] == 4
     assert settled == reconciled_done
 
+    assert prepare_inherited_task_list(done_all, RunState.COMPLETED) is None
 
-def test_task_list_tool_execution_budget_exemption_and_limits(tmp_path: Path) -> None:
-    """工具仅对支持 tools 的模型开放，不消耗业务工具预算并受更新次数与租约限制。"""
+    inherited_from_fail = prepare_inherited_task_list(reconciled_fail, RunState.FAILED)
+    assert inherited_from_fail is not None
+    assert inherited_from_fail["revision"] == 1
+    assert [item["status"] for item in inherited_from_fail["items"]] == ["completed", "in_progress", "pending", "pending"]
 
+    inherited_from_cancel = prepare_inherited_task_list(reconciled_cancel, RunState.CANCELLED)
+    assert inherited_from_cancel is not None
+    assert inherited_from_cancel["revision"] == 1
+    assert [item["status"] for item in inherited_from_cancel["items"]] == ["completed", "in_progress", "pending", "pending"]
+
+    inherited_from_partial_done = prepare_inherited_task_list(reconciled_done, RunState.COMPLETED)
+    assert inherited_from_partial_done is not None
+    assert inherited_from_partial_done["revision"] == 1
+    assert [item["status"] for item in inherited_from_partial_done["items"]] == ["completed", "completed", "in_progress", "skipped"]
+
+
+def test_task_list_tool_returns_markdown_artifact_and_enforces_limits(tmp_path: Path) -> None:
     async def exercise() -> None:
         async with environment(tmp_path) as (sessions, _, _):
             async with sessions.begin() as db:
@@ -159,10 +212,9 @@ def test_task_list_tool_execution_budget_exemption_and_limits(tmp_path: Path) ->
                     db,
                     1,
                     input_text="拆解复杂任务并执行",
-                    session_id="session",
+                    session_id=None,
                     agent_id=1,
                     agent_config_version=1,
-                    thread_id="checkpoint-thread",
                     agent_system_prompt="你是执行助手。",
                     agent_temperature=0.1,
                     agent_max_output_tokens=None,
@@ -174,7 +226,7 @@ def test_task_list_tool_execution_budget_exemption_and_limits(tmp_path: Path) ->
 
                 resolver = make_worker_tool_resolver(sessions, sources=(TaskListToolSource(),))
                 tools, interrupt_on = await resolver(db, claimed)
-                assert [tool.name for tool in tools] == [TASK_LIST_TOOL_NAME]
+                assert [t.name for t in tools] == [TASK_LIST_TOOL_NAME]
                 assert interrupt_on == {}
 
                 text_only_model = ModelCatalog(
@@ -210,7 +262,67 @@ def test_task_list_tool_execution_budget_exemption_and_limits(tmp_path: Path) ->
                 assert prompt_a == prompt_b
                 assert TASK_LIST_TOOL_NAME in prompt_a
 
+                plan_tool = tools[0]
+
+            msg = await plan_tool.ainvoke(
+                {
+                    "id": "tc-init",
+                    "name": TASK_LIST_TOOL_NAME,
+                    "args": {
+                        "tasks": [
+                            {"id": "s1", "title": "读取数据", "status": "completed"},
+                            {"id": "s2", "title": "计算指标", "status": "in_progress"},
+                            {"id": "s3", "title": "输出结论", "status": "pending"},
+                        ]
+                    },
+                    "type": "tool_call",
+                }
+            )
+            assert isinstance(msg, ToolMessage)
+            assert msg.status != "error"
+            assert "[✓] s1: 读取数据 (completed)" in msg.content
+            assert "[→] s2: 计算指标 (in_progress)" in msg.content
+            assert "[ ] s3: 输出结论 (pending)" in msg.content
+            assert "1/3" in msg.content
+            assert isinstance(msg.artifact, dict)
+            assert msg.artifact["revision"] == 1
+
+            bad_msg = await plan_tool.ainvoke(
+                {
+                    "id": "tc-bad",
+                    "name": TASK_LIST_TOOL_NAME,
+                    "args": {
+                        "tasks": [
+                            {"id": "s1", "title": "读取数据", "status": "completed"},
+                            {"id": "s2", "title": "计算指标", "status": "pending"},
+                        ]
+                    },
+                    "type": "tool_call",
+                }
+            )
+            assert isinstance(bad_msg, ToolMessage)
+            assert "in_progress" in str(bad_msg.content)
+
+            async with sessions.begin() as db:
+                await request_cancel(db, claimed.id, 1)
+                await acknowledge_cancel(db, claimed.id, lease_token)
+                exec_run = await create_run(
+                    db,
+                    1,
+                    input_text="拆解复杂任务并执行",
+                    session_id="session",
+                    agent_id=1,
+                    agent_config_version=1,
+                    thread_id="checkpoint-thread",
+                    agent_system_prompt="你是执行助手。",
+                    agent_temperature=0.1,
+                    agent_max_output_tokens=None,
+                    model_id=1,
+                    max_tool_calls=1,
+                )
+
             fake_model = FakeToolBindingChatModel(
+                seen_messages=[],
                 responses=[
                     AIMessage(
                         content="",
@@ -245,26 +357,8 @@ def test_task_list_tool_execution_budget_exemption_and_limits(tmp_path: Path) ->
                         ],
                     ),
                     AIMessage(content="全部核心步骤已交付。"),
-                ]
+                ],
             )
-
-            async with sessions.begin() as db:
-                await request_cancel(db, claimed.id, 1)
-                await acknowledge_cancel(db, claimed.id, lease_token)
-                exec_run = await create_run(
-                    db,
-                    1,
-                    input_text="拆解复杂任务并执行",
-                    session_id="session",
-                    agent_id=1,
-                    agent_config_version=1,
-                    thread_id="checkpoint-thread",
-                    agent_system_prompt="你是执行助手。",
-                    agent_temperature=0.1,
-                    agent_max_output_tokens=None,
-                    model_id=1,
-                    max_tool_calls=1,
-                )
 
             finished = await execute_text_run(
                 sessions,
@@ -277,7 +371,7 @@ def test_task_list_tool_execution_budget_exemption_and_limits(tmp_path: Path) ->
             assert finished.tool_call_count == 0
             assert finished.task_list == {
                 "version": 1,
-                "revision": 2,
+                "revision": 3,
                 "items": [
                     {"id": "1", "title": "第一步：读取资料", "status": "completed"},
                     {"id": "2", "title": "第二步：交叉核对", "status": "completed"},
@@ -289,7 +383,7 @@ def test_task_list_tool_execution_budget_exemption_and_limits(tmp_path: Path) ->
                 seq = await get_event_seq(db, finished.id)
                 out = RunOut.from_run(finished, seq)
                 assert out.task_list is not None
-                assert out.task_list.revision == 2
+                assert out.task_list.revision == 3
                 assert [item.status for item in out.task_list.items] == [
                     TaskItemStatus.COMPLETED,
                     TaskItemStatus.COMPLETED,
@@ -314,18 +408,16 @@ def test_task_list_tool_execution_budget_exemption_and_limits(tmp_path: Path) ->
                 capped_claimed = await claim_run(db, capped_run.id)
                 resolver = make_worker_tool_resolver(sessions, sources=(TaskListToolSource(),))
                 capped_tools, _ = await resolver(db, capped_claimed)
-                plan_tool = capped_tools[0]
+                capped_plan_tool = capped_tools[0]
 
             for step in range(MAX_TASK_LIST_UPDATES_PER_RUN):
-                ack = json.loads(
-                    await plan_tool.coroutine(
-                        tasks=[{"id": "1", "title": f"步骤更新 {step + 1}", "status": "in_progress"}]
-                    )
+                _, snap = await capped_plan_tool.coroutine(
+                    tasks=[{"id": "1", "title": f"步骤更新 {step + 1}", "status": "in_progress"}]
                 )
-                assert ack["revision"] == step + 1
+                assert snap["revision"] == step + 1
 
             with pytest.raises(ToolException, match="上限"):
-                await plan_tool.coroutine(tasks=[{"id": "1", "title": "超限更新", "status": "completed"}])
+                await capped_plan_tool.coroutine(tasks=[{"id": "1", "title": "超限更新", "status": "completed"}])
 
             async with sessions.begin() as db:
                 await request_cancel(db, capped_claimed.id, 1)
@@ -333,6 +425,7 @@ def test_task_list_tool_execution_budget_exemption_and_limits(tmp_path: Path) ->
                 refreshed = await db.get(AgentRun, capped_claimed.id)
                 assert refreshed.state == RunState.CANCELLED
                 assert refreshed.task_list["items"][0]["status"] == "skipped"
+                assert refreshed.task_list["revision"] == MAX_TASK_LIST_UPDATES_PER_RUN + 1
 
             with pytest.raises(ValueError, match="工具授权已失效"):
                 await ToolContext(sessions, capped_claimed.id, 1, capped_claimed.lease_token).require_active(
@@ -342,9 +435,385 @@ def test_task_list_tool_execution_budget_exemption_and_limits(tmp_path: Path) ->
     asyncio.run(exercise())
 
 
-def test_task_list_ag_ui_projection_approval_and_terminal_states(tmp_path: Path) -> None:
-    """TaskList 事件应投影为 y-point.tasks 快照、跨审批不断裂并随终态一致性收敛。"""
+def test_ephemeral_tail_recitation_preserves_message_history(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        async with environment(tmp_path) as (sessions, _, _):
+            async with sessions.begin() as db:
+                run = await create_run(
+                    db,
+                    1,
+                    input_text="长任务",
+                    session_id=None,
+                    agent_id=1,
+                    agent_config_version=1,
+                    agent_system_prompt="你是执行助手。",
+                    agent_temperature=0.1,
+                    agent_max_output_tokens=None,
+                    model_id=1,
+                )
+                claimed = await claim_run(db, run.id)
+                config = RuntimeRunConfig.from_run(claimed, [])
 
+            task_snapshot = normalize_task_list(
+                [
+                    {"id": "s1", "title": "收集数据", "status": "completed"},
+                    {"id": "s2", "title": "执行计算", "status": "in_progress"},
+                    {"id": "s3", "title": "汇总报告", "status": "pending"},
+                ],
+                revision=2,
+            )
+
+            recent_messages = [
+                HumanMessage(content="请完成三步分析"),
+                ToolMessage(content="ok", tool_call_id="c1", name=TASK_LIST_TOOL_NAME),
+                ToolMessage(content="calc result", tool_call_id="c2", name="calc_tool"),
+            ]
+            prepared_fresh, _, _ = await prepare_step_context(
+                {
+                    "messages": recent_messages,
+                    "mcp_tool_selection": {},
+                    "active_skill_state": {},
+                    "summary": "",
+                    "task_list": task_snapshot,
+                    "steps_since_task_update": 1,
+                },
+                config=config,
+                sessions=sessions,
+                run_id=claimed.id,
+                all_tools=[],
+                deferred_tools={},
+                tool_specs={},
+                allowed_names=frozenset(),
+                skill_files={},
+                summarizer=None,
+                budget_observer=None,
+            )
+            assert "[Harness 任务进度锚点]" not in str(prepared_fresh.messages[-1].content)
+
+            prepared_stale, _, _ = await prepare_step_context(
+                {
+                    "messages": recent_messages,
+                    "mcp_tool_selection": {},
+                    "active_skill_state": {},
+                    "summary": "",
+                    "task_list": task_snapshot,
+                    "steps_since_task_update": TASK_LIST_REMINDER_INTERVAL,
+                },
+                config=config,
+                sessions=sessions,
+                run_id=claimed.id,
+                all_tools=[],
+                deferred_tools={},
+                tool_specs={},
+                allowed_names=frozenset(),
+                skill_files={},
+                summarizer=None,
+                budget_observer=None,
+            )
+            assert "[Harness 任务进度锚点]" in str(prepared_stale.messages[-1].content)
+            assert "s2: 执行计算 (in_progress)" in str(prepared_stale.messages[-1].content)
+            assert recent_messages[-1].content == "calc result"
+            assert prepared_stale.messages[:-1] == recent_messages[:-1]
+
+            inherited_messages = [HumanMessage(content="继续完成剩余步骤")]
+            prepared_inherited, _, _ = await prepare_step_context(
+                {
+                    "messages": inherited_messages,
+                    "mcp_tool_selection": {},
+                    "active_skill_state": {},
+                    "summary": "",
+                    "task_list": task_snapshot,
+                    "steps_since_task_update": 0,
+                },
+                config=config,
+                sessions=sessions,
+                run_id=claimed.id,
+                all_tools=[],
+                deferred_tools={},
+                tool_specs={},
+                allowed_names=frozenset(),
+                skill_files={},
+                summarizer=None,
+                budget_observer=None,
+            )
+            assert "[Harness 任务进度锚点]" in str(prepared_inherited.messages[-1].content)
+            assert inherited_messages[-1].content == "继续完成剩余步骤"
+
+    asyncio.run(exercise())
+
+
+def test_step_linked_tool_calls_and_ag_ui_projection(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        async with environment(tmp_path) as (sessions, _, _):
+            async with sessions.begin() as db:
+                run = await create_run(
+                    db,
+                    1,
+                    input_text="按步骤执行工具",
+                    session_id="session",
+                    agent_id=1,
+                    agent_config_version=1,
+                    thread_id="checkpoint-thread",
+                    agent_system_prompt="你是执行助手。",
+                    agent_temperature=0.1,
+                    agent_max_output_tokens=None,
+                    model_id=1,
+                )
+
+            async def resolve_tools(db, active_run):
+                tl_tools, _ = await make_worker_tool_resolver(sessions, sources=(TaskListToolSource(),))(db, active_run)
+
+                @tool("demo_echo", description="返回测试回显")
+                async def demo_echo(text: str) -> str:
+                    return f"echo:{text}"
+
+                attach_tool_spec(
+                    demo_echo,
+                    ToolSpec(
+                        name="demo_echo",
+                        factory=lambda _c: demo_echo,
+                        enabled=lambda current: current.id == active_run.id,
+                        requires_approval=False,
+                        effect=ToolEffect.READ,
+                        recovery=RecoveryPolicy.SAFE,
+                    ),
+                )
+                return [*tl_tools, demo_echo], {}
+
+            model = FakeToolBindingChatModel(
+                seen_messages=[],
+                responses=[
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": "tc-plan-1",
+                                "name": TASK_LIST_TOOL_NAME,
+                                "args": {
+                                    "tasks": [
+                                        {"id": "step-1", "title": "准备输入", "status": "in_progress"},
+                                        {"id": "step-2", "title": "输出总结", "status": "pending"},
+                                    ]
+                                },
+                            },
+                            {
+                                "id": "tc-echo-1",
+                                "name": "demo_echo",
+                                "args": {"text": "one"},
+                            },
+                        ],
+                    ),
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": "tc-plan-2",
+                                "name": TASK_LIST_TOOL_NAME,
+                                "args": {
+                                    "tasks": [
+                                        {"id": "step-1", "title": "准备输入", "status": "completed"},
+                                        {"id": "step-2", "title": "输出总结", "status": "in_progress"},
+                                    ]
+                                },
+                            },
+                            {
+                                "id": "tc-echo-2",
+                                "name": "demo_echo",
+                                "args": {"text": "two"},
+                            },
+                        ],
+                    ),
+                    AIMessage(content="两个步骤都已完成。"),
+                ],
+            )
+
+            finished = await execute_text_run(
+                sessions,
+                run.id,
+                model,
+                tmp_path / "checkpoints",
+                resolve_tools=resolve_tools,
+            )
+            assert finished.state == RunState.COMPLETED
+            assert finished.task_list is not None
+            assert finished.task_list["revision"] == 3
+            assert [item["status"] for item in finished.task_list["items"]] == ["completed", "completed"]
+
+            async with sessions() as db:
+                started_events = (
+                    await db.scalars(
+                        select(AgentRunEvent)
+                        .where(
+                            AgentRunEvent.run_id == run.id,
+                            AgentRunEvent.event_type == RunEventType.TOOL_STARTED,
+                            AgentRunEvent.tool_name == "demo_echo",
+                        )
+                        .order_by(AgentRunEvent.sequence)
+                    )
+                ).all()
+                assert [ev.details.get("task_id") for ev in started_events] == ["step-1", "step-2"]
+
+                calls = await load_run_calls(db, 1, [run.id])
+                echo_calls = [item for item in calls[run.id] if item.kind == RunCallKind.TOOL]
+                assert [item.task_id for item in echo_calls] == ["step-1", "step-2"]
+
+                _, frames = await load_projection(db, finished)
+                events = validate_frames(frames)
+                call_snapshots = [
+                    e for e in events if e["type"] == "ACTIVITY_SNAPSHOT" and e.get("activityType") == "y-point.call"
+                ]
+                running_task_ids = [
+                    e["content"].get("taskId") for e in call_snapshots if e["content"].get("status") == "running"
+                ]
+                assert running_task_ids == ["step-1", "step-2"]
+                succeeded_task_ids = [
+                    e["content"].get("taskId") for e in call_snapshots if e["content"].get("status") == "succeeded"
+                ]
+                assert succeeded_task_ids == ["step-1", "step-2"]
+
+    asyncio.run(exercise())
+
+
+def test_cross_run_task_list_inheritance_and_clean_reset(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        async with environment(tmp_path) as (sessions, _, _):
+            ckpt_dir = tmp_path / "checkpoints"
+            resolver = make_worker_tool_resolver(sessions, sources=(TaskListToolSource(),))
+
+            async with sessions.begin() as db:
+                run1 = await create_run(
+                    db,
+                    1,
+                    input_text="执行三步任务",
+                    session_id="session",
+                    agent_id=1,
+                    agent_config_version=1,
+                    thread_id="checkpoint-thread",
+                    agent_system_prompt="你是执行助手。",
+                    agent_temperature=0.1,
+                    agent_max_output_tokens=None,
+                    model_id=1,
+                )
+
+            class FailAfterPlanModel(FakeToolBindingChatModel):
+                def _next_message(self, messages):
+                    if self.i == 0:
+                        self.i += 1
+                        return self.responses[0]
+                    raise RuntimeError("boom")
+
+            model1 = FailAfterPlanModel(
+                seen_messages=[],
+                responses=[
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": "r1-plan-1",
+                                "name": TASK_LIST_TOOL_NAME,
+                                "args": {
+                                    "tasks": [
+                                        {"id": "t1", "title": "步骤一", "status": "completed"},
+                                        {"id": "t2", "title": "步骤二", "status": "in_progress"},
+                                        {"id": "t3", "title": "步骤三", "status": "pending"},
+                                    ]
+                                },
+                            }
+                        ],
+                    )
+                ],
+            )
+            failed_run1 = await execute_text_run(sessions, run1.id, model1, ckpt_dir, resolve_tools=resolver)
+            assert failed_run1.state == RunState.FAILED
+            assert failed_run1.task_list is not None
+            assert [item["status"] for item in failed_run1.task_list["items"]] == ["completed", "failed", "pending"]
+
+            async with sessions.begin() as db:
+                run2 = await create_run(
+                    db,
+                    1,
+                    input_text="继续",
+                    session_id="session",
+                    agent_id=1,
+                    agent_config_version=1,
+                    thread_id="checkpoint-thread",
+                    agent_system_prompt="你是执行助手。",
+                    agent_temperature=0.1,
+                    agent_max_output_tokens=None,
+                    model_id=1,
+                )
+
+            model2 = FakeToolBindingChatModel(
+                seen_messages=[],
+                responses=[
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": "r2-plan-1",
+                                "name": TASK_LIST_TOOL_NAME,
+                                "args": {
+                                    "tasks": [
+                                        {"id": "t1", "title": "步骤一", "status": "completed"},
+                                        {"id": "t2", "title": "步骤二", "status": "completed"},
+                                        {"id": "t3", "title": "步骤三", "status": "completed"},
+                                    ]
+                                },
+                            }
+                        ],
+                    ),
+                    AIMessage(content="全部续跑完成。"),
+                ],
+            )
+            finished_run2 = await execute_text_run(sessions, run2.id, model2, ckpt_dir, resolve_tools=resolver)
+            assert finished_run2.state == RunState.COMPLETED
+            assert finished_run2.task_list is not None
+            assert [item["status"] for item in finished_run2.task_list["items"]] == ["completed", "completed", "completed"]
+            assert model2.seen_messages
+            assert "[Harness 任务进度锚点]" in str(model2.seen_messages[0][-1].content)
+            assert "t2: 步骤二 (in_progress)" in str(model2.seen_messages[0][-1].content)
+
+            async with sessions() as db:
+                r2_tl_events = (
+                    await db.scalars(
+                        select(AgentRunEvent)
+                        .where(
+                            AgentRunEvent.run_id == run2.id,
+                            AgentRunEvent.event_type == RunEventType.TASK_LIST_UPDATED,
+                        )
+                        .order_by(AgentRunEvent.sequence)
+                    )
+                ).all()
+                assert len(r2_tl_events) == 2
+                assert r2_tl_events[0].details["revision"] == 1
+                assert [item["status"] for item in r2_tl_events[0].details["items"]] == ["completed", "in_progress", "pending"]
+                assert r2_tl_events[1].details["revision"] == 2
+
+            async with sessions.begin() as db:
+                run3 = await create_run(
+                    db,
+                    1,
+                    input_text="谢谢，再问个简单问题",
+                    session_id="session",
+                    agent_id=1,
+                    agent_config_version=1,
+                    thread_id="checkpoint-thread",
+                    agent_system_prompt="你是执行助手。",
+                    agent_temperature=0.1,
+                    agent_max_output_tokens=None,
+                    model_id=1,
+                )
+
+            model3 = FakeToolBindingChatModel(seen_messages=[], responses=[AIMessage(content="好的，随时为您服务。")])
+            finished_run3 = await execute_text_run(sessions, run3.id, model3, ckpt_dir, resolve_tools=resolver)
+            assert finished_run3.state == RunState.COMPLETED
+            assert finished_run3.task_list is None
+            assert "[Harness 任务进度锚点]" not in str(model3.seen_messages[0][-1].content)
+
+    asyncio.run(exercise())
+
+
+def test_task_list_ag_ui_projection_approval_and_terminal_states(tmp_path: Path) -> None:
     async def exercise() -> None:
         async with environment(tmp_path) as (sessions, _, _):
             async with sessions.begin() as db:
@@ -366,19 +835,17 @@ def test_task_list_ag_ui_projection_approval_and_terminal_states(tmp_path: Path)
                 tools, _ = await make_worker_tool_resolver(sessions, sources=(TaskListToolSource(),))(db, claimed)
                 plan_tool = tools[0]
 
-            ack = json.loads(
-                await plan_tool.coroutine(
-                    tasks=[
-                        {"id": "t1", "title": "加载参数", "status": "completed"},
-                        {"id": "t2", "title": "调用外部写工具", "status": "in_progress"},
-                        {"id": "t3", "title": "整理输出", "status": "pending"},
-                    ]
-                )
+            _, snap1 = await plan_tool.coroutine(
+                tasks=[
+                    {"id": "t1", "title": "加载参数", "status": "completed"},
+                    {"id": "t2", "title": "调用外部写工具", "status": "in_progress"},
+                    {"id": "t3", "title": "整理输出", "status": "pending"},
+                ]
             )
-            assert ack["revision"] == 1
+            assert snap1["revision"] == 1
 
             async with sessions.begin() as db:
-                interrupt = await persist_interrupt(
+                await persist_interrupt(
                     db,
                     claimed.id,
                     token,
@@ -403,16 +870,14 @@ def test_task_list_ag_ui_projection_approval_and_terminal_states(tmp_path: Path)
                 resumed_tools, _ = await make_worker_tool_resolver(sessions, sources=(TaskListToolSource(),))(db, resumed)
                 plan_tool_resumed = resumed_tools[0]
 
-            ack2 = json.loads(
-                await plan_tool_resumed.coroutine(
-                    tasks=[
-                        {"id": "t1", "title": "加载参数", "status": "completed"},
-                        {"id": "t2", "title": "调用外部写工具", "status": "completed"},
-                        {"id": "t3", "title": "整理输出", "status": "in_progress"},
-                    ]
-                )
+            _, snap2 = await plan_tool_resumed.coroutine(
+                tasks=[
+                    {"id": "t1", "title": "加载参数", "status": "completed"},
+                    {"id": "t2", "title": "调用外部写工具", "status": "completed"},
+                    {"id": "t3", "title": "整理输出", "status": "in_progress"},
+                ]
             )
-            assert ack2["revision"] == 2
+            assert snap2["revision"] == 2
 
             async with sessions.begin() as db:
                 await append_model_boundary(db, resumed.id, resumed_token, "model-final")
@@ -420,6 +885,7 @@ def test_task_list_ag_ui_projection_approval_and_terminal_states(tmp_path: Path)
                 await complete_run(db, resumed.id, resumed_token, final_text="已全部完成。")
                 db_run = await db.get(AgentRun, resumed.id)
                 assert db_run.task_list["items"][2]["status"] == "completed"
+                assert db_run.task_list["revision"] == 3
 
                 _, frames = await load_projection(db, db_run)
                 events = validate_frames(frames)
@@ -429,6 +895,7 @@ def test_task_list_ag_ui_projection_approval_and_terminal_states(tmp_path: Path)
                 assert len(task_snapshots) == 3
                 assert len({e["messageId"] for e in task_snapshots}) == 1
                 assert task_snapshots[-1]["content"]["items"][2]["status"] == "completed"
+                assert task_snapshots[-1]["content"]["revision"] == 3
                 assert not [e for e in events if e["type"] == "ACTIVITY_SNAPSHOT" and e.get("activityType") == "y-point.call"]
 
                 public_msgs = projection_messages(frames)
@@ -438,7 +905,7 @@ def test_task_list_ag_ui_projection_approval_and_terminal_states(tmp_path: Path)
 
                 source = (
                     await db.scalars(
-                        select_events := __import__("sqlalchemy").select(AgentRunEvent).where(AgentRunEvent.run_id == db_run.id).order_by(AgentRunEvent.sequence)
+                        select(AgentRunEvent).where(AgentRunEvent.run_id == db_run.id).order_by(AgentRunEvent.sequence)
                     )
                 ).all()
                 replayed: list[dict] = []
@@ -475,10 +942,12 @@ def test_task_list_ag_ui_projection_approval_and_terminal_states(tmp_path: Path)
                 await fail_run(db, failed_claimed.id, failed_claimed.lease_token, "model_error")
                 db_failed = await db.get(AgentRun, failed_claimed.id)
                 assert [item["status"] for item in db_failed.task_list["items"]] == ["completed", "failed", "pending"]
+                assert db_failed.task_list["revision"] == 2
                 _, fail_frames = await load_projection(db, db_failed)
                 fail_events = validate_frames(fail_frames)
                 last_tasks = [e for e in fail_events if e["type"] == "ACTIVITY_SNAPSHOT" and e.get("activityType") == "y-point.tasks"][-1]
                 assert [item["status"] for item in last_tasks["content"]["items"]] == ["completed", "failed", "pending"]
+                assert last_tasks["content"]["revision"] == 2
 
             async with sessions.begin() as db:
                 timeout_target = await create_run(
@@ -502,154 +971,6 @@ def test_task_list_ag_ui_projection_approval_and_terminal_states(tmp_path: Path)
                 await timeout_run(db, timeout_claimed.id, timeout_claimed.lease_token, "execution_timeout")
                 db_timed_out = await db.get(AgentRun, timeout_claimed.id)
                 assert db_timed_out.task_list["items"][0]["status"] == "failed"
-
-    asyncio.run(exercise())
-
-
-def test_can_rewind_failed_run_ignores_task_list_events(tmp_path: Path) -> None:
-    """免预算的 update_task_list 事件不应阻断只读失败轮次的安全回退边界。"""
-
-    async def exercise() -> None:
-        async with environment(tmp_path) as (sessions, _, _):
-            async with sessions.begin() as db:
-                run_only_plan = await create_run(
-                    db,
-                    1,
-                    input_text="仅规划后失败",
-                    session_id=None,
-                    agent_id=1,
-                    agent_config_version=1,
-                    agent_system_prompt="",
-                    agent_temperature=0.1,
-                    agent_max_output_tokens=None,
-                    model_id=1,
-                )
-                claimed_only = await claim_run(db, run_only_plan.id)
-                plan_call_id = str(uuid4())
-                await append_tool_event(
-                    db,
-                    claimed_only.id,
-                    claimed_only.lease_token,
-                    RunEventType.TOOL_STARTED,
-                    plan_call_id,
-                    TASK_LIST_TOOL_NAME,
-                    call_kind=RunCallKind.PLAN,
-                )
-                await append_tool_event(
-                    db,
-                    claimed_only.id,
-                    claimed_only.lease_token,
-                    RunEventType.TOOL_COMPLETED,
-                    plan_call_id,
-                    TASK_LIST_TOOL_NAME,
-                )
-                failed_only = await fail_run(db, claimed_only.id, claimed_only.lease_token, "model_error")
-                assert await can_rewind_failed_run(db, failed_only) is True
-
-            async with sessions.begin() as db:
-                run_with_read = await create_run(
-                    db,
-                    1,
-                    input_text="规划加只读检索后失败",
-                    session_id=None,
-                    agent_id=1,
-                    agent_config_version=1,
-                    agent_system_prompt="",
-                    agent_temperature=0.1,
-                    agent_max_output_tokens=None,
-                    model_id=1,
-                )
-                claimed_read = await claim_run(db, run_with_read.id)
-                p_id = str(uuid4())
-                await append_tool_event(
-                    db,
-                    claimed_read.id,
-                    claimed_read.lease_token,
-                    RunEventType.TOOL_STARTED,
-                    p_id,
-                    TASK_LIST_TOOL_NAME,
-                    call_kind=RunCallKind.PLAN,
-                )
-                await append_tool_event(
-                    db,
-                    claimed_read.id,
-                    claimed_read.lease_token,
-                    RunEventType.TOOL_COMPLETED,
-                    p_id,
-                    TASK_LIST_TOOL_NAME,
-                )
-                r_id = str(uuid4())
-                await reserve_tool_call(db, claimed_read.id, claimed_read.lease_token)
-                await append_tool_event(
-                    db,
-                    claimed_read.id,
-                    claimed_read.lease_token,
-                    RunEventType.TOOL_STARTED,
-                    r_id,
-                    "read_session_file",
-                )
-                await append_tool_event(
-                    db,
-                    claimed_read.id,
-                    claimed_read.lease_token,
-                    RunEventType.TOOL_COMPLETED,
-                    r_id,
-                    "read_session_file",
-                )
-                failed_read = await fail_run(db, claimed_read.id, claimed_read.lease_token, "model_error")
-                assert await can_rewind_failed_run(db, failed_read) is True
-
-            async with sessions.begin() as db:
-                run_with_write = await create_run(
-                    db,
-                    1,
-                    input_text="规划加外部工具后失败",
-                    session_id=None,
-                    agent_id=1,
-                    agent_config_version=1,
-                    agent_system_prompt="",
-                    agent_temperature=0.1,
-                    agent_max_output_tokens=None,
-                    model_id=1,
-                )
-                claimed_write = await claim_run(db, run_with_write.id)
-                p2_id = str(uuid4())
-                await append_tool_event(
-                    db,
-                    claimed_write.id,
-                    claimed_write.lease_token,
-                    RunEventType.TOOL_STARTED,
-                    p2_id,
-                    TASK_LIST_TOOL_NAME,
-                    call_kind=RunCallKind.PLAN,
-                )
-                await append_tool_event(
-                    db,
-                    claimed_write.id,
-                    claimed_write.lease_token,
-                    RunEventType.TOOL_COMPLETED,
-                    p2_id,
-                    TASK_LIST_TOOL_NAME,
-                )
-                w_id = str(uuid4())
-                await reserve_tool_call(db, claimed_write.id, claimed_write.lease_token)
-                await append_tool_event(
-                    db,
-                    claimed_write.id,
-                    claimed_write.lease_token,
-                    RunEventType.TOOL_STARTED,
-                    w_id,
-                    "user_tool_1_write",
-                )
-                await append_tool_event(
-                    db,
-                    claimed_write.id,
-                    claimed_write.lease_token,
-                    RunEventType.TOOL_COMPLETED,
-                    w_id,
-                    "user_tool_1_write",
-                )
-                failed_write = await fail_run(db, claimed_write.id, claimed_write.lease_token, "model_error")
-                assert await can_rewind_failed_run(db, failed_write) is False
+                assert db_timed_out.task_list["revision"] == 2
 
     asyncio.run(exercise())

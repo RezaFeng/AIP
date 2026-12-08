@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.run import RunCallFailure, RunCallKind, RunEventType, RunState
 from app.models.run import AgentRun, AgentRunEvent, AgentRunPublicHistory
-from app.schemas.task_list import TASK_LIST_TOOL_NAME, reconcile_task_list_for_terminal_state
+from app.schemas.task_list import TASK_LIST_TOOL_NAME, active_task_id, reconcile_task_list_for_terminal_state
 from app.services.providers.model_availability import MODEL_AVAILABILITY_MESSAGES
 from app.services.runtime.call_failures import call_failure_message
 from app.services.runtime.event_stream import read_uncommitted_live_deltas
@@ -23,7 +23,7 @@ from app.services.runtime.manager import TERMINAL_STATES, get_event_seq
 
 EVENT_ADAPTER = TypeAdapter(Event)
 MESSAGE_ADAPTER = TypeAdapter(Message)
-PUBLIC_HISTORY_PROJECTION_VERSION = 2
+PUBLIC_HISTORY_PROJECTION_VERSION = 3
 
 
 def _slice_delta_chunks(content: str, details: dict) -> list[str]:
@@ -121,11 +121,13 @@ class RunProjection:
         skill_phase: str | None = None,
         call_kind: str | None = None,
         display_name: str | None = None,
+        task_id: str | None = None,
     ) -> None:
         kind = "skill" if name.startswith("skill:") else "mcp" if "mcp" in name else "tool"
         previous = self.tools.get(call_id, {})
         kind = call_kind or previous.get("kind") or kind
         name = display_name or previous.get("name") or name
+        resolved_task_id = task_id or previous.get("taskId") or active_task_id(self.task_list)
         content = {
             "version": 1,
             "toolCallId": call_id,
@@ -136,6 +138,8 @@ class RunProjection:
             "summary": "",
             "skillPhase": skill_phase or previous.get("skillPhase"),
         }
+        if isinstance(resolved_task_id, str) and resolved_task_id:
+            content["taskId"] = resolved_task_id
         if kind == "skill" and status == "succeeded":
             content["summary"] = (
                 "已加载技能说明" if content["skillPhase"] == "instructions" else "技能脚本已完成" if content["skillPhase"] == "script" else "已读取技能资料"
@@ -334,6 +338,7 @@ class RunProjection:
                     skill_phase=details.get("skill_phase"),
                     call_kind=details.get("call_kind"),
                     display_name=details.get("display_name"),
+                    task_id=details.get("task_id") if isinstance(details.get("task_id"), str) else None,
                 )
         elif kind == RunEventType.TASK_LIST_UPDATED:
             if isinstance(details, dict) and isinstance(details.get("items"), list):
@@ -365,7 +370,14 @@ class RunProjection:
                 content=json.dumps(result, ensure_ascii=False),
             )
             if source.tool_call_id not in self.hidden_call_ids:
-                self.activity(source.tool_call_id, source.tool_name, status, failure_code=source.failure_code, skill_phase=details.get("skill_phase"))
+                self.activity(
+                    source.tool_call_id,
+                    source.tool_name,
+                    status,
+                    failure_code=source.failure_code,
+                    skill_phase=details.get("skill_phase"),
+                    task_id=details.get("task_id") if isinstance(details.get("task_id"), str) else None,
+                )
         elif kind == RunEventType.ARTIFACT_PUBLISHED:
             self.emit(
                 "CUSTOM",

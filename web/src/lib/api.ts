@@ -516,6 +516,7 @@ export type RunCall = {
   name: string;
   status: "running" | "succeeded" | "failed" | "interrupted";
   sequence: number;
+  task_id?: string | null;
   started_at?: string | null;
   finished_at?: string | null;
   elapsed_ms?: number | null;

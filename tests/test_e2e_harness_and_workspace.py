@@ -276,6 +276,21 @@ def test_e2e_workspace_collaborate_lead_delegation_and_synthesis(tmp_path: Path)
                             },
                         ],
                     ),
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": "ws-task-2",
+                                "name": "update_task_list",
+                                "args": {
+                                    "tasks": [
+                                        {"id": "w1", "title": "并行委派业务与技术专员", "status": "completed"},
+                                        {"id": "w2", "title": "整合结论并输出发布建议", "status": "in_progress"},
+                                    ]
+                                },
+                            }
+                        ],
+                    ),
                     AIMessage(content="发布结论：业务功能验收通过且无高危技术风险，建议按期发布。"),
                 ]
             )

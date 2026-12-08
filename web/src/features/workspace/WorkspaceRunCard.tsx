@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Alert, Button, Spin, Tag } from "antd";
 import { Bot, Square } from "lucide-react";
-import { emptyProcess, processAnswer, type ProcessState } from "@/lib/ag-ui";
+import { emptyProcess, pickLatestTaskList, processAnswer, type ProcessState } from "@/lib/ag-ui";
 import { cancelRun, getRunMessages, resolveWorkspaceRunInterrupt, type RunMessage, type SessionRun } from "@/lib/api";
 import { modelAccessFailures } from "@/lib/model-failures";
 import { terminalRunStates } from "@/lib/run-diagnostics";
@@ -131,7 +131,7 @@ export default function WorkspaceRunCard({
   const userMsg = messages.find(item => item.role === "user");
   const reply = messages.find(item => item.role === "assistant");
   const activeProcess = process
-    ? { ...process, taskList: process.taskList ?? run?.task_list ?? undefined }
+    ? { ...process, taskList: pickLatestTaskList(process.taskList, run?.task_list) }
     : emptyProcess();
   const isDelegationWait =
     currentState === "interrupted" &&

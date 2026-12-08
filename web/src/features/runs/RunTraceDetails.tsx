@@ -4,10 +4,11 @@ import { ApiError, getRunInterrupt, getRunMessages, request, type RunInterrupt, 
 import { elapsedLabel } from "@/lib/chat-format";
 import { MessageContent } from "@/components/MessageContent";
 import MessageFiles from "@/components/MessageFiles";
+import RunActivity from "@/components/RunActivity";
 import RunCalls from "@/components/RunCalls";
 import RunMetrics from "@/components/RunMetrics";
-import RunTaskList from "@/components/RunTaskList";
 import RunToolResults from "@/components/RunToolResults";
+import { emptyProcess } from "@/lib/ag-ui";
 import { useResourceQuery } from "@/hooks/useResourceQuery";
 import { callLabels, traceTime, type TraceNode } from "./run-view";
 
@@ -122,7 +123,25 @@ export default function RunTraceDetails({ node, run, active }: {
     {node.detail && <code className="trace-id">{node.detail}</code>}
     {node.type === "run" && <>
       <RunMetrics run={run} active={active} />
-      {run.task_list?.items?.length ? <RunTaskList taskList={run.task_list} active={active} defaultExpanded /> : null}
+      {run.task_list?.items?.length ? (
+        <RunActivity
+          state={{
+            ...emptyProcess(),
+            status: active
+              ? "running"
+              : run.state === "failed" || run.state === "timed_out"
+                ? "failed"
+                : run.state === "cancelled"
+                  ? "cancelled"
+                  : run.state === "interrupted"
+                    ? "interrupted"
+                    : "succeeded",
+            taskList: run.task_list,
+          }}
+          active={active}
+          defaultExpanded
+        />
+      ) : null}
       <dl className="trace-detail-fields">
         {run.agent_builtin_capabilities?.length ? <><dt>内置能力</dt><dd>{run.agent_builtin_capabilities.map(item => item === "code_execution" ? "代码执行（execute_python）" : item).join("、")}</dd></> : null}
         {run.max_model_calls != null && <><dt>模型调用上限</dt><dd>{run.max_model_calls}</dd></>}

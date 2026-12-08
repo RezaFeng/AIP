@@ -78,13 +78,12 @@ class RunOut(BaseModel):
 
 
 class RunCallOut(BaseModel):
-    """公开调用名称、类型、状态与耗时，不含参数、正文或内部执行数据。"""
-
     call_id: str = Field(description="本轮调用关联 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     kind: RunCallKind = Field(description="调用类型", examples=["skill"])
     name: str = Field(description="公开调用名称", examples=["travel-policy@v1"])
     status: RunCallStatus = Field(description="单次调用状态，不等同于整轮运行状态", examples=["succeeded"])
     sequence: int = Field(description="本次调用首次公开事件的序号", examples=[3])
+    task_id: str | None = Field(default=None, min_length=1, max_length=32, description="所属任务步骤 ID", examples=["step-1"])
     started_at: datetime | None = Field(default=None, description="收到调用开始事件的时间，未知时为空", examples=["2026-11-11T21:00:00"])
     finished_at: datetime | None = Field(default=None, description="收到调用完成或失败事件的时间，未知时为空", examples=["2026-11-11T21:00:01"])
     elapsed_ms: int | None = Field(default=None, ge=0, description="调用开始至完成或失败的毫秒数；缺少任一事件时为空", examples=[1000])
