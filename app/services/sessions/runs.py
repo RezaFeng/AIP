@@ -405,6 +405,7 @@ async def build_run_stream(
         encoder = EventEncoder()
         cursor = projection.source_sequence
         pending_frames = initial_frames
+        seen_live = dict(live_seen)
         live_deltas: list[dict] = []
         last_activity = last_heartbeat = last_pg_poll_at = time.monotonic()
         last_auth_at = 0.0
@@ -435,11 +436,11 @@ async def build_run_stream(
                         if not isinstance(msg_key, str) or not msg_key or chunk_index < 0:
                             continue
                         seen_key = (anchor, msg_key)
-                        expected = live_seen.get(seen_key, 0)
+                        expected = seen_live.get(seen_key, 0)
                         if chunk_index < expected:
                             continue
                         frames = projection.feed_live_delta(entry)
-                        live_seen[seen_key] = chunk_index + 1
+                        seen_live[seen_key] = chunk_index + 1
                         if frames:
                             had_activity = True
                             outgoing.extend(("protocol", frame) for frame in frames if frame["sequence"] > after)
@@ -488,11 +489,11 @@ async def build_run_stream(
                                 anchor = details.get("anchor_seq")
                                 msg_key = details.get("message_key")
                                 if isinstance(anchor, int) and isinstance(msg_key, str) and msg_key:
-                                    seen_total = live_seen.get((anchor, msg_key), 0)
+                                    seen_total = seen_live.get((anchor, msg_key), 0)
                                     chunk_start = int(details.get("chunk_start", 0))
                                     skip_chunks = max(0, seen_total - chunk_start)
                             elif event.event_type in (RunEventType.MODEL_STARTED, RunEventType.MODEL_FINISHED):
-                                live_seen = {key: val for key, val in live_seen.items() if key[0] >= cursor}
+                                seen_live = {key: val for key, val in seen_live.items() if key[0] >= cursor}
                             outgoing.extend(("protocol", frame) for frame in projection.feed(event, skip_chunks=skip_chunks) if frame["sequence"] > after)
                         if len(events) < 100:
                             break
