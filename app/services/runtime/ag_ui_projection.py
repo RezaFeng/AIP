@@ -1,37 +1,49 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-11-17 10:05:22
-# @Author  : yangyuexiong
-# @File    : ag_ui_projection.py
-
-"""从唯一的持久化领域事件源确定性投影 AG-UI 1.0；连接不拥有执行生命周期。"""
-
-from datetime import timezone, timedelta
+from datetime import datetime, timedelta, timezone
 import json
 from uuid import NAMESPACE_URL, uuid5
 
-from ag_ui.core import Event
+from ag_ui.core import Event, Message
 from pydantic import TypeAdapter
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.run import RunCallFailure, RunCallKind, RunEventType, RunState
-from app.services.runtime.interrupts import project_interrupt_event
-from app.models.run import AgentRun
-from app.models.run import AgentRunEvent
+from app.models.run import AgentRun, AgentRunEvent, AgentRunPublicHistory
 from app.schemas.task_list import TASK_LIST_TOOL_NAME, reconcile_task_list_for_terminal_state
-from app.services.runtime.call_failures import call_failure_message
-from app.services.runtime.hooks import register_delivery_message_id_resolver
-from app.services.runtime.manager import get_event_seq
 from app.services.providers.model_availability import MODEL_AVAILABILITY_MESSAGES
+from app.services.runtime.call_failures import call_failure_message
+from app.services.runtime.event_stream import read_uncommitted_live_deltas
+from app.services.runtime.hooks import (
+    register_delivery_message_id_resolver,
+    register_run_state_listener,
+)
+from app.services.runtime.interrupts import project_interrupt_event
+from app.services.runtime.manager import TERMINAL_STATES, get_event_seq
 
 EVENT_ADAPTER = TypeAdapter(Event)
+MESSAGE_ADAPTER = TypeAdapter(Message)
+PUBLIC_HISTORY_PROJECTION_VERSION = 2
+
+
+def _slice_delta_chunks(content: str, details: dict) -> list[str]:
+    lengths = details.get("chunk_lengths")
+    if not isinstance(lengths, list) or not lengths:
+        return [content]
+    slices: list[str] = []
+    offset = 0
+    for item in lengths:
+        if type(item) is not int or item <= 0:
+            return [content]
+        slices.append(content[offset : offset + item])
+        offset += item
+    if offset != len(content):
+        return [content]
+    return slices
 
 
 class RunProjection:
-    """以有序事件驱动公开协议状态；重建与在线增量得到相同 ID、时间和线序号。"""
-
     def __init__(self, run: AgentRun, *, first_run_id: str | None = None) -> None:
-        """只读取不可变运行身份；协议 attempt 与业务运行及检查点线程分别标识。"""
         self.business_id = run.id
         self.thread_id = run.session_id or run.id
         self.first_run_id = first_run_id or run.ag_ui_run_id or run.id
@@ -53,11 +65,9 @@ class RunProjection:
         self.output: list[dict] = []
 
     def identity(self, name: str) -> str:
-        """由运行与语义身份生成可重复的公开 ID。"""
         return str(uuid5(NAMESPACE_URL, f"y-point:ag-ui:1:{self.business_id}:{name}"))
 
     def emit(self, event_type: str, **fields) -> None:
-        """使用锁定的官方 SDK 校验并编码封闭事件结构。"""
         event = EVENT_ADAPTER.validate_python(
             {
                 "type": event_type,
@@ -74,7 +84,6 @@ class RunProjection:
         )
 
     def start(self, protocol_run_id: str | None = None) -> None:
-        """开启首轮或审批后的新协议运行，不把审批续跑标记为子 Agent。"""
         if self.open:
             return
         self.run_id = protocol_run_id or (self.first_run_id if not self.started else self.identity(f"attempt:{self.attempt}"))
@@ -94,7 +103,6 @@ class RunProjection:
         )
 
     def close_messages(self) -> None:
-        """闭合当前公开思考与正文消息，但不推断工具执行已成功。"""
         if self.reasoning_id:
             self.emit("REASONING_MESSAGE_END", messageId=self.reasoning_id)
             self.emit("REASONING_END", messageId=self.reasoning_id)
@@ -114,7 +122,6 @@ class RunProjection:
         call_kind: str | None = None,
         display_name: str | None = None,
     ) -> None:
-        """公开固定白名单摘要；不向浏览器复制工具原始参数、返回值或 Skill 正文。"""
         kind = "skill" if name.startswith("skill:") else "knowledge" if "knowledge" in name else "mcp" if "mcp" in name else "tool"
         previous = self.tools.get(call_id, {})
         kind = call_kind or previous.get("kind") or kind
@@ -142,7 +149,6 @@ class RunProjection:
         self.emit("ACTIVITY_SNAPSHOT", messageId=self.identity(f"activity:{call_id}"), activityType="y-point.call", content=content)
 
     def _emit_task_list(self, snapshot: dict) -> None:
-        """在同一 messageId 上覆盖发布最新任务进度快照。"""
         self.task_list = snapshot
         self.emit(
             "ACTIVITY_SNAPSHOT",
@@ -152,13 +158,11 @@ class RunProjection:
         )
 
     def _reconcile_task_list(self, terminal_state: RunState) -> None:
-        """在协议运行结束前按终态收敛残留的进行中任务项。"""
         reconciled, changed = reconcile_task_list_for_terminal_state(self.task_list, terminal_state)
         if changed and reconciled is not None:
             self._emit_task_list(reconciled)
 
     def finish(self, outcome: dict) -> None:
-        """结束协议运行，保留未完成工具为中断或结果未确认。"""
         self.close_messages()
         for call_id, tool in list(self.tools.items()):
             if tool["status"] == "running":
@@ -179,8 +183,56 @@ class RunProjection:
         self.emit("RUN_FINISHED", threadId=self.thread_id, runId=self.run_id, outcome=outcome)
         self.open = False
 
-    def feed(self, source: AgentRunEvent) -> list[dict]:
-        """投影单个持久化事件，返回本次产生的完整协议帧。"""
+    def _emit_reasoning_chunks(self, chunks: list[str], *, message_id: str, skip_chunks: int = 0) -> None:
+        if skip_chunks >= len(chunks):
+            return
+        if not self.reasoning_id or self.reasoning_id != message_id:
+            if self.reasoning_id:
+                self.emit("REASONING_MESSAGE_END", messageId=self.reasoning_id)
+                self.emit("REASONING_END", messageId=self.reasoning_id)
+            self.reasoning_id = message_id
+            self.emit("REASONING_START", messageId=self.reasoning_id)
+            self.emit("REASONING_MESSAGE_START", messageId=self.reasoning_id, role="reasoning")
+        for chunk in chunks[skip_chunks:]:
+            self.emit("REASONING_MESSAGE_CONTENT", messageId=self.reasoning_id, delta=chunk)
+
+    def _emit_text_chunks(self, chunks: list[str], *, message_id: str, skip_chunks: int = 0) -> None:
+        if skip_chunks >= len(chunks):
+            return
+        if not self.text_id or self.text_id != message_id:
+            if self.text_id:
+                self.emit("TEXT_MESSAGE_END", messageId=self.text_id)
+            self.text_id = message_id
+            self.last_text_id = self.text_id
+            if skip_chunks == 0:
+                self.last_text = ""
+            self.emit("TEXT_MESSAGE_START", messageId=self.text_id, role="assistant")
+        for chunk in chunks[skip_chunks:]:
+            self.last_text += chunk
+            self.emit("TEXT_MESSAGE_CONTENT", messageId=self.text_id, delta=chunk)
+
+    def feed_live_delta(self, entry: dict) -> list[dict]:
+        self.output = []
+        if not self.open:
+            return []
+        content = entry.get("content")
+        if not isinstance(content, str) or not content:
+            return []
+        ts_ms = entry.get("timestamp_ms")
+        if isinstance(ts_ms, int) and ts_ms > 0:
+            self.timestamp = ts_ms
+        kind = entry.get("event_type")
+        msg_key = entry.get("message_key")
+        if not isinstance(msg_key, str) or not msg_key:
+            return []
+        message_id = self.identity(msg_key)
+        if kind == RunEventType.REASONING_DELTA:
+            self._emit_reasoning_chunks([content], message_id=message_id, skip_chunks=0)
+        elif kind == RunEventType.TEXT_DELTA:
+            self._emit_text_chunks([content], message_id=message_id, skip_chunks=0)
+        return self.output
+
+    def feed(self, source: AgentRunEvent, *, skip_chunks: int = 0) -> list[dict]:
         self.output = []
         self.source_sequence = source.sequence
         self.timestamp = int(source.create_time.replace(tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000)
@@ -225,7 +277,6 @@ class RunProjection:
                 self._reconcile_task_list(RunState(source.state))
                 self.emit("RUN_ERROR", message=MODEL_AVAILABILITY_MESSAGES.get(source.failure_code, "本轮运行未完成"), code=source.failure_code or source.state)
                 self.open = False
-            # completed 的状态事件先于模型产物提交，交付屏障才是真正的成功终点。
             return self.output
         if not self.open:
             return []
@@ -247,19 +298,23 @@ class RunProjection:
         elif kind == RunEventType.MODEL_FINISHED:
             self.close_messages()
         elif kind == RunEventType.REASONING_DELTA and source.content:
-            if not self.reasoning_id:
-                self.reasoning_id = self.identity(f"reasoning:{self.attempt}:{self.segment}:{source.sequence}")
-                self.emit("REASONING_START", messageId=self.reasoning_id)
-                self.emit("REASONING_MESSAGE_START", messageId=self.reasoning_id, role="reasoning")
-            self.emit("REASONING_MESSAGE_CONTENT", messageId=self.reasoning_id, delta=source.content)
+            msg_key = details.get("message_key")
+            message_id = (
+                self.identity(msg_key)
+                if isinstance(msg_key, str) and msg_key
+                else (self.reasoning_id or self.identity(f"reasoning:{self.attempt}:{self.segment}:{source.sequence}"))
+            )
+            chunks = _slice_delta_chunks(source.content, details)
+            self._emit_reasoning_chunks(chunks, message_id=message_id, skip_chunks=skip_chunks)
         elif kind == RunEventType.TEXT_DELTA and source.content:
-            if not self.text_id:
-                self.text_id = self.identity(f"text:{self.attempt}:{self.segment}:{source.sequence}")
-                self.last_text_id = self.text_id
-                self.last_text = ""
-                self.emit("TEXT_MESSAGE_START", messageId=self.text_id, role="assistant")
-            self.last_text += source.content
-            self.emit("TEXT_MESSAGE_CONTENT", messageId=self.text_id, delta=source.content)
+            msg_key = details.get("message_key")
+            message_id = (
+                self.identity(msg_key)
+                if isinstance(msg_key, str) and msg_key
+                else (self.text_id or self.identity(f"text:{self.attempt}:{self.segment}:{source.sequence}"))
+            )
+            chunks = _slice_delta_chunks(source.content, details)
+            self._emit_text_chunks(chunks, message_id=message_id, skip_chunks=skip_chunks)
         elif kind == RunEventType.TOOL_STARTED:
             self.close_messages()
             call_id = source.tool_call_id
@@ -352,7 +407,6 @@ class RunProjection:
 
 
 async def load_projection(db: AsyncSession, run: AgentRun, *, first_run_id: str | None = None, through: int | None = None) -> tuple[RunProjection, list[dict]]:
-    """固定源事件上界重建投影；线游标只属于版本化的 Y-Point 恢复扩展。"""
     projection = RunProjection(run, first_run_id=first_run_id)
     high_water = await get_event_seq(db, run.id) if through is None else through
     events = await db.scalars(
@@ -366,11 +420,35 @@ async def load_projection(db: AsyncSession, run: AgentRun, *, first_run_id: str 
     return projection, frames
 
 
-def projection_messages(frames: list[dict]) -> list[dict]:
-    """聚合标准协议产生的全部公开消息，供通用客户端提交完整历史而非只提交最后一问。"""
-    from ag_ui.core import Message
+async def replay_live_deltas_into_projection(
+    projection: RunProjection,
+    run_id: str,
+    *,
+    redis_enabled: bool = False,
+) -> tuple[list[dict], dict[tuple[int, str], int], str]:
+    deltas, tail_id = await read_uncommitted_live_deltas(
+        run_id,
+        anchor_seq=projection.source_sequence,
+        redis_enabled=redis_enabled,
+    )
+    frames: list[dict] = []
+    live_seen: dict[tuple[int, str], int] = {}
+    for entry in deltas:
+        anchor = int(entry.get("anchor_seq", -1))
+        msg_key = entry.get("message_key")
+        chunk_index = int(entry.get("chunk_index", -1))
+        if not isinstance(msg_key, str) or not msg_key or chunk_index < 0:
+            continue
+        seen_key = (anchor, msg_key)
+        expected = live_seen.get(seen_key, 0)
+        if chunk_index < expected:
+            continue
+        frames.extend(projection.feed_live_delta(entry))
+        live_seen[seen_key] = chunk_index + 1
+    return frames, live_seen, tail_id
 
-    message_adapter = TypeAdapter(Message)
+
+def projection_messages(frames: list[dict]) -> list[dict]:
     messages: dict[str, dict] = {}
     calls: dict[str, dict] = {}
     for frame in frames:
@@ -412,7 +490,40 @@ def projection_messages(frames: list[dict]) -> list[dict]:
                 "activityType": event["activityType"],
                 "content": event["content"],
             }
-    return [message_adapter.validate_python(message).model_dump(mode="json", by_alias=True, exclude_none=True) for message in messages.values()]
+    return [MESSAGE_ADAPTER.validate_python(message).model_dump(mode="json", by_alias=True, exclude_none=True) for message in messages.values()]
+
+
+async def cache_public_history_messages(db: AsyncSession, run: AgentRun, event_seq: int, messages: list[dict]) -> None:
+    values = {
+        "event_seq": event_seq,
+        "projection_version": PUBLIC_HISTORY_PROJECTION_VERSION,
+        "messages": messages,
+    }
+    condition = AgentRunPublicHistory.run_id == run.id
+    writable = or_(
+        AgentRunPublicHistory.event_seq <= event_seq,
+        AgentRunPublicHistory.projection_version != PUBLIC_HISTORY_PROJECTION_VERSION,
+    )
+    result = await db.execute(update(AgentRunPublicHistory).where(condition, writable).values(**values).execution_options(synchronize_session=False))
+    if result.rowcount:
+        return
+    if await db.scalar(select(AgentRunPublicHistory.run_id).where(condition)) is not None:
+        return
+    try:
+        async with db.begin_nested():
+            db.add(AgentRunPublicHistory(run_id=run.id, **values))
+            await db.flush()
+    except IntegrityError:
+        await db.execute(update(AgentRunPublicHistory).where(condition, writable).values(**values).execution_options(synchronize_session=False))
+
+
+async def cache_terminal_run_public_history(db: AsyncSession, run: AgentRun, state: str, _now: datetime) -> None:
+    if state not in TERMINAL_STATES:
+        return
+    event_seq = await get_event_seq(db, run.id)
+    _, frames = await load_projection(db, run, through=event_seq)
+    messages = projection_messages(frames)
+    await cache_public_history_messages(db, run, event_seq, messages)
 
 
 async def resolve_ag_ui_delivery_message_id(db: AsyncSession, run: AgentRun, final_text: str | None) -> str | None:
@@ -421,5 +532,5 @@ async def resolve_ag_ui_delivery_message_id(db: AsyncSession, run: AgentRun, fin
 
 
 def register_ag_ui_delivery_hook() -> None:
-    """将 AG-UI 交付消息标识解析器注册到 Run 核心生命周期钩子。"""
     register_delivery_message_id_resolver(resolve_ag_ui_delivery_message_id)
+    register_run_state_listener("ag_ui_public_history_cache", cache_terminal_run_public_history)

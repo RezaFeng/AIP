@@ -1,54 +1,20 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-11-24 23:27:00
-# @Author  : yangyuexiong
-# @File    : ag_ui_history.py
-
-"""公开历史读取、终态投影缓存和消息身份检查；调用者先检查会话授权。"""
-
 from uuid import UUID
 
-from sqlalchemy import String, cast, func, or_, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import String, cast, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.common import MessageRole
 from app.core.enums.run import AgUiConflictReason, SessionSubmissionReason
-from app.models.run import AgentRun
-from app.models.run import AgentRunEventSequence
-from app.models.run import AgentRunMessage
-from app.models.run import AgentRunPublicHistory
-from app.services.runtime.ag_ui_projection import load_projection, projection_messages
+from app.models.run import AgentRun, AgentRunEventSequence, AgentRunMessage, AgentRunPublicHistory
+from app.services.runtime.ag_ui_projection import (
+    PUBLIC_HISTORY_PROJECTION_VERSION,
+    cache_public_history_messages,
+    load_projection,
+    projection_messages,
+)
 from app.services.runtime.manager import TERMINAL_STATES
 from app.services.sessions.models import inherited_messages
-
-# 修改投影消息的身份、结构或内容时递增，避免复用旧实现的派生结果。
-PUBLIC_HISTORY_PROJECTION_VERSION = 2
-
-
-async def _cache_messages(db: AsyncSession, run: AgentRun, event_seq: int, messages: list[dict]) -> None:
-    """同事务写入可重建缓存；并发冷读取不因首次插入竞争失败。"""
-    values = {
-        "event_seq": event_seq,
-        "projection_version": PUBLIC_HISTORY_PROJECTION_VERSION,
-        "messages": messages,
-    }
-    condition = AgentRunPublicHistory.run_id == run.id
-    writable = or_(
-        AgentRunPublicHistory.event_seq <= event_seq,
-        AgentRunPublicHistory.projection_version != PUBLIC_HISTORY_PROJECTION_VERSION,
-    )
-    result = await db.execute(update(AgentRunPublicHistory).where(condition, writable).values(**values).execution_options(synchronize_session=False))
-    if result.rowcount:
-        return
-    if await db.scalar(select(AgentRunPublicHistory.run_id).where(condition)) is not None:
-        return
-    try:
-        async with db.begin_nested():
-            db.add(AgentRunPublicHistory(run_id=run.id, **values))
-            await db.flush()
-    except IntegrityError:
-        await db.execute(update(AgentRunPublicHistory).where(condition, writable).values(**values).execution_options(synchronize_session=False))
 
 
 async def public_history(
@@ -60,7 +26,6 @@ async def public_history(
     through_message_id: int | None = None,
     event_through: tuple[str, int] | None = None,
 ) -> list[dict]:
-    """批量读缓存，按固定上界投影失效或非终态 Run；不提交调用者事务。"""
     query = (
         select(AgentRunMessage, AgentRun, AgentRunEventSequence.latest_seq, AgentRunPublicHistory)
         .join(AgentRun, AgentRun.id == AgentRunMessage.run_id)
@@ -94,12 +59,11 @@ async def public_history(
         messages = projection_messages(frames)
         history.extend(messages)
         if run.state in TERMINAL_STATES and through == run_seq:
-            await _cache_messages(db, run, run_seq, messages)
+            await cache_public_history_messages(db, run, run_seq, messages)
     return history
 
 
 async def public_message_id_exists(db: AsyncSession, session_id: str, owner_id: int, message_id: str) -> bool:
-    """普通用户 ID 不重放事件；UUID5 候选兼容检查服务器确定性投影 ID。"""
     query = (
         select(AgentRunMessage.id)
         .join(AgentRun, AgentRun.id == AgentRunMessage.run_id)
@@ -113,7 +77,6 @@ async def public_message_id_exists(db: AsyncSession, session_id: str, owner_id: 
         return True
     if any(item["id"] == message_id for item in await inherited_messages(db, session_id, owner_id)):
         return True
-    # RunProjection.identity 只生成规范 UUID5；其他 ID 不可能与派生消息冲突。
     try:
         identifier = UUID(message_id)
     except ValueError:
@@ -124,7 +87,6 @@ async def public_message_id_exists(db: AsyncSession, session_id: str, owner_id: 
 
 
 def protocol_conflict(message: str, *, reason: AgUiConflictReason | SessionSubmissionReason = AgUiConflictReason.PROTOCOL_INPUT) -> CustomException:
-    """在 SSE 开始前返回稳定原因码，客户端无需匹配文案。"""
     return CustomException(
         status_code=409,
         custom_code=10005,

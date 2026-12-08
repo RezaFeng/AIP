@@ -246,8 +246,8 @@ async def _stream_model_text(
     publish_text: bool = True,
     check_skill_reports: bool = False,
     publish_reasoning: bool = True,
-    flush_interval_ms: int = 150,
-    flush_max_chars: int = 2048,
+    flush_interval_ms: int = 50,
+    flush_max_chars: int = 1024,
     redis_enabled: bool = False,
 ) -> None:
     async def _suppress_skill_report_text(db: AsyncSession) -> bool:
@@ -272,7 +272,7 @@ async def _stream_model_text(
             timeout = buffer.time_until_flush()
             done, _ = await asyncio.wait({next_task}, timeout=timeout)
             if not done:
-                await buffer.flush()
+                await buffer.flush_live()
                 continue
             try:
                 mode, payload = next_task.result()
@@ -281,10 +281,7 @@ async def _stream_model_text(
                 break
             next_task = None
             if mode == "updates" and isinstance(payload, dict) and "model" in payload and segment_id is not None:
-                await buffer.flush()
-                async with sessions.begin() as db:
-                    event = await append_model_boundary(db, run_id, lease_token, segment_id, finished=True)
-                await notify_run_event(run_id, event.sequence, redis_enabled=redis_enabled)
+                await buffer.commit_segment(finish_segment_id=segment_id)
                 segment_id = None
             if mode != "messages":
                 continue
@@ -295,10 +292,11 @@ async def _stream_model_text(
             content = str(message.text) if publish_text else ""
             identity = str(message.id or f"step:{metadata.get('langgraph_step', 0)}")
             if segment_id != identity:
-                await buffer.flush()
+                await buffer.commit_segment()
                 async with sessions.begin() as db:
                     event = await append_model_boundary(db, run_id, lease_token, identity)
                 await notify_run_event(run_id, event.sequence, redis_enabled=redis_enabled)
+                buffer.start_segment(identity, anchor_seq=event.sequence)
                 segment_id = identity
             if reasoning:
                 await buffer.add_reasoning(reasoning)
@@ -317,7 +315,7 @@ async def _stream_model_text(
             with suppress(Exception):
                 await aclose()
         with suppress(RunConflictError):
-            await buffer.flush()
+            await buffer.commit_segment(allow_cancel_requested=True)
 
 
 async def _watch_run(
@@ -423,7 +421,7 @@ async def _finish_interrupted(
             except RunConflictError:
                 continue
         if interrupted_result is not None:
-            await notify_run_event(run_id, redis_enabled=redis_enabled)
+            await notify_run_event(run_id, terminal=True, redis_enabled=redis_enabled)
             return interrupted_result
     async with sessions() as db:
         latest = await db.get(AgentRun, run_id)
@@ -484,7 +482,7 @@ async def _handle_execution_exception(ctx: RunExecutionContext, exc: BaseExcepti
                 _record_runtime_call(db, run, ctx.catalog_model, ctx.started, failure="cancelled")
             else:
                 return run
-        await notify_run_event(ctx.run_id, redis_enabled=ctx.settings.run.redis_enabled)
+        await notify_run_event(ctx.run_id, terminal=True, redis_enabled=ctx.settings.run.redis_enabled)
         return cancelled_result
     for policy in EXECUTION_EXCEPTION_POLICIES:
         if isinstance(exc, policy.exc_type):
@@ -1307,7 +1305,7 @@ async def finalize_run(
                     artifact_settings=ctx.settings.artifact,
                 )
                 _record_runtime_call(db, ctx.run, ctx.catalog_model, ctx.started, failure=None, messages=outcome.new_messages)
-    await notify_run_event(ctx.run_id, redis_enabled=ctx.settings.run.redis_enabled)
+    await notify_run_event(ctx.run_id, terminal=True, redis_enabled=ctx.settings.run.redis_enabled)
     assert final_result is not None
     return final_result
 

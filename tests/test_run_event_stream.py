@@ -1,12 +1,9 @@
-# -*- coding: utf-8 -*-
-"""验证流式分片合并、模板报告降频核对、Redis Pub/Sub 唤醒与 085 迁移。"""
-
 import asyncio
 import os
+from pathlib import Path
 import sqlite3
 import subprocess
 import sys
-from pathlib import Path
 
 from langchain_core.messages import AIMessageChunk
 import pytest
@@ -16,20 +13,40 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums.run import RunEventType
 from app.db.session import check_mapped_schema
-from app.models.run import AgentRunEvent
-from app.models.run import AgentRunEventSequence
 from app.models.base import Base
+from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, AgentRunPublicHistory
+from app.services.runtime.ag_ui_projection import (
+    PUBLIC_HISTORY_PROJECTION_VERSION,
+    RunProjection,
+    load_projection,
+    register_ag_ui_delivery_hook,
+    replay_live_deltas_into_projection,
+)
 import app.services.runtime.event_stream as stream_module
-from app.services.runtime.event_stream import RunEventBuffer, RunEventSubscription, notify_run_event, run_event_channel
+from app.services.runtime.event_stream import (
+    LiveStreamSubscription,
+    RunEventBuffer,
+    RunEventSubscription,
+    notify_run_event,
+    read_uncommitted_live_deltas,
+    run_event_channel,
+    run_stream_key,
+)
 from app.services.runtime.executor import _stream_model_text
-from app.services.runtime.manager import claim_run, complete_run, create_run, get_event_seq, replay_events
+from app.services.runtime.manager import (
+    claim_run,
+    complete_run,
+    create_run,
+    get_event_seq,
+    replay_events,
+    request_cancel,
+)
 
 
 def test_stream_buffer_coalesces_deltas_and_bounds_chunks(tmp_path: Path) -> None:
-    """相邻同类型文本与思考分片在窗口内合并批量落库，且超长内容自动按 2048 切分。"""
+    register_ag_ui_delivery_hook()
 
     async def exercise() -> None:
-        """在隔离库中运行分片合并与长文本切分场景。"""
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'coalesce.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         try:
@@ -42,10 +59,7 @@ def test_stream_buffer_coalesces_deltas_and_bounds_chunks(tmp_path: Path) -> Non
             long_tail = "长" * 2600
 
             class Runtime:
-                """模拟高频吐出大量小分片并切入长正文的运行时。"""
-
                 async def events(self, invocation):
-                    """交替吐出思考、高频短正文和超长正文分片。"""
                     for index in range(25):
                         yield (
                             "messages",
@@ -93,24 +107,26 @@ def test_stream_buffer_coalesces_deltas_and_bounds_chunks(tmp_path: Path) -> Non
                 events = await replay_events(db, run.id, 1, limit=200)
                 text_events = [item for item in events if item.event_type == RunEventType.TEXT_DELTA]
                 reasoning_events = [item for item in events if item.event_type == RunEventType.REASONING_DELTA]
-                assert len(text_events) < 10
-                assert len(reasoning_events) < 10
+                assert len(text_events) <= 3
+                assert len(reasoning_events) == 1
                 assert all(len(item.content or "") <= 2048 for item in text_events + reasoning_events)
                 assert "".join(item.content or "" for item in text_events) == "".join(f"c{i}," for i in range(25)) + long_tail
                 assert "".join(item.content or "" for item in reasoning_events) == "".join(f"r{i};" for i in range(25))
                 assert [item.sequence for item in events] == list(range(1, len(events) + 1))
                 assert await get_event_seq(db, run.id) == len(events)
+                cached = await db.get(AgentRunPublicHistory, run.id)
+                assert cached is not None
+                assert cached.event_seq == len(events)
+                assert cached.projection_version == PUBLIC_HISTORY_PROJECTION_VERSION
+                assert any(msg.get("role") == "assistant" and long_tail in (msg.get("content") or "") for msg in cached.messages)
         finally:
             await engine.dispose()
 
     asyncio.run(exercise())
 
 
-def test_stream_buffer_flushes_on_interval_and_cancellation(tmp_path: Path) -> None:
-    """时间窗口到期会在等待下一分片时主动刷盘，取消前已产生片段不丢失。"""
-
+def test_stream_buffer_flushes_live_without_pg_writes_and_persists_on_cancel(tmp_path: Path) -> None:
     async def exercise() -> None:
-        """测试定时自动刷盘与任务取消时的兜底刷盘。"""
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'interval-cancel.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         try:
@@ -123,10 +139,7 @@ def test_stream_buffer_flushes_on_interval_and_cancellation(tmp_path: Path) -> N
             second_emitted = asyncio.Event()
 
             class SlowRuntime:
-                """控制分片间隔以验证等待期主动刷盘与取消兜底。"""
-
                 async def events(self, invocation):
-                    """先发第一片，等待 150ms 后发第二片，再阻塞直到取消。"""
                     yield ("messages", (AIMessageChunk(id="m1", content="第一段"), {"langgraph_node": "model"}))
                     await asyncio.sleep(0.15)
                     yield ("messages", (AIMessageChunk(id="m1", content="第二段"), {"langgraph_node": "model"}))
@@ -146,13 +159,15 @@ def test_stream_buffer_flushes_on_interval_and_cancellation(tmp_path: Path) -> N
             )
             await asyncio.sleep(0.1)
             async with sessions() as db:
-                early = [
-                    item.content
-                    for item in await replay_events(db, run.id, 1, limit=50)
-                    if item.event_type == RunEventType.TEXT_DELTA
-                ]
-                assert "".join(early) == "第一段"
+                pg_events = await replay_events(db, run.id, 1, limit=50)
+                early_pg_text = [item for item in pg_events if item.event_type == RunEventType.TEXT_DELTA]
+                assert early_pg_text == []
+                anchor_seq = pg_events[-1].sequence
+                live_deltas, _ = await read_uncommitted_live_deltas(run.id, anchor_seq=anchor_seq, redis_enabled=False)
+                assert "".join(item["content"] for item in live_deltas) == "第一段"
             await second_emitted.wait()
+            async with sessions.begin() as db:
+                await request_cancel(db, run.id, 1)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
@@ -169,18 +184,100 @@ def test_stream_buffer_flushes_on_interval_and_cancellation(tmp_path: Path) -> N
     asyncio.run(exercise())
 
 
+def test_live_delta_to_pg_commit_projection_parity(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'parity.db'}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+            async with sessions.begin() as db:
+                run = await create_run(db, 1, input_text="parity")
+                token = (await claim_run(db, run.id)).lease_token
+
+            gate = asyncio.Event()
+            mid_ready = asyncio.Event()
+
+            class TwoChunkRuntime:
+                async def events(self, invocation):
+                    yield ("messages", (AIMessageChunk(id="seg-1", content="", additional_kwargs={"reasoning_content": "先思考"}), {"langgraph_node": "model"}))
+                    yield ("messages", (AIMessageChunk(id="seg-1", content="前半句"), {"langgraph_node": "model"}))
+                    await asyncio.sleep(0.06)
+                    mid_ready.set()
+                    await gate.wait()
+                    yield ("messages", (AIMessageChunk(id="seg-1", content="后半句"), {"langgraph_node": "model"}))
+                    yield ("updates", {"model": {}})
+
+            task = asyncio.create_task(
+                _stream_model_text(
+                    TwoChunkRuntime(),
+                    {},
+                    sessions,
+                    run.id,
+                    token,
+                    flush_interval_ms=20,
+                    flush_max_chars=2048,
+                )
+            )
+            await mid_ready.wait()
+
+            async with sessions() as db:
+                db_run = await db.get(AgentRun, run.id)
+                live_proj, live_frames = await load_projection(db, db_run)
+                mid_deltas, live_seen, tail_id = await replay_live_deltas_into_projection(live_proj, run.id, redis_enabled=False)
+                live_frames.extend(mid_deltas)
+                assert any(f["event"]["type"] == "TEXT_MESSAGE_CONTENT" and f["event"]["delta"] == "前半句" for f in live_frames)
+
+            async with LiveStreamSubscription({run_stream_key(run.id): tail_id}, redis_enabled=False) as sub:
+                gate.set()
+                await task
+                items = await sub.read(timeout=0.5)
+                for _, payload in items:
+                    if payload.get("kind") == "delta" and int(payload.get("anchor_seq", -1)) == live_proj.source_sequence:
+                        key = (int(payload["anchor_seq"]), str(payload["message_key"]))
+                        idx = int(payload["chunk_index"])
+                        if idx >= live_seen.get(key, 0):
+                            live_frames.extend(live_proj.feed_live_delta(payload))
+                            live_seen[key] = idx + 1
+
+            async with sessions.begin() as db:
+                await complete_run(db, run.id, token, checkpoint_id="cp-parity", final_text="前半句后半句")
+
+            async with sessions() as db:
+                db_run = await db.get(AgentRun, run.id)
+                tail_events = await replay_events(db, run.id, 1, after=live_proj.source_sequence)
+                for ev in tail_events:
+                    details = ev.details or {}
+                    skip = 0
+                    if ev.event_type in (RunEventType.TEXT_DELTA, RunEventType.REASONING_DELTA):
+                        anchor = details.get("anchor_seq")
+                        msg_key = details.get("message_key")
+                        if isinstance(anchor, int) and isinstance(msg_key, str):
+                            skip = max(0, live_seen.get((anchor, msg_key), 0) - int(details.get("chunk_start", 0)))
+                    live_frames.extend(live_proj.feed(ev, skip_chunks=skip))
+                _, cold_frames = await load_projection(db, db_run)
+
+            assert [f["sequence"] for f in live_frames] == list(range(1, len(live_frames) + 1))
+            assert [f["sequence"] for f in live_frames] == [f["sequence"] for f in cold_frames]
+            for live_f, cold_f in zip(live_frames, cold_frames, strict=True):
+                live_ev = {k: v for k, v in live_f["event"].items() if k != "timestamp"}
+                cold_ev = {k: v for k, v in cold_f["event"].items() if k != "timestamp"}
+                assert live_ev == cold_ev
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())
+
+
 def test_stream_buffer_caches_skill_report_suppression(tmp_path: Path) -> None:
-    """开启文本抑制检查时只在首次正文刷盘检查一次，命中后本轮流不再重复查库或发布正文。"""
     calls = 0
 
     async def check_suppress(_db) -> bool:
-        """统计查询次数并返回存在待交付模板。"""
         nonlocal calls
         calls += 1
         return True
 
     async def exercise() -> None:
-        """在开启模板检查的条件下连续写入多个思考和正文分片。"""
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'skill-report.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         try:
@@ -215,11 +312,7 @@ def test_stream_buffer_caches_skill_report_suppression(tmp_path: Path) -> None:
 
 
 def test_run_event_notifier_redis_pubsub_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    """启用 Redis 时通过频道发布与唤醒；禁用或异常时平滑降级不中断。"""
-
     class FakePubSub:
-        """内存队列实现的最小异步 Pub/Sub 替身。"""
-
         def __init__(self, broker: dict[str, list[asyncio.Queue]]) -> None:
             self._broker = broker
             self._channels: set[str] = set()
@@ -227,35 +320,61 @@ def test_run_event_notifier_redis_pubsub_and_fallback(monkeypatch: pytest.Monkey
             self.closed = False
 
         async def subscribe(self, channel: str) -> None:
-            """订阅目标频道。"""
             self._channels.add(channel)
             self._broker.setdefault(channel, []).append(self._queue)
 
         async def unsubscribe(self, channel: str) -> None:
-            """取消订阅目标频道。"""
             self._channels.discard(channel)
 
         async def get_message(self, *, ignore_subscribe_messages: bool = True, timeout: float = 0.0):
-            """在有限超时内读取下一条消息。"""
             try:
                 return await asyncio.wait_for(self._queue.get(), timeout=timeout)
             except TimeoutError:
                 return None
 
         async def aclose(self) -> None:
-            """关闭订阅连接。"""
             self.closed = True
 
     class FakeRedis:
-        """支持 publish 与 pubsub 的内存 Redis 替身。"""
-
         def __init__(self) -> None:
             self.broker: dict[str, list[asyncio.Queue]] = {}
             self.published: list[tuple[str, str]] = []
+            self.streams: dict[str, list[tuple[str, dict[str, str]]]] = {}
+            self.stream_seq = 0
             self.fail = False
 
+        async def xadd(self, key: str, fields: dict[str, str], **_kwargs) -> str:
+            if self.fail:
+                raise RedisError("broken")
+            self.stream_seq += 1
+            eid = f"{self.stream_seq}-0"
+            self.streams.setdefault(key, []).append((eid, dict(fields)))
+            return eid
+
+        async def expire(self, _key: str, _ttl: int) -> bool:
+            if self.fail:
+                raise RedisError("broken")
+            return True
+
+        async def xrange(self, key: str, _min: str = "-", _max: str = "+"):
+            if self.fail:
+                raise RedisError("broken")
+            return list(self.streams.get(key, []))
+
+        async def xread(self, streams: dict[str, str], count: int = 64, block: int = 100):
+            if self.fail:
+                raise RedisError("broken")
+            out = []
+            for key, after_id in streams.items():
+                after_seq = int(after_id.split("-", 1)[0]) if after_id and after_id[0].isdigit() else 0
+                matched = [(eid, f) for eid, f in self.streams.get(key, []) if int(eid.split("-", 1)[0]) > after_seq][:count]
+                if matched:
+                    out.append((key, matched))
+            if not out:
+                await asyncio.sleep(min(block / 1000.0, 0.02))
+            return out
+
         async def publish(self, channel: str, message: str) -> int:
-            """发布唤醒消息到内存频道。"""
             if self.fail:
                 raise RedisError("broken")
             self.published.append((channel, message))
@@ -265,13 +384,11 @@ def test_run_event_notifier_redis_pubsub_and_fallback(monkeypatch: pytest.Monkey
             return len(queues)
 
         def pubsub(self) -> FakePubSub:
-            """创建订阅句柄。"""
             if self.fail:
                 raise RedisError("broken")
             return FakePubSub(self.broker)
 
     async def exercise() -> None:
-        """分别验证关闭 Redis、正常 Pub/Sub 唤醒以及连接异常降级。"""
         await notify_run_event("run-off", 3, redis_enabled=False)
         async with RunEventSubscription("run-off", redis_enabled=False) as sub:
             woke = await sub.wait(timeout=0.03)
@@ -280,16 +397,20 @@ def test_run_event_notifier_redis_pubsub_and_fallback(monkeypatch: pytest.Monkey
         fake = FakeRedis()
 
         async def fake_pool() -> FakeRedis:
-            """返回内存 Redis 替身。"""
             return fake
 
         monkeypatch.setattr(stream_module, "get_redis_pool", fake_pool)
 
         async with RunEventSubscription("run-live", redis_enabled=True) as sub:
-            await notify_run_event("run-live", 5, redis_enabled=True)
-            assert fake.published == [(run_event_channel("run-live"), "5")]
-            woke = await sub.wait(timeout=1.0)
-            assert woke is True
+            async with LiveStreamSubscription({run_stream_key("run-live"): "0-0"}, redis_enabled=True) as live_sub:
+                await notify_run_event("run-live", 5, redis_enabled=True)
+                assert fake.published == [(run_event_channel("run-live"), "5")]
+                woke = await sub.wait(timeout=1.0)
+                assert woke is True
+                stream_items = await live_sub.read(timeout=1.0)
+                assert len(stream_items) == 1
+                assert stream_items[0][1]["kind"] == "pg"
+                assert stream_items[0][1]["sequence"] == 5
 
         fake.fail = True
         await notify_run_event("run-live", 6, redis_enabled=True)
@@ -300,17 +421,14 @@ def test_run_event_notifier_redis_pubsub_and_fallback(monkeypatch: pytest.Monkey
 
 
 def test_migration_085_run_event_sequence(tmp_path: Path) -> None:
-    """084 升级到 085 回填独立序列表并删除旧列，降级到 084 完整还原并支持重升。"""
     database = tmp_path / "migration-085.db"
     env = {**os.environ, "DB_BACKEND": "sqlite", "SQLITE_DATABASE": str(database)}
     root = Path(__file__).resolve().parents[1]
 
     def migrate(*args: str) -> None:
-        """在隔离库执行指定 Alembic 命令。"""
         subprocess.run([sys.executable, "-m", "alembic", *args], cwd=root, env=env, check=True, capture_output=True, text=True)
 
     async def verify_schema() -> None:
-        """核对 ORM 元数据与数据库结构一致且可读取事件序号。"""
         engine = create_async_engine(f"sqlite+aiosqlite:///{database}")
         try:
             async with engine.connect() as connection:
@@ -332,9 +450,7 @@ def test_migration_085_run_event_sequence(tmp_path: Path) -> None:
                 "VALUES (?, 1, ?, 'completed', 2, ?, 0, 60, 30, '2026-12-04 00:00:00', '2026-12-04 00:00:00', 1, 1, 0, 1)",
                 (run_id, f"thread-{run_id}", seq),
             )
-    migrate("upgrade", "head")
-    migrate("check")
-    asyncio.run(verify_schema())
+    migrate("upgrade", "085")
     with sqlite3.connect(database) as db:
         cols = [row[1] for row in db.execute("PRAGMA table_info(yp_agent_run)")]
         assert "event_seq" not in cols

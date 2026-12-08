@@ -1,6 +1,3 @@
-# -*- coding: utf-8 -*-
-"""会话 Run 创建、附件检查与幂等重试事务服务。"""
-
 import asyncio
 import json
 import time
@@ -14,29 +11,23 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
+from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability
-from app.core.enums.run import RunState, SessionModelReason, SessionSubmissionReason
-from app.core.enums.artifact import ArtifactOrigin, ArtifactState
+from app.core.enums.run import RunEventType, RunState, SessionModelReason, SessionSubmissionReason
 from app.core.security import utc_now
 from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings
-from app.models.auth import Admin
 from app.models.agent import AgentConfig
-from app.models.run import AgentMessageAttachment
-from app.models.run import AgentRun
-from app.models.run import AgentRunMessage
-from app.models.session import AgentSession
 from app.models.artifact import Artifact
-from app.models.auth import AuthSession
+from app.models.auth import Admin, AuthSession
 from app.models.base import shanghai_now
-from app.models.provider import ModelCatalog
-from app.models.provider import ProviderConnection
+from app.models.provider import ModelCatalog, ProviderConnection
+from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
+from app.models.session import AgentSession
 from app.schemas.agent_session import SessionMessageOut, SessionRunCreateIn
 from app.schemas.run import RunOut
-from app.services.runtime.ag_ui_projection import EVENT_ADAPTER, load_projection
 from app.services.agents.access import can_access_run_agent, can_use_agent
 from app.services.artifacts.attachment_text import CONTEXT_MEDIA_TYPES
-from app.services.knowledge.service import snapshot_run_knowledge
 from app.services.artifacts.message_attachments import (
     IMAGE_CONTEXT_MEDIA_TYPES,
     build_attachment_context,
@@ -44,12 +35,14 @@ from app.services.artifacts.message_attachments import (
     load_message_artifacts,
     load_message_attachments,
 )
+from app.services.knowledge.service import snapshot_run_knowledge
+from app.services.runtime.ag_ui_projection import EVENT_ADAPTER, load_projection, replay_live_deltas_into_projection
 from app.services.runtime.calls import load_run_calls
-from app.services.runtime.event_stream import RunEventSubscription
+from app.services.runtime.event_stream import LiveStreamSubscription, run_stream_key
 from app.services.runtime.manager import (
+    TERMINAL_STATES,
     RunConflictError,
     RunNotFoundError,
-    TERMINAL_STATES,
     create_run,
     get_event_seq,
     get_owned_run,
@@ -63,7 +56,6 @@ from app.services.workspace.handoff import can_read_workspace_sources, workspace
 
 
 async def get_usable_agent(db: AsyncSession, agent_id: int, owner_id: int) -> AgentConfig:
-    """所有者可读历史；指定用户仅在授权有效时使用共享 Agent。"""
     agent = await db.get(AgentConfig, agent_id)
     if agent is None or not await can_use_agent(db, agent_id, owner_id):
         raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
@@ -71,7 +63,6 @@ async def get_usable_agent(db: AsyncSession, agent_id: int, owner_id: int) -> Ag
 
 
 async def get_visible_session(db: AsyncSession, agent_id: int, session_id: str, owner_id: int) -> AgentSession:
-    """校验会话属于当前用户、路径中的 Agent 且未因工作区来源失效而隐藏。"""
     await get_usable_agent(db, agent_id, owner_id)
     session = await db.scalar(
         select(AgentSession).where(
@@ -92,7 +83,6 @@ async def get_visible_session(db: AsyncSession, agent_id: int, session_id: str, 
 
 
 async def matching_retry(db: AsyncSession, owner_id: int, session_id: str, body: SessionRunCreateIn) -> AgentRun | None:
-    """按用户提交键核对既有 Run，避免配置编辑影响相同请求的幂等重试。"""
     run = await db.scalar(select(AgentRun).where(AgentRun.owner_id == owner_id, AgentRun.request_key == body.request_key))
     if run is None:
         return None
@@ -129,7 +119,6 @@ async def matching_retry(db: AsyncSession, owner_id: int, session_id: str, body:
 
 
 async def uploaded_artifacts(db: AsyncSession, owner_id: int, artifact_ids: list[str]) -> list[Artifact]:
-    """提交前检查全部上传附件，避免混入其他用户或已失效文件。"""
     if len(set(artifact_ids)) != len(artifact_ids):
         raise CustomException(status_code=400, custom_code=10006, detail="附件 ID 不能重复")
     if not artifact_ids:
@@ -157,14 +146,12 @@ async def uploaded_artifacts(db: AsyncSession, owner_id: int, artifact_ids: list
 
 
 async def ensure_session_idle(db: AsyncSession, session: AgentSession) -> None:
-    """切换、归档或删除前拒绝仍有未结束 Run 的会话。"""
     active = await db.scalar(select(AgentRun.id).where(AgentRun.session_id == session.id, AgentRun.state.not_in(TERMINAL_STATES)).limit(1))
     if active is not None:
         raise session_model_conflict(SessionModelReason.BUSY, "会话仍有未结束的运行，请等待本轮结束后操作")
 
 
 async def save_run_attachments(db: AsyncSession, run_id: str, artifacts: list[Artifact], context_ids: set[str]) -> None:
-    """按提交顺序保存用户消息的已授权附件。"""
     message_id = await db.scalar(select(AgentRunMessage.id).where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.USER))
     db.add_all(
         [
@@ -189,7 +176,6 @@ async def check_context_files(
     *,
     settings: ArtifactStorageSettings | None = None,
 ) -> int:
-    """在提交前复用完整文本提取预算；图片能力与格式分别核对。"""
     context = [item for item in artifacts if item.id in context_ids]
     images = [item for item in context if item.media_type in IMAGE_CONTEXT_MEDIA_TYPES]
     if any(item.media_type not in CONTEXT_MEDIA_TYPES | IMAGE_CONTEXT_MEDIA_TYPES for item in context):
@@ -229,7 +215,6 @@ async def create_session_run(
     mcp_settings: McpSettings | None = None,
     run_settings: RunRuntimeSettings | None = None,
 ) -> AgentRun:
-    """同事务保存 AG-UI 提交的配置快照、用户消息、Run 和调度意图。"""
     owner_id = actor.id
     session = await get_visible_session(db, agent_id, session_id, owner_id)
     context_ids = set(body.context_artifact_ids)
@@ -352,7 +337,6 @@ async def create_session_run(
 
 
 async def get_authorized_run(db: AsyncSession, run_id: str, owner_id: int) -> AgentRun:
-    """将不存在或跨用户运行统一映射为公开的 404 错误并复核来源权限。"""
     try:
         run = await get_owned_run(db, run_id, owner_id)
     except RunNotFoundError:
@@ -373,7 +357,6 @@ async def build_run_stream(
     stop_at_interrupt: bool = False,
     redis_enabled: bool = False,
 ) -> StreamingResponse:
-    """共享标准 POST 与持久化 GET 的鉴权流实现，保留持续撤权检查。"""
     run = await get_authorized_run(db, run_id, actor.id)
     if last_event_id is not None:
         prefix, separator, value = last_event_id.rpartition(":")
@@ -381,6 +364,15 @@ async def build_run_stream(
             raise CustomException(status_code=400, custom_code=10006, detail="无效的 Last-Event-ID")
         after = max(after, int(value))
     projection, initial_frames = await load_projection(db, run)
+    live_seen: dict[tuple[int, str], int] = {}
+    live_tail_id = "0-0"
+    if run.state == RunState.RUNNING:
+        live_frames, live_seen, live_tail_id = await replay_live_deltas_into_projection(
+            projection,
+            run.id,
+            redis_enabled=redis_enabled,
+        )
+        initial_frames.extend(live_frames)
     if after > projection.sequence:
         raise CustomException(status_code=400, custom_code=10006, detail="AG-UI 游标超过当前运行事件数")
     session_id = request.state.auth_session_id
@@ -389,7 +381,6 @@ async def build_run_stream(
     owner_id = actor.id
 
     async def authorized_run():
-        """重新打开只读事务，避免长回放期间继续使用已撤销的身份或共享授权。"""
         await db.rollback()
         user = await db.get(Admin, owner_id)
         session = await db.get(AuthSession, session_id)
@@ -414,65 +405,151 @@ async def build_run_stream(
         encoder = EventEncoder()
         cursor = projection.source_sequence
         pending_frames = initial_frames
-        last_activity = last_heartbeat = time.monotonic()
+        live_deltas: list[dict] = []
+        last_activity = last_heartbeat = last_pg_poll_at = time.monotonic()
         last_auth_at = 0.0
-        async with RunEventSubscription(run_id, redis_enabled=redis_enabled) as subscription:
+        need_pg_sync = True
+        current_run = run
+        async with LiveStreamSubscription({run_stream_key(run_id): live_tail_id}, redis_enabled=redis_enabled) as subscription:
             while not await request.is_disconnected():
-                run = await authorized_run()
-                if run is None:
-                    break
-                last_auth_at = time.monotonic()
-                latest_seq = await get_event_seq(db, run_id)
-                outgoing = [("protocol", frame) for frame in pending_frames if frame["sequence"] > after]
-                pending_frames = []
-                events = await replay_events(db, run_id, owner_id, after=cursor)
-                for event in events:
-                    cursor = event.sequence
-                    if (
-                        not projection.open
-                        and not stop_at_interrupt
-                        and event.event_type == "state"
-                        and event.state == RunState.CANCELLED
-                        and not (event.details or {}).get("protocol_run_id")
-                    ):
-                        outgoing.append(("y-point.run-state", RunOut.from_run(run, latest_seq).model_dump(mode="json")))
-                    if not projection.open and event.event_type == "artifact_published":
-                        outgoing.append(
-                            (
-                                "y-point.resource",
-                                {
-                                    "version": 1,
-                                    "artifactId": event.artifact_id,
-                                },
-                            )
-                        )
-                    outgoing.extend(("protocol", frame) for frame in projection.feed(event) if frame["sequence"] > after)
+                outgoing: list[tuple[str, dict]] = []
+                had_activity = False
+                if pending_frames:
+                    outgoing.extend(("protocol", frame) for frame in pending_frames if frame["sequence"] > after)
+                    pending_frames = []
+
+                if live_deltas:
+                    deferred: list[dict] = []
+                    for entry in live_deltas:
+                        anchor = int(entry.get("anchor_seq", -1))
+                        if anchor > cursor:
+                            need_pg_sync = True
+                            deferred.append(entry)
+                            continue
+                        if anchor < cursor:
+                            continue
+                        msg_key = entry.get("message_key")
+                        chunk_index = int(entry.get("chunk_index", -1))
+                        if not isinstance(msg_key, str) or not msg_key or chunk_index < 0:
+                            continue
+                        seen_key = (anchor, msg_key)
+                        expected = live_seen.get(seen_key, 0)
+                        if chunk_index < expected:
+                            continue
+                        frames = projection.feed_live_delta(entry)
+                        live_seen[seen_key] = chunk_index + 1
+                        if frames:
+                            had_activity = True
+                            outgoing.extend(("protocol", frame) for frame in frames if frame["sequence"] > after)
+                    live_deltas = deferred
+
+                if need_pg_sync or time.monotonic() - last_auth_at >= 2.0:
+                    checked = await authorized_run()
+                    if checked is None:
+                        break
+                    current_run = checked
+                    last_auth_at = time.monotonic()
+                    if not need_pg_sync:
+                        await db.rollback()
+
+                if need_pg_sync:
+                    latest_seq = await get_event_seq(db, run_id)
+                    while True:
+                        events = await replay_events(db, run_id, owner_id, after=cursor)
+                        if events:
+                            had_activity = True
+                        for event in events:
+                            cursor = event.sequence
+                            if (
+                                not projection.open
+                                and not stop_at_interrupt
+                                and event.event_type == "state"
+                                and event.state == RunState.CANCELLED
+                                and not (event.details or {}).get("protocol_run_id")
+                            ):
+                                outgoing.append(("y-point.run-state", RunOut.from_run(current_run, latest_seq).model_dump(mode="json")))
+                            if not projection.open and event.event_type == "artifact_published":
+                                outgoing.append(
+                                    (
+                                        "y-point.resource",
+                                        {
+                                            "version": 1,
+                                            "artifactId": event.artifact_id,
+                                        },
+                                    )
+                                )
+                            details = event.details or {}
+                            skip_chunks = 0
+                            if event.event_type in (RunEventType.TEXT_DELTA, RunEventType.REASONING_DELTA):
+                                anchor = details.get("anchor_seq")
+                                msg_key = details.get("message_key")
+                                if isinstance(anchor, int) and isinstance(msg_key, str) and msg_key:
+                                    seen_total = live_seen.get((anchor, msg_key), 0)
+                                    chunk_start = int(details.get("chunk_start", 0))
+                                    skip_chunks = max(0, seen_total - chunk_start)
+                            elif event.event_type in (RunEventType.MODEL_STARTED, RunEventType.MODEL_FINISHED):
+                                live_seen = {key: val for key, val in live_seen.items() if key[0] >= cursor}
+                            outgoing.extend(("protocol", frame) for frame in projection.feed(event, skip_chunks=skip_chunks) if frame["sequence"] > after)
+                        if len(events) < 100:
+                            break
+                    if live_deltas:
+                        remaining: list[dict] = []
+                        for entry in live_deltas:
+                            anchor = int(entry.get("anchor_seq", -1))
+                            if anchor > cursor:
+                                remaining.append(entry)
+                                continue
+                            if anchor < cursor:
+                                continue
+                            msg_key = entry.get("message_key")
+                            chunk_index = int(entry.get("chunk_index", -1))
+                            if not isinstance(msg_key, str) or not msg_key or chunk_index < 0:
+                                continue
+                            seen_key = (anchor, msg_key)
+                            expected = live_seen.get(seen_key, 0)
+                            if chunk_index < expected:
+                                continue
+                            frames = projection.feed_live_delta(entry)
+                            live_seen[seen_key] = chunk_index + 1
+                            if frames:
+                                had_activity = True
+                                outgoing.extend(("protocol", frame) for frame in frames if frame["sequence"] > after)
+                        live_deltas = remaining
+                    need_pg_sync = False
+                    last_pg_poll_at = time.monotonic()
+
                 for name, data in outgoing:
                     if await request.is_disconnected():
                         return
                     if time.monotonic() - last_auth_at >= 2.0:
-                        run = await authorized_run()
-                        if run is None:
+                        checked = await authorized_run()
+                        if checked is None:
                             return
+                        current_run = checked
                         last_auth_at = time.monotonic()
+                        await db.rollback()
                     if name == "protocol":
                         yield f"id: {run_id}:{data['sequence']}\n" + encoder.encode(EVENT_ADAPTER.validate_python(data["event"]))
                         if stop_at_interrupt and data["event"]["type"] in ("RUN_FINISHED", "RUN_ERROR"):
                             return
                     else:
                         yield f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
-                if run.state in TERMINAL_STATES:
+
+                if current_run.state in TERMINAL_STATES:
                     latest_seq = await get_event_seq(db, run_id)
                     if cursor >= latest_seq:
-                        if run.state != RunState.COMPLETED or not run.publish_answer_artifact:
+                        if current_run.state != RunState.COMPLETED or not current_run.publish_answer_artifact:
                             break
                         published = await db.scalar(
                             select(Artifact.id).where(Artifact.run_id == run_id, Artifact.publication_key == "final-answer-v1").limit(1)
                         )
                         if published is not None:
                             break
+                    else:
+                        need_pg_sync = True
+
                 now = time.monotonic()
-                if events:
+                if had_activity:
                     last_activity = now
                 elif now - last_heartbeat >= 10:
                     last_heartbeat = now
@@ -480,10 +557,20 @@ async def build_run_stream(
                 if now - last_activity >= 60:
                     break
                 await db.rollback()
-                if not events:
-                    remaining_heartbeat = max(0.05, 10.0 - (now - last_heartbeat))
-                    remaining_idle = max(0.05, 60.0 - (now - last_activity))
-                    await subscription.wait(timeout=min(1.0, remaining_heartbeat, remaining_idle))
+                if need_pg_sync:
+                    continue
+                remaining_heartbeat = max(0.05, 10.0 - (now - last_heartbeat))
+                remaining_idle = max(0.05, 60.0 - (now - last_activity))
+                stream_items = await subscription.read(timeout=min(1.0, remaining_heartbeat, remaining_idle))
+                if not stream_items:
+                    if time.monotonic() - last_pg_poll_at >= 2.0:
+                        need_pg_sync = True
+                    continue
+                for _, payload in stream_items:
+                    if payload.get("kind") == "delta":
+                        live_deltas.append(payload)
+                    else:
+                        need_pg_sync = True
         await db.rollback()
 
     return StreamingResponse(
@@ -497,7 +584,6 @@ async def build_run_stream(
 
 
 async def load_session_message_details(db: AsyncSession, agent_id: int, session_id: str, owner_id: int) -> dict:
-    """为协议消息补充授权后的文件、模型和交付信息，不另行提供正文历史。"""
     statement = (
         select(AgentRunMessage)
         .join(AgentRun, AgentRun.id == AgentRunMessage.run_id)

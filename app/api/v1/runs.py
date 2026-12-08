@@ -1,19 +1,12 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-10-22 22:21:38
-# @Author  : yangyuexiong
-# @File    : runs.py
-
-"""运行资源、取消与 AG-UI 持久化观察；对话统一通过 AG-UI 提交。"""
-
 from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums.run import PlatformRunWindow, RunState
-from app.core.custom_exception import CustomException
-from app.core.response import api_response
 from app.core.config import get_config
+from app.core.custom_exception import CustomException
+from app.core.enums.run import PlatformRunWindow, RunState
+from app.core.response import api_response
 from app.core.security import (
     STREAM_COOKIE_NAME,
     STREAM_TICKET_SECONDS,
@@ -25,7 +18,7 @@ from app.core.security import (
 from app.db.session import get_db_session
 from app.models.artifact import Artifact
 from app.models.auth import Admin
-from app.models.base import shanghai_now
+from app.schemas.personal_memory import MemoryRetrievalResponse
 from app.schemas.run import (
     PlatformRunResponse,
     RunDetailResponse,
@@ -35,10 +28,11 @@ from app.schemas.run import (
     WorkerStatusOut,
     WorkerStatusResponse,
 )
-from app.schemas.personal_memory import MemoryRetrievalResponse
-from app.services.runtime.ag_ui_projection import load_projection
-from app.services.memory.retrieval import list_memory_retrievals
 from app.services.artifacts.message_attachments import load_message_artifacts, load_message_attachments
+from app.services.memory.retrieval import list_memory_retrievals
+from app.services.runtime.ag_ui_projection import load_projection, replay_live_deltas_into_projection
+from app.services.runtime.calls import load_run_calls
+from app.services.runtime.diagnostics import read_run_diagnostics
 from app.services.runtime.event_stream import notify_run_event
 from app.services.runtime.interrupts import interrupt_output
 from app.services.runtime.manager import (
@@ -47,27 +41,22 @@ from app.services.runtime.manager import (
     get_event_seq,
     get_owned_interrupt,
     get_owned_messages,
-    get_owned_run,
     request_cancel,
 )
-from app.services.sessions.runs import build_run_stream, get_authorized_run
-from app.services.runtime.worker_monitor import inspect_worker_status
-from app.services.runtime.calls import load_run_calls
 from app.services.runtime.model_calls import list_run_model_calls
 from app.services.runtime.platform_runs import list_platform_runs
-from app.services.runtime.diagnostics import read_run_diagnostics
+from app.services.runtime.worker_monitor import inspect_worker_status
+from app.services.sessions.runs import build_run_stream, get_authorized_run
 
 router = APIRouter(prefix="/runs", tags=["runs"])
 
 
 def _run_data(run, event_seq: int) -> dict:
-    """将运行转换为不含租约和内部检查点的公开结构。"""
     return RunOut.from_run(run, event_seq).model_dump(mode="json")
 
 
 @router.get("/workers/status", summary="查询运行执行器状态", response_model=WorkerStatusResponse)
 async def read_worker_status(_: Admin = Depends(require_admin), db: AsyncSession = Depends(get_db_session)):
-    """向管理员展示新鲜心跳、排队等待和过期运行数量。"""
     status = await inspect_worker_status(db)
     response = api_response(data=WorkerStatusOut.model_validate(status).model_dump(mode="json"), datetime_format=False)
     response.headers["Cache-Control"] = "no-store"
@@ -84,7 +73,6 @@ async def read_platform_runs(
     actor: Admin = Depends(require_admin),
     db: AsyncSession = Depends(get_db_session),
 ) -> JSONResponse:
-    """向管理员返回固定时间窗口内的平台执行记录与聚合指标。"""
     data = await list_platform_runs(db, actor.id, window, state, page, size, through)
     response = api_response(data=data.model_dump(mode="json"), datetime_format=False, is_pop=False)
     response.headers["Cache-Control"] = "private, no-store"
@@ -93,7 +81,6 @@ async def read_platform_runs(
 
 @router.get("/{run_id}", summary="查询文本运行详情与诊断", response_model=RunDetailResponse)
 async def read_run(run_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    """返回当前用户有权查看的运行状态和可确认的执行阶段。"""
     run = await get_authorized_run(db, run_id, actor.id)
     event_seq = await get_event_seq(db, run.id)
     data = _run_data(run, event_seq)
@@ -105,7 +92,6 @@ async def read_run(run_id: str, actor: Admin = Depends(get_current_admin), db: A
 
 @router.post("/{run_id}/cancel", summary="取消文本运行")
 async def cancel_run(run_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    """请求取消运行；运行中由执行器停止后确认。"""
     await get_authorized_run(db, run_id, actor.id)
     try:
         run = await request_cancel(db, run_id, actor.id)
@@ -125,7 +111,6 @@ async def read_memory_retrievals(
     actor: Admin = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """仅向仍有权访问 Run 的所有者返回当前有效的记忆引用。"""
     run = await get_authorized_run(db, run_id, actor.id)
     rows = await list_memory_retrievals(db, run, after)
     response = api_response(data=[row.model_dump(mode="json") for row in rows], datetime_format=False, is_pop=False)
@@ -135,7 +120,6 @@ async def read_memory_retrievals(
 
 @router.get("/{run_id}/messages", summary="查询文本运行消息")
 async def read_messages(run_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    """返回用户输入及已落库的最终可见回答。"""
     await get_authorized_run(db, run_id, actor.id)
     messages = await get_owned_messages(db, run_id, actor.id)
     by_message = await load_message_attachments(db, actor.id, [item.id for item in messages])
@@ -161,7 +145,6 @@ async def read_interrupt(run_id: str, actor: Admin = Depends(get_current_admin),
 
 @router.get("/{run_id}/calls", summary="读取本轮实际调用名称与执行状态")
 async def read_run_calls(run_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    """复核运行和 Agent 当前权限，仅公开调用类型、名称和事件确认的状态。"""
     await get_authorized_run(db, run_id, actor.id)
     calls = await load_run_calls(db, actor.id, [run_id])
     response = api_response(data=[call.model_dump(mode="json") for call in calls.get(run_id, [])], is_pop=False)
@@ -177,7 +160,6 @@ async def read_run_model_calls(
     actor: Admin = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db_session),
 ) -> JSONResponse:
-    """仅向仍有权访问 Run 的所有者返回逐次模型调用元数据。"""
     run = await get_authorized_run(db, run_id, actor.id)
     data = await list_run_model_calls(db, run, after, limit)
     response = api_response(data=data.model_dump(mode="json"), datetime_format=False, is_pop=False)
@@ -194,14 +176,19 @@ async def ag_ui_snapshot(
     actor: Admin = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """按固定源事件上界回放，页间新增事件由后续实时订阅补齐。"""
     run = await get_authorized_run(db, run_id, actor.id)
     latest_seq = await get_event_seq(db, run.id)
     source_high_water = latest_seq if through is None else through
     if source_high_water > latest_seq:
         raise CustomException(status_code=400, custom_code=10006, detail="快照上界超过最新源事件")
-    # 不修改 ORM 实例，只把冻结的事件上界传递给投影器。
     projection, frames = await load_projection(db, run, through=source_high_water)
+    if through is None and run.state == RunState.RUNNING:
+        live_frames, _, _ = await replay_live_deltas_into_projection(
+            projection,
+            run.id,
+            redis_enabled=get_config().REDIS_ENABLED,
+        )
+        frames.extend(live_frames)
     if after > projection.sequence:
         raise CustomException(status_code=400, custom_code=10006, detail="AG-UI 游标超过快照事件数")
     selected = frames[after : after + limit]
@@ -227,7 +214,6 @@ async def ag_ui_snapshot(
 
 @router.post("/{run_id}/stream-ticket", summary="签发浏览器 SSE 订阅凭证")
 async def issue_stream_ticket(run_id: str, request: Request, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    """用 Bearer 换取仅限当前 Run 的短期 HttpOnly Cookie。"""
     await get_authorized_run(db, run_id, actor.id)
     response = api_response(
         data={
@@ -256,5 +242,4 @@ async def stream_events(
     actor: Admin = Depends(get_stream_admin),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """从持久化游标补发标准事件；订阅断开不取消 Worker。"""
     return await build_run_stream(run_id, request, actor, db, after=after, last_event_id=last_event_id, redis_enabled=get_config().REDIS_ENABLED)
