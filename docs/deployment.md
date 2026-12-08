@@ -27,6 +27,7 @@ yp compose --sandbox -- logs --follow --tail 100 worker
 | 根 `Dockerfile` | Python 3.12，uv 锁定依赖，多阶段构建；带 Alembic、Docker CLI 和中文字体。API 与 worker 共用该镜像。 |
 | `web/Dockerfile` | Node 构建静态资源，再交给无 root 权限的 Nginx；运行时不包含 Node/npm/Vite。 |
 | `docker-compose.yml` | db → migrate；Redis 独立通过认证健康检查，两者就绪后启动 API/worker，再启动 web。web 发布页面/API 网关端口；PostgreSQL 额外绑定宿主回环 `127.0.0.1:15432` → `5432`，API 和 Redis 不发布宿主端口。 |
+| `docker-compose.local.yml` | `local` 环境热挂载覆盖层：将后端源码目录和前端 `web/dist`、`deploy/nginx` 以只读方式挂载进容器，并将构建目标限定为 `runtime-base`。`staging` 和 `production` 不加载该文件。 |
 | `docker-compose.sandbox.yml` | 显式启用本机 Docker socket，赋予 API 试运行和 worker 正式运行所需的管理权限。 |
 | `docker-compose.https.yml` | 可选 HTTPS 监听、证书挂载及 HTTP 跳转；由持久化协议开关自动选择。 |
 | `docker-compose.production.yml` | 正式环境资源起点，与同一拓扑和独立 production 私有配置组合。资源值必须按目标机器实测调整。 |
@@ -37,6 +38,35 @@ yp compose --sandbox -- logs --follow --tail 100 worker
 | `deploy/healthcheck.py` | API 检查业务健康协议；worker 核对本容器 UUID 对应的数据库心跳，不能由其他 worker 的心跳冒充健康。 |
 
 每个常驻服务使用 Docker `init: true` 回收子进程，`restart: unless-stopped` 管理退出重启；API 直接运行一个 Uvicorn 进程，worker 使用原生 CLI。默认一个 API、一个 worker，不引入 supervisor/Gunicorn。将来按并发压测增加 API 容器，比再增加一层进程管理器更清楚。正常关闭提供 90 秒窗口；故障后仍沿用租约、检查点和副作用不自动重放的业务规则，不能承诺所有在途 Run 无损继续。
+
+## 本机热挂载与按需构建（local）
+
+`--environment local` 由 `ypoint_cli/deployment.py` 自动合并 `docker-compose.local.yml`，将镜像职责与业务代码解耦，同时保持 `staging` 与 `production` 仍为不可变封闭镜像交付：
+
+- **只读源码挂载**：`migrate`、`api`、`worker` 以只读方式挂载宿主机 `./app`、`./migrations`、`./sandbox`、`./deploy`、`./alembic.ini`，构建目标固定为 `Dockerfile` 的 `runtime-base` 阶段（仅包含系统运行库与 `/app/.venv`）。`web` 以只读方式挂载宿主机 `./web/dist` 与 `./deploy/nginx`，构建目标固定为 `web/Dockerfile` 的 `runtime-base` 阶段（基于 `nginx:1.28-alpine`，跳过容器内 `node:24-alpine` 构建）。
+- **依赖指纹按需构建**：`ypoint_cli/deploy.py` 将各镜像输入文件的 SHA-256 指纹写入镜像 Label `io.ypoint.deps.sha256`；当本机镜像已存在且指纹一致时自动跳过对应 `docker build`：
+  - `y-point-server:local`：`Dockerfile`、`pyproject.toml`、`uv.lock`；
+  - `y-point-web:local`：`web/Dockerfile`；
+  - `y-point-script-sandbox:1`：`Dockerfile.sandbox`、`sandbox/requirements.txt`；
+  - `y-point-code-sandbox:1`：`Dockerfile.code-sandbox`、`sandbox/code_requirements.txt` 及镜像内拷入的 `sandbox/` 运行时配置。
+- **前端宿主机构建**：`local` 部署在宿主机增量构建 `./web/dist`（依赖本机 Node.js/npm）；若 `web/dist/index.html` 新于 `web/` 源码则自动跳过。Nginx 直接提供挂载目录，前端产物更新后无需重启 `web` 容器。
+- **显式重启生效**：后端不开启 `uvicorn --reload` 自动文件轮询，修改代码后同步重启 `api` 与 `worker` 以保持两边协议和状态一致。跳过镜像构建但 `api`/`worker` 已在运行时，`yp deploy` 在迁移后会自动重启它们并重新等待健康检查。需要强制忽略指纹重打镜像与 `web/dist` 时使用 `--force-build`；完全复用现有镜像与 `web/dist` 时使用 `--skip-build`。
+
+日常 `local` 代码更新操作：
+
+```bash
+# 仅修改后端 Python 代码（无新迁移）：秒级同步重启
+yp compose --sandbox -- restart api worker
+
+# 后端变更含数据库迁移，或需要自动按指纹校验 uv/沙箱/前端并同步重启
+yp deploy --sandbox
+
+# 仅修改前端代码：宿主机增量构建，Nginx 无需重启即刻生效
+npm --prefix web run build
+
+# 仅修改 deploy/nginx 配置
+yp compose --sandbox -- restart web
+```
 
 ## 本机启动
 

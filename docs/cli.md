@@ -72,7 +72,7 @@ yp --project-dir /path/to/y-point deploy --sandbox
 | 命令或参数 | 含义 |
 | --- | --- |
 | `yp dev` | 管理 API、Worker、Web 开发进程。API 使用 7769；Web 从 5173 开始选择可用端口。Ctrl-C 清理本次服务，重复启动接管同项目管理锁下的旧服务。 |
-| `yp deploy` | 检查 Docker → 初始化或复用配置 → 构建镜像 → 启动并等待健康 → 显示状态，可按需创建管理员。 |
+| `yp deploy` | 检查 Docker → 初始化或复用配置 → 按依赖指纹准备镜像（`local` 热挂载源码并宿主机增量构建 `web/dist`，见[本机热挂载与按需构建](deployment.md#本机热挂载与按需构建local)） → 启动/重启并等待健康 → 显示状态，可按需创建管理员。 |
 | `yp init` | 只初始化或更新私有部署配置，不启动服务，不自动重建镜像。 |
 | `yp compose` | 根据所选环境、已保存协议及显式沙箱开关合并 Compose 文件，执行分隔符后的 Docker Compose 命令；省略命令时执行 `ps`。 |
 | `yp sandbox-images` | 读取已有部署的镜像引用并默认只预览；显式传入 `--apply` 才移除未引用的历史受管标签，不初始化、构建或重启服务。 |
@@ -107,7 +107,8 @@ uv run yp compose --environment production --sandbox -- logs --follow --tail 100
 | `--sandbox` | 启动独立 OpenSandbox 沙箱服务并准备代码/脚本沙箱镜像，供 `execute_python`、`execute_bash`、Python/Bash Tool 和 Skill 脚本使用；不会自动记忆，后续部署和 Compose 操作继续传入。 |
 | `--prune-sandbox-images` | 需与 `--sandbox` 一起使用；显式要求部署后清理无引用标签，清理失败返回非零退出码。默认沙箱部署已自动清理，但清理失败只提示。 |
 | `--no-prune-sandbox-images` | 需与 `--sandbox` 一起使用，与上一参数互斥；关闭部署后的自动清理，保留所有历史标签。 |
-| `--skip-build` | 跳过应用及沙箱镜像构建，使用已有镜像；不是跳过初始化、迁移或健康检查。 |
+| `--skip-build` | 跳过应用、沙箱镜像及 `local` 前端 `web/dist` 构建，复用已有镜像与静态产物；与 `--force-build` 互斥，不跳过初始化、迁移或健康检查。 |
+| `--force-build` | 忽略 `io.ypoint.deps.sha256` 依赖指纹与 `web/dist` 时间戳缓存，强制重新构建镜像与前端产物；与 `--skip-build` 互斥。 |
 | `--wait-timeout SECONDS` | 默认 `180`，正整数；Compose 启动时等待健康检查的时限，不控制模型或工具超时。 |
 | `--create-admin USERNAME` | 服务就绪后交互创建管理员。只传用户名，密码在终端输入；非交互环境拒绝此选项。已有管理员的更新不需要它。 |
 

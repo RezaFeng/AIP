@@ -27,7 +27,7 @@ Y-Point 提供 React 工作台和 FastAPI 服务端。开发者可在 Agent Stud
 
 ## 快速开始
 
-推荐先使用 Docker 在自己控制的本机运行，以下命令包含 Python/Bash Tool 与 Skill 受管脚本所需的沙箱。需要已启动的 Docker Engine/Desktop、Docker Compose 插件 v2.24+ 和 Python 3.12+；无需在宿主机安装项目的 Node/Python 依赖。
+推荐先使用 Docker 在自己控制的本机运行，以下命令包含 Python/Bash Tool 与 Skill 受管脚本所需的沙箱。需要已启动的 Docker Engine/Desktop、Docker Compose 插件 v2.24+、Python 3.12+；`local` 模式在宿主机增量构建前端 `web/dist`（需要 Node.js/npm），`staging`/`production` 全部在镜像内构建，无需宿主机安装 Node/Python 依赖。
 
 ```bash
 git clone https://github.com/ExileLine/y-point.git
@@ -58,7 +58,7 @@ python3 -m ypoint_cli deploy --sandbox --create-admin admin
 3. 在 Playground 选择 Agent 并创建会话，发送消息或上传资料，从对话过程或执行历史打开 Run 详情。
 4. 在工作区对话尝试自动匹配或多方协作。需要重复执行固定分工时，从 Workflow 目录创建、发布并运行。
 
-后续更新使用相同入口运行 `deploy --sandbox`，已有管理员无需重复创建。例如，uv 环境执行：
+后续更新使用相同入口运行 `deploy --sandbox`，已有管理员无需重复创建。`local` 环境默认挂载宿主机源码与 `web/dist`，仅在 `uv.lock`/`pyproject.toml`/`Dockerfile` 或沙箱依赖变化时才重新构建对应镜像；日常仅改后端代码可直接 `yp compose --sandbox -- restart api worker` 秒级重启，仅改前端代码直接 `npm --prefix web run build` 立即生效，机制说明见 [本机热挂载与按需构建](docs/deployment.md#本机热挂载与按需构建local)。例如，uv 环境执行：
 
 ```bash
 uv run yp deploy --sandbox

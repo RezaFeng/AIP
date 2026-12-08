@@ -14,7 +14,7 @@
 
 ## 1. 准备部署主机
 
-主机需要安装并启动 Docker Engine（macOS 可用 Docker Desktop）、Docker Compose 插件 v2.24+、Python 3.12+。宿主机不需要安装 Node、uv、PostgreSQL 或项目 Python 依赖，它们在镜像内安装。只有 local HTTPS 自动生成自签证书时需要宿主 OpenSSL。
+主机需要安装并启动 Docker Engine（macOS 可用 Docker Desktop）、Docker Compose 插件 v2.24+、Python 3.12+。`staging` 与 `production` 宿主机不需要安装 Node、uv、PostgreSQL 或项目 Python 依赖，全部在镜像内构建；`local` 模式采用源码热挂载与宿主机前端构建，在构建 `web/dist` 时需要宿主机安装 Node.js/npm，详细机制见 [本机热挂载与按需构建](deployment.md#本机热挂载与按需构建local)。只有 local HTTPS 自动生成自签证书时需要宿主 OpenSSL。
 
 ```bash
 python3 --version
@@ -50,7 +50,7 @@ python3 -m ypoint_cli deploy --sandbox
 python3 -m ypoint_cli deploy --sandbox --create-admin admin
 ```
 
-`--sandbox` 开启脚本执行，`--create-admin admin` 创建首位管理员，两者相互独立。后续更新使用 `python3 -m ypoint_cli deploy --sandbox`，无需再次创建管理员。
+`--sandbox` 开启脚本执行，`--create-admin admin` 创建首位管理员，两者相互独立。`local` 环境下后续更新采用源码热挂载与依赖指纹按需构建：仅改后端代码可直接执行 `yp compose --sandbox -- restart api worker` 秒级重启，仅改前端代码直接执行 `npm --prefix web run build` 立即生效，涉及迁移或 `uv.lock` 等依赖变更时运行 `python3 -m ypoint_cli deploy --sandbox` 自动按需构建与重启，详见 [本机热挂载与按需构建](deployment.md#本机热挂载与按需构建local)。
 
 在终端输入两次密码；密码不放在参数或配置文件中。已有管理员时不要继续传 `--create-admin`，后续账号通过管理页面/API 创建。省略该参数时，脚本会打印单独创建管理员的命令。
 
@@ -126,7 +126,8 @@ python3 -m ypoint_cli deploy --help
 | `--sandbox` | 代码执行、Python/Bash Tool 与 Skill 受管脚本必需；启动独立 OpenSandbox 沙箱服务并构建沙箱镜像。每次部署均需携带，不会自动记住。 |
 | `--prune-sandbox-images` | 需配合 `--sandbox`；默认已在服务健康后清理无引用的受管标签。显式传入时，清理失败返回非零退出码；默认仅提示。详见 [沙箱镜像清理](cli.md#沙箱镜像引用预览与清理)。 |
 | `--no-prune-sandbox-images` | 需配合 `--sandbox`，与上一参数互斥；关闭部署后的自动清理。 |
-| `--skip-build` | 复用已有镜像，跳过应用和沙箱构建；启用沙箱时会检查对应镜像已存在。适合镜像已经准备好的机器。 |
+| `--skip-build` | 复用已有镜像与 `web/dist`，跳过镜像和前端构建；与 `--force-build` 互斥，启用沙箱时会检查对应镜像已存在。 |
+| `--force-build` | 忽略依赖指纹缓存，强制重新构建镜像与 `local` 的 `web/dist`；与 `--skip-build` 互斥。 |
 | `--wait-timeout N` | 健康等待时限，默认 180 秒；首次启动较慢可增加。镜像构建不计入这个时限。 |
 | `--create-admin USERNAME` | 就绪后交互创建首位管理员，仅首次使用；自动化环境省略此参数。 |
 

@@ -43,7 +43,7 @@ uv run yp dev
 
 `yp` 由 `pyproject.toml` 的 `[project.scripts]` 注册，`uv sync --locked` 会安装依赖与项目，并在 `.venv/bin` 生成命令。`uv run yp dev` 使用项目虚拟环境，无需手动激活；若已执行 `source .venv/bin/activate`，可直接运行 `yp dev`，也可用模块入口 `python3 -m ypoint_cli dev`。`make dev` 是 `uv run yp dev` 的快捷入口，以上方式选择一种即可，都会管理同一组开发服务。模块入口启动开发服务同样需要上述 uv、应用依赖和前端环境。
 
-部署入口也遵循相同规则，例如 `uv run yp deploy --sandbox --http` 与激活环境后的 `yp deploy --sandbox --http` 等价。开发启动、Docker 部署和检查命令的完整对照见 [统一命令行与项目配置](cli.md#安装与入口)。
+部署入口也遵循相同规则，例如 `uv run yp deploy --sandbox --http` 与激活环境后的 `yp deploy --sandbox --http` 等价。使用本机 Docker（`local`）进行代码热挂载调试与秒级重启时，可按 [本机热挂载与按需构建](deployment.md#本机热挂载与按需构建local) 执行 `yp compose --sandbox -- restart api worker` 或 `npm --prefix web run build`（仅在 `pyproject.toml`/`uv.lock`/`Dockerfile` 变化时才会重打后端镜像）。开发启动、Docker 部署和检查命令的完整对照见 [统一命令行与项目配置](cli.md#安装与入口)。
 
 前端默认地址为 `http://127.0.0.1:5173`；若端口被占用，`uv run yp dev` 会选择下一个空闲端口并打印实际地址。API 地址为 `http://127.0.0.1:7769`，前端 `/api/v1` 请求会代理到该 API。重复运行 `uv run yp dev` 会先通过管理锁停止由本启动器启动的旧 API、worker 和前端进程，待其退出后再启动新进程；按 Ctrl-C 也会清理本轮进程。手动启动或未被管理锁记录的服务不会被自动终止，即使它也来自本项目。若 7769 被这类服务或其他程序占用，脚本会报错；可用 `lsof -nP -iTCP:7769 -sTCP:LISTEN` 确认归属，先在原终端停止服务，再运行 `uv run yp dev`。独立运行前端时仍默认代理到 8000，可通过 `API_PROXY_TARGET` 指定其他 API 地址。
 
