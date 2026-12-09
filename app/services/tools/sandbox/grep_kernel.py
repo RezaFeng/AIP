@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import stat
 import sys
-from typing import Any
+from typing import Any, Literal
 
 
 DEFAULT_NOISE_DIRS = frozenset(
@@ -29,6 +29,7 @@ MAX_GREP_LINE_PREVIEW_CHARS = 300
 MAX_GREP_TOTAL_CHARS = 24000
 MAX_BRACE_EXPANSIONS = 32
 VALID_GREP_OUTPUT_MODES = frozenset({"content", "files_with_matches", "count"})
+VALID_GREP_ROOTS = frozenset({"workspace", "input"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +42,7 @@ class WorkspaceGrepQuery:
     context_lines: int = 0
     output_mode: str = "content"
     max_results: int = DEFAULT_GREP_RESULTS
+    root: Literal["workspace", "input"] = "workspace"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -52,10 +54,15 @@ class WorkspaceGrepQuery:
             "context_lines": self.context_lines,
             "output_mode": self.output_mode,
             "max_results": self.max_results,
+            "root": self.root,
         }
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> "WorkspaceGrepQuery":
+        raw_root = str(raw.get("root", "workspace"))
+        root_val: Literal["workspace", "input"] = "input" if raw_root == "input" else "workspace"
+        if raw_root not in VALID_GREP_ROOTS:
+            raise ValueError("root 必须为 workspace 或 input")
         return cls(
             pattern=str(raw.get("pattern", "")),
             path=str(raw.get("path", "")),
@@ -65,6 +72,7 @@ class WorkspaceGrepQuery:
             context_lines=int(raw.get("context_lines", 0)),
             output_mode=str(raw.get("output_mode", "content")),
             max_results=int(raw.get("max_results", DEFAULT_GREP_RESULTS)),
+            root=root_val,
         )
 
 
@@ -92,6 +100,28 @@ def normalize_workspace_relpath(raw_path: str, *, allow_root: bool = False) -> s
     if any(part.startswith(".yp-") for part in parts):
         raise ValueError("path 不允许访问系统内部元数据文件")
     return "/".join(parts)
+
+
+def normalize_input_relpath(raw_path: str, *, allow_root: bool = False) -> str:
+    if not isinstance(raw_path, str):
+        raise ValueError("path 必须为字符串")
+    normalized = raw_path.strip()
+    if normalized in {"", ".", "/input", "/input/"}:
+        if allow_root:
+            return ""
+        raise ValueError("path 不能为空，且不能指向 /input 根目录")
+    if normalized.startswith("/input/"):
+        normalized = normalized[len("/input/") :]
+    if (
+        not normalized
+        or "/" in normalized
+        or "\\" in normalized
+        or "\x00" in normalized
+        or normalized in {".", ".."}
+        or normalized.startswith(".")
+    ):
+        raise ValueError("path 必须是合法的 /input 单级文件名")
+    return normalized
 
 
 def is_binary_bytes(data: bytes) -> bool:
@@ -219,6 +249,8 @@ def compile_workspace_glob(pattern: str) -> re.Pattern[str]:
         cleaned = cleaned[2:]
     if cleaned.startswith("/workspace/"):
         cleaned = cleaned[len("/workspace/") :]
+    elif cleaned.startswith("/input/"):
+        cleaned = cleaned[len("/input/") :]
     cleaned = cleaned.lstrip("/")
     if not cleaned:
         raise ValueError("pattern 不能为空")
@@ -239,6 +271,8 @@ def _grep_bytes_items(
     *,
     base_exists: bool,
 ) -> dict[str, Any]:
+    if query.root not in VALID_GREP_ROOTS:
+        raise ValueError("root 必须为 workspace 或 input")
     if not isinstance(query.pattern, str) or not query.pattern:
         raise ValueError("pattern 不能为空")
     if query.output_mode not in VALID_GREP_OUTPUT_MODES:
@@ -255,7 +289,9 @@ def _grep_bytes_items(
     except re.error as exc:
         raise ValueError(f"无效的正则表达式：{exc}") from None
 
-    base = normalize_workspace_relpath(query.path, allow_root=True)
+    is_input = query.root == "input"
+    root_prefix = "/input" if is_input else "/workspace"
+    base = normalize_input_relpath(query.path, allow_root=True) if is_input else normalize_workspace_relpath(query.path, allow_root=True)
     include_re = compile_workspace_glob(query.include) if query.include.strip() else None
 
     candidates: list[tuple[str, int, int, bytes | Callable[[], bytes]]] = []
@@ -264,21 +300,23 @@ def _grep_bytes_items(
         if base:
             if rel == base:
                 matched_base = True
-            elif rel.startswith(f"{base}/"):
+            elif not is_input and rel.startswith(f"{base}/"):
                 matched_base = True
             else:
                 continue
-        if is_noise_relpath(rel, explicit_base=base):
+        if not is_input and is_noise_relpath(rel, explicit_base=base):
             continue
         if byte_size > MAX_GREP_TEXT_FILE_BYTES:
             continue
         if include_re is not None:
-            rel_for_glob = rel[len(base) + 1 :] if (base and rel.startswith(f"{base}/")) else rel
+            rel_for_glob = rel[len(base) + 1 :] if (base and not is_input and rel.startswith(f"{base}/")) else rel
             if not (include_re.match(rel) or include_re.match(rel_for_glob)):
                 continue
         candidates.append((rel, byte_size, mtime_ns, payload))
 
     if base and not matched_base and not base_exists:
+        if is_input:
+            raise FileNotFoundError(f"输入文件不存在：/input/{base}")
         raise FileNotFoundError(f"工作区路径不存在：{base}")
 
     candidates.sort(key=lambda item: (-item[2], item[0]))
@@ -304,18 +342,19 @@ def _grep_bytes_items(
 
         matched_files += 1
         total_matches += len(hit_indices)
-        workspace_path = f"/workspace/{rel}"
+        workspace_path = f"{root_prefix}/{rel}"
+        display_path = workspace_path if is_input else rel
 
         if query.output_mode == "files_with_matches":
             if len(file_entries) < query.max_results:
-                file_entries.append({"path": rel, "workspace_path": workspace_path})
+                file_entries.append({"path": display_path, "workspace_path": workspace_path})
             else:
                 truncated = True
             continue
 
         if query.output_mode == "count":
             if len(count_entries) < query.max_results:
-                count_entries.append({"path": rel, "workspace_path": workspace_path, "count": len(hit_indices)})
+                count_entries.append({"path": display_path, "workspace_path": workspace_path, "count": len(hit_indices)})
             else:
                 truncated = True
             continue
@@ -365,7 +404,7 @@ def _grep_bytes_items(
         if formatted_lines:
             content_entries.append(
                 {
-                    "path": rel,
+                    "path": display_path,
                     "workspace_path": workspace_path,
                     "lines": formatted_lines,
                 }
@@ -374,7 +413,7 @@ def _grep_bytes_items(
     result: dict[str, Any] = {
         "mode": query.output_mode,
         "pattern": query.pattern,
-        "path": f"/workspace/{base}" if base else "/workspace",
+        "path": f"{root_prefix}/{base}" if base else root_prefix,
         "matched_files": matched_files,
         "total_matches": total_matches,
         "truncated": truncated,
@@ -389,7 +428,10 @@ def _grep_bytes_items(
 
 
 def grep_directory(root_dir: Path, query: WorkspaceGrepQuery) -> dict[str, Any]:
-    base = normalize_workspace_relpath(query.path, allow_root=True)
+    if query.root not in VALID_GREP_ROOTS:
+        raise ValueError("root 必须为 workspace 或 input")
+    is_input = query.root == "input"
+    base = normalize_input_relpath(query.path, allow_root=True) if is_input else normalize_workspace_relpath(query.path, allow_root=True)
     resolved_root = root_dir.resolve()
     base_exists = True
     if base:
@@ -404,26 +446,38 @@ def grep_directory(root_dir: Path, query: WorkspaceGrepQuery) -> dict[str, Any]:
 
     collected: list[tuple[str, int, int, Callable[[], bytes]]] = []
     if resolved_root.is_dir():
-        for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
-            dirnames[:] = [
-                name
-                for name in sorted(dirnames)
-                if not name.startswith(".yp-") and not (Path(dirpath) / name).is_symlink()
-            ]
-            for fname in sorted(filenames):
-                if fname.startswith(".yp-"):
-                    continue
-                full = Path(dirpath) / fname
-                if full.is_symlink():
+        if is_input:
+            for entry in sorted(resolved_root.iterdir(), key=lambda p: p.name):
+                if entry.name.startswith(".") or entry.is_symlink():
                     continue
                 try:
-                    st = full.lstat()
+                    st = entry.lstat()
                 except FileNotFoundError:
                     continue
                 if not stat.S_ISREG(st.st_mode):
                     continue
-                rel = full.relative_to(resolved_root).as_posix()
-                collected.append((rel, int(st.st_size), int(st.st_mtime_ns), full.read_bytes))
+                collected.append((entry.name, int(st.st_size), int(st.st_mtime_ns), entry.read_bytes))
+        else:
+            for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
+                dirnames[:] = [
+                    name
+                    for name in sorted(dirnames)
+                    if not name.startswith(".yp-") and not (Path(dirpath) / name).is_symlink()
+                ]
+                for fname in sorted(filenames):
+                    if fname.startswith(".yp-"):
+                        continue
+                    full = Path(dirpath) / fname
+                    if full.is_symlink():
+                        continue
+                    try:
+                        st = full.lstat()
+                    except FileNotFoundError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    rel = full.relative_to(resolved_root).as_posix()
+                    collected.append((rel, int(st.st_size), int(st.st_mtime_ns), full.read_bytes))
     return _grep_bytes_items(collected, query, base_exists=base_exists)
 
 
@@ -447,8 +501,10 @@ GREP_KERNEL_SOURCE = Path(__file__).read_text(encoding="utf-8") if "__file__" in
 if __name__ == "__main__":
     try:
         raw_query = json.loads(os.environ["YP_GREP_QUERY"])
-        root_path = Path(os.environ.get("YP_GREP_ROOT", "/workspace"))
-        payload = grep_directory(root_path, WorkspaceGrepQuery.from_dict(raw_query))
+        query = WorkspaceGrepQuery.from_dict(raw_query)
+        default_root = "/input" if query.root == "input" else "/workspace"
+        root_path = Path(os.environ.get("YP_GREP_ROOT", default_root))
+        payload = grep_directory(root_path, query)
         sys.stdout.write(json.dumps({"ok": True, "data": payload}, ensure_ascii=False))
     except (FileNotFoundError, ValueError) as exc:
         sys.stdout.write(

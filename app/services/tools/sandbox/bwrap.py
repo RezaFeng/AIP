@@ -371,6 +371,51 @@ class LocalBwrapInstance:
 
         return await asyncio.to_thread(_do)
 
+    async def delete_file(self, rel_path: str) -> None:
+        def _do() -> None:
+            target = self._safe_host_path(rel_path)
+            if target.is_symlink():
+                raise ValueError("不允许删除符号链接路径")
+            if target.is_dir():
+                raise ValueError(f"不允许删除目录：{rel_path}")
+            if not target.exists():
+                raise FileNotFoundError(f"工作区文件不存在：{rel_path}")
+            if not target.is_file():
+                raise ValueError(f"目标不是常规文件：{rel_path}")
+            target.unlink()
+
+        await asyncio.to_thread(_do)
+
+    async def move_file(self, src_rel_path: str, dst_rel_path: str, *, overwrite: bool = False) -> int:
+        src_clean = validate_sandbox_relpath(src_rel_path)
+        dst_clean = validate_sandbox_relpath(dst_rel_path)
+        if src_clean == dst_clean:
+            raise ValueError("源路径与目标路径不能相同")
+
+        def _do() -> int:
+            src = self._safe_host_path(src_clean)
+            dst = self._safe_host_path(dst_clean)
+            if src.is_symlink():
+                raise ValueError("不允许移动符号链接路径")
+            if src.is_dir():
+                raise ValueError(f"不允许移动目录：{src_clean}")
+            if not src.exists():
+                raise FileNotFoundError(f"工作区源文件不存在：{src_clean}")
+            if not src.is_file():
+                raise ValueError(f"源路径不是常规文件：{src_clean}")
+            if dst.is_symlink():
+                raise ValueError("不允许覆盖符号链接路径")
+            if dst.is_dir():
+                raise ValueError(f"目标路径已存在同名目录：{dst_clean}")
+            if dst.exists() and not overwrite:
+                raise ValueError(f"目标文件已存在：{dst_clean}")
+            dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            os.replace(src, dst)
+            os.chmod(dst, 0o644)
+            return int(dst.lstat().st_size)
+
+        return await asyncio.to_thread(_do)
+
     def _list_sync(self) -> list[SandboxFileEntry]:
         items: list[SandboxFileEntry] = []
         base = self.workspace_dir.resolve()
@@ -404,7 +449,10 @@ class LocalBwrapInstance:
         return await asyncio.to_thread(self._list_sync)
 
     async def grep_files(self, query: WorkspaceGrepQuery) -> dict[str, Any]:
-        return await asyncio.to_thread(grep_directory, self.workspace_dir, query)
+        if query.root not in {"workspace", "input"}:
+            raise ValueError("root 必须为 workspace 或 input")
+        target_dir = self.inputs_dir if query.root == "input" else self.workspace_dir
+        return await asyncio.to_thread(grep_directory, target_dir, query)
 
     async def write_input_file(self, filename: str, data: bytes) -> int:
         clean = validate_input_filename(filename)
@@ -421,6 +469,23 @@ class LocalBwrapInstance:
             target.write_bytes(data)
             os.chmod(target, 0o444)
             return len(data)
+
+        return await asyncio.to_thread(_do)
+
+    async def read_input_file(self, filename: str) -> bytes:
+        clean = validate_input_filename(filename)
+
+        def _do() -> bytes:
+            base = self.inputs_dir.resolve()
+            target = base / clean
+            if target.is_symlink():
+                raise ValueError("不允许读取符号链接输入文件")
+            resolved = target.resolve()
+            if not resolved.is_relative_to(base) or resolved == base:
+                raise ValueError("目标路径超出 /input 允许边界")
+            if not resolved.is_file():
+                raise FileNotFoundError(f"输入文件不存在：{clean}")
+            return resolved.read_bytes()
 
         return await asyncio.to_thread(_do)
 

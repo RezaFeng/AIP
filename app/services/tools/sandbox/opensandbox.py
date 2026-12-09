@@ -100,10 +100,20 @@ class OpenSandboxInstance:
         self.sandbox_id = sandbox.id
         self.context_id = context.id
 
-    async def _run_helper_cmd(self, script: str, *, timeout_seconds: int = 30) -> Execution:
+    async def _run_helper_cmd(
+        self,
+        script: str,
+        *,
+        timeout_seconds: int = 30,
+        envs: dict[str, str] | None = None,
+    ) -> Execution:
         return await self._sandbox.commands.run(
             script,
-            opts=RunCommandOpts(working_directory="/workspace", timeout=timedelta(seconds=timeout_seconds)),
+            opts=RunCommandOpts(
+                working_directory="/workspace",
+                timeout=timedelta(seconds=timeout_seconds),
+                envs=envs or None,
+            ),
         )
 
     async def exec_python(self, code: str, *, timeout_seconds: int) -> SandboxExecResult:
@@ -214,6 +224,121 @@ class OpenSandboxInstance:
         except Exception as exc:
             raise FileNotFoundError(f"工作区文件不存在：{clean}") from exc
 
+    async def _run_json_helper(
+        self,
+        py_src: str,
+        *,
+        envs: dict[str, str],
+        action_label: str,
+        timeout_seconds: int = 30,
+    ) -> dict[str, Any]:
+        try:
+            execution = await self._run_helper_cmd(
+                f"python -c {shlex.quote(py_src)}",
+                timeout_seconds=timeout_seconds,
+                envs=envs,
+            )
+        except SandboxException as exc:
+            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"{action_label}失败：{exc}") from None
+        exit_code, raw_out, raw_err = _format_execution_streams(execution)
+        if exit_code != 0 or not raw_out.strip():
+            raise SandboxExecutionError(
+                RunCallFailure.REMOTE_ERROR,
+                f"{action_label}失败：{raw_err.strip() or '空返回'}",
+            )
+        try:
+            payload = json.loads(raw_out)
+        except json.JSONDecodeError as exc:
+            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"{action_label}输出无法解析：{exc}") from None
+        if not payload.get("ok"):
+            message = str(payload.get("message") or f"{action_label}失败")
+            if payload.get("error_type") == "FileNotFoundError":
+                raise FileNotFoundError(message)
+            raise ValueError(message)
+        return payload
+
+    async def delete_file(self, rel_path: str) -> None:
+        clean = validate_sandbox_relpath(rel_path)
+        py_src = (
+            "import json, os, stat, sys\n"
+            "base = '/workspace'\n"
+            "rel = os.environ['YP_REL_PATH']\n"
+            "cur = base\n"
+            "for part in rel.split('/'):\n"
+            "  cur = os.path.join(cur, part)\n"
+            "  if os.path.islink(cur):\n"
+            "    sys.stdout.write(json.dumps({'ok': False, 'error_type': 'ValueError', 'message': '不允许删除符号链接路径'}, ensure_ascii=False))\n"
+            "    raise SystemExit(0)\n"
+            "if os.path.isdir(cur):\n"
+            "  sys.stdout.write(json.dumps({'ok': False, 'error_type': 'ValueError', 'message': f'不允许删除目录：{rel}'}, ensure_ascii=False))\n"
+            "  raise SystemExit(0)\n"
+            "if not os.path.exists(cur):\n"
+            "  sys.stdout.write(json.dumps({'ok': False, 'error_type': 'FileNotFoundError', 'message': f'工作区文件不存在：{rel}'}, ensure_ascii=False))\n"
+            "  raise SystemExit(0)\n"
+            "st = os.lstat(cur)\n"
+            "if not stat.S_ISREG(st.st_mode):\n"
+            "  sys.stdout.write(json.dumps({'ok': False, 'error_type': 'ValueError', 'message': f'目标不是常规文件：{rel}'}, ensure_ascii=False))\n"
+            "  raise SystemExit(0)\n"
+            "os.unlink(cur)\n"
+            "sys.stdout.write(json.dumps({'ok': True}, ensure_ascii=False))\n"
+        )
+        await self._run_json_helper(py_src, envs={"YP_REL_PATH": clean}, action_label="沙箱删除文件")
+
+    async def move_file(self, src_rel_path: str, dst_rel_path: str, *, overwrite: bool = False) -> int:
+        src_clean = validate_sandbox_relpath(src_rel_path)
+        dst_clean = validate_sandbox_relpath(dst_rel_path)
+        if src_clean == dst_clean:
+            raise ValueError("源路径与目标路径不能相同")
+        py_src = (
+            "import json, os, stat, sys\n"
+            "base = '/workspace'\n"
+            "src_rel = os.environ['YP_SRC_PATH']\n"
+            "dst_rel = os.environ['YP_DST_PATH']\n"
+            "overwrite = os.environ.get('YP_OVERWRITE') == '1'\n"
+            "def safe_join(rel):\n"
+            "  cur = base\n"
+            "  for part in rel.split('/'):\n"
+            "    cur = os.path.join(cur, part)\n"
+            "    if os.path.islink(cur):\n"
+            "      return None\n"
+            "  return cur\n"
+            "src = safe_join(src_rel)\n"
+            "dst = safe_join(dst_rel)\n"
+            "if src is None or dst is None:\n"
+            "  sys.stdout.write(json.dumps({'ok': False, 'error_type': 'ValueError', 'message': '不允许操作符号链接路径'}, ensure_ascii=False))\n"
+            "  raise SystemExit(0)\n"
+            "if os.path.isdir(src):\n"
+            "  sys.stdout.write(json.dumps({'ok': False, 'error_type': 'ValueError', 'message': f'不允许移动目录：{src_rel}'}, ensure_ascii=False))\n"
+            "  raise SystemExit(0)\n"
+            "if not os.path.exists(src):\n"
+            "  sys.stdout.write(json.dumps({'ok': False, 'error_type': 'FileNotFoundError', 'message': f'工作区源文件不存在：{src_rel}'}, ensure_ascii=False))\n"
+            "  raise SystemExit(0)\n"
+            "if not stat.S_ISREG(os.lstat(src).st_mode):\n"
+            "  sys.stdout.write(json.dumps({'ok': False, 'error_type': 'ValueError', 'message': f'源路径不是常规文件：{src_rel}'}, ensure_ascii=False))\n"
+            "  raise SystemExit(0)\n"
+            "if os.path.isdir(dst):\n"
+            "  sys.stdout.write(json.dumps({'ok': False, 'error_type': 'ValueError', 'message': f'目标路径已存在同名目录：{dst_rel}'}, ensure_ascii=False))\n"
+            "  raise SystemExit(0)\n"
+            "if os.path.exists(dst) and not overwrite:\n"
+            "  sys.stdout.write(json.dumps({'ok': False, 'error_type': 'ValueError', 'message': f'目标文件已存在：{dst_rel}'}, ensure_ascii=False))\n"
+            "  raise SystemExit(0)\n"
+            "os.makedirs(os.path.dirname(dst), exist_ok=True)\n"
+            "os.replace(src, dst)\n"
+            "os.chmod(dst, 0o644)\n"
+            "size = int(os.lstat(dst).st_size)\n"
+            "sys.stdout.write(json.dumps({'ok': True, 'byte_size': size}, ensure_ascii=False))\n"
+        )
+        payload = await self._run_json_helper(
+            py_src,
+            envs={
+                "YP_SRC_PATH": src_clean,
+                "YP_DST_PATH": dst_clean,
+                "YP_OVERWRITE": "1" if overwrite else "0",
+            },
+            action_label="沙箱移动文件",
+        )
+        return int(payload["byte_size"])
+
     async def list_files(self) -> list[SandboxFileEntry]:
         try:
             entries = await self._sandbox.files.search(SearchEntry(path="/workspace", pattern="*"))
@@ -237,37 +362,16 @@ class OpenSandboxInstance:
         return items
 
     async def grep_files(self, query: WorkspaceGrepQuery) -> dict[str, Any]:
-        env = {
-            "YP_GREP_QUERY": json.dumps(query.to_dict(), ensure_ascii=False),
-            "YP_GREP_ROOT": "/workspace",
-        }
-        try:
-            execution = await self._sandbox.commands.run(
-                f"python -c {shlex.quote(GREP_KERNEL_SOURCE)}",
-                opts=RunCommandOpts(
-                    working_directory="/workspace",
-                    timeout=timedelta(seconds=30),
-                    envs=env,
-                ),
-            )
-        except SandboxException as exc:
-            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"沙箱内容检索失败：{exc}") from None
-        exit_code, raw_out, raw_err = _format_execution_streams(execution)
-        if exit_code != 0 or not raw_out.strip():
-            raise SandboxExecutionError(
-                RunCallFailure.REMOTE_ERROR,
-                f"沙箱内容检索失败：{raw_err.strip() or '空返回'}",
-            )
-        try:
-            payload = json.loads(raw_out)
-        except json.JSONDecodeError as exc:
-            raise SandboxExecutionError(RunCallFailure.REMOTE_ERROR, f"沙箱内容检索输出无法解析：{exc}") from None
-        if not payload.get("ok"):
-            err_type = payload.get("error_type")
-            message = str(payload.get("message") or "检索失败")
-            if err_type == "FileNotFoundError":
-                raise FileNotFoundError(message)
-            raise ValueError(message)
+        if query.root not in {"workspace", "input"}:
+            raise ValueError("root 必须为 workspace 或 input")
+        payload = await self._run_json_helper(
+            GREP_KERNEL_SOURCE,
+            envs={
+                "YP_GREP_QUERY": json.dumps(query.to_dict(), ensure_ascii=False),
+                "YP_GREP_ROOT": "/input" if query.root == "input" else "/workspace",
+            },
+            action_label="沙箱内容检索",
+        )
         return payload["data"]
 
     async def write_input_file(self, filename: str, data: bytes) -> int:
@@ -277,6 +381,13 @@ class OpenSandboxInstance:
             await self._sandbox.files.delete_files([full_path])
         await self._sandbox.files.write_file(full_path, data, mode=444)
         return len(data)
+
+    async def read_input_file(self, filename: str) -> bytes:
+        clean = validate_input_filename(filename)
+        try:
+            return await self._sandbox.files.read_bytes(f"/input/{clean}")
+        except Exception as exc:
+            raise FileNotFoundError(f"输入文件不存在：{clean}") from exc
 
     async def delete_input_file(self, filename: str) -> None:
         clean = validate_input_filename(filename)
