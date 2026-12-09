@@ -1,9 +1,27 @@
+from collections.abc import Sequence
+
 from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.types import interrupt
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums.run import InterruptKind
+from app.core.enums.run import InterruptKind, RunCallKind
+from app.core.enums.tool import RecoveryPolicy, ToolEffect
+from app.models.run import AgentRun
 from app.schemas.ask_user import ASK_USER_TOOL_NAME, AskUserOptionIn, AskUserQuestionIn
-from app.services.tools.registry import ToolContext
+from app.services.tools.registry import (
+    ToolCatalogEntry,
+    ToolContext,
+    ToolSourceContext,
+    ToolSpec,
+    supports_tools,
+)
+
+ASK_USER_CATALOG_ENTRY = ToolCatalogEntry(
+    model_name=ASK_USER_TOOL_NAME,
+    display_name="向用户确认",
+    description="在缺少关键决策时向用户发起单题选项确认并挂起等待恢复",
+    tier="system",
+)
 
 
 def format_ask_user_answer(answer: object) -> str:
@@ -56,3 +74,26 @@ def ask_user_tool(_context: ToolContext) -> BaseTool:
     )
     tool.handle_tool_error = True
     return tool
+
+
+class AskUserToolSource:
+    catalog_entries: tuple[ToolCatalogEntry, ...] = (ASK_USER_CATALOG_ENTRY,)
+
+    async def specs(self, _db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
+        if not supports_tools(context.model):
+            return ()
+        return (
+            ToolSpec(
+                name=ASK_USER_CATALOG_ENTRY.model_name,
+                factory=ask_user_tool,
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+                call_kind=RunCallKind.TOOL,
+                display_name=ASK_USER_CATALOG_ENTRY.display_name,
+                consumes_tool_budget=False,
+                uses_execution_slot=False,
+                exclusive_scope="turn",
+            ),
+        )

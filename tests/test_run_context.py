@@ -132,4 +132,4 @@ def test_effective_tool_timeout_uses_injected_settings() -> None:
     )
     assert effective_tool_timeout(120, kind=ToolKind.MCP, settings=settings) == 77
     assert effective_tool_timeout(120, kind=ToolKind.SCRIPT, settings=settings) == 33
-    assert effective_tool_timeout(120, tool_name="execute_python", settings=settings) == 44
+    assert effective_tool_timeout(120, timeout_cap=lambda active: active.code_sandbox.timeout_seconds, settings=settings) == 44

@@ -17,9 +17,16 @@ from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
 from app.services.agents.access import can_access_run_agent
 
-RESERVED_TOOL_NAMES = frozenset({"ls", "read_file", "write_file", "edit_file", "glob", "grep", "execute", "task", "write_todos", "tool_search"})
+LEGACY_RESERVED_TOOL_NAMES = frozenset(
+    {"ls", "read_file", "write_file", "edit_file", "glob", "grep", "execute", "task", "write_todos"}
+)
+RESERVED_TOOL_NAMES = LEGACY_RESERVED_TOOL_NAMES | {"tool_search"}
 TOOL_SPEC_METADATA_KEY = "y_point_tool_spec"
 MAX_LOADED_DEFERRED_TOOLS = 20
+
+
+def supports_tools(model: ModelCatalog | None) -> bool:
+    return model is not None and ModelCapability.TOOLS in (model.verified_capabilities or ())
 
 
 def merge_deferred_tool_selection(previous: dict | None, current: dict | None) -> dict:
@@ -45,6 +52,39 @@ def selected_deferred_tools(state: Mapping[str, Any], run_id: str) -> frozenset[
     return frozenset(name for name in selection.get("names", []) if isinstance(name, str))
 
 
+@dataclass(frozen=True, slots=True)
+class ToolCatalogEntry:
+    model_name: str
+    display_name: str
+    description: str
+    tier: Literal["system", "capability"]
+    capability_key: str | None = None
+    prompt_group: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class InvocationAuditTarget:
+    tool_id: int | None = None
+    tool_version: int | None = None
+    mcp_connection_id: int | None = None
+    mcp_tool_name: str | None = None
+
+    @property
+    def is_valid(self) -> bool:
+        return (self.tool_id is not None and self.tool_version is not None) or (
+            self.mcp_connection_id is not None and self.mcp_tool_name is not None
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ToolSearchMetadata:
+    raw_name: str = ""
+    tool_id: int | None = None
+    tool_version: int | None = None
+    connection_id: int | None = None
+    remote_name: str = ""
+
+
 @dataclass(frozen=True)
 class ToolContext:
     sessions: async_sessionmaker[AsyncSession]
@@ -54,37 +94,51 @@ class ToolContext:
     settings: AppSettings = field(default_factory=AppSettings)
     sandbox_manager: Any = None
     active_call_id: str | None = None
+    supports_vision: bool | None = None
 
     def with_call_id(self, call_id: str | None) -> "ToolContext":
         return replace(self, active_call_id=call_id)
 
-    async def require_active(self, db: AsyncSession, *, enabled: Callable[[AgentRun], bool]) -> AgentRun:
-        run = await db.get(AgentRun, self.run_id)
+    async def check_active(
+        self,
+        db: AsyncSession,
+        *,
+        enabled: Callable[[AgentRun], bool],
+        run: AgentRun | None = None,
+        skip_agent_access: bool = False,
+    ) -> AgentRun | None:
+        resolved = run if run is not None else await db.get(AgentRun, self.run_id)
         owner = await db.get(Admin, self.owner_id)
         now = shanghai_now(naive=True)
         if (
-            run is None
-            or run.owner_id != self.owner_id
-            or run.state != RunState.RUNNING
+            resolved is None
+            or resolved.owner_id != self.owner_id
+            or resolved.state != RunState.RUNNING
             or not self.lease_token
-            or run.lease_token != self.lease_token
-            or run.lease_expires_at is None
-            or run.lease_expires_at <= now
-            or not enabled(run)
+            or resolved.lease_token != self.lease_token
+            or resolved.lease_expires_at is None
+            or resolved.lease_expires_at <= now
+            or not enabled(resolved)
             or owner is None
             or owner.status != 1
             or owner.is_deleted != 0
         ):
-            raise ValueError("工具授权已失效")
-        if not await can_access_run_agent(db, run.agent_id, self.owner_id):
-            raise ValueError("工具授权已失效")
-        if run.model_id is not None:
-            model = await db.get(ModelCatalog, run.model_id)
+            return None
+        if not skip_agent_access and not await can_access_run_agent(db, resolved.agent_id, self.owner_id):
+            return None
+        if resolved.model_id is not None:
+            model = await db.get(ModelCatalog, resolved.model_id)
             if model is None or model.status != 1 or model.is_deleted != 0 or ModelCapability.TOOLS not in (model.verified_capabilities or []):
-                raise ValueError("工具授权已失效")
+                return None
             provider = await db.get(ProviderConnection, model.provider_id)
             if provider is None or provider.status != 1 or provider.is_deleted != 0:
-                raise ValueError("工具授权已失效")
+                return None
+        return resolved
+
+    async def require_active(self, db: AsyncSession, *, enabled: Callable[[AgentRun], bool]) -> AgentRun:
+        run = await self.check_active(db, enabled=enabled)
+        if run is None:
+            raise ValueError("工具授权已失效")
         return run
 
 
@@ -95,13 +149,9 @@ class ToolCallAuthResult:
     skill_phase: SkillActivityPhase | None = None
     call_timeout: int | None = None
     record_invocation: bool = False
-    tool_id: int | None = None
-    tool_version: int | None = None
-    mcp_connection_id: int | None = None
-    mcp_tool_name: str | None = None
+    audit_target: InvocationAuditTarget | None = None
     invocation_effect: ToolEffect = ToolEffect.READ
-    verified_tool: Any = None
-    verified_mcp_tool: Any = None
+    verified_snapshot: Any = None
 
 
 ToolCallAuthorizer = Callable[
@@ -112,6 +162,11 @@ ToolResultHook = Callable[[AsyncSession, ToolContext | None, str, Any], Awaitabl
 ControlStateExtractor = Callable[
     [str, Any, Mapping[str, Any], Mapping[str, frozenset[str]]],
     dict[str, Any],
+]
+SkillFilesLoader = Callable[[AsyncSession, str, int], Awaitable[dict[str, str]]]
+SkillAllowedToolsResolver = Callable[
+    [Mapping[str, str], Sequence[BaseTool], Mapping[str, str], Mapping[str, str]],
+    dict[str, frozenset[str]],
 ]
 
 
@@ -152,6 +207,8 @@ class ToolSpec:
     call_kind: RunCallKind = RunCallKind.TOOL
     display_name: str | None = None
     prompt_fragment: str | None = None
+    prompt_group: str | None = None
+    timeout_cap: Callable[[AppSettings], int] | None = None
     defer_schema: bool = False
     tool_id: int | None = None
     tool_kind: ToolKind | None = None
@@ -167,6 +224,7 @@ class ToolSpec:
     control_plane: bool = False
     exclusive_scope: Literal["turn", "action"] | None = None
     extract_control_state: ControlStateExtractor | None = None
+    search_metadata: ToolSearchMetadata | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,10 +243,28 @@ ToolResolver = Callable[[AsyncSession, AgentRun], Awaitable[ResolvedToolset | tu
 
 
 class ToolSource(Protocol):
+    catalog_entries: Sequence[ToolCatalogEntry] = ()
+
     async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]: ...
 
 
+_BUILTIN_TOOL_SOURCES: dict[str, ToolSource] = {}
+_STATIC_CATALOG_ENTRIES: dict[str, ToolCatalogEntry] = {}
 _TOOL_SOURCES: dict[str, ToolSource] = {}
+_SKILL_FILES_LOADER: SkillFilesLoader | None = None
+_SKILL_ALLOWED_TOOLS_RESOLVER: SkillAllowedToolsResolver | None = None
+
+
+def register_builtin_tool_source(name: str, source: ToolSource) -> None:
+    _BUILTIN_TOOL_SOURCES[name] = source
+
+
+def iter_builtin_tool_sources() -> tuple[ToolSource, ...]:
+    return tuple(_BUILTIN_TOOL_SOURCES.values())
+
+
+def register_catalog_entry(entry: ToolCatalogEntry) -> None:
+    _STATIC_CATALOG_ENTRIES[entry.model_name] = entry
 
 
 def register_tool_source(name: str, source: ToolSource) -> None:
@@ -201,6 +277,53 @@ def unregister_tool_source(name: str) -> None:
 
 def iter_tool_sources() -> tuple[ToolSource, ...]:
     return tuple(_TOOL_SOURCES.values())
+
+
+def iter_catalog_entries() -> tuple[ToolCatalogEntry, ...]:
+    ordered: dict[str, ToolCatalogEntry] = {}
+    for source in (*_BUILTIN_TOOL_SOURCES.values(), *_TOOL_SOURCES.values()):
+        for entry in getattr(source, "catalog_entries", ()):
+            ordered.setdefault(entry.model_name, entry)
+    for entry in _STATIC_CATALOG_ENTRIES.values():
+        ordered.setdefault(entry.model_name, entry)
+    return tuple(ordered.values())
+
+
+def prompt_groups_for_tool_names(tool_names: Sequence[str]) -> tuple[str, ...]:
+    if not tool_names:
+        return ()
+    target = set(tool_names)
+    groups: list[str] = []
+    for entry in iter_catalog_entries():
+        if entry.model_name in target and entry.prompt_group and entry.prompt_group not in groups:
+            groups.append(entry.prompt_group)
+    return tuple(groups)
+
+
+def register_skill_context_provider(
+    loader: SkillFilesLoader,
+    allowed_tools_resolver: SkillAllowedToolsResolver,
+) -> None:
+    global _SKILL_FILES_LOADER, _SKILL_ALLOWED_TOOLS_RESOLVER
+    _SKILL_FILES_LOADER = loader
+    _SKILL_ALLOWED_TOOLS_RESOLVER = allowed_tools_resolver
+
+
+async def load_registered_skill_files(db: AsyncSession, run_id: str, owner_id: int) -> dict[str, str]:
+    if _SKILL_FILES_LOADER is None:
+        return {}
+    return await _SKILL_FILES_LOADER(db, run_id, owner_id)
+
+
+def compute_registered_skill_allowed_tools(
+    skill_files: Mapping[str, str],
+    tools: Sequence[BaseTool],
+    aliases: Mapping[str, str],
+    raw_to_model: Mapping[str, str],
+) -> dict[str, frozenset[str]]:
+    if _SKILL_ALLOWED_TOOLS_RESOLVER is None:
+        return {}
+    return _SKILL_ALLOWED_TOOLS_RESOLVER(skill_files, tools, aliases, raw_to_model)
 
 
 def attach_tool_spec(tool: BaseTool, spec: ToolSpec) -> BaseTool:
@@ -241,10 +364,13 @@ class ToolRegistry:
         *,
         settings: AppSettings | None = None,
         sandbox_manager: Any = None,
+        model: ModelCatalog | None = None,
     ) -> tuple[list[BaseTool], dict[str, bool]]:
         selected = [spec for spec in self._specs.values() if spec.enabled(run)]
         if not selected:
             return [], {}
+        resolved_model = model if model is not None else (await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None)
+        supports_vision = resolved_model is not None and ModelCapability.VISION in (resolved_model.verified_capabilities or ())
         context = ToolContext(
             sessions,
             run.id,
@@ -252,6 +378,7 @@ class ToolRegistry:
             run.lease_token,
             settings=settings if settings is not None else AppSettings(),
             sandbox_manager=sandbox_manager,
+            supports_vision=supports_vision,
         )
         active_required = [spec for spec in selected if spec.require_active_on_resolve]
         if active_required:

@@ -3,11 +3,9 @@ from dataclasses import dataclass
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums.common import Visibility
 from app.core.enums.mcp import McpSelectionMode, McpTransport
 from app.core.enums.tool import ToolBlockReason
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionShare, McpConnectionTool
-from app.models.tool import UserTool
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,7 +83,3 @@ def filter_authorized_connection_tools(
             continue
         result.append(item)
     return result
-
-
-def can_access_script_tool(tool: UserTool, actor_id: int) -> bool:
-    return tool.owner_id == actor_id or tool.visibility == Visibility.PUBLIC

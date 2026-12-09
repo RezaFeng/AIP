@@ -79,6 +79,7 @@ class RuntimeRunConfig:
     max_output_tokens: int | None = None
     model_name: str | None = None
     model_external_id: str | None = None
+    tool_prompt_groups: tuple[str, ...] = ()
     tool_prompt_fragments: tuple[str, ...] = ()
     recursion_limit: int = 9999
 
@@ -88,16 +89,20 @@ class RuntimeRunConfig:
         run: AgentRun,
         tools: Sequence[BaseTool],
         *,
+        tool_specs: Mapping[str, ToolSpec] | None = None,
         context_window: int | None = None,
         model_name: str | None = None,
         model_external_id: str | None = None,
         recursion_limit: int = 9999,
     ) -> "RuntimeRunConfig":
+        groups: list[str] = []
         fragments: list[str] = []
         for tool in tools:
-            spec = get_tool_spec(tool)
+            spec = (tool_specs.get(tool.name) if tool_specs is not None else None) or get_tool_spec(tool)
             if spec is None:
                 continue
+            if spec.prompt_group and spec.prompt_group not in groups:
+                groups.append(spec.prompt_group)
             if spec.prompt_fragment and spec.prompt_fragment not in fragments:
                 fragments.append(spec.prompt_fragment)
         return cls(
@@ -111,6 +116,7 @@ class RuntimeRunConfig:
             max_output_tokens=run.agent_max_output_tokens,
             model_name=model_name,
             model_external_id=model_external_id,
+            tool_prompt_groups=tuple(groups),
             tool_prompt_fragments=tuple(fragments),
             recursion_limit=recursion_limit,
         )
@@ -617,6 +623,7 @@ class HarnessRuntimeAdapter:
         static_system_prompt = build_system_prompt(
             agent_instructions=run_config.system_prompt,
             tool_names=run_config.tool_names,
+            tool_prompt_groups=run_config.tool_prompt_groups,
             tool_prompt_fragments=run_config.tool_prompt_fragments,
             skill_files=skill_files,
             model_id=run_config.model_id,

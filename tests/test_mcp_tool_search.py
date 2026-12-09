@@ -23,12 +23,13 @@ from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.tool import ToolInvocation
 from app.services.mcp.agent_binding import mcp_model_tool_name
-from app.services.mcp.tool_search import search_score, selected_mcp_tools
+from app.services.mcp.tool_source import McpToolSource, authorize_mcp_tool_call
+from app.services.tools.tool_search import search_score, selected_mcp_tools
 from app.services.worker.dispatcher import dispatch_next_run
 from app.services.harness.engine import execute_text_run
 from app.services.runs.interrupts import resolve_interrupt
 from app.services.runs.lifecycle import create_run
-from app.services.tools.assembly import McpToolSource, make_worker_tool_resolver
+from app.services.tools.assembly import make_worker_tool_resolver
 import app.services.mcp.tools as mcp_tools
 from tests.test_mcp_results import remote_server
 from tests.test_mcp_run_sessions import database
@@ -315,8 +316,10 @@ def test_selection_is_scoped_to_run_and_search_handles_chinese():
 
 
 def test_search_paging_duplicate_names_and_revocation(tmp_path, monkeypatch):
-    from app.services.mcp.tool_search import make_tool_search
-    from app.services.tools.registry import ToolContext
+    from app.core.enums.run import RunState
+    from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind
+    from app.services.tools.registry import ToolContext, ToolSearchMetadata, ToolSpec, attach_tool_spec
+    from app.services.tools.tool_search import make_tool_search
     from tests.test_mcp_run_sessions import running
 
     async def exercise():
@@ -354,7 +357,29 @@ def test_search_paging_duplicate_names_and_revocation(tmp_path, monkeypatch):
                 return "此测试不应执行远端操作"
 
             names = [mcp_model_tool_name(1, "search"), mcp_model_tool_name(2, "search")]
-            tools = {name: StructuredTool.from_function(coroutine=read, name=name, description="订单搜索") for name in names}
+            tools = {}
+            for conn_id, name in zip((1, 2), names, strict=True):
+                item = StructuredTool.from_function(coroutine=read, name=name, description="订单搜索")
+                attach_tool_spec(
+                    item,
+                    ToolSpec(
+                        name=name,
+                        factory=lambda _ctx, _t=item: _t,
+                        enabled=lambda _run: True,
+                        requires_approval=conn_id == 2,
+                        effect=ToolEffect.READ,
+                        recovery=RecoveryPolicy.SAFE,
+                        display_name=f"srv_{conn_id} · search",
+                        defer_schema=True,
+                        tool_kind=ToolKind.MCP,
+                        search_metadata=ToolSearchMetadata(
+                            raw_name="search",
+                            connection_id=conn_id,
+                            remote_name="search",
+                        ),
+                    ),
+                )
+                tools[name] = item
             search = make_tool_search(ToolContext(sessions, run.id, 1, run.lease_token), tools)
             assert "runtime" not in search.args
             pages = []
@@ -370,7 +395,23 @@ def test_search_paging_duplicate_names_and_revocation(tmp_path, monkeypatch):
             assert not missing_artifact["loaded_names"]
             async with sessions.begin() as db:
                 (await db.get(McpConnection, 2)).enabled = False
-            with pytest.raises(CustomException):
+            async with sessions() as db:
+                active_run = await db.get(AgentRun, run.id)
+                with pytest.raises(PermissionError, match="MCP 工具授权已失效"):
+                    await authorize_mcp_tool_call(
+                        db,
+                        active_run,
+                        "call-revoked",
+                        "req-revoked",
+                        run.lease_token,
+                        frozenset(),
+                        frozenset(),
+                        connection_id=2,
+                        remote_name="search",
+                    )
+            async with sessions.begin() as db:
+                (await db.get(AgentRun, run.id)).state = RunState.CANCELLED
+            with pytest.raises(ValueError, match="工具授权已失效"):
                 await search.coroutine("*")
 
     asyncio.run(exercise())
@@ -453,10 +494,13 @@ def test_dynamic_single_loaded_schema_still_obeys_context_budget(tmp_path, monke
 @pytest.mark.parametrize("kind", ["openai", "openai_compatible", "ollama", "anthropic", "azure_openai", "gemini", "bedrock"])
 def test_search_uses_existing_provider_tool_schema_adapters(monkeypatch, kind):
     """实际 SDK 仅构造并序列化普通函数声明，不发送付费或真实云请求。"""
+    from cryptography.fernet import Fernet
     from app.services.providers.model_adapter import build_chat_model
-    from app.services.mcp.tool_search import make_tool_search
+    from app.services.tools.tool_search import make_tool_search
     from app.core.credentials import encrypt_credentials
     from app.services.tools.registry import ToolContext
+
+    monkeypatch.setattr(get_config(), "CREDENTIAL_ENCRYPTION_KEY", Fernet.generate_key().decode())
 
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "fixture-only")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "fixture-only")

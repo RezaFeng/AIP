@@ -44,7 +44,7 @@ from app.services.tools.failures import (
     tool_exception_failure,
     tool_result_failure,
 )
-from app.services.tools.registry import ToolSpec, selected_deferred_tools
+from app.services.tools.registry import ToolContext, ToolSpec, selected_deferred_tools
 from app.services.tools.result_cache import resolve_tool_result_cache
 
 _RETRYABLE_TOOL_FAILURES = frozenset(
@@ -244,9 +244,14 @@ async def _execute_authorized_call(
     event_name = tool_name
     invocation_id = None
     invocation_effect = ToolEffect.READ
-    verified_tool = None
-    verified_mcp_tool = None
-    call_timeout = effective_tool_timeout(tool_timeout_seconds, tool_name=tool_name, settings=settings)
+    verified_snapshot = None
+    active_run_verified = False
+    call_timeout = effective_tool_timeout(
+        tool_timeout_seconds,
+        kind=spec.tool_kind if spec is not None else None,
+        timeout_cap=spec.timeout_cap if spec is not None else None,
+        settings=settings,
+    )
     skill_phase = None
     call_kind = spec.call_kind if spec is not None else RunCallKind.TOOL
     display_name = (spec.display_name or tool_name) if spec is not None else tool_name
@@ -275,6 +280,15 @@ async def _execute_authorized_call(
         if run is None or not await can_access_run_agent(db, run.agent_id, run.owner_id):
             raise PermissionError("运行授权已失效")
         owner_id = run.owner_id
+        active_run_verified = (
+            await ToolContext(sessions, run.id, run.owner_id, lease_token, settings=settings).check_active(
+                db,
+                enabled=lambda _current: True,
+                run=run,
+                skip_agent_access=True,
+            )
+            is not None
+        )
         if spec is not None and spec.authorize_call is not None:
             auth = await spec.authorize_call(
                 db,
@@ -292,12 +306,9 @@ async def _execute_authorized_call(
                 skill_phase = auth.skill_phase
             if auth.call_timeout is not None:
                 call_timeout = auth.call_timeout
-            verified_tool = auth.verified_tool
-            verified_mcp_tool = auth.verified_mcp_tool
-            if auth.record_invocation and (
-                (auth.tool_id is not None and auth.tool_version is not None)
-                or (auth.mcp_connection_id is not None and auth.mcp_tool_name is not None)
-            ):
+            verified_snapshot = auth.verified_snapshot
+            target = auth.audit_target
+            if auth.record_invocation and target is not None and target.is_valid:
                 invocation_id = tool_call_id
                 invocation_effect = auth.invocation_effect
                 existing = await db.scalar(select(ToolInvocation).where(ToolInvocation.run_id == run_id, ToolInvocation.call_id == invocation_id))
@@ -312,23 +323,23 @@ async def _execute_authorized_call(
                         ToolInvocation.arguments_hash == arguments_hash,
                         ToolInvocation.state == ToolInvocationState.UNKNOWN,
                     )
-                    if auth.mcp_connection_id is not None:
+                    if target.mcp_connection_id is not None:
                         unknown_query = unknown_query.where(
-                            ToolInvocation.mcp_connection_id == auth.mcp_connection_id,
-                            ToolInvocation.mcp_tool_name == auth.mcp_tool_name,
+                            ToolInvocation.mcp_connection_id == target.mcp_connection_id,
+                            ToolInvocation.mcp_tool_name == target.mcp_tool_name,
                         )
                     else:
-                        unknown_query = unknown_query.where(ToolInvocation.tool_id == auth.tool_id)
+                        unknown_query = unknown_query.where(ToolInvocation.tool_id == target.tool_id)
                     if await db.scalar(unknown_query.limit(1)) is not None:
                         raise PermissionError("同一写操作已有结果未知记录，禁止更换调用 ID 自动补做")
                 db.add(
                     ToolInvocation(
                         run_id=run_id,
                         call_id=invocation_id,
-                        tool_id=auth.tool_id,
-                        tool_version=auth.tool_version,
-                        mcp_connection_id=auth.mcp_connection_id,
-                        mcp_tool_name=auth.mcp_tool_name,
+                        tool_id=target.tool_id,
+                        tool_version=target.tool_version,
+                        mcp_connection_id=target.mcp_connection_id,
+                        mcp_tool_name=target.mcp_tool_name,
                         state=ToolInvocationState.RUNNING,
                         arguments_hash=arguments_hash,
                         is_deleted=0,
@@ -376,8 +387,8 @@ async def _execute_authorized_call(
         try:
             tool_runtime = ToolInvocationRuntime(
                 tool_call_id=tool_call_id,
-                verified_tool=verified_tool,
-                verified_mcp_tool=verified_mcp_tool,
+                verified_snapshot=verified_snapshot,
+                active_run_verified=active_run_verified,
             )
             raw_output = await asyncio.wait_for(
                 tool_obj.ainvoke(
@@ -388,6 +399,8 @@ async def _execute_authorized_call(
             )
             if isinstance(raw_output, ToolMessage):
                 result = raw_output
+            elif isinstance(raw_output, list):
+                result = ToolMessage(content=raw_output, tool_call_id=call_id, name=tool_name)
             else:
                 result = ToolMessage(content=str(raw_output), tool_call_id=call_id, name=tool_name)
         except GraphBubbleUp:

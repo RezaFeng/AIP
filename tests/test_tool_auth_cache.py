@@ -122,11 +122,11 @@ async def _seed_script_tools(sessions, count: int) -> tuple[object, list[tuple[U
 def test_tool_call_reuses_verified_snapshot_without_full_catalog_or_duplicate_lookup(tmp_path: Path, monkeypatch) -> None:
     """单次脚本工具调用只按 tool_id 查询一次 yp_run_tool，不扫描 Run 全部绑定也不重复查库。"""
     monkeypatch.setattr(
-        "app.services.tools.sources_managed.run_script",
+        "app.services.tools.user_tools.run_script",
         lambda *_args, **_kwargs: asyncio.sleep(0, result=json.dumps({"ok": True})),
     )
     monkeypatch.setattr(
-        "app.services.tools.sources_managed.require_script_environment",
+        "app.services.tools.user_tools.require_script_environment",
         lambda *_args, **_kwargs: asyncio.sleep(0, result=None),
     )
 

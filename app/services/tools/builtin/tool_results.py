@@ -1,21 +1,42 @@
 import asyncio
+from collections.abc import Awaitable, Callable, Sequence
 import hashlib
 import json
 from typing import Annotated
 
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import ToolException, tool
 from pydantic import Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.artifact import ArtifactState
-from app.core.enums.tool import ToolKind, ToolResultDelivery, ToolResultScope
+from app.core.enums.run import RunState
+from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind, ToolResultDelivery, ToolResultScope
 from app.core.settings import AppSettings
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
+from app.models.mcp import RunMcpTool
+from app.models.run import AgentRun
+from app.models.tool import RunTool
 from app.services.artifacts.private_blob_store import read_blob
 from app.services.artifacts.store import artifact_root, can_access_result_source, stage_generated_artifact
-from app.services.tools.registry import ToolContext
+from app.services.tools.execution import extract_tool_runtime
+from app.services.tools.registry import ToolCatalogEntry, ToolContext, ToolSourceContext, ToolSpec
+
+TOOL_RESULT_READER_CATALOG_ENTRY = ToolCatalogEntry(
+    model_name="read_tool_result",
+    display_name="分页读取工具结果",
+    description="按字符偏移分段读取大工具结果或大 MCP 响应快照",
+    tier="system",
+)
+
+ResultProducerCheck = Callable[[AsyncSession, AgentRun], Awaitable[bool]]
+_RESULT_PRODUCER_CHECKS: dict[str, ResultProducerCheck] = {}
+
+
+def register_result_producer_check(name: str, check: ResultProducerCheck) -> None:
+    _RESULT_PRODUCER_CHECKS[name] = check
 
 
 def dump_result(value) -> str:
@@ -229,9 +250,12 @@ def result_reader_tool(context: ToolContext):
         artifact_id: Annotated[str, Field(description="超大工具返回中提供的 stored 结果快照 artifact_id")],
         offset: Annotated[int, Field(default=0, ge=0, description="起始字符偏移量（非负整数，默认 0；续读时传入上次返回的 next_offset）")] = 0,
         max_chars: Annotated[int, Field(default=8000, ge=1, le=16000, description="单页最多读取字符数（1 至 16000，默认 8000）")] = 8000,
+        runnable_config: RunnableConfig = None,
     ) -> str:
+        runtime = extract_tool_runtime(runnable_config)
         async with context.sessions() as db:
-            await context.require_active(db, enabled=lambda run: True)
+            if not runtime.active_run_verified:
+                await context.require_active(db, enabled=lambda run: True)
             try:
                 result = await read_result_page(
                     db,
@@ -244,9 +268,38 @@ def result_reader_tool(context: ToolContext):
                 )
             except ValueError as exc:
                 raise ToolException(str(exc) + "；请核对结果引用，不要重复执行原工具。") from None
-            db.expire_all()
-            await context.require_active(db, enabled=lambda run: True)
+            if not runtime.active_run_verified:
+                db.expire_all()
+                await context.require_active(db, enabled=lambda run: True)
             return dump_result(result)
 
     read_tool_result.handle_tool_error = True
     return read_tool_result
+
+
+class ToolResultReaderSource:
+    catalog_entries: tuple[ToolCatalogEntry, ...] = (TOOL_RESULT_READER_CATALOG_ENTRY,)
+
+    async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
+        has_script = await db.scalar(select(RunTool.id).where(RunTool.run_id == run.id).limit(1)) is not None
+        has_mcp = await db.scalar(select(RunMcpTool.id).where(RunMcpTool.run_id == run.id).limit(1)) is not None
+        has_extra = False
+        if not has_script and not has_mcp:
+            for check in tuple(_RESULT_PRODUCER_CHECKS.values()):
+                if await check(db, run):
+                    has_extra = True
+                    break
+        if not has_script and not has_mcp and not has_extra:
+            return ()
+        return (
+            ToolSpec(
+                name=TOOL_RESULT_READER_CATALOG_ENTRY.model_name,
+                factory=result_reader_tool,
+                enabled=lambda current: current.state == RunState.RUNNING,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+                display_name=TOOL_RESULT_READER_CATALOG_ENTRY.display_name,
+                uses_execution_slot=False,
+            ),
+        )

@@ -11,66 +11,256 @@ from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
 from app.services.mcp.agent_binding import load_run_mcp_tools, mcp_model_tool_name
 from app.services.mcp.provider import McpToolProvider
-from app.services.mcp.tool_search import make_tool_search
-from app.services.skills.package_runtime import load_run_skill_files
-from app.services.skills.service import parse_skill_frontmatter
-from app.services.tools.definitions import model_tool_name, skill_tool_catalog, tool_display_name, tool_name_aliases
+import app.services.tools.builtin.workspace as workspace_builtin
+from app.services.tools.builtin.ask_user import AskUserToolSource
+from app.services.tools.builtin.code_execution import CodeExecutionToolSource
+from app.services.tools.builtin.session_files import SessionFileToolSource, has_workspace_file_access
+from app.services.tools.builtin.task_list import TaskListToolSource
+from app.services.tools.builtin.tool_results import ToolResultReaderSource
+from app.services.tools.definitions import (
+    model_tool_name,
+    reserved_tool_names,
+    skill_tool_catalog,
+    tool_display_name,
+    tool_name_aliases,
+)
 from app.services.tools.registry import (
     RESERVED_TOOL_NAMES,
     ResolvedToolset,
+    ToolCatalogEntry,
     ToolContext,
     ToolRegistry,
     ToolResolver,
     ToolSource,
     ToolSourceContext,
     ToolSpec,
+    compute_registered_skill_allowed_tools,
     get_tool_spec,
+    iter_builtin_tool_sources,
     iter_tool_sources,
-)
-from app.services.tools.sandbox.sessions import SandboxSessionManager
-from app.services.tools.sources_builtin import (
-    AskUserToolSource,
-    CodeExecutionToolSource,
-    SessionFileToolSource,
-    SkillToolSource,
-    TaskListToolSource,
-    WorkspaceDelegationToolSource,
-    WorkspaceDeliveryToolSource,
-    WorkspaceToolSource,
+    load_registered_skill_files,
+    register_builtin_tool_source,
+    register_catalog_entry,
     supports_tools,
 )
-from app.services.tools.sources_managed import (
-    McpToolSource,
+from app.services.tools.sandbox.sessions import SandboxSessionManager
+from app.services.tools.tool_search import TOOL_SEARCH_CATALOG_ENTRY, make_tool_search
+from app.services.tools.user_tools import (
     ScriptToolSource,
-    SkillScriptRunnerToolSource,
-    ToolResultReaderSource,
-    authorize_mcp_tool_call,
     authorize_user_tool_call,
     confirm_invocation_success,
-    run_unmanaged_skill_script_entries,
+    load_run_tools,
 )
-from app.services.tools.user_tools import load_run_tools
 
 STATIC_DYNAMIC_TOOL_THRESHOLD = 20
+
+_WRITE_WORKSPACE_ENTRY = ToolCatalogEntry(
+    model_name="write_workspace_file",
+    display_name="写入工作区文件",
+    description="写入或追加会话沙箱 /workspace 中间文本文件",
+    tier="system",
+    prompt_group="sandbox",
+)
+_EDIT_WORKSPACE_ENTRY = ToolCatalogEntry(
+    model_name="edit_workspace_file",
+    display_name="编辑工作区文件",
+    description="精确替换会话沙箱 /workspace 文本文件片段并返回带行号上下文预览",
+    tier="system",
+    prompt_group="sandbox",
+)
+_READ_WORKSPACE_ENTRY = ToolCatalogEntry(
+    model_name="read_workspace_file",
+    display_name="读取工作区文件",
+    description="按行号范围分页读取会话沙箱 /workspace 文本文件",
+    tier="system",
+    prompt_group="sandbox",
+)
+_GLOB_WORKSPACE_ENTRY = ToolCatalogEntry(
+    model_name="glob_workspace_files",
+    display_name="匹配工作区文件",
+    description="按通配符与目录范围检索会话沙箱 /workspace 文件清单（按修改时间倒序）",
+    tier="system",
+    prompt_group="sandbox",
+)
+_GREP_WORKSPACE_ENTRY = ToolCatalogEntry(
+    model_name="grep_workspace_files",
+    display_name="检索工作区内容",
+    description="按正则表达式或字面量检索会话沙箱 /workspace 文本内容与行号上下文",
+    tier="system",
+    prompt_group="sandbox",
+)
+_DELETE_WORKSPACE_ENTRY = ToolCatalogEntry(
+    model_name="delete_workspace_file",
+    display_name="删除工作区文件",
+    description="删除会话沙箱 /workspace 中的指定文件",
+    tier="system",
+    prompt_group="sandbox",
+)
+_MOVE_WORKSPACE_ENTRY = ToolCatalogEntry(
+    model_name="move_workspace_file",
+    display_name="移动工作区文件",
+    description="在会话沙箱 /workspace 内移动或重命名指定文件",
+    tier="system",
+    prompt_group="sandbox",
+)
+
+
+class WorkspaceToolSource:
+    @property
+    def catalog_entries(self) -> tuple[ToolCatalogEntry, ...]:
+        entries: list[ToolCatalogEntry] = [
+            _WRITE_WORKSPACE_ENTRY,
+            _EDIT_WORKSPACE_ENTRY,
+            _READ_WORKSPACE_ENTRY,
+            _GLOB_WORKSPACE_ENTRY,
+            _GREP_WORKSPACE_ENTRY,
+        ]
+        if getattr(workspace_builtin, "delete_workspace_file_tool", None) is not None:
+            entries.append(_DELETE_WORKSPACE_ENTRY)
+        if getattr(workspace_builtin, "move_workspace_file_tool", None) is not None:
+            entries.append(_MOVE_WORKSPACE_ENTRY)
+        return tuple(entries)
+
+    async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
+        if not await has_workspace_file_access(db, run, context=context):
+            return ()
+        specs: list[ToolSpec] = [
+            ToolSpec(
+                name=_WRITE_WORKSPACE_ENTRY.model_name,
+                factory=lambda tool_context: workspace_builtin.write_workspace_file_tool(
+                    tool_context,
+                    sandbox_manager=context.sandbox_manager,
+                ),
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.IDEMPOTENT,
+                display_name=_WRITE_WORKSPACE_ENTRY.display_name,
+                prompt_group=_WRITE_WORKSPACE_ENTRY.prompt_group,
+                uses_execution_slot=False,
+            ),
+            ToolSpec(
+                name=_EDIT_WORKSPACE_ENTRY.model_name,
+                factory=lambda tool_context: workspace_builtin.edit_workspace_file_tool(
+                    tool_context,
+                    sandbox_manager=context.sandbox_manager,
+                ),
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.IDEMPOTENT,
+                display_name=_EDIT_WORKSPACE_ENTRY.display_name,
+                prompt_group=_EDIT_WORKSPACE_ENTRY.prompt_group,
+                uses_execution_slot=False,
+            ),
+            ToolSpec(
+                name=_READ_WORKSPACE_ENTRY.model_name,
+                factory=lambda tool_context: workspace_builtin.read_workspace_file_tool(
+                    tool_context,
+                    sandbox_manager=context.sandbox_manager,
+                ),
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+                display_name=_READ_WORKSPACE_ENTRY.display_name,
+                prompt_group=_READ_WORKSPACE_ENTRY.prompt_group,
+                uses_execution_slot=False,
+            ),
+            ToolSpec(
+                name=_GLOB_WORKSPACE_ENTRY.model_name,
+                factory=lambda tool_context: workspace_builtin.glob_workspace_files_tool(
+                    tool_context,
+                    sandbox_manager=context.sandbox_manager,
+                ),
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+                display_name=_GLOB_WORKSPACE_ENTRY.display_name,
+                prompt_group=_GLOB_WORKSPACE_ENTRY.prompt_group,
+                uses_execution_slot=False,
+            ),
+            ToolSpec(
+                name=_GREP_WORKSPACE_ENTRY.model_name,
+                factory=lambda tool_context: workspace_builtin.grep_workspace_files_tool(
+                    tool_context,
+                    sandbox_manager=context.sandbox_manager,
+                ),
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+                display_name=_GREP_WORKSPACE_ENTRY.display_name,
+                prompt_group=_GREP_WORKSPACE_ENTRY.prompt_group,
+                uses_execution_slot=False,
+            ),
+        ]
+        delete_factory = getattr(workspace_builtin, "delete_workspace_file_tool", None)
+        if delete_factory is not None:
+            specs.append(
+                ToolSpec(
+                    name=_DELETE_WORKSPACE_ENTRY.model_name,
+                    factory=lambda tool_context, _f=delete_factory: _f(
+                        tool_context,
+                        sandbox_manager=context.sandbox_manager,
+                    ),
+                    enabled=lambda current: current.id == run.id,
+                    requires_approval=False,
+                    effect=ToolEffect.READ,
+                    recovery=RecoveryPolicy.IDEMPOTENT,
+                    display_name=_DELETE_WORKSPACE_ENTRY.display_name,
+                    prompt_group=_DELETE_WORKSPACE_ENTRY.prompt_group,
+                    uses_execution_slot=False,
+                )
+            )
+        move_factory = getattr(workspace_builtin, "move_workspace_file_tool", None)
+        if move_factory is not None:
+            specs.append(
+                ToolSpec(
+                    name=_MOVE_WORKSPACE_ENTRY.model_name,
+                    factory=lambda tool_context, _f=move_factory: _f(
+                        tool_context,
+                        sandbox_manager=context.sandbox_manager,
+                    ),
+                    enabled=lambda current: current.id == run.id,
+                    requires_approval=False,
+                    effect=ToolEffect.READ,
+                    recovery=RecoveryPolicy.IDEMPOTENT,
+                    display_name=_MOVE_WORKSPACE_ENTRY.display_name,
+                    prompt_group=_MOVE_WORKSPACE_ENTRY.prompt_group,
+                    uses_execution_slot=False,
+                )
+            )
+        return tuple(specs)
+
+
+def register_builtin_tool_sources() -> None:
+    register_builtin_tool_source("session_files", SessionFileToolSource())
+    register_builtin_tool_source("workspace_files", WorkspaceToolSource())
+    register_builtin_tool_source("tool_results", ToolResultReaderSource())
+    register_catalog_entry(TOOL_SEARCH_CATALOG_ENTRY)
+    register_builtin_tool_source("task_list", TaskListToolSource())
+    register_builtin_tool_source("ask_user", AskUserToolSource())
+    register_builtin_tool_source("code_execution", CodeExecutionToolSource())
+    register_builtin_tool_source("script_tools", ScriptToolSource())
+
+
+register_builtin_tool_sources()
 
 __all__ = [
     "AskUserToolSource",
     "CodeExecutionToolSource",
-    "McpToolSource",
     "ResolvedToolset",
     "STATIC_DYNAMIC_TOOL_THRESHOLD",
     "ScriptToolSource",
     "SessionFileToolSource",
-    "SkillScriptRunnerToolSource",
-    "SkillToolSource",
     "TaskListToolSource",
     "ToolResolver",
     "ToolResultReaderSource",
+    "ToolSourceContext",
     "WorkerToolResolver",
-    "WorkspaceDelegationToolSource",
-    "WorkspaceDeliveryToolSource",
     "WorkspaceToolSource",
-    "authorize_mcp_tool_call",
     "authorize_user_tool_call",
     "collect_tool_specs",
     "compute_skill_allowed_tools",
@@ -78,27 +268,14 @@ __all__ = [
     "default_tool_sources",
     "finalize_resolved_toolset",
     "make_worker_tool_resolver",
+    "register_builtin_tool_sources",
     "resolve_run_toolset",
-    "run_unmanaged_skill_script_entries",
     "supports_tools",
 ]
 
 
 def default_tool_sources() -> tuple[ToolSource, ...]:
-    return (
-        SessionFileToolSource(),
-        WorkspaceToolSource(),
-        WorkspaceDelegationToolSource(),
-        WorkspaceDeliveryToolSource(),
-        CodeExecutionToolSource(),
-        SkillScriptRunnerToolSource(),
-        SkillToolSource(),
-        TaskListToolSource(),
-        AskUserToolSource(),
-        ToolResultReaderSource(),
-        ScriptToolSource(),
-        McpToolSource(),
-    )
+    return iter_builtin_tool_sources()
 
 
 def collect_tool_specs(tools: Sequence[BaseTool], available_tools: Sequence) -> dict[str, ToolSpec]:
@@ -133,36 +310,12 @@ def compute_skill_allowed_tools(
     available_tools: Sequence,
     mcp_rows: Sequence,
 ) -> dict[str, frozenset[str]]:
-    authorized_names = {item.name for item in tools}
     raw_to_model = {item.name: model_tool_name(item) for item in available_tools}
     for row, _conn in mcp_rows:
         model_name = mcp_model_tool_name(row.connection_id, row.remote_name)
         raw_to_model.setdefault(row.remote_name, model_name)
         raw_to_model.setdefault(row.display_name, model_name)
-    result: dict[str, frozenset[str]] = {}
-    for path, content in skill_files.items():
-        if not path.endswith("/SKILL.md"):
-            continue
-        parts = path.split("/")
-        if len(parts) < 4:
-            continue
-        skill_name = parts[2]
-        try:
-            frontmatter = parse_skill_frontmatter(content)
-        except ValueError:
-            continue
-        if not frontmatter.allowed_tools:
-            continue
-        allowed: set[str] = set()
-        for declared in frontmatter.allowed_tools:
-            if declared in authorized_names:
-                allowed.add(declared)
-            elif declared in aliases and aliases[declared] in authorized_names:
-                allowed.add(aliases[declared])
-            elif declared in raw_to_model and raw_to_model[declared] in authorized_names:
-                allowed.add(raw_to_model[declared])
-        result[skill_name] = frozenset(allowed)
-    return result
+    return compute_registered_skill_allowed_tools(skill_files, tools, aliases, raw_to_model)
 
 
 def finalize_resolved_toolset(
@@ -197,12 +350,16 @@ def finalize_resolved_toolset(
     if deferred_tools:
         if any(item.name == "tool_search" for item in tools):
             return "runtime_error"
-        search_tool = make_tool_search(ToolContext(sessions, run.id, run.owner_id, lease_token, settings=settings), deferred_tools)
+        search_tool = make_tool_search(
+            ToolContext(sessions, run.id, run.owner_id, lease_token, settings=settings),
+            deferred_tools,
+            tool_specs,
+        )
         tools.append(search_tool)
         search_spec = get_tool_spec(search_tool)
         if search_spec is not None:
             tool_specs[search_tool.name] = search_spec
-    existing_names = {item.name for item in tools} | RESERVED_TOOL_NAMES | {"tool_search"}
+    existing_names = {item.name for item in tools} | reserved_tool_names()
     aliases = tool_name_aliases(available_tools, existing_names)
     for row, _conn in available_mcp:
         target = mcp_model_tool_name(row.connection_id, row.remote_name)
@@ -255,7 +412,7 @@ async def resolve_run_toolset(
         available_mcp = await load_run_mcp_tools(db, run.id, run.owner_id, run=run, settings=settings.mcp)
     except Exception:
         return "tool_access_revoked"
-    skill_files = await load_run_skill_files(db, run.id, run.owner_id)
+    skill_files = await load_registered_skill_files(db, run.id, run.owner_id)
     finalized = finalize_resolved_toolset(
         sessions=sessions,
         run=run,
@@ -294,7 +451,7 @@ class WorkerToolResolver:
         model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
         run_tools = await load_run_tools(db, run.id, run.owner_id, run=run, settings=self._settings.mcp)
         run_mcp_tools = await load_run_mcp_tools(db, run.id, run.owner_id, run=run, settings=self._settings.mcp)
-        skill_files = await load_run_skill_files(db, run.id, run.owner_id)
+        skill_files = await load_registered_skill_files(db, run.id, run.owner_id)
         source_context = ToolSourceContext(
             sessions=self._sessions,
             mcp_provider=self._mcp_provider,
@@ -316,6 +473,7 @@ class WorkerToolResolver:
             self._sessions,
             settings=self._settings,
             sandbox_manager=self._sandbox_manager,
+            model=model,
         )
         available_tools = [item for item, _ in run_tools]
         finalized = finalize_resolved_toolset(

@@ -1,16 +1,22 @@
+from collections.abc import Sequence
 import json
 from contextlib import suppress
-from langchain_core.tools import BaseTool, ToolException, tool
 from pathlib import Path
-from pydantic import Field
-from sqlalchemy import delete, select
 from typing import Annotated
 
+from langchain_core.runnables import RunnableConfig
+from langchain_core.tools import BaseTool, ToolException, tool
+from pydantic import Field
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
-from app.core.enums.tool import ToolFeedbackFailure
+from app.core.enums.run import RunState
+from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolEffect, ToolFeedbackFailure
 from app.core.settings import AppSettings, ArtifactStorageSettings
 from app.models.artifact import Artifact, ArtifactSource
-from app.models.run import RunArtifactRead
+from app.models.run import AgentRun, RunArtifactRead
+from app.models.workspace import WorkspaceDispatch
 from app.services.artifacts.private_blob_store import delete_blob
 from app.services.artifacts.session_scope import (
     find_readable_session_file,
@@ -23,9 +29,64 @@ from app.services.artifacts.store import (
     artifact_root,
     stage_generated_artifact,
 )
-from app.services.tools.registry import ToolContext
+from app.services.tools.execution import extract_tool_runtime
+from app.services.tools.registry import (
+    ToolCatalogEntry,
+    ToolContext,
+    ToolSourceContext,
+    ToolSpec,
+    supports_tools,
+)
 from app.services.tools.sandbox.contract import validate_sandbox_relpath
 from app.services.tools.sandbox.sessions import SandboxSessionManager, resolve_tool_sandbox_manager
+
+_LIST_SESSION_FILES_ENTRY = ToolCatalogEntry(
+    model_name="list_session_files",
+    display_name="列出会话文件",
+    description="列出当前会话（及授权工作区交接）内的历史上传附件与已生成产物",
+    tier="system",
+)
+_READ_SESSION_FILE_ENTRY = ToolCatalogEntry(
+    model_name="read_session_file",
+    display_name="分页读取会话文件",
+    description="按字符偏移分页读取当前会话内的历史上传附件或生成产物正文",
+    tier="system",
+)
+_PUBLISH_WORKSPACE_FILE_ENTRY = ToolCatalogEntry(
+    model_name="publish_workspace_file",
+    display_name="发布工作区文件",
+    description="将 /workspace 中的任意文本或二进制文件发布为可下载交付物卡片",
+    tier="system",
+    prompt_group="sandbox",
+)
+_DELETE_SESSION_FILE_ENTRY = ToolCatalogEntry(
+    model_name="delete_session_file",
+    display_name="删除待发布文件",
+    description="撤回本轮待发布生成产物",
+    tier="system",
+)
+
+
+async def has_workspace_file_access(db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> bool:
+    if not supports_tools(context.model):
+        return False
+    workspace_chat = run.session_id is None and await db.scalar(
+        select(WorkspaceDispatch.thread_id).where(WorkspaceDispatch.fallback_run_id == run.id),
+    )
+    has_code_exec = (
+        context.settings.code_sandbox.enabled
+        and BuiltinCapability.CODE_EXECUTION.value in (run.agent_builtin_capabilities or ())
+    )
+    return not (run.session_id is None and not workspace_chat and not has_code_exec)
+
+
+async def _resolve_active_run(db: AsyncSession, context: ToolContext, runnable_config: RunnableConfig | None) -> AgentRun:
+    runtime = extract_tool_runtime(runnable_config)
+    if runtime.active_run_verified:
+        run = await db.get(AgentRun, context.run_id)
+        if run is not None and run.owner_id == context.owner_id and run.state == RunState.RUNNING and run.lease_token == context.lease_token:
+            return run
+    return await context.require_active(db, enabled=lambda current: current.id == context.run_id)
 
 
 def list_session_files_tool(context: ToolContext) -> BaseTool:
@@ -38,9 +99,9 @@ def list_session_files_tool(context: ToolContext) -> BaseTool:
             "若本轮未涉及任何附件或历史文件请勿盲目调用；查看沙箱 /workspace 本地工作文件请改用 glob_workspace_files。"
         ),
     )
-    async def list_session_files() -> str:
+    async def list_session_files(runnable_config: RunnableConfig = None) -> str:
         async with context.sessions() as db:
-            run = await context.require_active(db, enabled=lambda current: current.id == context.run_id)
+            run = await _resolve_active_run(db, context, runnable_config)
             items = await list_scoped_session_files(db, run, context.owner_id)
         return json.dumps(
             [
@@ -72,11 +133,12 @@ def read_session_file_tool(context: ToolContext) -> BaseTool:
         artifact_id: Annotated[str, Field(description="来自 list_session_files 或上下文附件元信息的有效文件 artifact_id")],
         offset: Annotated[int, Field(default=0, ge=0, description="起始字符偏移量（非负整数，默认 0）")] = 0,
         max_chars: Annotated[int, Field(default=8000, ge=1, le=16000, description="单次最多读取字符数（1 至 16000，默认 8000）")] = 8000,
+        runnable_config: RunnableConfig = None,
     ) -> str:
         if type(offset) is not int or offset < 0 or type(max_chars) is not int or not 1 <= max_chars <= 16000:
             raise ToolException("offset 须为非负整数且 max_chars 须在 1 至 16000 之间")
         async with context.sessions() as db:
-            run = await context.require_active(db, enabled=lambda current: current.id == context.run_id)
+            run = await _resolve_active_run(db, context, runnable_config)
             item = await find_readable_session_file(db, run, context.owner_id, artifact_id)
             if item is None:
                 raise ToolException(
@@ -110,7 +172,7 @@ def read_session_file_tool(context: ToolContext) -> BaseTool:
         end_offset = offset + len(chunk)
         has_more = end_offset < len(extracted)
         async with context.sessions.begin() as db:
-            run = await context.require_active(db, enabled=lambda current: current.id == context.run_id)
+            run = await _resolve_active_run(db, context, runnable_config)
             verified = await find_readable_session_file(db, run, context.owner_id, artifact_id)
             if verified is None:
                 raise ValueError("文件不可读取")
@@ -161,6 +223,7 @@ def publish_workspace_file_tool(
         path: Annotated[str, Field(description="已存在的 /workspace 相对路径（如 reports/summary.md 或 report.docx）")],
         filename: Annotated[str | None, Field(default=None, description="可选；展示给用户的单级交付文件名（不含路径分隔符），缺省时沿用原文件名")] = None,
         overwrite: Annotated[bool, Field(default=True, description="为 True（默认）时覆盖本轮同名待发布交付物")] = True,
+        runnable_config: RunnableConfig = None,
     ) -> str:
         cleaned = path.strip() if isinstance(path, str) else ""
         if not cleaned:
@@ -169,7 +232,7 @@ def publish_workspace_file_tool(
             cleaned = cleaned.removeprefix("/workspace/")
 
         async with context.sessions() as db:
-            run = await context.require_active(db, enabled=lambda current: current.id == context.run_id)
+            run = await _resolve_active_run(db, context, runnable_config)
         try:
             rel_posix = validate_sandbox_relpath(cleaned)
         except ValueError as exc:
@@ -243,6 +306,7 @@ def delete_session_file_tool(context: ToolContext) -> BaseTool:
     )
     async def delete_session_file(
         artifact_id: Annotated[str, Field(description="本轮待撤回的 PENDING 生成产物 artifact_id")],
+        runnable_config: RunnableConfig = None,
     ) -> str:
         clean_id = artifact_id.strip() if isinstance(artifact_id, str) else ""
         if not clean_id:
@@ -250,7 +314,7 @@ def delete_session_file_tool(context: ToolContext) -> BaseTool:
         storage_key: str | None = None
         filename = ""
         async with context.sessions.begin() as db:
-            await context.require_active(db, enabled=lambda current: current.id == context.run_id)
+            await _resolve_active_run(db, context, runnable_config)
             item = await db.scalar(
                 select(Artifact).where(
                     Artifact.id == clean_id,
@@ -283,3 +347,60 @@ def delete_session_file_tool(context: ToolContext) -> BaseTool:
 
     delete_session_file.handle_tool_error = True
     return delete_session_file
+
+
+class SessionFileToolSource:
+    catalog_entries: tuple[ToolCatalogEntry, ...] = (
+        _LIST_SESSION_FILES_ENTRY,
+        _READ_SESSION_FILE_ENTRY,
+        _PUBLISH_WORKSPACE_FILE_ENTRY,
+        _DELETE_SESSION_FILE_ENTRY,
+    )
+
+    async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
+        if not await has_workspace_file_access(db, run, context=context):
+            return ()
+        return (
+            ToolSpec(
+                name=_LIST_SESSION_FILES_ENTRY.model_name,
+                factory=list_session_files_tool,
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+                display_name=_LIST_SESSION_FILES_ENTRY.display_name,
+                uses_execution_slot=False,
+            ),
+            ToolSpec(
+                name=_READ_SESSION_FILE_ENTRY.model_name,
+                factory=read_session_file_tool,
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+                display_name=_READ_SESSION_FILE_ENTRY.display_name,
+                uses_execution_slot=False,
+            ),
+            ToolSpec(
+                name=_PUBLISH_WORKSPACE_FILE_ENTRY.model_name,
+                factory=lambda tool_context: publish_workspace_file_tool(tool_context, sandbox_manager=context.sandbox_manager),
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.IDEMPOTENT,
+                staged=True,
+                display_name=_PUBLISH_WORKSPACE_FILE_ENTRY.display_name,
+                prompt_group=_PUBLISH_WORKSPACE_FILE_ENTRY.prompt_group,
+                uses_execution_slot=False,
+            ),
+            ToolSpec(
+                name=_DELETE_SESSION_FILE_ENTRY.model_name,
+                factory=delete_session_file_tool,
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.IDEMPOTENT,
+                display_name=_DELETE_SESSION_FILE_ENTRY.display_name,
+                uses_execution_slot=False,
+            ),
+        )

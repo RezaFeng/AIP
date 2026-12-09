@@ -1,3 +1,11 @@
+from app.services.mcp.tool_source import register_mcp_tool_source
+from app.services.skills.tool_sources import register_skill_tool_sources
 from app.services.tools.approval import register_tool_approval_interrupt_handler
+from app.services.tools.assembly import register_builtin_tool_sources
+from app.services.workspace.hooks import register_workspace_run_hooks
 
+register_builtin_tool_sources()
+register_workspace_run_hooks()
+register_skill_tool_sources()
+register_mcp_tool_source()
 register_tool_approval_interrupt_handler()

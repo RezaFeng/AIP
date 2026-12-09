@@ -1,19 +1,18 @@
 import asyncio
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import timedelta
 from itertools import islice
 from jsonschema import Draft202012Validator
 from langchain_core.tools import ToolException
 from loguru import logger
-from sqlalchemy import ColumnElement, delete, func, select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from sqlalchemy.orm import InstrumentedAttribute
 from time import perf_counter
 from typing import Any
 from uuid import uuid4
@@ -29,16 +28,16 @@ def effective_tool_timeout(
     agent_timeout: int,
     *,
     kind: ToolKind | None = None,
-    tool_name: str | None = None,
+    timeout_cap: Callable[[AppSettings], int] | None = None,
     settings: AppSettings | None = None,
 ) -> int:
     active = settings if settings is not None else AppSettings()
+    if timeout_cap is not None:
+        return min(agent_timeout, timeout_cap(active))
     if kind == ToolKind.MCP:
         return min(agent_timeout, active.mcp.call_timeout_seconds)
     if kind == ToolKind.SCRIPT:
         return min(agent_timeout, active.script_sandbox.execution_timeout_seconds)
-    if tool_name == "execute_python":
-        return min(agent_timeout, active.code_sandbox.timeout_seconds)
     return agent_timeout
 
 
@@ -164,33 +163,14 @@ def record_tool_execution_metric(
         )
 
 
-@dataclass(frozen=True, slots=True)
-class VerifiedToolSnapshot:
-    run_id: str
-    tool_id: int
-    tool: Any
-    version: Any
-    tool_timeout_seconds: int | None
-
-
-@dataclass(frozen=True, slots=True)
-class VerifiedMcpToolSnapshot:
-    run_id: str
-    connection_id: int
-    remote_name: str
-    row: Any
-    connection: Any
-    tool_timeout_seconds: int | None
-
-
 TOOL_RUNTIME_CONFIG_KEY = "yp_tool_runtime"
 
 
 @dataclass(frozen=True, slots=True)
 class ToolInvocationRuntime:
     tool_call_id: str | None = None
-    verified_tool: VerifiedToolSnapshot | None = None
-    verified_mcp_tool: VerifiedMcpToolSnapshot | None = None
+    verified_snapshot: Any = None
+    active_run_verified: bool = False
 
 
 def extract_tool_runtime(config: Mapping[str, Any] | None) -> ToolInvocationRuntime:

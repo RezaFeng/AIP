@@ -32,7 +32,7 @@ def test_category_timeouts_use_agent_and_deployment_limits() -> None:
     assert effective_tool_timeout(120, kind=ToolKind.MCP, settings=settings) == 120
     assert effective_tool_timeout(600, kind=ToolKind.SCRIPT, settings=settings) == 90
     assert effective_tool_timeout(45, kind=ToolKind.SCRIPT, settings=settings) == 45
-    assert effective_tool_timeout(600, tool_name="read_file", settings=settings) == 600
+    assert effective_tool_timeout(600, settings=settings) == 600
 
 
 @pytest.mark.parametrize("mode", ["success", "initialize", "discover", "invoke", "combined"])

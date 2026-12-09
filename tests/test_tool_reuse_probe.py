@@ -30,11 +30,12 @@ from app.models.skill import RunSkill, Skill, SkillVersion
 from app.models.skill import SkillScript
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
 from app.services.mcp.agent_binding import mcp_model_tool_name
+from app.services.mcp.tool_source import McpToolSource
 from app.services.runs.lifecycle import claim_run, create_run
 from app.services.tools.call_runner import execute_governed_tool_call
-from app.services.tools.registry import ToolCachePolicy, ToolCallAuthResult, ToolContext, ToolSourceContext, ToolSpec
+from app.services.tools.registry import InvocationAuditTarget, ToolCachePolicy, ToolCallAuthResult, ToolContext, ToolSourceContext, ToolSpec
 from app.services.tools.result_cache import resolve_tool_result_cache
-from app.services.tools.assembly import McpToolSource, ScriptToolSource
+from app.services.tools.user_tools import ScriptToolSource
 
 
 class _MemoryRedis:
@@ -302,8 +303,7 @@ def test_middleware_executes_single_auth_and_emits_unified_metrics(tmp_path: Pat
                     call_kind=RunCallKind.MCP,
                     display_name="lookup_snapshot",
                     record_invocation=True,
-                    tool_id=7,
-                    tool_version=1,
+                    audit_target=InvocationAuditTarget(tool_id=7, tool_version=1),
                     invocation_effect=ToolEffect.READ,
                 )
 

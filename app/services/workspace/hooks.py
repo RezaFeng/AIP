@@ -25,6 +25,7 @@ from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError, cance
 from app.services.workspace.handoff import can_read_workspace_sources, workspace_answer, workspace_origin, workspace_run_visible
 from app.services.workspace.orchestrator import workspace_runs
 from app.services.workspace.stream import record_workspace_event
+from app.services.workspace.tool_sources import register_workspace_tool_sources
 
 WORKSPACE_HOOK_NAME = "workspace"
 WORKSPACE_PARALLEL_LIMIT = 2
@@ -308,3 +309,4 @@ def register_workspace_run_hooks() -> None:
     register_run_dispatch_filter(WORKSPACE_HOOK_NAME, workspace_dispatch_blocked_predicate)
     register_interrupt_persisted_listener(WORKSPACE_HOOK_NAME, on_workspace_interrupt_persisted)
     register_run_access_guard(WORKSPACE_HOOK_NAME, guard_workspace_read_access)
+    register_workspace_tool_sources()

@@ -297,7 +297,7 @@ def test_selected_skills_only_locks_on_explicit_write_and_read_auth_is_lightweig
     from sqlalchemy import event
     from app.models.agent import AgentConfig
     from app.models.skill import Skill, SkillVersion
-    import app.services.tools.assembly as assembly_module
+    import app.services.skills.tool_sources as skill_sources_module
     from app.services.harness.engine import execute_text_run
     from app.services.runs.lifecycle import claim_run, create_run
     from app.services.skills.service import selected_skills
@@ -413,14 +413,14 @@ def test_selected_skills_only_locks_on_explicit_write_and_read_auth_is_lightweig
                 await snapshot_run_skills(db, run.id, 1, 1)
 
             load_calls = 0
-            original_loader = assembly_module.load_run_skill_files
+            original_loader = skill_sources_module.load_run_skill_files
 
             async def counted_loader(db, run_id, owner_id):
                 nonlocal load_calls
                 load_calls += 1
                 return await original_loader(db, run_id, owner_id)
 
-            monkeypatch.setattr(assembly_module, "load_run_skill_files", counted_loader)
+            monkeypatch.setattr(skill_sources_module, "load_run_skill_files", counted_loader)
             model = SkillModel(
                 responses=[
                     AIMessage(

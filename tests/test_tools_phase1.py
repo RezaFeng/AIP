@@ -25,7 +25,7 @@ from app.models.run import RunArtifactRead
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.artifacts.store import artifact_root, stage_generated_artifact, storage_path
 from app.services.tools.definitions import list_builtin_tools
-from app.services.mcp.tool_search import MAX_LOADED_DEFERRED_TOOLS, merge_selection
+from app.services.tools.tool_search import MAX_LOADED_DEFERRED_TOOLS, merge_selection
 from app.services.runs.queries import load_run_calls
 from app.services.tools.assembly import resolve_run_toolset
 from app.services.runs.events import append_tool_event
@@ -71,7 +71,8 @@ def test_legacy_tools_removed_and_builtin_catalog_unified(tmp_path: Path) -> Non
                     model_id=1,
                 )
                 claimed = await claim_run(db, run.id)
-                tools, interrupt_on = await make_worker_tool_resolver(sessions)(db, claimed)
+                resolved = await make_worker_tool_resolver(sessions)(db, claimed)
+                tools, interrupt_on = resolved.tools, resolved.interrupt_on
                 tool_names = {tool.name for tool in tools}
                 assert "list_text_artifacts" not in tool_names
                 assert "read_text_artifact" not in tool_names
@@ -339,14 +340,15 @@ def test_cumulative_tool_search_merge_and_script_deferral(tmp_path: Path, monkey
                     db.add(RunTool(run_id=claimed.id, tool_id=500 + idx, tool_version=1, content_hash=digest, requires_approval=False))
                 await db.flush()
 
+                app_settings = get_config().to_app_settings()
                 toolset = await resolve_run_toolset(
                     db,
                     sessions,
                     claimed,
                     claimed.lease_token,
-                    make_worker_tool_resolver(sessions, sources=(ScriptToolSource(),)),
+                    make_worker_tool_resolver(sessions, sources=(ScriptToolSource(),), settings=app_settings),
                     resume=False,
-                    settings=get_config().to_app_settings(),
+                    settings=app_settings,
                 )
                 assert not isinstance(toolset, str)
                 tools = toolset.tools
@@ -398,8 +400,8 @@ def test_simplified_read_tool_result_verifies_hash_internally(tmp_path: Path) ->
                 )
                 claimed = await claim_run(db, run.id)
 
-            ctx = ToolContext(sessions, claimed.id, 1, claimed.lease_token)
-            big_payload = json.dumps({"items": ["值" * 300 for _ in range(25)]}, ensure_ascii=False)
+            ctx = ToolContext(sessions, claimed.id, 1, claimed.lease_token, settings=get_config().to_app_settings())
+            big_payload = json.dumps({"items": ["值" * 300 for _ in range(45)]}, ensure_ascii=False)
             delivered = json.loads(
                 await deliver_script_result(big_payload, ctx, tool_id=601, tool_name="big_script", call_id=str(uuid4()))
             )

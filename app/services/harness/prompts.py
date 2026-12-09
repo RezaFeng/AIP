@@ -9,6 +9,7 @@ from langchain_core.messages import BaseMessage, HumanMessage
 
 from app.schemas.task_list import TASK_LIST_TOOL_NAME, format_task_list_markdown, has_unfinished_tasks
 from app.services.skills.service import parse_skill_frontmatter
+from app.services.tools.registry import prompt_groups_for_tool_names
 
 TASK_LIST_REMINDER_INTERVAL = 3
 MAX_DEFERRED_TOOL_REMINDER_NAMES = 40
@@ -234,51 +235,47 @@ def format_runtime_model_section(
     )
 
 
+PROMPT_GROUP_POLICIES: dict[str, str] = {
+    "task_list": (
+        f"- 任务清单管理：遇到 3 步及以上或“先……然后……最后……”式多阶段复杂任务时，必须在首轮行动即刻调用 {TASK_LIST_TOOL_NAME} 拆解并实时跟踪进度"
+        "（可与首轮只读探查工具并行发起，将第一步标为 in_progress、后续步骤标为 pending；1 至 2 步的直接问答无需创建任务清单）。"
+        "有 pending 项时保持唯一 in_progress，每完成一项立即在下一轮与后续工具并行将其标为 completed，切勿把多项完成后积压到末尾批量勾选。"
+    ),
+    "delegation": (
+        "- 专职成员委派：当任务匹配专业成员智能体职责、需要并行开展独立调查或隔离大体积中间结果时，"
+        "使用 delegate_to_agent 委派执行；切勿重复执行已委派给子智能体的相同检索或分析工作。"
+    ),
+    "sandbox": (
+        "- 专用文件工具与沙箱路径：探索、检索、读取与编辑工作区文件时优先使用专用结构化工具"
+        "（先用 glob_workspace_files / grep_workspace_files 定位文件与行号，再用 read_workspace_file 按行号范围读取，最后用 edit_workspace_file 精确修改并去除行号前缀），"
+        "避免使用 execute_bash 执行脆弱的 find/grep/cat/sed 拼接或覆盖改写。"
+        "沙箱内 /input 为外部上传与挂载资料的独立只读目录，/workspace 为同会话持久化读写工作目录"
+        "（所有草稿、图表与生成文档均保存在 /workspace，确认定稿后通过唯一入口 publish_workspace_file 发布为用户可下载交付物），"
+        "已挂载 Skill 包的静态资产同步位于 /workspace/skills/<skill_name>/。"
+    ),
+    "progressive_loading": (
+        "- 渐进式能力加载：当任务命中 <available_skills> 列表中的技能时，优先调用 load_skill 读取完整 SKILL.md 指令或包内参考文件；"
+        "如需查找未挂载的其他可见技能可调用 search_skills。"
+        "在 <system-reminder> 中列出的延迟加载工具尚未加载完整参数 Schema，直接调用将触发校验失败，须先调用 tool_search 加载 Schema 后再调用。"
+    ),
+}
+
+
 def build_tool_usage_section(
-    tool_names: set[str],
+    prompt_groups: Sequence[str] = (),
     *,
     has_skills: bool = False,
 ) -> str:
+    active_groups = set(prompt_groups)
+    if has_skills:
+        active_groups.add("progressive_loading")
     bullets: list[str] = [
         "- 并行与串行调用：除工具描述明确声明须独占单轮调用的工具（如 ask_user）外，你可以在单次响应中同时调用多个互无依赖的工具以提升效率；"
         "若后续调用的参数依赖于前序调用的返回值，则严禁并行，必须按顺序串行执行。",
     ]
-    if TASK_LIST_TOOL_NAME in tool_names:
-        bullets.append(
-            f"- 任务清单管理：遇到 3 步及以上或“先……然后……最后……”式多阶段复杂任务时，必须在首轮行动即刻调用 {TASK_LIST_TOOL_NAME} 拆解并实时跟踪进度"
-            "（可与首轮只读探查工具并行发起，将第一步标为 in_progress、后续步骤标为 pending；1 至 2 步的直接问答无需创建任务清单）。"
-            "有 pending 项时保持唯一 in_progress，每完成一项立即在下一轮与后续工具并行将其标为 completed，切勿把多项完成后积压到末尾批量勾选。"
-        )
-    if "delegate_to_agent" in tool_names:
-        bullets.append(
-            "- 专职成员委派：当任务匹配专业成员智能体职责、需要并行开展独立调查或隔离大体积中间结果时，"
-            "使用 delegate_to_agent 委派执行；切勿重复执行已委派给子智能体的相同检索或分析工作。"
-        )
-    sandbox_tools = {
-        "execute_python",
-        "execute_bash",
-        "write_workspace_file",
-        "edit_workspace_file",
-        "read_workspace_file",
-        "glob_workspace_files",
-        "grep_workspace_files",
-        "publish_workspace_file",
-    }
-    if tool_names & sandbox_tools:
-        bullets.append(
-            "- 专用文件工具与沙箱路径：探索、检索、读取与编辑工作区文件时优先使用专用结构化工具"
-            "（先用 glob_workspace_files / grep_workspace_files 定位文件与行号，再用 read_workspace_file 按行号范围读取，最后用 edit_workspace_file 精确修改并去除行号前缀），"
-            "避免使用 execute_bash 执行脆弱的 find/grep/cat/sed 拼接或覆盖改写。"
-            "沙箱内 /input 为外部上传与挂载资料的独立只读目录，/workspace 为同会话持久化读写工作目录"
-            "（所有草稿、图表与生成文档均保存在 /workspace，确认定稿后通过唯一入口 publish_workspace_file 发布为用户可下载交付物），"
-            "已挂载 Skill 包的静态资产同步位于 /workspace/skills/<skill_name>/。"
-        )
-    if tool_names & {"load_skill", "search_skills", "tool_search"} or has_skills:
-        bullets.append(
-            "- 渐进式能力加载：当任务命中 <available_skills> 列表中的技能时，优先调用 load_skill 读取完整 SKILL.md 指令或包内参考文件；"
-            "如需查找未挂载的其他可见技能可调用 search_skills。"
-            "在 <system-reminder> 中列出的延迟加载工具尚未加载完整参数 Schema，直接调用将触发校验失败，须先调用 tool_search 加载 Schema 后再调用。"
-        )
+    for group_key, bullet in PROMPT_GROUP_POLICIES.items():
+        if group_key in active_groups:
+            bullets.append(bullet)
     return "# 工具使用策略\n" + "\n".join(bullets)
 
 
@@ -286,20 +283,21 @@ def build_system_prompt(
     *,
     agent_instructions: str | None = None,
     tool_names: Sequence[str] = (),
+    tool_prompt_groups: Sequence[str] = (),
     tool_prompt_fragments: Sequence[str] = (),
     skill_files: Mapping[str, str] | None = None,
     model_id: int | None = None,
     model_name: str | None = None,
     model_external_id: str | None = None,
 ) -> str:
-    names = set(tool_names)
+    resolved_groups = tuple(tool_prompt_groups) if tool_prompt_groups else prompt_groups_for_tool_names(tool_names)
     sections: list[str] = [
         AGENT_INTRO_SECTION,
         SYSTEM_SECTION,
         DOING_TASKS_SECTION,
         EXECUTING_ACTIONS_WITH_CARE_SECTION,
         DELIVERING_AND_FINISHING_WORK_SECTION,
-        build_tool_usage_section(names, has_skills=bool(skill_files)),
+        build_tool_usage_section(resolved_groups, has_skills=bool(skill_files)),
         COMMUNICATING_AND_REPORTING_SECTION,
     ]
     model_section = format_runtime_model_section(model_id, model_name, model_external_id)

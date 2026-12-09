@@ -341,8 +341,6 @@ def test_domain_internal_boundaries() -> None:
             {
                 "app.services.tools.sandbox.bwrap",
                 "app.services.tools.sandbox.opensandbox",
-                "app.services.tools.sources_builtin",
-                "app.services.tools.sources_managed",
             },
         ),
     )
@@ -356,6 +354,20 @@ def test_domain_internal_boundaries() -> None:
                 if owner_domain != allowed_domain and module_name in protected:
                     violations.append(f"{rel}:{lineno} -> {module_name}")
     assert not violations, "发现跨业务域越界导入内部实现模块:\n" + "\n".join(violations)
+
+
+def test_tools_domain_and_api_boundaries() -> None:
+    _assert_no_forbidden_imports(
+        APP_ROOT / "services" / "tools",
+        ("app.services.workspace", "app.services.skills"),
+    )
+    tools_api = APP_ROOT / "api" / "v1" / "tools.py"
+    api_hits = [
+        f"app/api/v1/tools.py:{lineno} -> {mod}"
+        for lineno, mod in _imported_modules(tools_api)
+        if mod == "app.services.mcp" or mod.startswith("app.services.mcp.")
+    ]
+    assert not api_hits, "app/api/v1/tools.py 禁止直接依赖 mcp 域:\n" + "\n".join(api_hits)
 
 
 def test_harness_stays_pure_and_decoupled() -> None:

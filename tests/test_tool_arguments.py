@@ -105,7 +105,7 @@ def test_missing_script_fields_can_be_repaired_in_same_run(tmp_path: Path, monke
         async def remote(url, name, arguments, token, timeout, expected_schema, **kwargs):
             return await sandbox("mcp", "", arguments, timeout)
 
-        import app.services.tools.sources_managed as managed_tools
+        import app.services.tools.user_tools as managed_tools
 
         monkeypatch.setattr(managed_tools, "run_script", sandbox)
         monkeypatch.setattr("app.services.mcp.provider.invoke_mcp_tool", remote)

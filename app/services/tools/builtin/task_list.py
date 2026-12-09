@@ -1,12 +1,14 @@
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, StructuredTool, ToolException
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.run import RunCallKind
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.core.settings import AppSettings
+from app.models.run import AgentRun
 from app.schemas.task_list import (
     MAX_TASK_LIST_UPDATES_PER_RUN,
     TASK_LIST_TOOL_NAME,
@@ -18,7 +20,22 @@ from app.schemas.task_list import (
 from app.services.runs.events import persist_run_task_list
 from app.services.runs.streaming.bus import notify_run_event
 from app.services.tools.execution import extract_tool_runtime
-from app.services.tools.registry import ToolContext, ToolSpec, attach_tool_spec
+from app.services.tools.registry import (
+    ToolCatalogEntry,
+    ToolContext,
+    ToolSourceContext,
+    ToolSpec,
+    attach_tool_spec,
+    supports_tools,
+)
+
+TASK_LIST_CATALOG_ENTRY = ToolCatalogEntry(
+    model_name=TASK_LIST_TOOL_NAME,
+    display_name="更新任务清单",
+    description="在复杂多步骤任务中动态拆解并实时同步步骤进度",
+    tier="system",
+    prompt_group="task_list",
+)
 
 
 def extract_task_list_control_state(
@@ -38,14 +55,15 @@ def extract_task_list_control_state(
 
 def build_task_list_spec(run_id: str) -> ToolSpec:
     return ToolSpec(
-        name=TASK_LIST_TOOL_NAME,
+        name=TASK_LIST_CATALOG_ENTRY.model_name,
         factory=task_list_tool,
         enabled=lambda current: current.id == run_id,
         requires_approval=False,
         effect=ToolEffect.READ,
         recovery=RecoveryPolicy.SAFE,
         call_kind=RunCallKind.PLAN,
-        display_name="更新任务清单",
+        display_name=TASK_LIST_CATALOG_ENTRY.display_name,
+        prompt_group=TASK_LIST_CATALOG_ENTRY.prompt_group,
         consumes_tool_budget=False,
         uses_execution_slot=False,
         control_plane=True,
@@ -97,3 +115,12 @@ def task_list_tool(context: ToolContext) -> BaseTool:
     )
     tool.handle_tool_error = True
     return attach_tool_spec(tool, build_task_list_spec(context.run_id))
+
+
+class TaskListToolSource:
+    catalog_entries: tuple[ToolCatalogEntry, ...] = (TASK_LIST_CATALOG_ENTRY,)
+
+    async def specs(self, _db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
+        if not supports_tools(context.model):
+            return ()
+        return (build_task_list_spec(run.id),)

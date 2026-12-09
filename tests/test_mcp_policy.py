@@ -12,7 +12,8 @@ from app.models.base import Base
 from app.models.mcp import McpConnection, McpConnectionShare, McpConnectionTool, RunMcpTool
 from app.models.run import AgentRun
 from app.models.tool import UserTool, UserToolVersion
-from app.services.mcp.policy import cancel_tightened_mcp_runs, mcp_approval_policy, mcp_tool_callability, script_tool_callability
+from app.services.mcp.policy import cancel_tightened_mcp_runs, mcp_approval_policy, mcp_tool_callability
+from app.services.tools.user_tools import script_tool_callability
 from app.services.runs.lifecycle import create_run
 
 

@@ -64,12 +64,17 @@ from app.services.worker.monitor import (
     stop_worker,
     touch_worker,
 )
-from app.services.tools.assembly import make_worker_tool_resolver
+from app.services.mcp.tool_source import register_mcp_tool_source
+from app.services.tools.assembly import make_worker_tool_resolver, register_builtin_tool_sources
 from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
+from app.services.skills.tool_sources import register_skill_tool_sources
 from app.services.tools.approval import register_tool_approval_interrupt_handler
 from app.services.workspace.hooks import register_workspace_run_hooks
 
+register_builtin_tool_sources()
 register_workspace_run_hooks()
+register_skill_tool_sources()
+register_mcp_tool_source()
 register_ag_ui_delivery_hook()
 register_tool_approval_interrupt_handler()
 from app.services.mcp.provider import McpToolProvider

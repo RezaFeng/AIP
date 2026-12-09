@@ -30,7 +30,8 @@ from app.services.harness.prompts import (
 from app.services.runs.interrupts import resolve_interrupt
 from app.services.runs.lifecycle import create_run
 from app.services.sessions.branches import seed_branch_checkpoint
-from app.services.tools.assembly import STATIC_DYNAMIC_TOOL_THRESHOLD, SkillToolSource
+from app.services.skills.tool_sources import SkillToolSource
+from app.services.tools.assembly import STATIC_DYNAMIC_TOOL_THRESHOLD
 from app.services.tools.builtin.task_list import build_task_list_spec
 from app.services.tools.registry import ToolContext, ToolSpec, attach_tool_spec
 

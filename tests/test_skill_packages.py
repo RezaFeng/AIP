@@ -617,7 +617,7 @@ def test_published_package_script_executes_in_real_sandbox_and_records_calls(tmp
                     AIMessage(content="固定包结果为42"),
                 ],
             )
-            import app.services.tools.sources_managed as managed_tools
+            import app.services.tools.user_tools as managed_tools
 
             runtime_results = []
             sandbox = managed_tools.run_script

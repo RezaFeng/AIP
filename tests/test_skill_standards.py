@@ -34,7 +34,9 @@ from app.services.runs.lifecycle import create_run
 from app.services.skills.package_runtime import snapshot_run_skills
 from app.services.skills.service import parse_skill_frontmatter
 from app.services.tools.user_tools import snapshot_run_tools
+from app.services.skills.tool_sources import SkillScriptRunnerToolSource
 from app.services.tools.assembly import make_worker_tool_resolver
+from app.services.tools.registry import ToolSourceContext
 from tests.test_skills import SkillModel
 
 
@@ -226,10 +228,10 @@ def test_community_skill_script_executes_without_ypoint_yaml_and_enforces_auth(t
 
             resolver = make_worker_tool_resolver(sessions, settings=skill_settings)
             async with sessions() as db:
-                specs = await worker_tools.SkillScriptRunnerToolSource().specs(
+                specs = await SkillScriptRunnerToolSource().specs(
                     db,
                     run,
-                    context=worker_tools.ToolSourceContext(sessions=sessions, model=await db.get(ModelCatalog, 1), settings=skill_settings),
+                    context=ToolSourceContext(sessions=sessions, model=await db.get(ModelCatalog, 1), settings=skill_settings),
                 )
                 assert [spec.name for spec in specs] == ["run_skill_script"]
                 assert specs[0].requires_approval is False
@@ -242,7 +244,7 @@ def test_community_skill_script_executes_without_ypoint_yaml_and_enforces_auth(t
                 assert (kwargs["package_dir"] / "references/factor.txt").read_text().strip() == "6"
                 return json.dumps({"answer": arguments["x"] * 6})
 
-            import app.services.tools.sources_managed as managed_tools
+            import app.services.skills.tool_sources as managed_tools
 
             monkeypatch.setattr(managed_tools, "run_script", fake_run_script)
             model = SkillModel(
@@ -406,18 +408,18 @@ def test_allowed_tools_intersects_with_agent_authorized_tools(tmp_path: Path, mo
                 await snapshot_run_skills(db, run.id, 1, 1)
                 await snapshot_run_tools(db, run.id, 1, 1)
 
-            import app.services.tools.sources_managed as managed_tools
+            import app.services.tools.user_tools as user_tools_mod
             from app.services.tools.sandbox.script_runner import ScriptEnvironment
 
             async def fake_env(version, **_kwargs):
                 return ScriptEnvironment(version.environment_image, None)
 
-            monkeypatch.setattr(managed_tools, "require_script_environment", fake_env)
+            monkeypatch.setattr(user_tools_mod, "require_script_environment", fake_env)
 
             async def fake_run_script(language, source, arguments, timeout_seconds, **kwargs):
                 return '{"ok":true}'
 
-            monkeypatch.setattr(managed_tools, "run_script", fake_run_script)
+            monkeypatch.setattr(user_tools_mod, "run_script", fake_run_script)
 
             tool_feedback: list[ToolMessage] = []
             resolved_tool_names: list[set[str]] = []

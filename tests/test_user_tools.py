@@ -245,7 +245,7 @@ def test_private_public_tool_and_agent_binding(tmp_path: Path, monkeypatch: pyte
                         raise SandboxConfigurationError("沙箱镜像缺少依赖 example_lib，请联系维护者构建预装依赖的镜像")
 
                     with monkeypatch.context() as patch:
-                        patch.setattr("app.api.v1.tools.run_script", missing_dependency)
+                        patch.setattr("app.services.tools.user_tools.run_script", missing_dependency)
                         failed = await client.post(
                             f"/api/v1/tools/{tool_id}/test",
                             headers=owner,
@@ -365,7 +365,7 @@ def test_private_public_tool_and_agent_binding(tmp_path: Path, monkeypatch: pyte
                     async with sessions() as db:
                         snapshots = (await db.scalars(select(RunTool).where(RunTool.run_id == bulk_run.id))).all()
                         assert {row.tool_id for row in snapshots} == set(tool_ids)
-                        resolved, _ = await make_worker_tool_resolver(sessions)(db, bulk_run)
+                        resolved = (await make_worker_tool_resolver(sessions)(db, bulk_run)).tools
                         assert {tool.name for tool in resolved if tool.name.startswith("user_tool_")} == {
                             f"user_tool_{item_id}_bulk_tool_{index}" for index, item_id in enumerate(tool_ids)
                         }
@@ -506,7 +506,10 @@ def test_script_tool_runs_without_skill(tmp_path: Path, monkeypatch: pytest.Monk
         metric_logs = []
         metric_sink = None
         if measure_reuse:
-            metric_sink = logger.add(metric_logs.append, filter=lambda record: record["name"] == "app.services.tools.execution")
+            metric_sink = logger.add(
+                metric_logs.append,
+                filter=lambda record: record["name"] == "app.services.tools.execution" and "tool_execution_metric" in record["message"],
+            )
         if result_case == "retention":
             monkeypatch.setattr(get_config(), "SCRIPT_RESULT_MAX_BYTES", 16 * 1024)
         elif result_case == "capture":
@@ -1011,7 +1014,10 @@ def test_tool_aliases_reject_ambiguity_and_reserved_names() -> None:
 
 def test_mcp_modern_client_lifecycle_and_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     """新 MCP 接口复用受限 HTTP 客户端，退出和异常时都关闭连接。"""
+    from cryptography.fernet import Fernet
+
     seen = []
+    monkeypatch.setattr(get_config(), "CREDENTIAL_ENCRYPTION_KEY", Fernet.generate_key().decode())
     monkeypatch.setattr(get_config(), "MCP_CONNECT_TIMEOUT_SECONDS", 4)
 
     @asynccontextmanager

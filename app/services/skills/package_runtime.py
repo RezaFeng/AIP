@@ -23,7 +23,7 @@ from app.core.settings import McpSettings, resolve_sandbox_root
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
 from app.models.skill import SkillScript, SkillVersionFile
 from app.models.tool import AgentTool, RunTool, UserTool, UserToolVersion
-from app.services.mcp.policy import script_tool_callability
+from app.services.tools.user_tools import script_tool_callability
 from app.services.skills.packages import MAX_PACKAGE_BYTES, MAX_PACKAGE_FILES, execution_config, read_resource
 from app.services.skills.service import agent_skill_rows, package_path, parse_skill_frontmatter, selected_skills
 from app.services.tools.definitions import model_tool_name

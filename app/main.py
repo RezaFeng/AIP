@@ -15,12 +15,18 @@ from app.core.lifespan import lifespan
 from app.core.middleware import ArtifactUploadLimitMiddleware, MyMiddleware
 from app.core.exception_handlers import register_exception_handlers
 from app.core.response import api_response
+from app.services.mcp.tool_source import register_mcp_tool_source
 from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
+from app.services.skills.tool_sources import register_skill_tool_sources
 from app.services.tools.approval import register_tool_approval_interrupt_handler
+from app.services.tools.assembly import register_builtin_tool_sources
 from app.services.workspace.hooks import register_workspace_run_hooks
 from app.api import api
 
+register_builtin_tool_sources()
 register_workspace_run_hooks()
+register_skill_tool_sources()
+register_mcp_tool_source()
 register_ag_ui_delivery_hook()
 register_tool_approval_interrupt_handler()
 

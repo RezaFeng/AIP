@@ -2,7 +2,7 @@ import hashlib
 import re
 import time
 import weakref
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -23,11 +23,18 @@ from app.models.workspace import WorkspaceDispatch
 from app.services.artifacts.private_blob_store import delete_blob, read_blob, write_bytes_blob
 from app.services.artifacts.session_scope import resolve_sandbox_input_artifacts
 from app.services.artifacts.store import artifact_root
-from app.services.skills.package_runtime import load_run_skill_package_bytes
 from app.services.tools.registry import ToolContext
 from app.services.tools.sandbox.bwrap import LocalBwrapBackend
 from app.services.tools.sandbox.contract import MAX_WORKSPACE_BYTES, SandboxBackend, SandboxInstance
 from app.services.tools.sandbox.opensandbox import OpenSandboxBackend
+
+SandboxSkillPackageLoader = Callable[[AsyncSession, str, int], Awaitable[dict[str, bytes]]]
+_SANDBOX_SKILL_PACKAGE_LOADER: SandboxSkillPackageLoader | None = None
+
+
+def register_sandbox_skill_package_loader(loader: SandboxSkillPackageLoader) -> None:
+    global _SANDBOX_SKILL_PACKAGE_LOADER
+    _SANDBOX_SKILL_PACKAGE_LOADER = loader
 
 
 LEASE_RENEW_THROTTLE_SECONDS = 60.0
@@ -232,9 +239,9 @@ class SandboxSessionManager:
             extra_input_ids=extra_input_ids,
         )
         skill_blobs: dict[str, bytes] = {}
-        if not handle.skills_hydrated:
+        if not handle.skills_hydrated and _SANDBOX_SKILL_PACKAGE_LOADER is not None:
             async with sessions() as db:
-                skill_blobs = await load_run_skill_package_bytes(db, run.id, run.owner_id)
+                skill_blobs = await _SANDBOX_SKILL_PACKAGE_LOADER(db, run.id, run.owner_id)
 
         root = artifact_root(settings.artifact)
         desired_names = {safe_name for safe_name, _ in desired_inputs}

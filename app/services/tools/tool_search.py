@@ -3,25 +3,35 @@ import json
 import re
 from typing import Any
 
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
 from pydantic import BaseModel, Field
 
-from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind
-from app.services.mcp.agent_binding import load_run_mcp_tools, mcp_model_tool_name
+from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.services.tools.approval import denied_tool_names
-from app.services.tools.definitions import model_tool_name, tool_display_name
+from app.services.tools.execution import extract_tool_runtime
 from app.services.tools.registry import (
     MAX_LOADED_DEFERRED_TOOLS,
+    ToolCatalogEntry,
     ToolContext,
+    ToolSearchMetadata,
     ToolSpec,
     attach_tool_spec,
+    get_tool_spec,
     merge_deferred_tool_selection,
     selected_deferred_tools,
 )
-from app.services.tools.user_tools import load_run_tools
 
 merge_selection = merge_deferred_tool_selection
 selected_mcp_tools = selected_deferred_tools
+
+TOOL_SEARCH_CATALOG_ENTRY = ToolCatalogEntry(
+    model_name="tool_search",
+    display_name="按需加载工具",
+    description="在本轮授权集合内按需检索并累加绑定 MCP 或脚本工具参数结构",
+    tier="system",
+    prompt_group="progressive_loading",
+)
 
 
 def extract_tool_search_control_state(
@@ -49,13 +59,14 @@ def extract_tool_search_control_state(
 
 
 TOOL_SEARCH_SPEC = ToolSpec(
-    name="tool_search",
+    name=TOOL_SEARCH_CATALOG_ENTRY.model_name,
     factory=lambda _context: None,
     enabled=lambda _run: True,
     requires_approval=False,
     effect=ToolEffect.READ,
     recovery=RecoveryPolicy.SAFE,
-    display_name="按需加载工具",
+    display_name=TOOL_SEARCH_CATALOG_ENTRY.display_name,
+    prompt_group=TOOL_SEARCH_CATALOG_ENTRY.prompt_group,
     consumes_tool_budget=False,
     uses_execution_slot=False,
     control_plane=True,
@@ -89,7 +100,11 @@ def search_score(query: str, fields: list[str]) -> int:
     return exact + score
 
 
-def make_tool_search(context: ToolContext, fixed_tools: dict[str, BaseTool]) -> BaseTool:
+def make_tool_search(
+    context: ToolContext,
+    fixed_tools: Mapping[str, BaseTool],
+    tool_specs: Mapping[str, ToolSpec] | None = None,
+) -> BaseTool:
     @tool(
         "tool_search",
         description=(
@@ -101,58 +116,45 @@ def make_tool_search(context: ToolContext, fixed_tools: dict[str, BaseTool]) -> 
         args_schema=ToolSearchInput,
         response_format="content_and_artifact",
     )
-    async def tool_search(query: str, limit: int = 5, offset: int = 0) -> tuple[str, dict[str, list[str]]]:
+    async def tool_search(
+        query: str,
+        limit: int = 5,
+        offset: int = 0,
+        runnable_config: RunnableConfig = None,
+    ) -> tuple[str, dict[str, list[str]]]:
+        runtime = extract_tool_runtime(runnable_config)
         async with context.sessions() as db:
-            await context.require_active(db, enabled=lambda current: True)
-            available_scripts = await load_run_tools(db, context.run_id, context.owner_id)
-            available_mcp = await load_run_mcp_tools(db, context.run_id, context.owner_id)
+            if not runtime.active_run_verified:
+                await context.require_active(db, enabled=lambda current: True)
             denied = await denied_tool_names(db, context.run_id, fixed_tools)
-            matches: list[tuple[int, str, dict]] = []
-            for definition, version in available_scripts:
-                name = model_tool_name(definition)
-                if name not in fixed_tools or name in denied:
-                    continue
-                display = tool_display_name(definition)
-                score = search_score(query, [name, definition.name, display, "", fixed_tools[name].description])
-                if score:
-                    matches.append(
-                        (
-                            score,
-                            name,
-                            {
-                                "name": name,
-                                "display_name": display,
-                                "kind": ToolKind.SCRIPT,
-                                "tool_id": definition.id,
-                                "tool_version": version.version,
-                                "connection_id": None,
-                                "remote_name": "",
-                                "description": fixed_tools[name].description[:240],
-                            },
-                        )
+        matches: list[tuple[int, str, dict]] = []
+        for name, tool_obj in fixed_tools.items():
+            if name in denied:
+                continue
+            spec = (tool_specs.get(name) if tool_specs is not None else None) or get_tool_spec(tool_obj)
+            meta = spec.search_metadata if spec is not None and spec.search_metadata is not None else ToolSearchMetadata()
+            display = (spec.display_name or name) if spec is not None else name
+            kind = spec.tool_kind if spec is not None else None
+            raw_name = meta.raw_name or meta.remote_name or name
+            description = tool_obj.description or ""
+            score = search_score(query, [name, raw_name, display, meta.remote_name, description])
+            if score:
+                matches.append(
+                    (
+                        score,
+                        name,
+                        {
+                            "name": name,
+                            "display_name": display,
+                            "kind": kind,
+                            "tool_id": meta.tool_id,
+                            "tool_version": meta.tool_version,
+                            "connection_id": meta.connection_id,
+                            "remote_name": meta.remote_name,
+                            "description": description[:240],
+                        },
                     )
-            for row, _conn in available_mcp:
-                name = mcp_model_tool_name(row.connection_id, row.remote_name)
-                if name not in fixed_tools or name in denied:
-                    continue
-                score = search_score(query, [name, row.remote_name, row.display_name, row.remote_name, fixed_tools[name].description])
-                if score:
-                    matches.append(
-                        (
-                            score,
-                            name,
-                            {
-                                "name": name,
-                                "display_name": row.display_name,
-                                "kind": ToolKind.MCP,
-                                "tool_id": None,
-                                "tool_version": None,
-                                "connection_id": row.connection_id,
-                                "remote_name": row.remote_name,
-                                "description": fixed_tools[name].description[:240],
-                            },
-                        )
-                    )
+                )
         matches.sort(key=lambda entry: (-entry[0], entry[1]))
         results = [entry[2] for entry in matches[offset : offset + limit]]
         names = [entry["name"] for entry in results]

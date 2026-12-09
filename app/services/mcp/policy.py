@@ -1,5 +1,3 @@
-import re
-
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -10,15 +8,11 @@ from app.core.enums.tool import (
     ToolBlockReason,
     ToolCallability,
     ToolEffect,
-    ToolEnvironmentState,
-    ToolKind,
 )
 from app.core.settings import McpSettings
-from app.models.base import shanghai_now
 from app.models.mcp import McpConnection, McpConnectionShare, McpConnectionTool, RunMcpTool
 from app.models.run import AgentRun
-from app.models.tool import UserTool, UserToolVersion
-from app.services.mcp.access import can_access_script_tool, can_borrow_connection_credentials, inspect_connection_validity
+from app.services.mcp.access import can_borrow_connection_credentials, inspect_connection_validity
 from app.services.runs.lifecycle import request_cancel
 
 
@@ -69,55 +63,6 @@ def mcp_approval_policy(
         "connection_policy_version": connection.version,
         "requires_approval": bool(required),
         "constraints": constraints,
-    }
-
-
-def script_tool_callability(
-    tool: UserTool,
-    version: UserToolVersion | None,
-    actor_id: int,
-) -> dict:
-    def blocked(reason: ToolBlockReason, message: str, action: str) -> dict:
-        return {
-            "status": ToolCallability.BLOCKED,
-            "reason": reason,
-            "message": message,
-            "action": action,
-            "policy": None,
-        }
-
-    if tool.is_deleted != 0 or tool.status != 1 or not can_access_script_tool(tool, actor_id):
-        return blocked(ToolBlockReason.ACCESS_DENIED, "当前用户无权使用此工具", "请所有者授权或选择其他工具")
-    if not tool.enabled:
-        return blocked(ToolBlockReason.DISABLED, "工具已停用", "请所有者启用工具")
-    if version is None or version.is_deleted != 0 or version.status != 1:
-        return blocked(ToolBlockReason.VERSION_UNAVAILABLE, "执行版本不可用", "刷新并选择已发布版本")
-    if not version.verified:
-        return blocked(ToolBlockReason.UNVERIFIED, "工具尚未完成验证", "请所有者先完成试运行")
-    if tool.kind == ToolKind.SCRIPT and not (version.environment_image or "").strip():
-        return blocked(ToolBlockReason.ENVIRONMENT_NOT_READY, "脚本运行镜像尚未固定", "请所有者准备并试运行新版本")
-    if tool.kind == ToolKind.SCRIPT and version.requirements and version.environment_state != ToolEnvironmentState.READY:
-        return blocked(ToolBlockReason.ENVIRONMENT_NOT_READY, "脚本依赖环境未就绪", "查看依赖准备进度或重试")
-    policy = {
-        "schema_version": 1,
-        "mode": ToolApprovalMode.ALWAYS if version.requires_approval else ToolApprovalMode.NEVER,
-        "source": "tool",
-        "requires_approval": bool(version.requires_approval),
-        "constraints": [],
-    }
-    return {
-        "status": ToolCallability.APPROVAL_REQUIRED if policy["requires_approval"] else ToolCallability.DIRECT,
-        "reason": None,
-        "message": "审批后可调用" if policy["requires_approval"] else "可直接调用",
-        "action": "在对话中确认本次操作" if policy["requires_approval"] else None,
-        "policy": policy,
-    }
-
-
-def tool_callability_snapshot(tool: UserTool, version: UserToolVersion | None, actor_id: int) -> dict:
-    return {
-        "callability": script_tool_callability(tool, version, actor_id),
-        "callability_checked_at": shanghai_now().isoformat(),
     }
 
 

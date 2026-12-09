@@ -497,6 +497,7 @@ async def prepare_run_context(
     runtime_config = RuntimeRunConfig.from_run(
         run,
         toolset.tools,
+        tool_specs=toolset.tool_specs,
         context_window=catalog_model.context_window if catalog_model is not None else None,
         model_name=catalog_model.display_name if catalog_model is not None else None,
         model_external_id=catalog_model.external_id if catalog_model is not None else None,

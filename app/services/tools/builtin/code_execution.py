@@ -5,12 +5,20 @@ from typing import Annotated
 
 from langchain_core.tools import BaseTool, ToolException, tool
 from pydantic import Field
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums.tool import BuiltinCapability
+from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolEffect
 from app.core.settings import AppSettings
+from app.models.run import AgentRun
 from app.services.artifacts.session_scope import normalize_extra_input_ids
 from app.services.tools.execution import effective_tool_timeout
-from app.services.tools.registry import ToolContext
+from app.services.tools.registry import (
+    ToolCatalogEntry,
+    ToolContext,
+    ToolSourceContext,
+    ToolSpec,
+    supports_tools,
+)
 from app.services.tools.sandbox.contract import (
     MAX_CODE_BYTES,
     SandboxExecResult,
@@ -18,6 +26,27 @@ from app.services.tools.sandbox.contract import (
     validate_sandbox_relpath,
 )
 from app.services.tools.sandbox.sessions import SandboxSessionManager, resolve_tool_sandbox_manager
+
+_EXECUTE_PYTHON_ENTRY = ToolCatalogEntry(
+    model_name="execute_python",
+    display_name="Python 代码执行",
+    description="在独立无外网会话沙箱常驻 Python 内核中运行数据分析、绘图与文档生成",
+    tier="capability",
+    capability_key="code_execution",
+    prompt_group="sandbox",
+)
+_EXECUTE_BASH_ENTRY = ToolCatalogEntry(
+    model_name="execute_bash",
+    display_name="沙箱 Bash 命令",
+    description="在独立无外网会话沙箱 /workspace 中执行受控 Bash 命令",
+    tier="capability",
+    capability_key="code_execution",
+    prompt_group="sandbox",
+)
+
+
+def _code_sandbox_timeout_cap(active: AppSettings) -> int:
+    return active.code_sandbox.timeout_seconds
 
 
 async def run_sandbox_execution(
@@ -29,6 +58,7 @@ async def run_sandbox_execution(
     runner: Callable[[SandboxInstance, int], Awaitable[SandboxExecResult]],
     extra_input_ids: Sequence[str] = (),
 ) -> str:
+    del tool_name
     async with context.sessions() as db:
         run = await context.require_active(
             db,
@@ -36,7 +66,11 @@ async def run_sandbox_execution(
             and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ()),
         )
 
-    timeout_seconds = effective_tool_timeout(run.tool_timeout_seconds, tool_name=tool_name, settings=settings)
+    timeout_seconds = effective_tool_timeout(
+        run.tool_timeout_seconds,
+        timeout_cap=_code_sandbox_timeout_cap,
+        settings=settings,
+    )
     try:
         handle = await manager.acquire_for_run(
             context.sessions,
@@ -187,3 +221,54 @@ def bash_execution_tool(
 
     execute_bash.handle_tool_error = True
     return execute_bash
+
+
+class CodeExecutionToolSource:
+    catalog_entries: tuple[ToolCatalogEntry, ...] = (
+        _EXECUTE_PYTHON_ENTRY,
+        _EXECUTE_BASH_ENTRY,
+    )
+
+    async def specs(self, _db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
+        if not supports_tools(context.model):
+            return ()
+        if not context.settings.code_sandbox.enabled:
+            return ()
+        if BuiltinCapability.CODE_EXECUTION.value not in (run.agent_builtin_capabilities or ()):
+            return ()
+        return (
+            ToolSpec(
+                name=_EXECUTE_PYTHON_ENTRY.model_name,
+                factory=lambda tool_context: code_execution_tool(
+                    tool_context,
+                    sandbox_manager=context.sandbox_manager,
+                ),
+                enabled=lambda current: current.model_id is not None
+                and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ()),
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.IDEMPOTENT,
+                staged=True,
+                display_name=_EXECUTE_PYTHON_ENTRY.display_name,
+                prompt_group=_EXECUTE_PYTHON_ENTRY.prompt_group,
+                timeout_cap=_code_sandbox_timeout_cap,
+                uses_execution_slot=True,
+            ),
+            ToolSpec(
+                name=_EXECUTE_BASH_ENTRY.model_name,
+                factory=lambda tool_context: bash_execution_tool(
+                    tool_context,
+                    sandbox_manager=context.sandbox_manager,
+                ),
+                enabled=lambda current: current.model_id is not None
+                and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ()),
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.IDEMPOTENT,
+                staged=True,
+                display_name=_EXECUTE_BASH_ENTRY.display_name,
+                prompt_group=_EXECUTE_BASH_ENTRY.prompt_group,
+                timeout_cap=_code_sandbox_timeout_cap,
+                uses_execution_slot=True,
+            ),
+        )

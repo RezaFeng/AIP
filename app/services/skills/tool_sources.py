@@ -1,260 +1,96 @@
-import json
 from collections.abc import Mapping, Sequence
+import json
 from typing import Annotated, Any
 
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, ToolException, tool
 from pydantic import Field
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.common import Visibility
-from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunCallKind
-from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolEffect
-from app.core.enums.workspace import WorkspaceCoordination
-from app.models.provider import ModelCatalog
+from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolFeedbackFailure, ToolKind
 from app.models.run import AgentRun
 from app.models.skill import RunSkill, Skill, SkillScript, SkillVersion
-from app.models.workspace import WorkspaceDispatch
-from app.schemas.ask_user import ASK_USER_TOOL_NAME
-from app.services.skills.package_runtime import package_instructions
+from app.models.tool import UserTool, UserToolVersion
+from app.services.skills.package_runtime import (
+    load_run_skill_files,
+    load_run_skill_package_bytes,
+    managed_script_resources,
+    package_instructions,
+    run_skill_script_resources,
+    unmanaged_skill_scripts,
+)
 from app.services.skills.service import parse_skill_frontmatter
-from app.services.tools.builtin.ask_user import ask_user_tool
-from app.services.tools.builtin.code_execution import bash_execution_tool, code_execution_tool
-from app.services.tools.builtin.session_files import (
-    delete_session_file_tool,
-    list_session_files_tool,
-    publish_workspace_file_tool,
-    read_session_file_tool,
+from app.services.tools.builtin.tool_results import deliver_script_result, register_result_producer_check
+from app.services.tools.execution import ScriptInputToolError, effective_tool_timeout, extract_tool_runtime
+from app.services.tools.registry import (
+    ToolCatalogEntry,
+    ToolContext,
+    ToolSourceContext,
+    ToolSpec,
+    register_skill_context_provider,
+    register_tool_source,
+    supports_tools,
 )
-from app.services.tools.builtin.task_list import build_task_list_spec
-from app.services.tools.builtin.workspace import (
-    edit_workspace_file_tool,
-    glob_workspace_files_tool,
-    grep_workspace_files_tool,
-    read_workspace_file_tool,
-    write_workspace_file_tool,
+from app.services.tools.sandbox.script_runner import ScriptInputRejected, run_script
+from app.services.tools.sandbox.sessions import register_sandbox_skill_package_loader
+from app.services.tools.user_tools import register_managed_script_resource_resolver
+
+_SEARCH_SKILLS_ENTRY = ToolCatalogEntry(
+    model_name="search_skills",
+    display_name="检索可用技能",
+    description="按关键词检索当前用户可见的已发布 Skill 目录",
+    tier="system",
+    prompt_group="progressive_loading",
 )
-from app.services.tools.registry import ToolContext, ToolSourceContext, ToolSpec
-from app.services.workspace.handoff import read_workspace_delivery_tool
-from app.services.workspace.orchestrator import DELEGATE_TO_AGENT_TOOL, workspace_delegation_tool
+_LOAD_SKILL_ENTRY = ToolCatalogEntry(
+    model_name="load_skill",
+    display_name="加载技能说明",
+    description="按需加载指定 Skill 的完整说明与文件清单",
+    tier="system",
+    prompt_group="progressive_loading",
+)
+_RUN_SKILL_SCRIPT_ENTRY = ToolCatalogEntry(
+    model_name="run_skill_script",
+    display_name="运行技能脚本",
+    description="在无网络只读沙箱中运行当前已授权 Skill 包内脚本",
+    tier="system",
+)
 
 
-def supports_tools(model: ModelCatalog | None) -> bool:
-    return model is not None and ModelCapability.TOOLS in (model.verified_capabilities or [])
-
-
-async def has_workspace_file_access(db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> bool:
-    if not supports_tools(context.model):
-        return False
-    workspace_chat = run.session_id is None and await db.scalar(
-        select(WorkspaceDispatch.thread_id).where(WorkspaceDispatch.fallback_run_id == run.id),
-    )
-    has_code_exec = (
-        context.settings.code_sandbox.enabled
-        and BuiltinCapability.CODE_EXECUTION.value in (run.agent_builtin_capabilities or ())
-    )
-    return not (run.session_id is None and not workspace_chat and not has_code_exec)
-
-
-class SessionFileToolSource:
-    async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
-        if not await has_workspace_file_access(db, run, context=context):
-            return ()
-        return (
-            ToolSpec(
-                name="list_session_files",
-                factory=list_session_files_tool,
-                enabled=lambda current: current.id == run.id,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.SAFE,
-                display_name="列出会话文件",
-            ),
-            ToolSpec(
-                name="read_session_file",
-                factory=read_session_file_tool,
-                enabled=lambda current: current.id == run.id,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.SAFE,
-                display_name="读取会话文件",
-            ),
-            ToolSpec(
-                name="publish_workspace_file",
-                factory=lambda tool_context: publish_workspace_file_tool(tool_context, sandbox_manager=context.sandbox_manager),
-                enabled=lambda current: current.id == run.id,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.IDEMPOTENT,
-                staged=True,
-                display_name="发布工作区文件",
-            ),
-            ToolSpec(
-                name="delete_session_file",
-                factory=delete_session_file_tool,
-                enabled=lambda current: current.id == run.id,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.IDEMPOTENT,
-                display_name="删除待发布文件",
-            ),
-        )
-
-
-class WorkspaceToolSource:
-    async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
-        if not await has_workspace_file_access(db, run, context=context):
-            return ()
-        return (
-            ToolSpec(
-                name="write_workspace_file",
-                factory=lambda tool_context: write_workspace_file_tool(tool_context, sandbox_manager=context.sandbox_manager),
-                enabled=lambda current: current.id == run.id,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.IDEMPOTENT,
-                display_name="写入工作区文件",
-            ),
-            ToolSpec(
-                name="edit_workspace_file",
-                factory=lambda tool_context: edit_workspace_file_tool(tool_context, sandbox_manager=context.sandbox_manager),
-                enabled=lambda current: current.id == run.id,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.IDEMPOTENT,
-                display_name="编辑工作区文件",
-            ),
-            ToolSpec(
-                name="read_workspace_file",
-                factory=lambda tool_context: read_workspace_file_tool(tool_context, sandbox_manager=context.sandbox_manager),
-                enabled=lambda current: current.id == run.id,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.SAFE,
-                display_name="读取工作区文件",
-            ),
-            ToolSpec(
-                name="glob_workspace_files",
-                factory=lambda tool_context: glob_workspace_files_tool(tool_context, sandbox_manager=context.sandbox_manager),
-                enabled=lambda current: current.id == run.id,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.SAFE,
-                display_name="匹配工作区文件",
-            ),
-            ToolSpec(
-                name="grep_workspace_files",
-                factory=lambda tool_context: grep_workspace_files_tool(tool_context, sandbox_manager=context.sandbox_manager),
-                enabled=lambda current: current.id == run.id,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.SAFE,
-                display_name="检索工作区内容",
-            ),
-        )
-
-
-class WorkspaceDelegationToolSource:
-    async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
-        if not supports_tools(context.model) or run.agent_id is not None or run.session_id is not None:
-            return ()
-        dispatch = await db.scalar(select(WorkspaceDispatch).where(WorkspaceDispatch.fallback_run_id == run.id))
-        if dispatch is None or dispatch.coordination != WorkspaceCoordination.PENDING:
-            return ()
-        routing = dispatch.routing or {}
-        allowed_ids = frozenset(
-            int(item)
-            for item in (routing.get("allowed_agent_ids") or ())
-            if isinstance(item, int) and item > 0
-        )
-        if not allowed_ids:
-            return ()
-        thread_id = dispatch.thread_id
-        turn = dispatch.turn
-
-        def delegation_factory(tool_ctx: ToolContext) -> BaseTool:
-            return workspace_delegation_tool(
-                tool_ctx,
-                thread_id=thread_id,
-                turn=turn,
-                allowed_agent_ids=allowed_ids,
-            )
-
-        return (
-            ToolSpec(
-                name=DELEGATE_TO_AGENT_TOOL,
-                factory=delegation_factory,
-                enabled=lambda current: current.id == run.id,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.IDEMPOTENT,
-                call_kind=RunCallKind.TOOL,
-                display_name="委派专职成员",
-                consumes_tool_budget=False,
-                uses_execution_slot=False,
-                exclusive_scope="action",
-            ),
-        )
-
-
-class WorkspaceDeliveryToolSource:
-    async def specs(self, _db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
-        if not supports_tools(context.model):
-            return ()
-        if run.workspace_predecessor_id is None and not bool(run.workspace_source_ids):
-            return ()
-        return (
-            ToolSpec(
-                name="read_workspace_delivery",
-                factory=read_workspace_delivery_tool,
-                enabled=lambda current: current.id == run.id,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.SAFE,
-                display_name="读取工作区交付",
-            ),
-        )
-
-
-class CodeExecutionToolSource:
-    async def specs(self, _db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
-        if not supports_tools(context.model):
-            return ()
-        if not context.settings.code_sandbox.enabled:
-            return ()
-        if BuiltinCapability.CODE_EXECUTION.value not in (run.agent_builtin_capabilities or ()):
-            return ()
-        return (
-            ToolSpec(
-                name="execute_python",
-                factory=lambda tool_context: code_execution_tool(
-                    tool_context,
-                    sandbox_manager=context.sandbox_manager,
-                ),
-                enabled=lambda current: current.model_id is not None
-                and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ()),
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.IDEMPOTENT,
-                staged=True,
-                display_name="Python 代码执行",
-            ),
-            ToolSpec(
-                name="execute_bash",
-                factory=lambda tool_context: bash_execution_tool(
-                    tool_context,
-                    sandbox_manager=context.sandbox_manager,
-                ),
-                enabled=lambda current: current.model_id is not None
-                and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ()),
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.IDEMPOTENT,
-                staged=True,
-                display_name="沙箱 Bash 命令",
-            ),
-        )
+def compute_skill_allowed_tools(
+    skill_files: Mapping[str, str],
+    tools: Sequence[BaseTool],
+    aliases: Mapping[str, str],
+    raw_to_model: Mapping[str, str],
+) -> dict[str, frozenset[str]]:
+    authorized_names = {item.name for item in tools}
+    result: dict[str, frozenset[str]] = {}
+    for path, content in skill_files.items():
+        if not path.endswith("/SKILL.md"):
+            continue
+        parts = path.split("/")
+        if len(parts) < 4:
+            continue
+        skill_name = parts[2]
+        try:
+            frontmatter = parse_skill_frontmatter(content)
+        except ValueError:
+            continue
+        if not frontmatter.allowed_tools:
+            continue
+        allowed: set[str] = set()
+        for declared in frontmatter.allowed_tools:
+            if declared in authorized_names:
+                allowed.add(declared)
+            elif declared in aliases and aliases[declared] in authorized_names:
+                allowed.add(aliases[declared])
+            elif declared in raw_to_model and raw_to_model[declared] in authorized_names:
+                allowed.add(raw_to_model[declared])
+        result[skill_name] = frozenset(allowed)
+    return result
 
 
 def _extract_skill_control_state(
@@ -284,7 +120,32 @@ def _extract_skill_control_state(
     }
 
 
+async def run_unmanaged_skill_script_entries(db: AsyncSession, run_id: str) -> list[tuple[int, str]]:
+    rows = list(await db.scalars(select(RunSkill).where(RunSkill.run_id == run_id).order_by(RunSkill.id)))
+    if not rows:
+        return []
+    pairs = [(row.skill_id, row.skill_version) for row in rows]
+    versions = list(await db.scalars(select(SkillVersion).where(tuple_(SkillVersion.skill_id, SkillVersion.version).in_(pairs))))
+    if not versions:
+        return []
+    hash_pairs = [(version.skill_id, version.content_hash) for version in versions]
+    bindings = list(await db.scalars(select(SkillScript).where(tuple_(SkillScript.skill_id, SkillScript.package_hash).in_(hash_pairs))))
+    managed_by_skill: dict[int, set[str]] = {}
+    for binding in bindings:
+        managed_by_skill.setdefault(binding.skill_id, set()).add(binding.path)
+    entries: list[tuple[int, str]] = []
+    for version in versions:
+        for script_path in unmanaged_skill_scripts(version, managed_by_skill.get(version.skill_id, frozenset())):
+            entries.append((version.skill_id, script_path))
+    return entries
+
+
 class SkillToolSource:
+    catalog_entries: tuple[ToolCatalogEntry, ...] = (
+        _SEARCH_SKILLS_ENTRY,
+        _LOAD_SKILL_ENTRY,
+    )
+
     async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
         if not supports_tools(context.model):
             return ()
@@ -476,57 +337,160 @@ class SkillToolSource:
         if extra_count > 0:
             specs.append(
                 ToolSpec(
-                    name="search_skills",
+                    name=_SEARCH_SKILLS_ENTRY.model_name,
                     factory=search_factory,
                     enabled=lambda current: current.id == run.id,
                     requires_approval=False,
                     effect=ToolEffect.READ,
                     recovery=RecoveryPolicy.SAFE,
                     call_kind=RunCallKind.SKILL,
-                    display_name="搜索 Skill 目录",
+                    display_name=_SEARCH_SKILLS_ENTRY.display_name,
+                    prompt_group=_SEARCH_SKILLS_ENTRY.prompt_group,
                     control_plane=True,
+                    uses_execution_slot=False,
                 )
             )
         specs.append(
             ToolSpec(
-                name="load_skill",
+                name=_LOAD_SKILL_ENTRY.model_name,
                 factory=load_factory,
                 enabled=lambda current: current.id == run.id,
                 requires_approval=False,
                 effect=ToolEffect.READ,
                 recovery=RecoveryPolicy.SAFE,
                 call_kind=RunCallKind.SKILL,
-                display_name="加载 Skill 说明",
+                display_name=_LOAD_SKILL_ENTRY.display_name,
+                prompt_group=_LOAD_SKILL_ENTRY.prompt_group,
                 control_plane=True,
+                uses_execution_slot=False,
                 extract_control_state=_extract_skill_control_state,
             )
         )
         return tuple(specs)
 
 
-class TaskListToolSource:
-    async def specs(self, _db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
+class SkillScriptRunnerToolSource:
+    catalog_entries: tuple[ToolCatalogEntry, ...] = (_RUN_SKILL_SCRIPT_ENTRY,)
+
+    async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
         if not supports_tools(context.model):
             return ()
-        return (build_task_list_spec(run.id),)
-
-
-class AskUserToolSource:
-    async def specs(self, _db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
-        if not supports_tools(context.model):
+        entries = await run_unmanaged_skill_script_entries(db, run.id)
+        if not entries:
             return ()
+
+        def runner_factory(tool_ctx: ToolContext) -> BaseTool:
+            @tool(
+                "run_skill_script",
+                description=(
+                    "在独立、临时、无外网且只读的脚本沙箱中运行当前已挂载 Skill 包内 scripts/ 下的 Python 或 Bash 脚本。\n"
+                    "参数来源：请先通过 load_skill 读取目标 Skill 以确认其 skill_id、脚本相对路径（如 scripts/run.py）及入参约定；"
+                    "arguments 以 JSON 形式通过标准输入（stdin）传入脚本，cli_args 作为命令行位置参数传入。\n"
+                    "环境边界：本工具运行于隔离临时脚本沙箱，不挂载会话的 /workspace 与 /input 目录；"
+                    "若需运行会读写 /workspace 文件的 Skill 脚本，请改用 execute_python 或 execute_bash 执行 /workspace/skills/<技能名>/scripts/...。"
+                ),
+            )
+            async def run_skill_script(
+                skill_id: Annotated[int, Field(description="已挂载技能的整数 skill_id（可从 load_skill 返回结果获取）")],
+                path: Annotated[str, Field(description="技能包内位于 scripts/ 下的相对脚本路径，如 scripts/check.py")],
+                arguments: Annotated[dict | None, Field(default=None, description="可选；作为 JSON 序列化后经标准输入（stdin）传给脚本的参数对象")] = None,
+                cli_args: Annotated[list[str] | None, Field(default=None, description="可选；追加传给脚本的命令行参数字符串列表")] = None,
+                runnable_config: RunnableConfig = None,
+            ) -> str:
+                runtime = extract_tool_runtime(runnable_config)
+                async with tool_ctx.sessions() as current_db:
+                    current = await tool_ctx.require_active(current_db, enabled=lambda item: item.id == tool_ctx.run_id)
+                    timeout = effective_tool_timeout(current.tool_timeout_seconds, kind=ToolKind.SCRIPT, settings=tool_ctx.settings)
+                    resource = await run_skill_script_resources(
+                        current_db,
+                        tool_ctx.run_id,
+                        tool_ctx.owner_id,
+                        skill_id,
+                        path,
+                        sandbox_storage_dir=tool_ctx.settings.script_sandbox.storage_dir,
+                    )
+                try:
+                    output = await run_script(
+                        resource["language"],
+                        resource["source"],
+                        arguments or {},
+                        timeout,
+                        package_dir=resource["package_dir"],
+                        entrypoint=resource["entrypoint"],
+                        args=cli_args,
+                        allow_plain_output=True,
+                        settings=tool_ctx.settings.script_sandbox,
+                        sandbox_backend=context.sandbox_manager.backend if context.sandbox_manager is not None else None,
+                    )
+                except ScriptInputRejected as exc:
+                    raise ScriptInputToolError(
+                        json.dumps(
+                            {
+                                "error": ToolFeedbackFailure.SCRIPT_INPUT_REJECTED,
+                                "message": str(exc),
+                                "retryable": True,
+                            },
+                            ensure_ascii=False,
+                        ),
+                    ) from None
+                return await deliver_script_result(
+                    output,
+                    tool_ctx.with_call_id(runtime.tool_call_id),
+                    tool_id=None,
+                    skill_id=skill_id,
+                    tool_name="run_skill_script",
+                    call_id=runtime.tool_call_id,
+                )
+
+            return run_skill_script
+
         return (
             ToolSpec(
-                name=ASK_USER_TOOL_NAME,
-                factory=ask_user_tool,
+                name=_RUN_SKILL_SCRIPT_ENTRY.model_name,
+                factory=runner_factory,
                 enabled=lambda current: current.id == run.id,
                 requires_approval=False,
                 effect=ToolEffect.READ,
                 recovery=RecoveryPolicy.SAFE,
-                call_kind=RunCallKind.TOOL,
-                display_name="向用户确认",
-                consumes_tool_budget=False,
-                uses_execution_slot=False,
-                exclusive_scope="turn",
+                call_kind=RunCallKind.SKILL,
+                display_name=_RUN_SKILL_SCRIPT_ENTRY.display_name,
+                uses_execution_slot=True,
             ),
         )
+
+
+async def _load_skill_files_hook(db: AsyncSession, run_id: str, owner_id: int) -> dict[str, str]:
+    return await load_run_skill_files(db, run_id, owner_id)
+
+
+async def _has_unmanaged_skill_scripts(db: AsyncSession, run: AgentRun) -> bool:
+    return bool(await run_unmanaged_skill_script_entries(db, run.id))
+
+
+async def _resolve_managed_skill_script(
+    db: AsyncSession,
+    run_id: str,
+    actor_id: int,
+    tool: UserTool,
+    version: UserToolVersion,
+    read_files: bool,
+    sandbox_storage_dir: str,
+) -> dict[str, Any]:
+    return await managed_script_resources(
+        db,
+        run_id,
+        actor_id,
+        tool,
+        version,
+        read_files=read_files,
+        sandbox_storage_dir=sandbox_storage_dir,
+    )
+
+
+def register_skill_tool_sources() -> None:
+    register_tool_source("skills", SkillToolSource())
+    register_tool_source("skill_script_runner", SkillScriptRunnerToolSource())
+    register_skill_context_provider(_load_skill_files_hook, compute_skill_allowed_tools)
+    register_managed_script_resource_resolver(_resolve_managed_skill_script)
+    register_sandbox_skill_package_loader(load_run_skill_package_bytes)
+    register_result_producer_check("unmanaged_skill_scripts", _has_unmanaged_skill_scripts)
