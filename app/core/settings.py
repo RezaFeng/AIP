@@ -75,7 +75,7 @@ class CodeSandboxSettings:
     enable_network_deny_policy: bool = True
     oci_runtime: str = ""
     storage_dir: str = ".run-private/tool-sandbox"
-    dependency_storage_dir: str = ".run-private/tool-dependencies"
+    dependency_storage_dir: str = ".run-private/tool-environments"
 
 
 @dataclass(frozen=True, slots=True)
