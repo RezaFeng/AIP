@@ -43,24 +43,31 @@ def test_core_modules_never_import_api_or_services() -> None:
 
 
 def test_run_core_and_worker_boundaries() -> None:
-    forbidden = (
+    _assert_no_forbidden_imports(
+        APP_ROOT / "services" / "runs",
+        (
+            "app.services.harness",
+            "app.services.sessions",
+            "app.services.workspace",
+            "app.services.worker",
+            "app.models.workspace",
+            "langchain_core",
+            "langgraph",
+        ),
+    )
+
+    dispatcher_forbidden = (
         "app.services.workspace",
         "app.models.workspace",
         "app.services.sessions",
     )
-    for rel_path in (
-        "runs/hooks.py",
-        "runs/lifecycle.py",
-        "runs/streaming/bus.py",
-        "worker/dispatcher.py",
-    ):
-        path = APP_ROOT / "services" / rel_path
-        hits = [
-            f"{rel_path}:{lineno} -> {mod}"
-            for lineno, mod in _imported_modules(path)
-            if any(mod == prefix or mod.startswith(f"{prefix}.") for prefix in forbidden)
-        ]
-        assert not hits, "核心 Run 或调度模块越界依赖上层业务:\n" + "\n".join(hits)
+    dispatcher_path = APP_ROOT / "services" / "worker" / "dispatcher.py"
+    dispatcher_hits = [
+        f"worker/dispatcher.py:{lineno} -> {mod}"
+        for lineno, mod in _imported_modules(dispatcher_path)
+        if any(mod == prefix or mod.startswith(f"{prefix}.") for prefix in dispatcher_forbidden)
+    ]
+    assert not dispatcher_hits, "后台调度模块越界依赖上层业务:\n" + "\n".join(dispatcher_hits)
 
     services_dir = APP_ROOT / "services"
     worker_violations: list[str] = []

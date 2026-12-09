@@ -1,4 +1,3 @@
-import ast
 import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,33 +16,6 @@ from app.services.runs.lifecycle import claim_run, complete_run, create_run
 from app.services.runs.queries import load_run_calls
 from app.services.runs.streaming import ag_ui as ag_ui_module
 from app.services.runs.streaming.ag_ui import RunProjection, register_ag_ui_delivery_hook
-
-ROOT = Path(__file__).resolve().parent.parent
-
-
-def test_runs_package_has_no_framework_or_upper_domain_imports() -> None:
-    runs_dir = ROOT / "app" / "services" / "runs"
-    assert not (runs_dir / "approval.py").exists()
-    forbidden = (
-        "langchain_core",
-        "langgraph",
-        "app.services.workspace",
-        "app.models.workspace",
-        "app.services.sessions",
-    )
-    violations: list[str] = []
-    for path in sorted(runs_dir.rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        rel = path.relative_to(ROOT)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if any(alias.name == p or alias.name.startswith(f"{p}.") for p in forbidden):
-                        violations.append(f"{rel}:{node.lineno} -> {alias.name}")
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                if any(node.module == p or node.module.startswith(f"{p}.") for p in forbidden):
-                    violations.append(f"{rel}:{node.lineno} -> {node.module}")
-    assert not violations, "\n".join(violations)
 
 
 def test_complete_run_projects_terminal_history_in_single_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
