@@ -11,7 +11,7 @@ export type WorkflowAgent = { id: number; name: string };
 
 export const listWorkflows = (before?: number) => request<WorkflowPage>("/workflows" + (before ? "?before=" + before : ""));
 export const getWorkflow = (id: number) => request<WorkflowDetail>("/workflows/" + id);
-export const listWorkflowAgents = () => request<WorkflowAgent[]>("/workspace/agents");
+export const listWorkflowAgents = () => request<WorkflowAgent[]>("/orchestration/agents");
 
 export function saveWorkflow(draft: Draft, current: WorkflowDetail | null) {
   return request<WorkflowDetail>(current ? "/workflows/" + current.id : "/workflows", {

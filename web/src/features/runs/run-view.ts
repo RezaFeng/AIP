@@ -23,15 +23,15 @@ export function sessionHistoryHref(agent: number, id: string, archived: boolean,
   if (shared) params.set("scope", "shared");
   return "/history?" + params;
 }
-export const workspaceHistoryHref = (id: string, archived: boolean) => "/history?" + new URLSearchParams(archived ? { thread: id, archive: "1" } : { thread: id });
+export const orchestrationHistoryHref = (id: string, archived: boolean) => "/history?" + new URLSearchParams(archived ? { thread: id, archive: "1" } : { thread: id });
 export function historyReturnHref(state: unknown) {
   if (typeof state === "object" && state !== null && "historySearch" in state
     && typeof state.historySearch === "string" && state.historySearch.startsWith("?")) return "/history" + state.historySearch;
   return "/history";
 }
-export const workspaceRunHref = (id: string, thread: string, turn: number) =>
+export const orchestrationRunHref = (id: string, thread: string, turn: number) =>
   runHref(id) + "?" + new URLSearchParams({ thread, turn: String(turn) });
-export const workspaceSourceHref = (thread: string, turn: number, run: string) =>
+export const orchestrationSourceHref = (thread: string, turn: number, run: string) =>
   "/chat/" + encodeURIComponent(thread) + "?" + new URLSearchParams({ turn: String(turn), run });
 
 export function positiveInteger(value: string | null) {
@@ -45,12 +45,11 @@ export function traceTime(value?: number | string | null) {
   return typeof timestamp === "number" && Number.isFinite(timestamp) ? date.format(timestamp) : "未记录";
 }
 
-export type WorkspaceRun = { run_id: string; turn: number; name: string; title: string; agent_id: number | null; state: string; step?: number | null };
-export type WorkspaceRunPage = {
-  title: string; turns: WorkspaceRun[]; next_before: number | null;
+export type OrchestrationRun = { run_id: string; turn: number; name: string; title: string; agent_id: number | null; state: string; step?: number | null };
+export type OrchestrationRunPage = {
+  title: string; turns: OrchestrationRun[]; next_before: number | null;
   resumed_from?: Record<number, number>;
-  coordination?: Record<string, { summary?: { sources: { run_id: string; turn: number; name: string }[] };
-    followup?: { requester_run_id: string; requester_agent_id: number; target_agent_id: number } }>;
+  coordination?: Record<string, { summary?: { sources: { run_id: string; turn: number; name: string }[] } }>;
 };
 
 export type TraceNode = {

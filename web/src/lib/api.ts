@@ -682,21 +682,21 @@ export const getAgUiThread = (agentId: number, sessionId: string, signal?: Abort
 /** Submit exactly one protocol attempt. Network retries reuse the original input and IDs. */
 export const openAgUiRun = (agentId: number, input: RunAgentInput) => openAgUiStream(`/agents/${agentId}/ag-ui`, input);
 
-export const issueWorkspaceStreamTicket = (threadId: string): Promise<{ expires_in: number }> =>
-  request(`/workspace/threads/${encodeURIComponent(threadId)}/stream-ticket`, { method: "POST" });
+export const issueOrchestrationStreamTicket = (threadId: string): Promise<{ expires_in: number }> =>
+  request(`/orchestration/threads/${encodeURIComponent(threadId)}/stream-ticket`, { method: "POST" });
 
-export const workspaceStreamUrl = (threadId: string, after: number, runCursors: Record<string, number>): string => {
+export const orchestrationStreamUrl = (threadId: string, after: number, runCursors: Record<string, number>): string => {
   const query = new URLSearchParams({ after: String(after) });
   if (Object.keys(runCursors).length) query.set("run_cursors", JSON.stringify(runCursors));
-  return `${API_ROOT}/workspace/threads/${encodeURIComponent(threadId)}/stream?${query}`;
+  return `${API_ROOT}/orchestration/threads/${encodeURIComponent(threadId)}/stream?${query}`;
 };
 
-export const resolveWorkspaceRunInterrupt = (
+export const resolveOrchestrationRunInterrupt = (
   threadId: string,
   runId: string,
   body: { interrupt_id: string; decision: InterruptDecision; decisions?: InterruptActionDecision[]; answer?: AskUserAnswer; scope?: SessionApprovalScope },
 ): Promise<void> =>
-  request(`/workspace/threads/${encodeURIComponent(threadId)}/runs/${encodeURIComponent(runId)}/interrupt`, {
+  request(`/orchestration/threads/${encodeURIComponent(threadId)}/runs/${encodeURIComponent(runId)}/interrupt`, {
     method: "POST",
     body: JSON.stringify(body),
   });

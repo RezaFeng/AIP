@@ -17,7 +17,7 @@ const ALLOWED_FEATURES = new Set([
   "skills",
   "tools",
   "workflows",
-  "workspace",
+  "orchestration",
 ]);
 const FORBIDDEN_FOUNDATION_TARGETS = new Set(["features", "layout", "components"]);
 const IMPORT_SPEC_RE = /\b(?:from|import)\s*\(?\s*["']([^"']+)["']/g;
