@@ -30,8 +30,8 @@ from app.services.tools.builtin.workspace import write_workspace_file_tool
 from app.services.tools.builtin.code_execution import code_execution_tool
 from app.services.tools.registry import ToolContext
 from app.services.tools.builtin.tool_results import read_result_page
-from app.services.tools.sandbox.contract import SandboxExecResult
-from app.services.tools.sandbox.sessions import SandboxSessionManager
+from app.services.sandbox.contract import SandboxExecResult
+from app.services.sandbox.sessions import SandboxSessionManager
 from tests.artifact_fixtures import StaticCodeSandbox, build_docx_bytes
 
 

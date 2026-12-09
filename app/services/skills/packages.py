@@ -35,7 +35,7 @@ from app.services.artifacts.store import artifact_root, enforce_owner_quota, sca
 from app.services.artifacts.private_blob_store import delete_blob, read_blob, store_blob, using_s3
 from app.services.skills.service import package_path, validate_package
 from app.services.tools.definitions import validate_tool_definition, version_fields
-from app.services.tools.sandbox.script_runner import environment_output
+from app.services.sandbox.script_runner import environment_output
 
 MAX_PACKAGE_FILES = 128
 MAX_PACKAGE_BYTES = 32 * 1024 * 1024

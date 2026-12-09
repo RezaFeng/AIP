@@ -42,7 +42,7 @@ from app.services.tools.registry import (
     register_catalog_entry,
     supports_tools,
 )
-from app.services.tools.sandbox.sessions import SandboxSessionManager
+from app.services.sandbox.sessions import SandboxSessionManager
 from app.services.tools.tool_search import TOOL_SEARCH_CATALOG_ENTRY, make_tool_search
 from app.services.tools.user_tools import (
     ScriptToolSource,

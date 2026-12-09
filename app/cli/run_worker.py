@@ -79,8 +79,8 @@ register_ag_ui_delivery_hook()
 register_tool_approval_interrupt_handler()
 from app.services.mcp.provider import McpToolProvider
 from app.services.mcp.sessions import RunMcpSessions
-from app.services.tools.sandbox.resources import prune_tool_resources
-from app.services.tools.sandbox.sessions import SandboxSessionManager, hibernate_expired_sandboxes
+from app.services.sandbox.resources import prune_tool_resources
+from app.services.sandbox.sessions import SandboxSessionManager, hibernate_expired_sandboxes
 
 HEARTBEAT_PRUNE_INTERVAL_SECONDS = 3600
 

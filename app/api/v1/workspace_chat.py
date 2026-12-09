@@ -29,7 +29,7 @@ from app.db.session import get_db_session
 from app.models.auth import Admin
 from app.schemas.agent_session import ArtifactId
 from app.schemas.ask_user import AskUserAnswerIn
-from app.services.tools.sandbox.sessions import destroy_scope_sandbox
+from app.services.sandbox.sessions import destroy_scope_sandbox
 from app.services.workspace.stream import build_workspace_stream
 from app.services.workspace.threads import (
     resolve_workspace_run_interrupt,

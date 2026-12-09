@@ -27,7 +27,7 @@ from app.models.artifact import Artifact
 from app.models.base import Base, shanghai_now
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
-import app.services.tools.sandbox.sessions as sandbox_sessions_module
+import app.services.sandbox.sessions as sandbox_sessions_module
 import app.services.tools.builtin.session_files as session_files_module
 import app.services.tools.assembly as worker_tools_module
 from app.services.artifacts.store import save_upload

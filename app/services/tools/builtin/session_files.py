@@ -29,7 +29,9 @@ from app.services.artifacts.store import (
     artifact_root,
     stage_generated_artifact,
 )
-from app.services.tools.execution import extract_tool_runtime
+from app.services.sandbox.contract import validate_sandbox_relpath
+from app.services.sandbox.sessions import SandboxSessionManager
+from app.services.tools.execution import extract_tool_runtime, resolve_tool_sandbox_manager
 from app.services.tools.registry import (
     ToolCatalogEntry,
     ToolContext,
@@ -37,8 +39,6 @@ from app.services.tools.registry import (
     ToolSpec,
     supports_tools,
 )
-from app.services.tools.sandbox.contract import validate_sandbox_relpath
-from app.services.tools.sandbox.sessions import SandboxSessionManager, resolve_tool_sandbox_manager
 
 _LIST_SESSION_FILES_ENTRY = ToolCatalogEntry(
     model_name="list_session_files",

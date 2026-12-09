@@ -10,7 +10,7 @@ import json
 
 from app.core.config import get_config
 from app.db.session import AsyncSessionLocal, close_db
-from app.services.tools.sandbox.resources import prune_tool_resources
+from app.services.sandbox.resources import prune_tool_resources
 
 
 async def reconcile() -> dict:

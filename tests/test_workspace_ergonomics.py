@@ -8,9 +8,9 @@ from pathlib import Path
 import pytest
 
 from app.core.settings import CodeSandboxSettings
-from app.services.tools.sandbox.bwrap import LocalBwrapBackend
-from app.services.tools.sandbox.contract import SandboxBackend, SandboxInstance
-from app.services.tools.sandbox.grep_kernel import (
+from app.services.sandbox.bwrap import LocalBwrapBackend
+from app.services.sandbox.contract import SandboxBackend, SandboxInstance
+from app.services.sandbox.grep_kernel import (
     GREP_KERNEL_SOURCE,
     WorkspaceGrepQuery,
     compile_workspace_glob,
@@ -213,7 +213,7 @@ async def _create_workspace_run_env(tmp_path: Path):
     from app.models.session import AgentSession
     from app.services.runs.lifecycle import claim_run, create_run
     from app.services.tools.registry import ToolContext
-    from app.services.tools.sandbox.sessions import SandboxSessionManager
+    from app.services.sandbox.sessions import SandboxSessionManager
 
     db_path = tmp_path / "ws_tools.db"
     art_dir = tmp_path / "artifacts"
@@ -458,7 +458,7 @@ def test_e2e_harness_run_with_mounted_skill_glob_grep_read_edit_and_publish(tmp_
     from app.services.harness.engine import execute_text_run
     from app.services.runs.lifecycle import create_run
     from app.services.tools.assembly import make_worker_tool_resolver
-    from app.services.tools.sandbox.sessions import SandboxSessionManager
+    from app.services.sandbox.sessions import SandboxSessionManager
 
     class MultiStepWorkspaceModel(FakeMessagesListChatModel):
         seen_tool_outputs: list[tuple[str, str]] = []
@@ -752,7 +752,7 @@ def test_opensandbox_instance_primitives_and_input_grep(tmp_path: Path) -> None:
     import shlex
     from types import SimpleNamespace
 
-    from app.services.tools.sandbox.opensandbox import OpenSandboxInstance
+    from app.services.sandbox.opensandbox import OpenSandboxInstance
 
     ws_root = tmp_path / "workspace"
     in_root = tmp_path / "input"

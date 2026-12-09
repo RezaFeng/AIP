@@ -17,7 +17,7 @@ from app.services.agents.access import can_use_agent
 from app.services.auth.identity import audit
 from app.services.runs.lifecycle import TERMINAL_STATES, get_event_seqs
 from app.services.sessions.model_policy import effective_session_model, session_model_conflict, validate_session_model
-from app.services.tools.sandbox.sessions import destroy_scope_sandbox
+from app.services.sandbox.sessions import destroy_scope_sandbox
 from app.services.tools.approval import session_policy_output
 from app.services.workspace.handoff import workspace_run_visible
 

@@ -27,10 +27,10 @@ from app.services.tools.builtin.workspace import (
     read_workspace_file_tool,
     write_workspace_file_tool,
 )
-from app.services.tools.sandbox.bwrap import LocalBwrapBackend
+from app.services.sandbox.bwrap import LocalBwrapBackend
 from app.services.tools.builtin.code_execution import code_execution_tool
 from app.services.tools.registry import ToolContext, ToolSpec, attach_tool_spec
-from app.services.tools.sandbox.sessions import SandboxSessionManager
+from app.services.sandbox.sessions import SandboxSessionManager
 
 
 class ScriptedChatModel(FakeMessagesListChatModel):

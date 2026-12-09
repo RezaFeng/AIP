@@ -37,7 +37,7 @@ from app.services.harness.engine import execute_text_run
 from app.services.runs.events import append_tool_event
 from app.services.runs.lifecycle import claim_run, complete_run, create_run, fail_run, reserve_tool_call
 from app.services.tools.registry import ToolContext
-from app.services.tools.sandbox.contract import SandboxExecResult
+from app.services.sandbox.contract import SandboxExecResult
 from app.services.tools.assembly import CodeExecutionToolSource, make_worker_tool_resolver
 from tests.artifact_fixtures import RecordedInput, StaticCodeSandbox
 from tests.test_ag_ui import environment

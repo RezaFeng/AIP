@@ -14,10 +14,8 @@ from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.core.settings import AppSettings
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
-from app.services.tools.builtin.session_files import has_workspace_file_access
-from app.services.tools.registry import ToolCatalogEntry, ToolContext, ToolSourceContext, ToolSpec
-from app.services.tools.sandbox.contract import MAX_WORKSPACE_IMAGE_BYTES, MAX_WORKSPACE_TEXT_BYTES, SandboxInstance
-from app.services.tools.sandbox.grep_kernel import (
+from app.services.sandbox.contract import MAX_WORKSPACE_IMAGE_BYTES, MAX_WORKSPACE_TEXT_BYTES, SandboxInstance
+from app.services.sandbox.grep_kernel import (
     DEFAULT_GREP_RESULTS,
     MAX_GREP_CONTEXT_LINES,
     MAX_GREP_RESULTS_LIMIT,
@@ -28,7 +26,10 @@ from app.services.tools.sandbox.grep_kernel import (
     normalize_input_relpath,
     normalize_workspace_relpath,
 )
-from app.services.tools.sandbox.sessions import SandboxSessionManager, resolve_tool_sandbox_manager
+from app.services.sandbox.sessions import SandboxSessionManager
+from app.services.tools.builtin.session_files import has_workspace_file_access
+from app.services.tools.execution import resolve_tool_sandbox_manager
+from app.services.tools.registry import ToolCatalogEntry, ToolContext, ToolSourceContext, ToolSpec
 
 
 DEFAULT_READ_MAX_LINES = 200

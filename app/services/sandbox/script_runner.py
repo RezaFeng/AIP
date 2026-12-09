@@ -9,9 +9,9 @@ from app.core.enums.run import RunCallFailure
 from app.core.enums.tool import ScriptLanguage, ToolEnvironmentFailure, ToolEnvironmentState
 from app.core.settings import CodeSandboxSettings, ScriptSandboxSettings
 from app.models.tool import UserToolVersion
-from app.services.tools.sandbox.bwrap import LocalBwrapBackend
-from app.services.tools.sandbox.contract import SandboxBackend
-from app.services.tools.sandbox.resources import (
+from app.services.sandbox.bwrap import LocalBwrapBackend
+from app.services.sandbox.contract import SandboxBackend
+from app.services.sandbox.resources import (
     MAX_OUTPUT_BYTES,
     SandboxConfigurationError,
     SandboxExecutionError,

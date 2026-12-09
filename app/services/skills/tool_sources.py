@@ -34,8 +34,8 @@ from app.services.tools.registry import (
     register_tool_source,
     supports_tools,
 )
-from app.services.tools.sandbox.script_runner import ScriptInputRejected, run_script
-from app.services.tools.sandbox.sessions import register_sandbox_skill_package_loader
+from app.services.sandbox.script_runner import ScriptInputRejected, run_script
+from app.services.sandbox.sessions import register_sandbox_skill_package_loader
 from app.services.tools.user_tools import register_managed_script_resource_resolver
 
 _SEARCH_SKILLS_ENTRY = ToolCatalogEntry(

@@ -30,7 +30,7 @@ from app.services.skills.access import (
     serialize_skill_output,
 )
 from app.services.skills.packages import MAX_PACKAGE_BYTES, MAX_RESOURCE_BYTES
-from app.services.tools.sandbox.sessions import resolve_default_sandbox_backend
+from app.services.sandbox.sessions import resolve_default_sandbox_backend
 from app.services.skills.publish import (
     create_skill_package,
     import_skill_package,

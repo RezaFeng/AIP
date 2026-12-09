@@ -125,7 +125,7 @@ class _StaticSandboxInstance:
         self.inputs: dict[str, bytes] = {}
 
     async def exec_python(self, code: str, *, timeout_seconds: int):
-        from app.services.tools.sandbox.contract import SandboxExecResult
+        from app.services.sandbox.contract import SandboxExecResult
 
         input_files = [
             RecordedInput(filename=name, content=raw)
@@ -150,7 +150,7 @@ class _StaticSandboxInstance:
         )
 
     async def exec_bash(self, command: str, *, cwd: str = "/workspace", timeout_seconds: int, env=None):
-        from app.services.tools.sandbox.contract import SandboxExecResult
+        from app.services.sandbox.contract import SandboxExecResult
 
         return SandboxExecResult(
             exit_code=0,
@@ -174,7 +174,7 @@ class _StaticSandboxInstance:
         return self.files[rel_path]
 
     async def list_files(self):
-        from app.services.tools.sandbox.contract import SandboxFileEntry
+        from app.services.sandbox.contract import SandboxFileEntry
 
         return [
             SandboxFileEntry(path=p, byte_size=len(raw))
@@ -182,7 +182,7 @@ class _StaticSandboxInstance:
         ]
 
     async def grep_files(self, query):
-        from app.services.tools.sandbox.grep_kernel import grep_bytes_map
+        from app.services.sandbox.grep_kernel import grep_bytes_map
 
         return grep_bytes_map(self.files, query)
 
@@ -194,7 +194,7 @@ class _StaticSandboxInstance:
         self.inputs.pop(filename, None)
 
     async def list_input_files(self):
-        from app.services.tools.sandbox.contract import SandboxFileEntry
+        from app.services.sandbox.contract import SandboxFileEntry
 
         return [
             SandboxFileEntry(path=name, byte_size=len(raw))
@@ -239,6 +239,6 @@ class StaticCodeSandbox:
         self._instances.clear()
 
     def manager(self, settings=None):
-        from app.services.tools.sandbox.sessions import SandboxSessionManager
+        from app.services.sandbox.sessions import SandboxSessionManager
 
         return SandboxSessionManager(backend=self, settings=settings)

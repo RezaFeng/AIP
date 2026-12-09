@@ -12,7 +12,7 @@ from typing import Any
 from uuid import uuid4
 
 from app.core.settings import CodeSandboxSettings, resolve_sandbox_root
-from app.services.tools.sandbox.contract import (
+from app.services.sandbox.contract import (
     MAX_CODE_BYTES,
     MAX_COMMAND_BYTES,
     MAX_STDERR_BYTES,
@@ -27,7 +27,7 @@ from app.services.tools.sandbox.contract import (
     validate_input_filename,
     validate_sandbox_relpath,
 )
-from app.services.tools.sandbox.grep_kernel import WorkspaceGrepQuery, grep_directory
+from app.services.sandbox.grep_kernel import WorkspaceGrepQuery, grep_directory
 
 
 _BWRAP_REPL_SOURCE = """import json

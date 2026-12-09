@@ -27,7 +27,7 @@ from app.models.tool import AgentTool, ToolInvocation, UserTool, UserToolVersion
 import app.services.tools.assembly as worker_tools
 from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import create_run
-from app.services.tools.sandbox.script_runner import run_script
+from app.services.sandbox.script_runner import run_script
 from app.services.tools.user_tools import snapshot_run_tools
 
 SOURCE = """import json, sys

@@ -6,7 +6,7 @@ from langchain_core.tools import ToolException
 from app.core.enums.run import FAILURE_MESSAGES, RunCallFailure, call_failure_message
 from app.core.enums.tool import ToolFeedbackFailure
 from app.services.tools.execution import ScriptInputToolError, ToolArgumentsError, request_not_sent
-from app.services.tools.sandbox.resources import SandboxConfigurationError, SandboxExecutionError
+from app.services.sandbox.resources import SandboxConfigurationError, SandboxExecutionError
 
 
 class ToolExecutionError(Exception):

@@ -54,6 +54,7 @@ def test_run_core_and_worker_boundaries() -> None:
             "app.services.mcp",
             "app.services.skills",
             "app.services.artifacts",
+            "app.services.sandbox",
             "app.models.workspace",
             "app.models.mcp",
             "app.models.skill",
@@ -282,6 +283,7 @@ def test_services_organized_into_domain_subpackages() -> None:
         "mcp",
         "providers",
         "runs",
+        "sandbox",
         "sessions",
         "skills",
         "tools",
@@ -337,10 +339,10 @@ def test_domain_internal_boundaries() -> None:
         ("mcp", {"app.services.mcp.sdk_adapter"}),
         ("providers", {"app.services.providers.bedrock_probe", "app.services.providers.probe_retry"}),
         (
-            "tools",
+            "sandbox",
             {
-                "app.services.tools.sandbox.bwrap",
-                "app.services.tools.sandbox.opensandbox",
+                "app.services.sandbox.bwrap",
+                "app.services.sandbox.opensandbox",
             },
         ),
     )
@@ -408,5 +410,22 @@ def test_foundation_service_domains_never_depend_upward() -> None:
             "app.services.tools",
             "app.services.skills",
             "app.services.artifacts",
+            "app.services.sandbox",
+        ),
+    )
+    _assert_no_forbidden_imports(
+        services_dir / "sandbox",
+        (
+            "app.services.auth",
+            "app.services.providers",
+            "app.services.runs",
+            "app.services.harness",
+            "app.services.worker",
+            "app.services.sessions",
+            "app.services.agents",
+            "app.services.workspace",
+            "app.services.mcp",
+            "app.services.tools",
+            "app.services.skills",
         ),
     )

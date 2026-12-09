@@ -1,7 +1,6 @@
 import hashlib
 import re
 import time
-import weakref
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -23,10 +22,9 @@ from app.models.workspace import WorkspaceDispatch
 from app.services.artifacts.private_blob_store import delete_blob, read_blob, write_bytes_blob
 from app.services.artifacts.session_scope import resolve_sandbox_input_artifacts
 from app.services.artifacts.store import artifact_root
-from app.services.tools.registry import ToolContext
-from app.services.tools.sandbox.bwrap import LocalBwrapBackend
-from app.services.tools.sandbox.contract import MAX_WORKSPACE_BYTES, SandboxBackend, SandboxInstance
-from app.services.tools.sandbox.opensandbox import OpenSandboxBackend
+from app.services.sandbox.bwrap import LocalBwrapBackend
+from app.services.sandbox.contract import MAX_WORKSPACE_BYTES, SandboxBackend, SandboxInstance
+from app.services.sandbox.opensandbox import OpenSandboxBackend
 
 SandboxSkillPackageLoader = Callable[[AsyncSession, str, int], Awaitable[dict[str, bytes]]]
 _SANDBOX_SKILL_PACKAGE_LOADER: SandboxSkillPackageLoader | None = None
@@ -38,7 +36,6 @@ def register_sandbox_skill_package_loader(loader: SandboxSkillPackageLoader) -> 
 
 
 LEASE_RENEW_THROTTLE_SECONDS = 60.0
-_FALLBACK_MANAGERS: weakref.WeakKeyDictionary[ToolContext, "SandboxSessionManager"] = weakref.WeakKeyDictionary()
 
 
 def resolve_default_sandbox_backend(settings: AppSettings) -> SandboxBackend:
@@ -46,24 +43,6 @@ def resolve_default_sandbox_backend(settings: AppSettings) -> SandboxBackend:
     if mode == SandboxBackendMode.OPENSANDBOX or (mode == SandboxBackendMode.AUTO and bool(settings.code_sandbox.service_url.strip())):
         return OpenSandboxBackend(settings.code_sandbox, redis_enabled=settings.run.redis_enabled)
     return LocalBwrapBackend(settings.code_sandbox)
-
-
-def resolve_tool_sandbox_manager(
-    context: ToolContext,
-    explicit: "SandboxSessionManager | None" = None,
-) -> "SandboxSessionManager":
-    if explicit is not None:
-        return explicit
-    injected = getattr(context, "sandbox_manager", None)
-    if injected is not None:
-        return injected
-    cached = _FALLBACK_MANAGERS.get(context)
-    if cached is not None:
-        return cached
-    settings = getattr(context, "settings", None) or AppSettings()
-    created = SandboxSessionManager(settings=settings)
-    _FALLBACK_MANAGERS[context] = created
-    return created
 
 
 def _safe_scope_token(raw: str) -> str:

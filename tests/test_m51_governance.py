@@ -41,7 +41,7 @@ from app.services.mcp.tools import _PinnedMcpTransport, _discover_session
 from app.services.runs.interrupts import persist_interrupt
 from app.services.runs.lifecycle import claim_run, create_run
 from app.services.tools.execution import ToolCapacityError, acquire_tool_slot, release_tool_slot, tool_execution_slot
-from app.services.tools.sandbox.resources import (
+from app.services.sandbox.resources import (
     BUILD_RESERVATION_BYTES,
     ToolStorageCapacityError,
     managed_workspace,
@@ -498,7 +498,7 @@ def test_sigkill_host_reclaims_marked_workspace_directory(tmp_path, monkeypatch)
         storage_dir=str(tmp_path / ".run-private" / "tool-sandbox"),
         storage_min_free_bytes=0,
     )
-    monkeypatch.setattr("app.services.tools.sandbox.resources.BASE_DIR", tmp_path)
+    monkeypatch.setattr("app.services.sandbox.resources.BASE_DIR", tmp_path)
     script = """
 import asyncio, os
 from pathlib import Path
@@ -528,7 +528,7 @@ asyncio.run(exercise())
         process.kill()
         await asyncio.to_thread(process.wait, timeout=10)
         now = time.time()
-        monkeypatch.setattr("app.services.tools.sandbox.resources.time.time", lambda: now + 1000)
+        monkeypatch.setattr("app.services.sandbox.resources.time.time", lambda: now + 1000)
         async with _database(tmp_path) as sessions:
             result = await prune_tool_resources(sessions, settings=sandbox)
             assert result["directories"] == 1

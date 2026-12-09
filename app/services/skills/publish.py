@@ -24,8 +24,8 @@ from app.models.tool import UserTool, UserToolVersion
 from app.schemas.skill_package import SkillDraftUpdateIn
 from app.services.artifacts.store import ArtifactValidationError
 from app.services.auth.identity import audit
-from app.services.tools.sandbox.contract import SandboxBackend
-from app.services.tools.sandbox.script_runner import run_script
+from app.services.sandbox.contract import SandboxBackend
+from app.services.sandbox.script_runner import run_script
 from app.services.skills.access import get_owned_skill
 from app.services.skills.packages import (
     MAX_PACKAGE_BYTES,
@@ -45,7 +45,7 @@ from app.services.skills.packages import (
     version_entries,
 )
 from app.services.skills.service import package_path, validate_package
-from app.services.tools.sandbox.script_runner import (
+from app.services.sandbox.script_runner import (
     environment_output,
     initial_environment_fields,
     pin_script_image,

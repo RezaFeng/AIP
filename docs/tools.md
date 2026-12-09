@@ -91,10 +91,10 @@ sequenceDiagram
 | 阶段 | 核心代码 | 行为 |
 | --- | --- | --- |
 | 请求与授权 | [tools.py](../app/api/v1/tools.py) 与 [user_tools.py](../app/services/tools/user_tools.py)（`create_user_tool`、`update_user_tool`、`get_user_tool_detail`、`test_user_tool`）；[security.py](../app/core/security.py)：`get_current_admin` | 开发前端 `/api/v1` 经 Vite 代理到 API。API 作为薄路由委托 `user_tools.py` 校验权限、参数结构、Python 语法和依赖声明，将 Tool 与版本分别写入 `yp_user_tool`、`yp_user_tool_version`。 |
-| 后台领取 | [run_worker.py](../app/cli/run_worker.py)；[script_runner.py](../app/services/tools/sandbox/script_runner.py)：`pin_script_image` | 独立异步任务与受控预构建镜像白名单策略协同管理脚本环境记录，保存固定镜像标识与状态，避免运行期在业务容器内构建依赖。 |
+| 后台领取 | [run_worker.py](../app/cli/run_worker.py)；[script_runner.py](../app/services/sandbox/script_runner.py)：`pin_script_image` | 独立异步任务与受控预构建镜像白名单策略协同管理脚本环境记录，保存固定镜像标识与状态，避免运行期在业务容器内构建依赖。 |
 | 缓存与安装 | `script_runner.py`：`initial_environment_fields`、`environment_output` | 按受控镜像标识与版本记录复用已验证的脚本运行环境，不再在业务容器内动态安装依赖。 |
 | 试运行验证 | `tools.py`：`test_tool`；`script_runner.py`：`require_script_environment` | 仅创建者可调用，先按 JSON Schema 校验参数，再确认环境状态与固定镜像标识；执行成功后重新确认版本未变化，才写验证状态、启用状态和审计。 |
-| 沙箱与响应 | [script_runner.py](../app/services/tools/sandbox/script_runner.py)：`run_script` | 通过统一 `SandboxBackend` 在独立沙箱中执行脚本；经标准输入传 JSON，检查退出码及标准输出 JSON，再返回序列化的结果字符串。 |
+| 沙箱与响应 | [script_runner.py](../app/services/sandbox/script_runner.py)：`run_script` | 通过统一 `SandboxBackend` 在独立沙箱中执行脚本；经标准输入传 JSON，检查退出码及标准输出 JSON，再返回序列化的结果字符串。 |
 | 正式对话 | [assembly.py](../app/services/tools/assembly.py)：`make_worker_tool_resolver`；[call_runner.py](../app/services/tools/call_runner.py)：`execute_governed_tool_call` | 模型触发 Tool 后，按实际对话用户复核 Run、租约、版本和权限，验证参数与环境，再复用 `run_script`；结果进入模型上下文，调用过程写脱敏事件和审计。 |
 
 依赖环境由固定基础镜像中的 Python 解释器和独立安装目录组成。准备时，`pip download --only-binary=:all:` 获取直接及传递依赖，生成精确版本和 wheel 哈希锁；另一个禁网容器使用 `pip install --no-index --no-deps --ignore-installed --require-hashes --no-compile --target=/site` 安装。已安装文件发布到 `SCRIPT_DEPENDENCY_STORAGE_DIR/<environment_key>/`，版本记录保存依赖锁、镜像 ID 和文件清单。宽泛约束也会复用已有锁定缓存，需要不同版本时应修改约束；新版本不会覆盖旧版环境。

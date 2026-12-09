@@ -29,18 +29,19 @@ from app.services.tools.builtin.workspace import (
     write_workspace_file_tool,
 )
 from app.services.tools.builtin.code_execution import bash_execution_tool
-from app.services.tools.sandbox.bwrap import LocalBwrapBackend
+from app.services.sandbox.bwrap import LocalBwrapBackend
 from app.services.tools.builtin.code_execution import code_execution_tool
+from app.services.tools.execution import resolve_tool_sandbox_manager
 from app.services.tools.registry import ToolContext
-from app.services.tools.sandbox.resources import RESOURCE_MARKER, prune_tool_resources
-from app.services.tools.sandbox.contract import (
+from app.services.sandbox.resources import RESOURCE_MARKER, prune_tool_resources
+from app.services.sandbox.contract import (
     SandboxExecResult,
     SandboxFileEntry,
     build_safe_tar_gz,
     extract_safe_tar_gz,
 )
-from app.services.tools.sandbox.grep_kernel import grep_bytes_map
-from app.services.tools.sandbox.sessions import (
+from app.services.sandbox.grep_kernel import grep_bytes_map
+from app.services.sandbox.sessions import (
     SandboxSessionManager,
     destroy_scope_sandbox,
     hibernate_expired_sandboxes,
@@ -471,7 +472,7 @@ def test_prune_tool_resources_reaps_expired_dir_even_with_active_lease(tmp_path:
             resource_grace_seconds=1,
         )
         from app.models.tool import ToolExecutionLease
-        from app.services.tools.sandbox.resources import resource_scope
+        from app.services.sandbox.resources import resource_scope
 
         expired_dir = sandbox_dir / "code-expired-1"
         expired_dir.mkdir(mode=0o700)
@@ -508,8 +509,8 @@ def test_prune_tool_resources_reaps_expired_dir_even_with_active_lease(tmp_path:
 
 def test_opensandbox_connect_distinguishes_missing_vs_transient_error(monkeypatch: pytest.MonkeyPatch) -> None:
     from opensandbox.exceptions import SandboxApiException
-    from app.services.tools.sandbox.opensandbox import OpenSandboxBackend
-    from app.services.tools.sandbox.resources import SandboxExecutionError
+    from app.services.sandbox.opensandbox import OpenSandboxBackend
+    from app.services.sandbox.resources import SandboxExecutionError
 
     async def scenario() -> None:
         provider = OpenSandboxBackend(CodeSandboxSettings(service_url="http://127.0.0.1:18090"))
@@ -517,13 +518,13 @@ def test_opensandbox_connect_distinguishes_missing_vs_transient_error(monkeypatc
         async def _raise_404(*args, **kwargs):
             raise SandboxApiException("not found", status_code=404)
 
-        monkeypatch.setattr("app.services.tools.sandbox.opensandbox.Sandbox.connect", _raise_404)
+        monkeypatch.setattr("app.services.sandbox.opensandbox.Sandbox.connect", _raise_404)
         assert await provider.connect_session_sandbox("sbx-gone", context_id=None) is None
 
         async def _raise_503(*args, **kwargs):
             raise SandboxApiException("service unavailable", status_code=503)
 
-        monkeypatch.setattr("app.services.tools.sandbox.opensandbox.Sandbox.connect", _raise_503)
+        monkeypatch.setattr("app.services.sandbox.opensandbox.Sandbox.connect", _raise_503)
         with pytest.raises(SandboxExecutionError):
             await provider.connect_session_sandbox("sbx-blip", context_id=None)
 
@@ -567,3 +568,31 @@ def test_sandbox_manager_caches_run_handle_and_throttles_renew(tmp_path: Path) -
             await engine.dispose()
 
     asyncio.run(scenario())
+
+
+def test_resolve_tool_sandbox_manager_precedence_and_fallback_cache() -> None:
+    dummy_sessions = object()
+    explicit_mgr = SandboxSessionManager(backend=_InMemorySandboxBackend())
+    injected_mgr = SandboxSessionManager(backend=_InMemorySandboxBackend())
+    ctx_with_injected = ToolContext(
+        sessions=dummy_sessions,
+        run_id="r-1",
+        owner_id=1,
+        lease_token="tok-1",
+        sandbox_manager=injected_mgr,
+    )
+    assert resolve_tool_sandbox_manager(ctx_with_injected, explicit_mgr) is explicit_mgr
+    assert resolve_tool_sandbox_manager(ctx_with_injected) is injected_mgr
+
+    ctx_fallback = ToolContext(
+        sessions=dummy_sessions,
+        run_id="r-2",
+        owner_id=1,
+        lease_token="tok-2",
+        settings=AppSettings(code_sandbox=CodeSandboxSettings(backend="bwrap")),
+    )
+    first = resolve_tool_sandbox_manager(ctx_fallback)
+    second = resolve_tool_sandbox_manager(ctx_fallback)
+    assert isinstance(first, SandboxSessionManager)
+    assert first is second
+    assert isinstance(first.backend, LocalBwrapBackend)

@@ -4,7 +4,7 @@ import tarfile
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
-from app.services.tools.sandbox.grep_kernel import WorkspaceGrepQuery
+from app.services.sandbox.grep_kernel import WorkspaceGrepQuery
 
 
 MAX_CODE_BYTES = 64 * 1024

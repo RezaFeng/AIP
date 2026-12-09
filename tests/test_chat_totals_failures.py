@@ -35,7 +35,7 @@ from app.services.runs.events import append_tool_event
 from app.services.runs.lifecycle import claim_run, create_run
 import app.services.sessions.lifecycle as session_lifecycle
 from app.services.sessions.lifecycle import load_session_metrics
-from app.services.tools.sandbox.script_runner import SandboxConfigurationError
+from app.services.sandbox.script_runner import SandboxConfigurationError
 from app.services.tools.execution import ToolArgumentsError
 from app.services.tools.registry import ToolSpec
 

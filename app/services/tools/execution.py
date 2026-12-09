@@ -1,5 +1,6 @@
 import asyncio
 import json
+import weakref
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -22,6 +23,29 @@ from app.core.enums.tool import ToolEffect, ToolFeedbackFailure, ToolKind, ToolL
 from app.core.settings import AppSettings, RunRuntimeSettings
 from app.models.base import shanghai_now
 from app.models.tool import ToolExecutionGate, ToolExecutionLease
+from app.services.sandbox.sessions import SandboxSessionManager
+from app.services.tools.registry import ToolContext
+
+
+_FALLBACK_MANAGERS: weakref.WeakKeyDictionary[ToolContext, SandboxSessionManager] = weakref.WeakKeyDictionary()
+
+
+def resolve_tool_sandbox_manager(
+    context: ToolContext,
+    explicit: SandboxSessionManager | None = None,
+) -> SandboxSessionManager:
+    if explicit is not None:
+        return explicit
+    injected = getattr(context, "sandbox_manager", None)
+    if injected is not None:
+        return injected
+    cached = _FALLBACK_MANAGERS.get(context)
+    if cached is not None:
+        return cached
+    settings = getattr(context, "settings", None) or AppSettings()
+    created = SandboxSessionManager(settings=settings)
+    _FALLBACK_MANAGERS[context] = created
+    return created
 
 
 def effective_tool_timeout(

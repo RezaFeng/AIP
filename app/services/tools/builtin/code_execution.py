@@ -11,7 +11,14 @@ from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolEffect
 from app.core.settings import AppSettings
 from app.models.run import AgentRun
 from app.services.artifacts.session_scope import normalize_extra_input_ids
-from app.services.tools.execution import effective_tool_timeout
+from app.services.sandbox.contract import (
+    MAX_CODE_BYTES,
+    SandboxExecResult,
+    SandboxInstance,
+    validate_sandbox_relpath,
+)
+from app.services.sandbox.sessions import SandboxSessionManager
+from app.services.tools.execution import effective_tool_timeout, resolve_tool_sandbox_manager
 from app.services.tools.registry import (
     ToolCatalogEntry,
     ToolContext,
@@ -19,13 +26,6 @@ from app.services.tools.registry import (
     ToolSpec,
     supports_tools,
 )
-from app.services.tools.sandbox.contract import (
-    MAX_CODE_BYTES,
-    SandboxExecResult,
-    SandboxInstance,
-    validate_sandbox_relpath,
-)
-from app.services.tools.sandbox.sessions import SandboxSessionManager, resolve_tool_sandbox_manager
 
 _EXECUTE_PYTHON_ENTRY = ToolCatalogEntry(
     model_name="execute_python",

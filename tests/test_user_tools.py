@@ -51,7 +51,7 @@ from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import claim_run, create_run, fail_run
 import app.services.mcp.tools as mcp_tools
 from app.services.mcp.tools import _PinnedMcpTransport
-from app.services.tools.sandbox.script_runner import SandboxConfigurationError, run_script
+from app.services.sandbox.script_runner import SandboxConfigurationError, run_script
 from app.services.mcp.outbound_policy import resolve_mcp_endpoint as validate_mcp_url
 from app.services.skills.package_runtime import snapshot_run_skills
 from app.services.skills.service import validate_package

@@ -65,7 +65,7 @@ from app.services.tools.registry import (
     ToolSourceContext,
     ToolSpec,
 )
-from app.services.tools.sandbox.script_runner import (
+from app.services.sandbox.script_runner import (
     SandboxConfigurationError,
     SandboxExecutionError,
     ScriptInputRejected,
@@ -75,7 +75,7 @@ from app.services.tools.sandbox.script_runner import (
     require_script_environment,
     run_script,
 )
-from app.services.tools.sandbox.sessions import resolve_default_sandbox_backend
+from app.services.sandbox.sessions import resolve_default_sandbox_backend
 
 RunToolSnapshotter = Callable[[AsyncSession, str, int, int, McpSettings | None], Awaitable[Any]]
 ManagedScriptResourceResolver = Callable[

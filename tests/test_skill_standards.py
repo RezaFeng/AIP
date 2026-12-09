@@ -409,7 +409,7 @@ def test_allowed_tools_intersects_with_agent_authorized_tools(tmp_path: Path, mo
                 await snapshot_run_tools(db, run.id, 1, 1)
 
             import app.services.tools.user_tools as user_tools_mod
-            from app.services.tools.sandbox.script_runner import ScriptEnvironment
+            from app.services.sandbox.script_runner import ScriptEnvironment
 
             async def fake_env(version, **_kwargs):
                 return ScriptEnvironment(version.environment_image, None)
