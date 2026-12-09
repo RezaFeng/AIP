@@ -4,7 +4,6 @@
 import asyncio
 import hashlib
 import json
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -14,27 +13,23 @@ from langchain_core.messages import AIMessage
 from langchain_core.tools import ToolException
 from sqlalchemy import select
 
-from app.core.config import get_config
-from app.core.enums.run import RunEventType, RunState
+from app.core.enums.run import RunState
 from app.core.enums.tool import BuiltinCapability
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings
 from app.models.agent import AgentConfig
 from app.models.run import AgentMessageAttachment
-from app.models.run import AgentRun
 from app.models.run import AgentRunMessage
 from app.models.session import AgentSession
 from app.models.artifact import Artifact, ArtifactSource
 from app.models.provider import ModelCatalog
-from app.models.provider import ProviderConnection
 from app.models.run import RunArtifactRead
 from app.services.artifacts.store import artifact_root, storage_path
 from app.services.tools.builtin.code_execution import code_execution_tool
 from app.services.tools.builtin.session_files import publish_workspace_file_tool
 from app.services.tools.builtin.workspace import write_workspace_file_tool
 from app.services.harness.engine import execute_text_run
-from app.services.runs.events import append_tool_event
-from app.services.runs.lifecycle import claim_run, complete_run, create_run, fail_run, reserve_tool_call
+from app.services.runs.lifecycle import claim_run, complete_run, create_run
 from app.services.tools.registry import ToolContext, list_builtin_tools
 from app.services.sandbox.contract import SandboxExecResult
 from app.services.tools.assembly import make_worker_tool_resolver

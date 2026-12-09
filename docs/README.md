@@ -28,7 +28,7 @@
 | [Workflow](workflows.md) | 固定步骤的草稿、发布、版本和运行，以及如何查看工作区交付。 |
 | [AG-UI 1.0 与处理过程](ag-ui.md) | 标准提交、审批与恢复、工具活动及[工作区协作派发](ag-ui.md#自动匹配与多方协作)。 |
 | [文件存储与附件](artifacts.md) | 上传与下载、存储后端、授权、保留期限和开发环境清理。 |
-| [Skill 文件包与报告模板](skills.md) | 草稿与发布、文件包、脚本、固定版本、DOCX 模板及字段契约。 |
+| [Skill 文件包与脚本](skills.md) | 草稿与发布、文件包、受管脚本、固定版本与沙箱静态资产同步。 |
 | [Tool、脚本沙箱与 MCP](tools.md) | Tool 生命周期、依赖准备、执行链、离线 wheel、授权和治理。 |
 
 各主题保留接口路径、示例、状态与错误边界。在线 OpenAPI 需要启动开发 API 后访问 `/docs`；生产配置默认关闭接口文档。
@@ -50,13 +50,6 @@
 - [Agent 目录与 Studio](web-agent-page.md)、[供应商与模型管理](web-model-catalog-page.md)、[Playground 与会话工作台](web-sessions-page.md)。
 - [设计简报](web-design-brief.md)、[布局规范](web-layout-spec.md)、[组件约定](web-component-guidelines.md)。
 
-## 设计与调研
-
-以下资料保留当前设计约束与参考来源，当前操作和接口以各专题为准。
-
-- [Docker 部署调研](deployment-research.md)。
-- [AG-UI 协议与 SDK 参考](ag-ui-protocol-research-20261117.md)；当前实现见 [AG-UI 接口与处理过程](ag-ui.md)。
-
 ## 维护约定
 
-专题文档维护当前接口、配置、使用限制和排查步骤。接口变更时同步更新示例和模块职责。弃用接口应标明适用范围及替代入口。
+专题文档维护当前架构边界、唯一设计契约与排查要点，具体接口字段、配置默认值与 CLI 参数以源码、`/docs` OpenAPI 及 `yp <subcommand> --help` 为唯一真相源。

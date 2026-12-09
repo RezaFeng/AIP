@@ -183,14 +183,21 @@ def test_upload_and_context_use_live_configuration(tmp_path: Path, monkeypatch: 
         with pytest.raises(message_attachments.AttachmentContextUnavailable):
             await message_attachments.build_attachment_context([first, second], settings=get_config().to_artifact_settings())
         monkeypatch.setattr(get_config(), "ATTACHMENT_CONTEXT_MAX_BYTES", serialized_bytes + 1)
-        assert len((await message_attachments.build_attachment_context([first, second], settings=get_config().to_artifact_settings())).encode()) == serialized_bytes + 1
+        ctx_text = await message_attachments.build_attachment_context([first, second], settings=get_config().to_artifact_settings())
+        assert len(ctx_text.encode()) == serialized_bytes + 1
         monkeypatch.setattr(get_config(), "ATTACHMENT_CONTEXT_MAX_BYTES", 1024)
         with pytest.raises(ArtifactValidationError):
             await save_upload(UploadFile(file=io.BytesIO(b"x" * 1025), filename="overflow.txt"), 1, tmp_path, settings=get_config().to_artifact_settings())
         assert extract_context_text(b"x" * 1024, "text/plain", max_bytes=get_config().to_artifact_settings().attachment_context_max_bytes) == "x" * 1024
         with pytest.raises(ValueError):
             extract_context_text(b"x" * 1025, "text/plain", max_bytes=get_config().to_artifact_settings().attachment_context_max_bytes)
-        independent, _ = await save_upload(UploadFile(file=io.BytesIO(b"x" * 1025), filename="override.txt"), 1, tmp_path, max_bytes=2048, settings=get_config().to_artifact_settings())
+        independent, _ = await save_upload(
+            UploadFile(file=io.BytesIO(b"x" * 1025), filename="override.txt"),
+            1,
+            tmp_path,
+            max_bytes=2048,
+            settings=get_config().to_artifact_settings(),
+        )
         assert independent.byte_size == 1025
 
     asyncio.run(exercise())
@@ -256,7 +263,9 @@ def test_run_and_orm_defaults_preserve_existing_configuration(tmp_path: Path, mo
                 db.add(Admin(id=1, username="limits-user", password="not-used"))
                 agent = AgentConfig(
                     owner_id=1,
-                    **AgentCreateIn(name="默认参数", default_model_id=1).model_dump(exclude={"skill_ids", "tool_ids", "mcp_connections", "builtin_capabilities"}),
+                    **AgentCreateIn(name="默认参数", default_model_id=1).model_dump(
+                        exclude={"skill_ids", "tool_ids", "mcp_connections", "builtin_capabilities"}
+                    ),
                 )
                 existing = AgentConfig(owner_id=1, name="已存参数", default_model_id=1, max_output_tokens=2048, model_timeout_seconds=60)
                 db.add_all([agent, existing])
@@ -306,14 +315,18 @@ def test_runtime_default_migration_preserves_rows(tmp_path: Path) -> None:
             )
             cursor = connection.execute(
                 "INSERT INTO yp_agent_config "
-                "(owner_id, name, system_prompt, default_model_id, temperature, max_output_tokens, model_timeout_seconds, tool_timeout_seconds, enabled, version, create_time, update_time, create_timestamp, update_timestamp) "
+                "(owner_id, name, system_prompt, default_model_id, temperature, max_output_tokens, "
+                "model_timeout_seconds, tool_timeout_seconds, enabled, version, create_time, update_time, "
+                "create_timestamp, update_timestamp) "
                 "VALUES (1, '历史配置', '', 1, 1, 2048, 60, 30, 1, 1, '2026-01-01', '2026-01-01', 1, 1)",
             )
             agent_id = int(cursor.lastrowid)
             run_id = "run-default-migration-1"
             connection.execute(
                 "INSERT INTO yp_agent_run "
-                "(id, owner_id, thread_id, state, version, event_seq, agent_max_output_tokens, model_timeout_seconds, tool_timeout_seconds, create_time, update_time, create_timestamp, update_timestamp) "
+                "(id, owner_id, thread_id, state, version, event_seq, agent_max_output_tokens, "
+                "model_timeout_seconds, tool_timeout_seconds, create_time, update_time, "
+                "create_timestamp, update_timestamp) "
                 "VALUES (?, 1, 'thread-1', 'queued', 0, 1, 3072, 75, 45, '2026-01-01', '2026-01-01', 1, 1)",
                 (run_id,),
             )

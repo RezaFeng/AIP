@@ -370,7 +370,10 @@ def test_long_session_summarizes_without_changing_visible_messages(tmp_path: Pat
 
 @pytest.mark.parametrize(
     "failure_kind",
-    ["error", "provider_timeout", "nullable_provider_timeout", "stream_timeout", "model_timeout", "connection_once", "connection_error", "connection_budget", "context_overflow"],
+    [
+        "error", "provider_timeout", "nullable_provider_timeout", "stream_timeout",
+        "model_timeout", "connection_once", "connection_error", "connection_budget", "context_overflow",
+    ],
 )
 def test_summary_failure_keeps_visible_history_and_reports_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_kind: str) -> None:
     """验证摘要失败与两层超时分别归类，并保留历史以供后续会话恢复。"""

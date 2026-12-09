@@ -10,7 +10,6 @@ from anthropic import (
 )
 from httpx import TimeoutException as HttpTimeoutError
 from langchain_core.callbacks import AsyncCallbackHandler
-from langchain_core.messages import AIMessage
 from langchain_core.runnables.config import (
     ensure_config,
     get_async_callback_manager_for_config,

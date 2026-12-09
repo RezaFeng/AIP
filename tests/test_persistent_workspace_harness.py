@@ -2,8 +2,6 @@ import asyncio
 import io
 import json
 import os
-import subprocess
-import time
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
@@ -11,13 +9,12 @@ from pathlib import Path
 from PIL import Image
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from langchain_core.tools import ToolException, tool
+from langchain_core.tools import ToolException
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.config import get_config
 from app.core.enums.artifact import ArtifactOrigin
-from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolEffect
+from app.core.enums.tool import BuiltinCapability
 from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings, McpSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.artifact import Artifact
@@ -30,7 +27,7 @@ from app.services.harness.context import (
     mask_old_tool_observations,
     prepare_step_context,
 )
-from app.services.harness.graph import RunAuthorizationSnapshot, RunBudgets, RunContext, RuntimeRunConfig
+from app.services.harness.graph import RuntimeRunConfig
 from app.services.harness.prompts import build_system_prompt
 from app.services.runs.lifecycle import claim_run, create_run
 from app.services.tools.builtin.session_files import delete_session_file_tool, publish_workspace_file_tool
@@ -40,7 +37,7 @@ from app.services.tools.builtin.workspace import (
     write_workspace_file_tool,
 )
 from app.services.tools.builtin.code_execution import code_execution_tool
-from app.services.tools.registry import ToolContext, ToolSpec
+from app.services.tools.registry import ToolContext
 from app.services.sandbox.contract import SandboxExecResult
 from app.services.sandbox.sessions import SandboxSessionManager
 from tests.artifact_fixtures import StaticCodeSandbox

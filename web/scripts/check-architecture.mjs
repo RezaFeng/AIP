@@ -21,6 +21,7 @@ const ALLOWED_FEATURES = new Set([
 ]);
 const FORBIDDEN_FOUNDATION_TARGETS = new Set(["features", "layout", "components"]);
 const IMPORT_SPEC_RE = /\b(?:from|import)\s*\(?\s*["']([^"']+)["']/g;
+const RAW_CSS_COLOR_RE = /#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?)\s*\(/g;
 
 const violations = [];
 
@@ -79,6 +80,23 @@ for (const filePath of walk(srcRoot)) {
   const rel = path.relative(srcRoot, filePath).split(path.sep).join("/");
   if (base === "index.ts" || base === "index.tsx") {
     violations.push(`禁止桶式重导出文件: src/${rel}`);
+  }
+  if (filePath.endsWith(".ts") || filePath.endsWith(".tsx")) {
+    const content = readFileSync(filePath, "utf8");
+    for (const match of content.matchAll(IMPORT_SPEC_RE)) {
+      if (match[1].startsWith("../")) {
+        violations.push(`跨目录导入禁止使用父级相对路径（请改用 @/*）: src/${rel} -> ${match[1]}`);
+      }
+    }
+  } else if (filePath.endsWith(".css") && rel !== "styles/design-tokens.css") {
+    const lines = readFileSync(filePath, "utf8").split("\n");
+    lines.forEach((line, idx) => {
+      const stripped = line.replace(/\/\*.*?\*\//g, "");
+      const matches = stripped.match(RAW_CSS_COLOR_RE);
+      if (matches) {
+        violations.push(`禁止在非 design-tokens.css 中硬编码颜色值（请使用 --yp-* 变量）: src/${rel}:${idx + 1} -> ${matches.join(", ")}`);
+      }
+    });
   }
 }
 

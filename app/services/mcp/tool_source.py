@@ -250,7 +250,11 @@ async def deliver_mcp_call_result(
                     text_parts.append(formatted)
                     multimodal_blocks.append({"type": "text", "text": formatted})
                 else:
-                    mime = getattr(resource, "mimeType", "application/octet-stream") if not isinstance(resource, dict) else str(resource.get("mimeType") or "application/octet-stream")
+                    mime = (
+                        getattr(resource, "mimeType", "application/octet-stream")
+                        if not isinstance(resource, dict)
+                        else str(resource.get("mimeType") or "application/octet-stream")
+                    )
                     summary = f"[二进制资源 {uri} ({mime})]"
                     text_parts.append(summary)
                     raw_text_parts.append(summary)

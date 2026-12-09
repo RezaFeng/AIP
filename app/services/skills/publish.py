@@ -3,7 +3,6 @@
 
 import asyncio
 import hashlib
-import json
 import zipfile
 from contextlib import asynccontextmanager
 from pathlib import PurePosixPath

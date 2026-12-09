@@ -211,7 +211,6 @@ def test_ag_ui_upload_pptx_reaches_model_and_generates_previewable_pptx(tmp_path
             async with sessions() as db:
                 artifact = await db.scalar(select(Artifact).where(Artifact.run_id == run_id))
                 assert artifact.state == "ready" and artifact.filename == "季度汇报.pptx"
-                assert requested_artifact_suffixes("生成 PPTX 文件") == frozenset({".pptx"})
                 messages = await get_owned_messages(db, run_id, 1)
                 assert messages[-1].role == "assistant"
                 assert "不支持" not in messages[-1].content and "DOCX" not in messages[-1].content

@@ -22,7 +22,6 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import get_config
-from app.core.custom_exception import CustomException
 from app.core.enums.run import RunCallFailure
 from app.core.password import hash_password
 from app.core.middleware import _mask_fields

@@ -10,7 +10,6 @@ from pathlib import Path
 import httpx
 import pytest
 from langchain_core.messages import AIMessage, ToolMessage
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums.common import UserRole, Visibility
@@ -168,7 +167,12 @@ def test_community_skill_script_executes_without_ypoint_yaml_and_enforces_auth(t
                 await connection.run_sync(Base.metadata.create_all)
             async with sessions.begin() as db:
                 db.add(Admin(id=1, username="u1", password=hash_password("StrongPassword123"), role=UserRole.USER, status=1, is_deleted=0))
-                db.add(ProviderConnection(id=1, name="p", name_key="p", kind=ProviderKind.OLLAMA, base_url="http://localhost:11434/v1", creator_id=1, status=1, is_deleted=0))
+                db.add(
+                    ProviderConnection(
+                        id=1, name="p", name_key="p", kind=ProviderKind.OLLAMA,
+                        base_url="http://localhost:11434/v1", creator_id=1, status=1, is_deleted=0,
+                    )
+                )
                 db.add(
                     ModelCatalog(
                         id=1,
@@ -317,7 +321,12 @@ def test_allowed_tools_intersects_with_agent_authorized_tools(tmp_path: Path, mo
                 await connection.run_sync(Base.metadata.create_all)
             async with sessions.begin() as db:
                 db.add(Admin(id=1, username="u1", password=hash_password("StrongPassword123"), role=UserRole.USER, status=1, is_deleted=0))
-                db.add(ProviderConnection(id=1, name="p", name_key="p", kind=ProviderKind.OLLAMA, base_url="http://localhost:11434/v1", creator_id=1, status=1, is_deleted=0))
+                db.add(
+                    ProviderConnection(
+                        id=1, name="p", name_key="p", kind=ProviderKind.OLLAMA,
+                        base_url="http://localhost:11434/v1", creator_id=1, status=1, is_deleted=0,
+                    )
+                )
                 db.add(
                     ModelCatalog(
                         id=1,

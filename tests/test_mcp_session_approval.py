@@ -15,7 +15,6 @@ from mcp.types import CallToolResult, TextContent
 import pytest
 from sqlalchemy import select
 
-from app.api.v1 import ag_ui as endpoint
 from app.core.config import get_config
 from app.core.enums.mcp import McpSelectionMode, McpTransport
 from app.core.enums.run import InterruptDecision, InterruptState, RunCallFailure, RunEventType, RunState

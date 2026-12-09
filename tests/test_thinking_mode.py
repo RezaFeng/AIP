@@ -22,12 +22,9 @@ from app.db.session import get_db_session
 from app.main import app
 from app.models.auth import Admin
 from app.models.agent import AgentConfig
-from app.models.run import AgentRun
-from app.models.run import AgentRunEvent
 from app.models.base import Base
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
-from app.models.skill import RunSkill
 from app.services.providers.model_adapter import thinking_request_options
 from app.services.sessions.model_policy import model_issue
 

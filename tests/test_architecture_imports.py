@@ -1,7 +1,19 @@
 import ast
+import importlib
+import inspect
+import re
+from dataclasses import fields as dataclass_fields
 from pathlib import Path
 
-APP_ROOT = Path(__file__).resolve().parent.parent / "app"
+from pydantic import BaseModel
+
+import app.models  # noqa: F401
+from app.core.config import BaseConfig
+from app.core.settings import AppSettings
+from app.models.base import Base
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+APP_ROOT = REPO_ROOT / "app"
 
 
 def _imported_modules(path: Path) -> list[tuple[int, str]]:
@@ -486,6 +498,99 @@ def test_foundation_service_domains_never_depend_upward() -> None:
     for path in sorted((services_dir / "artifacts").rglob("*.py")):
         rel = path.relative_to(APP_ROOT.parent)
         for lineno, module_name in _imported_modules(path):
-            if (module_name == "app.services.workspace" or module_name.startswith("app.services.workspace.")) and module_name != "app.services.workspace.access":
+            is_workspace = module_name == "app.services.workspace" or module_name.startswith("app.services.workspace.")
+            if is_workspace and module_name != "app.services.workspace.access":
                 artifact_workspace_violations.append(f"{rel}:{lineno} -> {module_name}")
     assert not artifact_workspace_violations, "artifacts 域仅允许依赖 workspace.access 叶子模块:\n" + "\n".join(artifact_workspace_violations)
+
+
+def test_base_config_and_app_settings_defaults_match() -> None:
+    from_cfg = BaseConfig(_env_file=()).to_app_settings()
+    from_dc = AppSettings()
+    drifts: list[str] = []
+    for top in dataclass_fields(AppSettings):
+        cfg_sub = getattr(from_cfg, top.name)
+        dc_sub = getattr(from_dc, top.name)
+        for field_info in dataclass_fields(cfg_sub):
+            cfg_val = getattr(cfg_sub, field_info.name)
+            dc_val = getattr(dc_sub, field_info.name)
+            if cfg_val != dc_val:
+                drifts.append(f"{top.name}.{field_info.name}: BaseConfig={cfg_val!r} != AppSettings={dc_val!r}")
+    assert not drifts, "BaseConfig 与 AppSettings 默认值发生漂移:\n" + "\n".join(drifts)
+
+
+def test_markdown_pointers_and_domain_lists_stay_valid() -> None:
+    md_files = [REPO_ROOT / "README.md", REPO_ROOT / "CONTRIBUTING.md"] + sorted((REPO_ROOT / "docs").glob("*.md"))
+
+    def slugify(heading: str) -> str:
+        s = re.sub(r"[`*_~]", "", heading.strip().lower())
+        s = re.sub(r"[^\w\u4e00-\u9fff\s-]", "", s)
+        return re.sub(r"\s+", "-", s)
+
+    anchors_by_file: dict[Path, set[str]] = {}
+    for md in md_files:
+        txt = md.read_text(encoding="utf-8")
+        ancs = {slugify(m.group(1)) for m in re.finditer(r"^#{1,6}\s+(.+)$", txt, re.M)}
+        ancs.update(m.group(1).strip().lower() for m in re.finditer(r"""<a\s+id=["']([^"']+)["']""", txt))
+        anchors_by_file[md.resolve()] = ancs
+
+    link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+    path_re = re.compile(r"`((?:app|web|ypoint_cli|scripts|tests|deploy|sandbox|migrations)/[A-Za-z0-9_./-]+)`")
+    test_re = re.compile(r"`(test_[a-zA-Z0-9_]+\.py)`")
+    build_output_prefixes = ("web/dist",)
+    violations: list[str] = []
+
+    for md in md_files:
+        rel = md.relative_to(REPO_ROOT)
+        raw = md.read_text(encoding="utf-8")
+        for m in link_re.finditer(raw):
+            href = m.group(1).strip()
+            if href.startswith(("http://", "https://", "mailto:")):
+                continue
+            fpart, apart = href.split("#", 1) if "#" in href else (href, "")
+            tgt = (md.parent / fpart).resolve() if fpart else md.resolve()
+            if not tgt.exists():
+                violations.append(f"{rel}: 死文件链接 -> {href}")
+                continue
+            if apart and tgt in anchors_by_file and apart.lower() not in anchors_by_file[tgt]:
+                violations.append(f"{rel}: 死标题锚点 -> {href}")
+        for m in path_re.finditer(raw):
+            cand = m.group(1).rstrip("/.,;:")
+            if any(ch in cand for ch in "*<{") or cand.startswith(build_output_prefixes):
+                continue
+            if not (REPO_ROOT / cand).exists() and not (REPO_ROOT / (cand + ".py")).exists():
+                violations.append(f"{rel}: 不存在的源码路径 -> {cand}")
+        for m in test_re.finditer(raw):
+            tf = m.group(1)
+            if not (REPO_ROOT / "tests" / tf).exists():
+                violations.append(f"{rel}: 不存在的测试文件 -> {tf}")
+
+    for doc_rel in ("CONTRIBUTING.md", "docs/architecture.md"):
+        doc_text = (REPO_ROOT / doc_rel).read_text(encoding="utf-8")
+        for retired in ("knowledge", "memory", "memories", "runtime"):
+            if f"`{retired}`" in doc_text:
+                violations.append(f"{doc_rel}: 引用了已退役业务域 `{retired}`")
+    assert not violations, "文档指针或业务域真相源校验失败:\n" + "\n".join(violations)
+
+
+def test_schemas_and_models_have_chinese_metadata() -> None:
+    violations: list[str] = []
+    for path in sorted((APP_ROOT / "schemas").glob("*.py")):
+        if path.name == "__init__.py":
+            continue
+        module = importlib.import_module(f"app.schemas.{path.stem}")
+        for cls_name, cls in inspect.getmembers(module, inspect.isclass):
+            if cls.__module__ != module.__name__ or not issubclass(cls, BaseModel):
+                continue
+            for field_name, field_info in cls.model_fields.items():
+                if not (field_info.description and str(field_info.description).strip()):
+                    violations.append(f"app/schemas/{path.name}::{cls_name}.{field_name} 缺少 description")
+                if not field_info.examples:
+                    violations.append(f"app/schemas/{path.name}::{cls_name}.{field_name} 缺少 examples")
+    for table in sorted(Base.metadata.tables.values(), key=lambda t: t.name):
+        if not (table.comment and table.comment.strip()):
+            violations.append(f"table {table.name} 缺少表级 comment")
+        for column in table.columns:
+            if not (column.comment and column.comment.strip()):
+                violations.append(f"table {table.name}.{column.name} 缺少列级 comment")
+    assert not violations, "Schema 字段元数据或 ORM 表/列注释缺失:\n" + "\n".join(violations)

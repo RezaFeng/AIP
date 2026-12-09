@@ -94,9 +94,9 @@ python3 -m ypoint_cli deploy --sandbox --environment production --https \
 python3 -m ypoint_cli deploy --sandbox
 ```
 
-额外构建 `Dockerfile.sandbox`，并将 `docker-compose.sandbox.yml` 合并到部署配置，使 API 和 worker 可以调用宿主 Docker。沙箱镜像名从实际 Compose 应用配置中的 `SCRIPT_SANDBOX_IMAGE` 读取。用户脚本容器在调用时临时创建，不是另起一个常驻 sandbox 服务。
+额外构建 `Dockerfile.sandbox` 与 `Dockerfile.code-sandbox`，并将 `docker-compose.sandbox.yml` 合并到部署配置，启动独立的 OpenSandbox 控制面 `sandbox` 服务容器。业务容器 `api` 与 `worker` 不挂载宿主 `docker.sock`、不安装 `docker-cli`，仅经 API Key 与 Token 通过 HTTP/SSE 访问独立沙箱控制面与数据面（详见[独立沙箱架构规范](sandbox-architecture-spec-261209.md)）。
 
-此方式沿用项目的受信任本机调试方案。Docker socket 提供宿主引擎管理能力，正式多租户执行需要另行完成专用引擎与隔离设计。沙箱开关不会持久化为后续命令的默认值。启用后，后续一键部署及 Compose 命令继续传 `--sandbox`；遗漏该参数重新部署，会按基础配置重建容器并移除 API/worker 的 Docker 接入。
+沙箱开关不会持久化为后续命令的默认值。启用后，后续一键部署及 Compose 命令继续传 `--sandbox`；遗漏该参数重新部署，会按基础配置重建容器并停用独立沙箱服务。
 
 仅运行基础功能时，可以明确选择：
 

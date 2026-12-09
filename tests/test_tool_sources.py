@@ -721,7 +721,6 @@ def test_lightweight_tools_skip_execution_gate_lock_and_support_multimodal_list(
     from app.core.enums.model import ModelCapability
     from app.core.settings import AppSettings
     from app.models.provider import ModelCatalog
-    from app.models.run import AgentRun
     from app.services.runs.lifecycle import claim_run, create_run
     from app.services.tools.call_runner import execute_governed_tool_call
 

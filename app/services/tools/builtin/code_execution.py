@@ -134,7 +134,11 @@ def code_execution_tool(context: ToolContext) -> BaseTool:
         code: Annotated[str, Field(description="待在常驻 Python 内核中执行的完整 Python 代码")],
         input_artifact_ids: Annotated[
             list[str] | None,
-            Field(default=None, max_length=10, description="可选；额外只读挂载至 /input/ 的历史已固化文件或跨成员交付 artifact_id 列表（最多 10 个，来自 list_session_files）"),
+            Field(
+                default=None,
+                max_length=10,
+                description="可选；额外只读挂载至 /input/ 的历史已固化文件或跨成员交付 artifact_id 列表（最多 10 个，来自 list_session_files）",
+            ),
         ] = None,
     ) -> str:
         try:
@@ -178,8 +182,10 @@ def bash_execution_tool(context: ToolContext) -> BaseTool:
             "环境特性：每次调用启动独立子 Shell，/workspace 中的文件改动持久保留，但单次命令内的 cd 与导出环境变量不跨调用保留；"
             "外部上传附件与按需挂载的历史文件位于独立只读目录 /input/<文件名>；沙箱无外网连接，curl、wget、pip install、apt、npm install 等联网命令将失败。\n"
             "工具选择与交付规范：检索、读取与局部编辑 /workspace 文本文件时优先使用专用结构化工具"
-            "（glob_workspace_files、grep_workspace_files、read_workspace_file、write_workspace_file、edit_workspace_file），避免使用 find、grep、cat、head、sed、awk 或重定向拼接文件；"
-            "数据分析、绘图及生成 Office/PDF 二进制文件优先使用常驻内核 execute_python；本工具生成在 /workspace 下的最终文件请通过唯一入口 publish_workspace_file 发布交付。"
+            "（glob_workspace_files、grep_workspace_files、read_workspace_file、write_workspace_file、edit_workspace_file），"
+            "避免使用 find、grep、cat、head、sed、awk 或重定向拼接文件；"
+            "数据分析、绘图及生成 Office/PDF 二进制文件优先使用常驻内核 execute_python；"
+            "本工具生成在 /workspace 下的最终文件请通过唯一入口 publish_workspace_file 发布交付。"
         ),
     )
     async def execute_bash(
@@ -187,7 +193,11 @@ def bash_execution_tool(context: ToolContext) -> BaseTool:
         cwd: Annotated[str, Field(default="/workspace", description="命令执行工作目录，必须位于 /workspace 内，默认 /workspace")] = "/workspace",
         input_artifact_ids: Annotated[
             list[str] | None,
-            Field(default=None, max_length=10, description="可选；额外只读挂载至 /input/ 的历史已固化文件或跨成员交付 artifact_id 列表（最多 10 个，来自 list_session_files）"),
+            Field(
+                default=None,
+                max_length=10,
+                description="可选；额外只读挂载至 /input/ 的历史已固化文件或跨成员交付 artifact_id 列表（最多 10 个，来自 list_session_files）",
+            ),
         ] = None,
     ) -> str:
         if not isinstance(command, str) or not command.strip():

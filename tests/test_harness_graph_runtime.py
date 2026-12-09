@@ -58,7 +58,12 @@ def test_repo_has_zero_deepagents_or_high_level_langchain_imports() -> None:
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
-                        if alias.name == "deepagents" or alias.name.startswith("deepagents.") or alias.name == "langchain" or alias.name.startswith("langchain."):
+                        if (
+                            alias.name == "deepagents"
+                            or alias.name.startswith("deepagents.")
+                            or alias.name == "langchain"
+                            or alias.name.startswith("langchain.")
+                        ):
                             violations.append(f"{path}:{node.lineno} -> {alias.name}")
                 elif isinstance(node, ast.ImportFrom) and node.module:
                     mod = node.module

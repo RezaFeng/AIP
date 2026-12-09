@@ -38,7 +38,16 @@ from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.services.worker.dispatcher import dispatch_next_run
 from app.services.harness.graph import open_async_checkpointer
-from app.services.runs.lifecycle import RunConflictError, acknowledge_cancel, claim_run, complete_run, create_run, get_owned_messages, heartbeat_run, request_cancel
+from app.services.runs.lifecycle import (
+    RunConflictError,
+    acknowledge_cancel,
+    claim_run,
+    complete_run,
+    create_run,
+    get_owned_messages,
+    heartbeat_run,
+    request_cancel,
+)
 from app.services.runs.events import replay_events
 
 
@@ -357,7 +366,11 @@ async def _exercise_isolated_migrations(
                         assert (await client.get(f"/api/v1/artifacts/{file_id}", headers=outsider)).status_code == 404
                         downloaded = await client.get(f"/api/v1/artifacts/{file_id}/download", headers=owned)
                         assert downloaded.status_code == 200 and downloaded.content == b"isolated database"
-                        agent_response = await client.post("/api/v1/agents", headers=owned, json={"name": "数据库协议验证", "default_model_id": model.id, "system_prompt": ""})
+                        agent_response = await client.post(
+                            "/api/v1/agents",
+                            headers=owned,
+                            json={"name": "数据库协议验证", "default_model_id": model.id, "system_prompt": ""},
+                        )
                         assert agent_response.status_code == 201, agent_response.text
                         agent_id = agent_response.json()["data"]["id"]
                         session_response = await client.post(f"/api/v1/agents/{agent_id}/sessions", headers=owned, json={"title": "数据库协议验证"})

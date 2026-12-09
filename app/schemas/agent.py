@@ -27,10 +27,23 @@ WorkspaceAlias = Annotated[str, StringConstraints(strip_whitespace=True, min_len
 class AgentMcpConnectionIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    connection_id: int = Field(gt=0)
-    selection_mode: McpSelectionMode = Field(default=McpSelectionMode.ALL)
-    allowed_tool_names: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(default_factory=list, max_length=128)
-    approval_mode: ToolApprovalMode = Field(default=ToolApprovalMode.INHERIT)
+    connection_id: int = Field(gt=0, description="关联的 MCP 连接 ID", examples=[1])
+    selection_mode: McpSelectionMode = Field(
+        default=McpSelectionMode.ALL,
+        description="连接下工具选择模式（all 全部或 selected 白名单）",
+        examples=["all"],
+    )
+    allowed_tool_names: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(
+        default_factory=list,
+        max_length=128,
+        description="白名单模式下允许调用的远端工具名列表",
+        examples=[["search_docs"]],
+    )
+    approval_mode: ToolApprovalMode = Field(
+        default=ToolApprovalMode.INHERIT,
+        description="该连接在当前 Agent 下的审批覆盖策略",
+        examples=["inherit"],
+    )
 
     @model_validator(mode="after")
     def normalize_selection(self):
@@ -91,7 +104,11 @@ class AgentCreateIn(BaseModel):
         return list(dict.fromkeys(value))
     tool_ids: list[int] = Field(default_factory=list, description="直接关联的可见用户 Tool ID", examples=[[1, 2]])
 
-    mcp_connections: list[AgentMcpConnectionIn] = Field(default_factory=list, description="按连接选择的已发布工具及固定版本")
+    mcp_connections: list[AgentMcpConnectionIn] = Field(
+        default_factory=list,
+        description="按连接选择的已发布工具及固定版本",
+        examples=[[]],
+    )
 
 
 class AgentUpdateIn(BaseModel):
@@ -136,7 +153,11 @@ class AgentUpdateIn(BaseModel):
         return None if value is None else list(dict.fromkeys(value))
     tool_ids: list[int] | None = Field(default=None, description="替换直接关联的 Tool ID 列表", examples=[[1, 2]])
 
-    mcp_connections: list[AgentMcpConnectionIn] | None = Field(default=None, description="替换连接工具选择，空列表清除，省略保留")
+    mcp_connections: list[AgentMcpConnectionIn] | None = Field(
+        default=None,
+        description="替换连接工具选择，空列表清除，省略保留",
+        examples=[[]],
+    )
 
 
 class AgentOut(BaseModel):
@@ -164,7 +185,11 @@ class AgentOut(BaseModel):
     version: int = Field(description="配置版本号", examples=[1])
     skill_ids: list[int] = Field(default_factory=list, description="关联的 Skill ID", examples=[[1, 2]])
     tool_ids: list[int] = Field(default_factory=list, description="直接关联的用户 Tool ID", examples=[[1, 2]])
-    mcp_connections: list[AgentMcpConnectionIn] = Field(default_factory=list, description="按连接明确固定的工具版本")
+    mcp_connections: list[AgentMcpConnectionIn] = Field(
+        default_factory=list,
+        description="按连接明确固定的工具版本",
+        examples=[[]],
+    )
     create_time: datetime = Field(description="创建时间", examples=["2026-10-26T11:00:00"])
     update_time: datetime = Field(description="更新时间", examples=["2026-10-26T11:00:00"])
 

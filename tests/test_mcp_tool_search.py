@@ -16,7 +16,6 @@ from pydantic import Field
 import pytest
 from sqlalchemy import select
 
-from app.core.custom_exception import CustomException
 from app.core.config import get_config
 from app.models.run import AgentRun
 from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool

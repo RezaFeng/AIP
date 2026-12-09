@@ -17,13 +17,19 @@ from app.models.base import Base
 from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, AgentRunPublicHistory
 from app.services.runs.streaming.ag_ui import (
     PUBLIC_HISTORY_PROJECTION_VERSION,
-    RunProjection,
     load_projection,
     register_ag_ui_delivery_hook,
     replay_live_deltas_into_projection,
 )
 import app.services.runs.streaming.bus as stream_module
-from app.services.runs.streaming.bus import LiveStreamSubscription, RunEventSubscription, notify_run_event, read_uncommitted_live_deltas, run_event_channel, run_stream_key
+from app.services.runs.streaming.bus import (
+    LiveStreamSubscription,
+    RunEventSubscription,
+    notify_run_event,
+    read_uncommitted_live_deltas,
+    run_event_channel,
+    run_stream_key,
+)
 from app.services.runs.events import RunEventBuffer
 from app.services.harness.engine import stream_graph_events
 from app.services.runs.lifecycle import claim_run, complete_run, create_run, get_event_seq, request_cancel

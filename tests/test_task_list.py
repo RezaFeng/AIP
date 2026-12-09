@@ -1,6 +1,5 @@
 import asyncio
 from pathlib import Path
-from uuid import uuid4
 
 import pytest
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
@@ -33,7 +32,17 @@ from app.services.harness.prompts import TASK_LIST_REMINDER_INTERVAL, build_syst
 from app.services.runs.streaming.ag_ui import RunProjection, load_projection, projection_messages
 from app.services.runs.queries import load_run_calls
 from app.services.runs.interrupts import persist_interrupt, resolve_interrupt
-from app.services.runs.lifecycle import acknowledge_cancel, claim_run, complete_run, create_run, fail_run, get_event_seq, request_cancel, resume_interrupted_run, timeout_run
+from app.services.runs.lifecycle import (
+    acknowledge_cancel,
+    claim_run,
+    complete_run,
+    create_run,
+    fail_run,
+    get_event_seq,
+    request_cancel,
+    resume_interrupted_run,
+    timeout_run,
+)
 from app.services.runs.events import append_model_boundary, append_text_delta
 from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.tools.builtin.task_list import TaskListToolSource

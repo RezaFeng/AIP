@@ -39,9 +39,20 @@ _INCOMPLETE_RUN_STATES = frozenset(
 class TaskListItemIn(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
-    id: str | None = Field(default=None, max_length=MAX_TASK_ID_LENGTH, description="可选稳定步骤 ID；缺省时按序号分配")
-    title: str = Field(..., min_length=1, max_length=MAX_TASK_TITLE_LENGTH, description="简短命令式任务步骤标题")
-    status: TaskItemStatus = Field(..., description="任务步骤状态")
+    id: str | None = Field(
+        default=None,
+        max_length=MAX_TASK_ID_LENGTH,
+        description="可选稳定步骤 ID；缺省时按序号分配",
+        examples=["step-1"],
+    )
+    title: str = Field(
+        ...,
+        min_length=1,
+        max_length=MAX_TASK_TITLE_LENGTH,
+        description="简短命令式任务步骤标题",
+        examples=["核对本月账单明细"],
+    )
+    status: TaskItemStatus = Field(..., description="任务步骤状态", examples=["in_progress"])
 
 
 class UpdateTaskListIn(BaseModel):
@@ -50,19 +61,24 @@ class UpdateTaskListIn(BaseModel):
         min_length=1,
         max_length=MAX_TASK_ITEMS,
         description="按执行顺序排列的完整任务步骤列表（1-20 项）",
+        examples=[[{"id": "1", "title": "核对本月账单明细", "status": "in_progress"}]],
     )
 
 
 class TaskListItemOut(BaseModel):
-    id: str = Field(..., description="步骤标识")
-    title: str = Field(..., description="步骤标题")
-    status: TaskItemStatus = Field(..., description="步骤状态")
+    id: str = Field(..., description="步骤标识", examples=["1"])
+    title: str = Field(..., description="步骤标题", examples=["核对本月账单明细"])
+    status: TaskItemStatus = Field(..., description="步骤状态", examples=["completed"])
 
 
 class TaskListSnapshotOut(BaseModel):
-    version: int = Field(default=1, description="任务清单结构版本")
-    revision: int = Field(..., ge=1, description="单调递增修订序号")
-    items: list[TaskListItemOut] = Field(default_factory=list, description="有序任务项列表")
+    version: int = Field(default=1, description="任务清单结构版本", examples=[1])
+    revision: int = Field(..., ge=1, description="单调递增修订序号", examples=[2])
+    items: list[TaskListItemOut] = Field(
+        default_factory=list,
+        description="有序任务项列表",
+        examples=[[{"id": "1", "title": "核对本月账单明细", "status": "completed"}]],
+    )
 
 
 def normalize_task_list(

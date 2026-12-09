@@ -2,7 +2,6 @@
 """验证领域配置快照与不可变 RunContext 契约。"""
 
 from dataclasses import FrozenInstanceError
-from decimal import Decimal
 from unittest.mock import MagicMock
 
 import pytest

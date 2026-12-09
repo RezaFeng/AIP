@@ -36,7 +36,7 @@
 - 源事件仅供服务端内部投影。公开 `/ag-ui/snapshot` 与 AG-UI SSE 均使用协议线游标；观察流的 ID 为 `<business_run_id>:<wire_sequence>`，客户端按 Run 和线序号去重，断线先通过冻结上界的分页快照追平。
 - 对话统一经过 AG-UI POST，工作台直接消费返回的流；审批决定通过 AG-UI `resume` 提交；已移除的旧入口与仍支持的 Run 查询/控制接口见[接口兼容边界](ag-ui.md#接口兼容边界)。源事件回放及旧快照不作为公开协议。标准事件只包含公开文本、脱敏工具展示投影与活动；不泄露凭据、隐藏推理、私有检查点或文件正文，展示投影不能用于重新执行工具。
 - 每次模型调用分别记录公开文本和思考边界，工具执行结果独立于参数生成结束。审批中断关闭当前协议 attempt，恢复使用新协议运行 ID，继续沿用业务 Run 的预算和审计。
-- 最终消息、运行内产物与交付屏障持久化后才发成功终态。异步回答 TXT 导出由 GET 观察扩展通知资源变化，不向已闭合的标准 attempt 追加正文或活动。
+- 最终消息、运行内产物与交付屏障持久化后才发成功终态，不向已闭合的标准 attempt 追加正文或活动。
 - Message 是用户输入和最终可见回答；Event 是可回放的过程；Checkpoint 是私有恢复状态。公开文字和工具展示投影不构成检查点或重放副作用的依据。
 
 ## 预算、取消与副作用
@@ -70,7 +70,7 @@
 
 ### 报告 Skill 选择纠正与安全续聊
 
-Skill 渐进加载统一由 `load_skill` 与 `search_skills` 承担（见 [sources_builtin.py](../app/services/tools/sources_builtin.py)），按当前用户权限与 `RunSkill` 固定版本快照读取 `SKILL.md` 与包内文本文件；已挂载 Skill 的静态资产同步位于沙箱 `/workspace/skills/<skill_name>/`。
+Skill 渐进加载统一由 `load_skill` 与 `search_skills` 承担（见 [tool_sources.py](../app/services/skills/tool_sources.py)），按当前用户权限与 `RunSkill` 固定版本快照读取 `SKILL.md` 与包内文本文件；已挂载 Skill 的静态资产同步位于沙箱 `/workspace/skills/<skill_name>/`。
 
 失败或取消后的续聊由 `reconcile_checkpoint`（[engine.py](../app/services/harness/engine.py)）结合 `load_incomplete_runs_since` 与 `build_tape_healing_updates`（[context.py](../app/services/harness/context.py)）统一处理：纯预响应失败无悬空调用时安全回退至已确认检查点或首轮空起点，已执行工具步骤或主动取消的轮次则对悬空 `tool_calls` 补齐错误 `ToolMessage` 与状态收尾 `AIMessage` 原地自愈，不重放已有外部写操作；历史耗时、Token 和失败记录保留。
 

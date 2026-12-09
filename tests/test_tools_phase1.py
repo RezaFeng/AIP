@@ -5,7 +5,6 @@ import asyncio
 import hashlib
 import json
 from pathlib import Path
-from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -13,7 +12,6 @@ from langchain_core.tools import ToolException
 
 from app.core.config import get_config
 from app.core.enums.common import MessageRole
-from app.core.enums.run import RunCallKind, RunEventType
 from app.core.enums.tool import ToolKind
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.models.run import AgentMessageAttachment
@@ -25,10 +23,8 @@ from app.models.run import RunArtifactRead
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.artifacts.store import artifact_root, stage_generated_artifact, storage_path
 from app.services.tools.tool_search import MAX_LOADED_DEFERRED_TOOLS, merge_selection
-from app.services.runs.queries import load_run_calls
 from app.services.tools.assembly import make_worker_tool_resolver, resolve_run_toolset
-from app.services.runs.events import append_tool_event
-from app.services.runs.lifecycle import claim_run, complete_run, create_run, fail_run, reserve_tool_call
+from app.services.runs.lifecycle import claim_run, complete_run, create_run
 from app.services.tools.builtin.session_files import list_session_files_tool, read_session_file_tool
 from app.services.tools.registry import ToolContext, list_builtin_tools
 from app.services.tools.builtin.tool_results import deliver_script_result, result_reader_tool

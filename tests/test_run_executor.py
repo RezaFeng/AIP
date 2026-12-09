@@ -62,13 +62,23 @@ from app.core.enums.run import InterruptKind
 from app.services.harness.engine import execute_text_run
 from app.services.harness.graph import extract_graph_interrupt
 from app.services.runs.interrupts import resolve_interrupt
-from app.services.runs.lifecycle import RunConflictError, RunNotFoundError, claim_run, complete_expired_run, create_run, get_owned_interrupt, get_owned_messages, get_owned_run, recover_expired_runs, request_cancel, timeout_run
+from app.services.runs.lifecycle import (
+    RunConflictError,
+    RunNotFoundError,
+    claim_run,
+    complete_expired_run,
+    create_run,
+    get_owned_interrupt,
+    get_owned_messages,
+    get_owned_run,
+    recover_expired_runs,
+    request_cancel,
+    timeout_run,
+)
 from app.services.runs.events import replay_events
 from app.services.worker.reconciler import reconcile_expired_runs
 from app.services.harness.graph import (
     HarnessState,
-    RunBudgets,
-    RunContext,
     build_readonly_checkpoint_graph,
     open_async_checkpointer,
     open_async_sqlite_checkpointer,
@@ -2072,7 +2082,11 @@ async def exercise_checkpoint_mismatch(database_path: Path, checkpoint_path: Pat
             checkpoint_path.unlink()
         else:
             async with open_async_sqlite_checkpointer(checkpoint_path) as checkpointer:
-                agent = _build_test_checkpoint_graph(model=ScriptedModel(responses=[AIMessage(content="unrecorded answer")]), tools=[], checkpointer=checkpointer)
+                agent = _build_test_checkpoint_graph(
+                    model=ScriptedModel(responses=[AIMessage(content="unrecorded answer")]),
+                    tools=[],
+                    checkpointer=checkpointer,
+                )
                 config = {
                     "configurable": {
                         "thread_id": first.thread_id,

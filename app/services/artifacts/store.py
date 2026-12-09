@@ -11,15 +11,13 @@ from datetime import timedelta
 from pathlib import Path
 from uuid import uuid4
 
-from boto3.exceptions import Boto3Error
-from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import UploadFile
 from loguru import logger
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.enums.common import MessageRole, Visibility
+from app.core.enums.common import Visibility
 from app.core.enums.run import RunEventType, RunState
 from app.core.enums.tool import ToolKind
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
@@ -27,7 +25,6 @@ from app.core.settings import BASE_DIR, ArtifactStorageSettings
 from app.models.auth import Admin
 from app.models.run import AgentRun
 from app.models.run import AgentRunEvent
-from app.models.run import AgentRunMessage
 from app.models.artifact import Artifact
 from app.models.skill import Skill
 from app.models.artifact import ArtifactSource

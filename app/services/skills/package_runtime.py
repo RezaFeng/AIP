@@ -21,7 +21,7 @@ from app.core.enums.common import Visibility
 from app.core.enums.tool import ScriptLanguage, ToolCallability
 from app.core.settings import resolve_sandbox_root
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
-from app.models.skill import SkillScript, SkillVersionFile
+from app.models.skill import SkillScript
 from app.models.tool import AgentTool, RunTool, UserTool, UserToolVersion
 from app.services.tools.user_tools import model_tool_name, script_tool_callability
 from app.services.skills.packages import MAX_PACKAGE_BYTES, MAX_PACKAGE_FILES, execution_config, read_resource

@@ -13,16 +13,14 @@ import os
 import signal
 import sys
 import time
-from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 from uuid import uuid4
 
 from loguru import logger
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import BASE_DIR, BaseConfig, get_config, normalize_env, resolve_env_files
-from app.core.settings import AppSettings, ArtifactStorageSettings
+from app.core.settings import AppSettings
 from app.core.worker_logging import WorkerLogCapture
 
 
