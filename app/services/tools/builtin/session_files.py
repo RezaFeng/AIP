@@ -16,7 +16,6 @@ from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolEffect, T
 from app.core.settings import AppSettings, ArtifactStorageSettings
 from app.models.artifact import Artifact, ArtifactSource
 from app.models.run import AgentRun, RunArtifactRead
-from app.models.workspace import WorkspaceDispatch
 from app.services.artifacts.private_blob_store import delete_blob
 from app.services.artifacts.session_scope import (
     find_readable_session_file,
@@ -69,14 +68,12 @@ _DELETE_SESSION_FILE_ENTRY = ToolCatalogEntry(
 async def has_workspace_file_access(db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> bool:
     if not supports_tools(context.model):
         return False
-    workspace_chat = run.session_id is None and await db.scalar(
-        select(WorkspaceDispatch.thread_id).where(WorkspaceDispatch.fallback_run_id == run.id),
-    )
+    has_scope = run.session_id is not None or run.orchestration_thread_id is not None
     has_code_exec = (
         context.settings.code_sandbox.enabled
         and BuiltinCapability.CODE_EXECUTION.value in (run.agent_builtin_capabilities or ())
     )
-    return not (run.session_id is None and not workspace_chat and not has_code_exec)
+    return has_scope or has_code_exec
 
 
 async def _resolve_active_run(db: AsyncSession, context: ToolContext, runnable_config: RunnableConfig | None) -> AgentRun:

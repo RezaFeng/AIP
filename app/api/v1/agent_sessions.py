@@ -12,21 +12,21 @@ from app.schemas.agent_session import (
     SessionCreateIn,
     SessionUpdateIn,
 )
-from app.services.sessions.branches import create_session_branch
-from app.services.sessions.lifecycle import (
+from app.services.sessions.execution import check_session_attachments, list_agent_session_runs
+from app.services.sessions.service import (
     create_agent_session,
+    create_session_branch,
     delete_agent_session,
     get_usable_agent,
     get_visible_session,
-    list_agent_session_runs,
     list_agent_sessions,
     load_session_metrics,
+    revoke_agent_session_grants,
     serialize_session_out,
+    session_model_options,
     update_agent_session,
 )
-from app.services.sessions.model_policy import session_model_options
-from app.services.sessions.submission import check_session_attachments
-from app.services.tools.approval import revoke_session_grants, session_policy_output
+from app.services.tools.approval import session_policy_output
 
 router = APIRouter(prefix="/agents/{agent_id}/sessions", tags=["agent-sessions"])
 
@@ -49,7 +49,7 @@ async def delete_session_approval_policy(
     db: AsyncSession = Depends(get_db_session),
 ):
     session = await get_visible_session(db, agent_id, session_id, actor.id)
-    await revoke_session_grants(db, session, expected_version, tool_id)
+    await revoke_agent_session_grants(db, session, expected_version, tool_id)
     await db.commit()
     return api_response(data=session_policy_output(session, run_settings=get_config().to_run_runtime_settings()))
 

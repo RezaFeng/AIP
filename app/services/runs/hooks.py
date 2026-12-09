@@ -1,9 +1,11 @@
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import ColumnElement
 
+from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, RunInterrupt
 
 
@@ -27,11 +29,48 @@ class RunAccessGuard(Protocol):
     async def __call__(self, db: AsyncSession, run: AgentRun, actor_id: int) -> bool: ...
 
 
+@dataclass(frozen=True, slots=True)
+class RunContextContribution:
+    header: str
+    documents: tuple[dict, ...]
+    guidance: str | None = None
+
+
+class RunContextProvider(Protocol):
+    async def __call__(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        *,
+        catalog_model: ModelCatalog | None,
+        resume: bool,
+    ) -> list[RunContextContribution]: ...
+
+
+class CheckpointPointerStore(Protocol):
+    async def read(self, db: AsyncSession, run: AgentRun) -> str | None: ...
+
+    async def write(self, db: AsyncSession, run: AgentRun, checkpoint_id: str) -> None: ...
+
+    async def validate_thread_owner(
+        self,
+        db: AsyncSession,
+        owner_id: int,
+        thread_id: str,
+        *,
+        session_id: str | None,
+        agent_id: int | None,
+        orchestration_thread_id: str | None,
+    ) -> bool | None: ...
+
+
 _RUN_CLAIM_GUARDS: dict[str, RunClaimGuard] = {}
 _RUN_STATE_LISTENERS: dict[str, RunStateListener] = {}
 _RUN_DISPATCH_FILTERS: dict[str, RunDispatchFilter] = {}
 _INTERRUPT_PERSISTED_LISTENERS: dict[str, InterruptPersistedListener] = {}
 _RUN_ACCESS_GUARDS: dict[str, RunAccessGuard] = {}
+_RUN_CONTEXT_PROVIDERS: dict[str, RunContextProvider] = {}
+_CHECKPOINT_POINTER_STORES: dict[str, CheckpointPointerStore] = {}
 
 
 def register_run_claim_guard(name: str, guard: RunClaimGuard) -> None:
@@ -74,6 +113,10 @@ def register_interrupt_persisted_listener(name: str, listener: InterruptPersiste
     _INTERRUPT_PERSISTED_LISTENERS[name] = listener
 
 
+def unregister_interrupt_persisted_listener(name: str) -> None:
+    _INTERRUPT_PERSISTED_LISTENERS.pop(name, None)
+
+
 def iter_interrupt_persisted_listeners() -> tuple[InterruptPersistedListener, ...]:
     return tuple(_INTERRUPT_PERSISTED_LISTENERS.values())
 
@@ -88,3 +131,60 @@ def unregister_run_access_guard(name: str) -> None:
 
 def iter_run_access_guards() -> tuple[RunAccessGuard, ...]:
     return tuple(_RUN_ACCESS_GUARDS.values())
+
+
+def register_run_context_provider(name: str, provider: RunContextProvider) -> None:
+    _RUN_CONTEXT_PROVIDERS[name] = provider
+
+
+def unregister_run_context_provider(name: str) -> None:
+    _RUN_CONTEXT_PROVIDERS.pop(name, None)
+
+
+def iter_run_context_providers() -> tuple[RunContextProvider, ...]:
+    return tuple(_RUN_CONTEXT_PROVIDERS.values())
+
+
+def register_checkpoint_pointer_store(name: str, store: CheckpointPointerStore) -> None:
+    _CHECKPOINT_POINTER_STORES[name] = store
+
+
+def unregister_checkpoint_pointer_store(name: str) -> None:
+    _CHECKPOINT_POINTER_STORES.pop(name, None)
+
+
+async def read_committed_checkpoint(db: AsyncSession, run: AgentRun) -> str | None:
+    for store in tuple(_CHECKPOINT_POINTER_STORES.values()):
+        found = await store.read(db, run)
+        if found is not None:
+            return found
+    return None
+
+
+async def write_committed_checkpoint(db: AsyncSession, run: AgentRun, checkpoint_id: str) -> None:
+    for store in tuple(_CHECKPOINT_POINTER_STORES.values()):
+        await store.write(db, run, checkpoint_id)
+
+
+async def validate_checkpoint_thread_owner(
+    db: AsyncSession,
+    owner_id: int,
+    thread_id: str,
+    *,
+    session_id: str | None,
+    agent_id: int | None,
+    orchestration_thread_id: str | None,
+) -> bool | None:
+    """校验 thread_id 归属；返回 True 表示已由某业务域确认合法，False 表示明确拒绝，None 表示未命中任何域记录。"""
+    for store in tuple(_CHECKPOINT_POINTER_STORES.values()):
+        verdict = await store.validate_thread_owner(
+            db,
+            owner_id,
+            thread_id,
+            session_id=session_id,
+            agent_id=agent_id,
+            orchestration_thread_id=orchestration_thread_id,
+        )
+        if verdict is not None:
+            return verdict
+    return None

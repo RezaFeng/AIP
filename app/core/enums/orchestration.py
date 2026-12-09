@@ -1,18 +1,18 @@
 from enum import StrEnum
 
 
-class WorkspaceMode(StrEnum):
+class OrchestrationMode(StrEnum):
     AUTO = "auto"
     COLLABORATE = "collaborate"
     MANUAL = "manual"
 
 
-class WorkspaceExecution(StrEnum):
+class OrchestrationExecution(StrEnum):
     PARALLEL = "parallel"
     SEQUENTIAL = "sequential"
 
 
-class WorkspaceCoordination(StrEnum):
+class OrchestrationCoordination(StrEnum):
     PENDING = "pending"
     COMPLETED = "completed"
     CANCELLED = "cancelled"

@@ -1,3 +1,4 @@
+from dataclasses import dataclass, field
 import json
 import time
 
@@ -20,7 +21,7 @@ from app.services.runs.streaming.ag_ui import EVENT_ADAPTER, RunProjection, load
 from app.services.runs.streaming.bus import LiveStreamSubscription, run_stream_key
 
 
-async def _can_read_run(db: AsyncSession, run: AgentRun, actor_id: int) -> bool:
+async def can_read_run(db: AsyncSession, run: AgentRun, actor_id: int) -> bool:
     if not await can_access_run_agent(db, run.agent_id, actor_id):
         return False
     for guard in iter_run_access_guards():
@@ -34,44 +35,167 @@ async def get_authorized_run(db: AsyncSession, run_id: str, owner_id: int) -> Ag
         run = await get_owned_run(db, run_id, owner_id)
     except RunNotFoundError:
         raise CustomException(status_code=404, custom_code=10002, detail="运行不存在") from None
-    if not await _can_read_run(db, run, owner_id):
+    if not await can_read_run(db, run, owner_id):
         raise CustomException(status_code=404, custom_code=10002, detail="运行不存在")
     return run
 
 
-def _drain_ready_live_deltas(
-    live_deltas: list[dict],
-    cursor: int,
-    seen_live: dict[tuple[int, str], int],
-    projection: RunProjection,
-    after: int,
-    outgoing: list[tuple[str, dict]],
-) -> tuple[list[dict], bool, bool]:
+async def verify_auth_session(
+    db: AsyncSession,
+    *,
+    owner_id: int,
+    session_id: str,
+    token_version: int,
+    token_expires_at: float,
+) -> bool:
+    user = await db.get(Admin, owner_id)
+    auth_session = await db.get(AuthSession, session_id)
+    return not (
+        user is None
+        or user.status != 1
+        or user.is_deleted != 0
+        or user.token_version != token_version
+        or time.time() >= token_expires_at
+        or auth_session is None
+        or auth_session.admin_id != owner_id
+        or auth_session.revoked_at is not None
+        or auth_session.expires_at <= utc_now()
+    )
+
+
+@dataclass(slots=True)
+class RunStreamTracker:
+    run_id: str
+    after: int
+    source_cursor: int
+    projection: RunProjection
+    pending_frames: list[dict]
+    live_seen: dict[tuple[int, str], int] = field(default_factory=dict)
+    last_state: str | None = None
+    terminal_drained: bool = False
+
+
+async def init_run_tracker(
+    db: AsyncSession,
+    run: AgentRun,
+    *,
+    after: int = 0,
+    init_state: str | None = None,
+    redis_enabled: bool = False,
+) -> tuple[RunStreamTracker, str]:
+    projection, initial_frames = await load_projection(db, run)
+    live_seen: dict[tuple[int, str], int] = {}
+    tail_id = "0-0"
+    if run.state == RunState.RUNNING:
+        live_frames, live_seen, tail_id = await replay_live_deltas_into_projection(
+            projection,
+            run.id,
+            redis_enabled=redis_enabled,
+        )
+        initial_frames.extend(live_frames)
+    tracker = RunStreamTracker(
+        run_id=run.id,
+        after=after,
+        source_cursor=projection.source_sequence,
+        projection=projection,
+        pending_frames=initial_frames,
+        live_seen=live_seen,
+        last_state=init_state,
+    )
+    return tracker, tail_id
+
+
+def drain_tracker_live_deltas(
+    tracker: RunStreamTracker,
+    deltas: list[dict],
+) -> tuple[list[dict], list[dict], bool]:
+    """将 anchor_seq 匹配的实时 delta 喂入 RunProjection，返回 (deferred, emitted_frames, need_pg_sync)。"""
     deferred: list[dict] = []
+    emitted: list[dict] = []
     need_pg_sync = False
-    had_activity = False
-    for entry in live_deltas:
+    for entry in deltas:
         anchor = int(entry.get("anchor_seq", -1))
-        if anchor > cursor:
+        if anchor > tracker.source_cursor:
             need_pg_sync = True
             deferred.append(entry)
             continue
-        if anchor < cursor:
+        if anchor < tracker.source_cursor:
             continue
         msg_key = entry.get("message_key")
         chunk_index = int(entry.get("chunk_index", -1))
         if not isinstance(msg_key, str) or not msg_key or chunk_index < 0:
             continue
         seen_key = (anchor, msg_key)
-        expected = seen_live.get(seen_key, 0)
+        expected = tracker.live_seen.get(seen_key, 0)
         if chunk_index < expected:
             continue
-        frames = projection.feed_live_delta(entry)
-        seen_live[seen_key] = chunk_index + 1
-        if frames:
+        frames = tracker.projection.feed_live_delta(entry)
+        tracker.live_seen[seen_key] = chunk_index + 1
+        for frame in frames:
+            if frame["sequence"] > tracker.after:
+                emitted.append(frame)
+                tracker.after = frame["sequence"]
+    return deferred, emitted, need_pg_sync
+
+
+async def sync_tracker_pg_events(
+    db: AsyncSession,
+    tracker: RunStreamTracker,
+    run: AgentRun,
+    owner_id: int,
+    *,
+    stop_at_interrupt: bool = False,
+) -> tuple[list[tuple[str, dict]], bool]:
+    """从 PG 重放游标之后的 Run 事件并按 live_seen 零重复去重，返回 (items, had_activity)。"""
+    items: list[tuple[str, dict]] = []
+    had_activity = False
+    latest_seq = await get_event_seq(db, tracker.run_id)
+    if tracker.pending_frames:
+        for frame in tracker.pending_frames:
+            if frame["sequence"] > tracker.after:
+                items.append(("protocol", frame))
+                tracker.after = frame["sequence"]
+                had_activity = True
+        tracker.pending_frames = []
+
+    while True:
+        events = await replay_events(db, tracker.run_id, owner_id, after=tracker.source_cursor)
+        if events:
             had_activity = True
-            outgoing.extend(("protocol", frame) for frame in frames if frame["sequence"] > after)
-    return deferred, need_pg_sync, had_activity
+        for event in events:
+            tracker.source_cursor = event.sequence
+            if (
+                not tracker.projection.open
+                and not stop_at_interrupt
+                and event.event_type == "state"
+                and event.state == RunState.CANCELLED
+                and not (event.details or {}).get("protocol_run_id")
+            ):
+                items.append(("run_state", RunOut.from_run(run, latest_seq).model_dump(mode="json")))
+                tracker.last_state = run.state
+            if not tracker.projection.open and event.event_type == "artifact_published":
+                items.append(("resource", {"version": 1, "artifactId": event.artifact_id}))
+            details = event.details or {}
+            skip_chunks = 0
+            if event.event_type in (RunEventType.TEXT_DELTA, RunEventType.REASONING_DELTA):
+                anchor = details.get("anchor_seq")
+                msg_key = details.get("message_key")
+                if isinstance(anchor, int) and isinstance(msg_key, str) and msg_key:
+                    seen_total = tracker.live_seen.get((anchor, msg_key), 0)
+                    chunk_start = int(details.get("chunk_start", 0))
+                    skip_chunks = max(0, seen_total - chunk_start)
+            elif event.event_type in (RunEventType.MODEL_STARTED, RunEventType.MODEL_FINISHED):
+                tracker.live_seen = {key: val for key, val in tracker.live_seen.items() if key[0] >= tracker.source_cursor}
+            for frame in tracker.projection.feed(event, skip_chunks=skip_chunks):
+                if frame["sequence"] > tracker.after:
+                    items.append(("protocol", frame))
+                    tracker.after = frame["sequence"]
+        if len(events) < 100:
+            break
+    if run.state in TERMINAL_STATES:
+        latest_after = await get_event_seq(db, tracker.run_id)
+        tracker.terminal_drained = tracker.source_cursor >= latest_after
+    return items, had_activity
 
 
 async def build_run_stream(
@@ -91,135 +215,76 @@ async def build_run_stream(
         if separator != ":" or prefix != run_id or not value.isdecimal() or len(value) > 20:
             raise CustomException(status_code=400, custom_code=10006, detail="无效的 Last-Event-ID")
         after = max(after, int(value))
-    projection, initial_frames = await load_projection(db, run)
-    live_seen: dict[tuple[int, str], int] = {}
-    live_tail_id = "0-0"
-    if run.state == RunState.RUNNING:
-        live_frames, live_seen, live_tail_id = await replay_live_deltas_into_projection(
-            projection,
-            run.id,
-            redis_enabled=redis_enabled,
-        )
-        initial_frames.extend(live_frames)
-    if after > projection.sequence:
+    tracker, live_tail_id = await init_run_tracker(db, run, after=after, redis_enabled=redis_enabled)
+    if after > tracker.projection.sequence:
         raise CustomException(status_code=400, custom_code=10006, detail="AG-UI 游标超过当前运行事件数")
     session_id = request.state.auth_session_id
     token_version = request.state.auth_token_version
     token_expires_at = request.state.auth_token_expires_at
     owner_id = actor.id
 
-    async def authorized_run():
+    async def authorized_run() -> AgentRun | None:
         await db.rollback()
-        user = await db.get(Admin, owner_id)
-        session = await db.get(AuthSession, session_id)
-        if (
-            user is None
-            or user.status != 1
-            or user.is_deleted != 0
-            or user.token_version != token_version
-            or time.time() >= token_expires_at
-            or session is None
-            or session.admin_id != owner_id
-            or session.revoked_at is not None
-            or session.expires_at <= utc_now()
+        if not await verify_auth_session(
+            db,
+            owner_id=owner_id,
+            session_id=session_id,
+            token_version=token_version,
+            token_expires_at=token_expires_at,
         ):
             return None
         current = await get_owned_run(db, run_id, owner_id)
-        if await _can_read_run(db, current, owner_id):
-            return current
-        return None
+        return current if await can_read_run(db, current, owner_id) else None
 
     async def event_stream():
         encoder = EventEncoder()
-        cursor = projection.source_sequence
-        pending_frames = initial_frames
-        seen_live = dict(live_seen)
         live_deltas: list[dict] = []
         last_activity = last_heartbeat = last_pg_poll_at = time.monotonic()
         last_auth_at = 0.0
         need_pg_sync = True
         current_run = run
-        current_run_state = run.state
         async with LiveStreamSubscription({run_stream_key(run_id): live_tail_id}, redis_enabled=redis_enabled) as subscription:
             while not await request.is_disconnected():
                 outgoing: list[tuple[str, dict]] = []
                 had_activity = False
-                if pending_frames:
-                    outgoing.extend(("protocol", frame) for frame in pending_frames if frame["sequence"] > after)
-                    pending_frames = []
 
                 if live_deltas:
-                    live_deltas, delta_needs_sync, delta_activity = _drain_ready_live_deltas(
-                        live_deltas,
-                        cursor,
-                        seen_live,
-                        projection,
-                        after,
-                        outgoing,
-                    )
+                    live_deltas, emitted, delta_needs_sync = drain_tracker_live_deltas(tracker, live_deltas)
+                    if emitted:
+                        outgoing.extend(("protocol", frame) for frame in emitted)
+                        had_activity = True
                     need_pg_sync = need_pg_sync or delta_needs_sync
-                    had_activity = had_activity or delta_activity
 
                 if need_pg_sync or time.monotonic() - last_auth_at >= 2.0:
                     checked = await authorized_run()
                     if checked is None:
                         break
                     current_run = checked
-                    current_run_state = checked.state
                     last_auth_at = time.monotonic()
                     if not need_pg_sync:
                         await db.rollback()
 
                 if need_pg_sync:
-                    latest_seq = await get_event_seq(db, run_id)
-                    while True:
-                        events = await replay_events(db, run_id, owner_id, after=cursor)
-                        if events:
-                            had_activity = True
-                        for event in events:
-                            cursor = event.sequence
-                            if (
-                                not projection.open
-                                and not stop_at_interrupt
-                                and event.event_type == "state"
-                                and event.state == RunState.CANCELLED
-                                and not (event.details or {}).get("protocol_run_id")
-                            ):
-                                outgoing.append(("y-point.run-state", RunOut.from_run(current_run, latest_seq).model_dump(mode="json")))
-                            if not projection.open and event.event_type == "artifact_published":
-                                outgoing.append(
-                                    (
-                                        "y-point.resource",
-                                        {
-                                            "version": 1,
-                                            "artifactId": event.artifact_id,
-                                        },
-                                    )
-                                )
-                            details = event.details or {}
-                            skip_chunks = 0
-                            if event.event_type in (RunEventType.TEXT_DELTA, RunEventType.REASONING_DELTA):
-                                anchor = details.get("anchor_seq")
-                                msg_key = details.get("message_key")
-                                if isinstance(anchor, int) and isinstance(msg_key, str) and msg_key:
-                                    seen_total = seen_live.get((anchor, msg_key), 0)
-                                    chunk_start = int(details.get("chunk_start", 0))
-                                    skip_chunks = max(0, seen_total - chunk_start)
-                            elif event.event_type in (RunEventType.MODEL_STARTED, RunEventType.MODEL_FINISHED):
-                                seen_live = {key: val for key, val in seen_live.items() if key[0] >= cursor}
-                            outgoing.extend(("protocol", frame) for frame in projection.feed(event, skip_chunks=skip_chunks) if frame["sequence"] > after)
-                        if len(events) < 100:
-                            break
+                    pg_items, pg_activity = await sync_tracker_pg_events(
+                        db,
+                        tracker,
+                        current_run,
+                        owner_id,
+                        stop_at_interrupt=stop_at_interrupt,
+                    )
+                    had_activity = had_activity or pg_activity
+                    for kind, payload in pg_items:
+                        if kind == "protocol":
+                            outgoing.append(("protocol", payload))
+                        elif kind == "run_state":
+                            outgoing.append(("y-point.run-state", payload))
+                        elif kind == "resource":
+                            outgoing.append(("y-point.resource", payload))
                     if live_deltas:
-                        live_deltas, _, delta_activity = _drain_ready_live_deltas(
-                            live_deltas,
-                            cursor,
-                            seen_live,
-                            projection,
-                            after,
-                            outgoing,
-                        )
-                        had_activity = had_activity or delta_activity
+                        live_deltas, emitted, _ = drain_tracker_live_deltas(tracker, live_deltas)
+                        if emitted:
+                            outgoing.extend(("protocol", frame) for frame in emitted)
+                            had_activity = True
                     need_pg_sync = False
                     last_pg_poll_at = time.monotonic()
 
@@ -231,7 +296,6 @@ async def build_run_stream(
                         if checked is None:
                             return
                         current_run = checked
-                        current_run_state = checked.state
                         last_auth_at = time.monotonic()
                         await db.rollback()
                     if name == "protocol":
@@ -241,9 +305,8 @@ async def build_run_stream(
                     else:
                         yield f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
-                if current_run_state in TERMINAL_STATES:
-                    latest_seq = await get_event_seq(db, run_id)
-                    if cursor >= latest_seq:
+                if current_run.state in TERMINAL_STATES:
+                    if tracker.terminal_drained:
                         break
                     need_pg_sync = True
 

@@ -200,7 +200,7 @@ class RunContext:
     thread_id: str
     session_id: str | None = None
     agent_id: int | None = None
-    workspace_thread_id: str | None = None
+    orchestration_thread_id: str | None = None
     provider_id: int | None = None
     budgets: RunBudgets = field(default_factory=lambda: RunBudgets(tool_timeout_seconds=120))
     authorization: RunAuthorizationSnapshot = field(default_factory=RunAuthorizationSnapshot)
@@ -251,6 +251,55 @@ def build_readonly_checkpoint_graph(checkpointer: Any) -> Any:
     graph.add_edge(START, "model")
     graph.add_edge("model", END)
     return graph.compile(checkpointer=checkpointer)
+
+
+async def fork_checkpoint_state(
+    source_thread_id: str,
+    source_checkpoint_id: str,
+    new_thread_id: str,
+    *,
+    expected_run_id: str | None = None,
+    settings: RunRuntimeSettings | None = None,
+) -> tuple[str | None, list[Any]]:
+    """从源检查点完整克隆消息、摘要、技能激活状态、延迟工具选择与任务清单到新线程。"""
+    active = settings or RunRuntimeSettings()
+    path = active.checkpoint_sqlite_path
+    if active.checkpoint_backend.lower() == "sqlite" and not path.is_file():
+        raise ValueError("来源检查点文件不可用")
+    source_key = {
+        "configurable": {
+            "thread_id": source_thread_id,
+            "checkpoint_id": source_checkpoint_id,
+        },
+    }
+    async with open_async_checkpointer(path, settings=active) as saver:
+        graph = build_readonly_checkpoint_graph(saver)
+        snapshot = await graph.aget_state(source_key)
+        if (
+            snapshot is None
+            or snapshot.next
+            or snapshot.config.get("configurable", {}).get("checkpoint_id") != source_checkpoint_id
+            or (expected_run_id is not None and (snapshot.metadata or {}).get("run_id") != expected_run_id)
+        ):
+            raise ValueError("来源终态检查点不可用或状态不完整")
+        values = snapshot.values or {}
+        messages = list(values.get("messages") or [])
+        state_payload: dict[str, Any] = {
+            "messages": messages,
+            "summary": values.get("summary") or "",
+            "active_skill_state": dict(values.get("active_skill_state") or {}),
+            "deferred_tool_selection": dict(values.get("deferred_tool_selection") or {}),
+        }
+        if "task_list" in values:
+            state_payload["task_list"] = values.get("task_list")
+        if "steps_since_task_update" in values:
+            state_payload["steps_since_task_update"] = int(values.get("steps_since_task_update") or 0)
+        updated_cfg = await graph.aupdate_state(
+            {"configurable": {"thread_id": new_thread_id}},
+            state_payload,
+            as_node="model",
+        )
+    return updated_cfg.get("configurable", {}).get("checkpoint_id"), messages
 
 
 def latest_tool_calling_message(messages: list[Any]) -> AIMessage | None:

@@ -8,9 +8,8 @@ from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.models.auth import Admin
-from app.services.sessions.history import load_ag_ui_thread_history
-from app.services.sessions.lifecycle import get_visible_session
-from app.services.sessions.submission import ag_ui_capabilities, submit_ag_ui_input
+from app.services.sessions.protocol import ag_ui_capabilities, load_ag_ui_thread_history, submit_ag_ui_input
+from app.services.sessions.service import get_visible_session
 
 router = APIRouter(prefix="/agents/{agent_id}/ag-ui", tags=["ag-ui"])
 

@@ -265,7 +265,7 @@ class RequestLoggingMiddleware:
         body = b""
         route = path.rstrip("/")
         private_body = (
-            route.startswith("/api/v1/workspace/threads/")
+            route.startswith("/api/v1/orchestration/threads/")
             or route.startswith("/api/v1/agents/") and route.endswith("/ag-ui")
         )
         if not private_body and self._should_read_body(method, headers):

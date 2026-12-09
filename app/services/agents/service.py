@@ -7,7 +7,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.model import ModelCapability, ModelThinkingMode
-from app.core.settings import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
 from app.models.auth import Admin
 from app.models.agent import AgentConfig
 from app.models.run import AgentRun
@@ -24,8 +23,7 @@ from app.services.mcp.bindings import (
     validate_agent_mcp_connections,
 )
 from app.services.auth.identity import audit
-from app.services.providers.model_adapter import thinking_request_options, validate_output_token_setting
-from app.services.providers.model_availability import model_availability_notice
+from app.services.providers.model_availability import check_model_eligibility
 from app.services.agents.prompt_history import prompt_record
 from app.services.runs.lifecycle import TERMINAL_STATES, request_cancel
 from app.services.skills.bindings import agent_skill_ids, replace_agent_skills, validate_agent_skills
@@ -61,20 +59,21 @@ async def require_available_text_model(
     max_output_tokens: int | None,
     thinking_mode: str = ModelThinkingMode.AUTO,
 ) -> ModelCatalog:
-    """确认默认模型及供应商可用，且模型已经通过文本能力验证。"""
-    model = await db.get(ModelCatalog, model_id, with_for_update=True)
+    """确认默认模型及供应商可用，且模型已经通过文本能力验证（无排他锁）。"""
+    model = await db.get(ModelCatalog, model_id)
     provider = await db.get(ProviderConnection, model.provider_id) if model is not None else None
-    if model is None or model.is_deleted != 0 or model.status != 1 or provider is None or provider.is_deleted != 0 or provider.status != 1:
-        raise CustomException(status_code=409, custom_code=10005, detail="默认模型或供应商不可用")
-    notice = model_availability_notice(model)
-    if notice:
-        raise CustomException(status_code=409, custom_code=10005, detail=notice, data={"reason": model.availability_failure})
-    thinking_request_options(provider.kind, thinking_mode)
-    validate_output_token_setting(provider.kind, max_output_tokens)
-    if ModelCapability.TEXT not in (model.verified_capabilities or []):
-        raise CustomException(status_code=409, custom_code=10005, detail="默认模型尚未通过文本能力验证")
-    if model.context_window is not None and model.context_window - (max_output_tokens or 0) < CONTEXT_OVERHEAD_TOKENS + MIN_CONTEXT_INPUT_TOKENS:
-        raise CustomException(status_code=409, custom_code=10005, detail="模型上下文窗口无法容纳输出上限和最低输入空间")
+    issue = check_model_eligibility(
+        model,
+        provider,
+        max_output_tokens=max_output_tokens,
+        thinking_mode=thinking_mode,
+        requires_tools=False,
+    )
+    if issue is not None:
+        reason_code, detail = issue
+        data = {"reason": model.availability_failure} if (model is not None and model.availability_failure) else None
+        raise CustomException(status_code=409, custom_code=10005, detail=detail, data=data)
+    assert model is not None
     return model
 
 

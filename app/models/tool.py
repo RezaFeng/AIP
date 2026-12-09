@@ -127,10 +127,10 @@ class SandboxLease(CustomBaseModel):
         {"comment": "会话级有状态沙箱租约与休眠快照"},
     )
 
-    scope_key: Mapped[str] = mapped_column(String(128), nullable=False, unique=True, comment="会话或工作区级沙箱作用域唯一键")
+    scope_key: Mapped[str] = mapped_column(String(128), nullable=False, unique=True, comment="会话或编排级沙箱作用域唯一键")
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="沙箱所有者用户 ID")
     session_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="关联单人会话 ID")
-    workspace_thread_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="关联多方工作区线程 ID")
+    orchestration_thread_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="关联多 Agent 编排对话 ID")
     provider: Mapped[str] = mapped_column(String(24), nullable=False, comment="沙箱隔离后端驱动类型")
     sandbox_id: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="远端或本地运行中沙箱实例 ID")
     jupyter_context_id: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="常驻 Python Jupyter 内核上下文 ID")

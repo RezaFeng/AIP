@@ -13,7 +13,7 @@ from app.core.settings import ArtifactStorageSettings
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage, RunArtifactRead
-from app.models.workspace import WorkspaceDispatch
+from app.services.agents.access import can_access_run_agent
 from app.services.artifacts.attachment_text import (
     GENERATED_CONTEXT_MEDIA_TYPES,
     UTF8_TEXT_MEDIA_TYPES,
@@ -26,12 +26,7 @@ from app.services.artifacts.store import (
     can_access_result_source,
     storage_path,
 )
-from app.services.workspace.access import (
-    WorkspaceHandoffUnavailable,
-    can_read_workspace_sources,
-    workspace_predecessors,
-    workspace_run_visible,
-)
+from app.services.runs.hooks import iter_run_access_guards
 
 
 MAX_EXTRA_INPUT_ARTIFACTS = 10
@@ -65,26 +60,66 @@ def safe_input_filename(raw_name: str, used: set[str]) -> str:
         index += 1
 
 
+async def _run_is_visible(db: AsyncSession, run: AgentRun | None) -> bool:
+    if run is None or run.is_deleted:
+        return False
+    if not await can_access_run_agent(db, run.agent_id, run.owner_id):
+        return False
+    for guard in iter_run_access_guards():
+        if not await guard(db, run, run.owner_id):
+            return False
+    return True
+
+
+async def _collect_predecessor_ids(db: AsyncSession, run: AgentRun) -> set[str]:
+    ids: set[str] = set()
+    current = run
+    seen = {run.id}
+    while current.predecessor_run_id and current.predecessor_run_id not in seen:
+        prev = await db.get(AgentRun, current.predecessor_run_id)
+        if prev is None or prev.owner_id != run.owner_id or prev.state != RunState.COMPLETED:
+            raise ValueError("前序阶段不可用")
+        ids.add(prev.id)
+        seen.add(prev.id)
+        current = prev
+    return ids
+
+
 async def session_file_run_scope(db: AsyncSession, run: AgentRun):
-    if not await can_read_workspace_sources(db, run):
-        raise WorkspaceHandoffUnavailable("交付资料的访问权限已变化")
-    source_ids = set(run.workspace_source_ids or ())
-    source_ids.update(item.id for item in await workspace_predecessors(db, run))
+    for guard in iter_run_access_guards():
+        if not await guard(db, run, run.owner_id):
+            raise ValueError("交付资料的访问权限已变化")
+    source_ids = set(run.source_run_ids or ())
+    source_ids.update(await _collect_predecessor_ids(db, run))
     if run.session_id is not None:
         return or_(AgentRun.session_id == run.session_id, AgentRun.id.in_(source_ids))
-    thread_id = await db.scalar(select(WorkspaceDispatch.thread_id).where(WorkspaceDispatch.fallback_run_id == run.id))
-    if thread_id is not None:
-        return or_(
-            AgentRun.id.in_(source_ids),
-            AgentRun.id.in_(select(WorkspaceDispatch.fallback_run_id).where(WorkspaceDispatch.thread_id == thread_id)),
-        )
+    if run.orchestration_thread_id is not None:
+        clauses = [
+            AgentRun.id == run.id,
+            AgentRun.parent_run_id == run.id,
+        ]
+        if source_ids:
+            clauses.append(AgentRun.id.in_(source_ids))
+        if run.parent_run_id is None and run.agent_id is None:
+            lead_scope = AgentRun.orchestration_thread_id == run.orchestration_thread_id
+            if run.turn_seq is not None:
+                lead_scope = lead_scope & (AgentRun.turn_seq.is_(None) | (AgentRun.turn_seq <= run.turn_seq))
+            clauses.append(lead_scope)
+        elif run.parent_run_id is None:
+            same_lane = (
+                (AgentRun.orchestration_thread_id == run.orchestration_thread_id)
+                & (AgentRun.parent_run_id.is_(None))
+                & (AgentRun.agent_id == run.agent_id)
+            )
+            clauses.append(same_lane)
+        return or_(*clauses)
     return or_(AgentRun.id == run.id, AgentRun.id.in_(source_ids))
 
 
 async def _visible_run_ids(db: AsyncSession, runs_by_id: Mapping[str, AgentRun]) -> set[str]:
     visible: set[str] = set()
     for rid, owner_run in runs_by_id.items():
-        if await workspace_run_visible(db, owner_run):
+        if await _run_is_visible(db, owner_run):
             visible.add(rid)
     return visible
 
@@ -130,7 +165,7 @@ async def find_readable_session_file(
     ).first()
     if generated_row is not None:
         generated, owner_run = generated_row
-        if not await workspace_run_visible(db, owner_run):
+        if not await _run_is_visible(db, owner_run):
             return None
         if generated.tool_result is not None and not await can_access_result_source(db, generated.run_id, run.owner_id, generated.tool_result):
             return None
@@ -154,7 +189,7 @@ async def find_readable_session_file(
     if uploaded is None:
         return None
     upload_item, owner_run = uploaded
-    if not await workspace_run_visible(db, owner_run):
+    if not await _run_is_visible(db, owner_run):
         return None
     return upload_item
 
@@ -270,7 +305,7 @@ async def resolve_sandbox_input_artifacts(
 
         try:
             scope = await session_file_run_scope(db, run)
-        except WorkspaceHandoffUnavailable:
+        except ValueError:
             if requested_extra:
                 raise
             scope = None

@@ -17,9 +17,7 @@ from app.core.enums.tool import SandboxBackendMode, SandboxLeaseState
 from app.core.settings import AppSettings
 from app.models.base import shanghai_now
 from app.models.run import AgentRun
-from app.models.session import AgentSession
 from app.models.tool import SandboxLease
-from app.models.workspace import WorkspaceDispatch
 from app.services.artifacts.private_blob_store import delete_blob, read_blob, write_bytes_blob
 from app.services.artifacts.session_scope import resolve_sandbox_input_artifacts
 from app.services.artifacts.store import artifact_root
@@ -67,7 +65,7 @@ class SandboxScope:
     scope_key: str
     owner_id: int
     session_id: str | None
-    workspace_thread_id: str | None
+    orchestration_thread_id: str | None
     persistent: bool
 
 
@@ -83,28 +81,27 @@ class ManagedSandboxHandle:
 
 
 async def resolve_sandbox_scope(db: AsyncSession, run: AgentRun) -> SandboxScope:
+    if run.orchestration_thread_id:
+        return SandboxScope(
+            scope_key=_safe_scope_token(f"u{run.owner_id}:orch:{run.orchestration_thread_id}"),
+            owner_id=run.owner_id,
+            session_id=None,
+            orchestration_thread_id=run.orchestration_thread_id,
+            persistent=True,
+        )
     if run.session_id:
         return SandboxScope(
             scope_key=_safe_scope_token(f"u{run.owner_id}:session:{run.session_id}"),
             owner_id=run.owner_id,
             session_id=run.session_id,
-            workspace_thread_id=None,
-            persistent=True,
-        )
-    thread_id = await db.scalar(select(WorkspaceDispatch.thread_id).where(WorkspaceDispatch.fallback_run_id == run.id))
-    if thread_id:
-        return SandboxScope(
-            scope_key=_safe_scope_token(f"u{run.owner_id}:workspace:{thread_id}"),
-            owner_id=run.owner_id,
-            session_id=None,
-            workspace_thread_id=thread_id,
+            orchestration_thread_id=None,
             persistent=True,
         )
     return SandboxScope(
         scope_key=_safe_scope_token(f"u{run.owner_id}:run:{run.id}"),
         owner_id=run.owner_id,
         session_id=None,
-        workspace_thread_id=None,
+        orchestration_thread_id=None,
         persistent=False,
     )
 
@@ -356,7 +353,7 @@ class SandboxSessionManager:
                             scope_key=scope.scope_key,
                             owner_id=scope.owner_id,
                             session_id=scope.session_id,
-                            workspace_thread_id=scope.workspace_thread_id,
+                            orchestration_thread_id=scope.orchestration_thread_id,
                             provider=self._backend.backend_name,
                             sandbox_id=instance.sandbox_id,
                             jupyter_context_id=instance.context_id,
@@ -425,18 +422,10 @@ async def _is_lease_busy(db: AsyncSession, lease: SandboxLease) -> bool:
             .limit(1)
         )
         return busy is not None
-    if lease.workspace_thread_id:
-        child_sessions = select(AgentSession.id).where(AgentSession.workspace_thread_id == lease.workspace_thread_id)
-        fallback_runs = select(WorkspaceDispatch.fallback_run_id).where(
-            WorkspaceDispatch.thread_id == lease.workspace_thread_id,
-            WorkspaceDispatch.fallback_run_id.is_not(None),
-        )
+    if lease.orchestration_thread_id:
         busy = await db.scalar(
             select(AgentRun.id)
-            .where(
-                AgentRun.state.in_(active_states),
-                (AgentRun.session_id.in_(child_sessions)) | (AgentRun.id.in_(fallback_runs)),
-            )
+            .where(AgentRun.orchestration_thread_id == lease.orchestration_thread_id, AgentRun.state.in_(active_states))
             .limit(1)
         )
         return busy is not None
@@ -481,7 +470,7 @@ async def hibernate_expired_sandboxes(
             with suppress(Exception):
                 inst = await backend.connect_session_sandbox(lease.sandbox_id, context_id=lease.jupyter_context_id)
             if inst is not None:
-                if lease.session_id or lease.workspace_thread_id:
+                if lease.session_id or lease.orchestration_thread_id:
                     try:
                         archive = await inst.export_workspace_tar()
                         if archive:
@@ -494,7 +483,7 @@ async def hibernate_expired_sandboxes(
                 with suppress(Exception):
                     await inst.destroy()
 
-        target_state = SandboxLeaseState.HIBERNATED if (lease.session_id or lease.workspace_thread_id) else SandboxLeaseState.DESTROYED
+        target_state = SandboxLeaseState.HIBERNATED if (lease.session_id or lease.orchestration_thread_id) else SandboxLeaseState.DESTROYED
         async with sessions.begin() as db:
             row = await db.get(SandboxLease, lease.id)
             if row is None or row.state != SandboxLeaseState.ACTIVE:
@@ -523,17 +512,17 @@ async def destroy_scope_sandbox(
     *,
     owner_id: int,
     session_id: str | None = None,
-    workspace_thread_id: str | None = None,
+    orchestration_thread_id: str | None = None,
     backend: SandboxBackend | None = None,
     settings: AppSettings | None = None,
 ) -> None:
-    if not session_id and not workspace_thread_id:
+    if not session_id and not orchestration_thread_id:
         return
     active_settings = settings if settings is not None else AppSettings()
     active_backend = backend if backend is not None else resolve_default_sandbox_backend(active_settings)
     owns_backend = backend is None
     scope_key = _safe_scope_token(
-        f"u{owner_id}:session:{session_id}" if session_id else f"u{owner_id}:workspace:{workspace_thread_id}"
+        f"u{owner_id}:session:{session_id}" if session_id else f"u{owner_id}:orch:{orchestration_thread_id}"
     )
     sandbox_id: str | None = None
     context_id: str | None = None

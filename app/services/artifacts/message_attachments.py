@@ -6,6 +6,7 @@
 
 import asyncio
 import base64
+from collections import OrderedDict
 import hashlib
 import io
 import json
@@ -16,9 +17,12 @@ from botocore.exceptions import BotoCoreError, ClientError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.custom_exception import CustomException
 from app.core.enums.common import MessageRole
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
+from app.core.enums.model import ModelCapability
 from app.core.settings import ArtifactStorageSettings
+from app.models.provider import ModelCatalog
 from app.models.run import AgentMessageAttachment
 from app.models.run import AgentRunMessage
 from app.models.artifact import Artifact
@@ -34,6 +38,87 @@ class AttachmentContextUnavailable(ValueError):
 
 
 IMAGE_CONTEXT_MEDIA_TYPES = frozenset({"image/png", "image/jpeg"})
+_ATTACHMENT_TEXT_CACHE_MAX_ENTRIES = 64
+_ATTACHMENT_TEXT_CACHE_MAX_CHARS = 512 * 1024
+_ATTACHMENT_TEXT_CACHE: OrderedDict[tuple[str, str, int], str] = OrderedDict()
+
+
+async def uploaded_artifacts(db: AsyncSession, owner_id: int, artifact_ids: list[str]) -> list[Artifact]:
+    """无锁加载并校验当前用户已就绪且未过期的上传附件（按输入顺序返回）。"""
+    if len(set(artifact_ids)) != len(artifact_ids):
+        raise CustomException(status_code=400, custom_code=10006, detail="附件 ID 不能重复")
+    if not artifact_ids:
+        return []
+    items = (
+        await db.scalars(
+            select(Artifact).where(
+                Artifact.id.in_(artifact_ids),
+                Artifact.owner_id == owner_id,
+                Artifact.source == ArtifactOrigin.UPLOAD,
+                Artifact.run_id.is_(None),
+                Artifact.state == ArtifactState.READY,
+                Artifact.status == 1,
+                Artifact.is_deleted == 0,
+                (Artifact.expires_at.is_(None) | (Artifact.expires_at > shanghai_now(naive=True))),
+            ),
+        )
+    ).all()
+    by_id = {item.id: item for item in items}
+    if len(by_id) != len(artifact_ids):
+        raise CustomException(status_code=404, custom_code=10002, detail="附件不存在或已失效")
+    return [by_id[item_id] for item_id in artifact_ids]
+
+
+async def save_run_attachments(db: AsyncSession, run_id: str, artifacts: list[Artifact], context_ids: set[str]) -> None:
+    """将本轮用户消息关联的上传附件按顺序落库。"""
+    message_id = await db.scalar(select(AgentRunMessage.id).where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.USER))
+    db.add_all(
+        [
+            AgentMessageAttachment(
+                message_id=message_id,
+                artifact_id=item.id,
+                position=position,
+                filename=item.filename,
+                media_type=item.media_type,
+                byte_size=item.byte_size,
+                included_in_context=item.id in context_ids,
+            )
+            for position, item in enumerate(artifacts)
+        ],
+    )
+
+
+async def check_context_files(
+    artifacts: list[Artifact],
+    context_ids: set[str],
+    model: ModelCatalog,
+    *,
+    settings: ArtifactStorageSettings | None = None,
+) -> int:
+    """在写事务外完成附件格式、视觉能力与正文提取校验，避免长 I/O 持有数据库行锁。"""
+    context = [item for item in artifacts if item.id in context_ids]
+    images = [item for item in context if item.media_type in IMAGE_CONTEXT_MEDIA_TYPES]
+    if any(item.media_type not in CONTEXT_MEDIA_TYPES | IMAGE_CONTEXT_MEDIA_TYPES for item in context):
+        raise CustomException(status_code=400, custom_code=10006, detail="附件格式不能进入模型上下文")
+    if images and ModelCapability.VISION not in (model.verified_capabilities or []):
+        raise CustomException(status_code=409, custom_code=10005, detail="当前模型未验证视觉能力，请切换模型或取消图片上下文")
+    if len(images) > 2:
+        raise CustomException(status_code=400, custom_code=10006, detail="单轮最多读取两张图片")
+    limit_bytes = context_max_bytes(settings)
+    if sum(item.byte_size for item in context if item.media_type in {"text/plain", "text/markdown"}) > limit_bytes:
+        raise CustomException(status_code=413, custom_code=10005, detail=f"文本上下文附件超过 {limit_bytes / (1024 * 1024):g} MiB 限制")
+    try:
+        text = await asyncio.wait_for(
+            build_attachment_context([item for item in context if item.media_type in CONTEXT_MEDIA_TYPES], settings=settings),
+            timeout=10,
+        )
+    except (ValueError, TimeoutError) as exc:
+        raise CustomException(
+            status_code=400,
+            custom_code=10006,
+            detail=f"附件正文无法读取或超过 {limit_bytes / (1024 * 1024):g} MiB，请拆分文档后重试",
+        ) from exc
+    return len((text or "").encode())
 
 
 async def load_model_attachment_context(
@@ -100,15 +185,26 @@ async def build_attachment_context(
     max_context = context_max_bytes(settings)
     chunks = []
     for item in items:
-        try:
-            content = await read_blob(root, item.storage_key, max_bytes=read_limit, settings=settings)
-            if len(content) != item.byte_size or hashlib.sha256(content).hexdigest() != item.sha256:
-                raise AttachmentContextUnavailable("模型上下文附件校验失败")
-            decoded = await asyncio.to_thread(extract_context_text, content, item.media_type, max_bytes=max_context)
-        except (OSError, UnicodeError, ValueError, Boto3Error, BotoCoreError, ClientError):
-            raise AttachmentContextUnavailable("模型上下文附件不可读取") from None
-        except Exception:  # noqa: BLE001 - 第三方解析器的损坏文件错误统一归类。
-            raise AttachmentContextUnavailable("模型上下文附件不可解析") from None
+        cache_key = (item.id, item.sha256, max_context)
+        cached = _ATTACHMENT_TEXT_CACHE.get(cache_key)
+        if cached is not None:
+            _ATTACHMENT_TEXT_CACHE.move_to_end(cache_key)
+            decoded = cached
+        else:
+            try:
+                content = await read_blob(root, item.storage_key, max_bytes=read_limit, settings=settings)
+                if len(content) != item.byte_size or hashlib.sha256(content).hexdigest() != item.sha256:
+                    raise AttachmentContextUnavailable("模型上下文附件校验失败")
+                decoded = await asyncio.to_thread(extract_context_text, content, item.media_type, max_bytes=max_context)
+            except (OSError, UnicodeError, ValueError, Boto3Error, BotoCoreError, ClientError):
+                raise AttachmentContextUnavailable("模型上下文附件不可读取") from None
+            except Exception:  # noqa: BLE001 - 第三方解析器的损坏文件错误统一归类。
+                raise AttachmentContextUnavailable("模型上下文附件不可解析") from None
+            if len(decoded) <= _ATTACHMENT_TEXT_CACHE_MAX_CHARS:
+                _ATTACHMENT_TEXT_CACHE[cache_key] = decoded
+                _ATTACHMENT_TEXT_CACHE.move_to_end(cache_key)
+                while len(_ATTACHMENT_TEXT_CACHE) > _ATTACHMENT_TEXT_CACHE_MAX_ENTRIES:
+                    _ATTACHMENT_TEXT_CACHE.popitem(last=False)
         chunks.append(
             json.dumps(
                 {

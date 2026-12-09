@@ -51,8 +51,10 @@ from app.services.artifacts.store import artifact_root, prune_artifacts
 from app.models.run import AgentRun
 from app.services.worker.dispatcher import DatabaseRunQueue, RunQueue, dispatch_next_run, dispatch_run
 from app.services.tools.registry import ToolResolver
-from app.services.workspace.cleanup import prune_deleted_workspace_data
+from app.services.orchestration.hub import prune_deleted_threads
+from app.services.orchestration.runtime import register_orchestration_plugins, set_max_parallel_subagents
 from app.services.runs.lifecycle import expire_interrupts, expire_queued_runs, recover_expired_runs
+from app.services.sessions.service import register_session_plugins
 from app.services.worker.reconciler import reconcile_expired_runs
 from app.services.harness.graph import open_async_checkpointer
 from app.services.worker.monitor import (
@@ -67,10 +69,10 @@ from app.services.tools.assembly import make_worker_tool_resolver, register_buil
 from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
 from app.services.skills.tool_source import register_skill_tool_sources
 from app.services.tools.approval import register_tool_approval_interrupt_handler
-from app.services.workspace.hooks import register_workspace_run_hooks
 
 register_builtin_tool_sources()
-register_workspace_run_hooks()
+register_session_plugins()
+register_orchestration_plugins()
 register_skill_tool_sources()
 register_mcp_tool_source()
 register_ag_ui_delivery_hook()
@@ -222,8 +224,9 @@ async def run_worker(
             try:
                 reconciled = await reconcile_expired_runs(AsyncSessionLocal, checkpoint_path, settings=app_settings.run)
                 await mcp_source.sweep()
+                set_max_parallel_subagents(app_settings.orchestration.max_parallel_subagents)
                 if once:
-                    await prune_deleted_workspace_data(AsyncSessionLocal, settings=app_settings.workspace, app_settings=app_settings)
+                    await prune_deleted_threads(AsyncSessionLocal, settings=app_settings.orchestration, app_settings=app_settings)
                 prune_due = last_prune_at is None or time.monotonic() - last_prune_at >= HEARTBEAT_PRUNE_INTERVAL_SECONDS
                 async with AsyncSessionLocal.begin() as db:
                     recovered = await recover_expired_runs(db)
@@ -251,11 +254,11 @@ async def run_worker(
                     except Exception as exc:
                         logger.error("文件清理失败：{}", type(exc).__name__)
                     try:
-                        purged_ws = await prune_deleted_workspace_data(AsyncSessionLocal, settings=app_settings.workspace, app_settings=app_settings)
-                        if purged_ws["threads"]:
-                            logger.info("已清理 {} 条过期工作区对话记录", purged_ws["threads"])
+                        purged_orch = await prune_deleted_threads(AsyncSessionLocal, settings=app_settings.orchestration, app_settings=app_settings)
+                        if purged_orch["threads"]:
+                            logger.info("已清理 {} 条过期编排对话记录", purged_orch["threads"])
                     except Exception as exc:
-                        logger.error("工作区清理失败：{}", type(exc).__name__)
+                        logger.error("编排对话清理失败：{}", type(exc).__name__)
                 if once:
                     run = await dispatch_next_run(
                         AsyncSessionLocal,

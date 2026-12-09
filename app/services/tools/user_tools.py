@@ -982,3 +982,29 @@ async def retry_user_tool_environment(
     audit(db, "tool.environment_retried", actor_id=actor_id, target_id=tool.id)
     await db.commit()
     return await _callable_tool_output(db, tool, actor_id)
+
+
+async def list_authorized_agent_tool_summaries(
+    db: AsyncSession,
+    agent_ids: Sequence[int],
+    *,
+    limit_per_agent: int = 16,
+) -> dict[int, list[str]]:
+    """批量汇总指定 Agent 绑定的可用脚本工具摘要，供多 Agent 名册展示。"""
+    unique_ids = list(dict.fromkeys(agent_ids))
+    if not unique_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(AgentTool.agent_id, UserTool.display_name, UserTool.name, UserTool.description)
+            .join(UserTool, UserTool.id == AgentTool.tool_id)
+            .where(AgentTool.agent_id.in_(unique_ids), UserTool.enabled.is_(True), UserTool.is_deleted == 0)
+            .order_by(AgentTool.agent_id, UserTool.id),
+        )
+    ).all()
+    summaries: dict[int, list[str]] = {}
+    for aid, display_name, tool_name, tool_desc in rows:
+        bucket = summaries.setdefault(aid, [])
+        if len(bucket) < limit_per_agent:
+            bucket.append(f"{display_name or tool_name}: {(tool_desc or '')[:100]}")
+    return summaries
