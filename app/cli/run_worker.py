@@ -66,10 +66,12 @@ from app.services.worker.monitor import (
 )
 from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
+from app.services.tools.approval import register_tool_approval_interrupt_handler
 from app.services.workspace.hooks import register_workspace_run_hooks
 
 register_workspace_run_hooks()
 register_ag_ui_delivery_hook()
+register_tool_approval_interrupt_handler()
 from app.services.mcp.provider import McpToolProvider
 from app.services.mcp.sessions import RunMcpSessions
 from app.services.tools.sandbox.resources import prune_tool_resources

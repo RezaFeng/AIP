@@ -39,14 +39,13 @@ from app.services.harness.context import (
 from app.services.harness.prompts import build_system_prompt
 from app.services.providers.invocation import ModelRetryWindowExpired, invoke_with_provider_retry, reported_model_usage
 from app.services.runs.events import append_model_attempt
-from app.services.runs.interrupts import approval_preview, denied_tool_names
 from app.services.runs.lifecycle import (
     RunConflictError,
     TokenBudgetExceeded,
     record_model_tokens,
     reserve_model_call,
 )
-from app.services.tools.session_grants import allowed_session_tools
+from app.services.tools.approval import allowed_session_tools, approval_preview, denied_tool_names
 from app.services.tools.call_runner import execute_governed_tool_call
 from app.services.tools.registry import ToolContext, ToolSpec, get_tool_spec, merge_deferred_tool_selection
 

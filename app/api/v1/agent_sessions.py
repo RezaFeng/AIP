@@ -26,7 +26,7 @@ from app.services.sessions.lifecycle import (
 )
 from app.services.sessions.model_policy import session_model_options
 from app.services.sessions.submission import check_session_attachments
-from app.services.tools.session_grants import revoke_session_grants, session_policy_output
+from app.services.tools.approval import revoke_session_grants, session_policy_output
 
 router = APIRouter(prefix="/agents/{agent_id}/sessions", tags=["agent-sessions"])
 

@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 
 from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind
 from app.services.mcp.agent_binding import load_run_mcp_tools, mcp_model_tool_name
-from app.services.runs.interrupts import denied_tool_names
+from app.services.tools.approval import denied_tool_names
 from app.services.tools.definitions import model_tool_name, tool_display_name
 from app.services.tools.registry import (
     MAX_LOADED_DEFERRED_TOOLS,
@@ -55,6 +55,7 @@ TOOL_SEARCH_SPEC = ToolSpec(
     requires_approval=False,
     effect=ToolEffect.READ,
     recovery=RecoveryPolicy.SAFE,
+    display_name="按需加载工具",
     consumes_tool_budget=False,
     uses_execution_slot=False,
     control_plane=True,

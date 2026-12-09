@@ -1,4 +1,3 @@
-import re
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -10,7 +9,6 @@ from app.core.enums.run import RunCallFailure, RunCallKind, RunEventType, RunSta
 from app.core.enums.skill import SkillActivityPhase
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunEvent
-from app.schemas.ask_user import ASK_USER_TOOL_NAME
 from app.schemas.task_list import TASK_LIST_TOOL_NAME
 from app.services.runs.lifecycle import RunConflictError, allocate_event_sequences, get_owned_run
 from app.services.runs.streaming.bus import notify_run_event, publish_stream_entry, run_stream_key
@@ -27,26 +25,12 @@ class RunningEventDraft:
 
 
 def resolve_public_call_identity(tool_name: str | None, details: dict | None = None) -> tuple[RunCallKind, str]:
-    raw_name = tool_name or "未命名工具"
     meta = details or {}
-    recorded_name = meta.get("display_name") if isinstance(meta.get("display_name"), str) and meta.get("display_name") else None
     recorded_kind = meta.get("call_kind")
-    parsed_kind: RunCallKind | None = None
-    if recorded_kind in set(RunCallKind):
-        parsed_kind = RunCallKind(recorded_kind)
-    if raw_name.startswith("skill:"):
-        return parsed_kind or RunCallKind.SKILL, recorded_name or raw_name.removeprefix("skill:")
-    if raw_name == TASK_LIST_TOOL_NAME or parsed_kind == RunCallKind.PLAN:
-        return RunCallKind.PLAN, recorded_name or "任务规划"
-    if raw_name == ASK_USER_TOOL_NAME:
-        return parsed_kind or RunCallKind.TOOL, recorded_name or "向用户确认"
-    if raw_name.startswith("mcp_"):
-        return parsed_kind or RunCallKind.MCP, recorded_name or raw_name
-    if recorded_name is not None:
-        return parsed_kind or RunCallKind.TOOL, recorded_name
-    if raw_name == "execute_python":
-        return parsed_kind or RunCallKind.TOOL, "Python 代码执行"
-    return parsed_kind or RunCallKind.TOOL, re.sub(r"^user_tool_\d+_", "", raw_name)
+    kind = RunCallKind(recorded_kind) if recorded_kind in set(RunCallKind) else RunCallKind.TOOL
+    recorded_name = meta.get("display_name")
+    name = recorded_name if isinstance(recorded_name, str) and recorded_name else (tool_name or "未命名工具")
+    return kind, name
 
 
 async def replay_events(db: AsyncSession, run_id: str, owner_id: int, *, after: int = 0, limit: int = 100, through: int | None = None) -> list[AgentRunEvent]:

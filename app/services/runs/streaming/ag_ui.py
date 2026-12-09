@@ -9,7 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.common import MessageRole
-from app.core.enums.run import InterruptKind, RunCallFailure, RunCallKind, RunEventType, RunState
+from app.core.enums.run import InterruptKind, RunCallFailure, RunCallKind, RunEventType, RunState, call_failure_message
 from app.models.base import shanghai_datetime
 from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, AgentRunPublicHistory
 from app.schemas.task_list import TASK_LIST_TOOL_NAME, reconcile_task_list_for_terminal_state
@@ -18,7 +18,6 @@ from app.services.runs.events import resolve_public_call_identity
 from app.services.runs.hooks import register_run_state_listener
 from app.services.runs.lifecycle import TERMINAL_STATES, get_event_seq
 from app.services.runs.streaming.bus import read_uncommitted_live_deltas
-from app.services.tools.failures import call_failure_message
 
 
 EVENT_ADAPTER = TypeAdapter(Event)
@@ -165,7 +164,7 @@ class RunProjection:
         )
         previous = self.tools.get(call_id, {})
         kind = call_kind or previous.get("kind") or inferred_kind.value
-        resolved_name = display_name or previous.get("name") or (name if name.startswith("skill:") else inferred_name)
+        resolved_name = display_name or previous.get("name") or inferred_name
         resolved_task_id = task_id or previous.get("taskId")
         content = {
             "version": 1,
@@ -416,6 +415,8 @@ class RunProjection:
                     status,
                     failure_code=source.failure_code,
                     skill_phase=details.get("skill_phase"),
+                    call_kind=details.get("call_kind"),
+                    display_name=details.get("display_name"),
                     task_id=details.get("task_id") if isinstance(details.get("task_id"), str) else None,
                 )
         elif kind == RunEventType.ARTIFACT_PUBLISHED:

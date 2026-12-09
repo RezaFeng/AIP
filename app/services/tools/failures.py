@@ -3,41 +3,14 @@ import httpx
 import json
 from langchain_core.tools import ToolException
 
-from app.core.enums.run import RunCallFailure
+from app.core.enums.run import FAILURE_MESSAGES, RunCallFailure, call_failure_message
 from app.core.enums.tool import ToolFeedbackFailure
 from app.services.tools.execution import ScriptInputToolError, ToolArgumentsError, request_not_sent
 from app.services.tools.sandbox.resources import SandboxConfigurationError, SandboxExecutionError
 
 
-FAILURE_MESSAGES = {
-    RunCallFailure.USER_REJECTED: "用户拒绝了本次操作，工具未执行；已完成的操作不会回滚。",
-    RunCallFailure.RESULT_UNKNOWN: "外部写入的结果尚未确认，请先核实实际结果，再决定后续操作。",
-    RunCallFailure.TIMEOUT: "调用超过单次执行时限，请检查工具或 MCP 的响应时间与超时设置。",
-    RunCallFailure.INVALID_ARGUMENTS: "调用参数不符合工具输入规范，工具未执行；模型可修正参数后再次调用。",
-    RunCallFailure.INPUT_REJECTED: "脚本已运行，但主动拒绝了本次输入，请检查输入资料是否完整且符合要求。",
-    RunCallFailure.ARTIFACT_UNAVAILABLE: "需要读取的生成文件不可用，可能尚未发布、已过期或已无访问权限。",
-    RunCallFailure.PERMISSION_DENIED: "调用被拒绝，请检查当前用户对工具、Skill 或文件的访问权限。",
-    RunCallFailure.CONNECTION_FAILED: "无法连接工具服务，请检查服务状态和网络连接。",
-    RunCallFailure.AUTHENTICATION_FAILED: "工具服务认证失败或拒绝访问，请检查工具连接配置与凭据。",
-    RunCallFailure.RATE_LIMITED: "工具服务触发请求频率限制，请稍后重新提交。",
-    RunCallFailure.REMOTE_ERROR: "远端工具服务返回错误，请检查调用参数、工具版本与服务状态。",
-    RunCallFailure.CONFIGURATION_ERROR: "脚本依赖环境或沙箱镜像不可用，请检查工具配置并重新准备环境。",
-    RunCallFailure.MEMORY_LIMIT: "脚本超过沙箱内存上限，请减少数据量或联系管理员调整额度。",
-    RunCallFailure.SCRIPT_FAILED: "脚本进程执行失败，请检查脚本逻辑及所需依赖。",
-    RunCallFailure.INVALID_OUTPUT: "脚本返回内容不是有效 JSON，请检查脚本的标准输出格式。",
-    RunCallFailure.RESPONSE_LIMIT: "工具返回内容超过允许的大小，请缩小查询范围或减少输出。",
-    RunCallFailure.TOOL_CHANGED: "远端 MCP 工具已移除或定义发生变化，请同步发布并确认 Agent 工具版本更新后重新提交。",
-    RunCallFailure.EXECUTION_ERROR: "工具执行失败，未提供可安全展示的具体原因，请检查工具配置或联系维护者。",
-    RunCallFailure.INTERRUPTED: "调用执行被中断，无法确认最终执行结果，请核实后再决定是否重新提交。",
-}
-
-
 class ToolExecutionError(Exception):
     pass
-
-
-def call_failure_message(code: str | None) -> str:
-    return FAILURE_MESSAGES.get(code, "本次调用失败，历史记录未保存具体原因。")
 
 
 def tool_result_failure(content: object) -> RunCallFailure:

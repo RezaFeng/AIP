@@ -98,7 +98,7 @@ from app.services.runs.lifecycle import (
 )
 from app.services.runs.streaming.bus import notify_run_event
 from app.services.tools.assembly import resolve_run_toolset
-from app.services.tools.session_grants import allowed_session_tools
+from app.services.tools.approval import allowed_session_tools
 from app.services.tools.call_runner import ToolExecutionTimeoutError
 from app.services.tools.execution import ToolCapacityError
 from app.services.tools.failures import ToolExecutionError

@@ -32,7 +32,7 @@ from app.models.provider import ProviderConnection
 from app.services.runs.streaming.ag_ui import RunProjection, load_projection
 from app.services.runs.events import append_model_boundary, append_reasoning_delta, append_text_delta, append_tool_event
 from app.services.runs.lifecycle import claim_run, complete_run, create_interrupt_request, create_run, fail_run, resume_interrupted_run
-from app.core.enums.run import InterruptKind
+from app.core.enums.run import InterruptKind, RunCallKind
 from app.services.runs.interrupts import persist_interrupt, resolve_interrupt
 
 SCHEMA = json.loads((Path(__file__).parent / "fixtures/ag-ui/1.0.schema.json").read_text())
@@ -142,10 +142,10 @@ def test_segmented_projection_and_official_schema(tmp_path: Path) -> None:
                 await append_text_delta(db, run.id, token, "先检索资料")
                 await append_model_boundary(db, run.id, token, "model-1", finished=True)
                 first, second = str(uuid4()), str(uuid4())
-                await append_tool_event(db, run.id, token, "tool_started", first, "user_tool_1_search")
-                await append_tool_event(db, run.id, token, "tool_started", second, "skill:审查@v2")
-                await append_tool_event(db, run.id, token, "tool_failed", first, "user_tool_1_search")
-                await append_tool_event(db, run.id, token, "tool_completed", second, "skill:审查@v2")
+                await append_tool_event(db, run.id, token, "tool_started", first, "user_tool_1_search", call_kind=RunCallKind.TOOL, display_name="search")
+                await append_tool_event(db, run.id, token, "tool_started", second, "load_skill", call_kind=RunCallKind.SKILL, display_name="审查@v2")
+                await append_tool_event(db, run.id, token, "tool_failed", first, "user_tool_1_search", call_kind=RunCallKind.TOOL, display_name="search")
+                await append_tool_event(db, run.id, token, "tool_completed", second, "load_skill", call_kind=RunCallKind.SKILL, display_name="审查@v2")
                 await append_model_boundary(db, run.id, token, "model-2")
                 await append_reasoning_delta(db, run.id, token, "第二段公开摘要")
                 await append_text_delta(db, run.id, token, "最终回答")

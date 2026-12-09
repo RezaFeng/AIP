@@ -27,7 +27,7 @@ from app.services.mcp.provider import McpToolProvider
 from app.services.mcp.results import deliver_mcp_result, redact_result
 from app.services.runs.events import append_running_event
 from app.services.runs.streaming.bus import notify_run_event
-from app.services.tools.session_grants import is_session_mcp_tool_allowed
+from app.services.tools.approval import is_session_mcp_tool_allowed
 from app.services.skills.package_runtime import (
     managed_script_resources,
     run_skill_script_resources,
@@ -305,6 +305,7 @@ class ToolResultReaderSource:
                 requires_approval=False,
                 effect=ToolEffect.READ,
                 recovery=RecoveryPolicy.SAFE,
+                display_name="分页读取工具结果",
             ),
         )
 

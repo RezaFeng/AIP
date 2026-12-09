@@ -3,24 +3,21 @@ from datetime import datetime, timedelta
 from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums.common import Visibility
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.run import (
+    FAILURE_MESSAGES,
     PlatformRunWindow,
     RunCallFailure,
-    RunCallKind,
     RunCallStatus,
     RunDiagnosticPhase,
     RunDiagnosticReason,
     RunEventType,
     RunModelAttemptStatus,
     RunState,
+    call_failure_message,
 )
 from app.models.base import TZ, shanghai_datetime, shanghai_now
-from app.models.mcp import RunMcpTool
 from app.models.run import AgentRun, AgentRunEvent
-from app.models.skill import RunSkill, Skill, SkillScript
-from app.models.tool import RunTool, UserTool
 from app.schemas.run import (
     PlatformRunOut,
     PlatformRunPage,
@@ -31,11 +28,8 @@ from app.schemas.run import (
     RunModelCallOut,
     RunModelCallPage,
 )
-from app.services.mcp.agent_binding import mcp_model_tool_name
 from app.services.runs.events import resolve_public_call_identity
 from app.services.runs.lifecycle import TERMINAL_STATES, get_event_seq
-from app.services.tools.definitions import model_tool_name, tool_display_name
-from app.services.tools.failures import FAILURE_MESSAGES, call_failure_message
 
 
 TOOL_EVENTS = (RunEventType.TOOL_STARTED, RunEventType.TOOL_COMPLETED, RunEventType.TOOL_FAILED)
@@ -63,38 +57,6 @@ async def load_run_calls(db: AsyncSession, owner_id: int, run_ids: list[str]) ->
             ),
         )
     ).all()
-    script_names = {}
-    managed = (
-        await db.execute(
-            select(RunTool, UserTool, SkillScript, Skill, RunSkill.skill_version)
-            .join(
-                UserTool,
-                UserTool.id == RunTool.tool_id,
-            )
-            .join(
-                SkillScript,
-                and_(SkillScript.tool_id == RunTool.tool_id, SkillScript.package_hash == RunTool.content_hash),
-            )
-            .join(
-                Skill,
-                Skill.id == SkillScript.skill_id,
-            )
-            .join(
-                RunSkill,
-                and_(RunSkill.run_id == RunTool.run_id, RunSkill.skill_id == Skill.id),
-            )
-            .where(RunTool.run_id.in_(run_ids)),
-        )
-    ).all()
-    for fixed, tool, binding, skill, version in managed:
-        visible = not skill.is_deleted and skill.enabled and (skill.owner_id == owner_id or skill.visibility == Visibility.PUBLIC)
-        script_names[(fixed.run_id, model_tool_name(tool))] = f"{skill.name}@v{version} / {binding.path}" if visible else "Skill 脚本（已不可用）"
-    user_tools = (await db.execute(select(RunTool.run_id, UserTool).join(UserTool, UserTool.id == RunTool.tool_id).where(RunTool.run_id.in_(run_ids)))).all()
-    mcp_rows = list((await db.scalars(select(RunMcpTool).where(RunMcpTool.run_id.in_(run_ids)))).all())
-    mcp_names = {(row.run_id, mcp_model_tool_name(row.connection_id, row.remote_name)) for row in mcp_rows}
-    tool_names = {(run_id, model_tool_name(tool)): tool_display_name(tool) for run_id, tool in user_tools}
-    for row in mcp_rows:
-        tool_names[(row.run_id, mcp_model_tool_name(row.connection_id, row.remote_name))] = row.display_name
     grouped: dict[str, dict[str, RunCallOut]] = {}
     for event, run_state in rows:
         calls = grouped.setdefault(event.run_id, {})
@@ -102,15 +64,7 @@ async def load_run_calls(db: AsyncSession, owner_id: int, run_ids: list[str]) ->
         details = event.details or {}
         event_task_id = details.get("task_id") if isinstance(details.get("task_id"), str) and details.get("task_id") else None
         if call is None:
-            tool_name = event.tool_name or "未命名工具"
-            kind, name = resolve_public_call_identity(tool_name, details)
-            if (event.run_id, tool_name) in script_names:
-                kind = RunCallKind.TOOL
-                name = script_names[(event.run_id, tool_name)]
-            elif not (isinstance(details.get("display_name"), str) and details.get("display_name")) and (event.run_id, tool_name) in tool_names:
-                name = tool_names[(event.run_id, tool_name)]
-            if (event.run_id, tool_name) in mcp_names:
-                kind = RunCallKind.MCP
+            kind, name = resolve_public_call_identity(event.tool_name, details)
             call = RunCallOut(
                 call_id=event.tool_call_id,
                 kind=kind,

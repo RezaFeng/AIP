@@ -230,12 +230,12 @@ def test_call_timing_mcp_and_missing_usage(tmp_path: Path) -> None:
                 )
                 call_id = str(uuid4())
                 rows = [
-                    (RunEventType.TOOL_STARTED, "mcp_1_lookup", call_id, 1),
-                    (RunEventType.TOOL_COMPLETED, "mcp_1_lookup", call_id, 3.5),
-                    (RunEventType.TOOL_FAILED, "skill:report@v1", str(uuid4()), 4),
-                    (RunEventType.STATE, None, None, 10),
+                    (RunEventType.TOOL_STARTED, "mcp_1_lookup", call_id, 1, {"version": 1, "call_kind": RunCallKind.MCP, "display_name": "srv · lookup"}),
+                    (RunEventType.TOOL_COMPLETED, "mcp_1_lookup", call_id, 3.5, {"version": 1, "call_kind": RunCallKind.MCP, "display_name": "srv · lookup"}),
+                    (RunEventType.TOOL_FAILED, "load_skill", str(uuid4()), 4, {"version": 1, "call_kind": RunCallKind.SKILL, "display_name": "report@v1"}),
+                    (RunEventType.STATE, None, None, 10, None),
                 ]
-                for sequence, (kind, name, identifier, seconds) in enumerate(rows, start=2):
+                for sequence, (kind, name, identifier, seconds, details) in enumerate(rows, start=2):
                     db.add(
                         AgentRunEvent(
                             run_id=run.id,
@@ -244,6 +244,7 @@ def test_call_timing_mcp_and_missing_usage(tmp_path: Path) -> None:
                             state=RunState.COMPLETED if kind == RunEventType.STATE else RunState.RUNNING,
                             tool_name=name,
                             tool_call_id=identifier,
+                            details=details,
                             create_time=origin + timedelta(seconds=seconds),
                         )
                     )

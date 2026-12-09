@@ -73,22 +73,27 @@ def test_ag_ui_projection_normalizes_naive_and_utc_timestamps() -> None:
     assert frames_naive[0]["event"]["timestamp"] == frames_utc[0]["event"]["timestamp"]
 
 
-def test_public_call_identity_honors_recorded_display_name_and_strict_mcp_prefix(tmp_path: Path) -> None:
+def test_public_call_identity_reads_recorded_metadata_without_name_guessing(tmp_path: Path) -> None:
     from app.services.runs.events import append_tool_event, resolve_public_call_identity
 
     assert resolve_public_call_identity("read_workspace_file", {"call_kind": "tool", "display_name": "读取工作区文件"}) == (
         RunCallKind.TOOL,
         "读取工作区文件",
     )
-    assert resolve_public_call_identity("check_mcp_health", None) == (RunCallKind.TOOL, "check_mcp_health")
-    assert resolve_public_call_identity("mcp_4_list_tickets", None) == (RunCallKind.MCP, "mcp_4_list_tickets")
+    assert resolve_public_call_identity("mcp_4_list_tickets", None) == (RunCallKind.TOOL, "mcp_4_list_tickets")
+    assert resolve_public_call_identity("user_tool_8_calc", None) == (RunCallKind.TOOL, "user_tool_8_calc")
+    assert resolve_public_call_identity("mcp_4_list_tickets", {"call_kind": "mcp", "display_name": "工单列表"}) == (
+        RunCallKind.MCP,
+        "工单列表",
+    )
 
     run = AgentRun(id=str(uuid4()), owner_id=1, thread_id=str(uuid4()), state=RunState.RUNNING, version=1)
     proj = RunProjection(run)
     proj.start()
-    proj.activity(str(uuid4()), "check_mcp_health", "running")
+    proj.activity(str(uuid4()), "mcp_4_list_tickets", "running", call_kind="mcp", display_name="工单列表")
     activity_frame = next(frame for frame in proj.output if frame["event"]["type"] == "ACTIVITY_SNAPSHOT")
-    assert activity_frame["event"]["content"]["kind"] == "tool"
+    assert activity_frame["event"]["content"]["kind"] == "mcp"
+    assert activity_frame["event"]["content"]["name"] == "工单列表"
 
     async def exercise() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'calls_ssot.db'}")
@@ -107,14 +112,14 @@ def test_public_call_identity_honors_recorded_display_name_and_strict_mcp_prefix
                     claimed.lease_token,
                     RunEventType.TOOL_STARTED,
                     call_id,
-                    "read_workspace_file",
-                    call_kind=RunCallKind.TOOL,
-                    display_name="读取工作区文件",
+                    "mcp_4_list_tickets",
+                    call_kind=RunCallKind.MCP,
+                    display_name="工单列表",
                 )
             async with sessions() as db:
                 calls = await load_run_calls(db, 1, [created.id])
-                assert calls[created.id][0].name == "读取工作区文件"
-                assert calls[created.id][0].kind == RunCallKind.TOOL
+                assert calls[created.id][0].name == "工单列表"
+                assert calls[created.id][0].kind == RunCallKind.MCP
         finally:
             await engine.dispose()
 

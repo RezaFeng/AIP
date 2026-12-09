@@ -1,0 +1,3 @@
+from app.services.tools.approval import register_tool_approval_interrupt_handler
+
+register_tool_approval_interrupt_handler()

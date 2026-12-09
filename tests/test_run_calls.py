@@ -14,7 +14,7 @@ from uuid import uuid4
 import httpx
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.enums.run import RunCallStatus, RunEventType, RunState
+from app.core.enums.run import RunCallKind, RunCallStatus, RunEventType, RunState
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.main import app
@@ -28,9 +28,26 @@ from app.services.runs.queries import load_run_calls
 from app.services.runs.lifecycle import allocate_event_sequences, create_run, claim_run, complete_run
 
 
-async def add_event(db, run, call_id: str, name: str, event_type: RunEventType) -> None:
-    """向隔离测试库写入带连续序号的公开工具事件。"""
+async def add_event(
+    db,
+    run,
+    call_id: str,
+    name: str,
+    event_type: RunEventType,
+    *,
+    call_kind: RunCallKind | None = None,
+    display_name: str | None = None,
+) -> None:
     sequence = await allocate_event_sequences(db, run.id, 1)
+    details = (
+        {
+            "version": 1,
+            "call_kind": call_kind,
+            "display_name": display_name,
+        }
+        if call_kind is not None or display_name is not None
+        else None
+    )
     db.add(
         AgentRunEvent(
             run_id=run.id,
@@ -41,6 +58,7 @@ async def add_event(db, run, call_id: str, name: str, event_type: RunEventType) 
             tool_call_id=call_id,
             tool_name=name,
             content="不应公开的参数和正文",
+            details=details,
         ),
     )
 
@@ -68,17 +86,17 @@ def test_call_summary_status_names_and_permissions(tmp_path: Path) -> None:
                 foreign = await create_run(db, 2)
                 run.state = RunState.FAILED
                 active.state = RunState.RUNNING
-                for name, result in [
-                    ("skill:travel-policy@v2", RunEventType.TOOL_COMPLETED),
-                    ("user_tool_8_calculate_cost", RunEventType.TOOL_FAILED),
-                    ("user_tool_8_calculate_cost", RunEventType.TOOL_COMPLETED),
-                    ("list_session_files", None),
+                for name, result, call_kind, display_name in [
+                    ("load_skill", RunEventType.TOOL_COMPLETED, RunCallKind.SKILL, "travel-policy@v2"),
+                    ("user_tool_8_calculate_cost", RunEventType.TOOL_FAILED, RunCallKind.TOOL, "calculate_cost"),
+                    ("user_tool_8_calculate_cost", RunEventType.TOOL_COMPLETED, RunCallKind.TOOL, "calculate_cost"),
+                    ("list_session_files", None, RunCallKind.TOOL, "list_session_files"),
                 ]:
                     call_id = str(uuid4())
-                    await add_event(db, run, call_id, name, RunEventType.TOOL_STARTED)
+                    await add_event(db, run, call_id, name, RunEventType.TOOL_STARTED, call_kind=call_kind, display_name=display_name)
                     if result:
-                        await add_event(db, run, call_id, name, result)
-                await add_event(db, active, str(uuid4()), "skill:live@v1", RunEventType.TOOL_STARTED)
+                        await add_event(db, run, call_id, name, result, call_kind=call_kind, display_name=display_name)
+                await add_event(db, active, str(uuid4()), "load_skill", RunEventType.TOOL_STARTED, call_kind=RunCallKind.SKILL, display_name="live@v1")
                 await add_event(db, foreign, str(uuid4()), "private-tool", RunEventType.TOOL_FAILED)
             async with sessions() as db:
                 calls = await load_run_calls(db, 1, [run.id, untouched.id, active.id, foreign.id])
@@ -137,8 +155,8 @@ def test_call_api_and_session_history_authorization(tmp_path: Path, monkeypatch)
                 run.session_id = session.id
                 claimed = await claim_run(db, run.id)
                 call_id = str(uuid4())
-                await add_event(db, run, call_id, "skill:policy@v1", RunEventType.TOOL_STARTED)
-                await add_event(db, run, call_id, "skill:policy@v1", RunEventType.TOOL_COMPLETED)
+                await add_event(db, run, call_id, "load_skill", RunEventType.TOOL_STARTED, call_kind=RunCallKind.SKILL, display_name="policy@v1")
+                await add_event(db, run, call_id, "load_skill", RunEventType.TOOL_COMPLETED, call_kind=RunCallKind.SKILL, display_name="policy@v1")
                 run.reported_total_tokens = 1250
                 reasoning_seq = await allocate_event_sequences(db, run.id, 1)
                 db.add(
@@ -155,7 +173,7 @@ def test_call_api_and_session_history_authorization(tmp_path: Path, monkeypatch)
                 failed.agent_id = 1
                 failed.session_id = session.id
                 failed.state = RunState.FAILED
-                await add_event(db, failed, str(uuid4()), "user_tool_1_broken", RunEventType.TOOL_FAILED)
+                await add_event(db, failed, str(uuid4()), "user_tool_1_broken", RunEventType.TOOL_FAILED, call_kind=RunCallKind.TOOL, display_name="broken")
 
             async def database():
                 """将正式 API 绑定到本测试的隔离数据库。"""
@@ -180,6 +198,7 @@ def test_call_api_and_session_history_authorization(tmp_path: Path, monkeypatch)
                     "name",
                     "status",
                     "sequence",
+                    "task_id",
                     "started_at",
                     "finished_at",
                     "elapsed_ms",

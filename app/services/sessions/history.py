@@ -12,7 +12,7 @@ from app.models.run import AgentRun, AgentRunEventSequence, AgentRunMessage, Age
 from app.models.session import AgentSession
 from app.schemas.agent_session import SessionMessageOut
 from app.services.artifacts.message_attachments import load_message_artifacts, load_message_attachments
-from app.services.tools.session_grants import session_policy_output
+from app.services.tools.approval import session_policy_output
 from app.services.runs.lifecycle import TERMINAL_STATES
 from app.services.runs.queries import load_run_calls, load_run_presentation
 from app.services.runs.streaming.ag_ui import (

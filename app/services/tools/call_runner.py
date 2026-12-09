@@ -22,7 +22,7 @@ from app.models.tool import ToolInvocation
 from app.services.agents.access import can_access_run_agent
 from app.services.mcp.results import redact_result
 from app.services.runs.events import append_tool_event
-from app.services.runs.interrupts import denied_in_run
+from app.services.tools.approval import denied_in_run
 from app.services.runs.lifecycle import RunConflictError, reserve_tool_call
 from app.services.runs.streaming.bus import notify_run_event
 from app.services.tools.execution import (
@@ -431,6 +431,8 @@ async def _execute_authorized_call(
                         event_name,
                         failure_code=effective_failure,
                         skill_phase=skill_phase,
+                        call_kind=call_kind,
+                        display_name=display_name,
                         task_id=task_id,
                     )
             await notify_run_event(run_id, redis_enabled=settings.run.redis_enabled)
@@ -486,6 +488,8 @@ async def _execute_authorized_call(
             tool_call_id,
             event_name,
             skill_phase=skill_phase,
+            call_kind=call_kind,
+            display_name=display_name,
             task_id=task_id,
             failure_code=(
                 RunCallFailure.RESULT_UNKNOWN
