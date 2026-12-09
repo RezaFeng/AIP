@@ -52,7 +52,7 @@ from app.models.skill import RunSkill, Skill, SkillVersion
 from app.cli import run_worker as run_worker_module
 import app.services.tools.builtin.code_execution as code_execution_tool_module
 import app.services.harness.engine as run_executor_module
-import app.services.tools.assembly as worker_tools_module
+from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.artifacts.store import prune_artifacts, save_upload
 from tests.artifact_fixtures import StaticCodeSandbox, build_docx_bytes, build_pdf_bytes, build_pptx_bytes, build_xlsx_bytes
 from app.services.artifacts.message_attachments import load_message_artifacts
@@ -1863,7 +1863,7 @@ def test_cancel_after_generated_artifact_is_staged(tmp_path: Path, monkeypatch: 
                     run.id,
                     PausedAfterArtifactModel(responses=[AIMessage(content="fallback")]),
                     tmp_path / "cancel-generated-checkpoint.db",
-                    resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions, sandbox_manager=cancel_sandbox.manager()),
+                    resolve_tools=make_worker_tool_resolver(sessions, sandbox_manager=cancel_sandbox.manager()),
                     lease_seconds=2,
                     poll_seconds=0.05,
                 ),
@@ -3039,7 +3039,7 @@ def test_worker_lists_owned_text_artifacts_without_approval(tmp_path: Path, monk
                     ],
                 ),
                 tmp_path / "artifact-list-checkpoint.db",
-                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions),
+                resolve_tools=make_worker_tool_resolver(sessions),
                 lease_seconds=2,
                 poll_seconds=0.1,
             )
@@ -3177,7 +3177,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                     ],
                 ),
                 tmp_path / "generated-checkpoint.db",
-                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions, sandbox_manager=summary_sandbox.manager()),
+                resolve_tools=make_worker_tool_resolver(sessions, sandbox_manager=summary_sandbox.manager()),
                 lease_seconds=2,
                 poll_seconds=0.1,
             )
@@ -3226,7 +3226,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                     ],
                 ),
                 tmp_path / "limited-checkpoint.db",
-                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions, sandbox_manager=limited_sandbox.manager()),
+                resolve_tools=make_worker_tool_resolver(sessions, sandbox_manager=limited_sandbox.manager()),
                 lease_seconds=2,
                 poll_seconds=0.1,
             )
@@ -3271,7 +3271,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                 missing.id,
                 ScriptedModel(responses=[AIMessage(content="这是文字总结。")]),
                 tmp_path / "required-checkpoint.db",
-                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions),
+                resolve_tools=make_worker_tool_resolver(sessions),
                 lease_seconds=2,
                 poll_seconds=0.1,
             )
@@ -3299,7 +3299,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                 continued.id,
                 ScriptedModel(responses=[AIMessage(content="可以继续。")]),
                 tmp_path / "required-checkpoint.db",
-                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions),
+                resolve_tools=make_worker_tool_resolver(sessions),
                 lease_seconds=2,
                 poll_seconds=0.1,
             )
@@ -3341,7 +3341,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                     ],
                 ),
                 tmp_path / "required-checkpoint.db",
-                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions, sandbox_manager=delivered_sandbox.manager()),
+                resolve_tools=make_worker_tool_resolver(sessions, sandbox_manager=delivered_sandbox.manager()),
                 lease_seconds=2,
                 poll_seconds=0.1,
             )
@@ -3388,7 +3388,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                     ],
                 ),
                 tmp_path / "required-checkpoint.db",
-                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions, sandbox_manager=retried_sandbox.manager()),
+                resolve_tools=make_worker_tool_resolver(sessions, sandbox_manager=retried_sandbox.manager()),
                 lease_seconds=2,
                 poll_seconds=0.1,
             )
@@ -3424,7 +3424,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                 exhausted.id,
                 ScriptedModel(responses=[AIMessage(content="第一次只有文字。"), AIMessage(content="第二次仍只有文字。")]),
                 tmp_path / "required-checkpoint.db",
-                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions),
+                resolve_tools=make_worker_tool_resolver(sessions),
                 lease_seconds=2,
                 poll_seconds=0.1,
             )
@@ -3479,7 +3479,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                     ],
                 ),
                 tmp_path / "wrong-format-checkpoint.db",
-                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions, sandbox_manager=wrong_sandbox.manager()),
+                resolve_tools=make_worker_tool_resolver(sessions, sandbox_manager=wrong_sandbox.manager()),
                 lease_seconds=2,
                 poll_seconds=0.1,
             )
@@ -3587,7 +3587,7 @@ def test_model_created_office_file_is_published_with_assistant_message(
                     ],
                 ),
                 tmp_path / "office-checkpoint.db",
-                resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions, sandbox_manager=office_sandbox.manager()),
+                resolve_tools=make_worker_tool_resolver(sessions, sandbox_manager=office_sandbox.manager()),
                 lease_seconds=2,
                 poll_seconds=0.1,
             )

@@ -56,14 +56,6 @@ class RecoveryPolicy(StrEnum):
     MANUAL = "manual"
 
 
-class ToolResultCacheOutcome(StrEnum):
-
-    HIT = "hit"
-    MISS = "miss"
-    UNAVAILABLE = "unavailable"
-    BYPASS = "bypass"
-
-
 class ToolInvocationState(StrEnum):
 
     RUNNING = "running"

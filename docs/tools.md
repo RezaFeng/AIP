@@ -218,22 +218,12 @@ uv run python -m scripts.benchmark_script_sandbox --concurrency 8 --waves 3 --us
 
 若频繁满额且目标主机仍有足够余量，先验证调整现有配额的效果。宿主资源持续争用或部署要求收回 API/worker 的 Docker 管理权限时，进入独立执行服务验证。容器启动持续占主要耗时再评估预热。
 
-### 只读工具统一结果缓存与执行指标
+### 工具单次鉴权与脱敏执行指标
 
-系统通过 `ToolSpec.cache_policy`（`ToolCachePolicy`，见 [registry.py](../app/services/tools/registry.py)）与统一执行中间件流水线（[result_cache.py](../app/services/tools/result_cache.py)、[execution.py](../app/services/tools/execution.py)、[call_runner.py](../app/services/tools/call_runner.py)）为所有 `ToolEffect.READ` 用户工具（独立脚本、Skill 绑定脚本及只读 MCP 工具）提供可选的短期 Redis 密文结果缓存与全量脱敏执行指标，写工具自动排除。
-
-| 配置 | 用途 |
-| --- | --- |
-| `REDIS_ENABLED` | 设为 `true` 并沿用部署的 Redis 连接配置。 |
-| `TOOL_RESULT_CACHE_ENABLED` | 是否开启只读工具结果缓存，默认 `false`。 |
-| `TOOL_RESULT_CACHE_KEY` | 使用 `openssl rand -hex 32` 生成 32 字节缓存专用密钥（HMAC 键隔离 + AES-GCM 内容加密）。 |
-| `TOOL_RESULT_CACHE_TTL_SECONDS` | 1～300 秒，默认 60 秒，首次写入确定到期时间。 |
-
-每次工具调用只在执行前事务完成一次 `authorize_call` 鉴权与 `ToolInvocation` 建档；缓存键绑定执行者、`Admin.update_time`、Agent 版本、工具名称/版本令牌与规范化 JSON 参数，跳过超出上限或包含临时 `Artifact` 引用的响应，Redis 超时或密文校验失败时自动回退正常执行。每次 `ToolSpec` 调用完成或失败后由 `record_tool_execution_metric` 输出不含参数和结果正文的 `tool_execution_metric` 结构化日志。
+每次工具调用经统一治理管线（[call_runner.py](../app/services/tools/call_runner.py) 与 [execution.py](../app/services/tools/execution.py)）在执行前事务内完成单次 `authorize_call` 鉴权与 `ToolInvocation` 审计建档；每次 `ToolSpec` 调用完成或失败后由 `record_tool_execution_metric` 输出不含参数和结果正文的 `tool_execution_metric` 结构化日志。
 
 ```bash
 uv run pytest -q tests/test_tool_reuse_probe.py
-uv run pytest -q -s tests/test_user_tools.py::test_private_script_result_cache
 ```
 
 ### 调用审批设置

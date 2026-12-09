@@ -263,9 +263,6 @@ class BaseConfig(BaseSettings):
     TOOL_STORAGE_MIN_FREE_BYTES: int = Field(default=1024**3, ge=0, description="准备前必须保留的文件系统可用字节", examples=[1073741824])
     TOOL_RESOURCE_RECONCILE_SECONDS: int = Field(default=60, ge=1, description="工具资源核对间隔秒数", examples=[60])
     TOOL_RESOURCE_GRACE_SECONDS: int = Field(default=300, ge=30, description="过期资源清理宽限秒数", examples=[300])
-    TOOL_RESULT_CACHE_ENABLED: bool = Field(default=False, description="是否启用统一只读工具结果缓存", examples=[False])
-    TOOL_RESULT_CACHE_KEY: SecretStr = Field(default=SecretStr(""), description="结果缓存使用的独立 32 字节随机密钥，以 64 个十六进制字符表示")
-    TOOL_RESULT_CACHE_TTL_SECONDS: int = Field(default=60, ge=1, le=300, description="工具结果缓存固定有效期，单位为秒", examples=[60])
 
     STREAM_COOKIE_SECURE: bool | None = Field(default=None, description="SSE 票据 Cookie 是否仅通过 HTTPS 发送；未配置时由应用环境决定")
 
@@ -523,9 +520,6 @@ class BaseConfig(BaseSettings):
             tool_preparation_user_limit=self.TOOL_PREPARATION_USER_LIMIT,
             script_result_max_bytes=self.SCRIPT_RESULT_MAX_BYTES,
             script_result_preview_bytes=self.SCRIPT_RESULT_PREVIEW_BYTES,
-            tool_result_cache_enabled=self.TOOL_RESULT_CACHE_ENABLED,
-            tool_result_cache_key=self.TOOL_RESULT_CACHE_KEY.get_secret_value(),
-            tool_result_cache_ttl_seconds=self.TOOL_RESULT_CACHE_TTL_SECONDS,
             session_allow_all=self.MCP_SESSION_ALLOW_ALL,
             force_tool_approval=self.MCP_FORCE_APPROVAL,
             checkpoint_backend=self.CHECKPOINT_BACKEND,

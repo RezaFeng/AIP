@@ -35,7 +35,8 @@ from app.services.runs.queries import load_run_calls
 from app.services.runs.interrupts import persist_interrupt, resolve_interrupt
 from app.services.runs.lifecycle import acknowledge_cancel, claim_run, complete_run, create_run, fail_run, get_event_seq, request_cancel, resume_interrupted_run, timeout_run
 from app.services.runs.events import append_model_boundary, append_text_delta
-from app.services.tools.assembly import TaskListToolSource, make_worker_tool_resolver
+from app.services.tools.assembly import make_worker_tool_resolver
+from app.services.tools.builtin.task_list import TaskListToolSource
 from app.services.tools.registry import ToolContext, ToolSpec, attach_tool_spec
 from tests.test_ag_ui import environment, validate_frames
 

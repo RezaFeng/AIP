@@ -28,7 +28,6 @@ from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 import app.services.sandbox.sessions as sandbox_sessions_module
 import app.services.tools.builtin.session_files as session_files_module
-import app.services.tools.assembly as worker_tools
 from app.services.artifacts.sources import load_read_source_artifact_ids
 from app.services.artifacts.message_attachments import load_message_artifacts
 from app.services.runs.lifecycle import claim_run, complete_run, create_run, get_owned_messages

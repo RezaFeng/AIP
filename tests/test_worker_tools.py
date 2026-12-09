@@ -29,7 +29,6 @@ from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 import app.services.sandbox.sessions as sandbox_sessions_module
 import app.services.tools.builtin.session_files as session_files_module
-import app.services.tools.assembly as worker_tools_module
 from app.services.artifacts.store import save_upload
 from app.services.runs.lifecycle import claim_run, create_run, request_cancel
 from app.services.tools.assembly import make_worker_tool_resolver
@@ -142,6 +141,8 @@ def test_text_artifact_tool_rechecks_authorization(tmp_path: Path, monkeypatch: 
                 "read_workspace_file",
                 "glob_workspace_files",
                 "grep_workspace_files",
+                "delete_workspace_file",
+                "move_workspace_file",
                 "update_task_list",
                 "execute_python",
                 "execute_bash",

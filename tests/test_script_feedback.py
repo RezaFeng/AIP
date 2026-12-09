@@ -24,7 +24,7 @@ from app.models.agent import AgentConfig
 from app.models.run import AgentRunEvent
 from app.models.base import Base
 from app.models.tool import AgentTool, ToolInvocation, UserTool, UserToolVersion
-import app.services.tools.assembly as worker_tools
+from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import create_run
 from app.services.sandbox.script_runner import run_script
@@ -160,7 +160,7 @@ def test_script_business_validation_can_be_repaired(tmp_path: Path, effect: Tool
                 run.id,
                 model,
                 tmp_path / "checkpoints.db",
-                resolve_tools=worker_tools.make_worker_tool_resolver(sessions),
+                resolve_tools=make_worker_tool_resolver(sessions),
                 lease_seconds=10,
                 poll_seconds=1,
             )

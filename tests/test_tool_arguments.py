@@ -23,7 +23,7 @@ from app.models.run import AgentRunEvent
 from app.models.base import Base
 from app.models.tool import AgentTool, ToolInvocation, UserTool, UserToolVersion
 import app.services.sandbox.script_runner as tool_environments
-import app.services.tools.assembly as worker_tools
+from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import create_run
 from app.services.tools.user_tools import snapshot_run_tools
@@ -224,7 +224,7 @@ def test_missing_script_fields_can_be_repaired_in_same_run(tmp_path: Path, monke
                 run.id,
                 model,
                 tmp_path / "checkpoints.db",
-                resolve_tools=worker_tools.make_worker_tool_resolver(sessions),
+                resolve_tools=make_worker_tool_resolver(sessions),
                 lease_seconds=10,
                 poll_seconds=1,
             )

@@ -57,7 +57,6 @@ from app.services.tools.execution import (
 )
 from app.services.tools.registry import (
     InvocationAuditTarget,
-    ToolCachePolicy,
     ToolCallAuthResult,
     ToolCatalogEntry,
     ToolContext,
@@ -486,22 +485,6 @@ class ScriptToolSource:
                 )
 
             effect = ToolEffect(version.effect)
-            cache_policy = (
-                ToolCachePolicy(
-                    namespace=self.tool_kind.value,
-                    version_token=":".join(
-                        (
-                            str(definition.id),
-                            str(version.version),
-                            version.content_hash,
-                            version.environment_image or "",
-                            version.environment_key or "",
-                        )
-                    ),
-                )
-                if effect == ToolEffect.READ
-                else None
-            )
             result.append(
                 ToolSpec(
                     name=tool_name,
@@ -519,7 +502,6 @@ class ScriptToolSource:
                     policy_verified=True,
                     require_active_on_resolve=False,
                     authorize_call=authorize_call,
-                    cache_policy=cache_policy,
                     uses_execution_slot=True,
                     search_metadata=ToolSearchMetadata(
                         raw_name=definition.name,

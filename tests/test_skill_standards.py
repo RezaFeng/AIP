@@ -28,7 +28,6 @@ from app.models.provider import ProviderConnection
 from app.models.skill import AgentSkill, Skill
 from app.models.tool import AgentTool, UserTool, UserToolVersion
 import app.services.skills.packages as packages
-import app.services.tools.assembly as worker_tools
 from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import create_run
 from app.services.skills.package_runtime import snapshot_run_skills

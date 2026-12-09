@@ -192,14 +192,6 @@ class ToolSourceContext:
 
 
 @dataclass(frozen=True)
-class ToolCachePolicy:
-    namespace: str
-    version_token: str
-    ttl_seconds: int | None = None
-    max_bytes: int = 8192
-
-
-@dataclass(frozen=True)
 class ToolSpec:
     name: str
     factory: Callable[[ToolContext], BaseTool]
@@ -222,7 +214,6 @@ class ToolSpec:
     is_available: Callable[[AsyncSession, AgentRun], Awaitable[bool]] | None = None
     authorize_call: ToolCallAuthorizer | None = None
     on_result: ToolResultHook | None = None
-    cache_policy: ToolCachePolicy | None = None
     consumes_tool_budget: bool = True
     uses_execution_slot: bool = True
     control_plane: bool = False
