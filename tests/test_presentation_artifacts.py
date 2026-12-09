@@ -19,7 +19,7 @@ from app.api.v1 import artifacts as artifact_api
 import app.services.tools.builtin.code_execution as code_execution_tool_module
 import app.services.artifacts.message_attachments as message_attachments
 import app.services.tools.builtin.session_files as session_files
-import app.services.tools.assembly as worker_tools
+from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.artifacts.preview import build_artifact_preview
 from app.services.artifacts.store import ArtifactValidationError, validate_file
 from app.services.artifacts.attachment_text import extract_context_text
@@ -200,7 +200,7 @@ def test_ag_ui_upload_pptx_reaches_model_and_generates_previewable_pptx(tmp_path
                 run_id,
                 model,
                 tmp_path / "checkpoint.db",
-                resolve_tools=worker_tools.make_worker_tool_resolver(sessions, sandbox_manager=sandbox.manager()),
+                resolve_tools=make_worker_tool_resolver(sessions, sandbox_manager=sandbox.manager()),
             )
             assert completed.state == "completed" and completed.tool_call_count == 1
             model_input = "\n".join(str(message.content) for message in observed)
@@ -238,8 +238,8 @@ def test_ag_ui_upload_pptx_reaches_model_and_generates_previewable_pptx(tmp_path
                 run = await claim_run(db, next_run.json()["data"]["id"])
             async with sessions() as db:
                 run = await db.get(AgentRun, run.id)
-                tools, _ = await worker_tools.make_worker_tool_resolver(sessions)(db, run)
-            read_tool = next(tool for tool in tools if tool.name == "read_session_file")
+                resolved = await make_worker_tool_resolver(sessions)(db, run)
+            read_tool = next(tool for tool in resolved.tools if tool.name == "read_session_file")
             result = await read_tool.ainvoke(
                 {
                     "artifact_id": artifact.id,
@@ -293,7 +293,7 @@ def test_docx_cannot_satisfy_pptx_delivery(tmp_path: Path, monkeypatch) -> None:
                 run_id,
                 model,
                 tmp_path / "checkpoint.db",
-                resolve_tools=worker_tools.make_worker_tool_resolver(sessions, sandbox_manager=sandbox.manager()),
+                resolve_tools=make_worker_tool_resolver(sessions, sandbox_manager=sandbox.manager()),
             )
             assert result.state == "failed" and result.failure_code == "artifact_required"
             async with sessions() as db:

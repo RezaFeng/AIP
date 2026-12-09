@@ -40,16 +40,10 @@ from app.services.tools.registry import (
     load_registered_skill_files,
     register_builtin_tool_source,
     register_catalog_entry,
-    supports_tools,
 )
 from app.services.sandbox.sessions import SandboxSessionManager
 from app.services.tools.tool_search import TOOL_SEARCH_CATALOG_ENTRY, make_tool_search
-from app.services.tools.user_tools import (
-    ScriptToolSource,
-    authorize_user_tool_call,
-    confirm_invocation_success,
-    load_run_tools,
-)
+from app.services.tools.user_tools import ScriptToolSource, load_run_tools
 
 STATIC_DYNAMIC_TOOL_THRESHOLD = 20
 
@@ -63,38 +57,6 @@ def register_builtin_tool_sources() -> None:
     register_builtin_tool_source("ask_user", AskUserToolSource())
     register_builtin_tool_source("code_execution", CodeExecutionToolSource())
     register_builtin_tool_source("script_tools", ScriptToolSource())
-
-
-register_builtin_tool_sources()
-
-__all__ = [
-    "AskUserToolSource",
-    "CodeExecutionToolSource",
-    "ResolvedToolset",
-    "STATIC_DYNAMIC_TOOL_THRESHOLD",
-    "ScriptToolSource",
-    "SessionFileToolSource",
-    "TaskListToolSource",
-    "ToolResolver",
-    "ToolResultReaderSource",
-    "ToolSourceContext",
-    "WorkerToolResolver",
-    "WorkspaceToolSource",
-    "authorize_user_tool_call",
-    "collect_tool_specs",
-    "compute_skill_allowed_tools",
-    "confirm_invocation_success",
-    "default_tool_sources",
-    "finalize_resolved_toolset",
-    "make_worker_tool_resolver",
-    "register_builtin_tool_sources",
-    "resolve_run_toolset",
-    "supports_tools",
-]
-
-
-def default_tool_sources() -> tuple[ToolSource, ...]:
-    return iter_builtin_tool_sources()
 
 
 def collect_tool_specs(tools: Sequence[BaseTool], available_tools: Sequence) -> dict[str, ToolSpec]:
@@ -281,7 +243,7 @@ class WorkerToolResolver:
             run_mcp_tools=run_mcp_tools,
             skill_files=skill_files,
         )
-        active_sources = self._sources if self._sources is not None else (*default_tool_sources(), *iter_tool_sources())
+        active_sources = self._sources if self._sources is not None else (*iter_builtin_tool_sources(), *iter_tool_sources())
         registry = ToolRegistry()
         for source in active_sources:
             for spec in await source.specs(db, run, context=source_context):

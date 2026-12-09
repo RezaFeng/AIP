@@ -136,9 +136,6 @@ class RunRuntimeSettings:
     tool_preparation_user_limit: int = 1
     script_result_max_bytes: int = 64 * 1024
     script_result_preview_bytes: int = 32768
-    tool_result_cache_enabled: bool = False
-    tool_result_cache_key: str = ""
-    tool_result_cache_ttl_seconds: int = 60
     checkpoint_backend: str = "sqlite"
     checkpoint_postgres_dsn: str = ""
     checkpoint_sqlite_path: Path = BASE_DIR / ".run-private" / "checkpoints.sqlite"

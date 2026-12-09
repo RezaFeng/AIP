@@ -18,7 +18,7 @@ from typing import Any
 from uuid import uuid4
 
 from app.core.enums.run import RunCallKind
-from app.core.enums.tool import ToolEffect, ToolFeedbackFailure, ToolKind, ToolLeaseKind, ToolResultCacheOutcome
+from app.core.enums.tool import ToolEffect, ToolFeedbackFailure, ToolKind, ToolLeaseKind
 from app.core.settings import AppSettings, RunRuntimeSettings
 from app.models.base import shanghai_now
 from app.models.tool import ToolExecutionGate, ToolExecutionLease
@@ -144,19 +144,17 @@ def record_tool_execution_metric(
     tool_kind: ToolKind | None,
     call_kind: RunCallKind,
     effect: ToolEffect,
-    cache_outcome: ToolResultCacheOutcome,
     succeeded: bool,
     duration_ms: float,
     owner_id: int,
 ) -> None:
     with suppress(Exception):
         logger.info(
-            "tool_execution_metric tool_name={} tool_kind={} call_kind={} effect={} cache_outcome={} succeeded={} duration_ms={:.3f} owner_id={}",
+            "tool_execution_metric tool_name={} tool_kind={} call_kind={} effect={} succeeded={} duration_ms={:.3f} owner_id={}",
             tool_name,
             tool_kind.value if tool_kind is not None else "builtin",
             call_kind.value,
             effect.value,
-            cache_outcome.value,
             succeeded,
             duration_ms,
             owner_id,

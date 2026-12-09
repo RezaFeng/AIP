@@ -40,7 +40,6 @@ from app.services.tools.execution import (
 )
 from app.services.tools.registry import (
     InvocationAuditTarget,
-    ToolCachePolicy,
     ToolCallAuthResult,
     ToolCatalogEntry,
     ToolContext,
@@ -177,14 +176,6 @@ class McpToolSource:
                 )
 
             effect = ToolEffect(row.effect)
-            cache_policy = (
-                ToolCachePolicy(
-                    namespace=ToolKind.MCP.value,
-                    version_token=f"{row.connection_id}:{connection.version}:{row.remote_name}",
-                )
-                if effect == ToolEffect.READ
-                else None
-            )
             result.append(
                 ToolSpec(
                     name=tool_name,
@@ -202,7 +193,6 @@ class McpToolSource:
                     policy_verified=True,
                     require_active_on_resolve=False,
                     authorize_call=authorize_call,
-                    cache_policy=cache_policy,
                     uses_execution_slot=True,
                     search_metadata=ToolSearchMetadata(
                         raw_name=row.remote_name,

@@ -40,7 +40,7 @@ from app.services.worker.dispatcher import dispatch_next_run
 import app.services.harness.graph as runtime_adapter_module
 import app.services.worker.dispatcher as run_dispatcher_module
 import app.services.artifacts.message_attachments as message_attachments_module
-import app.services.tools.assembly as worker_tools_module
+from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.harness.engine import execute_text_run
 
 
@@ -585,7 +585,7 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                         sessions,
                         tmp_path / "checkpoint.db",
                         resolve_model=reuse_model,
-                        resolve_tools=worker_tools_module.make_worker_tool_resolver(sessions),
+                        resolve_tools=make_worker_tool_resolver(sessions),
                     )
                     assert reused.id == reuse_run.json()["data"]["id"] and reused.state == "completed", (
                         reused.failure_code,

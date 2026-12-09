@@ -32,7 +32,7 @@ from app.models.provider import ProviderConnection
 from app.models.run import RunArtifactRead
 import app.services.artifacts.message_attachments as message_attachments
 import app.services.tools.builtin.session_files as session_files
-import app.services.tools.assembly as worker_tools
+from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.artifacts.store import save_upload
 from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import create_run
@@ -153,7 +153,7 @@ def test_uploaded_attachment_wrong_reader_can_recover(tmp_path: Path, monkeypatc
                 run.id,
                 model,
                 tmp_path / "checkpoint.db",
-                resolve_tools=worker_tools.make_worker_tool_resolver(sessions),
+                resolve_tools=make_worker_tool_resolver(sessions),
                 lease_seconds=10,
                 poll_seconds=1,
             )

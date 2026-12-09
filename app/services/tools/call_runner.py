@@ -15,7 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.run import RunCallFailure, RunCallKind, RunEventType
-from app.core.enums.tool import ToolEffect, ToolInvocationState, ToolResultCacheOutcome
+from app.core.enums.tool import ToolEffect, ToolInvocationState
 from app.core.settings import AppSettings
 from app.models.run import AgentRun, AgentRunEvent
 from app.models.tool import ToolInvocation
@@ -45,7 +45,6 @@ from app.services.tools.failures import (
     tool_result_failure,
 )
 from app.services.tools.registry import ToolContext, ToolSpec, selected_deferred_tools
-from app.services.tools.result_cache import resolve_tool_result_cache
 
 _RETRYABLE_TOOL_FAILURES = frozenset(
     {
@@ -256,9 +255,6 @@ async def _execute_authorized_call(
     call_kind = spec.call_kind if spec is not None else RunCallKind.TOOL
     display_name = (spec.display_name or tool_name) if spec is not None else tool_name
     exec_started = time.perf_counter()
-    cache_entry = None
-    cache_outcome = ToolResultCacheOutcome.BYPASS
-    cached_output = None
     owner_id = 0
 
     async with sessions.begin() as db:
@@ -346,8 +342,6 @@ async def _execute_authorized_call(
                         status=1,
                     )
                 )
-        if spec is not None and spec.cache_policy is not None:
-            cache_entry = await resolve_tool_result_cache(db, run, spec, args, settings=settings.run)
         if not control_plane and (spec is None or spec.consumes_tool_budget):
             await reserve_tool_call(db, run_id, lease_token)
         existing_started = (
@@ -379,106 +373,92 @@ async def _execute_authorized_call(
     if existing_started is None:
         await notify_run_event(run_id, redis_enabled=settings.run.redis_enabled)
 
-    if cache_entry is not None:
-        cache_outcome, cached_output = await cache_entry.read()
-    if cached_output is not None:
-        result = ToolMessage(content=cached_output, tool_call_id=call_id, name=tool_name)
-    else:
-        try:
-            tool_runtime = ToolInvocationRuntime(
-                tool_call_id=tool_call_id,
-                verified_snapshot=verified_snapshot,
-                active_run_verified=active_run_verified,
+    try:
+        tool_runtime = ToolInvocationRuntime(
+            tool_call_id=tool_call_id,
+            verified_snapshot=verified_snapshot,
+            active_run_verified=active_run_verified,
+        )
+        raw_output = await asyncio.wait_for(
+            tool_obj.ainvoke(
+                {"id": call_id, "name": tool_name, "args": args, "type": "tool_call"},
+                config={"configurable": {TOOL_RUNTIME_CONFIG_KEY: tool_runtime}},
+            ),
+            timeout=call_timeout,
+        )
+        if isinstance(raw_output, ToolMessage):
+            result = raw_output
+        elif isinstance(raw_output, list):
+            result = ToolMessage(content=raw_output, tool_call_id=call_id, name=tool_name)
+        else:
+            result = ToolMessage(content=str(raw_output), tool_call_id=call_id, name=tool_name)
+    except GraphBubbleUp:
+        raise
+    except BaseException as exc:
+        confirmed_success = False
+        is_write_effect = invocation_effect == ToolEffect.WRITE or (spec is not None and spec.effect == ToolEffect.WRITE)
+        result_unknown = is_write_effect and not isinstance(exc, ToolArgumentsError) and not request_not_sent(exc)
+        failure_code = tool_exception_failure(exc)
+        if invocation_id is not None:
+            async with sessions.begin() as db:
+                invocation = await db.scalar(
+                    select(ToolInvocation).where(ToolInvocation.run_id == run_id, ToolInvocation.call_id == invocation_id)
+                )
+                if invocation is not None:
+                    confirmed_success = invocation.state == ToolInvocationState.COMPLETED
+                    result_unknown = result_unknown and not confirmed_success
+                    if not confirmed_success:
+                        invocation.state = ToolInvocationState.UNKNOWN if result_unknown else ToolInvocationState.FAILED
+                        invocation.failure_code = RunCallFailure.RESULT_UNKNOWN if result_unknown else failure_code
+        effective_failure = None if confirmed_success else (RunCallFailure.RESULT_UNKNOWN if result_unknown else failure_code)
+        if not confirmed_success:
+            logger.warning(
+                "工具执行失败 run_id={} tool={} call_id={} failure_code={} result_unknown={} exc_type={} duration_ms={:.1f}",
+                run_id,
+                tool_name,
+                tool_call_id,
+                effective_failure,
+                result_unknown,
+                type(exc).__name__,
+                (time.perf_counter() - exec_started) * 1000,
             )
-            raw_output = await asyncio.wait_for(
-                tool_obj.ainvoke(
-                    {"id": call_id, "name": tool_name, "args": args, "type": "tool_call"},
-                    config={"configurable": {TOOL_RUNTIME_CONFIG_KEY: tool_runtime}},
-                ),
-                timeout=call_timeout,
-            )
-            if isinstance(raw_output, ToolMessage):
-                result = raw_output
-            elif isinstance(raw_output, list):
-                result = ToolMessage(content=raw_output, tool_call_id=call_id, name=tool_name)
-            else:
-                result = ToolMessage(content=str(raw_output), tool_call_id=call_id, name=tool_name)
-        except GraphBubbleUp:
-            raise
-        except BaseException as exc:
-            confirmed_success = False
-            is_write_effect = invocation_effect == ToolEffect.WRITE or (spec is not None and spec.effect == ToolEffect.WRITE)
-            result_unknown = is_write_effect and not isinstance(exc, ToolArgumentsError) and not request_not_sent(exc)
-            failure_code = tool_exception_failure(exc)
-            if invocation_id is not None:
-                async with sessions.begin() as db:
-                    invocation = await db.scalar(
-                        select(ToolInvocation).where(ToolInvocation.run_id == run_id, ToolInvocation.call_id == invocation_id)
-                    )
-                    if invocation is not None:
-                        confirmed_success = invocation.state == ToolInvocationState.COMPLETED
-                        result_unknown = result_unknown and not confirmed_success
-                        if not confirmed_success:
-                            invocation.state = ToolInvocationState.UNKNOWN if result_unknown else ToolInvocationState.FAILED
-                            invocation.failure_code = RunCallFailure.RESULT_UNKNOWN if result_unknown else failure_code
-            effective_failure = None if confirmed_success else (RunCallFailure.RESULT_UNKNOWN if result_unknown else failure_code)
-            if not confirmed_success:
-                logger.warning(
-                    "工具执行失败 run_id={} tool={} call_id={} failure_code={} result_unknown={} exc_type={} duration_ms={:.1f}",
+        with suppress(RunConflictError):
+            async with sessions.begin() as db:
+                await append_tool_event(
+                    db,
                     run_id,
-                    tool_name,
+                    lease_token,
+                    RunEventType.TOOL_COMPLETED if confirmed_success else RunEventType.TOOL_FAILED,
                     tool_call_id,
-                    effective_failure,
-                    result_unknown,
-                    type(exc).__name__,
-                    (time.perf_counter() - exec_started) * 1000,
-                )
-            with suppress(RunConflictError):
-                async with sessions.begin() as db:
-                    await append_tool_event(
-                        db,
-                        run_id,
-                        lease_token,
-                        RunEventType.TOOL_COMPLETED if confirmed_success else RunEventType.TOOL_FAILED,
-                        tool_call_id,
-                        event_name,
-                        failure_code=effective_failure,
-                        skill_phase=skill_phase,
-                        call_kind=call_kind,
-                        display_name=display_name,
-                        task_id=task_id,
-                    )
-            await notify_run_event(run_id, redis_enabled=settings.run.redis_enabled)
-            if spec is not None:
-                record_tool_execution_metric(
-                    tool_name=tool_name,
-                    tool_kind=spec.tool_kind,
+                    event_name,
+                    failure_code=effective_failure,
+                    skill_phase=skill_phase,
                     call_kind=call_kind,
-                    effect=spec.effect,
-                    cache_outcome=cache_outcome,
-                    succeeded=confirmed_success,
-                    duration_ms=(time.perf_counter() - exec_started) * 1000,
-                    owner_id=owner_id,
+                    display_name=display_name,
+                    task_id=task_id,
                 )
-            if not isinstance(exc, Exception):
-                raise
-            if isinstance(exc, RunConflictError):
-                raise
-            if isinstance(exc.__cause__, RunConflictError):
-                raise exc.__cause__
-            if result_unknown or confirmed_success:
-                if isinstance(exc, TimeoutError):
-                    raise ToolExecutionTimeoutError("单次工具执行超时") from None
-                raise ToolExecutionError("工具执行失败") from None
-            return tool_error_message(exc, failure_code, tool_call_id=call_id, tool_name=tool_name)
-        if (
-            cache_entry is not None
-            and cache_outcome == ToolResultCacheOutcome.MISS
-            and result.status != "error"
-            and isinstance(result.content, str)
-            and await cache_entry.fill(result.content) is False
-        ):
-            cache_outcome = ToolResultCacheOutcome.UNAVAILABLE
+        await notify_run_event(run_id, redis_enabled=settings.run.redis_enabled)
+        if spec is not None:
+            record_tool_execution_metric(
+                tool_name=tool_name,
+                tool_kind=spec.tool_kind,
+                call_kind=call_kind,
+                effect=spec.effect,
+                succeeded=confirmed_success,
+                duration_ms=(time.perf_counter() - exec_started) * 1000,
+                owner_id=owner_id,
+            )
+        if not isinstance(exc, Exception):
+            raise
+        if isinstance(exc, RunConflictError):
+            raise
+        if isinstance(exc.__cause__, RunConflictError):
+            raise exc.__cause__
+        if result_unknown or confirmed_success:
+            if isinstance(exc, TimeoutError):
+                raise ToolExecutionTimeoutError("单次工具执行超时") from None
+            raise ToolExecutionError("工具执行失败") from None
+        return tool_error_message(exc, failure_code, tool_call_id=call_id, tool_name=tool_name)
 
     event_type = RunEventType.TOOL_FAILED if result.status == "error" else RunEventType.TOOL_COMPLETED
     argument_error = event_type == RunEventType.TOOL_FAILED and is_tool_argument_error(result.content)
@@ -536,7 +516,6 @@ async def _execute_authorized_call(
             tool_kind=spec.tool_kind,
             call_kind=call_kind,
             effect=spec.effect,
-            cache_outcome=cache_outcome,
             succeeded=event_type == RunEventType.TOOL_COMPLETED,
             duration_ms=(time.perf_counter() - exec_started) * 1000,
             owner_id=owner_id,
