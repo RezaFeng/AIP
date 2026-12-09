@@ -18,7 +18,7 @@ from app.services.sandbox.contract import (
     validate_sandbox_relpath,
 )
 from app.services.sandbox.sessions import SandboxSessionManager
-from app.services.tools.execution import effective_tool_timeout, resolve_tool_sandbox_manager
+from app.services.tools.execution import effective_tool_timeout
 from app.services.tools.registry import (
     ToolCatalogEntry,
     ToolContext,
@@ -114,13 +114,9 @@ async def run_sandbox_execution(
     return json.dumps(payload, ensure_ascii=False)
 
 
-def code_execution_tool(
-    context: ToolContext,
-    *,
-    sandbox_manager: SandboxSessionManager | None = None,
-) -> BaseTool:
+def code_execution_tool(context: ToolContext) -> BaseTool:
     settings = getattr(context, "settings", None) or AppSettings()
-    manager = resolve_tool_sandbox_manager(context, sandbox_manager)
+    manager = context.require_sandbox_manager()
 
     @tool(
         "execute_python",
@@ -171,13 +167,9 @@ def _normalize_bash_cwd(cwd: str) -> str:
     raise ValueError("cwd 必须位于 /workspace 目录内")
 
 
-def bash_execution_tool(
-    context: ToolContext,
-    *,
-    sandbox_manager: SandboxSessionManager | None = None,
-) -> BaseTool:
+def bash_execution_tool(context: ToolContext) -> BaseTool:
     settings = getattr(context, "settings", None) or AppSettings()
-    manager = resolve_tool_sandbox_manager(context, sandbox_manager)
+    manager = context.require_sandbox_manager()
 
     @tool(
         "execute_bash",
@@ -239,10 +231,7 @@ class CodeExecutionToolSource:
         return (
             ToolSpec(
                 name=_EXECUTE_PYTHON_ENTRY.model_name,
-                factory=lambda tool_context: code_execution_tool(
-                    tool_context,
-                    sandbox_manager=context.sandbox_manager,
-                ),
+                factory=code_execution_tool,
                 enabled=lambda current: current.model_id is not None
                 and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ()),
                 requires_approval=False,
@@ -256,10 +245,7 @@ class CodeExecutionToolSource:
             ),
             ToolSpec(
                 name=_EXECUTE_BASH_ENTRY.model_name,
-                factory=lambda tool_context: bash_execution_tool(
-                    tool_context,
-                    sandbox_manager=context.sandbox_manager,
-                ),
+                factory=bash_execution_tool,
                 enabled=lambda current: current.model_id is not None
                 and BuiltinCapability.CODE_EXECUTION.value in (current.agent_builtin_capabilities or ()),
                 requires_approval=False,

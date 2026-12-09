@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import time
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 
@@ -85,12 +86,14 @@ async def _setup_active_run(tmp_path: Path):
             dependency_storage_dir=str(dep_dir),
         ),
     )
+    manager = SandboxSessionManager(settings=settings)
     ctx = ToolContext(
         sessions=sessions,
         run_id=claimed.id,
         owner_id=1,
         lease_token=claimed.lease_token,
         settings=settings,
+        sandbox_manager=manager,
     )
     return engine, sessions, claimed, ctx, settings
 
@@ -139,6 +142,7 @@ def test_workspace_tools_nested_append_and_zero_artifact_quota(tmp_path: Path) -
                 )
                 assert artifact_count == 0
         finally:
+            await ctx.require_sandbox_manager().aclose()
             await engine.dispose()
 
     asyncio.run(scenario())
@@ -150,11 +154,10 @@ def test_no_per_run_deliverable_cap_upload_limit_preserved_and_delete_pending(tm
     assert RunRuntimeSettings().script_result_preview_bytes == 32768
 
     async def scenario() -> None:
-        engine, sessions, claimed, ctx, settings = await _setup_active_run(tmp_path)
-        manager = SandboxSessionManager(settings=settings)
+        engine, sessions, claimed, ctx, _settings = await _setup_active_run(tmp_path)
         try:
-            ws_writer = write_workspace_file_tool(ctx, sandbox_manager=manager)
-            publisher = publish_workspace_file_tool(ctx, sandbox_manager=manager)
+            ws_writer = write_workspace_file_tool(ctx)
+            publisher = publish_workspace_file_tool(ctx)
             deleter = delete_session_file_tool(ctx)
 
             for idx in range(25):
@@ -178,7 +181,7 @@ def test_no_per_run_deliverable_cap_upload_limit_preserved_and_delete_pending(tm
             recreated = json.loads(await publisher.ainvoke({"path": "summary.md"}))
             assert recreated["artifact_id"] != artifact_id
         finally:
-            await manager.aclose()
+            await ctx.require_sandbox_manager().aclose()
             await engine.dispose()
 
     asyncio.run(scenario())
@@ -253,9 +256,10 @@ def test_code_execution_workspace_changed_files_and_input_hydration(tmp_path: Pa
                 ]
             )
             manager = provider.manager(settings=settings)
-            globber = glob_workspace_files_tool(ctx, sandbox_manager=manager)
-            tool_fn = code_execution_tool(ctx, sandbox_manager=manager)
-            publisher = publish_workspace_file_tool(ctx, sandbox_manager=manager)
+            provider_ctx = replace(ctx, sandbox_manager=manager)
+            globber = glob_workspace_files_tool(provider_ctx)
+            tool_fn = code_execution_tool(provider_ctx)
+            publisher = publish_workspace_file_tool(provider_ctx)
 
             listed = json.loads(await globber.ainvoke({}))
             assert listed["files"] == []
@@ -278,6 +282,7 @@ def test_code_execution_workspace_changed_files_and_input_hydration(tmp_path: Pa
             assert res2["mounted_inputs"] == []
             assert await inst.list_input_files() == []
         finally:
+            await ctx.require_sandbox_manager().aclose()
             await engine.dispose()
 
     asyncio.run(scenario())

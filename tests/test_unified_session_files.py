@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 
@@ -82,9 +83,10 @@ def test_publish_workspace_file_text_and_binary_same_run_read(tmp_path: Path) ->
     async def scenario() -> None:
         engine, sessions, claimed, ctx, settings, _ = await _setup_active_run(tmp_path)
         manager = SandboxSessionManager(settings=settings)
+        run_ctx = replace(ctx, sandbox_manager=manager)
         try:
-            ws_writer = write_workspace_file_tool(ctx, sandbox_manager=manager)
-            publisher = publish_workspace_file_tool(ctx, sandbox_manager=manager)
+            ws_writer = write_workspace_file_tool(run_ctx)
+            publisher = publish_workspace_file_tool(run_ctx)
             lister = list_session_files_tool(ctx)
             reader = read_session_file_tool(ctx)
 
@@ -184,7 +186,7 @@ def test_code_execution_mounts_mcp_tool_result_and_handles_validation_error(tmp_
 
             provider = StaticCodeSandbox([_handler])
             manager = provider.manager(settings=settings)
-            tool_fn = code_execution_tool(ctx, sandbox_manager=manager)
+            tool_fn = code_execution_tool(replace(ctx, sandbox_manager=manager))
             result = json.loads(await tool_fn.ainvoke({"code": "print('ok')"}))
             assert any(item["artifact_id"] == mcp_art.id for item in result["mounted_inputs"])
             assert any(f.filename == "mcp_result.json" and f.content == mcp_payload for _, inps in provider.calls for f in inps)

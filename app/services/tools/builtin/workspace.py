@@ -28,7 +28,6 @@ from app.services.sandbox.grep_kernel import (
 )
 from app.services.sandbox.sessions import SandboxSessionManager
 from app.services.tools.builtin.session_files import has_workspace_file_access
-from app.services.tools.execution import resolve_tool_sandbox_manager
 from app.services.tools.registry import ToolCatalogEntry, ToolContext, ToolSourceContext, ToolSpec
 
 
@@ -126,13 +125,9 @@ def _format_numbered_lines(lines: list[str], start_line: int, end_line: int, *, 
     return "\n".join(rendered), actual_end
 
 
-def write_workspace_file_tool(
-    context: ToolContext,
-    *,
-    sandbox_manager: SandboxSessionManager | None = None,
-) -> BaseTool:
+def write_workspace_file_tool(context: ToolContext) -> BaseTool:
     settings = getattr(context, "settings", None) or AppSettings()
-    manager = resolve_tool_sandbox_manager(context, sandbox_manager)
+    manager = context.require_sandbox_manager()
 
     @tool(
         "write_workspace_file",
@@ -184,13 +179,9 @@ def write_workspace_file_tool(
     return write_workspace_file
 
 
-def edit_workspace_file_tool(
-    context: ToolContext,
-    *,
-    sandbox_manager: SandboxSessionManager | None = None,
-) -> BaseTool:
+def edit_workspace_file_tool(context: ToolContext) -> BaseTool:
     settings = getattr(context, "settings", None) or AppSettings()
-    manager = resolve_tool_sandbox_manager(context, sandbox_manager)
+    manager = context.require_sandbox_manager()
 
     @tool(
         "edit_workspace_file",
@@ -361,13 +352,9 @@ def edit_workspace_file_tool(
     return edit_workspace_file
 
 
-def read_workspace_file_tool(
-    context: ToolContext,
-    *,
-    sandbox_manager: SandboxSessionManager | None = None,
-) -> BaseTool:
+def read_workspace_file_tool(context: ToolContext) -> BaseTool:
     settings = getattr(context, "settings", None) or AppSettings()
-    manager = resolve_tool_sandbox_manager(context, sandbox_manager)
+    manager = context.require_sandbox_manager()
 
     @tool(
         "read_workspace_file",
@@ -486,13 +473,9 @@ def read_workspace_file_tool(
     return read_workspace_file
 
 
-def glob_workspace_files_tool(
-    context: ToolContext,
-    *,
-    sandbox_manager: SandboxSessionManager | None = None,
-) -> BaseTool:
+def glob_workspace_files_tool(context: ToolContext) -> BaseTool:
     settings = getattr(context, "settings", None) or AppSettings()
-    manager = resolve_tool_sandbox_manager(context, sandbox_manager)
+    manager = context.require_sandbox_manager()
 
     @tool(
         "glob_workspace_files",
@@ -567,13 +550,9 @@ def glob_workspace_files_tool(
     return glob_workspace_files
 
 
-def grep_workspace_files_tool(
-    context: ToolContext,
-    *,
-    sandbox_manager: SandboxSessionManager | None = None,
-) -> BaseTool:
+def grep_workspace_files_tool(context: ToolContext) -> BaseTool:
     settings = getattr(context, "settings", None) or AppSettings()
-    manager = resolve_tool_sandbox_manager(context, sandbox_manager)
+    manager = context.require_sandbox_manager()
 
     @tool(
         "grep_workspace_files",
@@ -617,13 +596,9 @@ def grep_workspace_files_tool(
     return grep_workspace_files
 
 
-def delete_workspace_file_tool(
-    context: ToolContext,
-    *,
-    sandbox_manager: SandboxSessionManager | None = None,
-) -> BaseTool:
+def delete_workspace_file_tool(context: ToolContext) -> BaseTool:
     settings = getattr(context, "settings", None) or AppSettings()
-    manager = resolve_tool_sandbox_manager(context, sandbox_manager)
+    manager = context.require_sandbox_manager()
 
     @tool(
         "delete_workspace_file",
@@ -657,13 +632,9 @@ def delete_workspace_file_tool(
     return delete_workspace_file
 
 
-def move_workspace_file_tool(
-    context: ToolContext,
-    *,
-    sandbox_manager: SandboxSessionManager | None = None,
-) -> BaseTool:
+def move_workspace_file_tool(context: ToolContext) -> BaseTool:
     settings = getattr(context, "settings", None) or AppSettings()
-    manager = resolve_tool_sandbox_manager(context, sandbox_manager)
+    manager = context.require_sandbox_manager()
 
     @tool(
         "move_workspace_file",
@@ -771,10 +742,7 @@ class WorkspaceToolSource:
         return (
             ToolSpec(
                 name=_WRITE_WORKSPACE_ENTRY.model_name,
-                factory=lambda tool_context: write_workspace_file_tool(
-                    tool_context,
-                    sandbox_manager=context.sandbox_manager,
-                ),
+                factory=write_workspace_file_tool,
                 enabled=lambda current: current.id == run.id,
                 requires_approval=False,
                 effect=ToolEffect.READ,
@@ -785,10 +753,7 @@ class WorkspaceToolSource:
             ),
             ToolSpec(
                 name=_EDIT_WORKSPACE_ENTRY.model_name,
-                factory=lambda tool_context: edit_workspace_file_tool(
-                    tool_context,
-                    sandbox_manager=context.sandbox_manager,
-                ),
+                factory=edit_workspace_file_tool,
                 enabled=lambda current: current.id == run.id,
                 requires_approval=False,
                 effect=ToolEffect.READ,
@@ -799,10 +764,7 @@ class WorkspaceToolSource:
             ),
             ToolSpec(
                 name=_READ_WORKSPACE_ENTRY.model_name,
-                factory=lambda tool_context: read_workspace_file_tool(
-                    tool_context,
-                    sandbox_manager=context.sandbox_manager,
-                ),
+                factory=read_workspace_file_tool,
                 enabled=lambda current: current.id == run.id,
                 requires_approval=False,
                 effect=ToolEffect.READ,
@@ -813,10 +775,7 @@ class WorkspaceToolSource:
             ),
             ToolSpec(
                 name=_GLOB_WORKSPACE_ENTRY.model_name,
-                factory=lambda tool_context: glob_workspace_files_tool(
-                    tool_context,
-                    sandbox_manager=context.sandbox_manager,
-                ),
+                factory=glob_workspace_files_tool,
                 enabled=lambda current: current.id == run.id,
                 requires_approval=False,
                 effect=ToolEffect.READ,
@@ -827,10 +786,7 @@ class WorkspaceToolSource:
             ),
             ToolSpec(
                 name=_GREP_WORKSPACE_ENTRY.model_name,
-                factory=lambda tool_context: grep_workspace_files_tool(
-                    tool_context,
-                    sandbox_manager=context.sandbox_manager,
-                ),
+                factory=grep_workspace_files_tool,
                 enabled=lambda current: current.id == run.id,
                 requires_approval=False,
                 effect=ToolEffect.READ,
@@ -841,10 +797,7 @@ class WorkspaceToolSource:
             ),
             ToolSpec(
                 name=_DELETE_WORKSPACE_ENTRY.model_name,
-                factory=lambda tool_context: delete_workspace_file_tool(
-                    tool_context,
-                    sandbox_manager=context.sandbox_manager,
-                ),
+                factory=delete_workspace_file_tool,
                 enabled=lambda current: current.id == run.id,
                 requires_approval=False,
                 effect=ToolEffect.READ,
@@ -855,10 +808,7 @@ class WorkspaceToolSource:
             ),
             ToolSpec(
                 name=_MOVE_WORKSPACE_ENTRY.model_name,
-                factory=lambda tool_context: move_workspace_file_tool(
-                    tool_context,
-                    sandbox_manager=context.sandbox_manager,
-                ),
+                factory=move_workspace_file_tool,
                 enabled=lambda current: current.id == run.id,
                 requires_approval=False,
                 effect=ToolEffect.READ,

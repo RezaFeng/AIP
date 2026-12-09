@@ -47,7 +47,7 @@ from app.services.runs.lifecycle import (
 )
 from app.services.tools.approval import allowed_session_tools, approval_preview, denied_tool_names
 from app.services.tools.call_runner import execute_governed_tool_call
-from app.services.tools.registry import ToolContext, ToolSpec, get_tool_spec, merge_deferred_tool_selection
+from app.services.tools.registry import ToolSpec, get_tool_spec, merge_deferred_tool_selection
 
 
 class TokenUsageUnavailableError(Exception):
@@ -208,10 +208,6 @@ class RunContext:
     budgets: RunBudgets = field(default_factory=lambda: RunBudgets(tool_timeout_seconds=120))
     authorization: RunAuthorizationSnapshot = field(default_factory=RunAuthorizationSnapshot)
     settings: AppSettings = field(default_factory=AppSettings)
-
-    def tool_context(self, sessions: async_sessionmaker[AsyncSession]) -> ToolContext:
-        assert self.owner_id is not None
-        return ToolContext(sessions, self.run_id, self.owner_id, self.lease_token, settings=self.settings)
 
 
 @asynccontextmanager

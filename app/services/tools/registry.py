@@ -16,6 +16,7 @@ from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
 from app.services.agents.access import can_access_run_agent
+from app.services.sandbox.sessions import SandboxSessionManager
 
 LEGACY_RESERVED_TOOL_NAMES = frozenset(
     {"ls", "read_file", "write_file", "edit_file", "glob", "grep", "execute", "task", "write_todos"}
@@ -92,12 +93,17 @@ class ToolContext:
     owner_id: int
     lease_token: str
     settings: AppSettings = field(default_factory=AppSettings)
-    sandbox_manager: Any = None
+    sandbox_manager: SandboxSessionManager | None = None
     active_call_id: str | None = None
     supports_vision: bool | None = None
 
     def with_call_id(self, call_id: str | None) -> "ToolContext":
         return replace(self, active_call_id=call_id)
+
+    def require_sandbox_manager(self) -> SandboxSessionManager:
+        if self.sandbox_manager is None:
+            raise RuntimeError("ToolContext 缺少 sandbox_manager 依赖注入")
+        return self.sandbox_manager
 
     async def check_active(
         self,
@@ -180,7 +186,7 @@ class ToolSourceContext:
     sessions: async_sessionmaker[AsyncSession]
     mcp_provider: Any = None
     model: ModelCatalog | None = None
-    sandbox_manager: Any = None
+    sandbox_manager: SandboxSessionManager | None = None
     settings: AppSettings = field(default_factory=AppSettings)
     run_tools: Sequence[Any] | None = None
     run_mcp_tools: Sequence[Any] | None = None
@@ -363,7 +369,7 @@ class ToolRegistry:
         sessions: async_sessionmaker[AsyncSession],
         *,
         settings: AppSettings | None = None,
-        sandbox_manager: Any = None,
+        sandbox_manager: SandboxSessionManager | None = None,
         model: ModelCatalog | None = None,
     ) -> tuple[list[BaseTool], dict[str, bool]]:
         selected = [spec for spec in self._specs.values() if spec.enabled(run)]

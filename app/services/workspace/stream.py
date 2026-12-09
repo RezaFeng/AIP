@@ -22,7 +22,7 @@ from app.services.runs.events import replay_events
 from app.services.runs.streaming.ag_ui import RunProjection, load_projection, replay_live_deltas_into_projection
 from app.services.runs.streaming.bus import LiveStreamSubscription, publish_channel, publish_stream_entry, run_stream_key
 from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError, get_event_seq
-from app.services.workspace.handoff import can_read_workspace_sources
+from app.services.workspace.access import can_read_workspace_sources
 
 
 def workspace_thread_channel(thread_id: str) -> str:

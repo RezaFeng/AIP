@@ -429,3 +429,23 @@ def test_foundation_service_domains_never_depend_upward() -> None:
             "app.services.skills",
         ),
     )
+    _assert_no_forbidden_imports(
+        services_dir / "artifacts",
+        (
+            "app.services.providers",
+            "app.services.sandbox",
+            "app.services.harness",
+            "app.services.worker",
+            "app.services.sessions",
+            "app.services.mcp",
+            "app.services.tools",
+            "app.services.skills",
+        ),
+    )
+    artifact_workspace_violations: list[str] = []
+    for path in sorted((services_dir / "artifacts").rglob("*.py")):
+        rel = path.relative_to(APP_ROOT.parent)
+        for lineno, module_name in _imported_modules(path):
+            if (module_name == "app.services.workspace" or module_name.startswith("app.services.workspace.")) and module_name != "app.services.workspace.access":
+                artifact_workspace_violations.append(f"{rel}:{lineno} -> {module_name}")
+    assert not artifact_workspace_violations, "artifacts 域仅允许依赖 workspace.access 叶子模块:\n" + "\n".join(artifact_workspace_violations)

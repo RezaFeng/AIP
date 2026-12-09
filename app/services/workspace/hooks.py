@@ -22,7 +22,8 @@ from app.services.runs.hooks import (
     register_run_state_listener,
 )
 from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError, cancel_queued_run, request_cancel
-from app.services.workspace.handoff import can_read_workspace_sources, workspace_answer, workspace_origin, workspace_run_visible
+from app.services.workspace.access import can_read_workspace_sources, workspace_origin, workspace_run_visible
+from app.services.workspace.handoff import workspace_answer
 from app.services.workspace.orchestrator import workspace_runs
 from app.services.workspace.stream import record_workspace_event
 from app.services.workspace.tool_sources import register_workspace_tool_sources

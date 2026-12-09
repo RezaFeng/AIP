@@ -34,7 +34,8 @@ from app.services.runs.interrupts import resolve_interrupt
 from app.services.sessions.submission import check_context_files, save_run_attachments, uploaded_artifacts
 from app.services.skills.package_runtime import snapshot_run_skills
 from app.services.workspace.continuation import ensure_workspace_retry_safe, is_workspace_continue, workspace_retry_input
-from app.services.workspace.handoff import workspace_history, workspace_origin, workspace_run_visible
+from app.services.workspace.access import workspace_origin, workspace_run_visible
+from app.services.workspace.handoff import workspace_history
 from app.services.workspace.hooks import register_workspace_run_hooks
 from app.services.workspace.orchestrator import (
     build_lead_orchestrator_prompt,

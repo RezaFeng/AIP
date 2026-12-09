@@ -19,7 +19,7 @@ from app.services.runs.lifecycle import TERMINAL_STATES, get_event_seqs
 from app.services.sessions.model_policy import effective_session_model, session_model_conflict, validate_session_model
 from app.services.sandbox.sessions import destroy_scope_sandbox
 from app.services.tools.approval import session_policy_output
-from app.services.workspace.handoff import workspace_run_visible
+from app.services.workspace.access import workspace_run_visible
 
 
 async def get_usable_agent(db: AsyncSession, agent_id: int, owner_id: int) -> AgentConfig:

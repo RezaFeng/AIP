@@ -374,10 +374,10 @@ def test_execute_python_mounts_inputs_stages_and_overwrites_pending_outputs(tmp_
             )
             app_settings = AppSettings(artifact=artifact_settings)
             manager = backend.manager(settings=app_settings)
-            ctx = ToolContext(sessions, claimed.id, 1, claimed.lease_token, settings=app_settings)
-            tool_fn = code_execution_tool(ctx, sandbox_manager=manager)
-            ws_writer = write_workspace_file_tool(ctx, sandbox_manager=manager)
-            publisher = publish_workspace_file_tool(ctx, sandbox_manager=manager)
+            ctx = ToolContext(sessions, claimed.id, 1, claimed.lease_token, settings=app_settings, sandbox_manager=manager)
+            tool_fn = code_execution_tool(ctx)
+            ws_writer = write_workspace_file_tool(ctx)
+            publisher = publish_workspace_file_tool(ctx)
 
             with pytest.raises(ToolException):
                 await tool_fn.coroutine(code="print(1)", input_artifact_ids=[other_art.id])

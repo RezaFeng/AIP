@@ -103,10 +103,9 @@ from app.services.tools.call_runner import ToolExecutionTimeoutError
 from app.services.tools.execution import ToolCapacityError
 from app.services.tools.failures import ToolExecutionError
 from app.services.tools.registry import RunSessionCloseAware, ToolResolver, ToolSpec
+from app.services.workspace.access import WorkspaceHandoffUnavailable, can_read_workspace_sources
 from app.services.workspace.handoff import (
     HANDOFF_ARTIFACT_GUIDANCE,
-    WorkspaceHandoffUnavailable,
-    can_read_workspace_sources,
     workspace_assignment_context,
     workspace_handoff_documents,
 )

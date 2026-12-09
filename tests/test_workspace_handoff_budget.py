@@ -134,8 +134,8 @@ def test_read_workspace_delivery_tool_paginates_and_enforces_scope_and_acl(tmp_p
             resolver = make_worker_tool_resolver(sessions)
             async with sessions() as db:
                 run = await db.get(AgentRun, r3)
-                tools, _ = await resolver(db, run)
-            by_name = {tool.name: tool for tool in tools}
+                resolved = await resolver(db, run)
+            by_name = {tool.name: tool for tool in resolved.tools}
             assert "read_workspace_delivery" in by_name
             reader = by_name["read_workspace_delivery"]
 

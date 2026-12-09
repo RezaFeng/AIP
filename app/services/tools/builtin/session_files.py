@@ -30,8 +30,7 @@ from app.services.artifacts.store import (
     stage_generated_artifact,
 )
 from app.services.sandbox.contract import validate_sandbox_relpath
-from app.services.sandbox.sessions import SandboxSessionManager
-from app.services.tools.execution import extract_tool_runtime, resolve_tool_sandbox_manager
+from app.services.tools.execution import extract_tool_runtime
 from app.services.tools.registry import (
     ToolCatalogEntry,
     ToolContext,
@@ -203,13 +202,9 @@ def read_session_file_tool(context: ToolContext) -> BaseTool:
     return read_session_file
 
 
-def publish_workspace_file_tool(
-    context: ToolContext,
-    *,
-    sandbox_manager: SandboxSessionManager | None = None,
-) -> BaseTool:
+def publish_workspace_file_tool(context: ToolContext) -> BaseTool:
     settings = getattr(context, "settings", None) or AppSettings()
-    manager = resolve_tool_sandbox_manager(context, sandbox_manager)
+    manager = context.require_sandbox_manager()
 
     @tool(
         "publish_workspace_file",
@@ -383,7 +378,7 @@ class SessionFileToolSource:
             ),
             ToolSpec(
                 name=_PUBLISH_WORKSPACE_FILE_ENTRY.model_name,
-                factory=lambda tool_context: publish_workspace_file_tool(tool_context, sandbox_manager=context.sandbox_manager),
+                factory=publish_workspace_file_tool,
                 enabled=lambda current: current.id == run.id,
                 requires_approval=False,
                 effect=ToolEffect.READ,

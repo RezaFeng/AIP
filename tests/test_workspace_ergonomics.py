@@ -250,9 +250,9 @@ async def _create_workspace_run_env(tmp_path: Path):
             agent_builtin_capabilities=(BuiltinCapability.CODE_EXECUTION.value,),
         )
         claimed = await claim_run(db, run.id)
-    ctx = ToolContext(sessions, claimed.id, 1, claimed.lease_token, settings=settings)
     backend = LocalBwrapBackend(settings.code_sandbox)
     manager = SandboxSessionManager(backend=backend, settings=settings)
+    ctx = ToolContext(sessions, claimed.id, 1, claimed.lease_token, settings=settings, sandbox_manager=manager)
     return engine, sessions, claimed, ctx, settings, manager
 
 
@@ -267,8 +267,8 @@ def test_read_workspace_file_line_numbers_truncation_empty_and_binary_guard(tmp_
     async def scenario() -> None:
         engine, sessions, claimed, ctx, settings, manager = await _create_workspace_run_env(tmp_path)
         try:
-            writer = write_workspace_file_tool(ctx, sandbox_manager=manager)
-            reader = read_workspace_file_tool(ctx, sandbox_manager=manager)
+            writer = write_workspace_file_tool(ctx)
+            reader = read_workspace_file_tool(ctx)
 
             w_res = json.loads(
                 await writer.ainvoke(
@@ -334,7 +334,7 @@ def test_edit_workspace_file_crlf_preservation_line_prefix_hint_and_preview(tmp_
             raw_crlf = "line1\r\nline2\r\ntarget = 1\r\nline4\r\nline5\r\n".encode("utf-8")
             await handle.instance.write_file("scripts/app.py", raw_crlf)
 
-            editor = edit_workspace_file_tool(ctx, sandbox_manager=manager)
+            editor = edit_workspace_file_tool(ctx)
 
             with pytest.raises(ToolException, match="行号前缀"):
                 await editor.coroutine(
@@ -379,9 +379,9 @@ def test_glob_and_grep_workspace_files_tools_including_mtime_order_and_skills(tm
     async def scenario() -> None:
         engine, sessions, claimed, ctx, settings, manager = await _create_workspace_run_env(tmp_path)
         try:
-            writer = write_workspace_file_tool(ctx, sandbox_manager=manager)
-            globber = glob_workspace_files_tool(ctx, sandbox_manager=manager)
-            grepper = grep_workspace_files_tool(ctx, sandbox_manager=manager)
+            writer = write_workspace_file_tool(ctx)
+            globber = glob_workspace_files_tool(ctx)
+            grepper = grep_workspace_files_tool(ctx)
 
             await writer.ainvoke({"path": "drafts/older.md", "content": "# 旧稿\n关键字：Alpha\n"})
             await writer.ainvoke({"path": "skills/demo/references/spec.md", "content": "# 规范\n公式：fn(a[0]) = 1\n"})
@@ -892,11 +892,11 @@ def test_workspace_tools_unified_readonly_input_access_and_write_rejection(tmp_p
             await handle.instance.write_input_file("spec.md", "# 规范\nSLA=99.9%\n第三行\n".encode("utf-8"))
             await handle.instance.write_input_file("data.csv", "col1,col2\n1,2\n".encode("utf-8"))
 
-            reader = read_workspace_file_tool(ctx, sandbox_manager=manager)
-            globber = glob_workspace_files_tool(ctx, sandbox_manager=manager)
-            grepper = grep_workspace_files_tool(ctx, sandbox_manager=manager)
-            writer = write_workspace_file_tool(ctx, sandbox_manager=manager)
-            editor = edit_workspace_file_tool(ctx, sandbox_manager=manager)
+            reader = read_workspace_file_tool(ctx)
+            globber = glob_workspace_files_tool(ctx)
+            grepper = grep_workspace_files_tool(ctx)
+            writer = write_workspace_file_tool(ctx)
+            editor = edit_workspace_file_tool(ctx)
 
             read_res = json.loads(await reader.ainvoke({"path": "/input/spec.md", "start_line": 1, "max_lines": 10}))
             assert read_res["path"] == "/input/spec.md"
@@ -1040,8 +1040,8 @@ def test_read_workspace_file_multimodal_vision_and_non_vision_rejection(tmp_path
             handle_txt = await manager.acquire_for_run(sessions, claimed_txt, settings)
             await handle_txt.instance.write_file("charts/plot.png", png_bytes)
 
-            ctx_vis = ToolContext(sessions, claimed_vis.id, 1, claimed_vis.lease_token, settings=settings)
-            reader_vis = read_workspace_file_tool(ctx_vis, sandbox_manager=manager)
+            ctx_vis = ToolContext(sessions, claimed_vis.id, 1, claimed_vis.lease_token, settings=settings, sandbox_manager=manager)
+            reader_vis = read_workspace_file_tool(ctx_vis)
 
             ws_blocks = await reader_vis.ainvoke({"path": "charts/plot.png"})
             assert isinstance(ws_blocks, list)
@@ -1075,8 +1075,8 @@ def test_read_workspace_file_multimodal_vision_and_non_vision_rejection(tmp_path
             with pytest.raises(ToolException, match="execute_python"):
                 await reader_vis.coroutine(path="charts/huge.png")
 
-            ctx_txt = ToolContext(sessions, claimed_txt.id, 1, claimed_txt.lease_token, settings=settings)
-            reader_txt = read_workspace_file_tool(ctx_txt, sandbox_manager=manager)
+            ctx_txt = ToolContext(sessions, claimed_txt.id, 1, claimed_txt.lease_token, settings=settings, sandbox_manager=manager)
+            reader_txt = read_workspace_file_tool(ctx_txt)
             with pytest.raises(ToolException) as no_vis_exc:
                 await reader_txt.coroutine(path="charts/plot.png")
             assert str(no_vis_exc.value) == "当前模型不支持视觉图片直接查看，请改用 execute_python（如 Pillow）检查图片尺寸或像素属性"
@@ -1086,16 +1086,16 @@ def test_read_workspace_file_multimodal_vision_and_non_vision_rejection(tmp_path
                 supports_vision: bool = False
 
             ctx_override_true = _VisionOverrideContext(
-                sessions, claimed_txt.id, 1, claimed_txt.lease_token, settings=settings, supports_vision=True
+                sessions, claimed_txt.id, 1, claimed_txt.lease_token, settings=settings, sandbox_manager=manager, supports_vision=True
             )
-            reader_override = read_workspace_file_tool(ctx_override_true, sandbox_manager=manager)
+            reader_override = read_workspace_file_tool(ctx_override_true)
             override_blocks = await reader_override.ainvoke({"path": "charts/plot.png"})
             assert isinstance(override_blocks, list) and override_blocks[1]["type"] == "image_url"
 
             ctx_override_false = _VisionOverrideContext(
-                sessions, claimed_vis.id, 1, claimed_vis.lease_token, settings=settings, supports_vision=False
+                sessions, claimed_vis.id, 1, claimed_vis.lease_token, settings=settings, sandbox_manager=manager, supports_vision=False
             )
-            reader_override_false = read_workspace_file_tool(ctx_override_false, sandbox_manager=manager)
+            reader_override_false = read_workspace_file_tool(ctx_override_false)
             with pytest.raises(ToolException, match="不支持视觉图片直接查看"):
                 await reader_override_false.coroutine(path="charts/plot.png")
         finally:
@@ -1120,7 +1120,7 @@ def test_edit_workspace_file_atomic_multi_edit_and_rollback_on_failure(tmp_path:
                 + "\r\ntag = 'OLD'\r\ntag = 'OLD'\r\nfooter = 'draft'\r\n"
             ).encode("utf-8")
             await handle.instance.write_file("src/multi.py", original)
-            editor = edit_workspace_file_tool(ctx, sandbox_manager=manager)
+            editor = edit_workspace_file_tool(ctx)
 
             with pytest.raises(ToolException, match="2"):
                 await editor.coroutine(
@@ -1205,9 +1205,9 @@ def test_delete_and_move_workspace_file_tools(tmp_path: Path) -> None:
     async def scenario() -> None:
         engine, sessions, claimed, ctx, settings, manager = await _create_workspace_run_env(tmp_path)
         try:
-            writer = write_workspace_file_tool(ctx, sandbox_manager=manager)
-            deleter = delete_workspace_file_tool(ctx, sandbox_manager=manager)
-            mover = move_workspace_file_tool(ctx, sandbox_manager=manager)
+            writer = write_workspace_file_tool(ctx)
+            deleter = delete_workspace_file_tool(ctx)
+            mover = move_workspace_file_tool(ctx)
 
             assert deleter.name == "delete_workspace_file"
             assert mover.name == "move_workspace_file"

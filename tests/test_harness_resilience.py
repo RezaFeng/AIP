@@ -142,6 +142,7 @@ def test_incomplete_multi_step_runs_heal_checkpoint_tape_and_preserve_tool_histo
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         async with engine.begin() as conn:
             await conn.run_sync(CustomBaseModel.metadata.create_all)
+        sandbox_manager = SandboxSessionManager(settings=settings)
         try:
             async with sessions.begin() as db:
                 db.add(Admin(id=1, username="tester", password="x", role="admin"))
@@ -149,7 +150,14 @@ def test_incomplete_multi_step_runs_heal_checkpoint_tape_and_preserve_tool_histo
                 db.add(AgentSession(id="s-tape", owner_id=1, agent_id=1, thread_id="t-tape", title="demo"))
 
             async def resolve_tools(_db, active_run: AgentRun):
-                ctx = ToolContext(sessions, active_run.id, active_run.owner_id, active_run.lease_token, settings=settings)
+                ctx = ToolContext(
+                    sessions,
+                    active_run.id,
+                    active_run.owner_id,
+                    active_run.lease_token,
+                    settings=settings,
+                    sandbox_manager=sandbox_manager,
+                )
                 w_ws = write_workspace_file_tool(ctx)
                 attach_tool_spec(
                     w_ws,
@@ -305,6 +313,7 @@ def test_incomplete_multi_step_runs_heal_checkpoint_tape_and_preserve_tool_histo
                 assert sess is not None
                 assert sess.committed_checkpoint_id == r4.checkpoint_id
         finally:
+            await sandbox_manager.aclose()
             await engine.dispose()
 
     asyncio.run(scenario())
@@ -475,9 +484,9 @@ def test_readonly_input_reconciliation_and_zero_deliverable_loopback(tmp_path: P
                 )
                 claimed = await claim_run(db, run.id)
 
-            ctx = ToolContext(sessions, claimed.id, 1, claimed.lease_token, settings=settings)
-            py_tool = code_execution_tool(ctx, sandbox_manager=manager)
-            pub_tool = publish_workspace_file_tool(ctx, sandbox_manager=manager)
+            ctx = ToolContext(sessions, claimed.id, 1, claimed.lease_token, settings=settings, sandbox_manager=manager)
+            py_tool = code_execution_tool(ctx)
+            pub_tool = publish_workspace_file_tool(ctx)
 
             res1 = json.loads(
                 await py_tool.ainvoke(
@@ -570,52 +579,50 @@ def test_edit_workspace_file_exact_match_and_uniqueness_guards(tmp_path: Path) -
                 )
                 claimed = await claim_run(db, run.id)
 
-            ctx = ToolContext(sessions, run.id, 1, claimed.lease_token, settings=settings)
+            ctx = ToolContext(sessions, run.id, 1, claimed.lease_token, settings=settings, sandbox_manager=manager)
+            w_tool = write_workspace_file_tool(ctx)
+            e_tool = edit_workspace_file_tool(ctx)
+            r_tool = read_workspace_file_tool(ctx)
 
-            for mgr in (manager, None):
-                w_tool = write_workspace_file_tool(ctx, sandbox_manager=mgr)
-                e_tool = edit_workspace_file_tool(ctx, sandbox_manager=mgr)
-                r_tool = read_workspace_file_tool(ctx, sandbox_manager=mgr)
+            await w_tool.ainvoke(
+                {"path": "drafts/script.py", "content": "out = '/tmp/a'\nx = 1\nx = 1\n", "append": False}
+            )
+            res_one = json.loads(
+                await e_tool.ainvoke(
+                    {
+                        "path": "drafts/script.py",
+                        "old_text": "out = '/tmp/a'",
+                        "new_text": "out = '/workspace/final.docx'",
+                    }
+                )
+            )
+            assert res_one["replacements"] == 1
+            read_after = json.loads(await r_tool.ainvoke({"path": "drafts/script.py"}))
+            assert "out = '/workspace/final.docx'" in read_after["content"]
 
-                await w_tool.ainvoke(
-                    {"path": "drafts/script.py", "content": "out = '/tmp/a'\nx = 1\nx = 1\n", "append": False}
-                )
-                res_one = json.loads(
-                    await e_tool.ainvoke(
-                        {
-                            "path": "drafts/script.py",
-                            "old_text": "out = '/tmp/a'",
-                            "new_text": "out = '/workspace/final.docx'",
-                        }
-                    )
-                )
-                assert res_one["replacements"] == 1
-                read_after = json.loads(await r_tool.ainvoke({"path": "drafts/script.py"}))
-                assert "out = '/workspace/final.docx'" in read_after["content"]
+            err_missing = await e_tool.ainvoke(
+                {"path": "drafts/script.py", "old_text": "not_found_text", "new_text": "z"}
+            )
+            assert "未在文件中找到匹配" in str(err_missing)
 
-                err_missing = await e_tool.ainvoke(
-                    {"path": "drafts/script.py", "old_text": "not_found_text", "new_text": "z"}
-                )
-                assert "未在文件中找到匹配" in str(err_missing)
+            err_ambig = await e_tool.ainvoke(
+                {"path": "drafts/script.py", "old_text": "x = 1", "new_text": "x = 2"}
+            )
+            assert "2" in str(err_ambig)
 
-                err_ambig = await e_tool.ainvoke(
-                    {"path": "drafts/script.py", "old_text": "x = 1", "new_text": "x = 2"}
+            res_all = json.loads(
+                await e_tool.ainvoke(
+                    {
+                        "path": "drafts/script.py",
+                        "old_text": "x = 1",
+                        "new_text": "x = 2",
+                        "replace_all": True,
+                    }
                 )
-                assert "2" in str(err_ambig)
-
-                res_all = json.loads(
-                    await e_tool.ainvoke(
-                        {
-                            "path": "drafts/script.py",
-                            "old_text": "x = 1",
-                            "new_text": "x = 2",
-                            "replace_all": True,
-                        }
-                    )
-                )
-                assert res_all["replacements"] == 2
-                read_final = json.loads(await r_tool.ainvoke({"path": "drafts/script.py"}))
-                assert read_final["content"].count("x = 2") == 2
+            )
+            assert res_all["replacements"] == 2
+            read_final = json.loads(await r_tool.ainvoke({"path": "drafts/script.py"}))
+            assert read_final["content"].count("x = 2") == 2
         finally:
             await manager.aclose()
             await engine.dispose()
@@ -633,6 +640,7 @@ def test_streamed_run_delivery_message_id_matches_public_history_and_exposes_art
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         async with engine.begin() as conn:
             await conn.run_sync(CustomBaseModel.metadata.create_all)
+        sandbox_manager = SandboxSessionManager(settings=settings)
         try:
             async with sessions.begin() as db:
                 db.add(Admin(id=1, username="tester", password="x", role="admin"))
@@ -652,7 +660,14 @@ def test_streamed_run_delivery_message_id_matches_public_history_and_exposes_art
                 )
 
             async def resolve_tools(_db, active_run: AgentRun):
-                ctx = ToolContext(sessions, active_run.id, active_run.owner_id, active_run.lease_token, settings=settings)
+                ctx = ToolContext(
+                    sessions,
+                    active_run.id,
+                    active_run.owner_id,
+                    active_run.lease_token,
+                    settings=settings,
+                    sandbox_manager=sandbox_manager,
+                )
                 w_ws = write_workspace_file_tool(ctx)
                 attach_tool_spec(
                     w_ws,
@@ -726,6 +741,7 @@ def test_streamed_run_delivery_message_id_matches_public_history_and_exposes_art
             assert matched["artifacts"][0]["filename"] == "report.md"
             assert matched["artifacts"][0]["available"] is True
         finally:
+            await sandbox_manager.aclose()
             await engine.dispose()
 
     asyncio.run(scenario())
@@ -948,6 +964,7 @@ def test_mid_stream_multi_beat_error_heals_only_uncommitted_beat_and_consecutive
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         async with engine.begin() as conn:
             await conn.run_sync(CustomBaseModel.metadata.create_all)
+        sandbox_manager = SandboxSessionManager(settings=settings)
         try:
             async with sessions.begin() as db:
                 db.add(Admin(id=1, username="tester", password="x", role="admin"))
@@ -955,7 +972,14 @@ def test_mid_stream_multi_beat_error_heals_only_uncommitted_beat_and_consecutive
                 db.add(AgentSession(id="s-multi", owner_id=1, agent_id=1, thread_id="t-multi", title="multi"))
 
             async def resolve_tools(_db, active_run: AgentRun):
-                ctx = ToolContext(sessions, active_run.id, active_run.owner_id, active_run.lease_token, settings=settings)
+                ctx = ToolContext(
+                    sessions,
+                    active_run.id,
+                    active_run.owner_id,
+                    active_run.lease_token,
+                    settings=settings,
+                    sandbox_manager=sandbox_manager,
+                )
                 w_ws = write_workspace_file_tool(ctx)
                 attach_tool_spec(
                     w_ws,
@@ -1054,6 +1078,7 @@ def test_mid_stream_multi_beat_error_heals_only_uncommitted_beat_and_consecutive
             human_texts = [str(m.content) for m in seen if isinstance(m, HumanMessage)]
             assert human_texts == ["请帮我核对并总结配置项", "继续", "继续"]
         finally:
+            await sandbox_manager.aclose()
             await engine.dispose()
 
     asyncio.run(scenario())

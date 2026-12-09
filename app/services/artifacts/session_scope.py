@@ -26,7 +26,7 @@ from app.services.artifacts.store import (
     can_access_result_source,
     storage_path,
 )
-from app.services.workspace.handoff import (
+from app.services.workspace.access import (
     WorkspaceHandoffUnavailable,
     can_read_workspace_sources,
     workspace_predecessors,

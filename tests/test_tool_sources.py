@@ -418,8 +418,11 @@ def test_all_builtin_tools_have_rich_ssot_schemas_and_zero_builtin_prompt_fragme
                 ):
                     specs.extend(await source.specs(db, run_obj, context=src_ctx))
 
+            from app.services.sandbox.sessions import SandboxSessionManager
+
             assert all(spec.prompt_fragment is None for spec in specs)
-            tool_ctx = ToolContext(sessions, "ssot-check-run", 1, "lease-ssot")
+            sandbox_manager = SandboxSessionManager()
+            tool_ctx = ToolContext(sessions, "ssot-check-run", 1, "lease-ssot", sandbox_manager=sandbox_manager)
             built_tools: list[BaseTool] = [spec.factory(tool_ctx) for spec in specs]
             built_tools.extend(
                 [

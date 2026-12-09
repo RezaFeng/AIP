@@ -31,7 +31,6 @@ from app.services.tools.builtin.workspace import (
 from app.services.tools.builtin.code_execution import bash_execution_tool
 from app.services.sandbox.bwrap import LocalBwrapBackend
 from app.services.tools.builtin.code_execution import code_execution_tool
-from app.services.tools.execution import resolve_tool_sandbox_manager
 from app.services.tools.registry import ToolContext
 from app.services.sandbox.resources import RESOURCE_MARKER, prune_tool_resources
 from app.services.sandbox.contract import (
@@ -248,11 +247,11 @@ def test_conversation_sandbox_cross_turn_reuse_bash_and_hibernation_restore(tmp_
         manager = SandboxSessionManager(backend=backend, settings=settings)
         try:
             run1 = await _new_claimed_run(sessions, "s-conv", "turn 1")
-            ctx1 = ToolContext(sessions, run1.id, 1, run1.lease_token, settings=settings)
-            ws_write = write_workspace_file_tool(ctx1, sandbox_manager=manager)
-            py_tool = code_execution_tool(ctx1, sandbox_manager=manager)
-            bash_tool = bash_execution_tool(ctx1, sandbox_manager=manager)
-            pub_tool1 = publish_workspace_file_tool(ctx1, sandbox_manager=manager)
+            ctx1 = ToolContext(sessions, run1.id, 1, run1.lease_token, settings=settings, sandbox_manager=manager)
+            ws_write = write_workspace_file_tool(ctx1)
+            py_tool = code_execution_tool(ctx1)
+            bash_tool = bash_execution_tool(ctx1)
+            pub_tool1 = publish_workspace_file_tool(ctx1)
 
             w_res = json.loads(await ws_write.ainvoke({"path": "drafts/outline.md", "content": "# 大纲\n第一编\n"}))
             assert w_res["path"] == "drafts/outline.md"
@@ -289,9 +288,9 @@ def test_conversation_sandbox_cross_turn_reuse_bash_and_hibernation_restore(tmp_
             assert not backend.instances["sbx-1"].destroyed
 
             run2 = await _new_claimed_run(sessions, "s-conv", "turn 2")
-            ctx2 = ToolContext(sessions, run2.id, 1, run2.lease_token, settings=settings)
-            py_tool2 = code_execution_tool(ctx2, sandbox_manager=manager)
-            pub_tool2 = publish_workspace_file_tool(ctx2, sandbox_manager=manager)
+            ctx2 = ToolContext(sessions, run2.id, 1, run2.lease_token, settings=settings, sandbox_manager=manager)
+            py_tool2 = code_execution_tool(ctx2)
+            pub_tool2 = publish_workspace_file_tool(ctx2)
             py2 = json.loads(
                 await py_tool2.ainvoke(
                     {"code": "print(shared_counter, read_ws('notes/bash.txt'))\nwrite_ws('turn2.txt', 'turn2-ok')"}
@@ -330,10 +329,10 @@ def test_conversation_sandbox_cross_turn_reuse_bash_and_hibernation_restore(tmp_
                 assert (art_dir / lease.snapshot_storage_key).is_file()
 
             run3 = await _new_claimed_run(sessions, "s-conv", "turn 3 after hibernation")
-            ctx3 = ToolContext(sessions, run3.id, 1, run3.lease_token, settings=settings)
-            ws_read3 = read_workspace_file_tool(ctx3, sandbox_manager=manager)
-            ws_glob3 = glob_workspace_files_tool(ctx3, sandbox_manager=manager)
-            bash_tool3 = bash_execution_tool(ctx3, sandbox_manager=manager)
+            ctx3 = ToolContext(sessions, run3.id, 1, run3.lease_token, settings=settings, sandbox_manager=manager)
+            ws_read3 = read_workspace_file_tool(ctx3)
+            ws_glob3 = glob_workspace_files_tool(ctx3)
+            bash_tool3 = bash_execution_tool(ctx3)
 
             read_back = json.loads(await ws_read3.ainvoke({"path": "drafts/outline.md"}))
             assert read_back["content"] == "   1\t# 大纲\n   2\t第一编"
@@ -570,9 +569,8 @@ def test_sandbox_manager_caches_run_handle_and_throttles_renew(tmp_path: Path) -
     asyncio.run(scenario())
 
 
-def test_resolve_tool_sandbox_manager_precedence_and_fallback_cache() -> None:
+def test_tool_context_require_sandbox_manager_ssot_and_fail_fast() -> None:
     dummy_sessions = object()
-    explicit_mgr = SandboxSessionManager(backend=_InMemorySandboxBackend())
     injected_mgr = SandboxSessionManager(backend=_InMemorySandboxBackend())
     ctx_with_injected = ToolContext(
         sessions=dummy_sessions,
@@ -581,18 +579,17 @@ def test_resolve_tool_sandbox_manager_precedence_and_fallback_cache() -> None:
         lease_token="tok-1",
         sandbox_manager=injected_mgr,
     )
-    assert resolve_tool_sandbox_manager(ctx_with_injected, explicit_mgr) is explicit_mgr
-    assert resolve_tool_sandbox_manager(ctx_with_injected) is injected_mgr
+    assert ctx_with_injected.require_sandbox_manager() is injected_mgr
+    assert ctx_with_injected.with_call_id("call-1").require_sandbox_manager() is injected_mgr
 
-    ctx_fallback = ToolContext(
+    ctx_missing = ToolContext(
         sessions=dummy_sessions,
         run_id="r-2",
         owner_id=1,
         lease_token="tok-2",
         settings=AppSettings(code_sandbox=CodeSandboxSettings(backend="bwrap")),
     )
-    first = resolve_tool_sandbox_manager(ctx_fallback)
-    second = resolve_tool_sandbox_manager(ctx_fallback)
-    assert isinstance(first, SandboxSessionManager)
-    assert first is second
-    assert isinstance(first.backend, LocalBwrapBackend)
+    with pytest.raises(RuntimeError):
+        ctx_missing.require_sandbox_manager()
+    with pytest.raises(RuntimeError):
+        write_workspace_file_tool(ctx_missing)

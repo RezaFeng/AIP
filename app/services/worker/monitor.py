@@ -12,7 +12,7 @@ from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunEvent, RunWorkerHeartbeat
 from app.services.agents.access import can_access_run_agent
 from app.services.runs.lifecycle import LeaseMonitorError, RunConflictError, heartbeat_run, request_cancel
-from app.services.workspace.handoff import can_read_workspace_sources
+from app.services.workspace.access import can_read_workspace_sources
 
 
 WORKER_STALE_SECONDS = 20
