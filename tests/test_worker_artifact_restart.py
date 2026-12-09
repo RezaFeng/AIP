@@ -18,7 +18,8 @@ from app.models.auth import Admin
 from app.models.artifact import Artifact
 from app.models.base import Base
 from app.services.artifacts.message_attachments import load_message_artifacts
-from app.services.runs.lifecycle import claim_run, complete_run, create_run, get_owned_messages, replay_events
+from app.services.runs.lifecycle import claim_run, complete_run, create_run, get_owned_messages
+from app.services.runs.events import replay_events
 
 
 def test_worker_restart_publishes_pending_answer_once(tmp_path: Path) -> None:

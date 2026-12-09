@@ -1,18 +1,21 @@
 import json
+from datetime import datetime
+from uuid import NAMESPACE_URL, uuid5
+
 from ag_ui.core import Event, Message
-from datetime import datetime, timedelta, timezone
 from pydantic import TypeAdapter
 from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from uuid import NAMESPACE_URL, uuid5
 
-from app.core.enums.run import RunCallFailure, RunCallKind, RunEventType, RunState
-from app.models.run import AgentRun, AgentRunEvent, AgentRunPublicHistory
+from app.core.enums.common import MessageRole
+from app.core.enums.run import InterruptKind, RunCallFailure, RunCallKind, RunEventType, RunState
+from app.models.base import shanghai_datetime
+from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, AgentRunPublicHistory
 from app.schemas.task_list import TASK_LIST_TOOL_NAME, reconcile_task_list_for_terminal_state
 from app.services.providers.model_availability import MODEL_AVAILABILITY_MESSAGES
-from app.services.runs.hooks import register_delivery_message_id_resolver, register_run_state_listener
-from app.services.runs.interrupts import project_interrupt_event
+from app.services.runs.events import resolve_public_call_identity
+from app.services.runs.hooks import register_run_state_listener
 from app.services.runs.lifecycle import TERMINAL_STATES, get_event_seq
 from app.services.runs.streaming.bus import read_uncommitted_live_deltas
 from app.services.tools.failures import call_failure_message
@@ -21,6 +24,42 @@ from app.services.tools.failures import call_failure_message
 EVENT_ADAPTER = TypeAdapter(Event)
 MESSAGE_ADAPTER = TypeAdapter(Message)
 PUBLIC_HISTORY_PROJECTION_VERSION = 3
+
+
+def project_interrupt_event(interrupt_id: str, details: dict) -> dict:
+    kind = InterruptKind(details.get("kind", InterruptKind.TOOL_APPROVAL.value))
+    if kind == InterruptKind.USER_QUESTION:
+        question = details.get("question")
+        return {
+            "id": interrupt_id,
+            "reason": InterruptKind.USER_QUESTION.value,
+            "message": (question or {}).get("question") or "请回答以下问题以继续",
+            "metadata": {
+                "kind": InterruptKind.USER_QUESTION.value,
+                "question": question,
+                "expiresAt": details.get("expires_at"),
+            },
+        }
+    if kind == InterruptKind.DELEGATION:
+        return {
+            "id": interrupt_id,
+            "reason": InterruptKind.DELEGATION.value,
+            "message": "正在等待协作成员完成交付",
+            "metadata": {
+                "kind": InterruptKind.DELEGATION.value,
+                "childRunIds": details.get("child_run_ids", []),
+            },
+        }
+    return {
+        "id": interrupt_id,
+        "reason": InterruptKind.TOOL_APPROVAL.value,
+        "message": "工具调用需要你的确认",
+        "metadata": {
+            "kind": InterruptKind.TOOL_APPROVAL.value,
+            "actions": details.get("actions", []),
+            "expiresAt": details.get("expires_at"),
+        },
+    }
 
 
 def _slice_delta_chunks(content: str, details: dict) -> list[str]:
@@ -120,15 +159,18 @@ class RunProjection:
         display_name: str | None = None,
         task_id: str | None = None,
     ) -> None:
-        kind = "skill" if name.startswith("skill:") else "mcp" if "mcp" in name else "tool"
+        inferred_kind, inferred_name = resolve_public_call_identity(
+            name,
+            {"call_kind": call_kind, "display_name": display_name},
+        )
         previous = self.tools.get(call_id, {})
-        kind = call_kind or previous.get("kind") or kind
-        name = display_name or previous.get("name") or name
+        kind = call_kind or previous.get("kind") or inferred_kind.value
+        resolved_name = display_name or previous.get("name") or (name if name.startswith("skill:") else inferred_name)
         resolved_task_id = task_id or previous.get("taskId")
         content = {
             "version": 1,
             "toolCallId": call_id,
-            "name": name,
+            "name": resolved_name,
             "kind": kind,
             "status": status,
             "startedAt": previous.get("startedAt", self.timestamp),
@@ -236,7 +278,8 @@ class RunProjection:
     def feed(self, source: AgentRunEvent, *, skip_chunks: int = 0) -> list[dict]:
         self.output = []
         self.source_sequence = source.sequence
-        self.timestamp = int(source.create_time.replace(tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000)
+        localized = shanghai_datetime(source.create_time)
+        self.timestamp = int(localized.timestamp() * 1000) if localized is not None else 0
         details = source.details or {}
         kind = source.event_type
         if kind == RunEventType.STATE:
@@ -523,16 +566,17 @@ async def cache_terminal_run_public_history(db: AsyncSession, run: AgentRun, sta
     if state not in TERMINAL_STATES:
         return
     event_seq = await get_event_seq(db, run.id)
-    _, frames = await load_projection(db, run, through=event_seq)
+    projection, frames = await load_projection(db, run, through=event_seq)
+    if state == RunState.COMPLETED:
+        final_message = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.ASSISTANT))
+        if final_message is not None:
+            final_message.ag_ui_message_id = projection.last_text_id or projection.identity("final-answer")
     messages = projection_messages(frames)
     await cache_public_history_messages(db, run, event_seq, messages)
 
 
-async def resolve_ag_ui_delivery_message_id(db: AsyncSession, run: AgentRun, final_text: str | None) -> str | None:
-    projection, _ = await load_projection(db, run)
-    return projection.last_text_id if final_text and final_text == projection.last_text else projection.identity("final-answer")
-
-
 def register_ag_ui_delivery_hook() -> None:
-    register_delivery_message_id_resolver(resolve_ag_ui_delivery_message_id)
     register_run_state_listener("ag_ui_public_history_cache", cache_terminal_run_public_history)
+
+
+register_ag_ui_delivery_hook()

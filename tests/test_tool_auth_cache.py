@@ -30,7 +30,7 @@ from app.services.mcp.agent_binding import mcp_model_tool_name
 from app.services.runs.lifecycle import claim_run, create_run
 from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.tools.call_runner import execute_governed_tool_call
-from app.services.runs.approval import allowed_session_tools, is_session_mcp_tool_allowed
+from app.services.tools.session_grants import allowed_session_tools, is_session_mcp_tool_allowed
 from app.services.tools.registry import get_tool_spec
 
 

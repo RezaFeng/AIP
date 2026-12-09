@@ -25,9 +25,9 @@ from app.services.mcp.auth import assemble_headers
 from app.services.mcp.policy import script_tool_callability
 from app.services.mcp.provider import McpToolProvider
 from app.services.mcp.results import deliver_mcp_result, redact_result
-from app.services.runs.approval import is_session_mcp_tool_allowed
-from app.services.runs.lifecycle import append_running_event
+from app.services.runs.events import append_running_event
 from app.services.runs.streaming.bus import notify_run_event
+from app.services.tools.session_grants import is_session_mcp_tool_allowed
 from app.services.skills.package_runtime import (
     managed_script_resources,
     run_skill_script_resources,

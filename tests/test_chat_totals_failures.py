@@ -31,9 +31,10 @@ from app.services.tools.failures import (
 )
 from app.services.runs.queries import load_run_calls
 from app.services.tools.call_runner import ToolExecutionTimeoutError, execute_governed_tool_call
-from app.services.runs.lifecycle import append_tool_event, claim_run, create_run
-import app.services.runs.queries as run_presentation
-from app.services.runs.queries import load_session_metrics
+from app.services.runs.events import append_tool_event
+from app.services.runs.lifecycle import claim_run, create_run
+import app.services.sessions.lifecycle as session_lifecycle
+from app.services.sessions.lifecycle import load_session_metrics
 from app.services.tools.sandbox.script_runner import SandboxConfigurationError
 from app.services.tools.execution import ToolArgumentsError
 from app.services.tools.registry import ToolSpec
@@ -203,7 +204,7 @@ def test_entire_session_metrics_include_all_rounds(tmp_path: Path, monkeypatch) 
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'totals.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         now = shanghai_now().replace(microsecond=0)
-        monkeypatch.setattr(run_presentation, "shanghai_now", lambda: now)
+        monkeypatch.setattr(session_lifecycle, "shanghai_now", lambda: now)
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)

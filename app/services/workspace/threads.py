@@ -28,7 +28,7 @@ from app.models.workspace import WorkspaceDispatch, WorkspaceThread
 from app.services.sessions.history import protocol_conflict
 from app.services.agents.access import can_use_agent
 from app.services.auth.identity import audit
-from app.services.runs.streaming.bus import notify_run_event, notify_workspace_event
+from app.services.runs.streaming.bus import notify_run_event
 from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError, create_run, get_event_seq, request_cancel
 from app.services.runs.interrupts import resolve_interrupt
 from app.services.sessions.submission import check_context_files, save_run_attachments, uploaded_artifacts
@@ -51,7 +51,7 @@ from app.services.workspace.projection import (
     workspace_continuation_state,
     workspace_thread_snapshot_page,
 )
-from app.services.workspace.stream import record_workspace_event
+from app.services.workspace.stream import notify_workspace_event, record_workspace_event
 
 register_workspace_run_hooks()
 

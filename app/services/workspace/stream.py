@@ -18,10 +18,28 @@ from app.models.session import AgentSession
 from app.models.workspace import WorkspaceDispatch, WorkspaceThread, WorkspaceThreadEvent
 from app.schemas.run import RunOut
 from app.services.agents.access import can_access_run_agent
+from app.services.runs.events import replay_events
 from app.services.runs.streaming.ag_ui import RunProjection, load_projection, replay_live_deltas_into_projection
-from app.services.runs.streaming.bus import LiveStreamSubscription, run_stream_key, workspace_stream_key
-from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError, get_event_seq, replay_events
+from app.services.runs.streaming.bus import LiveStreamSubscription, publish_channel, publish_stream_entry, run_stream_key
+from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError, get_event_seq
 from app.services.workspace.handoff import can_read_workspace_sources
+
+
+def workspace_thread_channel(thread_id: str) -> str:
+    return f"yp:ws:events:{thread_id}"
+
+
+def workspace_stream_key(thread_id: str) -> str:
+    return f"yp:ws:stream:{thread_id}"
+
+
+async def notify_workspace_event(thread_id: str, sequence: int | None = None, *, redis_enabled: bool = False) -> None:
+    await publish_stream_entry(
+        workspace_stream_key(thread_id),
+        {"kind": "ws", "sequence": int(sequence or 0)},
+        redis_enabled=redis_enabled,
+    )
+    await publish_channel(workspace_thread_channel(thread_id), sequence, redis_enabled=redis_enabled)
 
 
 @dataclass(slots=True)

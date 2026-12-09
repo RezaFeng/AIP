@@ -30,18 +30,8 @@ from app.models.base import Base
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.services.runs.streaming.ag_ui import RunProjection, load_projection
-from app.services.runs.lifecycle import (
-    append_model_boundary,
-    append_reasoning_delta,
-    append_text_delta,
-    append_tool_event,
-    claim_run,
-    complete_run,
-    create_interrupt_request,
-    create_run,
-    fail_run,
-    resume_interrupted_run,
-)
+from app.services.runs.events import append_model_boundary, append_reasoning_delta, append_text_delta, append_tool_event
+from app.services.runs.lifecycle import claim_run, complete_run, create_interrupt_request, create_run, fail_run, resume_interrupted_run
 from app.core.enums.run import InterruptKind
 from app.services.runs.interrupts import persist_interrupt, resolve_interrupt
 

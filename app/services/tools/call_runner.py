@@ -21,8 +21,9 @@ from app.models.run import AgentRun, AgentRunEvent
 from app.models.tool import ToolInvocation
 from app.services.agents.access import can_access_run_agent
 from app.services.mcp.results import redact_result
-from app.services.runs.approval import denied_in_run
-from app.services.runs.lifecycle import RunConflictError, append_tool_event, reserve_tool_call
+from app.services.runs.events import append_tool_event
+from app.services.runs.interrupts import denied_in_run
+from app.services.runs.lifecycle import RunConflictError, reserve_tool_call
 from app.services.runs.streaming.bus import notify_run_event
 from app.services.tools.execution import (
     TOOL_RUNTIME_CONFIG_KEY,

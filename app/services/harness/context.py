@@ -37,7 +37,7 @@ from app.services.harness.prompts import (
 )
 from app.services.providers.invocation import ModelRetryWindowExpired, invoke_with_provider_retry, reported_model_usage
 from app.services.providers.model_adapter import classify_model_failure, is_model_context_overflow
-from app.services.runs.approval import denied_tool_names
+from app.services.runs.interrupts import denied_tool_names
 from app.services.runs.lifecycle import ModelCallBudgetExceeded, RunConflictError, TokenBudgetExceeded, get_event_seq
 from app.services.tools.registry import ToolSpec, selected_deferred_tools
 

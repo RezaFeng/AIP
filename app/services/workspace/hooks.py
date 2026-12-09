@@ -16,12 +16,13 @@ from app.models.session import AgentSession
 from app.models.workspace import WorkspaceDispatch
 from app.services.runs.hooks import (
     register_interrupt_persisted_listener,
+    register_run_access_guard,
     register_run_claim_guard,
     register_run_dispatch_filter,
     register_run_state_listener,
 )
 from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError, cancel_queued_run, request_cancel
-from app.services.workspace.handoff import workspace_answer, workspace_origin, workspace_run_visible
+from app.services.workspace.handoff import can_read_workspace_sources, workspace_answer, workspace_origin, workspace_run_visible
 from app.services.workspace.orchestrator import workspace_runs
 from app.services.workspace.stream import record_workspace_event
 
@@ -297,8 +298,13 @@ def workspace_dispatch_blocked_predicate() -> ColumnElement[bool]:
     )
 
 
+async def guard_workspace_read_access(db: AsyncSession, run: AgentRun, _actor_id: int) -> bool:
+    return await can_read_workspace_sources(db, run)
+
+
 def register_workspace_run_hooks() -> None:
     register_run_claim_guard(WORKSPACE_HOOK_NAME, guard_workspace_claim_slot)
     register_run_state_listener(WORKSPACE_HOOK_NAME, on_workspace_run_state_changed)
     register_run_dispatch_filter(WORKSPACE_HOOK_NAME, workspace_dispatch_blocked_predicate)
     register_interrupt_persisted_listener(WORKSPACE_HOOK_NAME, on_workspace_interrupt_persisted)
+    register_run_access_guard(WORKSPACE_HOOK_NAME, guard_workspace_read_access)

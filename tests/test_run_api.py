@@ -15,7 +15,8 @@ from app.core.config import get_config
 from app.core.security import STREAM_COOKIE_NAME
 from app.main import app
 from app.models.auth import Admin
-from app.services.runs.lifecycle import append_text_delta, claim_run, complete_run, create_run
+from app.services.runs.events import append_text_delta
+from app.services.runs.lifecycle import claim_run, complete_run, create_run
 from tests.test_ag_ui import environment, sse_events
 
 

@@ -22,17 +22,8 @@ from app.models.run import AgentRun
 from app.models.run import AgentRunEvent
 from app.models.base import Base, shanghai_datetime, shanghai_now
 from app.services.runs.queries import ACTIVE_EVENT_LIMIT, read_run_diagnostics
-from app.services.runs.lifecycle import (
-    acknowledge_cancel,
-    append_model_attempt,
-    append_tool_event,
-    claim_run,
-    create_run,
-    expire_queued_runs,
-    get_event_seq,
-    request_cancel,
-    resume_interrupted_run,
-)
+from app.services.runs.lifecycle import acknowledge_cancel, claim_run, create_run, expire_queued_runs, get_event_seq, request_cancel, resume_interrupted_run
+from app.services.runs.events import append_model_attempt, append_tool_event
 from app.core.enums.run import InterruptKind
 from app.services.runs.interrupts import persist_interrupt, resolve_interrupt
 from app.services.worker.monitor import inspect_worker_status, register_worker

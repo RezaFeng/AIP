@@ -35,7 +35,8 @@ from app.models.artifact import Artifact
 from app.models.run import AgentRun
 from app.models.base import Base, shanghai_now
 from app.services.artifacts.store import ArtifactValidationError, prune_artifacts, publish_generated_artifact
-from app.services.runs.lifecycle import claim_run, complete_run, create_run, replay_events
+from app.services.runs.lifecycle import claim_run, complete_run, create_run
+from app.services.runs.events import replay_events
 
 
 def office_bytes(kind: str) -> bytes:

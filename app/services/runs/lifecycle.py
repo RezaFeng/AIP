@@ -1,13 +1,11 @@
-import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
-from langchain_core.messages import AIMessage
-from sqlalchemy import or_, select, update
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from types import EllipsisType
 from uuid import uuid4
+
+from sqlalchemy import or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.enums.common import MessageRole
@@ -16,25 +14,21 @@ from app.core.enums.run import (
     InterruptKind,
     InterruptState,
     RunCallFailure,
-    RunCallKind,
     RunEventType,
     RunModelFailureReason,
     RunRuntimeFailureReason,
     RunState,
     RunTimeoutReason,
 )
-from app.core.enums.skill import SkillActivityPhase
 from app.core.enums.tool import BuiltinCapability, ToolInvocationState
 from app.core.settings import ArtifactStorageSettings, RunRuntimeSettings
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
-from app.models.provider import ModelCatalog
-from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, AgentRunMessage, ModelCallRecord, RunInterrupt
+from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, AgentRunMessage, RunInterrupt
 from app.models.session import AgentSession
 from app.models.tool import ToolInvocation
-from app.schemas.task_list import TASK_LIST_TOOL_NAME, reconcile_task_list_for_terminal_state
-from app.services.providers.model_availability import record_model_availability
-from app.services.runs.hooks import get_delivery_message_id_resolver, iter_run_claim_guards, iter_run_state_listeners
+from app.schemas.task_list import reconcile_task_list_for_terminal_state
+from app.services.runs.hooks import iter_run_claim_guards, iter_run_state_listeners
 
 
 class RunConflictError(Exception):
@@ -59,17 +53,6 @@ class TokenBudgetExceeded(Exception):
 
 class ToolCallBudgetExceeded(Exception):
     pass
-
-
-@dataclass(frozen=True, slots=True)
-class RunningEventDraft:
-
-    event_type: str
-    content: str | None = None
-    tool_call_id: str | None = None
-    tool_name: str | None = None
-    failure_code: str | None = None
-    details: dict | None = None
 
 
 async def get_event_seq(db: AsyncSession, run_id: str) -> int:
@@ -386,16 +369,6 @@ async def get_owned_run(db: AsyncSession, run_id: str, owner_id: int) -> AgentRu
     return run
 
 
-async def replay_events(db: AsyncSession, run_id: str, owner_id: int, *, after: int = 0, limit: int = 100, through: int | None = None) -> list[AgentRunEvent]:
-    if after < 0 or not 1 <= limit <= 200 or through is not None and through < 0:
-        raise ValueError("无效的事件游标或数量")
-    await get_owned_run(db, run_id, owner_id)
-    statement = select(AgentRunEvent).where(AgentRunEvent.run_id == run_id, AgentRunEvent.sequence > after)
-    if through is not None:
-        statement = statement.where(AgentRunEvent.sequence <= through)
-    return list((await db.scalars(statement.order_by(AgentRunEvent.sequence).limit(limit))).all())
-
-
 async def get_owned_messages(db: AsyncSession, run_id: str, owner_id: int) -> list[AgentRunMessage]:
     await get_owned_run(db, run_id, owner_id)
     statement = select(AgentRunMessage).where(AgentRunMessage.run_id == run_id).order_by(AgentRunMessage.id)
@@ -518,7 +491,6 @@ async def expire_queued_runs(db: AsyncSession, *, limit: int = 100) -> int:
     return count
 
 
-
 async def heartbeat_run(db: AsyncSession, run_id: str, lease_token: str, *, lease_seconds: int = 30) -> AgentRun:
     if lease_seconds <= 0:
         raise ValueError("租约时长必须大于零")
@@ -536,232 +508,7 @@ async def heartbeat_run(db: AsyncSession, run_id: str, lease_token: str, *, leas
     return run
 
 
-async def append_text_delta(db: AsyncSession, run_id: str, lease_token: str, content: str) -> AgentRunEvent:
-    if not content or len(content) > 2048:
-        raise ValueError("文本片段为空或超过长度限制")
-    return await append_running_event(db, run_id, lease_token, RunEventType.TEXT_DELTA, content=content)
-
-
-async def append_reasoning_delta(db: AsyncSession, run_id: str, lease_token: str, content: str) -> AgentRunEvent:
-    if not content or len(content) > 2048:
-        raise ValueError("思考片段为空或超过长度限制")
-    return await append_running_event(db, run_id, lease_token, RunEventType.REASONING_DELTA, content=content)
-
-
-async def append_tool_event(
-    db: AsyncSession,
-    run_id: str,
-    lease_token: str,
-    event_type: str,
-    tool_call_id: str,
-    tool_name: str,
-    *,
-    failure_code: RunCallFailure | None = None,
-    skill_phase: SkillActivityPhase | None = None,
-    call_kind: RunCallKind | None = None,
-    display_name: str | None = None,
-    task_id: str | None = None,
-) -> AgentRunEvent:
-    if event_type not in {RunEventType.TOOL_STARTED, RunEventType.TOOL_COMPLETED, RunEventType.TOOL_FAILED}:
-        raise ValueError("不允许的工具事件类型")
-    if len(tool_call_id) != 36 or not tool_name or len(tool_name) > 128:
-        raise ValueError("无效的工具调用关联 ID 或工具名称")
-    if failure_code is not None and (event_type != RunEventType.TOOL_FAILED or failure_code not in set(RunCallFailure)):
-        raise ValueError("不允许的工具失败原因")
-    if skill_phase is not None and skill_phase not in set(SkillActivityPhase):
-        raise ValueError("无效的技能公开阶段")
-    if call_kind is not None and call_kind not in set(RunCallKind) or display_name is not None and not 1 <= len(display_name) <= 512:
-        raise ValueError("无效的工具公开类型或名称")
-    if task_id is not None and not 1 <= len(task_id) <= 32:
-        raise ValueError("无效的工具步骤标识")
-    details: dict | None = None
-    if skill_phase or call_kind or display_name or task_id:
-        details = {
-            "version": 1,
-            "skill_phase": skill_phase,
-            "call_kind": call_kind,
-            "display_name": display_name,
-        }
-        if task_id is not None:
-            details["task_id"] = task_id
-    return await append_running_event(
-        db,
-        run_id,
-        lease_token,
-        event_type,
-        tool_call_id=tool_call_id,
-        tool_name=tool_name,
-        failure_code=failure_code,
-        details=details,
-    )
-
-
-async def persist_run_task_list(
-    db: AsyncSession,
-    run_id: str,
-    lease_token: str,
-    snapshot: dict,
-    *,
-    tool_call_id: str | None = None,
-) -> AgentRunEvent:
-    now = shanghai_now(naive=True)
-    result = await db.execute(
-        update(AgentRun)
-        .where(
-            AgentRun.id == run_id,
-            AgentRun.state == RunState.RUNNING,
-            AgentRun.lease_token == lease_token,
-            AgentRun.lease_expires_at > now,
-        )
-        .values(task_list=snapshot)
-        .execution_options(synchronize_session=False)
-    )
-    if result.rowcount != 1:
-        raise RunConflictError("执行器租约已失效")
-    return await append_running_event(
-        db,
-        run_id,
-        lease_token,
-        RunEventType.TASK_LIST_UPDATED,
-        tool_call_id=tool_call_id,
-        tool_name=TASK_LIST_TOOL_NAME,
-        details=snapshot,
-    )
-
-
-async def append_model_boundary(db: AsyncSession, run_id: str, lease_token: str, segment_id: str, *, finished: bool = False) -> AgentRunEvent:
-    return await append_running_event(
-        db,
-        run_id,
-        lease_token,
-        RunEventType.MODEL_FINISHED if finished else RunEventType.MODEL_STARTED,
-        details={
-            "version": 1,
-            "segment_id": segment_id,
-        },
-    )
-
-
-async def append_model_attempt(
-    db: AsyncSession,
-    run_id: str,
-    lease_token: str,
-    event_type: RunEventType,
-    attempt_sequence: int | None = None,
-    *,
-    trace: dict[str, int | str | None] | None = None,
-) -> int:
-    details = {
-        "attempt_sequence": attempt_sequence,
-    }
-    if trace is not None:
-        details["trace"] = trace
-    event = await append_running_event(
-        db,
-        run_id,
-        lease_token,
-        event_type,
-        details=details,
-        allow_cancel_requested=event_type == RunEventType.MODEL_ATTEMPT_FINISHED,
-    )
-    return event.sequence
-
-
-async def append_running_events(
-    db: AsyncSession,
-    run_id: str,
-    lease_token: str,
-    items: Sequence[RunningEventDraft],
-    *,
-    allow_cancel_requested: bool = False,
-) -> list[AgentRunEvent]:
-    if not items:
-        return []
-    now = shanghai_now(naive=True)
-    states = (RunState.RUNNING, RunState.CANCEL_REQUESTED) if allow_cancel_requested else (RunState.RUNNING,)
-    row = (
-        await db.execute(
-            select(AgentRun.reported_total_tokens, AgentRun.model_call_count, AgentRun.tool_call_count).where(
-                AgentRun.id == run_id,
-                AgentRun.state.in_(states),
-                AgentRun.lease_token == lease_token,
-                AgentRun.lease_expires_at > now,
-            ),
-        )
-    ).first()
-    if row is None:
-        raise RunConflictError("执行器租约已失效")
-    metrics = {
-        "reportedTotalTokens": row.reported_total_tokens,
-        "modelCalls": row.model_call_count,
-        "toolCalls": row.tool_call_count,
-    }
-    start_seq = await allocate_event_sequences(db, run_id, len(items))
-    events: list[AgentRunEvent] = []
-    for offset, item in enumerate(items):
-        details = item.details
-        if item.event_type in {RunEventType.MODEL_FINISHED, RunEventType.TOOL_STARTED, RunEventType.TOOL_COMPLETED, RunEventType.TOOL_FAILED}:
-            details = {
-                **(details or {}),
-                "metrics": metrics,
-            }
-        events.append(
-            AgentRunEvent(
-                run_id=run_id,
-                sequence=start_seq + offset,
-                protocol_version=1,
-                event_type=item.event_type,
-                state=RunState.RUNNING,
-                content=item.content,
-                details=details,
-                tool_call_id=item.tool_call_id,
-                tool_name=item.tool_name,
-                failure_code=item.failure_code,
-            ),
-        )
-    db.add_all(events)
-    await db.flush()
-    return events
-
-
-async def append_running_event(
-    db: AsyncSession,
-    run_id: str,
-    lease_token: str,
-    event_type: str,
-    *,
-    content: str | None = None,
-    tool_call_id: str | None = None,
-    tool_name: str | None = None,
-    failure_code: str | None = None,
-    details: dict | None = None,
-    allow_cancel_requested: bool = False,
-) -> AgentRunEvent:
-    events = await append_running_events(
-        db,
-        run_id,
-        lease_token,
-        [
-            RunningEventDraft(
-                event_type=event_type,
-                content=content,
-                tool_call_id=tool_call_id,
-                tool_name=tool_name,
-                failure_code=failure_code,
-                details=details,
-            ),
-        ],
-        allow_cancel_requested=allow_cancel_requested,
-    )
-    return events[0]
-
-
 async def _append_delivery(db: AsyncSession, run: AgentRun, final_text: str | None) -> None:
-    resolver = get_delivery_message_id_resolver()
-    if resolver is not None:
-        final_message = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.ASSISTANT))
-        if final_message is not None:
-            final_message.ag_ui_message_id = await resolver(db, run, final_text)
     seq = await allocate_event_sequences(db, run.id, 1)
     db.add(
         AgentRunEvent(
@@ -1040,7 +787,6 @@ async def expire_interrupts(db: AsyncSession, *, limit: int = 100) -> int:
     return count
 
 
-
 async def resume_interrupted_run(db: AsyncSession, run_id: str, *, lease_seconds: int = 30) -> AgentRun:
     run = await db.get(AgentRun, run_id)
     if run is None:
@@ -1107,93 +853,3 @@ async def recover_expired_runs(db: AsyncSession, *, limit: int = 100) -> int:
         except RunConflictError:
             continue
     return count
-
-
-def record_runtime_call(
-    db: AsyncSession,
-    run: AgentRun,
-    catalog_model: ModelCatalog | None,
-    started: float | None,
-    *,
-    failure: str | None,
-    upstream_status_code: int | None = None,
-    messages: Sequence | None = None,
-) -> None:
-    if catalog_model is None or started is None:
-        return
-    input_tokens = None
-    output_tokens = None
-    for message in messages or ():
-        if not isinstance(message, AIMessage) or not isinstance(message.usage_metadata, dict):
-            continue
-        reported_input = message.usage_metadata.get("input_tokens")
-        reported_output = message.usage_metadata.get("output_tokens")
-        if type(reported_input) is int and reported_input >= 0:
-            input_tokens = (input_tokens or 0) + reported_input
-        if type(reported_output) is int and reported_output >= 0:
-            output_tokens = (output_tokens or 0) + reported_output
-    db.add(
-        ModelCallRecord(
-            actor_id=run.owner_id,
-            provider_id=catalog_model.provider_id,
-            model_id=catalog_model.id,
-            run_id=run.id,
-            external_id=catalog_model.external_id,
-            call_type="runtime_run",
-            available=failure is None,
-            latency_ms=round((time.perf_counter() - started) * 1000),
-            upstream_status_code=upstream_status_code,
-            failure=failure,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-        )
-    )
-
-
-async def settle_interrupted_run(
-    sessions: async_sessionmaker[AsyncSession],
-    run_id: str,
-    lease_token: str,
-    failure_code: str,
-    *,
-    catalog_model: ModelCatalog | None = None,
-    started: float | None = None,
-    model_usage: Sequence | None = None,
-    upstream_status_code: int | None = None,
-) -> tuple[AgentRun, bool]:
-    for _ in range(3):
-        interrupted_result: AgentRun | None = None
-        async with sessions.begin() as db:
-            run = await db.get(AgentRun, run_id)
-            if run is None:
-                raise RunConflictError("运行已不存在")
-            try:
-                if run.state == RunState.CANCEL_REQUESTED and run.lease_token == lease_token:
-                    interrupted_result = await acknowledge_cancel(db, run_id, lease_token)
-                    record_runtime_call(db, run, catalog_model, started, failure="cancelled", messages=model_usage)
-                elif run.state == RunState.RUNNING and run.lease_token == lease_token:
-                    if failure_code in set(RunTimeoutReason):
-                        interrupted_result = await timeout_run(db, run_id, lease_token, failure_code)
-                    else:
-                        interrupted_result = await fail_run(db, run_id, lease_token, failure_code)
-                    await record_model_availability(db, catalog_model, failure=failure_code)
-                    record_runtime_call(
-                        db,
-                        run,
-                        catalog_model,
-                        started,
-                        failure=failure_code,
-                        messages=model_usage,
-                        upstream_status_code=upstream_status_code,
-                    )
-                else:
-                    return run, False
-            except RunConflictError:
-                continue
-        if interrupted_result is not None:
-            return interrupted_result, True
-    async with sessions() as db:
-        latest = await db.get(AgentRun, run_id)
-        if latest is None:
-            raise RunConflictError("运行已不存在")
-        return latest, False

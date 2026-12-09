@@ -25,7 +25,7 @@ from app.services.worker.dispatcher import dispatch_next_run
 from app.services.harness.engine import execute_text_run
 from app.services.runs.interrupts import persist_interrupt, resolve_interrupt
 from app.services.runs.lifecycle import RunConflictError, create_run, get_owned_interrupt
-from app.services.runs.approval import approval_preview
+from app.services.runs.interrupts import approval_preview
 
 
 class Model(FakeMessagesListChatModel):

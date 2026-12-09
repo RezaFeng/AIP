@@ -28,12 +28,11 @@ from app.models.workspace import WorkspaceDispatch
 from app.schemas.agent_session import SessionRunCreateIn
 from app.services.agents.access import can_use_agent
 from app.core.settings import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
-from app.services.runs.streaming.bus import notify_workspace_event
 from app.services.sessions.submission import create_session_run
 from app.services.tools.execution import extract_tool_runtime
 from app.services.tools.registry import ToolContext
 from app.services.workspace.projection import accessible_agent_ids
-from app.services.workspace.stream import record_workspace_event
+from app.services.workspace.stream import notify_workspace_event, record_workspace_event
 
 DELEGATE_TO_AGENT_TOOL = "delegate_to_agent"
 CATALOG_REQUESTS = (

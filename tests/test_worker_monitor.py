@@ -33,7 +33,8 @@ from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.run import RunWorkerHeartbeat
 from app.services.runs.queries import read_run_diagnostics
-from app.services.runs.lifecycle import claim_run, create_run, get_event_seq, replay_events
+from app.services.runs.lifecycle import claim_run, create_run, get_event_seq
+from app.services.runs.events import replay_events
 from app.services.worker.monitor import (
     inspect_worker_status,
     prune_worker_heartbeats,

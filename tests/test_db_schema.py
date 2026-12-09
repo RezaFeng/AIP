@@ -38,17 +38,8 @@ from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.services.worker.dispatcher import dispatch_next_run
 from app.services.harness.graph import open_async_checkpointer
-from app.services.runs.lifecycle import (
-    RunConflictError,
-    acknowledge_cancel,
-    claim_run,
-    complete_run,
-    create_run,
-    get_owned_messages,
-    heartbeat_run,
-    replay_events,
-    request_cancel,
-)
+from app.services.runs.lifecycle import RunConflictError, acknowledge_cancel, claim_run, complete_run, create_run, get_owned_messages, heartbeat_run, request_cancel
+from app.services.runs.events import replay_events
 
 
 def test_startup_rejects_missing_artifact_column(tmp_path) -> None:

@@ -32,7 +32,8 @@ from app.services.harness.graph import build_run_attempt_callbacks
 from app.services.providers.invocation import invoke_with_provider_retry, reported_model_usage
 from app.services.providers.model_adapter import build_chat_model
 from app.services.providers.retry_cooldown import UpstreamCoolingDown
-from app.services.runs.lifecycle import claim_run, create_run, replay_events
+from app.services.runs.lifecycle import claim_run, create_run
+from app.services.runs.events import replay_events
 
 
 @pytest.mark.parametrize("failure_phase", ["before_headers", "empty_chunk", "text_chunk", "429", "503", "401", "403", "long_retry_after"])

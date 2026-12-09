@@ -21,13 +21,8 @@ from app.models.run import AgentRunPublicHistory
 from app.models.session import AgentSession
 import app.services.sessions.history as history
 from app.services.runs.interrupts import persist_interrupt, resolve_interrupt
-from app.services.runs.lifecycle import (
-    append_text_delta,
-    claim_run,
-    complete_run,
-    get_event_seq,
-    resume_interrupted_run,
-)
+from app.services.runs.events import append_text_delta
+from app.services.runs.lifecycle import claim_run, complete_run, get_event_seq, resume_interrupted_run
 from tests.test_ag_ui import environment
 
 URL = "/api/v1/agents/1/ag-ui"

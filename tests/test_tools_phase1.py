@@ -28,14 +28,8 @@ from app.services.tools.definitions import list_builtin_tools
 from app.services.mcp.tool_search import MAX_LOADED_DEFERRED_TOOLS, merge_selection
 from app.services.runs.queries import load_run_calls
 from app.services.tools.assembly import resolve_run_toolset
-from app.services.runs.lifecycle import (
-    append_tool_event,
-    claim_run,
-    complete_run,
-    create_run,
-    fail_run,
-    reserve_tool_call,
-)
+from app.services.runs.events import append_tool_event
+from app.services.runs.lifecycle import claim_run, complete_run, create_run, fail_run, reserve_tool_call
 from app.services.tools.builtin.session_files import list_session_files_tool, read_session_file_tool
 from app.services.tools.registry import ToolContext
 from app.services.tools.builtin.tool_results import deliver_script_result, result_reader_tool

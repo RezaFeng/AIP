@@ -758,7 +758,8 @@ def test_cancelled_session_context_survives_followup_and_model_switch(tmp_path: 
     async def exercise() -> None:
         """通过正式提交、取消和模型切换接口验证公开历史与实际模型输入。"""
         from typing import ClassVar
-        from app.services.runs.lifecycle import append_reasoning_delta, append_text_delta, get_owned_messages
+        from app.services.runs.events import append_reasoning_delta, append_text_delta
+        from app.services.runs.lifecycle import get_owned_messages
         from app.services.worker.monitor import watch_run
 
         class SlowModel(SessionModel):

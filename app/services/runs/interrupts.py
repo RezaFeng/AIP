@@ -1,14 +1,14 @@
 import hashlib
 import hmac
 import json
-from collections.abc import Sequence
-from langchain_core.messages import AIMessage
-from langchain_core.tools import BaseTool
-from langgraph.types import Command
-from sqlalchemy import or_, update
-from sqlalchemy.ext.asyncio import AsyncSession
-from typing import Any, Protocol
+import re
+from collections.abc import Set as AbstractSet
+from typing import Protocol
+from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, uuid5
+
+from sqlalchemy import or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.artifact import ArtifactState
 from app.core.enums.mcp import SessionApprovalScope
@@ -16,23 +16,152 @@ from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState,
 from app.core.settings import McpSettings
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
+from app.models.mcp import RunMcpTool
 from app.models.run import AgentRun, RunInterrupt
+from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.schemas.ask_user import AskUserQuestionIn, validate_ask_user_answer
 from app.schemas.run import InterruptOut
-from app.services.runs.approval import approval_preview, bind_actions, prepare_session_grant, save_session_grant
+from app.services.mcp.agent_binding import mcp_model_tool_name
+from app.services.runs.events import append_tool_event
 from app.services.runs.hooks import iter_interrupt_persisted_listeners
 from app.services.runs.lifecycle import (
     RunConflictError,
-    append_tool_event,
     create_interrupt_request,
     get_owned_interrupt,
     get_owned_run,
     transition_run_state,
 )
+from app.services.tools.definitions import model_tool_name
+from app.services.tools.session_grants import prepare_session_grant, save_session_grant
+
+
+def approval_preview(arguments: dict) -> dict:
+    preview = {}
+    for key, value in arguments.items():
+        if key in {"count", "limit", "quantity", "offset", "page"} and type(value) is int and 0 <= value <= 1_000_000:
+            preview[key] = value
+        elif key in {"id", "order_id", "project_id", "record_id", "ticket_id", "artifact_id"} and isinstance(value, (str, int)):
+            text = str(value)
+            if re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", text):
+                preview[key] = text
+        elif key in {"ids", "order_ids", "record_ids"} and isinstance(value, list):
+            preview[f"{key}_count"] = len(value)
+        elif key == "url" and isinstance(value, str):
+            try:
+                parts = urlsplit(value)
+                if parts.scheme in {"http", "https"} and parts.hostname:
+                    preview["target_host"] = parts.hostname[:128]
+            except ValueError:
+                pass
+    return preview
+
+
+async def bind_actions(
+    db: AsyncSession,
+    run_id: str,
+    checkpoint_id: str,
+    actions: list[dict],
+    *,
+    secret_key: str = "change-me",
+) -> list[dict]:
+    script_rows = (
+        await db.execute(
+            select(UserTool, UserToolVersion)
+            .join(RunTool, RunTool.tool_id == UserTool.id)
+            .join(UserToolVersion, (UserToolVersion.tool_id == UserTool.id) & (UserToolVersion.version == RunTool.tool_version))
+            .where(RunTool.run_id == run_id)
+        )
+    ).all()
+    script_tools = {model_tool_name(tool): (tool, version) for tool, version in script_rows}
+    mcp_rows = list((await db.scalars(select(RunMcpTool).where(RunMcpTool.run_id == run_id))).all())
+    mcp_tools = {mcp_model_tool_name(row.connection_id, row.remote_name): row for row in mcp_rows}
+    bound = []
+    for index, action in enumerate(actions):
+        item = dict(action)
+        script_match = script_tools.get(action["name"])
+        mcp_match = mcp_tools.get(action["name"])
+        if script_match:
+            tool, version = script_match
+            item["tool_id"] = tool.id
+            item["tool_version"] = version.version
+            item["content_hash"] = version.content_hash
+        elif mcp_match:
+            item["connection_id"] = mcp_match.connection_id
+            item["remote_name"] = mcp_match.remote_name
+        identity = json.dumps(
+            [run_id, checkpoint_id, index, {key: value for key, value in item.items() if key not in {"preview", "action_id"}}], sort_keys=True
+        )
+        item["action_id"] = hmac.new(secret_key.encode(), identity.encode(), hashlib.sha256).hexdigest()
+        bound.append(item)
+    return bound
+
+
+async def _denial_context(db: AsyncSession, run_id: str):
+    interrupts = (
+        await db.scalars(
+            select(RunInterrupt).where(
+                RunInterrupt.run_id == run_id,
+                RunInterrupt.kind == InterruptKind.TOOL_APPROVAL,
+                RunInterrupt.state == InterruptState.RESOLVED,
+            ),
+        )
+    ).all()
+    denied = [
+        action
+        for item in interrupts
+        for action, decision in zip((item.payload or {}).get("actions") or [], (item.resolution or {}).get("decisions") or [], strict=True)
+        if decision == "reject"
+    ]
+    mcp_map: dict[str, RunMcpTool] = {}
+    if denied:
+        mcp_rows = list((await db.scalars(select(RunMcpTool).where(RunMcpTool.run_id == run_id))).all())
+        mcp_map = {mcp_model_tool_name(row.connection_id, row.remote_name): row for row in mcp_rows}
+    return interrupts, denied, mcp_map
+
+
+def _is_denied(name: str, denied: list[dict], mcp_map: dict[str, RunMcpTool]) -> bool:
+    if any(action["name"] == name for action in denied):
+        return True
+    candidate = mcp_map.get(name)
+    if not denied or candidate is None:
+        return False
+    if candidate.effect == "write":
+        return True
+    return any(
+        action.get("remote_name") == candidate.remote_name and action.get("connection_id") == candidate.connection_id
+        for action in denied
+    )
+
+
+async def denied_tool_names(db: AsyncSession, run_id: str, names) -> set[str]:
+    _, denied, mcp_map = await _denial_context(db, run_id)
+    return {name for name in names if _is_denied(name, denied, mcp_map)}
+
+
+async def denied_in_run(
+    db: AsyncSession,
+    run_id: str,
+    name: str,
+    call_id: str,
+    arguments: dict,
+    *,
+    secret_key: str = "change-me",
+) -> bool:
+    _, denied, mcp_map = await _denial_context(db, run_id)
+    if _is_denied(name, denied, mcp_map):
+        return True
+    digest = hmac.new(
+        secret_key.encode(),
+        json.dumps(arguments, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str).encode(),
+        hashlib.sha256,
+    ).hexdigest()
+    return any(
+        action.get("call_id") == call_id or (action.get("name") == name and action.get("arguments_hash") == digest)
+        for action in denied
+    )
 
 
 class InterruptHandler(Protocol):
-
     kind: InterruptKind
 
     async def prepare_payload(
@@ -79,8 +208,7 @@ class InterruptHandler(Protocol):
         kind: InterruptKind,
         raw_payload: dict,
         *,
-        tools: Sequence[BaseTool],
-        interrupt_on: dict[str, bool],
+        interrupt_allowed_names: AbstractSet[str],
         secret_key: str,
     ) -> bool: ...
 
@@ -92,53 +220,6 @@ class InterruptHandler(Protocol):
         *,
         lease_token: str,
     ) -> None: ...
-
-    def build_resume_command(self, interrupt: RunInterrupt) -> Command: ...
-
-    def project_ag_ui(self, interrupt_id: str, details: dict) -> dict: ...
-
-
-def _approval_actions(snapshot: Any, *, secret_key: str) -> tuple[str | None, list[dict]]:
-    actions: list[dict] = []
-    graph_interrupt_ids: list[str] = []
-    calls = next(
-        (
-            message.tool_calls
-            for message in reversed((getattr(snapshot, "values", {}) or {}).get("messages", []))
-            if isinstance(message, AIMessage) and message.tool_calls
-        ),
-        [],
-    )
-    used_calls: set[str] = set()
-    for task in snapshot.tasks:
-        for item in task.interrupts:
-            value = item.value
-            if not isinstance(value, dict) or not isinstance(value.get("action_requests"), list):
-                raise ValueError("不支持的中断格式")
-            if getattr(item, "id", None):
-                graph_interrupt_ids.append(str(item.id))
-            for action in value["action_requests"]:
-                if not isinstance(action, dict) or not isinstance(action.get("name"), str) or not isinstance(action.get("args"), dict):
-                    raise ValueError("不支持的审批动作格式")
-                arguments = json.dumps(action["args"], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-                digest = hmac.new(secret_key.encode(), arguments.encode(), hashlib.sha256).hexdigest()
-                approved_action: dict[str, Any] = {
-                    "name": action["name"],
-                    "arguments_hash": digest,
-                }
-                preview = approval_preview(action["args"])
-                if preview:
-                    approved_action["preview"] = preview
-                for call in calls:
-                    if call["id"] not in used_calls and call["name"] == action["name"] and call["args"] == action["args"]:
-                        approved_action["call_id"] = call["id"]
-                        used_calls.add(call["id"])
-                        break
-                actions.append(approved_action)
-    if not actions:
-        raise ValueError("审批中断没有待审核动作")
-    graph_interrupt_id = graph_interrupt_ids[0] if len(graph_interrupt_ids) == 1 else None
-    return graph_interrupt_id, actions
 
 
 def _approval_matches(actual: list[dict], saved: list[dict]) -> bool:
@@ -152,7 +233,6 @@ def _approval_matches(actual: list[dict], saved: list[dict]) -> bool:
 
 
 class ToolApprovalInterruptHandler:
-
     kind = InterruptKind.TOOL_APPROVAL
 
     async def prepare_payload(
@@ -268,20 +348,18 @@ class ToolApprovalInterruptHandler:
         kind: InterruptKind,
         raw_payload: dict,
         *,
-        tools: Sequence[BaseTool],
-        interrupt_on: dict[str, bool],
+        interrupt_allowed_names: AbstractSet[str],
         secret_key: str,
     ) -> bool:
         if kind != InterruptKind.TOOL_APPROVAL:
             return False
         actions = await bind_actions(db, run.id, checkpoint_id, raw_payload.get("actions") or [], secret_key=secret_key)
-        allowed_names = {tool.name for tool in tools if interrupt_on.get(tool.name)}
         saved_actions = list((interrupt.payload or {}).get("actions") or [])
         return (
             checkpoint_id == run.checkpoint_id
             and interrupt.state == InterruptState.RESOLVED
             and _approval_matches(actions, saved_actions)
-            and all(action["name"] in allowed_names for action in actions)
+            and all(action["name"] in interrupt_allowed_names for action in actions)
         )
 
     async def before_resume(
@@ -306,42 +384,8 @@ class ToolApprovalInterruptHandler:
                     failure_code=RunCallFailure.USER_REJECTED,
                 )
 
-    def build_resume_command(self, interrupt: RunInterrupt) -> Command:
-        actions = list((interrupt.payload or {}).get("actions") or [])
-        decisions = list((interrupt.resolution or {}).get("decisions") or (["approve"] * len(actions)))
-        return Command(
-            resume={
-                "decisions": [
-                    {
-                        "type": decision,
-                        **(
-                            {
-                                "message": "用户拒绝了本次操作，工具未执行。继续整理已完成的结果；本轮禁止更换调用 ID、参数或等价工具绕过拒绝。",
-                            }
-                            if decision == "reject"
-                            else {}
-                        ),
-                    }
-                    for decision in decisions
-                ],
-            },
-        )
-
-    def project_ag_ui(self, interrupt_id: str, details: dict) -> dict:
-        return {
-            "id": interrupt_id,
-            "reason": InterruptKind.TOOL_APPROVAL.value,
-            "message": "工具调用需要你的确认",
-            "metadata": {
-                "kind": InterruptKind.TOOL_APPROVAL.value,
-                "actions": details.get("actions", []),
-                "expiresAt": details.get("expires_at"),
-            },
-        }
-
 
 class UserQuestionInterruptHandler:
-
     kind = InterruptKind.USER_QUESTION
 
     async def prepare_payload(
@@ -413,8 +457,7 @@ class UserQuestionInterruptHandler:
         kind: InterruptKind,
         raw_payload: dict,
         *,
-        tools: Sequence[BaseTool],
-        interrupt_on: dict[str, bool],
+        interrupt_allowed_names: AbstractSet[str],
         secret_key: str,
     ) -> bool:
         if kind != InterruptKind.USER_QUESTION:
@@ -437,25 +480,6 @@ class UserQuestionInterruptHandler:
         lease_token: str,
     ) -> None:
         return None
-
-    def build_resume_command(self, interrupt: RunInterrupt) -> Command:
-        answer = (interrupt.resolution or {}).get("answer")
-        if interrupt.graph_interrupt_id:
-            return Command(resume={interrupt.graph_interrupt_id: answer})
-        return Command(resume=answer)
-
-    def project_ag_ui(self, interrupt_id: str, details: dict) -> dict:
-        question = details.get("question")
-        return {
-            "id": interrupt_id,
-            "reason": InterruptKind.USER_QUESTION.value,
-            "message": (question or {}).get("question") or "请回答以下问题以继续",
-            "metadata": {
-                "kind": InterruptKind.USER_QUESTION.value,
-                "question": question,
-                "expiresAt": details.get("expires_at"),
-            },
-        }
 
 
 class DelegationInterruptHandler:
@@ -535,8 +559,7 @@ class DelegationInterruptHandler:
         kind: InterruptKind,
         raw_payload: dict,
         *,
-        tools: Sequence[BaseTool],
-        interrupt_on: dict[str, bool],
+        interrupt_allowed_names: AbstractSet[str],
         secret_key: str,
     ) -> bool:
         if kind != InterruptKind.DELEGATION:
@@ -562,23 +585,6 @@ class DelegationInterruptHandler:
     ) -> None:
         return None
 
-    def build_resume_command(self, interrupt: RunInterrupt) -> Command:
-        results = (interrupt.resolution or {}).get("results") or []
-        if interrupt.graph_interrupt_id:
-            return Command(resume={interrupt.graph_interrupt_id: results})
-        return Command(resume=results)
-
-    def project_ag_ui(self, interrupt_id: str, details: dict) -> dict:
-        return {
-            "id": interrupt_id,
-            "reason": InterruptKind.DELEGATION.value,
-            "message": "正在等待协作成员完成交付",
-            "metadata": {
-                "kind": InterruptKind.DELEGATION.value,
-                "childRunIds": details.get("child_run_ids", []),
-            },
-        }
-
 
 _INTERRUPT_HANDLERS: dict[InterruptKind, InterruptHandler] = {}
 
@@ -598,36 +604,6 @@ def get_interrupt_handler(kind: str | InterruptKind) -> InterruptHandler:
 register_interrupt_handler(ToolApprovalInterruptHandler())
 register_interrupt_handler(UserQuestionInterruptHandler())
 register_interrupt_handler(DelegationInterruptHandler())
-
-
-def extract_graph_interrupt(snapshot: Any, *, secret_key: str = "change-me") -> tuple[InterruptKind, str | None, dict]:
-    questions: list[tuple[str | None, dict]] = []
-    delegations: list[tuple[str | None, dict]] = []
-    has_actions = False
-    for task in snapshot.tasks:
-        for item in task.interrupts:
-            value = item.value
-            if isinstance(value, dict) and value.get("kind") == InterruptKind.USER_QUESTION:
-                questions.append((getattr(item, "id", None), {k: v for k, v in value.items() if k != "kind"}))
-            elif isinstance(value, dict) and value.get("kind") == InterruptKind.DELEGATION:
-                delegations.append((getattr(item, "id", None), {k: v for k, v in value.items() if k != "kind"}))
-            elif isinstance(value, dict) and isinstance(value.get("action_requests"), list):
-                has_actions = True
-            else:
-                raise ValueError("不支持的中断格式")
-    if delegations:
-        if has_actions or questions or len(delegations) != 1:
-            raise ValueError("不支持混合或多项委派中断")
-        graph_interrupt_id, raw_delegation = delegations[0]
-        return InterruptKind.DELEGATION, str(graph_interrupt_id) if graph_interrupt_id else None, raw_delegation
-    if questions:
-        if has_actions or len(questions) != 1:
-            raise ValueError("不支持混合或多项提问中断")
-        graph_interrupt_id, raw_question = questions[0]
-        parsed = AskUserQuestionIn.model_validate(raw_question)
-        return InterruptKind.USER_QUESTION, str(graph_interrupt_id) if graph_interrupt_id else None, parsed.model_dump(mode="json")
-    graph_interrupt_id, actions = _approval_actions(snapshot, secret_key=secret_key)
-    return InterruptKind.TOOL_APPROVAL, graph_interrupt_id, {"actions": actions}
 
 
 async def persist_interrupt(
@@ -731,8 +707,3 @@ async def resolve_interrupt(
         await transition_run_state(db, run, RunState.CANCELLED, now=now, failure_code="interrupt_cancelled")
     await db.refresh(interrupt)
     return interrupt
-
-
-def project_interrupt_event(interrupt_id: str, details: dict) -> dict:
-    kind = details.get("kind", InterruptKind.TOOL_APPROVAL.value)
-    return get_interrupt_handler(kind).project_ag_ui(interrupt_id, details)

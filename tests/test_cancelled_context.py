@@ -26,17 +26,8 @@ from app.models.base import Base
 import app.services.harness.context as recovery_module
 from app.services.harness.engine import execute_text_run
 from app.services.worker.monitor import watch_run
-from app.services.runs.lifecycle import (
-    append_model_boundary,
-    append_reasoning_delta,
-    append_text_delta,
-    claim_run,
-    create_run,
-    get_owned_messages,
-    replay_events,
-    request_cancel,
-    acknowledge_cancel,
-)
+from app.services.runs.events import append_model_boundary, append_reasoning_delta, append_text_delta, replay_events
+from app.services.runs.lifecycle import claim_run, create_run, get_owned_messages, request_cancel, acknowledge_cancel
 from app.services.harness.context import (
     CANCELLED_CONTEXT_NOTE,
     build_tape_healing_updates,

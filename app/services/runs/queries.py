@@ -1,5 +1,5 @@
-import re
 from datetime import datetime, timedelta
+
 from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,8 +21,6 @@ from app.models.mcp import RunMcpTool
 from app.models.run import AgentRun, AgentRunEvent
 from app.models.skill import RunSkill, Skill, SkillScript
 from app.models.tool import RunTool, UserTool
-from app.schemas.agent_session import SessionMetricsOut
-from app.schemas.ask_user import ASK_USER_TOOL_NAME
 from app.schemas.run import (
     PlatformRunOut,
     PlatformRunPage,
@@ -33,8 +31,8 @@ from app.schemas.run import (
     RunModelCallOut,
     RunModelCallPage,
 )
-from app.schemas.task_list import TASK_LIST_TOOL_NAME
 from app.services.mcp.agent_binding import mcp_model_tool_name
+from app.services.runs.events import resolve_public_call_identity
 from app.services.runs.lifecycle import TERMINAL_STATES, get_event_seq
 from app.services.tools.definitions import model_tool_name, tool_display_name
 from app.services.tools.failures import FAILURE_MESSAGES, call_failure_message
@@ -105,30 +103,12 @@ async def load_run_calls(db: AsyncSession, owner_id: int, run_ids: list[str]) ->
         event_task_id = details.get("task_id") if isinstance(details.get("task_id"), str) and details.get("task_id") else None
         if call is None:
             tool_name = event.tool_name or "未命名工具"
-            if tool_name.startswith("skill:"):
-                kind, name = RunCallKind.SKILL, tool_name.removeprefix("skill:")
-            elif tool_name == TASK_LIST_TOOL_NAME or details.get("call_kind") == RunCallKind.PLAN:
-                kind, name = RunCallKind.PLAN, details.get("display_name") or "任务规划"
-            elif tool_name == ASK_USER_TOOL_NAME:
-                kind, name = RunCallKind.TOOL, details.get("display_name") or "向用户确认"
-            elif tool_name == "execute_python":
-                kind, name = RunCallKind.TOOL, details.get("display_name") or "Python 代码执行"
-            else:
-                kind, name = (
-                    RunCallKind.TOOL,
-                    script_names.get((event.run_id, tool_name), tool_names.get((event.run_id, tool_name), re.sub(r"^user_tool_\d+_", "", tool_name))),
-                )
-            recorded_name = details.get("display_name")
-            recorded_kind = details.get("call_kind")
-            if (
-                recorded_kind in (RunCallKind.TOOL, RunCallKind.MCP)
-                and (tool_name.startswith("user_tool_") or tool_name.startswith("mcp_"))
-                and (event.run_id, tool_name) not in script_names
-                and isinstance(recorded_name, str)
-                and recorded_name
-            ):
-                name = recorded_name
-                kind = RunCallKind(recorded_kind)
+            kind, name = resolve_public_call_identity(tool_name, details)
+            if (event.run_id, tool_name) in script_names:
+                kind = RunCallKind.TOOL
+                name = script_names[(event.run_id, tool_name)]
+            elif not (isinstance(details.get("display_name"), str) and details.get("display_name")) and (event.run_id, tool_name) in tool_names:
+                name = tool_names[(event.run_id, tool_name)]
             if (event.run_id, tool_name) in mcp_names:
                 kind = RunCallKind.MCP
             call = RunCallOut(
@@ -400,47 +380,3 @@ async def load_run_presentation(db: AsyncSession, owner_id: int, run_ids: list[s
             ).model_dump(mode="json", exclude_none=False, exclude={key for key in ("prompt_version", "context_budget") if getattr(run, key) is None}),
         }
     return result
-
-
-async def load_session_metrics(db: AsyncSession, owner_id: int, agent_id: int, session_id: str) -> SessionMetricsOut:
-    finished = (
-        select(AgentRunEvent.run_id, func.min(AgentRunEvent.create_time).label("finished_at"))
-        .join(AgentRun, AgentRun.id == AgentRunEvent.run_id)
-        .where(
-            AgentRun.owner_id == owner_id,
-            AgentRun.agent_id == agent_id,
-            AgentRun.session_id == session_id,
-            AgentRunEvent.event_type == RunEventType.STATE,
-            AgentRunEvent.state.in_(TERMINAL_STATES),
-        )
-        .group_by(AgentRunEvent.run_id)
-        .subquery()
-    )
-    rows = (
-        await db.execute(
-            select(AgentRun.state, AgentRun.create_time, AgentRun.reported_total_tokens, finished.c.finished_at)
-            .outerjoin(finished, finished.c.run_id == AgentRun.id)
-            .where(AgentRun.owner_id == owner_id, AgentRun.agent_id == agent_id, AgentRun.session_id == session_id),
-        )
-    ).all()
-    now = shanghai_now()
-    elapsed = tokens = active = missing = 0
-    for row in rows:
-        tokens += row.reported_total_tokens or 0
-        if row.state not in TERMINAL_STATES:
-            active += 1
-            end = now.replace(tzinfo=None)
-        elif row.finished_at is not None:
-            end = row.finished_at
-        else:
-            missing += 1
-            continue
-        elapsed += max(0, int((end - row.create_time).total_seconds() * 1000))
-    return SessionMetricsOut(
-        run_count=len(rows),
-        active_run_count=active,
-        elapsed_ms=elapsed,
-        total_tokens=tokens if tokens or not rows else None,
-        missing_duration_runs=missing,
-        calculated_at=now,
-    )

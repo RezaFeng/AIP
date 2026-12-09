@@ -15,7 +15,7 @@ from app.schemas.task_list import (
     format_task_list_markdown,
     normalize_task_list,
 )
-from app.services.runs.lifecycle import persist_run_task_list
+from app.services.runs.events import persist_run_task_list
 from app.services.runs.streaming.bus import notify_run_event
 from app.services.tools.execution import extract_tool_runtime
 from app.services.tools.registry import ToolContext, ToolSpec, attach_tool_spec

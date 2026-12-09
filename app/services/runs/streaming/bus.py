@@ -1,14 +1,12 @@
 import asyncio
 import json
 import time
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from redis.exceptions import RedisError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.enums.run import RunEventType
+from redis.exceptions import RedisError
+
 from app.db.redis_client import get_redis_pool
-from app.services.runs.lifecycle import RunningEventDraft, append_running_events
 
 
 _LOCAL_STREAM_MAX_ENTRIES = 4096
@@ -24,14 +22,6 @@ def run_event_channel(run_id: str) -> str:
 
 def run_stream_key(run_id: str) -> str:
     return f"ypoint:run_stream:{run_id}"
-
-
-def workspace_thread_channel(thread_id: str) -> str:
-    return f"yp:ws:events:{thread_id}"
-
-
-def workspace_stream_key(thread_id: str) -> str:
-    return f"yp:ws:stream:{thread_id}"
 
 
 @dataclass(slots=True)
@@ -109,7 +99,7 @@ def _decode_stream_id(raw_id: bytes | str) -> str:
     return raw_id.decode("ascii") if isinstance(raw_id, bytes) else str(raw_id)
 
 
-async def _publish_channel(channel: str, sequence: int | None = None, *, redis_enabled: bool = False) -> None:
+async def publish_channel(channel: str, sequence: int | None = None, *, redis_enabled: bool = False) -> None:
     if not redis_enabled:
         return
     try:
@@ -190,16 +180,7 @@ async def notify_run_event(
         redis_enabled=redis_enabled,
         terminal=terminal,
     )
-    await _publish_channel(run_event_channel(run_id), sequence, redis_enabled=redis_enabled)
-
-
-async def notify_workspace_event(thread_id: str, sequence: int | None = None, *, redis_enabled: bool = False) -> None:
-    await publish_stream_entry(
-        workspace_stream_key(thread_id),
-        {"kind": "ws", "sequence": int(sequence or 0)},
-        redis_enabled=redis_enabled,
-    )
-    await _publish_channel(workspace_thread_channel(thread_id), sequence, redis_enabled=redis_enabled)
+    await publish_channel(run_event_channel(run_id), sequence, redis_enabled=redis_enabled)
 
 
 class MultiChannelEventSubscription:
@@ -373,201 +354,3 @@ class LiveStreamSubscription:
         except TimeoutError:
             return []
         return self._drain_local()
-
-
-class RunEventBuffer:
-    def __init__(
-        self,
-        sessions: async_sessionmaker[AsyncSession],
-        run_id: str,
-        lease_token: str,
-        *,
-        flush_interval_ms: int = 50,
-        flush_max_chars: int = 1024,
-        redis_enabled: bool = False,
-    ) -> None:
-        self._sessions = sessions
-        self._run_id = run_id
-        self._lease_token = lease_token
-        self._flush_interval_seconds = flush_interval_ms / 1000.0
-        self._flush_max_chars = flush_max_chars
-        self._redis_enabled = redis_enabled
-        self._segment_id = "initial"
-        self._anchor_seq = 0
-        self._reasoning_ordinal = 0
-        self._text_ordinal = 0
-        self._current_reasoning_key: str | None = None
-        self._current_text_key: str | None = None
-        self._pending: list[list[str]] = []
-        self._buffered_chars = 0
-        self._first_buffered_at: float | None = None
-        self._segment_order: list[tuple[str, str]] = []
-        self._segment_chunks: dict[tuple[str, str], list[str]] = {}
-
-    def start_segment(self, segment_id: str, *, anchor_seq: int) -> None:
-        self._segment_id = segment_id
-        self._anchor_seq = anchor_seq
-        self._current_reasoning_key = None
-        self._current_text_key = None
-
-    @property
-    def has_pending(self) -> bool:
-        return bool(self._pending)
-
-    @property
-    def has_uncommitted(self) -> bool:
-        return bool(self._pending or self._segment_order)
-
-    def time_until_flush(self) -> float | None:
-        if self._first_buffered_at is None:
-            return None
-        return max(0.0, self._flush_interval_seconds - (time.monotonic() - self._first_buffered_at))
-
-    def _message_key_for(self, event_type: str) -> str:
-        if event_type == RunEventType.REASONING_DELTA:
-            if self._current_reasoning_key is None:
-                self._current_reasoning_key = f"reasoning:{self._anchor_seq}:{self._segment_id}:{self._reasoning_ordinal}"
-                self._reasoning_ordinal += 1
-            return self._current_reasoning_key
-        if self._current_text_key is None:
-            self._current_text_key = f"text:{self._anchor_seq}:{self._segment_id}:{self._text_ordinal}"
-            self._text_ordinal += 1
-        return self._current_text_key
-
-    async def add_reasoning(self, content: str) -> None:
-        await self._append(RunEventType.REASONING_DELTA, content)
-
-    async def add_text(self, content: str) -> None:
-        await self._append(RunEventType.TEXT_DELTA, content)
-
-    async def _append(self, event_type: str, content: str) -> None:
-        if not content:
-            return
-        if self._pending and self._pending[-1][0] == event_type:
-            self._pending[-1][1] += content
-        else:
-            self._pending.append([event_type, content])
-        self._buffered_chars += len(content)
-        if self._first_buffered_at is None:
-            self._first_buffered_at = time.monotonic()
-        if self._buffered_chars >= self._flush_max_chars or time.monotonic() - self._first_buffered_at >= self._flush_interval_seconds:
-            await self.flush_live()
-
-    async def flush_live(self) -> None:
-        if not self._pending:
-            return
-        pending = self._pending
-        self._pending = []
-        self._buffered_chars = 0
-        self._first_buffered_at = None
-        ts_ms = int(time.time() * 1000)
-        stream_key = run_stream_key(self._run_id)
-        for event_type, text in pending:
-            msg_key = self._message_key_for(event_type)
-            bucket_key = (event_type, msg_key)
-            if bucket_key not in self._segment_chunks:
-                self._segment_order.append(bucket_key)
-                self._segment_chunks[bucket_key] = []
-            chunks = self._segment_chunks[bucket_key]
-            for offset in range(0, len(text), 2048):
-                piece = text[offset : offset + 2048]
-                chunk_index = len(chunks)
-                chunks.append(piece)
-                await publish_stream_entry(
-                    stream_key,
-                    {
-                        "kind": "delta",
-                        "anchor_seq": self._anchor_seq,
-                        "event_type": event_type,
-                        "message_key": msg_key,
-                        "chunk_index": chunk_index,
-                        "content": piece,
-                        "timestamp_ms": ts_ms,
-                    },
-                    redis_enabled=self._redis_enabled,
-                )
-
-    async def commit_segment(
-        self,
-        *,
-        finish_segment_id: str | None = None,
-        allow_cancel_requested: bool = False,
-    ) -> int | None:
-        await self.flush_live()
-        drafts: list[RunningEventDraft] = []
-        if self._segment_order:
-            order = self._segment_order
-            chunks_map = self._segment_chunks
-            self._segment_order = []
-            self._segment_chunks = {}
-            for event_type, msg_key in order:
-                chunks = chunks_map.get((event_type, msg_key)) or []
-                if not chunks:
-                    continue
-                batch: list[str] = []
-                batch_len = 0
-                batch_start = 0
-                for idx, chunk in enumerate(chunks):
-                    if batch and batch_len + len(chunk) > 2048:
-                        drafts.append(
-                            RunningEventDraft(
-                                event_type=event_type,
-                                content="".join(batch),
-                                details={
-                                    "version": 1,
-                                    "anchor_seq": self._anchor_seq,
-                                    "message_key": msg_key,
-                                    "chunk_start": batch_start,
-                                    "chunk_lengths": [len(c) for c in batch],
-                                },
-                            )
-                        )
-                        batch = []
-                        batch_len = 0
-                        batch_start = idx
-                    batch.append(chunk)
-                    batch_len += len(chunk)
-                if batch:
-                    drafts.append(
-                        RunningEventDraft(
-                            event_type=event_type,
-                            content="".join(batch),
-                            details={
-                                "version": 1,
-                                "anchor_seq": self._anchor_seq,
-                                "message_key": msg_key,
-                                "chunk_start": batch_start,
-                                "chunk_lengths": [len(c) for c in batch],
-                            },
-                        )
-                    )
-        if finish_segment_id is not None:
-            drafts.append(
-                RunningEventDraft(
-                    event_type=RunEventType.MODEL_FINISHED,
-                    details={
-                        "version": 1,
-                        "segment_id": finish_segment_id,
-                    },
-                )
-            )
-        self._current_reasoning_key = None
-        self._current_text_key = None
-        if not drafts:
-            return None
-        last_sequence: int | None = None
-        async with self._sessions.begin() as db:
-            events = await append_running_events(
-                db,
-                self._run_id,
-                self._lease_token,
-                drafts,
-                allow_cancel_requested=allow_cancel_requested,
-            )
-            last_sequence = events[-1].sequence
-        if last_sequence is not None:
-            await notify_run_event(self._run_id, last_sequence, redis_enabled=self._redis_enabled)
-        return last_sequence
-
-    async def flush(self) -> None:
-        await self.commit_segment(allow_cancel_requested=True)

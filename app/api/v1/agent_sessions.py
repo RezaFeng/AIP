@@ -12,8 +12,6 @@ from app.schemas.agent_session import (
     SessionCreateIn,
     SessionUpdateIn,
 )
-from app.services.runs.approval import revoke_session_grants, session_policy_output
-from app.services.runs.queries import load_session_metrics
 from app.services.sessions.branches import create_session_branch
 from app.services.sessions.lifecycle import (
     create_agent_session,
@@ -22,11 +20,13 @@ from app.services.sessions.lifecycle import (
     get_visible_session,
     list_agent_session_runs,
     list_agent_sessions,
+    load_session_metrics,
     serialize_session_out,
     update_agent_session,
 )
 from app.services.sessions.model_policy import session_model_options
 from app.services.sessions.submission import check_session_attachments
+from app.services.tools.session_grants import revoke_session_grants, session_policy_output
 
 router = APIRouter(prefix="/agents/{agent_id}/sessions", tags=["agent-sessions"])
 

@@ -1,4 +1,7 @@
 import asyncio
+import hashlib
+import hmac
+import json
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -20,9 +23,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.model import ModelOutputLimitReason, UpstreamRetryOperation
-from app.core.enums.run import RunEventType
+from app.core.enums.run import InterruptKind, RunEventType
 from app.core.settings import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS, AppSettings, RunRuntimeSettings
-from app.models.run import AgentRun
+from app.models.run import AgentRun, RunInterrupt
+from app.schemas.ask_user import AskUserQuestionIn
 from app.schemas.task_list import active_task_id
 from app.services.harness.context import (
     DEFAULT_COMPACTION_INPUT_BUDGET,
@@ -34,14 +38,15 @@ from app.services.harness.context import (
 )
 from app.services.harness.prompts import build_system_prompt
 from app.services.providers.invocation import ModelRetryWindowExpired, invoke_with_provider_retry, reported_model_usage
-from app.services.runs.approval import allowed_session_tools, denied_tool_names
+from app.services.runs.events import append_model_attempt
+from app.services.runs.interrupts import approval_preview, denied_tool_names
 from app.services.runs.lifecycle import (
     RunConflictError,
     TokenBudgetExceeded,
-    append_model_attempt,
     record_model_tokens,
     reserve_model_call,
 )
+from app.services.tools.session_grants import allowed_session_tools
 from app.services.tools.call_runner import execute_governed_tool_call
 from app.services.tools.registry import ToolContext, ToolSpec, get_tool_spec, merge_deferred_tool_selection
 
@@ -705,3 +710,109 @@ class HarnessRuntimeAdapter:
     async def events(self, invocation: dict | Command) -> AsyncIterator[tuple[str, Any]]:
         async for event in self.agent.astream(invocation, self.config, stream_mode=["messages", "updates"]):
             yield event
+
+
+def _approval_actions(snapshot: Any, *, secret_key: str) -> tuple[str | None, list[dict]]:
+    actions: list[dict] = []
+    graph_interrupt_ids: list[str] = []
+    calls = next(
+        (
+            message.tool_calls
+            for message in reversed((getattr(snapshot, "values", {}) or {}).get("messages", []))
+            if isinstance(message, AIMessage) and message.tool_calls
+        ),
+        [],
+    )
+    used_calls: set[str] = set()
+    for task in snapshot.tasks:
+        for item in task.interrupts:
+            value = item.value
+            if not isinstance(value, dict) or not isinstance(value.get("action_requests"), list):
+                raise ValueError("不支持的中断格式")
+            if getattr(item, "id", None):
+                graph_interrupt_ids.append(str(item.id))
+            for action in value["action_requests"]:
+                if not isinstance(action, dict) or not isinstance(action.get("name"), str) or not isinstance(action.get("args"), dict):
+                    raise ValueError("不支持的审批动作格式")
+                arguments = json.dumps(action["args"], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+                digest = hmac.new(secret_key.encode(), arguments.encode(), hashlib.sha256).hexdigest()
+                approved_action: dict[str, Any] = {
+                    "name": action["name"],
+                    "arguments_hash": digest,
+                }
+                preview = approval_preview(action["args"])
+                if preview:
+                    approved_action["preview"] = preview
+                for call in calls:
+                    if call["id"] not in used_calls and call["name"] == action["name"] and call["args"] == action["args"]:
+                        approved_action["call_id"] = call["id"]
+                        used_calls.add(call["id"])
+                        break
+                actions.append(approved_action)
+    if not actions:
+        raise ValueError("审批中断没有待审核动作")
+    graph_interrupt_id = graph_interrupt_ids[0] if len(graph_interrupt_ids) == 1 else None
+    return graph_interrupt_id, actions
+
+
+def extract_graph_interrupt(snapshot: Any, *, secret_key: str = "change-me") -> tuple[InterruptKind, str | None, dict]:
+    questions: list[tuple[str | None, dict]] = []
+    delegations: list[tuple[str | None, dict]] = []
+    has_actions = False
+    for task in snapshot.tasks:
+        for item in task.interrupts:
+            value = item.value
+            if isinstance(value, dict) and value.get("kind") == InterruptKind.USER_QUESTION:
+                questions.append((getattr(item, "id", None), {k: v for k, v in value.items() if k != "kind"}))
+            elif isinstance(value, dict) and value.get("kind") == InterruptKind.DELEGATION:
+                delegations.append((getattr(item, "id", None), {k: v for k, v in value.items() if k != "kind"}))
+            elif isinstance(value, dict) and isinstance(value.get("action_requests"), list):
+                has_actions = True
+            else:
+                raise ValueError("不支持的中断格式")
+    if delegations:
+        if has_actions or questions or len(delegations) != 1:
+            raise ValueError("不支持混合或多项委派中断")
+        graph_interrupt_id, raw_delegation = delegations[0]
+        return InterruptKind.DELEGATION, str(graph_interrupt_id) if graph_interrupt_id else None, raw_delegation
+    if questions:
+        if has_actions or len(questions) != 1:
+            raise ValueError("不支持混合或多项提问中断")
+        graph_interrupt_id, raw_question = questions[0]
+        parsed = AskUserQuestionIn.model_validate(raw_question)
+        return InterruptKind.USER_QUESTION, str(graph_interrupt_id) if graph_interrupt_id else None, parsed.model_dump(mode="json")
+    graph_interrupt_id, actions = _approval_actions(snapshot, secret_key=secret_key)
+    return InterruptKind.TOOL_APPROVAL, graph_interrupt_id, {"actions": actions}
+
+
+def build_graph_resume_command(interrupt: RunInterrupt) -> Command:
+    kind = InterruptKind(interrupt.kind)
+    if kind == InterruptKind.USER_QUESTION:
+        answer = (interrupt.resolution or {}).get("answer")
+        if interrupt.graph_interrupt_id:
+            return Command(resume={interrupt.graph_interrupt_id: answer})
+        return Command(resume=answer)
+    if kind == InterruptKind.DELEGATION:
+        results = (interrupt.resolution or {}).get("results") or []
+        if interrupt.graph_interrupt_id:
+            return Command(resume={interrupt.graph_interrupt_id: results})
+        return Command(resume=results)
+    actions = list((interrupt.payload or {}).get("actions") or [])
+    decisions = list((interrupt.resolution or {}).get("decisions") or (["approve"] * len(actions)))
+    return Command(
+        resume={
+            "decisions": [
+                {
+                    "type": decision,
+                    **(
+                        {
+                            "message": "用户拒绝了本次操作，工具未执行。继续整理已完成的结果；本轮禁止更换调用 ID、参数或等价工具绕过拒绝。",
+                        }
+                        if decision == "reject"
+                        else {}
+                    ),
+                }
+                for decision in decisions
+            ],
+        },
+    )

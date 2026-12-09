@@ -18,7 +18,7 @@ from app.core.settings import (
 )
 from app.models.run import AgentRun
 from app.services.tools.execution import effective_tool_timeout
-from app.services.runs.streaming.bus import RunEventBuffer
+from app.services.runs.events import RunEventBuffer
 from app.services.harness.graph import (
     HarnessToolScheduler,
     RunAuthorizationSnapshot,

@@ -18,7 +18,7 @@ from app.models.auth import Admin
 from app.models.base import CustomBaseModel
 from app.models.run import AgentRun, AgentRunEvent, RunInterrupt
 from app.models.session import AgentSession
-from app.services.runs.approval import denied_in_run
+from app.services.runs.interrupts import denied_in_run
 from app.services.harness.context import mask_old_tool_observations
 from app.services.harness.engine import execute_text_run
 from app.services.harness.prompts import (

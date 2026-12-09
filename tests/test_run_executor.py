@@ -60,21 +60,10 @@ from app.services.worker.dispatcher import dispatch_next_run, dispatch_run
 from app.services.worker.monitor import watch_run
 from app.core.enums.run import InterruptKind
 from app.services.harness.engine import execute_text_run
-from app.services.runs.interrupts import extract_graph_interrupt, resolve_interrupt
-from app.services.runs.lifecycle import (
-    RunConflictError,
-    RunNotFoundError,
-    claim_run,
-    complete_expired_run,
-    create_run,
-    get_owned_interrupt,
-    get_owned_messages,
-    get_owned_run,
-    replay_events,
-    recover_expired_runs,
-    request_cancel,
-    timeout_run,
-)
+from app.services.harness.graph import extract_graph_interrupt
+from app.services.runs.interrupts import resolve_interrupt
+from app.services.runs.lifecycle import RunConflictError, RunNotFoundError, claim_run, complete_expired_run, create_run, get_owned_interrupt, get_owned_messages, get_owned_run, recover_expired_runs, request_cancel, timeout_run
+from app.services.runs.events import replay_events
 from app.services.worker.reconciler import reconcile_expired_runs
 from app.services.harness.graph import (
     HarnessState,
@@ -1923,7 +1912,7 @@ def test_cancel_arriving_during_timeout_finalization(tmp_path: Path, monkeypatch
                 raise RunConflictError("取消请求赢得版本竞争")
 
             monkeypatch.setattr(run_executor_module, "timeout_run", raced_timeout)
-            result = await run_executor_module._finish_interrupted(sessions, run.id, claimed.lease_token, "execution_timeout")
+            result = await run_executor_module.finish_interrupted(sessions, run.id, claimed.lease_token, "execution_timeout")
             assert calls == 1
             assert result.state == "cancelled" and result.failure_code is None
             async with sessions() as db:

@@ -13,16 +13,20 @@ from app.models.auth import Admin, AuthSession
 from app.models.run import AgentRun
 from app.schemas.run import RunOut
 from app.services.agents.access import can_access_run_agent
-from app.services.runs.lifecycle import (
-    TERMINAL_STATES,
-    RunNotFoundError,
-    get_event_seq,
-    get_owned_run,
-    replay_events,
-)
-from app.services.runs.streaming.ag_ui import EVENT_ADAPTER, load_projection, replay_live_deltas_into_projection
+from app.services.runs.events import replay_events
+from app.services.runs.hooks import iter_run_access_guards
+from app.services.runs.lifecycle import TERMINAL_STATES, RunNotFoundError, get_event_seq, get_owned_run
+from app.services.runs.streaming.ag_ui import EVENT_ADAPTER, RunProjection, load_projection, replay_live_deltas_into_projection
 from app.services.runs.streaming.bus import LiveStreamSubscription, run_stream_key
-from app.services.workspace.handoff import can_read_workspace_sources
+
+
+async def _can_read_run(db: AsyncSession, run: AgentRun, actor_id: int) -> bool:
+    if not await can_access_run_agent(db, run.agent_id, actor_id):
+        return False
+    for guard in iter_run_access_guards():
+        if not await guard(db, run, actor_id):
+            return False
+    return True
 
 
 async def get_authorized_run(db: AsyncSession, run_id: str, owner_id: int) -> AgentRun:
@@ -30,9 +34,44 @@ async def get_authorized_run(db: AsyncSession, run_id: str, owner_id: int) -> Ag
         run = await get_owned_run(db, run_id, owner_id)
     except RunNotFoundError:
         raise CustomException(status_code=404, custom_code=10002, detail="运行不存在") from None
-    if not await can_access_run_agent(db, run.agent_id, owner_id) or not await can_read_workspace_sources(db, run):
+    if not await _can_read_run(db, run, owner_id):
         raise CustomException(status_code=404, custom_code=10002, detail="运行不存在")
     return run
+
+
+def _drain_ready_live_deltas(
+    live_deltas: list[dict],
+    cursor: int,
+    seen_live: dict[tuple[int, str], int],
+    projection: RunProjection,
+    after: int,
+    outgoing: list[tuple[str, dict]],
+) -> tuple[list[dict], bool, bool]:
+    deferred: list[dict] = []
+    need_pg_sync = False
+    had_activity = False
+    for entry in live_deltas:
+        anchor = int(entry.get("anchor_seq", -1))
+        if anchor > cursor:
+            need_pg_sync = True
+            deferred.append(entry)
+            continue
+        if anchor < cursor:
+            continue
+        msg_key = entry.get("message_key")
+        chunk_index = int(entry.get("chunk_index", -1))
+        if not isinstance(msg_key, str) or not msg_key or chunk_index < 0:
+            continue
+        seen_key = (anchor, msg_key)
+        expected = seen_live.get(seen_key, 0)
+        if chunk_index < expected:
+            continue
+        frames = projection.feed_live_delta(entry)
+        seen_live[seen_key] = chunk_index + 1
+        if frames:
+            had_activity = True
+            outgoing.extend(("protocol", frame) for frame in frames if frame["sequence"] > after)
+    return deferred, need_pg_sync, had_activity
 
 
 async def build_run_stream(
@@ -86,7 +125,7 @@ async def build_run_stream(
         ):
             return None
         current = await get_owned_run(db, run_id, owner_id)
-        if await can_access_run_agent(db, current.agent_id, owner_id) and await can_read_workspace_sources(db, current):
+        if await _can_read_run(db, current, owner_id):
             return current
         return None
 
@@ -110,29 +149,16 @@ async def build_run_stream(
                     pending_frames = []
 
                 if live_deltas:
-                    deferred: list[dict] = []
-                    for entry in live_deltas:
-                        anchor = int(entry.get("anchor_seq", -1))
-                        if anchor > cursor:
-                            need_pg_sync = True
-                            deferred.append(entry)
-                            continue
-                        if anchor < cursor:
-                            continue
-                        msg_key = entry.get("message_key")
-                        chunk_index = int(entry.get("chunk_index", -1))
-                        if not isinstance(msg_key, str) or not msg_key or chunk_index < 0:
-                            continue
-                        seen_key = (anchor, msg_key)
-                        expected = seen_live.get(seen_key, 0)
-                        if chunk_index < expected:
-                            continue
-                        frames = projection.feed_live_delta(entry)
-                        seen_live[seen_key] = chunk_index + 1
-                        if frames:
-                            had_activity = True
-                            outgoing.extend(("protocol", frame) for frame in frames if frame["sequence"] > after)
-                    live_deltas = deferred
+                    live_deltas, delta_needs_sync, delta_activity = _drain_ready_live_deltas(
+                        live_deltas,
+                        cursor,
+                        seen_live,
+                        projection,
+                        after,
+                        outgoing,
+                    )
+                    need_pg_sync = need_pg_sync or delta_needs_sync
+                    had_activity = had_activity or delta_activity
 
                 if need_pg_sync or time.monotonic() - last_auth_at >= 2.0:
                     checked = await authorized_run()
@@ -185,28 +211,15 @@ async def build_run_stream(
                         if len(events) < 100:
                             break
                     if live_deltas:
-                        remaining: list[dict] = []
-                        for entry in live_deltas:
-                            anchor = int(entry.get("anchor_seq", -1))
-                            if anchor > cursor:
-                                remaining.append(entry)
-                                continue
-                            if anchor < cursor:
-                                continue
-                            msg_key = entry.get("message_key")
-                            chunk_index = int(entry.get("chunk_index", -1))
-                            if not isinstance(msg_key, str) or not msg_key or chunk_index < 0:
-                                continue
-                            seen_key = (anchor, msg_key)
-                            expected = seen_live.get(seen_key, 0)
-                            if chunk_index < expected:
-                                continue
-                            frames = projection.feed_live_delta(entry)
-                            seen_live[seen_key] = chunk_index + 1
-                            if frames:
-                                had_activity = True
-                                outgoing.extend(("protocol", frame) for frame in frames if frame["sequence"] > after)
-                        live_deltas = remaining
+                        live_deltas, _, delta_activity = _drain_ready_live_deltas(
+                            live_deltas,
+                            cursor,
+                            seen_live,
+                            projection,
+                            after,
+                            outgoing,
+                        )
+                        had_activity = had_activity or delta_activity
                     need_pg_sync = False
                     last_pg_poll_at = time.monotonic()
 

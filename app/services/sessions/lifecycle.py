@@ -5,19 +5,20 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.custom_exception import CustomException
-from app.core.enums.run import SessionModelReason
+from app.core.enums.run import RunEventType, SessionModelReason
 from app.core.settings import AppSettings, McpSettings
 from app.models.agent import AgentConfig
-from app.models.run import AgentRun
+from app.models.base import shanghai_now
+from app.models.run import AgentRun, AgentRunEvent
 from app.models.session import AgentSession
-from app.schemas.agent_session import SessionCreateIn, SessionOut, SessionPageOut, SessionRunPageOut, SessionUpdateIn
+from app.schemas.agent_session import SessionCreateIn, SessionMetricsOut, SessionOut, SessionPageOut, SessionRunPageOut, SessionUpdateIn
 from app.schemas.run import RunOut
 from app.services.agents.access import can_use_agent
 from app.services.auth.identity import audit
-from app.services.runs.approval import session_policy_output
 from app.services.runs.lifecycle import TERMINAL_STATES, get_event_seqs
 from app.services.sessions.model_policy import effective_session_model, session_model_conflict, validate_session_model
 from app.services.tools.sandbox.sessions import destroy_scope_sandbox
+from app.services.tools.session_grants import session_policy_output
 from app.services.workspace.handoff import workspace_run_visible
 
 
@@ -259,3 +260,47 @@ async def list_agent_session_runs(
     ).all()
     seqs = await get_event_seqs(db, [run.id for run in runs])
     return SessionRunPageOut(items=[RunOut.from_run(run, seqs.get(run.id, 0)) for run in runs], total=total or 0, page=page, page_size=page_size)
+
+
+async def load_session_metrics(db: AsyncSession, owner_id: int, agent_id: int, session_id: str) -> SessionMetricsOut:
+    finished = (
+        select(AgentRunEvent.run_id, func.min(AgentRunEvent.create_time).label("finished_at"))
+        .join(AgentRun, AgentRun.id == AgentRunEvent.run_id)
+        .where(
+            AgentRun.owner_id == owner_id,
+            AgentRun.agent_id == agent_id,
+            AgentRun.session_id == session_id,
+            AgentRunEvent.event_type == RunEventType.STATE,
+            AgentRunEvent.state.in_(TERMINAL_STATES),
+        )
+        .group_by(AgentRunEvent.run_id)
+        .subquery()
+    )
+    rows = (
+        await db.execute(
+            select(AgentRun.state, AgentRun.create_time, AgentRun.reported_total_tokens, finished.c.finished_at)
+            .outerjoin(finished, finished.c.run_id == AgentRun.id)
+            .where(AgentRun.owner_id == owner_id, AgentRun.agent_id == agent_id, AgentRun.session_id == session_id),
+        )
+    ).all()
+    now = shanghai_now()
+    elapsed = tokens = active = missing = 0
+    for row in rows:
+        tokens += row.reported_total_tokens or 0
+        if row.state not in TERMINAL_STATES:
+            active += 1
+            end = now.replace(tzinfo=None)
+        elif row.finished_at is not None:
+            end = row.finished_at
+        else:
+            missing += 1
+            continue
+        elapsed += max(0, int((end - row.create_time).total_seconds() * 1000))
+    return SessionMetricsOut(
+        run_count=len(rows),
+        active_run_count=active,
+        elapsed_ms=elapsed,
+        total_tokens=tokens if tokens or not rows else None,
+        missing_duration_runs=missing,
+        calculated_at=now,
+    )

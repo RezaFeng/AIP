@@ -1,39 +1,37 @@
 from datetime import datetime
+from typing import Protocol
+
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import ColumnElement
-from typing import Protocol
 
 from app.models.run import AgentRun, RunInterrupt
 
 
 class RunClaimGuard(Protocol):
-
     async def __call__(self, db: AsyncSession, run: AgentRun) -> None: ...
 
 
 class RunStateListener(Protocol):
-
     async def __call__(self, db: AsyncSession, run: AgentRun, state: str, now: datetime) -> None: ...
 
 
 class RunDispatchFilter(Protocol):
-
     def __call__(self) -> ColumnElement[bool]: ...
-
-
-class DeliveryMessageIdResolver(Protocol):
-    async def __call__(self, db: AsyncSession, run: AgentRun, final_text: str | None) -> str | None: ...
 
 
 class InterruptPersistedListener(Protocol):
     async def __call__(self, db: AsyncSession, interrupt: RunInterrupt) -> None: ...
 
 
+class RunAccessGuard(Protocol):
+    async def __call__(self, db: AsyncSession, run: AgentRun, actor_id: int) -> bool: ...
+
+
 _RUN_CLAIM_GUARDS: dict[str, RunClaimGuard] = {}
 _RUN_STATE_LISTENERS: dict[str, RunStateListener] = {}
 _RUN_DISPATCH_FILTERS: dict[str, RunDispatchFilter] = {}
 _INTERRUPT_PERSISTED_LISTENERS: dict[str, InterruptPersistedListener] = {}
-_DELIVERY_MESSAGE_ID_RESOLVER: DeliveryMessageIdResolver | None = None
+_RUN_ACCESS_GUARDS: dict[str, RunAccessGuard] = {}
 
 
 def register_run_claim_guard(name: str, guard: RunClaimGuard) -> None:
@@ -72,18 +70,21 @@ def iter_run_dispatch_filters() -> tuple[RunDispatchFilter, ...]:
     return tuple(_RUN_DISPATCH_FILTERS.values())
 
 
-def register_delivery_message_id_resolver(resolver: DeliveryMessageIdResolver) -> None:
-    global _DELIVERY_MESSAGE_ID_RESOLVER
-    _DELIVERY_MESSAGE_ID_RESOLVER = resolver
-
-
-def get_delivery_message_id_resolver() -> DeliveryMessageIdResolver | None:
-    return _DELIVERY_MESSAGE_ID_RESOLVER
-
-
 def register_interrupt_persisted_listener(name: str, listener: InterruptPersistedListener) -> None:
     _INTERRUPT_PERSISTED_LISTENERS[name] = listener
 
 
 def iter_interrupt_persisted_listeners() -> tuple[InterruptPersistedListener, ...]:
     return tuple(_INTERRUPT_PERSISTED_LISTENERS.values())
+
+
+def register_run_access_guard(name: str, guard: RunAccessGuard) -> None:
+    _RUN_ACCESS_GUARDS[name] = guard
+
+
+def unregister_run_access_guard(name: str) -> None:
+    _RUN_ACCESS_GUARDS.pop(name, None)
+
+
+def iter_run_access_guards() -> tuple[RunAccessGuard, ...]:
+    return tuple(_RUN_ACCESS_GUARDS.values())

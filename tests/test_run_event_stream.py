@@ -23,24 +23,11 @@ from app.services.runs.streaming.ag_ui import (
     replay_live_deltas_into_projection,
 )
 import app.services.runs.streaming.bus as stream_module
-from app.services.runs.streaming.bus import (
-    LiveStreamSubscription,
-    RunEventBuffer,
-    RunEventSubscription,
-    notify_run_event,
-    read_uncommitted_live_deltas,
-    run_event_channel,
-    run_stream_key,
-)
+from app.services.runs.streaming.bus import LiveStreamSubscription, RunEventSubscription, notify_run_event, read_uncommitted_live_deltas, run_event_channel, run_stream_key
+from app.services.runs.events import RunEventBuffer
 from app.services.harness.engine import stream_graph_events
-from app.services.runs.lifecycle import (
-    claim_run,
-    complete_run,
-    create_run,
-    get_event_seq,
-    replay_events,
-    request_cancel,
-)
+from app.services.runs.lifecycle import claim_run, complete_run, create_run, get_event_seq, request_cancel
+from app.services.runs.events import replay_events
 
 
 def test_stream_buffer_coalesces_deltas_and_bounds_chunks(tmp_path: Path) -> None:

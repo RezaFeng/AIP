@@ -31,7 +31,7 @@ from app.core.settings import CONTEXT_OVERHEAD_TOKENS, AppSettings, ArtifactStor
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog
-from app.models.run import AgentRun, AgentRunMessage, RunInterrupt
+from app.models.run import AgentRun, AgentRunMessage, ModelCallRecord, RunInterrupt
 from app.models.session import AgentSession
 from app.models.workspace import WorkspaceDispatch
 from app.schemas.task_list import prepare_inherited_task_list
@@ -63,37 +63,42 @@ from app.services.harness.graph import (
     RuntimeRunConfig,
     TokenUsageUnavailableError,
     account_model_response,
+    build_graph_resume_command,
     build_run_attempt_callbacks,
     check_model_output,
+    extract_graph_interrupt,
     invoke_step_model,
     open_async_checkpointer,
 )
 from app.services.harness.prompts import UntrustedDocument, build_untrusted_context_message
 from app.services.providers.model_adapter import classify_model_failure
+from app.services.providers.model_availability import record_model_availability
 from app.services.providers.model_stream import public_reasoning_text
-from app.services.runs.approval import allowed_session_tools
-from app.services.runs.interrupts import extract_graph_interrupt, get_interrupt_handler, persist_interrupt
+from app.services.runs.events import (
+    RunEventBuffer,
+    RunningEventDraft,
+    append_model_boundary,
+    append_running_events,
+    persist_run_task_list,
+)
+from app.services.runs.interrupts import get_interrupt_handler, persist_interrupt
 from app.services.runs.lifecycle import (
     LeaseMonitorError,
     ModelCallBudgetExceeded,
     RunConflictError,
-    RunningEventDraft,
     TokenBudgetExceeded,
     ToolCallBudgetExceeded,
     acknowledge_cancel,
-    append_model_boundary,
-    append_running_events,
     claim_run,
     complete_run,
     fail_run,
-    persist_run_task_list,
-    record_runtime_call,
     request_cancel,
     resume_interrupted_run,
-    settle_interrupted_run,
+    timeout_run,
 )
-from app.services.runs.streaming.bus import RunEventBuffer, notify_run_event
+from app.services.runs.streaming.bus import notify_run_event
 from app.services.tools.assembly import resolve_run_toolset
+from app.services.tools.session_grants import allowed_session_tools
 from app.services.tools.call_runner import ToolExecutionTimeoutError
 from app.services.tools.execution import ToolCapacityError
 from app.services.tools.failures import ToolExecutionError
@@ -241,6 +246,47 @@ async def observe_context_budget(
         )
 
 
+def record_runtime_call(
+    db: AsyncSession,
+    run: AgentRun,
+    catalog_model: ModelCatalog | None,
+    started: float | None,
+    *,
+    failure: str | None,
+    upstream_status_code: int | None = None,
+    messages: Sequence | None = None,
+) -> None:
+    if catalog_model is None or started is None:
+        return
+    input_tokens = None
+    output_tokens = None
+    for message in messages or ():
+        if not isinstance(message, AIMessage) or not isinstance(message.usage_metadata, dict):
+            continue
+        reported_input = message.usage_metadata.get("input_tokens")
+        reported_output = message.usage_metadata.get("output_tokens")
+        if type(reported_input) is int and reported_input >= 0:
+            input_tokens = (input_tokens or 0) + reported_input
+        if type(reported_output) is int and reported_output >= 0:
+            output_tokens = (output_tokens or 0) + reported_output
+    db.add(
+        ModelCallRecord(
+            actor_id=run.owner_id,
+            provider_id=catalog_model.provider_id,
+            model_id=catalog_model.id,
+            run_id=run.id,
+            external_id=catalog_model.external_id,
+            call_type="runtime_run",
+            available=failure is None,
+            latency_ms=round((time.perf_counter() - started) * 1000),
+            upstream_status_code=upstream_status_code,
+            failure=failure,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+        )
+    )
+
+
 async def finish_interrupted(
     sessions: async_sessionmaker[AsyncSession],
     run_id: str,
@@ -253,19 +299,50 @@ async def finish_interrupted(
     upstream_status_code: int | None = None,
     redis_enabled: bool = False,
 ) -> AgentRun:
-    result, transitioned = await settle_interrupted_run(
-        sessions,
-        run_id,
-        lease_token,
-        failure_code,
-        catalog_model=catalog_model,
-        started=started,
-        model_usage=model_usage,
-        upstream_status_code=upstream_status_code,
-    )
+    settled: AgentRun | None = None
+    transitioned = False
+    for _ in range(3):
+        interrupted_result: AgentRun | None = None
+        async with sessions.begin() as db:
+            run = await db.get(AgentRun, run_id)
+            if run is None:
+                raise RunConflictError("运行已不存在")
+            try:
+                if run.state == RunState.CANCEL_REQUESTED and run.lease_token == lease_token:
+                    interrupted_result = await acknowledge_cancel(db, run_id, lease_token)
+                    record_runtime_call(db, run, catalog_model, started, failure="cancelled", messages=model_usage)
+                elif run.state == RunState.RUNNING and run.lease_token == lease_token:
+                    if failure_code in set(RunTimeoutReason):
+                        interrupted_result = await timeout_run(db, run_id, lease_token, failure_code)
+                    else:
+                        interrupted_result = await fail_run(db, run_id, lease_token, failure_code)
+                    await record_model_availability(db, catalog_model, failure=failure_code)
+                    record_runtime_call(
+                        db,
+                        run,
+                        catalog_model,
+                        started,
+                        failure=failure_code,
+                        messages=model_usage,
+                        upstream_status_code=upstream_status_code,
+                    )
+                else:
+                    settled = run
+                    break
+            except RunConflictError:
+                continue
+        if interrupted_result is not None:
+            settled = interrupted_result
+            transitioned = True
+            break
+    if settled is None:
+        async with sessions() as db:
+            settled = await db.get(AgentRun, run_id)
+            if settled is None:
+                raise RunConflictError("运行已不存在")
     if transitioned:
         await notify_run_event(run_id, terminal=True, redis_enabled=redis_enabled)
-    return result
+    return settled
 
 
 async def prepare_run_context(
@@ -542,6 +619,7 @@ async def reconcile_checkpoint(ctx: RunExecutionContext, runtime: HarnessRuntime
         except ValueError:
             return await finish_interrupted(ctx.sessions, ctx.run_id, ctx.lease_token, "checkpoint_mismatch", redis_enabled=ctx.settings.run.redis_enabled)
         handler = get_interrupt_handler(ctx.interrupt.kind)
+        interrupt_allowed_names = {tool.name for tool in ctx.tools if ctx.interrupt_on.get(tool.name)}
         async with ctx.sessions() as db:
             checkpoint_valid = bool(
                 actual_checkpoint_id == ctx.run.checkpoint_id
@@ -553,8 +631,7 @@ async def reconcile_checkpoint(ctx: RunExecutionContext, runtime: HarnessRuntime
                     actual_checkpoint_id,
                     kind,
                     raw_payload,
-                    tools=ctx.tools,
-                    interrupt_on=ctx.interrupt_on,
+                    interrupt_allowed_names=interrupt_allowed_names,
                     secret_key=ctx.settings.run.secret_key,
                 )
             )
@@ -563,7 +640,7 @@ async def reconcile_checkpoint(ctx: RunExecutionContext, runtime: HarnessRuntime
         previous_message_count = len(snapshot.values.get("messages", []))
         async with ctx.sessions.begin() as db:
             await handler.before_resume(db, ctx.run, ctx.interrupt, lease_token=ctx.lease_token)
-        return PreparedInvocation(invocation=handler.build_resume_command(ctx.interrupt), previous_message_count=previous_message_count)
+        return PreparedInvocation(invocation=build_graph_resume_command(ctx.interrupt), previous_message_count=previous_message_count)
 
     latest_checkpoint_run_id = (snapshot.metadata or {}).get("run_id") if snapshot is not None else None
     async with ctx.sessions() as db:
