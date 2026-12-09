@@ -53,6 +53,7 @@ class _InMemorySandboxInstance:
         self.context_id: str | None = f"ctx-{sandbox_id}"
         self.files: dict[str, bytes] = {}
         self.inputs: dict[str, bytes] = {}
+        self.skills: dict[str, bytes] = {}
         self.py_ns: dict[str, object] = {}
         self.destroyed = False
         self.renewed_count = 0
@@ -126,17 +127,38 @@ class _InMemorySandboxInstance:
         return [SandboxFileEntry(path=path, byte_size=len(raw)) for path, raw in sorted(self.files.items())]
 
     async def grep_files(self, query):
-        return grep_bytes_map(self.files, query)
+        target = self.inputs if query.root == "input" else self.skills if query.root == "skills" else self.files
+        return grep_bytes_map(target, query)
 
     async def write_input_file(self, filename: str, data: bytes) -> int:
         self.inputs[filename] = data
         return len(data)
+
+    async def read_input_file(self, filename: str) -> bytes:
+        if filename not in self.inputs:
+            raise FileNotFoundError(filename)
+        return self.inputs[filename]
 
     async def delete_input_file(self, filename: str) -> None:
         self.inputs.pop(filename, None)
 
     async def list_input_files(self) -> list[SandboxFileEntry]:
         return [SandboxFileEntry(path=name, byte_size=len(raw)) for name, raw in sorted(self.inputs.items())]
+
+    async def write_skill_file(self, rel_path: str, data: bytes) -> int:
+        self.skills[rel_path] = data
+        return len(data)
+
+    async def read_skill_file(self, rel_path: str) -> bytes:
+        if rel_path not in self.skills:
+            raise FileNotFoundError(rel_path)
+        return self.skills[rel_path]
+
+    async def delete_skill_file(self, rel_path: str) -> None:
+        self.skills.pop(rel_path, None)
+
+    async def list_skill_files(self) -> list[SandboxFileEntry]:
+        return [SandboxFileEntry(path=path, byte_size=len(raw)) for path, raw in sorted(self.skills.items())]
 
     async def export_workspace_tar(self) -> bytes:
         return build_safe_tar_gz(dict(self.files))

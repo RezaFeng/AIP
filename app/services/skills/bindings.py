@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 
-"""Skill 跨业务域绑定边界：Agent/Run 快照、L1 轻量摘要、L2/L3 实时鉴权解析与沙箱懒水合清单。
+"""Skill 跨业务域绑定边界：Agent/Run 快照、L1 单条标量摘要、L2 实时鉴权激活与 L3 按激活懒水合。
 
 app/models/skill.py 严格私有于 app/services/skills/；agents、sessions、workspace 仅通过本模块协作。
 """
@@ -8,10 +8,9 @@ app/models/skill.py 严格私有于 app/services/skills/；agents、sessions、w
 import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
-from sqlalchemy import delete, or_, select, tuple_
+from sqlalchemy import delete, or_, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -53,6 +52,7 @@ class ResolvedRunSkill:
     allowed_tools: tuple[str, ...]
     has_scripts: bool
     mounted: bool
+    activated: bool
     version_record: SkillVersion
 
 
@@ -62,6 +62,10 @@ async def agent_skill_ids(db: AsyncSession, agent_id: int) -> list[int]:
 
 async def has_active_agent_skills(db: AsyncSession, agent_id: int) -> bool:
     return await db.scalar(select(AgentSkill.id).where(AgentSkill.agent_id == agent_id).limit(1)) is not None
+
+
+async def list_run_mounted_skill_ids(db: AsyncSession, run_id: str) -> set[int]:
+    return set((await db.scalars(select(RunSkill.skill_id).where(RunSkill.run_id == run_id))).all())
 
 
 async def _load_selectable_skills(db: AsyncSession, skill_ids: Sequence[int], actor_id: int, *, lock: bool = False) -> list[Skill]:
@@ -171,7 +175,7 @@ async def snapshot_run_skills(
     *,
     extra_skill_ids: Sequence[int] = (),
 ) -> None:
-    """在创建 Run 的事务中批量固定 Agent 绑定与本轮临时挂载的 Skill 版本。"""
+    """在创建 Run 的事务中批量固定 Agent 绑定与本轮临时挂载的 Skill 版本（初始未激活，L3 按需水合）。"""
     agent_rows = (
         list((await db.scalars(select(AgentSkill).where(AgentSkill.agent_id == agent_id).order_by(AgentSkill.id))).all())
         if agent_id is not None
@@ -206,7 +210,7 @@ async def snapshot_run_skills(
         raise CustomException(status_code=409, custom_code=10005, detail="Skill 发布版本不可用")
     db.add_all(
         [
-            RunSkill(run_id=run_id, skill_id=skill_id, skill_version=version_num, is_deleted=0, status=1)
+            RunSkill(run_id=run_id, skill_id=skill_id, skill_version=version_num, activated=False, is_deleted=0, status=1)
             for skill_id, version_num in pairs
         ]
     )
@@ -227,6 +231,7 @@ async def load_run_mounted_summaries(db: AsyncSession, run_id: str, owner_id: in
                 Skill.enabled,
                 Skill.visibility,
                 SkillVersion.version,
+                SkillVersion.description,
                 SkillVersion.content_hash,
                 SkillVersion.allowed_tools,
                 SkillVersion.has_scripts,
@@ -257,6 +262,7 @@ async def load_run_mounted_summaries(db: AsyncSession, run_id: str, owner_id: in
         s_enabled,
         s_vis,
         ver,
+        v_desc,
         c_hash,
         allowed,
         has_scripts,
@@ -275,7 +281,7 @@ async def load_run_mounted_summaries(db: AsyncSession, run_id: str, owner_id: in
                 skill_id=sid,
                 owner_id=s_owner,
                 name=s_name,
-                description=s_desc,
+                description=v_desc or s_desc,
                 category=s_cat,
                 version=ver,
                 content_hash=c_hash,
@@ -347,6 +353,7 @@ async def resolve_run_skill(db: AsyncSession, run_id: str, actor_id: int, select
     """按确定性优先级（本轮挂载 > 本人私有 > 他人公开）实时鉴权解析目标 Skill 与固定版本。"""
     item: Skill | None = None
     pinned_version: int | None = None
+    activated = False
 
     if isinstance(selector, int) or (isinstance(selector, str) and selector.strip().isdigit()):
         target_id = int(selector)
@@ -360,16 +367,22 @@ async def resolve_run_skill(db: AsyncSession, run_id: str, actor_id: int, select
             )
         )
         if item is not None:
-            pinned_version = await db.scalar(
-                select(RunSkill.skill_version).where(RunSkill.run_id == run_id, RunSkill.skill_id == item.id).limit(1)
-            )
+            pinned_row = (
+                await db.execute(
+                    select(RunSkill.skill_version, RunSkill.activated)
+                    .where(RunSkill.run_id == run_id, RunSkill.skill_id == item.id)
+                    .limit(1)
+                )
+            ).first()
+            if pinned_row is not None:
+                pinned_version, activated = int(pinned_row[0]), bool(pinned_row[1])
     else:
         target_name = str(selector).strip()
         if not target_name:
             raise ValueError("请指定有效的 Skill 名称或 ID")
         mounted_row = (
             await db.execute(
-                select(Skill, RunSkill.skill_version)
+                select(Skill, RunSkill.skill_version, RunSkill.activated)
                 .join(RunSkill, RunSkill.skill_id == Skill.id)
                 .where(
                     RunSkill.run_id == run_id,
@@ -382,7 +395,7 @@ async def resolve_run_skill(db: AsyncSession, run_id: str, actor_id: int, select
             )
         ).first()
         if mounted_row is not None:
-            item, pinned_version = mounted_row[0], int(mounted_row[1])
+            item, pinned_version, activated = mounted_row[0], int(mounted_row[1]), bool(mounted_row[2])
         else:
             own_match = await db.scalar(
                 select(Skill).where(
@@ -414,7 +427,7 @@ async def resolve_run_skill(db: AsyncSession, run_id: str, actor_id: int, select
                 )
                 if len(public_matches) > 1:
                     choices = "、".join(f"id={m.id}（{m.description[:40]}）" for m in public_matches)
-                    raise ValueError(f"存在多个同名公开 Skill '{target_name}'，请改用 skill_id 精确指定：{choices}")
+                    raise ValueError(f"存在多个同名公开 Skill '{target_name}'，请改用整数 ID 精确指定：{choices}")
                 if len(public_matches) == 1:
                     item = public_matches[0]
 
@@ -431,7 +444,7 @@ async def resolve_run_skill(db: AsyncSession, run_id: str, actor_id: int, select
         skill_id=item.id,
         owner_id=item.owner_id,
         name=item.name,
-        description=item.description,
+        description=version.description or item.description,
         category=item.category,
         version=version.version,
         content_hash=version.content_hash,
@@ -440,21 +453,35 @@ async def resolve_run_skill(db: AsyncSession, run_id: str, actor_id: int, select
         allowed_tools=tuple(str(x) for x in (version.allowed_tools or ())),
         has_scripts=bool(version.has_scripts),
         mounted=mounted,
+        activated=activated,
         version_record=version,
     )
 
 
-async def pin_dynamic_run_skill(db: AsyncSession, run_id: str, skill_id: int, skill_version: int) -> None:
-    """动态激活 Skill 后在 RunSkill 中幂等固定版本，保障中断恢复与跨进程一致性。"""
+async def activate_run_skill(db: AsyncSession, run_id: str, skill_id: int, skill_version: int) -> bool:
+    """幂等标记本轮 Skill 已激活（动态发现则插入固定版本），返回本次是否发生状态变更。"""
+    updated = await db.execute(
+        update(RunSkill)
+        .where(RunSkill.run_id == run_id, RunSkill.skill_id == skill_id, RunSkill.activated.is_(False))
+        .values(activated=True)
+    )
+    if updated.rowcount:
+        return True
     existing = await db.scalar(select(RunSkill.id).where(RunSkill.run_id == run_id, RunSkill.skill_id == skill_id).limit(1))
     if existing is not None:
-        return
+        return False
     try:
         async with db.begin_nested():
-            db.add(RunSkill(run_id=run_id, skill_id=skill_id, skill_version=skill_version, is_deleted=0, status=1))
+            db.add(RunSkill(run_id=run_id, skill_id=skill_id, skill_version=skill_version, activated=True, is_deleted=0, status=1))
             await db.flush()
+        return True
     except IntegrityError:
-        return
+        await db.execute(
+            update(RunSkill)
+            .where(RunSkill.run_id == run_id, RunSkill.skill_id == skill_id)
+            .values(activated=True)
+        )
+        return True
 
 
 async def can_access_skill_result_source(db: AsyncSession, owner_id: int, skill_id: Any) -> bool:
@@ -474,92 +501,41 @@ async def load_sandbox_skill_manifest(
     sessions: async_sessionmaker[AsyncSession],
     run_id: str,
     owner_id: int,
-    activated_skill_ids: Sequence[int] = (),
     settings: AppSettings | None = None,
 ) -> list[SandboxSkillFileSpec]:
-    """L3 沙箱懒水合清单：仅返回轻量 SHA-256 描述符，沙箱命中缓存时 0 磁盘/S3 读取。
+    """L3 按激活懒水合清单：单条三表 JOIN 仅拉取本轮已通过 load_skill 激活且仍有效的 Skill。
 
-    覆盖本轮挂载（RunSkill）与动态激活（activated_skill_ids）的全部有效技能；
-    同一技能多文件并发未命中时通过单技能 asyncio.Lock 合并为最多 1 次 ZIP 读取与解压。
+    仅返回轻量 SHA-256 描述符（相对 /skills 根目录），沙箱命中缓存时 0 磁盘/S3 读取；
+    冷未命中并发读取由 ensure_version_package_dir 进程内单飞锁合并为最多 1 次 ZIP 拉取与解压。
     """
     active_settings = settings if settings is not None else AppSettings()
     async with sessions() as db:
-        mounted_rows = list((await db.scalars(select(RunSkill).where(RunSkill.run_id == run_id).order_by(RunSkill.id))).all())
-        pinned_by_id = {row.skill_id: row.skill_version for row in mounted_rows}
-        ordered_ids = [row.skill_id for row in mounted_rows]
-        for sid in activated_skill_ids:
-            if sid not in pinned_by_id and sid not in ordered_ids:
-                ordered_ids.append(sid)
-        if not ordered_ids:
-            return []
-
-        skills = list(
-            (
-                await db.scalars(
-                    select(Skill).where(
-                        Skill.id.in_(ordered_ids),
-                        Skill.is_deleted == 0,
-                        Skill.enabled.is_(True),
-                        Skill.current_version >= 1,
-                        or_(Skill.owner_id == owner_id, Skill.visibility == Visibility.PUBLIC),
-                    )
+        rows = (
+            await db.execute(
+                select(Skill, SkillVersion)
+                .join(RunSkill, RunSkill.skill_id == Skill.id)
+                .join(
+                    SkillVersion,
+                    (SkillVersion.skill_id == RunSkill.skill_id) & (SkillVersion.version == RunSkill.skill_version),
                 )
-            ).all()
-        )
-        by_id = {item.id: item for item in skills}
-        target_pairs: list[tuple[Skill, int]] = []
-        seen_names: set[str] = set()
-        for sid in ordered_ids:
-            item = by_id.get(sid)
-            if item is None or item.name in seen_names:
-                continue
-            seen_names.add(item.name)
-            target_pairs.append((item, pinned_by_id.get(sid, item.current_version)))
-        if not target_pairs:
-            return []
-
-        versions = list(
-            (
-                await db.scalars(
-                    select(SkillVersion).where(
-                        tuple_(SkillVersion.skill_id, SkillVersion.version).in_([(s.id, v) for s, v in target_pairs])
-                    )
+                .where(
+                    RunSkill.run_id == run_id,
+                    RunSkill.activated.is_(True),
+                    Skill.is_deleted == 0,
+                    Skill.enabled.is_(True),
+                    Skill.current_version >= 1,
+                    or_(Skill.owner_id == owner_id, Skill.visibility == Visibility.PUBLIC),
                 )
-            ).all()
-        )
-        version_map = {(v.skill_id, v.version): v for v in versions}
+                .order_by(RunSkill.id)
+            )
+        ).all()
 
     specs: list[SandboxSkillFileSpec] = []
-    for skill, version_num in target_pairs:
-        version = version_map.get((skill.id, version_num))
-        if version is None:
+    seen_names: set[str] = set()
+    for skill, version in rows:
+        if skill.name in seen_names:
             continue
-        # 仅锁定本轮水合内该单个 Skill 的本地解包，避免 asyncio.gather 并发读同包多文件时重复下载 ZIP。
-        skill_lock = asyncio.Lock()
-        cached_dir_box: list[Path] = []
-
-        async def _ensure_dir(
-            _owner_id: int = skill.owner_id,
-            _version: SkillVersion = version,
-            _lock: asyncio.Lock = skill_lock,
-            _box: list[Path] = cached_dir_box,
-        ) -> Path:
-            if _box:
-                return _box[0]
-            async with _lock:
-                if _box:
-                    return _box[0]
-                async with sessions() as fetch_db:
-                    resolved = await ensure_version_package_dir(
-                        fetch_db,
-                        _owner_id,
-                        _version,
-                        sandbox_storage_dir=active_settings.script_sandbox.storage_dir,
-                        artifact_settings=active_settings.artifact,
-                    )
-                _box.append(resolved)
-                return resolved
-
+        seen_names.add(skill.name)
         for entry in version.manifest or ():
             if not isinstance(entry, dict) or not entry.get("path"):
                 continue
@@ -567,13 +543,24 @@ async def load_sandbox_skill_manifest(
             sha = str(entry.get("sha256") or "")
             byte_size = int(entry.get("bytes") or 0)
 
-            async def _read_file(_ensure=_ensure_dir, _rel: str = rel) -> bytes:
-                pkg_dir = await _ensure()
+            async def _read_file(
+                _owner_id: int = skill.owner_id,
+                _version: SkillVersion = version,
+                _rel: str = rel,
+            ) -> bytes:
+                async with sessions() as fetch_db:
+                    pkg_dir = await ensure_version_package_dir(
+                        fetch_db,
+                        _owner_id,
+                        _version,
+                        sandbox_storage_dir=active_settings.script_sandbox.storage_dir,
+                        artifact_settings=active_settings.artifact,
+                    )
                 return await asyncio.to_thread(read_cached_file_bytes, pkg_dir, _rel)
 
             specs.append(
                 SandboxSkillFileSpec(
-                    rel_path=f"skills/{skill.name}/{rel}",
+                    rel_path=f"{skill.name}/{rel}",
                     sha256=sha,
                     byte_size=byte_size,
                     read_bytes=_read_file,

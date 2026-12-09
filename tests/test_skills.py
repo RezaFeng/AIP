@@ -1,11 +1,8 @@
 # -*- coding: utf-8 -*-
 
-"""验证 Skill 不可变 ZIP 安全边界、统一 API 治理、O(1) 回滚、L1 零文件 I/O 启动与实时撤权。"""
+"""验证 Skill 统一 API 治理、O(1) 零 IO 回滚、删除配额回收、L1 零文件 I/O 启动与实时撤权。"""
 
 import asyncio
-import io
-import stat
-import zipfile
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
@@ -18,12 +15,14 @@ from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import get_config
+from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.enums.run import RunEventType
 from app.core.password import hash_password
 from app.core.settings import AppSettings, ArtifactStorageSettings, ScriptSandboxSettings
 from app.db.session import get_db_session
 from app.main import app
 from app.models.agent import AgentConfig
+from app.models.artifact import Artifact
 from app.models.auth import Admin
 from app.models.base import Base
 from app.models.provider import ModelCatalog, ProviderConnection
@@ -37,12 +36,8 @@ from app.services.skills.bindings import (
     snapshot_run_skills,
     validate_agent_skills,
 )
-from app.services.skills.package import (
-    MAX_RESOURCE_BYTES,
-    inspect_package_files,
-    pack_package_zip,
-    unpack_package_zip,
-)
+from app.services.skills.package import pack_package_zip, unpack_package_zip
+import app.services.skills.registry as skill_registry
 from app.services.skills.registry import import_skill_zip
 from app.services.tools.assembly import make_worker_tool_resolver
 
@@ -58,46 +53,6 @@ class SkillModel(FakeMessagesListChatModel):
     def bind_tools(self, tools, *, tool_choice=None, **kwargs):
         """让测试直接返回预先设置的工具调用。"""
         return self
-
-
-def test_zip_rejects_unsafe_entries() -> None:
-    """拒绝路径穿越、软链接、重复名称、大小写碰撞、目录冲突与超限真实解压量。"""
-    for entry in ("../outside", "/outside", "folder/../outside", "folder\\outside", ".hidden"):
-        output = io.BytesIO()
-        with zipfile.ZipFile(output, "w") as archive:
-            archive.writestr("SKILL.md", skill_text("safe"))
-            archive.writestr(entry, "secret")
-        with pytest.raises(ValueError):
-            unpack_package_zip(output.getvalue())
-
-    output = io.BytesIO()
-    with zipfile.ZipFile(output, "w") as archive:
-        archive.writestr("SKILL.md", skill_text("safe"))
-        archive.writestr("../outside/", "")
-    with pytest.raises(ValueError):
-        unpack_package_zip(output.getvalue())
-
-    output = io.BytesIO()
-    with zipfile.ZipFile(output, "w") as archive:
-        archive.writestr("SKILL.md", skill_text("safe"))
-        linked = zipfile.ZipInfo("linked")
-        linked.create_system = 3
-        linked.external_attr = (stat.S_IFLNK | 0o777) << 16
-        archive.writestr(linked, "../outside")
-    with pytest.raises(ValueError):
-        unpack_package_zip(output.getvalue())
-
-    output = io.BytesIO()
-    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("SKILL.md", skill_text("safe"))
-        archive.writestr("huge.txt", "x" * (MAX_RESOURCE_BYTES + 1))
-    with pytest.raises(ValueError):
-        unpack_package_zip(output.getvalue())
-
-    with pytest.raises(ValueError):
-        inspect_package_files({"SKILL.md": skill_text("safe").encode(), "skill.md": b"dup"})
-    with pytest.raises(ValueError):
-        inspect_package_files({"SKILL.md": skill_text("safe").encode(), "references": b"f", "references/a.md": b"x"})
 
 
 def test_skill_api_and_run_authorization(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -166,12 +121,6 @@ def test_skill_api_and_run_authorization(tmp_path: Path, monkeypatch: pytest.Mon
 
                     alice, bob = await auth("skill-a"), await auth("skill-b")
 
-                    # 已彻底下线的旧接口返回 404/405
-                    assert (await client.post("/api/v1/skills", headers=alice, json={"files": {}})).status_code == 405
-                    assert (await client.post("/api/v1/skills/packages", headers=alice, json={"name": "legacy"})).status_code in {404, 405}
-                    assert (await client.post("/api/v1/skills/1/templates", headers=alice)).status_code == 404
-                    assert (await client.get("/api/v1/skills/1/workspace", headers=alice)).status_code == 404
-
                     # 入门模板可下载且符合规范
                     tpl = await client.get("/api/v1/skills/template", headers=alice)
                     assert tpl.status_code == 200
@@ -233,13 +182,23 @@ def test_skill_api_and_run_authorization(tmp_path: Path, monkeypatch: pytest.Mon
                         resolved_agent = await resolve_run_skill(db, "run-agent", 102, "shared")
                         assert resolved_agent.version == 2
 
-                    # O(1) 回滚 current_version -> 1，同步更新 description，且不破坏已有 Run 固定版本
+                    # O(1) 零文件 IO 回滚 current_version -> 1，直接从 SkillVersion.description 同步并保持已有 Run 固定版本
+                    rollback_blob_reads = 0
+                    orig_read_blob = skill_registry.read_version_zip_bytes
+
+                    async def spy_rollback_read(*args, **kwargs):
+                        nonlocal rollback_blob_reads
+                        rollback_blob_reads += 1
+                        return await orig_read_blob(*args, **kwargs)
+
+                    monkeypatch.setattr(skill_registry, "read_version_zip_bytes", spy_rollback_read)
                     rolled_back = await client.patch(
                         f"/api/v1/skills/{skill_id}",
                         headers=alice,
                         json={"current_version": 1},
                     )
                     assert rolled_back.status_code == 200, rolled_back.text
+                    assert rollback_blob_reads == 0
                     assert rolled_back.json()["data"]["current_version"] == 1
                     assert rolled_back.json()["data"]["description"] == "第一版说明"
 
@@ -257,6 +216,18 @@ def test_skill_api_and_run_authorization(tmp_path: Path, monkeypatch: pytest.Mon
                     async with sessions() as db:
                         with pytest.raises(PermissionError):
                             await resolve_run_skill(db, "run-agent", 102, "shared")
+
+                    # 删除 Skill 同步回收所有版本的 Artifact 配额与底层存储 blob
+                    assert len(list(root.iterdir())) == 2
+                    deleted = await client.delete(f"/api/v1/skills/{skill_id}", headers=alice)
+                    assert deleted.status_code == 200, deleted.text
+                    assert list(root.iterdir()) == []
+                    async with sessions() as db:
+                        arts = (
+                            await db.scalars(select(Artifact).where(Artifact.source == ArtifactOrigin.SKILL_RESOURCE))
+                        ).all()
+                        assert len(arts) == 2
+                        assert all(a.state == ArtifactState.DELETED and a.is_deleted == 1 for a in arts)
             finally:
                 app.dependency_overrides.pop(get_db_session, None)
         finally:

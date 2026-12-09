@@ -195,7 +195,7 @@ class BaseConfig(BaseSettings):
     SCRIPT_DEPENDENCY_STORAGE_DIR: str = ".run-private/tool-environments"
     SCRIPT_DEPENDENCY_BUILD_TIMEOUT_SECONDS: int = 180
     SCRIPT_EXECUTION_TIMEOUT_SECONDS: int = Field(default=30, gt=0, description="单次正式脚本执行时限", examples=[120])
-    SCRIPT_TEST_TIMEOUT_SECONDS: int = Field(default=10, gt=0, description="Tool 及 Skill 脚本试运行时限", examples=[30])
+    SCRIPT_TEST_TIMEOUT_SECONDS: int = Field(default=10, gt=0, description="脚本工具试运行时限", examples=[30])
     SCRIPT_SANDBOX_STORAGE_DIR: str = Field(
         default=".run-private/tool-sandbox",
         min_length=1,

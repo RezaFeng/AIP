@@ -523,3 +523,115 @@ def test_allowed_tools_intersects_with_agent_authorized_tools(tmp_path: Path, mo
             await engine.dispose()
 
     asyncio.run(exercise())
+
+
+def test_run_skill_script_large_plain_text_output_delivers_txt_artifact(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """run_skill_script 返回超过预览阈值的非 JSON 纯文本时应平滑落盘为 .txt 产物并可分页回读，不抛 JSONDecodeError。"""
+    from app.core.settings import RunRuntimeSettings
+    from app.services.runs.lifecycle import claim_run
+    from app.services.skills.registry import import_skill_zip
+    from app.services.tools.builtin.tool_results import read_result_page
+
+    root = tmp_path / "artifacts"
+    root.mkdir(mode=0o700)
+    sandbox_dir = tmp_path / "sandbox"
+    sandbox_dir.mkdir(mode=0o700)
+    settings = AppSettings(
+        artifact=ArtifactStorageSettings(storage_dir=str(root), storage_backend="local"),
+        script_sandbox=ScriptSandboxSettings(storage_dir=str(sandbox_dir)),
+        run=RunRuntimeSettings(script_result_preview_bytes=256),
+    )
+
+    async def exercise() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'plain_output.db'}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            async with sessions.begin() as db:
+                db.add(Admin(id=1, username="u1", password=hash_password("StrongPassword123"), role=UserRole.USER, status=1, is_deleted=0))
+                db.add(
+                    ProviderConnection(
+                        id=1,
+                        name="p",
+                        name_key="p",
+                        kind=ProviderKind.OLLAMA,
+                        base_url="http://localhost:11434/v1",
+                        creator_id=1,
+                        status=1,
+                        is_deleted=0,
+                    )
+                )
+                db.add(
+                    ModelCatalog(
+                        id=1,
+                        provider_id=1,
+                        external_id="m",
+                        display_name="M",
+                        capabilities=[ModelCapability.TEXT, ModelCapability.TOOLS],
+                        verified_capabilities=[ModelCapability.TEXT, ModelCapability.TOOLS],
+                        capabilities_verified=True,
+                        context_window=16384,
+                        creator_id=1,
+                        status=1,
+                        is_deleted=0,
+                    )
+                )
+            raw_zip = _build_zip(
+                {
+                    "SKILL.md": "---\nname: plain-reporter\ndescription: 输出纯文本报告\n---\n\nRun scripts/report.py\n",
+                    "scripts/report.py": "print('plain')\n",
+                },
+                root_dir="plain-reporter/",
+            )
+            async with sessions() as db:
+                skill, _, _ = await import_skill_zip(db, 1, raw_zip, artifact_settings=settings.artifact)
+            async with sessions.begin() as db:
+                db.add(AgentConfig(id=1, owner_id=1, name="Plain Agent", default_model_id=1, enabled=True, version=1))
+                db.add(AgentSkill(agent_id=1, skill_id=skill.id, skill_version=1))
+                await db.flush()
+                run = await create_run(db, 1, agent_id=1, model_id=1, input_text="generate plain report")
+                await snapshot_run_skills(db, run.id, 1, 1)
+                claimed = await claim_run(db, run.id)
+
+            plain_body = "\n".join(f"LINE-{idx:03d}: 非 JSON 业务纯文本输出明细" for idx in range(40))
+
+            async def fake_run_script(language, source, arguments, timeout_seconds, **kwargs):
+                assert kwargs.get("allow_plain_output") is True
+                return plain_body
+
+            monkeypatch.setattr(skill_tool_source, "run_script", fake_run_script)
+            resolver = make_worker_tool_resolver(sessions, settings=settings)
+            async with sessions() as db:
+                tools = (await resolver(db, claimed)).tools
+            from app.services.tools.execution import TOOL_RUNTIME_CONFIG_KEY, ToolInvocationRuntime
+
+            runner = next(t for t in tools if t.name == "run_skill_script")
+            delivered = json.loads(
+                await runner.ainvoke(
+                    {"skill": "plain-reporter", "path": "scripts/report.py"},
+                    config={"configurable": {TOOL_RUNTIME_CONFIG_KEY: ToolInvocationRuntime(tool_call_id="call-plain-1")}},
+                )
+            )
+            assert delivered["delivery"] == "stored"
+            assert delivered["media_type"] == "text/plain"
+            assert delivered["filename"].endswith(".txt")
+            assert delivered["source"]["skill_id"] == skill.id
+
+            async with sessions() as db:
+                page = await read_result_page(
+                    db,
+                    delivered["artifact_id"],
+                    1,
+                    offset=0,
+                    max_chars=5000,
+                    run_id=claimed.id,
+                    settings=settings,
+                )
+                assert page["fragment_format"] == "plain_text_fragment"
+                assert page["complete"] is True
+                assert page["text_fragment"] == plain_body
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())

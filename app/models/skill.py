@@ -35,6 +35,7 @@ class SkillVersion(CustomBaseModel):
 
     skill_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="Skill ID")
     version: Mapped[int] = mapped_column(Integer, nullable=False, comment="不可变版本号")
+    description: Mapped[str] = mapped_column(String(1024), nullable=False, default="", comment="该版本 SKILL.md 简介")
     content_hash: Mapped[str] = mapped_column(String(64), nullable=False, comment="规范化文件包内容 SHA-256")
     package_artifact_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="规范化不可变 ZIP 资源 ID")
     manifest: Mapped[list] = mapped_column(JSON, nullable=False, comment="包内文件元数据清单")
@@ -71,3 +72,4 @@ class RunSkill(CustomBaseModel):
     run_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="运行 ID")
     skill_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="Skill ID")
     skill_version: Mapped[int] = mapped_column(Integer, nullable=False, comment="运行固定版本号")
+    activated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, comment="本轮是否已通过 load_skill 激活并允许沙箱只读水合")

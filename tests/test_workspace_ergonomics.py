@@ -18,6 +18,7 @@ from app.services.sandbox.grep_kernel import (
     grep_directory,
     is_binary_bytes,
     is_noise_relpath,
+    normalize_skill_relpath,
     normalize_workspace_relpath,
 )
 
@@ -25,15 +26,22 @@ from app.services.sandbox.grep_kernel import (
 def test_normalize_workspace_relpath_handles_prefix_root_and_rejects_escapes() -> None:
     assert normalize_workspace_relpath("drafts/a.md") == "drafts/a.md"
     assert normalize_workspace_relpath("/workspace/drafts/a.md") == "drafts/a.md"
-    assert normalize_workspace_relpath("  /workspace/skills/demo/SKILL.md  ") == "skills/demo/SKILL.md"
     assert normalize_workspace_relpath("", allow_root=True) == ""
     assert normalize_workspace_relpath(".", allow_root=True) == ""
     assert normalize_workspace_relpath("/workspace", allow_root=True) == ""
     assert normalize_workspace_relpath("/workspace/", allow_root=True) == ""
 
-    for bad in ("", ".", "/workspace", "../escape", "a/../b", "/etc/passwd", "/input/a.txt", ".yp-meta", "sub/.yp-hidden", "a\\b", "a\x00b"):
+    assert normalize_skill_relpath("/skills/demo/SKILL.md") == "demo/SKILL.md"
+    assert normalize_skill_relpath("  /skills/demo/references/a.md  ") == "demo/references/a.md"
+    assert normalize_skill_relpath("/skills", allow_root=True) == ""
+    assert normalize_skill_relpath("/skills/", allow_root=True) == ""
+
+    for bad in ("", ".", "/workspace", "../escape", "a/../b", "/etc/passwd", "/input/a.txt", "/skills/a.md", ".yp-meta", "sub/.yp-hidden", "a\\b", "a\x00b"):
         with pytest.raises(ValueError):
             normalize_workspace_relpath(bad)
+    for bad_skill in ("", ".", "/skills", "../escape", "/skills/../a", "/skills/.hidden"):
+        with pytest.raises(ValueError):
+            normalize_skill_relpath(bad_skill)
 
 
 def test_is_binary_bytes_detects_nul_and_magic_headers() -> None:
@@ -373,6 +381,7 @@ def test_glob_and_grep_workspace_files_tools_including_mtime_order_and_skills(tm
     from app.services.tools.builtin.workspace import (
         glob_workspace_files_tool,
         grep_workspace_files_tool,
+        read_workspace_file_tool,
         write_workspace_file_tool,
     )
 
@@ -380,45 +389,50 @@ def test_glob_and_grep_workspace_files_tools_including_mtime_order_and_skills(tm
         engine, sessions, claimed, ctx, settings, manager = await _create_workspace_run_env(tmp_path)
         try:
             writer = write_workspace_file_tool(ctx)
+            reader = read_workspace_file_tool(ctx)
             globber = glob_workspace_files_tool(ctx)
             grepper = grep_workspace_files_tool(ctx)
 
             await writer.ainvoke({"path": "drafts/older.md", "content": "# 旧稿\n关键字：Alpha\n"})
             with pytest.raises(ToolException, match="只读"):
-                await writer.coroutine(path="skills/demo/references/spec.md", content="# 禁止改写\n")
+                await writer.coroutine(path="/skills/demo/references/spec.md", content="# 禁止改写\n")
             await writer.ainvoke({"path": "drafts/newer.py", "content": "VALUE = 'Alpha'\n"})
 
             handle = await manager.acquire_for_run(sessions, claimed, settings)
-            await handle.instance.write_file("skills/demo/references/spec.md", "# 规范\n公式：fn(a[0]) = 1\n".encode("utf-8"))
+            await handle.instance.write_skill_file("demo/references/spec.md", "# 规范\n公式：fn(a[0]) = 1\n".encode("utf-8"))
             ws_dir = handle.instance.workspace_dir
             os.utime(ws_dir / "drafts/older.md", ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
-            os.utime(ws_dir / "skills/demo/references/spec.md", ns=(1_750_000_000_000_000_000, 1_750_000_000_000_000_000))
             os.utime(ws_dir / "drafts/newer.py", ns=(1_800_000_000_000_000_000, 1_800_000_000_000_000_000))
 
+            # /workspace 列表与独立只读 /skills 彻底隔离
             all_listed = json.loads(await globber.ainvoke({}))
-            assert all_listed["total_matches"] == 3
+            assert all_listed["total_matches"] == 2
             assert all_listed["truncated"] is False
             assert [f["path"] for f in all_listed["files"]] == [
                 "drafts/newer.py",
-                "skills/demo/references/spec.md",
                 "drafts/older.md",
             ]
 
-            md_only = json.loads(await globber.ainvoke({"pattern": "**/*.md", "path": "skills/demo"}))
-            assert [f["path"] for f in md_only["files"]] == ["skills/demo/references/spec.md"]
+            md_only = json.loads(await globber.ainvoke({"pattern": "**/*.md", "path": "/skills/demo"}))
+            assert [f["path"] for f in md_only["files"]] == ["/skills/demo/references/spec.md"]
+            assert md_only["files"][0]["workspace_path"] == "/skills/demo/references/spec.md"
+
+            read_skill = json.loads(await reader.ainvoke({"path": "/skills/demo/references/spec.md"}))
+            assert read_skill["path"] == "/skills/demo/references/spec.md"
+            assert "公式：fn(a[0]) = 1" in read_skill["content"]
 
             grep_fixed = json.loads(
                 await grepper.ainvoke(
                     {
                         "pattern": "fn(a[0])",
-                        "path": "skills/demo",
+                        "path": "/skills/demo",
                         "fixed_strings": True,
                         "context_lines": 1,
                     }
                 )
             )
             assert grep_fixed["matched_files"] == 1
-            assert grep_fixed["matches"][0]["path"] == "skills/demo/references/spec.md"
+            assert grep_fixed["matches"][0]["path"] == "/skills/demo/references/spec.md"
             assert grep_fixed["matches"][0]["lines"] == ["1-# 规范", "2:公式：fn(a[0]) = 1"]
 
             grep_files = json.loads(
@@ -565,7 +579,13 @@ def test_e2e_harness_run_with_mounted_skill_glob_grep_read_edit_and_publish(tmp_
                     AIMessage(
                         content="",
                         tool_calls=[
-                            {"id": "tc-1", "name": "glob_workspace_files", "args": {"pattern": "**/*.md", "path": "skills"}}
+                            {"id": "tc-0", "name": "load_skill", "args": {"skill": "policy-pack"}}
+                        ],
+                    ),
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {"id": "tc-1", "name": "glob_workspace_files", "args": {"pattern": "**/*.md", "path": "/skills"}}
                         ],
                     ),
                     AIMessage(
@@ -574,7 +594,7 @@ def test_e2e_harness_run_with_mounted_skill_glob_grep_read_edit_and_publish(tmp_
                             {
                                 "id": "tc-2",
                                 "name": "grep_workspace_files",
-                                "args": {"pattern": "SLA=", "path": "skills/policy-pack", "fixed_strings": True, "context_lines": 1},
+                                "args": {"pattern": "SLA=", "path": "/skills/policy-pack", "fixed_strings": True, "context_lines": 1},
                             }
                         ],
                     ),
@@ -584,7 +604,7 @@ def test_e2e_harness_run_with_mounted_skill_glob_grep_read_edit_and_publish(tmp_
                             {
                                 "id": "tc-3",
                                 "name": "read_workspace_file",
-                                "args": {"path": "skills/policy-pack/references/guide.md", "start_line": 2, "max_lines": 3},
+                                "args": {"path": "/skills/policy-pack/references/guide.md", "start_line": 2, "max_lines": 3},
                             }
                         ],
                     ),
@@ -642,7 +662,8 @@ def test_e2e_harness_run_with_mounted_skill_glob_grep_read_edit_and_publish(tmp_
                 name: json.loads(body.split("\n\n<system-reminder>", 1)[0])
                 for name, body in scripted.seen_tool_outputs
             }
-            assert any(item["path"] == "skills/policy-pack/references/guide.md" for item in by_tool["glob_workspace_files"]["files"])
+            assert by_tool["load_skill"]["sandbox_root"] == "/skills/policy-pack/"
+            assert any(item["path"] == "/skills/policy-pack/references/guide.md" for item in by_tool["glob_workspace_files"]["files"])
             assert by_tool["grep_workspace_files"]["matches"][0]["lines"] == [
                 "2-第一条：常规预算",
                 "3:第二条：关键指标 SLA=99.95%",

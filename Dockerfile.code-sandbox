@@ -51,11 +51,11 @@ COPY sandbox/code_interpreter_entrypoint.sh /opt/code-interpreter/code-interpret
 
 RUN groupadd --gid 10001 ypoint && \
     useradd --uid 10001 --gid 10001 --no-create-home ypoint && \
-    mkdir -p /app /workspace /input /work && \
+    mkdir -p /app /workspace /input /skills /work && \
     chmod 0755 /opt/code-interpreter/code-interpreter.sh && \
     chmod -R a+rX /opt/code-sandbox /usr/share/fonts/soe /opt/code-interpreter && \
     chmod 0755 /app && \
-    chmod 0777 /workspace /input /work
+    chmod 0777 /workspace /input /skills /work
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

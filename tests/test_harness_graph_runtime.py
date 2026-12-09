@@ -631,6 +631,7 @@ def test_unified_skill_tool_source_exposes_load_skill_without_read_file(tmp_path
             async with sessions() as db:
                 pinned = (await db.scalars(select(RunSkill).where(RunSkill.run_id == claimed.id))).all()
                 assert {row.skill_id for row in pinned} == {mounted_skill.id, discoverable_skill.id}
+                assert all(row.activated is True for row in pinned)
         finally:
             await engine.dispose()
 

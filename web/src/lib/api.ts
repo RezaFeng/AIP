@@ -432,6 +432,7 @@ export type Skill = {
 };
 export type SkillVersionSummary = {
   version: number;
+  description?: string;
   content_hash: string;
   file_count: number;
   total_bytes: number;

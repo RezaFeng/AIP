@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { App as AntApp, Alert, Button, Input, Modal, Popconfirm, Select, Space, Switch, Tag, Tooltip, Upload } from "antd";
 import { Download, FileArchive, RefreshCw, Search, Trash2, Upload as UploadIcon } from "lucide-react";
 import { useLocation, useNavigate } from "react-router-dom";
@@ -11,9 +11,23 @@ export default function Skills({ userId }: { userId: number }) {
   const { message } = AntApp.useApp();
   const navigate = useNavigate();
   const { search } = useLocation();
-  const { data: items, error, loading, loadedAt, refresh: reload } = useResourceQuery<Skill[]>(listSkills, []);
   const { params, page, update, changePage } = useDirectoryParams();
   const query = params.get("q") ?? "";
+  const [debouncedQuery, setDebouncedQuery] = useState(query.trim());
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setDebouncedQuery("");
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedQuery(trimmed), 200);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+  const fetchSkills = useCallback(
+    () => listSkills(debouncedQuery ? { q: debouncedQuery } : undefined),
+    [debouncedQuery],
+  );
+  const { data: items, error, loading, loadedAt, refresh: reload } = useResourceQuery<Skill[]>(fetchSkills, []);
   const owner = params.get("scope");
   const scope = owner === "mine" || owner === "public" ? owner : "all";
   const group = params.get("group") ?? "all";
@@ -45,11 +59,14 @@ export default function Skills({ userId }: { userId: number }) {
   }
 
   const filtered = items.filter((item) =>
-    `${item.name} ${item.description} ${item.category || ""}`.toLowerCase().includes(query.toLowerCase())
-    && (scope === "all" || (scope === "mine" ? item.owner_id === userId : item.owner_id !== userId))
+    (scope === "all" || (scope === "mine" ? item.owner_id === userId : item.owner_id !== userId))
     && (group === "all" || item.category === group),
   );
-  const groups = [...new Set(items.map((item) => item.category).filter((value): value is string => Boolean(value)))];
+  const groups = [...new Set([
+    ...items.map((item) => item.category).filter((value): value is string => Boolean(value)),
+    ...(group !== "all" ? [group] : []),
+  ])];
+  const hasFilters = Boolean(query.trim()) || scope !== "all" || group !== "all";
   const tags = (item: Skill) => (
     <>
       <Tag>{item.visibility === "public" ? "公开" : "私有"}</Tag>
@@ -112,7 +129,7 @@ export default function Skills({ userId }: { userId: number }) {
           onClientPageChange={changePage}
           scrollX={900}
           empty={
-            items.length
+            items.length || hasFilters
               ? <ResourceEmpty description="没有匹配的 Skill，请调整筛选条件"><Button onClick={resetFilters}>清除筛选</Button></ResourceEmpty>
               : <ResourceEmpty description="还没有 Skill"><Button type="primary" onClick={openImport}>导入第一个 Skill ZIP</Button></ResourceEmpty>
           }
@@ -128,7 +145,7 @@ export default function Skills({ userId }: { userId: number }) {
         />
       </section>
       <Modal title="导入 Skill 文件包" open={uploadOpen} onCancel={() => !busy && setUploadOpen(false)} footer={null}>
-        <p>上传符合标准 `SKILL.md` 格式的 ZIP（不超过 32 MiB，可含 references/、scripts/ 与 assets/），校验通过后直接发布为不可变 v1。</p>
+        <p>上传符合标准 <code>SKILL.md</code> 格式的 ZIP（不超过 32 MiB，可含 <code>references/</code>、<code>scripts/</code> 与 <code>assets/</code>），校验通过后直接发布为不可变 v1。</p>
         {formError && <Alert type="error" showIcon message={formError} style={{ marginBottom: 12 }} />}
         <label className="resource-field">
           <span>分组（可选）</span>

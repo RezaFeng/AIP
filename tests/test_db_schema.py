@@ -652,3 +652,62 @@ def test_skill_immutable_package_migration_104_roundtrip(tmp_path: Path) -> None
 
     migrate("upgrade", "head")
     migrate("check")
+
+
+def test_skill_migration_105_roundtrip(tmp_path: Path) -> None:
+    """验证 105 迁移补齐 SkillVersion.description 回填与 RunSkill.activated 持久化激活列并可逆回滚。"""
+    database = tmp_path / "skill-105-migration.db"
+    env = os.environ.copy()
+    env.update(
+        {
+            "DB_BACKEND": "sqlite",
+            "SQLITE_DATABASE": str(database),
+        },
+    )
+    root = Path(__file__).resolve().parents[1]
+
+    def migrate(*args: str) -> None:
+        subprocess.run([sys.executable, "-m", "alembic", *args], cwd=root, env=env, check=True, capture_output=True, text=True)
+
+    migrate("upgrade", "104")
+    with sqlite3.connect(database) as connection:
+        ts = "2026-12-09 00:00:00"
+        audit_cols = "is_deleted, status, create_time, update_time, create_timestamp, update_timestamp"
+        audit_vals = (0, 1, ts, ts, 1796745600, 1796745600)
+        connection.execute(
+            f"INSERT INTO yp_admin (id, username, password, role, is_tourist, token_version, {audit_cols}) "
+            "VALUES (1, 'u1', 'x', 'user', 0, 0, ?, ?, ?, ?, ?, ?)",
+            audit_vals,
+        )
+        connection.execute(
+            f"INSERT INTO yp_skill (id, owner_id, name, description, visibility, enabled, current_version, {audit_cols}) "
+            "VALUES (10, 1, 'demo-skill', '历史简介', 'private', 1, 1, ?, ?, ?, ?, ?, ?)",
+            audit_vals,
+        )
+        connection.execute(
+            "INSERT INTO yp_skill_version "
+            "(id, skill_id, version, content_hash, package_artifact_id, manifest, allowed_tools, has_scripts, "
+            f"frontmatter_meta, file_count, total_bytes, {audit_cols}) "
+            "VALUES (100, 10, 1, 'abc', 'art-100', '[]', '[]', 0, '{}', 1, 10, ?, ?, ?, ?, ?, ?)",
+            audit_vals,
+        )
+        connection.commit()
+
+    migrate("upgrade", "105")
+    with sqlite3.connect(database) as connection:
+        sv_cols = {row[1] for row in connection.execute("PRAGMA table_info(yp_skill_version)")}
+        assert "description" in sv_cols
+        desc = connection.execute("SELECT description FROM yp_skill_version WHERE id = 100").fetchone()[0]
+        assert desc == "历史简介"
+        rs_cols = {row[1] for row in connection.execute("PRAGMA table_info(yp_run_skill)")}
+        assert "activated" in rs_cols
+
+    migrate("downgrade", "104")
+    with sqlite3.connect(database) as connection:
+        sv_cols = {row[1] for row in connection.execute("PRAGMA table_info(yp_skill_version)")}
+        assert "description" not in sv_cols
+        rs_cols = {row[1] for row in connection.execute("PRAGMA table_info(yp_run_skill)")}
+        assert "activated" not in rs_cols
+
+    migrate("upgrade", "head")
+    migrate("check")

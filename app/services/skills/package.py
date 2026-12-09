@@ -24,7 +24,7 @@ import zipfile
 import yaml
 
 from app.core.enums.skill import SkillFileKind
-from app.core.settings import resolve_sandbox_root
+from app.core.settings import SKILL_PACKAGE_CACHE_SUBDIR, resolve_sandbox_root
 
 NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 MAX_NAME_LENGTH = 64
@@ -137,16 +137,8 @@ def classify_file_kind(path: str) -> SkillFileKind:
         return SkillFileKind.REFERENCE
     if path.startswith("scripts/"):
         return SkillFileKind.SCRIPT
-    if path.startswith("assets/templates/"):
-        return SkillFileKind.TEMPLATE
-    if path.startswith("assets/schemas/"):
-        return SkillFileKind.SCHEMA
     suffix = PurePosixPath(path).suffix.lower()
     return SkillFileKind.TEXT if suffix in TEXT_SUFFIXES else SkillFileKind.ASSET
-
-
-def is_text_path(path: str) -> bool:
-    return PurePosixPath(path).suffix.lower() in TEXT_SUFFIXES
 
 
 def is_executable_script_path(path: str) -> bool:
@@ -242,7 +234,7 @@ def build_starter_template_zip() -> bytes:
             "SKILL.md": TEMPLATE_SKILL_MD,
             "references/guide.md": "# 参考资料\n\n在此记录任务按需查阅的业务规范、口径说明或模板示例。\n",
             "scripts/validate.py": 'import json, sys\nprint(json.dumps({"valid": bool(json.load(sys.stdin))}))\n',
-            "assets/README.md": "# 静态资产\n\n在此存放模板、Schema 或二进制素材，激活技能后将在沙箱 `/workspace/skills/<skill>/assets/` 只读可用。\n",
+            "assets/README.md": "# 静态资产\n\n在此存放模板、Schema 或二进制素材，通过 load_skill 激活后将在沙箱 `/skills/<skill>/assets/` 只读可用。\n",
         },
         root_prefix="example-skill/",
     )
@@ -380,7 +372,7 @@ def inspect_package_files(raw_files: Mapping[str, bytes]) -> ParsedSkillPackage:
                 warnings.append(f"{path}: 引用文件 {ref} 不在包内")
 
     content_hash = compute_package_digest(manifest)
-    canonical_zip = pack_package_zip(normalized_files)
+    canonical_zip = pack_package_zip(normalized_files, root_prefix=f"{frontmatter.name}/")
     return ParsedSkillPackage(
         frontmatter=frontmatter,
         files=normalized_files,
@@ -399,20 +391,11 @@ def parse_skill_zip(raw_zip: bytes) -> ParsedSkillPackage:
     return inspect_package_files(unpack_package_zip(raw_zip))
 
 
-def list_executable_script_paths(manifest: Sequence[Mapping[str, Any]]) -> list[str]:
-    """从版本清单中提取 scripts/ 下的 Python/Bash 脚本路径。"""
-    return sorted(
-        str(entry["path"])
-        for entry in manifest
-        if isinstance(entry, Mapping) and isinstance(entry.get("path"), str) and is_executable_script_path(entry["path"])
-    )
-
-
 def package_cache_dir(content_hash: str, *, storage_dir: str = ".run-private/tool-sandbox") -> Path:
     """解析按包摘要隔离的内容寻址本地只读缓存目录。"""
     if re.fullmatch(r"[a-f0-9]{64}", content_hash or "") is None:
         raise ValueError("Skill 包摘要无效")
-    return resolve_sandbox_root(storage_dir) / "packages" / content_hash
+    return resolve_sandbox_root(storage_dir) / SKILL_PACKAGE_CACHE_SUBDIR / content_hash
 
 
 def _remove_readonly_tree(path: Path) -> None:

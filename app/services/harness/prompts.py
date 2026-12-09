@@ -233,9 +233,9 @@ PROMPT_GROUP_POLICIES: dict[str, str] = {
         "（先用 glob_workspace_files / grep_workspace_files 定位文件与行号，"
         "再用 read_workspace_file 按行号范围读取，最后用 edit_workspace_file 精确修改并去除行号前缀），"
         "避免使用 execute_bash 执行脆弱的 find/grep/cat/sed 拼接或覆盖改写。"
-        "沙箱内 /input 为外部上传与挂载资料的独立只读目录，/workspace 为同会话持久化读写工作目录"
-        "（所有草稿、图表与生成文档均保存在 /workspace，确认定稿后通过唯一入口 publish_workspace_file 发布为用户可下载交付物），"
-        "已激活 Skill 包的静态资产与脚本按需只读挂载于 /workspace/skills/<skill_name>/（拒绝写入或修改）。"
+        "沙箱内 /input 为外部上传与挂载资料的独立只读目录，/skills/<skill_name>/ 为已激活 Skill 包静态资产与脚本的独立只读目录（拒绝写入或修改），"
+        "/workspace 为同会话持久化读写工作目录（所有草稿、图表与生成文档均保存在 /workspace，"
+        "确认定稿后通过唯一入口 publish_workspace_file 发布为用户可下载交付物）。"
     ),
     "progressive_loading": (
         "- 渐进式能力加载：当任务命中 <available_skills> 列表中的技能时，优先调用 load_skill 读取完整 SKILL.md 指令或包内参考文件；"

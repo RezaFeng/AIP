@@ -150,6 +150,9 @@ class AppSettings:
     workspace: WorkspaceSettings = field(default_factory=WorkspaceSettings)
 
 
+SKILL_PACKAGE_CACHE_SUBDIR = "packages"
+
+
 def resolve_sandbox_root(storage_dir: str | Path = ".run-private/tool-sandbox") -> Path:
     root = Path(storage_dir).expanduser()
     if not root.is_absolute():

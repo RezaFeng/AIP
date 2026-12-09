@@ -340,24 +340,25 @@ def test_dynamic_skill_tool_source_discovery_pinning_and_live_revocation(tmp_pat
             assert any(item["id"] == skill_ids[0] and item["mounted"] is True for item in search_result["skills"])
             assert any(item["id"] == skill_ids[1] and item["mounted"] is False for item in search_result["skills"])
 
-            # 动态加载未预挂载 Skill：返回剥离 frontmatter 后的正文 + 分组资源清单，并幂等固定到 yp_run_skill
-            loaded = json.loads(await load_tool.ainvoke({"skill_id": skill_ids[1]}))
+            # 动态加载未预挂载 Skill：返回剥离 frontmatter 后的正文 + 分组资源清单（无冗余 files 字段），并持久化激活到 yp_run_skill
+            loaded = json.loads(await load_tool.ainvoke({"skill": skill_ids[1]}))
             assert loaded["skill_id"] == skill_ids[1]
             assert "执行核查步骤 2" in loaded["instructions"]
             assert "name: finance-audit-2" not in loaded["instructions"]
             assert [item["path"] for item in loaded["resources"]["references"]] == ["references/guide.md"]
-            assert "SKILL.md" in loaded["files"]
+            assert "files" not in loaded
 
             async with sessions() as db:
-                pinned = {row.skill_id for row in (await db.scalars(select(RunSkill).where(RunSkill.run_id == claimed_partial.id))).all()}
-                assert pinned == {skill_ids[0], skill_ids[1]}
+                rows = (await db.scalars(select(RunSkill).where(RunSkill.run_id == claimed_partial.id))).all()
+                by_skill = {row.skill_id: row.activated for row in rows}
+                assert by_skill == {skill_ids[0]: False, skill_ids[1]: True}
 
             # 运行期停用立即拦截
             async with sessions.begin() as db:
                 revoked = await db.get(Skill, skill_ids[1])
                 revoked.enabled = False
             with pytest.raises(ToolException, match="授权已失效"):
-                await load_tool.ainvoke({"skill_id": skill_ids[1]})
+                await load_tool.ainvoke({"skill": skill_ids[1]})
         finally:
             await engine.dispose()
 

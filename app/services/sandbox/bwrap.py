@@ -26,8 +26,10 @@ from app.services.sandbox.contract import (
     truncate_text,
     validate_input_filename,
     validate_sandbox_relpath,
+    validate_skill_relpath,
 )
 from app.services.sandbox.grep_kernel import WorkspaceGrepQuery, grep_directory
+from app.services.sandbox.resources import remove_tree
 
 
 _BWRAP_REPL_SOURCE = """import json
@@ -131,13 +133,14 @@ class LocalBwrapInstance:
         self.root_dir = root_dir
         self.workspace_dir = root_dir / "workspace"
         self.inputs_dir = root_dir / "input"
+        self.skills_dir = root_dir / "skills"
         self.ctrl_dir = root_dir / "ctrl"
         self._bwrap_bin = bwrap_bin
         self._bwrap_mode = bwrap_mode
         self._registry = registry
         self._repl_proc: asyncio.subprocess.Process | None = None
         self._seq = 0
-        for d in (self.workspace_dir, self.inputs_dir, self.ctrl_dir):
+        for d in (self.workspace_dir, self.inputs_dir, self.skills_dir, self.ctrl_dir):
             d.mkdir(mode=0o755, parents=True, exist_ok=True)
         (self.ctrl_dir / "kernel.py").write_text(_BWRAP_REPL_SOURCE, encoding="utf-8")
 
@@ -180,6 +183,9 @@ class LocalBwrapInstance:
                 "--ro-bind",
                 str(self.inputs_dir),
                 "/input",
+                "--ro-bind",
+                str(self.skills_dir),
+                "/skills",
                 "--bind",
                 str(self.ctrl_dir),
                 "/ctrl",
@@ -298,6 +304,7 @@ class LocalBwrapInstance:
                 {
                     "WORKSPACE_DIR": str(self.workspace_dir),
                     "INPUT_DIR": str(self.inputs_dir),
+                    "SKILLS_DIR": str(self.skills_dir),
                 }
             )
         if env:
@@ -449,9 +456,9 @@ class LocalBwrapInstance:
         return await asyncio.to_thread(self._list_sync)
 
     async def grep_files(self, query: WorkspaceGrepQuery) -> dict[str, Any]:
-        if query.root not in {"workspace", "input"}:
-            raise ValueError("root 必须为 workspace 或 input")
-        target_dir = self.inputs_dir if query.root == "input" else self.workspace_dir
+        if query.root not in {"workspace", "input", "skills"}:
+            raise ValueError("root 必须为 workspace、input 或 skills")
+        target_dir = self.inputs_dir if query.root == "input" else self.skills_dir if query.root == "skills" else self.workspace_dir
         return await asyncio.to_thread(grep_directory, target_dir, query)
 
     async def write_input_file(self, filename: str, data: bytes) -> int:
@@ -519,12 +526,98 @@ class LocalBwrapInstance:
 
         return await asyncio.to_thread(_do)
 
+    def _safe_skill_host_path(self, rel_path: str) -> Path:
+        clean = validate_skill_relpath(rel_path)
+        base = self.skills_dir.resolve()
+        current = base
+        for part in clean.split("/"):
+            candidate = current / part
+            if candidate.is_symlink():
+                raise ValueError("不允许访问或写入符号链接技能路径")
+            current = candidate
+        resolved = current.resolve()
+        if not resolved.is_relative_to(base) or resolved == base:
+            raise ValueError("目标路径超出 /skills 允许边界")
+        return resolved
+
+    async def write_skill_file(self, rel_path: str, data: bytes) -> int:
+        def _do() -> int:
+            self.skills_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+            target = self._safe_skill_host_path(rel_path)
+            target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            if target.exists():
+                with suppress(OSError):
+                    os.chmod(target, 0o600)
+                target.unlink(missing_ok=True)
+            target.write_bytes(data)
+            os.chmod(target, 0o444)
+            return len(data)
+
+        return await asyncio.to_thread(_do)
+
+    async def read_skill_file(self, rel_path: str) -> bytes:
+        def _do() -> bytes:
+            target = self._safe_skill_host_path(rel_path)
+            if target.is_symlink() or not target.is_file():
+                raise FileNotFoundError(f"技能文件不存在：{rel_path}")
+            return target.read_bytes()
+
+        return await asyncio.to_thread(_do)
+
+    async def delete_skill_file(self, rel_path: str) -> None:
+        def _do() -> None:
+            target = self._safe_skill_host_path(rel_path)
+            if target.exists() or target.is_symlink():
+                with suppress(OSError):
+                    os.chmod(target, 0o600)
+                target.unlink(missing_ok=True)
+            base = self.skills_dir.resolve()
+            parent = target.parent
+            while parent != base and parent.is_relative_to(base):
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
+
+        await asyncio.to_thread(_do)
+
+    async def list_skill_files(self) -> list[SandboxFileEntry]:
+        def _do() -> list[SandboxFileEntry]:
+            if not self.skills_dir.is_dir():
+                return []
+            base = self.skills_dir.resolve()
+            items: list[SandboxFileEntry] = []
+            for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+                dirnames[:] = [
+                    d for d in sorted(dirnames) if not d.startswith(".") and not (Path(dirpath) / d).is_symlink()
+                ]
+                for fname in sorted(filenames):
+                    if fname.startswith("."):
+                        continue
+                    full = Path(dirpath) / fname
+                    if full.is_symlink():
+                        continue
+                    try:
+                        st = full.lstat()
+                    except FileNotFoundError:
+                        continue
+                    if stat.S_ISREG(st.st_mode):
+                        items.append(
+                            SandboxFileEntry(
+                                path=full.relative_to(base).as_posix(),
+                                byte_size=st.st_size,
+                                mtime_ns=int(st.st_mtime_ns),
+                            )
+                        )
+            return items
+
+        return await asyncio.to_thread(_do)
+
     async def export_workspace_tar(self) -> bytes:
         def _do() -> bytes:
             files: dict[str, bytes] = {}
             for entry in self._list_sync():
-                if entry.path == "skills" or entry.path.startswith("skills/"):
-                    continue
                 files[entry.path] = (self.workspace_dir / entry.path).read_bytes()
             return build_safe_tar_gz(files)
 
@@ -547,7 +640,8 @@ class LocalBwrapInstance:
         self._registry.pop(self.sandbox_id, None)
         await self._kill_repl()
         if self.root_dir.exists():
-            await asyncio.to_thread(shutil.rmtree, self.root_dir, True)
+            with suppress(OSError):
+                await asyncio.to_thread(remove_tree, self.root_dir)
 
 
 class LocalBwrapBackend:

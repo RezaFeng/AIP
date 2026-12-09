@@ -123,6 +123,7 @@ class _StaticSandboxInstance:
         self.context_id: str | None = f"ctx-{sandbox_id}"
         self.files: dict[str, bytes] = {}
         self.inputs: dict[str, bytes] = {}
+        self.skills: dict[str, bytes] = {}
 
     async def exec_python(self, code: str, *, timeout_seconds: int):
         from app.services.sandbox.contract import SandboxExecResult
@@ -184,11 +185,17 @@ class _StaticSandboxInstance:
     async def grep_files(self, query):
         from app.services.sandbox.grep_kernel import grep_bytes_map
 
-        return grep_bytes_map(self.files, query)
+        target = self.inputs if query.root == "input" else self.skills if query.root == "skills" else self.files
+        return grep_bytes_map(target, query)
 
     async def write_input_file(self, filename: str, data: bytes) -> int:
         self.inputs[filename] = data
         return len(data)
+
+    async def read_input_file(self, filename: str) -> bytes:
+        if filename not in self.inputs:
+            raise FileNotFoundError(filename)
+        return self.inputs[filename]
 
     async def delete_input_file(self, filename: str) -> None:
         self.inputs.pop(filename, None)
@@ -199,6 +206,26 @@ class _StaticSandboxInstance:
         return [
             SandboxFileEntry(path=name, byte_size=len(raw))
             for name, raw in sorted(self.inputs.items())
+        ]
+
+    async def write_skill_file(self, rel_path: str, data: bytes) -> int:
+        self.skills[rel_path] = data
+        return len(data)
+
+    async def read_skill_file(self, rel_path: str) -> bytes:
+        if rel_path not in self.skills:
+            raise FileNotFoundError(rel_path)
+        return self.skills[rel_path]
+
+    async def delete_skill_file(self, rel_path: str) -> None:
+        self.skills.pop(rel_path, None)
+
+    async def list_skill_files(self):
+        from app.services.sandbox.contract import SandboxFileEntry
+
+        return [
+            SandboxFileEntry(path=p, byte_size=len(raw))
+            for p, raw in sorted(self.skills.items())
         ]
 
     async def export_workspace_tar(self) -> bytes:

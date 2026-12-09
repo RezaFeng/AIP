@@ -37,6 +37,7 @@ from app.services.sandbox.contract import (
     truncate_text,
     validate_input_filename,
     validate_sandbox_relpath,
+    validate_skill_relpath,
 )
 from app.services.sandbox.grep_kernel import GREP_KERNEL_SOURCE, WorkspaceGrepQuery
 from app.services.sandbox.resources import SandboxConfigurationError, SandboxExecutionError
@@ -363,13 +364,14 @@ class OpenSandboxInstance:
         return items
 
     async def grep_files(self, query: WorkspaceGrepQuery) -> dict[str, Any]:
-        if query.root not in {"workspace", "input"}:
-            raise ValueError("root 必须为 workspace 或 input")
+        if query.root not in {"workspace", "input", "skills"}:
+            raise ValueError("root 必须为 workspace、input 或 skills")
+        grep_root = "/input" if query.root == "input" else "/skills" if query.root == "skills" else "/workspace"
         payload = await self._run_json_helper(
             GREP_KERNEL_SOURCE,
             envs={
                 "YP_GREP_QUERY": json.dumps(query.to_dict(), ensure_ascii=False),
-                "YP_GREP_ROOT": "/input" if query.root == "input" else "/workspace",
+                "YP_GREP_ROOT": grep_root,
             },
             action_label="沙箱内容检索",
         )
@@ -411,6 +413,49 @@ class OpenSandboxInstance:
         items.sort(key=lambda item: item.path)
         return items
 
+    async def write_skill_file(self, rel_path: str, data: bytes) -> int:
+        clean = validate_skill_relpath(rel_path)
+        full_path = f"/skills/{clean}"
+        parent = str(Path(full_path).parent)
+        if parent != "/skills":
+            await self._sandbox.files.create_directories([WriteEntry(path=parent, mode=755)])
+        with suppress(Exception):
+            await self._sandbox.files.delete_files([full_path])
+        await self._sandbox.files.write_file(full_path, data, mode=444)
+        return len(data)
+
+    async def read_skill_file(self, rel_path: str) -> bytes:
+        clean = validate_skill_relpath(rel_path)
+        try:
+            return await self._sandbox.files.read_bytes(f"/skills/{clean}")
+        except Exception as exc:
+            raise FileNotFoundError(f"技能文件不存在：{clean}") from exc
+
+    async def delete_skill_file(self, rel_path: str) -> None:
+        clean = validate_skill_relpath(rel_path)
+        with suppress(Exception):
+            await self._sandbox.files.delete_files([f"/skills/{clean}"])
+
+    async def list_skill_files(self) -> list[SandboxFileEntry]:
+        try:
+            entries = await self._sandbox.files.search(SearchEntry(path="/skills", pattern="*"))
+        except SandboxException as exc:
+            if _is_sandbox_missing_error(exc):
+                return []
+            raise
+        items: list[SandboxFileEntry] = []
+        prefix = "/skills/"
+        for entry in entries:
+            if entry.entry_type != "file" or not entry.path.startswith(prefix):
+                continue
+            rel = entry.path[len(prefix) :]
+            parts = rel.split("/")
+            if not rel or any(part.startswith(".") for part in parts):
+                continue
+            items.append(SandboxFileEntry(path=rel, byte_size=int(entry.size), mtime_ns=_entry_mtime_ns(entry)))
+        items.sort(key=lambda item: item.path)
+        return items
+
     async def export_workspace_tar(self) -> bytes:
         tmp_archive = "/tmp/.yp-ws-export.tar.gz"
         py_src = (
@@ -420,7 +465,7 @@ class OpenSandboxInstance:
             "total = 0\n"
             f"tf = tarfile.open('{tmp_archive}', 'w:gz')\n"
             "for d, dirs, files in os.walk(base, followlinks=False):\n"
-            "  dirs[:] = [x for x in sorted(dirs) if not x.startswith('.yp-') and not (d == base and x == 'skills')]\n"
+            "  dirs[:] = [x for x in sorted(dirs) if not x.startswith('.yp-')]\n"
             "  for f in sorted(files):\n"
             "    if f.startswith('.yp-'):\n"
             "      continue\n"

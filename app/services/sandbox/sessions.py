@@ -36,7 +36,7 @@ class SandboxSkillFileSpec:
 
 
 SandboxSkillPackageLoader = Callable[
-    [async_sessionmaker[AsyncSession], str, int, Sequence[int], AppSettings],
+    [async_sessionmaker[AsyncSession], str, int, AppSettings],
     Awaitable[Sequence[SandboxSkillFileSpec]],
 ]
 _SANDBOX_SKILL_PACKAGE_LOADER: SandboxSkillPackageLoader | None = None
@@ -79,7 +79,7 @@ class ManagedSandboxHandle:
     synced_inputs: dict[str, dict[str, str | int]]
     mounted_inputs: list[dict[str, str | int]] = field(default_factory=list)
     last_renewed_at: float = 0.0
-    hydrated_skill_signature: tuple[int, ...] | None = None
+    hydrated_skill_revision: int | None = None
 
 
 async def resolve_sandbox_scope(db: AsyncSession, run: AgentRun) -> SandboxScope:
@@ -116,12 +116,11 @@ class SandboxSessionManager:
         self._ephemeral_instances: dict[str, SandboxInstance] = {}
         self._active_instances: dict[str, SandboxInstance] = {}
         self._run_handles: dict[str, ManagedSandboxHandle] = {}
-        self._run_activated_skills: dict[str, list[int]] = {}
+        self._run_skill_revision: dict[str, int] = {}
 
-    def activate_run_skill(self, run_id: str, skill_id: int) -> None:
-        bucket = self._run_activated_skills.setdefault(run_id, [])
-        if skill_id not in bucket:
-            bucket.append(skill_id)
+    def notify_run_skill_activated(self, run_id: str) -> None:
+        """通知沙箱管理器当前 Run 激活了新的 Skill，下次沙箱操作将按哈希差量水合 /skills。"""
+        self._run_skill_revision[run_id] = self._run_skill_revision.get(run_id, 0) + 1
 
     @property
     def backend(self) -> SandboxBackend:
@@ -235,11 +234,11 @@ class SandboxSessionManager:
             max_input_bytes=max_input_bytes,
             extra_input_ids=extra_input_ids,
         )
-        desired_skill_sig = tuple(self._run_activated_skills.get(run.id, ()))
-        need_skill_sync = handle.hydrated_skill_signature != desired_skill_sig and _SANDBOX_SKILL_PACKAGE_LOADER is not None
+        current_skill_rev = self._run_skill_revision.get(run.id, 0)
+        need_skill_sync = handle.hydrated_skill_revision != current_skill_rev and _SANDBOX_SKILL_PACKAGE_LOADER is not None
         skill_specs: list[SandboxSkillFileSpec] = []
         if need_skill_sync:
-            skill_specs = list(await _SANDBOX_SKILL_PACKAGE_LOADER(sessions, run.id, run.owner_id, desired_skill_sig, settings))
+            skill_specs = list(await _SANDBOX_SKILL_PACKAGE_LOADER(sessions, run.id, run.owner_id, settings))
 
         root = artifact_root(settings.artifact)
         desired_names = {safe_name for safe_name, _ in desired_inputs}
@@ -290,7 +289,7 @@ class SandboxSessionManager:
                 if old_key.startswith("skill:") and old_key not in desired_skill_keys:
                     stale_rel = old_key.removeprefix("skill:")
                     with suppress(FileNotFoundError, ValueError, OSError):
-                        await handle.instance.delete_file(stale_rel)
+                        await handle.instance.delete_skill_file(stale_rel)
                     del new_synced[old_key]
                     changed = True
 
@@ -310,10 +309,10 @@ class SandboxSessionManager:
             if pending_specs:
                 fetched_blobs = await asyncio.gather(*(spec.read_bytes() for _, _, spec in pending_specs))
                 for (sync_key, rel_skill_path, spec), raw_blob in zip(pending_specs, fetched_blobs, strict=True):
-                    await handle.instance.write_file(rel_skill_path, raw_blob, append=False)
+                    await handle.instance.write_skill_file(rel_skill_path, raw_blob)
                     new_synced[sync_key] = {"sha256": spec.sha256, "byte_size": len(raw_blob)}
                     changed = True
-            handle.hydrated_skill_signature = desired_skill_sig
+            handle.hydrated_skill_revision = current_skill_rev
 
         handle.mounted_inputs = mounted_summary
         if changed:
@@ -398,7 +397,7 @@ class SandboxSessionManager:
 
     async def close_run(self, run_id: str) -> None:
         self._run_handles.pop(run_id, None)
-        self._run_activated_skills.pop(run_id, None)
+        self._run_skill_revision.pop(run_id, None)
         ephemeral = self._ephemeral_instances.pop(run_id, None)
         if ephemeral is not None:
             self._active_instances.pop(ephemeral.sandbox_id, None)
@@ -407,7 +406,7 @@ class SandboxSessionManager:
 
     async def aclose(self) -> None:
         self._run_handles.clear()
-        self._run_activated_skills.clear()
+        self._run_skill_revision.clear()
         for inst in list(self._ephemeral_instances.values()):
             self._active_instances.pop(inst.sandbox_id, None)
             with suppress(Exception):

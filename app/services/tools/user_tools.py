@@ -617,7 +617,7 @@ class ScriptToolSource:
                             "error": ToolFeedbackFailure.SCRIPT_INPUT_REJECTED,
                             "message": str(exc),
                             "retryable": True,
-                            "guidance": "脚本已执行并拒绝本次输入。请依据校验提示和 Skill 规则修正真实参数，"
+                            "guidance": "脚本已执行并拒绝本次输入。请依据校验提示与参数 Schema 修正真实参数，"
                             "使用新的调用 ID 再调用；不要删除真实发现项或编造审核依据。",
                         },
                         ensure_ascii=False,

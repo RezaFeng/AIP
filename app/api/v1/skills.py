@@ -117,15 +117,7 @@ async def update_skill(
     db: AsyncSession = Depends(get_db_session),
 ):
     """调整分组、可见性、启停状态，或 O(1) 切换 current_version 到任意历史不可变版本。"""
-    app_settings = get_config().to_app_settings()
-    skill, version = await update_skill_metadata(
-        db,
-        skill_id,
-        actor.id,
-        body,
-        artifact_settings=app_settings.artifact,
-        sandbox_storage_dir=app_settings.script_sandbox.storage_dir,
-    )
+    skill, version = await update_skill_metadata(db, skill_id, actor.id, body)
     return api_response(data=serialize_skill_output(skill, version), datetime_format=False)
 
 
@@ -244,6 +236,7 @@ async def delete_skill(
     actor: Admin = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db_session),
 ):
-    """逻辑删除并立即禁止后续装载与动态加载。"""
-    await delete_owned_skill(db, skill_id, actor.id)
+    """逻辑删除并立即禁止后续装载与动态加载，同时回收底层不可变包存储与配额。"""
+    app_settings = get_config().to_app_settings()
+    await delete_owned_skill(db, skill_id, actor.id, artifact_settings=app_settings.artifact)
     return api_response(message="Skill 已删除")

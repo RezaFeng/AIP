@@ -775,7 +775,7 @@ async def reconcile_checkpoint(ctx: RunExecutionContext, runtime: HarnessRuntime
     invocation = {
         "messages": [*history_seed, *ctx.context_messages, HumanMessage(content=ctx.input_content)],
         "deferred_tool_selection": {"run_id": ctx.run_id, "names": []},
-        "active_skill_state": {"run_id": ctx.run_id, "allowed_tools": None, "activated_skill_ids": []},
+        "active_skill_state": {"run_id": ctx.run_id, "allowed_tools": None},
         "task_list": inherited_task_list,
         "steps_since_task_update": 0,
     }

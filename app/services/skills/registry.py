@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 
-"""Skill 不可变包仓库服务：导入发布、版本治理、只读检索、文件预览与 ZIP 导出。"""
+"""Skill 不可变包仓库服务：导入发布、O(1) 版本回滚与导出、进程内单飞缓存与资源配额回收。"""
 
 import asyncio
 from collections.abc import Collection, Sequence
@@ -11,10 +11,11 @@ import re
 import tempfile
 from typing import Any
 from uuid import uuid4
+from weakref import WeakValueDictionary
 import zipfile
 
 from botocore.exceptions import BotoCoreError, ClientError
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -34,15 +35,26 @@ from app.services.skills.package import (
     has_cached_package,
     materialize_package_cache,
     normalize_package_path,
-    pack_package_zip,
     package_cache_dir,
-    parse_skill_frontmatter,
     parse_skill_zip,
     read_cached_file_bytes,
-    unpack_package_zip,
 )
 
 _QUERY_SPLIT_RE = re.compile(r"[\s,/|;:：，、]+")
+
+# 进程内按 (storage_dir, content_hash) 维度的单飞锁表：
+# 仅在本地缓存冷未命中时串行化同一不可变包的 ZIP 下载与解压，避免并发 Run / HTTP 惊群；
+# 使用 WeakValueDictionary 在全部协程释放引用后自动回收，无内存泄漏，且跨进程仍由原子 os.rename 兜底。
+_CACHE_SINGLEFLIGHT_LOCKS: WeakValueDictionary[tuple[str, str], asyncio.Lock] = WeakValueDictionary()
+
+
+def _singleflight_lock(storage_dir: str, content_hash: str) -> asyncio.Lock:
+    key = (str(storage_dir), content_hash)
+    lock = _CACHE_SINGLEFLIGHT_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _CACHE_SINGLEFLIGHT_LOCKS[key] = lock
+    return lock
 
 
 def serialize_skill_output(skill: Skill, version: SkillVersion | None = None) -> dict[str, Any]:
@@ -73,6 +85,7 @@ def serialize_skill_output(skill: Skill, version: SkillVersion | None = None) ->
 def serialize_version_output(version: SkillVersion) -> dict[str, Any]:
     return {
         "version": version.version,
+        "description": version.description,
         "content_hash": version.content_hash,
         "file_count": version.file_count,
         "total_bytes": version.total_bytes,
@@ -106,6 +119,22 @@ async def get_visible_skill(db: AsyncSession, skill_id: int, actor_id: int) -> S
 
 async def get_skill_version(db: AsyncSession, skill_id: int, version_number: int) -> SkillVersion | None:
     return await db.scalar(select(SkillVersion).where(SkillVersion.skill_id == skill_id, SkillVersion.version == version_number))
+
+
+async def _resolve_visible_version(
+    db: AsyncSession,
+    skill_id: int,
+    version_number: int | None,
+    actor_id: int,
+) -> tuple[Skill, SkillVersion]:
+    item = await get_visible_skill(db, skill_id, actor_id)
+    target_version = item.current_version if version_number is None else version_number
+    if item.owner_id != actor_id and target_version != item.current_version:
+        raise CustomException(status_code=404, custom_code=10002, detail="版本不存在")
+    fixed = await get_skill_version(db, skill_id, target_version)
+    if fixed is None:
+        raise CustomException(status_code=404, custom_code=10002, detail="版本不存在")
+    return item, fixed
 
 
 def _tokenize_query(query: str | None) -> list[str]:
@@ -206,11 +235,11 @@ async def _validate_package_entries(
 ) -> list[dict[str, Any]]:
     """逐项校验包内二进制格式与可选恶意内容扫描，返回补全 MIME 的最终清单。"""
     active = artifact_settings if artifact_settings is not None else ArtifactStorageSettings()
-    updated_manifest: list[dict[str, Any]] = []
     need_temp = active.require_malware_scan or any(not entry["is_text"] for entry in parsed.manifest)
     if not need_temp:
         return [dict(entry) for entry in parsed.manifest]
 
+    updated_manifest: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="yp-skill-check-") as temp_dir:
         tmp_root = Path(temp_dir)
         for idx, entry in enumerate(parsed.manifest):
@@ -228,6 +257,43 @@ async def _validate_package_entries(
     return updated_manifest
 
 
+async def _parse_and_validate_zip(
+    raw_zip: bytes,
+    *,
+    artifact_settings: ArtifactStorageSettings | None = None,
+) -> tuple[ParsedSkillPackage, list[dict[str, Any]]]:
+    try:
+        parsed = await asyncio.to_thread(parse_skill_zip, raw_zip)
+        final_manifest = await _validate_package_entries(parsed, artifact_settings=artifact_settings)
+    except (ValueError, zipfile.BadZipFile, ArtifactValidationError) as exc:
+        raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
+    return parsed, final_manifest
+
+
+def _build_skill_version(
+    skill_id: int,
+    version_num: int,
+    artifact_id: str,
+    parsed: ParsedSkillPackage,
+    final_manifest: list[dict[str, Any]],
+) -> SkillVersion:
+    return SkillVersion(
+        skill_id=skill_id,
+        version=version_num,
+        description=parsed.frontmatter.description,
+        content_hash=parsed.content_hash,
+        package_artifact_id=artifact_id,
+        manifest=final_manifest,
+        allowed_tools=list(parsed.frontmatter.allowed_tools),
+        has_scripts=parsed.has_scripts,
+        frontmatter_meta=dict(parsed.frontmatter.extra_metadata),
+        file_count=parsed.file_count,
+        total_bytes=parsed.total_bytes,
+        status=1,
+        is_deleted=0,
+    )
+
+
 async def _store_canonical_bundle(
     db: AsyncSession,
     owner_id: int,
@@ -236,8 +302,11 @@ async def _store_canonical_bundle(
     *,
     artifact_settings: ArtifactStorageSettings | None = None,
 ) -> tuple[Artifact, Path]:
-    """将规范化不可变 ZIP 作为单一私有资源落盘/上传，并返回待提交实体。"""
+    """将规范化不可变单根 ZIP 作为单一私有资源落盘/上传，并返回待提交实体。"""
     active = artifact_settings if artifact_settings is not None else ArtifactStorageSettings()
+    with db.no_autoflush:
+        await enforce_owner_quota(db, owner_id, add_count=1, add_bytes=len(canonical_zip), settings=active)
+
     root = artifact_root(active)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     key = uuid4().hex
@@ -263,8 +332,6 @@ async def _store_canonical_bundle(
         if using_s3(active):
             await store_blob(root, key, target, settings=active)
             target.unlink(missing_ok=True)
-        with db.no_autoflush:
-            await enforce_owner_quota(db, owner_id, add_count=1, add_bytes=len(canonical_zip), settings=active)
     except BaseException:
         target.unlink(missing_ok=True)
         try:
@@ -304,15 +371,14 @@ async def import_skill_zip(
     artifact_settings: ArtifactStorageSettings | None = None,
 ) -> tuple[Skill, SkillVersion, tuple[str, ...]]:
     """直接导入标准 Skill ZIP 并原子发布 v1，无草稿中间态。"""
-    try:
-        parsed = await asyncio.to_thread(parse_skill_zip, raw_zip)
-        final_manifest = await _validate_package_entries(parsed, artifact_settings=artifact_settings)
-    except (ValueError, zipfile.BadZipFile, ArtifactValidationError) as exc:
-        raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
-
+    parsed, final_manifest = await _parse_and_validate_zip(raw_zip, artifact_settings=artifact_settings)
     clean_category = category.strip() if isinstance(category, str) and category.strip() else None
-    if clean_category is not None and len(clean_category) > 64:
-        raise CustomException(status_code=400, custom_code=10006, detail="分组名称最多 64 字符")
+
+    existing_id = await db.scalar(
+        select(Skill.id).where(Skill.owner_id == owner_id, Skill.name == parsed.frontmatter.name, Skill.is_deleted == 0).limit(1)
+    )
+    if existing_id is not None:
+        raise CustomException(status_code=409, custom_code=10005, detail="已存在同名 Skill，如需更新请上传新版本")
 
     artifact: Artifact | None = None
     target: Path | None = None
@@ -338,20 +404,7 @@ async def import_skill_zip(
         db.add(artifact)
         db.add(skill)
         await db.flush()
-        version = SkillVersion(
-            skill_id=skill.id,
-            version=1,
-            content_hash=parsed.content_hash,
-            package_artifact_id=artifact.id,
-            manifest=final_manifest,
-            allowed_tools=list(parsed.frontmatter.allowed_tools),
-            has_scripts=parsed.has_scripts,
-            frontmatter_meta=dict(parsed.frontmatter.extra_metadata),
-            file_count=parsed.file_count,
-            total_bytes=parsed.total_bytes,
-            status=1,
-            is_deleted=0,
-        )
+        version = _build_skill_version(skill.id, 1, artifact.id, parsed, final_manifest)
         db.add(version)
         audit(db, "skill.published", actor_id=owner_id, target_id=skill.id)
         await db.commit()
@@ -377,11 +430,7 @@ async def publish_skill_version(
     artifact_settings: ArtifactStorageSettings | None = None,
 ) -> tuple[Skill, SkillVersion, tuple[str, ...]]:
     """上传新 ZIP 为已有 Skill 原子发布不可变新版本 v(N+1)。"""
-    try:
-        parsed = await asyncio.to_thread(parse_skill_zip, raw_zip)
-        final_manifest = await _validate_package_entries(parsed, artifact_settings=artifact_settings)
-    except (ValueError, zipfile.BadZipFile, ArtifactValidationError) as exc:
-        raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
+    parsed, final_manifest = await _parse_and_validate_zip(raw_zip, artifact_settings=artifact_settings)
 
     artifact: Artifact | None = None
     target: Path | None = None
@@ -407,20 +456,7 @@ async def publish_skill_version(
             artifact_settings=artifact_settings,
         )
         db.add(artifact)
-        version = SkillVersion(
-            skill_id=skill.id,
-            version=next_version,
-            content_hash=parsed.content_hash,
-            package_artifact_id=artifact.id,
-            manifest=final_manifest,
-            allowed_tools=list(parsed.frontmatter.allowed_tools),
-            has_scripts=parsed.has_scripts,
-            frontmatter_meta=dict(parsed.frontmatter.extra_metadata),
-            file_count=parsed.file_count,
-            total_bytes=parsed.total_bytes,
-            status=1,
-            is_deleted=0,
-        )
+        version = _build_skill_version(skill.id, next_version, artifact.id, parsed, final_manifest)
         db.add(version)
         skill.description = parsed.frontmatter.description
         skill.current_version = next_version
@@ -444,11 +480,8 @@ async def update_skill_metadata(
     skill_id: int,
     owner_id: int,
     body: SkillUpdateIn,
-    *,
-    artifact_settings: ArtifactStorageSettings | None = None,
-    sandbox_storage_dir: str = ".run-private/tool-sandbox",
 ) -> tuple[Skill, SkillVersion]:
-    """更新 Skill 分组、可见性、启停状态或 O(1) 回滚 current_version。"""
+    """更新 Skill 分组、可见性、启停状态或 O(1) 零 IO 回滚 current_version。"""
     skill = await get_owned_skill(db, skill_id, owner_id, lock=True)
     fields_set = body.model_fields_set
     if "category" in fields_set:
@@ -468,17 +501,9 @@ async def update_skill_metadata(
         raise CustomException(status_code=404, custom_code=10002, detail="目标 Skill 版本不存在")
 
     if body.current_version is not None and body.current_version != skill.current_version:
-        package_dir = await ensure_version_package_dir(
-            db,
-            skill.owner_id,
-            version,
-            sandbox_storage_dir=sandbox_storage_dir,
-            artifact_settings=artifact_settings,
-        )
-        skill_md_raw = await asyncio.to_thread(read_cached_file_bytes, package_dir, "SKILL.md")
-        fm = parse_skill_frontmatter(skill_md_raw.decode("utf-8"))
         skill.current_version = body.current_version
-        skill.description = fm.description
+        if version.description:
+            skill.description = version.description
 
     audit(db, "skill.updated", actor_id=owner_id, target_id=skill.id)
     await db.commit()
@@ -486,14 +511,53 @@ async def update_skill_metadata(
     return skill, version
 
 
-async def delete_owned_skill(db: AsyncSession, skill_id: int, actor_id: int) -> None:
-    """逻辑删除并立即阻止后续装载与动态调用。"""
+async def delete_owned_skill(
+    db: AsyncSession,
+    skill_id: int,
+    actor_id: int,
+    *,
+    artifact_settings: ArtifactStorageSettings | None = None,
+) -> None:
+    """逻辑删除 Skill，同时回收关联版本 ZIP 资源记录与底层存储，立即释放用户配额。"""
     item = await get_owned_skill(db, skill_id, actor_id, lock=True)
+    artifact_ids = list(
+        (await db.scalars(select(SkillVersion.package_artifact_id).where(SkillVersion.skill_id == item.id))).all()
+    )
+    storage_keys: list[str] = []
+    if artifact_ids:
+        storage_keys = list(
+            (
+                await db.scalars(
+                    select(Artifact.storage_key).where(
+                        Artifact.id.in_(artifact_ids),
+                        Artifact.owner_id == actor_id,
+                        Artifact.source == ArtifactOrigin.SKILL_RESOURCE,
+                    )
+                )
+            ).all()
+        )
+        await db.execute(
+            update(Artifact)
+            .where(
+                Artifact.id.in_(artifact_ids),
+                Artifact.owner_id == actor_id,
+                Artifact.source == ArtifactOrigin.SKILL_RESOURCE,
+            )
+            .values(state=ArtifactState.DELETED, is_deleted=1)
+        )
     item.is_deleted = 1
     item.enabled = False
     item.name = f"_deleted_{item.id}"
     audit(db, "skill.deleted", actor_id=actor_id, target_id=item.id)
     await db.commit()
+
+    if storage_keys:
+        root = artifact_root(artifact_settings)
+        for key in storage_keys:
+            try:
+                await delete_blob(root, key, settings=artifact_settings)
+            except Exception:
+                pass
 
 
 async def read_version_zip_bytes(
@@ -503,7 +567,7 @@ async def read_version_zip_bytes(
     *,
     artifact_settings: ArtifactStorageSettings | None = None,
 ) -> bytes:
-    """读取并校验不可变版本的规范化 ZIP 原始字节。"""
+    """读取并校验不可变版本的规范化单根 ZIP 原始字节。"""
     item = await db.get(Artifact, version.package_artifact_id)
     if (
         item is None
@@ -536,17 +600,21 @@ async def ensure_version_package_dir(
     sandbox_storage_dir: str = ".run-private/tool-sandbox",
     artifact_settings: ArtifactStorageSettings | None = None,
 ) -> Path:
-    """优先命中内容寻址只读缓存；冷启动仅执行 1 次规范化 ZIP 读取并原子物化。"""
+    """优先命中内容寻址只读缓存；冷启动按 content_hash 进程内单飞去重，仅执行 1 次 ZIP 拉取与原子物化。"""
     target = package_cache_dir(version.content_hash, storage_dir=sandbox_storage_dir)
     if await asyncio.to_thread(has_cached_package, target, version.content_hash):
         return target
-    canonical_zip = await read_version_zip_bytes(db, owner_id, version, artifact_settings=artifact_settings)
-    return await asyncio.to_thread(
-        materialize_package_cache,
-        version.content_hash,
-        canonical_zip,
-        storage_dir=sandbox_storage_dir,
-    )
+    lock = _singleflight_lock(sandbox_storage_dir, version.content_hash)
+    async with lock:
+        if await asyncio.to_thread(has_cached_package, target, version.content_hash):
+            return target
+        canonical_zip = await read_version_zip_bytes(db, owner_id, version, artifact_settings=artifact_settings)
+        return await asyncio.to_thread(
+            materialize_package_cache,
+            version.content_hash,
+            canonical_zip,
+            storage_dir=sandbox_storage_dir,
+        )
 
 
 async def load_skill_detail(db: AsyncSession, skill_id: int, actor_id: int) -> dict[str, Any]:
@@ -574,21 +642,13 @@ async def build_skill_export_zip(
     *,
     artifact_settings: ArtifactStorageSettings | None = None,
 ) -> tuple[str, bytes]:
-    """O(1) 单包导出可移植单根目录 ZIP。"""
-    item = await get_visible_skill(db, skill_id, actor_id)
-    target_version = item.current_version if version_number is None else version_number
-    if item.owner_id != actor_id and target_version != item.current_version:
-        raise CustomException(status_code=404, custom_code=10002, detail="版本不存在")
-    fixed = await get_skill_version(db, skill_id, target_version)
-    if fixed is None:
-        raise CustomException(status_code=404, custom_code=10002, detail="版本不存在")
+    """O(1) 零解压、零重压缩直出不可变规范单根 ZIP。"""
+    item, fixed = await _resolve_visible_version(db, skill_id, version_number, actor_id)
     try:
-        canonical = await read_version_zip_bytes(db, item.owner_id, fixed, artifact_settings=artifact_settings)
-        files = await asyncio.to_thread(unpack_package_zip, canonical)
-        payload = await asyncio.to_thread(pack_package_zip, files, root_prefix=f"{item.name}/")
+        payload = await read_version_zip_bytes(db, item.owner_id, fixed, artifact_settings=artifact_settings)
     except ValueError as exc:
         raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from None
-    filename = f"{item.name}.zip" if version_number is None else f"{item.name}-v{target_version}.zip"
+    filename = f"{item.name}.zip" if version_number is None else f"{item.name}-v{fixed.version}.zip"
     return filename, payload
 
 
@@ -607,13 +667,7 @@ async def read_skill_file_payload(
         clean_path = normalize_package_path(path)
     except ValueError as exc:
         raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
-    item = await get_visible_skill(db, skill_id, actor_id)
-    target_version = item.current_version if version_number is None else version_number
-    if item.owner_id != actor_id and target_version != item.current_version:
-        raise CustomException(status_code=404, custom_code=10002, detail="版本不存在")
-    fixed = await get_skill_version(db, skill_id, target_version)
-    if fixed is None:
-        raise CustomException(status_code=404, custom_code=10002, detail="版本不存在")
+    item, fixed = await _resolve_visible_version(db, skill_id, version_number, actor_id)
     entry = next((row for row in (fixed.manifest or ()) if isinstance(row, dict) and row.get("path") == clean_path), None)
     if entry is None:
         raise CustomException(status_code=404, custom_code=10002, detail="文件不存在")

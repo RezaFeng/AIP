@@ -26,18 +26,20 @@ from app.models.run import AgentRun
 from app.models.skill import RunSkill, Skill, SkillVersion
 from app.services.artifacts.store import ArtifactValidationError
 from app.services.sandbox.bwrap import LocalBwrapBackend
+from app.services.sandbox.grep_kernel import normalize_skill_relpath
 from app.services.sandbox.sessions import SandboxSessionManager
-from app.services.skills.bindings import load_sandbox_skill_manifest, resolve_run_skill
+from app.services.skills.bindings import activate_run_skill, load_sandbox_skill_manifest, resolve_run_skill
 from app.services.skills.package import (
     MAX_PACKAGE_BYTES,
+    MAX_RESOURCE_BYTES,
     inspect_package_files,
     normalize_package_path,
     pack_package_zip,
     parse_skill_frontmatter,
     unpack_package_zip,
 )
+import app.services.skills.package as skill_package
 import app.services.skills.registry as skill_registry
-from app.services.tools.builtin.workspace import normalize_workspace_relpath
 from tests.artifact_fixtures import build_docx_bytes
 from tests.test_skills import skill_text
 
@@ -128,9 +130,28 @@ def test_immutable_publish_version_isolation_and_readonly_files(tmp_path: Path, 
                 resolved = await resolve_run_skill(db, "old-run", 1, "review-package")
                 assert resolved.version == 1
 
-            # v1 导出字节无损
+            # v1 O(1) 零重打包导出，字节无损且带规范单根前缀
+            repack_calls = 0
+            orig_unpack = skill_package.unpack_package_zip
+            orig_pack = skill_package.pack_package_zip
+
+            def spy_unpack(*args, **kwargs):
+                nonlocal repack_calls
+                repack_calls += 1
+                return orig_unpack(*args, **kwargs)
+
+            def spy_pack(*args, **kwargs):
+                nonlocal repack_calls
+                repack_calls += 1
+                return orig_pack(*args, **kwargs)
+
+            monkeypatch.setattr(skill_package, "unpack_package_zip", spy_unpack)
+            monkeypatch.setattr(skill_package, "pack_package_zip", spy_pack)
             exported_v1 = await client.get(prefix + "/export", params={"version": 1})
             assert exported_v1.status_code == 200, exported_v1.text
+            assert repack_calls == 0
+            with zipfile.ZipFile(io.BytesIO(exported_v1.content)) as zf:
+                assert all(name.startswith("review-package/") for name in zf.namelist())
             unpacked_v1 = unpack_package_zip(exported_v1.content)
             assert unpacked_v1["assets/templates/report.docx"] == raw_docx
             assert unpacked_v1["references/policy.md"].decode("utf-8") == "原始准则"
@@ -193,8 +214,17 @@ def test_package_path_rejects_escape(path: str) -> None:
 
 
 def test_zip_security_guards_forged_headers_and_yaml_anchors() -> None:
-    """流式累计真实解压字节数击败伪造 ZipInfo 头，同时拒绝软链接、大小写冲突、目录冲突及 YAML 锚点。"""
-    # 1. 伪造压缩包总大小超限（真实读取字节计数拦截）
+    """流式累计真实解压字节数击败伪造 ZipInfo 头，同时拒绝路径穿越、软链接、单文件超限、大小写/目录冲突及 YAML 锚点。"""
+    # 0. 路径穿越与目录项逃逸拒绝
+    for entry in ("../outside", "/outside", "folder/../outside", "folder\\outside", ".hidden", "../outside/"):
+        esc_buf = io.BytesIO()
+        with zipfile.ZipFile(esc_buf, "w") as archive:
+            archive.writestr("SKILL.md", skill_text("safe"))
+            archive.writestr(entry, "" if entry.endswith("/") else "secret")
+        with pytest.raises(ValueError):
+            unpack_package_zip(esc_buf.getvalue())
+
+    # 1. 伪造压缩包总大小超限与单文件超限（真实读取字节计数拦截）
     bomb_buf = io.BytesIO()
     with zipfile.ZipFile(bomb_buf, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("SKILL.md", skill_text("safe"))
@@ -202,6 +232,13 @@ def test_zip_security_guards_forged_headers_and_yaml_anchors() -> None:
             archive.writestr(f"assets/chunk_{i}.bin", b"A" * (MAX_PACKAGE_BYTES // 4))
     with pytest.raises(ValueError):
         unpack_package_zip(bomb_buf.getvalue())
+
+    huge_single = io.BytesIO()
+    with zipfile.ZipFile(huge_single, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("SKILL.md", skill_text("safe"))
+        archive.writestr("assets/huge.txt", "x" * (MAX_RESOURCE_BYTES + 1))
+    with pytest.raises(ValueError):
+        unpack_package_zip(huge_single.getvalue())
 
     # 2. 软链接拒绝
     link_buf = io.BytesIO()
@@ -279,8 +316,8 @@ def test_legacy_draft_and_template_endpoints_removed(tmp_path: Path, monkeypatch
     asyncio.run(exercise())
 
 
-def test_content_hash_cache_reuse_and_concurrent_hydration_dedup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """内容寻址缓存目录零隐藏文件、热路径零重复 ZIP 读取、并发水合单飞去重。"""
+def test_content_hash_cache_reuse_and_readonly_skills_mount(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证未激活零水合、激活后单飞去重写入独立只读 /skills/、真实缓存无隐藏文件且与 /workspace 完全隔离。"""
     art_dir = tmp_path / "artifacts"
     art_dir.mkdir(mode=0o700)
     sbx_dir = tmp_path / "sandbox"
@@ -310,7 +347,9 @@ def test_content_hash_cache_reuse_and_concurrent_hydration_dedup(tmp_path: Path,
                 )
                 skill, _, _ = await skill_registry.import_skill_zip(db, 1, raw_zip, artifact_settings=settings.artifact)
             async with sessions.begin() as db:
-                db.add(RunSkill(run_id="r-cache", skill_id=skill.id, skill_version=1))
+                db.add(RunSkill(run_id="r-cache", skill_id=skill.id, skill_version=1, activated=False))
+                run_obj = AgentRun(id="r-cache", owner_id=1, session_id="s-cache", thread_id="t-cache", state="running")
+                db.add(run_obj)
 
             zip_fetches = 0
             orig_fetch = skill_registry.read_version_zip_bytes
@@ -323,47 +362,65 @@ def test_content_hash_cache_reuse_and_concurrent_hydration_dedup(tmp_path: Path,
 
             monkeypatch.setattr(skill_registry, "read_version_zip_bytes", spy_fetch)
 
-            # 1. load_sandbox_skill_manifest 仅查元数据，零 ZIP 读取
-            specs = await load_sandbox_skill_manifest(sessions, "r-cache", 1, (), settings)
-            assert len(specs) == 4
-            assert zip_fetches == 0
-
-            # 2. 并发读取全部 4 个文件：同一 skill_id 通过 per-skill 锁单飞去重，仅冷拉 1 次 ZIP！
-            contents = await asyncio.gather(*(spec.read_bytes() for spec in specs))
-            assert zip_fetches == 1
-            assert dict(zip([s.rel_path for s in specs], contents, strict=True))["skills/cached-pkg/references/a.md"] == b"alpha"
-
-            # 3. 缓存目录中不包含任何隐藏点文件（确保兼容 script_runner 安全扫描）
-            cache_root = sbx_dir / "skill-packages"
-            hidden = [p for p in cache_root.rglob("*") if any(part.startswith(".") for part in p.relative_to(cache_root).parts)]
-            assert hidden == []
-
-            # 4. 沙箱休眠 tar 快照排除 /workspace/skills/，避免污染用户工作区配额
-            async with sessions.begin() as db:
-                run_obj = AgentRun(id="r-cache", owner_id=1, session_id="s-cache", thread_id="t-cache", state="running")
-                db.add(run_obj)
+            # 1. 未经 load_skill 激活时，L3 沙箱清单为空且零 ZIP 读取
+            assert await load_sandbox_skill_manifest(sessions, "r-cache", 1, settings) == []
             backend = LocalBwrapBackend(settings.code_sandbox)
             manager = SandboxSessionManager(backend=backend, settings=settings)
             handle = await manager.acquire_for_run(sessions, run_obj, settings)
             try:
+                assert await handle.instance.list_skill_files() == []
+                assert zip_fetches == 0
+
+                # 2. 激活后 load_sandbox_skill_manifest 单 SQL 返回全部 4 文件（相对 /skills 根），仍零 ZIP 读取
+                async with sessions.begin() as db:
+                    await activate_run_skill(db, "r-cache", skill.id, 1)
+                specs = await load_sandbox_skill_manifest(sessions, "r-cache", 1, settings)
+                assert len(specs) == 4
+                assert zip_fetches == 0
+
+                # 3. 并发读取全部 4 个文件：进程内 Singleflight 去重，仅冷拉 1 次 ZIP！
+                contents = await asyncio.gather(*(spec.read_bytes() for spec in specs))
+                assert zip_fetches == 1
+                assert dict(zip([s.rel_path for s in specs], contents, strict=True))["cached-pkg/references/a.md"] == b"alpha"
+
+                # 4. 真实缓存目录 sbx_dir/packages 非空且无任何隐藏点文件
+                cache_root = sbx_dir / "packages"
+                assert cache_root.exists() and list(cache_root.iterdir())
+                hidden = [p for p in cache_root.rglob("*") if any(part.startswith(".") for part in p.relative_to(cache_root).parts)]
+                assert hidden == []
+
+                # 5. 通知激活并再次获取句柄，差量水合至独立只读 /skills/，/workspace 及其休眠快照完全干净
+                manager.notify_run_skill_activated("r-cache")
+                handle = await manager.acquire_for_run(sessions, run_obj, settings)
+                skill_entries = await handle.instance.list_skill_files()
+                assert {entry.path for entry in skill_entries} == {
+                    "cached-pkg/SKILL.md",
+                    "cached-pkg/assets/data.txt",
+                    "cached-pkg/references/a.md",
+                    "cached-pkg/references/b.md",
+                }
+                assert await handle.instance.read_skill_file("cached-pkg/references/a.md") == b"alpha"
+                disk_skill_file = handle.instance.skills_dir / "cached-pkg/references/a.md"
+                assert stat.S_IMODE(disk_skill_file.stat().st_mode) == 0o444
+
                 await handle.instance.write_file("notes/user.txt", b"hello user")
+                assert [e.path for e in await handle.instance.list_files()] == ["notes/user.txt"]
                 tar_bytes = await handle.instance.export_workspace_tar()
                 import tarfile
 
                 with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
                     names = tf.getnames()
-                assert "notes/user.txt" in names
-                assert not any(name == "skills" or name.startswith("skills/") for name in names)
+                assert names == ["notes/user.txt"]
             finally:
                 await handle.instance.destroy()
 
-            # 5. 工作区写入路径校验器拒绝修改只读 /workspace/skills/
+            # 6. 工作区写入路径校验器拒绝修改独立只读 /skills/
             from langchain_core.tools import ToolException
             from app.services.tools.builtin.workspace import _resolve_writable_relpath
 
             with pytest.raises(ToolException, match="只读"):
-                _resolve_writable_relpath("/workspace/skills/cached-pkg/SKILL.md")
-            assert normalize_workspace_relpath("/workspace/skills/cached-pkg/SKILL.md") == "skills/cached-pkg/SKILL.md"
+                _resolve_writable_relpath("/skills/cached-pkg/SKILL.md")
+            assert normalize_skill_relpath("/skills/cached-pkg/SKILL.md") == "cached-pkg/SKILL.md"
         finally:
             await engine.dispose()
 
