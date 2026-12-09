@@ -264,7 +264,7 @@ MCP 服务与脚本工具完全解耦，模型定义见 [mcp.py](../app/models/m
 
 #### 对话内放行与撤销
 
-审批中断查询与会话放行策略逻辑见 [approval.py](../app/services/runs/approval.py) 与 [agent_sessions.py](../app/api/v1/agent_sessions.py)，支持 `once` / `tool` / `all` 放行范围并通过 `GET/DELETE /api/v1/agents/{agent_id}/sessions/{session_id}/approval-policy` 查看与按版本撤销。
+审批中断查询与会话放行策略逻辑见 [interrupts.py](../app/services/runs/interrupts.py)、[session_grants.py](../app/services/tools/session_grants.py) 与 [agent_sessions.py](../app/api/v1/agent_sessions.py)，支持 `once` / `tool` / `all` 放行范围并通过 `GET/DELETE /api/v1/agents/{agent_id}/sessions/{session_id}/approval-policy` 查看与按版本撤销。
 
 #### 传输、安全与出站策略
 

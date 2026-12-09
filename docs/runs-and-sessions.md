@@ -27,7 +27,7 @@ Worker 从业务库领取排队 Run，并在有效租约内驱动原生 `StateGr
 | 模型生成工具 | 产物格式 | 实现与边界 |
 | --- | --- | --- |
 | `execute_python` / `execute_bash` | `.txt`、`.md`、`.html`、`.json`、`.csv`、`.png`、`.jpg`、`.docx`、`.xlsx`、`.pptx`、`.pdf` 等平台支持格式 | 见 [code_execution.py](../app/services/tools/builtin/code_execution.py) 与 [sessions.py](../app/services/tools/sandbox/sessions.py)；由 `CODE_SANDBOX_ENABLED`、`AgentRun.agent_builtin_capabilities`（`BuiltinCapability.CODE_EXECUTION`）与模型工具能力门控，由 `SandboxSessionManager` 声明式挂载只读外部输入至顶层 `/input/`，所有中间文件与最终文件均写入持久化 `/workspace` 并由 `publish_workspace_file` 显式暂存交付（同名 `PENDING` 原位覆盖），内置常用数据科学、办公套件与公文中文字体，PPT/PPTX 需求仍须交付真实 `.pptx`（见 [PowerPoint 支持](artifacts.md#对话中的-powerpoint-演示文稿)）。 |
-生成产物单文件最多 10 MiB、每轮不设人工数量上限；HTML 下载使用附件方式，不作为站内可信页面执行。模型在 `/workspace` 完成文件编写或生成后，统一通过 `publish_workspace_file` 暂存为本轮 `PENDING` 交付物（同名文件原位更新，且绝不回投影到只读 `/input/`），同轮内的 `list_session_files` 与 `read_session_file` 均可查看已暂存产物，运行正常完成时统一发布为 `READY` 可下载产物，且不再阻塞实时文字流式输出。前端仅在助手消息的 `artifacts` 非空时展示产物，并以授权下载接口确认当前可用性。详见 [Agent Harness 与多 Agent 运行时规范](agent-harness-spec-261208.md)。
+生成产物单文件最多 10 MiB、每轮不设人工数量上限；HTML 下载使用附件方式，不作为站内可信页面执行。模型在 `/workspace` 完成文件编写或生成后，统一通过 `publish_workspace_file` 暂存为本轮 `PENDING` 交付物（同名文件原位更新，且绝不回投影到只读 `/input/`），同轮内的 `list_session_files` 与 `read_session_file` 均可查看已暂存产物，运行正常完成时统一发布为 `READY` 可下载产物，且不再阻塞实时文字流式输出。前端仅在助手消息的 `artifacts` 非空时展示产物，并以授权下载接口确认当前可用性。详见 [Agent Harness 与多 Agent 运行时规范](agent-harness-spec-261209.md)。
 
 ### 会话内模型切换
 
@@ -86,7 +86,7 @@ Agent 的 `default_model_id` 只决定新会话的初始模型；`yp_agent_sessi
 
 ### 对话过程、耗时与用量
 
-工作台在处理过程中展示模型处理阶段、中间说明、工具活动、动态任务进度和执行状态。AG-UI 可继续传递供应商明确公开的 reasoning 事件，浏览器把这类事件呈现为阶段标签。动态任务拆解由 `TaskListToolSource`（`update_task_list`，免工具预算且同事务写入 `AgentRun.task_list` 与 `TASK_LIST_UPDATED` 事件）驱动并在 `transition_run_state()` 中随终态诚实收敛，契约与实现索引见 `app/schemas/task_list.py`、`app/services/tools/builtin/task_list.py`、[Agent Harness 规范](agent-harness-spec-261208.md) 及 [AG-UI](ag-ui.md#页面与公开边界)。
+工作台在处理过程中展示模型处理阶段、中间说明、工具活动、动态任务进度和执行状态。AG-UI 可继续传递供应商明确公开的 reasoning 事件，浏览器把这类事件呈现为阶段标签。动态任务拆解由 `TaskListToolSource`（`update_task_list`，免工具预算且同事务写入 `AgentRun.task_list` 与 `TASK_LIST_UPDATED` 事件）驱动并在 `transition_run_state()` 中随终态诚实收敛，契约与实现索引见 `app/schemas/task_list.py`、`app/services/tools/builtin/task_list.py`、[Agent Harness 规范](agent-harness-spec-261209.md) 及 [AG-UI](ag-ui.md#页面与公开边界)。
 
 AG-UI 公开线程历史的 `messageDetails` 提供 `metrics.elapsed_ms` 和 `metrics.total_tokens`。耗时取提交时间到首次终态事件的实际毫秒数，包含排队、模型、工具和审批等待，不受后续元数据更新时间影响；缺少终态事件时为空。Token 为本轮所有模型生成及摘要累计已报告总数，缺失时显示「Token 未报告」；可能不包含失败请求或未报告用量的调用，不能当作完整账单，也不能把未知值当成零。运行中页面显示持续计时，完成后从公开线程历史的 `messageDetails` 恢复统计。附件和产物卡片通过已有 `byte_size` 显示文件大小。
 

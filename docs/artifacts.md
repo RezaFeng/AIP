@@ -20,7 +20,7 @@
 
 > 阅读附件中的 PPTX，总结为五页季度汇报，生成可下载的 .pptx，包含经营数据表格和每页演讲者备注。
 
-会话内中间草稿、大纲、结构化数据、图表素材与待交付文档统一在持久化 `/workspace` 中创建与修改（经 `write_workspace_file` / `edit_workspace_file` / `execute_python` / `execute_bash`），与用户交付列表分离；任意 `/workspace` 文件统一通过 `publish_workspace_file`（支持同名原位更新与 `delete_session_file` 撤回待发布产物）发布为可下载产物。详见 [Agent Harness 与多 Agent 运行时规范](agent-harness-spec-261208.md) 与 [session_files.py](../app/services/tools/builtin/session_files.py)。
+会话内中间草稿、大纲、结构化数据、图表素材与待交付文档统一在持久化 `/workspace` 中创建与修改（经 `write_workspace_file` / `edit_workspace_file` / `execute_python` / `execute_bash`），与用户交付列表分离；任意 `/workspace` 文件统一通过 `publish_workspace_file`（支持同名原位更新与 `delete_session_file` 撤回待发布产物）发布为可下载产物。详见 [Agent Harness 与多 Agent 运行时规范](agent-harness-spec-261209.md) 与 [session_files.py](../app/services/tools/builtin/session_files.py)。
 
 生成文件卡片的「预览」按页展示文字、表格行列和单独标记的演讲者备注。预览最多 20 个有可提取内容的可见页，共享 100000 字符预算，超出时提示截断；它是隔离的只读内容预览，图片、图表、动画与原始版式请下载后使用 PowerPoint 或兼容软件查看。预览和下载每次重新授权，不生成公开文件链接。
 

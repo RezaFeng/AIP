@@ -6,7 +6,7 @@
 
 - [AG-UI 接口与处理过程](ag-ui.md)：对话提交、审批恢复、公开历史和持久化观察扩展。
 - [运行与会话](runs-and-sessions.md)：Worker 执行、会话模型、检查点、文件和取消。
-- [Agent Harness 与多 Agent 运行时规范](agent-harness-spec-261208.md)：平台与运行时引擎的职责边界。
+- [Agent Harness 与多 Agent 运行时规范](agent-harness-spec-261209.md)：平台与运行时引擎的职责边界。
 - [协议与 SDK 参考](ag-ui-protocol-research-20261117.md)：规范来源及集成约束。
 
 API 入口为 `app/api/v1/ag_ui.py`，事件投影为 `app/services/runs/streaming/ag_ui.py`，前端协议处理为 `web/src/lib/ag-ui.ts`，过程组件为 `web/src/components/RunActivity.tsx`。API 提交并观察持久化事件，独立 Worker 执行 Harness 状态图；标准 POST 与恢复观察共用同一协议投影。数据库升级和验证入口见[数据库迁移与测试](testing.md)。

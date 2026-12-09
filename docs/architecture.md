@@ -26,7 +26,7 @@ Agent 会话通过 AG-UI 提交。工作区的自动匹配、指定 Agent 与多
 
 核心业务闭环：用户通过 `POST /api/v1/agents/{agent_id}/ag-ui` 携带 `forwardedProps.expected_session_version` 仅提交新用户消息；省略版本或传 `null` 时须提交完整公开历史及新用户消息。业务事务保存输入、排队状态和首个事件，Worker 领取后按模型配置执行并持续写入事件。完成时最终消息、运行内生成文件与交付屏障同事务提交，协议投影再输出成功终态；工作台通过标准 POST 流展示过程，并从 `/ag-ui/threads/{session_id}` 同步公开历史及交付信息。失败历史保留最后模型片段为未完成正文；下一轮在安全条件满足时从已确认检查点或干净起点继续。上传文件正文留在私有存储，访问时重新校验所有权和有效期；Skill 文本包另存于业务数据库。
 
-当前使用说明见[文档总览](README.md)，Agent Harness 与多 Agent 编排规范见[Agent Harness 与多 Agent 运行时规范](agent-harness-spec-261208.md)。
+当前使用说明见[文档总览](README.md)，Agent Harness 与多 Agent 编排规范见[Agent Harness 与多 Agent 运行时规范](agent-harness-spec-261209.md)。
 
 ## 模块与数据边界
 
@@ -39,7 +39,7 @@ Agent 会话通过 AG-UI 提交。工作区的自动匹配、指定 Agent 与多
 | `app/api/v1/agent_sessions.py`、`app/services/sessions/`（`model_policy.py`、`lifecycle.py`、`branches.py`、`history.py`、`submission.py`） | 薄路由 + 五文件会话域：`model_policy.py` 负责有效模型推导与兼容性校验；`lifecycle.py` 负责会话 CRUD、归档与指标；`branches.py` 负责分支创建与检查点磁带预灌注（`seed_branch_checkpoint`）；`history.py` 负责 AG-UI 公开历史与消息详情；`submission.py` 负责建 Run 事务与 AG-UI POST 协议提交。[test_architecture_imports.py](../tests/test_architecture_imports.py) 强制约束 12 大服务域、单向依赖、`harness/` 纯 4 文件内核且不依赖 `sessions`/`worker`、`api/v1/runs.py` 不依赖 `sessions`、内部模块隔离、基础域（`auth`/`providers`）禁止上行依赖、models/api.v1/schemas 单层扁平、`__init__.py` 零桶式重导出、无跨模块私有导入、无函数内延迟导入、枚举按领域子模块直引、服务层零 `get_config()` 引用及全图 Tarjan 无环（DAG）。 |
 | `app/api/v1/workspace_chat.py`、`app/api/v1/workflows.py` | 工作区主对话路由（薄接口层）、Workflow 草稿与发布执行，所有共享派发与主对话编排下沉至 `app/services/workspace/`。 |
 | `app/services/workspace/`（`threads.py`、`coordination.py`、`routing.py`、`handoff.py`、`hooks.py`、`projection.py`、`stream.py`、`cleanup.py`、`continuation.py`） | `workspace/threads.py` 承担工作区主对话生命周期、中断处置、统一轮次派发与回退编排；`handoff.py` 负责 Token 预算交接与 `read_workspace_delivery` 工具；其余模块负责路由评分、Chunk-ID 引用校验、20 轮分页投影、多路复用 SSE 与定期物理清理。 |
-| `app/api/v1/runs.py`、`app/services/runs/`（`queries.py`、`lifecycle.py`、`hooks.py`、`approval.py`、`interrupts.py`、`streaming/bus.py`、`streaming/ag_ui.py`、`streaming/sse.py`） | Run 控制面与对外协议层：`lifecycle.py` 与 `hooks.py` 负责状态、幂等键、租约、消息、终态结算（`record_runtime_call`、`settle_interrupted_run`）与生命周期扩展点；`approval.py` 与 `interrupts.py` 负责分层审批与中断恢复策略；`queries.py` 聚合运行状态、调用、逐次模型尝试与平台列表；`streaming/` 承载流式事件合并、Redis Pub/Sub 唤醒、AG-UI 投影与通用 Run SSE 流（`sse.py`）。 |
+| `app/api/v1/runs.py`、`app/services/runs/`（`lifecycle.py`、`events.py`、`hooks.py`、`interrupts.py`、`queries.py`、`streaming/bus.py`、`streaming/ag_ui.py`、`streaming/sse.py`） | Run 持久化状态机与对外协议层：`lifecycle.py` 与 `hooks.py` 负责状态跃迁、幂等键、租约、单轮熔断护栏与扩展点；`events.py` 负责运行事件落盘、双速写缓冲（`RunEventBuffer`）与工具公开身份解析；`interrupts.py` 负责纯领域中断协调、单轮动作 HMAC 绑定与拒绝防绕过（会话级 MCP 放行策略位于 `app/services/tools/session_grants.py`）；`queries.py` 聚合调用摘要、模型尝试、运行诊断与平台列表（会话累计指标位于 `app/services/sessions/lifecycle.py`）；`streaming/` 承载底层流通道、单次终态 AG-UI 投影与通用 Run SSE 流（`sse.py`）。 |
 | `app/services/providers/`（`model_adapter.py`、`invocation.py`、`retry_policy.py`、`retry_cooldown.py`） | 基础模型供应商层：`model_adapter.py` 将已启用供应商与模型配置转换为 LangChain 聊天模型；`invocation.py` 提供通用流式响应前连接重试与冷却协调（通过回调钩子与上层解耦，零上行依赖）。 |
 | `app/services/agents/access.py` | Agent 所有者与指定用户授权检查，供会话、Run、SSE 和 worker 复用。 |
 | `app/cli/run_worker.py`、`app/services/worker/`（`dispatcher.py`、`reconciler.py`、`monitor.py`） | 独立 Worker 进程与后台调度层：`dispatcher.py` 通过数据库队列与 `SchedulingPolicy` 批量领取 Run 并注入租约看门狗；`reconciler.py` 负责过期租约补偿与清理；`monitor.py` 维护进程心跳、在线巡检与单连接 JOIN 租约监护（`watch_run`）。 |

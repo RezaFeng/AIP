@@ -156,7 +156,7 @@ GET 观察流可以跨越多次审批 attempt。它还有两个命名 SSE 通知
 | 模型处理阶段 | `REASONING_START/END` 与 `REASONING_MESSAGE_*` 只映射供应商明确公开且符合 Agent 思考偏好的数据。Web 工作台展示阶段标签。协议投影排除隐式推理、私有检查点、签名和密文。 |
 | 工具参数 | `TOOL_CALL_START/ARGS/END`。ARGS 是合法 JSON 的展示投影，明确 `displayOnly/redacted`，不能用来重新执行。END 仅结束参数生成。 |
 | 执行状态 | `ACTIVITY_SNAPSHOT(activityType=y-point.call)`，使用 `messageId` 标识活动。实际结果通过 `TOOL_CALL_RESULT` 与状态快照更新，失败只给受控原因。 |
-| 任务进度 | `ACTIVITY_SNAPSHOT(activityType=y-point.tasks)`，使用固定 `messageId` 覆盖最新清单并由终态一致性收敛；规范与实现见 `app/schemas/task_list.py`、`app/services/tools/builtin/task_list.py`、`web/src/components/RunActivity.tsx` 与 [Agent Harness 规范](agent-harness-spec-261208.md)。 |
+| 任务进度 | `ACTIVITY_SNAPSHOT(activityType=y-point.tasks)`，使用固定 `messageId` 覆盖最新清单并由终态一致性收敛；规范与实现见 `app/schemas/task_list.py`、`app/services/tools/builtin/task_list.py`、`web/src/components/RunActivity.tsx` 与 [Agent Harness 规范](agent-harness-spec-261209.md)。 |
 | 外部写结果未知 | 显示“结果未确认”，不伪装成功或提供自动重放。取消中的在途工具也不合成成功结果。 |
 | Skill | 根据固定资源和脚本关联标记“已加载技能说明 / 已读取技能资料 / 技能脚本已完成”，显示固定版本；不声称整个 Skill 已完成。 |
 | MCP 与工具调用 | 工具类型由授权执行元数据确认；工具卡片不复制原始敏感结果内容。 |
@@ -219,6 +219,6 @@ GET 观察流可以跨越多次审批 attempt。它还有两个命名 SSE 通知
 ### 交付引用、汇总与成员补证
 
 - 工作区快照按轮次返回 `coordination`。汇总提供原始 Run 来源、未取得的结果、`citations` 句子级溯源与可选综合答复。撤销来源授权后，系统隐藏相应原答、关联 `citations` 及依赖它的答复和文件。汇总模型出错时，仍可从原始任务卡查看获授权的交付。
-- 自动匹配与多方协作统一由主控编排运行（Lead Orchestrator）承载，需要专职能力时通过 `delegate_to_agent` 挂起于 `InterruptKind.DELEGATION` 检查点并并行或分波次委派给授权成员 Agent，成员全部完成后由 `on_workspace_run_state_changed` 自动唤醒恢复并综合交付。详见 [Agent Harness 与多 Agent 运行时规范](agent-harness-spec-261208.md) 与 `app/services/workspace/orchestrator.py`。
+- 自动匹配与多方协作统一由主控编排运行（Lead Orchestrator）承载，需要专职能力时通过 `delegate_to_agent` 挂起于 `InterruptKind.DELEGATION` 检查点并并行或分波次委派给授权成员 Agent，成员全部完成后由 `on_workspace_run_state_changed` 自动唤醒恢复并综合交付。详见 [Agent Harness 与多 Agent 运行时规范](agent-harness-spec-261209.md) 与 `app/services/workspace/orchestrator.py`。
 - `POST /api/v1/workspace/threads/{id}/turns/{turn}/cancel` 停止整轮并写入 `workspace.turn_cancelled` 审计事件，已返回的原答仍可查看。各 Agent 的审批和单任务取消继续使用现有 Run 接口。
 - 可通过 `WORKSPACE_CHAT_DISPATCH_ENABLED=false` 停止新轮次派发，通过 `WORKSPACE_CHAT_FOLLOWUP_ENABLED=false` 关闭新轮次的补证能力。既有任务由 Worker 按其持久化决策推进。
