@@ -1,22 +1,24 @@
+from collections.abc import Sequence
 import hashlib
 import re
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.mcp import McpSelectionMode
+from app.core.enums.tool import ToolApprovalMode, ToolEffect
 from app.core.settings import McpSettings
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionShare, McpConnectionTool, RunMcpTool
 from app.models.run import AgentRun
-from app.services.mcp.access import (
+from app.services.mcp.policy import (
     can_borrow_connection_credentials,
     connection_share,
     filter_authorized_connection_tools,
     inspect_connection_validity,
+    mcp_approval_policy,
     share_allows_tool,
 )
-from app.services.mcp.policy import mcp_approval_policy
 
 _UNSET = object()
 
@@ -48,6 +50,17 @@ async def agent_mcp_connections(db: AsyncSession, agent_id: int) -> list[AgentMc
     )
 
 
+async def has_active_agent_mcp_bindings(db: AsyncSession, agent_id: int) -> bool:
+    return (
+        await db.scalar(
+            select(AgentMcpConnection.id)
+            .where(AgentMcpConnection.agent_id == agent_id, AgentMcpConnection.is_deleted == 0)
+            .limit(1)
+        )
+        is not None
+    )
+
+
 async def agent_mcp_connection_output(db: AsyncSession, agent_id: int) -> list[dict]:
     return [
         {
@@ -58,6 +71,12 @@ async def agent_mcp_connection_output(db: AsyncSession, agent_id: int) -> list[d
         }
         for row in await agent_mcp_connections(db, agent_id)
     ]
+
+
+async def replace_agent_mcp_connections(db: AsyncSession, agent_id: int, bindings: Sequence[dict]) -> None:
+    await db.execute(delete(AgentMcpConnection).where(AgentMcpConnection.agent_id == agent_id))
+    if bindings:
+        db.add_all([AgentMcpConnection(agent_id=agent_id, **row, is_deleted=0, status=1) for row in bindings])
 
 
 async def _load_connections_and_shares(
@@ -85,6 +104,72 @@ async def _load_connections_and_shares(
         ).all()
         shares_by_conn = {share.connection_id: share for share in shares}
     return connections_by_id, shares_by_conn
+
+
+async def list_authorized_agent_mcp_summaries(
+    db: AsyncSession,
+    agent_ids: Sequence[int],
+    actor_id: int,
+    *,
+    limit_per_agent: int = 16,
+) -> dict[int, list[str]]:
+    unique_agents = list(dict.fromkeys(agent_ids))
+    if not unique_agents:
+        return {}
+    bindings = list(
+        (
+            await db.scalars(
+                select(AgentMcpConnection)
+                .where(AgentMcpConnection.agent_id.in_(unique_agents), AgentMcpConnection.is_deleted == 0)
+                .order_by(AgentMcpConnection.agent_id, AgentMcpConnection.id)
+            )
+        ).all()
+    )
+    if not bindings:
+        return {}
+    conn_ids = [binding.connection_id for binding in bindings]
+    connections_by_id, shares_by_conn = await _load_connections_and_shares(db, conn_ids, actor_id)
+    catalog_rows = (
+        await db.scalars(
+            select(McpConnectionTool)
+            .where(
+                McpConnectionTool.connection_id.in_(list(dict.fromkeys(conn_ids))),
+                McpConnectionTool.is_deleted == 0,
+                McpConnectionTool.enabled.is_(True),
+            )
+            .order_by(McpConnectionTool.connection_id, McpConnectionTool.id)
+        )
+    ).all()
+    catalog_by_conn: dict[int, list[McpConnectionTool]] = {}
+    for tool in catalog_rows:
+        catalog_by_conn.setdefault(tool.connection_id, []).append(tool)
+    summaries_by_agent: dict[int, list[str]] = {}
+    for binding in bindings:
+        connection = connections_by_id.get(binding.connection_id)
+        if inspect_connection_validity(connection) is not None:
+            continue
+        assert connection is not None
+        is_owner = connection.owner_id == actor_id
+        share = None if is_owner else shares_by_conn.get(connection.id)
+        if not is_owner and share is None:
+            continue
+        if not can_borrow_connection_credentials(connection, share, actor_id):
+            continue
+        authorized_tools = filter_authorized_connection_tools(
+            catalog_by_conn.get(connection.id, []),
+            is_owner=is_owner,
+            share=share,
+            binding=binding,
+        )
+        bucket = summaries_by_agent.setdefault(binding.agent_id, [])
+        for tool in authorized_tools:
+            if len(bucket) >= limit_per_agent:
+                break
+            label = f"{connection.name}/{tool.remote_name}"
+            summary = f"{label}: {(tool.description or '')[:80]}" if tool.description else label
+            if summary not in bucket:
+                bucket.append(summary)
+    return summaries_by_agent
 
 
 async def validate_agent_mcp_connections(
@@ -151,7 +236,7 @@ async def validate_agent_mcp_connections(
                 "connection_id": connection_id,
                 "selection_mode": mode,
                 "allowed_tool_names": allowed_names,
-                "approval_mode": item.get("approval_mode") or "inherit",
+                "approval_mode": item.get("approval_mode") or ToolApprovalMode.INHERIT,
             }
         )
     return validated
@@ -162,7 +247,6 @@ async def snapshot_run_mcp_tools(
     run_id: str,
     agent_id: int,
     actor_id: int,
-    *,
     settings: McpSettings | None = None,
 ) -> list[RunMcpTool]:
     bindings = await agent_mcp_connections(db, agent_id)
@@ -249,6 +333,7 @@ async def _validate_run_mcp_tool(
     settings: McpSettings | None = None,
     connection: McpConnection | None | object = _UNSET,
     share: McpConnectionShare | None | object = _UNSET,
+    catalog_tool: McpConnectionTool | None | object = _UNSET,
 ) -> tuple[RunMcpTool, McpConnection]:
     resolved_connection = await db.get(McpConnection, row.connection_id) if connection is _UNSET else connection
     invalidity = inspect_connection_validity(resolved_connection)
@@ -266,13 +351,40 @@ async def _validate_run_mcp_tool(
         raise CustomException(status_code=409, custom_code=10005, detail="MCP 工具授权已失效")
     if not can_borrow_connection_credentials(resolved_connection, resolved_share, actor_id):
         raise CustomException(status_code=409, custom_code=10005, detail="MCP 凭据未授权共享")
+    if catalog_tool is _UNSET:
+        if row.connection_tool_id is not None:
+            resolved_catalog = await db.get(McpConnectionTool, row.connection_tool_id)
+        else:
+            resolved_catalog = await db.scalar(
+                select(McpConnectionTool).where(
+                    McpConnectionTool.connection_id == row.connection_id,
+                    McpConnectionTool.remote_name == row.remote_name,
+                )
+            )
+    else:
+        resolved_catalog = catalog_tool
+    if row.connection_tool_id is not None:
+        if (
+            resolved_catalog is None
+            or resolved_catalog.connection_id != row.connection_id
+            or resolved_catalog.is_deleted != 0
+            or not resolved_catalog.enabled
+        ):
+            raise CustomException(status_code=409, custom_code=10005, detail="MCP 工具已停用或下线，请重新同步连接")
+    elif resolved_catalog is not None and (resolved_catalog.is_deleted != 0 or not resolved_catalog.enabled):
+        raise CustomException(status_code=409, custom_code=10005, detail="MCP 工具已停用或下线，请重新同步连接")
+    effective_effect = (
+        ToolEffect.WRITE
+        if resolved_catalog is not None and resolved_catalog.effect == ToolEffect.WRITE
+        else row.effect
+    )
     active_run = run if run is not None else await db.get(AgentRun, row.run_id)
-    binding_mode = (row.approval_policy or {}).get("mode") if (row.approval_policy or {}).get("source") == "agent" else "inherit"
+    binding_mode = (row.approval_policy or {}).get("mode") if (row.approval_policy or {}).get("source") == "agent" else ToolApprovalMode.INHERIT
     policy = mcp_approval_policy(
         resolved_connection,
-        effect=row.effect,
+        effect=effective_effect,
         actor_id=actor_id,
-        binding_approval_mode=binding_mode or "inherit",
+        binding_approval_mode=binding_mode or ToolApprovalMode.INHERIT,
         require_all=bool(active_run and active_run.require_mcp_approval),
         settings=settings,
     )
@@ -293,7 +405,13 @@ async def load_run_mcp_tools(
     if not rows:
         return []
     active_run = run if run is not None else await db.get(AgentRun, run_id)
-    connections_by_id, shares_by_conn = await _load_connections_and_shares(db, [row.connection_id for row in rows], actor_id)
+    conn_ids = [row.connection_id for row in rows]
+    connections_by_id, shares_by_conn = await _load_connections_and_shares(db, conn_ids, actor_id)
+    catalog_rows = (
+        await db.scalars(select(McpConnectionTool).where(McpConnectionTool.connection_id.in_(list(dict.fromkeys(conn_ids)))))
+    ).all()
+    catalog_by_id = {tool.id: tool for tool in catalog_rows}
+    catalog_by_pair = {(tool.connection_id, tool.remote_name): tool for tool in catalog_rows}
     return [
         await _validate_run_mcp_tool(
             db,
@@ -303,6 +421,11 @@ async def load_run_mcp_tools(
             settings=settings,
             connection=connections_by_id.get(row.connection_id),
             share=shares_by_conn.get(row.connection_id),
+            catalog_tool=(
+                catalog_by_id.get(row.connection_tool_id)
+                if row.connection_tool_id is not None
+                else catalog_by_pair.get((row.connection_id, row.remote_name))
+            ),
         )
         for row in rows
     ]

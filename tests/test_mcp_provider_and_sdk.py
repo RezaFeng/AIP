@@ -1,19 +1,18 @@
-"""验证 MCP SDK 适配层、McpToolProvider、精简 sweep 与运行时撤权监视。"""
-
 import ast
 import asyncio
 from pathlib import Path
+import time
 
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums.run import RunState
-from app.models.auth import Admin
+from app.core.settings import McpSettings
 from app.models.agent import AgentConfig
-from app.models.run import AgentRun
+from app.models.auth import Admin
 from app.models.base import Base
-from app.models.provider import ModelCatalog
-from app.models.provider import ProviderConnection
+from app.models.provider import ModelCatalog, ProviderConnection
+from app.models.run import AgentRun
 from app.services.runs.lifecycle import claim_run, create_run
 
 APP_SERVICES = Path(__file__).resolve().parent.parent / "app" / "services"
@@ -43,72 +42,52 @@ def _imported_names(path: Path) -> set[str]:
     return names
 
 
-def _method_imported_names(path: Path, class_name: str, method_name: str) -> set[str]:
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef) and node.name == class_name:
-            for item in node.body:
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == method_name:
-                    names: set[str] = set()
-                    for child in ast.walk(item):
-                        if isinstance(child, ast.ImportFrom):
-                            names.update(alias.name for alias in child.names)
-                        elif isinstance(child, ast.Import):
-                            names.update(alias.name for alias in child.names)
-                    return names
-    raise AssertionError(f"未找到 {class_name}.{method_name}")
-
-
-def test_sdk_adapter_and_provider_contracts_exist() -> None:
-    import app.services.mcp.provider as mcp_provider
-    import app.services.mcp.sdk_adapter as mcp_sdk_adapter
-    from app.services.tools.registry import RunSessionCloseAware
+def test_mcp_client_and_tool_source_contracts_exist() -> None:
+    from app.services.mcp.client import McpAuthMaterial, McpSessionHandle, McpSessionPool
+    from app.services.mcp.tool_source import McpToolSource, create_worker_mcp_tool_source
     from app.services.tools.assembly import WorkerToolResolver, make_worker_tool_resolver
+    from app.services.tools.registry import RunSessionCloseAware
 
-    for symbol in ("McpTransportControl", "CancellableClientSession", "ManagedMcpSession", "bind_transport_control"):
-        assert hasattr(mcp_sdk_adapter, symbol)
-    provider = mcp_provider.McpToolProvider()
-    for method in ("call", "close_run", "aclose"):
-        assert callable(getattr(provider, method))
+    assert McpAuthMaterial is not None
+    assert McpSessionHandle is not None
+    source = create_worker_mcp_tool_source(settings=McpSettings())
+    assert isinstance(source, McpToolSource)
+    for method in ("specs", "sweep", "close_run", "aclose"):
+        assert callable(getattr(source, method))
 
-    resolver = make_worker_tool_resolver(None, mcp_provider=provider)
+    resolver = make_worker_tool_resolver(None, source_overrides={"mcp": source})
     assert isinstance(resolver, WorkerToolResolver)
     assert isinstance(resolver, RunSessionCloseAware)
     assert not hasattr(resolver, "mcp_sessions")
+    assert not hasattr(resolver, "mcp_provider")
+    assert isinstance(source._session_pool, McpSessionPool)
 
 
-def test_private_sdk_and_session_sweep_couplings_removed() -> None:
-    """确认 mcp_tools 与 mcp_sessions 不再直接操作 SDK 私有字段，sweep 不再耦合权限查询。"""
-    mcp_tools_attrs = _accessed_attributes(APP_SERVICES / "mcp" / "tools.py")
-    for private_name in ("_request_id", "_cancel_remote", "_protocol_version", "_tool_cache"):
-        assert private_name not in mcp_tools_attrs
-
-    mcp_sessions_path = APP_SERVICES / "mcp" / "sessions.py"
-    mcp_sessions_imports = _imported_names(mcp_sessions_path)
-    for forbidden_import in ("transition_run_state", "Admin", "ModelCatalog", "ProviderConnection", "can_access_run_agent"):
-        assert forbidden_import not in mcp_sessions_imports
-    sweep_imports = _method_imported_names(mcp_sessions_path, "RunMcpSessions", "sweep")
-    assert "load_run_tools" not in sweep_imports
-    mcp_sessions_attrs = _accessed_attributes(mcp_sessions_path)
-    for private_name in ("_cancel_remote", "_protocol_version"):
-        assert private_name not in mcp_sessions_attrs
+def test_pure_mcp_client_has_no_db_or_sdk_private_couplings() -> None:
+    client_path = APP_SERVICES / "mcp" / "client.py"
+    client_imports = _imported_names(client_path)
+    for forbidden_import in ("AsyncSession", "select", "transition_run_state", "Admin", "ModelCatalog", "ProviderConnection", "can_access_run_agent"):
+        assert forbidden_import not in client_imports
+    client_attrs = _accessed_attributes(client_path)
+    for private_name in ("_cancel_remote", "_tool_cache", "_discover_session"):
+        assert private_name not in client_attrs
 
     executor_attrs = _accessed_attributes(APP_SERVICES / "harness" / "engine.py")
     assert "mcp_sessions" not in executor_attrs
+    assert "mcp_provider" not in executor_attrs
 
 
 def test_sweep_evicts_expired_entries_without_db_queries() -> None:
-    import time
-    from app.core.settings import McpSettings
-    from app.services.mcp.sessions import RunMcpSessions, _Entry
+    from app.services.mcp.client import McpSessionPool, _PoolEntry
 
     async def exercise() -> None:
-        pool = RunMcpSessions(settings=McpSettings(session_idle_seconds=5, session_max_seconds=60))
+        pool = McpSessionPool(settings=McpSettings(session_idle_seconds=5, session_max_seconds=60))
         task_alive = asyncio.create_task(asyncio.sleep(10))
         task_idle = asyncio.create_task(asyncio.sleep(10))
         now = time.monotonic()
-        pool.entries[(1, "run-alive", 1, "a")] = _Entry(
+        alive_entry = _PoolEntry(
             run_id="run-alive",
+            connection_id=1,
             key=(1, "run-alive", 1, "a"),
             session=object(),
             task=task_alive,
@@ -116,8 +95,9 @@ def test_sweep_evicts_expired_entries_without_db_queries() -> None:
             created=now,
             touched=now,
         )
-        pool.entries[(1, "run-idle", 1, "b")] = _Entry(
+        idle_entry = _PoolEntry(
             run_id="run-idle",
+            connection_id=1,
             key=(1, "run-idle", 1, "b"),
             session=object(),
             task=task_idle,
@@ -125,9 +105,12 @@ def test_sweep_evicts_expired_entries_without_db_queries() -> None:
             created=now - 20,
             touched=now - 10,
         )
+        pool._register_entry(alive_entry)
+        pool._register_entry(idle_entry)
         await pool.sweep()
-        assert (1, "run-alive", 1, "a") in pool.entries
-        assert (1, "run-idle", 1, "b") not in pool.entries
+        assert (1, "run-alive", 1, "a") in pool._entries
+        assert (1, "run-idle", 1, "b") not in pool._entries
+        assert "run-idle" not in pool._by_run
         task_alive.cancel()
         task_idle.cancel()
         await asyncio.gather(task_alive, task_idle, return_exceptions=True)
@@ -138,7 +121,6 @@ def test_sweep_evicts_expired_entries_without_db_queries() -> None:
 
 @pytest.mark.parametrize("revoke_target", ["model", "provider"])
 def test_watch_run_cancels_when_model_or_provider_revoked(tmp_path: Path, revoke_target: str) -> None:
-    """运行期间模型或供应商被停用或删除时，_watch_run 触发跨进程取消并停止执行任务。"""
     from app.services.worker.monitor import watch_run
 
     async def exercise() -> None:

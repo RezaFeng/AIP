@@ -2,7 +2,8 @@ import hashlib
 import hmac
 import json
 import re
-from collections.abc import Set as AbstractSet
+from collections.abc import Awaitable, Callable, Set as AbstractSet
+from typing import Any
 from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, uuid5
 
@@ -11,76 +12,64 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.artifact import ArtifactState
-from app.core.enums.mcp import SessionApprovalMode, SessionApprovalScope
 from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunCallFailure, RunCallKind, RunEventType
-from app.core.enums.tool import ToolApprovalMode
-from app.core.settings import McpSettings
+from app.core.enums.tool import SessionApprovalMode, SessionApprovalScope, ToolEffect
+from app.core.settings import RunRuntimeSettings
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
-from app.models.mcp import McpConnection, RunMcpTool
 from app.models.run import AgentRun, AgentRunEvent, RunInterrupt
 from app.models.session import AgentSession
 from app.models.skill import RunSkill, Skill, SkillScript
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.auth.identity import audit
-from app.services.mcp.agent_binding import mcp_model_tool_name
-from app.services.mcp.policy import mcp_approval_policy
 from app.services.runs.events import append_tool_event
 from app.services.runs.interrupts import register_interrupt_handler
 from app.services.runs.lifecycle import RunConflictError, allocate_event_sequences
 from app.services.tools.definitions import model_tool_name, tool_display_name
 
+SessionGrantCandidateProvider = Callable[[AsyncSession, AgentRun, RunRuntimeSettings], Awaitable[dict[str, dict]]]
+ApprovalActionBinder = Callable[[AsyncSession, str], Awaitable[dict[str, dict]]]
+DenialRuleProvider = Callable[[AsyncSession, str], Awaitable[dict[str, tuple[ToolEffect, tuple[Any, ...]]]]]
 
-def _mcp_grant_token(
+_SESSION_GRANT_PROVIDERS: dict[str, SessionGrantCandidateProvider] = {}
+_APPROVAL_ACTION_BINDERS: dict[str, ApprovalActionBinder] = {}
+_DENIAL_RULE_PROVIDERS: dict[str, DenialRuleProvider] = {}
+
+
+def register_session_grant_provider(name: str, provider: SessionGrantCandidateProvider) -> None:
+    _SESSION_GRANT_PROVIDERS[name] = provider
+
+
+def register_approval_action_binder(name: str, binder: ApprovalActionBinder) -> None:
+    _APPROVAL_ACTION_BINDERS[name] = binder
+
+
+def register_denial_rule_provider(name: str, provider: DenialRuleProvider) -> None:
+    _DENIAL_RULE_PROVIDERS[name] = provider
+
+
+async def _candidates(
+    db: AsyncSession,
     run: AgentRun,
-    row: RunMcpTool,
-    connection: McpConnection,
     *,
-    settings: McpSettings | None = None,
-) -> dict | None:
-    if connection.owner_id != run.owner_id or not connection.enabled or connection.is_deleted != 0:
-        return None
-    binding_mode = (row.approval_policy or {}).get("mode") if (row.approval_policy or {}).get("source") == "agent" else ToolApprovalMode.INHERIT
-    policy = mcp_approval_policy(
-        connection,
-        effect=row.effect,
-        actor_id=run.owner_id,
-        binding_approval_mode=binding_mode or ToolApprovalMode.INHERIT,
-        require_all=run.require_mcp_approval,
-        settings=settings,
-    )
-    if policy["constraints"] or policy["source"] == "invalid_policy":
-        return None
-    return {
-        "connection_id": connection.id,
-        "remote_name": row.remote_name,
-        "connection_tool_id": row.connection_tool_id,
-        "connection_version": connection.version,
-        "name": row.display_name,
-    }
-
-
-async def _candidates(db: AsyncSession, run: AgentRun, *, settings: McpSettings | None = None) -> dict[str, dict]:
-    active = settings or McpSettings()
-    if run.require_mcp_approval or active.force_approval:
+    run_settings: RunRuntimeSettings | None = None,
+) -> dict[str, dict]:
+    active = run_settings or RunRuntimeSettings()
+    if run.require_mcp_approval or active.force_tool_approval:
         return {}
-    rows = (
-        await db.execute(
-            select(RunMcpTool, McpConnection)
-            .join(McpConnection, McpConnection.id == RunMcpTool.connection_id)
-            .where(RunMcpTool.run_id == run.id, McpConnection.owner_id == run.owner_id)
-        )
-    ).all()
-    result = {}
-    for row, connection in rows:
-        token = _mcp_grant_token(run, row, connection, settings=active)
-        if token is not None:
-            result[mcp_model_tool_name(row.connection_id, row.remote_name)] = token
+    result: dict[str, dict] = {}
+    for provider in tuple(_SESSION_GRANT_PROVIDERS.values()):
+        result.update(await provider(db, run, active))
     return result
 
 
-async def _active_session_policy(db: AsyncSession, run: AgentRun, *, settings: McpSettings | None = None) -> dict | None:
-    active = settings or McpSettings()
+async def _active_session_policy(
+    db: AsyncSession,
+    run: AgentRun,
+    *,
+    run_settings: RunRuntimeSettings | None = None,
+) -> dict | None:
+    active = run_settings or RunRuntimeSettings()
     if run.session_id is None:
         return None
     session = await db.get(AgentSession, run.session_id, populate_existing=True)
@@ -94,30 +83,38 @@ async def _active_session_policy(db: AsyncSession, run: AgentRun, *, settings: M
     return policy
 
 
-async def allowed_session_tools(db: AsyncSession, run: AgentRun, *, settings: McpSettings | None = None) -> dict[str, dict]:
-    policy = await _active_session_policy(db, run, settings=settings)
+async def allowed_session_tools(
+    db: AsyncSession,
+    run: AgentRun,
+    *,
+    run_settings: RunRuntimeSettings | None = None,
+) -> dict[str, dict]:
+    policy = await _active_session_policy(db, run, run_settings=run_settings)
     if policy is None:
         return {}
     saved = policy.get("tools", [])
-    return {name: token for name, token in (await _candidates(db, run, settings=settings)).items() if token in saved}
+    return {name: token for name, token in (await _candidates(db, run, run_settings=run_settings)).items() if token in saved}
 
 
-async def is_session_mcp_tool_allowed(
+async def is_session_tool_allowed(
     db: AsyncSession,
     run: AgentRun,
-    row: RunMcpTool,
-    connection: McpConnection,
+    tool_name: str,
     *,
-    settings: McpSettings | None = None,
+    token: dict | None = None,
+    run_settings: RunRuntimeSettings | None = None,
 ) -> bool:
-    active = settings or McpSettings()
-    if run.require_mcp_approval or active.force_approval or connection.owner_id != run.owner_id:
+    active = run_settings or RunRuntimeSettings()
+    if run.require_mcp_approval or active.force_tool_approval:
         return False
-    policy = await _active_session_policy(db, run, settings=active)
+    policy = await _active_session_policy(db, run, run_settings=active)
     if policy is None:
         return False
-    token = _mcp_grant_token(run, row, connection, settings=active)
-    return token is not None and token in policy.get("tools", [])
+    saved = policy.get("tools", [])
+    if not saved:
+        return False
+    resolved_token = token if token is not None else (await _candidates(db, run, run_settings=active)).get(tool_name)
+    return resolved_token is not None and resolved_token in saved
 
 
 async def prepare_session_grant(
@@ -126,22 +123,21 @@ async def prepare_session_grant(
     actions: list[dict],
     scope: SessionApprovalScope,
     *,
-    settings: McpSettings | None = None,
+    run_settings: RunRuntimeSettings | None = None,
 ) -> dict:
     if scope == SessionApprovalScope.ONCE:
         return {}
-    active = settings or McpSettings()
+    active = run_settings or RunRuntimeSettings()
     session = await db.get(AgentSession, run.session_id, populate_existing=True) if run.session_id else None
     if session is None or session.owner_id != run.owner_id or session.agent_id != run.agent_id or session.is_deleted != 0 or session.archived:
         raise ValueError("当前运行没有可授权的活动会话")
     if scope == SessionApprovalScope.ALL and not active.session_allow_all:
         raise ValueError("部署不允许本对话全部允许")
-    candidates = await _candidates(db, run, settings=active)
+    candidates = await _candidates(db, run, run_settings=active)
     names = {action["name"] for action in actions}
     if not actions or any(
         action["name"] not in candidates
-        or action.get("connection_id") != candidates[action["name"]]["connection_id"]
-        or action.get("remote_name") != candidates[action["name"]]["remote_name"]
+        or any(action.get(key) != candidates[action["name"]][key] for key in ("connection_id", "remote_name") if key in candidates[action["name"]])
         for action in actions
     ):
         raise ValueError("本次审批含不可会话放行的工具或强制审批约束")
@@ -152,7 +148,7 @@ async def prepare_session_grant(
     if existing.get("mode") == SessionApprovalMode.ALLOW_ALL and not active.session_allow_all:
         existing = {}
     merged = {(item.get("connection_id"), item.get("remote_name")): item for item in existing.get("tools", [])}
-    merged.update({(item["connection_id"], item["remote_name"]): item for item in selected})
+    merged.update({(item.get("connection_id"), item.get("remote_name")): item for item in selected})
     mode = (
         SessionApprovalMode.ALLOW_ALL
         if scope == SessionApprovalScope.ALL or existing.get("mode") == SessionApprovalMode.ALLOW_ALL
@@ -195,8 +191,8 @@ async def save_session_grant(db: AsyncSession, run: AgentRun, grant: dict) -> No
     audit(db, "session.approval_policy_changed", actor_id=run.owner_id, target_id=None, subject=grant["session_id"])
 
 
-def session_policy_output(session: AgentSession, *, settings: McpSettings | None = None) -> dict:
-    active = settings or McpSettings()
+def session_policy_output(session: AgentSession, *, run_settings: RunRuntimeSettings | None = None) -> dict:
+    active = run_settings or RunRuntimeSettings()
     policy = session.approval_policy or {}
     return {
         "mode": policy.get("mode", SessionApprovalMode.ASK),
@@ -210,8 +206,8 @@ def session_policy_output(session: AgentSession, *, settings: McpSettings | None
             }
             for item in policy.get("tools", [])
         ],
-        "allow_all_available": active.session_allow_all and not active.force_approval,
-        "force_approval": active.force_approval,
+        "allow_all_available": active.session_allow_all and not active.force_tool_approval,
+        "force_approval": active.force_tool_approval,
     }
 
 
@@ -287,13 +283,14 @@ async def bind_actions(
         ).all()
         for script, skill, fixed in skill_bindings:
             skill_scripts[(script.tool_id, script.package_hash)] = f"{skill.name}@v{fixed.skill_version} / {script.path}"
-    mcp_rows = list((await db.scalars(select(RunMcpTool).where(RunMcpTool.run_id == run_id))).all())
-    mcp_tools = {mcp_model_tool_name(row.connection_id, row.remote_name): row for row in mcp_rows}
+    external_bindings: dict[str, dict] = {}
+    for binder in tuple(_APPROVAL_ACTION_BINDERS.values()):
+        external_bindings.update(await binder(db, run_id))
     bound = []
     for index, action in enumerate(actions):
         item = dict(action)
         script_match = script_tools.get(action["name"])
-        mcp_match = mcp_tools.get(action["name"])
+        external_match = external_bindings.get(action["name"])
         if script_match:
             tool, version = script_match
             item["tool_id"] = tool.id
@@ -306,11 +303,8 @@ async def bind_actions(
             else:
                 item["call_kind"] = RunCallKind.TOOL.value
                 item["display_name"] = tool_display_name(tool)
-        elif mcp_match:
-            item["connection_id"] = mcp_match.connection_id
-            item["remote_name"] = mcp_match.remote_name
-            item["call_kind"] = RunCallKind.MCP.value
-            item["display_name"] = mcp_match.display_name
+        elif external_match:
+            item.update(external_match)
         identity = json.dumps(
             [
                 run_id,
@@ -341,30 +335,34 @@ async def _denial_context(db: AsyncSession, run_id: str):
         for action, decision in zip((item.payload or {}).get("actions") or [], (item.resolution or {}).get("decisions") or [], strict=True)
         if decision == "reject"
     ]
-    mcp_map: dict[str, RunMcpTool] = {}
+    denial_rules: dict[str, tuple[ToolEffect, tuple[Any, ...]]] = {}
     if denied:
-        mcp_rows = list((await db.scalars(select(RunMcpTool).where(RunMcpTool.run_id == run_id))).all())
-        mcp_map = {mcp_model_tool_name(row.connection_id, row.remote_name): row for row in mcp_rows}
-    return interrupts, denied, mcp_map
+        for provider in tuple(_DENIAL_RULE_PROVIDERS.values()):
+            denial_rules.update(await provider(db, run_id))
+    return interrupts, denied, denial_rules
 
 
-def _is_denied(name: str, denied: list[dict], mcp_map: dict[str, RunMcpTool]) -> bool:
+def _is_denied(name: str, denied: list[dict], rules: dict[str, tuple[ToolEffect, tuple[Any, ...]]]) -> bool:
     if any(action["name"] == name for action in denied):
         return True
-    candidate = mcp_map.get(name)
+    candidate = rules.get(name)
     if not denied or candidate is None:
         return False
-    if candidate.effect == "write":
+    effect, identity = candidate
+    if effect == ToolEffect.WRITE:
         return True
-    return any(
-        action.get("remote_name") == candidate.remote_name and action.get("connection_id") == candidate.connection_id
-        for action in denied
-    )
+    if len(identity) == 2:
+        conn_id, remote_name = identity
+        return any(
+            action.get("connection_id") == conn_id and action.get("remote_name") == remote_name
+            for action in denied
+        )
+    return False
 
 
 async def denied_tool_names(db: AsyncSession, run_id: str, names) -> set[str]:
-    _, denied, mcp_map = await _denial_context(db, run_id)
-    return {name for name in names if _is_denied(name, denied, mcp_map)}
+    _, denied, rules = await _denial_context(db, run_id)
+    return {name for name in names if _is_denied(name, denied, rules)}
 
 
 async def denied_in_run(
@@ -376,8 +374,8 @@ async def denied_in_run(
     *,
     secret_key: str = "change-me",
 ) -> bool:
-    _, denied, mcp_map = await _denial_context(db, run_id)
-    if _is_denied(name, denied, mcp_map):
+    _, denied, rules = await _denial_context(db, run_id)
+    if _is_denied(name, denied, rules):
         return True
     digest = hmac.new(
         secret_key.encode(),
@@ -433,12 +431,12 @@ class ToolApprovalInterruptHandler:
         data: dict,
         owner_id: int,
         *,
-        mcp_settings: McpSettings,
+        run_settings: RunRuntimeSettings,
     ) -> dict:
         actions = list((data.get("payload") or {}).get("actions") or [])
         for scope in (SessionApprovalScope.TOOL, SessionApprovalScope.ALL):
             try:
-                await prepare_session_grant(db, run, actions, scope, settings=mcp_settings)
+                await prepare_session_grant(db, run, actions, scope, run_settings=run_settings)
             except ValueError:
                 continue
             data["allowed_scopes"].append(scope)
@@ -471,7 +469,7 @@ class ToolApprovalInterruptHandler:
         decisions: list[dict] | None,
         answer: dict | None,
         scope: SessionApprovalScope,
-        mcp_settings: McpSettings,
+        run_settings: RunRuntimeSettings,
     ) -> tuple[InterruptState, dict, dict, bool]:
         if decision == InterruptDecision.ANSWER or answer is not None:
             raise ValueError("工具审批不支持提交提问回答")
@@ -499,7 +497,7 @@ class ToolApprovalInterruptHandler:
             resolved = ["approve" if decision == InterruptDecision.APPROVE else "reject"] * len(actions)
         stop = decision in {InterruptDecision.REJECT, InterruptDecision.STOP} or "stop" in resolved
         next_state = InterruptState.CANCELLED if stop else InterruptState.RESOLVED
-        grant = await prepare_session_grant(db, run, actions, scope, settings=mcp_settings)
+        grant = await prepare_session_grant(db, run, actions, scope, run_settings=run_settings)
         resolution = {
             "decision": decision,
             "decisions": resolved,

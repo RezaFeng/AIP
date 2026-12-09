@@ -127,3 +127,20 @@ class SandboxBackendMode(StrEnum):
     AUTO = "auto"
     OPENSANDBOX = "opensandbox"
     BWRAP = "bwrap"
+
+
+class ToolSchemaMode(StrEnum):
+    STATIC = "static"
+    DYNAMIC = "dynamic"
+
+
+class SessionApprovalScope(StrEnum):
+    ONCE = "once"
+    TOOL = "tool"
+    ALL = "all"
+
+
+class SessionApprovalMode(StrEnum):
+    ASK = "ask"
+    ALLOW_TOOLS = "allow_tools"
+    ALLOW_ALL = "allow_all"

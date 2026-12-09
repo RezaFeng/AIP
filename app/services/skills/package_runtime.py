@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.custom_exception import CustomException
 from app.core.enums.common import Visibility
 from app.core.enums.tool import ScriptLanguage, ToolCallability
-from app.core.settings import McpSettings, resolve_sandbox_root
+from app.core.settings import resolve_sandbox_root
 from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
 from app.models.skill import SkillScript, SkillVersionFile
 from app.models.tool import AgentTool, RunTool, UserTool, UserToolVersion
@@ -58,8 +58,6 @@ async def snapshot_skill_scripts(
     agent_id: int | None,
     actor_id: int,
     skills: Sequence[AgentSkill | RunSkill],
-    *,
-    settings: McpSettings | None = None,
 ) -> None:
     """在创建 Run 的事务中固定包内脚本，检查本轮外部依赖实际可调用。"""
     links = list((await db.scalars(select(AgentTool).where(AgentTool.agent_id == agent_id).order_by(AgentTool.id))).all()) if agent_id is not None else []
@@ -358,7 +356,6 @@ async def snapshot_run_skills(
     owner_id: int,
     *,
     extra_skill_ids: Sequence[int] = (),
-    settings: McpSettings | None = None,
 ) -> None:
     """在 Run 创建事务内固定 Agent 与本轮临时挂载的 Skill 版本并核对用户权限。"""
     agent_rows = await agent_skill_rows(db, agent_id) if agent_id is not None else []
@@ -379,7 +376,7 @@ async def snapshot_run_skills(
                 raise CustomException(status_code=409, custom_code=10005, detail="Skill 尚未发布可用版本")
             version = item.current_version
         run_skills.append(RunSkill(run_id=run_id, skill_id=skill_id, skill_version=version, is_deleted=0, status=1))
-    await snapshot_skill_scripts(db, run_id, agent_id, owner_id, run_skills, settings=settings)
+    await snapshot_skill_scripts(db, run_id, agent_id, owner_id, run_skills)
     db.add_all(run_skills)
 
 

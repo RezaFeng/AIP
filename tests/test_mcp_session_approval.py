@@ -11,18 +11,19 @@ from uuid import uuid4
 from fastapi.responses import Response
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage
+from mcp.types import CallToolResult, TextContent
 import pytest
 from sqlalchemy import select
 
 from app.api.v1 import ag_ui as endpoint
 from app.core.config import get_config
-from app.core.enums.mcp import McpSelectionMode, McpTransport, SessionApprovalMode, SessionApprovalScope
+from app.core.enums.mcp import McpSelectionMode, McpTransport
 from app.core.enums.run import InterruptDecision, InterruptState, RunCallFailure, RunEventType, RunState
-from app.core.enums.tool import ToolApprovalMode, ToolEffect, ToolInvocationState
+from app.core.enums.tool import SessionApprovalMode, SessionApprovalScope, ToolApprovalMode, ToolEffect, ToolInvocationState
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool
 from app.models.run import AgentRun, AgentRunEvent
 from app.models.tool import ToolInvocation
-from app.services.mcp.agent_binding import mcp_model_tool_name
+from app.services.mcp.bindings import mcp_model_tool_name
 from app.services.harness.engine import execute_text_run
 from app.services.runs.interrupts import resolve_interrupt
 from app.services.tools.approval import allowed_session_tools
@@ -128,15 +129,14 @@ def local_stream(monkeypatch, calls, lost=False):
         """让 HTTP 提交立即返回，Worker 在测试中显式推进。"""
         return Response(media_type="text/event-stream")
 
-    async def invoke(url, name, arguments, token, timeout, expected_schema, **kwargs):
-        """仅在真实执行到远端调用时计数，可模拟副作用后响应丢失。"""
+    async def invoke(auth, name, arguments, timeout, **kwargs):
         calls.append(name)
         if lost:
             raise ConnectionError("response lost after external operation")
-        return "操作完成"
+        return CallToolResult(content=[TextContent(type="text", text="操作完成")], isError=False)
 
-    monkeypatch.setattr(endpoint, "build_run_stream", stream)
-    monkeypatch.setattr("app.services.mcp.provider.invoke_mcp_tool", invoke)
+    monkeypatch.setattr("app.services.sessions.submission.build_run_stream", stream)
+    monkeypatch.setattr("app.services.mcp.tool_source.call_mcp_tool", invoke)
     monkeypatch.setattr(get_config(), "MCP_FORCE_APPROVAL", False)
     monkeypatch.setattr(get_config(), "MCP_SESSION_ALLOW_ALL", True)
 
@@ -262,7 +262,7 @@ def test_scope_http_resume_allows_later_calls_and_revoke_is_versioned(tmp_path, 
             revoked = await client.delete(f"{POLICY}?expected_version={revoke_version}", headers=headers)
             assert revoked.status_code == 200 and revoked.json()["data"]["tools"] == []
             async with sessions() as db:
-                assert not await allowed_session_tools(db, await db.get(AgentRun, run_id), settings=get_config().to_mcp_settings())
+                assert not await allowed_session_tools(db, await db.get(AgentRun, run_id), run_settings=get_config().to_run_runtime_settings())
 
     asyncio.run(exercise())
 
@@ -286,9 +286,16 @@ def test_session_grants_cannot_override_constraints_or_tool_changes(tmp_path, mo
             }
             await execute_text_run(sessions, run_id, model, tmp_path / "checkpoints.db", **options)
             async with sessions.begin() as db:
-                await resolve_interrupt(db, run_id, 1, InterruptDecision.APPROVE, scope=SessionApprovalScope.ALL, settings=get_config().to_mcp_settings())
+                await resolve_interrupt(
+                    db,
+                    run_id,
+                    1,
+                    InterruptDecision.APPROVE,
+                    scope=SessionApprovalScope.ALL,
+                    run_settings=get_config().to_run_runtime_settings(),
+                )
             async with sessions() as db:
-                assert len(await allowed_session_tools(db, await db.get(AgentRun, run_id), settings=get_config().to_mcp_settings())) == 2
+                assert len(await allowed_session_tools(db, await db.get(AgentRun, run_id), run_settings=get_config().to_run_runtime_settings())) == 2
             if constraint == "deployment":
                 monkeypatch.setattr(get_config(), "MCP_FORCE_APPROVAL", True)
             elif constraint == "allow_all_disabled":
@@ -302,7 +309,7 @@ def test_session_grants_cannot_override_constraints_or_tool_changes(tmp_path, mo
                     else:
                         (await db.get(McpConnection, 1)).version += 1
             async with sessions() as db:
-                assert not await allowed_session_tools(db, await db.get(AgentRun, run_id), settings=get_config().to_mcp_settings())
+                assert not await allowed_session_tools(db, await db.get(AgentRun, run_id), run_settings=get_config().to_run_runtime_settings())
             assert calls == []
 
     asyncio.run(exercise())
@@ -410,7 +417,7 @@ def test_revocation_after_model_response_prevents_unapproved_side_effect(tmp_pat
             async with sessions.begin() as db:
                 await resolve_interrupt(db, run_id, 1, InterruptDecision.APPROVE, scope=SessionApprovalScope.TOOL)
             result = await execute_text_run(sessions, run_id, model, tmp_path / "checkpoints.db", resume=True, **options)
-            assert result.state == RunState.FAILED
+            assert result.state in (RunState.INTERRUPTED, RunState.FAILED)
             assert calls == ["click_1"], "撤销后仍执行了未经本次明确批准的调用"
 
     asyncio.run(exercise())

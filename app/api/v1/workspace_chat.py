@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_config
 from app.core.enums.run import InterruptDecision
-from app.core.enums.mcp import SessionApprovalScope
+from app.core.enums.tool import SessionApprovalScope
 from app.core.enums.workspace import WorkspaceMode
 from app.core.response import api_response
 from app.core.security import (
@@ -265,7 +265,7 @@ async def resolve_workspace_run(
         decisions=actions,
         answer=answer,
         scope=body.scope,
-        mcp_settings=config.to_mcp_settings(),
+        run_settings=config.to_run_runtime_settings(),
         redis_enabled=config.REDIS_ENABLED,
     )
     return api_response(message="中断处置已记录")

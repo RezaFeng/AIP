@@ -64,7 +64,7 @@ from app.services.worker.monitor import (
     stop_worker,
     touch_worker,
 )
-from app.services.mcp.tool_source import register_mcp_tool_source
+from app.services.mcp.tool_source import create_worker_mcp_tool_source, register_mcp_tool_source
 from app.services.tools.assembly import make_worker_tool_resolver, register_builtin_tool_sources
 from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
 from app.services.skills.tool_sources import register_skill_tool_sources
@@ -77,8 +77,6 @@ register_skill_tool_sources()
 register_mcp_tool_source()
 register_ag_ui_delivery_hook()
 register_tool_approval_interrupt_handler()
-from app.services.mcp.provider import McpToolProvider
-from app.services.mcp.sessions import RunMcpSessions
 from app.services.sandbox.resources import prune_tool_resources
 from app.services.sandbox.sessions import SandboxSessionManager, hibernate_expired_sandboxes
 
@@ -199,13 +197,13 @@ async def run_worker(
     async with open_async_checkpointer(checkpoint_path, settings=app_settings.run) as checkpointer:
         await checkpointer.setup()
     worker_id = str(uuid4()) if not once else None
-    mcp_pool = RunMcpSessions(settings=app_settings.mcp)
+    mcp_source = create_worker_mcp_tool_source(settings=app_settings.mcp)
     sandbox_manager = SandboxSessionManager(settings=app_settings)
     health_file = Path(config.WORKER_HEALTH_FILE) if config.WORKER_HEALTH_FILE and not once else None
     root = artifact_path or artifact_root(app_settings.artifact)
     resolve_tools = make_worker_tool_resolver(
         AsyncSessionLocal,
-        mcp_provider=McpToolProvider(mcp_pool, settings=app_settings.mcp),
+        source_overrides={"mcp": mcp_source},
         sandbox_manager=sandbox_manager,
         settings=app_settings,
     )
@@ -225,7 +223,7 @@ async def run_worker(
         while True:
             try:
                 reconciled = await reconcile_expired_runs(AsyncSessionLocal, checkpoint_path, settings=app_settings.run)
-                await mcp_pool.sweep()
+                await mcp_source.sweep()
                 if once:
                     await prune_deleted_workspace_data(AsyncSessionLocal, settings=app_settings.workspace, app_settings=app_settings)
                 prune_due = last_prune_at is None or time.monotonic() - last_prune_at >= HEARTBEAT_PRUNE_INTERVAL_SECONDS
@@ -267,7 +265,7 @@ async def run_worker(
                         resolve_tools=resolve_tools,
                         settings=app_settings,
                     )
-                    await mcp_pool.sweep()
+                    await mcp_source.sweep()
                     if run is not None:
                         logger.info("运行 {} 结束，状态 {}", run.id, run.state)
                     return
@@ -296,7 +294,7 @@ async def run_worker(
         for task in background_tasks:
             task.cancel()
         await asyncio.gather(*background_tasks, return_exceptions=True)
-        await mcp_pool.aclose()
+        await mcp_source.aclose()
         await sandbox_manager.aclose()
         if health_file is not None:
             health_file.unlink(missing_ok=True)

@@ -16,7 +16,6 @@ from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind, ToolResult
 from app.core.settings import AppSettings
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
-from app.models.mcp import RunMcpTool
 from app.models.run import AgentRun
 from app.models.tool import RunTool
 from app.services.artifacts.private_blob_store import read_blob
@@ -282,14 +281,13 @@ class ToolResultReaderSource:
 
     async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
         has_script = await db.scalar(select(RunTool.id).where(RunTool.run_id == run.id).limit(1)) is not None
-        has_mcp = await db.scalar(select(RunMcpTool.id).where(RunMcpTool.run_id == run.id).limit(1)) is not None
         has_extra = False
-        if not has_script and not has_mcp:
+        if not has_script:
             for check in tuple(_RESULT_PRODUCER_CHECKS.values()):
                 if await check(db, run):
                     has_extra = True
                     break
-        if not has_script and not has_mcp and not has_extra:
+        if not has_script and not has_extra:
             return ()
         return (
             ToolSpec(

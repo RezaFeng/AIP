@@ -34,7 +34,7 @@ router = APIRouter(prefix="/agents/{agent_id}/sessions", tags=["agent-sessions"]
 @router.get("/{session_id}/approval-policy", summary="读取当前会话 MCP 放行策略")
 async def get_session_approval_policy(agent_id: int, session_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     session = await get_visible_session(db, agent_id, session_id, actor.id)
-    response = api_response(data=session_policy_output(session, settings=get_config().to_mcp_settings()))
+    response = api_response(data=session_policy_output(session, run_settings=get_config().to_run_runtime_settings()))
     response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -51,12 +51,12 @@ async def delete_session_approval_policy(
     session = await get_visible_session(db, agent_id, session_id, actor.id)
     await revoke_session_grants(db, session, expected_version, tool_id)
     await db.commit()
-    return api_response(data=session_policy_output(session, settings=get_config().to_mcp_settings()))
+    return api_response(data=session_policy_output(session, run_settings=get_config().to_run_runtime_settings()))
 
 
 @router.post("", summary="创建智能体会话")
 async def create_session(agent_id: int, body: SessionCreateIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    result = await create_agent_session(db, agent_id, body, actor.id, mcp_settings=get_config().to_mcp_settings())
+    result = await create_agent_session(db, agent_id, body, actor.id, run_settings=get_config().to_run_runtime_settings())
     return api_response(http_code=201, code=201, data=result.model_dump(mode="json"), datetime_format=False)
 
 
@@ -78,7 +78,6 @@ async def create_branch(
         body,
         actor.id,
         run_settings=config.to_run_runtime_settings(),
-        mcp_settings=config.to_mcp_settings(),
     )
     if created:
         return api_response(http_code=201, code=201, data=result.model_dump(mode="json"), datetime_format=False)
@@ -103,7 +102,7 @@ async def list_sessions(
         page_size=page_size,
         archived=archived,
         search=search,
-        mcp_settings=get_config().to_mcp_settings(),
+        run_settings=get_config().to_run_runtime_settings(),
     )
     return api_response(data=result.model_dump(mode="json"), datetime_format=False)
 
@@ -111,7 +110,7 @@ async def list_sessions(
 @router.get("/{session_id}", summary="查询智能体会话")
 async def get_session(agent_id: int, session_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     session = await get_visible_session(db, agent_id, session_id, actor.id)
-    result = await serialize_session_out(db, session, mcp_settings=get_config().to_mcp_settings())
+    result = await serialize_session_out(db, session, run_settings=get_config().to_run_runtime_settings())
     return api_response(data=result.model_dump(mode="json"), datetime_format=False)
 
 
@@ -131,7 +130,7 @@ async def update_session(
     actor: Admin = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db_session),
 ):
-    result = await update_agent_session(db, agent_id, session_id, body, actor.id, mcp_settings=get_config().to_mcp_settings())
+    result = await update_agent_session(db, agent_id, session_id, body, actor.id, run_settings=get_config().to_run_runtime_settings())
     return api_response(data=result.model_dump(mode="json"), datetime_format=False)
 
 

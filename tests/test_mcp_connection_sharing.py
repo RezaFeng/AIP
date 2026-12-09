@@ -18,7 +18,7 @@ from app.models.base import Base
 from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
-from app.services.mcp.agent_binding import load_run_mcp_tools, snapshot_run_mcp_tools
+from app.services.mcp.bindings import load_run_mcp_tools, snapshot_run_mcp_tools
 from app.services.runs.lifecycle import create_run
 
 
@@ -48,10 +48,9 @@ def _api(sessions, actor_box: dict[str, Admin]) -> FastAPI:
     return api
 
 
-def test_mcp_connection_sharing_intersection_and_revocation_cancels_runs(tmp_path: Path, monkeypatch) -> None:
+def test_mcp_connection_sharing_intersection_and_revocation_cancels_runs(tmp_path: Path) -> None:
     async def exercise() -> None:
         cfg = get_config()
-        monkeypatch.setattr(cfg, "MCP_ALLOW_PRIVATE_NETWORKS", True)
 
         async with _db(tmp_path / "share.db") as sessions:
             async with sessions.begin() as db:

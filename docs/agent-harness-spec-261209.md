@@ -29,7 +29,7 @@ flowchart LR
 ## 2. 上下文引擎、开源提示词结构与自适应 MCP 工具暴露
 
 - **KV-Cache 前缀稳定性与工具 Schema / 目录单一真相源（SSOT）**：`app/services/harness/prompts.py` 采用模块化静态系统提示（参考 Claude Code 开源结构：`# 系统与安全边界`、`# 执行任务`、`# 审慎执行操作`、`# 完整交付与收尾`、`# 工具使用策略`、`# 结果汇报与沟通风格`、`# 当前运行时模型`、`# 可用技能目录`、`# 智能体指令`），静态前缀与工具声明顺序在同轮内完全稳定；`# 工具使用策略` 依据激活工具的 `ToolSpec.prompt_group` / `prompt_fragment` 动态裁剪而非硬编码工具名集合，内置工具目录与保留名由各 `ToolSource.catalog_entries` 动态派生（`app/services/tools/registry.py`、`app/services/tools/definitions.py`）；各内置工具的完整触发边界、运行时环境契约与参数语义统一由工具自身 `description` 与参数 `Field` Schema 声明；参考附件、工作区交接、压缩历史摘要与尾部任务/延迟工具提醒分别通过 `<environment_context>`、`<compacted_history_summary>` 与 `<system-reminder>` 在消息层注入，不改写 `SystemMessage`。
-- **自适应 MCP 工具加载**：远端 MCP 统一采用 Streamable HTTP 传输（`app/services/mcp/`）；当本轮授权动态工具（MCP 与脚本工具）总数不超过 `20` 时，首拍直接静态绑定全部工具参数结构；超过 `20` 时启用 `tool_search`（`app/services/tools/tool_search.py`）基于内存态 `deferred_tools` + `ToolSpec` 元数据与 `denied_tool_names` 按需检索加载（通过 `response_format="content_and_artifact"` 返回结构化 `loaded_names` 元数据），并将未加载延迟工具名称通过 `<system-reminder>` 告知模型，已加载名称由 `app/services/tools/registry.py` 中的 `merge_deferred_tool_selection` / `selected_deferred_tools` 统一归并持久化至 `HarnessState["mcp_tool_selection"]`（`app/services/harness/` 零反向依赖 `app/services/mcp/`）。
+- **自适应 MCP 工具加载**：远端 MCP 统一采用 Streamable HTTP 传输（`app/services/mcp/`）；当本轮授权动态工具（MCP 与脚本工具）总数不超过 `20` 时，首拍直接静态绑定全部工具参数结构；超过 `20` 时启用 `tool_search`（`app/services/tools/tool_search.py`）基于内存态 `deferred_tools` + `ToolSpec` 元数据与 `denied_tool_names` 按需检索加载（通过 `response_format="content_and_artifact"` 返回结构化 `loaded_names` 元数据），并将未加载延迟工具名称通过 `<system-reminder>` 告知模型，已加载名称由 `app/services/tools/registry.py` 中的 `merge_deferred_tool_selection` / `selected_deferred_tools` 统一归并持久化至 `HarnessState["deferred_tool_selection"]`（`app/services/harness/` 与 `app/services/tools/` 均零反向依赖 `app/services/mcp/`）。
 - **增量预算与跨供应商清洗**：`app/services/harness/context.py` 缓存编译后的 OpenAI 工具 Schema（UTF-8 `ensure_ascii=False` 避免 CJK 字符双计）与弱引用单消息指标，并对多模态 `ToolMessage` 内的 `image` / `image_url` 块按每张 `2048` tokens 计入预算；`sanitize_messages_for_model` 在每次模型请求前剥离供应商私有 thinking/reasoning 块与元数据，支撑同一 `thread_id` 检查点磁带无缝跨供应商模型切换。
 - **两级上下文裁剪**：每拍 `model` 仅执行一次上下文预算计量与观测写入；即使 `ModelCatalog.context_window` 为空，仍以默认工作预算 `DEFAULT_COMPACTION_INPUT_BUDGET`（`64000` tokens）触发裁剪而不误报 `ContextOverflowError`：
   - 第一级（零模型调用观测遮蔽）：估算输入超过工作预算的 `55%` 时，保留最近 `6` 条工具返回与对应调用参数原文，将更早超过 `1200` 字符的 `ToolMessage`、早期含图片块的多模态 `ToolMessage` 与 `AIMessage.tool_calls` 中超过 `2000` 字符的长参数折叠为紧凑占位指针（图片折叠后提示可通过 `read_workspace_file` 重读）。
@@ -47,7 +47,7 @@ flowchart LR
   - 同拍内通过预检与审批门控的独立工具调用通过 `asyncio.gather` 在 `tool_call_semaphore` 限流下并发执行，并按原始 `ai_msg.tool_calls` 确定性顺序归并 `ToolMessage`。
   - 会话已放行工具集合以不可变 `frozenset[str]` 在 `action` 单点加载，不再跨层共享可变 `set`。
   - 审批拒绝匹配统一使用 `call_id` 与紧凑 JSON（`separators=(",", ":")`）的 `arguments_hash`（见 `app/services/tools/approval.py`）。
-  - 未知或未装配工具名返回附带当前合法工具清单的 `ToolMessage(status="error")` 供模型自愈重试；工具抛出 `ToolException` 或参数/沙箱校验错误时，经 `redact_result` 脱敏后返回有界真实诊断文本（上限 `2000` 字符）。
+  - 未知或未装配工具名返回附带当前合法工具清单的 `ToolMessage(status="error")` 供模型自愈重试；工具抛出 `ToolException` 或参数/沙箱校验错误时，经 `redact_sensitive_value`（`app/services/tools/execution.py`）脱敏后返回有界真实诊断文本（上限 `2000` 字符）。
 
 ## 4. 两层文件系统（只读 `/input`、持久化 `/workspace` 与显式交付）及有状态热内核沙箱
 

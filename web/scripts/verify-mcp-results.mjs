@@ -14,7 +14,7 @@ const sha = 'a'.repeat(64);
 const source = { tool_name: 'orders', call_id: 'one-call', scope: 'single_response_redacted', received_complete: true, remote_dataset_complete: null, redacted: true };
 const file = { artifact_id: 'result-a', filename: 'mcp-result-a.json', byte_size: 10000, sha256: sha, available: true, tool_result: source };
 const scriptSource = { ...source, tool_kind: 'script', tool_id: 4, tool_name: 'summarize', scope: 'single_script_output', redacted: false };
-const budget = { tool_loading: { mode: 'dynamic', available_mcp_tools: 17, loaded_mcp_tools: 2 }, estimator: 'approximate_cjk_v2', estimated_input_tokens: 9000, serialized_input_bytes: 35000, context_window: 8192,
+const budget = { tool_loading: { mode: 'dynamic', available_deferred_tools: 17, loaded_deferred_tools: 2 }, estimator: 'approximate_cjk_v2', estimated_input_tokens: 9000, serialized_input_bytes: 35000, context_window: 8192,
   output_reserve_tokens: 2048, input_limit_tokens: 5600, fits: false, components: { tools: { bytes: 20000, tokens: 6000 }, attachments: { bytes: 10000, tokens: 2000 } },
   notice: '保守近似估算，不能用于计费', suggestions: ['减少本轮关联工具或缩小工具 Schema', '降低输出预留或选择更大窗口模型'] };
 try {

@@ -1,7 +1,6 @@
 import os
 from enum import Enum
 from functools import lru_cache
-from ipaddress import ip_network
 from pathlib import Path
 from typing import List, Optional
 
@@ -10,7 +9,7 @@ from pydantic import Field, SecretStr, field_validator, model_validator
 from urllib.parse import quote_plus
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from app.core.enums.mcp import McpToolSchemaMode
+from app.core.enums.tool import ToolSchemaMode
 from app.core.settings import (
     AppSettings,
     ArtifactStorageSettings,
@@ -233,18 +232,17 @@ class BaseConfig(BaseSettings):
     CODE_SANDBOX_NOFILE_LIMIT: int = Field(default=512, ge=64, le=65536, description="单次代码沙箱打开文件描述符上限")
     CODE_SANDBOX_MAX_INPUT_BYTES: int = Field(default=50 * 1024 * 1024, ge=1024 * 1024, le=200 * 1024 * 1024, description="单次挂载到 /input 的文件总字节上限")
 
-    MCP_TOOL_SCHEMA_MODE: McpToolSchemaMode = Field(
-        default=McpToolSchemaMode.STATIC,
+    MCP_TOOL_SCHEMA_MODE: ToolSchemaMode = Field(
+        default=ToolSchemaMode.STATIC,
         description="MCP Schema 加载模式：static 全量，dynamic 搜索后按需加载",
         examples=["static", "dynamic"],
     )
     MCP_CONNECT_TIMEOUT_SECONDS: int = Field(default=10, gt=0, description="MCP HTTP 建连、写入及连接池等待超时秒数", examples=[10])
     MCP_DISCOVERY_TIMEOUT_SECONDS: int = Field(default=15, gt=0, description="单次 MCP 发现总时限，含握手及分页", examples=[15])
-    MCP_CALL_TIMEOUT_SECONDS: int = Field(default=120, gt=0, description="单次正式 MCP 调用时限，含连接、握手及结构复核", examples=[300])
+    MCP_CALL_TIMEOUT_SECONDS: int = Field(default=120, gt=0, description="单次正式 MCP 调用时限，含连接、握手及执行", examples=[300])
     MCP_DISCOVERY_MAX_TOOLS: int = Field(default=128, ge=1, le=1024, description="MCP 发现工具数量上限", examples=[128])
     MCP_DISCOVERY_MAX_BYTES: int = Field(default=256 * 1024, ge=1024, le=1024 * 1024, description="MCP 发现结果总字节上限", examples=[262144])
     MCP_FORCE_APPROVAL: bool = Field(default=False, description="部署强制所有 MCP 调用审批，不允许连接或工具覆盖", examples=[False])
-    MCP_RESPONSE_MAX_BYTES: int = Field(default=1024 * 1024, ge=1024, le=16 * 1024 * 1024, description="MCP 单次连接接收字节上限", examples=[1048576])
     MCP_RESULT_MAX_BYTES: int = Field(default=8 * 1024 * 1024, ge=1024, le=10 * 1024 * 1024, description="MCP 解码后单次响应序列化预算", examples=[8388608])
     MCP_RESULT_PREVIEW_BYTES: int = Field(default=32768, ge=1024, le=65536, description="MCP 模型可见预览正文预算，不包含有界元数据", examples=[32768])
     MCP_RESULT_MAX_PER_RUN: int = Field(default=20, ge=1, le=100, description="单 Run 可保存的 MCP 与脚本大结果总数（沿用原配置键）", examples=[20])
@@ -255,21 +253,6 @@ class BaseConfig(BaseSettings):
     MCP_SESSION_MAX_PER_RUN: int = Field(default=8, ge=1, le=64, description="单 Run 同时拥有的 MCP 会话上限")
     MCP_SESSION_MAX_PER_WORKER: int = Field(default=64, ge=1, le=1024, description="单 Worker MCP 会话资源上限")
     MCP_SESSION_ALLOW_ALL: bool = Field(default=True, description="允许用户在审批时授权本会话当前已选 MCP 工具集合", examples=[True])
-    MCP_ALLOW_PRIVATE_NETWORKS: bool = Field(
-        default=True,
-        description="允许 HTTP MCP 访问内网和回环地址；公网多租户部署可设为 False",
-        examples=[True],
-    )
-    MCP_ALLOWED_PRIVATE_CIDRS: list[str] = Field(
-        default_factory=list,
-        description="可选的内网 MCP 允许 CIDR 网段列表，为空时不限制内网网段",
-        examples=[["192.168.0.0/16", "10.0.0.0/8"]],
-    )
-    MCP_TRUSTED_READ_ENDPOINTS: list[str] = Field(
-        default_factory=list,
-        description="可采信远端只读声明的完整 HTTPS MCP 端点",
-        examples=[["https://tools.example.com/mcp"]],
-    )
 
     TOOL_CALL_GLOBAL_LIMIT: int = Field(default=16, ge=1, le=1024, description="全部进程的工具调用并发上限", examples=[16])
     TOOL_CALL_USER_LIMIT: int = Field(default=4, ge=1, le=1024, description="单用户工具调用并发上限", examples=[4])
@@ -305,11 +288,6 @@ class BaseConfig(BaseSettings):
     @classmethod
     def normalize_optional_model_timeout(cls, value):
         return None if isinstance(value, str) and not value.strip() else value
-
-    @field_validator("MCP_ALLOWED_PRIVATE_CIDRS")
-    @classmethod
-    def validate_allowed_private_cidrs(cls, values: list[str]) -> list[str]:
-        return [str(ip_network(item.strip(), strict=False)) for item in values if item and item.strip()]
 
     @model_validator(mode="after")
     def validate_runtime_defaults(self) -> "BaseConfig":
@@ -502,7 +480,6 @@ class BaseConfig(BaseSettings):
             discovery_max_tools=self.MCP_DISCOVERY_MAX_TOOLS,
             discovery_max_bytes=self.MCP_DISCOVERY_MAX_BYTES,
             force_approval=self.MCP_FORCE_APPROVAL,
-            response_max_bytes=self.MCP_RESPONSE_MAX_BYTES,
             result_max_bytes=self.MCP_RESULT_MAX_BYTES,
             result_preview_bytes=self.MCP_RESULT_PREVIEW_BYTES,
             session_idle_seconds=self.MCP_SESSION_IDLE_SECONDS,
@@ -510,12 +487,7 @@ class BaseConfig(BaseSettings):
             session_max_per_run=self.MCP_SESSION_MAX_PER_RUN,
             session_max_per_worker=self.MCP_SESSION_MAX_PER_WORKER,
             session_allow_all=self.MCP_SESSION_ALLOW_ALL,
-            allow_private_networks=self.MCP_ALLOW_PRIVATE_NETWORKS,
-            allowed_private_cidrs=tuple(self.MCP_ALLOWED_PRIVATE_CIDRS),
-            trusted_read_endpoints=tuple(self.MCP_TRUSTED_READ_ENDPOINTS),
             secret_key=self.SECRET_KEY,
-            sandbox_storage_dir=self.SCRIPT_SANDBOX_STORAGE_DIR,
-            dependency_storage_dir=self.SCRIPT_DEPENDENCY_STORAGE_DIR,
         )
 
     def to_workspace_settings(self) -> WorkspaceSettings:
@@ -548,6 +520,8 @@ class BaseConfig(BaseSettings):
             tool_preparation_user_limit=self.TOOL_PREPARATION_USER_LIMIT,
             script_result_max_bytes=self.SCRIPT_RESULT_MAX_BYTES,
             script_result_preview_bytes=self.SCRIPT_RESULT_PREVIEW_BYTES,
+            session_allow_all=self.MCP_SESSION_ALLOW_ALL,
+            force_tool_approval=self.MCP_FORCE_APPROVAL,
             checkpoint_backend=self.CHECKPOINT_BACKEND,
             checkpoint_postgres_dsn=self.CHECKPOINT_POSTGRES_DSN,
             checkpoint_sqlite_path=self.CHECKPOINT_SQLITE_PATH,

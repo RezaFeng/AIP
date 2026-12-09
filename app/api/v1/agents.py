@@ -64,7 +64,7 @@ async def create_agent(body: AgentCreateIn, actor: Admin = Depends(get_current_a
     return api_response(
         http_code=201,
         code=201,
-        data=await create_agent_config(db, actor.id, body, settings=get_config().to_mcp_settings()),
+        data=await create_agent_config(db, actor.id, body),
         datetime_format=False,
     )
 
@@ -131,7 +131,7 @@ async def revoke_agent_share(agent_id: int, user_id: int, actor: Admin = Depends
 @router.put("/{agent_id}", summary="修改我的智能体")
 async def update_agent(agent_id: int, body: AgentUpdateIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """使用期望版本原子更新配置，避免覆盖其他请求的编辑。"""
-    return api_response(data=await update_agent_config(db, agent_id, actor.id, body, settings=get_config().to_mcp_settings()), datetime_format=False)
+    return api_response(data=await update_agent_config(db, agent_id, actor.id, body), datetime_format=False)
 
 
 @router.delete("/{agent_id}", summary="删除我的智能体")

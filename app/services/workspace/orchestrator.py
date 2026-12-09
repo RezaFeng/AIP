@@ -18,7 +18,6 @@ from app.core.enums.workspace import WorkspaceCoordination, WorkspaceMode
 from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings, WorkspaceSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
-from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
 from app.models.session import AgentSession
@@ -27,6 +26,7 @@ from app.models.tool import AgentTool, UserTool
 from app.models.workspace import WorkspaceDispatch
 from app.schemas.agent_session import SessionRunCreateIn
 from app.services.agents.access import can_use_agent
+from app.services.mcp.bindings import list_authorized_agent_mcp_summaries
 from app.core.settings import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
 from app.services.sessions.submission import create_session_run
 from app.services.tools.execution import extract_tool_runtime
@@ -237,18 +237,7 @@ async def load_workspace_member_roster(
             .order_by(AgentSkill.agent_id, Skill.id),
         )
     ).all()
-    mcp_rows = (
-        await db.execute(
-            select(AgentMcpConnection.agent_id, McpConnection.name, McpConnectionTool.remote_name, McpConnectionTool.description)
-            .join(McpConnection, McpConnection.id == AgentMcpConnection.connection_id)
-            .outerjoin(
-                McpConnectionTool,
-                (McpConnectionTool.connection_id == McpConnection.id) & (McpConnectionTool.enabled.is_(True)) & (McpConnectionTool.is_deleted == 0),
-            )
-            .where(AgentMcpConnection.agent_id.in_(versions), McpConnection.enabled.is_(True), McpConnection.is_deleted == 0)
-            .order_by(AgentMcpConnection.agent_id, McpConnection.id, McpConnectionTool.id),
-        )
-    ).all()
+    mcp_by_agent = await list_authorized_agent_mcp_summaries(db, list(versions), owner_id, limit_per_agent=16)
 
     tools_by_agent: dict[int, list[str]] = {}
     for aid, display_name, tool_name, tool_desc in tool_rows:
@@ -256,13 +245,6 @@ async def load_workspace_member_roster(
     skills_by_agent: dict[int, list[str]] = {}
     for aid, skill_name, skill_desc in skill_rows:
         skills_by_agent.setdefault(aid, []).append(f"{skill_name}: {(skill_desc or '')[:100]}")
-    mcp_by_agent: dict[int, list[str]] = {}
-    for aid, conn_name, remote_name, remote_desc in mcp_rows:
-        label = f"{conn_name}/{remote_name}" if remote_name else conn_name
-        summary = f"{label}: {(remote_desc or '')[:80]}" if remote_desc else label
-        bucket = mcp_by_agent.setdefault(aid, [])
-        if summary not in bucket:
-            bucket.append(summary)
 
     for member in roster:
         cid = member["id"]

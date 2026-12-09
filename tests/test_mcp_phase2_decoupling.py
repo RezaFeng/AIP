@@ -30,9 +30,8 @@ from app.models.base import Base
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRunMessage
 from app.models.tool import ToolInvocation
-from app.services.mcp.agent_binding import load_run_mcp_tools, snapshot_run_mcp_tools
-from app.services.mcp.provider import McpToolProvider
-from app.services.mcp.sessions import RunMcpSessions
+from app.services.mcp.bindings import load_run_mcp_tools, snapshot_run_mcp_tools
+from app.services.mcp.tool_source import create_worker_mcp_tool_source
 from app.services.runs.queries import load_run_calls
 from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import claim_run, create_run
@@ -317,7 +316,7 @@ def test_migration_099_losslessly_migrates_legacy_mcp_data(tmp_path: Path) -> No
         assert remaining_tools == [(103, "script")]
 
 
-def test_sync_agent_binding_sharing_and_e2e_execution(tmp_path: Path, monkeypatch) -> None:
+def test_sync_agent_binding_sharing_and_e2e_execution(tmp_path: Path) -> None:
     async def exercise() -> None:
         server = FastMCP(
             "phase2-e2e",
@@ -335,7 +334,6 @@ def test_sync_agent_binding_sharing_and_e2e_execution(tmp_path: Path, monkeypatc
             return json.dumps({"navigated": url})
 
         cfg = get_config()
-        monkeypatch.setattr(cfg, "MCP_ALLOW_PRIVATE_NETWORKS", True)
 
         async with _run_fastmcp(server) as url:
             async with _database(tmp_path / "phase2.db") as sessions:
@@ -492,10 +490,9 @@ def test_sync_agent_binding_sharing_and_e2e_execution(tmp_path: Path, monkeypatc
                         AIMessage(content="Browser is connected with 2 tabs."),
                     ]
                 )
-                mcp_settings = McpSettings(secret_key="test-secret-key", allow_private_networks=True)
-                pool = RunMcpSessions(settings=mcp_settings)
-                mcp_provider = McpToolProvider(pool, settings=mcp_settings)
-                resolver = make_worker_tool_resolver(sessions, mcp_provider=mcp_provider, settings=cfg.to_app_settings())
+                mcp_settings = McpSettings(secret_key="test-secret-key")
+                mcp_source = create_worker_mcp_tool_source(settings=mcp_settings)
+                resolver = make_worker_tool_resolver(sessions, source_overrides={"mcp": mcp_source}, settings=cfg.to_app_settings())
                 try:
                     finished = await execute_text_run(
                         sessions,
@@ -506,7 +503,7 @@ def test_sync_agent_binding_sharing_and_e2e_execution(tmp_path: Path, monkeypatc
                     )
                     assert finished.state == "completed"
                 finally:
-                    await pool.aclose()
+                    await mcp_source.aclose()
 
                 async with sessions() as db:
                     messages = (await db.scalars(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id))).all()

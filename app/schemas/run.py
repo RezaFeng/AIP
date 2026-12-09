@@ -16,7 +16,7 @@ from app.core.enums.run import (
     RunModelAttemptStatus,
     RunState,
 )
-from app.core.enums.mcp import SessionApprovalScope
+from app.core.enums.tool import SessionApprovalScope
 from app.schemas.artifact import ArtifactReferenceOut, GeneratedArtifactReferenceOut
 from app.schemas.task_list import TaskListSnapshotOut
 

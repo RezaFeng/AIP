@@ -36,8 +36,7 @@ from app.models.base import Base, shanghai_now
 from app.models.mcp import McpConnectionTool, RunMcpTool
 from app.models.run import AgentRun
 from app.models.tool import ToolExecutionLease, UserToolVersion
-from app.services.mcp.agent_binding import mcp_model_tool_name
-from app.services.mcp.tools import _PinnedMcpTransport, _discover_session
+from app.services.mcp.bindings import mcp_model_tool_name
 from app.services.runs.interrupts import persist_interrupt
 from app.services.runs.lifecycle import claim_run, create_run
 from app.services.tools.execution import ToolCapacityError, acquire_tool_slot, release_tool_slot, tool_execution_slot
@@ -100,55 +99,15 @@ async def _http_platform(sessions):
         app.dependency_overrides.clear()
 
 
-@pytest.mark.parametrize("scheme", ["http", "https"])
-def test_mcp_transport_limits_before_sdk_parsing(scheme) -> None:
-    mcp_settings = McpSettings(response_max_bytes=8)
+def test_mcp_discovery_rejects_unbounded_pages_and_schema(monkeypatch: pytest.MonkeyPatch) -> None:
+    import app.services.mcp.client as mcp_client
 
-    class Stream(httpx.AsyncByteStream):
-        def __init__(self, chunks):
-            self.chunks = chunks
-            self.closed = False
-
-        async def __aiter__(self):
-            for chunk in self.chunks:
-                yield chunk
-
-        async def aclose(self):
-            self.closed = True
-
-    async def exercise():
-        for headers, chunks in (
-            ({"Content-Length": "9"}, [b"secret"]),
-            ({}, [b"1234", b"56789"]),
-        ):
-            stream = Stream(chunks)
-
-            async def respond(request):
-                return httpx.Response(200, headers=headers, stream=stream)
-
-            transport = _PinnedMcpTransport("mcp.example.com", "1.1.1.1", scheme=scheme, settings=mcp_settings)
-            await transport.transport.aclose()
-            transport.transport = httpx.MockTransport(respond)
-            async with httpx.AsyncClient(transport=transport) as client:
-                with pytest.raises(ValueError):
-                    await client.get(f"{scheme}://mcp.example.com/mcp")
-            assert stream.closed
-        transport = _PinnedMcpTransport("mcp.example.com", "1.1.1.1", scheme=scheme, settings=mcp_settings)
-        await transport.transport.aclose()
-        transport.transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=Stream([b"12345"])))
-        async with httpx.AsyncClient(transport=transport) as client:
-            assert (await client.get(f"{scheme}://mcp.example.com/mcp")).content == b"12345"
-            assert (await client.get(f"{scheme}://mcp.example.com/mcp")).content == b"12345"
-
-    asyncio.run(exercise())
-
-
-def test_mcp_discovery_rejects_unbounded_pages_and_schema() -> None:
     def tool(name="lookup", description="查找", schema=None):
         return SimpleNamespace(
             name=name,
             description=description,
             inputSchema=schema or {"type": "object"},
+            outputSchema=None,
             annotations=None,
         )
 
@@ -159,24 +118,34 @@ def test_mcp_discovery_rejects_unbounded_pages_and_schema() -> None:
         async def list_tools(self, cursor=None):
             return next(self.pages)
 
+    config = {"transport": "streamable_http", "url": "http://127.0.0.1:9000/mcp"}
+
+    async def discover_pages(pages, *, settings: McpSettings):
+        @asynccontextmanager
+        async def fake_open(*_args, **_kwargs):
+            yield Session(pages)
+
+        monkeypatch.setattr(mcp_client, "open_mcp_session", fake_open)
+        return await mcp_client.discover_mcp_tools(config, settings=settings)
+
     async def exercise():
         page = SimpleNamespace(tools=[tool("a"), tool("b")], nextCursor=None)
         with pytest.raises(ValueError, match="数量"):
-            await _discover_session(Session([page]), settings=McpSettings(discovery_max_tools=1))
+            await discover_pages([page], settings=McpSettings(discovery_max_tools=1))
         for candidate in (
             tool(description="中" * 1400),
             tool(schema={"type": "object", "description": "x" * 16384}),
         ):
             with pytest.raises(ValueError, match="超限"):
-                await _discover_session(Session([SimpleNamespace(tools=[candidate], nextCursor=None)]), settings=McpSettings(discovery_max_tools=1))
+                await discover_pages([SimpleNamespace(tools=[candidate], nextCursor=None)], settings=McpSettings(discovery_max_tools=1))
         with pytest.raises(ValueError, match="总字节"):
-            await _discover_session(
-                Session([SimpleNamespace(tools=[tool()], nextCursor=None)]),
+            await discover_pages(
+                [SimpleNamespace(tools=[tool()], nextCursor=None)],
                 settings=McpSettings(discovery_max_tools=1, discovery_max_bytes=32),
             )
         page = SimpleNamespace(tools=[], nextCursor="same")
         with pytest.raises(ValueError, match="游标重复"):
-            await _discover_session(Session([page, page]), settings=McpSettings(discovery_max_tools=1, discovery_max_bytes=4096))
+            await discover_pages([page, page], settings=McpSettings(discovery_max_tools=1, discovery_max_bytes=4096))
 
     asyncio.run(exercise())
 
@@ -377,7 +346,9 @@ def test_expired_docker_resources_and_workspaces_are_reconciled(tmp_path) -> Non
 
 
 def test_mcp_connection_disable_closes_approval_and_signals_running_run(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr("app.services.mcp.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
+    from cryptography.fernet import Fernet
+
+    monkeypatch.setattr(get_config(), "CREDENTIAL_ENCRYPTION_KEY", Fernet.generate_key().decode())
 
     async def exercise():
         async with _database(tmp_path) as sessions, _http_platform(sessions) as (client, headers):
@@ -460,17 +431,14 @@ def test_mcp_connection_disable_closes_approval_and_signals_running_run(tmp_path
 
 
 def test_mcp_discovery_api_rejects_capacity_without_contacting_upstream(tmp_path, monkeypatch) -> None:
-    """连接发现与正式调用共享名额，容量满时返回 429 且不请求远端，旧工具发现接口已删除。"""
     monkeypatch.setattr(get_config(), "TOOL_CALL_USER_LIMIT", 1)
-    monkeypatch.setattr("app.services.mcp.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
     contacted = []
 
-    async def discover(config, secret, **_kwargs):
-        """记录意外上游请求。"""
+    async def discover(config, secret=None, **_kwargs):
         contacted.append(True)
         return []
 
-    monkeypatch.setattr("app.api.v1.mcp_connections.discover_mcp_tools", discover)
+    monkeypatch.setattr("app.services.mcp.connections.discover_mcp_tools", discover)
 
     async def exercise():
         """占满实际用户名额后通过连接发现接口发起请求，并确认旧接口返回 404。"""
@@ -541,15 +509,19 @@ asyncio.run(exercise())
         process.communicate(timeout=10)
 
 
-@pytest.mark.parametrize("endpoint", ["https://mcp.example.com/mcp", "http://mcp.example.com:8080/mcp"])
-def test_mcp_sdk_authenticated_discovery_rotation_and_failures(tmp_path: Path, monkeypatch, endpoint: str) -> None:
-    """真实 MCP SDK 经 HTTP 协议验证有效、失效、轮换凭据及限流，并保持 API 错误脱敏。"""
+def test_mcp_sdk_authenticated_discovery_rotation_and_failures(tmp_path: Path, monkeypatch) -> None:
+    import socket
+    from cryptography.fernet import Fernet
     from mcp.server.fastmcp import FastMCP
     from mcp.server.transport_security import TransportSecuritySettings
     from mcp.types import ToolAnnotations
     from starlette.responses import PlainTextResponse
+    import uvicorn
 
-    import app.services.mcp.tools as mcp_tools
+    from app.core.credentials import encrypt_credentials
+    from app.services.mcp.client import call_mcp_tool, resolve_auth_material
+
+    monkeypatch.setattr(get_config(), "CREDENTIAL_ENCRYPTION_KEY", Fernet.generate_key().decode())
 
     server = FastMCP(
         "governance-auth",
@@ -560,7 +532,6 @@ def test_mcp_sdk_authenticated_discovery_rotation_and_failures(tmp_path: Path, m
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
     async def double(value: int) -> int:
-        """读取整数并返回两倍，供正式 SDK 完成发现及调用。"""
         return value * 2
 
     application = server.streamable_http_app()
@@ -569,96 +540,77 @@ def test_mcp_sdk_authenticated_discovery_rotation_and_failures(tmp_path: Path, m
     received_tokens = []
 
     async def authenticated(scope, receive, send):
-        """在 SDK 服务前模拟真实 Bearer 鉴权及远端 429，拒绝正文包含敏感内容。"""
-        token = dict(scope["headers"]).get(b"authorization", b"").decode()
-        received_tokens.append(token)
-        if token != f"Bearer {accepted_token}":
-            response = PlainTextResponse(f"invalid credential: {token}", status_code=401)
-            await response(scope, receive, send)
-        elif limited:
-            response = PlainTextResponse(f"limited credential: {token}", status_code=429)
-            await response(scope, receive, send)
-        else:
-            await application(scope, receive, send)
-
-    def initialize_transport(self, host, address, *, scheme="https", port=None, **_kwargs):
-        """只将最底层网络换为进程内 HTTP，上层限额及 SDK 协议保持正式实现。"""
-        self.host = host
-        self.scheme = scheme
-        self.port = port or (80 if scheme == "http" else 443)
-        self.address = address
-        self.received = 0
-        self.max_bytes = get_config().MCP_RESPONSE_MAX_BYTES
-        self.transport = httpx.ASGITransport(app=authenticated)
-
-    monkeypatch.setattr("app.services.mcp.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
-    monkeypatch.setattr(_PinnedMcpTransport, "__init__", initialize_transport)
+        if scope["type"] == "http":
+            token = dict(scope["headers"]).get(b"authorization", b"").decode()
+            received_tokens.append(token)
+            if token != f"Bearer {accepted_token}":
+                response = PlainTextResponse(f"invalid credential: {token}", status_code=401)
+                await response(scope, receive, send)
+                return
+            if limited:
+                response = PlainTextResponse(f"limited credential: {token}", status_code=429)
+                await response(scope, receive, send)
+                return
+        await application(scope, receive, send)
 
     async def exercise():
-        """轮换连接凭据，核对正式连接发现路由及调用结果。"""
         nonlocal accepted_token, limited
-        from app.core.credentials import encrypt_credentials
 
-        class InlinePool:
-            async def invoke(self, factory, operation, **_):
-                async with factory() as session:
-                    return await operation(session)
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        endpoint = f"http://127.0.0.1:{sock.getsockname()[1]}/mcp"
+        http_server = uvicorn.Server(uvicorn.Config(authenticated, log_level="critical", lifespan="on", timeout_graceful_shutdown=0.5))
+        task = asyncio.create_task(http_server.serve(sockets=[sock]))
+        try:
+            async with asyncio.timeout(5):
+                while not http_server.started:
+                    if task.done():
+                        await task
+                    await asyncio.sleep(0.01)
 
-        async def handle_result(payload):
-            return json.dumps(payload, ensure_ascii=False)
-
-        async with server.session_manager.run(), _database(tmp_path) as sessions, _http_platform(sessions) as (client, headers):
-            owner, _ = headers
-            created = await client.post(
-                "/api/v1/mcp-connections",
-                headers=owner,
-                json={"name": "auth-conn", "transport": "streamable_http", "url": endpoint, "bearer_token": accepted_token},
-            )
-            assert created.status_code == 201, created.text
-            conn_id = created.json()["data"]["id"]
-            version = created.json()["data"]["version"]
-
-            async def discover(token):
-                """通过连接接口轮换凭据并执行正式鉴权发现。"""
-                nonlocal version
-                updated = await client.put(
-                    f"/api/v1/mcp-connections/{conn_id}",
+            async with _database(tmp_path) as sessions, _http_platform(sessions) as (client, headers):
+                owner, _ = headers
+                created = await client.post(
+                    "/api/v1/mcp-connections",
                     headers=owner,
-                    json={"name": "auth-conn", "transport": "streamable_http", "url": endpoint, "bearer_token": token, "expected_version": version},
+                    json={"name": "auth-conn", "transport": "streamable_http", "url": endpoint, "bearer_token": accepted_token},
                 )
-                assert updated.status_code == 200, updated.text
-                version = updated.json()["data"]["version"]
-                return await client.post(f"/api/v1/mcp-connections/{conn_id}/discover", headers=owner)
+                assert created.status_code == 201, created.text
+                conn_id = created.json()["data"]["id"]
+                version = created.json()["data"]["version"]
 
-            response = await client.post(f"/api/v1/mcp-connections/{conn_id}/discover", headers=owner)
-            assert response.status_code == 200, response.text
-            remote = response.json()["data"][0]
-            assert remote["name"] == "double" and remote["read_only"] is True
-            config = {"transport": "streamable_http", "url": endpoint}
-            result = await mcp_tools.invoke_mcp_tool(
-                config,
-                "double",
-                {
-                    "value": 21,
-                },
-                encrypt_credentials(accepted_token, {}),
-                5,
-                remote["input_schema"],
-                expected_read_only=True,
-                session_pool=InlinePool(),
-                session_identity={"run_id": "m51-gov-test"},
-                result_handler=handle_result,
-            )
-            assert "42" in result
-            accepted_token = "m51-new-test-token"
-            failed = await discover("m51-old-test-token")
-            assert failed.status_code == 409 and "test-token" not in failed.text
-            assert (await discover(accepted_token)).status_code == 200
-            limited = True
-            failed = await discover(accepted_token)
-            assert failed.status_code == 409 and "test-token" not in failed.text
-            async with sessions() as db:
-                assert await db.scalar(select(func.count()).select_from(ToolExecutionLease)) == 0
-        assert "Bearer m51-old-test-token" in received_tokens and "Bearer m51-new-test-token" in received_tokens
+                async def discover(token):
+                    nonlocal version
+                    updated = await client.put(
+                        f"/api/v1/mcp-connections/{conn_id}",
+                        headers=owner,
+                        json={"name": "auth-conn", "transport": "streamable_http", "url": endpoint, "bearer_token": token, "expected_version": version},
+                    )
+                    assert updated.status_code == 200, updated.text
+                    version = updated.json()["data"]["version"]
+                    return await client.post(f"/api/v1/mcp-connections/{conn_id}/discover", headers=owner)
+
+                response = await client.post(f"/api/v1/mcp-connections/{conn_id}/discover", headers=owner)
+                assert response.status_code == 200, response.text
+                remote = response.json()["data"][0]
+                assert remote["name"] == "double" and remote["read_only"] is True
+                config = {"transport": "streamable_http", "url": endpoint}
+                auth = resolve_auth_material(config, encrypt_credentials(accepted_token, {}))
+                result = await call_mcp_tool(auth, "double", {"value": 21}, 5, expected_read_only=True)
+                assert "42" in result.content[0].text
+                accepted_token = "m51-new-test-token"
+                failed = await discover("m51-old-test-token")
+                assert failed.status_code == 409 and "test-token" not in failed.text
+                assert (await discover(accepted_token)).status_code == 200
+                limited = True
+                failed = await discover(accepted_token)
+                assert failed.status_code == 409 and "test-token" not in failed.text
+                async with sessions() as db:
+                    assert await db.scalar(select(func.count()).select_from(ToolExecutionLease)) == 0
+            assert "Bearer m51-old-test-token" in received_tokens and "Bearer m51-new-test-token" in received_tokens
+        finally:
+            http_server.should_exit = True
+            await asyncio.wait_for(task, 5)
+            sock.close()
 
     asyncio.run(exercise())

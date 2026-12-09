@@ -772,7 +772,7 @@ export const revokeMcpConnectionShare = (id: number, share: McpConnectionShare):
   request(`/mcp-connections/${id}/shares/${share.user_id}?expected_version=${share.version}`, { method: "DELETE" });
 
 export type ContextBudget = {
-  tool_loading?: { mode: "dynamic"; available_mcp_tools: number; loaded_mcp_tools: number };
+  tool_loading?: { mode: "dynamic"; available_deferred_tools: number; loaded_deferred_tools: number };
   estimator: string; scope?: "complete_request" | "current_input_lower_bound"; estimated_input_tokens: number; serialized_input_bytes: number;
   context_window: number | null; output_reserve_tokens: number | null; input_limit_tokens: number | null;
   fits: boolean | null; components: Record<string, { bytes: number; tokens: number }>; notice: string; suggestions: string[];

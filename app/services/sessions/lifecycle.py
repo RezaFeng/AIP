@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.custom_exception import CustomException
 from app.core.enums.run import RunEventType, SessionModelReason
-from app.core.settings import AppSettings, McpSettings
+from app.core.settings import AppSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunEvent
@@ -66,9 +66,9 @@ async def lock_branch_source(db: AsyncSession, session: AgentSession) -> None:
         raise CustomException(status_code=409, custom_code=10005, detail="来源会话已删除")
 
 
-async def serialize_session_out(db: AsyncSession, session: AgentSession, *, mcp_settings: McpSettings | None = None) -> SessionOut:
+async def serialize_session_out(db: AsyncSession, session: AgentSession, *, run_settings: RunRuntimeSettings | None = None) -> SessionOut:
     data = {name: getattr(session, name) for name in SessionOut.model_fields if name != "approval_policy"}
-    data["approval_policy"] = session_policy_output(session, settings=mcp_settings)
+    data["approval_policy"] = session_policy_output(session, run_settings=run_settings)
     result = SessionOut.model_validate(data)
     if result.model_id is None:
         agent = await db.get(AgentConfig, session.agent_id)
@@ -82,7 +82,7 @@ async def create_agent_session(
     body: SessionCreateIn,
     owner_id: int,
     *,
-    mcp_settings: McpSettings | None = None,
+    run_settings: RunRuntimeSettings | None = None,
 ) -> SessionOut:
     agent = await db.scalar(select(AgentConfig).where(AgentConfig.id == agent_id).with_for_update().execution_options(populate_existing=True))
     if agent is None or not await can_use_agent(db, agent_id, owner_id):
@@ -105,7 +105,7 @@ async def create_agent_session(
     audit(db, "session.created", actor_id=owner_id, target_id=agent_id, subject=session.id)
     await db.commit()
     await db.refresh(session)
-    return await serialize_session_out(db, session, mcp_settings=mcp_settings)
+    return await serialize_session_out(db, session, run_settings=run_settings)
 
 
 async def list_agent_sessions(
@@ -117,7 +117,7 @@ async def list_agent_sessions(
     page_size: int = 20,
     archived: bool | None = None,
     search: str | None = None,
-    mcp_settings: McpSettings | None = None,
+    run_settings: RunRuntimeSettings | None = None,
 ) -> SessionPageOut:
     await get_usable_agent(db, agent_id, owner_id)
     conditions = [
@@ -141,7 +141,7 @@ async def list_agent_sessions(
         )
     ).all()
     return SessionPageOut(
-        items=[await serialize_session_out(db, item, mcp_settings=mcp_settings) for item in items],
+        items=[await serialize_session_out(db, item, run_settings=run_settings) for item in items],
         total=total or 0,
         page=page,
         page_size=page_size,
@@ -155,7 +155,7 @@ async def update_agent_session(
     body: SessionUpdateIn,
     owner_id: int,
     *,
-    mcp_settings: McpSettings | None = None,
+    run_settings: RunRuntimeSettings | None = None,
 ) -> SessionOut:
     session = await get_visible_session(db, agent_id, session_id, owner_id)
     if session.workspace_thread_id:
@@ -196,7 +196,7 @@ async def update_agent_session(
         audit(db, "session.updated", actor_id=owner_id, target_id=agent_id, subject=session_id)
         await db.commit()
         await db.refresh(session)
-    return await serialize_session_out(db, session, mcp_settings=mcp_settings)
+    return await serialize_session_out(db, session, run_settings=run_settings)
 
 
 async def delete_agent_session(

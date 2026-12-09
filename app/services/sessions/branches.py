@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.custom_exception import CustomException
 from app.core.enums.common import MessageRole
 from app.core.enums.run import RunEventType, RunState
-from app.core.settings import McpSettings, RunRuntimeSettings
+from app.core.settings import RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.artifact import Artifact
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunEvent, AgentRunEventSequence, AgentRunMessage, RunInterrupt
@@ -188,7 +188,6 @@ async def create_session_branch(
     owner_id: int,
     *,
     run_settings: RunRuntimeSettings | None = None,
-    mcp_settings: McpSettings | None = None,
 ) -> tuple[SessionOut, bool]:
     source = await get_visible_session(db, agent_id, session_id, owner_id)
     run = await db.get(AgentRun, run_id)
@@ -200,7 +199,7 @@ async def create_session_branch(
     if existing is not None:
         if (existing.owner_id, existing.source_session_id, existing.source_run_id, existing.is_deleted) != (owner_id, session_id, run_id, 0):
             raise branch_conflict("分支创建标识已被使用")
-        return await serialize_session_out(db, existing, mcp_settings=mcp_settings), False
+        return await serialize_session_out(db, existing, run_settings=run_settings), False
     agent = await db.get(AgentConfig, agent_id, with_for_update=True, populate_existing=True)
     if agent is None or agent.is_deleted != 0 or not agent.enabled or not await can_use_agent(db, agent_id, owner_id):
         raise branch_conflict("来源智能体已不可用")
@@ -231,4 +230,4 @@ async def create_session_branch(
         await db.rollback()
         raise branch_conflict("分支创建标识已被使用") from None
     await db.refresh(branch)
-    return await serialize_session_out(db, branch, mcp_settings=mcp_settings), True
+    return await serialize_session_out(db, branch, run_settings=run_settings), True

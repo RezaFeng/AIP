@@ -349,7 +349,7 @@ def test_context_compaction_active_when_context_window_none_and_folds_old_tool_c
 
             state = {
                 "messages": huge_messages,
-                "mcp_tool_selection": {},
+                "deferred_tool_selection": {},
                 "active_skill_state": {},
                 "summary": "",
             }

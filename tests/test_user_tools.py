@@ -39,10 +39,8 @@ from app.models.skill import AgentSkill, Skill, SkillVersion
 from app.models.tool import AgentTool, RunTool, ToolInvocation, UserTool, UserToolVersion
 from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import claim_run, create_run, fail_run
-import app.services.mcp.tools as mcp_tools
-from app.services.mcp.tools import _PinnedMcpTransport
+import app.services.mcp.client as mcp_client
 from app.services.sandbox.script_runner import SandboxConfigurationError, run_script
-from app.services.mcp.outbound_policy import resolve_mcp_endpoint as validate_mcp_url
 from app.services.skills.package_runtime import snapshot_run_skills
 from app.services.skills.service import validate_package
 from app.services.tools.definitions import (
@@ -410,40 +408,6 @@ def test_script_sandbox_blocks_network_and_times_out() -> None:
     asyncio.run(exercise())
 
 
-def test_mcp_address_is_pinned_to_resolved_ip(monkeypatch: pytest.MonkeyPatch) -> None:
-    """MCP 允许内网解析结果，并在传输层固定解析 IP。"""
-
-    def private_address(*args, **kwargs):
-        """模拟域名解析到内网。"""
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
-
-    monkeypatch.setattr(socket, "getaddrinfo", private_address)
-    assert validate_mcp_url("https://mcp.example.com/mcp", settings=get_config().to_mcp_settings()) == "127.0.0.1"
-
-    async def exercise() -> None:
-        """截获固定 IP 的请求，不访问外部服务。"""
-        seen = []
-
-        def respond(request: httpx.Request) -> httpx.Response:
-            """记录最终连接目标和 TLS 域名。"""
-            seen.append(request)
-            return httpx.Response(200, text="ok")
-
-        transport = _PinnedMcpTransport("mcp.example.com", "1.1.1.1")
-        await transport.transport.aclose()
-        transport.transport = httpx.MockTransport(respond)
-        async with httpx.AsyncClient(transport=transport) as client:
-            response = await client.get("https://mcp.example.com/mcp")
-            assert response.status_code == 200
-            with pytest.raises(ValueError, match="目标已变化"):
-                await client.get("https://other.example.com/mcp")
-        assert seen[0].url.host == "1.1.1.1"
-        assert seen[0].headers["Host"] == "mcp.example.com"
-        assert seen[0].extensions["sni_hostname"] == "mcp.example.com"
-
-    asyncio.run(exercise())
-
-
 def test_terminal_run_marks_unfinished_tool_call_unknown(tmp_path: Path) -> None:
     """执行器失败时未完成的 Tool 调用保留未知状态，避免误判为成功。"""
 
@@ -803,7 +767,7 @@ def test_tool_aliases_reject_ambiguity_and_reserved_names() -> None:
 
 
 def test_mcp_modern_client_lifecycle_and_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    """新 MCP 接口复用受限 HTTP 客户端，退出和异常时都关闭连接。"""
+    from types import SimpleNamespace
     from cryptography.fernet import Fernet
 
     seen = []
@@ -812,7 +776,6 @@ def test_mcp_modern_client_lifecycle_and_timeout(monkeypatch: pytest.MonkeyPatch
 
     @asynccontextmanager
     async def fake_stream(url, *, http_client, terminate_on_close=True):
-        """模拟仅接受新版 SDK 参数的连接。"""
         assert terminate_on_close is False
         assert url == "https://mcp.example.com/mcp"
         assert not http_client.is_closed
@@ -820,75 +783,40 @@ def test_mcp_modern_client_lifecycle_and_timeout(monkeypatch: pytest.MonkeyPatch
         assert http_client.timeout.connect == 4 and http_client.timeout.read == 7
         assert not http_client.follow_redirects
         assert http_client._trust_env is False
-        assert isinstance(http_client._transport, _PinnedMcpTransport)
-        assert http_client._transport.address == "1.1.1.1"
         seen.append(http_client)
         yield "read", "write", lambda: None
 
-    monkeypatch.setattr("app.services.mcp.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
-    monkeypatch.setattr(mcp_tools, "streamable_http_client", fake_stream)
+    class FakeSession:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def initialize(self):
+            return SimpleNamespace(protocolVersion="2025-06-18")
+
+    monkeypatch.setattr(mcp_client, "streamable_http_client", fake_stream)
+    monkeypatch.setattr(mcp_client, "_McpClientSession", FakeSession)
 
     async def exercise() -> None:
-        """覆盖正常退出及执行期间异常的资源释放。"""
         from app.core.credentials import encrypt_credentials
 
         config = {"transport": "streamable_http", "url": "https://mcp.example.com/mcp"}
         secret = encrypt_credentials("test-token", {})
-        async with mcp_tools._mcp_connection(config, secret, 7, settings=get_config().to_mcp_settings()) as streams:
-            assert streams[:2] == ("read", "write")
+        auth = mcp_client.resolve_auth_material(config, secret)
+        async with mcp_client.open_mcp_session(auth, 7, settings=get_config().to_mcp_settings()) as handle:
+            assert handle.protocol_version == "2025-06-18"
         assert seen[-1].is_closed
         with pytest.raises(RuntimeError):
-            async with mcp_tools._mcp_connection(config, secret, 7, settings=get_config().to_mcp_settings()):
+            async with mcp_client.open_mcp_session(auth, 7, settings=get_config().to_mcp_settings()):
                 raise RuntimeError("session failed")
         assert seen[-1].is_closed
 
     asyncio.run(exercise())
-
-
-@pytest.mark.parametrize("scheme", ["http", "https"])
-def test_mcp_transport_rejects_same_origin_redirects(scheme) -> None:
-    """即使新版 SDK 会处理同源跳转，固定 IP 传输层也必须先拒绝。"""
-
-    async def exercise() -> None:
-        """模拟同源 307 响应并确认只发出一次请求。"""
-        seen = []
-
-        def redirect(request: httpx.Request) -> httpx.Response:
-            """返回同源重定向，不连接外部服务。"""
-            seen.append(request)
-            return httpx.Response(
-                307,
-                headers={
-                    "Location": f"{scheme}://mcp.example.com/other",
-                },
-            )
-
-        transport = _PinnedMcpTransport("mcp.example.com", "1.1.1.1", scheme=scheme)
-        await transport.transport.aclose()
-        transport.transport = httpx.MockTransport(redirect)
-        async with httpx.AsyncClient(transport=transport, follow_redirects=True) as client:
-            with pytest.raises(ValueError, match="不允许重定向"):
-                await client.post(f"{scheme}://mcp.example.com/mcp")
-        assert len(seen) == 1
-
-    asyncio.run(exercise())
-
-
-@pytest.mark.parametrize("scheme,port", [("http", 80), ("http", 8080), ("https", 443), ("https", 8443)])
-def test_mcp_http_address_and_port(monkeypatch, scheme, port) -> None:
-    """HTTP 与 HTTPS 均按实际端口解析并固定公网目标。"""
-    seen = []
-
-    def resolve(host, resolved_port, **kwargs):
-        """记录实际解析端口并返回确定的公网地址。"""
-        seen.append((host, resolved_port))
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", resolved_port))]
-
-    monkeypatch.setattr(socket, "getaddrinfo", resolve)
-    default_port = 80 if scheme == "http" else 443
-    authority = "mcp.example.com" if port == default_port else f"mcp.example.com:{port}"
-    assert validate_mcp_url(f"{scheme}://{authority}/mcp") == "1.1.1.1"
-    assert seen == [("mcp.example.com", port)]
 
 
 @pytest.mark.parametrize(
@@ -905,122 +833,25 @@ def test_mcp_http_address_and_port(monkeypatch, scheme, port) -> None:
     ],
 )
 def test_mcp_rejects_invalid_http_address(url) -> None:
-    """HTTP 不绕过协议、内嵌凭据、端口和控制字符检查。"""
-    with pytest.raises(ValueError, match="MCP 地址必须"):
-        validate_mcp_url(url)
+    from pydantic import ValidationError
+    from app.schemas.mcp_connection import McpConnectionCreateIn
 
-
-@pytest.mark.parametrize(
-    "scheme,port,address,host",
-    [
-        ("http", 80, "1.1.1.1", "mcp.example.com"),
-        ("http", 8080, "1.1.1.1", "mcp.example.com"),
-        ("https", 8443, "1.1.1.1", "mcp.example.com"),
-        ("http", 8080, "2606:4700:4700::1111", "2606:4700:4700::1111"),
-    ],
-)
-def test_mcp_transport_pins_scheme_host_and_port(scheme, port, address, host) -> None:
-    """保留原始 Host 和端口，固定 IPv4/IPv6，拒绝协议或端口变化。"""
-
-    async def exercise():
-        """捕获底层请求并检查 authority、TLS 与来源约束。"""
-        seen = []
-
-        async def respond(request):
-            """记录真正送往底层连接池的固定地址。"""
-            seen.append(request)
-            return httpx.Response(200, text="ok")
-
-        transport = _PinnedMcpTransport(host, address, scheme=scheme, port=port)
-        await transport.transport.aclose()
-        transport.transport = httpx.MockTransport(respond)
-        host_header = f"[{host}]" if ":" in host else host
-        default_port = 80 if scheme == "http" else 443
-        authority = host_header if port == default_port else f"{host_header}:{port}"
-        async with httpx.AsyncClient(transport=transport) as client:
-            assert (await client.get(f"{scheme}://{authority}/mcp")).status_code == 200
-            with pytest.raises(ValueError, match="目标已变化"):
-                await client.get(f"{scheme}://{host_header}:{port + 1}/mcp")
-            other_scheme = "https" if scheme == "http" else "http"
-            with pytest.raises(ValueError, match="目标已变化"):
-                await client.get(f"{other_scheme}://{authority}/mcp")
-        assert seen[0].url.host == address
-        assert (seen[0].url.port or default_port) == port
-        assert seen[0].headers["Host"] == authority
-        assert seen[0].extensions.get("sni_hostname") == (host if scheme == "https" else None)
-
-    asyncio.run(exercise())
-
-
-@pytest.mark.parametrize("scheme", ["http", "https"])
-def test_mcp_private_dns_policy_and_hard_blocks(monkeypatch, scheme) -> None:
-    """HTTP 与 HTTPS 默认放行内网、支持开关/CIDR 收敛，并始终拒绝禁止网段。"""
-    from app.core.settings import McpSettings
-
-    endpoint = f"{scheme}://mcp.example.com:8080/mcp"
-    for private in ("127.0.0.1", "10.0.0.1", "192.168.1.2", "::1", "fc00::1"):
-        monkeypatch.setattr(
-            socket,
-            "getaddrinfo",
-            lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (private, 8080))],
-        )
-        assert validate_mcp_url(endpoint, settings=McpSettings(allow_private_networks=True)) == private
-        with pytest.raises(ValueError, match="内网访问未启用"):
-            validate_mcp_url(endpoint, settings=McpSettings(allow_private_networks=False))
-
-    monkeypatch.setattr(
-        socket,
-        "getaddrinfo",
-        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.2", 8080))],
-    )
-    assert (
-        validate_mcp_url(
-            endpoint,
-            settings=McpSettings(allow_private_networks=False, allowed_private_cidrs=("192.168.0.0/16",)),
-        )
-        == "192.168.1.2"
-    )
-    with pytest.raises(ValueError, match="允许的网段范围内"):
-        validate_mcp_url(
-            endpoint,
-            settings=McpSettings(allow_private_networks=True, allowed_private_cidrs=("10.0.0.0/8",)),
-        )
-
-    for prohibited in ("169.254.169.254", "ff02::1", "0.0.0.0"):
-        monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (prohibited, 8080))])
-        with pytest.raises(ValueError, match="禁止访问"):
-            validate_mcp_url(
-                endpoint,
-                settings=McpSettings(allow_private_networks=True, allowed_private_cidrs=("0.0.0.0/0", "::/0")),
-            )
-
-    monkeypatch.setattr(
-        socket,
-        "getaddrinfo",
-        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 8080)) for address in ("10.0.0.1", "172.16.0.1")],
-    )
-    with pytest.raises(ValueError, match="允许的网段范围内"):
-        validate_mcp_url(
-            endpoint,
-            settings=McpSettings(allow_private_networks=True, allowed_private_cidrs=("10.0.0.0/8",)),
-        )
+    with pytest.raises(ValidationError):
+        McpConnectionCreateIn(name="bad", transport="streamable_http", url=url)
 
 
 def test_mcp_loopback_discovery_and_call_over_real_http(monkeypatch) -> None:
-    """通过真实回环 HTTP 端口完成官方 SDK 初始化、工具发现及调用。"""
     import uvicorn
     from mcp.server.fastmcp import FastMCP
     from mcp.types import ToolAnnotations
 
-    from app.services.mcp.tools import discover_mcp_tools, invoke_mcp_tool
+    from app.services.mcp.client import call_mcp_tool, discover_mcp_tools, resolve_auth_material
 
     async def exercise():
-        """启动隔离 MCP 服务，并在成功或异常后关闭监听和后台任务。"""
         server = FastMCP("loopback-test", stateless_http=True, json_response=True)
 
         @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
         async def echo(value: int) -> int:
-            """返回输入值，验证工具调用确实到达回环服务。"""
             return value
 
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
@@ -1035,39 +866,16 @@ def test_mcp_loopback_discovery_and_call_over_real_http(monkeypatch) -> None:
                             await task
                             raise RuntimeError("测试 MCP 服务未启动")
                         await asyncio.sleep(0.01)
-                from app.core.settings import McpSettings
 
                 target = {
                     "transport": "streamable_http",
                     "url": f"http://127.0.0.1:{port}/mcp",
                 }
-                with pytest.raises(ValueError, match="内网访问未启用"):
-                    await discover_mcp_tools(target, settings=McpSettings(allow_private_networks=False))
                 tools = await discover_mcp_tools(target)
                 assert [item["name"] for item in tools] == ["echo"]
-                class InlinePool:
-                    async def invoke(self, factory, operation, **_):
-                        async with factory() as session:
-                            return await operation(session)
-
-                async def handle_result(payload):
-                    return json.dumps(payload, ensure_ascii=False)
-
-                result = await invoke_mcp_tool(
-                    target,
-                    "echo",
-                    {
-                        "value": 42,
-                    },
-                    None,
-                    5,
-                    tools[0]["input_schema"],
-                    expected_read_only=True,
-                    session_pool=InlinePool(),
-                    session_identity={"run_id": "loopback-test"},
-                    result_handler=handle_result,
-                )
-                assert "42" in result
+                auth = resolve_auth_material(target, None)
+                result = await call_mcp_tool(auth, "echo", {"value": 42}, 5, expected_read_only=True)
+                assert "42" in result.content[0].text
             finally:
                 application.should_exit = True
                 await asyncio.wait_for(task, timeout=5)

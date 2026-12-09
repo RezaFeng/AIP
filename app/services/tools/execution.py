@@ -1,6 +1,7 @@
 import asyncio
 import json
-from collections.abc import Callable, Mapping
+import re
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import timedelta
@@ -17,11 +18,113 @@ from time import perf_counter
 from typing import Any
 from uuid import uuid4
 
-from app.core.enums.run import RunCallKind
+from app.core.enums.run import RunCallFailure, RunCallKind
 from app.core.enums.tool import ToolEffect, ToolFeedbackFailure, ToolKind, ToolLeaseKind
 from app.core.settings import AppSettings, RunRuntimeSettings
 from app.models.base import shanghai_now
 from app.models.tool import ToolExecutionGate, ToolExecutionLease
+
+_SENSITIVE_KEY_EXACT = frozenset(
+    {
+        "authorization",
+        "proxyauthorization",
+        "cookie",
+        "setcookie",
+        "password",
+        "passwd",
+        "secret",
+        "clientsecret",
+        "apikey",
+        "xapikey",
+        "token",
+        "accesstoken",
+        "refreshtoken",
+        "idtoken",
+        "bearertoken",
+        "authtoken",
+        "sessiontoken",
+        "privatekey",
+        "headers",
+        "requestheaders",
+        "responseheaders",
+    }
+)
+_SAFE_TOKEN_KEYS = frozenset(
+    {
+        "nextpagetoken",
+        "pagetoken",
+        "paginationtoken",
+        "tokencount",
+        "tokens",
+        "inputtokens",
+        "outputtokens",
+        "totaltokens",
+        "prompttokens",
+        "completiontokens",
+    }
+)
+_KEY_STRIP_RE = re.compile(r"[^a-z0-9]")
+_SENSITIVE_KEY_SUFFIX_RE = re.compile(r"(authorization|cookie|password|passwd|secret|apikey|privatekey)$")
+_SENSITIVE_TOKEN_SUFFIX_RE = re.compile(r"(access|refresh|auth|bearer|session|api|csrf)token$")
+_HEADER_LINE_SECRET_RE = re.compile(r"(?im)^(authorization|proxy-authorization|cookie|set-cookie)\s*[:=].*$")
+_BEARER_SECRET_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
+_KV_SECRET_RE = re.compile(r"(?i)(authorization|cookie|password|api[_-]?key|access[_-]?token|secret)\s*[:=]\s*[^\s,;]+")
+
+
+def _is_sensitive_key(key: str) -> bool:
+    normalized = _KEY_STRIP_RE.sub("", key.lower())
+    if normalized in _SAFE_TOKEN_KEYS:
+        return False
+    if normalized in _SENSITIVE_KEY_EXACT:
+        return True
+    return bool(_SENSITIVE_KEY_SUFFIX_RE.search(normalized) or _SENSITIVE_TOKEN_SUFFIX_RE.search(normalized))
+
+
+def _scrub_plain_text(value: str, secrets: tuple[str, ...]) -> str:
+    for secret in secrets:
+        value = value.replace(secret, "[已脱敏]")
+    value = _HEADER_LINE_SECRET_RE.sub(r"\1=[已脱敏]", value)
+    value = _BEARER_SECRET_RE.sub("Bearer [已脱敏]", value)
+    value = _KV_SECRET_RE.sub(r"\1=[已脱敏]", value)
+    return value
+
+
+def _redact_node(value: Any, normalized_secrets: tuple[str, ...], depth: int) -> Any:
+    if depth > 48:
+        raise ValueError("工具结果结构过深")
+    if isinstance(value, dict):
+        return {
+            _redact_node(str(key), normalized_secrets, depth + 1): "[已脱敏]"
+            if _is_sensitive_key(str(key))
+            else _redact_node(item, normalized_secrets, depth + 1)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_node(item, normalized_secrets, depth + 1) for item in value]
+    if isinstance(value, str):
+        scrubbed = value
+        for secret in normalized_secrets:
+            scrubbed = scrubbed.replace(secret, "[已脱敏]")
+        stripped = scrubbed.lstrip()
+        if stripped.startswith(("{", "[")):
+            try:
+                parsed = json.loads(scrubbed)
+            except ValueError:
+                return _scrub_plain_text(scrubbed, ())
+            except RecursionError:
+                return "[结构过深或无法安全解析的 JSON 文本已隐藏]"
+            try:
+                redacted_json = _redact_node(parsed, normalized_secrets, depth + 1)
+                return json.dumps(redacted_json, ensure_ascii=False, separators=(",", ":")).encode(errors="backslashreplace").decode()
+            except (ValueError, RecursionError):
+                return "[结构过深或无法安全解析的 JSON 文本已隐藏]"
+        return _scrub_plain_text(scrubbed, ())
+    return value
+
+
+def redact_sensitive_value(value: Any, *, secrets: Sequence[str | None] = ()) -> Any:
+    normalized = tuple(sorted({s for s in secrets if isinstance(s, str) and s}, key=len, reverse=True))
+    return _redact_node(value, normalized, 0)
 
 
 def effective_tool_timeout(
@@ -44,15 +147,16 @@ def effective_tool_timeout(
 MAX_ARGUMENT_ISSUES = 8
 
 
-class MCPToolError(ToolException):
-    pass
+class RemoteToolError(ToolException):
+    def __init__(self, message: str = "", *, failure_code: RunCallFailure | None = None) -> None:
+        super().__init__(message)
+        self.failure_code = failure_code
 
 
-MCPReadToolError = MCPToolError
-
-
-class MCPCallTimeoutError(ToolException):
-    pass
+class RemoteCallTimeoutError(ToolException):
+    def __init__(self, message: str = "", *, failure_code: RunCallFailure = RunCallFailure.TIMEOUT) -> None:
+        super().__init__(message)
+        self.failure_code = failure_code
 
 
 class ScriptInputToolError(ToolException):
@@ -91,7 +195,7 @@ def validate_tool_arguments(schema: dict, arguments: dict) -> None:
 
 
 def tool_argument_error_content(error: ToolException) -> str:
-    if not isinstance(error, (ToolArgumentsError, ScriptInputToolError, MCPToolError, MCPCallTimeoutError)):
+    if not isinstance(error, (ToolArgumentsError, ScriptInputToolError, RemoteToolError, RemoteCallTimeoutError)):
         raise error
     return str(error)
 
@@ -117,11 +221,14 @@ def is_confirmed_tool_error(content: object) -> bool:
 
 
 class ToolNotSentError(ValueError):
-    pass
+    def __init__(self, message: str = "", *, failure_code: RunCallFailure | None = None) -> None:
+        super().__init__(message)
+        self.failure_code = failure_code
 
 
 class ToolNotSentTimeoutError(ToolNotSentError, TimeoutError):
-    pass
+    def __init__(self, message: str = "", *, failure_code: RunCallFailure = RunCallFailure.TIMEOUT) -> None:
+        super().__init__(message, failure_code=failure_code)
 
 
 def mark_request_not_sent(error: BaseException) -> None:

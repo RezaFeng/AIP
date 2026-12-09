@@ -6,13 +6,13 @@ from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunState, SessionModelReason
 from app.core.settings import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
 from app.models.agent import AgentConfig
-from app.models.mcp import AgentMcpConnection
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
 from app.models.session import AgentSession
 from app.models.skill import AgentSkill
 from app.models.tool import AgentTool
 from app.schemas.agent_session import SessionModelOptionOut
+from app.services.mcp.bindings import has_active_agent_mcp_bindings
 from app.services.providers.model_adapter import thinking_request_options, validate_output_token_setting
 from app.services.providers.model_availability import model_availability_notice
 
@@ -44,10 +44,10 @@ async def effective_session_model(db: AsyncSession, session: AgentSession, agent
 
 
 async def requires_tools(db: AsyncSession, agent_id: int) -> bool:
-    for binding in (AgentTool, AgentMcpConnection, AgentSkill):
+    for binding in (AgentTool, AgentSkill):
         if await db.scalar(select(binding.id).where(binding.agent_id == agent_id).limit(1)) is not None:
             return True
-    return False
+    return await has_active_agent_mcp_bindings(db, agent_id)
 
 
 def model_issue(

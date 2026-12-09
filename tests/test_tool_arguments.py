@@ -102,19 +102,22 @@ def test_missing_script_fields_can_be_repaired_in_same_run(tmp_path: Path, monke
                 raise RuntimeError("PRIVATE-RUNTIME-DIAGNOSTIC")
             return '{"checked": true}'
 
-        async def remote(url, name, arguments, token, timeout, expected_schema, **kwargs):
-            return await sandbox("mcp", "", arguments, timeout)
+        from mcp.types import CallToolResult, TextContent
+
+        async def remote(auth, name, arguments, timeout, **kwargs):
+            text = await sandbox("mcp", "", arguments, timeout)
+            return CallToolResult(content=[TextContent(type="text", text=text)], isError=False)
 
         import app.services.tools.user_tools as managed_tools
 
         monkeypatch.setattr(managed_tools, "run_script", sandbox)
-        monkeypatch.setattr("app.services.mcp.provider.invoke_mcp_tool", remote)
+        monkeypatch.setattr("app.services.mcp.tool_source.call_mcp_tool", remote)
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
             async with sessions.begin() as db:
                 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool
-                from app.services.mcp.agent_binding import mcp_model_tool_name, snapshot_run_mcp_tools
+                from app.services.mcp.bindings import mcp_model_tool_name, snapshot_run_mcp_tools
 
                 db.add(Admin(id=1, username="argument-user", password="unused", role="user"))
                 db.add(AgentConfig(id=1, owner_id=1, name="参数修正测试", default_model_id=1))

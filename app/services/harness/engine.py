@@ -437,7 +437,7 @@ async def prepare_run_context(
                 if interrupt is not None
                 else set()
             )
-            session_allowed_names = frozenset(await allowed_session_tools(db, run, settings=active_settings.mcp))
+            session_allowed_names = frozenset(await allowed_session_tools(db, run, run_settings=active_settings.run))
     except RunConflictError:
         raise
     except Exception:
@@ -783,7 +783,7 @@ async def reconcile_checkpoint(ctx: RunExecutionContext, runtime: HarnessRuntime
     previous_message_count = len(snapshot.values.get("messages", [])) + len(history_seed) + len(ctx.context_messages)
     invocation = {
         "messages": [*history_seed, *ctx.context_messages, HumanMessage(content=ctx.input_content)],
-        "mcp_tool_selection": {"run_id": ctx.run_id, "names": []},
+        "deferred_tool_selection": {"run_id": ctx.run_id, "names": []},
         "active_skill_state": {"run_id": ctx.run_id, "allowed_tools": None},
         "task_list": inherited_task_list,
         "steps_since_task_update": 0,

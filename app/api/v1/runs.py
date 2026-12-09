@@ -124,7 +124,7 @@ async def read_interrupt(run_id: str, actor: Admin = Depends(get_current_admin),
         interrupt = await get_owned_interrupt(db, run_id, actor.id)
     except RunNotFoundError:
         raise CustomException(status_code=404, custom_code=10002, detail="中断请求不存在") from None
-    return api_response(data=await interrupt_output(db, interrupt, actor.id, mcp_settings=get_config().to_mcp_settings()), datetime_format=False)
+    return api_response(data=await interrupt_output(db, interrupt, actor.id, run_settings=get_config().to_run_runtime_settings()), datetime_format=False)
 
 
 @router.get("/{run_id}/calls", summary="读取本轮实际调用名称与执行状态")

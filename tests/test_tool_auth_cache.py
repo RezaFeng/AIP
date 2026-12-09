@@ -16,8 +16,7 @@ from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums.common import Visibility
-from app.core.enums.mcp import SessionApprovalMode
-from app.core.enums.tool import ToolEffect, ToolKind
+from app.core.enums.tool import SessionApprovalMode, ToolEffect, ToolKind
 from app.core.settings import AppSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
@@ -26,11 +25,12 @@ from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
 from app.models.run import AgentRun
 from app.models.session import AgentSession
 from app.models.tool import RunTool, UserTool, UserToolVersion
-from app.services.mcp.agent_binding import mcp_model_tool_name
+from app.services.mcp.bindings import mcp_model_tool_name
+from app.services.mcp.tool_source import mcp_session_grant_token
 from app.services.runs.lifecycle import claim_run, create_run
 from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.tools.call_runner import execute_governed_tool_call
-from app.services.tools.approval import allowed_session_tools, is_session_mcp_tool_allowed
+from app.services.tools.approval import allowed_session_tools, is_session_tool_allowed
 from app.services.tools.registry import get_tool_spec
 
 
@@ -276,21 +276,24 @@ def test_single_tool_session_approval_check_avoids_full_run_tool_scan(tmp_path: 
                 current_run = await db.get(AgentRun, run.id)
                 current_conn = await db.get(McpConnection, conn_row.id)
                 r1, r2 = run_rows[0], run_rows[1]
+                r1_name = mcp_model_tool_name(conn_row.id, r1.remote_name)
+                r2_name = mcp_model_tool_name(conn_row.id, r2.remote_name)
+                t1 = mcp_session_grant_token(current_run, r1, current_conn)
+                t2 = mcp_session_grant_token(current_run, r2, current_conn)
                 with _capture_sql(engine) as sqls:
-                    assert await is_session_mcp_tool_allowed(db, current_run, r1, current_conn) is True
-                    assert await is_session_mcp_tool_allowed(db, current_run, r2, current_conn) is False
+                    assert await is_session_tool_allowed(db, current_run, r1_name, token=t1) is True
+                    assert await is_session_tool_allowed(db, current_run, r2_name, token=t2) is False
                 assert all("yp_run_mcp_tool" not in sql for sql in sqls)
 
                 allowed_map = await allowed_session_tools(db, current_run)
-                assert list(allowed_map) == [mcp_model_tool_name(conn_row.id, r1.remote_name)]
+                assert list(allowed_map) == [r1_name]
 
             async with sessions.begin() as db:
                 current_sess = await db.get(AgentSession, "sess-mcp")
                 current_sess.archived = True
             async with sessions() as db:
                 current_run = await db.get(AgentRun, run.id)
-                current_conn = await db.get(McpConnection, conn_row.id)
-                assert await is_session_mcp_tool_allowed(db, current_run, run_rows[0], current_conn) is False
+                assert await is_session_tool_allowed(db, current_run, r1_name, token=t1) is False
         finally:
             await engine.dispose()
 

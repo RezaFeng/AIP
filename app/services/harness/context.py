@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.enums.common import MessageRole
-from app.core.enums.mcp import McpToolSchemaMode
+from app.core.enums.tool import ToolSchemaMode
 from app.core.enums.model import ContextBudgetScope, UpstreamRetryOperation
 from app.core.enums.run import RunEventType, RunModelFailureReason, RunState
 from app.core.settings import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
@@ -638,9 +638,9 @@ async def prepare_step_context(
     )
     if deferred_tools:
         budget["tool_loading"] = {
-            "mode": McpToolSchemaMode.DYNAMIC,
-            "available_mcp_tools": len(deferred_tools),
-            "loaded_mcp_tools": sum(tool.name in deferred_tools for tool in prepared.tools),
+            "mode": ToolSchemaMode.DYNAMIC,
+            "available_deferred_tools": len(deferred_tools),
+            "loaded_deferred_tools": sum(tool.name in deferred_tools for tool in prepared.tools),
         }
     if budget_observer is not None:
         await budget_observer(budget)

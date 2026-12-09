@@ -1,19 +1,92 @@
+from collections.abc import Sequence
+from dataclasses import dataclass
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums.mcp import McpApprovalConstraint
-from app.core.enums.run import RunState
-from app.core.enums.tool import (
-    ToolApprovalMode,
-    ToolBlockReason,
-    ToolCallability,
-    ToolEffect,
-)
+from app.core.enums.mcp import McpApprovalConstraint, McpSelectionMode, McpTransport
+from app.core.enums.tool import ToolApprovalMode, ToolBlockReason, ToolCallability, ToolEffect
 from app.core.settings import McpSettings
-from app.models.mcp import McpConnection, McpConnectionShare, McpConnectionTool, RunMcpTool
+from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionShare, McpConnectionTool, RunMcpTool
 from app.models.run import AgentRun
-from app.services.mcp.access import can_borrow_connection_credentials, inspect_connection_validity
-from app.services.runs.lifecycle import request_cancel
+from app.services.runs.lifecycle import TERMINAL_STATES, request_cancel
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectionInvalidity:
+    reason: ToolBlockReason
+    message: str
+    action: str
+
+
+def inspect_connection_validity(
+    connection: McpConnection | None,
+    *,
+    owner_id: int | None = None,
+) -> ConnectionInvalidity | None:
+    if connection is None or connection.is_deleted != 0 or connection.status != 1 or (owner_id is not None and connection.owner_id != owner_id):
+        return ConnectionInvalidity(ToolBlockReason.CONNECTION_UNAVAILABLE, "MCP 连接不可用", "请检查 MCP 连接状态")
+    if not connection.enabled:
+        return ConnectionInvalidity(ToolBlockReason.CONNECTION_DISABLED, "MCP 连接已停用", "请所有者启用连接")
+    if (connection.config or {}).get("transport") != McpTransport.STREAMABLE_HTTP:
+        return ConnectionInvalidity(
+            ToolBlockReason.CONNECTION_UNAVAILABLE,
+            "MCP 传输方式已下线，仅支持 Streamable HTTP",
+            "请改为 Streamable HTTP 连接",
+        )
+    return None
+
+
+async def connection_share(db: AsyncSession, connection_id: int, actor_id: int) -> McpConnectionShare | None:
+    return await db.scalar(
+        select(McpConnectionShare).where(
+            McpConnectionShare.connection_id == connection_id,
+            McpConnectionShare.user_id == actor_id,
+            McpConnectionShare.is_deleted == 0,
+            McpConnectionShare.status == 1,
+        )
+    )
+
+
+def share_allows_tool(share: McpConnectionShare | None, remote_name: str) -> bool:
+    if share is None:
+        return False
+    if share.selection_mode == McpSelectionMode.ALL:
+        return True
+    return remote_name in (share.allowed_tool_names or ())
+
+
+def binding_allows_tool(binding: AgentMcpConnection, remote_name: str) -> bool:
+    if binding.selection_mode == McpSelectionMode.ALL:
+        return True
+    return remote_name in (binding.allowed_tool_names or ())
+
+
+def can_borrow_connection_credentials(connection: McpConnection, share: McpConnectionShare | None, actor_id: int) -> bool:
+    if connection.owner_id == actor_id or not connection.encrypted_credentials:
+        return True
+    if share is not None and share.allow_credentials:
+        return True
+    return bool(connection.share_credentials)
+
+
+def filter_authorized_connection_tools(
+    catalog_tools: list[McpConnectionTool],
+    *,
+    is_owner: bool,
+    share: McpConnectionShare | None,
+    binding: AgentMcpConnection | None = None,
+) -> list[McpConnectionTool]:
+    result: list[McpConnectionTool] = []
+    for item in catalog_tools:
+        if not item.enabled or item.is_deleted != 0:
+            continue
+        if not is_owner and not share_allows_tool(share, item.remote_name):
+            continue
+        if binding is not None and not binding_allows_tool(binding, item.remote_name):
+            continue
+        result.append(item)
+    return result
 
 
 def mcp_approval_policy(
@@ -35,21 +108,11 @@ def mcp_approval_policy(
     if mode not in (ToolApprovalMode.ALWAYS, ToolApprovalMode.WRITES, ToolApprovalMode.NEVER):
         mode, source = ToolApprovalMode.ALWAYS, "invalid_policy"
     readonly = effect == ToolEffect.READ
-    endpoint = (connection.config or {}).get("url")
-    trusted_remote_read = (
-        readonly
-        and isinstance(endpoint, str)
-        and endpoint.startswith("https://")
-        and endpoint in active.trusted_read_endpoints
-    )
     required = mode == ToolApprovalMode.ALWAYS or (mode == ToolApprovalMode.WRITES and not readonly)
     constraints: list[str] = []
     if actor_id != connection.owner_id and not readonly:
         required = True
         constraints.append(McpApprovalConstraint.UNTRUSTED_TOOL)
-    if actor_id != connection.owner_id and readonly and not trusted_remote_read:
-        required = True
-        constraints.append(McpApprovalConstraint.UNTRUSTED_READ)
     if require_all:
         required = True
         constraints.append(McpApprovalConstraint.CALLER)
@@ -64,40 +127,6 @@ def mcp_approval_policy(
         "requires_approval": bool(required),
         "constraints": constraints,
     }
-
-
-async def cancel_tightened_mcp_runs(
-    db: AsyncSession,
-    connection: McpConnection,
-    *,
-    settings: McpSettings | None = None,
-) -> None:
-    rows = (
-        await db.execute(
-            select(AgentRun, RunMcpTool)
-            .join(RunMcpTool, RunMcpTool.run_id == AgentRun.id)
-            .where(
-                RunMcpTool.connection_id == connection.id,
-                AgentRun.state.in_([RunState.QUEUED, RunState.RUNNING, RunState.INTERRUPTED]),
-            )
-        )
-    ).all()
-    cancelled: set[str] = set()
-    for run, fixed in rows:
-        if run.id in cancelled or fixed.requires_approval:
-            continue
-        binding_mode = (fixed.approval_policy or {}).get("mode") if (fixed.approval_policy or {}).get("source") == "agent" else ToolApprovalMode.INHERIT
-        policy = mcp_approval_policy(
-            connection,
-            effect=fixed.effect,
-            actor_id=run.owner_id,
-            binding_approval_mode=binding_mode or ToolApprovalMode.INHERIT,
-            require_all=run.require_mcp_approval,
-            settings=settings,
-        )
-        if policy["requires_approval"]:
-            await request_cancel(db, run.id, run.owner_id)
-            cancelled.add(run.id)
 
 
 def mcp_tool_callability(
@@ -150,3 +179,58 @@ def mcp_tool_callability(
         "action": "在对话中确认本次操作" if policy["requires_approval"] else None,
         "policy": policy,
     }
+
+
+async def cancel_affected_mcp_runs(
+    db: AsyncSession,
+    connection: McpConnection,
+    *,
+    user_id: int | None = None,
+    others_only: bool = False,
+    remote_names: Sequence[str] | None = None,
+    only_newly_requiring_approval: bool = False,
+    effect_overrides: dict[str, str] | None = None,
+    settings: McpSettings | None = None,
+) -> None:
+    if remote_names is not None and not remote_names:
+        return
+    query = (
+        select(AgentRun, RunMcpTool)
+        .join(RunMcpTool, RunMcpTool.run_id == AgentRun.id)
+        .where(
+            RunMcpTool.connection_id == connection.id,
+            AgentRun.state.not_in(TERMINAL_STATES),
+        )
+    )
+    if user_id is not None:
+        query = query.where(AgentRun.owner_id == user_id)
+    elif others_only:
+        query = query.where(AgentRun.owner_id != connection.owner_id)
+    if remote_names is not None:
+        query = query.where(RunMcpTool.remote_name.in_(list(remote_names)))
+    rows = (await db.execute(query)).all()
+    cancelled: set[str] = set()
+    for run, fixed in rows:
+        if run.id in cancelled:
+            continue
+        if only_newly_requiring_approval:
+            if fixed.requires_approval:
+                continue
+            binding_mode = (
+                (fixed.approval_policy or {}).get("mode")
+                if (fixed.approval_policy or {}).get("source") == "agent"
+                else ToolApprovalMode.INHERIT
+            )
+            effective_effect = (effect_overrides or {}).get(fixed.remote_name, fixed.effect)
+            policy = mcp_approval_policy(
+                connection,
+                effect=effective_effect,
+                actor_id=run.owner_id,
+                binding_approval_mode=binding_mode or ToolApprovalMode.INHERIT,
+                require_all=run.require_mcp_approval,
+                settings=settings,
+            )
+            if not policy["requires_approval"]:
+                continue
+        await request_cancel(db, run.id, run.owner_id)
+        cancelled.add(run.id)

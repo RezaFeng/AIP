@@ -336,7 +336,7 @@ def test_models_api_schemas_stay_flat_and_isolated() -> None:
 
 def test_domain_internal_boundaries() -> None:
     internal_rules = (
-        ("mcp", {"app.services.mcp.sdk_adapter"}),
+        ("mcp", {"app.services.mcp.client"}),
         ("providers", {"app.services.providers.bedrock_probe", "app.services.providers.probe_retry"}),
         (
             "sandbox",
@@ -361,7 +361,7 @@ def test_domain_internal_boundaries() -> None:
 def test_tools_domain_and_api_boundaries() -> None:
     _assert_no_forbidden_imports(
         APP_ROOT / "services" / "tools",
-        ("app.services.workspace", "app.services.skills"),
+        ("app.services.workspace", "app.services.skills", "app.services.mcp", "app.models.mcp"),
     )
     tools_api = APP_ROOT / "api" / "v1" / "tools.py"
     api_hits = [
@@ -370,6 +370,46 @@ def test_tools_domain_and_api_boundaries() -> None:
         if mod == "app.services.mcp" or mod.startswith("app.services.mcp.")
     ]
     assert not api_hits, "app/api/v1/tools.py 禁止直接依赖 mcp 域:\n" + "\n".join(api_hits)
+
+
+def test_mcp_stays_pure_and_encapsulated() -> None:
+    mcp_dir = APP_ROOT / "services" / "mcp"
+    subdirs = [p.name for p in mcp_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
+    assert not subdirs, f"app/services/mcp/ 禁止子目录: {subdirs}"
+    files = {p.name for p in mcp_dir.glob("*.py")}
+    expected = {"__init__.py", "client.py", "policy.py", "connections.py", "bindings.py", "tool_source.py"}
+    assert files == expected, f"app/services/mcp/ 仅允许 5 个领域模块: {files ^ expected}"
+    _assert_no_forbidden_imports(
+        mcp_dir,
+        (
+            "app.services.harness",
+            "app.services.sessions",
+            "app.services.workspace",
+            "app.services.agents",
+            "app.services.skills",
+            "app.services.worker",
+        ),
+    )
+    client_path = mcp_dir / "client.py"
+    client_forbidden = ("sqlalchemy", "app.models", "app.services.runs", "app.services.harness")
+    client_hits = [
+        f"app/services/mcp/client.py:{lineno} -> {mod}"
+        for lineno, mod in _imported_modules(client_path)
+        if any(mod == prefix or mod.startswith(f"{prefix}.") for prefix in client_forbidden)
+    ]
+    assert not client_hits, "app/services/mcp/client.py 必须保持零数据库与零上层运行耦合:\n" + "\n".join(client_hits)
+    model_violations: list[str] = []
+    for path in sorted(APP_ROOT.rglob("*.py")):
+        rel = path.relative_to(APP_ROOT.parent)
+        parts = rel.parts
+        if len(parts) >= 3 and parts[1] == "models":
+            continue
+        if len(parts) >= 4 and parts[1] == "services" and parts[2] == "mcp":
+            continue
+        for lineno, module_name in _imported_modules(path):
+            if module_name == "app.models.mcp" or module_name.startswith("app.models.mcp."):
+                model_violations.append(f"{rel}:{lineno} -> {module_name}")
+    assert not model_violations, "app.models.mcp 仅允许在 app/services/mcp/ 内部访问:\n" + "\n".join(model_violations)
 
 
 def test_harness_stays_pure_and_decoupled() -> None:
