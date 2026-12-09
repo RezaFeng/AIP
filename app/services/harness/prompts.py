@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 import json
 import re
@@ -8,7 +8,6 @@ from uuid import uuid4
 from langchain_core.messages import BaseMessage, HumanMessage
 
 from app.schemas.task_list import TASK_LIST_TOOL_NAME, format_task_list_markdown, has_unfinished_tasks
-from app.services.skills.service import parse_skill_frontmatter
 from app.services.tools.registry import prompt_groups_for_tool_names
 
 TASK_LIST_REMINDER_INTERVAL = 3
@@ -200,25 +199,6 @@ def build_compacted_summary_message(summary: str) -> HumanMessage:
     return HumanMessage(content=content, additional_kwargs={"is_compacted_summary": True, "has_untrusted_data": True})
 
 
-def format_mounted_skills_prompt(skill_files: Mapping[str, str]) -> str:
-    entries: list[str] = []
-    for path in sorted(skill_files):
-        if not path.endswith("/SKILL.md"):
-            continue
-        parts = path.split("/")
-        skill_name = parts[2] if len(parts) >= 4 else path
-        description = ""
-        try:
-            fm = parse_skill_frontmatter(skill_files[path])
-            description = fm.description or ""
-        except ValueError:
-            description = ""
-        entries.append(f"- {skill_name}: {description}" if description else f"- {skill_name}")
-    if not entries:
-        return ""
-    return "# 可用技能目录\n<available_skills>\n" + "\n".join(entries) + "\n</available_skills>"
-
-
 def format_runtime_model_section(
     model_id: int | None,
     model_name: str | None,
@@ -255,7 +235,7 @@ PROMPT_GROUP_POLICIES: dict[str, str] = {
         "避免使用 execute_bash 执行脆弱的 find/grep/cat/sed 拼接或覆盖改写。"
         "沙箱内 /input 为外部上传与挂载资料的独立只读目录，/workspace 为同会话持久化读写工作目录"
         "（所有草稿、图表与生成文档均保存在 /workspace，确认定稿后通过唯一入口 publish_workspace_file 发布为用户可下载交付物），"
-        "已挂载 Skill 包的静态资产同步位于 /workspace/skills/<skill_name>/。"
+        "已激活 Skill 包的静态资产与脚本按需只读挂载于 /workspace/skills/<skill_name>/（拒绝写入或修改）。"
     ),
     "progressive_loading": (
         "- 渐进式能力加载：当任务命中 <available_skills> 列表中的技能时，优先调用 load_skill 读取完整 SKILL.md 指令或包内参考文件；"
@@ -267,12 +247,8 @@ PROMPT_GROUP_POLICIES: dict[str, str] = {
 
 def build_tool_usage_section(
     prompt_groups: Sequence[str] = (),
-    *,
-    has_skills: bool = False,
 ) -> str:
     active_groups = set(prompt_groups)
-    if has_skills:
-        active_groups.add("progressive_loading")
     bullets: list[str] = [
         "- 并行与串行调用：除工具描述明确声明须独占单轮调用的工具（如 ask_user）外，你可以在单次响应中同时调用多个互无依赖的工具以提升效率；"
         "若后续调用的参数依赖于前序调用的返回值，则严禁并行，必须按顺序串行执行。",
@@ -289,7 +265,6 @@ def build_system_prompt(
     tool_names: Sequence[str] = (),
     tool_prompt_groups: Sequence[str] = (),
     tool_prompt_fragments: Sequence[str] = (),
-    skill_files: Mapping[str, str] | None = None,
     model_id: int | None = None,
     model_name: str | None = None,
     model_external_id: str | None = None,
@@ -301,7 +276,7 @@ def build_system_prompt(
         DOING_TASKS_SECTION,
         EXECUTING_ACTIONS_WITH_CARE_SECTION,
         DELIVERING_AND_FINISHING_WORK_SECTION,
-        build_tool_usage_section(resolved_groups, has_skills=bool(skill_files)),
+        build_tool_usage_section(resolved_groups),
         COMMUNICATING_AND_REPORTING_SECTION,
     ]
     model_section = format_runtime_model_section(model_id, model_name, model_external_id)
@@ -311,10 +286,6 @@ def build_system_prompt(
         cleaned = fragment.strip()
         if cleaned and cleaned not in sections:
             sections.append(cleaned)
-    if skill_files:
-        skill_index = format_mounted_skills_prompt(skill_files)
-        if skill_index:
-            sections.append(skill_index)
     if agent_instructions and agent_instructions.strip():
         sections.append(f"# 智能体指令\n<agent_instructions>\n{agent_instructions.strip()}\n</agent_instructions>")
     return "\n\n".join(sections)

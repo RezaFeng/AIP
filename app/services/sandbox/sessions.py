@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import re
 import time
@@ -26,7 +27,18 @@ from app.services.sandbox.bwrap import LocalBwrapBackend
 from app.services.sandbox.contract import MAX_WORKSPACE_BYTES, SandboxBackend, SandboxInstance
 from app.services.sandbox.opensandbox import OpenSandboxBackend
 
-SandboxSkillPackageLoader = Callable[[AsyncSession, str, int], Awaitable[dict[str, bytes]]]
+@dataclass(frozen=True, slots=True)
+class SandboxSkillFileSpec:
+    rel_path: str
+    sha256: str
+    byte_size: int
+    read_bytes: Callable[[], Awaitable[bytes]]
+
+
+SandboxSkillPackageLoader = Callable[
+    [async_sessionmaker[AsyncSession], str, int, Sequence[int], AppSettings],
+    Awaitable[Sequence[SandboxSkillFileSpec]],
+]
 _SANDBOX_SKILL_PACKAGE_LOADER: SandboxSkillPackageLoader | None = None
 
 
@@ -67,7 +79,7 @@ class ManagedSandboxHandle:
     synced_inputs: dict[str, dict[str, str | int]]
     mounted_inputs: list[dict[str, str | int]] = field(default_factory=list)
     last_renewed_at: float = 0.0
-    skills_hydrated: bool = False
+    hydrated_skill_signature: tuple[int, ...] | None = None
 
 
 async def resolve_sandbox_scope(db: AsyncSession, run: AgentRun) -> SandboxScope:
@@ -104,6 +116,12 @@ class SandboxSessionManager:
         self._ephemeral_instances: dict[str, SandboxInstance] = {}
         self._active_instances: dict[str, SandboxInstance] = {}
         self._run_handles: dict[str, ManagedSandboxHandle] = {}
+        self._run_activated_skills: dict[str, list[int]] = {}
+
+    def activate_run_skill(self, run_id: str, skill_id: int) -> None:
+        bucket = self._run_activated_skills.setdefault(run_id, [])
+        if skill_id not in bucket:
+            bucket.append(skill_id)
 
     @property
     def backend(self) -> SandboxBackend:
@@ -217,10 +235,11 @@ class SandboxSessionManager:
             max_input_bytes=max_input_bytes,
             extra_input_ids=extra_input_ids,
         )
-        skill_blobs: dict[str, bytes] = {}
-        if not handle.skills_hydrated and _SANDBOX_SKILL_PACKAGE_LOADER is not None:
-            async with sessions() as db:
-                skill_blobs = await _SANDBOX_SKILL_PACKAGE_LOADER(db, run.id, run.owner_id)
+        desired_skill_sig = tuple(self._run_activated_skills.get(run.id, ()))
+        need_skill_sync = handle.hydrated_skill_signature != desired_skill_sig and _SANDBOX_SKILL_PACKAGE_LOADER is not None
+        skill_specs: list[SandboxSkillFileSpec] = []
+        if need_skill_sync:
+            skill_specs = list(await _SANDBOX_SKILL_PACKAGE_LOADER(sessions, run.id, run.owner_id, desired_skill_sig, settings))
 
         root = artifact_root(settings.artifact)
         desired_names = {safe_name for safe_name, _ in desired_inputs}
@@ -265,18 +284,36 @@ class SandboxSessionManager:
                 {"artifact_id": item.id, "filename": safe_name, "path": f"/input/{safe_name}", "byte_size": item.byte_size}
             )
 
-        if not handle.skills_hydrated:
-            for virtual_path, raw_blob in skill_blobs.items():
-                rel_skill_path = virtual_path.lstrip("/")
-                digest = hashlib.sha256(raw_blob).hexdigest()
+        if need_skill_sync:
+            desired_skill_keys = {f"skill:{spec.rel_path.lstrip('/')}" for spec in skill_specs}
+            for old_key in list(new_synced.keys()):
+                if old_key.startswith("skill:") and old_key not in desired_skill_keys:
+                    stale_rel = old_key.removeprefix("skill:")
+                    with suppress(FileNotFoundError, ValueError, OSError):
+                        await handle.instance.delete_file(stale_rel)
+                    del new_synced[old_key]
+                    changed = True
+
+            pending_specs: list[tuple[str, str, SandboxSkillFileSpec]] = []
+            for spec in skill_specs:
+                rel_skill_path = spec.rel_path.lstrip("/")
                 sync_key = f"skill:{rel_skill_path}"
                 existing_skill = new_synced.get(sync_key)
-                if isinstance(existing_skill, dict) and existing_skill.get("sha256") == digest and existing_skill.get("byte_size") == len(raw_blob):
+                if (
+                    isinstance(existing_skill, dict)
+                    and existing_skill.get("sha256") == spec.sha256
+                    and existing_skill.get("byte_size") == spec.byte_size
+                ):
                     continue
-                await handle.instance.write_file(rel_skill_path, raw_blob, append=False)
-                new_synced[sync_key] = {"sha256": digest, "byte_size": len(raw_blob)}
-                changed = True
-            handle.skills_hydrated = True
+                pending_specs.append((sync_key, rel_skill_path, spec))
+
+            if pending_specs:
+                fetched_blobs = await asyncio.gather(*(spec.read_bytes() for _, _, spec in pending_specs))
+                for (sync_key, rel_skill_path, spec), raw_blob in zip(pending_specs, fetched_blobs, strict=True):
+                    await handle.instance.write_file(rel_skill_path, raw_blob, append=False)
+                    new_synced[sync_key] = {"sha256": spec.sha256, "byte_size": len(raw_blob)}
+                    changed = True
+            handle.hydrated_skill_signature = desired_skill_sig
 
         handle.mounted_inputs = mounted_summary
         if changed:
@@ -361,6 +398,7 @@ class SandboxSessionManager:
 
     async def close_run(self, run_id: str) -> None:
         self._run_handles.pop(run_id, None)
+        self._run_activated_skills.pop(run_id, None)
         ephemeral = self._ephemeral_instances.pop(run_id, None)
         if ephemeral is not None:
             self._active_instances.pop(ephemeral.sandbox_id, None)
@@ -369,6 +407,7 @@ class SandboxSessionManager:
 
     async def aclose(self) -> None:
         self._run_handles.clear()
+        self._run_activated_skills.clear()
         for inst in list(self._ephemeral_instances.values()):
             self._active_instances.pop(inst.sandbox_id, None)
             with suppress(Exception):

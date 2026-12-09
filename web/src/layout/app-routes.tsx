@@ -14,7 +14,7 @@ const Workflows = lazy(() => import("@/features/workflows/Workflows"));
 const Playground = lazy(() => import("@/features/sessions/Playground"));
 const Sessions = lazy(() => import("@/features/sessions/Sessions"));
 const Skills = lazy(() => import("@/features/skills/Skills"));
-const SkillWorkspace = lazy(() => import("@/features/skills/SkillWorkspace"));
+const SkillDetail = lazy(() => import("@/features/skills/SkillDetail"));
 const Tools = lazy(() => import("@/features/tools/Tools"));
 const RunMonitor = lazy(() => import("@/features/runs/RunMonitor"));
 const ExecutionHistory = lazy(() => import("@/features/runs/ExecutionHistory"));
@@ -87,7 +87,7 @@ const groups: NavigationGroup[] = [
       { label: "MCP 连接", icon: Plug, page: { path: "/mcp-connections", render: user => <Tools key={user.id} userId={user.id} section="connections" /> } },
       {
         label: "Skill", icon: BookOpen, page: { path: "/skills", render: user => <Skills key={user.id} userId={user.id} /> },
-        details: [{ path: "/skills/:skillId", render: user => <SkillWorkspace key={user.id} />, title: "Skill 工作区" }],
+        details: [{ path: "/skills/:skillId", render: user => <SkillDetail key={user.id} />, title: "Skill 详情" }],
       },
     ],
   },

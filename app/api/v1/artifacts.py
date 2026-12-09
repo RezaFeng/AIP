@@ -265,7 +265,7 @@ async def delete_artifact(artifact_id: str, actor: Admin = Depends(get_current_a
     """先撤销访问，再尽力移除私有文件正文。"""
     item = await _owned_artifact(db, artifact_id, actor.id, check_result_source=False)
     if item.source == ArtifactOrigin.SKILL_RESOURCE:
-        raise CustomException(status_code=409, custom_code=10005, detail="Skill 模板是不可变版本资源，不能单独删除")
+        raise CustomException(status_code=409, custom_code=10005, detail="Skill 包资源是不可变版本文件，不能单独删除")
     item.state = ArtifactState.DELETED
     item.is_deleted = 1
     await db.commit()

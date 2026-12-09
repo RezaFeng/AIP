@@ -83,7 +83,7 @@ from app.services.harness.graph import (
     open_async_checkpointer,
     open_async_sqlite_checkpointer,
 )
-from app.services.skills.service import validate_package
+from app.services.skills.package import inspect_package_files
 
 
 def _build_test_checkpoint_graph(*, model, tools=(), interrupt_on=None, checkpointer=None):
@@ -2361,9 +2361,9 @@ def test_failed_skill_read_turn_resumes_from_completed_checkpoint(tmp_path: Path
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         checkpoint = tmp_path / "skill-recovery-checkpoint.db"
         skill_text = "---\nname: status\ndescription: Read-only status instructions\n---\n\n# Status\nRead this file only.\n"
-        _, _, manifest, digest = validate_package(
+        inspected = inspect_package_files(
             {
-                "SKILL.md": skill_text,
+                "SKILL.md": skill_text.encode("utf-8"),
             },
         )
         try:
@@ -2397,11 +2397,11 @@ def test_failed_skill_read_turn_resumes_from_completed_checkpoint(tmp_path: Path
                         SkillVersion(
                             skill_id=1,
                             version=1,
-                            content_hash=digest,
-                            files={
-                                "SKILL.md": skill_text,
-                            },
-                            manifest=manifest,
+                            content_hash=inspected.content_hash,
+                            package_artifact_id="art-test-1",
+                            manifest=inspected.manifest,
+                            file_count=inspected.file_count,
+                            total_bytes=inspected.total_bytes,
                             status=1,
                             is_deleted=0,
                         ),
@@ -2549,9 +2549,9 @@ def test_missing_skill_file_does_not_abort_tool_calls_or_followup(tmp_path: Path
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         checkpoint = tmp_path / "missing-skill-file-checkpoint.db"
         skill_text = "---\nname: missing-script\ndescription: Test missing script\n---\n\nRead scripts/missing.py.\n"
-        _, _, manifest, digest = validate_package(
+        inspected = inspect_package_files(
             {
-                "SKILL.md": skill_text,
+                "SKILL.md": skill_text.encode("utf-8"),
             },
         )
 
@@ -2581,11 +2581,11 @@ def test_missing_skill_file_does_not_abort_tool_calls_or_followup(tmp_path: Path
                         SkillVersion(
                             skill_id=1,
                             version=1,
-                            content_hash=digest,
-                            files={
-                                "SKILL.md": skill_text,
-                            },
-                            manifest=manifest,
+                            content_hash=inspected.content_hash,
+                            package_artifact_id="art-test-1",
+                            manifest=inspected.manifest,
+                            file_count=inspected.file_count,
+                            total_bytes=inspected.total_bytes,
                             status=1,
                             is_deleted=0,
                         ),
@@ -3970,9 +3970,9 @@ def test_first_failed_report_retry_can_continue_after_skill_reads(tmp_path: Path
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         checkpoint = tmp_path / "legacy-retry-checkpoint.sqlite"
         skill_text = "---\nname: status\ndescription: Review instructions\n---\n\n# Review\nRead this file only.\n"
-        _, _, manifest, digest = validate_package(
+        inspected = inspect_package_files(
             {
-                "SKILL.md": skill_text,
+                "SKILL.md": skill_text.encode("utf-8"),
             },
         )
 
@@ -4023,11 +4023,11 @@ def test_first_failed_report_retry_can_continue_after_skill_reads(tmp_path: Path
                     SkillVersion(
                         skill_id=1,
                         version=1,
-                        content_hash=digest,
-                        files={
-                            "SKILL.md": skill_text,
-                        },
-                        manifest=manifest,
+                        content_hash=inspected.content_hash,
+                        package_artifact_id="art-test-1",
+                        manifest=inspected.manifest,
+                        file_count=inspected.file_count,
+                        total_bytes=inspected.total_bytes,
                     ),
                 )
                 first = await create_run(

@@ -812,7 +812,6 @@ def test_catalog_window_reaches_runtime_model_profile(window: int | None) -> Non
         deferred_tools={},
         tool_specs={},
         allowed_names=frozenset(),
-        skill_files={},
     )
     assert model.profile["max_input_tokens"] == (window if window is not None else 131072)
     assert model.profile["tool_calling"] is True

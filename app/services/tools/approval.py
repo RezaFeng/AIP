@@ -19,7 +19,6 @@ from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunEvent, RunInterrupt
 from app.models.session import AgentSession
-from app.models.skill import RunSkill, Skill, SkillScript
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.auth.identity import audit
 from app.services.runs.events import append_tool_event
@@ -271,18 +270,6 @@ async def bind_actions(
         )
     ).all()
     script_tools = {model_tool_name(tool): (tool, version) for tool, version in script_rows}
-    skill_scripts: dict[tuple[int, str], str] = {}
-    if any(tool.skill_id is not None for tool, _ in script_rows):
-        skill_bindings = (
-            await db.execute(
-                select(SkillScript, Skill, RunSkill)
-                .join(Skill, Skill.id == SkillScript.skill_id)
-                .join(RunSkill, RunSkill.skill_id == Skill.id)
-                .where(RunSkill.run_id == run_id)
-            )
-        ).all()
-        for script, skill, fixed in skill_bindings:
-            skill_scripts[(script.tool_id, script.package_hash)] = f"{skill.name}@v{fixed.skill_version} / {script.path}"
     external_bindings: dict[str, dict] = {}
     for binder in tuple(_APPROVAL_ACTION_BINDERS.values()):
         external_bindings.update(await binder(db, run_id))
@@ -296,13 +283,8 @@ async def bind_actions(
             item["tool_id"] = tool.id
             item["tool_version"] = version.version
             item["content_hash"] = version.content_hash
-            skill_label = skill_scripts.get((tool.id, version.content_hash))
-            if skill_label is not None:
-                item["call_kind"] = RunCallKind.SKILL.value
-                item["display_name"] = skill_label
-            else:
-                item["call_kind"] = RunCallKind.TOOL.value
-                item["display_name"] = tool_display_name(tool)
+            item["call_kind"] = RunCallKind.TOOL.value
+            item["display_name"] = tool_display_name(tool)
         elif external_match:
             item.update(external_match)
         identity = json.dumps(

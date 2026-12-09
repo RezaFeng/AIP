@@ -523,6 +523,8 @@ class LocalBwrapInstance:
         def _do() -> bytes:
             files: dict[str, bytes] = {}
             for entry in self._list_sync():
+                if entry.path == "skills" or entry.path.startswith("skills/"):
+                    continue
                 files[entry.path] = (self.workspace_dir / entry.path).read_bytes()
             return build_safe_tar_gz(files)
 

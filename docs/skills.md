@@ -1,18 +1,18 @@
-# Skill 文件包与受管脚本
+# Skill 不可变包与渐进披露
 
 [文档总览](README.md) · [项目首页](../README.md)
 
-Skill 接口契约与字段校验以 [app/api/v1/skills.py](../app/api/v1/skills.py)、[app/api/v1/skill_packages.py](../app/api/v1/skill_packages.py) 及 [app/schemas/skill_package.py](../app/schemas/skill_package.py)（在线 OpenAPI `/docs`）为唯一真相源；运行时打包、发布、授权与工具加载实现位于 [app/services/skills/](../app/services/skills/)。
+Skill 接口契约与字段校验以 [app/api/v1/skills.py](../app/api/v1/skills.py) 及 [app/schemas/skill.py](../app/schemas/skill.py)（在线 OpenAPI `/docs`）为唯一真相源；运行时不可变包解析、缓存、授权、沙箱水合与工具源实现位于 [app/services/skills/](../app/services/skills/)（`package.py`、`registry.py`、`bindings.py`、`tool_source.py`）。
 
-## 文件包结构与编辑发布边界
+## 不可变标准包规范
 
-- **入口与目录**：每个 Skill 必须包含根目录 `SKILL.md`（YAML frontmatter 含 `name`、`description` 及可选 `allowed-tools`），按需附加 `references/`（文本参考）、`scripts/`（Python/Bash 受管脚本）、`assets/`（静态资源）与可选 `y-point.yaml`（声明 `scripts` 入参/依赖与 `required_tools`）。原固定 DOCX 报告模板功能已下线（见迁移 [103_drop_skill_templates_and_answer_artifacts.py](../migrations/versions/103_drop_skill_templates_and_answer_artifacts.py)）。
-- **草稿与不可变版本**：所有编辑与 ZIP 导入先写入私有草稿，每次写入均按 `expected_revision` 做乐观并发比较（冲突返回 HTTP 409）。未发布草稿不可关联 Agent；发布在同一事务中固化全部文件清单与脚本摘要生成不可变版本，历史 Agent/Run 绑定固定版本不随草稿漂移。
-- **私有存储与校验**：文件内容存储在私有本地目录或 S3，经 `yp_artifact`（`source=skill_resource`）以随机 `storage_key` 索引，下载和预览逐次复核授权与 SHA-256；ZIP 导入拒绝加密压缩、符号链接、目录逃逸与大小写冲突。
+- **标准目录结构**：严格对齐开放 Agent Skills 规范，每个 Skill 包必须包含根目录 `SKILL.md`（YAML frontmatter 含 kebab-case `name`、`description` 及可选 `allowed-tools`，禁止 YAML 锚点/别名），按需附加 `references/`（参考资料）、`scripts/`（Python/Bash 脚本）与 `assets/`（静态资源）。
+- **单规范 ZIP 不可变发布**：平台采用只读包仓库模式（不提供在线文件编辑与草稿保存）。通过 `POST /api/v1/skills/import` 首次导入 ZIP 或 `POST /api/v1/skills/{id}/versions` 上传新版 ZIP 直接生成不可变版本；每个版本仅以单个规范 ZIP 存入 `yp_artifact`（`source=skill_resource`）并落库轻量元数据与目录清单 `manifest`，支持 `PATCH /api/v1/skills/{id}` 对 `current_version` 进行 O(1) 无复制回滚。
+- **纵深安全校验**：ZIP 解析在流式读取过程中累计真实解压字节数（防范伪造头部 ZIP 炸弹），拒绝加密归档、符号链接、绝对路径/目录逃逸、隐藏路径段、大小写与文件/目录前缀冲突；下载与预览逐次复核可见性授权与包 SHA-256，本地内容寻址缓存目录通过临时目录原子重命名保证完整性。
 
-## 运行时渐进加载、沙箱资产同步与权限约束
+## 三层渐进披露与运行时解耦
 
-- **统一加载工具**：[app/services/skills/tool_sources.py](../app/services/skills/tool_sources.py) 注册 `SkillToolSource` 与 `SkillScriptRunnerToolSource`，提供 `load_skill`（按名称或 ID 分页读取 `SKILL.md` 及包内文本参考）与 `search_skills`（存在未挂载可见 Skill 时暴露的目录检索）。
-- **静态资产水合**：已挂载 Skill 的 `assets/`、`references/`、`scripts/` 在运行期自动同步挂载至会话沙箱 `/workspace/skills/<skill_name>/`，由模型通过代码执行工具（`execute_python` / `execute_bash`）按需读取并生成交付产物，再经 `publish_workspace_file` 显式发布。
-- **权限只缩不扩**：`required_tools` 与 `allowed-tools` 仅与 Agent 已显式授权的工具取交集，Skill 本身绝不授予新工具或宿主机权限；每次加载、资源读取与受管脚本执行均实时复核当前可见性与启停状态，停用或转私有立即拦截。
-- **受管脚本验证**：配置在 `y-point.yaml` 中的受管脚本须先完成依赖准备与试运行验证方可发布，验证结果绑定整个文件包摘要；包内任意文件变动后须重新验证。脚本通过 stdin/stdout 交换有界 JSON，不自动把临时文件发布为会话产物。
+- **L1 轻量元数据目录**：运行启动时零包体与零文件 I/O，单条标量 JOIN 查询已挂载 Skill 摘要，经 `SkillToolSource`（[app/services/skills/tool_source.py](../app/services/skills/tool_source.py)）的 `ToolSpec.prompt_fragment` 注入确定性排序、预算封顶的 `<available_skills>` 目录索引；若用户存在未挂载的可见 Skill，同时暴露支持多词加权检索的 `search_skills`。
+- **L2 按需指令加载与抗压缩保护**：模型调用控制面工具 `load_skill` 按需读取剥离 frontmatter 后的 `SKILL.md` 正文与分组资源清单（`references/`、`scripts/`、`assets/`），或按路径分页读取任意文本资源；若加载的是动态发现的可见 Skill，幂等固定其当前版本到 `yp_run_skill` 以保持本轮版本一致。`load_skill` 返回通用高优先级保护标记与重载提示，在长上下文第一级观测遮蔽中优先保留，避免技能规范被过早折叠。
+- **L3 懒加载沙箱水合与只读脚本执行**：已挂载或运行期动态激活的 Skill 仅在会话沙箱首次实际启用时按 `(skill_id, version, content_hash)` 差量水合至只读目录 `/workspace/skills/<skill_name>/`（哈希命中零文件 I/O，休眠快照与工作区变更追踪自动排除 `skills/`）；包内 `scripts/` 可在会话沙箱中由 `execute_python` / `execute_bash` 直接调用，或经无状态断网只读工具 `run_skill_script` 执行。
+- **权限只缩不扩与实时撤权**：`allowed-tools` 对已挂载与动态激活的 Skill 统一生效，且仅与 Agent 已显式授权的工具取交集，绝不授予额外工具权限；每次 `load_skill`、`run_skill_script` 及沙箱/文件访问均实时复核 Skill 启停与可见性，停用或转私有立即拦截。

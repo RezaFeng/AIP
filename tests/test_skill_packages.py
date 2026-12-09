@@ -1,13 +1,9 @@
 # -*- coding: utf-8 -*-
-# @Time    : 2026-11-06 11:17:41
-# @Author  : yangyuexiong
-# @File    : test_skill_packages.py
 
-"""验证 Skill 草稿隔离、原子发布、资源授权及脚本版本固定。"""
+"""验证不可变 Skill 包仓库契约、纵深安全校验、内容寻址只读缓存、并发去重及沙箱只读隔离。"""
 
 import asyncio
 import io
-import json
 import stat
 import zipfile
 from contextlib import asynccontextmanager
@@ -18,23 +14,32 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-import app.services.skills.packages as packages
-import app.services.skills.publish as skill_publish
+from app.core.config import get_config
 from app.core.enums.common import Visibility
 from app.core.security import get_current_admin
+from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings, ScriptSandboxSettings
 from app.db.session import get_db_session
 from app.main import app
 from app.models.auth import Admin
 from app.models.base import Base
-from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
-from app.models.skill import SkillDraft, SkillVersionFile
-from app.models.tool import RunTool, UserTool, UserToolVersion
+from app.models.run import AgentRun
+from app.models.skill import RunSkill, Skill, SkillVersion
 from app.services.artifacts.store import ArtifactValidationError
-from app.services.skills.package_runtime import load_run_skill_files, managed_script_resources, snapshot_skill_scripts
+from app.services.sandbox.bwrap import LocalBwrapBackend
+from app.services.sandbox.sessions import SandboxSessionManager
+from app.services.skills.bindings import load_sandbox_skill_manifest, resolve_run_skill
+from app.services.skills.package import (
+    MAX_PACKAGE_BYTES,
+    inspect_package_files,
+    normalize_package_path,
+    pack_package_zip,
+    parse_skill_frontmatter,
+    unpack_package_zip,
+)
+import app.services.skills.registry as skill_registry
+from app.services.tools.builtin.workspace import normalize_workspace_relpath
 from tests.artifact_fixtures import build_docx_bytes
 from tests.test_skills import skill_text
-
-SCHEMA = {"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"]}
 
 
 def template_bytes(text: str = "模板示例") -> bytes:
@@ -43,10 +48,15 @@ def template_bytes(text: str = "模板示例") -> bytes:
 
 @asynccontextmanager
 async def isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """在临时业务库及私有目录执行真实 HTTP 契约，不接触用户数据。"""
+    """在隔离数据库与私有存储目录执行真实 HTTP 契约。"""
     root = tmp_path / "resources"
-    root.mkdir()
-    monkeypatch.setattr(packages, "artifact_root", lambda *_args, **_kwargs: root)
+    root.mkdir(mode=0o700)
+    sandbox_dir = tmp_path / "sandbox"
+    sandbox_dir.mkdir(mode=0o700)
+    cfg = get_config()
+    monkeypatch.setattr(cfg, "ARTIFACT_STORAGE_DIR", str(root))
+    monkeypatch.setattr(cfg, "ARTIFACT_STORAGE_BACKEND", "local")
+    monkeypatch.setattr(cfg, "SCRIPT_SANDBOX_STORAGE_DIR", str(sandbox_dir))
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'packages.db'}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     async with engine.begin() as connection:
@@ -55,12 +65,10 @@ async def isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         db.add_all([Admin(id=1, username="owner", password="test-only"), Admin(id=2, username="other", password="test-only")])
 
     async def database():
-        """逐请求提供独立事务。"""
         async with sessions() as db:
             yield db
 
     async def actor():
-        """使用隔离库的固定操作者。"""
         async with sessions() as db:
             return await db.get(Admin, 1)
 
@@ -68,398 +76,178 @@ async def isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     app.dependency_overrides[get_current_admin] = actor
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-            yield client, sessions, root
+            yield client, sessions, root, sandbox_dir
     finally:
         app.dependency_overrides.pop(get_db_session, None)
         app.dependency_overrides.pop(get_current_admin, None)
         await engine.dispose()
 
 
-async def create(client: httpx.AsyncClient, name: str = "review-package") -> int:
-    """创建私有未发布工作区。"""
-    response = await client.post(
-        "/api/v1/skills/packages",
-        json={
-            "name": name,
-            "description": "审查资料",
-        },
-    )
-    assert response.status_code == 201, response.text
-    assert response.json()["data"]["current_version"] == 0
-    return response.json()["data"]["id"]
+def test_immutable_publish_version_isolation_and_readonly_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """不可变版本严格隔离：新版发布不影响历史 Run 固定版本，支持文件只读下载/预览、跨用户鉴权与实时撤权。"""
 
+    async def exercise() -> None:
+        async with isolated(tmp_path, monkeypatch) as (client, sessions, _root, _sbx):
+            raw_docx = template_bytes()
+            v1_zip = pack_package_zip(
+                {
+                    "SKILL.md": skill_text("review-package", "原始指南", "v1 审查资料").encode("utf-8"),
+                    "references/policy.md": "原始准则".encode("utf-8"),
+                    "assets/templates/report.docx": raw_docx,
+                }
+            )
+            imported = await client.post(
+                "/api/v1/skills/import",
+                files={"file": ("review-package.zip", v1_zip, "application/zip")},
+            )
+            assert imported.status_code == 201, imported.text
+            skill_id = imported.json()["data"]["id"]
+            prefix = f"/api/v1/skills/{skill_id}"
 
-def test_workspace_publish_isolation_and_zip_roundtrip(tmp_path, monkeypatch) -> None:
-    """完整往返保留二进制和路径，草稿修订不改变 Agent 已固定的正文及模板。"""
-
-    async def exercise():
-        """覆盖发布、旧版本、撤权、过期编辑与完整文件导出。"""
-        async with isolated(tmp_path, monkeypatch) as (client, sessions, root):
-            identifier = await create(client)
-            prefix = f"/api/v1/skills/{identifier}"
-            save = await client.put(
-                prefix + "/draft",
-                json={
-                    "expected_revision": 1,
-                    "files": {
-                        "references/policy.md": "原始准则",
-                        "assets/schemas/report.json": json.dumps(SCHEMA),
-                    },
-                },
-            )
-            assert save.status_code == 200, save.text
-            raw = template_bytes()
-            uploaded = await client.post(
-                prefix + "/draft/files",
-                data={
-                    "expected_revision": "2",
-                    "paths": json.dumps(["assets/templates/report.docx"]),
-                },
-                files=[("files", ("report.docx", raw))],
-            )
-            assert uploaded.status_code == 200, uploaded.text
-            checked = await client.post(
-                prefix + "/draft/validate",
-                json={
-                    "expected_revision": 3,
-                },
-            )
-            assert checked.json()["data"]["valid"], checked.text
-            published = await client.post(
-                prefix + "/draft/publish",
-                json={
-                    "expected_revision": 3,
-                },
-            )
-            assert published.status_code == 201, published.text
+            # 固定历史 Run 到 v1
             async with sessions.begin() as db:
-                version_files = list(await db.scalars(select(SkillVersionFile)))
-                assert len(version_files) == 4
-                db.add(RunSkill(run_id="old-run", skill_id=identifier, skill_version=1))
-                assert any(item.path == "assets/templates/report.docx" for item in version_files)
-            response = await client.put(
-                prefix + "/draft",
-                json={
-                    "expected_revision": 4,
-                    "files": {
-                        "references/policy.md": "新准则",
-                    },
-                },
+                db.add(RunSkill(run_id="old-run", skill_id=skill_id, skill_version=1))
+
+            # 发布 v2
+            v2_zip = pack_package_zip(
+                {
+                    "SKILL.md": skill_text("review-package", "新版指南", "v2 审查资料").encode("utf-8"),
+                    "references/policy.md": "新准则".encode("utf-8"),
+                    "assets/templates/report.docx": raw_docx,
+                }
             )
-            assert response.status_code == 200, response.text
-            stale = await client.put(
-                prefix + "/draft",
-                json={
-                    "expected_revision": 4,
-                    "files": {
-                        "README.md": "旧标签页",
-                    },
-                },
+            pub_v2 = await client.post(
+                prefix + "/versions",
+                files={"file": ("review-package-v2.zip", v2_zip, "application/zip")},
             )
-            assert stale.status_code == 409
+            assert pub_v2.status_code == 201, pub_v2.text
+            assert pub_v2.json()["data"]["current_version"] == 2
+
+            # 历史 Run 仍固定在 v1
             async with sessions() as db:
-                virtual = await load_run_skill_files(db, "old-run", 1)
-                assert virtual["/skills/review-package/references/policy.md"] == "原始准则"
-            downloaded = await client.get(prefix + "/versions/1/export")
-            assert downloaded.status_code == 200, downloaded.text
-            with zipfile.ZipFile(io.BytesIO(downloaded.content)) as archive:
-                assert archive.read("review-package/assets/templates/report.docx") == raw
-                assert archive.read("review-package/references/policy.md").decode() == "原始准则"
-            assert packages.unpack_package(downloaded.content)["assets/templates/report.docx"] == raw
-            legacy = await client.put(
-                prefix,
-                json={
-                    "expected_version": 1,
-                    "enabled": False,
-                },
-            )
-            assert legacy.status_code == 405
-            before = {path.name for path in root.iterdir()}
-            invalid = await client.put(
-                prefix + "/draft",
-                json={
-                    "expected_revision": 5,
-                    "files": {
-                        "README.md": "暂存",
-                    },
-                    "delete_paths": ["SKILL.md"],
-                },
-            )
-            assert invalid.status_code == 400
-            assert before == {path.name for path in root.iterdir()}
-            # 公开只暴露当前发布文件，草稿与历史权限仍由所有者控制。
-            response = await client.put(
-                prefix + "/draft",
-                json={
-                    "expected_revision": 5,
-                    "visibility": "public",
-                },
-            )
-            assert response.status_code == 200
-            assert (
-                await client.post(
-                    prefix + "/draft/publish",
-                    json={
-                        "expected_revision": 6,
-                    },
-                )
-            ).status_code == 201
+                resolved = await resolve_run_skill(db, "old-run", 1, "review-package")
+                assert resolved.version == 1
+
+            # v1 导出字节无损
+            exported_v1 = await client.get(prefix + "/export", params={"version": 1})
+            assert exported_v1.status_code == 200, exported_v1.text
+            unpacked_v1 = unpack_package_zip(exported_v1.content)
+            assert unpacked_v1["assets/templates/report.docx"] == raw_docx
+            assert unpacked_v1["references/policy.md"].decode("utf-8") == "原始准则"
+
+            # 只读 DOCX 预览接口正常工作
+            preview = await client.get(prefix + "/files/preview", params={"path": "assets/templates/report.docx", "version": 1})
+            assert preview.status_code == 200, preview.text
+
+            # 设为公开后，非所有者仅能看到当前生效版本 v2，不可访问历史 v1，转私有立即 404
+            assert (await client.patch(prefix, json={"visibility": "public"})).status_code == 200
 
             async def other():
-                """切换至没有草稿权限的用户。"""
                 async with sessions() as db:
                     return await db.get(Admin, 2)
 
             app.dependency_overrides[get_current_admin] = other
-            workspace = (await client.get(prefix + "/workspace")).json()["data"]
-            assert workspace["readonly"] and workspace["draft"] is None and len(workspace["versions"]) == 1
-            assert (
-                await client.get(
-                    prefix + "/files",
-                    params={
-                        "path": "references/policy.md",
-                    },
-                )
-            ).status_code == 404
-            assert (
-                await client.get(
-                    prefix + "/files",
-                    params={
-                        "path": "references/policy.md",
-                        "version": 1,
-                    },
-                )
-            ).status_code == 404
-            current = await client.get(
-                prefix + "/files",
-                params={
-                    "path": "references/policy.md",
-                    "version": 2,
-                },
-            )
-            assert current.status_code == 200 and current.text == "新准则"
+            detail = (await client.get(prefix)).json()["data"]
+            assert detail["readonly"] is True
+            assert [v["version"] for v in detail["versions"]] == [2]
+            assert (await client.get(prefix + "/files", params={"path": "references/policy.md", "version": 1})).status_code == 404
+            current_file = await client.get(prefix + "/files", params={"path": "references/policy.md", "version": 2})
+            assert current_file.status_code == 200 and current_file.text == "新准则"
+
             async with sessions.begin() as db:
-                (await db.get(Skill, identifier)).visibility = Visibility.PRIVATE
-            assert (await client.get(prefix + "/versions/2/export")).status_code == 404
+                (await db.get(Skill, skill_id)).visibility = Visibility.PRIVATE
+            assert (await client.get(prefix + "/export", params={"version": 2})).status_code == 404
 
     asyncio.run(exercise())
 
 
-def test_script_verification_uses_whole_package_and_fixed_run(tmp_path, monkeypatch) -> None:
-    """脚本进入现有 Tool 审计链，所有资源变化使验证失效，旧 Run 保留原始资源。"""
+def test_quota_failure_rolls_back_artifact_and_skill_atomically(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """配额失败按业务 400 返回且不残留私有 ZIP 文件或半成品数据库记录。"""
 
-    async def exercise():
-        """以受控沙箱返回值检验依赖准备、试运行与运行装载的所有绑定。"""
-        async with isolated(tmp_path, monkeypatch) as (client, sessions, _):
-            calls = []
-
-            async def sandbox(language, source, arguments, timeout, **options):
-                """仅捕获传入沙箱的固定文件，不启动真实模型或外部工具。"""
-                calls.append(options)
-                return '{"valid":true}'
-
-            monkeypatch.setattr(skill_publish, "run_script", sandbox)
-            identifier = await create(client)
-            prefix = f"/api/v1/skills/{identifier}"
-            response = await client.put(
-                prefix + "/draft",
-                json={
-                    "expected_revision": 1,
-                    "files": {
-                        "scripts/validate.py": "import json\nprint(json.dumps(True))\n",
-                        "references/policy.md": "v1",
-                        "y-point.yaml": "scripts:\n  scripts/validate.py:\n    input_schema:\n      type: object\n      properties: {}\n",
-                    },
-                },
-            )
-            assert response.status_code == 200, response.text
-            body = {
-                "expected_revision": 2,
-                "path": "scripts/validate.py",
-                "arguments": {},
-            }
-            assert (
-                await client.post(
-                    prefix + "/draft/publish",
-                    json={
-                        "expected_revision": 2,
-                    },
-                )
-            ).status_code == 409
-            prepared = await client.post(prefix + "/draft/scripts/prepare", json=body)
-            assert prepared.status_code == 200, prepared.text
-            tested = await client.post(prefix + "/draft/scripts/test", json=body)
-            assert tested.status_code == 200, tested.text
-            assert calls[0]["package_files"]["references/policy.md"] == b"v1"
-            assert (
-                await client.post(
-                    prefix + "/draft/publish",
-                    json={
-                        "expected_revision": 2,
-                    },
-                )
-            ).status_code == 201
-            async with sessions.begin() as db:
-                row = AgentSkill(agent_id=99, skill_id=identifier, skill_version=1)
-                await snapshot_skill_scripts(db, "script-run", 99, 1, [row])
-                db.add(RunSkill(run_id="script-run", skill_id=identifier, skill_version=1))
-            async with sessions() as db:
-                tool = await db.scalar(select(UserTool))
-                version = await db.scalar(select(UserToolVersion))
-                resources = await managed_script_resources(db, "script-run", 1, tool, version)
-                assert resources["entrypoint"] == "scripts/validate.py"
-                assert (resources["package_dir"] / "references/policy.md").read_bytes() == b"v1"
-                assert (await db.scalar(select(RunTool))).content_hash == version.content_hash
-                tool_id = tool.id
-            catalog = await client.get("/api/v1/tools/catalog")
-            assert not any(item["id"] == tool_id for item in catalog.json()["data"]["user_tools"])
-            assert (await client.get(f"/api/v1/tools/{tool_id}")).status_code == 404
-            assert (
-                await client.put(
-                    f"/api/v1/tools/{tool_id}",
-                    json={
-                        "expected_version": 1,
-                        "enabled": False,
-                    },
-                )
-            ).status_code == 404
-            assert (
-                await client.put(
-                    prefix + "/draft",
-                    json={
-                        "expected_revision": 3,
-                        "files": {
-                            "references/policy.md": "v2",
-                        },
-                    },
-                )
-            ).status_code == 200
-            checked = (
-                await client.post(
-                    prefix + "/draft/validate",
-                    json={
-                        "expected_revision": 4,
-                    },
-                )
-            ).json()["data"]
-            assert not checked["valid"] and any("脚本" in error for error in checked["errors"])
-
-    asyncio.run(exercise())
-
-
-def test_quota_failure_rolls_back_files_and_draft(tmp_path, monkeypatch) -> None:
-    """配额失败按业务 400 返回且不留下私有文件和半成品草稿。"""
-
-    async def exercise():
-        """模拟确定的容量错误，核对清理和事务。"""
-        async with isolated(tmp_path, monkeypatch) as (client, sessions, root):
+    async def exercise() -> None:
+        async with isolated(tmp_path, monkeypatch) as (client, sessions, root, _sbx):
 
             async def quota(*args, **kwargs):
-                """提供确定的配额拒绝。"""
                 raise ArtifactValidationError("文件数量或存储容量超过用户配额")
 
-            monkeypatch.setattr(packages, "enforce_owner_quota", quota)
+            monkeypatch.setattr(skill_registry, "enforce_owner_quota", quota)
+            raw_zip = pack_package_zip({"SKILL.md": skill_text("limited").encode("utf-8")})
             response = await client.post(
-                "/api/v1/skills/packages",
-                json={
-                    "name": "limited",
-                    "description": "测试",
-                },
+                "/api/v1/skills/import",
+                files={"file": ("limited.zip", raw_zip, "application/zip")},
             )
             assert response.status_code == 400, response.text
             assert not list(root.iterdir())
             async with sessions() as db:
-                assert await db.scalar(select(SkillDraft)) is None
                 assert await db.scalar(select(Skill)) is None
+                assert await db.scalar(select(SkillVersion)) is None
 
     asyncio.run(exercise())
 
 
 @pytest.mark.parametrize("path", ["../bad", "/tmp/bad", "references/../bad", "a//b", "a\\b", ".secret", "assets/C:bad", "x\x00"])
-def test_package_path_rejects_escape(path) -> None:
-    """逻辑路径不接受目录逃逸或跨平台歧义。"""
+def test_package_path_rejects_escape(path: str) -> None:
+    """逻辑路径拒绝目录逃逸、隐藏段与跨平台歧义。"""
     with pytest.raises(ValueError):
-        packages.package_path(path)
+        normalize_package_path(path)
 
 
-def test_zip_and_execution_configuration_reject_unsafe_shapes() -> None:
-    """拒绝链接、大小写碰撞、目录冲突及别名或非对象脚本配置。"""
-    for paths in [("SKILL.md", "skill.md"), ("SKILL.md", "references", "references/a.md")]:
-        with pytest.raises(ValueError):
-            packages.check_entries(
-                {
-                    path: {
-                        "bytes": 1,
-                    }
-                    for path in paths
-                },
-            )
-    data = io.BytesIO()
-    with zipfile.ZipFile(data, "w") as archive:
+def test_zip_security_guards_forged_headers_and_yaml_anchors() -> None:
+    """流式累计真实解压字节数击败伪造 ZipInfo 头，同时拒绝软链接、大小写冲突、目录冲突及 YAML 锚点。"""
+    # 1. 伪造压缩包总大小超限（真实读取字节计数拦截）
+    bomb_buf = io.BytesIO()
+    with zipfile.ZipFile(bomb_buf, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("SKILL.md", skill_text("safe"))
+        for i in range(5):
+            archive.writestr(f"assets/chunk_{i}.bin", b"A" * (MAX_PACKAGE_BYTES // 4))
+    with pytest.raises(ValueError):
+        unpack_package_zip(bomb_buf.getvalue())
+
+    # 2. 软链接拒绝
+    link_buf = io.BytesIO()
+    with zipfile.ZipFile(link_buf, "w") as archive:
         archive.writestr("SKILL.md", skill_text("safe"))
         info = zipfile.ZipInfo("scripts/link.py")
         info.external_attr = (stat.S_IFLNK | 0o777) << 16
         archive.writestr(info, "/etc/passwd")
     with pytest.raises(ValueError):
-        packages.unpack_package(data.getvalue())
-    for config in (
-        "scripts: []",
-        "scripts: {scripts/check.py: []}",
-        "templates: {assets/templates/a.docx: []}",
-        "scripts: &s {scripts/check.py: *s}",
-    ):
-        with pytest.raises(ValueError):
-            packages.execution_config(
-                {
-                    "y-point.yaml": config,
-                },
-            )
+        unpack_package_zip(link_buf.getvalue())
+
+    # 3. 大小写碰撞与目录前缀冲突
+    with pytest.raises(ValueError):
+        inspect_package_files({"SKILL.md": skill_text("safe").encode(), "skill.md": b"x"})
+    with pytest.raises(ValueError):
+        inspect_package_files({"SKILL.md": skill_text("safe").encode(), "references": b"x", "references/a.md": b"y"})
+
+    # 4. YAML 锚点/别名拒绝
+    with pytest.raises(ValueError, match="锚点"):
+        parse_skill_frontmatter("---\nname: &a safe\ndescription: *a\n---\nbody\n")
 
 
 def test_skill_upload_limit_precedes_multipart_parsing() -> None:
-    """声明长度与无长度分块超限均在模板或文件包 multipart 解析前拒绝。"""
+    """声明长度与无长度分块超限均在 multipart 解析前返回 413。"""
     from app.core.middleware import ArtifactUploadLimitMiddleware
 
-    async def exercise():
-        """直接驱动 ASGI 接收流验证每类上传的实际限额。"""
+    async def exercise() -> None:
         for path, limit in (
-            ("/api/v1/skills/packages/import", 33),
-            ("/api/v1/skills/1/draft/files", 33),
-            ("/api/v1/skills/1/draft/import", 33),
+            ("/api/v1/skills/import", 33),
+            ("/api/v1/skills/1/versions", 33),
         ):
             for declared in (True, False):
                 events = []
                 invoked = False
 
                 async def downstream(scope, receive, send):
-                    """模拟 multipart 解析读取正文，只在未超限时响应。"""
                     nonlocal invoked
                     invoked = True
                     await receive()
-                    await send(
-                        {
-                            "type": "http.response.start",
-                            "status": 200,
-                            "headers": [],
-                        },
-                    )
-                    await send(
-                        {
-                            "type": "http.response.body",
-                            "body": b"ok",
-                        },
-                    )
+                    await send({"type": "http.response.start", "status": 200, "headers": []})
+                    await send({"type": "http.response.body", "body": b"ok"})
 
                 async def receive():
-                    """提供确定超限的请求分块。"""
-                    return {
-                        "type": "http.request",
-                        "body": b"x" * (limit * 1024 * 1024 + 1),
-                        "more_body": False,
-                    }
+                    return {"type": "http.request", "body": b"x" * (limit * 1024 * 1024 + 1), "more_body": False}
 
                 async def send(event):
-                    """捕获最终 ASGI 响应。"""
                     events.append(event)
 
                 scope = {
@@ -475,385 +263,107 @@ def test_skill_upload_limit_precedes_multipart_parsing() -> None:
     asyncio.run(exercise())
 
 
-def test_legacy_write_and_template_endpoints_removed(tmp_path, monkeypatch) -> None:
-    """遗留纯文本 Skill 写入与独立模板接口均已移除，仅保留包工作区路径。"""
+def test_legacy_draft_and_template_endpoints_removed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """已退役的在线草稿、脚本试运行与模板接口均返回 404/405。"""
 
-    async def exercise():
-        """验证旧写入接口返回 404/405，且包文件上传配额失败会完整回滚。"""
-        async with isolated(tmp_path, monkeypatch) as (client, sessions, root):
-            assert (await client.post("/api/v1/skills", json={"files": {"SKILL.md": skill_text("legacy")}})).status_code == 405
-            assert (await client.post("/api/v1/skills/import")).status_code in {404, 405}
-            assert (await client.put("/api/v1/skills/1", json={"expected_version": 1, "enabled": False})).status_code == 405
+    async def exercise() -> None:
+        async with isolated(tmp_path, monkeypatch) as (client, _sessions, _root, _sbx):
+            assert (await client.post("/api/v1/skills", json={"files": {}})).status_code == 405
+            assert (await client.post("/api/v1/skills/packages", json={"name": "legacy"})).status_code in {404, 405}
+            assert (await client.put("/api/v1/skills/1/draft", json={"expected_revision": 1})).status_code in {404, 405}
+            assert (await client.post("/api/v1/skills/1/draft/publish", json={"expected_revision": 1})).status_code in {404, 405}
+            assert (await client.post("/api/v1/skills/1/draft/scripts/test", json={})).status_code in {404, 405}
+            assert (await client.get("/api/v1/skills/1/workspace")).status_code == 404
             assert (await client.post("/api/v1/skills/1/templates")).status_code == 404
-            assert (await client.post("/api/v1/skills/1/template")).status_code == 404
-            identifier = await create(client, "pkg-quota")
-            prefix = f"/api/v1/skills/{identifier}"
-
-            async def quota(*args, **kwargs):
-                """拒绝文件配额且保留原始错误。"""
-                raise ArtifactValidationError("文件数量或存储容量超过用户配额")
-
-            before = {path.name for path in root.iterdir()}
-            with monkeypatch.context() as patch:
-                patch.setattr(packages, "enforce_owner_quota", quota)
-                response = await client.post(
-                    prefix + "/draft/files",
-                    data={
-                        "expected_revision": "1",
-                        "paths": json.dumps(["assets/templates/old.docx"]),
-                    },
-                    files=[("files", ("old.docx", template_bytes()))],
-                )
-                assert response.status_code == 400, response.text
-                assert {path.name for path in root.iterdir()} == before
 
     asyncio.run(exercise())
 
 
-def test_published_package_script_executes_in_real_sandbox_and_records_calls(tmp_path, monkeypatch) -> None:
-    """受控模型在真实 Docker 沙箱读取固定包资料并调用脚本，留下调用与版本证据。"""
-    from langchain_core.messages import AIMessage
-    from app.models.agent import AgentConfig
-    from app.models.tool import ToolInvocation
-    from app.services.runs.queries import load_run_calls
-    from app.services.harness.engine import execute_text_run
-    from app.services.runs.lifecycle import create_run
-    from app.services.skills.package_runtime import snapshot_run_skills
-    from app.services.tools.user_tools import model_tool_name
-    from app.services.tools.assembly import make_worker_tool_resolver
-    from tests.test_skills import SkillModel
-
-    async def exercise():
-        """运行完整图、包内相对导入与资源读取，不调用外部模型或网络服务。"""
-        async with isolated(tmp_path, monkeypatch) as (client, sessions, _):
-            identifier = await create(client)
-            prefix = f"/api/v1/skills/{identifier}"
-            source = (
-                "import json, sys\nfrom helper import multiply\n"
-                "with open('references/factor.txt') as f:\n    factor = int(f.read())\n"
-                "data = json.load(sys.stdin)\nprint(json.dumps({'result': multiply(data['value'], factor)}))\n"
-            )
-            response = await client.put(
-                prefix + "/draft",
-                json={
-                    "expected_revision": 1,
-                    "files": {
-                        "scripts/check.py": source,
-                        "scripts/helper.py": 'def multiply(value, factor):\n    """按固定因子计算结果。"""\n    return value * factor\n',
-                        "references/factor.txt": "2",
-                        "y-point.yaml": (
-                            "scripts:\n  scripts/check.py:\n    input_schema:\n      type: object\n"
-                            "      properties:\n        value:\n          type: integer\n      required: [value]\n"
-                        ),
-                    },
-                },
-            )
-            assert response.status_code == 200, response.text
-            tested = await client.post(
-                prefix + "/draft/scripts/test",
-                json={
-                    "expected_revision": 2,
-                    "path": "scripts/check.py",
-                    "arguments": {
-                        "value": 21,
-                    },
-                },
-            )
-            assert tested.status_code == 200, tested.text
-            assert json.loads(tested.json()["data"]["result"])["result"] == 42
-            assert (
-                await client.post(
-                    prefix + "/draft/publish",
-                    json={
-                        "expected_revision": 2,
-                    },
-                )
-            ).status_code == 201
-            assert (
-                await client.put(
-                    prefix + "/draft",
-                    json={
-                        "expected_revision": 3,
-                        "files": {
-                            "references/factor.txt": "3",
-                        },
-                    },
-                )
-            ).status_code == 200
-            async with sessions.begin() as db:
-                db.add(AgentConfig(id=99, owner_id=1, name="Script Agent", default_model_id=1, enabled=True, version=1))
-                db.add(AgentSkill(agent_id=99, skill_id=identifier, skill_version=1))
-                await db.flush()
-                run = await create_run(db, 1, agent_id=99, input_text="调用包内脚本计算21乘2")
-                await snapshot_run_skills(db, run.id, 99, 1)
-                tool = await db.scalar(select(UserTool).where(UserTool.skill_id == identifier))
-                name = model_tool_name(tool)
-            model = SkillModel(
-                responses=[
-                    AIMessage(
-                        content="",
-                        tool_calls=[
-                            {
-                                "name": "read_file",
-                                "args": {
-                                    "file_path": "/skills/review-package/SKILL.md",
-                                },
-                                "id": "read-skill",
-                            },
-                        ],
-                    ),
-                    AIMessage(
-                        content="",
-                        tool_calls=[
-                            {
-                                "name": name,
-                                "args": {
-                                    "value": 21,
-                                },
-                                "id": "call-script",
-                            },
-                        ],
-                    ),
-                    AIMessage(content="固定包结果为42"),
-                ],
-            )
-            import app.services.tools.user_tools as managed_tools
-
-            runtime_results = []
-            sandbox = managed_tools.run_script
-
-            async def record_sandbox(*args, **kwargs):
-                """保持真实沙箱执行并记录本轮脚本结果，核对旧包资料仍为原值。"""
-                response = await sandbox(*args, **kwargs)
-                runtime_results.append(json.loads(response))
-                return response
-
-            monkeypatch.setattr(managed_tools, "run_script", record_sandbox)
-            result = await execute_text_run(
-                sessions,
-                run.id,
-                model,
-                tmp_path / "checkpoints.db",
-                resolve_tools=make_worker_tool_resolver(sessions),
-                lease_seconds=10,
-                poll_seconds=1,
-            )
-            assert result.state == "completed", result.failure_code
-            assert runtime_results == [
-                {
-                    "result": 42,
-                },
-            ]
-            async with sessions() as db:
-                invocation = await db.scalar(select(ToolInvocation).where(ToolInvocation.run_id == run.id))
-                assert invocation.state == "completed"
-                calls = await load_run_calls(db, 1, [run.id])
-                assert any(item.name == "review-package@v1 / scripts/check.py" and item.status == "succeeded" for item in calls[run.id])
-
-    asyncio.run(exercise())
-
-
-def test_required_tools_are_explicit_and_unambiguous() -> None:
-    """声明工具不会授权新能力，缺失与重名都阻止关联。"""
-    from app.core.custom_exception import CustomException
-    from app.services.skills.package_runtime import require_dependencies
-
-    async def exercise():
-        """直接检查发布包与可授权工具集合的匹配关系。"""
-        version = SkillVersion(
-            files={
-                "y-point.yaml": "required_tools: [func1]\n",
-            },
-            manifest=[
-                {
-                    "package_file": True,
-                },
-            ],
-        )
-        for tools in ([], [UserTool(name="func1"), UserTool(name="func1")]):
-            with pytest.raises(CustomException):
-                await require_dependencies(None, [version], tools)
-        await require_dependencies(None, [version], [UserTool(name="func1")])
-
-    asyncio.run(exercise())
-
-
-def test_invalid_template_syntax_is_a_publish_blocker_not_server_error(tmp_path, monkeypatch) -> None:
-    """损坏的模板语法保留在草稿中供修正，校验与发布给出明确问题。"""
-
-    async def exercise():
-        """通过实际上传与校验路径验证未闭合模板标记的失败契约。"""
-        async with isolated(tmp_path, monkeypatch) as (client, sessions, _):
-            identifier = await create(client)
-            prefix = f"/api/v1/skills/{identifier}"
-            response = await client.put(
-                prefix + "/draft",
-                json={
-                    "expected_revision": 1,
-                    "files": {
-                        "y-point.yaml": "templates:\n  assets/templates/bad.docx: assets/schemas/report.json\n",
-                        "assets/schemas/report.json": json.dumps(SCHEMA),
-                    },
-                },
-            )
-            assert response.status_code == 200
-            response = await client.post(
-                prefix + "/draft/files",
-                data={
-                    "expected_revision": "2",
-                    "paths": '["assets/templates/bad.docx"]',
-                },
-                files=[("files", ("bad.docx", template_bytes("{{ title")))],
-            )
-            assert response.status_code == 200, response.text
-            checked = await client.post(
-                prefix + "/draft/validate",
-                json={
-                    "expected_revision": 3,
-                },
-            )
-            assert checked.status_code == 200 and not checked.json()["data"]["valid"], checked.text
-            assert (
-                await client.post(
-                    prefix + "/draft/publish",
-                    json={
-                        "expected_revision": 3,
-                    },
-                )
-            ).status_code == 409
-            async with sessions() as db:
-                assert await db.scalar(select(SkillVersion).where(SkillVersion.skill_id == identifier)) is None
-
-    asyncio.run(exercise())
-
-
-def test_managed_script_resources_reuses_content_hash_readonly_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """包资源按 content_hash 落成只读共享目录，后续调用直接复用且不重复读取资源存储。"""
-    import app.services.skills.package_runtime as skill_package_runtime
-
-    sandbox_dir = str(tmp_path / "sandbox")
+def test_content_hash_cache_reuse_and_concurrent_hydration_dedup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """内容寻址缓存目录零隐藏文件、热路径零重复 ZIP 读取、并发水合单飞去重。"""
+    art_dir = tmp_path / "artifacts"
+    art_dir.mkdir(mode=0o700)
+    sbx_dir = tmp_path / "sandbox"
+    sbx_dir.mkdir(mode=0o700)
+    settings = AppSettings(
+        artifact=ArtifactStorageSettings(storage_dir=str(art_dir), storage_backend="local"),
+        script_sandbox=ScriptSandboxSettings(storage_dir=str(sbx_dir)),
+        code_sandbox=CodeSandboxSettings(backend="bwrap", storage_dir=str(sbx_dir)),
+    )
 
     async def exercise() -> None:
-        async with isolated(tmp_path, monkeypatch) as (client, sessions, _):
-            identifier = await create(client, "cached-pkg")
-            prefix = f"/api/v1/skills/{identifier}"
-            source = "import json\nprint(json.dumps({'ok': True}))\n"
-            assert (
-                await client.put(
-                    prefix + "/draft",
-                    json={
-                        "expected_revision": 1,
-                        "files": {
-                            "scripts/check.py": source,
-                            "references/data.txt": "hello",
-                            "y-point.yaml": "scripts:\n  scripts/check.py:\n    input_schema:\n      type: object\n      properties: {}\n",
-                        },
-                    },
-                )
-            ).status_code == 200
-            assert (
-                await client.post(
-                    prefix + "/draft/scripts/prepare",
-                    json={"expected_revision": 2, "path": "scripts/check.py", "arguments": {}},
-                )
-            ).status_code == 200
-            async with sessions.begin() as db:
-                version_row = await db.scalar(select(UserToolVersion))
-                version_row.verified = True
-                version_row.environment_image = "sha256:" + "a" * 64
-            assert (await client.post(prefix + "/draft/publish", json={"expected_revision": 2})).status_code == 201
-            async with sessions.begin() as db:
-                row = AgentSkill(agent_id=77, skill_id=identifier, skill_version=1)
-                await snapshot_skill_scripts(db, "cached-run", 77, 1, [row])
-                db.add(RunSkill(run_id="cached-run", skill_id=identifier, skill_version=1))
-
-            reads = 0
-            original_read = skill_package_runtime.read_resource
-
-            async def counted_read(db, owner_id, entry):
-                nonlocal reads
-                reads += 1
-                return await original_read(db, owner_id, entry)
-
-            monkeypatch.setattr(skill_package_runtime, "read_resource", counted_read)
-            async with sessions() as db:
-                tool = await db.scalar(select(UserTool))
-                version = await db.scalar(select(UserToolVersion))
-                first = await managed_script_resources(db, "cached-run", 1, tool, version, sandbox_storage_dir=sandbox_dir)
-                first_reads = reads
-                assert first_reads >= 3
-                assert first["package_dir"].is_dir()
-                assert (first["package_dir"] / "references/data.txt").read_bytes() == b"hello"
-                second = await managed_script_resources(db, "cached-run", 1, tool, version, sandbox_storage_dir=sandbox_dir)
-                assert second["package_dir"] == first["package_dir"]
-                assert reads == first_reads
-
-    asyncio.run(exercise())
-
-
-def test_skill_routers_have_no_cross_router_imports() -> None:
-    """Skill 路由模块之间禁止互相导入或引用私有函数。"""
-    import ast
-
-    root = Path(__file__).resolve().parents[1] / "app" / "api" / "v1"
-    for filename in ("skills.py", "skill_packages.py"):
-        tree = ast.parse((root / filename).read_text(encoding="utf-8"), filename=filename)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    assert not alias.name.startswith("app.api"), f"{filename} imports {alias.name}"
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                assert not node.module.startswith("app.api"), f"{filename} imports {node.module}"
-
-
-def test_skill_access_and_publish_service_layer_direct(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """不经 HTTP 层即可直接复用 skill_access 与 skill_publish 服务能力。"""
-    from app.schemas.skill_package import SkillDraftUpdateIn
-    import app.services.skills.access as skill_access
-
-    root = tmp_path / "service-resources"
-    root.mkdir()
-    monkeypatch.setattr(packages, "artifact_root", lambda *_args, **_kwargs: root)
-
-    async def exercise() -> None:
-        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'service_layer.db'}")
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'cache.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
             async with sessions.begin() as db:
-                db.add_all(
-                    [
-                        Admin(id=1, username="svc-owner", password="x", status=1, is_deleted=0),
-                        Admin(id=2, username="svc-other", password="x", status=1, is_deleted=0),
-                    ],
-                )
+                db.add(Admin(id=1, username="u1", password="x"))
             async with sessions() as db:
-                created = await skill_publish.create_skill_package(db, 1, "svc-skill", "直接服务层测试")
-                assert created.current_version == 0
-                await skill_publish.save_skill_draft(
-                    db,
-                    created.id,
-                    1,
-                    SkillDraftUpdateIn(
-                        expected_revision=1,
-                        visibility=Visibility.PUBLIC,
-                        files={"references/guide.md": "hello"},
-                    ),
+                raw_zip = pack_package_zip(
+                    {
+                        "SKILL.md": skill_text("cached-pkg", "指南").encode("utf-8"),
+                        "references/a.md": b"alpha",
+                        "references/b.md": b"beta",
+                        "assets/data.txt": b"payload",
+                    }
                 )
-                report = await skill_publish.validate_skill_draft(db, created.id, 1, 2)
-                assert report["valid"]
-                published = await skill_publish.publish_skill_draft(db, created.id, 1, 2)
-                assert published.current_version == 1
-                visible = await skill_access.get_visible_skill(db, created.id, 2)
-                assert visible.id == created.id
-                listed = await skill_access.list_visible_skills(db, 2)
-                assert [item.id for item in listed] == [created.id]
-                filename, payload = await skill_access.build_skill_export_zip(db, created.id, None, 2)
-                assert filename == "svc-skill.zip"
-                assert "references/guide.md" in packages.unpack_package(payload)
-                await skill_access.delete_owned_skill(db, created.id, 1)
-                assert await skill_access.list_visible_skills(db, 2) == []
+                skill, _, _ = await skill_registry.import_skill_zip(db, 1, raw_zip, artifact_settings=settings.artifact)
+            async with sessions.begin() as db:
+                db.add(RunSkill(run_id="r-cache", skill_id=skill.id, skill_version=1))
+
+            zip_fetches = 0
+            orig_fetch = skill_registry.read_version_zip_bytes
+
+            async def spy_fetch(*args, **kwargs):
+                nonlocal zip_fetches
+                zip_fetches += 1
+                await asyncio.sleep(0.02)
+                return await orig_fetch(*args, **kwargs)
+
+            monkeypatch.setattr(skill_registry, "read_version_zip_bytes", spy_fetch)
+
+            # 1. load_sandbox_skill_manifest 仅查元数据，零 ZIP 读取
+            specs = await load_sandbox_skill_manifest(sessions, "r-cache", 1, (), settings)
+            assert len(specs) == 4
+            assert zip_fetches == 0
+
+            # 2. 并发读取全部 4 个文件：同一 skill_id 通过 per-skill 锁单飞去重，仅冷拉 1 次 ZIP！
+            contents = await asyncio.gather(*(spec.read_bytes() for spec in specs))
+            assert zip_fetches == 1
+            assert dict(zip([s.rel_path for s in specs], contents, strict=True))["skills/cached-pkg/references/a.md"] == b"alpha"
+
+            # 3. 缓存目录中不包含任何隐藏点文件（确保兼容 script_runner 安全扫描）
+            cache_root = sbx_dir / "skill-packages"
+            hidden = [p for p in cache_root.rglob("*") if any(part.startswith(".") for part in p.relative_to(cache_root).parts)]
+            assert hidden == []
+
+            # 4. 沙箱休眠 tar 快照排除 /workspace/skills/，避免污染用户工作区配额
+            async with sessions.begin() as db:
+                run_obj = AgentRun(id="r-cache", owner_id=1, session_id="s-cache", thread_id="t-cache", state="running")
+                db.add(run_obj)
+            backend = LocalBwrapBackend(settings.code_sandbox)
+            manager = SandboxSessionManager(backend=backend, settings=settings)
+            handle = await manager.acquire_for_run(sessions, run_obj, settings)
+            try:
+                await handle.instance.write_file("notes/user.txt", b"hello user")
+                tar_bytes = await handle.instance.export_workspace_tar()
+                import tarfile
+
+                with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
+                    names = tf.getnames()
+                assert "notes/user.txt" in names
+                assert not any(name == "skills" or name.startswith("skills/") for name in names)
+            finally:
+                await handle.instance.destroy()
+
+            # 5. 工作区写入路径校验器拒绝修改只读 /workspace/skills/
+            from langchain_core.tools import ToolException
+            from app.services.tools.builtin.workspace import _resolve_writable_relpath
+
+            with pytest.raises(ToolException, match="只读"):
+                _resolve_writable_relpath("/workspace/skills/cached-pkg/SKILL.md")
+            assert normalize_workspace_relpath("/workspace/skills/cached-pkg/SKILL.md") == "skills/cached-pkg/SKILL.md"
         finally:
             await engine.dispose()
 

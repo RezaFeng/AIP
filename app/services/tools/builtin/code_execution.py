@@ -89,7 +89,9 @@ async def run_sandbox_execution(
         raise ToolException(str(exc)) from None
     after_files = {item.path: (item.byte_size, item.mtime_ns) for item in await handle.instance.list_files()}
     workspace_changed_files = sorted(
-        rel_path for rel_path, sig in after_files.items() if before_files.get(rel_path) != sig
+        rel_path
+        for rel_path, sig in after_files.items()
+        if before_files.get(rel_path) != sig and rel_path != "skills" and not rel_path.startswith("skills/")
     )
 
     async with context.sessions() as db:

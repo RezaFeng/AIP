@@ -7,17 +7,13 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.custom_exception import CustomException
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.main import app
 from app.models.auth import Admin
 from app.models.base import Base
-from app.models.skill import SkillVersion
 from app.models.tool import UserTool, UserToolVersion
 from app.schemas.tool import ToolCreateIn, ToolUpdateIn
-from app.services.skills.package_runtime import require_dependencies
-from app.services.tools.user_tools import model_tool_name
 
 
 def test_tool_display_name_accepts_human_readable_names() -> None:
@@ -144,27 +140,5 @@ def test_tool_display_name_api_and_stable_model_identity(tmp_path) -> None:
         finally:
             app.dependency_overrides.clear()
             await engine.dispose()
-
-    asyncio.run(exercise())
-
-
-def test_skill_dependencies_use_stable_calling_identity(monkeypatch) -> None:
-    definition = UserTool(id=1, owner_id=1, name="tool_abc", display_name="天气查询")
-    required = model_tool_name(definition)
-    monkeypatch.setattr(
-        "app.services.skills.package_runtime.execution_config",
-        lambda files: {"required_tools": [required]},
-    )
-    version = SkillVersion(files={}, manifest=[{"package_file": True}])
-
-    async def exercise() -> None:
-        await require_dependencies(None, [version], [definition])
-        definition.display_name = "天气查询 新版"
-        await require_dependencies(None, [version], [definition])
-        with pytest.raises(CustomException):
-            await require_dependencies(None, [version], [])
-        colliding = UserTool(id=2, owner_id=2, name=required)
-        with pytest.raises(CustomException):
-            await require_dependencies(None, [version], [definition, colliding])
 
     asyncio.run(exercise())

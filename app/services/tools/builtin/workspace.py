@@ -40,6 +40,7 @@ MAX_GLOB_RESULTS_LIMIT = 500
 EDIT_PREVIEW_CONTEXT_LINES = 3
 MAX_WORKSPACE_EDIT_ITEMS = 50
 READONLY_INPUT_ERROR = "/input 为只读外部输入目录，请将生成或修改后的文件写入 /workspace"
+READONLY_SKILLS_ERROR = "/workspace/skills 为只读技能包目录，请将生成或修改后的文件写入 /workspace 其他路径"
 NO_VISION_ERROR = "当前模型不支持视觉图片直接查看，请改用 execute_python（如 Pillow）检查图片尺寸或像素属性"
 _LINE_PREFIX_RE = re.compile(r"^\s*\d+\t")
 _IMAGE_MIME_BY_SUFFIX: dict[str, str] = {
@@ -68,9 +69,12 @@ def _resolve_writable_relpath(raw_path: str) -> str:
     if _is_input_path(raw_path):
         raise ToolException(READONLY_INPUT_ERROR)
     try:
-        return normalize_workspace_relpath(raw_path)
+        rel = normalize_workspace_relpath(raw_path)
     except ValueError as exc:
         raise ToolException(str(exc)) from None
+    if rel == "skills" or rel.startswith("skills/"):
+        raise ToolException(READONLY_SKILLS_ERROR)
+    return rel
 
 
 def _resolve_readable_target(raw_path: str, *, allow_root: bool) -> tuple[Literal["workspace", "input"], str]:

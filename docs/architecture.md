@@ -16,7 +16,7 @@ Agent 会话通过 AG-UI 提交。工作区的自动匹配、指定 Agent 与多
 | Agent 与对话 | Agent 配置版本、模型思考偏好、可空输出额度和运行快照；多会话隔离、多轮检查点续聊、会话内模型切换、指定用户共享与撤权；长会话摘要、窗口预算和原文分页回读。 |
 | 工作区协作 | 同一线程可以切换对话模式。派发前复核可用成员，按轮持久化分工、成员 Run 和来源。后续成员可获得已授权的前序交付。汇总引用可定位到来源 Run。 |
 | Workflow | 草稿版本用于并发比较。发布版固定步骤顺序、Agent ID 与指令。执行创建工作区线程与顺序依赖，沿用 Run 的预算、授权、审批和交付机制。 |
-| Skill | 标准 `SKILL.md` 文件包工作区，支持草稿/校验/发布、`references/` / `scripts/` / `assets/`、完整 ZIP、受管脚本沙箱及 Agent/Run 版本固定；已挂载技能静态资产自动同步至沙箱 `/workspace/skills/<skill_name>/`，并通过统一 `load_skill` / `search_skills` 按需渐进加载。 |
+| Skill | 标准 `SKILL.md` 不可变包仓库（单规范 ZIP 存储 + 内容寻址只读缓存，支持版本发布、O(1) 回滚、文件只读浏览与导出）；严格三层渐进披露：L1 零文件 I/O 目录索引、L2 `load_skill` / `search_skills` 按需加载与抗遮蔽保护、L3 沙箱 `/workspace/skills/<skill_name>/` 懒差量只读水合与 `run_skill_script` 断网执行。 |
 | Tool | 私有或公开的 Python/Bash 脚本及远端 MCP 工具。MCP 统一采用 Streamable HTTP（标准 `httpx.AsyncClient` + 官方 `streamable_http_client`，支持公网与企业内网端点）。Agent 通过 `mcp_connections` 直接绑定连接，Run 调用时复核授权并记录脱敏状态。 |
 | Tool 治理 | MCP 凭据轮换、清除与撤销；发现数量与大结果留存预算；跨进程调用与依赖准备名额；写操作单次审批及结果不明禁止重放；资源核对和存储预算。 |
 | Run 执行 | 数据库队列、幂等提交、租约与心跳、取消/超时/失败终态、审批基础协议、单次模型/工具时限及图步数预算；模型响应前连接失败有限重试、上下文与输出截断分类、工具并发排队和参数同轮纠正；worker 故障后按条件恢复已完成的无工具运行。 |
@@ -24,7 +24,7 @@ Agent 会话通过 AG-UI 提交。工作区的自动匹配、指定 Agent 与多
 | 观测与统计 | 概览提供本人 Agent、共享 Agent 和选定会话统计。执行历史提供会话 Run 和管理员平台视图。Execution Trace 关联状态、事件时间线、调用、审批、输入输出、文件及工作区成员；逐次模型记录可检查已报告用量、首数据和脱敏失败分类。 |
 | 实时与恢复 | 持久化事件、SSE、快照和游标补发；失败、超时或取消后保留已公开的未完成正文；审计可证明安全的只读调用及无产物失败报告支持继续对话；助手消息关联产物，上传附件保留在用户消息中。 |
 
-核心业务闭环：用户通过 `POST /api/v1/agents/{agent_id}/ag-ui` 携带 `forwardedProps.expected_session_version` 仅提交新用户消息；省略版本或传 `null` 时须提交完整公开历史及新用户消息。业务事务保存输入、排队状态和首个事件，Worker 领取后按模型配置执行并持续写入事件。完成时最终消息、运行内生成文件与交付屏障同事务提交，协议投影再输出成功终态；工作台通过标准 POST 流展示过程，并从 `/ag-ui/threads/{session_id}` 同步公开历史及交付信息。失败历史保留最后模型片段为未完成正文；下一轮在安全条件满足时从已确认检查点或干净起点继续。上传文件正文留在私有存储，访问时重新校验所有权和有效期；Skill 文本包另存于业务数据库。
+核心业务闭环：用户通过 `POST /api/v1/agents/{agent_id}/ag-ui` 携带 `forwardedProps.expected_session_version` 仅提交新用户消息；省略版本或传 `null` 时须提交完整公开历史及新用户消息。业务事务保存输入、排队状态和首个事件，Worker 领取后按模型配置执行并持续写入事件。完成时最终消息、运行内生成文件与交付屏障同事务提交，协议投影再输出成功终态；工作台通过标准 POST 流展示过程，并从 `/ag-ui/threads/{session_id}` 同步公开历史及交付信息。失败历史保留最后模型片段为未完成正文；下一轮在安全条件满足时从已确认检查点或干净起点继续。上传文件正文与不可变 Skill ZIP 均留在私有存储，访问时重新校验所有权、可见性与有效期。
 
 当前使用说明见[文档总览](README.md)，Agent Harness 与多 Agent 编排规范见[Agent Harness 与多 Agent 运行时规范](agent-harness-spec-261209.md)。
 
@@ -47,7 +47,7 @@ Agent 会话通过 AG-UI 提交。工作区的自动匹配、指定 Agent 与多
 | `app/services/artifacts/`（`store.py`、`message_attachments.py`、`attachment_text.py` 等） | 私有文件存储、消息附件引用、常见文件文本提取和清理。 |
 | `app/services/sandbox/`（`contract.py`、`sessions.py`、`opensandbox.py`、`bwrap.py`、`grep_kernel.py`、`script_runner.py`、`resources.py`） | 基础沙箱基础设施域（仅依赖 `artifacts`，对上层业务域零依赖）：经 `contract.py` 与 `grep_kernel.py` 统一抽象 `OpenSandboxBackend` / `LocalBwrapBackend` 双模隔离驱动（仅本域内可见），托管会话级有状态沙箱租约与休眠状态机（`sessions.py`）、无状态脚本运行器（`script_runner.py`）及资源限额清理（`resources.py`）。 |
 | `app/services/tools/`（`registry.py`、`assembly.py`、`execution.py`、`call_runner.py`、`approval.py`、`tool_search.py`、`user_tools.py`）、`tools/builtin/` | 统一 `ToolContext`（强类型单一注入 `SandboxSessionManager`）/ `ToolSource` / `ToolSpec` / `ToolCatalogEntry` 元数据契约与动态目录（`registry.py`）、单遍装配（`assembly.py`）、内存态延迟工具检索（`tool_search.py`）、用户脚本工具校验/CRUD 与 `ScriptToolSource`（`user_tools.py`）、单调用治理管线、异常归类与并发租约（`call_runner.py`、`execution.py`）与审批处理器（`approval.py`）；`tools/builtin/` 就近托管内置工具源（任务清单、提问、会话产物、`/workspace` 与只读 `/input` 统一读写/`glob`/`grep`/视觉看图/原子批量编辑/`delete_workspace_file`/`move_workspace_file`、代码与 Bash 执行、工具结果分页回读）。 |
-| `app/services/skills/`（`service.py`、`access.py`、`packages.py`、`publish.py`、`package_runtime.py`、`tool_sources.py`） | Skill 发布包管理与运行时；`tool_sources.py` 声明并向 `tools` 注册 `SkillToolSource`、`SkillScriptRunnerToolSource` 及技能上下文/资产水合钩子。 |
+| `app/services/skills/`（`package.py`、`registry.py`、`bindings.py`、`tool_source.py`） | 4 文件深度封装的不可变 Skill 包域（`app/models/skill.py` 私有归属，单向插件式接入 `tools`、`sandbox`、`artifacts`）：`package.py` 为零数据库纯解析与原子本地缓存叶子；`registry.py` 负责单规范 ZIP 导入发布、O(1) 版本回滚、多词检索与只读文件读取；`bindings.py` 承担 Agent 绑定、Run 快照、动态激活固定、实时授权及懒加载沙箱资产清单；`tool_source.py` 注册 `SkillToolSource`（L1 提示片段、`search_skills`、`load_skill`）、`SkillScriptRunnerToolSource`（`run_skill_script`）与跨域授权/水合钩子。 |
 | `app/services/mcp/`（`client.py`、`policy.py`、`connections.py`、`bindings.py`、`tool_source.py`） | 5 文件深度封装的远端 MCP 域（`app/models/mcp.py` 私有归属，单向插件式接入 `tools`）：`client.py` 为纯协议传输与 `McpSessionPool`（零数据库依赖，无状态并发/有状态串行复用）；`policy.py` 统一连接有效性、共享权限、审批策略与受影响 Run 取消；`connections.py` 承载连接 CRUD、非阻塞 `/discover` 与 `/sync`、共享与目录；`bindings.py` 负责 Agent 绑定、Run 快照与工作区授权摘要；`tool_source.py` 注册 `McpToolSource`、审批/快照钩子及主流解包 `CallToolResult` 交付（含视觉图片多模态与超大结果 `.json` 落盘）。 |
 | `ypoint_cli` | `yp` 命令实现；开发启动、部署初始化、Compose 转发与部署检查。入口与参数见[统一 CLI](cli.md)。 |
 | `app/core/enums/` | 跨模块业务类型、状态、角色、可见性和策略的按领域分文件枚举（`common`、`artifact`、`mcp`、`model`、`run`、`skill`、`tool`、`workspace`）。 |

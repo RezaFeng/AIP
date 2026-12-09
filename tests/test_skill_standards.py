@@ -1,40 +1,47 @@
 # -*- coding: utf-8 -*-
-"""验证 Anthropic SKILL.md 标准兼容、社区脚本直接沙箱执行与 allowed-tools 交集约束。"""
+"""验证开放 Agent Skills SKILL.md 标准兼容、单规范 ZIP 往返、包内脚本执行与全场景 allowed-tools 交集约束。"""
 
 import asyncio
 import io
 import json
 import zipfile
 from pathlib import Path
+from uuid import NAMESPACE_URL, uuid5
 
 import httpx
 import pytest
 from langchain_core.messages import AIMessage, ToolMessage
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.core.config import get_config
+from app.core.enums.artifact import ArtifactOrigin
 from app.core.enums.common import UserRole, Visibility
 from app.core.enums.model import ModelCapability, ProviderKind
+from app.core.enums.run import RunEventType
 from app.core.enums.tool import ScriptLanguage, ToolEffect, ToolKind
 from app.core.password import hash_password
 from app.core.security import get_current_admin
+from app.core.settings import AppSettings, ArtifactStorageSettings, ScriptSandboxSettings
 from app.db.session import get_db_session
 from app.main import app
-from app.models.auth import Admin
 from app.models.agent import AgentConfig
+from app.models.artifact import Artifact
+from app.models.auth import Admin
 from app.models.base import Base
-from app.models.provider import ModelCatalog
-from app.models.provider import ProviderConnection
+from app.models.provider import ModelCatalog, ProviderConnection
+from app.models.run import AgentRunEvent
 from app.models.skill import AgentSkill, Skill
 from app.models.tool import AgentTool, UserTool, UserToolVersion
-import app.services.skills.packages as packages
 from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import create_run
-from app.services.skills.package_runtime import snapshot_run_skills
-from app.services.skills.service import parse_skill_frontmatter
-from app.services.tools.user_tools import snapshot_run_tools
-from app.services.skills.tool_sources import SkillScriptRunnerToolSource
+from app.services.skills.bindings import resolve_run_skill, snapshot_run_skills
+from app.services.skills.package import parse_skill_frontmatter, unpack_package_zip
+import app.services.skills.tool_source as skill_tool_source
+from app.services.skills.tool_source import SkillScriptRunnerToolSource
 from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.tools.registry import ToolSourceContext
+from app.services.tools.user_tools import snapshot_run_tools
 from tests.test_skills import SkillModel
 
 
@@ -48,7 +55,7 @@ def _build_zip(entries: dict[str, bytes | str], root_dir: str = "") -> bytes:
 
 
 def test_parse_skill_frontmatter_allowed_tools_variants() -> None:
-    """支持标准 SKILL.md 的空格/逗号分隔与列表格式 allowed-tools，并保留扩展元数据。"""
+    """支持标准 SKILL.md 的空格/逗号分隔与列表格式 allowed-tools，剥离正文并拒绝 YAML 锚点。"""
     space_md = (
         "---\n"
         "name: pdf-helper\n"
@@ -58,13 +65,14 @@ def test_parse_skill_frontmatter_allowed_tools_variants() -> None:
         "allowed-tools: tool_a tool_b, tool_a\n"
         "metadata:\n"
         "  author: community\n"
-        "---\n\n# Steps\n"
+        "---\n\n# Steps\nUse carefully.\n"
     )
     parsed = parse_skill_frontmatter(space_md)
     assert parsed.name == "pdf-helper"
     assert parsed.description == "处理 PDF 资料"
     assert parsed.allowed_tools == ("tool_a", "tool_b")
     assert parsed.extra_metadata["license"] == "MIT"
+    assert parsed.body == "# Steps\nUse carefully.\n"
 
     list_md = "---\nname: pdf-helper\ndescription: 处理 PDF\nallowed-tools:\n  - tool_x\n  - tool_y\n---\n\nbody\n"
     assert parse_skill_frontmatter(list_md).allowed_tools == ("tool_x", "tool_y")
@@ -73,12 +81,18 @@ def test_parse_skill_frontmatter_allowed_tools_variants() -> None:
     with pytest.raises(ValueError, match="allowed-tools"):
         parse_skill_frontmatter(bad_md)
 
+    anchor_md = "---\nname: &n pdf-helper\ndescription: *n\n---\nbody\n"
+    with pytest.raises(ValueError, match="锚点"):
+        parse_skill_frontmatter(anchor_md)
 
-def test_standard_anthropic_skill_roundtrip_without_ypoint_yaml(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """无 y-point.yaml 的标准社区 Skill 可直接导入、校验、发布与字节无损往返导出。"""
+
+def test_standard_anthropic_skill_roundtrip_single_zip_artifact(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """无 y-point.yaml 的标准社区 Skill 可直接导入发布、单 ZIP 落库与字节无损往返导出。"""
     root = tmp_path / "artifacts"
-    root.mkdir()
-    monkeypatch.setattr(packages, "artifact_root", lambda *_args, **_kwargs: root)
+    root.mkdir(mode=0o700)
+    cfg = get_config()
+    monkeypatch.setattr(cfg, "ARTIFACT_STORAGE_DIR", str(root))
+    monkeypatch.setattr(cfg, "ARTIFACT_STORAGE_BACKEND", "local")
 
     async def exercise() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'std.db'}")
@@ -106,7 +120,7 @@ def test_standard_anthropic_skill_roundtrip_without_ypoint_yaml(tmp_path: Path, 
                         "name: community-pdf\n"
                         "description: Summarize PDF files with scripts\n"
                         "license: Apache-2.0\n"
-                        "allowed-tools: read_file tool_alpha\n"
+                        "allowed-tools: execute_python tool_alpha\n"
                         "---\n\n# Usage\nRun scripts/summarize.py\n"
                     ).encode("utf-8"),
                     "scripts/summarize.py": b"import json, sys\nprint(json.dumps({'ok': True}))\n",
@@ -116,30 +130,27 @@ def test_standard_anthropic_skill_roundtrip_without_ypoint_yaml(tmp_path: Path, 
                 raw_zip = _build_zip(original_files, root_dir="community-pdf/")
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                     imported = await client.post(
-                        "/api/v1/skills/packages/import",
+                        "/api/v1/skills/import",
                         files={"file": ("community-pdf.zip", raw_zip, "application/zip")},
                     )
                     assert imported.status_code == 201, imported.text
-                    skill_id = imported.json()["data"]["id"]
-                    checked = await client.post(
-                        f"/api/v1/skills/{skill_id}/draft/validate",
-                        json={"expected_revision": 1},
-                    )
-                    assert checked.status_code == 200, checked.text
-                    report = checked.json()["data"]
-                    assert report["valid"] is True
-                    assert report["errors"] == []
-                    assert report["warnings"] == []
-                    published = await client.post(
-                        f"/api/v1/skills/{skill_id}/draft/publish",
-                        json={"expected_revision": 1},
-                    )
-                    assert published.status_code == 201, published.text
+                    payload = imported.json()["data"]
+                    skill_id = payload["id"]
+                    assert payload["current_version"] == 1
+                    assert payload["warnings"] == []
+
                     exported = await client.get(f"/api/v1/skills/{skill_id}/export")
                     assert exported.status_code == 200
-                    roundtrip = packages.unpack_package(exported.content)
+                    roundtrip = unpack_package_zip(exported.content)
                     assert roundtrip == original_files
                     assert "y-point.yaml" not in roundtrip
+
+                async with sessions() as db:
+                    artifacts = (
+                        await db.scalars(select(Artifact).where(Artifact.source == ArtifactOrigin.SKILL_RESOURCE))
+                    ).all()
+                    # 单规范 ZIP 存储：整个 4 文件包仅生成 1 条 Artifact 记录
+                    assert len(artifacts) == 1
             finally:
                 app.dependency_overrides.pop(get_db_session, None)
                 app.dependency_overrides.pop(get_current_admin, None)
@@ -150,14 +161,19 @@ def test_standard_anthropic_skill_roundtrip_without_ypoint_yaml(tmp_path: Path, 
 
 
 def test_community_skill_script_executes_without_ypoint_yaml_and_enforces_auth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """社区 Skill 的 scripts/ 无需 y-point.yaml 或人工审批即可通过 run_skill_script 在沙箱执行，并实时核对授权。"""
-    from app.core.settings import AppSettings, ScriptSandboxSettings
-
+    """社区 Skill 的 scripts/ 可经 run_skill_script 在只读无网沙箱执行（含动态激活），精确上报阶段并实时撤权。"""
     root = tmp_path / "artifacts"
-    root.mkdir()
-    monkeypatch.setattr(packages, "artifact_root", lambda *_args, **_kwargs: root)
-    sandbox_dir = str(tmp_path / "sandbox")
-    skill_settings = AppSettings(script_sandbox=ScriptSandboxSettings(storage_dir=sandbox_dir))
+    root.mkdir(mode=0o700)
+    sandbox_dir = tmp_path / "sandbox"
+    sandbox_dir.mkdir(mode=0o700)
+    cfg = get_config()
+    monkeypatch.setattr(cfg, "ARTIFACT_STORAGE_DIR", str(root))
+    monkeypatch.setattr(cfg, "ARTIFACT_STORAGE_BACKEND", "local")
+    monkeypatch.setattr(cfg, "SCRIPT_SANDBOX_STORAGE_DIR", str(sandbox_dir))
+    skill_settings = AppSettings(
+        artifact=ArtifactStorageSettings(storage_dir=str(root), storage_backend="local"),
+        script_sandbox=ScriptSandboxSettings(storage_dir=str(sandbox_dir)),
+    )
 
     async def exercise() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'community_exec.db'}")
@@ -169,8 +185,14 @@ def test_community_skill_script_executes_without_ypoint_yaml_and_enforces_auth(t
                 db.add(Admin(id=1, username="u1", password=hash_password("StrongPassword123"), role=UserRole.USER, status=1, is_deleted=0))
                 db.add(
                     ProviderConnection(
-                        id=1, name="p", name_key="p", kind=ProviderKind.OLLAMA,
-                        base_url="http://localhost:11434/v1", creator_id=1, status=1, is_deleted=0,
+                        id=1,
+                        name="p",
+                        name_key="p",
+                        kind=ProviderKind.OLLAMA,
+                        base_url="http://localhost:11434/v1",
+                        creator_id=1,
+                        status=1,
+                        is_deleted=0,
                     )
                 )
                 db.add(
@@ -214,10 +236,9 @@ def test_community_skill_script_executes_without_ypoint_yaml_and_enforces_auth(t
                     root_dir="calc-skill/",
                 )
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-                    imported = await client.post("/api/v1/skills/packages/import", files={"file": ("calc.zip", raw_zip, "application/zip")})
-                    assert imported.status_code == 201
+                    imported = await client.post("/api/v1/skills/import", files={"file": ("calc.zip", raw_zip, "application/zip")})
+                    assert imported.status_code == 201, imported.text
                     skill_id = imported.json()["data"]["id"]
-                    assert (await client.post(f"/api/v1/skills/{skill_id}/draft/publish", json={"expected_revision": 1})).status_code == 201
             finally:
                 app.dependency_overrides.pop(get_db_session, None)
                 app.dependency_overrides.pop(get_current_admin, None)
@@ -247,15 +268,13 @@ def test_community_skill_script_executes_without_ypoint_yaml_and_enforces_auth(t
                 assert (kwargs["package_dir"] / "references/factor.txt").read_text().strip() == "6"
                 return json.dumps({"answer": arguments["x"] * 6})
 
-            import app.services.skills.tool_sources as managed_tools
-
-            monkeypatch.setattr(managed_tools, "run_script", fake_run_script)
+            monkeypatch.setattr(skill_tool_source, "run_script", fake_run_script)
             model = SkillModel(
                 responses=[
                     AIMessage(
                         content="",
                         tool_calls=[
-                            {"name": "read_file", "args": {"file_path": "/skills/calc-skill/SKILL.md"}, "id": "c1"},
+                            {"name": "load_skill", "args": {"skill": "calc-skill"}, "id": "c1"},
                         ],
                     ),
                     AIMessage(
@@ -263,7 +282,7 @@ def test_community_skill_script_executes_without_ypoint_yaml_and_enforces_auth(t
                         tool_calls=[
                             {
                                 "name": "run_skill_script",
-                                "args": {"skill_id": skill_id, "path": "scripts/calc.py", "arguments": {"x": 7}},
+                                "args": {"skill": "calc-skill", "path": "scripts/calc.py", "arguments": {"x": 7}},
                                 "id": "c2",
                             },
                         ],
@@ -279,42 +298,59 @@ def test_community_skill_script_executes_without_ypoint_yaml_and_enforces_auth(t
                 resolve_tools=resolver,
                 lease_seconds=10,
                 poll_seconds=0.2,
+                settings=skill_settings,
             )
             assert finished.state == "completed", finished.failure_code
             assert len(sandbox_calls) == 1
             assert sandbox_calls[0][1] == {"x": 7}
 
+            async with sessions() as db:
+                completed_events = (
+                    await db.scalars(
+                        select(AgentRunEvent).where(
+                            AgentRunEvent.run_id == run.id,
+                            AgentRunEvent.event_type == RunEventType.TOOL_COMPLETED,
+                        )
+                    )
+                ).all()
+                by_id = {ev.tool_call_id: ev for ev in completed_events}
+                c2_id = str(uuid5(NAMESPACE_URL, f"{run.id}:c2"))
+                assert by_id[c2_id].details.get("skill_phase") == "script"
+                assert by_id[c2_id].details.get("display_name") == "calc-skill@v1 / scripts/calc.py"
+
+            # 停用后实时拒绝解析与脚本执行
             async with sessions.begin() as db:
-                (await db.get(Skill, skill_id)).enabled = False
                 revoked_run = await create_run(db, 1, agent_id=1, model_id=1, input_text="calculate 7")
-            async with sessions.begin() as db:
-                (await db.get(Skill, skill_id)).enabled = True
                 await snapshot_run_skills(db, revoked_run.id, 1, 1)
             async with sessions.begin() as db:
                 (await db.get(Skill, skill_id)).enabled = False
-
-            from app.services.skills.package_runtime import run_skill_script_resources
-
             async with sessions() as db:
                 with pytest.raises(PermissionError):
-                    await run_skill_script_resources(db, revoked_run.id, 1, skill_id, "scripts/calc.py", sandbox_storage_dir=sandbox_dir)
+                    await resolve_run_skill(db, revoked_run.id, 1, skill_id)
         finally:
             await engine.dispose()
 
     asyncio.run(exercise())
 
 
-def test_allowed_tools_intersects_with_agent_authorized_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """SKILL.md 中的 allowed-tools 只与 Agent 已授权工具取交集，绝不扩权且阻止越出交集的工具调用。"""
-    from app.core.settings import AppSettings, ScriptSandboxSettings
-
+@pytest.mark.parametrize("mounted_on_agent", [True, False], ids=["mounted-skill", "dynamically-discovered-skill"])
+def test_allowed_tools_intersects_with_agent_authorized_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mounted_on_agent: bool) -> None:
+    """无论预挂载还是动态加载的 Skill，allowed-tools 均只与 Agent 已授权工具取交集，绝不扩权且阻止越界调用。"""
     root = tmp_path / "artifacts"
-    root.mkdir()
-    monkeypatch.setattr(packages, "artifact_root", lambda *_args, **_kwargs: root)
-    scoped_settings = AppSettings(script_sandbox=ScriptSandboxSettings(storage_dir=str(tmp_path / "sandbox")))
+    root.mkdir(mode=0o700)
+    sandbox_dir = tmp_path / "sandbox"
+    sandbox_dir.mkdir(mode=0o700)
+    cfg = get_config()
+    monkeypatch.setattr(cfg, "ARTIFACT_STORAGE_DIR", str(root))
+    monkeypatch.setattr(cfg, "ARTIFACT_STORAGE_BACKEND", "local")
+    monkeypatch.setattr(cfg, "SCRIPT_SANDBOX_STORAGE_DIR", str(sandbox_dir))
+    scoped_settings = AppSettings(
+        artifact=ArtifactStorageSettings(storage_dir=str(root), storage_backend="local"),
+        script_sandbox=ScriptSandboxSettings(storage_dir=str(sandbox_dir)),
+    )
 
     async def exercise() -> None:
-        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'allowed_tools.db'}")
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / f'allowed_{mounted_on_agent}.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         try:
             async with engine.begin() as connection:
@@ -323,8 +359,14 @@ def test_allowed_tools_intersects_with_agent_authorized_tools(tmp_path: Path, mo
                 db.add(Admin(id=1, username="u1", password=hash_password("StrongPassword123"), role=UserRole.USER, status=1, is_deleted=0))
                 db.add(
                     ProviderConnection(
-                        id=1, name="p", name_key="p", kind=ProviderKind.OLLAMA,
-                        base_url="http://localhost:11434/v1", creator_id=1, status=1, is_deleted=0,
+                        id=1,
+                        name="p",
+                        name_key="p",
+                        kind=ProviderKind.OLLAMA,
+                        base_url="http://localhost:11434/v1",
+                        creator_id=1,
+                        status=1,
+                        is_deleted=0,
                     )
                 )
                 db.add(
@@ -399,17 +441,17 @@ def test_allowed_tools_intersects_with_agent_authorized_tools(tmp_path: Path, mo
                     root_dir="scoped-skill/",
                 )
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-                    imported = await client.post("/api/v1/skills/packages/import", files={"file": ("scoped.zip", raw_zip, "application/zip")})
-                    assert imported.status_code == 201
+                    imported = await client.post("/api/v1/skills/import", files={"file": ("scoped.zip", raw_zip, "application/zip")})
+                    assert imported.status_code == 201, imported.text
                     skill_id = imported.json()["data"]["id"]
-                    assert (await client.post(f"/api/v1/skills/{skill_id}/draft/publish", json={"expected_revision": 1})).status_code == 201
             finally:
                 app.dependency_overrides.pop(get_db_session, None)
                 app.dependency_overrides.pop(get_current_admin, None)
 
             async with sessions.begin() as db:
                 db.add(AgentConfig(id=1, owner_id=1, name="Scoped Agent", default_model_id=1, enabled=True, version=1))
-                db.add(AgentSkill(agent_id=1, skill_id=skill_id, skill_version=1))
+                if mounted_on_agent:
+                    db.add(AgentSkill(agent_id=1, skill_id=skill_id, skill_version=1))
                 db.add_all([AgentTool(agent_id=1, tool_id=10, tool_version=1), AgentTool(agent_id=1, tool_id=11, tool_version=1)])
                 await db.flush()
                 run = await create_run(db, 1, agent_id=1, model_id=1, input_text="run scoped skill")
@@ -465,10 +507,11 @@ def test_allowed_tools_intersects_with_agent_authorized_tools(tmp_path: Path, mo
                 sessions,
                 run.id,
                 model=model,
-                checkpoint_path=tmp_path / "cp_scoped.db",
+                checkpoint_path=tmp_path / f"cp_scoped_{mounted_on_agent}.db",
                 resolve_tools=resolver,
                 lease_seconds=10,
                 poll_seconds=0.2,
+                settings=scoped_settings,
             )
             assert finished.state == "completed", finished.failure_code
             assert resolved_tool_names and "not_bound_tool" not in resolved_tool_names[0]

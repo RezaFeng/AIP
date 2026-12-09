@@ -420,7 +420,7 @@ class OpenSandboxInstance:
             "total = 0\n"
             f"tf = tarfile.open('{tmp_archive}', 'w:gz')\n"
             "for d, dirs, files in os.walk(base, followlinks=False):\n"
-            "  dirs[:] = [x for x in sorted(dirs) if not x.startswith('.yp-')]\n"
+            "  dirs[:] = [x for x in sorted(dirs) if not x.startswith('.yp-') and not (d == base and x == 'skills')]\n"
             "  for f in sorted(files):\n"
             "    if f.startswith('.yp-'):\n"
             "      continue\n"

@@ -318,7 +318,7 @@ def test_all_builtin_tools_have_rich_ssot_schemas_and_zero_builtin_prompt_fragme
     from app.models.provider import ModelCatalog
     from app.models.run import AgentRun
     from app.models.skill import RunSkill, Skill, SkillVersion
-    from app.services.skills.tool_sources import SkillScriptRunnerToolSource, SkillToolSource
+    from app.services.skills.tool_source import SkillScriptRunnerToolSource, SkillToolSource
     from app.services.tools.builtin.ask_user import AskUserToolSource
     from app.services.tools.builtin.code_execution import CodeExecutionToolSource
     from app.services.tools.builtin.session_files import SessionFileToolSource
@@ -367,11 +367,11 @@ def test_all_builtin_tools_have_rich_ssot_schemas_and_zero_builtin_prompt_fragme
                             skill_id=101,
                             version=1,
                             content_hash="a" * 64,
-                            manifest=[{"path": "scripts/run.py", "package_file": True}],
-                            files={
-                                "SKILL.md": "---\nname: demo-skill-mounted\ndescription: demo\n---\n# Demo\n",
-                                "scripts/run.py": "print('{}')\n",
-                            },
+                            package_artifact_id="art-101",
+                            manifest=[{"path": "SKILL.md", "is_text": True}, {"path": "scripts/run.py", "is_text": True}],
+                            has_scripts=True,
+                            file_count=2,
+                            total_bytes=64,
                             status=1,
                             is_deleted=0,
                         ),
@@ -379,8 +379,11 @@ def test_all_builtin_tools_have_rich_ssot_schemas_and_zero_builtin_prompt_fragme
                             skill_id=102,
                             version=1,
                             content_hash="b" * 64,
-                            manifest=[],
-                            files={"SKILL.md": "---\nname: demo-skill-extra\ndescription: extra\n---\n# Extra\n"},
+                            package_artifact_id="art-102",
+                            manifest=[{"path": "SKILL.md", "is_text": True}],
+                            has_scripts=False,
+                            file_count=1,
+                            total_bytes=48,
                             status=1,
                             is_deleted=0,
                         ),
@@ -420,7 +423,9 @@ def test_all_builtin_tools_have_rich_ssot_schemas_and_zero_builtin_prompt_fragme
 
             from app.services.sandbox.sessions import SandboxSessionManager
 
-            assert all(spec.prompt_fragment is None for spec in specs)
+            assert all(spec.prompt_fragment is None for spec in specs if spec.name != "load_skill")
+            load_skill_spec = next(spec for spec in specs if spec.name == "load_skill")
+            assert load_skill_spec.prompt_fragment and "<available_skills>" in load_skill_spec.prompt_fragment
             sandbox_manager = SandboxSessionManager()
             tool_ctx = ToolContext(sessions, "ssot-check-run", 1, "lease-ssot", sandbox_manager=sandbox_manager)
             built_tools: list[BaseTool] = [spec.factory(tool_ctx) for spec in specs]
@@ -548,7 +553,7 @@ def test_zero_display_name_drift_and_slot_policy_across_all_sources(tmp_path: Pa
     from app.models.run import AgentRun
     from app.models.skill import RunSkill, Skill, SkillVersion
     from app.models.workspace import WorkspaceDispatch
-    from app.services.skills.tool_sources import SkillScriptRunnerToolSource, SkillToolSource
+    from app.services.skills.tool_source import SkillScriptRunnerToolSource, SkillToolSource
     from app.services.tools.builtin.ask_user import AskUserToolSource
     from app.services.tools.builtin.code_execution import CodeExecutionToolSource
     from app.services.tools.builtin.session_files import SessionFileToolSource
@@ -595,8 +600,11 @@ def test_zero_display_name_drift_and_slot_policy_across_all_sources(tmp_path: Pa
                             skill_id=201,
                             version=1,
                             content_hash="c" * 64,
-                            manifest=[{"path": "scripts/check.py", "package_file": True}],
-                            files={"SKILL.md": "---\nname: drift-skill\ndescription: d\n---\n", "scripts/check.py": "print('{}')\n"},
+                            package_artifact_id="art-201",
+                            manifest=[{"path": "SKILL.md", "is_text": True}, {"path": "scripts/check.py", "is_text": True}],
+                            has_scripts=True,
+                            file_count=2,
+                            total_bytes=64,
                             status=1,
                             is_deleted=0,
                         ),
@@ -604,8 +612,11 @@ def test_zero_display_name_drift_and_slot_policy_across_all_sources(tmp_path: Pa
                             skill_id=202,
                             version=1,
                             content_hash="d" * 64,
-                            manifest=[],
-                            files={"SKILL.md": "---\nname: drift-extra\ndescription: e\n---\n"},
+                            package_artifact_id="art-202",
+                            manifest=[{"path": "SKILL.md", "is_text": True}],
+                            has_scripts=False,
+                            file_count=1,
+                            total_bytes=48,
                             status=1,
                             is_deleted=0,
                         ),

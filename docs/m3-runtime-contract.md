@@ -70,7 +70,7 @@
 
 ### 报告 Skill 选择纠正与安全续聊
 
-Skill 渐进加载统一由 `load_skill` 与 `search_skills` 承担（见 [tool_sources.py](../app/services/skills/tool_sources.py)），按当前用户权限与 `RunSkill` 固定版本快照读取 `SKILL.md` 与包内文本文件；已挂载 Skill 的静态资产同步位于沙箱 `/workspace/skills/<skill_name>/`。
+Skill 渐进加载统一由 `load_skill` 与 `search_skills` 承担（见 [tool_source.py](../app/services/skills/tool_source.py)），按当前用户权限与 `RunSkill` 固定版本快照读取 `SKILL.md` 与包内文本文件；已挂载及运行期动态激活 Skill 的静态资产按内容哈希差量水合至只读沙箱目录 `/workspace/skills/<skill_name>/`。
 
 失败或取消后的续聊由 `reconcile_checkpoint`（[engine.py](../app/services/harness/engine.py)）结合 `load_incomplete_runs_since` 与 `build_tape_healing_updates`（[context.py](../app/services/harness/context.py)）统一处理：纯预响应失败无悬空调用时安全回退至已确认检查点或首轮空起点，已执行工具步骤或主动取消的轮次则对悬空 `tool_calls` 补齐错误 `ToolMessage` 与状态收尾 `AIMessage` 原地自愈，不重放已有外部写操作；历史耗时、Token 和失败记录保留。
 

@@ -32,7 +32,7 @@ from app.services.runs.streaming.bus import notify_run_event
 from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError, create_run, get_event_seq, request_cancel
 from app.services.runs.interrupts import resolve_interrupt
 from app.services.sessions.submission import check_context_files, save_run_attachments, uploaded_artifacts
-from app.services.skills.package_runtime import snapshot_run_skills
+from app.services.skills.bindings import snapshot_run_skills
 from app.services.workspace.continuation import ensure_workspace_retry_safe, is_workspace_continue, workspace_retry_input
 from app.services.workspace.access import workspace_origin, workspace_run_visible
 from app.services.workspace.handoff import workspace_history
@@ -460,7 +460,7 @@ async def _create_fallback_run(
     )
     run.ag_ui_run_id = str(body.request_id)
     if body.skill_ids:
-        await snapshot_run_skills(db, run.id, None, thread.owner_id, extra_skill_ids=body.skill_ids, settings=mcp_settings)
+        await snapshot_run_skills(db, run.id, None, thread.owner_id, extra_skill_ids=body.skill_ids)
     if artifacts:
         await save_run_attachments(db, run.id, artifacts, context_ids)
     return run

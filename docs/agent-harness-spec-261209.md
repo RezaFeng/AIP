@@ -24,7 +24,7 @@ flowchart LR
 | `model` | 单次增量上下文预算计量（工具 Schema 与消息指标缓存）、跨供应商消息清洗、两级上下文裁剪、KV-Cache 稳定工具绑定、原生流式推理与响应前重试 | `app/services/harness/prompts.py`, `app/services/harness/context.py`, `app/services/harness/graph.py`, `app/services/providers/invocation.py` |
 | `control` | 依据 `ToolSpec.control_plane` 免并发槽、不扣减业务工具配额、先于任何审批挂起立即执行控制面工具，并通过通用 `ControlStateExtractor` 协议回写状态 | `app/services/harness/graph.py`, `app/services/tools/registry.py`, `app/services/tools/call_runner.py` |
 | `action` | 单调用粒度 `langgraph.types.interrupt()` 审批/提问/委派挂起、`asyncio.gather` 受控并发槽执行（经 LangChain `RunnableConfig` 显式透传 `ToolInvocationRuntime`，无全局 `ContextVar`）与确定性结果归并、脱敏诊断错误回传 | `app/services/harness/graph.py`, `app/services/tools/call_runner.py`, `app/services/tools/execution.py`, `app/services/tools/approval.py`, `app/services/runs/interrupts.py` |
-| 运行生命周期、租约监护与工具源装配 | 运行准备与检查点自愈、执行循环与终态结算、单连接 JOIN 租约监护、内置与各业务域插件 `ToolSource` 单遍装配（`ResolvedToolset`、`resolve_run_toolset`、`register_tool_source`） | `app/services/harness/engine.py`, `app/services/worker/monitor.py`, `app/services/tools/assembly.py`, `app/services/tools/builtin/`, `app/services/tools/user_tools.py`, `app/services/workspace/tool_sources.py`, `app/services/skills/tool_sources.py`, `app/services/mcp/tool_source.py` |
+| 运行生命周期、租约监护与工具源装配 | 运行准备与检查点自愈、执行循环与终态结算、单连接 JOIN 租约监护、内置与各业务域插件 `ToolSource` 单遍装配（`ResolvedToolset`、`resolve_run_toolset`、`register_tool_source`） | `app/services/harness/engine.py`, `app/services/worker/monitor.py`, `app/services/tools/assembly.py`, `app/services/tools/builtin/`, `app/services/tools/user_tools.py`, `app/services/workspace/tool_sources.py`, `app/services/skills/tool_source.py`, `app/services/mcp/tool_source.py` |
 
 ## 2. 上下文引擎、开源提示词结构与自适应 MCP 工具暴露
 
@@ -34,8 +34,8 @@ flowchart LR
 - **两级上下文裁剪**：每拍 `model` 仅执行一次上下文预算计量与观测写入；即使 `ModelCatalog.context_window` 为空，仍以默认工作预算 `DEFAULT_COMPACTION_INPUT_BUDGET`（`64000` tokens）触发裁剪而不误报 `ContextOverflowError`：
   - 第一级（零模型调用观测遮蔽）：估算输入超过工作预算的 `55%` 时，保留最近 `6` 条工具返回与对应调用参数原文，将更早超过 `1200` 字符的 `ToolMessage`、早期含图片块的多模态 `ToolMessage` 与 `AIMessage.tool_calls` 中超过 `2000` 字符的长参数折叠为紧凑占位指针（图片折叠后提示可通过 `read_workspace_file` 重读）。
   - 第二级（两段式结构化摘要）：遮蔽后仍超过工作预算的 `85%` 时，按 `<analysis>` + 9 段 `<summary>` 压缩早期对话前缀，剥离 `<analysis>` 草稿后存入 `HarnessState["summary"]` 并经 `<compacted_history_summary>` 注入消息层。
-- **Skill 渐进加载与沙箱资产同步**：统一通过 `load_skill` + `search_skills`（`app/services/skills/tool_sources.py`）读取已挂载或可见已发布 `SKILL.md` 及包内参考文件；`load_skill` 激活的 `allowed_tools` 约束持久化于 `HarnessState["active_skill_state"]`，已挂载 Skill 静态资产经注册钩子同步挂载至沙箱 `/workspace/skills/<skill_name>/`。
-- **源码索引**：`app/services/harness/prompts.py`、`app/services/harness/context.py`、`app/services/tools/assembly.py`、`app/services/tools/tool_search.py`、`app/services/skills/tool_sources.py`、`app/services/workspace/tool_sources.py`、`app/services/mcp/tool_source.py`。
+- **Skill 三层渐进披露与沙箱懒水合**：`app/services/skills/tool_source.py` 经 `ToolSpec.prompt_fragment` 零文件 I/O 注入 L1 `<available_skills>` 目录索引；统一通过 `load_skill` + `search_skills` 按需加载 L2 `SKILL.md` 及包内参考文件（支持抗观测遮蔽高优先级保留、动态可见 Skill 版本固定与通用 `allowed_tools` 交集约束持久化于 `HarnessState["active_skill_state"]`）；沙箱首次启用或动态激活时通过注册钩子按内容哈希差量水合 L3 只读资产至 `/workspace/skills/<skill_name>/`。
+- **源码索引**：`app/services/harness/prompts.py`、`app/services/harness/context.py`、`app/services/tools/assembly.py`、`app/services/tools/tool_search.py`、`app/services/skills/tool_source.py`、`app/services/workspace/tool_sources.py`、`app/services/mcp/tool_source.py`。
 
 ## 3. 控制面与数据面分层调度
 

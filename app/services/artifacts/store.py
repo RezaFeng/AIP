@@ -7,8 +7,10 @@ import time
 import zipfile
 import zlib
 from PIL import Image, UnidentifiedImageError
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from fastapi import UploadFile
@@ -26,7 +28,6 @@ from app.models.auth import Admin
 from app.models.run import AgentRun
 from app.models.run import AgentRunEvent
 from app.models.artifact import Artifact
-from app.models.skill import Skill
 from app.models.artifact import ArtifactSource
 from app.models.base import shanghai_now
 from app.models.run import RunArtifactRead
@@ -438,6 +439,14 @@ async def publish_generated_artifact(
         raise
 
 
+ResultSourceAuthorizer = Callable[[AsyncSession, int, Any], Awaitable[bool]]
+_RESULT_SOURCE_AUTHORIZERS: dict[str, ResultSourceAuthorizer] = {}
+
+
+def register_result_source_authorizer(source_key: str, authorizer: ResultSourceAuthorizer) -> None:
+    _RESULT_SOURCE_AUTHORIZERS[source_key] = authorizer
+
+
 async def can_access_result_source(db: AsyncSession, run_id: str | None, owner_id: int, source: dict) -> bool:
     if source.get("tool_kind") != ToolKind.SCRIPT:
         return True
@@ -450,10 +459,10 @@ async def can_access_result_source(db: AsyncSession, run_id: str | None, owner_i
         return script is not None and (
             script.owner_id == owner_id or (script.visibility == Visibility.PUBLIC and script.status == 1 and script.is_deleted == 0 and script.enabled)
         )
-    skill_id = source.get("skill_id")
-    if type(skill_id) is int:
-        skill = await db.get(Skill, skill_id, populate_existing=True)
-        return skill is not None and skill.is_deleted == 0 and skill.enabled and (skill.owner_id == owner_id or skill.visibility == Visibility.PUBLIC)
+    for key, authorizer in tuple(_RESULT_SOURCE_AUTHORIZERS.items()):
+        value = source.get(key)
+        if value is not None:
+            return await authorizer(db, owner_id, value)
     return False
 
 

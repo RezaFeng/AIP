@@ -25,11 +25,9 @@ from app.services.tools.registry import (
     ToolSource,
     ToolSourceContext,
     ToolSpec,
-    compute_registered_skill_allowed_tools,
     get_tool_spec,
     iter_builtin_tool_sources,
     iter_tool_sources,
-    load_registered_skill_files,
     register_builtin_tool_source,
     register_catalog_entry,
     reserved_tool_names,
@@ -39,7 +37,6 @@ from app.services.tools.user_tools import (
     ScriptToolSource,
     load_run_tools,
     model_tool_name,
-    skill_tool_catalog,
     tool_display_name,
     tool_name_aliases,
 )
@@ -83,21 +80,6 @@ def collect_tool_specs(tools: Sequence[BaseTool], available_tools: Sequence) -> 
     return specs
 
 
-def compute_skill_allowed_tools(
-    skill_files: dict[str, str],
-    tools: Sequence[BaseTool],
-    aliases: dict[str, str],
-    available_tools: Sequence,
-    tool_specs: Mapping[str, ToolSpec] | None = None,
-) -> dict[str, frozenset[str]]:
-    raw_to_model = {item.name: model_tool_name(item) for item in available_tools}
-    if tool_specs is not None:
-        for spec in tool_specs.values():
-            for alias in spec.alias_names:
-                raw_to_model.setdefault(alias, spec.name)
-    return compute_registered_skill_allowed_tools(skill_files, tools, aliases, raw_to_model)
-
-
 def finalize_resolved_toolset(
     *,
     sessions: async_sessionmaker[AsyncSession],
@@ -106,7 +88,6 @@ def finalize_resolved_toolset(
     tools: list[BaseTool],
     interrupt_on: dict[str, bool],
     available_tools: Sequence,
-    skill_files: dict[str, str],
     settings: AppSettings,
 ) -> ResolvedToolset | str:
     tool_names = [item.name for item in tools]
@@ -140,27 +121,17 @@ def finalize_resolved_toolset(
             tool_specs[search_tool.name] = search_spec
     existing_names = {item.name for item in tools} | reserved_tool_names()
     aliases = tool_name_aliases(available_tools, existing_names)
-    extra_catalog_lines: list[str] = []
     for spec in tool_specs.values():
         if spec.alias_names:
             primary_alias = spec.alias_names[0]
             if spec.name in existing_names and primary_alias not in existing_names and primary_alias not in aliases:
                 aliases[primary_alias] = spec.name
-        if spec.catalog_entry_line:
-            extra_catalog_lines.append(spec.catalog_entry_line)
-    catalog = skill_tool_catalog(available_tools, aliases)
-    if extra_catalog_lines:
-        catalog = (catalog + "\n" if catalog else "\n本轮授权外部工具：\n") + "\n".join(extra_catalog_lines)
-    skill_allowed = compute_skill_allowed_tools(skill_files, tools, aliases, available_tools, tool_specs)
     return ResolvedToolset(
         tools=tools,
         tool_specs=tool_specs,
         interrupt_on=interrupt_on,
         deferred_tools=deferred_tools,
         aliases=aliases,
-        catalog=catalog,
-        skill_files=skill_files,
-        skill_allowed_tools=skill_allowed,
     )
 
 
@@ -190,7 +161,6 @@ async def resolve_run_toolset(
         available_tools = [item for item, _ in await load_run_tools(db, run.id, run.owner_id, run=run, settings=settings.mcp)]
     except Exception:
         return "tool_access_revoked"
-    skill_files = await load_registered_skill_files(db, run.id, run.owner_id)
     finalized = finalize_resolved_toolset(
         sessions=sessions,
         run=run,
@@ -198,7 +168,6 @@ async def resolve_run_toolset(
         tools=list(tools),
         interrupt_on=dict(interrupt_on),
         available_tools=available_tools,
-        skill_files=skill_files,
         settings=settings,
     )
     if isinstance(finalized, str):
@@ -232,14 +201,12 @@ class WorkerToolResolver:
     async def __call__(self, db: AsyncSession, run: AgentRun) -> ResolvedToolset:
         model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
         run_tools = await load_run_tools(db, run.id, run.owner_id, run=run, settings=self._settings.mcp)
-        skill_files = await load_registered_skill_files(db, run.id, run.owner_id)
         source_context = ToolSourceContext(
             sessions=self._sessions,
             model=model,
             sandbox_manager=self._sandbox_manager,
             settings=self._settings,
             run_tools=run_tools,
-            skill_files=skill_files,
         )
         registry = ToolRegistry()
         for source in self._active_sources():
@@ -261,7 +228,6 @@ class WorkerToolResolver:
             tools=tools,
             interrupt_on=interrupt_on,
             available_tools=available_tools,
-            skill_files=skill_files,
             settings=self._settings,
         )
         if isinstance(finalized, str):

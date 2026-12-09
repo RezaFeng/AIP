@@ -9,12 +9,12 @@ from app.models.agent import AgentConfig
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
 from app.models.session import AgentSession
-from app.models.skill import AgentSkill
 from app.models.tool import AgentTool
 from app.schemas.agent_session import SessionModelOptionOut
 from app.services.mcp.bindings import has_active_agent_mcp_bindings
 from app.services.providers.model_adapter import thinking_request_options, validate_output_token_setting
 from app.services.providers.model_availability import model_availability_notice
+from app.services.skills.bindings import has_active_agent_skills
 
 
 def session_model_conflict(reason: SessionModelReason, detail: str, *, version: int | None = None) -> CustomException:
@@ -44,9 +44,10 @@ async def effective_session_model(db: AsyncSession, session: AgentSession, agent
 
 
 async def requires_tools(db: AsyncSession, agent_id: int) -> bool:
-    for binding in (AgentTool, AgentSkill):
-        if await db.scalar(select(binding.id).where(binding.agent_id == agent_id).limit(1)) is not None:
-            return True
+    if await db.scalar(select(AgentTool.id).where(AgentTool.agent_id == agent_id).limit(1)) is not None:
+        return True
+    if await has_active_agent_skills(db, agent_id):
+        return True
     return await has_active_agent_mcp_bindings(db, agent_id)
 
 

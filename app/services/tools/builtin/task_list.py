@@ -21,6 +21,7 @@ from app.services.runs.events import persist_run_task_list
 from app.services.runs.streaming.bus import notify_run_event
 from app.services.tools.execution import extract_tool_runtime
 from app.services.tools.registry import (
+    ControlStateContext,
     ToolCatalogEntry,
     ToolContext,
     ToolSourceContext,
@@ -39,10 +40,9 @@ TASK_LIST_CATALOG_ENTRY = ToolCatalogEntry(
 
 
 def extract_task_list_control_state(
-    _run_id: str,
+    _ctx: ControlStateContext,
     msg: Any,
     _state: Mapping[str, Any] | None = None,
-    _skill_allowed_tools: Mapping[str, frozenset[str]] | None = None,
 ) -> dict[str, Any]:
     artifact = getattr(msg, "artifact", None)
     if isinstance(artifact, dict) and isinstance(artifact.get("items"), list):

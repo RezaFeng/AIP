@@ -14,7 +14,6 @@ from app.models.run import AgentRun
 from app.models.agent import AgentShare
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
-from app.models.skill import AgentSkill
 from app.models.tool import AgentTool, UserTool
 from app.schemas.agent import AgentCreateIn, AgentOut, AgentPageOut, AgentShareOut, AgentUpdateIn, SharedAgentOut
 from app.services.agents.access import can_use_agent
@@ -29,14 +28,13 @@ from app.services.providers.model_adapter import thinking_request_options, valid
 from app.services.providers.model_availability import model_availability_notice
 from app.services.agents.prompt_history import prompt_record
 from app.services.runs.lifecycle import TERMINAL_STATES, request_cancel
-from app.services.skills.package_runtime import check_agent_dependencies
-from app.services.skills.service import agent_skill_rows, selected_skills
+from app.services.skills.bindings import agent_skill_ids, replace_agent_skills, validate_agent_skills
 from app.services.tools.user_tools import agent_tool_rows, selected_tools
 
 
 async def serialize_agent(db: AsyncSession, agent: AgentConfig) -> dict:
     data = AgentOut.model_validate(agent).model_dump(mode="json")
-    data["skill_ids"] = [row.skill_id for row in await agent_skill_rows(db, agent.id)]
+    data["skill_ids"] = await agent_skill_ids(db, agent.id)
     data["tool_ids"] = [row.tool_id for row in await agent_tool_rows(db, agent.id)]
     data["mcp_connections"] = await agent_mcp_connection_output(db, agent.id)
     return data
@@ -91,10 +89,9 @@ async def get_owned_agent(db: AsyncSession, agent_id: int, owner_id: int) -> Age
 async def create_agent_config(db: AsyncSession, actor_id: int, body: AgentCreateIn) -> dict:
     """验证默认模型与关联资源后创建私有 Agent 配置。"""
     model = await require_available_text_model(db, body.default_model_id, body.max_output_tokens, body.thinking_mode)
-    skills = await selected_skills(db, body.skill_ids, actor_id, lock=True)
+    skill_bindings = await validate_agent_skills(db, body.skill_ids, actor_id, lock=True)
     tools = await selected_tools(db, body.tool_ids, actor_id)
     mcp_bindings = await validate_agent_mcp_connections(db, [group.model_dump() for group in body.mcp_connections], actor_id)
-    await check_agent_dependencies(db, skills, tools)
     if (tools or mcp_bindings) and ModelCapability.TOOLS not in (model.verified_capabilities or []):
         raise CustomException(status_code=409, custom_code=10005, detail="默认模型尚未通过工具调用能力验证")
     agent = AgentConfig(
@@ -108,7 +105,7 @@ async def create_agent_config(db: AsyncSession, actor_id: int, body: AgentCreate
     db.add(agent)
     await db.flush()
     db.add(prompt_record(agent.id, agent.prompt_version, agent.system_prompt, actor_id))
-    db.add_all([AgentSkill(agent_id=agent.id, skill_id=item.id, skill_version=item.current_version, is_deleted=0, status=1) for item in skills])
+    await replace_agent_skills(db, agent.id, skill_bindings)
     db.add_all([AgentTool(agent_id=agent.id, tool_id=item.id, tool_version=item.current_version, is_deleted=0, status=1) for item in tools])
     await replace_agent_mcp_connections(db, agent.id, mcp_bindings)
     audit(db, "agent.created", actor_id=actor_id, target_id=agent.id)
@@ -227,7 +224,7 @@ async def update_agent_config(db: AsyncSession, agent_id: int, actor_id: int, bo
     agent = await get_owned_agent(db, agent_id, actor_id)
     changes = body.model_dump(exclude_unset=True, exclude={"expected_version"})
     requested_skill_ids = changes.pop("skill_ids", None)
-    selected = await selected_skills(db, requested_skill_ids, actor_id, lock=True) if requested_skill_ids is not None else None
+    selected_skill_bindings = await validate_agent_skills(db, requested_skill_ids, actor_id, lock=True) if requested_skill_ids is not None else None
     requested_groups = changes.pop("mcp_connections", None)
     if requested_groups is None and "mcp_connections" in body.model_fields_set:
         raise CustomException(status_code=400, custom_code=10005, detail="连接选择不能为 null，请用空列表清除")
@@ -266,13 +263,11 @@ async def update_agent_config(db: AsyncSession, agent_id: int, actor_id: int, bo
     )
     selected_groups = grouped if grouped is not None else existing_groups
     linked_tools = list(await db.scalars(select(UserTool).where(UserTool.id.in_(set(direct_versions))))) if direct_versions else []
-    linked_skills = selected if selected is not None else await agent_skill_rows(db, agent_id)
-    await check_agent_dependencies(db, linked_skills, linked_tools)
     if linked_tools or selected_groups:
         current_model = await db.get(ModelCatalog, changes.get("default_model_id", agent.default_model_id))
         if current_model is None or ModelCapability.TOOLS not in (current_model.verified_capabilities or []):
             raise CustomException(status_code=409, custom_code=10005, detail="默认模型尚未通过工具调用能力验证")
-    if changes or selected is not None or selected_user_tools is not None or grouped is not None:
+    if changes or selected_skill_bindings is not None or selected_user_tools is not None or grouped is not None:
         prompt_changed = "system_prompt" in changes and changes["system_prompt"] != agent.system_prompt
         if prompt_changed:
             changes["prompt_version"] = agent.prompt_version + 1
@@ -292,9 +287,8 @@ async def update_agent_config(db: AsyncSession, agent_id: int, actor_id: int, bo
             raise CustomException(status_code=409, custom_code=10005, detail="智能体配置版本已变化")
         if prompt_changed:
             db.add(prompt_record(agent.id, changes["prompt_version"], changes["system_prompt"], actor_id))
-        if selected is not None:
-            await db.execute(delete(AgentSkill).where(AgentSkill.agent_id == agent_id))
-            db.add_all([AgentSkill(agent_id=agent.id, skill_id=item.id, skill_version=item.current_version, is_deleted=0, status=1) for item in selected])
+        if selected_skill_bindings is not None:
+            await replace_agent_skills(db, agent.id, selected_skill_bindings)
         if selected_user_tools is not None:
             await db.execute(delete(AgentTool).where(AgentTool.agent_id == agent_id))
             db.add_all(

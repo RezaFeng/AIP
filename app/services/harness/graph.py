@@ -46,7 +46,7 @@ from app.services.runs.lifecycle import (
 )
 from app.services.tools.approval import allowed_session_tools, approval_preview, denied_tool_names
 from app.services.tools.call_runner import execute_governed_tool_call
-from app.services.tools.registry import ToolSpec, get_tool_spec, merge_deferred_tool_selection
+from app.services.tools.registry import ControlStateContext, ToolSpec, get_tool_spec, merge_deferred_tool_selection
 
 
 class TokenUsageUnavailableError(Exception):
@@ -189,8 +189,6 @@ class RunAuthorizationSnapshot:
     allowed_names: frozenset[str] = frozenset()
     tool_specs: Mapping[str, ToolSpec] = field(default_factory=dict)
     tool_aliases: Mapping[str, str] = field(default_factory=dict)
-    skill_paths: frozenset[str] = frozenset()
-    skill_allowed_tools: Mapping[str, frozenset[str]] = field(default_factory=dict)
     deferred_tools: Mapping[str, BaseTool] = field(default_factory=dict)
 
 
@@ -419,7 +417,12 @@ class HarnessToolScheduler:
         self.allowed_names = context.authorization.allowed_names
         self.deferred_tools = dict(context.authorization.deferred_tools)
         self.tool_specs = dict(context.authorization.tool_specs)
-        self.skill_allowed_tools = dict(context.authorization.skill_allowed_tools)
+        self.control_state_context = ControlStateContext(
+            run_id=self.run_id,
+            allowed_names=self.allowed_names,
+            tool_aliases=dict(context.authorization.tool_aliases),
+            tool_specs=self.tool_specs,
+        )
         self.managed_tool_names = frozenset(name for name, spec in self.tool_specs.items() if spec.tool_id is not None)
         self.interrupt_on = dict(interrupt_on)
         self.session_allowed_names: frozenset[str] = frozenset(session_allowed_names)
@@ -479,10 +482,9 @@ class HarnessToolScheduler:
                 spec = self.tool_specs.get(call["name"]) or (get_tool_spec(tool_obj) if tool_obj is not None else None)
                 if spec is not None and spec.extract_control_state is not None:
                     extracted = spec.extract_control_state(
-                        self.run_id,
+                        self.control_state_context,
                         msg,
                         working_state,
-                        self.skill_allowed_tools,
                     )
                     if extracted:
                         state_updates.update(extracted)
@@ -606,7 +608,6 @@ class HarnessRuntimeAdapter:
         deferred_tools: Mapping[str, BaseTool],
         tool_specs: Mapping[str, ToolSpec],
         allowed_names: frozenset[str],
-        skill_files: Mapping[str, str],
         summarizer: Callable[[list[BaseMessage]], Awaitable[str]] | None = None,
         budget_observer: Callable[[dict], Awaitable[None]] | None = None,
     ) -> None:
@@ -620,7 +621,6 @@ class HarnessRuntimeAdapter:
             tool_names=run_config.tool_names,
             tool_prompt_groups=run_config.tool_prompt_groups,
             tool_prompt_fragments=run_config.tool_prompt_fragments,
-            skill_files=skill_files,
             model_id=run_config.model_id,
             model_name=run_config.model_name,
             model_external_id=run_config.model_external_id,

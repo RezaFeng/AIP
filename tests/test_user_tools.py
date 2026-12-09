@@ -40,11 +40,11 @@ from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import claim_run, create_run, fail_run
 import app.services.mcp.client as mcp_client
 from app.services.sandbox.script_runner import SandboxConfigurationError, run_script
-from app.services.skills.package_runtime import snapshot_run_skills
-from app.services.skills.service import validate_package
+from app.services.skills.bindings import snapshot_run_skills
+from app.services.skills.package import pack_package_zip
+from app.services.skills.registry import import_skill_zip
 from app.services.tools.user_tools import (
     model_tool_name,
-    skill_tool_catalog,
     snapshot_run_tools,
     tool_name_aliases,
     validate_tool_definition,
@@ -524,28 +524,23 @@ def test_script_tool_runs_without_skill(tmp_path: Path, monkeypatch: pytest.Monk
                 if shared:
                     db.add(Admin(id=2, username="share-owner", password="unused", role="user", status=1, is_deleted=0))
                     db.add(AgentShare(agent_id=3, user_id=1, status=1, is_deleted=0))
-                if use_skill:
-                    files = {
-                        "SKILL.md": "---\nname: double-number\ndescription: 将整数翻倍\n---\n调用 double_value.py 获取结果。",
+            if use_skill:
+                skill_zip = pack_package_zip(
+                    {
+                        "SKILL.md": "---\nname: double-number\ndescription: 将整数翻倍\n---\n调用 double_value.py 获取结果。".encode("utf-8"),
                     }
-                    name, description, manifest, digest = validate_package(files)
-                    db.add(
-                        Skill(
-                            id=2,
-                            owner_id=1,
-                            name=name,
-                            description=description,
-                            category="数学",
-                            visibility="private",
-                            enabled=True,
-                            current_version=1,
-                            status=1,
-                            is_deleted=0,
-                        ),
+                )
+                async with sessions() as skill_db:
+                    imported_skill, _, _ = await import_skill_zip(
+                        skill_db,
+                        1,
+                        skill_zip,
+                        category="数学",
+                        artifact_settings=get_config().to_app_settings().artifact,
                     )
-                    db.add(SkillVersion(skill_id=2, version=1, content_hash=digest, files=files, manifest=manifest, status=1, is_deleted=0))
-                    db.add(AgentSkill(agent_id=3, skill_id=2, skill_version=1, status=1, is_deleted=0))
-                await db.flush()
+                async with sessions.begin() as bind_db:
+                    bind_db.add(AgentSkill(agent_id=3, skill_id=imported_skill.id, skill_version=1, status=1, is_deleted=0))
+            async with sessions.begin() as db:
                 run = await create_run(db, 1, agent_id=3, input_text="double 21")
                 await snapshot_run_tools(db, run.id, 3, 1)
                 if use_skill:
@@ -559,9 +554,9 @@ def test_script_tool_runs_without_skill(tmp_path: Path, monkeypatch: pytest.Monk
                                 content="",
                                 tool_calls=[
                                     {
-                                        "name": "read_file",
+                                        "name": "load_skill",
                                         "args": {
-                                            "file_path": "/skills/double-number/SKILL.md",
+                                            "skill": "double-number",
                                         },
                                         "id": "call-read-skill",
                                     },
@@ -760,9 +755,6 @@ def test_tool_aliases_reject_ambiguity_and_reserved_names() -> None:
     colliding = UserTool(id=8, owner_id=1, name="user_tool_6_get_time")
     assert "user_tool_6_get_time" not in tool_name_aliases([one, colliding], frozenset())
     assert tool_name_aliases([], frozenset()) == {}
-    catalog = skill_tool_catalog([one, other], {})
-    assert "必须明确工具 ID/所有者" in catalog
-    assert "user_tool_6_get_time" in catalog and "user_tool_7_get_time" in catalog
 
 
 def test_mcp_modern_client_lifecycle_and_timeout(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -30,7 +30,10 @@ from app.services.harness.prompts import (
 from app.services.runs.interrupts import resolve_interrupt
 from app.services.runs.lifecycle import create_run
 from app.services.sessions.branches import seed_branch_checkpoint
-from app.services.skills.tool_sources import SkillToolSource
+from app.services.skills.bindings import MountedSkillSummary
+from app.services.skills.package import pack_package_zip
+from app.services.skills.registry import import_skill_zip
+from app.services.skills.tool_source import SkillToolSource, format_available_skills_fragment
 from app.services.tools.assembly import STATIC_DYNAMIC_TOOL_THRESHOLD
 from app.services.tools.builtin.task_list import build_task_list_spec
 from app.services.tools.registry import ToolContext, ToolSpec, attach_tool_spec
@@ -501,10 +504,27 @@ def test_parallel_action_tool_calls_overlap_and_preserve_order(tmp_path: Path) -
 
 
 def test_open_source_prompt_structure_and_message_layer_injections() -> None:
+    skill_fragment = format_available_skills_fragment(
+        [
+            MountedSkillSummary(
+                skill_id=1,
+                owner_id=1,
+                name="audit",
+                description="财务合规审计规范",
+                category=None,
+                version=1,
+                content_hash="a" * 64,
+                allowed_tools=(),
+                has_scripts=False,
+                file_count=1,
+                total_bytes=64,
+            )
+        ]
+    )
     prompt = build_system_prompt(
         agent_instructions="专注财务合规审计",
         tool_names=("execute_python", "load_skill", "update_task_list", "delegate_to_agent"),
-        skill_files={"/skills/audit/SKILL.md": "---\nname: audit\ndescription: 财务合规审计规范\n---\n# 正文"},
+        tool_prompt_fragments=(skill_fragment,),
         model_id=7,
         model_name="GPT-Test",
         model_external_id="gpt-test",
@@ -552,10 +572,14 @@ def test_open_source_prompt_structure_and_message_layer_injections() -> None:
 
 def test_unified_skill_tool_source_exposes_load_skill_without_read_file(tmp_path: Path) -> None:
     from app.models.provider import ModelCatalog
-    from app.models.skill import RunSkill, Skill, SkillVersion
+    from app.models.skill import RunSkill
     from app.services.tools.registry import ToolSourceContext
 
     db_path = tmp_path / "unified-skills.db"
+    storage_dir = tmp_path / "artifacts"
+    storage_dir.mkdir(parents=True, exist_ok=True)
+    storage_dir.chmod(0o700)
+    settings = AppSettings(artifact=ArtifactStorageSettings(storage_dir=str(storage_dir)))
 
     async def scenario() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
@@ -566,57 +590,21 @@ def test_unified_skill_tool_source_exposes_load_skill_without_read_file(tmp_path
             async with sessions.begin() as db:
                 db.add(Admin(id=1, username="tester", password="x", role="admin", status=1, is_deleted=0))
                 db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
-                db.add(
-                    Skill(
-                        id=10,
-                        owner_id=1,
-                        name="mounted-skill",
-                        description="已挂载技能",
-                        visibility="private",
-                        current_version=1,
-                        status=1,
-                        is_deleted=0,
-                    )
+            async with sessions() as db:
+                mounted_zip = pack_package_zip(
+                    {"SKILL.md": "---\nname: mounted-skill\ndescription: 已挂载技能\n---\n# 挂载正文".encode("utf-8")}
                 )
-                db.add(
-                    SkillVersion(
-                        skill_id=10,
-                        version=1,
-                        content_hash="h10",
-                        files={"SKILL.md": "---\nname: mounted-skill\ndescription: 已挂载技能\n---\n# 挂载正文"},
-                        manifest=[{"path": "SKILL.md", "package_file": False}],
-                        status=1,
-                        is_deleted=0,
-                    )
+                discoverable_zip = pack_package_zip(
+                    {"SKILL.md": "---\nname: discoverable-skill\ndescription: 按需检索可见技能\n---\n# 动态正文".encode("utf-8")}
                 )
-                db.add(
-                    Skill(
-                        id=11,
-                        owner_id=1,
-                        name="discoverable-skill",
-                        description="按需检索可见技能",
-                        visibility="private",
-                        current_version=1,
-                        status=1,
-                        is_deleted=0,
-                    )
-                )
-                db.add(
-                    SkillVersion(
-                        skill_id=11,
-                        version=1,
-                        content_hash="h11",
-                        files={"SKILL.md": "---\nname: discoverable-skill\ndescription: 按需检索可见技能\n---\n# 动态正文"},
-                        manifest=[{"path": "SKILL.md", "package_file": False}],
-                        status=1,
-                        is_deleted=0,
-                    )
-                )
+                mounted_skill, _, _ = await import_skill_zip(db, 1, mounted_zip, artifact_settings=settings.artifact)
+                discoverable_skill, _, _ = await import_skill_zip(db, 1, discoverable_zip, artifact_settings=settings.artifact)
+            async with sessions.begin() as db:
                 run = await create_run(db, 1, input_text="查技能", agent_id=1, agent_config_version=1, agent_system_prompt="", agent_temperature=Decimal("1"))
                 from app.services.runs.lifecycle import claim_run
 
                 claimed = await claim_run(db, run.id)
-                db.add(RunSkill(run_id=claimed.id, skill_id=10, skill_version=1))
+                db.add(RunSkill(run_id=claimed.id, skill_id=mounted_skill.id, skill_version=1))
             async with sessions() as db:
                 active_run = await db.get(AgentRun, claimed.id)
                 model = ModelCatalog(id=1, provider_id=1, external_id="m1", display_name="m1", verified_capabilities=["text", "tools"], creator_id=1)
@@ -624,24 +612,55 @@ def test_unified_skill_tool_source_exposes_load_skill_without_read_file(tmp_path
                 ctx = ToolSourceContext(
                     sessions=sessions,
                     model=model,
-                    settings=AppSettings(),
+                    settings=settings,
                 )
                 specs = await source.specs(db, active_run, context=ctx)
                 names = {s.name for s in specs}
                 assert "load_skill" in names
                 assert "search_skills" in names
                 assert "read_file" not in names
-                tctx = ToolContext(sessions, active_run.id, 1, active_run.lease_token)
                 load_spec = next(s for s in specs if s.name == "load_skill")
+                assert load_spec.prompt_fragment and "mounted-skill" in load_spec.prompt_fragment
+                tctx = ToolContext(sessions, active_run.id, 1, active_run.lease_token, settings=settings)
                 load_tool = load_spec.factory(tctx)
                 mounted_out = await load_tool.ainvoke({"skill": "mounted-skill"})
                 assert "# 挂载正文" in str(mounted_out)
+                assert "name: mounted-skill" not in str(mounted_out)
                 dynamic_out = await load_tool.ainvoke({"skill": "discoverable-skill"})
                 assert "# 动态正文" in str(dynamic_out)
+            async with sessions() as db:
+                pinned = (await db.scalars(select(RunSkill).where(RunSkill.run_id == claimed.id))).all()
+                assert {row.skill_id for row in pinned} == {mounted_skill.id, discoverable_skill.id}
         finally:
             await engine.dispose()
 
     asyncio.run(scenario())
+
+
+def test_mask_old_tool_observations_preserves_high_priority_and_uses_reload_hint() -> None:
+    from app.services.harness.context import count_context_tokens
+
+    skill_msg = ToolMessage(
+        content="S" * 3000,
+        tool_call_id="c-skill",
+        name="load_skill",
+        artifact={"preserve_priority": "high", "reload_hint": "如需复查请再次调用 load_skill(skill='audit')。"},
+    )
+    normal_msg = ToolMessage(content="N" * 3000, tool_call_id="c-normal", name="grep_workspace_files")
+    recent = [ToolMessage(content=f"recent-{i}", tool_call_id=f"r-{i}", name="read_workspace_file") for i in range(6)]
+    msgs = [HumanMessage(content="start"), skill_msg, normal_msg, *recent]
+    tokens = count_context_tokens(msgs)
+
+    # 处于 55% ~ 72% 预算区间：普通工具结果被折叠，但高优先级技能指令完整保留
+    mid_budget = int(tokens / 0.62)
+    mid_masked = mask_old_tool_observations(msgs, input_budget=mid_budget)
+    assert mid_masked[1].content == "S" * 3000
+    assert "已折叠较早工具 grep_workspace_files" in str(mid_masked[2].content)
+
+    # 超过 72% 预算区间：高优先级技能指令按自定义 reload_hint 折叠
+    high_budget = int(tokens / 0.80)
+    high_masked = mask_old_tool_observations(msgs, input_budget=high_budget)
+    assert "如需复查请再次调用 load_skill(skill='audit')" in str(high_masked[1].content)
 
 
 def test_seed_branch_checkpoint_clones_parent_tape(tmp_path: Path) -> None:

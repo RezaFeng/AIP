@@ -34,7 +34,7 @@ from app.services.runs.streaming.sse import build_run_stream, get_authorized_run
 from app.services.sessions.history import protocol_conflict, public_history, public_message_id_exists
 from app.services.sessions.lifecycle import ensure_session_idle, get_usable_agent, get_visible_session
 from app.services.sessions.model_policy import effective_session_model, session_model_conflict, validate_session_model
-from app.services.skills.package_runtime import snapshot_run_skills
+from app.services.skills.bindings import snapshot_run_skills
 from app.services.tools.user_tools import snapshot_run_tools
 
 

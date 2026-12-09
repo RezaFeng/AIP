@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 
-"""验证移除 16 个 Skill 上限、目录检索、本轮临时挂载与按需动态发现加载。"""
+"""验证移除 16 个 Skill 上限、多词相关性检索、本轮临时挂载、动态发现固定与实时撤权。"""
 
 import asyncio
 import json
@@ -13,24 +13,50 @@ from langchain_core.tools import ToolException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.core.config import get_config
 from app.core.enums.common import Visibility
 from app.core.password import hash_password
+from app.core.settings import AppSettings, ArtifactStorageSettings, ScriptSandboxSettings
 from app.db.session import get_db_session
 from app.main import app
-from app.models.auth import Admin
 from app.models.agent import AgentConfig
-from app.models.run import AgentRun
+from app.models.auth import Admin
 from app.models.base import Base
-from app.models.provider import ModelCatalog
-from app.models.provider import ProviderConnection
-from app.models.skill import AgentSkill, RunSkill, Skill, SkillVersion
+from app.models.provider import ModelCatalog, ProviderConnection
+from app.models.run import AgentRun
+from app.models.skill import AgentSkill, RunSkill, Skill
 from app.services.runs.lifecycle import claim_run, create_run
-from app.services.tools.registry import ToolSourceContext
-from app.services.skills.tool_sources import SkillToolSource as DynamicSkillToolSource
+from app.services.skills.package import pack_package_zip
+from app.services.skills.registry import import_skill_zip
+from app.services.skills.tool_source import SkillToolSource as DynamicSkillToolSource
 from app.services.tools.assembly import make_worker_tool_resolver
+from app.services.tools.registry import ToolSourceContext
 
 
-async def _setup_base_entities(sessions: async_sessionmaker, *, count: int = 20) -> tuple[list[int], int]:
+def _isolated_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch | None = None) -> AppSettings:
+    art_dir = tmp_path / "artifacts"
+    art_dir.mkdir(parents=True, exist_ok=True)
+    art_dir.chmod(0o700)
+    sbx_dir = tmp_path / "sandbox"
+    sbx_dir.mkdir(parents=True, exist_ok=True)
+    sbx_dir.chmod(0o700)
+    if monkeypatch is not None:
+        cfg = get_config()
+        monkeypatch.setattr(cfg, "ARTIFACT_STORAGE_DIR", str(art_dir))
+        monkeypatch.setattr(cfg, "ARTIFACT_STORAGE_BACKEND", "local")
+        monkeypatch.setattr(cfg, "SCRIPT_SANDBOX_STORAGE_DIR", str(sbx_dir))
+    return AppSettings(
+        artifact=ArtifactStorageSettings(storage_dir=str(art_dir), storage_backend="local"),
+        script_sandbox=ScriptSandboxSettings(storage_dir=str(sbx_dir)),
+    )
+
+
+async def _setup_base_entities(
+    sessions: async_sessionmaker,
+    settings: AppSettings,
+    *,
+    count: int = 20,
+) -> tuple[list[int], int]:
     async with sessions.begin() as db:
         db.add_all(
             [
@@ -62,62 +88,56 @@ async def _setup_base_entities(sessions: async_sessionmaker, *, count: int = 20)
             ]
         )
         skill_ids: list[int] = []
+    async with sessions() as db:
         for idx in range(1, count + 1):
             name = f"finance-audit-{idx}" if idx <= 3 else f"skill-pack-{idx}"
             desc = "财务对账与凭证核查指南" if idx <= 3 else f"通用能力包 {idx}"
-            skill = Skill(
-                id=idx,
-                owner_id=1,
-                name=name,
-                description=desc,
-                visibility=Visibility.PRIVATE,
-                enabled=True,
-                current_version=1,
-                status=1,
-                is_deleted=0,
+            raw_zip = pack_package_zip(
+                {
+                    "SKILL.md": f"---\nname: {name}\ndescription: {desc}\n---\n\n# 详细说明 {idx}\n执行核查步骤 {idx}。\n".encode("utf-8"),
+                    "references/guide.md": f"参考文档 {idx}".encode("utf-8"),
+                }
             )
-            db.add(skill)
-            db.add(
-                SkillVersion(
-                    skill_id=idx,
-                    version=1,
-                    content_hash=f"{idx:064x}",
-                    files={
-                        "SKILL.md": f"---\nname: {name}\ndescription: {desc}\n---\n\n# 详细说明 {idx}\n执行核查步骤 {idx}。\n",
-                        "references/guide.md": f"参考文档 {idx}",
-                    },
-                    manifest=[{"path": "SKILL.md", "size": 60, "sha256": f"{idx:064x}"}],
-                )
+            skill, _, _ = await import_skill_zip(
+                db,
+                1,
+                raw_zip,
+                category="财务" if idx <= 3 else "通用",
+                artifact_settings=settings.artifact,
             )
-            skill_ids.append(idx)
-        unpublished = Skill(
+            skill_ids.append(skill.id)
+
+        other_zip = pack_package_zip(
+            {"SKILL.md": b"---\nname: secret-other-skill\ndescription: \xe4\xbb\x96\xe4\xba\xba\xe7\xa7\x81\xe6\x9c\x89\n---\nsecret\n"}
+        )
+        await import_skill_zip(db, 2, other_zip, artifact_settings=settings.artifact)
+    async with sessions.begin() as db:
+        disabled = Skill(
             id=100,
             owner_id=1,
-            name="draft-only-skill",
-            description="未发布草稿",
+            name="disabled-skill",
+            description="已停用技能",
             visibility=Visibility.PRIVATE,
-            enabled=True,
-            current_version=0,
-            status=1,
-            is_deleted=0,
-        )
-        other_private = Skill(
-            id=101,
-            owner_id=2,
-            name="secret-other-skill",
-            description="他人私有",
-            visibility=Visibility.PRIVATE,
-            enabled=True,
+            enabled=False,
             current_version=1,
             status=1,
             is_deleted=0,
         )
-        db.add_all([unpublished, other_private])
+        db.add(disabled)
     return skill_ids, 1
 
 
-def test_remove_16_limit_search_and_temp_mount_apis(tmp_path: Path) -> None:
-    """支持绑定 18 个 Skill，GET /skills?q=&limit= 检索，并在会话/AG-UI/工作区临时挂载不污染 Agent 配置。"""
+def test_remove_16_limit_search_and_temp_mount_apis(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """支持绑定 18 个 Skill，GET /skills?q=&limit= 多词检索，并在 AG-UI 临时挂载不污染 Agent 配置。"""
+    from fastapi.responses import Response
+    import app.services.sessions.submission as session_submission
+
+    settings = _isolated_settings(tmp_path, monkeypatch)
+
+    async def _noop_stream(*_args, **_kwargs) -> Response:
+        return Response(b"", status_code=200, media_type="text/event-stream")
+
+    monkeypatch.setattr(session_submission, "build_run_stream", _noop_stream)
 
     async def exercise() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'dynamic-api.db'}")
@@ -131,7 +151,7 @@ def test_remove_16_limit_search_and_temp_mount_apis(tmp_path: Path) -> None:
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
-            skill_ids, model_id = await _setup_base_entities(sessions, count=20)
+            skill_ids, model_id = await _setup_base_entities(sessions, settings, count=20)
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                 login = await client.post("/api/v1/auth/login", json={"identifier": "dyn-owner", "password": "StrongPassword123"})
                 assert login.status_code == 200
@@ -146,7 +166,8 @@ def test_remove_16_limit_search_and_temp_mount_apis(tmp_path: Path) -> None:
                 agent_id = created.json()["data"]["id"]
                 assert len(created.json()["data"]["skill_ids"]) == 18
 
-                filtered = await client.get("/api/v1/skills", params={"q": "财务对账", "limit": 2}, headers=headers)
+                # 多词空格分词检索
+                filtered = await client.get("/api/v1/skills", params={"q": "财务 凭证", "limit": 2}, headers=headers)
                 assert filtered.status_code == 200
                 filtered_items = filtered.json()["data"]
                 assert len(filtered_items) == 2
@@ -200,7 +221,7 @@ def test_remove_16_limit_search_and_temp_mount_apis(tmp_path: Path) -> None:
                     json={
                         "threadId": session_id_2,
                         "runId": f"agui-{uuid4()}",
-                        "messages": [{"id": f"msg-{uuid4()}", "role": "user", "content": "尝试挂载未发布草稿"}],
+                        "messages": [{"id": f"msg-{uuid4()}", "role": "user", "content": "尝试挂载已停用技能"}],
                         "forwardedProps": {
                             "expected_session_version": 2,
                             "skill_ids": [100],
@@ -224,6 +245,9 @@ def test_remove_16_limit_search_and_temp_mount_apis(tmp_path: Path) -> None:
 
 
 def test_workspace_dispatch_fallback_supports_temp_skill_ids(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """工作区主控派发支持临时挂载 skill_ids 并正确写入 RunSkill 快照。"""
+    settings = _isolated_settings(tmp_path, monkeypatch)
+
     async def exercise() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'dynamic-ws.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -236,7 +260,7 @@ def test_workspace_dispatch_fallback_supports_temp_skill_ids(tmp_path: Path, mon
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
-            skill_ids, _ = await _setup_base_entities(sessions, count=3)
+            skill_ids, _ = await _setup_base_entities(sessions, settings, count=3)
             async with sessions.begin() as db:
                 db.add(AgentConfig(id=1, owner_id=1, name="Workspace Worker", description="desc", default_model_id=1, enabled=True, status=1, is_deleted=0))
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
@@ -271,8 +295,9 @@ def test_workspace_dispatch_fallback_supports_temp_skill_ids(tmp_path: Path, mon
     asyncio.run(exercise())
 
 
-def test_dynamic_skill_tool_source_discovery_and_live_revocation(tmp_path: Path) -> None:
-    """存在未预挂载已发布 Skill 时暴露 search_skills 与 load_skill，全部挂载后隐藏，撤权即拦截。"""
+def test_dynamic_skill_tool_source_discovery_pinning_and_live_revocation(tmp_path: Path) -> None:
+    """存在未预挂载可见 Skill 时暴露 search_skills；动态 load_skill 自动固定版本到 RunSkill，撤权即拦截。"""
+    settings = _isolated_settings(tmp_path)
 
     async def exercise() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'dynamic-tool.db'}")
@@ -280,7 +305,7 @@ def test_dynamic_skill_tool_source_discovery_and_live_revocation(tmp_path: Path)
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
-            skill_ids, _ = await _setup_base_entities(sessions, count=3)
+            skill_ids, _ = await _setup_base_entities(sessions, settings, count=3)
             async with sessions.begin() as db:
                 db.add(AgentConfig(id=1, owner_id=1, name="Agent", default_model_id=1, enabled=True, status=1, is_deleted=0))
                 run_partial = await create_run(db, 1, agent_id=1, model_id=1, input_text="partial")
@@ -293,37 +318,46 @@ def test_dynamic_skill_tool_source_discovery_and_live_revocation(tmp_path: Path)
 
             async with sessions() as db:
                 model = await db.get(ModelCatalog, 1)
-                ctx = ToolSourceContext(sessions=sessions, model=model)
+                ctx = ToolSourceContext(sessions=sessions, model=model, settings=settings)
                 partial_specs = await DynamicSkillToolSource().specs(db, claimed_partial, context=ctx)
                 full_specs = await DynamicSkillToolSource().specs(db, claimed_full, context=ctx)
 
                 assert [spec.name for spec in partial_specs] == ["search_skills", "load_skill"]
-                assert all(spec.prompt_fragment is None for spec in partial_specs)
+                assert partial_specs[0].prompt_fragment is None
+                assert partial_specs[1].prompt_fragment and "finance-audit-1" in partial_specs[1].prompt_fragment
                 assert [spec.name for spec in full_specs] == ["load_skill"]
 
-            resolver = make_worker_tool_resolver(sessions)
+            resolver = make_worker_tool_resolver(sessions, settings=settings)
             async with sessions() as db:
                 tools = (await resolver(db, claimed_partial)).tools
             by_name = {tool.name: tool for tool in tools}
             search_tool = by_name["search_skills"]
             load_tool = by_name["load_skill"]
 
-            search_result = json.loads(await search_tool.ainvoke({"query": "finance", "limit": 10}))
+            search_result = json.loads(await search_tool.ainvoke({"query": "finance 核查", "limit": 10}))
             returned_ids = {item["id"] for item in search_result["skills"]}
-            assert returned_ids == {1, 2, 3}
-            assert any(item["id"] == 1 and item["mounted"] is True for item in search_result["skills"])
-            assert any(item["id"] == 2 and item["mounted"] is False for item in search_result["skills"])
+            assert returned_ids == set(skill_ids)
+            assert any(item["id"] == skill_ids[0] and item["mounted"] is True for item in search_result["skills"])
+            assert any(item["id"] == skill_ids[1] and item["mounted"] is False for item in search_result["skills"])
 
-            loaded = json.loads(await load_tool.ainvoke({"skill_id": 2}))
-            assert loaded["skill_id"] == 2
+            # 动态加载未预挂载 Skill：返回剥离 frontmatter 后的正文 + 分组资源清单，并幂等固定到 yp_run_skill
+            loaded = json.loads(await load_tool.ainvoke({"skill_id": skill_ids[1]}))
+            assert loaded["skill_id"] == skill_ids[1]
             assert "执行核查步骤 2" in loaded["instructions"]
+            assert "name: finance-audit-2" not in loaded["instructions"]
+            assert [item["path"] for item in loaded["resources"]["references"]] == ["references/guide.md"]
             assert "SKILL.md" in loaded["files"]
 
+            async with sessions() as db:
+                pinned = {row.skill_id for row in (await db.scalars(select(RunSkill).where(RunSkill.run_id == claimed_partial.id))).all()}
+                assert pinned == {skill_ids[0], skill_ids[1]}
+
+            # 运行期停用立即拦截
             async with sessions.begin() as db:
-                revoked = await db.get(Skill, 2)
+                revoked = await db.get(Skill, skill_ids[1])
                 revoked.enabled = False
             with pytest.raises(ToolException, match="授权已失效"):
-                await load_tool.ainvoke({"skill_id": 2})
+                await load_tool.ainvoke({"skill_id": skill_ids[1]})
         finally:
             await engine.dispose()
 

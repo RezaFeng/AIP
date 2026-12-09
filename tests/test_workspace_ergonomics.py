@@ -384,10 +384,12 @@ def test_glob_and_grep_workspace_files_tools_including_mtime_order_and_skills(tm
             grepper = grep_workspace_files_tool(ctx)
 
             await writer.ainvoke({"path": "drafts/older.md", "content": "# 旧稿\n关键字：Alpha\n"})
-            await writer.ainvoke({"path": "skills/demo/references/spec.md", "content": "# 规范\n公式：fn(a[0]) = 1\n"})
+            with pytest.raises(ToolException, match="只读"):
+                await writer.coroutine(path="skills/demo/references/spec.md", content="# 禁止改写\n")
             await writer.ainvoke({"path": "drafts/newer.py", "content": "VALUE = 'Alpha'\n"})
 
             handle = await manager.acquire_for_run(sessions, claimed, settings)
+            await handle.instance.write_file("skills/demo/references/spec.md", "# 规范\n公式：fn(a[0]) = 1\n".encode("utf-8"))
             ws_dir = handle.instance.workspace_dir
             os.utime(ws_dir / "drafts/older.md", ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
             os.utime(ws_dir / "skills/demo/references/spec.md", ns=(1_750_000_000_000_000_000, 1_750_000_000_000_000_000))
@@ -444,7 +446,6 @@ def test_e2e_harness_run_with_mounted_skill_glob_grep_read_edit_and_publish(tmp_
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
     from app.core.enums.artifact import ArtifactOrigin, ArtifactState
-    from app.core.enums.common import Visibility
     from app.core.enums.model import ModelCapability
     from app.core.enums.run import RunState
     from app.core.settings import AppSettings, ArtifactStorageSettings, RunRuntimeSettings
@@ -454,7 +455,9 @@ def test_e2e_harness_run_with_mounted_skill_glob_grep_read_edit_and_publish(tmp_
     from app.models.base import CustomBaseModel
     from app.models.provider import ModelCatalog, ProviderConnection
     from app.models.session import AgentSession
-    from app.models.skill import RunSkill, Skill, SkillVersion
+    from app.models.skill import RunSkill
+    from app.services.skills.package import pack_package_zip
+    from app.services.skills.registry import import_skill_zip
     from app.services.harness.engine import execute_text_run
     from app.services.runs.lifecycle import create_run
     from app.services.tools.assembly import make_worker_tool_resolver
@@ -527,33 +530,20 @@ def test_e2e_harness_run_with_mounted_skill_glob_grep_read_edit_and_publish(tmp_
                 )
                 db.add(AgentConfig(id=1, owner_id=1, name="writer", default_model_id=1, enabled=True, status=1, is_deleted=0))
                 db.add(AgentSession(id="s-e2e", owner_id=1, agent_id=1, thread_id="t-e2e", title="e2e"))
-                db.add(
-                    Skill(
-                        id=1,
-                        owner_id=1,
-                        name="policy-pack",
-                        description="制度规范包",
-                        visibility=Visibility.PRIVATE,
-                        enabled=True,
-                        current_version=1,
-                        status=1,
-                        is_deleted=0,
-                    )
+            async with sessions() as skill_db:
+                policy_zip = pack_package_zip(
+                    {
+                        "SKILL.md": "---\nname: policy-pack\ndescription: 制度规范包\n---\n# 指南\n".encode("utf-8"),
+                        "references/guide.md": "# 审批规范\n第一条：常规预算\n第二条：关键指标 SLA=99.95%\n第三条：结束\n".encode("utf-8"),
+                    }
                 )
-                db.add(
-                    SkillVersion(
-                        skill_id=1,
-                        version=1,
-                        content_hash="c" * 64,
-                        manifest=[],
-                        files={
-                            "SKILL.md": "---\nname: policy-pack\ndescription: 制度规范包\n---\n# 指南\n",
-                            "references/guide.md": "# 审批规范\n第一条：常规预算\n第二条：关键指标 SLA=99.95%\n第三条：结束\n",
-                        },
-                        status=1,
-                        is_deleted=0,
-                    )
+                policy_skill, _, _ = await import_skill_zip(
+                    skill_db,
+                    1,
+                    policy_zip,
+                    artifact_settings=settings.artifact,
                 )
+            async with sessions.begin() as db:
                 run = await create_run(
                     db,
                     1,
@@ -567,7 +557,7 @@ def test_e2e_harness_run_with_mounted_skill_glob_grep_read_edit_and_publish(tmp_
                     agent_temperature=Decimal("0.1"),
                     agent_max_output_tokens=1024,
                 )
-                db.add(RunSkill(run_id=run.id, skill_id=1, skill_version=1))
+                db.add(RunSkill(run_id=run.id, skill_id=policy_skill.id, skill_version=1))
                 run_id = run.id
 
             scripted = MultiStepWorkspaceModel(

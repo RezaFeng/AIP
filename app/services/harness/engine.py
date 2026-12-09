@@ -135,7 +135,6 @@ class RunExecutionContext:
     catalog_model: ModelCatalog | None
     tools: list[BaseTool]
     interrupt_on: dict[str, bool]
-    skill_files: dict[str, str]
     interrupt: RunInterrupt | None
     original_calls: set[str]
     session_allowed_names: frozenset[str]
@@ -456,10 +455,6 @@ async def prepare_run_context(
             redis_enabled=active_settings.run.redis_enabled,
         )
 
-    skill_files = {
-        path: (content + toolset.catalog if (toolset.catalog and path.endswith("/SKILL.md")) else content)
-        for path, content in toolset.skill_files.items()
-    }
     context_messages: list[BaseMessage] = []
     if not resume:
         if assignment_docs:
@@ -552,8 +547,6 @@ async def prepare_run_context(
             allowed_names=frozenset(item.name for item in toolset.tools),
             tool_specs=toolset.tool_specs,
             tool_aliases=toolset.aliases,
-            skill_paths=frozenset(skill_files),
-            skill_allowed_tools=toolset.skill_allowed_tools,
             deferred_tools=toolset.deferred_tools,
         ),
         settings=active_settings,
@@ -567,7 +560,6 @@ async def prepare_run_context(
         catalog_model=catalog_model,
         tools=toolset.tools,
         interrupt_on=toolset.interrupt_on,
-        skill_files=skill_files,
         interrupt=interrupt,
         original_calls=original_calls,
         session_allowed_names=session_allowed_names,
@@ -783,7 +775,7 @@ async def reconcile_checkpoint(ctx: RunExecutionContext, runtime: HarnessRuntime
     invocation = {
         "messages": [*history_seed, *ctx.context_messages, HumanMessage(content=ctx.input_content)],
         "deferred_tool_selection": {"run_id": ctx.run_id, "names": []},
-        "active_skill_state": {"run_id": ctx.run_id, "allowed_tools": None},
+        "active_skill_state": {"run_id": ctx.run_id, "allowed_tools": None, "activated_skill_ids": []},
         "task_list": inherited_task_list,
         "steps_since_task_update": 0,
     }
@@ -1157,7 +1149,6 @@ async def execute_text_run(
                 deferred_tools=ctx.context.authorization.deferred_tools,
                 tool_specs=ctx.context.authorization.tool_specs,
                 allowed_names=ctx.context.authorization.allowed_names,
-                skill_files=ctx.skill_files,
                 summarizer=summarize_step_history,
                 budget_observer=observe_budget,
             )

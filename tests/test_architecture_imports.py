@@ -373,7 +373,7 @@ def test_domain_internal_boundaries() -> None:
 def test_tools_domain_and_api_boundaries() -> None:
     _assert_no_forbidden_imports(
         APP_ROOT / "services" / "tools",
-        ("app.services.workspace", "app.services.skills", "app.services.mcp", "app.models.mcp"),
+        ("app.services.workspace", "app.services.skills", "app.services.mcp", "app.models.mcp", "app.models.skill"),
     )
     tools_api = APP_ROOT / "api" / "v1" / "tools.py"
     api_hits = [
@@ -424,6 +424,46 @@ def test_mcp_stays_pure_and_encapsulated() -> None:
     assert not model_violations, "app.models.mcp 仅允许在 app/services/mcp/ 内部访问:\n" + "\n".join(model_violations)
 
 
+def test_skills_stays_pure_and_encapsulated() -> None:
+    skills_dir = APP_ROOT / "services" / "skills"
+    subdirs = [p.name for p in skills_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
+    assert not subdirs, f"app/services/skills/ 禁止子目录: {subdirs}"
+    files = {p.name for p in skills_dir.glob("*.py")}
+    expected = {"__init__.py", "package.py", "registry.py", "bindings.py", "tool_source.py"}
+    assert files == expected, f"app/services/skills/ 仅允许 4 个领域模块: {files ^ expected}"
+    _assert_no_forbidden_imports(
+        skills_dir,
+        (
+            "app.services.harness",
+            "app.services.sessions",
+            "app.services.workspace",
+            "app.services.agents",
+            "app.services.mcp",
+            "app.services.worker",
+        ),
+    )
+    package_path = skills_dir / "package.py"
+    package_forbidden = ("sqlalchemy", "app.models", "app.services")
+    package_hits = [
+        f"app/services/skills/package.py:{lineno} -> {mod}"
+        for lineno, mod in _imported_modules(package_path)
+        if any(mod == prefix or mod.startswith(f"{prefix}.") for prefix in package_forbidden)
+    ]
+    assert not package_hits, "app/services/skills/package.py 必须保持零数据库与零跨服务依赖:\n" + "\n".join(package_hits)
+    model_violations: list[str] = []
+    for path in sorted(APP_ROOT.rglob("*.py")):
+        rel = path.relative_to(APP_ROOT.parent)
+        parts = rel.parts
+        if len(parts) >= 3 and parts[1] == "models":
+            continue
+        if len(parts) >= 4 and parts[1] == "services" and parts[2] == "skills":
+            continue
+        for lineno, module_name in _imported_modules(path):
+            if module_name == "app.models.skill" or module_name.startswith("app.models.skill."):
+                model_violations.append(f"{rel}:{lineno} -> {module_name}")
+    assert not model_violations, "app.models.skill 仅允许在 app/services/skills/ 内部访问:\n" + "\n".join(model_violations)
+
+
 def test_harness_stays_pure_and_decoupled() -> None:
     harness_dir = APP_ROOT / "services" / "harness"
     subdirs = [p.name for p in harness_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
@@ -431,7 +471,10 @@ def test_harness_stays_pure_and_decoupled() -> None:
     files = {p.name for p in harness_dir.glob("*.py")}
     expected = {"__init__.py", "prompts.py", "context.py", "graph.py", "engine.py"}
     assert files == expected, f"app/services/harness/ 仅允许 4 个内核文件: {files ^ expected}"
-    _assert_no_forbidden_imports(harness_dir, ("app.services.sessions", "app.services.worker", "app.services.mcp"))
+    _assert_no_forbidden_imports(
+        harness_dir,
+        ("app.services.sessions", "app.services.worker", "app.services.mcp", "app.services.skills"),
+    )
     runs_api = APP_ROOT / "api" / "v1" / "runs.py"
     runs_hits = [
         f"app/api/v1/runs.py:{lineno} -> {mod}"

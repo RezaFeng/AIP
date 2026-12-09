@@ -612,3 +612,43 @@ def test_drop_cost_budget_and_pricing_migration_roundtrip(tmp_path: Path) -> Non
         assert {"max_estimated_cost", "estimated_cost", "cost_input_price", "cost_output_price", "cost_currency"} <= run_columns
     migrate("upgrade", "head")
     asyncio.run(verify_head_schema())
+
+
+def test_skill_immutable_package_migration_104_roundtrip(tmp_path: Path) -> None:
+    """验证 104 迁移干净移除在线草稿/脚本/文件明细表与 UserTool.skill_id，并支持可逆降级重升。"""
+    database = tmp_path / "skill-104-migration.db"
+    env = os.environ.copy()
+    env.update(
+        {
+            "DB_BACKEND": "sqlite",
+            "SQLITE_DATABASE": str(database),
+        },
+    )
+    root = Path(__file__).resolve().parents[1]
+
+    def migrate(*args: str) -> None:
+        subprocess.run([sys.executable, "-m", "alembic", *args], cwd=root, env=env, check=True, capture_output=True, text=True)
+
+    migrate("upgrade", "103")
+    migrate("upgrade", "104")
+
+    with sqlite3.connect(database) as connection:
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert not ({"yp_skill_draft", "yp_skill_script", "yp_skill_version_file"} & tables)
+        sv_cols = {row[1] for row in connection.execute("PRAGMA table_info(yp_skill_version)")}
+        assert {"package_artifact_id", "allowed_tools", "has_scripts", "frontmatter_meta", "file_count", "total_bytes"} <= sv_cols
+        assert "files" not in sv_cols
+        tool_cols = {row[1] for row in connection.execute("PRAGMA table_info(yp_user_tool)")}
+        assert "skill_id" not in tool_cols
+
+    migrate("downgrade", "103")
+    with sqlite3.connect(database) as connection:
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert {"yp_skill_draft", "yp_skill_script", "yp_skill_version_file"} <= tables
+        sv_cols = {row[1] for row in connection.execute("PRAGMA table_info(yp_skill_version)")}
+        assert "files" in sv_cols
+        tool_cols = {row[1] for row in connection.execute("PRAGMA table_info(yp_user_tool)")}
+        assert "skill_id" in tool_cols
+
+    migrate("upgrade", "head")
+    migrate("check")

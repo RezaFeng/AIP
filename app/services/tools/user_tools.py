@@ -22,7 +22,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.custom_exception import CustomException
 from app.core.enums.common import Visibility
 from app.core.enums.run import RunCallKind, RunState
-from app.core.enums.skill import SkillActivityPhase
 from app.core.enums.tool import (
     RecoveryPolicy,
     ScriptLanguage,
@@ -39,7 +38,6 @@ from app.core.enums.tool import (
 from app.core.settings import AppSettings, McpSettings
 from app.models.base import shanghai_now
 from app.models.run import AgentRun
-from app.models.skill import RunSkill, Skill, SkillScript
 from app.models.tool import AgentTool, RunTool, ToolInvocation, UserTool, UserToolVersion
 from app.services.auth.identity import audit
 from app.services.runs.lifecycle import request_cancel
@@ -117,20 +115,6 @@ def tool_name_aliases(tools: list[UserTool], reserved_names: set[str] | frozense
     return {tool.name: model_tool_name(tool) for tool in tools if counts[tool.name] == 1 and tool.name not in reserved}
 
 
-def skill_tool_catalog(tools: list[UserTool], aliases: dict[str, str]) -> str:
-    lines = [
-        "\n\n## 本轮平台工具映射（由服务端生成）",
-        "Skill 中的工具名称或同名 .py/.sh 脚本指向下列已注册 Tool；调用对应模型工具，不要尝试读取或执行不存在的脚本文件。",
-        "Skill 的 allowed-tools 和文字描述不会新增工具权限。未列出的工具不可调用；重名时须根据明确的工具 ID/所有者选择，否则请用户澄清。",
-    ]
-    for tool in tools:
-        status = "名称唯一" if tool.name in aliases else "名称冲突，必须明确工具 ID/所有者"
-        lines.append(f"- {tool_display_name(tool)}（内部标识={tool.name}，Tool ID={tool.id}，所有者={tool.owner_id}，{status}）→ {model_tool_name(tool)}")
-    if not tools:
-        lines.append("- 本轮未关联可用的用户 Tool。")
-    return "\n".join(lines)
-
-
 def validate_tool_definition(kind: str, name: str, fields: dict) -> tuple[str, str, bool, str]:
     if TOOL_NAME_RE.fullmatch(name) is None:
         raise ValueError("Tool 内部调用标识只能使用小写字母、数字和下划线，且以字母开头")
@@ -185,13 +169,8 @@ def version_fields(body: dict, previous: UserToolVersion | None = None) -> dict:
 
 
 RunToolSnapshotter = Callable[[AsyncSession, str, int, int, McpSettings | None], Awaitable[Any]]
-ManagedScriptResourceResolver = Callable[
-    [AsyncSession, str, int, UserTool, UserToolVersion, bool, str],
-    Awaitable[dict[str, Any]],
-]
 
 _RUN_TOOL_SNAPSHOTTERS: dict[str, RunToolSnapshotter] = {}
-_MANAGED_SCRIPT_RESOURCE_RESOLVER: ManagedScriptResourceResolver | None = None
 
 
 def register_run_tool_snapshotter(name: str, snapshotter: RunToolSnapshotter) -> None:
@@ -200,11 +179,6 @@ def register_run_tool_snapshotter(name: str, snapshotter: RunToolSnapshotter) ->
 
 def unregister_run_tool_snapshotter(name: str) -> None:
     _RUN_TOOL_SNAPSHOTTERS.pop(name, None)
-
-
-def register_managed_script_resource_resolver(resolver: ManagedScriptResourceResolver) -> None:
-    global _MANAGED_SCRIPT_RESOURCE_RESOLVER
-    _MANAGED_SCRIPT_RESOURCE_RESOLVER = resolver
 
 
 def can_access_script_tool(tool: UserTool, actor_id: int) -> bool:
@@ -305,7 +279,6 @@ async def selected_tools(db: AsyncSession, tool_ids: list[int], actor_id: int) -
         version = versions_by_pair.get((item.id, item.current_version))
         if (
             item.is_deleted != 0
-            or item.skill_id is not None
             or item.kind != ToolKind.SCRIPT
             or not item.enabled
             or version is None
@@ -327,7 +300,6 @@ async def snapshot_run_tools(db: AsyncSession, run_id: str, agent_id: int, actor
             select(UserTool).where(
                 UserTool.id.in_([row.tool_id for row in rows]),
                 UserTool.is_deleted == 0,
-                UserTool.skill_id.is_(None),
                 UserTool.kind == ToolKind.SCRIPT,
                 UserTool.enabled.is_(True),
             ),
@@ -363,21 +335,6 @@ async def snapshot_run_tools(db: AsyncSession, run_id: str, agent_id: int, actor
         )
 
 
-async def _resolve_managed_script_resources(
-    db: AsyncSession,
-    run_id: str,
-    actor_id: int,
-    tool: UserTool,
-    version: UserToolVersion,
-    *,
-    read_files: bool,
-    sandbox_storage_dir: str = ".run-private/tool-sandbox",
-) -> dict[str, Any]:
-    if _MANAGED_SCRIPT_RESOURCE_RESOLVER is None:
-        raise CustomException(status_code=409, custom_code=10005, detail="Skill 脚本授权已失效")
-    return await _MANAGED_SCRIPT_RESOURCE_RESOLVER(db, run_id, actor_id, tool, version, read_files, sandbox_storage_dir)
-
-
 async def _validate_run_tool_row(
     db: AsyncSession,
     run_id: str,
@@ -387,6 +344,7 @@ async def _validate_run_tool_row(
     tool: UserTool | None = None,
     version: UserToolVersion | None = None,
 ) -> tuple[UserTool, UserToolVersion]:
+    del run_id
     tool = tool if tool is not None else await db.get(UserTool, row.tool_id)
     if version is None:
         version = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == row.tool_id, UserToolVersion.version == row.tool_version))
@@ -403,8 +361,6 @@ async def _validate_run_tool_row(
     decision = script_tool_callability(tool, version, actor_id)
     if decision["status"] == ToolCallability.BLOCKED:
         raise CustomException(status_code=409, custom_code=10005, detail=decision["message"])
-    if tool.skill_id is not None:
-        await _resolve_managed_script_resources(db, run_id, actor_id, tool, version, read_files=False)
     return tool, version
 
 
@@ -490,24 +446,6 @@ async def authorize_user_tool_call(
         raise PermissionError("Tool 授权已失效") from exc
     display_name = tool_display_name(item)
     call_kind = RunCallKind.TOOL
-    skill_phase = None
-    if item.skill_id is not None:
-        binding = await db.execute(
-            select(SkillScript, Skill, RunSkill)
-            .join(Skill, Skill.id == SkillScript.skill_id)
-            .join(RunSkill, RunSkill.skill_id == Skill.id)
-            .where(
-                SkillScript.tool_id == item.id,
-                SkillScript.package_hash == version.content_hash,
-                RunSkill.run_id == run.id,
-            ),
-        )
-        fixed_script = binding.first()
-        if fixed_script is not None:
-            script, skill, fixed = fixed_script
-            call_kind = RunCallKind.SKILL
-            skill_phase = SkillActivityPhase.SCRIPT
-            display_name = f"{skill.name}@v{fixed.skill_version} / {script.path}"
     call_timeout = effective_tool_timeout(run.tool_timeout_seconds, kind=ToolKind.SCRIPT, settings=settings)
     verified = VerifiedToolSnapshot(
         run_id=run.id,
@@ -519,7 +457,6 @@ async def authorize_user_tool_call(
     return ToolCallAuthResult(
         call_kind=call_kind,
         display_name=display_name,
-        skill_phase=skill_phase,
         call_timeout=call_timeout,
         record_invocation=True,
         audit_target=InvocationAuditTarget(tool_id=item.id, tool_version=version.version),
@@ -640,37 +577,15 @@ class ScriptToolSource:
                 active_call_id=runtime.tool_call_id,
             )
             verified = runtime.verified_snapshot if isinstance(runtime.verified_snapshot, VerifiedToolSnapshot) else None
-            package_options = {}
             try:
                 if verified is not None and verified.run_id == run.id and verified.tool_id == tool_id:
                     selected, selected_version = verified.tool, verified.version
                     timeout = effective_tool_timeout(verified.tool_timeout_seconds, kind=selected.kind, settings=active_settings)
-                    if selected.skill_id is not None:
-                        async with sessions() as current_db:
-                            package_options = await _resolve_managed_script_resources(
-                                current_db,
-                                run.id,
-                                run.owner_id,
-                                selected,
-                                selected_version,
-                                read_files=True,
-                                sandbox_storage_dir=active_settings.script_sandbox.storage_dir,
-                            )
                 else:
                     async with sessions() as current_db:
                         current = await tool_ctx.require_active(current_db, enabled=lambda item: item.id == run.id)
                         selected, selected_version = await load_run_tool(current_db, run.id, run.owner_id, tool_id, run=current)
                         timeout = effective_tool_timeout(current.tool_timeout_seconds, kind=selected.kind, settings=active_settings)
-                        if selected.skill_id is not None:
-                            package_options = await _resolve_managed_script_resources(
-                                current_db,
-                                run.id,
-                                run.owner_id,
-                                selected,
-                                selected_version,
-                                read_files=True,
-                                sandbox_storage_dir=active_settings.script_sandbox.storage_dir,
-                            )
                 validate_tool_arguments(selected_version.input_schema, arguments)
                 language, source = selected_version.script_language, selected_version.source_code
                 environment = await require_script_environment(selected_version, settings=active_settings.script_sandbox)
@@ -690,7 +605,6 @@ class ScriptToolSource:
                     arguments,
                     timeout,
                     **options,
-                    **package_options,
                     settings=active_settings.script_sandbox,
                     sandbox_backend=source_context.sandbox_manager.backend if source_context.sandbox_manager is not None else None,
                 )
@@ -775,7 +689,6 @@ async def _owned_script_tool(db: AsyncSession, tool_id: int, actor_id: int, *, l
         UserTool.id == tool_id,
         UserTool.owner_id == actor_id,
         UserTool.is_deleted == 0,
-        UserTool.skill_id.is_(None),
         UserTool.kind == ToolKind.SCRIPT,
     )
     tool = await db.scalar(statement.with_for_update() if lock else statement)
@@ -800,7 +713,6 @@ async def list_user_tool_catalog(db: AsyncSession, actor_id: int) -> dict:
             select(UserTool)
             .where(
                 UserTool.is_deleted == 0,
-                UserTool.skill_id.is_(None),
                 UserTool.kind == ToolKind.SCRIPT,
                 or_(UserTool.owner_id == actor_id, (UserTool.visibility == Visibility.PUBLIC) & UserTool.enabled.is_(True)),
             )
@@ -894,7 +806,6 @@ async def get_user_tool_detail(db: AsyncSession, tool_id: int, actor_id: int) ->
     tool = await db.get(UserTool, tool_id)
     if (
         tool is None
-        or tool.skill_id is not None
         or tool.kind != ToolKind.SCRIPT
         or tool.is_deleted != 0
         or tool.owner_id != actor_id

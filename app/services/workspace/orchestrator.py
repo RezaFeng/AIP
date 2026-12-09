@@ -21,7 +21,6 @@ from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
 from app.models.session import AgentSession
-from app.models.skill import AgentSkill, Skill
 from app.models.tool import AgentTool, UserTool
 from app.models.workspace import WorkspaceDispatch
 from app.schemas.agent_session import SessionRunCreateIn
@@ -29,6 +28,7 @@ from app.services.agents.access import can_use_agent
 from app.services.mcp.bindings import list_authorized_agent_mcp_summaries
 from app.core.settings import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
 from app.services.sessions.submission import create_session_run
+from app.services.skills.bindings import list_authorized_agent_skill_summaries
 from app.services.tools.execution import extract_tool_runtime
 from app.services.tools.registry import ToolContext
 from app.services.workspace.projection import accessible_agent_ids
@@ -229,22 +229,12 @@ async def load_workspace_member_roster(
             .order_by(AgentTool.agent_id, UserTool.id),
         )
     ).all()
-    skill_rows = (
-        await db.execute(
-            select(AgentSkill.agent_id, Skill.name, Skill.description)
-            .join(Skill, Skill.id == AgentSkill.skill_id)
-            .where(AgentSkill.agent_id.in_(versions), Skill.enabled.is_(True), Skill.is_deleted == 0)
-            .order_by(AgentSkill.agent_id, Skill.id),
-        )
-    ).all()
+    skills_by_agent = await list_authorized_agent_skill_summaries(db, list(versions), owner_id, limit_per_agent=16)
     mcp_by_agent = await list_authorized_agent_mcp_summaries(db, list(versions), owner_id, limit_per_agent=16)
 
     tools_by_agent: dict[int, list[str]] = {}
     for aid, display_name, tool_name, tool_desc in tool_rows:
         tools_by_agent.setdefault(aid, []).append(f"{display_name or tool_name}: {(tool_desc or '')[:100]}")
-    skills_by_agent: dict[int, list[str]] = {}
-    for aid, skill_name, skill_desc in skill_rows:
-        skills_by_agent.setdefault(aid, []).append(f"{skill_name}: {(skill_desc or '')[:100]}")
 
     for member in roster:
         cid = member["id"]

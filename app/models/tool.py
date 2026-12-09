@@ -15,7 +15,6 @@ class UserTool(CustomBaseModel):
         {"comment": "用户创建的脚本 Tool"},
     )
 
-    skill_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True, comment="所属 Skill ID（独立工具为空）")
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="工具所有者用户 ID")
     name: Mapped[str] = mapped_column(String(64), nullable=False, comment="工具内部稳定名称")
     display_name: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="工具展示名称")
