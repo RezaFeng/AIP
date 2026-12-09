@@ -90,7 +90,7 @@ sequenceDiagram
 
 | 阶段 | 核心代码 | 行为 |
 | --- | --- | --- |
-| 请求与授权 | [tools.py](../app/api/v1/tools.py)：`create_tool`、`update_tool`、`get_tool`；[security.py](../app/core/security.py)：`get_current_admin` | 开发前端 `/api/v1` 经 Vite 代理到 API。API 验证 Bearer、用户/登录会话及资源访问权；校验参数结构、Python 语法和依赖声明后，将 Tool 与版本分别写入 `yp_user_tool`、`yp_user_tool_version`。 |
+| 请求与授权 | [tools.py](../app/api/v1/tools.py) 与 [user_tools.py](../app/services/tools/user_tools.py)（`create_user_tool`、`update_user_tool`、`get_user_tool_detail`、`test_user_tool`）；[security.py](../app/core/security.py)：`get_current_admin` | 开发前端 `/api/v1` 经 Vite 代理到 API。API 作为薄路由委托 `user_tools.py` 校验权限、参数结构、Python 语法和依赖声明，将 Tool 与版本分别写入 `yp_user_tool`、`yp_user_tool_version`。 |
 | 后台领取 | [run_worker.py](../app/cli/run_worker.py)；[script_runner.py](../app/services/tools/sandbox/script_runner.py)：`pin_script_image` | 独立异步任务与受控预构建镜像白名单策略协同管理脚本环境记录，保存固定镜像标识与状态，避免运行期在业务容器内构建依赖。 |
 | 缓存与安装 | `script_runner.py`：`initial_environment_fields`、`environment_output` | 按受控镜像标识与版本记录复用已验证的脚本运行环境，不再在业务容器内动态安装依赖。 |
 | 试运行验证 | `tools.py`：`test_tool`；`script_runner.py`：`require_script_environment` | 仅创建者可调用，先按 JSON Schema 校验参数，再确认环境状态与固定镜像标识；执行成功后重新确认版本未变化，才写验证状态、启用状态和审计。 |
@@ -333,7 +333,7 @@ HTTP 连接支持 `auth_type=none/bearer/api_key`；主密钥分别使用 `beare
 ### Tool 治理与并发配额
 
 - 连接凭据轮换、清除与停用统一在 [mcp_connections.py](../app/api/v1/mcp_connections.py) 处理，并自动取消受影响的活动 Run。
-- 工具调用（含发现与试运行）共用数据库名额：默认全局/用户/Run 为 16/4/2；脚本依赖准备按全局/用户 2/1 限制。工具满额直接返回 429 或 `tool_capacity_exceeded`，审批等待不占名额。
+- 重计算与外部网络工具调用（`CodeExecutionToolSource`、`ScriptToolSource`、`SkillScriptRunnerToolSource`、`McpToolSource`，含发现与试运行，`uses_execution_slot=True`）共用数据库名额：默认全局/用户/Run 为 16/4/2；轻量文件/元数据/结果/交付工具（`WorkspaceToolSource`、`SessionFileToolSource`、`ToolResultReaderSource`、`WorkspaceDeliveryToolSource` 等）声明 `uses_execution_slot=False`，跳过 `ToolExecutionGate` 锁竞争；脚本依赖准备按全局/用户 2/1 限制。工具满额直接返回 429 或 `tool_capacity_exceeded`，审批等待不占名额。
 - 资源巡检命令：`uv run python -m app.cli.reconcile_tool_resources`。
 - 配置及默认值见 `.env.example`（`MCP_RESPONSE_MAX_BYTES`、`MCP_DISCOVERY_MAX_TOOLS`、`MCP_DISCOVERY_MAX_BYTES`、`TOOL_CALL_*_LIMIT`、`TOOL_PREPARATION_*_LIMIT`、`TOOL_STORAGE_*`、`TOOL_RESOURCE_*`）。
 
@@ -386,7 +386,7 @@ AG-UI `resume.payload` 的项目扩展：
 
 ### Run 内 MCP 会话与运行期执行
 
-常驻 Worker 为每个 Run 在进程内维护独立的轻量化客户端池，入口分别为 [sessions.py](../app/services/mcp/sessions.py)（`RunMcpSessions`）、[provider.py](../app/services/mcp/provider.py)（`McpToolProvider`）、[sdk_adapter.py](../app/services/mcp/sdk_adapter.py)（取消通知、目录缓存与 `notifications/tools/list_changed` 监听）、[tools.py](../app/services/mcp/tools.py)（传输限流、兼容性校验与错误回传）以及 [assembly.py](../app/services/tools/assembly.py)（`McpToolSource` 与 `WorkerToolResolver`）。
+常驻 Worker 为每个 Run 在进程内维护独立的轻量化客户端池，入口分别为 [sessions.py](../app/services/mcp/sessions.py)（`RunMcpSessions`）、[provider.py](../app/services/mcp/provider.py)（`McpToolProvider`）、[sdk_adapter.py](../app/services/mcp/sdk_adapter.py)（取消通知、目录缓存与 `notifications/tools/list_changed` 监听）、[tools.py](../app/services/mcp/tools.py)（传输限流、兼容性校验与错误回传）、[tool_source.py](../app/services/mcp/tool_source.py)（`McpToolSource`）以及 [assembly.py](../app/services/tools/assembly.py)（`WorkerToolResolver`）。
 
 运行期以实时的 `McpConnection` 作为连接配置与凭据的单一真相源；每次 HTTP 响应独立按 `MCP_RESPONSE_MAX_BYTES` 限流；结果脱敏在 [results.py](../app/services/mcp/results.py) 中仅针对连接凭据与敏感鉴权字段执行，普通文本不会被误清空。无状态 Streamable HTTP 连接支持同连接并发调用与断连透明重建；有状态连接（服务端协商 `Mcp-Session-Id` 或显式 `stateful=true`）在同一 Run 内串行复用。Run 结束或中断退出时由 [engine.py](../app/services/harness/engine.py) 统一调用 `close_run` 释放资源（HTTP 尽力发送 `DELETE`），不维护跨 Worker 的数据库 MCP 归属租约表。
 
@@ -440,14 +440,14 @@ GET /api/v1/artifacts/{artifact_id}/result-page?expected_sha256=<sha256>&offset=
 
 ## MCP 工具搜索与按需 Schema
 
-默认 `MCP_TOOL_SCHEMA_MODE=static`，保留每次向模型绑定本轮全部有效工具 Schema 的行为。工具较多时，维护者可在 API/Worker 的一致配置中设为 `dynamic`。此设置只改变模型接收哪些参数声明；Agent 关联、RunTool 固定版本、当前用户授权、凭据借用、审批和实际执行入口沿用原规则。内置系统工具（目录唯一数据源见 [builtin_catalog.py](../app/services/tools/definitions.py)）仍按原方式绑定；当已绑定用户 Tool 超过 10 个时，脚本工具亦与 MCP 工具一并按需延迟加载。
+默认 `MCP_TOOL_SCHEMA_MODE=static`，保留每次向模型绑定本轮全部有效工具 Schema 的行为。工具较多时，维护者可在 API/Worker 的一致配置中设为 `dynamic`。此设置只改变模型接收哪些参数声明；Agent 关联、RunTool 固定版本、当前用户授权、凭据借用、审批和实际执行入口沿用原规则。内置系统工具目录由各 `ToolSource.catalog_entries` 动态派生（见 [registry.py](../app/services/tools/registry.py) 与 [definitions.py](../app/services/tools/definitions.py)），按原方式绑定；当已绑定动态候选工具超过阈值（20）或设为 `dynamic` 时，脚本工具亦与 MCP 工具一并按需延迟加载。
 
-动态模式存在延迟加载工具时提供平台工具 `tool_search`。模型调用 `tool_search(query, limit=5, offset=0)`，搜索本轮已解析且仍有权限的 MCP/脚本 Tool 集合；不扫描全站工具、不调用远端发现、不连接未关联的连接，也不执行业务操作。
+动态模式存在延迟加载工具时提供平台工具 `tool_search`（[tool_search.py](../app/services/tools/tool_search.py)）。模型调用 `tool_search(query, limit=5, offset=0)`，直接基于本轮已解析的 `deferred_tools` 与 `ToolSpec` 元数据结合 `denied_tool_names` 在内存中检索；不扫描全站工具、不调用远端发现、不连接未关联的连接，也不执行业务操作。
 
 - `query` 为 1—512 字符，可填用途关键词、显示名称、内部名称、远端函数名或完整模型调用标识；`*` 可列出本轮允许搜索的工具。排序采用本地名称/关键词和中文片段匹配，空白查询返回无匹配。
 - `limit` 为 1—10，默认 5；`offset` 为非负偏移，最大 100000，仅控制单次搜索页大小。
 - 搜索结果包含稳定模型标识、Tool ID、Run 固定工具版本、连接 ID（若适用）、远端函数名和有界用途摘要，不返回地址、凭据或完整参数 Schema。
-- 同轮连续或并行搜索通过 `merge_selection`（见 [tool_search.py](../app/services/mcp/tool_search.py)）按最近使用顺序累加去重并保留最近 20 个已加载工具；猜测尚未加载的调用标识只收到未执行反馈。
+- 同轮连续或并行搜索通过 `merge_selection`（见 [tool_search.py](../app/services/tools/tool_search.py)）按最近使用顺序累加去重并保留最近 20 个已加载工具；猜测尚未加载的调用标识只收到未执行反馈。
 - 选择保存在图检查点中并绑定当前 Run ID，跨审批恢复会重新核对固定版本与权限，同一线程的新 Run 不自动继承上一轮选择；已拒绝工具不进入搜索结果或后续绑定。
 - 同名工具用 `user_tool_<id>_<name>` 区分；Skill `required_tools` 不因搜索而新增权限。
 

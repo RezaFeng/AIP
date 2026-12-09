@@ -1,4 +1,5 @@
 import base64
+from collections.abc import Sequence
 import json
 from pathlib import Path
 import re
@@ -6,12 +7,15 @@ from typing import Annotated, Any, Literal
 
 from langchain_core.tools import BaseTool, ToolException, tool
 from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.model import ModelCapability
+from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.core.settings import AppSettings
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
-from app.services.tools.registry import ToolContext
+from app.services.tools.builtin.session_files import has_workspace_file_access
+from app.services.tools.registry import ToolCatalogEntry, ToolContext, ToolSourceContext, ToolSpec
 from app.services.tools.sandbox.contract import MAX_WORKSPACE_IMAGE_BYTES, MAX_WORKSPACE_TEXT_BYTES, SandboxInstance
 from app.services.tools.sandbox.grep_kernel import (
     DEFAULT_GREP_RESULTS,
@@ -696,3 +700,170 @@ def move_workspace_file_tool(
 
     move_workspace_file.handle_tool_error = True
     return move_workspace_file
+
+
+_WRITE_WORKSPACE_ENTRY = ToolCatalogEntry(
+    model_name="write_workspace_file",
+    display_name="写入工作区文件",
+    description="写入或追加会话沙箱 /workspace 中间文本文件",
+    tier="system",
+    prompt_group="sandbox",
+)
+_EDIT_WORKSPACE_ENTRY = ToolCatalogEntry(
+    model_name="edit_workspace_file",
+    display_name="编辑工作区文件",
+    description="精确替换会话沙箱 /workspace 文本文件片段（支持单次替换或最多 50 项原子批量 edits）并返回带行号上下文预览",
+    tier="system",
+    prompt_group="sandbox",
+)
+_READ_WORKSPACE_ENTRY = ToolCatalogEntry(
+    model_name="read_workspace_file",
+    display_name="读取工作区文件",
+    description="按行号范围分页读取会话沙箱 /workspace 或只读 /input 文本文件，并在视觉模型下直接查看图片",
+    tier="system",
+    prompt_group="sandbox",
+)
+_GLOB_WORKSPACE_ENTRY = ToolCatalogEntry(
+    model_name="glob_workspace_files",
+    display_name="匹配工作区文件",
+    description="按通配符与目录范围检索会话沙箱 /workspace 或只读 /input 文件清单（按修改时间倒序）",
+    tier="system",
+    prompt_group="sandbox",
+)
+_GREP_WORKSPACE_ENTRY = ToolCatalogEntry(
+    model_name="grep_workspace_files",
+    display_name="检索工作区内容",
+    description="按正则表达式或字面量检索会话沙箱 /workspace 或只读 /input 文本内容与行号上下文",
+    tier="system",
+    prompt_group="sandbox",
+)
+_DELETE_WORKSPACE_ENTRY = ToolCatalogEntry(
+    model_name="delete_workspace_file",
+    display_name="删除工作区文件",
+    description="删除会话沙箱 /workspace 中的指定文件（拒绝操作只读 /input）",
+    tier="system",
+    prompt_group="sandbox",
+)
+_MOVE_WORKSPACE_ENTRY = ToolCatalogEntry(
+    model_name="move_workspace_file",
+    display_name="移动工作区文件",
+    description="在会话沙箱 /workspace 内移动或重命名指定文件（拒绝操作只读 /input）",
+    tier="system",
+    prompt_group="sandbox",
+)
+
+
+class WorkspaceToolSource:
+    catalog_entries: tuple[ToolCatalogEntry, ...] = (
+        _WRITE_WORKSPACE_ENTRY,
+        _EDIT_WORKSPACE_ENTRY,
+        _READ_WORKSPACE_ENTRY,
+        _GLOB_WORKSPACE_ENTRY,
+        _GREP_WORKSPACE_ENTRY,
+        _DELETE_WORKSPACE_ENTRY,
+        _MOVE_WORKSPACE_ENTRY,
+    )
+
+    async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
+        if not await has_workspace_file_access(db, run, context=context):
+            return ()
+        return (
+            ToolSpec(
+                name=_WRITE_WORKSPACE_ENTRY.model_name,
+                factory=lambda tool_context: write_workspace_file_tool(
+                    tool_context,
+                    sandbox_manager=context.sandbox_manager,
+                ),
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.IDEMPOTENT,
+                display_name=_WRITE_WORKSPACE_ENTRY.display_name,
+                prompt_group=_WRITE_WORKSPACE_ENTRY.prompt_group,
+                uses_execution_slot=False,
+            ),
+            ToolSpec(
+                name=_EDIT_WORKSPACE_ENTRY.model_name,
+                factory=lambda tool_context: edit_workspace_file_tool(
+                    tool_context,
+                    sandbox_manager=context.sandbox_manager,
+                ),
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.IDEMPOTENT,
+                display_name=_EDIT_WORKSPACE_ENTRY.display_name,
+                prompt_group=_EDIT_WORKSPACE_ENTRY.prompt_group,
+                uses_execution_slot=False,
+            ),
+            ToolSpec(
+                name=_READ_WORKSPACE_ENTRY.model_name,
+                factory=lambda tool_context: read_workspace_file_tool(
+                    tool_context,
+                    sandbox_manager=context.sandbox_manager,
+                ),
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+                display_name=_READ_WORKSPACE_ENTRY.display_name,
+                prompt_group=_READ_WORKSPACE_ENTRY.prompt_group,
+                uses_execution_slot=False,
+            ),
+            ToolSpec(
+                name=_GLOB_WORKSPACE_ENTRY.model_name,
+                factory=lambda tool_context: glob_workspace_files_tool(
+                    tool_context,
+                    sandbox_manager=context.sandbox_manager,
+                ),
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+                display_name=_GLOB_WORKSPACE_ENTRY.display_name,
+                prompt_group=_GLOB_WORKSPACE_ENTRY.prompt_group,
+                uses_execution_slot=False,
+            ),
+            ToolSpec(
+                name=_GREP_WORKSPACE_ENTRY.model_name,
+                factory=lambda tool_context: grep_workspace_files_tool(
+                    tool_context,
+                    sandbox_manager=context.sandbox_manager,
+                ),
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.SAFE,
+                display_name=_GREP_WORKSPACE_ENTRY.display_name,
+                prompt_group=_GREP_WORKSPACE_ENTRY.prompt_group,
+                uses_execution_slot=False,
+            ),
+            ToolSpec(
+                name=_DELETE_WORKSPACE_ENTRY.model_name,
+                factory=lambda tool_context: delete_workspace_file_tool(
+                    tool_context,
+                    sandbox_manager=context.sandbox_manager,
+                ),
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.IDEMPOTENT,
+                display_name=_DELETE_WORKSPACE_ENTRY.display_name,
+                prompt_group=_DELETE_WORKSPACE_ENTRY.prompt_group,
+                uses_execution_slot=False,
+            ),
+            ToolSpec(
+                name=_MOVE_WORKSPACE_ENTRY.model_name,
+                factory=lambda tool_context: move_workspace_file_tool(
+                    tool_context,
+                    sandbox_manager=context.sandbox_manager,
+                ),
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.IDEMPOTENT,
+                display_name=_MOVE_WORKSPACE_ENTRY.display_name,
+                prompt_group=_MOVE_WORKSPACE_ENTRY.prompt_group,
+                uses_execution_slot=False,
+            ),
+        )

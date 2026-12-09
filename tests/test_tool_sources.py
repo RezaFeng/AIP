@@ -319,11 +319,11 @@ def test_all_builtin_tools_have_rich_ssot_schemas_and_zero_builtin_prompt_fragme
     from app.models.run import AgentRun
     from app.models.skill import RunSkill, Skill, SkillVersion
     from app.services.skills.tool_sources import SkillScriptRunnerToolSource, SkillToolSource
-    from app.services.tools.assembly import WorkspaceToolSource
     from app.services.tools.builtin.ask_user import AskUserToolSource
     from app.services.tools.builtin.code_execution import CodeExecutionToolSource
     from app.services.tools.builtin.session_files import SessionFileToolSource
     from app.services.tools.builtin.task_list import TaskListToolSource
+    from app.services.tools.builtin.workspace import WorkspaceToolSource
     from app.services.workspace.handoff import read_workspace_delivery_tool
     from app.services.workspace.orchestrator import workspace_delegation_tool
 
@@ -440,6 +440,8 @@ def test_all_builtin_tools_have_rich_ssot_schemas_and_zero_builtin_prompt_fragme
                 "read_workspace_file",
                 "glob_workspace_files",
                 "grep_workspace_files",
+                "delete_workspace_file",
+                "move_workspace_file",
                 "execute_python",
                 "execute_bash",
                 "update_task_list",
@@ -480,6 +482,8 @@ def test_dynamic_catalog_and_reserved_names_derive_from_registered_sources() -> 
         "read_workspace_file",
         "glob_workspace_files",
         "grep_workspace_files",
+        "delete_workspace_file",
+        "move_workspace_file",
         "read_tool_result",
         "tool_search",
         "update_task_list",
@@ -492,6 +496,7 @@ def test_dynamic_catalog_and_reserved_names_derive_from_registered_sources() -> 
         "execute_python",
         "execute_bash",
     } <= base_names
+    assert len(base_names) == 22
     assert LEGACY_RESERVED_TOOL_NAMES <= reserved_tool_names()
     assert base_names <= reserved_tool_names()
 
@@ -534,11 +539,11 @@ def test_zero_display_name_drift_and_slot_policy_across_all_sources(tmp_path: Pa
     from app.models.skill import RunSkill, Skill, SkillVersion
     from app.models.workspace import WorkspaceDispatch
     from app.services.skills.tool_sources import SkillScriptRunnerToolSource, SkillToolSource
-    from app.services.tools.assembly import WorkspaceToolSource
     from app.services.tools.builtin.ask_user import AskUserToolSource
     from app.services.tools.builtin.code_execution import CodeExecutionToolSource
     from app.services.tools.builtin.session_files import SessionFileToolSource
     from app.services.tools.builtin.task_list import TaskListToolSource
+    from app.services.tools.builtin.workspace import WorkspaceToolSource
     from app.services.tools.builtin.tool_results import ToolResultReaderSource
     from app.services.tools.definitions import list_builtin_tools
     from app.services.tools.tool_search import TOOL_SEARCH_SPEC
@@ -673,6 +678,8 @@ def test_zero_display_name_drift_and_slot_policy_across_all_sources(tmp_path: Pa
                 "read_workspace_file",
                 "glob_workspace_files",
                 "grep_workspace_files",
+                "delete_workspace_file",
+                "move_workspace_file",
                 "read_tool_result",
                 "read_workspace_delivery",
                 "delegate_to_agent",
