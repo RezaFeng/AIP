@@ -678,3 +678,679 @@ def test_e2e_harness_run_with_mounted_skill_glob_grep_read_edit_and_publish(tmp_
             await engine.dispose()
 
     asyncio.run(scenario())
+
+
+def test_bwrap_sandbox_primitives_input_read_delete_move_and_input_grep(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        backend = LocalBwrapBackend(CodeSandboxSettings(backend="bwrap", storage_dir=str(tmp_path / "bwrap-prim")))
+        inst = await backend.create_session_sandbox(scope_key="u1:session:prim", ttl_seconds=120)
+        assert isinstance(inst, SandboxInstance)
+        try:
+            await inst.write_input_file("brief.txt", "第一行\n关键指标: 42\n第三行\n".encode("utf-8"))
+            assert await inst.read_input_file("brief.txt") == "第一行\n关键指标: 42\n第三行\n".encode("utf-8")
+
+            with pytest.raises(FileNotFoundError):
+                await inst.read_input_file("missing.txt")
+            for bad_input in ("../secret", "sub/a.txt", ".hidden", ""):
+                with pytest.raises(ValueError):
+                    await inst.read_input_file(bad_input)
+
+            await inst.write_file("drafts/a.txt", b"hello-world")
+            await inst.write_file("drafts/sub/keep.txt", b"stay")
+            with pytest.raises(ValueError):
+                await inst.delete_file("drafts/sub")
+            with pytest.raises(FileNotFoundError):
+                await inst.delete_file("drafts/missing.txt")
+            with pytest.raises(ValueError):
+                await inst.delete_file("../escape.txt")
+
+            await inst.delete_file("drafts/a.txt")
+            with pytest.raises(FileNotFoundError):
+                await inst.read_file("drafts/a.txt")
+
+            await inst.write_file("src/report.md", b"report-body")
+            moved_size = await inst.move_file("src/report.md", "archive/2026/final.md")
+            assert moved_size == len(b"report-body")
+            assert await inst.read_file("archive/2026/final.md") == b"report-body"
+            with pytest.raises(FileNotFoundError):
+                await inst.read_file("src/report.md")
+
+            await inst.write_file("src/v2.md", b"new-version-body")
+            with pytest.raises(ValueError):
+                await inst.move_file("src/v2.md", "archive/2026/final.md", overwrite=False)
+            assert await inst.read_file("src/v2.md") == b"new-version-body"
+            assert await inst.read_file("archive/2026/final.md") == b"report-body"
+
+            overwritten_size = await inst.move_file("src/v2.md", "archive/2026/final.md", overwrite=True)
+            assert overwritten_size == len(b"new-version-body")
+            assert await inst.read_file("archive/2026/final.md") == b"new-version-body"
+            with pytest.raises(FileNotFoundError):
+                await inst.read_file("src/v2.md")
+            with pytest.raises(FileNotFoundError):
+                await inst.move_file("src/nope.md", "archive/other.md")
+
+            in_grep = await inst.grep_files(WorkspaceGrepQuery(pattern="关键指标", root="input"))
+            assert in_grep["path"] == "/input"
+            assert in_grep["matched_files"] == 1
+            assert in_grep["matches"][0]["path"] == "/input/brief.txt"
+            assert in_grep["matches"][0]["workspace_path"] == "/input/brief.txt"
+            assert in_grep["matches"][0]["lines"] == ["2:关键指标: 42"]
+
+            in_files = await inst.grep_files(
+                WorkspaceGrepQuery(pattern="42", path="/input/brief.txt", output_mode="files_with_matches", root="input")
+            )
+            assert in_files["path"] == "/input/brief.txt"
+            assert in_files["files"] == [{"path": "/input/brief.txt", "workspace_path": "/input/brief.txt"}]
+        finally:
+            await inst.destroy()
+            await backend.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_opensandbox_instance_primitives_and_input_grep(tmp_path: Path) -> None:
+    import shlex
+    from types import SimpleNamespace
+
+    from app.services.tools.sandbox.opensandbox import OpenSandboxInstance
+
+    ws_root = tmp_path / "workspace"
+    in_root = tmp_path / "input"
+    ws_root.mkdir(parents=True)
+    in_root.mkdir(parents=True)
+
+    def _map_path(remote_path: str) -> Path:
+        if remote_path.startswith("/workspace/"):
+            return ws_root / remote_path[len("/workspace/") :]
+        if remote_path == "/workspace":
+            return ws_root
+        if remote_path.startswith("/input/"):
+            return in_root / remote_path[len("/input/") :]
+        if remote_path == "/input":
+            return in_root
+        raise ValueError(remote_path)
+
+    class _FakeFiles:
+        async def read_bytes(self, path: str) -> bytes:
+            target = _map_path(path)
+            if not target.is_file():
+                raise FileNotFoundError(path)
+            return target.read_bytes()
+
+        async def write_file(self, path: str, data: bytes, mode: int = 644) -> None:
+            target = _map_path(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+
+        async def delete_files(self, paths: list[str]) -> None:
+            for p in paths:
+                target = _map_path(p)
+                if target.exists():
+                    target.unlink()
+
+        async def create_directories(self, entries) -> None:
+            for entry in entries:
+                _map_path(entry.path).mkdir(parents=True, exist_ok=True)
+
+    class _FakeCommands:
+        def __init__(self) -> None:
+            self.seen_envs: list[dict[str, str]] = []
+
+        async def run(self, command: str, opts=None):
+            envs = dict(getattr(opts, "envs", None) or {})
+            self.seen_envs.append(envs)
+            run_env = {**os.environ, **envs}
+            parts = shlex.split(command)
+            assert parts[:2] == ["python", "-c"]
+            py_src = parts[2]
+            if run_env.get("YP_GREP_ROOT") == "/input":
+                run_env["YP_GREP_ROOT"] = str(in_root)
+            elif run_env.get("YP_GREP_ROOT") == "/workspace":
+                run_env["YP_GREP_ROOT"] = str(ws_root)
+            else:
+                py_src = py_src.replace("base = '/workspace'", f"base = {repr(str(ws_root))}")
+            proc = subprocess.run(
+                [sys.executable, "-c", py_src],
+                capture_output=True,
+                text=True,
+                env=run_env,
+            )
+            return SimpleNamespace(
+                exit_code=proc.returncode,
+                error=None,
+                result=[],
+                logs=SimpleNamespace(
+                    stdout=[SimpleNamespace(text=proc.stdout)] if proc.stdout else [],
+                    stderr=[SimpleNamespace(text=proc.stderr)] if proc.stderr else [],
+                ),
+            )
+
+    async def scenario() -> None:
+        fake_cmds = _FakeCommands()
+        fake_sandbox = SimpleNamespace(id="osbx-1", files=_FakeFiles(), commands=fake_cmds)
+        fake_interp = SimpleNamespace()
+        fake_ctx = SimpleNamespace(id="ctx-1")
+        inst = OpenSandboxInstance(fake_sandbox, fake_interp, fake_ctx)
+        assert isinstance(inst, SandboxInstance)
+
+        await inst.write_input_file("doc.txt", "alpha\ntarget-line\n".encode("utf-8"))
+        assert await inst.read_input_file("doc.txt") == b"alpha\ntarget-line\n"
+        with pytest.raises(FileNotFoundError):
+            await inst.read_input_file("nope.txt")
+        with pytest.raises(ValueError):
+            await inst.read_input_file("../bad.txt")
+
+        await inst.write_file("a/b.txt", b"payload-1")
+        (ws_root / "a" / "dir_only").mkdir(parents=True)
+        with pytest.raises(ValueError):
+            await inst.delete_file("a/dir_only")
+        with pytest.raises(FileNotFoundError):
+            await inst.delete_file("a/missing.txt")
+
+        moved = await inst.move_file("a/b.txt", "dest/nested/c.txt")
+        assert moved == len(b"payload-1")
+        assert await inst.read_file("dest/nested/c.txt") == b"payload-1"
+        with pytest.raises(FileNotFoundError):
+            await inst.read_file("a/b.txt")
+
+        await inst.write_file("a/second.txt", b"payload-22")
+        with pytest.raises(ValueError):
+            await inst.move_file("a/second.txt", "dest/nested/c.txt", overwrite=False)
+        overwritten = await inst.move_file("a/second.txt", "dest/nested/c.txt", overwrite=True)
+        assert overwritten == len(b"payload-22")
+        assert await inst.read_file("dest/nested/c.txt") == b"payload-22"
+
+        await inst.delete_file("dest/nested/c.txt")
+        with pytest.raises(FileNotFoundError):
+            await inst.read_file("dest/nested/c.txt")
+
+        grep_res = await inst.grep_files(WorkspaceGrepQuery(pattern="target-line", root="input"))
+        assert fake_cmds.seen_envs[-1]["YP_GREP_ROOT"] == "/input"
+        assert grep_res["path"] == "/input"
+        assert grep_res["matches"][0]["path"] == "/input/doc.txt"
+        assert grep_res["matches"][0]["workspace_path"] == "/input/doc.txt"
+        assert grep_res["matches"][0]["lines"] == ["2:target-line"]
+
+    asyncio.run(scenario())
+
+
+def test_workspace_tools_unified_readonly_input_access_and_write_rejection(tmp_path: Path) -> None:
+    from langchain_core.tools import ToolException
+
+    from app.services.tools.builtin.workspace import (
+        edit_workspace_file_tool,
+        glob_workspace_files_tool,
+        grep_workspace_files_tool,
+        read_workspace_file_tool,
+        write_workspace_file_tool,
+    )
+
+    async def scenario() -> None:
+        engine, sessions, claimed, ctx, settings, manager = await _create_workspace_run_env(tmp_path)
+        try:
+            handle = await manager.acquire_for_run(sessions, claimed, settings)
+            await handle.instance.write_input_file("spec.md", "# 规范\nSLA=99.9%\n第三行\n".encode("utf-8"))
+            await handle.instance.write_input_file("data.csv", "col1,col2\n1,2\n".encode("utf-8"))
+
+            reader = read_workspace_file_tool(ctx, sandbox_manager=manager)
+            globber = glob_workspace_files_tool(ctx, sandbox_manager=manager)
+            grepper = grep_workspace_files_tool(ctx, sandbox_manager=manager)
+            writer = write_workspace_file_tool(ctx, sandbox_manager=manager)
+            editor = edit_workspace_file_tool(ctx, sandbox_manager=manager)
+
+            read_res = json.loads(await reader.ainvoke({"path": "/input/spec.md", "start_line": 1, "max_lines": 10}))
+            assert read_res["path"] == "/input/spec.md"
+            assert read_res["workspace_path"] == "/input/spec.md"
+            assert "   2\tSLA=99.9%" in read_res["content"]
+
+            glob_all = json.loads(await globber.ainvoke({"path": "/input"}))
+            assert glob_all["path"] == "/input"
+            assert {item["path"] for item in glob_all["files"]} == {"/input/spec.md", "/input/data.csv"}
+            assert all(item["workspace_path"] == item["path"] for item in glob_all["files"])
+
+            glob_md = json.loads(await globber.ainvoke({"pattern": "*.md", "path": "/input"}))
+            assert [item["path"] for item in glob_md["files"]] == ["/input/spec.md"]
+
+            grep_in = json.loads(await grepper.ainvoke({"pattern": "SLA=", "path": "/input", "fixed_strings": True}))
+            assert grep_in["path"] == "/input"
+            assert grep_in["matched_files"] == 1
+            assert grep_in["matches"][0]["path"] == "/input/spec.md"
+            assert grep_in["matches"][0]["workspace_path"] == "/input/spec.md"
+            assert grep_in["matches"][0]["lines"] == ["2:SLA=99.9%"]
+
+            grep_single = json.loads(await grepper.ainvoke({"pattern": "col1", "path": "/input/data.csv"}))
+            assert grep_single["path"] == "/input/data.csv"
+            assert grep_single["matches"][0]["path"] == "/input/data.csv"
+
+            expected_ro = "/input 为只读外部输入目录，请将生成或修改后的文件写入 /workspace"
+            for bad_target in ("/input", "/input/spec.md"):
+                with pytest.raises(ToolException) as w_exc:
+                    await writer.coroutine(path=bad_target, content="overwrite")
+                assert str(w_exc.value) == expected_ro
+                with pytest.raises(ToolException) as e_exc:
+                    await editor.coroutine(path=bad_target, old_text="a", new_text="b")
+                assert str(e_exc.value) == expected_ro
+        finally:
+            await manager.aclose()
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_read_workspace_file_multimodal_vision_and_non_vision_rejection(tmp_path: Path) -> None:
+    import base64
+    from dataclasses import dataclass
+    from decimal import Decimal
+    from langchain_core.tools import ToolException
+
+    from app.core.enums.model import ModelCapability
+    from app.models.provider import ModelCatalog, ProviderConnection
+    from app.models.session import AgentSession
+    from app.services.runs.lifecycle import claim_run, create_run
+    from app.services.tools.builtin.workspace import read_workspace_file_tool
+    from app.services.tools.registry import ToolContext
+
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00"
+        b"\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    jpg_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+
+    async def scenario() -> None:
+        engine, sessions, _, _, settings, manager = await _create_workspace_run_env(tmp_path)
+        try:
+            async with sessions.begin() as db:
+                db.add(
+                    ProviderConnection(
+                        id=1,
+                        name="p1",
+                        name_key="p1",
+                        kind="openai",
+                        base_url="http://127.0.0.1:9999/v1",
+                        creator_id=1,
+                        status=1,
+                        is_deleted=0,
+                    )
+                )
+                db.add(
+                    ModelCatalog(
+                        id=10,
+                        provider_id=1,
+                        external_id="vision-model",
+                        display_name="Vision Model",
+                        capabilities=[ModelCapability.TEXT.value, ModelCapability.TOOLS.value, ModelCapability.VISION.value],
+                        verified_capabilities=[ModelCapability.TEXT.value, ModelCapability.TOOLS.value, ModelCapability.VISION.value],
+                        context_window=65536,
+                        creator_id=1,
+                        status=1,
+                        is_deleted=0,
+                    )
+                )
+                db.add(
+                    ModelCatalog(
+                        id=11,
+                        provider_id=1,
+                        external_id="text-only-model",
+                        display_name="Text Model",
+                        capabilities=[ModelCapability.TEXT.value, ModelCapability.TOOLS.value],
+                        verified_capabilities=[ModelCapability.TEXT.value, ModelCapability.TOOLS.value],
+                        context_window=65536,
+                        creator_id=1,
+                        status=1,
+                        is_deleted=0,
+                    )
+                )
+                db.add(AgentSession(id="s-vis", owner_id=1, agent_id=1, thread_id="t-vis", title="vis"))
+                db.add(AgentSession(id="s-txt", owner_id=1, agent_id=1, thread_id="t-txt", title="txt"))
+                run_vis = await create_run(
+                    db,
+                    1,
+                    input_text="vision",
+                    agent_id=1,
+                    session_id="s-vis",
+                    thread_id="t-vis",
+                    model_id=10,
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=1024,
+                )
+                claimed_vis = await claim_run(db, run_vis.id)
+                run_txt = await create_run(
+                    db,
+                    1,
+                    input_text="text only",
+                    agent_id=1,
+                    session_id="s-txt",
+                    thread_id="t-txt",
+                    model_id=11,
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=1024,
+                )
+                claimed_txt = await claim_run(db, run_txt.id)
+
+            handle_vis = await manager.acquire_for_run(sessions, claimed_vis, settings)
+            await handle_vis.instance.write_file("charts/plot.png", png_bytes)
+            await handle_vis.instance.write_input_file("photo.jpg", jpg_bytes)
+            await handle_vis.instance.write_file("charts/huge.png", b"\x89PNG\r\n\x1a\n" + b"0" * (5 * 1024 * 1024))
+
+            handle_txt = await manager.acquire_for_run(sessions, claimed_txt, settings)
+            await handle_txt.instance.write_file("charts/plot.png", png_bytes)
+
+            ctx_vis = ToolContext(sessions, claimed_vis.id, 1, claimed_vis.lease_token, settings=settings)
+            reader_vis = read_workspace_file_tool(ctx_vis, sandbox_manager=manager)
+
+            ws_blocks = await reader_vis.ainvoke({"path": "charts/plot.png"})
+            assert isinstance(ws_blocks, list)
+            assert len(ws_blocks) == 2
+            assert ws_blocks[0]["type"] == "text"
+            meta = json.loads(ws_blocks[0]["text"])
+            assert meta == {
+                "path": "charts/plot.png",
+                "workspace_path": "/workspace/charts/plot.png",
+                "media_type": "image/png",
+                "byte_size": len(png_bytes),
+                "vision": True,
+            }
+            assert ws_blocks[1] == {
+                "type": "image_url",
+                "image_url": {"url": f"data:image/png;base64,{base64.b64encode(png_bytes).decode('ascii')}"},
+            }
+
+            in_blocks = await reader_vis.ainvoke({"path": "/input/photo.jpg"})
+            assert isinstance(in_blocks, list)
+            in_meta = json.loads(in_blocks[0]["text"])
+            assert in_meta == {
+                "path": "/input/photo.jpg",
+                "workspace_path": "/input/photo.jpg",
+                "media_type": "image/jpeg",
+                "byte_size": len(jpg_bytes),
+                "vision": True,
+            }
+            assert in_blocks[1]["image_url"]["url"] == f"data:image/jpeg;base64,{base64.b64encode(jpg_bytes).decode('ascii')}"
+
+            with pytest.raises(ToolException, match="execute_python"):
+                await reader_vis.coroutine(path="charts/huge.png")
+
+            ctx_txt = ToolContext(sessions, claimed_txt.id, 1, claimed_txt.lease_token, settings=settings)
+            reader_txt = read_workspace_file_tool(ctx_txt, sandbox_manager=manager)
+            with pytest.raises(ToolException) as no_vis_exc:
+                await reader_txt.coroutine(path="charts/plot.png")
+            assert str(no_vis_exc.value) == "当前模型不支持视觉图片直接查看，请改用 execute_python（如 Pillow）检查图片尺寸或像素属性"
+
+            @dataclass(frozen=True)
+            class _VisionOverrideContext(ToolContext):
+                supports_vision: bool = False
+
+            ctx_override_true = _VisionOverrideContext(
+                sessions, claimed_txt.id, 1, claimed_txt.lease_token, settings=settings, supports_vision=True
+            )
+            reader_override = read_workspace_file_tool(ctx_override_true, sandbox_manager=manager)
+            override_blocks = await reader_override.ainvoke({"path": "charts/plot.png"})
+            assert isinstance(override_blocks, list) and override_blocks[1]["type"] == "image_url"
+
+            ctx_override_false = _VisionOverrideContext(
+                sessions, claimed_vis.id, 1, claimed_vis.lease_token, settings=settings, supports_vision=False
+            )
+            reader_override_false = read_workspace_file_tool(ctx_override_false, sandbox_manager=manager)
+            with pytest.raises(ToolException, match="不支持视觉图片直接查看"):
+                await reader_override_false.coroutine(path="charts/plot.png")
+        finally:
+            await manager.aclose()
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_edit_workspace_file_atomic_multi_edit_and_rollback_on_failure(tmp_path: Path) -> None:
+    from langchain_core.tools import ToolException
+
+    from app.services.tools.builtin.workspace import edit_workspace_file_tool
+
+    async def scenario() -> None:
+        engine, sessions, claimed, ctx, settings, manager = await _create_workspace_run_env(tmp_path)
+        try:
+            handle = await manager.acquire_for_run(sessions, claimed, settings)
+            original = (
+                "title = 'v1'\r\n"
+                + "\r\n".join(f"pad_{i} = {i}" for i in range(1, 14))
+                + "\r\ntag = 'OLD'\r\ntag = 'OLD'\r\nfooter = 'draft'\r\n"
+            ).encode("utf-8")
+            await handle.instance.write_file("src/multi.py", original)
+            editor = edit_workspace_file_tool(ctx, sandbox_manager=manager)
+
+            with pytest.raises(ToolException, match="2"):
+                await editor.coroutine(
+                    path="src/multi.py",
+                    edits=[
+                        {"old_text": "title = 'v1'", "new_text": "title = 'v2'"},
+                        {"old_text": "missing_needle", "new_text": "x"},
+                    ],
+                )
+            assert await handle.instance.read_file("src/multi.py") == original
+
+            with pytest.raises(ToolException, match="2"):
+                await editor.coroutine(
+                    path="src/multi.py",
+                    edits=[
+                        {"old_text": "title = 'v1'", "new_text": "title = 'v2'"},
+                        {"old_text": "tag = 'OLD'", "new_text": "tag = 'NEW'"},
+                    ],
+                )
+            assert await handle.instance.read_file("src/multi.py") == original
+
+            with pytest.raises(ToolException, match="2"):
+                await editor.coroutine(
+                    path="src/multi.py",
+                    edits=[
+                        {"old_text": "title = 'v1'", "new_text": "title = 'v2'"},
+                        {"old_text": "  17\tfooter = 'draft'", "new_text": "footer = 'final'"},
+                    ],
+                )
+            assert await handle.instance.read_file("src/multi.py") == original
+
+            with pytest.raises(ToolException):
+                await editor.coroutine(path="src/multi.py", edits=[])
+            with pytest.raises(ToolException):
+                await editor.coroutine(
+                    path="src/multi.py",
+                    edits=[{"old_text": f"a{i}", "new_text": f"b{i}"} for i in range(51)],
+                )
+
+            res = json.loads(
+                await editor.ainvoke(
+                    {
+                        "path": "src/multi.py",
+                        "edits": [
+                            {"old_text": "title = 'v1'", "new_text": "title = 'v2'\nsubtitle = 'ready'"},
+                            {"old_text": "tag = 'OLD'", "new_text": "tag = 'NEW'", "replace_all": True},
+                            {"old_text": "footer = 'draft'", "new_text": "footer = 'final'"},
+                        ],
+                    }
+                )
+            )
+            assert res["replacements"] == 4
+            assert res["first_edit_line"] == 1
+            assert res["edits_applied"] == 3
+            assert "   1\ttitle = 'v2'" in res["preview"]
+            assert "   2\tsubtitle = 'ready'" in res["preview"]
+            assert "footer = 'final'" in res["preview"]
+            assert "..." in res["preview"]
+
+            updated = await handle.instance.read_file("src/multi.py")
+            assert b"\r\n" in updated
+            decoded = updated.decode("utf-8")
+            assert "title = 'v2'\r\nsubtitle = 'ready'\r\n" in decoded
+            assert decoded.count("tag = 'NEW'") == 2
+            assert "footer = 'final'\r\n" in decoded
+        finally:
+            await manager.aclose()
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_delete_and_move_workspace_file_tools(tmp_path: Path) -> None:
+    from langchain_core.tools import ToolException
+
+    from app.services.tools.builtin.workspace import (
+        delete_workspace_file_tool,
+        move_workspace_file_tool,
+        write_workspace_file_tool,
+    )
+
+    async def scenario() -> None:
+        engine, sessions, claimed, ctx, settings, manager = await _create_workspace_run_env(tmp_path)
+        try:
+            writer = write_workspace_file_tool(ctx, sandbox_manager=manager)
+            deleter = delete_workspace_file_tool(ctx, sandbox_manager=manager)
+            mover = move_workspace_file_tool(ctx, sandbox_manager=manager)
+
+            assert deleter.name == "delete_workspace_file"
+            assert mover.name == "move_workspace_file"
+            assert "delete_session_file" in deleter.description
+            assert "delete_session_file" in mover.description
+
+            await writer.ainvoke({"path": "drafts/temp.md", "content": "temp content\n"})
+            await writer.ainvoke({"path": "drafts/keep.md", "content": "keep content\n"})
+
+            with pytest.raises(ToolException, match="/input"):
+                await deleter.coroutine(path="/input/a.txt")
+            with pytest.raises(ToolException):
+                await deleter.coroutine(path="drafts")
+
+            del_res = json.loads(await deleter.ainvoke({"path": "drafts/temp.md"}))
+            assert del_res == {
+                "deleted": True,
+                "path": "drafts/temp.md",
+                "workspace_path": "/workspace/drafts/temp.md",
+            }
+            with pytest.raises(ToolException):
+                await deleter.coroutine(path="drafts/temp.md")
+
+            with pytest.raises(ToolException, match="/input"):
+                await mover.coroutine(source_path="/input/a.txt", destination_path="out/a.txt")
+            with pytest.raises(ToolException, match="/input"):
+                await mover.coroutine(source_path="drafts/keep.md", destination_path="/input/keep.md")
+
+            move_res = json.loads(
+                await mover.ainvoke({"source_path": "drafts/keep.md", "destination_path": "final/nested/doc.md"})
+            )
+            assert move_res["moved"] is True
+            assert move_res["source_path"] == "drafts/keep.md"
+            assert move_res["destination_path"] == "final/nested/doc.md"
+            assert move_res["destination_workspace_path"] == "/workspace/final/nested/doc.md"
+            assert move_res["byte_size"] == len(b"keep content\n")
+
+            await writer.ainvoke({"path": "drafts/v2.md", "content": "v2 content\n"})
+            with pytest.raises(ToolException):
+                await mover.coroutine(
+                    source_path="drafts/v2.md",
+                    destination_path="final/nested/doc.md",
+                    overwrite=False,
+                )
+            overwrite_res = json.loads(
+                await mover.ainvoke(
+                    {
+                        "source_path": "drafts/v2.md",
+                        "destination_path": "final/nested/doc.md",
+                        "overwrite": True,
+                    }
+                )
+            )
+            assert overwrite_res["moved"] is True
+            assert overwrite_res["byte_size"] == len(b"v2 content\n")
+        finally:
+            await manager.aclose()
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_context_multimodal_tool_message_token_counting_and_old_image_folding() -> None:
+    from langchain_core.messages import HumanMessage, ToolMessage
+
+    from app.services.harness.context import (
+        count_context_tokens,
+        estimate_context_budget,
+        mask_old_tool_observations,
+    )
+
+    text_only_msg = ToolMessage(
+        content=json.dumps({"path": "charts/a.png", "workspace_path": "/workspace/charts/a.png"}, ensure_ascii=False),
+        tool_call_id="tc-text",
+        name="read_workspace_file",
+    )
+    img_url_msg = ToolMessage(
+        content=[
+            {
+                "type": "text",
+                "text": json.dumps(
+                    {
+                        "path": "charts/a.png",
+                        "workspace_path": "/workspace/charts/a.png",
+                        "media_type": "image/png",
+                        "byte_size": 128,
+                        "vision": True,
+                    },
+                    ensure_ascii=False,
+                ),
+            },
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        ],
+        tool_call_id="tc-img-1",
+        name="read_workspace_file",
+    )
+    two_img_msg = ToolMessage(
+        content=[
+            {"type": "text", "text": "two images"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,BBBB"}},
+        ],
+        tool_call_id="tc-img-2",
+        name="read_workspace_file",
+    )
+
+    tokens_one = count_context_tokens([img_url_msg])
+    tokens_two = count_context_tokens([two_img_msg])
+    assert tokens_one >= 2048
+    assert tokens_two >= 4096
+    assert tokens_one - count_context_tokens([text_only_msg]) >= 2000
+
+    budget = estimate_context_budget(
+        [HumanMessage(content="inspect"), img_url_msg],
+        None,
+        [],
+        context_window=32000,
+        output_reserve=4000,
+        input_limit=28000,
+    )
+    assert budget["components"]["images"]["tokens"] == 2048
+
+    recent_img = ToolMessage(
+        content=[
+            {"type": "text", "text": json.dumps({"workspace_path": "/workspace/charts/recent.png"}, ensure_ascii=False)},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,CCCC"}},
+        ],
+        tool_call_id="tc-img-recent",
+        name="read_workspace_file",
+    )
+    msgs = [
+        HumanMessage(content="check images"),
+        img_url_msg,
+        *[ToolMessage(content=f"ok-{i}", tool_call_id=f"tc-ok-{i}", name="glob_workspace_files") for i in range(5)],
+        recent_img,
+    ]
+
+    not_folded = mask_old_tool_observations(msgs, input_budget=20000, keep_recent_tools=6)
+    assert isinstance(not_folded[1].content, list)
+
+    folded = mask_old_tool_observations(msgs, input_budget=6000, keep_recent_tools=6)
+    assert isinstance(folded[1].content, str)
+    assert "read_workspace_file" in folded[1].content
+    assert "/workspace/charts/a.png" in folded[1].content
+    assert isinstance(folded[-1].content, list)
+    assert count_context_tokens(msgs) - count_context_tokens(folded) >= 2000
