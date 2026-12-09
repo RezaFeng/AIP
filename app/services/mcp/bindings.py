@@ -247,7 +247,6 @@ async def snapshot_run_mcp_tools(
     run_id: str,
     agent_id: int,
     actor_id: int,
-    *,
     settings: McpSettings | None = None,
 ) -> list[RunMcpTool]:
     bindings = await agent_mcp_connections(db, agent_id)

@@ -101,6 +101,7 @@ async def is_session_tool_allowed(
     run: AgentRun,
     tool_name: str,
     *,
+    token: dict | None = None,
     run_settings: RunRuntimeSettings | None = None,
 ) -> bool:
     active = run_settings or RunRuntimeSettings()
@@ -109,9 +110,11 @@ async def is_session_tool_allowed(
     policy = await _active_session_policy(db, run, run_settings=active)
     if policy is None:
         return False
-    candidates = await _candidates(db, run, run_settings=active)
-    token = candidates.get(tool_name)
-    return token is not None and token in policy.get("tools", [])
+    saved = policy.get("tools", [])
+    if not saved:
+        return False
+    resolved_token = token if token is not None else (await _candidates(db, run, run_settings=active)).get(tool_name)
+    return resolved_token is not None and resolved_token in saved
 
 
 async def prepare_session_grant(

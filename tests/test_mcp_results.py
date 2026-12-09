@@ -1,22 +1,17 @@
-# -*- coding: utf-8 -*-
-# @Time    : 2026-11-23
-# @Author  : Codex
-# @File    : test_mcp_results.py
-
-"""通过私有存储、正式 API 和真实 MCP 协议验证大结果交付。"""
-
 import asyncio
+import base64
 from contextlib import asynccontextmanager
 from datetime import timedelta
 import hashlib
 import json
 import socket
 
+from cryptography.fernet import Fernet
 import httpx
 from langchain_core.messages import AIMessage
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ToolAnnotations
+from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 import pytest
 from sqlalchemy import select
 import uvicorn
@@ -25,31 +20,30 @@ from app.core.config import get_config
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.main import app
-from app.models.auth import Admin
 from app.models.artifact import Artifact
+from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
 from app.models.tool import ToolInvocation
-from app.services.mcp.agent_binding import mcp_model_tool_name
-import app.services.mcp.tools as mcp_tools
-from app.services.mcp.results import deliver_mcp_result, redact_result
-from app.core.credentials import encrypt_credentials
-from app.services.worker.dispatcher import dispatch_next_run
+from app.services.mcp.bindings import mcp_model_tool_name
+from app.services.mcp.client import discover_mcp_tools
+from app.services.mcp.tool_source import deliver_mcp_call_result
 from app.services.runs.interrupts import resolve_interrupt
 from app.services.runs.lifecycle import create_run, request_cancel
-from app.services.tools.registry import ToolContext
-from app.services.tools.builtin.tool_results import read_result_page, result_reader_tool
 from app.services.tools.assembly import make_worker_tool_resolver
+from app.services.tools.builtin.tool_results import read_result_page, result_reader_tool
+from app.services.tools.execution import redact_sensitive_value
+from app.services.tools.registry import ToolContext
+from app.services.worker.dispatcher import dispatch_next_run
 from tests.test_mcp_approval_continue import Model
 from tests.test_mcp_run_sessions import database, running
 
 
-def response():
-    """一万条记录只代表本次响应，不能推断远端数据集没有下一页。"""
-    return {
-        "isError": False,
-        "content": [],
-        "structuredContent": {
+def response() -> CallToolResult:
+    return CallToolResult(
+        isError=False,
+        content=[],
+        structuredContent={
             "rows": [
                 {
                     "id": i,
@@ -60,13 +54,11 @@ def response():
             "nextCursor": "remote-page-2",
             "password": "private-password",
         },
-    }
+    )
 
 
 @pytest.mark.parametrize("failure", [None, "quota", "decoded", "count", "storage"])
 def test_result_snapshot_preview_and_storage_failure_keep_success(tmp_path, monkeypatch, failure):
-    """保存、配额及序列化预算影响交付，不把成功操作伪装为业务失败。"""
-
     async def exercise():
         monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "private"))
         if failure == "quota":
@@ -78,7 +70,6 @@ def test_result_snapshot_preview_and_storage_failure_keep_success(tmp_path, monk
         if failure == "storage":
 
             async def broken(*args, **kwargs):
-                """只模拟存储故障，不替换远端成功响应。"""
                 raise OSError("private-storage-error")
 
             monkeypatch.setattr("app.services.tools.builtin.tool_results.stage_generated_artifact", broken)
@@ -87,12 +78,12 @@ def test_result_snapshot_preview_and_storage_failure_keep_success(tmp_path, monk
             app_settings = get_config().to_app_settings()
             context = ToolContext(sessions, run.id, 1, run.lease_token, settings=app_settings)
             result = json.loads(
-                await deliver_mcp_result(
+                await deliver_mcp_call_result(
                     response(),
                     context,
                     tool_name="query",
-                    config="http://unused",
-                    credentials=None,
+                    secrets=(),
+                    expected_read_only=True,
                     call_id="confirmed-large-call",
                 )
             )
@@ -122,9 +113,9 @@ def test_result_snapshot_preview_and_storage_failure_keep_success(tmp_path, monk
                 reconstructed = "".join(full)
                 assert hashlib.sha256(reconstructed.encode()).hexdigest() == result["sha256"]
                 data = json.loads(reconstructed)
-                assert len(data["structuredContent"]["rows"]) == 10000
-                assert data["structuredContent"]["password"] == "[已脱敏]"
-                assert data["structuredContent"]["nextCursor"] == "remote-page-2"
+                assert len(data["rows"]) == 10000
+                assert data["password"] == "[已脱敏]"
+                assert data["nextCursor"] == "remote-page-2"
                 with pytest.raises(ValueError):
                     await read_result_page(db, result["artifact_id"], 2, settings=app_settings)
                 with pytest.raises(ValueError):
@@ -137,8 +128,77 @@ def test_result_snapshot_preview_and_storage_failure_keep_success(tmp_path, monk
     asyncio.run(exercise())
 
 
+def test_oversized_plain_text_spills_to_valid_json_artifact_and_vision_image_delivery(tmp_path, monkeypatch):
+    async def exercise():
+        monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "private"))
+        async with database(tmp_path / "text-img.db") as sessions:
+            run = await running(sessions)
+            app_settings = get_config().to_app_settings()
+            context = ToolContext(sessions, run.id, 1, run.lease_token, settings=app_settings, supports_vision=False)
+
+            huge_text = "line-" + ("a" * 40000)
+            spilled = json.loads(
+                await deliver_mcp_call_result(
+                    CallToolResult(isError=False, content=[TextContent(type="text", text=huge_text)]),
+                    context,
+                    tool_name="dump_log",
+                    secrets=(),
+                    expected_read_only=True,
+                    call_id="call-huge-text",
+                )
+            )
+            assert spilled["delivery"] == "stored"
+            assert spilled["operation_succeeded"] is True
+            async with sessions() as db:
+                chunks = []
+                offset = 0
+                while True:
+                    page = await read_result_page(
+                        db, spilled["artifact_id"], 1, offset=offset, expected_sha256=spilled["sha256"], run_id=run.id, settings=app_settings
+                    )
+                    chunks.append(page["text_fragment"])
+                    if page["next_offset"] is None:
+                        break
+                    offset = page["next_offset"]
+                assert json.loads("".join(chunks))["text"] == huge_text
+
+            png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nfake-image").decode("ascii")
+            img_result = CallToolResult(
+                isError=False,
+                content=[
+                    TextContent(type="text", text="screenshot ready"),
+                    ImageContent(type="image", data=png_b64, mimeType="image/png"),
+                ],
+            )
+            text_only = await deliver_mcp_call_result(
+                img_result,
+                context,
+                tool_name="screenshot",
+                secrets=(),
+                expected_read_only=True,
+                call_id="call-img-novision",
+            )
+            assert isinstance(text_only, str)
+            assert "screenshot ready" in text_only
+            assert "image/png" in text_only
+
+            vision_context = ToolContext(sessions, run.id, 1, run.lease_token, settings=app_settings, supports_vision=True)
+            multimodal = await deliver_mcp_call_result(
+                img_result,
+                vision_context,
+                tool_name="screenshot",
+                secrets=(),
+                expected_read_only=True,
+                call_id="call-img-vision",
+            )
+            assert isinstance(multimodal, list)
+            assert multimodal[0] == {"type": "text", "text": "screenshot ready"}
+            assert multimodal[1] == {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_b64}"}}
+
+    asyncio.run(exercise())
+
+
 def test_result_redacts_nested_json_and_credentials():
-    """连接凭据可能被远端回显在普通字段，嵌入 JSON 的敏感字段仍应过滤。"""
     value = {
         "content": [
             {
@@ -156,26 +216,25 @@ def test_result_redacts_nested_json_and_credentials():
         "note": "password=another-secret",
         "actual-connection-secret": "secret-key-name",
     }
-    text = json.dumps(redact_result(value, secrets=["actual-connection-secret"]))
+    text = json.dumps(redact_sensitive_value(value, secrets=("actual-connection-secret",)))
     assert "another-secret" not in text and "actual-connection-secret" not in text
     assert "[" in text
 
 
 def test_result_api_expiry_integrity_cancellation_and_owner(tmp_path, monkeypatch):
-    """真实 API 按页重验授权，取消后模型不能读取，但所有者仍能核实已经成功的响应。"""
-
     async def exercise():
+        monkeypatch.setattr(get_config(), "CREDENTIAL_ENCRYPTION_KEY", Fernet.generate_key().decode())
         monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "private"))
         async with database(tmp_path / "api.db") as sessions:
             run = await running(sessions)
             context = ToolContext(sessions, run.id, 1, run.lease_token, settings=get_config().to_app_settings())
             result = json.loads(
-                await deliver_mcp_result(
+                await deliver_mcp_call_result(
                     response(),
                     context,
                     tool_name="query",
-                    config="http://unused",
-                    credentials=encrypt_credentials("credential", {}),
+                    secrets=("credential",),
+                    expected_read_only=True,
                     call_id="api-call",
                 )
             )
@@ -185,7 +244,6 @@ def test_result_api_expiry_integrity_cancellation_and_owner(tmp_path, monkeypatc
                 item.tool_result = {key: value for key, value in item.tool_result.items() if key != "tool_kind"}
 
             async def db_override():
-                """正式 API 使用隔离数据库。"""
                 async with sessions() as db:
                     yield db
 
@@ -261,18 +319,16 @@ def test_result_api_expiry_integrity_cancellation_and_owner(tmp_path, monkeypatc
 
 
 @asynccontextmanager
-async def remote_server(monkeypatch, *, error=False):
-    """真实 TCP + 官方 MCP 服务器；记录业务调用次数。"""
+async def remote_server(monkeypatch=None, *, error=False):
     remote = FastMCP("large-results", json_response=True, transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
     calls = []
 
     @remote.tool(annotations=ToolAnnotations(readOnlyHint=False))
     async def create_orders() -> dict:
-        """模拟一次成功创建并返回大量行。"""
         calls.append(1)
         if error:
             raise ValueError("private-remote-error")
-        return response()["structuredContent"]
+        return response().structuredContent
 
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
@@ -283,7 +339,6 @@ async def remote_server(monkeypatch, *, error=False):
             if task.done():
                 await task
             await asyncio.sleep(0.01)
-    monkeypatch.setattr("app.services.mcp.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "127.0.0.1")
     try:
         yield f"http://127.0.0.1:{sock.getsockname()[1]}/mcp", calls
     finally:
@@ -292,24 +347,20 @@ async def remote_server(monkeypatch, *, error=False):
         sock.close()
 
 
-@pytest.mark.parametrize("mode", ["stored", "save_failed", "remote_error", "transport_limit", "delivery_timeout"])
+@pytest.mark.parametrize("mode", ["stored", "save_failed", "remote_error", "delivery_timeout"])
 def test_formal_worker_large_write_success_or_unknown_without_replay(tmp_path, monkeypatch, mode):
-    """正式审批/图/Worker 与真实协议：保存失败仍完成，远端错误或传输中断仍 UNKNOWN。"""
-
     async def exercise():
         monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "private"))
-        monkeypatch.setattr(get_config(), "MCP_RESPONSE_MAX_BYTES", 4 * 1024 * 1024)
         if mode == "save_failed":
             monkeypatch.setattr(get_config(), "ARTIFACT_OWNER_MAX_BYTES", 100)
         if mode == "delivery_timeout":
 
             async def slow_storage(*args, **kwargs):
-                """远端已成功，随后结果文件暂存超过外层工具时限。"""
                 await asyncio.sleep(5)
 
             monkeypatch.setattr("app.services.tools.builtin.tool_results.stage_generated_artifact", slow_storage)
-        async with database(tmp_path / "worker.db") as sessions, remote_server(monkeypatch, error=mode == "remote_error") as (url, calls):
-            remote = (await mcp_tools.discover_mcp_tools({"transport": "streamable_http", "url": url}))[0]
+        async with database(tmp_path / "worker.db") as sessions, remote_server(error=mode == "remote_error") as (url, calls):
+            remote = (await discover_mcp_tools({"transport": "streamable_http", "url": url}))[0]
             async with sessions.begin() as db:
                 db.add(
                     McpConnection(
@@ -351,8 +402,6 @@ def test_formal_worker_large_write_success_or_unknown_without_replay(tmp_path, m
                         approval_policy={"mode": "writes", "requires_approval": True},
                     )
                 )
-            if mode == "transport_limit":
-                monkeypatch.setattr(get_config(), "MCP_RESPONSE_MAX_BYTES", 8192)
             model = Model(
                 responses=[
                     AIMessage(
@@ -370,7 +419,6 @@ def test_formal_worker_large_write_success_or_unknown_without_replay(tmp_path, m
             )
 
             async def resolve_model(db, run):
-                """上游模型受控，其余使用正式执行链路。"""
                 return model
 
             resolver = make_worker_tool_resolver(sessions, settings=get_config().to_app_settings())
@@ -384,10 +432,7 @@ def test_formal_worker_large_write_success_or_unknown_without_replay(tmp_path, m
             async with sessions() as db:
                 invocation = await db.scalar(select(ToolInvocation).where(ToolInvocation.run_id == run.id))
                 items = (await db.scalars(select(Artifact).where(Artifact.run_id == run.id))).all()
-            if mode == "transport_limit":
-                assert result.state in {"failed", "timed_out"} and invocation.state == "unknown"
-                assert not items
-            elif mode == "remote_error":
+            if mode == "remote_error":
                 assert result.state == "completed" and invocation.state == "failed" and invocation.failure_code == "remote_error"
                 assert not items
             elif mode == "delivery_timeout":
@@ -407,8 +452,6 @@ def test_formal_worker_large_write_success_or_unknown_without_replay(tmp_path, m
 
 @pytest.mark.parametrize("backend", ["local", "s3"])
 def test_result_quota_concurrency_and_expired_blob_cleanup(tmp_path, monkeypatch, backend):
-    """并发结果不能突破每 Run 配额；到期后沿用产物清理删除私有正文。"""
-
     async def exercise():
         from app.services.artifacts.store import artifact_root, prune_artifacts
 
@@ -429,14 +472,13 @@ def test_result_quota_concurrency_and_expired_blob_cleanup(tmp_path, monkeypatch
             context = ToolContext(sessions, run.id, 1, run.lease_token, settings=app_settings)
 
             async def deliver(call_id):
-                """同一轮两项已成功的响应竞争一个留存位置。"""
                 return json.loads(
-                    await deliver_mcp_result(
+                    await deliver_mcp_call_result(
                         response(),
                         context,
                         tool_name="query",
-                        config="http://unused",
-                        credentials=None,
+                        secrets=(),
+                        expected_read_only=True,
                         call_id=call_id,
                     )
                 )

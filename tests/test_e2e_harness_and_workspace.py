@@ -5,6 +5,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from langchain_core.messages import AIMessage
+from mcp.types import CallToolResult, TextContent
+import pytest
 from sqlalchemy import select
 
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
@@ -18,7 +20,7 @@ from app.models.artifact import Artifact
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool, RunMcpTool
 from app.models.run import AgentRun, RunInterrupt
 from app.models.workspace import WorkspaceDispatch
-from app.services.mcp.agent_binding import mcp_model_tool_name
+from app.services.mcp.bindings import mcp_model_tool_name
 from app.services.runs.streaming.ag_ui import load_projection
 from app.services.worker.dispatcher import DatabaseRunQueue, dispatch_next_run
 from app.services.harness.engine import execute_text_run
@@ -30,17 +32,7 @@ from tests.test_ag_ui import environment
 from tests.fake_models import ScriptedChatModel
 
 
-class _FakeMcpProvider:
-    def __init__(self, payload: str) -> None:
-        self.payload = payload
-        self.calls: list[tuple[str, dict]] = []
-
-    async def call(self, *, tool_name: str, arguments: dict, result_handler, **_kwargs) -> str:
-        self.calls.append((tool_name, dict(arguments)))
-        return await result_handler({"content": [{"type": "text", "text": self.payload}]})
-
-
-def test_e2e_single_agent_task_list_mcp_approval_and_markdown_file_delivery(tmp_path: Path) -> None:
+def test_e2e_single_agent_task_list_mcp_approval_and_markdown_file_delivery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     async def exercise() -> None:
         artifact_dir = tmp_path / "artifacts"
         artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -112,8 +104,14 @@ def test_e2e_single_agent_task_list_mcp_approval_and_markdown_file_delivery(tmp_
 
             mcp_tool_name = mcp_model_tool_name(10, "export_orders")
             large_mcp_data = "\n".join(f"order-{idx}: amount={idx * 100}" for idx in range(1, 300))
-            mcp_provider = _FakeMcpProvider(large_mcp_data)
-            resolver = make_worker_tool_resolver(sessions, mcp_provider=mcp_provider, settings=settings)
+            mcp_calls: list[tuple[str, dict]] = []
+
+            async def fake_call_mcp(auth, tool_name, arguments, timeout, **kwargs):
+                mcp_calls.append((tool_name, dict(arguments)))
+                return CallToolResult(content=[TextContent(type="text", text=large_mcp_data)], isError=False)
+
+            monkeypatch.setattr("app.services.mcp.tool_source.call_mcp_tool", fake_call_mcp)
+            resolver = make_worker_tool_resolver(sessions, settings=settings)
 
             model = ScriptedChatModel(
                 responses=[
@@ -180,7 +178,7 @@ def test_e2e_single_agent_task_list_mcp_approval_and_markdown_file_delivery(tmp_
             assert paused.task_list is not None
             assert paused.task_list["items"][0]["status"] == "in_progress"
             assert paused.task_list["items"][1]["status"] == "pending"
-            assert mcp_provider.calls == []
+            assert mcp_calls == []
 
             async with sessions.begin() as db:
                 intr = await db.scalar(select(RunInterrupt).where(RunInterrupt.run_id == run_id))
@@ -190,7 +188,7 @@ def test_e2e_single_agent_task_list_mcp_approval_and_markdown_file_delivery(tmp_
             done = await execute_text_run(sessions, run_id, model, cp_path, resolve_tools=resolver, resume=True, settings=settings)
             assert done.state == RunState.COMPLETED, done.failure_code
             assert done.failure_code is None
-            assert len(mcp_provider.calls) == 1
+            assert len(mcp_calls) == 1
             assert done.task_list is not None
             assert [item["status"] for item in done.task_list["items"]] == ["completed", "completed"]
 

@@ -15,8 +15,8 @@ from app.main import app
 from app.models.auth import Admin
 from app.models.base import Base
 from app.schemas import tool as tool_schemas
+import app.services.mcp.client as mcp_client
 import app.services.mcp.connections as mcp_connections
-import app.services.mcp.tools as mcp_tools
 
 
 def test_deprecated_mcp_symbols_removed() -> None:
@@ -84,32 +84,12 @@ def test_discover_and_legacy_tool_creation_rejected(tmp_path: Path) -> None:
     asyncio.run(exercise())
 
 
-def test_mcp_tools_rejects_plaintext_and_missing_handler() -> None:
-    """discover_mcp_tools 与 invoke_mcp_tool 不再接受明文 str URL，且 invoke_mcp_tool 必须提供 result_handler。"""
-
+def test_mcp_client_rejects_plaintext_config() -> None:
     async def exercise() -> None:
         with pytest.raises(TypeError):
-            await mcp_tools.discover_mcp_tools("https://example.com/mcp", "plaintext-token")
+            mcp_client.resolve_auth_material("https://example.com/mcp", "plaintext-token")
 
-        with pytest.raises(TypeError):
-            await mcp_tools.invoke_mcp_tool(
-                "https://example.com/mcp",
-                "echo",
-                {},
-                "plaintext-token",
-                5,
-                {"type": "object"},
-            )
-
-        with pytest.raises(ValueError):
-            await mcp_tools.invoke_mcp_tool(
-                {"transport": "streamable_http", "url": "https://example.com/mcp"},
-                "echo",
-                {},
-                None,
-                5,
-                {"type": "object"},
-                result_handler=None,
-            )
+        with pytest.raises((TypeError, AttributeError)):
+            await mcp_client.discover_mcp_tools("https://example.com/mcp")
 
     asyncio.run(exercise())

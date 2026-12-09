@@ -14,16 +14,19 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models.auth import Admin
-from app.models.run import AgentRunEvent
 from app.models.base import Base
 from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
+from app.models.run import AgentRunEvent
 from app.models.tool import ToolInvocation
-from app.services.mcp.agent_binding import mcp_model_tool_name
-import app.services.mcp.tools as mcp_tools
 from app.services.harness.engine import execute_text_run
+from app.services.mcp.bindings import mcp_model_tool_name
+import app.services.mcp.client as mcp_client
+from app.services.mcp.tool_source import deliver_mcp_call_result
 from app.services.runs.lifecycle import create_run
 from app.services.runs.queries import load_run_calls
 from app.services.tools.assembly import make_worker_tool_resolver
+from app.services.tools.execution import RemoteToolError
+from app.services.tools.registry import ToolContext
 
 SCHEMA = {
     "type": "object",
@@ -38,45 +41,20 @@ REDIRECT = "Library /old/library has been redirected to this library: /websites/
 
 
 def mock_mcp(monkeypatch: pytest.MonkeyPatch, mode: str, calls: list) -> None:
-    """替换连接和 SDK 会话，保留生产调用、错误转换与图执行路径。"""
-
-    @asynccontextmanager
-    async def connection(*args, **kwargs):
-        async with asyncio.TaskGroup():
-            yield None, None, None
-
     class Session:
-        async def __aenter__(self):
-            """打开测试会话。"""
-            return self
-
-        async def __aexit__(self, *args):
-            """关闭测试会话。"""
-
-        async def initialize(self):
-            """模拟已初始化。"""
-
         async def call_tool(self, name, arguments, **kwargs):
-            """模拟库迁移、错误大响应、连接拒绝或正常查询。"""
             calls.append(arguments["libraryId"])
             if mode == "http":
                 raise httpx.HTTPStatusError("private-upstream", request=httpx.Request("POST", "https://private.invalid"), response=httpx.Response(503))
             error = arguments["libraryId"] == "/old/library"
-            text = "private-remote-" * 2000 if mode == "large" else REDIRECT if error else "FastAPI documentation"
+            text = "private-remote-" * 2500 if mode == "large" else REDIRECT if error else "FastAPI documentation"
             return CallToolResult(isError=error, content=[TextContent(type="text", text=text)])
 
-    async def discover(session, **kwargs):
-        return [
-            {
-                "name": "query-docs",
-                "input_schema": SCHEMA,
-                "read_only": True,
-            },
-        ]
+    @asynccontextmanager
+    async def open_session(*args, **kwargs):
+        yield Session()
 
-    monkeypatch.setattr(mcp_tools, "_mcp_connection", connection)
-    monkeypatch.setattr(mcp_tools, "ClientSession", lambda *args, **kwargs: Session())
-    monkeypatch.setattr(mcp_tools, "_discover_session", discover)
+    monkeypatch.setattr(mcp_client, "open_mcp_session", open_session)
 
 
 @pytest.mark.parametrize("mode", ["redirect", "http"])
@@ -198,23 +176,15 @@ def test_mcp_write_errors_still_stop_and_read_feedback_is_bounded(monkeypatch: p
     mock_mcp(monkeypatch, mode, calls)
 
     async def exercise():
-        from app.services.tools.execution import MCPToolError
-
-        async def handle_result(payload):
-            return json.dumps(payload, ensure_ascii=False)
-
-        with pytest.raises(MCPToolError) as failure:
-            await mcp_tools.invoke_mcp_tool(
-                {"transport": "streamable_http", "url": "https://mcp.example.com/mcp"},
-                "query-docs",
-                {
-                    "libraryId": "/old/library",
-                },
-                None,
-                10,
-                SCHEMA,
+        auth = mcp_client.resolve_auth_material({"transport": "streamable_http", "url": "https://mcp.example.com/mcp"}, None)
+        raw = await mcp_client.call_mcp_tool(auth, "query-docs", {"libraryId": "/old/library"}, 10, expected_read_only=read_only)
+        with pytest.raises(RemoteToolError) as failure:
+            await deliver_mcp_call_result(
+                raw,
+                ToolContext(None, "run-err", 1, "lease-1"),
+                tool_name="query-docs",
+                secrets=(),
                 expected_read_only=read_only,
-                result_handler=handle_result,
             )
         payload = json.loads(str(failure.value))
         assert payload["error"] == "remote_error" and payload["confirmed_failure"] is True

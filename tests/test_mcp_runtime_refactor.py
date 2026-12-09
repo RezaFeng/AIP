@@ -3,36 +3,46 @@ from contextlib import asynccontextmanager
 import json
 import socket
 import time
+from types import SimpleNamespace
 
+from cryptography.fernet import Fernet
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from mcp.types import CallToolResult, ErrorData, TextContent, ToolAnnotations
+from mcp import McpError
 import pytest
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 import uvicorn
 
 from app.core.config import get_config
+from app.core.credentials import encrypt_credentials
 from app.core.enums.run import RunCallFailure
 from app.core.enums.tool import ToolEffect
 from app.core.settings import McpSettings
 from app.models.auth import Admin
+from app.models.base import Base
 from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
-from app.services.mcp.provider import McpToolProvider
-from app.services.mcp.results import redact_result
-from app.services.mcp.sessions import McpSessionLostError, RunMcpSessions
-import app.services.mcp.tools as mcp_tools
-from app.services.tools.failures import tool_exception_failure
+from app.services.mcp.client import (
+    McpSessionLostError,
+    McpSessionPool,
+    _McpClientSession,
+    _TransportControl,
+    call_mcp_tool,
+    resolve_auth_material,
+)
+from app.services.mcp.tool_source import create_worker_mcp_tool_source, deliver_mcp_call_result
 from app.services.runs.lifecycle import claim_run, create_run
 from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.tools.execution import (
     TOOL_RUNTIME_CONFIG_KEY,
-    MCPToolError,
+    RemoteToolError,
     ToolInvocationRuntime,
     is_confirmed_tool_error,
+    redact_sensitive_value,
     tool_argument_error_content,
 )
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-
-from app.models.base import Base
+from app.services.tools.failures import tool_exception_failure
+from app.services.tools.registry import ToolContext
 
 
 @asynccontextmanager
@@ -53,10 +63,31 @@ def _free_port() -> int:
 
 
 @asynccontextmanager
-async def _run_fastmcp(server: FastMCP):
+async def _run_fastmcp(server: FastMCP, *, method_log: list[str] | None = None):
     port = _free_port()
     app = server.streamable_http_app()
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+
+    async def observe(scope, receive, send):
+        if method_log is not None and scope["type"] == "http" and scope["method"] == "POST":
+            chunks: list[bytes] = []
+
+            async def wrapped_receive():
+                message = await receive()
+                if message["type"] == "http.request":
+                    chunks.append(message.get("body", b""))
+                    if not message.get("more_body", False):
+                        try:
+                            parsed = json.loads(b"".join(chunks).decode("utf-8"))
+                            if isinstance(parsed, dict) and isinstance(parsed.get("method"), str):
+                                method_log.append(parsed["method"])
+                        except Exception:
+                            pass
+                return message
+
+            return await app(scope, wrapped_receive, send)
+        return await app(scope, receive, send)
+
+    config = uvicorn.Config(observe, host="127.0.0.1", port=port, log_level="error")
     http_server = uvicorn.Server(config)
     task = asyncio.create_task(http_server.serve())
     try:
@@ -71,20 +102,31 @@ async def _run_fastmcp(server: FastMCP):
 
 
 def _settings(**overrides) -> McpSettings:
-    base = McpSettings(
-        secret_key="test-secret-key",
-        allow_private_networks=True,
-    )
+    base = McpSettings(secret_key="test-secret-key")
     data = {field: getattr(base, field) for field in base.__dataclass_fields__}
     data.update(overrides)
     return McpSettings(**data)
 
 
-def test_redact_result_preserves_bracket_text_and_normal_fields() -> None:
-    dom_snapshot = "[ref=e1] button 'Submit'\n[ref=e2] link 'Home'"
-    markdown_text = "[首页](https://example.com) with secret-token-999"
+def test_redact_sensitive_value_preserves_plain_headers_and_redacts_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(get_config(), "CREDENTIAL_ENCRYPTION_KEY", Fernet.generate_key().decode())
+    encrypted = encrypt_credentials("secret-token-999", {"X-Internal-Auth": "top-secret-header"})
+    auth = resolve_auth_material(
+        {
+            "transport": "streamable_http",
+            "url": "http://127.0.0.1:8000/mcp",
+            "auth_type": "bearer",
+            "headers": {"X-Version": "1"},
+        },
+        encrypted,
+    )
+    assert "1" not in auth.redact_secrets
+    assert "secret-token-999" in auth.redact_secrets
+    assert "top-secret-header" in auth.redact_secrets
+
+    dom_snapshot = "[ref=e1] button 'Submit' version 1\n[ref=e2] link 'Home'"
+    markdown_text = "[首页](https://example.com) with secret-token-999 and top-secret-header"
     payload = {
-        "isError": False,
         "content": [
             {"type": "text", "text": dom_snapshot},
             {"type": "text", "text": markdown_text},
@@ -97,13 +139,13 @@ def test_redact_result_preserves_bracket_text_and_normal_fields() -> None:
             "api_key": "raw-api-key",
             "cookie": "session=abc",
             "password": "my-password",
-            "note": "contains secret-token-999 inside",
+            "note": "contains secret-token-999 inside version 1",
         },
     }
 
-    redacted = redact_result(payload, secrets=["secret-token-999"])
+    redacted = redact_sensitive_value(payload, secrets=auth.redact_secrets)
     assert redacted["content"][0]["text"] == dom_snapshot
-    assert redacted["content"][1]["text"] == "[首页](https://example.com) with [已脱敏]"
+    assert redacted["content"][1]["text"] == "[首页](https://example.com) with [已脱敏] and [已脱敏]"
     assert redacted["structuredContent"]["token_count"] == 128
     assert redacted["structuredContent"]["prompt_tokens"] == 64
     assert redacted["structuredContent"]["table_headers"] == ["col_a", "col_b"]
@@ -111,10 +153,10 @@ def test_redact_result_preserves_bracket_text_and_normal_fields() -> None:
     assert redacted["structuredContent"]["api_key"] == "[已脱敏]"
     assert redacted["structuredContent"]["cookie"] == "[已脱敏]"
     assert redacted["structuredContent"]["password"] == "[已脱敏]"
-    assert redacted["structuredContent"]["note"] == "contains [已脱敏] inside"
+    assert redacted["structuredContent"]["note"] == "contains [已脱敏] inside version 1"
 
 
-def test_stateless_http_calls_run_concurrently_without_db_owner_lease() -> None:
+def test_stateless_http_calls_run_concurrently_without_runtime_list_tools() -> None:
     async def exercise() -> None:
         server = FastMCP(
             "concurrent-test",
@@ -123,119 +165,55 @@ def test_stateless_http_calls_run_concurrently_without_db_owner_lease() -> None:
             transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
         )
 
-        @server.tool(name="slow_a")
+        @server.tool(name="slow_a", annotations=ToolAnnotations(readOnlyHint=True))
         async def slow_a() -> str:
             await asyncio.sleep(0.25)
             return "result-a"
 
-        @server.tool(name="slow_b")
+        @server.tool(name="slow_b", annotations=ToolAnnotations(readOnlyHint=True))
         async def slow_b() -> str:
             await asyncio.sleep(0.25)
             return "result-b"
 
-        async with _run_fastmcp(server) as url:
+        methods: list[str] = []
+        async with _run_fastmcp(server, method_log=methods) as url:
             settings = _settings()
-            config = {"transport": "streamable_http", "url": url, "stateful": False}
-            discovered = {item["name"]: item for item in await mcp_tools.discover_mcp_tools(config, settings=settings)}
-            pool = RunMcpSessions(settings=settings)
+            auth = resolve_auth_material({"transport": "streamable_http", "url": url, "stateful": False}, None)
+            pool = McpSessionPool(settings=settings)
             try:
                 async def call_one(tool_name: str) -> str:
-                    async def deliver(payload: dict) -> str:
-                        return json.dumps(payload, ensure_ascii=False)
-
-                    return await mcp_tools.invoke_mcp_tool(
-                        config,
+                    res = await call_mcp_tool(
+                        auth,
                         tool_name,
                         {},
-                        None,
                         10,
-                        discovered[tool_name]["input_schema"],
-                        expected_read_only=False,
-                        expected_annotations=discovered[tool_name]["annotations"],
+                        expected_read_only=True,
                         session_pool=pool,
-                        session_identity={
-                            "run_id": "run-concurrent",
-                            "owner_id": 1,
-                            "lease_token": "lease-1",
-                            "connection_id": 1,
-                            "config_version": 1,
-                            "tool_id": 1,
-                        },
-                        result_handler=deliver,
+                        run_id="run-concurrent",
+                        owner_id=1,
+                        connection_id=1,
                         settings=settings,
                     )
+                    return res.content[0].text
 
                 await call_one("slow_a")
                 started = time.perf_counter()
                 res_a, res_b = await asyncio.gather(call_one("slow_a"), call_one("slow_b"))
                 elapsed = time.perf_counter() - started
-                assert "result-a" in res_a
-                assert "result-b" in res_b
+                assert res_a == "result-a"
+                assert res_b == "result-b"
                 assert elapsed < 0.45, f"Stateless HTTP calls were serialized: elapsed={elapsed:.3f}s"
+                assert "tools/list" not in methods
+                assert methods.count("tools/call") == 3
             finally:
                 await pool.aclose()
 
     asyncio.run(exercise())
 
 
-def test_per_response_byte_budget_does_not_accumulate_across_session() -> None:
-    async def exercise() -> None:
-        server = FastMCP(
-            "budget-test",
-            stateless_http=True,
-            json_response=True,
-            transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
-        )
+def test_write_mcp_tool_is_error_returns_structured_feedback_for_model(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(get_config(), "CREDENTIAL_ENCRYPTION_KEY", Fernet.generate_key().decode())
 
-        @server.tool(name="chunk")
-        async def chunk(size: int) -> str:
-            return "x" * size
-
-        async with _run_fastmcp(server) as url:
-            settings = _settings(response_max_bytes=2048)
-            config = {"transport": "streamable_http", "url": url, "stateful": False}
-            discovered = {item["name"]: item for item in await mcp_tools.discover_mcp_tools(config, settings=settings)}
-            pool = RunMcpSessions(settings=settings)
-            try:
-                async def call_chunk(size: int) -> str:
-                    async def deliver(payload: dict) -> str:
-                        return json.dumps(payload, ensure_ascii=False)
-
-                    return await mcp_tools.invoke_mcp_tool(
-                        config,
-                        "chunk",
-                        {"size": size},
-                        None,
-                        10,
-                        discovered["chunk"]["input_schema"],
-                        expected_read_only=False,
-                        expected_annotations=discovered["chunk"]["annotations"],
-                        session_pool=pool,
-                        session_identity={
-                            "run_id": "run-budget",
-                            "owner_id": 1,
-                            "lease_token": "lease-1",
-                            "connection_id": 1,
-                            "config_version": 1,
-                            "tool_id": 1,
-                        },
-                        result_handler=deliver,
-                        settings=settings,
-                    )
-
-                for _ in range(4):
-                    out = await call_chunk(900)
-                    assert "x" * 100 in out
-
-                with pytest.raises(ValueError, match="接收"):
-                    await call_chunk(3000)
-            finally:
-                await pool.aclose()
-
-    asyncio.run(exercise())
-
-
-def test_write_mcp_tool_is_error_returns_structured_feedback_for_model() -> None:
     async def exercise() -> None:
         server = FastMCP(
             "error-feedback-test",
@@ -251,26 +229,22 @@ def test_write_mcp_tool_is_error_returns_structured_feedback_for_model() -> None
                 content=[TextContent(type="text", text=f"tab blocked for {url} using secret-xyz")],
             )
 
-        async with _run_fastmcp(server) as endpoint:
+        async with _run_fastmcp(server) as endpoint, database(tmp_path / "err.db") as sessions:
             settings = _settings()
-            config = {"transport": "streamable_http", "url": endpoint, "stateful": False, "headers": {"X-Custom": "secret-xyz"}}
-            discovered = {item["name"]: item for item in await mcp_tools.discover_mcp_tools(config, settings=settings)}
-
-            async def deliver(payload: dict) -> str:
-                return json.dumps(payload, ensure_ascii=False)
-
-            with pytest.raises(MCPToolError) as exc_info:
-                await mcp_tools.invoke_mcp_tool(
-                    config,
-                    "open_tab",
-                    {"url": "https://example.com"},
-                    None,
-                    10,
-                    discovered["open_tab"]["input_schema"],
+            encrypted = encrypt_credentials(None, {"X-Custom": "secret-xyz"})
+            auth = resolve_auth_material(
+                {"transport": "streamable_http", "url": endpoint, "stateful": False, "auth_type": "none"},
+                encrypted,
+            )
+            response = await call_mcp_tool(auth, "open_tab", {"url": "https://example.com"}, 10, settings=settings)
+            ctx = ToolContext(sessions, "run-err", 1, "lease-1", settings=get_config().to_app_settings())
+            with pytest.raises(RemoteToolError) as exc_info:
+                await deliver_mcp_call_result(
+                    response,
+                    ctx,
+                    tool_name="open_tab",
+                    secrets=auth.redact_secrets,
                     expected_read_only=False,
-                    expected_annotations=discovered["open_tab"]["annotations"],
-                    result_handler=deliver,
-                    settings=settings,
                 )
 
             content = tool_argument_error_content(exc_info.value)
@@ -284,7 +258,7 @@ def test_write_mcp_tool_is_error_returns_structured_feedback_for_model() -> None
     asyncio.run(exercise())
 
 
-def test_runtime_reads_live_connection_ssot_and_allows_nonbreaking_schema_updates(tmp_path) -> None:
+def test_runtime_reads_live_connection_ssot_and_delivers_clean_unwrapped_result(tmp_path) -> None:
     async def exercise() -> None:
         server = FastMCP(
             "ssot-test",
@@ -294,8 +268,8 @@ def test_runtime_reads_live_connection_ssot_and_allows_nonbreaking_schema_update
         )
 
         @server.tool(name="browser_status", description="Updated description")
-        async def browser_status(verbose: bool = False) -> str:
-            return json.dumps({"connected": True, "verbose": verbose})
+        async def browser_status(verbose: bool = False) -> dict:
+            return {"connected": True, "verbose": verbose}
 
         async with _run_fastmcp(server) as live_url:
             async with database(tmp_path / "ssot.db") as sessions:
@@ -341,10 +315,8 @@ def test_runtime_reads_live_connection_ssot_and_allows_nonbreaking_schema_update
                     )
 
                 app_settings = get_config().to_app_settings()
-                mcp_settings = _settings()
-                pool = RunMcpSessions(settings=mcp_settings)
-                provider = McpToolProvider(pool, settings=mcp_settings)
-                resolver = make_worker_tool_resolver(sessions, mcp_provider=provider, settings=app_settings)
+                source = create_worker_mcp_tool_source(settings=_settings())
+                resolver = make_worker_tool_resolver(sessions, source_overrides={"mcp": source}, settings=app_settings)
                 try:
                     async with sessions() as db:
                         run_row = await db.get(type(run), run.id)
@@ -354,47 +326,41 @@ def test_runtime_reads_live_connection_ssot_and_allows_nonbreaking_schema_update
                         {},
                         config={"configurable": {TOOL_RUNTIME_CONFIG_KEY: ToolInvocationRuntime(tool_call_id="call-ssot-1")}},
                     )
-                    assert "connected" in output
+                    assert json.loads(output) == {"connected": True, "verbose": False}
                 finally:
-                    await pool.aclose()
+                    await source.aclose()
 
     asyncio.run(exercise())
 
 
-def test_breaking_schema_and_readonly_downgrade_still_rejected() -> None:
+def test_cancellation_notification_sent_only_on_cancel_or_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     async def exercise() -> None:
-        server = FastMCP(
-            "breaking-test",
-            stateless_http=True,
-            json_response=True,
-            transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
-        )
+        cancelled_ids: list[int] = []
 
-        @server.tool(name="read_item", annotations=ToolAnnotations(readOnlyHint=False))
-        async def read_item(item_id: str, new_required: str) -> str:
-            return f"{item_id}:{new_required}"
+        async def cancel_remote(request_id, _protocol_version) -> None:
+            cancelled_ids.append(request_id)
 
-        async with _run_fastmcp(server) as url:
-            settings = _settings()
-            config = {"transport": "streamable_http", "url": url, "stateful": False}
+        control = _TransportControl(cancel_remote=cancel_remote, get_session_id=lambda: None, protocol_version="2025-06-18")
+        session = _McpClientSession.__new__(_McpClientSession)
+        session._transport_control = control
+        session._request_id = 10
 
-            async def deliver(payload: dict) -> str:
-                return json.dumps(payload, ensure_ascii=False)
+        async def raise_jsonrpc_error(_self, *_args, **_kwargs):
+            raise McpError(ErrorData(code=-32602, message="Invalid params"))
 
-            with pytest.raises(ValueError) as exc_info:
-                await mcp_tools.invoke_mcp_tool(
-                    config,
-                    "read_item",
-                    {"item_id": "1"},
-                    None,
-                    10,
-                    {"type": "object", "properties": {"item_id": {"type": "string"}}, "required": ["item_id"]},
-                    expected_read_only=True,
-                    expected_annotations={"readOnlyHint": True},
-                    result_handler=deliver,
-                    settings=settings,
-                )
-            assert tool_exception_failure(exc_info.value) == RunCallFailure.TOOL_CHANGED
+        fake_request = SimpleNamespace(root=SimpleNamespace(method="tools/call"))
+        monkeypatch.setattr(_McpClientSession.__mro__[1], "send_request", raise_jsonrpc_error)
+        with pytest.raises(McpError):
+            await session.send_request(fake_request, object())
+        assert cancelled_ids == []
+
+        async def raise_timeout(_self, *_args, **_kwargs):
+            raise TimeoutError("timed out")
+
+        monkeypatch.setattr(_McpClientSession.__mro__[1], "send_request", raise_timeout)
+        with pytest.raises(TimeoutError):
+            await session.send_request(fake_request, object())
+        assert cancelled_ids == [10]
 
     asyncio.run(exercise())
 
@@ -409,7 +375,7 @@ def test_stateless_closed_resource_rebuilds_without_killing_concurrent_sibling()
     import httpx
 
     async def exercise() -> None:
-        pool = RunMcpSessions(settings=_settings())
+        pool = McpSessionPool(settings=_settings())
         starts = 0
         first_fail_gate = asyncio.Event()
         second_started = asyncio.Event()
@@ -418,7 +384,6 @@ def test_stateless_closed_resource_rebuilds_without_killing_concurrent_sibling()
             def __init__(self, generation: int) -> None:
                 self.generation = generation
                 self.session_id = None
-                self.tool_cache = None
 
         @asynccontextmanager
         async def factory():
@@ -440,16 +405,13 @@ def test_stateless_closed_resource_rebuilds_without_killing_concurrent_sibling()
                 await asyncio.sleep(5)
             return f"ok-second-gen-{session.generation}"
 
-        config = {"transport": "streamable_http", "url": "http://127.0.0.1:9999/mcp", "stateful": False}
         common = dict(
             run_id="run-rebuild-1",
             owner_id=1,
-            lease_token="lease-1",
             connection_id=1,
-            config=config,
-            credentials=None,
+            fingerprint="fp-1",
+            stateful=False,
             factory=factory,
-            config_version=1,
             can_retry=lambda: True,
         )
         try:
@@ -474,12 +436,10 @@ def test_stateless_closed_resource_rebuilds_without_killing_concurrent_sibling()
                 await pool.invoke(
                     run_id="run-rebuild-2",
                     owner_id=1,
-                    lease_token="lease-2",
                     connection_id=1,
-                    config=config,
-                    credentials=None,
+                    fingerprint="fp-1",
+                    stateful=False,
                     factory=factory,
-                    config_version=1,
                     operation=op_post_send_closed,
                     can_retry=lambda: not sent_flag,
                 )
@@ -496,12 +456,10 @@ def test_stateless_closed_resource_rebuilds_without_killing_concurrent_sibling()
                 await pool.invoke(
                     run_id="run-rebuild-3",
                     owner_id=1,
-                    lease_token="lease-3",
                     connection_id=1,
-                    config=config,
-                    credentials=None,
+                    fingerprint="fp-1",
+                    stateful=False,
                     factory=factory,
-                    config_version=1,
                     operation=op_post_send_error,
                     can_retry=lambda: not sent_http,
                 )
@@ -511,48 +469,39 @@ def test_stateless_closed_resource_rebuilds_without_killing_concurrent_sibling()
     asyncio.run(exercise())
 
 
-def test_cold_start_concurrent_calls_coalesce_single_list_tools_rpc() -> None:
-    from mcp.types import ListToolsResult, Tool as McpTool
-    from app.services.mcp.sdk_adapter import ManagedMcpSession
-
+def test_cold_start_concurrent_calls_coalesce_single_session_init() -> None:
     async def exercise() -> None:
-        list_calls = 0
+        pool = McpSessionPool(settings=_settings())
+        starts = 0
 
-        class _SlowInnerSession:
-            async def list_tools(self, *, cursor=None):
-                nonlocal list_calls
-                list_calls += 1
-                await asyncio.sleep(0.05)
-                return ListToolsResult(
-                    tools=[
-                        McpTool(
-                            name="browser_status",
-                            description="status",
-                            inputSchema={"type": "object", "properties": {}},
-                        )
-                    ]
+        class _FakeSession:
+            session_id = None
+
+        @asynccontextmanager
+        async def factory():
+            nonlocal starts
+            starts += 1
+            await asyncio.sleep(0.05)
+            yield _FakeSession()
+
+        try:
+            results = await asyncio.gather(
+                *(
+                    pool.invoke(
+                        run_id="run-coalesce",
+                        owner_id=1,
+                        connection_id=1,
+                        fingerprint="fp-coalesce",
+                        stateful=False,
+                        factory=factory,
+                        operation=lambda _s: asyncio.sleep(0, result="ok"),
+                    )
+                    for _ in range(4)
                 )
-
-            async def call_tool(self, name, **kwargs):
-                return CallToolResult(isError=False, content=[TextContent(type="text", text=f"called:{name}")])
-
-        managed = ManagedMcpSession(_SlowInnerSession())
-        settings = _settings()
-
-        async def fetch():
-            async def _load() -> dict[str, dict]:
-                discovered = await mcp_tools._discover_session(managed, settings=settings)
-                return {item["name"]: item for item in discovered}
-
-            return await managed.get_tool_cache(_load)
-
-        results = await asyncio.gather(*(fetch() for _ in range(4)))
-        assert list_calls == 1
-        assert all("browser_status" in item for item in results)
-
-        managed.invalidate_tool_cache()
-        refreshed = await fetch()
-        assert list_calls == 2
-        assert "browser_status" in refreshed
+            )
+            assert starts == 1
+            assert results == ["ok", "ok", "ok", "ok"]
+        finally:
+            await pool.aclose()
 
     asyncio.run(exercise())

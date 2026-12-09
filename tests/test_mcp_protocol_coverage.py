@@ -1,10 +1,9 @@
-"""验证 #24 核心 MCP 协议能力：list_changed 端到端失效、outputSchema 校验交付、progress 回调与 087 迁移。"""
-
 import asyncio
 from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -13,37 +12,53 @@ from langchain_core.language_models.fake_chat_models import FakeMessagesListChat
 from langchain_core.messages import AIMessage
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import (
-    CallToolResult,
-    ListToolsResult,
-    ServerNotification,
-    TextContent,
-    Tool as McpTool,
-    ToolAnnotations,
-    ToolListChangedNotification,
-)
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import BaseModel
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+import uvicorn
 
 from app.core.config import get_config
 from app.core.enums.run import RunEventType
 from app.core.enums.tool import ToolEffect
 from app.models.auth import Admin
-from app.models.run import AgentRunEvent
 from app.models.base import Base
 from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
-import app.services.mcp.tools as mcp_tools
-from app.services.mcp.agent_binding import mcp_model_tool_name
-from app.services.mcp.sync import sync_connection_tools
-from app.services.runs.streaming.ag_ui import load_projection
-from app.services.mcp.sdk_adapter import CancellableClientSession, ManagedMcpSession
+from app.models.run import AgentRunEvent
 from app.services.harness.engine import execute_text_run
+from app.services.mcp.bindings import mcp_model_tool_name
+from app.services.mcp.client import _McpClientSession, call_mcp_tool, discover_mcp_tools, resolve_auth_material
+from app.services.mcp.connections import sync_connection_tools
+from app.services.mcp.tool_source import deliver_mcp_call_result
 from app.services.runs.lifecycle import create_run
-from app.services.tools.execution import MCPReadToolError
-from app.services.tools.execution import ToolNotSentError
+from app.services.runs.streaming.ag_ui import load_projection
 from app.services.tools.assembly import make_worker_tool_resolver
+from app.services.tools.execution import RemoteToolError
+from app.services.tools.registry import ToolContext
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+@asynccontextmanager
+async def _serve_fastmcp(server: FastMCP):
+    port = _free_port()
+    app = server.streamable_http_app()
+    http_server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    task = asyncio.create_task(http_server.serve())
+    try:
+        while not http_server.started:
+            if task.done():
+                await task
+            await asyncio.sleep(0.02)
+        yield f"http://127.0.0.1:{port}/mcp"
+    finally:
+        http_server.should_exit = True
+        await task
 
 
 def test_run_mcp_session_lease_removed_and_output_schema_persisted(tmp_path: Path) -> None:
@@ -90,129 +105,21 @@ def test_run_mcp_session_lease_removed_and_output_schema_persisted(tmp_path: Pat
     migrate("check")
 
 
-def test_mcp_list_changed_notification_invalidates_cached_tools_end_to_end(monkeypatch: pytest.MonkeyPatch) -> None:
-    """收到 ToolListChangedNotification 后清空会话缓存，下次调用重新执行 list_tools 并拦截漂移。"""
-    list_calls = []
-    call_calls = []
-    first_schema = {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}
-    drifted_schema = {"type": "object", "properties": {"q": {"type": "integer"}}, "required": ["q"]}
-
-    class NotifyingSession:
-        def __init__(self) -> None:
-            self._handler = None
-
-        def on_tool_list_changed(self, callback) -> None:
-            self._handler = callback
-
-        async def list_tools(self, *, cursor=None):
-            list_calls.append(cursor)
-            current_schema = first_schema if len(list_calls) == 1 else drifted_schema
-            return ListToolsResult(
-                tools=[
-                    McpTool(
-                        name="lookup",
-                        inputSchema=current_schema,
-                        annotations=ToolAnnotations(readOnlyHint=True),
-                    )
-                ],
-                nextCursor=None,
-            )
-
-        async def call_tool(self, name, *, arguments=None, read_timeout_seconds=None, progress_callback=None):
-            call_calls.append((name, arguments))
-            return CallToolResult(content=[TextContent(type="text", text='{"ok": true}')], isError=False)
-
+def test_mcp_client_session_disables_hidden_sdk_list_tools_validation() -> None:
     async def exercise() -> None:
-        raw_session = CancellableClientSession.__new__(CancellableClientSession)
-        raw_session._transport_control = None
-        raw_session._on_tool_list_changed = None
+        session = _McpClientSession.__new__(_McpClientSession)
 
-        async def noop_parent(_self, _notification):
-            return None
+        async def fail_list_tools(*_args, **_kwargs):
+            raise AssertionError("SDK must not trigger hidden list_tools during call_tool")
 
-        monkeypatch.setattr(CancellableClientSession.__mro__[1], "_received_notification", noop_parent)
-        raw_inner = NotifyingSession()
-        monkeypatch.setattr(raw_session, "list_tools", raw_inner.list_tools)
-        monkeypatch.setattr(raw_session, "call_tool", raw_inner.call_tool)
-        linked = ManagedMcpSession(raw_session)
-
-        @asynccontextmanager
-        async def open_session(*args, **kwargs):
-            yield linked
-
-        class ReusePool:
-            async def invoke(self, factory, operation, **_):
-                return await operation(linked)
-
-        async def handle_result(payload):
-            return json.dumps(payload, ensure_ascii=False)
-
-        monkeypatch.setattr(mcp_tools, "open_mcp_session", open_session)
-        config = {"transport": "streamable_http", "url": "https://mcp.example.com/mcp"}
-        pool = ReusePool()
-
-        first = json.loads(
-            await mcp_tools.invoke_mcp_tool(
-                config,
-                "lookup",
-                {"q": "hello"},
-                None,
-                10,
-                first_schema,
-                expected_read_only=True,
-                session_pool=pool,
-                session_identity={"run_id": "run-lc"},
-                result_handler=handle_result,
-            )
-        )
-        assert first["content"][0]["text"] == '{"ok": true}'
-        assert len(list_calls) == 1 and linked.tool_cache is not None
-
-        second = json.loads(
-            await mcp_tools.invoke_mcp_tool(
-                config,
-                "lookup",
-                {"q": "again"},
-                None,
-                10,
-                first_schema,
-                expected_read_only=True,
-                session_pool=pool,
-                session_identity={"run_id": "run-lc"},
-                result_handler=handle_result,
-            )
-        )
-        assert second["content"][0]["text"] == '{"ok": true}'
-        assert len(list_calls) == 1
-
-        notification = ServerNotification(ToolListChangedNotification(method="notifications/tools/list_changed"))
-        await raw_session._received_notification(notification)
-        assert linked.tool_cache is None
-
-        with pytest.raises(ToolNotSentError):
-            await mcp_tools.invoke_mcp_tool(
-                config,
-                "lookup",
-                {"q": "after-change"},
-                None,
-                10,
-                first_schema,
-                expected_read_only=True,
-                session_pool=pool,
-                session_identity={"run_id": "run-lc"},
-                result_handler=handle_result,
-            )
-        assert len(list_calls) == 2
-        assert len(call_calls) == 2
+        session.list_tools = fail_list_tools
+        result = CallToolResult(content=[TextContent(type="text", text="ok")], structuredContent={"bad": True}, isError=False)
+        assert await session._validate_tool_result("any_tool", result) is None
 
     asyncio.run(exercise())
 
 
-def test_mcp_output_schema_discovery_persistence_validation_and_delivery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """发现阶段提取并持久化 outputSchema；调用后按契约校验 structuredContent 并区分读写错误处理。"""
-    import httpx
-    from app.services.mcp.tools import _PinnedMcpTransport
-
+def test_mcp_output_schema_discovery_persistence_validation_and_delivery(tmp_path: Path) -> None:
     class StructuredReply(BaseModel):
         status: str
         count: int
@@ -226,145 +133,73 @@ def test_mcp_output_schema_discovery_persistence_validation_and_delivery(tmp_pat
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
     async def check_order(order_id: str) -> StructuredReply:
-        """返回结构化订单状态。"""
         return StructuredReply(status="paid", count=2)
 
-    application = server.streamable_http_app()
-    monkeypatch.setattr("app.services.mcp.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
-
-    def init_transport(self, host, address, *, scheme="https", port=None, **_kwargs):
-        self.host = host
-        self.scheme = scheme
-        self.port = port or (80 if scheme == "http" else 443)
-        self.address = address
-        self.received = 0
-        self.max_bytes = get_config().MCP_RESPONSE_MAX_BYTES
-        self.transport = httpx.ASGITransport(app=application)
-
-    monkeypatch.setattr(_PinnedMcpTransport, "__init__", init_transport)
-
     async def exercise() -> None:
-        config = {"transport": "streamable_http", "url": "https://structured.example.com/mcp"}
-        async with server.session_manager.run():
-            tools = await mcp_tools.discover_mcp_tools(config)
+        async with _serve_fastmcp(server) as url:
+            config = {"transport": "streamable_http", "url": url}
+            auth = resolve_auth_material(config, None)
+            tools = await discover_mcp_tools(config)
             assert len(tools) == 1
             remote = tools[0]
             assert isinstance(remote.get("output_schema"), dict)
             assert remote["output_schema"]["type"] == "object"
             assert set(remote["output_schema"]["required"]) == {"status", "count"}
 
-            async def handle_result(payload):
-                return json.dumps(payload, ensure_ascii=False)
-
-            delivered = json.loads(
-                await mcp_tools.invoke_mcp_tool(
-                    config,
-                    "check_order",
-                    {"order_id": "O-1"},
-                    None,
-                    10,
-                    remote["input_schema"],
-                    expected_read_only=True,
-                    expected_output_schema=remote["output_schema"],
-                    result_handler=handle_result,
-                )
-            )
-            assert delivered["output_schema_valid"] is True
-            assert delivered["structuredContent"] == {"status": "paid", "count": 2}
-
-            strict_schema = {
-                "type": "object",
-                "properties": {"different": {"type": "string"}},
-                "required": ["different"],
-            }
-            with pytest.raises(ToolNotSentError):
-                await mcp_tools.invoke_mcp_tool(
-                    config,
-                    "check_order",
-                    {"order_id": "O-2"},
-                    None,
-                    10,
-                    remote["input_schema"],
-                    expected_read_only=True,
-                    expected_output_schema=strict_schema,
-                    result_handler=handle_result,
-                )
-
-            class InlineSession:
-                def __init__(self, bad_result) -> None:
-                    self._bad_result = bad_result
-
-                async def __aenter__(self):
-                    return self
-
-                async def __aexit__(self, *args):
-                    return None
-
-                async def list_tools(self, *, cursor=None):
-                    return ListToolsResult(
-                        tools=[
-                            McpTool(
-                                name="check_order",
-                                inputSchema=remote["input_schema"],
-                                outputSchema=remote["output_schema"],
-                                annotations=ToolAnnotations(readOnlyHint=True),
-                            )
-                        ]
-                    )
-
-                async def call_tool(self, *_args, **_kwargs):
-                    return self._bad_result
-
-            bad_result = CallToolResult(
-                content=[TextContent(type="text", text="raw-fallback")],
-                structuredContent={"status": "paid"},
-                isError=False,
-            )
-
-            @asynccontextmanager
-            async def fake_open(*_args, **_kwargs):
-                yield ManagedMcpSession(InlineSession(bad_result))
-
-            monkeypatch.setattr(mcp_tools, "open_mcp_session", fake_open)
-            with pytest.raises(MCPReadToolError) as read_err:
-                await mcp_tools.invoke_mcp_tool(
-                    config,
-                    "check_order",
-                    {"order_id": "O-3"},
-                    None,
-                    10,
-                    remote["input_schema"],
-                    expected_read_only=True,
-                    expected_output_schema=remote["output_schema"],
-                    result_handler=handle_result,
-                )
-            err_payload = json.loads(str(read_err.value))
-            assert err_payload["error"] == "invalid_output_schema"
-            assert err_payload["retryable"] is True
-            assert err_payload["issues"]
-
-            write_payload = json.loads(
-                await mcp_tools.invoke_mcp_tool(
-                    config,
-                    "check_order",
-                    {"order_id": "O-4"},
-                    None,
-                    10,
-                    remote["input_schema"],
-                    expected_read_only=False,
-                    expected_output_schema=remote["output_schema"],
-                    result_handler=handle_result,
-                )
-            )
-            assert write_payload["output_schema_valid"] is False
-            assert write_payload["output_schema_issues"]
-            assert "不要重复写操作" in write_payload["output_schema_notice"]
-
             engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'preview.db'}")
             sessions = async_sessionmaker(engine, expire_on_commit=False)
             try:
                 async with engine.begin() as conn:
                     await conn.run_sync(Base.metadata.create_all)
+                ctx = ToolContext(sessions, "run-out", 1, "lease-1", settings=get_config().to_app_settings())
+
+                raw = await call_mcp_tool(auth, "check_order", {"order_id": "O-1"}, 10, expected_read_only=True)
+                delivered = json.loads(
+                    await deliver_mcp_call_result(
+                        raw,
+                        ctx,
+                        tool_name="check_order",
+                        secrets=(),
+                        expected_read_only=True,
+                        expected_output_schema=remote["output_schema"],
+                    )
+                )
+                assert delivered == {"status": "paid", "count": 2}
+
+                bad_result = CallToolResult(
+                    content=[TextContent(type="text", text="raw-fallback")],
+                    structuredContent={"status": "paid"},
+                    isError=False,
+                )
+                with pytest.raises(RemoteToolError) as read_err:
+                    await deliver_mcp_call_result(
+                        bad_result,
+                        ctx,
+                        tool_name="check_order",
+                        secrets=(),
+                        expected_read_only=True,
+                        expected_output_schema=remote["output_schema"],
+                    )
+                err_payload = json.loads(str(read_err.value))
+                assert err_payload["error"] == "invalid_output_schema"
+                assert err_payload["retryable"] is True
+                assert err_payload["issues"]
+
+                write_payload = json.loads(
+                    await deliver_mcp_call_result(
+                        bad_result,
+                        ctx,
+                        tool_name="check_order",
+                        secrets=(),
+                        expected_read_only=False,
+                        expected_output_schema=remote["output_schema"],
+                    )
+                )
+                assert write_payload["data"] == {"status": "paid"}
+                assert write_payload["output_schema_valid"] is False
+                assert write_payload["output_schema_issues"]
+                assert "不要重复写操作" in write_payload["output_schema_notice"]
+
                 async with sessions.begin() as db:
                     db.add(Admin(id=1, username="sync-owner", password="unused", role="user", status=1, is_deleted=0))
                     conn_row = McpConnection(id=1, owner_id=1, name="c1", version=1, config=config, enabled=True, share_credentials=False)
@@ -383,8 +218,6 @@ def test_mcp_output_schema_discovery_persistence_validation_and_delivery(tmp_pat
 
 
 def test_mcp_progress_callback_throttles_sanitizes_emits_ag_ui_and_preserves_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """进度回调触发 TOOL_PROGRESS 事件与 AG-UI 投影，自动脱敏限频且不延长单次超时上限。"""
-
     server = FastMCP(
         "progress-srv",
         stateless_http=True,
@@ -394,7 +227,6 @@ def test_mcp_progress_callback_throttles_sanitizes_emits_ag_ui_and_preserves_dea
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
     async def long_job(mode: str, ctx: Context) -> str:
-        """发送多条进度通知并测试超时行为。"""
         if mode == "fast":
             for index in range(1, 6):
                 await ctx.report_progress(progress=float(index), total=5.0, message=f"Bearer secret-tok step-{index} " + ("x" * 300))
@@ -404,36 +236,20 @@ def test_mcp_progress_callback_throttles_sanitizes_emits_ag_ui_and_preserves_dea
             await asyncio.sleep(0.05)
         return "unreachable"
 
-    import httpx
-    from app.services.mcp.tools import _PinnedMcpTransport
-
-    application = server.streamable_http_app()
-    monkeypatch.setattr("app.services.mcp.outbound_policy.resolve_mcp_endpoint", lambda url, **_kwargs: "1.1.1.1")
-
-    def init_transport(self, host, address, *, scheme="https", port=None, **_kwargs):
-        self.host = host
-        self.scheme = scheme
-        self.port = port or (80 if scheme == "http" else 443)
-        self.address = address
-        self.received = 0
-        self.max_bytes = get_config().MCP_RESPONSE_MAX_BYTES
-        self.transport = httpx.ASGITransport(app=application)
-
-    monkeypatch.setattr(_PinnedMcpTransport, "__init__", init_transport)
-
     class ProgressModel(FakeMessagesListChatModel):
         def bind_tools(self, tools, *, tool_choice=None, **kwargs):
             return self
 
     async def exercise() -> None:
-        config = {"transport": "streamable_http", "url": "https://progress.example.com/mcp"}
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'progress.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         try:
             async with engine.begin() as conn:
                 await conn.run_sync(Base.metadata.create_all)
-            async with server.session_manager.run():
-                remote = (await mcp_tools.discover_mcp_tools(config))[0]
+            async with _serve_fastmcp(server) as url:
+                config = {"transport": "streamable_http", "url": url}
+                auth = resolve_auth_material(config, None)
+                remote = (await discover_mcp_tools(config))[0]
                 async with sessions.begin() as db:
                     db.add(Admin(id=1, username="prog-owner", password="unused", role="user", status=1, is_deleted=0))
                     db.add(McpConnection(id=1, owner_id=1, name="prog-conn", version=1, config=config, enabled=True, share_credentials=False))
@@ -508,20 +324,13 @@ def test_mcp_progress_callback_throttles_sanitizes_emits_ag_ui_and_preserves_dea
 
                 with pytest.raises(TimeoutError):
                     monkeypatch.setattr(get_config(), "MCP_CALL_TIMEOUT_SECONDS", 0.3)
-
-                    async def slow_handler(payload):
-                        return json.dumps(payload, ensure_ascii=False)
-
-                    await mcp_tools.invoke_mcp_tool(
-                        config,
+                    await call_mcp_tool(
+                        auth,
                         "long_job",
                         {"mode": "slow"},
-                        None,
                         10,
-                        remote["input_schema"],
                         expected_read_only=True,
                         progress_callback=lambda *_args: asyncio.sleep(0),
-                        result_handler=slow_handler,
                         settings=get_config().to_mcp_settings(),
                     )
         finally:

@@ -29,7 +29,7 @@ from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
 from app.models.skill import RunSkill, Skill, SkillVersion
 from app.models.skill import SkillScript
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
-from app.services.mcp.agent_binding import mcp_model_tool_name
+from app.services.mcp.bindings import mcp_model_tool_name
 from app.services.mcp.tool_source import McpToolSource
 from app.services.runs.lifecycle import claim_run, create_run
 from app.services.tools.call_runner import execute_governed_tool_call

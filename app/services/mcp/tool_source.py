@@ -114,12 +114,6 @@ def _validate_structured_output(expected_output_schema: dict, structured: Any) -
     return [{"path": "/", "rule": "type"}], False
 
 
-def _estimate_base64_bytes(data: str) -> int:
-    cleaned = data.strip()
-    padding = 2 if cleaned.endswith("==") else 1 if cleaned.endswith("=") else 0
-    return max(0, (len(cleaned) * 3) // 4 - padding)
-
-
 async def deliver_mcp_call_result(
     response: Any,
     context: ToolContext,
@@ -231,7 +225,9 @@ async def deliver_mcp_call_result(
             elif block_type == "image":
                 mime_type = getattr(block, "mimeType", "image/png") if not isinstance(block, dict) else str(block.get("mimeType") or "image/png")
                 data = getattr(block, "data", "") if not isinstance(block, dict) else str(block.get("data") or "")
-                approx_bytes = _estimate_base64_bytes(data)
+                cleaned_data = data.strip()
+                padding = 2 if cleaned_data.endswith("==") else 1 if cleaned_data.endswith("=") else 0
+                approx_bytes = max(0, (len(cleaned_data) * 3) // 4 - padding)
                 if context.supports_vision and data and approx_bytes <= _MAX_INLINE_VISION_IMAGE_BYTES:
                     try:
                         base64.b64decode(data, validate=True)
@@ -384,7 +380,8 @@ async def authorize_mcp_tool_call(
         raise PermissionError("MCP 工具授权已失效") from exc
     tool_name = mcp_model_tool_name(row.connection_id, row.remote_name)
     if tool_name in session_allowed_names and request_call_id not in approved_call_ids:
-        if not await is_session_tool_allowed(db, run, tool_name, run_settings=active.run):
+        grant_token = mcp_session_grant_token(run, row, connection, active.run)
+        if grant_token is None or not await is_session_tool_allowed(db, run, tool_name, token=grant_token, run_settings=active.run):
             raise PermissionError("会话放行已撤销或策略已变化，请重新确认工具调用")
         await append_running_event(
             db,
@@ -404,7 +401,7 @@ async def authorize_mcp_tool_call(
         timeout_cap=lambda s: s.mcp.call_timeout_seconds,
         settings=active,
     )
-    call_timeout = base_timeout + 5 if base_timeout is not None else None
+    call_timeout = base_timeout + 2 if base_timeout is not None else None
     verified = VerifiedMcpToolSnapshot(
         run_id=run.id,
         connection_id=row.connection_id,
@@ -695,18 +692,40 @@ def create_worker_mcp_tool_source(settings: McpSettings | None = None) -> McpToo
     return McpToolSource(session_pool=McpSessionPool(settings=settings))
 
 
-async def _snapshot_mcp_tools(
-    db: AsyncSession,
-    run_id: str,
-    agent_id: int,
-    actor_id: int,
-    settings: McpSettings | None,
-) -> None:
-    await snapshot_run_mcp_tools(db, run_id, agent_id, actor_id, settings=settings)
-
-
 async def _has_run_mcp_tools(db: AsyncSession, run: AgentRun) -> bool:
     return await db.scalar(select(RunMcpTool.id).where(RunMcpTool.run_id == run.id).limit(1)) is not None
+
+
+def mcp_session_grant_token(
+    run: AgentRun,
+    row: RunMcpTool,
+    connection: McpConnection,
+    run_settings: RunRuntimeSettings | None = None,
+) -> dict | None:
+    active = run_settings or RunRuntimeSettings()
+    if run.require_mcp_approval or active.force_tool_approval:
+        return None
+    if connection.owner_id != run.owner_id or not connection.enabled or connection.is_deleted != 0:
+        return None
+    mcp_settings = McpSettings(force_approval=active.force_tool_approval, session_allow_all=active.session_allow_all)
+    binding_mode = (row.approval_policy or {}).get("mode") if (row.approval_policy or {}).get("source") == "agent" else ToolApprovalMode.INHERIT
+    policy = mcp_approval_policy(
+        connection,
+        effect=row.effect,
+        actor_id=run.owner_id,
+        binding_approval_mode=binding_mode or ToolApprovalMode.INHERIT,
+        require_all=run.require_mcp_approval,
+        settings=mcp_settings,
+    )
+    if policy["constraints"] or policy["source"] == "invalid_policy":
+        return None
+    return {
+        "connection_id": connection.id,
+        "remote_name": row.remote_name,
+        "connection_tool_id": row.connection_tool_id,
+        "connection_version": connection.version,
+        "name": row.display_name,
+    }
 
 
 async def _mcp_session_grant_candidates(
@@ -716,7 +735,6 @@ async def _mcp_session_grant_candidates(
 ) -> dict[str, dict]:
     if run.require_mcp_approval or run_settings.force_tool_approval:
         return {}
-    mcp_settings = McpSettings(force_approval=run_settings.force_tool_approval, session_allow_all=run_settings.session_allow_all)
     rows = (
         await db.execute(
             select(RunMcpTool, McpConnection)
@@ -726,26 +744,9 @@ async def _mcp_session_grant_candidates(
     ).all()
     result: dict[str, dict] = {}
     for row, connection in rows:
-        if not connection.enabled or connection.is_deleted != 0:
-            continue
-        binding_mode = (row.approval_policy or {}).get("mode") if (row.approval_policy or {}).get("source") == "agent" else ToolApprovalMode.INHERIT
-        policy = mcp_approval_policy(
-            connection,
-            effect=row.effect,
-            actor_id=run.owner_id,
-            binding_approval_mode=binding_mode or ToolApprovalMode.INHERIT,
-            require_all=run.require_mcp_approval,
-            settings=mcp_settings,
-        )
-        if policy["constraints"] or policy["source"] == "invalid_policy":
-            continue
-        result[mcp_model_tool_name(row.connection_id, row.remote_name)] = {
-            "connection_id": connection.id,
-            "remote_name": row.remote_name,
-            "connection_tool_id": row.connection_tool_id,
-            "connection_version": connection.version,
-            "name": row.display_name,
-        }
+        token = mcp_session_grant_token(run, row, connection, run_settings)
+        if token is not None:
+            result[mcp_model_tool_name(row.connection_id, row.remote_name)] = token
     return result
 
 
@@ -775,7 +776,7 @@ async def _mcp_denial_rules(db: AsyncSession, run_id: str) -> dict[str, tuple[To
 
 def register_mcp_tool_source() -> None:
     register_tool_source("mcp", McpToolSource())
-    register_run_tool_snapshotter("mcp", _snapshot_mcp_tools)
+    register_run_tool_snapshotter("mcp", snapshot_run_mcp_tools)
     register_result_producer_check("mcp", _has_run_mcp_tools)
     register_session_grant_provider("mcp", _mcp_session_grant_candidates)
     register_approval_action_binder("mcp", _mcp_approval_action_bindings)

@@ -5,6 +5,7 @@ from pathlib import Path
 
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage
+from mcp.types import CallToolResult, TextContent
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -13,7 +14,7 @@ from app.models.auth import Admin
 from app.models.base import Base
 from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
 from app.models.tool import ToolInvocation
-from app.services.mcp.agent_binding import mcp_model_tool_name
+from app.services.mcp.bindings import mcp_model_tool_name
 from app.services.harness.engine import execute_text_run
 from app.services.runs.interrupts import resolve_interrupt
 from app.services.runs.lifecycle import create_run
@@ -30,7 +31,7 @@ class TicketModel(FakeMessagesListChatModel):
 def test_approved_write_executes_once_and_keeps_delivery_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
     calls = []
 
-    async def invoke(url, name, arguments, token, timeout, expected_schema, **kwargs):
+    async def invoke(auth, name, arguments, timeout, **kwargs):
         assert name == "create_ticket"
         assert arguments == {"title": "修复登录问题"}
         if outcome == "not_sent":
@@ -38,9 +39,9 @@ def test_approved_write_executes_once_and_keeps_delivery_state(tmp_path: Path, m
         calls.append(dict(arguments))
         if outcome == "response_lost":
             raise ConnectionError("private upstream connection closed")
-        return '{"ticket_id": "T-1"}'
+        return CallToolResult(content=[TextContent(type="text", text='{"ticket_id": "T-1"}')], isError=False)
 
-    monkeypatch.setattr("app.services.mcp.provider.invoke_mcp_tool", invoke)
+    monkeypatch.setattr("app.services.mcp.tool_source.call_mcp_tool", invoke)
 
     async def exercise() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'mcp-write.db'}")
@@ -105,7 +106,9 @@ def test_approved_write_executes_once_and_keeps_delivery_state(tmp_path: Path, m
                             mcp_connection_id=1,
                             mcp_tool_name="create_ticket",
                             state="unknown",
-                            arguments_hash=hashlib.sha256(json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest(),
+                            arguments_hash=hashlib.sha256(
+                                json.dumps(arguments, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str).encode()
+                            ).hexdigest(),
                             failure_code="external_result_unknown",
                         )
                     )

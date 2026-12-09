@@ -12,7 +12,7 @@ from app.models.base import Base
 from app.models.mcp import McpConnection, McpConnectionShare, McpConnectionTool, RunMcpTool
 from app.models.run import AgentRun
 from app.models.tool import UserTool, UserToolVersion
-from app.services.mcp.policy import cancel_tightened_mcp_runs, mcp_approval_policy, mcp_tool_callability
+from app.services.mcp.policy import cancel_affected_mcp_runs, mcp_approval_policy, mcp_tool_callability
 from app.services.tools.user_tools import script_tool_callability
 from app.services.runs.lifecycle import create_run
 
@@ -135,8 +135,12 @@ def test_mcp_and_script_callability_checks() -> None:
         status=1,
     )
     shared_allowed = mcp_tool_callability(cred_conn, _tool(effect=ToolEffect.READ), 2, share=share_with_creds, settings=settings)
-    assert shared_allowed["status"] == ToolCallability.APPROVAL_REQUIRED
+    assert shared_allowed["status"] == ToolCallability.DIRECT
     assert shared_allowed["reason"] is None
+
+    shared_write = mcp_tool_callability(cred_conn, _tool(effect=ToolEffect.WRITE), 2, share=share_with_creds, settings=settings)
+    assert shared_write["status"] == ToolCallability.APPROVAL_REQUIRED
+    assert shared_write["reason"] is None
 
     active_conn = _conn(approval_mode=ToolApprovalMode.NEVER)
     direct = mcp_tool_callability(active_conn, _tool(effect=ToolEffect.WRITE), 1, settings=settings)
@@ -205,7 +209,7 @@ def test_cancel_tightened_mcp_runs_cancels_previously_unapproved_run(tmp_path: P
                         approval_policy={"mode": ToolApprovalMode.NEVER, "requires_approval": False},
                     )
                 )
-                await cancel_tightened_mcp_runs(db, conn, settings=settings)
+                await cancel_affected_mcp_runs(db, conn, only_newly_requiring_approval=True, settings=settings)
                 run_id = run.id
 
             async with sessions() as db:

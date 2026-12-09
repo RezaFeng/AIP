@@ -12,8 +12,13 @@ import uvicorn
 from app.core.settings import McpSettings
 from app.models.auth import Admin
 from app.models.base import Base
-from app.services.mcp.sessions import McpSessionLostError, RunMcpSessions
-import app.services.mcp.tools as mcp_tools
+from app.services.mcp.client import (
+    McpSessionLostError,
+    McpSessionPool,
+    call_mcp_tool,
+    discover_mcp_tools,
+    resolve_auth_material,
+)
 from app.services.runs.lifecycle import claim_run, create_run
 from app.services.tools.execution import ToolNotSentError
 
@@ -45,7 +50,7 @@ def _free_port() -> int:
 
 
 def _mcp_settings(**overrides) -> McpSettings:
-    base = McpSettings(secret_key="test-secret", allow_private_networks=True)
+    base = McpSettings(secret_key="test-secret")
     data = {field: getattr(base, field) for field in base.__dataclass_fields__}
     data.update(overrides)
     return McpSettings(**data)
@@ -92,36 +97,25 @@ def test_stateful_http_sessions_isolate_runs_and_send_delete_on_close() -> None:
         async with _stateful_server() as (url, deleted):
             settings = _mcp_settings()
             config = {"transport": "streamable_http", "url": url, "stateful": True}
-            discovered = await mcp_tools.discover_mcp_tools(config, settings=settings)
-            schema = discovered[0]["input_schema"]
-            annotations = discovered[0]["annotations"]
-            pool = RunMcpSessions(settings=settings)
+            auth = resolve_auth_material(config, None)
+            discovered = await discover_mcp_tools(config, settings=settings)
+            assert discovered[0]["name"] == "inspect"
+            pool = McpSessionPool(settings=settings)
             try:
                 async def call(run_id: str, owner_id: int, value: str) -> str:
-                    async def deliver(payload: dict) -> str:
-                        return payload["content"][0]["text"]
-
-                    return await mcp_tools.invoke_mcp_tool(
-                        config,
+                    res = await call_mcp_tool(
+                        auth,
                         "inspect",
                         {"value": value},
-                        None,
                         10,
-                        schema,
                         expected_read_only=True,
-                        expected_annotations=annotations,
                         session_pool=pool,
-                        session_identity={
-                            "run_id": run_id,
-                            "owner_id": owner_id,
-                            "lease_token": f"lease-{run_id}",
-                            "connection_id": 1,
-                            "config_version": 1,
-                            "tool_id": 1,
-                        },
-                        result_handler=deliver,
+                        run_id=run_id,
+                        owner_id=owner_id,
+                        connection_id=1,
                         settings=settings,
                     )
+                    return res.content[0].text
 
                 first = await call("run-a", 1, "one")
                 second = await call("run-a", 1, "two")
@@ -129,7 +123,11 @@ def test_stateful_http_sessions_isolate_runs_and_send_delete_on_close() -> None:
                 assert first.split(":")[0] == second.split(":")[0]
                 assert first.split(":")[1] == "1" and second.split(":")[1] == "2"
                 assert other.split(":")[0] != first.split(":")[0]
-                await pool.close_run("run-a")
+                await pool.close_run("run-a", lost=True)
+                assert "run-a" in pool._lost_runs
+                assert "run-a" not in pool._by_run
+                await pool.close_run("run-a", lost=False)
+                assert "run-a" not in pool._lost_runs
                 assert len(deleted) >= 1
             finally:
                 await pool.aclose()
@@ -140,11 +138,10 @@ def test_stateful_http_sessions_isolate_runs_and_send_delete_on_close() -> None:
 def test_pool_enforces_worker_and_run_session_quotas() -> None:
     async def exercise() -> None:
         settings = _mcp_settings(session_max_per_run=1, session_max_per_worker=2)
-        pool = RunMcpSessions(settings=settings)
+        pool = McpSessionPool(settings=settings)
 
         class _FakeSession:
             session_id = None
-            tool_cache = None
 
         @asynccontextmanager
         async def _factory():
@@ -157,10 +154,9 @@ def test_pool_enforces_worker_and_run_session_quotas() -> None:
             await pool.invoke(
                 run_id="run-1",
                 owner_id=1,
-                lease_token="l1",
                 connection_id=1,
-                config={"transport": "streamable_http", "url": "http://127.0.0.1:9999/mcp"},
-                credentials=None,
+                fingerprint="fp-1",
+                stateful=False,
                 factory=_factory,
                 operation=_op,
             )
@@ -168,10 +164,9 @@ def test_pool_enforces_worker_and_run_session_quotas() -> None:
                 await pool.invoke(
                     run_id="run-1",
                     owner_id=1,
-                    lease_token="l1",
                     connection_id=2,
-                    config={"transport": "streamable_http", "url": "http://127.0.0.1:9999/mcp"},
-                    credentials=None,
+                    fingerprint="fp-2",
+                    stateful=False,
                     factory=_factory,
                     operation=_op,
                 )
@@ -183,16 +178,15 @@ def test_pool_enforces_worker_and_run_session_quotas() -> None:
 
 def test_closed_pool_rejects_new_invocations_with_session_lost() -> None:
     async def exercise() -> None:
-        pool = RunMcpSessions(settings=_mcp_settings())
+        pool = McpSessionPool(settings=_mcp_settings())
         await pool.aclose()
         with pytest.raises(McpSessionLostError):
             await pool.invoke(
                 run_id="run-closed",
                 owner_id=1,
-                lease_token="l1",
                 connection_id=1,
-                config={"transport": "streamable_http", "url": "http://127.0.0.1:9999/mcp"},
-                credentials=None,
+                fingerprint="fp-1",
+                stateful=False,
                 factory=lambda: None,
                 operation=lambda _s: None,
             )

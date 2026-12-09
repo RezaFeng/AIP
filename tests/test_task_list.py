@@ -471,7 +471,7 @@ def test_ephemeral_tail_recitation_preserves_message_history(tmp_path: Path) -> 
             prepared_fresh, _, _ = await prepare_step_context(
                 {
                     "messages": recent_messages,
-                    "mcp_tool_selection": {},
+                    "deferred_tool_selection": {},
                     "active_skill_state": {},
                     "summary": "",
                     "task_list": task_snapshot,
@@ -497,7 +497,7 @@ def test_ephemeral_tail_recitation_preserves_message_history(tmp_path: Path) -> 
             prepared_stale, _, _ = await prepare_step_context(
                 {
                     "messages": recent_messages,
-                    "mcp_tool_selection": {},
+                    "deferred_tool_selection": {},
                     "active_skill_state": {},
                     "summary": "",
                     "task_list": task_snapshot,
@@ -527,7 +527,7 @@ def test_ephemeral_tail_recitation_preserves_message_history(tmp_path: Path) -> 
             prepared_inherited, _, _ = await prepare_step_context(
                 {
                     "messages": inherited_messages,
-                    "mcp_tool_selection": {},
+                    "deferred_tool_selection": {},
                     "active_skill_state": {},
                     "summary": "",
                     "task_list": task_snapshot,
@@ -570,7 +570,7 @@ def test_ephemeral_tail_recitation_preserves_message_history(tmp_path: Path) -> 
             prepared_compacted, removals, summary_text = await prepare_step_context(
                 {
                     "messages": long_history,
-                    "mcp_tool_selection": {},
+                    "deferred_tool_selection": {},
                     "active_skill_state": {},
                     "summary": "",
                     "task_list": task_snapshot,
@@ -1067,7 +1067,7 @@ def test_uninitialized_multi_step_loop_emits_todowrite_reminder_at_interval(tmp_
                 prepared_early, _, _ = await prepare_step_context(
                     {
                         "messages": turn_msgs,
-                        "mcp_tool_selection": {},
+                        "deferred_tool_selection": {},
                         "active_skill_state": {},
                         "summary": "",
                         "task_list": None,
@@ -1093,7 +1093,7 @@ def test_uninitialized_multi_step_loop_emits_todowrite_reminder_at_interval(tmp_
             prepared_nudge, _, _ = await prepare_step_context(
                 {
                     "messages": turn_msgs,
-                    "mcp_tool_selection": {},
+                    "deferred_tool_selection": {},
                     "active_skill_state": {},
                     "summary": "",
                     "task_list": None,
@@ -1121,7 +1121,7 @@ def test_uninitialized_multi_step_loop_emits_todowrite_reminder_at_interval(tmp_
             prepared_without_tool, _, _ = await prepare_step_context(
                 {
                     "messages": turn_msgs,
-                    "mcp_tool_selection": {},
+                    "deferred_tool_selection": {},
                     "active_skill_state": {},
                     "summary": "",
                     "task_list": None,

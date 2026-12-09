@@ -3,16 +3,19 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 import socket
 
+from cryptography.fernet import Fernet
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
+import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 import uvicorn
 
 from app.api.v1 import mcp_connections as mcp_api
 from app.core.config import get_config
+from app.core.custom_exception import CustomException
 from app.core.exception_handlers import register_exception_handlers
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
@@ -20,6 +23,7 @@ from app.models.auth import Admin
 from app.models.base import Base
 from app.models.mcp import McpConnection, RunMcpTool
 from app.models.run import AgentRun
+from app.services.mcp.bindings import load_run_mcp_tool
 from app.services.runs.lifecycle import create_run
 
 
@@ -72,10 +76,9 @@ def _api(sessions, actor_box: dict[str, Admin]) -> FastAPI:
 
 
 def test_mcp_connection_crud_headers_auth_and_sync_lifecycle(tmp_path: Path, monkeypatch) -> None:
-    async def exercise() -> None:
-        cfg = get_config()
-        monkeypatch.setattr(cfg, "MCP_ALLOW_PRIVATE_NETWORKS", True)
+    monkeypatch.setattr(get_config(), "CREDENTIAL_ENCRYPTION_KEY", Fernet.generate_key().decode())
 
+    async def exercise() -> None:
         server = FastMCP(
             "conn-lifecycle",
             stateless_http=True,
@@ -201,12 +204,8 @@ def test_mcp_connection_crud_headers_auth_and_sync_lifecycle(tmp_path: Path, mon
     asyncio.run(exercise())
 
 
-def test_mcp_stdio_retired_and_private_network_policy(tmp_path: Path, monkeypatch) -> None:
+def test_mcp_stdio_retired_and_entry_url_validation(tmp_path: Path) -> None:
     async def exercise() -> None:
-        cfg = get_config()
-        monkeypatch.setattr(cfg, "MCP_ALLOW_PRIVATE_NETWORKS", False)
-        monkeypatch.setattr(cfg, "MCP_ALLOWED_PRIVATE_CIDRS", [])
-
         async with _db(tmp_path / "mcp-policy.db") as sessions:
             async with sessions.begin() as db:
                 owner = Admin(id=1, username="mcp-owner", password="x", role="user")
@@ -217,11 +216,23 @@ def test_mcp_stdio_retired_and_private_network_policy(tmp_path: Path, monkeypatc
                 profiles = await client.get("/api/v1/mcp-connections/stdio-profiles")
                 assert profiles.status_code in (404, 405)
 
-                denied = await client.post(
+                intranet_ok = await client.post(
                     "/api/v1/mcp-connections",
-                    json={"name": "priv", "transport": "streamable_http", "url": "http://127.0.0.1:9000/mcp"},
+                    json={"name": "intranet", "transport": "streamable_http", "url": "http://127.0.0.1:9000/mcp"},
                 )
-                assert denied.status_code == 400
+                assert intranet_ok.status_code == 201, intranet_ok.text
+
+                bad_scheme = await client.post(
+                    "/api/v1/mcp-connections",
+                    json={"name": "ftp", "transport": "streamable_http", "url": "ftp://example.com/mcp"},
+                )
+                assert bad_scheme.status_code in (400, 422)
+
+                embedded_creds = await client.post(
+                    "/api/v1/mcp-connections",
+                    json={"name": "creds", "transport": "streamable_http", "url": "http://user:pass@example.com/mcp"},
+                )
+                assert embedded_creds.status_code in (400, 422)
 
                 rejected_stdio = await client.post(
                     "/api/v1/mcp-connections",
@@ -232,5 +243,107 @@ def test_mcp_stdio_retired_and_private_network_policy(tmp_path: Path, monkeypatc
                     },
                 )
                 assert rejected_stdio.status_code in (400, 422)
+
+    asyncio.run(exercise())
+
+
+def test_mcp_sync_tightening_and_removal_cancels_active_runs_and_blocks_live_load(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        server1 = FastMCP(
+            "sync-v1",
+            stateless_http=True,
+            json_response=True,
+            transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+        )
+
+        @server1.tool(name="check_order", annotations=ToolAnnotations(readOnlyHint=True))
+        async def check_order_v1() -> str:
+            return "ok"
+
+        @server1.tool(name="legacy_tool", annotations=ToolAnnotations(readOnlyHint=True))
+        async def legacy_tool_v1() -> str:
+            return "old"
+
+        server2 = FastMCP(
+            "sync-v2",
+            stateless_http=True,
+            json_response=True,
+            transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+        )
+
+        @server2.tool(name="check_order", annotations=ToolAnnotations(readOnlyHint=False))
+        async def check_order_v2() -> str:
+            return "mutated"
+
+        async with _fastmcp(server1) as url1, _fastmcp(server2) as url2, _db(tmp_path / "sync-tighten.db") as sessions:
+            async with sessions.begin() as db:
+                owner = Admin(id=1, username="sync-owner", password="x", role="user")
+                db.add(owner)
+            api = _api(sessions, {"actor": owner})
+
+            async with AsyncClient(transport=ASGITransport(app=api), base_url="http://test") as client:
+                created = await client.post(
+                    "/api/v1/mcp-connections",
+                    json={"name": "orders", "transport": "streamable_http", "url": url1, "approval_mode": "writes"},
+                )
+                assert created.status_code == 201, created.text
+                conn_id = created.json()["data"]["id"]
+
+                first_sync = await client.post(f"/api/v1/mcp-connections/{conn_id}/sync")
+                assert first_sync.status_code == 200, first_sync.text
+                tool_ids = {item["remote_name"]: item["id"] for item in first_sync.json()["data"]["tools"]}
+
+                async with sessions.begin() as db:
+                    run_tightened = await create_run(db, 1, input_text="read order")
+                    db.add(
+                        RunMcpTool(
+                            run_id=run_tightened.id,
+                            connection_id=conn_id,
+                            connection_tool_id=tool_ids["check_order"],
+                            remote_name="check_order",
+                            display_name="orders · check_order",
+                            description="",
+                            input_schema={"type": "object"},
+                            annotations={"readOnlyHint": True},
+                            effect="read",
+                            requires_approval=False,
+                            approval_policy={"mode": "writes", "requires_approval": False},
+                        )
+                    )
+                    run_removed = await create_run(db, 1, input_text="legacy")
+                    db.add(
+                        RunMcpTool(
+                            run_id=run_removed.id,
+                            connection_id=conn_id,
+                            connection_tool_id=tool_ids["legacy_tool"],
+                            remote_name="legacy_tool",
+                            display_name="orders · legacy_tool",
+                            description="",
+                            input_schema={"type": "object"},
+                            annotations={"readOnlyHint": True},
+                            effect="read",
+                            requires_approval=False,
+                            approval_policy={"mode": "writes", "requires_approval": False},
+                        )
+                    )
+                    tightened_id = run_tightened.id
+                    removed_id = run_removed.id
+
+                async with sessions.begin() as db:
+                    conn = await db.get(McpConnection, conn_id)
+                    conn.config = {**conn.config, "url": url2}
+
+                second_sync = await client.post(f"/api/v1/mcp-connections/{conn_id}/sync")
+                assert second_sync.status_code == 200, second_sync.text
+
+                async with sessions() as db:
+                    r1 = await db.get(AgentRun, tightened_id)
+                    r2 = await db.get(AgentRun, removed_id)
+                    assert r1 is not None and r1.state == "cancelled"
+                    assert r2 is not None and r2.state == "cancelled"
+                    with pytest.raises(CustomException):
+                        await load_run_mcp_tool(db, tightened_id, 1, conn_id, "check_order")
+                    with pytest.raises(CustomException):
+                        await load_run_mcp_tool(db, removed_id, 1, conn_id, "legacy_tool")
 
     asyncio.run(exercise())

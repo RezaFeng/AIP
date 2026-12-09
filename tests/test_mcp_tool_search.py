@@ -11,6 +11,7 @@ import json
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import StructuredTool
+from mcp.types import CallToolResult, TextContent
 from pydantic import Field
 import pytest
 from sqlalchemy import select
@@ -22,15 +23,16 @@ from app.models.mcp import McpConnection, McpConnectionTool, RunMcpTool
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.tool import ToolInvocation
-from app.services.mcp.agent_binding import mcp_model_tool_name
+from app.services.mcp.bindings import mcp_model_tool_name
+from app.services.mcp.client import discover_mcp_tools
 from app.services.mcp.tool_source import McpToolSource, authorize_mcp_tool_call
-from app.services.tools.tool_search import search_score, selected_mcp_tools
+from app.services.tools.registry import selected_deferred_tools
+from app.services.tools.tool_search import search_score
 from app.services.worker.dispatcher import dispatch_next_run
 from app.services.harness.engine import execute_text_run
 from app.services.runs.interrupts import resolve_interrupt
 from app.services.runs.lifecycle import create_run
 from app.services.tools.assembly import make_worker_tool_resolver
-import app.services.mcp.tools as mcp_tools
 from tests.test_mcp_results import remote_server
 from tests.test_mcp_run_sessions import database
 
@@ -162,12 +164,11 @@ def test_dynamic_graph_loads_only_matching_schemas_and_replaces_group(tmp_path, 
                 await fixed_tools(db, run, huge=True)
             executed = []
 
-            async def fake_invoke(_url, remote_name, *_args, **_kwargs):
-                """记录是否真的调用了业务实现。"""
+            async def fake_invoke(_auth, remote_name, *_args, **_kwargs):
                 executed.append(int(remote_name.removeprefix("query_")))
-                return "查到订单"
+                return CallToolResult(content=[TextContent(type="text", text="查到订单")], isError=False)
 
-            monkeypatch.setattr("app.services.mcp.provider.invoke_mcp_tool", fake_invoke)
+            monkeypatch.setattr("app.services.mcp.tool_source.call_mcp_tool", fake_invoke)
 
             q1 = mcp_model_tool_name(1, "query_1")
             q2 = mcp_model_tool_name(1, "query_2")
@@ -205,29 +206,25 @@ def test_dynamic_graph_loads_only_matching_schemas_and_replaces_group(tmp_path, 
             assert budget["fits"] is True
             assert budget["tool_loading"] == {
                 "mode": "dynamic",
-                "available_mcp_tools": 17,
-                "loaded_mcp_tools": 2,
+                "available_deferred_tools": 17,
+                "loaded_deferred_tools": 2,
             }
 
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("decision, mode", [("approve", "stored"), ("reject_continue", "stored"), ("approve", "remote_error"), ("approve", "transport_limit")])
+@pytest.mark.parametrize("decision, mode", [("approve", "stored"), ("reject_continue", "stored"), ("approve", "remote_error")])
 def test_dynamic_real_http_write_survives_new_worker_and_approval(tmp_path, monkeypatch, decision, mode):
-    """实际 MCP TCP 写调用；搜索不执行，跨运行时恢复审批，拒绝后搜索也不能重新找到。"""
-
     async def exercise():
         monkeypatch.setattr(get_config(), "MCP_TOOL_SCHEMA_MODE", "dynamic")
         monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "artifacts"))
-        async with database(tmp_path / "write.db") as sessions, remote_server(monkeypatch, error=mode == "remote_error") as (url, calls):
+        async with database(tmp_path / "write.db") as sessions, remote_server(error=mode == "remote_error") as (url, calls):
             async with sessions.begin() as db:
                 run = await create_run(db, 1, input_text="只创建一次订单")
                 await fixed_tools(db, run, count=1, write=True, url=url)
                 await db.flush()
                 snapped = await db.scalar(select(RunMcpTool).where(RunMcpTool.run_id == run.id))
-                snapped.input_schema = (await mcp_tools.discover_mcp_tools({"transport": "streamable_http", "url": url}))[0]["input_schema"]
-            if mode == "transport_limit":
-                monkeypatch.setattr(get_config(), "MCP_RESPONSE_MAX_BYTES", 8192)
+                snapped.input_schema = (await discover_mcp_tools({"transport": "streamable_http", "url": url}))[0]["input_schema"]
             write_name = mcp_model_tool_name(1, "create_orders")
             model = SearchModel(
                 responses=[
@@ -261,13 +258,6 @@ def test_dynamic_real_http_write_survives_new_worker_and_approval(tmp_path, monk
                 resolve_tools=make_worker_tool_resolver(sessions, settings=app_settings),
                 settings=app_settings,
             )
-            if mode == "transport_limit":
-                assert result.state == "failed"
-                assert calls == [1]
-                async with sessions() as db:
-                    invocation = await db.scalar(select(ToolInvocation).where(ToolInvocation.run_id == run.id))
-                assert invocation.state == "unknown"
-                return
             if mode == "remote_error":
                 assert result.state == "completed"
                 assert calls == [1]
@@ -288,11 +278,10 @@ def test_dynamic_real_http_write_survives_new_worker_and_approval(tmp_path, monk
 
 
 def test_selection_is_scoped_to_run_and_search_handles_chinese():
-    """检查点跨轮不得继承加载；中文用途、大小写名称和空白查询有确定含义。"""
     assert (
-        selected_mcp_tools(
+        selected_deferred_tools(
             {
-                "mcp_tool_selection": {
+                "deferred_tool_selection": {
                     "run_id": "old",
                     "names": ["tool"],
                 },
@@ -301,9 +290,9 @@ def test_selection_is_scoped_to_run_and_search_handles_chinese():
         )
         == frozenset()
     )
-    assert selected_mcp_tools(
+    assert selected_deferred_tools(
         {
-            "mcp_tool_selection": {
+            "deferred_tool_selection": {
                 "run_id": "new",
                 "names": ["tool"],
             },

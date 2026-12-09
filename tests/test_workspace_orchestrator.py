@@ -464,3 +464,111 @@ def test_sse_stream_hoists_auth_checks_out_of_inner_frame_loop(tmp_path: Path) -
             assert ws_rollbacks <= 4
 
     asyncio.run(exercise())
+
+
+def test_workspace_agent_mcp_summaries_enforce_selection_and_share_boundaries(tmp_path: Path) -> None:
+    from app.core.enums.mcp import McpSelectionMode
+    from app.core.enums.tool import ToolApprovalMode, ToolEffect
+    from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionShare, McpConnectionTool
+    from app.services.mcp.bindings import list_authorized_agent_mcp_summaries
+
+    async def exercise() -> None:
+        async with environment(tmp_path) as (sessions, _client, _headers):
+            async with sessions.begin() as db:
+                db.add(
+                    McpConnection(
+                        id=10,
+                        owner_id=1,
+                        name="owned-crm",
+                        version=1,
+                        config={"transport": "streamable_http", "url": "http://127.0.0.1:9000/mcp"},
+                        enabled=True,
+                        approval_mode=ToolApprovalMode.WRITES,
+                    )
+                )
+                db.add(
+                    McpConnection(
+                        id=20,
+                        owner_id=2,
+                        name="shared-erp",
+                        version=1,
+                        config={"transport": "streamable_http", "url": "http://127.0.0.1:9001/mcp"},
+                        enabled=True,
+                        approval_mode=ToolApprovalMode.WRITES,
+                    )
+                )
+                db.add_all(
+                    [
+                        McpConnectionTool(
+                            connection_id=10,
+                            remote_name="read_customer",
+                            description="read",
+                            input_schema={"type": "object"},
+                            effect=ToolEffect.READ,
+                            enabled=True,
+                        ),
+                        McpConnectionTool(
+                            connection_id=10,
+                            remote_name="delete_customer",
+                            description="delete",
+                            input_schema={"type": "object"},
+                            effect=ToolEffect.WRITE,
+                            enabled=True,
+                        ),
+                        McpConnectionTool(
+                            connection_id=20,
+                            remote_name="query_stock",
+                            description="stock",
+                            input_schema={"type": "object"},
+                            effect=ToolEffect.READ,
+                            enabled=True,
+                        ),
+                        McpConnectionTool(
+                            connection_id=20,
+                            remote_name="adjust_stock",
+                            description="adjust",
+                            input_schema={"type": "object"},
+                            effect=ToolEffect.WRITE,
+                            enabled=True,
+                        ),
+                        McpConnectionShare(
+                            connection_id=20,
+                            user_id=1,
+                            version=1,
+                            selection_mode=McpSelectionMode.SELECTED,
+                            allowed_tool_names=["query_stock"],
+                            allow_credentials=False,
+                        ),
+                        AgentMcpConnection(
+                            agent_id=1,
+                            connection_id=10,
+                            selection_mode=McpSelectionMode.SELECTED,
+                            allowed_tool_names=["read_customer"],
+                            approval_mode=ToolApprovalMode.INHERIT,
+                        ),
+                        AgentMcpConnection(
+                            agent_id=1,
+                            connection_id=20,
+                            selection_mode=McpSelectionMode.ALL,
+                            allowed_tool_names=[],
+                            approval_mode=ToolApprovalMode.INHERIT,
+                        ),
+                    ]
+                )
+
+            async with sessions() as db:
+                summaries = await list_authorized_agent_mcp_summaries(db, [1], actor_id=1)
+                assert sorted(summaries[1]) == [
+                    "owned-crm/read_customer: read",
+                    "shared-erp/query_stock: stock",
+                ]
+
+            async with sessions.begin() as db:
+                share = await db.scalar(select(McpConnectionShare).where(McpConnectionShare.connection_id == 20))
+                share.is_deleted = share.id
+
+            async with sessions() as db:
+                summaries = await list_authorized_agent_mcp_summaries(db, [1], actor_id=1)
+                assert summaries[1] == ["owned-crm/read_customer: read"]
+
+    asyncio.run(exercise())

@@ -8,6 +8,7 @@ from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from langchain_core.messages import ToolMessage
+from langchain_core.runnables.config import merge_configs, var_child_runnable_config
 from langchain_core.tools import BaseTool, ToolException
 from langgraph.errors import GraphBubbleUp
 from loguru import logger
@@ -390,10 +391,14 @@ async def _execute_authorized_call(
                 verified_snapshot=verified_snapshot,
                 active_run_verified=active_run_verified,
             )
+            invoke_config = merge_configs(
+                var_child_runnable_config.get(),
+                {"configurable": {TOOL_RUNTIME_CONFIG_KEY: tool_runtime}},
+            )
             raw_output = await asyncio.wait_for(
                 tool_obj.ainvoke(
                     {"id": call_id, "name": tool_name, "args": args, "type": "tool_call"},
-                    config={"configurable": {TOOL_RUNTIME_CONFIG_KEY: tool_runtime}},
+                    config=invoke_config,
                 ),
                 timeout=call_timeout,
             )
