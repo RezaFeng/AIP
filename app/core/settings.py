@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from app.core.enums.mcp import McpToolSchemaMode
+from app.core.enums.tool import ToolSchemaMode
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 MIN_CONTEXT_INPUT_TOKENS = 512
@@ -81,14 +81,13 @@ class CodeSandboxSettings:
 @dataclass(frozen=True, slots=True)
 class McpSettings:
 
-    tool_schema_mode: McpToolSchemaMode = McpToolSchemaMode.STATIC
+    tool_schema_mode: ToolSchemaMode = ToolSchemaMode.STATIC
     connect_timeout_seconds: int = 10
     discovery_timeout_seconds: int = 15
     call_timeout_seconds: int = 120
     discovery_max_tools: int = 128
     discovery_max_bytes: int = 256 * 1024
     force_approval: bool = False
-    response_max_bytes: int = 1024 * 1024
     result_max_bytes: int = 8 * 1024 * 1024
     result_preview_bytes: int = 32768
     session_idle_seconds: int = 300
@@ -96,12 +95,7 @@ class McpSettings:
     session_max_per_run: int = 8
     session_max_per_worker: int = 64
     session_allow_all: bool = True
-    allow_private_networks: bool = True
-    allowed_private_cidrs: tuple[str, ...] = ()
-    trusted_read_endpoints: tuple[str, ...] = ()
     secret_key: str = "change-me"
-    sandbox_storage_dir: str = ".run-private/tool-sandbox"
-    dependency_storage_dir: str = ".run-private/tool-dependencies"
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,6 +133,8 @@ class RunRuntimeSettings:
     tool_result_cache_enabled: bool = False
     tool_result_cache_key: str = ""
     tool_result_cache_ttl_seconds: int = 60
+    session_allow_all: bool = True
+    force_tool_approval: bool = False
     checkpoint_backend: str = "sqlite"
     checkpoint_postgres_dsn: str = ""
     checkpoint_sqlite_path: Path = BASE_DIR / ".run-private" / "checkpoints.sqlite"

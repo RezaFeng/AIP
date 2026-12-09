@@ -24,7 +24,7 @@ async def capabilities(agent_id: int, actor: Admin = Depends(get_current_admin),
 @router.get("/threads/{session_id}", summary="读取标准入口所需的公开会话历史")
 async def thread_history(agent_id: int, session_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     session = await get_visible_session(db, agent_id, session_id, actor.id)
-    data = await load_ag_ui_thread_history(db, agent_id, session, actor.id, mcp_settings=get_config().to_mcp_settings())
+    data = await load_ag_ui_thread_history(db, agent_id, session, actor.id, run_settings=get_config().to_run_runtime_settings())
     response = api_response(data=data)
     response.headers["Cache-Control"] = "no-store"
     return response

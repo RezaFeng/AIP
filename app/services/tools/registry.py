@@ -47,7 +47,7 @@ def merge_deferred_tool_selection(previous: dict | None, current: dict | None) -
 
 
 def selected_deferred_tools(state: Mapping[str, Any], run_id: str) -> frozenset[str]:
-    selection = state.get("mcp_tool_selection") or {}
+    selection = state.get("deferred_tool_selection") or {}
     if selection.get("run_id") != run_id:
         return frozenset()
     return frozenset(name for name in selection.get("names", []) if isinstance(name, str))
@@ -184,12 +184,10 @@ class RunSessionCloseAware(Protocol):
 @dataclass(frozen=True, slots=True)
 class ToolSourceContext:
     sessions: async_sessionmaker[AsyncSession]
-    mcp_provider: Any = None
     model: ModelCatalog | None = None
     sandbox_manager: SandboxSessionManager | None = None
     settings: AppSettings = field(default_factory=AppSettings)
     run_tools: Sequence[Any] | None = None
-    run_mcp_tools: Sequence[Any] | None = None
     skill_files: Mapping[str, str] | None = None
 
 
@@ -231,6 +229,8 @@ class ToolSpec:
     exclusive_scope: Literal["turn", "action"] | None = None
     extract_control_state: ControlStateExtractor | None = None
     search_metadata: ToolSearchMetadata | None = None
+    alias_names: tuple[str, ...] = ()
+    catalog_entry_line: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,8 +281,12 @@ def unregister_tool_source(name: str) -> None:
     _TOOL_SOURCES.pop(name, None)
 
 
-def iter_tool_sources() -> tuple[ToolSource, ...]:
-    return tuple(_TOOL_SOURCES.values())
+def iter_tool_sources(overrides: Mapping[str, ToolSource] | None = None) -> tuple[ToolSource, ...]:
+    if not overrides:
+        return tuple(_TOOL_SOURCES.values())
+    merged = dict(_TOOL_SOURCES)
+    merged.update(overrides)
+    return tuple(merged.values())
 
 
 def iter_catalog_entries() -> tuple[ToolCatalogEntry, ...]:

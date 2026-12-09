@@ -1,4 +1,5 @@
 from typing import Annotated
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -29,6 +30,28 @@ class McpConnectionCreateIn(BaseModel):
         if value == ToolApprovalMode.INHERIT:
             raise ValueError("连接审批方式不能为 inherit")
         return value
+
+    @field_validator("url")
+    @classmethod
+    def validate_url(cls, value: str) -> str:
+        raw = value.strip()
+        try:
+            parts = urlsplit(raw)
+            port = parts.port
+            valid = (
+                parts.scheme in ("http", "https")
+                and bool(parts.hostname)
+                and parts.username is None
+                and parts.password is None
+                and not parts.fragment
+                and (port is None or 1 <= port <= 65535)
+                and not any(char.isspace() or ord(char) < 32 for char in raw)
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            raise ValueError("MCP 地址必须是无内嵌凭据的 HTTP 或 HTTPS 地址，端口范围为 1–65535")
+        return raw
 
     @field_validator("name")
     @classmethod

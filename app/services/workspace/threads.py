@@ -16,7 +16,7 @@ from app.core.custom_exception import CustomException
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunState
 from app.core.enums.tool import BuiltinCapability
-from app.core.enums.mcp import SessionApprovalScope
+from app.core.enums.tool import SessionApprovalScope
 from app.core.enums.workspace import WorkspaceCoordination, WorkspaceExecution, WorkspaceMode
 from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings, WorkspaceSettings
 from app.models.auth import Admin
@@ -340,7 +340,7 @@ async def resolve_workspace_run_interrupt(
     decisions: list[dict] | None,
     scope: SessionApprovalScope,
     answer: dict | None = None,
-    mcp_settings: McpSettings | None = None,
+    run_settings: RunRuntimeSettings | None = None,
     redis_enabled: bool = False,
 ) -> None:
     thread = await owned_thread(db, thread_id, owner_id)
@@ -375,7 +375,7 @@ async def resolve_workspace_run_interrupt(
             decisions=decisions,
             answer=answer,
             scope=scope,
-            settings=mcp_settings,
+            run_settings=run_settings,
         )
     except (RunConflictError, ValueError):
         raise protocol_conflict("中断已变化或提交参数无效，请刷新后重试") from None

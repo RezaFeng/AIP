@@ -1,16 +1,14 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from langchain_core.tools import BaseTool
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.enums.mcp import McpToolSchemaMode
 from app.core.enums.run import RunCallKind
-from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind
+from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind, ToolSchemaMode
 from app.core.settings import AppSettings
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
-from app.services.mcp.agent_binding import load_run_mcp_tools, mcp_model_tool_name
-from app.services.mcp.provider import McpToolProvider
+from app.services.sandbox.sessions import SandboxSessionManager
 from app.services.tools.builtin.ask_user import AskUserToolSource
 from app.services.tools.builtin.code_execution import CodeExecutionToolSource
 from app.services.tools.builtin.session_files import SessionFileToolSource
@@ -27,6 +25,7 @@ from app.services.tools.definitions import (
 from app.services.tools.registry import (
     RESERVED_TOOL_NAMES,
     ResolvedToolset,
+    RunSessionCloseAware,
     ToolContext,
     ToolRegistry,
     ToolResolver,
@@ -42,7 +41,6 @@ from app.services.tools.registry import (
     register_catalog_entry,
     supports_tools,
 )
-from app.services.sandbox.sessions import SandboxSessionManager
 from app.services.tools.tool_search import TOOL_SEARCH_CATALOG_ENTRY, make_tool_search
 from app.services.tools.user_tools import (
     ScriptToolSource,
@@ -127,13 +125,13 @@ def compute_skill_allowed_tools(
     tools: Sequence[BaseTool],
     aliases: dict[str, str],
     available_tools: Sequence,
-    mcp_rows: Sequence,
+    tool_specs: Mapping[str, ToolSpec] | None = None,
 ) -> dict[str, frozenset[str]]:
     raw_to_model = {item.name: model_tool_name(item) for item in available_tools}
-    for row, _conn in mcp_rows:
-        model_name = mcp_model_tool_name(row.connection_id, row.remote_name)
-        raw_to_model.setdefault(row.remote_name, model_name)
-        raw_to_model.setdefault(row.display_name, model_name)
+    if tool_specs is not None:
+        for spec in tool_specs.values():
+            for alias in spec.alias_names:
+                raw_to_model.setdefault(alias, spec.name)
     return compute_registered_skill_allowed_tools(skill_files, tools, aliases, raw_to_model)
 
 
@@ -145,7 +143,6 @@ def finalize_resolved_toolset(
     tools: list[BaseTool],
     interrupt_on: dict[str, bool],
     available_tools: Sequence,
-    available_mcp: Sequence,
     skill_files: dict[str, str],
     settings: AppSettings,
 ) -> ResolvedToolset | str:
@@ -162,7 +159,7 @@ def finalize_resolved_toolset(
         and (spec.defer_schema or (spec.tool_id is not None and spec.tool_kind == ToolKind.SCRIPT))
     ]
     use_dynamic = (
-        settings.mcp.tool_schema_mode == McpToolSchemaMode.DYNAMIC
+        settings.mcp.tool_schema_mode == ToolSchemaMode.DYNAMIC
         or len(dynamic_candidates) > STATIC_DYNAMIC_TOOL_THRESHOLD
     )
     deferred_tools = {item.name: item for item in dynamic_candidates} if use_dynamic else {}
@@ -180,18 +177,18 @@ def finalize_resolved_toolset(
             tool_specs[search_tool.name] = search_spec
     existing_names = {item.name for item in tools} | reserved_tool_names()
     aliases = tool_name_aliases(available_tools, existing_names)
-    for row, _conn in available_mcp:
-        target = mcp_model_tool_name(row.connection_id, row.remote_name)
-        if target in existing_names and row.remote_name not in existing_names and row.remote_name not in aliases:
-            aliases[row.remote_name] = target
+    extra_catalog_lines: list[str] = []
+    for spec in tool_specs.values():
+        if spec.alias_names:
+            primary_alias = spec.alias_names[0]
+            if spec.name in existing_names and primary_alias not in existing_names and primary_alias not in aliases:
+                aliases[primary_alias] = spec.name
+        if spec.catalog_entry_line:
+            extra_catalog_lines.append(spec.catalog_entry_line)
     catalog = skill_tool_catalog(available_tools, aliases)
-    if available_mcp:
-        mcp_lines = [
-            f"- {row.display_name} -> `{mcp_model_tool_name(row.connection_id, row.remote_name)}`"
-            for row, _conn in available_mcp
-        ]
-        catalog = (catalog + "\n" if catalog else "\n本轮授权 MCP 工具：\n") + "\n".join(mcp_lines)
-    skill_allowed = compute_skill_allowed_tools(skill_files, tools, aliases, available_tools, available_mcp)
+    if extra_catalog_lines:
+        catalog = (catalog + "\n" if catalog else "\n本轮授权外部工具：\n") + "\n".join(extra_catalog_lines)
+    skill_allowed = compute_skill_allowed_tools(skill_files, tools, aliases, available_tools, tool_specs)
     return ResolvedToolset(
         tools=tools,
         tool_specs=tool_specs,
@@ -228,7 +225,6 @@ async def resolve_run_toolset(
         tools, interrupt_on = [], {}
     try:
         available_tools = [item for item, _ in await load_run_tools(db, run.id, run.owner_id, run=run, settings=settings.mcp)]
-        available_mcp = await load_run_mcp_tools(db, run.id, run.owner_id, run=run, settings=settings.mcp)
     except Exception:
         return "tool_access_revoked"
     skill_files = await load_registered_skill_files(db, run.id, run.owner_id)
@@ -239,7 +235,6 @@ async def resolve_run_toolset(
         tools=list(tools),
         interrupt_on=dict(interrupt_on),
         available_tools=available_tools,
-        available_mcp=available_mcp,
         skill_files=skill_files,
         settings=settings,
     )
@@ -255,35 +250,36 @@ class WorkerToolResolver:
         self,
         sessions: async_sessionmaker[AsyncSession],
         *,
-        mcp_provider: McpToolProvider | None = None,
         sources: Sequence[ToolSource] | None = None,
+        source_overrides: Mapping[str, ToolSource] | None = None,
         sandbox_manager: SandboxSessionManager | None = None,
         settings: AppSettings | None = None,
     ) -> None:
         self._sessions = sessions
-        self._mcp_provider = mcp_provider
         self._sources = sources
+        self._source_overrides = dict(source_overrides) if source_overrides else None
         self._settings = settings if settings is not None else AppSettings()
         self._sandbox_manager = sandbox_manager if sandbox_manager is not None else SandboxSessionManager(settings=self._settings)
+
+    def _active_sources(self) -> tuple[ToolSource, ...]:
+        if self._sources is not None:
+            return tuple(self._sources)
+        return (*default_tool_sources(), *iter_tool_sources(overrides=self._source_overrides))
 
     async def __call__(self, db: AsyncSession, run: AgentRun) -> ResolvedToolset:
         model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
         run_tools = await load_run_tools(db, run.id, run.owner_id, run=run, settings=self._settings.mcp)
-        run_mcp_tools = await load_run_mcp_tools(db, run.id, run.owner_id, run=run, settings=self._settings.mcp)
         skill_files = await load_registered_skill_files(db, run.id, run.owner_id)
         source_context = ToolSourceContext(
             sessions=self._sessions,
-            mcp_provider=self._mcp_provider,
             model=model,
             sandbox_manager=self._sandbox_manager,
             settings=self._settings,
             run_tools=run_tools,
-            run_mcp_tools=run_mcp_tools,
             skill_files=skill_files,
         )
-        active_sources = self._sources if self._sources is not None else (*default_tool_sources(), *iter_tool_sources())
         registry = ToolRegistry()
-        for source in active_sources:
+        for source in self._active_sources():
             for spec in await source.specs(db, run, context=source_context):
                 registry.register(spec)
         tools, interrupt_on = await registry.resolve(
@@ -302,7 +298,6 @@ class WorkerToolResolver:
             tools=tools,
             interrupt_on=interrupt_on,
             available_tools=available_tools,
-            available_mcp=run_mcp_tools,
             skill_files=skill_files,
             settings=self._settings,
         )
@@ -312,8 +307,9 @@ class WorkerToolResolver:
 
     async def close_run(self, run_id: str) -> None:
         try:
-            if self._mcp_provider is not None:
-                await self._mcp_provider.close_run(run_id)
+            for source in self._active_sources():
+                if isinstance(source, RunSessionCloseAware):
+                    await source.close_run(run_id)
         finally:
             if self._sandbox_manager is not None:
                 await self._sandbox_manager.close_run(run_id)
@@ -322,18 +318,15 @@ class WorkerToolResolver:
 def make_worker_tool_resolver(
     sessions: async_sessionmaker[AsyncSession],
     *,
-    mcp_sessions=None,
-    mcp_provider: McpToolProvider | None = None,
     sources: Sequence[ToolSource] | None = None,
+    source_overrides: Mapping[str, ToolSource] | None = None,
     sandbox_manager: SandboxSessionManager | None = None,
     settings: AppSettings | None = None,
 ) -> WorkerToolResolver:
-    active_settings = settings or AppSettings()
-    provider = mcp_provider if mcp_provider is not None else (McpToolProvider(mcp_sessions, settings=active_settings.mcp) if mcp_sessions is not None else None)
     return WorkerToolResolver(
         sessions,
-        mcp_provider=provider,
         sources=sources,
+        source_overrides=source_overrides,
         sandbox_manager=sandbox_manager,
         settings=settings,
     )

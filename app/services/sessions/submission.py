@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.custom_exception import CustomException
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.enums.common import MessageRole
-from app.core.enums.mcp import SessionApprovalScope
+from app.core.enums.tool import SessionApprovalScope
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import AgUiConflictReason, InterruptState, RunState, SessionModelReason, SessionSubmissionReason
 from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings
@@ -253,7 +253,7 @@ async def create_session_run(
         if protocol_user_message_id is not None:
             user_message = await db.scalar(select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER))
             user_message.ag_ui_message_id = protocol_user_message_id
-        await snapshot_run_skills(db, run.id, agent_id, owner_id, extra_skill_ids=body.skill_ids, settings=mcp_settings)
+        await snapshot_run_skills(db, run.id, agent_id, owner_id, extra_skill_ids=body.skill_ids)
         await snapshot_run_tools(db, run.id, agent_id, owner_id, settings=mcp_settings)
         if artifacts:
             await save_run_attachments(db, run.id, artifacts, context_ids)
@@ -364,7 +364,7 @@ async def submit_ag_ui_input(
             request,
             actor,
             db,
-            mcp_settings=mcp_settings,
+            run_settings=run_settings,
             redis_enabled=redis_enabled,
         )
     if not body.messages or body.messages[-1].role != MessageRole.USER or not isinstance(body.messages[-1].content, str):
@@ -441,7 +441,7 @@ async def resume_ag_ui_interrupt(
     actor: Admin,
     db: AsyncSession,
     *,
-    mcp_settings: McpSettings | None = None,
+    run_settings: RunRuntimeSettings | None = None,
     redis_enabled: bool = False,
 ) -> StreamingResponse:
     if len(body.resume) != 1 or body.forwarded_props:
@@ -512,7 +512,7 @@ async def resume_ag_ui_interrupt(
                 decisions=payload.get("decisions"),
                 answer=payload.get("answer"),
                 scope=scope,
-                settings=mcp_settings,
+                run_settings=run_settings,
             )
         except (RunConflictError, ValueError):
             raise protocol_conflict("中断已变化或提交参数无效，请刷新后重试") from None

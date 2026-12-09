@@ -7,21 +7,21 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.model import ModelCapability, ModelThinkingMode
-from app.core.settings import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS, McpSettings
+from app.core.settings import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
 from app.models.auth import Admin
 from app.models.agent import AgentConfig
 from app.models.run import AgentRun
 from app.models.agent import AgentShare
-from app.models.mcp import AgentMcpConnection
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.skill import AgentSkill
 from app.models.tool import AgentTool, UserTool
 from app.schemas.agent import AgentCreateIn, AgentOut, AgentPageOut, AgentShareOut, AgentUpdateIn, SharedAgentOut
 from app.services.agents.access import can_use_agent
-from app.services.mcp.agent_binding import (
+from app.services.mcp.bindings import (
     agent_mcp_connection_output,
     agent_mcp_connections,
+    replace_agent_mcp_connections,
     validate_agent_mcp_connections,
 )
 from app.services.auth.identity import audit
@@ -88,7 +88,7 @@ async def get_owned_agent(db: AsyncSession, agent_id: int, owner_id: int) -> Age
     return agent
 
 
-async def create_agent_config(db: AsyncSession, actor_id: int, body: AgentCreateIn, *, settings: McpSettings | None = None) -> dict:
+async def create_agent_config(db: AsyncSession, actor_id: int, body: AgentCreateIn) -> dict:
     """验证默认模型与关联资源后创建私有 Agent 配置。"""
     model = await require_available_text_model(db, body.default_model_id, body.max_output_tokens, body.thinking_mode)
     skills = await selected_skills(db, body.skill_ids, actor_id, lock=True)
@@ -110,7 +110,7 @@ async def create_agent_config(db: AsyncSession, actor_id: int, body: AgentCreate
     db.add(prompt_record(agent.id, agent.prompt_version, agent.system_prompt, actor_id))
     db.add_all([AgentSkill(agent_id=agent.id, skill_id=item.id, skill_version=item.current_version, is_deleted=0, status=1) for item in skills])
     db.add_all([AgentTool(agent_id=agent.id, tool_id=item.id, tool_version=item.current_version, is_deleted=0, status=1) for item in tools])
-    db.add_all([AgentMcpConnection(agent_id=agent.id, **row, is_deleted=0, status=1) for row in mcp_bindings])
+    await replace_agent_mcp_connections(db, agent.id, mcp_bindings)
     audit(db, "agent.created", actor_id=actor_id, target_id=agent.id)
     await db.commit()
     await db.refresh(agent)
@@ -222,7 +222,7 @@ async def revoke_agent_share_access(db: AsyncSession, agent_id: int, owner_id: i
     await db.commit()
 
 
-async def update_agent_config(db: AsyncSession, agent_id: int, actor_id: int, body: AgentUpdateIn, *, settings: McpSettings | None = None) -> dict:
+async def update_agent_config(db: AsyncSession, agent_id: int, actor_id: int, body: AgentUpdateIn) -> dict:
     """使用期望版本原子更新智能体配置，避免覆盖并发编辑。"""
     agent = await get_owned_agent(db, agent_id, actor_id)
     changes = body.model_dump(exclude_unset=True, exclude={"expected_version"})
@@ -304,8 +304,7 @@ async def update_agent_config(db: AsyncSession, agent_id: int, actor_id: int, bo
                 ],
             )
         if grouped is not None:
-            await db.execute(delete(AgentMcpConnection).where(AgentMcpConnection.agent_id == agent_id))
-            db.add_all([AgentMcpConnection(agent_id=agent.id, **row, is_deleted=0, status=1) for row in grouped])
+            await replace_agent_mcp_connections(db, agent.id, grouped)
         audit(db, "agent.updated", actor_id=actor_id, target_id=agent_id)
         await db.commit()
         await db.refresh(agent)

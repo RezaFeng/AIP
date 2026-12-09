@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunState, SessionModelReason
-from app.core.enums.mcp import SessionApprovalMode
+from app.core.enums.tool import SessionApprovalMode
 from app.schemas.artifact import ArtifactReferenceOut, GeneratedArtifactReferenceOut
 from app.schemas.run import RunMetricsOut, RunCallOut, RunOut
 from app.schemas.task_list import TaskListSnapshotOut

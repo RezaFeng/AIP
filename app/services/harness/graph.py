@@ -60,7 +60,7 @@ class ModelOutputLimitExceeded(Exception):
 
 class HarnessState(TypedDict):
     messages: Annotated[list[AnyMessage], add_messages]
-    mcp_tool_selection: Annotated[dict, merge_deferred_tool_selection]
+    deferred_tool_selection: Annotated[dict, merge_deferred_tool_selection]
     active_skill_state: dict
     summary: str
     task_list: NotRequired[dict[str, Any] | None]
@@ -503,7 +503,7 @@ class HarnessToolScheduler:
         async with self.sessions() as db:
             current_run = await db.get(AgentRun, self.run_id)
             denied_names = await denied_tool_names(db, self.run_id, self.allowed_names)
-            allowed = await allowed_session_tools(db, current_run, settings=self.context.settings.mcp) if current_run else {}
+            allowed = await allowed_session_tools(db, current_run, run_settings=self.context.settings.run) if current_run else {}
             self.session_allowed_names = frozenset(allowed)
 
         approval_calls: list[dict] = []

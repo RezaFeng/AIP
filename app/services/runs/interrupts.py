@@ -4,9 +4,9 @@ from typing import Protocol
 from sqlalchemy import or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums.mcp import SessionApprovalScope
 from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunState
-from app.core.settings import McpSettings
+from app.core.enums.tool import SessionApprovalScope
+from app.core.settings import RunRuntimeSettings
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, RunInterrupt
 from app.schemas.ask_user import AskUserQuestionIn, validate_ask_user_answer
@@ -43,7 +43,7 @@ class InterruptHandler(Protocol):
         data: dict,
         owner_id: int,
         *,
-        mcp_settings: McpSettings,
+        run_settings: RunRuntimeSettings,
     ) -> dict: ...
 
     async def validate_and_resolve(
@@ -56,7 +56,7 @@ class InterruptHandler(Protocol):
         decisions: list[dict] | None,
         answer: dict | None,
         scope: SessionApprovalScope,
-        mcp_settings: McpSettings,
+        run_settings: RunRuntimeSettings,
     ) -> tuple[InterruptState, dict, dict, bool]: ...
 
     async def apply_resolution(self, db: AsyncSession, run: AgentRun, grant: dict) -> None: ...
@@ -115,7 +115,7 @@ class UserQuestionInterruptHandler:
         data: dict,
         owner_id: int,
         *,
-        mcp_settings: McpSettings,
+        run_settings: RunRuntimeSettings,
     ) -> dict:
         data["allowed_scopes"] = [SessionApprovalScope.ONCE]
         return data
@@ -130,7 +130,7 @@ class UserQuestionInterruptHandler:
         decisions: list[dict] | None,
         answer: dict | None,
         scope: SessionApprovalScope,
-        mcp_settings: McpSettings,
+        run_settings: RunRuntimeSettings,
     ) -> tuple[InterruptState, dict, dict, bool]:
         if (
             scope != SessionApprovalScope.ONCE
@@ -233,7 +233,7 @@ class DelegationInterruptHandler:
         data: dict,
         owner_id: int,
         *,
-        mcp_settings: McpSettings,
+        run_settings: RunRuntimeSettings,
     ) -> dict:
         data["allowed_scopes"] = []
         return data
@@ -248,7 +248,7 @@ class DelegationInterruptHandler:
         decisions: list[dict] | None,
         answer: dict | None,
         scope: SessionApprovalScope,
-        mcp_settings: McpSettings,
+        run_settings: RunRuntimeSettings,
     ) -> tuple[InterruptState, dict, dict, bool]:
         raise ValueError("委派中断由成员运行完成后自动恢复，不支持人工提交")
 
@@ -345,12 +345,12 @@ async def interrupt_output(
     interrupt: RunInterrupt,
     owner_id: int,
     *,
-    mcp_settings: McpSettings,
+    run_settings: RunRuntimeSettings | None = None,
 ) -> dict:
     data = InterruptOut.model_validate(interrupt).model_dump(mode="json")
     run = await get_owned_run(db, interrupt.run_id, owner_id)
     handler = get_interrupt_handler(interrupt.kind)
-    return await handler.enrich_output(db, run, data, owner_id, mcp_settings=mcp_settings)
+    return await handler.enrich_output(db, run, data, owner_id, run_settings=run_settings or RunRuntimeSettings())
 
 
 async def resolve_interrupt(
@@ -363,7 +363,7 @@ async def resolve_interrupt(
     decisions: list[dict] | None = None,
     answer: dict | None = None,
     scope: SessionApprovalScope = SessionApprovalScope.ONCE,
-    settings: McpSettings | None = None,
+    run_settings: RunRuntimeSettings | None = None,
 ) -> RunInterrupt:
     if decision not in set(InterruptDecision):
         raise ValueError("无效的中断决定")
@@ -373,7 +373,7 @@ async def resolve_interrupt(
     if expected_interrupt_id is not None and interrupt.id != expected_interrupt_id:
         raise RunConflictError("中断请求已变化，请刷新后确认最新请求")
     handler = get_interrupt_handler(interrupt.kind)
-    active_mcp = settings or McpSettings()
+    active_settings = run_settings or RunRuntimeSettings()
     next_state, resolution, grant, cancel_run = await handler.validate_and_resolve(
         db,
         run,
@@ -382,7 +382,7 @@ async def resolve_interrupt(
         decisions=decisions,
         answer=answer,
         scope=scope,
-        mcp_settings=active_mcp,
+        run_settings=active_settings,
     )
     if interrupt.state != InterruptState.PENDING:
         if interrupt.resolution == resolution and interrupt.state == next_state:

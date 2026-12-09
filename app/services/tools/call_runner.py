@@ -20,7 +20,6 @@ from app.core.settings import AppSettings
 from app.models.run import AgentRun, AgentRunEvent
 from app.models.tool import ToolInvocation
 from app.services.agents.access import can_access_run_agent
-from app.services.mcp.results import redact_result
 from app.services.runs.events import append_tool_event
 from app.services.tools.approval import denied_in_run
 from app.services.runs.lifecycle import RunConflictError, reserve_tool_call
@@ -35,6 +34,7 @@ from app.services.tools.execution import (
     is_confirmed_tool_error,
     is_tool_argument_error,
     record_tool_execution_metric,
+    redact_sensitive_value,
     request_not_sent,
     tool_execution_slot,
 )
@@ -76,9 +76,9 @@ def tool_error_message(
     else:
         raw_detail = str(exc).strip()
         if isinstance(exc, ToolException) and raw_detail:
-            detail = redact_result(raw_detail, secrets=())[:2000]
+            detail = redact_sensitive_value(raw_detail)[:2000]
         elif raw_detail and failure_code in {RunCallFailure.INVALID_ARGUMENTS, RunCallFailure.INPUT_REJECTED, RunCallFailure.REMOTE_ERROR}:
-            detail = redact_result(raw_detail, secrets=())[:2000]
+            detail = redact_sensitive_value(raw_detail)[:2000]
         else:
             detail = call_failure_message(failure_code)
         content = json.dumps(

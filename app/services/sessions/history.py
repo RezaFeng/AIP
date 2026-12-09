@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.custom_exception import CustomException
 from app.core.enums.common import MessageRole
 from app.core.enums.run import AgUiConflictReason, SessionSubmissionReason
-from app.core.settings import McpSettings
+from app.core.settings import RunRuntimeSettings
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunEventSequence, AgentRunMessage, AgentRunPublicHistory
 from app.models.session import AgentSession
@@ -155,14 +155,14 @@ async def load_ag_ui_thread_history(
     session: AgentSession,
     owner_id: int,
     *,
-    mcp_settings: McpSettings | None = None,
+    run_settings: RunRuntimeSettings | None = None,
 ) -> dict:
     prefix = await inherited_messages(db, session.id, owner_id) if session.source_run_id else []
     data = {
         "inheritedMessageCount": len(prefix),
         "threadId": session.id,
         "version": session.version,
-        "approvalPolicy": session_policy_output(session, settings=mcp_settings),
+        "approvalPolicy": session_policy_output(session, run_settings=run_settings),
         "messages": await public_history(db, session.id, owner_id, prefix=prefix),
         "messageDetails": await load_session_message_details(db, agent_id, session.id, owner_id),
     }

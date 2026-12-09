@@ -53,9 +53,9 @@ def extract_tool_search_control_state(
             loaded = []
     if not loaded:
         return {}
-    previous = state.get("mcp_tool_selection") if isinstance(state, Mapping) else None
+    previous = state.get("deferred_tool_selection") if isinstance(state, Mapping) else None
     merged = merge_deferred_tool_selection(previous, {"run_id": run_id, "names": loaded})
-    return {"mcp_tool_selection": merged}
+    return {"deferred_tool_selection": merged}
 
 
 TOOL_SEARCH_SPEC = ToolSpec(
