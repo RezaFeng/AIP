@@ -17,7 +17,6 @@ from jsonschema import Draft202012Validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.api.v1 import ag_ui as ag_ui_api
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app

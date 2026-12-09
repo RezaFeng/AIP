@@ -14,7 +14,6 @@ from pathlib import Path
 
 import pytest
 from fastapi import UploadFile
-from langchain_core.tools import ToolException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 

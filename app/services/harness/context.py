@@ -24,7 +24,6 @@ from app.core.enums.common import MessageRole
 from app.core.enums.tool import ToolSchemaMode
 from app.core.enums.model import ContextBudgetScope, UpstreamRetryOperation
 from app.core.enums.run import RunEventType, RunModelFailureReason, RunState
-from app.core.settings import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
 from app.models.artifact import Artifact
 from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage
 from app.schemas.task_list import TASK_LIST_TOOL_NAME
@@ -32,7 +31,6 @@ from app.services.harness.prompts import (
     CONVERSATION_SUMMARY_PROMPT,
     append_ephemeral_reminders,
     build_compacted_summary_message,
-    build_system_prompt,
     extract_compaction_summary,
 )
 from app.services.providers.invocation import ModelRetryWindowExpired, invoke_with_provider_retry, reported_model_usage
@@ -347,7 +345,8 @@ def sanitize_messages_for_model(messages: Sequence[BaseMessage]) -> list[BaseMes
                     for block in kept_blocks
                     if isinstance(block, dict) and block.get("type") == "text"
                 )
-                msg = msg.model_copy(update={"content": text_only if all(isinstance(b, dict) and b.get("type") == "text" for b in kept_blocks) else kept_blocks})
+                all_text = all(isinstance(b, dict) and b.get("type") == "text" for b in kept_blocks)
+                msg = msg.model_copy(update={"content": text_only if all_text else kept_blocks})
         if isinstance(msg, AIMessage) and msg.additional_kwargs:
             cleaned_kwargs = {
                 k: v

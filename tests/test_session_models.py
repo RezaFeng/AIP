@@ -9,7 +9,6 @@ from tests.ag_ui_helpers import read_thread_messages, submit_agent_run
 
 import asyncio
 from contextlib import asynccontextmanager
-from decimal import Decimal
 from pathlib import Path
 
 import httpx
@@ -30,7 +29,6 @@ from app.models.base import Base
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.tool import AgentTool
-import app.services.sessions.model_policy as session_models_module
 from app.services.harness.context import CANCELLED_CONTEXT_NOTE, sanitize_messages_for_model
 from app.services.harness.engine import execute_text_run
 from app.services.sessions.model_policy import effective_session_model
@@ -467,7 +465,9 @@ def test_session_model_migration_backfills_existing_records(tmp_path: Path) -> N
                 now = shanghai_now(naive=True)
                 await conn.execute(
                     text(
-                        "INSERT INTO yp_agent_config (id, owner_id, name, system_prompt, default_model_id, temperature, max_output_tokens, enabled, version, create_time, update_time, create_timestamp, update_timestamp, is_deleted, status) "
+                        "INSERT INTO yp_agent_config (id, owner_id, name, system_prompt, default_model_id, "
+                        "temperature, max_output_tokens, enabled, version, create_time, update_time, "
+                        "create_timestamp, update_timestamp, is_deleted, status) "
                         "VALUES (1, 1, '迁移助手', '', 3, 1.0, 4096, 1, 1, :ts, :ts, 1, 1, 0, 1)"
                     ),
                     {"ts": now},
@@ -475,7 +475,9 @@ def test_session_model_migration_backfills_existing_records(tmp_path: Path) -> N
                 for name in ("completed", "failed", "empty"):
                     await conn.execute(
                         text(
-                            "INSERT INTO yp_agent_session (id, owner_id, agent_id, thread_id, title, model_id, archived, version, create_time, update_time, create_timestamp, update_timestamp, is_deleted, status) "
+                            "INSERT INTO yp_agent_session (id, owner_id, agent_id, thread_id, title, model_id, "
+                            "archived, version, create_time, update_time, create_timestamp, update_timestamp, "
+                            "is_deleted, status) "
                             "VALUES (:id, 1, 1, :tid, :id, 9, 0, 1, :ts, :ts, 1, 1, 0, 1)"
                         ),
                         {"id": name, "tid": f"thread-{name}", "ts": now},
@@ -488,7 +490,9 @@ def test_session_model_migration_backfills_existing_records(tmp_path: Path) -> N
                     ts = now + timedelta(seconds=offset)
                     await conn.execute(
                         text(
-                            "INSERT INTO yp_agent_run (id, owner_id, agent_id, session_id, model_id, thread_id, state, version, event_seq, create_time, update_time, create_timestamp, update_timestamp, is_deleted, status) "
+                            "INSERT INTO yp_agent_run (id, owner_id, agent_id, session_id, model_id, thread_id, "
+                            "state, version, event_seq, create_time, update_time, create_timestamp, "
+                            "update_timestamp, is_deleted, status) "
                             "VALUES (:id, 1, 1, :sid, :mid, :tid, :state, 1, 0, :ts, :ts, :off, :off, 0, 1)"
                         ),
                         {"id": run_id, "sid": session_id, "mid": model_id, "tid": f"thread-{session_id}", "state": state, "ts": ts, "off": offset + 1},

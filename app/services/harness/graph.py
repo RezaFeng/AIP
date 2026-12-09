@@ -33,7 +33,6 @@ from app.services.harness.context import (
     ModelExecutionTimeout,
     ModelProviderTimeout,
     PreparedModelInput,
-    SummaryModelError,
     prepare_step_context,
 )
 from app.services.harness.prompts import build_system_prompt

@@ -30,7 +30,7 @@ from app.models.artifact import Artifact
 from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.services.worker.dispatcher import dispatch_next_run
-from app.services.harness.graph import open_async_checkpointer
+from app.services.harness.graph import build_readonly_checkpoint_graph, open_async_checkpointer
 from app.services.artifacts.store import ArtifactValidationError, artifact_root, storage_path, validate_file
 from app.services.harness.context import summary_messages_without_images
 
@@ -213,7 +213,7 @@ def test_image_context_requires_vision_and_rechecks_file(tmp_path: Path, monkeyp
                 )
                 assert result is not None and result.id == run_id and result.state == "completed"
                 async with open_async_checkpointer(tmp_path / "checkpoints.db") as checkpointer:
-                    graph = create_deep_agent(model=VisionModel(responses=[AIMessage(content="unused")]), checkpointer=checkpointer)
+                    graph = build_readonly_checkpoint_graph(checkpointer)
                     state = await graph.aget_state(
                         {
                             "configurable": {

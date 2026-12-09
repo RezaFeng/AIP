@@ -225,9 +225,15 @@ class SkillToolSource:
                 response_format="content_and_artifact",
             )
             async def load_skill(
-                skill: Annotated[str | int | None, Field(default=None, description="技能名称（来自 <available_skills> 或 search_skills）或整数 ID；与 skill_id 二选一")] = None,
+                skill: Annotated[
+                    str | int | None,
+                    Field(default=None, description="技能名称（来自 <available_skills> 或 search_skills）或整数 ID；与 skill_id 二选一"),
+                ] = None,
                 skill_id: Annotated[int | None, Field(default=None, description="可选；技能整数 ID（与 skill 二选一，优先使用 skill 参数）")] = None,
-                path: Annotated[str, Field(default="SKILL.md", description="技能包内相对文本文件路径，默认 SKILL.md，可按返回 files 字段读取其他参考文件")] = "SKILL.md",
+                path: Annotated[
+                    str,
+                    Field(default="SKILL.md", description="技能包内相对文本文件路径，默认 SKILL.md，可按返回 files 字段读取其他参考文件"),
+                ] = "SKILL.md",
                 offset: Annotated[int, Field(default=0, ge=0, description="起始行号（从 0 开始，按行分页；续读时传入上次返回的 next_offset）")] = 0,
                 limit: Annotated[int, Field(default=2000, ge=1, description="单次最多读取的行数（默认 2000 行）")] = 2000,
             ) -> tuple[str, dict[str, Any] | None]:

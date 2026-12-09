@@ -535,7 +535,11 @@ class ScriptToolSource:
     call_kind = RunCallKind.TOOL
 
     async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
-        user_tools = list(context.run_tools) if context.run_tools is not None else await load_run_tools(db, run.id, run.owner_id, run=run, settings=context.settings.mcp)
+        user_tools = (
+            list(context.run_tools)
+            if context.run_tools is not None
+            else await load_run_tools(db, run.id, run.owner_id, run=run, settings=context.settings.mcp)
+        )
         selected_pairs = [(definition, version) for definition, version in user_tools if definition.kind == self.tool_kind]
         if not selected_pairs:
             return ()

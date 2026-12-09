@@ -22,7 +22,6 @@ from app.models.agent import AgentConfig
 from app.models.run import AgentRunEvent
 from app.models.base import Base
 from app.models.tool import AgentTool, ToolInvocation, UserTool, UserToolVersion
-import app.services.sandbox.script_runner as tool_environments
 from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import create_run

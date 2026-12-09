@@ -11,7 +11,6 @@ from app.core.custom_exception import CustomException
 from app.core.enums.run import RunEventType, RunState
 from app.core.enums.workspace import WorkspaceCoordination
 from app.core.security import utc_now
-from app.models.artifact import Artifact
 from app.models.auth import Admin, AuthSession
 from app.models.run import AgentRun
 from app.models.session import AgentSession

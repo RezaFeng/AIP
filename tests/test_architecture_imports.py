@@ -498,7 +498,8 @@ def test_foundation_service_domains_never_depend_upward() -> None:
     for path in sorted((services_dir / "artifacts").rglob("*.py")):
         rel = path.relative_to(APP_ROOT.parent)
         for lineno, module_name in _imported_modules(path):
-            if (module_name == "app.services.workspace" or module_name.startswith("app.services.workspace.")) and module_name != "app.services.workspace.access":
+            is_workspace = module_name == "app.services.workspace" or module_name.startswith("app.services.workspace.")
+            if is_workspace and module_name != "app.services.workspace.access":
                 artifact_workspace_violations.append(f"{rel}:{lineno} -> {module_name}")
     assert not artifact_workspace_violations, "artifacts 域仅允许依赖 workspace.access 叶子模块:\n" + "\n".join(artifact_workspace_violations)
 

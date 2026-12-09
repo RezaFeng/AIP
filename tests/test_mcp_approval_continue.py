@@ -23,7 +23,7 @@ from app.models.base import Base, shanghai_now
 from app.core.enums.run import InterruptKind, InterruptState
 from app.services.worker.dispatcher import dispatch_next_run
 from app.services.harness.engine import execute_text_run
-from app.services.runs.interrupts import persist_interrupt, resolve_interrupt
+from app.services.runs.interrupts import resolve_interrupt
 from app.services.runs.lifecycle import RunConflictError, create_run, get_owned_interrupt
 from app.services.tools.approval import approval_preview
 

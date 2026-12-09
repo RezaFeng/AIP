@@ -9,7 +9,6 @@ import json
 import os
 import struct
 import zlib
-from decimal import Decimal
 
 import httpx
 import openai

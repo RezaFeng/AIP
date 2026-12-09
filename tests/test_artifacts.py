@@ -16,9 +16,7 @@ from zipfile import ZipFile
 
 import httpx
 import pytest
-from boto3.exceptions import S3UploadFailedError
-from botocore.exceptions import ClientError
-from sqlalchemy import select, text, update
+from sqlalchemy import select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -32,7 +30,6 @@ from app.db.session import get_db_session
 from app.main import app
 from app.models.auth import Admin
 from app.models.artifact import Artifact
-from app.models.run import AgentRun
 from app.models.base import Base, shanghai_now
 from app.services.artifacts.store import ArtifactValidationError, prune_artifacts, publish_generated_artifact
 from app.services.runs.lifecycle import claim_run, complete_run, create_run

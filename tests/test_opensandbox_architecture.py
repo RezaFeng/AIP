@@ -391,7 +391,13 @@ def test_real_bwrap_provider_stateful_python_bash_and_snapshot_roundtrip(tmp_pat
             assert all("brief.txt" not in entry.path for entry in await inst1.list_files())
 
             py1 = await inst1.exec_python(
-                "import os\nfrom pathlib import Path\nassert Path('/input/brief.txt').read_text() == 'readonly-data'\ntry:\n    Path('/input/hack.txt').write_text('x')\n    raise AssertionError('/input must be read-only')\nexcept OSError:\n    pass\nos.makedirs('figs', exist_ok=True)\nstate_val = 7 * 6\nopen('figs/v.txt', 'w').write(str(state_val))\nprint('VAL', state_val)\n",
+                "import os\nfrom pathlib import Path\n"
+                "assert Path('/input/brief.txt').read_text() == 'readonly-data'\n"
+                "try:\n    Path('/input/hack.txt').write_text('x')\n"
+                "    raise AssertionError('/input must be read-only')\n"
+                "except OSError:\n    pass\n"
+                "os.makedirs('figs', exist_ok=True)\nstate_val = 7 * 6\n"
+                "open('figs/v.txt', 'w').write(str(state_val))\nprint('VAL', state_val)\n",
                 timeout_seconds=15,
             )
             assert py1.exit_code == 0, py1.stderr

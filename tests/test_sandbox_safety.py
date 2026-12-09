@@ -26,13 +26,11 @@ from app.core.enums.tool import ScriptLanguage, ToolEffect, ToolEnvironmentState
 from app.models.base import Base, shanghai_now
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.models.tool import ToolExecutionLease
-import app.services.sandbox.script_runner as script_sandbox
 import app.services.sandbox.script_runner as tool_environments
 from app.services.tools.execution import tool_exception_failure
 from app.services.sandbox.script_runner import (
     SandboxConfigurationError,
     SandboxExecutionError,
-    ScriptEnvironment,
     run_script,
 )
 from ypoint_cli import deploy

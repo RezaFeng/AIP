@@ -6,7 +6,6 @@
 """验证 M5.1 凭据、接收预算、跨进程并发、存储预留及故障回收。"""
 
 import asyncio
-import json
 import os
 import subprocess
 import sys

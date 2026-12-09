@@ -70,17 +70,21 @@ def test_migration_096_unifies_run_interrupts_and_roundtrips(tmp_path: Path) -> 
         ):
             run_id = f"run-{idx}"
             conn.execute(
-                "INSERT INTO yp_agent_run (id, owner_id, thread_id, state, failure_code, checkpoint_id, version, agent_builtin_capabilities, tool_timeout_seconds, require_mcp_approval, create_time, update_time, create_timestamp, update_timestamp, is_deleted, status) "
+                "INSERT INTO yp_agent_run (id, owner_id, thread_id, state, failure_code, checkpoint_id, version, "
+                "agent_builtin_capabilities, tool_timeout_seconds, require_mcp_approval, create_time, update_time, "
+                "create_timestamp, update_timestamp, is_deleted, status) "
                 "VALUES (?, 1, ?, ?, ?, ?, 1, '[]', 60, 0, '2026-12-01', '2026-12-01', 1, 1, 0, 1)",
                 (run_id, f"thread-{idx}", run_state, failure, f"ckpt-{idx}"),
             )
             conn.execute(
-                "INSERT INTO yp_agent_run_event (run_id, sequence, protocol_version, event_type, state, failure_code, create_time, update_time, create_timestamp, update_timestamp, is_deleted, status) "
+                "INSERT INTO yp_agent_run_event (run_id, sequence, protocol_version, event_type, state, failure_code, "
+                "create_time, update_time, create_timestamp, update_timestamp, is_deleted, status) "
                 "VALUES (?, 1, 1, 'state', ?, ?, '2026-12-01', '2026-12-01', 1, 1, 0, 1)",
                 (run_id, run_state, failure),
             )
             conn.execute(
-                "INSERT INTO yp_run_approval (id, run_id, owner_id, checkpoint_id, actions, state, decision, decisions, scope, create_time, update_time, create_timestamp, update_timestamp, is_deleted, status) "
+                "INSERT INTO yp_run_approval (id, run_id, owner_id, checkpoint_id, actions, state, decision, decisions, "
+                "scope, create_time, update_time, create_timestamp, update_timestamp, is_deleted, status) "
                 "VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, '2026-12-01', '2026-12-01', 1, 1, 0, 1)",
                 (f"int-{idx}", run_id, f"ckpt-{idx}", json.dumps([{"name": "tool_x", "arguments_hash": "a" * 64}]), app_state, decision, decisions, scope),
             )
