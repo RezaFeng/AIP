@@ -18,7 +18,7 @@ Y-Point 提供 React 工作台和 FastAPI 服务端。开发者可在 Agent Stud
 | Agent Studio 与 Playground | Agent 目录默认显示卡片，支持表格视图和指定用户共享。Studio 分区管理提示词、模型、工具和预算。Playground 可选择本人或获共享的 Agent，进入会话查看流式响应、审批、执行阶段和文件。会话可切换模型。 |
 | 工作区对话 | 支持自动匹配、指定 Agent 和多方协作。自动匹配可回退到普通模型对话。多方任务可交接已授权的前序答复和文件，并查看带来源的汇总或各成员交付。 |
 | Workflow | 手动配置 1～20 个串行 Agent 步骤，保存草稿并发布。运行时固定发布版本，按请求 ID 防止重复派发，并在工作区对话中查看步骤与交付。 |
-| Skill 与报告模板 | 管理可版本固定的 Skill 文件包、参考资料和脚本；通过 DOCX 模板与字段契约交付报告。 |
+| Skill 文件包与脚本 | 管理可版本固定的 `SKILL.md` 文件包、参考资料、受管脚本与静态资产；挂载资产按运行同步至沙箱 `/workspace/skills/<skill_name>/`。 |
 | Tool 与 MCP | 运行沙箱中的 Python/Bash Tool，或接入远端 Streamable HTTP MCP 服务。支持按连接授权工具子集、固定版本、调用预检、审批、按需加载工具 Schema 和大结果私有留存。 |
 | 文件交付 | 会话支持上传附件、授权读取历史文件、预览和下载生成产物。 |
 | 概览与执行追踪 | 概览展示 Agent 和选定会话的活动。Execution Trace 展示 Run 状态、耗时、已报告 Token、公开事件、工具调用及脱敏的模型请求尝试。管理员另可查看平台执行统计、历史和 Worker 队列状态。 |
@@ -136,7 +136,7 @@ API 校验身份和资源权限，并在业务数据库中保存请求、排队�
 | 配置与模型 | [运行限额与参数](docs/configuration.md) · [认证、授权与模型](docs/authentication-and-models.md) |
 | 对话与文件 | [Run、会话与恢复](docs/runs-and-sessions.md) · [AG-UI 与处理过程](docs/ag-ui.md) · [文件存储与附件](docs/artifacts.md) |
 | Agent 调试与编排 | [Agent Studio](docs/web-agent-page.md) · [Playground 与会话工作台](docs/web-sessions-page.md) · [Workflow](docs/workflows.md) |
-| 扩展助手能力 | [Skill 与报告模板](docs/skills.md) · [Tool、沙箱与 MCP](docs/tools.md) |
+| 扩展助手能力 | [Skill 文件包与脚本](docs/skills.md) · [Tool、沙箱与 MCP](docs/tools.md) |
 | 开发与验证 | [架构与模块](docs/architecture.md) · [数据库与测试](docs/testing.md) · [贡献指南](CONTRIBUTING.md) |
 
 对话提交、审批恢复与公开历史统一使用 AG-UI；当前入口、Run 查询与控制接口及兼容规则见[接口兼容边界](docs/ag-ui.md#接口兼容边界)。
@@ -146,7 +146,7 @@ API 校验身份和资源权限，并在业务数据库中保存请求、排队�
 ## 使用边界
 
 - 自行部署不等于离线运行。模型请求按供应商配置发送，调用可能产生费用；模型能力与实际效果需按任务验证。
-- 脚本 Tool 需要显式启用 Docker 沙箱。本机方案让受信任的 API/worker 接入宿主 Docker，正式多租户执行需要单独设计执行引擎与隔离，详见 [权限边界](docs/deployment.md#启用本机真实脚本沙箱)。
+- 代码执行与脚本 Tool 需要显式启用独立沙箱服务（`--sandbox`）。业务容器 `api` 与 `worker` 不挂载宿主 `docker.sock`，也不安装 `docker-cli`，控制面与数据面分离架构见 [独立沙箱架构规范](docs/sandbox-architecture-spec-261209.md) 与 [沙箱部署说明](docs/deployment.md#启用本机真实脚本沙箱)。
 - 正式使用前，请验证实际模型、业务文件、目标容量以及数据库与文件备份恢复。数据、日志和升级要求见 [部署手册](docs/deployment-guide.md)。
 
 ## 参与贡献

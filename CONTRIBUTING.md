@@ -29,10 +29,10 @@ uv run yp dev
 | 目录 | 内容 |
 | --- | --- |
 | `app/api/v1`、`app/schemas` | HTTP 路由、认证授权和接口契约（单层按资源划分，禁止子包）。 |
-| `app/services/<domain>` | 按 12 个核心业务域分包的业务逻辑层（`agents`、`artifacts`、`auth`、`knowledge`、`mcp`、`memory`、`providers`、`runtime`、`sessions`、`skills`、`tools`、`workspace`）。 |
+| `app/services/<domain>` | 按 13 个核心业务域分包的业务逻辑层（`agents`、`artifacts`、`auth`、`harness`、`mcp`、`providers`、`runs`、`sandbox`、`sessions`、`skills`、`tools`、`worker`、`workspace`）。 |
 | `app/models`、`app/db` | 按领域聚合根合并的业务模型（单层扁平）和数据库连接。 |
 | `migrations` | Alembic 迁移与结构比较。 |
-| `web/src` | Feature-First 两层结构：根目录仅留启动入口、`features/<domain>` 按 12 个业务域聚合页面与私有组件、`components/` 放跨业务域共享组件、`lib/` 与 `hooks/` 放基础设施与复用 Hook。 |
+| `web/src` | Feature-First 两层结构：根目录仅留启动入口、`features/<domain>` 按 10 个业务域聚合页面与私有组件、`components/` 放跨业务域共享组件、`lib/` 与 `hooks/` 放基础设施与复用 Hook。 |
 | `tests`、`web/scripts` | 服务端回归和浏览器验证脚本。 |
 | `deploy`、`scripts`、`sandbox` | 容器配置、开发/部署入口和脚本运行环境。 |
 | `docs` | 当前使用指南、接口契约、配置与设计参考。 |
@@ -53,7 +53,7 @@ Python：
 
 前端：
 
-- 保持 Feature-First 两层目录结构：`web/src/` 根目录只保留 `main.tsx`、`App.tsx`、`ThemeProvider.tsx`，业务页面、域专属子组件与接口模块收拢在 `web/src/features/<domain>/`（`agents`、`auth`、`knowledge`、`memories`、`models`、`overview`、`runs`、`sessions`、`skills`、`tools`、`workflows`、`workspace`），禁止根目录平铺业务文件或域内深层嵌套；
+- 保持 Feature-First 两层目录结构：`web/src/` 根目录只保留 `main.tsx`、`App.tsx`、`ThemeProvider.tsx`，业务页面、域专属子组件与接口模块收拢在 `web/src/features/<domain>/`（`agents`、`auth`、`models`、`overview`、`runs`、`sessions`、`skills`、`tools`、`workflows`、`workspace`），禁止根目录平铺业务文件或域内深层嵌套；
 - 跨目录导入统一使用 `@/*`（指向 `./src/*`），同目录使用 `./`，禁止添加桶式 `index.ts` / `index.tsx` 重导出；基础层 `lib/` 与 `hooks/` 禁止反向依赖 `features/`、`layout/` 或 `components/`，通过 `npm run check:arch` 静态检查。
 - 复用现有 TypeScript 类型、接口封装、组件与设计变量；遵循 [组件约定](docs/web-component-guidelines.md)。
 - 保留加载、空、错误、权限失效和版本冲突反馈，核对桌面与手机布局。

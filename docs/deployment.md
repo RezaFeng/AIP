@@ -4,7 +4,7 @@
 
 本方案把前端 Nginx、API、worker、PostgreSQL、Redis 拆成独立服务，用同一套 Compose 在单机交付。前后端独立构建与升级，首次部署可以放在同一台机器；不把 Vite、API、worker 塞进一个容器。默认 PostgreSQL 16 同时保存业务表和独立的 LangGraph 检查点表，原始文件及工具目录单独持久化。默认部署启用 Redis 连接池并提供独立 Redis 服务；Run 队列、租约和 worker 心跳仍使用业务数据库，未改用 Redis/Celery，也不引入 supervisor。
 
-本文说明 Docker 部署拓扑、配置、升级与运维边界。使用入口见[部署手册](deployment-guide.md)，设计资料见 [Docker 部署调研](deployment-research.md)。
+本文说明 Docker 部署拓扑、配置、升级与运维边界，使用入口见[部署手册](deployment-guide.md)。
 
 ## 命令入口
 
@@ -24,11 +24,11 @@ yp compose --sandbox -- logs --follow --tail 100 worker
 
 | 文件 / 服务 | 职责 |
 | --- | --- |
-| 根 `Dockerfile` | Python 3.12，uv 锁定依赖，多阶段构建；带 Alembic、Docker CLI 和中文字体。API 与 worker 共用该镜像。 |
+| 根 `Dockerfile` | Python 3.12，uv 锁定依赖，多阶段构建；带 Alembic 和中文字体，不包含 `docker-cli`。API 与 worker 共用该镜像。 |
 | `web/Dockerfile` | Node 构建静态资源，再交给无 root 权限的 Nginx；运行时不包含 Node/npm/Vite。 |
 | `docker-compose.yml` | db → migrate；Redis 独立通过认证健康检查，两者就绪后启动 API/worker，再启动 web。web 发布页面/API 网关端口；PostgreSQL 额外绑定宿主回环 `127.0.0.1:15432` → `5432`，API 和 Redis 不发布宿主端口。 |
 | `docker-compose.local.yml` | `local` 环境热挂载覆盖层：将后端源码目录和前端 `web/dist`、`deploy/nginx` 以只读方式挂载进容器，并将构建目标限定为 `runtime-base`。`staging` 和 `production` 不加载该文件。 |
-| `docker-compose.sandbox.yml` | 显式启用本机 Docker socket，赋予 API 试运行和 worker 正式运行所需的管理权限。 |
+| `docker-compose.sandbox.yml` | 启用独立 OpenSandbox 控制面 `sandbox` 服务容器；仅 `sandbox` 服务持有容器运行时权限，`api` 与 `worker` 零 `docker.sock` 挂载。 |
 | `docker-compose.https.yml` | 可选 HTTPS 监听、证书挂载及 HTTP 跳转；由持久化协议开关自动选择。 |
 | `docker-compose.production.yml` | 正式环境资源起点，与同一拓扑和独立 production 私有配置组合。资源值必须按目标机器实测调整。 |
 | `ypoint_cli/deploy.py` | 一键检查、初始化、构建、启动并等待健康；可交互创建首位管理员，内部复用 `ypoint_cli/deployment.py` 的配置与 Compose 解析。 |
@@ -72,7 +72,7 @@ yp compose --sandbox -- restart web
 
 完整功能的推荐命令见[项目快速开始](../README.md#快速开始)：首次使用 `python3 -m ypoint_cli deploy --sandbox --create-admin admin`，后续更新使用 `python3 -m ypoint_cli deploy --sandbox`。本节以下手动示例仅启动基础服务，不包含 Python/Bash Tool 与 Skill 受管脚本执行；需要脚本功能时，按[启用本机真实脚本沙箱](#启用本机真实脚本沙箱)构建镜像，并在后续 Compose 命令中始终携带 `--sandbox`。
 
-需要 Docker Engine/Desktop、Compose v2.24+、Python 3.12；仅 local 自动生成 HTTPS 自签证书时需要 OpenSSL。镜像内 Docker CLI 使用 29 系列，其他引擎版本的 API 协商须单独核对。请给 Docker Desktop 预留构建磁盘及运行内存；默认上限约为 API 2 GiB、worker 2 GiB、PostgreSQL 1 GiB、Redis 512 MiB、Nginx 256 MiB，各容器按需使用而非预占全部内存。模型请求与依赖构建并发仍受应用层限制。
+需要 Docker Engine/Desktop、Compose v2.24+、Python 3.12；仅 local 自动生成 HTTPS 自签证书时需要 OpenSSL。请给 Docker Desktop 预留构建磁盘及运行内存；默认上限约为 API 2 GiB、worker 2 GiB、PostgreSQL 1 GiB、Redis 512 MiB、Nginx 256 MiB，各容器按需使用而非预占全部内存。模型请求与依赖构建并发仍受应用层限制。
 
 在项目根目录：
 
@@ -116,23 +116,18 @@ python3 -m ypoint_cli compose -- down
 
 ## 启用本机真实脚本沙箱
 
-现有 API 的脚本试运行与 worker 的正式执行都调用 Docker CLI，因此本机完整功能验证需要两个受信任服务接入同一个引擎：
+启用 `--sandbox` 后会拉起独立的 OpenSandbox 控制面 `sandbox` 容器（`api` 与 `worker` 不挂载 `docker.sock`，也不安装 `docker-cli`，详见 [独立沙箱架构规范](sandbox-architecture-spec-261209.md)）：
 
 ```bash
 docker build -f Dockerfile.sandbox -t y-point-script-sandbox:1 .
+docker build -f Dockerfile.code-sandbox -t y-point-code-sandbox:1 .
 python3 -m ypoint_cli compose --sandbox -- config --quiet
 python3 -m ypoint_cli compose --sandbox -- up -d --wait --wait-timeout 180
 ```
 
-一键部署默认在重建沙箱镜像前，会将现存镜像保留为 `y-point-script-sandbox-pinned:<镜像ID的64位摘要>`，构建完成后同样保留新镜像；`--skip-build` 也会保留当前镜像。依赖准备任务会为所用镜像添加相同的内容标签。历史 Tool 版本固定实际镜像 ID，不能仅备份可变的 `y-point-script-sandbox:1` 标签，也不要删除仍被版本引用的内容标签。标签不能防止强制删除或清理所有未使用镜像；完整备份仍需交付所需镜像。固定镜像已缺失时的恢复与新版本重建步骤见[Tool 管理与沙箱](tools.md#tool-管理与沙箱)。
+镜像保留与清理规则：一键部署默认将旧沙箱镜像保留为 `y-point-script-sandbox-pinned:<64位摘要>`，并在健康后回收无历史版本引用的受管旧标签；也可用 `python3 -m ypoint_cli sandbox-images` 预览并按需 `--apply` 清理（参数见 [沙箱镜像清理](cli.md#沙箱镜像引用预览与清理)）。
 
-`deploy --sandbox` 默认在服务健康后回收无引用的受管历史标签；当前镜像和所有明确的历史版本引用继续保留。引用查询失败、存在未结束任务或无法确认其他 Compose 部署时停止删除，自动清理失败只提示，部署仍成功。`--prune-sandbox-images` 显式要求清理，清理失败返回非零退出码；`--no-prune-sandbox-images` 关闭自动清理。也可用 `python3 -m ypoint_cli sandbox-images` 单独预览，确认后追加 `--apply`；`uv run yp` / `yp` 支持相同参数。未绑定镜像且已禁止执行的旧版本仅提示，不阻止回收。参数与发现范围见 [沙箱镜像清理](cli.md#沙箱镜像引用预览与清理)。
-
-启用后持续使用同一个 `--sandbox` 参数，包括查看、更新、停止部署。沙箱源文件、依赖环境和受信任下载代理脚本使用 `.deployment/local/data` 下的绝对路径，API、worker 和宿主 Docker 以同一路径访问；初始化脚本将代理源码原子复制到 `data/runtime/package_proxy.py`。不要随意把 bind 目录改成容器内不同路径，也不要把这一方案直接用于远程 daemon。移动部署数据目录或更换主机需要停机迁移，并核对数据库中持久化的依赖路径。
-
-Linux socket 的 GID 与运行用户不同时，初始化可传 `--docker-gid <gid>`；Docker Desktop 通常使用容器内 GID 0。若权限失败，检查 socket 在容器中的实际 GID，再修改私有 `compose.env` 的 `YPOINT_DOCKER_GID` 并重建 API/worker。应用无需改成 root。
-
-**权限边界：**socket 访问能管理整个宿主 Docker，挂成只读、降低容器用户权限或限制自身 Linux capabilities 都不能把 Docker API 变成只读接口。该覆盖文件适用于用户控制的本机模拟环境；正式多租户/公网执行应先采用专用执行主机或专用 Docker 引擎及相应鉴权隔离。当前项目没有独立的远程沙箱管理服务，不能用增加一个普通 socket proxy 就宣称完成了强隔离。
+启用后持续在后续 Compose 命令中携带 `--sandbox`。仅独立 `sandbox` 容器需要访问容器运行时 socket（Linux 下若 GID 不匹配可通过 `yp init --docker-gid <gid>` 或私有 `compose.env` 的 `YPOINT_DOCKER_GID` 调整）；生产多租户集群可将控制面平滑切换至 Kubernetes `agent-sandbox` 或无 Docker 环境的 `LocalBwrapBackend`。
 
 用户脚本容器沿用禁网、只读根、无 capabilities、非 root、资源上限与超时，不挂载 socket。脚本、依赖准备及受信任下载代理容器显式使用 `--log-driver=none`；有界输出仍通过 attach 管道交给既有业务审计，避免临时容器另写无界 daemon 日志。没有启用覆盖配置时，聊天等不依赖 Docker 的能力仍可使用；脚本试运行/依赖准备/正式执行不可用，资源核对可能报告 Docker 不可达。
 
@@ -290,11 +285,11 @@ python3 -m ypoint_cli compose -- exec -T db pg_dump -U y_point -d y_point -Fc > 
 
 ## 验证入口与部署边界
 
-自动化验证入口：`uv run pytest -q tests/test_cli.py tests/test_deploy_all.py tests/test_deployment.py tests/test_worker_logging.py tests/test_tool_environments.py tests/test_user_tools.py tests/test_m51_governance.py tests/test_runtime_checkpoint.py tests/test_runtime_limits.py tests/test_worker_monitor.py tests/test_db_schema.py`。已启动部署可运行 `python3 -m ypoint_cli verify-deployment --sandbox`；无活跃任务的隔离环境可加 `--restart` 验证重建。独立真实 HTTP/HTTPS 代理验证：`YPOINT_TEST_DEPLOYMENT_PROXY=1 uv run pytest -q tests/test_deployment_proxy.py`。
+自动化验证入口：`uv run pytest -q tests/test_cli.py tests/test_deploy_all.py tests/test_deployment.py tests/test_worker_logging.py tests/test_opensandbox_architecture.py tests/test_user_tools.py tests/test_m51_governance.py tests/test_harness_graph_runtime.py tests/test_runtime_limits.py tests/test_worker_monitor.py tests/test_db_schema.py`。已启动部署可运行 `python3 -m ypoint_cli verify-deployment --sandbox`；无活跃任务的隔离环境可加 `--restart` 验证重建。独立真实 HTTP/HTTPS 代理验证：`YPOINT_TEST_DEPLOYMENT_PROXY=1 uv run pytest -q tests/test_deployment_proxy.py`。
 
-部署检查按 localhost 和部署目录中的证书访问服务；`--sandbox` 会执行测试脚本并创建、清理临时容器与网络，`--restart` 会重建 API。它不替代目标域名和外部网关验证，也不覆盖所有业务效果。目标环境仍需分别验证 TLS/DNS、防火墙、CPU 架构、镜像来源、实际模型与外部写服务、备份恢复、容量及监控告警；通用环境与结果记录约定见[测试指南](testing.md)。
+部署检查按 localhost 和部署目录中的证书访问服务；`--sandbox` 会验证独立沙箱控制面与执行路径，`--restart` 会重建 API。目标环境仍需分别验证 TLS/DNS、防火墙、CPU 架构、镜像来源、实际模型与外部写服务、备份恢复、容量及监控告警；通用环境与结果记录约定见[测试指南](testing.md)。
 
-参考资料：uv 的 Docker 集成、Uvicorn 的部署、Nginx 代理及 Docker 官方文档；原始地址在 `deployment-research.md` 的来源与下方列出，仓库配置值属于本项目选择。
+参考资料：
 
 - https://docs.astral.sh/uv/guides/integration/docker/
 - https://www.uvicorn.org/deployment/

@@ -37,10 +37,12 @@ uv run yp deploy --help
 uv run pytest -q tests/test_cli.py tests/test_deploy_all.py tests/test_deployment.py tests/test_dev_launcher.py tests/test_sandbox_image_retention.py tests/test_sandbox_safety.py
 ```
 
-前端类型与生产构建：
+前端架构、类型与生产构建：
 
 ```bash
 npm --prefix web ci
+npm --prefix web run check:arch
+npm --prefix web run typecheck
 npm --prefix web run build
 ```
 
@@ -60,14 +62,14 @@ npm --prefix web run build
 
 | 变更范围 | 主要测试文件 |
 | --- | --- |
-| 服务域分层边界、Harness 运行时与任务清单 | `test_architecture_imports.py`、`test_harness_graph_runtime.py`、`test_task_list.py`、`test_opensandbox_architecture.py`、`test_worker_tools.py` |
-| MCP 连接、鉴权与同步 | `test_mcp_connections.py`、`test_mcp_auth_sync.py`、`test_tool_display_names.py` |
+| 服务域分层边界、配置 SSOT、文档指针与 Harness 运行时 | `test_architecture_imports.py`、`test_harness_graph_runtime.py`、`test_task_list.py`、`test_opensandbox_architecture.py`、`test_worker_tools.py` |
+| MCP 连接、鉴权与同步 | `test_mcp_connections.py`、`test_tool_display_names.py` |
 | MCP 连接共享与固定版本 | `test_mcp_connection_sharing.py`、`test_agents.py`、`test_user_tools.py` |
 | MCP 审批与对话放行 | `test_mcp_policy.py`、`test_mcp_execution_policy.py`、`test_mcp_session_approval.py`、`test_mcp_approval_continue.py` |
-| 脚本沙箱、镜像引用与部署清理 | `test_sandbox_safety.py`、`test_sandbox_image_retention.py`、`test_tool_environments.py`、`test_deploy_all.py` |
+| 脚本沙箱、镜像引用与部署清理 | `test_sandbox_safety.py`、`test_sandbox_image_retention.py`、`test_opensandbox_architecture.py`、`test_deploy_all.py` |
 | MCP Run 会话与资源回收 | `test_mcp_run_sessions.py`、`test_m51_governance.py` |
 | MCP 上下文、结果与动态搜索 | `test_mcp_context_budget.py`、`test_mcp_results.py`、`test_mcp_tool_search.py` |
-| 取消后继续与检查点恢复 | `test_cancelled_context.py`、`test_run_executor.py`、`test_tool_failure_recovery.py`、`test_session_models.py`、`test_runtime_checkpoint.py` |
+| 取消后继续与检查点恢复 | `test_cancelled_context.py`、`test_run_executor.py`、`test_session_models.py`、`test_harness_graph_runtime.py` |
 | AG-UI 提交与公开历史 | `test_ag_ui.py`、`test_ag_ui_version_history.py`、`test_agent_sessions.py`、`test_session_models.py` |
 | Workflow 与运行观测 | `test_workflow_observability.py` 覆盖发布、串行派发、同键重试、平台窗口、模型调用分页和权限。 |
 
