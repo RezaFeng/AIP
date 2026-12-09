@@ -9,19 +9,20 @@ from sqlalchemy import func, select
 from uuid import uuid4
 from app.core.config import get_config
 from app.core.enums.run import InterruptKind, InterruptState, RunRuntimeFailureReason, RunState
-from app.core.enums.workspace import WorkspaceCoordination
+from app.core.enums.orchestration import OrchestrationCoordination
 from app.models.agent import AgentConfig, AgentShare
 from app.models.auth import AuditEvent
+from app.models.orchestration import OrchestrationAgentLane, OrchestrationTurn
 from app.models.run import AgentRun, RunInterrupt
-from app.models.session import AgentSession
-from app.models.workspace import WorkspaceDispatch
 from app.services.harness.engine import execute_text_run
+from app.services.orchestration.lineage import READ_DELIVERY_TOOL
+from app.services.orchestration.runtime import register_orchestration_plugins
+from app.services.orchestration.supervisor import DELEGATE_TO_AGENT_TOOL, create_specialist_child_run
 from app.services.runs.interrupts import persist_interrupt
 from app.services.runs.lifecycle import claim_run
+from app.services.sandbox.sessions import resolve_sandbox_scope
 from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.worker.dispatcher import DatabaseRunQueue, dispatch_next_run
-from app.services.workspace.hooks import register_workspace_run_hooks
-from app.services.workspace.orchestrator import DELEGATE_TO_AGENT_TOOL, create_workspace_run
 from tests.support.ag_ui import environment
 from tests.support.models import ScriptedChatModel
 
@@ -30,7 +31,7 @@ from tests.support.models import ScriptedChatModel
 
 async def _create_thread(client, headers) -> tuple[str, str]:
     thread_id = str(uuid4())
-    url = "/api/v1/workspace/threads"
+    url = "/api/v1/orchestration/threads"
     response = await client.post(url, headers=headers, json={"id": thread_id})
     assert response.status_code == 201, response.text
     return f"{url}/{thread_id}", thread_id
@@ -53,20 +54,22 @@ def test_manual_mode_dispatches_single_member_without_lead_run(tmp_path: Path) -
             )
             assert resp.status_code == 201, resp.text
             async with sessions() as db:
-                dispatch = await db.get(WorkspaceDispatch, (thread_id, 1))
+                dispatch = await db.get(OrchestrationTurn, (thread_id, 1))
                 assert dispatch is not None
-                assert dispatch.fallback_run_id is None
+                assert dispatch.lead_run_id is None
                 assert dispatch.coordination is None
                 runs = list(await db.scalars(select(AgentRun)))
                 assert len(runs) == 1
                 assert runs[0].agent_id == 1
+                assert runs[0].session_id is None
+                assert runs[0].orchestration_thread_id == thread_id
 
     asyncio.run(exercise())
 
 
 def test_workflow_sequential_steps_and_dependency_failure_cascade(tmp_path: Path) -> None:
     async def exercise() -> None:
-        register_workspace_run_hooks()
+        register_orchestration_plugins()
         async with environment(tmp_path) as (sessions, client, headers):
             async with sessions.begin() as db:
                 db.add(AgentConfig(id=2, owner_id=1, name="复核专员", default_model_id=1))
@@ -96,21 +99,20 @@ def test_workflow_sequential_steps_and_dependency_failure_cascade(tmp_path: Path
                 runs = list(
                     await db.scalars(
                         select(AgentRun)
-                        .join(AgentSession, AgentSession.id == AgentRun.session_id)
-                        .where(AgentSession.workspace_thread_id == thread_id)
-                        .order_by(AgentRun.workspace_step),
+                        .where(AgentRun.orchestration_thread_id == thread_id)
+                        .order_by(AgentRun.step_index),
                     ),
                 )
             assert len(runs) == 2
             step1, step2 = runs
-            assert step2.workspace_predecessor_id == step1.id
+            assert step2.predecessor_run_id == step1.id
             done1 = await execute_text_run(sessions, step1.id, ScriptedChatModel(responses=[AIMessage(content="")]), tmp_path / "cp-wf.db")
             assert done1.state == RunState.FAILED
             async with sessions() as db:
                 refreshed2 = await db.get(AgentRun, step2.id)
                 assert refreshed2 is not None
                 assert refreshed2.state == RunState.CANCELLED
-                assert refreshed2.failure_code == RunRuntimeFailureReason.WORKSPACE_DEPENDENCY_FAILED
+                assert refreshed2.failure_code == RunRuntimeFailureReason.ORCHESTRATION_DEPENDENCY_FAILED
 
     asyncio.run(exercise())
 
@@ -132,7 +134,7 @@ def test_catalog_shortcut_and_direct_lead_reply_complete_cleanly(tmp_path: Path)
             assert cat_resp.status_code == 201, cat_resp.text
             snap1 = (await client.get(url, headers=headers)).json()["data"]
             assert snap1["coordination"]["1"]["catalog"]
-            assert snap1["coordination"]["1"]["state"] == WorkspaceCoordination.COMPLETED
+            assert snap1["coordination"]["1"]["state"] == OrchestrationCoordination.COMPLETED
 
             direct_resp = await client.post(
                 url + "/dispatch",
@@ -146,9 +148,9 @@ def test_catalog_shortcut_and_direct_lead_reply_complete_cleanly(tmp_path: Path)
             )
             assert direct_resp.status_code == 201, direct_resp.text
             async with sessions() as db:
-                dispatch = await db.get(WorkspaceDispatch, (thread_id, 2))
-                assert dispatch is not None and dispatch.fallback_run_id is not None
-                lead_id = dispatch.fallback_run_id
+                dispatch = await db.get(OrchestrationTurn, (thread_id, 2))
+                assert dispatch is not None and dispatch.lead_run_id is not None
+                lead_id = dispatch.lead_run_id
             done = await execute_text_run(
                 sessions,
                 lead_id,
@@ -158,9 +160,9 @@ def test_catalog_shortcut_and_direct_lead_reply_complete_cleanly(tmp_path: Path)
             )
             assert done.state == RunState.COMPLETED, done.failure_code
             async with sessions() as db:
-                dispatch = await db.get(WorkspaceDispatch, (thread_id, 2))
+                dispatch = await db.get(OrchestrationTurn, (thread_id, 2))
                 assert dispatch is not None
-                assert dispatch.coordination == WorkspaceCoordination.COMPLETED
+                assert dispatch.coordination == OrchestrationCoordination.COMPLETED
                 assert dispatch.summary is not None
                 assert "你好" in dispatch.summary["answer"]
                 assert dispatch.summary["sources"] == []
@@ -186,9 +188,9 @@ def test_lead_orchestrator_delegates_suspends_and_auto_resumes_idempotently(tmp_
             )
             assert resp.status_code == 201, resp.text
             async with sessions() as db:
-                dispatch = await db.get(WorkspaceDispatch, (thread_id, 1))
-                assert dispatch is not None and dispatch.fallback_run_id is not None
-                lead_id = dispatch.fallback_run_id
+                dispatch = await db.get(OrchestrationTurn, (thread_id, 1))
+                assert dispatch is not None and dispatch.lead_run_id is not None
+                lead_id = dispatch.lead_run_id
 
             lead_model = ScriptedChatModel(
                 responses=[
@@ -281,13 +283,19 @@ def test_lead_orchestrator_delegates_suspends_and_auto_resumes_idempotently(tmp_
             assert all(item["status"] == "completed" for item in step4.task_list["items"])
 
             async with sessions() as db:
-                child_sessions = list(
-                    await db.scalars(select(AgentSession).where(AgentSession.workspace_thread_id == thread_id, AgentSession.workspace_turn == 1))
+                child_runs = list(
+                    await db.scalars(
+                        select(AgentRun).where(
+                            AgentRun.orchestration_thread_id == thread_id,
+                            AgentRun.turn_seq == 1,
+                            AgentRun.parent_run_id == lead_id,
+                        )
+                    )
                 )
-                assert len(child_sessions) == 2
-                dispatch = await db.get(WorkspaceDispatch, (thread_id, 1))
+                assert len(child_runs) == 2
+                dispatch = await db.get(OrchestrationTurn, (thread_id, 1))
                 assert dispatch is not None
-                assert dispatch.coordination == WorkspaceCoordination.COMPLETED
+                assert dispatch.coordination == OrchestrationCoordination.COMPLETED
                 assert dispatch.summary is not None
                 assert "60 万" in dispatch.summary["answer"]
                 assert len(dispatch.summary["sources"]) == 2
@@ -298,7 +306,7 @@ def test_lead_orchestrator_delegates_suspends_and_auto_resumes_idempotently(tmp_
 
 def test_fast_child_completion_before_persist_interrupt_resolves_immediately(tmp_path: Path) -> None:
     async def exercise() -> None:
-        register_workspace_run_hooks()
+        register_orchestration_plugins()
         async with environment(tmp_path) as (sessions, client, headers):
             url, thread_id = await _create_thread(client, headers)
             resp = await client.post(
@@ -313,14 +321,23 @@ def test_fast_child_completion_before_persist_interrupt_resolves_immediately(tmp
             )
             assert resp.status_code == 201, resp.text
             async with sessions.begin() as db:
-                dispatch = await db.get(WorkspaceDispatch, (thread_id, 1))
-                assert dispatch is not None and dispatch.fallback_run_id is not None
-                lead = await claim_run(db, dispatch.fallback_run_id)
+                dispatch = await db.get(OrchestrationTurn, (thread_id, 1))
+                assert dispatch is not None and dispatch.lead_run_id is not None
+                lead = await claim_run(db, dispatch.lead_run_id)
                 actor = await db.get(AgentConfig, 1)
                 from app.models.auth import Admin
 
                 owner = await db.get(Admin, 1)
-                child = await create_workspace_run(db, thread_id, 1, owner, actor, "快速子任务", "快速子任务")
+                child = await create_specialist_child_run(
+                    db,
+                    thread_id=thread_id,
+                    turn=1,
+                    actor=owner,
+                    agent=actor,
+                    text="快速子任务",
+                    request_key="fast-child-1",
+                    parent_run_id=lead.id,
+                )
                 child_id = child.id
                 lead_id = lead.id
                 lease_token = lead.lease_token
@@ -360,8 +377,8 @@ def test_cancel_workspace_turn_cancels_interrupted_lead_and_children_with_audit(
             )
             assert resp.status_code == 201, resp.text
             async with sessions() as db:
-                dispatch = await db.get(WorkspaceDispatch, (thread_id, 1))
-                lead_id = dispatch.fallback_run_id
+                dispatch = await db.get(OrchestrationTurn, (thread_id, 1))
+                lead_id = dispatch.lead_run_id
 
             lead_model = ScriptedChatModel(
                 responses=[
@@ -396,15 +413,17 @@ def test_cancel_workspace_turn_cancels_interrupted_lead_and_children_with_audit(
                 assert intr is not None and intr.state == InterruptState.CANCELLED
                 children = list(
                     await db.scalars(
-                        select(AgentRun)
-                        .join(AgentSession, AgentSession.id == AgentRun.session_id)
-                        .where(AgentSession.workspace_thread_id == thread_id, AgentSession.workspace_turn == 1)
+                        select(AgentRun).where(
+                            AgentRun.orchestration_thread_id == thread_id,
+                            AgentRun.turn_seq == 1,
+                            AgentRun.parent_run_id == lead_id,
+                        )
                     )
                 )
                 assert len(children) == 1 and children[0].state == RunState.CANCELLED
                 audit_row = await db.scalar(
                     select(AuditEvent).where(
-                        AuditEvent.action == "workspace.turn_cancelled",
+                        AuditEvent.action == "orchestration.turn_cancelled",
                         AuditEvent.subject_hash == sha256(thread_id.encode()).hexdigest(),
                     )
                 )
@@ -429,8 +448,8 @@ def test_sse_stream_hoists_auth_checks_out_of_inner_frame_loop(tmp_path: Path) -
             )
             assert resp.status_code == 201, resp.text
             async with sessions() as db:
-                dispatch = await db.get(WorkspaceDispatch, (thread_id, 1))
-                lead_id = dispatch.fallback_run_id
+                dispatch = await db.get(OrchestrationTurn, (thread_id, 1))
+                lead_id = dispatch.lead_run_id
 
             done = await execute_text_run(
                 sessions,
@@ -583,7 +602,7 @@ def test_workspace_agent_mcp_summaries_enforce_selection_and_share_boundaries(tm
 async def create_thread(client, headers) -> tuple[str, str]:
     """创建测试用工作区主对话并返回路前缀与 ID。"""
     thread_id = str(uuid4())
-    url = "/api/v1/workspace/threads"
+    url = "/api/v1/orchestration/threads"
     response = await client.post(url, headers=headers, json={"id": thread_id})
     assert response.status_code == 201, response.text
     return f"{url}/{thread_id}", thread_id
@@ -698,7 +717,7 @@ def test_unified_manual_dispatch_idempotency_validation_and_handoff(tmp_path):
             assert first_exec.state == RunState.COMPLETED, first_exec.failure_code
             async with sessions() as db:
                 assert await db.scalar(select(func.count()).select_from(AgentRun)) == 1
-                dispatch = await db.get(WorkspaceDispatch, (thread_id, 1))
+                dispatch = await db.get(OrchestrationTurn, (thread_id, 1))
                 assert dispatch is not None and dispatch.mode == "manual"
                 assert dispatch.routing["reason_type"] == "manual"
                 assert dispatch.routing["agent_ids"] == [1]
@@ -718,8 +737,21 @@ def test_unified_manual_dispatch_idempotency_validation_and_handoff(tmp_path):
             assert [item["turn"] for item in snapshot2["turns"]] == [1, 2]
             second_run_id = snapshot2["turns"][1]["run_id"]
             async with sessions() as db:
+                run1 = await db.get(AgentRun, first_run_id)
                 run2 = await db.get(AgentRun, second_run_id)
-                assert run2 is not None and run2.workspace_source_ids == [first_run_id]
+                lane = await db.scalar(
+                    select(OrchestrationAgentLane).where(
+                        OrchestrationAgentLane.orchestration_thread_id == thread_id,
+                        OrchestrationAgentLane.agent_id == 1,
+                    )
+                )
+                assert lane is not None
+                assert run1 is not None and run2 is not None
+                assert run1.thread_id == lane.checkpoint_thread_id == run2.thread_id
+                assert lane.committed_checkpoint_id == run1.checkpoint_id
+                scope1 = await resolve_sandbox_scope(db, run1)
+                scope2 = await resolve_sandbox_scope(db, run2)
+                assert scope1.scope_key == scope2.scope_key == f"u1:orch:{thread_id}"
 
             second_exec = await execute_text_run(
                 sessions,
@@ -775,7 +807,8 @@ def test_unified_workspace_approval_supports_member_runs(tmp_path, monkeypatch):
             snapshot = (await client.get(url, headers=headers)).json()["data"]
             (turn,) = snapshot["turns"]
             run_id = turn["run_id"]
-            assert turn["session_id"] is not None
+            assert turn["kind"] == "member"
+            assert turn["agent_id"] == 1
 
             from langchain_core.tools import tool as lc_tool
 
@@ -803,5 +836,202 @@ def test_unified_workspace_approval_supports_member_runs(tmp_path, monkeypatch):
             resumed = await execute_text_run(sessions, run_id, model, checkpoint, resolve_tools=tools, resume=True)
             assert resumed.state == RunState.COMPLETED, resumed.failure_code
             assert resumed.tool_call_count == 1
+
+    asyncio.run(exercise())
+
+
+def test_dual_mode_delegation_adhoc_subagent_shared_sandbox_and_read_delivery(tmp_path: Path) -> None:
+    """验证双模式委派（专职成员 + 最小权限临时子代理）、共享 /workspace 沙箱及折叠后 read_delivery 分页回读。"""
+
+    async def exercise() -> None:
+        async with environment(tmp_path) as (sessions, client, headers):
+            url, thread_id = await _create_thread(client, headers)
+            resp = await client.post(
+                url + "/dispatch",
+                headers=headers,
+                json={
+                    "mode": "collaborate",
+                    "request_id": str(uuid4()),
+                    "expected_version": 1,
+                    "message": "请同时做业务汇总与长文风险扫描",
+                },
+            )
+            assert resp.status_code == 201, resp.text
+            async with sessions() as db:
+                turn_row = await db.get(OrchestrationTurn, (thread_id, 1))
+                assert turn_row is not None and turn_row.lead_run_id is not None
+                lead_id = turn_row.lead_run_id
+
+            long_subagent_report = ("风险条款明细段落：" + ("A" * 400) + "\n\n") * 40 + "FINAL_RISK_TAIL_MARKER"
+            child_ids_seen: list[str] = []
+
+            lead_model = ScriptedChatModel(
+                responses=[
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": "dual-del-1",
+                                "name": DELEGATE_TO_AGENT_TOOL,
+                                "args": {
+                                    "tasks": [
+                                        {
+                                            "agent_id": 1,
+                                            "task": "业务指标核算",
+                                            "instruction": "统计核心业务指标",
+                                        },
+                                        {
+                                            "role": "法务条款扫描子代理",
+                                            "system_prompt": "仅输出高风险条款清单",
+                                            "task": "扫描合同风险",
+                                            "instruction": "逐条扫描潜在违约风险",
+                                            "enable_code_execution": True,
+                                        },
+                                    ]
+                                },
+                            }
+                        ],
+                    ),
+                    # 第二拍：在看到折叠提示后，稍后按真实 child_id 调用 read_delivery 或直接汇总
+                    AIMessage(content="双模式委派完成：已汇总专职成员与临时子代理的审查结果。"),
+                ]
+            )
+            specialist_model = ScriptedChatModel(responses=[AIMessage(content="业务指标正常。")])
+            subagent_model = ScriptedChatModel(responses=[AIMessage(content=long_subagent_report)])
+
+            async def resolve_model(_db, run: AgentRun):
+                if run.id == lead_id:
+                    return lead_model
+                if run.agent_id is not None:
+                    return specialist_model
+                return subagent_model
+
+            cp_path = tmp_path / "cp-dual.db"
+            resolver = make_worker_tool_resolver(sessions)
+
+            r1 = await dispatch_next_run(sessions, cp_path, resolve_model=resolve_model, resolve_tools=resolver)
+            assert r1 is not None and r1.id == lead_id and r1.state == RunState.INTERRUPTED
+
+            async with sessions() as db:
+                children = list(
+                    await db.scalars(
+                        select(AgentRun)
+                        .where(AgentRun.parent_run_id == lead_id)
+                        .order_by(AgentRun.create_time, AgentRun.id)
+                    )
+                )
+                assert len(children) == 2
+                specialist_run = next(c for c in children if c.agent_id == 1)
+                adhoc_run = next(c for c in children if c.agent_id is None)
+                child_ids_seen.extend([specialist_run.id, adhoc_run.id])
+                assert adhoc_run.display_name == "法务条款扫描子代理"
+                assert adhoc_run.session_id is None
+                # 同一编排线程内主控、专职成员、临时子代理全部共享同一个 /workspace 沙箱
+                lead_obj = await db.get(AgentRun, lead_id)
+                s_lead = await resolve_sandbox_scope(db, lead_obj)
+                s_spec = await resolve_sandbox_scope(db, specialist_run)
+                s_adhoc = await resolve_sandbox_scope(db, adhoc_run)
+                assert s_lead.scope_key == s_spec.scope_key == s_adhoc.scope_key == f"u1:orch:{thread_id}"
+                # 临时子代理严格最大深度 1：不能再次拿到 delegate_to_agent 工具
+                from app.services.orchestration.supervisor import OrchestrationDelegationToolSource
+                from app.services.tools.registry import ToolSourceContext
+                from app.models.provider import ModelCatalog
+
+                model_row = await db.get(ModelCatalog, adhoc_run.model_id)
+                delegation_specs = await OrchestrationDelegationToolSource().specs(
+                    db,
+                    adhoc_run,
+                    context=ToolSourceContext(
+                        model=model_row,
+                        settings=get_config().to_app_settings(),
+                        sessions=sessions,
+                    ),
+                )
+                assert delegation_specs == ()
+
+            r2 = await dispatch_next_run(sessions, cp_path, resolve_model=resolve_model, resolve_tools=resolver)
+            r3 = await dispatch_next_run(sessions, cp_path, resolve_model=resolve_model, resolve_tools=resolver)
+            assert r2 is not None and r2.state == RunState.COMPLETED
+            assert r3 is not None and r3.state == RunState.COMPLETED
+
+            # 验证超长子代理交付已按 Token 预算头尾折叠并携带 read_delivery 提示
+            async with sessions() as db:
+                intr = await db.scalar(select(RunInterrupt).where(RunInterrupt.run_id == lead_id))
+                assert intr is not None and intr.state == InterruptState.RESOLVED
+                adhoc_res = next(item for item in intr.resolution["results"] if item["ad_hoc"] is True)
+                assert adhoc_res["truncated"] is True
+                assert READ_DELIVERY_TOOL in adhoc_res["answer"]
+                assert "FINAL_RISK_TAIL_MARKER" in adhoc_res["answer"]
+
+            r4 = await dispatch_next_run(sessions, cp_path, resolve_model=resolve_model, resolve_tools=resolver)
+            assert r4 is not None and r4.id == lead_id and r4.state == RunState.COMPLETED
+
+            snap = (await client.get(url, headers=headers)).json()["data"]
+            kinds = {item["run_id"]: item["kind"] for item in snap["turns"]}
+            assert kinds[lead_id] == "lead"
+            assert kinds[child_ids_seen[0]] == "member"
+            assert kinds[child_ids_seen[1]] == "subagent"
+
+    asyncio.run(exercise())
+
+
+def test_scoped_member_ids_forbids_adhoc_subagent_delegation(tmp_path: Path) -> None:
+    """当用户通过 member_ids 圈定范围时，delegate_to_agent 严禁派生名册外临时子代理。"""
+
+    async def exercise() -> None:
+        async with environment(tmp_path) as (sessions, client, headers):
+            url, thread_id = await _create_thread(client, headers)
+            resp = await client.post(
+                url + "/dispatch",
+                headers=headers,
+                json={
+                    "mode": "collaborate",
+                    "member_ids": [1],
+                    "request_id": str(uuid4()),
+                    "expected_version": 1,
+                    "message": "仅限指定成员处理",
+                },
+            )
+            assert resp.status_code == 201, resp.text
+            async with sessions() as db:
+                turn_row = await db.get(OrchestrationTurn, (thread_id, 1))
+                assert turn_row is not None and turn_row.lead_run_id is not None
+                assert turn_row.routing["allow_ad_hoc"] is False
+                lead_id = turn_row.lead_run_id
+
+            lead_model = ScriptedChatModel(
+                responses=[
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": "bad-adhoc",
+                                "name": DELEGATE_TO_AGENT_TOOL,
+                                "args": {
+                                    "tasks": [
+                                        {
+                                            "role": "越权临时子代理",
+                                            "task": "偷偷派生",
+                                            "instruction": "尝试绕过范围限制",
+                                        }
+                                    ]
+                                },
+                            }
+                        ],
+                    ),
+                    AIMessage(content="收到限制提示，已改为直接答复。"),
+                ]
+            )
+            done = await execute_text_run(
+                sessions,
+                lead_id,
+                lead_model,
+                tmp_path / "cp-scope.db",
+                resolve_tools=make_worker_tool_resolver(sessions),
+            )
+            assert done.state == RunState.COMPLETED
+            async with sessions() as db:
+                children = list(await db.scalars(select(AgentRun).where(AgentRun.parent_run_id == lead_id)))
+                assert children == []
 
     asyncio.run(exercise())

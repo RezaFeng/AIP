@@ -8,12 +8,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.custom_exception import CustomException
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability
-from app.core.enums.run import RunState, SessionModelReason
+from app.core.enums.run import RunCallFailure, RunState, SessionModelReason
 from app.core.settings import AppSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import AgentRun, AgentRunMessage
+from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage
 from app.models.session import AgentSession
 from app.models.tool import AgentTool
 from app.schemas.agent_session import (
@@ -536,7 +536,16 @@ async def _collect_visible_branch_history(
     ).all()
     if len(inherited) // 2 + len(run_rows) > MAX_HANDOFF_TURNS:
         raise branch_conflict("来源历史超过可完整继承的轮数")
+    if any(row.state != RunState.COMPLETED for row in run_rows):
+        raise branch_conflict("来源历史包含未完成运行，无法创建分支")
     ids = [row.id for row in run_rows]
+    unknown_event = await db.scalar(
+        select(AgentRunEvent.id)
+        .where(AgentRunEvent.run_id.in_(ids), AgentRunEvent.failure_code == RunCallFailure.RESULT_UNKNOWN)
+        .limit(1)
+    )
+    if unknown_event is not None:
+        raise branch_conflict("来源历史包含结果未知的外部操作，无法安全创建分支")
     msg_rows = list(
         await db.scalars(
             select(AgentRunMessage)
@@ -585,7 +594,9 @@ async def create_session_branch(
     agent = await db.get(AgentConfig, agent_id)
     if agent is None or agent.is_deleted != 0 or not agent.enabled or not await can_use_agent(db, agent_id, owner_id):
         raise branch_conflict("来源智能体已不可用")
-    target_model_id = run.model_id or await effective_session_model(db, source, agent)
+    if run.agent_config_version != agent.version or run.model_id is None:
+        raise branch_conflict("来源运行的智能体配置版本已失效")
+    target_model_id = run.model_id
     await validate_session_model(db, agent, target_model_id)
     history = await _collect_visible_branch_history(db, source, run)
     new_thread_id = str(uuid4())

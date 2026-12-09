@@ -13,11 +13,10 @@ from app.models.agent import AgentConfig, AgentShare
 from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunEventSequence
-from app.models.session import AgentSession
-from app.models.workspace import WorkspaceDispatch, WorkspaceThread
+from app.models.orchestration import OrchestrationThread, OrchestrationTurn
+from app.services.orchestration.lineage import build_handoff_documents
 from app.services.runs.events import append_model_attempt
 from app.services.runs.lifecycle import claim_run, complete_run, reserve_model_call
-from app.services.workspace.handoff import workspace_handoff_text
 from tests.support.ag_ui import environment
 
 
@@ -90,19 +89,25 @@ def test_workflow_publication_and_idempotent_serial_execution(tmp_path, monkeypa
             assert result == responses[1].json()["data"]
             thread = result["thread_id"]
             async with sessions.begin() as db:
-                dispatch = await db.get(WorkspaceDispatch, (thread, 1))
+                dispatch = await db.get(OrchestrationTurn, (thread, 1))
                 assert dispatch.routing["workflow"]["steps"] == workflow["steps"]
-                children = select(AgentSession.id).where(AgentSession.workspace_thread_id == thread)
-                runs = (await db.scalars(select(AgentRun).where(AgentRun.session_id.in_(children)).order_by(AgentRun.workspace_step))).all()
+                runs = (
+                    await db.scalars(
+                        select(AgentRun)
+                        .where(AgentRun.orchestration_thread_id == thread)
+                        .order_by(AgentRun.step_index)
+                    )
+                ).all()
                 first, second = runs
                 assert [first.agent_id, second.agent_id] == [1, 2]
-                assert second.workspace_predecessor_id == first.id
+                assert second.predecessor_run_id == first.id
                 started = await claim_run(db, first.id)
                 await complete_run(db, first.id, started.lease_token, final_text="已交付的取数结果")
-                assert "已交付的取数结果" in await workspace_handoff_text(db, second)
+                handoff_docs = await build_handoff_documents(db, second)
+                assert any("已交付的取数结果" in doc["content"] for doc in handoff_docs)
                 shared = await db.scalar(select(AgentShare).where(AgentShare.agent_id == 2))
                 await db.delete(shared)
-            snapshot = (await client.get("/api/v1/workspace/threads/" + thread, headers=owner)).json()["data"]
+            snapshot = (await client.get("/api/v1/orchestration/threads/" + thread, headers=owner)).json()["data"]
             assert snapshot["workflows"]["1"] == {
                 "id": record["id"],
                 "name": workflow["name"],
@@ -122,10 +127,10 @@ def test_workflow_publication_and_idempotent_serial_execution(tmp_path, monkeypa
             blocked = await client.post(path + "/execute", headers=owner, json=fresh)
             assert blocked.status_code == 409, blocked.text
             async with sessions() as db:
-                assert await db.scalar(select(func.count()).select_from(WorkspaceThread)) == 1
-                assert await db.scalar(select(func.count()).select_from(WorkspaceDispatch)) == 1
+                assert await db.scalar(select(func.count()).select_from(OrchestrationThread)) == 1
+                assert await db.scalar(select(func.count()).select_from(OrchestrationTurn)) == 1
                 assert await db.scalar(select(func.count()).select_from(AgentRun)) == 2
-            monkeypatch.setattr(get_config(), "WORKSPACE_CHAT_DISPATCH_ENABLED", False)
+            monkeypatch.setattr(get_config(), "ORCHESTRATION_DISPATCH_ENABLED", False)
             assert (await client.post(path + "/execute", headers=owner, json=fresh)).status_code == 503
             retry = await client.post(path + "/execute", headers=owner, json=body)
             assert retry.status_code == 200 and retry.json()["data"] == result

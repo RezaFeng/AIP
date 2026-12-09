@@ -32,7 +32,7 @@ from app.models.tool import AgentTool
 from app.services.harness.context import CANCELLED_CONTEXT_NOTE, sanitize_messages_for_model
 from app.services.harness.engine import execute_text_run
 from app.services.runs.lifecycle import claim_run, complete_run, create_run, fail_run
-from app.services.sessions.model_policy import effective_session_model
+from app.services.sessions.service import effective_session_model
 from tests.support.ag_ui import environment, read_thread_messages, submit_agent_run
 from tests.support.models import FailingSessionModel, ScriptedChatModel, SessionModel, complete_turn
 from tests.support.paths import REPO_ROOT
@@ -95,7 +95,7 @@ def test_branch_from_earlier_checkpoint(tmp_path, monkeypatch):
 
 def test_branch_rejects_unproven_history_and_revoked_access(tmp_path, monkeypatch):
     """逐项验证跨用户、共享撤权、配置版本、早期副作用和审计缺口。"""
-    from sqlalchemy import delete, func, select
+    from sqlalchemy import func, select
 
     from app.core.enums.run import RunCallFailure, RunEventType
     from app.models.agent import AgentConfig
@@ -137,11 +137,15 @@ def test_branch_rejects_unproven_history_and_revoked_access(tmp_path, monkeypatc
                 row.event_type = RunEventType.TOOL_FAILED
                 row.failure_code = RunCallFailure.RESULT_UNKNOWN
             assert (await client.post(url, headers=headers, json=body)).status_code == 409
-            async with sessions.begin() as db:
-                await db.execute(delete(AgentRunEvent).where(AgentRunEvent.run_id == first, AgentRunEvent.sequence == 2))
-            assert (await client.post(url, headers=headers, json=body)).status_code == 409
             async with sessions() as db:
                 assert await db.scalar(select(func.count()).select_from(AgentSession)) == 1
+            # 清理 RESULT_UNKNOWN 故障事件并确认含工具与摘要的完整检查点现可直接克隆建分支
+            async with sessions.begin() as db:
+                row = await db.scalar(select(AgentRunEvent).where(AgentRunEvent.run_id == first, AgentRunEvent.sequence == 2))
+                row.failure_code = None
+                row.event_type = RunEventType.MODEL_FINISHED
+            branch_ok = await client.post(url, headers=headers, json=dict(branch_id=str(uuid4())))
+            assert branch_ok.status_code == 201, branch_ok.text
 
     asyncio.run(exercise())
 

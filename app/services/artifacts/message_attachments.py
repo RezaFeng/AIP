@@ -186,25 +186,27 @@ async def build_attachment_context(
     chunks = []
     for item in items:
         cache_key = (item.id, item.sha256, max_context)
-        cached = _ATTACHMENT_TEXT_CACHE.get(cache_key)
-        if cached is not None:
-            _ATTACHMENT_TEXT_CACHE.move_to_end(cache_key)
-            decoded = cached
-        else:
-            try:
-                content = await read_blob(root, item.storage_key, max_bytes=read_limit, settings=settings)
-                if len(content) != item.byte_size or hashlib.sha256(content).hexdigest() != item.sha256:
-                    raise AttachmentContextUnavailable("模型上下文附件校验失败")
-                decoded = await asyncio.to_thread(extract_context_text, content, item.media_type, max_bytes=max_context)
-            except (OSError, UnicodeError, ValueError, Boto3Error, BotoCoreError, ClientError):
-                raise AttachmentContextUnavailable("模型上下文附件不可读取") from None
-            except Exception:  # noqa: BLE001 - 第三方解析器的损坏文件错误统一归类。
-                raise AttachmentContextUnavailable("模型上下文附件不可解析") from None
-            if len(decoded) <= _ATTACHMENT_TEXT_CACHE_MAX_CHARS:
-                _ATTACHMENT_TEXT_CACHE[cache_key] = decoded
+        try:
+            content = await read_blob(root, item.storage_key, max_bytes=read_limit, settings=settings)
+            if len(content) != item.byte_size or hashlib.sha256(content).hexdigest() != item.sha256:
+                raise AttachmentContextUnavailable("模型上下文附件校验失败")
+            cached = _ATTACHMENT_TEXT_CACHE.get(cache_key)
+            if cached is not None:
                 _ATTACHMENT_TEXT_CACHE.move_to_end(cache_key)
-                while len(_ATTACHMENT_TEXT_CACHE) > _ATTACHMENT_TEXT_CACHE_MAX_ENTRIES:
-                    _ATTACHMENT_TEXT_CACHE.popitem(last=False)
+                decoded = cached
+            else:
+                decoded = await asyncio.to_thread(extract_context_text, content, item.media_type, max_bytes=max_context)
+                if len(decoded) <= _ATTACHMENT_TEXT_CACHE_MAX_CHARS:
+                    _ATTACHMENT_TEXT_CACHE[cache_key] = decoded
+                    _ATTACHMENT_TEXT_CACHE.move_to_end(cache_key)
+                    while len(_ATTACHMENT_TEXT_CACHE) > _ATTACHMENT_TEXT_CACHE_MAX_ENTRIES:
+                        _ATTACHMENT_TEXT_CACHE.popitem(last=False)
+        except AttachmentContextUnavailable:
+            raise
+        except (OSError, UnicodeError, ValueError, Boto3Error, BotoCoreError, ClientError):
+            raise AttachmentContextUnavailable("模型上下文附件不可读取") from None
+        except Exception:  # noqa: BLE001 - 第三方解析器的损坏文件错误统一归类。
+            raise AttachmentContextUnavailable("模型上下文附件不可解析") from None
         chunks.append(
             json.dumps(
                 {

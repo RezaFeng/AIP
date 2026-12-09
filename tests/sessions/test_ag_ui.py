@@ -208,7 +208,7 @@ def test_standard_post_and_resume_preserve_public_history(tmp_path: Path, monkey
     async def exercise() -> None:
         """使用可控执行器验证协议边界，不调用真实模型或执行外部写入。"""
         async with environment(tmp_path) as (sessions, client, headers):
-            import app.services.sessions.submission as session_submission
+            import app.services.sessions.protocol as session_submission
 
             original_submit = session_submission.create_session_run
             original_stream = session_submission.build_run_stream
@@ -524,7 +524,7 @@ def test_standard_cancelled_resume_has_its_own_run(tmp_path: Path) -> None:
 def test_standard_retry_recovers_a_concurrent_submission_conflict(tmp_path: Path, monkeypatch) -> None:
     """唯一协议入口在创建事务冲突后返回原运行，不重复保存用户消息或递增会话版本。"""
     from sqlalchemy.exc import IntegrityError
-    import app.services.sessions.submission as session_runs
+    import app.services.sessions.execution as session_runs
     from tests.support.ag_ui import submit_agent_run
 
     async def exercise() -> None:

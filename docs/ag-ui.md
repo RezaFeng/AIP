@@ -2,7 +2,7 @@
 
 [文档总览](README.md) · [项目首页](../README.md) · [运行时契约](m3-runtime-contract.md)
 
-HTTP/SSE 入口、请求与响应 Schema 以 [app/api/v1/ag_ui.py](../app/api/v1/ag_ui.py)、[app/api/v1/workspace_chat.py](../app/api/v1/workspace_chat.py) 与 [app/schemas/](../app/schemas/)（在线 OpenAPI `/docs`）为唯一真相源；服务端协议投影与前端消费实现位于 [app/services/runs/streaming/ag_ui.py](../app/services/runs/streaming/ag_ui.py)、[app/services/runs/streaming/sse.py](../app/services/runs/streaming/sse.py) 与 [web/src/lib/ag-ui.ts](../web/src/lib/ag-ui.ts)。
+HTTP/SSE 入口、请求与响应 Schema 以 [app/api/v1/ag_ui.py](../app/api/v1/ag_ui.py)、[app/api/v1/orchestration.py](../app/api/v1/orchestration.py) 与 [app/schemas/](../app/schemas/)（在线 OpenAPI `/docs`）为唯一真相源；服务端协议投影与前端消费实现位于 [app/services/runs/streaming/ag_ui.py](../app/services/runs/streaming/ag_ui.py)、[app/services/runs/streaming/sse.py](../app/services/runs/streaming/sse.py) 与 [web/src/lib/ag-ui.ts](../web/src/lib/ag-ui.ts)。
 
 ## 执行与事件来源
 
@@ -22,8 +22,8 @@ HTTP/SSE 入口、请求与响应 Schema 以 [app/api/v1/ag_ui.py](../app/api/v1
 
 ## 工作区指定 Agent 对话
 
-工作区主对话路由位于 [app/api/v1/workspace_chat.py](../app/api/v1/workspace_chat.py)，核心生命周期、中断处置、20 轮分页投影与多路复用 SSE 下沉在 [app/services/workspace/](../app/services/workspace/)。指定 Agent（`manual`）模式直接创建该成员的独立 `AgentRun` 执行，共享同一套租约、审批与产物发布协议。
+多 Agent 编排主对话路由位于 [app/api/v1/orchestration.py](../app/api/v1/orchestration.py)，核心生命周期、中断处置、20 轮分页投影与多路复用 SSE 下沉在 [app/services/orchestration/](../app/services/orchestration/)。指定 Agent（`manual`）模式直接复用该成员在主对话内的持久检查点通道（`OrchestrationAgentLane`）执行，共享同一套租约、审批与产物发布协议。
 
 ## 自动匹配与多方协作
 
-`auto` 与 `collaborate` 模式创建主控编排运行（`WorkspaceDispatch.fallback_run_id`），按需通过 `delegate_to_agent` 批量派生子成员 `AgentRun` 并挂起于 `InterruptKind.DELEGATION`；全部子运行终态后由钩子自动唤醒主控汇总交付（详见 [Agent Harness 规范](agent-harness-spec-261209.md)）。历史交接与 `read_workspace_delivery` 每次执行均复核当前用户对来源成员与产物的授权。
+`auto` 与 `collaborate` 模式创建主控编排运行（`OrchestrationTurn.lead_run_id`），按需通过 `delegate_to_agent` 批量派生专职成员或临时子代理 `AgentRun` 并挂起于 `InterruptKind.DELEGATION`；全部子运行终态后由钩子自动唤醒主控汇总交付（详见 [Agent Harness 规范](agent-harness-spec-261209.md)）。历史交接与 `read_delivery` 每次执行均复核当前用户对来源成员与产物的授权。

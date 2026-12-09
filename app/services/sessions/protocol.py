@@ -65,7 +65,7 @@ async def public_history(
     prefix: list[dict] | None = None,
     through_message_id: int | None = None,
     event_through: tuple[str, int] | None = None,
-) -> tuple[list[dict], bool]:
+) -> list[dict]:
     query = (
         select(AgentRunMessage, AgentRun, AgentRunEventSequence.latest_seq, AgentRunPublicHistory)
         .join(AgentRun, AgentRun.id == AgentRunMessage.run_id)
@@ -77,7 +77,6 @@ async def public_history(
     if through_message_id is not None:
         query = query.where(AgentRunMessage.id <= through_message_id)
     history = list(prefix if prefix is not None else await inherited_messages(db, session_id, owner_id))
-    dirty_cache = False
     for user_message, run, latest_seq, cached in (await db.execute(query)).all():
         history.append(
             {
@@ -101,8 +100,7 @@ async def public_history(
         history.extend(messages)
         if run.state in TERMINAL_STATES and through == run_seq:
             await cache_public_history_messages(db, run, run_seq, messages)
-            dirty_cache = True
-    return history, dirty_cache
+    return history
 
 
 async def public_message_id_exists(db: AsyncSession, session_id: str, owner_id: int, message_id: str) -> bool:
@@ -125,7 +123,7 @@ async def public_message_id_exists(db: AsyncSession, session_id: str, owner_id: 
         return False
     if identifier.version != 5 or str(identifier) != message_id:
         return False
-    messages, _ = await public_history(db, session_id, owner_id)
+    messages = await public_history(db, session_id, owner_id)
     return any(message["id"] == message_id for message in messages)
 
 
@@ -198,7 +196,7 @@ async def load_ag_ui_thread_history(
     run_settings: RunRuntimeSettings | None = None,
 ) -> dict:
     prefix = await inherited_messages(db, session.id, owner_id) if session.source_run_id else []
-    messages, dirty_cache = await public_history(db, session.id, owner_id, prefix=prefix)
+    messages = await public_history(db, session.id, owner_id, prefix=prefix)
     details = await load_session_message_details(
         db,
         agent_id,
@@ -207,7 +205,7 @@ async def load_ag_ui_thread_history(
         before_message_id=before_message_id,
         limit=limit,
     )
-    if dirty_cache:
+    if db.in_transaction():
         await db.commit()
     return {
         "inheritedMessageCount": len(prefix),
@@ -326,7 +324,7 @@ async def submit_ag_ui_input(
             retry_user = await db.scalar(
                 select(AgentRunMessage).where(AgentRunMessage.run_id == existing.id, AgentRunMessage.role == MessageRole.USER)
             )
-        expected, _ = await public_history(
+        expected = await public_history(
             db,
             body.thread_id,
             actor.id,
@@ -409,7 +407,7 @@ async def resume_ag_ui_interrupt(
     pause_event = next((event for event in pause_events if (event.details or {}).get("interrupt_id") == interrupt.id), None)
     if pause_event is None:
         raise protocol_conflict("中断缺少对应的公开事件")
-    expected_history, _ = await public_history(
+    expected_history = await public_history(
         db,
         body.thread_id,
         actor.id,

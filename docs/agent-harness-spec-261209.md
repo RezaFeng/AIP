@@ -24,7 +24,7 @@ flowchart LR
 | `model` | 单次增量上下文预算计量（工具 Schema 与消息指标缓存）、跨供应商消息清洗、两级上下文裁剪、KV-Cache 稳定工具绑定、原生流式推理与响应前重试 | `app/services/harness/prompts.py`, `app/services/harness/context.py`, `app/services/harness/graph.py`, `app/services/providers/invocation.py` |
 | `control` | 依据 `ToolSpec.control_plane` 免并发槽、不扣减业务工具配额、先于任何审批挂起立即执行控制面工具，并通过通用 `ControlStateExtractor` 协议回写状态 | `app/services/harness/graph.py`, `app/services/tools/registry.py`, `app/services/tools/call_runner.py` |
 | `action` | 单调用粒度 `langgraph.types.interrupt()` 审批/提问/委派挂起、`asyncio.gather` 受控并发槽执行（经 LangChain `RunnableConfig` 显式透传 `ToolInvocationRuntime`，无全局 `ContextVar`）与确定性结果归并、脱敏诊断错误回传 | `app/services/harness/graph.py`, `app/services/tools/call_runner.py`, `app/services/tools/execution.py`, `app/services/tools/approval.py`, `app/services/runs/interrupts.py` |
-| 运行生命周期、租约监护与工具源装配 | 运行准备与检查点自愈、执行循环与终态结算、单连接 JOIN 租约监护、内置与各业务域插件 `ToolSource` 单遍装配（`ResolvedToolset`、`resolve_run_toolset`、`register_tool_source`） | `app/services/harness/engine.py`, `app/services/worker/monitor.py`, `app/services/tools/assembly.py`, `app/services/tools/builtin/`, `app/services/tools/user_tools.py`, `app/services/workspace/tool_sources.py`, `app/services/skills/tool_source.py`, `app/services/mcp/tool_source.py` |
+| 运行生命周期、租约监护与工具源装配 | 运行准备与检查点自愈、执行循环与终态结算、单连接 JOIN 租约监护、内置与各业务域插件 `ToolSource` 单遍装配（`ResolvedToolset`、`resolve_run_toolset`、`register_tool_source`） | `app/services/harness/engine.py`, `app/services/worker/monitor.py`, `app/services/tools/assembly.py`, `app/services/tools/builtin/`, `app/services/tools/user_tools.py`, `app/services/orchestration/supervisor.py`, `app/services/skills/tool_source.py`, `app/services/mcp/tool_source.py` |
 
 ## 2. 上下文引擎、开源提示词结构与自适应 MCP 工具暴露
 
@@ -35,14 +35,14 @@ flowchart LR
   - 第一级（零模型调用观测遮蔽）：估算输入超过工作预算的 `55%` 时，保留最近 `6` 条工具返回与对应调用参数原文，将更早超过 `1200` 字符的 `ToolMessage`、早期含图片块的多模态 `ToolMessage` 与 `AIMessage.tool_calls` 中超过 `2000` 字符的长参数折叠为紧凑占位指针（图片折叠后提示可通过 `read_workspace_file` 重读）。
   - 第二级（两段式结构化摘要）：遮蔽后仍超过工作预算的 `85%` 时，按 `<analysis>` + 9 段 `<summary>` 压缩早期对话前缀，剥离 `<analysis>` 草稿后存入 `HarnessState["summary"]` 并经 `<compacted_history_summary>` 注入消息层。
 - **Skill 三层渐进披露与激活态只读沙箱水合**：`app/services/skills/tool_source.py` 经 `ToolSpec.prompt_fragment` 零文件 I/O 注入 L1 `<available_skills>` 目录索引；统一通过 `load_skill` + `search_skills` 按需加载 L2 `SKILL.md` 及包内参考文件（支持抗观测遮蔽高优先级保留、`yp_run_skill.activated` 持久化激活与通用 `allowed_tools` 交集约束持久化于 `HarnessState["active_skill_state"]`）；仅对已激活技能通过注册钩子按内容哈希差量水合 L3 资产至独立顶层只读目录 `/skills/<skill_name>/`。
-- **源码索引**：`app/services/harness/prompts.py`、`app/services/harness/context.py`、`app/services/tools/assembly.py`、`app/services/tools/tool_search.py`、`app/services/skills/tool_source.py`、`app/services/workspace/tool_sources.py`、`app/services/mcp/tool_source.py`。
+- **源码索引**：`app/services/harness/prompts.py`、`app/services/harness/context.py`、`app/services/tools/assembly.py`、`app/services/tools/tool_search.py`、`app/services/skills/tool_source.py`、`app/services/orchestration/supervisor.py`、`app/services/mcp/tool_source.py`。
 
 ## 3. 控制面与数据面分层调度
 
 - **控制面工具集合**（由 `ToolSpec.control_plane=True` 声明）：`update_task_list`、`tool_search`、`search_skills`、`load_skill`。
   - 始终在 `control` 节点执行，不获取 `tool_call_semaphore`，不扣减 `tool_call_count` 业务工具配额。
   - 当模型在同一条 `AIMessage` 中并行发起 `update_task_list` 与需要人工审批的 MCP 工具时，`control` 先完成任务清单持久化与 SSE `y-point.tasks` 推送，随后进入 `action` 触发审批挂起。
-- **数据面工具集合**：`ask_user`、`delegate_to_agent`、`write_workspace_file`、`edit_workspace_file`、`read_workspace_file`、`glob_workspace_files`、`grep_workspace_files`、`delete_workspace_file`、`move_workspace_file`、`publish_workspace_file`、`delete_session_file`、`list_session_files`、`read_session_file`、`read_tool_result`、`read_workspace_delivery`、`execute_python`、`execute_bash`、`run_skill_script`、用户脚本工具与 `RunMcpTool`。
+- **数据面工具集合**：`ask_user`、`delegate_to_agent`、`write_workspace_file`、`edit_workspace_file`、`read_workspace_file`、`glob_workspace_files`、`grep_workspace_files`、`delete_workspace_file`、`move_workspace_file`、`publish_workspace_file`、`delete_session_file`、`list_session_files`、`read_session_file`、`read_tool_result`、`read_delivery`、`execute_python`、`execute_bash`、`run_skill_script`、用户脚本工具与 `RunMcpTool`。
   - 独占性中断工具（`ask_user`、`delegate_to_agent`）由 `ToolSpec.exclusive_scope` 声明，不再在调度器中硬编码工具名；执行并发槽锁（`ToolExecutionGate`）仅作用于 `uses_execution_slot=True` 的重计算与外部网络工具（`execute_python`、`execute_bash`、`run_skill_script`、用户脚本、`RunMcpTool`），轻量文件/元数据/结果/交付工具均声明 `uses_execution_slot=False` 免锁直通。
   - 同拍内通过预检与审批门控的独立工具调用通过 `asyncio.gather` 在 `tool_call_semaphore` 限流下并发执行，并按原始 `ai_msg.tool_calls` 确定性顺序归并 `ToolMessage`。
   - 会话已放行工具集合以不可变 `frozenset[str]` 在 `action` 单点加载，不再跨层共享可变 `set`。
@@ -59,29 +59,29 @@ flowchart LR
 
 - `AgentSession.committed_checkpoint_id`（`app/models/session.py`，迁移 `migrations/versions/100_session_committed_checkpoint_and_delegation.py`）记录当前会话线程最新已提交或已自愈闭合的检查点指针；`fail_run` 本身不推进该指针，避免写入未闭合的悬空工具调用。
 - 同一 `thread_id` 上所有未正常结束的轮次（`FAILED` / `CANCELLED` / `TIMED_OUT`，包含首字前报错、进图前失败与流式中途中断）均纳入追加式磁带统一自愈，保持前端可见历史与模型上下文单一真相源一致：`reconcile_checkpoint`（`app/services/harness/engine.py`）调用 `load_incomplete_runs_since`（按最近轮次优先分配容量预算）、`split_incomplete_runs_for_tape`、`hydrate_incomplete_run_attachments`（仅为未入图轮次补回持久化的参考附件与视觉图片块）与 `build_tape_healing_updates`（`app/services/harness/context.py`），对检查点尾部悬空 `AIMessage.tool_calls` 补齐错误 `ToolMessage` 与按 `RunEventType.MODEL_FINISHED` 对齐的未落盘尾拍流式正文及状态闭合 `AIMessage`（幂等识别 `heal:<run_id>` 标记），通过 `HarnessRuntimeAdapter.update_messages`（`app/services/harness/graph.py`）落盘并推进 `committed_checkpoint_id`；`stream_graph_events` 退出时以 `asyncio.shield` 保护 `RunEventBuffer.commit_segment`，确保超时或取消中断时已公开流式分片可靠落库且不泄漏 `max_total_tokens` 保护下未公开草稿。
-- 租约过期补偿与历史纯文本分支读取通过原生检查点存储完成（`app/services/worker/reconciler.py`、`app/services/sessions/branches.py`）。
+- 租约过期补偿与完整状态分支克隆通过原生检查点存储完成（`app/services/worker/reconciler.py`、`app/services/harness/graph.py`、`app/services/sessions/service.py`）。
 
 ## 6. TaskList 单一真相源、尾部注意力锚点与一体化执行视图
 
 - **双态同步与约束**：`AgentRun.task_list`（公开于 `RunOut.task_list`）经 `persist_run_task_list`（`app/services/runs/events.py`）唯一租约安全入口持久化，通过 `ToolSpec.extract_control_state` 钩子同步写入 `HarnessState["task_list"]` 与 `HarnessState["steps_since_task_update"]`（`app/schemas/task_list.py`、`app/services/tools/builtin/task_list.py`、`app/services/tools/registry.py`、`app/services/harness/graph.py`）。`update_task_list` 采用 `response_format="content_and_artifact"` 返回结构化快照与可读清单，强校验单 `in_progress` 约束与待办激活约束（`enforce_active_step=True`）。
 - **KV-Cache 无损尾部注意力锚点**：`prepare_step_context`（`app/services/harness/context.py`）调用 `append_ephemeral_reminders`（`app/services/harness/prompts.py`），在以下两种情形下仅克隆尾部消息追加临时 `<system-reminder>` 块并计入摘要触发预算前估算，不改写系统提示与历史检查点消息，保持 100% KV-Cache 前缀命中：（1）存在未完成步骤且距上次更新满 `TASK_LIST_REMINDER_INTERVAL`（`3`）拍或当前轮次窗口缺少 `update_task_list` 回执时，提醒对照当前进度推进清单；（2）当 `update_task_list` 可用、`task_list` 尚未建立且本轮已连续执行满 `TASK_LIST_REMINDER_INTERVAL`（`3`）拍数据面工具调用仍未建表时，注入轻量建表提醒（对应 Claude Code `system-reminder-todowrite-reminder` 机制）。
 - **诚实终态收敛与跨轮次续跑**：`reconcile_task_list_for_terminal_state`（`app/schemas/task_list.py`）在 `COMPLETED` 仅闭合滞留 `in_progress -> completed`（不伪造未执行的 `pending`），在 `CANCELLED` 转为 `skipped`、在 `FAILED`/`TIMED_OUT` 转为 `failed`，并在有变更时单调递增 `revision`。同 `thread_id` 下一次运行启动时由 `reconcile_checkpoint`（`app/services/harness/engine.py`）调用 `prepare_inherited_task_list` 与 `persist_run_task_list` 自动继承未完成清单并重激活下一步（或在前序全部终结时清空重置）。
-- **步骤级工具归属与前端合二为一**：`action_step` 在 `append_tool_event` 中写入当前激活步骤 `task_id`，经 `RunProjection.activity`（`app/services/runs/streaming/ag_ui.py`）投影为 `y-point.call` 的 `taskId` 并暴露于 `RunCallOut.task_id`（`app/schemas/run.py`、`app/services/runs/queries.py`）。前端在 `web/src/components/RunActivity.tsx` 与轻量单行 `RunCallRow`（`web/src/components/RunCalls.tsx`）合并任务步骤与执行活动，按单一 `entry.taskId` 归组并对齐同拍思考归属，由 `syncProcessWithRun`（`web/src/lib/ag-ui.ts`）统一封装状态与 `revision` 单调合并（接入 `web/src/features/sessions/Sessions.tsx`、`web/src/features/workspace/WorkspaceRunCard.tsx`、`web/src/features/runs/RunTraceDetails.tsx`）。
+- **步骤级工具归属与前端合二为一**：`action_step` 在 `append_tool_event` 中写入当前激活步骤 `task_id`，经 `RunProjection.activity`（`app/services/runs/streaming/ag_ui.py`）投影为 `y-point.call` 的 `taskId` 并暴露于 `RunCallOut.task_id`（`app/schemas/run.py`、`app/services/runs/queries.py`）。前端在 `web/src/components/RunActivity.tsx` 与轻量单行 `RunCallRow`（`web/src/components/RunCalls.tsx`）合并任务步骤与执行活动，按单一 `entry.taskId` 归组并对齐同拍思考归属，由 `syncProcessWithRun`（`web/src/lib/ag-ui.ts`）统一封装状态与 `revision` 单调合并（接入 `web/src/features/sessions/Sessions.tsx`、`web/src/features/orchestration/OrchestrationRunCard.tsx`、`web/src/features/runs/RunTraceDetails.tsx`）。
 
 ## 7. 多 Agent 工作区编排架构
 
-工作区（`app/services/workspace/orchestrator.py`、`app/services/workspace/threads.py`、`app/services/workspace/hooks.py`、`app/services/workspace/projection.py`）与单 Agent 共享同一套运行时引擎：
+多 Agent 编排（`app/services/orchestration/supervisor.py`、`app/services/orchestration/hub.py`、`app/services/orchestration/runtime.py`、`app/services/orchestration/projection.py`）与单 Agent 共享同一套运行时引擎：
 
 - **`manual` 模式**：直接创建指定成员的 `AgentRun` 执行。
-- **确定性 Workflow**（`app/api/v1/workflows.py`）：通过 `create_workspace_run` 按 `workspace_step` 与 `workspace_predecessor_id` 顺序执行并级联处理前序失败。
-- **`auto` / `collaborate` 模式**：创建主控编排运行（`WorkspaceDispatch.fallback_run_id`），需要专职分工时调用 `delegate_to_agent` 批量创建 `QUEUED` 成员运行并挂起于 `InterruptKind.DELEGATION` 检查点，全部子运行终态后由 `on_workspace_run_state_changed` 自动唤醒主控继续决策或综合答复。
+- **确定性 Workflow**（`app/api/v1/workflows.py`）：通过 `orchestrate_workflow` 按 `step_index` 与 `predecessor_run_id` 顺序执行并级联处理前序失败。
+- **`auto` / `collaborate` 模式**：创建主控编排运行（`OrchestrationTurn.lead_run_id`），需要专职分工时调用 `delegate_to_agent` 批量创建 `QUEUED` 成员运行并挂起于 `InterruptKind.DELEGATION` 检查点，全部子运行终态后由 `on_orchestration_run_state_changed` 自动唤醒主控继续决策或综合答复。
 
 ## 8. Redis Streams 实时流式事件底座与终态历史缓存
 
 - **流式热路径零数据库轮询**（`app/services/runs/events.py` 与 `app/services/runs/streaming/bus.py`）：
   - `RunEventBuffer` 在模型段生成期间每 `50ms` / `1024` 字符将 `REASONING_DELTA` / `TEXT_DELTA` 直接 `XADD` 到 Redis Stream（`ypoint:run_stream:{run_id}`；`REDIS_ENABLED=False` 时无缝回退至进程内异步流队列），段内 **0 次 PostgreSQL 写入**。
   - 段结束（`updates.model`）、切换段或运行取消（`allow_cancel_requested=True`）时，在单次 PostgreSQL 事务中按 `<= 2048` 字符分批提交合并后的 `REASONING_DELTA` / `TEXT_DELTA`（携带 `anchor_seq`、`message_key`、`chunk_start`、`chunk_lengths`）与 `MODEL_FINISHED`，并向流写入 `pg` 通知条目。
-- **严格 AG-UI 游标一致性**（`app/services/runs/streaming/ag_ui.py`、`app/services/runs/streaming/sse.py`、`app/api/v1/runs.py`、`app/services/sessions/submission.py`、`app/services/workspace/stream.py`）：
-  - `LiveStreamSubscription`（`XREAD BLOCK`）在 `build_run_stream` 与 `build_workspace_stream` 中实时消费未提交 `delta` 帧（热路径 **0 次 PG 查询**，鉴权每 `2.0s` 复核一次），收到 `pg` 提交后通过 `(anchor_seq, message_key)` 与 `chunk_start` 计算 `skip_chunks` 零重复衔接；段中刷新的 `GET /ag-ui/snapshot` 通过 `replay_live_deltas_into_projection` 补齐未落库实时分片，与冷回放 `load_projection` 保持逐帧 `sequence`、`messageId` 与 `delta` 完全一致。
-- **同事务终态公开历史缓存**（`app/services/runs/streaming/ag_ui.py`、`app/services/sessions/history.py`）：
+- **严格 AG-UI 游标一致性**（`app/services/runs/streaming/ag_ui.py`、`app/services/runs/streaming/sse.py`、`app/api/v1/runs.py`、`app/services/sessions/protocol.py`、`app/services/orchestration/runtime.py`）：
+  - `LiveStreamSubscription`（`XREAD BLOCK`）在 `build_run_stream` 与 `build_orchestration_stream` 中实时消费未提交 `delta` 帧（热路径 **0 次 PG 查询**，鉴权每 `2.0s` 复核一次），收到 `pg` 提交后通过 `(anchor_seq, message_key)` 与 `chunk_start` 计算 `skip_chunks` 零重复衔接；段中刷新的 `GET /ag-ui/snapshot` 通过 `replay_live_deltas_into_projection` 补齐未落库实时分片，与冷回放 `load_projection` 保持逐帧 `sequence`、`messageId` 与 `delta` 完全一致。
+- **同事务终态公开历史缓存**（`app/services/runs/streaming/ag_ui.py`、`app/services/sessions/protocol.py`）：
   - `cache_terminal_run_public_history` 注册于核心运行状态钩子，在 `complete_run` / 终态转换同事务内通过单次 `load_projection` 同时回填最终助手消息 `ag_ui_message_id` 并写入 `AgentRunPublicHistory`（`PUBLIC_HISTORY_PROJECTION_VERSION = 3`），热读取直接命中缓存。

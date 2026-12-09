@@ -499,7 +499,7 @@ def local_stream(monkeypatch, calls, lost=False):
             raise ConnectionError("response lost after external operation")
         return CallToolResult(content=[TextContent(type="text", text="操作完成")], isError=False)
 
-    monkeypatch.setattr("app.services.sessions.submission.build_run_stream", stream)
+    monkeypatch.setattr("app.services.sessions.protocol.build_run_stream", stream)
     monkeypatch.setattr("app.services.mcp.tool_source.call_mcp_tool", invoke)
     monkeypatch.setattr(get_config(), "MCP_FORCE_APPROVAL", False)
     monkeypatch.setattr(get_config(), "MCP_SESSION_ALLOW_ALL", True)
@@ -748,7 +748,7 @@ def test_http_rejects_unauthorized_session_grants_without_mutating_approval(tmp_
 def test_revocation_after_model_response_prevents_unapproved_side_effect(tmp_path, monkeypatch):
     """模型前读到的放行若在工具执行前撤销，不得据旧内存集合执行副作用。"""
     from app.models.session import AgentSession
-    from app.services.tools.approval import revoke_session_grants
+    from app.services.sessions.service import revoke_agent_session_grants as revoke_session_grants
 
     calls = []
     local_stream(monkeypatch, calls)

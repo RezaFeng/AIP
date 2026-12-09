@@ -35,7 +35,7 @@ from app.services.harness.engine import execute_text_run
 from app.services.harness.graph import RuntimeRunConfig
 from app.services.providers.model_adapter import build_chat_model, thinking_request_options
 from app.services.runs.lifecycle import RunConflictError, create_run
-from app.services.sessions.model_policy import model_issue
+from app.services.providers.model_availability import check_model_eligibility
 from app.services.worker.dispatcher import resolve_stored_model
 from tests.support.ag_ui import submit_agent_run
 from tests.support.paths import REPO_ROOT
@@ -476,7 +476,13 @@ def test_provider_required_limit_and_input_budget(monkeypatch: pytest.MonkeyPatc
     with pytest.raises(CustomException, match="Anthropic"):
         build_chat_model(catalog, provider, max_output_tokens=None)
     agent = AgentConfig(max_output_tokens=None)
-    issue = model_issue(catalog, provider, agent, False)
+    issue = check_model_eligibility(
+        catalog,
+        provider,
+        max_output_tokens=agent.max_output_tokens,
+        thinking_mode=agent.thinking_mode,
+        requires_tools=False,
+    )
     assert issue[0] == SessionModelReason.OUTPUT and "Anthropic" in issue[1]
     configured = build_chat_model(catalog, provider, max_output_tokens=256)
     assert configured.max_tokens == 256
@@ -670,7 +676,14 @@ def test_thinking_mode_api_snapshot_and_compatibility(tmp_path: Path) -> None:
                 options = await client.get(f"{base}/models")
                 assert options.status_code == 200, options.text
                 async with sessions() as db:
-                    issue = model_issue(await db.get(ModelCatalog, 2), await db.get(ProviderConnection, 2), await db.get(AgentConfig, agent_id), False)
+                    loaded_agent = await db.get(AgentConfig, agent_id)
+                    issue = check_model_eligibility(
+                        await db.get(ModelCatalog, 2),
+                        await db.get(ProviderConnection, 2),
+                        max_output_tokens=loaded_agent.max_output_tokens,
+                        thinking_mode=loaded_agent.thinking_mode,
+                        requires_tools=False,
+                    )
                     assert issue is not None and issue[0] == SessionModelReason.THINKING
                 submitted = await submit_agent_run(
                     client,

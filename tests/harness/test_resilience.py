@@ -22,7 +22,7 @@ from app.services.runs.lifecycle import claim_run, create_run, request_cancel
 from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
 from app.services.sandbox.bwrap import LocalBwrapBackend
 from app.services.sandbox.sessions import SandboxSessionManager
-from app.services.sessions.history import load_session_message_details, public_history
+from app.services.sessions.protocol import load_session_message_details, public_history
 from app.services.tools.builtin.code_execution import code_execution_tool
 from app.services.tools.builtin.session_files import publish_workspace_file_tool
 from app.services.tools.builtin.workspace import edit_workspace_file_tool, read_workspace_file_tool, write_workspace_file_tool

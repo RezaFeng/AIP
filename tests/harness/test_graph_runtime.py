@@ -24,7 +24,7 @@ from app.services.harness.engine import execute_text_run
 from app.services.harness.prompts import append_ephemeral_reminders, build_compacted_summary_message, build_system_prompt, extract_compaction_summary
 from app.services.runs.interrupts import resolve_interrupt
 from app.services.runs.lifecycle import create_run
-from app.services.sessions.branches import seed_branch_checkpoint
+from app.services.harness.graph import build_readonly_checkpoint_graph, fork_checkpoint_state, open_async_checkpointer
 from app.services.skills.bindings import MountedSkillSummary
 from app.services.skills.package import pack_package_zip
 from app.services.skills.registry import import_skill_zip
@@ -661,27 +661,42 @@ def test_mask_old_tool_observations_preserves_high_priority_and_uses_reload_hint
     assert "如需复查请再次调用 load_skill(skill='audit')" in str(high_masked[1].content)
 
 
-def test_seed_branch_checkpoint_clones_parent_tape(tmp_path: Path) -> None:
-    from app.core.enums.common import MessageRole
-    from app.services.harness.graph import open_async_checkpointer
+def test_fork_checkpoint_state_clones_full_parent_tape(tmp_path: Path) -> None:
+    from langchain_core.messages import AIMessage, HumanMessage
 
     ckpt_path = tmp_path / "branch-cp.sqlite"
     settings = RunRuntimeSettings(checkpoint_sqlite_path=ckpt_path)
 
     async def scenario() -> None:
-        branch_ckpt = await seed_branch_checkpoint(
+        async with open_async_checkpointer(ckpt_path, settings=settings) as cp:
+            graph = build_readonly_checkpoint_graph(cp)
+            cfg = await graph.aupdate_state(
+                {"configurable": {"thread_id": "parent-thread"}},
+                {
+                    "messages": [
+                        HumanMessage(content="parent-question", id="u-1"),
+                        AIMessage(content="parent-reply", id="a-1"),
+                    ],
+                    "summary": "历史摘要",
+                    "active_skill_state": {"run_id": "r1", "allowed_tools": ["t1"]},
+                    "deferred_tool_selection": {"run_id": "r1", "names": ["t1"]},
+                },
+                as_node="model",
+            )
+            source_ckpt = cfg["configurable"]["checkpoint_id"]
+        branch_ckpt, _ = await fork_checkpoint_state(
+            "parent-thread",
+            source_ckpt,
             "child-thread",
-            [
-                {"id": "u-1", "role": MessageRole.USER, "content": "parent-question"},
-                {"id": "a-1", "role": MessageRole.ASSISTANT, "content": "parent-reply"},
-            ],
             settings=settings,
         )
         assert branch_ckpt
         async with open_async_checkpointer(ckpt_path, settings=settings) as cp:
             tup = await cp.aget_tuple({"configurable": {"thread_id": "child-thread", "checkpoint_id": branch_ckpt}})
             assert tup is not None
-            msgs = tup.checkpoint.get("channel_values", {}).get("messages", [])
-            assert [str(m.content) for m in msgs] == ["parent-question", "parent-reply"]
+            vals = tup.checkpoint.get("channel_values", {})
+            assert [str(m.content) for m in vals.get("messages", [])] == ["parent-question", "parent-reply"]
+            assert vals.get("summary") == "历史摘要"
+            assert vals.get("active_skill_state") == {"run_id": "r1", "allowed_tools": ["t1"]}
 
     asyncio.run(scenario())

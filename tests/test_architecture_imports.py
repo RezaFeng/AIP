@@ -60,14 +60,15 @@ def test_run_core_and_worker_boundaries() -> None:
         (
             "app.services.harness",
             "app.services.sessions",
-            "app.services.workspace",
+            "app.services.orchestration",
             "app.services.worker",
             "app.services.tools",
             "app.services.mcp",
             "app.services.skills",
             "app.services.artifacts",
             "app.services.sandbox",
-            "app.models.workspace",
+            "app.models.orchestration",
+            "app.models.session",
             "app.models.mcp",
             "app.models.skill",
             "langchain_core",
@@ -76,9 +77,10 @@ def test_run_core_and_worker_boundaries() -> None:
     )
 
     dispatcher_forbidden = (
-        "app.services.workspace",
-        "app.models.workspace",
+        "app.services.orchestration",
+        "app.models.orchestration",
         "app.services.sessions",
+        "app.models.session",
     )
     dispatcher_path = APP_ROOT / "services" / "worker" / "dispatcher.py"
     dispatcher_hits = [
@@ -300,7 +302,7 @@ def test_services_organized_into_domain_subpackages() -> None:
         "skills",
         "tools",
         "worker",
-        "workspace",
+        "orchestration",
     }
     services_dir = APP_ROOT / "services"
     _assert_empty_init(services_dir / "__init__.py")
@@ -373,7 +375,15 @@ def test_domain_internal_boundaries() -> None:
 def test_tools_domain_and_api_boundaries() -> None:
     _assert_no_forbidden_imports(
         APP_ROOT / "services" / "tools",
-        ("app.services.workspace", "app.services.skills", "app.services.mcp", "app.models.mcp", "app.models.skill"),
+        (
+            "app.services.orchestration",
+            "app.models.orchestration",
+            "app.models.session",
+            "app.services.skills",
+            "app.services.mcp",
+            "app.models.mcp",
+            "app.models.skill",
+        ),
     )
     tools_api = APP_ROOT / "api" / "v1" / "tools.py"
     api_hits = [
@@ -396,7 +406,7 @@ def test_mcp_stays_pure_and_encapsulated() -> None:
         (
             "app.services.harness",
             "app.services.sessions",
-            "app.services.workspace",
+            "app.services.orchestration",
             "app.services.agents",
             "app.services.skills",
             "app.services.worker",
@@ -436,7 +446,7 @@ def test_skills_stays_pure_and_encapsulated() -> None:
         (
             "app.services.harness",
             "app.services.sessions",
-            "app.services.workspace",
+            "app.services.orchestration",
             "app.services.agents",
             "app.services.mcp",
             "app.services.worker",
@@ -473,7 +483,15 @@ def test_harness_stays_pure_and_decoupled() -> None:
     assert files == expected, f"app/services/harness/ 仅允许 4 个内核文件: {files ^ expected}"
     _assert_no_forbidden_imports(
         harness_dir,
-        ("app.services.sessions", "app.services.worker", "app.services.mcp", "app.services.skills"),
+        (
+            "app.services.sessions",
+            "app.services.orchestration",
+            "app.models.session",
+            "app.models.orchestration",
+            "app.services.worker",
+            "app.services.mcp",
+            "app.services.skills",
+        ),
     )
     runs_api = APP_ROOT / "api" / "v1" / "runs.py"
     runs_hits = [
@@ -500,7 +518,7 @@ def test_foundation_service_domains_never_depend_upward() -> None:
             "app.services.worker",
             "app.services.sessions",
             "app.services.agents",
-            "app.services.workspace",
+            "app.services.orchestration",
             "app.services.mcp",
             "app.services.tools",
             "app.services.skills",
@@ -518,7 +536,7 @@ def test_foundation_service_domains_never_depend_upward() -> None:
             "app.services.worker",
             "app.services.sessions",
             "app.services.agents",
-            "app.services.workspace",
+            "app.services.orchestration",
             "app.services.mcp",
             "app.services.tools",
             "app.services.skills",
@@ -532,19 +550,78 @@ def test_foundation_service_domains_never_depend_upward() -> None:
             "app.services.harness",
             "app.services.worker",
             "app.services.sessions",
+            "app.services.orchestration",
+            "app.models.orchestration",
             "app.services.mcp",
             "app.services.tools",
             "app.services.skills",
         ),
     )
-    artifact_workspace_violations: list[str] = []
-    for path in sorted((services_dir / "artifacts").rglob("*.py")):
+
+
+def test_sessions_stays_pure_and_encapsulated() -> None:
+    sessions_dir = APP_ROOT / "services" / "sessions"
+    subdirs = [p.name for p in sessions_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
+    assert not subdirs, f"app/services/sessions/ 禁止子目录: {subdirs}"
+    files = {p.name for p in sessions_dir.glob("*.py")}
+    expected = {"__init__.py", "service.py", "execution.py", "protocol.py"}
+    assert files == expected, f"app/services/sessions/ 仅允许 3 个领域模块: {files ^ expected}"
+    _assert_no_forbidden_imports(
+        sessions_dir,
+        ("app.services.orchestration", "app.models.orchestration", "app.services.worker"),
+    )
+    model_violations: list[str] = []
+    for path in sorted(APP_ROOT.rglob("*.py")):
         rel = path.relative_to(APP_ROOT.parent)
+        parts = rel.parts
+        if len(parts) >= 3 and parts[1] == "models":
+            continue
+        if len(parts) >= 4 and parts[1] == "services" and parts[2] == "sessions":
+            continue
+        if rel.as_posix() == "app/services/artifacts/cleanup.py":
+            continue
         for lineno, module_name in _imported_modules(path):
-            is_workspace = module_name == "app.services.workspace" or module_name.startswith("app.services.workspace.")
-            if is_workspace and module_name != "app.services.workspace.access":
-                artifact_workspace_violations.append(f"{rel}:{lineno} -> {module_name}")
-    assert not artifact_workspace_violations, "artifacts 域仅允许依赖 workspace.access 叶子模块:\n" + "\n".join(artifact_workspace_violations)
+            if module_name == "app.models.session" or module_name.startswith("app.models.session."):
+                model_violations.append(f"{rel}:{lineno} -> {module_name}")
+    assert not model_violations, "app.models.session 仅允许在 app/services/sessions/（及开发清理）内部访问:\n" + "\n".join(model_violations)
+
+
+def test_orchestration_stays_pure_and_encapsulated() -> None:
+    orch_dir = APP_ROOT / "services" / "orchestration"
+    subdirs = [p.name for p in orch_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
+    assert not subdirs, f"app/services/orchestration/ 禁止子目录: {subdirs}"
+    files = {p.name for p in orch_dir.glob("*.py")}
+    expected = {"__init__.py", "lineage.py", "supervisor.py", "projection.py", "runtime.py", "hub.py"}
+    assert files == expected, f"app/services/orchestration/ 仅允许 5 个领域模块: {files ^ expected}"
+    _assert_no_forbidden_imports(
+        orch_dir,
+        ("app.services.sessions", "app.models.session", "app.services.worker"),
+    )
+    lineage_hits = [
+        f"app/services/orchestration/lineage.py:{lineno} -> {mod}"
+        for lineno, mod in _imported_modules(orch_dir / "lineage.py")
+        if mod.startswith("app.services.orchestration.")
+    ]
+    assert not lineage_hits, "app/services/orchestration/lineage.py 必须保持严格叶子模块:\n" + "\n".join(lineage_hits)
+    model_violations: list[str] = []
+    for path in sorted(APP_ROOT.rglob("*.py")):
+        rel = path.relative_to(APP_ROOT.parent)
+        parts = rel.parts
+        if len(parts) >= 3 and parts[1] == "models":
+            continue
+        if len(parts) >= 4 and parts[1] == "services" and parts[2] == "orchestration":
+            continue
+        for lineno, module_name in _imported_modules(path):
+            if module_name == "app.models.orchestration" or module_name.startswith("app.models.orchestration."):
+                model_violations.append(f"{rel}:{lineno} -> {module_name}")
+    assert not model_violations, "app.models.orchestration 仅允许在 app/services/orchestration/ 内部访问:\n" + "\n".join(model_violations)
+    workflows_api = APP_ROOT / "api" / "v1" / "workflows.py"
+    wf_hits = [
+        f"app/api/v1/workflows.py:{lineno} -> {mod}"
+        for lineno, mod in _imported_modules(workflows_api)
+        if mod in ("app.models.orchestration", "app.models.run")
+    ]
+    assert not wf_hits, "app/api/v1/workflows.py 必须保持薄路由，不得直接访问编排或运行 ORM 模型:\n" + "\n".join(wf_hits)
 
 
 def test_base_config_and_app_settings_defaults_match() -> None:

@@ -14,13 +14,13 @@ from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.enums.mcp import McpSelectionMode
 from app.core.enums.run import InterruptDecision, InterruptKind, RunState
 from app.core.enums.tool import ToolApprovalMode, ToolEffect
-from app.core.enums.workspace import WorkspaceCoordination
+from app.core.enums.orchestration import OrchestrationCoordination
 from app.core.settings import AppSettings, ArtifactStorageSettings, McpSettings
 from app.models.agent import AgentConfig
 from app.models.artifact import Artifact
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionTool, RunMcpTool
 from app.models.run import AgentRun, RunInterrupt
-from app.models.workspace import WorkspaceDispatch
+from app.models.orchestration import OrchestrationTurn
 from app.services.harness.engine import execute_text_run
 from app.services.mcp.bindings import mcp_model_tool_name
 from app.services.runs.interrupts import resolve_interrupt
@@ -28,7 +28,7 @@ from app.services.runs.lifecycle import create_run
 from app.services.runs.streaming.ag_ui import load_projection
 from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.worker.dispatcher import DatabaseRunQueue, dispatch_next_run
-from app.services.workspace.orchestrator import DELEGATE_TO_AGENT_TOOL
+from app.services.orchestration.supervisor import DELEGATE_TO_AGENT_TOOL
 from tests.support.ag_ui import environment
 from tests.support.models import ScriptedChatModel
 
@@ -222,17 +222,17 @@ def test_e2e_single_agent_task_list_mcp_approval_and_markdown_file_delivery(tmp_
     asyncio.run(exercise())
 
 
-def test_e2e_workspace_collaborate_lead_delegation_and_synthesis(tmp_path: Path) -> None:
+def test_e2e_orchestration_collaborate_lead_delegation_and_synthesis(tmp_path: Path) -> None:
     async def exercise() -> None:
         async with environment(tmp_path) as (sessions, client, headers):
             async with sessions.begin() as db:
                 db.add(AgentConfig(id=2, owner_id=1, name="研发审计专员", description="负责技术风险评估", default_model_id=1))
             thread_id = str(uuid4())
-            created = await client.post("/api/v1/workspace/threads", headers=headers, json={"id": thread_id})
+            created = await client.post("/api/v1/orchestration/threads", headers=headers, json={"id": thread_id})
             assert created.status_code == 201
 
             dispatched = await client.post(
-                f"/api/v1/workspace/threads/{thread_id}/dispatch",
+                f"/api/v1/orchestration/threads/{thread_id}/dispatch",
                 headers=headers,
                 json={
                     "mode": "collaborate",
@@ -244,9 +244,9 @@ def test_e2e_workspace_collaborate_lead_delegation_and_synthesis(tmp_path: Path)
             assert dispatched.status_code == 201, dispatched.text
 
             async with sessions() as db:
-                dispatch = await db.get(WorkspaceDispatch, (thread_id, 1))
-                assert dispatch is not None and dispatch.fallback_run_id is not None
-                lead_id = dispatch.fallback_run_id
+                turn_row = await db.get(OrchestrationTurn, (thread_id, 1))
+                assert turn_row is not None and turn_row.lead_run_id is not None
+                lead_id = turn_row.lead_run_id
 
             lead_model = ScriptedChatModel(
                 responses=[
@@ -320,10 +320,10 @@ def test_e2e_workspace_collaborate_lead_delegation_and_synthesis(tmp_path: Path)
             assert r4.task_list is not None
             assert all(item["status"] == "completed" for item in r4.task_list["items"])
 
-            snap = (await client.get(f"/api/v1/workspace/threads/{thread_id}", headers=headers)).json()["data"]
-            assert snap["coordination"]["1"]["state"] == WorkspaceCoordination.COMPLETED
+            snap = (await client.get(f"/api/v1/orchestration/threads/{thread_id}", headers=headers)).json()["data"]
+            assert snap["coordination"]["1"]["state"] == OrchestrationCoordination.COMPLETED
             assert "建议按期发布" in snap["coordination"]["1"]["summary"]["answer"]
             assert len(snap["coordination"]["1"]["summary"]["sources"]) == 2
-            assert snap["turns"][0]["agent_id"] is None
+            assert snap["turns"][0]["kind"] == "lead"
 
     asyncio.run(exercise())

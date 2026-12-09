@@ -1,13 +1,12 @@
 # -*- coding: utf-8 -*-
 """验证 AG-UI 版本提交、幂等竞争与公开历史缓存。"""
 
-import app.services.sessions.history as history
+import app.services.sessions.protocol as history
 import asyncio
 import pytest
 from copy import deepcopy
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from uuid import uuid4
-from app.api.v1 import ag_ui as endpoint
 from app.core.enums.common import MessageRole
 from app.core.enums.run import AgUiConflictReason, InterruptDecision, InterruptKind, RunState, SessionModelReason, SessionSubmissionReason
 from app.models.run import AgentRun, AgentRunMessage, AgentRunPublicHistory
@@ -41,7 +40,7 @@ def request_body(version=1, *, text="本次问题", message_id=None, run_id=None
 
 def complete_on_stream(monkeypatch, sessions):
     """在正式创建事务后模拟 Worker 完成，不调用模型或外部工具。"""
-    original = endpoint.build_run_stream
+    original = history.build_run_stream
 
     async def stream(run_id, request, actor, db, **kwargs):
         """在订阅流之前模拟 Worker 完成排队运行，再返回原始事件流。"""
@@ -55,7 +54,7 @@ def complete_on_stream(monkeypatch, sessions):
         await db.refresh(actor)
         return await original(run_id, request, actor, db, **kwargs)
 
-    monkeypatch.setattr(endpoint, "build_run_stream", stream)
+    monkeypatch.setattr(history, "build_run_stream", stream)
 
 
 def test_version_submit_skips_history_and_replays_original_request(tmp_path, monkeypatch):
@@ -70,7 +69,7 @@ def test_version_submit_skips_history_and_replays_original_request(tmp_path, mon
                 """捕获版本提交意外触发的历史重建，确保快速路径独立。"""
                 raise AssertionError("版本提交不应构建公开历史")
 
-            monkeypatch.setattr(endpoint, "public_history", forbidden)
+            monkeypatch.setattr(history, "public_history", forbidden)
             monkeypatch.setattr(history, "load_projection", forbidden)
             first = request_body()
             accepted = await client.post(URL, headers=headers, json=first)
@@ -208,7 +207,7 @@ def test_competing_version_submissions_create_only_one_run(tmp_path, monkeypatch
                 """用本地流响应替身控制运行状态，隔离模型和外部工具调用。"""
                 return Response(media_type="text/event-stream")
 
-            monkeypatch.setattr(endpoint, "build_run_stream", stream)
+            monkeypatch.setattr(history, "build_run_stream", stream)
             responses = await asyncio.gather(*(client.post(URL, headers=headers, json=request_body()) for _ in range(2)))
             assert sorted(response.status_code for response in responses) == [200, 409], [response.text for response in responses]
             conflict = next(response for response in responses if response.status_code == 409)
@@ -238,8 +237,14 @@ def test_terminal_history_cache_reused_and_invalidated(tmp_path, monkeypatch):
                 return await original(*args, **kwargs)
 
             monkeypatch.setattr(history, "load_projection", counted)
+            warm_first = await client.get(f"{URL}/threads/session", headers=headers)
+            assert warm_first.status_code == 200, warm_first.text
+            assert len(calls) == 0
+            async with sessions.begin() as db:
+                await db.execute(delete(AgentRunPublicHistory).where(AgentRunPublicHistory.run_id == run_id))
             first = await client.get(f"{URL}/threads/session", headers=headers)
             assert first.status_code == 200, first.text
+            assert first.json() == warm_first.json()
             assert len(calls) == 1
             second = await client.get(f"{URL}/threads/session", headers=headers)
             assert second.json() == first.json() and len(calls) == 1
@@ -276,7 +281,7 @@ def test_approval_history_is_not_cached_as_terminal(tmp_path, monkeypatch):
                 """用本地流响应替身控制运行状态，隔离模型和外部工具调用。"""
                 return Response(media_type="text/event-stream")
 
-            monkeypatch.setattr(endpoint, "build_run_stream", stream)
+            monkeypatch.setattr(history, "build_run_stream", stream)
             response = await client.post(URL, headers=headers, json=request_body())
             run_id = response.headers["X-Y-Point-Run-ID"]
             async with sessions.begin() as db:
@@ -352,10 +357,16 @@ def test_many_runs_warm_history_does_not_replay_events(tmp_path, monkeypatch):
                 return await original(*args, **kwargs)
 
             monkeypatch.setattr(history, "load_projection", counted)
+            async with sessions.begin() as db:
+                warm_initial = await history.public_history(db, "session", 1)
+            assert not replayed
+            async with sessions.begin() as db:
+                await db.execute(delete(AgentRunPublicHistory))
             started = perf_counter()
             async with sessions.begin() as db:
                 cold = await history.public_history(db, "session", 1)
             cold_ms = (perf_counter() - started) * 1000
+            assert cold == warm_initial
             assert len(replayed) == 12
             replayed.clear()
             started = perf_counter()

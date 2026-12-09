@@ -25,7 +25,7 @@ from app.models.base import Base
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.session import AgentSession
 from app.services.runs.streaming.ag_ui import EVENT_ADAPTER, load_projection
-from app.services.sessions import submission as ag_ui
+from app.services.sessions import protocol as ag_ui
 from tests.support.paths import FIXTURES_DIR
 
 SCHEMA = json.loads((FIXTURES_DIR / "ag-ui" / "1.0.schema.json").read_text(encoding="utf-8"))

@@ -243,6 +243,7 @@ async def build_run_stream(
         last_auth_at = 0.0
         need_pg_sync = True
         current_run = run
+        current_state = run.state
         async with LiveStreamSubscription({run_stream_key(run_id): live_tail_id}, redis_enabled=redis_enabled) as subscription:
             while not await request.is_disconnected():
                 outgoing: list[tuple[str, dict]] = []
@@ -260,6 +261,7 @@ async def build_run_stream(
                     if checked is None:
                         break
                     current_run = checked
+                    current_state = checked.state
                     last_auth_at = time.monotonic()
                     if not need_pg_sync:
                         await db.rollback()
@@ -296,6 +298,7 @@ async def build_run_stream(
                         if checked is None:
                             return
                         current_run = checked
+                        current_state = checked.state
                         last_auth_at = time.monotonic()
                         await db.rollback()
                     if name == "protocol":
@@ -305,7 +308,7 @@ async def build_run_stream(
                     else:
                         yield f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
-                if current_run.state in TERMINAL_STATES:
+                if current_state in TERMINAL_STATES:
                     if tracker.terminal_drained:
                         break
                     need_pg_sync = True

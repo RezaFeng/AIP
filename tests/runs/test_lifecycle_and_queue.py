@@ -15,15 +15,14 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from uuid import uuid4
 from app.core.enums.common import MessageRole
 from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunCallKind, RunEventType, RunRuntimeFailureReason, RunState
-from app.core.enums.workspace import WorkspaceCoordination
+from app.core.enums.orchestration import OrchestrationCoordination
 from app.db.session import check_mapped_schema
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import Base, shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, AgentRunMessage, AgentRunPublicHistory, RunInterrupt
-from app.models.session import AgentSession
-from app.models.workspace import WorkspaceDispatch, WorkspaceThread
+from app.models.orchestration import OrchestrationThread, OrchestrationTurn
 from app.services.runs.events import RunningEventDraft, append_running_events, append_text_delta, append_tool_event, replay_events
 from app.services.runs.hooks import (
     register_run_claim_guard,
@@ -55,9 +54,9 @@ from app.services.runs.lifecycle import (
 from app.services.runs.queries import load_run_calls
 from app.services.runs.streaming import ag_ui as ag_ui_module
 from app.services.runs.streaming.ag_ui import RunProjection, register_ag_ui_delivery_hook
-from app.services.sessions.submission import create_session_run
+from app.services.sessions.execution import create_session_run
 from app.services.worker.dispatcher import DatabaseRunQueue, find_next_run
-from app.services.workspace.hooks import register_workspace_run_hooks
+from app.services.orchestration.runtime import register_orchestration_plugins, set_max_parallel_subagents
 from tests.support.paths import REPO_ROOT
 
 
@@ -690,7 +689,7 @@ def test_database_run_queue_batch_order_affinity_and_policy(tmp_path: Path) -> N
                             owner_id=1,
                             thread_id="t7",
                             state=RunState.QUEUED,
-                            workspace_predecessor_id="run-2-queued",
+                            predecessor_run_id="run-2-queued",
                             create_time=base_time + timedelta(seconds=7),
                         ),
                     ],
@@ -859,60 +858,44 @@ def test_custom_run_hooks_intercept_lifecycle_and_dispatch(tmp_path: Path) -> No
     asyncio.run(exercise())
 
 
-def test_workspace_hooks_handle_slots_dispatch_and_cascade(tmp_path: Path) -> None:
-    """注册工作区钩子后，并发上限、调度筛选和串行失败级联行为保持完整。"""
-    register_workspace_run_hooks()
-    register_workspace_run_hooks()
+def test_orchestration_hooks_handle_slots_dispatch_and_cascade(tmp_path: Path) -> None:
+    """注册编排钩子后，并发上限、调度筛选和串行失败级联行为保持完整。"""
+    register_orchestration_plugins()
+    register_orchestration_plugins()
+    set_max_parallel_subagents(2)
 
     async def exercise() -> None:
-        engine, sessions = await _setup_db(tmp_path, "workspace_hooks.db")
+        engine, sessions = await _setup_db(tmp_path, "orchestration_hooks.db")
         try:
             thread_id = str(uuid4())
-            s1, s2, s3 = str(uuid4()), str(uuid4()), str(uuid4())
             t1, t2, t3 = str(uuid4()), str(uuid4()), str(uuid4())
             async with sessions.begin() as db:
-                db.add(WorkspaceThread(id=thread_id, owner_id=1, title="主对话", version=1))
+                db.add(OrchestrationThread(id=thread_id, owner_id=1, title="主对话", version=1))
                 db.add(
-                    WorkspaceDispatch(
+                    OrchestrationTurn(
                         thread_id=thread_id,
                         turn=1,
                         request_id=str(uuid4()),
                         fingerprint="fp",
                         mode="collaborate",
                         message="问题",
-                        coordination=WorkspaceCoordination.PENDING,
+                        coordination=OrchestrationCoordination.PENDING,
                     ),
                 )
-                for sid, ckpt_thread in ((s1, t1), (s2, t2), (s3, t3)):
-                    db.add(
-                        AgentSession(
-                            id=sid,
-                            workspace_thread_id=thread_id,
-                            workspace_turn=1,
-                            owner_id=1,
-                            agent_id=1,
-                            thread_id=ckpt_thread,
-                            title="成员",
-                            model_id=1,
-                        ),
-                    )
                 await db.flush()
                 common = dict(
                     model_id=1,
                     agent_id=1,
+                    orchestration_thread_id=thread_id,
+                    turn_seq=1,
                     agent_config_version=1,
                     agent_system_prompt="",
                     agent_temperature=0.1,
                     agent_max_output_tokens=None,
                 )
-                r1 = await create_run(db, 1, session_id=s1, input_text="t1", thread_id=t1, **common)
-                r2 = await create_run(db, 1, session_id=s2, input_text="t2", thread_id=t2, **common)
-                r3 = await create_run(db, 1, session_id=s3, input_text="t3", thread_id=t3, **common)
-                r1.workspace_step = 1
-                r2.workspace_step = 2
-                r3.workspace_step = 3
-                r2.workspace_predecessor_id = r1.id
-                r3.workspace_predecessor_id = r2.id
+                r1 = await create_run(db, 1, input_text="t1", thread_id=t1, step_index=1, **common)
+                r2 = await create_run(db, 1, input_text="t2", thread_id=t2, step_index=2, predecessor_run_id=r1.id, **common)
+                r3 = await create_run(db, 1, input_text="t3", thread_id=t3, step_index=3, predecessor_run_id=r2.id, **common)
 
             async with sessions.begin() as db:
                 claimed_1 = await claim_run(db, r1.id)
@@ -929,52 +912,48 @@ def test_workspace_hooks_handle_slots_dispatch_and_cascade(tmp_path: Path) -> No
                 by_id = {item.id: item for item in rows}
                 assert by_id[r1.id].state == RunState.FAILED
                 assert by_id[r2.id].state == RunState.CANCELLED
-                assert by_id[r2.id].failure_code == RunRuntimeFailureReason.WORKSPACE_DEPENDENCY_FAILED
+                assert by_id[r2.id].failure_code == RunRuntimeFailureReason.ORCHESTRATION_DEPENDENCY_FAILED
                 assert by_id[r3.id].state == RunState.CANCELLED
-                assert by_id[r3.id].failure_code == RunRuntimeFailureReason.WORKSPACE_DEPENDENCY_FAILED
+                assert by_id[r3.id].failure_code == RunRuntimeFailureReason.ORCHESTRATION_DEPENDENCY_FAILED
 
             assert await find_next_run(sessions, include_approved=False) is None
 
             thread_b = str(uuid4())
-            p_sessions = [(str(uuid4()), str(uuid4())) for _ in range(3)]
+            lead_id = str(uuid4())
             async with sessions.begin() as db:
-                db.add(WorkspaceThread(id=thread_b, owner_id=1, title="并发轮次", version=1))
+                db.add(OrchestrationThread(id=thread_b, owner_id=1, title="并发轮次", version=1))
                 db.add(
-                    WorkspaceDispatch(
+                    OrchestrationTurn(
                         thread_id=thread_b,
                         turn=1,
                         request_id=str(uuid4()),
                         fingerprint="fp-b",
                         mode="collaborate",
                         message="并发问题",
-                        coordination=WorkspaceCoordination.PENDING,
+                        lead_run_id=lead_id,
+                        coordination=OrchestrationCoordination.PENDING,
                     ),
                 )
-                for sid, ckpt_thread in p_sessions:
-                    db.add(
-                        AgentSession(
-                            id=sid,
-                            workspace_thread_id=thread_b,
-                            workspace_turn=1,
-                            owner_id=1,
-                            agent_id=1,
-                            thread_id=ckpt_thread,
-                            title="并发成员",
-                            model_id=1,
-                        ),
-                    )
                 await db.flush()
                 p_runs = [
-                    await create_run(db, 1, session_id=sid, input_text="task", thread_id=ckpt_thread, **common)
-                    for sid, ckpt_thread in p_sessions
+                    await create_run(
+                        db,
+                        1,
+                        input_text="task",
+                        thread_id=str(uuid4()),
+                        parent_run_id=lead_id,
+                        **{**common, "orchestration_thread_id": thread_b},
+                    )
+                    for _ in range(3)
                 ]
             async with sessions.begin() as db:
                 await claim_run(db, p_runs[0].id)
                 await claim_run(db, p_runs[1].id)
-                with pytest.raises(RunConflictError, match="工作区协作执行槽已满"):
+                with pytest.raises(RunConflictError, match="编排协作并发执行槽已满"):
                     await claim_run(db, p_runs[2].id)
             assert await find_next_run(sessions, include_approved=False) is None
         finally:
+            set_max_parallel_subagents(4)
             await engine.dispose()
 
     asyncio.run(exercise())

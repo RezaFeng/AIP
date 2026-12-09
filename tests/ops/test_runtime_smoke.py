@@ -95,7 +95,7 @@ def test_chat_request_logging_keeps_correlation_without_body(debug: bool) -> Non
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=test_app), base_url="http://test") as client:
             for index, path in enumerate((
                 "/api/v1/agents/1/ag-ui",
-                "/api/v1/workspace/threads/test/dispatch",
+                "/api/v1/orchestration/threads/test/dispatch",
             )):
                 request_id = f"chat-log-test-{index}"
                 response = await client.post(path, headers={"x-request-id": request_id}, json={"message": marker})

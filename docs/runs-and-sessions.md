@@ -11,11 +11,11 @@
 
 ### 会话内模型切换
 
-新会话继承 Agent 默认模型，之后独立维护当前模型（实现见 [app/services/sessions/model_policy.py](../app/services/sessions/model_policy.py)）。同一会话切换模型或供应商时继续复用单一 `thread_id` 检查点磁带，请求模型前由 `sanitize_messages_for_model`（[app/services/harness/context.py](../app/services/harness/context.py)）剥离供应商私有推理块与元数据；存在活动 Run 时禁止切换模型。
+新会话继承 Agent 默认模型，之后独立维护当前模型（实现见 [app/services/sessions/service.py](../app/services/sessions/service.py) 与 [app/services/providers/model_availability.py](../app/services/providers/model_availability.py)）。同一会话切换模型或供应商时继续复用单一 `thread_id` 检查点磁带，请求模型前由 `sanitize_messages_for_model`（[app/services/harness/context.py](../app/services/harness/context.py)）剥离供应商私有推理块与元数据；存在活动 Run 时禁止切换模型。
 
 ### 从历史回复创建会话分支
 
-允许从已保存的合规历史助手回复创建独立新会话分支（实现见 [app/services/sessions/branches.py](../app/services/sessions/branches.py)）。建分支时经 `seed_branch_checkpoint` 将截断后的父磁带预灌注至新线程，并隔离后续消息、产物与沙箱工作区；非所有者或未授权 Agent 无法分支。
+允许从任意带终态检查点的已完成回复创建独立新会话分支（实现见 [app/services/sessions/service.py](../app/services/sessions/service.py) 与 [app/services/harness/graph.py](../app/services/harness/graph.py)）。建分支时经 `fork_checkpoint_state` 完整克隆消息、摘要、技能激活态与延迟工具选择至新线程，并隔离后续消息、产物与沙箱工作区；非所有者或未授权 Agent 无法分支。
 
 ### 对话产物内容预览
 

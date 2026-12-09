@@ -13,7 +13,6 @@ from pathlib import Path
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import create_async_engine
 from uuid import uuid4
-from app.api.v1 import ag_ui as ag_ui_endpoint
 from app.core.enums.run import InterruptKind, InterruptState, RunEventType, RunState
 from app.db.session import check_mapped_schema
 from app.models.provider import ModelCatalog
@@ -33,10 +32,12 @@ from tests.support.paths import REPO_ROOT
 
 
 def _fast_stream(monkeypatch) -> None:
+    import app.services.sessions.protocol as session_protocol
+
     async def stream(*args, **kwargs):
         return Response(media_type="text/event-stream")
 
-    monkeypatch.setattr(ag_ui_endpoint, "build_run_stream", stream)
+    monkeypatch.setattr(session_protocol, "build_run_stream", stream)
 
 
 class RecordingResumeModel(ScriptedChatModel):
@@ -490,9 +491,9 @@ def test_ask_user_stop_and_workspace_interrupt_endpoint(tmp_path: Path, monkeypa
                 assert cancelled_run.failure_code == "interrupt_cancelled"
 
             tid = str(uuid4())
-            assert (await client.post("/api/v1/workspace/threads", headers=headers, json={"id": tid})).status_code == 201
+            assert (await client.post("/api/v1/orchestration/threads", headers=headers, json={"id": tid})).status_code == 201
             dispatch = await client.post(
-                f"/api/v1/workspace/threads/{tid}/dispatch",
+                f"/api/v1/orchestration/threads/{tid}/dispatch",
                 headers=headers,
                 json={
                     "mode": "manual",
@@ -503,7 +504,7 @@ def test_ask_user_stop_and_workspace_interrupt_endpoint(tmp_path: Path, monkeypa
                 },
             )
             assert dispatch.status_code == 201, dispatch.text
-            ws_run_id = (await client.get(f"/api/v1/workspace/threads/{tid}", headers=headers)).json()["data"]["turns"][0]["run_id"]
+            ws_run_id = (await client.get(f"/api/v1/orchestration/threads/{tid}", headers=headers)).json()["data"]["turns"][0]["run_id"]
             ws_paused = await execute_text_run(
                 sessions,
                 ws_run_id,
@@ -530,7 +531,7 @@ def test_ask_user_stop_and_workspace_interrupt_endpoint(tmp_path: Path, monkeypa
             assert ws_paused.state == RunState.INTERRUPTED
             ws_interrupt = (await client.get(f"/api/v1/runs/{ws_run_id}/interrupt", headers=headers)).json()["data"]
             ans_resp = await client.post(
-                f"/api/v1/workspace/threads/{tid}/runs/{ws_run_id}/interrupt",
+                f"/api/v1/orchestration/threads/{tid}/runs/{ws_run_id}/interrupt",
                 headers=headers,
                 json={
                     "interrupt_id": ws_interrupt["id"],

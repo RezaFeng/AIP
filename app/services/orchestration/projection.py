@@ -83,6 +83,7 @@ async def _compute_lightweight_cursor(
     accessible_agents: set[int],
 ) -> str:
     run_sig: list[tuple] = []
+    turn_sig: list[tuple] = []
     if page_turns:
         rows = (
             await db.execute(
@@ -96,6 +97,28 @@ async def _compute_lightweight_cursor(
             )
         ).all()
         run_sig = [tuple(row) for row in rows]
+        turn_rows = (
+            await db.execute(
+                select(OrchestrationTurn.turn, OrchestrationTurn.coordination, OrchestrationTurn.summary.is_not(None))
+                .where(OrchestrationTurn.thread_id == thread.id, OrchestrationTurn.turn.in_(page_turns))
+                .order_by(OrchestrationTurn.turn)
+            )
+        ).all()
+        turn_sig = [tuple(row) for row in turn_rows]
+    agent_sig = (
+        [
+            tuple(row)
+            for row in (
+                await db.execute(
+                    select(AgentConfig.id, AgentConfig.name, AgentConfig.version)
+                    .where(AgentConfig.id.in_(accessible_agents))
+                    .order_by(AgentConfig.id)
+                )
+            ).all()
+        ]
+        if accessible_agents
+        else []
+    )
     payload = {
         "v": thread.version,
         "t": thread.turn_seq,
@@ -105,7 +128,8 @@ async def _compute_lightweight_cursor(
         "b": before_turn,
         "n": next_before,
         "p": page_turns,
-        "ag": sorted(accessible_agents),
+        "ag": agent_sig,
+        "tn": turn_sig,
         "r": run_sig,
     }
     return sha256(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()

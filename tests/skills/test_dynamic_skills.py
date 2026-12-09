@@ -127,14 +127,14 @@ async def _setup_base_entities(
 def test_remove_16_limit_search_and_temp_mount_apis(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """支持绑定 18 个 Skill，GET /skills?q=&limit= 多词检索，并在 AG-UI 临时挂载不污染 Agent 配置。"""
     from fastapi.responses import Response
-    import app.services.sessions.submission as session_submission
+    import app.services.sessions.protocol as session_protocol
 
     settings = _isolated_settings(tmp_path, monkeypatch)
 
     async def _noop_stream(*_args, **_kwargs) -> Response:
         return Response(b"", status_code=200, media_type="text/event-stream")
 
-    monkeypatch.setattr(session_submission, "build_run_stream", _noop_stream)
+    monkeypatch.setattr(session_protocol, "build_run_stream", _noop_stream)
 
     async def exercise() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'dynamic-api.db'}")
@@ -264,12 +264,12 @@ def test_workspace_dispatch_fallback_supports_temp_skill_ids(tmp_path: Path, mon
                 login = await client.post("/api/v1/auth/login", json={"identifier": "dyn-owner", "password": "StrongPassword123"})
                 headers = {"Authorization": f"Bearer {login.json()['data']['access_token']}"}
                 ws_thread_id = str(uuid4())
-                thread_resp = await client.post("/api/v1/workspace/threads", headers=headers, json={"id": ws_thread_id})
+                thread_resp = await client.post("/api/v1/orchestration/threads", headers=headers, json={"id": ws_thread_id})
                 assert thread_resp.status_code == 201, thread_resp.text
                 thread_id = thread_resp.json()["data"]["id"]
 
                 dispatch_resp = await client.post(
-                    f"/api/v1/workspace/threads/{thread_id}/dispatch",
+                    f"/api/v1/orchestration/threads/{thread_id}/dispatch",
                     headers=headers,
                     json={
                         "mode": "auto",

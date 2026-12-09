@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """验证思考流回放、展示权限、调用失败原因脱敏与会话总计指标。"""
 
-import app.services.sessions.lifecycle as session_lifecycle
+import app.services.sessions.service as session_lifecycle
 import asyncio
 import httpx
 import json
@@ -25,7 +25,7 @@ from app.services.runs.events import append_reasoning_delta, append_text_delta, 
 from app.services.runs.lifecycle import RunConflictError, claim_run, complete_run, create_run
 from app.services.runs.queries import load_run_calls, load_run_presentation
 from app.services.sandbox.script_runner import SandboxConfigurationError
-from app.services.sessions.lifecycle import load_session_metrics
+from app.services.sessions.service import load_session_metrics
 from app.services.tools.call_runner import ToolExecutionTimeoutError, execute_governed_tool_call
 from app.services.tools.execution import RemoteToolError, ToolArgumentsError, ToolExecutionError, tool_exception_failure, tool_result_failure
 from app.services.tools.registry import ToolSpec
@@ -552,6 +552,7 @@ def test_entire_session_metrics_include_all_rounds(tmp_path: Path, monkeypatch) 
                     run.state = RunState.COMPLETED if index < 105 else [RunState.FAILED, RunState.CANCELLED, RunState.RUNNING, RunState.FAILED][index - 105]
                     if index < 107:
                         duration = 2 if index < 105 else 3 if index == 105 else 4
+                        run.finished_at = run.create_time + timedelta(seconds=duration)
                         db.add(
                             AgentRunEvent(
                                 run_id=run.id,
@@ -596,6 +597,7 @@ def test_entire_session_metrics_include_all_rounds(tmp_path: Path, monkeypatch) 
             async with sessions.begin() as db:
                 active = await db.get(AgentRun, active_id)
                 active.state = RunState.COMPLETED
+                active.finished_at = now.replace(tzinfo=None) + timedelta(seconds=1)
                 active.reported_total_tokens = 7
                 db.add(
                     AgentRunEvent(

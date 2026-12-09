@@ -9,18 +9,17 @@ from sqlalchemy import delete, select
 from uuid import uuid4
 from app.core.enums.common import MessageRole
 from app.core.enums.run import RunState
-from app.core.security import make_stream_ticket, make_workspace_stream_ticket
+from app.core.security import make_orchestration_stream_ticket, make_stream_ticket
 from app.models.agent import AgentConfig, AgentShare
 from app.models.auth import Admin, AuthSession
 from app.models.base import shanghai_now
+from app.models.orchestration import OrchestrationEvent, OrchestrationThread, OrchestrationTurn
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, AgentRunMessage
-from app.models.session import AgentSession
-from app.models.workspace import WorkspaceDispatch, WorkspaceThread, WorkspaceThreadEvent
+from app.services.orchestration.lineage import READ_DELIVERY_TOOL, build_handoff_documents
+from app.services.orchestration.supervisor import DELEGATE_TO_AGENT_TOOL
 from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.worker.dispatcher import dispatch_next_run
-from app.services.workspace.handoff import workspace_handoff_documents
-from app.services.workspace.orchestrator import DELEGATE_TO_AGENT_TOOL
 from tests.support.ag_ui import environment
 from tests.support.models import ScriptedChatModel
 
@@ -59,7 +58,7 @@ def parse_sse_blocks(text: str) -> list[dict]:
 
 async def create_thread(client, headers) -> tuple[str, str]:
     thread_id = str(uuid4())
-    url = "/api/v1/workspace/threads"
+    url = "/api/v1/orchestration/threads"
     response = await client.post(url, headers=headers, json={"id": thread_id})
     assert response.status_code == 201, response.text
     return f"{url}/{thread_id}", thread_id
@@ -89,7 +88,7 @@ def test_workspace_stream_ticket_isolation_and_idle_close(tmp_path):
                 assert auth_session is not None
                 admin = await db.get(Admin, 1)
                 wrong_run_ticket = make_stream_ticket(admin, auth_session.id, "some-run-id")
-                ws_ticket = make_workspace_stream_ticket(admin, auth_session.id, thread_id)
+                ws_ticket = make_orchestration_stream_ticket(admin, auth_session.id, thread_id)
 
             rejected_wrong_type = await client.get(
                 url + "/stream",
@@ -109,7 +108,7 @@ def test_workspace_stream_ticket_isolation_and_idle_close(tmp_path):
             )
             assert idle_stream.status_code == 200
             events = parse_sse_blocks(idle_stream.text)
-            assert events[-1]["event"] == "workspace.idle"
+            assert events[-1]["event"] == "orchestration.idle"
             assert events[-1]["data"]["event_seq"] == 0
 
             snap = (await client.get(url, headers=headers)).json()["data"]
@@ -178,16 +177,17 @@ def test_workspace_stream_multiplexes_lead_and_delegated_runs_by_cursor(tmp_path
             run2_id = next(t["run_id"] for t in snap["turns"] if t["agent_id"] == 2)
 
             async with sessions() as db:
-                thread = await db.get(WorkspaceThread, thread_id)
-                assert thread is not None and thread.event_seq >= 4
+                thread = await db.get(OrchestrationThread, thread_id)
+                assert thread is not None
                 stored_events = list(
                     await db.scalars(
-                        select(WorkspaceThreadEvent)
-                        .where(WorkspaceThreadEvent.thread_id == thread_id)
-                        .order_by(WorkspaceThreadEvent.sequence),
+                        select(OrchestrationEvent)
+                        .where(OrchestrationEvent.thread_id == thread_id)
+                        .order_by(OrchestrationEvent.id),
                     ),
                 )
-                assert [ev.sequence for ev in stored_events] == list(range(1, len(stored_events) + 1))
+                assert len(stored_events) >= 4
+                assert [ev.id for ev in stored_events] == sorted(ev.id for ev in stored_events)
                 types = [ev.event_type for ev in stored_events]
                 assert "turn_created" in types
                 assert "turn_dispatched" in types
@@ -202,9 +202,9 @@ def test_workspace_stream_multiplexes_lead_and_delegated_runs_by_cursor(tmp_path
             full_resp = await client.get(url + "/stream", headers=headers)
             assert full_resp.status_code == 200
             events = parse_sse_blocks(full_resp.text)
-            ws_events = [ev for ev in events if ev["event"] == "workspace.event"]
-            run_frames = [ev for ev in events if ev["event"] == "workspace.run_frame"]
-            assert [ev["data"]["sequence"] for ev in ws_events] == list(range(1, len(ws_events) + 1))
+            ws_events = [ev for ev in events if ev["event"] == "orchestration.event"]
+            run_frames = [ev for ev in events if ev["event"] == "orchestration.run_frame"]
+            assert [ev["data"]["sequence"] for ev in ws_events] == [ev.id for ev in stored_events]
             assert {frame["data"]["run_id"] for frame in run_frames} == {lead_id, run1_id, run2_id}
             assert any(
                 frame["data"]["event"].get("type") == "TEXT_MESSAGE_CONTENT" and "销售 100" in frame["data"]["event"].get("delta", "")
@@ -216,7 +216,7 @@ def test_workspace_stream_multiplexes_lead_and_delegated_runs_by_cursor(tmp_path
                 for frame in run_frames
                 if frame["data"]["run_id"] == run2_id
             )
-            assert events[-1]["event"] == "workspace.idle"
+            assert events[-1]["event"] == "orchestration.idle"
 
             cut_ws_seq = ws_events[1]["data"]["sequence"]
             lead_max_seq = max(f["data"]["sequence"] for f in run_frames if f["data"]["run_id"] == lead_id)
@@ -229,11 +229,11 @@ def test_workspace_stream_multiplexes_lead_and_delegated_runs_by_cursor(tmp_path
             )
             assert resumed_resp.status_code == 200
             resumed_events = parse_sse_blocks(resumed_resp.text)
-            resumed_ws = [ev for ev in resumed_events if ev["event"] == "workspace.event"]
+            resumed_ws = [ev for ev in resumed_events if ev["event"] == "orchestration.event"]
             assert all(ev["data"]["sequence"] > cut_ws_seq for ev in resumed_ws)
-            resumed_frames = [ev for ev in resumed_events if ev["event"] == "workspace.run_frame"]
+            resumed_frames = [ev for ev in resumed_events if ev["event"] == "orchestration.run_frame"]
             assert all(f["data"]["run_id"] == run2_id and f["data"]["sequence"] > r2_cut_seq for f in resumed_frames)
-            assert resumed_events[-1]["event"] == "workspace.idle"
+            assert resumed_events[-1]["event"] == "orchestration.idle"
 
     asyncio.run(exercise())
 
@@ -278,8 +278,8 @@ def test_workspace_stream_revocation_hides_unshared_member_frames(tmp_path):
             )
             resolver = make_worker_tool_resolver(sessions)
             async with sessions() as db:
-                dispatch = await db.get(WorkspaceDispatch, (thread_id, 1))
-                lead_id = dispatch.fallback_run_id
+                dispatch = await db.get(OrchestrationTurn, (thread_id, 1))
+                lead_id = dispatch.lead_run_id
 
             paused = await dispatch_next_run(
                 sessions,
@@ -303,17 +303,17 @@ def test_workspace_stream_revocation_hides_unshared_member_frames(tmp_path):
             stream_resp = await client.get(url + "/stream", headers=headers)
             assert stream_resp.status_code == 200
             events = parse_sse_blocks(stream_resp.text)
-            ws_types = [ev["data"]["event_type"] for ev in events if ev["event"] == "workspace.event"]
+            ws_types = [ev["data"]["event_type"] for ev in events if ev["event"] == "orchestration.event"]
             assert "turn_dispatched" in ws_types
             assert "turn_cancelled" in ws_types
             assert "thread_updated" in ws_types
             revoked_frames = [
                 ev
                 for ev in events
-                if ev["event"] == "workspace.run_frame" and ev["data"]["run_id"] == shared_run_id
+                if ev["event"] == "orchestration.run_frame" and ev["data"]["run_id"] == shared_run_id
             ]
             assert revoked_frames == []
-            assert events[-1]["event"] == "workspace.idle"
+            assert events[-1]["event"] == "orchestration.idle"
 
     asyncio.run(exercise())
 
@@ -324,42 +324,30 @@ async def _seed_chain(sessions, *, text_len: int, context_window: int | None) ->
     """创建包含两步前序与目标运行的顺序协作链，并返回 (target_run_id, step1_id, step2_id, foreign_id)。"""
     thread_id = str(uuid4())
     r1, r2, r3, foreign_run = str(uuid4()), str(uuid4()), str(uuid4()), str(uuid4())
-    s1, s2, s3, s_foreign = str(uuid4()), str(uuid4()), str(uuid4()), str(uuid4())
     async with sessions.begin() as db:
         model = await db.get(ModelCatalog, 1)
         model.context_window = context_window
         db.add(AgentConfig(id=2, owner_id=2, name="外部分析", default_model_id=1, system_prompt=""))
         db.add(AgentShare(agent_id=2, user_id=1))
-        for sid, rid, aid, step, pred, srcs, content in (
-            (s1, r1, 1, 1, None, None, "A" * 500 + "\n\n第一句结论。" + ("中间详述内容。" * text_len) + "\n\n最终结论段S1。"),
-            (s2, r2, 2, 2, r1, None, "B" * 500 + "\n\n第二句结论。" + ("二步详述内容。" * text_len) + "\n\n最终结论段S2。"),
-            (s3, r3, 1, 3, r2, [r1], None),
-            (s_foreign, foreign_run, 2, None, None, None, "未授权或无关交付"),
+        for rid, aid, step, pred, srcs, content in (
+            (r1, 1, 1, None, None, "A" * 500 + "\n\n第一句结论。" + ("中间详述内容。" * text_len) + "\n\n最终结论段S1。"),
+            (r2, 2, 2, r1, None, "B" * 500 + "\n\n第二句结论。" + ("二步详述内容。" * text_len) + "\n\n最终结论段S2。"),
+            (r3, 1, 3, r2, [r1], None),
+            (foreign_run, 2, None, None, None, "未授权或无关交付"),
         ):
-            db.add(
-                AgentSession(
-                    id=sid,
-                    owner_id=1,
-                    agent_id=aid,
-                    workspace_thread_id=thread_id if rid != foreign_run else str(uuid4()),
-                    workspace_turn=1,
-                    thread_id=str(uuid4()),
-                    title=f"步骤-{step}",
-                    model_id=1,
-                ),
-            )
             db.add(
                 AgentRun(
                     id=rid,
                     owner_id=1,
                     agent_id=aid,
-                    session_id=sid,
+                    orchestration_thread_id=thread_id if rid != foreign_run else str(uuid4()),
+                    turn_seq=1,
                     thread_id=str(uuid4()),
                     model_id=1,
                     state=RunState.COMPLETED if content is not None else RunState.RUNNING,
-                    workspace_step=step,
-                    workspace_predecessor_id=pred,
-                    workspace_source_ids=srcs,
+                    step_index=step,
+                    predecessor_run_id=pred,
+                    source_run_ids=srcs,
                 ),
             )
             if content is not None:
@@ -384,11 +372,11 @@ def test_handoff_budget_scales_with_model_window_and_matches_resume_path(tmp_pat
             r3, _r1, _r2, _ = await _seed_chain(sessions, text_len=800, context_window=128000)
             async with sessions() as db:
                 run = await db.get(AgentRun, r3)
-                docs_first = await workspace_handoff_documents(db, run)
+                docs_first = await build_handoff_documents(db, run)
             assert len(docs_first) == 2
-            assert all(not doc.truncated for doc in docs_first)
-            assert "最终结论段S1" in docs_first[0].content
-            assert "最终结论段S2" in docs_first[1].content
+            assert all(not doc["truncated"] for doc in docs_first)
+            assert "最终结论段S1" in docs_first[0]["content"]
+            assert "最终结论段S2" in docs_first[1]["content"]
 
         small_dir = tmp_path / "small"
         small_dir.mkdir(parents=True, exist_ok=True)
@@ -396,26 +384,26 @@ def test_handoff_budget_scales_with_model_window_and_matches_resume_path(tmp_pat
             r3, r1, r2, _ = await _seed_chain(sessions, text_len=800, context_window=8192)
             async with sessions() as db:
                 run = await db.get(AgentRun, r3)
-                docs_first = await workspace_handoff_documents(db, run)
+                docs_first = await build_handoff_documents(db, run)
             assert len(docs_first) == 2
-            assert any(doc.truncated for doc in docs_first)
-            assert docs_first[1].content.endswith("最终结论段S2。")
-            assert "read_workspace_delivery" in docs_first[0].content or "read_workspace_delivery" in docs_first[1].content
+            assert any(doc["truncated"] for doc in docs_first)
+            assert docs_first[1]["content"].endswith("最终结论段S2。")
+            assert READ_DELIVERY_TOOL in docs_first[0]["content"] or READ_DELIVERY_TOOL in docs_first[1]["content"]
 
             async with sessions.begin() as db:
                 resumed = await db.get(AgentRun, r3)
-                resumed.workspace_predecessor_id = None
-                resumed.workspace_source_ids = [r1, r2]
+                resumed.predecessor_run_id = None
+                resumed.source_run_ids = [r1, r2]
                 await db.flush()
-                docs_resumed = await workspace_handoff_documents(db, resumed)
-            assert [doc.content for doc in docs_resumed] == [doc.content for doc in docs_first]
-            assert [doc.truncated for doc in docs_resumed] == [doc.truncated for doc in docs_first]
+                docs_resumed = await build_handoff_documents(db, resumed)
+            assert [doc["content"] for doc in docs_resumed] == [doc["content"] for doc in docs_first]
+            assert [doc["truncated"] for doc in docs_resumed] == [doc["truncated"] for doc in docs_first]
 
     asyncio.run(exercise())
 
 
-def test_read_workspace_delivery_tool_paginates_and_enforces_scope_and_acl(tmp_path) -> None:
-    """内置 read_workspace_delivery 支持按偏移分页读取完整交付并拒绝未授权或越界 run_id。"""
+def test_read_delivery_tool_paginates_and_enforces_scope_and_acl(tmp_path) -> None:
+    """内置 read_delivery 支持按偏移分页读取完整交付并拒绝未授权或越界 run_id。"""
 
     async def exercise() -> None:
         async with environment(tmp_path) as (sessions, _client, _headers):
@@ -433,8 +421,8 @@ def test_read_workspace_delivery_tool_paginates_and_enforces_scope_and_acl(tmp_p
                 run = await db.get(AgentRun, r3)
                 resolved = await resolver(db, run)
             by_name = {tool.name: tool for tool in resolved.tools}
-            assert "read_workspace_delivery" in by_name
-            reader = by_name["read_workspace_delivery"]
+            assert READ_DELIVERY_TOOL in by_name
+            reader = by_name[READ_DELIVERY_TOOL]
 
             first_chunk = json.loads(await reader.ainvoke({"run_id": r1, "offset": 0, "limit": 2000}))
             assert first_chunk["run_id"] == r1
