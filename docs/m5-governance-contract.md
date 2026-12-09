@@ -6,47 +6,35 @@
 
 Tool 定义仍以不可变版本关联 Agent/Run，代码、Schema、依赖、连接和凭据不会被后续编辑静默替换。启停、私有化、删除、凭据撤销和共享授权是调用时持续复核的规则；快照不能绕过撤权。
 
-新建 MCP Tool 复用共享连接，凭据通过 `PUT /api/v1/mcp-connections/{id}` 管理；更新提交完整配置及 `expected_version`。Tool 固定发布时的连接配置和版本，连接普通更新不修改旧快照。
+MCP 连接与工具目录由 `McpConnection` / `McpConnectionTool`（[mcp.py](../app/models/mcp.py)）统一管理，凭据通过 `PUT /api/v1/mcp-connections/{id}`（[connections.py](../app/services/mcp/connections.py)）更新并提交 `expected_version`。运行期实时读取最新连接配置与 `McpConnectionTool` 启用/副作用状态，策略与撤权逻辑见 [policy.py](../app/services/mcp/policy.py) 与 [bindings.py](../app/services/mcp/bindings.py)。
 
-| 连接操作 | API 规则 | 旧快照与运行中的行为 |
+| 连接操作 | API 规则 | 活动运行行为 |
 | --- | --- | --- |
 | 保留凭据 | 同鉴权方式下省略或留空 `bearer_token` / `api_key`；省略 `sensitive_headers` | 保留对应凭据。 |
-| 替换/轮换 | 按鉴权方式提供非空 `bearer_token` / `api_key`；`sensitive_headers` 按键合并、值为 `null` 删除 | 凭据实际变化时撤销历史凭据版本并取消相关活动运行；采用新凭据需重新发布 Tool 并更新 Agent 关联。 |
-| 变更鉴权或租户范围 | 修改 `auth_type`、`api_key_header` 或普通 `headers`；`headers` 省略保留、空对象清空 | 配置实际变化时限制旧配置快照并取消相关活动运行；普通连接更新不授予旧 Tool 使用新鉴权范围的权限。 |
-| 清除凭据 | `clear_credentials=true`，与新凭据互斥 | 清除凭据并撤销历史版本；后续发布和调用按当前授权重新验证。 |
-| 停用或删除 | PUT `enabled=false` 或 DELETE 连接 | 阻断旧快照的新调用并请求取消相关活动运行，保留历史审计。 |
-| 关闭凭据共享 | PUT `share_credentials=false` | 其他用户使用该连接凭据的旧快照失效，相关活动运行请求取消。 |
+| 替换/轮换 | 按鉴权方式提供非空 `bearer_token` / `api_key`；`sensitive_headers` 按键合并、值为 `null` 删除 | 凭据实际变化时取消相关活动运行。 |
+| 变更鉴权或租户范围 | 修改 `auth_type`、`api_key_header` 或普通 `headers`；`headers` 省略保留、空对象清空 | 配置实际变化时取消相关活动运行。 |
+| 清除凭据 | `clear_credentials=true`，与新凭据互斥 | 清除凭据并取消相关活动运行。 |
+| 停用、删除或目录收紧 | PUT `enabled=false`、DELETE 连接或 `/sync` 停用/将工具收紧为写操作 | 阻断实时调用并取消受影响的活动运行，保留历史审计。 |
+| 关闭凭据共享或收紧共享范围 | PUT `share_credentials=false` 或更新/撤销 `McpConnectionShare` | 被共享用户受影响的活动运行立即取消。 |
 
 HTTP 支持 `none/bearer/api_key`，主密钥与敏感 Headers 仅写入，响应只返回配置状态及 Header 名称。完整字段与请求头限制见 [HTTP 鉴权与 Headers](tools.md#http-鉴权与-headers)。
 
-直接保存 URL 的旧 HTTP Tool 继续使用 `mcp_bearer_token`、`clear_mcp_credentials` 维护凭据；绑定共享连接后在连接管理中操作。`POST /api/v1/tools/{id}/credentials/revoke` 仍可撤销指定 MCP Tool 的历史凭据并禁用该 Tool，其作用范围不替代共享连接的整体撤权。
+排队与待审批运行直接结束；运行中任务进入 `cancel_requested`，正式 worker 监视取消并停止模型/工具。已经发出的上游操作无法撤回，外部结果不明时须核对，不能以本地取消成功证明远端无副作用。响应、事件和日志不回传明文密钥。
 
-排队与待审批运行直接结束；运行中任务进入 `cancel_requested`，正式 worker 监视取消并停止模型/工具。已经发出的上游操作无法撤回，外部结果不明时须核对，不能以本地取消成功证明远端无副作用。密文保留在旧版本用于历史核对，响应、事件和日志不回传明文密钥。
+## MCP 发现与结果预算
 
-## MCP 接收与发现预算
+以下预算适用于远端 Streamable HTTP 连接（实现见 [client.py](../app/services/mcp/client.py) 与 [tool_source.py](../app/services/mcp/tool_source.py)）：
 
-以下网络预算适用于远端 Streamable HTTP 连接，与发现数量、调用结果及权限治理协同生效。
-
-- 每条连接包含初始化、发现、调用和 SSE 的累计接收预算，默认 1 MiB；在字节交给 SDK 前执行。超限或非法声明长度关闭原始响应。
-- 请求使用 `Accept-Encoding: identity`，拒绝上游压缩编码，避免解压绕过预算；支持 HTTP/HTTPS、公网、内网、回环及保留地址与自定义端口；按本次 DNS 解析结果固定目标 IP、原协议和端口，HTTPS 保留 TLS 原域名，拒绝全部重定向。
-- 发现覆盖分页，默认最多 128 个工具、总结果 256 KiB；单项名称 128 B、描述 4 KiB、Schema 16 KiB。重复名称、循环游标和过多空页均拒绝。
-- 发现总时限 15 秒；正式调用由 Agent 单次工具时限、`MCP_CALL_TIMEOUT_SECONDS` 与连接时限共同约束；对话不设置整轮总倒计时。调用结果按独立的解析/留存与预览预算处理；超过预览预算的完整成功响应可保存为私有快照并分段读取，详见[大结果交付](tools.md#mcp-大结果预览保存与分段读取)。
+- 传输采用标准 `httpx.AsyncClient` 与官方 `streamable_http_client`，支持公网与企业内网 HTTP/HTTPS 服务，不在传输层硬截断字节流，由业务层按解码结果预算统一落盘交付。
+- 发现覆盖分页，默认最多 `MCP_DISCOVERY_MAX_TOOLS=128` 个工具、总结果 `MCP_DISCOVERY_MAX_BYTES=262144`（256 KiB）；重复名称、循环游标和过多空页均拒绝。
+- 发现总时限 `MCP_DISCOVERY_TIMEOUT_SECONDS=15` 秒；正式调用由 `min(Agent.tool_timeout_seconds, MCP_CALL_TIMEOUT_SECONDS)` 约束；对话不设置整轮总倒计时。超过 `MCP_RESULT_PREVIEW_BYTES`（默认 32 KiB）的完整成功响应自动保存为私有 `.json` 快照并交付预览与 `read_tool_result` 引用（上限 `MCP_RESULT_MAX_BYTES=8 MiB`），详见[大结果交付](tools.md#mcp-大结果预览保存与分段读取)。
 
 ## 外部写入恢复
 
-执行许可与恢复能力分别判断。普通写操作可采用 `recovery_policy=manual`，获得本次使用授权、满足有效审批策略后执行一次，不要求远端提供不存在的幂等字段。没有远端只读声明表示缺少证据，按可能写入治理；所有者可在私有工具中附理由确认只读，保存版本绑定证据，相关执行定义变化后重新确认。显式非只读提示不能人工降级，共享使用者不自动信任人工或历史只读声明。
+MCP 审批由连接默认（`writes`/`always`/`never`）、Agent 绑定覆盖、调用方 `require_mcp_approval`、共享写工具约束与部署 `MCP_FORCE_APPROVAL` 共同确定（实现见 [policy.py](../app/services/mcp/policy.py)）。远端未声明 `readOnlyHint: true` 的工具一律按 `write` 治理；共享连接中的写工具始终要求审批，读取工具按基础策略放行。
 
-MCP 审批由连接默认、工具覆盖、使用者收紧和部署限制共同确定，默认 `writes` 审批写入和未知操作；所有者可显式选择 `never`，允许普通非幂等写执行一次，部署、Run 和共享使用的强制约束继续优先。`always` 对已验收幂等写同样生效。模式、快照和兼容布尔字段见 [MCP 审批、声明与可调用状态](tools.md#mcp-审批声明与可调用状态)。
-
-声明幂等恢复时保留逐版本验收：
-
-1. 版本声明 `effect=write`、`recovery_policy=idempotent` 和顶层字符串 `idempotency_key_field`，字段须存在于远端 Schema。
-2. 管理员验证重复提交的副作用及响应丢失后的核对方式，通过 `/tools/{id}/write-contract/verify` 提交版本和证据引用；数据库保存引用摘要，审计记录验收动作。新版本重新验收，旧证据不自动继承。
-3. 模型工具 Schema 隐藏幂等键，平台使用正式调用 ID 注入；验收不替代业务授权，也不覆盖明确的审批要求。
-4. 成功保存 `completed`。平台可证明业务调用尚未发送的失败保存 `failed`；发送后超时、断线、取消或进程失联且结果不能确认时保存 `unknown`。结束 Run 遗留的 `running` 调用继续保守转为未知。
-5. 相同调用 ID 禁止再次发送；同一 Run、Tool 和相同参数已有未知记录时，也禁止自动换调用 ID 补做。平台不承诺远端恰好执行一次，取消不等于回滚。
-
-历史普通写定义仍保留，后续执行按有效审批策略判断；历史声明幂等但未验收的版本仍阻断。参数错误与只读工具错误的纠错能力保持既有边界，不能将未知写结果作为可重试参数错误反馈给模型。
+- 成功调用保存 `ToolInvocation.state=completed`；可证明业务调用尚未发送的失败（`ToolNotSentError`）保存 `failed`；发送后超时、断线、取消或结果不能确认的写操作保存 `unknown`。结束 Run 遗留的 `running` 调用继续保守转为 `unknown`。
+- 相同调用 ID 禁止再次发送；同一 Run、同一目标工具与相同紧凑 JSON `arguments_hash` 已有 `unknown` 记录时，禁止更换调用 ID 自动补做（见 [call_runner.py](../app/services/tools/call_runner.py)）。参数错误与远端 `isError=True` 确认失败均返回结构化脱敏诊断供模型自愈，不记为 `unknown`。
 
 ## 跨进程并发
 

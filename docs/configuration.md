@@ -25,10 +25,9 @@ API 与 worker 通过同一套环境配置读取附件容量和单次调用时�
 | `MCP_TOOL_SCHEMA_MODE` | `static` | `static` 全量绑定；`dynamic` 在 Run 固定授权集合内用 `tool_search` 搜索并按需绑定 MCP Schema。不是供应商原生功能开关；其他工具保持原方式，API/Worker 须配置一致。 |
 | `MCP_CONNECT_TIMEOUT_SECONDS` | `10` | MCP HTTP 建连、写入及连接池等待时限。 |
 | `MCP_DISCOVERY_TIMEOUT_SECONDS` | `15` | 页面发现 MCP 工具的一次完整操作，包含建连、握手及分页。 |
-| `MCP_CALL_TIMEOUT_SECONDS` | `120` | 一次正式 MCP 操作，包含建连、握手、工具结构复核及远端调用；各阶段共享本次时限。 |
-| `MCP_RESPONSE_MAX_BYTES` | 1048576（1 MiB），1 KiB–16 MiB。 | MCP SDK 解码前的传输接收硬上限，Run 复用连接累计；未完整接收的外部写响应仍可能为结果未知。 |
-| `MCP_RESULT_MAX_BYTES` | 8388608（8 MiB），1 KiB–10 MiB。 | 解码后响应 JSON 留存预算，与传输预算独立；已确认成功但留存超限不会自动重做操作。不是解析器内存硬配额。 |
-| `MCP_RESULT_PREVIEW_BYTES` | 8192（8 KiB），1–32 KiB。 | 模型预览正文预算；有界元数据另计。结果分页每页最多此值四分之一的 Unicode 字符，避免中文/emoji 放大字节。 |
+| `MCP_CALL_TIMEOUT_SECONDS` | `120` | 一次正式 MCP 操作，包含建连、握手及远端 `tools/call`；各阶段共享本次时限。 |
+| `MCP_RESULT_MAX_BYTES` | 8388608（8 MiB），1 KiB–10 MiB。 | 解码后响应 JSON 留存预算；已确认成功但留存超限不会自动重做操作。 |
+| `MCP_RESULT_PREVIEW_BYTES` | 32768（32 KiB），1–64 KiB。 | 模型预览正文预算；超过该阈值的成功响应自动落盘为私有 `.json` Artifact 并交付有界预览与 `read_tool_result` 引用。 |
 | `MCP_RESULT_MAX_PER_RUN` | 20，1–100。 | 每 Run 的 MCP 与脚本共用大结果留存数量，沿用原配置键。计入 Artifact 用户容量和数量配额，删除不返还本轮名额。 |
 | `SCRIPT_RESULT_MAX_BYTES` | 65536（64 KiB），1–256 KiB。 | 正式 Run 的脚本 JSON 序列化后留存上限，与 stdout/stderr 各自的 64 KiB 采集硬上限独立。 |
 | `SCRIPT_RESULT_PREVIEW_BYTES` | 8192（8 KiB），1–32 KiB。 | 正式 Run 的脚本模型可见预览正文预算，元数据另计。每个分页最多返回此值四分之一的 Unicode 字符。 |
@@ -50,7 +49,7 @@ API 与 worker 通过同一套环境配置读取附件容量和单次调用时�
 正式调用的有效时限按调用类型确定：
 
 - 模型：Agent/Run 保存的 `model_timeout_seconds` 为正整数时控制一次调用的整体等待；为空时不设置平台倒计时，Worker 不补默认值，历史摘要遵守相同规则。供应商 `timeout_seconds` 独立控制 SDK 请求；OpenAI、兼容服务、Ollama 和 Azure 的异步流式数据块等待也显式使用供应商请求时限，SSE 心跳不会延长它。留空不取消供应商、网关或模型服务自身的限制；设置了平台倒计时时，较短的限制可能先触发。
-- MCP：`min(Agent.tool_timeout_seconds, MCP_CALL_TIMEOUT_SECONDS)`；HTTP 建连另受 `MCP_CONNECT_TIMEOUT_SECONDS` 约束。初始化、结构复核和调用共享一次 MCP 预算，SDK 进度通知不延长它。工具发现使用单独的发现预算。
+- MCP：`min(Agent.tool_timeout_seconds, MCP_CALL_TIMEOUT_SECONDS)`；HTTP 建连另受 `MCP_CONNECT_TIMEOUT_SECONDS` 约束。初始化与调用共享一次 MCP 预算，SDK 进度通知不延长它。工具发现使用单独的发现预算。
 - 脚本：正式执行使用 `min(Agent.tool_timeout_seconds, SCRIPT_EXECUTION_TIMEOUT_SECONDS)`；页面试运行使用 `SCRIPT_TEST_TIMEOUT_SECONDS`。容器在超时或取消时清理；超时不会自动重放脚本或外部写入。
 - Skill：纯文档 Skill 按授权的 `read_file` 工具读取，没有独立的整个 Skill 倒计时；Skill 调用的模型、MCP 和脚本遵循各自的时限。
 
@@ -227,13 +226,11 @@ Agent 编辑页 → 运行设置提供“模型思考模式”：`auto`（跟随
 
 ## MCP 审批部署约束
 
-HTTP MCP 默认支持公网与内网服务（`MCP_ALLOW_PRIVATE_NETWORKS=True`、`MCP_ALLOWED_PRIVATE_CIDRS=[]`），便于内网 B 端开箱直接接入；如需收紧为公网多租户部署或仅放行指定内网段，可将 `MCP_ALLOW_PRIVATE_NETWORKS` 设为 `False` 或配置 `MCP_ALLOWED_PRIVATE_CIDRS`（例如 `["192.168.0.0/16","10.0.0.0/8"]`）。发现、执行及回收共用策略，固定连接到通过校验的解析地址；配置 CIDR 列表时仅放行命中网段的内网地址。链路本地、未指定、组播及保留地址始终受硬限制拦截。调整策略后请在 API 和 Worker 配置中保持一致。
+HTTP MCP 采用标准 `httpx.AsyncClient` 与官方 `streamable_http_client`（见 [client.py](../app/services/mcp/client.py)），原生支持公网及企业内网 HTTP/HTTPS 服务，入口在 [mcp_connection.py](../app/schemas/mcp_connection.py) 校验 URL 格式（拒绝非 HTTP(S) 协议、内嵌凭据、非法端口与控制字符）。
 
-`MCP_TRUSTED_READ_ENDPOINTS` 默认为空。管理员可登记完整 HTTPS MCP 端点，例如 `["https://tools.example.com/mcp"]`，允许使用者按基础策略采信该固定执行版本的远端只读声明。撤销信任并重启 API 和 Worker 后，旧免审快照无法继续调用受影响的工具，需要重新提交运行。
+`MCP_FORCE_APPROVAL=false` 为默认值。设为 `true` 后全部 MCP 调用均要求审批，连接和 Agent 绑定的 `never` 不能覆盖。API 与所有 Worker 使用一致配置，运行提交和实际调用前均核对有效策略；启用更严格部署要求后，旧免审批运行不能继续绕过，需重新提交。具体模式与可调用状态见 [policy.py](../app/services/mcp/policy.py) 与 [MCP 连接与工具同步](tools.md#mcp-连接与工具同步)。
 
-`MCP_FORCE_APPROVAL=false` 为默认值。设为 `true` 后全部 MCP 调用均要求审批，连接和工具的 `never` 不能覆盖。API 与所有 Worker 使用一致配置，运行提交和实际调用前均核对有效策略；启用更严格部署要求后，旧免审批运行不能继续绕过，需重新提交。普通写操作的审批按所有者配置决定；幂等契约只用于恢复，结果未知不自动重放。具体模式、兼容开关、只读确认和快照见 [MCP 工具说明](tools.md#mcp-审批声明与可调用状态)。
-
-MCP 会话拥有者每 2 秒巡检并将数据库资源心跳延长 30 秒。所有 Worker 必须共享业务数据库并保持部署 `SECRET_KEY` 一致，它还用于派生远端会话回收凭单的加密密钥；凭单中的 URL、认证和会话 ID 不对模型或公开 API 开放。回收失败按 60 秒节流，最长保留至会话累计截止后 24 小时，随后清除凭单并记录受控告警。失主、退出及服务端 DELETE 不可用时的边界见 [Run 内 MCP 会话](tools.md#run-内-mcp-会话与跨审批恢复)。
+Worker 在进程内按 Run 维护 `McpSessionPool`（[client.py](../app/services/mcp/client.py)），按 `MCP_SESSION_IDLE_SECONDS`、`MCP_SESSION_MAX_SECONDS`、`MCP_SESSION_MAX_PER_RUN` 与 `MCP_SESSION_MAX_PER_WORKER` 管理会话生命周期与配额，Run 结束或中断时调用 `close_run` 尽力发送 HTTP `DELETE` 释放远端会话，不维护跨 Worker 数据库会话租约表。
 
 MCP 结果保存到现有私有 Artifact 后端，期限使用 `ARTIFACT_RETENTION_DAYS`，同时计入 `ARTIFACT_OWNER_MAX_BYTES/FILES`；连接共享不共享结果。保存的是单次成功响应的完整脱敏范围，不是整个远端数据集。对象存储沿用现有 S3 配置与清理流程，不增加另一个公共桶。详见 [预算与大结果契约](tools.md#静态工具上下文预算)。
 

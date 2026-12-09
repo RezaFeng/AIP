@@ -246,9 +246,9 @@ Agent 固定执行版本，下一轮采用当前发布的审批覆盖，无需�
 
 ### MCP 连接与工具同步
 
-MCP 服务与脚本工具完全解耦，模型定义见 [mcp.py](../app/models/mcp.py)，接口见 [mcp_connections.py](../app/api/v1/mcp_connections.py)，同步、权限、审批与绑定逻辑分别位于 [sync.py](../app/services/mcp/sync.py)、[access.py](../app/services/mcp/access.py)、[policy.py](../app/services/mcp/policy.py)、[directory.py](../app/services/mcp/directory.py) 与 [agent_binding.py](../app/services/mcp/agent_binding.py)。
+MCP 服务与脚本工具完全解耦，模型定义见 [mcp.py](../app/models/mcp.py)（仅由 `app/services/mcp/` 内部访问），接口见薄路由 [mcp_connections.py](../app/api/v1/mcp_connections.py)，核心实现收敛为 5 个深度模块：[client.py](../app/services/mcp/client.py)（纯协议传输与 `McpSessionPool`）、[policy.py](../app/services/mcp/policy.py)（有效性、共享、审批策略与受影响 Run 取消）、[connections.py](../app/services/mcp/connections.py)（连接 CRUD、非阻塞 `/discover` 与 `/sync`、共享与目录）、[bindings.py](../app/services/mcp/bindings.py)（Agent 绑定、Run 快照、实时校验与工作区摘要）与 [tool_source.py](../app/services/mcp/tool_source.py)（`McpToolSource`、主流 `CallToolResult` 交付及向 `tools` 注册插件钩子）。
 
-- **连接与目录（`McpConnection` + `McpConnectionTool`）**：连接是地址、传输方式、鉴权、Headers、审批策略与启用状态的单一真相源。点击「同步工具」调用 `POST /api/v1/mcp-connections/{id}/sync`，一次性拉取远端 `tools/list` 并刷新 `yp_mcp_connection_tool` 目录缓存（新增、更新或停用下线项），无需逐个发布为 `UserTool` 或手动升级版本号。
+- **连接与目录（`McpConnection` + `McpConnectionTool`）**：连接是地址、传输方式、鉴权、Headers、审批策略与启用状态的单一真相源。点击「同步工具」调用 `POST /api/v1/mcp-connections/{id}/sync`，先释放数据库事务执行远端 `tools/list`，再乐观锁回写 `yp_mcp_connection_tool`（新增、更新或停用下线项）；若存在工具被停用或由只读收紧为写操作，自动取消受影响的活动 Run。
 - **审批策略**：连接 `approval_mode` 支持 `writes`（默认）、`always`、`never`；Agent 绑定可按连接覆盖为 `inherit`/`writes`/`always`/`never`。部署 `MCP_FORCE_APPROVAL=true`、单轮 `require_mcp_approval=true` 与共享写工具强制审批始终优先；策略收紧时取消受影响的活动 Run。
 - **连接管理接口**：
 
@@ -256,7 +256,7 @@ MCP 服务与脚本工具完全解耦，模型定义见 [mcp.py](../app/models/m
 | --- | --- |
 | `GET /api/v1/mcp-connections` | 查询自己的连接及已同步工具列表，不返回凭据。 |
 | `POST /api/v1/mcp-connections` | 创建 Streamable HTTP MCP 连接。 |
-| `PUT /api/v1/mcp-connections/{id}` | 提交完整配置及 `expected_version` 更新连接；同传输未提供新凭据时保留现值；停用或凭据变更立即取消相关活动运行。 |
+| `PUT /api/v1/mcp-connections/{id}` | 提交完整配置及 `expected_version` 更新连接；同传输未提供新凭据时保留现值；停用、策略收紧或凭据变更立即取消相关活动运行。 |
 | `DELETE /api/v1/mcp-connections/{id}` | 软删连接并取消相关活动运行。 |
 | `POST /api/v1/mcp-connections/{id}/discover` | 测试连接并返回远端发现结果。 |
 | `POST /api/v1/mcp-connections/{id}/sync` | 一键发现并同步更新该连接下的 `yp_mcp_connection_tool` 目录。 |
@@ -266,9 +266,9 @@ MCP 服务与脚本工具完全解耦，模型定义见 [mcp.py](../app/models/m
 
 审批中断查询与会话放行策略逻辑见 [interrupts.py](../app/services/runs/interrupts.py)、[approval.py](../app/services/tools/approval.py) 与 [agent_sessions.py](../app/api/v1/agent_sessions.py)，支持 `once` / `tool` / `all` 放行范围并通过 `GET/DELETE /api/v1/agents/{agent_id}/sessions/{session_id}/approval-policy` 查看与按版本撤销。
 
-#### 传输、安全与出站策略
+#### 传输与出站边界
 
-连接仅使用 SDK `streamable_http_client` 与显式管理的 `httpx.AsyncClient`（支持 HTTP/HTTPS 及自定义端口，固定解析 IP 并拒绝重定向，配置见 `MCP_ALLOW_PRIVATE_NETWORKS`、`MCP_ALLOWED_PRIVATE_CIDRS`）。每次连接响应按 `MCP_RESPONSE_MAX_BYTES` 限流；发现受 `MCP_DISCOVERY_MAX_TOOLS` / `MCP_DISCOVERY_MAX_BYTES` 约束。
+连接统一使用官方 SDK `streamable_http_client` 与共享 SSL 上下文的标准 `httpx.AsyncClient`（[client.py](../app/services/mcp/client.py)），支持公网及企业内网 HTTP/HTTPS 端点与自定义端口；URL 格式校验在入口 Schema [mcp_connection.py](../app/schemas/mcp_connection.py) 执行（拒绝非 HTTP(S) 协议、内嵌凭据、非法端口与控制字符）。发现受 `MCP_DISCOVERY_MAX_TOOLS` / `MCP_DISCOVERY_MAX_BYTES` 约束；运行期执行采用主流设计，直接发送 `tools/call`，不额外触发 `tools/list` 往返，并由 `_McpClientSession` 屏蔽 SDK 隐藏的 `list_tools` 补查。
 
 #### HTTP 鉴权与 Headers
 
@@ -298,44 +298,14 @@ HTTP 连接支持 `auth_type=none/bearer/api_key`；主密钥分别使用 `beare
 
 `clear_credentials=true` 不允许同时提供新秘密。可以先保存未配置主密钥的连接，实际发现和调用会明确要求补齐。
 
-自定义 Header 名不区分大小写，拒绝大小写重复、普通/敏感冲突、主密钥 Header 冲突及 HTTP/MCP 保留字段。禁止覆盖 `Host`、`Authorization`、`Content-Type`、`Accept`、压缩/长度/连接控制字段、Cookie、来源/代理字段，以及 `Mcp-*`、`Sec-*`、`Proxy-*`、`X-Forwarded-*` 等。自定义项合计最多 16 个，每项值最多 4096 字节且须为非空可打印 ASCII；主密钥最多 8192 字节，组装后的配置请求头总量不超过 16 KiB。固定目标 IP、来源与重定向检查继续生效。
-
-普通租户 Header 变化也会使旧配置失效，即使连接没有密钥。`config_revoked_through` 记录范围撤销，凭据轮换仍由 `credentials_revoked_through` 记录。撤销立即限制旧 Tool/Run，并取消受影响的活动运行；同步预览会列出待重新发布工具。仅修改显示名称不会改变技术标识。
-
-#### 同步发布与 Agent 版本升级
-
-在连接列表点击「同步差异」，检查新增、参数结构/远端声明/执行配置变化、远端移除和无变化。页面提供前后参数结构；人工只读工具的执行定义变化时需重新填写确认理由，或明确改按普通写发布。幂等恢复的新版本需重新验收，也可选择按普通写发布并遵循配置的审批方式。停用工具重新发布后保持停用状态，启用需由所有者另行确认。
-
-确认发布必须提交预览中的连接版本、`preview_hash`、稳定 `request_id` 与 `selections`。下例摘要仅示意，实际须原样使用预览返回值：
-
-```json
-{
-  "request_id": "sync-client-001",
-  "expected_version": 2,
-  "preview_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "selections": [
-    {"tool_id": 12, "remote_name": "search", "expected_version": 1, "action": "publish"},
-    {"tool_id": 13, "remote_name": "old_search", "expected_version": 1, "action": "disable"}
-  ]
-}
-```
-
-发布时重新发现；连接、远端定义或本地版本变化返回 409，须重新预览。逐项发布使用保存点，一个工具失败不撤销同批已成功项；回执与成功变更在同一事务提交。网络失败时用原 ID 和原内容重试，返回原逐项结果，不重复发布；修改选择或修复失败项后重新预览并使用新 ID。相同 ID 改变内容返回冲突，并发相同请求也不会重复创建版本。
-
-新增工具默认私有，显示名称默认由连接名与函数名组成，技术标识独立生成；同名远端函数在不同连接中有独立稳定映射。连接或工具改名不改写模型标识、Skill 引用、Agent 绑定及历史 Run。远端真正改名表现为旧函数移除、新函数新增，需要分别确认；不会改写旧函数身份。
-
-远端移除项确认后停用，历史版本及审计保留。旧 Run 的本地快照不能保证远端旧接口仍存在；调用时检测到移除或 Schema/声明不兼容会在业务发送前中止，并提示同步发布及确认 Agent 升级。
-
-工具发布后，在 Agent 详情点击「检查工具版本更新」，比较固定版本与目标已发布版本，核对参数结构、授权和审批状态，再选择确认升级。阻断项不能升级，需要审批的工具仍可选择。普通 Agent 编辑保留仍选中工具的固定版本；新增绑定采用当前版本。升级后的新 Run 使用新版，旧 Run 保留原版本且继续受当前撤权和收紧策略约束。共享 Agent 不自动授予私有工具或连接权限。
-
-连接更新保留历史 Tool 的固定版本与执行摘要。升级前备份并按[数据库迁移与测试](testing.md#数据库与测试)完成结构检查；存在 API Key、普通/敏感 Headers 或范围撤销记录时，迁移会阻止无法保留这些约束的回退。回退还会移除操作回执，不能继续依赖原请求 ID 的防重记录。数据库回退不能撤销远端副作用。
+自定义 Header 名不区分大小写，拒绝大小写重复、普通/敏感冲突、主密钥 Header 冲突及 HTTP/MCP 保留字段。禁止覆盖 `Host`、`Authorization`、`Content-Type`、`Accept`、压缩/长度/连接控制字段、Cookie、来源/代理字段，以及 `Mcp-*`、`Sec-*`、`Proxy-*`、`X-Forwarded-*` 等。自定义项合计最多 16 个，每项值最多 4096 字节且须为非空可打印 ASCII；主密钥最多 8192 字节，组装后的配置请求头总量不超过 16 KiB。
 
 ### Tool 治理与并发配额
 
-- 连接凭据轮换、清除与停用统一在 [mcp_connections.py](../app/api/v1/mcp_connections.py) 处理，并自动取消受影响的活动 Run。
+- 连接凭据轮换、清除与停用统一在 [connections.py](../app/services/mcp/connections.py) 处理，并自动取消受影响的活动 Run。
 - 重计算与外部网络工具调用（`CodeExecutionToolSource`、`ScriptToolSource`、`SkillScriptRunnerToolSource`、`McpToolSource`，含发现与试运行，`uses_execution_slot=True`）共用数据库名额：默认全局/用户/Run 为 16/4/2；轻量文件/元数据/结果/交付工具（`WorkspaceToolSource`、`SessionFileToolSource`、`ToolResultReaderSource`、`WorkspaceDeliveryToolSource` 等）声明 `uses_execution_slot=False`，跳过 `ToolExecutionGate` 锁竞争；脚本依赖准备按全局/用户 2/1 限制。工具满额直接返回 429 或 `tool_capacity_exceeded`，审批等待不占名额。
 - 资源巡检命令：`uv run python -m app.cli.reconcile_tool_resources`。
-- 配置及默认值见 `.env.example`（`MCP_RESPONSE_MAX_BYTES`、`MCP_DISCOVERY_MAX_TOOLS`、`MCP_DISCOVERY_MAX_BYTES`、`TOOL_CALL_*_LIMIT`、`TOOL_PREPARATION_*_LIMIT`、`TOOL_STORAGE_*`、`TOOL_RESOURCE_*`）。
+- 配置及默认值见 `.env.example`（`MCP_DISCOVERY_MAX_TOOLS`、`MCP_DISCOVERY_MAX_BYTES`、`MCP_RESULT_PREVIEW_BYTES`、`MCP_RESULT_MAX_BYTES`、`TOOL_CALL_*_LIMIT`、`TOOL_PREPARATION_*_LIMIT`、`TOOL_STORAGE_*`、`TOOL_RESOURCE_*`）。
 
 ### 按连接关联 Agent 与指定用户共享
 
@@ -360,7 +330,7 @@ Agent 通过 `mcp_connections` 直接绑定 `McpConnection`（存储于 `yp_agen
 - **默认全部工具（`selection_mode="all"`）**：新增连接绑定默认开放该连接已同步的全部工具，后续连接重新同步的新工具也会在下次 Run 自动可用。
 - **指定白名单（`selection_mode="selected"`）**：按 `allowed_tool_names` 限定该 Agent 允许调用的远端工具子集。
 - **共享授权（`yp_mcp_connection_share`）**：连接所有者通过 `GET/PUT/DELETE /api/v1/mcp-connections/{id}/shares/{user_id}` 授权其他用户访问连接摘要、指定 `selection_mode`（`all` 或 `selected` + `allowed_tool_names`）与 `allow_credentials`。被共享者的 Agent 实际可用工具始终取「共享授权范围 ∩ Agent 白名单」交集；授权收紧或撤销会立即取消受影响的活动运行。
-- **Run 快照（`yp_run_mcp_tool`）**：提交 Run 时由 [agent_binding.py](../app/services/mcp/agent_binding.py) 的 `snapshot_run_mcp_tools` 将当前生效的授权工具快照写入 `yp_run_mcp_tool`，模型调用名为 `mcp_{connection_id}_{remote_name}`，运行期仍实时校验 `McpConnection` 状态与共享授权。
+- **Run 快照（`yp_run_mcp_tool`）**：提交 Run 时由 [bindings.py](../app/services/mcp/bindings.py) 的 `snapshot_run_mcp_tools` 将当前生效的授权工具快照写入 `yp_run_mcp_tool`，模型调用名为 `mcp_{connection_id}_{remote_name}`，运行期仍实时校验 `McpConnection`、`McpConnectionTool` 状态与共享授权。
 
 ### 逐项审批与拒绝后继续
 
@@ -386,11 +356,11 @@ AG-UI `resume.payload` 的项目扩展：
 
 ### Run 内 MCP 会话与运行期执行
 
-常驻 Worker 为每个 Run 在进程内维护独立的轻量化客户端池，入口分别为 [sessions.py](../app/services/mcp/sessions.py)（`RunMcpSessions`）、[provider.py](../app/services/mcp/provider.py)（`McpToolProvider`）、[sdk_adapter.py](../app/services/mcp/sdk_adapter.py)（取消通知、目录缓存与 `notifications/tools/list_changed` 监听）、[tools.py](../app/services/mcp/tools.py)（传输限流、兼容性校验与错误回传）、[tool_source.py](../app/services/mcp/tool_source.py)（`McpToolSource`）以及 [assembly.py](../app/services/tools/assembly.py)（`WorkerToolResolver`）。
+常驻 Worker 为每个 Run 在进程内维护轻量会话池，入口分别为 [client.py](../app/services/mcp/client.py)（`McpSessionPool`、单次解密 `McpAuthMaterial`、无全局锁 `init_task` 合并与有状态会话 `serial_lock`）、[tool_source.py](../app/services/mcp/tool_source.py)（`McpToolSource` 与 `create_worker_mcp_tool_source`）以及 [assembly.py](../app/services/tools/assembly.py)（`WorkerToolResolver`）。
 
-运行期以实时的 `McpConnection` 作为连接配置与凭据的单一真相源；每次 HTTP 响应独立按 `MCP_RESPONSE_MAX_BYTES` 限流；结果脱敏在 [results.py](../app/services/mcp/results.py) 中仅针对连接凭据与敏感鉴权字段执行，普通文本不会被误清空。无状态 Streamable HTTP 连接支持同连接并发调用与断连透明重建；有状态连接（服务端协商 `Mcp-Session-Id` 或显式 `stateful=true`）在同一 Run 内串行复用。Run 结束或中断退出时由 [engine.py](../app/services/harness/engine.py) 统一调用 `close_run` 释放资源（HTTP 尽力发送 `DELETE`），不维护跨 Worker 的数据库 MCP 归属租约表。
+运行期以实时的 `McpConnection` 作为连接配置与凭据的单一真相源；结果脱敏由 [execution.py](../app/services/tools/execution.py) 的 `redact_sensitive_value` 统一执行，仅将解密后的主密钥与 `sensitive_headers` 纳入脱敏秘密集合，普通 `headers` 不会误伤正文。无状态 Streamable HTTP 连接支持同连接并发调用与断连透明重建；有状态连接（服务端协商 `Mcp-Session-Id` 或显式 `stateful=true`）在同一 Run 内串行复用。Run 结束或中断退出时由 [engine.py](../app/services/harness/engine.py) 经 `RunSessionCloseAware` 统一调用 `close_run` 释放资源（HTTP 尽力发送 `DELETE`）。
 
-远端工具返回 `isError=True` 时视为已确认的业务失败，经凭据脱敏与长度裁剪后通过 `MCPToolError`（[arguments.py](../app/services/tools/execution.py)）交回模型自我修正；写操作仅在请求发出后发生传输断开或超时等结果不明异常时记为 `result_unknown`，所有工具失败均输出脱敏的结构化服务端日志。
+远端工具返回 `isError=True` 时视为已确认的业务失败，经凭据脱敏与长度裁剪后通过 `RemoteToolError`（[execution.py](../app/services/tools/execution.py)）交回模型自我修正；成功响应按主流习惯解包交付：纯文本/资源返回干净正文，`structuredContent` 返回紧凑 JSON，`ImageContent` 在视觉模型下转为多模态 `image_url` 块（上限 2 MiB），非视觉模型返回简洁摘要。写操作仅在请求发出后发生传输断开或超时等结果不明异常时记为 `result_unknown`。
 
 <a id="静态工具上下文预算"></a>
 
@@ -408,13 +378,12 @@ Agent 的 Tool 关联不再按 16 个封顶；远端发现数量限制、Skill �
 
 ### 工具大结果预览、保存与分段读取
 
-MCP 结果使用以下三层预算。
+MCP 结果使用以下两层预算（实现见 [tool_source.py](../app/services/mcp/tool_source.py) 与 [tool_results.py](../app/services/tools/builtin/tool_results.py)）。
 
 | 层次 | 默认预算 | 超限处理 |
 | --- | --- | --- |
-| 传输接收 | `MCP_RESPONSE_MAX_BYTES=1048576` | SDK 解析前限制原始字节；复用连接累计，不因每次调用重置。响应未完整到达时没有成功证据，外部写仍按结果未知治理。 |
-| 解码后响应留存 | `MCP_RESULT_MAX_BYTES=8388608` | 对解码后的 JSON 序列化范围再设预算；它不替代传输硬上限，也不是解析器内存配额。完整成功响应已收到但超限时，仅交付预览和限制说明，不保存完整响应，不重做写操作。 |
-| 模型可见预览 | `MCP_RESULT_PREVIEW_BYTES=8192` | 小结果保留 JSON 结构；大结果使用有效 JSON 预览、范围声明和结果引用，不能把截断的 JSON 当作完整对象。元数据另有少量固定开销。 |
+| 模型可见预览 | `MCP_RESULT_PREVIEW_BYTES=32768` | 阈值内直接返回解包后的干净正文/JSON 或多模态图片块；超出后自动落盘为私有 `.json` Artifact，向模型返回有界预览与 `read_tool_result` 引用。 |
+| 解码后响应留存 | `MCP_RESULT_MAX_BYTES=8388608` | 完整成功响应超限时仅交付有界预览与 `delivery=unavailable`，不保存完整响应，不重做写操作。 |
 
 正式 Worker 仅在收到 `isError=false` 的完整成功响应后保存结果。模型收到 `operation_succeeded=true`、`delivery=stored` 或 `unavailable`、有界 `preview`、`preview_complete=false`、来源、脱敏前响应 JSON 字节和可确认的顶层集合长度；`received_bytes` 不是包含协议封装的网络总字节。保存成功还返回 `artifact_id`、`sha256`、保存字节、总字符数、期限、`read_tool=read_tool_result` 和起始偏移。保存失败、用户配额不足、单 Run 留存名额用尽或解码后预算不足，都只改变交付状态，不将已确认成功的业务操作标为失败。协议成功不证明远端实现了其业务承诺；远端错误或响应未完整到达继续采用原失败/未知语义。
 
@@ -453,6 +422,6 @@ GET /api/v1/artifacts/{artifact_id}/result-page?expected_sha256=<sha256>&offset=
 
 例如已关联 17 个参数声明较大的 MCP 工具，动态模式首先只绑定搜索入口和其他常驻工具。搜索“订单查询”后，只把匹配的一组 Schema 加入下一次请求；换成“库存查询”会替换该组。加载后仍核算系统、历史、附件、输出预留和完整 Schema；单个巨型 Schema 超限仍会在发送模型前拒绝。已成功或结果未知的写操作不会因换组而自动重做。
 
-`tool_search` 消耗既有工具调用次数，搜索后的模型请求消耗模型调用次数，均沿用运行限额、超时、审计与取消规则。上下文诊断在动态模式额外返回可选 `tool_loading`：`mode=dynamic`、`available_mcp_tools`（本轮固定集合数量，包含本轮后来拒绝的项）、`loaded_mcp_tools`（本次实际绑定数量）；只保存数值，不保存搜索正文或 Schema。历史记录没有该字段时展示保持兼容。
+`tool_search` 消耗既有工具调用次数，搜索后的模型请求消耗模型调用次数，均沿用运行限额、超时、审计与取消规则。上下文诊断在动态模式额外返回可选 `tool_loading`：`mode=dynamic`、`available_deferred_tools`（本轮固定延迟候选数量，包含本轮后来拒绝的项）、`loaded_deferred_tools`（本次实际绑定数量）；只保存数值，不保存搜索正文或 Schema。历史记录没有该字段时展示保持兼容。
 
 普通函数调用是共享接口，实际供应商仍须具备并验证工具调用能力；本地适配器/受控模型通过不等于目标供应商的搜索质量或工具选择效果已验收。默认静态模式可作为兼容选择；切换配置需 API/Worker 一致生效，建议从新 Run 验证，跨进程检查点沿用现有部署要求。动态加载选择保存在既有图检查点中。
