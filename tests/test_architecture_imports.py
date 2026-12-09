@@ -579,7 +579,7 @@ def test_markdown_pointers_and_domain_lists_stay_valid() -> None:
 
     link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
     path_re = re.compile(r"`((?:app|web|ypoint_cli|scripts|tests|deploy|sandbox|migrations)/[A-Za-z0-9_./-]+)`")
-    test_re = re.compile(r"`(test_[a-zA-Z0-9_]+\.py)`")
+    test_re = re.compile(r"`((?:[a-z0-9_]+/)?test_[a-zA-Z0-9_]+\.py)`")
     build_output_prefixes = ("web/dist",)
     violations: list[str] = []
 
@@ -605,6 +605,8 @@ def test_markdown_pointers_and_domain_lists_stay_valid() -> None:
                 violations.append(f"{rel}: 不存在的源码路径 -> {cand}")
         for m in test_re.finditer(raw):
             tf = m.group(1)
+            if tf.startswith("tests/"):
+                continue
             if not (REPO_ROOT / "tests" / tf).exists():
                 violations.append(f"{rel}: 不存在的测试文件 -> {tf}")
 

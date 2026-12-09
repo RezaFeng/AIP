@@ -31,10 +31,10 @@ uv run yp deploy --help
 
 ## 按变更范围验证
 
-先运行覆盖当前变更的测试文件，例如部署入口修改可运行：
+先运行覆盖当前变更的测试目录或文件，例如部署与沙箱安全修改可运行：
 
 ```bash
-uv run pytest -q tests/test_cli.py tests/test_deploy_all.py tests/test_deployment.py tests/test_dev_launcher.py tests/test_sandbox_image_retention.py tests/test_sandbox_safety.py
+uv run pytest -q tests/ops/ tests/sandbox/test_sandbox_safety.py
 ```
 
 前端架构、类型与生产构建：
@@ -58,19 +58,24 @@ npm --prefix web run build
 
 ## 专题回归入口
 
-按变更范围选择相关文件，使用上面的 `uv run pytest -q <测试文件>` 执行；表中的文件名均位于 `tests/`。
+`tests/` 按业务域与 `app/services/` 一一对应组织（另设 `tests/db/`、`tests/ops/`、`tests/e2e/` 与共享基础设施 `tests/support/`），可直接按目录执行定向回归（如 `uv run pytest -q tests/skills/`）：
 
-| 变更范围 | 主要测试文件 |
+| 变更范围 | 主要测试目录 / 文件 |
 | --- | --- |
-| 服务域分层边界、配置 SSOT、文档指针与 Harness 运行时 | `test_architecture_imports.py`、`test_harness_graph_runtime.py`、`test_task_list.py`、`test_opensandbox_architecture.py`、`test_worker_tools.py` |
-| MCP 连接、鉴权与同步 | `test_mcp_connections.py`、`test_tool_display_names.py` |
-| MCP 连接共享与固定版本 | `test_mcp_connection_sharing.py`、`test_agents.py`、`test_user_tools.py` |
-| MCP 审批与对话放行 | `test_mcp_policy.py`、`test_mcp_execution_policy.py`、`test_mcp_session_approval.py`、`test_mcp_approval_continue.py` |
-| 脚本沙箱、镜像引用与部署清理 | `test_sandbox_safety.py`、`test_sandbox_image_retention.py`、`test_opensandbox_architecture.py`、`test_deploy_all.py` |
-| MCP Run 会话与资源回收 | `test_mcp_run_sessions.py`、`test_m51_governance.py` |
-| MCP 上下文、结果与动态搜索 | `test_mcp_context_budget.py`、`test_mcp_results.py`、`test_mcp_tool_search.py` |
-| 取消后继续与检查点恢复 | `test_cancelled_context.py`、`test_run_executor.py`、`test_session_models.py`、`test_harness_graph_runtime.py` |
-| AG-UI 提交与公开历史 | `test_ag_ui.py`、`test_ag_ui_version_history.py`、`test_agent_sessions.py`、`test_session_models.py` |
-| Workflow 与运行观测 | `test_workflow_observability.py` 覆盖发布、串行派发、同键重试、平台窗口、模型调用分页和权限。 |
+| 服务域分层边界、配置 SSOT、文档指针 | `tests/test_architecture_imports.py` |
+| 身份鉴权与 Agent 配置 | `tests/auth/`、`tests/agents/` |
+| 附件、预览、清理与私有对象存储 | `tests/artifacts/` |
+| Harness 图调度、上下文裁剪、TaskList 与 AskUser | `tests/harness/` |
+| MCP 连接、协议、审批、会话、搜索与治理 | `tests/mcp/` |
+| 供应商目录、能力探测、重试与生成选项 | `tests/providers/` |
+| Run 生命周期、执行器、事件流与限流 | `tests/runs/` |
+| 双模沙箱、镜像安全与工作区文件工具 | `tests/sandbox/` |
+| 会话、AG-UI 协议、分支检查点与展示指标 | `tests/sessions/` |
+| Skill 不可变包、标准兼容与动态加载 | `tests/skills/` |
+| Tool 源、脚本执行、审批鉴权与内置会话文件 | `tests/tools/` |
+| Worker 监控、日志与重启补偿 | `tests/worker/` |
+| 多 Agent 工作区编排、读路径与 Workflow | `tests/workspace/`（Workflow 见 `tests/workspace/test_workflows.py`） |
+| 数据库迁移与表结构 | `tests/db/` |
+| CLI、部署与基础运行冒烟 | `tests/ops/`、`tests/e2e/` |
 
-数据库变更同时运行对应的 `tests/test_*migration.py`，用目标方言的临时数据库检查升级、旧数据读取、结构一致性与回退保护。涉及模型、MCP 或对象存储的部署检查应使用目标环境配置。
+数据库变更运行 `tests/db/`，用目标方言的临时数据库检查升级、旧数据读取、结构一致性与回退保护。涉及模型、MCP 或对象存储的部署检查应使用目标环境配置。
