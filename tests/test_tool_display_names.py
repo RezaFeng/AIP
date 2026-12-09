@@ -17,7 +17,7 @@ from app.models.skill import SkillVersion
 from app.models.tool import UserTool, UserToolVersion
 from app.schemas.tool import ToolCreateIn, ToolUpdateIn
 from app.services.skills.package_runtime import require_dependencies
-from app.services.tools.definitions import model_tool_name
+from app.services.tools.user_tools import model_tool_name
 
 
 def test_tool_display_name_accepts_human_readable_names() -> None:

@@ -15,13 +15,6 @@ from app.services.tools.builtin.session_files import SessionFileToolSource
 from app.services.tools.builtin.task_list import TaskListToolSource
 from app.services.tools.builtin.tool_results import ToolResultReaderSource
 from app.services.tools.builtin.workspace import WorkspaceToolSource
-from app.services.tools.definitions import (
-    model_tool_name,
-    reserved_tool_names,
-    skill_tool_catalog,
-    tool_display_name,
-    tool_name_aliases,
-)
 from app.services.tools.registry import (
     RESERVED_TOOL_NAMES,
     ResolvedToolset,
@@ -39,9 +32,17 @@ from app.services.tools.registry import (
     load_registered_skill_files,
     register_builtin_tool_source,
     register_catalog_entry,
+    reserved_tool_names,
 )
 from app.services.tools.tool_search import TOOL_SEARCH_CATALOG_ENTRY, make_tool_search
-from app.services.tools.user_tools import ScriptToolSource, load_run_tools
+from app.services.tools.user_tools import (
+    ScriptToolSource,
+    load_run_tools,
+    model_tool_name,
+    skill_tool_catalog,
+    tool_display_name,
+    tool_name_aliases,
+)
 
 STATIC_DYNAMIC_TOOL_THRESHOLD = 20
 

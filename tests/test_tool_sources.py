@@ -469,11 +469,18 @@ def test_all_builtin_tools_have_rich_ssot_schemas_and_zero_builtin_prompt_fragme
 
 
 def test_dynamic_catalog_and_reserved_names_derive_from_registered_sources() -> None:
-    import app.services.tools.definitions as definitions_mod
-    from app.services.tools.definitions import list_builtin_tools, reserved_tool_names
-    from app.services.tools.registry import LEGACY_RESERVED_TOOL_NAMES, ToolCatalogEntry
+    import app.services.tools.registry as registry_mod
+    from app.services.tools.registry import (
+        LEGACY_RESERVED_TOOL_NAMES,
+        ToolCatalogEntry,
+        list_builtin_tools,
+        reserved_tool_names,
+    )
 
-    assert not hasattr(definitions_mod, "BUILTIN_TOOL_CATALOG")
+    root = Path(__file__).resolve().parents[1]
+    assert not hasattr(registry_mod, "BUILTIN_TOOL_CATALOG")
+    assert not (root / "app/services/tools/definitions.py").exists()
+    assert not (root / "app/services/tools/failures.py").exists()
     base_names = {item["model_name"] for item in list_builtin_tools()}
     assert {
         "list_session_files",
@@ -548,7 +555,7 @@ def test_zero_display_name_drift_and_slot_policy_across_all_sources(tmp_path: Pa
     from app.services.tools.builtin.task_list import TaskListToolSource
     from app.services.tools.builtin.workspace import WorkspaceToolSource
     from app.services.tools.builtin.tool_results import ToolResultReaderSource
-    from app.services.tools.definitions import list_builtin_tools
+    from app.services.tools.registry import list_builtin_tools
     from app.services.tools.tool_search import TOOL_SEARCH_SPEC
     from app.services.workspace.tool_sources import WorkspaceDelegationToolSource, WorkspaceDeliveryToolSource
 

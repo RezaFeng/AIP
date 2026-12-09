@@ -15,7 +15,7 @@ from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.enums.run import RunCallFailure, RunCallKind, RunEventType
+from app.core.enums.run import RunCallFailure, RunCallKind, RunEventType, call_failure_message
 from app.core.enums.tool import ToolEffect, ToolInvocationState
 from app.core.settings import AppSettings
 from app.models.run import AgentRun, AgentRunEvent
@@ -29,6 +29,7 @@ from app.services.tools.execution import (
     TOOL_RUNTIME_CONFIG_KEY,
     ScriptInputToolError,
     ToolArgumentsError,
+    ToolExecutionError,
     ToolInvocationRuntime,
     ToolLeaseKind,
     effective_tool_timeout,
@@ -37,12 +38,8 @@ from app.services.tools.execution import (
     record_tool_execution_metric,
     redact_sensitive_value,
     request_not_sent,
-    tool_execution_slot,
-)
-from app.services.tools.failures import (
-    ToolExecutionError,
-    call_failure_message,
     tool_exception_failure,
+    tool_execution_slot,
     tool_result_failure,
 )
 from app.services.tools.registry import ToolContext, ToolSpec, selected_deferred_tools

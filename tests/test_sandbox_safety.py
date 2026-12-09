@@ -28,7 +28,7 @@ from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.models.tool import ToolExecutionLease
 import app.services.sandbox.script_runner as script_sandbox
 import app.services.sandbox.script_runner as tool_environments
-from app.services.tools.failures import tool_exception_failure
+from app.services.tools.execution import tool_exception_failure
 from app.services.sandbox.script_runner import (
     SandboxConfigurationError,
     SandboxExecutionError,

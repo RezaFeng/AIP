@@ -399,7 +399,7 @@ GET /api/v1/artifacts/{artifact_id}/result-page?expected_sha256=<sha256>&offset=
 
 ## MCP 工具搜索与按需 Schema
 
-默认 `MCP_TOOL_SCHEMA_MODE=static`，保留每次向模型绑定本轮全部有效工具 Schema 的行为。工具较多时，维护者可在 API/Worker 的一致配置中设为 `dynamic`。此设置只改变模型接收哪些参数声明；Agent 关联、RunTool 固定版本、当前用户授权、凭据借用、审批和实际执行入口沿用原规则。内置系统工具目录由各 `ToolSource.catalog_entries` 动态派生（见 [registry.py](../app/services/tools/registry.py) 与 [definitions.py](../app/services/tools/definitions.py)），按原方式绑定；当已绑定动态候选工具超过阈值（20）或设为 `dynamic` 时，脚本工具亦与 MCP 工具一并按需延迟加载。
+默认 `MCP_TOOL_SCHEMA_MODE=static`，保留每次向模型绑定本轮全部有效工具 Schema 的行为。工具较多时，维护者可在 API/Worker 的一致配置中设为 `dynamic`。此设置只改变模型接收哪些参数声明；Agent 关联、RunTool 固定版本、当前用户授权、凭据借用、审批和实际执行入口沿用原规则。内置系统工具目录由各 `ToolSource.catalog_entries` 动态派生（见 [registry.py](../app/services/tools/registry.py)），按原方式绑定；当已绑定动态候选工具超过阈值（20）或设为 `dynamic` 时，脚本工具亦与 MCP 工具一并按需延迟加载。
 
 动态模式存在延迟加载工具时提供平台工具 `tool_search`（[tool_search.py](../app/services/tools/tool_search.py)）。模型调用 `tool_search(query, limit=5, offset=0)`，直接基于本轮已解析的 `deferred_tools` 与 `ToolSpec` 元数据结合 `denied_tool_names` 在内存中检索；不扫描全站工具、不调用远端发现、不连接未关联的连接，也不执行业务操作。
 

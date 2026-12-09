@@ -301,6 +301,25 @@ def prompt_groups_for_tool_names(tool_names: Sequence[str]) -> tuple[str, ...]:
     return tuple(groups)
 
 
+def list_builtin_tools() -> list[dict]:
+    return [
+        {
+            "model_name": entry.model_name,
+            "display_name": entry.display_name,
+            "description": entry.description,
+            "kind": "builtin",
+            "visibility": "builtin",
+            "tier": entry.tier,
+            "capability_key": entry.capability_key,
+        }
+        for entry in iter_catalog_entries()
+    ]
+
+
+def reserved_tool_names() -> frozenset[str]:
+    return LEGACY_RESERVED_TOOL_NAMES | {"tool_search"} | frozenset(entry.model_name for entry in iter_catalog_entries())
+
+
 def register_skill_context_provider(
     loader: SkillFilesLoader,
     allowed_tools_resolver: SkillAllowedToolsResolver,

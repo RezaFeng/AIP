@@ -15,7 +15,7 @@ import pytest
 from langchain_core.messages import ToolMessage
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.enums.run import RunCallFailure, RunEventType, RunState
+from app.core.enums.run import RunCallFailure, RunEventType, RunState, call_failure_message
 from app.core.enums.tool import RecoveryPolicy, ToolEffect
 from app.core.settings import AppSettings
 from app.models.auth import Admin
@@ -23,12 +23,6 @@ from app.models.run import AgentRunEvent
 from app.models.run import AgentRun
 from app.models.run import AgentRunMessage
 from app.models.base import Base, shanghai_now
-from app.services.tools.failures import (
-    ToolExecutionError,
-    call_failure_message,
-    tool_exception_failure,
-    tool_result_failure,
-)
 from app.services.runs.queries import load_run_calls
 from app.services.tools.call_runner import ToolExecutionTimeoutError, execute_governed_tool_call
 from app.services.runs.events import append_tool_event
@@ -36,7 +30,13 @@ from app.services.runs.lifecycle import claim_run, create_run
 import app.services.sessions.lifecycle as session_lifecycle
 from app.services.sessions.lifecycle import load_session_metrics
 from app.services.sandbox.script_runner import SandboxConfigurationError
-from app.services.tools.execution import ToolArgumentsError
+from app.services.tools.execution import (
+    RemoteToolError,
+    ToolArgumentsError,
+    ToolExecutionError,
+    tool_exception_failure,
+    tool_result_failure,
+)
 from app.services.tools.registry import ToolSpec
 
 
@@ -51,9 +51,9 @@ from app.services.tools.registry import ToolSpec
         (ValueError("private-token"), RunCallFailure.EXECUTION_ERROR),
         (ValueError("脚本执行失败"), RunCallFailure.SCRIPT_FAILED),
         (ValueError("脚本必须输出一个 JSON 值"), RunCallFailure.INVALID_OUTPUT),
-        (ValueError("MCP 结果超过 64 KiB"), RunCallFailure.RESPONSE_LIMIT),
-        (ValueError("MCP 工具结构已变化，请发布新版本"), RunCallFailure.TOOL_CHANGED),
-        (ValueError("MCP 工具执行失败"), RunCallFailure.REMOTE_ERROR),
+        (RemoteToolError("private-token", failure_code=RunCallFailure.RESPONSE_LIMIT), RunCallFailure.RESPONSE_LIMIT),
+        (RemoteToolError("private-token", failure_code=RunCallFailure.TOOL_CHANGED), RunCallFailure.TOOL_CHANGED),
+        (RemoteToolError("private-token", failure_code=RunCallFailure.REMOTE_ERROR), RunCallFailure.REMOTE_ERROR),
         (asyncio.CancelledError("private-token"), RunCallFailure.INTERRUPTED),
         (ExceptionGroup("private-token", [TimeoutError("secret")]), RunCallFailure.TIMEOUT),
     ],

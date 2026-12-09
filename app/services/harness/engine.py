@@ -100,8 +100,7 @@ from app.services.runs.streaming.bus import notify_run_event
 from app.services.tools.assembly import resolve_run_toolset
 from app.services.tools.approval import allowed_session_tools
 from app.services.tools.call_runner import ToolExecutionTimeoutError
-from app.services.tools.execution import ToolCapacityError
-from app.services.tools.failures import ToolExecutionError
+from app.services.tools.execution import ToolCapacityError, ToolExecutionError
 from app.services.tools.registry import RunSessionCloseAware, ToolResolver, ToolSpec
 from app.services.workspace.access import WorkspaceHandoffUnavailable, can_read_workspace_sources
 from app.services.workspace.handoff import (

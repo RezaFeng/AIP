@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import timedelta
 from itertools import islice
+import httpx
 from jsonschema import Draft202012Validator
 from langchain_core.tools import ToolException
 from loguru import logger
@@ -23,6 +24,7 @@ from app.core.enums.tool import ToolEffect, ToolFeedbackFailure, ToolKind, ToolL
 from app.core.settings import AppSettings, RunRuntimeSettings
 from app.models.base import shanghai_now
 from app.models.tool import ToolExecutionGate, ToolExecutionLease
+from app.services.sandbox.resources import SandboxConfigurationError, SandboxExecutionError
 
 _SENSITIVE_KEY_EXACT = frozenset(
     {
@@ -243,6 +245,66 @@ def request_not_sent(error: BaseException) -> bool:
     if isinstance(error, BaseExceptionGroup):
         return bool(error.exceptions) and all(request_not_sent(item) for item in error.exceptions)
     return isinstance(error, ToolNotSentError)
+
+
+class ToolExecutionError(Exception):
+    pass
+
+
+def tool_result_failure(content: object) -> RunCallFailure:
+    if isinstance(content, str) and len(content) <= 16 * 1024:
+        try:
+            payload = json.loads(content)
+        except (ValueError, TypeError):
+            payload = None
+        if isinstance(payload, dict):
+            code = payload.get("error")
+            if isinstance(code, str) and code in set(ToolFeedbackFailure):
+                return RunCallFailure(code)
+    return RunCallFailure.EXECUTION_ERROR
+
+
+def tool_exception_failure(error: BaseException) -> RunCallFailure:
+    explicit = getattr(error, "failure_code", None)
+    if isinstance(explicit, RunCallFailure):
+        return explicit
+    if request_not_sent(error) and isinstance(error.__cause__, Exception):
+        return tool_exception_failure(error.__cause__)
+    if isinstance(error, BaseExceptionGroup):
+        reasons = {tool_exception_failure(item) for item in error.exceptions}
+        return next(iter(reasons)) if len(reasons) == 1 else RunCallFailure.EXECUTION_ERROR
+    if isinstance(error, (TimeoutError, httpx.TimeoutException)):
+        return RunCallFailure.TIMEOUT
+    if isinstance(error, asyncio.CancelledError):
+        return RunCallFailure.INTERRUPTED
+    if isinstance(error, PermissionError):
+        return RunCallFailure.PERMISSION_DENIED
+    if isinstance(error, ToolArgumentsError):
+        return RunCallFailure.INVALID_ARGUMENTS
+    if isinstance(error, ScriptInputToolError):
+        return RunCallFailure.INPUT_REJECTED
+    if isinstance(error, ToolException):
+        return tool_result_failure(str(error))
+    if isinstance(error, SandboxExecutionError):
+        return error.failure_code
+    if isinstance(error, SandboxConfigurationError):
+        return RunCallFailure.CONFIGURATION_ERROR
+    if isinstance(error, httpx.HTTPStatusError):
+        status = error.response.status_code
+        if status in (401, 403):
+            return RunCallFailure.AUTHENTICATION_FAILED
+        return RunCallFailure.RATE_LIMITED if status == 429 else RunCallFailure.REMOTE_ERROR
+    if isinstance(error, (httpx.TransportError, ConnectionError)):
+        return RunCallFailure.CONNECTION_FAILED
+    if isinstance(error, ValueError):
+        known = {
+            "脚本执行失败": RunCallFailure.SCRIPT_FAILED,
+            "脚本必须输出一个 JSON 值": RunCallFailure.INVALID_OUTPUT,
+            "脚本输出超过 64 KiB": RunCallFailure.RESPONSE_LIMIT,
+            "Tool 授权已失效": RunCallFailure.PERMISSION_DENIED,
+        }
+        return known.get(str(error), RunCallFailure.EXECUTION_ERROR)
+    return RunCallFailure.EXECUTION_ERROR
 
 
 def record_tool_execution_metric(

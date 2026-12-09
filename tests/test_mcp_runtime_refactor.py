@@ -40,8 +40,8 @@ from app.services.tools.execution import (
     is_confirmed_tool_error,
     redact_sensitive_value,
     tool_argument_error_content,
+    tool_exception_failure,
 )
-from app.services.tools.failures import tool_exception_failure
 from app.services.tools.registry import ToolContext
 
 

@@ -43,13 +43,13 @@ import app.services.mcp.client as mcp_client
 from app.services.sandbox.script_runner import SandboxConfigurationError, run_script
 from app.services.skills.package_runtime import snapshot_run_skills
 from app.services.skills.service import validate_package
-from app.services.tools.definitions import (
+from app.services.tools.user_tools import (
     model_tool_name,
     skill_tool_catalog,
+    snapshot_run_tools,
     tool_name_aliases,
     validate_tool_definition,
 )
-from app.services.tools.user_tools import snapshot_run_tools
 from app.services.tools.assembly import make_worker_tool_resolver
 
 

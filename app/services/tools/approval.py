@@ -25,7 +25,7 @@ from app.services.auth.identity import audit
 from app.services.runs.events import append_tool_event
 from app.services.runs.interrupts import register_interrupt_handler
 from app.services.runs.lifecycle import RunConflictError, allocate_event_sequences
-from app.services.tools.definitions import model_tool_name, tool_display_name
+from app.services.tools.user_tools import model_tool_name, tool_display_name
 
 SessionGrantCandidateProvider = Callable[[AsyncSession, AgentRun, RunRuntimeSettings], Awaitable[dict[str, dict]]]
 ApprovalActionBinder = Callable[[AsyncSession, str], Awaitable[dict[str, dict]]]

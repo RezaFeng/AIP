@@ -34,7 +34,7 @@ from app.models.tool import UserToolVersion
 from app.services.artifacts.store import artifact_root, enforce_owner_quota, scan_file, validate_file
 from app.services.artifacts.private_blob_store import delete_blob, read_blob, store_blob, using_s3
 from app.services.skills.service import package_path, validate_package
-from app.services.tools.definitions import validate_tool_definition, version_fields
+from app.services.tools.user_tools import validate_tool_definition, version_fields
 from app.services.sandbox.script_runner import environment_output
 
 MAX_PACKAGE_FILES = 128

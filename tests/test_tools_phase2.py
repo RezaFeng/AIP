@@ -29,14 +29,13 @@ from app.models.provider import ModelCatalog
 from app.models.provider import ProviderConnection
 from app.models.run import RunArtifactRead
 from app.services.artifacts.store import artifact_root, storage_path
-from app.services.tools.definitions import list_builtin_tools
 from app.services.tools.builtin.code_execution import code_execution_tool
 from app.services.tools.builtin.session_files import publish_workspace_file_tool
 from app.services.tools.builtin.workspace import write_workspace_file_tool
 from app.services.harness.engine import execute_text_run
 from app.services.runs.events import append_tool_event
 from app.services.runs.lifecycle import claim_run, complete_run, create_run, fail_run, reserve_tool_call
-from app.services.tools.registry import ToolContext
+from app.services.tools.registry import ToolContext, list_builtin_tools
 from app.services.sandbox.contract import SandboxExecResult
 from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.tools.builtin.code_execution import CodeExecutionToolSource

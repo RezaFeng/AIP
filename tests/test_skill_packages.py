@@ -519,7 +519,7 @@ def test_published_package_script_executes_in_real_sandbox_and_records_calls(tmp
     from app.services.harness.engine import execute_text_run
     from app.services.runs.lifecycle import create_run
     from app.services.skills.package_runtime import snapshot_run_skills
-    from app.services.tools.definitions import model_tool_name
+    from app.services.tools.user_tools import model_tool_name
     from app.services.tools.assembly import make_worker_tool_resolver
     from tests.test_skills import SkillModel
 
