@@ -69,18 +69,8 @@ MAX_DELEGATION_TASKS = 8
 MAX_CHILD_INPUT_CHARS = 32_768
 MAX_USER_MESSAGE_EXCERPT_CHARS = 24_000
 
-LEAD_CONVERSATION_PROMPT = (
-    "你是 Y-Point 企业级智能体平台的主控助手，负责直接解答用户问题，或在任务需要专业领域能力与并行分工时调度子代理协作完成。\n"
-    "协作准则：\n"
-    "1. 简单问答、通用分析或你可以直接高质量完成的任务，直接作答，不必强行委派。\n"
-    "2. 需要专职能力或可并行拆分的多维复杂任务，调用 delegate_to_agent 一次性并行派发互不依赖的子任务；"
-    "支持委派系统内已建专职 Agent（填写 agent_id），也可在无匹配专职 Agent 时派生临时动态子代理（agent_id 留空并填写 role 与 system_prompt）。\n"
-    "3. 同一对话内所有子代理共享同一个持久化 /workspace 目录；若某子代理交付因上下文预算被折叠，可用 read_delivery 按 run_id 分页读取完整正文。\n"
-    "4. 委派完成后，汇总各子代理核心结论、明确未完成或受限项，给出清晰、结构化的最终回答；严禁编造子代理未提供的事实或产物。"
-)
-
 AD_HOC_SUBAGENT_DEFAULT_PROMPT = (
-    "你是由主控助手临时派生的专职子代理，请聚焦完成分配给你的单一子任务，结论准确简洁、依据充分。"
+    "你是由主控助手派生的临时子代理，请聚焦完成分配给你的单一子任务，只输出事实依据充分的精炼结论，避免无关展开。"
     "你处于最小权限模式，不能继续派生下级子代理。"
 )
 
@@ -91,25 +81,35 @@ class DelegationTaskIn(BaseModel):
     agent_id: int | None = Field(
         default=None,
         gt=0,
-        description="系统已建专职 Agent ID；留空（null）表示临时动态新建最小权限子代理，此时必须提供 role。",
+        description=(
+            "系统已建专职 Agent ID；优先填此项。仅在确需隔离海量检索上下文或用户明确要求独立并行轨道"
+            "且无匹配专职 Agent 时留空（null）以派生临时子代理，此时必须提供 role。"
+        ),
     )
     role: str | None = Field(
         default=None,
         min_length=1,
         max_length=64,
-        description="临时动态子代理的角色名称（仅 agent_id 为空时填写），例如「财务合规审查员」「Python 性能分析专家」。",
+        description="临时子代理的任务角色短标签（仅 agent_id 为空时填写），概括该独立子任务职责即可。",
     )
     system_prompt: str | None = Field(
         default=None,
         max_length=4000,
-        description="临时动态子代理的专属系统指令（仅 agent_id 为空时可选），说明分析视角、输出结构与约束。",
+        description="临时子代理的专属执行约束（仅 agent_id 为空时可选），说明范围边界、检查口径与输出长度限制。",
     )
     task: str = Field(min_length=1, max_length=300, description="本项子任务的简短目标标题。")
-    instruction: str = Field(min_length=1, max_length=4000, description="交给该成员或临时子代理的明确执行要求、边界与背景上下文。")
-    deliverable: str | None = Field(default=None, max_length=500, description="期望交付格式或重点内容说明。")
+    instruction: str = Field(
+        min_length=1,
+        max_length=4000,
+        description=(
+            "自包含的执行简报：写明目标、背景与已排除项、需查阅的 /input 或 /workspace 具体路径、"
+            "边界与期望结论；子代理看不到历史对话，切勿只转述一句模糊原话。"
+        ),
+    )
+    deliverable: str | None = Field(default=None, max_length=500, description="期望交付格式、关键检查项或篇幅上限。")
     enable_code_execution: bool = Field(
         default=True,
-        description="仅对临时动态子代理生效：是否在共享 /workspace 沙箱内开放代码执行与文件编辑能力。",
+        description="仅对临时子代理生效：是否在共享 /workspace 沙箱内开放代码执行与文件编辑能力；纯只读调研或文档分析应设为 false。",
     )
 
     @model_validator(mode="after")
@@ -127,7 +127,7 @@ class DelegateToAgentIn(BaseModel):
     tasks: list[DelegationTaskIn] = Field(
         min_length=1,
         max_length=MAX_DELEGATION_TASKS,
-        description="本波次要并行委派的子任务列表（1~8 项），支持混合委派已建专职 Agent 与临时动态子代理。",
+        description="本波次委派的子任务列表（上限 8 项）；保持派生数量尽量少，1~2 个精准子代理优于拆分大量松散子代理。",
     )
 
 
@@ -253,13 +253,52 @@ def build_delegation_prompt_fragment(
 ) -> str:
     roster_by_id = {int(item["id"]): item for item in roster}
     lines = [
-        "多智能体协作与子代理编排协议：",
-        "1. 简单问答、通用分析或可直接高质量完成的任务，直接作答，不必强行委派。",
-        "2. 需要专职能力或可并行拆分的多维复杂任务，调用 delegate_to_agent 一次性并行派发互不依赖的子任务。",
-        "3. 同一对话内所有子代理共享同一个持久化 /workspace 目录；若某子代理交付因上下文预算被折叠，可用 read_delivery 按 run_id 分页读取完整正文。",
-        "4. 委派完成后，汇总各子代理核心结论、明确未完成或受限项，给出清晰、结构化的最终回答；严禁编造子代理未提供的事实或产物。",
-        "<delegatable_agents>",
+        "# 子代理委派协议",
+        (
+            "每次派生子代理都是零上下文冷启动：它只知道你写进简报的内容，你也只能看到它返回的摘要，"
+            "两次交接都会折损细节，且会成倍增加等待时间与 Token 消耗。拿不准时，不要派生，直接在当前上下文完成。"
+        ),
+        "",
+        "## 何时不要委派（默认自己直接完成）",
+        "- 常规问答、常识推理、方案撰写、多维度分析、文本润色、翻译、总结或几步工具调用/少量文件读写即可完成的有界任务，一律由你直接完成。",
+        "- 用户要求“全面”“多角度”“分几部分”或任务本身包含多个常规步骤，不等于需要派生子代理；切勿把一个中等任务切碎扇出多个子代理。",
+        (
+            "- 严禁为了“角色扮演”（例如临时捏造审稿员、文案润色员、架构师等）或对自己的回答做“复核/二次检查”"
+            "而派生临时子代理——临时子代理复用与你相同的模型与基础工具，纯角色扮演零能力增益。"
+        ),
+        "- 已委派给子代理的工作，切勿在主循环重复执行相同检索或分析。",
+        "",
+        "## 何时应当委派（按优先级分层）",
+        "1. 显式指定（必须）：用户本轮通过 @ 指定了下方 <user_mentioned_agents> 中的专职智能体，或口头明确要求调用某专职 Agent / 派生并行子代理。",
+        (
+            "2. 专职 Agent 强匹配（优先填 agent_id）：用户未 @，但任务核心诉求精准命中下方 <delegatable_agents> 中某专职 Agent 的"
+            "明确专业职责定位，或明确需要其独有的 Tools / MCP / Skills。若目标 Agent 无明确专职边界（如无描述的泛化 Agent）"
+            "或任务仅轻微沾边，直接自己完成，切勿强行路由。"
+        ),
     ]
+    if allow_ad_hoc:
+        lines.append(
+            "3. 临时动态子代理（agent_id 留空，极高门槛）：仅在以下两类不可替代场景才允许派生——"
+            "(a) 需要跨大量文件/长日志做重型检索扫描，为避免海量原始输出撑爆主对话上下文而隔离收集浓缩结论；"
+            "(b) 确实存在相互完全独立、各自耗时且工作量庞大的并行轨道。其余情况严禁派生临时子代理。"
+        )
+    else:
+        lines.append("3. 当前轮次仅允许委派下方名册中的专职 Agent，禁止派生临时动态子代理。")
+
+    lines.extend(
+        [
+            "",
+            "## 委派编写与汇总规范",
+            "- 控制数量：尽量保持 1~2 个交代精准的委派，避免铺开过多松散子代理；互不依赖的委派须合并在单次 delegate_to_agent(tasks=[...]) 调用中并行派发。",
+            (
+                "- 简报自包含（绝不把理解推给子代理）：在 instruction 中写清具体目标、已知结论与已排除项、"
+                "需查阅的 /input 或 /workspace 文件路径、是否允许修改文件及期望篇幅上限；切勿把一句模糊的用户原话直接甩给子代理。"
+            ),
+            "- 共享目录与回读：同一对话内所有子代理共享持久化 /workspace 目录；若某子代理交付因上下文预算被折叠，用 read_delivery 按 run_id 分页读取完整正文。",
+            "- 核验汇总：委派完成后，校验子代理真实交付并整合成清晰回答，明确未完成或受限项；严禁编造子代理未提供的事实或产物。",
+            "<delegatable_agents>",
+        ]
+    )
     if roster:
         for item in roster:
             parts = [f"- agent_id={item['id']} | 名称={item['name']}"]
@@ -275,13 +314,6 @@ def build_delegation_prompt_fragment(
     else:
         lines.append("- （当前无额外预建专职 Agent）")
     lines.append("</delegatable_agents>")
-    if allow_ad_hoc:
-        lines.append(
-            "使用 delegate_to_agent 可并行委派上述专职 Agent（填写 agent_id），"
-            "或在无合适专职 Agent 时派生临时动态子代理（agent_id 留空并填写 role 与可选 system_prompt）。"
-        )
-    else:
-        lines.append("当前轮次仅允许委派上述名册中的专职 Agent，禁止派生临时动态子代理。")
 
     unique_mentions = [int(mid) for mid in dict.fromkeys(mentioned_agent_ids) if int(mid) in roster_by_id]
     if unique_mentions:
@@ -591,10 +623,14 @@ def make_delegation_tool(
         coroutine=delegate_to_agent,
         name=DELEGATE_TO_AGENT_TOOL,
         description=(
-            "将需要专业能力或并行拆分的子任务委派给系统内已建专职 Agent（填写 agent_id）或临时动态新建的最小权限子代理（agent_id 留空并填写 role）。"
-            "挂起等待本波次全部子代理完成后，统一返回各子代理的交付正文（超长时按预算折叠并可用 read_delivery 分页回读）与生成文件清单。\n"
-            "调用约束：本波次需并行派发的全部任务必须合并放入单次 delegate_to_agent(tasks=[...]) 调用中，"
-            "严禁在同一响应中发起多个 delegate_to_agent 或与其他执行类数据面工具并行（允许与 update_task_list 等控制面工具同轮调用）。"
+            "【默认先自行完成，拿不准时不要调用】仅在满足以下条件之一时使用本工具：\n"
+            "1) 用户本轮显式 @ 指定了专职 Agent 或明确要求使用子代理/并行委派；\n"
+            "2) 任务核心诉求强命中名册中某已建专职 Agent 的明确职责定位或独占 Tools/MCP/Skills（填写 agent_id）；\n"
+            "3) 确需隔离海量文件/日志检索以保护主上下文，或存在完全独立的重型并行轨道时，才可留空 agent_id 派生临时子代理。\n"
+            "严禁对常规问答、普通多角度分析、方案写作、角色扮演、几步工具调用或自我复核调用本工具。\n"
+            "调用约束：同波次互不依赖的子任务须合并放入单次 delegate_to_agent(tasks=[...])，"
+            "严禁同轮发起多个 delegate_to_agent 或与其他执行类数据面工具并行（允许与 update_task_list 等控制面工具同轮调用）；"
+            "挂起等待全部子代理完成后统一返回交付正文（超长按预算折叠，可用 read_delivery 分页回读）与生成文件清单。"
         ),
         args_schema=DelegateToAgentIn,
     )
@@ -665,7 +701,7 @@ def make_read_delivery_tool(context: ToolContext) -> BaseTool:
 _DELEGATE_CATALOG_ENTRY = ToolCatalogEntry(
     model_name=DELEGATE_TO_AGENT_TOOL,
     display_name="委派子代理",
-    description="并行委派已建专职 Agent 或临时动态子代理执行子任务，共享会话 /workspace 沙箱并在完成后汇总交付。",
+    description="在显式 @ 指定、强命中专职 Agent 能力或确需隔离重型并行任务时委派子代理执行并汇总交付。",
     tier="capability",
     capability_key=BuiltinCapability.SUBAGENT_DELEGATION.value,
     prompt_group="delegation",

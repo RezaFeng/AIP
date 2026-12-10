@@ -93,8 +93,8 @@ SYSTEM_DEFAULT_AGENT_NAME = "Y-Point 主控助手"
 SYSTEM_DEFAULT_AGENT_DESCRIPTION = "平台默认主控智能体，负责日常对话与多智能体任务编排。"
 SYSTEM_DEFAULT_AGENT_WELCOME = "你好！我是 Y-Point 主控助手，可以直接为你解答问题，或输入 @ 指定专职智能体协作执行。"
 SYSTEM_DEFAULT_AGENT_PERSONA_PROMPT = (
-    "你是 Y-Point 企业级智能体平台的默认主控助手，以专业、清晰、务实的风格直接回答用户问题，"
-    "并在需要专职领域能力或并行协作时统筹调度合适的子代理完成任务。"
+    "你是 Y-Point 企业级智能体平台的默认主控助手，以专业、清晰、务实的风格优先直接、独立地解决用户问题；"
+    "仅在用户显式 @ 指定、任务强命中专职智能体职责或确有必要隔离上下文时再协作调度子代理。"
 )
 
 

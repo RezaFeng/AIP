@@ -602,3 +602,46 @@ def test_harness_completion_guard_enforces_mentioned_agent_delegation(tmp_path: 
             assert thread_after["messages"][-1]["content"] == "第二次仍不委派"
 
     asyncio.run(exercise())
+
+
+def test_delegation_prompt_restraint_and_tiered_rules() -> None:
+    """验证子代理委派提示词的克制基线、分层门控、工具描述前置约束与废弃常量清理。"""
+    import app.services.sessions.delegation as delegation_mod
+    from app.services.agents.service import SYSTEM_DEFAULT_AGENT_PERSONA_PROMPT
+    from app.services.harness.prompts import PROMPT_GROUP_POLICIES
+    from app.services.tools.registry import ToolContext
+
+    # 废弃的 LEAD_CONVERSATION_PROMPT 常量已清理
+    assert not hasattr(delegation_mod, "LEAD_CONVERSATION_PROMPT")
+
+    # 系统默认主控人设与 Harness 工具策略总纲优先直接独立解决并强调克制
+    assert "优先直接、独立地解决用户问题" in SYSTEM_DEFAULT_AGENT_PERSONA_PROMPT
+    assert "拿不准时不要委派" in PROMPT_GROUP_POLICIES["delegation"]
+
+    # 工具描述前置克制约束，且移除角色扮演诱导举例
+    tool = delegation_mod.make_delegation_tool(
+        ToolContext(sessions=None, run_id="r", owner_id=1, lease_token="t"),  # type: ignore[arg-type]
+        allowed_agent_ids=frozenset(),
+        allow_ad_hoc=True,
+    )
+    assert tool.description.startswith("【默认先自行完成，拿不准时不要调用】")
+    assert "角色扮演" in tool.description
+    assert "财务合规审查员" not in str(delegation_mod.DelegationTaskIn.model_json_schema())
+
+    # 无预建专职 Agent 时，末尾不再诱导去派生临时动态子代理
+    empty_fragment = delegation_mod.build_delegation_prompt_fragment([], allow_ad_hoc=True)
+    assert "拿不准时，不要派生" in empty_fragment
+    assert "严禁为了“角色扮演”" in empty_fragment
+    assert "或在无合适专职 Agent 时派生临时动态子代理" not in empty_fragment
+    assert empty_fragment.rstrip().endswith("</delegatable_agents>")
+
+    # 有专职 Agent 且显式 @ 指定时，保留 <delegatable_agents> 与 <user_mentioned_agents> 强约束
+    mentioned_fragment = delegation_mod.build_delegation_prompt_fragment(
+        [{"id": 3, "name": "产品经理", "description": "负责产品调研、产品设计", "skills": [], "tools": [], "mcp_tools": []}],
+        allow_ad_hoc=True,
+        mentioned_agent_ids=[3],
+    )
+    assert "专职 Agent 强匹配" in mentioned_fragment
+    assert "<user_mentioned_agents>" in mentioned_fragment
+    assert "必须委派 agent_id=3 | 名称=产品经理" in mentioned_fragment
+    assert "严禁绕过被 @ 指定的智能体自行作答" in mentioned_fragment
