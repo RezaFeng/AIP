@@ -5,7 +5,7 @@
 
 """运行参数的动态校验与可向已登录用户公开的配置。"""
 
-from typing import Annotated
+from typing import Annotated, Any
 
 from pydantic import AfterValidator, BaseModel, Field
 
@@ -59,3 +59,13 @@ class RuntimeLimitsOut(BaseModel):
     max_tool_timeout_seconds: int = Field(description="单次工具超时秒数上限", examples=[3600])
     default_max_output_tokens: int = Field(description="新建 Agent 默认单次最大输出 Token 数", examples=[4096])
     max_output_tokens: int = Field(description="允许设置的单次最大输出 Token 数", examples=[65536])
+
+
+class HealthLiveOut(BaseModel):
+    status: str = Field(description="进程存活状态", examples=["ok"])
+
+
+class HealthReadyOut(BaseModel):
+    status: str = Field(description="就绪状态（ok 或 degraded）", examples=["ok"])
+    database: bool = Field(description="业务数据库是否连通", examples=[True])
+    worker_available: bool = Field(description="后台运行执行器是否有活跃心跳", examples=[True])

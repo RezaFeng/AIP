@@ -22,6 +22,7 @@ class Skill(CustomBaseModel):
     visibility: Mapped[str] = mapped_column(String(16), nullable=False, comment="私有或公开")
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, comment="是否启用")
     current_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="当前生效版本号")
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", comment="并发乐观锁版本号")
 
 
 class SkillVersion(CustomBaseModel):

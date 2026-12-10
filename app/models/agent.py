@@ -152,16 +152,34 @@ class AgentRevision(CustomBaseModel):
 class PromptEvaluation(CustomBaseModel):
     __table_name__ = "prompt_evaluation"
     __table_args__ = (
+        Index(
+            "uq_yp_prompt_evaluation_agent_idempotency",
+            "agent_id",
+            "idempotency_key",
+            unique=True,
+            sqlite_where=text("idempotency_key IS NOT NULL"),
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+        ),
         {
-            "comment": "智能体私有提示词对比报告",
+            "comment": "智能体异步对比评测任务与报告表",
         },
     )
 
     __enable_auto_id__ = False
     __enable_audit_columns__ = False
 
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="评测报告 ID")
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="评测任务与报告 ID")
     agent_id: Mapped[int] = mapped_column(Integer, index=True, comment="智能体 ID")
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", index=True, comment="发起评测的用户 ID")
+    state: Mapped[str] = mapped_column(String(24), nullable=False, default="completed", server_default="completed", index=True, comment="评测任务状态")
+    source_revision: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="基准对比修订号")
+    target_revision: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="目标对比修订号")
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="评测提交幂等键")
+    error_message: Mapped[str | None] = mapped_column(String(512), nullable=True, comment="任务失败时的脱敏错误说明")
     report: Mapped[dict] = mapped_column(JSON, comment="版本、模型参数、固定样本与逐项结果")
-    revision: Mapped[int] = mapped_column(Integer, default=1, comment="人工复核版本")
-    saved_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), default=shanghai_now, comment="报告保存时间")
+    revision: Mapped[int] = mapped_column(Integer, default=1, comment="人工复核乐观锁版本号")
+    lease_owner: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="当前领取该评测任务的执行器标识")
+    lease_expires_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="执行器租约到期时间")
+    started_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="任务开始执行时间")
+    finished_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="任务结束时间")
+    saved_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), default=shanghai_now, comment="报告创建或保存时间")

@@ -97,8 +97,8 @@ class BaseConfig(BaseSettings):
     DOCS_TITLE: str = "y-point"
     DOCS_DESCRIPTION: str = "description"
     DOCS_SUMMARY: str = "I hope every day is fulfilling, and everything follows best practices."
-    DOCS_VERSION: str = "1.0.0"
-    DOCS_OPENAPI_URL: str = "/api/v1/openapi.json"
+    DOCS_VERSION: str = "2.0.0"
+    DOCS_OPENAPI_URL: str = "/api/v2/openapi.json"
     DOCS_ENABLE: bool = True
 
     APP_NAME: str = "yangyuexiong"
@@ -112,7 +112,7 @@ class BaseConfig(BaseSettings):
 
     ALLOW_ORIGINS: list[str] = ["*"]
     ALLOW_CREDENTIALS: bool = False
-    ALLOW_METHODS: list[str] = ["*"]
+    ALLOW_METHODS: list[str] = ["GET", "POST", "OPTIONS", "HEAD"]
     ALLOW_HEADERS: list[str] = ["*"]
 
     MYSQL_HOSTNAME: str = "127.0.0.1"

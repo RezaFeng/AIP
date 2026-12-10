@@ -16,7 +16,13 @@ from app.db.session import close_db, init_db
 from app.tasks.scheduler import scheduler
 
 project_config = get_config()
+_STARTUP_HOOKS: dict[str, Callable[[], Awaitable[None]]] = {}
 _SHUTDOWN_HOOKS: dict[str, Callable[[], Awaitable[None]]] = {}
+
+
+def register_startup_hook(name: str, hook: Callable[[], Awaitable[None]]) -> None:
+    """注册应用启动时执行的异步初始化钩子（按名称幂等覆盖）。"""
+    _STARTUP_HOOKS[name] = hook
 
 
 def register_shutdown_hook(name: str, hook: Callable[[], Awaitable[None]]) -> None:
@@ -93,6 +99,8 @@ async def startup_event(app: FastAPI) -> None:
         await _init_db()
         if project_config.REDIS_ENABLED:
             await _init_redis()
+        for name, hook in list(_STARTUP_HOOKS.items()):
+            await hook()
     except Exception:
         logger.exception("应用启动失败，开始回收资源")
         await _shutdown_scheduler()

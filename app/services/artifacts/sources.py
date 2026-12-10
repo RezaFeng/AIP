@@ -8,7 +8,9 @@
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.enums.common import MessageRole
 from app.models.artifact import ArtifactSource
+from app.models.run import AgentMessageAttachment, AgentRunMessage
 
 
 async def load_read_source_artifact_ids(db: AsyncSession, owner_id: int, target_ids: list[str]) -> dict[str, list[str]]:
@@ -26,3 +28,26 @@ async def load_read_source_artifact_ids(db: AsyncSession, owner_id: int, target_
     for target_id, source_id in rows:
         by_target.setdefault(target_id, []).append(source_id)
     return by_target
+
+
+async def load_run_context_artifact_ids(db: AsyncSession, owner_id: int, run_ids: list[str]) -> dict[str, list[str]]:
+    """返回各 Run 用户消息曾选入模型上下文的上传文件 ID。"""
+    if not run_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(AgentRunMessage.run_id, AgentMessageAttachment.artifact_id)
+            .join(AgentMessageAttachment, AgentMessageAttachment.message_id == AgentRunMessage.id)
+            .where(
+                AgentRunMessage.run_id.in_(run_ids),
+                AgentRunMessage.owner_id == owner_id,
+                AgentRunMessage.role == MessageRole.USER,
+                AgentMessageAttachment.included_in_context.is_(True),
+            )
+            .order_by(AgentRunMessage.id, AgentMessageAttachment.position),
+        )
+    ).all()
+    by_run: dict[str, list[str]] = {}
+    for run_id, artifact_id in rows:
+        by_run.setdefault(run_id, []).append(artifact_id)
+    return by_run

@@ -149,7 +149,13 @@ class OcrResult:
     latency_ms: int
 
 
-def resolve_single_endpoint(model: ModelCatalog, provider: ProviderConnection, *, endpoint_id: int | None = None) -> ResolvedEndpoint:
+def resolve_single_endpoint(
+    model: ModelCatalog,
+    provider: ProviderConnection,
+    *,
+    external_id: str | None = None,
+    endpoint_id: int | None = None,
+) -> ResolvedEndpoint:
     dialect = resolve_dialect(
         provider.kind,
         getattr(model, "model_family", ModelFamily.GENERAL),
@@ -160,7 +166,7 @@ def resolve_single_endpoint(model: ModelCatalog, provider: ProviderConnection, *
         provider_id=provider.id,
         provider_kind=provider.kind,
         base_url=provider.base_url,
-        external_id=model.external_id,
+        external_id=external_id or getattr(model, "external_id", None) or model.display_name,
         auth_type=getattr(provider, "auth_type", "bearer"),
         auth_config=dict(getattr(provider, "auth_config", None) or {}),
         encrypted_credentials=provider.encrypted_credentials,
@@ -181,7 +187,8 @@ async def load_model_endpoints(
     model: ModelCatalog,
     primary_provider: ProviderConnection | None = None,
 ) -> list[ResolvedEndpoint]:
-    """加载逻辑模型下全部已启用且通道有效的物理推理副本；若尚未登记副本则回退主通道。"""
+    """加载逻辑模型下全部已启用且通道有效的物理推理副本。"""
+    del primary_provider
     rows = (
         await db.execute(
             select(ModelEndpoint, ProviderConnection)
@@ -193,7 +200,7 @@ async def load_model_endpoints(
                 ProviderConnection.is_deleted == 0,
                 ProviderConnection.status == 1,
             )
-            .order_by(ModelEndpoint.priority.asc(), ModelEndpoint.id.asc())
+            .order_by(ModelEndpoint.priority.asc(), ModelEndpoint.weight.desc(), ModelEndpoint.id.asc())
         )
     ).all()
     resolved: list[ResolvedEndpoint] = []
@@ -225,12 +232,7 @@ async def load_model_endpoints(
                 dialect=dialect,
             )
         )
-    if resolved:
-        return resolved
-    provider = primary_provider or await db.get(ProviderConnection, model.provider_id)
-    if provider is not None and provider.is_deleted == 0 and provider.status == 1:
-        return [resolve_single_endpoint(model, provider)]
-    return []
+    return resolved
 
 
 def _serialize_message(message: BaseMessage) -> dict[str, Any]:
@@ -967,7 +969,7 @@ class _StructuredOutputRunnable(Runnable):
 
 def build_chat_model(
     model: ModelCatalog,
-    provider: ProviderConnection,
+    provider: ProviderConnection | None = None,
     *,
     endpoints: Sequence[ResolvedEndpoint] | None = None,
     temperature: Decimal | float | None = None,
@@ -978,13 +980,20 @@ def build_chat_model(
     redis_enabled: bool = False,
 ) -> BaseChatModel:
     """构造基于内网连接池与方言矩阵的 GatewayChatModel。"""
-    if model.provider_id != provider.id or model.status != 1 or provider.status != 1 or model.is_deleted != 0 or provider.is_deleted != 0:
-        raise CustomException(status_code=409, custom_code=10005, detail="模型或推理通道不可用")
+    if model.status != 1 or model.is_deleted != 0:
+        raise CustomException(status_code=409, error_code="MODEL_UNAVAILABLE", detail="模型不可用")
+    if provider is not None and (provider.status != 1 or provider.is_deleted != 0):
+        raise CustomException(status_code=409, error_code="PROVIDER_UNAVAILABLE", detail="推理通道不可用")
     if max_output_tokens is ...:
         max_output_tokens = None
-    resolved_endpoints = tuple(endpoints) if endpoints else (resolve_single_endpoint(model, provider),)
+    if endpoints:
+        resolved_endpoints = tuple(endpoints)
+    elif provider is not None:
+        resolved_endpoints = (resolve_single_endpoint(model, provider),)
+    else:
+        raise CustomException(status_code=409, error_code="NO_ACTIVE_ENDPOINTS", detail="模型缺少可用的物理推理节点")
     return GatewayChatModel(
-        model_name=model.external_id,
+        model_name=resolved_endpoints[0].external_id,
         endpoints=resolved_endpoints,
         temperature=float(temperature) if temperature is not None else None,
         max_tokens=max_output_tokens,

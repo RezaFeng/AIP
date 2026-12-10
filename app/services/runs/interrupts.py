@@ -401,3 +401,37 @@ async def resolve_interrupt(
         await transition_run_state(db, run, RunState.CANCELLED, now=now, failure_code="interrupt_cancelled")
     await db.refresh(interrupt)
     return interrupt
+
+
+async def resolve_interrupt_by_id(
+    db: AsyncSession,
+    *,
+    run_id: str,
+    interrupt_id: str,
+    owner_id: int,
+    kind: str,
+    decision: str,
+    decisions: list[dict] | None = None,
+    answer: dict | None = None,
+    scope: SessionApprovalScope = SessionApprovalScope.ONCE,
+    run_settings: RunRuntimeSettings | None = None,
+) -> RunInterrupt:
+    """按路径 interrupt_id 与强类型 kind 解决中断请求（拒绝 delegation 手动提交）。"""
+    interrupt = await db.get(RunInterrupt, interrupt_id)
+    if interrupt is None or interrupt.run_id != run_id or interrupt.owner_id != owner_id:
+        raise RunNotFoundError("中断请求不存在")
+    if interrupt.kind == InterruptKind.DELEGATION:
+        raise RunConflictError("子代理委派中断由系统自动唤醒，不支持手动恢复")
+    if str(interrupt.kind) != kind:
+        raise ValueError(f"中断类型不匹配：当前中断为 {interrupt.kind}")
+    return await resolve_interrupt(
+        db,
+        run_id,
+        owner_id,
+        decision,
+        expected_interrupt_id=interrupt_id,
+        decisions=decisions,
+        answer=answer,
+        scope=scope,
+        run_settings=run_settings,
+    )

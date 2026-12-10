@@ -67,7 +67,11 @@ from app.services.harness.graph import (
     open_async_checkpointer,
 )
 from app.services.harness.prompts import UntrustedDocument, build_untrusted_context_message
-from app.services.providers.availability import record_model_availability, resolve_default_model
+from app.services.providers.availability import (
+    record_model_availability,
+    resolve_default_model,
+    resolve_primary_endpoint_and_provider,
+)
 from app.services.providers.dialects import ProviderTimeoutError, classify_model_failure, public_reasoning_text
 from app.services.providers.gateway import RequestContext, build_chat_model, load_model_endpoints, reported_detailed_usage
 from app.services.runs.events import (
@@ -240,7 +244,7 @@ async def observe_context_budget(
         )
 
 
-def record_runtime_call(
+async def record_runtime_call(
     db: AsyncSession,
     run: AgentRun,
     catalog_model: ModelCatalog | None,
@@ -278,14 +282,17 @@ def record_runtime_call(
             ttft_ms = details["ttft_ms"]
         if details["endpoint_id"] is not None:
             endpoint_id = details["endpoint_id"]
+    primary_pair = await resolve_primary_endpoint_and_provider(db, catalog_model.id, require_enabled=False)
+    resolved_provider_id = primary_pair[1].id if primary_pair is not None else 0
+    resolved_external_id = primary_pair[0].external_id if primary_pair is not None else catalog_model.display_name
     db.add(
         ModelCallRecord(
             actor_id=run.owner_id,
-            provider_id=catalog_model.provider_id,
+            provider_id=resolved_provider_id,
             model_id=catalog_model.id,
             endpoint_id=endpoint_id,
             run_id=run.id,
-            external_id=catalog_model.external_id,
+            external_id=resolved_external_id,
             call_type="runtime_run",
             available=failure is None,
             latency_ms=round((time.perf_counter() - started) * 1000),
@@ -324,14 +331,14 @@ async def finish_interrupted(
             try:
                 if run.state == RunState.CANCEL_REQUESTED and run.lease_token == lease_token:
                     interrupted_result = await acknowledge_cancel(db, run_id, lease_token)
-                    record_runtime_call(db, run, catalog_model, started, failure="cancelled", messages=model_usage)
+                    await record_runtime_call(db, run, catalog_model, started, failure="cancelled", messages=model_usage)
                 elif run.state == RunState.RUNNING and run.lease_token == lease_token:
                     if failure_code in set(RunTimeoutReason):
                         interrupted_result = await timeout_run(db, run_id, lease_token, failure_code)
                     else:
                         interrupted_result = await fail_run(db, run_id, lease_token, failure_code)
                     await record_model_availability(db, catalog_model, failure=failure_code)
-                    record_runtime_call(
+                    await record_runtime_call(
                         db,
                         run,
                         catalog_model,
@@ -538,13 +545,18 @@ async def prepare_run_context(
         if image_blocks
         else input_text
     )
+    primary_ep_pair = (
+        await resolve_primary_endpoint_and_provider(db, catalog_model.id, require_enabled=False)
+        if catalog_model is not None
+        else None
+    )
     runtime_config = RuntimeRunConfig.from_run(
         run,
         toolset.tools,
         tool_specs=toolset.tool_specs,
         context_window=catalog_model.context_window if catalog_model is not None else None,
         model_name=catalog_model.display_name if catalog_model is not None else None,
-        model_external_id=catalog_model.external_id if catalog_model is not None else None,
+        model_external_id=primary_ep_pair[0].external_id if primary_ep_pair is not None else None,
         recursion_limit=active_settings.run.recursion_limit,
     )
     try:
@@ -582,7 +594,7 @@ async def prepare_run_context(
         thread_id=thread_id,
         session_id=run.session_id,
         agent_id=run.agent_id,
-        provider_id=catalog_model.provider_id if catalog_model is not None else None,
+        provider_id=primary_ep_pair[1].id if primary_ep_pair is not None else None,
         budgets=RunBudgets(
             tool_timeout_seconds=run.tool_timeout_seconds,
             model_timeout_seconds=run.model_timeout_seconds,
@@ -928,7 +940,7 @@ async def handle_execution_exception(ctx: RunExecutionContext, exc: BaseExceptio
             run = await db.get(AgentRun, ctx.run_id)
             if run is not None and run.state == RunState.CANCEL_REQUESTED and run.lease_token == ctx.lease_token:
                 cancelled_result = await acknowledge_cancel(db, ctx.run_id, ctx.lease_token)
-                record_runtime_call(db, run, ctx.catalog_model, ctx.started, failure="cancelled")
+                await record_runtime_call(db, run, ctx.catalog_model, ctx.started, failure="cancelled")
             else:
                 return run
         await notify_run_event(ctx.run_id, terminal=True, redis_enabled=ctx.settings.run.redis_enabled)
@@ -1050,7 +1062,7 @@ async def run_loop(
                 graph_interrupt_id=graph_interrupt_id,
                 secret_key=ctx.settings.run.secret_key,
             )
-            record_runtime_call(db, ctx.run, ctx.catalog_model, ctx.started, failure=None, messages=new_messages)
+            await record_runtime_call(db, ctx.run, ctx.catalog_model, ctx.started, failure=None, messages=new_messages)
             await record_model_availability(db, ctx.catalog_model, failure=None, available=True)
             paused_run = await db.get(AgentRun, ctx.run_id)
             pending_notifications = dict(db.info.pop("_pending_run_notifications", {}))
@@ -1082,7 +1094,7 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
         if user is None or user.status != 1 or user.is_deleted != 0:
             await request_cancel(db, ctx.run_id, ctx.run.owner_id)
             final_result = await acknowledge_cancel(db, ctx.run_id, ctx.lease_token)
-            record_runtime_call(db, ctx.run, ctx.catalog_model, ctx.started, failure="cancelled", messages=outcome.new_messages)
+            await record_runtime_call(db, ctx.run, ctx.catalog_model, ctx.started, failure="cancelled", messages=outcome.new_messages)
         else:
             if ctx.should_emit_buffered_text():
                 await append_running_events(
@@ -1102,7 +1114,7 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
                 final_text=final_text,
                 artifact_settings=ctx.settings.artifact,
             )
-            record_runtime_call(db, ctx.run, ctx.catalog_model, ctx.started, failure=None, messages=outcome.new_messages)
+            await record_runtime_call(db, ctx.run, ctx.catalog_model, ctx.started, failure=None, messages=outcome.new_messages)
             await record_model_availability(db, ctx.catalog_model, failure=None, available=True)
         pending_notifications = dict(db.info.pop("_pending_run_notifications", {}))
     await notify_run_event(ctx.run_id, terminal=True, redis_enabled=ctx.settings.run.redis_enabled)
@@ -1184,7 +1196,7 @@ async def execute_text_run(
                     sessions=ctx.sessions,
                     run_id=ctx.run_id,
                     model_timeout_seconds=ctx.run.model_timeout_seconds,
-                    provider_id=ctx.catalog_model.provider_id if ctx.catalog_model is not None else None,
+                    provider_id=ctx.context.provider_id,
                     max_retries=ctx.settings.run.model_retry_max_attempts,
                     retry_delay_seconds=ctx.settings.run.model_retry_delay_seconds,
                     messages=messages,

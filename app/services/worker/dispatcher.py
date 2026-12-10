@@ -16,7 +16,11 @@ from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, RunInterrupt
 from app.services.agents.access import can_access_run_agent
 from app.services.harness.engine import ModelResolver, execute_text_run
-from app.services.providers.availability import check_model_eligibility, resolve_default_model
+from app.services.providers.availability import (
+    check_model_eligibility,
+    resolve_default_model,
+    resolve_primary_endpoint_and_provider,
+)
 from app.services.providers.gateway import RequestContext, build_chat_model, load_model_endpoints
 from app.services.runs.hooks import iter_run_dispatch_filters
 from app.services.runs.lifecycle import RunConflictError
@@ -29,11 +33,12 @@ async def _pick_run_model_and_provider(
     run: AgentRun,
 ) -> tuple[ModelCatalog, ProviderConnection]:
     primary_model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
-    primary_provider = (
-        await db.get(ProviderConnection, primary_model.provider_id)
+    primary_pair = (
+        await resolve_primary_endpoint_and_provider(db, primary_model.id, require_enabled=True)
         if primary_model is not None
         else None
     )
+    primary_provider = primary_pair[1] if primary_pair is not None else None
     primary_available = (
         primary_model is not None
         and primary_model.status == 1
@@ -69,11 +74,12 @@ async def _pick_run_model_and_provider(
             if candidate_id == run.model_id:
                 continue
             cand_model = await db.get(ModelCatalog, candidate_id)
-            cand_provider = (
-                await db.get(ProviderConnection, cand_model.provider_id)
+            cand_pair = (
+                await resolve_primary_endpoint_and_provider(db, cand_model.id, require_enabled=True)
                 if cand_model is not None
                 else None
             )
+            cand_provider = cand_pair[1] if cand_pair is not None else None
             if (
                 cand_model is not None
                 and cand_provider is not None
@@ -145,11 +151,12 @@ async def resolve_summary_model(
         agent = await db.get(AgentConfig, run.agent_id)
         if agent is not None and agent.summary_model_id is not None:
             cand_model = await db.get(ModelCatalog, agent.summary_model_id)
-            cand_provider = (
-                await db.get(ProviderConnection, cand_model.provider_id)
+            cand_pair = (
+                await resolve_primary_endpoint_and_provider(db, cand_model.id, require_enabled=True)
                 if cand_model is not None
                 else None
             )
+            cand_provider = cand_pair[1] if cand_pair is not None else None
             if (
                 cand_model is not None
                 and cand_provider is not None

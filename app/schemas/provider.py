@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
-"""内网多模态模型供应商、节点池与能力探测接口结构。"""
+"""内网多模态模型供应商、逻辑模型、节点池、默认槽位与能力探测接口契约（v2）。"""
 
-from datetime import datetime
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, model_validator
@@ -15,6 +14,8 @@ from app.core.enums.model import (
     ProviderAuthType,
     ProviderKind,
 )
+from app.core.enums.run import SessionModelReason
+from app.core.http import UtcDatetime
 
 Capability = ModelCapability
 ProbeCapability = Literal[
@@ -77,17 +78,9 @@ class ProviderUpdateIn(BaseModel):
     kind: ProviderKind | None = Field(default=None, description="推理引擎或协议类型", examples=["sglang"])
     base_url: BaseUrl | None = Field(default=None, description="推理服务根地址", examples=["http://192.168.7.154:8000/v1"])
     auth_type: ProviderAuthType | None = Field(default=None, description="认证策略", examples=["api_key_header"])
-    auth_config: dict[str, Any] | None = Field(
-        default=None,
-        description="非敏感认证配置与动态透传头映射",
-        examples=[{"header_name": "X-Api-Key"}],
-    )
+    auth_config: dict[str, Any] | None = Field(default=None, description="非敏感认证配置与动态透传头映射", examples=[{"header_name": "X-Api-Key"}])
     api_key: SecretStr | None = Field(default=None, description="接口主密钥；省略保留，传 null 清除", examples=["sk-new-token"])
-    custom_headers: dict[str, SecretStr] | None = Field(
-        default=None,
-        description="敏感自定义请求头；省略保留，传 null 清除",
-        examples=[{"X-Auth-Token": "new-secret"}],
-    )
+    custom_headers: dict[str, SecretStr] | None = Field(default=None, description="敏感自定义请求头；省略保留，传 null 清除", examples=[{"X-Auth-Token": "new-secret"}])
     access_key: SecretStr | None = Field(default=None, description="HMAC/AK-SK Access Key；省略保留，传 null 清除", examples=["ak-new"])
     secret_key: SecretStr | None = Field(default=None, description="HMAC/AK-SK Secret Key；省略保留，传 null 清除", examples=["sk-new"])
     client_id: SecretStr | None = Field(default=None, description="OAuth2 客户端 ID；省略保留，传 null 清除", examples=["client-new"])
@@ -103,7 +96,7 @@ class ProviderUpdateIn(BaseModel):
 
 
 class ProviderOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
+    model_config = ConfigDict(from_attributes=True, populate_by_name=True)
 
     id: int = Field(description="供应商连接 ID", examples=[1])
     name: str = Field(description="供应商连接名称", examples=["内网 vLLM 集群 A"])
@@ -122,6 +115,16 @@ class ProviderOut(BaseModel):
     remark: str | None = Field(default=None, description="备注", examples=["内网推理通道"])
     status: int | None = Field(description="状态：1 启用，0 停用", examples=[1])
     creator_id: int = Field(description="创建人 ID", examples=[1])
+    version: int = Field(default=1, description="并发乐观锁版本号", examples=[1])
+    created_at: UtcDatetime = Field(validation_alias="create_time", description="创建时间（UTC）", examples=["2026-12-10T10:00:00Z"])
+    updated_at: UtcDatetime = Field(validation_alias="update_time", description="更新时间（UTC）", examples=["2026-12-10T10:00:00Z"])
+
+
+class ProviderPageOut(BaseModel):
+    items: list[ProviderOut] = Field(description="当前页推理通道列表", examples=[[]])
+    total: int = Field(ge=0, description="符合条件的推理通道总数", examples=[2])
+    page: int = Field(ge=1, description="当前页码", examples=[1])
+    page_size: int = Field(ge=1, description="每页数量", examples=[20])
 
 
 class ProviderKindOut(BaseModel):
@@ -167,14 +170,13 @@ class ModelEndpointOut(BaseModel):
     max_concurrency: int | None = Field(default=None, description="节点最大在途并发数", examples=[16])
     enabled: bool = Field(description="是否参与调度", examples=[True])
     remark: str | None = Field(default=None, description="副本节点备注", examples=["主节点"])
+    version: int = Field(default=1, description="并发乐观锁版本号", examples=[1])
 
 
 class ModelCreateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    provider_id: int = Field(gt=0, description="主推理通道连接 ID", examples=[1])
-    external_id: ExternalModelId = Field(description="主节点上游模型 ID", examples=["Qwen3-32B"])
-    display_name: DisplayName = Field(description="模型显示名称", examples=["Qwen3 32B"])
+    display_name: DisplayName = Field(description="逻辑模型显示名称", examples=["Qwen3 32B"])
     model_kind: ModelKind = Field(default=ModelKind.CHAT, description="模型模态类别", examples=["chat"])
     model_family: ModelFamily = Field(default=ModelFamily.GENERAL, description="模型族预设标识", examples=["qwen"])
     capabilities: list[Capability] = Field(default_factory=list, description="模型声明的能力标签", examples=[["text", "streaming", "tools"]])
@@ -183,12 +185,17 @@ class ModelCreateIn(BaseModel):
     embedding_dimensions: int | None = Field(default=None, gt=0, description="向量模型输出维度", examples=[1024])
     dialect_config: dict[str, Any] = Field(default_factory=dict, description="引擎与模型族方言覆盖配置", examples=[{}])
     status: Literal[0, 1] = Field(default=1, description="状态：1 启用，0 停用", examples=[1])
+    endpoints: list[ModelEndpointIn] = Field(
+        min_length=1,
+        max_length=32,
+        description="初始绑定的物理推理节点列表（至少 1 个）",
+        examples=[[{"provider_id": 1, "external_id": "Qwen3-32B"}]],
+    )
 
 
 class ModelUpdateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    external_id: ExternalModelId | None = Field(default=None, description="主节点上游模型 ID", examples=["Qwen3-32B"])
     display_name: DisplayName | None = Field(default=None, description="模型显示名称", examples=["Qwen3 32B"])
     model_kind: ModelKind | None = Field(default=None, description="模型模态类别", examples=["chat"])
     model_family: ModelFamily | None = Field(default=None, description="模型族预设标识", examples=["qwen"])
@@ -200,18 +207,28 @@ class ModelUpdateIn(BaseModel):
     status: Literal[0, 1] | None = Field(default=None, description="状态：1 启用，0 停用", examples=[1])
 
 
-class ModelDefaultIn(BaseModel):
+class ModelDefaultsOut(BaseModel):
+    chat_default: int | None = Field(default=None, description="平台默认对话模型 ID", examples=[1, None])
+    summary_default: int | None = Field(default=None, description="平台默认摘要快模型 ID", examples=[2, None])
+    embedding_default: int | None = Field(default=None, description="平台默认向量模型 ID", examples=[None])
+    rerank_default: int | None = Field(default=None, description="平台默认重排模型 ID", examples=[None])
+    ocr_default: int | None = Field(default=None, description="平台默认 OCR 模型 ID", examples=[None])
+
+
+class ModelDefaultsUpdateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    slot: ModelDefaultSlot = Field(default=ModelDefaultSlot.CHAT, description="要分配的平台默认角色槽位", examples=["chat_default"])
+    chat_default: int | None = Field(default=None, gt=0, description="对话默认槽位模型 ID；传 null 清除", examples=[1, None])
+    summary_default: int | None = Field(default=None, gt=0, description="摘要默认槽位模型 ID；传 null 清除", examples=[2, None])
+    embedding_default: int | None = Field(default=None, gt=0, description="向量默认槽位模型 ID；传 null 清除", examples=[None])
+    rerank_default: int | None = Field(default=None, gt=0, description="重排默认槽位模型 ID；传 null 清除", examples=[None])
+    ocr_default: int | None = Field(default=None, gt=0, description="OCR 默认槽位模型 ID；传 null 清除", examples=[None])
 
 
 class ModelOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
+    model_config = ConfigDict(from_attributes=True, populate_by_name=True)
 
-    id: int = Field(description="模型 ID", examples=[1])
-    provider_id: int = Field(description="主推理通道连接 ID", examples=[1])
-    external_id: str = Field(description="主节点上游模型 ID", examples=["Qwen3-32B"])
+    id: int = Field(description="逻辑模型 ID", examples=[1])
     display_name: str = Field(description="模型显示名称", examples=["Qwen3 32B"])
     model_kind: ModelKind = Field(description="模型模态类别", examples=["chat"])
     model_family: ModelFamily = Field(description="模型族预设标识", examples=["qwen"])
@@ -219,26 +236,31 @@ class ModelOut(BaseModel):
     verified_capabilities: list[Capability] = Field(description="实际探测通过的模型能力", examples=[["text"]])
     capabilities_verified: bool = Field(description="声明能力是否全部已验证", examples=[False])
     availability_failure: str | None = Field(default=None, description="最近确认的模型访问故障", examples=[None])
-    availability_checked_at: datetime | None = Field(default=None, description="最近模型访问状态核验时间", examples=["2026-12-10T18:00:00"])
+    availability_checked_at: UtcDatetime | None = Field(default=None, description="最近模型访问状态核验时间（UTC）", examples=["2026-12-10T10:00:00Z"])
     context_window: int | None = Field(default=None, description="上下文窗口大小（Token 数）", examples=[131072])
     max_output_tokens: int | None = Field(default=None, description="模型物理最大输出 Token 数", examples=[16384])
     embedding_dimensions: int | None = Field(default=None, description="向量模型输出维度", examples=[1024])
     dialect_config: dict[str, Any] = Field(default_factory=dict, description="引擎与模型族方言覆盖配置", examples=[{}])
-    is_default: bool = Field(description="是否为默认对话模型", examples=[True])
-    default_slot: str | None = Field(default=None, description="已分配的平台角色默认槽位", examples=["chat_default"])
-    endpoint_count: int = Field(default=1, description="已启用的物理副本节点数量", examples=[1])
+    default_slots: list[ModelDefaultSlot] = Field(default_factory=list, description="该模型当前绑定的平台默认槽位列表", examples=[["chat_default"]])
+    endpoint_count: int = Field(default=0, description="已启用的物理副本节点数量", examples=[1])
+    primary_provider_id: int | None = Field(default=None, description="最高优先级物理节点所属推理通道 ID", examples=[1, None])
+    primary_provider_name: str | None = Field(default=None, description="最高优先级物理节点所属推理通道名称", examples=["内网 vLLM", None])
+    primary_external_id: str | None = Field(default=None, description="最高优先级物理节点的上游模型 ID", examples=["Qwen3-32B", None])
+    selectable: bool | None = Field(default=None, description="当以 usable 视图查询时表示当前上下文是否可选", examples=[True, None])
+    reason: SessionModelReason | None = Field(default=None, description="不可选原因码", examples=[None])
+    notice: str | None = Field(default=None, description="不可选或故障原因说明", examples=[None])
     status: int | None = Field(description="状态：1 启用，0 停用", examples=[1])
     creator_id: int = Field(description="创建人 ID", examples=[1])
+    version: int = Field(default=1, description="并发乐观锁版本号", examples=[1])
+    created_at: UtcDatetime = Field(validation_alias="create_time", description="创建时间（UTC）", examples=["2026-12-10T10:00:00Z"])
+    updated_at: UtcDatetime = Field(validation_alias="update_time", description="更新时间（UTC）", examples=["2026-12-10T10:00:00Z"])
 
 
-class AgentModelOptionOut(BaseModel):
-    selectable: bool = Field(default=True, description="是否可用于 Agent 对话", examples=[True])
-    notice: str | None = Field(default=None, description="不可用原因与修复指引", examples=[None])
-    id: int = Field(description="可选模型 ID", examples=[1])
-    display_name: str = Field(description="模型显示名称", examples=["Qwen3 32B"])
-    model_kind: ModelKind = Field(default=ModelKind.CHAT, description="模型模态类别", examples=["chat"])
-    model_family: ModelFamily = Field(default=ModelFamily.GENERAL, description="模型族标识", examples=["qwen"])
-    context_window: int | None = Field(default=None, description="上下文窗口大小（Token 数）", examples=[131072])
+class ModelPageOut(BaseModel):
+    items: list[ModelOut] = Field(description="当前页逻辑模型列表", examples=[[]])
+    total: int = Field(ge=0, description="符合条件的模型总数", examples=[10])
+    page: int = Field(ge=1, description="当前页码", examples=[1])
+    page_size: int = Field(ge=1, description="每页数量", examples=[20])
 
 
 class ModelImportItem(BaseModel):
@@ -268,8 +290,8 @@ class ModelImportIn(BaseModel):
 
 
 class ModelImportOut(BaseModel):
-    created: list[ModelOut] = Field(description="本次新增或恢复的模型", examples=[[]])
-    skipped_existing: list[str] = Field(description="已存在并跳过的模型 ID", examples=[["Qwen3-32B"]])
+    created: list[ModelOut] = Field(description="本次新增的模型", examples=[[]])
+    skipped_existing: list[str] = Field(description="已存在并跳过的上游模型 ID", examples=[["Qwen3-32B"]])
 
 
 class DiscoveredModelOut(BaseModel):
@@ -324,23 +346,17 @@ class ModelTestOut(BaseModel):
     failure: ModelProbeFailure | None = Field(default=None, description="探测失败原因", examples=["rate_limit"])
 
 
-class CapabilityTestIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    capability: ProbeCapability = Field(description="本次要验证的单项能力", examples=["streaming"])
-
-
-class CapabilityBatchTestIn(BaseModel):
+class ModelProbeIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     capabilities: list[ProbeCapability] | None = Field(
         default=None,
-        description="要并发验证的能力列表；省略时验证模型已声明的全部能力",
+        description="要并发验证的能力列表；省略时验证模型已声明的全部能力或默认基础能力",
         examples=[["text", "streaming", "tools"]],
     )
 
     @model_validator(mode="after")
-    def _dedupe(self) -> "CapabilityBatchTestIn":
+    def _dedupe(self) -> "ModelProbeIn":
         if self.capabilities is not None:
             self.capabilities = list(dict.fromkeys(self.capabilities))
         return self
@@ -355,13 +371,13 @@ class CapabilityTestOut(BaseModel):
     verified_capabilities: list[Capability] = Field(description="当前已通过探测的能力", examples=[["text", "streaming"]])
 
 
-class CapabilityBatchTestOut(BaseModel):
+class ModelProbeOut(BaseModel):
     results: list[CapabilityTestOut] = Field(description="各项能力的并发验证结果列表", examples=[[]])
     verified_capabilities: list[Capability] = Field(description="验证汇总后的已通过能力", examples=[["text", "streaming"]])
 
 
 class ModelCallOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
+    model_config = ConfigDict(from_attributes=True, populate_by_name=True)
 
     id: int = Field(description="调用记录 ID", examples=[1])
     actor_id: int = Field(description="发起调用的用户 ID", examples=[1])
@@ -380,11 +396,11 @@ class ModelCallOut(BaseModel):
     output_tokens: int | None = Field(default=None, description="输出 Token 数", examples=[128])
     cached_input_tokens: int | None = Field(default=None, description="KV-Cache 命中 Token 数", examples=[384])
     reasoning_tokens: int | None = Field(default=None, description="推理思考 Token 数", examples=[64])
-    create_time: datetime = Field(description="调用记录创建时间", examples=["2026-12-10T18:00:00"])
+    created_at: UtcDatetime = Field(validation_alias="create_time", description="调用记录创建时间（UTC）", examples=["2026-12-10T10:00:00Z"])
 
 
-class ModelCallPageOut(BaseModel):
-    records: list[ModelCallOut] = Field(description="当前页的模型调用记录", examples=[[]])
-    page: int = Field(description="当前页码", examples=[1])
-    size: int = Field(description="每页数量", examples=[20])
-    total: int = Field(description="符合条件的记录总数", examples=[1])
+class ModelGatewayCallPageOut(BaseModel):
+    items: list[ModelCallOut] = Field(description="当前页的推理网关调用记录", examples=[[]])
+    total: int = Field(ge=0, description="符合条件的记录总数", examples=[1])
+    page: int = Field(ge=1, description="当前页码", examples=[1])
+    page_size: int = Field(ge=1, description="每页数量", examples=[20])

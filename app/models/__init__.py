@@ -4,7 +4,7 @@ from app.models.agent import AgentConfig, AgentRevision, PromptEvaluation
 from app.models.artifact import Artifact, ArtifactSource
 from app.models.auth import Admin, AuditEvent, AuthAttempt, AuthSession
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionShare, McpConnectionTool, RunMcpTool
-from app.models.provider import ModelCatalog, ModelEndpoint, ProviderConnection
+from app.models.provider import ModelCatalog, ModelDefaultSlotBinding, ModelEndpoint, ProviderConnection
 from app.models.run import (
     AgentMessageAttachment,
     AgentRun,
@@ -47,6 +47,7 @@ __all__ = [
     "McpConnectionTool",
     "ModelCallRecord",
     "ModelCatalog",
+    "ModelDefaultSlotBinding",
     "ModelEndpoint",
     "PromptEvaluation",
     "ProviderConnection",

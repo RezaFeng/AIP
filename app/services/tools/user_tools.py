@@ -15,7 +15,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, StructuredTool
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
-from sqlalchemy import delete, or_, select, tuple_, update
+from sqlalchemy import delete, func, or_, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -850,42 +850,89 @@ def _prepare_tool_fields(kind: str, name: str, fields: dict) -> tuple[dict, str,
     return fields, effect, approval, digest
 
 
-async def list_user_tool_catalog(db: AsyncSession, actor_id: int) -> dict:
-    items = (
-        await db.scalars(
-            select(UserTool)
-            .where(
-                UserTool.is_deleted == 0,
-                UserTool.kind == ToolKind.SCRIPT,
-                or_(UserTool.owner_id == actor_id, (UserTool.visibility == Visibility.PUBLIC) & UserTool.enabled.is_(True)),
+def list_builtin_capabilities() -> list[dict[str, Any]]:
+    return [
+        {
+            "model_name": item["model_name"],
+            "display_name": item.get("display_name"),
+            "description": item["description"],
+            "tier": item.get("tier", "system"),
+            "capability_key": item.get("capability_key"),
+        }
+        for item in list_builtin_tools()
+    ]
+
+
+async def list_script_tools_page(
+    db: AsyncSession,
+    actor_id: int,
+    *,
+    query: str | None = None,
+    visibility: Visibility | None = None,
+    enabled: bool | None = None,
+    page: int = 1,
+    page_size: int = 20,
+) -> dict[str, Any]:
+    conditions = [
+        UserTool.is_deleted == 0,
+        UserTool.kind == ToolKind.SCRIPT,
+        or_(UserTool.owner_id == actor_id, (UserTool.visibility == Visibility.PUBLIC) & UserTool.enabled.is_(True)),
+    ]
+    if visibility is not None:
+        conditions.append(UserTool.visibility == visibility)
+    if enabled is not None:
+        conditions.append(UserTool.enabled.is_(enabled))
+    if query and query.strip():
+        pattern = f"%{query.strip()}%"
+        conditions.append(
+            or_(
+                UserTool.name.ilike(pattern),
+                UserTool.display_name.ilike(pattern),
+                UserTool.description.ilike(pattern),
             )
-            .order_by(UserTool.id.desc()),
         )
-    ).all()
+    total = int(await db.scalar(select(func.count(UserTool.id)).where(*conditions)) or 0)
+    rows = list(
+        (
+            await db.scalars(
+                select(UserTool)
+                .where(*conditions)
+                .order_by(UserTool.id.desc())
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+        ).all()
+    )
     return {
-        "builtin": list_builtin_tools(),
-        "user_tools": [await _callable_tool_output(db, item, actor_id) for item in items],
+        "items": [await _callable_tool_output(db, item, actor_id) for item in rows],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
     }
 
 
-async def list_run_tool_invocations(db: AsyncSession, run_id: str, actor_id: int) -> list[dict]:
-    run = await db.get(AgentRun, run_id)
-    if run is None or run.owner_id != actor_id:
-        raise CustomException(status_code=404, custom_code=10002, detail="运行不存在")
-    calls = (await db.scalars(select(ToolInvocation).where(ToolInvocation.run_id == run_id).order_by(ToolInvocation.id))).all()
+async def list_script_tool_versions(db: AsyncSession, tool_id: int, actor_id: int) -> list[dict[str, Any]]:
+    tool = await _owned_script_tool(db, tool_id, actor_id)
+    rows = list(
+        (
+            await db.scalars(
+                select(UserToolVersion)
+                .where(UserToolVersion.tool_id == tool.id, UserToolVersion.is_deleted == 0)
+                .order_by(UserToolVersion.version.desc())
+            )
+        ).all()
+    )
     return [
         {
-            "call_id": item.call_id,
-            "tool_id": item.tool_id,
-            "tool_version": item.tool_version,
-            "mcp_connection_id": item.mcp_connection_id,
-            "mcp_tool_name": item.mcp_tool_name,
-            "state": item.state,
-            "failure_code": item.failure_code,
-            "create_time": item.create_time.isoformat(),
-            "update_time": item.update_time.isoformat(),
+            "version": row.version,
+            "script_language": row.script_language,
+            "requires_approval": row.requires_approval,
+            "verified": row.verified,
+            "content_hash": row.content_hash,
+            "requirements": list(row.requirements or ()),
+            "created_at": row.create_time,
         }
-        for item in calls
+        for row in rows
     ]
 
 
@@ -893,12 +940,12 @@ async def create_user_tool(
     db: AsyncSession,
     *,
     payload: dict,
-    kind: str,
     name: str | None,
     display_name: str | None,
     description: str,
-    visibility: str,
     actor_id: int,
+    kind: str = ToolKind.SCRIPT,
+    visibility: str = Visibility.PRIVATE,
 ) -> dict:
     if visibility != Visibility.PRIVATE:
         raise CustomException(status_code=409, custom_code=10005, detail="脚本需先私有创建并试运行")
@@ -968,7 +1015,7 @@ async def update_user_tool(
 ) -> dict:
     tool = await _owned_script_tool(db, tool_id, actor_id, lock=True)
     if tool.current_version != expected_version:
-        raise CustomException(status_code=409, custom_code=10005, detail="Tool 版本已变化")
+        raise CustomException(status_code=412, custom_code=10005, error_code="ETAG_MISMATCH", detail="Tool 版本已变化，请刷新后重试")
     if any(value is None for value in changes.values()):
         raise CustomException(status_code=400, custom_code=10005, detail="更新字段不能为空")
     previous = await _current_tool_version(db, tool)
@@ -1019,8 +1066,16 @@ async def update_user_tool(
     return await _callable_tool_output(db, tool, actor_id)
 
 
-async def delete_user_tool(db: AsyncSession, tool_id: int, actor_id: int) -> None:
+async def delete_user_tool(
+    db: AsyncSession,
+    tool_id: int,
+    actor_id: int,
+    *,
+    expected_version: int | None = None,
+) -> None:
     tool = await _owned_script_tool(db, tool_id, actor_id, lock=True)
+    if expected_version is not None and tool.current_version != expected_version:
+        raise CustomException(status_code=412, custom_code=10005, error_code="ETAG_MISMATCH", detail="Tool 版本已变化，请刷新后重试")
     await cancel_tool_runs(db, tool)
     tool.is_deleted = 1
     tool.enabled = False
@@ -1095,7 +1150,7 @@ async def retry_user_tool_environment(
 ) -> dict:
     tool = await _owned_script_tool(db, tool_id, actor_id, lock=True)
     if tool.current_version != expected_version:
-        raise CustomException(status_code=409, custom_code=10005, detail="Tool 版本已变化")
+        raise CustomException(status_code=412, custom_code=10005, error_code="ETAG_MISMATCH", detail="Tool 版本已变化，请刷新后重试")
     version = await _current_tool_version(db, tool)
     if version.environment_state == ToolEnvironmentState.READY or (not version.requirements and (version.environment_image is not None or version.verified)):
         fields = version_fields({}, version)

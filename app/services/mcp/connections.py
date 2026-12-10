@@ -1,6 +1,7 @@
+from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -74,22 +75,45 @@ def _build_http_credentials(
     config: dict,
     previous_secret: str | None = None,
     previous_config: dict | None = None,
+    *,
+    fields_set: set[str] | None = None,
 ) -> str | None:
     key, secrets = decrypt_credentials(previous_secret)
     old_mode = (previous_config or {}).get("auth_type", McpAuthType.BEARER if key else McpAuthType.NONE)
-    mode = config.get("auth_type", McpAuthType.BEARER if data.get("bearer_token") else old_mode)
-    incoming = data.get("bearer_token") if mode == McpAuthType.BEARER else data.get("api_key") if mode == McpAuthType.API_KEY else None
-    if data.get("bearer_token") and mode != McpAuthType.BEARER or data.get("api_key") and mode != McpAuthType.API_KEY:
-        raise ValueError("MCP 密钥字段与鉴权方式不一致")
-    changes = normalize_headers(data.get("sensitive_headers") or {}, removal=True)
+    mode = config.get("auth_type", old_mode)
+    provided_fields = fields_set if fields_set is not None else set(data.keys())
+
+    # 统一 secret 字段（支持 JSON Merge Patch：省略保留，显式传 null 清空）
+    incoming: str | None = None
+    clear_primary_key = False
+    if "secret" in provided_fields:
+        raw_secret = data.get("secret")
+        if raw_secret is None:
+            clear_primary_key = True
+        else:
+            if mode == McpAuthType.NONE:
+                raise ValueError("鉴权方式为 none 时不能提供密钥")
+            incoming = raw_secret
+    else:
+        incoming = data.get("bearer_token") if mode == McpAuthType.BEARER else data.get("api_key") if mode == McpAuthType.API_KEY else None
+        if data.get("bearer_token") and mode != McpAuthType.BEARER or data.get("api_key") and mode != McpAuthType.API_KEY:
+            raise ValueError("MCP 密钥字段与鉴权方式不一致")
+
+    if "sensitive_headers" in provided_fields and data.get("sensitive_headers") is None:
+        secrets = {}
+        changes: dict[str, str | None] = {}
+    else:
+        changes = normalize_headers(data.get("sensitive_headers") or {}, removal=True)
+
     if data.get("clear_credentials"):
         if incoming or any(value is not None for value in changes.values()):
             raise ValueError("清除凭据与替换凭据不能同时提交")
         key, secrets = None, {}
     else:
-        if mode != old_mode:
+        if mode != old_mode or clear_primary_key:
             key = None
-        key = incoming or key
+        if incoming:
+            key = incoming
         for name, value in changes.items():
             if value is None:
                 secrets.pop(name, None)
@@ -105,40 +129,35 @@ def _build_http_credentials(
     return previous_secret if key == old_key and secrets == old_secrets else candidate
 
 
-def prepare_connection_payload(data: dict, previous: McpConnection | None = None) -> tuple[dict, str | None]:
+def prepare_connection_payload(
+    data: dict,
+    previous: McpConnection | None = None,
+    *,
+    fields_set: set[str] | None = None,
+) -> tuple[dict, str | None]:
     if data.get("transport", McpTransport.STREAMABLE_HTTP) != McpTransport.STREAMABLE_HTTP:
         raise ValueError("仅支持 Streamable HTTP MCP 连接")
-    url = data.get("url")
+    url = data.get("url") if data.get("url") is not None else (previous.config.get("url") if previous is not None else None)
     if not isinstance(url, str) or not url:
         raise ValueError("HTTP 连接必须提供有效的 MCP URL")
-    stateful = bool(data["stateful"]) if "stateful" in data else bool(previous.config.get("stateful", False) if previous else False)
+    stateful = bool(data["stateful"]) if data.get("stateful") is not None else bool(previous.config.get("stateful", False) if previous else False)
     same_transport = previous is not None and previous.config.get("transport") == McpTransport.STREAMABLE_HTTP
-    if (
-        same_transport
-        and "auth_type" not in previous.config
-        and not any(key in data for key in ("auth_type", "api_key", "api_key_header", "headers", "sensitive_headers"))
-    ):
-        config = {
-            "transport": McpTransport.STREAMABLE_HTTP,
-            "url": url,
-            "stateful": stateful,
-        }
-    else:
-        old_config = dict(previous.config) if same_transport else {}
-        if old_config and "auth_type" not in old_config:
-            old_key, _ = decrypt_credentials(previous.encrypted_credentials)
-            old_config["auth_type"] = McpAuthType.BEARER if old_key else McpAuthType.NONE
-        config = {
-            "transport": McpTransport.STREAMABLE_HTTP,
-            "url": url,
-            "stateful": stateful,
-            **_build_auth_config(data, old_config),
-        }
+    old_config = dict(previous.config) if same_transport else {}
+    if old_config and "auth_type" not in old_config:
+        old_key, _ = decrypt_credentials(previous.encrypted_credentials)
+        old_config["auth_type"] = McpAuthType.BEARER if old_key else McpAuthType.NONE
+    config = {
+        "transport": McpTransport.STREAMABLE_HTTP,
+        "url": url,
+        "stateful": stateful,
+        **_build_auth_config(data, old_config),
+    }
     secret = _build_http_credentials(
         data,
         config,
         previous.encrypted_credentials if same_transport else None,
         previous.config if same_transport else None,
+        fields_set=fields_set,
     )
     _, secret_headers = decrypt_credentials(secret)
     if secret_headers:
@@ -151,6 +170,8 @@ def connection_output(item: McpConnection, *, tools: list[dict] | None = None) -
     http = item.config.get("transport") == McpTransport.STREAMABLE_HTTP
     payload = {
         "id": item.id,
+        "owner_id": item.owner_id,
+        "can_edit": True,
         "name": item.name,
         "version": item.version,
         "enabled": item.enabled,
@@ -229,10 +250,10 @@ async def list_owned_connections(db: AsyncSession, actor_id: int) -> list[dict]:
 
 
 async def create_owned_connection(db: AsyncSession, actor_id: int, body) -> dict:
-    data = body.model_dump(exclude_none=True, exclude_unset=True)
+    data = body.model_dump(exclude_unset=True)
     data.setdefault("transport", body.transport)
     try:
-        config, secret = prepare_connection_payload(data)
+        config, secret = prepare_connection_payload(data, fields_set=set(body.model_fields_set))
     except ValueError as exc:
         raise CustomException(status_code=400, custom_code=10005, detail=str(exc)) from exc
     item = McpConnection(
@@ -262,43 +283,51 @@ async def update_owned_connection(
     actor_id: int,
     body,
     *,
+    expected_version: int,
     settings: McpSettings | None = None,
 ) -> dict:
     item = await owned_connection(db, connection_id, actor_id, lock=True)
-    if item.version != body.expected_version:
-        raise CustomException(status_code=409, custom_code=10005, detail="MCP 连接版本已变化，请刷新后重试")
-    data = body.model_dump(exclude_none=True, exclude_unset=True)
-    data.setdefault("transport", body.transport)
+    if item.version != expected_version:
+        raise CustomException(status_code=412, custom_code=10005, error_code="ETAG_MISMATCH", detail="MCP 连接版本已变化，请刷新后重试")
+    fields_set = set(body.model_fields_set)
+    data = body.model_dump(exclude_unset=True)
+    data.setdefault("transport", item.config.get("transport", McpTransport.STREAMABLE_HTTP))
     try:
-        config, secret = prepare_connection_payload(data, item)
+        config, secret = prepare_connection_payload(data, item, fields_set=fields_set)
     except ValueError as exc:
         raise CustomException(status_code=400, custom_code=10005, detail=str(exc)) from exc
+    new_name = body.name if "name" in fields_set and body.name is not None else item.name
+    new_enabled = body.enabled if "enabled" in fields_set and body.enabled is not None else item.enabled
+    new_approval_mode = body.approval_mode if "approval_mode" in fields_set and body.approval_mode is not None else item.approval_mode
+    new_share_credentials = (
+        body.share_credentials if "share_credentials" in fields_set and body.share_credentials is not None else item.share_credentials
+    )
     rotated = secret != item.encrypted_credentials
     scope_changed = any(config.get(key) != item.config.get(key) for key in ("auth_type", "api_key_header", "headers"))
     if item.config.get("transport") == McpTransport.STREAMABLE_HTTP and "auth_type" not in item.config:
         old_key, _ = decrypt_credentials(item.encrypted_credentials)
         old_mode = McpAuthType.BEARER if old_key else McpAuthType.NONE
         scope_changed = config.get("auth_type", old_mode) != old_mode or bool(config.get("headers"))
-    tightened = not body.enabled or rotated or scope_changed
-    shared_revoked = item.share_credentials and not body.share_credentials
+    tightened = not new_enabled or rotated or scope_changed
+    shared_revoked = item.share_credentials and not new_share_credentials
     previous = item.version
     try:
         result = await db.execute(
             update(McpConnection)
             .where(McpConnection.id == item.id, McpConnection.version == previous, McpConnection.is_deleted == 0)
             .values(
-                name=body.name,
+                name=new_name,
                 version=previous + 1,
                 config=config,
                 encrypted_credentials=secret,
-                enabled=body.enabled,
-                approval_mode=body.approval_mode if "approval_mode" in body.model_fields_set else item.approval_mode,
-                share_credentials=body.share_credentials,
+                enabled=new_enabled,
+                approval_mode=new_approval_mode,
+                share_credentials=new_share_credentials,
             )
             .execution_options(synchronize_session=False)
         )
         if result.rowcount != 1:
-            raise CustomException(status_code=409, custom_code=10005, detail="MCP 连接版本已变化")
+            raise CustomException(status_code=412, custom_code=10005, error_code="ETAG_MISMATCH", detail="MCP 连接版本已变化")
         if tightened or shared_revoked:
             await cancel_affected_mcp_runs(db, item, others_only=not tightened)
         await db.refresh(item)
@@ -313,8 +342,16 @@ async def update_owned_connection(
     return connection_output(item, tools=tools_map.get(item.id, []))
 
 
-async def delete_owned_connection(db: AsyncSession, connection_id: int, actor_id: int) -> None:
+async def delete_owned_connection(
+    db: AsyncSession,
+    connection_id: int,
+    actor_id: int,
+    *,
+    expected_version: int | None = None,
+) -> None:
     item = await owned_connection(db, connection_id, actor_id, lock=True)
+    if expected_version is not None and item.version != expected_version:
+        raise CustomException(status_code=412, custom_code=10005, error_code="ETAG_MISMATCH", detail="MCP 连接版本已变化，请刷新后重试")
     item.is_deleted = item.id
     item.version += 1
     item.enabled = False
@@ -479,6 +516,7 @@ async def sync_owned_connection(
     connection_id: int,
     actor_id: int,
     *,
+    dry_run: bool = False,
     mcp_settings: McpSettings | None = None,
     run_settings: RunRuntimeSettings | None = None,
 ) -> dict:
@@ -499,13 +537,192 @@ async def sync_owned_connection(
         mcp_settings=active_mcp,
         run_settings=run_settings or RunRuntimeSettings(),
     )
+    if dry_run:
+        preview_tools = [
+            {
+                "id": None,
+                "connection_id": connection_id,
+                "remote_name": remote["name"],
+                "description": (remote.get("description") or "")[:1024],
+                "input_schema": remote["input_schema"],
+                "output_schema": remote.get("output_schema"),
+                "annotations": dict(remote.get("annotations") or {}),
+                "effect": ToolEffect.READ if remote.get("read_only") is True else ToolEffect.WRITE,
+                "enabled": True,
+                "synced_at": None,
+                "callability": None,
+            }
+            for remote in discovered
+        ]
+        return {
+            "connection_id": connection_id,
+            "dry_run": True,
+            "total": len(preview_tools),
+            "added": 0,
+            "updated": 0,
+            "disabled": 0,
+            "tools": preview_tools,
+        }
     locked = await owned_connection(db, connection_id, actor_id, lock=True)
     if not locked.enabled or locked.version != snapshot_version:
         raise CustomException(status_code=409, custom_code=10005, detail="MCP 连接状态或版本已变化，请刷新后重新同步")
     result = await sync_connection_tools(db, locked, discovered, settings=active_mcp)
     audit(db, "mcp_connection.synced", actor_id=actor_id, target_id=locked.id)
     await db.commit()
-    return result
+    return {**result, "dry_run": False}
+
+
+async def get_owned_connection_detail(
+    db: AsyncSession,
+    connection_id: int,
+    actor_id: int,
+    *,
+    settings: McpSettings | None = None,
+) -> dict[str, Any]:
+    item = await db.scalar(
+        select(McpConnection).where(McpConnection.id == connection_id, McpConnection.is_deleted == 0, McpConnection.status == 1)
+    )
+    if item is None:
+        raise CustomException(status_code=404, custom_code=10002, detail="MCP 连接不存在")
+    if item.owner_id == actor_id:
+        tools_map = await _grouped_connection_tools(db, [item.id])
+        return connection_output(item, tools=tools_map.get(item.id, []))
+    share = await connection_share(db, connection_id, actor_id)
+    if share is None:
+        raise CustomException(status_code=404, custom_code=10002, detail="MCP 连接不存在")
+    catalog_rows = list(
+        (
+            await db.scalars(
+                select(McpConnectionTool)
+                .where(
+                    McpConnectionTool.connection_id == item.id,
+                    McpConnectionTool.is_deleted == 0,
+                    McpConnectionTool.enabled.is_(True),
+                )
+                .order_by(McpConnectionTool.remote_name)
+            )
+        ).all()
+    )
+    visible_tools = filter_authorized_connection_tools(catalog_rows, is_owner=False, share=share)
+    tools = [
+        {**serialize_connection_tool(tool), "callability": mcp_tool_callability(item, tool, actor_id, share=share, settings=settings)}
+        for tool in visible_tools
+    ]
+    return {
+        "id": item.id,
+        "name": item.name,
+        "version": item.version,
+        "owner_id": item.owner_id,
+        "enabled": item.enabled,
+        "approval_mode": item.approval_mode,
+        "can_edit": False,
+        "share_version": share.version,
+        "share_selection_mode": share.selection_mode,
+        "allow_credentials": can_borrow_connection_credentials(item, share, actor_id),
+        "tools": tools,
+    }
+
+
+async def list_mcp_connections_page(
+    db: AsyncSession,
+    actor_id: int,
+    *,
+    scope: str = "all",
+    include_tools: bool = True,
+    page: int = 1,
+    page_size: int = 20,
+    settings: McpSettings | None = None,
+) -> dict[str, Any]:
+    if scope not in {"owned", "shared", "all"}:
+        raise CustomException(status_code=400, custom_code=10006, detail="scope 仅支持 owned、shared 或 all")
+    granted = select(McpConnectionShare.connection_id).where(
+        McpConnectionShare.user_id == actor_id,
+        McpConnectionShare.is_deleted == 0,
+        McpConnectionShare.status == 1,
+    )
+    conditions = [McpConnection.is_deleted == 0, McpConnection.status == 1]
+    if scope == "owned":
+        conditions.append(McpConnection.owner_id == actor_id)
+    elif scope == "shared":
+        conditions.append(McpConnection.owner_id != actor_id)
+        conditions.append(McpConnection.id.in_(granted))
+    else:
+        conditions.append(or_(McpConnection.owner_id == actor_id, McpConnection.id.in_(granted)))
+
+    total = int(await db.scalar(select(func.count(McpConnection.id)).where(*conditions)) or 0)
+    connections = list(
+        (
+            await db.scalars(
+                select(McpConnection)
+                .where(*conditions)
+                .order_by(McpConnection.id.desc())
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+        ).all()
+    )
+    if not connections:
+        return {"items": [], "total": total, "page": page, "page_size": page_size}
+    conn_ids = [item.id for item in connections]
+    non_owned_ids = [item.id for item in connections if item.owner_id != actor_id]
+    shares_by_conn: dict[int, McpConnectionShare] = {}
+    if non_owned_ids:
+        shares = (
+            await db.scalars(
+                select(McpConnectionShare).where(
+                    McpConnectionShare.connection_id.in_(non_owned_ids),
+                    McpConnectionShare.user_id == actor_id,
+                    McpConnectionShare.is_deleted == 0,
+                    McpConnectionShare.status == 1,
+                )
+            )
+        ).all()
+        shares_by_conn = {share.connection_id: share for share in shares}
+    catalog_by_conn: dict[int, list[McpConnectionTool]] = {}
+    if include_tools:
+        catalog_rows = (
+            await db.scalars(
+                select(McpConnectionTool)
+                .where(
+                    McpConnectionTool.connection_id.in_(conn_ids),
+                    McpConnectionTool.is_deleted == 0,
+                    McpConnectionTool.enabled.is_(True),
+                )
+                .order_by(McpConnectionTool.connection_id, McpConnectionTool.remote_name)
+            )
+        ).all()
+        for tool in catalog_rows:
+            catalog_by_conn.setdefault(tool.connection_id, []).append(tool)
+    items: list[dict[str, Any]] = []
+    for item in connections:
+        is_owner = item.owner_id == actor_id
+        share = None if is_owner else shares_by_conn.get(item.id)
+        tools: list[dict[str, Any]] = []
+        if include_tools:
+            visible_tools = filter_authorized_connection_tools(catalog_by_conn.get(item.id, []), is_owner=is_owner, share=share)
+            for tool in visible_tools:
+                serialized = serialize_connection_tool(tool)
+                serialized["callability"] = mcp_tool_callability(item, tool, actor_id, share=share, settings=settings)
+                tools.append(serialized)
+        if is_owner:
+            items.append(connection_output(item, tools=tools))
+        else:
+            items.append(
+                {
+                    "id": item.id,
+                    "name": item.name,
+                    "version": item.version,
+                    "owner_id": item.owner_id,
+                    "enabled": item.enabled,
+                    "approval_mode": item.approval_mode,
+                    "can_edit": False,
+                    "share_version": share.version if share is not None else None,
+                    "share_selection_mode": share.selection_mode if share is not None else McpSelectionMode.ALL,
+                    "allow_credentials": can_borrow_connection_credentials(item, share, actor_id),
+                    "tools": tools,
+                }
+            )
+    return {"items": items, "total": total, "page": page, "page_size": page_size}
 
 
 async def connection_directory(db: AsyncSession, actor_id: int, *, settings: McpSettings | None = None) -> list[dict]:
@@ -596,15 +813,23 @@ async def list_connection_shares(db: AsyncSession, connection_id: int, owner_id:
     return [share_output(share, user) for share, user in rows]
 
 
-async def save_connection_share(db: AsyncSession, connection_id: int, user_id: int, owner_id: int, body) -> dict:
+async def save_connection_share(
+    db: AsyncSession,
+    connection_id: int,
+    user_id: int,
+    owner_id: int,
+    body,
+    *,
+    expected_version: int,
+) -> dict:
     connection = await owned_connection(db, connection_id, owner_id, lock=True)
     user = await db.get(Admin, user_id)
     if user is None or user.id == owner_id or user.is_deleted != 0 or user.status != 1:
         raise CustomException(status_code=404, custom_code=10002, detail="用户不存在或不可共享")
     share = await db.scalar(select(McpConnectionShare).where(McpConnectionShare.connection_id == connection_id, McpConnectionShare.user_id == user_id))
     active = share is not None and share.is_deleted == 0 and share.status == 1
-    if body.expected_version != (share.version if active else 0):
-        raise CustomException(status_code=409, custom_code=10005, detail="连接共享授权已变化，请刷新后重试")
+    if expected_version != (share.version if active else 0):
+        raise CustomException(status_code=412, custom_code=10005, error_code="ETAG_MISMATCH", detail="连接共享授权已变化，请刷新后重试")
     catalog_names = set(
         (
             await db.scalars(
@@ -673,7 +898,7 @@ async def revoke_connection_share(db: AsyncSession, connection_id: int, user_id:
     connection = await owned_connection(db, connection_id, owner_id, lock=True)
     share = await connection_share(db, connection_id, user_id)
     if share is None or share.version != expected_version:
-        raise CustomException(status_code=409, custom_code=10005, detail="连接共享授权已变化，请刷新后重试")
+        raise CustomException(status_code=412, custom_code=10005, error_code="ETAG_MISMATCH", detail="连接共享授权已变化，请刷新后重试")
     await cancel_affected_mcp_runs(db, connection, user_id=user_id)
     changed = await db.execute(
         update(McpConnectionShare)
@@ -682,6 +907,6 @@ async def revoke_connection_share(db: AsyncSession, connection_id: int, user_id:
         .execution_options(synchronize_session=False)
     )
     if changed.rowcount != 1:
-        raise CustomException(status_code=409, custom_code=10005, detail="连接共享授权已变化，请刷新后重试")
+        raise CustomException(status_code=412, custom_code=10005, error_code="ETAG_MISMATCH", detail="连接共享授权已变化，请刷新后重试")
     audit(db, "mcp_connection.share_revoked", actor_id=owner_id, target_id=user_id, subject=str(connection_id))
     await db.commit()

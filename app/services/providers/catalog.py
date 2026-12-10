@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""内网供应商连接、逻辑模型、物理节点副本池与探测的完整领域服务（薄路由唯一入口）。"""
+"""内网供应商连接、逻辑模型、物理节点副本池、多槽位默认模型与探测的领域服务（v2）。"""
 
 from collections.abc import Sequence
 from typing import Any
 
 from pydantic import SecretStr
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,38 +21,49 @@ from app.core.enums.model import (
 )
 from app.core.settings import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
 from app.models.agent import AgentConfig
-from app.models.provider import ModelCatalog, ModelEndpoint, ProviderConnection
+from app.models.base import shanghai_now
+from app.models.provider import ModelCatalog, ModelDefaultSlotBinding, ModelEndpoint, ProviderConnection
 from app.models.run import ModelCallRecord
 from app.schemas.provider import (
-    AgentModelOptionOut,
-    CapabilityBatchTestOut,
     CapabilityTestOut,
     ConnectionTestOut,
     DiscoveredModelOut,
     ModelCallOut,
-    ModelCallPageOut,
     ModelCreateIn,
+    ModelDefaultsOut,
+    ModelDefaultsUpdateIn,
     ModelDiscoveryOut,
     ModelEndpointIn,
     ModelEndpointOut,
     ModelEndpointUpdateIn,
+    ModelGatewayCallPageOut,
     ModelImportIn,
     ModelImportOut,
     ModelOut,
+    ModelPageOut,
+    ModelProbeOut,
     ModelTestOut,
     ModelUpdateIn,
     ProbeCapability,
     ProviderCreateIn,
     ProviderKindOut,
     ProviderOut,
+    ProviderPageOut,
     ProviderUpdateIn,
 )
 from app.services.auth.identity import audit
-from app.services.providers.availability import model_availability_notice, record_model_availability
+from app.services.providers.availability import (
+    check_model_eligibility,
+    load_default_slots_by_model,
+    load_primary_endpoints_batch,
+    model_availability_notice,
+    record_model_availability,
+    resolve_primary_endpoint_and_provider,
+)
 from app.services.providers.client_pool import get_provider_client_pool
 from app.services.providers.dialects import infer_model_metadata, validate_base_url, validate_headers
 from app.services.providers.gateway import load_model_endpoints
-from app.services.providers.probe import probe_capabilities_batch, probe_capability, probe_model, probe_provider
+from app.services.providers.probe import probe_capabilities_batch, probe_provider
 
 PROVIDER_KINDS: tuple[ProviderKindOut, ...] = (
     ProviderKindOut(
@@ -108,21 +119,21 @@ _SLOT_ALLOWED_KINDS: dict[ModelDefaultSlot, ModelKind] = {
 }
 
 
-def list_provider_kinds() -> list[dict]:
-    return [item.model_dump(mode="json") for item in PROVIDER_KINDS]
+def list_provider_kinds() -> list[ProviderKindOut]:
+    return list(PROVIDER_KINDS)
 
 
 async def get_provider_or_404(db: AsyncSession, provider_id: int) -> ProviderConnection:
     provider = await db.get(ProviderConnection, provider_id)
     if provider is None or provider.is_deleted != 0:
-        raise CustomException(status_code=404, custom_code=10002, detail="供应商连接不存在")
+        raise CustomException(status_code=404, error_code="NOT_FOUND", detail="供应商连接不存在")
     return provider
 
 
 async def get_model_or_404(db: AsyncSession, model_id: int) -> ModelCatalog:
     model = await db.get(ModelCatalog, model_id)
     if model is None or model.is_deleted != 0:
-        raise CustomException(status_code=404, custom_code=10002, detail="模型不存在")
+        raise CustomException(status_code=404, error_code="NOT_FOUND", detail="模型不存在")
     return model
 
 
@@ -131,7 +142,7 @@ async def commit_catalog(db: AsyncSession) -> None:
         await db.commit()
     except IntegrityError:
         await db.rollback()
-        raise CustomException(status_code=409, custom_code=10003, detail="连接名称、模型 ID 或节点绑定已存在") from None
+        raise CustomException(status_code=409, error_code="CONFLICT", detail="连接名称、模型 ID 或节点绑定已存在") from None
 
 
 async def flush_catalog(db: AsyncSession) -> None:
@@ -139,16 +150,14 @@ async def flush_catalog(db: AsyncSession) -> None:
         await db.flush()
     except IntegrityError:
         await db.rollback()
-        raise CustomException(status_code=409, custom_code=10003, detail="连接名称、模型 ID 或节点绑定已存在") from None
+        raise CustomException(status_code=409, error_code="CONFLICT", detail="连接名称、模型 ID 或节点绑定已存在") from None
 
 
 def _apply_provider_credentials(provider: ProviderConnection, body: ProviderCreateIn | ProviderUpdateIn) -> bool:
-    """只替换请求中明确传入的凭据字段；返回凭据密文是否发生变化。"""
     fields = body.model_fields_set
     secret_fields = {"api_key", "custom_headers", "access_key", "secret_key", "client_id", "client_secret"}
     if not (fields & secret_fields):
         return False
-
     current = decrypt_provider_credentials(provider.encrypted_credentials)
     updated = {
         "api_key": current["api_key"],
@@ -167,7 +176,6 @@ def _apply_provider_credentials(provider: ProviderConnection, body: ProviderCrea
         headers = {str(name): value.get_secret_value() for name, value in raw_headers.items()}
         validate_headers(headers)
         updated["secret_headers"] = headers
-
     if updated == current:
         return False
     provider.encrypted_credentials = encrypt_provider_credentials(updated)
@@ -181,7 +189,7 @@ def _validate_auth_config(auth_config: dict[str, Any]) -> dict[str, Any]:
     static_headers = cleaned.get("static_headers")
     if static_headers is not None:
         if not isinstance(static_headers, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in static_headers.items()):
-            raise CustomException(status_code=400, custom_code=10006, detail="static_headers 须为字符串键值对象")
+            raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail="static_headers 须为字符串键值对象")
         validate_headers(static_headers)
     passthrough = cleaned.get("passthrough_headers")
     if passthrough is not None:
@@ -189,7 +197,7 @@ def _validate_auth_config(auth_config: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(passthrough, dict) or any(
             not isinstance(k, str) or v not in allowed_sources for k, v in passthrough.items()
         ):
-            raise CustomException(status_code=400, custom_code=10006, detail="passthrough_headers 仅支持映射到受控上下文字段")
+            raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail="passthrough_headers 仅支持映射到受控上下文字段")
         validate_headers({k: "sample" for k in passthrough})
     return cleaned
 
@@ -208,7 +216,7 @@ def _infer_auth_type(body: ProviderCreateIn) -> ProviderAuthType:
     return ProviderAuthType.NONE
 
 
-async def create_provider(db: AsyncSession, actor_id: int, body: ProviderCreateIn) -> dict:
+async def create_provider(db: AsyncSession, actor_id: int, body: ProviderCreateIn) -> ProviderOut:
     name = body.name.strip()
     auth_config = _validate_auth_config(body.auth_config)
     provider = ProviderConnection(
@@ -226,6 +234,7 @@ async def create_provider(db: AsyncSession, actor_id: int, body: ProviderCreateI
         max_concurrency=body.max_concurrency,
         remark=body.remark,
         status=body.status,
+        version=1,
         is_deleted=0,
         creator_id=actor_id,
     )
@@ -235,26 +244,66 @@ async def create_provider(db: AsyncSession, actor_id: int, body: ProviderCreateI
     audit(db, "provider.created", actor_id=actor_id, target_id=provider.id)
     await commit_catalog(db)
     await db.refresh(provider)
-    return ProviderOut.model_validate(provider).model_dump(mode="json")
+    return ProviderOut.model_validate(provider)
 
 
-async def list_providers(db: AsyncSession) -> list[dict]:
-    rows = (await db.scalars(select(ProviderConnection).where(ProviderConnection.is_deleted == 0).order_by(ProviderConnection.id))).all()
-    return [ProviderOut.model_validate(row).model_dump(mode="json") for row in rows]
+async def list_providers(
+    db: AsyncSession,
+    *,
+    page: int = 1,
+    page_size: int = 20,
+    kind: ProviderKind | None = None,
+    status: int | None = None,
+) -> ProviderPageOut:
+    conditions = [ProviderConnection.is_deleted == 0]
+    if kind is not None:
+        conditions.append(ProviderConnection.kind == kind)
+    if status is not None:
+        conditions.append(ProviderConnection.status == status)
+    total = await db.scalar(select(func.count()).select_from(ProviderConnection).where(*conditions))
+    rows = (
+        await db.scalars(
+            select(ProviderConnection).where(*conditions).order_by(ProviderConnection.id).offset((page - 1) * page_size).limit(page_size)
+        )
+    ).all()
+    return ProviderPageOut(
+        items=[ProviderOut.model_validate(row) for row in rows],
+        total=int(total or 0),
+        page=page,
+        page_size=page_size,
+    )
 
 
-async def get_provider_detail(db: AsyncSession, provider_id: int) -> dict:
+async def get_provider_detail(db: AsyncSession, provider_id: int) -> ProviderOut:
     provider = await get_provider_or_404(db, provider_id)
-    return ProviderOut.model_validate(provider).model_dump(mode="json")
+    return ProviderOut.model_validate(provider)
 
 
-async def update_provider(db: AsyncSession, provider_id: int, actor_id: int, body: ProviderUpdateIn) -> dict:
-    """更新内网连接；凭据、请求头、超时、并发上限支持零停机在线热轮换，不因 Agent 引用而阻断。"""
+async def update_provider(
+    db: AsyncSession,
+    provider_id: int,
+    actor_id: int,
+    body: ProviderUpdateIn,
+    *,
+    expected_version: int,
+) -> ProviderOut:
     provider = await get_provider_or_404(db, provider_id)
+    if provider.version != expected_version:
+        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="推理通道版本已变化，请刷新后重试")
     fields = body.model_fields_set
     previous_base_url = provider.base_url
     previous_kind = provider.kind
 
+    required_fields = {
+        "name",
+        "kind",
+        "auth_type",
+        "connect_timeout_seconds",
+        "first_token_timeout_seconds",
+        "stream_idle_timeout_seconds",
+        "verify_ssl",
+        "status",
+    }
     for name in (
         "name",
         "kind",
@@ -271,18 +320,8 @@ async def update_provider(db: AsyncSession, provider_id: int, actor_id: int, bod
         if name not in fields:
             continue
         value = getattr(body, name)
-        required_fields = {
-            "name",
-            "kind",
-            "auth_type",
-            "connect_timeout_seconds",
-            "first_token_timeout_seconds",
-            "stream_idle_timeout_seconds",
-            "verify_ssl",
-            "status",
-        }
         if name in required_fields and value is None:
-            raise CustomException(status_code=400, custom_code=10005, detail="必填字段不能为空")
+            raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail="必填字段不能为空")
         if name == "name":
             value = value.strip()
             provider.name_key = value.lower()
@@ -292,82 +331,110 @@ async def update_provider(db: AsyncSession, provider_id: int, actor_id: int, bod
 
     if "base_url" in fields:
         if body.base_url is None:
-            raise CustomException(status_code=400, custom_code=10005, detail="接口地址不能为空")
+            raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail="接口地址不能为空")
         provider.base_url = validate_base_url(body.base_url)
     if "auth_config" in fields:
         if body.auth_config is None:
-            raise CustomException(status_code=400, custom_code=10005, detail="认证配置不能为 null")
+            raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail="认证配置不能为 null")
         provider.auth_config = _validate_auth_config(body.auth_config)
 
     creds_changed = _apply_provider_credentials(provider, body)
     endpoint_identity_changed = previous_base_url != provider.base_url or previous_kind != provider.kind
 
-    # 仅在停用通道时检查是否仍有活跃 Agent 强引用该通道主模型；凭据/头/超时/并发支持在线热更新
-    if "status" in fields and body.status == 0:
-        linked = await db.scalar(
-            select(AgentConfig.id)
-            .join(ModelCatalog, AgentConfig.default_model_id == ModelCatalog.id)
-            .where(ModelCatalog.provider_id == provider.id, AgentConfig.is_deleted == 0)
-            .limit(1)
-        )
-        if linked is not None:
-            raise CustomException(status_code=409, custom_code=10005, detail="通道仍被 Agent 引用，请先更换其默认模型再停用")
+    affected_model_ids = list(
+        (
+            await db.scalars(
+                select(ModelEndpoint.model_id)
+                .where(ModelEndpoint.provider_id == provider.id, ModelEndpoint.is_deleted == 0)
+                .distinct()
+            )
+        ).all()
+    )
 
+    if "status" in fields and body.status == 0 and affected_model_ids:
+        # 仅当停用该通道后导致某被 Agent 引用的模型无其他启用副本时阻止
+        for mid in affected_model_ids:
+            linked_agent = await db.scalar(
+                select(AgentConfig.id).where(AgentConfig.default_model_id == mid, AgentConfig.is_deleted == 0).limit(1)
+            )
+            if linked_agent is None:
+                continue
+            other_ep = await db.scalar(
+                select(ModelEndpoint.id)
+                .join(ProviderConnection, ProviderConnection.id == ModelEndpoint.provider_id)
+                .where(
+                    ModelEndpoint.model_id == mid,
+                    ModelEndpoint.provider_id != provider.id,
+                    ModelEndpoint.is_deleted == 0,
+                    ModelEndpoint.enabled.is_(True),
+                    ProviderConnection.is_deleted == 0,
+                    ProviderConnection.status == 1,
+                )
+                .limit(1)
+            )
+            if other_ep is None:
+                raise CustomException(status_code=409, error_code="PROVIDER_IN_USE", detail="通道仍被 Agent 引用的模型唯一依赖，请先更换默认模型或添加备选节点")
+
+    provider.version += 1
     await flush_catalog(db)
-    if endpoint_identity_changed:
-        await db.execute(
-            update(ModelCatalog)
-            .where(ModelCatalog.provider_id == provider.id)
-            .values(verified_capabilities=[], capabilities_verified=False, availability_failure=None, availability_checked_at=None)
-        )
-    elif creds_changed:
-        # 密钥热轮换后清除历史认证阻断，保留已验证能力标签
-        await db.execute(
-            update(ModelCatalog)
-            .where(ModelCatalog.provider_id == provider.id, ModelCatalog.availability_failure.in_(("model_authentication", "model_access_denied")))
-            .values(availability_failure=None, availability_checked_at=None)
-        )
-    if provider.status == 0:
-        await db.execute(update(ModelCatalog).where(ModelCatalog.provider_id == provider.id).values(is_default=False, default_slot=None))
+    if affected_model_ids:
+        if endpoint_identity_changed:
+            await db.execute(
+                update(ModelCatalog)
+                .where(ModelCatalog.id.in_(affected_model_ids))
+                .values(verified_capabilities=[], capabilities_verified=False, availability_failure=None, availability_checked_at=None)
+            )
+        elif creds_changed:
+            await db.execute(
+                update(ModelCatalog)
+                .where(
+                    ModelCatalog.id.in_(affected_model_ids),
+                    ModelCatalog.availability_failure.in_(("model_authentication", "model_access_denied")),
+                )
+                .values(availability_failure=None, availability_checked_at=None)
+            )
     audit(db, "provider.updated", actor_id=actor_id, target_id=provider.id)
     await commit_catalog(db)
     await db.refresh(provider)
     get_provider_client_pool().invalidate(provider.id)
-    return ProviderOut.model_validate(provider).model_dump(mode="json")
+    return ProviderOut.model_validate(provider)
 
 
-async def delete_provider(db: AsyncSession, provider_id: int, actor_id: int) -> None:
+async def delete_provider(db: AsyncSession, provider_id: int, actor_id: int, *, expected_version: int) -> None:
     provider = await get_provider_or_404(db, provider_id)
-    linked_model = await db.scalar(select(ModelCatalog.id).where(ModelCatalog.provider_id == provider.id, ModelCatalog.is_deleted == 0).limit(1))
+    if provider.version != expected_version:
+        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="推理通道版本已变化，请刷新后重试")
     linked_ep = await db.scalar(select(ModelEndpoint.id).where(ModelEndpoint.provider_id == provider.id, ModelEndpoint.is_deleted == 0).limit(1))
-    if linked_model is not None or linked_ep is not None:
-        raise CustomException(status_code=409, custom_code=10005, detail="该连接仍关联模型或副本节点，不能删除")
-    provider.is_deleted = 1
+    if linked_ep is not None:
+        raise CustomException(status_code=409, error_code="PROVIDER_IN_USE", detail="该连接仍关联模型物理节点，不能删除")
+    provider.is_deleted = provider.id
     provider.status = 0
+    provider.version += 1
+    provider.name_key = f"deleted_{provider.id}_{provider.name_key}"[:128]
     audit(db, "provider.deleted", actor_id=actor_id, target_id=provider.id)
     await db.commit()
     get_provider_client_pool().invalidate(provider.id)
 
 
-async def test_provider_connection(db: AsyncSession, provider_id: int, actor_id: int) -> dict:
+async def test_provider_connection(db: AsyncSession, provider_id: int, actor_id: int) -> ConnectionTestOut:
     provider = await get_provider_or_404(db, provider_id)
-    result: ConnectionTestOut = await probe_provider(provider)
+    result = await probe_provider(provider)
     audit(db, "provider.tested", actor_id=actor_id, target_id=provider.id)
     await db.commit()
-    return result.model_dump()
+    return result
 
 
-async def discover_provider_models(db: AsyncSession, provider_id: int) -> dict:
+async def discover_provider_models(db: AsyncSession, provider_id: int) -> ModelDiscoveryOut:
     provider = await get_provider_or_404(db, provider_id)
     probe = await probe_provider(provider)
     existing_ids: set[str] = set()
     if probe.models:
         existing_ids = set(
             await db.scalars(
-                select(ModelCatalog.external_id).where(
-                    ModelCatalog.provider_id == provider_id,
-                    ModelCatalog.external_id.in_(probe.models),
-                    ModelCatalog.is_deleted == 0,
+                select(ModelEndpoint.external_id).where(
+                    ModelEndpoint.provider_id == provider_id,
+                    ModelEndpoint.external_id.in_(probe.models),
+                    ModelEndpoint.is_deleted == 0,
                 )
             )
         )
@@ -390,7 +457,7 @@ async def discover_provider_models(db: AsyncSession, provider_id: int) -> dict:
         model_count=probe.model_count,
         failure=probe.failure,
         models=items,
-    ).model_dump(mode="json")
+    )
 
 
 async def _endpoint_counts(db: AsyncSession, model_ids: Sequence[int]) -> dict[int, int]:
@@ -406,17 +473,61 @@ async def _endpoint_counts(db: AsyncSession, model_ids: Sequence[int]) -> dict[i
     return {int(mid): int(cnt) for mid, cnt in rows}
 
 
-def _serialize_model(model: ModelCatalog, endpoint_count: int = 1) -> dict:
-    data = ModelOut.model_validate(model).model_dump(mode="json")
-    data["endpoint_count"] = max(1, endpoint_count)
-    return data
+async def _serialize_models_batch(
+    db: AsyncSession,
+    models: Sequence[ModelCatalog],
+    *,
+    eligibility_map: dict[int, tuple[bool, Any, str | None]] | None = None,
+) -> list[ModelOut]:
+    model_list = list(models)
+    if not model_list:
+        return []
+    ids = [m.id for m in model_list]
+    counts = await _endpoint_counts(db, ids)
+    slots_map = await load_default_slots_by_model(db, ids)
+    primaries = await load_primary_endpoints_batch(db, ids, require_enabled=False)
+    results: list[ModelOut] = []
+    for model in model_list:
+        primary = primaries.get(model.id)
+        ep, prov = primary if primary is not None else (None, None)
+        elig = eligibility_map.get(model.id) if eligibility_map is not None else None
+        out = ModelOut(
+            id=model.id,
+            display_name=model.display_name,
+            model_kind=ModelKind(model.model_kind),
+            model_family=model.model_family,
+            capabilities=list(model.capabilities or ()),
+            verified_capabilities=list(model.verified_capabilities or ()),
+            capabilities_verified=bool(model.capabilities_verified),
+            availability_failure=model.availability_failure,
+            availability_checked_at=model.availability_checked_at,
+            context_window=model.context_window,
+            max_output_tokens=model.max_output_tokens,
+            embedding_dimensions=model.embedding_dimensions,
+            dialect_config=dict(model.dialect_config or {}),
+            default_slots=slots_map.get(model.id, []),
+            endpoint_count=counts.get(model.id, 0),
+            primary_provider_id=prov.id if prov is not None else None,
+            primary_provider_name=prov.name if prov is not None else None,
+            primary_external_id=ep.external_id if ep is not None else None,
+            selectable=elig[0] if elig is not None else None,
+            reason=elig[1] if elig is not None else None,
+            notice=elig[2] if elig is not None else model_availability_notice(model),
+            status=model.status,
+            creator_id=model.creator_id,
+            version=model.version,
+            created_at=model.create_time,
+            updated_at=model.update_time,
+        )
+        results.append(out)
+    return results
 
 
-async def create_model(db: AsyncSession, actor_id: int, body: ModelCreateIn) -> dict:
-    await get_provider_or_404(db, body.provider_id)
+async def create_model(db: AsyncSession, actor_id: int, body: ModelCreateIn) -> ModelOut:
+    provider_ids = sorted({ep.provider_id for ep in body.endpoints})
+    for pid in provider_ids:
+        await get_provider_or_404(db, pid)
     model = ModelCatalog(
-        provider_id=body.provider_id,
-        external_id=body.external_id.strip(),
         display_name=body.display_name.strip(),
         model_kind=body.model_kind,
         model_family=body.model_family,
@@ -427,266 +538,310 @@ async def create_model(db: AsyncSession, actor_id: int, body: ModelCreateIn) -> 
         max_output_tokens=body.max_output_tokens,
         embedding_dimensions=body.embedding_dimensions,
         dialect_config=dict(body.dialect_config or {}),
-        is_default=False,
         status=body.status,
+        version=1,
         is_deleted=0,
         creator_id=actor_id,
     )
     db.add(model)
     await flush_catalog(db)
-    db.add(
-        ModelEndpoint(
-            model_id=model.id,
-            provider_id=model.provider_id,
-            external_id=model.external_id,
-            weight=100,
-            priority=0,
-            enabled=model.status == 1,
-            remark="主节点",
-            is_deleted=0,
-            status=1,
+    for ep in body.endpoints:
+        db.add(
+            ModelEndpoint(
+                model_id=model.id,
+                provider_id=ep.provider_id,
+                external_id=ep.external_id.strip(),
+                weight=ep.weight,
+                priority=ep.priority,
+                max_concurrency=ep.max_concurrency,
+                enabled=ep.enabled,
+                remark=ep.remark,
+                version=1,
+                is_deleted=0,
+                status=1,
+            )
         )
-    )
     audit(db, "model.created", actor_id=actor_id, target_id=model.id)
     await commit_catalog(db)
     await db.refresh(model)
-    return _serialize_model(model, endpoint_count=1)
+    return (await _serialize_models_batch(db, [model]))[0]
 
 
-async def import_models(db: AsyncSession, actor_id: int, body: ModelImportIn) -> tuple[dict, int]:
+async def import_models(db: AsyncSession, actor_id: int, body: ModelImportIn) -> ModelImportOut:
     await get_provider_or_404(db, body.provider_id)
     external_ids = [item.external_id for item in body.models]
     if len(external_ids) != len(set(external_ids)):
-        raise CustomException(status_code=400, custom_code=10005, detail="请求中包含重复模型 ID")
-    existing = (
+        raise CustomException(status_code=422, error_code="DUPLICATE_EXTERNAL_ID", detail="请求中包含重复模型 ID")
+    existing_eps = set(
         await db.scalars(
-            select(ModelCatalog).where(ModelCatalog.provider_id == body.provider_id, ModelCatalog.external_id.in_(external_ids))
+            select(ModelEndpoint.external_id).where(
+                ModelEndpoint.provider_id == body.provider_id,
+                ModelEndpoint.external_id.in_(external_ids),
+                ModelEndpoint.is_deleted == 0,
+            )
         )
-    ).all()
-    existing_by_id = {model.external_id: model for model in existing}
-    created: list[ModelCatalog] = []
+    )
+    created_models: list[ModelCatalog] = []
     skipped_existing: list[str] = []
     for item in body.models:
-        model = existing_by_id.get(item.external_id)
-        if model is not None and model.is_deleted == 0:
+        if item.external_id in existing_eps:
             skipped_existing.append(item.external_id)
             continue
-        if model is None:
-            model = ModelCatalog(provider_id=body.provider_id, external_id=item.external_id, creator_id=actor_id)
-            db.add(model)
-        model.display_name = item.display_name or item.external_id[:128]
-        model.model_kind = item.model_kind
-        model.model_family = item.model_family
-        model.capabilities = list(dict.fromkeys(item.capabilities))
-        model.verified_capabilities = []
-        model.capabilities_verified = False
-        model.availability_failure = None
-        model.availability_checked_at = None
-        model.context_window = item.context_window
-        model.max_output_tokens = item.max_output_tokens
-        model.embedding_dimensions = item.embedding_dimensions
-        model.dialect_config = {}
-        model.status = item.status
-        model.is_default = False
-        model.default_slot = None
-        model.is_deleted = 0
-        created.append(model)
-    if created:
-        await flush_catalog(db)
-        existing_eps = set(
-            (
-                await db.execute(
-                    select(ModelEndpoint.model_id, ModelEndpoint.provider_id, ModelEndpoint.external_id).where(
-                        ModelEndpoint.model_id.in_([m.id for m in created]),
-                        ModelEndpoint.is_deleted == 0,
-                    )
-                )
-            ).all()
+        model = ModelCatalog(
+            display_name=item.display_name or item.external_id[:128],
+            model_kind=item.model_kind,
+            model_family=item.model_family,
+            capabilities=list(dict.fromkeys(item.capabilities)),
+            verified_capabilities=[],
+            capabilities_verified=False,
+            context_window=item.context_window,
+            max_output_tokens=item.max_output_tokens,
+            embedding_dimensions=item.embedding_dimensions,
+            dialect_config={},
+            status=item.status,
+            version=1,
+            is_deleted=0,
+            creator_id=actor_id,
         )
-        for model in created:
-            key = (model.id, model.provider_id, model.external_id)
-            if key not in existing_eps:
-                db.add(
-                    ModelEndpoint(
-                        model_id=model.id,
-                        provider_id=model.provider_id,
-                        external_id=model.external_id,
-                        weight=100,
-                        priority=0,
-                        enabled=model.status == 1,
-                        remark="主节点",
-                        is_deleted=0,
-                        status=1,
-                    )
+        db.add(model)
+        created_models.append((model, item))  # type: ignore[arg-type]
+    if created_models:
+        await flush_catalog(db)
+        for model, item in created_models:  # type: ignore[misc]
+            db.add(
+                ModelEndpoint(
+                    model_id=model.id,
+                    provider_id=body.provider_id,
+                    external_id=item.external_id,
+                    weight=100,
+                    priority=0,
+                    enabled=model.status == 1,
+                    remark="主节点",
+                    version=1,
+                    is_deleted=0,
+                    status=1,
                 )
+            )
             audit(db, "model.imported", actor_id=actor_id, target_id=model.id)
         await commit_catalog(db)
-        for model in created:
+        for model, _ in created_models:  # type: ignore[misc]
             await db.refresh(model)
-    result = ModelImportOut(created=[ModelOut.model_validate(model) for model in created], skipped_existing=skipped_existing)
-    return result.model_dump(mode="json"), (201 if created else 200)
+    models_only = [m for m, _ in created_models]  # type: ignore[misc]
+    serialized = await _serialize_models_batch(db, models_only)
+    return ModelImportOut(created=serialized, skipped_existing=skipped_existing)
 
 
-async def list_models(db: AsyncSession, *, provider_id: int | None = None, model_kind: ModelKind | None = None) -> list[dict]:
-    query = select(ModelCatalog).where(ModelCatalog.is_deleted == 0)
-    if provider_id is not None:
-        query = query.where(ModelCatalog.provider_id == provider_id)
+async def list_models(
+    db: AsyncSession,
+    *,
+    is_admin: bool,
+    usable: bool = False,
+    provider_id: int | None = None,
+    model_kind: ModelKind | None = None,
+    status: int | None = None,
+    page: int = 1,
+    page_size: int = 20,
+    default_max_output_tokens: int = 4096,
+    required_max_output_tokens: int | None = None,
+    requires_tools: bool = False,
+) -> ModelPageOut:
+    """统一模型目录查询：管理员可查全量目录，普通用户或 usable=true 返回可用视图及可选性评估。"""
+    effective_usable = usable or not is_admin
+    conditions = [ModelCatalog.is_deleted == 0]
     if model_kind is not None:
-        query = query.where(ModelCatalog.model_kind == model_kind)
-    models = list((await db.scalars(query.order_by(ModelCatalog.id))).all())
-    counts = await _endpoint_counts(db, [m.id for m in models])
-    return [_serialize_model(m, counts.get(m.id, 1)) for m in models]
-
-
-async def list_available_models(db: AsyncSession, *, default_max_output_tokens: int) -> list[dict]:
-    """基于单一真相源返回可用于创建 Agent 对话的已验证文本模型。"""
-    minimum_context_window = default_max_output_tokens + CONTEXT_OVERHEAD_TOKENS + MIN_CONTEXT_INPUT_TOKENS
-    rows = await db.execute(
-        select(ModelCatalog, ProviderConnection)
-        .join(ProviderConnection, ModelCatalog.provider_id == ProviderConnection.id)
-        .where(
-            ModelCatalog.is_deleted == 0,
-            ModelCatalog.status == 1,
-            ModelCatalog.model_kind == ModelKind.CHAT,
-            ProviderConnection.is_deleted == 0,
-            ProviderConnection.status == 1,
+        conditions.append(ModelCatalog.model_kind == model_kind)
+    elif effective_usable:
+        conditions.append(ModelCatalog.model_kind == ModelKind.CHAT)
+    if effective_usable:
+        conditions.append(ModelCatalog.status == 1)
+    elif status is not None:
+        conditions.append(ModelCatalog.status == status)
+    if provider_id is not None:
+        ep_subq = select(ModelEndpoint.model_id).where(
+            ModelEndpoint.provider_id == provider_id,
+            ModelEndpoint.is_deleted == 0,
         )
-        .order_by(ModelCatalog.is_default.desc(), ModelCatalog.id)
+        conditions.append(ModelCatalog.id.in_(ep_subq))
+
+    if not effective_usable:
+        total = await db.scalar(select(func.count()).select_from(ModelCatalog).where(*conditions))
+        rows = list(
+            (await db.scalars(select(ModelCatalog).where(*conditions).order_by(ModelCatalog.id).offset((page - 1) * page_size).limit(page_size))).all()
+        )
+        return ModelPageOut(
+            items=await _serialize_models_batch(db, rows),
+            total=int(total or 0),
+            page=page,
+            page_size=page_size,
+        )
+
+    # usable 视图：过滤具备启用物理节点且通过基础文本能力检查的模型，并附带 selectable/reason/notice
+    all_rows = list((await db.scalars(select(ModelCatalog).where(*conditions).order_by(ModelCatalog.id))).all())
+    primaries = await load_primary_endpoints_batch(db, [m.id for m in all_rows], require_enabled=True)
+    chat_default_id = await db.scalar(
+        select(ModelDefaultSlotBinding.model_id).where(ModelDefaultSlotBinding.slot == ModelDefaultSlot.CHAT.value)
     )
-    return [
-        AgentModelOptionOut(
-            id=model.id,
-            display_name=model.display_name,
-            model_kind=ModelKind(model.model_kind),
-            model_family=model.model_family,
-            context_window=model.context_window,
-            selectable=not bool(model.availability_failure),
-            notice=model_availability_notice(model),
-        ).model_dump(mode="json")
-        for model, _provider in rows
-        if (ModelCapability.TEXT in (model.verified_capabilities or []) or (model.availability_failure and ModelCapability.TEXT in (model.capabilities or [])))
-        and (model.context_window is None or model.context_window >= minimum_context_window)
-    ]
+    cap_tokens = required_max_output_tokens if required_max_output_tokens is not None else default_max_output_tokens
+    filtered: list[ModelCatalog] = []
+    elig_map: dict[int, tuple[bool, Any, str | None]] = {}
+    for model in all_rows:
+        pair = primaries.get(model.id)
+        if pair is None:
+            continue
+        _ep, prov = pair
+        issue = check_model_eligibility(
+            model,
+            prov,
+            max_output_tokens=cap_tokens,
+            requires_tools=requires_tools,
+        )
+        if model.model_kind == ModelKind.CHAT and not (
+            ModelCapability.TEXT in (model.verified_capabilities or [])
+            or (model.availability_failure and ModelCapability.TEXT in (model.capabilities or []))
+        ):
+            continue
+        filtered.append(model)
+        if issue is None:
+            elig_map[model.id] = (True, None, None)
+        else:
+            elig_map[model.id] = (False, issue[0], issue[1])
+    filtered.sort(key=lambda m: (0 if m.id == chat_default_id else 1, 0 if elig_map[m.id][0] else 1, m.id))
+    total_usable = len(filtered)
+    sliced = filtered[(page - 1) * page_size : page * page_size]
+    return ModelPageOut(
+        items=await _serialize_models_batch(db, sliced, eligibility_map=elig_map),
+        total=total_usable,
+        page=page,
+        page_size=page_size,
+    )
 
 
-async def get_model_detail(db: AsyncSession, model_id: int) -> dict:
+async def get_model_detail(db: AsyncSession, model_id: int) -> ModelOut:
     model = await get_model_or_404(db, model_id)
-    counts = await _endpoint_counts(db, [model.id])
-    return _serialize_model(model, counts.get(model.id, 1))
+    return (await _serialize_models_batch(db, [model]))[0]
 
 
-async def update_model(db: AsyncSession, model_id: int, actor_id: int, body: ModelUpdateIn) -> dict:
-    await db.scalar(select(ModelCatalog.id).where(ModelCatalog.id == model_id).with_for_update())
+async def update_model(
+    db: AsyncSession,
+    model_id: int,
+    actor_id: int,
+    body: ModelUpdateIn,
+    *,
+    expected_version: int,
+) -> ModelOut:
     model = await get_model_or_404(db, model_id)
+    if model.version != expected_version:
+        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="模型版本已变化，请刷新后重试")
     fields = body.model_fields_set
-    previous_external_id = model.external_id
 
-    if ("status" in fields and body.status == 0) or fields & {"external_id", "model_kind", "capabilities", "context_window"}:
+    if ("status" in fields and body.status == 0) or fields & {"model_kind", "capabilities", "context_window"}:
         linked = await db.scalar(select(AgentConfig.id).where(AgentConfig.default_model_id == model.id, AgentConfig.is_deleted == 0).limit(1))
         if linked is not None:
-            raise CustomException(status_code=409, custom_code=10005, detail="模型仍被 Agent 引用，请先更换其默认模型")
+            raise CustomException(status_code=409, error_code="MODEL_IN_USE", detail="模型仍被 Agent 引用，请先更换其默认模型")
 
-    for name in ("external_id", "display_name", "model_kind", "model_family", "context_window", "max_output_tokens", "embedding_dimensions", "status"):
+    for name in ("display_name", "model_kind", "model_family", "context_window", "max_output_tokens", "embedding_dimensions", "status"):
         if name not in fields:
             continue
         value = getattr(body, name)
-        if name in {"external_id", "display_name", "model_kind", "model_family", "status"} and value is None:
-            raise CustomException(status_code=400, custom_code=10005, detail="必填字段不能为空")
-        setattr(model, name, value.strip() if name in {"external_id", "display_name"} else value)
+        if name in {"display_name", "model_kind", "model_family", "status"} and value is None:
+            raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail="必填字段不能为空")
+        setattr(model, name, value.strip() if name == "display_name" else value)
 
     if "dialect_config" in fields:
         model.dialect_config = dict(body.dialect_config or {})
     if "capabilities" in fields:
         if body.capabilities is None:
-            raise CustomException(status_code=400, custom_code=10005, detail="模型能力不能为空")
+            raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail="模型能力不能为空")
         model.capabilities = list(dict.fromkeys(body.capabilities))
         model.verified_capabilities = []
         model.capabilities_verified = False
-    if "external_id" in fields and model.external_id != previous_external_id:
-        model.availability_failure = None
-        model.availability_checked_at = None
-        model.verified_capabilities = []
-        model.capabilities_verified = False
-        await db.execute(
-            update(ModelEndpoint)
-            .where(
-                ModelEndpoint.model_id == model.id,
-                ModelEndpoint.provider_id == model.provider_id,
-                ModelEndpoint.external_id == previous_external_id,
-                ModelEndpoint.is_deleted == 0,
-            )
-            .values(external_id=model.external_id)
-        )
     if model.status == 0:
-        model.is_default = False
-        model.default_slot = None
+        await db.execute(delete(ModelDefaultSlotBinding).where(ModelDefaultSlotBinding.model_id == model.id))
+    model.version += 1
     audit(db, "model.updated", actor_id=actor_id, target_id=model.id)
     await commit_catalog(db)
     await db.refresh(model)
-    counts = await _endpoint_counts(db, [model.id])
-    return _serialize_model(model, counts.get(model.id, 1))
+    return (await _serialize_models_batch(db, [model]))[0]
 
 
-async def delete_model(db: AsyncSession, model_id: int, actor_id: int) -> None:
-    await db.scalar(select(ModelCatalog.id).where(ModelCatalog.id == model_id).with_for_update())
+async def delete_model(db: AsyncSession, model_id: int, actor_id: int, *, expected_version: int) -> None:
     model = await get_model_or_404(db, model_id)
+    if model.version != expected_version:
+        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="模型版本已变化，请刷新后重试")
     linked = await db.scalar(select(AgentConfig.id).where(AgentConfig.default_model_id == model.id, AgentConfig.is_deleted == 0).limit(1))
     if linked is not None:
-        raise CustomException(status_code=409, custom_code=10005, detail="模型仍被 Agent 引用，请先更换其默认模型")
-    model.is_deleted = 1
+        raise CustomException(status_code=409, error_code="MODEL_IN_USE", detail="模型仍被 Agent 引用，请先更换其默认模型")
+    model.is_deleted = model.id
     model.status = 0
-    model.is_default = False
-    model.default_slot = None
+    model.version += 1
+    await db.execute(delete(ModelDefaultSlotBinding).where(ModelDefaultSlotBinding.model_id == model.id))
     await db.execute(update(ModelEndpoint).where(ModelEndpoint.model_id == model.id).values(is_deleted=1, enabled=False))
     audit(db, "model.deleted", actor_id=actor_id, target_id=model.id)
     await db.commit()
 
 
-async def set_default_model(
-    db: AsyncSession,
-    model_id: int,
-    actor_id: int,
-    *,
-    slot: ModelDefaultSlot = ModelDefaultSlot.CHAT,
-) -> dict:
-    model = await get_model_or_404(db, model_id)
-    provider = await get_provider_or_404(db, model.provider_id)
-    if model.status != 1 or provider.status != 1:
-        raise CustomException(status_code=409, custom_code=10005, detail="停用的模型或通道不能设为默认")
-    expected_kind = _SLOT_ALLOWED_KINDS[slot]
-    if ModelKind(model.model_kind) != expected_kind:
-        raise CustomException(status_code=409, custom_code=10005, detail=f"默认槽位 {slot.value} 仅允许绑定 {expected_kind.value} 类型模型")
-    notice = model_availability_notice(model)
-    if notice:
-        raise CustomException(status_code=409, custom_code=10005, detail=notice)
-    clear_values: dict[str, Any] = {"default_slot": None}
-    if slot == ModelDefaultSlot.CHAT:
-        clear_values["is_default"] = False
-    await db.execute(update(ModelCatalog).where(ModelCatalog.default_slot == slot.value).values(**clear_values))
-    if slot == ModelDefaultSlot.CHAT:
-        await db.execute(update(ModelCatalog).where(ModelCatalog.is_default.is_(True)).values(is_default=False))
-        model.is_default = True
-    model.default_slot = slot.value
-    audit(db, "model.default_changed", actor_id=actor_id, target_id=model.id)
+async def get_model_defaults(db: AsyncSession) -> ModelDefaultsOut:
+    rows = (await db.execute(select(ModelDefaultSlotBinding.slot, ModelDefaultSlotBinding.model_id))).all()
+    mapping = {slot: model_id for slot, model_id in rows}
+    return ModelDefaultsOut(
+        chat_default=mapping.get(ModelDefaultSlot.CHAT.value),
+        summary_default=mapping.get(ModelDefaultSlot.SUMMARY.value),
+        embedding_default=mapping.get(ModelDefaultSlot.EMBEDDING.value),
+        rerank_default=mapping.get(ModelDefaultSlot.RERANK.value),
+        ocr_default=mapping.get(ModelDefaultSlot.OCR.value),
+    )
+
+
+async def update_model_defaults(db: AsyncSession, actor_id: int, body: ModelDefaultsUpdateIn) -> ModelDefaultsOut:
+    fields = body.model_fields_set
+    now = shanghai_now(naive=True)
+    for slot in ModelDefaultSlot:
+        if slot.value not in fields:
+            continue
+        target_model_id = getattr(body, slot.value)
+        if target_model_id is None:
+            await db.execute(delete(ModelDefaultSlotBinding).where(ModelDefaultSlotBinding.slot == slot.value))
+            audit(db, "model.default_cleared", actor_id=actor_id, subject=slot.value)
+            continue
+        model = await get_model_or_404(db, target_model_id)
+        primary = await resolve_primary_endpoint_and_provider(db, model.id, require_enabled=True)
+        if model.status != 1 or primary is None:
+            raise CustomException(status_code=409, error_code="MODEL_UNAVAILABLE", detail="停用或无可用物理节点的模型不能设为默认")
+        expected_kind = _SLOT_ALLOWED_KINDS[slot]
+        if ModelKind(model.model_kind) != expected_kind:
+            raise CustomException(
+                status_code=409,
+                error_code="MODEL_KIND_MISMATCH",
+                detail=f"默认槽位 {slot.value} 仅允许绑定 {expected_kind.value} 类型模型",
+            )
+        notice = model_availability_notice(model)
+        if notice:
+            raise CustomException(status_code=409, error_code="MODEL_UNAVAILABLE", detail=notice)
+        existing = await db.get(ModelDefaultSlotBinding, slot.value)
+        if existing is None:
+            db.add(ModelDefaultSlotBinding(slot=slot.value, model_id=model.id, updated_by=actor_id, updated_at=now))
+        else:
+            existing.model_id = model.id
+            existing.updated_by = actor_id
+            existing.updated_at = now
+        audit(db, "model.default_changed", actor_id=actor_id, target_id=model.id, subject=slot.value)
     await commit_catalog(db)
-    await db.refresh(model)
-    counts = await _endpoint_counts(db, [model.id])
-    return _serialize_model(model, counts.get(model.id, 1))
+    return await get_model_defaults(db)
 
 
-async def list_model_endpoints(db: AsyncSession, model_id: int) -> list[dict]:
+async def list_model_endpoints(db: AsyncSession, model_id: int) -> list[ModelEndpointOut]:
     await get_model_or_404(db, model_id)
     rows = (
         await db.scalars(
             select(ModelEndpoint)
             .where(ModelEndpoint.model_id == model_id, ModelEndpoint.is_deleted == 0)
-            .order_by(ModelEndpoint.priority.asc(), ModelEndpoint.id.asc())
+            .order_by(ModelEndpoint.priority.asc(), ModelEndpoint.weight.desc(), ModelEndpoint.id.asc())
         )
     ).all()
-    return [ModelEndpointOut.model_validate(row).model_dump(mode="json") for row in rows]
+    return [ModelEndpointOut.model_validate(row) for row in rows]
 
 
-async def add_model_endpoint(db: AsyncSession, model_id: int, actor_id: int, body: ModelEndpointIn) -> dict:
+async def add_model_endpoint(db: AsyncSession, model_id: int, actor_id: int, body: ModelEndpointIn) -> ModelEndpointOut:
     await get_model_or_404(db, model_id)
     await get_provider_or_404(db, body.provider_id)
     endpoint = ModelEndpoint(
@@ -698,6 +853,7 @@ async def add_model_endpoint(db: AsyncSession, model_id: int, actor_id: int, bod
         max_concurrency=body.max_concurrency,
         enabled=body.enabled,
         remark=body.remark,
+        version=1,
         is_deleted=0,
         status=1,
     )
@@ -706,44 +862,65 @@ async def add_model_endpoint(db: AsyncSession, model_id: int, actor_id: int, bod
     audit(db, "model.endpoint_added", actor_id=actor_id, target_id=endpoint.id, subject=str(model_id))
     await commit_catalog(db)
     await db.refresh(endpoint)
-    return ModelEndpointOut.model_validate(endpoint).model_dump(mode="json")
+    return ModelEndpointOut.model_validate(endpoint)
 
 
-async def update_model_endpoint(db: AsyncSession, model_id: int, endpoint_id: int, actor_id: int, body: ModelEndpointUpdateIn) -> dict:
+async def update_model_endpoint(
+    db: AsyncSession,
+    model_id: int,
+    endpoint_id: int,
+    actor_id: int,
+    body: ModelEndpointUpdateIn,
+    *,
+    expected_version: int,
+) -> ModelEndpointOut:
     await get_model_or_404(db, model_id)
     endpoint = await db.scalar(
         select(ModelEndpoint).where(ModelEndpoint.id == endpoint_id, ModelEndpoint.model_id == model_id, ModelEndpoint.is_deleted == 0)
     )
     if endpoint is None:
-        raise CustomException(status_code=404, custom_code=10002, detail="副本节点不存在")
+        raise CustomException(status_code=404, error_code="NOT_FOUND", detail="副本节点不存在")
+    if endpoint.version != expected_version:
+        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="副本节点版本已变化，请刷新后重试")
     fields = body.model_fields_set
     for name in ("external_id", "weight", "priority", "max_concurrency", "enabled", "remark"):
         if name not in fields:
             continue
         value = getattr(body, name)
         if name in {"external_id", "weight", "priority", "enabled"} and value is None:
-            raise CustomException(status_code=400, custom_code=10005, detail="必填字段不能为空")
+            raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail="必填字段不能为空")
         setattr(endpoint, name, value.strip() if name == "external_id" else value)
+    endpoint.version += 1
     audit(db, "model.endpoint_updated", actor_id=actor_id, target_id=endpoint.id, subject=str(model_id))
     await commit_catalog(db)
     await db.refresh(endpoint)
-    return ModelEndpointOut.model_validate(endpoint).model_dump(mode="json")
+    return ModelEndpointOut.model_validate(endpoint)
 
 
-async def delete_model_endpoint(db: AsyncSession, model_id: int, endpoint_id: int, actor_id: int) -> None:
+async def delete_model_endpoint(
+    db: AsyncSession,
+    model_id: int,
+    endpoint_id: int,
+    actor_id: int,
+    *,
+    expected_version: int,
+) -> None:
     await get_model_or_404(db, model_id)
     endpoint = await db.scalar(
         select(ModelEndpoint).where(ModelEndpoint.id == endpoint_id, ModelEndpoint.model_id == model_id, ModelEndpoint.is_deleted == 0)
     )
     if endpoint is None:
-        raise CustomException(status_code=404, custom_code=10002, detail="副本节点不存在")
+        raise CustomException(status_code=404, error_code="NOT_FOUND", detail="副本节点不存在")
+    if endpoint.version != expected_version:
+        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="副本节点版本已变化，请刷新后重试")
     active_count = await db.scalar(
         select(func.count()).select_from(ModelEndpoint).where(ModelEndpoint.model_id == model_id, ModelEndpoint.is_deleted == 0)
     )
     if (active_count or 0) <= 1:
-        raise CustomException(status_code=409, custom_code=10005, detail="逻辑模型至少需保留一个物理推理节点")
-    endpoint.is_deleted = 1
+        raise CustomException(status_code=409, error_code="LAST_ENDPOINT_PROTECTED", detail="逻辑模型至少需保留一个物理推理节点")
+    endpoint.is_deleted = endpoint.id
     endpoint.enabled = False
+    endpoint.version += 1
     audit(db, "model.endpoint_deleted", actor_id=actor_id, target_id=endpoint.id, subject=str(model_id))
     await db.commit()
 
@@ -762,7 +939,7 @@ def _record_probe_call(
         provider_id=provider_id,
         model_id=model.id,
         endpoint_id=result.endpoint_id if (result.endpoint_id and result.endpoint_id > 0) else None,
-        external_id=model.external_id,
+        external_id=result.external_id,
         call_type=call_type,
         available=result.available,
         latency_ms=result.latency_ms,
@@ -778,102 +955,18 @@ def _record_probe_call(
     return record
 
 
-async def test_model_connectivity(db: AsyncSession, model_id: int, actor_id: int) -> dict:
-    model = await get_model_or_404(db, model_id)
-    provider = await get_provider_or_404(db, model.provider_id)
-    if model.status != 1 or provider.status != 1:
-        raise CustomException(status_code=409, custom_code=10005, detail="停用的模型或连接不能测试")
-    snapshot = (model.id, model.provider_id, model.external_id, model.update_time)
-    endpoints = await load_model_endpoints(db, model, provider)
-    result = await probe_model(model, provider, endpoints=endpoints)
-    await record_model_availability(
-        db,
-        model,
-        failure=result.failure,
-        available=result.available,
-        upstream_status_code=result.upstream_status_code,
-        snapshot=snapshot,
-    )
-    if result.available and result.embedding_dimensions and model.embedding_dimensions is None:
-        model.embedding_dimensions = result.embedding_dimensions
-    record = _record_probe_call(
-        db,
-        actor_id=actor_id,
-        provider_id=provider.id,
-        model=model,
-        call_type=f"{model.model_kind}_probe",
-        result=result,
-    )
-    await db.flush()
-    result.record_id = record.id
-    audit(db, "model.tested", actor_id=actor_id, target_id=model.id)
-    await db.commit()
-    return result.model_dump(mode="json")
-
-
-async def test_model_capability(db: AsyncSession, model_id: int, actor_id: int, capability: ProbeCapability) -> dict:
-    model = await get_model_or_404(db, model_id)
-    provider = await get_provider_or_404(db, model.provider_id)
-    if model.status != 1 or provider.status != 1:
-        raise CustomException(status_code=409, custom_code=10005, detail="停用的模型或连接不能测试")
-    external_id = model.external_id
-    provider_fingerprint = (provider.base_url, provider.kind)
-    snapshot = (model.id, model.provider_id, model.external_id, model.update_time)
-    endpoints = await load_model_endpoints(db, model, provider)
-    result = await probe_capability(model, provider, capability, endpoints=endpoints)
-    await record_model_availability(
-        db,
-        model,
-        failure=result.failure,
-        available=result.available,
-        upstream_status_code=result.upstream_status_code,
-        snapshot=snapshot,
-    )
-    record = _record_probe_call(
-        db,
-        actor_id=actor_id,
-        provider_id=provider.id,
-        model=model,
-        call_type=f"{capability}_probe",
-        result=result,
-    )
-    await db.flush()
-    result.record_id = record.id
-    await db.refresh(model)
-    await db.refresh(provider)
-    if (
-        model.status == 1
-        and provider.status == 1
-        and model.is_deleted == 0
-        and provider.is_deleted == 0
-        and model.external_id == external_id
-        and (provider.base_url, provider.kind) == provider_fingerprint
-    ):
-        verified = set(model.verified_capabilities or [])
-        if result.available:
-            verified.add(capability)
-            model.capabilities = list(dict.fromkeys([*(model.capabilities or []), capability]))
-            if result.embedding_dimensions and model.embedding_dimensions is None:
-                model.embedding_dimensions = result.embedding_dimensions
-        elif result.failure != ModelProbeFailure.OUTPUT_LIMIT:
-            verified.discard(capability)
-        model.verified_capabilities = sorted(verified)
-        model.capabilities_verified = bool(model.capabilities) and set(model.capabilities).issubset(verified)
-    audit(db, "model.capability_tested", actor_id=actor_id, target_id=model.id)
-    await db.commit()
-    return CapabilityTestOut(capability=capability, result=result, verified_capabilities=model.verified_capabilities or []).model_dump(mode="json")
-
-
-async def test_model_capabilities_batch(
+async def run_model_probes(
     db: AsyncSession,
     model_id: int,
     actor_id: int,
     capabilities: Sequence[ProbeCapability] | None = None,
-) -> dict:
+) -> ModelProbeOut:
+    """统一模型连通性与能力探测入口（支持单项、多项与默认全量探测）。"""
     model = await get_model_or_404(db, model_id)
-    provider = await get_provider_or_404(db, model.provider_id)
-    if model.status != 1 or provider.status != 1:
-        raise CustomException(status_code=409, custom_code=10005, detail="停用的模型或连接不能测试")
+    primary = await resolve_primary_endpoint_and_provider(db, model.id, require_enabled=True)
+    if model.status != 1 or primary is None:
+        raise CustomException(status_code=409, error_code="MODEL_UNAVAILABLE", detail="停用或无可用物理节点的模型不能探测")
+    _ep, provider = primary
     target_caps = list(capabilities) if capabilities else list(model.capabilities or [])
     if not target_caps:
         default_by_kind: dict[str, list[ProbeCapability]] = {
@@ -884,8 +977,8 @@ async def test_model_capabilities_batch(
         }
         target_caps = default_by_kind.get(model.model_kind, [ModelCapability.TEXT])
 
-    endpoints = await load_model_endpoints(db, model, provider)
-    snapshot = (model.id, model.provider_id, model.external_id, model.update_time)
+    endpoints = await load_model_endpoints(db, model)
+    snapshot = (model.id, model.version)
     pairs = await probe_capabilities_batch(model, provider, target_caps, endpoints=endpoints)
 
     verified = set(model.verified_capabilities or [])
@@ -912,31 +1005,36 @@ async def test_model_capabilities_batch(
     elif pairs:
         first_res = pairs[0][1]
         await record_model_availability(
-            db, model, failure=first_res.failure, available=False, upstream_status_code=first_res.upstream_status_code, snapshot=snapshot
+            db,
+            model,
+            failure=first_res.failure,
+            available=False,
+            upstream_status_code=first_res.upstream_status_code,
+            snapshot=snapshot,
         )
 
     model.capabilities = declared
     model.verified_capabilities = sorted(verified)
     model.capabilities_verified = bool(declared) and set(declared).issubset(verified)
-    audit(db, "model.capability_batch_tested", actor_id=actor_id, target_id=model.id)
+    audit(db, "model.probed", actor_id=actor_id, target_id=model.id)
     await db.commit()
-    return CapabilityBatchTestOut(results=outputs, verified_capabilities=model.verified_capabilities or []).model_dump(mode="json")
+    return ModelProbeOut(results=outputs, verified_capabilities=model.verified_capabilities or [])
 
 
-async def list_model_calls(db: AsyncSession, model_id: int, page: int, size: int) -> dict:
+async def list_model_gateway_calls(db: AsyncSession, model_id: int, page: int, page_size: int) -> ModelGatewayCallPageOut:
     model = await db.get(ModelCatalog, model_id)
     if model is None:
-        raise CustomException(status_code=404, custom_code=10002, detail="模型不存在")
+        raise CustomException(status_code=404, error_code="NOT_FOUND", detail="模型不存在")
     condition = ModelCallRecord.model_id == model_id
     total = await db.scalar(select(func.count()).select_from(ModelCallRecord).where(condition))
     records = (
         await db.scalars(
-            select(ModelCallRecord).where(condition).order_by(ModelCallRecord.id.desc()).offset((page - 1) * size).limit(size)
+            select(ModelCallRecord).where(condition).order_by(ModelCallRecord.id.desc()).offset((page - 1) * page_size).limit(page_size)
         )
     ).all()
-    return ModelCallPageOut(
-        records=[ModelCallOut.model_validate(record) for record in records],
+    return ModelGatewayCallPageOut(
+        items=[ModelCallOut.model_validate(record) for record in records],
+        total=int(total or 0),
         page=page,
-        size=size,
-        total=total or 0,
-    ).model_dump(mode="json")
+        page_size=page_size,
+    )

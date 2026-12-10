@@ -29,7 +29,7 @@ from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.services.artifacts.attachment_text import CONTEXT_MEDIA_TYPES, context_max_bytes, extract_context_text
 from app.services.artifacts.store import artifact_read_max_bytes, MAX_IMAGE_BYTES, artifact_root, can_access_result_source
-from app.services.artifacts.sources import load_read_source_artifact_ids
+from app.services.artifacts.sources import load_read_source_artifact_ids, load_run_context_artifact_ids
 from app.services.artifacts.private_blob_store import read_blob
 
 
@@ -303,29 +303,6 @@ async def load_model_image_context(
             },
         )
     return blocks
-
-
-async def load_run_context_artifact_ids(db: AsyncSession, owner_id: int, run_ids: list[str]) -> dict[str, list[str]]:
-    """返回各 Run 用户消息曾选入模型上下文的上传文件 ID。"""
-    if not run_ids:
-        return {}
-    rows = (
-        await db.execute(
-            select(AgentRunMessage.run_id, AgentMessageAttachment.artifact_id)
-            .join(AgentMessageAttachment, AgentMessageAttachment.message_id == AgentRunMessage.id)
-            .where(
-                AgentRunMessage.run_id.in_(run_ids),
-                AgentRunMessage.owner_id == owner_id,
-                AgentRunMessage.role == MessageRole.USER,
-                AgentMessageAttachment.included_in_context.is_(True),
-            )
-            .order_by(AgentRunMessage.id, AgentMessageAttachment.position),
-        )
-    ).all()
-    by_run: dict[str, list[str]] = {}
-    for run_id, artifact_id in rows:
-        by_run.setdefault(run_id, []).append(artifact_id)
-    return by_run
 
 
 async def load_message_attachments(db: AsyncSession, owner_id: int, message_ids: list[int]) -> dict[int, list[dict]]:

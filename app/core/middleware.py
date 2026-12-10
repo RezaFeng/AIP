@@ -13,7 +13,7 @@ from loguru import logger
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.core.config import get_config
-from app.core.response import api_response
+from app.core.http import problem_response
 
 
 SENSITIVE_FIELDS = {
@@ -64,8 +64,8 @@ class ArtifactUploadLimitMiddleware:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """拒绝超限请求，包括未声明 Content-Length 的流式上传。"""
         path, method = scope.get("path", ""), scope.get("method")
-        artifact_upload = path == "/api/v1/artifacts/uploads" and method == "POST"
-        skill_upload = path.startswith("/api/v1/skills/") and method == "POST"
+        artifact_upload = path == "/api/v2/artifacts" and method == "POST"
+        skill_upload = (path == "/api/v2/skills" or (path.startswith("/api/v2/skills/") and path.endswith("/versions"))) and method == "POST"
         if scope["type"] != "http" or not (artifact_upload or skill_upload):
             await self.app(scope, receive, send)
             return
@@ -77,7 +77,7 @@ class ArtifactUploadLimitMiddleware:
         if self.max_bytes is not None:
             request_limit = min(self.max_bytes, request_limit)
         if content_length and content_length.isdecimal() and int(content_length) > request_limit:
-            await api_response(http_code=413, code=10005, message="上传请求超过大小限制")(scope, receive, send)
+            await problem_response(status_code=413, code="PAYLOAD_TOO_LARGE", detail="上传请求超过大小限制")(scope, receive, send)
             return
         received = 0
 
@@ -99,7 +99,7 @@ class ArtifactUploadLimitMiddleware:
             if received > request_limit:
                 if not limit_sent:
                     limit_sent = True
-                    await api_response(http_code=413, code=10005, message="上传请求超过大小限制")(scope, receive, send)
+                    await problem_response(status_code=413, code="PAYLOAD_TOO_LARGE", detail="上传请求超过大小限制")(scope, receive, send)
                 return
             await send(message)
 
@@ -107,7 +107,7 @@ class ArtifactUploadLimitMiddleware:
             await self.app(scope, limited_receive, limited_send)
         except UploadTooLargeError:
             if not limit_sent:
-                await api_response(http_code=413, code=10005, message="上传请求超过大小限制")(scope, receive, send)
+                await problem_response(status_code=413, code="PAYLOAD_TOO_LARGE", detail="上传请求超过大小限制")(scope, receive, send)
 
 
 def _is_sensitive_field(key: str, sensitive_headers: set) -> bool:
@@ -264,7 +264,7 @@ class RequestLoggingMiddleware:
 
         body = b""
         route = path.rstrip("/")
-        private_body = route == "/api/v1/ag-ui" or route.startswith("/api/v1/sessions")
+        private_body = route.startswith("/api/v2/protocols/ag-ui") or route.startswith("/api/v2/sessions")
         if not private_body and self._should_read_body(method, headers):
             body, disconnected = await self._receive_body(receive)
             receive = self._build_receive(body, receive, disconnected)

@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,13 +16,13 @@ from app.core.enums.model import ModelCapability, ModelThinkingMode
 from app.core.enums.tool import BuiltinCapability
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
-from app.models.provider import ModelCatalog, ProviderConnection
+from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
 from app.models.tool import UserTool
 from app.schemas.agent import (
     AgentCreateIn,
     AgentOut,
-    AgentShareTargetOut,
+    AgentPageOut,
     AgentUpdateIn,
     DefaultAgentSummaryOut,
 )
@@ -39,7 +39,11 @@ from app.services.mcp.bindings import (
     replace_agent_mcp_connections,
     validate_agent_mcp_connections,
 )
-from app.services.providers.availability import check_model_eligibility
+from app.services.providers.availability import (
+    check_model_eligibility,
+    load_primary_endpoints_batch,
+    resolve_primary_endpoint_and_provider,
+)
 from app.services.runs.lifecycle import TERMINAL_STATES, request_cancel
 from app.services.skills.bindings import (
     batch_agent_skill_bindings,
@@ -85,7 +89,7 @@ async def serialize_agents_batch(db: AsyncSession, agents: Sequence[AgentConfig]
                 "category": agent.category,
                 "tags": list(agent.tags or ()),
                 "system_prompt": agent.system_prompt,
-                "prompt_version": agent.prompt_version,
+                "latest_revision": agent.prompt_version,
                 "published_revision": agent.published_revision,
                 "welcome_message": agent.welcome_message,
                 "default_model_id": agent.default_model_id,
@@ -126,9 +130,10 @@ async def require_available_text_model(
     max_output_tokens: int | None,
     thinking_mode: str = ModelThinkingMode.AUTO,
 ) -> ModelCatalog:
-    """确认默认模型及供应商可用，且模型已经通过文本能力验证（无排他锁）。"""
+    """确认默认模型及首选物理通道可用，且模型已经通过文本能力验证（无排他锁）。"""
     model = await db.get(ModelCatalog, model_id)
-    provider = await db.get(ProviderConnection, model.provider_id) if model is not None else None
+    pair = await resolve_primary_endpoint_and_provider(db, model.id, require_enabled=True) if model is not None else None
+    provider = pair[1] if pair is not None else None
     issue = check_model_eligibility(
         model,
         provider,
@@ -139,7 +144,7 @@ async def require_available_text_model(
     if issue is not None:
         _reason_code, detail = issue
         data = {"reason": model.availability_failure} if (model is not None and model.availability_failure) else None
-        raise CustomException(status_code=409, custom_code=10005, detail=detail, data=data)
+        raise CustomException(status_code=409, error_code="MODEL_UNAVAILABLE", detail=detail, data=data)
     assert model is not None
     return model
 
@@ -256,17 +261,18 @@ async def ensure_system_default_agent(db: AsyncSession, *, fallback_owner_id: in
         raise
 
 
-async def get_default_agent_summary(db: AsyncSession, actor: Admin) -> dict[str, Any]:
-    """读取平台默认主控智能体的公开展示摘要。"""
-    existed = await db.scalar(
-        select(AgentConfig.id)
+async def get_default_agent_summary(db: AsyncSession, actor: Admin) -> DefaultAgentSummaryOut:
+    """只读返回平台默认主控智能体摘要（管理员附带完整配置）；绝不在 GET 路径写库。"""
+    agent = await db.scalar(
+        select(AgentConfig)
         .where(AgentConfig.is_system_default.is_(True), AgentConfig.is_deleted == 0)
+        .order_by(AgentConfig.id.asc())
         .limit(1)
     )
-    agent = await ensure_system_default_agent(db, fallback_owner_id=actor.id)
-    if existed is None:
-        await db.commit()
-        await db.refresh(agent)
+    if agent is None:
+        raise CustomException(status_code=503, error_code="DEFAULT_AGENT_UNINITIALIZED", detail="系统默认主控智能体尚未初始化")
+    is_admin = actor.role == UserRole.ADMIN
+    full_config = AgentOut.model_validate(await serialize_agent(db, agent)) if is_admin else None
     return DefaultAgentSummaryOut(
         id=agent.id,
         name=agent.name,
@@ -275,8 +281,36 @@ async def get_default_agent_summary(db: AsyncSession, actor: Admin) -> dict[str,
         default_model_id=agent.default_model_id,
         is_system_default=True,
         enabled=agent.enabled,
-        can_edit=actor.role == UserRole.ADMIN,
-    ).model_dump(mode="json")
+        can_edit=is_admin,
+        version=agent.version,
+        config=full_config,
+    )
+
+
+async def update_default_agent_config(
+    db: AsyncSession,
+    actor_id: int,
+    body: AgentUpdateIn,
+    *,
+    expected_version: int,
+) -> dict[str, Any]:
+    """由管理员更新平台默认主控智能体草稿配置。"""
+    agent = await db.scalar(
+        select(AgentConfig)
+        .where(AgentConfig.is_system_default.is_(True), AgentConfig.is_deleted == 0)
+        .order_by(AgentConfig.id.asc())
+        .limit(1)
+    )
+    if agent is None:
+        raise CustomException(status_code=503, error_code="DEFAULT_AGENT_UNINITIALIZED", detail="系统默认主控智能体尚未初始化")
+    return await update_agent_config(
+        db,
+        agent.id,
+        actor_id,
+        body,
+        expected_version=expected_version,
+        is_admin=True,
+    )
 
 
 async def get_owned_agent(db: AsyncSession, agent_id: int, owner_id: int, *, is_admin: bool = False) -> AgentConfig:
@@ -352,53 +386,84 @@ async def create_agent_config(db: AsyncSession, actor_id: int, body: AgentCreate
     return await serialize_agent(db, agent)
 
 
-async def list_owned_agents(db: AsyncSession, actor_id: int, page: int, page_size: int) -> dict[str, Any]:
-    """分页返回当前用户未删除的专职 Agent 配置（固定 4-5 条 SQL，零 N+1）。"""
-    condition = (
+async def list_owned_agents(
+    db: AsyncSession,
+    actor_id: int,
+    page: int,
+    page_size: int,
+    *,
+    q: str | None = None,
+    category: str | None = None,
+    enabled: bool | None = None,
+    delegatable: bool | None = None,
+) -> AgentPageOut:
+    """分页返回当前用户未删除的专职 Agent 配置（支持检索、分组、启停与可委派筛选）。"""
+    conditions = [
         AgentConfig.owner_id == actor_id,
         AgentConfig.is_deleted == 0,
         AgentConfig.is_system_default.is_(False),
-    )
-    total = await db.scalar(select(func.count()).select_from(AgentConfig).where(*condition))
-    items = list(
-        (
-            await db.scalars(
-                select(AgentConfig)
-                .where(*condition)
-                .order_by(AgentConfig.id.desc())
-                .offset((page - 1) * page_size)
-                .limit(page_size)
+    ]
+    if q and q.strip():
+        pattern = f"%{q.strip().lower()}%"
+        conditions.append(
+            or_(
+                func.lower(AgentConfig.name).like(pattern),
+                func.lower(AgentConfig.description).like(pattern),
             )
-        ).all()
-    )
-    return {
-        "items": await serialize_agents_batch(db, items),
-        "total": int(total or 0),
-        "page": page,
-        "page_size": page_size,
-    }
-
-
-async def search_agent_share_targets(db: AsyncSession, actor_id: int, query: str) -> list[dict[str, Any]]:
-    """按用户名前缀搜索有效用户（供 MCP 连接共享等用户选择场景复用）。"""
-    term = query.strip().lower()
-    if len(term) < 2:
-        return []
-    users = (
-        await db.scalars(
-            select(Admin)
-            .where(
-                Admin.id != actor_id,
-                Admin.status == 1,
-                Admin.is_deleted == 0,
-                Admin.username.is_not(None),
-                func.lower(Admin.username).startswith(term, autoescape=True),
-            )
-            .order_by(Admin.username)
-            .limit(20)
         )
-    ).all()
-    return [AgentShareTargetOut(user_id=user.id, username=user.username).model_dump() for user in users]
+    if category and category.strip():
+        conditions.append(AgentConfig.category == category.strip())
+    if enabled is not None:
+        conditions.append(AgentConfig.enabled.is_(enabled))
+
+    if delegatable is None:
+        total = await db.scalar(select(func.count()).select_from(AgentConfig).where(*conditions))
+        items = list(
+            (
+                await db.scalars(
+                    select(AgentConfig)
+                    .where(*conditions)
+                    .order_by(AgentConfig.id.desc())
+                    .offset((page - 1) * page_size)
+                    .limit(page_size)
+                )
+            ).all()
+        )
+        serialized = [AgentOut.model_validate(item) for item in await serialize_agents_batch(db, items)]
+        return AgentPageOut(items=serialized, total=int(total or 0), page=page, page_size=page_size)
+
+    all_items = list((await db.scalars(select(AgentConfig).where(*conditions).order_by(AgentConfig.name, AgentConfig.id))).all())
+    filtered: list[AgentConfig] = []
+    for agent in all_items:
+        mode = normalize_delegation_card(agent.delegation_card)["delegation_mode"]
+        is_delegatable = agent.enabled and mode != AgentDelegationMode.DISABLED.value
+        if is_delegatable == delegatable:
+            filtered.append(agent)
+    total = len(filtered)
+    sliced = filtered[(page - 1) * page_size : page * page_size]
+    serialized_dicts = await serialize_agents_batch(db, sliced)
+    model_ids = [a.default_model_id for a in sliced if a.default_model_id is not None]
+    models_map = (
+        {m.id: m for m in (await db.scalars(select(ModelCatalog).where(ModelCatalog.id.in_(model_ids)))).all()}
+        if model_ids
+        else {}
+    )
+    primaries = await load_primary_endpoints_batch(db, model_ids, require_enabled=True)
+    out_items: list[AgentOut] = []
+    for agent, data in zip(sliced, serialized_dicts, strict=True):
+        model = models_map.get(agent.default_model_id) if agent.default_model_id is not None else None
+        provider = primaries[model.id][1] if (model is not None and model.id in primaries) else None
+        issue = check_model_eligibility(
+            model,
+            provider,
+            max_output_tokens=agent.max_output_tokens,
+            thinking_mode=agent.thinking_mode,
+            requires_tools=False,
+        )
+        data["selectable"] = issue is None
+        data["notice"] = issue[1] if issue is not None else None
+        out_items.append(AgentOut.model_validate(data))
+    return AgentPageOut(items=out_items, total=total, page=page, page_size=page_size)
 
 
 async def update_agent_config(
@@ -407,11 +472,12 @@ async def update_agent_config(
     actor_id: int,
     body: AgentUpdateIn,
     *,
+    expected_version: int,
     is_admin: bool = False,
 ) -> dict[str, Any]:
-    """使用乐观锁原子更新智能体配置，支持草稿/同步发布不可变修订版。"""
+    """使用 If-Match 乐观锁原子更新智能体草稿配置（不自动冻结不可变修订版）。"""
     agent = await get_owned_agent(db, agent_id, actor_id, is_admin=is_admin)
-    changes = body.model_dump(exclude_unset=True, exclude={"expected_version", "publish_immediately", "change_note"})
+    changes = body.model_dump(exclude_unset=True)
 
     requested_skill_ids = changes.pop("skill_ids", None)
     if requested_skill_ids is None and "skill_ids" in body.model_fields_set:
@@ -495,15 +561,10 @@ async def update_agent_config(
 
     has_mutation = bool(changes) or selected_skill_bindings is not None or selected_user_tools is not None or grouped is not None
     if has_mutation:
-        new_revision = agent.prompt_version + 1
-        changes["prompt_version"] = new_revision
-        if body.publish_immediately:
-            changes["published_revision"] = new_revision
-
         where_clauses = [
             AgentConfig.id == agent_id,
             AgentConfig.is_deleted == 0,
-            AgentConfig.version == body.expected_version,
+            AgentConfig.version == expected_version,
         ]
         if agent.is_system_default:
             where_clauses.append(AgentConfig.is_system_default.is_(True))
@@ -518,7 +579,7 @@ async def update_agent_config(
         )
         if result.rowcount != 1:
             await db.rollback()
-            raise CustomException(status_code=409, custom_code=10005, detail="智能体配置版本已变化")
+            raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="智能体配置版本已变化，请刷新后重试")
 
         if selected_skill_bindings is not None:
             await replace_agent_skills(db, agent.id, selected_skill_bindings)
@@ -528,65 +589,41 @@ async def update_agent_config(
         if grouped is not None:
             await replace_agent_mcp_connections(db, agent.id, grouped)
 
-        await db.refresh(agent)
-        final_skills = (
-            selected_skill_bindings
-            if selected_skill_bindings is not None
-            else (await batch_agent_skill_bindings(db, [agent.id])).get(agent.id, [])
-        )
-        final_tools = (
-            [(item.id, pinned_direct.get(item.id, item.current_version)) for item in selected_user_tools]
-            if selected_user_tools is not None
-            else (await batch_agent_tool_bindings(db, [agent.id])).get(agent.id, [])
-        )
-        final_mcps = (
-            grouped
-            if grouped is not None
-            else (await batch_agent_mcp_connection_outputs(db, [agent.id])).get(agent.id, [])
-        )
-        spec = build_spec_from_agent(
-            agent,
-            skill_bindings=final_skills,
-            tool_bindings=final_tools,
-            mcp_connections=final_mcps,
-        )
-        db.add(
-            create_revision_record(
-                agent.id,
-                new_revision,
-                spec,
-                editor_id=actor_id,
-                change_note=body.change_note,
-            )
-        )
         audit(db, "agent.updated", actor_id=actor_id, target_id=agent_id)
         await db.commit()
         await db.refresh(agent)
         invalidate_agent_access_cache(agent_id)
-    elif agent.version != body.expected_version:
-        raise CustomException(status_code=409, custom_code=10005, detail="智能体配置版本已变化")
+    elif agent.version != expected_version:
+        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="智能体配置版本已变化，请刷新后重试")
     return await serialize_agent(db, agent)
 
 
-async def delete_agent_config(db: AsyncSession, agent_id: int, actor_id: int, *, is_admin: bool = False) -> None:
+async def delete_agent_config(
+    db: AsyncSession,
+    agent_id: int,
+    actor_id: int,
+    *,
+    expected_version: int,
+    is_admin: bool = False,
+) -> None:
     """逻辑删除当前用户的 Agent，并取消该智能体尚未结束的活动运行。"""
     agent = await get_owned_agent(db, agent_id, actor_id, is_admin=is_admin)
     if agent.is_system_default:
-        raise CustomException(status_code=400, custom_code=10006, detail="系统默认主控智能体不可删除")
+        raise CustomException(status_code=400, error_code="SYSTEM_DEFAULT_PROTECTED", detail="系统默认主控智能体不可删除")
     result = await db.execute(
         update(AgentConfig)
         .where(
             AgentConfig.id == agent_id,
             AgentConfig.owner_id == actor_id,
             AgentConfig.is_deleted == 0,
-            AgentConfig.version == agent.version,
+            AgentConfig.version == expected_version,
         )
         .values(is_deleted=1, enabled=False, version=AgentConfig.version + 1)
         .execution_options(synchronize_session=False)
     )
     if result.rowcount != 1:
         await db.rollback()
-        raise CustomException(status_code=409, custom_code=10005, detail="智能体配置版本已变化")
+        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="智能体配置版本已变化，请刷新后重试")
     active_runs = (
         await db.execute(
             select(AgentRun.id, AgentRun.owner_id).where(

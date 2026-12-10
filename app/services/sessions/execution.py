@@ -24,7 +24,7 @@ from app.services.artifacts.message_attachments import (
     save_run_attachments,
     uploaded_artifacts,
 )
-from app.services.providers.availability import check_model_eligibility
+from app.services.providers.availability import check_model_eligibility, load_primary_endpoints_batch
 from app.services.runs.lifecycle import RunConflictError, create_run, get_event_seqs
 from app.services.sessions.service import (
     effective_session_model,
@@ -120,13 +120,20 @@ async def _validate_mentioned_agents(
         )
     rows = (
         await db.execute(
-            select(AgentConfig, ModelCatalog, ProviderConnection)
+            select(AgentConfig, ModelCatalog)
             .outerjoin(ModelCatalog, ModelCatalog.id == AgentConfig.default_model_id)
-            .outerjoin(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
             .where(AgentConfig.id.in_(mentioned_agent_ids))
         )
     ).all()
-    by_id = {agent.id: (agent, model, provider) for agent, model, provider in rows}
+    primaries = await load_primary_endpoints_batch(
+        db,
+        [model.id for _agent, model in rows if model is not None],
+        require_enabled=True,
+    )
+    by_id = {
+        agent.id: (agent, model, primaries[model.id][1] if (model is not None and model.id in primaries) else None)
+        for agent, model in rows
+    }
     for target_id in mentioned_agent_ids:
         entry = by_id.get(target_id)
         if entry is None:

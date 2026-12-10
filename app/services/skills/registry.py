@@ -57,32 +57,7 @@ def _singleflight_lock(storage_dir: str, content_hash: str) -> asyncio.Lock:
     return lock
 
 
-def serialize_skill_output(skill: Skill, version: SkillVersion | None = None) -> dict[str, Any]:
-    """输出公开元信息；附带 version 时返回不可变版本清单（不含内部存储键）。"""
-    result: dict[str, Any] = {
-        "id": skill.id,
-        "owner_id": skill.owner_id,
-        "name": skill.name,
-        "description": skill.description,
-        "category": skill.category,
-        "visibility": skill.visibility,
-        "enabled": skill.enabled,
-        "current_version": skill.current_version,
-    }
-    if version is not None:
-        result.update(
-            content_hash=version.content_hash,
-            file_count=version.file_count,
-            total_bytes=version.total_bytes,
-            has_scripts=version.has_scripts,
-            allowed_tools=list(version.allowed_tools or ()),
-            frontmatter_meta=dict(version.frontmatter_meta or {}),
-            manifest=list(version.manifest or ()),
-        )
-    return result
-
-
-def serialize_version_output(version: SkillVersion) -> dict[str, Any]:
+def serialize_version_summary_output(version: SkillVersion) -> dict[str, Any]:
     return {
         "version": version.version,
         "description": version.description,
@@ -92,8 +67,40 @@ def serialize_version_output(version: SkillVersion) -> dict[str, Any]:
         "has_scripts": version.has_scripts,
         "allowed_tools": list(version.allowed_tools or ()),
         "frontmatter_meta": dict(version.frontmatter_meta or {}),
+        "created_at": version.create_time,
+    }
+
+
+def serialize_skill_output(
+    skill: Skill,
+    version: SkillVersion | None = None,
+    *,
+    readonly: bool = False,
+    warnings: Sequence[str] = (),
+) -> dict[str, Any]:
+    """输出公开元信息；附带 version 时返回当前版本摘要（不含内部存储键）。"""
+    return {
+        "id": skill.id,
+        "owner_id": skill.owner_id,
+        "name": skill.name,
+        "description": skill.description,
+        "category": skill.category,
+        "visibility": skill.visibility,
+        "enabled": skill.enabled,
+        "current_version": skill.current_version,
+        "version": skill.version,
+        "readonly": readonly,
+        "current_version_summary": serialize_version_summary_output(version) if version is not None else None,
+        "warnings": list(warnings),
+        "created_at": skill.create_time,
+        "updated_at": skill.update_time,
+    }
+
+
+def serialize_version_output(version: SkillVersion) -> dict[str, Any]:
+    return {
+        **serialize_version_summary_output(version),
         "manifest": list(version.manifest or ()),
-        "create_time": version.create_time.isoformat() if version.create_time else None,
     }
 
 
@@ -460,6 +467,7 @@ async def publish_skill_version(
         db.add(version)
         skill.description = parsed.frontmatter.description
         skill.current_version = next_version
+        skill.version = (skill.version or 1) + 1
         audit(db, "skill.version_published", actor_id=owner_id, target_id=skill.id)
         await db.commit()
     except BaseException as exc:
@@ -480,9 +488,13 @@ async def update_skill_metadata(
     skill_id: int,
     owner_id: int,
     body: SkillUpdateIn,
+    *,
+    expected_version: int | None = None,
 ) -> tuple[Skill, SkillVersion]:
     """更新 Skill 分组、可见性、启停状态或 O(1) 零 IO 回滚 current_version。"""
     skill = await get_owned_skill(db, skill_id, owner_id, lock=True)
+    if expected_version is not None and skill.version != expected_version:
+        raise CustomException(status_code=412, custom_code=10005, error_code="ETAG_MISMATCH", detail="Skill 版本已变化，请刷新后重试")
     fields_set = body.model_fields_set
     if "category" in fields_set:
         skill.category = body.category
@@ -505,6 +517,7 @@ async def update_skill_metadata(
         if version.description:
             skill.description = version.description
 
+    skill.version = (skill.version or 1) + 1
     audit(db, "skill.updated", actor_id=owner_id, target_id=skill.id)
     await db.commit()
     await db.refresh(skill)
@@ -516,10 +529,13 @@ async def delete_owned_skill(
     skill_id: int,
     actor_id: int,
     *,
+    expected_version: int | None = None,
     artifact_settings: ArtifactStorageSettings | None = None,
 ) -> None:
     """逻辑删除 Skill，同时回收关联版本 ZIP 资源记录与底层存储，立即释放用户配额。"""
     item = await get_owned_skill(db, skill_id, actor_id, lock=True)
+    if expected_version is not None and item.version != expected_version:
+        raise CustomException(status_code=412, custom_code=10005, error_code="ETAG_MISMATCH", detail="Skill 版本已变化，请刷新后重试")
     artifact_ids = list(
         (await db.scalars(select(SkillVersion.package_artifact_id).where(SkillVersion.skill_id == item.id))).all()
     )
@@ -547,6 +563,7 @@ async def delete_owned_skill(
         )
     item.is_deleted = 1
     item.enabled = False
+    item.version = (item.version or 1) + 1
     item.name = f"_deleted_{item.id}"
     audit(db, "skill.deleted", actor_id=actor_id, target_id=item.id)
     await db.commit()
@@ -685,3 +702,128 @@ async def read_skill_file_payload(
     if len(raw) != entry["bytes"] or hashlib.sha256(raw).hexdigest() != entry["sha256"]:
         raise CustomException(status_code=409, custom_code=10005, detail="Skill 文件完整性校验失败")
     return raw, dict(entry)
+
+
+async def list_visible_skills_page(
+    db: AsyncSession,
+    actor_id: int,
+    *,
+    query: str | None = None,
+    category: str | None = None,
+    visibility: Visibility | None = None,
+    enabled: bool | None = None,
+    page: int = 1,
+    page_size: int = 20,
+) -> dict[str, Any]:
+    conditions = [
+        Skill.is_deleted == 0,
+        Skill.current_version >= 1,
+        or_(Skill.owner_id == actor_id, (Skill.visibility == Visibility.PUBLIC) & Skill.enabled.is_(True)),
+    ]
+    if category is not None and category.strip():
+        conditions.append(Skill.category == category.strip())
+    if visibility is not None:
+        conditions.append(Skill.visibility == visibility)
+    if enabled is not None:
+        conditions.append(Skill.enabled.is_(enabled))
+    tokens = _tokenize_query(query)
+    if tokens:
+        token_clauses = [
+            or_(
+                Skill.name.ilike(f"%{token}%"),
+                Skill.description.ilike(f"%{token}%"),
+                Skill.category.ilike(f"%{token}%"),
+            )
+            for token in tokens
+        ]
+        conditions.append(or_(*token_clauses))
+    total = int(await db.scalar(select(func.count(Skill.id)).where(*conditions)) or 0)
+    rows = list(
+        (
+            await db.scalars(
+                select(Skill)
+                .where(*conditions)
+                .order_by(Skill.id.desc())
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+        ).all()
+    )
+    version_map: dict[tuple[int, int], SkillVersion] = {}
+    if rows:
+        skill_ids = [item.id for item in rows]
+        versions = (
+            await db.scalars(select(SkillVersion).where(SkillVersion.skill_id.in_(skill_ids)))
+        ).all()
+        version_map = {(v.skill_id, v.version): v for v in versions}
+    return {
+        "items": [
+            serialize_skill_output(
+                item,
+                version_map.get((item.id, item.current_version)),
+                readonly=item.owner_id != actor_id,
+            )
+            for item in rows
+        ],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    }
+
+
+async def get_skill_summary(db: AsyncSession, skill_id: int, actor_id: int) -> tuple[Skill, dict[str, Any]]:
+    item = await get_visible_skill(db, skill_id, actor_id)
+    current = await get_skill_version(db, item.id, item.current_version)
+    return item, serialize_skill_output(item, current, readonly=item.owner_id != actor_id)
+
+
+async def list_skill_versions_page(
+    db: AsyncSession,
+    skill_id: int,
+    actor_id: int,
+    *,
+    page: int = 1,
+    page_size: int = 20,
+) -> dict[str, Any]:
+    item = await get_visible_skill(db, skill_id, actor_id)
+    conditions = [SkillVersion.skill_id == skill_id]
+    if item.owner_id != actor_id:
+        conditions.append(SkillVersion.version == item.current_version)
+    total = int(await db.scalar(select(func.count(SkillVersion.id)).where(*conditions)) or 0)
+    rows = list(
+        (
+            await db.scalars(
+                select(SkillVersion)
+                .where(*conditions)
+                .order_by(SkillVersion.version.desc())
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+        ).all()
+    )
+    return {
+        "items": [serialize_version_summary_output(v) for v in rows],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    }
+
+
+def parse_skill_version_ref(version_ref: str) -> int | None:
+    cleaned = version_ref.strip().lower()
+    if cleaned == "current":
+        return None
+    if cleaned.isdigit() and int(cleaned) >= 1:
+        return int(cleaned)
+    raise CustomException(status_code=400, custom_code=10006, detail="版本号必须为 current 或正整数")
+
+
+async def get_skill_version_detail(
+    db: AsyncSession,
+    skill_id: int,
+    version_ref: str,
+    actor_id: int,
+) -> dict[str, Any]:
+    version_number = parse_skill_version_ref(version_ref)
+    _item, fixed = await _resolve_visible_version(db, skill_id, version_number, actor_id)
+    return serialize_version_output(fixed)

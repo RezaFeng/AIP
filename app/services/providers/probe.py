@@ -365,10 +365,11 @@ async def probe_capability(
     except (NotImplementedError, ValueError, TypeError, KeyError, AttributeError):
         failure = ModelProbeFailure.INVALID_RESPONSE
 
+    primary_external_id = resolved_endpoints[0].external_id if resolved_endpoints else model.display_name
     return ModelTestOut(
         model_id=model.id,
         endpoint_id=endpoint_id,
-        external_id=model.external_id,
+        external_id=primary_external_id,
         available=failure is None,
         latency_ms=round((time.perf_counter() - started) * 1000),
         ttft_ms=ttft_ms,

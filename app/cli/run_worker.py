@@ -47,6 +47,7 @@ if __name__ == "__main__" and not {"-h", "--help"}.intersection(sys.argv[1:]):
 
 from app.db.session import AsyncSessionLocal, close_db
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
+from app.services.agents.prompt_history import claim_and_execute_next_evaluation
 from app.services.artifacts.store import artifact_root, prune_artifacts
 from app.models.run import AgentRun
 from app.services.worker.dispatcher import DatabaseRunQueue, RunQueue, dispatch_next_run, dispatch_run
@@ -261,10 +262,12 @@ async def run_worker(
                         resolve_tools=resolve_tools,
                         settings=app_settings,
                     )
+                    await claim_and_execute_next_evaluation(AsyncSessionLocal, worker_id=worker_id or "worker-once")
                     await mcp_source.sweep()
                     if run is not None:
                         logger.info("运行 {} 结束，状态 {}", run.id, run.state)
                     return
+                await claim_and_execute_next_evaluation(AsyncSessionLocal, worker_id=worker_id or "worker")
                 if dispatch_task is None:
                     dispatch_task = asyncio.create_task(
                         _dispatch_runs(

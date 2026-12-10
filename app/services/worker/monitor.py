@@ -8,7 +8,7 @@ from sqlalchemy.orm import aliased
 from app.core.enums.run import RunEventType, RunState
 from app.models.auth import Admin
 from app.models.base import shanghai_datetime, shanghai_now
-from app.models.provider import ModelCatalog, ProviderConnection
+from app.models.provider import ModelCatalog, ModelEndpoint, ProviderConnection
 from app.models.run import AgentRun, AgentRunEvent, RunWorkerHeartbeat
 from app.services.agents.access import can_access_run_agent
 from app.services.runs.hooks import iter_run_access_guards
@@ -207,12 +207,9 @@ async def watch_run(
                             Admin.is_deleted.label("user_deleted"),
                             ModelCatalog.status.label("model_status"),
                             ModelCatalog.is_deleted.label("model_deleted"),
-                            ProviderConnection.status.label("provider_status"),
-                            ProviderConnection.is_deleted.label("provider_deleted"),
                         )
                         .outerjoin(Admin, Admin.id == AgentRun.owner_id)
                         .outerjoin(ModelCatalog, ModelCatalog.id == AgentRun.model_id)
-                        .outerjoin(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
                         .where(AgentRun.id == run_id)
                     )
                 ).first()
@@ -222,12 +219,19 @@ async def watch_run(
                 else:
                     invalid_model = False
                     if run.model_id is not None:
-                        invalid_model = (
-                            row.model_status != 1
-                            or row.model_deleted != 0
-                            or row.provider_status != 1
-                            or row.provider_deleted != 0
+                        active_ep = await db.scalar(
+                            select(ModelEndpoint.id)
+                            .join(ProviderConnection, ProviderConnection.id == ModelEndpoint.provider_id)
+                            .where(
+                                ModelEndpoint.model_id == run.model_id,
+                                ModelEndpoint.is_deleted == 0,
+                                ModelEndpoint.enabled.is_(True),
+                                ProviderConnection.is_deleted == 0,
+                                ProviderConnection.status == 1,
+                            )
+                            .limit(1)
                         )
+                        invalid_model = row.model_status != 1 or row.model_deleted != 0 or active_ep is None
                     access_denied = not await can_access_run_agent(db, run.agent_id, run.owner_id)
                     if not access_denied:
                         for guard in iter_run_access_guards():

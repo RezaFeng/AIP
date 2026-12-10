@@ -9,7 +9,7 @@ from app.core.custom_exception import CustomException
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunState, SessionModelReason
-from app.core.settings import AppSettings, RunRuntimeSettings
+from app.core.settings import AppSettings, ArtifactStorageSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import shanghai_now
@@ -19,6 +19,7 @@ from app.models.session import AgentSession
 from app.models.tool import AgentTool
 from app.schemas.agent_session import (
     SessionAgentOptionOut,
+    SessionAttachmentValidateOut,
     SessionBranchIn,
     SessionCreateIn,
     SessionMetricsOut,
@@ -29,10 +30,16 @@ from app.schemas.agent_session import (
 )
 from app.services.agents.access import accessible_agent_filter, can_invoke_agent, can_read_agent_history
 from app.services.agents.service import ensure_system_default_agent
+from app.services.artifacts.message_attachments import check_context_files, uploaded_artifacts
 from app.services.auth.identity import audit
 from app.services.harness.graph import fork_checkpoint_state
 from app.services.mcp.bindings import has_active_agent_mcp_bindings
-from app.services.providers.availability import check_model_eligibility, list_eligible_text_models
+from app.services.providers.availability import (
+    check_model_eligibility,
+    list_eligible_text_models,
+    load_primary_endpoints_batch,
+    resolve_primary_endpoint_and_provider,
+)
 from app.services.runs.hooks import register_checkpoint_pointer_store
 from app.services.runs.lifecycle import TERMINAL_STATES
 from app.services.sandbox.sessions import destroy_scope_sandbox
@@ -234,7 +241,8 @@ async def validate_session_model(
     if model_id is None:
         raise session_model_conflict(SessionModelReason.MODEL_UNAVAILABLE, "缺少可用的已验证文本模型，请检查模型目录")
     model = await db.get(ModelCatalog, model_id)
-    provider = await db.get(ProviderConnection, model.provider_id) if model is not None else None
+    pair = await resolve_primary_endpoint_and_provider(db, model.id, require_enabled=True) if model is not None else None
+    provider = pair[1] if pair is not None else None
     active_run = run_settings or RunRuntimeSettings()
     issue = check_model_eligibility(
         model,
@@ -255,14 +263,14 @@ async def list_general_model_options(
     run_settings: RunRuntimeSettings | None = None,
 ) -> list[SessionModelOptionOut]:
     active_run = run_settings or RunRuntimeSettings()
-    rows = await db.execute(
-        select(ModelCatalog, ProviderConnection)
-        .join(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
-        .where(ModelCatalog.is_deleted == 0)
-        .order_by(ProviderConnection.name, ModelCatalog.id),
-    )
+    models = list((await db.scalars(select(ModelCatalog).where(ModelCatalog.is_deleted == 0).order_by(ModelCatalog.id))).all())
+    primaries = await load_primary_endpoints_batch(db, [m.id for m in models], require_enabled=False)
     result: list[SessionModelOptionOut] = []
-    for model, provider in rows:
+    for model in models:
+        pair = primaries.get(model.id)
+        if pair is None:
+            continue
+        _ep, provider = pair
         if ModelCapability.TEXT not in (model.verified_capabilities or []) and not (
             model.availability_failure and ModelCapability.TEXT in (model.capabilities or [])
         ):
@@ -286,6 +294,7 @@ async def list_general_model_options(
                 notice=issue[1] if issue else None,
             ),
         )
+    result.sort(key=lambda item: (item.provider_name, item.id))
     return result
 
 
@@ -297,15 +306,15 @@ async def session_model_options(
 ) -> list[SessionModelOptionOut]:
     if agent is None:
         return await list_general_model_options(db, run_settings=run_settings)
-    rows = await db.execute(
-        select(ModelCatalog, ProviderConnection)
-        .join(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
-        .where(ModelCatalog.is_deleted == 0)
-        .order_by(ProviderConnection.name, ModelCatalog.id),
-    )
+    models = list((await db.scalars(select(ModelCatalog).where(ModelCatalog.is_deleted == 0).order_by(ModelCatalog.id))).all())
+    primaries = await load_primary_endpoints_batch(db, [m.id for m in models], require_enabled=False)
     needs_tools = await requires_tools(db, agent.id)
     result = []
-    for model, provider in rows:
+    for model in models:
+        pair = primaries.get(model.id)
+        if pair is None:
+            continue
+        _ep, provider = pair
         if ModelCapability.TEXT not in (model.verified_capabilities or []) and not (
             model.availability_failure and ModelCapability.TEXT in (model.capabilities or [])
         ):
@@ -329,6 +338,7 @@ async def session_model_options(
                 notice=issue[1] if issue else None,
             ),
         )
+    result.sort(key=lambda item: (item.provider_name, item.id))
     return result
 
 
@@ -343,9 +353,8 @@ async def list_available_chat_agents(
         resolved_role = await db.scalar(select(Admin.role).where(Admin.id == owner_id, Admin.is_deleted == 0).limit(1))
     rows = (
         await db.execute(
-            select(AgentConfig, ModelCatalog, ProviderConnection)
+            select(AgentConfig, ModelCatalog)
             .outerjoin(ModelCatalog, ModelCatalog.id == AgentConfig.default_model_id)
-            .outerjoin(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
             .where(
                 accessible_agent_filter(owner_id),
                 AgentConfig.is_system_default.is_(False),
@@ -353,8 +362,14 @@ async def list_available_chat_agents(
             .order_by(AgentConfig.name, AgentConfig.id)
         )
     ).all()
+    primaries = await load_primary_endpoints_batch(
+        db,
+        [model.id for _agent, model in rows if model is not None],
+        require_enabled=True,
+    )
     items: list[SessionAgentOptionOut] = []
-    for agent, model, provider in rows:
+    for agent, model in rows:
+        provider = primaries[model.id][1] if (model is not None and model.id in primaries) else None
         issue = check_model_eligibility(
             model,
             provider,
@@ -384,7 +399,11 @@ async def serialize_session_out(
     agent_names: dict[int, str] | None = None,
     run_settings: RunRuntimeSettings | None = None,
 ) -> SessionOut:
-    data = {name: getattr(session, name) for name in SessionOut.model_fields if name not in ("approval_policy", "agent_name")}
+    data = {
+        name: getattr(session, "create_time" if name == "created_at" else "update_time" if name == "updated_at" else name)
+        for name in SessionOut.model_fields
+        if name not in ("approval_policy", "agent_name")
+    }
     data["approval_policy"] = session_policy_output(session, run_settings=run_settings)
     resolved_agent = agent
     if session.agent_id is not None:
@@ -491,6 +510,7 @@ async def update_agent_session(
     body: SessionUpdateIn,
     owner_id: int,
     *,
+    expected_version: int,
     run_settings: RunRuntimeSettings | None = None,
 ) -> SessionOut:
     session = await get_visible_session(db, session_id, owner_id)
@@ -498,12 +518,17 @@ async def update_agent_session(
     if session.agent_id is not None:
         agent = await db.get(AgentConfig, session.agent_id)
         if agent is None or not await can_read_agent_history(db, session.agent_id, owner_id):
-            raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
-    changes = body.model_dump(exclude_unset=True, exclude={"expected_version"})
+            raise CustomException(status_code=404, error_code="NOT_FOUND", detail="智能体不存在")
+    changes = body.model_dump(exclude_unset=True)
     if any(value is None for value in changes.values()):
-        raise CustomException(status_code=400, custom_code=10006, detail="会话标题、归档状态和模型不能为空")
-    if session.version != body.expected_version:
-        raise session_model_conflict(SessionModelReason.VERSION, "会话版本已变化，请刷新后重试", version=session.version)
+        raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail="会话标题、归档状态和模型不能为空")
+    if session.version != expected_version:
+        raise CustomException(
+            status_code=412,
+            error_code="ETAG_MISMATCH",
+            detail="会话版本已变化，请刷新后重试",
+            data={"reason": SessionModelReason.VERSION, "version": session.version},
+        )
     if "model_id" in changes:
         await ensure_session_idle(db, session)
         if session.archived or changes.get("archived") is True or (agent is not None and (agent.is_deleted != 0 or not agent.enabled)):
@@ -521,14 +546,19 @@ async def update_agent_session(
                 AgentSession.id == session_id,
                 AgentSession.owner_id == owner_id,
                 AgentSession.is_deleted == 0,
-                AgentSession.version == body.expected_version,
+                AgentSession.version == expected_version,
             )
             .values(**changes, version=AgentSession.version + 1)
             .execution_options(synchronize_session=False),
         )
         if result.rowcount != 1:
             await db.rollback()
-            raise session_model_conflict(SessionModelReason.VERSION, "会话版本已变化，请刷新后重试", version=session.version)
+            raise CustomException(
+                status_code=412,
+                error_code="ETAG_MISMATCH",
+                detail="会话版本已变化，请刷新后重试",
+                data={"reason": SessionModelReason.VERSION, "version": session.version},
+            )
         audit(db, "session.updated", actor_id=owner_id, target_id=session.agent_id, subject=session_id)
         await db.commit()
         await db.refresh(session)
@@ -553,7 +583,7 @@ async def revoke_agent_session_grants(
         .execution_options(synchronize_session=False),
     )
     if result.rowcount != 1:
-        raise CustomException(status_code=409, custom_code=10005, detail="会话放行策略已变化，请刷新后重试")
+        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="会话放行策略版本已变化，请刷新后重试")
     audit(db, "session.approval_revoked", actor_id=session.owner_id, target_id=session.agent_id, subject=session.id)
     await db.refresh(session)
 
@@ -563,10 +593,14 @@ async def delete_agent_session(
     session_id: str,
     owner_id: int,
     *,
+    expected_version: int | None = None,
     sandbox_sessions: async_sessionmaker[AsyncSession] | None = None,
     app_settings: AppSettings | None = None,
 ) -> None:
     session = await get_visible_session(db, session_id, owner_id)
+    target_version = expected_version if expected_version is not None else session.version
+    if session.version != target_version:
+        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="会话版本已变化，请刷新后重试")
     await lock_branch_source(db, session)
     if (
         await db.scalar(
@@ -576,7 +610,7 @@ async def delete_agent_session(
         )
         is not None
     ):
-        raise CustomException(status_code=409, custom_code=10005, detail="此会话仍有分支引用，请先删除其分支或归档此会话")
+        raise CustomException(status_code=409, error_code="SESSION_HAS_BRANCHES", detail="此会话仍有分支引用，请先删除其分支或归档此会话")
     await ensure_session_idle(db, session)
     result = await db.execute(
         update(AgentSession)
@@ -584,14 +618,14 @@ async def delete_agent_session(
             AgentSession.id == session_id,
             AgentSession.owner_id == owner_id,
             AgentSession.is_deleted == 0,
-            AgentSession.version == session.version,
+            AgentSession.version == target_version,
         )
         .values(is_deleted=1, archived=True, version=AgentSession.version + 1)
         .execution_options(synchronize_session=False),
     )
     if result.rowcount != 1:
         await db.rollback()
-        raise CustomException(status_code=409, custom_code=10005, detail="会话版本已变化")
+        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="会话版本已变化，请刷新后重试")
     audit(db, "session.deleted", actor_id=owner_id, target_id=session.agent_id, subject=session_id)
     await db.commit()
     if sandbox_sessions is not None:
@@ -602,6 +636,34 @@ async def delete_agent_session(
                 session_id=session_id,
                 settings=app_settings,
             )
+
+
+async def fork_run_to_session(
+    db: AsyncSession,
+    run_id: str,
+    idempotency_key: str,
+    owner_id: int,
+    *,
+    run_settings: RunRuntimeSettings | None = None,
+) -> tuple[SessionOut, bool]:
+    """直接由 run_id 分叉出新会话（使用 Idempotency-Key 派生稳定 branch UUID 实现重试幂等）。"""
+    from uuid import NAMESPACE_URL, UUID, uuid5
+
+    run = await db.get(AgentRun, run_id)
+    if run is None or run.owner_id != owner_id or run.is_deleted != 0 or not run.session_id:
+        raise CustomException(status_code=404, error_code="NOT_FOUND", detail="运行不存在")
+    try:
+        branch_uuid = UUID(idempotency_key)
+    except ValueError:
+        branch_uuid = uuid5(NAMESPACE_URL, f"yp-fork:{owner_id}:{run_id}:{idempotency_key}")
+    return await create_session_branch(
+        db,
+        run.session_id,
+        run_id,
+        SessionBranchIn(branch_id=branch_uuid),
+        owner_id,
+        run_settings=run_settings,
+    )
 
 
 async def load_session_metrics(db: AsyncSession, owner_id: int, session_id: str) -> SessionMetricsOut:
@@ -773,3 +835,28 @@ async def create_session_branch(
         raise branch_conflict("分支创建标识已被使用") from None
     await db.refresh(branch)
     return await serialize_session_out(db, branch, agent=agent, run_settings=run_settings), True
+
+
+async def validate_session_attachments(
+    db: AsyncSession,
+    session_id: str,
+    owner_id: int,
+    *,
+    artifact_ids: list[str],
+    context_artifact_ids: list[str],
+    artifact_settings: ArtifactStorageSettings | None = None,
+) -> SessionAttachmentValidateOut:
+    """按当前会话生效模型校验本轮附件及模型上下文配额。"""
+    session = await get_visible_session(db, session_id, owner_id)
+    agent = await get_usable_agent(db, session.agent_id, owner_id)
+    model_id, _ = await effective_session_model(db, session, agent)
+    model = await db.get(ModelCatalog, model_id) if model_id is not None else None
+    if model is None:
+        raise CustomException(status_code=409, custom_code=10005, detail="当前会话尚未配置可用模型")
+    artifacts = await uploaded_artifacts(db, owner_id, artifact_ids)
+    context_bytes = check_context_files(artifacts, set(context_artifact_ids), model, settings=artifact_settings)
+    return SessionAttachmentValidateOut(
+        valid=True,
+        artifact_count=len(artifacts),
+        context_bytes=context_bytes,
+    )

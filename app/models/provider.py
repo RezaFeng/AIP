@@ -6,7 +6,7 @@ from sqlalchemy import Boolean, Integer, JSON, String, Text, UniqueConstraint, t
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.enums.model import ModelFamily, ModelKind, ProviderAuthType
-from app.models.base import CustomBaseModel, ShanghaiDateTime
+from app.models.base import CustomBaseModel, ShanghaiDateTime, shanghai_now
 
 
 class ProviderConnection(CustomBaseModel):
@@ -71,20 +71,17 @@ class ProviderConnection(CustomBaseModel):
     max_concurrency: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="单通道在途请求并发上限")
     remark: Mapped[str | None] = mapped_column(String(512), nullable=True, comment="备注")
     creator_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="创建人 ID")
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", comment="并发乐观锁版本号")
 
 
 class ModelCatalog(CustomBaseModel):
     __table_name__ = "model_catalog"
     __table_args__ = (
-        UniqueConstraint("provider_id", "external_id", name="uq_yp_model_catalog_provider_external"),
-        UniqueConstraint("default_slot", name="uq_yp_model_catalog_default_slot"),
         {
-            "comment": "逻辑模型目录表",
+            "comment": "逻辑模型目录表（物理节点由 yp_model_endpoint 独立托管）",
         },
     )
 
-    provider_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="主供应商连接 ID")
-    external_id: Mapped[str] = mapped_column(String(255), nullable=False, comment="主节点上游模型 ID")
     display_name: Mapped[str] = mapped_column(String(128), nullable=False, comment="模型显示名称")
     model_kind: Mapped[str] = mapped_column(
         String(24),
@@ -116,9 +113,8 @@ class ModelCatalog(CustomBaseModel):
         server_default=text("'{}'"),
         comment="引擎与模型族方言覆盖配置",
     )
-    is_default: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, comment="是否为默认对话模型")
-    default_slot: Mapped[str | None] = mapped_column(String(32), nullable=True, comment="按角色分配的全局唯一默认槽位键")
     creator_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="创建人 ID")
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", comment="并发乐观锁版本号")
 
 
 class ModelEndpoint(CustomBaseModel):
@@ -138,3 +134,21 @@ class ModelEndpoint(CustomBaseModel):
     max_concurrency: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="该副本节点的最大在途并发上限")
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=true(), comment="该副本节点是否参与调度")
     remark: Mapped[str | None] = mapped_column(String(255), nullable=True, comment="副本节点备注")
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", comment="并发乐观锁版本号")
+
+
+class ModelDefaultSlotBinding(CustomBaseModel):
+    __table_name__ = "model_default_slot"
+    __table_args__ = (
+        {
+            "comment": "平台按业务角色划分的默认模型槽位映射表",
+        },
+    )
+
+    __enable_auto_id__ = False
+    __enable_audit_columns__ = False
+
+    slot: Mapped[str] = mapped_column(String(32), primary_key=True, comment="平台默认角色槽位键")
+    model_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="绑定的逻辑模型 ID")
+    updated_by: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="最后修改的管理员 ID")
+    updated_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), nullable=False, default=shanghai_now, comment="最后更新时间")

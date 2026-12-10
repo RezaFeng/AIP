@@ -14,11 +14,13 @@ from app.models.agent import AgentConfig, AgentRevision
 from app.schemas.agent import (
     AgentBindingsHealthOut,
     AgentBindingsUpgradeIn,
+    AgentBindingsUpgradeOut,
     AgentOut,
     AgentOutdatedBindingOut,
+    AgentPublishedRevisionSetIn,
+    AgentRevisionCreateIn,
     AgentRevisionDetailOut,
-    AgentRevisionPublishIn,
-    AgentRevisionRollbackIn,
+    AgentRevisionPageOut,
     AgentRevisionSummaryOut,
 )
 from app.services.agents.access import can_edit_agent, invalidate_agent_access_cache
@@ -159,7 +161,7 @@ def _serialize_agent_with_bindings(
             "category": agent.category,
             "tags": list(agent.tags or ()),
             "system_prompt": agent.system_prompt,
-            "prompt_version": agent.prompt_version,
+            "latest_revision": agent.prompt_version,
             "published_revision": agent.published_revision,
             "welcome_message": agent.welcome_message,
             "default_model_id": agent.default_model_id,
@@ -225,14 +227,14 @@ async def list_agent_revisions(
         ).model_dump(mode="json")
         for row in rows
     ]
-    return {
-        "items": items,
-        "total": int(total or 0),
-        "page": page,
-        "page_size": page_size,
-        "published_revision": agent.published_revision,
-        "latest_revision": agent.prompt_version,
-    }
+    return AgentRevisionPageOut(
+        items=[AgentRevisionSummaryOut.model_validate(item) for item in items],
+        total=int(total or 0),
+        page=page,
+        page_size=page_size,
+        published_revision=agent.published_revision,
+        latest_revision=agent.prompt_version,
+    ).model_dump(mode="json")
 
 
 async def get_agent_revision_detail(
@@ -273,15 +275,16 @@ async def get_agent_revision_detail(
     ).model_dump(mode="json")
 
 
-async def publish_agent_revision(
+async def create_agent_revision(
     db: AsyncSession,
     agent_id: int,
     actor_id: int,
-    body: AgentRevisionPublishIn,
+    body: AgentRevisionCreateIn,
     *,
+    expected_version: int,
     is_admin: bool = False,
 ) -> dict[str, Any]:
-    """将当前草稿配置冻结发布为新的不可变修订版本，并推进 published_revision。"""
+    """将当前草稿配置冻结为新的不可变修订版本，可选立即设为线上发布版。"""
     agent = await _require_editable_agent(db, agent_id, actor_id, is_admin=is_admin)
     skill_bindings, tool_bindings, mcp_connections = await _load_live_bindings(db, agent_id)
     spec = build_spec_from_agent(
@@ -291,23 +294,25 @@ async def publish_agent_revision(
         mcp_connections=mcp_connections,
     )
     new_revision = agent.prompt_version + 1
+    values: dict[str, Any] = {
+        "prompt_version": new_revision,
+        "version": AgentConfig.version + 1,
+    }
+    if body.publish:
+        values["published_revision"] = new_revision
     result = await db.execute(
         update(AgentConfig)
         .where(
             AgentConfig.id == agent_id,
             AgentConfig.is_deleted == 0,
-            AgentConfig.version == body.expected_version,
+            AgentConfig.version == expected_version,
         )
-        .values(
-            prompt_version=new_revision,
-            published_revision=new_revision,
-            version=AgentConfig.version + 1,
-        )
+        .values(**values)
         .execution_options(synchronize_session=False)
     )
     if result.rowcount != 1:
         await db.rollback()
-        raise CustomException(status_code=409, custom_code=10005, detail="智能体配置版本已变化")
+        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="智能体配置版本已变化，请刷新后重试")
     rev_record = create_revision_record(
         agent_id,
         new_revision,
@@ -328,21 +333,21 @@ async def publish_agent_revision(
     )
 
 
-async def rollback_agent_revision(
+async def set_published_revision(
     db: AsyncSession,
     agent_id: int,
-    target_revision: int,
     actor_id: int,
-    body: AgentRevisionRollbackIn,
+    body: AgentPublishedRevisionSetIn,
     *,
+    expected_version: int,
     is_admin: bool = False,
 ) -> dict[str, Any]:
-    """O(1) 全配置回滚：将目标修订版的完整 AgentSpec 与绑定快照原子恢复并生成新修订号。"""
+    """声明式切换线上发布修订号（统一发布与 O(1) 全配置回滚）。"""
     agent = await _require_editable_agent(db, agent_id, actor_id, is_admin=is_admin)
-    target = await read_agent_revision(db, agent_id, target_revision)
+    target = await read_agent_revision(db, agent_id, body.revision)
     spec = dict(target.spec or {})
     if not spec:
-        raise CustomException(status_code=409, custom_code=10005, detail="目标修订版本缺少完整规格快照，无法回滚")
+        raise CustomException(status_code=409, error_code="REVISION_SPEC_MISSING", detail="目标修订版本缺少完整规格快照，无法切换")
 
     restored_name = str(spec.get("name") or agent.name)
     restored_prompt = str(spec.get("system_prompt") if "system_prompt" in spec else target.prompt_content)
@@ -374,7 +379,6 @@ async def rollback_agent_revision(
         if isinstance(item, dict) and "connection_id" in item
     ]
 
-    new_revision = agent.prompt_version + 1
     values: dict[str, Any] = {
         "name": restored_name,
         "description": spec.get("description"),
@@ -398,8 +402,7 @@ async def rollback_agent_revision(
         "enabled": restored_enabled,
         "builtin_capabilities": restored_caps,
         "delegation_card": restored_card,
-        "prompt_version": new_revision,
-        "published_revision": new_revision,
+        "published_revision": body.revision,
         "version": AgentConfig.version + 1,
     }
     result = await db.execute(
@@ -407,17 +410,28 @@ async def rollback_agent_revision(
         .where(
             AgentConfig.id == agent_id,
             AgentConfig.is_deleted == 0,
-            AgentConfig.version == body.expected_version,
+            AgentConfig.version == expected_version,
         )
         .values(**values)
         .execution_options(synchronize_session=False)
     )
     if result.rowcount != 1:
         await db.rollback()
-        raise CustomException(status_code=409, custom_code=10005, detail="智能体配置版本已变化")
+        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="智能体配置版本已变化，请刷新后重试")
 
     await replace_agent_skills(db, agent_id, restored_skills)
     await replace_agent_tools(db, agent_id, restored_tools)
+    await replace_agent_mcp_connections(db, agent_id, restored_mcp)
+    audit(db, "agent.published_revision_set", actor_id=actor_id, target_id=agent_id, subject=f"v{body.revision}")
+    await db.commit()
+    await db.refresh(agent)
+    invalidate_agent_access_cache(agent_id)
+    return _serialize_agent_with_bindings(
+        agent,
+        skill_bindings=restored_skills,
+        tool_bindings=restored_tools,
+        mcp_connections=restored_mcp,
+    )
     await replace_agent_mcp_connections(db, agent_id, restored_mcp)
 
     rebuilt_spec = build_agent_spec(
@@ -482,12 +496,13 @@ async def upgrade_agent_bindings(
     actor_id: int,
     body: AgentBindingsUpgradeIn,
     *,
+    expected_version: int,
     is_admin: bool = False,
 ) -> dict[str, Any]:
     """将 Agent 已绑定的过期 Skill/Tool 一键升级至最新已验证版本，并可选同步发布新修订版。"""
     agent = await _require_editable_agent(db, agent_id, actor_id, is_admin=is_admin)
-    if agent.version != body.expected_version:
-        raise CustomException(status_code=409, custom_code=10005, detail="智能体配置版本已变化")
+    if agent.version != expected_version:
+        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="智能体配置版本已变化，请刷新后重试")
 
     upgraded_skills = await upgrade_agent_skill_bindings(db, agent_id) if body.upgrade_skills else 0
     upgraded_tools = await upgrade_agent_tool_bindings(db, agent_id) if body.upgrade_tools else 0
@@ -517,14 +532,14 @@ async def upgrade_agent_bindings(
         .where(
             AgentConfig.id == agent_id,
             AgentConfig.is_deleted == 0,
-            AgentConfig.version == body.expected_version,
+            AgentConfig.version == expected_version,
         )
         .values(**values)
         .execution_options(synchronize_session=False)
     )
     if result.rowcount != 1:
         await db.rollback()
-        raise CustomException(status_code=409, custom_code=10005, detail="智能体配置版本已变化")
+        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="智能体配置版本已变化，请刷新后重试")
 
     skill_bindings, tool_bindings, mcp_connections = await _load_live_bindings(db, agent_id)
     spec = build_spec_from_agent(

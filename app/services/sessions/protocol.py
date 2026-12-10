@@ -24,8 +24,17 @@ from app.models.run import (
     RunInterrupt,
 )
 from app.models.session import AgentSession
-from app.schemas.agent_session import SessionMessageOut, SessionRunCreateIn, SubagentRunSummaryOut
+from app.schemas.agent_session import (
+    SessionApprovalPolicyOut,
+    SessionMessageOut,
+    SessionMessagesPageOut,
+    SessionRunCreateIn,
+    SessionRunSubmitIn,
+    SubagentRunSummaryOut,
+)
+from app.schemas.run import RunOut
 from app.services.artifacts.message_attachments import load_message_artifacts, load_message_attachments
+from app.services.providers.availability import load_primary_endpoints_batch
 from app.services.runs.interrupts import resolve_interrupt
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,
@@ -255,20 +264,25 @@ async def load_session_message_details(
     calls = await load_run_calls(db, owner_id, run_ids)
     presentation = await load_run_presentation(db, owner_id, run_ids)
     subagents_by_run = await _load_subagents_by_parent(db, owner_id, run_ids)
-    model_rows = await db.execute(
-        select(
-            AgentRun.id,
-            AgentRun.model_id,
-            AgentRun.task_list,
-            AgentRun.mentioned_agent_ids,
-            ModelCatalog.display_name,
-            ProviderConnection.name,
+    model_rows = (
+        await db.execute(
+            select(
+                AgentRun.id,
+                AgentRun.model_id,
+                AgentRun.task_list,
+                AgentRun.mentioned_agent_ids,
+                ModelCatalog.display_name,
+            )
+            .outerjoin(ModelCatalog, ModelCatalog.id == AgentRun.model_id)
+            .where(AgentRun.id.in_(run_ids)),
         )
-        .outerjoin(ModelCatalog, ModelCatalog.id == AgentRun.model_id)
-        .outerjoin(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
-        .where(AgentRun.id.in_(run_ids)),
-    )
+    ).all()
     model_labels = {row.id: row for row in model_rows}
+    primaries = await load_primary_endpoints_batch(
+        db,
+        [row.model_id for row in model_rows if row.model_id is not None],
+        require_enabled=False,
+    )
     all_mentioned_ids = sorted(
         {
             int(mid)
@@ -285,11 +299,21 @@ async def load_session_message_details(
         }
     result = {}
     for item in messages:
-        data = SessionMessageOut.model_validate(item).model_dump(mode="json")
+        data = SessionMessageOut(
+            id=str(item.id),
+            run_id=item.run_id,
+            role=MessageRole(item.role),
+            content=item.content,
+            created_at=item.create_time,
+        ).model_dump(mode="json")
         label = model_labels.get(item.run_id)
         data["model_id"] = label.model_id if label else None
         data["model_name"] = label.display_name if label else None
-        data["provider_name"] = label.name if label else None
+        data["provider_name"] = (
+            primaries[label.model_id][1].name
+            if (label and label.model_id is not None and label.model_id in primaries)
+            else None
+        )
         data["task_list"] = label.task_list if label else None
         data["attachments"] = by_message.get(item.id, [])
         data["artifacts"] = by_artifact.get(item.id, [])
@@ -308,6 +332,171 @@ async def load_session_message_details(
         data.pop("role")
         result[item.ag_ui_message_id or str(item.id)] = data
     return result
+
+
+async def load_session_messages_page(
+    db: AsyncSession,
+    session: AgentSession,
+    owner_id: int,
+    *,
+    before: str | None = None,
+    limit: int = 50,
+    run_settings: RunRuntimeSettings | None = None,
+) -> SessionMessagesPageOut:
+    """领域原生游标分页消息查询：返回自包含 snake_case 消息列表，支持向前翻页。"""
+    before_id: int | None = None
+    if before is not None:
+        if not before.isdecimal():
+            raise CustomException(status_code=400, error_code="INVALID_CURSOR", detail="消息游标无效")
+        before_id = int(before)
+
+    prefix = await inherited_messages(db, session.id, owner_id) if session.source_run_id else []
+    statement = (
+        select(AgentRunMessage)
+        .join(AgentRun, AgentRun.id == AgentRunMessage.run_id)
+        .where(
+            AgentRun.owner_id == owner_id,
+            AgentRun.session_id == session.id,
+            AgentRun.parent_run_id.is_(None),
+            AgentRun.is_deleted == 0,
+            AgentRunMessage.owner_id == owner_id,
+        )
+    )
+    if before_id is not None:
+        statement = statement.where(AgentRunMessage.id < before_id)
+    fetched = list((await db.scalars(statement.order_by(AgentRunMessage.id.desc()).limit(limit + 1))).all())
+    has_more_db = len(fetched) > limit
+    page_rows = list(reversed(fetched[:limit]))
+
+    details = await load_session_message_details(
+        db,
+        session.id,
+        owner_id,
+        before_message_id=before_id,
+        limit=limit,
+    )
+    items: list[SessionMessageOut] = []
+    if not has_more_db and before_id is None and prefix:
+        for inherited in prefix:
+            role_val = inherited.get("role")
+            if role_val not in (MessageRole.USER, MessageRole.ASSISTANT):
+                continue
+            items.append(
+                SessionMessageOut(
+                    id=str(inherited.get("id") or ""),
+                    run_id=None,
+                    inherited=True,
+                    role=MessageRole(role_val),
+                    content=str(inherited.get("content") or ""),
+                )
+            )
+    for row in page_rows:
+        key = row.ag_ui_message_id or str(row.id)
+        extra = dict(details.get(key) or {})
+        extra["id"] = str(row.id)
+        extra["run_id"] = row.run_id
+        extra["role"] = MessageRole(row.role)
+        extra["content"] = row.content
+        extra["created_at"] = row.create_time
+        items.append(SessionMessageOut.model_validate(extra))
+
+    next_cursor = str(page_rows[0].id) if has_more_db and page_rows else None
+    policy = SessionApprovalPolicyOut.model_validate(session_policy_output(session, run_settings=run_settings))
+    return SessionMessagesPageOut(
+        items=items,
+        next_cursor=next_cursor,
+        has_more=has_more_db,
+        inherited_message_count=len(prefix),
+        session_version=session.version,
+        approval_policy=policy,
+    )
+
+
+async def load_run_messages(
+    db: AsyncSession,
+    run: AgentRun,
+    owner_id: int,
+) -> list[SessionMessageOut]:
+    """加载单次运行产生的消息及其附件、产物与子代理摘要。"""
+    rows = list(
+        (
+            await db.scalars(
+                select(AgentRunMessage)
+                .where(AgentRunMessage.run_id == run.id, AgentRunMessage.owner_id == owner_id)
+                .order_by(AgentRunMessage.id)
+            )
+        ).all()
+    )
+    if not rows:
+        return []
+    attachments_by_msg = await load_message_attachments(db, owner_id, [r.id for r in rows])
+    assistant_rows = [r for r in rows if r.role == MessageRole.ASSISTANT]
+    artifacts_by_msg = await load_message_artifacts(db, owner_id, assistant_rows)
+    subagents_by_parent = await _load_subagents_by_parent(db, owner_id, [run.id])
+    items: list[SessionMessageOut] = []
+    for row in rows:
+        payload: dict[str, Any] = {
+            "id": str(row.id),
+            "run_id": row.run_id,
+            "role": MessageRole(row.role),
+            "content": row.content,
+            "created_at": row.create_time,
+            "attachments": attachments_by_msg.get(row.id, []),
+            "artifacts": artifacts_by_msg.get(row.id, []) if row.role == MessageRole.ASSISTANT else [],
+            "subagents": subagents_by_parent.get(row.run_id, []) if row.role == MessageRole.ASSISTANT else [],
+        }
+        items.append(SessionMessageOut.model_validate(payload))
+    return items
+
+
+async def submit_session_run(
+    session_id: str,
+    body: SessionRunSubmitIn,
+    request: Request,
+    actor: Admin,
+    db: AsyncSession,
+    *,
+    idempotency_key: str,
+    expected_session_version: int | None = None,
+    artifact_settings: ArtifactStorageSettings | None = None,
+    mcp_settings: McpSettings | None = None,
+    run_settings: RunRuntimeSettings | None = None,
+    redis_enabled: bool = False,
+) -> StreamingResponse | RunOut:
+    """领域原生对话提交：Accept: text/event-stream 直接开 SSE 流，否则返回 RunOut。"""
+    draft = SessionRunCreateIn(
+        **body.model_dump(),
+        request_key=idempotency_key,
+        expected_session_version=expected_session_version,
+    )
+    run = await create_session_run(
+        session_id,
+        draft,
+        actor,
+        db,
+        artifact_settings=artifact_settings,
+        mcp_settings=mcp_settings,
+        run_settings=run_settings,
+    )
+    event_seq = await get_event_seq(db, run.id)
+    await notify_run_event(run.id, event_seq, redis_enabled=redis_enabled)
+    await drain_run_notifications(db, redis_enabled=redis_enabled)
+
+    accept = (request.headers.get("accept") or "").lower()
+    if "text/event-stream" in accept:
+        response = await build_run_stream(
+            run.id,
+            request,
+            actor,
+            db,
+            after=0,
+            include_children=True,
+            redis_enabled=redis_enabled,
+        )
+        response.headers["X-Y-Point-Run-ID"] = run.id
+        response.headers["X-Y-Point-After"] = "0"
+        return response
+    return RunOut.from_run(run, event_seq)
 
 
 async def load_ag_ui_thread_history(

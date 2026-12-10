@@ -32,7 +32,11 @@ from app.services.agents.spec import normalize_delegation_card, render_agent_pro
 from app.services.artifacts.message_attachments import save_run_attachments, uploaded_artifacts
 from app.services.harness.context import estimate_text_tokens
 from app.services.mcp.bindings import list_authorized_agent_mcp_summaries
-from app.services.providers.availability import check_model_eligibility
+from app.services.providers.availability import (
+    check_model_eligibility,
+    load_primary_endpoints_batch,
+    resolve_primary_endpoint_and_provider,
+)
 from app.services.runs.hooks import (
     register_interrupt_persisted_listener,
     register_run_claim_guard,
@@ -213,16 +217,21 @@ async def load_delegatable_roster(
         conditions.append(AgentConfig.id.in_(ids))
     rows = (
         await db.execute(
-            select(AgentConfig, ModelCatalog, ProviderConnection)
+            select(AgentConfig, ModelCatalog)
             .outerjoin(ModelCatalog, ModelCatalog.id == AgentConfig.default_model_id)
-            .outerjoin(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
             .where(*conditions)
             .order_by(AgentConfig.id)
         )
     ).all()
+    primaries = await load_primary_endpoints_batch(
+        db,
+        [model.id for _agent, model in rows if model is not None],
+        require_enabled=True,
+    )
     mentioned_set = {int(mid) for mid in mentioned_agent_ids if isinstance(mid, int) and mid > 0}
     eligible_pairs: list[tuple[AgentConfig, dict]] = []
-    for agent, model, provider in rows:
+    for agent, model in rows:
+        provider = primaries[model.id][1] if (model is not None and model.id in primaries) else None
         card = normalize_delegation_card(agent.delegation_card)
         mode = card["delegation_mode"]
         if mode == AgentDelegationMode.DISABLED.value:
@@ -396,7 +405,8 @@ async def _create_specialist_child_run(
     if card["delegation_mode"] == AgentDelegationMode.DISABLED.value:
         raise ToolException(f"成员「{agent.name}」已禁止作为子代理委派")
     model = await db.get(ModelCatalog, agent.default_model_id)
-    provider = await db.get(ProviderConnection, model.provider_id) if model is not None else None
+    pair = await resolve_primary_endpoint_and_provider(db, model.id, require_enabled=True) if model is not None else None
+    provider = pair[1] if pair is not None else None
     issue = check_model_eligibility(
         model,
         provider,
@@ -482,7 +492,8 @@ async def _create_adhoc_subagent_run(
     run_settings: RunRuntimeSettings | None = None,
 ) -> AgentRun:
     model = await db.get(ModelCatalog, parent.model_id) if parent.model_id is not None else None
-    provider = await db.get(ProviderConnection, model.provider_id) if model is not None else None
+    pair = await resolve_primary_endpoint_and_provider(db, model.id, require_enabled=True) if model is not None else None
+    provider = pair[1] if pair is not None else None
     active_run = run_settings or RunRuntimeSettings()
     issue = check_model_eligibility(
         model,

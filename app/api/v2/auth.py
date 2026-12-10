@@ -1,0 +1,132 @@
+# -*- coding: utf-8 -*-
+"""认证域路由：浏览器 HttpOnly Cookie 会话与程序化 API 令牌解耦。"""
+
+from fastapi import APIRouter, Depends, Request, Response
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.custom_exception import CustomException
+from app.core.security import REFRESH_DAYS, get_current_user
+from app.db.session import get_db_session
+from app.models.auth import Admin
+from app.schemas.auth import BrowserSessionOut, LoginIn, RefreshIn, TokenOut
+from app.services.auth.identity import (
+    login_browser_session,
+    login_token_pair,
+    logout_browser_session,
+    refresh_browser_session,
+    revoke_current_session,
+    rotate_refresh_token,
+)
+
+router = APIRouter(prefix="/auth", tags=["auth"])
+BROWSER_REFRESH_COOKIE = "yp_browser_refresh"
+BROWSER_COOKIE_PATH = "/api/v2/auth/sessions"
+
+
+def _require_same_origin(request: Request) -> None:
+    """浏览器 Cookie 会话入口仅接受同源请求，防止跨站 CSRF。"""
+    origin = request.headers.get("origin", "")
+    expected = f"{request.url.scheme}://{request.url.netloc}"
+    sec_fetch_site = request.headers.get("sec-fetch-site", "same-origin")
+    if not origin or origin.lower() != expected.lower():
+        raise CustomException(status_code=403, custom_code=403, error_code="FORBIDDEN", detail="浏览器会话请求来源无效")
+    if sec_fetch_site not in ("same-origin", "none", ""):
+        raise CustomException(status_code=403, custom_code=403, error_code="FORBIDDEN", detail="浏览器会话请求来源无效")
+
+
+@router.post("/sessions", response_model=BrowserSessionOut, status_code=201, summary="浏览器登录并建立 HttpOnly Cookie 会话")
+async def create_browser_session(
+    body: LoginIn,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db_session),
+) -> BrowserSessionOut:
+    _require_same_origin(request)
+    client_ip = request.client.host if request.client else "unknown"
+    prior_cookie = request.cookies.get(BROWSER_REFRESH_COOKIE)
+    session_out, refresh_token = await login_browser_session(
+        db,
+        identifier=body.identifier,
+        password=body.password,
+        client_ip=client_ip,
+        prior_cookie=prior_cookie,
+    )
+    response.headers["Cache-Control"] = "no-store"
+    response.set_cookie(
+        BROWSER_REFRESH_COOKIE,
+        refresh_token,
+        max_age=REFRESH_DAYS * 86400,
+        path=BROWSER_COOKIE_PATH,
+        secure=request.url.scheme == "https",
+        httponly=True,
+        samesite="strict",
+    )
+    return session_out
+
+
+@router.post("/sessions/current/refresh", response_model=BrowserSessionOut, summary="用浏览器 Cookie 换发短期访问令牌")
+async def refresh_current_browser_session(
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db_session),
+) -> BrowserSessionOut:
+    _require_same_origin(request)
+    cookie_value = request.cookies.get(BROWSER_REFRESH_COOKIE, "")
+    session_out = await refresh_browser_session(db, cookie_value)
+    response.headers["Cache-Control"] = "no-store"
+    return session_out
+
+
+@router.post("/sessions/current/logout", status_code=204, response_class=Response, summary="撤销当前浏览器会话")
+async def logout_current_browser_session(
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db_session),
+) -> Response:
+    _require_same_origin(request)
+    cookie_value = request.cookies.get(BROWSER_REFRESH_COOKIE, "")
+    await logout_browser_session(db, cookie_value)
+    out = Response(status_code=204)
+    out.headers["Cache-Control"] = "no-store"
+    out.delete_cookie(
+        BROWSER_REFRESH_COOKIE,
+        path=BROWSER_COOKIE_PATH,
+        secure=request.url.scheme == "https",
+        httponly=True,
+        samesite="strict",
+    )
+    return out
+
+
+@router.post("/tokens", response_model=TokenOut, status_code=201, summary="程序化登录并签发访问与刷新令牌")
+async def issue_tokens(
+    body: LoginIn,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db_session),
+) -> TokenOut:
+    client_ip = request.client.host if request.client else "unknown"
+    token_out = await login_token_pair(db, identifier=body.identifier, password=body.password, client_ip=client_ip)
+    response.headers["Cache-Control"] = "no-store"
+    return token_out
+
+
+@router.post("/tokens/refresh", response_model=TokenOut, summary="原子轮换刷新令牌并签发新访问令牌")
+async def refresh_tokens(
+    body: RefreshIn,
+    response: Response,
+    db: AsyncSession = Depends(get_db_session),
+) -> TokenOut:
+    token_out = await rotate_refresh_token(db, body.refresh_token)
+    response.headers["Cache-Control"] = "no-store"
+    return token_out
+
+
+@router.post("/tokens/current/revoke", status_code=204, response_class=Response, summary="撤销当前访问令牌关联会话")
+async def revoke_current_token(
+    request: Request,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> Response:
+    await revoke_current_session(db, user_id=actor.id, session_id=request.state.auth_session_id)
+    return Response(status_code=204)

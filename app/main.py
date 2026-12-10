@@ -1,20 +1,24 @@
 # -*- coding: utf-8 -*-
-# @Time    : 2026-10-20 14:55:26
-# @Author  : yangyuexiong
-# @File    : main.py
+"""FastAPI 应用入口：注册领域插件、启动钩子、健康探针与 API v2 路由。"""
 
 from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
 from fastapi.openapi.docs import get_swagger_ui_html
+from fastapi.staticfiles import StaticFiles
+from loguru import logger
+from sqlalchemy.exc import OperationalError, ProgrammingError
 
+from app.api import api
+from app.api.health import router as health_router
 from app.core.config import get_config
-from app.core.lifespan import lifespan
-from app.core.middleware import ArtifactUploadLimitMiddleware, MyMiddleware
 from app.core.exception_handlers import register_exception_handlers
-from app.core.response import api_response
+from app.core.lifespan import lifespan, register_startup_hook
+from app.core.middleware import ArtifactUploadLimitMiddleware, MyMiddleware
+from app.db.session import AsyncSessionLocal
+from app.schemas.runtime_limits import HealthLiveOut
+from app.services.agents.service import ensure_system_default_agent
 from app.services.mcp.tool_source import register_mcp_tool_source
 from app.services.providers.gateway import register_provider_lifecycle
 from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
@@ -23,7 +27,6 @@ from app.services.sessions.service import register_session_plugins
 from app.services.skills.tool_source import register_skill_tool_sources
 from app.services.tools.approval import register_tool_approval_interrupt_handler
 from app.services.tools.assembly import register_builtin_tool_sources
-from app.api import api
 
 project_config = get_config()
 set_max_parallel_subagents(project_config.MAX_PARALLEL_SUBAGENTS)
@@ -38,12 +41,21 @@ register_tool_approval_interrupt_handler()
 register_provider_lifecycle()
 
 
-def create_app():
+async def _bootstrap_system_default_agent() -> None:
+    """启动时幂等初始化平台默认主控智能体，确保 GET 读接口零写副作用。"""
+    try:
+        async with AsyncSessionLocal() as db:
+            await ensure_system_default_agent(db)
+    except (OperationalError, ProgrammingError) as exc:
+        logger.warning("跳过启动时默认智能体引导（数据库表尚未就绪）: {}", type(exc).__name__)
+
+
+register_startup_hook("bootstrap_system_default_agent", _bootstrap_system_default_agent)
+
+
+def create_app() -> FastAPI:
     """创建 FastAPI 应用并注册中间件、路由及静态资源。"""
     debug = project_config.DEBUG
-    kw = {
-        "debug": debug,
-    }
 
     app = FastAPI(
         title=project_config.DOCS_TITLE,
@@ -53,8 +65,8 @@ def create_app():
         openapi_url=project_config.DOCS_OPENAPI_URL if project_config.DOCS_ENABLE else None,
         docs_url=None,
         redoc_url=None,
-        lifespan=lifespan,  # 事件注册(应用启动前与关闭后执行的事件处理器)
-        **kw,
+        lifespan=lifespan,
+        debug=debug,
     )
 
     app.add_middleware(
@@ -69,37 +81,29 @@ def create_app():
         MyMiddleware,
         log_headers=debug,
         log_body=debug,
-        exclude_paths=["/docs", "/openapi.json", "/redoc", "/static*"],
+        exclude_paths=["/docs", "/api/v2/openapi.json", "/redoc", "/static*"],
         sensitive_headers=project_config.SENSITIVE_HEADERS,
         mask_sensitive_headers=True,
     )
 
     app.add_middleware(ArtifactUploadLimitMiddleware)
 
-    # 异常处理器注册
     register_exception_handlers(app, debug)
 
-    # 路由注册
+    app.include_router(health_router)
     app.include_router(api)
 
-    # 静态资源(生产环境通过配置获取路径)
     static_dir = Path(__file__).resolve().parent / "static"
     app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
-    @app.get("/", summary="检查服务根入口", tags=["root"])
-    async def root_redirect():
-        """使用统一成功响应返回服务的基础存活状态。"""
-        return api_response(
-            data={
-                "status": "ok",
-            },
-        )
+    @app.get("/", response_model=HealthLiveOut, summary="检查服务根入口", tags=["root"])
+    async def root_status() -> HealthLiveOut:
+        return HealthLiveOut(status="ok")
 
     if project_config.DOCS_ENABLE:
 
         @app.get("/docs", summary="查看接口文档", include_in_schema=False)
         async def custom_swagger_ui_html():
-            """返回供浏览器渲染的 Swagger HTML 页面，保留文档页面的媒体类型。"""
             return get_swagger_ui_html(
                 openapi_url=app.openapi_url,
                 title=f"{app.title} Swagger UI",

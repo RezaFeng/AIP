@@ -13,12 +13,14 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import UploadFile
 from loguru import logger
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.custom_exception import CustomException
 from app.core.enums.common import Visibility
 from app.core.enums.run import RunEventType, RunState
 from app.core.enums.tool import ToolKind
@@ -32,10 +34,14 @@ from app.models.artifact import ArtifactSource
 from app.models.base import shanghai_now
 from app.models.run import RunArtifactRead
 from app.models.tool import SandboxLease, UserTool
+from app.schemas.artifact import ArtifactOut, ArtifactPreviewOut
 from app.services.agents.access import can_access_run_agent
 from app.services.artifacts.pptx_extract import PPTX_MEDIA_TYPE
-from app.services.artifacts.private_blob_store import delete_blob, old_blob_batches, store_blob, using_s3
+from app.services.artifacts.preview import PREVIEW_MEDIA_TYPES, build_artifact_preview
+from app.services.artifacts.private_blob_store import delete_blob, old_blob_batches, read_blob, store_blob, using_s3
+from app.services.artifacts.sources import load_read_source_artifact_ids, load_run_context_artifact_ids
 from app.services.runs.streaming.bus import notify_run_event
+from app.services.runs.streaming.sse import can_read_run
 from app.services.runs.lifecycle import allocate_event_sequences
 
 MAX_FILES = 5
@@ -771,3 +777,294 @@ async def prune_artifacts(
                     if orphaned >= limit:
                         return len(expired), orphaned
     return len(expired), orphaned
+
+
+async def get_owned_artifact(
+    db: AsyncSession,
+    artifact_id: str,
+    owner_id: int,
+    *,
+    check_result_source: bool = True,
+) -> Artifact:
+    """将不存在、过期和跨用户文件统一隐藏为 404。"""
+    artifact = await db.get(Artifact, artifact_id)
+    if (
+        artifact is None
+        or artifact.owner_id != owner_id
+        or artifact.state != ArtifactState.READY
+        or artifact.status != 1
+        or artifact.is_deleted != 0
+        or (artifact.expires_at is not None and artifact.expires_at <= shanghai_now(naive=True))
+        or (
+            check_result_source
+            and artifact.tool_result is not None
+            and not await can_access_result_source(db, artifact.run_id, owner_id, artifact.tool_result)
+        )
+    ):
+        raise CustomException(status_code=404, custom_code=10002, detail="文件不存在")
+    if artifact.run_id is not None:
+        run = await db.get(AgentRun, artifact.run_id)
+        if run and not await can_read_run(db, run, owner_id):
+            raise CustomException(status_code=404, custom_code=10002, detail="文件不存在")
+    return artifact
+
+
+async def _cleanup_failed_uploads(
+    saved: list[tuple[Artifact, Path]],
+    root: Path,
+    settings: ArtifactStorageSettings,
+) -> None:
+    for item, path in saved:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("上传回滚后的本地清理失败：{}", type(exc).__name__)
+        try:
+            await delete_blob(root, item.storage_key, settings=settings)
+        except Exception as exc:
+            logger.warning("上传回滚后的对象清理失败：{}", type(exc).__name__)
+
+
+async def upload_user_artifacts(
+    db: AsyncSession,
+    files: list[UploadFile],
+    owner_id: int,
+    *,
+    content_length: str | None = None,
+    settings: ArtifactStorageSettings | None = None,
+) -> list[dict[str, Any]]:
+    active = settings if settings is not None else ArtifactStorageSettings()
+    if content_length is not None and content_length.isdecimal() and int(content_length) > MAX_FILES * upload_max_bytes(active) + 1024 * 1024:
+        raise CustomException(status_code=413, custom_code=10005, detail="上传请求超过大小限制")
+    if not 1 <= len(files) <= MAX_FILES:
+        raise CustomException(status_code=400, custom_code=10006, detail="每批只允许上传 1 到 5 个文件")
+    root = artifact_root(active)
+    saved: list[tuple[Artifact, Path]] = []
+    try:
+        for file in files:
+            saved.append(await save_upload(file, owner_id, root, settings=active))
+        await enforce_owner_quota(
+            db,
+            owner_id,
+            add_count=len(saved),
+            add_bytes=sum(item.byte_size for item, _ in saved),
+            settings=active,
+        )
+        db.add_all([item for item, _ in saved])
+        await db.commit()
+    except ArtifactValidationError as exc:
+        await db.rollback()
+        await _cleanup_failed_uploads(saved, root, active)
+        raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
+    except BaseException:
+        await db.rollback()
+        await _cleanup_failed_uploads(saved, root, active)
+        raise
+    return [ArtifactOut.model_validate(item).model_dump(mode="json") for item, _ in saved]
+
+
+async def _serialize_artifacts_with_lineage(
+    db: AsyncSession,
+    owner_id: int,
+    items: list[Artifact],
+) -> list[dict[str, Any]]:
+    generated_items = [item for item in items if item.source == ArtifactOrigin.GENERATED and item.run_id is not None]
+    run_ids = list(dict.fromkeys(item.run_id for item in generated_items if item.run_id is not None))
+    context_map = await load_run_context_artifact_ids(db, owner_id, run_ids) if run_ids else {}
+    read_source_map = await load_read_source_artifact_ids(db, owner_id, [item.id for item in generated_items]) if generated_items else {}
+    output: list[dict[str, Any]] = []
+    for item in items:
+        data = ArtifactOut.model_validate(item).model_dump(mode="json")
+        if item.source == ArtifactOrigin.GENERATED and item.run_id is not None:
+            data["context_artifact_ids"] = context_map.get(item.run_id, [])
+            data["read_source_artifact_ids"] = read_source_map.get(item.id, [])
+        output.append(data)
+    return output
+
+
+async def list_user_artifacts(
+    db: AsyncSession,
+    owner_id: int,
+    *,
+    source: ArtifactOrigin | None = None,
+    run_id: str | None = None,
+    page: int = 1,
+    page_size: int = 20,
+) -> dict[str, Any]:
+    now = shanghai_now(naive=True)
+    conditions = [
+        Artifact.owner_id == owner_id,
+        Artifact.state == ArtifactState.READY,
+        Artifact.status == 1,
+        Artifact.is_deleted == 0,
+        Artifact.source != ArtifactOrigin.SKILL_RESOURCE,
+        or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
+    ]
+    if source is not None:
+        conditions.append(Artifact.source == source)
+    if run_id is not None:
+        conditions.append(Artifact.run_id == run_id)
+    total = int(await db.scalar(select(func.count(Artifact.id)).where(*conditions)) or 0)
+    rows = list(
+        (
+            await db.scalars(
+                select(Artifact)
+                .where(*conditions)
+                .order_by(Artifact.create_time.desc(), Artifact.id.desc())
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+        ).all()
+    )
+    visible = [item for item in rows if item.tool_result is None or await can_access_result_source(db, item.run_id, owner_id, item.tool_result)]
+    return {
+        "items": await _serialize_artifacts_with_lineage(db, owner_id, visible),
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    }
+
+
+async def list_run_generated_artifacts(db: AsyncSession, run_id: str, owner_id: int) -> list[dict[str, Any]]:
+    run = await db.get(AgentRun, run_id)
+    if run is None or run.owner_id != owner_id or not await can_read_run(db, run, owner_id):
+        raise CustomException(status_code=404, custom_code=10002, detail="运行不存在")
+    now = shanghai_now(naive=True)
+    rows = list(
+        (
+            await db.scalars(
+                select(Artifact)
+                .where(
+                    Artifact.run_id == run_id,
+                    Artifact.owner_id == owner_id,
+                    Artifact.source == ArtifactOrigin.GENERATED,
+                    Artifact.state == ArtifactState.READY,
+                    Artifact.status == 1,
+                    Artifact.is_deleted == 0,
+                    or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
+                )
+                .order_by(Artifact.create_time, Artifact.id)
+            )
+        ).all()
+    )
+    visible = [item for item in rows if item.tool_result is None or await can_access_result_source(db, item.run_id, owner_id, item.tool_result)]
+    return await _serialize_artifacts_with_lineage(db, owner_id, visible)
+
+
+async def read_artifact_detail(db: AsyncSession, artifact_id: str, owner_id: int) -> dict[str, Any]:
+    item = await get_owned_artifact(db, artifact_id, owner_id)
+    serialized = await _serialize_artifacts_with_lineage(db, owner_id, [item])
+    return serialized[0]
+
+
+async def preview_owned_artifact(
+    db: AsyncSession,
+    artifact_id: str,
+    owner_id: int,
+    *,
+    settings: ArtifactStorageSettings | None = None,
+) -> ArtifactPreviewOut:
+    item = await get_owned_artifact(db, artifact_id, owner_id)
+    if item.media_type not in PREVIEW_MEDIA_TYPES:
+        raise CustomException(status_code=415, custom_code=10006, detail="暂不支持该类型的预览，请下载原件查看")
+    active = settings if settings is not None else ArtifactStorageSettings()
+    try:
+        content = await read_blob(artifact_root(active), item.storage_key, max_bytes=artifact_read_max_bytes(active), settings=active)
+    except (OSError, ValueError, BotoCoreError, ClientError):
+        raise CustomException(status_code=404, custom_code=10002, detail="文件不存在") from None
+    try:
+        return await asyncio.to_thread(build_artifact_preview, item.id, item.filename, item.media_type, content)
+    except Exception as exc:
+        logger.warning("文件预览解析失败：{}", type(exc).__name__)
+        raise CustomException(status_code=422, custom_code=10006, detail="文件内容无法预览，请下载原件查看") from None
+
+
+async def read_owned_artifact_content(
+    db: AsyncSession,
+    artifact_id: str,
+    owner_id: int,
+    *,
+    settings: ArtifactStorageSettings | None = None,
+) -> tuple[Artifact, bytes | None, Path | None]:
+    item = await get_owned_artifact(db, artifact_id, owner_id)
+    active = settings if settings is not None else ArtifactStorageSettings()
+    if using_s3(active):
+        try:
+            content = await read_blob(artifact_root(active), item.storage_key, max_bytes=artifact_read_max_bytes(active), settings=active)
+        except (OSError, ValueError, BotoCoreError, ClientError):
+            raise CustomException(status_code=404, custom_code=10002, detail="文件不存在") from None
+        return item, content, None
+    path = storage_path(artifact_root(active), item.storage_key)
+    if not path.is_file() or path.is_symlink():
+        raise CustomException(status_code=404, custom_code=10002, detail="文件不存在")
+    return item, None, path
+
+
+async def read_artifact_slice(
+    db: AsyncSession,
+    artifact_id: str,
+    owner_id: int,
+    *,
+    offset: int = 0,
+    limit: int = 16384,
+    expected_sha256: str | None = None,
+    settings: ArtifactStorageSettings | None = None,
+) -> dict[str, Any]:
+    """通用文本/JSON 文件分段切片读取，支持可选 SHA-256 一致性校验。"""
+    item = await get_owned_artifact(db, artifact_id, owner_id)
+    if expected_sha256 is not None and item.sha256 != expected_sha256:
+        raise CustomException(status_code=409, custom_code=10003, detail="文件摘要不符，请刷新后重试")
+    active = settings if settings is not None else ArtifactStorageSettings()
+    try:
+        raw = await read_blob(artifact_root(active), item.storage_key, max_bytes=artifact_read_max_bytes(active), settings=active)
+    except (OSError, ValueError, BotoCoreError, ClientError):
+        raise CustomException(status_code=404, custom_code=10002, detail="文件不存在") from None
+    if hashlib.sha256(raw).hexdigest() != item.sha256:
+        raise CustomException(status_code=409, custom_code=10003, detail="文件完整性校验失败")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise CustomException(status_code=415, custom_code=10006, detail="仅支持 UTF-8 文本或 JSON 文件分段读取") from None
+    total_chars = len(text)
+    if offset < 0 or offset > total_chars:
+        raise CustomException(status_code=400, custom_code=10006, detail="切片起始偏移超出文件长度")
+    safe_limit = max(1, min(limit, 65536))
+    end_offset = min(offset + safe_limit, total_chars)
+    fragment = text[offset:end_offset]
+    complete = end_offset >= total_chars
+    next_offset = None if complete else end_offset
+    fragment_format = "json" if item.media_type == "application/json" else "text"
+    return {
+        "artifact_id": item.id,
+        "sha256": item.sha256,
+        "offset": offset,
+        "end_offset": end_offset,
+        "next_offset": next_offset,
+        "total_characters": total_chars,
+        "saved_bytes": len(raw),
+        "text_fragment": fragment,
+        "fragment_format": fragment_format,
+        "complete": complete,
+        "notice": "" if complete else "结果已分段展示，请按 next_offset 继续读取后续内容",
+        "source": dict(item.tool_result) if isinstance(item.tool_result, dict) else None,
+    }
+
+
+async def delete_owned_artifact(
+    db: AsyncSession,
+    artifact_id: str,
+    owner_id: int,
+    *,
+    settings: ArtifactStorageSettings | None = None,
+) -> None:
+    item = await get_owned_artifact(db, artifact_id, owner_id, check_result_source=False)
+    if item.source == ArtifactOrigin.SKILL_RESOURCE:
+        raise CustomException(status_code=409, custom_code=10005, detail="Skill 包资源是不可变版本文件，不能单独删除")
+    item.state = ArtifactState.DELETED
+    item.is_deleted = 1
+    await db.commit()
+    active = settings if settings is not None else ArtifactStorageSettings()
+    try:
+        await delete_blob(artifact_root(active), item.storage_key, settings=active)
+    except (OSError, BotoCoreError, ClientError) as exc:
+        logger.warning("已撤销文件 {} 的访问，但文件清理失败：{}", artifact_id, type(exc).__name__)

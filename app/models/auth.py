@@ -38,6 +38,7 @@ class Admin(CustomBaseModel):
     remark: Mapped[str | None] = mapped_column(String(255), nullable=True, comment="备注")
     role: Mapped[str] = mapped_column(String(16), default=UserRole.USER, nullable=False, comment="用户角色：admin 管理员，user 普通用户")
     token_version: Mapped[int] = mapped_column(Integer, default=0, nullable=False, comment="令牌版本")
+    version: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False, comment="并发乐观锁版本号")
     last_login_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="最近登录时间")
 
     async def set_password(self, raw_password: str):

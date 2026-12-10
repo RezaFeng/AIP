@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
+"""Skill 不可变包仓库、版本子资源与元数据治理接口契约（v2）。"""
 
-"""Skill 不可变包元数据治理契约。"""
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.core.enums.common import Visibility
+from app.core.http import UtcDatetime
 
 
 class SkillUpdateIn(BaseModel):
@@ -22,3 +24,60 @@ class SkillUpdateIn(BaseModel):
             return None
         cleaned = value.strip()
         return cleaned or None
+
+
+class SkillFileOut(BaseModel):
+    path: str = Field(description="包内相对逻辑路径", examples=["SKILL.md"])
+    bytes: int = Field(ge=0, description="文件字节数", examples=[1024])
+    sha256: str = Field(description="文件内容 SHA-256", examples=["a" * 64])
+    media_type: str | None = Field(default=None, description="媒体类型", examples=["text/markdown"])
+    is_text: bool = Field(default=True, description="是否为文本文件", examples=[True])
+    kind: str | None = Field(default=None, description="文件分类", examples=["doc"])
+    lines: int | None = Field(default=None, description="文本行数", examples=[42])
+
+
+class SkillVersionSummaryOut(BaseModel):
+    version: int = Field(ge=1, description="不可变版本号", examples=[1])
+    description: str = Field(default="", description="该版本 SKILL.md 简介", examples=["标准合同风险核查规范"])
+    content_hash: str = Field(description="内容寻址 SHA-256", examples=["a" * 64])
+    file_count: int = Field(ge=0, description="包内文件总数", examples=[4])
+    total_bytes: int = Field(ge=0, description="解压后总字节数", examples=[8192])
+    has_scripts: bool = Field(default=False, description="是否包含可执行脚本", examples=[False])
+    allowed_tools: list[str] = Field(default_factory=list, description="声明的允许工具列表", examples=[[]])
+    frontmatter_meta: dict[str, Any] = Field(default_factory=dict, description="扩展 frontmatter 元数据", examples=[{}])
+    created_at: UtcDatetime | None = Field(default=None, description="版本发布时间（UTC）", examples=["2026-12-10T10:00:00Z"])
+
+
+class SkillVersionDetailOut(SkillVersionSummaryOut):
+    manifest: list[SkillFileOut] = Field(default_factory=list, description="该版本完整包内文件清单", examples=[[]])
+
+
+class SkillOut(BaseModel):
+    id: int = Field(description="Skill ID", examples=[1])
+    owner_id: int = Field(description="所有者用户 ID", examples=[1])
+    name: str = Field(description="Skill 唯一名称", examples=["contract-review"])
+    description: str = Field(description="Skill 简介", examples=["企业合同条款风险核查技能"])
+    category: str | None = Field(default=None, description="分组名称", examples=["法务"])
+    visibility: Visibility = Field(description="可见性范围", examples=["private"])
+    enabled: bool = Field(description="是否启用", examples=[True])
+    current_version: int = Field(ge=1, description="当前生效不可变版本号", examples=[1])
+    version: int = Field(default=1, ge=1, description="元数据并发乐观锁版本号", examples=[1])
+    readonly: bool = Field(default=False, description="当前用户对该 Skill 是否只读", examples=[False])
+    current_version_summary: SkillVersionSummaryOut | None = Field(default=None, description="当前生效版本摘要", examples=[None])
+    warnings: list[str] = Field(default_factory=list, description="导入或发布时产生的非阻断告警", examples=[[]])
+    created_at: UtcDatetime | None = Field(default=None, description="创建时间（UTC）", examples=["2026-12-10T10:00:00Z"])
+    updated_at: UtcDatetime | None = Field(default=None, description="更新时间（UTC）", examples=["2026-12-10T10:00:00Z"])
+
+
+class SkillPageOut(BaseModel):
+    items: list[SkillOut] = Field(description="当前页 Skill 列表", examples=[[]])
+    total: int = Field(ge=0, description="符合条件的 Skill 总数", examples=[5])
+    page: int = Field(ge=1, description="当前页码", examples=[1])
+    page_size: int = Field(ge=1, description="每页数量", examples=[20])
+
+
+class SkillVersionPageOut(BaseModel):
+    items: list[SkillVersionSummaryOut] = Field(description="当前页历史版本摘要列表", examples=[[]])
+    total: int = Field(ge=0, description="历史版本总数", examples=[3])
+    page: int = Field(ge=1, description="当前页码", examples=[1])
+    page_size: int = Field(ge=1, description="每页数量", examples=[20])

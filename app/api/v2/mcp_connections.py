@@ -1,0 +1,171 @@
+# -*- coding: utf-8 -*-
+"""远端 MCP 连接管理、工具同步探测与细粒度共享授权路由（v2）。"""
+
+from fastapi import APIRouter, Depends, Query, Response
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import get_config
+from app.core.http import require_if_match, require_if_match_allow_zero, set_etag
+from app.core.security import get_current_user
+from app.db.session import get_db_session
+from app.models.auth import Admin
+from app.schemas.mcp_connection import (
+    McpConnectionCreateIn,
+    McpConnectionOut,
+    McpConnectionPageOut,
+    McpConnectionShareIn,
+    McpConnectionShareOut,
+    McpConnectionSyncIn,
+    McpConnectionUpdateIn,
+    McpSyncResultOut,
+)
+from app.services.mcp.connections import (
+    create_owned_connection,
+    delete_owned_connection,
+    get_owned_connection_detail,
+    list_connection_shares,
+    list_mcp_connections_page,
+    revoke_connection_share,
+    save_connection_share,
+    sync_owned_connection,
+    update_owned_connection,
+)
+
+router = APIRouter(prefix="/mcp-connections", tags=["mcp-connections"])
+
+
+@router.get("", response_model=McpConnectionPageOut, summary="分页查询本人或获共享的 MCP 连接")
+async def list_mcp_connections_route(
+    scope: str = Query(default="all", pattern="^(owned|shared|all)$", description="范围筛选：owned/shared/all"),
+    include_tools: bool = Query(default=True, description="是否附带已同步工具目录"),
+    page: int = Query(default=1, ge=1, description="页码"),
+    page_size: int = Query(default=20, ge=1, le=100, description="每页数量"),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> McpConnectionPageOut:
+    raw = await list_mcp_connections_page(
+        db,
+        actor.id,
+        scope=scope,
+        include_tools=include_tools,
+        page=page,
+        page_size=page_size,
+        settings=get_config().to_mcp_settings(),
+    )
+    return McpConnectionPageOut.model_validate(raw)
+
+
+@router.post("", response_model=McpConnectionOut, status_code=201, summary="创建远端 MCP 连接")
+async def create_mcp_connection_route(
+    body: McpConnectionCreateIn,
+    response: Response,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> McpConnectionOut:
+    raw = await create_owned_connection(db, actor.id, body)
+    out = McpConnectionOut.model_validate(raw)
+    set_etag(response, out.version)
+    return out
+
+
+@router.get("/{connection_id}", response_model=McpConnectionOut, summary="查看 MCP 连接详情")
+async def get_mcp_connection_route(
+    connection_id: int,
+    response: Response,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> McpConnectionOut:
+    raw = await get_owned_connection_detail(db, connection_id, actor.id, settings=get_config().to_mcp_settings())
+    out = McpConnectionOut.model_validate(raw)
+    set_etag(response, out.version)
+    return out
+
+
+@router.post("/{connection_id}/update", response_model=McpConnectionOut, summary="局部更新 MCP 连接配置与凭据")
+async def update_mcp_connection_route(
+    connection_id: int,
+    body: McpConnectionUpdateIn,
+    response: Response,
+    expected_version: int = Depends(require_if_match),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> McpConnectionOut:
+    raw = await update_owned_connection(
+        db,
+        connection_id,
+        actor.id,
+        body,
+        expected_version=expected_version,
+        settings=get_config().to_mcp_settings(),
+    )
+    out = McpConnectionOut.model_validate(raw)
+    set_etag(response, out.version)
+    return out
+
+
+@router.post("/{connection_id}/delete", status_code=204, response_class=Response, summary="删除 MCP 连接")
+async def delete_mcp_connection_route(
+    connection_id: int,
+    expected_version: int = Depends(require_if_match),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> Response:
+    await delete_owned_connection(db, connection_id, actor.id, expected_version=expected_version)
+    return Response(status_code=204)
+
+
+@router.post("/{connection_id}/sync", response_model=McpSyncResultOut, summary="同步或探测远端 MCP 工具目录")
+async def sync_mcp_connection_route(
+    connection_id: int,
+    body: McpConnectionSyncIn | None = None,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> McpSyncResultOut:
+    cfg = get_config()
+    raw = await sync_owned_connection(
+        db,
+        connection_id,
+        actor.id,
+        dry_run=body.dry_run if body is not None else False,
+        mcp_settings=cfg.to_mcp_settings(),
+        run_settings=cfg.to_run_runtime_settings(),
+    )
+    return McpSyncResultOut.model_validate(raw)
+
+
+@router.get("/{connection_id}/shares", response_model=list[McpConnectionShareOut], summary="查看 MCP 连接的共享授权列表")
+async def list_mcp_connection_shares_route(
+    connection_id: int,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> list[McpConnectionShareOut]:
+    rows = await list_connection_shares(db, connection_id, actor.id)
+    return [McpConnectionShareOut.model_validate(item) for item in rows]
+
+
+@router.post("/{connection_id}/shares/{user_id}/set", response_model=McpConnectionShareOut, summary="设置或更新指定用户的 MCP 共享授权")
+async def set_mcp_connection_share_route(
+    connection_id: int,
+    user_id: int,
+    body: McpConnectionShareIn,
+    response: Response,
+    expected_version: int = Depends(require_if_match_allow_zero),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> McpConnectionShareOut:
+    raw = await save_connection_share(db, connection_id, user_id, actor.id, body, expected_version=expected_version)
+    out = McpConnectionShareOut.model_validate(raw)
+    set_etag(response, out.version)
+    return out
+
+
+@router.post("/{connection_id}/shares/{user_id}/delete", status_code=204, response_class=Response, summary="撤销指定用户的 MCP 共享授权")
+async def delete_mcp_connection_share_route(
+    connection_id: int,
+    user_id: int,
+    expected_version: int = Depends(require_if_match),
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> Response:
+    await revoke_connection_share(db, connection_id, user_id, actor.id, expected_version=expected_version)
+    return Response(status_code=204)

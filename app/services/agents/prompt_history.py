@@ -1,162 +1,264 @@
 # -*- coding: utf-8 -*-
-"""智能体系统指令版本查看、差异比对、运行快照查询与并发双版本对比评测服务。"""
+"""智能体双修订版异步对比评测与人工复核服务（Worker 驱动）。"""
 
 import asyncio
-from difflib import unified_diff
+from datetime import timedelta
 from time import monotonic
 from typing import Any
 from uuid import uuid4
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from loguru import logger
-from sqlalchemy import select, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import func, or_, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.custom_exception import CustomException
-from app.models.agent import AgentRevision, PromptEvaluation
-from app.models.provider import ProviderConnection
-from app.models.run import AgentRun
-from app.schemas.agent import PromptCompareIn, PromptReviewIn
+from app.core.enums.agent import EvaluationState
+from app.models.agent import AgentConfig, PromptEvaluation
+from app.models.base import shanghai_now
+from app.schemas.agent import (
+    AgentEvaluationCreateIn,
+    AgentEvaluationOut,
+    AgentEvaluationPageOut,
+    EvaluationSampleReviewIn,
+)
 from app.services.agents.revisions import read_agent_revision
 from app.services.agents.service import get_owned_agent, require_available_text_model
-from app.services.providers.availability import list_eligible_text_models
-from app.services.providers.gateway import build_chat_model
+from app.services.providers.availability import (
+    list_eligible_text_models,
+    resolve_primary_endpoint_and_provider,
+)
+from app.services.providers.gateway import build_chat_model, load_model_endpoints
 
 _MAX_CONCURRENT_EVAL_CALLS = 4
+_EVAL_LEASE_SECONDS = 300
 
 
-async def read_version(db: AsyncSession, agent_id: int, version: int) -> AgentRevision:
-    """在已授权的 Agent 下读取指定不可变修订版本。"""
-    return await read_agent_revision(db, agent_id, version)
+def _serialize_evaluation(row: PromptEvaluation) -> AgentEvaluationOut:
+    report = dict(row.report or {})
+    return AgentEvaluationOut(
+        id=row.id,
+        agent_id=row.agent_id,
+        state=EvaluationState(row.state),
+        base_revision=row.source_revision if row.source_revision is not None else report.get("base"),
+        candidate_revision=row.target_revision if row.target_revision is not None else report.get("candidate"),
+        version=row.revision,
+        error_message=row.error_message,
+        report=report,
+        started_at=row.started_at,
+        finished_at=row.finished_at,
+        created_at=row.saved_at,
+    )
 
 
-def _report_data(row: PromptEvaluation) -> dict[str, Any]:
-    return dict(id=row.id, saved_at=row.saved_at.isoformat(), revision=row.revision, **row.report)
-
-
-async def get_prompt_version_detail(
+async def enqueue_agent_evaluation(
     db: AsyncSession,
     agent_id: int,
-    version: int,
     actor_id: int,
+    body: AgentEvaluationCreateIn,
     *,
-    base: int | None = None,
+    idempotency_key: str,
     is_admin: bool = False,
-) -> dict[str, Any]:
-    """从不可变修订表读取系统指令正文并可选与基准版本按行 Diff。"""
+) -> tuple[AgentEvaluationOut, bool]:
+    """幂等提交异步修订版对比评测任务，立即入队等待 Worker 执行。"""
     agent = await get_owned_agent(db, agent_id, actor_id, is_admin=is_admin)
-    record = await read_version(db, agent_id, version)
-    diff = ""
-    if base is not None:
-        previous = await read_version(db, agent_id, base)
-        diff = "\n".join(
-            unified_diff(
-                previous.prompt_content.split("\n"),
-                record.prompt_content.split("\n"),
-                fromfile=f"v{base}",
-                tofile=f"v{version}",
-                lineterm="",
-            )
-        )
-    return {
-        "version": version,
-        "latest": agent.prompt_version,
-        "published_revision": agent.published_revision,
-        "editor_id": record.editor_id,
-        "saved_at": record.published_at.isoformat(),
-        "digest": record.prompt_digest,
-        "spec_hash": record.spec_hash,
-        "change_note": record.change_note,
-        "content": record.prompt_content,
-        "diff": diff,
-    }
+    if body.base_revision == body.candidate_revision:
+        raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail="请选择两个不同的修订版本")
 
-
-async def get_run_prompt_snapshot(
-    db: AsyncSession,
-    agent_id: int,
-    run_id: str,
-    actor_id: int,
-    *,
-    is_admin: bool = False,
-) -> dict[str, Any]:
-    """只向同时有权管理 Agent 且拥有该 Run 的用户返回历史系统指令快照。"""
-    await get_owned_agent(db, agent_id, actor_id, is_admin=is_admin)
-    run = await db.scalar(
-        select(AgentRun).where(
-            AgentRun.id == run_id,
-            AgentRun.agent_id == agent_id,
-            AgentRun.owner_id == actor_id,
-            AgentRun.is_deleted == 0,
+    existing = await db.scalar(
+        select(PromptEvaluation).where(
+            PromptEvaluation.agent_id == agent_id,
+            PromptEvaluation.idempotency_key == idempotency_key,
         )
     )
-    if run is None:
-        raise CustomException(status_code=404, custom_code=10002, detail="运行不存在")
-    return {"version": run.prompt_version, "content": run.agent_system_prompt}
+    if existing is not None:
+        return _serialize_evaluation(existing), False
+
+    await read_agent_revision(db, agent_id, body.base_revision)
+    await read_agent_revision(db, agent_id, body.candidate_revision)
+
+    cap = min(agent.max_output_tokens or 512, 512)
+    if agent.default_model_id is not None:
+        model = await require_available_text_model(db, agent.default_model_id, cap, agent.thinking_mode)
+    else:
+        eligible = await list_eligible_text_models(db, default_max_output_tokens=cap)
+        if not eligible:
+            raise CustomException(status_code=409, error_code="MODEL_UNAVAILABLE", detail="当前无可用的文本模型用于评测")
+        model = await require_available_text_model(db, eligible[0][0].id, cap, agent.thinking_mode)
+
+    primary = await resolve_primary_endpoint_and_provider(db, model.id, require_enabled=True)
+    if primary is None:
+        raise CustomException(status_code=409, error_code="MODEL_UNAVAILABLE", detail="模型缺少可用的推理通道节点")
+    ep, provider = primary
+    timeout = min(agent.model_timeout_seconds or 30, provider.first_token_timeout_seconds, 30)
+
+    report: dict[str, Any] = {
+        "base": body.base_revision,
+        "candidate": body.candidate_revision,
+        "suite": "revision-eval-v2",
+        "model_id": model.id,
+        "model_name": ep.external_id,
+        "provider_id": provider.id,
+        "temperature": str(agent.temperature),
+        "thinking_mode": agent.thinking_mode,
+        "max_output_tokens": cap,
+        "timeout_seconds": timeout,
+        "samples": [
+            {
+                "label": f"样本 {idx + 1}",
+                "question": sample.question,
+                "expected_contains": sample.expected_contains,
+                "expected": f"回答包含「{sample.expected_contains}」" if sample.expected_contains is not None else "人工判读",
+                "answers": [],
+            }
+            for idx, sample in enumerate(body.samples)
+        ],
+    }
+    entry = PromptEvaluation(
+        id=str(uuid4()),
+        agent_id=agent_id,
+        owner_id=actor_id,
+        state=EvaluationState.QUEUED,
+        source_revision=body.base_revision,
+        target_revision=body.candidate_revision,
+        idempotency_key=idempotency_key,
+        report=report,
+        revision=1,
+    )
+    db.add(entry)
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        existing = await db.scalar(
+            select(PromptEvaluation).where(
+                PromptEvaluation.agent_id == agent_id,
+                PromptEvaluation.idempotency_key == idempotency_key,
+            )
+        )
+        if existing is not None:
+            return _serialize_evaluation(existing), False
+        raise
+    await db.refresh(entry)
+    return _serialize_evaluation(entry), True
 
 
-async def list_prompt_evaluations(
+async def list_agent_evaluations(
     db: AsyncSession,
     agent_id: int,
     actor_id: int,
     *,
     page: int = 1,
+    page_size: int = 20,
     is_admin: bool = False,
-) -> dict[str, Any]:
-    """按保存时间倒序分页读取指定 Agent 的指令对比评测报告。"""
+) -> AgentEvaluationPageOut:
     await get_owned_agent(db, agent_id, actor_id, is_admin=is_admin)
+    total = await db.scalar(select(func.count()).select_from(PromptEvaluation).where(PromptEvaluation.agent_id == agent_id))
     rows = list(
         (
             await db.scalars(
                 select(PromptEvaluation)
                 .where(PromptEvaluation.agent_id == agent_id)
                 .order_by(PromptEvaluation.saved_at.desc(), PromptEvaluation.id.desc())
-                .offset((page - 1) * 5)
-                .limit(6)
+                .offset((page - 1) * page_size)
+                .limit(page_size)
             )
         ).all()
     )
-    return {"items": [_report_data(row) for row in rows[:5]], "has_more": len(rows) > 5}
+    return AgentEvaluationPageOut(
+        items=[_serialize_evaluation(row) for row in rows],
+        total=int(total or 0),
+        page=page,
+        page_size=page_size,
+    )
 
 
-async def review_prompt_evaluation(
+async def get_agent_evaluation(
     db: AsyncSession,
     agent_id: int,
-    report_id: str,
+    evaluation_id: str,
     actor_id: int,
-    body: PromptReviewIn,
     *,
     is_admin: bool = False,
-) -> dict[str, Any]:
-    """记录人工复核判定，使用乐观锁防止并发复核互相覆盖。"""
+) -> AgentEvaluationOut:
     await get_owned_agent(db, agent_id, actor_id, is_admin=is_admin)
     row = await db.scalar(
-        select(PromptEvaluation).where(PromptEvaluation.id == report_id, PromptEvaluation.agent_id == agent_id)
+        select(PromptEvaluation).where(PromptEvaluation.id == evaluation_id, PromptEvaluation.agent_id == agent_id)
     )
     if row is None:
-        raise CustomException(status_code=404, custom_code=10002, detail="评测不存在")
-    samples = row.report["samples"]
-    if body.sample >= len(samples):
-        raise CustomException(status_code=422, custom_code=10005, detail="样本不存在")
-    answer = next((item for item in samples[body.sample]["answers"] if item["version"] == body.version), None)
-    if answer is None or answer["error"]:
-        raise CustomException(status_code=422, custom_code=10005, detail="未取得可复核的回答")
+        raise CustomException(status_code=404, error_code="NOT_FOUND", detail="评测任务不存在")
+    return _serialize_evaluation(row)
+
+
+async def cancel_agent_evaluation(
+    db: AsyncSession,
+    agent_id: int,
+    evaluation_id: str,
+    actor_id: int,
+    *,
+    is_admin: bool = False,
+) -> AgentEvaluationOut:
+    await get_owned_agent(db, agent_id, actor_id, is_admin=is_admin)
+    row = await db.scalar(
+        select(PromptEvaluation).where(PromptEvaluation.id == evaluation_id, PromptEvaluation.agent_id == agent_id)
+    )
+    if row is None:
+        raise CustomException(status_code=404, error_code="NOT_FOUND", detail="评测任务不存在")
+    if row.state in {EvaluationState.COMPLETED, EvaluationState.FAILED, EvaluationState.CANCELLED}:
+        return _serialize_evaluation(row)
+    row.state = EvaluationState.CANCELLED
+    row.finished_at = shanghai_now(naive=True)
+    row.lease_owner = None
+    row.lease_expires_at = None
+    await db.commit()
+    await db.refresh(row)
+    return _serialize_evaluation(row)
+
+
+async def review_evaluation_sample(
+    db: AsyncSession,
+    agent_id: int,
+    evaluation_id: str,
+    sample_index: int,
+    actor_id: int,
+    body: EvaluationSampleReviewIn,
+    *,
+    expected_version: int,
+    is_admin: bool = False,
+) -> AgentEvaluationOut:
+    await get_owned_agent(db, agent_id, actor_id, is_admin=is_admin)
+    row = await db.scalar(
+        select(PromptEvaluation).where(PromptEvaluation.id == evaluation_id, PromptEvaluation.agent_id == agent_id)
+    )
+    if row is None:
+        raise CustomException(status_code=404, error_code="NOT_FOUND", detail="评测任务不存在")
+    if row.state != EvaluationState.COMPLETED:
+        raise CustomException(status_code=409, error_code="EVALUATION_NOT_COMPLETED", detail="评测尚未完成，暂不可人工复核")
+    report = dict(row.report or {})
+    samples = list(report.get("samples") or [])
+    if sample_index < 0 or sample_index >= len(samples):
+        raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail="样本不存在")
+    answer = next((item for item in samples[sample_index].get("answers", []) if item.get("version") == body.revision), None)
+    if answer is None or answer.get("error"):
+        raise CustomException(status_code=422, error_code="VALIDATION_ERROR", detail="未取得可复核的回答")
     answer["manual_pass"] = body.passed
+    report["samples"] = samples
     changed = await db.execute(
         update(PromptEvaluation)
         .where(
-            PromptEvaluation.id == report_id,
+            PromptEvaluation.id == evaluation_id,
             PromptEvaluation.agent_id == agent_id,
-            PromptEvaluation.revision == body.expected_revision,
+            PromptEvaluation.revision == expected_version,
         )
-        .values(report=row.report, revision=PromptEvaluation.revision + 1)
+        .values(report=report, revision=PromptEvaluation.revision + 1)
         .execution_options(synchronize_session=False)
     )
     if changed.rowcount != 1:
-        raise CustomException(status_code=409, custom_code=10005, detail="报告已更新，请刷新后复核")
+        raise CustomException(status_code=412, error_code="ETAG_MISMATCH", detail="报告版本已变化，请刷新后复核")
     await db.commit()
     await db.refresh(row)
-    return _report_data(row)
+    return _serialize_evaluation(row)
 
 
 async def _invoke_eval_once(
@@ -215,12 +317,12 @@ async def _invoke_eval_once(
         return result
 
 
-async def compare_samples(model: Any, versions: list[tuple[int, str]], timeout: float, samples: list[Any]) -> list[dict[str, Any]]:
-    """并发在多样本上执行双版本指令对比评测，并记录首字延迟 ttft_ms 与总耗时。"""
+async def compare_samples(model: Any, versions: list[tuple[int, str]], timeout: float, samples: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """并发在多样本上执行双修订版对比评测，并记录首字延迟 ttft_ms 与总耗时。"""
     semaphore = asyncio.Semaphore(_MAX_CONCURRENT_EVAL_CALLS)
     tasks = []
     for sample in samples:
-        question = HumanMessage(content=sample.question)
+        question = HumanMessage(content=sample["question"])
         for version, content in versions:
             tasks.append(
                 _invoke_eval_once(
@@ -228,7 +330,7 @@ async def compare_samples(model: Any, versions: list[tuple[int, str]], timeout: 
                     version=version,
                     system_prompt=content,
                     question=question,
-                    expected_contains=sample.expected_contains,
+                    expected_contains=sample.get("expected_contains"),
                     timeout=timeout,
                     semaphore=semaphore,
                 )
@@ -239,64 +341,118 @@ async def compare_samples(model: Any, versions: list[tuple[int, str]], timeout: 
     for index, sample in enumerate(samples):
         offset = index * version_count
         answers = list(flat_answers[offset : offset + version_count])
-        expected = f"回答包含「{sample.expected_contains}」" if sample.expected_contains is not None else "人工判读"
         results.append(
             {
-                "label": f"样本 {index + 1}",
-                "question": sample.question,
-                "expected_contains": sample.expected_contains,
-                "expected": expected,
+                "label": sample.get("label") or f"样本 {index + 1}",
+                "question": sample["question"],
+                "expected_contains": sample.get("expected_contains"),
+                "expected": sample.get("expected") or "人工判读",
                 "answers": answers,
             }
         )
     return results
 
 
-async def run_prompt_evaluation(
-    db: AsyncSession,
-    agent_id: int,
-    actor_id: int,
-    body: PromptCompareIn,
+async def claim_and_execute_next_evaluation(
+    sessions: async_sessionmaker[AsyncSession],
     *,
-    is_admin: bool = False,
-) -> dict[str, Any]:
-    """固定模型参数与测试样本，并发执行两版指令对比评测并持久化报告。"""
-    agent = await get_owned_agent(db, agent_id, actor_id, is_admin=is_admin)
-    if body.base == body.candidate:
-        raise CustomException(status_code=422, custom_code=10005, detail="请选择两个不同的版本")
-    versions: list[tuple[int, str]] = []
-    for number in (body.base, body.candidate):
-        row = await read_version(db, agent_id, number)
-        versions.append((number, row.prompt_content))
+    worker_id: str = "worker",
+    model_factory: Any = None,
+) -> PromptEvaluation | None:
+    """供 Worker 领取并执行一条排队中的智能体修订对比评测任务。"""
+    now = shanghai_now(naive=True)
+    lease_until = now + timedelta(seconds=_EVAL_LEASE_SECONDS)
+    async with sessions() as db:
+        candidate = await db.scalar(
+            select(PromptEvaluation)
+            .where(
+                or_(
+                    PromptEvaluation.state == EvaluationState.QUEUED,
+                    (PromptEvaluation.state == EvaluationState.RUNNING)
+                    & (PromptEvaluation.lease_expires_at.is_not(None))
+                    & (PromptEvaluation.lease_expires_at <= now),
+                )
+            )
+            .order_by(PromptEvaluation.saved_at.asc(), PromptEvaluation.id.asc())
+            .limit(1)
+        )
+        if candidate is None:
+            return None
+        claimed = await db.execute(
+            update(PromptEvaluation)
+            .where(PromptEvaluation.id == candidate.id, PromptEvaluation.state == candidate.state)
+            .values(
+                state=EvaluationState.RUNNING,
+                lease_owner=worker_id,
+                lease_expires_at=lease_until,
+                started_at=candidate.started_at or now,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if claimed.rowcount != 1:
+            await db.rollback()
+            return None
+        await db.commit()
+        eval_id = candidate.id
 
-    cap = min(agent.max_output_tokens or 512, 512)
-    if agent.default_model_id is not None:
-        model = await require_available_text_model(db, agent.default_model_id, cap, agent.thinking_mode)
-    else:
-        eligible = await list_eligible_text_models(db, default_max_output_tokens=cap)
-        if not eligible:
-            raise CustomException(status_code=409, custom_code=10005, detail="当前无可用的文本模型用于评测")
-        model = await require_available_text_model(db, eligible[0][0].id, cap, agent.thinking_mode)
-    provider = await db.get(ProviderConnection, model.provider_id)
-    assert provider is not None
-    adapter = build_chat_model(model, provider, temperature=agent.temperature, max_output_tokens=cap, thinking_mode=agent.thinking_mode)
-    timeout = min(agent.model_timeout_seconds or 30, provider.first_token_timeout_seconds, 30)
-    report: dict[str, Any] = {
-        "base": body.base,
-        "candidate": body.candidate,
-        "suite": "custom-input-v2",
-        "model_id": model.id,
-        "model_name": model.external_id,
-        "provider_id": provider.id,
-        "temperature": str(agent.temperature),
-        "thinking_mode": agent.thinking_mode,
-        "max_output_tokens": cap,
-        "timeout_seconds": timeout,
-    }
-    await db.commit()
-    report["samples"] = await compare_samples(adapter, versions, timeout, body.samples)
-    await get_owned_agent(db, agent_id, actor_id, is_admin=is_admin)
-    entry = PromptEvaluation(id=str(uuid4()), agent_id=agent_id, report=report)
-    db.add(entry)
-    await db.commit()
-    return _report_data(entry)
+    try:
+        async with sessions() as db:
+            row = await db.get(PromptEvaluation, eval_id)
+            if row is None or row.state != EvaluationState.RUNNING:
+                return None
+            agent = await db.get(AgentConfig, row.agent_id)
+            if agent is None or agent.is_deleted != 0:
+                raise RuntimeError("智能体已删除")
+            report = dict(row.report or {})
+            base_rev = row.source_revision or int(report["base"])
+            cand_rev = row.target_revision or int(report["candidate"])
+            base_record = await read_agent_revision(db, row.agent_id, base_rev)
+            cand_record = await read_agent_revision(db, row.agent_id, cand_rev)
+            versions = [(base_rev, base_record.prompt_content), (cand_rev, cand_record.prompt_content)]
+            samples = list(report.get("samples") or [])
+            cap = int(report.get("max_output_tokens") or 512)
+            timeout = float(report.get("timeout_seconds") or 30)
+            model_id = report.get("model_id")
+            if model_factory is not None:
+                adapter = model_factory()
+            else:
+                model = await require_available_text_model(db, int(model_id), cap, agent.thinking_mode)
+                endpoints = await load_model_endpoints(db, model)
+                if not endpoints:
+                    raise RuntimeError("模型缺少可用物理节点")
+                adapter = build_chat_model(
+                    model,
+                    endpoints=endpoints,
+                    temperature=agent.temperature,
+                    max_output_tokens=cap,
+                    thinking_mode=agent.thinking_mode,
+                )
+        evaluated_samples = await compare_samples(adapter, versions, timeout, samples)
+        async with sessions() as db:
+            row = await db.get(PromptEvaluation, eval_id)
+            if row is None or row.state == EvaluationState.CANCELLED:
+                return row
+            updated_report = dict(row.report or {})
+            updated_report["samples"] = evaluated_samples
+            row.report = updated_report
+            row.state = EvaluationState.COMPLETED
+            row.error_message = None
+            row.finished_at = shanghai_now(naive=True)
+            row.lease_owner = None
+            row.lease_expires_at = None
+            await db.commit()
+            await db.refresh(row)
+            return row
+    except Exception as exc:
+        logger.warning("异步评测任务 {} 执行失败 error_type={}", eval_id, type(exc).__name__)
+        async with sessions() as db:
+            row = await db.get(PromptEvaluation, eval_id)
+            if row is not None and row.state != EvaluationState.CANCELLED:
+                row.state = EvaluationState.FAILED
+                row.error_message = str(exc)[:512] or "评测执行失败"
+                row.finished_at = shanghai_now(naive=True)
+                row.lease_owner = None
+                row.lease_expires_at = None
+                await db.commit()
+                await db.refresh(row)
+            return row
