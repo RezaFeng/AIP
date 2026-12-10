@@ -4,6 +4,7 @@
 from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.enums.common import UserRole
 from app.core.enums.model import ModelCapability
 from app.core.http import require_if_match, set_etag
 from app.core.security import get_current_user, require_admin_user
@@ -97,12 +98,10 @@ async def list_models_route(
 ) -> ModelPageOut:
     return await list_models(
         db,
-        actor=actor,
-        available_only=available_only,
-        capability=capability,
+        is_admin=actor.role == UserRole.ADMIN,
+        usable=available_only,
         provider_id=provider_id,
-        enabled=enabled,
-        query=q,
+        status=1 if enabled is True else 0 if enabled is False else None,
         page=page,
         page_size=page_size,
     )
@@ -201,7 +200,7 @@ async def run_model_probes_route(
     actor: Admin = Depends(require_admin_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> ModelProbeOut:
-    return await run_model_probes(db, model_id, actor.id, body)
+    return await run_model_probes(db, model_id, actor.id, body.capabilities)
 
 
 @router.get("/{model_id}/gateway-calls", response_model=ModelGatewayCallPageOut, summary="分页查看模型网关调用记录")

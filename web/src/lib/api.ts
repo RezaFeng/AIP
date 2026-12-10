@@ -542,7 +542,13 @@ export const discoverModels = (id: number, signal?: AbortSignal): Promise<Discov
   request(`/providers/${id}/discover-models`, { method: "POST", signal });
 
 export async function createModel(draft: ModelDraft): Promise<Model> {
-  return normalizeModel(await request<Model>("/models", { method: "POST", body: JSON.stringify(draft) }));
+  const { provider_id, external_id, ...rest } = draft;
+  return normalizeModel(
+    await request<Model>("/models", {
+      method: "POST",
+      body: JSON.stringify({ ...rest, endpoints: [{ provider_id, external_id }] }),
+    }),
+  );
 }
 
 export async function updateModel(id: number, draft: Partial<ModelDraft>, version = 1): Promise<Model> {

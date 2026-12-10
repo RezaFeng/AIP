@@ -226,7 +226,7 @@ async def revoke_all_session_grants_route(
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> Response:
-    session = await get_visible_session(db, session_id, actor.id, lock=True)
+    session = await get_visible_session(db, session_id, actor.id)
     await revoke_agent_session_grants(db, session, expected_version)
     return Response(status_code=204)
 
@@ -239,6 +239,6 @@ async def revoke_single_session_grant_route(
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> Response:
-    session = await get_visible_session(db, session_id, actor.id, lock=True)
+    session = await get_visible_session(db, session_id, actor.id)
     await revoke_agent_session_grants(db, session, expected_version, tool_id=tool_id)
     return Response(status_code=204)

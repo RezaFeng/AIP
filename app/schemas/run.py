@@ -333,7 +333,9 @@ class AgUiCapabilitiesOut(BaseModel):
 
     model_config = ConfigDict(extra="allow")
 
-    protocol: str = Field(default="ag-ui", description="协议标识", examples=["ag-ui"])
-    version: str = Field(default="1.0", description="协议版本", examples=["1.0"])
-    transport: str = Field(default="sse", description="流式传输协议", examples=["sse"])
-    features: dict[str, Any] = Field(default_factory=dict, description="支持的协议能力映射", examples=[{}])
+    protocolVersion: str = Field(default="1.0", description="AG-UI 协议版本", examples=["1.0"])
+    transport: dict[str, Any] = Field(default_factory=dict, description="传输层能力声明", examples=[{"streaming": True}])
+    tools: dict[str, Any] = Field(default_factory=dict, description="工具调用能力声明", examples=[{"supported": True}])
+    reasoning: dict[str, Any] = Field(default_factory=dict, description="思考流能力声明", examples=[{"supported": True}])
+    humanInTheLoop: dict[str, Any] = Field(default_factory=dict, description="人工中断能力声明", examples=[{"supported": True}])
+    custom: dict[str, Any] = Field(default_factory=dict, description="Y-Point 扩展能力声明", examples=[{}])

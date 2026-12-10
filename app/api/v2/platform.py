@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
-from app.core.enums.run import RunState
+from app.core.enums.run import PlatformRunWindow, RunState
 from app.core.http import require_if_match, set_etag
 from app.core.security import get_current_user, require_admin_user
 from app.db.session import get_db_session
@@ -60,14 +60,15 @@ async def get_workers(
 
 @router.get("/runs", response_model=PlatformRunPage, summary="分页查询平台全局运行")
 async def get_platform_runs(
+    window: PlatformRunWindow = Query(default=PlatformRunWindow.DAY, description="统计时间窗口"),
     state: RunState | None = Query(default=None, description="按运行状态筛选"),
-    owner_id: int | None = Query(default=None, ge=1, description="按所有者用户 ID 筛选"),
+    through: int | None = Query(default=None, ge=0, description="统计截止时间戳（毫秒）"),
     page: int = Query(default=1, ge=1, description="页码"),
     page_size: int = Query(default=20, ge=1, le=100, description="每页数量"),
-    _: Admin = Depends(require_admin_user),
+    actor: Admin = Depends(require_admin_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> PlatformRunPage:
-    return await list_platform_runs(db, state=state, owner_id=owner_id, page=page, page_size=page_size)
+    return await list_platform_runs(db, actor.id, window, state, page, page_size, through)
 
 
 @router.get("/audit-events", response_model=AuditEventPageOut, summary="游标分页查询审计日志")

@@ -97,7 +97,7 @@ async def list_users(
     _: Admin = Depends(require_admin_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> UserPage:
-    return await list_managed_users(db, query=q, role=role, status=status, page=page, page_size=page_size)
+    return await list_managed_users(db, q=q, role=role, status=status, page=page, page_size=page_size)
 
 
 @router.get("/{user_id}", response_model=UserOut, summary="管理员查看用户详情")

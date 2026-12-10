@@ -2069,32 +2069,58 @@ export interface components {
          */
         AgUiCapabilitiesOut: {
             /**
-             * Protocol
-             * @description 协议标识
-             * @default ag-ui
-             * @example ag-ui
-             */
-            protocol: string;
-            /**
-             * Version
-             * @description 协议版本
+             * Protocolversion
+             * @description AG-UI 协议版本
              * @default 1.0
              * @example 1.0
              */
-            version: string;
+            protocolVersion: string;
             /**
              * Transport
-             * @description 流式传输协议
-             * @default sse
-             * @example sse
+             * @description 传输层能力声明
+             * @example {
+             *       "streaming": true
+             *     }
              */
-            transport: string;
+            transport?: {
+                [key: string]: unknown;
+            };
             /**
-             * Features
-             * @description 支持的协议能力映射
+             * Tools
+             * @description 工具调用能力声明
+             * @example {
+             *       "supported": true
+             *     }
+             */
+            tools?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Reasoning
+             * @description 思考流能力声明
+             * @example {
+             *       "supported": true
+             *     }
+             */
+            reasoning?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Humanintheloop
+             * @description 人工中断能力声明
+             * @example {
+             *       "supported": true
+             *     }
+             */
+            humanInTheLoop?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Custom
+             * @description Y-Point 扩展能力声明
              * @example {}
              */
-            features?: {
+            custom?: {
                 [key: string]: unknown;
             };
         } & {
@@ -6064,6 +6090,12 @@ export interface components {
              */
             reported_tokens: number | null;
         };
+        /**
+         * PlatformRunWindow
+         * @description 平台运行历史支持的统计窗口。
+         * @enum {string}
+         */
+        PlatformRunWindow: "24h" | "7d";
         /** ProfileUpdateIn */
         ProfileUpdateIn: {
             /**
@@ -9658,10 +9690,12 @@ export interface operations {
     get_platform_runs_api_v2_platform_runs_get: {
         parameters: {
             query?: {
+                /** @description 统计时间窗口 */
+                window?: components["schemas"]["PlatformRunWindow"];
                 /** @description 按运行状态筛选 */
                 state?: components["schemas"]["RunState"] | null;
-                /** @description 按所有者用户 ID 筛选 */
-                owner_id?: number | null;
+                /** @description 统计截止时间戳（毫秒） */
+                through?: number | null;
                 /** @description 页码 */
                 page?: number;
                 /** @description 每页数量 */

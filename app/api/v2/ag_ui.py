@@ -13,7 +13,9 @@ from app.core.security import get_current_user
 from app.db.session import get_db_session
 from app.models.auth import Admin
 from app.schemas.run import AgUiCapabilitiesOut, AgUiSnapshotOut
-from app.services.runs.queries import read_run_snapshot
+from app.services.runs.lifecycle import get_event_seq
+from app.services.runs.queries import read_run_detail
+from app.services.runs.streaming.ag_ui import load_projection
 from app.services.runs.streaming.sse import get_authorized_run
 from app.services.sessions.protocol import ag_ui_capabilities, load_ag_ui_thread_history, submit_ag_ui_input
 from app.services.sessions.service import get_visible_session
@@ -66,12 +68,15 @@ async def ag_ui_run_snapshot_route(
     db: AsyncSession = Depends(get_db_session),
 ) -> AgUiSnapshotOut:
     run = await get_authorized_run(db, run_id, actor.id)
-    snap = read_run_snapshot(run)
+    sequence = await get_event_seq(db, run.id)
+    _, frames = await load_projection(db, run, through=sequence)
+    run_out = await read_run_detail(db, run)
     return AgUiSnapshotOut(
-        runId=run.id,
-        threadId=run.session_id or run.id,
-        state=run.state,
-        output=snap.output,
-        error=snap.error,
-        sequence=snap.sequence,
+        run=run_out,
+        resources_complete=True,
+        events=frames,
+        next_after=len(frames),
+        latest_sequence=len(frames),
+        through=sequence,
+        has_more=False,
     )
