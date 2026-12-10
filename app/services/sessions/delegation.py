@@ -1810,8 +1810,8 @@ async def reconcile_pending_delegations(db: AsyncSession, *, limit: int = 100) -
                     RunInterrupt.state == InterruptState.PENDING,
                     RunInterrupt.is_deleted == 0,
                 )
-                .order_by(RunInterrupt.create_time, RunInterrupt.id)
-                .distinct()
+                .group_by(RunInterrupt.run_id)
+                .order_by(func.min(RunInterrupt.create_time), func.min(RunInterrupt.id))
                 .limit(limit)
             )
         ).all()

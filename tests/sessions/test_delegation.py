@@ -643,3 +643,36 @@ def test_discover_agents_weighted_and_explicit_only_delegation(tmp_path: Path) -
             assert [c["agent_id"] for c in children] == [explicit_id]
 
     asyncio.run(exercise())
+
+
+
+@pytest.mark.anyio
+async def test_reconcile_pending_delegations_sql_is_postgresql_compatible(tmp_path: Path) -> None:
+    """回归：reconcile_pending_delegations 必须使用 GROUP BY 而非 SELECT DISTINCT + 未选列 ORDER BY（PostgreSQL 严格拒绝）。"""
+    from sqlalchemy import event
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.services.sessions.delegation import reconcile_pending_delegations
+    from tests.support.v2 import create_test_sqlite_engine
+
+    engine = create_test_sqlite_engine(tmp_path / "delegation-reconcile-pg.db")
+    captured_sql: list[str] = []
+
+    def _capture(_conn, _cursor, statement, _params, _context, _executemany):
+        captured_sql.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", _capture)
+    try:
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        async with sessions() as db:
+            resolved = await reconcile_pending_delegations(db, limit=10)
+            assert resolved == 0
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", _capture)
+        await engine.dispose()
+
+    interrupt_queries = [sql for sql in captured_sql if "yp_run_interrupt" in sql]
+    assert interrupt_queries, "未捕获到 yp_run_interrupt 扫描语句"
+    stmt_upper = interrupt_queries[0].upper()
+    assert "GROUP BY" in stmt_upper
+    assert "SELECT DISTINCT" not in stmt_upper

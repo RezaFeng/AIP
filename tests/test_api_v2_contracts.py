@@ -56,6 +56,13 @@ async def test_health_probes_and_rfc9457_problem_detail(tmp_path: Path):
         assert body["database"] is True
         assert body["worker_available"] is False
 
+        # 平台运行限额端点可正常返回（回归：RUNTIME_RECURSION_LIMIT 字段映射）
+        limits = await client.get("/api/v2/platform/runtime-limits", headers=admin_headers)
+        assert limits.status_code == 200, limits.text
+        limits_body = limits.json()
+        assert limits_body["recursion_limit"] > 0
+        assert limits_body["max_files"] > 0
+
         # 422 校验错误返回 RFC 9457 application/problem+json 且携带字段级 errors[]
         bad = await client.post("/api/v2/providers", headers=admin_headers, json={"name": ""})
         assert bad.status_code == 422

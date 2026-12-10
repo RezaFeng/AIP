@@ -248,6 +248,17 @@ async def run_worker(
         heartbeat_task = asyncio.create_task(_heartbeat_loop(worker_id, heartbeat_seconds))
         resource_task = asyncio.create_task(_tool_resource_loop(app_settings, sandbox_manager))
     dispatch_task = None
+    if not once:
+        dispatch_task = asyncio.create_task(
+            _dispatch_runs(
+                checkpoint_path,
+                resolve_tools=resolve_tools,
+                concurrency=config.WORKER_RUN_CONCURRENCY,
+                idle_seconds=idle_seconds,
+                settings=app_settings,
+            ),
+        )
+        logger.info("执行器已启动，运行并发上限 {}", config.WORKER_RUN_CONCURRENCY)
     background_tasks: list[asyncio.Task[None]] = []
     try:
         last_prune_at = None
@@ -307,17 +318,6 @@ async def run_worker(
                         logger.info("运行 {} 结束，状态 {}", run.id, run.state)
                     return
                 await claim_and_execute_next_evaluation(AsyncSessionLocal, worker_id=worker_id or "worker")
-                if dispatch_task is None:
-                    dispatch_task = asyncio.create_task(
-                        _dispatch_runs(
-                            checkpoint_path,
-                            resolve_tools=resolve_tools,
-                            concurrency=config.WORKER_RUN_CONCURRENCY,
-                            idle_seconds=idle_seconds,
-                            settings=app_settings,
-                        ),
-                    )
-                    logger.info("执行器已启动，运行并发上限 {}", config.WORKER_RUN_CONCURRENCY)
             except Exception as exc:
                 # 独立执行器只记录异常类别，避免将凭据或消息正文写入日志。
                 logger.error("运行调度失败：{}", type(exc).__name__)
