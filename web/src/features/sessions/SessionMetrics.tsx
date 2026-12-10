@@ -3,6 +3,7 @@ import { Button, Tooltip } from "antd";
 import { Clock3, Gauge, Layers3 } from "lucide-react";
 import { ApiError, getSessionMetrics, type SessionMetrics as Metrics } from "@/lib/api";
 import { elapsedLabel } from "@/lib/chat-format";
+import "@/styles/chat-activity.css";
 
 export default function SessionMetrics({ sessionId, refreshKey, active }: {
   sessionId: string; refreshKey: number; active: boolean;

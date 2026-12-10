@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Alert, Button, Drawer, Empty, Input, Modal, Select, Skeleton, Space, Tag, Tooltip, message } from "antd";
-import { Bot, GitBranch, History, Menu, PanelRight, Sparkles } from "lucide-react";
+import { Alert, App as AntApp, Button, Drawer, Empty, Input, Modal, Skeleton, Tag, Tooltip } from "antd";
+import { ArrowDown, Bot, History, Menu, PanelRight, Sparkles, UserRound } from "lucide-react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import type { Message, RunAgentInput } from "@ag-ui/core";
 import {
@@ -15,10 +15,10 @@ import {
   getRunChildren,
   getSession,
   listChatAgents,
+  listGeneralModels,
   listSessionModels,
   listSessionRuns,
   listSessions,
-  listSkills,
   openAgUiRun,
   updateSession,
   uploadChatFile,
@@ -31,11 +31,15 @@ import {
   type SessionApprovalScope,
   type SessionModelOption,
   type SessionRun,
-  type Skill,
 } from "@/lib/api";
 import { observeProcess, processAnswer } from "@/lib/ag-ui";
+import { serverTime } from "@/lib/chat-format";
 import { isTerminalRunState, runFailureMessage, runStateLabel } from "@/lib/run-labels";
+import { isNearConversationEnd, scrollToConversationEnd } from "@/components/conversation-scroll";
+import MessageActions from "@/components/MessageActions";
 import { MessageContent } from "@/components/MessageContent";
+import MessageFiles from "@/components/MessageFiles";
+import ModelSelector from "@/components/ModelSelector";
 import RunActivity, { HistoricalRunActivity } from "@/components/RunActivity";
 import RunInterruptPanel from "@/components/RunInterruptPanel";
 import RunMetrics from "@/components/RunMetrics";
@@ -51,12 +55,15 @@ import SessionApprovalPolicy from "./SessionApprovalPolicy";
 import SessionMetrics from "./SessionMetrics";
 import SubagentCard from "./SubagentCard";
 import "@/styles/sessions.css";
+import "@/styles/chat-activity.css";
 
 const CONTEXT_MEDIA_TYPES = new Set([
   "text/plain",
   "text/markdown",
-  "text/csv",
-  "application/json",
+  "application/pdf",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
   "image/png",
   "image/jpeg",
 ]);
@@ -78,14 +85,24 @@ function messageText(msg: Message): string {
   return "";
 }
 
+function formatMessageTime(value?: string | null): string | null {
+  if (!value) return null;
+  const ts = serverTime(value);
+  if (!Number.isFinite(ts)) return null;
+  return new Date(ts).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+}
+
 export default function Sessions() {
+  const { message, modal } = AntApp.useApp();
   const { sessionId: routeSessionId } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const compact = useMediaMatch("(width < 960px)");
+  const inlineInspector = useMediaMatch("(width >= 1280px)");
 
   const [agents, setAgents] = useState<ChatAgentOption[]>([]);
-  const [skills, setSkills] = useState<Skill[]>([]);
+  const [generalModels, setGeneralModels] = useState<SessionModelOption[]>([]);
+  const [draftModelId, setDraftModelId] = useState<number | undefined>(undefined);
   const [sessions, setSessions] = useState<AgentSession[]>([]);
   const [sessionTotal, setSessionTotal] = useState(0);
   const [sessionPage, setSessionPage] = useState(1);
@@ -115,6 +132,7 @@ export default function Sessions() {
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [renameTarget, setRenameTarget] = useState<AgentSession | null>(null);
   const [renameValue, setRenameValue] = useState("");
+  const [following, setFollowing] = useState(true);
 
   const streamStoreRef = useRef<RunStreamStore | null>(null);
   if (streamStoreRef.current === null) {
@@ -124,27 +142,36 @@ export default function Sessions() {
   const streamSnapshot = useRunStreamSnapshot(streamStore);
 
   const stopStreamRef = useRef<(() => void) | null>(null);
-  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const activeSessionIdRef = useRef<string | null>(null);
+  const historyRef = useRef<HTMLDivElement | null>(null);
+  const followingRef = useRef(true);
   const handledAgentParamRef = useRef<string | null>(null);
 
   usePageLocation({ title: selected?.title || "对话" });
 
+  // Unmount-only stream cleanup
   useEffect(() => {
     return () => {
       stopStreamRef.current?.();
+      stopStreamRef.current = null;
       streamStore.dispose();
     };
   }, [streamStore]);
 
-  // Load chat agents & visible skills once
+  // Load chat agents & general model options once
   useEffect(() => {
     const controller = new AbortController();
     listChatAgents(controller.signal)
       .then((rows) => setAgents(rows))
       .catch(() => undefined);
-    listSkills({ limit: 100 })
+    listGeneralModels(controller.signal)
       .then((rows) => {
-        if (!controller.signal.aborted) setSkills(rows);
+        if (controller.signal.aborted) return;
+        setGeneralModels(rows);
+        const firstSelectable = rows.find((item) => item.selectable);
+        if (firstSelectable) {
+          setDraftModelId((prev) => prev ?? firstSelectable.id);
+        }
       })
       .catch(() => undefined);
     return () => controller.abort();
@@ -179,6 +206,7 @@ export default function Sessions() {
         const created = await createSession({
           agent_id: agentId,
           title: agentId != null ? undefined : "新对话",
+          ...(agentId == null && draftModelId != null ? { model_id: draftModelId } : {}),
         });
         setArchived(false);
         setSessionPage(1);
@@ -191,7 +219,7 @@ export default function Sessions() {
         setCreating(false);
       }
     },
-    [creating, navigate, refreshList, searchText],
+    [creating, draftModelId, navigate, refreshList, searchText],
   );
 
   // Handle ?agent=<id> entry point from Agent Studio / Agent Cards
@@ -235,7 +263,6 @@ export default function Sessions() {
       stopStreamRef.current?.();
       streamStore.reset(runId);
 
-      // Hydrate any already-spawned subagents for this run
       void getRunChildren(runId)
         .then((children) => {
           for (const child of children) {
@@ -285,19 +312,28 @@ export default function Sessions() {
     [streamStore, loadSessionContext],
   );
 
-  // Load selected session when URL changes
+  // Load selected session when URL changes, without aborting a stream just created by handleSend
   useEffect(() => {
+    if (routeSessionId && activeSessionIdRef.current === routeSessionId) {
+      return;
+    }
     stopStreamRef.current?.();
     stopStreamRef.current = null;
     streamStore.reset(null);
+    activeSessionIdRef.current = routeSessionId ?? null;
     setError("");
+    followingRef.current = true;
+    setFollowing(true);
+
     if (!routeSessionId) {
       setSelected(null);
       setThread(null);
       setModels([]);
       setLatestRun(null);
+      setLoadingSession(false);
       return;
     }
+
     const controller = new AbortController();
     setLoadingSession(true);
     loadSessionContext(routeSessionId, controller.signal)
@@ -317,14 +353,46 @@ export default function Sessions() {
       });
     return () => {
       controller.abort();
-      stopStreamRef.current?.();
-      stopStreamRef.current = null;
     };
   }, [routeSessionId, loadSessionContext, attachStream, streamStore]);
 
   const activeRun = latestRun && !isTerminalRunState(latestRun.state) ? latestRun : null;
   const isWaitingHumanInterrupt =
     activeRun?.state === "interrupted" && activeRun.interrupt_kind !== "delegation";
+
+  const liveAnswer = useMemo(() => processAnswer(streamSnapshot.process), [streamSnapshot.process]);
+
+  const threadMessages = thread?.messages ?? [];
+  const visibleMessages = useMemo(() => {
+    if (!activeRun) return threadMessages;
+    return threadMessages.filter((msg, index) => {
+      if (msg.role !== "assistant") return true;
+      const detail = msg.id ? thread?.messageDetails?.[msg.id] : undefined;
+      if (detail?.run_id === activeRun.id) return false;
+      if (!detail && index === threadMessages.length - 1) return false;
+      return true;
+    });
+  }, [threadMessages, thread?.messageDetails, activeRun]);
+
+  const trackScroll = useCallback(() => {
+    const container = historyRef.current;
+    if (!container) return;
+    const nearEnd = isNearConversationEnd(container);
+    followingRef.current = nearEnd;
+    setFollowing(nearEnd);
+  }, []);
+
+  const followLatest = useCallback(() => {
+    followingRef.current = true;
+    setFollowing(true);
+    scrollToConversationEnd(historyRef.current);
+  }, []);
+
+  useEffect(() => {
+    if (followingRef.current) {
+      scrollToConversationEnd(historyRef.current);
+    }
+  }, [visibleMessages.length, liveAnswer, streamSnapshot.subagentOrder.length, activeRun?.id]);
 
   const handleSend = useCallback(async () => {
     const trimmed = inputValue.trim();
@@ -337,12 +405,22 @@ export default function Sessions() {
       let currentMessages = thread?.messages ?? [];
 
       if (!currentSession) {
-        currentSession = await createSession({ title: trimmed.slice(0, 40) });
+        currentSession = await createSession({
+          title: trimmed.slice(0, 40),
+          ...(draftModelId != null ? { model_id: draftModelId } : {}),
+        });
         currentVersion = currentSession.version;
         currentMessages = [];
+        activeSessionIdRef.current = currentSession.id;
         setSelected(currentSession);
+        setModels(generalModels);
         navigate(`/chat/${encodeURIComponent(currentSession.id)}`, { replace: true });
         void refreshList(1, false, searchText);
+        void listSessionModels(currentSession.id)
+          .then((rows) => {
+            if (activeSessionIdRef.current === currentSession?.id) setModels(rows);
+          })
+          .catch(() => undefined);
       }
 
       const artifactIds = attachments.map((item) => item.id);
@@ -377,12 +455,29 @@ export default function Sessions() {
       const stream = await openAgUiRun(payload);
       setInputValue("");
       setAttachments([]);
+      followingRef.current = true;
+      setFollowing(true);
       setThread((prev) => ({
         threadId: currentSession!.id,
         version: (prev?.version ?? currentVersion) + 1,
         messages: [...(prev?.messages ?? currentMessages), userMessage],
         approvalPolicy: prev?.approvalPolicy,
-        messageDetails: prev?.messageDetails ?? {},
+        messageDetails: {
+          ...(prev?.messageDetails ?? {}),
+          [userMessageId]: {
+            id: 0,
+            run_id: stream.runId,
+            create_time: new Date().toISOString(),
+            attachments: attachments.map((item) => ({
+              artifact_id: item.id,
+              filename: item.filename,
+              byte_size: item.byte_size,
+              available: true,
+              included_in_context: item.includedInContext,
+            })),
+            artifacts: [],
+          },
+        },
       }));
       setLatestRun({
         id: stream.runId,
@@ -396,7 +491,6 @@ export default function Sessions() {
       });
       attachStream(stream.runId, currentSession.id, stream);
       setMetricsTick((v) => v + 1);
-      window.setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }), 50);
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "发送消息失败");
       if (failure instanceof ApiError && failure.status === 409 && selected) {
@@ -411,6 +505,8 @@ export default function Sessions() {
     activeRun,
     selected,
     thread,
+    draftModelId,
+    generalModels,
     attachments,
     selectedSkillIds,
     requireMcpApproval,
@@ -491,19 +587,24 @@ export default function Sessions() {
 
   const handleModelChange = useCallback(
     async (modelId: number) => {
-      if (!selected || switchingModel) return;
+      if (!selected) {
+        setDraftModelId(modelId);
+        return;
+      }
+      if (switchingModel) return;
       setSwitchingModel(true);
       try {
         const updated = await updateSession(selected, { model_id: modelId });
         setSelected(updated);
         setSessions((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+        message.success("模型已切换，从下一条消息开始使用");
       } catch (failure) {
         setError(failure instanceof Error ? failure.message : "切换模型失败");
       } finally {
         setSwitchingModel(false);
       }
     },
-    [selected, switchingModel],
+    [selected, switchingModel, message],
   );
 
   const handleBranch = useCallback(
@@ -511,14 +612,14 @@ export default function Sessions() {
       if (!selected) return;
       try {
         const branched = await createSessionBranch(selected.id, runId, makeClientId());
-        void message.success("已创建分支对话");
+        message.success("已创建分支对话");
         navigate(`/chat/${encodeURIComponent(branched.id)}`);
         void refreshList(1, false, searchText);
       } catch (failure) {
         setError(failure instanceof Error ? failure.message : "创建分支失败");
       }
     },
-    [selected, navigate, refreshList, searchText],
+    [selected, message, navigate, refreshList, searchText],
   );
 
   const handleConfirmRename = useCallback(async () => {
@@ -539,16 +640,17 @@ export default function Sessions() {
         const updated = await updateSession(item, { archived: !item.archived });
         if (selected?.id === updated.id) setSelected(updated);
         void refreshList();
+        message.success(updated.archived ? "对话已归档" : "对话已恢复");
       } catch (failure) {
         setError(failure instanceof Error ? failure.message : "更新归档状态失败");
       }
     },
-    [selected, refreshList],
+    [selected, refreshList, message],
   );
 
   const handleDeleteSession = useCallback(
     (item: AgentSession) => {
-      Modal.confirm({
+      modal.confirm({
         title: "删除对话",
         content: `确认删除「${item.title}」？删除后不可恢复。`,
         okText: "删除",
@@ -557,16 +659,16 @@ export default function Sessions() {
         onOk: async () => {
           await deleteSession(item.id);
           if (selected?.id === item.id) {
+            activeSessionIdRef.current = null;
             navigate("/chat", { replace: true });
           }
           void refreshList();
+          message.success("对话已删除");
         },
       });
     },
-    [selected, navigate, refreshList],
+    [modal, message, selected, navigate, refreshList],
   );
-
-  const liveAnswer = useMemo(() => processAnswer(streamSnapshot.process), [streamSnapshot.process]);
 
   const railNode = (
     <ConversationRail
@@ -604,280 +706,404 @@ export default function Sessions() {
     />
   );
 
+  const inspectorNode = (
+    <RunInspector
+      run={latestRun}
+      loading={false}
+      process={activeRun ? streamSnapshot.process : undefined}
+      active={Boolean(activeRun)}
+      status={latestRun ? runStateLabel(latestRun.state, latestRun.interrupt_kind) : undefined}
+      onClose={inlineInspector ? () => setInspectorOpen(false) : undefined}
+    />
+  );
+
   const selectableAgents = useMemo(() => agents.filter((item) => item.enabled), [agents]);
+  const visibleModels = selected ? models : generalModels;
+  const activeModelId = selected ? (selected.model_id ?? undefined) : draftModelId;
+  const modelOptions = useMemo(
+    () =>
+      visibleModels.map((item) => ({
+        value: item.id,
+        label: `${item.display_name} (${item.provider_name})`,
+        searchText: `${item.display_name} ${item.provider_name}`,
+        disabled: !item.selectable,
+      })),
+    [visibleModels],
+  );
+
+  const assistantDisplayName = selected?.agent_name || "通用助手";
+  const showInlineInspector = Boolean(selected && inspectorOpen && inlineInspector);
 
   return (
-    <div className="sessions-shell">
-      {!compact && <aside className="sessions-rail">{railNode}</aside>}
+    <div className="workspace sessions-page">
+      <div className={`sessions-surface${showInlineInspector ? " sessions-surface-inspecting" : ""}`}>
+        {!compact && (
+          <aside className="sessions-rail" aria-label="对话列表">
+            {railNode}
+          </aside>
+        )}
+
+        <section className="sessions-main" aria-label="对话内容">
+          <header className="sessions-current-header">
+            <div className="sessions-current-title">
+              {compact && (
+                <Button
+                  type="text"
+                  icon={<Menu size={18} />}
+                  aria-label="打开对话列表"
+                  onClick={() => setRailOpen(true)}
+                />
+              )}
+              <strong title={selected?.title || "新对话"}>{selected?.title || "新对话"}</strong>
+              {selected ? (
+                selected.agent_id != null ? (
+                  <Tag icon={<Bot size={12} />}>{selected.agent_name || `Agent #${selected.agent_id}`}</Tag>
+                ) : (
+                  <Tag icon={<Sparkles size={12} />}>通用对话 · 多 Agent 协作</Tag>
+                )
+              ) : (
+                <Tag icon={<Sparkles size={12} />}>通用对话</Tag>
+              )}
+              {selected?.archived && <Tag color="default">已归档</Tag>}
+            </div>
+
+            <div className="sessions-current-actions">
+              {modelOptions.length > 0 && (
+                <ModelSelector
+                  className="sessions-model-select"
+                  size="small"
+                  value={activeModelId}
+                  loading={switchingModel}
+                  disabled={Boolean(activeRun) || Boolean(selected?.archived)}
+                  placeholder="选择模型"
+                  options={modelOptions}
+                  onChange={(val) => void handleModelChange(val)}
+                />
+              )}
+              {selected && (
+                <Tooltip title="查看此对话的执行历史">
+                  <Link
+                    className="sessions-history-link"
+                    to={sessionHistoryHref(selected.id, selected.archived)}
+                    aria-label="查看执行历史"
+                  >
+                    <History size={16} />
+                  </Link>
+                </Tooltip>
+              )}
+              {selected && (
+                <Tooltip title={inspectorOpen ? "收起本轮执行详情" : "展开本轮执行详情"}>
+                  <Button
+                    type="text"
+                    className="sessions-inspector-toggle"
+                    aria-expanded={inspectorOpen}
+                    icon={<PanelRight size={17} />}
+                    aria-label="切换本轮执行详情"
+                    onClick={() => setInspectorOpen((prev) => !prev)}
+                  />
+                </Tooltip>
+              )}
+            </div>
+          </header>
+
+          {selected && (
+            <SessionMetrics sessionId={selected.id} refreshKey={metricsTick} active={Boolean(activeRun)} />
+          )}
+
+          {selected && selected.agent_id != null && (
+            <div className="sessions-policy-bar">
+              <SessionApprovalPolicy sessionId={selected.id} revision={`${selected.version}:${metricsTick}`} />
+            </div>
+          )}
+
+          {error && (
+            <div className="sessions-banner">
+              <Alert type="error" showIcon closable message={error} onClose={() => setError("")} />
+            </div>
+          )}
+
+          {streamSnapshot.connectionFallback && activeRun && (
+            <div className="sessions-banner">
+              <Alert type="warning" showIcon message="实时事件流暂时中断，正在自动重连并同步最新状态…" />
+            </div>
+          )}
+
+          <div
+            className="sessions-history"
+            ref={historyRef}
+            onScroll={trackScroll}
+            aria-label="消息记录"
+          >
+            {loadingSession ? (
+              <div className="sessions-messages">
+                <Skeleton active paragraph={{ rows: 6 }} />
+              </div>
+            ) : !selected ? (
+              <div className="sessions-empty-stage">
+                <Empty
+                  image={Empty.PRESENTED_IMAGE_SIMPLE}
+                  description="直接输入问题即可开启通用对话（自动按需委派专职 Agent 或临时子代理），或选择一位专职 Agent 开始对话"
+                />
+                {selectableAgents.length > 0 && (
+                  <div className="sessions-empty-agents">
+                    {selectableAgents.slice(0, 6).map((agent) => (
+                      <Button
+                        key={agent.id}
+                        icon={<Bot size={14} />}
+                        disabled={!agent.selectable || creating}
+                        onClick={() => void handleCreateSession(agent.id)}
+                      >
+                        {agent.name}
+                      </Button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : visibleMessages.length === 0 && !activeRun ? (
+              <div className="sessions-empty-stage">
+                <Empty
+                  image={Empty.PRESENTED_IMAGE_SIMPLE}
+                  description="暂无消息，在下方输入框发送第一条消息开始对话"
+                />
+              </div>
+            ) : (
+              <div className="sessions-messages">
+                {visibleMessages.map((msg) => {
+                  const detail = msg.id ? thread?.messageDetails?.[msg.id] : undefined;
+                  const text = messageText(msg);
+                  const subagents = detail?.subagents ?? [];
+                  const isAssistant = msg.role === "assistant";
+                  const runId = detail?.run_id;
+                  const timeLabel = formatMessageTime(detail?.create_time);
+                  const displayBody = text || detail?.partial_content || "";
+
+                  if (!isAssistant) {
+                    return (
+                      <article
+                        key={msg.id}
+                        data-message-id={msg.id}
+                        className="session-message session-message-user"
+                      >
+                        <div className="session-message-main">
+                          <div className="session-message-meta">
+                            {timeLabel && <time dateTime={detail?.create_time}>{timeLabel}</time>}
+                            <strong>我</strong>
+                          </div>
+                          {text && <div className="session-message-content">{text}</div>}
+                          {detail?.attachments && detail.attachments.length > 0 && (
+                            <MessageFiles files={detail.attachments} />
+                          )}
+                          {text && <MessageActions text={text} />}
+                        </div>
+                        <div className="session-message-avatar" aria-hidden="true">
+                          <UserRound size={16} />
+                        </div>
+                      </article>
+                    );
+                  }
+
+                  return (
+                    <article
+                      key={msg.id}
+                      data-message-id={msg.id}
+                      className="session-message session-message-assistant"
+                    >
+                      <div className="session-message-avatar" aria-hidden="true">
+                        {selected.agent_id != null ? <Bot size={16} /> : <Sparkles size={16} />}
+                      </div>
+                      <div className="session-message-main">
+                        <div className="session-message-meta">
+                          <strong>{assistantDisplayName}</strong>
+                          {detail?.model_name && (
+                            <span className="session-message-model" title={detail.model_name}>
+                              {detail.model_name}
+                            </span>
+                          )}
+                          {timeLabel && <time dateTime={detail?.create_time}>{timeLabel}</time>}
+                        </div>
+                        {runId && (
+                          <HistoricalRunActivity
+                            runId={runId}
+                            taskList={detail?.task_list ?? undefined}
+                            runState={detail?.run_state ?? undefined}
+                          />
+                        )}
+                        {subagents.length > 0 && (
+                          <div className="sessions-subagent-group" aria-label="委派子代理协作记录">
+                            {subagents.map((sub) => (
+                              <SubagentCard key={sub.id} summary={sub} />
+                            ))}
+                          </div>
+                        )}
+                        {displayBody && (
+                          <div className="session-message-content">
+                            <MessageContent text={displayBody} runId={runId} />
+                          </div>
+                        )}
+                        {detail?.failure_code && (
+                          <Alert
+                            type="warning"
+                            showIcon
+                            style={{ marginTop: 8 }}
+                            message={runFailureMessage(detail.failure_code)}
+                          />
+                        )}
+                        {detail?.artifacts && detail.artifacts.length > 0 && (
+                          <MessageFiles files={detail.artifacts} generated />
+                        )}
+                        {runId && (
+                          <div className="session-message-footer">
+                            <RunMetrics metrics={detail?.metrics} runId={runId} />
+                            {displayBody && (
+                              <MessageActions
+                                text={displayBody}
+                                onBranch={
+                                  detail?.run_state === "completed" && !selected.archived
+                                    ? () => void handleBranch(runId)
+                                    : undefined
+                                }
+                              />
+                            )}
+                            <Link className="session-trace-link" to={runHref(runId)}>
+                              追踪
+                            </Link>
+                          </div>
+                        )}
+                      </div>
+                    </article>
+                  );
+                })}
+
+                {activeRun && (
+                  <article className="session-message session-message-assistant is-streaming">
+                    <div className="session-message-avatar" aria-hidden="true">
+                      {selected?.agent_id != null ? <Bot size={16} /> : <Sparkles size={16} />}
+                    </div>
+                    <div className="session-message-main">
+                      <div className="session-message-meta">
+                        <strong>{assistantDisplayName}</strong>
+                        <Tag color="processing">{runStateLabel(activeRun.state, activeRun.interrupt_kind)}</Tag>
+                      </div>
+                      <RunActivity state={streamSnapshot.process} active defaultExpanded />
+                      {streamSnapshot.subagentOrder.length > 0 && (
+                        <div className="sessions-subagent-group" aria-label="实时子代理协作">
+                          {streamSnapshot.subagentOrder.map((childId) => {
+                            const liveChild = streamSnapshot.subagents[childId];
+                            if (!liveChild) return null;
+                            return (
+                              <SubagentCard
+                                key={childId}
+                                live={liveChild}
+                                onRefreshParent={() => {
+                                  if (selected) void loadSessionContext(selected.id);
+                                }}
+                              />
+                            );
+                          })}
+                        </div>
+                      )}
+                      {isWaitingHumanInterrupt && (
+                        <RunInterruptPanel
+                          runId={activeRun.id}
+                          onResume={handleResumeMainInterrupt}
+                          onRefreshRun={() => {
+                            if (selected) void loadSessionContext(selected.id);
+                          }}
+                        />
+                      )}
+                      {liveAnswer && (
+                        <div className="session-message-content">
+                          <MessageContent text={liveAnswer} streaming runId={activeRun.id} />
+                        </div>
+                      )}
+                      <RunToolResults
+                        key={`${activeRun.id}:${streamSnapshot.resourceTick}`}
+                        runId={activeRun.id}
+                        active
+                        allArtifacts
+                      />
+                      <div className="session-message-footer">
+                        <RunMetrics run={activeRun} active />
+                      </div>
+                    </div>
+                  </article>
+                )}
+              </div>
+            )}
+          </div>
+
+          {!following && selected && (
+            <div className="sessions-jump">
+              <Button size="small" icon={<ArrowDown size={14} />} onClick={followLatest}>
+                回到最新消息
+              </Button>
+            </div>
+          )}
+
+          <ChatComposer
+            value={inputValue}
+            disabled={Boolean(selected?.archived)}
+            sending={sending}
+            running={Boolean(activeRun)}
+            cancelling={cancelling}
+            uploading={uploading}
+            attachments={attachments}
+            selectedSkillIds={selectedSkillIds}
+            requireMcpApproval={requireMcpApproval}
+            showMcpApprovalOption={selected?.agent_id != null}
+            placeholder={
+              selected?.archived
+                ? "当前对话已归档，请取消归档后再发送消息"
+                : selected
+                  ? "输入消息，Enter 发送，Shift + Enter 换行…"
+                  : "直接输入消息开启新对话（支持多 Agent 自动协作）…"
+            }
+            onChange={setInputValue}
+            onSend={() => void handleSend()}
+            onCancel={() => void handleCancel()}
+            onUploadFile={(file) => void handleUploadFile(file)}
+            onRemoveAttachment={(id) => setAttachments((prev) => prev.filter((item) => item.id !== id))}
+            onToggleAttachmentContext={(id, checked) =>
+              setAttachments((prev) =>
+                prev.map((item) => (item.id === id ? { ...item, includedInContext: checked } : item)),
+              )
+            }
+            onSelectedSkillsChange={setSelectedSkillIds}
+            onRequireMcpApprovalChange={setRequireMcpApproval}
+          />
+        </section>
+
+        {showInlineInspector && (
+          <aside className="sessions-inspector" aria-label="本轮执行">
+            {inspectorNode}
+          </aside>
+        )}
+      </div>
+
       {compact && (
-        <Drawer title="对话列表" placement="left" open={railOpen} onClose={() => setRailOpen(false)} width={300}>
+        <Drawer
+          className="sessions-rail-drawer"
+          title="对话列表"
+          placement="left"
+          open={railOpen}
+          onClose={() => setRailOpen(false)}
+          width="min(300px, 85vw)"
+        >
           {railNode}
         </Drawer>
       )}
 
-      <main className="sessions-main">
-        <header className="sessions-current-header">
-          {compact && (
-            <Button type="text" icon={<Menu size={18} />} aria-label="打开对话列表" onClick={() => setRailOpen(true)} />
-          )}
-          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
-            <strong title={selected?.title || "新对话"}>{selected?.title || "统一对话"}</strong>
-            {selected && (
-              selected.agent_id != null ? (
-                <Tag icon={<Bot size={12} />}>{selected.agent_name || `Agent #${selected.agent_id}`}</Tag>
-              ) : (
-                <Tag icon={<Sparkles size={12} />}>通用对话 · 支持多 Agent 委派</Tag>
-              )
-            )}
-            {selected?.archived && <Tag color="default">已归档</Tag>}
-          </div>
-          <Space size={8} wrap>
-            {selected && models.length > 0 && (
-              <Select
-                size="small"
-                value={selected.model_id ?? undefined}
-                loading={switchingModel}
-                disabled={Boolean(activeRun) || selected.archived}
-                style={{ minWidth: 180 }}
-                placeholder="选择模型"
-                options={models.map((item) => ({
-                  value: item.id,
-                  label: `${item.display_name} (${item.provider_name})`,
-                  disabled: !item.selectable,
-                }))}
-                onChange={(val) => void handleModelChange(val)}
-              />
-            )}
-            {selected && (
-              <Tooltip title="查看此对话的执行历史">
-                <Link
-                  className="sessions-history-link"
-                  to={sessionHistoryHref(selected.id, selected.archived)}
-                  aria-label="查看执行历史"
-                >
-                  <History size={16} />
-                </Link>
-              </Tooltip>
-            )}
-            {selected && (
-              <Tooltip title="展开本轮执行详情">
-                <Button
-                  type="text"
-                  icon={<PanelRight size={17} />}
-                  aria-label="展开本轮执行详情"
-                  onClick={() => setInspectorOpen(true)}
-                />
-              </Tooltip>
-            )}
-          </Space>
-        </header>
-
-        {selected && (
-          <div style={{ paddingInline: 16 }}>
-            <SessionMetrics sessionId={selected.id} refreshKey={metricsTick} active={Boolean(activeRun)} />
-            {selected.agent_id != null && (
-              <SessionApprovalPolicy sessionId={selected.id} revision={`${selected.version}:${metricsTick}`} />
-            )}
-          </div>
-        )}
-
-        {error && (
-          <div style={{ padding: "8px 16px 0" }}>
-            <Alert type="error" showIcon closable message={error} onClose={() => setError("")} />
-          </div>
-        )}
-
-        {streamSnapshot.connectionFallback && activeRun && (
-          <div style={{ padding: "8px 16px 0" }}>
-            <Alert type="warning" showIcon message="实时事件流暂时中断，正在自动重连并同步最新状态…" />
-          </div>
-        )}
-
-        <div className="sessions-history" aria-label="消息记录">
-          {loadingSession ? (
-            <Skeleton active paragraph={{ rows: 6 }} />
-          ) : !selected ? (
-            <div style={{ paddingBlock: 48, textAlign: "center" }}>
-              <Empty
-                image={Empty.PRESENTED_IMAGE_SIMPLE}
-                description="直接输入问题即可开启通用对话（自动按需委派专职 Agent 或临时子代理），或选择一位专职 Agent 开始对话"
-              />
-              {selectableAgents.length > 0 && (
-                <Space wrap style={{ marginTop: 16, justifyContent: "center" }}>
-                  {selectableAgents.slice(0, 6).map((agent) => (
-                    <Button
-                      key={agent.id}
-                      icon={<Bot size={14} />}
-                      disabled={!agent.selectable || creating}
-                      onClick={() => void handleCreateSession(agent.id)}
-                    >
-                      {agent.name}
-                    </Button>
-                  ))}
-                </Space>
-              )}
-            </div>
-          ) : (
-            <>
-              {(thread?.messages ?? []).map((msg) => {
-                const detail = msg.id ? thread?.messageDetails?.[msg.id] : undefined;
-                const text = messageText(msg);
-                const subagents = detail?.subagents ?? [];
-                const isAssistant = msg.role === "assistant";
-                const runId = detail?.run_id;
-                return (
-                  <article
-                    key={msg.id}
-                    data-message-id={msg.id}
-                    className={isAssistant ? "session-message is-assistant" : "session-message is-user"}
-                  >
-                    <div className="session-message-main">
-                      {isAssistant && runId && (
-                        <HistoricalRunActivity
-                          runId={runId}
-                          taskList={detail?.task_list ?? undefined}
-                          runState={detail?.run_state ?? undefined}
-                        />
-                      )}
-                      {isAssistant && subagents.length > 0 && (
-                        <div className="sessions-subagent-group" aria-label="委派子代理协作记录">
-                          {subagents.map((sub) => (
-                            <SubagentCard key={sub.id} summary={sub} />
-                          ))}
-                        </div>
-                      )}
-                      {text ? (
-                        <MessageContent text={text} runId={runId} />
-                      ) : detail?.partial_content ? (
-                        <MessageContent text={detail.partial_content} runId={runId} />
-                      ) : null}
-                      {detail?.failure_code && (
-                        <Alert
-                          type="warning"
-                          showIcon
-                          style={{ marginTop: 8 }}
-                          message={runFailureMessage(detail.failure_code)}
-                        />
-                      )}
-                      {isAssistant && runId && (
-                        <RunToolResults runId={runId} active={false} allArtifacts />
-                      )}
-                      {isAssistant && runId && (
-                        <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 6, flexWrap: "wrap" }}>
-                          <RunMetrics metrics={detail?.metrics} runId={runId} />
-                          <Link className="session-trace-link" to={runHref(runId)}>
-                            追踪
-                          </Link>
-                          {detail?.run_state === "completed" && !selected.archived && (
-                            <Button
-                              type="link"
-                              size="small"
-                              icon={<GitBranch size={13} />}
-                              onClick={() => void handleBranch(runId)}
-                            >
-                              从此分支
-                            </Button>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  </article>
-                );
-              })}
-
-              {activeRun && (
-                <article className="session-message is-assistant is-streaming">
-                  <div className="session-message-main">
-                    <RunActivity state={streamSnapshot.process} active defaultExpanded />
-                    {streamSnapshot.subagentOrder.length > 0 && (
-                      <div className="sessions-subagent-group" aria-label="实时子代理协作">
-                        {streamSnapshot.subagentOrder.map((childId) => {
-                          const liveChild = streamSnapshot.subagents[childId];
-                          if (!liveChild) return null;
-                          return (
-                            <SubagentCard
-                              key={childId}
-                              live={liveChild}
-                              onRefreshParent={() => {
-                                if (selected) void loadSessionContext(selected.id);
-                              }}
-                            />
-                          );
-                        })}
-                      </div>
-                    )}
-                    {isWaitingHumanInterrupt && (
-                      <RunInterruptPanel
-                        runId={activeRun.id}
-                        onResume={handleResumeMainInterrupt}
-                        onRefreshRun={() => {
-                          if (selected) void loadSessionContext(selected.id);
-                        }}
-                      />
-                    )}
-                    {liveAnswer && <MessageContent text={liveAnswer} streaming runId={activeRun.id} />}
-                    <RunToolResults
-                      key={`${activeRun.id}:${streamSnapshot.resourceTick}`}
-                      runId={activeRun.id}
-                      active
-                      allArtifacts
-                    />
-                  </div>
-                </article>
-              )}
-              <div ref={bottomRef} />
-            </>
-          )}
-        </div>
-
-        <ChatComposer
-          value={inputValue}
-          disabled={Boolean(selected?.archived)}
-          sending={sending}
-          running={Boolean(activeRun)}
-          cancelling={cancelling}
-          uploading={uploading}
-          attachments={attachments}
-          skills={skills}
-          selectedSkillIds={selectedSkillIds}
-          requireMcpApproval={requireMcpApproval}
-          showMcpApprovalOption={selected?.agent_id != null}
-          placeholder={
-            selected?.archived
-              ? "当前对话已归档，请取消归档后再发送消息"
-              : selected
-                ? "输入消息，Enter 发送，Shift + Enter 换行…"
-                : "直接输入消息开启新对话（支持多 Agent 自动协作）…"
-          }
-          onChange={setInputValue}
-          onSend={() => void handleSend()}
-          onCancel={() => void handleCancel()}
-          onUploadFile={(file) => void handleUploadFile(file)}
-          onRemoveAttachment={(id) => setAttachments((prev) => prev.filter((item) => item.id !== id))}
-          onToggleAttachmentContext={(id, checked) =>
-            setAttachments((prev) =>
-              prev.map((item) => (item.id === id ? { ...item, includedInContext: checked } : item)),
-            )
-          }
-          onSelectedSkillsChange={setSelectedSkillIds}
-          onRequireMcpApprovalChange={setRequireMcpApproval}
-        />
-      </main>
-
-      <Drawer
-        title="本轮执行详情"
-        open={inspectorOpen}
-        onClose={() => setInspectorOpen(false)}
-        width="min(100vw, 440px)"
-      >
-        <RunInspector
-          run={latestRun}
-          loading={false}
-          process={activeRun ? streamSnapshot.process : undefined}
-          active={Boolean(activeRun)}
-          status={latestRun ? runStateLabel(latestRun.state, latestRun.interrupt_kind) : undefined}
-        />
-      </Drawer>
+      {!inlineInspector && (
+        <Drawer
+          className="sessions-inspector-drawer"
+          title="本轮执行详情"
+          open={Boolean(selected && inspectorOpen)}
+          onClose={() => setInspectorOpen(false)}
+          width="min(100vw, 420px)"
+        >
+          {inspectorNode}
+        </Drawer>
+      )}
 
       <Modal
         title="重命名对话"

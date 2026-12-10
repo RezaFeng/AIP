@@ -7,6 +7,7 @@ import { processAnswer } from "@/lib/ag-ui";
 import { elapsedLabel } from "@/lib/chat-format";
 import { isTerminalRunState, runFailureMessage, runStateLabel, runStateTone } from "@/lib/run-labels";
 import { MessageContent } from "@/components/MessageContent";
+import MessageFiles from "@/components/MessageFiles";
 import RunActivity from "@/components/RunActivity";
 import RunInterruptPanel from "@/components/RunInterruptPanel";
 import RunToolResults from "@/components/RunToolResults";
@@ -71,14 +72,16 @@ const SubagentCard = memo(function SubagentCard({ live, summary, onRefreshParent
           {failureCode && (
             <div className="run-inspector-error">{runFailureMessage(failureCode)}</div>
           )}
-          {runId && (
+          {live && runId ? (
             <RunToolResults
-              key={`${runId}:${live?.resourceTick ?? 0}`}
+              key={`${runId}:${live.resourceTick}`}
               runId={runId}
               active={active}
               allArtifacts
             />
-          )}
+          ) : summary?.artifacts?.length ? (
+            <MessageFiles files={summary.artifacts} generated />
+          ) : null}
           {runId && (
             <Link className="session-trace-link" to={runHref(runId)}>
               查看子代理执行追踪
