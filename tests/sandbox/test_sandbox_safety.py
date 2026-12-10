@@ -60,7 +60,7 @@ def test_cleanup_preserves_referenced_versions_and_previews_without_mutation(mon
         **{f"y-point-script-sandbox-pinned:{identifier[7:]}": identifier for identifier in (CURRENT, OLD, UNUSED)},
     }
 
-    def execute(command, *, capture=False, root=None):
+    def execute(command, *, capture=False, root=None, env=None):
         """在真实预检逻辑外模拟 Docker 命令，不访问现有镜像。"""
         calls.append(command)
         if command[:3] == ["docker", "image", "inspect"]:
@@ -560,7 +560,7 @@ def test_deployment_retains_image_before_replacing_tag(
         },
     }
 
-    def docker_command(command, *, capture=False, root=None):
+    def docker_command(command, *, capture=False, root=None, env=None):
         """模拟 Docker 标签移动，检查删除旧标签前已有独立引用。"""
         commands.append(command)
         if command[:3] == ["docker", "image", "inspect"]:
@@ -613,7 +613,7 @@ def test_prune_preserves_actual_current_image_and_unmanaged_tags(deploy_all, tmp
         alias: current,
     }
 
-    def docker_command(command, *, capture=False, root=None):
+    def docker_command(command, *, capture=False, root=None, env=None):
         """模拟含当前镜像别名及非受管标签的列表，并记录删除边界。"""
         calls.append(command)
         assert root == tmp_path
@@ -635,7 +635,7 @@ def test_prune_checks_all_candidates_before_removal(deploy_all, monkeypatch: pyt
     second = "y-point-script-sandbox-pinned:" + "c" * 64
     calls = []
 
-    def docker_command(command, *, capture=False, root=None):
+    def docker_command(command, *, capture=False, root=None, env=None):
         """在当前镜像、枚举或第二个历史镜像的检查阶段注入故障。"""
         calls.append(command)
         if command[:3] == ["docker", "image", "ls"]:
@@ -666,7 +666,7 @@ def test_prune_stops_on_docker_removal_failure(deploy_all, monkeypatch: pytest.M
     tags = ["y-point-script-sandbox-pinned:" + character * 64 for character in "bc"]
     calls = []
 
-    def docker_command(command, *, capture=False, root=None):
+    def docker_command(command, *, capture=False, root=None, env=None):
         """模拟无当前保留标签的历史列表与首个删除冲突。"""
         calls.append(command)
         if command[:3] == ["docker", "image", "ls"]:
@@ -685,7 +685,7 @@ def test_prune_stops_on_docker_removal_failure(deploy_all, monkeypatch: pytest.M
 def test_retention_does_not_ignore_docker_access_failure(deploy_all, monkeypatch: pytest.MonkeyPatch) -> None:
     """允许首次缺少镜像时，也不能把 Docker 权限错误当成镜像不存在。"""
 
-    def denied_command(command, *, capture=False, root=None):
+    def denied_command(command, *, capture=False, root=None, env=None):
         """模拟 Docker daemon 权限错误。"""
         raise subprocess.CalledProcessError(1, command, stderr="permission denied")
 
@@ -757,7 +757,7 @@ def test_repeated_default_deployments_do_not_accumulate_unused_pinned_images(dep
         },
     }
 
-    def execute(command, *, capture=False, root=None):
+    def execute(command, *, capture=False, root=None, env=None):
         """模拟四次部署标签移动与真正的逐标签回收。"""
         if command[:3] == ["docker", "image", "inspect"]:
             return references[command[3]]

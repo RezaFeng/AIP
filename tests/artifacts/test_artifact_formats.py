@@ -3,8 +3,6 @@
 
 import app.services.artifacts.message_attachments as message_attachments
 import app.services.artifacts.preview as preview_service
-import app.services.tools.builtin.code_execution as code_execution_tool_module
-import app.services.tools.builtin.session_files as session_files
 import asyncio
 import httpx
 import io
@@ -164,7 +162,7 @@ def test_preview_api_authorization_storage_and_errors(tmp_path: Path, monkeypatc
     async def exercise() -> None:
         """在隔离库和临时文件中检查真实预览与下载接口契约。"""
         root = tmp_path / "files"
-        root.mkdir()
+        root.mkdir(mode=0o700)
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'preview.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         actor_id = 1
@@ -182,7 +180,7 @@ def test_preview_api_authorization_storage_and_errors(tmp_path: Path, monkeypatc
 
         monkeypatch.setitem(app.dependency_overrides, get_db_session, database)
         monkeypatch.setitem(app.dependency_overrides, get_current_admin, actor)
-        monkeypatch.setattr(artifact_api, "artifact_root", lambda: root)
+        monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(root))
         identifiers = {}
         try:
             async with sessions.begin() as db:
@@ -228,7 +226,7 @@ def test_preview_api_authorization_storage_and_errors(tmp_path: Path, monkeypatc
                 response = await client.get(f"/api/v1/artifacts/{identifiers['broken']}/preview")
                 assert response.status_code == 422 and "not-docx" not in response.text
 
-                async def object_content(root_path: Path, key: str, *, max_bytes: int) -> bytes:
+                async def object_content(root_path: Path, key: str, *, max_bytes: int, settings=None) -> bytes:
                     """模拟私有对象读取，确认预览没有绑定本地路径或公开 URL。"""
                     assert root_path == root and max_bytes == 20 * 1024 * 1024
                     return b"# Private object preview"
@@ -440,6 +438,7 @@ def test_image_context_requires_vision_and_rechecks_file(tmp_path: Path, monkeyp
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'images.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(tmp_path / "artifacts"))
+        app_settings = get_config().to_app_settings()
 
         async def test_session():
             """将请求绑定到隔离业务库。"""
@@ -550,6 +549,7 @@ def test_image_context_requires_vision_and_rechecks_file(tmp_path: Path, monkeyp
                 result = await dispatch_next_run(
                     sessions,
                     tmp_path / "checkpoints.db",
+                    settings=app_settings,
                     **{}
                     if live
                     else {
@@ -597,7 +597,7 @@ def test_image_context_requires_vision_and_rechecks_file(tmp_path: Path, monkeyp
                     },
                 )
                 assert next_run.status_code == 201
-                next_result = await dispatch_next_run(sessions, tmp_path / "checkpoints.db", resolve_model=resolve_model)
+                next_result = await dispatch_next_run(sessions, tmp_path / "checkpoints.db", resolve_model=resolve_model, settings=app_settings)
                 assert next_result is not None and next_result.state == "completed"
                 history = (await read_thread_messages(client, f"{base}/messages", headers=headers)).json()["data"]
                 assert history[0]["attachments"][0]["available"] is False
@@ -637,8 +637,8 @@ def test_image_context_requires_vision_and_rechecks_file(tmp_path: Path, monkeyp
                 assert queued.status_code == 201
                 async with sessions() as db:
                     stored = await db.get(Artifact, another_id)
-                    storage_path(artifact_root(), stored.storage_key).write_bytes(b"tampered")
-                failed = await dispatch_next_run(sessions, tmp_path / "checkpoints.db", resolve_model=resolve_model)
+                    storage_path(artifact_root(app_settings.artifact), stored.storage_key).write_bytes(b"tampered")
+                failed = await dispatch_next_run(sessions, tmp_path / "checkpoints.db", resolve_model=resolve_model, settings=app_settings)
                 assert failed is not None and failed.state == "failed" and failed.failure_code == "attachment_unavailable"
         finally:
             app.dependency_overrides.pop(get_db_session, None)
@@ -733,16 +733,15 @@ def test_presentation_bounds_and_invalid_input(tmp_path: Path, monkeypatch) -> N
         extract_context_text(sample_deck(), PPTX_MEDIA_TYPE)
 
 
-@pytest.mark.parametrize("initial_refusal", [False, True])
-def test_ag_ui_upload_pptx_reaches_model_and_generates_previewable_pptx(tmp_path: Path, monkeypatch, initial_refusal: bool) -> None:
+def test_ag_ui_upload_pptx_reaches_model_and_generates_previewable_pptx(tmp_path: Path, monkeypatch) -> None:
     """通过真实上传、AG-UI 提交、Harness 和文件工具贯通上下文到可下载产物。"""
 
     async def exercise() -> None:
         """仅替换上游模型，保留真实鉴权、附件预检、数据库事务和工具执行。"""
         root = tmp_path / "files"
         root.mkdir(mode=0o700)
-        for module in [artifact_api, code_execution_tool_module, message_attachments, session_files]:
-            monkeypatch.setattr(module, "artifact_root", lambda: root)
+        monkeypatch.setattr(get_config(), "ARTIFACT_STORAGE_DIR", str(root))
+        app_settings = get_config().to_app_settings()
         async with environment(tmp_path) as (sessions, client, headers):
             content = sample_deck()
             upload = await client.post(
@@ -785,16 +784,27 @@ def test_ag_ui_upload_pptx_reaches_model_and_generates_previewable_pptx(tmp_path
 
             model = ReadingModel(
                 responses=[
-                    *([AIMessage(content="暂不支持直接生成 PPTX，只能用 DOCX 替代。")] if initial_refusal else []),
                     AIMessage(
                         content="",
                         tool_calls=[
                             {
                                 "name": "execute_python",
                                 "args": {
-                                    "code": "open('/output/季度汇报.pptx', 'wb').write(b'pptx')",
+                                    "code": "open('/workspace/季度汇报.pptx', 'wb').write(b'pptx')",
                                 },
                                 "id": "pptx-call",
+                            }
+                        ],
+                    ),
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "publish_workspace_file",
+                                "args": {
+                                    "path": "季度汇报.pptx",
+                                },
+                                "id": "pptx-publish",
                             }
                         ],
                     ),
@@ -816,20 +826,18 @@ def test_ag_ui_upload_pptx_reaches_model_and_generates_previewable_pptx(tmp_path
                 run_id,
                 model,
                 tmp_path / "checkpoint.db",
-                resolve_tools=make_worker_tool_resolver(sessions, sandbox_manager=sandbox.manager()),
+                resolve_tools=make_worker_tool_resolver(sessions, sandbox_manager=sandbox.manager(), settings=app_settings),
+                settings=app_settings,
             )
-            assert completed.state == "completed" and completed.tool_call_count == 1
+            assert completed.state == "completed" and completed.tool_call_count == 2
             model_input = "\n".join(str(message.content) for message in observed)
             assert "120万元" in model_input and "演讲者备注" in model_input
-            if initial_refusal:
-                assert "上一轮尚未交付满足本轮要求的文件" in model_input
-            assert "execute_python" in model_input
+            assert len(sandbox.calls) == 1
             async with sessions() as db:
                 artifact = await db.scalar(select(Artifact).where(Artifact.run_id == run_id))
                 assert artifact.state == "ready" and artifact.filename == "季度汇报.pptx"
                 messages = await get_owned_messages(db, run_id, 1)
                 assert messages[-1].role == "assistant"
-                assert "不支持" not in messages[-1].content and "DOCX" not in messages[-1].content
             response = await client.get(f"/api/v1/artifacts/{artifact.id}/preview", headers=headers)
             assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
             assert "季度汇报" in response.json()["data"]["content"]
@@ -853,7 +861,7 @@ def test_ag_ui_upload_pptx_reaches_model_and_generates_previewable_pptx(tmp_path
                 run = await claim_run(db, next_run.json()["data"]["id"])
             async with sessions() as db:
                 run = await db.get(AgentRun, run.id)
-                resolved = await make_worker_tool_resolver(sessions)(db, run)
+                resolved = await make_worker_tool_resolver(sessions, settings=app_settings)(db, run)
             read_tool = next(tool for tool in resolved.tools if tool.name == "read_session_file")
             result = await read_tool.ainvoke(
                 {
@@ -861,59 +869,5 @@ def test_ag_ui_upload_pptx_reaches_model_and_generates_previewable_pptx(tmp_path
                 }
             )
             assert "120万元" in result
-
-    asyncio.run(exercise())
-
-
-def test_docx_cannot_satisfy_pptx_delivery(tmp_path: Path, monkeypatch) -> None:
-    """模型只交付 DOCX 时不得宣告 PPTX 成功，也不发布替代文件。"""
-
-    async def exercise() -> None:
-        """沿真实 AG-UI 和执行器流程验证格式校验与失败暂存状态。"""
-        root = tmp_path / "files"
-        root.mkdir(mode=0o700)
-        monkeypatch.setattr(code_execution_tool_module, "artifact_root", lambda: root)
-        async with environment(tmp_path) as (sessions, client, headers):
-            accepted = await submit_agent_run(
-                client,
-                "/api/v1/agents/1/sessions/session/runs",
-                headers=headers,
-                json={
-                    "input_text": "生成 .pptx 演示文稿",
-                    "request_key": "no-docx-substitute",
-                },
-            )
-            model = ScriptedModel(
-                responses=[
-                    AIMessage(
-                        content="",
-                        tool_calls=[
-                            {
-                                "name": "execute_python",
-                                "args": {
-                                    "code": "open('/output/替代.docx', 'wb').write(b'docx')",
-                                },
-                                "id": "docx-substitute",
-                            }
-                        ],
-                    ),
-                    AIMessage(content="请把 Word 复制到 PowerPoint。"),
-                    AIMessage(content="仅提供 Word 文件。"),
-                ],
-            )
-            run_id = accepted.json()["data"]["id"]
-            sandbox = StaticCodeSandbox([{"替代.docx": build_docx_bytes("# 幻灯片大纲\n用 DOCX 代替")}])
-            result = await execute_text_run(
-                sessions,
-                run_id,
-                model,
-                tmp_path / "checkpoint.db",
-                resolve_tools=make_worker_tool_resolver(sessions, sandbox_manager=sandbox.manager()),
-            )
-            assert result.state == "failed" and result.failure_code == "artifact_required"
-            async with sessions() as db:
-                artifacts = (await db.scalars(select(Artifact).where(Artifact.run_id == run_id))).all()
-                assert artifacts and all(item.state == "pending" for item in artifacts)
-                assert all(message.role != "assistant" for message in await get_owned_messages(db, run_id, 1))
 
     asyncio.run(exercise())

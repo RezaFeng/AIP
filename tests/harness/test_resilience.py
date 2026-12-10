@@ -27,6 +27,7 @@ from app.services.tools.builtin.code_execution import code_execution_tool
 from app.services.tools.builtin.session_files import publish_workspace_file_tool
 from app.services.tools.builtin.workspace import edit_workspace_file_tool, read_workspace_file_tool, write_workspace_file_tool
 from app.services.tools.registry import ToolContext, ToolSpec, attach_tool_spec
+from app.services.worker.monitor import watch_run
 from tests.support.models import ResilientScriptedChatModel as ScriptedChatModel
 
 
@@ -1112,6 +1113,7 @@ def test_execution_timeout_mid_stream_flushes_partial_text_for_continue(tmp_path
                 timeout_seconds=0.35,
                 lease_seconds=2,
                 poll_seconds=0.05,
+                lease_watcher=watch_run,
                 settings=settings,
             )
             assert r1.state == RunState.TIMED_OUT

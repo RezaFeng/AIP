@@ -742,14 +742,14 @@ def test_alembic_migration_086_adds_and_drops_queue_index(tmp_path: Path) -> Non
         finally:
             await engine.dispose()
 
-    migrate("upgrade", "head")
+    migrate("upgrade", "086")
     assert "ix_yp_agent_run_state_created_id" in asyncio.run(index_names())
-    migrate("check")
-    asyncio.run(verify_schema())
     migrate("downgrade", "085")
     assert "ix_yp_agent_run_state_created_id" not in asyncio.run(index_names())
     migrate("upgrade", "head")
     assert "ix_yp_agent_run_state_created_id" in asyncio.run(index_names())
+    migrate("check")
+    asyncio.run(verify_schema())
 
 
 # ── test_run_hooks ──

@@ -622,7 +622,7 @@ def test_model_availability_migration_roundtrip(tmp_path: Path) -> None:
             "VALUES (1,1,'existing','历史模型','[\"text\"]','[\"text\"]',1,'USD',0,1,"
             "'2026-11-19','2026-11-19',1,1,0,1)"
         )
-    migrate('upgrade','head')
+    migrate('upgrade','061')
     with sqlite3.connect(database) as db:
         row = db.execute(
             "SELECT verified_capabilities, availability_failure, availability_checked_at FROM yp_model_catalog"

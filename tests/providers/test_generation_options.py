@@ -113,8 +113,8 @@ def test_optional_model_timeout_http_and_run_snapshot(tmp_path: Path, monkeypatc
                 assert (await db.get(AgentConfig, agent["id"])).model_timeout_seconds is None
                 assert (await db.get(AgentRun, run_id)).model_timeout_seconds is None
             async with sessions.begin() as db:
-                default_run = await create_run(db, 1, input_text="默认时限")
-                assert default_run.model_timeout_seconds == 300
+                default_run = await create_run(db, 1, input_text="默认时限", run_settings=get_config().to_app_settings().run)
+                assert default_run.model_timeout_seconds == get_config().AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS
                 empty_run = await create_run(db, 1, input_text="空时限", request_key="optional-timeout", model_timeout_seconds=None)
                 assert empty_run.model_timeout_seconds is None
                 replay = await create_run(db, 1, input_text="空时限", request_key="optional-timeout", model_timeout_seconds=None)
@@ -201,7 +201,7 @@ def test_optional_model_timeout_migration(tmp_path: Path) -> None:
             "update_timestamp,is_deleted,status) "
             "VALUES ('run',1,'thread','completed',1,0,75,30,'2026-11-19','2026-11-19',1,1,0,1)"
         )
-    migrate("upgrade", "head")
+    migrate("upgrade", "060")
     with sqlite3.connect(database) as db:
         for name, expected in (("yp_agent_config", 60), ("yp_agent_run", 75)):
             assert db.execute(f"SELECT model_timeout_seconds FROM {name}").fetchone() == (expected,)
@@ -517,7 +517,7 @@ def test_optional_output_migration(tmp_path: Path) -> None:
              version, enabled, status, is_deleted, create_time, update_time, create_timestamp, update_timestamp)
             VALUES (1, 1, '历史智能体', '', 1, 1, 16384, 120, 120, 1, 1, 1, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 0, 0)""",
         )
-    migrate("upgrade", "head")
+    migrate("upgrade", "049")
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT max_output_tokens FROM yp_agent_config WHERE id=1").fetchone() == (16384,)
         connection.execute("UPDATE yp_agent_config SET max_output_tokens=NULL WHERE id=1")

@@ -38,7 +38,7 @@ def test_worker_does_not_recover_leases_when_checkpoint_store_is_unavailable(tmp
             pass
 
     @asynccontextmanager
-    async def open_checkpointer(_path: Path):
+    async def open_checkpointer(_path: Path, **_kwargs):
         """提供监视器测试所需的受控检查点上下文。"""
         yield Checkpointer()
 

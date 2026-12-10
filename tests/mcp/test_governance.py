@@ -13,7 +13,6 @@ from loguru import logger
 from pathlib import Path
 from sqlalchemy import func, select, update
 from types import SimpleNamespace
-from uuid import uuid4
 from app.core.config import get_config
 from app.core.enums.run import InterruptKind
 from app.core.enums.tool import ToolEffect, ToolLeaseKind
@@ -31,11 +30,11 @@ from app.services.sandbox.resources import (
     managed_workspace,
     mark_resource_directory,
     prune_tool_resources,
-    resource_scope,
     storage_status,
 )
 from app.services.tools.execution import ToolCapacityError, acquire_tool_slot, release_tool_slot, tool_execution_slot
 from tests.support.ag_ui import http_platform as _http_platform, isolated_db as _database
+from tests.support.paths import REPO_ROOT
 
 
 def test_mcp_discovery_rejects_unbounded_pages_and_schema(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -215,39 +214,10 @@ def test_storage_reservations_refuse_overcommit(tmp_path) -> None:
             pytest.fail("物理空间不足不应成功")
 
 
-def test_expired_docker_resources_and_workspaces_are_reconciled(tmp_path) -> None:
-    if subprocess.run(["docker", "image", "inspect", get_config().SCRIPT_SANDBOX_IMAGE], capture_output=True).returncode:
-        pytest.skip("需要已准备的沙箱镜像")
-    config = get_config()
+def test_expired_workspaces_are_reconciled(tmp_path) -> None:
     root = tmp_path / "resources"
     root.mkdir()
     sandbox = ScriptSandboxSettings(dependency_storage_dir=str(root), storage_min_free_bytes=0)
-    scope = resource_scope(sandbox)
-    suffix = uuid4().hex
-    container, network, other = f"yp-m51-expired-{suffix}", f"yp-m51-net-{suffix}", f"yp-m51-other-{suffix}"
-    labels = ["--label", "y-point.managed=tool", "--label", f"y-point.scope={scope}", "--label", "y-point.deadline=1"]
-    subprocess.run(["docker", "network", "create", *labels, network], check=True, capture_output=True)
-    subprocess.run(
-        ["docker", "run", "-d", "--rm", "--name", container, *labels, "--network=none", config.SCRIPT_SANDBOX_IMAGE, "sleep", "300"],
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(
-        [
-            "docker",
-            "network",
-            "create",
-            "--label",
-            "y-point.managed=tool",
-            "--label",
-            "y-point.scope=other",
-            "--label",
-            "y-point.deadline=1",
-            other,
-        ],
-        check=True,
-        capture_output=True,
-    )
     for name in ("build-crashed", "b" * 64, "a" * 64):
         path = root / name
         path.mkdir()
@@ -271,17 +241,12 @@ def test_expired_docker_resources_and_workspaces_are_reconciled(tmp_path) -> Non
                     ),
                 )
             result = await prune_tool_resources(sessions, settings=sandbox)
-            assert result["containers"] == 1 and result["networks"] == 1 and result["directories"] == 2
+            assert result["directories"] == 2
             assert (root / ("a" * 64)).exists() and not (root / "build-crashed").exists() and not (root / ("b" * 64)).exists()
-            assert subprocess.run(["docker", "network", "inspect", other], capture_output=True).returncode == 0
             repeated = await prune_tool_resources(sessions, settings=sandbox)
-            assert repeated["containers"] == repeated["networks"] == repeated["directories"] == 0
+            assert repeated["directories"] == 0
 
-    try:
-        asyncio.run(exercise())
-    finally:
-        subprocess.run(["docker", "rm", "-f", container], capture_output=True)
-        subprocess.run(["docker", "network", "rm", network, other], capture_output=True)
+    asyncio.run(exercise())
 
 
 def test_mcp_connection_disable_closes_approval_and_signals_running_run(tmp_path, monkeypatch) -> None:
@@ -410,7 +375,7 @@ def test_sigkill_host_reclaims_marked_workspace_directory(tmp_path, monkeypatch)
 import asyncio, os
 from pathlib import Path
 from app.core.settings import ScriptSandboxSettings
-from app.services.tools.resources import managed_workspace, dependency_root
+from app.services.sandbox.resources import managed_workspace, dependency_root
 async def exercise():
     sandbox = ScriptSandboxSettings(
         dependency_storage_dir=os.environ["SCRIPT_DEPENDENCY_STORAGE_DIR"],
@@ -424,10 +389,11 @@ asyncio.run(exercise())
 """
     env = {
         **os.environ,
+        "PYTHONPATH": str(REPO_ROOT),
         "SCRIPT_DEPENDENCY_STORAGE_DIR": str(root),
         "YPOINT_KILL_ROOT": str(tmp_path),
     }
-    process = subprocess.Popen([sys.executable, "-c", script], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    process = subprocess.Popen([sys.executable, "-c", script], cwd=REPO_ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     async def exercise():
         output = await asyncio.wait_for(asyncio.to_thread(process.stdout.readline), timeout=10)

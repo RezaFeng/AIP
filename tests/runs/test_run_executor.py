@@ -2,7 +2,7 @@
 """验证 Run、消息与 Harness 检查点的内部执行链路。"""
 
 import app.services.harness.engine as run_executor_module
-import app.services.tools.builtin.code_execution as code_execution_tool_module
+import app.services.worker.monitor as worker_monitor_module
 import asyncio
 import httpx
 import io
@@ -31,7 +31,7 @@ from app.core.config import get_config
 from app.core.enums.common import UserRole
 from app.core.enums.run import InterruptKind, RunEventType, RunModelFailureReason, RunRuntimeFailureReason, RunState, RunTimeoutReason
 from app.core.password import hash_password
-from app.core.settings import AppSettings, RunRuntimeSettings
+from app.core.settings import AppSettings, ArtifactStorageSettings, RunRuntimeSettings
 from app.db.session import get_db_session
 from app.main import app
 from app.models.agent import AgentConfig, AgentShare
@@ -39,9 +39,8 @@ from app.models.artifact import Artifact
 from app.models.auth import Admin
 from app.models.base import Base, shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import AgentRun, AgentRunEvent, ModelCallRecord
+from app.models.run import AgentRun, ModelCallRecord
 from app.models.session import AgentSession
-from app.models.skill import RunSkill, Skill, SkillVersion
 from app.services.artifacts.message_attachments import load_message_artifacts
 from app.services.artifacts.store import prune_artifacts, save_upload
 from app.services.harness.engine import execute_text_run
@@ -67,7 +66,6 @@ from app.services.runs.lifecycle import (
     request_cancel,
     timeout_run,
 )
-from app.services.skills.package import inspect_package_files
 from app.services.tools.assembly import make_worker_tool_resolver
 from app.services.worker.dispatcher import dispatch_next_run, dispatch_run
 from app.services.worker.monitor import watch_run
@@ -136,38 +134,6 @@ class FailingModel(ScriptedModel):
     async def _agenerate(self, messages: list[BaseMessage], stop=None, run_manager=None, **kwargs: Any):
         """模拟上游失败且不泄露原始异常正文。"""
         raise RuntimeError("private-upstream-error")
-
-
-class FailingAfterSkillRead(ScriptedModel):
-    async def _agenerate(self, messages: list[BaseMessage], stop=None, run_manager=None, **kwargs: Any):
-        """读取 Skill 后模拟下一次上游模型调用失败。"""
-        if any(isinstance(message, ToolMessage) and message.name == "read_file" for message in messages):
-            raise RuntimeError("private-upstream-error")
-        return await super()._agenerate(messages, stop, run_manager, **kwargs)
-
-
-class FailingAfterAnyToolCall(ScriptedModel):
-    async def _agenerate(self, messages: list[BaseMessage], stop=None, run_manager=None, **kwargs: Any):
-        """任意工具完成后模拟上游模型失败。"""
-        if any(isinstance(message, ToolMessage) for message in messages):
-            raise RuntimeError("private-upstream-error")
-        return await super()._agenerate(messages, stop, run_manager, **kwargs)
-
-
-class MissingFileAwareModel(ScriptedModel):
-    """检查模型能收到缺失文件错误及同轮合法工具结果。"""
-
-    saw_file_error: ClassVar[bool] = False
-
-    async def _agenerate(self, messages: list[BaseMessage], stop=None, run_manager=None, **kwargs: Any):
-        """校验工具消息后继续生成预设回答。"""
-        results = [message for message in messages if isinstance(message, ToolMessage)]
-        if results:
-            missing = next(message for message in results if message.tool_call_id == "missing-read")
-            assert missing.status == "error" and "未授权或不存在" in str(missing.content)
-            assert any(message.tool_call_id == "valid-tool" and message.content == "approved" for message in results)
-            type(self).saw_file_error = True
-        return await super()._agenerate(messages, stop, run_manager, **kwargs)
 
 
 class SimulatedProcessCrash(BaseException):
@@ -1247,10 +1213,21 @@ async def exercise_builtin_tool_denied(database_path: Path, checkpoint_path: Pat
         assert completed.state == "completed" and CapturingModel.offered_tools == []
         async with sessions.begin() as db:
             unauthorized = await create_run(db, 1, input_text="调用内置文件工具")
+        saw_rejection = False
+
+        class RejectionObservingModel(ScriptedModel):
+            async def _agenerate(self, messages: list[BaseMessage], stop=None, run_manager=None, **kwargs: Any):
+                nonlocal saw_rejection
+                tool_msgs = [m for m in messages if isinstance(m, ToolMessage)]
+                if tool_msgs:
+                    assert tool_msgs[-1].status == "error" and "不存在或当前运行未启用" in str(tool_msgs[-1].content)
+                    saw_rejection = True
+                return await super()._agenerate(messages, stop, run_manager, **kwargs)
+
         denied = await execute_text_run(
             sessions,
             unauthorized.id,
-            ScriptedModel(
+            RejectionObservingModel(
                 responses=[
                     AIMessage(
                         content="",
@@ -1265,15 +1242,16 @@ async def exercise_builtin_tool_denied(database_path: Path, checkpoint_path: Pat
                             },
                         ],
                     ),
+                    AIMessage(content="无法执行未授权工具"),
                 ],
             ),
             checkpoint_path,
             lease_seconds=2,
             poll_seconds=0.1,
         )
-        assert denied.state == "failed" and denied.failure_code == "model_error"
+        assert denied.state == "completed" and denied.tool_call_count == 0 and saw_rejection
         async with sessions() as db:
-            assert [message.role for message in await get_owned_messages(db, unauthorized.id, 1)] == ["user"]
+            assert not any(event.tool_call_id for event in await replay_events(db, unauthorized.id, 1))
         async with sessions.begin() as db:
             collision = await create_run(db, 1, input_text="测试工具重名")
 
@@ -1324,6 +1302,7 @@ async def exercise_cancel_and_timeout(database_path: Path, checkpoint_path: Path
                     timeout_seconds=5,
                     lease_seconds=2,
                     poll_seconds=0.05,
+                    lease_watcher=watch_run,
                 ),
             )
             await asyncio.wait_for(SlowModel.started.wait(), timeout=3)
@@ -1400,6 +1379,7 @@ def test_admin_disable_interrupts_run_and_stream(tmp_path: Path, monkeypatch: py
                 async with sessions() as stream_db:
                     stream = await stream_events(run.id, request, after=0, last_event_id=None, actor=SimpleNamespace(id=2), db=stream_db)
                     assert f"id: {run.id}:1" in await anext(stream.body_iterator)
+                    assert f"id: {run.id}:2" in await anext(stream.body_iterator)
 
                     SlowModel.started = asyncio.Event()
                     SlowModel.stopped = asyncio.Event()
@@ -1411,6 +1391,7 @@ def test_admin_disable_interrupts_run_and_stream(tmp_path: Path, monkeypatch: py
                             tmp_path / "disable-active-run-checkpoint.db",
                             lease_seconds=2,
                             poll_seconds=0.05,
+                            lease_watcher=watch_run,
                         ),
                     )
                     try:
@@ -1528,6 +1509,7 @@ def test_revoke_agent_share_interrupts_run_and_stream(tmp_path: Path, monkeypatc
                 async with sessions() as stream_db:
                     stream = await stream_events(run_id, request, after=0, last_event_id=None, actor=SimpleNamespace(id=2), db=stream_db)
                     assert f"id: {run_id}:1" in await anext(stream.body_iterator)
+                    assert f"id: {run_id}:2" in await anext(stream.body_iterator)
                     SlowModel.started = asyncio.Event()
                     SlowModel.stopped = asyncio.Event()
                     task = asyncio.create_task(
@@ -1538,6 +1520,7 @@ def test_revoke_agent_share_interrupts_run_and_stream(tmp_path: Path, monkeypatc
                             tmp_path / "revoke-active-share-checkpoint.db",
                             lease_seconds=2,
                             poll_seconds=0.05,
+                            lease_watcher=watch_run,
                         ),
                     )
                     try:
@@ -1594,12 +1577,10 @@ def test_heartbeat_failure_stops_running_model(tmp_path: Path, monkeypatch: pyte
         """模拟续租时发生数据库故障。"""
         raise failure("private-database-error")
 
-    original_watch = run_executor_module._watch_run
-
     async def watch_after_model_starts(*args, **kwargs) -> None:
         """等待模型开始执行后启动故障续租监视器。"""
         await SlowModel.started.wait()
-        await original_watch(*args, **kwargs)
+        await watch_run(*args, **kwargs)
 
     async def exercise() -> None:
         """在隔离环境执行异步场景：续租失败时立即中止模型任务，不能让它脱离租约继续执行。"""
@@ -1613,8 +1594,7 @@ def test_heartbeat_failure_stops_running_model(tmp_path: Path, monkeypatch: pyte
             async with sessions.begin() as db:
                 db.add(Admin(id=1, username="heartbeat-failure", password="not-used", role="user"))
                 run = await create_run(db, 1, input_text="wait")
-            monkeypatch.setattr(run_executor_module, "heartbeat_run", failed_heartbeat)
-            monkeypatch.setattr(run_executor_module, "_watch_run", watch_after_model_starts)
+            monkeypatch.setattr(worker_monitor_module, "heartbeat_run", failed_heartbeat)
             result = await asyncio.wait_for(
                 execute_text_run(
                     sessions,
@@ -1623,6 +1603,7 @@ def test_heartbeat_failure_stops_running_model(tmp_path: Path, monkeypatch: pyte
                     tmp_path / "heartbeat-failure-checkpoint.db",
                     lease_seconds=2,
                     poll_seconds=0.05,
+                    lease_watcher=watch_after_model_starts,
                 ),
                 timeout=4,
             )
@@ -1662,6 +1643,7 @@ def test_lease_transfer_stops_previous_model(tmp_path: Path) -> None:
                     tmp_path / "lease-transfer-checkpoint.db",
                     lease_seconds=2,
                     poll_seconds=0.05,
+                    lease_watcher=watch_run,
                 ),
             )
             await asyncio.wait_for(SlowModel.started.wait(), timeout=3)
@@ -1731,6 +1713,7 @@ def test_cancel_during_tool_execution(tmp_path: Path) -> None:
                     resolve_tools=resolve_tool,
                     lease_seconds=2,
                     poll_seconds=0.05,
+                    lease_watcher=watch_run,
                 ),
             )
             await asyncio.wait_for(started.wait(), timeout=3)
@@ -1756,12 +1739,12 @@ def test_cancel_after_generated_artifact_is_staged(tmp_path: Path, monkeypatch: 
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         root = tmp_path / "artifacts"
         root.mkdir(mode=0o700)
-        monkeypatch.setattr(code_execution_tool_module, "artifact_root", lambda *_args, **_kwargs: root)
+        app_settings = AppSettings(artifact=ArtifactStorageSettings(storage_dir=str(root)))
         second_call_started = asyncio.Event()
         model_stopped = asyncio.Event()
 
         class PausedAfterArtifactModel(FakeMessagesListChatModel):
-            """先生成文件，再阻塞最终回答以便取消运行。"""
+            """先生成并暂存发布文件，再阻塞最终回答以便取消运行。"""
 
             calls: ClassVar[int] = 0
 
@@ -1770,7 +1753,7 @@ def test_cancel_after_generated_artifact_is_staged(tmp_path: Path, monkeypatch: 
                 return self
 
             async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
-                """首次要求生成文件，后续调用等待取消信号。"""
+                """首次生成文件、二次暂存发布，后续调用等待取消信号。"""
                 type(self).calls += 1
                 if type(self).calls == 1:
                     message = AIMessage(
@@ -1779,9 +1762,22 @@ def test_cancel_after_generated_artifact_is_staged(tmp_path: Path, monkeypatch: 
                             {
                                 "name": "execute_python",
                                 "args": {
-                                    "code": "open('/output/采购简报.txt', 'w').write('项目星河-27，预算18万元。')",
+                                    "code": "open('/workspace/采购简报.txt', 'w').write('项目星河-27，预算18万元。')",
                                 },
                                 "id": "create-before-cancel",
+                            },
+                        ],
+                    )
+                elif type(self).calls == 2:
+                    message = AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "publish_workspace_file",
+                                "args": {
+                                    "path": "采购简报.txt",
+                                },
+                                "id": "publish-before-cancel",
                             },
                         ],
                     )
@@ -1859,9 +1855,11 @@ def test_cancel_after_generated_artifact_is_staged(tmp_path: Path, monkeypatch: 
                     run.id,
                     PausedAfterArtifactModel(responses=[AIMessage(content="fallback")]),
                     tmp_path / "cancel-generated-checkpoint.db",
-                    resolve_tools=make_worker_tool_resolver(sessions, sandbox_manager=cancel_sandbox.manager()),
+                    resolve_tools=make_worker_tool_resolver(sessions, sandbox_manager=cancel_sandbox.manager(), settings=app_settings),
                     lease_seconds=2,
                     poll_seconds=0.05,
+                    lease_watcher=watch_run,
+                    settings=app_settings,
                 ),
             )
             await asyncio.wait_for(second_call_started.wait(), timeout=5)
@@ -2264,376 +2262,6 @@ def test_failed_model_turn_resumes_from_completed_checkpoint(tmp_path: Path) -> 
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize(
-    ("events", "tool_count", "expected"),
-    [
-        ([("tool_started", "read", "skill:status@v1")], 1, True),
-        ([("tool_started", "read", "skill:status@v1"), ("tool_failed", "read", "skill:status@v1")], 1, True),
-        ([("tool_started", "read", "skill:status@v1"), ("tool_started", "other", "skill:status@v1")], 2, True),
-        ([], 1, False),
-        ([("tool_completed", "read", "skill:status@v1")], 1, False),
-        ([("tool_started", "read", "skill:status@v1")], 2, False),
-        ([("tool_started", "read", "skill:status@v1"), ("tool_started", "read", "skill:status@v1")], 2, False),
-        ([("tool_started", "read", "skill:status@v1"), ("tool_completed", "other", "skill:status@v1")], 1, False),
-        ([("tool_started", "read", "skill:status@v1"), ("tool_completed", "read", "skill:other@v1")], 1, False),
-        (
-            [
-                ("tool_started", "read", "skill:status@v1"),
-                ("tool_completed", "read", "skill:status@v1"),
-                ("tool_completed", "read", "skill:status@v1"),
-            ],
-            1,
-            False,
-        ),
-        ([("tool_started", "read", "read_file")], 1, False),
-        ([("tool_started", "read", "skill:status@v1"), ("tool_started", "external", "user_tool_1")], 2, False),
-    ],
-    ids=[
-        "interrupted-read",
-        "failed-read",
-        "parallel-reads",
-        "missing-start",
-        "orphan-completion",
-        "count-mismatch",
-        "duplicate-start",
-        "wrong-call-id",
-        "wrong-skill",
-        "duplicate-completion",
-        "unverified-read",
-        "external-tool",
-    ],
-)
-def test_skill_rewind_requires_complete_read_only_call_accounting(tmp_path: Path, events: list[tuple[str, str, str]], tool_count: int, expected: bool) -> None:
-    """允许只读中断，但事件缺失、损坏或含外部工具时继续拦截。"""
-
-    async def exercise() -> None:
-        """用持久化事件验证恢复策略的只读边界。"""
-        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'rewind-policy.db'}")
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-            async with sessions.begin() as db:
-                run = await create_run(db, 1, input_text="read status")
-                run.state = "failed"
-                run.tool_call_count = tool_count
-                db.add(RunSkill(run_id=run.id, skill_id=1, skill_version=1))
-                for sequence, (event_type, call_id, name) in enumerate(events, start=2):
-                    db.add(
-                        AgentRunEvent(
-                            run_id=run.id,
-                            sequence=sequence,
-                            event_type=event_type,
-                            state="running",
-                            tool_call_id=call_id,
-                            tool_name=name,
-                        ),
-                    )
-                await db.flush()
-                assert await run_executor_module._can_rewind_failed_run(db, run) is expected
-        finally:
-            await engine.dispose()
-
-    asyncio.run(exercise())
-
-
-@pytest.mark.parametrize("interrupt_skill_read", [False, True], ids=["completed-read", "lease-expired-read"])
-def test_failed_skill_read_turn_resumes_from_completed_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupt_skill_read: bool) -> None:
-    """失败轮次只读 Skill 后，后续轮次仍可从已确认检查点继续。"""
-
-    async def exercise() -> None:
-        """复现真实 Skill 读取计入工具次数后的检查点回退路径。"""
-        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'skill-recovery.db'}")
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
-        checkpoint = tmp_path / "skill-recovery-checkpoint.db"
-        skill_text = "---\nname: status\ndescription: Read-only status instructions\n---\n\n# Status\nRead this file only.\n"
-        inspected = inspect_package_files(
-            {
-                "SKILL.md": skill_text.encode("utf-8"),
-            },
-        )
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-            async with sessions.begin() as db:
-                db.add_all(
-                    [
-                        Admin(id=1, username="skill-recovery-user", password="not-used", role="user", status=1, is_deleted=0),
-                        AgentConfig(
-                            id=3,
-                            owner_id=1,
-                            name="Skill Agent",
-                            default_model_id=1,
-                            enabled=True,
-                            version=1,
-                            status=1,
-                            is_deleted=0,
-                        ),
-                        Skill(
-                            id=1,
-                            owner_id=1,
-                            name="status",
-                            description="Read-only status instructions",
-                            visibility="private",
-                            enabled=True,
-                            current_version=1,
-                            status=1,
-                            is_deleted=0,
-                        ),
-                        SkillVersion(
-                            skill_id=1,
-                            version=1,
-                            content_hash=inspected.content_hash,
-                            package_artifact_id="art-test-1",
-                            manifest=inspected.manifest,
-                            file_count=inspected.file_count,
-                            total_bytes=inspected.total_bytes,
-                            status=1,
-                            is_deleted=0,
-                        ),
-                    ],
-                )
-                first = await create_run(db, 1, agent_id=3, input_text="first")
-            completed = await execute_text_run(
-                sessions,
-                first.id,
-                ScriptedModel(responses=[AIMessage(content="first answer")]),
-                checkpoint,
-                lease_seconds=2,
-                poll_seconds=0.1,
-            )
-            assert completed.state == "completed" and completed.checkpoint_id
-            async with sessions.begin() as db:
-                failed_run = await create_run(db, 1, agent_id=3, thread_id=first.thread_id, input_text="use status")
-                db.add(RunSkill(run_id=failed_run.id, skill_id=1, skill_version=1, status=1, is_deleted=0))
-            original_append_tool_event = run_executor_module.append_tool_event
-
-            async def crash_before_skill_read_completion(db, run_id, lease_token, event_type, *args, **kwargs):
-                """模拟 Skill 已开始但完成事件尚未提交时 worker 退出。"""
-                if interrupt_skill_read and event_type == RunEventType.TOOL_COMPLETED:
-                    raise SimulatedProcessCrash()
-                return await original_append_tool_event(db, run_id, lease_token, event_type, *args, **kwargs)
-
-            with monkeypatch.context() as patcher:
-                patcher.setattr(run_executor_module, "append_tool_event", crash_before_skill_read_completion)
-                execution = execute_text_run(
-                    sessions,
-                    failed_run.id,
-                    FailingAfterSkillRead(
-                        responses=[
-                            AIMessage(
-                                content="",
-                                tool_calls=[
-                                    {
-                                        "name": "read_file",
-                                        "args": {
-                                            "file_path": "/skills/status/SKILL.md",
-                                        },
-                                        "id": "skill-read",
-                                    },
-                                ],
-                            ),
-                        ],
-                    ),
-                    checkpoint,
-                    lease_seconds=2,
-                    poll_seconds=0.1,
-                )
-                if interrupt_skill_read:
-                    with pytest.raises(SimulatedProcessCrash):
-                        await execution
-                    async with sessions.begin() as db:
-                        await db.execute(
-                            update(AgentRun).where(AgentRun.id == failed_run.id).values(lease_expires_at=shanghai_now(naive=True) - timedelta(seconds=1)),
-                        )
-                        assert await recover_expired_runs(db) == 1
-                    async with sessions() as db:
-                        failed = await db.get(AgentRun, failed_run.id)
-                        events = (
-                            await db.scalars(
-                                select(AgentRunEvent).where(
-                                    AgentRunEvent.run_id == failed_run.id,
-                                    AgentRunEvent.event_type != RunEventType.STATE,
-                                ),
-                            )
-                        ).all()
-                        assert [event.event_type for event in events if event.tool_call_id] == [RunEventType.TOOL_STARTED]
-                    assert failed.failure_code == "lease_expired"
-                else:
-                    failed = await execution
-                    assert failed.failure_code == "model_error"
-            assert failed.state == "failed" and failed.tool_call_count == 1
-            async with sessions.begin() as db:
-                followup = await create_run(db, 1, agent_id=3, thread_id=first.thread_id, input_text="continue")
-                db.add(RunSkill(run_id=followup.id, skill_id=1, skill_version=1, status=1, is_deleted=0))
-            resumed = await execute_text_run(
-                sessions,
-                followup.id,
-                ScriptedModel(responses=[AIMessage(content="second answer")]),
-                checkpoint,
-                lease_seconds=2,
-                poll_seconds=0.1,
-            )
-            assert resumed.state == "completed", resumed.failure_code
-            assert resumed.checkpoint_id != completed.checkpoint_id
-            async with sessions.begin() as db:
-                other_tool_run = await create_run(db, 1, agent_id=3, thread_id=first.thread_id, input_text="call echo")
-
-            async def resolve_echo(db: Any, run: AgentRun) -> tuple[list[Any], dict[str, bool]]:
-                """为保护性断言提供普通工具。"""
-                return [echo_approved], {}
-
-            other_failed = await execute_text_run(
-                sessions,
-                other_tool_run.id,
-                FailingAfterAnyToolCall(
-                    responses=[
-                        AIMessage(
-                            content="",
-                            tool_calls=[
-                                {
-                                    "name": "echo_approved",
-                                    "args": {
-                                        "text": "hello",
-                                    },
-                                    "id": "other-tool",
-                                },
-                            ],
-                        ),
-                    ],
-                ),
-                checkpoint,
-                resolve_tools=resolve_echo,
-                lease_seconds=2,
-                poll_seconds=0.1,
-            )
-            assert other_failed.state == "failed" and other_failed.tool_call_count == 1
-            async with sessions.begin() as db:
-                blocked_run = await create_run(db, 1, agent_id=3, thread_id=first.thread_id, input_text="continue after other tool")
-            blocked = await execute_text_run(
-                sessions,
-                blocked_run.id,
-                ScriptedModel(responses=[AIMessage(content="must not appear")]),
-                checkpoint,
-                lease_seconds=2,
-                poll_seconds=0.1,
-            )
-            assert blocked.state == "failed" and blocked.failure_code == "checkpoint_mismatch"
-        finally:
-            await engine.dispose()
-
-    asyncio.run(exercise())
-
-
-def test_missing_skill_file_does_not_abort_tool_calls_or_followup(tmp_path: Path) -> None:
-    """Skill 引用未打包文件时，模型收到错误且合法工具与后续对话继续执行。"""
-
-    async def exercise() -> None:
-        """在隔离数据库中验证缺失文件、并行工具和同线程续聊。"""
-        MissingFileAwareModel.saw_file_error = False
-        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'missing-skill-file.db'}")
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
-        checkpoint = tmp_path / "missing-skill-file-checkpoint.db"
-        skill_text = "---\nname: missing-script\ndescription: Test missing script\n---\n\nRead scripts/missing.py.\n"
-        inspected = inspect_package_files(
-            {
-                "SKILL.md": skill_text.encode("utf-8"),
-            },
-        )
-
-        async def resolve_echo(db: Any, run: AgentRun) -> tuple[list[Any], dict[str, bool]]:
-            """提供用于验证同轮合法调用的只读工具。"""
-            return [echo_approved], {}
-
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-            async with sessions.begin() as db:
-                db.add_all(
-                    [
-                        Admin(id=1, username="missing-file-user", password="not-used", role="user", status=1, is_deleted=0),
-                        AgentConfig(id=3, owner_id=1, name="Missing File Agent", default_model_id=1, enabled=True, version=1, status=1, is_deleted=0),
-                        Skill(
-                            id=1,
-                            owner_id=1,
-                            name="missing-script",
-                            description="Test missing script",
-                            visibility="private",
-                            enabled=True,
-                            current_version=1,
-                            status=1,
-                            is_deleted=0,
-                        ),
-                        SkillVersion(
-                            skill_id=1,
-                            version=1,
-                            content_hash=inspected.content_hash,
-                            package_artifact_id="art-test-1",
-                            manifest=inspected.manifest,
-                            file_count=inspected.file_count,
-                            total_bytes=inspected.total_bytes,
-                            status=1,
-                            is_deleted=0,
-                        ),
-                    ],
-                )
-                run = await create_run(db, 1, agent_id=3, input_text="run the script")
-                db.add(RunSkill(run_id=run.id, skill_id=1, skill_version=1, status=1, is_deleted=0))
-
-            result = await execute_text_run(
-                sessions,
-                run.id,
-                MissingFileAwareModel(
-                    responses=[
-                        AIMessage(
-                            content="",
-                            tool_calls=[
-                                {
-                                    "name": "read_file",
-                                    "args": {
-                                        "file_path": "/skills/missing-script/scripts/missing.py",
-                                    },
-                                    "id": "missing-read",
-                                },
-                                {
-                                    "name": "echo_approved",
-                                    "args": {
-                                        "text": "approved",
-                                    },
-                                    "id": "valid-tool",
-                                },
-                            ],
-                        ),
-                        AIMessage(content="The script is missing; approved tool succeeded."),
-                    ],
-                ),
-                checkpoint,
-                resolve_tools=resolve_echo,
-                lease_seconds=2,
-                poll_seconds=0.1,
-            )
-            assert result.state == "completed", result.failure_code
-            assert MissingFileAwareModel.saw_file_error
-            async with sessions.begin() as db:
-                events = await replay_events(db, run.id, 1)
-                assert any(event.event_type == "tool_completed" and event.tool_name == "echo_approved" for event in events)
-                followup = await create_run(db, 1, agent_id=3, thread_id=run.thread_id, input_text="continue")
-                db.add(RunSkill(run_id=followup.id, skill_id=1, skill_version=1, status=1, is_deleted=0))
-            resumed = await execute_text_run(
-                sessions,
-                followup.id,
-                ScriptedModel(responses=[AIMessage(content="continued")]),
-                checkpoint,
-                lease_seconds=2,
-                poll_seconds=0.1,
-            )
-            assert resumed.state == "completed", resumed.failure_code
-        finally:
-            await engine.dispose()
-
-    asyncio.run(exercise())
-
-
 def test_completed_run(tmp_path: Path) -> None:
     """运行持久化执行和多轮线程测试。"""
     asyncio.run(exercise_completed_run(tmp_path / "runs.db", tmp_path / "checkpoints.db"))
@@ -2769,7 +2397,7 @@ def test_dispatcher_rejects_missing_user(tmp_path: Path) -> None:
             async with sessions.begin() as db:
                 run = await create_run(db, 1, model_id=1, input_text="hello")
             failed = await dispatch_next_run(sessions, tmp_path / "checkpoints.db", lease_seconds=2, poll_seconds=0.1)
-            assert failed.id == run.id and failed.state == "failed" and failed.failure_code == "runtime_error"
+            assert failed.id == run.id and failed.state == "failed" and failed.failure_code == "model_error"
             assert await dispatch_next_run(sessions, tmp_path / "checkpoints.db", lease_seconds=2, poll_seconds=0.1) is None
         finally:
             await engine.dispose()
@@ -2975,14 +2603,12 @@ def test_worker_lists_owned_text_artifacts_without_approval(tmp_path: Path, monk
         """在隔离环境执行异步场景：文件列表只提供元数据，仍计入工具预算并记录脱敏事件。"""
         from app.models.run import AgentMessageAttachment
         from app.models.run import AgentRunMessage
-        import app.services.tools.builtin.session_files as session_files_module
 
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'artifact-list.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         root = tmp_path / "private-artifacts"
         root.mkdir(mode=0o700)
-        monkeypatch.setattr(code_execution_tool_module, "artifact_root", lambda *_args, **_kwargs: root)
-        monkeypatch.setattr(session_files_module, "artifact_root", lambda *_args, **_kwargs: root)
+        app_settings = AppSettings(artifact=ArtifactStorageSettings(storage_dir=str(root)))
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
@@ -3039,9 +2665,10 @@ def test_worker_lists_owned_text_artifacts_without_approval(tmp_path: Path, monk
                     ],
                 ),
                 tmp_path / "artifact-list-checkpoint.db",
-                resolve_tools=make_worker_tool_resolver(sessions),
+                resolve_tools=make_worker_tool_resolver(sessions, settings=app_settings),
                 lease_seconds=2,
                 poll_seconds=0.1,
+                settings=app_settings,
             )
             assert result.state == "completed" and result.tool_call_count == 1
             async with sessions() as db:
@@ -3058,56 +2685,16 @@ def test_worker_lists_owned_text_artifacts_without_approval(tmp_path: Path, monk
     asyncio.run(exercise())
 
 
-def test_worker_publishes_answer_after_completed_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """worker 补发已完成回答的 TXT 产物，重复扫描只产生一个引用事件。"""
-
-    async def exercise() -> None:
-        """在隔离环境执行异步场景：worker 补发已完成回答的 TXT 产物，重复扫描只产生一个引用事件。"""
-        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'answer-worker.db'}")
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
-        root = tmp_path / "answer-artifacts"
-        root.mkdir(mode=0o700)
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-            async with sessions.begin() as db:
-                db.add(Admin(id=1, username="answer-owner", password="not-used", role="user", status=1, is_deleted=0))
-                run = await create_run(db, 1, input_text="生成回答文件", publish_answer_artifact=True)
-            completed = await execute_text_run(
-                sessions,
-                run.id,
-                ScriptedModel(responses=[AIMessage(content="最终回答")]),
-                tmp_path / "answer-checkpoint.db",
-                lease_seconds=2,
-                poll_seconds=0.1,
-            )
-            assert completed.state == "completed"
-            monkeypatch.setattr(run_worker_module, "AsyncSessionLocal", sessions)
-            await run_worker_module.run_worker(tmp_path / "answer-checkpoint.db", once=True, artifact_path=root)
-            await run_worker_module.run_worker(tmp_path / "answer-checkpoint.db", once=True, artifact_path=root)
-            async with sessions() as db:
-                artifacts = (await db.scalars(select(Artifact).where(Artifact.run_id == run.id))).all()
-                assert len(artifacts) == 1 and artifacts[0].filename == "answer.txt"
-                assert (root / artifacts[0].storage_key).read_text() == "最终回答"
-                events = await replay_events(db, run.id, 1)
-                assert [(event.event_type, event.artifact_id) for event in events if event.artifact_id] == [("artifact_published", artifacts[0].id)]
-
-        finally:
-            await engine.dispose()
-
-    asyncio.run(exercise())
-
-
 def test_model_created_text_file_is_published_with_assistant_message(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """模型选用文件工具时，完成的消息携带真正可下载的 TXT 产物。"""
+    """模型选用文件工具并显式发布时，完成的消息携带真正可下载的 TXT 产物；中途失败的暂存产物不对外发布。"""
 
     async def exercise() -> None:
-        """在隔离环境执行异步场景：模型选用文件工具时，完成的消息携带真正可下载的 TXT 产物。"""
+        """在隔离环境执行异步场景：验证显式发布固化与失败暂存产物回收。"""
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'generated-run.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         root = tmp_path / "private-artifacts"
         root.mkdir(mode=0o700)
-        monkeypatch.setattr(code_execution_tool_module, "artifact_root", lambda *_args, **_kwargs: root)
+        app_settings = AppSettings(artifact=ArtifactStorageSettings(storage_dir=str(root)))
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
@@ -3152,7 +2739,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                         is_deleted=0,
                     ),
                 )
-                run = await create_run(db, 1, model_id=1, input_text="总结文档并生成一个 .txt 文件", max_model_calls=2)
+                run = await create_run(db, 1, model_id=1, input_text="总结文档并生成一个 .txt 文件", max_model_calls=3)
             summary_sandbox = StaticCodeSandbox(
                 [{"夷陵之战摘要.txt": "夷陵之战摘要\n蜀汉战败。".encode("utf-8")}],
             )
@@ -3167,9 +2754,21 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                                 {
                                     "name": "execute_python",
                                     "args": {
-                                        "code": "open('/output/夷陵之战摘要.txt', 'w').write('夷陵之战摘要\\n蜀汉战败。')",
+                                        "code": "open('/workspace/夷陵之战摘要.txt', 'w').write('夷陵之战摘要\\n蜀汉战败。')",
                                     },
                                     "id": "create-call",
+                                },
+                            ],
+                        ),
+                        AIMessage(
+                            content="",
+                            tool_calls=[
+                                {
+                                    "name": "publish_workspace_file",
+                                    "args": {
+                                        "path": "夷陵之战摘要.txt",
+                                    },
+                                    "id": "publish-call",
                                 },
                             ],
                         ),
@@ -3177,11 +2776,12 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                     ],
                 ),
                 tmp_path / "generated-checkpoint.db",
-                resolve_tools=make_worker_tool_resolver(sessions, sandbox_manager=summary_sandbox.manager()),
+                resolve_tools=make_worker_tool_resolver(sessions, sandbox_manager=summary_sandbox.manager(), settings=app_settings),
                 lease_seconds=2,
                 poll_seconds=0.1,
+                settings=app_settings,
             )
-            assert result.state == "completed" and result.tool_call_count == 1
+            assert result.state == "completed" and result.tool_call_count == 2
             async with sessions() as db:
                 artifacts = (await db.scalars(select(Artifact).where(Artifact.run_id == run.id))).all()
                 assert len(artifacts) == 1 and artifacts[0].state == "ready"
@@ -3192,7 +2792,6 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                         {
                             "artifact_id": artifacts[0].id,
                             "filename": "夷陵之战摘要.txt",
-                            "template_source": None,
                             "media_type": "text/plain",
                             "byte_size": len("夷陵之战摘要\n蜀汉战败。".encode()),
                             "available": True,
@@ -3204,7 +2803,7 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                 events = await replay_events(db, run.id, 1)
                 assert [(event.event_type, event.artifact_id) for event in events if event.artifact_id] == [("artifact_published", artifacts[0].id)]
             async with sessions.begin() as db:
-                limited = await create_run(db, 1, model_id=1, input_text="再生成一个 TXT", max_model_calls=1)
+                limited = await create_run(db, 1, model_id=1, input_text="再生成一个 TXT", max_model_calls=2)
             limited_sandbox = StaticCodeSandbox([{"limited.txt": b"partial"}])
             stopped = await execute_text_run(
                 sessions,
@@ -3217,18 +2816,31 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                                 {
                                     "name": "execute_python",
                                     "args": {
-                                        "code": "open('/output/limited.txt', 'w').write('partial')",
+                                        "code": "open('/workspace/limited.txt', 'w').write('partial')",
                                     },
                                     "id": "limited-call",
+                                },
+                            ],
+                        ),
+                        AIMessage(
+                            content="",
+                            tool_calls=[
+                                {
+                                    "name": "publish_workspace_file",
+                                    "args": {
+                                        "path": "limited.txt",
+                                    },
+                                    "id": "limited-publish",
                                 },
                             ],
                         ),
                     ],
                 ),
                 tmp_path / "limited-checkpoint.db",
-                resolve_tools=make_worker_tool_resolver(sessions, sandbox_manager=limited_sandbox.manager()),
+                resolve_tools=make_worker_tool_resolver(sessions, sandbox_manager=limited_sandbox.manager(), settings=app_settings),
                 lease_seconds=2,
                 poll_seconds=0.1,
+                settings=app_settings,
             )
             assert stopped.state == "failed" and stopped.failure_code == "model_call_budget_exceeded"
             async with sessions.begin() as db:
@@ -3237,257 +2849,10 @@ def test_model_created_text_file_is_published_with_assistant_message(tmp_path: P
                 assert await load_message_artifacts(db, 1, await get_owned_messages(db, limited.id, 1)) == {}
                 staged.expires_at = shanghai_now(naive=True) - timedelta(seconds=1)
                 staged_key = staged.storage_key
-            await prune_artifacts(sessions, root)
+            await prune_artifacts(sessions, root, settings=app_settings.artifact)
             async with sessions() as db:
                 assert (await db.get(Artifact, staged.id)).state == "deleted"
             assert not (root / staged_key).exists()
-            async with sessions.begin() as db:
-                db.add(
-                    AgentSession(
-                        id="10000000-0000-0000-0000-000000000001",
-                        owner_id=1,
-                        agent_id=1,
-                        thread_id="20000000-0000-0000-0000-000000000001",
-                        title="文件交付检查",
-                    ),
-                )
-                await db.flush()
-                missing = await create_run(
-                    db,
-                    1,
-                    agent_id=1,
-                    model_id=1,
-                    session_id="10000000-0000-0000-0000-000000000001",
-                    thread_id="20000000-0000-0000-0000-000000000001",
-                    agent_config_version=1,
-                    agent_system_prompt="",
-                    agent_temperature=Decimal("1"),
-                    agent_max_output_tokens=512,
-                    input_text="总结文档并生成一个 .txt 文件",
-                    max_model_calls=2,
-                )
-            missing_result = await execute_text_run(
-                sessions,
-                missing.id,
-                ScriptedModel(responses=[AIMessage(content="这是文字总结。")]),
-                tmp_path / "required-checkpoint.db",
-                resolve_tools=make_worker_tool_resolver(sessions),
-                lease_seconds=2,
-                poll_seconds=0.1,
-            )
-            assert missing_result.state == "failed" and missing_result.failure_code == "artifact_required"
-            assert missing_result.checkpoint_id is not None
-            async with sessions() as db:
-                assert [item.role for item in await get_owned_messages(db, missing.id, 1)] == ["user"]
-                assert not any(event.event_type == "text_delta" for event in await replay_events(db, missing.id, 1))
-            async with sessions.begin() as db:
-                continued = await create_run(
-                    db,
-                    1,
-                    agent_id=1,
-                    model_id=1,
-                    session_id=missing.session_id,
-                    thread_id=missing.thread_id,
-                    agent_config_version=1,
-                    agent_system_prompt="",
-                    agent_temperature=Decimal("1"),
-                    agent_max_output_tokens=512,
-                    input_text="继续正常回答",
-                )
-            continued_result = await execute_text_run(
-                sessions,
-                continued.id,
-                ScriptedModel(responses=[AIMessage(content="可以继续。")]),
-                tmp_path / "required-checkpoint.db",
-                resolve_tools=make_worker_tool_resolver(sessions),
-                lease_seconds=2,
-                poll_seconds=0.1,
-            )
-            assert continued_result.state == "completed"
-            async with sessions.begin() as db:
-                delivered = await create_run(
-                    db,
-                    1,
-                    agent_id=1,
-                    model_id=1,
-                    session_id=missing.session_id,
-                    thread_id=missing.thread_id,
-                    agent_config_version=1,
-                    agent_system_prompt="",
-                    agent_temperature=Decimal("1"),
-                    agent_max_output_tokens=512,
-                    input_text="请生成一个 .txt 文件",
-                    max_model_calls=2,
-                )
-            delivered_sandbox = StaticCodeSandbox([{"delivered.txt": "交付内容".encode("utf-8")}])
-            delivered_result = await execute_text_run(
-                sessions,
-                delivered.id,
-                ScriptedModel(
-                    responses=[
-                        AIMessage(
-                            content="",
-                            tool_calls=[
-                                {
-                                    "name": "execute_python",
-                                    "args": {
-                                        "code": "open('/output/delivered.txt', 'w').write('交付内容')",
-                                    },
-                                    "id": "delivered-call",
-                                },
-                            ],
-                        ),
-                        AIMessage(content="文件已交付。"),
-                    ],
-                ),
-                tmp_path / "required-checkpoint.db",
-                resolve_tools=make_worker_tool_resolver(sessions, sandbox_manager=delivered_sandbox.manager()),
-                lease_seconds=2,
-                poll_seconds=0.1,
-            )
-            assert delivered_result.state == "completed"
-            async with sessions() as db:
-                delivered_events = await replay_events(db, delivered.id, 1)
-                assert any(event.event_type == "text_delta" for event in delivered_events)
-                assert any(event.event_type == "artifact_published" for event in delivered_events)
-            async with sessions.begin() as db:
-                retried = await create_run(
-                    db,
-                    1,
-                    agent_id=1,
-                    model_id=1,
-                    session_id=missing.session_id,
-                    thread_id=missing.thread_id,
-                    agent_config_version=1,
-                    agent_system_prompt="",
-                    agent_temperature=Decimal("1"),
-                    agent_max_output_tokens=512,
-                    input_text="请再生成一个 .txt 文件",
-                    max_model_calls=3,
-                )
-            retried_sandbox = StaticCodeSandbox([{"recovered.txt": "纠正后交付".encode("utf-8")}])
-            retried_result = await execute_text_run(
-                sessions,
-                retried.id,
-                ScriptedModel(
-                    responses=[
-                        AIMessage(content="已生成文件，但尚未调用工具。"),
-                        AIMessage(
-                            content="",
-                            tool_calls=[
-                                {
-                                    "name": "execute_python",
-                                    "args": {
-                                        "code": "open('/output/recovered.txt', 'w').write('纠正后交付')",
-                                    },
-                                    "id": "retry-call",
-                                },
-                            ],
-                        ),
-                        AIMessage(content="文件已交付。"),
-                    ],
-                ),
-                tmp_path / "required-checkpoint.db",
-                resolve_tools=make_worker_tool_resolver(sessions, sandbox_manager=retried_sandbox.manager()),
-                lease_seconds=2,
-                poll_seconds=0.1,
-            )
-            assert retried_result.state == "completed", (
-                retried_result.failure_code,
-                retried_result.model_call_count,
-                retried_result.tool_call_count,
-            )
-            assert retried_result.model_call_count == 3 and retried_result.tool_call_count == 1
-            async with sessions() as db:
-                retried_messages = await get_owned_messages(db, retried.id, 1)
-                assert [item.role for item in retried_messages] == ["user", "assistant"]
-                assert retried_messages[-1].content == "文件已交付。"
-                retried_events = await replay_events(db, retried.id, 1)
-                assert "已生成文件，但尚未调用工具" not in "".join((event.content or "" for event in retried_events if event.event_type == "text_delta"))
-            async with sessions.begin() as db:
-                exhausted = await create_run(
-                    db,
-                    1,
-                    agent_id=1,
-                    model_id=1,
-                    session_id=missing.session_id,
-                    thread_id=missing.thread_id,
-                    agent_config_version=1,
-                    agent_system_prompt="",
-                    agent_temperature=Decimal("1"),
-                    agent_max_output_tokens=512,
-                    input_text="请生成一个 .txt 文件",
-                    max_model_calls=3,
-                )
-            exhausted_result = await execute_text_run(
-                sessions,
-                exhausted.id,
-                ScriptedModel(responses=[AIMessage(content="第一次只有文字。"), AIMessage(content="第二次仍只有文字。")]),
-                tmp_path / "required-checkpoint.db",
-                resolve_tools=make_worker_tool_resolver(sessions),
-                lease_seconds=2,
-                poll_seconds=0.1,
-            )
-            assert exhausted_result.state == "failed" and exhausted_result.failure_code == "artifact_required"
-            assert exhausted_result.model_call_count == 2
-            async with sessions() as db:
-                assert [item.role for item in await get_owned_messages(db, exhausted.id, 1)] == ["user"]
-            async with sessions.begin() as db:
-                db.add(
-                    AgentSession(
-                        id="10000000-0000-0000-0000-000000000002",
-                        owner_id=1,
-                        agent_id=1,
-                        thread_id="20000000-0000-0000-0000-000000000002",
-                        title="格式检查",
-                    ),
-                )
-                await db.flush()
-                wrong_format = await create_run(
-                    db,
-                    1,
-                    agent_id=1,
-                    model_id=1,
-                    session_id="10000000-0000-0000-0000-000000000002",
-                    thread_id="20000000-0000-0000-0000-000000000002",
-                    agent_config_version=1,
-                    agent_system_prompt="",
-                    agent_temperature=Decimal("1"),
-                    agent_max_output_tokens=512,
-                    input_text="请生成一个 .docx 文件",
-                    max_model_calls=2,
-                )
-            wrong_sandbox = StaticCodeSandbox([{"wrong.txt": "正文".encode("utf-8")}])
-            wrong_result = await execute_text_run(
-                sessions,
-                wrong_format.id,
-                ScriptedModel(
-                    responses=[
-                        AIMessage(
-                            content="",
-                            tool_calls=[
-                                {
-                                    "name": "execute_python",
-                                    "args": {
-                                        "code": "open('/output/wrong.txt', 'w').write('正文')",
-                                    },
-                                    "id": "wrong-format-call",
-                                },
-                            ],
-                        ),
-                        AIMessage(content="文件已生成。"),
-                    ],
-                ),
-                tmp_path / "wrong-format-checkpoint.db",
-                resolve_tools=make_worker_tool_resolver(sessions, sandbox_manager=wrong_sandbox.manager()),
-                lease_seconds=2,
-                poll_seconds=0.1,
-            )
-            assert wrong_result.state == "failed" and wrong_result.failure_code == "artifact_required"
-            async with sessions() as db:
-                wrong_artifact = await db.scalar(select(Artifact).where(Artifact.run_id == wrong_format.id))
-                assert wrong_artifact is not None and wrong_artifact.state == "pending"
-                assert not any(event.event_type == "text_delta" for event in await replay_events(db, wrong_format.id, 1))
         finally:
             await engine.dispose()
 
@@ -3534,7 +2899,7 @@ def test_model_created_office_file_is_published_with_assistant_message(
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         root = tmp_path / "private-artifacts"
         root.mkdir(mode=0o700)
-        monkeypatch.setattr(code_execution_tool_module, "artifact_root", lambda *_args, **_kwargs: root)
+        app_settings = AppSettings(artifact=ArtifactStorageSettings(storage_dir=str(root)))
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
@@ -3564,7 +2929,7 @@ def test_model_created_office_file_is_published_with_assistant_message(
                         is_deleted=0,
                     ),
                 )
-                run = await create_run(db, 1, model_id=1, input_text=f"生成{filename}", max_model_calls=2)
+                run = await create_run(db, 1, model_id=1, input_text=f"生成{filename}", max_model_calls=3)
             office_sandbox = StaticCodeSandbox([{filename: builder()}])
             completed = await execute_text_run(
                 sessions,
@@ -3583,15 +2948,28 @@ def test_model_created_office_file_is_published_with_assistant_message(
                                 },
                             ],
                         ),
+                        AIMessage(
+                            content="",
+                            tool_calls=[
+                                {
+                                    "name": "publish_workspace_file",
+                                    "args": {
+                                        "path": filename,
+                                    },
+                                    "id": "office-publish",
+                                },
+                            ],
+                        ),
                         AIMessage(content="文件已生成。"),
                     ],
                 ),
                 tmp_path / "office-checkpoint.db",
-                resolve_tools=make_worker_tool_resolver(sessions, sandbox_manager=office_sandbox.manager()),
+                resolve_tools=make_worker_tool_resolver(sessions, sandbox_manager=office_sandbox.manager(), settings=app_settings),
                 lease_seconds=2,
                 poll_seconds=0.1,
+                settings=app_settings,
             )
-            assert completed.state == "completed" and completed.tool_call_count == 1
+            assert completed.state == "completed" and completed.tool_call_count == 2
             async with sessions() as db:
                 artifact = await db.scalar(select(Artifact).where(Artifact.run_id == run.id))
                 assert artifact is not None and artifact.state == "ready"
@@ -3730,6 +3108,7 @@ def test_configurable_model_and_execution_deadlines(tmp_path: Path, monkeypatch:
                 timeout_seconds=1 if scenario == "execution_timeout" else None,
                 lease_seconds=2,
                 poll_seconds=0.05,
+                lease_watcher=watch_run,
                 settings=step_settings,
             )
             if scenario == "multiple_calls":
@@ -3945,186 +3324,6 @@ def test_normal_model_stop_is_not_inferred_from_usage(tmp_path: Path, content: s
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("truncated", [False, True])
-@pytest.mark.parametrize("list_artifacts", [False, True])
-def test_first_failed_report_retry_can_continue_after_skill_reads(tmp_path: Path, truncated: bool, list_artifacts: bool) -> None:
-    """兼容首轮仅读 Skill 后在历史产物补救中失败的检查点，继续时不重放失败消息或工具。"""
-
-    async def exercise() -> None:
-        """复现真实会话首轮失败及带 retry 后缀的检查点元数据。"""
-        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'legacy-retry.db'}")
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
-        checkpoint = tmp_path / "legacy-retry-checkpoint.sqlite"
-        skill_text = "---\nname: status\ndescription: Review instructions\n---\n\n# Review\nRead this file only.\n"
-        inspected = inspect_package_files(
-            {
-                "SKILL.md": skill_text.encode("utf-8"),
-            },
-        )
-
-        @tool
-        async def execute_python(code: str) -> str:
-            """提供产物补救入口，测试中不得真正执行。"""
-            raise AssertionError("不得重放或执行代码沙箱工具")
-
-        @tool
-        async def list_session_files() -> str:
-            """仿真本轮真实调用的只读附件列表工具。"""
-            return "[]"
-
-        async def resolve_tools(db, run):
-            """提供已授权的代码执行与只读列表入口。"""
-            return [execute_python, list_session_files], {}
-
-        class ContinueModel(ScriptedModel):
-            """检查新轮次只接收本次有效输入。"""
-
-            async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
-                """拒绝把首轮失败正文和内部文件补救提示当作新轮次上下文。"""
-                human_text = [message.content for message in messages if message.type == "human"]
-                assert human_text == ["请继续审核"]
-                assert not any(isinstance(message, ToolMessage) for message in messages)
-                return await super()._agenerate(messages, stop, run_manager, **kwargs)
-
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-            async with sessions.begin() as db:
-                db.add(Admin(id=1, username="legacy-user", password="unused", role="user", status=1, is_deleted=0))
-                db.add(
-                    ProviderConnection(
-                        id=1,
-                        name="legacy-provider",
-                        name_key="legacy-provider",
-                        kind="openai_compatible",
-                        base_url="http://unused.invalid/v1",
-                        creator_id=1,
-                    ),
-                )
-                db.add(ModelCatalog(id=1, provider_id=1, external_id="fake", display_name="fake", creator_id=1))
-                db.add(AgentConfig(id=1, owner_id=1, name="review", default_model_id=1))
-                db.add(AgentSession(id="legacy-session", agent_id=1, owner_id=1, thread_id="legacy-thread", title="review"))
-                db.add(Skill(id=1, owner_id=1, name="status", description="Review instructions", visibility="private", current_version=1))
-                db.add(
-                    SkillVersion(
-                        skill_id=1,
-                        version=1,
-                        content_hash=inspected.content_hash,
-                        package_artifact_id="art-test-1",
-                        manifest=inspected.manifest,
-                        file_count=inspected.file_count,
-                        total_bytes=inspected.total_bytes,
-                    ),
-                )
-                first = await create_run(
-                    db,
-                    1,
-                    agent_id=1,
-                    model_id=1,
-                    session_id="legacy-session",
-                    thread_id="legacy-thread",
-                    input_text="请生成原始审查报告.docx",
-                    agent_config_version=1,
-                    agent_system_prompt="",
-                    agent_temperature=Decimal("1"),
-                    agent_max_output_tokens=4096,
-                )
-                db.add(RunSkill(run_id=first.id, skill_id=1, skill_version=1))
-            response = AIMessage(
-                content="",
-                tool_calls=[
-                    {
-                        "name": "read_file",
-                        "args": {
-                            "file_path": "/skills/status/SKILL.md",
-                        },
-                        "id": "legacy-skill-read",
-                    },
-                ],
-            )
-            if list_artifacts:
-                response.tool_calls.append(
-                    {
-                        "name": "list_session_files",
-                        "args": {},
-                        "id": "legacy-artifact-list",
-                        "type": "tool_call",
-                    },
-                )
-            response.usage_metadata = {
-                "input_tokens": 10,
-                "output_tokens": 2,
-                "total_tokens": 12,
-            }
-            limited_response = AIMessage(
-                content="",
-                response_metadata={
-                    "finish_reason": "length" if truncated else "stop",
-                },
-                usage_metadata={
-                    "input_tokens": 20,
-                    "output_tokens": 4096,
-                    "total_tokens": 4116,
-                },
-            )
-            failed = await execute_text_run(
-                sessions,
-                first.id,
-                ScriptedModel(responses=[response, limited_response, AIMessage(content="")]),
-                checkpoint,
-                resolve_tools=resolve_tools,
-                lease_seconds=2,
-                poll_seconds=0.1,
-            )
-            expected_failure = "model_output_limit_exceeded" if truncated else "empty_response"
-            assert failed.failure_code == expected_failure
-            assert failed.model_call_count == (2 if truncated else 3) and failed.tool_call_count == (2 if list_artifacts else 1)
-            if truncated:
-                async with sessions() as db:
-                    record = await db.scalar(select(ModelCallRecord).where(ModelCallRecord.run_id == first.id))
-                    assert (record.input_tokens, record.output_tokens) == (30, 4098)
-                    assert failed.reported_total_tokens == 4128
-            async with open_async_checkpointer(checkpoint) as checkpointer:
-                saved = await checkpointer.aget_tuple(
-                    {
-                        "configurable": {
-                            "thread_id": first.thread_id,
-                        },
-                    },
-                )
-                assert saved.metadata["run_id"] == (first.id if truncated else f"{first.id}:retry")
-            async with sessions.begin() as db:
-                followup = await create_run(
-                    db,
-                    1,
-                    agent_id=1,
-                    session_id="legacy-session",
-                    thread_id="legacy-thread",
-                    input_text="请继续审核",
-                    agent_config_version=1,
-                    agent_system_prompt="",
-                    agent_temperature=Decimal("1"),
-                    agent_max_output_tokens=16384,
-                )
-            result = await execute_text_run(
-                sessions,
-                followup.id,
-                ContinueModel(responses=[AIMessage(content="已继续审核")]),
-                checkpoint,
-                lease_seconds=2,
-                poll_seconds=0.1,
-            )
-            assert result.state == "completed", result.failure_code
-            assert result.tool_call_count == 0
-            async with sessions() as db:
-                original = await db.get(AgentRun, first.id)
-                assert original.state == "failed" and original.failure_code == expected_failure
-        finally:
-            await engine.dispose()
-
-    asyncio.run(exercise())
-
-
 @pytest.mark.parametrize("outcome", ["timeout", "success", "connection_error", "provider_timeout", "stream_timeout"])
 def test_model_call_diagnostics_after_successful_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
     """复现三次工具成功后下一次模型超时，核对单次耗时及连接异常日志的隐私边界，正常返回作为对照。"""
@@ -4134,7 +3333,7 @@ def test_model_call_diagnostics_after_successful_tools(tmp_path: Path, monkeypat
 
     monkeypatch.setattr(get_config(), "AGENT_MODEL_CONNECTION_MAX_RETRIES", 0)
     records = []
-    sink = logger.add(records.append, filter=lambda record: record["name"] == "app.services.harness.engine")
+    sink = logger.add(records.append, filter=lambda record: record["name"] == "app.services.harness.graph")
 
     class ReviewModel(ScriptedModel):
         """先返回三次只读调用，再模拟校验后下一次模型长时间未返回。"""

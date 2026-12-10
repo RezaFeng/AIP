@@ -381,7 +381,7 @@ def test_parallel_or_duplicate_ask_user_intercepted_and_self_corrects(tmp_path: 
             assert paused.state == RunState.INTERRUPTED, paused.failure_code
             intercepted = {m.tool_call_id: m for m in model.seen_tool_messages if m.name == "ask_user" and m.status == "error"}
             assert set(intercepted) == {"ask-bad-1", "ask-dup-1", "ask-dup-2"}
-            assert all("禁止在同一轮与其他工具或第二个 ask_user 并行调用" in m.content for m in intercepted.values())
+            assert all("禁止在同一轮与其他工具或重复调用并行执行" in m.content for m in intercepted.values())
 
             int_data = (await client.get(f"/api/v1/runs/{run_id}/interrupt", headers=headers)).json()["data"]
             assert int_data["payload"]["question"]["question"] == "请确认版本"

@@ -99,7 +99,6 @@ def test_run_context_is_immutable_and_initializes_middleware() -> None:
         authorization=RunAuthorizationSnapshot(
             allowed_names=frozenset({"t1"}),
             tool_aliases={"alias_t1": "t1", "ignored": "missing"},
-            skill_paths=frozenset({"/skills/demo/SKILL.md"}),
         ),
         settings=settings,
     )
@@ -120,7 +119,6 @@ def test_run_context_is_immutable_and_initializes_middleware() -> None:
     assert context.authorization.tool_aliases == {"alias_t1": "t1", "ignored": "missing"}
     assert scheduler.tool_timeout_seconds == 15
     assert scheduler.tool_call_semaphore._value == 3
-    assert context.authorization.skill_paths == frozenset({"/skills/demo/SKILL.md"})
     assert scheduler.deferred_tools == {}
     assert scheduler.session_allowed_names == frozenset()
 

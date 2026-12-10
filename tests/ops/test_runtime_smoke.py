@@ -18,6 +18,8 @@ from pathlib import Path
 from urllib.error import URLError
 from urllib.request import Request as UrlRequest, urlopen
 from uuid import uuid4
+from sqlalchemy.ext.asyncio import create_async_engine
+import app.db.session as db_session_module
 from app.core import config
 from app.core.middleware import RequestLoggingMiddleware
 from app.main import app
@@ -30,8 +32,16 @@ from tests.support.paths import REPO_ROOT
 PROJECT_ROOT = REPO_ROOT
 
 
-def test_health() -> None:
+def test_health(tmp_path: Path, monkeypatch) -> None:
     """验证基础健康检查接口可访问。"""
+    isolated_engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'health.db'}")
+
+    async def _prepare() -> None:
+        async with isolated_engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+
+    asyncio.run(_prepare())
+    monkeypatch.setattr(db_session_module, "engine", isolated_engine)
     with TestClient(app) as client:
         response = client.get("/api/v1/health")
     assert response.status_code == 200

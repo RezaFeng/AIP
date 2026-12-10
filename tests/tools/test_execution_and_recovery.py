@@ -31,6 +31,7 @@ from app.services.tools.call_runner import execute_governed_tool_call
 from app.services.tools.execution import ToolNotSentError
 from app.services.tools.registry import ToolSpec, attach_tool_spec
 from app.services.tools.user_tools import snapshot_run_tools
+from app.services.worker.monitor import watch_run
 
 
 # ── test_tool_arguments ──
@@ -380,6 +381,7 @@ def test_read_tool_exceptions_return_sanitized_tool_message_for_model_recovery(t
                 timeout_seconds=15,
                 lease_seconds=2,
                 poll_seconds=0.1,
+                lease_watcher=watch_run,
             )
             assert result.state == RunState.COMPLETED
             assert observed[0][0] == "error" and observed[0][1]["error"] == RunCallFailure.EXECUTION_ERROR
@@ -411,7 +413,7 @@ def test_write_tool_behavior_not_sent_vs_result_unknown_and_run_conflict(tmp_pat
             @tool
             async def write_not_sent() -> str:
                 """调用尚未发出前在预检阶段失败。"""
-                raise ToolNotSentError("MCP 凭据未授权共享")
+                raise ToolNotSentError("MCP 凭据未授权共享", failure_code=RunCallFailure.PERMISSION_DENIED)
 
             @tool
             async def write_boom() -> str:

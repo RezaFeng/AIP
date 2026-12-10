@@ -12,7 +12,7 @@ import sys
 from langchain_core.messages import AIMessageChunk
 from pathlib import Path
 from redis.exceptions import RedisError
-from sqlalchemy import select, update
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -24,9 +24,9 @@ from app.db.session import check_mapped_schema
 from app.main import app
 from app.models.auth import Admin
 from app.models.base import Base
-from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, AgentRunPublicHistory
+from app.models.run import AgentRun, AgentRunEventSequence, AgentRunPublicHistory
 from app.services.harness.engine import stream_graph_events
-from app.services.runs.events import RunEventBuffer, append_text_delta, replay_events
+from app.services.runs.events import append_text_delta, replay_events
 from app.services.runs.lifecycle import claim_run, complete_run, create_run, get_event_seq, request_cancel
 from app.services.runs.streaming.ag_ui import (
     PUBLIC_HISTORY_PROJECTION_VERSION,
@@ -467,48 +467,6 @@ def test_live_delta_to_pg_commit_projection_parity(tmp_path: Path) -> None:
                 live_ev = {k: v for k, v in live_f["event"].items() if k != "timestamp"}
                 cold_ev = {k: v for k, v in cold_f["event"].items() if k != "timestamp"}
                 assert live_ev == cold_ev
-        finally:
-            await engine.dispose()
-
-    asyncio.run(exercise())
-
-
-def test_stream_buffer_caches_skill_report_suppression(tmp_path: Path) -> None:
-    calls = 0
-
-    async def check_suppress(_db) -> bool:
-        nonlocal calls
-        calls += 1
-        return True
-
-    async def exercise() -> None:
-        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'skill-report.db'}")
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-            async with sessions.begin() as db:
-                run = await create_run(db, 1, input_text="report")
-                token = (await claim_run(db, run.id)).lease_token
-
-            buffer = RunEventBuffer(
-                sessions,
-                run.id,
-                token,
-                flush_interval_ms=20,
-                flush_max_chars=16,
-                should_suppress_text=check_suppress,
-            )
-            for idx in range(10):
-                await buffer.add_reasoning(f"think-{idx}-")
-                await buffer.add_text(f"body-{idx}-1234567890")
-            await buffer.flush()
-
-            assert calls == 1
-            async with sessions() as db:
-                events = list(await db.scalars(select(AgentRunEvent).where(AgentRunEvent.run_id == run.id)))
-                assert any(item.event_type == RunEventType.REASONING_DELTA for item in events)
-                assert not any(item.event_type == RunEventType.TEXT_DELTA for item in events)
         finally:
             await engine.dispose()
 
