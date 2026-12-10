@@ -84,8 +84,18 @@ async def test_artifact_office_and_pdf_previews(tmp_path: Path, monkeypatch: pyt
         files = [
             ("report.docx", build_docx_bytes("# 标题\n正文段落内容"), "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "html"),
             ("doc.pdf", build_pdf_bytes("PDF 正文测试"), "application/pdf", "html"),
-            ("sheet.xlsx", build_xlsx_bytes([("汇总", [["项目", "金额"], ["云资源", 120]])]), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "sheets"),
-            ("deck.pptx", build_pptx_bytes([{"title": "第一页", "bullets": ["要点 A"], "notes": "备注内容"}]), "application/vnd.openxmlformats-officedocument.presentationml.presentation", "html"),
+            (
+                "sheet.xlsx",
+                build_xlsx_bytes([("汇总", [["项目", "金额"], ["云资源", 120]])]),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "sheets",
+            ),
+            (
+                "deck.pptx",
+                build_pptx_bytes([{"title": "第一页", "bullets": ["要点 A"], "notes": "备注内容"}]),
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                "html",
+            ),
         ]
         for filename, content, mime, expected_kind in files:
             up = await client.post("/api/v2/artifacts", headers=h1, files=[("files", (filename, content, mime))])

@@ -2,7 +2,6 @@
 """API v2 全域核心契约测试：RFC 9457、ETag/If-Match、Idempotency-Key、纯 GET/POST、多槽位默认模型、异步评测与原生会话流。"""
 
 from pathlib import Path
-from unittest.mock import patch
 from uuid import uuid4
 
 from langchain_core.messages import AIMessage

@@ -12,6 +12,7 @@ from pathlib import Path
 # ── test_worker_logging ──
 
 @pytest.mark.parametrize("preexisting", [False, True])
+@pytest.mark.slow
 def test_worker_output_keeps_latest_logs_within_limit(tmp_path: Path, preexisting: bool) -> None:
     """持续输出或已有超限日志时都清理头部，并保留标准流及子进程的最新输出。"""
     log_path = tmp_path / "logs" / "worker.log"
@@ -53,6 +54,7 @@ print('latest-end', flush=True)
 
 
 @pytest.mark.parametrize("stop_signal", [signal.SIGINT, signal.SIGTERM])
+@pytest.mark.slow
 def test_worker_logging_drains_on_shutdown_signal(tmp_path: Path, stop_signal: int) -> None:
     """开发启动器发送退出信号时，异常展开与退出前的日志也应完整落盘。"""
     log_path = tmp_path / "worker.log"
@@ -74,6 +76,7 @@ finally:
     assert b"latest-shutdown\n" in log_path.read_bytes()
 
 
+@pytest.mark.slow
 def test_existing_oversized_worker_log_is_trimmed_at_startup(tmp_path: Path) -> None:
     """即使启动后没有新日志，也要立即收缩已有超限文件并保留原文件标识。"""
     log_path = tmp_path / "worker.log"
@@ -100,6 +103,7 @@ def test_existing_oversized_worker_log_is_trimmed_at_startup(tmp_path: Path) -> 
     assert content.endswith(b"latest-existing\n")
 
 
+@pytest.mark.slow
 def test_default_worker_log_limit_handles_a_long_unicode_line(tmp_path: Path) -> None:
     """实际输出超过 50 MiB 的无换行中文内容，验证默认容量及末尾日志保留。"""
     log_path = tmp_path / "worker.log"
@@ -126,6 +130,7 @@ os.write(2, b'\\nlatest-long-line\\n')
         assert b"latest-long-line" in stream.read()
 
 
+@pytest.mark.slow
 def test_container_worker_keeps_standard_streams_and_child_output(tmp_path: Path) -> None:
     """容器模式向 Docker 保留标准流和子进程输出，退出时不创建本机日志文件。"""
     log_path = tmp_path / "worker.log"

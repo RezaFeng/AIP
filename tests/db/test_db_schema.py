@@ -8,7 +8,10 @@ import sqlite3
 import subprocess
 import sys
 
+import pytest
 import sqlalchemy as sa
+
+pytestmark = pytest.mark.slow
 
 
 def _run_alembic(db_path: Path, *args: str) -> None:
@@ -61,11 +64,13 @@ def test_artifacts_migration_113_roundtrip(tmp_path: Path) -> None:
     _run_alembic(db_path, "upgrade", "112")
     with sqlite3.connect(db_path) as conn:
         conn.execute(
-            "INSERT INTO yp_run_artifact_read (run_id, owner_id, source_artifact_id, create_time, update_time, create_timestamp, update_timestamp, is_deleted, status) "
+            "INSERT INTO yp_run_artifact_read "
+            "(run_id, owner_id, source_artifact_id, create_time, update_time, create_timestamp, update_timestamp, is_deleted, status) "
             "VALUES ('r1', 1, 'a1', '2026-12-10 00:00:00', '2026-12-10 00:00:00', 1, 1, 0, 1)"
         )
         conn.execute(
-            "INSERT INTO yp_run_artifact_read (run_id, owner_id, source_artifact_id, create_time, update_time, create_timestamp, update_timestamp, is_deleted, status) "
+            "INSERT INTO yp_run_artifact_read "
+            "(run_id, owner_id, source_artifact_id, create_time, update_time, create_timestamp, update_timestamp, is_deleted, status) "
             "VALUES ('r1', 1, 'a1', '2026-12-10 00:00:01', '2026-12-10 00:00:01', 2, 2, 0, 1)"
         )
         conn.commit()

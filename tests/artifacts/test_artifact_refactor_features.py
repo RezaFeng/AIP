@@ -520,6 +520,7 @@ def test_quota_precheck_owner_lock_tool_result_o1_pagination_and_concurrent_migr
     asyncio.run(exercise())
 
 
+@pytest.mark.slow
 def test_alembic_migration_112_upgrade_downgrade_roundtrip(tmp_path: Path) -> None:
     """验证 Alembic 111 -> 112 -> 111 -> 112 在 SQLite 下幂等升降级。"""
     worktree_root = Path(__file__).resolve().parents[2]

@@ -5,9 +5,8 @@ from contextlib import asynccontextmanager
 import json
 from pathlib import Path
 import re
-from unittest.mock import patch
-from urllib.parse import parse_qs, urlsplit
-from uuid import NAMESPACE_URL, uuid4, uuid5
+from urllib.parse import urlsplit
+from uuid import uuid4
 
 from ag_ui.encoder import EventEncoder
 from fastapi.responses import StreamingResponse
