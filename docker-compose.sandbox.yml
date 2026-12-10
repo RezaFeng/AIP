@@ -35,8 +35,6 @@ services:
   api:
     environment:
       YPOINT_SANDBOX_REQUIRED: "1"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     depends_on:
       sandbox:
         condition: service_healthy
@@ -44,8 +42,6 @@ services:
   worker:
     environment:
       YPOINT_SANDBOX_REQUIRED: "1"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     depends_on:
       sandbox:
         condition: service_healthy

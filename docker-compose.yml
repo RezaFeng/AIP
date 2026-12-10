@@ -86,6 +86,8 @@ x-server: &server
   mem_limit: ${YPOINT_SERVER_MEMORY:-2g}
   cpus: ${YPOINT_SERVER_CPUS:-2.0}
   stop_grace_period: 90s
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
   logging: *logging
   networks: [ backend ]
 

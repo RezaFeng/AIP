@@ -468,6 +468,16 @@ def test_compose_removes_docker_sock_from_api_and_worker() -> None:
     sbx_svc = (sandbox_override.get("services") or {}).get("sandbox")
     assert sbx_svc is not None, "docker-compose.sandbox.yml 必须声明独立 sandbox 服务"
     assert "healthcheck" in sbx_svc
+    assert "host.docker.internal:host-gateway" in (sbx_svc.get("extra_hosts") or [])
+
+
+def test_base_compose_declares_host_gateway_for_api_and_worker() -> None:
+    """基础 Compose 必须为 api 与 worker 声明 host-gateway，防止未带 --sandbox 重建时丢失宿主机映射。"""
+    base = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    services = base.get("services") or {}
+    for svc_name in ("api", "worker"):
+        extra_hosts = (services.get(svc_name) or {}).get("extra_hosts") or []
+        assert "host.docker.internal:host-gateway" in extra_hosts, f"{svc_name} 缺少 host.docker.internal:host-gateway"
 
 
 def test_prune_tool_resources_reaps_expired_dir_even_with_active_lease(tmp_path: Path) -> None:
