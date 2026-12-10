@@ -28,7 +28,7 @@ export function useRuntimeLimits(active = true) {
     let current = true;
     setError("");
     setLimits(null);
-    request<RuntimeLimits>("/agents/runtime-limits").then(value => {
+    request<RuntimeLimits>("/platform/runtime-limits").then(value => {
       if (current) setLimits(value);
     }).catch((failure: unknown) => {
       if (current) setError(failure instanceof Error ? failure.message : "运行配置加载失败");

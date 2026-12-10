@@ -337,7 +337,7 @@ function ProviderEditor({ open, provider, kinds, onClose, onSaved }: {
           onSaved();
           return;
         }
-        await updateProvider(provider.id, changes);
+        await updateProvider(provider.id, changes, provider.version);
       } else {
         await createProvider({ ...draft, kind: values.kind });
       }
@@ -692,7 +692,7 @@ function ModelEditor({ open, model, providers, initialProvider, onClose, onSaved
           onSaved();
           return;
         }
-        await updateModel(model.id, changes);
+        await updateModel(model.id, changes, model.version);
       } else {
         await createModel(draft);
       }
@@ -974,7 +974,7 @@ export default function ModelCatalog() {
                 okText: "删除",
                 okButtonProps: { danger: true },
                 cancelText: "取消",
-                onOk: () => perform(`delete-provider-${row.id}`, () => deleteProvider(row.id), "通道已删除"),
+                onOk: () => perform(`delete-provider-${row.id}`, () => deleteProvider(row.id, row.version), "通道已删除"),
               })
             }
           />
@@ -1085,7 +1085,7 @@ export default function ModelCatalog() {
                     okText: "删除",
                     okButtonProps: { danger: true },
                     cancelText: "取消",
-                    onOk: () => perform(`delete-model-${row.id}`, () => deleteModel(row.id), "模型已删除"),
+                    onOk: () => perform(`delete-model-${row.id}`, () => deleteModel(row.id, row.version), "模型已删除"),
                   }),
               },
             ],

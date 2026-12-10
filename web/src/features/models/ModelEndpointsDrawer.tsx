@@ -98,7 +98,7 @@ export function ModelEndpointsDrawer({ model, providers, onChanged, onClose }: {
     setBusyId(endpoint.id);
     setError("");
     try {
-      await updateModelEndpoint(model.id, endpoint.id, { enabled });
+      await updateModelEndpoint(model.id, endpoint.id, { enabled }, endpoint.version);
       message.success(enabled ? "节点已启用" : "节点已停用");
       await load();
       await onChanged();
@@ -119,7 +119,7 @@ export function ModelEndpointsDrawer({ model, providers, onChanged, onClose }: {
       await updateModelEndpoint(model.id, endpoint.id, {
         priority: edited.priority,
         weight: edited.weight,
-      });
+      }, endpoint.version);
       message.success("节点权重与优先级已更新");
       await load();
     } catch (failure) {
@@ -141,7 +141,7 @@ export function ModelEndpointsDrawer({ model, providers, onChanged, onClose }: {
         setBusyId(endpoint.id);
         setError("");
         try {
-          await deleteModelEndpoint(model.id, endpoint.id);
+          await deleteModelEndpoint(model.id, endpoint.id, endpoint.version);
           message.success("副本节点已删除");
           await load();
           await onChanged();

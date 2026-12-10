@@ -10,16 +10,22 @@ export type PlatformRunPage = {
   window_started_at: string;
   window_ended_at: string;
   through: number;
+  page_size: number;
   size: number;
   page: number;
   total: number;
   totals: { runs: number; successes: number; eligible: number; reported_tokens: number | null };
-  items: { id: string; state: string; create_time: string; owned: boolean }[];
+  items: { id: string; state: string; created_at?: string; create_time: string; owned: boolean }[];
 };
 
-export function listPlatformRuns(window: PlatformWindow, size: number, page = 1, state?: string, through?: number) {
-  const query = new URLSearchParams({ window, size: String(size), page: String(page) });
+export async function listPlatformRuns(window: PlatformWindow, size: number, page = 1, state?: string, through?: number): Promise<PlatformRunPage> {
+  const query = new URLSearchParams({ window, page_size: String(size), page: String(page) });
   if (state) query.set("state", state);
   if (through) query.set("through", String(through));
-  return request<PlatformRunPage>("/runs/platform?" + query);
+  const data = await request<PlatformRunPage>("/platform/runs?" + query);
+  return {
+    ...data,
+    size: data.page_size,
+    items: data.items.map((item) => ({ ...item, create_time: item.created_at ?? item.create_time ?? "" })),
+  };
 }

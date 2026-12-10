@@ -1,6 +1,6 @@
 import { useCallback, useState } from "react";
 import { Alert, Button, Empty, Skeleton, Tag } from "antd";
-import { ApiError, getRunInterrupt, getRunMessages, request, type RunInterrupt, type SessionRun } from "@/lib/api";
+import { ApiError, getRunInterrupt, getRunMessages, getRunSpans, type RunInterrupt, type RunSpan, type SessionRun } from "@/lib/api";
 import { elapsedLabel } from "@/lib/chat-format";
 import { MessageContent } from "@/components/MessageContent";
 import MessageFiles from "@/components/MessageFiles";
@@ -68,15 +68,7 @@ function InterruptDetails({ run }: { run: SessionRun }) {
   </>;
 }
 
-type ModelCall = {
-  sequence: number; model_id: number | null; operation: string | null; started_at: string; finished_at: string | null;
-  status: "running" | "succeeded" | "failed" | "timed_out" | "cancelled" | "unknown";
-  elapsed_ms: number | null; total_tokens: number | null; input_tokens: number | null; output_tokens: number | null;
-  upstream_status_code: number | null; failure_code: string | null;
-};
-type ModelCallPage = { items: ModelCall[]; model_call_count: number; next_after: number | null };
-
-const modelCallStatus = {
+const modelCallStatus: Record<string, [string, string]> = {
   running: ["运行中", "processing"], succeeded: ["成功", "success"], failed: ["失败", "error"],
   timed_out: ["超时", "warning"], cancelled: ["已取消", "default"], unknown: ["结果未知", "default"],
 };
@@ -84,29 +76,31 @@ const modelCallStatus = {
 function ModelCalls({ run }: { run: SessionRun }) {
   const [cursors, setCursors] = useState([0]);
   const cursor = cursors[cursors.length - 1];
-  const load = useCallback(() => request<ModelCallPage>(
-    "/runs/" + encodeURIComponent(run.id) + "/model-calls?after=" + cursor,
-  ), [cursor, run.id, run.state, run.model_call_count]);
+  const load = useCallback(() => getRunSpans(run.id, { kind: "model", cursor, limit: 50 }), [cursor, run.id, run.state, run.model_call_count]);
   const { data, error, loading, refresh } = useResourceQuery(load, null);
+  const nextCursor = data?.next_cursor != null ? Number(data.next_cursor) : null;
   return <>
     {error ? <ReadError error={error} retry={refresh} /> : loading ? <Skeleton active paragraph={{ rows: 2 }} />
       : data?.items.length ? <ol className="trace-model-calls">
-        {data.items.map(row => <li key={row.sequence}>
-          <header><strong>{row.operation === "summary" ? "上下文摘要" : row.operation === "chat" ? "对话请求" : "模型请求"}
-            {row.model_id != null && ` · 模型 #${row.model_id}`}</strong>
-            <Tag color={modelCallStatus[row.status][1]}>{modelCallStatus[row.status][0]}</Tag></header>
-          <dl className="trace-detail-fields">
-            <dt>开始</dt><dd>{traceTime(row.started_at)}</dd>
-            {row.finished_at && <><dt>结束</dt><dd>{traceTime(row.finished_at)}</dd></>}
-            <dt>耗时</dt><dd>{row.elapsed_ms == null ? "未记录" : elapsedLabel(row.elapsed_ms)}</dd>
-            <dt>Token</dt><dd>输入 {row.input_tokens ?? "—"} / 输出 {row.output_tokens ?? "—"} / 总计 {row.total_tokens ?? "—"}</dd>
-            {(row.failure_code || row.upstream_status_code) && <><dt>错误</dt><dd>{[row.failure_code, row.upstream_status_code].filter(Boolean).join(" · ")}</dd></>}
-          </dl>
-        </li>)}
-      </ol> : <p>{data?.model_call_count ? "本轮历史缺少逐次调用事件。" : "本轮暂无模型请求。"}</p>}
+        {data.items.map((row: RunSpan) => {
+          const [statusLabel, statusColor] = modelCallStatus[row.status] ?? ["未知", "default"];
+          return <li key={row.span_id}>
+            <header><strong>{row.operation === "summary" ? "上下文摘要" : row.operation === "chat" ? "对话请求" : "模型请求"}
+              {row.model_id != null && ` · 模型 #${row.model_id}`}</strong>
+              <Tag color={statusColor}>{statusLabel}</Tag></header>
+            <dl className="trace-detail-fields">
+              {row.started_at && <><dt>开始</dt><dd>{traceTime(row.started_at)}</dd></>}
+              {row.finished_at && <><dt>结束</dt><dd>{traceTime(row.finished_at)}</dd></>}
+              <dt>耗时</dt><dd>{row.elapsed_ms == null ? "未记录" : elapsedLabel(row.elapsed_ms)}</dd>
+              <dt>Token</dt><dd>输入 {row.input_tokens ?? "—"} / 输出 {row.output_tokens ?? "—"} / 总计 {row.total_tokens ?? "—"}</dd>
+              {(row.failure_code || row.upstream_status_code) && <><dt>错误</dt><dd>{[row.failure_code, row.upstream_status_code].filter(Boolean).join(" · ")}</dd></>}
+            </dl>
+          </li>;
+        })}
+      </ol> : <p>{run.model_call_count ? "本轮历史缺少逐次调用事件。" : "本轮暂无模型请求。"}</p>}
     {!error && !loading && <div className="history-pager">
       {cursors.length > 1 && <Button size="small" onClick={() => setCursors(cursors.slice(0, -1))}>上一页</Button>}
-      {data?.next_after != null && <Button size="small" onClick={() => setCursors([...cursors, data.next_after!])}>下一页</Button>}
+      {nextCursor != null && Number.isFinite(nextCursor) && <Button size="small" onClick={() => setCursors([...cursors, nextCursor])}>下一页</Button>}
       {data && <Button size="small" onClick={refresh}>刷新调用</Button>}
     </div>}
   </>;

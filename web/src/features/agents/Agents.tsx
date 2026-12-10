@@ -205,7 +205,7 @@ export default function Agents() {
     setDeleting(true);
     setDetailError("");
     try {
-      await deleteAgent(agent.id);
+      await deleteAgent(agent.id, agent.version);
       if (request === detailRequest.current) closeDetail();
       message.success("Agent 已删除");
       refresh();

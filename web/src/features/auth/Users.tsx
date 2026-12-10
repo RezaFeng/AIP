@@ -72,7 +72,7 @@ export default function Users({ currentUserId }: { currentUserId: number }) {
   async function toggle(user: ManagedUser) {
     setUpdating(user.id);
     try {
-      await setUserStatus(user.id, user.status === 1 ? 0 : 1);
+      await setUserStatus(user.id, user.status === 1 ? 0 : 1, user.version);
       refresh((value) => value + 1);
       message.success(user.status === 1 ? "用户已停用" : "用户已启用");
     } catch (failure) {

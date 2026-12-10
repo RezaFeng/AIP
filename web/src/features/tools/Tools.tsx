@@ -292,7 +292,7 @@ export default function Tools({ userId, section = "tools" }: { userId: number; s
   </>;
   const actions = (item: UserTool) => item.owner_id === userId ? <Space wrap size="small">
     <Button type="text" icon={<Pencil size={16} />} aria-label="编辑" onClick={() => void openEditor(item)}>编辑</Button>
-    <Popconfirm title="删除脚本工具？" onConfirm={async () => { try { await deleteUserTool(item.id); await reload(); } catch (failure) { message.error(errorText(failure)); } }}>
+    <Popconfirm title="删除脚本工具？" onConfirm={async () => { try { await deleteUserTool(item.id, item.current_version); await reload(); } catch (failure) { message.error(errorText(failure)); } }}>
       <Button type="text" danger icon={<Trash2 size={16} />} aria-label="删除">删除</Button>
     </Popconfirm>
   </Space> : <span className="resource-muted">他人公开</span>;

@@ -3,9 +3,8 @@ import { EventSchema } from "@ag-ui/core/schemas";
 import { createParser } from "eventsource-parser";
 import {
   ApiError,
-  getAgUiSnapshot,
-  issueRunStreamTicket,
-  runStreamUrl,
+  getRun,
+  openRunEventStream,
   type AgUiStream,
   type SessionRun,
   type TaskItemStatus,
@@ -312,7 +311,6 @@ export function observeProcess(
 ): () => void {
   let active = true;
   let cursor = 0;
-  let stream: EventSource | null = null;
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let timer: number | undefined;
   const controller = new AbortController();
@@ -360,8 +358,6 @@ export function observeProcess(
   };
 
   const retry = () => {
-    stream?.close();
-    stream = null;
     if (active) {
       callbacks.onConnection?.(true);
       window.clearTimeout(timer);
@@ -369,89 +365,11 @@ export function observeProcess(
     }
   };
 
-  async function connect() {
+  async function consumeResponse(response: Response, replayMode = false) {
+    let finished = false;
     try {
-      let through: number | undefined;
-      let snapshot;
-      do {
-        snapshot = await getAgUiSnapshot(runId, cursor, through, controller.signal);
-        if (!active) return;
-        through = snapshot.through;
-        snapshot.events.forEach((frame) => apply(frame, true));
-      } while (snapshot.has_more);
-      callbacks.onRun(snapshot.run);
-      if (resourcesOnly && snapshot.resources_complete) {
-        callbacks.onResource?.();
-        return;
-      }
-      if (!live || !active || callbacks.shouldSubscribe?.(snapshot) === false) return;
-      await issueRunStreamTicket(runId);
-      if (!active) return;
-      stream = new EventSource(runStreamUrl(runId, cursor));
-      stream.onopen = () => {
-        if (active) callbacks.onConnection?.(false);
-      };
-      stream.onmessage = (message) => {
-        if (!active) return;
-        try {
-          apply(readFrame(message.lastEventId, message.data));
-        } catch {
-          retry();
-        }
-      };
-      stream.addEventListener("y-point.run-state", (message) => {
-        if (!active) return;
-        try {
-          callbacks.onRun(JSON.parse((message as MessageEvent).data) as SessionRun);
-        } catch {
-          retry();
-        }
-      });
-      stream.addEventListener("y-point.resource", () => {
-        if (!active) return;
-        callbacks.onResource?.();
-        if (resourcesOnly) {
-          active = false;
-          stream?.close();
-        }
-      });
-      for (const name of ["y-point.subagent-state", "y-point.subagent-frame", "y-point.subagent-resource"]) {
-        stream.addEventListener(name, (message) => {
-          if (!active) return;
-          try {
-            handleSubagentEvent(name, (message as MessageEvent).data);
-          } catch {
-            // Ignore malformed subagent telemetry frame rather than tearing down primary stream.
-          }
-        });
-      }
-      stream.onerror = retry;
-    } catch (error) {
-      if (!active) return;
-      if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
-        callbacks.onDenied?.();
-        active = false;
-        return;
-      }
-      retry();
-    }
-  }
-
-  async function consumePost(connection: AgUiStream) {
-    try {
-      if (connection.after > 0) {
-        let through: number | undefined;
-        do {
-          const snapshot = await getAgUiSnapshot(runId, cursor, through, controller.signal);
-          if (!active) return;
-          through = snapshot.through;
-          snapshot.events.filter((frame) => frame.sequence <= connection.after).forEach((frame) => apply(frame, true));
-          if (!snapshot.has_more && cursor < connection.after) throw new Error("审批恢复游标缺少历史事件");
-        } while (cursor < connection.after);
-      }
-      if (!active) return;
+      if (!active || !response.body) return;
       callbacks.onConnection?.(false);
-      let finished = false;
       const parser = createParser({
         onEvent: (message) => {
           if (!active || finished) return;
@@ -463,12 +381,16 @@ export function observeProcess(
             }
             if (message.event === "y-point.resource") {
               callbacks.onResource?.();
+              if (resourcesOnly) {
+                finished = true;
+                active = false;
+              }
               return;
             }
             throw new Error("标准流包含非协议通知");
           }
           const frame = readFrame(message.id || "", message.data);
-          apply(frame);
+          apply(frame, replayMode);
           if (frame.event.type === "RUN_ERROR") {
             finished = true;
           } else if (frame.event.type === "RUN_FINISHED" && !isDelegationInterruptEvent(frame.event)) {
@@ -476,7 +398,7 @@ export function observeProcess(
           }
         },
       });
-      reader = connection.response.body!.getReader();
+      reader = response.body.getReader();
       const decoder = new TextDecoder();
       while (active && !finished) {
         const chunk = await reader.read();
@@ -486,21 +408,52 @@ export function observeProcess(
         }
         parser.feed(decoder.decode(chunk.value, { stream: true }));
       }
-      if (active && !finished) retry();
-    } catch {
-      if (active) retry();
+      if (active && !finished && live) retry();
+    } catch (error) {
+      if (!active) return;
+      if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
+        callbacks.onDenied?.();
+        active = false;
+        return;
+      }
+      if (live) retry();
     } finally {
       await reader?.cancel().catch(() => undefined);
-      if (!connection.response.body?.locked) await connection.response.body?.cancel().catch(() => undefined);
+      if (!response.body?.locked) await response.body?.cancel().catch(() => undefined);
     }
   }
 
-  if (initial) void consumePost(initial);
+  async function connect() {
+    try {
+      const run = await getRun(runId, controller.signal);
+      if (!active) return;
+      callbacks.onRun(run);
+      const terminal = ["completed", "failed", "cancelled", "timed_out"].includes(run.state);
+      if (callbacks.shouldSubscribe?.({ run, resources_complete: terminal }) === false && !live) {
+        return;
+      }
+      const response = await openRunEventStream(runId, cursor, controller.signal, true);
+      if (!active) {
+        await response.body?.cancel().catch(() => undefined);
+        return;
+      }
+      await consumeResponse(response, terminal);
+    } catch (error) {
+      if (!active) return;
+      if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
+        callbacks.onDenied?.();
+        active = false;
+        return;
+      }
+      retry();
+    }
+  }
+
+  if (initial) void consumeResponse(initial.response, false);
   else void connect();
   return () => {
     active = false;
     controller.abort();
-    stream?.close();
     window.clearTimeout(timer);
     void reader?.cancel().catch(() => undefined);
     if (initial && !initial.response.body?.locked) void initial.response.body?.cancel().catch(() => undefined);

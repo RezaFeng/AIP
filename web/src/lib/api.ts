@@ -1,18 +1,33 @@
-import type { Message, RunAgentInput } from "@ag-ui/core";
+import type { Message } from "@ag-ui/core";
 import type { AgUiFrame } from "./ag-ui";
-const API_ROOT = "/api/v1";
-const browserAuthHeaders = { "X-YP-Browser": "1" };
+
+const API_ROOT = "/api/v2";
 const sessionChannel = new BroadcastChannel("yp:auth");
 sessionStorage.removeItem("yp.access_token");
 sessionStorage.removeItem("yp.refresh_token");
 
-type Envelope<T> = { code: number; message: string; data: T };
+export type ValidationIssue = {
+  field: string;
+  code: string;
+  message: string;
+};
+
+type ProblemDetail = {
+  code?: string;
+  title?: string;
+  status?: number;
+  detail?: string;
+  request_id?: string;
+  errors?: ValidationIssue[];
+  data?: unknown;
+};
 
 export type User = {
   id: number;
   username: string | null;
   nickname: string | null;
   role: string;
+  version?: number;
 };
 
 export type ModelThinkingMode = "auto" | "enabled" | "disabled";
@@ -64,6 +79,8 @@ export type Agent = {
   skill_ids: number[];
   tool_ids: number[];
   mcp_connections?: AgentMcpConnection[];
+  created_at?: string;
+  updated_at?: string;
   create_time?: string;
   update_time: string;
 };
@@ -77,6 +94,8 @@ export type DefaultAgentSummary = {
   is_system_default: boolean;
   enabled: boolean;
   can_edit: boolean;
+  version?: number;
+  config?: Agent | null;
 };
 
 export type MentionedAgent = {
@@ -106,10 +125,12 @@ export type Model = {
   max_output_tokens: number | null;
   embedding_dimensions: number | null;
   dialect_config: Record<string, unknown>;
-  is_default: boolean;
-  default_slot: ModelDefaultSlot | null;
+  is_default?: boolean;
+  default_slot?: ModelDefaultSlot | null;
+  default_slots?: ModelDefaultSlot[];
   endpoint_count: number;
   status: number | null;
+  version: number;
 };
 
 export type AgentModelOption = Pick<Model, "id" | "display_name" | "context_window"> & {
@@ -142,6 +163,7 @@ export type Provider = {
   max_concurrency: number | null;
   remark: string | null;
   status: number | null;
+  version: number;
   creator_id?: number;
 };
 export type ProviderDraft = {
@@ -188,6 +210,7 @@ export type ModelEndpoint = {
   max_concurrency: number | null;
   enabled: boolean;
   remark: string | null;
+  version: number;
 };
 export type ModelEndpointDraft = {
   provider_id: number;
@@ -240,17 +263,36 @@ export type ModelCall = {
   output_tokens: number | null;
   cached_input_tokens: number | null;
   reasoning_tokens: number | null;
+  created_at?: string;
   create_time: string;
 };
-export type ModelCallPage = { records: ModelCall[]; page: number; size: number; total: number };
+export type ModelCallPage = { items: ModelCall[]; records: ModelCall[]; page: number; page_size: number; size: number; total: number };
 
-type Tokens = { access_token: string; session_id: string; expires_in: number };
+type BrowserSessionTokens = { access_token: string; session_id: string; expires_in: number; token_type: string };
 
 export class ApiError extends Error {
-  constructor(message: string, public status: number, public code?: number, public data?: unknown) {
+  constructor(
+    message: string,
+    public status: number,
+    public code?: string,
+    public data?: unknown,
+    public requestId?: string,
+    public errors?: ValidationIssue[],
+  ) {
     super(message);
     this.name = "ApiError";
   }
+}
+
+export function ifMatchHeader(version: number): Record<string, string> {
+  return { "If-Match": `"v${version}"` };
+}
+
+export function idempotencyKeyHeader(key?: string): Record<string, string> {
+  const value = key || (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  return { "Idempotency-Key": value };
 }
 
 let accessToken: string | null = null;
@@ -272,16 +314,27 @@ function expireSession(): void {
 sessionChannel.onmessage = () => expireSession();
 
 async function readResponse<T>(response: Response): Promise<T> {
-  let payload: Envelope<T> | undefined;
-  try {
-    payload = (await response.json()) as Envelope<T>;
-  } catch {
-    throw new ApiError("服务端返回了无法读取的响应", response.status);
+  if (response.status === 204) {
+    return undefined as T;
   }
-  if (!response.ok || payload.code >= 400) {
-    throw new ApiError(payload.message || "请求失败", response.status, payload.code, payload.data);
+  const text = await response.text();
+  let payload: unknown;
+  if (text) {
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      if (!response.ok) {
+        throw new ApiError(text || "请求失败", response.status);
+      }
+      throw new ApiError("服务端返回了无法读取的响应", response.status);
+    }
   }
-  return payload.data;
+  if (!response.ok) {
+    const problem = (payload && typeof payload === "object" ? payload : {}) as ProblemDetail;
+    const message = problem.detail || problem.title || "请求失败";
+    throw new ApiError(message, response.status, problem.code, problem.data, problem.request_id, problem.errors);
+  }
+  return payload as T;
 }
 
 let refreshing: Promise<boolean> | null = null;
@@ -289,11 +342,11 @@ let refreshing: Promise<boolean> | null = null;
 async function refreshSession(): Promise<boolean> {
   if (!refreshing) {
     const generation = sessionGeneration;
-    const request = fetch(`${API_ROOT}/auth/browser/refresh`, {
+    const requestPromise = fetch(`${API_ROOT}/auth/sessions/current/refresh`, {
       method: "POST",
-      headers: browserAuthHeaders,
+      credentials: "include",
     })
-      .then(readResponse<Tokens>)
+      .then(readResponse<BrowserSessionTokens>)
       .then((tokens) => {
         if (generation !== sessionGeneration) return false;
         if (browserSessionId !== null && browserSessionId !== tokens.session_id) {
@@ -311,30 +364,42 @@ async function refreshSession(): Promise<boolean> {
         return false;
       })
       .finally(() => {
-        if (refreshing === request) refreshing = null;
+        if (refreshing === requestPromise) refreshing = null;
       });
-    refreshing = request;
+    refreshing = requestPromise;
   }
   return refreshing;
 }
 
-async function authorizedFetch(path: string, init: RequestInit = {}, retry = true): Promise<Response> {
+export async function authorizedFetch(path: string, init: RequestInit = {}, retry = true): Promise<Response> {
   const sentToken = accessToken;
   const generation = sessionGeneration;
   const headers = new Headers(init.headers);
   if (sentToken) headers.set("Authorization", `Bearer ${sentToken}`);
-  if (init.body && !(init.body instanceof FormData)) headers.set("Content-Type", "application/json");
+  if (init.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
   let response: Response;
   try {
-    response = await fetch(`${API_ROOT}${path}`, { ...init, headers });
+    response = await fetch(`${API_ROOT}${path}`, { credentials: "include", ...init, headers });
   } catch {
     throw new ApiError("无法连接服务端", 0);
   }
-  if (response.status === 401 && retry && generation === sessionGeneration
-    && ((accessToken !== null && accessToken !== sentToken) || await refreshSession())) {
+  if (
+    response.status === 401
+    && retry
+    && generation === sessionGeneration
+    && ((accessToken !== null && accessToken !== sentToken) || await refreshSession())
+  ) {
     return authorizedFetch(path, init, false);
   }
-  if (response.status === 401 && generation === sessionGeneration && sentToken && sentToken === accessToken && path !== "/auth/login") {
+  if (
+    response.status === 401
+    && generation === sessionGeneration
+    && sentToken
+    && sentToken === accessToken
+    && !path.startsWith("/auth/sessions")
+  ) {
     expireSession();
   }
   return response;
@@ -346,9 +411,8 @@ export async function request<T>(path: string, init: RequestInit = {}, retry = t
 
 export async function login(identifier: string, password: string): Promise<User> {
   clearSession();
-  const tokens = await request<Tokens>("/auth/login", {
+  const tokens = await request<BrowserSessionTokens>("/auth/sessions", {
     method: "POST",
-    headers: browserAuthHeaders,
     body: JSON.stringify({ identifier, password }),
   }, false);
   accessToken = tokens.access_token;
@@ -363,81 +427,200 @@ export async function login(identifier: string, password: string): Promise<User>
 }
 
 export function getMe(): Promise<User> {
-  return request<User>("/auth/me");
+  return request<User>("/users/me");
 }
 
 export async function logout(): Promise<void> {
-  await request<void>("/auth/browser/logout", { method: "POST", headers: browserAuthHeaders }, false);
+  await request<void>("/auth/sessions/current/logout", { method: "POST" }, false);
   clearSession();
   sessionChannel.postMessage("changed");
 }
 
-export type ManagedUser = User & { mail: string | null; status: number | null; last_login_at: string | null };
-export type AuditEvent = { id: number; actor_id: number | null; target_id: number | null; action: string; create_time: string };
+export type ManagedUser = User & { mail: string | null; status: number | null; last_login_at: string | null; version: number };
+export type AuditEvent = { id: number; actor_id: number | null; target_id: number | null; action: string; subject?: string | null; created_at: string; create_time: string };
 
-export const listUsers = (page: number): Promise<{ items: ManagedUser[]; total: number }> => request(`/users?page=${page}&page_size=20`);
-export const listAuditEvents = (): Promise<AuditEvent[]> => request("/users/audit/events");
+export const listUsers = (page: number): Promise<{ items: ManagedUser[]; total: number; page: number; page_size: number }> =>
+  request(`/users?page=${page}&page_size=20`);
+
+export async function listAuditEvents(): Promise<AuditEvent[]> {
+  const page = await request<{ items: Array<Omit<AuditEvent, "create_time">> }>("/platform/audit-events?limit=100");
+  return page.items.map((item) => ({ ...item, create_time: item.created_at }));
+}
+
 export const createUser = (draft: { username: string; password: string; role: string; nickname?: string; mail?: string }): Promise<ManagedUser> =>
   request("/users", { method: "POST", body: JSON.stringify(draft) });
-export const setUserStatus = (id: number, status: 0 | 1): Promise<ManagedUser> =>
-  request(`/users/${id}`, { method: "PUT", body: JSON.stringify({ status }) });
+
+export const setUserStatus = (id: number, status: 0 | 1, version = 1): Promise<ManagedUser> =>
+  request(`/users/${id}/update`, { method: "POST", headers: ifMatchHeader(version), body: JSON.stringify({ status }) });
+
 export const resetUserPassword = (id: number, password: string): Promise<void> =>
-  request(`/users/${id}/reset-password`, { method: "POST", body: JSON.stringify({ new_password: password }) });
+  request(`/users/${id}/password-reset`, { method: "POST", body: JSON.stringify({ new_password: password }) });
+
 export async function changePassword(current: string, password: string): Promise<void> {
-  await request("/auth/password", { method: "POST", body: JSON.stringify({ current_password: current, new_password: password }) });
+  await request("/users/me/password", { method: "POST", body: JSON.stringify({ current_password: current, new_password: password }) });
   expireSession();
   sessionChannel.postMessage("changed");
 }
 
-export function listAgents(page: number): Promise<AgentPage> {
-  return request<AgentPage>(`/agents?page=${page}&page_size=20`);
+function normalizeAgent(raw: Agent): Agent {
+  return {
+    ...raw,
+    create_time: raw.created_at ?? raw.create_time,
+    update_time: raw.updated_at ?? raw.update_time ?? "",
+  };
+}
+
+export async function listAgents(page: number): Promise<AgentPage> {
+  const data = await request<AgentPage>(`/agents?page=${page}&page_size=20`);
+  return { ...data, items: data.items.map(normalizeAgent) };
 }
 
 export function getDefaultAgent(signal?: AbortSignal): Promise<DefaultAgentSummary> {
-  return request<DefaultAgentSummary>("/agents/default", { signal });
+  return request<DefaultAgentSummary>("/platform/default-agent", { signal });
 }
 
-export function getAgent(id: number): Promise<Agent> {
-  return request<Agent>(`/agents/${id}`);
+export async function getAgent(id: number): Promise<Agent> {
+  return normalizeAgent(await request<Agent>(`/agents/${id}`));
 }
 
-export function listModels(params?: { provider_id?: number; model_kind?: ModelKind }): Promise<Model[]> {
-  const query = new URLSearchParams();
+function normalizeModel(raw: Model): Model {
+  const slots = raw.default_slots ?? (raw.default_slot ? [raw.default_slot] : []);
+  return {
+    ...raw,
+    provider_id: raw.provider_id ?? 0,
+    external_id: raw.external_id ?? "",
+    default_slots: slots,
+    default_slot: raw.default_slot ?? slots[0] ?? null,
+    is_default: raw.is_default ?? slots.length > 0,
+  };
+}
+
+export async function listModels(params?: { provider_id?: number; model_kind?: ModelKind }): Promise<Model[]> {
+  const query = new URLSearchParams({ page: "1", page_size: "100" });
   if (params?.provider_id !== undefined) query.set("provider_id", String(params.provider_id));
-  if (params?.model_kind) query.set("model_kind", params.model_kind);
-  const suffix = query.toString();
-  return request<Model[]>(suffix ? `/models?${suffix}` : "/models");
+  const data = await request<{ items: Model[] }>(`/models?${query}`);
+  const items = data.items.map(normalizeModel);
+  if (params?.model_kind) {
+    return items.filter((item) => item.model_kind === params.model_kind);
+  }
+  return items;
 }
 
-export function listAgentModels(): Promise<AgentModelOption[]> {
-  return request<AgentModelOption[]>("/models/available");
+export async function listAgentModels(): Promise<AgentModelOption[]> {
+  const data = await request<{ items: Model[] }>("/models?available_only=true&capability=text&page=1&page_size=100");
+  return data.items.map((item) => ({
+    id: item.id,
+    display_name: item.display_name,
+    context_window: item.context_window,
+    model_kind: item.model_kind,
+    model_family: item.model_family,
+    selectable: true,
+    notice: null,
+  }));
 }
 
 export const listProviderKinds = (): Promise<ProviderKind[]> => request("/providers/kinds");
-export const listProviders = (): Promise<Provider[]> => request("/providers");
-export const createProvider = (draft: ProviderDraft): Promise<Provider> => request("/providers", { method: "POST", body: JSON.stringify(draft) });
-export const updateProvider = (id: number, draft: Partial<ProviderDraft>): Promise<Provider> => request(`/providers/${id}`, { method: "PUT", body: JSON.stringify(draft) });
-export const deleteProvider = (id: number): Promise<void> => request(`/providers/${id}`, { method: "DELETE" });
-export const testProvider = (id: number): Promise<ProbeResult> => request(`/providers/${id}/test`, { method: "POST" });
-export const discoverModels = (id: number, signal?: AbortSignal): Promise<DiscoveryResult> => request(`/providers/${id}/available-models`, { signal });
-export const createModel = (draft: ModelDraft): Promise<Model> => request("/models", { method: "POST", body: JSON.stringify(draft) });
-export const updateModel = (id: number, draft: Partial<ModelDraft>): Promise<Model> => request(`/models/${id}`, { method: "PUT", body: JSON.stringify(draft) });
-export const deleteModel = (id: number): Promise<void> => request(`/models/${id}`, { method: "DELETE" });
-export const setDefaultModel = (id: number, slot?: ModelDefaultSlot): Promise<Model> =>
-  request(`/models/${id}/default`, { method: "POST", ...(slot ? { body: JSON.stringify({ slot }) } : {}) });
-export const listModelEndpoints = (modelId: number): Promise<ModelEndpoint[]> => request(`/models/${modelId}/endpoints`);
+
+export async function listProviders(): Promise<Provider[]> {
+  const data = await request<{ items: Provider[] }>("/providers?page=1&page_size=100");
+  return data.items;
+}
+
+export const createProvider = (draft: ProviderDraft): Promise<Provider> =>
+  request("/providers", { method: "POST", body: JSON.stringify(draft) });
+
+export const updateProvider = (id: number, draft: Partial<ProviderDraft>, version = 1): Promise<Provider> =>
+  request(`/providers/${id}/update`, { method: "POST", headers: ifMatchHeader(version), body: JSON.stringify(draft) });
+
+export const deleteProvider = (id: number, version = 1): Promise<void> =>
+  request(`/providers/${id}/delete`, { method: "POST", headers: ifMatchHeader(version) });
+
+export const testProvider = (id: number): Promise<ProbeResult> =>
+  request(`/providers/${id}/test`, { method: "POST" });
+
+export const discoverModels = (id: number, signal?: AbortSignal): Promise<DiscoveryResult> =>
+  request(`/providers/${id}/discover-models`, { method: "POST", signal });
+
+export async function createModel(draft: ModelDraft): Promise<Model> {
+  return normalizeModel(await request<Model>("/models", { method: "POST", body: JSON.stringify(draft) }));
+}
+
+export async function updateModel(id: number, draft: Partial<ModelDraft>, version = 1): Promise<Model> {
+  const { provider_id: _pid, external_id: _eid, ...body } = draft;
+  return normalizeModel(
+    await request<Model>(`/models/${id}/update`, { method: "POST", headers: ifMatchHeader(version), body: JSON.stringify(body) }),
+  );
+}
+
+export const deleteModel = (id: number, version = 1): Promise<void> =>
+  request(`/models/${id}/delete`, { method: "POST", headers: ifMatchHeader(version) });
+
+export async function setDefaultModel(id: number, slot: ModelDefaultSlot = "chat_default"): Promise<Model> {
+  await request("/models/defaults/update", { method: "POST", body: JSON.stringify({ [slot]: id }) });
+  return normalizeModel(await request<Model>(`/models/${id}`));
+}
+
+export const listModelEndpoints = (modelId: number): Promise<ModelEndpoint[]> =>
+  request(`/models/${modelId}/endpoints`);
+
 export const addModelEndpoint = (modelId: number, draft: ModelEndpointDraft): Promise<ModelEndpoint> =>
   request(`/models/${modelId}/endpoints`, { method: "POST", body: JSON.stringify(draft) });
-export const updateModelEndpoint = (modelId: number, endpointId: number, draft: Partial<Omit<ModelEndpointDraft, "provider_id">>): Promise<ModelEndpoint> =>
-  request(`/models/${modelId}/endpoints/${endpointId}`, { method: "PUT", body: JSON.stringify(draft) });
-export const deleteModelEndpoint = (modelId: number, endpointId: number): Promise<void> =>
-  request(`/models/${modelId}/endpoints/${endpointId}`, { method: "DELETE" });
-export const testModel = (id: number): Promise<ProbeResult> => request(`/models/${id}/test`, { method: "POST" });
-export const testModelCapability = (id: number, capability: string): Promise<CapabilityTestResult> => request(`/models/${id}/capabilities/test`, { method: "POST", body: JSON.stringify({ capability }) });
+
+export const updateModelEndpoint = (
+  modelId: number,
+  endpointId: number,
+  draft: Partial<Omit<ModelEndpointDraft, "provider_id">>,
+  version = 1,
+): Promise<ModelEndpoint> =>
+  request(`/models/${modelId}/endpoints/${endpointId}/update`, {
+    method: "POST",
+    headers: ifMatchHeader(version),
+    body: JSON.stringify(draft),
+  });
+
+export const deleteModelEndpoint = (modelId: number, endpointId: number, version = 1): Promise<void> =>
+  request(`/models/${modelId}/endpoints/${endpointId}/delete`, {
+    method: "POST",
+    headers: ifMatchHeader(version),
+  });
+
+export async function testModel(id: number): Promise<ProbeResult> {
+  const res = await request<CapabilityBatchTestResult>(`/models/${id}/probes`, {
+    method: "POST",
+    body: JSON.stringify({ capabilities: [] }),
+  });
+  return res.results[0]?.result ?? { available: true, latency_ms: 0, upstream_status_code: 200, failure: null };
+}
+
+export async function testModelCapability(id: number, capability: string): Promise<CapabilityTestResult> {
+  const res = await request<CapabilityBatchTestResult>(`/models/${id}/probes`, {
+    method: "POST",
+    body: JSON.stringify({ capabilities: [capability] }),
+  });
+  return res.results[0] ?? { capability, result: { available: false, latency_ms: 0, upstream_status_code: null, failure: "探活未返回结果" }, verified_capabilities: res.verified_capabilities };
+}
+
 export const testModelCapabilitiesBatch = (id: number, capabilities?: string[]): Promise<CapabilityBatchTestResult> =>
-  request(`/models/${id}/capabilities/test-batch`, { method: "POST", body: JSON.stringify(capabilities ? { capabilities } : {}) });
-export const listModelCalls = (modelId: number, page = 1, size = 20): Promise<ModelCallPage> =>
-  request(`/models/${modelId}/calls?page=${page}&size=${size}`);
+  request(`/models/${id}/probes`, {
+    method: "POST",
+    body: JSON.stringify({ capabilities: capabilities ?? [] }),
+  });
+
+export async function listModelCalls(modelId: number, page = 1, pageSize = 20): Promise<ModelCallPage> {
+  const data = await request<{ items: ModelCall[]; page: number; page_size: number; total: number }>(
+    `/models/${modelId}/gateway-calls?page=${page}&page_size=${pageSize}`,
+  );
+  const items = data.items.map((item) => ({ ...item, create_time: item.created_at ?? item.create_time }));
+  return {
+    items,
+    records: items,
+    page: data.page,
+    page_size: data.page_size,
+    size: data.page_size,
+    total: data.total,
+  };
+}
+
 export const importModels = (
   provider_id: number,
   models: {
@@ -450,7 +633,8 @@ export const importModels = (
     max_output_tokens?: number | null;
     embedding_dimensions?: number | null;
   }[],
-): Promise<{ created: Model[]; skipped_existing: string[] }> => request("/models/import", { method: "POST", body: JSON.stringify({ provider_id, models }) });
+): Promise<{ created: Model[]; skipped_existing: string[] }> =>
+  request("/models/batch-import", { method: "POST", body: JSON.stringify({ provider_id, models }) });
 
 export type AgentDraft = {
   name: string;
@@ -499,29 +683,59 @@ export type ToolEnvironment = {
 export type ToolApprovalMode = "inherit" | "writes" | "always" | "never";
 export type McpSelectionMode = "all" | "selected";
 export type ToolCallability = {
-  status: "direct" | "approval_required" | "blocked"; reason: string | null; message: string; action: string | null;
-  policy: { tool_policy_version?: number; connection_policy_version?: number | null; mode: string; source: string; requires_approval: boolean; constraints: string[] } | null;
+  status: "direct" | "approval_required" | "blocked";
+  reason: string | null;
+  message: string;
+  action: string | null;
+  policy: {
+    tool_policy_version?: number;
+    connection_policy_version?: number | null;
+    mode: string;
+    source: string;
+    requires_approval: boolean;
+    constraints: string[];
+  } | null;
 };
 export type UserTool = {
-  id: number; owner_id: number; name: string; display_name?: string; model_name: string; description: string;
-  kind: "script"; visibility: "private" | "public"; enabled: boolean; current_version: number;
-  input_schema?: Record<string, unknown>; script_language?: "python" | "bash" | null;
-  source_code?: string | null; requires_approval?: boolean;
-  verified?: boolean; requirements?: string[]; environment?: ToolEnvironment;
-  callability?: ToolCallability; callability_checked_at?: string;
+  id: number;
+  owner_id: number;
+  name: string;
+  display_name?: string;
+  model_name: string;
+  description: string;
+  kind?: "script";
+  visibility: "private" | "public";
+  enabled: boolean;
+  current_version: number;
+  input_schema?: Record<string, unknown>;
+  script_language?: "python" | "bash" | null;
+  source_code?: string | null;
+  requires_approval?: boolean;
+  verified?: boolean;
+  requirements?: string[];
+  environment?: ToolEnvironment;
+  callability?: ToolCallability;
+  callability_checked_at?: string;
 };
 export const toolDisplayName = (tool: UserTool): string => tool.display_name || tool.name;
 export type ToolDraft = {
-  name?: string; display_name?: string; description: string; kind: "script"; visibility: "private" | "public";
-  input_schema?: Record<string, unknown> | null; script_language?: "python" | "bash" | null;
-  source_code?: string | null; requires_approval?: boolean; requirements?: string[];
+  name?: string;
+  display_name?: string;
+  description: string;
+  kind?: "script";
+  visibility?: "private" | "public";
+  input_schema?: Record<string, unknown> | null;
+  script_language?: "python" | "bash" | null;
+  source_code?: string | null;
+  requires_approval?: boolean;
+  requirements?: string[];
 };
 export type BuiltinTool = {
   model_name: string;
   display_name?: string;
   description: string;
-  kind: "builtin";
-  visibility: "builtin";
+  kind?: "builtin";
+  visibility?: "builtin";
   tier?: "system" | "capability";
   capability_key?: string | null;
 };
@@ -529,50 +743,166 @@ export type ToolCatalog = {
   builtin: BuiltinTool[];
   user_tools: UserTool[];
 };
-export type DiscoveredTool = { name: string; description: string; input_schema: Record<string, unknown>; read_only?: boolean | null; annotations?: Record<string, unknown> };
-export const listToolCatalog = (): Promise<ToolCatalog> => request("/tools/catalog");
-export const getUserTool = (id: number): Promise<UserTool> => request(`/tools/${id}`);
-export const createUserTool = (draft: ToolDraft): Promise<UserTool> => request("/tools", { method: "POST", body: JSON.stringify(draft) });
+export type DiscoveredTool = {
+  name: string;
+  description: string;
+  input_schema: Record<string, unknown>;
+  read_only?: boolean | null;
+  annotations?: Record<string, unknown>;
+};
+
+export async function listToolCatalog(): Promise<ToolCatalog> {
+  const [builtin, toolsPage] = await Promise.all([
+    request<BuiltinTool[]>("/builtin-capabilities"),
+    request<{ items: UserTool[] }>("/script-tools?page=1&page_size=100"),
+  ]);
+  return {
+    builtin: builtin.map((item) => ({ ...item, kind: "builtin", visibility: "builtin" })),
+    user_tools: toolsPage.items.map((item) => ({ ...item, kind: "script" })),
+  };
+}
+
+export const getUserTool = (id: number): Promise<UserTool> => request(`/script-tools/${id}`);
+
+export const createUserTool = (draft: ToolDraft): Promise<UserTool> => {
+  const { kind: _k, visibility: _v, ...payload } = draft;
+  return request("/script-tools", { method: "POST", body: JSON.stringify(payload) });
+};
+
 export const updateUserTool = (
   id: number,
   draft: { expected_version: number; enabled?: boolean } & Omit<Partial<ToolDraft>, "name" | "kind" | "script_language">,
-): Promise<UserTool> =>
-  request(`/tools/${id}`, { method: "PUT", body: JSON.stringify(draft) });
+): Promise<UserTool> => {
+  const { expected_version, ...changes } = draft;
+  return request(`/script-tools/${id}/update`, {
+    method: "POST",
+    headers: ifMatchHeader(expected_version),
+    body: JSON.stringify(changes),
+  });
+};
+
 export const retryToolEnvironment = (id: number, expectedVersion: number): Promise<UserTool> =>
-  request(`/tools/${id}/environment/retry`, { method: "POST", body: JSON.stringify({ expected_version: expectedVersion }) });
-export const deleteUserTool = (id: number): Promise<void> => request(`/tools/${id}`, { method: "DELETE" });
+  request(`/script-tools/${id}/environment/rebuild`, {
+    method: "POST",
+    headers: ifMatchHeader(expectedVersion),
+  });
+
+export const deleteUserTool = (id: number, version = 1): Promise<void> =>
+  request(`/script-tools/${id}/delete`, { method: "POST", headers: ifMatchHeader(version) });
+
 export const testUserTool = (id: number, args: Record<string, unknown>): Promise<{ result: string }> =>
-  request(`/tools/${id}/test`, { method: "POST", body: JSON.stringify({ arguments: args }) });
+  request(`/script-tools/${id}/test`, { method: "POST", body: JSON.stringify({ arguments: args }) });
 
 export type McpConnectionTool = {
-  id: number; connection_id: number; remote_name: string; description: string;
-  input_schema: Record<string, unknown>; output_schema?: Record<string, unknown> | null;
-  annotations?: Record<string, unknown>; effect: "read" | "write"; enabled: boolean; synced_at?: string | null;
+  id: number;
+  connection_id: number;
+  remote_name: string;
+  description: string;
+  input_schema: Record<string, unknown>;
+  output_schema?: Record<string, unknown> | null;
+  annotations?: Record<string, unknown>;
+  effect: "read" | "write";
+  enabled: boolean;
+  synced_at?: string | null;
   callability?: ToolCallability;
 };
 export type McpConnection = {
-  auth_type?: "none" | "bearer" | "api_key"; api_key_header?: string | null; header_names?: string[]; sensitive_header_names?: string[]; has_auth_key?: boolean;
-  id: number; name: string; version: number; transport: "streamable_http";
-  url: string | null; enabled: boolean; stateful?: boolean;
-  has_credentials: boolean; share_credentials: boolean; approval_mode?: Exclude<ToolApprovalMode, "inherit">;
+  auth_type?: "none" | "bearer" | "api_key";
+  api_key_header?: string | null;
+  header_names?: string[];
+  sensitive_header_names?: string[];
+  has_auth_key?: boolean;
+  id: number;
+  name: string;
+  version: number;
+  transport: "streamable_http";
+  url: string | null;
+  enabled: boolean;
+  stateful?: boolean;
+  has_credentials: boolean;
+  share_credentials: boolean;
+  approval_mode?: Exclude<ToolApprovalMode, "inherit">;
   tools?: McpConnectionTool[];
 };
 export type McpConnectionDraft = {
-  auth_type?: "none" | "bearer" | "api_key"; api_key?: string; api_key_header?: string; headers?: Record<string, string>; sensitive_headers?: Record<string, string | null>;
-  name: string; transport: "streamable_http"; url: string;
-  bearer_token?: string; share_credentials: boolean; enabled: boolean; stateful?: boolean; approval_mode?: Exclude<ToolApprovalMode, "inherit">;
+  auth_type?: "none" | "bearer" | "api_key";
+  api_key?: string;
+  api_key_header?: string;
+  headers?: Record<string, string>;
+  sensitive_headers?: Record<string, string | null>;
+  name: string;
+  transport: "streamable_http";
+  url: string;
+  bearer_token?: string;
+  secret?: string | null;
+  share_credentials: boolean;
+  enabled: boolean;
+  stateful?: boolean;
+  approval_mode?: Exclude<ToolApprovalMode, "inherit">;
 };
 export type McpSyncResult = {
-  connection_id: number; total: number; added: number; updated: number; disabled: number; tools: McpConnectionTool[];
+  connection_id: number;
+  dry_run?: boolean;
+  total: number;
+  added: number;
+  updated: number;
+  disabled: number;
+  tools: McpConnectionTool[];
 };
-export const listMcpConnections = (): Promise<McpConnection[]> => request("/mcp-connections");
-export const createMcpConnection = (draft: McpConnectionDraft): Promise<McpConnection> =>
-  request("/mcp-connections", { method: "POST", body: JSON.stringify(draft) });
-export const updateMcpConnection = (id: number, draft: McpConnectionDraft & { expected_version: number; clear_credentials: boolean }): Promise<McpConnection> =>
-  request(`/mcp-connections/${id}`, { method: "PUT", body: JSON.stringify(draft) });
-export const deleteMcpConnection = (id: number): Promise<void> => request(`/mcp-connections/${id}`, { method: "DELETE" });
-export const discoverMcpConnection = (id: number): Promise<DiscoveredTool[]> => request(`/mcp-connections/${id}/discover`, { method: "POST" });
-export const syncMcpConnection = (id: number): Promise<McpSyncResult> => request(`/mcp-connections/${id}/sync`, { method: "POST" });
+
+export async function listMcpConnections(): Promise<McpConnection[]> {
+  const data = await request<{ items: McpConnection[] }>("/mcp-connections?scope=owned&page=1&page_size=100");
+  return data.items;
+}
+
+export const createMcpConnection = (draft: McpConnectionDraft): Promise<McpConnection> => {
+  const { bearer_token, api_key, secret, ...rest } = draft;
+  const resolvedSecret = secret !== undefined ? secret : (bearer_token || api_key || undefined);
+  return request("/mcp-connections", {
+    method: "POST",
+    body: JSON.stringify({ ...rest, ...(resolvedSecret !== undefined ? { secret: resolvedSecret } : {}) }),
+  });
+};
+
+export const updateMcpConnection = (
+  id: number,
+  draft: McpConnectionDraft & { expected_version: number; clear_credentials?: boolean },
+): Promise<McpConnection> => {
+  const { expected_version, clear_credentials, bearer_token, api_key, secret, transport: _t, ...rest } = draft;
+  const body: Record<string, unknown> = { ...rest };
+  if (clear_credentials) {
+    body.secret = null;
+    body.sensitive_headers = null;
+  } else {
+    const resolvedSecret = secret !== undefined ? secret : (bearer_token || api_key);
+    if (resolvedSecret !== undefined) body.secret = resolvedSecret;
+  }
+  return request(`/mcp-connections/${id}/update`, {
+    method: "POST",
+    headers: ifMatchHeader(expected_version),
+    body: JSON.stringify(body),
+  });
+};
+
+export const deleteMcpConnection = (id: number, version = 1): Promise<void> =>
+  request(`/mcp-connections/${id}/delete`, { method: "POST", headers: ifMatchHeader(version) });
+
+export async function discoverMcpConnection(id: number): Promise<DiscoveredTool[]> {
+  const res = await request<McpSyncResult>(`/mcp-connections/${id}/sync`, {
+    method: "POST",
+    body: JSON.stringify({ dry_run: true }),
+  });
+  return res.tools.map((tool) => ({
+    name: tool.remote_name,
+    description: tool.description,
+    input_schema: tool.input_schema,
+    read_only: tool.effect === "read",
+    annotations: tool.annotations,
+  }));
+}
+
+export const syncMcpConnection = (id: number): Promise<McpSyncResult> =>
+  request(`/mcp-connections/${id}/sync`, { method: "POST", body: JSON.stringify({ dry_run: false }) });
 
 export type SkillFile = {
   path: string;
@@ -592,6 +922,9 @@ export type Skill = {
   visibility: "private" | "public";
   enabled: boolean;
   current_version: number;
+  version: number;
+  readonly?: boolean;
+  current_version_summary?: SkillVersionSummary | null;
   content_hash?: string;
   file_count?: number;
   total_bytes?: number;
@@ -610,7 +943,8 @@ export type SkillVersionSummary = {
   has_scripts: boolean;
   allowed_tools: string[];
   frontmatter_meta: Record<string, unknown>;
-  manifest: SkillFile[];
+  manifest?: SkillFile[];
+  created_at?: string | null;
   create_time: string | null;
 };
 export type SkillDetailData = {
@@ -618,19 +952,50 @@ export type SkillDetailData = {
   readonly: boolean;
   versions: SkillVersionSummary[];
 };
-export const listSkills = (params?: { q?: string; limit?: number }): Promise<Skill[]> => {
-  const search = new URLSearchParams();
+
+export async function listSkills(params?: { q?: string; limit?: number }): Promise<Skill[]> {
+  const search = new URLSearchParams({ page: "1", page_size: String(params?.limit ?? 100) });
   if (params?.q?.trim()) search.set("q", params.q.trim());
-  if (params?.limit !== undefined) search.set("limit", String(params.limit));
-  const suffix = search.toString();
-  return request(suffix ? `/skills?${suffix}` : "/skills");
-};
-export const getSkillDetail = (id: number): Promise<SkillDetailData> => request(`/skills/${id}`);
+  const data = await request<{ items: Skill[] }>(`/skills?${search}`);
+  return data.items;
+}
+
+export async function getSkillDetail(id: number): Promise<SkillDetailData> {
+  const [skill, versionsPage, currentDetail] = await Promise.all([
+    request<Skill>(`/skills/${id}`),
+    request<{ items: SkillVersionSummary[] }>(`/skills/${id}/versions?page=1&page_size=100`),
+    request<SkillVersionSummary & { manifest: SkillFile[] }>(`/skills/${id}/versions/current`),
+  ]);
+  const versions = versionsPage.items.map((v) => ({
+    ...v,
+    create_time: v.created_at ?? v.create_time ?? null,
+    manifest: v.version === currentDetail.version ? currentDetail.manifest : (v.manifest ?? []),
+  }));
+  return {
+    skill: {
+      ...skill,
+      content_hash: currentDetail.content_hash,
+      file_count: currentDetail.file_count,
+      total_bytes: currentDetail.total_bytes,
+      has_scripts: currentDetail.has_scripts,
+      allowed_tools: currentDetail.allowed_tools,
+      frontmatter_meta: currentDetail.frontmatter_meta,
+      manifest: currentDetail.manifest,
+    },
+    readonly: Boolean(skill.readonly),
+    versions,
+  };
+}
+
 export const updateSkill = (
   id: number,
   body: { category?: string | null; visibility?: "private" | "public"; enabled?: boolean; current_version?: number },
-): Promise<Skill> => request(`/skills/${id}`, { method: "PATCH", body: JSON.stringify(body) });
-export const deleteSkill = (id: number): Promise<void> => request(`/skills/${id}`, { method: "DELETE" });
+  version = 1,
+): Promise<Skill> =>
+  request(`/skills/${id}/update`, { method: "POST", headers: ifMatchHeader(version), body: JSON.stringify(body) });
+
+export const deleteSkill = (id: number, version = 1): Promise<void> =>
+  request(`/skills/${id}/delete`, { method: "POST", headers: ifMatchHeader(version) });
 
 async function fileRequest(path: string, init: RequestInit = {}, retry = true): Promise<Response> {
   const response = await authorizedFetch(path, init, retry);
@@ -640,9 +1005,10 @@ async function fileRequest(path: string, init: RequestInit = {}, retry = true): 
   }
   return response;
 }
+
 export async function downloadSkill(id?: number, version?: number): Promise<void> {
-  const suffix = version !== undefined ? `?version=${version}` : "";
-  const response = await fileRequest(id ? `/skills/${id}/export${suffix}` : "/skills/template");
+  const verSegment = version !== undefined ? String(version) : "current";
+  const response = await fileRequest(id ? `/skills/${id}/versions/${verSegment}/archive` : "/skills/template");
   const fallback = id ? (version !== undefined ? `skill-${id}-v${version}.zip` : `skill-${id}.zip`) : "skill-template.zip";
   await saveFileResponse(response, fallback);
 }
@@ -653,18 +1019,17 @@ function downloadFilename(response: Response, fallback: string): string {
   const plain = /filename=(?:"([^"]*)"|([^;]+))/i.exec(disposition);
   let filename = plain?.[1] || plain?.[2]?.trim() || fallback;
   if (encoded) {
-    try { filename = decodeURIComponent(encoded[1].trim()); } catch { /* Use the plain name or message filename. */ }
+    try { filename = decodeURIComponent(encoded[1].trim()); } catch { /* ignore */ }
   }
   return filename.split(/[\\/]/).pop()?.replace(/[\u0000-\u001f\u007f]/g, "").trim() || "download";
 }
 
 async function saveFileResponse(response: Response, fallback: string): Promise<void> {
-  // Blob preserves binary data and MIME; even HTML is saved rather than opened in the app.
   const url = URL.createObjectURL(await response.blob());
   const anchor = document.createElement("a");
   anchor.href = url;
   anchor.download = downloadFilename(response, fallback);
-  document.body.append(anchor);
+  document.body.appendChild(anchor);
   try { anchor.click(); } finally {
     anchor.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
@@ -672,13 +1037,16 @@ async function saveFileResponse(response: Response, fallback: string): Promise<v
 }
 
 export async function downloadArtifact(artifactId: string, filename: string): Promise<void> {
-  const response = await fileRequest(`/artifacts/${encodeURIComponent(artifactId)}/download`);
+  const response = await fileRequest(`/artifacts/${encodeURIComponent(artifactId)}/content`);
   await saveFileResponse(response, filename);
 }
 
-export type AgentShare = { user_id: number; username: string };
-export const searchShareTargets = (query: string): Promise<AgentShare[]> => request(`/agents/share-targets?query=${encodeURIComponent(query)}`);
-export const deleteAgent = (agentId: number): Promise<void> => request(`/agents/${agentId}`, { method: "DELETE" });
+export type AgentShare = { user_id: number; username: string; nickname?: string | null };
+export const searchShareTargets = (query: string): Promise<AgentShare[]> =>
+  request(`/users/directory?q=${encodeURIComponent(query)}`);
+
+export const deleteAgent = (agentId: number, version = 1): Promise<void> =>
+  request(`/agents/${agentId}/delete`, { method: "POST", headers: ifMatchHeader(version) });
 
 export type AgentRevisionSummary = {
   agent_id: number;
@@ -754,53 +1122,61 @@ export function getAgentRevisionDetail(
   });
 }
 
-export function publishAgentRevision(
+export async function publishAgentRevision(
   agentId: number,
   expectedVersion: number,
   changeNote?: string | null,
 ): Promise<Agent> {
-  return request<Agent>(`/agents/${agentId}/revisions/publish`, {
+  await request<AgentRevisionDetail>(`/agents/${agentId}/revisions`, {
     method: "POST",
-    body: JSON.stringify({ expected_version: expectedVersion, change_note: changeNote || null }),
+    headers: ifMatchHeader(expectedVersion),
+    body: JSON.stringify({ change_note: changeNote || null }),
   });
+  return getAgent(agentId);
 }
 
-export function rollbackAgentRevision(
+export async function rollbackAgentRevision(
   agentId: number,
   revision: number,
   expectedVersion: number,
   changeNote?: string | null,
 ): Promise<Agent> {
-  return request<Agent>(`/agents/${agentId}/revisions/${revision}/rollback`, {
-    method: "POST",
-    body: JSON.stringify({ expected_version: expectedVersion, change_note: changeNote || null }),
-  });
+  return normalizeAgent(
+    await request<Agent>(`/agents/${agentId}/published-revision/set`, {
+      method: "POST",
+      headers: ifMatchHeader(expectedVersion),
+      body: JSON.stringify({ revision, change_note: changeNote || null }),
+    }),
+  );
 }
 
 export function getAgentBindingsHealth(agentId: number, signal?: AbortSignal): Promise<AgentBindingsHealth> {
   return request<AgentBindingsHealth>(`/agents/${agentId}/bindings/health`, { signal, cache: "no-store" });
 }
 
-export function upgradeAgentBindings(
+export async function upgradeAgentBindings(
   agentId: number,
   body: { expected_version: number; upgrade_skills?: boolean; upgrade_tools?: boolean; publish?: boolean },
 ): Promise<AgentBindingsUpgradeResult> {
-  return request<AgentBindingsUpgradeResult>(`/agents/${agentId}/bindings/upgrade`, {
+  const res = await request<AgentBindingsUpgradeResult>(`/agents/${agentId}/bindings/upgrade`, {
     method: "POST",
+    headers: ifMatchHeader(body.expected_version),
     body: JSON.stringify({
-      expected_version: body.expected_version,
       upgrade_skills: body.upgrade_skills ?? true,
       upgrade_tools: body.upgrade_tools ?? true,
       publish: body.publish ?? true,
     }),
   });
+  return { ...res, agent: normalizeAgent(res.agent) };
 }
 
 export type SessionApprovalScope = "once" | "tool" | "all";
 export type SessionApprovalPolicy = {
-  mode: "ask" | "allow_tools" | "allow_all"; version: number;
+  mode: "ask" | "allow_tools" | "allow_all";
+  version: number;
   tools: { tool_id: number; connection_id?: number; remote_name?: string; name: string }[];
-  allow_all_available: boolean; force_approval: boolean;
+  allow_all_available: boolean;
+  force_approval: boolean;
 };
 export type AgentSession = {
   source_session_id?: string | null;
@@ -815,6 +1191,8 @@ export type AgentSession = {
   archived: boolean;
   approval_policy?: SessionApprovalPolicy;
   version: number;
+  created_at?: string;
+  updated_at?: string;
   create_time: string;
   update_time: string;
 };
@@ -841,6 +1219,7 @@ export type SubagentRunSummary = {
   metrics?: RunMetrics | null;
   calls?: RunCall[];
   artifacts: MessageArtifact[];
+  created_at?: string;
   create_time?: string;
   finished_at?: string | null;
 };
@@ -858,7 +1237,15 @@ export type ArtifactPreview = {
 export const getArtifactPreview = (artifactId: string, signal?: AbortSignal): Promise<ArtifactPreview> =>
   request(`/artifacts/${encodeURIComponent(artifactId)}/preview`, { signal, cache: "no-store" });
 
-export type MessageArtifact = { tool_result?: ToolResultSource | null; sha256?: string; byte_size?: number; artifact_id: string; filename: string; available: boolean; included_in_context?: boolean };
+export type MessageArtifact = {
+  tool_result?: ToolResultSource | null;
+  sha256?: string;
+  byte_size?: number;
+  artifact_id: string;
+  filename: string;
+  available: boolean;
+  included_in_context?: boolean;
+};
 export type TaskItemStatus = "pending" | "in_progress" | "completed" | "failed" | "skipped";
 export type TaskListItem = { id: string; title: string; status: TaskItemStatus };
 export type TaskListSnapshot = { version: number; revision: number; items: TaskListItem[] };
@@ -876,23 +1263,39 @@ export type RunCall = {
   failure_reason?: string | null;
 };
 export type SessionMetrics = {
-  run_count: number; active_run_count: number; elapsed_ms: number; total_tokens: number | null;
-  missing_duration_runs: number; calculated_at: string;
+  run_count: number;
+  active_run_count: number;
+  elapsed_ms: number;
+  total_tokens: number | null;
+  missing_duration_runs: number;
+  calculated_at: string;
 };
-export type RunMetrics = { prompt_version?: number | null; context_budget?: ContextBudget | null; elapsed_ms: number | null; total_tokens: number | null };
+export type RunMetrics = {
+  prompt_version?: number | null;
+  context_budget?: ContextBudget | null;
+  elapsed_ms: number | null;
+  total_tokens: number | null;
+};
 export type SessionModelOption = {
-  id: number; display_name: string; provider_name: string; verified_capabilities: string[];
-  context_window: number | null; selectable: boolean; reason: string | null; notice: string | null;
+  id: number;
+  display_name: string;
+  provider_name: string;
+  verified_capabilities: string[];
+  context_window: number | null;
+  selectable: boolean;
+  reason: string | null;
+  notice: string | null;
 };
 export type SessionMessage = {
   inherited?: boolean;
   model_id?: number | null;
   model_name?: string | null;
   provider_name?: string | null;
-  id: number;
-  run_id: string;
+  id: number | string;
+  run_id: string | null;
   role: "user" | "assistant";
   content: string;
+  created_at?: string;
   create_time: string;
   attachments: MessageArtifact[];
   artifacts: MessageArtifact[];
@@ -906,7 +1309,24 @@ export type SessionMessage = {
   subagents?: SubagentRunSummary[];
   mentioned_agents?: MentionedAgent[];
 };
-export type RunDiagnosticPhase = "queued" | "interrupted" | "waiting_for_model" | "model_responding" | "executing_tool" | "cancelling" | "executor_lease_expired" | "terminal" | "unknown";
+export type SessionMessagesPage = {
+  items: SessionMessage[];
+  next_cursor: string | null;
+  has_more: boolean;
+  inherited_message_count: number;
+  session_version: number;
+  approval_policy?: SessionApprovalPolicy | null;
+};
+export type RunDiagnosticPhase =
+  | "queued"
+  | "interrupted"
+  | "waiting_for_model"
+  | "model_responding"
+  | "executing_tool"
+  | "cancelling"
+  | "executor_lease_expired"
+  | "terminal"
+  | "unknown";
 export type RunDiagnostics = {
   phase: RunDiagnosticPhase;
   reason_code: "queue_deadline_reached" | "lease_expired" | "insufficient_evidence" | null;
@@ -929,9 +1349,12 @@ export type SessionRun = {
   interrupt_kind?: InterruptKind | null;
   state: string;
   failure_code: string | null;
+  created_at?: string;
+  updated_at?: string;
   create_time: string;
   update_time: string;
   event_seq?: number;
+  version?: number;
   diagnostics?: RunDiagnostics;
   prompt_version?: number | null;
   model_call_count?: number;
@@ -960,8 +1383,12 @@ export type InterruptState = "pending" | "resolved" | "cancelled" | "expired";
 export type InterruptDecision = "approve" | "reject" | "reject_continue" | "stop" | "resolve" | "answer";
 export type InterruptActionDecision = { action_id: string; decision: "approve" | "reject" | "stop" };
 export type InterruptAction = {
-  name: string; arguments_hash: string; action_id?: string | null;
-  preview?: Record<string, string | number> | null; resource_id?: string | null; resource_name?: string | null;
+  name: string;
+  arguments_hash: string;
+  action_id?: string | null;
+  preview?: Record<string, string | number> | null;
+  resource_id?: string | null;
+  resource_name?: string | null;
 };
 export type AskUserOption = { label: string; description?: string | null };
 export type AskUserQuestion = {
@@ -973,25 +1400,71 @@ export type AskUserQuestion = {
 };
 export type AskUserAnswer = { selected: string[]; custom_text?: string | null };
 export type RunInterrupt = {
-  id: string; run_id: string; kind: InterruptKind; state: InterruptState;
+  id: string;
+  run_id: string;
+  kind: InterruptKind;
+  state: InterruptState;
   payload: { actions?: InterruptAction[]; question?: AskUserQuestion };
-  resolution?: { decision?: InterruptDecision | null; decisions?: string[] | null; answer?: AskUserAnswer | null; scope?: SessionApprovalScope | null } | null;
+  resolution?: {
+    decision?: InterruptDecision | null;
+    decisions?: string[] | null;
+    answer?: AskUserAnswer | null;
+    scope?: SessionApprovalScope | null;
+  } | null;
   allowed_scopes: SessionApprovalScope[];
-  expires_at: string | null; resolved_at: string | null;
+  expires_at: string | null;
+  resolved_at: string | null;
 };
 export type SessionRunPage = { items: SessionRun[]; total: number; page: number; page_size: number };
+
+function normalizeSession(raw: AgentSession): AgentSession {
+  return {
+    ...raw,
+    create_time: raw.created_at ?? raw.create_time ?? "",
+    update_time: raw.updated_at ?? raw.update_time ?? "",
+  };
+}
+
+function normalizeRun(raw: SessionRun): SessionRun {
+  return {
+    ...raw,
+    create_time: raw.created_at ?? raw.create_time ?? "",
+    update_time: raw.updated_at ?? raw.update_time ?? "",
+  };
+}
 
 function sessionPath(sessionId?: string): string {
   return `/sessions${sessionId ? `/${encodeURIComponent(sessionId)}` : ""}`;
 }
 
-export const listChatAgents = (signal?: AbortSignal): Promise<ChatAgentOption[]> =>
-  request("/sessions/agents", { signal });
+export async function listChatAgents(signal?: AbortSignal): Promise<ChatAgentOption[]> {
+  const page = await request<AgentPage>("/agents?enabled=true&page=1&page_size=100", { signal });
+  return page.items.map((item) => ({
+    id: item.id,
+    name: item.name,
+    description: item.description,
+    enabled: item.enabled,
+    selectable: item.enabled,
+    reason: null,
+    notice: null,
+  }));
+}
 
-export const listGeneralModels = (signal?: AbortSignal): Promise<SessionModelOption[]> =>
-  request("/sessions/models", { signal });
+export async function listGeneralModels(signal?: AbortSignal): Promise<SessionModelOption[]> {
+  const page = await request<{ items: Model[] }>("/models?available_only=true&capability=text&page=1&page_size=100", { signal });
+  return page.items.map((item) => ({
+    id: item.id,
+    display_name: item.display_name,
+    provider_name: "",
+    verified_capabilities: item.verified_capabilities,
+    context_window: item.context_window,
+    selectable: true,
+    reason: null,
+    notice: null,
+  }));
+}
 
-export function listSessions(params?: {
+export async function listSessions(params?: {
   page?: number;
   pageSize?: number;
   archived?: boolean;
@@ -1002,59 +1475,78 @@ export function listSessions(params?: {
     page_size: String(params?.pageSize ?? 20),
   });
   if (params?.archived !== undefined) query.set("archived", String(params.archived));
-  if (params?.search?.trim()) query.set("search", params.search.trim());
-  return request(`${sessionPath()}?${query}`, { signal });
+  if (params?.search?.trim()) query.set("q", params.search.trim());
+  const data = await request<AgentSessionPage>(`${sessionPath()}?${query}`, { signal });
+  return { ...data, items: data.items.map(normalizeSession) };
 }
 
-export const createSession = (draft: { title?: string; model_id?: number | null }): Promise<AgentSession> =>
-  request(sessionPath(), { method: "POST", body: JSON.stringify(draft) });
+export async function createSession(draft: { title?: string; model_id?: number | null }): Promise<AgentSession> {
+  return normalizeSession(await request<AgentSession>(sessionPath(), { method: "POST", body: JSON.stringify(draft) }));
+}
 
-export const createSessionBranch = (sessionId: string, runId: string, branchId: string): Promise<AgentSession> =>
-  request(`${sessionPath(sessionId)}/runs/${encodeURIComponent(runId)}/branches`, {
-    method: "POST",
-    body: JSON.stringify({ branch_id: branchId }),
-  });
+export async function createSessionBranch(_sessionId: string, runId: string, branchId: string): Promise<AgentSession> {
+  return normalizeSession(
+    await request<AgentSession>(`/runs/${encodeURIComponent(runId)}/fork`, {
+      method: "POST",
+      headers: idempotencyKeyHeader(branchId),
+    }),
+  );
+}
 
-export const getSession = (sessionId: string, signal?: AbortSignal): Promise<AgentSession> =>
-  request(sessionPath(sessionId), { signal });
+export async function getSession(sessionId: string, signal?: AbortSignal): Promise<AgentSession> {
+  return normalizeSession(await request<AgentSession>(sessionPath(sessionId), { signal }));
+}
 
-export const listSessionModels = (sessionId: string, signal?: AbortSignal): Promise<SessionModelOption[]> =>
-  request(`${sessionPath(sessionId)}/models`, { signal });
+export const listSessionModels = (_sessionId: string, signal?: AbortSignal): Promise<SessionModelOption[]> =>
+  listGeneralModels(signal);
 
-export const updateSession = (
+export async function updateSession(
   session: AgentSession,
   changes: { title?: string; archived?: boolean; model_id?: number },
-): Promise<AgentSession> =>
-  request(sessionPath(session.id), {
-    method: "PUT",
-    body: JSON.stringify({ ...changes, expected_version: session.version }),
-  });
+): Promise<AgentSession> {
+  return normalizeSession(
+    await request<AgentSession>(`${sessionPath(session.id)}/update`, {
+      method: "POST",
+      headers: ifMatchHeader(session.version),
+      body: JSON.stringify(changes),
+    }),
+  );
+}
 
 export const getSessionApprovalPolicy = (sessionId: string, signal?: AbortSignal): Promise<SessionApprovalPolicy> =>
-  request(`${sessionPath(sessionId)}/approval-policy`, { signal });
+  request(`${sessionPath(sessionId)}/approval-grants`, { signal });
 
-export const revokeSessionApprovalPolicy = (
+export async function revokeSessionApprovalPolicy(
   sessionId: string,
   version: number,
   toolId?: number,
-): Promise<SessionApprovalPolicy> =>
-  request(`${sessionPath(sessionId)}/approval-policy?expected_version=${version}${toolId ? `&tool_id=${toolId}` : ""}`, {
-    method: "DELETE",
+): Promise<SessionApprovalPolicy> {
+  const suffix = toolId !== undefined ? `/${toolId}/revoke` : "/revoke";
+  await request<void>(`${sessionPath(sessionId)}/approval-grants${suffix}`, {
+    method: "POST",
+    headers: ifMatchHeader(version),
   });
+  return getSessionApprovalPolicy(sessionId);
+}
 
-export const deleteSession = (sessionId: string): Promise<void> =>
-  request(sessionPath(sessionId), { method: "DELETE" });
+export const deleteSession = (sessionId: string, version = 1): Promise<void> =>
+  request(`${sessionPath(sessionId)}/delete`, { method: "POST", headers: ifMatchHeader(version) });
 
 export const getSessionMetrics = (sessionId: string, signal?: AbortSignal): Promise<SessionMetrics> =>
   request(`${sessionPath(sessionId)}/metrics`, { signal });
 
-export const listSessionRuns = (
+export async function listSessionRuns(
   sessionId: string,
   page = 1,
   signal?: AbortSignal,
   includeSubagents = false,
-): Promise<SessionRunPage> =>
-  request(`${sessionPath(sessionId)}/runs?page=${page}&page_size=20${includeSubagents ? "&include_subagents=true" : ""}`, { signal });
+): Promise<SessionRunPage> {
+  const data = await request<SessionRunPage>(
+    `/runs?session_id=${encodeURIComponent(sessionId)}&page=${page}&page_size=20${includeSubagents ? "&include_subagents=true" : ""}`,
+    { signal },
+  );
+  return { ...data, items: data.items.map(normalizeRun) };
+}
 
 export type AgUiThread = {
   inheritedMessageCount?: number;
@@ -1065,81 +1557,285 @@ export type AgUiThread = {
   messageDetails: Record<string, Omit<SessionMessage, "content" | "role">>;
 };
 export type AgUiStream = { runId: string; after: number; response: Response };
-export const getAgUiThread = (sessionId: string, signal?: AbortSignal): Promise<AgUiThread> =>
-  request(`/ag-ui/threads/${encodeURIComponent(sessionId)}`, { signal });
 
-/** Submit exactly one protocol attempt. Network retries reuse the original input and IDs. */
-export const openAgUiRun = (input: RunAgentInput) => openAgUiStream("/ag-ui", input);
+export async function listSessionMessages(
+  sessionId: string,
+  params?: { before?: string; limit?: number },
+  signal?: AbortSignal,
+): Promise<SessionMessagesPage> {
+  const query = new URLSearchParams();
+  if (params?.before) query.set("before", params.before);
+  if (params?.limit) query.set("limit", String(params.limit));
+  const suffix = query.toString();
+  const data = await request<SessionMessagesPage>(
+    `${sessionPath(sessionId)}/messages${suffix ? `?${suffix}` : ""}`,
+    { signal },
+  );
+  return {
+    ...data,
+    items: data.items.map((item) => ({ ...item, create_time: item.created_at ?? item.create_time ?? "" })),
+  };
+}
+
+/** Reads native v2 cursor-paginated session messages and projects them into the thread view model. */
+export async function getAgUiThread(sessionId: string, signal?: AbortSignal): Promise<AgUiThread> {
+  const page = await listSessionMessages(sessionId, { limit: 200 }, signal);
+  const messages: Message[] = [];
+  const messageDetails: Record<string, Omit<SessionMessage, "content" | "role">> = {};
+  for (const item of page.items) {
+    const id = String(item.id);
+    messages.push({ id, role: item.role, content: item.content } as Message);
+    const { content: _c, role: _r, ...detail } = item;
+    messageDetails[id] = detail;
+  }
+  return {
+    inheritedMessageCount: page.inherited_message_count,
+    threadId: sessionId,
+    version: page.session_version,
+    messages,
+    approvalPolicy: page.approval_policy ?? undefined,
+    messageDetails,
+  };
+}
+
+export type SessionRunSubmitBody = {
+  content: string;
+  model_id?: number | null;
+  artifact_ids?: string[];
+  context_artifact_ids?: string[];
+  skill_ids?: number[];
+  mentioned_agent_ids?: number[];
+  require_mcp_approval?: boolean;
+};
+
+/** Native v2 domain submission endpoint (POST /sessions/{id}/runs with Accept: text/event-stream). */
+export async function submitSessionRunStream(
+  sessionId: string,
+  body: SessionRunSubmitBody,
+  idempotencyKey?: string,
+  expectedSessionVersion?: number,
+): Promise<AgUiStream> {
+  const { content, ...rest } = body;
+  const headers: Record<string, string> = {
+    Accept: "text/event-stream",
+    ...idempotencyKeyHeader(idempotencyKey),
+    ...(expectedSessionVersion !== undefined ? ifMatchHeader(expectedSessionVersion) : {}),
+  };
+  const response = await authorizedFetch(`${sessionPath(sessionId)}/runs`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ input_text: content, ...rest }),
+  });
+  if (!response.ok) await readResponse<never>(response);
+  const runId = response.headers.get("X-Y-Point-Run-ID");
+  const afterHeader = response.headers.get("X-Y-Point-After");
+  const after = Number(afterHeader ?? "0");
+  if (!response.headers.get("Content-Type")?.includes("text/event-stream") || !response.body || !runId || !Number.isSafeInteger(after) || after < 0) {
+    await response.body?.cancel();
+    throw new ApiError("运行流响应缺少有效的运行身份或事件流", response.status);
+  }
+  return { runId, after, response };
+}
+
+/** Standard Bearer-authenticated fetch SSE stream for GET /api/v2/runs/{run_id}/stream. */
+export async function openRunEventStream(
+  runId: string,
+  after: number,
+  signal?: AbortSignal,
+  includeChildren = true,
+): Promise<Response> {
+  const query = new URLSearchParams({ after: String(after) });
+  if (includeChildren) query.set("include_children", "true");
+  const response = await authorizedFetch(`/runs/${encodeURIComponent(runId)}/stream?${query}`, {
+    method: "GET",
+    headers: { Accept: "text/event-stream" },
+    signal,
+  });
+  if (!response.ok) await readResponse<never>(response);
+  return response;
+}
 
 export const resolveRunInterrupt = (
   runId: string,
   body: {
     interrupt_id: string;
+    kind?: InterruptKind;
     decision: InterruptDecision;
     decisions?: InterruptActionDecision[];
     answer?: AskUserAnswer;
     scope?: SessionApprovalScope;
   },
-): Promise<RunInterrupt> =>
-  request(`/runs/${encodeURIComponent(runId)}/interrupt`, {
+): Promise<RunInterrupt> => {
+  const kind = body.kind ?? (body.answer !== undefined ? "user_question" : "tool_approval");
+  const payload = kind === "user_question"
+    ? { kind: "user_question", decision: body.decision, answer: body.answer }
+    : { kind: "tool_approval", decision: body.decision, decisions: body.decisions, scope: body.scope ?? "once" };
+  return request(`/runs/${encodeURIComponent(runId)}/interrupts/${encodeURIComponent(body.interrupt_id)}/resolve`, {
     method: "POST",
-    body: JSON.stringify(body),
+    body: JSON.stringify(payload),
   });
+};
 
-export const getRunChildren = (runId: string, signal?: AbortSignal): Promise<SessionRun[]> =>
-  request(`/runs/${encodeURIComponent(runId)}/children`, { signal });
+export async function getRunChildren(runId: string, signal?: AbortSignal): Promise<SessionRun[]> {
+  const rows = await request<SessionRun[]>(`/runs/${encodeURIComponent(runId)}/children`, { signal });
+  return rows.map(normalizeRun);
+}
 
-async function openAgUiStream(path: string, input: RunAgentInput): Promise<AgUiStream> {
-  const response = await authorizedFetch(path, {
-    method: "POST", headers: { Accept: "text/event-stream" }, body: JSON.stringify(input),
-  });
-  if (!response.ok) await readResponse<never>(response);
-  const runId = response.headers.get("X-Y-Point-Run-ID");
-  const afterHeader = response.headers.get("X-Y-Point-After");
-  const after = Number(afterHeader);
-  if (!response.headers.get("Content-Type")?.includes("text/event-stream") || !response.body
-    || !runId || afterHeader === null || !Number.isSafeInteger(after) || after < 0) {
-    await response.body?.cancel();
-    throw new ApiError("AG-UI 响应缺少有效的运行身份或事件流", response.status);
+export type RunSpan = {
+  span_id: string;
+  kind: "model" | "tool";
+  sequence: number;
+  name: string;
+  call_kind?: "skill" | "tool" | "mcp" | "plan" | null;
+  task_id?: string | null;
+  status: string;
+  model_id?: number | null;
+  operation?: string | null;
+  started_at?: string | null;
+  finished_at?: string | null;
+  elapsed_ms?: number | null;
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  total_tokens?: number | null;
+  upstream_status_code?: number | null;
+  failure_code?: string | null;
+  failure_reason?: string | null;
+};
+export type RunSpanPage = {
+  items: RunSpan[];
+  next_cursor: string | null;
+  has_more: boolean;
+};
+
+export const getRunSpans = (
+  runId: string,
+  params?: { kind?: "model" | "tool"; cursor?: number; limit?: number },
+  signal?: AbortSignal,
+): Promise<RunSpanPage> => {
+  const query = new URLSearchParams();
+  if (params?.kind) query.set("kind", params.kind);
+  if (params?.cursor !== undefined) query.set("cursor", String(params.cursor));
+  if (params?.limit !== undefined) query.set("limit", String(params.limit));
+  const suffix = query.toString();
+  return request(`/runs/${encodeURIComponent(runId)}/spans${suffix ? `?${suffix}` : ""}`, { signal });
+};
+
+export async function getRunCalls(runId: string, signal?: AbortSignal): Promise<RunCall[]> {
+  const page = await getRunSpans(runId, { kind: "tool", limit: 200 }, signal);
+  return page.items.map((item) => ({
+    call_id: item.span_id,
+    kind: (item.call_kind ?? "tool") as RunCall["kind"],
+    name: item.name,
+    status: item.status as RunCall["status"],
+    sequence: item.sequence,
+    task_id: item.task_id ?? null,
+    started_at: item.started_at ?? null,
+    finished_at: item.finished_at ?? null,
+    elapsed_ms: item.elapsed_ms ?? null,
+    failure_code: item.failure_code ?? null,
+    failure_reason: item.failure_reason ?? null,
+  }));
+}
+
+export async function getRunMessages(runId: string, signal?: AbortSignal): Promise<RunMessage[]> {
+  const rows = await request<SessionMessage[]>(`/runs/${encodeURIComponent(runId)}/messages`, { signal });
+  return rows.map((row) => ({
+    role: row.role,
+    content: row.content,
+    create_time: row.created_at ?? row.create_time ?? "",
+    attachments: row.attachments,
+    artifacts: row.artifacts,
+  }));
+}
+
+export async function getRun(runId: string, signal?: AbortSignal): Promise<SessionRun> {
+  return normalizeRun(await request<SessionRun>(`/runs/${encodeURIComponent(runId)}`, { signal }));
+}
+
+export const getWorkerStatus = (signal?: AbortSignal): Promise<WorkerStatus> =>
+  request("/platform/workers", { signal });
+
+export async function getRunInterrupt(runId: string, signal?: AbortSignal): Promise<RunInterrupt> {
+  const items = await request<RunInterrupt[]>(`/runs/${encodeURIComponent(runId)}/interrupts`, { signal });
+  const chosen = items.find((item) => item.state === "pending") ?? items[0];
+  if (!chosen) {
+    throw new ApiError("当前没有中断记录", 404, "NOT_FOUND");
   }
-  return { runId, after, response };
+  return chosen;
 }
 
-export const getRunCalls = (runId: string, signal?: AbortSignal): Promise<RunCall[]> => request(`/runs/${encodeURIComponent(runId)}/calls`, { signal });
-export const getRunMessages = (runId: string, signal?: AbortSignal): Promise<RunMessage[]> => request(`/runs/${encodeURIComponent(runId)}/messages`, { signal });
-export const getRun = (runId: string, signal?: AbortSignal): Promise<SessionRun> => request(`/runs/${encodeURIComponent(runId)}`, { signal });
-export const getWorkerStatus = (signal?: AbortSignal): Promise<WorkerStatus> => request("/runs/workers/status", { signal });
-export const getRunInterrupt = (runId: string, signal?: AbortSignal): Promise<RunInterrupt> => request(`/runs/${encodeURIComponent(runId)}/interrupt`, { signal });
-export const cancelRun = (runId: string): Promise<SessionRun> => request(`/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" });
-export const issueRunStreamTicket = (runId: string): Promise<{ expires_in: number }> => request(`/runs/${encodeURIComponent(runId)}/stream-ticket`, { method: "POST" });
-export type AgUiSnapshot = { resources_complete?: boolean; run: SessionRun; events: AgUiFrame[]; next_after: number; latest_sequence: number; through: number; has_more: boolean };
-export const getAgUiSnapshot = (runId: string, after: number, through?: number, signal?: AbortSignal): Promise<AgUiSnapshot> =>
-  request(`/runs/${encodeURIComponent(runId)}/ag-ui/snapshot?after=${after}${through === undefined ? "" : `&through=${through}`}`, { signal });
-export const runStreamUrl = (runId: string, after: number): string => `${API_ROOT}/runs/${encodeURIComponent(runId)}/stream?after=${after}`;
-
-export function createAgent(draft: AgentCreatePayload): Promise<Agent> {
-  return request<Agent>("/agents", { method: "POST", body: JSON.stringify(draft) });
+export async function cancelRun(runId: string): Promise<SessionRun> {
+  return normalizeRun(await request<SessionRun>(`/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }));
 }
 
-export function updateAgent(id: number, version: number, draft: AgentUpdatePayload): Promise<Agent> {
-  return request<Agent>(`/agents/${id}`, {
-    method: "PUT",
-    body: JSON.stringify({ ...draft, expected_version: version }),
-  });
+export type RunEventItem = {
+  sequence: number;
+  event_type: string;
+  state: string | null;
+  payload: Record<string, unknown> | null;
+  artifact_id: string | null;
+  created_at: string;
+};
+export type RunEventPage = {
+  items: RunEventItem[];
+  next_cursor: string | null;
+  has_more: boolean;
+  latest_sequence: number;
+  through: number;
+};
+export const getRunEvents = (
+  runId: string,
+  cursor = 0,
+  through?: number,
+  signal?: AbortSignal,
+): Promise<RunEventPage> => {
+  const query = new URLSearchParams({ cursor: String(cursor), limit: "200" });
+  if (through !== undefined) query.set("through", String(through));
+  return request(`/runs/${encodeURIComponent(runId)}/events?${query}`, { signal });
+};
+
+export type AgUiSnapshot = {
+  resources_complete?: boolean;
+  run: SessionRun;
+  events: AgUiFrame[];
+  next_after: number;
+  latest_sequence: number;
+  through: number;
+  has_more: boolean;
+};
+
+export async function createAgent(draft: AgentCreatePayload): Promise<Agent> {
+  return normalizeAgent(await request<Agent>("/agents", { method: "POST", body: JSON.stringify(draft) }));
 }
 
+export async function updateAgent(id: number, version: number, draft: AgentUpdatePayload): Promise<Agent> {
+  const { publish_immediately, change_note, ...fields } = draft;
+  let updated = normalizeAgent(
+    await request<Agent>(`/agents/${id}/update`, {
+      method: "POST",
+      headers: ifMatchHeader(version),
+      body: JSON.stringify(fields),
+    }),
+  );
+  if (publish_immediately) {
+    updated = await publishAgentRevision(id, updated.version, change_note ?? null);
+  }
+  return updated;
+}
 
 export type UploadedArtifact = { id: string; filename: string; media_type: string; byte_size: number };
 export async function uploadChatFile(file: File): Promise<UploadedArtifact> {
-  const form = new FormData(); form.append("files", file);
-  const items = await request<UploadedArtifact[]>("/artifacts/uploads", { method: "POST", body: form });
+  const form = new FormData();
+  form.append("files", file);
+  const items = await request<UploadedArtifact[]>("/artifacts", { method: "POST", body: form });
   return items[0];
 }
+
 export const checkSessionAttachments = (
   sessionId: string,
   draft: { artifact_ids: string[]; context_artifact_ids: string[] },
 ): Promise<{ valid: boolean; context_bytes: number }> =>
-  request(`${sessionPath(sessionId)}/attachments/check`, {
+  request(`${sessionPath(sessionId)}/attachments/validate`, {
     method: "POST",
     body: JSON.stringify({ artifact_ids: draft.artifact_ids, context_artifact_ids: draft.context_artifact_ids }),
   });
@@ -1153,26 +1849,31 @@ export async function importSkillPackage(
   if (options?.category?.trim()) form.append("category", options.category.trim());
   if (options?.visibility) form.append("visibility", options.visibility);
   if (options?.enabled !== undefined) form.append("enabled", String(options.enabled));
-  return readResponse(await fileRequest("/skills/import", { method: "POST", body: form }));
+  return readResponse(await fileRequest("/skills", { method: "POST", body: form }));
 }
+
 export async function uploadSkillVersion(id: number, file: File): Promise<Skill> {
   const form = new FormData();
   form.append("file", file);
   return readResponse(await fileRequest(`/skills/${id}/versions`, { method: "POST", body: form }));
 }
-export async function readSkillFile(id: number, path: string, version?: number): Promise<Blob> {
-  const params = new URLSearchParams({ path });
-  if (version !== undefined) params.set("version", String(version));
-  return (await fileRequest(`/skills/${id}/files?${params}`)).blob();
-}
-export async function downloadSkillFile(id: number, path: string, version?: number): Promise<void> {
-  const params = new URLSearchParams({ path, download: "true" });
-  if (version !== undefined) params.set("version", String(version));
-  await saveFileResponse(await fileRequest(`/skills/${id}/files?${params}`), path.split("/").pop() || "resource");
-}
-export const previewSkillFile = (id: number, path: string, version?: number): Promise<ArtifactPreview> =>
-  request(`/skills/${id}/files/preview?${new URLSearchParams({ path, ...(version === undefined ? {} : { version: String(version) }) })}`);
 
+export async function readSkillFile(id: number, path: string, version?: number): Promise<Blob> {
+  const ver = version !== undefined ? String(version) : "current";
+  const params = new URLSearchParams({ path });
+  return (await fileRequest(`/skills/${id}/versions/${ver}/files?${params}`)).blob();
+}
+
+export async function downloadSkillFile(id: number, path: string, version?: number): Promise<void> {
+  const ver = version !== undefined ? String(version) : "current";
+  const params = new URLSearchParams({ path, download: "true" });
+  await saveFileResponse(await fileRequest(`/skills/${id}/versions/${ver}/files?${params}`), path.split("/").pop() || "resource");
+}
+
+export const previewSkillFile = (id: number, path: string, version?: number): Promise<ArtifactPreview> => {
+  const ver = version !== undefined ? String(version) : "current";
+  return request(`/skills/${id}/versions/${ver}/files/preview?${new URLSearchParams({ path })}`);
+};
 
 export type AgentMcpConnection = {
   connection_id: number;
@@ -1181,31 +1882,67 @@ export type AgentMcpConnection = {
   approval_mode?: ToolApprovalMode;
 };
 export type McpConnectionSummary = {
-  id: number; name: string; version: number; owner_id: number; enabled: boolean;
-  approval_mode: Exclude<ToolApprovalMode, "inherit">; can_edit: boolean;
-  share_version?: number | null; share_selection_mode?: McpSelectionMode; allow_credentials: boolean;
+  id: number;
+  name: string;
+  version: number;
+  owner_id: number;
+  enabled: boolean;
+  approval_mode: Exclude<ToolApprovalMode, "inherit">;
+  can_edit: boolean;
+  share_version?: number | null;
+  share_selection_mode?: McpSelectionMode;
+  allow_credentials: boolean;
   tools: (McpConnectionTool & { callability: ToolCallability })[];
 };
 export type McpConnectionShare = {
-  user_id: number; username: string; version: number;
-  selection_mode: McpSelectionMode; allowed_tool_names: string[]; allow_credentials: boolean;
+  user_id: number;
+  username: string;
+  version: number;
+  selection_mode: McpSelectionMode;
+  allowed_tool_names: string[];
+  allow_credentials: boolean;
 };
-export const listMcpConnectionCatalog = (): Promise<McpConnectionSummary[]> => request("/mcp-connections/catalog");
-export const listMcpConnectionShares = (id: number): Promise<McpConnectionShare[]> => request(`/mcp-connections/${id}/shares`);
+
+export async function listMcpConnectionCatalog(): Promise<McpConnectionSummary[]> {
+  const data = await request<{ items: McpConnectionSummary[] }>("/mcp-connections?scope=all&include_tools=true&page=1&page_size=100");
+  return data.items;
+}
+
+export const listMcpConnectionShares = (id: number): Promise<McpConnectionShare[]> =>
+  request(`/mcp-connections/${id}/shares`);
+
 export const saveMcpConnectionShare = (
   id: number,
   userId: number,
   body: { expected_version: number; selection_mode: McpSelectionMode; allowed_tool_names: string[]; allow_credentials: boolean },
-): Promise<McpConnectionShare> =>
-  request(`/mcp-connections/${id}/shares/${userId}`, { method: "PUT", body: JSON.stringify(body) });
+): Promise<McpConnectionShare> => {
+  const { expected_version, ...payload } = body;
+  return request(`/mcp-connections/${id}/shares/${userId}/set`, {
+    method: "POST",
+    headers: ifMatchHeader(expected_version),
+    body: JSON.stringify(payload),
+  });
+};
+
 export const revokeMcpConnectionShare = (id: number, share: McpConnectionShare): Promise<void> =>
-  request(`/mcp-connections/${id}/shares/${share.user_id}?expected_version=${share.version}`, { method: "DELETE" });
+  request(`/mcp-connections/${id}/shares/${share.user_id}/delete`, {
+    method: "POST",
+    headers: ifMatchHeader(share.version),
+  });
 
 export type ContextBudget = {
   tool_loading?: { mode: "dynamic"; available_deferred_tools: number; loaded_deferred_tools: number };
-  estimator: string; scope?: "complete_request" | "current_input_lower_bound"; estimated_input_tokens: number; serialized_input_bytes: number;
-  context_window: number | null; output_reserve_tokens: number | null; input_limit_tokens: number | null;
-  fits: boolean | null; components: Record<string, { bytes: number; tokens: number }>; notice: string; suggestions: string[];
+  estimator: string;
+  scope?: "complete_request" | "current_input_lower_bound";
+  estimated_input_tokens: number;
+  serialized_input_bytes: number;
+  context_window: number | null;
+  output_reserve_tokens: number | null;
+  input_limit_tokens: number | null;
+  fits: boolean | null;
+  components: Record<string, { bytes: number; tokens: number }>;
+  notice: string;
+  suggestions: string[];
 };
 export type ToolResultSource = {
   tool_kind?: "mcp" | "script";
@@ -1217,8 +1954,25 @@ export type ToolResultSource = {
   remote_dataset_complete: boolean | null;
   redacted: boolean;
 };
-export type ToolResultPage = { artifact_id: string; sha256: string; offset: number; end_offset: number; next_offset: number | null;
-  total_characters: number; saved_bytes: number; text_fragment: string; fragment_format: string; complete: boolean; notice: string; source: ToolResultSource };
+export type ToolResultPage = {
+  artifact_id: string;
+  sha256: string;
+  offset: number;
+  end_offset: number;
+  next_offset: number | null;
+  total_characters: number;
+  saved_bytes: number;
+  text_fragment: string;
+  fragment_format: string;
+  complete: boolean;
+  notice: string;
+  source: ToolResultSource;
+};
 export const getToolResultPage = (id: string, sha256: string, offset = 0, signal?: AbortSignal): Promise<ToolResultPage> =>
-  request(`/artifacts/${encodeURIComponent(id)}/result-page?${new URLSearchParams({ expected_sha256: sha256, offset: String(offset) })}`, { signal });
-export const listRunArtifacts = (id: string): Promise<(MessageArtifact & { id: string; sha256: string })[]> => request(`/artifacts?run_id=${encodeURIComponent(id)}`);
+  request(
+    `/artifacts/${encodeURIComponent(id)}/slices?${new URLSearchParams({ expected_sha256: sha256, offset: String(offset) })}`,
+    { signal },
+  );
+
+export const listRunArtifacts = (id: string): Promise<(MessageArtifact & { id: string; sha256: string })[]> =>
+  request(`/runs/${encodeURIComponent(id)}/artifacts`);

@@ -9,6 +9,7 @@
     "preview": "vite preview --host 127.0.0.1",
     "typecheck": "tsc -b --pretty false",
     "check:arch": "node scripts/check-architecture.mjs",
+    "gen:api": "node scripts/gen-api-types.mjs",
     "verify:agents": "node scripts/verify-agents.mjs",
     "verify:models": "node scripts/verify-models.mjs",
     "verify:session-branches": "node scripts/verify-session-branches.mjs",
@@ -60,6 +61,7 @@
     "@types/react": "^18.3.24",
     "@types/react-dom": "^18.3.7",
     "@vitejs/plugin-react": "^4.7.0",
+    "openapi-typescript": "^7.13.0",
     "playwright": "^1.64.1",
     "typescript": "~5.8.3",
     "vite": "^6.3.5"

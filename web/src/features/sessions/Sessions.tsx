@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Alert, App as AntApp, Button, Drawer, Empty, Input, Modal, Skeleton, Tag, Tooltip } from "antd";
 import { ArrowDown, Bot, History, Menu, PanelRight, Sparkles, UserRound } from "lucide-react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import type { Message, RunAgentInput } from "@ag-ui/core";
+import type { Message } from "@ag-ui/core";
 import {
   ApiError,
   cancelRun,
@@ -20,7 +20,8 @@ import {
   listSessionModels,
   listSessionRuns,
   listSessions,
-  openAgUiRun,
+  resolveRunInterrupt,
+  submitSessionRunStream,
   updateSession,
   uploadChatFile,
   type AgentSession,
@@ -286,7 +287,7 @@ export default function Sessions() {
   );
 
   const attachStream = useCallback(
-    (runId: string, sessionId: string, initialStream?: Awaited<ReturnType<typeof openAgUiRun>>) => {
+    (runId: string, sessionId: string, initialStream?: Awaited<ReturnType<typeof submitSessionRunStream>>) => {
       stopStreamRef.current?.();
       streamStore.reset(runId);
 
@@ -465,24 +466,19 @@ export default function Sessions() {
       const protocolRunId = makeClientId();
       const userMessage: Message = { id: userMessageId, role: "user", content: trimmed };
 
-      const payload: RunAgentInput = {
-        threadId: currentSession.id,
-        runId: protocolRunId,
-        messages: [...currentMessages, userMessage],
-        tools: [],
-        context: [],
-        state: {},
-        forwardedProps: {
-          expected_session_version: currentVersion,
+      const stream = await submitSessionRunStream(
+        currentSession.id,
+        {
+          content: trimmed,
           ...(currentSession.model_id != null ? { model_id: currentSession.model_id } : {}),
           ...(artifactIds.length ? { artifact_ids: artifactIds, context_artifact_ids: contextArtifactIds } : {}),
           ...(selectedSkillIds.length ? { skill_ids: selectedSkillIds } : {}),
           ...(mentionIds.length ? { mentioned_agent_ids: mentionIds } : {}),
           ...(requireMcpApproval ? { require_mcp_approval: true } : {}),
         },
-      };
-
-      const stream = await openAgUiRun(payload);
+        protocolRunId,
+        currentVersion,
+      );
       setInputValue("");
       setAttachments([]);
       setMentionedAgents([]);
@@ -558,33 +554,19 @@ export default function Sessions() {
       scope: SessionApprovalScope = "once",
       answer?: AskUserAnswer,
     ) => {
-      if (!selected || !thread) return;
-      const protocolRunId = makeClientId();
-      const input = {
-        threadId: selected.id,
-        runId: protocolRunId,
-        messages: thread.messages,
-        tools: [],
-        context: [],
-        state: {},
-        resume: [
-          {
-            interruptId,
-            status: decision === "reject" ? "cancelled" : "resolved",
-            payload: {
-              decision,
-              ...(decisions ? { decisions } : {}),
-              ...(answer ? { answer } : {}),
-              scope,
-            },
-          },
-        ],
-      } as unknown as RunAgentInput;
-      const stream = await openAgUiRun(input);
-      attachStream(stream.runId, selected.id, stream);
+      if (!selected || !latestRun) return;
+      await resolveRunInterrupt(latestRun.id, {
+        interrupt_id: interruptId,
+        kind: answer !== undefined ? "user_question" : "tool_approval",
+        decision,
+        decisions,
+        scope,
+        answer,
+      });
+      attachStream(latestRun.id, selected.id);
       setMetricsTick((v) => v + 1);
     },
-    [selected, thread, attachStream],
+    [selected, latestRun, attachStream],
   );
 
   const handleCancel = useCallback(async () => {
@@ -690,7 +672,7 @@ export default function Sessions() {
         okButtonProps: { danger: true },
         cancelText: "取消",
         onOk: async () => {
-          await deleteSession(item.id);
+          await deleteSession(item.id, item.version);
           if (selected?.id === item.id) {
             activeSessionIdRef.current = null;
             navigate("/chat", { replace: true });
@@ -976,7 +958,7 @@ export default function Sessions() {
                         )}
                         {displayBody && (
                           <div className="session-message-content">
-                            <MessageContent text={displayBody} runId={runId} />
+                            <MessageContent text={displayBody} runId={runId ?? undefined} />
                           </div>
                         )}
                         {detail?.failure_code && (

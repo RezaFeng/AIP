@@ -303,7 +303,7 @@ function SkillInspector({ id }: { id: number }) {
                     icon={<Save size={15} />}
                     disabled={!settingsChanged || busy}
                     onClick={() => void perform(async () => {
-                      await updateSkill(id, { category: category.trim() || null, visibility, enabled });
+                      await updateSkill(id, { category: category.trim() || null, visibility, enabled }, detail.skill.version);
                       await reload();
                       message.success("元数据设置已更新");
                     })}
@@ -356,7 +356,7 @@ function SkillInspector({ id }: { id: number }) {
                               title={`将 v${item.version} 设为当前生效版本？`}
                               description="仅切换当前生效指针（O(1) 无文件复制），新绑定与动态检索将使用该版本。"
                               onConfirm={() => void perform(async () => {
-                                await updateSkill(id, { current_version: item.version });
+                                await updateSkill(id, { current_version: item.version }, detail.skill.version);
                                 setVersion(item.version);
                                 await reload();
                                 message.success(`已切换当前生效版本为 v${item.version}`);

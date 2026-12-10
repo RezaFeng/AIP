@@ -173,7 +173,7 @@ export default function McpConnections() {
             <Button onClick={() => edit(item)}>编辑连接</Button>
             <McpConnectionShares connection={item} />
             <Popconfirm title="删除连接会停止相关运行，确定删除？" onConfirm={async () => {
-              try { await deleteMcpConnection(item.id); await reload(); } catch (failure) { setError(errorText(failure)); }
+              try { await deleteMcpConnection(item.id, item.version); await reload(); } catch (failure) { setError(errorText(failure)); }
             }}><Button danger>删除</Button></Popconfirm>
           </Space>
           {expanded && syncedTools.length > 0 && <Space direction="vertical" size={8} className="mcp-discovered">

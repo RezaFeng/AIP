@@ -85,7 +85,7 @@ export default function Skills({ userId }: { userId: number }) {
           title="删除 Skill？"
           description="删除后将立即撤销后续运行装载与动态调用权限。"
           onConfirm={async () => {
-            try { await deleteSkill(item.id); await reload(); }
+            try { await deleteSkill(item.id, item.version); await reload(); }
             catch (failure) { message.error(failure instanceof Error ? failure.message : "删除失败"); }
           }}
         >

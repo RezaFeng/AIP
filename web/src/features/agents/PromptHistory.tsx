@@ -4,6 +4,8 @@ import { RotateCcw } from "lucide-react";
 import {
   getAgent,
   getAgentRevisionDetail,
+  idempotencyKeyHeader,
+  ifMatchHeader,
   listAgentRevisions,
   request,
   rollbackAgentRevision,
@@ -25,18 +27,23 @@ type Answer = {
 };
 type Report = {
   id: string;
-  base: number;
-  candidate: number;
-  revision: number;
-  saved_at: string;
-  model_id: number;
-  model_name: string;
-  temperature: string;
-  thinking_mode: string;
-  max_output_tokens: number;
-  tool_fixture?: string;
-  suite: string;
-  samples: { label: string; question: string; fixture?: unknown; expected: string; answers: Answer[] }[];
+  state: "queued" | "running" | "completed" | "failed" | "cancelled";
+  base_revision: number | null;
+  candidate_revision: number | null;
+  version: number;
+  created_at: string;
+  started_at?: string | null;
+  finished_at?: string | null;
+  error_message?: string | null;
+  report: {
+    model_id?: number | null;
+    model_name?: string | null;
+    temperature?: string | null;
+    thinking_mode?: string | null;
+    max_output_tokens?: number | null;
+    suite?: string;
+    samples?: { label?: string; question: string; fixture?: unknown; expected?: string; answers: Answer[] }[];
+  };
 };
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : "请求失败");
@@ -90,7 +97,7 @@ export function HistoryPanel({
   onRolledBack?: (agent: Agent) => void;
 }) {
   const { message } = AntApp.useApp();
-  const root = `/agents/${agentId}/prompts`;
+  const root = `/agents/${agentId}`;
   const [base, setBase] = useState(Math.max(1, latest - 1));
   const [candidate, setCandidate] = useState(latest);
   const [revisions, setRevisions] = useState<AgentRevisionSummary[]>([]);
@@ -132,13 +139,13 @@ export function HistoryPanel({
     setReports([]);
     void Promise.all([
       getAgentRevisionDetail(agentId, candidate, base !== candidate ? base : undefined, controller.signal),
-      request<{ items: Report[]; has_more: boolean }>(`${root}/evaluations?page=${page}`, options),
+      request<{ items: Report[]; total: number; page: number; page_size: number }>(`${root}/evaluations?page=${page}&page_size=10`, options),
     ])
       .then(([revDetail, history]) => {
         if (!controller.signal.aborted) {
           setDetail(revDetail);
           setReports(history.items);
-          setMore(history.has_more);
+          setMore(history.page * history.page_size < history.total);
         }
       })
       .catch((e) => {
@@ -176,8 +183,10 @@ export function HistoryPanel({
       }));
       await request<Report>(`${root}/evaluations`, {
         method: "POST",
-        body: JSON.stringify({ base, candidate, samples: inputs }),
+        headers: idempotencyKeyHeader(),
+        body: JSON.stringify({ base_revision: base, candidate_revision: candidate, samples: inputs }),
       });
+      message.success("评测任务已提交至后台队列");
       setPage(1);
       setRefresh((n) => n + 1);
     } catch (e) {
@@ -191,9 +200,10 @@ export function HistoryPanel({
     setBusy(true);
     setError("");
     try {
-      const updated = await request<Report>(`${root}/evaluations/${report.id}/review`, {
-        method: "PUT",
-        body: JSON.stringify({ sample, version: answer.version, expected_revision: report.revision, passed }),
+      const updated = await request<Report>(`${root}/evaluations/${report.id}/samples/${sample}/review`, {
+        method: "POST",
+        headers: ifMatchHeader(report.version),
+        body: JSON.stringify({ revision: answer.version, passed }),
       });
       setReports((current) => current.map((item) => (item.id === updated.id ? updated : item)));
     } catch (e) {
@@ -381,16 +391,16 @@ export function HistoryPanel({
         {reports.map((report) => (
           <details key={report.id} open={reports[0].id === report.id}>
             <summary>
-              v{report.base} 与 v{report.candidate} · {report.saved_at.replace("T", " ").slice(0, 19)}
+              v{report.base_revision ?? "—"} 与 v{report.candidate_revision ?? "—"} · {report.state} · {report.created_at.replace("T", " ").slice(0, 19)}
             </summary>
+            {report.error_message && <Alert type="error" showIcon message={report.error_message} style={{ marginBottom: 8 }} />}
             <p>
-              {report.model_name}（#{report.model_id}） · 温度 {report.temperature} · 思考 {report.thinking_mode} · 输出上限 {report.max_output_tokens} Token
+              {report.report?.model_name || "默认模型"}{report.report?.model_id != null ? `（#${report.report.model_id}）` : ""} · 温度 {report.report?.temperature ?? "—"} · 思考 {report.report?.thinking_mode ?? "—"} · 输出上限 {report.report?.max_output_tokens ?? "—"} Token
             </p>
-            {report.tool_fixture && <p>{report.suite} · {report.tool_fixture}</p>}
-            {report.samples.map((sample, index) => (
-              <section key={sample.label}>
-                <h4>{sample.label} · {sample.question}</h4>
-                <p>通过条件：{sample.expected}</p>
+            {(report.report?.samples ?? []).map((sample, index) => (
+              <section key={sample.label || String(index)}>
+                <h4>{sample.label || `样本 ${index + 1}`} · {sample.question}</h4>
+                {sample.expected && <p>通过条件：{sample.expected}</p>}
                 {sample.fixture != null && (
                   <details>
                     <summary>固定工具结果</summary>
