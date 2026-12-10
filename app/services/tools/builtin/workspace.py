@@ -28,7 +28,7 @@ from app.services.sandbox.grep_kernel import (
     normalize_workspace_relpath,
 )
 from app.services.sandbox.sessions import SandboxSessionManager
-from app.services.tools.builtin.session_files import has_workspace_file_access
+from app.services.tools.builtin.session_files import has_workspace_file_access, is_readonly_workspace_run
 from app.services.tools.registry import ToolCatalogEntry, ToolContext, ToolSourceContext, ToolSpec
 
 
@@ -812,29 +812,7 @@ class WorkspaceToolSource:
     async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
         if not await has_workspace_file_access(db, run, context=context):
             return ()
-        return (
-            ToolSpec(
-                name=_WRITE_WORKSPACE_ENTRY.model_name,
-                factory=write_workspace_file_tool,
-                enabled=lambda current: current.id == run.id,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.IDEMPOTENT,
-                display_name=_WRITE_WORKSPACE_ENTRY.display_name,
-                prompt_group=_WRITE_WORKSPACE_ENTRY.prompt_group,
-                uses_execution_slot=False,
-            ),
-            ToolSpec(
-                name=_EDIT_WORKSPACE_ENTRY.model_name,
-                factory=edit_workspace_file_tool,
-                enabled=lambda current: current.id == run.id,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.IDEMPOTENT,
-                display_name=_EDIT_WORKSPACE_ENTRY.display_name,
-                prompt_group=_EDIT_WORKSPACE_ENTRY.prompt_group,
-                uses_execution_slot=False,
-            ),
+        readonly_specs = (
             ToolSpec(
                 name=_READ_WORKSPACE_ENTRY.model_name,
                 factory=read_workspace_file_tool,
@@ -868,6 +846,33 @@ class WorkspaceToolSource:
                 prompt_group=_GREP_WORKSPACE_ENTRY.prompt_group,
                 uses_execution_slot=False,
             ),
+        )
+        if is_readonly_workspace_run(run):
+            return readonly_specs
+        return (
+            ToolSpec(
+                name=_WRITE_WORKSPACE_ENTRY.model_name,
+                factory=write_workspace_file_tool,
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.IDEMPOTENT,
+                display_name=_WRITE_WORKSPACE_ENTRY.display_name,
+                prompt_group=_WRITE_WORKSPACE_ENTRY.prompt_group,
+                uses_execution_slot=False,
+            ),
+            ToolSpec(
+                name=_EDIT_WORKSPACE_ENTRY.model_name,
+                factory=edit_workspace_file_tool,
+                enabled=lambda current: current.id == run.id,
+                requires_approval=False,
+                effect=ToolEffect.READ,
+                recovery=RecoveryPolicy.IDEMPOTENT,
+                display_name=_EDIT_WORKSPACE_ENTRY.display_name,
+                prompt_group=_EDIT_WORKSPACE_ENTRY.prompt_group,
+                uses_execution_slot=False,
+            ),
+            *readonly_specs,
             ToolSpec(
                 name=_DELETE_WORKSPACE_ENTRY.model_name,
                 factory=delete_workspace_file_tool,

@@ -27,6 +27,7 @@ export const RUN_FAILURE_MESSAGES: Record<string, string> = {
   agent_access_revoked: "此智能体已停用、删除或授权已撤销，运行已停止",
   attachment_unavailable: "本轮关联的上传文件不可读取，或当前模型不支持所选图片上下文",
   delegation_unavailable: "当前会话或委派目标不可用，子代理运行已终止",
+  doom_loop_detected: "检测到工具重复循环调用或连续失败，运行已自动中止，请调整指令或思路后重试",
   tool_budget_exceeded: "工具调用次数达到当前限制，已停止本次回答",
   model_call_budget_exceeded: "模型调用次数达到当前限制，已停止本次回答",
   token_budget_exceeded: "上下文或 Token 用量达到上限，已停止本次回答",

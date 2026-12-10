@@ -5,8 +5,9 @@ from types import EllipsisType
 from uuid import uuid4
 
 from sqlalchemy import or_, select, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.run import (
@@ -32,7 +33,7 @@ from app.services.runs.hooks import (
     validate_checkpoint_thread_owner,
     write_committed_checkpoint,
 )
-from app.services.runs.streaming.bus import notify_run_event
+from app.services.runs.streaming.bus import notify_run_event, notify_worker_wakeup
 
 
 class RunConflictError(Exception):
@@ -131,6 +132,7 @@ async def create_run(
     agent_thinking_mode: str = ModelThinkingMode.AUTO,
     agent_builtin_capabilities: list[str] | None = None,
     mentioned_agent_ids: list[int] | None = None,
+    workspace_mode: str = AgentWorkspaceMode.SHARED.value,
     thread_id: str | None = None,
     request_key: str | None = None,
     input_text: str | None = None,
@@ -155,6 +157,7 @@ async def create_run(
     if input_text is not None and (not input_text.strip() or len(input_text) > 32768):
         raise ValueError("用户输入为空或超过长度限制")
     agent_thinking_mode = ModelThinkingMode(agent_thinking_mode)
+    normalized_workspace_mode = AgentWorkspaceMode(workspace_mode).value
     raw_capabilities = (
         [BuiltinCapability.CODE_EXECUTION.value]
         if agent_builtin_capabilities is None
@@ -174,12 +177,12 @@ async def create_run(
         agent_max_output_tokens = active_run.agent_default_max_output_tokens
     if max_queue_wait_seconds is not None and not 1 <= max_queue_wait_seconds <= 86400:
         raise ValueError("排队等待秒数必须在 1 到 86400 之间")
-    if max_model_calls is not None and not 1 <= max_model_calls <= 100:
-        raise ValueError("模型调用次数上限必须在 1 到 100 之间")
+    if max_model_calls is not None and not 1 <= max_model_calls <= 2000:
+        raise ValueError("模型调用次数上限必须在 1 到 2000 之间")
     if max_total_tokens is not None and not 1 <= max_total_tokens <= 10_000_000:
         raise ValueError("总 Token 上限必须在 1 到 10000000 之间")
-    if max_tool_calls is not None and not 1 <= max_tool_calls <= 100:
-        raise ValueError("工具调用次数上限必须在 1 到 100 之间")
+    if max_tool_calls is not None and not 1 <= max_tool_calls <= 2000:
+        raise ValueError("工具调用次数上限必须在 1 到 2000 之间")
     if request_key is not None:
         existing = await db.scalar(select(AgentRun).where(AgentRun.owner_id == owner_id, AgentRun.request_key == request_key))
         if existing is not None:
@@ -194,6 +197,7 @@ async def create_run(
                 or existing.agent_thinking_mode != agent_thinking_mode
                 or (existing.agent_builtin_capabilities or []) != normalized_capabilities
                 or [int(item) for item in (existing.mentioned_agent_ids or ())] != normalized_mentions
+                or existing.workspace_mode != normalized_workspace_mode
                 or existing.model_timeout_seconds != model_timeout_seconds
                 or existing.tool_timeout_seconds != tool_timeout_seconds
                 or existing.max_queue_wait_seconds != max_queue_wait_seconds
@@ -257,6 +261,8 @@ async def create_run(
         agent_thinking_mode=agent_thinking_mode,
         agent_builtin_capabilities=normalized_capabilities,
         mentioned_agent_ids=normalized_mentions,
+        workspace_mode=normalized_workspace_mode,
+        pending_steering_messages=[],
         request_key=request_key,
         model_timeout_seconds=model_timeout_seconds,
         tool_timeout_seconds=tool_timeout_seconds,
@@ -498,13 +504,48 @@ def queue_run_notification(db: AsyncSession, run_id: str, *, terminal: bool = Fa
     pending[run_id] = pending.get(run_id, False) or terminal
 
 
+def queue_worker_wakeup(db: AsyncSession, reason: str = "run_ready") -> None:
+    """记录事务提交后需唤醒空闲 Worker 的可认领事件原因。"""
+    reasons: list[str] = db.info.setdefault("_pending_worker_wakeups", [])
+    if reason not in reasons:
+        reasons.append(reason)
+
+
+def pop_post_commit_signals(db: AsyncSession) -> tuple[dict[str, bool], list[str]]:
+    """在退出事务前提取待推送的运行通知与按需 Worker 唤醒信号。"""
+    return (
+        dict(db.info.pop("_pending_run_notifications", {})),
+        list(db.info.pop("_pending_worker_wakeups", [])),
+    )
+
+
+async def flush_post_commit_signals(
+    sessions: async_sessionmaker[AsyncSession],
+    pending_notifications: dict[str, bool],
+    wakeup_reasons: Sequence[str] = (),
+    *,
+    redis_enabled: bool = False,
+) -> None:
+    """在事务提交后推送运行通知，并仅当存在可认领事件时触发 Worker 唤醒。"""
+    if pending_notifications:
+        async with sessions() as db:
+            db.info["_pending_run_notifications"] = dict(pending_notifications)
+            if wakeup_reasons:
+                db.info["_pending_worker_wakeups"] = list(wakeup_reasons)
+            await drain_run_notifications(db, redis_enabled=redis_enabled)
+    elif wakeup_reasons:
+        await notify_worker_wakeup(wakeup_reasons[0], redis_enabled=redis_enabled)
+
+
 async def drain_run_notifications(db: AsyncSession, *, redis_enabled: bool = False) -> None:
     pending: dict[str, bool] = db.info.pop("_pending_run_notifications", {})
-    if not pending:
-        return
-    seqs = await get_event_seqs(db, list(pending))
-    for rid, is_terminal in pending.items():
-        await notify_run_event(rid, seqs.get(rid, 0), terminal=is_terminal, redis_enabled=redis_enabled)
+    wakeups: list[str] = db.info.pop("_pending_worker_wakeups", [])
+    if pending:
+        seqs = await get_event_seqs(db, list(pending))
+        for rid, is_terminal in pending.items():
+            await notify_run_event(rid, seqs.get(rid, 0), terminal=is_terminal, redis_enabled=redis_enabled)
+    if wakeups:
+        await notify_worker_wakeup(wakeups[0], redis_enabled=redis_enabled)
 
 
 async def expire_queued_runs(db: AsyncSession, *, limit: int = 100) -> int:
@@ -859,3 +900,115 @@ async def recover_expired_runs(db: AsyncSession, *, limit: int = 100) -> int:
         except RunConflictError:
             continue
     return count
+
+
+async def enqueue_run_steering(db: AsyncSession, run_id: str, owner_id: int, content: str) -> tuple[AgentRun, dict[str, str]]:
+    """向未结束的运行任务追加用户中途引导指令（通过 version 乐观锁防并发丢消息）。"""
+    cleaned = content.strip() if isinstance(content, str) else ""
+    if not cleaned or len(cleaned) > 32768:
+        raise ValueError("引导消息不能为空且不能超过 32768 字符")
+    run = await get_owned_run(db, run_id, owner_id)
+    entry = {
+        "id": str(uuid4()),
+        "content": cleaned,
+        "created_at": shanghai_now().isoformat(),
+    }
+    for _ in range(5):
+        if run.state in TERMINAL_STATES or run.state == RunState.CANCEL_REQUESTED:
+            raise RunConflictError("运行已结束或正在取消，无法追加引导指令")
+        updated_queue = [*list(run.pending_steering_messages or ()), entry]
+        result = await db.execute(
+            update(AgentRun)
+            .where(
+                AgentRun.id == run.id,
+                AgentRun.owner_id == owner_id,
+                AgentRun.version == run.version,
+                AgentRun.state == run.state,
+            )
+            .values(pending_steering_messages=updated_queue, version=run.version + 1)
+            .execution_options(synchronize_session=False)
+        )
+        if result.rowcount == 1:
+            await db.refresh(run)
+            seq = await allocate_event_sequences(db, run.id, 1)
+            db.add(
+                AgentRunEvent(
+                    run_id=run.id,
+                    sequence=seq,
+                    protocol_version=1,
+                    event_type=RunEventType.USER_STEERING,
+                    state=run.state,
+                    details={
+                        "version": 1,
+                        "steering_id": entry["id"],
+                        "char_count": len(cleaned),
+                    },
+                )
+            )
+            await db.flush()
+            queue_run_notification(db, run.id)
+            return run, entry
+        await db.refresh(run)
+    raise RunConflictError("运行状态持续变化，追加引导指令失败")
+
+
+async def peek_run_steering(db: AsyncSession, run_id: str, lease_token: str) -> list[dict]:
+    """只读查询当前持租约运行上的待注入引导消息（无待办时不触发写事务）。"""
+    now = shanghai_now(naive=True)
+    raw = await db.scalar(
+        select(AgentRun.pending_steering_messages).where(
+            AgentRun.id == run_id,
+            AgentRun.state == RunState.RUNNING,
+            AgentRun.lease_token == lease_token,
+            AgentRun.lease_expires_at > now,
+        )
+    )
+    if not raw:
+        return []
+    return [
+        item
+        for item in raw
+        if isinstance(item, dict) and isinstance(item.get("id"), str) and isinstance(item.get("content"), str)
+    ]
+
+
+async def ack_run_steering(
+    db: AsyncSession,
+    run_id: str,
+    lease_token: str,
+    steering_ids: Sequence[str],
+) -> int:
+    """在模型调用成功返回后 CAS 仅确认已消费的引导消息 ID，完整保留期间新入队指令。"""
+    ack_set = {item for item in steering_ids if item}
+    if not ack_set:
+        return 0
+    for _ in range(5):
+        run = await db.scalar(
+            select(AgentRun).where(
+                AgentRun.id == run_id,
+                AgentRun.state.in_((RunState.RUNNING, RunState.CANCEL_REQUESTED)),
+                AgentRun.lease_token == lease_token,
+            )
+        )
+        if run is None:
+            return 0
+        pending = list(run.pending_steering_messages or ())
+        if not pending:
+            return 0
+        remaining = [item for item in pending if not (isinstance(item, dict) and item.get("id") in ack_set)]
+        removed = len(pending) - len(remaining)
+        if removed <= 0:
+            return 0
+        result = await db.execute(
+            update(AgentRun)
+            .where(
+                AgentRun.id == run.id,
+                AgentRun.version == run.version,
+                AgentRun.lease_token == lease_token,
+            )
+            .values(pending_steering_messages=remaining, version=run.version + 1)
+            .execution_options(synchronize_session=False)
+        )
+        if result.rowcount == 1:
+            return removed
+    return 0

@@ -432,6 +432,49 @@ async def selected_tools(db: AsyncSession, tool_ids: list[int], actor_id: int, *
     return items
 
 
+async def validate_pinned_agent_tools(
+    db: AsyncSession,
+    bindings: Sequence[tuple[int, int]],
+    actor_id: int,
+) -> None:
+    """校验历史固定绑定中的脚本工具及其指定版本号当前是否仍可用、已验证且可访问。"""
+    ordered_pairs = list(bindings)
+    if not ordered_pairs:
+        return
+    tool_ids = [tid for tid, _ver in ordered_pairs]
+    if len(tool_ids) != len(set(tool_ids)):
+        raise CustomException(status_code=400, custom_code=10005, detail="关联的 Tool 不能重复")
+    items = list(await db.scalars(select(UserTool).where(UserTool.id.in_(tool_ids))))
+    by_id = {item.id: item for item in items}
+    versions = list(
+        await db.scalars(
+            select(UserToolVersion).where(
+                tuple_(UserToolVersion.tool_id, UserToolVersion.version).in_(ordered_pairs),
+                UserToolVersion.is_deleted == 0,
+                UserToolVersion.status == 1,
+            )
+        )
+    )
+    versions_by_pair = {(version.tool_id, version.version): version for version in versions}
+    for tid, ver_num in ordered_pairs:
+        item = by_id.get(tid)
+        version = versions_by_pair.get((tid, ver_num))
+        if (
+            item is None
+            or item.is_deleted != 0
+            or not item.enabled
+            or item.kind != ToolKind.SCRIPT
+            or not can_access_script_tool(item, actor_id)
+            or version is None
+            or not version.verified
+        ):
+            raise CustomException(
+                status_code=409,
+                custom_code=10005,
+                detail=f"回滚引用的脚本工具 #{tid}@v{ver_num} 不可用或授权已失效",
+            )
+
+
 async def snapshot_run_tools(db: AsyncSession, run_id: str, agent_id: int, actor_id: int, *, settings: McpSettings | None = None) -> None:
     for snapshotter in tuple(_RUN_TOOL_SNAPSHOTTERS.values()):
         await snapshotter(db, run_id, agent_id, actor_id, settings)

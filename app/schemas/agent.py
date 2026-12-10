@@ -53,21 +53,21 @@ class DelegationCardIn(BaseModel):
     max_model_calls_override: int | None = Field(
         default=None,
         ge=1,
-        le=100,
+        le=2000,
         description="作为子代理运行时的模型调用次数上限覆盖",
         examples=[12],
     )
     max_tool_calls_override: int | None = Field(
         default=None,
         ge=1,
-        le=100,
+        le=2000,
         description="作为子代理运行时的工具调用次数上限覆盖",
         examples=[16],
     )
     workspace_mode: AgentWorkspaceMode = Field(
         default=AgentWorkspaceMode.SHARED,
-        description="作为子代理执行时的工作区模式：shared 共享读写，readonly 只读隔离",
-        examples=["shared"],
+        description="作为子代理执行时的工作区模式：shared 共享读写，readonly 只读隔离，isolated 独立隔离读写",
+        examples=["shared", "readonly", "isolated"],
     )
 
 
@@ -136,8 +136,8 @@ class AgentCreateIn(BaseModel):
         description="单次工具执行超时秒数",
         examples=[30],
     )
-    max_model_calls: int | None = Field(default=None, ge=1, le=100, description="每轮模型调用次数上限", examples=[20])
-    max_tool_calls: int | None = Field(default=None, ge=1, le=100, description="每轮工具调用次数上限", examples=[30])
+    max_model_calls: int | None = Field(default=None, ge=1, le=2000, description="每轮模型调用次数上限", examples=[20])
+    max_tool_calls: int | None = Field(default=None, ge=1, le=2000, description="每轮工具调用次数上限", examples=[30])
     max_total_tokens: int | None = Field(default=None, ge=1, le=10000000, description="每轮上游报告的总 Token 上限", examples=[100000])
     enabled: bool = Field(default=True, description="是否启用", examples=[True])
     builtin_capabilities: list[BuiltinCapability] = Field(
@@ -197,8 +197,8 @@ class AgentUpdateIn(BaseModel):
     thinking_mode: ModelThinkingMode | None = Field(default=None, description="思考模式", examples=["disabled"])
     model_timeout_seconds: ModelTimeout | None = Field(default=None, description="单次模型生成超时秒数；null 清除", examples=[60, None])
     tool_timeout_seconds: ToolTimeout | None = Field(default=None, description="单次工具执行超时秒数", examples=[30])
-    max_model_calls: int | None = Field(default=None, ge=1, le=100, description="每轮模型调用次数上限；null 清除", examples=[20])
-    max_tool_calls: int | None = Field(default=None, ge=1, le=100, description="每轮工具调用次数上限；null 清除", examples=[30])
+    max_model_calls: int | None = Field(default=None, ge=1, le=2000, description="每轮模型调用次数上限；null 清除", examples=[20])
+    max_tool_calls: int | None = Field(default=None, ge=1, le=2000, description="每轮工具调用次数上限；null 清除", examples=[30])
     max_total_tokens: int | None = Field(default=None, ge=1, le=10000000, description="每轮上游报告的总 Token 上限；null 清除", examples=[100000])
     enabled: bool | None = Field(default=None, description="是否启用", examples=[True])
     builtin_capabilities: list[BuiltinCapability] | None = Field(default=None, description="替换平台内置能力开关", examples=[["code_execution"]])

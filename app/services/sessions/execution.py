@@ -10,7 +10,7 @@ from app.core.enums.run import SessionModelReason, SessionSubmissionReason
 from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
-from app.models.provider import ModelCatalog, ProviderConnection
+from app.models.provider import ModelCatalog
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
 from app.models.session import AgentSession
 from app.schemas.agent_session import SessionAttachmentCheckIn, SessionRunCreateIn, SessionRunPageOut
@@ -32,6 +32,7 @@ from app.services.artifacts.context import (
 )
 from app.services.providers.availability import check_model_eligibility, load_primary_endpoints_batch
 from app.services.runs.lifecycle import RunConflictError, create_run, get_event_seqs
+from app.services.runs.streaming.bus import notify_worker_wakeup
 from app.services.sessions.service import (
     effective_session_model,
     ensure_session_idle,
@@ -196,6 +197,7 @@ async def create_session_run(
     artifact_settings: ArtifactStorageSettings | None = None,
     mcp_settings: McpSettings | None = None,
     run_settings: RunRuntimeSettings | None = None,
+    redis_enabled: bool = False,
 ) -> AgentRun:
     """无全局排他锁地完成附件 I/O 预检、@ 专职智能体校验与乐观 CAS 提交建 Run（全量统一走系统默认主控管道）。"""
     owner_id = actor.id
@@ -327,6 +329,7 @@ async def create_session_run(
             await save_run_attachments(db, run.id, artifacts, context_ids)
         if commit:
             await db.commit()
+            await notify_worker_wakeup("session_run_created", redis_enabled=redis_enabled)
         else:
             await db.flush()
     except (IntegrityError, RunConflictError, ValueError):

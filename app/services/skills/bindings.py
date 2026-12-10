@@ -216,6 +216,32 @@ async def validate_agent_skills(
     return pairs
 
 
+async def validate_pinned_agent_skills(
+    db: AsyncSession,
+    bindings: Sequence[tuple[int, int]],
+    actor_id: int,
+) -> None:
+    """校验历史固定绑定中的 Skill 及其指定版本号当前是否仍可用与授权。"""
+    ordered_pairs = list(bindings)
+    if not ordered_pairs:
+        return
+    await _load_selectable_skills(db, [sid for sid, _ver in ordered_pairs], actor_id, lock=False)
+    existing_pairs = set(
+        (
+            await db.execute(
+                select(SkillVersion.skill_id, SkillVersion.version).where(
+                    tuple_(SkillVersion.skill_id, SkillVersion.version).in_(ordered_pairs),
+                    SkillVersion.is_deleted == 0,
+                    SkillVersion.status == 1,
+                )
+            )
+        ).all()
+    )
+    missing = [f"#{sid}@v{ver}" for sid, ver in ordered_pairs if (sid, ver) not in existing_pairs]
+    if missing:
+        raise CustomException(status_code=409, custom_code=10005, detail=f"回滚引用的 Skill 版本不可用：{', '.join(missing)}")
+
+
 async def replace_agent_skills(db: AsyncSession, agent_id: int, bindings: Sequence[tuple[int, int]]) -> None:
     """在既有事务中替换 Agent 绑定的 Skill 固定版本列表。"""
     await db.execute(delete(AgentSkill).where(AgentSkill.agent_id == agent_id))

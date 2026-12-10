@@ -5,6 +5,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelThinkingMode, UpstreamRetryOperation
 from app.core.enums.run import (
@@ -47,6 +48,11 @@ class RunOut(BaseModel):
     prompt_version: int | None = Field(default=None, description="提交时修订号", examples=[1, None])
     agent_thinking_mode: ModelThinkingMode = Field(description="提交时模型思考模式快照", examples=["auto"])
     agent_builtin_capabilities: list[str] = Field(default_factory=list, description="提交时固定的平台内置能力快照", examples=[["code_execution"]])
+    workspace_mode: AgentWorkspaceMode = Field(
+        default=AgentWorkspaceMode.SHARED,
+        description="工作区权限与隔离模式（shared 共享、readonly 只读、isolated 独立隔离）",
+        examples=["shared", "readonly", "isolated"],
+    )
     model_timeout_seconds: int | None = Field(description="单次模型生成最长秒数；null 不设置平台倒计时", examples=[60, None])
     tool_timeout_seconds: int = Field(description="单次工具执行最长秒数", examples=[30])
     max_queue_wait_seconds: int | None = Field(description="排队等待最长秒数", examples=[300])
@@ -105,6 +111,26 @@ class RunSnapshotOut(BaseModel):
     thinking_mode: ModelThinkingMode = Field(description="提交时思考模式", examples=["auto"])
     builtin_capabilities: list[str] = Field(default_factory=list, description="提交时内置能力列表", examples=[["code_execution"]])
     created_at: UtcDatetime = Field(description="快照创建时间（UTC）", examples=["2026-10-22T14:00:00Z"])
+
+
+class RunSteerIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    content: str = Field(
+        min_length=1,
+        max_length=32768,
+        description="运行中途追加的用户引导或纠偏指令正文",
+        examples=["请重点核对 2026 年 Q4 华东区数据"],
+    )
+
+
+class RunSteerOut(BaseModel):
+    id: str = Field(description="引导消息唯一 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    run_id: str = Field(description="目标运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    content: str = Field(description="引导指令正文", examples=["请重点核对 2026 年 Q4 华东区数据"])
+    created_at: str = Field(description="引导消息入队时间戳", examples=["2026-12-10T22:00:00+08:00"])
+    pending_count: int = Field(default=1, ge=1, description="当前待注入引导队列长度", examples=[1])
+    state: RunState = Field(description="运行当前状态", examples=["running"])
 
 
 class RunInterruptActionIn(BaseModel):

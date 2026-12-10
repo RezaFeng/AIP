@@ -23,11 +23,20 @@ from app.schemas.run import (
     RunPageOut,
     RunSnapshotOut,
     RunSpanPageOut,
+    RunSteerIn,
+    RunSteerOut,
     ToolApprovalResolveIn,
 )
 from app.services.artifacts.store import list_run_generated_artifacts
 from app.services.runs.interrupts import interrupt_output, resolve_interrupt_by_id
-from app.services.runs.lifecycle import request_cancel
+from app.services.runs.lifecycle import (
+    RunConflictError,
+    drain_run_notifications,
+    enqueue_run_steering,
+    get_event_seq,
+    request_cancel,
+)
+from app.services.runs.streaming.bus import notify_run_event
 from app.services.runs.queries import (
     get_run_interrupt_by_id,
     list_run_children_with_interrupts,
@@ -96,10 +105,51 @@ async def cancel_run_route(
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> RunOut:
-    run = await request_cancel(db, run_id, actor.id)
-    out = RunOut.model_validate(run)
+    await get_authorized_run(db, run_id, actor.id)
+    try:
+        run = await request_cancel(db, run_id, actor.id)
+        await db.commit()
+    except RunConflictError as exc:
+        await db.rollback()
+        raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from None
+    redis_enabled = get_config().REDIS_ENABLED
+    event_seq = await get_event_seq(db, run.id)
+    await notify_run_event(run.id, event_seq, redis_enabled=redis_enabled)
+    await drain_run_notifications(db, redis_enabled=redis_enabled)
+    out = RunOut.from_run(run, event_seq=event_seq)
     set_etag(response, out.version)
     return out
+
+
+@router.post("/{run_id}/steer", response_model=RunSteerOut, summary="向运行中任务追加中途引导消息")
+async def steer_run_route(
+    run_id: str,
+    body: RunSteerIn,
+    actor: Admin = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> RunSteerOut:
+    await get_authorized_run(db, run_id, actor.id)
+    try:
+        run, entry = await enqueue_run_steering(db, run_id, actor.id, body.content)
+        await db.commit()
+    except ValueError as exc:
+        await db.rollback()
+        raise CustomException(status_code=400, custom_code=10005, detail=str(exc)) from None
+    except RunConflictError as exc:
+        await db.rollback()
+        raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from None
+    redis_enabled = get_config().REDIS_ENABLED
+    event_seq = await get_event_seq(db, run.id)
+    await notify_run_event(run.id, event_seq, redis_enabled=redis_enabled)
+    await drain_run_notifications(db, redis_enabled=redis_enabled)
+    return RunSteerOut(
+        id=entry["id"],
+        run_id=run.id,
+        content=entry["content"],
+        created_at=entry["created_at"],
+        pending_count=len(run.pending_steering_messages or ()),
+        state=run.state,
+    )
 
 
 @router.post("/{run_id}/fork", response_model=SessionOut, status_code=201, summary="从指定运行检查点分叉出新会话")

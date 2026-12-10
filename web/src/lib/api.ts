@@ -34,7 +34,7 @@ export type ModelThinkingMode = "auto" | "enabled" | "disabled";
 
 export type BuiltinCapability = "code_execution" | "subagent_delegation";
 export type AgentDelegationMode = "auto_routable" | "explicit_only" | "disabled";
-export type AgentWorkspaceMode = "shared" | "readonly";
+export type AgentWorkspaceMode = "shared" | "readonly" | "isolated";
 
 export type DelegationCard = {
   delegation_mode: AgentDelegationMode;
@@ -1346,6 +1346,7 @@ export type SessionRun = {
   parent_run_id?: string | null;
   display_name?: string | null;
   run_kind?: "main" | "subagent";
+  workspace_mode?: AgentWorkspaceMode;
   interrupt_kind?: InterruptKind | null;
   state: string;
   failure_code: string | null;

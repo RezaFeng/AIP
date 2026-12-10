@@ -9,6 +9,7 @@ from langchain_core.tools import BaseTool, ToolException, tool
 from pydantic import Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.run import RunState
 from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolEffect, ToolFeedbackFailure
 from app.core.settings import AppSettings, ArtifactStorageSettings
@@ -62,6 +63,11 @@ _DELETE_SESSION_FILE_ENTRY = ToolCatalogEntry(
     description="撤回本轮待发布生成产物",
     tier="system",
 )
+
+
+def is_readonly_workspace_run(run: AgentRun) -> bool:
+    """判断运行是否处于工作区只读模式（结构化剥离写/改/删/发布工具）。"""
+    return run.workspace_mode == AgentWorkspaceMode.READONLY.value
 
 
 async def has_workspace_file_access(db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> bool:
@@ -337,7 +343,7 @@ class SessionFileToolSource:
     async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
         if not await has_workspace_file_access(db, run, context=context):
             return ()
-        return (
+        base_specs = [
             ToolSpec(
                 name=_LIST_SESSION_FILES_ENTRY.model_name,
                 factory=list_session_files_tool,
@@ -358,26 +364,33 @@ class SessionFileToolSource:
                 display_name=_READ_SESSION_FILE_ENTRY.display_name,
                 uses_execution_slot=False,
             ),
-            ToolSpec(
-                name=_PUBLISH_WORKSPACE_FILE_ENTRY.model_name,
-                factory=publish_workspace_file_tool,
-                enabled=lambda current: current.id == run.id,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.IDEMPOTENT,
-                staged=True,
-                display_name=_PUBLISH_WORKSPACE_FILE_ENTRY.display_name,
-                prompt_group=_PUBLISH_WORKSPACE_FILE_ENTRY.prompt_group,
-                uses_execution_slot=False,
-            ),
-            ToolSpec(
-                name=_DELETE_SESSION_FILE_ENTRY.model_name,
-                factory=delete_session_file_tool,
-                enabled=lambda current: current.id == run.id,
-                requires_approval=False,
-                effect=ToolEffect.READ,
-                recovery=RecoveryPolicy.IDEMPOTENT,
-                display_name=_DELETE_SESSION_FILE_ENTRY.display_name,
-                uses_execution_slot=False,
-            ),
+        ]
+        if is_readonly_workspace_run(run):
+            return tuple(base_specs)
+        base_specs.extend(
+            [
+                ToolSpec(
+                    name=_PUBLISH_WORKSPACE_FILE_ENTRY.model_name,
+                    factory=publish_workspace_file_tool,
+                    enabled=lambda current: current.id == run.id,
+                    requires_approval=False,
+                    effect=ToolEffect.READ,
+                    recovery=RecoveryPolicy.IDEMPOTENT,
+                    staged=True,
+                    display_name=_PUBLISH_WORKSPACE_FILE_ENTRY.display_name,
+                    prompt_group=_PUBLISH_WORKSPACE_FILE_ENTRY.prompt_group,
+                    uses_execution_slot=False,
+                ),
+                ToolSpec(
+                    name=_DELETE_SESSION_FILE_ENTRY.model_name,
+                    factory=delete_session_file_tool,
+                    enabled=lambda current: current.id == run.id,
+                    requires_approval=False,
+                    effect=ToolEffect.READ,
+                    recovery=RecoveryPolicy.IDEMPOTENT,
+                    display_name=_DELETE_SESSION_FILE_ENTRY.display_name,
+                    uses_execution_slot=False,
+                ),
+            ]
         )
+        return tuple(base_specs)

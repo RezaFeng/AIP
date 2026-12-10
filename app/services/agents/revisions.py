@@ -14,7 +14,6 @@ from app.models.agent import AgentConfig, AgentRevision
 from app.schemas.agent import (
     AgentBindingsHealthOut,
     AgentBindingsUpgradeIn,
-    AgentBindingsUpgradeOut,
     AgentOut,
     AgentOutdatedBindingOut,
     AgentPublishedRevisionSetIn,
@@ -423,47 +422,6 @@ async def set_published_revision(
     await replace_agent_tools(db, agent_id, restored_tools)
     await replace_agent_mcp_connections(db, agent_id, restored_mcp)
     audit(db, "agent.published_revision_set", actor_id=actor_id, target_id=agent_id, subject=f"v{body.revision}")
-    await db.commit()
-    await db.refresh(agent)
-    invalidate_agent_access_cache(agent_id)
-    return _serialize_agent_with_bindings(
-        agent,
-        skill_bindings=restored_skills,
-        tool_bindings=restored_tools,
-        mcp_connections=restored_mcp,
-    )
-    await replace_agent_mcp_connections(db, agent_id, restored_mcp)
-
-    rebuilt_spec = build_agent_spec(
-        name=restored_name,
-        description=values["description"],
-        icon=values["icon"],
-        category=values["category"],
-        tags=values["tags"],
-        system_prompt=restored_prompt,
-        prompt_variables=values["prompt_variables"],
-        welcome_message=values["welcome_message"],
-        default_model_id=values["default_model_id"],
-        summary_model_id=values["summary_model_id"],
-        fallback_model_ids=values["fallback_model_ids"],
-        temperature=restored_temp,
-        max_output_tokens=values["max_output_tokens"],
-        thinking_mode=restored_thinking,
-        model_timeout_seconds=values["model_timeout_seconds"],
-        tool_timeout_seconds=values["tool_timeout_seconds"],
-        max_model_calls=values["max_model_calls"],
-        max_tool_calls=values["max_tool_calls"],
-        max_total_tokens=values["max_total_tokens"],
-        enabled=restored_enabled,
-        builtin_capabilities=restored_caps,
-        delegation_card=restored_card,
-        skill_bindings=restored_skills,
-        tool_bindings=restored_tools,
-        mcp_connections=restored_mcp,
-    )
-    note = body.change_note or f"回滚至 v{target_revision}"
-    db.add(create_revision_record(agent_id, new_revision, rebuilt_spec, editor_id=actor_id, change_note=note))
-    audit(db, "agent.revision_rolled_back", actor_id=actor_id, target_id=agent_id, subject=f"v{target_revision}->v{new_revision}")
     await db.commit()
     await db.refresh(agent)
     invalidate_agent_access_cache(agent_id)

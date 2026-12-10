@@ -1011,6 +1011,63 @@ def test_artifacts_migration_113_roundtrip(tmp_path: Path) -> None:
     migrate("upgrade", "head")
     migrate("check")
 
+    async def verify_head_schema_113() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{database}")
+        try:
+            async with engine.connect() as connection:
+                await connection.run_sync(check_mapped_schema)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(verify_head_schema_113())
+
+
+def test_multi_agent_orchestration_migration_114_roundtrip(tmp_path: Path) -> None:
+    """验证 114 迁移在 yp_agent_run 上添加 workspace_mode 与 pending_steering_messages 及可逆降级重升。"""
+    database = tmp_path / "orchestration-114-migration.db"
+    env = os.environ.copy()
+    env.update(
+        {
+            "DB_BACKEND": "sqlite",
+            "SQLITE_DATABASE": str(database),
+        },
+    )
+    root = REPO_ROOT
+
+    def migrate(*args: str) -> None:
+        subprocess.run([sys.executable, "-m", "alembic", *args], cwd=root, env=env, check=True, capture_output=True, text=True)
+
+    migrate("upgrade", "113")
+    with sqlite3.connect(database) as connection:
+        ts = "2026-12-10 12:00:00"
+        connection.execute(
+            "INSERT INTO yp_agent_run (id, owner_id, thread_id, agent_builtin_capabilities, state, version, "
+            "tool_timeout_seconds, require_mcp_approval, create_time, update_time, create_timestamp, update_timestamp, is_deleted, status) "
+            "VALUES ('r-113', 1, 't-113', '[]', 'queued', 0, 60, 0, ?, ?, 1, 1, 0, 1)",
+            (ts, ts),
+        )
+        connection.commit()
+
+    migrate("upgrade", "114")
+    with sqlite3.connect(database) as connection:
+        cols = {row[1] for row in connection.execute("PRAGMA table_info(yp_agent_run)")}
+        assert {"workspace_mode", "pending_steering_messages"} <= cols
+        row = connection.execute(
+            "SELECT workspace_mode, pending_steering_messages FROM yp_agent_run WHERE id = 'r-113'"
+        ).fetchone()
+        assert row is not None
+        assert row[0] == "shared"
+        assert json.loads(row[1]) == []
+
+    migrate("downgrade", "113")
+    with sqlite3.connect(database) as connection:
+        cols = {row[1] for row in connection.execute("PRAGMA table_info(yp_agent_run)")}
+        assert not ({"workspace_mode", "pending_steering_messages"} & cols)
+        assert connection.execute("SELECT state FROM yp_agent_run WHERE id = 'r-113'").fetchone() == ("queued",)
+
+    migrate("upgrade", "head")
+    migrate("check")
+
     async def verify_head_schema() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{database}")
         try:

@@ -7,11 +7,12 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import timedelta
 from loguru import logger
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from uuid import uuid4
 
+from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.run import RunState
 from app.core.enums.tool import SandboxBackendMode, SandboxLeaseState
 from app.core.settings import AppSettings
@@ -87,6 +88,13 @@ class ManagedSandboxHandle:
 
 def resolve_sandbox_scope(run: AgentRun) -> SandboxScope:
     if run.session_id:
+        if run.parent_run_id is not None and run.workspace_mode == AgentWorkspaceMode.ISOLATED.value:
+            return SandboxScope(
+                scope_key=_safe_scope_token(f"u{run.owner_id}:session:{run.session_id}:sub:{run.thread_id}"),
+                owner_id=run.owner_id,
+                session_id=run.session_id,
+                persistent=True,
+            )
         return SandboxScope(
             scope_key=_safe_scope_token(f"u{run.owner_id}:session:{run.session_id}"),
             owner_id=run.owner_id,
@@ -251,7 +259,8 @@ class SandboxSessionManager:
         desired_names = {safe_name for safe_name, _ in desired_inputs}
         new_synced = dict(handle.synced_inputs)
         changed = False
-        # 多子代理共享会话沙箱时，不删除其他活跃运行的只读 /input 与 /skills 文件（并集挂载防踩踏）
+        # 多子代理共享会话沙箱时，不删除其他活跃运行的只读 /input 与 /skills 文件（并集挂载防踩踏）；
+        # isolated 子代理按 thread_id 拥有独立沙箱，只需核查同 thread_id 下的并发兄弟（正常同一时间至多一个运行）。
         has_concurrent_siblings = False
         if handle.scope.session_id:
             sibling_handles = sum(
@@ -260,11 +269,22 @@ class SandboxSessionManager:
             if sibling_handles > 0:
                 has_concurrent_siblings = True
             else:
+                is_isolated_sub = (
+                    run.parent_run_id is not None and run.workspace_mode == AgentWorkspaceMode.ISOLATED.value
+                )
+                sibling_filter = (
+                    (AgentRun.thread_id == run.thread_id,)
+                    if is_isolated_sub
+                    else (
+                        AgentRun.session_id == handle.scope.session_id,
+                        AgentRun.workspace_mode != AgentWorkspaceMode.ISOLATED.value,
+                    )
+                )
                 async with sessions() as db:
                     sibling = await db.scalar(
                         select(AgentRun.id)
                         .where(
-                            AgentRun.session_id == handle.scope.session_id,
+                            *sibling_filter,
                             AgentRun.id != run.id,
                             AgentRun.state.in_((RunState.RUNNING, RunState.QUEUED, RunState.INTERRUPTED, RunState.CANCEL_REQUESTED)),
                         )
@@ -561,42 +581,55 @@ async def destroy_scope_sandbox(
     active_backend = backend if backend is not None else resolve_default_sandbox_backend(active_settings)
     owns_backend = backend is None
     scope_key = _safe_scope_token(f"u{owner_id}:session:{session_id}")
-    sandbox_id: str | None = None
-    context_id: str | None = None
-    snapshot_key: str | None = None
+    destroyed_targets: list[tuple[str | None, str | None, str | None]] = []
     async with sessions.begin() as db:
-        lease = await db.scalar(
-            select(SandboxLease).where(SandboxLease.scope_key == scope_key, SandboxLease.owner_id == owner_id).with_for_update()
-        )
-        if lease is None:
-            return
-        sandbox_id = lease.sandbox_id
-        context_id = lease.jupyter_context_id
-        snapshot_key = lease.snapshot_storage_key
-        lease.state = SandboxLeaseState.DESTROYED
-        lease.sandbox_id = None
-        lease.jupyter_context_id = None
-        lease.snapshot_storage_key = None
-        lease.snapshot_sha256 = None
-        lease.snapshot_bytes = 0
-        lease.synced_inputs = None
-        lease.idle_expires_at = None
-    try:
-        if sandbox_id:
-            inst = None
-            with suppress(Exception):
-                inst = await active_backend.connect_session_sandbox(sandbox_id, context_id=context_id)
-            if inst is not None:
-                with suppress(Exception):
-                    await inst.destroy()
-        if snapshot_key:
-            with suppress(Exception):
-                await delete_blob(
-                    artifact_root(active_settings.artifact),
-                    snapshot_key,
-                    namespace=SANDBOX_BLOB_NAMESPACE,
-                    settings=active_settings.artifact,
+        leases = list(
+            (
+                await db.scalars(
+                    select(SandboxLease)
+                    .where(
+                        SandboxLease.owner_id == owner_id,
+                        or_(
+                            SandboxLease.session_id == session_id,
+                            SandboxLease.scope_key == scope_key,
+                            SandboxLease.scope_key.like(f"{scope_key}:sub:%"),
+                        ),
+                    )
+                    .order_by(SandboxLease.id)
+                    .with_for_update()
                 )
+            ).all()
+        )
+        if not leases:
+            return
+        for lease in leases:
+            destroyed_targets.append((lease.sandbox_id, lease.jupyter_context_id, lease.snapshot_storage_key))
+            lease.state = SandboxLeaseState.DESTROYED
+            lease.sandbox_id = None
+            lease.jupyter_context_id = None
+            lease.snapshot_storage_key = None
+            lease.snapshot_sha256 = None
+            lease.snapshot_bytes = 0
+            lease.synced_inputs = None
+            lease.idle_expires_at = None
+    try:
+        root = artifact_root(active_settings.artifact)
+        for sandbox_id, context_id, snapshot_key in destroyed_targets:
+            if sandbox_id:
+                inst = None
+                with suppress(Exception):
+                    inst = await active_backend.connect_session_sandbox(sandbox_id, context_id=context_id)
+                if inst is not None:
+                    with suppress(Exception):
+                        await inst.destroy()
+            if snapshot_key:
+                with suppress(Exception):
+                    await delete_blob(
+                        root,
+                        snapshot_key,
+                        namespace=SANDBOX_BLOB_NAMESPACE,
+                        settings=active_settings.artifact,
+                    )
     finally:
         if owns_backend:
             with suppress(Exception):

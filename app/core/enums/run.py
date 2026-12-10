@@ -52,6 +52,7 @@ class RunRuntimeFailureReason(StrEnum):
     TOOL = "tool_error"
     MCP_SESSION_LOST = "mcp_session_lost"
     DELEGATION_UNAVAILABLE = "delegation_unavailable"
+    DOOM_LOOP = "doom_loop_detected"
 
 
 class RunModelFailureReason(StrEnum):
@@ -156,6 +157,7 @@ class RunEventType(StrEnum):
     TOOL_FAILED = "tool_failed"
     TASK_LIST_UPDATED = "task_list_updated"
     ARTIFACT_PUBLISHED = "artifact_published"
+    USER_STEERING = "user_steering"
 
 
 class RunDiagnosticPhase(StrEnum):

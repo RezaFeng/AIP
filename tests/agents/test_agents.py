@@ -4,10 +4,12 @@
 import asyncio
 import httpx
 import os
+import pytest
 import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 from sqlalchemy import event, inspect, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from uuid import uuid4
@@ -217,7 +219,7 @@ def test_private_agent_crud(tmp_path: Path) -> None:
                     for field, invalid_value in (
                         ("model_timeout_seconds", get_config().AGENT_MAX_MODEL_TIMEOUT_SECONDS + 1),
                         ("tool_timeout_seconds", 0),
-                        ("max_model_calls", 101),
+                        ("max_model_calls", 2001),
                         ("max_tool_calls", 0),
                         ("max_total_tokens", 0),
                     ):
@@ -654,36 +656,45 @@ def test_agent_revision_draft_publish_diff_and_rollback(tmp_path: Path) -> None:
                 assert draft_data["prompt_version"] == 2
                 assert draft_data["published_revision"] == 1
 
-                # 2. 正式发布草稿
+                # 2. 正式发布草稿（规格与 v2 一致，直接推进 published_revision=2 而不生成重复修订行）
                 published = await client.post(
                     f"/api/v1/agents/{agent_id}/revisions/publish",
                     headers=headers,
-                    json={"expected_version": draft_data["version"], "change_note": "正式发布 v3"},
+                    json={"expected_version": draft_data["version"], "change_note": "正式发布 v2"},
                 )
                 assert published.status_code == 200, published.text
                 pub_data = published.json()["data"]
-                assert pub_data["published_revision"] == pub_data["prompt_version"] == 3
+                assert pub_data["published_revision"] == pub_data["prompt_version"] == 2
+
+                # 再次发布相同规格应保持幂等不增殖
+                published_again = await client.post(
+                    f"/api/v1/agents/{agent_id}/revisions/publish",
+                    headers=headers,
+                    json={"expected_version": pub_data["version"], "change_note": "重复发布"},
+                )
+                assert published_again.status_code == 200, published_again.text
+                assert published_again.json()["data"]["published_revision"] == 2
 
                 # 3. 查修订列表与带基准的详情 Diff
                 revs = (await client.get(f"/api/v1/agents/{agent_id}/revisions", headers=headers)).json()["data"]
-                assert revs["total"] == 3 and revs["published_revision"] == 3
-                detail = (await client.get(f"/api/v1/agents/{agent_id}/revisions/3?base=1", headers=headers)).json()["data"]
+                assert revs["total"] == 2 and revs["published_revision"] == 2
+                detail = (await client.get(f"/api/v1/agents/{agent_id}/revisions/2?base=1", headers=headers)).json()["data"]
                 assert "-第一版系统指令\n+第二版系统指令" in detail["prompt_diff"]
                 changed_fields = {item["field"] for item in detail["field_changes"]}
                 assert {"description", "temperature"} <= changed_fields
 
-                # 4. O(1) 全配置回滚至 v1 -> 生成 v4 并恢复全部字段
+                # 4. O(1) 全配置回滚至 v1 -> 生成 v3 并恢复全部字段
                 rolled = await client.post(
                     f"/api/v1/agents/{agent_id}/revisions/1/rollback",
                     headers=headers,
-                    json={"expected_version": pub_data["version"], "change_note": "回滚至 v1"},
+                    json={"expected_version": published_again.json()["data"]["version"], "change_note": "回滚至 v1"},
                 )
                 assert rolled.status_code == 200, rolled.text
                 rolled_data = rolled.json()["data"]
                 assert rolled_data["system_prompt"] == "第一版系统指令"
                 assert rolled_data["description"] == "初版描述"
                 assert rolled_data["temperature"] == "0.50"
-                assert rolled_data["published_revision"] == rolled_data["prompt_version"] == 4
+                assert rolled_data["published_revision"] == rolled_data["prompt_version"] == 3
         finally:
             app.dependency_overrides.pop(get_db_session, None)
             await engine.dispose()
@@ -938,6 +949,228 @@ def test_delete_agent_cancels_owner_active_runs_and_preserves_owner_history(tmp_
                     assert await can_invoke_agent(db, agent_id, 2) is False
                     assert await can_read_agent_history(db, agent_id, 1) is True
                     assert await can_read_agent_history(db, agent_id, 2) is False
+        finally:
+            app.dependency_overrides.pop(get_db_session, None)
+            await engine.dispose()
+
+    asyncio.run(exercise())
+
+
+def test_rollback_revalidates_deleted_or_disabled_dependencies(tmp_path: Path) -> None:
+    """回滚历史版本时若目标模型、Skill、Tool 或 MCP 连接已停用/删除，应拒绝提交并返回 409。"""
+    from app.models.mcp import McpConnection
+    from app.models.skill import Skill, SkillVersion
+    from app.models.tool import UserTool, UserToolVersion
+
+    async def exercise() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'rollback-validate.db'}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+        async def test_session():
+            async with sessions() as db:
+                yield db
+
+        app.dependency_overrides[get_db_session] = test_session
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            async with sessions.begin() as db:
+                db.add_all(
+                    [
+                        Admin(id=1, username="rb-owner", password=hash_password("StrongPassword123"), role="user", status=1, is_deleted=0),
+                        ProviderConnection(
+                            id=1,
+                            name="p1",
+                            name_key="p1",
+                            kind="ollama",
+                            base_url="http://localhost:11434/v1",
+                            creator_id=1,
+                            status=1,
+                            is_deleted=0,
+                        ),
+                        ModelCatalog(
+                            id=1,
+                            provider_id=1,
+                            external_id="m1",
+                            display_name="M1",
+                            capabilities=["text", "tools"],
+                            verified_capabilities=["text", "tools"],
+                            capabilities_verified=True,
+                            context_window=8192,
+                            creator_id=1,
+                            status=1,
+                            is_deleted=0,
+                        ),
+                        ModelCatalog(
+                            id=2,
+                            provider_id=1,
+                            external_id="m2",
+                            display_name="M2",
+                            capabilities=["text", "tools"],
+                            verified_capabilities=["text", "tools"],
+                            capabilities_verified=True,
+                            context_window=8192,
+                            creator_id=1,
+                            status=1,
+                            is_deleted=0,
+                        ),
+                        Skill(id=1, owner_id=1, name="rb-skill", description="s", visibility="private", enabled=True, current_version=1, is_deleted=0, status=1),
+                        SkillVersion(skill_id=1, version=1, description="s", content_hash="h" * 64, package_artifact_id="art-1", manifest=[], allowed_tools=[], has_scripts=False, frontmatter_meta={}, file_count=1, total_bytes=10, is_deleted=0, status=1),
+                        UserTool(id=1, owner_id=1, name="rb_tool", display_name="RBT", description="t", kind="script", visibility="private", enabled=True, current_version=1, is_deleted=0, status=1),
+                        UserToolVersion(tool_id=1, version=1, content_hash="c" * 64, input_schema={"type": "object", "properties": {}}, effect="read", recovery_policy="safe", requires_approval=False, verified=True, requirements=[], environment_state="not_required", environment_image="py:3", script_language="python", source_code="print(1)", is_deleted=0, status=1),
+                        McpConnection(id=1, owner_id=1, name="mcp1", config={"transport": "streamable_http", "url": "https://mcp.example/v1"}, enabled=True, is_deleted=0, status=1),
+                    ]
+                )
+
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                token = (await client.post("/api/v1/auth/login", json={"identifier": "rb-owner", "password": "StrongPassword123"})).json()["data"]["access_token"]
+                headers = {"Authorization": f"Bearer {token}"}
+
+                created = await client.post(
+                    "/api/v1/agents",
+                    headers=headers,
+                    json={
+                        "name": "回滚校验助手",
+                        "default_model_id": 2,
+                        "system_prompt": "v1",
+                        "skill_ids": [1],
+                        "tool_ids": [1],
+                        "mcp_connections": [{"connection_id": 1, "selection_mode": "all"}],
+                    },
+                )
+                assert created.status_code == 201, created.text
+                v1 = created.json()["data"]
+                aid = v1["id"]
+
+                v2 = (
+                    await client.put(
+                        f"/api/v1/agents/{aid}",
+                        headers=headers,
+                        json={
+                            "expected_version": v1["version"],
+                            "default_model_id": 1,
+                            "system_prompt": "v2",
+                            "skill_ids": [],
+                            "tool_ids": [],
+                            "mcp_connections": [],
+                        },
+                    )
+                ).json()["data"]
+
+                # 1. Skill 停用 -> 回滚 v1 被拒绝 (409)
+                async with sessions.begin() as db:
+                    s = await db.get(Skill, 1)
+                    s.enabled = False
+                assert (await client.post(f"/api/v1/agents/{aid}/revisions/1/rollback", headers=headers, json={"expected_version": v2["version"]})).status_code == 409
+
+                # 恢复 Skill，停用 Tool -> 仍被拒绝 (409)
+                async with sessions.begin() as db:
+                    (await db.get(Skill, 1)).enabled = True
+                    (await db.get(UserTool, 1)).enabled = False
+                assert (await client.post(f"/api/v1/agents/{aid}/revisions/1/rollback", headers=headers, json={"expected_version": v2["version"]})).status_code == 409
+
+                # 恢复 Tool，停用 MCP 连接 -> 仍被拒绝 (409)
+                async with sessions.begin() as db:
+                    (await db.get(UserTool, 1)).enabled = True
+                    (await db.get(McpConnection, 1)).enabled = False
+                assert (await client.post(f"/api/v1/agents/{aid}/revisions/1/rollback", headers=headers, json={"expected_version": v2["version"]})).status_code == 409
+
+                # 恢复 MCP 连接，删除默认模型 m2 -> 仍被拒绝 (409)
+                async with sessions.begin() as db:
+                    (await db.get(McpConnection, 1)).enabled = True
+                    (await db.get(ModelCatalog, 2)).is_deleted = 1
+                assert (await client.post(f"/api/v1/agents/{aid}/revisions/1/rollback", headers=headers, json={"expected_version": v2["version"]})).status_code == 409
+
+                # 全部依赖有效 -> 回滚成功 (200)
+                async with sessions.begin() as db:
+                    (await db.get(ModelCatalog, 2)).is_deleted = 0
+                ok = await client.post(f"/api/v1/agents/{aid}/revisions/1/rollback", headers=headers, json={"expected_version": v2["version"]})
+                assert ok.status_code == 200, ok.text
+                assert ok.json()["data"]["default_model_id"] == 2
+                assert ok.json()["data"]["skill_ids"] == [1]
+        finally:
+            app.dependency_overrides.pop(get_db_session, None)
+            await engine.dispose()
+
+    asyncio.run(exercise())
+
+
+def test_prompt_evaluation_renders_variables_and_loads_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """run_prompt_evaluation 应通过 load_model_endpoints 解析物理节点并使用 render_agent_prompt 渲染模板变量。"""
+    from langchain_core.messages import AIMessage as LCAIMessage
+    from app.services.agents import prompt_history as prompt_history_service
+
+    captured: list[tuple[list[Any], list[Any] | None]] = []
+
+    class FakeModel:
+        async def ainvoke(self, messages):
+            return LCAIMessage(content="ok")
+
+    def fake_build_chat_model(model, provider, **kwargs):
+        endpoints_arg = list(kwargs.get("endpoints") or ())
+
+        class _Wrapper(FakeModel):
+            async def ainvoke(self, messages):
+                captured.append((endpoints_arg, list(messages)))
+                return LCAIMessage(content="ok")
+
+        return _Wrapper()
+
+    monkeypatch.setattr(prompt_history_service, "build_chat_model", fake_build_chat_model)
+
+    async def exercise() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'prompt-eval-vars.db'}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+        async def test_session():
+            async with sessions() as db:
+                yield db
+
+        app.dependency_overrides[get_db_session] = test_session
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            async with sessions.begin() as db:
+                db.add_all(
+                    [
+                        Admin(id=1, username="eval-owner", password=hash_password("StrongPassword123"), role="user", status=1, is_deleted=0),
+                        ProviderConnection(id=1, name="p1", name_key="p1", kind="ollama", base_url="http://localhost:11434/v1", creator_id=1, status=1, is_deleted=0),
+                        ModelCatalog(id=1, provider_id=1, external_id="m1", display_name="M1", capabilities=["text"], verified_capabilities=["text"], capabilities_verified=True, context_window=8192, creator_id=1, status=1, is_deleted=0),
+                    ]
+                )
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                token = (await client.post("/api/v1/auth/login", json={"identifier": "eval-owner", "password": "StrongPassword123"})).json()["data"]["access_token"]
+                headers = {"Authorization": f"Bearer {token}"}
+                created = (
+                    await client.post(
+                        "/api/v1/agents",
+                        headers=headers,
+                        json={
+                            "name": "变量评测助手",
+                            "default_model_id": 1,
+                            "system_prompt": "你好 {{user_name}} 我是 {{agent_name}} v1",
+                            "prompt_variables": ["user_name", "agent_name"],
+                        },
+                    )
+                ).json()["data"]
+                aid = created["id"]
+                await client.put(
+                    f"/api/v1/agents/{aid}",
+                    headers=headers,
+                    json={
+                        "expected_version": created["version"],
+                        "system_prompt": "你好 {{user_name}} 我是 {{agent_name}} v2",
+                    },
+                )
+                resp = await client.post(
+                    f"/api/v1/agents/{aid}/prompts/evaluations",
+                    headers=headers,
+                    json={"base": 1, "candidate": 2, "samples": [{"question": "hi"}]},
+                )
+                assert resp.status_code == 201, resp.text
+                endpoints, messages = captured[0]
+                assert len(endpoints) == 1
+                assert "你好 eval-owner 我是 变量评测助手" in str(messages[0].content)
         finally:
             app.dependency_overrides.pop(get_db_session, None)
             await engine.dispose()
