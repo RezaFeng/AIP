@@ -303,8 +303,7 @@ async def publish_agent_revision(
         .limit(1)
     )
     if latest_rev is not None and latest_rev.spec_hash == spec_hash:
-        target_rev = latest_rev.revision
-        if agent.published_revision == target_rev:
+        if agent.published_revision == latest_rev.revision:
             if agent.version != body.expected_version:
                 raise CustomException(status_code=409, custom_code=10005, detail="智能体配置版本已变化")
             return _serialize_agent_with_bindings(
@@ -313,34 +312,27 @@ async def publish_agent_revision(
                 tool_bindings=tool_bindings,
                 mcp_connections=mcp_connections,
             )
-        result = await db.execute(
-            update(AgentConfig)
-            .where(
-                AgentConfig.id == agent_id,
-                AgentConfig.is_deleted == 0,
-                AgentConfig.version == body.expected_version,
-            )
-            .values(
-                published_revision=target_rev,
-                version=AgentConfig.version + 1,
-            )
-            .execution_options(synchronize_session=False)
-        )
-        if result.rowcount != 1:
-            await db.rollback()
-            raise CustomException(status_code=409, custom_code=10005, detail="智能体配置版本已变化")
-        audit(db, "agent.revision_published", actor_id=actor_id, target_id=agent_id, subject=f"v{target_rev}")
-        await db.commit()
-        await db.refresh(agent)
-        invalidate_agent_access_cache(agent_id)
-        return _serialize_agent_with_bindings(
-            agent,
-            skill_bindings=skill_bindings,
-            tool_bindings=tool_bindings,
-            mcp_connections=mcp_connections,
+        target_rev = latest_rev.revision
+        update_values: dict[str, Any] = {
+            "published_revision": target_rev,
+            "version": AgentConfig.version + 1,
+        }
+        rev_record: AgentRevision | None = None
+    else:
+        target_rev = max(agent.prompt_version, latest_rev.revision if latest_rev is not None else 0) + 1
+        update_values = {
+            "prompt_version": target_rev,
+            "published_revision": target_rev,
+            "version": AgentConfig.version + 1,
+        }
+        rev_record = create_revision_record(
+            agent_id,
+            target_rev,
+            spec,
+            editor_id=actor_id,
+            change_note=body.change_note or f"发布 v{target_rev}",
         )
 
-    new_revision = max(agent.prompt_version, latest_rev.revision if latest_rev is not None else 0) + 1
     result = await db.execute(
         update(AgentConfig)
         .where(
@@ -348,25 +340,15 @@ async def publish_agent_revision(
             AgentConfig.is_deleted == 0,
             AgentConfig.version == body.expected_version,
         )
-        .values(
-            prompt_version=new_revision,
-            published_revision=new_revision,
-            version=AgentConfig.version + 1,
-        )
+        .values(**update_values)
         .execution_options(synchronize_session=False)
     )
     if result.rowcount != 1:
         await db.rollback()
         raise CustomException(status_code=409, custom_code=10005, detail="智能体配置版本已变化")
-    rev_record = create_revision_record(
-        agent_id,
-        new_revision,
-        spec,
-        editor_id=actor_id,
-        change_note=body.change_note or f"发布 v{new_revision}",
-    )
-    db.add(rev_record)
-    audit(db, "agent.revision_published", actor_id=actor_id, target_id=agent_id, subject=f"v{new_revision}")
+    if rev_record is not None:
+        db.add(rev_record)
+    audit(db, "agent.revision_published", actor_id=actor_id, target_id=agent_id, subject=f"v{target_rev}")
     await db.commit()
     await db.refresh(agent)
     invalidate_agent_access_cache(agent_id)
@@ -378,17 +360,15 @@ async def publish_agent_revision(
     )
 
 
-async def _validate_rollback_model(
-    db: AsyncSession,
-    model_id: int,
+def _validate_loaded_rollback_model(
+    model: ModelCatalog | None,
+    provider: ProviderConnection | None,
     *,
     max_output_tokens: int | None,
     thinking_mode: str,
     requires_tools: bool,
     role_label: str,
 ) -> None:
-    model = await db.get(ModelCatalog, model_id)
-    provider = await db.get(ProviderConnection, model.provider_id) if model is not None else None
     issue = check_model_eligibility(
         model,
         provider,
@@ -452,38 +432,70 @@ async def rollback_agent_revision(
 
     if not agent.is_system_default and restored_default_model_id is None:
         raise CustomException(status_code=400, custom_code=10005, detail="目标修订版本缺少默认模型，无法回滚")
+    if restored_fallback_ids:
+        if len(restored_fallback_ids) != len(set(restored_fallback_ids)):
+            raise CustomException(status_code=400, custom_code=10005, detail="备选回退模型链存在重复模型")
+        if restored_default_model_id is not None and int(restored_default_model_id) in restored_fallback_ids:
+            raise CustomException(status_code=400, custom_code=10005, detail="备选模型不能与默认模型相同")
+
+    referenced_model_ids = sorted(
+        {
+            int(mid)
+            for mid in (restored_default_model_id, restored_summary_model_id, *restored_fallback_ids)
+            if mid is not None
+        }
+    )
+    models_by_id: dict[int, ModelCatalog] = {}
+    providers_by_id: dict[int, ProviderConnection] = {}
+    if referenced_model_ids:
+        models_by_id = {
+            item.id: item
+            for item in (await db.scalars(select(ModelCatalog).where(ModelCatalog.id.in_(referenced_model_ids)))).all()
+        }
+        provider_ids = sorted({item.provider_id for item in models_by_id.values() if item.provider_id is not None})
+        if provider_ids:
+            providers_by_id = {
+                item.id: item
+                for item in (
+                    await db.scalars(select(ProviderConnection).where(ProviderConnection.id.in_(provider_ids)))
+                ).all()
+            }
+
+    def _model_and_provider(mid: int) -> tuple[ModelCatalog | None, ProviderConnection | None]:
+        model = models_by_id.get(mid)
+        provider = providers_by_id.get(model.provider_id) if model is not None else None
+        return model, provider
+
     if restored_default_model_id is not None:
-        await _validate_rollback_model(
-            db,
-            int(restored_default_model_id),
+        model, provider = _model_and_provider(int(restored_default_model_id))
+        _validate_loaded_rollback_model(
+            model,
+            provider,
             max_output_tokens=restored_max_output,
             thinking_mode=restored_thinking,
             requires_tools=bool(restored_tools or restored_mcp),
             role_label="默认模型",
         )
     if restored_summary_model_id is not None:
-        await _validate_rollback_model(
-            db,
-            int(restored_summary_model_id),
+        model, provider = _model_and_provider(int(restored_summary_model_id))
+        _validate_loaded_rollback_model(
+            model,
+            provider,
             max_output_tokens=None,
             thinking_mode=ModelThinkingMode.AUTO,
             requires_tools=False,
             role_label="摘要模型",
         )
-    if restored_fallback_ids:
-        if len(restored_fallback_ids) != len(set(restored_fallback_ids)):
-            raise CustomException(status_code=400, custom_code=10005, detail="备选回退模型链存在重复模型")
-        for fb_id in restored_fallback_ids:
-            if restored_default_model_id is not None and fb_id == int(restored_default_model_id):
-                raise CustomException(status_code=400, custom_code=10005, detail="备选模型不能与默认模型相同")
-            await _validate_rollback_model(
-                db,
-                fb_id,
-                max_output_tokens=restored_max_output,
-                thinking_mode=restored_thinking,
-                requires_tools=False,
-                role_label=f"备选模型 #{fb_id}",
-            )
+    for fb_id in restored_fallback_ids:
+        model, provider = _model_and_provider(fb_id)
+        _validate_loaded_rollback_model(
+            model,
+            provider,
+            max_output_tokens=restored_max_output,
+            thinking_mode=restored_thinking,
+            requires_tools=False,
+            role_label=f"备选模型 #{fb_id}",
+        )
     try:
         await validate_pinned_agent_skills(db, restored_skills, actor_id)
         await validate_pinned_agent_tools(db, restored_tools, actor_id)

@@ -68,7 +68,7 @@ _DELETE_SESSION_FILE_ENTRY = ToolCatalogEntry(
 
 def is_readonly_workspace_run(run: AgentRun) -> bool:
     """判断运行是否处于工作区只读模式（结构化剥离写/改/删/发布工具）。"""
-    return getattr(run, "workspace_mode", AgentWorkspaceMode.SHARED.value) == AgentWorkspaceMode.READONLY.value
+    return run.workspace_mode == AgentWorkspaceMode.READONLY.value
 
 
 async def has_workspace_file_access(db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> bool:

@@ -46,12 +46,13 @@ from app.services.runs.lifecycle import (
     TERMINAL_STATES,
     RunConflictError,
     create_run,
-    drain_run_notifications,
+    flush_post_commit_signals,
     list_child_runs,
+    pop_post_commit_signals,
     queue_run_notification,
+    queue_worker_wakeup,
     request_cancel,
 )
-from app.services.runs.streaming.bus import notify_run_event, notify_worker_wakeup
 from app.services.skills.bindings import list_authorized_agent_skill_summaries, snapshot_run_skills
 from app.services.tools.execution import extract_tool_runtime
 from app.services.tools.registry import ToolCatalogEntry, ToolContext, ToolSpec, register_tool_source, supports_tools
@@ -709,7 +710,7 @@ async def _build_child_deliveries(
                 "task": child.display_name or label,
                 "state": child.state,
                 "failure_code": child.failure_code,
-                "workspace_mode": getattr(child, "workspace_mode", AgentWorkspaceMode.SHARED.value),
+                "workspace_mode": child.workspace_mode,
                 "answer": folded_answer,
                 "truncated": truncated,
                 "artifacts": artifacts_by_run.get(cid, []),
@@ -725,27 +726,51 @@ async def _is_resolved_delegation_interrupt_for_call(
 ) -> bool:
     if not call_id:
         return False
-    rows = list(
-        (
-            await db.scalars(
-                select(RunInterrupt)
-                .where(
-                    RunInterrupt.run_id == run_id,
-                    RunInterrupt.kind == InterruptKind.DELEGATION,
-                    RunInterrupt.state == InterruptState.RESOLVED,
-                )
-                .order_by(RunInterrupt.create_time.desc(), RunInterrupt.id.desc())
-                .limit(20)
-            )
-        ).all()
+    latest = await db.scalar(
+        select(RunInterrupt)
+        .where(
+            RunInterrupt.run_id == run_id,
+            RunInterrupt.kind == InterruptKind.DELEGATION,
+            RunInterrupt.state == InterruptState.RESOLVED,
+        )
+        .order_by(RunInterrupt.create_time.desc(), RunInterrupt.id.desc())
+        .limit(1)
     )
-    return any((row.payload or {}).get("tool_call_id") == call_id for row in rows)
+    return latest is not None and (latest.payload or {}).get("tool_call_id") == call_id
 
 
 def _format_resumed_delegation_payload(payload: Any) -> str:
     if isinstance(payload, str):
         return payload
     return json.dumps(payload, ensure_ascii=False)
+
+
+async def _require_active_parent_run(
+    db: AsyncSession,
+    context: ToolContext,
+    *,
+    lock: bool = False,
+    check_actor: bool = False,
+    error_detail: str = "当前主运行已失效",
+) -> tuple[AgentRun, Admin | None]:
+    stmt = select(AgentRun).where(AgentRun.id == context.run_id)
+    if lock:
+        stmt = stmt.with_for_update()
+    parent_run = await db.scalar(stmt)
+    if (
+        parent_run is None
+        or parent_run.owner_id != context.owner_id
+        or parent_run.state != RunState.RUNNING
+        or parent_run.lease_token != context.lease_token
+        or parent_run.parent_run_id is not None
+    ):
+        raise ToolException(error_detail)
+    actor: Admin | None = None
+    if check_actor:
+        actor = await db.get(Admin, context.owner_id)
+        if actor is None or actor.status != 1 or actor.is_deleted != 0:
+            raise ToolException("当前用户状态不可用")
+    return parent_run, actor
 
 
 def make_delegation_tool(
@@ -769,6 +794,7 @@ def make_delegation_tool(
         request_keys = [f"sub:{context.run_id}:{wave_hash}:{idx}" for idx in range(len(tasks))]
         dispatched_runs: list[AgentRun] = []
         pending_notifications: dict[str, bool] = {}
+        pending_wakeups: list[str] = []
         created_new = False
 
         async with context.sessions.begin() as db:
@@ -781,20 +807,14 @@ def make_delegation_tool(
                 by_key = {item.request_key: item for item in existing_runs}
                 dispatched_runs = [by_key[key] for key in request_keys if key in by_key]
             else:
-                parent_run = await db.scalar(
-                    select(AgentRun).where(AgentRun.id == context.run_id).with_for_update()
+                parent_run, actor = await _require_active_parent_run(
+                    db,
+                    context,
+                    lock=True,
+                    check_actor=True,
+                    error_detail="当前主运行已失效或不允许继续委派",
                 )
-                if (
-                    parent_run is None
-                    or parent_run.owner_id != context.owner_id
-                    or parent_run.state != RunState.RUNNING
-                    or parent_run.lease_token != context.lease_token
-                    or parent_run.parent_run_id is not None
-                ):
-                    raise ToolException("当前主运行已失效或不允许继续委派")
-                actor = await db.get(Admin, context.owner_id)
-                if actor is None or actor.status != 1 or actor.is_deleted != 0:
-                    raise ToolException("当前用户状态不可用")
+                assert actor is not None
 
                 requested_ids = {item.agent_id for item in tasks if item.agent_id is not None}
                 has_ad_hoc = any(item.agent_id is None for item in tasks)
@@ -932,16 +952,17 @@ def make_delegation_tool(
                         raise ToolException(f"创建子代理任务失败：{exc.detail}") from None
                     queue_run_notification(db, child.id)
                     dispatched_runs.append(child)
+                queue_worker_wakeup(db, "subagent_queued")
                 created_new = True
-            pending_notifications = dict(db.info.pop("_pending_run_notifications", {}))
+            pending_notifications, pending_wakeups = pop_post_commit_signals(db)
 
         if created_new:
-            redis_enabled = context.settings.run.redis_enabled
-            if pending_notifications:
-                async with context.sessions() as db:
-                    db.info["_pending_run_notifications"] = pending_notifications
-                    await drain_run_notifications(db, redis_enabled=redis_enabled)
-            await notify_worker_wakeup(redis_enabled=redis_enabled)
+            await flush_post_commit_signals(
+                context.sessions,
+                pending_notifications,
+                pending_wakeups,
+                redis_enabled=context.settings.run.redis_enabled,
+            )
 
         child_run_ids = [item.id for item in dispatched_runs]
         if wait == "none":
@@ -954,7 +975,7 @@ def make_delegation_tool(
                             "thread_id": item.thread_id,
                             "task": item.display_name,
                             "state": item.state,
-                            "workspace_mode": getattr(item, "workspace_mode", AgentWorkspaceMode.SHARED.value),
+                            "workspace_mode": item.workspace_mode,
                         }
                         for item in dispatched_runs
                     ],
@@ -1115,6 +1136,7 @@ def make_send_message_to_subagent_tool(context: ToolContext) -> BaseTool:
         followup_run: AgentRun | None = None
         created_new = False
         pending_notifications: dict[str, bool] = {}
+        pending_wakeups: list[str] = []
 
         async with context.sessions.begin() as db:
             existing = await db.scalar(
@@ -1123,18 +1145,14 @@ def make_send_message_to_subagent_tool(context: ToolContext) -> BaseTool:
             if existing is not None:
                 followup_run = existing
             else:
-                parent_run = await db.scalar(select(AgentRun).where(AgentRun.id == context.run_id).with_for_update())
-                if (
-                    parent_run is None
-                    or parent_run.owner_id != context.owner_id
-                    or parent_run.state != RunState.RUNNING
-                    or parent_run.lease_token != context.lease_token
-                    or parent_run.parent_run_id is not None
-                ):
-                    raise ToolException("当前主运行已失效或不允许续接子代理")
-                actor = await db.get(Admin, context.owner_id)
-                if actor is None or actor.status != 1 or actor.is_deleted != 0:
-                    raise ToolException("当前用户状态不可用")
+                parent_run, actor = await _require_active_parent_run(
+                    db,
+                    context,
+                    lock=True,
+                    check_actor=True,
+                    error_detail="当前主运行已失效或不允许续接子代理",
+                )
+                assert actor is not None
 
                 target = await db.get(AgentRun, target_id)
                 if (
@@ -1155,7 +1173,7 @@ def make_send_message_to_subagent_tool(context: ToolContext) -> BaseTool:
                 if active_on_thread is not None:
                     raise ToolException(f"该子代理线程仍有未结束的运行 #{active_on_thread[:8]}")
 
-                preserved_mode = getattr(target, "workspace_mode", AgentWorkspaceMode.SHARED.value)
+                preserved_mode = target.workspace_mode
                 try:
                     if target.agent_id is not None:
                         specialist = await db.get(AgentConfig, target.agent_id)
@@ -1224,17 +1242,18 @@ def make_send_message_to_subagent_tool(context: ToolContext) -> BaseTool:
                 except CustomException as exc:
                     raise ToolException(f"续接子代理对话失败：{exc.detail}") from None
                 queue_run_notification(db, followup_run.id)
+                queue_worker_wakeup(db, "subagent_followup_queued")
                 created_new = True
-            pending_notifications = dict(db.info.pop("_pending_run_notifications", {}))
+            pending_notifications, pending_wakeups = pop_post_commit_signals(db)
 
         assert followup_run is not None
         if created_new:
-            redis_enabled = context.settings.run.redis_enabled
-            if pending_notifications:
-                async with context.sessions() as db:
-                    db.info["_pending_run_notifications"] = pending_notifications
-                    await drain_run_notifications(db, redis_enabled=redis_enabled)
-            await notify_worker_wakeup(redis_enabled=redis_enabled)
+            await flush_post_commit_signals(
+                context.sessions,
+                pending_notifications,
+                pending_wakeups,
+                redis_enabled=context.settings.run.redis_enabled,
+            )
 
         if not wait:
             return json.dumps(
@@ -1244,7 +1263,7 @@ def make_send_message_to_subagent_tool(context: ToolContext) -> BaseTool:
                     "thread_id": followup_run.thread_id,
                     "previous_run_id": target_id,
                     "state": followup_run.state,
-                    "workspace_mode": getattr(followup_run, "workspace_mode", AgentWorkspaceMode.SHARED.value),
+                    "workspace_mode": followup_run.workspace_mode,
                 },
                 ensure_ascii=False,
             )
@@ -1278,18 +1297,11 @@ def make_cancel_subagent_tool(context: ToolContext) -> BaseTool:
         if not target_id:
             raise ToolException("run_id 不能为空")
         pending_notifications: dict[str, bool] = {}
+        pending_wakeups: list[str] = []
         payload: dict
-        should_wake = False
 
         async with context.sessions.begin() as db:
-            current = await db.get(AgentRun, context.run_id)
-            if (
-                current is None
-                or current.owner_id != context.owner_id
-                or current.state != RunState.RUNNING
-                or current.lease_token != context.lease_token
-            ):
-                raise ToolException("当前主运行已失效")
+            current, _ = await _require_active_parent_run(db, context, error_detail="当前主运行已失效")
             target = await db.get(AgentRun, target_id)
             if (
                 target is None
@@ -1308,22 +1320,21 @@ def make_cancel_subagent_tool(context: ToolContext) -> BaseTool:
             else:
                 updated = await request_cancel(db, target.id, context.owner_id)
                 queue_run_notification(db, updated.id, terminal=(updated.state in TERMINAL_STATES))
-                should_wake = True
                 payload = {
                     "run_id": updated.id,
                     "state": updated.state,
                     "cancelled": True,
                     "already_terminal": False,
                 }
-            pending_notifications = dict(db.info.pop("_pending_run_notifications", {}))
+            pending_notifications, pending_wakeups = pop_post_commit_signals(db)
 
-        if should_wake:
-            redis_enabled = context.settings.run.redis_enabled
-            if pending_notifications:
-                async with context.sessions() as db:
-                    db.info["_pending_run_notifications"] = pending_notifications
-                    await drain_run_notifications(db, redis_enabled=redis_enabled)
-            await notify_worker_wakeup(redis_enabled=redis_enabled)
+        if pending_notifications or pending_wakeups:
+            await flush_post_commit_signals(
+                context.sessions,
+                pending_notifications,
+                pending_wakeups,
+                redis_enabled=context.settings.run.redis_enabled,
+            )
         return json.dumps(payload, ensure_ascii=False)
 
     tool = StructuredTool.from_function(
@@ -1781,6 +1792,7 @@ async def _resolve_ready_delegation(db: AsyncSession, parent_run_id: str, now: d
     interrupt.resolved_at = now
     await db.flush()
     queue_run_notification(db, parent_run_id)
+    queue_worker_wakeup(db, "delegation_resolved")
     return True
 
 

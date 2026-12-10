@@ -975,3 +975,273 @@ def test_mid_flight_run_steering_api_and_model_node_injection(tmp_path: Path) ->
             await engine.dispose()
 
     asyncio.run(scenario())
+
+
+def test_doom_loop_output_hash_avoids_await_false_positive_and_detects_oscillation(tmp_path: Path) -> None:
+    """验证 output_hash 区分有效推进（如连续 wait='any'）不误杀，并能识别 [A,B,A,B,A,B] 二步空转震荡。"""
+    import json
+
+    db_path = tmp_path / "doom-adv.db"
+    ckpt_path = tmp_path / "doom-adv-cp.sqlite"
+    art_dir = tmp_path / "doom-adv-artifacts"
+    art_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    settings = AppSettings(
+        run=RunRuntimeSettings(checkpoint_sqlite_path=ckpt_path, secret_key="test-secret"),
+        artifact=ArtifactStorageSettings(storage_dir=str(art_dir)),
+    )
+
+    async def scenario() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as conn:
+            await conn.run_sync(CustomBaseModel.metadata.create_all)
+        try:
+            async with sessions.begin() as db:
+                db.add(Admin(id=1, username="tester", password="x", role="admin", status=1, is_deleted=0))
+                db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
+                db.add(AgentSession(id="s-await-ok", owner_id=1, agent_id=1, thread_id="t-await-ok", title="await-ok"))
+                db.add(AgentSession(id="s-osc", owner_id=1, agent_id=1, thread_id="t-osc", title="osc"))
+                r_await = await create_run(
+                    db,
+                    1,
+                    input_text="collect 4 subagents incrementally",
+                    agent_id=1,
+                    session_id="s-await-ok",
+                    thread_id="t-await-ok",
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=1024,
+                )
+                r_osc = await create_run(
+                    db,
+                    1,
+                    input_text="oscillate AB",
+                    agent_id=1,
+                    session_id="s-osc",
+                    thread_id="t-osc",
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=1024,
+                )
+
+            counter = {"await": 0}
+
+            async def resolve_tools(_db, active_run: AgentRun):
+                @tool("await_subagents", description="模拟连续增量回收子代理结果")
+                async def fake_await(run_ids: list[str] | None = None, wait: str = "any") -> str:
+                    counter["await"] += 1
+                    return json.dumps({"wait": wait, "results": [{"run_id": f"child-{counter['await']}"}], "pending": []})
+
+                @tool("tool_a", description="静态读取 A")
+                async def tool_a(key: str) -> str:
+                    return f"static-a:{key}"
+
+                @tool("tool_b", description="静态读取 B")
+                async def tool_b(key: str) -> str:
+                    return f"static-b:{key}"
+
+                built = [fake_await, tool_a, tool_b]
+                for fn in built:
+                    attach_tool_spec(
+                        fn,
+                        ToolSpec(
+                            name=fn.name,
+                            factory=lambda _c, f=fn: f,
+                            enabled=lambda current: current.id == active_run.id,
+                            requires_approval=False,
+                            effect=ToolEffect.READ,
+                            recovery=RecoveryPolicy.SAFE,
+                        ),
+                    )
+                return built, {}
+
+            # 1) 连续 4 次相同参数 await_subagents(run_ids=None, wait="any") 返回不同结果 -> 绝不误触发防死循环
+            await_model = ScriptedChatModel(
+                seen_messages=[],
+                bound_tool_names=[],
+                responses=[
+                    AIMessage(content="", tool_calls=[{"id": "w1", "name": "await_subagents", "args": {"run_ids": None, "wait": "any"}}]),
+                    AIMessage(content="", tool_calls=[{"id": "w2", "name": "await_subagents", "args": {"run_ids": None, "wait": "any"}}]),
+                    AIMessage(content="", tool_calls=[{"id": "w3", "name": "await_subagents", "args": {"run_ids": None, "wait": "any"}}]),
+                    AIMessage(content="", tool_calls=[{"id": "w4", "name": "await_subagents", "args": {"run_ids": None, "wait": "any"}}]),
+                    AIMessage(content="全部 4 个子代理均已成功增量回收。"),
+                ],
+            )
+            ok = await execute_text_run(sessions, r_await.id, await_model, ckpt_path, resolve_tools=resolve_tools, settings=settings)
+            assert ok.state == RunState.COMPLETED
+            assert not any(
+                isinstance(msg, HumanMessage) and (msg.additional_kwargs or {}).get("is_doom_loop_warning")
+                for step_msgs in await_model.seen_messages
+                for msg in step_msgs
+            )
+
+            # 2) [A, B, A, B, A, B] 二步零进展震荡 -> 第 6 步击中 Strike 1 告警，第 7 步继续往复触发 Strike 2 失败
+            osc_model = ScriptedChatModel(
+                seen_messages=[],
+                bound_tool_names=[],
+                responses=[
+                    AIMessage(content="", tool_calls=[{"id": "o1", "name": "tool_a", "args": {"key": "k"}}]),
+                    AIMessage(content="", tool_calls=[{"id": "o2", "name": "tool_b", "args": {"key": "k"}}]),
+                    AIMessage(content="", tool_calls=[{"id": "o3", "name": "tool_a", "args": {"key": "k"}}]),
+                    AIMessage(content="", tool_calls=[{"id": "o4", "name": "tool_b", "args": {"key": "k"}}]),
+                    AIMessage(content="", tool_calls=[{"id": "o5", "name": "tool_a", "args": {"key": "k"}}]),
+                    AIMessage(content="", tool_calls=[{"id": "o6", "name": "tool_b", "args": {"key": "k"}}]),
+                    AIMessage(content="", tool_calls=[{"id": "o7", "name": "tool_a", "args": {"key": "k"}}]),
+                ],
+            )
+            failed = await execute_text_run(sessions, r_osc.id, osc_model, ckpt_path, resolve_tools=resolve_tools, settings=settings)
+            assert failed.state == RunState.FAILED
+            assert failed.failure_code == "doom_loop_detected"
+            assert any(
+                isinstance(msg, HumanMessage) and (msg.additional_kwargs or {}).get("is_doom_loop_warning")
+                for msg in osc_model.seen_messages[6]
+            )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_steering_survives_model_failure_and_acks_only_consumed_ids(tmp_path: Path) -> None:
+    """验证模型超时/崩溃时引导消息保留不丢失，重试可送达且并发新到达的引导不会被误清。"""
+    from app.services.harness.graph import HarnessRuntimeAdapter, HarnessToolScheduler, RunAuthorizationSnapshot, RunContext, RuntimeRunConfig
+    from app.services.runs.lifecycle import claim_run, enqueue_run_steering, peek_run_steering
+    from app.services.tools.registry import get_tool_spec
+
+    db_path = tmp_path / "steer-dur.db"
+    ckpt_path = tmp_path / "steer-dur-cp.sqlite"
+
+    async def scenario() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as conn:
+            await conn.run_sync(CustomBaseModel.metadata.create_all)
+        try:
+            async with sessions.begin() as db:
+                db.add(Admin(id=1, username="tester", password="x", role="admin", status=1, is_deleted=0))
+                db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
+                db.add(AgentSession(id="s-dur", owner_id=1, agent_id=1, thread_id="t-dur", title="dur"))
+                created = await create_run(
+                    db,
+                    1,
+                    input_text="check durability",
+                    agent_id=1,
+                    session_id="s-dur",
+                    thread_id="t-dur",
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=1024,
+                )
+                claimed = await claim_run(db, created.id)
+                _, steer1 = await enqueue_run_steering(db, claimed.id, 1, "首次引导：必须保留直到模型成功返回")
+                lease_token = claimed.lease_token
+
+            assert lease_token is not None
+            calls: list[list[Any]] = []
+            attempt = {"n": 0}
+            steer2_holder: dict[str, str] = {}
+            mid_tool_observed: list[list[str]] = []
+
+            @tool("noop_step", description="空操作探针工具，用于在 model #2 完成后检查 DB 中的引导队列")
+            async def noop_step() -> str:
+                async with sessions() as db:
+                    left = await peek_run_steering(db, claimed.id, lease_token)
+                    mid_tool_observed.append([item["id"] for item in left])
+                return "ok-step"
+
+            attach_tool_spec(
+                noop_step,
+                ToolSpec(
+                    name="noop_step",
+                    factory=lambda _c: noop_step,
+                    enabled=lambda current: current.id == claimed.id,
+                    requires_approval=False,
+                    effect=ToolEffect.READ,
+                    recovery=RecoveryPolicy.SAFE,
+                ),
+            )
+
+            async def flaky_model_caller(prepared, _config) -> AIMessage:
+                attempt["n"] += 1
+                calls.append(list(prepared.messages))
+                if attempt["n"] == 1:
+                    raise TimeoutError("simulated upstream timeout")
+                if attempt["n"] == 2:
+                    # 推理进行中并发新入队第二条引导：本步模型返回后的 ack 只允许移除 steer1，不得误清 steer2
+                    async with sessions.begin() as db:
+                        _, s2 = await enqueue_run_steering(db, claimed.id, 1, "并发追加：第二条新引导")
+                        steer2_holder["id"] = s2["id"]
+                    return AIMessage(content="", tool_calls=[{"id": "tc-mid", "name": "noop_step", "args": {}}])
+                return AIMessage(content=f"ok-{attempt['n']}")
+
+            async with open_async_checkpointer(ckpt_path) as checkpointer:
+                await checkpointer.setup()
+                tools = [noop_step]
+                tool_specs = {noop_step.name: get_tool_spec(noop_step)}
+                ctx = RunContext(
+                    run_id=claimed.id,
+                    owner_id=1,
+                    lease_token=lease_token,
+                    thread_id="t-dur",
+                    session_id="s-dur",
+                    agent_id=1,
+                    authorization=RunAuthorizationSnapshot(
+                        allowed_names=frozenset({noop_step.name}),
+                        tool_specs=tool_specs,
+                    ),
+                )
+                scheduler = HarnessToolScheduler(
+                    ctx,
+                    sessions=sessions,
+                    tools=tools,
+                    interrupt_on={},
+                    session_allowed_names=frozenset(),
+                    resuming_call_ids=set(),
+                )
+                adapter = HarnessRuntimeAdapter(
+                    RuntimeRunConfig.from_run(claimed, tools, tool_specs=tool_specs),
+                    model=ScriptedChatModel(responses=[]),
+                    tools=tools,
+                    checkpointer=checkpointer,
+                    sessions=sessions,
+                    tool_scheduler=scheduler,
+                    model_caller=flaky_model_caller,
+                    deferred_tools={},
+                    tool_specs=tool_specs,
+                    allowed_names=frozenset({noop_step.name}),
+                )
+
+                # 第 1 次调用超时失败 -> steer1 必须原封不动留在 DB，且可被再次 peek
+                try:
+                    await adapter.agent.ainvoke({"messages": [HumanMessage(content="hi")]}, config=adapter.config)
+                    raise AssertionError("expected TimeoutError")
+                except TimeoutError:
+                    pass
+
+                async with sessions() as db:
+                    still_pending = await peek_run_steering(db, claimed.id, lease_token)
+                    assert [item["id"] for item in still_pending] == [steer1["id"]]
+
+                # 第 2 次从崩溃节点恢复继续运行：
+                # - model #2 收到 steer1，并在调用结束后仅 ack steer1（工具节点期间可验证仅剩 steer2）
+                # - model #3 收到并发新到达的 steer2，完成后彻底清空引导队列
+                await adapter.agent.ainvoke(None, config=adapter.config)
+                assert len(calls) == 3
+                assert any(
+                    isinstance(m, HumanMessage) and "首次引导" in str(m.content) and (m.additional_kwargs or {}).get("is_steering")
+                    for m in calls[1]
+                )
+                assert mid_tool_observed == [[steer2_holder["id"]]]
+                assert any(
+                    isinstance(m, HumanMessage) and "并发追加：第二条新引导" in str(m.content) and (m.additional_kwargs or {}).get("is_steering")
+                    for m in calls[2]
+                )
+                async with sessions() as db:
+                    assert await peek_run_steering(db, claimed.id, lease_token) == []
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())

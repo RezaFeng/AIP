@@ -46,7 +46,7 @@ from app.services.runs.lifecycle import (
 )
 from app.services.runs.queries import list_platform_runs, list_run_model_calls, load_run_calls, read_run_diagnostics
 from app.services.runs.streaming.ag_ui import load_projection, replay_live_deltas_into_projection
-from app.services.runs.streaming.bus import notify_run_event, notify_worker_wakeup
+from app.services.runs.streaming.bus import notify_run_event
 from app.services.runs.streaming.sse import build_run_stream, get_authorized_run
 from app.services.worker.monitor import inspect_worker_status
 
@@ -158,7 +158,6 @@ async def steer_run(
     event_seq = await get_event_seq(db, run.id)
     await notify_run_event(run.id, event_seq, redis_enabled=redis_enabled)
     await drain_run_notifications(db, redis_enabled=redis_enabled)
-    await notify_worker_wakeup(redis_enabled=redis_enabled)
     payload = RunSteerOut(
         id=entry["id"],
         run_id=run.id,
@@ -229,7 +228,6 @@ async def submit_interrupt(
     event_seq = await get_event_seq(db, run_id)
     await notify_run_event(run_id, event_seq, redis_enabled=config.REDIS_ENABLED)
     await drain_run_notifications(db, redis_enabled=config.REDIS_ENABLED)
-    await notify_worker_wakeup(redis_enabled=config.REDIS_ENABLED)
     return api_response(
         data=await interrupt_output(db, interrupt, actor.id, run_settings=config.to_run_runtime_settings()),
         datetime_format=False,

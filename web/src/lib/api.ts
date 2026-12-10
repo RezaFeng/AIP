@@ -1111,10 +1111,7 @@ export const getRunMessages = (runId: string, signal?: AbortSignal): Promise<Run
 export const getRun = (runId: string, signal?: AbortSignal): Promise<SessionRun> => request(`/runs/${encodeURIComponent(runId)}`, { signal });
 export const getWorkerStatus = (signal?: AbortSignal): Promise<WorkerStatus> => request("/runs/workers/status", { signal });
 export const getRunInterrupt = (runId: string, signal?: AbortSignal): Promise<RunInterrupt> => request(`/runs/${encodeURIComponent(runId)}/interrupt`, { signal });
-export type RunSteerResult = { id: string; run_id: string; content: string; created_at: string; pending_count: number; state: string };
 export const cancelRun = (runId: string): Promise<SessionRun> => request(`/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" });
-export const steerRun = (runId: string, content: string): Promise<RunSteerResult> =>
-  request(`/runs/${encodeURIComponent(runId)}/steer`, { method: "POST", body: JSON.stringify({ content }) });
 export const issueRunStreamTicket = (runId: string): Promise<{ expires_in: number }> => request(`/runs/${encodeURIComponent(runId)}/stream-ticket`, { method: "POST" });
 export type AgUiSnapshot = { resources_complete?: boolean; run: SessionRun; events: AgUiFrame[]; next_after: number; latest_sequence: number; through: number; has_more: boolean };
 export const getAgUiSnapshot = (runId: string, after: number, through?: number, signal?: AbortSignal): Promise<AgUiSnapshot> =>

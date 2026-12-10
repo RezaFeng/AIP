@@ -17,6 +17,7 @@ from app.services.runs.lifecycle import (
     create_interrupt_request,
     get_owned_interrupt,
     get_owned_run,
+    queue_worker_wakeup,
     transition_run_state,
 )
 
@@ -409,5 +410,7 @@ async def resolve_interrupt(
         await handler.apply_resolution(db, run, grant)
     if cancel_run:
         await transition_run_state(db, run, RunState.CANCELLED, now=now, failure_code="interrupt_cancelled")
+    elif next_state == InterruptState.RESOLVED:
+        queue_worker_wakeup(db, "interrupt_resolved")
     await db.refresh(interrupt)
     return interrupt

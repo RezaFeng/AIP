@@ -51,7 +51,13 @@ from app.services.artifacts.store import artifact_root, prune_artifacts
 from app.models.run import AgentRun
 from app.services.worker.dispatcher import DatabaseRunQueue, RunQueue, dispatch_next_run, dispatch_run
 from app.services.tools.registry import ToolResolver
-from app.services.runs.lifecycle import drain_run_notifications, expire_interrupts, expire_queued_runs, recover_expired_runs
+from app.services.runs.lifecycle import (
+    expire_interrupts,
+    expire_queued_runs,
+    flush_post_commit_signals,
+    pop_post_commit_signals,
+    recover_expired_runs,
+)
 from app.services.runs.streaming.bus import WorkerWakeupSubscription
 from app.services.sessions.delegation import reconcile_pending_delegations, register_delegation_plugins, set_max_parallel_subagents
 from app.services.sessions.service import register_session_plugins
@@ -246,17 +252,20 @@ async def run_worker(
                 set_max_parallel_subagents(app_settings.run.max_parallel_subagents)
                 prune_due = last_prune_at is None or time.monotonic() - last_prune_at >= HEARTBEAT_PRUNE_INTERVAL_SECONDS
                 pending_notifications: dict[str, bool] = {}
+                pending_wakeups: list[str] = []
                 async with AsyncSessionLocal.begin() as db:
                     recovered = await recover_expired_runs(db)
                     expired = await expire_interrupts(db)
                     queue_expired = await expire_queued_runs(db)
                     delegations_resolved = await reconcile_pending_delegations(db)
                     pruned = await prune_worker_heartbeats(db) if prune_due else 0
-                    pending_notifications = dict(db.info.pop("_pending_run_notifications", {}))
-                if pending_notifications:
-                    async with AsyncSessionLocal() as db:
-                        db.info["_pending_run_notifications"] = pending_notifications
-                        await drain_run_notifications(db, redis_enabled=app_settings.run.redis_enabled)
+                    pending_notifications, pending_wakeups = pop_post_commit_signals(db)
+                await flush_post_commit_signals(
+                    AsyncSessionLocal,
+                    pending_notifications,
+                    pending_wakeups,
+                    redis_enabled=app_settings.run.redis_enabled,
+                )
                 if prune_due:
                     last_prune_at = time.monotonic()
                 if recovered:

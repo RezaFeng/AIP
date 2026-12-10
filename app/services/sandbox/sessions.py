@@ -82,10 +82,7 @@ class ManagedSandboxHandle:
 
 def resolve_sandbox_scope(run: AgentRun) -> SandboxScope:
     if run.session_id:
-        if (
-            run.parent_run_id is not None
-            and getattr(run, "workspace_mode", AgentWorkspaceMode.SHARED.value) == AgentWorkspaceMode.ISOLATED.value
-        ):
+        if run.parent_run_id is not None and run.workspace_mode == AgentWorkspaceMode.ISOLATED.value:
             return SandboxScope(
                 scope_key=_safe_scope_token(f"u{run.owner_id}:session:{run.session_id}:sub:{run.thread_id}"),
                 owner_id=run.owner_id,
@@ -261,8 +258,7 @@ class SandboxSessionManager:
                 has_concurrent_siblings = True
             else:
                 is_isolated_sub = (
-                    run.parent_run_id is not None
-                    and getattr(run, "workspace_mode", AgentWorkspaceMode.SHARED.value) == AgentWorkspaceMode.ISOLATED.value
+                    run.parent_run_id is not None and run.workspace_mode == AgentWorkspaceMode.ISOLATED.value
                 )
                 sibling_filter = (
                     (AgentRun.thread_id == run.thread_id,)
