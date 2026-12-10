@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """验证私有文件上传校验、隔离下载、同会话生成产物复用与误读反馈。"""
 
-import app.services.artifacts.message_attachments as message_attachments
+import app.services.artifacts.codecs as artifact_codecs
+import app.services.artifacts.context as message_attachments
 import app.services.artifacts.store as artifact_store
 import app.services.sandbox.sessions as sandbox_sessions_module
 import app.services.tools.builtin.session_files as session_files
@@ -26,7 +27,8 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from uuid import uuid4
 from zipfile import ZipFile
-from app.api.v1 import artifacts as artifact_api
+from app.api.v2 import artifacts as artifact_api
+from app.api.v2 import runs as run_api
 from app.core.config import get_config
 from app.core.enums.common import UserRole
 from app.core.enums.model import ModelCapability, ProviderKind
@@ -40,17 +42,23 @@ from app.models.agent import AgentConfig
 from app.models.artifact import Artifact, ArtifactSource
 from app.models.auth import Admin
 from app.models.base import Base, shanghai_now
-from app.models.provider import ModelCatalog, ProviderConnection
+from app.models.provider import ModelCatalog, ModelEndpoint, ProviderConnection
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunEvent, AgentRunMessage, RunArtifactRead
 from app.models.session import AgentSession
-from app.services.artifacts.message_attachments import load_message_artifacts
-from app.services.artifacts.sources import load_read_source_artifact_ids
-from app.services.artifacts.store import ArtifactValidationError, prune_artifacts, publish_generated_artifact, save_upload
+from app.services.artifacts.codecs import ArtifactValidationError
+from app.services.artifacts.context import load_message_artifacts, load_read_source_artifact_ids
+from app.services.artifacts.store import prune_artifacts, stage_generated_artifact
 from app.services.harness.engine import execute_text_run
 from app.services.runs.events import replay_events
 from app.services.runs.lifecycle import claim_run, complete_run, create_run, get_owned_messages
 from app.services.tools.assembly import make_worker_tool_resolver
-from tests.support.artifacts import StaticCodeSandbox, build_docx_bytes, build_pdf_bytes, build_xlsx_bytes
+from tests.support.artifacts import (
+    StaticCodeSandbox,
+    build_docx_bytes,
+    build_pdf_bytes,
+    build_xlsx_bytes,
+    save_test_upload as save_upload,
+)
 
 
 # ── test_artifacts ──
@@ -83,7 +91,7 @@ async def exercise_artifacts(database: Path, root: Path, monkeypatch: pytest.Mon
         async with sessions() as db:
             yield db
 
-    monkeypatch.setattr(artifact_api, "artifact_root", lambda *_args, **_kwargs: root)
+    monkeypatch.setattr(artifact_store, "artifact_root", lambda *_args, **_kwargs: root)
     root.mkdir(mode=0o700)
     app.dependency_overrides[get_db_session] = test_session
     try:
@@ -92,15 +100,15 @@ async def exercise_artifacts(database: Path, root: Path, monkeypatch: pytest.Mon
             async def login(username: str) -> dict[str, str]:
                 """返回指定用户的 Bearer 请求头。"""
                 response = await client.post(
-                    "/api/v1/auth/login",
+                    "/api/v2/auth/tokens",
                     json={
                         "identifier": username,
                         "password": "StrongPassword123",
                     },
                 )
-                assert response.status_code == 200, response.text
+                assert response.status_code == 201, response.text
                 return {
-                    "Authorization": f"Bearer {response.json()['data']['access_token']}",
+                    "Authorization": f"Bearer {response.json()['access_token']}",
                 }
 
             alice = await login("file-alice")
@@ -110,10 +118,10 @@ async def exercise_artifacts(database: Path, root: Path, monkeypatch: pytest.Mon
                 ("files", ("report.docx", office_bytes("docx"), "application/octet-stream")),
                 ("files", ("table.xlsx", office_bytes("xlsx"), "application/octet-stream")),
             ]
-            assert (await client.post("/api/v1/artifacts/uploads", files=payload)).status_code == 401
-            created = await client.post("/api/v1/artifacts/uploads", headers=alice, files=payload)
+            assert (await client.post("/api/v2/artifacts", files=payload)).status_code == 401
+            created = await client.post("/api/v2/artifacts", headers=alice, files=payload)
             assert created.status_code == 201, created.text
-            artifacts = created.json()["data"]
+            artifacts = created.json()
             assert len(artifacts) == 3 and all("storage_key" not in item and "owner_id" not in item for item in artifacts)
             with monkeypatch.context() as patcher:
                 config = get_config()
@@ -123,7 +131,7 @@ async def exercise_artifacts(database: Path, root: Path, monkeypatch: pytest.Mon
                 patcher.setattr(config, "ARTIFACT_OWNER_MAX_FILES", 3)
                 patcher.setattr(config, "ARTIFACT_OWNER_MAX_BYTES", 1024 * 1024)
                 quota_rejected = await client.post(
-                    "/api/v1/artifacts/uploads",
+                    "/api/v2/artifacts",
                     headers=alice,
                     files={
                         "files": ("over-quota.txt", b"new file", "text/plain"),
@@ -135,21 +143,21 @@ async def exercise_artifacts(database: Path, root: Path, monkeypatch: pytest.Mon
                     assert {path.name for path in root.iterdir()} == {item.storage_key for item in stored}
             for item, (_, (_, content, _)) in zip(artifacts, payload, strict=True):
                 artifact_id = item["id"]
-                assert (await client.get(f"/api/v1/artifacts/{artifact_id}", headers=bob)).status_code == 404
-                assert (await client.get(f"/api/v1/artifacts/{artifact_id}/download", headers=bob)).status_code == 404
-                assert (await client.get(f"/api/v1/artifacts/{artifact_id}", headers=alice)).status_code == 200
-                downloaded = await client.get(f"/api/v1/artifacts/{artifact_id}/download", headers=alice)
+                assert (await client.get(f"/api/v2/artifacts/{artifact_id}", headers=bob)).status_code == 404
+                assert (await client.get(f"/api/v2/artifacts/{artifact_id}/content", headers=bob)).status_code == 404
+                assert (await client.get(f"/api/v2/artifacts/{artifact_id}", headers=alice)).status_code == 200
+                downloaded = await client.get(f"/api/v2/artifacts/{artifact_id}/content", headers=alice)
                 assert downloaded.status_code == 200 and downloaded.content == content
                 assert downloaded.headers["x-content-type-options"] == "nosniff"
             invalid = await client.post(
-                "/api/v1/artifacts/uploads",
+                "/api/v2/artifacts",
                 headers=alice,
                 files=[("files", ("valid.txt", b"safe", "text/plain")), ("files", ("fake.pdf", b"not a pdf", "application/pdf"))],
             )
             assert invalid.status_code == 400
             with monkeypatch.context() as patcher:
                 attempted = []
-                original_delete = artifact_api.delete_blob
+                original_delete = artifact_store.delete_blob
 
                 async def flaky_delete(storage_root: Path, key: str, **kwargs) -> None:
                     """模拟首个文件清理失败，后续文件仍可继续清理。"""
@@ -158,9 +166,9 @@ async def exercise_artifacts(database: Path, root: Path, monkeypatch: pytest.Mon
                         raise OSError("object store unavailable")
                     await original_delete(storage_root, key, **kwargs)
 
-                patcher.setattr(artifact_api, "delete_blob", flaky_delete)
+                patcher.setattr(artifact_store, "delete_blob", flaky_delete)
                 rolled_back = await client.post(
-                    "/api/v1/artifacts/uploads",
+                    "/api/v2/artifacts",
                     headers=alice,
                     files=[
                         ("files", ("first.txt", b"first", "text/plain")),
@@ -174,7 +182,7 @@ async def exercise_artifacts(database: Path, root: Path, monkeypatch: pytest.Mon
                     stored = (await db.scalars(select(Artifact))).all()
                     assert {path.name for path in root.iterdir()} == {item.storage_key for item in stored}
             disguised = await client.post(
-                "/api/v1/artifacts/uploads",
+                "/api/v2/artifacts",
                 headers=alice,
                 files={
                     "files": ("fake.docx", office_bytes("xlsx"), "application/octet-stream"),
@@ -182,7 +190,7 @@ async def exercise_artifacts(database: Path, root: Path, monkeypatch: pytest.Mon
             )
             assert disguised.status_code == 400
             binary_text = await client.post(
-                "/api/v1/artifacts/uploads",
+                "/api/v2/artifacts",
                 headers=alice,
                 files={
                     "files": ("binary.txt", b"text\x00binary", "text/plain"),
@@ -190,7 +198,7 @@ async def exercise_artifacts(database: Path, root: Path, monkeypatch: pytest.Mon
             )
             assert binary_text.status_code == 400
             truncated_pdf = await client.post(
-                "/api/v1/artifacts/uploads",
+                "/api/v2/artifacts",
                 headers=alice,
                 files={
                     "files": ("truncated.pdf", b"%PDF-1.7\nmissing trailer", "application/pdf"),
@@ -203,7 +211,7 @@ async def exercise_artifacts(database: Path, root: Path, monkeypatch: pytest.Mon
                 archive.writestr("word/document.xml", "<root/>")
                 archive.writestr("word/document.xml", "<root/>")
             duplicated = await client.post(
-                "/api/v1/artifacts/uploads",
+                "/api/v2/artifacts",
                 headers=alice,
                 files={
                     "files": ("duplicate.docx", duplicate_office.getvalue(), "application/octet-stream"),
@@ -211,13 +219,13 @@ async def exercise_artifacts(database: Path, root: Path, monkeypatch: pytest.Mon
             )
             assert duplicated.status_code == 400
             too_many = await client.post(
-                "/api/v1/artifacts/uploads",
+                "/api/v2/artifacts",
                 headers=alice,
                 files=[("files", (f"{index}.txt", b"ok", "text/plain")) for index in range(6)],
             )
             assert too_many.status_code == 400
             oversized = await client.post(
-                "/api/v1/artifacts/uploads",
+                "/api/v2/artifacts",
                 headers=alice,
                 files={
                     "files": ("large.txt", b"a" * (20 * 1024 * 1024 + 1), "text/plain"),
@@ -225,7 +233,7 @@ async def exercise_artifacts(database: Path, root: Path, monkeypatch: pytest.Mon
             )
             assert oversized.status_code in {400, 413}
             rejected_early = await client.post(
-                "/api/v1/artifacts/uploads",
+                "/api/v2/artifacts",
                 headers={
                     **alice,
                     "Content-Length": str(102 * 1024 * 1024),
@@ -234,9 +242,9 @@ async def exercise_artifacts(database: Path, root: Path, monkeypatch: pytest.Mon
             )
             assert rejected_early.status_code == 413
             first_id = artifacts[0]["id"]
-            assert (await client.delete(f"/api/v1/artifacts/{first_id}", headers=bob)).status_code == 404
-            assert (await client.delete(f"/api/v1/artifacts/{first_id}", headers=alice)).status_code == 200
-            assert (await client.get(f"/api/v1/artifacts/{first_id}/download", headers=alice)).status_code == 404
+            assert (await client.post(f"/api/v2/artifacts/{first_id}/delete", headers=bob)).status_code == 404
+            assert (await client.post(f"/api/v2/artifacts/{first_id}/delete", headers=alice)).status_code == 204
+            assert (await client.get(f"/api/v2/artifacts/{first_id}/content", headers=alice)).status_code == 404
             async with sessions() as db:
                 rows = (await db.scalars(select(Artifact))).all()
                 assert len(rows) == 3
@@ -245,48 +253,27 @@ async def exercise_artifacts(database: Path, root: Path, monkeypatch: pytest.Mon
             async with sessions.begin() as db:
                 run = await create_run(db, 1, input_text="制作汇总")
                 claimed = await claim_run(db, run.id)
-                await complete_run(db, run.id, claimed.lease_token, checkpoint_id="complete", final_text="汇总完成")
-            generated = await publish_generated_artifact(sessions, run.id, "summary-v1", "summary.txt", b"summary", root, source_artifact_id=artifacts[1]["id"])
-            repeated = await publish_generated_artifact(sessions, run.id, "summary-v1", "summary.txt", b"summary", root, source_artifact_id=artifacts[1]["id"])
+            generated = await stage_generated_artifact(sessions, run.id, 1, claimed.lease_token, "summary.txt", b"summary", root)
+            repeated = await stage_generated_artifact(sessions, run.id, 1, claimed.lease_token, "summary.txt", b"summary", root)
             assert repeated.id == generated.id and generated.source == "generated"
-            assert generated.source_artifact_id == artifacts[1]["id"]
             with pytest.raises(ArtifactValidationError):
-                await publish_generated_artifact(sessions, run.id, "summary-v1", "summary.txt", b"changed", root, source_artifact_id=artifacts[1]["id"])
-            with pytest.raises(ArtifactValidationError):
-                await publish_generated_artifact(
-                    sessions,
-                    run.id,
-                    "other",
-                    "other.txt",
-                    b"content",
-                    root,
-                    source_artifact_id="00000000-0000-4000-8000-000000000000",
-                )
+                await stage_generated_artifact(sessions, run.id, 1, claimed.lease_token, "summary.txt", b"changed", root)
+            async with sessions.begin() as db:
+                await complete_run(db, run.id, claimed.lease_token, checkpoint_id="complete", final_text="汇总完成")
             async with sessions() as db:
                 events = await replay_events(db, run.id, 1)
                 assert [(event.event_type, event.artifact_id) for event in events if event.artifact_id] == [("artifact_published", generated.id)]
-            listed = await client.get(
-                "/api/v1/artifacts",
-                headers=alice,
-                params={
-                    "run_id": run.id,
-                },
-            )
-            assert listed.status_code == 200 and [item["id"] for item in listed.json()["data"]] == [generated.id]
-            assert (
-                await client.get(
-                    "/api/v1/artifacts",
-                    headers=bob,
-                    params={
-                        "run_id": run.id,
-                    },
-                )
-            ).status_code == 404
+            listed = await client.get(f"/api/v2/runs/{run.id}/artifacts", headers=alice)
+            assert listed.status_code == 200 and [item["id"] for item in listed.json()] == [generated.id]
+            assert (await client.get(f"/api/v2/runs/{run.id}/artifacts", headers=bob)).status_code == 404
+
+            paged = await client.get("/api/v2/artifacts", headers=alice, params={"run_id": run.id})
+            assert paged.status_code == 200 and [item["id"] for item in paged.json()["items"]] == [generated.id]
 
             async with sessions.begin() as db:
                 stored = await db.get(Artifact, generated.id)
                 stored.expires_at = shanghai_now(naive=True) - timedelta(seconds=1)
-            assert (await client.get(f"/api/v1/artifacts/{generated.id}/download", headers=alice)).status_code == 404
+            assert (await client.get(f"/api/v2/artifacts/{generated.id}/content", headers=alice)).status_code == 404
             orphan = root / ("a" * 32)
             orphan.write_bytes(b"orphan")
             os.utime(orphan, (time.time() - 7200, time.time() - 7200))
@@ -295,15 +282,7 @@ async def exercise_artifacts(database: Path, root: Path, monkeypatch: pytest.Mon
             expired_count, orphan_count = await prune_artifacts(sessions, root)
             assert expired_count == 1 and orphan_count == 1
             assert not orphan.exists() and fresh.exists() and not (root / generated.storage_key).exists()
-            assert (
-                await client.get(
-                    "/api/v1/artifacts",
-                    headers=alice,
-                    params={
-                        "run_id": run.id,
-                    },
-                )
-            ).json()["data"] == []
+            assert (await client.get(f"/api/v2/runs/{run.id}/artifacts", headers=alice)).json() == []
     finally:
         app.dependency_overrides.clear()
         await engine.dispose()
@@ -469,13 +448,14 @@ def test_publication_cleanup_failure_preserves_validation_error(tmp_path: Path, 
                 db.add(Admin(id=1, username="publication-owner", password="not-used", role="user", status=1, is_deleted=0))
                 run = await create_run(db, 1, input_text="publish")
                 claimed = await claim_run(db, run.id)
-                await complete_run(db, run.id, claimed.lease_token, final_text="answer")
 
             attempts = []
 
-            async def fake_store(_root: Path, key: str, _path: Path, **_kwargs) -> None:
+            async def fake_commit(_root: Path, temp_path: Path, key: str, **_kwargs) -> Path:
                 """模拟成功写入远端对象以触发后续事务失败路径。"""
                 attempts.append(("store", key))
+                temp_path.unlink(missing_ok=True)
+                return _root / key
 
             async def failed_delete(_root: Path, key: str, **_kwargs) -> None:
                 """模拟删除对象故障，验证清理继续执行并保留原始异常。"""
@@ -483,11 +463,20 @@ def test_publication_cleanup_failure_preserves_validation_error(tmp_path: Path, 
                 raise OSError("object store unavailable")
 
             monkeypatch.setattr(artifact_store, "using_s3", lambda *_args, **_kwargs: True)
-            monkeypatch.setattr(artifact_store, "store_blob", fake_store)
+            monkeypatch.setattr(artifact_store, "commit_temp_blob", fake_commit)
             monkeypatch.setattr(artifact_store, "delete_blob", failed_delete)
-            invalid_settings = ArtifactStorageSettings(require_malware_scan=False, retention_days=0)
-            with pytest.raises(ArtifactValidationError, match="保留天数"):
-                await publish_generated_artifact(sessions, run.id, "answer", "answer.txt", b"answer", root, settings=invalid_settings)
+            invalid_settings = ArtifactStorageSettings(require_malware_scan=False, owner_max_files=0)
+            with pytest.raises(ArtifactValidationError, match="配额"):
+                await stage_generated_artifact(
+                    sessions,
+                    run.id,
+                    1,
+                    claimed.lease_token,
+                    "answer.txt",
+                    b"answer",
+                    root,
+                    settings=invalid_settings,
+                )
             assert [kind for kind, _ in attempts] == ["store", "delete"]
             assert attempts[0][1] == attempts[1][1]
             assert not list(root.iterdir())
@@ -534,7 +523,7 @@ async def exercise_stream_limit() -> None:
     scope = {
         "type": "http",
         "method": "POST",
-        "path": "/api/v1/artifacts/uploads",
+        "path": "/api/v2/artifacts",
         "headers": [],
     }
     await middleware(scope, receive, send)
@@ -557,9 +546,10 @@ def test_malware_scan_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         path = tmp_path / "scan.txt"
         path.write_bytes(b"safe")
         scan_settings = ArtifactStorageSettings(require_malware_scan=True)
-        monkeypatch.setattr(artifact_store.shutil, "which", lambda name: None)
+        monkeypatch.setattr(artifact_codecs, "_scan_with_clamd_sync", lambda _p: None)
+        monkeypatch.setattr(artifact_codecs.shutil, "which", lambda name: None)
         with pytest.raises(ArtifactValidationError, match="扫描器不可用"):
-            await artifact_store.scan_file(path, settings=scan_settings)
+            await artifact_codecs.scan_file(path, settings=scan_settings)
 
         class FakeProcess:
             async def wait(self) -> int:
@@ -570,10 +560,10 @@ def test_malware_scan_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPat
             """模拟文件扫描阶段的失败以验证上传回滚。"""
             return FakeProcess()
 
-        monkeypatch.setattr(artifact_store.shutil, "which", lambda name: "/usr/bin/clamscan")
-        monkeypatch.setattr(artifact_store.asyncio, "create_subprocess_exec", fake_scan)
+        monkeypatch.setattr(artifact_codecs.shutil, "which", lambda name: "/usr/bin/clamscan")
+        monkeypatch.setattr(artifact_codecs.asyncio, "create_subprocess_exec", fake_scan)
         with pytest.raises(ArtifactValidationError, match="恶意内容"):
-            await artifact_store.scan_file(path, settings=scan_settings)
+            await artifact_codecs.scan_file(path, settings=scan_settings)
 
     asyncio.run(exercise())
 
@@ -628,11 +618,21 @@ def test_generated_artifacts_are_read_on_demand_with_session_scope(tmp_path: Pat
                 db.add(
                     ModelCatalog(
                         id=1,
-                        provider_id=1,
-                        external_id="reuse-model",
                         display_name="Reuse model",
                         verified_capabilities=["text", "tools"],
                         creator_id=1,
+                        status=1,
+                        is_deleted=0,
+                    ),
+                )
+                db.add(
+                    ModelEndpoint(
+                        model_id=1,
+                        provider_id=1,
+                        external_id="reuse-model",
+                        weight=100,
+                        priority=0,
+                        enabled=True,
                         status=1,
                         is_deleted=0,
                     ),
@@ -803,8 +803,8 @@ def test_generated_artifacts_are_read_on_demand_with_session_scope(tmp_path: Pat
                 rendered = await load_message_artifacts(db, 1, [messages[-1]])
                 assert rendered[messages[-1].id][0]["read_source_artifact_ids"] == source_ids
                 actor = await db.get(Admin, 1)
-                detail = json.loads((await artifact_api.read_artifact(generated["artifact_id"], actor=actor, db=db)).body)["data"]
-                listed = json.loads((await artifact_api.list_run_artifacts(current.id, actor=actor, db=db)).body)["data"]
+                detail = (await artifact_api.get_artifact_route(generated["artifact_id"], actor=actor, db=db)).model_dump(mode="json")
+                listed = [item.model_dump(mode="json") for item in await run_api.list_run_artifacts_route(current.id, actor=actor, db=db)]
                 assert detail["read_source_artifact_ids"] == source_ids
                 assert listed[0]["read_source_artifact_ids"] == source_ids
         finally:
@@ -857,7 +857,7 @@ def test_uploaded_attachment_wrong_reader_can_recover(tmp_path: Path, monkeypatc
                         id=1,
                         name="test",
                         name_key="test",
-                        kind=ProviderKind.OLLAMA,
+                        kind=ProviderKind.OPENAI_COMPATIBLE,
                         base_url="http://localhost:11434/v1",
                         creator_id=1,
                         status=1,
@@ -867,11 +867,21 @@ def test_uploaded_attachment_wrong_reader_can_recover(tmp_path: Path, monkeypatc
                 db.add(
                     ModelCatalog(
                         id=1,
-                        provider_id=1,
-                        external_id="test",
                         display_name="Test",
                         verified_capabilities=[ModelCapability.TEXT, ModelCapability.TOOLS],
                         creator_id=1,
+                        status=1,
+                        is_deleted=0,
+                    ),
+                )
+                db.add(
+                    ModelEndpoint(
+                        model_id=1,
+                        provider_id=1,
+                        external_id="test",
+                        weight=100,
+                        priority=0,
+                        enabled=True,
                         status=1,
                         is_deleted=0,
                     ),

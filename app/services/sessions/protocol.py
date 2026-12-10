@@ -33,7 +33,7 @@ from app.schemas.agent_session import (
     SubagentRunSummaryOut,
 )
 from app.schemas.run import RunOut
-from app.services.artifacts.message_attachments import load_message_artifacts, load_message_attachments
+from app.services.artifacts.context import load_message_artifacts, load_message_attachments
 from app.services.providers.availability import load_primary_endpoints_batch
 from app.services.runs.interrupts import resolve_interrupt
 from app.services.runs.lifecycle import (

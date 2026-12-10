@@ -17,7 +17,7 @@ from sqlalchemy import inspect, select, text
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from uuid import uuid4
-from app.api.v1 import artifacts as artifact_api
+from app.services.artifacts import store as artifact_store
 from app.core.config import get_config
 from app.core.password import hash_password
 from app.db.session import check_mapped_schema, get_db_session
@@ -60,8 +60,8 @@ def test_startup_rejects_missing_artifact_column(tmp_path) -> None:
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
-                await connection.execute(text("ALTER TABLE yp_artifact DROP COLUMN source_artifact_id"))
-                with pytest.raises(RuntimeError, match="yp_artifact.source_artifact_id"):
+                await connection.execute(text("ALTER TABLE yp_artifact DROP COLUMN tool_result"))
+                with pytest.raises(RuntimeError, match="yp_artifact.tool_result"):
                     await connection.run_sync(check_mapped_schema)
         finally:
             await engine.dispose()
@@ -336,7 +336,7 @@ async def _exercise_isolated_migrations(
             artifact_root = private_root / "artifacts"
             artifact_root.mkdir(mode=0o700)
             with monkeypatch.context() as patcher:
-                patcher.setattr(artifact_api, "artifact_root", lambda: artifact_root)
+                patcher.setattr(artifact_store, "artifact_root", lambda *_args, **_kwargs: artifact_root)
                 app.dependency_overrides[get_db_session] = test_session
                 try:
                     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
@@ -949,6 +949,64 @@ def test_agent_revisions_migration_111_roundtrip(tmp_path: Path) -> None:
 
         agent_cols = {row[1] for row in connection.execute("PRAGMA table_info(yp_agent_config)")}
         assert not (expected_new_cols & agent_cols)
+
+    migrate("upgrade", "head")
+    migrate("check")
+
+    async def verify_head_schema() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{database}")
+        try:
+            async with engine.connect() as connection:
+                await connection.run_sync(check_mapped_schema)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(verify_head_schema())
+
+
+def test_artifacts_migration_113_roundtrip(tmp_path: Path) -> None:
+    """113 迁移补齐产物复合索引与独立配额锁表、去重读取审计、清理废弃 source_artifact_id 并支持可逆降级。"""
+    database = tmp_path / "artifacts-113.db"
+    env = os.environ.copy()
+    env.update({"DB_BACKEND": "sqlite", "SQLITE_DATABASE": str(database)})
+
+    def migrate(*args: str) -> None:
+        subprocess.run([sys.executable, "-m", "alembic", *args], cwd=REPO_ROOT, env=env, check=True, capture_output=True, text=True)
+
+    migrate("upgrade", "112")
+    with sqlite3.connect(database) as conn:
+        conn.execute(
+            "INSERT INTO yp_run_artifact_read (run_id, owner_id, source_artifact_id, create_time, update_time, create_timestamp, update_timestamp, is_deleted, status) "
+            "VALUES ('r1', 1, 'a1', '2026-12-10 00:00:00', '2026-12-10 00:00:00', 1, 1, 0, 1)"
+        )
+        conn.execute(
+            "INSERT INTO yp_run_artifact_read (run_id, owner_id, source_artifact_id, create_time, update_time, create_timestamp, update_timestamp, is_deleted, status) "
+            "VALUES ('r1', 1, 'a1', '2026-12-10 00:00:01', '2026-12-10 00:00:01', 2, 2, 0, 1)"
+        )
+        conn.commit()
+
+    migrate("upgrade", "113")
+    with sqlite3.connect(database) as conn:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "yp_artifact_owner_lock" in tables
+        art_cols = {row[1] for row in conn.execute("PRAGMA table_info(yp_artifact)")}
+        assert "source_artifact_id" not in art_cols
+        art_indexes = {row[1] for row in conn.execute("PRAGMA index_list(yp_artifact)")}
+        assert {
+            "ix_yp_artifact_state_expires",
+            "ix_yp_artifact_owner_quota",
+            "ix_yp_artifact_owner_sha256",
+            "ix_yp_artifact_owner_filename",
+        } <= art_indexes
+        read_count = conn.execute("SELECT COUNT(*) FROM yp_run_artifact_read WHERE run_id='r1' AND source_artifact_id='a1'").fetchone()[0]
+        assert read_count == 1
+
+    migrate("downgrade", "112")
+    with sqlite3.connect(database) as conn:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "yp_artifact_owner_lock" not in tables
+        art_cols = {row[1] for row in conn.execute("PRAGMA table_info(yp_artifact)")}
+        assert "source_artifact_id" in art_cols
 
     migrate("upgrade", "head")
     migrate("check")

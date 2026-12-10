@@ -10,14 +10,13 @@ from uuid import NAMESPACE_URL, uuid5
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums.artifact import ArtifactState
 from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunCallFailure, RunCallKind, RunEventType
 from app.core.enums.tool import SessionApprovalMode, SessionApprovalScope, ToolEffect, ToolInvocationState
 from app.core.settings import RunRuntimeSettings
-from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunEvent, RunInterrupt
 from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
+from app.services.artifacts.store import resolve_owned_artifact_names
 from app.services.auth.identity import audit
 from app.services.runs.events import append_tool_event
 from app.services.runs.interrupts import register_interrupt_handler
@@ -434,21 +433,14 @@ class ToolApprovalInterruptHandler:
             except ValueError:
                 continue
             data["allowed_scopes"].append(scope)
+        resource_ids = [action.get("resource_id") for action in actions if action.get("resource_id") is not None]
+        names_by_id = await resolve_owned_artifact_names(db, owner_id, resource_ids) if resource_ids else {}
         enriched_actions: list[dict] = []
         for action in actions:
             item = dict(action)
             resource_id = item.get("resource_id")
-            if resource_id is not None:
-                artifact = await db.get(Artifact, resource_id)
-                if (
-                    artifact is not None
-                    and artifact.owner_id == owner_id
-                    and artifact.state == ArtifactState.READY
-                    and artifact.status == 1
-                    and artifact.is_deleted == 0
-                    and (artifact.expires_at is None or artifact.expires_at > shanghai_now(naive=True))
-                ):
-                    item["resource_name"] = artifact.filename
+            if resource_id is not None and resource_id in names_by_id:
+                item["resource_name"] = names_by_id[resource_id]
             enriched_actions.append(item)
         data["payload"] = {"actions": enriched_actions}
         return data

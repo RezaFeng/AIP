@@ -275,20 +275,44 @@ class StaticCodeSandbox:
 
 
 class MemoryS3:
-    """只实现私有文件流程使用的内存 S3 兼容桩。"""
+    """实现私有文件流程（含命名空间隔离、HeadObject ETag 与 Range 区间读）的内存 S3 兼容桩。"""
 
     def __init__(self) -> None:
         self.objects: dict[str, bytes] = {}
         self.encryption: list[str] = []
         self.list_calls: list[dict] = []
+        self.head_calls: list[str] = []
+        self.get_calls: list[str] = []
+
+    def _etag(self, data: bytes) -> str:
+        import hashlib
+
+        return f'"{hashlib.md5(data).hexdigest()}"'
 
     def upload_file(self, path: str, bucket: str, key: str, *, ExtraArgs: dict) -> None:
-        assert bucket == "private-test" and key.startswith("y-point/artifacts/") and len(key) == 50
+        assert bucket == "private-test" and key.startswith("y-point/artifacts/")
         self.encryption.append(ExtraArgs["ServerSideEncryption"])
         self.objects[key] = Path(path).read_bytes()
 
-    def get_object(self, *, Bucket: str, Key: str) -> dict:
+    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ServerSideEncryption: str = "AES256") -> dict:
+        assert Bucket == "private-test" and Key.startswith("y-point/artifacts/")
+        self.objects[Key] = bytes(Body)
+        return {"ETag": self._etag(self.objects[Key])}
+
+    def head_object(self, *, Bucket: str, Key: str) -> dict:
         assert Bucket == "private-test"
+        self.head_calls.append(Key)
+        if Key not in self.objects:
+            raise ClientError(
+                {"Error": {"Code": "NoSuchKey", "Message": "missing"}},
+                "HeadObject",
+            )
+        data = self.objects[Key]
+        return {"ContentLength": len(data), "ETag": self._etag(data)}
+
+    def get_object(self, *, Bucket: str, Key: str, Range: str | None = None) -> dict:
+        assert Bucket == "private-test"
+        self.get_calls.append(Key)
         if Key not in self.objects:
             raise ClientError(
                 {
@@ -299,8 +323,17 @@ class MemoryS3:
                 },
                 "GetObject",
             )
+        data = self.objects[Key]
+        if Range and Range.startswith("bytes="):
+            start_s, end_s = Range[6:].split("-", 1)
+            start = int(start_s)
+            end = int(end_s) if end_s else len(data) - 1
+            sliced = data[start : end + 1]
+            return {"Body": BytesIO(sliced), "ContentLength": len(sliced), "ETag": self._etag(data)}
         return {
-            "Body": BytesIO(self.objects[Key]),
+            "Body": BytesIO(data),
+            "ContentLength": len(data),
+            "ETag": self._etag(data),
         }
 
     def delete_object(self, *, Bucket: str, Key: str) -> None:
@@ -309,7 +342,7 @@ class MemoryS3:
 
     def list_objects_v2(self, *, Bucket: str, Prefix: str, MaxKeys: int, ContinuationToken: str | None = None) -> dict:
         assert Bucket == "private-test"
-        assert Prefix == "y-point/artifacts/"
+        assert Prefix.startswith("y-point/artifacts/")
         self.list_calls.append(
             {
                 "Prefix": Prefix,
@@ -332,3 +365,84 @@ class MemoryS3:
             "IsTruncated": start + MaxKeys < len(keys),
             "NextContinuationToken": page[-1] if start + MaxKeys < len(keys) else None,
         }
+
+
+async def save_test_upload(upload_or_data, owner_id: int, root: Path, *, filename: str | None = None, **kwargs):
+    """测试辅助上传：兼容 UploadFile 或裸字节，委托给 UploadPayload + save_upload_payload。"""
+    from app.services.artifacts.store import UploadPayload, save_upload_payload
+
+    if isinstance(upload_or_data, (bytes, bytearray)):
+        raw = bytes(upload_or_data)
+        name = filename or "upload.txt"
+    else:
+        raw = await upload_or_data.read()
+        await upload_or_data.close()
+        name = filename if filename is not None else (upload_or_data.filename or "")
+
+    async def _chunks():
+        if raw:
+            yield raw
+
+    return await save_upload_payload(UploadPayload(filename=name, chunks=_chunks(), content_length=len(raw)), owner_id, root, **kwargs)
+
+
+async def seed_ready_generated_artifact(
+    sessions,
+    run_id: str,
+    publication_key: str,
+    filename: str,
+    content: bytes,
+    root: Path,
+    *,
+    settings=None,
+):
+    """测试辅助：为已完成 Run 写入一条 READY 生成产物与物理正文。"""
+    import hashlib
+    from uuid import uuid4
+
+    from app.core.enums.artifact import ArtifactOrigin, ArtifactState
+    from app.core.enums.run import RunEventType, RunState
+    from app.models.artifact import Artifact
+    from app.models.base import shanghai_now
+    from app.models.run import AgentRun, AgentRunEvent
+    from app.services.artifacts.blob import write_bytes_blob
+    from app.services.artifacts.codecs import GENERATED_MEDIA_TYPES
+    from app.services.runs.lifecycle import allocate_event_sequences
+
+    key = uuid4().hex
+    await write_bytes_blob(root, key, content, settings=settings)
+    suffix = Path(filename).suffix.lower()
+    media_type = GENERATED_MEDIA_TYPES.get(suffix, "text/plain")
+    async with sessions.begin() as db:
+        run = await db.get(AgentRun, run_id)
+        assert run is not None
+        artifact = Artifact(
+            id=str(uuid4()),
+            owner_id=run.owner_id,
+            run_id=run_id,
+            publication_key=publication_key,
+            filename=filename,
+            media_type=media_type,
+            byte_size=len(content),
+            sha256=hashlib.sha256(content).hexdigest(),
+            storage_key=key,
+            source=ArtifactOrigin.GENERATED,
+            state=ArtifactState.READY,
+            expires_at=shanghai_now(naive=True) + timedelta(days=30),
+            is_deleted=0,
+            status=1,
+        )
+        db.add(artifact)
+        await db.flush()
+        seq = await allocate_event_sequences(db, run_id, 1)
+        db.add(
+            AgentRunEvent(
+                run_id=run_id,
+                sequence=seq,
+                protocol_version=1,
+                event_type=RunEventType.ARTIFACT_PUBLISHED,
+                state=RunState.COMPLETED,
+                artifact_id=artifact.id,
+            )
+        )
+    return artifact

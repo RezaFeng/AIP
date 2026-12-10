@@ -32,6 +32,7 @@ from app.services.agents.revisions import (
     create_revision_record,
 )
 from app.services.agents.spec import normalize_delegation_card
+from app.services.artifacts.context import register_cleanup_scope_resolver
 from app.services.auth.identity import audit
 from app.services.mcp.bindings import (
     agent_mcp_connections,
@@ -637,3 +638,19 @@ async def delete_agent_config(
     audit(db, "agent.deleted", actor_id=actor_id, target_id=agent_id)
     await db.commit()
     invalidate_agent_access_cache(agent_id)
+
+
+class _AgentCleanupScopeResolver:
+    async def exists(self, db: AsyncSession, owner_id: int, scope_value: object) -> bool:
+        if type(scope_value) is not int:
+            return False
+        found = await db.scalar(select(AgentConfig.id).where(AgentConfig.id == scope_value, AgentConfig.owner_id == owner_id))
+        return found is not None
+
+    async def lock_sessions(self, db: AsyncSession, owner_id: int, session_ids: Sequence[str]) -> list[str]:
+        del db, owner_id
+        return list(session_ids)
+
+
+def register_agent_plugins() -> None:
+    register_cleanup_scope_resolver("agent", _AgentCleanupScopeResolver())

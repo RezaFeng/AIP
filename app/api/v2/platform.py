@@ -17,7 +17,7 @@ from app.schemas.auth import AuditEventPageOut
 from app.schemas.run import PlatformRunPage, WorkerStatusOut
 from app.schemas.runtime_limits import RuntimeLimitsOut
 from app.services.agents.service import get_default_agent_summary, update_default_agent_config
-from app.services.artifacts.attachment_text import context_max_bytes
+from app.services.artifacts.codecs import context_max_bytes
 from app.services.artifacts.store import MAX_FILES, upload_max_bytes
 from app.services.auth.identity import list_audit_events
 from app.services.runs.queries import list_platform_runs

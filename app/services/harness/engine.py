@@ -32,7 +32,7 @@ from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, AgentRunMessage, ModelCallRecord, RunInterrupt
 from app.schemas.task_list import prepare_inherited_task_list
 from app.services.agents.access import can_access_run_agent
-from app.services.artifacts.message_attachments import (
+from app.services.artifacts.context import (
     AttachmentContextUnavailable,
     load_model_attachment_context,
     load_model_image_context,

@@ -24,7 +24,6 @@ class ArtifactOut(BaseModel):
     source: ArtifactOrigin = Field(description="文件来源", examples=["upload"])
     state: ArtifactState = Field(description="文件状态", examples=["ready"])
     run_id: str | None = Field(default=None, description="关联的运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
-    source_artifact_id: str | None = Field(default=None, description="生成产物的来源文件 ID", examples=[None])
     context_artifact_ids: list[str] = Field(
         default_factory=list,
         description="本轮提供给模型的参考文件 ID",

@@ -157,6 +157,7 @@ class AgentMessageAttachment(CustomBaseModel):
     __table_args__ = (
         UniqueConstraint("message_id", "artifact_id", name="uq_yp_agent_message_attachment_message_artifact"),
         UniqueConstraint("message_id", "position", name="uq_yp_agent_message_attachment_message_position"),
+        Index("ix_yp_agent_message_attachment_artifact_id", "artifact_id"),
         {
             "comment": "会话用户消息的上传文件引用",
         },
@@ -229,6 +230,8 @@ class RunInterrupt(CustomBaseModel):
 class RunArtifactRead(CustomBaseModel):
     __table_name__ = "run_artifact_read"
     __table_args__ = (
+        UniqueConstraint("run_id", "source_artifact_id", name="uq_yp_run_artifact_read_run_source"),
+        Index("ix_yp_run_artifact_read_source_artifact_id", "source_artifact_id"),
         {
             "comment": "运行已读取的旧生成产物",
         },

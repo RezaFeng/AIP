@@ -48,7 +48,8 @@ if __name__ == "__main__" and not {"-h", "--help"}.intersection(sys.argv[1:]):
 from app.db.session import AsyncSessionLocal, close_db
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
 from app.services.agents.prompt_history import claim_and_execute_next_evaluation
-from app.services.artifacts.store import artifact_root, prune_artifacts
+from app.services.agents.service import register_agent_plugins
+from app.services.artifacts.store import artifact_root, prune_artifacts, register_artifact_plugins
 from app.models.run import AgentRun
 from app.services.worker.dispatcher import DatabaseRunQueue, RunQueue, dispatch_next_run, dispatch_run
 from app.services.tools.registry import ToolResolver
@@ -71,15 +72,19 @@ from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
 from app.services.skills.tool_source import register_skill_tool_sources
 from app.services.tools.approval import register_tool_approval_interrupt_handler
 
+from app.services.sandbox.resources import prune_tool_resources
+from app.services.sandbox.sessions import SandboxSessionManager, hibernate_expired_sandboxes, register_sandbox_plugins
+
 register_builtin_tool_sources()
+register_agent_plugins()
+register_artifact_plugins()
+register_sandbox_plugins()
 register_session_plugins()
 register_delegation_plugins()
 register_skill_tool_sources()
 register_mcp_tool_source()
 register_ag_ui_delivery_hook()
 register_tool_approval_interrupt_handler()
-from app.services.sandbox.resources import prune_tool_resources
-from app.services.sandbox.sessions import SandboxSessionManager, hibernate_expired_sandboxes
 
 HEARTBEAT_PRUNE_INTERVAL_SECONDS = 3600
 

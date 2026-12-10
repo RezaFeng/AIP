@@ -18,9 +18,15 @@ from app.core.settings import AppSettings
 from app.models.base import shanghai_now
 from app.models.run import AgentRun
 from app.models.tool import SandboxLease
-from app.services.artifacts.private_blob_store import delete_blob, read_blob, write_bytes_blob
-from app.services.artifacts.session_scope import resolve_sandbox_input_artifacts
-from app.services.artifacts.store import artifact_root
+from app.services.artifacts.access import resolve_sandbox_input_artifacts
+from app.services.artifacts.blob import (
+    SANDBOX_BLOB_NAMESPACE,
+    artifact_root,
+    delete_blob,
+    read_blob,
+    register_blob_gc_provider,
+    write_bytes_blob,
+)
 from app.services.sandbox.bwrap import LocalBwrapBackend
 from app.services.sandbox.contract import MAX_WORKSPACE_BYTES, SandboxBackend, SandboxInstance
 from app.services.sandbox.opensandbox import OpenSandboxBackend
@@ -182,7 +188,13 @@ class SandboxSessionManager:
                 if snapshot_key:
                     root = artifact_root(active_settings.artifact)
                     try:
-                        archive = await read_blob(root, snapshot_key, max_bytes=MAX_WORKSPACE_BYTES, settings=active_settings.artifact)
+                        archive = await read_blob(
+                            root,
+                            snapshot_key,
+                            max_bytes=MAX_WORKSPACE_BYTES,
+                            namespace=SANDBOX_BLOB_NAMESPACE,
+                            settings=active_settings.artifact,
+                        )
                         if snapshot_sha and hashlib.sha256(archive).hexdigest() != snapshot_sha:
                             raise ValueError("休眠工作区快照完整性校验失败")
                         await instance.import_workspace_tar(archive)
@@ -489,7 +501,13 @@ async def hibernate_expired_sandboxes(
                             new_snapshot_key = uuid4().hex
                             new_snapshot_sha = hashlib.sha256(archive).hexdigest()
                             new_snapshot_bytes = len(archive)
-                            await write_bytes_blob(root, new_snapshot_key, archive, settings=settings.artifact)
+                            await write_bytes_blob(
+                                root,
+                                new_snapshot_key,
+                                archive,
+                                namespace=SANDBOX_BLOB_NAMESPACE,
+                                settings=settings.artifact,
+                            )
                     except Exception as exc:
                         logger.warning("休眠导出工作区快照失败 scope={} err={}", lease.scope_key, type(exc).__name__)
                 with suppress(Exception):
@@ -501,7 +519,12 @@ async def hibernate_expired_sandboxes(
             if row is None or row.state != SandboxLeaseState.ACTIVE:
                 if new_snapshot_key:
                     with suppress(Exception):
-                        await delete_blob(root, new_snapshot_key, settings=settings.artifact)
+                        await delete_blob(
+                            root,
+                            new_snapshot_key,
+                            namespace=SANDBOX_BLOB_NAMESPACE,
+                            settings=settings.artifact,
+                        )
                 continue
             row.state = target_state
             row.sandbox_id = None
@@ -514,7 +537,12 @@ async def hibernate_expired_sandboxes(
                 row.snapshot_bytes = new_snapshot_bytes
         if new_snapshot_key and old_snapshot_key and old_snapshot_key != new_snapshot_key:
             with suppress(Exception):
-                await delete_blob(root, old_snapshot_key, settings=settings.artifact)
+                await delete_blob(
+                    root,
+                    old_snapshot_key,
+                    namespace=SANDBOX_BLOB_NAMESPACE,
+                    settings=settings.artifact,
+                )
         counts["hibernated" if target_state == SandboxLeaseState.HIBERNATED else "destroyed"] += 1
     return counts
 
@@ -563,8 +591,29 @@ async def destroy_scope_sandbox(
                     await inst.destroy()
         if snapshot_key:
             with suppress(Exception):
-                await delete_blob(artifact_root(active_settings.artifact), snapshot_key, settings=active_settings.artifact)
+                await delete_blob(
+                    artifact_root(active_settings.artifact),
+                    snapshot_key,
+                    namespace=SANDBOX_BLOB_NAMESPACE,
+                    settings=active_settings.artifact,
+                )
     finally:
         if owns_backend:
             with suppress(Exception):
                 await active_backend.aclose()
+
+
+async def _referenced_sandbox_snapshot_keys(db: AsyncSession, keys: list[str]) -> set[str]:
+    if not keys:
+        return set()
+    return set(
+        (
+            await db.scalars(
+                select(SandboxLease.snapshot_storage_key).where(SandboxLease.snapshot_storage_key.in_(keys))
+            )
+        ).all()
+    )
+
+
+def register_sandbox_plugins() -> None:
+    register_blob_gc_provider(SANDBOX_BLOB_NAMESPACE, _referenced_sandbox_snapshot_keys)

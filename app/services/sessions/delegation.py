@@ -5,6 +5,7 @@ from datetime import datetime
 from decimal import Decimal
 from hashlib import sha256
 import json
+from typing import Any
 
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, StructuredTool, ToolException
@@ -15,21 +16,21 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.agent import AgentDelegationMode, AgentWorkspaceMode
-from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability, ModelThinkingMode
 from app.core.enums.run import InterruptKind, InterruptState, RunCallKind, RunState
 from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolEffect
 from app.core.settings import RunRuntimeSettings
 from app.models.agent import AgentConfig
-from app.models.artifact import Artifact
 from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage, RunInterrupt
 from app.services.agents.access import accessible_agent_filter, can_access_run_agent, can_invoke_agent
 from app.services.agents.spec import normalize_delegation_card, render_agent_prompt
-from app.services.artifacts.message_attachments import save_run_attachments, uploaded_artifacts
+from app.services.artifacts.codecs import ArtifactError
+from app.services.artifacts.context import save_run_attachments, uploaded_artifacts
+from app.services.artifacts.store import list_ready_deliverables_by_runs
 from app.services.harness.context import estimate_text_tokens
 from app.services.mcp.bindings import list_authorized_agent_mcp_summaries
 from app.services.providers.availability import (
@@ -396,7 +397,7 @@ async def _create_specialist_child_run(
     text: str,
     request_key: str,
     display_name: str,
-    artifacts: list[Artifact],
+    artifacts: list[Any],
     context_ids: set[str],
     extra_skill_ids: list[int],
     run_settings: RunRuntimeSettings | None = None,
@@ -487,7 +488,7 @@ async def _create_adhoc_subagent_run(
     text: str,
     request_key: str,
     enable_code_execution: bool,
-    artifacts: list[Artifact],
+    artifacts: list[Any],
     context_ids: set[str],
     run_settings: RunRuntimeSettings | None = None,
 ) -> AgentRun:
@@ -636,8 +637,9 @@ def make_delegation_tool(
                 context_ids = {item.artifact_id for item in attachments if item.included_in_context}
                 try:
                     loaded_artifacts = await uploaded_artifacts(db, actor.id, artifact_ids) if artifact_ids else []
-                except CustomException as exc:
-                    raise ToolException(str(exc.detail)) from None
+                except (CustomException, ArtifactError) as exc:
+                    detail = exc.detail if isinstance(exc, CustomException) else str(exc)
+                    raise ToolException(str(detail)) from None
 
                 for idx, item in enumerate(tasks):
                     child_input = _format_child_input(item, user_message)
@@ -1020,19 +1022,7 @@ async def _resolve_ready_delegation(db: AsyncSession, parent_run_id: str, now: d
             row.id: row.name
             for row in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(agent_ids)))).all()
         }
-    artifact_rows = (
-        await db.execute(
-            select(Artifact.run_id, Artifact.id, Artifact.filename).where(
-                Artifact.run_id.in_(child_ids),
-                Artifact.source == ArtifactOrigin.GENERATED,
-                Artifact.state == ArtifactState.READY,
-                Artifact.is_deleted == 0,
-            )
-        )
-    ).all()
-    artifacts_by_run: dict[str, list[dict]] = {}
-    for row in artifact_rows:
-        artifacts_by_run.setdefault(row.run_id, []).append({"artifact_id": row.id, "filename": row.filename})
+    artifacts_by_run = await list_ready_deliverables_by_runs(db, child_ids)
 
     per_child_budget = max(800, DELEGATION_RESULT_TOKEN_BUDGET // max(1, len(child_ids)))
     results: list[dict] = []

@@ -71,6 +71,7 @@ def test_run_core_and_worker_boundaries() -> None:
             "app.models.session",
             "app.models.mcp",
             "app.models.skill",
+            "app.models.artifact",
             "langchain_core",
             "langgraph",
         ),
@@ -677,12 +678,55 @@ def test_sessions_stays_pure_and_encapsulated() -> None:
             continue
         if len(parts) >= 4 and parts[1] == "services" and parts[2] == "sessions":
             continue
-        if rel.as_posix() == "app/services/artifacts/cleanup.py":
-            continue
         for lineno, module_name in _imported_modules(path):
             if module_name == "app.models.session" or module_name.startswith("app.models.session."):
                 model_violations.append(f"{rel}:{lineno} -> {module_name}")
-    assert not model_violations, "app.models.session 仅允许在 app/services/sessions/（及开发清理）内部访问:\n" + "\n".join(model_violations)
+    assert not model_violations, "app.models.session 仅允许在 app/services/sessions/ 内部访问:\n" + "\n".join(model_violations)
+
+
+def test_artifacts_stays_pure_and_encapsulated() -> None:
+    artifacts_dir = APP_ROOT / "services" / "artifacts"
+    subdirs = [p.name for p in artifacts_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
+    assert not subdirs, f"app/services/artifacts/ 禁止子目录: {subdirs}"
+    _assert_empty_init(artifacts_dir / "__init__.py")
+    files = {p.name for p in artifacts_dir.glob("*.py")}
+    expected = {"__init__.py", "blob.py", "codecs.py", "derived.py", "access.py", "store.py", "context.py"}
+    assert files == expected, f"app/services/artifacts/ 仅允许 6 个平铺领域模块: {files ^ expected}"
+
+    for pure_leaf in ("blob.py", "codecs.py"):
+        leaf_path = artifacts_dir / pure_leaf
+        leaf_forbidden = ("sqlalchemy", "app.models", "app.services")
+        leaf_hits = [
+            f"app/services/artifacts/{pure_leaf}:{lineno} -> {mod}"
+            for lineno, mod in _imported_modules(leaf_path)
+            if any(mod == prefix or mod.startswith(f"{prefix}.") for prefix in leaf_forbidden)
+        ]
+        assert not leaf_hits, f"app/services/artifacts/{pure_leaf} 必须保持零数据库与零跨服务依赖:\n" + "\n".join(leaf_hits)
+
+    derived_path = artifacts_dir / "derived.py"
+    derived_hits = [
+        f"app/services/artifacts/derived.py:{lineno} -> {mod}"
+        for lineno, mod in _imported_modules(derived_path)
+        if mod == "sqlalchemy"
+        or mod.startswith("sqlalchemy.")
+        or mod == "app.models"
+        or mod.startswith("app.models.")
+        or (mod.startswith("app.services.") and mod not in ("app.services.artifacts.blob", "app.services.artifacts.codecs"))
+    ]
+    assert not derived_hits, "app/services/artifacts/derived.py 仅允许依赖 blob/codecs 且禁止依赖数据库:\n" + "\n".join(derived_hits)
+
+    model_violations: list[str] = []
+    for path in sorted(APP_ROOT.rglob("*.py")):
+        rel = path.relative_to(APP_ROOT.parent)
+        parts = rel.parts
+        if len(parts) >= 3 and parts[1] == "models":
+            continue
+        if len(parts) >= 4 and parts[1] == "services" and parts[2] == "artifacts":
+            continue
+        for lineno, module_name in _imported_modules(path):
+            if module_name == "app.models.artifact" or module_name.startswith("app.models.artifact."):
+                model_violations.append(f"{rel}:{lineno} -> {module_name}")
+    assert not model_violations, "app.models.artifact 仅允许在 app/services/artifacts/ 与 app/models/ 内部访问:\n" + "\n".join(model_violations)
 
 
 def test_agents_stays_pure_and_encapsulated() -> None:

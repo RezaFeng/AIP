@@ -14,20 +14,24 @@ from uuid import uuid4
 from weakref import WeakValueDictionary
 import zipfile
 
-from botocore.exceptions import BotoCoreError, ClientError
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.enums.common import Visibility
 from app.core.settings import ArtifactStorageSettings
-from app.models.artifact import Artifact
 from app.models.skill import Skill, SkillVersion
 from app.schemas.skill import SkillUpdateIn
-from app.services.artifacts.private_blob_store import delete_blob, read_blob, store_blob, using_s3
-from app.services.artifacts.store import ArtifactValidationError, artifact_root, enforce_owner_quota, scan_file, validate_file
+from app.services.artifacts.codecs import ArtifactValidationError, scan_file, validate_file
+from app.services.artifacts.store import (
+    StagedPackageArtifact,
+    cleanup_revoked_blobs,
+    cleanup_staged_package_artifact,
+    read_immutable_package_bytes,
+    revoke_immutable_package_artifacts,
+    stage_immutable_package_artifact,
+)
 from app.services.auth.identity import audit
 from app.services.skills.package import (
     MAX_PACKAGE_BYTES,
@@ -308,63 +312,23 @@ async def _store_canonical_bundle(
     canonical_zip: bytes,
     *,
     artifact_settings: ArtifactStorageSettings | None = None,
-) -> tuple[Artifact, Path]:
+) -> StagedPackageArtifact:
     """将规范化不可变单根 ZIP 作为单一私有资源落盘/上传，并返回待提交实体。"""
-    active = artifact_settings if artifact_settings is not None else ArtifactStorageSettings()
-    with db.no_autoflush:
-        await enforce_owner_quota(db, owner_id, add_count=1, add_bytes=len(canonical_zip), settings=active)
-
-    root = artifact_root(active)
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    key = uuid4().hex
-    target = root / key
-    digest = hashlib.sha256(canonical_zip).hexdigest()
-    artifact = Artifact(
-        id=str(uuid4()),
-        owner_id=owner_id,
-        filename=f"{skill_name}.zip",
-        media_type="application/zip",
-        byte_size=len(canonical_zip),
-        sha256=digest,
-        storage_key=key,
-        source=ArtifactOrigin.SKILL_RESOURCE,
-        state=ArtifactState.READY,
-        expires_at=None,
-        status=1,
-        is_deleted=0,
+    return await stage_immutable_package_artifact(
+        db,
+        owner_id,
+        f"{skill_name}.zip",
+        canonical_zip,
+        settings=artifact_settings,
     )
-    with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
-        stream.write(canonical_zip)
-    try:
-        if using_s3(active):
-            await store_blob(root, key, target, settings=active)
-            target.unlink(missing_ok=True)
-    except BaseException:
-        target.unlink(missing_ok=True)
-        try:
-            await delete_blob(root, key, settings=active)
-        except Exception:
-            pass
-        raise
-    return artifact, target
 
 
 async def _cleanup_bundle_blob(
-    artifact: Artifact | None,
-    target: Path | None,
+    staged: StagedPackageArtifact | None,
     *,
     artifact_settings: ArtifactStorageSettings | None = None,
 ) -> None:
-    if target is not None:
-        try:
-            target.unlink(missing_ok=True)
-        except OSError:
-            pass
-    if artifact is not None:
-        try:
-            await delete_blob(artifact_root(artifact_settings), artifact.storage_key, settings=artifact_settings)
-        except Exception:
-            pass
+    await cleanup_staged_package_artifact(staged, settings=artifact_settings)
 
 
 async def import_skill_zip(
@@ -387,10 +351,9 @@ async def import_skill_zip(
     if existing_id is not None:
         raise CustomException(status_code=409, custom_code=10005, detail="已存在同名 Skill，如需更新请上传新版本")
 
-    artifact: Artifact | None = None
-    target: Path | None = None
+    staged: StagedPackageArtifact | None = None
     try:
-        artifact, target = await _store_canonical_bundle(
+        staged = await _store_canonical_bundle(
             db,
             owner_id,
             parsed.frontmatter.name,
@@ -408,16 +371,16 @@ async def import_skill_zip(
             status=1,
             is_deleted=0,
         )
-        db.add(artifact)
+        db.add(staged.artifact)
         db.add(skill)
         await db.flush()
-        version = _build_skill_version(skill.id, 1, artifact.id, parsed, final_manifest)
+        version = _build_skill_version(skill.id, 1, staged.artifact.id, parsed, final_manifest)
         db.add(version)
         audit(db, "skill.published", actor_id=owner_id, target_id=skill.id)
         await db.commit()
     except BaseException as exc:
         await db.rollback()
-        await _cleanup_bundle_blob(artifact, target, artifact_settings=artifact_settings)
+        await _cleanup_bundle_blob(staged, artifact_settings=artifact_settings)
         if isinstance(exc, ArtifactValidationError):
             raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
         if isinstance(exc, IntegrityError):
@@ -439,8 +402,7 @@ async def publish_skill_version(
     """上传新 ZIP 为已有 Skill 原子发布不可变新版本 v(N+1)。"""
     parsed, final_manifest = await _parse_and_validate_zip(raw_zip, artifact_settings=artifact_settings)
 
-    artifact: Artifact | None = None
-    target: Path | None = None
+    staged: StagedPackageArtifact | None = None
     try:
         skill = await get_owned_skill(db, skill_id, owner_id, lock=True)
         if parsed.frontmatter.name != skill.name:
@@ -455,15 +417,15 @@ async def publish_skill_version(
         latest_num = await db.scalar(select(func.max(SkillVersion.version)).where(SkillVersion.skill_id == skill.id)) or 0
         next_version = int(latest_num) + 1
 
-        artifact, target = await _store_canonical_bundle(
+        staged = await _store_canonical_bundle(
             db,
             owner_id,
             skill.name,
             parsed.canonical_zip,
             artifact_settings=artifact_settings,
         )
-        db.add(artifact)
-        version = _build_skill_version(skill.id, next_version, artifact.id, parsed, final_manifest)
+        db.add(staged.artifact)
+        version = _build_skill_version(skill.id, next_version, staged.artifact.id, parsed, final_manifest)
         db.add(version)
         skill.description = parsed.frontmatter.description
         skill.current_version = next_version
@@ -472,7 +434,7 @@ async def publish_skill_version(
         await db.commit()
     except BaseException as exc:
         await db.rollback()
-        await _cleanup_bundle_blob(artifact, target, artifact_settings=artifact_settings)
+        await _cleanup_bundle_blob(staged, artifact_settings=artifact_settings)
         if isinstance(exc, ArtifactValidationError):
             raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
         if isinstance(exc, IntegrityError):
@@ -539,28 +501,7 @@ async def delete_owned_skill(
     artifact_ids = list(
         (await db.scalars(select(SkillVersion.package_artifact_id).where(SkillVersion.skill_id == item.id))).all()
     )
-    storage_keys: list[str] = []
-    if artifact_ids:
-        storage_keys = list(
-            (
-                await db.scalars(
-                    select(Artifact.storage_key).where(
-                        Artifact.id.in_(artifact_ids),
-                        Artifact.owner_id == actor_id,
-                        Artifact.source == ArtifactOrigin.SKILL_RESOURCE,
-                    )
-                )
-            ).all()
-        )
-        await db.execute(
-            update(Artifact)
-            .where(
-                Artifact.id.in_(artifact_ids),
-                Artifact.owner_id == actor_id,
-                Artifact.source == ArtifactOrigin.SKILL_RESOURCE,
-            )
-            .values(state=ArtifactState.DELETED, is_deleted=1)
-        )
+    storage_keys = await revoke_immutable_package_artifacts(db, artifact_ids, actor_id)
     item.is_deleted = 1
     item.enabled = False
     item.version = (item.version or 1) + 1
@@ -568,13 +509,7 @@ async def delete_owned_skill(
     audit(db, "skill.deleted", actor_id=actor_id, target_id=item.id)
     await db.commit()
 
-    if storage_keys:
-        root = artifact_root(artifact_settings)
-        for key in storage_keys:
-            try:
-                await delete_blob(root, key, settings=artifact_settings)
-            except Exception:
-                pass
+    await cleanup_revoked_blobs(storage_keys, settings=artifact_settings)
 
 
 async def read_version_zip_bytes(
@@ -585,28 +520,13 @@ async def read_version_zip_bytes(
     artifact_settings: ArtifactStorageSettings | None = None,
 ) -> bytes:
     """读取并校验不可变版本的规范化单根 ZIP 原始字节。"""
-    item = await db.get(Artifact, version.package_artifact_id)
-    if (
-        item is None
-        or item.owner_id != owner_id
-        or item.source != ArtifactOrigin.SKILL_RESOURCE
-        or item.state != ArtifactState.READY
-        or item.is_deleted != 0
-        or item.status != 1
-    ):
-        raise ValueError("Skill 包资源不可用或已失效")
-    try:
-        data = await read_blob(
-            artifact_root(artifact_settings),
-            item.storage_key,
-            max_bytes=MAX_PACKAGE_BYTES,
-            settings=artifact_settings,
-        )
-    except (OSError, BotoCoreError, ClientError):
-        raise ValueError("Skill 包正文暂不可读，请稍后重试") from None
-    if len(data) != item.byte_size or hashlib.sha256(data).hexdigest() != item.sha256:
-        raise ValueError("Skill 包完整性校验失败")
-    return data
+    return await read_immutable_package_bytes(
+        db,
+        version.package_artifact_id,
+        owner_id,
+        max_bytes=MAX_PACKAGE_BYTES,
+        settings=artifact_settings,
+    )
 
 
 async def ensure_version_package_dir(

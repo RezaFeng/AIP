@@ -10,16 +10,14 @@ from pydantic import Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums.artifact import ArtifactState
 from app.core.enums.run import RunState
 from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind, ToolResultDelivery, ToolResultScope
 from app.core.settings import AppSettings
-from app.models.artifact import Artifact
-from app.models.base import shanghai_now
 from app.models.run import AgentRun
 from app.models.tool import RunTool
-from app.services.artifacts.private_blob_store import read_blob
-from app.services.artifacts.store import artifact_root, can_access_result_source, stage_generated_artifact
+from app.services.artifacts.access import can_access_result_source
+from app.services.artifacts.blob import artifact_root
+from app.services.artifacts.store import read_tool_result_page as _read_tool_result_page, stage_generated_artifact
 from app.services.tools.execution import extract_tool_runtime
 from app.services.tools.registry import ToolCatalogEntry, ToolContext, ToolSourceContext, ToolSpec
 
@@ -185,20 +183,6 @@ async def deliver_script_result(
     return result
 
 
-async def _readable_result(db: AsyncSession, item: Artifact | None, owner_id: int, run_id: str | None) -> bool:
-    return bool(
-        item is not None
-        and item.owner_id == owner_id
-        and item.tool_result is not None
-        and item.state == ArtifactState.READY
-        and item.status == 1
-        and item.is_deleted == 0
-        and (item.expires_at is None or item.expires_at > shanghai_now(naive=True))
-        and (run_id is None or item.run_id == run_id)
-        and await can_access_result_source(db, item.run_id, owner_id, item.tool_result)
-    )
-
-
 async def read_result_page(
     db: AsyncSession,
     artifact_id: str,
@@ -210,51 +194,18 @@ async def read_result_page(
     run_id=None,
     settings: AppSettings | None = None,
 ):
-    if type(offset) is not int or offset < 0:
-        raise ValueError("结果偏移无效")
-    if type(max_chars) is not int or not 1 <= max_chars <= 16000:
-        raise ValueError("单页字符数必须在 1 至 16000 之间")
-    item = await db.scalar(select(Artifact).where(Artifact.id == artifact_id, Artifact.owner_id == owner_id))
-    if not await _readable_result(db, item, owner_id, run_id):
-        raise ValueError("结果不存在、已过期或不属于当前运行")
-    digest = item.sha256
-    if expected_sha256 is not None and expected_sha256 != digest:
-        raise ValueError("结果摘要不匹配，请重新获取引用")
     active = settings or AppSettings()
-    max_bytes, _ = _result_limits(item.tool_result.get("tool_kind"), active)
-    try:
-        content = await read_blob(artifact_root(active.artifact), item.storage_key, max_bytes=max_bytes, settings=active.artifact)
-    except Exception:
-        raise ValueError("结果正文不可用或超过当前读取预算，请重新核实引用") from None
-    await db.refresh(item)
-    if not await _readable_result(db, item, owner_id, run_id):
-        raise ValueError("结果读取期间已过期或撤销")
-    if item.sha256 != digest or hashlib.sha256(content).hexdigest() != digest:
-        raise ValueError("结果文件不完整，请核实来源")
-    text = content.decode()
-    if offset > len(text):
-        raise ValueError("结果偏移超出范围")
-    fragment = text[offset : offset + max_chars]
-    end = offset + len(fragment)
-    is_json = item.media_type == "application/json"
-    return {
-        "artifact_id": item.id,
-        "sha256": digest,
-        "total_characters": len(text),
-        "saved_bytes": item.byte_size,
-        "offset": offset,
-        "end_offset": end,
-        "next_offset": end if end < len(text) else None,
-        "text_fragment": fragment,
-        "fragment_format": "json_text_fragment" if is_json else "plain_text_fragment",
-        "complete": end == len(text),
-        "source": item.tool_result,
-        "notice": (
-            "按 next_offset 连续拼接 text_fragment 至结尾后再解析完整 JSON。只读过部分时不能作全量结论。"
-            if is_json
-            else "按 next_offset 连续拼接 text_fragment 至结尾可读取完整文本输出。只读过部分时不能作全量结论。"
-        ),
-    }
+    return await _read_tool_result_page(
+        db,
+        artifact_id,
+        owner_id,
+        offset=offset,
+        max_chars=max_chars,
+        expected_sha256=expected_sha256,
+        run_id=run_id,
+        max_bytes_resolver=lambda kind: _result_limits(kind, active)[0],
+        settings=active.artifact,
+    )
 
 
 def result_reader_tool(context: ToolContext):

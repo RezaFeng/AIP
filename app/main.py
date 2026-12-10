@@ -18,10 +18,12 @@ from app.core.lifespan import lifespan, register_startup_hook
 from app.core.middleware import ArtifactUploadLimitMiddleware, MyMiddleware
 from app.db.session import AsyncSessionLocal
 from app.schemas.runtime_limits import HealthLiveOut
-from app.services.agents.service import ensure_system_default_agent
+from app.services.agents.service import ensure_system_default_agent, register_agent_plugins
+from app.services.artifacts.store import register_artifact_plugins
 from app.services.mcp.tool_source import register_mcp_tool_source
 from app.services.providers.gateway import register_provider_lifecycle
 from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
+from app.services.sandbox.sessions import register_sandbox_plugins
 from app.services.sessions.delegation import register_delegation_plugins, set_max_parallel_subagents
 from app.services.sessions.service import register_session_plugins
 from app.services.skills.tool_source import register_skill_tool_sources
@@ -32,6 +34,9 @@ project_config = get_config()
 set_max_parallel_subagents(project_config.MAX_PARALLEL_SUBAGENTS)
 
 register_builtin_tool_sources()
+register_agent_plugins()
+register_artifact_plugins()
+register_sandbox_plugins()
 register_session_plugins()
 register_delegation_plugins()
 register_skill_tool_sources()

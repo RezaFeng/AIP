@@ -3280,12 +3280,6 @@ export interface components {
              */
             run_id?: string | null;
             /**
-             * Source Artifact Id
-             * @description 生成产物的来源文件 ID
-             * @example null
-             */
-            source_artifact_id?: string | null;
-            /**
              * Context Artifact Ids
              * @description 本轮提供给模型的参考文件 ID
              * @example [
@@ -6890,6 +6884,13 @@ export interface components {
              */
             state: components["schemas"]["RunState"];
             /**
+             * Version
+             * @description 运行乐观锁版本号
+             * @default 0
+             * @example 1
+             */
+            version: number;
+            /**
              * Event Seq
              * @description 最新事件序号
              * @example 1
@@ -7293,6 +7294,13 @@ export interface components {
              * @example queued
              */
             state: components["schemas"]["RunState"];
+            /**
+             * Version
+             * @description 运行乐观锁版本号
+             * @default 0
+             * @example 1
+             */
+            version: number;
             /**
              * Event Seq
              * @description 最新事件序号

@@ -7,7 +7,6 @@ from uuid import uuid4
 from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.run import (
@@ -22,13 +21,13 @@ from app.core.enums.run import (
 )
 from app.core.enums.tool import BuiltinCapability, ToolInvocationState
 from app.core.settings import ArtifactStorageSettings, RunRuntimeSettings
-from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, AgentRunMessage, RunInterrupt
 from app.models.tool import ToolInvocation
 from app.schemas.task_list import reconcile_task_list_for_terminal_state
 from app.services.runs.hooks import (
     iter_run_claim_guards,
+    iter_run_completion_hooks,
     iter_run_state_listeners,
     validate_checkpoint_thread_owner,
     write_committed_checkpoint,
@@ -607,33 +606,8 @@ async def complete_run(
     if final_text is not None:
         db.add(AgentRunMessage(run_id=run_id, owner_id=run.owner_id, role=MessageRole.ASSISTANT, content=final_text))
         await db.flush()
-    pending = (
-        await db.scalars(
-            select(Artifact)
-            .where(Artifact.run_id == run_id, Artifact.source == ArtifactOrigin.GENERATED, Artifact.state == ArtifactState.PENDING)
-            .order_by(Artifact.create_time, Artifact.id),
-        )
-    ).all()
-    if pending:
-        retention_days = (artifact_settings or ArtifactStorageSettings()).retention_days
-        if retention_days < 1:
-            raise ValueError("文件保留天数必须大于零")
-        expires_at = shanghai_now(naive=True) + timedelta(days=retention_days)
-        start_seq = await allocate_event_sequences(db, run_id, len(pending))
-        for offset, artifact in enumerate(pending):
-            artifact.state = ArtifactState.READY
-            artifact.expires_at = expires_at
-            db.add(
-                AgentRunEvent(
-                    run_id=run_id,
-                    sequence=start_seq + offset,
-                    protocol_version=1,
-                    event_type=RunEventType.ARTIFACT_PUBLISHED,
-                    state=RunState.COMPLETED,
-                    artifact_id=artifact.id,
-                ),
-            )
-        await db.flush()
+    for hook in iter_run_completion_hooks():
+        await hook(db, completed, completed_at, artifact_settings=artifact_settings)
     if checkpoint_id:
         await write_committed_checkpoint(db, completed, checkpoint_id)
     await _append_delivery(db, completed, final_text)

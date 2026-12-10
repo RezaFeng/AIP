@@ -1,27 +1,29 @@
 # -*- coding: utf-8 -*-
 """验证私有 S3 兼容对象存储与本地迁移清理。"""
 
-import app.services.artifacts.private_blob_store as private_blob_store
-import app.services.artifacts.store as artifact_store
 import asyncio
 import hashlib
 import io
-import pytest
+from pathlib import Path
+from types import SimpleNamespace
+
 from botocore.exceptions import ClientError
 from fastapi import UploadFile
-from pathlib import Path
+import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from types import SimpleNamespace
-from app.api.v1 import artifacts as artifact_api
+
+from app.api.v2 import artifacts as artifact_api
+from app.cli.migrate_artifacts_to_s3 import migrate_local_artifacts_to_s3
 from app.core.config import get_config
 from app.core.settings import ArtifactStorageSettings
 from app.models.artifact import Artifact
 from app.models.auth import Admin
 from app.models.base import Base
-from app.services.artifacts.migration import migrate_local_artifacts_to_s3
-from app.services.artifacts.store import prune_artifacts, publish_generated_artifact, save_upload
+import app.services.artifacts.blob as private_blob_store
+import app.services.artifacts.codecs as artifact_codecs
+from app.services.artifacts.store import prune_artifacts
 from app.services.runs.lifecycle import claim_run, complete_run, create_run
-from tests.support.artifacts import MemoryS3
+from tests.support.artifacts import MemoryS3, save_test_upload as save_upload, seed_ready_generated_artifact as publish_generated_artifact
 
 
 def _s3_settings(root: Path, **overrides) -> ArtifactStorageSettings:
@@ -75,9 +77,17 @@ def test_s3_artifact_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
                 claimed = await claim_run(db, run.id)
                 await complete_run(db, run.id, claimed.lease_token, final_text="完成")
             async with sessions() as db:
-                response = await artifact_api.download_artifact(uploaded.id, actor=SimpleNamespace(id=1), db=db)
-                assert response.body == b"private input"
+                response = await artifact_api.download_artifact_route(
+                    uploaded.id,
+                    request=SimpleNamespace(headers={}),
+                    disposition="attachment",
+                    actor=SimpleNamespace(id=1),
+                    db=db,
+                )
+                body = b"".join([chunk async for chunk in response.body_iterator])
+                assert body == b"private input"
                 assert response.headers["x-content-type-options"] == "nosniff"
+                assert response.headers["etag"] == f'"{uploaded.sha256}"'
             generated = await publish_generated_artifact(sessions, run.id, "export", "export.txt", b"export", root, settings=s3_settings)
             assert fake.objects[f"y-point/artifacts/{generated.storage_key}"] == b"export"
             assert await private_blob_store.read_blob(root, generated.storage_key, max_bytes=6, settings=s3_settings) == b"export"
@@ -86,7 +96,7 @@ def test_s3_artifact_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
             assert fake.encryption == ["AES256", "AES256"]
             invalid_retention = _s3_settings(root, retention_days=0)
             before = dict(fake.objects)
-            with pytest.raises(artifact_store.ArtifactValidationError, match="保留天数"):
+            with pytest.raises(artifact_codecs.ArtifactValidationError, match="保留天数"):
                 await save_upload(UploadFile(file=io.BytesIO(b"invalid retention"), filename="bad.txt"), 1, root, settings=invalid_retention)
             assert fake.objects == before
             assert not list(root.iterdir())
@@ -96,7 +106,7 @@ def test_s3_artifact_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
             assert expired == 0 and orphaned == 1 and f"y-point/artifacts/{'a' * 32}" not in fake.objects
             assert "other-service/" + "b" * 32 in fake.objects
             async with sessions() as db:
-                await artifact_api.delete_artifact(uploaded.id, actor=SimpleNamespace(id=1), db=db)
+                await artifact_api.delete_artifact_route(uploaded.id, actor=SimpleNamespace(id=1), db=db)
             assert f"y-point/artifacts/{uploaded.storage_key}" not in fake.objects
             with monkeypatch.context() as patcher:
 
@@ -114,7 +124,7 @@ def test_s3_artifact_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 
                 patcher.setattr(fake, "delete_object", fail_delete)
                 async with sessions() as db:
-                    await artifact_api.delete_artifact(generated.id, actor=SimpleNamespace(id=1), db=db)
+                    await artifact_api.delete_artifact_route(generated.id, actor=SimpleNamespace(id=1), db=db)
                     assert (await db.get(Artifact, generated.id)).state == "deleted"
         finally:
             await engine.dispose()
@@ -207,7 +217,7 @@ def test_migrate_local_artifacts_is_verified_and_repeatable(tmp_path: Path, monk
                         ),
                     )
             (root / second).write_bytes(b"damaged")
-            with pytest.raises(artifact_store.ArtifactValidationError, match="本地文件摘要不一致"):
+            with pytest.raises(artifact_codecs.ArtifactValidationError, match="本地文件摘要不一致"):
                 await migrate_local_artifacts_to_s3(sessions, root, batch_size=1, settings=s3_settings)
             assert fake.objects == {
                 f"y-point/artifacts/{first}": b"file-1",
@@ -216,7 +226,7 @@ def test_migrate_local_artifacts_is_verified_and_repeatable(tmp_path: Path, monk
             assert await migrate_local_artifacts_to_s3(sessions, root, batch_size=1, settings=s3_settings) == (1, 1)
             assert await migrate_local_artifacts_to_s3(sessions, root, batch_size=1, settings=s3_settings) == (0, 2)
             fake.objects[f"y-point/artifacts/{first}"] = b"damaged"
-            with pytest.raises(artifact_store.ArtifactValidationError, match="远端文件摘要不一致"):
+            with pytest.raises(artifact_codecs.ArtifactValidationError, match="远端文件摘要不一致"):
                 await migrate_local_artifacts_to_s3(sessions, root, batch_size=1, settings=s3_settings)
             assert (root / first).read_bytes() == b"file-1"
         finally:

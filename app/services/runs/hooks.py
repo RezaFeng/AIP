@@ -5,6 +5,7 @@ from typing import Protocol
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import ColumnElement
 
+from app.core.settings import ArtifactStorageSettings
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, RunInterrupt
 
@@ -31,6 +32,17 @@ class RunAccessGuard(Protocol):
 
 class RunCompletionGuard(Protocol):
     async def __call__(self, db: AsyncSession, run: AgentRun) -> str | None: ...
+
+
+class RunCompletionHook(Protocol):
+    async def __call__(
+        self,
+        db: AsyncSession,
+        run: AgentRun,
+        completed_at: datetime,
+        *,
+        artifact_settings: ArtifactStorageSettings | None = None,
+    ) -> None: ...
 
 
 class RunContextUnavailableError(Exception):
@@ -89,6 +101,7 @@ _RUN_DISPATCH_FILTERS: dict[str, RunDispatchFilter] = {}
 _INTERRUPT_PERSISTED_LISTENERS: dict[str, InterruptPersistedListener] = {}
 _RUN_ACCESS_GUARDS: dict[str, RunAccessGuard] = {}
 _RUN_COMPLETION_GUARDS: dict[str, RunCompletionGuard] = {}
+_RUN_COMPLETION_HOOKS: dict[str, RunCompletionHook] = {}
 _RUN_CONTEXT_PROVIDERS: dict[str, RunContextProvider] = {}
 _CHECKPOINT_POINTER_STORES: dict[str, CheckpointPointerStore] = {}
 
@@ -155,6 +168,18 @@ def unregister_run_completion_guard(name: str) -> None:
 
 def iter_run_completion_guards() -> tuple[RunCompletionGuard, ...]:
     return tuple(_RUN_COMPLETION_GUARDS.values())
+
+
+def register_run_completion_hook(name: str, hook: RunCompletionHook) -> None:
+    _RUN_COMPLETION_HOOKS[name] = hook
+
+
+def unregister_run_completion_hook(name: str) -> None:
+    _RUN_COMPLETION_HOOKS.pop(name, None)
+
+
+def iter_run_completion_hooks() -> tuple[RunCompletionHook, ...]:
+    return tuple(_RUN_COMPLETION_HOOKS.values())
 
 
 def register_run_context_provider(name: str, provider: RunContextProvider) -> None:

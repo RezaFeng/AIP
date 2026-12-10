@@ -7,27 +7,26 @@ from typing import Annotated
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, ToolException, tool
 from pydantic import Field
-from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.enums.run import RunState
 from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolEffect, ToolFeedbackFailure
 from app.core.settings import AppSettings, ArtifactStorageSettings
-from app.models.artifact import Artifact, ArtifactSource
-from app.models.run import AgentRun, RunArtifactRead
-from app.services.artifacts.private_blob_store import delete_blob
-from app.services.artifacts.session_scope import (
+from app.models.run import AgentRun
+from app.services.artifacts.access import (
     find_readable_session_file,
     list_scoped_session_files,
-    read_extracted_artifact_text,
+    record_run_artifact_read,
 )
-from app.services.artifacts.store import (
-    ArtifactValidationError,
+from app.services.artifacts.blob import artifact_root, delete_blob
+from app.services.artifacts.codecs import (
     MAX_GENERATED_FILE_BYTES,
-    artifact_root,
-    stage_generated_artifact,
+    ArtifactNotFoundError,
+    ArtifactValidationError,
+    artifact_read_max_bytes,
 )
+from app.services.artifacts.derived import read_paginated_text
+from app.services.artifacts.store import stage_generated_artifact, withdraw_pending_artifact
 from app.services.sandbox.contract import validate_sandbox_relpath
 from app.services.tools.execution import extract_tool_runtime
 from app.services.tools.registry import (
@@ -134,9 +133,10 @@ def read_session_file_tool(context: ToolContext) -> BaseTool:
     ) -> str:
         if type(offset) is not int or offset < 0 or type(max_chars) is not int or not 1 <= max_chars <= 16000:
             raise ToolException("offset 须为非负整数且 max_chars 须在 1 至 16000 之间")
+        artifact_settings = context.settings.artifact if hasattr(context, "settings") else ArtifactStorageSettings()
         async with context.sessions() as db:
             run = await _resolve_active_run(db, context, runnable_config)
-            item = await find_readable_session_file(db, run, context.owner_id, artifact_id)
+            item = await find_readable_session_file(db, run, context.owner_id, artifact_id, settings=artifact_settings)
             if item is None:
                 raise ToolException(
                     json.dumps(
@@ -151,50 +151,47 @@ def read_session_file_tool(context: ToolContext) -> BaseTool:
                 )
             key, filename, media_type, origin = item.storage_key, item.filename, item.media_type, item.source
             byte_size, expected_hash = item.byte_size, item.sha256
-        artifact_settings = context.settings.artifact if hasattr(context, "settings") else ArtifactStorageSettings()
         try:
-            extracted = await read_extracted_artifact_text(
+            sliced = await read_paginated_text(
+                artifact_root(artifact_settings),
                 key,
                 expected_sha256=expected_hash,
                 expected_size=byte_size,
                 media_type=media_type,
-                root=artifact_root(artifact_settings),
+                offset=offset,
+                max_chars=max_chars,
+                max_bytes=max(artifact_read_max_bytes(artifact_settings), artifact_settings.attachment_context_max_bytes),
+                progressive=True,
                 settings=artifact_settings,
             )
+        except ValueError as exc:
+            if "偏移" in str(exc):
+                raise ToolException("offset 超出文件总字符长度，请先调用不大于总长度的偏移量") from None
+            raise ValueError("文件不可读取") from None
         except Exception:
             raise ValueError("文件不可读取") from None
-        if offset > len(extracted):
-            raise ToolException("offset 超出文件总字符长度，请先调用不大于总长度的偏移量")
-        chunk = extracted[offset : offset + max_chars]
-        end_offset = offset + len(chunk)
-        has_more = end_offset < len(extracted)
         async with context.sessions.begin() as db:
             run = await _resolve_active_run(db, context, runnable_config)
-            verified = await find_readable_session_file(db, run, context.owner_id, artifact_id)
+            verified = await find_readable_session_file(db, run, context.owner_id, artifact_id, settings=artifact_settings)
             if verified is None:
                 raise ValueError("文件不可读取")
-            already_recorded = await db.scalar(
-                select(RunArtifactRead.id)
-                .where(RunArtifactRead.run_id == run.id, RunArtifactRead.source_artifact_id == artifact_id)
-                .limit(1)
-            )
-            if already_recorded is None:
-                db.add(RunArtifactRead(run_id=run.id, owner_id=context.owner_id, source_artifact_id=artifact_id))
-        return json.dumps(
-            {
-                "artifact_id": artifact_id,
-                "filename": filename,
-                "media_type": media_type,
-                "origin": origin,
-                "total_chars": len(extracted),
-                "offset": offset,
-                "end_offset": end_offset,
-                "has_more": has_more,
-                "next_offset": end_offset if has_more else None,
-                "content": chunk,
-            },
-            ensure_ascii=False,
-        )
+            await record_run_artifact_read(db, run.id, context.owner_id, [artifact_id])
+        payload = {
+            "artifact_id": artifact_id,
+            "filename": filename,
+            "media_type": media_type,
+            "origin": origin,
+            "total_chars": sliced.total_chars,
+            "offset": sliced.offset,
+            "end_offset": sliced.end_offset,
+            "has_more": sliced.has_more,
+            "next_offset": sliced.next_offset,
+            "content": sliced.text_fragment,
+        }
+        if sliced.truncated and sliced.outline:
+            payload["truncated"] = True
+            payload["outline"] = sliced.outline
+        return json.dumps(payload, ensure_ascii=False)
 
     read_session_file.handle_tool_error = True
     return read_session_file
@@ -309,24 +306,10 @@ def delete_session_file_tool(context: ToolContext) -> BaseTool:
         filename = ""
         async with context.sessions.begin() as db:
             await _resolve_active_run(db, context, runnable_config)
-            item = await db.scalar(
-                select(Artifact).where(
-                    Artifact.id == clean_id,
-                    Artifact.run_id == context.run_id,
-                    Artifact.owner_id == context.owner_id,
-                    Artifact.source == ArtifactOrigin.GENERATED,
-                    Artifact.state == ArtifactState.PENDING,
-                    Artifact.tool_result.is_(None),
-                    Artifact.is_deleted == 0,
-                    Artifact.status == 1,
-                )
-            )
-            if item is None:
-                raise ToolException("未找到本轮可撤回的待发布交付文件（仅支持删除本轮 PENDING 状态生成产物）")
-            storage_key = item.storage_key
-            filename = item.filename
-            await db.execute(delete(ArtifactSource).where(ArtifactSource.target_artifact_id == item.id))
-            await db.delete(item)
+            try:
+                filename, storage_key = await withdraw_pending_artifact(db, context.run_id, context.owner_id, clean_id)
+            except ArtifactNotFoundError as exc:
+                raise ToolException(str(exc)) from None
         if storage_key:
             with suppress(OSError, ValueError):
                 await delete_blob(artifact_root(settings.artifact), storage_key, settings=settings.artifact)

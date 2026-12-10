@@ -17,7 +17,7 @@ from app.core.enums.run import RunCallKind
 from app.core.enums.skill import SkillActivityPhase
 from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ScriptLanguage, ToolEffect, ToolFeedbackFailure, ToolKind
 from app.models.run import AgentRun
-from app.services.artifacts.store import register_result_source_authorizer
+from app.services.artifacts.access import register_result_source_authorizer
 from app.services.sandbox.script_runner import ScriptInputRejected, run_script
 from app.services.sandbox.sessions import register_sandbox_skill_package_loader
 from app.services.skills.bindings import (

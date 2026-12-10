@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from contextlib import suppress
 from uuid import uuid4
 
@@ -13,7 +14,7 @@ from app.core.settings import AppSettings, ArtifactStorageSettings, RunRuntimeSe
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import shanghai_now
-from app.models.provider import ModelCatalog, ProviderConnection
+from app.models.provider import ModelCatalog
 from app.models.run import AgentRun, AgentRunMessage
 from app.models.session import AgentSession
 from app.models.tool import AgentTool
@@ -30,7 +31,8 @@ from app.schemas.agent_session import (
 )
 from app.services.agents.access import accessible_agent_filter, can_invoke_agent, can_read_agent_history
 from app.services.agents.service import ensure_system_default_agent
-from app.services.artifacts.message_attachments import check_context_files, uploaded_artifacts
+from app.services.artifacts.codecs import ArtifactConflictError, ArtifactError, ArtifactNotFoundError, ArtifactTooLargeError
+from app.services.artifacts.context import check_context_files, register_cleanup_scope_resolver, uploaded_artifacts
 from app.services.auth.identity import audit
 from app.services.harness.graph import fork_checkpoint_state
 from app.services.mcp.bindings import has_active_agent_mcp_bindings
@@ -128,9 +130,30 @@ class _SessionApprovalPolicyStore:
         return result.rowcount == 1
 
 
+class _SessionCleanupScopeResolver:
+    async def exists(self, db: AsyncSession, owner_id: int, scope_value: object) -> bool:
+        if not isinstance(scope_value, str):
+            return False
+        found = await db.scalar(select(AgentSession.id).where(AgentSession.id == scope_value, AgentSession.owner_id == owner_id))
+        return found is not None
+
+    async def lock_sessions(self, db: AsyncSession, owner_id: int, session_ids: Sequence[str]) -> list[str]:
+        if not session_ids:
+            return []
+        return list(
+            await db.scalars(
+                select(AgentSession.id)
+                .where(AgentSession.id.in_(session_ids), AgentSession.owner_id == owner_id)
+                .order_by(AgentSession.id)
+                .with_for_update()
+            )
+        )
+
+
 def register_session_plugins() -> None:
     register_checkpoint_pointer_store(SESSION_PLUGIN_NAME, _SessionCheckpointPointerStore())
     register_approval_policy_store(SESSION_PLUGIN_NAME, _SessionApprovalPolicyStore())
+    register_cleanup_scope_resolver("session", _SessionCleanupScopeResolver())
 
 
 def session_model_conflict(reason: SessionModelReason, detail: str, *, version: int | None = None) -> CustomException:
@@ -849,12 +872,26 @@ async def validate_session_attachments(
     """按当前会话生效模型校验本轮附件及模型上下文配额。"""
     session = await get_visible_session(db, session_id, owner_id)
     agent = await get_usable_agent(db, session.agent_id, owner_id)
-    model_id, _ = await effective_session_model(db, session, agent)
+    model_id = await effective_session_model(db, session, agent)
     model = await db.get(ModelCatalog, model_id) if model_id is not None else None
     if model is None:
         raise CustomException(status_code=409, custom_code=10005, detail="当前会话尚未配置可用模型")
-    artifacts = await uploaded_artifacts(db, owner_id, artifact_ids)
-    context_bytes = check_context_files(artifacts, set(context_artifact_ids), model, settings=artifact_settings)
+    try:
+        artifacts = await uploaded_artifacts(db, owner_id, artifact_ids)
+        context_bytes = await check_context_files(
+            artifacts,
+            set(context_artifact_ids),
+            supports_vision=ModelCapability.VISION in (model.verified_capabilities or []),
+            settings=artifact_settings,
+        )
+    except ArtifactNotFoundError as exc:
+        raise CustomException(status_code=404, custom_code=10002, detail=str(exc)) from None
+    except ArtifactConflictError as exc:
+        raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from None
+    except ArtifactTooLargeError as exc:
+        raise CustomException(status_code=413, custom_code=10005, detail=str(exc)) from None
+    except ArtifactError as exc:
+        raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
     return SessionAttachmentValidateOut(
         valid=True,
         artifact_count=len(artifacts),

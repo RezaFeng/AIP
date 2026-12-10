@@ -18,9 +18,15 @@ from app.schemas.run import RunOut
 from app.services.agents.access import can_invoke_agent
 from app.services.agents.service import ensure_system_default_agent
 from app.services.agents.spec import normalize_delegation_card, render_agent_prompt
-from app.services.artifacts.message_attachments import (
-    check_context_files,
+from app.services.artifacts.codecs import (
+    ArtifactConflictError,
+    ArtifactError,
+    ArtifactNotFoundError,
+    ArtifactTooLargeError,
     context_max_bytes,
+)
+from app.services.artifacts.context import (
+    check_context_files,
     save_run_attachments,
     uploaded_artifacts,
 )
@@ -93,8 +99,22 @@ async def check_session_attachments(
     context_ids = set(body.context_artifact_ids)
     model_id = await effective_session_model(db, session, agent, run_settings=run_settings)
     model = await validate_session_model(db, agent, model_id, run_settings=run_settings)
-    items = await uploaded_artifacts(db, owner_id, body.artifact_ids)
-    size = await check_context_files(items, context_ids, model, settings=artifact_settings)
+    try:
+        items = await uploaded_artifacts(db, owner_id, body.artifact_ids)
+        size = await check_context_files(
+            items,
+            context_ids,
+            supports_vision=ModelCapability.VISION in (model.verified_capabilities or []),
+            settings=artifact_settings,
+        )
+    except ArtifactNotFoundError as exc:
+        raise CustomException(status_code=404, custom_code=10002, detail=str(exc)) from None
+    except ArtifactConflictError as exc:
+        raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from None
+    except ArtifactTooLargeError as exc:
+        raise CustomException(status_code=413, custom_code=10005, detail=str(exc)) from None
+    except ArtifactError as exc:
+        raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
     return {
         "valid": True,
         "context_bytes": size,
@@ -215,9 +235,23 @@ async def create_session_run(
     )
 
     # 先在无写锁阶段完成附件读取与提取预检，严禁在持有数据库行锁期间做外部 I/O
-    artifacts = await uploaded_artifacts(db, owner_id, body.artifact_ids)
-    if artifacts:
-        await check_context_files(artifacts, context_ids, model, settings=artifact_settings)
+    try:
+        artifacts = await uploaded_artifacts(db, owner_id, body.artifact_ids)
+        if artifacts:
+            await check_context_files(
+                artifacts,
+                context_ids,
+                supports_vision=ModelCapability.VISION in (model.verified_capabilities or []),
+                settings=artifact_settings,
+            )
+    except ArtifactNotFoundError as exc:
+        raise CustomException(status_code=404, custom_code=10002, detail=str(exc)) from None
+    except ArtifactConflictError as exc:
+        raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from None
+    except ArtifactTooLargeError as exc:
+        raise CustomException(status_code=413, custom_code=10005, detail=str(exc)) from None
+    except ArtifactError as exc:
+        raise CustomException(status_code=400, custom_code=10006, detail=str(exc)) from None
 
     thread_id = session.thread_id
     frozen_prompt = (

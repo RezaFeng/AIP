@@ -17,14 +17,13 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.enums.common import MessageRole
 from app.core.enums.tool import ToolSchemaMode
 from app.core.enums.model import ContextBudgetScope, UpstreamRetryOperation
 from app.core.enums.run import RunEventType, RunModelFailureReason, RunState
-from app.models.artifact import Artifact
 from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage
 from app.schemas.task_list import TASK_LIST_TOOL_NAME
+from app.services.artifacts.store import list_pending_filenames_by_runs
 from app.services.harness.prompts import (
     CONVERSATION_SUMMARY_PROMPT,
     append_ephemeral_reminders,
@@ -818,25 +817,7 @@ async def load_incomplete_runs_since(
     omitted_older = len(raw_rows) > MAX_CANCELLED_CONTEXT_TURNS
     rows = raw_rows[:MAX_CANCELLED_CONTEXT_TURNS]
     run_ids = [inc_run.id for inc_run, _ in rows]
-    pending_rows = (
-        await db.execute(
-            select(Artifact.run_id, Artifact.filename)
-            .where(
-                Artifact.run_id.in_(run_ids),
-                Artifact.owner_id == run.owner_id,
-                Artifact.source == ArtifactOrigin.GENERATED,
-                Artifact.state == ArtifactState.PENDING,
-                Artifact.status == 1,
-                Artifact.is_deleted == 0,
-            )
-            .order_by(Artifact.create_time, Artifact.id),
-        )
-    ).all()
-    pending_by_run: dict[str, list[str]] = {}
-    for art_run_id, filename in pending_rows:
-        bucket = pending_by_run.setdefault(art_run_id, [])
-        if filename not in bucket:
-            bucket.append(filename)
+    pending_by_run = await list_pending_filenames_by_runs(db, run.owner_id, run_ids)
     remaining_chars = MAX_CANCELLED_CONTEXT_CHARACTERS if max_characters is None else max_characters
     omission_cost = len(OMITTED_INCOMPLETE_NOTE) + 2
     selected: list[IncompleteRunRecord] = []

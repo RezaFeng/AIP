@@ -8,6 +8,7 @@ from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind, ToolSchema
 from app.core.settings import AppSettings
 from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
+from app.services.artifacts.access import register_batch_result_source_authorizer, register_result_source_authorizer
 from app.services.sandbox.sessions import SandboxSessionManager
 from app.services.tools.builtin.ask_user import AskUserToolSource
 from app.services.tools.builtin.code_execution import CodeExecutionToolSource
@@ -35,6 +36,8 @@ from app.services.tools.registry import (
 from app.services.tools.tool_search import TOOL_SEARCH_CATALOG_ENTRY, make_tool_search
 from app.services.tools.user_tools import (
     ScriptToolSource,
+    can_access_script_result_source,
+    filter_accessible_script_result_sources,
     load_run_tools,
     model_tool_name,
     tool_display_name,
@@ -53,6 +56,8 @@ def register_builtin_tool_sources() -> None:
     register_builtin_tool_source("ask_user", AskUserToolSource())
     register_builtin_tool_source("code_execution", CodeExecutionToolSource())
     register_builtin_tool_source("script_tools", ScriptToolSource())
+    register_result_source_authorizer("tool_id", can_access_script_result_source)
+    register_batch_result_source_authorizer("tool_id", filter_accessible_script_result_sources)
 
 
 def collect_tool_specs(tools: Sequence[BaseTool], available_tools: Sequence) -> dict[str, ToolSpec]:

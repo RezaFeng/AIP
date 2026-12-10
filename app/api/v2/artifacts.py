@@ -4,7 +4,7 @@
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
@@ -14,12 +14,12 @@ from app.db.session import get_db_session
 from app.models.auth import Admin
 from app.schemas.artifact import ArtifactOut, ArtifactPageOut, ArtifactPreviewOut, ArtifactSliceOut
 from app.services.artifacts.store import (
-    delete_owned_artifact,
+    delete_user_artifact,
     list_user_artifacts,
+    open_owned_artifact_download,
     preview_owned_artifact,
     read_artifact_detail,
     read_artifact_slice,
-    read_owned_artifact_content,
     upload_user_artifacts,
 )
 
@@ -69,25 +69,37 @@ async def get_artifact_route(
 @router.get("/{artifact_id}/content", response_class=Response, summary="下载或读取私有文件原始字节流")
 async def download_artifact_route(
     artifact_id: str,
+    request: Request,
     disposition: str = Query(default="attachment", pattern="^(attachment|inline)$", description="响应处置方式（attachment 或 inline）"),
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> Response:
-    item, content, path = await read_owned_artifact_content(
+    result = await open_owned_artifact_download(
         db,
         artifact_id,
         actor.id,
+        range_header=request.headers.get("range"),
+        if_none_match=request.headers.get("if-none-match"),
         settings=get_config().to_artifact_settings(),
     )
     headers = {
-        "Content-Disposition": f"{disposition}; filename*=utf-8''{quote(item.filename)}",
+        "Content-Disposition": f"{disposition}; filename*=utf-8''{quote(result.artifact.filename)}",
         "X-Content-Type-Options": "nosniff",
-        "Cache-Control": "private, no-store",
+        "Cache-Control": "private, no-cache",
+        "ETag": result.etag,
+        "Accept-Ranges": "bytes",
     }
-    if content is not None:
-        return Response(content, media_type=item.media_type, headers=headers)
-    assert path is not None
-    return FileResponse(path, media_type=item.media_type, headers=headers)
+    if result.not_modified:
+        return Response(status_code=304, headers=headers)
+    stream = result.stream
+    assert stream is not None
+    content_length = (stream.range_end - stream.range_start + 1) if stream.total_size > 0 else 0
+    headers["Content-Length"] = str(content_length)
+    status_code = 200
+    if stream.is_partial:
+        headers["Content-Range"] = f"bytes {stream.range_start}-{stream.range_end}/{stream.total_size}"
+        status_code = 206
+    return StreamingResponse(stream.chunks, status_code=status_code, media_type=result.artifact.media_type, headers=headers)
 
 
 @router.get("/{artifact_id}/preview", response_model=ArtifactPreviewOut, summary="安全只读预览私有文档内容")
@@ -132,5 +144,5 @@ async def delete_artifact_route(
     actor: Admin = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ) -> Response:
-    await delete_owned_artifact(db, artifact_id, actor.id, settings=get_config().to_artifact_settings())
+    await delete_user_artifact(db, artifact_id, actor.id, settings=get_config().to_artifact_settings())
     return Response(status_code=204)

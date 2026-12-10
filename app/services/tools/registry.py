@@ -13,9 +13,10 @@ from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind
 from app.core.settings import AppSettings
 from app.models.auth import Admin
 from app.models.base import shanghai_now
-from app.models.provider import ModelCatalog, ProviderConnection
+from app.models.provider import ModelCatalog
 from app.models.run import AgentRun
 from app.services.agents.access import can_access_run_agent
+from app.services.providers.availability import resolve_primary_endpoint_and_provider
 from app.services.sandbox.sessions import SandboxSessionManager
 
 LEGACY_RESERVED_TOOL_NAMES = frozenset(
@@ -136,7 +137,7 @@ class ToolContext:
             model = await db.get(ModelCatalog, resolved.model_id)
             if model is None or model.status != 1 or model.is_deleted != 0 or ModelCapability.TOOLS not in (model.verified_capabilities or []):
                 return None
-            provider = await db.get(ProviderConnection, model.provider_id)
+            _, provider = await resolve_primary_endpoint_and_provider(db, model.id)
             if provider is None or provider.status != 1 or provider.is_deleted != 0:
                 return None
         return resolved

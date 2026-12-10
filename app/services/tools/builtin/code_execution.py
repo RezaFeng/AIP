@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolEffect
 from app.core.settings import AppSettings
 from app.models.run import AgentRun
-from app.services.artifacts.session_scope import normalize_extra_input_ids
+from app.services.artifacts.access import normalize_extra_input_ids
 from app.services.sandbox.contract import (
     MAX_CODE_BYTES,
     SandboxExecResult,

@@ -12,4 +12,4 @@
 
 ## 对话中的 PowerPoint 演示文稿
 
-支持上传 `.pptx` 附件并提取页码、正文、表格与演讲者备注进入模型上下文（隐藏幻灯片与隐藏内容不提取、不预览）；生成的 `.pptx` 交付物通过统一文件卡片提供按页文本预览与原件授权下载，复杂版式、图表与动画以原件为准。实现见 [app/services/artifacts/pptx_extract.py](../app/services/artifacts/pptx_extract.py)。
+支持上传 `.pptx` 附件并提取页码、正文、表格与演讲者备注进入模型上下文（隐藏幻灯片与隐藏内容不提取、不预览）；生成的 `.pptx` 交付物通过统一文件卡片提供按页文本预览与原件授权下载，复杂版式、图表与动画以原件为准。实现见 [app/services/artifacts/codecs.py](../app/services/artifacts/codecs.py)（与 `blob.py` / `derived.py` / `access.py` / `store.py` / `context.py` 共同构成 6 个平铺领域模块）。

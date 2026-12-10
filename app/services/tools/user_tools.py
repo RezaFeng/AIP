@@ -1206,3 +1206,28 @@ async def list_authorized_agent_tool_summaries(
         if len(bucket) < limit_per_agent:
             bucket.append(f"{display_name or tool_name}: {(tool_desc or '')[:100]}")
     return summaries
+
+
+async def can_access_script_result_source(db: AsyncSession, owner_id: int, tool_id: object) -> bool:
+    if type(tool_id) is not int:
+        return False
+    script = await db.get(UserTool, tool_id, populate_existing=True)
+    return script is not None and (
+        script.owner_id == owner_id or (script.visibility == Visibility.PUBLIC and script.status == 1 and script.is_deleted == 0 and script.enabled)
+    )
+
+
+async def filter_accessible_script_result_sources(db: AsyncSession, owner_id: int, tool_ids: Sequence[object]) -> set[object]:
+    int_ids = [tid for tid in tool_ids if type(tid) is int]
+    if not int_ids:
+        return set()
+    rows = (
+        await db.scalars(
+            select(UserTool).where(UserTool.id.in_(int_ids)).execution_options(populate_existing=True)
+        )
+    ).all()
+    return {
+        script.id
+        for script in rows
+        if script.owner_id == owner_id or (script.visibility == Visibility.PUBLIC and script.status == 1 and script.is_deleted == 0 and script.enabled)
+    }
