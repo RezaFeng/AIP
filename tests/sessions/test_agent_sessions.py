@@ -313,11 +313,12 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                     )
                     assert created.status_code == 201, created.text
                     agent_id = created.json()["data"]["id"]
-                    base = f"/api/v1/agents/{agent_id}/sessions"
+                    base = "/api/v1/sessions"
                     first = await client.post(
                         base,
                         headers=alice,
                         json={
+                            "agent_id": agent_id,
                             "title": "第一会话",
                         },
                     )
@@ -325,6 +326,7 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                         base,
                         headers=alice,
                         json={
+                            "agent_id": agent_id,
                             "title": "第二会话",
                         },
                     )
@@ -333,7 +335,7 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                     second_id = second.json()["data"]["id"]
                     first_thread = first.json()["data"]["thread_id"]
                     assert first_thread != second.json()["data"]["thread_id"]
-                    assert (await client.get(base, headers=bob)).status_code == 404
+                    assert (await client.get(f"{base}?agent_id={agent_id}", headers=bob)).status_code == 404
                     for method, path, data in (
                         ("GET", f"{base}/{first_id}", None),
                         (
@@ -427,6 +429,7 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                         base,
                         headers=alice,
                         json={
+                            "agent_id": agent_id,
                             "title": "办公文件会话",
                         },
                     )
@@ -1023,6 +1026,7 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                         base,
                         headers=alice,
                         json={
+                            "agent_id": agent_id,
                             "title": "切换模型后",
                         },
                     )

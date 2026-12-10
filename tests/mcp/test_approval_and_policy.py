@@ -394,8 +394,8 @@ def test_approved_write_executes_once_and_keeps_delivery_state(tmp_path: Path, m
 
 # ── test_mcp_session_approval ──
 
-URL = "/api/v1/agents/1/ag-ui"
-POLICY = "/api/v1/agents/1/sessions/session/approval-policy"
+URL = "/api/v1/ag-ui"
+POLICY = "/api/v1/sessions/session/approval-policy"
 
 
 class ConversationModel(FakeMessagesListChatModel):

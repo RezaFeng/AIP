@@ -153,10 +153,10 @@ def test_ask_user_interrupt_ag_ui_resume_single_tool_event_and_no_slot(tmp_path:
 
     async def exercise() -> None:
         async with environment(tmp_path) as (sessions, client, headers):
-            sess_resp = await client.post("/api/v1/agents/1/sessions", headers=headers, json={"title": "提问测试"})
+            sess_resp = await client.post("/api/v1/sessions", headers=headers, json={"agent_id": 1, "title": "提问测试"})
             assert sess_resp.status_code == 201, sess_resp.text
             session_id = sess_resp.json()["data"]["id"]
-            ag_ui_url = "/api/v1/agents/1/ag-ui"
+            ag_ui_url = "/api/v1/ag-ui"
             submit = await client.post(
                 ag_ui_url,
                 headers=headers,
@@ -310,11 +310,11 @@ def test_parallel_or_duplicate_ask_user_intercepted_and_self_corrects(tmp_path: 
         async with environment(tmp_path) as (sessions, client, headers):
             async with sessions.begin() as db:
                 (await db.get(ModelCatalog, 1)).context_window = 128000
-            sess_resp = await client.post("/api/v1/agents/1/sessions", headers=headers, json={"title": "并发拦截测试"})
+            sess_resp = await client.post("/api/v1/sessions", headers=headers, json={"agent_id": 1, "title": "并发拦截测试"})
             assert sess_resp.status_code == 201
             session_id = sess_resp.json()["data"]["id"]
             submit = await client.post(
-                "/api/v1/agents/1/ag-ui",
+                "/api/v1/ag-ui",
                 headers=headers,
                 json={
                     "threadId": session_id,
@@ -385,9 +385,9 @@ def test_parallel_or_duplicate_ask_user_intercepted_and_self_corrects(tmp_path: 
 
             int_data = (await client.get(f"/api/v1/runs/{run_id}/interrupt", headers=headers)).json()["data"]
             assert int_data["payload"]["question"]["question"] == "请确认版本"
-            thread = (await client.get(f"/api/v1/agents/1/ag-ui/threads/{session_id}", headers=headers)).json()["data"]
+            thread = (await client.get(f"/api/v1/ag-ui/threads/{session_id}", headers=headers)).json()["data"]
             resume_resp = await client.post(
-                "/api/v1/agents/1/ag-ui",
+                "/api/v1/ag-ui",
                 headers=headers,
                 json={
                     "threadId": session_id,
@@ -426,10 +426,10 @@ def test_ask_user_stop_and_workspace_interrupt_endpoint(tmp_path: Path, monkeypa
 
     async def exercise() -> None:
         async with environment(tmp_path) as (sessions, client, headers):
-            stop_sess_resp = await client.post("/api/v1/agents/1/sessions", headers=headers, json={"title": "取消测试"})
+            stop_sess_resp = await client.post("/api/v1/sessions", headers=headers, json={"agent_id": 1, "title": "取消测试"})
             assert stop_sess_resp.status_code == 201, stop_sess_resp.text
             stop_session_id = stop_sess_resp.json()["data"]["id"]
-            ag_ui_url = "/api/v1/agents/1/ag-ui"
+            ag_ui_url = "/api/v1/ag-ui"
             submit = await client.post(
                 ag_ui_url,
                 headers=headers,
@@ -490,21 +490,20 @@ def test_ask_user_stop_and_workspace_interrupt_endpoint(tmp_path: Path, monkeypa
                 assert cancelled_run.state == RunState.CANCELLED
                 assert cancelled_run.failure_code == "interrupt_cancelled"
 
-            tid = str(uuid4())
-            assert (await client.post("/api/v1/orchestration/threads", headers=headers, json={"id": tid})).status_code == 201
-            dispatch = await client.post(
-                f"/api/v1/orchestration/threads/{tid}/dispatch",
+            ws_sess = await client.post("/api/v1/sessions", headers=headers, json={"agent_id": 1, "title": "统一中断测试"})
+            assert ws_sess.status_code == 201, ws_sess.text
+            ws_session_id = ws_sess.json()["data"]["id"]
+            ws_submit = await client.post(
+                "/api/v1/ag-ui",
                 headers=headers,
                 json={
-                    "mode": "manual",
-                    "agent_id": 1,
-                    "expected_version": 1,
-                    "request_id": str(uuid4()),
-                    "message": "导出数据",
+                    "threadId": ws_session_id,
+                    "runId": str(uuid4()),
+                    "messages": [{"id": str(uuid4()), "role": "user", "content": "导出数据"}],
                 },
             )
-            assert dispatch.status_code == 201, dispatch.text
-            ws_run_id = (await client.get(f"/api/v1/orchestration/threads/{tid}", headers=headers)).json()["data"]["turns"][0]["run_id"]
+            assert ws_submit.status_code == 200, ws_submit.text
+            ws_run_id = ws_submit.headers["X-Y-Point-Run-ID"]
             ws_paused = await execute_text_run(
                 sessions,
                 ws_run_id,
@@ -531,7 +530,7 @@ def test_ask_user_stop_and_workspace_interrupt_endpoint(tmp_path: Path, monkeypa
             assert ws_paused.state == RunState.INTERRUPTED
             ws_interrupt = (await client.get(f"/api/v1/runs/{ws_run_id}/interrupt", headers=headers)).json()["data"]
             ans_resp = await client.post(
-                f"/api/v1/orchestration/threads/{tid}/runs/{ws_run_id}/interrupt",
+                f"/api/v1/runs/{ws_run_id}/interrupt",
                 headers=headers,
                 json={
                     "interrupt_id": ws_interrupt["id"],

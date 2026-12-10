@@ -171,10 +171,10 @@ async def _submission_stream(run_id, request, actor, db, **kwargs):
 
 async def submit_agent_run(client, session_run_path, *, json, **kwargs):
     """将业务场景参数构造成实际 RunAgentInput，返回便于核对的业务 Run。"""
-    match = re.fullmatch(r"(.*/agents/\d+)/sessions/([^/]+)/runs", session_run_path)
+    match = re.fullmatch(r"(.*/api/v1)(?:/agents/\d+)?/sessions/([^/]+)/runs", session_run_path)
     assert match, session_run_path
-    base, session_id = match.groups()
-    endpoint = f"{base}/ag-ui"
+    api_root, session_id = match.groups()
+    endpoint = f"{api_root}/ag-ui"
     history = await client.get(f"{endpoint}/threads/{session_id}", **kwargs)
     if history.status_code != 200:
         return history
@@ -208,10 +208,10 @@ async def submit_agent_run(client, session_run_path, *, json, **kwargs):
 async def read_thread_messages(client, session_message_path, **kwargs):
     """从协议历史和交付元数据组装业务断言，不调用已移除的消息历史接口。"""
     url = urlsplit(session_message_path)
-    match = re.fullmatch(r"(.*/agents/\d+)/sessions/([^/]+)/messages", url.path)
+    match = re.fullmatch(r"(.*/api/v1)(?:/agents/\d+)?/sessions/([^/]+)/messages", url.path)
     assert match, session_message_path
-    base, session_id = match.groups()
-    response = await client.get(f"{base}/ag-ui/threads/{session_id}", **kwargs)
+    api_root, session_id = match.groups()
+    response = await client.get(f"{api_root}/ag-ui/threads/{session_id}", **kwargs)
     if response.status_code != 200:
         return response
     thread = response.json()["data"]
@@ -243,7 +243,7 @@ async def resume_agent_run(client, run_id, *, decision="approve", expected_appro
     if run_response.status_code != 200:
         return run_response
     run = run_response.json()["data"]
-    endpoint = f"/api/v1/agents/{run['agent_id']}/ag-ui"
+    endpoint = "/api/v1/ag-ui"
     history = await client.get(f"{endpoint}/threads/{run['session_id']}", **kwargs)
     approval = await client.get(f"/api/v1/runs/{run_id}/interrupt", **kwargs)
     body = {

@@ -498,16 +498,16 @@ def test_image_context_requires_vision_and_rechecks_file(tmp_path: Path, monkeyp
                     },
                 )
                 assert agent.status_code == 201, agent.text
-                base = f"/api/v1/agents/{agent.json()['data']['id']}/sessions"
                 session = await client.post(
-                    base,
+                    "/api/v1/sessions",
                     headers=headers,
                     json={
+                        "agent_id": agent.json()["data"]["id"],
                         "title": "Vision session",
                     },
                 )
                 assert session.status_code == 201
-                base += f"/{session.json()['data']['id']}"
+                base = f"/api/v1/sessions/{session.json()['data']['id']}"
                 image = BytesIO()
                 Image.new("RGB", (16, 16), color="red").save(image, format="PNG")
                 bad = await client.post(
@@ -758,7 +758,7 @@ def test_ag_ui_upload_pptx_reaches_model_and_generates_previewable_pptx(tmp_path
                 "artifact_ids": [uploaded["id"]],
                 "context_artifact_ids": [uploaded["id"]],
             }
-            checked = await client.post("/api/v1/agents/1/sessions/session/attachments/check", headers=headers, json=props)
+            checked = await client.post("/api/v1/sessions/session/attachments/check", headers=headers, json=props)
             assert checked.status_code == 200, checked.text
             accepted = await submit_agent_run(
                 client,

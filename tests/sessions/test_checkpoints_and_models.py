@@ -40,8 +40,8 @@ from tests.support.paths import REPO_ROOT
 
 # ── test_session_branches ──
 
-ROOT = "/api/v1/agents/1/sessions"
-HISTORY = "/api/v1/agents/1/ag-ui/threads"
+ROOT = "/api/v1/sessions"
+HISTORY = "/api/v1/ag-ui/threads"
 
 
 def test_branch_from_earlier_checkpoint(tmp_path, monkeypatch):
@@ -469,10 +469,10 @@ async def model_environment(tmp_path: Path):
 
 async def new_session(client: httpx.AsyncClient, headers: dict) -> tuple[str, dict]:
     """创建会话并返回资源路径与版本快照。"""
-    response = await client.post("/api/v1/agents/1/sessions", headers=headers, json={})
+    response = await client.post("/api/v1/sessions", headers=headers, json={"agent_id": 1})
     assert response.status_code == 201, response.text
     session = response.json()["data"]
-    return f"/api/v1/agents/1/sessions/{session['id']}", session
+    return f"/api/v1/sessions/{session['id']}", session
 
 
 async def submit(client: httpx.AsyncClient, headers: dict, path: str, key: str, text: str, **kwargs) -> httpx.Response:

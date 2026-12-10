@@ -2,7 +2,7 @@
 
 [文档总览](README.md) · [项目首页](../README.md) · [运行时契约](m3-runtime-contract.md)
 
-HTTP/SSE 入口、请求与响应 Schema 以 [app/api/v1/ag_ui.py](../app/api/v1/ag_ui.py)、[app/api/v1/orchestration.py](../app/api/v1/orchestration.py) 与 [app/schemas/](../app/schemas/)（在线 OpenAPI `/docs`）为唯一真相源；服务端协议投影与前端消费实现位于 [app/services/runs/streaming/ag_ui.py](../app/services/runs/streaming/ag_ui.py)、[app/services/runs/streaming/sse.py](../app/services/runs/streaming/sse.py) 与 [web/src/lib/ag-ui.ts](../web/src/lib/ag-ui.ts)。
+HTTP/SSE 入口、请求与响应 Schema 以 [app/api/v1/ag_ui.py](../app/api/v1/ag_ui.py)、[app/api/v1/agent_sessions.py](../app/api/v1/agent_sessions.py) 与 [app/schemas/](../app/schemas/)（在线 OpenAPI `/docs`）为唯一真相源；服务端协议投影与前端消费实现位于 [app/services/runs/streaming/ag_ui.py](../app/services/runs/streaming/ag_ui.py)、[app/services/runs/streaming/sse.py](../app/services/runs/streaming/sse.py) 与 [web/src/lib/ag-ui.ts](../web/src/lib/ag-ui.ts)。
 
 ## 执行与事件来源
 
@@ -22,7 +22,7 @@ HTTP/SSE 入口、请求与响应 Schema 以 [app/api/v1/ag_ui.py](../app/api/v1
 
 ## 工作区指定 Agent 对话
 
-多 Agent 编排主对话路由位于 [app/api/v1/orchestration.py](../app/api/v1/orchestration.py)，核心生命周期、中断处置、20 轮分页投影与多路复用 SSE 下沉在 [app/services/orchestration/](../app/services/orchestration/)。指定 Agent（`manual`）模式直接复用该成员在主对话内的持久检查点通道（`OrchestrationAgentLane`）执行，共享同一套租约、审批与产物发布协议。
+统一对话路由位于 [app/api/v1/agent_sessions.py](../app/api/v1/agent_sessions.py) 与 [app/api/v1/ag_ui.py](../app/api/v1/ag_ui.py)，通用对话、绑定智能体对话与双模式子代理委派（已建专职 Agent + 临时动态子代理）统一收敛在 [app/services/sessions/](../app/services/sessions/)，通过单一多路复用 SSE 流同步主运行与子代理状态帧。
 
 ## 自动匹配与多方协作
 

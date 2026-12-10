@@ -542,16 +542,21 @@ export type ChatAgentOption = {
   notice: string | null;
 };
 export type SubagentRunSummary = {
-  run_id: string;
+  id: string;
   agent_id: number | null;
-  name: string;
+  agent_name?: string | null;
   display_name: string | null;
   state: string;
   failure_code: string | null;
-  elapsed_ms: number | null;
-  total_tokens: number | null;
+  interrupt_kind?: InterruptKind | null;
   answer: string;
+  partial_content?: string;
+  reasoning_content?: string;
+  metrics?: RunMetrics | null;
+  calls?: RunCall[];
   artifacts: MessageArtifact[];
+  create_time?: string;
+  finished_at?: string | null;
 };
 export type AgentSessionPage = { items: AgentSession[]; total: number; page: number; page_size: number };
 export type ArtifactPreview = {

@@ -742,7 +742,7 @@ export default function Sessions() {
                       {isAssistant && subagents.length > 0 && (
                         <div className="sessions-subagent-group" aria-label="委派子代理协作记录">
                           {subagents.map((sub) => (
-                            <SubagentCard key={sub.run_id} summary={sub} />
+                            <SubagentCard key={sub.id} summary={sub} />
                           ))}
                         </div>
                       )}

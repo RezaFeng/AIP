@@ -302,7 +302,6 @@ def test_services_organized_into_domain_subpackages() -> None:
         "skills",
         "tools",
         "worker",
-        "orchestration",
     }
     services_dir = APP_ROOT / "services"
     _assert_empty_init(services_dir / "__init__.py")
@@ -564,11 +563,11 @@ def test_sessions_stays_pure_and_encapsulated() -> None:
     subdirs = [p.name for p in sessions_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
     assert not subdirs, f"app/services/sessions/ 禁止子目录: {subdirs}"
     files = {p.name for p in sessions_dir.glob("*.py")}
-    expected = {"__init__.py", "service.py", "execution.py", "protocol.py"}
-    assert files == expected, f"app/services/sessions/ 仅允许 3 个领域模块: {files ^ expected}"
+    expected = {"__init__.py", "service.py", "execution.py", "protocol.py", "delegation.py"}
+    assert files == expected, f"app/services/sessions/ 仅允许 4 个领域模块: {files ^ expected}"
     _assert_no_forbidden_imports(
         sessions_dir,
-        ("app.services.orchestration", "app.models.orchestration", "app.services.worker"),
+        ("app.services.orchestration", "app.models.orchestration", "app.models.workflow", "app.services.worker"),
     )
     model_violations: list[str] = []
     for path in sorted(APP_ROOT.rglob("*.py")):
@@ -584,44 +583,6 @@ def test_sessions_stays_pure_and_encapsulated() -> None:
             if module_name == "app.models.session" or module_name.startswith("app.models.session."):
                 model_violations.append(f"{rel}:{lineno} -> {module_name}")
     assert not model_violations, "app.models.session 仅允许在 app/services/sessions/（及开发清理）内部访问:\n" + "\n".join(model_violations)
-
-
-def test_orchestration_stays_pure_and_encapsulated() -> None:
-    orch_dir = APP_ROOT / "services" / "orchestration"
-    subdirs = [p.name for p in orch_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
-    assert not subdirs, f"app/services/orchestration/ 禁止子目录: {subdirs}"
-    files = {p.name for p in orch_dir.glob("*.py")}
-    expected = {"__init__.py", "lineage.py", "supervisor.py", "projection.py", "runtime.py", "hub.py"}
-    assert files == expected, f"app/services/orchestration/ 仅允许 5 个领域模块: {files ^ expected}"
-    _assert_no_forbidden_imports(
-        orch_dir,
-        ("app.services.sessions", "app.models.session", "app.services.worker"),
-    )
-    lineage_hits = [
-        f"app/services/orchestration/lineage.py:{lineno} -> {mod}"
-        for lineno, mod in _imported_modules(orch_dir / "lineage.py")
-        if mod.startswith("app.services.orchestration.")
-    ]
-    assert not lineage_hits, "app/services/orchestration/lineage.py 必须保持严格叶子模块:\n" + "\n".join(lineage_hits)
-    model_violations: list[str] = []
-    for path in sorted(APP_ROOT.rglob("*.py")):
-        rel = path.relative_to(APP_ROOT.parent)
-        parts = rel.parts
-        if len(parts) >= 3 and parts[1] == "models":
-            continue
-        if len(parts) >= 4 and parts[1] == "services" and parts[2] == "orchestration":
-            continue
-        for lineno, module_name in _imported_modules(path):
-            if module_name == "app.models.orchestration" or module_name.startswith("app.models.orchestration."):
-                model_violations.append(f"{rel}:{lineno} -> {module_name}")
-    assert not model_violations, "app.models.orchestration 仅允许在 app/services/orchestration/ 内部访问:\n" + "\n".join(model_violations)
-    workflows_api = APP_ROOT / "api" / "v1" / "workflows.py"
-    wf_hits = [
-        f"app/api/v1/workflows.py:{lineno} -> {mod}"
-        for lineno, mod in _imported_modules(workflows_api)
-        if mod in ("app.models.orchestration", "app.models.run")
-    ]
-    assert not wf_hits, "app/api/v1/workflows.py 必须保持薄路由，不得直接访问编排或运行 ORM 模型:\n" + "\n".join(wf_hits)
 
 
 def test_base_config_and_app_settings_defaults_match() -> None:

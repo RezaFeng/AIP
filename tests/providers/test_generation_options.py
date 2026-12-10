@@ -103,10 +103,10 @@ def test_optional_model_timeout_http_and_run_snapshot(tmp_path: Path, monkeypatc
                 for value in (0, -1, get_config().AGENT_MAX_MODEL_TIMEOUT_SECONDS + 1):
                     response = await client.put(url, json={"expected_version": agent["version"], "model_timeout_seconds": value})
                     assert response.status_code == 400, response.text
-                response = await client.post(f"{url}/sessions", json={})
+                response = await client.post("/api/v1/sessions", json={"agent_id": agent["id"]})
                 assert response.status_code == 201, response.text
                 session_id = response.json()["data"]["id"]
-                response = await submit_agent_run(client, f"{url}/sessions/{session_id}/runs", json={"input_text": "验证空时限快照"})
+                response = await submit_agent_run(client, f"/api/v1/sessions/{session_id}/runs", json={"input_text": "验证空时限快照"})
                 assert response.status_code == 201, response.text
                 run_id = response.json()["data"]["id"]
             async with sessions() as db:
@@ -324,7 +324,7 @@ def test_optional_output_agent_http_and_snapshot(tmp_path: Path) -> None:
                     assert updated.status_code == 200, updated.text
                     agent = updated.json()["data"]
                     assert agent["max_output_tokens"] == expected
-                session = await client.post(f"{agent_url}/sessions", json={})
+                session = await client.post("/api/v1/sessions", json={"agent_id": agent["id"]})
                 assert session.status_code == 201, session.text
                 session_id = session.json()["data"]["id"]
                 payload = {
@@ -332,10 +332,10 @@ def test_optional_output_agent_http_and_snapshot(tmp_path: Path) -> None:
                     "request_key": str(uuid4()),
                     "expected_session_version": 1,
                 }
-                submitted = await submit_agent_run(client, f"{agent_url}/sessions/{session_id}/runs", json=payload)
+                submitted = await submit_agent_run(client, f"/api/v1/sessions/{session_id}/runs", json=payload)
                 assert submitted.status_code == 201, submitted.text
                 run_id = submitted.json()["data"]["id"]
-                retry = await submit_agent_run(client, f"{agent_url}/sessions/{session_id}/runs", json=payload)
+                retry = await submit_agent_run(client, f"/api/v1/sessions/{session_id}/runs", json=payload)
                 assert retry.status_code == 201 and retry.json()["data"]["id"] == run_id
                 async with sessions() as db:
                     saved = await db.get(AgentConfig, agent["id"])
@@ -670,9 +670,9 @@ def test_thinking_mode_api_snapshot_and_compatibility(tmp_path: Path) -> None:
                         },
                     )
                 ).status_code == 409
-                session = await client.post(f"/api/v1/agents/{agent_id}/sessions", json={})
+                session = await client.post("/api/v1/sessions", json={"agent_id": agent_id})
                 assert session.status_code == 201, session.text
-                base = f"/api/v1/agents/{agent_id}/sessions/{session.json()['data']['id']}"
+                base = f"/api/v1/sessions/{session.json()['data']['id']}"
                 options = await client.get(f"{base}/models")
                 assert options.status_code == 200, options.text
                 async with sessions() as db:

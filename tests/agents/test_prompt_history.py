@@ -46,8 +46,8 @@ def test_saved_versions_and_private_comparison(tmp_path, monkeypatch, use_http):
             root = f"/api/v1/agents/{agent['id']}"
             private = root + "/prompts"
             assert agent["prompt_version"] == 1
-            session = (await client.post(root + "/sessions", headers=headers, json=dict(title="指令快照"))).json()["data"]["id"]
-            run = (await submit_agent_run(client, f"{root}/sessions/{session}/runs", headers=headers, json=dict(input_text="测试"))).json()["data"]
+            session = (await client.post("/api/v1/sessions", headers=headers, json=dict(agent_id=agent["id"], title="指令快照"))).json()["data"]["id"]
+            run = (await submit_agent_run(client, f"/api/v1/sessions/{session}/runs", headers=headers, json=dict(input_text="测试"))).json()["data"]
             assert run["prompt_version"] == 1
             for config_version, fields, expected in [
                 (1, dict(name="改名"), 1),

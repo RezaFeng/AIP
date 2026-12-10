@@ -352,8 +352,7 @@ def test_all_builtin_tools_have_rich_ssot_schemas_and_zero_builtin_prompt_fragme
     from app.services.tools.builtin.session_files import SessionFileToolSource
     from app.services.tools.builtin.task_list import TaskListToolSource
     from app.services.tools.builtin.workspace import WorkspaceToolSource
-    from app.services.orchestration.lineage import read_delivery_tool
-    from app.services.orchestration.supervisor import delegation_tool
+    from app.services.sessions.delegation import make_delegation_tool, make_read_delivery_tool
 
     assert not hasattr(ask_user_mod, "ASK_USER_PROMPT_FRAGMENT")
     assert not hasattr(task_list_mod, "TASK_LIST_PROMPT_FRAGMENT")
@@ -461,8 +460,8 @@ def test_all_builtin_tools_have_rich_ssot_schemas_and_zero_builtin_prompt_fragme
                 [
                     tool_results_mod.result_reader_tool(tool_ctx),
                     tool_search_mod.make_tool_search(tool_ctx, {}),
-                    delegation_tool(tool_ctx, thread_id="ws-thread", turn=1, allowed_agent_ids=frozenset({1}), allow_ad_hoc=True),
-                    read_delivery_tool(tool_ctx),
+                    make_delegation_tool(tool_ctx, allowed_agent_ids=frozenset({1}), allow_ad_hoc=True),
+                    make_read_delivery_tool(tool_ctx),
                 ]
             )
             by_name = {item.name: item for item in built_tools}
@@ -576,12 +575,10 @@ def test_dynamic_catalog_and_reserved_names_derive_from_registered_sources() -> 
 
 def test_zero_display_name_drift_and_slot_policy_across_all_sources(tmp_path: Path) -> None:
     from app.core.enums.tool import BuiltinCapability
-    from app.core.enums.orchestration import OrchestrationCoordination
-    from app.models.orchestration import OrchestrationThread, OrchestrationTurn
     from app.models.provider import ModelCatalog
     from app.models.run import AgentRun
     from app.models.skill import RunSkill, Skill, SkillVersion
-    from app.services.orchestration.supervisor import OrchestrationDelegationToolSource, OrchestrationDeliveryToolSource
+    from app.services.sessions.delegation import DelegationToolSource, DeliveryReaderToolSource
     from app.services.skills.tool_source import SkillScriptRunnerToolSource, SkillToolSource
     from app.services.tools.builtin.ask_user import AskUserToolSource
     from app.services.tools.builtin.code_execution import CodeExecutionToolSource
@@ -658,51 +655,27 @@ def test_zero_display_name_drift_and_slot_policy_across_all_sources(tmp_path: Pa
                     agent_config_version=1,
                     thread_id="checkpoint-thread",
                     model_id=1,
-                    agent_builtin_capabilities=[BuiltinCapability.CODE_EXECUTION.value],
-                    predecessor_run_id="prev-run",
+                    agent_builtin_capabilities=[
+                        BuiltinCapability.CODE_EXECUTION.value,
+                        BuiltinCapability.SUBAGENT_DELEGATION.value,
+                    ],
                     state=RunState.RUNNING,
                     lease_token="lease-drift",
                 )
-                lead_run = AgentRun(
-                    id="lead-run",
-                    owner_id=1,
-                    session_id=None,
-                    orchestration_thread_id="ws-thread",
-                    turn_seq=1,
-                    agent_id=None,
-                    agent_config_version=1,
-                    thread_id="ws-thread",
-                    model_id=1,
-                    state=RunState.RUNNING,
-                    lease_token="lease-lead",
-                )
-                db.add_all([OrchestrationThread(id="ws-thread", owner_id=1, title="drift"), run, lead_run])
+                db.add(run)
                 await db.flush()
                 db.add(RunSkill(run_id=run.id, skill_id=201, skill_version=1))
-                db.add(
-                    OrchestrationTurn(
-                        thread_id="ws-thread",
-                        turn=1,
-                        request_id="req-drift-1",
-                        fingerprint="f" * 64,
-                        mode="orchestrate",
-                        message="drift check",
-                        coordination=OrchestrationCoordination.PENDING,
-                        lead_run_id=lead_run.id,
-                        routing={"allowed_agent_ids": [1]},
-                    )
-                )
 
             async with sessions() as db:
                 model = await db.get(ModelCatalog, 1)
                 run_obj = await db.get(AgentRun, "drift-run")
-                lead_obj = await db.get(AgentRun, "lead-run")
                 src_ctx = ToolSourceContext(sessions=sessions, model=model)
                 specs: list[ToolSpec] = [TOOL_SEARCH_SPEC]
                 for source in (
                     SessionFileToolSource(),
                     WorkspaceToolSource(),
-                    OrchestrationDeliveryToolSource(),
+                    DelegationToolSource(),
+                    DeliveryReaderToolSource(),
                     CodeExecutionToolSource(),
                     SkillToolSource(),
                     SkillScriptRunnerToolSource(),
@@ -711,7 +684,6 @@ def test_zero_display_name_drift_and_slot_policy_across_all_sources(tmp_path: Pa
                     ToolResultReaderSource(),
                 ):
                     specs.extend(await source.specs(db, run_obj, context=src_ctx))
-                specs.extend(await OrchestrationDelegationToolSource().specs(db, lead_obj, context=src_ctx))
 
             catalog_by_name = {item["model_name"]: item for item in list_builtin_tools()}
             spec_by_name = {spec.name: spec for spec in specs}

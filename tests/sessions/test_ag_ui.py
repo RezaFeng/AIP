@@ -267,7 +267,7 @@ def test_standard_post_and_resume_preserve_public_history(tmp_path: Path, monkey
                     },
                 ],
             }
-            endpoint = "/api/v1/agents/1/ag-ui"
+            endpoint = "/api/v1/ag-ui"
             response = await client.post(endpoint, headers=headers, json=body)
             assert response.status_code == 200, response.text
             first_events = sse_events(response.text)
@@ -492,7 +492,7 @@ def test_standard_cancelled_resume_has_its_own_run(tmp_path: Path) -> None:
                         ],
                     },
                 )
-            endpoint = "/api/v1/agents/1/ag-ui"
+            endpoint = "/api/v1/ag-ui"
             history = (await client.get(f"{endpoint}/threads/session", headers=headers)).json()["data"]["messages"]
             body = {
                 "threadId": "session",
@@ -542,7 +542,7 @@ def test_standard_retry_recovers_a_concurrent_submission_conflict(tmp_path: Path
             assert accepted.status_code == 201
             run_id = accepted.json()["data"]["id"]
             assert (await client.post(f"/api/v1/runs/{run_id}/cancel", headers=headers)).status_code == 200
-            thread = (await client.get("/api/v1/agents/1/ag-ui/threads/session", headers=headers)).json()["data"]
+            thread = (await client.get("/api/v1/ag-ui/threads/session", headers=headers)).json()["data"]
             user_message = next(message for message in thread["messages"] if message["role"] == "user")
             original = session_runs.matching_retry
             calls = 0
@@ -560,7 +560,7 @@ def test_standard_retry_recovers_a_concurrent_submission_conflict(tmp_path: Path
             monkeypatch.setattr(session_runs, "matching_retry", lookup)
             monkeypatch.setattr(session_runs, "create_run", collision)
             response = await client.post(
-                "/api/v1/agents/1/ag-ui",
+                "/api/v1/ag-ui",
                 headers=headers,
                 json={
                     "threadId": "session",

@@ -84,7 +84,6 @@ def test_run_context_is_immutable_and_initializes_middleware() -> None:
         thread_id="thread-1",
         session_id="session-1",
         agent_id=2,
-        orchestration_thread_id=None,
         provider_id=5,
         budgets=RunBudgets(
             tool_timeout_seconds=15,

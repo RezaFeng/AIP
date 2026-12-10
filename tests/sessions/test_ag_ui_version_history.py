@@ -17,7 +17,7 @@ from app.services.runs.lifecycle import claim_run, complete_run, get_event_seq, 
 from tests.support.ag_ui import environment
 
 
-URL = "/api/v1/agents/1/ag-ui"
+URL = "/api/v1/ag-ui"
 
 
 def request_body(version=1, *, text="本次问题", message_id=None, run_id=None):

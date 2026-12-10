@@ -23,7 +23,7 @@ Y-Point 提供 React 工作台和 FastAPI 服务端。开发者可在 Agent Stud
 | 文件交付 | 会话支持上传附件、授权读取历史文件、预览和下载生成产物。 |
 | 概览与执行追踪 | 概览展示 Agent 和选定会话的活动。Execution Trace 展示 Run 状态、耗时、已报告 Token、公开事件、工具调用及脱敏的模型请求尝试。管理员另可查看平台执行统计、历史和 Worker 队列状态。 |
 
-功能与使用边界见 [架构与业务概览](docs/architecture.md)、[Workflow](docs/workflows.md) 和 [会话与运行](docs/runs-and-sessions.md)。
+功能与使用边界见 [架构与业务概览](docs/architecture.md) 和 [会话与运行](docs/runs-and-sessions.md)。
 
 ## 快速开始
 
@@ -135,7 +135,7 @@ API 校验身份和资源权限，并在业务数据库中保存请求、排队�
 | 安装、开发与部署 | [统一 CLI 与参数](docs/cli.md) · [本地开发](docs/local-development.md) · [部署手册](docs/deployment-guide.md) · [部署配置参考](docs/deployment.md) |
 | 配置与模型 | [运行限额与参数](docs/configuration.md) · [认证、授权与模型](docs/authentication-and-models.md) |
 | 对话与文件 | [Run、会话与恢复](docs/runs-and-sessions.md) · [AG-UI 与处理过程](docs/ag-ui.md) · [文件存储与附件](docs/artifacts.md) |
-| Agent 调试与编排 | [Agent Studio](docs/web-agent-page.md) · [Playground 与会话工作台](docs/web-sessions-page.md) · [Workflow](docs/workflows.md) |
+| Agent 调试与对话 | [Agent Studio](docs/web-agent-page.md) · [统一对话工作台](docs/web-sessions-page.md) |
 | 扩展助手能力 | [Skill 文件包与脚本](docs/skills.md) · [Tool、沙箱与 MCP](docs/tools.md) |
 | 开发与验证 | [架构与模块](docs/architecture.md) · [数据库与测试](docs/testing.md) · [贡献指南](CONTRIBUTING.md) |
 

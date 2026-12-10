@@ -577,22 +577,22 @@ def test_entire_session_metrics_include_all_rounds(tmp_path: Path, monkeypatch) 
                         db.add(AgentRunMessage(run_id=run.id, owner_id=1, role="assistant", content="answer"))
                 foreign = await create_run(db, 2)
                 foreign.agent_id, foreign.session_id, foreign.reported_total_tokens = 11, "entire-session", 999999
-                wrong_agent = await create_run(db, 1)
-                wrong_agent.agent_id, wrong_agent.session_id, wrong_agent.reported_total_tokens = 12, "entire-session", 999999
+                other_session = await create_run(db, 1)
+                other_session.agent_id, other_session.session_id, other_session.reported_total_tokens = 12, "other-session", 999999
             async with sessions() as db:
-                totals = await load_session_metrics(db, 1, 11, "entire-session")
+                totals = await load_session_metrics(db, 1, "entire-session")
                 assert totals.run_count == 109
                 assert totals.active_run_count == 1 and totals.missing_duration_runs == 1
                 assert totals.elapsed_ms == 227000 and totals.total_tokens == 1075
-                empty = await load_session_metrics(db, 1, 11, "empty-session")
+                empty = await load_session_metrics(db, 1, "empty-session")
                 assert empty.elapsed_ms == 0 and empty.total_tokens == 0 and empty.run_count == 0
-                unknown = await load_session_metrics(db, 99, 11, "entire-session")
+                unknown = await load_session_metrics(db, 99, "entire-session")
                 assert unknown.run_count == 0
             async with sessions.begin() as db:
                 unreported = await create_run(db, 1)
                 unreported.agent_id, unreported.session_id, unreported.state = 11, "unreported-session", RunState.FAILED
             async with sessions() as db:
-                unknown = await load_session_metrics(db, 1, 11, "unreported-session")
+                unknown = await load_session_metrics(db, 1, "unreported-session")
                 assert unknown.total_tokens is None and unknown.missing_duration_runs == 1
             async with sessions.begin() as db:
                 active = await db.get(AgentRun, active_id)
@@ -609,7 +609,7 @@ def test_entire_session_metrics_include_all_rounds(tmp_path: Path, monkeypatch) 
                     )
                 )
             async with sessions() as db:
-                totals = await load_session_metrics(db, 1, 11, "entire-session")
+                totals = await load_session_metrics(db, 1, "entire-session")
                 assert totals.elapsed_ms == 228000 and totals.total_tokens == 1077
                 assert totals.active_run_count == 0
         finally:

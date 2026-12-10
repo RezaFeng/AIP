@@ -495,9 +495,10 @@ def test_named_user_agent_share(tmp_path: Path) -> None:
                 base = f"/api/v1/agents/{agent_id}"
                 assert (
                     await client.post(
-                        f"{base}/sessions",
+                        "/api/v1/sessions",
                         headers=recipient,
                         json={
+                            "agent_id": agent_id,
                             "title": "mine",
                         },
                     )
@@ -562,27 +563,29 @@ def test_named_user_agent_share(tmp_path: Path) -> None:
                 assert (await client.get("/api/v1/agents/shared", headers=stranger)).json()["data"] == []
 
                 owner_session = await client.post(
-                    f"{base}/sessions",
+                    "/api/v1/sessions",
                     headers=owner,
                     json={
+                        "agent_id": agent_id,
                         "title": "owner history",
                     },
                 )
                 assert owner_session.status_code == 201
                 owner_session_id = owner_session.json()["data"]["id"]
                 recipient_session = await client.post(
-                    f"{base}/sessions",
+                    "/api/v1/sessions",
                     headers=recipient,
                     json={
+                        "agent_id": agent_id,
                         "title": "recipient history",
                     },
                 )
                 assert recipient_session.status_code == 201, recipient_session.text
                 recipient_session_id = recipient_session.json()["data"]["id"]
-                assert (await client.get(f"{base}/sessions", headers=recipient)).json()["data"]["total"] == 1
-                assert (await read_thread_messages(client, f"{base}/sessions/{owner_session_id}/messages", headers=recipient)).status_code == 404
-                assert (await read_thread_messages(client, f"{base}/sessions/{recipient_session_id}/messages", headers=owner)).status_code == 404
-                assert (await client.get(f"{base}/sessions/{recipient_session_id}", headers=stranger)).status_code == 404
+                assert (await client.get(f"/api/v1/sessions?agent_id={agent_id}", headers=recipient)).json()["data"]["total"] == 1
+                assert (await read_thread_messages(client, f"/api/v1/sessions/{owner_session_id}/messages", headers=recipient)).status_code == 404
+                assert (await read_thread_messages(client, f"/api/v1/sessions/{recipient_session_id}/messages", headers=owner)).status_code == 404
+                assert (await client.get(f"/api/v1/sessions/{recipient_session_id}", headers=stranger)).status_code == 404
                 foreign_artifact_id = str(uuid4())
                 recipient_artifact_id = str(uuid4())
                 async with sessions.begin() as db:
@@ -669,10 +672,10 @@ def test_named_user_agent_share(tmp_path: Path) -> None:
                         },
                     )
                 ).status_code == 200
-                assert (await client.get(f"{base}/sessions/{recipient_session_id}", headers=recipient)).status_code == 200
+                assert (await client.get(f"/api/v1/sessions/{recipient_session_id}", headers=recipient)).status_code == 200
                 assert (await client.delete(base, headers=owner)).status_code == 200
                 assert (await client.get("/api/v1/agents/shared", headers=recipient)).json()["data"] == []
-                assert (await client.get(f"{base}/sessions/{recipient_session_id}", headers=recipient)).status_code == 404
+                assert (await client.get(f"/api/v1/sessions/{recipient_session_id}", headers=recipient)).status_code == 404
         finally:
             app.dependency_overrides.pop(get_db_session, None)
             await engine.dispose()

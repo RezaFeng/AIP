@@ -405,7 +405,7 @@ async def submit_ag_ui_input(
     try:
         draft = SessionRunCreateIn(input_text=body.messages[-1].content, request_key=request_key, **props)
     except ValidationError:
-        raise protocol_conflict("会话输入或附件选项无效") from None
+        raise CustomException(status_code=400, custom_code=10006, detail="会话输入或附件选项无效") from None
     message_id = body.messages[-1].id
     if not 1 <= len(message_id) <= 128:
         raise protocol_conflict("用户消息 ID 为空或过长", reason=AgUiConflictReason.MESSAGE_ID_CONFLICT)

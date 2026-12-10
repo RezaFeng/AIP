@@ -16,36 +16,25 @@ depends_on = None
 
 def upgrade() -> None:
     # 1. 清理孤立的旧编排运行及其关联子表记录
+    orphan_runs_sql = "SELECT id FROM yp_agent_run WHERE session_id IS NULL AND orchestration_thread_id IS NOT NULL"
     op.execute(
         sa.text(
-            "DELETE FROM yp_agent_run_event WHERE run_id IN "
-            "(SELECT id FROM yp_agent_run WHERE session_id IS NULL AND orchestration_thread_id IS NOT NULL)"
+            f"DELETE FROM yp_agent_message_attachment WHERE message_id IN "
+            f"(SELECT id FROM yp_agent_run_message WHERE run_id IN ({orphan_runs_sql}))"
         )
     )
-    op.execute(
-        sa.text(
-            "DELETE FROM yp_agent_run_event_seq WHERE run_id IN "
-            "(SELECT id FROM yp_agent_run WHERE session_id IS NULL AND orchestration_thread_id IS NOT NULL)"
-        )
-    )
-    op.execute(
-        sa.text(
-            "DELETE FROM yp_agent_run_message WHERE run_id IN "
-            "(SELECT id FROM yp_agent_run WHERE session_id IS NULL AND orchestration_thread_id IS NOT NULL)"
-        )
-    )
-    op.execute(
-        sa.text(
-            "DELETE FROM yp_run_interrupt WHERE run_id IN "
-            "(SELECT id FROM yp_agent_run WHERE session_id IS NULL AND orchestration_thread_id IS NOT NULL)"
-        )
-    )
-    op.execute(
-        sa.text(
-            "DELETE FROM yp_run_skill WHERE run_id IN "
-            "(SELECT id FROM yp_agent_run WHERE session_id IS NULL AND orchestration_thread_id IS NOT NULL)"
-        )
-    )
+    for child_table in (
+        "yp_agent_run_event",
+        "yp_agent_run_event_seq",
+        "yp_agent_run_public_history",
+        "yp_agent_run_message",
+        "yp_run_interrupt",
+        "yp_run_skill",
+        "yp_run_tool",
+        "yp_run_mcp_tool",
+        "yp_tool_invocation",
+    ):
+        op.execute(sa.text(f"DELETE FROM {child_table} WHERE run_id IN ({orphan_runs_sql})"))
     op.execute(
         sa.text("DELETE FROM yp_agent_run WHERE session_id IS NULL AND orchestration_thread_id IS NOT NULL")
     )

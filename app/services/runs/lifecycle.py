@@ -33,6 +33,7 @@ from app.services.runs.hooks import (
     validate_checkpoint_thread_owner,
     write_committed_checkpoint,
 )
+from app.services.runs.streaming.bus import notify_run_event
 
 
 class RunConflictError(Exception):
@@ -495,8 +496,6 @@ def queue_run_notification(db: AsyncSession, run_id: str, *, terminal: bool = Fa
 
 
 async def drain_run_notifications(db: AsyncSession, *, redis_enabled: bool = False) -> None:
-    from app.services.runs.streaming.bus import notify_run_event
-
     pending: dict[str, bool] = db.info.pop("_pending_run_notifications", {})
     if not pending:
         return

@@ -12,12 +12,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.artifact import ArtifactState
 from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunCallFailure, RunCallKind, RunEventType
-from app.core.enums.tool import SessionApprovalMode, SessionApprovalScope, ToolEffect
+from app.core.enums.tool import SessionApprovalMode, SessionApprovalScope, ToolEffect, ToolInvocationState
 from app.core.settings import RunRuntimeSettings
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunEvent, RunInterrupt
-from app.models.tool import RunTool, UserTool, UserToolVersion
+from app.models.tool import RunTool, ToolInvocation, UserTool, UserToolVersion
 from app.services.auth.identity import audit
 from app.services.runs.events import append_tool_event
 from app.services.runs.interrupts import register_interrupt_handler
@@ -558,9 +558,6 @@ async def has_unverified_write_invocations(db: AsyncSession, run_ids: Sequence[s
     """检查给定运行集合中是否存在已完成/未知/执行中的写操作调用（兼容 099 后 MCP 与用户脚本工具）。"""
     if not run_ids:
         return False
-    from app.core.enums.tool import ToolInvocationState
-    from app.models.run import AgentRunEvent
-    from app.models.tool import ToolInvocation, UserToolVersion
 
     unknown = await db.scalar(
         select(AgentRunEvent.id)

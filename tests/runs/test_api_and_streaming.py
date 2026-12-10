@@ -36,10 +36,8 @@ from app.services.runs.streaming.ag_ui import (
 )
 from app.services.runs.streaming.bus import (
     LiveStreamSubscription,
-    RunEventSubscription,
     notify_run_event,
     read_uncommitted_live_deltas,
-    run_event_channel,
     run_stream_key,
 )
 from tests.support.ag_ui import environment, sse_events
@@ -71,19 +69,23 @@ async def completed_run(sessions):
 
 
 def test_only_ag_ui_conversation_routes_are_exposed() -> None:
-    """OpenAPI 不再公开旧提交、审批决定、原始事件或第二套历史接口。"""
+    """OpenAPI 不再公开旧提交、审批决定、原始事件、工作流或独立编排接口。"""
     paths = app.openapi()["paths"]
-    assert "post" in paths["/api/v1/agents/{agent_id}/ag-ui"]
-    assert "get" in paths["/api/v1/agents/{agent_id}/ag-ui/threads/{session_id}"]
+    assert "post" in paths["/api/v1/ag-ui"]
+    assert "get" in paths["/api/v1/ag-ui/threads/{session_id}"]
     assert "/api/v1/runs" not in paths
-    assert "post" not in paths["/api/v1/agents/{agent_id}/sessions/{session_id}/runs"]
+    assert "post" not in paths.get("/api/v1/sessions/{session_id}/runs", {})
     assert "/api/v1/runs/{run_id}/interrupt" in paths
+    assert "/api/v1/runs/{run_id}/children" in paths
     for path in (
         "/api/v1/runs/{run_id}/approval",
         "/api/v1/runs/{run_id}/approval/decision",
         "/api/v1/runs/{run_id}/events",
         "/api/v1/runs/{run_id}/snapshot",
-        "/api/v1/agents/{agent_id}/sessions/{session_id}/messages",
+        "/api/v1/agents/{agent_id}/sessions",
+        "/api/v1/agents/{agent_id}/ag-ui",
+        "/api/v1/workflows",
+        "/api/v1/orchestration/threads",
     ):
         assert path not in paths
     assert "protocol" not in {parameter["name"] for parameter in paths["/api/v1/runs/{run_id}/stream"]["get"]["parameters"]}
@@ -165,7 +167,7 @@ def test_stream_ticket_scope_and_resource_authorization(tmp_path: Path, monkeypa
             ).status_code == 401
             messages = (await client.get(base + "/messages", headers=headers)).json()["data"]
             assert [item["content"] for item in messages] == ["公开问题", "公开回答"]
-            thread = await client.get("/api/v1/agents/1/ag-ui/threads/session", headers=headers)
+            thread = await client.get("/api/v1/ag-ui/threads/session", headers=headers)
             assert thread.headers["cache-control"] == "no-store"
             assert "messageDetails" in thread.json()["data"]
 
@@ -258,6 +260,8 @@ def test_stream_buffer_coalesces_deltas_and_bounds_chunks(tmp_path: Path) -> Non
                 await connection.run_sync(Base.metadata.create_all)
             async with sessions.begin() as db:
                 run = await create_run(db, 1, input_text="coalesce")
+                run.session_id = "coalesce-session"
+                await db.flush()
                 token = (await claim_run(db, run.id)).lease_token
 
             long_tail = "长" * 2600
@@ -552,9 +556,6 @@ def test_run_event_notifier_redis_pubsub_and_fallback(monkeypatch: pytest.Monkey
 
     async def exercise() -> None:
         await notify_run_event("run-off", 3, redis_enabled=False)
-        async with RunEventSubscription("run-off", redis_enabled=False) as sub:
-            woke = await sub.wait(timeout=0.03)
-            assert woke is False
 
         fake = FakeRedis()
 
@@ -563,21 +564,15 @@ def test_run_event_notifier_redis_pubsub_and_fallback(monkeypatch: pytest.Monkey
 
         monkeypatch.setattr(stream_module, "get_redis_pool", fake_pool)
 
-        async with RunEventSubscription("run-live", redis_enabled=True) as sub:
-            async with LiveStreamSubscription({run_stream_key("run-live"): "0-0"}, redis_enabled=True) as live_sub:
-                await notify_run_event("run-live", 5, redis_enabled=True)
-                assert fake.published == [(run_event_channel("run-live"), "5")]
-                woke = await sub.wait(timeout=1.0)
-                assert woke is True
-                stream_items = await live_sub.read(timeout=1.0)
-                assert len(stream_items) == 1
-                assert stream_items[0][1]["kind"] == "pg"
-                assert stream_items[0][1]["sequence"] == 5
+        async with LiveStreamSubscription({run_stream_key("run-live"): "0-0"}, redis_enabled=True) as live_sub:
+            await notify_run_event("run-live", 5, redis_enabled=True)
+            stream_items = await live_sub.read(timeout=1.0)
+            assert len(stream_items) == 1
+            assert stream_items[0][1]["kind"] == "pg"
+            assert stream_items[0][1]["sequence"] == 5
 
         fake.fail = True
         await notify_run_event("run-live", 6, redis_enabled=True)
-        async with RunEventSubscription("run-live", redis_enabled=True) as broken_sub:
-            assert await broken_sub.wait(timeout=0.03) is False
 
     asyncio.run(exercise())
 

@@ -235,7 +235,7 @@ def test_call_api_and_session_history_authorization(tmp_path: Path, monkeypatch)
                 assert answer["metrics"]["elapsed_ms"] >= 0
                 assert "不应公开的参数和正文" not in history.text
                 assert messages[-1]["role"] == "user" and messages[-1]["calls"][0]["status"] == "failed"
-                totals_url = f"/api/v1/agents/1/sessions/{session.id}/metrics"
+                totals_url = f"/api/v1/sessions/{session.id}/metrics"
                 totals = await client.get(totals_url)
                 assert totals.status_code == 200, totals.text
                 assert totals.headers["cache-control"] == "no-store"

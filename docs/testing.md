@@ -74,7 +74,7 @@ npm --prefix web run build
 | Skill 不可变包、标准兼容与动态加载 | `tests/skills/` |
 | Tool 源、脚本执行、审批鉴权与内置会话文件 | `tests/tools/` |
 | Worker 监控、日志与重启补偿 | `tests/worker/` |
-| 多 Agent 编排、读路径与 Workflow | `tests/orchestration/`（Workflow 见 `tests/orchestration/test_workflows.py`） |
+| 统一对话与多 Agent 委派 | `tests/sessions/`（委派与多路复用流见 `tests/sessions/test_delegation.py`） |
 | 数据库迁移与表结构 | `tests/db/` |
 | CLI、部署与基础运行冒烟 | `tests/ops/`、`tests/e2e/` |
 

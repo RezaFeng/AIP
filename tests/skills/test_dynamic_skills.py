@@ -170,13 +170,13 @@ def test_remove_16_limit_search_and_temp_mount_apis(tmp_path: Path, monkeypatch:
                 assert len(filtered_items) == 2
                 assert all("finance-audit" in item["name"] for item in filtered_items)
 
-                session_resp_1 = await client.post(f"/api/v1/agents/{agent_id}/sessions", headers=headers, json={"title": "temp mount 1"})
+                session_resp_1 = await client.post("/api/v1/sessions", headers=headers, json={"agent_id": agent_id, "title": "temp mount 1"})
                 assert session_resp_1.status_code == 201
                 session_id_1 = session_resp_1.json()["data"]["id"]
 
                 async with client.stream(
                     "POST",
-                    f"/api/v1/agents/{agent_id}/ag-ui",
+                    "/api/v1/ag-ui",
                     headers=headers,
                     json={
                         "threadId": session_id_1,
@@ -191,13 +191,13 @@ def test_remove_16_limit_search_and_temp_mount_apis(tmp_path: Path, monkeypatch:
                     assert ag_ui_resp_1.status_code == 200
                     run_id_1 = ag_ui_resp_1.headers["X-Y-Point-Run-ID"]
 
-                session_resp_2 = await client.post(f"/api/v1/agents/{agent_id}/sessions", headers=headers, json={"title": "temp mount 2"})
+                session_resp_2 = await client.post("/api/v1/sessions", headers=headers, json={"agent_id": agent_id, "title": "temp mount 2"})
                 assert session_resp_2.status_code == 201
                 session_id_2 = session_resp_2.json()["data"]["id"]
 
                 async with client.stream(
                     "POST",
-                    f"/api/v1/agents/{agent_id}/ag-ui",
+                    "/api/v1/ag-ui",
                     headers=headers,
                     json={
                         "threadId": session_id_2,
@@ -213,7 +213,7 @@ def test_remove_16_limit_search_and_temp_mount_apis(tmp_path: Path, monkeypatch:
                     run_id_2 = ag_ui_resp_2.headers["X-Y-Point-Run-ID"]
 
                 bad_mount = await client.post(
-                    f"/api/v1/agents/{agent_id}/ag-ui",
+                    "/api/v1/ag-ui",
                     headers=headers,
                     json={
                         "threadId": session_id_2,
@@ -263,23 +263,21 @@ def test_workspace_dispatch_fallback_supports_temp_skill_ids(tmp_path: Path, mon
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                 login = await client.post("/api/v1/auth/login", json={"identifier": "dyn-owner", "password": "StrongPassword123"})
                 headers = {"Authorization": f"Bearer {login.json()['data']['access_token']}"}
-                ws_thread_id = str(uuid4())
-                thread_resp = await client.post("/api/v1/orchestration/threads", headers=headers, json={"id": ws_thread_id})
-                assert thread_resp.status_code == 201, thread_resp.text
-                thread_id = thread_resp.json()["data"]["id"]
+                sess_resp = await client.post("/api/v1/sessions", headers=headers, json={"title": "通用技能挂载"})
+                assert sess_resp.status_code == 201, sess_resp.text
+                session_id = sess_resp.json()["data"]["id"]
 
-                dispatch_resp = await client.post(
-                    f"/api/v1/orchestration/threads/{thread_id}/dispatch",
+                submit_resp = await client.post(
+                    "/api/v1/ag-ui",
                     headers=headers,
                     json={
-                        "mode": "auto",
-                        "request_id": str(uuid4()),
-                        "expected_version": 1,
-                        "message": "按财务对账指南回答",
-                        "skill_ids": [skill_ids[0], skill_ids[1]],
+                        "threadId": session_id,
+                        "runId": str(uuid4()),
+                        "messages": [{"id": str(uuid4()), "role": "user", "content": "按财务对账指南回答"}],
+                        "forwardedProps": {"skill_ids": [skill_ids[0], skill_ids[1]]},
                     },
                 )
-                assert dispatch_resp.status_code == 201, dispatch_resp.text
+                assert submit_resp.status_code == 200, submit_resp.text
 
             async with sessions() as db:
                 run = await db.scalar(select(AgentRun).order_by(AgentRun.create_time.desc()))

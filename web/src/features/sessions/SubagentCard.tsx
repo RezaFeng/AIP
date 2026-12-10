@@ -20,9 +20,9 @@ export type SubagentCardProps = {
 };
 
 const SubagentCard = memo(function SubagentCard({ live, summary, onRefreshParent }: SubagentCardProps) {
-  const runId = live?.run.id ?? summary?.run_id ?? "";
+  const runId = live?.run.id ?? summary?.id ?? "";
   const state = live?.run.state ?? summary?.state ?? "queued";
-  const interruptKind = live?.run.interrupt_kind ?? null;
+  const interruptKind = live?.run.interrupt_kind ?? summary?.interrupt_kind ?? null;
   const active = !isTerminalRunState(state);
   const needsAttention = state === "interrupted" && interruptKind !== "delegation";
   const [expanded, setExpanded] = useState(needsAttention);
@@ -31,12 +31,12 @@ const SubagentCard = memo(function SubagentCard({ live, summary, onRefreshParent
   const title =
     live?.run.display_name
     || summary?.display_name
-    || summary?.name
+    || summary?.agent_name
     || (live?.run.agent_id != null ? `Agent #${live.run.agent_id}` : "临时子代理");
   const failureCode = live?.run.failure_code ?? summary?.failure_code ?? null;
   const answer = live ? processAnswer(live.process) : (summary?.answer ?? "");
-  const elapsed = summary?.elapsed_ms ?? null;
-  const tokens = live?.run.reported_total_tokens ?? summary?.total_tokens ?? null;
+  const elapsed = summary?.metrics?.elapsed_ms ?? null;
+  const tokens = live?.run.reported_total_tokens ?? summary?.metrics?.total_tokens ?? null;
 
   return (
     <div className="sessions-subagent-card" data-subagent-run-id={runId}>

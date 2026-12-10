@@ -547,7 +547,7 @@ def test_model_failure_blocks_selection_until_retested(tmp_path: Path, monkeypat
                 assert options[0]['selectable'] is False and options[0]['notice']
                 response = await client.post('/api/v1/agents',json={'name':'再次新建','default_model_id':1})
                 assert response.status_code == 409 and response.json()['data']['reason'] == expected
-                response = await client.get('/api/v1/agents/1/sessions/'+'s'*36+'/models')
+                response = await client.get('/api/v1/sessions/'+'s'*36+'/models')
                 assert response.status_code == 200, response.text
                 assert response.json()['data'][0]['selectable'] is False
                 async with httpx.AsyncClient(transport=httpx.MockTransport(accepted)) as probe_client:
