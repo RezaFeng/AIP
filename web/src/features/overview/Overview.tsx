@@ -9,7 +9,7 @@ import RunStatus from "@/features/runs/RunStatus";
 import { PlatformRunList } from "@/features/runs/PlatformHistory";
 import { listPlatformRuns, platformWindows, type PlatformWindow } from "@/features/runs/platform-api";
 import { LoadError, SessionDirectory, useRunAgentDirectory, type Update } from "@/features/runs/SessionDirectory";
-import { positiveInteger, runHref, sessionHref, traceTime } from "@/features/runs/run-view";
+import { runHref, sessionHref, traceTime } from "@/features/runs/run-view";
 import "@/styles/run-trace.css";
 import "@/styles/overview.css";
 
@@ -53,9 +53,9 @@ function AgentOverview({ directory }: { directory: ReturnType<typeof useRunAgent
   </section>;
 }
 
-function SessionOverview({ agent, session, historySearch }: { agent: number; session: string; historySearch: string }) {
-  const fetchRuns = useCallback(() => listSessionRuns(agent, session), [agent, session]);
-  const fetchMetrics = useCallback(() => getSessionMetrics(agent, session), [agent, session]);
+function SessionOverview({ session, historySearch }: { session: string; historySearch: string }) {
+  const fetchRuns = useCallback(() => listSessionRuns(session), [session]);
+  const fetchMetrics = useCallback(() => getSessionMetrics(session), [session]);
   const runs = useResourceQuery(fetchRuns, null);
   const metrics = useResourceQuery(fetchMetrics, null);
   const recent = runs.error ? [] : Array.from(new Map(runs.data?.items.map(run => [run.id, run])).values());
@@ -79,7 +79,7 @@ function SessionOverview({ agent, session, historySearch }: { agent: number; ses
     {metrics.error && <LoadError error="会话统计暂时无法加载" retry={metrics.refresh} />}
     <div className="overview-list-heading">
       <h3 className="overview-list-title">此会话最近执行</h3>
-      <Link className="trace-link" to={sessionHref(agent, session)}>打开会话</Link>
+      <Link className="trace-link" to={sessionHref(session)}>打开对话</Link>
     </div>
     {runs.error ? <LoadError error="最近执行暂时无法加载" retry={runs.refresh} />
       : runs.loading ? <Skeleton active paragraph={{ rows: 3 }} />
@@ -128,7 +128,6 @@ export default function Overview({ admin }: { admin: boolean }) {
   const [params, setParams] = useSearchParams();
   const navigate = useNavigate();
   const directory = useRunAgentDirectory(params, true, true);
-  const agent = positiveInteger(params.get("agent"));
   const session = params.get("session");
   const historySearch = params.size ? "?" + params.toString() : "";
   const update: Update = changes => {
@@ -141,20 +140,23 @@ export default function Overview({ admin }: { admin: boolean }) {
   };
 
   return <div className="workspace overview-page">
-    <PageHeader title="我的工作区" actions={<Button type="primary" icon={<Plus size={16} />} onClick={() => navigate("/agents/new")}>新建 Agent</Button>} />
+    <PageHeader title="我的工作区" actions={<>
+      <Button onClick={() => navigate("/chat")}>开始对话</Button>
+      <Button type="primary" icon={<Plus size={16} />} onClick={() => navigate("/agents/new")}>新建 Agent</Button>
+    </>} />
     <div className="overview-grid">
       <AgentOverview directory={directory} />
       <div className="overview-run-column">
         <section className="overview-panel" aria-labelledby="overview-runs">
           <header className="overview-section-heading">
-            <h2 id="overview-runs">会话运行</h2>
+            <h2 id="overview-runs">对话运行</h2>
             <Link className="trace-link" to={"/history" + historySearch}>执行历史 <ArrowUpRight size={14} aria-hidden /></Link>
           </header>
           <div className="overview-scope" role="group" aria-label="运行统计范围">
             <SessionDirectory params={params} update={update} directory={directory} showErrors={false} />
           </div>
-          {agent && session ? <SessionOverview key={agent + ":" + session} agent={agent} session={session} historySearch={historySearch} /> :
-            <p className="overview-note overview-prompt">选择会话后查看执行记录与用量。</p>}
+          {session ? <SessionOverview key={session} session={session} historySearch={historySearch} /> :
+            <p className="overview-note overview-prompt">选择对话会话后查看执行记录与用量。</p>}
         </section>
         {admin && <PlatformOverview />}
       </div>

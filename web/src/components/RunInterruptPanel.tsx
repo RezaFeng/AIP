@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Button, Skeleton } from "antd";
 import {
   ApiError,
   getRunInterrupt,
+  resolveRunInterrupt,
   type AskUserAnswer,
   type InterruptActionDecision,
   type InterruptDecision,
@@ -20,7 +21,7 @@ export default function RunInterruptPanel({
 }: {
   runId: string;
   refreshKey?: number | string;
-  onResume: (
+  onResume?: (
     interruptId: string,
     decision: InterruptDecision,
     decisions?: InterruptActionDecision[],
@@ -33,6 +34,8 @@ export default function RunInterruptPanel({
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const onRefreshRef = useRef(onRefreshRun);
+  onRefreshRef.current = onRefreshRun;
 
   const loadInterrupt = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
@@ -47,14 +50,14 @@ export default function RunInterruptPanel({
       if (failure instanceof ApiError && failure.status === 404) {
         setInterrupt(null);
         setError(null);
-        onRefreshRun?.();
+        onRefreshRef.current?.();
       } else {
         setError(failure instanceof Error ? failure.message : "读取中断详情失败");
       }
     } finally {
       if (!signal?.aborted) setLoading(false);
     }
-  }, [runId, onRefreshRun]);
+  }, [runId]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -72,12 +75,22 @@ export default function RunInterruptPanel({
     setSubmitting(true);
     setError(null);
     try {
-      await onResume(interrupt.id, payload.decision, payload.decisions, payload.scope ?? "once", payload.answer);
-      onRefreshRun?.();
+      if (onResume) {
+        await onResume(interrupt.id, payload.decision, payload.decisions, payload.scope ?? "once", payload.answer);
+      } else {
+        await resolveRunInterrupt(runId, {
+          interrupt_id: interrupt.id,
+          decision: payload.decision,
+          decisions: payload.decisions,
+          scope: payload.scope ?? "once",
+          answer: payload.answer,
+        });
+      }
+      onRefreshRef.current?.();
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "提交中断结果失败");
       await loadInterrupt();
-      onRefreshRun?.();
+      onRefreshRef.current?.();
     } finally {
       setSubmitting(false);
     }

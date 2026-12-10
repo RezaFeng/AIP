@@ -26,6 +26,7 @@ import {
 import { modelAccessFailures } from "@/lib/model-failures";
 import { RunCallRow } from "./RunCalls";
 import { MessageContent } from "./MessageContent";
+import "@/styles/chat-activity.css";
 
 function renderStepIcon(status: TaskItemStatus, active: boolean) {
   if (status === "completed") return <CheckCircle2 size={14} className="run-task-icon run-task-icon-completed" aria-hidden="true" />;

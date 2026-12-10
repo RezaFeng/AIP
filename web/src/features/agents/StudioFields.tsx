@@ -73,11 +73,6 @@ export default function StudioFields({ agent, draft, limits, section, form, dire
           <Input maxLength={128} showCount />
         </Form.Item>
         <Form.Item name="description" label="描述"><Input.TextArea rows={3} maxLength={1024} showCount /></Form.Item>
-        <Form.Item name="workspace_aliases" label="工作区别名" extra="用于在工作区匹配此 Agent，最多 8 个。" rules={[{ validator: async (_, aliases?: string[]) => {
-          if (aliases?.some(alias => !alias.trim() || alias.trim().length > 64)) throw new Error("每个别名须为 1 至 64 个字符");
-        } }]}>
-          <Select mode="tags" maxCount={8} placeholder="输入别名后按回车" />
-        </Form.Item>
         <Form.Item name="welcome_message" label="欢迎语"><Input.TextArea rows={3} maxLength={2048} /></Form.Item>
         <Form.Item name="enabled" label="启用" valuePropName="checked"><Switch /></Form.Item>
     </StudioSectionPanel>
@@ -119,11 +114,17 @@ export default function StudioFields({ agent, draft, limits, section, form, dire
     <StudioSectionPanel name="tools" current={section}>
         <Form.Item
           name="builtin_capabilities"
-          label="代码执行"
-          getValueProps={(value?: string[]) => ({ checked: Array.isArray(value) && value.includes("code_execution") })}
-          getValueFromEvent={(checked: boolean) => (checked ? ["code_execution"] : [])}
+          label="平台内置能力"
+          extra="代码执行开放共享沙箱运行能力；子代理委派允许在对话中并行调度其他已建专职 Agent 或临时子代理。"
         >
-          <Switch />
+          <Select
+            mode="multiple"
+            placeholder="选择启用的内置能力"
+            options={[
+              { value: "code_execution", label: "代码执行（共享沙箱）" },
+              { value: "subagent_delegation", label: "子代理委派（多 Agent 协作）" },
+            ]}
+          />
         </Form.Item>
         <Space wrap>
           <Button size="small" loading={toolDirectory.loading} onClick={() => void toolDirectory.refresh()}>刷新工具状态</Button>

@@ -17,13 +17,12 @@ export type User = {
 
 export type ModelThinkingMode = "auto" | "enabled" | "disabled";
 
-export type BuiltinCapability = "code_execution";
+export type BuiltinCapability = "code_execution" | "subagent_delegation";
 
 export type Agent = {
   id: number;
   name: string;
   description: string | null;
-  workspace_aliases?: string[] | null;
   icon: string | null;
   system_prompt: string;
   prompt_version?: number;
@@ -299,7 +298,6 @@ export const importModels = (provider_id: number, models: { external_id: string;
 export type AgentDraft = {
   name: string;
   description?: string | null;
-  workspace_aliases?: string[] | null;
   system_prompt: string;
   welcome_message?: string | null;
   default_model_id?: number;
@@ -523,7 +521,8 @@ export type AgentSession = {
   source_run_id?: string | null;
   source_checkpoint_id?: string | null;
   id: string;
-  agent_id: number;
+  agent_id: number | null;
+  agent_name?: string | null;
   thread_id: string;
   model_id: number | null;
   title: string;
@@ -532,6 +531,27 @@ export type AgentSession = {
   version: number;
   create_time: string;
   update_time: string;
+};
+export type ChatAgentOption = {
+  id: number;
+  name: string;
+  description: string | null;
+  enabled: boolean;
+  selectable: boolean;
+  reason: string | null;
+  notice: string | null;
+};
+export type SubagentRunSummary = {
+  run_id: string;
+  agent_id: number | null;
+  name: string;
+  display_name: string | null;
+  state: string;
+  failure_code: string | null;
+  elapsed_ms: number | null;
+  total_tokens: number | null;
+  answer: string;
+  artifacts: MessageArtifact[];
 };
 export type AgentSessionPage = { items: AgentSession[]; total: number; page: number; page_size: number };
 export type ArtifactPreview = {
@@ -592,6 +612,7 @@ export type SessionMessage = {
   failure_code?: string | null;
   metrics?: RunMetrics | null;
   task_list?: TaskListSnapshot | null;
+  subagents?: SubagentRunSummary[];
 };
 export type RunDiagnosticPhase = "queued" | "interrupted" | "waiting_for_model" | "model_responding" | "executing_tool" | "cancelling" | "executor_lease_expired" | "terminal" | "unknown";
 export type RunDiagnostics = {
@@ -601,10 +622,31 @@ export type RunDiagnostics = {
   phase_started_at: string | null;
   queue_wait_ms: number | null;
 };
-export type SessionRun = { context_budget?: ContextBudget | null; task_list?: TaskListSnapshot | null; agent_builtin_capabilities?: BuiltinCapability[]; reported_total_tokens?: number; model_id?: number | null; id: string; session_id: string | null; agent_id: number | null; state: string; failure_code: string | null; create_time: string; update_time: string;
-  event_seq?: number; diagnostics?: RunDiagnostics;
-  prompt_version?: number | null; model_call_count?: number; max_model_calls?: number | null;
-  tool_call_count?: number; max_tool_calls?: number | null; max_total_tokens?: number | null;
+export type SessionRun = {
+  context_budget?: ContextBudget | null;
+  task_list?: TaskListSnapshot | null;
+  agent_builtin_capabilities?: BuiltinCapability[];
+  reported_total_tokens?: number;
+  model_id?: number | null;
+  id: string;
+  session_id: string | null;
+  agent_id: number | null;
+  parent_run_id?: string | null;
+  display_name?: string | null;
+  run_kind?: "main" | "subagent";
+  interrupt_kind?: InterruptKind | null;
+  state: string;
+  failure_code: string | null;
+  create_time: string;
+  update_time: string;
+  event_seq?: number;
+  diagnostics?: RunDiagnostics;
+  prompt_version?: number | null;
+  model_call_count?: number;
+  max_model_calls?: number | null;
+  tool_call_count?: number;
+  max_tool_calls?: number | null;
+  max_total_tokens?: number | null;
 };
 export type RunMessage = Pick<SessionMessage, "role" | "content" | "create_time" | "attachments" | "artifacts">;
 export type WorkerStatus = {
@@ -647,59 +689,117 @@ export type RunInterrupt = {
 };
 export type SessionRunPage = { items: SessionRun[]; total: number; page: number; page_size: number };
 
-function sessionPath(agentId: number, sessionId?: string): string {
-  return `/agents/${agentId}/sessions${sessionId ? `/${encodeURIComponent(sessionId)}` : ""}`;
+function sessionPath(sessionId?: string): string {
+  return `/sessions${sessionId ? `/${encodeURIComponent(sessionId)}` : ""}`;
 }
 
-export function listAgentSessions(agentId: number, page: number, archived: boolean, search: string): Promise<AgentSessionPage> {
-  const query = new URLSearchParams({ page: String(page), page_size: "20", archived: String(archived) });
-  if (search.trim()) query.set("search", search.trim());
-  return request(`${sessionPath(agentId)}?${query}`);
+export const listChatAgents = (signal?: AbortSignal): Promise<ChatAgentOption[]> =>
+  request("/sessions/agents", { signal });
+
+export const listGeneralModels = (signal?: AbortSignal): Promise<SessionModelOption[]> =>
+  request("/sessions/models", { signal });
+
+export function listSessions(params?: {
+  page?: number;
+  pageSize?: number;
+  archived?: boolean;
+  search?: string;
+  agentId?: number;
+  generalOnly?: boolean;
+}, signal?: AbortSignal): Promise<AgentSessionPage> {
+  const query = new URLSearchParams({
+    page: String(params?.page ?? 1),
+    page_size: String(params?.pageSize ?? 20),
+  });
+  if (params?.archived !== undefined) query.set("archived", String(params.archived));
+  if (params?.search?.trim()) query.set("search", params.search.trim());
+  if (params?.agentId !== undefined) query.set("agent_id", String(params.agentId));
+  if (params?.generalOnly) query.set("general_only", "true");
+  return request(`${sessionPath()}?${query}`, { signal });
 }
-export const createAgentSession = (agentId: number, title: string): Promise<AgentSession> => request(sessionPath(agentId), { method: "POST", body: JSON.stringify({ title }) });
-export const createSessionBranch = (agentId: number, sessionId: string, runId: string, branchId: string): Promise<AgentSession> =>
-  request(`${sessionPath(agentId, sessionId)}/runs/${encodeURIComponent(runId)}/branches`, { method: "POST", body: JSON.stringify({ branch_id: branchId }) });
-export const getAgentSession = (agentId: number, sessionId: string): Promise<AgentSession> => request(sessionPath(agentId, sessionId));
-export const listSessionModels = (agentId: number, sessionId: string, signal?: AbortSignal): Promise<SessionModelOption[]> =>
-  request(`${sessionPath(agentId, sessionId)}/models`, { signal });
-export const updateAgentSession = (agentId: number, session: AgentSession, changes: { title?: string; archived?: boolean; model_id?: number }): Promise<AgentSession> => request(sessionPath(agentId, session.id), { method: "PUT", body: JSON.stringify({ ...changes, expected_version: session.version }) });
-export const getSessionApprovalPolicy = (agentId: number, sessionId: string, signal?: AbortSignal): Promise<SessionApprovalPolicy> => request(`${sessionPath(agentId, sessionId)}/approval-policy`, { signal });
-export const revokeSessionApprovalPolicy = (agentId: number, sessionId: string, version: number, toolId?: number): Promise<SessionApprovalPolicy> => request(`${sessionPath(agentId, sessionId)}/approval-policy?expected_version=${version}${toolId ? `&tool_id=${toolId}` : ""}`, { method: "DELETE" });
-export const deleteAgentSession = (agentId: number, sessionId: string): Promise<void> => request(sessionPath(agentId, sessionId), { method: "DELETE" });
-export const getSessionMetrics = (agentId: number, sessionId: string, signal?: AbortSignal): Promise<SessionMetrics> =>
-  request(`${sessionPath(agentId, sessionId)}/metrics`, { signal });
-export const listSessionRuns = (agentId: number, sessionId: string, page = 1, signal?: AbortSignal): Promise<SessionRunPage> =>
-  request(`${sessionPath(agentId, sessionId)}/runs?page=${page}&page_size=20`, { signal });
+
+export const createSession = (draft: { title?: string; agent_id?: number | null; model_id?: number | null }): Promise<AgentSession> =>
+  request(sessionPath(), { method: "POST", body: JSON.stringify(draft) });
+
+export const createSessionBranch = (sessionId: string, runId: string, branchId: string): Promise<AgentSession> =>
+  request(`${sessionPath(sessionId)}/runs/${encodeURIComponent(runId)}/branches`, {
+    method: "POST",
+    body: JSON.stringify({ branch_id: branchId }),
+  });
+
+export const getSession = (sessionId: string, signal?: AbortSignal): Promise<AgentSession> =>
+  request(sessionPath(sessionId), { signal });
+
+export const listSessionModels = (sessionId: string, signal?: AbortSignal): Promise<SessionModelOption[]> =>
+  request(`${sessionPath(sessionId)}/models`, { signal });
+
+export const updateSession = (
+  session: AgentSession,
+  changes: { title?: string; archived?: boolean; model_id?: number },
+): Promise<AgentSession> =>
+  request(sessionPath(session.id), {
+    method: "PUT",
+    body: JSON.stringify({ ...changes, expected_version: session.version }),
+  });
+
+export const getSessionApprovalPolicy = (sessionId: string, signal?: AbortSignal): Promise<SessionApprovalPolicy> =>
+  request(`${sessionPath(sessionId)}/approval-policy`, { signal });
+
+export const revokeSessionApprovalPolicy = (
+  sessionId: string,
+  version: number,
+  toolId?: number,
+): Promise<SessionApprovalPolicy> =>
+  request(`${sessionPath(sessionId)}/approval-policy?expected_version=${version}${toolId ? `&tool_id=${toolId}` : ""}`, {
+    method: "DELETE",
+  });
+
+export const deleteSession = (sessionId: string): Promise<void> =>
+  request(sessionPath(sessionId), { method: "DELETE" });
+
+export const getSessionMetrics = (sessionId: string, signal?: AbortSignal): Promise<SessionMetrics> =>
+  request(`${sessionPath(sessionId)}/metrics`, { signal });
+
+export const listSessionRuns = (
+  sessionId: string,
+  page = 1,
+  signal?: AbortSignal,
+  includeSubagents = false,
+): Promise<SessionRunPage> =>
+  request(`${sessionPath(sessionId)}/runs?page=${page}&page_size=20${includeSubagents ? "&include_subagents=true" : ""}`, { signal });
+
 export type AgUiThread = {
   inheritedMessageCount?: number;
-  threadId: string; version: number; messages: Message[]; approvalPolicy?: SessionApprovalPolicy;
+  threadId: string;
+  version: number;
+  messages: Message[];
+  approvalPolicy?: SessionApprovalPolicy;
   messageDetails: Record<string, Omit<SessionMessage, "content" | "role">>;
 };
 export type AgUiStream = { runId: string; after: number; response: Response };
-export const getAgUiThread = (agentId: number, sessionId: string, signal?: AbortSignal): Promise<AgUiThread> =>
-  request(`/agents/${agentId}/ag-ui/threads/${encodeURIComponent(sessionId)}`, { signal });
+export const getAgUiThread = (sessionId: string, signal?: AbortSignal): Promise<AgUiThread> =>
+  request(`/ag-ui/threads/${encodeURIComponent(sessionId)}`, { signal });
 
 /** Submit exactly one protocol attempt. Network retries reuse the original input and IDs. */
-export const openAgUiRun = (agentId: number, input: RunAgentInput) => openAgUiStream(`/agents/${agentId}/ag-ui`, input);
+export const openAgUiRun = (input: RunAgentInput) => openAgUiStream("/ag-ui", input);
 
-export const issueOrchestrationStreamTicket = (threadId: string): Promise<{ expires_in: number }> =>
-  request(`/orchestration/threads/${encodeURIComponent(threadId)}/stream-ticket`, { method: "POST" });
-
-export const orchestrationStreamUrl = (threadId: string, after: number, runCursors: Record<string, number>): string => {
-  const query = new URLSearchParams({ after: String(after) });
-  if (Object.keys(runCursors).length) query.set("run_cursors", JSON.stringify(runCursors));
-  return `${API_ROOT}/orchestration/threads/${encodeURIComponent(threadId)}/stream?${query}`;
-};
-
-export const resolveOrchestrationRunInterrupt = (
-  threadId: string,
+export const resolveRunInterrupt = (
   runId: string,
-  body: { interrupt_id: string; decision: InterruptDecision; decisions?: InterruptActionDecision[]; answer?: AskUserAnswer; scope?: SessionApprovalScope },
-): Promise<void> =>
-  request(`/orchestration/threads/${encodeURIComponent(threadId)}/runs/${encodeURIComponent(runId)}/interrupt`, {
+  body: {
+    interrupt_id: string;
+    decision: InterruptDecision;
+    decisions?: InterruptActionDecision[];
+    answer?: AskUserAnswer;
+    scope?: SessionApprovalScope;
+  },
+): Promise<RunInterrupt> =>
+  request(`/runs/${encodeURIComponent(runId)}/interrupt`, {
     method: "POST",
     body: JSON.stringify(body),
   });
+
+export const getRunChildren = (runId: string, signal?: AbortSignal): Promise<SessionRun[]> =>
+  request(`/runs/${encodeURIComponent(runId)}/children`, { signal });
 
 async function openAgUiStream(path: string, input: RunAgentInput): Promise<AgUiStream> {
   const response = await authorizedFetch(path, {
@@ -747,8 +847,11 @@ export async function uploadChatFile(file: File): Promise<UploadedArtifact> {
   const items = await request<UploadedArtifact[]>("/artifacts/uploads", { method: "POST", body: form });
   return items[0];
 }
-export const checkSessionAttachments = (agentId: number, sessionId: string, draft: { artifact_ids: string[]; context_artifact_ids: string[] }): Promise<{ valid: boolean; context_bytes: number }> =>
-  request(`${sessionPath(agentId, sessionId)}/attachments/check`, {
+export const checkSessionAttachments = (
+  sessionId: string,
+  draft: { artifact_ids: string[]; context_artifact_ids: string[] },
+): Promise<{ valid: boolean; context_bytes: number }> =>
+  request(`${sessionPath(sessionId)}/attachments/check`, {
     method: "POST",
     body: JSON.stringify({ artifact_ids: draft.artifact_ids, context_artifact_ids: draft.context_artifact_ids }),
   });

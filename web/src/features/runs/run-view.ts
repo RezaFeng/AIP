@@ -1,38 +1,45 @@
 import type { AgUiFrame, CallActivity } from "@/lib/ag-ui";
 import type { RunCall } from "@/lib/api";
 import { serverTime } from "@/lib/chat-format";
+import { RUN_STATE_LABELS } from "@/lib/run-labels";
 
-export const runLabels: Record<string, string> = {
-  queued: "排队中", running: "运行中", interrupted: "等待确认", cancel_requested: "取消中",
-  completed: "已完成", failed: "失败", cancelled: "已取消", timed_out: "已超时",
-};
+export const runLabels: Record<string, string> = RUN_STATE_LABELS;
 
 export const callLabels: Record<string, string> = {
-  mcp: "MCP", tool: "Tool", skill: "Skill", plan: "任务规划",
+  mcp: "MCP",
+  tool: "Tool",
+  skill: "Skill",
+  plan: "任务规划",
 };
 
 export const callStates: Record<string, string> = {
-  running: "执行中", succeeded: "成功", failed: "失败", interrupted: "结果未确认",
+  running: "执行中",
+  succeeded: "成功",
+  failed: "失败",
+  interrupted: "结果未确认",
 };
 
 export const runHref = (id: string) => "/runs/" + encodeURIComponent(id);
-export const sessionHref = (agent: number, id: string) => "/agents/" + agent + "/sessions/" + encodeURIComponent(id);
-export function sessionHistoryHref(agent: number, id: string, archived: boolean, shared: boolean) {
-  const params = new URLSearchParams({ agent: String(agent), session: id });
+export const sessionHref = (id: string) => "/chat/" + encodeURIComponent(id);
+
+export function sessionHistoryHref(id: string, archived: boolean) {
+  const params = new URLSearchParams({ session: id });
   if (archived) params.set("archive", "1");
-  if (shared) params.set("scope", "shared");
   return "/history?" + params;
 }
-export const orchestrationHistoryHref = (id: string, archived: boolean) => "/history?" + new URLSearchParams(archived ? { thread: id, archive: "1" } : { thread: id });
+
 export function historyReturnHref(state: unknown) {
-  if (typeof state === "object" && state !== null && "historySearch" in state
-    && typeof state.historySearch === "string" && state.historySearch.startsWith("?")) return "/history" + state.historySearch;
+  if (
+    typeof state === "object"
+    && state !== null
+    && "historySearch" in state
+    && typeof state.historySearch === "string"
+    && state.historySearch.startsWith("?")
+  ) {
+    return "/history" + state.historySearch;
+  }
   return "/history";
 }
-export const orchestrationRunHref = (id: string, thread: string, turn: number) =>
-  runHref(id) + "?" + new URLSearchParams({ thread, turn: String(turn) });
-export const orchestrationSourceHref = (thread: string, turn: number, run: string) =>
-  "/chat/" + encodeURIComponent(thread) + "?" + new URLSearchParams({ turn: String(turn), run });
 
 export function positiveInteger(value: string | null) {
   const n = Number(value);
@@ -45,20 +52,22 @@ export function traceTime(value?: number | string | null) {
   return typeof timestamp === "number" && Number.isFinite(timestamp) ? date.format(timestamp) : "未记录";
 }
 
-export type OrchestrationRun = { run_id: string; turn: number; name: string; title: string; agent_id: number | null; state: string; step?: number | null };
-export type OrchestrationRunPage = {
-  title: string; turns: OrchestrationRun[]; next_before: number | null;
-  resumed_from?: Record<number, number>;
-  coordination?: Record<string, { summary?: { sources: { run_id: string; turn: number; name: string }[] } }>;
-};
-
 export type TraceNode = {
-  id: string; type: "run" | "model" | "io" | "state" | "attempt" | "call" | "approval";
-  label: string; time?: number; sequence?: number; detail?: string; call?: RunCall; redacted?: boolean;
+  id: string;
+  type: "run" | "model" | "io" | "state" | "attempt" | "call" | "approval";
+  label: string;
+  time?: number;
+  sequence?: number;
+  detail?: string;
+  call?: RunCall;
+  redacted?: boolean;
 };
 
 export type TraceEvents = {
-  nodes: Map<string, TraceNode>; redacted: Set<string>; startedAt?: number; attempt?: string;
+  nodes: Map<string, TraceNode>;
+  redacted: Set<string>;
+  startedAt?: number;
+  attempt?: string;
 };
 
 export function recordTraceFrame(trace: TraceEvents, { event, sequence }: AgUiFrame) {
@@ -69,10 +78,21 @@ export function recordTraceFrame(trace: TraceEvents, { event, sequence }: AgUiFr
   } else if (event.type === "RUN_FINISHED" || event.type === "RUN_ERROR") {
     const interrupt = event.type === "RUN_FINISHED" && event.outcome?.type === "interrupt";
     const id = "event-" + sequence;
-    const label = interrupt ? "等待确认" : event.type === "RUN_ERROR" ? "执行未完成"
-      : event.outcome?.type === "cancelled" ? "协议尝试取消" : "协议尝试结束";
-    trace.nodes.set(id, { id, type: interrupt ? "approval" : "attempt", label, time, sequence,
-      detail: event.type === "RUN_ERROR" ? event.code : trace.attempt ? trace.nodes.get(trace.attempt)?.detail : undefined });
+    const label = interrupt
+      ? "等待确认"
+      : event.type === "RUN_ERROR"
+        ? "执行未完成"
+        : event.outcome?.type === "cancelled"
+          ? "协议尝试取消"
+          : "协议尝试结束";
+    trace.nodes.set(id, {
+      id,
+      type: interrupt ? "approval" : "attempt",
+      label,
+      time,
+      sequence,
+      detail: event.type === "RUN_ERROR" ? event.code : trace.attempt ? trace.nodes.get(trace.attempt)?.detail : undefined,
+    });
   } else if (event.type === "ACTIVITY_SNAPSHOT" && event.activityType === "y-point.run") {
     const state = event.content.state;
     if (typeof state !== "string" || !runLabels[state]) return false;
@@ -82,17 +102,38 @@ export function recordTraceFrame(trace: TraceEvents, { event, sequence }: AgUiFr
     trace.nodes.set(id, { id, type: "state", label: runLabels[state], time, sequence });
   } else if (event.type === "ACTIVITY_SNAPSHOT" && event.activityType === "y-point.call") {
     const call = event.content as unknown as CallActivity;
-    if (call.version !== 1 || typeof call.toolCallId !== "string" || typeof call.name !== "string"
-      || !callLabels[call.kind] || !callStates[call.status]) return false;
+    if (
+      call.version !== 1
+      || typeof call.toolCallId !== "string"
+      || typeof call.name !== "string"
+      || !callLabels[call.kind]
+      || !callStates[call.status]
+    ) {
+      return false;
+    }
     const id = "call-" + call.toolCallId;
     const started = parseTimestamp(call.startedAt);
     const finished = parseTimestamp(call.finishedAt);
     const previous = trace.nodes.get(id);
-    trace.nodes.set(id, { id, type: "call", label: call.name, time: started?.getTime(), sequence: previous?.sequence ?? sequence,
-      call: { call_id: call.toolCallId, kind: call.kind, name: call.name, status: call.status, sequence,
-        started_at: started?.toISOString(), finished_at: finished?.toISOString(),
+    trace.nodes.set(id, {
+      id,
+      type: "call",
+      label: call.name,
+      time: started?.getTime(),
+      sequence: previous?.sequence ?? sequence,
+      call: {
+        call_id: call.toolCallId,
+        kind: call.kind,
+        name: call.name,
+        status: call.status,
+        sequence,
+        started_at: started?.toISOString(),
+        finished_at: finished?.toISOString(),
         elapsed_ms: finished && started ? Math.max(0, finished.getTime() - started.getTime()) : null,
-        failure_code: call.failureCode, failure_reason: call.failureReason } });
+        failure_code: call.failureCode,
+        failure_reason: call.failureReason,
+      },
+    });
   } else if (event.type === "TOOL_CALL_ARGS" && event.delta === '{"displayOnly":true,"arguments":"redacted"}') {
     trace.redacted.add(event.toolCallId);
   } else {
@@ -114,10 +155,11 @@ export function mergeTraceNodes(events: TraceEvents, calls: RunCall[]) {
     const previous = nodes.get(id);
     const projected = previous?.call;
     const authoritative = projected && call.status === "running" && projected.status !== "running"
-      ? { ...projected, name: call.name, kind: call.kind } : call;
+      ? { ...projected, name: call.name, kind: call.kind }
+      : call;
     const time = authoritative.started_at ? serverTime(authoritative.started_at) : previous?.time;
     nodes.set(id, { id, type: "call", label: authoritative.name, time, sequence: previous?.sequence ?? call.sequence, call: authoritative });
   }
-  return Array.from(nodes.values(), node => node.call ? { ...node, redacted: events.redacted.has(node.call.call_id) } : node)
+  return Array.from(nodes.values(), (node) => (node.call ? { ...node, redacted: events.redacted.has(node.call.call_id) } : node))
     .sort((a, b) => (a.time ?? Infinity) - (b.time ?? Infinity) || (a.sequence ?? 0) - (b.sequence ?? 0));
 }

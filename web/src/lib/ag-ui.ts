@@ -135,13 +135,40 @@ function activeTaskId(taskList?: TaskListSnapshot): string | undefined {
   return taskList?.items.find((item) => item.status === "in_progress")?.id;
 }
 
+function deactivateEntries(entries: ProcessEntry[]): ProcessEntry[] {
+  let changed = false;
+  for (const entry of entries) {
+    if (entry.kind !== "call" && entry.active) {
+      changed = true;
+      break;
+    }
+  }
+  if (!changed) return entries;
+  return entries.map((entry) => (entry.kind !== "call" && entry.active ? { ...entry, active: false } : entry));
+}
+
+export function isDelegationInterruptEvent(event: Event): boolean {
+  if (event.type !== "RUN_FINISHED") return false;
+  const outcome = event.outcome as { type?: string; interrupts?: Array<{ reason?: string }> } | undefined;
+  if (!outcome || outcome.type !== "interrupt" || !Array.isArray(outcome.interrupts) || outcome.interrupts.length === 0) {
+    return false;
+  }
+  return outcome.interrupts.every((item) => item?.reason === "delegation");
+}
+
 export function reduceProcess(state: ProcessState, frame: AgUiFrame): ProcessState {
   if (frame.sequence <= state.cursor) return state;
   if (frame.sequence !== state.cursor + 1) throw new Error("过程事件不连续，正在从快照恢复");
   const event = frame.event;
-  if (["succeeded", "cancelled", "failed", "interrupted"].includes(state.status)
-    && event.type !== "RUN_STARTED" && event.type !== "RUN_ERROR") return { ...state, cursor: frame.sequence };
-  const next: ProcessState = { ...state, cursor: frame.sequence, entries: [...state.entries] };
+  if (
+    (state.status === "succeeded" || state.status === "cancelled" || state.status === "failed" || state.status === "interrupted")
+    && event.type !== "RUN_STARTED"
+    && event.type !== "RUN_ERROR"
+  ) {
+    return { ...state, cursor: frame.sequence };
+  }
+  let entries = state.entries;
+  const next: ProcessState = { ...state, cursor: frame.sequence };
   if (event.type === "RUN_STARTED") {
     next.protocolRunId = event.runId;
     next.status = "running";
@@ -152,8 +179,13 @@ export function reduceProcess(state: ProcessState, frame: AgUiFrame): ProcessSta
     next.errorCode = event.code;
     next.pendingTurnEntryIds = [];
   } else if (event.type === "RUN_FINISHED") {
-    next.status = state.status === "failed" ? "failed" : event.outcome?.type === "interrupt" ? "interrupted"
-      : event.outcome?.type === "cancelled" ? "cancelled" : "succeeded";
+    next.status = state.status === "failed"
+      ? "failed"
+      : event.outcome?.type === "interrupt"
+        ? "interrupted"
+        : event.outcome?.type === "cancelled"
+          ? "cancelled"
+          : "succeeded";
     next.pendingTurnEntryIds = [];
     if (event.outcome?.type === "interrupt") {
       const outcome = event.outcome as { interrupts?: Array<{ reason?: string }> };
@@ -163,31 +195,52 @@ export function reduceProcess(state: ProcessState, frame: AgUiFrame): ProcessSta
     }
   } else if (event.type === "TEXT_MESSAGE_START" || event.type === "REASONING_MESSAGE_START") {
     const taskId = activeTaskId(next.taskList);
-    if (!next.entries.some(entry => entry.id === event.messageId)) {
-      next.entries.push(
+    if (!entries.some((entry) => entry.id === event.messageId)) {
+      entries = [
+        ...entries,
         event.type === "TEXT_MESSAGE_START"
           ? { id: event.messageId, kind: "text", text: "", active: true, ...(taskId ? { taskId } : {}) }
           : { id: event.messageId, kind: "reasoning", active: true, ...(taskId ? { taskId } : {}) },
-      );
+      ];
       next.pendingTurnEntryIds = [...next.pendingTurnEntryIds, event.messageId];
     }
     if (event.type === "TEXT_MESSAGE_START") next.previewId = event.messageId;
   } else if (event.type === "TEXT_MESSAGE_CONTENT") {
-    next.entries = next.entries.map(entry => entry.id === event.messageId && entry.kind === "text"
-      ? { ...entry, text: entry.text + event.delta } : entry);
+    const idx = entries.findIndex((entry) => entry.id === event.messageId && entry.kind === "text");
+    if (idx >= 0) {
+      const target = entries[idx];
+      if (target.kind === "text") {
+        entries = entries.slice();
+        entries[idx] = { ...target, text: target.text + event.delta };
+      }
+    }
   } else if (event.type === "TEXT_MESSAGE_END" || event.type === "REASONING_MESSAGE_END") {
-    next.entries = next.entries.map(entry => entry.id === event.messageId && entry.kind !== "call" ? { ...entry, active: false } : entry);
+    const idx = entries.findIndex((entry) => entry.id === event.messageId && entry.kind !== "call" && entry.active);
+    if (idx >= 0) {
+      const target = entries[idx];
+      if (target.kind !== "call") {
+        entries = entries.slice();
+        entries[idx] = { ...target, active: false };
+      }
+    }
   } else if (event.type === "TOOL_CALL_START") {
     next.previewId = null;
   } else if (event.type === "ACTIVITY_SNAPSHOT" && event.activityType === "y-point.call") {
     const payload = event.content as unknown as RawCallPayload;
-    if (payload.version !== 1 || typeof payload.toolCallId !== "string" || typeof payload.name !== "string"
+    if (
+      payload.version !== 1
+      || typeof payload.toolCallId !== "string"
+      || typeof payload.name !== "string"
       || !["running", "succeeded", "failed", "interrupted"].includes(payload.status)
-      || typeof payload.startedAt !== "number" || !Number.isFinite(payload.startedAt)
-      || !["skill", "mcp", "tool"].includes(payload.kind)) return next;
+      || typeof payload.startedAt !== "number"
+      || !Number.isFinite(payload.startedAt)
+      || !["skill", "mcp", "tool"].includes(payload.kind)
+    ) {
+      return next;
+    }
     const { taskId: rawTaskId, ...call } = payload;
-    const existing = next.entries.findIndex(entry => entry.id === event.messageId);
-    const existingEntry = existing >= 0 ? next.entries[existing] : undefined;
+    const existing = entries.findIndex((entry) => entry.id === event.messageId);
+    const existingEntry = existing >= 0 ? entries[existing] : undefined;
     const resolvedTaskId = typeof rawTaskId === "string" && rawTaskId.trim()
       ? rawTaskId
       : existingEntry?.taskId;
@@ -197,8 +250,9 @@ export function reduceProcess(state: ProcessState, frame: AgUiFrame): ProcessSta
       call,
       ...(resolvedTaskId ? { taskId: resolvedTaskId } : {}),
     };
-    if (existing < 0) next.entries.push(entry);
-    else next.entries[existing] = entry;
+    entries = entries.slice();
+    if (existing < 0) entries.push(entry);
+    else entries[existing] = entry;
     next.pendingTurnEntryIds = [];
   } else if (event.type === "ACTIVITY_SNAPSHOT" && event.activityType === "y-point.tasks") {
     const incoming = normalizeTaskListSnapshot(event.content);
@@ -207,9 +261,7 @@ export function reduceProcess(state: ProcessState, frame: AgUiFrame): ProcessSta
       const nextActive = activeTaskId(next.taskList);
       if (nextActive && next.pendingTurnEntryIds.length > 0) {
         const pendingSet = new Set(next.pendingTurnEntryIds);
-        next.entries = next.entries.map(entry =>
-          pendingSet.has(entry.id) ? { ...entry, taskId: nextActive } : entry,
-        );
+        entries = entries.map((entry) => (pendingSet.has(entry.id) ? { ...entry, taskId: nextActive } : entry));
       }
       next.pendingTurnEntryIds = [];
     }
@@ -218,34 +270,60 @@ export function reduceProcess(state: ProcessState, frame: AgUiFrame): ProcessSta
     next.answerId = value.messageId || null;
     next.previewId = next.answerId;
   }
-  if (["succeeded", "cancelled", "failed", "interrupted"].includes(next.status)) {
-    next.entries = next.entries.map(entry => entry.kind !== "call" ? { ...entry, active: false } : entry);
+  if (next.status === "succeeded" || next.status === "cancelled" || next.status === "failed" || next.status === "interrupted") {
+    entries = deactivateEntries(entries);
   }
+  next.entries = entries;
   return next;
 }
 
 export function processAnswer(state: ProcessState): string {
-  const entry = state.entries.find(item => item.id === (state.answerId || state.previewId));
+  const entry = state.entries.find((item) => item.id === (state.answerId || state.previewId));
   return entry && entry.kind === "text" ? entry.text : "";
 }
 
-export function observeProcess(runId: string, callbacks: {
-  onFrame: (frame: AgUiFrame, replay: boolean) => void; onRun: (run: SessionRun) => void;
-  onConnection?: (fallback: boolean) => void; onResource?: () => void; onDenied?: () => void;
-  shouldSubscribe?: (snapshot: { run: SessionRun; resources_complete?: boolean }) => boolean;
-}, live = true, resourcesOnly = false, initial?: AgUiStream): () => void {
+type SubagentFramePayload = {
+  runId: string;
+  sequence: number;
+  event: unknown;
+};
+
+type SubagentResourcePayload = {
+  runId: string;
+  artifactId?: string;
+};
+
+export function observeProcess(
+  runId: string,
+  callbacks: {
+    onFrame: (frame: AgUiFrame, replay: boolean) => void;
+    onRun: (run: SessionRun) => void;
+    onConnection?: (fallback: boolean) => void;
+    onResource?: () => void;
+    onDenied?: () => void;
+    onSubagentState?: (run: SessionRun) => void;
+    onSubagentFrame?: (childRunId: string, frame: AgUiFrame) => void;
+    onSubagentResource?: (childRunId: string, artifactId?: string) => void;
+    shouldSubscribe?: (snapshot: { run: SessionRun; resources_complete?: boolean }) => boolean;
+  },
+  live = true,
+  resourcesOnly = false,
+  initial?: AgUiStream,
+): () => void {
   let active = true;
   let cursor = 0;
   let stream: EventSource | null = null;
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let timer: number | undefined;
   const controller = new AbortController();
+
   const apply = (frame: AgUiFrame, replay = false) => {
     if (!active || frame.sequence <= cursor) return;
     if (frame.sequence !== cursor + 1) throw new Error("AG-UI cursor gap");
     callbacks.onFrame(frame, replay);
     cursor = frame.sequence;
   };
+
   const readFrame = (id: string, data: string): AgUiFrame => {
     const prefix = `${runId}:`;
     if (!id.startsWith(prefix)) throw new Error("AG-UI event identity mismatch");
@@ -255,6 +333,32 @@ export function observeProcess(runId: string, callbacks: {
     if (!Number.isSafeInteger(sequence)) throw new Error("AG-UI invalid cursor");
     return { sequence, event: EventSchema.parse(JSON.parse(data)) };
   };
+
+  const handleSubagentEvent = (eventName: string, rawData: string) => {
+    if (eventName === "y-point.subagent-state") {
+      callbacks.onSubagentState?.(JSON.parse(rawData) as SessionRun);
+      return true;
+    }
+    if (eventName === "y-point.subagent-frame") {
+      const payload = JSON.parse(rawData) as SubagentFramePayload;
+      if (typeof payload.runId === "string" && Number.isSafeInteger(payload.sequence)) {
+        callbacks.onSubagentFrame?.(payload.runId, {
+          sequence: payload.sequence,
+          event: EventSchema.parse(payload.event),
+        });
+      }
+      return true;
+    }
+    if (eventName === "y-point.subagent-resource") {
+      const payload = JSON.parse(rawData) as SubagentResourcePayload;
+      if (typeof payload.runId === "string") {
+        callbacks.onSubagentResource?.(payload.runId, payload.artifactId);
+      }
+      return true;
+    }
+    return false;
+  };
+
   const retry = () => {
     stream?.close();
     stream = null;
@@ -264,6 +368,7 @@ export function observeProcess(runId: string, callbacks: {
       timer = window.setTimeout(() => void connect(), 1500);
     }
   };
+
   async function connect() {
     try {
       let through: number | undefined;
@@ -272,30 +377,54 @@ export function observeProcess(runId: string, callbacks: {
         snapshot = await getAgUiSnapshot(runId, cursor, through, controller.signal);
         if (!active) return;
         through = snapshot.through;
-        snapshot.events.forEach(frame => apply(frame, true));
+        snapshot.events.forEach((frame) => apply(frame, true));
       } while (snapshot.has_more);
       callbacks.onRun(snapshot.run);
-      if (resourcesOnly && snapshot.resources_complete) { callbacks.onResource?.(); return; }
+      if (resourcesOnly && snapshot.resources_complete) {
+        callbacks.onResource?.();
+        return;
+      }
       if (!live || !active || callbacks.shouldSubscribe?.(snapshot) === false) return;
       await issueRunStreamTicket(runId);
       if (!active) return;
       stream = new EventSource(runStreamUrl(runId, cursor));
-      stream.onopen = () => { if (active) callbacks.onConnection?.(false); };
-      stream.onmessage = message => {
+      stream.onopen = () => {
+        if (active) callbacks.onConnection?.(false);
+      };
+      stream.onmessage = (message) => {
         if (!active) return;
         try {
           apply(readFrame(message.lastEventId, message.data));
-        } catch { retry(); }
+        } catch {
+          retry();
+        }
       };
-      stream.addEventListener("y-point.run-state", message => {
+      stream.addEventListener("y-point.run-state", (message) => {
         if (!active) return;
-        try { callbacks.onRun(JSON.parse((message as MessageEvent).data) as SessionRun); } catch { retry(); }
+        try {
+          callbacks.onRun(JSON.parse((message as MessageEvent).data) as SessionRun);
+        } catch {
+          retry();
+        }
       });
       stream.addEventListener("y-point.resource", () => {
         if (!active) return;
         callbacks.onResource?.();
-        if (resourcesOnly) { active = false; stream?.close(); }
+        if (resourcesOnly) {
+          active = false;
+          stream?.close();
+        }
       });
+      for (const name of ["y-point.subagent-state", "y-point.subagent-frame", "y-point.subagent-resource"]) {
+        stream.addEventListener(name, (message) => {
+          if (!active) return;
+          try {
+            handleSubagentEvent(name, (message as MessageEvent).data);
+          } catch {
+            // Ignore malformed subagent telemetry frame rather than tearing down primary stream.
+          }
+        });
+      }
       stream.onerror = retry;
     } catch (error) {
       if (!active) return;
@@ -307,6 +436,7 @@ export function observeProcess(runId: string, callbacks: {
       retry();
     }
   }
+
   async function consumePost(connection: AgUiStream) {
     try {
       if (connection.after > 0) {
@@ -315,25 +445,45 @@ export function observeProcess(runId: string, callbacks: {
           const snapshot = await getAgUiSnapshot(runId, cursor, through, controller.signal);
           if (!active) return;
           through = snapshot.through;
-          snapshot.events.filter(frame => frame.sequence <= connection.after).forEach(frame => apply(frame, true));
+          snapshot.events.filter((frame) => frame.sequence <= connection.after).forEach((frame) => apply(frame, true));
           if (!snapshot.has_more && cursor < connection.after) throw new Error("审批恢复游标缺少历史事件");
         } while (cursor < connection.after);
       }
       if (!active) return;
       callbacks.onConnection?.(false);
       let finished = false;
-      const parser = createParser({ onEvent: message => {
-        if (!active || finished) return;
-        if (message.event && message.event !== "message") throw new Error("标准流包含非协议通知");
-        const frame = readFrame(message.id || "", message.data);
-        apply(frame);
-        finished = frame.event.type === "RUN_FINISHED" || frame.event.type === "RUN_ERROR";
-      } });
+      const parser = createParser({
+        onEvent: (message) => {
+          if (!active || finished) return;
+          if (message.event && message.event !== "message") {
+            if (handleSubagentEvent(message.event, message.data)) return;
+            if (message.event === "y-point.run-state") {
+              callbacks.onRun(JSON.parse(message.data) as SessionRun);
+              return;
+            }
+            if (message.event === "y-point.resource") {
+              callbacks.onResource?.();
+              return;
+            }
+            throw new Error("标准流包含非协议通知");
+          }
+          const frame = readFrame(message.id || "", message.data);
+          apply(frame);
+          if (frame.event.type === "RUN_ERROR") {
+            finished = true;
+          } else if (frame.event.type === "RUN_FINISHED" && !isDelegationInterruptEvent(frame.event)) {
+            finished = true;
+          }
+        },
+      });
       reader = connection.response.body!.getReader();
       const decoder = new TextDecoder();
       while (active && !finished) {
         const chunk = await reader.read();
-        if (chunk.done) { parser.feed(decoder.decode()); break; }
+        if (chunk.done) {
+          parser.feed(decoder.decode());
+          break;
+        }
         parser.feed(decoder.decode(chunk.value, { stream: true }));
       }
       if (active && !finished) retry();
@@ -344,10 +494,14 @@ export function observeProcess(runId: string, callbacks: {
       if (!connection.response.body?.locked) await connection.response.body?.cancel().catch(() => undefined);
     }
   }
+
   if (initial) void consumePost(initial);
   else void connect();
   return () => {
-    active = false; controller.abort(); stream?.close(); window.clearTimeout(timer);
+    active = false;
+    controller.abort();
+    stream?.close();
+    window.clearTimeout(timer);
     void reader?.cancel().catch(() => undefined);
     if (initial && !initial.response.body?.locked) void initial.response.body?.cancel().catch(() => undefined);
   };

@@ -4,8 +4,8 @@ import { Clock3, Gauge, Layers3 } from "lucide-react";
 import { ApiError, getSessionMetrics, type SessionMetrics as Metrics } from "@/lib/api";
 import { elapsedLabel } from "@/lib/chat-format";
 
-export default function SessionMetrics({ agentId, sessionId, refreshKey, active }: {
-  agentId: number; sessionId: string; refreshKey: number; active: boolean;
+export default function SessionMetrics({ sessionId, refreshKey, active }: {
+  sessionId: string; refreshKey: number; active: boolean;
 }) {
   const [snapshot, setSnapshot] = useState<{ metrics: Metrics; receivedAt: number } | null>(null);
   const [now, setNow] = useState(performance.now());
@@ -32,7 +32,7 @@ export default function SessionMetrics({ agentId, sessionId, refreshKey, active 
       refreshPending = false;
       let denied = false;
       try {
-        const metrics = await getSessionMetrics(agentId, sessionId, controller.signal);
+        const metrics = await getSessionMetrics(sessionId, controller.signal);
         if (current) {
           const receivedAt = performance.now();
           setSnapshot({ metrics, receivedAt });
@@ -59,11 +59,11 @@ export default function SessionMetrics({ agentId, sessionId, refreshKey, active 
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [agentId, sessionId]);
+  }, [sessionId]);
   useEffect(() => {
     activeRef.current = active;
     refreshRef.current();
-  }, [agentId, sessionId, refreshKey, active, retry]);
+  }, [sessionId, refreshKey, active, retry]);
   useEffect(() => {
     if (!active || !snapshot?.metrics.active_run_count || error) return;
     const timer = window.setInterval(() => setNow(performance.now()), 1000);

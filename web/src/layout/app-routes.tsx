@@ -1,17 +1,27 @@
 import { lazy, type ReactNode } from "react";
-import { Activity, Bot, BookOpen, Database, FlaskConical, History, LayoutDashboard, MessageSquareText, Plug, Settings2, UsersRound, Workflow, Wrench, type LucideIcon } from "lucide-react";
+import {
+  Activity,
+  Bot,
+  BookOpen,
+  Database,
+  History,
+  LayoutDashboard,
+  MessageSquareText,
+  Plug,
+  Settings2,
+  UsersRound,
+  Wrench,
+  type LucideIcon,
+} from "lucide-react";
 import { generatePath, matchRoutes, Navigate, type Params } from "react-router-dom";
 import type { User } from "@/lib/api";
-import { agentDirectoryHref, playgroundEntryHref, resourceDirectoryHref, sessionDirectoryParams, type PageLocation } from "./page-location";
+import { agentDirectoryHref, resourceDirectoryHref, sessionDirectoryParams, type PageLocation } from "./page-location";
 import { historyReturnHref } from "@/features/runs/run-view";
 
 const Agents = lazy(() => import("@/features/agents/Agents"));
 const Overview = lazy(() => import("@/features/overview/Overview"));
 const AgentStudio = lazy(() => import("@/features/agents/AgentStudio"));
 const ModelCatalog = lazy(() => import("@/features/models/ModelCatalog"));
-const OrchestrationChat = lazy(() => import("@/features/orchestration/OrchestrationChat"));
-const Workflows = lazy(() => import("@/features/workflows/Workflows"));
-const Playground = lazy(() => import("@/features/sessions/Playground"));
 const Sessions = lazy(() => import("@/features/sessions/Sessions"));
 const Skills = lazy(() => import("@/features/skills/Skills"));
 const SkillDetail = lazy(() => import("@/features/skills/SkillDetail"));
@@ -45,105 +55,112 @@ type NavigationGroup = {
   account?: boolean;
 };
 
-const agentSessions = "/agents/:agentId/sessions";
-const defaultPath = "/agents";
-
-function renderChat(user: User) {
-  return <OrchestrationChat key={user.id} />;
-}
+const defaultPath = "/chat";
 
 const groups: NavigationGroup[] = [
   {
     label: "工作区",
     destinations: [
-      { label: "概览", icon: LayoutDashboard, page: { path: "/overview", render: user => <Overview key={user.id} admin={user.role === "admin"} /> } },
+      { label: "概览", icon: LayoutDashboard, page: { path: "/overview", render: (user) => <Overview key={user.id} admin={user.role === "admin"} /> } },
       {
-        label: "Agent", icon: Bot, page: { path: defaultPath, render: () => <Agents /> },
+        label: "对话",
+        icon: MessageSquareText,
+        page: { path: "/chat", render: (user) => <Sessions key={user.id} />, conversation: true },
+        details: [
+          { path: "/chat/:sessionId", render: (user) => <Sessions key={user.id} />, conversation: true, title: "对话详情" },
+        ],
+      },
+      {
+        label: "Agent",
+        icon: Bot,
+        page: { path: "/agents", render: () => <Agents /> },
         details: [
           { path: "/agents/new", render: () => <AgentStudio />, title: "新建 Agent" },
           { path: "/agents/:agentId/studio", render: () => <AgentStudio />, title: "Agent Studio" },
-          { path: agentSessions, render: () => <Sessions />, conversation: true, title: "会话" },
-          { path: `${agentSessions}/:sessionId`, render: () => <Sessions />, conversation: true, title: "会话详情", parent: agentSessions },
         ],
-      },
-      {
-        label: "Workflow", icon: Workflow, page: { path: "/workflows", render: user => <Workflows key={user.id} /> },
-        details: [
-          { path: "/workflows/new", render: user => <Workflows key={user.id} create />, title: "新建 Workflow" },
-          { path: "/workflows/:workflowId", render: user => <Workflows key={user.id} />, title: "Workflow 编辑器" },
-        ],
-      },
-      { label: "Playground", icon: FlaskConical, page: { path: "/playground", render: () => <Playground /> } },
-      {
-        label: "协作对话", icon: MessageSquareText, page: { path: "/chat", render: renderChat, conversation: true },
-        details: [{ path: "/chat/:threadId", render: renderChat, conversation: true, title: "会话" }],
       },
     ],
   },
   {
     label: "资源",
     destinations: [
-      { label: "Tool", icon: Wrench, page: { path: "/tools", render: user => <Tools key={user.id} userId={user.id} /> } },
-      { label: "MCP 连接", icon: Plug, page: { path: "/mcp-connections", render: user => <Tools key={user.id} userId={user.id} section="connections" /> } },
+      { label: "Tool", icon: Wrench, page: { path: "/tools", render: (user) => <Tools key={user.id} userId={user.id} /> } },
+      { label: "MCP 连接", icon: Plug, page: { path: "/mcp-connections", render: (user) => <Tools key={user.id} userId={user.id} section="connections" /> } },
       {
-        label: "Skill", icon: BookOpen, page: { path: "/skills", render: user => <Skills key={user.id} userId={user.id} /> },
-        details: [{ path: "/skills/:skillId", render: user => <SkillDetail key={user.id} />, title: "Skill 详情" }],
+        label: "Skill",
+        icon: BookOpen,
+        page: { path: "/skills", render: (user) => <Skills key={user.id} userId={user.id} /> },
+        details: [{ path: "/skills/:skillId", render: (user) => <SkillDetail key={user.id} />, title: "Skill 详情" }],
       },
     ],
   },
   {
     label: "观测",
     destinations: [
-      { label: "执行历史", icon: History, page: { path: "/history", render: user => <ExecutionHistory key={user.id} admin={user.role === "admin"} /> },
-        details: [{ path: "/runs/:runId", render: user => <RunTrace key={user.id} />, title: "Execution Trace" }] },
+      {
+        label: "执行历史",
+        icon: History,
+        page: { path: "/history", render: (user) => <ExecutionHistory key={user.id} admin={user.role === "admin"} /> },
+        details: [{ path: "/runs/:runId", render: (user) => <RunTrace key={user.id} />, title: "Execution Trace" }],
+      },
       { label: "运行监控", icon: Activity, adminOnly: true, page: { path: "/run-monitor", render: () => <RunMonitor /> } },
     ],
   },
   {
-    label: "管理", adminOnly: true,
+    label: "管理",
+    adminOnly: true,
     destinations: [
       { label: "模型与供应商", icon: Database, page: { path: "/models", render: () => <ModelCatalog /> } },
-      { label: "用户", icon: UsersRound, page: { path: "/users", render: user => <Users currentUserId={user.id} /> } },
+      { label: "用户", icon: UsersRound, page: { path: "/users", render: (user) => <Users currentUserId={user.id} /> } },
     ],
   },
   {
-    label: "账户", account: true,
+    label: "账户",
+    account: true,
     destinations: [
-      { label: "个人设置", icon: Settings2, page: { path: "/settings", render: user => <AccountSettings key={user.id} /> } },
+      { label: "个人设置", icon: Settings2, page: { path: "/settings", render: (user) => <AccountSettings key={user.id} /> } },
     ],
   },
 ];
 
 function visibleGroups(user: User) {
-  return groups.filter(group => !group.adminOnly || user.role === "admin");
+  return groups.filter((group) => !group.adminOnly || user.role === "admin");
 }
 
 export function navigationGroups(user: User) {
-  return visibleGroups(user).filter(group => !group.account).map(group => ({
-    ...group, destinations: group.destinations.filter(item => !item.adminOnly || user.role === "admin"),
-  }));
+  return visibleGroups(user)
+    .filter((group) => !group.account)
+    .map((group) => ({
+      ...group,
+      destinations: group.destinations.filter((item) => !item.adminOnly || user.role === "admin"),
+    }));
 }
 
 export function accountDestinations(user: User) {
-  return visibleGroups(user).find(group => group.account)?.destinations ?? [];
+  return visibleGroups(user).find((group) => group.account)?.destinations ?? [];
 }
 
-const routes = groups.flatMap(group => group.destinations.flatMap(destination =>
-  [destination.page, ...destination.details ?? []].map(page => ({ ...page, group, destination })),
-));
+const routes = groups.flatMap((group) =>
+  group.destinations.flatMap((destination) =>
+    [destination.page, ...(destination.details ?? [])].map((page) => ({ ...page, group, destination })),
+  ),
+);
 
 export function appRoutes(user: User) {
   const allowed = visibleGroups(user);
   return [
-    ...routes.filter(route => allowed.includes(route.group) && (!route.destination.adminOnly || user.role === "admin"))
-      .map(route => ({ path: route.path, element: route.render(user) })),
+    ...routes
+      .filter((route) => allowed.includes(route.group) && (!route.destination.adminOnly || user.role === "admin"))
+      .map((route) => ({ path: route.path, element: route.render(user) })),
     { path: "*", element: <Navigate to={defaultPath} replace /> },
   ];
 }
 
 export function currentRoute(pathname: string, user: User) {
   const match = matchRoutes(routes, pathname)?.[0];
-  return match && visibleGroups(user).includes(match.route.group) && (!match.route.destination.adminOnly || user.role === "admin") ? match : undefined;
+  return match && visibleGroups(user).includes(match.route.group) && (!match.route.destination.adminOnly || user.role === "admin")
+    ? match
+    : undefined;
 }
 
 type Breadcrumb = { title: string; to?: string; state?: unknown };
@@ -160,12 +177,11 @@ export function routeBreadcrumbs(
   if (!route.title) return [...breadcrumbs, { title: destination.label }];
 
   const root = destination.page.path;
-  const playground = route.conversation && root === defaultPath ? playgroundEntryHref(state) : undefined;
   let destinationHref = root;
-  if (root === defaultPath) destinationHref = agentDirectoryHref(state);
+  if (root === "/agents") destinationHref = agentDirectoryHref(state);
   if (root === "/history") destinationHref = historyReturnHref(state);
   if (root === "/skills") destinationHref = resourceDirectoryHref(root, state);
-  breadcrumbs.push(playground ? { title: "Playground", to: playground } : { title: destination.label, to: destinationHref });
+  breadcrumbs.push({ title: destination.label, to: destinationHref });
   if (route.parent) {
     const directory = sessionDirectoryParams(search).toString();
     const parent = generatePath(route.parent, params);

@@ -6,7 +6,7 @@ import type { User } from "@/lib/api";
 import { useThemePreference } from "@/ThemeProvider";
 import { useMediaMatch } from "@/hooks/useMediaMatch";
 import { accountDestinations, appRoutes, currentRoute, navigationGroups, routeBreadcrumbs } from "./app-routes";
-import { PageLocationContext, playgroundEntryHref, type LocatedPage } from "./page-location";
+import { PageLocationContext, type LocatedPage } from "./page-location";
 import { SessionViewProvider } from "./session-view-state";
 
 const { Header, Sider, Content } = Layout;
@@ -107,8 +107,7 @@ function WorkspaceLayout({ user, onSignOut }: AppShellProps) {
   const closeDrawer = () => setDrawerLocation(undefined);
   const match = currentRoute(location.pathname, user);
   const currentPage = page?.pathname === location.pathname ? page : undefined;
-  const selected = match?.route.path.startsWith("/agents/:agentId/sessions") && playgroundEntryHref(location.state)
-    ? "/playground" : match?.route.destination.page.path;
+  const selected = match?.route.destination.page.path;
   const breadcrumbs = match ? routeBreadcrumbs(match.route, match.params, location.state, location.search, currentPage) : [];
   const routes = useRoutes(appRoutes(user));
 

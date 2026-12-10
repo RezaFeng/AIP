@@ -193,7 +193,7 @@ export default function Agents() {
   }
 
   function openSessions(agentId: number) {
-    navigate(`/agents/${agentId}/sessions`, { state: { agentDirectorySearch: location.search } });
+    navigate(`/chat?agent=${agentId}`);
   }
 
   useEffect(() => {

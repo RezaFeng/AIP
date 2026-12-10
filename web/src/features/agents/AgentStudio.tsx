@@ -125,12 +125,12 @@ function StudioEditor({ initialAgent, limits }: { initialAgent: Agent | null; li
 
   function debug(saved: Agent) {
     setDebugOpen(false);
-    navigate(`/agents/${saved.id}/sessions`, { state: { ...state, playground: "/playground" } });
+    navigate(`/chat?agent=${saved.id}`);
   }
 
   function loadDraft(current: Agent, changes: Partial<AgentDraft> = {}) {
     const next = { ...studioDraft(current, limits), ...changes };
-    form.setFieldsValue({ ...next, workspace_aliases: next.workspace_aliases ?? [] });
+    form.setFieldsValue(next);
     setDraft(next);
     setAgent(current);
     setLatest(null);

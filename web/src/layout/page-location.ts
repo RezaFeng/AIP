@@ -22,18 +22,16 @@ export function usePageLocation({ title, parentTitle, confirmLeave }: PageLocati
 }
 
 export function agentDirectoryHref(state: unknown) {
-  if (typeof state === "object" && state !== null && "agentDirectorySearch" in state
-    && typeof state.agentDirectorySearch === "string" && state.agentDirectorySearch.startsWith("?")) {
+  if (
+    typeof state === "object"
+    && state !== null
+    && "agentDirectorySearch" in state
+    && typeof state.agentDirectorySearch === "string"
+    && state.agentDirectorySearch.startsWith("?")
+  ) {
     return `/agents${state.agentDirectorySearch}`;
   }
   return "/agents";
-}
-
-export function playgroundEntryHref(state: unknown) {
-  if (typeof state !== "object" || state === null || !("playground" in state)) return undefined;
-  const href = state.playground;
-  if (typeof href === "string" && (href === "/playground" || href.startsWith("/playground?"))) return href;
-  return undefined;
 }
 
 export function sessionDirectoryParams(search: string) {
@@ -47,8 +45,13 @@ export function sessionDirectoryParams(search: string) {
 }
 
 export function resourceDirectoryHref(path: "/skills" | "/tools", state: unknown) {
-  if (typeof state === "object" && state !== null && "directorySearch" in state
-    && typeof state.directorySearch === "string" && state.directorySearch.startsWith("?")) {
+  if (
+    typeof state === "object"
+    && state !== null
+    && "directorySearch" in state
+    && typeof state.directorySearch === "string"
+    && state.directorySearch.startsWith("?")
+  ) {
     return path + state.directorySearch;
   }
   return path;

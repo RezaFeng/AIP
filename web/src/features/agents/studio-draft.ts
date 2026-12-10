@@ -2,8 +2,8 @@ import type { Agent, AgentDraft } from "@/lib/api";
 import type { RuntimeLimits } from "@/lib/runtime-limits";
 
 export const studioSections = {
-  basic: { label: "基本信息", description: "设置 Agent 的身份、欢迎语与工作区匹配方式。", fields: {
-    name: "名称", description: "描述", workspace_aliases: "工作区别名", welcome_message: "欢迎语", enabled: "启用状态",
+  basic: { label: "基本信息", description: "设置 Agent 的身份、简介与欢迎语。", fields: {
+    name: "名称", description: "描述", welcome_message: "欢迎语", enabled: "启用状态",
   } },
   model: { label: "模型", description: "配置新会话使用的默认模型与生成参数。", fields: {
     default_model_id: "默认模型", temperature: "生成温度", max_output_tokens: "最大输出 Token", thinking_mode: "思考模式",
@@ -35,7 +35,6 @@ export function studioDraft(agent: Agent | null, limits: RuntimeLimits): AgentDr
   return {
     name: agent?.name ?? "",
     description: agent?.description ?? null,
-    workspace_aliases: agent?.workspace_aliases ?? [],
     system_prompt: agent?.system_prompt ?? "",
     welcome_message: agent?.welcome_message ?? null,
     default_model_id: agent?.default_model_id,
@@ -48,7 +47,7 @@ export function studioDraft(agent: Agent | null, limits: RuntimeLimits): AgentDr
     max_tool_calls: agent?.max_tool_calls ?? null,
     max_total_tokens: agent?.max_total_tokens ?? null,
     enabled: agent?.enabled ?? true,
-    builtin_capabilities: agent?.builtin_capabilities ?? ["code_execution"],
+    builtin_capabilities: agent?.builtin_capabilities ?? ["code_execution", "subagent_delegation"],
     skill_ids: agent?.skill_ids ?? [],
     tool_ids: agent?.tool_ids ?? [],
     mcp_connections: agent?.mcp_connections ?? [],
@@ -61,7 +60,6 @@ export function normalizeDraft(draft: AgentDraft): AgentDraft {
     name: draft.name.trim(),
     description: draft.description || null,
     welcome_message: draft.welcome_message || null,
-    workspace_aliases: [...new Set((draft.workspace_aliases ?? []).map(alias => alias.trim()).filter(Boolean))],
     builtin_capabilities: [...new Set(draft.builtin_capabilities ?? [])],
     max_output_tokens: draft.max_output_tokens ?? null,
     model_timeout_seconds: draft.model_timeout_seconds ?? null,

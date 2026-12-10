@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Alert, Button, Popconfirm, Space, Spin, Typography } from "antd";
 import { getSessionApprovalPolicy, revokeSessionApprovalPolicy, type SessionApprovalPolicy as Policy } from "@/lib/api";
 
-export default function SessionApprovalPolicy({ agentId, sessionId, revision }: { agentId: number; sessionId: string; revision: string }) {
+export default function SessionApprovalPolicy({ sessionId, revision }: { sessionId: string; revision: string }) {
   const [policy, setPolicy] = useState<Policy | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -14,13 +14,13 @@ export default function SessionApprovalPolicy({ agentId, sessionId, revision }: 
     const controller = new AbortController();
     const current = ++generation.current;
     setBusy(true);
-    getSessionApprovalPolicy(agentId, sessionId, controller.signal).then(value => {
+    getSessionApprovalPolicy(sessionId, controller.signal).then(value => {
       if (current === generation.current && !controller.signal.aborted) { setPolicy(value); setError(""); }
     }).catch(failure => {
       if (current === generation.current && !controller.signal.aborted) setError(failure instanceof Error ? failure.message : "放行策略加载失败");
     }).finally(() => { if (current === generation.current && !controller.signal.aborted) setBusy(false); });
     return () => { controller.abort(); generation.current++; };
-  }, [agentId, sessionId, revision, refresh]);
+  }, [sessionId, revision, refresh]);
 
   async function revoke(toolId?: number) {
     if (!policy || inFlight.current) return;
@@ -29,7 +29,7 @@ export default function SessionApprovalPolicy({ agentId, sessionId, revision }: 
     setBusy(true);
     setError("");
     try {
-      const updated = await revokeSessionApprovalPolicy(agentId, sessionId, policy.version, toolId);
+      const updated = await revokeSessionApprovalPolicy(sessionId, policy.version, toolId);
       if (current === generation.current) setPolicy(updated);
     } catch (failure) {
       if (current === generation.current) setError(failure instanceof Error ? failure.message : "撤销失败，请刷新后重试");

@@ -5,6 +5,7 @@ import type { RunMetrics as Metrics, SessionRun } from "@/lib/api";
 import { request } from "@/lib/api";
 import ContextBudgetNotice from "./ContextBudgetNotice";
 import { elapsedLabel, serverTime } from "@/lib/chat-format";
+import "@/styles/chat-activity.css";
 
 function Snapshot({ agentId, runId, label }: { agentId: number; runId: string; label: string }) {
   const [snapshot, setSnapshot] = useState<string | null>(null);
