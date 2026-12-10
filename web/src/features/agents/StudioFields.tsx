@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { Alert, Button, Form, Input, InputNumber, Select, Space, Switch, Typography, type FormInstance } from "antd";
+import { Alert, Button, Form, Input, InputNumber, Select, Space, Switch, Tag, Typography, type FormInstance } from "antd";
 import { toolDisplayName, type Agent, type AgentDraft, type AgentModelOption } from "@/lib/api";
 import { HistoryPanel } from "./PromptHistory";
 import ModelSelector from "@/components/ModelSelector";
@@ -7,11 +7,40 @@ import { callabilityText, checkedTime } from "@/features/tools/ToolCallability";
 import { McpConnectionPicker } from "@/features/tools/McpConnectionAccess";
 import type { RuntimeLimits } from "@/lib/runtime-limits";
 import type { useStudioDirectories } from "./useStudioDirectories";
-import { studioSections, type StudioSection } from "./studio-draft";
+import { PROMPT_VARIABLE_OPTIONS, studioSections, type StudioSection } from "./studio-draft";
 
 export function modelLabel(id: number | null | undefined, models: AgentModelOption[]) {
   if (id == null) return "跟随平台默认模型";
   return models.find(model => model.id === id)?.display_name || `模型 #${id}`;
+}
+
+function PromptVariablesPicker({
+  value = [],
+  onChange,
+  disabled,
+}: {
+  value?: string[];
+  onChange?: (next: string[]) => void;
+  disabled?: boolean;
+}) {
+  function toggle(key: string, checked: boolean) {
+    if (disabled) return;
+    const next = checked ? [...new Set([...value, key])] : value.filter(item => item !== key);
+    onChange?.(next);
+  }
+  return (
+    <Space wrap size="small">
+      {PROMPT_VARIABLE_OPTIONS.map(option => (
+        <Tag.CheckableTag
+          key={option.key}
+          checked={value.includes(option.key)}
+          onChange={checked => toggle(option.key, checked)}
+        >
+          {option.label} ({option.token})
+        </Tag.CheckableTag>
+      ))}
+    </Space>
+  );
 }
 
 function DirectoryAlert({ query, label }: {
@@ -37,13 +66,14 @@ function StudioSectionPanel({ name, current, children }: {
   </section>;
 }
 
-export default function StudioFields({ agent, draft, limits, section, form, directories }: {
+export default function StudioFields({ agent, draft, limits, section, form, directories, onRolledBack }: {
   agent: Agent | null;
   draft: AgentDraft;
   limits: RuntimeLimits;
   section: StudioSection;
   form: FormInstance<AgentDraft>;
   directories: ReturnType<typeof useStudioDirectories>;
+  onRolledBack?: (updated: Agent) => void;
 }) {
   const [historyOpened, setHistoryOpened] = useState(false);
   const { models, toolDirectory, skills } = directories;
@@ -74,12 +104,30 @@ export default function StudioFields({ agent, draft, limits, section, form, dire
           <Input maxLength={128} showCount />
         </Form.Item>
         <Form.Item name="description" label="描述"><Input.TextArea rows={3} maxLength={1024} showCount /></Form.Item>
+        <div className="agent-form-pair">
+          <Form.Item name="category" label="分类" extra="用于企业广场分类筛选，例如：研发、财务、法务、客服。">
+            <Input maxLength={64} placeholder="可选，如：研发" allowClear />
+          </Form.Item>
+          <Form.Item name="visibility" label="可见范围" extra="公开后所有企业成员可在「企业广场」浏览并复刻。">
+            <Select
+              disabled={Boolean(agent?.is_system_default)}
+              options={[
+                { value: "private", label: "私有（仅本人与授权对象可见）" },
+                { value: "public", label: "企业公开（发布至企业广场）" },
+              ]}
+            />
+          </Form.Item>
+        </div>
+        <Form.Item name="tags" label="检索标签" extra="最多 16 个标签，回车或逗号分隔。">
+          <Select mode="tags" tokenSeparators={[",", "，"]} maxCount={16} placeholder="输入标签后回车" />
+        </Form.Item>
         <Form.Item name="welcome_message" label="欢迎语"><Input.TextArea rows={3} maxLength={2048} /></Form.Item>
         <Form.Item name="enabled" label="启用" valuePropName="checked"
           extra={agent?.is_system_default ? "系统默认主控智能体始终保持启用状态。" : undefined}>
           <Switch disabled={Boolean(agent?.is_system_default)} />
         </Form.Item>
     </StudioSectionPanel>
+
     <StudioSectionPanel name="model" current={section}>
       <DirectoryAlert query={models} label="模型目录" />
       {!models.loading && !models.error && !models.data.some(model => model.selectable !== false) &&
@@ -94,28 +142,56 @@ export default function StudioFields({ agent, draft, limits, section, form, dire
         上下文窗口 {selectedModel.context_window.toLocaleString()} Token
       </p>}
       {selectedModel?.notice && <Alert type="warning" showIcon message={selectedModel.notice} />}
-          <Form.Item name="temperature" label="生成温度" extra="必填，范围 0–2；影响生成随机性，不控制输出长度或超时，供应商可能有额外限制。" rules={[{ required: true }]}><InputNumber min={0} max={2} step={0.1} precision={2} stringMode className="agent-number-input" /></Form.Item>
-          <Form.Item name="max_output_tokens" label="最大输出 Token" dependencies={["default_model_id"]} extra="清空后使用供应商默认额度，不保证用满模型最大输出能力；思考和工具参数也可能消耗额度。Anthropic 要求填写，模型上限和单次超时仍生效。" rules={[{ type: "number", min: 1, max: limits?.max_output_tokens }, { validator: async (_, value) => {
-            const model = models.data.find(item => item.id === form.getFieldValue("default_model_id"));
-            if (value != null && model?.context_window && Number(value) + 1024 > model.context_window &&
-              (value !== agent?.max_output_tokens || model.id !== agent?.default_model_id)) throw new Error("输出上限需为上下文保留至少 1024 Token");
-          } }]}><InputNumber placeholder="留空由供应商决定" min={1} max={limits?.max_output_tokens} precision={0} className="agent-number-input" /></Form.Item>
-          <Form.Item name="thinking_mode" label="模型思考模式" rules={[{ required: true }]} extra="默认跟随供应商，不等于关闭思考。长时间思考会消耗输出额度与单次调用时间；显式启闭需兼容服务支持 enable_thinking，关闭思考不影响工具权限。">
-            <Select options={[{ value: "auto", label: "跟随模型" }, { value: "enabled", label: "启用思考" }, { value: "disabled", label: "关闭思考" }]} />
-          </Form.Item>
+      <Form.Item name="summary_model_id" label="上下文摘要模型"
+        extra="长对话触发上下文压缩时使用的轻量快模型；留空自动回退平台默认摘要模型。">
+        <ModelSelector allowClear loading={models.loading} options={modelOptions}
+          missingLabel={models.loading || models.error ? "状态待核对" : "当前不可用"}
+          placeholder="留空回退平台默认摘要模型" />
+      </Form.Item>
+      <Form.Item name="fallback_model_ids" label="备选回退模型链"
+        extra="主模型请求超时或供应商故障时按选择顺序自动切换（最多 5 个）。">
+        <Select mode="multiple" maxCount={5} loading={models.loading} optionFilterProp="label"
+          options={modelOptions} placeholder="可选，按顺序选择备选模型" />
+      </Form.Item>
+      <Form.Item name="temperature" label="生成温度" extra="必填，范围 0–2；影响生成随机性，不控制输出长度或超时，供应商可能有额外限制。" rules={[{ required: true }]}><InputNumber min={0} max={2} step={0.1} precision={2} stringMode className="agent-number-input" /></Form.Item>
+      <Form.Item name="max_output_tokens" label="最大输出 Token" dependencies={["default_model_id"]} extra="清空后使用供应商默认额度，不保证用满模型最大输出能力；思考和工具参数也可能消耗额度。Anthropic 要求填写，模型上限和单次超时仍生效。" rules={[{ type: "number", min: 1, max: limits?.max_output_tokens }, { validator: async (_, value) => {
+        const model = models.data.find(item => item.id === form.getFieldValue("default_model_id"));
+        if (value != null && model?.context_window && Number(value) + 1024 > model.context_window &&
+          (value !== agent?.max_output_tokens || model.id !== agent?.default_model_id)) throw new Error("输出上限需为上下文保留至少 1024 Token");
+      } }]}><InputNumber placeholder="留空由供应商决定" min={1} max={limits?.max_output_tokens} precision={0} className="agent-number-input" /></Form.Item>
+      <Form.Item name="thinking_mode" label="模型思考模式" rules={[{ required: true }]} extra="默认跟随供应商，不等于关闭思考。长时间思考会消耗输出额度与单次调用时间；显式启闭需兼容服务支持 enable_thinking，关闭思考不影响工具权限。">
+        <Select options={[{ value: "auto", label: "跟随模型" }, { value: "enabled", label: "启用思考" }, { value: "disabled", label: "关闭思考" }]} />
+      </Form.Item>
     </StudioSectionPanel>
+
     <StudioSectionPanel name="prompt" current={section}>
+      <Form.Item
+        name="prompt_variables"
+        label="安全运行时模板变量"
+        extra="勾选后，系统指令中对应的 {{变量名}} 会在对话启动时安全替换为实时上下文值。"
+      >
+        <PromptVariablesPicker />
+      </Form.Item>
       <Form.Item name="system_prompt" label="系统指令"
-        extra={agent ? `已保存 v${agent.prompt_version ?? 1}${draft.system_prompt !== agent.system_prompt ? " · 草稿有修改" : ""}` : undefined}>
+        extra={agent ? `最新修订 v${agent.prompt_version ?? 1} · 线上发布 v${agent.published_revision ?? 1}${draft.system_prompt !== agent.system_prompt ? " · 草稿有修改" : ""}` : undefined}>
         <Input.TextArea className="studio-prompt" autoSize={{ minRows: 12, maxRows: 22 }} maxLength={32768} showCount />
       </Form.Item>
       {agent && <details className="studio-disclosure" onToggle={event => {
         if (event.currentTarget.open) setHistoryOpened(true);
       }}>
-        <summary>版本历史与评测</summary>
-        {historyOpened && <HistoryPanel key={agent.prompt_version ?? 1} agentId={agent.id} latest={agent.prompt_version ?? 1} />}
+        <summary>不可变修订历史、配置差异与评测</summary>
+        {historyOpened && (
+          <HistoryPanel
+            key={`${agent.id}:${agent.prompt_version ?? 1}:${agent.published_revision ?? 1}`}
+            agentId={agent.id}
+            latest={agent.prompt_version ?? 1}
+            version={agent.version}
+            onRolledBack={onRolledBack}
+          />
+        )}
       </details>}
     </StudioSectionPanel>
+
     <StudioSectionPanel name="tools" current={section}>
         <Form.Item
           name="builtin_capabilities"
@@ -162,6 +238,7 @@ export default function StudioFields({ agent, draft, limits, section, form, dire
           </Typography.Paragraph>;
         })}</details>}
     </StudioSectionPanel>
+
     <StudioSectionPanel name="mcp" current={section}>
         <Form.Item name="mcp_connections" label="MCP 连接"
           rules={[{ validator: async (_, value?: AgentDraft["mcp_connections"]) => {
@@ -172,6 +249,7 @@ export default function StudioFields({ agent, draft, limits, section, form, dire
           <McpConnectionPicker active />
         </Form.Item>
     </StudioSectionPanel>
+
     <StudioSectionPanel name="skills" current={section}>
       <DirectoryAlert query={skills} label="Skill 目录" />
       <Form.Item name="skill_ids" label="Skill" extra="保存绑定时由服务端固定 Skill 的已发布版本。">
@@ -179,6 +257,81 @@ export default function StudioFields({ agent, draft, limits, section, form, dire
           placeholder="选择已发布的 Skill" options={skillOptions} />
       </Form.Item>
     </StudioSectionPanel>
+
+    <StudioSectionPanel name="delegation" current={section}>
+      <div className="agent-form-pair">
+        <Form.Item
+          name={["delegation_card", "delegation_mode"]}
+          label="委派模式"
+          extra="决定主控智能体何时可以将任务委派给该专职智能体。"
+        >
+          <Select
+            options={[
+              { value: "auto_routable", label: "允许自动路由（auto_routable）" },
+              { value: "explicit_only", label: "仅允许显式 @ 指定（explicit_only）" },
+              { value: "disabled", label: "禁止作为子代理委派（disabled）" },
+            ]}
+          />
+        </Form.Item>
+        <Form.Item
+          name={["delegation_card", "workspace_mode"]}
+          label="子代理工作区模式"
+          extra="控制作为子代理运行时的文件读写权限。"
+        >
+          <Select
+            options={[
+              { value: "shared", label: "共享读写（shared）" },
+              { value: "readonly", label: "只读隔离（readonly）" },
+            ]}
+          />
+        </Form.Item>
+      </div>
+      <Form.Item
+        name={["delegation_card", "when_to_use"]}
+        label="适用场景（When to use）"
+        extra="说明触发主控路由的典型业务场景与关键词。"
+      >
+        <Input.TextArea rows={2} maxLength={512} showCount placeholder="例如：涉及财务报销政策核对、发票合规审核或预算汇总时优先委派" />
+      </Form.Item>
+      <Form.Item
+        name={["delegation_card", "non_goals"]}
+        label="负面边界（Non-goals）"
+        extra="明确不适合交给该智能体处理的职责边界。"
+      >
+        <Input.TextArea rows={2} maxLength={512} showCount placeholder="例如：不处理通用文案润色或非财务类系统代码开发" />
+      </Form.Item>
+      <Form.Item
+        name={["delegation_card", "input_hint"]}
+        label="输入要求提示（Input hint）"
+        extra="指导主控编写委派简报时应提供的关键上下文信息。"
+      >
+        <Input.TextArea rows={2} maxLength={512} showCount placeholder="例如：需写明涉及的费用类型、金额区间与对应制度文件名称" />
+      </Form.Item>
+      <Form.Item
+        name={["delegation_card", "output_contract"]}
+        label="输出契约（Output contract）"
+        extra="约定子代理向主控返回结果的格式与必备字段。"
+      >
+        <Input.TextArea rows={2} maxLength={512} showCount placeholder="例如：输出结论摘要、命中条款引用与待确认项清单" />
+      </Form.Item>
+      <div className="agent-form-pair">
+        <Form.Item
+          name={["delegation_card", "max_model_calls_override"]}
+          label="子代理模型调用上限覆盖"
+          extra="留空沿用智能体默认上限（1–100）。"
+        >
+          <InputNumber min={1} max={100} precision={0} className="agent-number-input" placeholder="留空不覆盖" />
+        </Form.Item>
+        <Form.Item
+          name={["delegation_card", "max_tool_calls_override"]}
+          label="子代理工具调用上限覆盖"
+          extra="留空沿用智能体默认上限（1–100）。"
+        >
+          <InputNumber min={1} max={100} precision={0} className="agent-number-input" placeholder="留空不覆盖" />
+        </Form.Item>
+      </div>
+    </StudioSectionPanel>
+
     <StudioSectionPanel name="runtime" current={section}>
           <p>保存后仅影响新提交的任务，当前运行使用提交时的参数。每次模型与工具调用独立计时，整轮不设总时限。单次工具取当前填写值与对应部署时限的较小值：MCP {limits.mcp_call_timeout_seconds} 秒、脚本 {limits.script_execution_timeout_seconds} 秒。供应商请求超时独立生效；每次执行最多 {limits.recursion_limit} 个图步骤。</p>
           <div className="agent-form-pair">

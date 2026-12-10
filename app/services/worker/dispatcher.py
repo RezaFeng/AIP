@@ -9,18 +9,91 @@ from typing import Protocol
 from app.core.enums.model import ModelDefaultSlot
 from app.core.enums.run import InterruptState, RunState
 from app.core.settings import AppSettings
+from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, RunInterrupt
 from app.services.agents.access import can_access_run_agent
 from app.services.harness.engine import ModelResolver, execute_text_run
-from app.services.providers.availability import resolve_default_model
+from app.services.providers.availability import check_model_eligibility, resolve_default_model
 from app.services.providers.gateway import RequestContext, build_chat_model, load_model_endpoints
 from app.services.runs.hooks import iter_run_dispatch_filters
 from app.services.runs.lifecycle import RunConflictError
 from app.services.tools.registry import ToolResolver
 from app.services.worker.monitor import watch_run
+
+
+async def _pick_run_model_and_provider(
+    db: AsyncSession,
+    run: AgentRun,
+) -> tuple[ModelCatalog, ProviderConnection]:
+    primary_model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
+    primary_provider = (
+        await db.get(ProviderConnection, primary_model.provider_id)
+        if primary_model is not None
+        else None
+    )
+    primary_available = (
+        primary_model is not None
+        and primary_model.status == 1
+        and primary_model.is_deleted == 0
+        and primary_provider is not None
+        and primary_provider.status == 1
+        and primary_provider.is_deleted == 0
+        and primary_model.availability_failure is None
+    )
+    primary_eligible = (
+        primary_available
+        and check_model_eligibility(
+            primary_model,
+            primary_provider,
+            max_output_tokens=run.agent_max_output_tokens,
+            thinking_mode=run.agent_thinking_mode,
+            requires_tools=False,
+        )
+        is None
+    )
+    if primary_eligible:
+        assert primary_model is not None and primary_provider is not None
+        return primary_model, primary_provider
+
+    if run.agent_id is not None:
+        agent = await db.get(AgentConfig, run.agent_id)
+        fallback_ids = (
+            [int(mid) for mid in (agent.fallback_model_ids or ()) if isinstance(mid, int) and mid > 0]
+            if agent is not None
+            else []
+        )
+        for candidate_id in fallback_ids:
+            if candidate_id == run.model_id:
+                continue
+            cand_model = await db.get(ModelCatalog, candidate_id)
+            cand_provider = (
+                await db.get(ProviderConnection, cand_model.provider_id)
+                if cand_model is not None
+                else None
+            )
+            if (
+                cand_model is not None
+                and cand_provider is not None
+                and check_model_eligibility(
+                    cand_model,
+                    cand_provider,
+                    max_output_tokens=run.agent_max_output_tokens,
+                    thinking_mode=run.agent_thinking_mode,
+                    requires_tools=False,
+                )
+                is None
+            ):
+                return cand_model, cand_provider
+
+    if primary_available:
+        assert primary_model is not None and primary_provider is not None
+        return primary_model, primary_provider
+    if primary_model is None or primary_model.status != 1 or primary_model.is_deleted != 0:
+        raise RunConflictError("模型不可用")
+    raise RunConflictError("供应商连接不可用")
 
 
 async def resolve_stored_model(
@@ -35,12 +108,7 @@ async def resolve_stored_model(
         raise RunConflictError("用户或模型不可用")
     if not await can_access_run_agent(db, run.agent_id, run.owner_id):
         raise RunConflictError("智能体授权已撤销")
-    model = await db.get(ModelCatalog, run.model_id)
-    if model is None or model.status != 1 or model.is_deleted != 0:
-        raise RunConflictError("模型不可用")
-    provider = await db.get(ProviderConnection, model.provider_id)
-    if provider is None or provider.status != 1 or provider.is_deleted != 0:
-        raise RunConflictError("供应商连接不可用")
+    model, provider = await _pick_run_model_and_provider(db, run)
     max_output_tokens = run.agent_max_output_tokens
     if output_cap is not None:
         max_output_tokens = min(max_output_tokens or output_cap, output_cap)
@@ -71,8 +139,32 @@ async def resolve_summary_model(
     *,
     redis_enabled: bool = False,
 ) -> BaseChatModel | None:
-    """优先使用平台配置的 summary_default 快模型执行历史摘要，未配置时返回 None 回退主模型。"""
-    resolved = await resolve_default_model(db, ModelDefaultSlot.SUMMARY)
+    """优先使用 AgentConfig.summary_model_id -> 平台 summary_default -> 返回 None 回退主模型。"""
+    resolved: tuple[ModelCatalog, ProviderConnection] | None = None
+    if run.agent_id is not None:
+        agent = await db.get(AgentConfig, run.agent_id)
+        if agent is not None and agent.summary_model_id is not None:
+            cand_model = await db.get(ModelCatalog, agent.summary_model_id)
+            cand_provider = (
+                await db.get(ProviderConnection, cand_model.provider_id)
+                if cand_model is not None
+                else None
+            )
+            if (
+                cand_model is not None
+                and cand_provider is not None
+                and check_model_eligibility(
+                    cand_model,
+                    cand_provider,
+                    max_output_tokens=None,
+                    thinking_mode=None,
+                    requires_tools=False,
+                )
+                is None
+            ):
+                resolved = (cand_model, cand_provider)
+    if resolved is None:
+        resolved = await resolve_default_model(db, ModelDefaultSlot.SUMMARY)
     if resolved is None:
         return None
     model, provider = resolved

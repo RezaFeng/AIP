@@ -15,7 +15,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, StructuredTool
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
-from sqlalchemy import or_, select, tuple_, update
+from sqlalchemy import delete, or_, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -262,12 +262,155 @@ async def agent_tool_rows(db: AsyncSession, agent_id: int) -> list[AgentTool]:
     return list((await db.scalars(select(AgentTool).where(AgentTool.agent_id == agent_id).order_by(AgentTool.id))).all())
 
 
-async def selected_tools(db: AsyncSession, tool_ids: list[int], actor_id: int) -> list[UserTool]:
+async def batch_agent_tool_bindings(db: AsyncSession, agent_ids: Sequence[int]) -> dict[int, list[tuple[int, int]]]:
+    """批量读取多个 Agent 绑定的 (tool_id, tool_version) 列表，避免列表序列化 N+1。"""
+    unique_ids = list(dict.fromkeys(agent_ids))
+    if not unique_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(AgentTool.agent_id, AgentTool.tool_id, AgentTool.tool_version)
+            .where(AgentTool.agent_id.in_(unique_ids))
+            .order_by(AgentTool.agent_id, AgentTool.id)
+        )
+    ).all()
+    result: dict[int, list[tuple[int, int]]] = {aid: [] for aid in unique_ids}
+    for aid, tid, ver in rows:
+        result.setdefault(int(aid), []).append((int(tid), int(ver)))
+    return result
+
+
+async def replace_agent_tools(db: AsyncSession, agent_id: int, bindings: Sequence[tuple[int, int]]) -> None:
+    """在既有事务中替换 Agent 绑定的脚本工具固定版本列表。"""
+    await db.execute(delete(AgentTool).where(AgentTool.agent_id == agent_id))
+    if bindings:
+        db.add_all(
+            [
+                AgentTool(agent_id=agent_id, tool_id=tool_id, tool_version=version, is_deleted=0, status=1)
+                for tool_id, version in bindings
+            ]
+        )
+
+
+async def inspect_agent_tool_upgrades(db: AsyncSession, agent_id: int) -> list[dict[str, Any]]:
+    """检查 Agent 已固定版本的脚本工具是否落后于最新已验证版本或已停用。"""
+    rows = (
+        await db.execute(
+            select(
+                AgentTool.tool_id,
+                AgentTool.tool_version,
+                UserTool.name,
+                UserTool.current_version,
+                UserTool.is_deleted,
+                UserTool.enabled,
+                UserTool.kind,
+            )
+            .outerjoin(UserTool, UserTool.id == AgentTool.tool_id)
+            .where(AgentTool.agent_id == agent_id)
+            .order_by(AgentTool.id)
+        )
+    ).all()
+    if not rows:
+        return []
+    candidate_pairs = [
+        (int(tid), int(curr))
+        for tid, _pinned, name, curr, is_del, enabled, kind in rows
+        if name is not None and is_del == 0 and enabled and kind == ToolKind.SCRIPT and int(curr or 0) >= 1
+    ]
+    verified_pairs: set[tuple[int, int]] = set()
+    if candidate_pairs:
+        verified_pairs = set(
+            (
+                await db.execute(
+                    select(UserToolVersion.tool_id, UserToolVersion.version).where(
+                        tuple_(UserToolVersion.tool_id, UserToolVersion.version).in_(candidate_pairs),
+                        UserToolVersion.verified.is_(True),
+                    )
+                )
+            ).all()
+        )
+    outdated: list[dict[str, Any]] = []
+    for tool_id, pinned_ver, name, current_ver, is_deleted, enabled, kind in rows:
+        available = (
+            name is not None
+            and is_deleted == 0
+            and bool(enabled)
+            and kind == ToolKind.SCRIPT
+            and (int(tool_id), int(current_ver or 0)) in verified_pairs
+        )
+        latest = int(current_ver or pinned_ver) if available else int(pinned_ver)
+        if available and latest > int(pinned_ver):
+            outdated.append(
+                {
+                    "resource_type": "tool",
+                    "resource_id": int(tool_id),
+                    "name": str(name or f"tool#{tool_id}"),
+                    "pinned_version": int(pinned_ver),
+                    "latest_version": latest,
+                }
+            )
+    return outdated
+
+
+async def upgrade_agent_tool_bindings(
+    db: AsyncSession,
+    agent_id: int,
+    *,
+    target_ids: Sequence[int] | None = None,
+) -> int:
+    """将 Agent 绑定的过期脚本工具一键升级到当前最新已验证版本，返回实际升级条目数。"""
+    target_set = set(target_ids) if target_ids is not None else None
+    rows = (
+        await db.execute(
+            select(AgentTool, UserTool.current_version, UserTool.is_deleted, UserTool.enabled, UserTool.kind)
+            .outerjoin(UserTool, UserTool.id == AgentTool.tool_id)
+            .where(AgentTool.agent_id == agent_id)
+            .order_by(AgentTool.id)
+        )
+    ).all()
+    candidates: list[tuple[AgentTool, int]] = []
+    for binding, current_ver, is_deleted, enabled, kind in rows:
+        if target_set is not None and binding.tool_id not in target_set:
+            continue
+        if (
+            is_deleted != 0
+            or not enabled
+            or kind != ToolKind.SCRIPT
+            or not current_ver
+            or int(current_ver) <= binding.tool_version
+        ):
+            continue
+        candidates.append((binding, int(current_ver)))
+    if not candidates:
+        return 0
+    pairs = [(b.tool_id, ver) for b, ver in candidates]
+    verified_pairs = set(
+        (
+            await db.execute(
+                select(UserToolVersion.tool_id, UserToolVersion.version).where(
+                    tuple_(UserToolVersion.tool_id, UserToolVersion.version).in_(pairs),
+                    UserToolVersion.verified.is_(True),
+                )
+            )
+        ).all()
+    )
+    upgraded = 0
+    for binding, new_ver in candidates:
+        if (binding.tool_id, new_ver) in verified_pairs:
+            binding.tool_version = new_ver
+            upgraded += 1
+    return upgraded
+
+
+async def selected_tools(db: AsyncSession, tool_ids: list[int], actor_id: int, *, lock: bool = False) -> list[UserTool]:
     if len(tool_ids) != len(set(tool_ids)):
         raise CustomException(status_code=400, custom_code=10005, detail="关联的 Tool 不能重复")
     if not tool_ids:
         return []
-    items = list(await db.scalars(select(UserTool).where(UserTool.id.in_(tool_ids)).with_for_update()))
+    statement = select(UserTool).where(UserTool.id.in_(tool_ids))
+    if lock:
+        statement = statement.with_for_update()
+    items = list(await db.scalars(statement))
     if len(items) != len(tool_ids):
         raise CustomException(status_code=404, custom_code=10002, detail="Tool 不存在或不可用")
     pairs = [(item.id, item.current_version) for item in items]

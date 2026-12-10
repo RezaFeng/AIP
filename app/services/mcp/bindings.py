@@ -73,6 +73,33 @@ async def agent_mcp_connection_output(db: AsyncSession, agent_id: int) -> list[d
     ]
 
 
+async def batch_agent_mcp_connection_outputs(db: AsyncSession, agent_ids: Sequence[int]) -> dict[int, list[dict]]:
+    """批量读取多个 Agent 的 MCP 连接绑定输出，避免列表序列化 N+1。"""
+    unique_ids = list(dict.fromkeys(agent_ids))
+    if not unique_ids:
+        return {}
+    rows = list(
+        (
+            await db.scalars(
+                select(AgentMcpConnection)
+                .where(AgentMcpConnection.agent_id.in_(unique_ids), AgentMcpConnection.is_deleted == 0)
+                .order_by(AgentMcpConnection.agent_id, AgentMcpConnection.id)
+            )
+        ).all()
+    )
+    result: dict[int, list[dict]] = {aid: [] for aid in unique_ids}
+    for row in rows:
+        result.setdefault(int(row.agent_id), []).append(
+            {
+                "connection_id": row.connection_id,
+                "selection_mode": row.selection_mode,
+                "allowed_tool_names": list(row.allowed_tool_names or ()),
+                "approval_mode": row.approval_mode,
+            }
+        )
+    return result
+
+
 async def replace_agent_mcp_connections(db: AsyncSession, agent_id: int, bindings: Sequence[dict]) -> None:
     await db.execute(delete(AgentMcpConnection).where(AgentMcpConnection.agent_id == agent_id))
     if bindings:

@@ -429,8 +429,14 @@ def test_system_default_agent_permissions_and_invariants(tmp_path: Path) -> None
                 )
             ).status_code == 400
             assert (await client.delete(f"/api/v1/agents/{default_id}", headers=headers)).status_code == 400
-            assert (await client.get(f"/api/v1/agents/{default_id}/shares", headers=headers)).status_code == 400
-            assert (await client.post(f"/api/v1/agents/{default_id}/shares", headers=headers, json={"user_id": 2})).status_code == 400
+            assert (await client.get(f"/api/v1/agents/{default_id}/grants", headers=headers)).status_code == 400
+            assert (
+                await client.post(
+                    f"/api/v1/agents/{default_id}/grants",
+                    headers=headers,
+                    json={"subject_type": "user", "subject_id": "2", "permission": "use"},
+                )
+            ).status_code == 400
 
     asyncio.run(exercise())
 
@@ -645,3 +651,223 @@ def test_delegation_prompt_restraint_and_tiered_rules() -> None:
     assert "<user_mentioned_agents>" in mentioned_fragment
     assert "必须委派 agent_id=3 | 名称=产品经理" in mentioned_fragment
     assert "严禁绕过被 @ 指定的智能体自行作答" in mentioned_fragment
+
+
+def test_delegation_card_modes_overrides_and_prompt_variables(tmp_path: Path) -> None:
+    """验证 DelegationCard 三种模式、覆盖上限、只读工作区隔离及运行时模板变量渲染。"""
+    from app.services.sessions.delegation import build_delegation_prompt_fragment
+
+    async def exercise() -> None:
+        checkpoint = tmp_path / "card-cp.db"
+        async with environment(tmp_path) as (sessions, client, headers):
+            # 1. 创建 disabled / explicit_only / auto_routable 三个专职智能体
+            disabled_resp = await client.post(
+                "/api/v1/agents",
+                headers=headers,
+                json={
+                    "name": "禁止委派专家",
+                    "default_model_id": 1,
+                    "system_prompt": "禁止被委派",
+                    "delegation_card": {"delegation_mode": "disabled"},
+                },
+            )
+            assert disabled_resp.status_code == 201, disabled_resp.text
+            disabled_id = disabled_resp.json()["data"]["id"]
+
+            explicit_resp = await client.post(
+                "/api/v1/agents",
+                headers=headers,
+                json={
+                    "name": "显式法务专家",
+                    "default_model_id": 1,
+                    "system_prompt": "仅显式调用",
+                    "delegation_card": {"delegation_mode": "explicit_only", "when_to_use": "合同审查"},
+                },
+            )
+            assert explicit_resp.status_code == 201, explicit_resp.text
+            explicit_id = explicit_resp.json()["data"]["id"]
+
+            auto_resp = await client.post(
+                "/api/v1/agents",
+                headers=headers,
+                json={
+                    "name": "财务审核员",
+                    "description": "负责费用审核",
+                    "default_model_id": 1,
+                    "system_prompt": "你好 {{user_name}}，我是 {{agent_name}}，日期 {{current_date}}，未知 {{secret}}。",
+                    "prompt_variables": ["user_name", "agent_name", "current_date"],
+                    "max_model_calls": 20,
+                    "max_tool_calls": 25,
+                    "builtin_capabilities": ["code_execution", "subagent_delegation"],
+                    "delegation_card": {
+                        "delegation_mode": "auto_routable",
+                        "when_to_use": "涉及报销与发票合规核对",
+                        "non_goals": "不处理代码开发",
+                        "input_hint": "写明金额与费用类型",
+                        "output_contract": "输出结论与条款清单",
+                        "max_model_calls_override": 5,
+                        "max_tool_calls_override": 7,
+                        "workspace_mode": "readonly",
+                    },
+                },
+            )
+            assert auto_resp.status_code == 201, auto_resp.text
+            auto_id = auto_resp.json()["data"]["id"]
+
+            # 2. 验证 load_delegatable_roster 对三种模式的过滤与名片字段注入
+            async with sessions() as db:
+                roster_default = await load_delegatable_roster(db, 1)
+                default_ids = {item["id"] for item in roster_default}
+                assert disabled_id not in default_ids
+                assert explicit_id not in default_ids
+                assert auto_id in default_ids
+
+                prompt_text = build_delegation_prompt_fragment(roster_default)
+                assert "适用=涉及报销与发票合规核对" in prompt_text
+                assert "不适用=不处理代码开发" in prompt_text
+                assert "输入提示=写明金额与费用类型" in prompt_text
+                assert "交付约定=输出结论与条款清单" in prompt_text
+
+                # 显式 @mention explicit_only 时应进入名册，但 disabled 仍被排除
+                roster_mentioned = await load_delegatable_roster(db, 1, mentioned_agent_ids=[explicit_id, disabled_id])
+                mentioned_ids = {item["id"] for item in roster_mentioned}
+                assert explicit_id in mentioned_ids
+                assert disabled_id not in mentioned_ids
+
+            # 3. @mention disabled 智能体应返回 409
+            sess = (await client.post("/api/v1/sessions", json={"title": "委派契约测试"}, headers=headers)).json()["data"]
+            session_id = sess["id"]
+            rejected = await submit_agent_run(
+                client,
+                f"/api/v1/sessions/{session_id}/runs",
+                json={"input_text": "调用禁止委派", "mentioned_agent_ids": [disabled_id]},
+                headers=headers,
+            )
+            assert rejected.status_code == 409
+
+            # 4. 委派给 auto_routable（含 override + readonly + prompt_variables）验证子运行冻结参数
+            run_resp = await submit_agent_run(
+                client,
+                f"/api/v1/sessions/{session_id}/runs",
+                json={"input_text": "请审核差旅发票"},
+                headers=headers,
+            )
+            assert run_resp.status_code == 201
+            parent_run_id = run_resp.json()["data"]["id"]
+
+            lead_model = ScriptedChatModel(
+                responses=[
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": "call-card-1",
+                                "name": "delegate_to_agent",
+                                "args": {
+                                    "tasks": [
+                                        {
+                                            "agent_id": auto_id,
+                                            "task": "审核差旅发票",
+                                            "instruction": "核对 1200 元住宿费是否合规",
+                                        }
+                                    ]
+                                },
+                            }
+                        ],
+                    )
+                ]
+            )
+            paused = await execute_text_run(
+                sessions,
+                parent_run_id,
+                lead_model,
+                checkpoint,
+                resolve_tools=make_worker_tool_resolver(sessions),
+            )
+            assert paused.state == RunState.INTERRUPTED
+            children = (await client.get(f"/api/v1/runs/{parent_run_id}/children", headers=headers)).json()["data"]
+            assert len(children) == 1
+            async with sessions() as db:
+                child_row = await db.get(AgentRun, children[0]["id"])
+                assert child_row is not None
+                assert child_row.max_model_calls == 5
+                assert child_row.max_tool_calls == 7
+                assert BuiltinCapability.CODE_EXECUTION.value not in (child_row.agent_builtin_capabilities or [])
+                assert BuiltinCapability.SUBAGENT_DELEGATION.value not in (child_row.agent_builtin_capabilities or [])
+                assert "ag-ui-user" in (child_row.agent_system_prompt or "")
+                assert "财务审核员" in (child_row.agent_system_prompt or "")
+                assert "{{secret}}" in (child_row.agent_system_prompt or "")
+                assert "workspace_mode=readonly" in (child_row.agent_system_prompt or "")
+
+    asyncio.run(exercise())
+
+
+def test_progressive_discovery_registers_discover_agents_over_eight(tmp_path: Path) -> None:
+    """当 auto_routable 专职智能体超过 8 个时，提示词仅注入前 8 + @mentioned，并注册 discover_agents 工具按关键词检索。"""
+    import json
+    from app.models.provider import ModelCatalog
+    from app.services.tools.registry import ToolContext
+
+    async def exercise() -> None:
+        async with environment(tmp_path) as (sessions, client, headers):
+            # 环境已有 1 个专职智能体，再创建 9 个（总计 10 个 > 8）
+            created_ids: list[int] = []
+            for idx in range(9):
+                resp = await client.post(
+                    "/api/v1/agents",
+                    headers=headers,
+                    json={
+                        "name": f"领域专家-{idx + 1}",
+                        "description": f"处理第 {idx + 1} 类业务",
+                        "category": "安全审计" if idx == 8 else "研发",
+                        "tags": ["漏洞扫描"] if idx == 8 else ["常规"],
+                        "default_model_id": 1,
+                        "system_prompt": f"专家 {idx + 1}",
+                        "delegation_card": {
+                            "delegation_mode": "auto_routable",
+                            "when_to_use": "渗透测试与安全合规" if idx == 8 else f"业务场景 {idx + 1}",
+                        },
+                    },
+                )
+                assert resp.status_code == 201, resp.text
+                created_ids.append(resp.json()["data"]["id"])
+
+            target_last_id = created_ids[-1]
+            sess = (await client.post("/api/v1/sessions", json={"title": "渐进式发现"}, headers=headers)).json()["data"]
+            run_resp = await submit_agent_run(
+                client,
+                f"/api/v1/sessions/{sess['id']}/runs",
+                json={"input_text": "帮我找安全专家"},
+                headers=headers,
+            )
+            assert run_resp.status_code == 201
+            run_id = run_resp.json()["data"]["id"]
+
+            async with sessions() as db:
+                run_row = await db.get(AgentRun, run_id)
+                model_row = await db.get(ModelCatalog, 1)
+                assert run_row is not None and model_row is not None
+                specs = await DelegationToolSource().specs(
+                    db,
+                    run_row,
+                    context=ToolSourceContext(sessions=sessions, model=model_row),
+                )
+            spec_by_name = {s.name: s for s in specs}
+            assert "delegate_to_agent" in spec_by_name
+            assert "discover_agents" in spec_by_name
+
+            # 提示词仅注入 8 条 agent_id，不包含第 10 位（target_last_id），但提示可调用 discover_agents
+            fragment = spec_by_name["delegate_to_agent"].prompt_fragment or ""
+            assert fragment.count("- agent_id=") == 8
+            assert f"agent_id={target_last_id}" not in fragment
+            assert "discover_agents" in fragment
+
+            # 调用 discover_agents 检索第 10 位安全专家（按分类/标签/when_to_use）
+            discover_tool = spec_by_name["discover_agents"].factory(
+                ToolContext(sessions=sessions, run_id=run_id, owner_id=1, lease_token="lease-1")
+            )
+            raw_result = await discover_tool.ainvoke({"query": "漏洞扫描"})
+            parsed = json.loads(raw_result)
+            assert any(item["agent_id"] == target_last_id for item in parsed["matches"])
+
+    asyncio.run(exercise())

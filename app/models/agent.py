@@ -6,10 +6,13 @@ from decimal import Decimal
 from sqlalchemy import Boolean, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint, false, text
 from sqlalchemy.orm import Mapped, mapped_column
 
+from app.core.enums.agent import AgentGrantPermission, AgentGrantSubjectType
+from app.core.enums.common import Visibility
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.tool import BuiltinCapability
 from app.core.settings import RunRuntimeSettings
 from app.models.base import CustomBaseModel, ShanghaiDateTime, shanghai_now
+
 
 class AgentConfig(CustomBaseModel):
     __table_name__ = "agent_config"
@@ -22,7 +25,7 @@ class AgentConfig(CustomBaseModel):
             postgresql_where=text("is_system_default IS TRUE AND is_deleted = 0"),
         ),
         {
-            "comment": "用户智能体配置表",
+            "comment": "用户智能体配置与草稿主表",
         },
     )
 
@@ -30,13 +33,48 @@ class AgentConfig(CustomBaseModel):
     name: Mapped[str] = mapped_column(String(128), nullable=False, comment="智能体名称")
     description: Mapped[str | None] = mapped_column(String(1024), nullable=True, comment="智能体描述")
     icon: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="智能体图标标识")
+    category: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True, comment="智能体分类标签")
+    tags: Mapped[list[str]] = mapped_column(
+        JSON,
+        nullable=False,
+        default=list,
+        server_default=text("'[]'"),
+        comment="智能体检索标签列表",
+    )
+    visibility: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=Visibility.PRIVATE,
+        server_default=Visibility.PRIVATE,
+        index=True,
+        comment="可见范围：private 私有，public 企业公开",
+    )
     system_prompt: Mapped[str] = mapped_column(Text, nullable=False, default="", comment="系统指令")
-    prompt_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1", comment="当前系统指令版本")
+    prompt_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1", comment="当前最新修订版本号")
+    published_revision: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=1,
+        server_default="1",
+        comment="当前线上发布的不可变修订号",
+    )
     welcome_message: Mapped[str | None] = mapped_column(String(2048), nullable=True, comment="欢迎语")
     default_model_id: Mapped[int | None] = mapped_column(
         Integer,
         nullable=True,
         comment="默认模型 ID；系统默认主控留空时自动跟随平台默认可用模型",
+    )
+    summary_model_id: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        comment="上下文摘要专用快模型 ID；留空回退平台摘要默认或主模型",
+    )
+    fallback_model_ids: Mapped[list[int]] = mapped_column(
+        JSON,
+        nullable=False,
+        default=list,
+        server_default=text("'[]'"),
+        comment="主模型不可用时的有序备选模型 ID 列表",
     )
     temperature: Mapped[Decimal] = mapped_column(Numeric(3, 2), nullable=False, default=Decimal("1"), comment="生成温度")
     max_output_tokens: Mapped[int | None] = mapped_column(
@@ -82,27 +120,62 @@ class AgentConfig(CustomBaseModel):
         default=lambda: [BuiltinCapability.CODE_EXECUTION.value, BuiltinCapability.SUBAGENT_DELEGATION.value],
         comment="Agent 启用的平台内置能力列表",
     )
-    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="配置版本号")
+    delegation_card: Mapped[dict] = mapped_column(
+        JSON,
+        nullable=False,
+        default=dict,
+        server_default=text("'{}'"),
+        comment="多智能体协作委派契约（A2A DelegationCard）",
+    )
+    prompt_variables: Mapped[list[str]] = mapped_column(
+        JSON,
+        nullable=False,
+        default=list,
+        server_default=text("'[]'"),
+        comment="允许在系统指令中渲染的安全运行时模板变量名",
+    )
+    forked_from_agent_id: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        index=True,
+        comment="复刻来源智能体 ID",
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="并发乐观锁配置版本号")
 
 
-class AgentShare(CustomBaseModel):
-    __table_name__ = "agent_share"
+class AgentGrant(CustomBaseModel):
+    __table_name__ = "agent_grant"
     __table_args__ = (
-        UniqueConstraint("agent_id", "user_id", name="uq_yp_agent_share_agent_user"),
+        UniqueConstraint("agent_id", "subject_type", "subject_id", name="uq_yp_agent_grant_subject"),
         {
-            "comment": "智能体指定用户授权表",
+            "comment": "智能体企业级多主体权限授权表",
         },
     )
 
-    agent_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="被共享智能体 ID")
-    user_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="获授权用户 ID")
+    agent_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="被授权智能体 ID")
+    subject_type: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=AgentGrantSubjectType.USER,
+        server_default=AgentGrantSubjectType.USER,
+        comment="授权主体类型：user 指定用户，role 角色",
+    )
+    subject_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True, comment="授权主体标识（用户 ID 或角色名）")
+    permission: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=AgentGrantPermission.USE,
+        server_default=AgentGrantPermission.USE,
+        comment="权限级别：use 使用，fork 复刻，edit 协作编辑",
+    )
+    granted_by: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="授权操作人用户 ID")
 
 
-class PromptVersion(CustomBaseModel):
-    __table_name__ = "prompt_version"
+class AgentRevision(CustomBaseModel):
+    __table_name__ = "agent_revision"
     __table_args__ = (
         {
-            "comment": "智能体系统指令不可变版本",
+            "comment": "智能体全配置不可变修订版本快照表",
         },
     )
 
@@ -110,11 +183,14 @@ class PromptVersion(CustomBaseModel):
     __enable_audit_columns__ = False
 
     agent_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False, comment="智能体 ID")
-    version: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False, comment="系统指令版本")
-    content: Mapped[str] = mapped_column(Text, comment="保存时的指令全文")
-    digest: Mapped[str] = mapped_column(String(64), comment="指令全文 SHA-256")
-    editor_id: Mapped[int | None] = mapped_column(Integer, comment="修改人，迁移基线为空")
-    saved_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), default=shanghai_now, comment="版本记录时间")
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False, comment="单调递增不可变修订号")
+    spec: Mapped[dict] = mapped_column(JSON, nullable=False, comment="冻结的完整不可变 AgentSpec 快照")
+    spec_hash: Mapped[str] = mapped_column(String(64), nullable=False, comment="规范化 AgentSpec 的 SHA-256 指纹")
+    prompt_content: Mapped[str] = mapped_column(Text, nullable=False, default="", comment="该修订版本的系统指令原文")
+    prompt_digest: Mapped[str] = mapped_column(String(64), nullable=False, comment="系统指令原文 SHA-256 指纹")
+    change_note: Mapped[str | None] = mapped_column(String(512), nullable=True, comment="本次发布或回滚说明")
+    editor_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="发布人用户 ID，迁移基线为空")
+    published_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), nullable=False, default=shanghai_now, comment="版本发布时间")
 
 
 class PromptEvaluation(CustomBaseModel):

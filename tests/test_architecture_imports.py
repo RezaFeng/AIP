@@ -635,6 +635,71 @@ def test_sessions_stays_pure_and_encapsulated() -> None:
     assert not model_violations, "app.models.session 仅允许在 app/services/sessions/（及开发清理）内部访问:\n" + "\n".join(model_violations)
 
 
+def test_agents_stays_pure_and_encapsulated() -> None:
+    agents_dir = APP_ROOT / "services" / "agents"
+    subdirs = [p.name for p in agents_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
+    assert not subdirs, f"app/services/agents/ 禁止子目录: {subdirs}"
+    _assert_empty_init(agents_dir / "__init__.py")
+    files = {p.name for p in agents_dir.glob("*.py")}
+    expected = {
+        "__init__.py",
+        "spec.py",
+        "access.py",
+        "revisions.py",
+        "service.py",
+        "prompt_history.py",
+    }
+    assert files == expected, f"app/services/agents/ 仅允许 5 个平铺领域模块: {files ^ expected}"
+
+    spec_path = agents_dir / "spec.py"
+    spec_forbidden = ("sqlalchemy", "app.models", "app.services")
+    spec_hits = [
+        f"app/services/agents/spec.py:{lineno} -> {mod}"
+        for lineno, mod in _imported_modules(spec_path)
+        if any(mod == prefix or mod.startswith(f"{prefix}.") for prefix in spec_forbidden)
+    ]
+    assert not spec_hits, "app/services/agents/spec.py 必须保持零数据库与零跨服务依赖:\n" + "\n".join(spec_hits)
+
+    router_hits: list[str] = []
+    for router_name in ("agents.py", "prompt_history.py"):
+        router_path = APP_ROOT / "api" / "v1" / router_name
+        tree = ast.parse(router_path.read_text(encoding="utf-8"), filename=str(router_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    mod = alias.name
+                    if mod == "sqlalchemy" or mod.startswith("sqlalchemy.") or mod == "app.models.agent" or mod.startswith("app.models.agent."):
+                        router_hits.append(f"app/api/v1/{router_name}:{node.lineno} -> {mod}")
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                mod = node.module
+                if mod == "sqlalchemy.ext.asyncio":
+                    disallowed = [a.name for a in node.names if a.name != "AsyncSession"]
+                    if disallowed:
+                        router_hits.append(f"app/api/v1/{router_name}:{node.lineno} -> {mod}.{','.join(disallowed)}")
+                elif mod == "sqlalchemy" or mod.startswith("sqlalchemy."):
+                    router_hits.append(f"app/api/v1/{router_name}:{node.lineno} -> {mod}")
+                elif mod == "app.models.agent" or mod.startswith("app.models.agent."):
+                    router_hits.append(f"app/api/v1/{router_name}:{node.lineno} -> {mod}")
+    assert not router_hits, "agents/prompt_history 薄路由禁止直接依赖 SQLAlchemy（除 AsyncSession）或 app.models.agent:\n" + "\n".join(router_hits)
+
+    encapsulated_models = {"AgentGrant", "AgentRevision"}
+    model_violations: list[str] = []
+    for path in sorted(APP_ROOT.rglob("*.py")):
+        rel = path.relative_to(APP_ROOT.parent)
+        parts = rel.parts
+        if len(parts) >= 3 and parts[1] == "models":
+            continue
+        if len(parts) >= 4 and parts[1] == "services" and parts[2] == "agents":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module in ("app.models.agent", "app.models"):
+                for alias in node.names:
+                    if alias.name in encapsulated_models or alias.name == "*":
+                        model_violations.append(f"{rel}:{node.lineno} -> {node.module}.{alias.name}")
+    assert not model_violations, "AgentGrant 与 AgentRevision 仅允许在 app/services/agents/ 与 app/models/ 内部访问:\n" + "\n".join(model_violations)
+
+
 def test_base_config_and_app_settings_defaults_match() -> None:
     from_cfg = BaseConfig(_env_file=()).to_app_settings()
     from_dc = AppSettings()

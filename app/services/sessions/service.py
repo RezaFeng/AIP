@@ -1,7 +1,7 @@
 from contextlib import suppress
 from uuid import uuid4
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -10,7 +10,8 @@ from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import RunState, SessionModelReason
 from app.core.settings import AppSettings, RunRuntimeSettings
-from app.models.agent import AgentConfig, AgentShare
+from app.models.agent import AgentConfig
+from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunMessage
@@ -26,7 +27,7 @@ from app.schemas.agent_session import (
     SessionPageOut,
     SessionUpdateIn,
 )
-from app.services.agents.access import can_use_agent
+from app.services.agents.access import accessible_agent_filter, can_invoke_agent, can_read_agent_history
 from app.services.agents.service import ensure_system_default_agent
 from app.services.auth.identity import audit
 from app.services.harness.graph import fork_checkpoint_state
@@ -138,7 +139,7 @@ def branch_conflict(detail: str) -> CustomException:
 
 async def get_usable_agent(db: AsyncSession, agent_id: int, owner_id: int) -> AgentConfig:
     agent = await db.get(AgentConfig, agent_id)
-    if agent is None or not await can_use_agent(db, agent_id, owner_id):
+    if agent is None or not await can_invoke_agent(db, agent_id, owner_id):
         raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
     return agent
 
@@ -160,7 +161,7 @@ async def get_visible_session(
     session = await db.scalar(select(AgentSession).where(*conditions))
     if session is None:
         raise CustomException(status_code=404, custom_code=10002, detail="会话不存在")
-    if session.agent_id is not None and not await can_use_agent(db, session.agent_id, owner_id):
+    if session.agent_id is not None and not await can_read_agent_history(db, session.agent_id, owner_id):
         raise CustomException(status_code=404, custom_code=10002, detail="会话不存在")
     return session
 
@@ -331,18 +332,23 @@ async def session_model_options(
     return result
 
 
-async def list_available_chat_agents(db: AsyncSession, owner_id: int) -> list[SessionAgentOptionOut]:
-    shared_ids = select(AgentShare.agent_id).where(AgentShare.user_id == owner_id)
+async def list_available_chat_agents(
+    db: AsyncSession,
+    owner_id: int,
+    *,
+    user_role: str | None = None,
+) -> list[SessionAgentOptionOut]:
+    resolved_role = user_role
+    if resolved_role is None:
+        resolved_role = await db.scalar(select(Admin.role).where(Admin.id == owner_id, Admin.is_deleted == 0).limit(1))
     rows = (
         await db.execute(
             select(AgentConfig, ModelCatalog, ProviderConnection)
             .outerjoin(ModelCatalog, ModelCatalog.id == AgentConfig.default_model_id)
             .outerjoin(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
             .where(
-                AgentConfig.is_deleted == 0,
-                AgentConfig.enabled.is_(True),
+                accessible_agent_filter(owner_id, user_role=resolved_role),
                 AgentConfig.is_system_default.is_(False),
-                or_(AgentConfig.owner_id == owner_id, AgentConfig.id.in_(shared_ids)),
             )
             .order_by(AgentConfig.name, AgentConfig.id)
         )
@@ -491,7 +497,7 @@ async def update_agent_session(
     agent: AgentConfig | None = None
     if session.agent_id is not None:
         agent = await db.get(AgentConfig, session.agent_id)
-        if agent is None or not await can_use_agent(db, session.agent_id, owner_id):
+        if agent is None or not await can_read_agent_history(db, session.agent_id, owner_id):
             raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
     changes = body.model_dump(exclude_unset=True, exclude={"expected_version"})
     if any(value is None for value in changes.values()):
@@ -727,7 +733,7 @@ async def create_session_branch(
     agent: AgentConfig | None = None
     if source.agent_id is not None:
         agent = await db.get(AgentConfig, source.agent_id)
-        if agent is None or agent.is_deleted != 0 or not agent.enabled or not await can_use_agent(db, source.agent_id, owner_id):
+        if agent is None or agent.is_deleted != 0 or not agent.enabled or not await can_invoke_agent(db, source.agent_id, owner_id):
             raise branch_conflict("来源智能体已不可用")
         if run.agent_config_version != agent.version or run.model_id is None:
             raise branch_conflict("来源运行的智能体配置版本已失效")

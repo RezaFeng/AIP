@@ -7,7 +7,7 @@ import pytest
 from hashlib import sha256
 from langchain_core.messages import AIMessage
 from urllib.parse import urlsplit
-from app.api.v1 import prompt_history
+from app.services.agents import prompt_history as prompt_history_service
 from app.core.enums.common import UserRole
 from app.models.auth import Admin
 from app.models.provider import ProviderConnection
@@ -41,7 +41,7 @@ def test_saved_versions_and_private_comparison(tmp_path, monkeypatch, use_http):
                     provider.base_url = endpoint
                     provider.kind = "openai_compatible"
             else:
-                monkeypatch.setattr(prompt_history, "build_chat_model", lambda *args, **kwargs: Model())
+                monkeypatch.setattr(prompt_history_service, "build_chat_model", lambda *args, **kwargs: Model())
             async with sessions.begin() as db:
                 actor = await db.get(Admin, 1)
                 actor.role = UserRole.ADMIN
@@ -65,16 +65,16 @@ def test_saved_versions_and_private_comparison(tmp_path, monkeypatch, use_http):
             run = (await submit_agent_run(client, f"/api/v1/sessions/{session}/runs", headers=headers, json=dict(input_text="测试"))).json()["data"]
             assert run["prompt_version"] == 2
             for config_version, fields, expected in [
-                (1, dict(name="改名"), 1),
-                (2, dict(system_prompt="测试指令二"), 2),
-                (3, dict(system_prompt="测试指令二"), 2),
+                (1, dict(name="改名"), 2),
+                (2, dict(system_prompt="测试指令二"), 3),
+                (3, dict(system_prompt="测试指令二"), 4),
             ]:
                 response = await client.put(root, headers=headers, json=dict(expected_version=config_version, **fields))
                 assert response.status_code == 200 and response.json()["data"]["prompt_version"] == expected
             assert (await client.put(root, headers=headers, json=dict(expected_version=1, system_prompt="过期"))).status_code == 409
             snapshot = (await client.get(f"/api/v1/agents/{default_id}/prompts/runs/{run['id']}", headers=headers)).json()["data"]
             assert snapshot == dict(version=2, content="主控指令一")
-            version = (await client.get(private + "/versions/2?base=1", headers=headers)).json()["data"]
+            version = (await client.get(private + "/versions/3?base=1", headers=headers)).json()["data"]
             assert version["digest"] == sha256("测试指令二".encode()).hexdigest() and "-测试指令一\n+测试指令二" in version["diff"]
             post = private + "/evaluations"
             question = "我的周报签名是什么？\n本轮 lookup_profile_signature 的固定测试结果："
@@ -82,11 +82,11 @@ def test_saved_versions_and_private_comparison(tmp_path, monkeypatch, use_http):
                 dict(question=question + '{"status":"no_match","hits":[]}'),
                 dict(question=question + '{"status":"hit","hits":[{"signature":"雪松-7314"}]}', expected_contains="雪松-7314"),
             ]
-            comparison = dict(base=1, candidate=2, samples=samples)
-            assert (await client.post(post, headers=headers, json=dict(base=1, candidate=2))).status_code == 400
-            for invalid in ([], [dict(question=" ")], samples * 2):
+            comparison = dict(base=1, candidate=3, samples=samples)
+            assert (await client.post(post, headers=headers, json=dict(base=1, candidate=3))).status_code == 400
+            for invalid in ([], [dict(question=" ")], samples * 3):
                 assert (await client.post(post, headers=headers, json={**comparison, "samples": invalid})).status_code == 400
-            assert (await client.post(post, headers=headers, json={**comparison, "base": 2})).status_code == 422
+            assert (await client.post(post, headers=headers, json={**comparison, "base": 3})).status_code == 422
             response = await client.post(post, headers=headers, json=comparison)
             assert response.status_code == 201, response.text
             report = response.json()["data"]
@@ -95,18 +95,26 @@ def test_saved_versions_and_private_comparison(tmp_path, monkeypatch, use_http):
             assert all(item["automatic_pass"] for item in hit["answers"])
             assert empty["answers"][1]["automatic_pass"] is None
             assert empty["answers"][1]["answer"] == "本次没有查到。"
+            assert isinstance(empty["answers"][1]["ttft_ms"], int) and empty["answers"][1]["ttft_ms"] >= 0
+            assert all(isinstance(item["ttft_ms"], int) and item["ttft_ms"] >= 0 for item in hit["answers"])
             if use_http:
                 assert empty["answers"][0]["answer"] == "测试错误签名"
                 assert all(item["total_tokens"] == 20 for sample in report["samples"] for item in sample["answers"])
             else:
                 assert empty["answers"][0]["error"] and hit["answers"][0]["total_tokens"] is None
             review = f"{post}/{report['id']}/review"
-            payload = dict(sample=0, version=2, expected_revision=1, passed=True)
+            payload = dict(sample=0, version=3, expected_revision=1, passed=True)
             assert (await client.put(review, headers=headers, json=payload)).status_code == 200
             assert (await client.put(review, headers=headers, json=payload)).status_code == 409
             saved = (await client.get(post, headers=headers)).json()["data"]["items"][0]
             assert saved["samples"][0]["answers"][1]["manual_pass"] and saved["revision"] == 2
-            assert (await client.post(root + "/shares", headers=headers, json=dict(user_id=2))).status_code == 200
+            assert (
+                await client.post(
+                    root + "/grants",
+                    headers=headers,
+                    json={"subject_type": "user", "subject_id": "2", "permission": "use"},
+                )
+            ).status_code == 200
             login = await client.post("/api/v1/auth/login", json=dict(identifier="ag-ui-other", password="StrongPassword123"))
             shared = dict(Authorization="Bearer " + login.json()["data"]["access_token"])
             for route in [post, private + "/versions/1", f"{private}/runs/{run['id']}"]:

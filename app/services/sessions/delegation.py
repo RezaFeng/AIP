@@ -10,23 +10,25 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, StructuredTool, ToolException
 from langgraph.types import interrupt as graph_interrupt
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
+from app.core.enums.agent import AgentDelegationMode, AgentWorkspaceMode
 from app.core.enums.artifact import ArtifactOrigin, ArtifactState
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability, ModelThinkingMode
 from app.core.enums.run import InterruptKind, InterruptState, RunCallKind, RunState
 from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolEffect
 from app.core.settings import RunRuntimeSettings
-from app.models.agent import AgentConfig, AgentShare
+from app.models.agent import AgentConfig
 from app.models.artifact import Artifact
 from app.models.auth import Admin
 from app.models.base import shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage, RunInterrupt
-from app.services.agents.access import can_access_run_agent, can_use_agent
+from app.services.agents.access import accessible_agent_filter, can_access_run_agent, can_invoke_agent
+from app.services.agents.spec import normalize_delegation_card, render_agent_prompt
 from app.services.artifacts.message_attachments import save_run_attachments, uploaded_artifacts
 from app.services.harness.context import estimate_text_tokens
 from app.services.mcp.bindings import list_authorized_agent_mcp_summaries
@@ -52,9 +54,11 @@ from app.services.tools.registry import ToolCatalogEntry, ToolContext, ToolSpec,
 from app.services.tools.user_tools import list_authorized_agent_tool_summaries, snapshot_run_tools
 
 DELEGATE_TO_AGENT_TOOL = "delegate_to_agent"
+DISCOVER_AGENTS_TOOL = "discover_agents"
 READ_DELIVERY_TOOL = "read_delivery"
 DELEGATION_PLUGIN_NAME = "sessions_delegation"
 DELEGATION_RESULT_TOKEN_BUDGET = 12_000
+ROSTER_PROMPT_LIMIT = 8
 _MAX_PARALLEL_SUBAGENTS: int = 4
 
 
@@ -188,14 +192,17 @@ async def load_delegatable_roster(
     *,
     exclude_agent_id: int | None = None,
     allowed_agent_ids: Sequence[int] | None = None,
+    mentioned_agent_ids: Sequence[int] = (),
+    include_explicit_only: bool = False,
+    user_role: str | None = None,
 ) -> list[dict]:
-    """基于 check_model_eligibility 单一真相源加载当前用户可委派的专职 Agent 名册。"""
-    shared_ids = select(AgentShare.agent_id).where(AgentShare.user_id == owner_id)
+    """基于 accessible_agent_filter + check_model_eligibility 单一真相源加载当前用户可委派的专职 Agent 名册。"""
+    resolved_role = user_role
+    if resolved_role is None:
+        resolved_role = await db.scalar(select(Admin.role).where(Admin.id == owner_id, Admin.is_deleted == 0).limit(1))
     conditions = [
-        AgentConfig.is_deleted == 0,
-        AgentConfig.enabled.is_(True),
+        accessible_agent_filter(owner_id, user_role=resolved_role),
         AgentConfig.is_system_default.is_(False),
-        or_(AgentConfig.owner_id == owner_id, AgentConfig.id.in_(shared_ids)),
     ]
     if exclude_agent_id is not None:
         conditions.append(AgentConfig.id != exclude_agent_id)
@@ -213,8 +220,15 @@ async def load_delegatable_roster(
             .order_by(AgentConfig.id)
         )
     ).all()
-    eligible_agents: list[AgentConfig] = []
+    mentioned_set = {int(mid) for mid in mentioned_agent_ids if isinstance(mid, int) and mid > 0}
+    eligible_pairs: list[tuple[AgentConfig, dict]] = []
     for agent, model, provider in rows:
+        card = normalize_delegation_card(agent.delegation_card)
+        mode = card["delegation_mode"]
+        if mode == AgentDelegationMode.DISABLED.value:
+            continue
+        if mode == AgentDelegationMode.EXPLICIT_ONLY.value and not include_explicit_only and agent.id not in mentioned_set:
+            continue
         issue = check_model_eligibility(
             model,
             provider,
@@ -223,20 +237,23 @@ async def load_delegatable_roster(
             requires_tools=False,
         )
         if issue is None:
-            eligible_agents.append(agent)
-    if not eligible_agents:
+            eligible_pairs.append((agent, card))
+    if not eligible_pairs:
         return []
-    agent_ids = [item.id for item in eligible_agents]
+    agent_ids = [item.id for item, _ in eligible_pairs]
     skills_by_agent = await list_authorized_agent_skill_summaries(db, agent_ids, owner_id, limit_per_agent=12)
     tools_by_agent = await list_authorized_agent_tool_summaries(db, agent_ids, limit_per_agent=12)
     mcp_by_agent = await list_authorized_agent_mcp_summaries(db, agent_ids, owner_id, limit_per_agent=12)
     roster: list[dict] = []
-    for agent in eligible_agents:
+    for agent, card in eligible_pairs:
         roster.append(
             {
                 "id": agent.id,
                 "name": agent.name,
                 "description": (agent.description or "").strip()[:240],
+                "category": agent.category,
+                "tags": list(agent.tags or ()),
+                "delegation_card": card,
                 "skills": skills_by_agent.get(agent.id, []),
                 "tools": tools_by_agent.get(agent.id, []),
                 "mcp_tools": mcp_by_agent.get(agent.id, []),
@@ -250,6 +267,7 @@ def build_delegation_prompt_fragment(
     *,
     allow_ad_hoc: bool = True,
     mentioned_agent_ids: Sequence[int] = (),
+    has_more_agents: bool = False,
 ) -> str:
     roster_by_id = {int(item["id"]): item for item in roster}
     lines = [
@@ -302,15 +320,26 @@ def build_delegation_prompt_fragment(
     if roster:
         for item in roster:
             parts = [f"- agent_id={item['id']} | 名称={item['name']}"]
-            if item["description"]:
+            if item.get("description"):
                 parts.append(f"职责={item['description']}")
-            if item["skills"]:
+            card = item.get("delegation_card") or {}
+            if card.get("when_to_use"):
+                parts.append(f"适用={card['when_to_use']}")
+            if card.get("non_goals"):
+                parts.append(f"不适用={card['non_goals']}")
+            if card.get("input_hint"):
+                parts.append(f"输入提示={card['input_hint']}")
+            if card.get("output_contract"):
+                parts.append(f"交付约定={card['output_contract']}")
+            if item.get("skills"):
                 parts.append("Skills=" + ",".join(item["skills"][:8]))
-            if item["tools"]:
+            if item.get("tools"):
                 parts.append("Tools=" + ",".join(item["tools"][:8]))
-            if item["mcp_tools"]:
+            if item.get("mcp_tools"):
                 parts.append("MCP=" + ",".join(item["mcp_tools"][:8]))
             lines.append(" | ".join(parts))
+        if has_more_agents:
+            lines.append("- （名册已按上限展示前 8 位专职智能体；如需查找其他专业领域智能体，请调用 discover_agents(query=...) 检索）")
     else:
         lines.append("- （当前无额外预建专职 Agent）")
     lines.append("</delegatable_agents>")
@@ -353,6 +382,7 @@ async def _create_specialist_child_run(
     *,
     parent: AgentRun,
     actor_id: int,
+    actor_name: str | None = None,
     agent: AgentConfig,
     text: str,
     request_key: str,
@@ -362,6 +392,9 @@ async def _create_specialist_child_run(
     extra_skill_ids: list[int],
     run_settings: RunRuntimeSettings | None = None,
 ) -> AgentRun:
+    card = normalize_delegation_card(agent.delegation_card)
+    if card["delegation_mode"] == AgentDelegationMode.DISABLED.value:
+        raise ToolException(f"成员「{agent.name}」已禁止作为子代理委派")
     model = await db.get(ModelCatalog, agent.default_model_id)
     provider = await db.get(ProviderConnection, model.provider_id) if model is not None else None
     issue = check_model_eligibility(
@@ -385,6 +418,22 @@ async def _create_specialist_child_run(
     child_caps = [
         cap for cap in (agent.builtin_capabilities or []) if cap != BuiltinCapability.SUBAGENT_DELEGATION.value
     ]
+    rendered_prompt = render_agent_prompt(
+        agent.system_prompt or "",
+        agent_name=agent.name,
+        user_name=actor_name,
+        enabled_variables=agent.prompt_variables or [],
+    )
+    if card["workspace_mode"] == AgentWorkspaceMode.READONLY.value:
+        child_caps = [cap for cap in child_caps if cap != BuiltinCapability.CODE_EXECUTION.value]
+        readonly_note = "[工作区只读约束] 当前子代理运行于只读隔离模式（workspace_mode=readonly），严禁修改、写入或删除任何工作区文件。"
+        rendered_prompt = f"{rendered_prompt}\n\n{readonly_note}" if rendered_prompt else readonly_note
+    effective_max_model_calls = (
+        card["max_model_calls_override"] if card["max_model_calls_override"] is not None else agent.max_model_calls
+    )
+    effective_max_tool_calls = (
+        card["max_tool_calls_override"] if card["max_tool_calls_override"] is not None else agent.max_tool_calls
+    )
     run = await create_run(
         db,
         actor_id,
@@ -397,7 +446,7 @@ async def _create_specialist_child_run(
         input_text=text,
         request_key=request_key,
         agent_config_version=agent.version,
-        agent_system_prompt=agent.system_prompt,
+        agent_system_prompt=rendered_prompt,
         prompt_version=agent.prompt_version,
         agent_temperature=agent.temperature,
         agent_max_output_tokens=agent.max_output_tokens,
@@ -405,8 +454,8 @@ async def _create_specialist_child_run(
         agent_builtin_capabilities=child_caps,
         model_timeout_seconds=agent.model_timeout_seconds,
         tool_timeout_seconds=agent.tool_timeout_seconds,
-        max_model_calls=agent.max_model_calls,
-        max_tool_calls=agent.max_tool_calls,
+        max_model_calls=effective_max_model_calls,
+        max_tool_calls=effective_max_tool_calls,
         max_total_tokens=agent.max_total_tokens,
         require_mcp_approval=parent.require_mcp_approval,
         run_settings=run_settings,
@@ -545,8 +594,16 @@ def make_delegation_tool(
                     by_id = {a.id: a for a in loaded}
                     for aid in sorted(requested_ids):
                         agent = by_id.get(aid)
-                        if agent is None or agent.is_deleted or not agent.enabled or not await can_use_agent(db, agent.id, actor.id):
+                        if (
+                            agent is None
+                            or agent.is_deleted
+                            or not agent.enabled
+                            or not await can_invoke_agent(db, agent.id, actor.id, user_role=actor.role)
+                        ):
                             raise ToolException(f"专职 Agent #{aid} 当前不可用或已失去权限")
+                        card = normalize_delegation_card(agent.delegation_card)
+                        if card["delegation_mode"] == AgentDelegationMode.DISABLED.value:
+                            raise ToolException(f"专职 Agent「{agent.name}」已禁止作为子代理委派")
                         agents[agent.id] = agent
 
                 parent_user_msg = await db.scalar(
@@ -579,6 +636,7 @@ def make_delegation_tool(
                                 db,
                                 parent=parent_run,
                                 actor_id=actor.id,
+                                actor_name=actor.username,
                                 agent=agents[item.agent_id],
                                 text=child_input,
                                 request_key=request_keys[idx],
@@ -698,10 +756,84 @@ def make_read_delivery_tool(context: ToolContext) -> BaseTool:
     return tool
 
 
+class DiscoverAgentsIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(
+        min_length=1,
+        max_length=128,
+        description="检索关键词，按智能体名称、描述、分类、标签或适用条件（when_to_use）匹配。",
+    )
+
+
+def make_discover_agents_tool(context: ToolContext, *, exclude_agent_id: int | None = None) -> BaseTool:
+    async def discover_agents(query: str) -> str:
+        keyword = query.strip().lower()
+        if not keyword:
+            return json.dumps({"matches": []}, ensure_ascii=False)
+        async with context.sessions() as db:
+            roster = await load_delegatable_roster(
+                db,
+                context.owner_id,
+                exclude_agent_id=exclude_agent_id,
+                include_explicit_only=True,
+            )
+        matches: list[dict] = []
+        for item in roster:
+            card = item.get("delegation_card") or {}
+            haystack_parts = [
+                str(item.get("name") or ""),
+                str(item.get("description") or ""),
+                str(item.get("category") or ""),
+                " ".join(str(t) for t in (item.get("tags") or ())),
+                str(card.get("when_to_use") or ""),
+                str(card.get("non_goals") or ""),
+            ]
+            haystack = " ".join(haystack_parts).lower()
+            if keyword in haystack:
+                matches.append(
+                    {
+                        "agent_id": item["id"],
+                        "name": item["name"],
+                        "description": item["description"],
+                        "category": item.get("category"),
+                        "tags": item.get("tags") or [],
+                        "delegation_mode": card.get("delegation_mode"),
+                        "when_to_use": card.get("when_to_use"),
+                        "non_goals": card.get("non_goals"),
+                        "input_hint": card.get("input_hint"),
+                        "output_contract": card.get("output_contract"),
+                    }
+                )
+            if len(matches) >= 10:
+                break
+        return json.dumps({"query": query.strip(), "matches": matches}, ensure_ascii=False)
+
+    tool = StructuredTool.from_function(
+        coroutine=discover_agents,
+        name=DISCOVER_AGENTS_TOOL,
+        description=(
+            "按关键词检索当前用户有权调用的专职智能体（匹配名称、描述、分类、标签与适用条件）。"
+            "当系统提示词中的名册未包含所需专业领域时调用此工具定位合适 agent_id。"
+        ),
+        args_schema=DiscoverAgentsIn,
+    )
+    tool.handle_tool_error = True
+    return tool
+
+
 _DELEGATE_CATALOG_ENTRY = ToolCatalogEntry(
     model_name=DELEGATE_TO_AGENT_TOOL,
     display_name="委派子代理",
     description="在显式 @ 指定、强命中专职 Agent 能力或确需隔离重型并行任务时委派子代理执行并汇总交付。",
+    tier="capability",
+    capability_key=BuiltinCapability.SUBAGENT_DELEGATION.value,
+    prompt_group="delegation",
+)
+_DISCOVER_AGENTS_CATALOG_ENTRY = ToolCatalogEntry(
+    model_name=DISCOVER_AGENTS_TOOL,
+    display_name="检索专职智能体",
+    description="按关键词搜索当前用户可委派的专职智能体名册。",
     tier="capability",
     capability_key=BuiltinCapability.SUBAGENT_DELEGATION.value,
     prompt_group="delegation",
@@ -717,7 +849,7 @@ _READ_DELIVERY_CATALOG_ENTRY = ToolCatalogEntry(
 
 
 class DelegationToolSource:
-    catalog_entries: tuple[ToolCatalogEntry, ...] = (_DELEGATE_CATALOG_ENTRY,)
+    catalog_entries: tuple[ToolCatalogEntry, ...] = (_DELEGATE_CATALOG_ENTRY, _DISCOVER_AGENTS_CATALOG_ENTRY)
 
     async def specs(self, db: AsyncSession, run: AgentRun, *, context) -> Sequence[ToolSpec]:
         if not supports_tools(context.model) or run.session_id is None or run.parent_run_id is not None:
@@ -727,12 +859,37 @@ class DelegationToolSource:
         )
         if not has_capability:
             return ()
-        roster = await load_delegatable_roster(db, run.owner_id, exclude_agent_id=run.agent_id)
+        mentioned_ids = tuple(int(mid) for mid in (run.mentioned_agent_ids or ()) if isinstance(mid, int) and mid > 0)
+        mentioned_set = set(mentioned_ids)
+        roster = await load_delegatable_roster(
+            db,
+            run.owner_id,
+            exclude_agent_id=run.agent_id,
+            mentioned_agent_ids=mentioned_ids,
+        )
         allowed_ids = frozenset(item["id"] for item in roster) if roster else frozenset()
+        auto_routable = [
+            item
+            for item in roster
+            if (item.get("delegation_card") or {}).get("delegation_mode", AgentDelegationMode.AUTO_ROUTABLE.value)
+            == AgentDelegationMode.AUTO_ROUTABLE.value
+        ]
+        has_more_agents = len(auto_routable) > ROSTER_PROMPT_LIMIT
+        if has_more_agents:
+            prompt_roster = list(auto_routable[:ROSTER_PROMPT_LIMIT])
+            seen_ids = {item["id"] for item in prompt_roster}
+            for item in roster:
+                if item["id"] in mentioned_set and item["id"] not in seen_ids:
+                    prompt_roster.append(item)
+                    seen_ids.add(item["id"])
+        else:
+            prompt_roster = roster
+
         prompt_fragment = build_delegation_prompt_fragment(
-            roster,
+            prompt_roster,
             allow_ad_hoc=True,
-            mentioned_agent_ids=tuple(int(mid) for mid in (run.mentioned_agent_ids or ()) if isinstance(mid, int) and mid > 0),
+            mentioned_agent_ids=mentioned_ids,
+            has_more_agents=has_more_agents,
         )
 
         def factory(tool_ctx: ToolContext) -> BaseTool:
@@ -742,7 +899,7 @@ class DelegationToolSource:
                 allow_ad_hoc=True,
             )
 
-        return (
+        specs: list[ToolSpec] = [
             ToolSpec(
                 name=_DELEGATE_CATALOG_ENTRY.model_name,
                 factory=factory,
@@ -757,8 +914,30 @@ class DelegationToolSource:
                 consumes_tool_budget=False,
                 uses_execution_slot=False,
                 exclusive_scope="action",
-            ),
-        )
+            )
+        ]
+        if has_more_agents:
+            exclude_id = run.agent_id
+
+            def discover_factory(tool_ctx: ToolContext) -> BaseTool:
+                return make_discover_agents_tool(tool_ctx, exclude_agent_id=exclude_id)
+
+            specs.append(
+                ToolSpec(
+                    name=_DISCOVER_AGENTS_CATALOG_ENTRY.model_name,
+                    factory=discover_factory,
+                    enabled=lambda current: current.id == run.id,
+                    requires_approval=False,
+                    effect=ToolEffect.READ,
+                    recovery=RecoveryPolicy.SAFE,
+                    call_kind=RunCallKind.TOOL,
+                    display_name=_DISCOVER_AGENTS_CATALOG_ENTRY.display_name,
+                    prompt_group=_DISCOVER_AGENTS_CATALOG_ENTRY.prompt_group,
+                    consumes_tool_budget=False,
+                    uses_execution_slot=False,
+                )
+            )
+        return tuple(specs)
 
 
 class DeliveryReaderToolSource:

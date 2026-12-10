@@ -7,6 +7,7 @@ function fieldValue(value: AgentDraft[keyof AgentDraft]) {
   if (value == null || value === "") return "未设置";
   if (typeof value === "boolean") return value ? "启用" : "停用";
   if (Array.isArray(value)) return value.length ? JSON.stringify(value, null, 2) : "未关联";
+  if (typeof value === "object") return JSON.stringify(value, null, 2);
   return String(value);
 }
 

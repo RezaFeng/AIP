@@ -18,16 +18,39 @@ export type User = {
 export type ModelThinkingMode = "auto" | "enabled" | "disabled";
 
 export type BuiltinCapability = "code_execution" | "subagent_delegation";
+export type AgentVisibility = "private" | "public";
+export type AgentDelegationMode = "auto_routable" | "explicit_only" | "disabled";
+export type AgentWorkspaceMode = "shared" | "readonly";
+export type AgentGrantSubjectType = "user" | "role";
+export type AgentGrantPermission = "use" | "fork" | "edit";
+
+export type DelegationCard = {
+  delegation_mode: AgentDelegationMode;
+  when_to_use?: string | null;
+  non_goals?: string | null;
+  input_hint?: string | null;
+  output_contract?: string | null;
+  max_model_calls_override?: number | null;
+  max_tool_calls_override?: number | null;
+  workspace_mode: AgentWorkspaceMode;
+};
 
 export type Agent = {
   id: number;
+  owner_id?: number;
   name: string;
   description: string | null;
   icon: string | null;
+  category?: string | null;
+  tags?: string[];
+  visibility?: AgentVisibility;
   system_prompt: string;
   prompt_version?: number;
+  published_revision?: number;
   welcome_message: string | null;
   default_model_id: number | null;
+  summary_model_id?: number | null;
+  fallback_model_ids?: number[];
   temperature: string;
   max_output_tokens: number | null;
   thinking_mode: ModelThinkingMode;
@@ -40,6 +63,9 @@ export type Agent = {
   is_system_default?: boolean;
   version: number;
   builtin_capabilities?: BuiltinCapability[];
+  delegation_card?: DelegationCard;
+  prompt_variables?: string[];
+  forked_from_agent_id?: number | null;
   skill_ids: number[];
   tool_ids: number[];
   mcp_connections?: AgentMcpConnection[];
@@ -65,9 +91,17 @@ export type MentionedAgent = {
 
 export type SharedAgent = Pick<Agent, "id" | "name" | "description" | "icon" | "welcome_message" | "enabled"> & {
   owner_id: number;
+  category?: string | null;
+  tags?: string[];
+  visibility?: AgentVisibility;
+  published_revision?: number;
+  delegation_mode?: AgentDelegationMode;
+  can_fork?: boolean;
+  can_edit?: boolean;
 };
 
 export type AgentPage = { items: Agent[]; total: number; page: number; page_size: number };
+export type SharedAgentPage = { items: SharedAgent[]; total: number; page: number; page_size: number };
 export type ProviderAuthType = "none" | "bearer" | "api_key_header" | "static_headers" | "oauth2_client_credentials" | "hmac_ak_sk";
 export type ModelKind = "chat" | "embedding" | "rerank" | "ocr";
 export type ModelFamily = "general" | "qwen" | "deepseek" | "minimax" | "paddleocr";
@@ -380,6 +414,32 @@ export function listSharedAgents(): Promise<SharedAgent[]> {
   return request<SharedAgent[]>("/agents/shared");
 }
 
+export function listCatalogAgents(params?: {
+  category?: string;
+  query?: string;
+  page?: number;
+  page_size?: number;
+}): Promise<SharedAgentPage> {
+  const search = new URLSearchParams();
+  if (params?.category?.trim()) search.set("category", params.category.trim());
+  if (params?.query?.trim()) search.set("query", params.query.trim());
+  if (params?.page) search.set("page", String(params.page));
+  if (params?.page_size) search.set("page_size", String(params.page_size));
+  const suffix = search.toString();
+  return request<SharedAgentPage>(suffix ? `/agents/catalog?${suffix}` : "/agents/catalog");
+}
+
+export function getCatalogAgent(id: number): Promise<SharedAgent> {
+  return request<SharedAgent>(`/agents/catalog/${id}`);
+}
+
+export function forkAgent(id: number, name?: string | null): Promise<Agent> {
+  return request<Agent>(`/agents/${id}/fork`, {
+    method: "POST",
+    body: JSON.stringify(name ? { name } : {}),
+  });
+}
+
 export function getDefaultAgent(signal?: AbortSignal): Promise<DefaultAgentSummary> {
   return request<DefaultAgentSummary>("/agents/default", { signal });
 }
@@ -446,9 +506,14 @@ export const importModels = (
 export type AgentDraft = {
   name: string;
   description?: string | null;
+  category?: string | null;
+  tags?: string[];
+  visibility?: AgentVisibility;
   system_prompt: string;
   welcome_message?: string | null;
   default_model_id?: number | null;
+  summary_model_id?: number | null;
+  fallback_model_ids?: number[];
   temperature?: string;
   max_output_tokens?: number | null;
   thinking_mode?: ModelThinkingMode;
@@ -459,9 +524,21 @@ export type AgentDraft = {
   max_total_tokens?: number | null;
   enabled: boolean;
   builtin_capabilities?: BuiltinCapability[];
+  delegation_card?: DelegationCard;
+  prompt_variables?: string[];
   skill_ids?: number[];
   tool_ids?: number[];
   mcp_connections?: AgentMcpConnection[];
+};
+
+export type AgentCreatePayload = AgentDraft & {
+  default_model_id: number;
+  change_note?: string | null;
+};
+
+export type AgentUpdatePayload = Partial<AgentDraft> & {
+  publish_immediately?: boolean;
+  change_note?: string | null;
 };
 
 export type ToolEnvironment = {
@@ -652,11 +729,138 @@ export async function downloadArtifact(artifactId: string, filename: string): Pr
 }
 
 export type AgentShare = { user_id: number; username: string };
-export const listAgentShares = (agentId: number): Promise<AgentShare[]> => request(`/agents/${agentId}/shares`);
+export type AgentGrant = {
+  id: number;
+  agent_id: number;
+  subject_type: AgentGrantSubjectType;
+  subject_id: string;
+  subject_label: string;
+  permission: AgentGrantPermission;
+};
 export const searchShareTargets = (query: string): Promise<AgentShare[]> => request(`/agents/share-targets?query=${encodeURIComponent(query)}`);
-export const grantAgentShare = (agentId: number, userId: number): Promise<AgentShare> => request(`/agents/${agentId}/shares`, { method: "POST", body: JSON.stringify({ user_id: userId }) });
-export const revokeAgentShare = (agentId: number, userId: number): Promise<void> => request(`/agents/${agentId}/shares/${userId}`, { method: "DELETE" });
+export const listAgentGrants = (agentId: number): Promise<AgentGrant[]> => request(`/agents/${agentId}/grants`);
+export const upsertAgentGrant = (
+  agentId: number,
+  body: { subject_type: AgentGrantSubjectType; subject_id: string; permission: AgentGrantPermission },
+): Promise<AgentGrant> => request(`/agents/${agentId}/grants`, { method: "POST", body: JSON.stringify(body) });
+export const revokeAgentGrant = (agentId: number, grantId: number): Promise<void> => request(`/agents/${agentId}/grants/${grantId}`, { method: "DELETE" });
 export const deleteAgent = (agentId: number): Promise<void> => request(`/agents/${agentId}`, { method: "DELETE" });
+
+export type AgentRevisionSummary = {
+  agent_id: number;
+  revision: number;
+  spec_hash: string;
+  prompt_digest: string;
+  change_note: string | null;
+  editor_id: number | null;
+  published_at: string;
+  is_published: boolean;
+};
+export type AgentRevisionPage = {
+  items: AgentRevisionSummary[];
+  total: number;
+  page: number;
+  page_size: number;
+  published_revision: number;
+  latest_revision: number;
+};
+export type AgentRevisionFieldChange = {
+  field: string;
+  before: unknown;
+  after: unknown;
+};
+export type AgentRevisionDetail = AgentRevisionSummary & {
+  prompt_content: string;
+  spec: Record<string, unknown>;
+  prompt_diff: string;
+  field_changes: AgentRevisionFieldChange[];
+};
+export type AgentOutdatedBinding = {
+  resource_type: "skill" | "tool" | string;
+  resource_id: number;
+  name: string;
+  pinned_version: number;
+  latest_version: number;
+};
+export type AgentBindingsHealth = {
+  outdated_count: number;
+  items: AgentOutdatedBinding[];
+};
+export type AgentBindingsUpgradeResult = {
+  upgraded_skills: number;
+  upgraded_tools: number;
+  agent: Agent;
+};
+
+export function listAgentRevisions(
+  agentId: number,
+  params?: { page?: number; page_size?: number },
+  signal?: AbortSignal,
+): Promise<AgentRevisionPage> {
+  const search = new URLSearchParams();
+  if (params?.page) search.set("page", String(params.page));
+  if (params?.page_size) search.set("page_size", String(params.page_size));
+  const suffix = search.toString();
+  return request<AgentRevisionPage>(
+    suffix ? `/agents/${agentId}/revisions?${suffix}` : `/agents/${agentId}/revisions`,
+    { signal, cache: "no-store" },
+  );
+}
+
+export function getAgentRevisionDetail(
+  agentId: number,
+  revision: number,
+  base?: number,
+  signal?: AbortSignal,
+): Promise<AgentRevisionDetail> {
+  const suffix = base !== undefined ? `?base=${base}` : "";
+  return request<AgentRevisionDetail>(`/agents/${agentId}/revisions/${revision}${suffix}`, {
+    signal,
+    cache: "no-store",
+  });
+}
+
+export function publishAgentRevision(
+  agentId: number,
+  expectedVersion: number,
+  changeNote?: string | null,
+): Promise<Agent> {
+  return request<Agent>(`/agents/${agentId}/revisions/publish`, {
+    method: "POST",
+    body: JSON.stringify({ expected_version: expectedVersion, change_note: changeNote || null }),
+  });
+}
+
+export function rollbackAgentRevision(
+  agentId: number,
+  revision: number,
+  expectedVersion: number,
+  changeNote?: string | null,
+): Promise<Agent> {
+  return request<Agent>(`/agents/${agentId}/revisions/${revision}/rollback`, {
+    method: "POST",
+    body: JSON.stringify({ expected_version: expectedVersion, change_note: changeNote || null }),
+  });
+}
+
+export function getAgentBindingsHealth(agentId: number, signal?: AbortSignal): Promise<AgentBindingsHealth> {
+  return request<AgentBindingsHealth>(`/agents/${agentId}/bindings/health`, { signal, cache: "no-store" });
+}
+
+export function upgradeAgentBindings(
+  agentId: number,
+  body: { expected_version: number; upgrade_skills?: boolean; upgrade_tools?: boolean; publish?: boolean },
+): Promise<AgentBindingsUpgradeResult> {
+  return request<AgentBindingsUpgradeResult>(`/agents/${agentId}/bindings/upgrade`, {
+    method: "POST",
+    body: JSON.stringify({
+      expected_version: body.expected_version,
+      upgrade_skills: body.upgrade_skills ?? true,
+      upgrade_tools: body.upgrade_tools ?? true,
+      publish: body.publish ?? true,
+    }),
+  });
+}
 
 export type SessionApprovalScope = "once" | "tool" | "all";
 export type SessionApprovalPolicy = {
@@ -979,11 +1183,11 @@ export const getAgUiSnapshot = (runId: string, after: number, through?: number, 
   request(`/runs/${encodeURIComponent(runId)}/ag-ui/snapshot?after=${after}${through === undefined ? "" : `&through=${through}`}`, { signal });
 export const runStreamUrl = (runId: string, after: number): string => `${API_ROOT}/runs/${encodeURIComponent(runId)}/stream?after=${after}`;
 
-export function createAgent(draft: AgentDraft & { default_model_id: number }): Promise<Agent> {
+export function createAgent(draft: AgentCreatePayload): Promise<Agent> {
   return request<Agent>("/agents", { method: "POST", body: JSON.stringify(draft) });
 }
 
-export function updateAgent(id: number, version: number, draft: Partial<AgentDraft>): Promise<Agent> {
+export function updateAgent(id: number, version: number, draft: AgentUpdatePayload): Promise<Agent> {
   return request<Agent>(`/agents/${id}`, {
     method: "PUT",
     body: JSON.stringify({ ...draft, expected_version: version }),

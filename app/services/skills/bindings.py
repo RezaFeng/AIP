@@ -60,6 +60,101 @@ async def agent_skill_ids(db: AsyncSession, agent_id: int) -> list[int]:
     return list((await db.scalars(select(AgentSkill.skill_id).where(AgentSkill.agent_id == agent_id).order_by(AgentSkill.id))).all())
 
 
+async def batch_agent_skill_bindings(db: AsyncSession, agent_ids: Sequence[int]) -> dict[int, list[tuple[int, int]]]:
+    """批量读取多个 Agent 绑定的 (skill_id, skill_version) 列表，避免列表序列化 N+1。"""
+    unique_ids = list(dict.fromkeys(agent_ids))
+    if not unique_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(AgentSkill.agent_id, AgentSkill.skill_id, AgentSkill.skill_version)
+            .where(AgentSkill.agent_id.in_(unique_ids))
+            .order_by(AgentSkill.agent_id, AgentSkill.id)
+        )
+    ).all()
+    result: dict[int, list[tuple[int, int]]] = {aid: [] for aid in unique_ids}
+    for aid, sid, ver in rows:
+        result.setdefault(int(aid), []).append((int(sid), int(ver)))
+    return result
+
+
+async def inspect_agent_skill_upgrades(db: AsyncSession, agent_id: int) -> list[dict[str, Any]]:
+    """检查 Agent 已固定版本的 Skill 是否落后于最新已发布版本或已下线。"""
+    rows = (
+        await db.execute(
+            select(
+                AgentSkill.skill_id,
+                AgentSkill.skill_version,
+                Skill.name,
+                Skill.current_version,
+                Skill.is_deleted,
+                Skill.enabled,
+            )
+            .outerjoin(Skill, Skill.id == AgentSkill.skill_id)
+            .where(AgentSkill.agent_id == agent_id)
+            .order_by(AgentSkill.id)
+        )
+    ).all()
+    outdated: list[dict[str, Any]] = []
+    for skill_id, pinned_ver, name, current_ver, is_deleted, enabled in rows:
+        available = name is not None and is_deleted == 0 and bool(enabled) and int(current_ver or 0) >= 1
+        latest = int(current_ver or pinned_ver) if available else int(pinned_ver)
+        if available and latest > int(pinned_ver):
+            outdated.append(
+                {
+                    "resource_type": "skill",
+                    "resource_id": int(skill_id),
+                    "name": str(name or f"skill#{skill_id}"),
+                    "pinned_version": int(pinned_ver),
+                    "latest_version": latest,
+                }
+            )
+    return outdated
+
+
+async def upgrade_agent_skill_bindings(
+    db: AsyncSession,
+    agent_id: int,
+    *,
+    target_ids: Sequence[int] | None = None,
+) -> int:
+    """将 Agent 绑定的过期 Skill 一键升级到当前最新可用版本，返回实际升级条目数。"""
+    target_set = set(target_ids) if target_ids is not None else None
+    rows = (
+        await db.execute(
+            select(AgentSkill, Skill.current_version, Skill.is_deleted, Skill.enabled)
+            .outerjoin(Skill, Skill.id == AgentSkill.skill_id)
+            .where(AgentSkill.agent_id == agent_id)
+            .order_by(AgentSkill.id)
+        )
+    ).all()
+    candidates: list[tuple[AgentSkill, int]] = []
+    for binding, current_ver, is_deleted, enabled in rows:
+        if target_set is not None and binding.skill_id not in target_set:
+            continue
+        if is_deleted != 0 or not enabled or not current_ver or int(current_ver) <= binding.skill_version:
+            continue
+        candidates.append((binding, int(current_ver)))
+    if not candidates:
+        return 0
+    pairs = [(b.skill_id, ver) for b, ver in candidates]
+    existing_pairs = set(
+        (
+            await db.execute(
+                select(SkillVersion.skill_id, SkillVersion.version).where(
+                    tuple_(SkillVersion.skill_id, SkillVersion.version).in_(pairs)
+                )
+            )
+        ).all()
+    )
+    upgraded = 0
+    for binding, new_ver in candidates:
+        if (binding.skill_id, new_ver) in existing_pairs:
+            binding.skill_version = new_ver
+            upgraded += 1
+    return upgraded
+
+
 async def has_active_agent_skills(db: AsyncSession, agent_id: int) -> bool:
     return await db.scalar(select(AgentSkill.id).where(AgentSkill.agent_id == agent_id).limit(1)) is not None
 

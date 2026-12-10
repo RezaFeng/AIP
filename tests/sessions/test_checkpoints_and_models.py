@@ -97,11 +97,12 @@ def test_branch_rejects_unproven_history_and_revoked_access(tmp_path, monkeypatc
     """逐项验证跨用户、共享撤权、配置版本、早期副作用和审计缺口。"""
     from sqlalchemy import func, select
 
+    from app.core.enums.agent import AgentGrantPermission, AgentGrantSubjectType
     from app.core.enums.run import RunCallFailure, RunEventType
-    from app.models.agent import AgentConfig
+    from app.models.agent import AgentConfig, AgentGrant
     from app.models.run import AgentRunEvent
     from app.models.session import AgentSession
-    from app.models.agent import AgentShare
+    from app.services.agents.access import invalidate_agent_access_cache
 
     checkpoint = tmp_path / "worker.sqlite"
     monkeypatch.setattr(get_config(), "CHECKPOINT_SQLITE_PATH", checkpoint)
@@ -119,6 +120,7 @@ def test_branch_rejects_unproven_history_and_revoked_access(tmp_path, monkeypatc
             async with sessions.begin() as db:
                 agent = await db.get(AgentConfig, 1)
                 agent.owner_id = 2
+            invalidate_agent_access_cache(1)
             login = await client.post("/api/v1/auth/login", json=dict(identifier="ag-ui-other", password="StrongPassword123"))
             other = {
                 "Authorization": f"Bearer {login.json()['data']['access_token']}",
@@ -126,9 +128,17 @@ def test_branch_rejects_unproven_history_and_revoked_access(tmp_path, monkeypatc
             assert (await client.post(url, headers=other, json=body)).status_code == 404
             assert (await client.post(url, headers=headers, json=body)).status_code == 404
             async with sessions.begin() as db:
-                db.add(AgentShare(agent_id=1, user_id=1))
+                db.add(
+                    AgentGrant(
+                        agent_id=1,
+                        subject_type=AgentGrantSubjectType.USER,
+                        subject_id="1",
+                        permission=AgentGrantPermission.USE,
+                    )
+                )
                 agent = await db.get(AgentConfig, 1)
                 agent.version += 1
+            invalidate_agent_access_cache(1)
             assert (await client.post(url, headers=headers, json=body)).status_code == 409
             async with sessions.begin() as db:
                 agent = await db.get(AgentConfig, 1)
@@ -1196,5 +1206,117 @@ def test_cancelled_session_context_survives_followup_and_model_switch(tmp_path: 
                 assert "甲方案的成本分析已展开，乙方案尚未完成。" in context
                 assert "未公开的私有正文" not in context and "独立思考不是历史回答" not in context
                 assert all(not isinstance(message, ToolMessage) and not getattr(message, "tool_calls", []) for message in captured)
+
+    asyncio.run(exercise())
+
+
+def test_dispatcher_fallback_and_summary_model_resolution(tmp_path: Path, monkeypatch) -> None:
+    """验证主模型不可用时按 fallback_model_ids 顺序降级，且摘要模型按 AgentConfig.summary_model_id -> ModelDefaultSlot.SUMMARY -> None 解析。"""
+    import app.services.worker.dispatcher as dispatcher_mod
+    from app.core.enums.model import ModelDefaultSlot
+
+    selected_models: list[int] = []
+    original_build = dispatcher_mod.build_chat_model
+
+    def spy_build(model, provider, **kwargs):
+        selected_models.append(model.id)
+        return original_build(model, provider, **kwargs)
+
+    monkeypatch.setattr(dispatcher_mod, "build_chat_model", spy_build)
+
+    async def exercise() -> None:
+        async with model_environment(tmp_path) as (sessions, _client, _alice, _bob):
+            async with sessions.begin() as db:
+                # 新增模型 3（不可用）和模型 4（可用），作为备选链 [3, 4] 和摘要模型测试
+                db.add_all(
+                    [
+                        ModelCatalog(
+                            id=3,
+                            provider_id=1,
+                            external_id="model-3-disabled",
+                            display_name="Model 3 Disabled",
+                            verified_capabilities=[ModelCapability.TEXT],
+                            capabilities=[ModelCapability.TEXT],
+                            context_window=32768,
+                            creator_id=1,
+                            status=0,
+                            is_deleted=0,
+                        ),
+                        ModelCatalog(
+                            id=4,
+                            provider_id=2,
+                            external_id="model-4-fallback",
+                            display_name="Model 4 Fallback",
+                            verified_capabilities=[ModelCapability.TEXT, ModelCapability.TOOLS],
+                            capabilities=[ModelCapability.TEXT, ModelCapability.TOOLS],
+                            context_window=32768,
+                            creator_id=1,
+                            status=1,
+                            is_deleted=0,
+                        ),
+                    ]
+                )
+                agent = await db.get(AgentConfig, 1)
+                assert agent is not None
+                agent.fallback_model_ids = [3, 4]
+                agent.summary_model_id = 4
+                # 模型 1 置为不可用，触发 fallback_model_ids 降级
+                model1 = await db.get(ModelCatalog, 1)
+                assert model1 is not None
+                model1.status = 0
+                # 模型 2 设为平台默认 SUMMARY 槽位，用于验证优先级
+                model2 = await db.get(ModelCatalog, 2)
+                assert model2 is not None
+                model2.default_slot = ModelDefaultSlot.SUMMARY.value
+
+                run = await create_run(
+                    db,
+                    1,
+                    agent_id=1,
+                    model_id=1,
+                    input_text="fallback test",
+                    request_key="fallback-run-1",
+                    agent_max_output_tokens=1024,
+                )
+
+            async with sessions() as db:
+                run_row = await db.get(AgentRun, run.id)
+                assert run_row is not None
+                # 1. 主模型 1 不可用 -> 跳过不可用的 3 -> 命中可用的 4
+                selected_models.clear()
+                await dispatcher_mod.resolve_stored_model(db, run_row)
+                assert selected_models == [4]
+
+                # 2. 摘要模型优先命中 AgentConfig.summary_model_id (4)
+                selected_models.clear()
+                summary_chat = await dispatcher_mod.resolve_summary_model(db, run_row)
+                assert summary_chat is not None
+                assert selected_models == [4]
+
+            # 3. 清除 AgentConfig.summary_model_id -> 回退至平台 ModelDefaultSlot.SUMMARY (2)
+            async with sessions.begin() as db:
+                agent = await db.get(AgentConfig, 1)
+                assert agent is not None
+                agent.summary_model_id = None
+
+            async with sessions() as db:
+                run_row = await db.get(AgentRun, run.id)
+                assert run_row is not None
+                selected_models.clear()
+                summary_chat2 = await dispatcher_mod.resolve_summary_model(db, run_row)
+                assert summary_chat2 is not None
+                assert selected_models == [2]
+
+            # 4. 清除平台 SUMMARY 槽位 -> 返回 None（调用方回退主模型）
+            async with sessions.begin() as db:
+                model2 = await db.get(ModelCatalog, 2)
+                assert model2 is not None
+                model2.default_slot = None
+
+            async with sessions() as db:
+                run_row = await db.get(AgentRun, run.id)
+                assert run_row is not None
+                summary_chat3 = await dispatcher_mod.resolve_summary_model(db, run_row)
+                assert summary_chat3 is None
 
     asyncio.run(exercise())

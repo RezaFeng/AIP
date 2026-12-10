@@ -835,3 +835,146 @@ def test_provider_gateway_migration_110_roundtrip(tmp_path: Path) -> None:
             await engine.dispose()
 
     asyncio.run(verify_head_schema())
+
+
+def test_agent_revisions_and_grants_migration_111_roundtrip(tmp_path: Path) -> None:
+    """验证 111 迁移完成 yp_agent_grant / yp_agent_revision 无损迁入、yp_agent_config 扩展及可逆降级重升。"""
+    database = tmp_path / "agent-revisions-grants-111-migration.db"
+    env = os.environ.copy()
+    env.update(
+        {
+            "DB_BACKEND": "sqlite",
+            "SQLITE_DATABASE": str(database),
+        },
+    )
+    root = REPO_ROOT
+
+    def migrate(*args: str) -> None:
+        subprocess.run([sys.executable, "-m", "alembic", *args], cwd=root, env=env, check=True, capture_output=True, text=True)
+
+    migrate("upgrade", "110")
+    with sqlite3.connect(database) as connection:
+        ts = "2026-12-10 00:00:00"
+        audit_cols = "is_deleted, status, create_time, update_time, create_timestamp, update_timestamp"
+        audit_vals = (0, 1, ts, ts, 1796832000, 1796832000)
+        connection.execute(
+            f"INSERT INTO yp_agent_config "
+            f"(id, owner_id, name, description, system_prompt, prompt_version, welcome_message, default_model_id, "
+            f"temperature, max_output_tokens, thinking_mode, model_timeout_seconds, tool_timeout_seconds, "
+            f"max_model_calls, max_tool_calls, max_total_tokens, enabled, is_system_default, builtin_capabilities, "
+            f"version, {audit_cols}) "
+            "VALUES (10, 1, '历史助手', '历史描述', '你是历史助手 v2', 2, '你好', 100, "
+            "0.70, 2048, 'auto', 60, 30, 8, 12, 32000, 1, 0, '[\"code_execution\"]', "
+            "2, ?, ?, ?, ?, ?, ?)",
+            audit_vals,
+        )
+        connection.execute(
+            f"INSERT INTO yp_agent_config "
+            f"(id, owner_id, name, description, system_prompt, prompt_version, welcome_message, default_model_id, "
+            f"temperature, max_output_tokens, thinking_mode, model_timeout_seconds, tool_timeout_seconds, "
+            f"max_model_calls, max_tool_calls, max_total_tokens, enabled, is_system_default, builtin_capabilities, "
+            f"version, {audit_cols}) "
+            "VALUES (11, 1, '无历史版本助手', NULL, '基线指令', 1, NULL, NULL, "
+            "1.00, NULL, 'auto', NULL, 60, NULL, NULL, NULL, 1, 0, '[]', "
+            "1, ?, ?, ?, ?, ?, ?)",
+            audit_vals,
+        )
+        connection.execute(
+            f"INSERT INTO yp_agent_share (id, agent_id, user_id, {audit_cols}) "
+            "VALUES (1, 10, 2, ?, ?, ?, ?, ?, ?)",
+            audit_vals,
+        )
+        connection.execute(
+            f"INSERT INTO yp_agent_share (id, agent_id, user_id, {audit_cols}) "
+            "VALUES (2, 10, 3, 1, 1, ?, ?, ?, ?)",
+            (ts, ts, 1796832000, 1796832000),
+        )
+        connection.execute(
+            "INSERT INTO yp_prompt_version (agent_id, version, content, digest, editor_id, saved_at) "
+            "VALUES (10, 1, '你是历史助手 v1', 'digest-v1', 1, '2026-12-09 10:00:00')"
+        )
+        connection.execute(
+            "INSERT INTO yp_prompt_version (agent_id, version, content, digest, editor_id, saved_at) "
+            "VALUES (10, 2, '你是历史助手 v2', 'digest-v2', 1, '2026-12-10 10:00:00')"
+        )
+        connection.commit()
+
+    migrate("upgrade", "111")
+    with sqlite3.connect(database) as connection:
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert {"yp_agent_grant", "yp_agent_revision"} <= tables
+        assert not ({"yp_agent_share", "yp_prompt_version"} & tables)
+
+        agent_cols = {row[1] for row in connection.execute("PRAGMA table_info(yp_agent_config)")}
+        assert {
+            "category",
+            "tags",
+            "visibility",
+            "published_revision",
+            "summary_model_id",
+            "fallback_model_ids",
+            "delegation_card",
+            "prompt_variables",
+            "forked_from_agent_id",
+        } <= agent_cols
+
+        pub_revs = connection.execute(
+            "SELECT id, published_revision, visibility FROM yp_agent_config WHERE id IN (10, 11) ORDER BY id"
+        ).fetchall()
+        assert pub_revs == [(10, 2, "private"), (11, 1, "private")]
+
+        grants = connection.execute(
+            "SELECT agent_id, subject_type, subject_id, permission, is_deleted "
+            "FROM yp_agent_grant WHERE agent_id IN (10, 11) ORDER BY id"
+        ).fetchall()
+        assert grants == [(10, "user", "2", "use", 0)]
+
+        revs = connection.execute(
+            "SELECT agent_id, revision, spec, spec_hash, prompt_content, prompt_digest "
+            "FROM yp_agent_revision WHERE agent_id IN (10, 11) ORDER BY agent_id, revision"
+        ).fetchall()
+        assert len(revs) == 3
+        assert (revs[0][0], revs[0][1], revs[0][4], revs[0][5]) == (10, 1, "你是历史助手 v1", "digest-v1")
+        assert (revs[1][0], revs[1][1], revs[1][4], revs[1][5]) == (10, 2, "你是历史助手 v2", "digest-v2")
+        assert (revs[2][0], revs[2][1], revs[2][4]) == (11, 1, "基线指令")
+        for _aid, _rev, raw_spec, spec_hash, prompt_content, prompt_digest in revs:
+            parsed_spec = json.loads(raw_spec)
+            assert parsed_spec["system_prompt"] == prompt_content
+            assert len(spec_hash) == 64
+            assert prompt_digest
+
+    migrate("downgrade", "110")
+    with sqlite3.connect(database) as connection:
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert {"yp_agent_share", "yp_prompt_version"} <= tables
+        assert not ({"yp_agent_grant", "yp_agent_revision"} & tables)
+
+        shares = connection.execute(
+            "SELECT agent_id, user_id, is_deleted FROM yp_agent_share WHERE agent_id IN (10, 11) ORDER BY id"
+        ).fetchall()
+        assert shares == [(10, 2, 0)]
+
+        pvs = connection.execute(
+            "SELECT agent_id, version, content, digest FROM yp_prompt_version WHERE agent_id IN (10, 11) ORDER BY agent_id, version"
+        ).fetchall()
+        assert pvs[:2] == [
+            (10, 1, "你是历史助手 v1", "digest-v1"),
+            (10, 2, "你是历史助手 v2", "digest-v2"),
+        ]
+        assert pvs[2][:3] == (11, 1, "基线指令")
+
+        agent_cols = {row[1] for row in connection.execute("PRAGMA table_info(yp_agent_config)")}
+        assert not ({"published_revision", "delegation_card", "forked_from_agent_id"} & agent_cols)
+
+    migrate("upgrade", "head")
+    migrate("check")
+
+    async def verify_head_schema() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{database}")
+        try:
+            async with engine.connect() as connection:
+                await connection.run_sync(check_mapped_schema)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(verify_head_schema())

@@ -3,6 +3,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
+from app.core.enums.agent import AgentDelegationMode
 from app.core.enums.common import MessageRole
 from app.core.enums.model import ModelCapability
 from app.core.enums.run import SessionModelReason, SessionSubmissionReason
@@ -14,8 +15,9 @@ from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
 from app.models.session import AgentSession
 from app.schemas.agent_session import SessionAttachmentCheckIn, SessionRunCreateIn, SessionRunPageOut
 from app.schemas.run import RunOut
-from app.services.agents.access import can_use_agent
+from app.services.agents.access import can_invoke_agent
 from app.services.agents.service import ensure_system_default_agent
+from app.services.agents.spec import normalize_delegation_card, render_agent_prompt
 from app.services.artifacts.message_attachments import (
     check_context_files,
     context_max_bytes,
@@ -130,12 +132,16 @@ async def _validate_mentioned_agents(
         if entry is None:
             raise CustomException(status_code=404, custom_code=10002, detail="指定的智能体不存在或无权访问")
         target_agent, target_model, target_provider = entry
-        if target_agent.is_deleted != 0 or not await can_use_agent(db, target_id, owner_id):
+        if target_agent.is_deleted != 0 or not await can_invoke_agent(db, target_id, owner_id):
+            if target_agent.is_deleted == 0 and not target_agent.enabled and target_agent.owner_id == owner_id:
+                raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{target_agent.name}」已停用，无法委派")
             raise CustomException(status_code=404, custom_code=10002, detail="指定的智能体不存在或无权访问")
         if target_agent.is_system_default or target_agent.id == lead_agent_id:
             raise CustomException(status_code=400, custom_code=10006, detail="不能 @ 平台默认主控智能体本身")
         if not target_agent.enabled:
             raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{target_agent.name}」已停用，无法委派")
+        if normalize_delegation_card(target_agent.delegation_card)["delegation_mode"] == AgentDelegationMode.DISABLED.value:
+            raise CustomException(status_code=409, custom_code=10005, detail=f"智能体「{target_agent.name}」已禁止作为子代理委派")
         issue = check_model_eligibility(
             target_model,
             target_provider,
@@ -175,7 +181,9 @@ async def create_session_run(
     agent: AgentConfig | None = await db.get(AgentConfig, session.agent_id) if session.agent_id is not None else None
     if agent is None or agent.is_deleted != 0:
         agent = await ensure_system_default_agent(db, fallback_owner_id=owner_id)
-    elif not await can_use_agent(db, agent.id, owner_id):
+    elif not await can_invoke_agent(db, agent.id, owner_id, user_role=actor.role):
+        if agent.owner_id == owner_id and not agent.enabled:
+            raise CustomException(status_code=409, custom_code=10005, detail="智能体不可用")
         raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
     if not agent.enabled:
         raise CustomException(status_code=409, custom_code=10005, detail="智能体不可用")
@@ -205,6 +213,16 @@ async def create_session_run(
         await check_context_files(artifacts, context_ids, model, settings=artifact_settings)
 
     thread_id = session.thread_id
+    frozen_prompt = (
+        render_agent_prompt(
+            agent.system_prompt or "",
+            agent_name=agent.name,
+            user_name=actor.username,
+            enabled_variables=agent.prompt_variables,
+        )
+        if agent.prompt_variables
+        else agent.system_prompt
+    )
     options = dict(
         agent_id=agent.id,
         session_id=session_id,
@@ -214,7 +232,7 @@ async def create_session_run(
         request_key=body.request_key,
         require_mcp_approval=body.require_mcp_approval,
         agent_config_version=agent.version,
-        agent_system_prompt=agent.system_prompt,
+        agent_system_prompt=frozen_prompt,
         prompt_version=agent.prompt_version,
         agent_temperature=agent.temperature,
         agent_max_output_tokens=agent.max_output_tokens,
