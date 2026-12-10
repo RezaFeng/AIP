@@ -50,11 +50,11 @@ def normalize_delegation_card(raw: Mapping[str, Any] | None) -> dict[str, Any]:
 
     max_model_override = source.get("max_model_calls_override")
     if max_model_override is not None:
-        max_model_override = max(1, min(int(max_model_override), 100))
+        max_model_override = max(1, min(int(max_model_override), 2000))
 
     max_tool_override = source.get("max_tool_calls_override")
     if max_tool_override is not None:
-        max_tool_override = max(1, min(int(max_tool_override), 100))
+        max_tool_override = max(1, min(int(max_tool_override), 2000))
 
     return {
         "delegation_mode": delegation_mode,

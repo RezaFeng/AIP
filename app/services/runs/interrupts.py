@@ -203,9 +203,17 @@ class DelegationInterruptHandler:
             or any(not isinstance(item, str) or not item for item in child_run_ids)
         ):
             raise ValueError("无效的委派中断载荷")
-        return {
+        wait_mode = raw_payload.get("wait_mode", "all")
+        if wait_mode not in {"all", "any"}:
+            raise ValueError("无效的委派等待模式")
+        payload: dict = {
             "child_run_ids": list(dict.fromkeys(child_run_ids)),
+            "wait_mode": wait_mode,
         }
+        tool_call_id = raw_payload.get("tool_call_id")
+        if isinstance(tool_call_id, str) and tool_call_id:
+            payload["tool_call_id"] = tool_call_id
+        return payload
 
     def event_details(self, interrupt_id: str, payload: dict, expires_at: str | None) -> dict:
         return {
@@ -214,6 +222,7 @@ class DelegationInterruptHandler:
             "interrupt_id": interrupt_id,
             "expires_at": expires_at,
             "child_run_ids": payload.get("child_run_ids") or [],
+            "wait_mode": payload.get("wait_mode", "all"),
         }
 
     async def enrich_output(
@@ -268,6 +277,7 @@ class DelegationInterruptHandler:
             and interrupt.state == InterruptState.RESOLVED
             and isinstance(resolution.get("results"), list)
             and normalized_ids == saved.get("child_run_ids")
+            and raw_payload.get("wait_mode", "all") == saved.get("wait_mode", "all")
         )
 
     async def before_resume(

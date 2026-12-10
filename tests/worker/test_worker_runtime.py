@@ -159,3 +159,25 @@ finally:
     assert b"container-shutdown" in completed.stdout
     assert b"container-stderr" in completed.stderr
     assert not log_path.exists()
+
+
+def test_worker_wakeup_subscription_wakes_without_idle_sleep() -> None:
+    """验证 WorkerWakeupSubscription 在收到 notify_worker_wakeup 后立即唤醒，无需等待完整 idle_seconds。"""
+    import asyncio
+    import time
+    from app.services.runs.streaming.bus import WorkerWakeupSubscription, notify_worker_wakeup
+
+    async def scenario() -> None:
+        async with WorkerWakeupSubscription(redis_enabled=False) as sub:
+            async def pulse() -> None:
+                await asyncio.sleep(0.02)
+                await notify_worker_wakeup(redis_enabled=False)
+
+            sender = asyncio.create_task(pulse())
+            started = time.monotonic()
+            await sub.wait(timeout=5.0)
+            elapsed = time.monotonic() - started
+            await sender
+            assert elapsed < 0.5
+
+    asyncio.run(scenario())

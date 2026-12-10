@@ -75,7 +75,33 @@ class _SessionCheckpointPointerStore:
     ) -> bool | None:
         session = await db.scalar(select(AgentSession).where(AgentSession.thread_id == thread_id))
         if session is None:
-            return False if session_id is not None else None
+            if session_id is None:
+                return None
+            parent_session = await db.scalar(
+                select(AgentSession).where(
+                    AgentSession.id == session_id,
+                    AgentSession.owner_id == owner_id,
+                    AgentSession.is_deleted == 0,
+                    AgentSession.archived.is_(False),
+                )
+            )
+            if parent_session is None:
+                return False
+            prior_child = await db.scalar(
+                select(AgentRun)
+                .where(
+                    AgentRun.thread_id == thread_id,
+                    AgentRun.owner_id == owner_id,
+                    AgentRun.session_id == session_id,
+                    AgentRun.parent_run_id.is_not(None),
+                    AgentRun.is_deleted == 0,
+                )
+                .order_by(AgentRun.create_time.desc(), AgentRun.id.desc())
+                .limit(1)
+            )
+            if prior_child is None or prior_child.agent_id != agent_id:
+                return False
+            return True
         if session_id is None:
             return False
         return (

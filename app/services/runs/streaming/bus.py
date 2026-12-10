@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import suppress
 import json
 import time
 from dataclasses import dataclass, field
@@ -13,6 +14,121 @@ _LOCAL_STREAM_RETENTION_SECONDS = 300.0
 _REDIS_STREAM_MAXLEN = 4096
 _REDIS_STREAM_ACTIVE_TTL = 3600
 _REDIS_STREAM_TERMINAL_TTL = 300
+WORKER_WAKEUP_STREAM_KEY = "ypoint:worker:wakeup"
+_WAKEUP_STREAM_MAXLEN = 128
+_LOCAL_WAKEUP_SEQ = 0
+_LOCAL_WAKEUP_WAITERS: set[asyncio.Event] = set()
+
+
+def _bump_local_wakeup() -> None:
+    global _LOCAL_WAKEUP_SEQ
+    _LOCAL_WAKEUP_SEQ += 1
+    for waiter in list(_LOCAL_WAKEUP_WAITERS):
+        waiter.set()
+
+
+async def notify_worker_wakeup(reason: str = "run_ready", *, redis_enabled: bool = False) -> None:
+    """唤醒空闲等待中的 Worker 执行器（支持进程内 Event 与跨进程 Redis Stream 双路径）。"""
+    _bump_local_wakeup()
+    if redis_enabled:
+        try:
+            redis = await get_redis_pool()
+            await asyncio.wait_for(
+                redis.xadd(
+                    WORKER_WAKEUP_STREAM_KEY,
+                    {"reason": reason, "ts": str(int(time.time() * 1000))},
+                    maxlen=_WAKEUP_STREAM_MAXLEN,
+                    approximate=True,
+                ),
+                timeout=0.3,
+            )
+        except (RedisError, RuntimeError, TimeoutError, OSError):
+            pass
+
+
+class WorkerWakeupSubscription:
+    """Worker 调度循环唤醒订阅器；Redis 不可用或未启用时自动回退进程内 Event。"""
+
+    def __init__(self, *, redis_enabled: bool = False) -> None:
+        self._redis_enabled = redis_enabled
+        self._redis = None
+        self._redis_cursor = "$"
+        self._local_waiter = asyncio.Event()
+        self._seen_seq = _LOCAL_WAKEUP_SEQ
+
+    async def __aenter__(self) -> "WorkerWakeupSubscription":
+        _LOCAL_WAKEUP_WAITERS.add(self._local_waiter)
+        if self._redis_enabled:
+            try:
+                self._redis = await get_redis_pool()
+                tail = await asyncio.wait_for(
+                    self._redis.xrevrange(WORKER_WAKEUP_STREAM_KEY, "+", "-", count=1),
+                    timeout=0.3,
+                )
+                if tail:
+                    self._redis_cursor = _decode_stream_id(tail[0][0])
+            except (RedisError, RuntimeError, TimeoutError, OSError):
+                self._redis = None
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        _LOCAL_WAKEUP_WAITERS.discard(self._local_waiter)
+
+    async def wait(self, *, timeout: float) -> bool:
+        if timeout <= 0:
+            return False
+        if _LOCAL_WAKEUP_SEQ != self._seen_seq:
+            self._seen_seq = _LOCAL_WAKEUP_SEQ
+            return True
+        self._local_waiter.clear()
+        if _LOCAL_WAKEUP_SEQ != self._seen_seq:
+            self._seen_seq = _LOCAL_WAKEUP_SEQ
+            return True
+        if self._redis is None:
+            try:
+                await asyncio.wait_for(self._local_waiter.wait(), timeout=timeout)
+                self._seen_seq = _LOCAL_WAKEUP_SEQ
+                return True
+            except TimeoutError:
+                return False
+
+        block_ms = max(20, int(timeout * 1000))
+        local_task = asyncio.create_task(self._local_waiter.wait())
+        redis_task = asyncio.create_task(
+            asyncio.wait_for(
+                self._redis.xread({WORKER_WAKEUP_STREAM_KEY: self._redis_cursor}, count=16, block=block_ms),
+                timeout=timeout + 0.5,
+            )
+        )
+        try:
+            done, pending = await asyncio.wait(
+                {local_task, redis_task},
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            if local_task in done and not local_task.cancelled():
+                self._seen_seq = _LOCAL_WAKEUP_SEQ
+                return True
+            if redis_task in done and not redis_task.cancelled():
+                try:
+                    response = redis_task.result()
+                    for _raw_key, entries in response or ():
+                        if entries:
+                            self._redis_cursor = _decode_stream_id(entries[-1][0])
+                            return True
+                except (RedisError, RuntimeError, TimeoutError, OSError):
+                    self._redis = None
+            return False
+        finally:
+            for task in (local_task, redis_task):
+                if not task.done():
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
 
 
 def run_stream_key(run_id: str) -> str:

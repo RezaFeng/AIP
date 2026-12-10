@@ -41,6 +41,7 @@ from app.services.runs.events import append_model_attempt
 from app.services.runs.lifecycle import (
     RunConflictError,
     TokenBudgetExceeded,
+    drain_run_steering,
     record_model_tokens,
     reserve_model_call,
 )
@@ -57,6 +58,10 @@ class ModelOutputLimitExceeded(Exception):
     pass
 
 
+class DoomLoopDetectedError(Exception):
+    pass
+
+
 class HarnessState(TypedDict):
     messages: Annotated[list[AnyMessage], add_messages]
     deferred_tool_selection: Annotated[dict, merge_deferred_tool_selection]
@@ -65,6 +70,48 @@ class HarnessState(TypedDict):
     task_list: NotRequired[dict[str, Any] | None]
     steps_since_task_update: NotRequired[int]
     completion_guard_retries: NotRequired[int]
+    recent_tool_signatures: NotRequired[list[dict[str, Any]]]
+    stall_strikes: NotRequired[int]
+
+
+_DOOM_LOOP_REPEAT_THRESHOLD = 3
+_DOOM_LOOP_FAILING_THRESHOLD = 4
+_DOOM_LOOP_HISTORY_LIMIT = 16
+
+
+def _tool_call_signature(call: Mapping[str, Any], *, is_error: bool) -> dict[str, Any]:
+    raw_args = call.get("args") or {}
+    canonical = json.dumps(raw_args, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+    return {
+        "tool": str(call.get("name") or ""),
+        "args_hash": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+        "is_error": bool(is_error),
+    }
+
+
+def _detect_doom_loop_streak(history: Sequence[dict[str, Any]]) -> str | None:
+    if not history:
+        return None
+    last = history[-1]
+    same_call_streak = 0
+    for entry in reversed(history):
+        if entry.get("tool") == last.get("tool") and entry.get("args_hash") == last.get("args_hash"):
+            same_call_streak += 1
+        else:
+            break
+    if same_call_streak >= _DOOM_LOOP_REPEAT_THRESHOLD:
+        return f"连续 {same_call_streak} 次以完全相同参数重复调用 {last.get('tool')}"
+
+    if last.get("is_error"):
+        same_failing_streak = 0
+        for entry in reversed(history):
+            if entry.get("is_error") and entry.get("tool") == last.get("tool"):
+                same_failing_streak += 1
+            else:
+                break
+        if same_failing_streak >= _DOOM_LOOP_FAILING_THRESHOLD:
+            return f"工具 {last.get('tool')} 连续 {same_failing_streak} 次调用均以错误失败"
+    return None
 
 
 @dataclass(frozen=True)
@@ -74,6 +121,7 @@ class RuntimeRunConfig:
     thread_id: str
     model_id: int | None
     tool_names: tuple[str, ...]
+    lease_token: str | None = None
     system_prompt: str | None = None
     context_window: int | None = None
     max_output_tokens: int | None = None
@@ -111,6 +159,7 @@ class RuntimeRunConfig:
             thread_id=run.thread_id,
             model_id=run.model_id,
             tool_names=tuple(tool.name for tool in tools),
+            lease_token=run.lease_token,
             system_prompt=run.agent_system_prompt,
             context_window=context_window,
             max_output_tokens=run.agent_max_output_tokens,
@@ -668,10 +717,33 @@ class HarnessToolScheduler:
             for (idx, _), outcome in zip(runnable, gathered, strict=True):
                 indexed_results[idx] = outcome
 
-        out_messages = [indexed_results[idx] for idx in range(len(calls))]
+        out_messages: list[AnyMessage] = [indexed_results[idx] for idx in range(len(calls))]
+        batch_sigs = [
+            _tool_call_signature(calls[idx], is_error=(indexed_results[idx].status == "error"))
+            for idx in range(len(calls))
+        ]
+        recent_sigs = [*list(state.get("recent_tool_signatures") or ()), *batch_sigs][-_DOOM_LOOP_HISTORY_LIMIT:]
+        strikes = int(state.get("stall_strikes") or 0)
+        loop_reason = _detect_doom_loop_streak(recent_sigs)
+        if loop_reason is not None:
+            if strikes >= 1:
+                raise DoomLoopDetectedError(f"检测到死循环停滞，已终止执行：{loop_reason}")
+            strikes += 1
+            out_messages.append(
+                HumanMessage(
+                    content=(
+                        f"[系统防死循环提醒] {loop_reason}，当前方向未产生有效推进。"
+                        "请立即停止重复相同调用，更换工具、排查路径/参数，或直接汇总已确认事实与受阻原因。"
+                    ),
+                    id=f"doom-loop-strike-{strikes}-{self.run_id}-{len(recent_sigs)}",
+                    additional_kwargs={"is_system_guard": True, "is_doom_loop_warning": True},
+                )
+            )
         result: dict[str, Any] = {
             "messages": out_messages,
             "steps_since_task_update": int(state.get("steps_since_task_update") or 0) + 1,
+            "recent_tool_signatures": recent_sigs,
+            "stall_strikes": strikes,
         }
         return result
 
@@ -713,8 +785,25 @@ class HarnessRuntimeAdapter:
         compaction_trigger_tokens, _ = run_config.compaction_summarization_limits()
 
         async def model_node(state: HarnessState, config: RunnableConfig) -> dict[str, Any]:
+            steering_messages: list[HumanMessage] = []
+            if run_config.lease_token:
+                async with sessions.begin() as db:
+                    steers = await drain_run_steering(db, run_config.run_id, run_config.lease_token)
+                for item in steers:
+                    steering_messages.append(
+                        HumanMessage(
+                            content=f"[用户中途补充引导]\n{item['content']}",
+                            id=f"steer:{item['id']}",
+                            additional_kwargs={"is_steering": True},
+                        )
+                    )
+            effective_state: HarnessState | dict[str, Any] = (
+                {**state, "messages": [*list(state.get("messages", [])), *steering_messages]}
+                if steering_messages
+                else state
+            )
             prepared, removals, updated_summary = await prepare_step_context(
-                state,
+                effective_state,
                 system_prompt_text=static_system_prompt,
                 context_window=run_config.context_window,
                 max_output_tokens=run_config.max_output_tokens,
@@ -731,7 +820,7 @@ class HarnessRuntimeAdapter:
                 budget_observer=budget_observer,
             )
             ai_message = await model_caller(prepared, config)
-            updates: dict[str, Any] = {"messages": [*removals, ai_message]}
+            updates: dict[str, Any] = {"messages": [*steering_messages, *removals, ai_message]}
             if updated_summary is not None:
                 updates["summary"] = updated_summary
             return updates
@@ -904,10 +993,20 @@ def build_graph_resume_command(interrupt: RunInterrupt) -> Command:
             return Command(resume={interrupt.graph_interrupt_id: answer})
         return Command(resume=answer)
     if kind == InterruptKind.DELEGATION:
-        results = (interrupt.resolution or {}).get("results") or []
+        resolution = interrupt.resolution or {}
+        results = resolution.get("results") or []
+        wait_mode = resolution.get("wait_mode") or (interrupt.payload or {}).get("wait_mode") or "all"
+        if wait_mode == "any":
+            resume_value: Any = {
+                "wait": "any",
+                "results": results,
+                "pending_run_ids": list(resolution.get("pending_run_ids") or ()),
+            }
+        else:
+            resume_value = results
         if interrupt.graph_interrupt_id:
-            return Command(resume={interrupt.graph_interrupt_id: results})
-        return Command(resume=results)
+            return Command(resume={interrupt.graph_interrupt_id: resume_value})
+        return Command(resume=resume_value)
     actions = list((interrupt.payload or {}).get("actions") or [])
     decisions = list((interrupt.resolution or {}).get("decisions") or (["approve"] * len(actions)))
     return Command(

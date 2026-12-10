@@ -700,3 +700,278 @@ def test_fork_checkpoint_state_clones_full_parent_tape(tmp_path: Path) -> None:
             assert vals.get("active_skill_state") == {"run_id": "r1", "allowed_tools": ["t1"]}
 
     asyncio.run(scenario())
+
+
+def test_doom_loop_detector_strike_one_recovers_and_strike_two_fails(tmp_path: Path) -> None:
+    """验证死循环检测：第 1 次击中注入警告后换路可恢复完成；忽略警告或连续失败 4 次在第 2 次击中确定性失败。"""
+    db_path = tmp_path / "doom-loop.db"
+    ckpt_path = tmp_path / "doom-cp.sqlite"
+    art_dir = tmp_path / "doom-artifacts"
+    art_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    settings = AppSettings(
+        run=RunRuntimeSettings(checkpoint_sqlite_path=ckpt_path, secret_key="test-secret"),
+        artifact=ArtifactStorageSettings(storage_dir=str(art_dir)),
+    )
+
+    async def scenario() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as conn:
+            await conn.run_sync(CustomBaseModel.metadata.create_all)
+        try:
+            async with sessions.begin() as db:
+                db.add(Admin(id=1, username="tester", password="x", role="admin", status=1, is_deleted=0))
+                db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
+                db.add(AgentSession(id="s-doom-1", owner_id=1, agent_id=1, thread_id="t-doom-1", title="recover"))
+                db.add(AgentSession(id="s-doom-2", owner_id=1, agent_id=1, thread_id="t-doom-2", title="fail"))
+                db.add(AgentSession(id="s-doom-3", owner_id=1, agent_id=1, thread_id="t-doom-3", title="err-streak"))
+                r_recover = await create_run(
+                    db,
+                    1,
+                    input_text="loop then recover",
+                    agent_id=1,
+                    session_id="s-doom-1",
+                    thread_id="t-doom-1",
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=1024,
+                )
+                r_fail = await create_run(
+                    db,
+                    1,
+                    input_text="ignore warning and fail",
+                    agent_id=1,
+                    session_id="s-doom-2",
+                    thread_id="t-doom-2",
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=1024,
+                )
+                r_err = await create_run(
+                    db,
+                    1,
+                    input_text="4 failing calls then ignore",
+                    agent_id=1,
+                    session_id="s-doom-3",
+                    thread_id="t-doom-3",
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=1024,
+                )
+
+            async def resolve_tools(_db, active_run: AgentRun):
+                @tool("probe_tool", description="读取或触发受控错误")
+                async def probe_tool(query: str, should_fail: bool = False) -> str:
+                    if should_fail:
+                        raise ToolException(f"failed:{query}")
+                    return f"ok:{query}"
+
+                attach_tool_spec(
+                    probe_tool,
+                    ToolSpec(
+                        name="probe_tool",
+                        factory=lambda _c: probe_tool,
+                        enabled=lambda current: current.id == active_run.id,
+                        requires_approval=False,
+                        effect=ToolEffect.READ,
+                        recovery=RecoveryPolicy.SAFE,
+                    ),
+                )
+                return [probe_tool], {}
+
+            # 1. 连续 3 次相同参数 -> Strike 1 注入警告 -> 第 4 次换参数后恢复完成
+            recover_model = ScriptedChatModel(
+                seen_messages=[],
+                bound_tool_names=[],
+                responses=[
+                    AIMessage(content="", tool_calls=[{"id": "d1", "name": "probe_tool", "args": {"query": "same"}}]),
+                    AIMessage(content="", tool_calls=[{"id": "d2", "name": "probe_tool", "args": {"query": "same"}}]),
+                    AIMessage(content="", tool_calls=[{"id": "d3", "name": "probe_tool", "args": {"query": "same"}}]),
+                    AIMessage(content="", tool_calls=[{"id": "d4", "name": "probe_tool", "args": {"query": "new"}}]),
+                    AIMessage(content="换路成功"),
+                ],
+            )
+            done = await execute_text_run(sessions, r_recover.id, recover_model, ckpt_path, resolve_tools=resolve_tools, settings=settings)
+            assert done.state == RunState.COMPLETED
+            assert any(
+                isinstance(msg, HumanMessage) and (msg.additional_kwargs or {}).get("is_doom_loop_warning")
+                for msg in recover_model.seen_messages[3]
+            )
+
+            # 2. 连续 3 次相同参数后再次无视告警重复第 4 次 -> Strike 2 终止为 doom_loop_detected
+            fail_model = ScriptedChatModel(
+                seen_messages=[],
+                bound_tool_names=[],
+                responses=[
+                    AIMessage(content="", tool_calls=[{"id": "f1", "name": "probe_tool", "args": {"query": "same"}}]),
+                    AIMessage(content="", tool_calls=[{"id": "f2", "name": "probe_tool", "args": {"query": "same"}}]),
+                    AIMessage(content="", tool_calls=[{"id": "f3", "name": "probe_tool", "args": {"query": "same"}}]),
+                    AIMessage(content="", tool_calls=[{"id": "f4", "name": "probe_tool", "args": {"query": "same"}}]),
+                ],
+            )
+            failed = await execute_text_run(sessions, r_fail.id, fail_model, ckpt_path, resolve_tools=resolve_tools, settings=settings)
+            assert failed.state == RunState.FAILED
+            assert failed.failure_code == "doom_loop_detected"
+
+            # 3. 连续 4 次失败调用（参数不同）触发 Strike 1，第 5 次仍失败触发 Strike 2
+            err_model = ScriptedChatModel(
+                seen_messages=[],
+                bound_tool_names=[],
+                responses=[
+                    AIMessage(content="", tool_calls=[{"id": "e1", "name": "probe_tool", "args": {"query": "q1", "should_fail": True}}]),
+                    AIMessage(content="", tool_calls=[{"id": "e2", "name": "probe_tool", "args": {"query": "q2", "should_fail": True}}]),
+                    AIMessage(content="", tool_calls=[{"id": "e3", "name": "probe_tool", "args": {"query": "q3", "should_fail": True}}]),
+                    AIMessage(content="", tool_calls=[{"id": "e4", "name": "probe_tool", "args": {"query": "q4", "should_fail": True}}]),
+                    AIMessage(content="", tool_calls=[{"id": "e5", "name": "probe_tool", "args": {"query": "q5", "should_fail": True}}]),
+                ],
+            )
+            err_failed = await execute_text_run(sessions, r_err.id, err_model, ckpt_path, resolve_tools=resolve_tools, settings=settings)
+            assert err_failed.state == RunState.FAILED
+            assert err_failed.failure_code == "doom_loop_detected"
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_mid_flight_run_steering_api_and_model_node_injection(tmp_path: Path) -> None:
+    """验证运行中途 POST /runs/{run_id}/steer 校验与 model_node 原子拉取注入 HumanMessage。"""
+    import httpx
+    from app.core.password import hash_password
+    from app.db.session import get_db_session
+    from app.main import app
+    from app.models.provider import ModelCatalog, ProviderConnection
+    from app.services.runs.lifecycle import complete_run, enqueue_run_steering
+
+    db_path = tmp_path / "steer.db"
+    ckpt_path = tmp_path / "steer-cp.sqlite"
+    art_dir = tmp_path / "steer-artifacts"
+    art_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    settings = AppSettings(
+        run=RunRuntimeSettings(checkpoint_sqlite_path=ckpt_path, secret_key="test-secret"),
+        artifact=ArtifactStorageSettings(storage_dir=str(art_dir)),
+    )
+
+    async def scenario() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+        async def override_db():
+            async with sessions() as db:
+                yield db
+
+        app.dependency_overrides[get_db_session] = override_db
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(CustomBaseModel.metadata.create_all)
+            async with sessions.begin() as db:
+                db.add(Admin(id=1, username="steer-user", password=hash_password("StrongPassword123"), role="admin", status=1, is_deleted=0))
+                db.add(ProviderConnection(id=1, name="p", name_key="p", kind="ollama", base_url="http://localhost:11434/v1", creator_id=1, status=1, is_deleted=0))
+                db.add(ModelCatalog(id=1, provider_id=1, external_id="m", display_name="M", capabilities=["text", "tools"], verified_capabilities=["text", "tools"], capabilities_verified=True, creator_id=1, status=1, is_deleted=0))
+                db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
+                db.add(AgentSession(id="s-steer", owner_id=1, agent_id=1, thread_id="t-steer", title="steer"))
+                queued = await create_run(
+                    db,
+                    1,
+                    input_text="step 1",
+                    agent_id=1,
+                    model_id=1,
+                    session_id="s-steer",
+                    thread_id="t-steer",
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=1024,
+                )
+                done_run = await create_run(
+                    db,
+                    1,
+                    input_text="finished",
+                    agent_id=1,
+                    model_id=1,
+                    agent_config_version=1,
+                    agent_system_prompt="",
+                    agent_temperature=Decimal("1"),
+                    agent_max_output_tokens=1024,
+                )
+                from app.services.runs.lifecycle import claim_run
+
+                claimed_done = await claim_run(db, done_run.id)
+                await complete_run(db, claimed_done.id, claimed_done.lease_token, final_text="done", checkpoint_id="cp-done")
+
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                token = (await client.post("/api/v1/auth/login", json={"identifier": "steer-user", "password": "StrongPassword123"})).json()["data"]["access_token"]
+                headers = {"Authorization": f"Bearer {token}"}
+
+                # 空消息 -> 400；已终态 -> 409
+                assert (await client.post(f"/api/v1/runs/{queued.id}/steer", json={"content": "   "}, headers=headers)).status_code == 400
+                assert (await client.post(f"/api/v1/runs/{done_run.id}/steer", json={"content": "补充"}, headers=headers)).status_code == 409
+
+                # 对排队/运行中任务注入引导
+                resp = await client.post(f"/api/v1/runs/{queued.id}/steer", json={"content": "请优先核查安全条款"}, headers=headers)
+                assert resp.status_code == 200, resp.text
+                assert resp.json()["data"]["pending_count"] == 1
+
+            async with sessions() as db:
+                events = (
+                    await db.scalars(
+                        select(AgentRunEvent).where(
+                            AgentRunEvent.run_id == queued.id,
+                            AgentRunEvent.event_type == RunEventType.USER_STEERING,
+                        )
+                    )
+                ).all()
+                assert len(events) == 1
+
+            # 工具执行中途再注入一条中途引导，核验第 2 次 model_node 前一并清空并注入 HumanMessage
+            async def resolve_tools(_db, active_run: AgentRun):
+                @tool("step_tool", description="中途步骤工具")
+                async def step_tool() -> str:
+                    async with sessions.begin() as sdb:
+                        await enqueue_run_steering(sdb, active_run.id, 1, "第二条实时纠正：补充输出预算建议")
+                    return "step-done"
+
+                attach_tool_spec(
+                    step_tool,
+                    ToolSpec(
+                        name="step_tool",
+                        factory=lambda _c: step_tool,
+                        enabled=lambda current: current.id == active_run.id,
+                        requires_approval=False,
+                        effect=ToolEffect.READ,
+                        recovery=RecoveryPolicy.SAFE,
+                    ),
+                )
+                return [step_tool], {}
+
+            model = ScriptedChatModel(
+                seen_messages=[],
+                bound_tool_names=[],
+                responses=[
+                    AIMessage(content="", tool_calls=[{"id": "st-1", "name": "step_tool", "args": {}}]),
+                    AIMessage(content="已按两轮中途引导完成输出。"),
+                ],
+            )
+            completed = await execute_text_run(sessions, queued.id, model, ckpt_path, resolve_tools=resolve_tools, settings=settings)
+            assert completed.state == RunState.COMPLETED
+            assert len(model.seen_messages) == 2
+            assert any(
+                isinstance(m, HumanMessage) and "请优先核查安全条款" in str(m.content) and (m.additional_kwargs or {}).get("is_steering")
+                for m in model.seen_messages[0]
+            )
+            assert any(
+                isinstance(m, HumanMessage) and "补充输出预算建议" in str(m.content) and (m.additional_kwargs or {}).get("is_steering")
+                for m in model.seen_messages[1]
+            )
+            async with sessions() as db:
+                refreshed = await db.get(AgentRun, queued.id)
+                assert refreshed is not None
+                assert refreshed.pending_steering_messages == []
+        finally:
+            app.dependency_overrides.pop(get_db_session, None)
+            await engine.dispose()
+
+    asyncio.run(scenario())

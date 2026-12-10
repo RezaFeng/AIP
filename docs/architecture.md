@@ -6,16 +6,13 @@
 
 ## 核心业务概览
 
-管理员配置模型供应商和用户。登录用户可在 Agent Studio 配置自己的 Agent，也可通过 Playground 进入本人 Agent 的会话。工作区对话提供自动匹配、指定 Agent 和多方协作。需要重复执行固定分工时，用户可在 Workflow 目录手动编辑和发布串行步骤。
-
-Agent 会话通过 AG-UI 提交。工作区的自动匹配、指定 Agent 与多方协作统一通过派发接口创建轮次与 Run，Workflow 执行同样写入工作区轮次。独立 Worker 从数据库领取 Run，保存检查点、最终消息和可回放的公开事件。工作区主对话持久化领域事件并经单条多路复用 SSE 流同步所有活跃成员与汇总进展，刷新或断线后通过轻量快照与事件游标无缝恢复。
+管理员配置模型供应商和用户。登录用户可在 Agent Studio 配置自己的专职智能体（包括 `delegation_card` 委派名片与工作区权限模式 `shared`/`readonly`/`isolated`），也可直接在统一会话页面与平台默认主控或任意专职智能体展开多轮对话。需要多智能体并行探索或专业分工时，主控运行通过双模子代理委派工具（专职智能体 + 临时动态子代理）派发、等待（`all`/`any`/`none`）、追问续聊（复用子代理 `thread_id`）或取消子运行；独立 Worker 通过实时唤醒队列与数据库队列并行执行主/子 Run，并经多路复用 SSE 流同步所有活跃子代理过程、检查点与生成产物。
 
 | 业务环节 | 当前能力 |
 | --- | --- |
 | 身份与模型 | 用户、会话和资源授权；供应商名称唯一、凭据加密及冲突回滚；模型接入、能力探测、用量及估算成本记录。 |
-| Agent 与对话 | 严格创建者隔离的 Agent 管理、不可变全配置修订版本（`/revisions` 发布、差异对比与 O(1) 回滚）、依赖版本健康检查与升级（`/bindings`）、A2A 协作委派契约（`delegation_card`）、模型思考偏好与备选回退链、可空输出额度和运行快照；多会话隔离、多轮检查点续聊、会话内模型切换；长会话摘要、窗口预算和原文分页回读。 |
-| 工作区协作 | 同一线程可以切换对话模式。派发前复核可用成员，按轮持久化分工、成员 Run 和来源。后续成员可获得已授权的前序交付。汇总引用可定位到来源 Run。 |
-| Workflow | 草稿版本用于并发比较。发布版固定步骤顺序、Agent ID 与指令。执行创建工作区线程与顺序依赖，沿用 Run 的预算、授权、审批和交付机制。 |
+| Agent 与对话 | 严格创建者隔离的 Agent 管理、不可变全配置修订版本（`/revisions` 哈希去重发布、差异对比与依赖重验回滚）、依赖版本健康检查与升级（`/bindings`）、A2A 协作委派契约（`delegation_card`）、模型思考偏好与备选回退链、可空输出额度与无默认截断的执行上限；统一多会话隔离、多轮检查点续聊、会话内模型切换、长会话摘要与窗口预算。 |
+| 多智能体长程编排 | 双模委派工具箱（`delegate_to_agent` / `await_subagents` / `send_message_to_subagent` / `cancel_subagent` / `discover_agents` / `read_delivery`）；`shared`/`readonly`（工具装配硬裁剪）/`isolated`（按子代理 `thread_id` 隔离沙箱 `/workspace`、Jupyter 内核与 `/skills`）工作区隔离策略；基于咨询锁无死锁屏障唤醒与周期对账兜底；防死循环重复检测、运行中途人工引导注入（`/runs/{run_id}/steer`）及父终态级联清理子代理。 |
 | Skill | 标准 `SKILL.md` 不可变包仓库（单规范 ZIP 存储 + 内容寻址只读缓存，支持版本发布、O(1) 零 I/O 回滚与导出、删除配额回收）；严格三层渐进披露：L1 零文件 I/O 目录索引、L2 `load_skill` / `search_skills` 按需加载与抗遮蔽保护、L3 激活后独立只读目录 `/skills/<skill_name>/` 懒差量水合与 `run_skill_script` 断网执行。 |
 | Tool | 私有或公开的 Python/Bash 脚本及远端 MCP 工具。MCP 统一采用 Streamable HTTP（标准 `httpx.AsyncClient` + 官方 `streamable_http_client`，支持公网与企业内网端点）。Agent 通过 `mcp_connections` 直接绑定连接，Run 调用时复核授权并记录脱敏状态。 |
 | Tool 治理 | MCP 凭据轮换、清除与撤销；发现数量与大结果留存预算；跨进程调用与依赖准备名额；写操作单次审批及结果不明禁止重放；资源核对和存储预算。 |
@@ -36,8 +33,7 @@ Agent 会话通过 AG-UI 提交。工作区的自动匹配、指定 Agent 与多
 | `app/api/v1`、`app/schemas` | HTTP 路由、认证与授权、请求校验、公开响应和 SSE 协议。 |
 | `app/api/v1/ag_ui.py` | 对话提交、审批恢复、能力查询与会话公开历史的 HTTP 入口。 |
 | `app/api/v1/agents.py`、`app/api/v1/prompt_history.py`、`app/services/agents/`（`spec.py`、`access.py`、`revisions.py`、`service.py`、`prompt_history.py`） | 薄路由 + 5 文件深度封装智能体域（`AgentRevision` 仅限本域与 `app/models/` 访问）：`spec.py` 为零数据库纯规则叶子（不可变 `AgentSpec` 构建/哈希/差异比对、A2A 委派名片规范化与模板变量安全渲染）；`access.py` 统一严格创建者所有权与运行历史访问检查；`revisions.py` 负责不可变修订发布、O(1) 全配置回滚及 `/bindings` 依赖健康巡检与升级；`service.py` 承载智能体 CRUD 与删除级联取消运行；`prompt_history.py` 提供指令版本差异与并发双版本对比评测。 |
-| `app/api/v1/agent_sessions.py`、`app/services/sessions/`（`model_policy.py`、`lifecycle.py`、`branches.py`、`history.py`、`submission.py`） | 薄路由 + 五文件会话域：负责模型策略、会话 CRUD/指标、分支检查点预灌注（`seed_branch_checkpoint`）、公开历史与 AG-UI 提交建 Run。全部后端 13 域依赖方向、MCP 5 模块边界、单层扁平、空 `__init__.py`、零 `get_config()`、配置默认值一致性及 DAG 无环守卫以 [test_architecture_imports.py](../tests/test_architecture_imports.py) 为唯一真相源。 |
-| `app/api/v1/agent_sessions.py`、`app/api/v1/ag_ui.py`、`app/services/sessions/`（`service.py`、`execution.py`、`protocol.py`、`delegation.py`） | 统一对话（通用对话与绑定 Agent 对话）与双模式多智能体委派领域：`service.py` 负责会话 CRUD、分支与统计；`execution.py` 负责无锁预检与提交建 Run；`protocol.py` 负责 AG-UI 1.0 历史投影与 SSE 入口；`delegation.py` 负责成员名册、双模式 `delegate_to_agent`（专职 Agent + 临时动态子代理）、`read_delivery` 预算折叠回读与子代理唤醒/级联取消插件。 |
+| `app/api/v1/agent_sessions.py`、`app/api/v1/ag_ui.py`、`app/services/sessions/`（`service.py`、`execution.py`、`protocol.py`、`delegation.py`） | 统一对话与双模式多智能体长程委派领域：`service.py` 负责会话 CRUD、分支预灌注（`seed_branch_checkpoint`）与统计；`execution.py` 负责无锁预检与提交建 Run；`protocol.py` 负责 AG-UI 1.0 历史投影与 SSE 入口；`delegation.py` 负责成员名册、双模式 `delegate_to_agent`（`all`/`any`/`none`）与 `await_subagents` / `send_message_to_subagent` / `cancel_subagent` / `discover_agents` / `read_delivery`、硬工作区模式隔离及咨询锁屏障唤醒/对账/级联取消插件。后端 12 域依赖方向、单层扁平、空 `__init__.py`、零 `get_config()`、配置一致性与 DAG 无环守卫以 [test_architecture_imports.py](../tests/test_architecture_imports.py) 为唯一真相源。 |
 | `app/api/v1/runs.py`、`app/services/runs/`（`lifecycle.py`、`events.py`、`hooks.py`、`interrupts.py`、`queries.py`、`streaming/bus.py`、`streaming/ag_ui.py`、`streaming/sse.py`） | Run 持久化状态机与对外协议层（对 `tools`/`mcp`/`skills`/`artifacts`/`sessions` 零依赖）：`lifecycle.py` 与 `hooks.py` 负责状态跃迁、幂等键、租约、单轮熔断护栏与扩展点；`events.py` 负责运行事件落盘、双速写缓冲（`RunEventBuffer`）与事件内公开身份读取；`interrupts.py` 负责纯领域中断协调引擎与插件注册表（工具审批处理器、单轮动作 HMAC 绑定、拒绝防绕过与审批放行策略统一位于 `app/services/tools/approval.py`）；`queries.py` 基于 `AgentRun`/`AgentRunEvent` 聚合调用摘要、模型尝试、运行诊断与平台列表（会话累计指标位于 `app/services/sessions/service.py`）；`streaming/` 承载底层流通道、单次终态 AG-UI 投影与多路复用 Run SSE 流（`sse.py`）。 |
 | `app/services/providers/`（`dialects.py`、`auth.py`、`client_pool.py`、`resilience.py`、`availability.py`、`gateway.py`、`probe.py`、`catalog.py`） | 内网多模态推理网关与模型目录层：`dialects.py` 为零数据库纯引擎方言与错误归一模块；`auth.py`、`client_pool.py` 与 `resilience.py` 封装内网认证、连接池、三段超时与无锁熔断调度；`availability.py`、`gateway.py`、`probe.py` 与 `catalog.py` 提供模型可用性校验、Chat/Embedding/Rerank/OCR 统一网关调用与节点副本池故障转移、连接/能力探测及目录 CRUD 服务。 |
 | `app/cli/run_worker.py`、`app/services/worker/`（`dispatcher.py`、`reconciler.py`、`monitor.py`） | 独立 Worker 进程与后台调度层：`dispatcher.py` 通过数据库队列与 `SchedulingPolicy` 批量领取 Run 并注入租约看门狗；`reconciler.py` 负责过期租约补偿与清理；`monitor.py` 维护进程心跳、在线巡检与单连接 JOIN 租约监护（`watch_run`）。 |
@@ -60,7 +56,7 @@ Agent 会话通过 AG-UI 提交。工作区的自动匹配、指定 Agent 与多
 | --- | --- |
 | Agent、修订、会话 | Agent 严格归创建者所有，当前草稿配置保存在 `yp_agent_config`，每次发布冻结的不可变全配置快照保存在 `yp_agent_revision`（支持 `/revisions` 查看差异与 O(1) 回滚）。新会话继承 Agent 默认模型，之后独立保存当前模型；同一会话在模型切换与首轮失败后继续复用单一 `thread_id` 检查点磁带，切换供应商时由 `sanitize_messages_for_model` 清洗供应商私有块，创建分支会话时经 `seed_branch_checkpoint` 将父磁带预灌注到新线程。 |
 | Run、消息 | Agent 会话每次发送创建一个 Run 和一条用户消息。Run 保存提交时的配置快照、状态和预算，完成后追加助手消息。AG-UI 标准公开历史按协议消息 ID 提供正文，`messageDetails` 提供文件、模型和运行元数据。 |
-| 工作区线程、轮次、成员 Run | 一轮可以包含一个普通模型 Run、一个指定 Agent Run 或多个成员 Run。派发保存原始需求和路由信息，Worker 依据顺序依赖或并发配额领取任务。历史读取和结果交接按当前权限复核来源。 |
+| 主运行、子运行 | 每次发起对话创建一条主 Run；委派时在其下创建零个或多个 `parent_run_id` 关联的子 Run（共享 `/input` 附件、按 `workspace_mode` 共享/只读/独立隔离 `/workspace` 与 `/skills`，复用 `thread_id` 支持追问多轮对话），父 run 终态级联取消未结束子代理。 |
 | 事件、检查点 | Run 事件按 Run 内序号记录排队、运行、文本增量、工具和终态，供快照与 SSE 恢复；Checkpointer 保存模型内部状态。事件流不替代最终消息。 |
 | 上传附件 | 上传文件先写入 `yp_artifact` 和私有存储；提交 Run 时，用户消息通过 `yp_agent_message_attachment` 保存有序引用及是否进入模型上下文。前端从用户消息的 `attachments` 展示原文件。 |
 | 生成产物 | 模型调用工具后，文件以 `pending` 暂存并关联 Run；Run 完成时发布为 `ready`，写入 `artifact_published`。前端从对应助手消息的 `artifacts` 展示预览或下载入口，文件内容通过独立授权下载接口获取。`context_artifact_ids` 列出本轮提供的上传参考文件，`read_source_artifact_ids` 列出生成前工具成功读取的旧产物。 |

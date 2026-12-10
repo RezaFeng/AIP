@@ -11,6 +11,7 @@ from app.core.custom_exception import CustomException
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.tool import BuiltinCapability
 from app.models.agent import AgentConfig, AgentRevision
+from app.models.provider import ModelCatalog, ProviderConnection
 from app.schemas.agent import (
     AgentBindingsHealthOut,
     AgentBindingsUpgradeIn,
@@ -33,18 +34,22 @@ from app.services.auth.identity import audit
 from app.services.mcp.bindings import (
     agent_mcp_connection_output,
     replace_agent_mcp_connections,
+    validate_agent_mcp_connections,
 )
+from app.services.providers.availability import check_model_eligibility
 from app.services.skills.bindings import (
     batch_agent_skill_bindings,
     inspect_agent_skill_upgrades,
     replace_agent_skills,
     upgrade_agent_skill_bindings,
+    validate_pinned_agent_skills,
 )
 from app.services.tools.user_tools import (
     batch_agent_tool_bindings,
     inspect_agent_tool_upgrades,
     replace_agent_tools,
     upgrade_agent_tool_bindings,
+    validate_pinned_agent_tools,
 )
 
 
@@ -281,7 +286,7 @@ async def publish_agent_revision(
     *,
     is_admin: bool = False,
 ) -> dict[str, Any]:
-    """将当前草稿配置冻结发布为新的不可变修订版本，并推进 published_revision。"""
+    """将当前草稿配置冻结发布为新的不可变修订版本；若最新修订与当前规格完全一致，则直接推进 published_revision 避免重复版本。"""
     agent = await _require_editable_agent(db, agent_id, actor_id, is_admin=is_admin)
     skill_bindings, tool_bindings, mcp_connections = await _load_live_bindings(db, agent_id)
     spec = build_spec_from_agent(
@@ -290,7 +295,52 @@ async def publish_agent_revision(
         tool_bindings=tool_bindings,
         mcp_connections=mcp_connections,
     )
-    new_revision = agent.prompt_version + 1
+    spec_hash = compute_spec_hash(spec)
+    latest_rev = await db.scalar(
+        select(AgentRevision)
+        .where(AgentRevision.agent_id == agent_id)
+        .order_by(AgentRevision.revision.desc())
+        .limit(1)
+    )
+    if latest_rev is not None and latest_rev.spec_hash == spec_hash:
+        target_rev = latest_rev.revision
+        if agent.published_revision == target_rev:
+            if agent.version != body.expected_version:
+                raise CustomException(status_code=409, custom_code=10005, detail="智能体配置版本已变化")
+            return _serialize_agent_with_bindings(
+                agent,
+                skill_bindings=skill_bindings,
+                tool_bindings=tool_bindings,
+                mcp_connections=mcp_connections,
+            )
+        result = await db.execute(
+            update(AgentConfig)
+            .where(
+                AgentConfig.id == agent_id,
+                AgentConfig.is_deleted == 0,
+                AgentConfig.version == body.expected_version,
+            )
+            .values(
+                published_revision=target_rev,
+                version=AgentConfig.version + 1,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if result.rowcount != 1:
+            await db.rollback()
+            raise CustomException(status_code=409, custom_code=10005, detail="智能体配置版本已变化")
+        audit(db, "agent.revision_published", actor_id=actor_id, target_id=agent_id, subject=f"v{target_rev}")
+        await db.commit()
+        await db.refresh(agent)
+        invalidate_agent_access_cache(agent_id)
+        return _serialize_agent_with_bindings(
+            agent,
+            skill_bindings=skill_bindings,
+            tool_bindings=tool_bindings,
+            mcp_connections=mcp_connections,
+        )
+
+    new_revision = max(agent.prompt_version, latest_rev.revision if latest_rev is not None else 0) + 1
     result = await db.execute(
         update(AgentConfig)
         .where(
@@ -328,6 +378,28 @@ async def publish_agent_revision(
     )
 
 
+async def _validate_rollback_model(
+    db: AsyncSession,
+    model_id: int,
+    *,
+    max_output_tokens: int | None,
+    thinking_mode: str,
+    requires_tools: bool,
+    role_label: str,
+) -> None:
+    model = await db.get(ModelCatalog, model_id)
+    provider = await db.get(ProviderConnection, model.provider_id) if model is not None else None
+    issue = check_model_eligibility(
+        model,
+        provider,
+        max_output_tokens=max_output_tokens,
+        thinking_mode=thinking_mode,
+        requires_tools=requires_tools,
+    )
+    if issue is not None:
+        raise CustomException(status_code=409, custom_code=10005, detail=f"回滚依赖的{role_label}不可用：{issue[1]}")
+
+
 async def rollback_agent_revision(
     db: AsyncSession,
     agent_id: int,
@@ -337,7 +409,7 @@ async def rollback_agent_revision(
     *,
     is_admin: bool = False,
 ) -> dict[str, Any]:
-    """O(1) 全配置回滚：将目标修订版的完整 AgentSpec 与绑定快照原子恢复并生成新修订号。"""
+    """O(1) 全配置回滚：先校验历史快照依赖资源有效性，再原子恢复完整 AgentSpec 与绑定并生成新修订号。"""
     agent = await _require_editable_agent(db, agent_id, actor_id, is_admin=is_admin)
     target = await read_agent_revision(db, agent_id, target_revision)
     spec = dict(target.spec or {})
@@ -348,6 +420,10 @@ async def rollback_agent_revision(
     restored_prompt = str(spec.get("system_prompt") if "system_prompt" in spec else target.prompt_content)
     restored_temp = Decimal(str(spec.get("temperature", agent.temperature)))
     restored_thinking = str(spec.get("thinking_mode") or agent.thinking_mode or ModelThinkingMode.AUTO)
+    restored_max_output = spec.get("max_output_tokens")
+    restored_default_model_id = spec.get("default_model_id")
+    restored_summary_model_id = spec.get("summary_model_id")
+    restored_fallback_ids = [int(mid) for mid in (spec.get("fallback_model_ids") or ()) if isinstance(mid, int)]
     restored_caps = list(spec.get("builtin_capabilities") or agent.builtin_capabilities or [])
     if agent.is_system_default and BuiltinCapability.SUBAGENT_DELEGATION.value not in restored_caps:
         restored_caps.append(BuiltinCapability.SUBAGENT_DELEGATION.value)
@@ -374,6 +450,49 @@ async def rollback_agent_revision(
         if isinstance(item, dict) and "connection_id" in item
     ]
 
+    if not agent.is_system_default and restored_default_model_id is None:
+        raise CustomException(status_code=400, custom_code=10005, detail="目标修订版本缺少默认模型，无法回滚")
+    if restored_default_model_id is not None:
+        await _validate_rollback_model(
+            db,
+            int(restored_default_model_id),
+            max_output_tokens=restored_max_output,
+            thinking_mode=restored_thinking,
+            requires_tools=bool(restored_tools or restored_mcp),
+            role_label="默认模型",
+        )
+    if restored_summary_model_id is not None:
+        await _validate_rollback_model(
+            db,
+            int(restored_summary_model_id),
+            max_output_tokens=None,
+            thinking_mode=ModelThinkingMode.AUTO,
+            requires_tools=False,
+            role_label="摘要模型",
+        )
+    if restored_fallback_ids:
+        if len(restored_fallback_ids) != len(set(restored_fallback_ids)):
+            raise CustomException(status_code=400, custom_code=10005, detail="备选回退模型链存在重复模型")
+        for fb_id in restored_fallback_ids:
+            if restored_default_model_id is not None and fb_id == int(restored_default_model_id):
+                raise CustomException(status_code=400, custom_code=10005, detail="备选模型不能与默认模型相同")
+            await _validate_rollback_model(
+                db,
+                fb_id,
+                max_output_tokens=restored_max_output,
+                thinking_mode=restored_thinking,
+                requires_tools=False,
+                role_label=f"备选模型 #{fb_id}",
+            )
+    try:
+        await validate_pinned_agent_skills(db, restored_skills, actor_id)
+        await validate_pinned_agent_tools(db, restored_tools, actor_id)
+        restored_mcp = await validate_agent_mcp_connections(db, restored_mcp, actor_id)
+    except CustomException as exc:
+        if exc.status_code == 404:
+            raise CustomException(status_code=409, custom_code=10005, detail=f"回滚依赖资源已删除或已取消授权：{exc.detail}") from None
+        raise
+
     new_revision = agent.prompt_version + 1
     values: dict[str, Any] = {
         "name": restored_name,
@@ -384,11 +503,11 @@ async def rollback_agent_revision(
         "system_prompt": restored_prompt,
         "prompt_variables": list(spec.get("prompt_variables") or ()),
         "welcome_message": spec.get("welcome_message"),
-        "default_model_id": spec.get("default_model_id"),
-        "summary_model_id": spec.get("summary_model_id"),
-        "fallback_model_ids": list(spec.get("fallback_model_ids") or ()),
+        "default_model_id": restored_default_model_id,
+        "summary_model_id": restored_summary_model_id,
+        "fallback_model_ids": restored_fallback_ids,
         "temperature": restored_temp,
-        "max_output_tokens": spec.get("max_output_tokens"),
+        "max_output_tokens": restored_max_output,
         "thinking_mode": restored_thinking,
         "model_timeout_seconds": spec.get("model_timeout_seconds"),
         "tool_timeout_seconds": int(spec.get("tool_timeout_seconds") or agent.tool_timeout_seconds),

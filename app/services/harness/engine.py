@@ -49,6 +49,7 @@ from app.services.harness.context import (
     summarize_history,
 )
 from app.services.harness.graph import (
+    DoomLoopDetectedError,
     HarnessRuntimeAdapter,
     HarnessToolScheduler,
     ModelOutputLimitExceeded,
@@ -212,6 +213,7 @@ EXECUTION_EXCEPTION_POLICIES: tuple[_ExceptionPolicy, ...] = (
     _ExceptionPolicy(ModelCallBudgetExceeded, "model_call_budget_exceeded"),
     _ExceptionPolicy(ModelOutputLimitExceeded, RunModelFailureReason.OUTPUT_LIMIT, include_model_usage=True),
     _ExceptionPolicy(GraphRecursionError, RunRuntimeFailureReason.GRAPH_STEP_LIMIT),
+    _ExceptionPolicy(DoomLoopDetectedError, RunRuntimeFailureReason.DOOM_LOOP),
     _ExceptionPolicy(SummaryModelError, RunModelFailureReason.SUMMARY),
     _ExceptionPolicy(TokenBudgetExceeded, "token_budget_exceeded"),
     _ExceptionPolicy(TokenUsageUnavailableError, "token_usage_unavailable"),
@@ -821,6 +823,8 @@ async def reconcile_checkpoint(ctx: RunExecutionContext, runtime: HarnessRuntime
         "task_list": inherited_task_list,
         "steps_since_task_update": 0,
         "completion_guard_retries": 0,
+        "recent_tool_signatures": [],
+        "stall_strikes": 0,
     }
     return PreparedInvocation(invocation=invocation, previous_message_count=previous_message_count)
 

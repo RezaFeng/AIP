@@ -51,8 +51,9 @@ from app.services.artifacts.store import artifact_root, prune_artifacts
 from app.models.run import AgentRun
 from app.services.worker.dispatcher import DatabaseRunQueue, RunQueue, dispatch_next_run, dispatch_run
 from app.services.tools.registry import ToolResolver
-from app.services.runs.lifecycle import expire_interrupts, expire_queued_runs, recover_expired_runs
-from app.services.sessions.delegation import register_delegation_plugins, set_max_parallel_subagents
+from app.services.runs.lifecycle import drain_run_notifications, expire_interrupts, expire_queued_runs, recover_expired_runs
+from app.services.runs.streaming.bus import WorkerWakeupSubscription
+from app.services.sessions.delegation import reconcile_pending_delegations, register_delegation_plugins, set_max_parallel_subagents
 from app.services.sessions.service import register_session_plugins
 from app.services.worker.reconciler import reconcile_expired_runs
 from app.services.harness.graph import open_async_checkpointer
@@ -127,61 +128,76 @@ async def _dispatch_runs(
         AsyncSessionLocal,
         max_parallel_subagents=settings.run.max_parallel_subagents if settings is not None else 4,
     )
+    redis_enabled = settings.run.redis_enabled if settings is not None else False
     running: dict[asyncio.Task[AgentRun | None], str] = {}
     deferred_ids: set[str] = set()
     retry_at = 0.0
-    try:
-        while True:
-            if time.monotonic() >= retry_at:
-                deferred_ids.clear()
-                retry_at = time.monotonic() + idle_seconds
-            exclude_ids = deferred_ids.union(running.values())
-            slots = concurrency - len(running)
-            try:
-                candidates = (
-                    await queue.claim_batch(
-                        slots,
-                        include_approved=True,
-                        exclude_ids=exclude_ids,
-                    )
-                    if slots > 0
-                    else []
-                )
-                for run_id, state in candidates:
-                    task = asyncio.create_task(
-                        dispatch_run(
-                            AsyncSessionLocal,
-                            checkpoint_path,
-                            run_id,
-                            state,
-                            resolve_tools=resolve_tools,
-                            settings=settings,
-                        ),
-                    )
-                    running[task] = run_id
-                    exclude_ids.add(run_id)
-            except Exception as exc:
-                logger.error("运行队列扫描失败：{}", type(exc).__name__)
-
-            if not running:
-                await asyncio.sleep(idle_seconds)
-                continue
-            done, _ = await asyncio.wait(running, timeout=idle_seconds, return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                run_id = running.pop(task)
+    async with WorkerWakeupSubscription(redis_enabled=redis_enabled) as wakeup:
+        try:
+            while True:
+                if time.monotonic() >= retry_at:
+                    deferred_ids.clear()
+                    retry_at = time.monotonic() + idle_seconds
+                exclude_ids = deferred_ids.union(running.values())
+                slots = concurrency - len(running)
                 try:
-                    run = task.result()
-                except (Exception, asyncio.CancelledError) as exc:
-                    logger.error("运行 {} 调度失败：{}", run_id, type(exc).__name__)
-                    run = None
-                if run is None:
-                    deferred_ids.add(run_id)
-                else:
-                    logger.info("运行 {} 结束，状态 {}", run.id, run.state)
-    finally:
-        for task in running:
-            task.cancel()
-        await asyncio.gather(*running, return_exceptions=True)
+                    candidates = (
+                        await queue.claim_batch(
+                            slots,
+                            include_approved=True,
+                            exclude_ids=exclude_ids,
+                        )
+                        if slots > 0
+                        else []
+                    )
+                    for run_id, state in candidates:
+                        task = asyncio.create_task(
+                            dispatch_run(
+                                AsyncSessionLocal,
+                                checkpoint_path,
+                                run_id,
+                                state,
+                                resolve_tools=resolve_tools,
+                                settings=settings,
+                            ),
+                        )
+                        running[task] = run_id
+                        exclude_ids.add(run_id)
+                except Exception as exc:
+                    logger.error("运行队列扫描失败：{}", type(exc).__name__)
+
+                if not running:
+                    await wakeup.wait(timeout=idle_seconds)
+                    continue
+                wake_task = asyncio.create_task(wakeup.wait(timeout=idle_seconds))
+                wait_set: set[asyncio.Task] = set(running) | {wake_task}
+                try:
+                    done, _ = await asyncio.wait(wait_set, timeout=idle_seconds, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    if not wake_task.done():
+                        wake_task.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await wake_task
+                    elif not wake_task.cancelled():
+                        with suppress(Exception):
+                            wake_task.exception()
+                for task in done:
+                    if task is wake_task:
+                        continue
+                    run_id = running.pop(task)
+                    try:
+                        run = task.result()
+                    except (Exception, asyncio.CancelledError) as exc:
+                        logger.error("运行 {} 调度失败：{}", run_id, type(exc).__name__)
+                        run = None
+                    if run is None:
+                        deferred_ids.add(run_id)
+                    else:
+                        logger.info("运行 {} 结束，状态 {}", run.id, run.state)
+        finally:
+            for task in running:
+                task.cancel()
+            await asyncio.gather(*running, return_exceptions=True)
 
 
 async def run_worker(
@@ -229,17 +245,26 @@ async def run_worker(
                 await mcp_source.sweep()
                 set_max_parallel_subagents(app_settings.run.max_parallel_subagents)
                 prune_due = last_prune_at is None or time.monotonic() - last_prune_at >= HEARTBEAT_PRUNE_INTERVAL_SECONDS
+                pending_notifications: dict[str, bool] = {}
                 async with AsyncSessionLocal.begin() as db:
                     recovered = await recover_expired_runs(db)
                     expired = await expire_interrupts(db)
                     queue_expired = await expire_queued_runs(db)
+                    delegations_resolved = await reconcile_pending_delegations(db)
                     pruned = await prune_worker_heartbeats(db) if prune_due else 0
+                    pending_notifications = dict(db.info.pop("_pending_run_notifications", {}))
+                if pending_notifications:
+                    async with AsyncSessionLocal() as db:
+                        db.info["_pending_run_notifications"] = pending_notifications
+                        await drain_run_notifications(db, redis_enabled=app_settings.run.redis_enabled)
                 if prune_due:
                     last_prune_at = time.monotonic()
                 if recovered:
                     logger.warning("已回收 {} 个过期运行", recovered)
                 if reconciled:
                     logger.info("已从检查点补偿 {} 个已完成运行", reconciled)
+                if delegations_resolved:
+                    logger.info("已对账唤醒 {} 个等待中的委派主运行", delegations_resolved)
                 if expired:
                     logger.info("已关闭 {} 个到期审批", expired)
                 if queue_expired:

@@ -6,6 +6,7 @@ from decimal import Decimal
 from sqlalchemy import BigInteger, Boolean, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
+from app.core.enums.agent import AgentWorkspaceMode
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.run import InterruptKind, InterruptState
 from app.core.settings import RunRuntimeSettings
@@ -60,6 +61,20 @@ class AgentRun(CustomBaseModel):
         default=list,
         server_default="[]",
         comment="用户本轮显式 @ 指定的专职智能体 ID 列表",
+    )
+    workspace_mode: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=AgentWorkspaceMode.SHARED.value,
+        server_default=AgentWorkspaceMode.SHARED.value,
+        comment="子代理或运行工作区权限与隔离模式（shared/readonly/isolated）",
+    )
+    pending_steering_messages: Mapped[list[dict]] = mapped_column(
+        JSON,
+        nullable=False,
+        default=list,
+        server_default="[]",
+        comment="运行期间用户追加的待注入引导消息队列",
     )
     model_timeout_seconds: Mapped[int | None] = mapped_column(
         Integer().evaluates_none(),

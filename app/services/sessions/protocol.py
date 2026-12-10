@@ -479,6 +479,7 @@ async def submit_ag_ui_input(
         artifact_settings=artifact_settings,
         mcp_settings=mcp_settings,
         run_settings=run_settings,
+        redis_enabled=redis_enabled,
     )
     business_run_id = run.id
     response = await build_run_stream(

@@ -25,6 +25,8 @@ from app.schemas.run import (
     RunMessageOut,
     RunModelCallResponse,
     RunOut,
+    RunSteerIn,
+    RunSteerOut,
     WorkerStatusOut,
     WorkerStatusResponse,
 )
@@ -34,6 +36,7 @@ from app.services.runs.lifecycle import (
     RunConflictError,
     RunNotFoundError,
     drain_run_notifications,
+    enqueue_run_steering,
     get_event_seq,
     get_event_seqs,
     get_owned_interrupt,
@@ -43,7 +46,7 @@ from app.services.runs.lifecycle import (
 )
 from app.services.runs.queries import list_platform_runs, list_run_model_calls, load_run_calls, read_run_diagnostics
 from app.services.runs.streaming.ag_ui import load_projection, replay_live_deltas_into_projection
-from app.services.runs.streaming.bus import notify_run_event
+from app.services.runs.streaming.bus import notify_run_event, notify_worker_wakeup
 from app.services.runs.streaming.sse import build_run_stream, get_authorized_run
 from app.services.worker.monitor import inspect_worker_status
 
@@ -134,6 +137,39 @@ async def cancel_run(run_id: str, actor: Admin = Depends(get_current_admin), db:
     return api_response(data=_run_data(run, event_seq), datetime_format=False)
 
 
+@router.post("/{run_id}/steer", summary="向运行中任务追加中途引导消息")
+async def steer_run(
+    run_id: str,
+    body: RunSteerIn,
+    actor: Admin = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db_session),
+):
+    await get_authorized_run(db, run_id, actor.id)
+    try:
+        run, entry = await enqueue_run_steering(db, run_id, actor.id, body.content)
+        await db.commit()
+    except ValueError as exc:
+        await db.rollback()
+        raise CustomException(status_code=400, custom_code=10005, detail=str(exc)) from None
+    except RunConflictError as exc:
+        await db.rollback()
+        raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from None
+    redis_enabled = get_config().REDIS_ENABLED
+    event_seq = await get_event_seq(db, run.id)
+    await notify_run_event(run.id, event_seq, redis_enabled=redis_enabled)
+    await drain_run_notifications(db, redis_enabled=redis_enabled)
+    await notify_worker_wakeup(redis_enabled=redis_enabled)
+    payload = RunSteerOut(
+        id=entry["id"],
+        run_id=run.id,
+        content=entry["content"],
+        created_at=entry["created_at"],
+        pending_count=len(run.pending_steering_messages or ()),
+        state=run.state,
+    ).model_dump(mode="json")
+    return api_response(data=payload, datetime_format=False)
+
+
 @router.get("/{run_id}/messages", summary="查询文本运行消息")
 async def read_messages(run_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     await get_authorized_run(db, run_id, actor.id)
@@ -193,6 +229,7 @@ async def submit_interrupt(
     event_seq = await get_event_seq(db, run_id)
     await notify_run_event(run_id, event_seq, redis_enabled=config.REDIS_ENABLED)
     await drain_run_notifications(db, redis_enabled=config.REDIS_ENABLED)
+    await notify_worker_wakeup(redis_enabled=config.REDIS_ENABLED)
     return api_response(
         data=await interrupt_output(db, interrupt, actor.id, run_settings=config.to_run_runtime_settings()),
         datetime_format=False,

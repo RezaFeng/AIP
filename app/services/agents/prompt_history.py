@@ -14,13 +14,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.models.agent import AgentRevision, PromptEvaluation
+from app.models.auth import Admin
 from app.models.provider import ProviderConnection
 from app.models.run import AgentRun
 from app.schemas.agent import PromptCompareIn, PromptReviewIn
 from app.services.agents.revisions import read_agent_revision
 from app.services.agents.service import get_owned_agent, require_available_text_model
+from app.services.agents.spec import render_agent_prompt
 from app.services.providers.availability import list_eligible_text_models
-from app.services.providers.gateway import build_chat_model
+from app.services.providers.gateway import build_chat_model, load_model_endpoints
 
 _MAX_CONCURRENT_EVAL_CALLS = 4
 
@@ -264,10 +266,24 @@ async def run_prompt_evaluation(
     agent = await get_owned_agent(db, agent_id, actor_id, is_admin=is_admin)
     if body.base == body.candidate:
         raise CustomException(status_code=422, custom_code=10005, detail="请选择两个不同的版本")
+    actor = await db.get(Admin, actor_id)
+    actor_name = actor.username if actor is not None else None
     versions: list[tuple[int, str]] = []
     for number in (body.base, body.candidate):
         row = await read_version(db, agent_id, number)
-        versions.append((number, row.prompt_content))
+        rev_spec = row.spec if isinstance(row.spec, dict) else {}
+        enabled_vars = (
+            rev_spec.get("prompt_variables")
+            if "prompt_variables" in rev_spec
+            else (agent.prompt_variables or ())
+        )
+        rendered = render_agent_prompt(
+            row.prompt_content,
+            agent_name=str(rev_spec.get("name") or agent.name),
+            user_name=actor_name,
+            enabled_variables=enabled_vars or (),
+        )
+        versions.append((number, rendered))
 
     cap = min(agent.max_output_tokens or 512, 512)
     if agent.default_model_id is not None:
@@ -279,7 +295,17 @@ async def run_prompt_evaluation(
         model = await require_available_text_model(db, eligible[0][0].id, cap, agent.thinking_mode)
     provider = await db.get(ProviderConnection, model.provider_id)
     assert provider is not None
-    adapter = build_chat_model(model, provider, temperature=agent.temperature, max_output_tokens=cap, thinking_mode=agent.thinking_mode)
+    endpoints = await load_model_endpoints(db, model, provider)
+    if not endpoints:
+        raise CustomException(status_code=409, custom_code=10005, detail="当前模型暂无可用推理节点")
+    adapter = build_chat_model(
+        model,
+        provider,
+        endpoints=endpoints,
+        temperature=agent.temperature,
+        max_output_tokens=cap,
+        thinking_mode=agent.thinking_mode,
+    )
     timeout = min(agent.model_timeout_seconds or 30, provider.first_token_timeout_seconds, 30)
     report: dict[str, Any] = {
         "base": body.base,
