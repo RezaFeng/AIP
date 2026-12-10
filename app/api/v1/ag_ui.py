@@ -11,19 +11,18 @@ from app.models.auth import Admin
 from app.services.sessions.protocol import ag_ui_capabilities, load_ag_ui_thread_history, submit_ag_ui_input
 from app.services.sessions.service import get_visible_session
 
-router = APIRouter(prefix="/agents/{agent_id}/ag-ui", tags=["ag-ui"])
+router = APIRouter(prefix="/ag-ui", tags=["ag-ui"])
 
 
 @router.get("/capabilities", summary="读取 AG-UI 支持范围")
-async def capabilities(agent_id: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    data = await ag_ui_capabilities(db, agent_id, actor.id)
-    return JSONResponse(data)
+async def capabilities(_: Admin = Depends(get_current_admin)):
+    return JSONResponse(ag_ui_capabilities())
 
 
 @router.get("/threads/{session_id}", summary="读取标准入口所需的公开会话历史")
-async def thread_history(agent_id: int, session_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    session = await get_visible_session(db, agent_id, session_id, actor.id)
-    data = await load_ag_ui_thread_history(db, agent_id, session, actor.id, run_settings=get_config().to_run_runtime_settings())
+async def thread_history(session_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
+    session = await get_visible_session(db, session_id, actor.id)
+    data = await load_ag_ui_thread_history(db, session, actor.id, run_settings=get_config().to_run_runtime_settings())
     response = api_response(data=data)
     response.headers["Cache-Control"] = "no-store"
     return response
@@ -31,7 +30,6 @@ async def thread_history(agent_id: int, session_id: str, actor: Admin = Depends(
 
 @router.post("", summary="以 AG-UI RunAgentInput 提交或恢复运行并订阅 SSE")
 async def run_agent(
-    agent_id: int,
     body: RunAgentInput,
     request: Request,
     actor: Admin = Depends(get_current_admin),
@@ -39,7 +37,6 @@ async def run_agent(
 ):
     config = get_config()
     return await submit_ag_ui_input(
-        agent_id,
         body,
         request,
         actor,

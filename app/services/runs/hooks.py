@@ -29,10 +29,26 @@ class RunAccessGuard(Protocol):
     async def __call__(self, db: AsyncSession, run: AgentRun, actor_id: int) -> bool: ...
 
 
+class RunContextUnavailableError(Exception):
+    """运行上下文准备或访问校验失败的受控异常。"""
+
+    def __init__(self, message: str, *, failure_code: str = "delegation_unavailable") -> None:
+        super().__init__(message)
+        self.failure_code = failure_code
+
+
+@dataclass(frozen=True, slots=True)
+class ContextDocumentItem:
+    source: str
+    content: str
+    title: str | None = None
+    metadata: dict[str, object] | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class RunContextContribution:
     header: str
-    documents: tuple[dict, ...]
+    documents: tuple[ContextDocumentItem, ...]
     guidance: str | None = None
 
 
@@ -60,7 +76,6 @@ class CheckpointPointerStore(Protocol):
         *,
         session_id: str | None,
         agent_id: int | None,
-        orchestration_thread_id: str | None,
     ) -> bool | None: ...
 
 
@@ -113,20 +128,12 @@ def register_interrupt_persisted_listener(name: str, listener: InterruptPersiste
     _INTERRUPT_PERSISTED_LISTENERS[name] = listener
 
 
-def unregister_interrupt_persisted_listener(name: str) -> None:
-    _INTERRUPT_PERSISTED_LISTENERS.pop(name, None)
-
-
 def iter_interrupt_persisted_listeners() -> tuple[InterruptPersistedListener, ...]:
     return tuple(_INTERRUPT_PERSISTED_LISTENERS.values())
 
 
 def register_run_access_guard(name: str, guard: RunAccessGuard) -> None:
     _RUN_ACCESS_GUARDS[name] = guard
-
-
-def unregister_run_access_guard(name: str) -> None:
-    _RUN_ACCESS_GUARDS.pop(name, None)
 
 
 def iter_run_access_guards() -> tuple[RunAccessGuard, ...]:
@@ -137,20 +144,12 @@ def register_run_context_provider(name: str, provider: RunContextProvider) -> No
     _RUN_CONTEXT_PROVIDERS[name] = provider
 
 
-def unregister_run_context_provider(name: str) -> None:
-    _RUN_CONTEXT_PROVIDERS.pop(name, None)
-
-
 def iter_run_context_providers() -> tuple[RunContextProvider, ...]:
     return tuple(_RUN_CONTEXT_PROVIDERS.values())
 
 
 def register_checkpoint_pointer_store(name: str, store: CheckpointPointerStore) -> None:
     _CHECKPOINT_POINTER_STORES[name] = store
-
-
-def unregister_checkpoint_pointer_store(name: str) -> None:
-    _CHECKPOINT_POINTER_STORES.pop(name, None)
 
 
 async def read_committed_checkpoint(db: AsyncSession, run: AgentRun) -> str | None:
@@ -173,7 +172,6 @@ async def validate_checkpoint_thread_owner(
     *,
     session_id: str | None,
     agent_id: int | None,
-    orchestration_thread_id: str | None,
 ) -> bool | None:
     """校验 thread_id 归属；返回 True 表示已由某业务域确认合法，False 表示明确拒绝，None 表示未命中任何域记录。"""
     for store in tuple(_CHECKPOINT_POINTER_STORES.values()):
@@ -183,7 +181,6 @@ async def validate_checkpoint_thread_owner(
             thread_id,
             session_id=session_id,
             agent_id=agent_id,
-            orchestration_thread_id=orchestration_thread_id,
         )
         if verdict is not None:
             return verdict

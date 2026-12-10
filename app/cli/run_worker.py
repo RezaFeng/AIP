@@ -51,9 +51,8 @@ from app.services.artifacts.store import artifact_root, prune_artifacts
 from app.models.run import AgentRun
 from app.services.worker.dispatcher import DatabaseRunQueue, RunQueue, dispatch_next_run, dispatch_run
 from app.services.tools.registry import ToolResolver
-from app.services.orchestration.hub import prune_deleted_threads
-from app.services.orchestration.runtime import register_orchestration_plugins, set_max_parallel_subagents
 from app.services.runs.lifecycle import expire_interrupts, expire_queued_runs, recover_expired_runs
+from app.services.sessions.delegation import register_delegation_plugins, set_max_parallel_subagents
 from app.services.sessions.service import register_session_plugins
 from app.services.worker.reconciler import reconcile_expired_runs
 from app.services.harness.graph import open_async_checkpointer
@@ -72,7 +71,7 @@ from app.services.tools.approval import register_tool_approval_interrupt_handler
 
 register_builtin_tool_sources()
 register_session_plugins()
-register_orchestration_plugins()
+register_delegation_plugins()
 register_skill_tool_sources()
 register_mcp_tool_source()
 register_ag_ui_delivery_hook()
@@ -123,7 +122,10 @@ async def _dispatch_runs(
     run_queue: RunQueue | None = None,
     settings: AppSettings | None = None,
 ) -> None:
-    queue = run_queue or DatabaseRunQueue(AsyncSessionLocal)
+    queue = run_queue or DatabaseRunQueue(
+        AsyncSessionLocal,
+        max_parallel_subagents=settings.run.max_parallel_subagents if settings is not None else 4,
+    )
     running: dict[asyncio.Task[AgentRun | None], str] = {}
     deferred_ids: set[str] = set()
     retry_at = 0.0
@@ -224,9 +226,7 @@ async def run_worker(
             try:
                 reconciled = await reconcile_expired_runs(AsyncSessionLocal, checkpoint_path, settings=app_settings.run)
                 await mcp_source.sweep()
-                set_max_parallel_subagents(app_settings.orchestration.max_parallel_subagents)
-                if once:
-                    await prune_deleted_threads(AsyncSessionLocal, settings=app_settings.orchestration, app_settings=app_settings)
+                set_max_parallel_subagents(app_settings.run.max_parallel_subagents)
                 prune_due = last_prune_at is None or time.monotonic() - last_prune_at >= HEARTBEAT_PRUNE_INTERVAL_SECONDS
                 async with AsyncSessionLocal.begin() as db:
                     recovered = await recover_expired_runs(db)
@@ -253,12 +253,6 @@ async def run_worker(
                             logger.info("已清理 {} 个到期文件及 {} 个孤儿文件", expired_files, orphan_files)
                     except Exception as exc:
                         logger.error("文件清理失败：{}", type(exc).__name__)
-                    try:
-                        purged_orch = await prune_deleted_threads(AsyncSessionLocal, settings=app_settings.orchestration, app_settings=app_settings)
-                        if purged_orch["threads"]:
-                            logger.info("已清理 {} 条过期编排对话记录", purged_orch["threads"])
-                    except Exception as exc:
-                        logger.error("编排对话清理失败：{}", type(exc).__name__)
                 if once:
                     run = await dispatch_next_run(
                         AsyncSessionLocal,

@@ -80,6 +80,7 @@ from app.services.runs.events import (
     persist_run_task_list,
 )
 from app.services.runs.hooks import (
+    RunContextUnavailableError,
     iter_run_access_guards,
     iter_run_context_providers,
     read_committed_checkpoint,
@@ -95,6 +96,7 @@ from app.services.runs.lifecycle import (
     acknowledge_cancel,
     claim_run,
     complete_run,
+    drain_run_notifications,
     fail_run,
     request_cancel,
     resume_interrupted_run,
@@ -156,10 +158,6 @@ class RunExecutionContext:
     @property
     def thread_id(self) -> str:
         return self.context.thread_id
-
-    @property
-    def orchestration_thread_id(self) -> str | None:
-        return self.context.orchestration_thread_id
 
     @property
     def tool_specs(self) -> Mapping[str, ToolSpec]:
@@ -296,6 +294,7 @@ async def finish_interrupted(
 ) -> AgentRun:
     settled: AgentRun | None = None
     transitioned = False
+    pending_notifications: dict[str, bool] = {}
     for _ in range(3):
         interrupted_result: AgentRun | None = None
         async with sessions.begin() as db:
@@ -324,6 +323,7 @@ async def finish_interrupted(
                 else:
                     settled = run
                     break
+                pending_notifications = dict(db.info.pop("_pending_run_notifications", {}))
             except RunConflictError:
                 continue
         if interrupted_result is not None:
@@ -337,6 +337,10 @@ async def finish_interrupted(
                 raise RunConflictError("运行已不存在")
     if transitioned:
         await notify_run_event(run_id, terminal=True, redis_enabled=redis_enabled)
+        if pending_notifications:
+            async with sessions() as db:
+                db.info["_pending_run_notifications"] = pending_notifications
+                await drain_run_notifications(db, redis_enabled=redis_enabled)
     return settled
 
 
@@ -361,72 +365,75 @@ async def prepare_run_context(
     if resume and resolve_tools is None:
         raise ValueError("恢复审批运行必须重新解析可用工具")
     claimed = False
+    pending_notifications: dict[str, bool] = {}
     try:
         async with sessions.begin() as db:
-            run = await (resume_interrupted_run if resume else claim_run)(db, run_id, lease_seconds=lease_seconds)
-            claimed = True
-            lease_token = run.lease_token
-            thread_id = run.thread_id
-            catalog_model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
-            input_text = await db.scalar(
-                select(AgentRunMessage.content).where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.USER)
-            )
-            if not input_text:
-                return await fail_run(db, run_id, lease_token, "runtime_error")
-            if run.agent_id is not None:
-                agent = await db.get(AgentConfig, run.agent_id)
-                if agent is None or agent.is_deleted != 0 or not agent.enabled or not await can_access_run_agent(db, run.agent_id, run.owner_id):
-                    return await fail_run(db, run_id, lease_token, "agent_access_revoked")
-            orchestration_thread_id = run.orchestration_thread_id
-            image_blocks: list[dict] = []
             try:
-                attachment_text = await load_model_attachment_context(db, run_id, run.owner_id, settings=active_settings.artifact)
-                if not resume:
-                    image_blocks = await load_model_image_context(db, run_id, run.owner_id, settings=active_settings.artifact)
-            except AttachmentContextUnavailable:
-                return await fail_run(db, run_id, lease_token, "attachment_unavailable")
-            if image_blocks and (catalog_model is None or ModelCapability.VISION not in (catalog_model.verified_capabilities or [])):
-                return await fail_run(db, run_id, lease_token, "attachment_unavailable")
-            context_contributions = []
-            try:
-                for guard in iter_run_access_guards():
-                    if not await guard(db, run, run.owner_id):
-                        return await fail_run(db, run_id, lease_token, RunRuntimeFailureReason.ORCHESTRATION_HANDOFF_UNAVAILABLE)
-                for provider in iter_run_context_providers():
-                    context_contributions.extend(
-                        await provider(db, run, catalog_model=catalog_model, resume=resume)
-                    )
-            except ValueError:
-                return await fail_run(db, run_id, lease_token, RunRuntimeFailureReason.ORCHESTRATION_HANDOFF_UNAVAILABLE)
-            if resolve_model is not None:
-                try:
-                    model = await resolve_model(db, run)
-                except Exception:
-                    return await fail_run(db, run_id, lease_token, RunModelFailureReason.UPSTREAM)
-            toolset = await resolve_run_toolset(
-                db,
-                sessions,
-                run,
-                lease_token,
-                resolve_tools,
-                resume=resume,
-                settings=active_settings,
-            )
-            if isinstance(toolset, str):
-                return await fail_run(db, run_id, lease_token, toolset)
-            interrupt: RunInterrupt | None = None
-            if resume:
-                interrupt = await db.scalar(
-                    select(RunInterrupt).where(RunInterrupt.run_id == run_id, RunInterrupt.checkpoint_id == run.checkpoint_id)
+                run = await (resume_interrupted_run if resume else claim_run)(db, run_id, lease_seconds=lease_seconds)
+                claimed = True
+                lease_token = run.lease_token
+                thread_id = run.thread_id
+                catalog_model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
+                input_text = await db.scalar(
+                    select(AgentRunMessage.content).where(AgentRunMessage.run_id == run_id, AgentRunMessage.role == MessageRole.USER)
                 )
-                if interrupt is None:
-                    return await fail_run(db, run_id, lease_token, "checkpoint_mismatch")
-            original_calls = (
-                {str(action.get("call_id")) for action in (interrupt.payload or {}).get("actions", []) if action.get("call_id")}
-                if interrupt is not None
-                else set()
-            )
-            session_allowed_names = frozenset(await allowed_session_tools(db, run, run_settings=active_settings.run))
+                if not input_text:
+                    return await fail_run(db, run_id, lease_token, "runtime_error")
+                if run.agent_id is not None:
+                    agent = await db.get(AgentConfig, run.agent_id)
+                    if agent is None or agent.is_deleted != 0 or not agent.enabled or not await can_access_run_agent(db, run.agent_id, run.owner_id):
+                        return await fail_run(db, run_id, lease_token, "agent_access_revoked")
+                image_blocks: list[dict] = []
+                try:
+                    attachment_text = await load_model_attachment_context(db, run_id, run.owner_id, settings=active_settings.artifact)
+                    if not resume:
+                        image_blocks = await load_model_image_context(db, run_id, run.owner_id, settings=active_settings.artifact)
+                except AttachmentContextUnavailable:
+                    return await fail_run(db, run_id, lease_token, "attachment_unavailable")
+                if image_blocks and (catalog_model is None or ModelCapability.VISION not in (catalog_model.verified_capabilities or [])):
+                    return await fail_run(db, run_id, lease_token, "attachment_unavailable")
+                context_contributions = []
+                try:
+                    for guard in iter_run_access_guards():
+                        if not await guard(db, run, run.owner_id):
+                            return await fail_run(db, run_id, lease_token, RunRuntimeFailureReason.DELEGATION_UNAVAILABLE)
+                    for provider in iter_run_context_providers():
+                        context_contributions.extend(
+                            await provider(db, run, catalog_model=catalog_model, resume=resume)
+                        )
+                except RunContextUnavailableError as exc:
+                    return await fail_run(db, run_id, lease_token, exc.failure_code)
+                if resolve_model is not None:
+                    try:
+                        model = await resolve_model(db, run)
+                    except Exception:
+                        return await fail_run(db, run_id, lease_token, RunModelFailureReason.UPSTREAM)
+                toolset = await resolve_run_toolset(
+                    db,
+                    sessions,
+                    run,
+                    lease_token,
+                    resolve_tools,
+                    resume=resume,
+                    settings=active_settings,
+                )
+                if isinstance(toolset, str):
+                    return await fail_run(db, run_id, lease_token, toolset)
+                interrupt: RunInterrupt | None = None
+                if resume:
+                    interrupt = await db.scalar(
+                        select(RunInterrupt).where(RunInterrupt.run_id == run_id, RunInterrupt.checkpoint_id == run.checkpoint_id)
+                    )
+                    if interrupt is None:
+                        return await fail_run(db, run_id, lease_token, "checkpoint_mismatch")
+                original_calls = (
+                    {str(action.get("call_id")) for action in (interrupt.payload or {}).get("actions", []) if action.get("call_id")}
+                    if interrupt is not None
+                    else set()
+                )
+                session_allowed_names = frozenset(await allowed_session_tools(db, run, run_settings=active_settings.run))
+            finally:
+                pending_notifications = dict(db.info.pop("_pending_run_notifications", {}))
     except RunConflictError:
         raise
     except Exception:
@@ -436,6 +443,10 @@ async def prepare_run_context(
     finally:
         if claimed:
             await notify_run_event(run_id, redis_enabled=active_settings.run.redis_enabled)
+        if pending_notifications:
+            async with sessions() as db:
+                db.info["_pending_run_notifications"] = pending_notifications
+                await drain_run_notifications(db, redis_enabled=active_settings.run.redis_enabled)
 
     if catalog_model is not None and catalog_model.availability_failure:
         return await finish_interrupted(
@@ -449,7 +460,15 @@ async def prepare_run_context(
     context_messages: list[BaseMessage] = []
     if not resume:
         for contribution in context_contributions:
-            docs = [UntrustedDocument(**doc) for doc in contribution.documents]
+            docs = [
+                UntrustedDocument(
+                    source_type=doc.source,
+                    content=doc.content,
+                    title=doc.title,
+                    metadata=doc.metadata,
+                )
+                for doc in contribution.documents
+            ]
             if docs:
                 contrib_msg = build_untrusted_context_message(
                     docs,
@@ -516,7 +535,6 @@ async def prepare_run_context(
         thread_id=thread_id,
         session_id=run.session_id,
         agent_id=run.agent_id,
-        orchestration_thread_id=orchestration_thread_id,
         provider_id=catalog_model.provider_id if catalog_model is not None else None,
         budgets=RunBudgets(
             tool_timeout_seconds=run.tool_timeout_seconds,
@@ -971,6 +989,7 @@ async def run_loop(
     new_messages = messages[prepared.previous_message_count :]
     if snapshot.next:
         kind, graph_interrupt_id, raw_payload = extract_graph_interrupt(snapshot, secret_key=ctx.settings.run.secret_key)
+        pending_notifications: dict[str, bool] = {}
         async with ctx.sessions.begin() as db:
             await persist_interrupt(
                 db,
@@ -984,7 +1003,12 @@ async def run_loop(
             )
             record_runtime_call(db, ctx.run, ctx.catalog_model, ctx.started, failure=None, messages=new_messages)
             paused_run = await db.get(AgentRun, ctx.run_id)
+            pending_notifications = dict(db.info.pop("_pending_run_notifications", {}))
         await notify_run_event(ctx.run_id, redis_enabled=ctx.settings.run.redis_enabled)
+        if pending_notifications:
+            async with ctx.sessions() as db:
+                db.info["_pending_run_notifications"] = pending_notifications
+                await drain_run_notifications(db, redis_enabled=ctx.settings.run.redis_enabled)
         return paused_run
     return LoopOutcome(checkpoint_id=checkpoint_id, messages=messages, new_messages=new_messages)
 
@@ -1002,6 +1026,7 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
             redis_enabled=ctx.settings.run.redis_enabled,
         )
     final_result: AgentRun | None = None
+    pending_notifications: dict[str, bool] = {}
     async with ctx.sessions.begin() as db:
         user = await db.get(Admin, ctx.run.owner_id)
         if user is None or user.status != 1 or user.is_deleted != 0:
@@ -1028,7 +1053,12 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
                 artifact_settings=ctx.settings.artifact,
             )
             record_runtime_call(db, ctx.run, ctx.catalog_model, ctx.started, failure=None, messages=outcome.new_messages)
+        pending_notifications = dict(db.info.pop("_pending_run_notifications", {}))
     await notify_run_event(ctx.run_id, terminal=True, redis_enabled=ctx.settings.run.redis_enabled)
+    if pending_notifications:
+        async with ctx.sessions() as db:
+            db.info["_pending_run_notifications"] = pending_notifications
+            await drain_run_notifications(db, redis_enabled=ctx.settings.run.redis_enabled)
     assert final_result is not None
     return final_result
 

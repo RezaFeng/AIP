@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -36,6 +37,10 @@ class RunOut(BaseModel):
     model_id: int | None = Field(description="使用的模型 ID", examples=[1])
     agent_id: int | None = Field(description="关联的智能体 ID", examples=[1])
     session_id: str | None = Field(description="关联的会话 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    parent_run_id: str | None = Field(default=None, description="发起委派的父运行 ID", examples=[None])
+    display_name: str | None = Field(default=None, description="运行时展示名称（如子代理角色或任务名）", examples=[None])
+    run_kind: Literal["main", "subagent"] = Field(default="main", description="运行角色：main 主运行或 subagent 委派子代理", examples=["main"])
+    interrupt_kind: InterruptKind | None = Field(default=None, description="当前挂起的中断类型；非中断态为空", examples=[None])
     agent_config_version: int | None = Field(description="提交时的智能体配置版本", examples=[1])
     prompt_version: int | None = Field(default=None, description="提交时系统指令版本，旧运行仅有历史快照", examples=[1, None])
     agent_thinking_mode: ModelThinkingMode = Field(description="提交时模型思考模式快照", examples=["auto"])
@@ -61,10 +66,30 @@ class RunOut(BaseModel):
     update_time: datetime = Field(description="更新时间", examples=["2026-10-22T22:00:00"])
 
     @classmethod
-    def from_run(cls, run: object, event_seq: int) -> "RunOut":
-        payload = {field: getattr(run, field) for field in cls.model_fields if field != "event_seq"}
+    def from_run(cls, run: object, event_seq: int, *, interrupt_kind: InterruptKind | str | None = None) -> "RunOut":
+        derived = {"event_seq", "run_kind", "interrupt_kind"}
+        payload = {field: getattr(run, field) for field in cls.model_fields if field not in derived}
         payload["event_seq"] = event_seq
+        payload["run_kind"] = "subagent" if getattr(run, "parent_run_id", None) else "main"
+        payload["interrupt_kind"] = interrupt_kind
         return cls.model_validate(payload)
+
+
+class RunInterruptActionIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action_id: str = Field(min_length=1, max_length=128, description="待审批动作 ID", examples=["act-1"])
+    decision: Literal["approve", "reject", "stop"] = Field(description="审批决定", examples=["approve"])
+
+
+class RunInterruptResolveIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    interrupt_id: str = Field(min_length=1, max_length=128, description="待处理中断 ID", examples=["int-1"])
+    decision: Literal["approve", "reject", "reject_continue", "stop", "resolve", "answer"] = Field(description="中断处置决定", examples=["approve"])
+    decisions: list[RunInterruptActionIn] | None = Field(default=None, description="逐项审批决定列表", examples=[None])
+    answer: dict | None = Field(default=None, description="ask_user 结构化答复", examples=[None])
+    scope: SessionApprovalScope = Field(default=SessionApprovalScope.ONCE, description="会话放行范围", examples=["once"])
 
 
 class RunCallOut(BaseModel):

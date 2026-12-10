@@ -79,24 +79,6 @@ def make_stream_ticket(admin: Admin, session_id: str, run_id: str) -> str:
     )
 
 
-def make_orchestration_stream_ticket(admin: Admin, session_id: str, thread_id: str) -> str:
-    now = datetime.now(timezone.utc)
-    return jwt.encode(
-        {
-            "sub": str(admin.id),
-            "sid": session_id,
-            "ver": admin.token_version,
-            "type": "orchestration_stream",
-            "tid": thread_id,
-            "iat": now,
-            "exp": now + timedelta(seconds=STREAM_TICKET_SECONDS),
-            "jti": str(uuid4()),
-        },
-        get_config().SECRET_KEY,
-        algorithm="HS256",
-    )
-
-
 def unauthorized() -> CustomException:
     return CustomException(status_code=401, custom_code=401, detail="未授权或令牌已失效")
 
@@ -189,17 +171,6 @@ async def get_stream_admin(
     if credentials is not None:
         return await get_current_admin(request, credentials, db)
     return await _verified_stream_cookie(request, db, expected_type="stream", claim_key="rid", expected_value=run_id)
-
-
-async def get_orchestration_stream_admin(
-    request: Request,
-    thread_id: str,
-    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
-    db: AsyncSession = Depends(get_db_session),
-) -> Admin:
-    if credentials is not None:
-        return await get_current_admin(request, credentials, db)
-    return await _verified_stream_cookie(request, db, expected_type="orchestration_stream", claim_key="tid", expected_value=thread_id)
 
 
 async def require_admin(admin: Admin = Depends(get_current_admin)) -> Admin:

@@ -196,22 +196,14 @@ class DelegationInterruptHandler:
         *,
         secret_key: str,
     ) -> dict:
-        thread_id = raw_payload.get("thread_id")
-        turn = raw_payload.get("turn")
         child_run_ids = raw_payload.get("child_run_ids")
         if (
-            not isinstance(thread_id, str)
-            or not thread_id
-            or type(turn) is not int
-            or turn < 1
-            or not isinstance(child_run_ids, list)
+            not isinstance(child_run_ids, list)
             or not child_run_ids
             or any(not isinstance(item, str) or not item for item in child_run_ids)
         ):
             raise ValueError("无效的委派中断载荷")
         return {
-            "thread_id": thread_id,
-            "turn": turn,
             "child_run_ids": list(dict.fromkeys(child_run_ids)),
         }
 
@@ -221,8 +213,6 @@ class DelegationInterruptHandler:
             "kind": InterruptKind.DELEGATION.value,
             "interrupt_id": interrupt_id,
             "expires_at": expires_at,
-            "thread_id": payload.get("thread_id"),
-            "turn": payload.get("turn"),
             "child_run_ids": payload.get("child_run_ids") or [],
         }
 
@@ -271,13 +261,13 @@ class DelegationInterruptHandler:
             return False
         resolution = interrupt.resolution or {}
         saved = interrupt.payload or {}
+        raw_ids = raw_payload.get("child_run_ids")
+        normalized_ids = list(dict.fromkeys(raw_ids)) if isinstance(raw_ids, list) else []
         return (
             checkpoint_id == run.checkpoint_id
             and interrupt.state == InterruptState.RESOLVED
             and isinstance(resolution.get("results"), list)
-            and raw_payload.get("thread_id") == saved.get("thread_id")
-            and raw_payload.get("turn") == saved.get("turn")
-            and raw_payload.get("child_run_ids") == saved.get("child_run_ids")
+            and normalized_ids == saved.get("child_run_ids")
         )
 
     async def before_resume(

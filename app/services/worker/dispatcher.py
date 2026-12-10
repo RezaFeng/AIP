@@ -3,7 +3,6 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from pathlib import Path
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from sqlalchemy.orm import aliased
 from sqlalchemy.sql import ColumnElement
 from typing import Protocol
 
@@ -70,9 +69,11 @@ class DatabaseRunQueue:
         sessions: async_sessionmaker[AsyncSession],
         *,
         policies: Sequence[SchedulingPolicy] | None = None,
+        max_parallel_subagents: int = 4,
     ) -> None:
         self._sessions = sessions
         self._policies = tuple(policies) if policies is not None else None
+        self._max_parallel_subagents = max(1, int(max_parallel_subagents))
 
     def _blocked_predicates(self) -> tuple[ColumnElement[bool], ...]:
         if self._policies is not None:
@@ -94,7 +95,7 @@ class DatabaseRunQueue:
         exclude_ids: Collection[str],
         blocked_predicates: tuple[ColumnElement[bool], ...],
     ):
-        statement = select(AgentRun.id, AgentRun.state, AgentRun.create_time).where(
+        statement = select(AgentRun.id, AgentRun.state, AgentRun.create_time, AgentRun.parent_run_id).where(
             state_predicate,
             *(~predicate for predicate in blocked_predicates),
         )
@@ -115,20 +116,9 @@ class DatabaseRunQueue:
         if limit <= 0:
             return []
         blocked_predicates = self._blocked_predicates()
-        predecessor = aliased(AgentRun)
-        predecessor_completed = (
-            select(predecessor.id)
-            .where(
-                predecessor.id == AgentRun.predecessor_run_id,
-                predecessor.owner_id == AgentRun.owner_id,
-                predecessor.state == RunState.COMPLETED,
-            )
-            .exists()
-        )
         queued_predicate = and_(
             AgentRun.state == RunState.QUEUED,
             or_(AgentRun.queue_expires_at.is_(None), AgentRun.queue_expires_at > shanghai_now(naive=True)),
-            or_(AgentRun.predecessor_run_id.is_(None), predecessor_completed),
         )
         async with self._sessions() as db:
             queued_rows = (
@@ -166,7 +156,19 @@ class DatabaseRunQueue:
                     )
                 ).all()
         merged = sorted([*queued_rows, *approved_rows], key=lambda row: (row.create_time, row.id))
-        return [(row.id, RunState(row.state)) for row in merged[:limit]]
+        max_per_parent = self._max_parallel_subagents
+        per_parent_counts: dict[str, int] = {}
+        selected: list[tuple[str, RunState]] = []
+        for row in merged:
+            if row.parent_run_id is not None and row.state == RunState.QUEUED:
+                seen = per_parent_counts.get(row.parent_run_id, 0)
+                if seen >= max_per_parent:
+                    continue
+                per_parent_counts[row.parent_run_id] = seen + 1
+            selected.append((row.id, RunState(row.state)))
+            if len(selected) >= limit:
+                break
+        return selected
 
 
 async def find_next_run(
@@ -174,8 +176,9 @@ async def find_next_run(
     *,
     include_approved: bool,
     exclude_ids: Collection[str] = (),
+    max_parallel_subagents: int = 4,
 ) -> tuple[str, RunState] | None:
-    batch = await DatabaseRunQueue(sessions).claim_batch(
+    batch = await DatabaseRunQueue(sessions, max_parallel_subagents=max_parallel_subagents).claim_batch(
         1,
         include_approved=include_approved,
         exclude_ids=exclude_ids,
@@ -226,7 +229,12 @@ async def dispatch_next_run(
     poll_seconds: float = 5,
     settings: AppSettings | None = None,
 ) -> AgentRun | None:
-    candidate = await find_next_run(sessions, include_approved=resolve_tools is not None)
+    max_parallel = settings.run.max_parallel_subagents if settings is not None else 4
+    candidate = await find_next_run(
+        sessions,
+        include_approved=resolve_tools is not None,
+        max_parallel_subagents=max_parallel,
+    )
     if candidate is None:
         return None
     return await dispatch_run(

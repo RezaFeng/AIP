@@ -121,12 +121,7 @@ async def create_run(
     agent_id: int | None = None,
     model_id: int | None = None,
     session_id: str | None = None,
-    orchestration_thread_id: str | None = None,
-    turn_seq: int | None = None,
     parent_run_id: str | None = None,
-    step_index: int | None = None,
-    predecessor_run_id: str | None = None,
-    source_run_ids: list[str] | None = None,
     display_name: str | None = None,
     agent_config_version: int | None = None,
     agent_system_prompt: str | None = None,
@@ -151,15 +146,11 @@ async def create_run(
         raise ValueError("无效的运行所有者或提交键")
     if thread_id is not None and (not thread_id or len(thread_id) > 36):
         raise ValueError("无效的检查点线程 ID")
-    if session_id is not None and (
-        agent_id is None
-        or thread_id is None
-        or agent_config_version is None
-        or agent_system_prompt is None
-        or agent_temperature is None
-        or agent_max_output_tokens is ...
-    ):
-        raise ValueError("会话运行缺少智能体配置快照")
+    if session_id is not None and parent_run_id is None:
+        if thread_id is None or agent_system_prompt is None or agent_max_output_tokens is ...:
+            raise ValueError("会话运行缺少配置快照")
+        if agent_id is not None and (agent_config_version is None or agent_temperature is None):
+            raise ValueError("会话运行缺少智能体配置快照")
     if input_text is not None and (not input_text.strip() or len(input_text) > 32768):
         raise ValueError("用户输入为空或超过长度限制")
     agent_thinking_mode = ModelThinkingMode(agent_thinking_mode)
@@ -228,14 +219,13 @@ async def create_run(
             thread_id,
             session_id=session_id,
             agent_id=agent_id,
-            orchestration_thread_id=orchestration_thread_id,
         )
         if owner_verdict is False:
             raise RunConflictError("会话或检查点线程不可用")
         thread_owner = await db.scalar(select(AgentRun.owner_id).where(AgentRun.thread_id == thread_id).limit(1))
         if thread_owner is not None and thread_owner != owner_id:
             raise RunConflictError("检查点线程不属于当前用户")
-        if thread_owner is None and session_id is None and orchestration_thread_id is None and owner_verdict is not True:
+        if thread_owner is None and session_id is None and owner_verdict is not True:
             raise RunConflictError("检查点线程不属于当前用户")
         if session_id is not None:
             other_run = await db.scalar(
@@ -254,12 +244,7 @@ async def create_run(
         model_id=model_id,
         thread_id=thread_id or str(uuid4()),
         session_id=session_id,
-        orchestration_thread_id=orchestration_thread_id,
-        turn_seq=turn_seq,
         parent_run_id=parent_run_id,
-        step_index=step_index,
-        predecessor_run_id=predecessor_run_id,
-        source_run_ids=source_run_ids,
         display_name=display_name[:128] if display_name else None,
         agent_config_version=agent_config_version,
         agent_system_prompt=agent_system_prompt,
@@ -483,13 +468,41 @@ async def claim_run(db: AsyncSession, run_id: str, *, lease_seconds: int = 30) -
     run = await db.get(AgentRun, run_id)
     if run is None:
         raise RunNotFoundError("运行不存在")
-    if run.predecessor_run_id:
-        predecessor = await db.get(AgentRun, run.predecessor_run_id)
-        if predecessor is None or predecessor.owner_id != run.owner_id or predecessor.state != RunState.COMPLETED:
-            raise RunConflictError("前置任务尚未完成")
     for guard in iter_run_claim_guards():
         await guard(db, run)
     return await transition_run_state(db, run, RunState.RUNNING, now=shanghai_now(naive=True), lease_token=str(uuid4()), lease_seconds=lease_seconds)
+
+
+async def list_child_runs(db: AsyncSession, parent_run_id: str, owner_id: int) -> list[AgentRun]:
+    return list(
+        (
+            await db.scalars(
+                select(AgentRun)
+                .where(
+                    AgentRun.parent_run_id == parent_run_id,
+                    AgentRun.owner_id == owner_id,
+                    AgentRun.is_deleted == 0,
+                )
+                .order_by(AgentRun.create_time, AgentRun.id)
+            )
+        ).all()
+    )
+
+
+def queue_run_notification(db: AsyncSession, run_id: str, *, terminal: bool = False) -> None:
+    pending: dict[str, bool] = db.info.setdefault("_pending_run_notifications", {})
+    pending[run_id] = pending.get(run_id, False) or terminal
+
+
+async def drain_run_notifications(db: AsyncSession, *, redis_enabled: bool = False) -> None:
+    from app.services.runs.streaming.bus import notify_run_event
+
+    pending: dict[str, bool] = db.info.pop("_pending_run_notifications", {})
+    if not pending:
+        return
+    seqs = await get_event_seqs(db, list(pending))
+    for rid, is_terminal in pending.items():
+        await notify_run_event(rid, seqs.get(rid, 0), terminal=is_terminal, redis_enabled=redis_enabled)
 
 
 async def expire_queued_runs(db: AsyncSession, *, limit: int = 100) -> int:

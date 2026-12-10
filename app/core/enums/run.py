@@ -51,8 +51,7 @@ class RunRuntimeFailureReason(StrEnum):
     TOOL_CAPACITY = "tool_capacity_exceeded"
     TOOL = "tool_error"
     MCP_SESSION_LOST = "mcp_session_lost"
-    ORCHESTRATION_DEPENDENCY_FAILED = "orchestration_dependency_failed"
-    ORCHESTRATION_HANDOFF_UNAVAILABLE = "orchestration_handoff_unavailable"
+    DELEGATION_UNAVAILABLE = "delegation_unavailable"
 
 
 class RunModelFailureReason(StrEnum):

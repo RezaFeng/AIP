@@ -9,18 +9,30 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
 from app.core.enums.common import MessageRole
-from app.core.enums.run import AgUiConflictReason, InterruptState, RunState, SessionSubmissionReason
+from app.core.enums.run import AgUiConflictReason, InterruptKind, InterruptState, RunState, SessionSubmissionReason
 from app.core.enums.tool import SessionApprovalScope
 from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings
+from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.provider import ModelCatalog, ProviderConnection
-from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, AgentRunMessage, AgentRunPublicHistory, RunInterrupt
+from app.models.run import (
+    AgentRun,
+    AgentRunEvent,
+    AgentRunEventSequence,
+    AgentRunMessage,
+    AgentRunPublicHistory,
+    RunInterrupt,
+)
 from app.models.session import AgentSession
-from app.schemas.agent_session import SessionMessageOut, SessionRunCreateIn
-from app.services.agents.access import can_use_agent
+from app.schemas.agent_session import SessionMessageOut, SessionRunCreateIn, SubagentRunSummaryOut
 from app.services.artifacts.message_attachments import load_message_artifacts, load_message_attachments
 from app.services.runs.interrupts import resolve_interrupt
-from app.services.runs.lifecycle import TERMINAL_STATES, RunConflictError, get_event_seq
+from app.services.runs.lifecycle import (
+    TERMINAL_STATES,
+    RunConflictError,
+    drain_run_notifications,
+    get_event_seq,
+)
 from app.services.runs.queries import load_run_calls, load_run_presentation
 from app.services.runs.streaming.ag_ui import (
     PUBLIC_HISTORY_PROJECTION_VERSION,
@@ -35,26 +47,19 @@ from app.services.sessions.service import get_visible_session
 from app.services.tools.approval import session_policy_output
 
 
-def protocol_conflict(
-    message: str,
-    *,
-    reason: AgUiConflictReason | SessionSubmissionReason = AgUiConflictReason.PROTOCOL_INPUT,
-) -> CustomException:
-    return CustomException(
-        status_code=409,
-        custom_code=10005,
-        detail=message,
-        data={"reason": reason},
-    )
+def protocol_conflict(detail: str, *, reason: str = AgUiConflictReason.PROTOCOL_INPUT) -> CustomException:
+    return CustomException(status_code=409, custom_code=10005, detail=detail, data={"reason": reason})
 
 
 async def inherited_messages(db: AsyncSession, session_id: str, owner_id: int) -> list[dict]:
-    return (
-        await db.scalar(
-            select(AgentSession.branch_messages).where(AgentSession.id == session_id, AgentSession.owner_id == owner_id)
+    messages = await db.scalar(
+        select(AgentSession.branch_messages).where(
+            AgentSession.id == session_id,
+            AgentSession.owner_id == owner_id,
+            AgentSession.is_deleted == 0,
         )
-        or []
     )
+    return list(messages or [])
 
 
 async def public_history(
@@ -62,21 +67,29 @@ async def public_history(
     session_id: str,
     owner_id: int,
     *,
-    prefix: list[dict] | None = None,
     through_message_id: int | None = None,
     event_through: tuple[str, int] | None = None,
+    prefix: list[dict] | None = None,
 ) -> list[dict]:
+    """仅投影会话的顶层主运行公开历史，确保子代理内部提示不污染主对话消息流。"""
+    history = list(prefix) if prefix is not None else await inherited_messages(db, session_id, owner_id)
     query = (
         select(AgentRunMessage, AgentRun, AgentRunEventSequence.latest_seq, AgentRunPublicHistory)
         .join(AgentRun, AgentRun.id == AgentRunMessage.run_id)
         .outerjoin(AgentRunEventSequence, AgentRunEventSequence.run_id == AgentRun.id)
         .outerjoin(AgentRunPublicHistory, AgentRunPublicHistory.run_id == AgentRun.id)
-        .where(AgentRun.session_id == session_id, AgentRun.owner_id == owner_id, AgentRunMessage.role == MessageRole.USER)
+        .where(
+            AgentRun.session_id == session_id,
+            AgentRun.owner_id == owner_id,
+            AgentRun.parent_run_id.is_(None),
+            AgentRun.is_deleted == 0,
+            AgentRunMessage.owner_id == owner_id,
+            AgentRunMessage.role == MessageRole.USER,
+        )
         .order_by(AgentRunMessage.id)
     )
     if through_message_id is not None:
         query = query.where(AgentRunMessage.id <= through_message_id)
-    history = list(prefix if prefix is not None else await inherited_messages(db, session_id, owner_id))
     for user_message, run, latest_seq, cached in (await db.execute(query)).all():
         history.append(
             {
@@ -110,6 +123,7 @@ async def public_message_id_exists(db: AsyncSession, session_id: str, owner_id: 
         .where(
             AgentRun.session_id == session_id,
             AgentRun.owner_id == owner_id,
+            AgentRun.parent_run_id.is_(None),
             func.coalesce(AgentRunMessage.ag_ui_message_id, cast(AgentRunMessage.id, String)) == message_id,
         )
     )
@@ -127,9 +141,88 @@ async def public_message_id_exists(db: AsyncSession, session_id: str, owner_id: 
     return any(message["id"] == message_id for message in messages)
 
 
+async def _load_subagents_by_parent(
+    db: AsyncSession,
+    owner_id: int,
+    parent_run_ids: list[str],
+) -> dict[str, list[dict]]:
+    if not parent_run_ids:
+        return {}
+    children = list(
+        await db.scalars(
+            select(AgentRun)
+            .where(
+                AgentRun.parent_run_id.in_(parent_run_ids),
+                AgentRun.owner_id == owner_id,
+                AgentRun.is_deleted == 0,
+            )
+            .order_by(AgentRun.create_time, AgentRun.id)
+        )
+    )
+    if not children:
+        return {}
+    child_ids = [c.id for c in children]
+    agent_ids = sorted({c.agent_id for c in children if c.agent_id is not None})
+    agent_names: dict[int, str] = {}
+    if agent_ids:
+        agent_names = {
+            row.id: row.name
+            for row in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(agent_ids)))).all()
+        }
+    assistant_msgs = list(
+        await db.scalars(
+            select(AgentRunMessage).where(
+                AgentRunMessage.run_id.in_(child_ids),
+                AgentRunMessage.owner_id == owner_id,
+                AgentRunMessage.role == MessageRole.ASSISTANT,
+                AgentRunMessage.is_deleted == 0,
+            )
+        )
+    )
+    answer_by_run = {msg.run_id: msg.content for msg in assistant_msgs}
+    artifacts_by_msg = await load_message_artifacts(db, owner_id, assistant_msgs)
+    artifacts_by_run = {msg.run_id: artifacts_by_msg.get(msg.id, []) for msg in assistant_msgs}
+    calls_by_run = await load_run_calls(db, owner_id, child_ids)
+    pres_by_run = await load_run_presentation(db, owner_id, child_ids)
+    pending_interrupts: dict[str, str] = {}
+    interrupted_ids = [c.id for c in children if c.state == RunState.INTERRUPTED]
+    if interrupted_ids:
+        for rid, kind in (
+            await db.execute(
+                select(RunInterrupt.run_id, RunInterrupt.kind)
+                .where(RunInterrupt.run_id.in_(interrupted_ids), RunInterrupt.state == InterruptState.PENDING)
+                .order_by(RunInterrupt.id.desc())
+            )
+        ).all():
+            pending_interrupts.setdefault(rid, kind)
+
+    grouped: dict[str, list[dict]] = {}
+    for child in children:
+        pres = pres_by_run.get(child.id, {})
+        summary = SubagentRunSummaryOut(
+            id=child.id,
+            agent_id=child.agent_id,
+            agent_name=agent_names.get(child.agent_id) if child.agent_id is not None else (child.display_name or "临时子代理"),
+            display_name=child.display_name,
+            state=RunState(child.state),
+            failure_code=child.failure_code,
+            interrupt_kind=InterruptKind(pending_interrupts[child.id]) if child.id in pending_interrupts else None,
+            answer=answer_by_run.get(child.id, ""),
+            partial_content=pres.get("partial_content", ""),
+            reasoning_content=pres.get("reasoning_content", ""),
+            metrics=pres.get("metrics"),
+            calls=calls_by_run.get(child.id, []),
+            artifacts=artifacts_by_run.get(child.id, []),
+            create_time=child.create_time,
+            finished_at=child.finished_at,
+        )
+        assert child.parent_run_id is not None
+        grouped.setdefault(child.parent_run_id, []).append(summary.model_dump(mode="json"))
+    return grouped
+
+
 async def load_session_message_details(
     db: AsyncSession,
-    agent_id: int,
     session_id: str,
     owner_id: int,
     *,
@@ -141,8 +234,9 @@ async def load_session_message_details(
         .join(AgentRun, AgentRun.id == AgentRunMessage.run_id)
         .where(
             AgentRun.owner_id == owner_id,
-            AgentRun.agent_id == agent_id,
             AgentRun.session_id == session_id,
+            AgentRun.parent_run_id.is_(None),
+            AgentRun.is_deleted == 0,
             AgentRunMessage.owner_id == owner_id,
         )
     )
@@ -160,6 +254,7 @@ async def load_session_message_details(
     by_artifact = await load_message_artifacts(db, owner_id, messages)
     calls = await load_run_calls(db, owner_id, run_ids)
     presentation = await load_run_presentation(db, owner_id, run_ids)
+    subagents_by_run = await _load_subagents_by_parent(db, owner_id, run_ids)
     model_rows = await db.execute(
         select(AgentRun.id, AgentRun.model_id, AgentRun.task_list, ModelCatalog.display_name, ProviderConnection.name)
         .outerjoin(ModelCatalog, ModelCatalog.id == AgentRun.model_id)
@@ -178,6 +273,7 @@ async def load_session_message_details(
         data["attachments"] = by_message.get(item.id, [])
         data["artifacts"] = by_artifact.get(item.id, [])
         data["calls"] = [call.model_dump(mode="json") for call in calls.get(item.run_id, [])]
+        data["subagents"] = subagents_by_run.get(item.run_id, [])
         data.update(presentation.get(item.run_id, {}))
         data.pop("content")
         data.pop("role")
@@ -187,7 +283,6 @@ async def load_session_message_details(
 
 async def load_ag_ui_thread_history(
     db: AsyncSession,
-    agent_id: int,
     session: AgentSession,
     owner_id: int,
     *,
@@ -199,7 +294,6 @@ async def load_ag_ui_thread_history(
     messages = await public_history(db, session.id, owner_id, prefix=prefix)
     details = await load_session_message_details(
         db,
-        agent_id,
         session.id,
         owner_id,
         before_message_id=before_message_id,
@@ -217,9 +311,7 @@ async def load_ag_ui_thread_history(
     }
 
 
-async def ag_ui_capabilities(db: AsyncSession, agent_id: int, owner_id: int) -> dict:
-    if not await can_use_agent(db, agent_id, owner_id):
-        raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
+def ag_ui_capabilities() -> dict:
     data = AgentCapabilities.model_validate(
         {
             "protocolVersion": "1.0",
@@ -256,6 +348,7 @@ async def ag_ui_capabilities(db: AsyncSession, agent_id: int, owner_id: int) -> 
                         "resume": False,
                     },
                     "tools": "server-authorized-display-only",
+                    "subagentMultiplex": True,
                     "recovery": "durable-snapshot-and-wire-cursor",
                     "approvalScopes": list(SessionApprovalScope),
                     "clientTools": False,
@@ -269,7 +362,6 @@ async def ag_ui_capabilities(db: AsyncSession, agent_id: int, owner_id: int) -> 
 
 
 async def submit_ag_ui_input(
-    agent_id: int,
     body: RunAgentInput,
     request: Request,
     actor: Admin,
@@ -284,10 +376,9 @@ async def submit_ag_ui_input(
         raise protocol_conflict("当前只支持 AG-UI 1.0")
     if not 1 <= len(body.run_id) <= 96 or body.parent_run_id or body.tools or body.context or body.state not in (None, {}):
         raise protocol_conflict("当前入口不接受子运行、客户端工具、上下文或非空状态")
-    await get_visible_session(db, agent_id, body.thread_id, actor.id)
+    await get_visible_session(db, body.thread_id, actor.id)
     if body.resume:
         return await resume_ag_ui_interrupt(
-            agent_id,
             body,
             request,
             actor,
@@ -299,7 +390,7 @@ async def submit_ag_ui_input(
         raise protocol_conflict("消息必须以一条纯文本用户消息结尾")
     request_key = f"ag-ui:{body.run_id}"
     existing = await db.scalar(select(AgentRun).where(AgentRun.owner_id == actor.id, AgentRun.request_key == request_key))
-    if existing is not None and (existing.session_id != body.thread_id or existing.agent_id != agent_id):
+    if existing is not None and existing.session_id != body.thread_id:
         raise protocol_conflict("runId 已用于另一会话", reason=SessionSubmissionReason.REQUEST_CONFLICT)
     props = body.forwarded_props or {}
     if not isinstance(props, dict) or set(props) - {
@@ -348,7 +439,6 @@ async def submit_ag_ui_input(
         if user_message is None or user_message.ag_ui_message_id != body.messages[-1].id:
             raise protocol_conflict("幂等重试的用户消息 ID 已变化", reason=SessionSubmissionReason.REQUEST_CONFLICT)
     run = await create_session_run(
-        agent_id,
         body.thread_id,
         draft,
         actor,
@@ -367,6 +457,7 @@ async def submit_ag_ui_input(
         actor,
         db,
         stop_at_interrupt=True,
+        include_children=True,
         redis_enabled=redis_enabled,
     )
     response.headers["X-Y-Point-Run-ID"] = business_run_id
@@ -375,7 +466,6 @@ async def submit_ag_ui_input(
 
 
 async def resume_ag_ui_interrupt(
-    agent_id: int,
     body: RunAgentInput,
     request: Request,
     actor: Admin,
@@ -390,9 +480,11 @@ async def resume_ag_ui_interrupt(
     interrupt = await db.get(RunInterrupt, entry.interrupt_id)
     if interrupt is None or interrupt.owner_id != actor.id:
         raise CustomException(status_code=404, custom_code=10002, detail="中断不存在")
+    if interrupt.kind == InterruptKind.DELEGATION:
+        raise protocol_conflict("子代理委派中断由系统自动唤醒，不支持手动恢复")
     run = await get_authorized_run(db, interrupt.run_id, actor.id)
-    if run.agent_id != agent_id or run.session_id != body.thread_id:
-        raise protocol_conflict("中断不属于当前会话")
+    if run.session_id != body.thread_id or run.parent_run_id is not None:
+        raise protocol_conflict("中断不属于当前会话主运行")
     supplied = [message.model_dump(mode="json", by_alias=True, exclude_none=True) for message in body.messages]
     resume_user = await db.scalar(
         select(AgentRunMessage).where(AgentRunMessage.run_id == run.id, AgentRunMessage.role == MessageRole.USER)
@@ -471,6 +563,7 @@ async def resume_ag_ui_interrupt(
                 state_event.details = {"protocol_run_id": body.run_id}
         await db.commit()
         await notify_run_event(run.id, latest_seq, redis_enabled=redis_enabled)
+        await drain_run_notifications(db, redis_enabled=redis_enabled)
     else:
         raise protocol_conflict("审批已由另一请求决定")
     business_run_id = run.id
@@ -481,6 +574,7 @@ async def resume_ag_ui_interrupt(
         db,
         after=cursor,
         stop_at_interrupt=True,
+        include_children=True,
         redis_enabled=redis_enabled,
     )
     response.headers["X-Y-Point-Run-ID"] = business_run_id

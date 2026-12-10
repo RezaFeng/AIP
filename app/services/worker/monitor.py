@@ -196,7 +196,9 @@ async def watch_run(
             return
         try:
             should_cancel = False
-            async with sessions.begin() as db:
+            needs_cancel_write = False
+            owner_id_for_cancel: int | None = None
+            async with sessions() as db:
                 row = (
                     await db.execute(
                         select(
@@ -232,16 +234,16 @@ async def watch_run(
                             if not await guard(db, run, run.owner_id):
                                 access_denied = True
                                 break
-                    if (
-                        row.user_status != 1
-                        or row.user_deleted != 0
-                        or invalid_model
-                        or access_denied
-                    ):
-                        await request_cancel(db, run_id, run.owner_id)
+                    if row.user_status != 1 or row.user_deleted != 0 or invalid_model or access_denied:
+                        needs_cancel_write = True
+                        owner_id_for_cancel = run.owner_id
                         should_cancel = True
-                    else:
-                        await heartbeat_run(db, run_id, lease_token, lease_seconds=lease_seconds)
+            if needs_cancel_write and owner_id_for_cancel is not None:
+                async with sessions.begin() as db:
+                    await request_cancel(db, run_id, owner_id_for_cancel)
+            elif not should_cancel:
+                async with sessions.begin() as db:
+                    await heartbeat_run(db, run_id, lease_token, lease_seconds=lease_seconds)
             if should_cancel:
                 task.cancel()
                 return

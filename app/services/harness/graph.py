@@ -200,7 +200,6 @@ class RunContext:
     thread_id: str
     session_id: str | None = None
     agent_id: int | None = None
-    orchestration_thread_id: str | None = None
     provider_id: int | None = None
     budgets: RunBudgets = field(default_factory=lambda: RunBudgets(tool_timeout_seconds=120))
     authorization: RunAuthorizationSnapshot = field(default_factory=RunAuthorizationSnapshot)

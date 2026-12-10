@@ -6,10 +6,13 @@
 """文件上传和授权查询的公开数据结构。"""
 
 from datetime import datetime
+from typing import Annotated
 
 from app.core.enums.artifact import ArtifactOrigin, ArtifactPreviewKind, ArtifactState
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+ArtifactId = Annotated[str, StringConstraints(min_length=36, max_length=36)]
 
 
 class ArtifactOut(BaseModel):

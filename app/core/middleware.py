@@ -264,10 +264,7 @@ class RequestLoggingMiddleware:
 
         body = b""
         route = path.rstrip("/")
-        private_body = (
-            route.startswith("/api/v1/orchestration/threads/")
-            or route.startswith("/api/v1/agents/") and route.endswith("/ag-ui")
-        )
+        private_body = route == "/api/v1/ag-ui" or route.startswith("/api/v1/sessions")
         if not private_body and self._should_read_body(method, headers):
             body, disconnected = await self._receive_body(receive)
             receive = self._build_receive(body, receive, disconnected)

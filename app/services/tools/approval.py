@@ -2,7 +2,7 @@ import hashlib
 import hmac
 import json
 import re
-from collections.abc import Awaitable, Callable, Set as AbstractSet
+from collections.abc import Awaitable, Callable, Sequence, Set as AbstractSet
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, uuid5
@@ -552,6 +552,53 @@ class ToolApprovalInterruptHandler:
                     call_kind=parsed_kind,
                     display_name=display_name,
                 )
+
+
+async def has_unverified_write_invocations(db: AsyncSession, run_ids: Sequence[str]) -> bool:
+    """检查给定运行集合中是否存在已完成/未知/执行中的写操作调用（兼容 099 后 MCP 与用户脚本工具）。"""
+    if not run_ids:
+        return False
+    from app.core.enums.tool import ToolInvocationState
+    from app.models.run import AgentRunEvent
+    from app.models.tool import ToolInvocation, UserToolVersion
+
+    unknown = await db.scalar(
+        select(AgentRunEvent.id)
+        .where(
+            AgentRunEvent.run_id.in_(run_ids),
+            AgentRunEvent.event_type == RunEventType.TOOL_FAILED,
+            AgentRunEvent.failure_code == RunCallFailure.RESULT_UNKNOWN,
+        )
+        .limit(1)
+    )
+    if unknown is not None:
+        return True
+    active_states = (ToolInvocationState.COMPLETED, ToolInvocationState.UNKNOWN, ToolInvocationState.RUNNING)
+    script_write = await db.scalar(
+        select(ToolInvocation.id)
+        .join(
+            UserToolVersion,
+            (UserToolVersion.tool_id == ToolInvocation.tool_id) & (UserToolVersion.version == ToolInvocation.tool_version),
+        )
+        .where(
+            ToolInvocation.run_id.in_(run_ids),
+            ToolInvocation.state.in_(active_states),
+            UserToolVersion.effect == ToolEffect.WRITE,
+        )
+        .limit(1)
+    )
+    if script_write is not None:
+        return True
+    mcp_unknown = await db.scalar(
+        select(ToolInvocation.id)
+        .where(
+            ToolInvocation.run_id.in_(run_ids),
+            ToolInvocation.tool_id.is_(None),
+            ToolInvocation.state == ToolInvocationState.UNKNOWN,
+        )
+        .limit(1)
+    )
+    return mcp_unknown is not None
 
 
 def register_tool_approval_interrupt_handler() -> None:

@@ -65,7 +65,6 @@ class SandboxScope:
     scope_key: str
     owner_id: int
     session_id: str | None
-    orchestration_thread_id: str | None
     persistent: bool
 
 
@@ -80,28 +79,18 @@ class ManagedSandboxHandle:
     hydrated_skill_revision: int | None = None
 
 
-async def resolve_sandbox_scope(db: AsyncSession, run: AgentRun) -> SandboxScope:
-    if run.orchestration_thread_id:
-        return SandboxScope(
-            scope_key=_safe_scope_token(f"u{run.owner_id}:orch:{run.orchestration_thread_id}"),
-            owner_id=run.owner_id,
-            session_id=None,
-            orchestration_thread_id=run.orchestration_thread_id,
-            persistent=True,
-        )
+def resolve_sandbox_scope(run: AgentRun) -> SandboxScope:
     if run.session_id:
         return SandboxScope(
             scope_key=_safe_scope_token(f"u{run.owner_id}:session:{run.session_id}"),
             owner_id=run.owner_id,
             session_id=run.session_id,
-            orchestration_thread_id=None,
             persistent=True,
         )
     return SandboxScope(
         scope_key=_safe_scope_token(f"u{run.owner_id}:run:{run.id}"),
         owner_id=run.owner_id,
         session_id=None,
-        orchestration_thread_id=None,
         persistent=False,
     )
 
@@ -114,6 +103,14 @@ class SandboxSessionManager:
         self._active_instances: dict[str, SandboxInstance] = {}
         self._run_handles: dict[str, ManagedSandboxHandle] = {}
         self._run_skill_revision: dict[str, int] = {}
+        self._scope_locks: dict[str, asyncio.Lock] = {}
+
+    def _scope_lock(self, scope_key: str) -> asyncio.Lock:
+        lock = self._scope_locks.get(scope_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._scope_locks[scope_key] = lock
+        return lock
 
     def notify_run_skill_activated(self, run_id: str) -> None:
         """通知沙箱管理器当前 Run 激活了新的 Skill，下次沙箱操作将按哈希差量水合 /skills。"""
@@ -135,85 +132,86 @@ class SandboxSessionManager:
         active_settings = settings if settings is not None else self._settings
         ttl_seconds = max(60, active_settings.code_sandbox.idle_ttl_seconds)
         now_mono = time.monotonic()
-        cached_handle = self._run_handles.get(run.id)
-        if cached_handle is not None and cached_handle.instance.sandbox_id in self._active_instances:
-            if now_mono - cached_handle.last_renewed_at >= LEASE_RENEW_THROTTLE_SECONDS:
-                try:
-                    await cached_handle.instance.renew(ttl_seconds)
-                    now = shanghai_now(naive=True)
-                    await self._touch_active_lease(sessions, cached_handle.lease_id, now, now + timedelta(seconds=ttl_seconds))
-                    cached_handle.last_renewed_at = now_mono
-                except Exception:
-                    self._run_handles.pop(run.id, None)
-                    self._active_instances.pop(cached_handle.instance.sandbox_id, None)
-                    cached_handle = None
-            if cached_handle is not None:
-                if hydrate:
-                    await self._hydrate_handle(sessions, run, cached_handle, active_settings, extra_input_ids=extra_input_ids)
-                return cached_handle
+        scope = resolve_sandbox_scope(run)
+        async with self._scope_lock(scope.scope_key):
+            cached_handle = self._run_handles.get(run.id)
+            if cached_handle is not None and cached_handle.instance.sandbox_id in self._active_instances:
+                if now_mono - cached_handle.last_renewed_at >= LEASE_RENEW_THROTTLE_SECONDS:
+                    try:
+                        await cached_handle.instance.renew(ttl_seconds)
+                        now = shanghai_now(naive=True)
+                        await self._touch_active_lease(sessions, cached_handle.lease_id, now, now + timedelta(seconds=ttl_seconds))
+                        cached_handle.last_renewed_at = now_mono
+                    except Exception:
+                        self._run_handles.pop(run.id, None)
+                        self._active_instances.pop(cached_handle.instance.sandbox_id, None)
+                        cached_handle = None
+                if cached_handle is not None:
+                    if hydrate:
+                        await self._hydrate_handle(sessions, run, cached_handle, active_settings, extra_input_ids=extra_input_ids)
+                    return cached_handle
 
-        async with sessions() as db:
-            scope = await resolve_sandbox_scope(db, run)
-            lease = await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == scope.scope_key))
-            existing_id = lease.sandbox_id if lease is not None and lease.state == SandboxLeaseState.ACTIVE else None
-            existing_ctx = lease.jupyter_context_id if lease is not None and lease.state == SandboxLeaseState.ACTIVE else None
-            snapshot_key = lease.snapshot_storage_key if lease is not None else None
-            snapshot_sha = lease.snapshot_sha256 if lease is not None else None
-            synced_inputs = dict(lease.synced_inputs or {}) if lease is not None and lease.state == SandboxLeaseState.ACTIVE else {}
+            async with sessions() as db:
+                lease = await db.scalar(select(SandboxLease).where(SandboxLease.scope_key == scope.scope_key))
+                existing_id = lease.sandbox_id if lease is not None and lease.state == SandboxLeaseState.ACTIVE else None
+                existing_ctx = lease.jupyter_context_id if lease is not None and lease.state == SandboxLeaseState.ACTIVE else None
+                snapshot_key = lease.snapshot_storage_key if lease is not None else None
+                snapshot_sha = lease.snapshot_sha256 if lease is not None else None
+                synced_inputs = dict(lease.synced_inputs or {}) if lease is not None and lease.state == SandboxLeaseState.ACTIVE else {}
 
-        instance: SandboxInstance | None = None
-        if existing_id:
-            cached = self._active_instances.get(existing_id)
-            if cached is not None:
-                try:
-                    await cached.renew(ttl_seconds)
-                    instance = cached
-                except Exception:
-                    self._active_instances.pop(existing_id, None)
+            instance: SandboxInstance | None = None
+            if existing_id:
+                cached = self._active_instances.get(existing_id)
+                if cached is not None:
+                    try:
+                        await cached.renew(ttl_seconds)
+                        instance = cached
+                    except Exception:
+                        self._active_instances.pop(existing_id, None)
+                if instance is None:
+                    instance = await self._backend.connect_session_sandbox(existing_id, context_id=existing_ctx)
+                    if instance is not None:
+                        with suppress(Exception):
+                            await instance.renew(ttl_seconds)
+                        self._active_instances[instance.sandbox_id] = instance
+
             if instance is None:
-                instance = await self._backend.connect_session_sandbox(existing_id, context_id=existing_ctx)
-                if instance is not None:
-                    with suppress(Exception):
-                        await instance.renew(ttl_seconds)
-                    self._active_instances[instance.sandbox_id] = instance
+                synced_inputs = {}
+                instance = await self._backend.create_session_sandbox(scope_key=scope.scope_key, ttl_seconds=ttl_seconds)
+                self._active_instances[instance.sandbox_id] = instance
+                if snapshot_key:
+                    root = artifact_root(active_settings.artifact)
+                    try:
+                        archive = await read_blob(root, snapshot_key, max_bytes=MAX_WORKSPACE_BYTES, settings=active_settings.artifact)
+                        if snapshot_sha and hashlib.sha256(archive).hexdigest() != snapshot_sha:
+                            raise ValueError("休眠工作区快照完整性校验失败")
+                        await instance.import_workspace_tar(archive)
+                    except Exception as exc:
+                        logger.warning("恢复工作区快照失败 scope={} err={}", scope.scope_key, type(exc).__name__)
 
-        if instance is None:
-            synced_inputs = {}
-            instance = await self._backend.create_session_sandbox(scope_key=scope.scope_key, ttl_seconds=ttl_seconds)
-            self._active_instances[instance.sandbox_id] = instance
-            if snapshot_key:
-                root = artifact_root(active_settings.artifact)
-                try:
-                    archive = await read_blob(root, snapshot_key, max_bytes=MAX_WORKSPACE_BYTES, settings=active_settings.artifact)
-                    if snapshot_sha and hashlib.sha256(archive).hexdigest() != snapshot_sha:
-                        raise ValueError("休眠工作区快照完整性校验失败")
-                    await instance.import_workspace_tar(archive)
-                except Exception as exc:
-                    logger.warning("恢复工作区快照失败 scope={} err={}", scope.scope_key, type(exc).__name__)
-
-        now = shanghai_now(naive=True)
-        expires_at = now + timedelta(seconds=ttl_seconds)
-        lease_id = await self._persist_active_lease(
-            sessions,
-            scope=scope,
-            instance=instance,
-            synced_inputs=synced_inputs,
-            now=now,
-            expires_at=expires_at,
-        )
-        if not scope.persistent:
-            self._ephemeral_instances[run.id] = instance
-        handle = ManagedSandboxHandle(
-            lease_id=lease_id,
-            scope=scope,
-            instance=instance,
-            synced_inputs=synced_inputs,
-            last_renewed_at=now_mono,
-        )
-        self._run_handles[run.id] = handle
-        if hydrate:
-            await self._hydrate_handle(sessions, run, handle, active_settings, extra_input_ids=extra_input_ids)
-        return handle
+            now = shanghai_now(naive=True)
+            expires_at = now + timedelta(seconds=ttl_seconds)
+            lease_id = await self._persist_active_lease(
+                sessions,
+                scope=scope,
+                instance=instance,
+                synced_inputs=synced_inputs,
+                now=now,
+                expires_at=expires_at,
+            )
+            if not scope.persistent:
+                self._ephemeral_instances[run.id] = instance
+            handle = ManagedSandboxHandle(
+                lease_id=lease_id,
+                scope=scope,
+                instance=instance,
+                synced_inputs=synced_inputs,
+                last_renewed_at=now_mono,
+            )
+            self._run_handles[run.id] = handle
+            if hydrate:
+                await self._hydrate_handle(sessions, run, handle, active_settings, extra_input_ids=extra_input_ids)
+            return handle
 
     async def _hydrate_handle(
         self,
@@ -241,14 +239,35 @@ class SandboxSessionManager:
         desired_names = {safe_name for safe_name, _ in desired_inputs}
         new_synced = dict(handle.synced_inputs)
         changed = False
+        # 多子代理共享会话沙箱时，不删除其他活跃运行的只读 /input 与 /skills 文件（并集挂载防踩踏）
+        has_concurrent_siblings = False
+        if handle.scope.session_id:
+            sibling_handles = sum(
+                1 for rid, item in self._run_handles.items() if rid != run.id and item.scope.scope_key == handle.scope.scope_key
+            )
+            if sibling_handles > 0:
+                has_concurrent_siblings = True
+            else:
+                async with sessions() as db:
+                    sibling = await db.scalar(
+                        select(AgentRun.id)
+                        .where(
+                            AgentRun.session_id == handle.scope.session_id,
+                            AgentRun.id != run.id,
+                            AgentRun.state.in_((RunState.RUNNING, RunState.QUEUED, RunState.INTERRUPTED, RunState.CANCEL_REQUESTED)),
+                        )
+                        .limit(1)
+                    )
+                    has_concurrent_siblings = sibling is not None
 
-        for old_key in list(new_synced.keys()):
-            if old_key.startswith("skill:"):
-                continue
-            if old_key not in desired_names:
-                await handle.instance.delete_input_file(old_key)
-                del new_synced[old_key]
-                changed = True
+        if not has_concurrent_siblings:
+            for old_key in list(new_synced.keys()):
+                if old_key.startswith("skill:"):
+                    continue
+                if old_key not in desired_names:
+                    await handle.instance.delete_input_file(old_key)
+                    del new_synced[old_key]
+                    changed = True
 
         mounted_summary: list[dict[str, str | int]] = []
         for safe_name, item in desired_inputs:
@@ -282,13 +301,14 @@ class SandboxSessionManager:
 
         if need_skill_sync:
             desired_skill_keys = {f"skill:{spec.rel_path.lstrip('/')}" for spec in skill_specs}
-            for old_key in list(new_synced.keys()):
-                if old_key.startswith("skill:") and old_key not in desired_skill_keys:
-                    stale_rel = old_key.removeprefix("skill:")
-                    with suppress(FileNotFoundError, ValueError, OSError):
-                        await handle.instance.delete_skill_file(stale_rel)
-                    del new_synced[old_key]
-                    changed = True
+            if not has_concurrent_siblings:
+                for old_key in list(new_synced.keys()):
+                    if old_key.startswith("skill:") and old_key not in desired_skill_keys:
+                        stale_rel = old_key.removeprefix("skill:")
+                        with suppress(FileNotFoundError, ValueError, OSError):
+                            await handle.instance.delete_skill_file(stale_rel)
+                        del new_synced[old_key]
+                        changed = True
 
             pending_specs: list[tuple[str, str, SandboxSkillFileSpec]] = []
             for spec in skill_specs:
@@ -353,7 +373,6 @@ class SandboxSessionManager:
                             scope_key=scope.scope_key,
                             owner_id=scope.owner_id,
                             session_id=scope.session_id,
-                            orchestration_thread_id=scope.orchestration_thread_id,
                             provider=self._backend.backend_name,
                             sandbox_id=instance.sandbox_id,
                             jupyter_context_id=instance.context_id,
@@ -414,18 +433,11 @@ class SandboxSessionManager:
 
 
 async def _is_lease_busy(db: AsyncSession, lease: SandboxLease) -> bool:
-    active_states = (RunState.RUNNING, RunState.QUEUED, RunState.CANCEL_REQUESTED)
+    active_states = (RunState.RUNNING, RunState.QUEUED, RunState.INTERRUPTED, RunState.CANCEL_REQUESTED)
     if lease.session_id:
         busy = await db.scalar(
             select(AgentRun.id)
             .where(AgentRun.session_id == lease.session_id, AgentRun.state.in_(active_states))
-            .limit(1)
-        )
-        return busy is not None
-    if lease.orchestration_thread_id:
-        busy = await db.scalar(
-            select(AgentRun.id)
-            .where(AgentRun.orchestration_thread_id == lease.orchestration_thread_id, AgentRun.state.in_(active_states))
             .limit(1)
         )
         return busy is not None
@@ -470,7 +482,7 @@ async def hibernate_expired_sandboxes(
             with suppress(Exception):
                 inst = await backend.connect_session_sandbox(lease.sandbox_id, context_id=lease.jupyter_context_id)
             if inst is not None:
-                if lease.session_id or lease.orchestration_thread_id:
+                if lease.session_id:
                     try:
                         archive = await inst.export_workspace_tar()
                         if archive:
@@ -483,7 +495,7 @@ async def hibernate_expired_sandboxes(
                 with suppress(Exception):
                     await inst.destroy()
 
-        target_state = SandboxLeaseState.HIBERNATED if (lease.session_id or lease.orchestration_thread_id) else SandboxLeaseState.DESTROYED
+        target_state = SandboxLeaseState.HIBERNATED if lease.session_id else SandboxLeaseState.DESTROYED
         async with sessions.begin() as db:
             row = await db.get(SandboxLease, lease.id)
             if row is None or row.state != SandboxLeaseState.ACTIVE:
@@ -512,18 +524,15 @@ async def destroy_scope_sandbox(
     *,
     owner_id: int,
     session_id: str | None = None,
-    orchestration_thread_id: str | None = None,
     backend: SandboxBackend | None = None,
     settings: AppSettings | None = None,
 ) -> None:
-    if not session_id and not orchestration_thread_id:
+    if not session_id:
         return
     active_settings = settings if settings is not None else AppSettings()
     active_backend = backend if backend is not None else resolve_default_sandbox_backend(active_settings)
     owns_backend = backend is None
-    scope_key = _safe_scope_token(
-        f"u{owner_id}:session:{session_id}" if session_id else f"u{owner_id}:orch:{orchestration_thread_id}"
-    )
+    scope_key = _safe_scope_token(f"u{owner_id}:session:{session_id}")
     sandbox_id: str | None = None
     context_id: str | None = None
     snapshot_key: str | None = None

@@ -22,7 +22,6 @@ class AgentConfig(CustomBaseModel):
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="智能体所属用户 ID")
     name: Mapped[str] = mapped_column(String(128), nullable=False, comment="智能体名称")
     description: Mapped[str | None] = mapped_column(String(1024), nullable=True, comment="智能体描述")
-    workspace_aliases: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True), comment="用于工作区匹配的智能体别名")
     icon: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="智能体图标标识")
     system_prompt: Mapped[str] = mapped_column(Text, nullable=False, default="", comment="系统指令")
     prompt_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1", comment="当前系统指令版本")
@@ -61,7 +60,7 @@ class AgentConfig(CustomBaseModel):
     builtin_capabilities: Mapped[list[str]] = mapped_column(
         JSON,
         nullable=False,
-        default=lambda: [BuiltinCapability.CODE_EXECUTION.value],
+        default=lambda: [BuiltinCapability.CODE_EXECUTION.value, BuiltinCapability.SUBAGENT_DELEGATION.value],
         comment="Agent 启用的平台内置能力列表",
     )
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="配置版本号")

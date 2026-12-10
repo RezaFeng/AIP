@@ -1,7 +1,6 @@
 import asyncio
 import json
 import time
-from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from redis.exceptions import RedisError
@@ -14,10 +13,6 @@ _LOCAL_STREAM_RETENTION_SECONDS = 300.0
 _REDIS_STREAM_MAXLEN = 4096
 _REDIS_STREAM_ACTIVE_TTL = 3600
 _REDIS_STREAM_TERMINAL_TTL = 300
-
-
-def run_event_channel(run_id: str) -> str:
-    return f"ypoint:run_events:{run_id}"
 
 
 def run_stream_key(run_id: str) -> str:
@@ -99,16 +94,6 @@ def _decode_stream_id(raw_id: bytes | str) -> str:
     return raw_id.decode("ascii") if isinstance(raw_id, bytes) else str(raw_id)
 
 
-async def publish_channel(channel: str, sequence: int | None = None, *, redis_enabled: bool = False) -> None:
-    if not redis_enabled:
-        return
-    try:
-        redis = await get_redis_pool()
-        await asyncio.wait_for(redis.publish(channel, str(sequence or 0)), timeout=0.5)
-    except (RedisError, RuntimeError, TimeoutError, OSError):
-        return
-
-
 async def publish_stream_entry(
     stream_key: str,
     entry: dict,
@@ -180,87 +165,6 @@ async def notify_run_event(
         redis_enabled=redis_enabled,
         terminal=terminal,
     )
-    await publish_channel(run_event_channel(run_id), sequence, redis_enabled=redis_enabled)
-
-
-class MultiChannelEventSubscription:
-    def __init__(self, channels: Iterable[str] = (), *, redis_enabled: bool = False) -> None:
-        self._channels: set[str] = set(channels)
-        self._redis_enabled = redis_enabled
-        self._pubsub = None
-
-    async def __aenter__(self) -> "MultiChannelEventSubscription":
-        if not self._redis_enabled:
-            return self
-        pubsub = None
-        try:
-            redis = await get_redis_pool()
-            pubsub = redis.pubsub()
-            if self._channels:
-                await asyncio.wait_for(pubsub.subscribe(*self._channels), timeout=0.5)
-            self._pubsub = pubsub
-        except (RedisError, RuntimeError, TimeoutError, OSError):
-            await self._close_pubsub(pubsub)
-        return self
-
-    async def __aexit__(self, exc_type, exc, tb) -> None:
-        pubsub = self._pubsub
-        self._pubsub = None
-        await self._close_pubsub(pubsub)
-
-    async def add_channels(self, channels: Iterable[str]) -> None:
-        fresh = [ch for ch in channels if ch not in self._channels]
-        if not fresh:
-            return
-        self._channels.update(fresh)
-        if self._pubsub is None:
-            return
-        try:
-            await asyncio.wait_for(self._pubsub.subscribe(*fresh), timeout=0.5)
-        except (RedisError, RuntimeError, TimeoutError, OSError):
-            pubsub = self._pubsub
-            self._pubsub = None
-            await self._close_pubsub(pubsub)
-
-    async def _close_pubsub(self, pubsub) -> None:
-        if pubsub is None:
-            return
-        if self._channels:
-            try:
-                await asyncio.wait_for(pubsub.unsubscribe(*self._channels), timeout=0.5)
-            except (RedisError, RuntimeError, TimeoutError, OSError):
-                pass
-        close_method = getattr(pubsub, "aclose", None) or getattr(pubsub, "close", None)
-        if close_method is not None:
-            try:
-                await close_method()
-            except (RedisError, RuntimeError, TimeoutError, OSError):
-                pass
-
-    async def wait(self, *, timeout: float) -> bool:
-        if self._pubsub is None or not self._channels:
-            await asyncio.sleep(min(timeout, 0.2))
-            return False
-        try:
-            message = await self._pubsub.get_message(ignore_subscribe_messages=True, timeout=timeout)
-            if message is None:
-                return False
-            for _ in range(64):
-                extra = await self._pubsub.get_message(ignore_subscribe_messages=True, timeout=0.0)
-                if extra is None:
-                    break
-            return True
-        except (RedisError, RuntimeError, TimeoutError, OSError):
-            pubsub = self._pubsub
-            self._pubsub = None
-            await self._close_pubsub(pubsub)
-            await asyncio.sleep(min(timeout, 0.2))
-            return False
-
-
-class RunEventSubscription(MultiChannelEventSubscription):
-    def __init__(self, run_id: str, *, redis_enabled: bool = False) -> None:
-        super().__init__((run_event_channel(run_id),), redis_enabled=redis_enabled)
 
 
 class LiveStreamSubscription:

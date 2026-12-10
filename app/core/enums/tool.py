@@ -115,6 +115,7 @@ class ToolResultScope(StrEnum):
 class BuiltinCapability(StrEnum):
 
     CODE_EXECUTION = "code_execution"
+    SUBAGENT_DELEGATION = "subagent_delegation"
 
 
 class SandboxLeaseState(StrEnum):

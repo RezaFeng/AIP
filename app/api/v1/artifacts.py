@@ -69,7 +69,7 @@ async def _owned_artifact(db: AsyncSession, artifact_id: str, owner_id: int, *, 
         raise CustomException(status_code=404, custom_code=10002, detail="文件不存在")
     if artifact.run_id is not None:
         run = await db.get(AgentRun, artifact.run_id)
-        if run and run.orchestration_thread_id is not None and not await can_read_run(db, run, owner_id):
+        if run and not await can_read_run(db, run, owner_id):
             raise CustomException(status_code=404, custom_code=10002, detail="文件不存在")
     return artifact
 
@@ -173,7 +173,7 @@ async def read_artifact(artifact_id: str, actor: Admin = Depends(get_current_adm
 async def list_run_artifacts(run_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """只向运行所有者列出仍有效的已发布产物引用。"""
     run = await db.get(AgentRun, run_id)
-    if run is None or run.owner_id != actor.id or (run.orchestration_thread_id is not None and not await can_read_run(db, run, actor.id)):
+    if run is None or run.owner_id != actor.id or not await can_read_run(db, run, actor.id):
         raise CustomException(status_code=404, custom_code=10002, detail="运行不存在")
     statement = (
         select(Artifact)

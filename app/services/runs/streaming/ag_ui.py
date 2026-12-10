@@ -564,7 +564,7 @@ async def cache_public_history_messages(db: AsyncSession, run: AgentRun, event_s
 
 
 async def cache_terminal_run_public_history(db: AsyncSession, run: AgentRun, state: str, _now: datetime) -> None:
-    if state not in TERMINAL_STATES:
+    if state not in TERMINAL_STATES or run.session_id is None or run.parent_run_id is not None:
         return
     event_seq = await get_event_seq(db, run.id)
     projection, frames = await load_projection(db, run, through=event_seq)

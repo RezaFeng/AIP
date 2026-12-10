@@ -71,55 +71,37 @@ async def _run_is_visible(db: AsyncSession, run: AgentRun | None) -> bool:
     return True
 
 
-async def _collect_predecessor_ids(db: AsyncSession, run: AgentRun) -> set[str]:
-    ids: set[str] = set()
-    current = run
-    seen = {run.id}
-    while current.predecessor_run_id and current.predecessor_run_id not in seen:
-        prev = await db.get(AgentRun, current.predecessor_run_id)
-        if prev is None or prev.owner_id != run.owner_id or prev.state != RunState.COMPLETED:
-            raise ValueError("前序阶段不可用")
-        ids.add(prev.id)
-        seen.add(prev.id)
-        current = prev
-    return ids
-
-
 async def session_file_run_scope(db: AsyncSession, run: AgentRun):
     for guard in iter_run_access_guards():
         if not await guard(db, run, run.owner_id):
             raise ValueError("交付资料的访问权限已变化")
-    source_ids = set(run.source_run_ids or ())
-    source_ids.update(await _collect_predecessor_ids(db, run))
     if run.session_id is not None:
-        return or_(AgentRun.session_id == run.session_id, AgentRun.id.in_(source_ids))
-    if run.orchestration_thread_id is not None:
-        clauses = [
-            AgentRun.id == run.id,
-            AgentRun.parent_run_id == run.id,
-        ]
-        if source_ids:
-            clauses.append(AgentRun.id.in_(source_ids))
-        if run.parent_run_id is None and run.agent_id is None:
-            lead_scope = AgentRun.orchestration_thread_id == run.orchestration_thread_id
-            if run.turn_seq is not None:
-                lead_scope = lead_scope & (AgentRun.turn_seq.is_(None) | (AgentRun.turn_seq <= run.turn_seq))
-            clauses.append(lead_scope)
-        elif run.parent_run_id is None:
-            same_lane = (
-                (AgentRun.orchestration_thread_id == run.orchestration_thread_id)
-                & (AgentRun.parent_run_id.is_(None))
-                & (AgentRun.agent_id == run.agent_id)
-            )
-            clauses.append(same_lane)
-        return or_(*clauses)
-    return or_(AgentRun.id == run.id, AgentRun.id.in_(source_ids))
+        return and_(AgentRun.session_id == run.session_id, AgentRun.is_deleted == 0)
+    return and_(AgentRun.id == run.id, AgentRun.is_deleted == 0)
 
 
 async def _visible_run_ids(db: AsyncSession, runs_by_id: Mapping[str, AgentRun]) -> set[str]:
+    if not runs_by_id:
+        return set()
+    agent_access_cache: dict[tuple[int, int | None], bool] = {}
     visible: set[str] = set()
+    guards = iter_run_access_guards()
     for rid, owner_run in runs_by_id.items():
-        if await _run_is_visible(db, owner_run):
+        if owner_run is None or owner_run.is_deleted:
+            continue
+        cache_key = (owner_run.owner_id, owner_run.agent_id)
+        allowed = agent_access_cache.get(cache_key)
+        if allowed is None:
+            allowed = await can_access_run_agent(db, owner_run.agent_id, owner_run.owner_id)
+            agent_access_cache[cache_key] = allowed
+        if not allowed:
+            continue
+        guard_ok = True
+        for guard in guards:
+            if not await guard(db, owner_run, owner_run.owner_id):
+                guard_ok = False
+                break
+        if guard_ok:
             visible.add(rid)
     return visible
 
@@ -425,7 +407,8 @@ async def resolve_sandbox_input_artifacts(
                         Artifact.byte_size <= max_input_bytes,
                         or_(Artifact.expires_at.is_(None), Artifact.expires_at > now),
                     )
-                    .order_by(AgentRun.create_time.desc(), AgentMessageAttachment.position),
+                    .order_by(AgentRun.create_time.desc(), AgentMessageAttachment.position)
+                    .limit(50),
                 )
             ).all()
             history_runs = {owner_run.id: owner_run for _, owner_run in history_uploads}

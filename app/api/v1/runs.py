@@ -1,10 +1,11 @@
 from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import JSONResponse
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
 from app.core.custom_exception import CustomException
-from app.core.enums.run import PlatformRunWindow, RunState
+from app.core.enums.run import InterruptKind, InterruptState, PlatformRunWindow, RunState
 from app.core.response import api_response
 from app.core.security import (
     STREAM_COOKIE_NAME,
@@ -16,9 +17,11 @@ from app.core.security import (
 )
 from app.db.session import get_db_session
 from app.models.auth import Admin
+from app.models.run import RunInterrupt
 from app.schemas.run import (
     PlatformRunResponse,
     RunDetailResponse,
+    RunInterruptResolveIn,
     RunMessageOut,
     RunModelCallResponse,
     RunOut,
@@ -26,29 +29,29 @@ from app.schemas.run import (
     WorkerStatusResponse,
 )
 from app.services.artifacts.message_attachments import load_message_artifacts, load_message_attachments
-from app.services.runs.streaming.ag_ui import load_projection, replay_live_deltas_into_projection
-from app.services.runs.queries import load_run_calls
-from app.services.runs.queries import read_run_diagnostics
-from app.services.runs.streaming.bus import notify_run_event
-from app.services.runs.interrupts import interrupt_output
+from app.services.runs.interrupts import interrupt_output, resolve_interrupt
 from app.services.runs.lifecycle import (
     RunConflictError,
     RunNotFoundError,
+    drain_run_notifications,
     get_event_seq,
+    get_event_seqs,
     get_owned_interrupt,
     get_owned_messages,
+    list_child_runs,
     request_cancel,
 )
-from app.services.runs.queries import list_run_model_calls
-from app.services.runs.queries import list_platform_runs
-from app.services.worker.monitor import inspect_worker_status
+from app.services.runs.queries import list_platform_runs, list_run_model_calls, load_run_calls, read_run_diagnostics
+from app.services.runs.streaming.ag_ui import load_projection, replay_live_deltas_into_projection
+from app.services.runs.streaming.bus import notify_run_event
 from app.services.runs.streaming.sse import build_run_stream, get_authorized_run
+from app.services.worker.monitor import inspect_worker_status
 
 router = APIRouter(prefix="/runs", tags=["runs"])
 
 
-def _run_data(run, event_seq: int) -> dict:
-    return RunOut.from_run(run, event_seq).model_dump(mode="json")
+def _run_data(run, event_seq: int, *, interrupt_kind: InterruptKind | str | None = None) -> dict:
+    return RunOut.from_run(run, event_seq, interrupt_kind=interrupt_kind).model_dump(mode="json")
 
 
 @router.get("/workers/status", summary="查询运行执行器状态", response_model=WorkerStatusResponse)
@@ -79,9 +82,38 @@ async def read_platform_runs(
 async def read_run(run_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     run = await get_authorized_run(db, run_id, actor.id)
     event_seq = await get_event_seq(db, run.id)
-    data = _run_data(run, event_seq)
+    interrupt_kind = None
+    if run.state == RunState.INTERRUPTED:
+        interrupt_kind = await db.scalar(
+            select(RunInterrupt.kind)
+            .where(RunInterrupt.run_id == run.id, RunInterrupt.state == InterruptState.PENDING)
+            .order_by(RunInterrupt.create_time.desc())
+            .limit(1)
+        )
+    data = _run_data(run, event_seq, interrupt_kind=interrupt_kind)
     data["diagnostics"] = (await read_run_diagnostics(db, run, through_sequence=event_seq)).model_dump(mode="json")
     response = api_response(data=data, datetime_format=False)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@router.get("/{run_id}/children", summary="查询主运行委派的子代理运行列表")
+async def read_run_children(run_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
+    run = await get_authorized_run(db, run_id, actor.id)
+    children = await list_child_runs(db, run.id, actor.id)
+    child_ids = [item.id for item in children]
+    seqs = await get_event_seqs(db, child_ids)
+    pending_kinds: dict[str, str] = {}
+    if child_ids:
+        rows = (
+            await db.execute(
+                select(RunInterrupt.run_id, RunInterrupt.kind)
+                .where(RunInterrupt.run_id.in_(child_ids), RunInterrupt.state == InterruptState.PENDING)
+            )
+        ).all()
+        pending_kinds = {row.run_id: row.kind for row in rows}
+    data = [_run_data(item, seqs.get(item.id, 0), interrupt_kind=pending_kinds.get(item.id)) for item in children]
+    response = api_response(data=data, datetime_format=False, is_pop=False)
     response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -95,8 +127,10 @@ async def cancel_run(run_id: str, actor: Admin = Depends(get_current_admin), db:
     except RunConflictError as exc:
         await db.rollback()
         raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from None
+    redis_enabled = get_config().REDIS_ENABLED
     event_seq = await get_event_seq(db, run.id)
-    await notify_run_event(run.id, event_seq, redis_enabled=get_config().REDIS_ENABLED)
+    await notify_run_event(run.id, event_seq, redis_enabled=redis_enabled)
+    await drain_run_notifications(db, redis_enabled=redis_enabled)
     return api_response(data=_run_data(run, event_seq), datetime_format=False)
 
 
@@ -123,6 +157,46 @@ async def read_interrupt(run_id: str, actor: Admin = Depends(get_current_admin),
     except RunNotFoundError:
         raise CustomException(status_code=404, custom_code=10002, detail="中断请求不存在") from None
     return api_response(data=await interrupt_output(db, interrupt, actor.id, run_settings=get_config().to_run_runtime_settings()), datetime_format=False)
+
+
+@router.post("/{run_id}/interrupt", summary="处理运行中断请求（工具审批 / 用户提问，支持子代理运行）")
+async def submit_interrupt(
+    run_id: str,
+    body: RunInterruptResolveIn,
+    actor: Admin = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db_session),
+):
+    await get_authorized_run(db, run_id, actor.id)
+    config = get_config()
+    try:
+        existing = await get_owned_interrupt(db, run_id, actor.id)
+        if existing.kind == InterruptKind.DELEGATION:
+            raise CustomException(status_code=409, custom_code=10005, detail="子代理委派中断由系统自动唤醒，不支持手动恢复")
+        interrupt = await resolve_interrupt(
+            db,
+            run_id,
+            actor.id,
+            body.decision,
+            expected_interrupt_id=body.interrupt_id,
+            decisions=[item.model_dump(mode="json") for item in body.decisions] if body.decisions is not None else None,
+            answer=body.answer,
+            scope=body.scope,
+            run_settings=config.to_run_runtime_settings(),
+        )
+        await db.commit()
+    except RunNotFoundError:
+        await db.rollback()
+        raise CustomException(status_code=404, custom_code=10002, detail="中断请求不存在") from None
+    except (RunConflictError, ValueError) as exc:
+        await db.rollback()
+        raise CustomException(status_code=409, custom_code=10005, detail=str(exc)) from None
+    event_seq = await get_event_seq(db, run_id)
+    await notify_run_event(run_id, event_seq, redis_enabled=config.REDIS_ENABLED)
+    await drain_run_notifications(db, redis_enabled=config.REDIS_ENABLED)
+    return api_response(
+        data=await interrupt_output(db, interrupt, actor.id, run_settings=config.to_run_runtime_settings()),
+        datetime_format=False,
+    )
 
 
 @router.get("/{run_id}/calls", summary="读取本轮实际调用名称与执行状态")
@@ -221,4 +295,14 @@ async def stream_events(
     actor: Admin = Depends(get_stream_admin),
     db: AsyncSession = Depends(get_db_session),
 ):
-    return await build_run_stream(run_id, request, actor, db, after=after, last_event_id=last_event_id, redis_enabled=get_config().REDIS_ENABLED)
+    run = await get_authorized_run(db, run_id, actor.id)
+    return await build_run_stream(
+        run_id,
+        request,
+        actor,
+        db,
+        after=after,
+        last_event_id=last_event_id,
+        include_children=(run.parent_run_id is None),
+        redis_enabled=get_config().REDIS_ENABLED,
+    )

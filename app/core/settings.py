@@ -97,16 +97,6 @@ class McpSettings:
 
 
 @dataclass(frozen=True, slots=True)
-class OrchestrationSettings:
-
-    dispatch_enabled: bool = True
-    deleted_retention_days: int = 30
-    default_max_output_tokens: int = 4096
-    code_sandbox_enabled: bool = True
-    max_parallel_subagents: int = 4
-
-
-@dataclass(frozen=True, slots=True)
 class RunRuntimeSettings:
 
     recursion_limit: int = 9999
@@ -133,6 +123,7 @@ class RunRuntimeSettings:
     checkpoint_backend: str = "sqlite"
     checkpoint_postgres_dsn: str = ""
     checkpoint_sqlite_path: Path = BASE_DIR / ".run-private" / "checkpoints.sqlite"
+    max_parallel_subagents: int = 4
 
     @property
     def tool_call_concurrency(self) -> int:
@@ -147,7 +138,6 @@ class AppSettings:
     script_sandbox: ScriptSandboxSettings = field(default_factory=ScriptSandboxSettings)
     code_sandbox: CodeSandboxSettings = field(default_factory=CodeSandboxSettings)
     mcp: McpSettings = field(default_factory=McpSettings)
-    orchestration: OrchestrationSettings = field(default_factory=OrchestrationSettings)
 
 
 SKILL_PACKAGE_CACHE_SUBDIR = "packages"

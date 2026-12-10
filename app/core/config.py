@@ -15,7 +15,6 @@ from app.core.settings import (
     ArtifactStorageSettings,
     CodeSandboxSettings,
     McpSettings,
-    OrchestrationSettings,
     RunRuntimeSettings,
     ScriptSandboxSettings,
 )
@@ -148,7 +147,6 @@ class BaseConfig(BaseSettings):
 
     ARTIFACT_STORAGE_DIR: str = ".run-private/artifacts"
     ARTIFACT_RETENTION_DAYS: int = 30
-    ORCHESTRATION_DELETED_RETENTION_DAYS: int = 30
     ARTIFACT_OWNER_MAX_BYTES: int = 1024 * 1024 * 1024
     ARTIFACT_OWNER_MAX_FILES: int = 1000
     ARTIFACT_REQUIRE_MALWARE_SCAN: bool = False
@@ -167,7 +165,7 @@ class BaseConfig(BaseSettings):
     WORKER_LOG_STDOUT: bool = Field(default=False, description="容器部署直接输出标准流，由容器日志驱动控制容量", examples=[True])
     WORKER_HEALTH_FILE: str = Field(default="", description="当前 worker 心跳标识文件，留空不写入，容器探针逐进程核对", examples=["/tmp/y-point-worker-id"])
     WORKER_RUN_CONCURRENCY: int = Field(default=10, ge=1, description="单个 Worker 同时执行的对话运行上限", examples=[4, 1])
-    ORCHESTRATION_MAX_PARALLEL_SUBAGENTS: int = Field(default=4, ge=1, le=32, description="单轮多 Agent 编排允许并发执行的子运行上限", examples=[4, 8])
+    MAX_PARALLEL_SUBAGENTS: int = Field(default=4, ge=1, le=32, description="单轮多 Agent 委派允许并发执行的子运行上限", examples=[4, 8])
     WORKER_TOOL_ENVIRONMENT_CONCURRENCY: int = Field(default=4, ge=1, description="单个 Worker 同时准备的工具依赖环境上限", examples=[1, 2])
 
     AGENT_DEFAULT_MODEL_TIMEOUT_SECONDS: int | None = Field(
@@ -266,7 +264,6 @@ class BaseConfig(BaseSettings):
 
     STREAM_COOKIE_SECURE: bool | None = Field(default=None, description="SSE 票据 Cookie 是否仅通过 HTTPS 发送；未配置时由应用环境决定")
 
-    ORCHESTRATION_DISPATCH_ENABLED: bool = Field(default=True, description="允许编排对话提交新轮次", examples=[True])
 
     RUN_STREAM_FLUSH_INTERVAL_MS: int = Field(
         default=150,
@@ -489,15 +486,6 @@ class BaseConfig(BaseSettings):
             secret_key=self.SECRET_KEY,
         )
 
-    def to_orchestration_settings(self) -> OrchestrationSettings:
-        return OrchestrationSettings(
-            dispatch_enabled=self.ORCHESTRATION_DISPATCH_ENABLED,
-            deleted_retention_days=self.ORCHESTRATION_DELETED_RETENTION_DAYS,
-            default_max_output_tokens=self.AGENT_DEFAULT_MAX_OUTPUT_TOKENS,
-            code_sandbox_enabled=self.CODE_SANDBOX_ENABLED,
-            max_parallel_subagents=self.ORCHESTRATION_MAX_PARALLEL_SUBAGENTS,
-        )
-
     def to_run_runtime_settings(self) -> RunRuntimeSettings:
         return RunRuntimeSettings(
             recursion_limit=self.RUNTIME_RECURSION_LIMIT,
@@ -524,6 +512,7 @@ class BaseConfig(BaseSettings):
             checkpoint_backend=self.CHECKPOINT_BACKEND,
             checkpoint_postgres_dsn=self.CHECKPOINT_POSTGRES_DSN,
             checkpoint_sqlite_path=self.CHECKPOINT_SQLITE_PATH,
+            max_parallel_subagents=self.MAX_PARALLEL_SUBAGENTS,
         )
 
     def to_app_settings(self) -> AppSettings:
@@ -533,7 +522,6 @@ class BaseConfig(BaseSettings):
             script_sandbox=self.to_script_sandbox_settings(),
             code_sandbox=self.to_code_sandbox_settings(),
             mcp=self.to_mcp_settings(),
-            orchestration=self.to_orchestration_settings(),
         )
 
 
