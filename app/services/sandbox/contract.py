@@ -65,6 +65,24 @@ def validate_input_filename(raw_name: str) -> str:
     return cleaned
 
 
+def validate_skill_relpath(relative_path: str) -> str:
+    if not isinstance(relative_path, str):
+        raise ValueError("技能文件路径必须为相对路径字符串")
+    normalized = relative_path.strip()
+    if (
+        not normalized
+        or normalized.startswith("/")
+        or normalized.startswith("\\")
+        or "\\" in normalized
+        or "\x00" in normalized
+    ):
+        raise ValueError("path 必须是合法的 /skills 内相对路径")
+    parts = [part for part in normalized.split("/") if part != ""]
+    if not parts or any(part in {".", ".."} or part.startswith(".") for part in parts):
+        raise ValueError("path 不允许包含 .、.. 或隐藏路径段")
+    return "/".join(parts)
+
+
 def truncate_text(raw: str, max_bytes: int) -> tuple[str, bool]:
     encoded = raw.encode("utf-8", errors="replace")
     if len(encoded) <= max_bytes:
@@ -151,6 +169,14 @@ class SandboxInstance(Protocol):
     async def delete_input_file(self, filename: str) -> None: ...
 
     async def list_input_files(self) -> list[SandboxFileEntry]: ...
+
+    async def write_skill_file(self, rel_path: str, data: bytes) -> int: ...
+
+    async def read_skill_file(self, rel_path: str) -> bytes: ...
+
+    async def delete_skill_file(self, rel_path: str) -> None: ...
+
+    async def list_skill_files(self) -> list[SandboxFileEntry]: ...
 
     async def export_workspace_tar(self) -> bytes: ...
 

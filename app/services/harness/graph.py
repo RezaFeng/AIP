@@ -33,7 +33,6 @@ from app.services.harness.context import (
     ModelExecutionTimeout,
     ModelProviderTimeout,
     PreparedModelInput,
-    SummaryModelError,
     prepare_step_context,
 )
 from app.services.harness.prompts import build_system_prompt
@@ -47,7 +46,7 @@ from app.services.runs.lifecycle import (
 )
 from app.services.tools.approval import allowed_session_tools, approval_preview, denied_tool_names
 from app.services.tools.call_runner import execute_governed_tool_call
-from app.services.tools.registry import ToolSpec, get_tool_spec, merge_deferred_tool_selection
+from app.services.tools.registry import ControlStateContext, ToolSpec, get_tool_spec, merge_deferred_tool_selection
 
 
 class TokenUsageUnavailableError(Exception):
@@ -190,8 +189,6 @@ class RunAuthorizationSnapshot:
     allowed_names: frozenset[str] = frozenset()
     tool_specs: Mapping[str, ToolSpec] = field(default_factory=dict)
     tool_aliases: Mapping[str, str] = field(default_factory=dict)
-    skill_paths: frozenset[str] = frozenset()
-    skill_allowed_tools: Mapping[str, frozenset[str]] = field(default_factory=dict)
     deferred_tools: Mapping[str, BaseTool] = field(default_factory=dict)
 
 
@@ -203,7 +200,7 @@ class RunContext:
     thread_id: str
     session_id: str | None = None
     agent_id: int | None = None
-    workspace_thread_id: str | None = None
+    orchestration_thread_id: str | None = None
     provider_id: int | None = None
     budgets: RunBudgets = field(default_factory=lambda: RunBudgets(tool_timeout_seconds=120))
     authorization: RunAuthorizationSnapshot = field(default_factory=RunAuthorizationSnapshot)
@@ -254,6 +251,55 @@ def build_readonly_checkpoint_graph(checkpointer: Any) -> Any:
     graph.add_edge(START, "model")
     graph.add_edge("model", END)
     return graph.compile(checkpointer=checkpointer)
+
+
+async def fork_checkpoint_state(
+    source_thread_id: str,
+    source_checkpoint_id: str,
+    new_thread_id: str,
+    *,
+    expected_run_id: str | None = None,
+    settings: RunRuntimeSettings | None = None,
+) -> tuple[str | None, list[Any]]:
+    """从源检查点完整克隆消息、摘要、技能激活状态、延迟工具选择与任务清单到新线程。"""
+    active = settings or RunRuntimeSettings()
+    path = active.checkpoint_sqlite_path
+    if active.checkpoint_backend.lower() == "sqlite" and not path.is_file():
+        raise ValueError("来源检查点文件不可用")
+    source_key = {
+        "configurable": {
+            "thread_id": source_thread_id,
+            "checkpoint_id": source_checkpoint_id,
+        },
+    }
+    async with open_async_checkpointer(path, settings=active) as saver:
+        graph = build_readonly_checkpoint_graph(saver)
+        snapshot = await graph.aget_state(source_key)
+        if (
+            snapshot is None
+            or snapshot.next
+            or snapshot.config.get("configurable", {}).get("checkpoint_id") != source_checkpoint_id
+            or (expected_run_id is not None and (snapshot.metadata or {}).get("run_id") != expected_run_id)
+        ):
+            raise ValueError("来源终态检查点不可用或状态不完整")
+        values = snapshot.values or {}
+        messages = list(values.get("messages") or [])
+        state_payload: dict[str, Any] = {
+            "messages": messages,
+            "summary": values.get("summary") or "",
+            "active_skill_state": dict(values.get("active_skill_state") or {}),
+            "deferred_tool_selection": dict(values.get("deferred_tool_selection") or {}),
+        }
+        if "task_list" in values:
+            state_payload["task_list"] = values.get("task_list")
+        if "steps_since_task_update" in values:
+            state_payload["steps_since_task_update"] = int(values.get("steps_since_task_update") or 0)
+        updated_cfg = await graph.aupdate_state(
+            {"configurable": {"thread_id": new_thread_id}},
+            state_payload,
+            as_node="model",
+        )
+    return updated_cfg.get("configurable", {}).get("checkpoint_id"), messages
 
 
 def latest_tool_calling_message(messages: list[Any]) -> AIMessage | None:
@@ -420,7 +466,12 @@ class HarnessToolScheduler:
         self.allowed_names = context.authorization.allowed_names
         self.deferred_tools = dict(context.authorization.deferred_tools)
         self.tool_specs = dict(context.authorization.tool_specs)
-        self.skill_allowed_tools = dict(context.authorization.skill_allowed_tools)
+        self.control_state_context = ControlStateContext(
+            run_id=self.run_id,
+            allowed_names=self.allowed_names,
+            tool_aliases=dict(context.authorization.tool_aliases),
+            tool_specs=self.tool_specs,
+        )
         self.managed_tool_names = frozenset(name for name, spec in self.tool_specs.items() if spec.tool_id is not None)
         self.interrupt_on = dict(interrupt_on)
         self.session_allowed_names: frozenset[str] = frozenset(session_allowed_names)
@@ -480,10 +531,9 @@ class HarnessToolScheduler:
                 spec = self.tool_specs.get(call["name"]) or (get_tool_spec(tool_obj) if tool_obj is not None else None)
                 if spec is not None and spec.extract_control_state is not None:
                     extracted = spec.extract_control_state(
-                        self.run_id,
+                        self.control_state_context,
                         msg,
                         working_state,
-                        self.skill_allowed_tools,
                     )
                     if extracted:
                         state_updates.update(extracted)
@@ -607,7 +657,6 @@ class HarnessRuntimeAdapter:
         deferred_tools: Mapping[str, BaseTool],
         tool_specs: Mapping[str, ToolSpec],
         allowed_names: frozenset[str],
-        skill_files: Mapping[str, str],
         summarizer: Callable[[list[BaseMessage]], Awaitable[str]] | None = None,
         budget_observer: Callable[[dict], Awaitable[None]] | None = None,
     ) -> None:
@@ -621,7 +670,6 @@ class HarnessRuntimeAdapter:
             tool_names=run_config.tool_names,
             tool_prompt_groups=run_config.tool_prompt_groups,
             tool_prompt_fragments=run_config.tool_prompt_fragments,
-            skill_files=skill_files,
             model_id=run_config.model_id,
             model_name=run_config.model_name,
             model_external_id=run_config.model_external_id,

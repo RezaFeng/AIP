@@ -1,417 +1,59 @@
 # Tool、脚本沙箱与 MCP
 
-查阅 Tool 接口、依赖准备、执行链、离线部署和治理边界。
+[文档总览](README.md) · [项目首页](../README.md) · [治理契约](m5-governance-contract.md) · [独立沙箱规范](sandbox-architecture-spec-261209.md)
 
-[文档总览](README.md) · [项目首页](../README.md)
+Tool 与 MCP 连接的 HTTP 接口及校验 Schema 以 [app/api/v1/tools.py](../app/api/v1/tools.py)、[app/api/v1/mcp_connections.py](../app/api/v1/mcp_connections.py)、[app/schemas/tool.py](../app/schemas/tool.py) 与 [app/schemas/mcp_connection.py](../app/schemas/mcp_connection.py) 为唯一真相源；领域实现位于 [app/services/tools/](../app/services/tools/)、[app/services/mcp/](../app/services/mcp/) 与 [app/services/sandbox/](../app/services/sandbox/)。
 
 ## Tool 管理与沙箱
 
-### 接口与发布流程
+- **不可变版本与发布前置**：脚本 Tool 每次编辑生成草稿，须先完成试运行验证再发布不可变版本，Agent 与 Run 均绑定固定版本摘要，后续编辑不会静默改写已绑定定义。
+- **独立沙箱执行架构**：业务容器 `api` 与 `worker` 已全面移除 `docker.sock` 与 `docker-cli`，脚本试运行、正式执行与会话级代码执行统一经 [app/services/sandbox/](../app/services/sandbox/) 通过独立 OpenSandbox 控制面服务或 `LocalBwrapBackend` 隔离执行（详见 [独立沙箱架构规范](sandbox-architecture-spec-261209.md)）。固定镜像引用清理见 [沙箱镜像清理](cli.md#沙箱镜像引用预览与清理)。
+- **资源核对**：应用层临时目录与缓存受 `.yp-resource.json` 标记与 worker 定时核对管理，也可手动运行 `uv run python -m app.cli.reconcile_tool_resources`。
 
-用户可创建私有或公开的脚本 Tool（`kind=script`），详见 [tools.py](../app/api/v1/tools.py) 与 [user_tools.py](../app/services/tools/user_tools.py)。MCP 服务统一在「MCP 连接」中管理、一键同步目录并按连接关联到 Agent（不再混入 `UserTool` 版本化模型），详见下文「MCP 连接与工具同步」。内置 Tool 不受用户可见性规则限制；模型可以直接调用关联 Tool，也可以按 Skill 指引选择调用。
+## MCP 连接与工具同步
 
-Tool 的显示名称与调用标识分别保存：
+远端 MCP 统一采用 Streamable HTTP 传输（[app/services/mcp/client.py](../app/services/mcp/client.py) 零数据库依赖）。多个 MCP Tool 可复用同一共享连接，发现与同步受最大工具数、响应字节数与总时限保护（配置默认值见 [app/core/config.py](../app/core/config.py)）。
 
-| 字段 | 含义 |
-| --- | --- |
-| `display_name` | 页面、Agent 选择器及运行过程中的可读名称，支持中文、空格和大小写，去除两端空白后为 1–128 个字符，同一创建者范围内唯一。可以编辑，不改变调用标识。 |
-| `name` | 不可变内部标识。新建时通常省略，由系统自动生成；未提供显示名称时以此作为显示名称。 |
-| `model_name` | 服务端返回的模型调用标识，由 Tool ID 和内部标识组成。模型按此名称调用脚本 Tool，修改显示名称不影响已有 Agent/Run 的工具身份。 |
+### HTTP 鉴权与 Headers
 
-| 接口 | 职责与使用条件 |
-| --- | --- |
-| `POST /api/v1/tools` | 创建脚本 Tool（`kind=script`），先私有创建，初始 `verified=false`、`enabled=false`。 |
-| `PUT /api/v1/tools/{tool_id}` | 携带 `expected_version` 创建新版本。脚本源码、参数结构或依赖改变会清除验证并转为私有停用；脚本语言在创建时确定。 |
-| `GET /api/v1/tools/{tool_id}` | 查询详情及数据库中的准备状态，不触发下载、安装或脚本执行。所有者可读取源码、依赖和环境信息；其他用户只能查看公开启用 Tool 的元数据。 |
-| `POST /api/v1/tools/{tool_id}/test` | 仅创建者可试运行脚本，只接受 `{"arguments":{...}}`。依赖须已就绪，执行成功后设置 `verified=true`、`enabled=true`，随后可通过更新接口公开发布。 |
-| `POST /api/v1/tools/{tool_id}/environment/retry` | 所有者提交 `{"expected_version":1}`。失败环境重新排队；已就绪环境通过创建私有停用的新版本重新准备，保留旧版环境记录，仍需重新试运行。 |
-| `GET /api/v1/tools/catalog` | 列出可选脚本 Tool 与内置 Tool 目录。 |
-| `GET /api/v1/tools/runs/{run_id}/calls` | 仅向 Run 所有者返回调用状态和脱敏失败类别；终态时未完成的调用标为 `unknown`，不能视为成功或可安全重试。 |
-
-脚本创建参数包含 `display_name`、`description`、`kind=script`、`input_schema`、`script_language`（`python`/`bash`）和 `source_code`。`input_schema` 必须是对象型 JSON Schema，描述调用参数；无参数脚本可填 `{"type":"object","properties":{},"additionalProperties":false}`。源码通过 JSON 字符串传递，由序列化器处理实际换行；`/test` 不接受源码或语言字段。
-
-正式 worker 调用用户脚本或 MCP Tool 前，严格校验该版本的输入 JSON Schema。模型遗漏必填字段、类型不符或包含多余字段时，工具返回 `status=error` 的可修正反馈：`error=invalid_tool_arguments`、`retryable=true` 及最多 8 条字段路径/规则/缺失字段提示，并标明是否截断；不回显输入正文、完整 Schema 或原始校验异常。该次工具尚未执行；模型可使用新的调用 ID 补齐真实数据后再次调用，同一 Run 继续编排。错误调用仍计入工具次数和事件，调用审计记录 `failed/invalid_tool_arguments`，修正成功另记一次成功调用；不自动填入空列表、删除约束或编造审查结果，重试仍受已有模型/工具预算及图步数限制。
-
-`retryable=true` 表示模型可以根据反馈修正后重新调用，不会触发平台按固定次数重放。模型自行决定是否继续，后续调用使用新的调用 ID，受同一 Run 的 `max_model_calls`、`max_tool_calls`、Token/费用预算及 `RUNTIME_RECURSION_LIMIT` 约束；没有单独的“脚本失败自动重试两次”配置。脚本主动拒绝输入的反馈协议见“脚本 Tool 与依赖环境”；生成文件缺失时最多一次内部补救是另一项独立规则。
-
-上述 `invalid_tool_arguments` 反馈仅适用于执行前 Schema 校验；权限失效、依赖配置、脚本崩溃及外部服务错误沿用既有处理，外部写入结果未知仍不能自动重放。已确认未执行的外部写参数错误记录为 `failed`，实际调用后结果不明仍记录 `unknown`。MCP 外部写在校验前仍复核恢复契约并注入服务端幂等键。
-
-Python Tool 通过 `requirements` 声明依赖，前端支持逐行填写或导入 `requirements.txt`。清单最多 32 项，每项 256 字节，支持标准包名、版本约束、extras 和环境标记；拒绝 URL、Git、本地路径及 pip 配置参数。Bash/MCP 不支持 Python 依赖清单。平台不根据 `import` 猜包名，例如导入 `PIL` 时应声明 `Pillow`；空数组表示沿用基础镜像，无需额外环境。
-
-例如创建数字格式化脚本：
-
-```json
-{
-  "display_name": "数字格式化 Format Number",
-  "description": "将数字格式化为易读文本",
-  "kind": "script",
-  "visibility": "private",
-  "input_schema": {
-    "type": "object",
-    "properties": {},
-    "additionalProperties": false
-  },
-  "script_language": "python",
-  "requirements": ["humanize==4.11.0"],
-  "source_code": "import json\nimport humanize\nprint(json.dumps({'formatted': humanize.intcomma(1234567)}))"
-}
-```
-
-### 从保存到执行的调用链
-
-```mermaid
-sequenceDiagram
-    participant C as 前端或客户端
-    participant A as API
-    participant DB as 业务数据库
-    participant W as Worker
-    participant D as Docker
-    C->>A: POST 创建或 PUT 更新 Tool
-    A->>DB: 校验并保存版本，依赖环境置为 pending
-    A-->>C: 返回保存结果
-    W->>DB: 通过租约领取任务，置为 building
-    W->>W: 校验可复用的环境缓存
-    opt 需要新环境
-        W->>D: 下载 wheel 后禁网安装
-        D-->>W: 返回安装目录与依赖锁
-    end
-    W->>DB: 保存依赖锁与文件摘要，置为 ready 或 failed
-    C->>A: GET Tool 详情
-    A->>DB: 校验访问权并读取当前状态
-    A-->>C: 返回详情与准备进度
-    C->>A: 准备成功后 POST 试运行，提交 arguments
-    A->>D: 校验参数和环境文件，启动禁网脚本容器
-    D-->>A: 返回退出码、标准输出和错误输出
-    A->>DB: 校验结果与当前版本，标记 verified 和 enabled
-    A-->>C: 返回 JSON 结果字符串
-```
-
-图中的 `pending` 适用于需要新准备依赖的版本。环境状态为 `pending → building → ready/failed`，无额外依赖为 `not_required`；依赖不变时可沿用上一版本的就绪环境。`ready` 只表示依赖已准备，`verified` 表示脚本试运行通过，`enabled` 控制 Tool 当前是否启用。GET 返回的是数据库状态；执行前仍会重新校验环境文件。前端每 2 秒查询等待中或准备中的版本，关闭页面不影响后台任务。
-
-| 阶段 | 核心代码 | 行为 |
-| --- | --- | --- |
-| 请求与授权 | [tools.py](../app/api/v1/tools.py) 与 [user_tools.py](../app/services/tools/user_tools.py)（`create_user_tool`、`update_user_tool`、`get_user_tool_detail`、`test_user_tool`）；[security.py](../app/core/security.py)：`get_current_admin` | 开发前端 `/api/v1` 经 Vite 代理到 API。API 作为薄路由委托 `user_tools.py` 校验权限、参数结构、Python 语法和依赖声明，将 Tool 与版本分别写入 `yp_user_tool`、`yp_user_tool_version`。 |
-| 后台领取 | [run_worker.py](../app/cli/run_worker.py)；[script_runner.py](../app/services/sandbox/script_runner.py)：`pin_script_image` | 独立异步任务与受控预构建镜像白名单策略协同管理脚本环境记录，保存固定镜像标识与状态，避免运行期在业务容器内构建依赖。 |
-| 缓存与安装 | `script_runner.py`：`initial_environment_fields`、`environment_output` | 按受控镜像标识与版本记录复用已验证的脚本运行环境，不再在业务容器内动态安装依赖。 |
-| 试运行验证 | `tools.py`：`test_tool`；`script_runner.py`：`require_script_environment` | 仅创建者可调用，先按 JSON Schema 校验参数，再确认环境状态与固定镜像标识；执行成功后重新确认版本未变化，才写验证状态、启用状态和审计。 |
-| 沙箱与响应 | [script_runner.py](../app/services/sandbox/script_runner.py)：`run_script` | 通过统一 `SandboxBackend` 在独立沙箱中执行脚本；经标准输入传 JSON，检查退出码及标准输出 JSON，再返回序列化的结果字符串。 |
-| 正式对话 | [assembly.py](../app/services/tools/assembly.py)：`make_worker_tool_resolver`；[call_runner.py](../app/services/tools/call_runner.py)：`execute_governed_tool_call` | 模型触发 Tool 后，按实际对话用户复核 Run、租约、版本和权限，验证参数与环境，再复用 `run_script`；结果进入模型上下文，调用过程写脱敏事件和审计。 |
-
-依赖环境由固定基础镜像中的 Python 解释器和独立安装目录组成。准备时，`pip download --only-binary=:all:` 获取直接及传递依赖，生成精确版本和 wheel 哈希锁；另一个禁网容器使用 `pip install --no-index --no-deps --ignore-installed --require-hashes --no-compile --target=/site` 安装。已安装文件发布到 `SCRIPT_DEPENDENCY_STORAGE_DIR/<environment_key>/`，版本记录保存依赖锁、镜像 ID 和文件清单。宽泛约束也会复用已有锁定缓存，需要不同版本时应修改约束；新版本不会覆盖旧版环境。
-
-所有通过试运行的脚本版本固定实际镜像 ID，而不是 `SCRIPT_SANDBOX_IMAGE` 的可变标签。准备环境时会为镜像保存 `y-point-script-sandbox-pinned:<镜像ID的64位摘要>` 标签；一键部署也会在重建沙箱前保留当前镜像，并在构建后保留新镜像，避免旧镜像因失去标签而成为默认悬空清理的目标。这不是镜像备份，强制删除、Docker Desktop 数据重置或清理所有未使用镜像仍可能删除历史版本所需镜像。
-
-`deploy --sandbox` 默认在服务健康后回收无引用的受管历史标签；当前镜像和所有明确的历史版本引用继续保留。引用查询失败、存在未结束任务或无法确认其他 Compose 部署时停止删除，自动清理失败只提示，部署仍成功。`--prune-sandbox-images` 显式要求清理，清理失败返回非零退出码；`--no-prune-sandbox-images` 关闭自动清理。也可用 `python3 -m ypoint_cli sandbox-images` 单独预览，确认后追加 `--apply`；`uv run yp` / `yp` 支持相同参数。未绑定镜像且已禁止执行的旧版本仅提示，不阻止回收。参数与发现范围见 [沙箱镜像清理](cli.md#沙箱镜像引用预览与清理)。
-
-执行前同时验证依赖文件和固定镜像是否可用。若文件完整但固定镜像已经缺失，页面仍可能保留先前准备成功的 `ready` 状态，执行会拒绝继续，不会自动换用同名标签的新镜像。此时可以导入包含原镜像 ID 的备份；没有原镜像时，在工具页面重新准备环境，基于当前镜像生成新版本，再试运行，并在智能体设置中重新保存工具绑定。已提交运行仍固定旧版本，应重新发起运行；不要直接修改旧版本的 `environment_image` 或依赖锁。
-
-执行时将该目录只读挂载为 `/opt/tool-deps`，并设置 `PYTHONPATH`。Python 在容器内通过 `site.addsitedir('/opt/tool-deps')` 加载依赖，再由 `runpy.run_path('/app/main.py', run_name='__main__')` 执行脚本；`.pth` 等导入行为只发生在最终脚本沙箱中。无额外依赖的 Python/Bash 版本在所有者首次显式试运行前固定镜像 ID，之后也按该 ID 执行，基础镜像标签更新不会改变旧版本。固定结果先持久化，试运行失败也不会在下一次调用时自动换镜像。`not_required` 只表示无需安装额外依赖，不表示无需固定镜像；管理详情会返回 `environment.image`。
-
-已有、尚未固定镜像的已验证版本会在元数据预检和正式执行时拒绝调用。不会把当前镜像补写成旧版的历史执行环境。Tool 所有者需点击“重新准备环境”或保存修改，创建并试运行新版本；Skill 需更新草稿内容后验证并发布新版。历史绑定需要更新到已验证的新版本，已提交 Run 不自动换版。无依赖版本也可点击“重新准备环境”创建私有、停用的新版本，再基于当前配置镜像试运行；不会覆盖旧版本镜像。
-
-脚本从标准输入读取参数，标准输出须为单个 JSON 值；日志应写标准错误，避免混入结果。例如：
-
-```python
-import json
-import sys
-
-arguments = json.load(sys.stdin)
-result = {
-    "ok": True,
-    "arguments": arguments,
-}
-print(json.dumps(result))
-```
-
-只读脚本可通过“标准输出为空、标准错误为一行最多 512 字的可打印 UTF-8 校验提示、退出码为 1”主动拒绝输入。该提示会作为 `status=error`、`error=script_input_rejected`、`retryable=true` 的 ToolMessage 交给模型，供其依据 Skill 规则修正后用新的调用 ID 再调用；提示属于工具公开反馈，不应包含凭据或内部日志。脚本已经执行，调用审计保留 `failed/execution_error`，仍消耗工具预算。写工具不自动修正重试；多行日志、堆栈、超长或非文本错误、非空标准输出、其他退出码及依赖/容器/超时故障继续走原失败处理。
-
-试运行检查退出码为 0、输出可解析为 JSON，并通过统一响应返回；`data.result` 是 JSON 字符串，例如 `{"code":200,"message":"操作成功","data":{"result":"{\"ok\": true}"}}`。这验证了受限环境中的执行和输出协议，业务结果是否符合预期仍由 Tool 创建者确认。常驻 Web 服务不适用于该任务模式：脚本需在时限内完成并输出 JSON。
-
-### 脚本资源配置与失败诊断
-
-以下配置由管理员在应用环境文件设置，统一作用于 Tool 和 Skill 脚本；修改后重启 API 与 worker。用户脚本参数不能覆盖这些配置。
-
-| 配置 | 默认值 | 允许范围与含义 |
-| --- | --- | --- |
-| `SCRIPT_SANDBOX_MEMORY_MIB` | `128` | 32–4096 MiB；同时将 memory-swap 设为相同值，禁止额外 swap。 |
-| `SCRIPT_SANDBOX_CPUS` | `1` | 大于 0 且不超过 4 的 CPU 配额。 |
-| `SCRIPT_SANDBOX_PIDS_LIMIT` | `64` | 16–256，限制容器进程数量。 |
-| `SCRIPT_SANDBOX_TMPFS_MIB` | `8` | 1–512 MiB；`/tmp` 容量，也会占用内存。 |
-| `SCRIPT_SANDBOX_NOFILE_LIMIT` | `256` | 64–65536，每个进程的文件描述符软硬上限。 |
-
-禁网、非 root、只读、移除 capability 和禁止提权继续固定启用。管理员应结合全局/用户/Run 并发配额计算整机预算；应用的依赖目录预算仍不是文件系统硬配额。
-
-调用审计使用固定类别区分 `tool_timeout`、`sandbox_memory_limit`、`response_limit`、`invalid_output`、`script_failed` 和 `configuration_error`。仅在 Docker 明确报告 `OOMKilled=true` 时判定内存超限，退出码 137 本身不作为 OOM 证据；Docker 启动失败返回安全配置提示，不暴露内部日志。容器状态读取后，在成功、失败、超时及取消路径清理容器与管道；进程崩溃仍由资源核对循环兜底。
-
-这些约束继续适用于受信任本机/团队部署。当前 API/worker 仍持有 Docker 管理权限，尚未引入独立执行服务，不能将此轮改进解释为公网不可信代码的强隔离保证。
-
-### 基础镜像与离线部署
-
-宿主机需安装 Docker CLI、启动 Docker 服务并准备基础镜像。[Dockerfile.sandbox](../Dockerfile.sandbox) 使用 Python 3.12，[sandbox/requirements.txt](../sandbox/requirements.txt) 固定预装库。镜像通过 `SCRIPT_SANDBOX_IMAGE` 配置，默认 `y-point-script-sandbox:1`；环境准备时固定实际镜像 ID。联网构建命令：
-
-```bash
-docker build -f Dockerfile.sandbox -t y-point-script-sandbox:1 .
-```
-
-默认下载阶段经临时内部 Docker 网络中的代理访问 `SCRIPT_DEPENDENCY_INDEX_URL` 源站和 `SCRIPT_DEPENDENCY_ALLOWED_HOSTS` 允许的 HTTPS/443 目标，默认包括 `pypi.org`、`files.pythonhosted.org`。包源由维护者统一配置，不接受用户自定义地址；内网包仓库需配置相应 HTTPS 地址及下载域名，当前不支持包源内嵌凭据。安装阶段禁网，只接受兼容 wheel，不执行源码构建或用户安装钩子。
-
-下载请求的连接或包源临时故障最多重试 2 次，单次网络等待 15 秒；所有尝试仍受 `SCRIPT_DEPENDENCY_BUILD_TIMEOUT_SECONDS`（默认 180 秒）的总时限约束。失败不会自动重新排队；在 Tool 页面点击重试，会重新准备当前失败版本，无须先修改依赖或新建工具。
-
-准备失败时可按 `environment.failure_code` 排查：
-
-| 失败类别 | 排查方向 |
-| --- | --- |
-| `dependency_network_error` | 包源或下载代理无法连接、DNS 解析失败、TLS 证书错误、连接超时，或包源持续返回 502/503/504。先重试；持续失败时检查 Docker 下载代理到允许仓库域名的连通性。 |
-| `dependencies_unavailable` | 包名或版本不存在、当前 Python/Linux/CPU 架构没有兼容 wheel，或离线 wheel 集合不完整。检查声明与安装包；pip 最终的“找不到包”也可能由未识别的上游错误导致。 |
-| `image_unavailable` / `configuration_error` | 沙箱镜像、Docker 访问权限、包源配置、离线安装目录或代理脚本挂载异常。 |
-| `build_timeout` | 完整准备流程超过总时限，检查网络和依赖规模。 |
-
-worker 日志记录失败版本的 `version_id` 和脱敏 `failure_code`，不记录原始 pip 输出、仓库路径或认证信息。Docker 部署可使用 `python3 -m ypoint_cli compose --sandbox -- logs --tail 100 worker` 查看；uv 开发环境的等价命令为 `uv run yp compose --sandbox -- logs --tail 100 worker`，已安装项目并激活虚拟环境时可用 `yp compose --sandbox -- logs --tail 100 worker`。操作其他部署环境时，在 `compose` 后增加对应的 `--environment`，保留 `--sandbox` 与 `--` 分隔符；入口条件见 [统一 CLI](cli.md#安装与入口)。既有失败记录不包含原始网络错误，修复网络或配置后需要重新准备，才能获得当前分类结果。
-
-完全离线环境需同时交付基础镜像和用户依赖的完整 wheel 集合。在与目标 Python、Linux 系统及 CPU 架构一致的联网环境准备：
-
-```bash
-# 联网环境：基础镜像与完整 wheel 一起交付
-mkdir -p .run-private/wheelhouse
-docker run --rm --user "$(id -u):$(id -g)" \
-  -v "$PWD/.run-private/wheelhouse:/wheels" \
-  y-point-script-sandbox:1 \
-  python -m pip download --only-binary=:all: --dest=/wheels "humanize==4.11.0"
-docker save -o y-point-script-sandbox.tar y-point-script-sandbox:1
-# 离线目标环境：导入镜像，并把 wheel 复制到配置的目录
-docker load -i y-point-script-sandbox.tar
-```
-
-目标环境设置 `SCRIPT_DEPENDENCY_ALLOW_NETWORK=false` 和 `SCRIPT_DEPENDENCY_WHEELHOUSE=/absolute/path/to/wheelhouse`，通过 `--network=none`、`--no-index` 和只读 wheel 目录准备环境。缺少包、版本或兼容 wheel 时返回脱敏失败说明，补齐后重试；无网络且无安装包时无法获取新依赖。需要源码编译、系统动态库或超出资源限制的包，需维护者扩展基础镜像后重新验证。
-
-### 资源、清理与存储边界
-
-| 限制 | 依赖准备 | 脚本执行 |
-| --- | --- | --- |
-| 网络 | 下载仅经允许的包仓库代理；离线下载与安装均禁网 | 始终禁网 |
-| 内存 / CPU / 进程数 | 512 MiB / 1 CPU / 64 | 默认 128 MiB / 1 CPU / 64，管理员可配置 |
-| 临时目录 | 64 MiB | 默认 8 MiB，管理员可配置 |
-| 时限 | 总计默认 180 秒，配置范围 10～1800 秒 | 试运行按 `SCRIPT_TEST_TIMEOUT_SECONDS`（默认 10 秒）；正式调用取 Agent 工具时限与 `SCRIPT_EXECUTION_TIMEOUT_SECONDS`（默认 30 秒）的较小值 |
-| 文件及数据 | 构建期间周期性检查 512 MiB、20,000 个文件上限，非宿主文件系统硬配额 | 参数结构最多 16 KiB、源码最多 64 KiB、输入/标准输出/错误输出各最多 64 KiB |
-
-准备和执行容器使用非特权用户、只读根文件系统、权限与进程限制；按阶段只挂载所需的准备目录、源码或依赖，不挂载宿主机业务目录或 Docker 管理接口。执行时不安装库，安装 `httpx` 不会开放外部访问；外部服务业务应使用经授权的 MCP Tool，并按工具配置决定是否需要人工审批。容器内系统信息反映沙箱环境，需要中国标准时间的脚本应明确指定 UTC+08:00。
-
-脚本执行容器读取退出状态后，由执行器在所有退出路径显式删除，以便在删除前确认 OOM；依赖准备容器继续使用 Docker `--rm`，取消、超时或异常时还会尝试强制移除容器并回收代理及临时网络。worker 被强杀时，容器内仍有独立时限；新建容器、代理和网络带部署作用域及到期标签，临时目录有持久化标记。常驻 worker 默认每 60 秒核对，过期后保留 300 秒宽限再回收。历史版本引用的环境始终保留；旧版本未标记资源仍需维护者人工核对。API 和全部 worker 需共享 `SCRIPT_DEPENDENCY_STORAGE_DIR` 并保有固定镜像；新缓存在发布前写入清理标记，并纳入完整性摘要。发布后尚未提交数据库引用的孤立缓存可在过期后回收；有任意历史版本引用的缓存和未标记历史目录继续保留。当前没有跨主机环境分发，也不会按保留期自动淘汰历史版本引用的缓存。备份应包含业务库、环境目录和基础镜像，不要删除仍被历史 Tool/Run 引用的缓存。
-
-### 脚本沙箱容量基线
-
-在目标机的项目根目录运行以下命令。Docker 引擎需要能挂载本次创建的临时目录，并已有配置指定的脚本镜像。压测沿用应用配置中的 CPU、内存和并发上限。
-
-```bash
-mkdir -p .run-private/it13
-uv run python -m scripts.benchmark_script_sandbox --concurrency 20 --waves 3 --users 4 --hold-ms 1000 > .run-private/it13/capacity-baseline.json
-uv run python -m scripts.benchmark_script_sandbox --concurrency 8 --waves 3 --users 4 --hold-ms 0 > .run-private/it13/capacity-startup.json
-```
-
-每次比较串行和指定并发的固定 Python 负载。脚本固定实际镜像 ID，使用临时 SQLite 和独立资源标签，每批检查容器与租约是否释放。JSON 包含请求数、准入拒绝率、成功吞吐、各计时样本数、中位数和最大值，以及脚本进程的 CPU 时间和峰值 RSS。吞吐按各批请求完成的时间计算。容器启动样本从 Docker 的 `create` 事件起算，容器运行样本从 `start` 到 `die`，包含 `--hold-ms`。Docker 事件窗口缺少样本或脚本失败时，命令返回非零。对比时保留相同的镜像 ID、参数和资源配置。
-
-业务环境可以结合以下信号判断瓶颈。
-
-- Run 排队深度和最老等待读取管理员运行监控，单次 Run 的排队耗时读取本人诊断。 [运行诊断](runs-and-sessions.md#运行诊断与队列监控)
-- API 与 worker 日志中的 `tool_admission kind=call` 记录共享工具配额的准入结果。以 `capacity_rejected / (accepted + capacity_rejected)` 计算拒绝率，`channel=api` 包含脚本试跑和 MCP 发现，`channel=run` 包含正式运行的所有工具。日志的 `elapsed_ms` 是进入准入到数据库事务完成或拒绝的耗时。
-- 脚本容器带 `y-point.operation=script` 标签，可用 Docker 事件的容器 ID 和时间戳对齐同一容器的 `create`、`start` 和 `die`。基线中的 RSS 是 Python 进程值，目标主机的整机 CPU、内存和磁盘余量需从宿主机监控采集。
-
-若频繁满额且目标主机仍有足够余量，先验证调整现有配额的效果。宿主资源持续争用或部署要求收回 API/worker 的 Docker 管理权限时，进入独立执行服务验证。容器启动持续占主要耗时再评估预热。
-
-### 工具单次鉴权与脱敏执行指标
-
-每次工具调用经统一治理管线（[call_runner.py](../app/services/tools/call_runner.py) 与 [execution.py](../app/services/tools/execution.py)）在执行前事务内完成单次 `authorize_call` 鉴权与 `ToolInvocation` 审计建档；每次 `ToolSpec` 调用完成或失败后由 `record_tool_execution_metric` 输出不含参数和结果正文的 `tool_execution_metric` 结构化日志。
-
-```bash
-uv run pytest -q tests/test_tool_reuse_probe.py
-```
-
-### 调用审批设置
-
-脚本 Tool 继续使用 `requires_approval` 开关：创建默认 `false`，更新省略保留。MCP 使用下述分层审批；旧客户端仍可提交该布尔值，`true` 转为工具 `always`，`false` 转为工具 `writes`，因此旧布尔开关不能表达 `never`；需免审批时显式设置 `approval_mode=never`，仍受部署、Run 与共享使用约束。一次请求不能同时提交 `requires_approval` 与 `approval_mode`。
-
-Agent 固定执行版本，下一轮采用当前发布的审批覆盖，无需仅为审批调整重新绑定 Agent。`yp_run_tool.requires_approval` 和 `approval_policy` 保存本轮有效值及来源。审批放宽不自动放宽已有快照；通过管理接口收紧策略时，原先免审批的相关排队、运行中、待审批任务进入取消流程，已要求审批的快照保留。调用前仍复核当前授权、连接状态和部署限制，不满足时须重新提交。旧快照为空时保留原版本的强审批要求，并应用当前必要约束，不自动同意已有审批。
-
-免审批仍需通过权限、版本、参数、审计和配额检查。`idempotent` 声明还须通过逐版本契约验收；普通非幂等写可以使用 `manual`，按所有者审批方式执行一次。内置 Tool 与 Skill 包脚本保持原策略。
-
-### MCP 连接与工具同步
-
-MCP 服务与脚本工具完全解耦，模型定义见 [mcp.py](../app/models/mcp.py)（仅由 `app/services/mcp/` 内部访问），接口见薄路由 [mcp_connections.py](../app/api/v1/mcp_connections.py)，核心实现收敛为 5 个深度模块：[client.py](../app/services/mcp/client.py)（纯协议传输与 `McpSessionPool`）、[policy.py](../app/services/mcp/policy.py)（有效性、共享、审批策略与受影响 Run 取消）、[connections.py](../app/services/mcp/connections.py)（连接 CRUD、非阻塞 `/discover` 与 `/sync`、共享与目录）、[bindings.py](../app/services/mcp/bindings.py)（Agent 绑定、Run 快照、实时校验与工作区摘要）与 [tool_source.py](../app/services/mcp/tool_source.py)（`McpToolSource`、主流 `CallToolResult` 交付及向 `tools` 注册插件钩子）。
-
-- **连接与目录（`McpConnection` + `McpConnectionTool`）**：连接是地址、传输方式、鉴权、Headers、审批策略与启用状态的单一真相源。点击「同步工具」调用 `POST /api/v1/mcp-connections/{id}/sync`，先释放数据库事务执行远端 `tools/list`，再乐观锁回写 `yp_mcp_connection_tool`（新增、更新或停用下线项）；若存在工具被停用或由只读收紧为写操作，自动取消受影响的活动 Run。
-- **审批策略**：连接 `approval_mode` 支持 `writes`（默认）、`always`、`never`；Agent 绑定可按连接覆盖为 `inherit`/`writes`/`always`/`never`。部署 `MCP_FORCE_APPROVAL=true`、单轮 `require_mcp_approval=true` 与共享写工具强制审批始终优先；策略收紧时取消受影响的活动 Run。
-- **连接管理接口**：
-
-| 接口 | 行为 |
-| --- | --- |
-| `GET /api/v1/mcp-connections` | 查询自己的连接及已同步工具列表，不返回凭据。 |
-| `POST /api/v1/mcp-connections` | 创建 Streamable HTTP MCP 连接。 |
-| `PUT /api/v1/mcp-connections/{id}` | 提交完整配置及 `expected_version` 更新连接；同传输未提供新凭据时保留现值；停用、策略收紧或凭据变更立即取消相关活动运行。 |
-| `DELETE /api/v1/mcp-connections/{id}` | 软删连接并取消相关活动运行。 |
-| `POST /api/v1/mcp-connections/{id}/discover` | 测试连接并返回远端发现结果。 |
-| `POST /api/v1/mcp-connections/{id}/sync` | 一键发现并同步更新该连接下的 `yp_mcp_connection_tool` 目录。 |
-| `GET /api/v1/mcp-connections/catalog` | 返回当前用户拥有或获共享的连接摘要、授权工具及 `callability` 预检。 |
-
-#### 对话内放行与撤销
-
-审批中断查询与会话放行策略逻辑见 [interrupts.py](../app/services/runs/interrupts.py)、[approval.py](../app/services/tools/approval.py) 与 [agent_sessions.py](../app/api/v1/agent_sessions.py)，支持 `once` / `tool` / `all` 放行范围并通过 `GET/DELETE /api/v1/agents/{agent_id}/sessions/{session_id}/approval-policy` 查看与按版本撤销。
-
-#### 传输与出站边界
-
-连接统一使用官方 SDK `streamable_http_client` 与共享 SSL 上下文的标准 `httpx.AsyncClient`（[client.py](../app/services/mcp/client.py)），支持公网及企业内网 HTTP/HTTPS 端点与自定义端口；URL 格式校验在入口 Schema [mcp_connection.py](../app/schemas/mcp_connection.py) 执行（拒绝非 HTTP(S) 协议、内嵌凭据、非法端口与控制字符）。发现受 `MCP_DISCOVERY_MAX_TOOLS` / `MCP_DISCOVERY_MAX_BYTES` 约束；运行期执行采用主流设计，直接发送 `tools/call`，不额外触发 `tools/list` 往返，并由 `_McpClientSession` 屏蔽 SDK 隐藏的 `list_tools` 补查。
-
-#### HTTP 鉴权与 Headers
-
-HTTP 连接支持 `auth_type=none/bearer/api_key`；主密钥分别使用 `bearer_token` 或 `api_key`，API Key 的 Header 名由 `api_key_header` 指定，默认 `X-API-Key`。旧版 Bearer 请求继续兼容。发现、连接测试、发布复核和 Worker 调用共用同一请求头组装入口。
-
-```json
-{
-  "name": "工单服务",
-  "transport": "streamable_http",
-  "url": "https://mcp.example.com/mcp",
-  "auth_type": "api_key",
-  "api_key_header": "X-API-Key",
-  "api_key": "replace-with-api-key",
-  "headers": {"X-Tenant": "team-a"},
-  "sensitive_headers": {"X-Service-Secret": "replace-with-secret"}
-}
-```
-
-普通 `headers` 保存为执行配置，敏感 Header 值及主密钥加密保存。列表和编辑响应仅返回 Header 名称、鉴权方式及已配置标记，不回显两类 Header 的值。敏感值须放入 `sensitive_headers`；同名字段不能同时放在普通与敏感配置中。主密钥和敏感值不会进入操作回执、公开审计或请求正文日志。
-
-| 更新字段 | 省略或空值 | 显式替换或清除 |
-| --- | --- | --- |
-| `auth_type` | 省略保留原方式；旧请求提供 Bearer token 时沿用 Bearer 语义 | 切换方式不沿用旧主密钥，需填写对应新密钥 |
-| `bearer_token` / `api_key` | 空字符串或省略保留同方式主密钥 | 非空替换；`clear_credentials=true` 清除主密钥和全部敏感 Headers |
-| `headers` | 省略保留；页面留空不提交 | 对象整体替换，`{}` 清空普通 Headers |
-| `sensitive_headers` | 省略或 `{}` 保留 | 非空值逐项合并替换；`{"X-Secret":null}` 删除该项 |
-
-`clear_credentials=true` 不允许同时提供新秘密。可以先保存未配置主密钥的连接，实际发现和调用会明确要求补齐。
-
-自定义 Header 名不区分大小写，拒绝大小写重复、普通/敏感冲突、主密钥 Header 冲突及 HTTP/MCP 保留字段。禁止覆盖 `Host`、`Authorization`、`Content-Type`、`Accept`、压缩/长度/连接控制字段、Cookie、来源/代理字段，以及 `Mcp-*`、`Sec-*`、`Proxy-*`、`X-Forwarded-*` 等。自定义项合计最多 16 个，每项值最多 4096 字节且须为非空可打印 ASCII；主密钥最多 8192 字节，组装后的配置请求头总量不超过 16 KiB。
-
-### Tool 治理与并发配额
-
-- 连接凭据轮换、清除与停用统一在 [connections.py](../app/services/mcp/connections.py) 处理，并自动取消受影响的活动 Run。
-- 重计算与外部网络工具调用（`CodeExecutionToolSource`、`ScriptToolSource`、`SkillScriptRunnerToolSource`、`McpToolSource`，含发现与试运行，`uses_execution_slot=True`）共用数据库名额：默认全局/用户/Run 为 16/4/2；轻量文件/元数据/结果/交付工具（`WorkspaceToolSource`、`SessionFileToolSource`、`ToolResultReaderSource`、`WorkspaceDeliveryToolSource` 等）声明 `uses_execution_slot=False`，跳过 `ToolExecutionGate` 锁竞争；脚本依赖准备按全局/用户 2/1 限制。工具满额直接返回 429 或 `tool_capacity_exceeded`，审批等待不占名额。
-- 资源巡检命令：`uv run python -m app.cli.reconcile_tool_resources`。
-- 配置及默认值见 `.env.example`（`MCP_DISCOVERY_MAX_TOOLS`、`MCP_DISCOVERY_MAX_BYTES`、`MCP_RESULT_PREVIEW_BYTES`、`MCP_RESULT_MAX_BYTES`、`TOOL_CALL_*_LIMIT`、`TOOL_PREPARATION_*_LIMIT`、`TOOL_STORAGE_*`、`TOOL_RESOURCE_*`）。
+支持 `none`、`bearer`、`api_key` 鉴权方式与敏感请求头加密存储（仅写入不回显明文）；凭据轮换、清除、停用或关闭共享时，会立即撤销历史凭据版本并取消相关活动运行。
 
 ### 按连接关联 Agent 与指定用户共享
 
-Agent 通过 `mcp_connections` 直接绑定 `McpConnection`（存储于 `yp_agent_mcp_connection`），与脚本工具 `tool_ids` 完全分离：
+连接所有者可按连接粒度共享给指定用户并决定是否共享凭据；共享使用者仅获得已授权工具子集的调用权，不继承连接修改权。Agent 可按连接声明允许工具集合，执行时逐次复核当前连接启停与共享授权。
 
-```json
-{
-  "name": "通用助手",
-  "default_model_id": 1,
-  "tool_ids": [101],
-  "mcp_connections": [
-    {
-      "connection_id": 1,
-      "selection_mode": "all",
-      "allowed_tool_names": [],
-      "approval_mode": "inherit"
-    }
-  ]
-}
-```
+### 同步发布与 Agent 版本升级
 
-- **默认全部工具（`selection_mode="all"`）**：新增连接绑定默认开放该连接已同步的全部工具，后续连接重新同步的新工具也会在下次 Run 自动可用。
-- **指定白名单（`selection_mode="selected"`）**：按 `allowed_tool_names` 限定该 Agent 允许调用的远端工具子集。
-- **共享授权（`yp_mcp_connection_share`）**：连接所有者通过 `GET/PUT/DELETE /api/v1/mcp-connections/{id}/shares/{user_id}` 授权其他用户访问连接摘要、指定 `selection_mode`（`all` 或 `selected` + `allowed_tool_names`）与 `allow_credentials`。被共享者的 Agent 实际可用工具始终取「共享授权范围 ∩ Agent 白名单」交集；授权收紧或撤销会立即取消受影响的活动运行。
-- **Run 快照（`yp_run_mcp_tool`）**：提交 Run 时由 [bindings.py](../app/services/mcp/bindings.py) 的 `snapshot_run_mcp_tools` 将当前生效的授权工具快照写入 `yp_run_mcp_tool`，模型调用名为 `mcp_{connection_id}_{remote_name}`，运行期仍实时校验 `McpConnection`、`McpConnectionTool` 状态与共享授权。
+远端工具 Schema 变更后需重新同步发布新版本，并在 Agent Studio 显式确认升级绑定版本；已提交的 Run 固定提交时快照，运行期间不会漂移。
+
+## MCP 审批、声明与可调用状态
+
+有效审批策略由连接默认、工具覆盖、使用者收紧与部署强制开关共同决定（`always` / `writes` / `never`，默认 `writes` 审批写入与未知副作用操作）。缺少远端只读声明按潜在写入治理；声明幂等写恢复需逐版本通过 `/write-contract/verify` 验收（详见 [M5.1 治理契约](m5-governance-contract.md)）。
 
 ### 逐项审批与拒绝后继续
 
-运行所有者可对单项点击“同意执行”“拒绝本次并继续”或“停止整个任务”。多项审批必须逐项选择后才能“提交逐项决定”；也可明确选择“同意全部执行”或“全部拒绝并继续”。一项批准不会默认批准其他项。任一逐项决定为停止时，整批未执行项都不再执行；此前已完成的操作不会回滚。逐项批准统一生效后，不同连接可以并行，同连接按授权复核完成后的入队顺序串行，不承诺模型并行调用数组的顺序。
+审批以单次工具调用粒度通过 LangGraph `interrupt()` 挂起，动作绑定 `call_id` 与紧凑 JSON 参数哈希（[app/services/tools/approval.py](../app/services/tools/approval.py)）。拒绝本次调用后可将拒绝原因回传模型继续决策，或由用户终止整轮。
 
-审批仍绑定检查点、原调用 ID、精确参数 HMAC、固定 Tool 版本及执行摘要。公开 `action_id` 是这些事实的 HMAC，不等于执行授权。操作预览仅展示白名单目标 ID、数量或不含用户信息/路径/查询串的 URL 主机；自由文本、凭据和未知参数不回传。文件目标仍按审批人的当前权限解析名称。
+### 对话内放行与撤销
 
-AG-UI `resume.payload` 的项目扩展：
+用户可在同一会话内为已确认的固定工具版本集合授予临时放行（按 `expected_version` 乐观撤销），放行不跨会话继承，且无法绕过部署级强制审批或共享收紧限制。
 
-| `decision` | 行为 |
-| --- | --- |
-| `approve` | 明确批准全部当前动作，兼容旧客户端。 |
-| `reject` | 保留旧语义：拒绝并取消整轮，绝不静默改成继续。 |
-| `stop` | 明确停止整轮。 |
-| `reject_continue` | 拒绝当前批次全部动作并恢复模型，工具未执行。 |
-| `resolve` | 携带 `decisions=[{action_id,decision}]`，须完整、顺序一致，逐项为 `approve`、`reject` 或 `stop`。 |
+## Run 内 MCP 会话与跨审批恢复
 
-相同审批 ID、相同协议 runId 与精确相同决定可幂等重连；反向决定、旧审批错配、缺项、错序或历史显式限期审批已过期都返回冲突。`status=cancelled` 仍映射旧版停止。`resolved` 表示已保存含拒绝的继续决定，不表示工具已经完成；Worker 仍重新核对检查点、原版本与当前授权。
+有状态 MCP 连接在 Run 内由 [app/services/mcp/tool_source.py](../app/services/mcp/tool_source.py) 与 [app/services/mcp/client.py](../app/services/mcp/client.py) 维护独立协议会话租约与心跳；审批暂停期间不占用业务工具并发名额，但仍计入协议会话上限。业务租约释放不等同于远端外部副作用回滚。
 
-拒绝结果作为 ToolMessage 交回模型，记录 `user_rejected` 调用事件。此 Run 封锁被拒绝的工具、相同连接/相同端点的同名远端函数，以及后续用户写工具（含脚本），避免更换调用 ID、参数或替代工具绕过拒绝；本批精确批准的原调用除外。封锁项不再提供给模型；即使模型主动生成，也在调用前阻断。若业务确实需要重新授权，明确发起新 Run。内置文件生成等本地交付能力保持原权限检查。
+## MCP 大结果预览、保存与分段读取
 
-有拒绝的最终回答附加根据持久化事件计算的记录，区分已完成调用、已拒绝且未执行、结果未知，并说明拒绝不会回滚此前副作用。人工拒绝不消耗一次真实工具执行次数。最终文字不能替代远端业务结果核实。
+超出预览预算的完整成功响应（远端 `isError=false`）在业务调用审计落盘后，可作为私有结果快照落入存储，供模型在当前 Run 内通过 `read_tool_result` 分页回读（默认 8000 字符、上限 16000 字符，见 [app/services/tools/builtin/tool_results.py](../app/services/tools/builtin/tool_results.py)）。
 
-### Run 内 MCP 会话与运行期执行
+## 静态工具上下文预算
 
-常驻 Worker 为每个 Run 在进程内维护轻量会话池，入口分别为 [client.py](../app/services/mcp/client.py)（`McpSessionPool`、单次解密 `McpAuthMaterial`、无全局锁 `init_task` 合并与有状态会话 `serial_lock`）、[tool_source.py](../app/services/mcp/tool_source.py)（`McpToolSource` 与 `create_worker_mcp_tool_source`）以及 [assembly.py](../app/services/tools/assembly.py)（`WorkerToolResolver`）。
-
-运行期以实时的 `McpConnection` 作为连接配置与凭据的单一真相源；结果脱敏由 [execution.py](../app/services/tools/execution.py) 的 `redact_sensitive_value` 统一执行，仅将解密后的主密钥与 `sensitive_headers` 纳入脱敏秘密集合，普通 `headers` 不会误伤正文。无状态 Streamable HTTP 连接支持同连接并发调用与断连透明重建；有状态连接（服务端协商 `Mcp-Session-Id` 或显式 `stateful=true`）在同一 Run 内串行复用。Run 结束或中断退出时由 [engine.py](../app/services/harness/engine.py) 经 `RunSessionCloseAware` 统一调用 `close_run` 释放资源（HTTP 尽力发送 `DELETE`）。
-
-远端工具返回 `isError=True` 时视为已确认的业务失败，经凭据脱敏与长度裁剪后通过 `RemoteToolError`（[execution.py](../app/services/tools/execution.py)）交回模型自我修正；成功响应按主流习惯解包交付：纯文本/资源返回干净正文，`structuredContent` 返回紧凑 JSON，`ImageContent` 在视觉模型下转为多模态 `image_url` 块（上限 2 MiB），非视觉模型返回简洁摘要。写操作仅在请求发出后发生传输断开或超时等结果不明异常时记为 `result_unknown`。
-
-<a id="静态工具上下文预算"></a>
-
-### 工具上下文预算
-
-Agent 的 Tool 关联不再按 16 个封顶；远端发现数量限制、Skill 关联限制和模型单次输入窗口仍分别生效。17 个小工具可以正常使用，一个巨大的 Schema 也可能超过窗口。默认 `static` 模式向模型提供当前 Run 获准使用的完整静态集合；配置 `MCP_TOOL_SCHEMA_MODE=dynamic` 后，仅在本轮固定授权集合内搜索并按需加载 Schema，详见[工具搜索与按需 Schema](#mcp-工具搜索与按需-schema)。
-
-`context_budget` 随 `GET /api/v1/runs/{run_id}` 返回；会话历史的轮次 `metrics` 同时包含最后一次估算。前端可展开“上下文估算”，查看系统提示、工具 Schema、历史及工具结果、当前输入、参考附件、图片预留的近似 Token 和字节分解，以及输出预留、有效输入上限和超限建议。只保存数值，不保存请求正文或 Schema 内容；组件分解不包含共同消息封装，不能简单当作精确分词结果求和或用于计费。
-
-预算与实际调用使用同一授权过滤，已拒绝或未开放的工具不计入静态集合。由 [context.py](../app/services/harness/context.py) 执行两级上下文裁剪与有界上下文恢复，在摘要前记录诊断，真正发送前再按最终系统提示、有效历史和工具集合核对；中文工具 Schema 也参与保守估算。当前输入本身已经放不下时直接阻断，不为此额外请求历史摘要；这类早期诊断明确标为 `current_input_lower_bound`，尚未构造的系统提示和工具集合不冒充已计入。窗口未知时仍记录占用，但 `fits=null`，不能承诺供应商会接受；供应商分词、协议封装和图片成本存在差异。
-
-显式输出额度采用 SDK 的窗口 5% 余量及实际输出额度；输出留空时，平台预留登记窗口四分之一，再扣 512 Token，不因此给供应商设置输出参数。已有最小输入校验和摘要触发阈值保持生效。图片在近似计数外另预留每张 2048 Token，这不是供应商实际计价。
-
-<a id="mcp-大结果预览保存与分段读取"></a>
-
-### 工具大结果预览、保存与分段读取
-
-MCP 结果使用以下两层预算（实现见 [tool_source.py](../app/services/mcp/tool_source.py) 与 [tool_results.py](../app/services/tools/builtin/tool_results.py)）。
-
-| 层次 | 默认预算 | 超限处理 |
-| --- | --- | --- |
-| 模型可见预览 | `MCP_RESULT_PREVIEW_BYTES=32768` | 阈值内直接返回解包后的干净正文/JSON 或多模态图片块；超出后自动落盘为私有 `.json` Artifact，向模型返回有界预览与 `read_tool_result` 引用。 |
-| 解码后响应留存 | `MCP_RESULT_MAX_BYTES=8388608` | 完整成功响应超限时仅交付有界预览与 `delivery=unavailable`，不保存完整响应，不重做写操作。 |
-
-正式 Worker 仅在收到 `isError=false` 的完整成功响应后保存结果。模型收到 `operation_succeeded=true`、`delivery=stored` 或 `unavailable`、有界 `preview`、`preview_complete=false`、来源、脱敏前响应 JSON 字节和可确认的顶层集合长度；`received_bytes` 不是包含协议封装的网络总字节。保存成功还返回 `artifact_id`、`sha256`、保存字节、总字符数、期限、`read_tool=read_tool_result` 和起始偏移。保存失败、用户配额不足、单 Run 留存名额用尽或解码后预算不足，都只改变交付状态，不将已确认成功的业务操作标为失败。协议成功不证明远端实现了其业务承诺；远端错误或响应未完整到达继续采用原失败/未知语义。
-
-快照保存的是**本次远端响应范围内的完整脱敏 JSON**，不是未过滤的原始报文，也不保证包含整个远端数据集。过滤实际连接凭据、敏感 Header 值及常见认证字段；不为 `isError=true` 原始错误创建产物。嵌入 JSON 文本同样过滤，保留独立远端分页字段如 `nextCursor`/`nextPageToken`；脱敏不能代替服务提供者对业务敏感信息的最小化返回。来源中 `scope=single_response_redacted`、`received_complete=true`、`remote_dataset_complete=null`，不以一页结果推断全量。预览省略值、数组或深层字段时不得据此统计全量数据。
-
-正式 Run 中的 Python/Bash 用户工具也使用这一结果引用协议。脚本 stdout 和 stderr 分别有 64 KiB 流式采集硬上限，超出时工具调用按 `response_limit` 失败。退出成功且 stdout 可解析为单个 JSON 值时，默认 8 KiB 以内直接传给模型。更大的 JSON 输出以有界预览和快照交付，留存前另按 `SCRIPT_RESULT_MAX_BYTES`（默认 64 KiB）校验序列化字节数。留存超限、配额不足或存储失败时，调用仍记为成功，模型收到 `delivery=unavailable`。工具管理页试运行仍返回原有 JSON。
-
-脚本快照保存本次完整 JSON 值，来源为 `tool_kind=script`、`scope=single_script_output`，`received_bytes` 为序列化后的字节数。脚本输出未经 MCP 脱敏规则处理，脚本作者应控制 stdout 内容。新的 MCP 快照标记 `tool_kind=mcp`，历史无类型字段的快照沿用 MCP 读取和展示。两类引用均提供文件名、`application/json` 媒体类型、SHA-256、字节数和过期时间，下载沿用私有 Artifact 接口。
-
-结果复用私有 Artifact 存储（本地或私有 S3）。只有 Run 所有者可以读取或下载。脚本快照还复核当前 Agent 授权和跨所有者脚本的公开状态。每 Run 的 MCP 和脚本共用默认 20 次留存名额，按累计发布数量计算。文件计入用户容量和数量配额，按 `ARTIFACT_RETENTION_DAYS` 到期清理。确认成功后即可私有发布并发出产物事件，即使后续回答失败，所有者仍可在有效授权和保留期内核实。并发发布用行锁和 Run 版本保护名额。
-
-模型工具 `read_tool_result(artifact_id, offset=0)` 只读取当前 Run 的已保存结果（服务端内部强制校验存储完整性与 SHA-256 摘要，详见 [tool_results.py](../app/services/tools/builtin/tool_results.py)）。Run 取消后停止模型读取，已经发布的快照仍按用户权限和期限提供核实。用户界面通过以下接口逐段预览。
-
-```text
-GET /api/v1/artifacts/{artifact_id}/result-page?expected_sha256=<sha256>&offset=0
-```
-
-每页返回合法 JSON 信封，正文是明确标为 `json_text_fragment` 的 `text_fragment` 字符串，附 `offset/end_offset/next_offset/total_characters/sha256`。偏移按 Unicode 字符，单页正文最多为预览预算四分之一的字符数；连续拼接所有片段至 `next_offset=null` 后才可完整解析 JSON。读取重验所有者、状态、期限、哈希和正文完整性；模型读取还重验当前 Run 租约和授权。哈希不符、过期、正文损坏或偏移无效时拒绝，不切换到远端重新查询；模型可修复或重试结果读取，不能因此重做原写操作。浏览器分段显示当前范围，支持继续、上一段、失败重试和私有下载，不将多个页面无界拼进浏览器内存。
-
-快照内容不可变，远端后来变化不改写已保存响应；远端分页仍须按原工具和审批契约继续调用，它可能读到不同时间点的数据，平台不保证跨远端页面的一致性。只有完整处理已保存的相关范围，或取得明确远端聚合，才可对该范围给出全量结论。结果引用过期或保存失败后，不承诺能够恢复原响应。
-
-历史 Run 的预算和结果来源可为空，不补造历史占用或完整性。结果来源用于核实响应快照，存在来源记录时迁移会阻止有损回退，须先备份并迁出；预算属于可重算诊断。部署须协调业务库结构、API 与 Worker 的版本。
+动态授权工具（MCP 与脚本工具）总数不超过 `20` 时，首拍直接静态绑定全部工具 Schema；编译后的 Schema 指标缓存与预算统计见 [app/services/harness/context.py](../app/services/harness/context.py)。
 
 ## MCP 工具搜索与按需 Schema
 
-默认 `MCP_TOOL_SCHEMA_MODE=static`，保留每次向模型绑定本轮全部有效工具 Schema 的行为。工具较多时，维护者可在 API/Worker 的一致配置中设为 `dynamic`。此设置只改变模型接收哪些参数声明；Agent 关联、RunTool 固定版本、当前用户授权、凭据借用、审批和实际执行入口沿用原规则。内置系统工具目录由各 `ToolSource.catalog_entries` 动态派生（见 [registry.py](../app/services/tools/registry.py) 与 [definitions.py](../app/services/tools/definitions.py)），按原方式绑定；当已绑定动态候选工具超过阈值（20）或设为 `dynamic` 时，脚本工具亦与 MCP 工具一并按需延迟加载。
+当授权动态工具超过 `20` 时，自动切换为延迟按需加载：通过内存态 `tool_search`（[app/services/tools/tool_search.py](../app/services/tools/tool_search.py)）按需检索并持久化已加载名称至 `HarnessState["mcp_tool_selection"]`。搜索仅在当前 Run 已固定且获授权的工具集合内检索，不扩权也不触发实际调用。
 
-动态模式存在延迟加载工具时提供平台工具 `tool_search`（[tool_search.py](../app/services/tools/tool_search.py)）。模型调用 `tool_search(query, limit=5, offset=0)`，直接基于本轮已解析的 `deferred_tools` 与 `ToolSpec` 元数据结合 `denied_tool_names` 在内存中检索；不扫描全站工具、不调用远端发现、不连接未关联的连接，也不执行业务操作。
+## Tool 治理与兼容边界
 
-- `query` 为 1—512 字符，可填用途关键词、显示名称、内部名称、远端函数名或完整模型调用标识；`*` 可列出本轮允许搜索的工具。排序采用本地名称/关键词和中文片段匹配，空白查询返回无匹配。
-- `limit` 为 1—10，默认 5；`offset` 为非负偏移，最大 100000，仅控制单次搜索页大小。
-- 搜索结果包含稳定模型标识、Tool ID、Run 固定工具版本、连接 ID（若适用）、远端函数名和有界用途摘要，不返回地址、凭据或完整参数 Schema。
-- 同轮连续或并行搜索通过 `merge_selection`（见 [tool_search.py](../app/services/tools/tool_search.py)）按最近使用顺序累加去重并保留最近 20 个已加载工具；猜测尚未加载的调用标识只收到未执行反馈。
-- 选择保存在图检查点中并绑定当前 Run ID，跨审批恢复会重新核对固定版本与权限，同一线程的新 Run 不自动继承上一轮选择；已拒绝工具不进入搜索结果或后续绑定。
-- 同名工具用 `user_tool_<id>_<name>` 区分；Skill `required_tools` 不因搜索而新增权限。
-
-例如已关联 17 个参数声明较大的 MCP 工具，动态模式首先只绑定搜索入口和其他常驻工具。搜索“订单查询”后，只把匹配的一组 Schema 加入下一次请求；换成“库存查询”会替换该组。加载后仍核算系统、历史、附件、输出预留和完整 Schema；单个巨型 Schema 超限仍会在发送模型前拒绝。已成功或结果未知的写操作不会因换组而自动重做。
-
-`tool_search` 消耗既有工具调用次数，搜索后的模型请求消耗模型调用次数，均沿用运行限额、超时、审计与取消规则。上下文诊断在动态模式额外返回可选 `tool_loading`：`mode=dynamic`、`available_deferred_tools`（本轮固定延迟候选数量，包含本轮后来拒绝的项）、`loaded_deferred_tools`（本次实际绑定数量）；只保存数值，不保存搜索正文或 Schema。历史记录没有该字段时展示保持兼容。
-
-普通函数调用是共享接口，实际供应商仍须具备并验证工具调用能力；本地适配器/受控模型通过不等于目标供应商的搜索质量或工具选择效果已验收。默认静态模式可作为兼容选择；切换配置需 API/Worker 一致生效，建议从新 Run 验证，跨进程检查点沿用现有部署要求。动态加载选择保存在既有图检查点中。
+外部写入未知结果禁止重放（`unknown` 防重）、跨进程并发配额与资源配额边界完整规范见 [M5.1 治理与验收契约](m5-governance-contract.md)。

@@ -13,12 +13,10 @@ class SkillActivityPhase(StrEnum):
 
 
 class SkillFileKind(StrEnum):
-    """Skill 文件包中用于界面和能力校验的资源类别。"""
+    """Skill 文件包中用于界面和能力分类的资源类别。"""
 
     INSTRUCTION = "instruction"
     REFERENCE = "reference"
     SCRIPT = "script"
-    TEMPLATE = "template"
-    SCHEMA = "schema"
     ASSET = "asset"
     TEXT = "text"

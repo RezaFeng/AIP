@@ -1,6 +1,5 @@
 from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import JSONResponse
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
@@ -16,7 +15,6 @@ from app.core.security import (
     require_admin,
 )
 from app.db.session import get_db_session
-from app.models.artifact import Artifact
 from app.models.auth import Admin
 from app.schemas.run import (
     PlatformRunResponse,

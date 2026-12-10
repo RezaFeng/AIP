@@ -1,8 +1,8 @@
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 import hashlib
 import json
-from typing import Annotated
+from typing import Annotated, Any
 
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import ToolException, tool
@@ -70,7 +70,15 @@ def _result_limits(tool_kind: str | None, settings: AppSettings | None = None) -
     return active.mcp.result_max_bytes, active.mcp.result_preview_bytes
 
 
-async def deliver_large_result(payload, data: bytes, context: ToolContext, *, source: dict, notice: str) -> str:
+async def deliver_large_result(
+    payload,
+    data: bytes,
+    context: ToolContext,
+    *,
+    source: dict,
+    notice: str,
+    extension: str = "json",
+) -> str:
     active = getattr(context, "settings", None) or AppSettings()
     tool_kind = source["tool_kind"]
     max_bytes, preview_bytes = _result_limits(tool_kind, active)
@@ -94,7 +102,7 @@ async def deliver_large_result(payload, data: bytes, context: ToolContext, *, so
             context.run_id,
             context.owner_id,
             context.lease_token,
-            f"{tool_kind}-result-{hashlib.sha256(call_id.encode()).hexdigest()[:24]}.json",
+            f"{tool_kind}-result-{hashlib.sha256(call_id.encode()).hexdigest()[:24]}.{extension}",
             data,
             artifact_root(active.artifact),
             tool_result=source,
@@ -128,7 +136,7 @@ async def deliver_script_result(
     *,
     tool_id: int | None,
     tool_name: str,
-    skill_id: int | None = None,
+    extra_source: Mapping[str, Any] | None = None,
     call_id: str | None = None,
 ) -> str:
     active = getattr(context, "settings", None) or AppSettings()
@@ -136,10 +144,9 @@ async def deliver_script_result(
     if len(data) <= active.run.script_result_preview_bytes:
         return data.decode()
     resolved_call_id = call_id if call_id is not None else getattr(context, "active_call_id", None)
-    source = {
+    source: dict[str, Any] = {
         "tool_kind": ToolKind.SCRIPT,
         "tool_id": tool_id,
-        "skill_id": skill_id,
         "tool_name": tool_name,
         "call_id": resolved_call_id,
         "received_bytes": len(data),
@@ -148,12 +155,23 @@ async def deliver_script_result(
         "remote_dataset_complete": None,
         "redacted": False,
     }
+    if extra_source:
+        source.update(extra_source)
+    try:
+        payload: Any = json.loads(text)
+        extension = "json"
+        notice = "这是本次脚本 JSON 输出的部分预览。需要完整数据时请读取结果文件。"
+    except json.JSONDecodeError:
+        payload = text
+        extension = "txt"
+        notice = "这是本次脚本纯文本输出的部分预览。需要完整内容时请读取结果文件。"
     result = await deliver_large_result(
-        json.loads(text),
+        payload,
         data,
         context,
         source=source,
-        notice="这是本次脚本 JSON 输出的部分预览。需要完整数据时请读取结果文件。",
+        notice=notice,
+        extension=extension,
     )
     async with context.sessions() as db:
         if not await can_access_result_source(db, context.run_id, context.owner_id, source):
@@ -218,6 +236,7 @@ async def read_result_page(
         raise ValueError("结果偏移超出范围")
     fragment = text[offset : offset + max_chars]
     end = offset + len(fragment)
+    is_json = item.media_type == "application/json"
     return {
         "artifact_id": item.id,
         "sha256": digest,
@@ -227,10 +246,14 @@ async def read_result_page(
         "end_offset": end,
         "next_offset": end if end < len(text) else None,
         "text_fragment": fragment,
-        "fragment_format": "json_text_fragment",
+        "fragment_format": "json_text_fragment" if is_json else "plain_text_fragment",
         "complete": end == len(text),
         "source": item.tool_result,
-        "notice": "按 next_offset 连续拼接 text_fragment 至结尾后再解析完整 JSON。只读过部分时不能作全量结论。",
+        "notice": (
+            "按 next_offset 连续拼接 text_fragment 至结尾后再解析完整 JSON。只读过部分时不能作全量结论。"
+            if is_json
+            else "按 next_offset 连续拼接 text_fragment 至结尾可读取完整文本输出。只读过部分时不能作全量结论。"
+        ),
     }
 
 

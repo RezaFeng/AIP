@@ -1,7 +1,5 @@
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
 from app.core.enums.tool import ToolSchemaMode
 
@@ -75,7 +73,7 @@ class CodeSandboxSettings:
     enable_network_deny_policy: bool = True
     oci_runtime: str = ""
     storage_dir: str = ".run-private/tool-sandbox"
-    dependency_storage_dir: str = ".run-private/tool-dependencies"
+    dependency_storage_dir: str = ".run-private/tool-environments"
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,13 +97,13 @@ class McpSettings:
 
 
 @dataclass(frozen=True, slots=True)
-class WorkspaceSettings:
+class OrchestrationSettings:
 
     dispatch_enabled: bool = True
-    followup_enabled: bool = True
     deleted_retention_days: int = 30
     default_max_output_tokens: int = 4096
     code_sandbox_enabled: bool = True
+    max_parallel_subagents: int = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,7 +147,10 @@ class AppSettings:
     script_sandbox: ScriptSandboxSettings = field(default_factory=ScriptSandboxSettings)
     code_sandbox: CodeSandboxSettings = field(default_factory=CodeSandboxSettings)
     mcp: McpSettings = field(default_factory=McpSettings)
-    workspace: WorkspaceSettings = field(default_factory=WorkspaceSettings)
+    orchestration: OrchestrationSettings = field(default_factory=OrchestrationSettings)
+
+
+SKILL_PACKAGE_CACHE_SUBDIR = "packages"
 
 
 def resolve_sandbox_root(storage_dir: str | Path = ".run-private/tool-sandbox") -> Path:

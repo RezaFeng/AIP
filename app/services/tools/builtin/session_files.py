@@ -16,7 +16,6 @@ from app.core.enums.tool import BuiltinCapability, RecoveryPolicy, ToolEffect, T
 from app.core.settings import AppSettings, ArtifactStorageSettings
 from app.models.artifact import Artifact, ArtifactSource
 from app.models.run import AgentRun, RunArtifactRead
-from app.models.workspace import WorkspaceDispatch
 from app.services.artifacts.private_blob_store import delete_blob
 from app.services.artifacts.session_scope import (
     find_readable_session_file,
@@ -69,14 +68,12 @@ _DELETE_SESSION_FILE_ENTRY = ToolCatalogEntry(
 async def has_workspace_file_access(db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> bool:
     if not supports_tools(context.model):
         return False
-    workspace_chat = run.session_id is None and await db.scalar(
-        select(WorkspaceDispatch.thread_id).where(WorkspaceDispatch.fallback_run_id == run.id),
-    )
+    has_scope = run.session_id is not None or run.orchestration_thread_id is not None
     has_code_exec = (
         context.settings.code_sandbox.enabled
         and BuiltinCapability.CODE_EXECUTION.value in (run.agent_builtin_capabilities or ())
     )
-    return not (run.session_id is None and not workspace_chat and not has_code_exec)
+    return has_scope or has_code_exec
 
 
 async def _resolve_active_run(db: AsyncSession, context: ToolContext, runnable_config: RunnableConfig | None) -> AgentRun:
@@ -125,7 +122,8 @@ def read_session_file_tool(context: ToolContext) -> BaseTool:
         description=(
             "按字符偏移分页读取 list_session_files 或上下文元信息提供的上传附件或已生成交付物文本正文（支持 UTF-8 文本及常见 Office/PDF 文档正文抽取）。\n"
             "返回 JSON 包含 total_chars、offset、end_offset、has_more、next_offset 与 content；如 has_more 为 True，可按 next_offset 继续分页读取。\n"
-            "职责边界：严禁猜测不存在的 artifact_id；读取沙箱 /workspace 文本文件请用 read_workspace_file，读取返回了 delivery=stored 的超大 MCP/脚本工具输出请用 read_tool_result。"
+            "职责边界：严禁猜测不存在的 artifact_id；读取沙箱 /workspace 文本文件请用 read_workspace_file，"
+            "读取返回了 delivery=stored 的超大 MCP/脚本工具输出请用 read_tool_result。"
         ),
     )
     async def read_session_file(
@@ -210,7 +208,8 @@ def publish_workspace_file_tool(context: ToolContext) -> BaseTool:
         "publish_workspace_file",
         description=(
             "将沙箱 /workspace 中已存在的文本或二进制文件发布为用户可见的可下载交付物卡片（全局唯一交付发布入口，暂存为 PENDING 产物并在本轮完成后固化）。\n"
-            "何时必须调用：仅在对话正文中提及 /workspace/... 路径无法让用户下载文件；凡用户要求的报告、图表、表格、文档或成品文件在 /workspace 中生成并自检无误后，必须调用本工具正式发布。\n"
+            "何时必须调用：仅在对话正文中提及 /workspace/... 路径无法让用户下载文件；"
+            "凡用户要求的报告、图表、表格、文档或成品文件在 /workspace 中生成并自检无误后，必须调用本工具正式发布。\n"
             "何时避免调用：切勿发布临时草稿、调试日志、零散片段或仍在高频编辑中的中间版本以免向界面刷出多余卡片；同一文件定稿更新后再调用本工具覆盖更新（overwrite=True）。"
         ),
     )

@@ -11,8 +11,8 @@ class AskUserOptionIn(BaseModel):
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    label: str = Field(min_length=1, max_length=80, description="选项标题")
-    description: str | None = Field(default=None, max_length=200, description="可选的简短说明")
+    label: str = Field(min_length=1, max_length=80, description="选项标题", examples=["按月汇总"])
+    description: str | None = Field(default=None, max_length=200, description="可选的简短说明", examples=["输出自然月维度统计表"])
 
 
 class AskUserQuestionIn(BaseModel):
@@ -20,11 +20,16 @@ class AskUserQuestionIn(BaseModel):
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    question: str = Field(min_length=1, max_length=500, description="向用户提出的明确问题")
-    options: list[AskUserOptionIn] = Field(min_length=2, max_length=6, description="供用户选择的 2 到 6 个预设选项")
-    allow_multiple: bool = Field(default=False, description="是否允许多选")
-    allow_custom: bool = Field(default=True, description="是否允许填写补充说明")
-    custom_placeholder: str | None = Field(default=None, max_length=100, description="可选的自定义输入提示文本")
+    question: str = Field(min_length=1, max_length=500, description="向用户提出的明确问题", examples=["请选择报表汇总维度"])
+    options: list[AskUserOptionIn] = Field(
+        min_length=2,
+        max_length=6,
+        description="供用户选择的 2 到 6 个预设选项",
+        examples=[[{"label": "按月汇总"}, {"label": "按季度汇总"}]],
+    )
+    allow_multiple: bool = Field(default=False, description="是否允许多选", examples=[False])
+    allow_custom: bool = Field(default=True, description="是否允许填写补充说明", examples=[True])
+    custom_placeholder: str | None = Field(default=None, max_length=100, description="可选的自定义输入提示文本", examples=["输入其他时间范围"])
 
     @field_validator("options")
     @classmethod
@@ -42,8 +47,8 @@ class AskUserAnswerIn(BaseModel):
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    selected: list[str] = Field(default_factory=list, max_length=6, description="已选中的选项标题列表")
-    custom_text: str | None = Field(default=None, max_length=2000, description="可选的自定义补充文本")
+    selected: list[str] = Field(default_factory=list, max_length=6, description="已选中的选项标题列表", examples=[["按月汇总"]])
+    custom_text: str | None = Field(default=None, max_length=2000, description="可选的自定义补充文本", examples=["同时附带同比数据"])
 
 
 def validate_ask_user_answer(question: dict | None, raw_answer: dict | None) -> dict:

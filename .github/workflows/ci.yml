@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  backend-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python dependencies
+        run: uv sync --locked
+      - name: Run Ruff static checks
+        run: uvx ruff check app ypoint_cli migrations tests scripts sandbox local_run.py
+      - name: Run architecture, config SSOT, doc pointer, and metadata gates
+        run: uv run pytest -q tests/test_architecture_imports.py
+
+  frontend-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+      - name: Install frontend dependencies
+        run: npm --prefix web ci
+      - name: Run frontend architecture & CSS token checks
+        run: npm --prefix web run check:arch
+      - name: Typecheck and build frontend
+        run: npm --prefix web run typecheck && npm --prefix web run build

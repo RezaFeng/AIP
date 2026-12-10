@@ -11,8 +11,8 @@ from app.models.base import shanghai_datetime, shanghai_now
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunEvent, RunWorkerHeartbeat
 from app.services.agents.access import can_access_run_agent
+from app.services.runs.hooks import iter_run_access_guards
 from app.services.runs.lifecycle import LeaseMonitorError, RunConflictError, heartbeat_run, request_cancel
-from app.services.workspace.access import can_read_workspace_sources
 
 
 WORKER_STALE_SECONDS = 20
@@ -226,12 +226,17 @@ async def watch_run(
                             or row.provider_status != 1
                             or row.provider_deleted != 0
                         )
+                    access_denied = not await can_access_run_agent(db, run.agent_id, run.owner_id)
+                    if not access_denied:
+                        for guard in iter_run_access_guards():
+                            if not await guard(db, run, run.owner_id):
+                                access_denied = True
+                                break
                     if (
                         row.user_status != 1
                         or row.user_deleted != 0
                         or invalid_model
-                        or not await can_access_run_agent(db, run.agent_id, run.owner_id)
-                        or not await can_read_workspace_sources(db, run)
+                        or access_denied
                     ):
                         await request_cancel(db, run_id, run.owner_id)
                         should_cancel = True

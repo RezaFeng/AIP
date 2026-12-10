@@ -24,7 +24,6 @@ from app.core.enums.common import MessageRole
 from app.core.enums.tool import ToolSchemaMode
 from app.core.enums.model import ContextBudgetScope, UpstreamRetryOperation
 from app.core.enums.run import RunEventType, RunModelFailureReason, RunState
-from app.core.settings import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
 from app.models.artifact import Artifact
 from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage
 from app.schemas.task_list import TASK_LIST_TOOL_NAME
@@ -32,7 +31,6 @@ from app.services.harness.prompts import (
     CONVERSATION_SUMMARY_PROMPT,
     append_ephemeral_reminders,
     build_compacted_summary_message,
-    build_system_prompt,
     extract_compaction_summary,
 )
 from app.services.providers.invocation import ModelRetryWindowExpired, invoke_with_provider_retry, reported_model_usage
@@ -347,7 +345,8 @@ def sanitize_messages_for_model(messages: Sequence[BaseMessage]) -> list[BaseMes
                     for block in kept_blocks
                     if isinstance(block, dict) and block.get("type") == "text"
                 )
-                msg = msg.model_copy(update={"content": text_only if all(isinstance(b, dict) and b.get("type") == "text" for b in kept_blocks) else kept_blocks})
+                all_text = all(isinstance(b, dict) and b.get("type") == "text" for b in kept_blocks)
+                msg = msg.model_copy(update={"content": text_only if all_text else kept_blocks})
         if isinstance(msg, AIMessage) and msg.additional_kwargs:
             cleaned_kwargs = {
                 k: v
@@ -388,7 +387,9 @@ def mask_old_tool_observations(
     if input_budget is None:
         return items
     threshold = int(input_budget * 0.55)
-    if count_context_tokens(items) <= threshold:
+    high_priority_threshold = int(input_budget * 0.72)
+    current_tokens = count_context_tokens(items)
+    if current_tokens <= threshold:
         return items
     tool_indices = [idx for idx, msg in enumerate(items) if isinstance(msg, ToolMessage)]
     if len(tool_indices) <= keep_recent_tools:
@@ -397,6 +398,13 @@ def mask_old_tool_observations(
     masked_call_ids: set[str] = set()
     for idx in sorted(maskable):
         msg = items[idx]
+        msg_artifact = getattr(msg, "artifact", None)
+        if (
+            isinstance(msg_artifact, dict)
+            and msg_artifact.get("preserve_priority") == "high"
+            and current_tokens <= high_priority_threshold
+        ):
+            continue
         if isinstance(msg, ToolMessage) and msg.tool_call_id:
             masked_call_ids.add(msg.tool_call_id)
         if isinstance(msg.content, list):
@@ -434,9 +442,14 @@ def mask_old_tool_observations(
             artifact_ref = ""
         preview = text[:240].replace("\n", " ")
         tool_label = msg.name or "tool"
+        reload_hint = (
+            msg_artifact["reload_hint"]
+            if isinstance(msg_artifact, dict) and isinstance(msg_artifact.get("reload_hint"), str) and msg_artifact["reload_hint"].strip()
+            else "如需回看完整正文可调用 read_tool_result 或 read_session_file。"
+        )
         masked = (
             f"[已折叠较早工具 {tool_label} 原始输出（原长 {len(text)} 字符{artifact_ref}）；"
-            f"如需回看完整正文可调用 read_tool_result 或 read_session_file。摘要前缀：{preview}...]"
+            f"{reload_hint}摘要前缀：{preview}...]"
         )
         items[idx] = msg.model_copy(update={"content": masked})
     if masked_call_ids:

@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import re
 import time
@@ -16,9 +17,7 @@ from app.core.enums.tool import SandboxBackendMode, SandboxLeaseState
 from app.core.settings import AppSettings
 from app.models.base import shanghai_now
 from app.models.run import AgentRun
-from app.models.session import AgentSession
 from app.models.tool import SandboxLease
-from app.models.workspace import WorkspaceDispatch
 from app.services.artifacts.private_blob_store import delete_blob, read_blob, write_bytes_blob
 from app.services.artifacts.session_scope import resolve_sandbox_input_artifacts
 from app.services.artifacts.store import artifact_root
@@ -26,7 +25,18 @@ from app.services.sandbox.bwrap import LocalBwrapBackend
 from app.services.sandbox.contract import MAX_WORKSPACE_BYTES, SandboxBackend, SandboxInstance
 from app.services.sandbox.opensandbox import OpenSandboxBackend
 
-SandboxSkillPackageLoader = Callable[[AsyncSession, str, int], Awaitable[dict[str, bytes]]]
+@dataclass(frozen=True, slots=True)
+class SandboxSkillFileSpec:
+    rel_path: str
+    sha256: str
+    byte_size: int
+    read_bytes: Callable[[], Awaitable[bytes]]
+
+
+SandboxSkillPackageLoader = Callable[
+    [async_sessionmaker[AsyncSession], str, int, AppSettings],
+    Awaitable[Sequence[SandboxSkillFileSpec]],
+]
 _SANDBOX_SKILL_PACKAGE_LOADER: SandboxSkillPackageLoader | None = None
 
 
@@ -55,7 +65,7 @@ class SandboxScope:
     scope_key: str
     owner_id: int
     session_id: str | None
-    workspace_thread_id: str | None
+    orchestration_thread_id: str | None
     persistent: bool
 
 
@@ -67,32 +77,31 @@ class ManagedSandboxHandle:
     synced_inputs: dict[str, dict[str, str | int]]
     mounted_inputs: list[dict[str, str | int]] = field(default_factory=list)
     last_renewed_at: float = 0.0
-    skills_hydrated: bool = False
+    hydrated_skill_revision: int | None = None
 
 
 async def resolve_sandbox_scope(db: AsyncSession, run: AgentRun) -> SandboxScope:
+    if run.orchestration_thread_id:
+        return SandboxScope(
+            scope_key=_safe_scope_token(f"u{run.owner_id}:orch:{run.orchestration_thread_id}"),
+            owner_id=run.owner_id,
+            session_id=None,
+            orchestration_thread_id=run.orchestration_thread_id,
+            persistent=True,
+        )
     if run.session_id:
         return SandboxScope(
             scope_key=_safe_scope_token(f"u{run.owner_id}:session:{run.session_id}"),
             owner_id=run.owner_id,
             session_id=run.session_id,
-            workspace_thread_id=None,
-            persistent=True,
-        )
-    thread_id = await db.scalar(select(WorkspaceDispatch.thread_id).where(WorkspaceDispatch.fallback_run_id == run.id))
-    if thread_id:
-        return SandboxScope(
-            scope_key=_safe_scope_token(f"u{run.owner_id}:workspace:{thread_id}"),
-            owner_id=run.owner_id,
-            session_id=None,
-            workspace_thread_id=thread_id,
+            orchestration_thread_id=None,
             persistent=True,
         )
     return SandboxScope(
         scope_key=_safe_scope_token(f"u{run.owner_id}:run:{run.id}"),
         owner_id=run.owner_id,
         session_id=None,
-        workspace_thread_id=None,
+        orchestration_thread_id=None,
         persistent=False,
     )
 
@@ -104,6 +113,11 @@ class SandboxSessionManager:
         self._ephemeral_instances: dict[str, SandboxInstance] = {}
         self._active_instances: dict[str, SandboxInstance] = {}
         self._run_handles: dict[str, ManagedSandboxHandle] = {}
+        self._run_skill_revision: dict[str, int] = {}
+
+    def notify_run_skill_activated(self, run_id: str) -> None:
+        """通知沙箱管理器当前 Run 激活了新的 Skill，下次沙箱操作将按哈希差量水合 /skills。"""
+        self._run_skill_revision[run_id] = self._run_skill_revision.get(run_id, 0) + 1
 
     @property
     def backend(self) -> SandboxBackend:
@@ -217,10 +231,11 @@ class SandboxSessionManager:
             max_input_bytes=max_input_bytes,
             extra_input_ids=extra_input_ids,
         )
-        skill_blobs: dict[str, bytes] = {}
-        if not handle.skills_hydrated and _SANDBOX_SKILL_PACKAGE_LOADER is not None:
-            async with sessions() as db:
-                skill_blobs = await _SANDBOX_SKILL_PACKAGE_LOADER(db, run.id, run.owner_id)
+        current_skill_rev = self._run_skill_revision.get(run.id, 0)
+        need_skill_sync = handle.hydrated_skill_revision != current_skill_rev and _SANDBOX_SKILL_PACKAGE_LOADER is not None
+        skill_specs: list[SandboxSkillFileSpec] = []
+        if need_skill_sync:
+            skill_specs = list(await _SANDBOX_SKILL_PACKAGE_LOADER(sessions, run.id, run.owner_id, settings))
 
         root = artifact_root(settings.artifact)
         desired_names = {safe_name for safe_name, _ in desired_inputs}
@@ -265,18 +280,36 @@ class SandboxSessionManager:
                 {"artifact_id": item.id, "filename": safe_name, "path": f"/input/{safe_name}", "byte_size": item.byte_size}
             )
 
-        if not handle.skills_hydrated:
-            for virtual_path, raw_blob in skill_blobs.items():
-                rel_skill_path = virtual_path.lstrip("/")
-                digest = hashlib.sha256(raw_blob).hexdigest()
+        if need_skill_sync:
+            desired_skill_keys = {f"skill:{spec.rel_path.lstrip('/')}" for spec in skill_specs}
+            for old_key in list(new_synced.keys()):
+                if old_key.startswith("skill:") and old_key not in desired_skill_keys:
+                    stale_rel = old_key.removeprefix("skill:")
+                    with suppress(FileNotFoundError, ValueError, OSError):
+                        await handle.instance.delete_skill_file(stale_rel)
+                    del new_synced[old_key]
+                    changed = True
+
+            pending_specs: list[tuple[str, str, SandboxSkillFileSpec]] = []
+            for spec in skill_specs:
+                rel_skill_path = spec.rel_path.lstrip("/")
                 sync_key = f"skill:{rel_skill_path}"
                 existing_skill = new_synced.get(sync_key)
-                if isinstance(existing_skill, dict) and existing_skill.get("sha256") == digest and existing_skill.get("byte_size") == len(raw_blob):
+                if (
+                    isinstance(existing_skill, dict)
+                    and existing_skill.get("sha256") == spec.sha256
+                    and existing_skill.get("byte_size") == spec.byte_size
+                ):
                     continue
-                await handle.instance.write_file(rel_skill_path, raw_blob, append=False)
-                new_synced[sync_key] = {"sha256": digest, "byte_size": len(raw_blob)}
-                changed = True
-            handle.skills_hydrated = True
+                pending_specs.append((sync_key, rel_skill_path, spec))
+
+            if pending_specs:
+                fetched_blobs = await asyncio.gather(*(spec.read_bytes() for _, _, spec in pending_specs))
+                for (sync_key, rel_skill_path, spec), raw_blob in zip(pending_specs, fetched_blobs, strict=True):
+                    await handle.instance.write_skill_file(rel_skill_path, raw_blob)
+                    new_synced[sync_key] = {"sha256": spec.sha256, "byte_size": len(raw_blob)}
+                    changed = True
+            handle.hydrated_skill_revision = current_skill_rev
 
         handle.mounted_inputs = mounted_summary
         if changed:
@@ -320,7 +353,7 @@ class SandboxSessionManager:
                             scope_key=scope.scope_key,
                             owner_id=scope.owner_id,
                             session_id=scope.session_id,
-                            workspace_thread_id=scope.workspace_thread_id,
+                            orchestration_thread_id=scope.orchestration_thread_id,
                             provider=self._backend.backend_name,
                             sandbox_id=instance.sandbox_id,
                             jupyter_context_id=instance.context_id,
@@ -361,6 +394,7 @@ class SandboxSessionManager:
 
     async def close_run(self, run_id: str) -> None:
         self._run_handles.pop(run_id, None)
+        self._run_skill_revision.pop(run_id, None)
         ephemeral = self._ephemeral_instances.pop(run_id, None)
         if ephemeral is not None:
             self._active_instances.pop(ephemeral.sandbox_id, None)
@@ -369,6 +403,7 @@ class SandboxSessionManager:
 
     async def aclose(self) -> None:
         self._run_handles.clear()
+        self._run_skill_revision.clear()
         for inst in list(self._ephemeral_instances.values()):
             self._active_instances.pop(inst.sandbox_id, None)
             with suppress(Exception):
@@ -387,18 +422,10 @@ async def _is_lease_busy(db: AsyncSession, lease: SandboxLease) -> bool:
             .limit(1)
         )
         return busy is not None
-    if lease.workspace_thread_id:
-        child_sessions = select(AgentSession.id).where(AgentSession.workspace_thread_id == lease.workspace_thread_id)
-        fallback_runs = select(WorkspaceDispatch.fallback_run_id).where(
-            WorkspaceDispatch.thread_id == lease.workspace_thread_id,
-            WorkspaceDispatch.fallback_run_id.is_not(None),
-        )
+    if lease.orchestration_thread_id:
         busy = await db.scalar(
             select(AgentRun.id)
-            .where(
-                AgentRun.state.in_(active_states),
-                (AgentRun.session_id.in_(child_sessions)) | (AgentRun.id.in_(fallback_runs)),
-            )
+            .where(AgentRun.orchestration_thread_id == lease.orchestration_thread_id, AgentRun.state.in_(active_states))
             .limit(1)
         )
         return busy is not None
@@ -443,7 +470,7 @@ async def hibernate_expired_sandboxes(
             with suppress(Exception):
                 inst = await backend.connect_session_sandbox(lease.sandbox_id, context_id=lease.jupyter_context_id)
             if inst is not None:
-                if lease.session_id or lease.workspace_thread_id:
+                if lease.session_id or lease.orchestration_thread_id:
                     try:
                         archive = await inst.export_workspace_tar()
                         if archive:
@@ -456,7 +483,7 @@ async def hibernate_expired_sandboxes(
                 with suppress(Exception):
                     await inst.destroy()
 
-        target_state = SandboxLeaseState.HIBERNATED if (lease.session_id or lease.workspace_thread_id) else SandboxLeaseState.DESTROYED
+        target_state = SandboxLeaseState.HIBERNATED if (lease.session_id or lease.orchestration_thread_id) else SandboxLeaseState.DESTROYED
         async with sessions.begin() as db:
             row = await db.get(SandboxLease, lease.id)
             if row is None or row.state != SandboxLeaseState.ACTIVE:
@@ -485,17 +512,17 @@ async def destroy_scope_sandbox(
     *,
     owner_id: int,
     session_id: str | None = None,
-    workspace_thread_id: str | None = None,
+    orchestration_thread_id: str | None = None,
     backend: SandboxBackend | None = None,
     settings: AppSettings | None = None,
 ) -> None:
-    if not session_id and not workspace_thread_id:
+    if not session_id and not orchestration_thread_id:
         return
     active_settings = settings if settings is not None else AppSettings()
     active_backend = backend if backend is not None else resolve_default_sandbox_backend(active_settings)
     owns_backend = backend is None
     scope_key = _safe_scope_token(
-        f"u{owner_id}:session:{session_id}" if session_id else f"u{owner_id}:workspace:{workspace_thread_id}"
+        f"u{owner_id}:session:{session_id}" if session_id else f"u{owner_id}:orch:{orchestration_thread_id}"
     )
     sandbox_id: str | None = None
     context_id: str | None = None

@@ -1,13 +1,20 @@
+import ast
 import asyncio
+from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+import hashlib
 import json
+import re
 from typing import Any
 from uuid import uuid4
 
 from jsonschema import Draft202012Validator, ValidationError
+from jsonschema.exceptions import SchemaError
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, StructuredTool
+from packaging.requirements import InvalidRequirement, Requirement
+from packaging.utils import canonicalize_name
 from sqlalchemy import or_, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -15,9 +22,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.custom_exception import CustomException
 from app.core.enums.common import Visibility
 from app.core.enums.run import RunCallKind, RunState
-from app.core.enums.skill import SkillActivityPhase
 from app.core.enums.tool import (
     RecoveryPolicy,
+    ScriptLanguage,
     ToolApprovalMode,
     ToolBlockReason,
     ToolCallability,
@@ -31,18 +38,10 @@ from app.core.enums.tool import (
 from app.core.settings import AppSettings, McpSettings
 from app.models.base import shanghai_now
 from app.models.run import AgentRun
-from app.models.skill import RunSkill, Skill, SkillScript
 from app.models.tool import AgentTool, RunTool, ToolInvocation, UserTool, UserToolVersion
 from app.services.auth.identity import audit
 from app.services.runs.lifecycle import request_cancel
 from app.services.tools.builtin.tool_results import deliver_script_result
-from app.services.tools.definitions import (
-    list_builtin_tools,
-    model_tool_name,
-    tool_display_name,
-    validate_tool_definition,
-    version_fields,
-)
 from app.services.tools.execution import (
     ScriptInputToolError,
     ToolArgumentsError,
@@ -63,6 +62,7 @@ from app.services.tools.registry import (
     ToolSearchMetadata,
     ToolSourceContext,
     ToolSpec,
+    list_builtin_tools,
 )
 from app.services.sandbox.script_runner import (
     SandboxConfigurationError,
@@ -76,14 +76,101 @@ from app.services.sandbox.script_runner import (
 )
 from app.services.sandbox.sessions import resolve_default_sandbox_backend
 
+TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+MAX_SOURCE_BYTES = 64 * 1024
+MAX_SCHEMA_BYTES = 16 * 1024
+
+
+def normalize_requirements(items: list[str] | None) -> list[str]:
+    if items is None:
+        return []
+    if not isinstance(items, list) or len(items) > 32:
+        raise ValueError("Python 依赖最多 32 项")
+    result = set()
+    for item in items:
+        if not isinstance(item, str) or not 1 <= len(item.encode()) <= 256 or "\n" in item or "\r" in item:
+            raise ValueError("每项依赖必须是 256 字节内的单行包声明")
+        try:
+            requirement = Requirement(item.strip())
+        except InvalidRequirement as exc:
+            raise ValueError("依赖需使用标准包名和版本约束，不接受文件路径或 pip 选项") from exc
+        if requirement.url is not None:
+            raise ValueError("依赖不接受 URL、Git 或本地文件引用")
+        requirement.name = canonicalize_name(requirement.name)
+        result.add(str(requirement))
+    return sorted(result)
+
+
+def tool_display_name(tool: UserTool) -> str:
+    return tool.display_name or tool.name
+
+
+def model_tool_name(tool: UserTool) -> str:
+    return f"user_tool_{tool.id}_{tool.name}"
+
+
+def tool_name_aliases(tools: list[UserTool], reserved_names: set[str] | frozenset[str]) -> dict[str, str]:
+    counts = Counter(tool.name for tool in tools)
+    reserved = set(reserved_names) | {model_tool_name(tool) for tool in tools}
+    return {tool.name: model_tool_name(tool) for tool in tools if counts[tool.name] == 1 and tool.name not in reserved}
+
+
+def validate_tool_definition(kind: str, name: str, fields: dict) -> tuple[str, str, bool, str]:
+    if TOOL_NAME_RE.fullmatch(name) is None:
+        raise ValueError("Tool 内部调用标识只能使用小写字母、数字和下划线，且以字母开头")
+    if kind != ToolKind.SCRIPT:
+        raise ValueError("Tool 仅支持脚本类型，MCP 工具请通过 MCP 连接管理")
+    schema = fields.get("input_schema")
+    if not isinstance(schema, dict) or schema.get("type") != "object":
+        raise ValueError("Tool 参数结构必须是对象型 JSON Schema（type: object），不能提交示例参数或返回结果")
+    if len(json.dumps(schema).encode()) > MAX_SCHEMA_BYTES:
+        raise ValueError("Tool 参数结构不能超过 16 KiB")
+    try:
+        Draft202012Validator.check_schema(schema)
+    except SchemaError as exc:
+        raise ValueError("Tool 参数 JSON Schema 无效") from exc
+    requirements = normalize_requirements(fields.get("requirements"))
+    if requirements and fields.get("script_language") != ScriptLanguage.PYTHON:
+        raise ValueError("只有 Python 脚本 Tool 可以声明 pip 依赖")
+    language, source = fields.get("script_language"), fields.get("source_code")
+    if language not in ScriptLanguage or not isinstance(source, str) or not 1 <= len(source.encode()) <= MAX_SOURCE_BYTES:
+        raise ValueError("脚本需提供 64 KiB 内的 Python 或 Bash 源码")
+    if language == ScriptLanguage.PYTHON:
+        try:
+            ast.parse(source)
+        except SyntaxError as exc:
+            raise ValueError("Python 脚本语法无效") from exc
+    effect = ToolEffect.READ
+    approval = bool(fields.get("requires_approval", False))
+    fields["requirements"] = requirements
+    fields["recovery_policy"] = RecoveryPolicy.SAFE
+    fields["requires_approval"] = approval
+    fields["effect"] = effect
+    digest = hashlib.sha256(json.dumps(fields, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
+    return effect, kind, approval, digest
+
+
+def version_fields(body: dict, previous: UserToolVersion | None = None) -> dict:
+    keys = (
+        "requirements",
+        "input_schema",
+        "script_language",
+        "source_code",
+        "recovery_policy",
+        "requires_approval",
+    )
+    fields = {key: getattr(previous, key) if previous is not None else None for key in keys}
+    fields.update({key: value for key, value in body.items() if key in keys})
+    if fields.get("requirements") is None:
+        fields["requirements"] = []
+    if fields.get("requires_approval") is None:
+        fields["requires_approval"] = False
+    return fields
+
+
 RunToolSnapshotter = Callable[[AsyncSession, str, int, int, McpSettings | None], Awaitable[Any]]
-ManagedScriptResourceResolver = Callable[
-    [AsyncSession, str, int, UserTool, UserToolVersion, bool, str],
-    Awaitable[dict[str, Any]],
-]
 
 _RUN_TOOL_SNAPSHOTTERS: dict[str, RunToolSnapshotter] = {}
-_MANAGED_SCRIPT_RESOURCE_RESOLVER: ManagedScriptResourceResolver | None = None
 
 
 def register_run_tool_snapshotter(name: str, snapshotter: RunToolSnapshotter) -> None:
@@ -92,11 +179,6 @@ def register_run_tool_snapshotter(name: str, snapshotter: RunToolSnapshotter) ->
 
 def unregister_run_tool_snapshotter(name: str) -> None:
     _RUN_TOOL_SNAPSHOTTERS.pop(name, None)
-
-
-def register_managed_script_resource_resolver(resolver: ManagedScriptResourceResolver) -> None:
-    global _MANAGED_SCRIPT_RESOURCE_RESOLVER
-    _MANAGED_SCRIPT_RESOURCE_RESOLVER = resolver
 
 
 def can_access_script_tool(tool: UserTool, actor_id: int) -> bool:
@@ -197,7 +279,6 @@ async def selected_tools(db: AsyncSession, tool_ids: list[int], actor_id: int) -
         version = versions_by_pair.get((item.id, item.current_version))
         if (
             item.is_deleted != 0
-            or item.skill_id is not None
             or item.kind != ToolKind.SCRIPT
             or not item.enabled
             or version is None
@@ -219,7 +300,6 @@ async def snapshot_run_tools(db: AsyncSession, run_id: str, agent_id: int, actor
             select(UserTool).where(
                 UserTool.id.in_([row.tool_id for row in rows]),
                 UserTool.is_deleted == 0,
-                UserTool.skill_id.is_(None),
                 UserTool.kind == ToolKind.SCRIPT,
                 UserTool.enabled.is_(True),
             ),
@@ -255,21 +335,6 @@ async def snapshot_run_tools(db: AsyncSession, run_id: str, agent_id: int, actor
         )
 
 
-async def _resolve_managed_script_resources(
-    db: AsyncSession,
-    run_id: str,
-    actor_id: int,
-    tool: UserTool,
-    version: UserToolVersion,
-    *,
-    read_files: bool,
-    sandbox_storage_dir: str = ".run-private/tool-sandbox",
-) -> dict[str, Any]:
-    if _MANAGED_SCRIPT_RESOURCE_RESOLVER is None:
-        raise CustomException(status_code=409, custom_code=10005, detail="Skill 脚本授权已失效")
-    return await _MANAGED_SCRIPT_RESOURCE_RESOLVER(db, run_id, actor_id, tool, version, read_files, sandbox_storage_dir)
-
-
 async def _validate_run_tool_row(
     db: AsyncSession,
     run_id: str,
@@ -279,6 +344,7 @@ async def _validate_run_tool_row(
     tool: UserTool | None = None,
     version: UserToolVersion | None = None,
 ) -> tuple[UserTool, UserToolVersion]:
+    del run_id
     tool = tool if tool is not None else await db.get(UserTool, row.tool_id)
     if version is None:
         version = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == row.tool_id, UserToolVersion.version == row.tool_version))
@@ -295,8 +361,6 @@ async def _validate_run_tool_row(
     decision = script_tool_callability(tool, version, actor_id)
     if decision["status"] == ToolCallability.BLOCKED:
         raise CustomException(status_code=409, custom_code=10005, detail=decision["message"])
-    if tool.skill_id is not None:
-        await _resolve_managed_script_resources(db, run_id, actor_id, tool, version, read_files=False)
     return tool, version
 
 
@@ -382,24 +446,6 @@ async def authorize_user_tool_call(
         raise PermissionError("Tool 授权已失效") from exc
     display_name = tool_display_name(item)
     call_kind = RunCallKind.TOOL
-    skill_phase = None
-    if item.skill_id is not None:
-        binding = await db.execute(
-            select(SkillScript, Skill, RunSkill)
-            .join(Skill, Skill.id == SkillScript.skill_id)
-            .join(RunSkill, RunSkill.skill_id == Skill.id)
-            .where(
-                SkillScript.tool_id == item.id,
-                SkillScript.package_hash == version.content_hash,
-                RunSkill.run_id == run.id,
-            ),
-        )
-        fixed_script = binding.first()
-        if fixed_script is not None:
-            script, skill, fixed = fixed_script
-            call_kind = RunCallKind.SKILL
-            skill_phase = SkillActivityPhase.SCRIPT
-            display_name = f"{skill.name}@v{fixed.skill_version} / {script.path}"
     call_timeout = effective_tool_timeout(run.tool_timeout_seconds, kind=ToolKind.SCRIPT, settings=settings)
     verified = VerifiedToolSnapshot(
         run_id=run.id,
@@ -411,7 +457,6 @@ async def authorize_user_tool_call(
     return ToolCallAuthResult(
         call_kind=call_kind,
         display_name=display_name,
-        skill_phase=skill_phase,
         call_timeout=call_timeout,
         record_invocation=True,
         audit_target=InvocationAuditTarget(tool_id=item.id, tool_version=version.version),
@@ -427,7 +472,11 @@ class ScriptToolSource:
     call_kind = RunCallKind.TOOL
 
     async def specs(self, db: AsyncSession, run: AgentRun, *, context: ToolSourceContext) -> Sequence[ToolSpec]:
-        user_tools = list(context.run_tools) if context.run_tools is not None else await load_run_tools(db, run.id, run.owner_id, run=run, settings=context.settings.mcp)
+        user_tools = (
+            list(context.run_tools)
+            if context.run_tools is not None
+            else await load_run_tools(db, run.id, run.owner_id, run=run, settings=context.settings.mcp)
+        )
         selected_pairs = [(definition, version) for definition, version in user_tools if definition.kind == self.tool_kind]
         if not selected_pairs:
             return ()
@@ -528,37 +577,15 @@ class ScriptToolSource:
                 active_call_id=runtime.tool_call_id,
             )
             verified = runtime.verified_snapshot if isinstance(runtime.verified_snapshot, VerifiedToolSnapshot) else None
-            package_options = {}
             try:
                 if verified is not None and verified.run_id == run.id and verified.tool_id == tool_id:
                     selected, selected_version = verified.tool, verified.version
                     timeout = effective_tool_timeout(verified.tool_timeout_seconds, kind=selected.kind, settings=active_settings)
-                    if selected.skill_id is not None:
-                        async with sessions() as current_db:
-                            package_options = await _resolve_managed_script_resources(
-                                current_db,
-                                run.id,
-                                run.owner_id,
-                                selected,
-                                selected_version,
-                                read_files=True,
-                                sandbox_storage_dir=active_settings.script_sandbox.storage_dir,
-                            )
                 else:
                     async with sessions() as current_db:
                         current = await tool_ctx.require_active(current_db, enabled=lambda item: item.id == run.id)
                         selected, selected_version = await load_run_tool(current_db, run.id, run.owner_id, tool_id, run=current)
                         timeout = effective_tool_timeout(current.tool_timeout_seconds, kind=selected.kind, settings=active_settings)
-                        if selected.skill_id is not None:
-                            package_options = await _resolve_managed_script_resources(
-                                current_db,
-                                run.id,
-                                run.owner_id,
-                                selected,
-                                selected_version,
-                                read_files=True,
-                                sandbox_storage_dir=active_settings.script_sandbox.storage_dir,
-                            )
                 validate_tool_arguments(selected_version.input_schema, arguments)
                 language, source = selected_version.script_language, selected_version.source_code
                 environment = await require_script_environment(selected_version, settings=active_settings.script_sandbox)
@@ -578,7 +605,6 @@ class ScriptToolSource:
                     arguments,
                     timeout,
                     **options,
-                    **package_options,
                     settings=active_settings.script_sandbox,
                     sandbox_backend=source_context.sandbox_manager.backend if source_context.sandbox_manager is not None else None,
                 )
@@ -591,7 +617,7 @@ class ScriptToolSource:
                             "error": ToolFeedbackFailure.SCRIPT_INPUT_REJECTED,
                             "message": str(exc),
                             "retryable": True,
-                            "guidance": "脚本已执行并拒绝本次输入。请依据校验提示和 Skill 规则修正真实参数，"
+                            "guidance": "脚本已执行并拒绝本次输入。请依据校验提示与参数 Schema 修正真实参数，"
                             "使用新的调用 ID 再调用；不要删除真实发现项或编造审核依据。",
                         },
                         ensure_ascii=False,
@@ -663,7 +689,6 @@ async def _owned_script_tool(db: AsyncSession, tool_id: int, actor_id: int, *, l
         UserTool.id == tool_id,
         UserTool.owner_id == actor_id,
         UserTool.is_deleted == 0,
-        UserTool.skill_id.is_(None),
         UserTool.kind == ToolKind.SCRIPT,
     )
     tool = await db.scalar(statement.with_for_update() if lock else statement)
@@ -688,7 +713,6 @@ async def list_user_tool_catalog(db: AsyncSession, actor_id: int) -> dict:
             select(UserTool)
             .where(
                 UserTool.is_deleted == 0,
-                UserTool.skill_id.is_(None),
                 UserTool.kind == ToolKind.SCRIPT,
                 or_(UserTool.owner_id == actor_id, (UserTool.visibility == Visibility.PUBLIC) & UserTool.enabled.is_(True)),
             )
@@ -782,7 +806,6 @@ async def get_user_tool_detail(db: AsyncSession, tool_id: int, actor_id: int) ->
     tool = await db.get(UserTool, tool_id)
     if (
         tool is None
-        or tool.skill_id is not None
         or tool.kind != ToolKind.SCRIPT
         or tool.is_deleted != 0
         or tool.owner_id != actor_id
@@ -959,3 +982,29 @@ async def retry_user_tool_environment(
     audit(db, "tool.environment_retried", actor_id=actor_id, target_id=tool.id)
     await db.commit()
     return await _callable_tool_output(db, tool, actor_id)
+
+
+async def list_authorized_agent_tool_summaries(
+    db: AsyncSession,
+    agent_ids: Sequence[int],
+    *,
+    limit_per_agent: int = 16,
+) -> dict[int, list[str]]:
+    """批量汇总指定 Agent 绑定的可用脚本工具摘要，供多 Agent 名册展示。"""
+    unique_ids = list(dict.fromkeys(agent_ids))
+    if not unique_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(AgentTool.agent_id, UserTool.display_name, UserTool.name, UserTool.description)
+            .join(UserTool, UserTool.id == AgentTool.tool_id)
+            .where(AgentTool.agent_id.in_(unique_ids), UserTool.enabled.is_(True), UserTool.is_deleted == 0)
+            .order_by(AgentTool.agent_id, UserTool.id),
+        )
+    ).all()
+    summaries: dict[int, list[str]] = {}
+    for aid, display_name, tool_name, tool_desc in rows:
+        bucket = summaries.setdefault(aid, [])
+        if len(bucket) < limit_per_agent:
+            bucket.append(f"{display_name or tool_name}: {(tool_desc or '')[:100]}")
+    return summaries

@@ -13,7 +13,7 @@ import { sessionDirectoryParams, usePageLocation } from "@/layout/page-location"
 import { terminalRunStates } from "@/lib/run-diagnostics";
 import RunStatus from "./RunStatus";
 import RunTraceDetails from "./RunTraceDetails";
-import { callLabels, callStates, historyReturnHref, positiveInteger, runHref, sessionHref, traceTime, workspaceRunHref, workspaceSourceHref, type TraceNode, type WorkspaceRunPage } from "./run-view";
+import { callLabels, callStates, historyReturnHref, orchestrationRunHref, orchestrationSourceHref, positiveInteger, runHref, sessionHref, traceTime, type OrchestrationRunPage, type TraceNode } from "./run-view";
 import { useRunTrace } from "./useRunTrace";
 import "@/styles/sessions.css";
 import "@/styles/run-trace.css";
@@ -70,30 +70,28 @@ function Timeline({ nodes, selected, select, base, end, loading }: {
   </section>;
 }
 
-function WorkspaceRelation({ run, thread, turn }: { run: SessionRun; thread: string; turn: number }) {
-  const load = useCallback(() => request<WorkspaceRunPage>("/workspace/threads/" + encodeURIComponent(thread) + "?" +
+function OrchestrationRelation({ run, thread, turn }: { run: SessionRun; thread: string; turn: number }) {
+  const load = useCallback(() => request<OrchestrationRunPage>("/orchestration/threads/" + encodeURIComponent(thread) + "?" +
     new URLSearchParams({ limit: "20", before_turn: String(turn + 1) })), [thread, turn]);
   const { data, loading, error, refresh } = useResourceQuery(load, null);
   const match = data?.turns.find(row => row.turn === turn && row.run_id === run.id);
   if (loading) return <Skeleton.Input size="small" active />;
-  if (error) return <Alert showIcon type="warning" message="工作区轮次暂时不可读"
+  if (error) return <Alert showIcon type="warning" message="协作轮次暂时不可读"
     action={<Button size="small" onClick={() => void refresh()}>重试</Button>} />;
   if (!match || !data) return null;
   const members = data.turns.filter(row => row.turn === turn);
   const summary = data.coordination?.[turn]?.summary?.sources ?? [];
   const resumedFrom = data.resumed_from?.[turn];
-  const followup = data.coordination?.[turn]?.followup;
-  return <section className="trace-relation" aria-label="工作区轮次">
+  return <section className="trace-relation" aria-label="协作轮次">
     <header><strong><Bot size={16} aria-hidden />{data.title} · 第 {turn} 轮</strong>
-      <Link to={workspaceSourceHref(thread, turn, run.id)}>返回工作区轮次</Link></header>
+      <Link to={orchestrationSourceHref(thread, turn, run.id)}>返回协作轮次</Link></header>
     {members.length > 1 && <ul>{members.map(row => <li key={row.run_id}>
-      {row.run_id === run.id ? <strong>{row.name}</strong> : <Link to={workspaceRunHref(row.run_id, thread, row.turn)}>{row.name}</Link>}
+      {row.run_id === run.id ? <strong>{row.name}</strong> : <Link to={orchestrationRunHref(row.run_id, thread, row.turn)}>{row.name}</Link>}
       <RunStatus state={row.state} />
     </li>)}</ul>}
     {resumedFrom != null && <p>续自第 {resumedFrom} 轮</p>}
-    {followup && <p>成员补证 · <Link to={workspaceRunHref(followup.requester_run_id, thread, turn)}>发起补证的 Run</Link></p>}
     {summary.some(source => source.turn !== turn) && <p>历史交付来源 · {summary.filter(source => source.turn !== turn).map(source =>
-      <Link key={source.run_id} to={workspaceRunHref(source.run_id, thread, source.turn)}>{source.name}（第 {source.turn} 轮）</Link>)}</p>}
+      <Link key={source.run_id} to={orchestrationRunHref(source.run_id, thread, source.turn)}>{source.name}（第 {source.turn} 轮）</Link>)}</p>}
   </section>;
 }
 
@@ -110,7 +108,7 @@ function Trace({ id }: { id: string }) {
   const node = requestedNode ?? summaryNode;
   const drawerOpen = compact && selected !== null;
   const openedFromTimeline = location.state?.traceDetailFromTimeline === true;
-  const copyUrl = new URL(thread && turn ? workspaceRunHref(id, thread, turn) : runHref(id), window.location.origin);
+  const copyUrl = new URL(thread && turn ? orchestrationRunHref(id, thread, turn) : runHref(id), window.location.origin);
   if (requestedNode) copyUrl.searchParams.set("node", requestedNode.id);
   usePageLocation({ title: "Execution Trace" });
   const end = run && terminalRunStates.has(run.state) && run.diagnostics?.phase === "terminal" ? run.diagnostics.phase_started_at : undefined;
@@ -176,7 +174,7 @@ function Trace({ id }: { id: string }) {
           </dl>
           <div className="trace-diagnostic"><PageDiagnostic run={run} />{run.failure_code && <code>{run.failure_code}</code>}</div>
         </section>
-        {thread && turn && turn < Number.MAX_SAFE_INTEGER && <WorkspaceRelation run={run} thread={thread} turn={turn} />}
+        {thread && turn && turn < Number.MAX_SAFE_INTEGER && <OrchestrationRelation run={run} thread={thread} turn={turn} />}
         {(detailError || callsError || stream === "retry") && <Alert type="warning" showIcon
           message={detailError || callsError || "事件连接中断，正在重新同步"}
           action={<Button size="small" onClick={refresh}>重新读取</Button>} />}

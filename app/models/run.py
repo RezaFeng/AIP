@@ -16,7 +16,9 @@ class AgentRun(CustomBaseModel):
     __table_args__ = (
         UniqueConstraint("owner_id", "request_key", name="uq_yp_agent_run_owner_request_key"),
         UniqueConstraint("active_thread_id", name="uq_yp_agent_run_active_thread_id"),
-        Index("uq_yp_agent_run_workspace_predecessor", "workspace_predecessor_id", unique=True),
+        Index("uq_yp_agent_run_predecessor", "predecessor_run_id", unique=True),
+        Index("ix_yp_agent_run_orch_thread_turn", "orchestration_thread_id", "turn_seq"),
+        Index("ix_yp_agent_run_parent_state", "parent_run_id", "state"),
         Index("ix_yp_agent_run_created_id", "create_time", "id"),
         Index("ix_yp_agent_run_state_created_id", "state", "create_time", "id"),
         {
@@ -30,9 +32,13 @@ class AgentRun(CustomBaseModel):
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="运行所属用户 ID")
     agent_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="关联智能体 ID")
     session_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="关联会话 ID")
-    workspace_step: Mapped[int | None] = mapped_column(Integer, comment="工作区串行执行步骤序号")
-    workspace_predecessor_id: Mapped[str | None] = mapped_column(String(36), comment="需要成功完成的前序工作区运行 ID")
-    workspace_source_ids: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True), comment="工作区授权交付资料的来源运行 ID")
+    orchestration_thread_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="所属多 Agent 编排对话 ID")
+    turn_seq: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="所属编排对话中的单调轮次序号")
+    parent_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True, comment="发起委派的父运行 ID")
+    step_index: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="顺序编排或工作流步骤序号")
+    predecessor_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, comment="需要成功完成的前序运行 ID")
+    source_run_ids: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True), nullable=True, comment="授权交付资料的来源运行 ID 列表")
+    display_name: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="运行时展示名称（如临时子代理角色名）")
     agent_config_version: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="提交时智能体配置版本")
     agent_system_prompt: Mapped[str | None] = mapped_column(Text, nullable=True, comment="提交时系统指令快照")
     prompt_version: Mapped[int | None] = mapped_column(Integer, comment="提交时系统指令版本")
@@ -86,6 +92,7 @@ class AgentRun(CustomBaseModel):
     heartbeat_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="执行器最近心跳时间")
     checkpoint_id: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="最近持久化检查点 ID")
     failure_code: Mapped[str | None] = mapped_column(String(32), nullable=True, comment="脱敏运行故障类别")
+    finished_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime(), nullable=True, comment="运行进入终态的时间")
 
 
 class AgentRunEvent(CustomBaseModel):

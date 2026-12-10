@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 
-from sqlalchemy import Boolean, Index, Integer, JSON, String, UniqueConstraint
+from sqlalchemy import Boolean, Integer, JSON, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import CustomBaseModel
@@ -9,7 +9,6 @@ class AgentSession(CustomBaseModel):
     __table_name__ = "agent_session"
     __table_args__ = (
         UniqueConstraint("thread_id", name="uq_yp_agent_session_thread_id"),
-        Index("ix_yp_agent_session_workspace_thread_turn", "workspace_thread_id", "workspace_turn"),
         {
             "comment": "智能体私有对话会话表",
         },
@@ -20,8 +19,6 @@ class AgentSession(CustomBaseModel):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="会话 ID")
     owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="会话所属用户 ID")
     agent_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="会话所属智能体 ID")
-    workspace_thread_id: Mapped[str | None] = mapped_column(String(36), index=True, comment="所属工作区主对话 ID")
-    workspace_turn: Mapped[int | None] = mapped_column(Integer, comment="所属主对话中的轮次序号")
     model_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="会话当前模型 ID；旧记录为空时从历史回填")
     thread_id: Mapped[str] = mapped_column(String(36), nullable=False, comment="专属检查点线程 ID")
     committed_checkpoint_id: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="最近成功提交的检查点 ID")

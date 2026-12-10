@@ -9,12 +9,12 @@ const Agents = lazy(() => import("@/features/agents/Agents"));
 const Overview = lazy(() => import("@/features/overview/Overview"));
 const AgentStudio = lazy(() => import("@/features/agents/AgentStudio"));
 const ModelCatalog = lazy(() => import("@/features/models/ModelCatalog"));
-const WorkspaceChat = lazy(() => import("@/features/workspace/WorkspaceChat"));
+const OrchestrationChat = lazy(() => import("@/features/orchestration/OrchestrationChat"));
 const Workflows = lazy(() => import("@/features/workflows/Workflows"));
 const Playground = lazy(() => import("@/features/sessions/Playground"));
 const Sessions = lazy(() => import("@/features/sessions/Sessions"));
 const Skills = lazy(() => import("@/features/skills/Skills"));
-const SkillWorkspace = lazy(() => import("@/features/skills/SkillWorkspace"));
+const SkillDetail = lazy(() => import("@/features/skills/SkillDetail"));
 const Tools = lazy(() => import("@/features/tools/Tools"));
 const RunMonitor = lazy(() => import("@/features/runs/RunMonitor"));
 const ExecutionHistory = lazy(() => import("@/features/runs/ExecutionHistory"));
@@ -49,7 +49,7 @@ const agentSessions = "/agents/:agentId/sessions";
 const defaultPath = "/agents";
 
 function renderChat(user: User) {
-  return <WorkspaceChat key={user.id} />;
+  return <OrchestrationChat key={user.id} />;
 }
 
 const groups: NavigationGroup[] = [
@@ -75,7 +75,7 @@ const groups: NavigationGroup[] = [
       },
       { label: "Playground", icon: FlaskConical, page: { path: "/playground", render: () => <Playground /> } },
       {
-        label: "工作区对话", icon: MessageSquareText, page: { path: "/chat", render: renderChat, conversation: true },
+        label: "协作对话", icon: MessageSquareText, page: { path: "/chat", render: renderChat, conversation: true },
         details: [{ path: "/chat/:threadId", render: renderChat, conversation: true, title: "会话" }],
       },
     ],
@@ -87,7 +87,7 @@ const groups: NavigationGroup[] = [
       { label: "MCP 连接", icon: Plug, page: { path: "/mcp-connections", render: user => <Tools key={user.id} userId={user.id} section="connections" /> } },
       {
         label: "Skill", icon: BookOpen, page: { path: "/skills", render: user => <Skills key={user.id} userId={user.id} /> },
-        details: [{ path: "/skills/:skillId", render: user => <SkillWorkspace key={user.id} />, title: "Skill 工作区" }],
+        details: [{ path: "/skills/:skillId", render: user => <SkillDetail key={user.id} />, title: "Skill 详情" }],
       },
     ],
   },

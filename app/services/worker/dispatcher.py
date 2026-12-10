@@ -119,7 +119,7 @@ class DatabaseRunQueue:
         predecessor_completed = (
             select(predecessor.id)
             .where(
-                predecessor.id == AgentRun.workspace_predecessor_id,
+                predecessor.id == AgentRun.predecessor_run_id,
                 predecessor.owner_id == AgentRun.owner_id,
                 predecessor.state == RunState.COMPLETED,
             )
@@ -128,7 +128,7 @@ class DatabaseRunQueue:
         queued_predicate = and_(
             AgentRun.state == RunState.QUEUED,
             or_(AgentRun.queue_expires_at.is_(None), AgentRun.queue_expires_at > shanghai_now(naive=True)),
-            or_(AgentRun.workspace_predecessor_id.is_(None), predecessor_completed),
+            or_(AgentRun.predecessor_run_id.is_(None), predecessor_completed),
         )
         async with self._sessions() as db:
             queued_rows = (

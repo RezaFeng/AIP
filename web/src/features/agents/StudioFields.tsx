@@ -160,7 +160,7 @@ export default function StudioFields({ agent, draft, limits, section, form, dire
     <StudioSectionPanel name="skills" current={section}>
       <DirectoryAlert query={skills} label="Skill 目录" />
       <Form.Item name="skill_ids" label="Skill" extra="保存绑定时由服务端固定 Skill 的已发布版本。">
-        <Select mode="multiple" maxCount={16} loading={skills.loading} optionFilterProp="label"
+        <Select mode="multiple" loading={skills.loading} optionFilterProp="label"
           placeholder="选择已发布的 Skill" options={skillOptions} />
       </Form.Item>
     </StudioSectionPanel>

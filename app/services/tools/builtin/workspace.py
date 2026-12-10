@@ -24,6 +24,7 @@ from app.services.sandbox.grep_kernel import (
     is_binary_bytes,
     is_noise_relpath,
     normalize_input_relpath,
+    normalize_skill_relpath,
     normalize_workspace_relpath,
 )
 from app.services.sandbox.sessions import SandboxSessionManager
@@ -40,6 +41,7 @@ MAX_GLOB_RESULTS_LIMIT = 500
 EDIT_PREVIEW_CONTEXT_LINES = 3
 MAX_WORKSPACE_EDIT_ITEMS = 50
 READONLY_INPUT_ERROR = "/input 为只读外部输入目录，请将生成或修改后的文件写入 /workspace"
+READONLY_SKILLS_ERROR = "/skills 为只读技能包目录，请将生成或修改后的文件写入 /workspace"
 NO_VISION_ERROR = "当前模型不支持视觉图片直接查看，请改用 execute_python（如 Pillow）检查图片尺寸或像素属性"
 _LINE_PREFIX_RE = re.compile(r"^\s*\d+\t")
 _IMAGE_MIME_BY_SUFFIX: dict[str, str] = {
@@ -64,19 +66,30 @@ def _is_input_path(raw_path: str) -> bool:
     return stripped == "/input" or stripped.startswith("/input/")
 
 
+def _is_skills_path(raw_path: str) -> bool:
+    if not isinstance(raw_path, str):
+        return False
+    stripped = raw_path.strip()
+    return stripped == "/skills" or stripped.startswith("/skills/")
+
+
 def _resolve_writable_relpath(raw_path: str) -> str:
     if _is_input_path(raw_path):
         raise ToolException(READONLY_INPUT_ERROR)
+    if _is_skills_path(raw_path):
+        raise ToolException(READONLY_SKILLS_ERROR)
     try:
         return normalize_workspace_relpath(raw_path)
     except ValueError as exc:
         raise ToolException(str(exc)) from None
 
 
-def _resolve_readable_target(raw_path: str, *, allow_root: bool) -> tuple[Literal["workspace", "input"], str]:
+def _resolve_readable_target(raw_path: str, *, allow_root: bool) -> tuple[Literal["workspace", "input", "skills"], str]:
     try:
         if _is_input_path(raw_path):
             return "input", normalize_input_relpath(raw_path, allow_root=allow_root)
+        if _is_skills_path(raw_path):
+            return "skills", normalize_skill_relpath(raw_path, allow_root=allow_root)
         return "workspace", normalize_workspace_relpath(raw_path, allow_root=allow_root)
     except ValueError as exc:
         raise ToolException(str(exc)) from None
@@ -132,11 +145,12 @@ def write_workspace_file_tool(context: ToolContext) -> BaseTool:
     @tool(
         "write_workspace_file",
         description=(
-            "在会话持久化工作区 /workspace 中创建、覆写或追加 UTF-8 文本文件（自动创建子目录，拒绝写入只读 /input），返回路径、字节大小与总行数。\n"
+            "在会话持久化工作区 /workspace 中创建、覆写或追加 UTF-8 文本文件（自动创建子目录，拒绝写入只读 /input 与 /skills），返回路径、字节大小与总行数。\n"
             "使用规范：append=False（默认）将整文件覆盖已有目标；修改已有文件时优先使用 edit_workspace_file 做局部精确替换，"
             "确需整文件覆盖已有文件前须先用 read_workspace_file 核对现有内容，避免误覆盖前序成果。\n"
             "格式与交付边界：仅用于 UTF-8 文本文件（如 .md、.txt、.json、.csv、.py、.html），严禁将纯文本伪装写入 .docx、.xlsx、.pptx、.pdf 等二进制后缀"
-            "（二进制文档必须通过 execute_python 生成）；/workspace 文件为中间工作文件，不会自动生成用户下载卡片，确认作为最终交付物时请调用 publish_workspace_file。"
+            "（二进制文档必须通过 execute_python 生成）；/workspace 文件为中间工作文件，"
+            "不会自动生成用户下载卡片，确认作为最终交付物时请调用 publish_workspace_file。"
             "除非任务需要或用户明确要求，不要擅自创建 README.md 或多余说明文档。"
         ),
     )
@@ -186,9 +200,11 @@ def edit_workspace_file_tool(context: ToolContext) -> BaseTool:
     @tool(
         "edit_workspace_file",
         description=(
-            "对 /workspace 中已有 UTF-8 文本文件执行单次或批量原子精确字符串替换（拒绝修改只读 /input），并返回合并后的带行号预览片段（preview）与最新总行数。\n"
+            "对 /workspace 中已有 UTF-8 文本文件执行单次或批量原子精确字符串替换（拒绝修改只读 /input 与 /skills），"
+            "并返回合并后的带行号预览片段（preview）与最新总行数。\n"
             "匹配规则：修改已有脚本、数据或文稿时始终优先使用本工具而非 write_workspace_file 整文件覆写或 execute_bash 的 sed；"
-            "编辑前须先用 read_workspace_file 核对最新原文，old_text 必须与纯原文字符、空格和缩进完全一致（严禁把 read_workspace_file 返回的 '行号\\t' 前缀带入 old_text）。"
+            "编辑前须先用 read_workspace_file 核对最新原文，old_text 必须与纯原文字符、空格和缩进完全一致"
+            "（严禁把 read_workspace_file 返回的 '行号\\t' 前缀带入 old_text）。"
             "支持传入 edits（最多 50 项）在同一文件内按顺序原子应用多处替换，任一项失败则整批中止且不落盘；自动兼容 CRLF/LF 行尾并保留原文件换行风格。"
         ),
     )
@@ -196,8 +212,14 @@ def edit_workspace_file_tool(context: ToolContext) -> BaseTool:
         path: Annotated[str, Field(description="相对于 /workspace 的已有文本文件路径")],
         old_text: Annotated[str | None, Field(default=None, description="单次替换模式下的待替换精确纯原文片段（与 edits 二选一）")] = None,
         new_text: Annotated[str | None, Field(default=None, description="单次替换模式下的替换后新文本片段（与 edits 二选一）")] = None,
-        replace_all: Annotated[bool, Field(default=False, description="单次替换模式下为 True 时替换文件中全部匹配项；为 False（默认）时要求仅唯一匹配一次")] = False,
-        edits: Annotated[list[WorkspaceEditItem] | None, Field(default=None, description="批量原子替换项列表（最多 50 项，按顺序依次应用；任一项失败则整批中止且不落盘）")] = None,
+        replace_all: Annotated[
+            bool,
+            Field(default=False, description="单次替换模式下为 True 时替换文件中全部匹配项；为 False（默认）时要求仅唯一匹配一次"),
+        ] = False,
+        edits: Annotated[
+            list[WorkspaceEditItem] | None,
+            Field(default=None, description="批量原子替换项列表（最多 50 项，按顺序依次应用；任一项失败则整批中止且不落盘）"),
+        ] = None,
     ) -> str:
         rel_posix = _resolve_writable_relpath(path)
         is_batch = edits is not None
@@ -359,28 +381,44 @@ def read_workspace_file_tool(context: ToolContext) -> BaseTool:
     @tool(
         "read_workspace_file",
         description=(
-            "按 1-based 行号范围分页读取会话沙箱 /workspace（含 skills/<技能名>/）或只读 /input/<文件名> 中的 UTF-8 文本文件，"
+            "按 1-based 行号范围分页读取会话沙箱 /workspace、只读 /input/<文件名> 或只读 /skills/<技能名>/ 中的 UTF-8 文本文件，"
             "输出带 '行号\\t原文' 视图（行号前缀仅供定位，传给 edit_workspace_file 时须去除前缀）；"
-            "当当前模型具备视觉能力时，可直接查看 /workspace 或 /input 中的常见图片（.png/.jpg/.jpeg/.webp/.gif，<=5 MiB）。\n"
-            "返回 JSON 包含 total_lines、start_line、end_line、has_more、next_start_line 与 content；单行超 2000 字符或单页总长超 32000 字符时自动安全截断并在完整行收口。"
-            "边界说明：先用 grep_workspace_files 定位行号再用本工具精准读取片段可大幅节省上下文；非图片二进制文档（.docx/.xlsx/.pptx/.pdf）请改用 execute_python 或 read_session_file。"
+            "当当前模型具备视觉能力时，可直接查看 /workspace、/input 或 /skills 中的常见图片（.png/.jpg/.jpeg/.webp/.gif，<=5 MiB）。\n"
+            "返回 JSON 包含 total_lines、start_line、end_line、has_more、next_start_line 与 content；"
+            "单行超 2000 字符或单页总长超 32000 字符时自动安全截断并在完整行收口。"
+            "边界说明：先用 grep_workspace_files 定位行号再用本工具精准读取片段可大幅节省上下文；"
+            "非图片二进制文档（.docx/.xlsx/.pptx/.pdf）请改用 execute_python 或 read_session_file。"
         ),
     )
     async def read_workspace_file(
-        path: Annotated[str, Field(description="相对于 /workspace 的文件路径，或 /workspace/...、/input/<文件名> 路径")],
+        path: Annotated[str, Field(description="相对于 /workspace 的文件路径，或 /workspace/...、/input/<文件名>、/skills/<技能名>/... 路径")],
         start_line: Annotated[int, Field(default=1, ge=1, description="起始行号（从 1 开始，默认 1）")] = 1,
-        max_lines: Annotated[int, Field(default=DEFAULT_READ_MAX_LINES, ge=1, le=MAX_READ_LINES_LIMIT, description="单次最多读取行数（1 至 500，默认 200）")] = DEFAULT_READ_MAX_LINES,
+        max_lines: Annotated[
+            int,
+            Field(default=DEFAULT_READ_MAX_LINES, ge=1, le=MAX_READ_LINES_LIMIT, description="单次最多读取行数（1 至 500，默认 200）"),
+        ] = DEFAULT_READ_MAX_LINES,
     ) -> str | list[dict[str, Any]]:
         if type(start_line) is not int or start_line < 1 or type(max_lines) is not int or not 1 <= max_lines <= MAX_READ_LINES_LIMIT:
             raise ToolException(f"start_line 须为不小于 1 的整数且 max_lines 须在 1 至 {MAX_READ_LINES_LIMIT} 之间")
         root, rel_posix = _resolve_readable_target(path, allow_root=False)
         run, instance = await _acquire_workspace_run_and_instance(context, manager, settings)
-        display_path = f"/input/{rel_posix}" if root == "input" else rel_posix
-        full_path = f"/input/{rel_posix}" if root == "input" else f"/workspace/{rel_posix}"
+        root_prefix = "/input" if root == "input" else "/skills" if root == "skills" else "/workspace"
+        display_path = f"{root_prefix}/{rel_posix}" if root in {"input", "skills"} else rel_posix
+        full_path = f"{root_prefix}/{rel_posix}"
         try:
-            raw = await instance.read_input_file(rel_posix) if root == "input" else await instance.read_file(rel_posix)
+            if root == "input":
+                raw = await instance.read_input_file(rel_posix)
+            elif root == "skills":
+                raw = await instance.read_skill_file(rel_posix)
+            else:
+                raw = await instance.read_file(rel_posix)
         except FileNotFoundError:
-            missing_label = f"输入文件不存在：{full_path}" if root == "input" else f"工作区文件不存在：{rel_posix}"
+            if root == "input":
+                missing_label = f"输入文件不存在：{full_path}"
+            elif root == "skills":
+                missing_label = f"技能文件不存在：{full_path}"
+            else:
+                missing_label = f"工作区文件不存在：{rel_posix}"
             raise ToolException(missing_label) from None
         except ValueError as exc:
             raise ToolException(str(exc)) from None
@@ -480,22 +518,32 @@ def glob_workspace_files_tool(context: ToolContext) -> BaseTool:
     @tool(
         "glob_workspace_files",
         description=(
-            "按通配符模式与目录范围检索会话沙箱 /workspace（含 skills/<技能名>/）或只读 /input 目录内的文件清单，"
+            "按通配符模式与目录范围检索会话沙箱 /workspace、只读 /input 或只读 /skills 目录内的文件清单，"
             "结果按最近修改时间倒序排列。\n"
             "使用方式：省略参数调用即列出 /workspace 全部文件；传 path='/input' 可列出只读外部输入目录文件；"
+            "传 path='/skills' 或 '/skills/<技能名>' 可列出已激活技能包文件；"
             "支持 ** 递归目录、* 单段通配与 {py,md,json} 大括号扩展，自动过滤 .git/__pycache__ 等噪音目录。"
             "若需查询会话级用户上传附件或已发布交付产物的 artifact_id，请改用 list_session_files。"
         ),
     )
     async def glob_workspace_files(
         pattern: Annotated[str, Field(default="**/*", description="通配符匹配模式（默认 '**/*' 列出全部文件，支持 '**/*.md'、'*.{py,json}' 等）")] = "**/*",
-        path: Annotated[str, Field(default="", description="可选；限定搜索的 /workspace 子目录相对路径或 /input（留空表示整个 /workspace）")] = "",
-        max_results: Annotated[int, Field(default=DEFAULT_GLOB_MAX_RESULTS, ge=1, le=MAX_GLOB_RESULTS_LIMIT, description="最多返回的文件数量（1 至 500，默认 100）")] = DEFAULT_GLOB_MAX_RESULTS,
+        path: Annotated[
+            str,
+            Field(default="", description="可选；限定搜索的 /workspace 子目录相对路径，或 /input、/skills、/skills/<技能名>（留空表示整个 /workspace）"),
+        ] = "",
+        max_results: Annotated[
+            int,
+            Field(default=DEFAULT_GLOB_MAX_RESULTS, ge=1, le=MAX_GLOB_RESULTS_LIMIT, description="最多返回的文件数量（1 至 500，默认 100）"),
+        ] = DEFAULT_GLOB_MAX_RESULTS,
     ) -> str:
         if type(max_results) is not int or not 1 <= max_results <= MAX_GLOB_RESULTS_LIMIT:
             raise ToolException(f"max_results 须在 1 至 {MAX_GLOB_RESULTS_LIMIT} 之间")
         if not path.strip() and isinstance(pattern, str) and pattern.strip().startswith("/input/"):
-            root: Literal["workspace", "input"] = "input"
+            root: Literal["workspace", "input", "skills"] = "input"
+            base = ""
+        elif not path.strip() and isinstance(pattern, str) and pattern.strip().startswith("/skills/"):
+            root = "skills"
             base = ""
         else:
             root, base = _resolve_readable_target(path, allow_root=True)
@@ -505,14 +553,19 @@ def glob_workspace_files_tool(context: ToolContext) -> BaseTool:
             raise ToolException(str(exc)) from None
 
         instance = await acquire_workspace_instance(context, manager, settings)
-        entries = await instance.list_input_files() if root == "input" else await instance.list_files()
+        if root == "input":
+            entries = await instance.list_input_files()
+        elif root == "skills":
+            entries = await instance.list_skill_files()
+        else:
+            entries = await instance.list_files()
         matched = []
         for entry in entries:
             rel = entry.path
             if base:
                 if rel == base:
                     rel_for_match = rel
-                elif root == "workspace" and rel.startswith(f"{base}/"):
+                elif root in {"workspace", "skills"} and rel.startswith(f"{base}/"):
                     rel_for_match = rel[len(base) + 1 :]
                 else:
                     continue
@@ -527,7 +580,7 @@ def glob_workspace_files_tool(context: ToolContext) -> BaseTool:
         total_matches = len(matched)
         truncated = total_matches > max_results
         sliced = matched[:max_results]
-        root_prefix = "/input" if root == "input" else "/workspace"
+        root_prefix = "/input" if root == "input" else "/skills" if root == "skills" else "/workspace"
         return json.dumps(
             {
                 "path": f"{root_prefix}/{base}" if base else root_prefix,
@@ -536,7 +589,7 @@ def glob_workspace_files_tool(context: ToolContext) -> BaseTool:
                 "truncated": truncated,
                 "files": [
                     {
-                        "path": f"/input/{item.path}" if root == "input" else item.path,
+                        "path": f"{root_prefix}/{item.path}" if root in {"input", "skills"} else item.path,
                         "workspace_path": f"{root_prefix}/{item.path}",
                         "byte_size": item.byte_size,
                     }
@@ -557,21 +610,40 @@ def grep_workspace_files_tool(context: ToolContext) -> BaseTool:
     @tool(
         "grep_workspace_files",
         description=(
-            "在会话沙箱 /workspace（含 skills/<技能名>/）或只读 /input 文本文件中按正则表达式或精确字面量检索内容，"
+            "在会话沙箱 /workspace、只读 /input 或只读 /skills 文本文件中按正则表达式或精确字面量检索内容，"
             "返回 1-based 行号与可选上下文行（命中行标 '行号:'，上下文行标 '行号-'），自动跳过二进制文件与噪音目录。\n"
-            "使用技巧：检索 /input 外部只读文本文件时传 path='/input' 或 '/input/<文件名>'；检索代码符号或含括号/方括号的文本时设 fixed_strings=True 可避免正则转义出错；"
+            "使用技巧：检索外部只读文本文件时传 path='/input' 或 '/input/<文件名>'，检索已激活技能包参考资料时传 path='/skills' 或 '/skills/<技能名>'；"
+            "检索代码符号或含括号/方括号的文本时设 fixed_strings=True 可避免正则转义出错；"
             "大范围定位文件时先用 output_mode='files_with_matches' 节省上下文，命中具体行号后再配合 read_workspace_file(start_line, max_lines) 精读片段。"
         ),
     )
     async def grep_workspace_files(
         pattern: Annotated[str, Field(description="待检索的正则表达式或字面量关键词（非空字符串）")],
-        path: Annotated[str, Field(default="", description="可选；限定检索的 /workspace 子目录/单文件相对路径，或 /input、/input/<文件名>（留空检索整个 /workspace）")] = "",
+        path: Annotated[
+            str,
+            Field(
+                default="",
+                description=(
+                    "可选；限定检索的 /workspace 子目录/单文件相对路径，"
+                    "或 /input、/input/<文件名>、/skills、/skills/<技能名>（留空检索整个 /workspace）"
+                ),
+            ),
+        ] = "",
         include: Annotated[str, Field(default="", description="可选；按文件名通配符过滤（如 '*.py'、'**/*.{md,json}'）")] = "",
         fixed_strings: Annotated[bool, Field(default=False, description="为 True 时按字面量精确子串匹配，不解析正则元字符")] = False,
         case_sensitive: Annotated[bool, Field(default=True, description="是否区分大小写（默认 True）")] = True,
         context_lines: Annotated[int, Field(default=0, ge=0, le=MAX_GREP_CONTEXT_LINES, description="命中行前后各展示的上下文行数（0 至 5，默认 0）")] = 0,
-        output_mode: Annotated[Literal["content", "files_with_matches", "count"], Field(default="content", description="输出模式：content（带行号命中正文）、files_with_matches（仅命中文件路径）或 count（按文件统计命中次数）")] = "content",
-        max_results: Annotated[int, Field(default=DEFAULT_GREP_RESULTS, ge=1, le=MAX_GREP_RESULTS_LIMIT, description="最多返回的命中条目或文件数（1 至 200，默认 50）")] = DEFAULT_GREP_RESULTS,
+        output_mode: Annotated[
+            Literal["content", "files_with_matches", "count"],
+            Field(
+                default="content",
+                description="输出模式：content（带行号命中正文）、files_with_matches（仅命中文件路径）或 count（按文件统计命中次数）",
+            ),
+        ] = "content",
+        max_results: Annotated[
+            int,
+            Field(default=DEFAULT_GREP_RESULTS, ge=1, le=MAX_GREP_RESULTS_LIMIT, description="最多返回的命中条目或文件数（1 至 200，默认 50）"),
+        ] = DEFAULT_GREP_RESULTS,
     ) -> str:
         root, base = _resolve_readable_target(path, allow_root=True)
         query = WorkspaceGrepQuery(
@@ -603,7 +675,7 @@ def delete_workspace_file_tool(context: ToolContext) -> BaseTool:
     @tool(
         "delete_workspace_file",
         description=(
-            "删除会话沙箱 /workspace 内的单个工作文件（不支持删除目录，拒绝操作只读 /input 目录）。\n"
+            "删除会话沙箱 /workspace 内的单个工作文件（不支持删除目录，拒绝操作只读 /input 与 /skills 目录）。\n"
             "职责边界：本工具仅清理沙箱 /workspace 中不再需要的中间文件或草稿；若需撤回已调用 publish_workspace_file 暂存的待发布交付卡片（PENDING 产物），"
             "请使用 delete_session_file。"
         ),
@@ -639,8 +711,9 @@ def move_workspace_file_tool(context: ToolContext) -> BaseTool:
     @tool(
         "move_workspace_file",
         description=(
-            "在会话沙箱 /workspace 内移动或重命名单个文件（自动创建目标父目录，拒绝操作只读 /input 目录；默认 overwrite=False 不覆盖已有目标）。\n"
-            "职责边界：本工具仅调整沙箱 /workspace 内文件路径，不影响已暂存的交付卡片；若需撤回已发布的待交付卡片请使用 delete_session_file，重新发布请使用 publish_workspace_file。"
+            "在会话沙箱 /workspace 内移动或重命名单个文件（自动创建目标父目录，拒绝操作只读 /input 与 /skills 目录；默认 overwrite=False 不覆盖已有目标）。\n"
+            "职责边界：本工具仅调整沙箱 /workspace 内文件路径，不影响已暂存的交付卡片；"
+            "若需撤回已发布的待交付卡片请使用 delete_session_file，重新发布请使用 publish_workspace_file。"
         ),
     )
     async def move_workspace_file(
@@ -691,35 +764,35 @@ _EDIT_WORKSPACE_ENTRY = ToolCatalogEntry(
 _READ_WORKSPACE_ENTRY = ToolCatalogEntry(
     model_name="read_workspace_file",
     display_name="读取工作区文件",
-    description="按行号范围分页读取会话沙箱 /workspace 或只读 /input 文本文件，并在视觉模型下直接查看图片",
+    description="按行号范围分页读取会话沙箱 /workspace、只读 /input 或只读 /skills 文本文件，并在视觉模型下直接查看图片",
     tier="system",
     prompt_group="sandbox",
 )
 _GLOB_WORKSPACE_ENTRY = ToolCatalogEntry(
     model_name="glob_workspace_files",
     display_name="匹配工作区文件",
-    description="按通配符与目录范围检索会话沙箱 /workspace 或只读 /input 文件清单（按修改时间倒序）",
+    description="按通配符与目录范围检索会话沙箱 /workspace、只读 /input 或只读 /skills 文件清单（按修改时间倒序）",
     tier="system",
     prompt_group="sandbox",
 )
 _GREP_WORKSPACE_ENTRY = ToolCatalogEntry(
     model_name="grep_workspace_files",
     display_name="检索工作区内容",
-    description="按正则表达式或字面量检索会话沙箱 /workspace 或只读 /input 文本内容与行号上下文",
+    description="按正则表达式或字面量检索会话沙箱 /workspace、只读 /input 或只读 /skills 文本内容与行号上下文",
     tier="system",
     prompt_group="sandbox",
 )
 _DELETE_WORKSPACE_ENTRY = ToolCatalogEntry(
     model_name="delete_workspace_file",
     display_name="删除工作区文件",
-    description="删除会话沙箱 /workspace 中的指定文件（拒绝操作只读 /input）",
+    description="删除会话沙箱 /workspace 中的指定文件（拒绝操作只读 /input 与 /skills）",
     tier="system",
     prompt_group="sandbox",
 )
 _MOVE_WORKSPACE_ENTRY = ToolCatalogEntry(
     model_name="move_workspace_file",
     display_name="移动工作区文件",
-    description="在会话沙箱 /workspace 内移动或重命名指定文件（拒绝操作只读 /input）",
+    description="在会话沙箱 /workspace 内移动或重命名指定文件（拒绝操作只读 /input 与 /skills）",
     tier="system",
     prompt_group="sandbox",
 )

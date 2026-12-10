@@ -8,7 +8,7 @@ import { useResourceQuery } from "@/hooks/useResourceQuery";
 import { LoadError, SessionDirectory, useRunAgentDirectory, type Update } from "./SessionDirectory";
 import RunStatus from "./RunStatus";
 import PlatformHistory from "./PlatformHistory";
-import { positiveInteger, runHref, sessionHref, traceTime, workspaceRunHref, type WorkspaceRunPage } from "./run-view";
+import { orchestrationRunHref, positiveInteger, runHref, sessionHref, traceTime, type OrchestrationRunPage } from "./run-view";
 import "@/styles/run-trace.css";
 
 function SessionHistory({ agent, session, page, update }: { agent: number; session: string; page: number; update: Update }) {
@@ -41,7 +41,7 @@ function ThreadDirectory({ params, update }: { params: URLSearchParams; update: 
   const load = useCallback(() => {
     const query = new URLSearchParams({ archived: String(archived) });
     if (currentCursor) query.set("cursor", currentCursor);
-    return request<{ items: { id: string; title: string }[]; next_cursor: string | null }>("/workspace/threads?" + query);
+    return request<{ items: { id: string; title: string }[]; next_cursor: string | null }>("/orchestration/threads?" + query);
   }, [currentCursor, archived]);
   const { data, loading, error, refresh } = useResourceQuery(load, { items: [], next_cursor: null });
   const options = data.items.map(row => ({ label: row.title, value: row.id }));
@@ -52,9 +52,9 @@ function ThreadDirectory({ params, update }: { params: URLSearchParams; update: 
         setCursorHistory([null]);
         update({ archive: key === "archive" ? 1 : undefined, thread: undefined, before: undefined });
       }} />
-    <label htmlFor="history-thread">工作区对话</label>
-    <Select id="history-thread" aria-label="工作区对话" value={thread ?? undefined} options={options} loading={loading}
-      placeholder="选择工作区对话" showSearch optionFilterProp="label" onChange={value => update({ thread: value, before: undefined })} />
+    <label htmlFor="history-thread">协作对话</label>
+    <Select id="history-thread" aria-label="协作对话" value={thread ?? undefined} options={options} loading={loading}
+      placeholder="选择协作对话" showSearch optionFilterProp="label" onChange={value => update({ thread: value, before: undefined })} />
     {error && <LoadError error={error} retry={refresh} />}
     {!loading && <div className="history-pager">
       {cursorHistory.length > 1 && <Button size="small" onClick={() => setCursorHistory(history => history.slice(0, -1))}>上一页对话</Button>}
@@ -67,15 +67,15 @@ function ThreadHistory({ thread, before, update }: { thread: string; before?: nu
   const { search } = useLocation();
   const query = new URLSearchParams({ limit: "20" });
   if (before) query.set("before_turn", String(before));
-  const path = "/workspace/threads/" + encodeURIComponent(thread) + "?" + query;
-  const { data, error, loading, refresh } = useResourceQuery(useCallback(() => request<WorkspaceRunPage>(path), [path]), null);
+  const path = "/orchestration/threads/" + encodeURIComponent(thread) + "?" + query;
+  const { data, error, loading, refresh } = useResourceQuery(useCallback(() => request<OrchestrationRunPage>(path), [path]), null);
   return <>
-    <header className="history-results-heading"><h2>{data?.title ?? "工作区轮次"}</h2>
-      <Link className="trace-link" to={"/chat/" + encodeURIComponent(thread)}>打开工作区对话</Link></header>
+    <header className="history-results-heading"><h2>{data?.title ?? "协作轮次"}</h2>
+      <Link className="trace-link" to={"/chat/" + encodeURIComponent(thread)}>打开协作对话</Link></header>
     {error ? <LoadError error={error} retry={refresh} /> : loading ? <Skeleton active />
-      : !data?.turns.length ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="本页没有工作区运行记录" />
+      : !data?.turns.length ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="本页没有协作运行记录" />
       : <ul className="history-run-list">{data.turns.map(run => <li key={run.run_id}>
-        <Link to={workspaceRunHref(run.run_id, thread, run.turn)} state={{ historySearch: search }}>
+        <Link to={orchestrationRunHref(run.run_id, thread, run.turn)} state={{ historySearch: search }}>
           <div><strong>第 {run.turn} 轮 · {run.name}</strong><small>{run.title}</small><code>{run.run_id}</code></div>
           <RunStatus state={run.state} /><ArrowUpRight size={16} aria-hidden />
         </Link>
@@ -90,13 +90,13 @@ function ThreadHistory({ thread, before, update }: { thread: string; before?: nu
 export default function ExecutionHistory({ admin }: { admin: boolean }) {
   const [params, setParams] = useSearchParams();
   const thread = params.get("thread");
-  const workspace = params.get("view") === "workspace" || Boolean(thread);
-  const platform = admin && !workspace && params.get("view") === "platform";
+  const orchestration = params.get("view") === "orchestration" || params.get("view") === "workspace" || Boolean(thread);
+  const platform = admin && !orchestration && params.get("view") === "platform";
   const session = params.get("session");
   const agent = positiveInteger(params.get("agent"));
   const page = positiveInteger(params.get("page")) ?? 1;
   const before = positiveInteger(params.get("before"));
-  const directory = useRunAgentDirectory(params, !workspace && !platform);
+  const directory = useRunAgentDirectory(params, !orchestration && !platform);
   const update = useCallback<Update>((changes, replace = false) => {
     const next = new URLSearchParams(params);
     for (const [key, value] of Object.entries(changes)) {
@@ -106,8 +106,8 @@ export default function ExecutionHistory({ admin }: { admin: boolean }) {
     setParams(next, { replace });
   }, [params, setParams]);
 
-  const tabs = <Tabs activeKey={platform ? "platform" : workspace ? "workspace" : "session"} items={[
-    { key: "session", label: "Agent 会话" }, { key: "workspace", label: "工作区" },
+  const tabs = <Tabs activeKey={platform ? "platform" : orchestration ? "orchestration" : "session"} items={[
+    { key: "session", label: "Agent 会话" }, { key: "orchestration", label: "协作对话" },
     ...admin ? [{ key: "platform", label: "平台" }] : [],
   ]} onChange={key => setParams(key === "session" ? {} : { view: key })} />;
 
@@ -116,12 +116,12 @@ export default function ExecutionHistory({ admin }: { admin: boolean }) {
     {platform ? <>{tabs}<PlatformHistory params={params} update={update} /></> : <div className="history-layout">
       <aside className="history-directory" aria-label="运行来源">
         {tabs}
-        {workspace ? <ThreadDirectory params={params} update={update} /> : <SessionDirectory params={params} update={update} directory={directory} />}
+        {orchestration ? <ThreadDirectory params={params} update={update} /> : <SessionDirectory params={params} update={update} directory={directory} />}
       </aside>
       <section className="history-results" aria-label="运行记录">
-        {workspace && thread ? <ThreadHistory key={thread} thread={thread} before={before} update={update} />
-          : !workspace && agent && session ? <SessionHistory key={agent + ":" + session} agent={agent} session={session} page={page} update={update} />
-          : <div className="history-placeholder"><History size={27} aria-hidden /><h2>{workspace ? "选择工作区对话" : "选择 Agent 和会话"}</h2></div>}
+        {orchestration && thread ? <ThreadHistory key={thread} thread={thread} before={before} update={update} />
+          : !orchestration && agent && session ? <SessionHistory key={agent + ":" + session} agent={agent} session={session} page={page} update={update} />
+          : <div className="history-placeholder"><History size={27} aria-hidden /><h2>{orchestration ? "选择协作对话" : "选择 Agent 和会话"}</h2></div>}
       </section>
     </div>}
   </div>;

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-mkdir -p /workspace /input
+mkdir -p /workspace /input /skills
 
 JUPYTER_PORT="${JUPYTER_PORT:-44771}"
 export JUPYTER_RUNTIME_DIR="$(mktemp -d /tmp/opensandbox-jupyter.XXXXXXXXXX)"

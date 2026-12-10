@@ -89,7 +89,9 @@ async def run_sandbox_execution(
         raise ToolException(str(exc)) from None
     after_files = {item.path: (item.byte_size, item.mtime_ns) for item in await handle.instance.list_files()}
     workspace_changed_files = sorted(
-        rel_path for rel_path, sig in after_files.items() if before_files.get(rel_path) != sig
+        rel_path
+        for rel_path, sig in after_files.items()
+        if before_files.get(rel_path) != sig
     )
 
     async with context.sessions() as db:
@@ -127,6 +129,7 @@ def code_execution_tool(context: ToolContext) -> BaseTool:
             "适合数据分析、数值计算、图表绘制与生成 DOCX/XLSX/PPTX/PDF/图片等二进制文件。\n"
             "目录与交付契约：沙箱无外网连接，切勿在代码内执行 pip install 或请求外部 URL（外部资料须先经联网或 MCP 工具获取并写入 /workspace）；"
             "外部上传附件、外部大工具结果快照及按需挂载的历史已固化文件位于独立只读目录 /input/<文件名>（绝不包含本轮工作区自身生成的文件）；"
+            "已激活 Skill 的参考资料、模板与脚本位于独立只读目录 /skills/<技能名>/；"
             "所有代码生成的草稿、图表与最终文档均保存到 /workspace，确认无误后通过唯一交付入口 publish_workspace_file 发布为用户下载卡片。"
         ),
     )
@@ -134,7 +137,11 @@ def code_execution_tool(context: ToolContext) -> BaseTool:
         code: Annotated[str, Field(description="待在常驻 Python 内核中执行的完整 Python 代码")],
         input_artifact_ids: Annotated[
             list[str] | None,
-            Field(default=None, max_length=10, description="可选；额外只读挂载至 /input/ 的历史已固化文件或跨成员交付 artifact_id 列表（最多 10 个，来自 list_session_files）"),
+            Field(
+                default=None,
+                max_length=10,
+                description="可选；额外只读挂载至 /input/ 的历史已固化文件或跨成员交付 artifact_id 列表（最多 10 个，来自 list_session_files）",
+            ),
         ] = None,
     ) -> str:
         try:
@@ -176,10 +183,14 @@ def bash_execution_tool(context: ToolContext) -> BaseTool:
         description=(
             "在当前会话沙箱中执行非交互式 Bash 命令（默认工作目录 /workspace，无外网访问）。\n"
             "环境特性：每次调用启动独立子 Shell，/workspace 中的文件改动持久保留，但单次命令内的 cd 与导出环境变量不跨调用保留；"
-            "外部上传附件与按需挂载的历史文件位于独立只读目录 /input/<文件名>；沙箱无外网连接，curl、wget、pip install、apt、npm install 等联网命令将失败。\n"
+            "外部上传附件与按需挂载的历史文件位于独立只读目录 /input/<文件名>，"
+            "已激活 Skill 静态资产与脚本位于独立只读目录 /skills/<技能名>/；"
+            "沙箱无外网连接，curl、wget、pip install、apt、npm install 等联网命令将失败。\n"
             "工具选择与交付规范：检索、读取与局部编辑 /workspace 文本文件时优先使用专用结构化工具"
-            "（glob_workspace_files、grep_workspace_files、read_workspace_file、write_workspace_file、edit_workspace_file），避免使用 find、grep、cat、head、sed、awk 或重定向拼接文件；"
-            "数据分析、绘图及生成 Office/PDF 二进制文件优先使用常驻内核 execute_python；本工具生成在 /workspace 下的最终文件请通过唯一入口 publish_workspace_file 发布交付。"
+            "（glob_workspace_files、grep_workspace_files、read_workspace_file、write_workspace_file、edit_workspace_file），"
+            "避免使用 find、grep、cat、head、sed、awk 或重定向拼接文件；"
+            "数据分析、绘图及生成 Office/PDF 二进制文件优先使用常驻内核 execute_python；"
+            "本工具生成在 /workspace 下的最终文件请通过唯一入口 publish_workspace_file 发布交付。"
         ),
     )
     async def execute_bash(
@@ -187,7 +198,11 @@ def bash_execution_tool(context: ToolContext) -> BaseTool:
         cwd: Annotated[str, Field(default="/workspace", description="命令执行工作目录，必须位于 /workspace 内，默认 /workspace")] = "/workspace",
         input_artifact_ids: Annotated[
             list[str] | None,
-            Field(default=None, max_length=10, description="可选；额外只读挂载至 /input/ 的历史已固化文件或跨成员交付 artifact_id 列表（最多 10 个，来自 list_session_files）"),
+            Field(
+                default=None,
+                max_length=10,
+                description="可选；额外只读挂载至 /input/ 的历史已固化文件或跨成员交付 artifact_id 列表（最多 10 个，来自 list_session_files）",
+            ),
         ] = None,
     ) -> str:
         if not isinstance(command, str) or not command.strip():

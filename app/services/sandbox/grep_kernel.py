@@ -29,7 +29,7 @@ MAX_GREP_LINE_PREVIEW_CHARS = 300
 MAX_GREP_TOTAL_CHARS = 24000
 MAX_BRACE_EXPANSIONS = 32
 VALID_GREP_OUTPUT_MODES = frozenset({"content", "files_with_matches", "count"})
-VALID_GREP_ROOTS = frozenset({"workspace", "input"})
+VALID_GREP_ROOTS = frozenset({"workspace", "input", "skills"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,7 +42,7 @@ class WorkspaceGrepQuery:
     context_lines: int = 0
     output_mode: str = "content"
     max_results: int = DEFAULT_GREP_RESULTS
-    root: Literal["workspace", "input"] = "workspace"
+    root: Literal["workspace", "input", "skills"] = "workspace"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -60,9 +60,11 @@ class WorkspaceGrepQuery:
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> "WorkspaceGrepQuery":
         raw_root = str(raw.get("root", "workspace"))
-        root_val: Literal["workspace", "input"] = "input" if raw_root == "input" else "workspace"
         if raw_root not in VALID_GREP_ROOTS:
-            raise ValueError("root 必须为 workspace 或 input")
+            raise ValueError("root 必须为 workspace、input 或 skills")
+        root_val: Literal["workspace", "input", "skills"] = (
+            "input" if raw_root == "input" else "skills" if raw_root == "skills" else "workspace"
+        )
         return cls(
             pattern=str(raw.get("pattern", "")),
             path=str(raw.get("path", "")),
@@ -122,6 +124,30 @@ def normalize_input_relpath(raw_path: str, *, allow_root: bool = False) -> str:
     ):
         raise ValueError("path 必须是合法的 /input 单级文件名")
     return normalized
+
+
+def normalize_skill_relpath(raw_path: str, *, allow_root: bool = False) -> str:
+    if not isinstance(raw_path, str):
+        raise ValueError("path 必须为字符串")
+    normalized = raw_path.strip()
+    if normalized in {"", ".", "/skills", "/skills/"}:
+        if allow_root:
+            return ""
+        raise ValueError("path 不能为空，且不能指向 /skills 根目录")
+    if normalized.startswith("/skills/"):
+        normalized = normalized[len("/skills/") :]
+    if (
+        not normalized
+        or normalized.startswith("/")
+        or normalized.startswith("\\")
+        or "\\" in normalized
+        or "\x00" in normalized
+    ):
+        raise ValueError("path 必须是合法的 /skills 内相对路径")
+    parts = [part for part in normalized.split("/") if part != ""]
+    if not parts or any(part in {".", ".."} or part.startswith(".") for part in parts):
+        raise ValueError("path 不允许包含 .、.. 或隐藏路径段")
+    return "/".join(parts)
 
 
 def is_binary_bytes(data: bytes) -> bool:
@@ -251,6 +277,8 @@ def compile_workspace_glob(pattern: str) -> re.Pattern[str]:
         cleaned = cleaned[len("/workspace/") :]
     elif cleaned.startswith("/input/"):
         cleaned = cleaned[len("/input/") :]
+    elif cleaned.startswith("/skills/"):
+        cleaned = cleaned[len("/skills/") :]
     cleaned = cleaned.lstrip("/")
     if not cleaned:
         raise ValueError("pattern 不能为空")
@@ -272,7 +300,7 @@ def _grep_bytes_items(
     base_exists: bool,
 ) -> dict[str, Any]:
     if query.root not in VALID_GREP_ROOTS:
-        raise ValueError("root 必须为 workspace 或 input")
+        raise ValueError("root 必须为 workspace、input 或 skills")
     if not isinstance(query.pattern, str) or not query.pattern:
         raise ValueError("pattern 不能为空")
     if query.output_mode not in VALID_GREP_OUTPUT_MODES:
@@ -290,8 +318,15 @@ def _grep_bytes_items(
         raise ValueError(f"无效的正则表达式：{exc}") from None
 
     is_input = query.root == "input"
-    root_prefix = "/input" if is_input else "/workspace"
-    base = normalize_input_relpath(query.path, allow_root=True) if is_input else normalize_workspace_relpath(query.path, allow_root=True)
+    is_skills = query.root == "skills"
+    root_prefix = "/input" if is_input else "/skills" if is_skills else "/workspace"
+    base = (
+        normalize_input_relpath(query.path, allow_root=True)
+        if is_input
+        else normalize_skill_relpath(query.path, allow_root=True)
+        if is_skills
+        else normalize_workspace_relpath(query.path, allow_root=True)
+    )
     include_re = compile_workspace_glob(query.include) if query.include.strip() else None
 
     candidates: list[tuple[str, int, int, bytes | Callable[[], bytes]]] = []
@@ -317,6 +352,8 @@ def _grep_bytes_items(
     if base and not matched_base and not base_exists:
         if is_input:
             raise FileNotFoundError(f"输入文件不存在：/input/{base}")
+        if is_skills:
+            raise FileNotFoundError(f"技能路径不存在：/skills/{base}")
         raise FileNotFoundError(f"工作区路径不存在：{base}")
 
     candidates.sort(key=lambda item: (-item[2], item[0]))
@@ -343,7 +380,7 @@ def _grep_bytes_items(
         matched_files += 1
         total_matches += len(hit_indices)
         workspace_path = f"{root_prefix}/{rel}"
-        display_path = workspace_path if is_input else rel
+        display_path = workspace_path if (is_input or is_skills) else rel
 
         if query.output_mode == "files_with_matches":
             if len(file_entries) < query.max_results:
@@ -429,9 +466,16 @@ def _grep_bytes_items(
 
 def grep_directory(root_dir: Path, query: WorkspaceGrepQuery) -> dict[str, Any]:
     if query.root not in VALID_GREP_ROOTS:
-        raise ValueError("root 必须为 workspace 或 input")
+        raise ValueError("root 必须为 workspace、input 或 skills")
     is_input = query.root == "input"
-    base = normalize_input_relpath(query.path, allow_root=True) if is_input else normalize_workspace_relpath(query.path, allow_root=True)
+    is_skills = query.root == "skills"
+    base = (
+        normalize_input_relpath(query.path, allow_root=True)
+        if is_input
+        else normalize_skill_relpath(query.path, allow_root=True)
+        if is_skills
+        else normalize_workspace_relpath(query.path, allow_root=True)
+    )
     resolved_root = root_dir.resolve()
     base_exists = True
     if base:
@@ -502,7 +546,7 @@ if __name__ == "__main__":
     try:
         raw_query = json.loads(os.environ["YP_GREP_QUERY"])
         query = WorkspaceGrepQuery.from_dict(raw_query)
-        default_root = "/input" if query.root == "input" else "/workspace"
+        default_root = "/input" if query.root == "input" else "/skills" if query.root == "skills" else "/workspace"
         root_path = Path(os.environ.get("YP_GREP_ROOT", default_root))
         payload = grep_directory(root_path, query)
         sys.stdout.write(json.dumps({"ok": True, "data": payload}, ensure_ascii=False))

@@ -160,19 +160,22 @@ class ToolCallAuthResult:
     verified_snapshot: Any = None
 
 
+@dataclass(frozen=True, slots=True)
+class ControlStateContext:
+    run_id: str
+    allowed_names: frozenset[str] = frozenset()
+    tool_aliases: Mapping[str, str] = field(default_factory=dict)
+    tool_specs: Mapping[str, "ToolSpec"] = field(default_factory=dict)
+
+
 ToolCallAuthorizer = Callable[
     [AsyncSession, AgentRun, str, str, str, frozenset[str] | set[str], frozenset[str] | set[str]],
     Awaitable[ToolCallAuthResult],
 ]
 ToolResultHook = Callable[[AsyncSession, ToolContext | None, str, Any], Awaitable[None]]
 ControlStateExtractor = Callable[
-    [str, Any, Mapping[str, Any], Mapping[str, frozenset[str]]],
+    [ControlStateContext, Any, Mapping[str, Any]],
     dict[str, Any],
-]
-SkillFilesLoader = Callable[[AsyncSession, str, int], Awaitable[dict[str, str]]]
-SkillAllowedToolsResolver = Callable[
-    [Mapping[str, str], Sequence[BaseTool], Mapping[str, str], Mapping[str, str]],
-    dict[str, frozenset[str]],
 ]
 
 
@@ -188,7 +191,6 @@ class ToolSourceContext:
     sandbox_manager: SandboxSessionManager | None = None
     settings: AppSettings = field(default_factory=AppSettings)
     run_tools: Sequence[Any] | None = None
-    skill_files: Mapping[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -231,9 +233,6 @@ class ResolvedToolset:
     interrupt_on: dict[str, bool] = field(default_factory=dict)
     deferred_tools: dict[str, BaseTool] = field(default_factory=dict)
     aliases: dict[str, str] = field(default_factory=dict)
-    catalog: str = ""
-    skill_files: dict[str, str] = field(default_factory=dict)
-    skill_allowed_tools: dict[str, frozenset[str]] = field(default_factory=dict)
 
 
 ToolResolver = Callable[[AsyncSession, AgentRun], Awaitable[ResolvedToolset | tuple[list[BaseTool], dict[str, bool]]]]
@@ -248,8 +247,6 @@ class ToolSource(Protocol):
 _BUILTIN_TOOL_SOURCES: dict[str, ToolSource] = {}
 _STATIC_CATALOG_ENTRIES: dict[str, ToolCatalogEntry] = {}
 _TOOL_SOURCES: dict[str, ToolSource] = {}
-_SKILL_FILES_LOADER: SkillFilesLoader | None = None
-_SKILL_ALLOWED_TOOLS_RESOLVER: SkillAllowedToolsResolver | None = None
 
 
 def register_builtin_tool_source(name: str, source: ToolSource) -> None:
@@ -301,30 +298,23 @@ def prompt_groups_for_tool_names(tool_names: Sequence[str]) -> tuple[str, ...]:
     return tuple(groups)
 
 
-def register_skill_context_provider(
-    loader: SkillFilesLoader,
-    allowed_tools_resolver: SkillAllowedToolsResolver,
-) -> None:
-    global _SKILL_FILES_LOADER, _SKILL_ALLOWED_TOOLS_RESOLVER
-    _SKILL_FILES_LOADER = loader
-    _SKILL_ALLOWED_TOOLS_RESOLVER = allowed_tools_resolver
+def list_builtin_tools() -> list[dict]:
+    return [
+        {
+            "model_name": entry.model_name,
+            "display_name": entry.display_name,
+            "description": entry.description,
+            "kind": "builtin",
+            "visibility": "builtin",
+            "tier": entry.tier,
+            "capability_key": entry.capability_key,
+        }
+        for entry in iter_catalog_entries()
+    ]
 
 
-async def load_registered_skill_files(db: AsyncSession, run_id: str, owner_id: int) -> dict[str, str]:
-    if _SKILL_FILES_LOADER is None:
-        return {}
-    return await _SKILL_FILES_LOADER(db, run_id, owner_id)
-
-
-def compute_registered_skill_allowed_tools(
-    skill_files: Mapping[str, str],
-    tools: Sequence[BaseTool],
-    aliases: Mapping[str, str],
-    raw_to_model: Mapping[str, str],
-) -> dict[str, frozenset[str]]:
-    if _SKILL_ALLOWED_TOOLS_RESOLVER is None:
-        return {}
-    return _SKILL_ALLOWED_TOOLS_RESOLVER(skill_files, tools, aliases, raw_to_model)
+def reserved_tool_names() -> frozenset[str]:
+    return LEGACY_RESERVED_TOOL_NAMES | {"tool_search"} | frozenset(entry.model_name for entry in iter_catalog_entries())
 
 
 def attach_tool_spec(tool: BaseTool, spec: ToolSpec) -> BaseTool:

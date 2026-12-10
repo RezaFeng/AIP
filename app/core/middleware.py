@@ -65,7 +65,7 @@ class ArtifactUploadLimitMiddleware:
         """拒绝超限请求，包括未声明 Content-Length 的流式上传。"""
         path, method = scope.get("path", ""), scope.get("method")
         artifact_upload = path == "/api/v1/artifacts/uploads" and method == "POST"
-        skill_upload = path.startswith("/api/v1/skills/") and method in ("POST", "PUT")
+        skill_upload = path.startswith("/api/v1/skills/") and method == "POST"
         if scope["type"] != "http" or not (artifact_upload or skill_upload):
             await self.app(scope, receive, send)
             return
@@ -265,7 +265,7 @@ class RequestLoggingMiddleware:
         body = b""
         route = path.rstrip("/")
         private_body = (
-            route.startswith("/api/v1/workspace/threads/")
+            route.startswith("/api/v1/orchestration/threads/")
             or route.startswith("/api/v1/agents/") and route.endswith("/ag-ui")
         )
         if not private_body and self._should_read_body(method, headers):

@@ -15,14 +15,14 @@ class McpConnection(CustomBaseModel):
         {"comment": "MCP 服务连接配置（单一真相源）"},
     )
 
-    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
-    name: Mapped[str] = mapped_column(String(64), nullable=False)
-    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
-    config: Mapped[dict] = mapped_column(JSON, nullable=False)
-    encrypted_credentials: Mapped[str | None] = mapped_column(Text, nullable=True)
-    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
-    share_credentials: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
-    approval_mode: Mapped[str] = mapped_column(String(16), nullable=False, default=ToolApprovalMode.WRITES)
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="连接所有者用户 ID")
+    name: Mapped[str] = mapped_column(String(64), nullable=False, comment="连接唯一名称")
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="配置乐观锁版本号")
+    config: Mapped[dict] = mapped_column(JSON, nullable=False, comment="非敏感连接配置（地址、传输与普通请求头）")
+    encrypted_credentials: Mapped[str | None] = mapped_column(Text, nullable=True, comment="加密存储的连接凭据密文")
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, comment="是否启用该连接")
+    share_credentials: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, comment="是否允许共享使用者复用连接凭据")
+    approval_mode: Mapped[str] = mapped_column(String(16), nullable=False, default=ToolApprovalMode.WRITES, comment="连接默认工具审批策略")
 
 
 class McpConnectionTool(CustomBaseModel):
@@ -32,15 +32,20 @@ class McpConnectionTool(CustomBaseModel):
         {"comment": "MCP 连接同步的工具目录缓存"},
     )
 
-    connection_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
-    remote_name: Mapped[str] = mapped_column(String(128), nullable=False)
-    description: Mapped[str] = mapped_column(String(1024), nullable=False, default="")
-    input_schema: Mapped[dict] = mapped_column(JSON, nullable=False)
-    output_schema: Mapped[dict | None] = mapped_column(JSON, nullable=True)
-    annotations: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
-    effect: Mapped[str] = mapped_column(String(16), nullable=False, default=ToolEffect.WRITE)
-    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
-    synced_at: Mapped[datetime] = mapped_column(ShanghaiDateTime(), nullable=False, default=lambda: shanghai_now(naive=True))
+    connection_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="所属 MCP 连接 ID")
+    remote_name: Mapped[str] = mapped_column(String(128), nullable=False, comment="远端 MCP 工具名称")
+    description: Mapped[str] = mapped_column(String(1024), nullable=False, default="", comment="工具功能描述")
+    input_schema: Mapped[dict] = mapped_column(JSON, nullable=False, comment="工具入参 JSON Schema")
+    output_schema: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="工具可选出参 JSON Schema")
+    annotations: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict, comment="远端工具声明的元数据标注")
+    effect: Mapped[str] = mapped_column(String(16), nullable=False, default=ToolEffect.WRITE, comment="工具读写副作用分类")
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, comment="是否在目录中启用该工具")
+    synced_at: Mapped[datetime] = mapped_column(
+        ShanghaiDateTime(),
+        nullable=False,
+        default=lambda: shanghai_now(naive=True),
+        comment="最近一次目录同步时间",
+    )
 
 
 class McpConnectionShare(CustomBaseModel):
@@ -50,12 +55,12 @@ class McpConnectionShare(CustomBaseModel):
         {"comment": "指定用户的 MCP 连接与工具白名单共享授权"},
     )
 
-    connection_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
-    user_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
-    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
-    selection_mode: Mapped[str] = mapped_column(String(16), nullable=False, default=McpSelectionMode.ALL)
-    allowed_tool_names: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
-    allow_credentials: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    connection_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="被共享的 MCP 连接 ID")
+    user_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="获授权用户 ID")
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="共享授权乐观锁版本号")
+    selection_mode: Mapped[str] = mapped_column(String(16), nullable=False, default=McpSelectionMode.ALL, comment="共享工具选择模式")
+    allowed_tool_names: Mapped[list] = mapped_column(JSON, nullable=False, default=list, comment="白名单模式下允许调用的工具名列表")
+    allow_credentials: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, comment="是否授权该用户使用连接凭据")
 
 
 class AgentMcpConnection(CustomBaseModel):
@@ -65,11 +70,11 @@ class AgentMcpConnection(CustomBaseModel):
         {"comment": "Agent 绑定的 MCP 连接与工具白名单策略"},
     )
 
-    agent_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
-    connection_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
-    selection_mode: Mapped[str] = mapped_column(String(16), nullable=False, default=McpSelectionMode.ALL)
-    allowed_tool_names: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
-    approval_mode: Mapped[str] = mapped_column(String(16), nullable=False, default=ToolApprovalMode.INHERIT)
+    agent_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="智能体 ID")
+    connection_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="绑定的 MCP 连接 ID")
+    selection_mode: Mapped[str] = mapped_column(String(16), nullable=False, default=McpSelectionMode.ALL, comment="Agent 绑定工具选择模式")
+    allowed_tool_names: Mapped[list] = mapped_column(JSON, nullable=False, default=list, comment="白名单模式下绑定的工具名列表")
+    approval_mode: Mapped[str] = mapped_column(String(16), nullable=False, default=ToolApprovalMode.INHERIT, comment="Agent 级别审批覆盖策略")
 
 
 class RunMcpTool(CustomBaseModel):
@@ -79,15 +84,15 @@ class RunMcpTool(CustomBaseModel):
         {"comment": "单次运行获准使用的 MCP 工具快照"},
     )
 
-    run_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
-    connection_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
-    connection_tool_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    remote_name: Mapped[str] = mapped_column(String(128), nullable=False)
-    display_name: Mapped[str] = mapped_column(String(128), nullable=False)
-    description: Mapped[str] = mapped_column(String(1024), nullable=False, default="")
-    input_schema: Mapped[dict] = mapped_column(JSON, nullable=False)
-    output_schema: Mapped[dict | None] = mapped_column(JSON, nullable=True)
-    annotations: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
-    effect: Mapped[str] = mapped_column(String(16), nullable=False, default=ToolEffect.WRITE)
-    requires_approval: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
-    approval_policy: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    run_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True, comment="所属运行 ID")
+    connection_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="来源 MCP 连接 ID")
+    connection_tool_id: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="来源连接工具缓存记录 ID")
+    remote_name: Mapped[str] = mapped_column(String(128), nullable=False, comment="远端 MCP 工具名称")
+    display_name: Mapped[str] = mapped_column(String(128), nullable=False, comment="本轮对外展示的工具名称")
+    description: Mapped[str] = mapped_column(String(1024), nullable=False, default="", comment="本轮固定的工具描述快照")
+    input_schema: Mapped[dict] = mapped_column(JSON, nullable=False, comment="本轮固定的入参 JSON Schema 快照")
+    output_schema: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="本轮固定的出参 JSON Schema 快照")
+    annotations: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict, comment="本轮固定的工具标注快照")
+    effect: Mapped[str] = mapped_column(String(16), nullable=False, default=ToolEffect.WRITE, comment="本轮固定的工具副作用分类")
+    requires_approval: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, comment="调用前是否强制要求审批")
+    approval_policy: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="本轮计算后的有效审批策略快照")

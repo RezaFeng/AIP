@@ -45,8 +45,8 @@ from app.services.artifacts.sources import load_read_source_artifact_ids
 from app.services.artifacts.preview import PREVIEW_MEDIA_TYPES, build_artifact_preview
 from app.services.artifacts.message_attachments import load_run_context_artifact_ids
 from app.services.artifacts.private_blob_store import delete_blob, read_blob, using_s3
+from app.services.runs.streaming.sse import can_read_run
 from app.services.tools.builtin.tool_results import read_result_page
-from app.services.workspace.access import workspace_origin, workspace_run_visible
 
 router = APIRouter(prefix="/artifacts", tags=["artifacts"])
 
@@ -69,7 +69,7 @@ async def _owned_artifact(db: AsyncSession, artifact_id: str, owner_id: int, *, 
         raise CustomException(status_code=404, custom_code=10002, detail="文件不存在")
     if artifact.run_id is not None:
         run = await db.get(AgentRun, artifact.run_id)
-        if run and await workspace_origin(db, run) and not await workspace_run_visible(db, run):
+        if run and run.orchestration_thread_id is not None and not await can_read_run(db, run, owner_id):
             raise CustomException(status_code=404, custom_code=10002, detail="文件不存在")
     return artifact
 
@@ -173,7 +173,7 @@ async def read_artifact(artifact_id: str, actor: Admin = Depends(get_current_adm
 async def list_run_artifacts(run_id: str, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """只向运行所有者列出仍有效的已发布产物引用。"""
     run = await db.get(AgentRun, run_id)
-    if run is None or run.owner_id != actor.id or (await workspace_origin(db, run) and not await workspace_run_visible(db, run)):
+    if run is None or run.owner_id != actor.id or (run.orchestration_thread_id is not None and not await can_read_run(db, run, actor.id)):
         raise CustomException(status_code=404, custom_code=10002, detail="运行不存在")
     statement = (
         select(Artifact)
@@ -265,7 +265,7 @@ async def delete_artifact(artifact_id: str, actor: Admin = Depends(get_current_a
     """先撤销访问，再尽力移除私有文件正文。"""
     item = await _owned_artifact(db, artifact_id, actor.id, check_result_source=False)
     if item.source == ArtifactOrigin.SKILL_RESOURCE:
-        raise CustomException(status_code=409, custom_code=10005, detail="Skill 模板是不可变版本资源，不能单独删除")
+        raise CustomException(status_code=409, custom_code=10005, detail="Skill 包资源是不可变版本文件，不能单独删除")
     item.state = ArtifactState.DELETED
     item.is_deleted = 1
     await db.commit()

@@ -15,7 +15,8 @@ from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.enums.run import RunCallFailure, RunCallKind, RunEventType
+from app.core.enums.run import RunCallFailure, RunCallKind, RunEventType, call_failure_message
+from app.core.enums.skill import SkillActivityPhase
 from app.core.enums.tool import ToolEffect, ToolInvocationState
 from app.core.settings import AppSettings
 from app.models.run import AgentRun, AgentRunEvent
@@ -29,6 +30,7 @@ from app.services.tools.execution import (
     TOOL_RUNTIME_CONFIG_KEY,
     ScriptInputToolError,
     ToolArgumentsError,
+    ToolExecutionError,
     ToolInvocationRuntime,
     ToolLeaseKind,
     effective_tool_timeout,
@@ -37,12 +39,8 @@ from app.services.tools.execution import (
     record_tool_execution_metric,
     redact_sensitive_value,
     request_not_sent,
-    tool_execution_slot,
-)
-from app.services.tools.failures import (
-    ToolExecutionError,
-    call_failure_message,
     tool_exception_failure,
+    tool_execution_slot,
     tool_result_failure,
 )
 from app.services.tools.registry import ToolContext, ToolSpec, selected_deferred_tools
@@ -466,6 +464,14 @@ async def _execute_authorized_call(
         return tool_error_message(exc, failure_code, tool_call_id=call_id, tool_name=tool_name)
 
     event_type = RunEventType.TOOL_FAILED if result.status == "error" else RunEventType.TOOL_COMPLETED
+    result_artifact = getattr(result, "artifact", None)
+    if isinstance(result_artifact, dict):
+        artifact_phase = result_artifact.get("skill_phase")
+        if isinstance(artifact_phase, str) and artifact_phase in set(SkillActivityPhase):
+            skill_phase = SkillActivityPhase(artifact_phase)
+        artifact_display = result_artifact.get("display_name")
+        if isinstance(artifact_display, str) and artifact_display.strip():
+            display_name = artifact_display.strip()
     argument_error = event_type == RunEventType.TOOL_FAILED and is_tool_argument_error(result.content)
     confirmed_error = event_type == RunEventType.TOOL_FAILED and is_confirmed_tool_error(result.content)
     result_unknown = (

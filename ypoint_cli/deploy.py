@@ -340,9 +340,19 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> None:
                 code_hash = dependency_fingerprint(root, CODE_SANDBOX_INPUTS)
                 if args.force_build or not image_matches_fingerprint(image, script_hash, root=root):
                     retain_sandbox_image(image, allow_missing=True, root=root)
-                    execute(["docker", "build", "--build-arg", f"YPOINT_DEPS_HASH={script_hash}", "-f", str(root / "Dockerfile.sandbox"), "-t", image, str(root)])
+                    execute(
+                        [
+                            "docker", "build", "--build-arg", f"YPOINT_DEPS_HASH={script_hash}",
+                            "-f", str(root / "Dockerfile.sandbox"), "-t", image, str(root),
+                        ]
+                    )
                 if args.force_build or not image_matches_fingerprint(code_image, code_hash, root=root):
-                    execute(["docker", "build", "--build-arg", f"YPOINT_DEPS_HASH={code_hash}", "-f", str(root / "Dockerfile.code-sandbox"), "-t", code_image, str(root)])
+                    execute(
+                        [
+                            "docker", "build", "--build-arg", f"YPOINT_DEPS_HASH={code_hash}",
+                            "-f", str(root / "Dockerfile.code-sandbox"), "-t", code_image, str(root),
+                        ]
+                    )
             retain_sandbox_image(image, root=root)
         server_rebuilt = False
         if not args.skip_build:

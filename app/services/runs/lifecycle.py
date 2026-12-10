@@ -25,10 +25,14 @@ from app.core.settings import ArtifactStorageSettings, RunRuntimeSettings
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunEvent, AgentRunEventSequence, AgentRunMessage, RunInterrupt
-from app.models.session import AgentSession
 from app.models.tool import ToolInvocation
 from app.schemas.task_list import reconcile_task_list_for_terminal_state
-from app.services.runs.hooks import iter_run_claim_guards, iter_run_state_listeners
+from app.services.runs.hooks import (
+    iter_run_claim_guards,
+    iter_run_state_listeners,
+    validate_checkpoint_thread_owner,
+    write_committed_checkpoint,
+)
 
 
 class RunConflictError(Exception):
@@ -117,6 +121,13 @@ async def create_run(
     agent_id: int | None = None,
     model_id: int | None = None,
     session_id: str | None = None,
+    orchestration_thread_id: str | None = None,
+    turn_seq: int | None = None,
+    parent_run_id: str | None = None,
+    step_index: int | None = None,
+    predecessor_run_id: str | None = None,
+    source_run_ids: list[str] | None = None,
+    display_name: str | None = None,
     agent_config_version: int | None = None,
     agent_system_prompt: str | None = None,
     prompt_version: int | None = None,
@@ -208,21 +219,23 @@ async def create_run(
                     raise RunConflictError("同一提交键的用户输入不一致")
             return existing
     if thread_id is not None:
-        session = await db.scalar(select(AgentSession).where(AgentSession.thread_id == thread_id))
         historical_session = await db.scalar(select(AgentRun.session_id).where(AgentRun.thread_id == thread_id, AgentRun.session_id.is_not(None)).limit(1))
-        if session_id is None and (session is not None or historical_session is not None):
+        if session_id is None and historical_session is not None:
             raise RunConflictError("会话线程只能通过会话接口提交")
-        if session_id is not None and (
-            session is None
-            or session.id != session_id
-            or session.owner_id != owner_id
-            or session.agent_id != agent_id
-            or session.is_deleted != 0
-            or session.archived
-        ):
-            raise RunConflictError("会话不可用")
+        owner_verdict = await validate_checkpoint_thread_owner(
+            db,
+            owner_id,
+            thread_id,
+            session_id=session_id,
+            agent_id=agent_id,
+            orchestration_thread_id=orchestration_thread_id,
+        )
+        if owner_verdict is False:
+            raise RunConflictError("会话或检查点线程不可用")
         thread_owner = await db.scalar(select(AgentRun.owner_id).where(AgentRun.thread_id == thread_id).limit(1))
-        if (thread_owner is not None and thread_owner != owner_id) or (thread_owner is None and session_id is None):
+        if thread_owner is not None and thread_owner != owner_id:
+            raise RunConflictError("检查点线程不属于当前用户")
+        if thread_owner is None and session_id is None and orchestration_thread_id is None and owner_verdict is not True:
             raise RunConflictError("检查点线程不属于当前用户")
         if session_id is not None:
             other_run = await db.scalar(
@@ -241,6 +254,13 @@ async def create_run(
         model_id=model_id,
         thread_id=thread_id or str(uuid4()),
         session_id=session_id,
+        orchestration_thread_id=orchestration_thread_id,
+        turn_seq=turn_seq,
+        parent_run_id=parent_run_id,
+        step_index=step_index,
+        predecessor_run_id=predecessor_run_id,
+        source_run_ids=source_run_ids,
+        display_name=display_name[:128] if display_name else None,
         agent_config_version=agent_config_version,
         agent_system_prompt=agent_system_prompt,
         prompt_version=prompt_version,
@@ -412,6 +432,7 @@ async def transition_run_state(
         "checkpoint_id": checkpoint_id if checkpoint_id is not None else run.checkpoint_id,
         "failure_code": failure_code,
         "active_thread_id": None if state in TERMINAL_STATES else run.active_thread_id,
+        "finished_at": (run.finished_at or now) if state in TERMINAL_STATES else run.finished_at,
     }
     if state in TERMINAL_STATES and run.task_list is not None:
         reconciled, changed = reconcile_task_list_for_terminal_state(run.task_list, state)
@@ -462,8 +483,8 @@ async def claim_run(db: AsyncSession, run_id: str, *, lease_seconds: int = 30) -
     run = await db.get(AgentRun, run_id)
     if run is None:
         raise RunNotFoundError("运行不存在")
-    if run.workspace_predecessor_id:
-        predecessor = await db.get(AgentRun, run.workspace_predecessor_id)
+    if run.predecessor_run_id:
+        predecessor = await db.get(AgentRun, run.predecessor_run_id)
         if predecessor is None or predecessor.owner_id != run.owner_id or predecessor.state != RunState.COMPLETED:
             raise RunConflictError("前置任务尚未完成")
     for guard in iter_run_claim_guards():
@@ -597,10 +618,8 @@ async def complete_run(
                 ),
             )
         await db.flush()
-    if completed.session_id and checkpoint_id:
-        session = await db.get(AgentSession, completed.session_id)
-        if session is not None and session.thread_id == completed.thread_id:
-            session.committed_checkpoint_id = checkpoint_id
+    if checkpoint_id:
+        await write_committed_checkpoint(db, completed, checkpoint_id)
     await _append_delivery(db, completed, final_text)
     for listener in iter_run_state_listeners():
         await listener(db, completed, RunState.COMPLETED, completed_at)
@@ -624,10 +643,7 @@ async def complete_expired_run(db: AsyncSession, run_id: str, *, checkpoint_id: 
         notify_listeners=False,
     )
     db.add(AgentRunMessage(run_id=run_id, owner_id=run.owner_id, role=MessageRole.ASSISTANT, content=final_text))
-    if completed.session_id:
-        session = await db.get(AgentSession, completed.session_id)
-        if session is not None and session.thread_id == completed.thread_id:
-            session.committed_checkpoint_id = checkpoint_id
+    await write_committed_checkpoint(db, completed, checkpoint_id)
     await db.flush()
     await _append_delivery(db, completed, final_text)
     for listener in iter_run_state_listeners():

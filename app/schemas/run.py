@@ -98,8 +98,8 @@ class InterruptOut(BaseModel):
     run_id: str = Field(description="所属运行 ID", examples=["550e8400-e29b-41d4-a716-446655440000"])
     kind: InterruptKind = Field(default=InterruptKind.TOOL_APPROVAL, description="中断类型", examples=["tool_approval"])
     state: InterruptState = Field(description="中断状态", examples=["pending"])
-    payload: dict = Field(description="按中断类型存储的结构化上下文载荷")
-    resolution: dict | None = Field(default=None, description="用户提交的结构化处置结果")
+    payload: dict = Field(description="按中断类型存储的结构化上下文载荷", examples=[{"tool_name": "query_db"}])
+    resolution: dict | None = Field(default=None, description="用户提交的结构化处置结果", examples=[{"decision": "approve"}, None])
     allowed_scopes: list[SessionApprovalScope] = Field(
         default_factory=lambda: [SessionApprovalScope.ONCE],
         description="当前中断可选择的会话范围，强制约束不可覆盖",
@@ -138,7 +138,7 @@ class RunDetailResponse(BaseModel):
 
     code: int = Field(description="业务状态码", examples=[200])
     message: str = Field(description="业务状态说明", examples=["操作成功"])
-    data: RunDetailOut = Field(description="当前用户有权访问的运行详情")
+    data: RunDetailOut = Field(description="当前用户有权访问的运行详情", examples=[{}])
 
 
 class WorkerStatusOut(BaseModel):
@@ -160,7 +160,7 @@ class WorkerStatusResponse(BaseModel):
 
     code: int = Field(description="业务状态码", examples=[200])
     message: str = Field(description="业务状态说明", examples=["操作成功"])
-    data: WorkerStatusOut = Field(description="队列、心跳及窗口汇总")
+    data: WorkerStatusOut = Field(description="队列、心跳及窗口汇总", examples=[{}])
 
 
 class RunModelCallOut(BaseModel):

@@ -182,7 +182,11 @@ def _classify_unsent_failure(exc: BaseException) -> RunCallFailure:
         return RunCallFailure.RATE_LIMITED if status == 429 else RunCallFailure.REMOTE_ERROR
     if is_mcp_timeout(unwrapped):
         return RunCallFailure.TIMEOUT
-    if isinstance(unwrapped, (httpx.TransportError, ConnectionError, McpSessionLostError)) or is_transport_closed(unwrapped) or is_session_terminated(unwrapped):
+    if (
+        isinstance(unwrapped, (httpx.TransportError, ConnectionError, McpSessionLostError))
+        or is_transport_closed(unwrapped)
+        or is_session_terminated(unwrapped)
+    ):
         return RunCallFailure.CONNECTION_FAILED
     return RunCallFailure.EXECUTION_ERROR
 

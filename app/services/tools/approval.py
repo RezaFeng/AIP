@@ -3,14 +3,13 @@ import hmac
 import json
 import re
 from collections.abc import Awaitable, Callable, Set as AbstractSet
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, uuid5
 
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.custom_exception import CustomException
 from app.core.enums.artifact import ArtifactState
 from app.core.enums.run import InterruptDecision, InterruptKind, InterruptState, RunCallFailure, RunCallKind, RunEventType
 from app.core.enums.tool import SessionApprovalMode, SessionApprovalScope, ToolEffect
@@ -18,22 +17,36 @@ from app.core.settings import RunRuntimeSettings
 from app.models.artifact import Artifact
 from app.models.base import shanghai_now
 from app.models.run import AgentRun, AgentRunEvent, RunInterrupt
-from app.models.session import AgentSession
-from app.models.skill import RunSkill, Skill, SkillScript
 from app.models.tool import RunTool, UserTool, UserToolVersion
 from app.services.auth.identity import audit
 from app.services.runs.events import append_tool_event
 from app.services.runs.interrupts import register_interrupt_handler
 from app.services.runs.lifecycle import RunConflictError, allocate_event_sequences
-from app.services.tools.definitions import model_tool_name, tool_display_name
+from app.services.tools.user_tools import model_tool_name, tool_display_name
 
 SessionGrantCandidateProvider = Callable[[AsyncSession, AgentRun, RunRuntimeSettings], Awaitable[dict[str, dict]]]
 ApprovalActionBinder = Callable[[AsyncSession, str], Awaitable[dict[str, dict]]]
 DenialRuleProvider = Callable[[AsyncSession, str], Awaitable[dict[str, tuple[ToolEffect, tuple[Any, ...]]]]]
 
+
+class ApprovalPolicyStore(Protocol):
+    async def read(self, db: AsyncSession, run: AgentRun) -> tuple[str, dict | None, int] | None: ...
+
+    async def write(self, db: AsyncSession, run: AgentRun, scope_id: str, expected_version: int, policy: dict) -> bool: ...
+
+
 _SESSION_GRANT_PROVIDERS: dict[str, SessionGrantCandidateProvider] = {}
 _APPROVAL_ACTION_BINDERS: dict[str, ApprovalActionBinder] = {}
 _DENIAL_RULE_PROVIDERS: dict[str, DenialRuleProvider] = {}
+_APPROVAL_POLICY_STORES: dict[str, ApprovalPolicyStore] = {}
+
+
+def register_approval_policy_store(name: str, store: ApprovalPolicyStore) -> None:
+    _APPROVAL_POLICY_STORES[name] = store
+
+
+def unregister_approval_policy_store(name: str) -> None:
+    _APPROVAL_POLICY_STORES.pop(name, None)
 
 
 def register_session_grant_provider(name: str, provider: SessionGrantCandidateProvider) -> None:
@@ -63,6 +76,15 @@ async def _candidates(
     return result
 
 
+async def _load_approval_policy_record(db: AsyncSession, run: AgentRun) -> tuple[str, str, dict | None, int] | None:
+    for store_name, store in tuple(_APPROVAL_POLICY_STORES.items()):
+        found = await store.read(db, run)
+        if found is not None:
+            scope_id, policy, version = found
+            return store_name, scope_id, policy, version
+    return None
+
+
 async def _active_session_policy(
     db: AsyncSession,
     run: AgentRun,
@@ -70,12 +92,11 @@ async def _active_session_policy(
     run_settings: RunRuntimeSettings | None = None,
 ) -> dict | None:
     active = run_settings or RunRuntimeSettings()
-    if run.session_id is None:
+    record = await _load_approval_policy_record(db, run)
+    if record is None:
         return None
-    session = await db.get(AgentSession, run.session_id, populate_existing=True)
-    if session is None or session.owner_id != run.owner_id or session.agent_id != run.agent_id or session.is_deleted != 0 or session.archived:
-        return None
-    policy = session.approval_policy or {}
+    _, _, raw_policy, _ = record
+    policy = raw_policy or {}
     if policy.get("mode") not in (SessionApprovalMode.ALLOW_TOOLS, SessionApprovalMode.ALLOW_ALL):
         return None
     if policy["mode"] == SessionApprovalMode.ALLOW_ALL and not active.session_allow_all:
@@ -128,9 +149,10 @@ async def prepare_session_grant(
     if scope == SessionApprovalScope.ONCE:
         return {}
     active = run_settings or RunRuntimeSettings()
-    session = await db.get(AgentSession, run.session_id, populate_existing=True) if run.session_id else None
-    if session is None or session.owner_id != run.owner_id or session.agent_id != run.agent_id or session.is_deleted != 0 or session.archived:
+    record = await _load_approval_policy_record(db, run)
+    if record is None:
         raise ValueError("当前运行没有可授权的活动会话")
+    store_name, scope_id, raw_existing, current_version = record
     if scope == SessionApprovalScope.ALL and not active.session_allow_all:
         raise ValueError("部署不允许本对话全部允许")
     candidates = await _candidates(db, run, run_settings=active)
@@ -144,7 +166,7 @@ async def prepare_session_grant(
     if scope == SessionApprovalScope.TOOL and len(names) != 1:
         raise ValueError("本对话允许此工具仅接受同一工具的审批动作")
     selected = list(candidates.values()) if scope == SessionApprovalScope.ALL else [candidates[next(iter(names))]]
-    existing = session.approval_policy or {}
+    existing = raw_existing or {}
     if existing.get("mode") == SessionApprovalMode.ALLOW_ALL and not active.session_allow_all:
         existing = {}
     merged = {(item.get("connection_id"), item.get("remote_name")): item for item in existing.get("tools", [])}
@@ -155,8 +177,9 @@ async def prepare_session_grant(
         else SessionApprovalMode.ALLOW_TOOLS
     )
     return {
-        "session_id": session.id,
-        "version": session.approval_policy_version,
+        "store_name": store_name,
+        "session_id": scope_id,
+        "version": current_version,
         "policy": {
             "mode": mode,
             "tools": list(merged.values()),
@@ -165,13 +188,11 @@ async def prepare_session_grant(
 
 
 async def save_session_grant(db: AsyncSession, run: AgentRun, grant: dict) -> None:
-    result = await db.execute(
-        update(AgentSession)
-        .where(AgentSession.id == grant["session_id"], AgentSession.owner_id == run.owner_id, AgentSession.approval_policy_version == grant["version"])
-        .values(approval_policy=grant["policy"], approval_policy_version=AgentSession.approval_policy_version + 1)
-        .execution_options(synchronize_session=False),
-    )
-    if result.rowcount != 1:
+    store = _APPROVAL_POLICY_STORES.get(grant.get("store_name", ""))
+    if store is None:
+        raise RunConflictError("会话放行策略存储不可用")
+    ok = await store.write(db, run, grant["session_id"], grant["version"], grant["policy"])
+    if not ok:
         raise RunConflictError("会话放行策略已变化，请刷新后重试")
     seq = await allocate_event_sequences(db, run.id, 1)
     db.add(
@@ -191,12 +212,12 @@ async def save_session_grant(db: AsyncSession, run: AgentRun, grant: dict) -> No
     audit(db, "session.approval_policy_changed", actor_id=run.owner_id, target_id=None, subject=grant["session_id"])
 
 
-def session_policy_output(session: AgentSession, *, run_settings: RunRuntimeSettings | None = None) -> dict:
+def session_policy_output(holder: Any, *, run_settings: RunRuntimeSettings | None = None) -> dict:
     active = run_settings or RunRuntimeSettings()
-    policy = session.approval_policy or {}
+    policy = holder.approval_policy or {}
     return {
         "mode": policy.get("mode", SessionApprovalMode.ASK),
-        "version": session.approval_policy_version,
+        "version": holder.approval_policy_version,
         "tools": [
             {
                 "tool_id": item.get("connection_tool_id") or item.get("tool_id"),
@@ -211,26 +232,16 @@ def session_policy_output(session: AgentSession, *, run_settings: RunRuntimeSett
     }
 
 
-async def revoke_session_grants(db: AsyncSession, session: AgentSession, expected_version: int, tool_id: int | None = None) -> None:
+def build_revoked_policy(current_policy: dict | None, tool_id: int | None = None) -> dict:
     remaining = (
-        [item for item in (session.approval_policy or {}).get("tools", []) if (item.get("connection_tool_id") or item.get("tool_id")) != tool_id]
+        [item for item in (current_policy or {}).get("tools", []) if (item.get("connection_tool_id") or item.get("tool_id")) != tool_id]
         if tool_id
         else []
     )
-    policy = {
-        "mode": (session.approval_policy or {}).get("mode", SessionApprovalMode.ALLOW_TOOLS) if remaining else SessionApprovalMode.ASK,
+    return {
+        "mode": (current_policy or {}).get("mode", SessionApprovalMode.ALLOW_TOOLS) if remaining else SessionApprovalMode.ASK,
         "tools": remaining,
     }
-    result = await db.execute(
-        update(AgentSession)
-        .where(AgentSession.id == session.id, AgentSession.owner_id == session.owner_id, AgentSession.approval_policy_version == expected_version)
-        .values(approval_policy=policy, approval_policy_version=AgentSession.approval_policy_version + 1)
-        .execution_options(synchronize_session=False),
-    )
-    if result.rowcount != 1:
-        raise CustomException(status_code=409, custom_code=10005, detail="会话放行策略已变化，请刷新后重试")
-    audit(db, "session.approval_revoked", actor_id=session.owner_id, target_id=session.agent_id, subject=session.id)
-    await db.refresh(session)
 
 
 def approval_preview(arguments: dict) -> dict:
@@ -271,18 +282,6 @@ async def bind_actions(
         )
     ).all()
     script_tools = {model_tool_name(tool): (tool, version) for tool, version in script_rows}
-    skill_scripts: dict[tuple[int, str], str] = {}
-    if any(tool.skill_id is not None for tool, _ in script_rows):
-        skill_bindings = (
-            await db.execute(
-                select(SkillScript, Skill, RunSkill)
-                .join(Skill, Skill.id == SkillScript.skill_id)
-                .join(RunSkill, RunSkill.skill_id == Skill.id)
-                .where(RunSkill.run_id == run_id)
-            )
-        ).all()
-        for script, skill, fixed in skill_bindings:
-            skill_scripts[(script.tool_id, script.package_hash)] = f"{skill.name}@v{fixed.skill_version} / {script.path}"
     external_bindings: dict[str, dict] = {}
     for binder in tuple(_APPROVAL_ACTION_BINDERS.values()):
         external_bindings.update(await binder(db, run_id))
@@ -296,13 +295,8 @@ async def bind_actions(
             item["tool_id"] = tool.id
             item["tool_version"] = version.version
             item["content_hash"] = version.content_hash
-            skill_label = skill_scripts.get((tool.id, version.content_hash))
-            if skill_label is not None:
-                item["call_kind"] = RunCallKind.SKILL.value
-                item["display_name"] = skill_label
-            else:
-                item["call_kind"] = RunCallKind.TOOL.value
-                item["display_name"] = tool_display_name(tool)
+            item["call_kind"] = RunCallKind.TOOL.value
+            item["display_name"] = tool_display_name(tool)
         elif external_match:
             item.update(external_match)
         identity = json.dumps(

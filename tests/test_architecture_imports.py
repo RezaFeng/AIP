@@ -1,7 +1,19 @@
 import ast
+import importlib
+import inspect
+import re
+from dataclasses import fields as dataclass_fields
 from pathlib import Path
 
-APP_ROOT = Path(__file__).resolve().parent.parent / "app"
+from pydantic import BaseModel
+
+import app.models  # noqa: F401
+from app.core.config import BaseConfig
+from app.core.settings import AppSettings
+from app.models.base import Base
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+APP_ROOT = REPO_ROOT / "app"
 
 
 def _imported_modules(path: Path) -> list[tuple[int, str]]:
@@ -48,14 +60,15 @@ def test_run_core_and_worker_boundaries() -> None:
         (
             "app.services.harness",
             "app.services.sessions",
-            "app.services.workspace",
+            "app.services.orchestration",
             "app.services.worker",
             "app.services.tools",
             "app.services.mcp",
             "app.services.skills",
             "app.services.artifacts",
             "app.services.sandbox",
-            "app.models.workspace",
+            "app.models.orchestration",
+            "app.models.session",
             "app.models.mcp",
             "app.models.skill",
             "langchain_core",
@@ -64,9 +77,10 @@ def test_run_core_and_worker_boundaries() -> None:
     )
 
     dispatcher_forbidden = (
-        "app.services.workspace",
-        "app.models.workspace",
+        "app.services.orchestration",
+        "app.models.orchestration",
         "app.services.sessions",
+        "app.models.session",
     )
     dispatcher_path = APP_ROOT / "services" / "worker" / "dispatcher.py"
     dispatcher_hits = [
@@ -288,7 +302,7 @@ def test_services_organized_into_domain_subpackages() -> None:
         "skills",
         "tools",
         "worker",
-        "workspace",
+        "orchestration",
     }
     services_dir = APP_ROOT / "services"
     _assert_empty_init(services_dir / "__init__.py")
@@ -361,7 +375,15 @@ def test_domain_internal_boundaries() -> None:
 def test_tools_domain_and_api_boundaries() -> None:
     _assert_no_forbidden_imports(
         APP_ROOT / "services" / "tools",
-        ("app.services.workspace", "app.services.skills", "app.services.mcp", "app.models.mcp"),
+        (
+            "app.services.orchestration",
+            "app.models.orchestration",
+            "app.models.session",
+            "app.services.skills",
+            "app.services.mcp",
+            "app.models.mcp",
+            "app.models.skill",
+        ),
     )
     tools_api = APP_ROOT / "api" / "v1" / "tools.py"
     api_hits = [
@@ -384,7 +406,7 @@ def test_mcp_stays_pure_and_encapsulated() -> None:
         (
             "app.services.harness",
             "app.services.sessions",
-            "app.services.workspace",
+            "app.services.orchestration",
             "app.services.agents",
             "app.services.skills",
             "app.services.worker",
@@ -412,6 +434,46 @@ def test_mcp_stays_pure_and_encapsulated() -> None:
     assert not model_violations, "app.models.mcp 仅允许在 app/services/mcp/ 内部访问:\n" + "\n".join(model_violations)
 
 
+def test_skills_stays_pure_and_encapsulated() -> None:
+    skills_dir = APP_ROOT / "services" / "skills"
+    subdirs = [p.name for p in skills_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
+    assert not subdirs, f"app/services/skills/ 禁止子目录: {subdirs}"
+    files = {p.name for p in skills_dir.glob("*.py")}
+    expected = {"__init__.py", "package.py", "registry.py", "bindings.py", "tool_source.py"}
+    assert files == expected, f"app/services/skills/ 仅允许 4 个领域模块: {files ^ expected}"
+    _assert_no_forbidden_imports(
+        skills_dir,
+        (
+            "app.services.harness",
+            "app.services.sessions",
+            "app.services.orchestration",
+            "app.services.agents",
+            "app.services.mcp",
+            "app.services.worker",
+        ),
+    )
+    package_path = skills_dir / "package.py"
+    package_forbidden = ("sqlalchemy", "app.models", "app.services")
+    package_hits = [
+        f"app/services/skills/package.py:{lineno} -> {mod}"
+        for lineno, mod in _imported_modules(package_path)
+        if any(mod == prefix or mod.startswith(f"{prefix}.") for prefix in package_forbidden)
+    ]
+    assert not package_hits, "app/services/skills/package.py 必须保持零数据库与零跨服务依赖:\n" + "\n".join(package_hits)
+    model_violations: list[str] = []
+    for path in sorted(APP_ROOT.rglob("*.py")):
+        rel = path.relative_to(APP_ROOT.parent)
+        parts = rel.parts
+        if len(parts) >= 3 and parts[1] == "models":
+            continue
+        if len(parts) >= 4 and parts[1] == "services" and parts[2] == "skills":
+            continue
+        for lineno, module_name in _imported_modules(path):
+            if module_name == "app.models.skill" or module_name.startswith("app.models.skill."):
+                model_violations.append(f"{rel}:{lineno} -> {module_name}")
+    assert not model_violations, "app.models.skill 仅允许在 app/services/skills/ 内部访问:\n" + "\n".join(model_violations)
+
+
 def test_harness_stays_pure_and_decoupled() -> None:
     harness_dir = APP_ROOT / "services" / "harness"
     subdirs = [p.name for p in harness_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
@@ -419,7 +481,18 @@ def test_harness_stays_pure_and_decoupled() -> None:
     files = {p.name for p in harness_dir.glob("*.py")}
     expected = {"__init__.py", "prompts.py", "context.py", "graph.py", "engine.py"}
     assert files == expected, f"app/services/harness/ 仅允许 4 个内核文件: {files ^ expected}"
-    _assert_no_forbidden_imports(harness_dir, ("app.services.sessions", "app.services.worker", "app.services.mcp"))
+    _assert_no_forbidden_imports(
+        harness_dir,
+        (
+            "app.services.sessions",
+            "app.services.orchestration",
+            "app.models.session",
+            "app.models.orchestration",
+            "app.services.worker",
+            "app.services.mcp",
+            "app.services.skills",
+        ),
+    )
     runs_api = APP_ROOT / "api" / "v1" / "runs.py"
     runs_hits = [
         f"app/api/v1/runs.py:{lineno} -> {mod}"
@@ -445,7 +518,7 @@ def test_foundation_service_domains_never_depend_upward() -> None:
             "app.services.worker",
             "app.services.sessions",
             "app.services.agents",
-            "app.services.workspace",
+            "app.services.orchestration",
             "app.services.mcp",
             "app.services.tools",
             "app.services.skills",
@@ -463,7 +536,7 @@ def test_foundation_service_domains_never_depend_upward() -> None:
             "app.services.worker",
             "app.services.sessions",
             "app.services.agents",
-            "app.services.workspace",
+            "app.services.orchestration",
             "app.services.mcp",
             "app.services.tools",
             "app.services.skills",
@@ -477,15 +550,169 @@ def test_foundation_service_domains_never_depend_upward() -> None:
             "app.services.harness",
             "app.services.worker",
             "app.services.sessions",
+            "app.services.orchestration",
+            "app.models.orchestration",
             "app.services.mcp",
             "app.services.tools",
             "app.services.skills",
         ),
     )
-    artifact_workspace_violations: list[str] = []
-    for path in sorted((services_dir / "artifacts").rglob("*.py")):
+
+
+def test_sessions_stays_pure_and_encapsulated() -> None:
+    sessions_dir = APP_ROOT / "services" / "sessions"
+    subdirs = [p.name for p in sessions_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
+    assert not subdirs, f"app/services/sessions/ 禁止子目录: {subdirs}"
+    files = {p.name for p in sessions_dir.glob("*.py")}
+    expected = {"__init__.py", "service.py", "execution.py", "protocol.py"}
+    assert files == expected, f"app/services/sessions/ 仅允许 3 个领域模块: {files ^ expected}"
+    _assert_no_forbidden_imports(
+        sessions_dir,
+        ("app.services.orchestration", "app.models.orchestration", "app.services.worker"),
+    )
+    model_violations: list[str] = []
+    for path in sorted(APP_ROOT.rglob("*.py")):
         rel = path.relative_to(APP_ROOT.parent)
+        parts = rel.parts
+        if len(parts) >= 3 and parts[1] == "models":
+            continue
+        if len(parts) >= 4 and parts[1] == "services" and parts[2] == "sessions":
+            continue
+        if rel.as_posix() == "app/services/artifacts/cleanup.py":
+            continue
         for lineno, module_name in _imported_modules(path):
-            if (module_name == "app.services.workspace" or module_name.startswith("app.services.workspace.")) and module_name != "app.services.workspace.access":
-                artifact_workspace_violations.append(f"{rel}:{lineno} -> {module_name}")
-    assert not artifact_workspace_violations, "artifacts 域仅允许依赖 workspace.access 叶子模块:\n" + "\n".join(artifact_workspace_violations)
+            if module_name == "app.models.session" or module_name.startswith("app.models.session."):
+                model_violations.append(f"{rel}:{lineno} -> {module_name}")
+    assert not model_violations, "app.models.session 仅允许在 app/services/sessions/（及开发清理）内部访问:\n" + "\n".join(model_violations)
+
+
+def test_orchestration_stays_pure_and_encapsulated() -> None:
+    orch_dir = APP_ROOT / "services" / "orchestration"
+    subdirs = [p.name for p in orch_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
+    assert not subdirs, f"app/services/orchestration/ 禁止子目录: {subdirs}"
+    files = {p.name for p in orch_dir.glob("*.py")}
+    expected = {"__init__.py", "lineage.py", "supervisor.py", "projection.py", "runtime.py", "hub.py"}
+    assert files == expected, f"app/services/orchestration/ 仅允许 5 个领域模块: {files ^ expected}"
+    _assert_no_forbidden_imports(
+        orch_dir,
+        ("app.services.sessions", "app.models.session", "app.services.worker"),
+    )
+    lineage_hits = [
+        f"app/services/orchestration/lineage.py:{lineno} -> {mod}"
+        for lineno, mod in _imported_modules(orch_dir / "lineage.py")
+        if mod.startswith("app.services.orchestration.")
+    ]
+    assert not lineage_hits, "app/services/orchestration/lineage.py 必须保持严格叶子模块:\n" + "\n".join(lineage_hits)
+    model_violations: list[str] = []
+    for path in sorted(APP_ROOT.rglob("*.py")):
+        rel = path.relative_to(APP_ROOT.parent)
+        parts = rel.parts
+        if len(parts) >= 3 and parts[1] == "models":
+            continue
+        if len(parts) >= 4 and parts[1] == "services" and parts[2] == "orchestration":
+            continue
+        for lineno, module_name in _imported_modules(path):
+            if module_name == "app.models.orchestration" or module_name.startswith("app.models.orchestration."):
+                model_violations.append(f"{rel}:{lineno} -> {module_name}")
+    assert not model_violations, "app.models.orchestration 仅允许在 app/services/orchestration/ 内部访问:\n" + "\n".join(model_violations)
+    workflows_api = APP_ROOT / "api" / "v1" / "workflows.py"
+    wf_hits = [
+        f"app/api/v1/workflows.py:{lineno} -> {mod}"
+        for lineno, mod in _imported_modules(workflows_api)
+        if mod in ("app.models.orchestration", "app.models.run")
+    ]
+    assert not wf_hits, "app/api/v1/workflows.py 必须保持薄路由，不得直接访问编排或运行 ORM 模型:\n" + "\n".join(wf_hits)
+
+
+def test_base_config_and_app_settings_defaults_match() -> None:
+    from_cfg = BaseConfig(_env_file=()).to_app_settings()
+    from_dc = AppSettings()
+    drifts: list[str] = []
+    for top in dataclass_fields(AppSettings):
+        cfg_sub = getattr(from_cfg, top.name)
+        dc_sub = getattr(from_dc, top.name)
+        for field_info in dataclass_fields(cfg_sub):
+            cfg_val = getattr(cfg_sub, field_info.name)
+            dc_val = getattr(dc_sub, field_info.name)
+            if cfg_val != dc_val:
+                drifts.append(f"{top.name}.{field_info.name}: BaseConfig={cfg_val!r} != AppSettings={dc_val!r}")
+    assert not drifts, "BaseConfig 与 AppSettings 默认值发生漂移:\n" + "\n".join(drifts)
+
+
+def test_markdown_pointers_and_domain_lists_stay_valid() -> None:
+    md_files = [REPO_ROOT / "README.md", REPO_ROOT / "CONTRIBUTING.md"] + sorted((REPO_ROOT / "docs").glob("*.md"))
+
+    def slugify(heading: str) -> str:
+        s = re.sub(r"[`*_~]", "", heading.strip().lower())
+        s = re.sub(r"[^\w\u4e00-\u9fff\s-]", "", s)
+        return re.sub(r"\s+", "-", s)
+
+    anchors_by_file: dict[Path, set[str]] = {}
+    for md in md_files:
+        txt = md.read_text(encoding="utf-8")
+        ancs = {slugify(m.group(1)) for m in re.finditer(r"^#{1,6}\s+(.+)$", txt, re.M)}
+        ancs.update(m.group(1).strip().lower() for m in re.finditer(r"""<a\s+id=["']([^"']+)["']""", txt))
+        anchors_by_file[md.resolve()] = ancs
+
+    link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+    path_re = re.compile(r"`((?:app|web|ypoint_cli|scripts|tests|deploy|sandbox|migrations)/[A-Za-z0-9_./-]+)`")
+    test_re = re.compile(r"`((?:[a-z0-9_]+/)?test_[a-zA-Z0-9_]+\.py)`")
+    build_output_prefixes = ("web/dist",)
+    violations: list[str] = []
+
+    for md in md_files:
+        rel = md.relative_to(REPO_ROOT)
+        raw = md.read_text(encoding="utf-8")
+        for m in link_re.finditer(raw):
+            href = m.group(1).strip()
+            if href.startswith(("http://", "https://", "mailto:")):
+                continue
+            fpart, apart = href.split("#", 1) if "#" in href else (href, "")
+            tgt = (md.parent / fpart).resolve() if fpart else md.resolve()
+            if not tgt.exists():
+                violations.append(f"{rel}: 死文件链接 -> {href}")
+                continue
+            if apart and tgt in anchors_by_file and apart.lower() not in anchors_by_file[tgt]:
+                violations.append(f"{rel}: 死标题锚点 -> {href}")
+        for m in path_re.finditer(raw):
+            cand = m.group(1).rstrip("/.,;:")
+            if any(ch in cand for ch in "*<{") or cand.startswith(build_output_prefixes):
+                continue
+            if not (REPO_ROOT / cand).exists() and not (REPO_ROOT / (cand + ".py")).exists():
+                violations.append(f"{rel}: 不存在的源码路径 -> {cand}")
+        for m in test_re.finditer(raw):
+            tf = m.group(1)
+            if tf.startswith("tests/"):
+                continue
+            if not (REPO_ROOT / "tests" / tf).exists():
+                violations.append(f"{rel}: 不存在的测试文件 -> {tf}")
+
+    for doc_rel in ("CONTRIBUTING.md", "docs/architecture.md"):
+        doc_text = (REPO_ROOT / doc_rel).read_text(encoding="utf-8")
+        for retired in ("knowledge", "memory", "memories", "runtime"):
+            if f"`{retired}`" in doc_text:
+                violations.append(f"{doc_rel}: 引用了已退役业务域 `{retired}`")
+    assert not violations, "文档指针或业务域真相源校验失败:\n" + "\n".join(violations)
+
+
+def test_schemas_and_models_have_chinese_metadata() -> None:
+    violations: list[str] = []
+    for path in sorted((APP_ROOT / "schemas").glob("*.py")):
+        if path.name == "__init__.py":
+            continue
+        module = importlib.import_module(f"app.schemas.{path.stem}")
+        for cls_name, cls in inspect.getmembers(module, inspect.isclass):
+            if cls.__module__ != module.__name__ or not issubclass(cls, BaseModel):
+                continue
+            for field_name, field_info in cls.model_fields.items():
+                if not (field_info.description and str(field_info.description).strip()):
+                    violations.append(f"app/schemas/{path.name}::{cls_name}.{field_name} 缺少 description")
+                if not field_info.examples:
+                    violations.append(f"app/schemas/{path.name}::{cls_name}.{field_name} 缺少 examples")
+    for table in sorted(Base.metadata.tables.values(), key=lambda t: t.name):
+        if not (table.comment and table.comment.strip()):
+            violations.append(f"table {table.name} 缺少表级 comment")
+        for column in table.columns:
+            if not (column.comment and column.comment.strip()):
+                violations.append(f"table {table.name}.{column.name} 缺少列级 comment")
+    assert not violations, "Schema 字段元数据或 ORM 表/列注释缺失:\n" + "\n".join(violations)

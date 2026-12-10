@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 import json
 import re
@@ -8,7 +8,6 @@ from uuid import uuid4
 from langchain_core.messages import BaseMessage, HumanMessage
 
 from app.schemas.task_list import TASK_LIST_TOOL_NAME, format_task_list_markdown, has_unfinished_tasks
-from app.services.skills.service import parse_skill_frontmatter
 from app.services.tools.registry import prompt_groups_for_tool_names
 
 TASK_LIST_REMINDER_INTERVAL = 3
@@ -27,10 +26,13 @@ SYSTEM_SECTION = (
 
 DOING_TASKS_SECTION = (
     "# 执行任务\n"
-    "- 准备就绪即行动：当你已掌握足够信息时立即行动，不要重复推导对话中已经确立的事实，不要反复争论用户已拍板的决定，也不要罗列你并不打算采纳的选项。需要权衡选择时，给出明确建议而非冗长普查。\n"
+    "- 准备就绪即行动：当你已掌握足够信息时立即行动，不要重复推导对话中已经确立的事实，"
+    "不要反复争论用户已拍板的决定，也不要罗列你并不打算采纳的选项。需要权衡选择时，给出明确建议而非冗长普查。\n"
     "- 胜任复杂目标与审慎范围：你能够协助用户完成原本复杂或耗时的高难度任务，任务规模是否过大应由用户自行判断；优先编辑已有文件而非盲目创建新文件。\n"
-    "- 杜绝多余改动与过度设计：不要添加超出任务要求的功能、重构或抽象。修一个缺陷不需要顺带改造周边代码，一次性操作不需要抽辅助函数，不要为假想的未来需求做设计，也绝不留下半成品实现。\n"
-    "- 边界校验与干净演进：不要为不可能发生的场景编写兜底、回退或重复校验；信任内部代码与框架契约，仅在系统边界（用户输入、外部接口）做校验。直接演进代码而非堆叠向后兼容垫片，确认无用的内容彻底删除。\n"
+    "- 杜绝多余改动与过度设计：不要添加超出任务要求的功能、重构或抽象。"
+    "修一个缺陷不需要顺带改造周边代码，一次性操作不需要抽辅助函数，不要为假想的未来需求做设计，也绝不留下半成品实现。\n"
+    "- 边界校验与干净演进：不要为不可能发生的场景编写兜底、回退或重复校验；信任内部代码与框架契约，"
+    "仅在系统边界（用户输入、外部接口）做校验。直接演进代码而非堆叠向后兼容垫片，确认无用的内容彻底删除。\n"
     "- 安全编码：编写脚本或代码时防范命令注入、XSS、SQL 注入等常见安全漏洞；一旦发现不安全实现立即修正。"
 )
 
@@ -197,25 +199,6 @@ def build_compacted_summary_message(summary: str) -> HumanMessage:
     return HumanMessage(content=content, additional_kwargs={"is_compacted_summary": True, "has_untrusted_data": True})
 
 
-def format_mounted_skills_prompt(skill_files: Mapping[str, str]) -> str:
-    entries: list[str] = []
-    for path in sorted(skill_files):
-        if not path.endswith("/SKILL.md"):
-            continue
-        parts = path.split("/")
-        skill_name = parts[2] if len(parts) >= 4 else path
-        description = ""
-        try:
-            fm = parse_skill_frontmatter(skill_files[path])
-            description = fm.description or ""
-        except ValueError:
-            description = ""
-        entries.append(f"- {skill_name}: {description}" if description else f"- {skill_name}")
-    if not entries:
-        return ""
-    return "# 可用技能目录\n<available_skills>\n" + "\n".join(entries) + "\n</available_skills>"
-
-
 def format_runtime_model_section(
     model_id: int | None,
     model_name: str | None,
@@ -247,11 +230,12 @@ PROMPT_GROUP_POLICIES: dict[str, str] = {
     ),
     "sandbox": (
         "- 专用文件工具与沙箱路径：探索、检索、读取与编辑工作区文件时优先使用专用结构化工具"
-        "（先用 glob_workspace_files / grep_workspace_files 定位文件与行号，再用 read_workspace_file 按行号范围读取，最后用 edit_workspace_file 精确修改并去除行号前缀），"
+        "（先用 glob_workspace_files / grep_workspace_files 定位文件与行号，"
+        "再用 read_workspace_file 按行号范围读取，最后用 edit_workspace_file 精确修改并去除行号前缀），"
         "避免使用 execute_bash 执行脆弱的 find/grep/cat/sed 拼接或覆盖改写。"
-        "沙箱内 /input 为外部上传与挂载资料的独立只读目录，/workspace 为同会话持久化读写工作目录"
-        "（所有草稿、图表与生成文档均保存在 /workspace，确认定稿后通过唯一入口 publish_workspace_file 发布为用户可下载交付物），"
-        "已挂载 Skill 包的静态资产同步位于 /workspace/skills/<skill_name>/。"
+        "沙箱内 /input 为外部上传与挂载资料的独立只读目录，/skills/<skill_name>/ 为已激活 Skill 包静态资产与脚本的独立只读目录（拒绝写入或修改），"
+        "/workspace 为同会话持久化读写工作目录（所有草稿、图表与生成文档均保存在 /workspace，"
+        "确认定稿后通过唯一入口 publish_workspace_file 发布为用户可下载交付物）。"
     ),
     "progressive_loading": (
         "- 渐进式能力加载：当任务命中 <available_skills> 列表中的技能时，优先调用 load_skill 读取完整 SKILL.md 指令或包内参考文件；"
@@ -263,12 +247,8 @@ PROMPT_GROUP_POLICIES: dict[str, str] = {
 
 def build_tool_usage_section(
     prompt_groups: Sequence[str] = (),
-    *,
-    has_skills: bool = False,
 ) -> str:
     active_groups = set(prompt_groups)
-    if has_skills:
-        active_groups.add("progressive_loading")
     bullets: list[str] = [
         "- 并行与串行调用：除工具描述明确声明须独占单轮调用的工具（如 ask_user）外，你可以在单次响应中同时调用多个互无依赖的工具以提升效率；"
         "若后续调用的参数依赖于前序调用的返回值，则严禁并行，必须按顺序串行执行。",
@@ -285,7 +265,6 @@ def build_system_prompt(
     tool_names: Sequence[str] = (),
     tool_prompt_groups: Sequence[str] = (),
     tool_prompt_fragments: Sequence[str] = (),
-    skill_files: Mapping[str, str] | None = None,
     model_id: int | None = None,
     model_name: str | None = None,
     model_external_id: str | None = None,
@@ -297,7 +276,7 @@ def build_system_prompt(
         DOING_TASKS_SECTION,
         EXECUTING_ACTIONS_WITH_CARE_SECTION,
         DELIVERING_AND_FINISHING_WORK_SECTION,
-        build_tool_usage_section(resolved_groups, has_skills=bool(skill_files)),
+        build_tool_usage_section(resolved_groups),
         COMMUNICATING_AND_REPORTING_SECTION,
     ]
     model_section = format_runtime_model_section(model_id, model_name, model_external_id)
@@ -307,10 +286,6 @@ def build_system_prompt(
         cleaned = fragment.strip()
         if cleaned and cleaned not in sections:
             sections.append(cleaned)
-    if skill_files:
-        skill_index = format_mounted_skills_prompt(skill_files)
-        if skill_index:
-            sections.append(skill_index)
     if agent_instructions and agent_instructions.strip():
         sections.append(f"# 智能体指令\n<agent_instructions>\n{agent_instructions.strip()}\n</agent_instructions>")
     return "\n\n".join(sections)
@@ -366,7 +341,10 @@ def _task_reminder_block(
         if has_turn_tool and not has_task_call:
             return (
                 "<system-reminder>\n"
-                "近期尚未使用 update_task_list 工具。如果你当前正在推进包含多个步骤或阶段的任务，请在本轮调用 update_task_list 建立任务清单以跟踪进度（已完成的前序步骤可标为 completed，当前正在执行的步骤标为 in_progress，后续待办标为 pending）。若当前任务仅剩最终回复且无需跟踪进度，请忽略本提示。\n"
+                "近期尚未使用 update_task_list 工具。如果你当前正在推进包含多个步骤或阶段的任务，"
+                "请在本轮调用 update_task_list 建立任务清单以跟踪进度（已完成的前序步骤可标为 completed，"
+                "当前正在执行的步骤标为 in_progress，后续待办标为 pending）。"
+                "若当前任务仅剩最终回复且无需跟踪进度，请忽略本提示。\n"
                 "</system-reminder>"
             )
     return None

@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.run import RunCallFailure, RunState
 from app.core.enums.tool import ToolInvocationState
-from app.core.settings import BASE_DIR, ScriptSandboxSettings, resolve_sandbox_root
+from app.core.settings import BASE_DIR, SKILL_PACKAGE_CACHE_SUBDIR, ScriptSandboxSettings, resolve_sandbox_root
 from app.models.base import shanghai_now
 from app.models.run import AgentRun
 from app.models.tool import ToolExecutionLease, ToolInvocation, UserToolVersion
@@ -219,7 +219,7 @@ def _prune_directories(
             if expired:
                 remove_tree(path)
                 removed += 1
-    packages_dir = sandbox_root / "packages"
+    packages_dir = sandbox_root / SKILL_PACKAGE_CACHE_SUBDIR
     if packages_dir.is_dir() and not packages_dir.is_symlink() and not active_lease:
         for path in packages_dir.iterdir():
             if path.is_symlink() or not path.is_dir():
