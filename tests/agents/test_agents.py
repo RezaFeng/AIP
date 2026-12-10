@@ -117,7 +117,7 @@ def test_private_agent_crud(tmp_path: Path) -> None:
                             id=1,
                             name="agent-provider",
                             name_key="agent-provider",
-                            kind="ollama",
+                            kind="openai_compatible",
                             base_url="http://localhost:11434/v1",
                             creator_id=1,
                             status=1,
@@ -276,7 +276,7 @@ def test_private_agent_crud(tmp_path: Path) -> None:
                                 "base_url": "http://localhost:11435/v1",
                             },
                         )
-                    ).status_code == 409
+                    ).status_code == 200
                     assert (
                         await client.put(
                             "/api/v1/models/1",

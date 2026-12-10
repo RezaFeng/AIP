@@ -6,7 +6,6 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
 
-from anthropic import APITimeoutError as AnthropicTimeoutError
 from httpx import TimeoutException as HttpTimeoutError
 from langchain_core.exceptions import ContextOverflowError
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -14,12 +13,11 @@ from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, Huma
 from langchain_core.tools import BaseTool
 from langgraph.errors import GraphRecursionError
 from langgraph.types import Command
-from openai import APITimeoutError as OpenAITimeoutError
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.enums.common import MessageRole
-from app.core.enums.model import ContextBudgetScope, ModelCapability, ModelThinkingMode
+from app.core.enums.model import ContextBudgetScope, ModelCapability, ModelDefaultSlot, ModelThinkingMode
 from app.core.enums.run import (
     RunEventType,
     RunModelFailureReason,
@@ -69,9 +67,9 @@ from app.services.harness.graph import (
     open_async_checkpointer,
 )
 from app.services.harness.prompts import UntrustedDocument, build_untrusted_context_message
-from app.services.providers.model_adapter import classify_model_failure
-from app.services.providers.model_availability import record_model_availability
-from app.services.providers.model_stream import public_reasoning_text
+from app.services.providers.availability import record_model_availability, resolve_default_model
+from app.services.providers.dialects import ProviderTimeoutError, classify_model_failure, public_reasoning_text
+from app.services.providers.gateway import RequestContext, build_chat_model, load_model_endpoints, reported_detailed_usage
 from app.services.runs.events import (
     RunEventBuffer,
     RunningEventDraft,
@@ -111,6 +109,7 @@ from app.services.tools.execution import ToolCapacityError, ToolExecutionError
 from app.services.tools.registry import RunSessionCloseAware, ToolResolver, ToolSpec
 
 ModelResolver = Callable[[AsyncSession, AgentRun], Awaitable[BaseChatModel]]
+SummaryModelResolver = Callable[[AsyncSession, AgentRun], Awaitable[BaseChatModel | None]]
 
 
 class LeaseWatcher(Protocol):
@@ -143,6 +142,7 @@ class RunExecutionContext:
     runtime_config: RuntimeRunConfig
     resume: bool
     resolve_tools: ToolResolver | None
+    summary_model: BaseChatModel | None = None
     model_usage: list[AIMessage] = field(default_factory=list)
     context_messages: list[BaseMessage] = field(default_factory=list)
     started: float | None = None
@@ -220,7 +220,7 @@ EXECUTION_EXCEPTION_POLICIES: tuple[_ExceptionPolicy, ...] = (
     _ExceptionPolicy(ToolExecutionError, RunRuntimeFailureReason.TOOL),
     _ExceptionPolicy(ToolExecutionTimeoutError, RunTimeoutReason.TOOL),
     _ExceptionPolicy(LeaseMonitorError, "lease_monitor_error"),
-    _ExceptionPolicy((ModelProviderTimeout, OpenAITimeoutError, AnthropicTimeoutError, HttpTimeoutError), RunTimeoutReason.PROVIDER),
+    _ExceptionPolicy((ModelProviderTimeout, ProviderTimeoutError, HttpTimeoutError), RunTimeoutReason.PROVIDER),
     _ExceptionPolicy(ModelExecutionTimeout, RunTimeoutReason.MODEL),
     _ExceptionPolicy(TimeoutError, RunTimeoutReason.EXECUTION),
 )
@@ -254,29 +254,48 @@ def record_runtime_call(
         return
     input_tokens = None
     output_tokens = None
+    cached_input_tokens = None
+    reasoning_tokens = None
+    ttft_ms = None
+    endpoint_id = None
     for message in messages or ():
-        if not isinstance(message, AIMessage) or not isinstance(message.usage_metadata, dict):
+        if not isinstance(message, AIMessage):
             continue
-        reported_input = message.usage_metadata.get("input_tokens")
-        reported_output = message.usage_metadata.get("output_tokens")
-        if type(reported_input) is int and reported_input >= 0:
+        details = reported_detailed_usage(message)
+        reported_input = details["input_tokens"]
+        reported_output = details["output_tokens"]
+        reported_cached = details["cached_input_tokens"]
+        reported_reasoning = details["reasoning_tokens"]
+        if reported_input is not None:
             input_tokens = (input_tokens or 0) + reported_input
-        if type(reported_output) is int and reported_output >= 0:
+        if reported_output is not None:
             output_tokens = (output_tokens or 0) + reported_output
+        if reported_cached is not None:
+            cached_input_tokens = (cached_input_tokens or 0) + reported_cached
+        if reported_reasoning is not None:
+            reasoning_tokens = (reasoning_tokens or 0) + reported_reasoning
+        if ttft_ms is None and details["ttft_ms"] is not None:
+            ttft_ms = details["ttft_ms"]
+        if details["endpoint_id"] is not None:
+            endpoint_id = details["endpoint_id"]
     db.add(
         ModelCallRecord(
             actor_id=run.owner_id,
             provider_id=catalog_model.provider_id,
             model_id=catalog_model.id,
+            endpoint_id=endpoint_id,
             run_id=run.id,
             external_id=catalog_model.external_id,
             call_type="runtime_run",
             available=failure is None,
             latency_ms=round((time.perf_counter() - started) * 1000),
+            ttft_ms=ttft_ms,
             upstream_status_code=upstream_status_code,
             failure=failure,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
+            cached_input_tokens=cached_input_tokens,
+            reasoning_tokens=reasoning_tokens,
         )
     )
 
@@ -351,6 +370,7 @@ async def prepare_run_context(
     model: BaseChatModel | None,
     *,
     resolve_model: ModelResolver | None = None,
+    resolve_summary_model: SummaryModelResolver | None = None,
     resolve_tools: ToolResolver | None = None,
     resume: bool = False,
     timeout_seconds: float | None = None,
@@ -409,6 +429,32 @@ async def prepare_run_context(
                         model = await resolve_model(db, run)
                     except Exception:
                         return await fail_run(db, run_id, lease_token, RunModelFailureReason.UPSTREAM)
+                summary_model: BaseChatModel | None = None
+                if resolve_summary_model is not None:
+                    with suppress(Exception):
+                        summary_model = await resolve_summary_model(db, run)
+                else:
+                    with suppress(Exception):
+                        resolved_summary = await resolve_default_model(db, ModelDefaultSlot.SUMMARY)
+                        if resolved_summary is not None:
+                            s_model, s_provider = resolved_summary
+                            s_endpoints = await load_model_endpoints(db, s_model, s_provider)
+                            if s_endpoints:
+                                s_user = await db.get(Admin, run.owner_id)
+                                summary_model = build_chat_model(
+                                    s_model,
+                                    s_provider,
+                                    endpoints=s_endpoints,
+                                    session_id=run.session_id,
+                                    request_context=RequestContext(
+                                        user_id=s_user.id if s_user is not None else run.owner_id,
+                                        username=s_user.username if s_user is not None else None,
+                                        session_id=run.session_id,
+                                        thread_id=run.thread_id,
+                                        run_id=run.id,
+                                    ),
+                                    redis_enabled=active_settings.run.redis_enabled,
+                                )
                 toolset = await resolve_run_toolset(
                     db,
                     sessions,
@@ -571,6 +617,7 @@ async def prepare_run_context(
         runtime_config=runtime_config,
         resume=resume,
         resolve_tools=resolve_tools,
+        summary_model=summary_model,
         context_messages=context_messages,
     )
 
@@ -1004,6 +1051,7 @@ async def run_loop(
                 secret_key=ctx.settings.run.secret_key,
             )
             record_runtime_call(db, ctx.run, ctx.catalog_model, ctx.started, failure=None, messages=new_messages)
+            await record_model_availability(db, ctx.catalog_model, failure=None, available=True)
             paused_run = await db.get(AgentRun, ctx.run_id)
             pending_notifications = dict(db.info.pop("_pending_run_notifications", {}))
         await notify_run_event(ctx.run_id, redis_enabled=ctx.settings.run.redis_enabled)
@@ -1055,6 +1103,7 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
                 artifact_settings=ctx.settings.artifact,
             )
             record_runtime_call(db, ctx.run, ctx.catalog_model, ctx.started, failure=None, messages=outcome.new_messages)
+            await record_model_availability(db, ctx.catalog_model, failure=None, available=True)
         pending_notifications = dict(db.info.pop("_pending_run_notifications", {}))
     await notify_run_event(ctx.run_id, terminal=True, redis_enabled=ctx.settings.run.redis_enabled)
     if pending_notifications:
@@ -1072,6 +1121,7 @@ async def execute_text_run(
     checkpoint_path: Path,
     *,
     resolve_model: ModelResolver | None = None,
+    resolve_summary_model: SummaryModelResolver | None = None,
     resolve_tools: ToolResolver | None = None,
     resume: bool = False,
     timeout_seconds: float | None = None,
@@ -1085,6 +1135,7 @@ async def execute_text_run(
         run_id,
         model,
         resolve_model=resolve_model,
+        resolve_summary_model=resolve_summary_model,
         resolve_tools=resolve_tools,
         resume=resume,
         timeout_seconds=timeout_seconds,
@@ -1129,7 +1180,7 @@ async def execute_text_run(
                     check_model_output(response, ctx.model_usage)
 
                 return await summarize_history(
-                    model=ctx.model,
+                    model=ctx.summary_model or ctx.model,
                     sessions=ctx.sessions,
                     run_id=ctx.run_id,
                     model_timeout_seconds=ctx.run.model_timeout_seconds,

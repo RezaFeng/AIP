@@ -22,7 +22,7 @@ from app.services.artifacts.message_attachments import (
     save_run_attachments,
     uploaded_artifacts,
 )
-from app.services.providers.model_availability import check_model_eligibility
+from app.services.providers.availability import check_model_eligibility
 from app.services.runs.lifecycle import RunConflictError, create_run, get_event_seqs
 from app.services.sessions.service import (
     effective_session_model,

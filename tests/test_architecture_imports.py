@@ -350,7 +350,14 @@ def test_models_api_schemas_stay_flat_and_isolated() -> None:
 def test_domain_internal_boundaries() -> None:
     internal_rules = (
         ("mcp", {"app.services.mcp.client"}),
-        ("providers", {"app.services.providers.bedrock_probe", "app.services.providers.probe_retry"}),
+        (
+            "providers",
+            {
+                "app.services.providers.auth",
+                "app.services.providers.client_pool",
+                "app.services.providers.resilience",
+            },
+        ),
         (
             "sandbox",
             {
@@ -369,6 +376,49 @@ def test_domain_internal_boundaries() -> None:
                 if owner_domain != allowed_domain and module_name in protected:
                     violations.append(f"{rel}:{lineno} -> {module_name}")
     assert not violations, "发现跨业务域越界导入内部实现模块:\n" + "\n".join(violations)
+
+
+def test_providers_stays_pure_and_encapsulated() -> None:
+    providers_dir = APP_ROOT / "services" / "providers"
+    subdirs = [p.name for p in providers_dir.iterdir() if p.is_dir() and p.name != "__pycache__"]
+    assert not subdirs, f"app/services/providers/ 禁止子目录: {subdirs}"
+    files = {p.name for p in providers_dir.glob("*.py")}
+    expected = {
+        "__init__.py",
+        "dialects.py",
+        "auth.py",
+        "client_pool.py",
+        "resilience.py",
+        "availability.py",
+        "gateway.py",
+        "probe.py",
+        "catalog.py",
+    }
+    assert files == expected, f"app/services/providers/ 仅允许 8 个领域模块: {files ^ expected}"
+
+    dialects_path = providers_dir / "dialects.py"
+    dialects_forbidden = ("sqlalchemy", "app.models", "app.services")
+    dialects_hits = [
+        f"app/services/providers/dialects.py:{lineno} -> {mod}"
+        for lineno, mod in _imported_modules(dialects_path)
+        if any(mod == prefix or mod.startswith(f"{prefix}.") for prefix in dialects_forbidden)
+    ]
+    assert not dialects_hits, "app/services/providers/dialects.py 必须保持零数据库与零跨服务依赖:\n" + "\n".join(dialects_hits)
+
+    router_forbidden = (
+        "app.models.provider",
+        "app.models.agent",
+        "app.models.run",
+    )
+    router_hits: list[str] = []
+    for router_name in ("providers.py", "models.py"):
+        router_path = APP_ROOT / "api" / "v1" / router_name
+        for lineno, mod in _imported_modules(router_path):
+            if mod == "sqlalchemy" or (mod.startswith("sqlalchemy.") and mod != "sqlalchemy.ext.asyncio"):
+                router_hits.append(f"app/api/v1/{router_name}:{lineno} -> {mod}")
+            elif any(mod == prefix or mod.startswith(f"{prefix}.") for prefix in router_forbidden):
+                router_hits.append(f"app/api/v1/{router_name}:{lineno} -> {mod}")
+    assert not router_hits, "providers/models 薄路由禁止直接依赖 SQLAlchemy 查询或业务 ORM:\n" + "\n".join(router_hits)
 
 
 def test_tools_domain_and_api_boundaries() -> None:

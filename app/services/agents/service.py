@@ -35,7 +35,7 @@ from app.services.mcp.bindings import (
     validate_agent_mcp_connections,
 )
 from app.services.auth.identity import audit
-from app.services.providers.model_availability import check_model_eligibility
+from app.services.providers.availability import check_model_eligibility
 from app.services.agents.prompt_history import prompt_record
 from app.services.runs.lifecycle import TERMINAL_STATES, request_cancel
 from app.services.skills.bindings import agent_skill_ids, replace_agent_skills, validate_agent_skills

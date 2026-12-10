@@ -2,6 +2,7 @@ import datetime
 import os
 import platform
 import threading
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 
 from apscheduler.schedulers.base import SchedulerNotRunningError
@@ -15,6 +16,12 @@ from app.db.session import close_db, init_db
 from app.tasks.scheduler import scheduler
 
 project_config = get_config()
+_SHUTDOWN_HOOKS: dict[str, Callable[[], Awaitable[None]]] = {}
+
+
+def register_shutdown_hook(name: str, hook: Callable[[], Awaitable[None]]) -> None:
+    """注册应用关闭时执行的异步清理钩子（按名称幂等覆盖）。"""
+    _SHUTDOWN_HOOKS[name] = hook
 
 
 def _log_startup_info() -> None:
@@ -97,6 +104,11 @@ async def startup_event(app: FastAPI) -> None:
 async def shutdown_event(app: FastAPI) -> None:
 
     logger.info(">>> shutdown")
+    for name, hook in list(_SHUTDOWN_HOOKS.items()):
+        try:
+            await hook()
+        except Exception:
+            logger.exception(">>> 关闭钩子执行失败: {}", name)
     await _shutdown_redis()
     await _shutdown_db()
 

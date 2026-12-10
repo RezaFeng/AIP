@@ -52,7 +52,7 @@ def test_live_m4_document_generation(tmp_path: Path, monkeypatch: pytest.MonkeyP
                             name_key="m4-ollama",
                             kind="ollama",
                             base_url="http://127.0.0.1:11434/v1",
-                            timeout_seconds=120,
+                            first_token_timeout_seconds=120,
                             creator_id=1,
                             status=1,
                             is_deleted=0,

@@ -2,6 +2,7 @@
 """验证数据库全量迁移结构、缺失迁移检查与版本往返。"""
 
 import asyncio
+import json
 import httpx
 import os
 import pytest
@@ -230,9 +231,12 @@ async def _exercise_isolated_migrations(
                 provider = ProviderConnection(
                     name="m3-test",
                     name_key="m3-test",
-                    kind="ollama",
+                    kind="openai_compatible",
                     base_url="http://localhost:11434/v1",
-                    timeout_seconds=15,
+                    auth_type="none",
+                    connect_timeout_seconds=5,
+                    first_token_timeout_seconds=30,
+                    stream_idle_timeout_seconds=30,
                     creator_id=owner.id,
                     status=1,
                     is_deleted=0,
@@ -710,3 +714,124 @@ def test_skill_migration_105_roundtrip(tmp_path: Path) -> None:
 
     migrate("upgrade", "head")
     migrate("check")
+
+
+def test_provider_gateway_migration_110_roundtrip(tmp_path: Path) -> None:
+    """验证 110 迁移完成内网多模态推理网关表结构升级、历史回填及可逆降级重升。"""
+    database = tmp_path / "provider-gateway-110-migration.db"
+    env = os.environ.copy()
+    env.update(
+        {
+            "DB_BACKEND": "sqlite",
+            "SQLITE_DATABASE": str(database),
+        },
+    )
+    root = REPO_ROOT
+
+    def migrate(*args: str) -> None:
+        subprocess.run([sys.executable, "-m", "alembic", *args], cwd=root, env=env, check=True, capture_output=True, text=True)
+
+    migrate("upgrade", "109")
+    with sqlite3.connect(database) as connection:
+        ts = "2026-12-10 00:00:00"
+        audit_cols = "is_deleted, status, create_time, update_time, create_timestamp, update_timestamp"
+        audit_vals = (0, 1, ts, ts, 1796832000, 1796832000)
+        connection.execute(
+            f"INSERT INTO yp_provider_connection "
+            f"(id, name, name_key, kind, base_url, has_api_key, has_custom_headers, timeout_seconds, creator_id, {audit_cols}) "
+            "VALUES (10, 'legacy-ollama', 'legacy-ollama', 'ollama', 'http://127.0.0.1:11434/v1', 0, 0, 15, 1, ?, ?, ?, ?, ?, ?)",
+            audit_vals,
+        )
+        connection.execute(
+            f"INSERT INTO yp_provider_connection "
+            f"(id, name, name_key, kind, base_url, has_api_key, has_custom_headers, timeout_seconds, creator_id, {audit_cols}) "
+            "VALUES (11, 'legacy-vllm', 'legacy-vllm', 'vllm', 'http://10.0.0.8:8000/v1', 1, 0, 90, 1, ?, ?, ?, ?, ?, ?)",
+            audit_vals,
+        )
+        connection.execute(
+            f"INSERT INTO yp_model_catalog "
+            f"(id, provider_id, external_id, display_name, capabilities, verified_capabilities, capabilities_verified, "
+            f"is_default, default_slot, creator_id, {audit_cols}) "
+            "VALUES (100, 10, 'qwen3-32b', 'Qwen3 32B', '[\"text\",\"reasoning_summary\"]', "
+            "'[\"text\",\"reasoning_summary\"]', 1, 1, 'global', 1, ?, ?, ?, ?, ?, ?)",
+            audit_vals,
+        )
+        connection.commit()
+
+    migrate("upgrade", "110")
+    with sqlite3.connect(database) as connection:
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "yp_provider_retry_cooldown" not in tables
+        assert "yp_model_endpoint" in tables
+
+        provider_cols = {row[1] for row in connection.execute("PRAGMA table_info(yp_provider_connection)")}
+        assert {
+            "auth_type",
+            "auth_config",
+            "connect_timeout_seconds",
+            "first_token_timeout_seconds",
+            "stream_idle_timeout_seconds",
+            "verify_ssl",
+            "ca_bundle_path",
+            "max_concurrency",
+        } <= provider_cols
+        assert not ({"api_version", "region", "timeout_seconds"} & provider_cols)
+
+        p10 = connection.execute(
+            "SELECT kind, auth_type, first_token_timeout_seconds FROM yp_provider_connection WHERE id = 10"
+        ).fetchone()
+        assert p10 == ("openai_compatible", "none", 30)
+        p11 = connection.execute(
+            "SELECT kind, auth_type, first_token_timeout_seconds FROM yp_provider_connection WHERE id = 11"
+        ).fetchone()
+        assert p11 == ("vllm", "bearer", 90)
+
+        model_cols = {row[1] for row in connection.execute("PRAGMA table_info(yp_model_catalog)")}
+        assert {
+            "model_kind",
+            "model_family",
+            "max_output_tokens",
+            "embedding_dimensions",
+            "dialect_config",
+        } <= model_cols
+
+        m100 = connection.execute(
+            "SELECT default_slot, capabilities, verified_capabilities, capabilities_verified, model_kind, model_family "
+            "FROM yp_model_catalog WHERE id = 100"
+        ).fetchone()
+        assert m100[0] == "chat_default"
+        assert json.loads(m100[1]) == ["text"]
+        assert json.loads(m100[2]) == ["text"]
+        assert bool(m100[3]) is True
+        assert (m100[4], m100[5]) == ("chat", "general")
+
+        endpoints = connection.execute(
+            "SELECT model_id, provider_id, external_id, weight, priority, enabled, remark FROM yp_model_endpoint"
+        ).fetchall()
+        assert endpoints == [(100, 10, "qwen3-32b", 100, 0, 1, "主节点")]
+
+        call_cols = {row[1] for row in connection.execute("PRAGMA table_info(yp_model_call_record)")}
+        assert {"endpoint_id", "ttft_ms", "cached_input_tokens", "reasoning_tokens"} <= call_cols
+
+    migrate("downgrade", "109")
+    with sqlite3.connect(database) as connection:
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "yp_provider_retry_cooldown" in tables
+        assert "yp_model_endpoint" not in tables
+        provider_cols = {row[1] for row in connection.execute("PRAGMA table_info(yp_provider_connection)")}
+        assert {"api_version", "region", "timeout_seconds"} <= provider_cols
+        slot = connection.execute("SELECT default_slot FROM yp_model_catalog WHERE id = 100").fetchone()[0]
+        assert slot == "global"
+
+    migrate("upgrade", "head")
+    migrate("check")
+
+    async def verify_head_schema() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{database}")
+        try:
+            async with engine.connect() as connection:
+                await connection.run_sync(check_mapped_schema)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(verify_head_schema())

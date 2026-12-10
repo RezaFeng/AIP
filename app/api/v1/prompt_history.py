@@ -23,8 +23,8 @@ from app.models.run import AgentRun
 from app.models.agent import PromptEvaluation
 from app.models.provider import ProviderConnection
 from app.services.agents.service import get_owned_agent, require_available_text_model
-from app.services.providers.model_adapter import build_chat_model
-from app.services.providers.model_availability import list_eligible_text_models
+from app.services.providers.availability import list_eligible_text_models
+from app.services.providers.gateway import build_chat_model
 from app.services.agents.prompt_history import compare_samples, read_version
 
 router = APIRouter(prefix="/agents/{agent_id}/prompts", tags=["系统指令版本"])
@@ -168,7 +168,7 @@ async def evaluate(agent_id: int, body: ComparisonIn, actor: Admin = Depends(get
         model = await require_available_text_model(db, eligible[0][0].id, cap, agent.thinking_mode)
     provider = await db.get(ProviderConnection, model.provider_id)
     adapter = build_chat_model(model, provider, temperature=agent.temperature, max_output_tokens=cap, thinking_mode=agent.thinking_mode)
-    timeout = min(agent.model_timeout_seconds or 30, provider.timeout_seconds, 30)
+    timeout = min(agent.model_timeout_seconds or 30, provider.first_token_timeout_seconds, 30)
     report = dict(
         base=body.base,
         candidate=body.candidate,

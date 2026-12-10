@@ -13,7 +13,7 @@ from app.core.enums.run import InterruptKind, RunCallFailure, RunCallKind, RunEv
 from app.models.base import shanghai_datetime
 from app.models.run import AgentRun, AgentRunEvent, AgentRunMessage, AgentRunPublicHistory
 from app.schemas.task_list import TASK_LIST_TOOL_NAME, reconcile_task_list_for_terminal_state
-from app.services.providers.model_availability import MODEL_AVAILABILITY_MESSAGES
+from app.services.providers.availability import MODEL_AVAILABILITY_MESSAGES
 from app.services.runs.events import resolve_public_call_identity
 from app.services.runs.hooks import register_run_state_listener
 from app.services.runs.lifecycle import TERMINAL_STATES, get_event_seq

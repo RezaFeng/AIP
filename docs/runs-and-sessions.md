@@ -11,7 +11,7 @@
 
 ### 会话内模型切换
 
-新会话继承 Agent 默认模型，之后独立维护当前模型（实现见 [app/services/sessions/service.py](../app/services/sessions/service.py) 与 [app/services/providers/model_availability.py](../app/services/providers/model_availability.py)）。同一会话切换模型或供应商时继续复用单一 `thread_id` 检查点磁带，请求模型前由 `sanitize_messages_for_model`（[app/services/harness/context.py](../app/services/harness/context.py)）剥离供应商私有推理块与元数据；存在活动 Run 时禁止切换模型。
+新会话继承 Agent 默认模型，之后独立维护当前模型（实现见 [app/services/sessions/service.py](../app/services/sessions/service.py) 与 [app/services/providers/availability.py](../app/services/providers/availability.py)）。同一会话切换模型或供应商时继续复用单一 `thread_id` 检查点磁带，请求模型前由 `sanitize_messages_for_model`（[app/services/harness/context.py](../app/services/harness/context.py)）剥离供应商私有推理块与元数据；存在活动 Run 时禁止切换模型。
 
 ### 从历史回复创建会话分支
 

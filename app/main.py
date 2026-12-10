@@ -16,6 +16,7 @@ from app.core.middleware import ArtifactUploadLimitMiddleware, MyMiddleware
 from app.core.exception_handlers import register_exception_handlers
 from app.core.response import api_response
 from app.services.mcp.tool_source import register_mcp_tool_source
+from app.services.providers.gateway import register_provider_lifecycle
 from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
 from app.services.sessions.delegation import register_delegation_plugins, set_max_parallel_subagents
 from app.services.sessions.service import register_session_plugins
@@ -34,6 +35,7 @@ register_skill_tool_sources()
 register_mcp_tool_source()
 register_ag_ui_delivery_hook()
 register_tool_approval_interrupt_handler()
+register_provider_lifecycle()
 
 
 def create_app():

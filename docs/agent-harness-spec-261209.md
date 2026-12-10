@@ -21,7 +21,7 @@ flowchart LR
 
 | 节点 / 模块 | 职责 | 源码指针 |
 | --- | --- | --- |
-| `model` | 单次增量上下文预算计量（工具 Schema 与消息指标缓存）、跨供应商消息清洗、两级上下文裁剪、KV-Cache 稳定工具绑定、原生流式推理与响应前重试 | `app/services/harness/prompts.py`, `app/services/harness/context.py`, `app/services/harness/graph.py`, `app/services/providers/invocation.py` |
+| `model` | 单次增量上下文预算计量（工具 Schema 与消息指标缓存）、跨供应商消息清洗、两级上下文裁剪、KV-Cache 稳定工具绑定、原生流式推理与响应前重试 | `app/services/harness/prompts.py`, `app/services/harness/context.py`, `app/services/harness/graph.py`, `app/services/providers/gateway.py` |
 | `control` | 依据 `ToolSpec.control_plane` 免并发槽、不扣减业务工具配额、先于任何审批挂起立即执行控制面工具，并通过通用 `ControlStateExtractor` 协议回写状态 | `app/services/harness/graph.py`, `app/services/tools/registry.py`, `app/services/tools/call_runner.py` |
 | `action` | 单调用粒度 `langgraph.types.interrupt()` 审批/提问/委派挂起、`asyncio.gather` 受控并发槽执行（经 LangChain `RunnableConfig` 显式透传 `ToolInvocationRuntime`，无全局 `ContextVar`）与确定性结果归并、脱敏诊断错误回传 | `app/services/harness/graph.py`, `app/services/tools/call_runner.py`, `app/services/tools/execution.py`, `app/services/tools/approval.py`, `app/services/runs/interrupts.py` |
 | 运行生命周期、租约监护与工具源装配 | 运行准备与检查点自愈、执行循环与终态结算、单连接 JOIN 租约监护、内置与各业务域插件 `ToolSource` 单遍装配（`ResolvedToolset`、`resolve_run_toolset`、`register_tool_source`） | `app/services/harness/engine.py`, `app/services/worker/monitor.py`, `app/services/tools/assembly.py`, `app/services/tools/builtin/`, `app/services/tools/user_tools.py`, `app/services/sessions/delegation.py`, `app/services/skills/tool_source.py`, `app/services/mcp/tool_source.py` |

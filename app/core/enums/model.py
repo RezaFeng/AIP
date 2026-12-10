@@ -1,23 +1,62 @@
 # -*- coding: utf-8 -*-
-"""模型供应商、能力探测与上下文预算枚举。"""
+"""内网多模态模型供应商、能力探测与上下文预算枚举。"""
 
 from enum import StrEnum
 
 
 class ProviderKind(StrEnum):
-    """受支持的模型供应商接入类型。"""
+    """受支持的内网推理引擎与兼容协议类型。"""
 
     OPENAI_COMPATIBLE = "openai_compatible"
-    OPENAI = "openai"
-    ANTHROPIC = "anthropic"
-    OLLAMA = "ollama"
-    AZURE_OPENAI = "azure_openai"
-    GEMINI = "gemini"
-    BEDROCK = "bedrock"
+    VLLM = "vllm"
+    SGLANG = "sglang"
+    MINDIE = "mindie"
+    TEI = "tei"
+    PADDLEOCR = "paddleocr"
+
+
+class ProviderAuthType(StrEnum):
+    """内网模型通道支持的认证策略。"""
+
+    NONE = "none"
+    BEARER = "bearer"
+    API_KEY_HEADER = "api_key_header"
+    STATIC_HEADERS = "static_headers"
+    OAUTH2_CLIENT_CREDENTIALS = "oauth2_client_credentials"
+    HMAC_AK_SK = "hmac_ak_sk"
+
+
+class ModelKind(StrEnum):
+    """平台一等支持的模型模态类别。"""
+
+    CHAT = "chat"
+    EMBEDDING = "embedding"
+    RERANK = "rerank"
+    OCR = "ocr"
+
+
+class ModelFamily(StrEnum):
+    """内置方言与推荐采样策略对应的主流模型族。"""
+
+    GENERAL = "general"
+    QWEN = "qwen"
+    DEEPSEEK = "deepseek"
+    MINIMAX = "minimax"
+    PADDLEOCR = "paddleocr"
+
+
+class ModelDefaultSlot(StrEnum):
+    """平台按业务角色划分的全局唯一默认模型槽位。"""
+
+    CHAT = "chat_default"
+    SUMMARY = "summary_default"
+    EMBEDDING = "embedding_default"
+    RERANK = "rerank_default"
+    OCR = "ocr_default"
 
 
 class ModelThinkingMode(StrEnum):
-    """单次模型调用的思考偏好，默认遵循上游设置。"""
+    """单次模型调用的思考偏好，默认遵循上游或方言预设。"""
 
     AUTO = "auto"
     ENABLED = "enabled"
@@ -25,34 +64,36 @@ class ModelThinkingMode(StrEnum):
 
 
 class UpstreamRetryOperation(StrEnum):
-    """彼此独立的供应商故障隔离范围。"""
+    """彼此独立的模型请求操作类型。"""
 
     CHAT = "chat"
     SUMMARY = "summary"
 
 
 class ModelOutputLimitReason(StrEnum):
-    """统一大小写后的各供应商输出额度耗尽标记。"""
+    """统一大小写后的各推理引擎输出额度耗尽标记。"""
 
     LENGTH = "length"
     MAX_TOKENS = "max_tokens"
-    BEDROCK_MAX_TOKENS = "maxtokens"
     MAX_OUTPUT_TOKENS = "max_output_tokens"
 
 
 class ModelCapability(StrEnum):
-    """模型声明或实际验证的能力。"""
+    """模型声明或实际验证的能力标签。"""
 
     TEXT = "text"
     VISION = "vision"
     TOOLS = "tools"
     STREAMING = "streaming"
     STRUCTURED_OUTPUT = "structured_output"
-    REASONING_SUMMARY = "reasoning_summary"
+    REASONING = "reasoning"
+    EMBEDDING = "embedding"
+    RERANK = "rerank"
+    OCR = "ocr"
 
 
 class ModelProbeFailure(StrEnum):
-    """模型能力探测的脱敏故障类别。"""
+    """模型与能力探测的脱敏故障类别。"""
 
     AUTHENTICATION = "authentication"
     MODEL_NOT_FOUND = "model_not_found"

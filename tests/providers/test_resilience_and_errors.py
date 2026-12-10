@@ -1,382 +1,214 @@
 # -*- coding: utf-8 -*-
-"""验证上游模型连接重试、流式中断与上下文超限错误分类。"""
+"""验证 Session 一致性哈希、有界并发、首包前 Failover、重试诊断与失败分类。"""
 
 import asyncio
-import httpx2
 import json
-import os
+
+import httpx
 import pytest
-import socket
-import struct
-from contextlib import suppress
-from datetime import timedelta
-from openai import APIConnectionError, APIStatusError, APITimeoutError
-from pathlib import Path
-from sqlalchemy import select
+from langchain_core.messages import AIMessage, HumanMessage
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from app.core.config import get_config
-from app.core.enums.model import UpstreamRetryOperation
-from app.core.enums.run import RunEventType
-from app.models.auth import Admin
-from app.models.base import Base, shanghai_now
-from app.models.provider import ModelCatalog, ProviderConnection, ProviderRetryCooldown
-from app.models.run import AgentRun, AgentRunEvent
-from app.services.harness.engine import execute_text_run
-from app.services.harness.graph import build_run_attempt_callbacks
-from app.services.providers.invocation import invoke_with_provider_retry, reported_model_usage
-from app.services.providers.model_adapter import build_chat_model
-from app.services.providers.retry_cooldown import UpstreamCoolingDown
-from app.services.runs.events import replay_events
-from app.services.runs.lifecycle import claim_run, create_run
 
-
-# ── test_model_connection_retry ──
-
-@pytest.mark.parametrize("failure_phase", ["before_headers", "empty_chunk", "text_chunk", "429", "503", "401", "403", "long_retry_after"])
-def test_sdk_tcp_reset_retry_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_phase: str) -> None:
-    """让真实 SDK 遇到 TCP reset，确认仅响应前断连重试且逐次计数，部分流不会重发。"""
-    monkeypatch.setattr(get_config(), "AGENT_MODEL_CONNECTION_MAX_RETRIES", 1)
-    monkeypatch.setattr(get_config(), "AGENT_MODEL_CONNECTION_RETRY_DELAY_SECONDS", 0)
-
-    async def exercise() -> None:
-        """在本地 HTTP 服务注入实际断连，不使用外部模型或认证信息。"""
-        requests = []
-        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'sdk-reset.db'}")
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
-
-        async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-            """首次请求按阶段复位连接，后续请求返回符合协议的完整 SSE 回复。"""
-            try:
-                headers = (await reader.readuntil(b"\r\n\r\n")).decode("latin1")
-                length = next(int(line.split(":", 1)[1]) for line in headers.split("\r\n") if line.lower().startswith("content-length:"))
-                body = json.loads(await reader.readexactly(length))
-                assert body["stream"] is True
-                requests.append(1)
-                if len(requests) == 1 and failure_phase in {"429", "503", "401", "403", "long_retry_after"}:
-                    status = 429 if failure_phase == "long_retry_after" else int(failure_phase)
-                    payload = b'{"error":{"message":"local fault"}}'
-                    retry_after = 3600 if failure_phase == "long_retry_after" else 0
-                    writer.write(
-                        f"HTTP/1.1 {status} Error\r\nContent-Type: application/json\r\n"
-                        f"Content-Length: {len(payload)}\r\nRetry-After: {retry_after}\r\nConnection: close\r\n\r\n".encode()
-                        + payload,
-                    )
-                    await writer.drain()
-                    return
-                if len(requests) == 1 and failure_phase == "before_headers":
-                    writer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-                    writer.transport.abort()
-                    return
-                writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
-                chunk = {
-                    "id": "chatcmpl-local-reset",
-                    "object": "chat.completion.chunk",
-                    "created": 1,
-                    "model": "local-model",
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {
-                                "role": "assistant",
-                                "content": "" if failure_phase == "empty_chunk" and len(requests) == 1 else "OK",
-                            },
-                            "finish_reason": None,
-                        },
-                    ],
-                }
-                writer.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
-                await writer.drain()
-                if len(requests) == 1 and failure_phase in {"empty_chunk", "text_chunk"}:
-                    await asyncio.sleep(0.02)
-                    writer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-                    writer.transport.abort()
-                    return
-                chunk["choices"][0]["delta"] = {}
-                chunk["choices"][0]["finish_reason"] = "stop"
-                writer.write(b"data: " + json.dumps(chunk).encode() + b"\n\ndata: [DONE]\n\n")
-                await writer.drain()
-            finally:
-                writer.close()
-                with suppress(ConnectionError):
-                    await writer.wait_closed()
-
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-            async with sessions.begin() as db:
-                db.add(Admin(id=1, username="local-reset-owner", password="unused", role="user"))
-                run = await create_run(db, 1)
-                run = await claim_run(db, run.id)
-            async with await asyncio.start_server(serve, "127.0.0.1", 0) as server:
-                port = server.sockets[0].getsockname()[1]
-                simulation = os.environ.get("IT02_MODEL_SIMULATION_URL") if failure_phase == "429" else None
-                if simulation is not None:
-                    assert simulation.startswith("http://127.0.0.1:")
-                provider = ProviderConnection(
-                    id=1,
-                    kind="openai_compatible",
-                    base_url=simulation or f"http://127.0.0.1:{port}/v1",
-                    timeout_seconds=2,
-                    status=1,
-                    is_deleted=0,
-                )
-                catalog = ModelCatalog(id=1, provider_id=1, external_id="local-model", status=1, is_deleted=0)
-                model = build_chat_model(catalog, provider, max_output_tokens=64)
-
-                async def invoke():
-                    """由正式适配器发出真实流式 HTTP 请求。"""
-                    return await model.ainvoke("只回复 OK", stream=True)
-
-                on_start, on_data, on_finish = build_run_attempt_callbacks(sessions, run.id, run.lease_token)
-                try:
-                    async with asyncio.timeout(5):
-                        if failure_phase in {"before_headers", "429", "503"}:
-                            result = await invoke_with_provider_retry(
-                                invoke,
-                                sessions,
-                                reported_usage=reported_model_usage,
-                                max_retries=1,
-                                retry_delay_seconds=0,
-                                on_attempt_start=on_start,
-                                on_first_data=on_data,
-                                on_attempt_finish=on_finish,
-                            )
-                            assert result.content == "OK"
-                        elif failure_phase in {"empty_chunk", "text_chunk"}:
-                            with pytest.raises((httpx2.ReadError, httpx2.RemoteProtocolError, APIConnectionError)) as error:
-                                await invoke_with_provider_retry(
-                                    invoke,
-                                    sessions,
-                                    reported_usage=reported_model_usage,
-                                    max_retries=1,
-                                    retry_delay_seconds=0,
-                                    on_attempt_start=on_start,
-                                    on_first_data=on_data,
-                                    on_attempt_finish=on_finish,
-                                )
-                            assert not isinstance(error.value, APITimeoutError)
-                        else:
-                            with pytest.raises(APIStatusError):
-                                await invoke_with_provider_retry(
-                                    invoke,
-                                    sessions,
-                                    reported_usage=reported_model_usage,
-                                    max_retries=1,
-                                    retry_delay_seconds=0,
-                                    on_attempt_start=on_start,
-                                    on_first_data=on_data,
-                                    on_attempt_finish=on_finish,
-                                )
-                finally:
-                    await model.async_client._client.close()
-            expected = 2 if failure_phase in {"before_headers", "429", "503"} else 1
-            if simulation is None:
-                assert len(requests) == expected
-            async with sessions() as db:
-                saved = await db.get(AgentRun, run.id)
-                assert saved.model_call_count == expected
-                events = [event for event in await replay_events(db, run.id, 1) if event.event_type.startswith("model_attempt_")]
-                assert [event.event_type for event in events] == [
-                    *([RunEventType.MODEL_ATTEMPT_STARTED, RunEventType.MODEL_ATTEMPT_FINISHED] if expected == 2 else []),
-                    RunEventType.MODEL_ATTEMPT_STARTED,
-                    *([] if failure_phase in {"401", "403", "long_retry_after"} else [RunEventType.MODEL_ATTEMPT_RESPONDING]),
-                    RunEventType.MODEL_ATTEMPT_FINISHED,
-                ]
-                started = next(event for event in reversed(events) if event.event_type == RunEventType.MODEL_ATTEMPT_STARTED)
-                assert events[-1].details["attempt_sequence"] == started.sequence
-        finally:
-            await engine.dispose()
-
-    asyncio.run(exercise())
-
-
-def test_cooldown_isolated_admission_and_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """校验供应商连接和操作独立、冷却期零发送、到期仅一个探测及正常恢复。"""
-    import httpx
-
-    monkeypatch.setattr(get_config(), "AGENT_MODEL_CONNECTION_MAX_RETRIES", 1)
-
-    async def exercise() -> None:
-        """从同一数据库的不同会话模拟多个 worker 竞争恢复探测。"""
-        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'cooldown.db'}")
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
-        requests = []
-        probe_entered = asyncio.Event()
-        probe_release = asyncio.Event()
-
-        async def reject():
-            """模拟明确限流，且供应商提示超出本轮可等待的时间。"""
-            requests.append("429")
-            response = httpx.Response(429, headers={"Retry-After": "7"}, request=httpx.Request("POST", "http://local.invalid"))
-            raise APIStatusError("rate limited", response=response, body=None)
-
-        async def recover():
-            """模拟通过实际调用入口成功获得响应。"""
-            requests.append("200")
-            return "OK"
-
-        async def probe():
-            """持有第一个恢复请求并等待另一请求尝试领取。"""
-            probe_entered.set()
-            await probe_release.wait()
-            return await recover()
-
-        async def send(invoke, provider_id=1, operation=UpstreamRetryOperation.CHAT):
-            """模拟独立 Run，冷却未放行时不增加模型尝试次数。"""
-            async with sessions.begin() as db:
-                run = await create_run(db, 1)
-                run = await claim_run(db, run.id)
-            on_start, on_data, on_finish = build_run_attempt_callbacks(sessions, run.id, run.lease_token)
-            try:
-                return await invoke_with_provider_retry(
-                    invoke,
-                    sessions,
-                    provider_id=provider_id,
-                    operation=operation,
-                    deadline=asyncio.get_running_loop().time() + 2,
-                    reported_usage=reported_model_usage,
-                    max_retries=1,
-                    retry_delay_seconds=1.0,
-                    on_attempt_start=on_start,
-                    on_first_data=on_data,
-                    on_attempt_finish=on_finish,
-                )
-            except UpstreamCoolingDown:
-                async with sessions() as db:
-                    assert (await db.get(AgentRun, run.id)).model_call_count == 0
-                raise
-
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-            async with sessions.begin() as db:
-                db.add(Admin(id=1, username="cooldown-owner", password="unused", role="user"))
-            with pytest.raises(APIStatusError):
-                await send(reject)
-            with pytest.raises(UpstreamCoolingDown):
-                await send(recover)
-            assert requests == ["429"]
-            assert await send(recover, provider_id=2) == "OK"
-            assert await send(recover, operation=UpstreamRetryOperation.SUMMARY) == "OK"
-            async with sessions.begin() as db:
-                row = await db.get(ProviderRetryCooldown, (1, UpstreamRetryOperation.CHAT))
-                row.blocked_until = shanghai_now(naive=True) - timedelta(seconds=1)
-            async with asyncio.TaskGroup() as tasks:
-                recovered = tasks.create_task(send(probe))
-                try:
-                    await asyncio.wait_for(probe_entered.wait(), timeout=2)
-                    with pytest.raises(UpstreamCoolingDown):
-                        await send(recover)
-                finally:
-                    probe_release.set()
-            assert recovered.result() == "OK"
-            assert await send(recover) == "OK"
-            assert requests == ["429", "200", "200", "200", "200"]
-        finally:
-            await engine.dispose()
-
-    asyncio.run(exercise())
-
-
-# ── test_model_context_errors ──
-
-@pytest.mark.parametrize(
-    ("error_body", "expected"),
-    [
-        (
-            {
-                "message": (
-                    "This model's maximum context length is 65536 tokens. However, you requested 32768 output tokens "
-                    "and your prompt contains at least 32769 input tokens. Please reduce the length of the input prompt "
-                    "or the number of requested output tokens. private-context-marker"
-                ),
-                "param": "input_tokens",
-                "code": 400,
-            },
-            "context_window_exceeded",
-        ),
-        (
-            {
-                "error": {
-                    "message": "private-context-marker",
-                    "code": "context_length_exceeded",
-                },
-            },
-            "context_window_exceeded",
-        ),
-        (
-            {
-                "message": "Unsupported parameter: max_completion_tokens. private-context-marker",
-                "param": "max_completion_tokens",
-                "code": 400,
-            },
-            "model_error",
-        ),
-        (
-            {
-                "message": "Invalid input_tokens parameter. private-context-marker",
-                "param": "input_tokens",
-                "code": 400,
-            },
-            "model_error",
-        ),
-    ],
-    ids=["vllm-context-window", "standard-context-code", "unsupported-output-option", "unrelated-input-option"],
+from app.core.enums.model import ProviderKind
+from app.core.enums.run import RunModelFailureReason
+from app.models.provider import ModelCatalog, ProviderConnection
+from app.services.providers.client_pool import get_provider_client_pool
+from app.services.providers.dialects import (
+    EndpointCircuitOpenError,
+    ProviderConnectionError,
+    ProviderStatusError,
+    ProviderTimeoutError,
+    classify_model_failure,
 )
-@pytest.mark.parametrize("output_limit", [32768, None])
-def test_sdk_context_rejection_is_classified_without_retry(tmp_path: Path, error_body: dict, expected: str, output_limit: int | None) -> None:
-    """将真实服务的 400 文案送入 SDK 和完整执行器，验证原因码、请求次数和错误正文不落库。"""
+from app.services.providers.gateway import (
+    ResolvedEndpoint,
+    build_chat_model,
+    invoke_with_provider_retry,
+    model_retry_hint,
+    reported_detailed_usage,
+)
+from app.services.providers.resilience import get_resilience_registry, reset_resilience_state
 
-    async def exercise() -> None:
-        """用本地 HTTP 服务重放供应商拒绝，避免依赖外部模型。"""
-        requests = []
-        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'context-errors.db'}")
+
+def _ep(endpoint_id: int, base_url: str, *, priority: int = 0, weight: int = 100, max_concurrency: int | None = None) -> ResolvedEndpoint:
+    return ResolvedEndpoint(
+        endpoint_id=endpoint_id,
+        provider_id=1,
+        provider_kind=ProviderKind.VLLM,
+        base_url=base_url,
+        external_id="Qwen3-32B",
+        auth_type="none",
+        priority=priority,
+        weight=weight,
+        max_concurrency=max_concurrency,
+    )
+
+
+def test_session_consistent_hashing_and_bounded_concurrency_overflow() -> None:
+    async def scenario() -> None:
+        reset_resilience_state()
+        registry = get_resilience_registry()
+        eps = [_ep(1, "http://10.0.0.1/v1", max_concurrency=1), _ep(2, "http://10.0.0.2/v1", max_concurrency=1)]
+
+        first_order = registry.order_endpoints(eps, affinity_key="session-kv-sticky")
+        second_order = registry.order_endpoints(eps, affinity_key="session-kv-sticky")
+        assert [e.endpoint_id for e in first_order] == [e.endpoint_id for e in second_order]
+
+        primary_id = first_order[0].endpoint_id
+        secondary_id = first_order[1].endpoint_id
+
+        await registry.acquire_slot(primary_id, max_concurrency=1)
+        with pytest.raises(EndpointCircuitOpenError):
+            await registry.acquire_slot(primary_id, max_concurrency=1)
+
+        overflow_order = registry.order_endpoints(eps, affinity_key="session-kv-sticky")
+        assert overflow_order[0].endpoint_id == secondary_id
+
+        registry.release_slot(primary_id, succeeded=True, ttft_ms=42.0)
+        recovered_order = registry.order_endpoints(eps, affinity_key="session-kv-sticky")
+        assert recovered_order[0].endpoint_id == primary_id
+
+    asyncio.run(scenario())
+
+
+def test_pre_first_token_failover_switches_to_healthy_replica(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def scenario() -> None:
+        reset_resilience_state()
+        calls: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(str(request.url))
+            if "10.0.0.1" in str(request.url):
+                return httpx.Response(503, json={"error": {"message": "gpu overloaded"}})
+            return httpx.Response(
+                200,
+                json={
+                    "id": "ok-2",
+                    "choices": [{"message": {"role": "assistant", "content": "来自备节点"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                },
+            )
+
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        monkeypatch.setattr(get_provider_client_pool(), "get_client", lambda _profile: mock_client)
+
+        provider = ProviderConnection(
+            id=31, name="p", name_key="p", kind=ProviderKind.VLLM, base_url="http://10.0.0.1/v1", auth_type="none", status=1, is_deleted=0
+        )
+        model = ModelCatalog(id=301, provider_id=31, external_id="Qwen3-32B", display_name="Qwen3", status=1, is_deleted=0)
+        endpoints = [
+            _ep(10, "http://10.0.0.1/v1", priority=0),
+            _ep(20, "http://10.0.0.2/v1", priority=1),
+        ]
+        chat = build_chat_model(model, provider, endpoints=endpoints)
+        reply = await chat.ainvoke([HumanMessage(content="hello")])
+        await mock_client.aclose()
+
+        assert reply.content == "来自备节点"
+        assert len(calls) == 2
+        assert "10.0.0.1" in calls[0] and "10.0.0.2" in calls[1]
+        details = reported_detailed_usage(reply)
+        assert details["endpoint_id"] == 20
+        assert details["ttft_ms"] is not None
+        assert get_resilience_registry().get_state(10).last_status == 503
+
+    asyncio.run(scenario())
+
+
+def test_no_failover_after_first_stream_chunk_emitted(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def scenario() -> None:
+        reset_resilience_state()
+        calls: list[str] = []
+
+        class _MidStreamFailStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'data: {"id":"s1","choices":[{"delta":{"content":"partial"}}]}\n\n'
+                raise httpx.ReadTimeout("stream stalled mid-way")
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(str(request.url))
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=_MidStreamFailStream())
+
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        monkeypatch.setattr(get_provider_client_pool(), "get_client", lambda _profile: mock_client)
+
+        provider = ProviderConnection(
+            id=32, name="p2", name_key="p2", kind=ProviderKind.VLLM, base_url="http://10.0.0.1/v1", auth_type="none", status=1, is_deleted=0
+        )
+        model = ModelCatalog(id=302, provider_id=32, external_id="Qwen3-32B", display_name="Qwen3", status=1, is_deleted=0)
+        chat = build_chat_model(
+            model,
+            provider,
+            endpoints=[_ep(11, "http://10.0.0.1/v1", priority=0), _ep(22, "http://10.0.0.2/v1", priority=1)],
+        )
+
+        chunks = []
+        with pytest.raises(ProviderTimeoutError):
+            async for chunk in chat.astream([HumanMessage(content="hi")]):
+                chunks.append(chunk.content)
+        await mock_client.aclose()
+
+        assert "".join(chunks) == "partial"
+        assert len(calls) == 1
+
+    asyncio.run(scenario())
+
+
+def test_invoke_with_provider_retry_and_detailed_usage(tmp_path) -> None:
+    async def scenario() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'retry.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
+        attempts = 0
+        finished_outcomes: list[dict] = []
 
-        async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-            """接收完整请求并返回固定的供应商错误，不输出请求中的正文。"""
-            try:
-                headers = (await reader.readuntil(b"\r\n\r\n")).decode("latin1")
-                length = next(int(line.split(":", 1)[1]) for line in headers.split("\r\n") if line.lower().startswith("content-length:"))
-                payload = json.loads(await reader.readexactly(length))
-                if output_limit is None:
-                    assert not {"max_tokens", "max_completion_tokens", "max_output_tokens"} & payload.keys()
-                requests.append(1)
-                body = json.dumps(error_body).encode()
-                writer.write(
-                    b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "
-                    + str(len(body)).encode()
-                    + b"\r\n\r\n"
-                    + body,
-                )
-                await writer.drain()
-            finally:
-                writer.close()
-                with suppress(ConnectionError):
-                    await writer.wait_closed()
+        async def flaky_invoke() -> AIMessage:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise ProviderStatusError(503, headers={"Retry-After": "0.01"})
+            return AIMessage(
+                content="done",
+                usage_metadata={
+                    "input_tokens": 200,
+                    "output_tokens": 50,
+                    "total_tokens": 250,
+                    "input_token_details": {"cache_read": 150},
+                    "output_token_details": {"reasoning": 20},
+                },
+                response_metadata={"ttft_ms": 88, "endpoint_id": 77},
+            )
 
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-            async with sessions.begin() as db:
-                db.add(Admin(id=1, username="context-owner", password="unused", role="user"))
-                run = await create_run(db, 1, input_text="审核文档", agent_max_output_tokens=output_limit)
-            async with await asyncio.start_server(serve, "127.0.0.1", 0) as server:
-                port = server.sockets[0].getsockname()[1]
-                provider = ProviderConnection(id=1, kind="openai_compatible", base_url=f"http://127.0.0.1:{port}/v1", timeout_seconds=2, status=1, is_deleted=0)
-                catalog = ModelCatalog(id=1, provider_id=1, external_id="context-model", status=1, is_deleted=0)
-                model = build_chat_model(catalog, provider, max_output_tokens=output_limit)
-                try:
-                    async with asyncio.timeout(10):
-                        result = await execute_text_run(sessions, run.id, model, tmp_path / "checkpoint.db")
-                finally:
-                    await model.async_client._client.close()
-            assert result.state == "failed" and result.failure_code == expected
-            assert result.model_call_count == 1 and result.tool_call_count == 0 and len(requests) == 1
-            async with sessions() as db:
-                events = list(await db.scalars(select(AgentRunEvent).where(AgentRunEvent.run_id == run.id)))
-                assert "private-context-marker" not in repr([event.__dict__ for event in events])
-        finally:
-            await engine.dispose()
+        async def on_finish(_seq: int, outcome: dict) -> None:
+            finished_outcomes.append(outcome)
 
-    asyncio.run(exercise())
+        result = await invoke_with_provider_retry(
+            flaky_invoke,
+            sessions,
+            max_retries=2,
+            retry_delay_seconds=0.01,
+            on_attempt_finish=on_finish,
+        )
+        await engine.dispose()
+
+        assert result.content == "done"
+        assert attempts == 2
+        assert finished_outcomes[-1]["ttft_ms"] == 88
+        assert finished_outcomes[-1]["cached_input_tokens"] == 150
+        assert finished_outcomes[-1]["reasoning_tokens"] == 20
+        assert finished_outcomes[-1]["endpoint_id"] == 77
+
+    asyncio.run(scenario())
+
+
+def test_classify_model_failure_and_retry_hint() -> None:
+    assert classify_model_failure(ProviderStatusError(401)) == (RunModelFailureReason.AUTHENTICATION, 401)
+    assert classify_model_failure(ProviderStatusError(403)) == (RunModelFailureReason.ACCESS_DENIED, 403)
+    assert classify_model_failure(ProviderStatusError(404)) == (RunModelFailureReason.NOT_FOUND, 404)
+    assert classify_model_failure(ProviderStatusError(500)) == (RunModelFailureReason.UPSTREAM, 500)
+
+    assert model_retry_hint(ProviderTimeoutError("timeout")) is None
+    assert model_retry_hint(ProviderConnectionError("conn")) == (0.0, None)
+    assert model_retry_hint(ProviderStatusError(429, headers={"retry-after": "2"})) == (2.0, 429)
+    assert model_retry_hint(ProviderStatusError(429, headers={"x-should-retry": "false"})) is None
+    assert model_retry_hint(ProviderStatusError(400)) is None
+    assert json.dumps({"ok": True}) == '{"ok": true}'

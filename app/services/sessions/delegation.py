@@ -30,7 +30,7 @@ from app.services.agents.access import can_access_run_agent, can_use_agent
 from app.services.artifacts.message_attachments import save_run_attachments, uploaded_artifacts
 from app.services.harness.context import estimate_text_tokens
 from app.services.mcp.bindings import list_authorized_agent_mcp_summaries
-from app.services.providers.model_availability import check_model_eligibility
+from app.services.providers.availability import check_model_eligibility
 from app.services.runs.hooks import (
     register_interrupt_persisted_listener,
     register_run_claim_guard,

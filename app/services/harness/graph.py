@@ -36,7 +36,7 @@ from app.services.harness.context import (
     prepare_step_context,
 )
 from app.services.harness.prompts import build_system_prompt
-from app.services.providers.invocation import ModelRetryWindowExpired, invoke_with_provider_retry, reported_model_usage
+from app.services.providers.gateway import ModelRetryWindowExpired, invoke_with_provider_retry, reported_model_usage
 from app.services.runs.events import append_model_attempt
 from app.services.runs.lifecycle import (
     RunConflictError,
@@ -381,7 +381,13 @@ async def account_model_response(
 
 
 def check_model_output(message: AIMessage, model_usage: list[AIMessage]) -> None:
-    model_usage.append(AIMessage(content="", usage_metadata=message.usage_metadata))
+    model_usage.append(
+        AIMessage(
+            content="",
+            usage_metadata=message.usage_metadata,
+            response_metadata=message.response_metadata,
+        )
+    )
     metadata = message.response_metadata
     reason = metadata.get("finish_reason") or metadata.get("stop_reason") or metadata.get("stopReason")
     if isinstance(reason, str) and reason.casefold() in set(ModelOutputLimitReason):

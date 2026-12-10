@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql import ColumnElement
 from typing import Protocol
 
+from app.core.enums.model import ModelDefaultSlot
 from app.core.enums.run import InterruptState, RunState
 from app.core.settings import AppSettings
 from app.models.auth import Admin
@@ -14,14 +15,21 @@ from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, RunInterrupt
 from app.services.agents.access import can_access_run_agent
 from app.services.harness.engine import ModelResolver, execute_text_run
-from app.services.providers.model_adapter import build_chat_model
+from app.services.providers.availability import resolve_default_model
+from app.services.providers.gateway import RequestContext, build_chat_model, load_model_endpoints
 from app.services.runs.hooks import iter_run_dispatch_filters
 from app.services.runs.lifecycle import RunConflictError
 from app.services.tools.registry import ToolResolver
 from app.services.worker.monitor import watch_run
 
 
-async def resolve_stored_model(db: AsyncSession, run: AgentRun, *, output_cap: int | None = None) -> BaseChatModel:
+async def resolve_stored_model(
+    db: AsyncSession,
+    run: AgentRun,
+    *,
+    output_cap: int | None = None,
+    redis_enabled: bool = False,
+) -> BaseChatModel:
     user = await db.get(Admin, run.owner_id)
     if user is None or user.status != 1 or user.is_deleted != 0 or run.model_id is None:
         raise RunConflictError("用户或模型不可用")
@@ -36,12 +44,56 @@ async def resolve_stored_model(db: AsyncSession, run: AgentRun, *, output_cap: i
     max_output_tokens = run.agent_max_output_tokens
     if output_cap is not None:
         max_output_tokens = min(max_output_tokens or output_cap, output_cap)
+    endpoints = await load_model_endpoints(db, model, provider)
+    request_context = RequestContext(
+        user_id=user.id,
+        username=user.username,
+        session_id=run.session_id,
+        thread_id=run.thread_id,
+        run_id=run.id,
+    )
     return build_chat_model(
         model,
         provider,
+        endpoints=endpoints,
         temperature=run.agent_temperature,
         max_output_tokens=max_output_tokens,
         thinking_mode=run.agent_thinking_mode,
+        session_id=run.session_id,
+        request_context=request_context,
+        redis_enabled=redis_enabled,
+    )
+
+
+async def resolve_summary_model(
+    db: AsyncSession,
+    run: AgentRun,
+    *,
+    redis_enabled: bool = False,
+) -> BaseChatModel | None:
+    """优先使用平台配置的 summary_default 快模型执行历史摘要，未配置时返回 None 回退主模型。"""
+    resolved = await resolve_default_model(db, ModelDefaultSlot.SUMMARY)
+    if resolved is None:
+        return None
+    model, provider = resolved
+    endpoints = await load_model_endpoints(db, model, provider)
+    if not endpoints:
+        return None
+    user = await db.get(Admin, run.owner_id)
+    request_context = RequestContext(
+        user_id=user.id if user is not None else run.owner_id,
+        username=user.username if user is not None else None,
+        session_id=run.session_id,
+        thread_id=run.thread_id,
+        run_id=run.id,
+    )
+    return build_chat_model(
+        model,
+        provider,
+        endpoints=endpoints,
+        session_id=run.session_id,
+        request_context=request_context,
+        redis_enabled=redis_enabled,
     )
 
 
@@ -199,13 +251,26 @@ async def dispatch_run(
     poll_seconds: float = 5,
     settings: AppSettings | None = None,
 ) -> AgentRun | None:
+    redis_enabled = settings.run.redis_enabled if settings is not None else False
+    effective_model_resolver: ModelResolver = resolve_model
+    if resolve_model is resolve_stored_model and redis_enabled:
+
+        async def _resolve_with_redis(db: AsyncSession, run: AgentRun) -> BaseChatModel:
+            return await resolve_stored_model(db, run, redis_enabled=True)
+
+        effective_model_resolver = _resolve_with_redis
+
+    async def _resolve_summary(db: AsyncSession, run: AgentRun) -> BaseChatModel | None:
+        return await resolve_summary_model(db, run, redis_enabled=redis_enabled)
+
     try:
         return await execute_text_run(
             sessions,
             run_id,
             None,
             checkpoint_path,
-            resolve_model=resolve_model,
+            resolve_model=effective_model_resolver,
+            resolve_summary_model=_resolve_summary,
             resolve_tools=resolve_tools,
             resume=state == RunState.INTERRUPTED,
             timeout_seconds=timeout_seconds,

@@ -716,7 +716,7 @@ def test_streamed_run_delivery_message_id_matches_public_history_and_exposes_art
 
             async with sessions() as db:
                 hist = await public_history(db, "s-agui", 1)
-                details = await load_session_message_details(db, 1, "s-agui", 1)
+                details = await load_session_message_details(db, "s-agui", 1)
 
             matched_assistants = [m for m in hist if m.get("role") == "assistant" and m.get("id") in details]
             assert len(matched_assistants) == 1

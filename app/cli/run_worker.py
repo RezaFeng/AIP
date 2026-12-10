@@ -64,6 +64,7 @@ from app.services.worker.monitor import (
     touch_worker,
 )
 from app.services.mcp.tool_source import create_worker_mcp_tool_source, register_mcp_tool_source
+from app.services.providers.gateway import shutdown_provider_gateway
 from app.services.tools.assembly import make_worker_tool_resolver, register_builtin_tool_sources
 from app.services.runs.streaming.ag_ui import register_ag_ui_delivery_hook
 from app.services.skills.tool_source import register_skill_tool_sources
@@ -291,6 +292,7 @@ async def run_worker(
         await asyncio.gather(*background_tasks, return_exceptions=True)
         await mcp_source.aclose()
         await sandbox_manager.aclose()
+        await shutdown_provider_gateway()
         if health_file is not None:
             health_file.unlink(missing_ok=True)
         if resource_task is not None:

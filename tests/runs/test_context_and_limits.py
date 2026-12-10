@@ -320,7 +320,7 @@ def test_dynamic_agent_run_and_provider_validation(monkeypatch: pytest.MonkeyPat
     assert (agent.model_timeout_seconds, agent.tool_timeout_seconds, agent.max_output_tokens) == (300, 240, 8192)
     explicit = AgentCreateIn(name="明确指定", default_model_id=1, model_timeout_seconds=800, max_output_tokens=16384)
     assert explicit.model_timeout_seconds == 800 and explicit.max_output_tokens == 16384
-    assert ProviderUpdateIn(timeout_seconds=900).timeout_seconds == 900
+    assert ProviderUpdateIn(first_token_timeout_seconds=900).first_token_timeout_seconds == 900
     assert AgentUpdateIn(expected_version=1).model_dump(exclude_unset=True) == {
         "expected_version": 1,
     }
@@ -341,7 +341,7 @@ def test_dynamic_agent_run_and_provider_validation(monkeypatch: pytest.MonkeyPat
                 },
             )
     with pytest.raises(ValidationError):
-        ProviderUpdateIn(timeout_seconds=901)
+        ProviderUpdateIn(first_token_timeout_seconds=3601)
 
 
 def test_authenticated_limits_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -4,7 +4,7 @@ from app.models.agent import AgentConfig, AgentShare, PromptEvaluation, PromptVe
 from app.models.artifact import Artifact, ArtifactSource
 from app.models.auth import Admin, AuditEvent, AuthAttempt, AuthSession
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionShare, McpConnectionTool, RunMcpTool
-from app.models.provider import ModelCatalog, ProviderConnection, ProviderRetryCooldown
+from app.models.provider import ModelCatalog, ModelEndpoint, ProviderConnection
 from app.models.run import (
     AgentMessageAttachment,
     AgentRun,
@@ -47,10 +47,10 @@ __all__ = [
     "McpConnectionTool",
     "ModelCallRecord",
     "ModelCatalog",
+    "ModelEndpoint",
     "PromptEvaluation",
     "PromptVersion",
     "ProviderConnection",
-    "ProviderRetryCooldown",
     "RunArtifactRead",
     "RunInterrupt",
     "RunMcpTool",

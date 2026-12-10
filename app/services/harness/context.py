@@ -7,7 +7,6 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from anthropic import APITimeoutError as AnthropicTimeoutError
 from httpx import TimeoutException as HttpTimeoutError
 from langchain_core.exceptions import ContextOverflowError
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -15,7 +14,6 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, Remove
 from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.tools import BaseTool
 from langchain_core.utils.function_calling import convert_to_openai_tool
-from openai import APITimeoutError as OpenAITimeoutError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -33,8 +31,8 @@ from app.services.harness.prompts import (
     build_compacted_summary_message,
     extract_compaction_summary,
 )
-from app.services.providers.invocation import ModelRetryWindowExpired, invoke_with_provider_retry, reported_model_usage
-from app.services.providers.model_adapter import classify_model_failure, is_model_context_overflow
+from app.services.providers.dialects import ProviderTimeoutError, classify_model_failure, is_model_context_overflow
+from app.services.providers.gateway import ModelRetryWindowExpired, invoke_with_provider_retry, reported_model_usage
 from app.services.tools.approval import denied_tool_names
 from app.services.runs.lifecycle import ModelCallBudgetExceeded, RunConflictError, TokenBudgetExceeded, get_event_seq
 from app.services.tools.registry import ToolSpec, selected_deferred_tools
@@ -532,8 +530,7 @@ async def summarize_history(
             raise ModelExecutionTimeout("摘要模型调用超过时限") from exc
         raise ModelProviderTimeout("摘要模型上游读取超时") from exc
     except (
-        OpenAITimeoutError,
-        AnthropicTimeoutError,
+        ProviderTimeoutError,
         HttpTimeoutError,
         ModelCallBudgetExceeded,
         TokenBudgetExceeded,

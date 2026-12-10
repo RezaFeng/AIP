@@ -11,5 +11,5 @@
 
 ## 供应商与模型能力边界
 
-- **凭据加密与冲突回滚**：供应商名称唯一，API Key 等凭据经 Fernet 加密存储（原语见 [app/core/credentials.py](../app/core/credentials.py)），接口响应与日志永不回传明文。
-- **模型能力探测**：模型声明的 `text`、`streaming`、`tools`、`structured_output`、`vision` 能力需经真实探测验证后记录至 `verified_capabilities`，前端页面与校验入口见 [模型目录页面约定](web-model-catalog-page.md#一键验证已声明能力)。
+- **内网推理网关与凭据加密**：供应商名称唯一，支持 `openai_compatible`、`vllm`、`sglang`、`mindie`、`tei`、`paddleocr` 等内网推理通道与 `none`/`bearer`/`api_key_header`/`static_headers`/`oauth2_client_credentials`/`hmac_ak_sk` 认证，密钥与敏感头经 Fernet 加密存储（原语见 [app/core/credentials.py](../app/core/credentials.py)），接口响应与日志永不回传明文；核心网关、方言与目录服务位于 [app/services/providers/gateway.py](../app/services/providers/gateway.py)、[app/services/providers/dialects.py](../app/services/providers/dialects.py) 与 [app/services/providers/catalog.py](../app/services/providers/catalog.py)。
+- **模型模态、节点副本池与能力探测**：逻辑模型按 `chat`、`embedding`、`rerank`、`ocr` 模态组织并可挂载多个物理副本节点（`yp_model_endpoint`）参与一致性哈希与优先级故障转移；模型声明的 `text`、`streaming`、`tools`、`structured_output`、`vision` 能力需经 [app/services/providers/probe.py](../app/services/providers/probe.py) 真实探测验证后记录至 `verified_capabilities`，前端页面与校验入口见 [模型目录页面约定](web-model-catalog-page.md#一键验证已声明能力)。

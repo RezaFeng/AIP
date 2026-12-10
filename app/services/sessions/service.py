@@ -31,7 +31,7 @@ from app.services.agents.service import ensure_system_default_agent
 from app.services.auth.identity import audit
 from app.services.harness.graph import fork_checkpoint_state
 from app.services.mcp.bindings import has_active_agent_mcp_bindings
-from app.services.providers.model_availability import check_model_eligibility, list_eligible_text_models
+from app.services.providers.availability import check_model_eligibility, list_eligible_text_models
 from app.services.runs.hooks import register_checkpoint_pointer_store
 from app.services.runs.lifecycle import TERMINAL_STATES
 from app.services.sandbox.sessions import destroy_scope_sandbox

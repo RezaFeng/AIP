@@ -68,27 +68,44 @@ export type SharedAgent = Pick<Agent, "id" | "name" | "description" | "icon" | "
 };
 
 export type AgentPage = { items: Agent[]; total: number; page: number; page_size: number };
+export type ProviderAuthType = "none" | "bearer" | "api_key_header" | "static_headers" | "oauth2_client_credentials" | "hmac_ak_sk";
+export type ModelKind = "chat" | "embedding" | "rerank" | "ocr";
+export type ModelFamily = "general" | "qwen" | "deepseek" | "minimax" | "paddleocr";
+export type ModelDefaultSlot = "chat_default" | "summary_default" | "embedding_default" | "rerank_default" | "ocr_default";
+
 export type Model = {
   id: number;
   provider_id: number;
   display_name: string;
   external_id: string;
+  model_kind: ModelKind;
+  model_family: ModelFamily;
   capabilities: string[];
   verified_capabilities: string[];
   capabilities_verified: boolean;
   availability_failure?: string | null;
   availability_checked_at?: string | null;
   context_window: number | null;
+  max_output_tokens: number | null;
+  embedding_dimensions: number | null;
+  dialect_config: Record<string, unknown>;
   is_default: boolean;
+  default_slot: ModelDefaultSlot | null;
+  endpoint_count: number;
   status: number | null;
 };
 
-export type AgentModelOption = Pick<Model, "id" | "display_name" | "context_window"> & { selectable?: boolean; notice?: string | null };
+export type AgentModelOption = Pick<Model, "id" | "display_name" | "context_window"> & {
+  model_kind?: ModelKind;
+  model_family?: ModelFamily;
+  selectable?: boolean;
+  notice?: string | null;
+};
 export type ProviderKind = {
   kind: string;
   display_name: string;
-  required_fields: string[];
-  optional_fields: string[];
+  description: string;
+  supported_model_kinds: ModelKind[];
   suggested_base_url: string | null;
 };
 export type Provider = {
@@ -96,23 +113,38 @@ export type Provider = {
   name: string;
   kind: string;
   base_url: string;
+  auth_type: ProviderAuthType;
+  auth_config: Record<string, unknown>;
   has_api_key: boolean;
   has_custom_headers: boolean;
-  api_version: string | null;
-  region: string | null;
-  timeout_seconds: number;
+  connect_timeout_seconds: number;
+  first_token_timeout_seconds: number;
+  stream_idle_timeout_seconds: number;
+  verify_ssl: boolean;
+  ca_bundle_path: string | null;
+  max_concurrency: number | null;
   remark: string | null;
   status: number | null;
+  creator_id?: number;
 };
 export type ProviderDraft = {
   name: string;
   kind?: string;
   base_url?: string | null;
-  api_key?: string;
+  auth_type?: ProviderAuthType | null;
+  auth_config?: Record<string, unknown>;
+  api_key?: string | null;
   custom_headers?: Record<string, string> | null;
-  api_version?: string | null;
-  region?: string | null;
-  timeout_seconds?: number;
+  access_key?: string | null;
+  secret_key?: string | null;
+  client_id?: string | null;
+  client_secret?: string | null;
+  connect_timeout_seconds?: number;
+  first_token_timeout_seconds?: number;
+  stream_idle_timeout_seconds?: number;
+  verify_ssl?: boolean;
+  ca_bundle_path?: string | null;
+  max_concurrency?: number | null;
   remark?: string | null;
   status?: number;
 };
@@ -120,13 +152,80 @@ export type ModelDraft = {
   provider_id: number;
   external_id: string;
   display_name: string;
+  model_kind?: ModelKind;
+  model_family?: ModelFamily;
   capabilities: string[];
   context_window?: number | null;
+  max_output_tokens?: number | null;
+  embedding_dimensions?: number | null;
+  dialect_config?: Record<string, unknown>;
   status: number;
 };
-export type ProbeResult = { available: boolean; latency_ms: number; upstream_status_code: number | null; failure: string | null };
-export type DiscoveryResult = ProbeResult & { models: { external_id: string; display_name: string; already_added: boolean }[] };
+export type ModelEndpoint = {
+  id: number;
+  model_id: number;
+  provider_id: number;
+  external_id: string;
+  weight: number;
+  priority: number;
+  max_concurrency: number | null;
+  enabled: boolean;
+  remark: string | null;
+};
+export type ModelEndpointDraft = {
+  provider_id: number;
+  external_id: string;
+  weight?: number;
+  priority?: number;
+  max_concurrency?: number | null;
+  enabled?: boolean;
+  remark?: string | null;
+};
+export type ProbeResult = {
+  available: boolean;
+  latency_ms: number;
+  ttft_ms?: number | null;
+  upstream_status_code: number | null;
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  cached_input_tokens?: number | null;
+  reasoning_tokens?: number | null;
+  embedding_dimensions?: number | null;
+  endpoint_id?: number | null;
+  failure: string | null;
+};
+export type DiscoveryResult = ProbeResult & {
+  models: {
+    external_id: string;
+    display_name: string;
+    inferred_kind: ModelKind;
+    inferred_family: ModelFamily;
+    already_added: boolean;
+  }[];
+};
 export type CapabilityTestResult = { capability: string; result: ProbeResult; verified_capabilities: string[] };
+export type CapabilityBatchTestResult = { results: CapabilityTestResult[]; verified_capabilities: string[] };
+export type ModelCall = {
+  id: number;
+  actor_id: number;
+  provider_id: number;
+  model_id: number;
+  endpoint_id: number | null;
+  run_id: string | null;
+  external_id: string;
+  call_type: string;
+  available: boolean;
+  latency_ms: number;
+  ttft_ms: number | null;
+  upstream_status_code: number | null;
+  failure: string | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cached_input_tokens: number | null;
+  reasoning_tokens: number | null;
+  create_time: string;
+};
+export type ModelCallPage = { records: ModelCall[]; page: number; size: number; total: number };
 
 type Tokens = { access_token: string; session_id: string; expires_in: number };
 
@@ -293,8 +392,12 @@ export function getSharedAgent(id: number): Promise<SharedAgent> {
   return request<SharedAgent>(`/agents/shared/${id}`);
 }
 
-export function listModels(): Promise<Model[]> {
-  return request<Model[]>("/models");
+export function listModels(params?: { provider_id?: number; model_kind?: ModelKind }): Promise<Model[]> {
+  const query = new URLSearchParams();
+  if (params?.provider_id !== undefined) query.set("provider_id", String(params.provider_id));
+  if (params?.model_kind) query.set("model_kind", params.model_kind);
+  const suffix = query.toString();
+  return request<Model[]>(suffix ? `/models?${suffix}` : "/models");
 }
 
 export function listAgentModels(): Promise<AgentModelOption[]> {
@@ -311,10 +414,34 @@ export const discoverModels = (id: number, signal?: AbortSignal): Promise<Discov
 export const createModel = (draft: ModelDraft): Promise<Model> => request("/models", { method: "POST", body: JSON.stringify(draft) });
 export const updateModel = (id: number, draft: Partial<ModelDraft>): Promise<Model> => request(`/models/${id}`, { method: "PUT", body: JSON.stringify(draft) });
 export const deleteModel = (id: number): Promise<void> => request(`/models/${id}`, { method: "DELETE" });
-export const setDefaultModel = (id: number): Promise<Model> => request(`/models/${id}/default`, { method: "POST" });
+export const setDefaultModel = (id: number, slot?: ModelDefaultSlot): Promise<Model> =>
+  request(`/models/${id}/default`, { method: "POST", ...(slot ? { body: JSON.stringify({ slot }) } : {}) });
+export const listModelEndpoints = (modelId: number): Promise<ModelEndpoint[]> => request(`/models/${modelId}/endpoints`);
+export const addModelEndpoint = (modelId: number, draft: ModelEndpointDraft): Promise<ModelEndpoint> =>
+  request(`/models/${modelId}/endpoints`, { method: "POST", body: JSON.stringify(draft) });
+export const updateModelEndpoint = (modelId: number, endpointId: number, draft: Partial<Omit<ModelEndpointDraft, "provider_id">>): Promise<ModelEndpoint> =>
+  request(`/models/${modelId}/endpoints/${endpointId}`, { method: "PUT", body: JSON.stringify(draft) });
+export const deleteModelEndpoint = (modelId: number, endpointId: number): Promise<void> =>
+  request(`/models/${modelId}/endpoints/${endpointId}`, { method: "DELETE" });
 export const testModel = (id: number): Promise<ProbeResult> => request(`/models/${id}/test`, { method: "POST" });
 export const testModelCapability = (id: number, capability: string): Promise<CapabilityTestResult> => request(`/models/${id}/capabilities/test`, { method: "POST", body: JSON.stringify({ capability }) });
-export const importModels = (provider_id: number, models: { external_id: string; display_name: string; capabilities: string[] }[]): Promise<{ created: Model[]; skipped_existing: string[] }> => request("/models/import", { method: "POST", body: JSON.stringify({ provider_id, models }) });
+export const testModelCapabilitiesBatch = (id: number, capabilities?: string[]): Promise<CapabilityBatchTestResult> =>
+  request(`/models/${id}/capabilities/test-batch`, { method: "POST", body: JSON.stringify(capabilities ? { capabilities } : {}) });
+export const listModelCalls = (modelId: number, page = 1, size = 20): Promise<ModelCallPage> =>
+  request(`/models/${modelId}/calls?page=${page}&size=${size}`);
+export const importModels = (
+  provider_id: number,
+  models: {
+    external_id: string;
+    display_name?: string;
+    model_kind?: ModelKind;
+    model_family?: ModelFamily;
+    capabilities?: string[];
+    context_window?: number | null;
+    max_output_tokens?: number | null;
+    embedding_dimensions?: number | null;
+  }[],
+): Promise<{ created: Model[]; skipped_existing: string[] }> => request("/models/import", { method: "POST", body: JSON.stringify({ provider_id, models }) });
 
 export type AgentDraft = {
   name: string;

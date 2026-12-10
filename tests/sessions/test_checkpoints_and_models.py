@@ -902,22 +902,20 @@ def test_switch_and_submit_compete_on_same_session_version(tmp_path: Path) -> No
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("timeout_sdk", ["openai", "anthropic", "httpx"])
+@pytest.mark.parametrize("timeout_sdk", ["provider", "httpx"])
 def test_provider_timeout_does_not_poison_session_history(tmp_path: Path, timeout_sdk: str) -> None:
-    """真实 SDK 超时连续发生后，同模型恢复仍能续聊并明确报告供应商超时。"""
-    from anthropic import APITimeoutError as AnthropicTimeoutError
-    from openai import APITimeoutError
+    """真实上游超时连续发生后，同模型恢复仍能续聊并明确报告供应商超时。"""
+    from app.services.providers.dialects import ProviderTimeoutError
 
     class ProviderTimeoutModel(SessionModel):
-        """模拟真实记录中的 OpenAI SDK 超时异常。"""
+        """模拟真实记录中的网关/传输层超时异常。"""
 
         async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
             """在图已保存用户输入后抛出供应商超时。"""
             request = httpx.Request("POST", "http://provider.test/v1/chat/completions")
             if timeout_sdk == "httpx":
                 raise httpx.ReadTimeout("timeout", request=request)
-            error = AnthropicTimeoutError if timeout_sdk == "anthropic" else APITimeoutError
-            raise error(request=request)
+            raise ProviderTimeoutError("timeout", phase="first_token")
 
     async def exercise() -> None:
         """复现成功、两次超时、再次成功的正式会话提交链路。"""
@@ -1061,7 +1059,8 @@ def test_stored_model_http_timeout_recovery_and_switch(tmp_path: Path) -> None:
                     for provider_id in (1, 2):
                         provider = await db.get(ProviderConnection, provider_id)
                         provider.base_url = f"http://127.0.0.1:{port}/v1"
-                        provider.timeout_seconds = 1
+                        provider.first_token_timeout_seconds = 1
+                        provider.stream_idle_timeout_seconds = 1
                 path, _ = await new_session(client, alice)
                 results = []
                 for key, text in [("http-one", "记住项目叫星河"), ("http-timeout", "获取时间"), ("http-recover", "项目叫什么？")]:

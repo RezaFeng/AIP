@@ -22,7 +22,7 @@ from app.models.run import AgentRunMessage
 from app.models.session import AgentSession
 from app.services.harness.engine import execute_text_run
 from app.services.harness.graph import RuntimeRunConfig
-from app.services.providers.model_adapter import build_chat_model
+from app.services.providers.gateway import build_chat_model
 from app.services.runs.lifecycle import create_run
 
 
