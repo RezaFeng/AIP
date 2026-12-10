@@ -1,3 +1,7 @@
+import bcrypt
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
+
 from app.services.agents.service import register_agent_plugins
 from app.services.artifacts.store import register_artifact_plugins
 from app.services.mcp.tool_source import register_mcp_tool_source
@@ -7,6 +11,25 @@ from app.services.sessions.service import register_session_plugins
 from app.services.skills.tool_source import register_skill_tool_sources
 from app.services.tools.approval import register_tool_approval_interrupt_handler
 from app.services.tools.assembly import register_builtin_tool_sources
+
+
+@event.listens_for(Engine, "connect")
+def _fast_sqlite_for_tests(dbapi_connection, _connection_record) -> None:
+    if "sqlite" in type(dbapi_connection).__module__:
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA synchronous=OFF")
+        cursor.execute("PRAGMA temp_store=MEMORY")
+        cursor.close()
+
+
+_ORIG_BCRYPT_GENSALT = bcrypt.gensalt
+
+
+def _fast_bcrypt_gensalt(rounds: int = 4, prefix: bytes = b"2b") -> bytes:
+    return _ORIG_BCRYPT_GENSALT(rounds=rounds, prefix=prefix)
+
+
+bcrypt.gensalt = _fast_bcrypt_gensalt
 
 register_builtin_tool_sources()
 register_agent_plugins()

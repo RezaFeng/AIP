@@ -22,7 +22,7 @@ from app.models.artifact import Artifact
 from app.models.auth import Admin
 from app.models.base import CustomBaseModel
 from app.models.session import AgentSession
-from app.services.artifacts.store import MAX_FILES
+from app.services.artifacts.codecs import MAX_FILES
 from app.services.harness.context import DEFAULT_COMPACTION_INPUT_BUDGET, mask_old_tool_observations, prepare_step_context
 from app.services.harness.graph import RuntimeRunConfig
 from app.services.harness.prompts import build_system_prompt

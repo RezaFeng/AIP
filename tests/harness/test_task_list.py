@@ -233,8 +233,6 @@ def test_task_list_tool_returns_markdown_artifact_and_enforces_limits(tmp_path: 
 
                 text_only_model = ModelCatalog(
                     id=99,
-                    provider_id=1,
-                    external_id="text-only",
                     display_name="纯文本模型",
                     capabilities=["text"],
                     verified_capabilities=["text"],

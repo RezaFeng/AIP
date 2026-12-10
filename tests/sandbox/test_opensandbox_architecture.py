@@ -18,6 +18,7 @@ from app.core.enums.tool import BuiltinCapability, SandboxLeaseState
 from app.core.settings import AppSettings, ArtifactStorageSettings, CodeSandboxSettings, ScriptSandboxSettings
 from app.models.agent import AgentConfig
 from app.models.artifact import Artifact
+from app.services.artifacts.blob import SANDBOX_BLOB_NAMESPACE, storage_path
 from app.models.auth import Admin
 from app.models.base import CustomBaseModel, shanghai_now
 from app.models.session import AgentSession
@@ -336,7 +337,7 @@ def test_conversation_sandbox_cross_turn_reuse_bash_and_hibernation_restore(tmp_
                 assert lease.state == SandboxLeaseState.HIBERNATED
                 assert lease.sandbox_id is None
                 assert lease.snapshot_storage_key is not None
-                assert (art_dir / lease.snapshot_storage_key).is_file()
+                assert storage_path(art_dir, lease.snapshot_storage_key, namespace=SANDBOX_BLOB_NAMESPACE).is_file()
 
             run3 = await _new_claimed_run(sessions, "s-conv", "turn 3 after hibernation")
             ctx3 = ToolContext(sessions, run3.id, 1, run3.lease_token, settings=settings, sandbox_manager=manager)

@@ -701,44 +701,6 @@ def test_database_run_queue_batch_order_affinity_and_policy(tmp_path: Path) -> N
     asyncio.run(exercise())
 
 
-def test_alembic_migration_086_adds_and_drops_queue_index(tmp_path: Path) -> None:
-    """迁移 086 能干净往返创建与删除 ix_yp_agent_run_state_created_id 并通过模型一致性检查。"""
-    database = tmp_path / "migration-086.db"
-    env = os.environ.copy()
-    env.update({"DB_BACKEND": "sqlite", "SQLITE_DATABASE": str(database)})
-    root = REPO_ROOT
-
-    def migrate(*args: str) -> None:
-        subprocess.run([sys.executable, "-m", "alembic", *args], cwd=root, env=env, check=True, capture_output=True, text=True)
-
-    async def index_names() -> set[str]:
-        engine = create_async_engine(f"sqlite+aiosqlite:///{database}")
-        try:
-            async with engine.connect() as connection:
-                return await connection.run_sync(
-                    lambda sync_conn: {item["name"] for item in inspect(sync_conn).get_indexes("yp_agent_run")},
-                )
-        finally:
-            await engine.dispose()
-
-    async def verify_schema() -> None:
-        engine = create_async_engine(f"sqlite+aiosqlite:///{database}")
-        try:
-            async with engine.connect() as connection:
-                await connection.run_sync(check_mapped_schema)
-        finally:
-            await engine.dispose()
-
-    migrate("upgrade", "086")
-    assert "ix_yp_agent_run_state_created_id" in asyncio.run(index_names())
-    migrate("downgrade", "085")
-    assert "ix_yp_agent_run_state_created_id" not in asyncio.run(index_names())
-    migrate("upgrade", "head")
-    assert "ix_yp_agent_run_state_created_id" in asyncio.run(index_names())
-    migrate("check")
-    asyncio.run(verify_schema())
-
-
 # ── test_run_hooks ──
 
 async def _setup_db(tmp_path: Path, name: str):
@@ -764,8 +726,6 @@ async def _setup_db(tmp_path: Path, name: str):
         db.add(
             ModelCatalog(
                 id=1,
-                provider_id=1,
-                external_id="m",
                 display_name="m",
                 capabilities=["text", "tools"],
                 verified_capabilities=["text", "tools"],

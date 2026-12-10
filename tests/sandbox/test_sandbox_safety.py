@@ -318,9 +318,7 @@ def test_legacy_verified_version_requires_new_version_instead_of_rewriting_histo
 
 @pytest.mark.parametrize("language", [ScriptLanguage.PYTHON, ScriptLanguage.BASH])
 def test_legacy_tool_prepares_new_version_without_rewriting_old_image(tmp_path: Path, language: ScriptLanguage) -> None:
-    from app.api.v1.tools import retry_tool_environment
-    from app.models.auth import Admin
-    from app.schemas.tool import ToolEnvironmentRetryIn
+    from app.services.tools.user_tools import retry_user_tool_environment
 
     async def exercise() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'legacy-rebase.db'}")
@@ -357,7 +355,7 @@ def test_legacy_tool_prepares_new_version_without_rewriting_old_image(tmp_path: 
                 )
                 db.add(version)
                 await db.commit()
-                await retry_tool_environment(tool.id, ToolEnvironmentRetryIn(expected_version=1), Admin(id=1), db)
+                await retry_user_tool_environment(db, tool.id, expected_version=1, actor_id=1)
                 await db.refresh(tool)
                 await db.refresh(version)
                 current = await db.scalar(select(UserToolVersion).where(UserToolVersion.tool_id == tool.id, UserToolVersion.version == 2))

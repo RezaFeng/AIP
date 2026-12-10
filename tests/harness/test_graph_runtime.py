@@ -604,7 +604,7 @@ def test_unified_skill_tool_source_exposes_load_skill_without_read_file(tmp_path
                 db.add(RunSkill(run_id=claimed.id, skill_id=mounted_skill.id, skill_version=1))
             async with sessions() as db:
                 active_run = await db.get(AgentRun, claimed.id)
-                model = ModelCatalog(id=1, provider_id=1, external_id="m1", display_name="m1", verified_capabilities=["text", "tools"], creator_id=1)
+                model = ModelCatalog(id=1, display_name="m1", verified_capabilities=["text", "tools"], creator_id=1)
                 source = SkillToolSource()
                 ctx = ToolSourceContext(
                     sessions=sessions,

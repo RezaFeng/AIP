@@ -468,7 +468,7 @@ def test_e2e_harness_run_with_mounted_skill_glob_grep_read_edit_and_publish(tmp_
     from app.models.artifact import Artifact
     from app.models.auth import Admin
     from app.models.base import CustomBaseModel
-    from app.models.provider import ModelCatalog, ProviderConnection
+    from app.models.provider import ModelCatalog, ModelEndpoint, ProviderConnection
     from app.models.session import AgentSession
     from app.models.skill import RunSkill
     from app.services.skills.package import pack_package_zip
@@ -532,8 +532,6 @@ def test_e2e_harness_run_with_mounted_skill_glob_grep_read_edit_and_publish(tmp_
                 db.add(
                     ModelCatalog(
                         id=1,
-                        provider_id=1,
-                        external_id="test-model",
                         display_name="Test Model",
                         capabilities=[ModelCapability.TEXT.value, ModelCapability.TOOLS.value],
                         verified_capabilities=[ModelCapability.TEXT.value, ModelCapability.TOOLS.value],
@@ -543,6 +541,7 @@ def test_e2e_harness_run_with_mounted_skill_glob_grep_read_edit_and_publish(tmp_
                         is_deleted=0,
                     )
                 )
+                db.add(ModelEndpoint(model_id=1, provider_id=1, external_id="test-model", priority=0))
                 db.add(AgentConfig(id=1, owner_id=1, name="writer", default_model_id=1, enabled=True, status=1, is_deleted=0))
                 db.add(AgentSession(id="s-e2e", owner_id=1, agent_id=1, thread_id="t-e2e", title="e2e"))
             async with sessions() as skill_db:
@@ -956,7 +955,7 @@ def test_read_workspace_file_multimodal_vision_and_non_vision_rejection(tmp_path
     from langchain_core.tools import ToolException
 
     from app.core.enums.model import ModelCapability
-    from app.models.provider import ModelCatalog, ProviderConnection
+    from app.models.provider import ModelCatalog, ModelEndpoint, ProviderConnection
     from app.models.session import AgentSession
     from app.services.runs.lifecycle import claim_run, create_run
     from app.services.tools.builtin.workspace import read_workspace_file_tool
@@ -988,8 +987,6 @@ def test_read_workspace_file_multimodal_vision_and_non_vision_rejection(tmp_path
                 db.add(
                     ModelCatalog(
                         id=10,
-                        provider_id=1,
-                        external_id="vision-model",
                         display_name="Vision Model",
                         capabilities=[ModelCapability.TEXT.value, ModelCapability.TOOLS.value, ModelCapability.VISION.value],
                         verified_capabilities=[ModelCapability.TEXT.value, ModelCapability.TOOLS.value, ModelCapability.VISION.value],
@@ -999,11 +996,10 @@ def test_read_workspace_file_multimodal_vision_and_non_vision_rejection(tmp_path
                         is_deleted=0,
                     )
                 )
+                db.add(ModelEndpoint(model_id=10, provider_id=1, external_id="vision-model", priority=0))
                 db.add(
                     ModelCatalog(
                         id=11,
-                        provider_id=1,
-                        external_id="text-only-model",
                         display_name="Text Model",
                         capabilities=[ModelCapability.TEXT.value, ModelCapability.TOOLS.value],
                         verified_capabilities=[ModelCapability.TEXT.value, ModelCapability.TOOLS.value],
@@ -1013,6 +1009,7 @@ def test_read_workspace_file_multimodal_vision_and_non_vision_rejection(tmp_path
                         is_deleted=0,
                     )
                 )
+                db.add(ModelEndpoint(model_id=11, provider_id=1, external_id="text-model", priority=0))
                 db.add(AgentSession(id="s-vis", owner_id=1, agent_id=1, thread_id="t-vis", title="vis"))
                 db.add(AgentSession(id="s-txt", owner_id=1, agent_id=1, thread_id="t-txt", title="txt"))
                 run_vis = await create_run(

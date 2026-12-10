@@ -17,7 +17,7 @@ from app.core.enums.run import RunModelFailureReason, RunState, RunTimeoutReason
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import Base
-from app.models.provider import ModelCatalog, ProviderConnection
+from app.models.provider import ModelCatalog, ModelEndpoint, ProviderConnection
 from app.models.run import AgentRunMessage
 from app.models.session import AgentSession
 from app.services.harness.engine import execute_text_run
@@ -170,14 +170,18 @@ def test_tool_history_summary_respects_checkpoint_boundary(tmp_path: Path, failu
                         ),
                         ModelCatalog(
                             id=1,
-                            provider_id=1,
-                            external_id="small-context",
                             display_name="Small context",
                             verified_capabilities=["text", "tools"],
                             context_window=4096,
                             creator_id=1,
                             status=1,
                             is_deleted=0,
+                        ),
+                        ModelEndpoint(
+                            model_id=1,
+                            provider_id=1,
+                            external_id="small-context",
+                            priority=0,
                         ),
                         AgentSession(id=snapshot["session_id"], owner_id=1, agent_id=1, thread_id=snapshot["thread_id"], title="采购简报"),
                     ],
@@ -276,8 +280,6 @@ def test_long_session_summarizes_without_changing_visible_messages(tmp_path: Pat
                 db.add(
                     ModelCatalog(
                         id=1,
-                        provider_id=1,
-                        external_id="small-context",
                         display_name="Small context",
                         verified_capabilities=["text"],
                         context_window=4096,
@@ -450,8 +452,6 @@ def test_summary_failure_keeps_visible_history_and_reports_failure(tmp_path: Pat
                 db.add(
                     ModelCatalog(
                         id=1,
-                        provider_id=1,
-                        external_id="small-context",
                         display_name="Small context",
                         verified_capabilities=["text"],
                         context_window=4096,
@@ -612,8 +612,6 @@ def test_live_ollama_long_session_summary(tmp_path: Path) -> None:
                         ),
                         ModelCatalog(
                             id=1,
-                            provider_id=1,
-                            external_id="gemma4:31b-cloud",
                             display_name="Gemma4",
                             verified_capabilities=["text"],
                             context_window=2048,
@@ -712,8 +710,6 @@ def test_live_ollama_tool_history_survives_summary(tmp_path: Path) -> None:
                         ),
                         ModelCatalog(
                             id=1,
-                            provider_id=1,
-                            external_id="gemma4:31b-cloud",
                             display_name="Gemma4",
                             verified_capabilities=["text", "tools"],
                             context_window=2048,

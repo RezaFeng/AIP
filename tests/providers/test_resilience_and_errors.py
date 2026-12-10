@@ -95,7 +95,7 @@ def test_pre_first_token_failover_switches_to_healthy_replica(monkeypatch: pytes
         provider = ProviderConnection(
             id=31, name="p", name_key="p", kind=ProviderKind.VLLM, base_url="http://10.0.0.1/v1", auth_type="none", status=1, is_deleted=0
         )
-        model = ModelCatalog(id=301, provider_id=31, external_id="Qwen3-32B", display_name="Qwen3", status=1, is_deleted=0)
+        model = ModelCatalog(id=301, display_name="Qwen3", status=1, is_deleted=0)
         endpoints = [
             _ep(10, "http://10.0.0.1/v1", priority=0),
             _ep(20, "http://10.0.0.2/v1", priority=1),
@@ -135,7 +135,7 @@ def test_no_failover_after_first_stream_chunk_emitted(monkeypatch: pytest.Monkey
         provider = ProviderConnection(
             id=32, name="p2", name_key="p2", kind=ProviderKind.VLLM, base_url="http://10.0.0.1/v1", auth_type="none", status=1, is_deleted=0
         )
-        model = ModelCatalog(id=302, provider_id=32, external_id="Qwen3-32B", display_name="Qwen3", status=1, is_deleted=0)
+        model = ModelCatalog(id=302, display_name="Qwen3", status=1, is_deleted=0)
         chat = build_chat_model(
             model,
             provider,

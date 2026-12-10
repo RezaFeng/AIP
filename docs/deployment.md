@@ -285,7 +285,7 @@ python3 -m ypoint_cli compose -- exec -T db pg_dump -U y_point -d y_point -Fc > 
 
 ## 验证入口与部署边界
 
-自动化验证入口：`uv run pytest -q tests/ops/ tests/worker/ tests/sandbox/test_opensandbox_architecture.py tests/tools/test_user_tools.py tests/mcp/test_governance.py tests/harness/test_graph_runtime.py tests/runs/test_context_and_limits.py tests/db/test_db_schema.py`。已启动部署可运行 `python3 -m ypoint_cli verify-deployment --sandbox`；无活跃任务的隔离环境可加 `--restart` 验证重建。独立真实 HTTP/HTTPS 代理验证：`YPOINT_TEST_DEPLOYMENT_PROXY=1 uv run pytest -q tests/ops/test_runtime_smoke.py -k deployment_proxy`。
+自动化验证入口：`uv run pytest -q tests/ops/ tests/worker/ tests/sandbox/test_opensandbox_architecture.py tests/tools/test_user_tools.py tests/mcp/test_connections.py tests/harness/test_graph_runtime.py tests/runs/test_runs_and_streaming_v2.py tests/db/test_db_schema.py`。已启动部署可运行 `python3 -m ypoint_cli verify-deployment --sandbox`；无活跃任务的隔离环境可加 `--restart` 验证重建。
 
 部署检查按 localhost 和部署目录中的证书访问服务；`--sandbox` 会验证独立沙箱控制面与执行路径，`--restart` 会重建 API。目标环境仍需分别验证 TLS/DNS、防火墙、CPU 架构、镜像来源、实际模型与外部写服务、备份恢复、容量及监控告警；通用环境与结果记录约定见[测试指南](testing.md)。
 

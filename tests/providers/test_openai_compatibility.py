@@ -179,8 +179,6 @@ def test_gateway_chat_model_streams_inline_think_and_cleans_history(monkeypatch:
         )
         model = ModelCatalog(
             id=101,
-            provider_id=11,
-            external_id="Qwen3-32B",
             display_name="Qwen3 32B",
             model_family=ModelFamily.QWEN,
             status=1,
@@ -256,7 +254,7 @@ def test_gateway_chat_model_raises_context_overflow_on_vllm_400(monkeypatch: pyt
             status=1,
             is_deleted=0,
         )
-        model = ModelCatalog(id=102, provider_id=12, external_id="Qwen3-32B", display_name="Qwen3", status=1, is_deleted=0)
+        model = ModelCatalog(id=102, display_name="Qwen3", status=1, is_deleted=0)
         chat = build_chat_model(model, provider, endpoints=[resolve_single_endpoint(model, provider, endpoint_id=1002)])
         with pytest.raises(ProviderContextOverflowError):
             await chat.ainvoke([HumanMessage(content="too long")])

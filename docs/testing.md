@@ -37,20 +37,15 @@ uv run yp deploy --help
 uv run pytest -q tests/ops/ tests/sandbox/test_sandbox_safety.py
 ```
 
-前端架构、类型与生产构建：
+前端架构、类型、OpenAPI 契约生成与生产构建：
 
 ```bash
 npm --prefix web ci
+npm --prefix web run gen:api
 npm --prefix web run check:arch
 npm --prefix web run typecheck
 npm --prefix web run build
 ```
-
-`web/package.json` 中的 `verify:*` 是按功能划分的浏览器脚本，需要可访问的前端地址与本机 Chrome/Playwright 环境。按脚本说明设置 `WEB_BASE_URL`，只运行与变更相关的项目。多数页面验证使用拦截 API，不代表真实模型或后端全流程联调通过。
-
-沙箱镜像管理页面可运行 `WEB_BASE_URL=http://127.0.0.1:5173 npm --prefix web run verify:sandbox-images`，覆盖桌面/手机下 Python 与 Bash 的镜像展示和新版本准备；接口由浏览器拦截，不执行真实脚本。
-
-工作台变更可按范围选择 `verify:navigation`、`verify:appearance`、`verify:agents`、`verify:overview` 或 `verify:run-trace`。Workflow 的发布与幂等串行派发由下表的后端测试验证。
 
 数据库方言、真实模型、Docker 或对象存储相关测试需要对应依赖或显式启用；跳过项应与通过项分别记录。优先使用临时数据库和文件目录，不直接用个人业务数据执行破坏性场景。
 
@@ -74,7 +69,7 @@ npm --prefix web run build
 | Skill 不可变包、标准兼容与动态加载 | `tests/skills/` |
 | Tool 源、脚本执行、审批鉴权与内置会话文件 | `tests/tools/` |
 | Worker 监控、日志与重启补偿 | `tests/worker/` |
-| 统一对话与多 Agent 委派 | `tests/sessions/`（委派与多路复用流见 `tests/sessions/test_delegation.py`） |
+| 统一对话与多 Agent 委派 | `tests/sessions/`、`tests/e2e/test_harness_and_sessions.py` |
 | 数据库迁移与表结构 | `tests/db/` |
 | CLI、部署与基础运行冒烟 | `tests/ops/`、`tests/e2e/` |
 

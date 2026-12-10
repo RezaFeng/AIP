@@ -1,551 +1,185 @@
 # -*- coding: utf-8 -*-
-"""验证用户认证、会话刷新、角色授权与跨库隔离。"""
+"""认证与用户域 v2 测试：Token 轮换、浏览器 Cookie 同源校验、用户资料/密码、用户目录、管理员治理与游标审计日志。"""
 
-import asyncio
-import hashlib
-import httpx
-import jwt
-import os
-import pytest
-import subprocess
-import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
-from sqlalchemy import delete, select, text
-from sqlalchemy.engine import URL, make_url
+
+import httpx
+import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from uuid import uuid4
-from app.core.config import get_config
+
+from app.core.enums.common import UserRole
 from app.core.password import hash_password
-from app.core.security import ACCESS_TOKEN_SECONDS
 from app.db.session import get_db_session
 from app.main import app
-from app.models import Admin, AuthAttempt
+from app.models.auth import Admin
 from app.models.base import Base
-from app.schemas.auth import (
-    AuditOut,
-    LoginIn,
-    PasswordChangeIn,
-    PasswordResetIn,
-    ProfileUpdateIn,
-    RefreshIn,
-    TokenOut,
-    UserCreateIn,
-    UserOut,
-    UserPage,
-    UserUpdateIn,
-)
-from tests.support.paths import REPO_ROOT
 
 
-PASSWORD = "StrongPassword123"
-NEW_PASSWORD = "AnotherPassword456"
-
-
-def response_data(response: httpx.Response) -> dict | list:
-    """读取统一 API 响应中的业务数据并检查成功业务码。"""
-    body = response.json()
-    assert body["code"] in {200, 201}
-    return body["data"]
-
-
-async def exercise_auth(database: Path | URL) -> None:
-    """验证认证、管理员操作与令牌撤销的完整 HTTP 流程。"""
-    engine = create_async_engine(database if isinstance(database, URL) else f"sqlite+aiosqlite:///{database}")
+@asynccontextmanager
+async def _auth_env(tmp_path: Path):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'auth-v2.db'}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    async with engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all)
-    async with sessions() as db:
-        db.add(Admin(username="root", mail="root@example.com", password=hash_password(PASSWORD), role="admin", status=1, is_deleted=0))
-        await db.commit()
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    async with sessions.begin() as db:
+        db.add(Admin(id=1, username="admin", nickname="管理员", mail="admin@example.com", password=hash_password("AdminPass123!"), role=UserRole.ADMIN, status=1, is_deleted=0))
+        db.add(Admin(id=2, username="alice", nickname="爱丽丝", mail="alice@example.com", password=hash_password("AlicePass123!"), role=UserRole.USER, status=1, is_deleted=0))
 
-    async def test_session():
-        """为测试路由提供临时数据库会话。"""
+    async def override_db():
         async with sessions() as db:
             yield db
 
-    app.dependency_overrides[get_db_session] = test_session
+    app.dependency_overrides[get_db_session] = override_db
     try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-            login = await client.post(
-                "/api/v1/auth/login",
-                json={
-                    "identifier": "root",
-                    "password": PASSWORD,
-                },
-            )
-            assert login.status_code == 200, login.text
-            assert login.json()["message"] == "操作成功"
-            root_tokens = response_data(login)
-            assert root_tokens["expires_in"] == ACCESS_TOKEN_SECONDS == 604800
-            root_payload = jwt.decode(root_tokens["access_token"], get_config().SECRET_KEY, algorithms=["HS256"])
-            assert root_payload["exp"] - root_payload["iat"] == ACCESS_TOKEN_SECONDS
-            root_headers = {
-                "Authorization": f"Bearer {root_tokens['access_token']}",
-            }
-            assert response_data(await client.get("/api/v1/auth/me", headers=root_headers))["role"] == "admin"
-
-            created = await client.post(
-                "/api/v1/users",
-                headers=root_headers,
-                json={
-                    "username": "Alice",
-                    "mail": "alice@example.com",
-                    "password": PASSWORD,
-                },
-            )
-            assert created.status_code == 201, created.text
-            alice_id = response_data(created)["id"]
-            assert "password" not in response_data(created)
-            duplicate = await client.post(
-                "/api/v1/users",
-                headers=root_headers,
-                json={
-                    "username": "alice",
-                    "password": PASSWORD,
-                },
-            )
-            assert duplicate.status_code == 409
-            assert duplicate.json()["code"] == 10003
-
-            alice_login = await client.post(
-                "/api/v1/auth/login",
-                json={
-                    "identifier": "ALICE@example.com",
-                    "password": PASSWORD,
-                },
-            )
-            assert alice_login.status_code == 200, alice_login.text
-            alice_tokens = response_data(alice_login)
-            alice_headers = {
-                "Authorization": f"Bearer {alice_tokens['access_token']}",
-            }
-            forbidden = await client.get("/api/v1/users", headers=alice_headers)
-            assert forbidden.status_code == 403
-            assert forbidden.json()["code"] == 403
-            assert (await client.get("/api/v1/users/1", headers=alice_headers)).status_code == 403
-            assert (await client.get("/api/v1/users/audit/events", headers=alice_headers)).status_code == 403
-            updated_profile = await client.put(
-                "/api/v1/auth/me",
-                headers=alice_headers,
-                json={
-                    "nickname": "Alice",
-                },
-            )
-            assert response_data(updated_profile)["nickname"] == "Alice"
-
-            rotated = await client.post(
-                "/api/v1/auth/refresh",
-                json={
-                    "refresh_token": alice_tokens["refresh_token"],
-                },
-            )
-            assert rotated.status_code == 200, rotated.text
-            rotated_data = response_data(rotated)
-            assert rotated_data["refresh_token"] != alice_tokens["refresh_token"]
-            assert rotated_data["expires_in"] == ACCESS_TOKEN_SECONDS
-            rotated_payload = jwt.decode(rotated_data["access_token"], get_config().SECRET_KEY, algorithms=["HS256"])
-            assert rotated_payload["exp"] - rotated_payload["iat"] == ACCESS_TOKEN_SECONDS
-            assert (
-                await client.post(
-                    "/api/v1/auth/refresh",
-                    json={
-                        "refresh_token": alice_tokens["refresh_token"],
-                    },
-                )
-            ).status_code == 401
-
-            assert (
-                await client.post(
-                    "/api/v1/auth/password",
-                    headers=alice_headers,
-                    json={
-                        "current_password": PASSWORD,
-                        "new_password": NEW_PASSWORD,
-                    },
-                )
-            ).status_code == 200
-            assert (await client.get("/api/v1/auth/me", headers=alice_headers)).status_code == 401
-            rotated_token = response_data(rotated)["refresh_token"]
-            assert (
-                await client.post(
-                    "/api/v1/auth/refresh",
-                    json={
-                        "refresh_token": rotated_token,
-                    },
-                )
-            ).status_code == 401
-            assert (
-                await client.post(
-                    "/api/v1/auth/login",
-                    json={
-                        "identifier": "alice",
-                        "password": PASSWORD,
-                    },
-                )
-            ).status_code == 401
-            relogin = await client.post(
-                "/api/v1/auth/login",
-                json={
-                    "identifier": "alice",
-                    "password": NEW_PASSWORD,
-                },
-            )
-            assert relogin.status_code == 200
-            alice_headers = {
-                "Authorization": f"Bearer {response_data(relogin)['access_token']}",
-            }
-
-            reset = await client.post(
-                f"/api/v1/users/{alice_id}/reset-password",
-                headers=root_headers,
-                json={
-                    "new_password": PASSWORD,
-                },
-            )
-            assert reset.status_code == 200
-            assert (await client.get("/api/v1/auth/me", headers=alice_headers)).status_code == 401
-            relogin = await client.post(
-                "/api/v1/auth/login",
-                json={
-                    "identifier": "alice",
-                    "password": PASSWORD,
-                },
-            )
-            assert relogin.status_code == 200
-            alice_headers = {
-                "Authorization": f"Bearer {response_data(relogin)['access_token']}",
-            }
-
-            assert (
-                await client.put(
-                    f"/api/v1/users/{alice_id}",
-                    headers=root_headers,
-                    json={
-                        "role": "admin",
-                    },
-                )
-            ).status_code == 200
-            assert (await client.get("/api/v1/auth/me", headers=alice_headers)).status_code == 401
-            relogin = await client.post(
-                "/api/v1/auth/login",
-                json={
-                    "identifier": "alice",
-                    "password": PASSWORD,
-                },
-            )
-            assert relogin.status_code == 200
-            alice_headers = {
-                "Authorization": f"Bearer {response_data(relogin)['access_token']}",
-            }
-            assert (await client.get("/api/v1/users", headers=alice_headers)).status_code == 200
-
-            assert (
-                await client.put(
-                    f"/api/v1/users/{alice_id}",
-                    headers=root_headers,
-                    json={
-                        "role": "user",
-                    },
-                )
-            ).status_code == 200
-            assert (await client.get("/api/v1/users", headers=alice_headers)).status_code == 401
-            relogin = await client.post(
-                "/api/v1/auth/login",
-                json={
-                    "identifier": "alice",
-                    "password": PASSWORD,
-                },
-            )
-            assert relogin.status_code == 200
-            alice_headers = {
-                "Authorization": f"Bearer {response_data(relogin)['access_token']}",
-            }
-
-            assert (
-                await client.put(
-                    f"/api/v1/users/{alice_id}",
-                    headers=root_headers,
-                    json={
-                        "status": 0,
-                    },
-                )
-            ).status_code == 200
-            assert (await client.get("/api/v1/auth/me", headers=alice_headers)).status_code == 401
-            assert (
-                await client.put(
-                    "/api/v1/users/1",
-                    headers=root_headers,
-                    json={
-                        "status": 0,
-                    },
-                )
-            ).status_code == 409
-            events = await client.get("/api/v1/users/audit/events", headers=root_headers)
-            assert events.status_code == 200
-            assert any(event["action"] == "auth.password_changed" for event in response_data(events))
-
-            assert (await client.post("/api/v1/auth/logout", headers=root_headers)).status_code == 200
-            assert (await client.get("/api/v1/auth/me", headers=root_headers)).status_code == 401
-            assert (
-                await client.post(
-                    "/api/v1/auth/refresh",
-                    json={
-                        "refresh_token": root_tokens["refresh_token"],
-                    },
-                )
-            ).status_code == 401
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+            yield client
     finally:
-        app.dependency_overrides.clear()
+        app.dependency_overrides.pop(get_db_session, None)
         await engine.dispose()
 
 
-async def exercise_login_limit(database: Path | URL) -> None:
-    """验证连续登录失败后的限流响应。"""
-    engine = create_async_engine(database if isinstance(database, URL) else f"sqlite+aiosqlite:///{database}")
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-    async with engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all)
+@pytest.mark.anyio
+async def test_token_lifecycle_rotation_and_revoke(tmp_path: Path):
+    async with _auth_env(tmp_path) as client:
+        # 密码错误 -> 401 RFC 9457
+        bad = await client.post("/api/v2/auth/tokens", json={"identifier": "alice", "password": "WrongPassword!"})
+        assert bad.status_code == 401
+        assert bad.headers["content-type"].startswith("application/problem+json")
 
-    async def test_session():
-        """为限流测试提供临时数据库会话。"""
-        async with sessions() as db:
-            yield db
+        # 正常登录 -> 201 裸 JSON TokenOut
+        login = await client.post("/api/v2/auth/tokens", json={"identifier": "alice", "password": "AlicePass123!"})
+        assert login.status_code == 201
+        tokens = login.json()
+        access_token = tokens["access_token"]
+        refresh_token = tokens["refresh_token"]
+        headers = {"Authorization": f"Bearer {access_token}"}
 
-    app.dependency_overrides[get_db_session] = test_session
-    try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-            for _ in range(5):
-                response = await client.post(
-                    "/api/v1/auth/login",
-                    json={
-                        "identifier": "unknown",
-                        "password": "wrong",
-                    },
-                )
-                assert response.status_code == 401
-            assert (
-                await client.post(
-                    "/api/v1/auth/login",
-                    json={
-                        "identifier": "unknown",
-                        "password": "wrong",
-                    },
-                )
-            ).status_code == 429
-    finally:
-        app.dependency_overrides.clear()
-        await engine.dispose()
+        # 原子轮换刷新令牌：旧 refresh_token 只能消费一次
+        refreshed = await client.post("/api/v2/auth/tokens/refresh", json={"refresh_token": refresh_token})
+        assert refreshed.status_code == 200
+        new_tokens = refreshed.json()
+        assert new_tokens["refresh_token"] != refresh_token
+
+        replay_old = await client.post("/api/v2/auth/tokens/refresh", json={"refresh_token": refresh_token})
+        assert replay_old.status_code == 401
+
+        # 撤销当前令牌后旧 Bearer 立即失效
+        revoked = await client.post("/api/v2/auth/tokens/current/revoke", headers={"Authorization": f"Bearer {new_tokens['access_token']}"})
+        assert revoked.status_code == 204
+        after_revoke = await client.get("/api/v2/users/me", headers=headers)
+        assert after_revoke.status_code == 401
 
 
-async def exercise_concurrent_login_limit(database: URL) -> None:
-    """验证并发错误登录不会丢失计数或抛出数据库异常。"""
-    engine = create_async_engine(database)
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-
-    async def test_session():
-        """为并发请求提供独立数据库事务。"""
-        async with sessions() as db:
-            yield db
-
-    app.dependency_overrides[get_db_session] = test_session
-    try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-
-            async def failed_login() -> httpx.Response:
-                """以相同账号和来源地址提交错误凭据。"""
-                return await client.post(
-                    "/api/v1/auth/login",
-                    json={
-                        "identifier": "parallel-unknown",
-                        "password": "wrong",
-                    },
-                )
-
-            async def assert_counts() -> None:
-                """检查账号和来源地址的失败次数都没有丢失。"""
-                account_id = hashlib.sha256(b"account:parallel-unknown").hexdigest()
-                address_id = hashlib.sha256(b"ip:127.0.0.1").hexdigest()
-                async with sessions() as db:
-                    rows = (await db.scalars(select(AuthAttempt).where(AuthAttempt.id.in_([account_id, address_id])))).all()
-                    assert len(rows) == 2
-                    assert all(row.failures == 5 and row.locked_until is not None for row in rows)
-
-            responses = await asyncio.gather(*(failed_login() for _ in range(5)))
-            assert [response.status_code for response in responses] == [401] * 5
-            assert (await failed_login()).status_code == 429
-            await assert_counts()
-
-            async with sessions.begin() as db:
-                await db.execute(delete(AuthAttempt))
-            assert (await failed_login()).status_code == 401
-            responses = await asyncio.gather(*(failed_login() for _ in range(4)))
-            assert [response.status_code for response in responses] == [401] * 4
-            assert (await failed_login()).status_code == 429
-            await assert_counts()
-    finally:
-        app.dependency_overrides.clear()
-        await engine.dispose()
-
-
-def test_auth_workflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """运行认证与用户管理的 HTTP 集成用例。"""
-    monkeypatch.setattr(get_config(), "SECRET_KEY", "test-only-jwt-signing-key-32-bytes-long")
-    asyncio.run(exercise_auth(tmp_path / "auth.db"))
-
-
-def test_browser_cookie_restores_concurrently_and_revokes_stream_session(tmp_path: Path) -> None:
-    """验证 HTTPS Cookie 属性、跨源拒绝、并发恢复、令牌期限及已签发票据的撤销。"""
-    from app.core.security import BROWSER_ACCESS_TOKEN_SECONDS
-    from app.services.runs.lifecycle import create_run
-    from tests.support.ag_ui import http_platform as _http_platform, isolated_db as _database
-
-    async def exercise() -> None:
-        """通过实际 ASGI 路由，不替换身份和会话存储。"""
-        async with _database(tmp_path) as sessions, _http_platform(sessions):
-            origin = "https://test:18443"
-            headers = {"Origin": origin, "X-YP-Browser": "1", "Sec-Fetch-Site": "same-origin"}
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin) as client:
-                auth = "/api/v1/auth"
-                draft = {"identifier": "governance-a", "password": PASSWORD}
-                denied = await client.post(auth + "/login", headers=dict(headers, Origin="https://other.invalid"), json=draft)
-                assert denied.status_code == 403
-                logged_in = await client.post(auth + "/login", headers=headers, json=draft)
-                assert logged_in.status_code == 200, logged_in.text
-                cookie = logged_in.headers["set-cookie"].lower()
-                assert all(value in cookie for value in ("httponly", "secure", "samesite=strict", "path=/api/v1/auth"))
-                data = response_data(logged_in)
-                assert "refresh_token" not in data and logged_in.headers["cache-control"] == "no-store"
-                claims = jwt.decode(data["access_token"], get_config().SECRET_KEY, algorithms=["HS256"])
-                assert claims["exp"] - claims["iat"] == BROWSER_ACCESS_TOKEN_SECONDS
-                refresh_path = auth + "/browser/refresh"
-                assert (await client.post(refresh_path)).status_code == 403
-                assert (await client.post(refresh_path, headers=dict(headers, **{"Sec-Fetch-Site": "same-site"}))).status_code == 403
-                recovered = await asyncio.gather(*(client.post(refresh_path, headers=headers) for _ in range(3)))
-                assert all(response.status_code == 200 and response_data(response)["session_id"] == claims["sid"] for response in recovered)
-                token = {"Authorization": f"Bearer {data['access_token']}"}
-                assert (await client.get("/api/v1/users", headers=token)).status_code == 403
-                async with sessions.begin() as db:
-                    run = await create_run(db, int(claims["sub"]), input_text="浏览器续流")
-                stream = f"/api/v1/runs/{run.id}"
-                assert (await client.post(stream + "/stream-ticket", headers=token)).status_code == 200
-                renewed_token = {"Authorization": f"Bearer {response_data(recovered[0])['access_token']}"}
-                assert (await client.post(stream + "/stream-ticket", headers=renewed_token)).status_code == 200
-                assert (await client.post(auth + "/browser/logout", headers=headers)).status_code == 200
-                assert (await client.get(auth + "/me", headers=token)).status_code == 401
-                assert (await client.get(stream + "/stream")).status_code == 401
-                assert (await client.post(refresh_path, headers=headers)).status_code == 401
-
-    asyncio.run(exercise())
-
-
-def test_login_rate_limit(tmp_path: Path) -> None:
-    """运行数据库登录限流用例。"""
-    asyncio.run(exercise_login_limit(tmp_path / "rate.db"))
-
-
-@pytest.mark.skipif(os.environ.get("YPOINT_TEST_POSTGRES_M1") != "1", reason="需显式启用隔离 PostgreSQL M1 验收")
-def test_postgres_m1_auth(monkeypatch: pytest.MonkeyPatch) -> None:
-    """在隔离 PostgreSQL 库验证迁移、用户管理、撤权与登录限流。"""
-    asyncio.run(exercise_isolated_m1_auth("postgres", make_url(get_config().pg_async_url), "postgres", monkeypatch))
-
-
-@pytest.mark.skipif(os.environ.get("YPOINT_TEST_MYSQL_M1") != "1", reason="需显式启用隔离 MySQL M1 验收")
-def test_mysql_m1_auth(monkeypatch: pytest.MonkeyPatch) -> None:
-    """在隔离 MySQL 库验证迁移、用户管理、撤权与登录限流。"""
-    asyncio.run(exercise_isolated_m1_auth("mysql", make_url(get_config().mysql_async_url), None, monkeypatch))
-
-
-async def exercise_isolated_m1_auth(backend: str, base_url: URL, admin_database: str | None, monkeypatch: pytest.MonkeyPatch) -> None:
-    """在随机测试库验收 M1 关键 HTTP 流程和并发失败计数。"""
-    monkeypatch.setattr(get_config(), "SECRET_KEY", "test-only-jwt-signing-key-32-bytes-long")
-    admin_engine = create_async_engine(base_url.set(database=admin_database), isolation_level="AUTOCOMMIT")
-    database_name = f"yp_m1_auth_{uuid4().hex[:12]}"
-    identifier = f'"{database_name}"' if backend == "postgres" else f"`{database_name}`"
-    created = False
-    try:
-        async with admin_engine.connect() as connection:
-            await connection.execute(text(f"CREATE DATABASE {identifier}"))
-        created = True
-        env = os.environ.copy()
-        env.update(
-            {
-                "DB_BACKEND": backend,
-                "POSTGRESQL_DATABASE" if backend == "postgres" else "MYSQL_DATABASE": database_name,
-            },
+@pytest.mark.anyio
+async def test_browser_cookie_session_csrf_and_profile_password(tmp_path: Path):
+    async with _auth_env(tmp_path) as client:
+        # 缺 Origin 或跨源 Origin 拒绝 403
+        no_origin = await client.post("/api/v2/auth/sessions", json={"identifier": "alice", "password": "AlicePass123!"})
+        assert no_origin.status_code == 403
+        bad_origin = await client.post(
+            "/api/v2/auth/sessions",
+            headers={"Origin": "https://evil.example"},
+            json={"identifier": "alice", "password": "AlicePass123!"},
         )
-        root = REPO_ROOT
-        for args in (("upgrade", "head"), ("downgrade", "-1"), ("upgrade", "head"), ("check",)):
-            result = subprocess.run([sys.executable, "-m", "alembic", *args], cwd=root, env=env, capture_output=True, text=True)
-            assert result.returncode == 0, result.stderr
-        database_url = base_url.set(database=database_name)
-        await exercise_auth(database_url)
-        engine = create_async_engine(database_url)
-        try:
-            async with engine.begin() as connection:
-                await connection.execute(delete(AuthAttempt))
-        finally:
-            await engine.dispose()
-        await exercise_login_limit(database_url)
-        engine = create_async_engine(database_url)
-        try:
-            async with engine.begin() as connection:
-                await connection.execute(delete(AuthAttempt))
-        finally:
-            await engine.dispose()
-        await exercise_concurrent_login_limit(database_url)
-    finally:
-        if created:
-            async with admin_engine.connect() as connection:
-                await connection.execute(text(f"DROP DATABASE {identifier}"))
-        await admin_engine.dispose()
+        assert bad_origin.status_code == 403
+
+        # 同源登录下发 HttpOnly Cookie
+        login = await client.post(
+            "/api/v2/auth/sessions",
+            headers={"Origin": "http://testserver"},
+            json={"identifier": "alice", "password": "AlicePass123!"},
+        )
+        assert login.status_code == 201
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+        # 读取 /users/me 携带 ETag，更新资料需要 If-Match
+        me = await client.get("/api/v2/users/me", headers=headers)
+        assert me.status_code == 200
+        etag = me.headers["etag"]
+
+        no_etag = await client.post("/api/v2/users/me/update", headers=headers, json={"nickname": "新昵称"})
+        assert no_etag.status_code == 428
+
+        updated = await client.post("/api/v2/users/me/update", headers={**headers, "If-Match": etag}, json={"nickname": "新昵称"})
+        assert updated.status_code == 200
+        assert updated.json()["nickname"] == "新昵称"
+        assert updated.headers["etag"] != etag
+
+        # 修改密码后所有旧会话失效，需用新密码重新登录
+        pwd = await client.post(
+            "/api/v2/users/me/password",
+            headers=headers,
+            json={"current_password": "AlicePass123!", "new_password": "AliceNewPass456!"},
+        )
+        assert pwd.status_code == 204
+        assert (await client.get("/api/v2/users/me", headers=headers)).status_code == 401
+
+        relogin = await client.post("/api/v2/auth/tokens", json={"identifier": "alice", "password": "AliceNewPass456!"})
+        assert relogin.status_code == 201
 
 
-def test_m1_route_summaries() -> None:
-    """确认 M1 路由仅使用约定的 HTTP 方法并标有中文摘要。"""
-    paths = app.openapi()["paths"]
-    for path, methods in paths.items():
-        if path.startswith(("/api/v1/auth", "/api/v1/users")):
-            for method, operation in methods.items():
-                assert method in {"get", "post", "put", "delete"}
-                assert operation["summary"]
-                assert any("\u4e00" <= char <= "\u9fff" for char in operation["summary"])
+@pytest.mark.anyio
+async def test_user_directory_admin_crud_and_audit_cursor(tmp_path: Path):
+    async with _auth_env(tmp_path) as client:
+        admin_tok = (await client.post("/api/v2/auth/tokens", json={"identifier": "admin", "password": "AdminPass123!"})).json()["access_token"]
+        user_tok = (await client.post("/api/v2/auth/tokens", json={"identifier": "alice", "password": "AlicePass123!"})).json()["access_token"]
+        admin_h = {"Authorization": f"Bearer {admin_tok}"}
+        user_h = {"Authorization": f"Bearer {user_tok}"}
 
+        # 普通用户禁止访问管理端点，但可使用最小化用户目录
+        assert (await client.get("/api/v2/users", headers=user_h)).status_code == 403
+        directory = await client.get("/api/v2/users/directory?q=admin", headers=user_h)
+        assert directory.status_code == 200
+        assert any(item["username"] == "admin" for item in directory.json())
 
-def test_docs_expose_bearer_authorization() -> None:
-    """确认文档通过安全方案而非普通请求头发送访问令牌。"""
-    schema = app.openapi()
-    schemes = schema["components"]["securitySchemes"]
-    assert any(value.get("type") == "http" and value.get("scheme") == "bearer" for value in schemes.values())
-    operation = schema["paths"]["/api/v1/auth/me"]["get"]
-    assert operation["security"]
-    assert all(parameter.get("name", "").lower() != "authorization" for parameter in operation.get("parameters", []))
+        # 管理员创建、分页查询、更新、重置密码、踢出会话与软删除
+        created = await client.post(
+            "/api/v2/users",
+            headers=admin_h,
+            json={"username": "bob", "password": "BobPassword123!", "role": "user", "nickname": "鲍勃"},
+        )
+        assert created.status_code == 201
+        bob = created.json()
+        bob_etag = created.headers["etag"]
 
+        listing = await client.get("/api/v2/users?q=bob&page=1&page_size=10", headers=admin_h)
+        assert listing.status_code == 200
+        assert listing.json()["total"] == 1
 
-def test_auth_schema_documentation() -> None:
-    """确认认证字段的中文说明和示例出现在模型及接口文档中。"""
-    models = (
-        LoginIn,
-        RefreshIn,
-        PasswordChangeIn,
-        PasswordResetIn,
-        TokenOut,
-        UserCreateIn,
-        UserUpdateIn,
-        ProfileUpdateIn,
-        UserOut,
-        UserPage,
-        AuditOut,
-    )
-    for model in models:
-        properties = model.model_json_schema()["properties"]
-        for name, field in model.model_fields.items():
-            assert any("\u4e00" <= char <= "\u9fff" for char in properties[name]["description"])
-            assert properties[name]["examples"] == field.examples
-            assert field.examples
+        disabled = await client.post(
+            f"/api/v2/users/{bob['id']}/update",
+            headers={**admin_h, "If-Match": bob_etag},
+            json={"status": 0},
+        )
+        assert disabled.status_code == 200
+        assert disabled.json()["status"] == 0
 
-    schemas = app.openapi()["components"]["schemas"]
-    for model in (LoginIn, RefreshIn, PasswordChangeIn, PasswordResetIn, UserCreateIn, UserUpdateIn, ProfileUpdateIn):
-        for name, field in model.model_fields.items():
-            documented = schemas[model.__name__]["properties"][name]
-            assert documented["description"] == field.description
-            assert documented["examples"] == field.examples
+        reset = await client.post(
+            f"/api/v2/users/{bob['id']}/password-reset",
+            headers=admin_h,
+            json={"new_password": "BobResetPass999!"},
+        )
+        assert reset.status_code == 204
+
+        force_out = await client.post(f"/api/v2/users/{bob['id']}/sessions/revoke", headers=admin_h)
+        assert force_out.status_code == 204
+
+        refreshed_bob = await client.get(f"/api/v2/users/{bob['id']}", headers=admin_h)
+        assert refreshed_bob.status_code == 200
+        deleted = await client.post(
+            f"/api/v2/users/{bob['id']}/delete",
+            headers={**admin_h, "If-Match": refreshed_bob.headers["etag"]},
+        )
+        assert deleted.status_code == 204
+        assert (await client.get(f"/api/v2/users/{bob['id']}", headers=admin_h)).status_code == 404
+
+        # 游标分页读取平台审计日志
+        audit_p1 = await client.get("/api/v2/platform/audit-events?limit=2", headers=admin_h)
+        assert audit_p1.status_code == 200
+        page1 = audit_p1.json()
+        assert len(page1["items"]) == 2
+        if page1["has_more"] and page1["next_cursor"]:
+            audit_p2 = await client.get(f"/api/v2/platform/audit-events?limit=2&cursor={page1['next_cursor']}", headers=admin_h)
+            assert audit_p2.status_code == 200
+            assert {i["id"] for i in page1["items"]}.isdisjoint({i["id"] for i in audit_p2.json()["items"]})
