@@ -2,7 +2,7 @@
 
 [文档总览](README.md) · [项目首页](../README.md)
 
-Skill 接口契约与字段校验以 [app/api/v1/skills.py](../app/api/v1/skills.py) 及 [app/schemas/skill.py](../app/schemas/skill.py)（在线 OpenAPI `/docs`）为唯一真相源；运行时不可变包解析、缓存、授权、沙箱水合与工具源实现位于 [app/services/skills/](../app/services/skills/)（`package.py`、`registry.py`、`bindings.py`、`tool_source.py`）。
+Skill 接口契约与字段校验以 [app/api/v2/skills.py](../app/api/v2/skills.py) 及 [app/schemas/skill.py](../app/schemas/skill.py)（在线 OpenAPI `/docs`）为唯一真相源；运行时不可变包解析、缓存、授权、沙箱水合与工具源实现位于 [app/services/skills/](../app/services/skills/)（`package.py`、`registry.py`、`bindings.py`、`tool_source.py`）。
 
 ## 不可变标准包规范
 

@@ -113,17 +113,74 @@ def _all_app_modules() -> dict[str, Path]:
     return modules
 
 
-def test_api_v1_routers_never_cross_import() -> None:
+def test_api_v2_routers_never_cross_import() -> None:
+    assert not (APP_ROOT / "api" / "v1").exists(), "旧版 app/api/v1 目录应已彻底清理"
+    assert not (APP_ROOT / "core" / "response.py").exists(), "旧版 app/core/response.py 应已彻底清理"
     violations: list[str] = []
-    api_v1_dir = APP_ROOT / "api" / "v1"
-    for path in sorted(api_v1_dir.glob("*.py")):
+    api_v2_dir = APP_ROOT / "api" / "v2"
+    for path in sorted(api_v2_dir.glob("*.py")):
         if path.name == "__init__.py":
             continue
         rel = path.relative_to(APP_ROOT.parent)
         for lineno, module_name in _imported_modules(path):
-            if module_name == "app.api.v1" or module_name.startswith("app.api.v1."):
+            if module_name == "app.api.v2" or module_name.startswith("app.api.v2."):
                 violations.append(f"{rel}:{lineno} -> {module_name}")
     assert not violations, "接口层存在路由间横向依赖:\n" + "\n".join(violations)
+
+
+def test_api_v2_all_routers_stay_thin() -> None:
+    """所有 v2 路由必须保持薄层，不得直接依赖 SQLAlchemy 查询语句或非认证 ORM 模型。"""
+    api_v2_dir = APP_ROOT / "api" / "v2"
+    violations: list[str] = []
+    for router_path in sorted(api_v2_dir.glob("*.py")):
+        if router_path.name == "__init__.py":
+            continue
+        rel = router_path.relative_to(APP_ROOT.parent)
+        tree = ast.parse(router_path.read_text(encoding="utf-8"), filename=str(router_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    mod = alias.name
+                    if mod == "sqlalchemy" or mod.startswith("sqlalchemy."):
+                        violations.append(f"{rel}:{node.lineno} -> {mod}")
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                mod = node.module
+                if mod == "sqlalchemy.ext.asyncio":
+                    disallowed = [a.name for a in node.names if a.name not in ("AsyncSession", "async_sessionmaker")]
+                    if disallowed:
+                        violations.append(f"{rel}:{node.lineno} -> {mod}.{','.join(disallowed)}")
+                elif mod == "sqlalchemy" or mod.startswith("sqlalchemy."):
+                    violations.append(f"{rel}:{node.lineno} -> {mod}")
+                elif mod.startswith("app.models.") and mod != "app.models.auth":
+                    violations.append(f"{rel}:{node.lineno} -> {mod}")
+    assert not violations, "v2 薄路由禁止直接依赖 SQLAlchemy 查询或业务 ORM:\n" + "\n".join(violations)
+
+
+def test_api_v2_http_methods_and_response_models() -> None:
+    """全局强约束：禁止 DELETE/PUT/PATCH，所有 JSON 路由必须声明 response_model。"""
+    from fastapi.responses import FileResponse, Response, StreamingResponse
+    from fastapi.routing import APIRoute
+    from app.main import app
+
+    forbidden_methods = {"DELETE", "PUT", "PATCH"}
+    method_violations: list[str] = []
+    model_violations: list[str] = []
+    for route in app.routes:
+        if not isinstance(route, APIRoute):
+            continue
+        bad_methods = sorted(set(route.methods or ()) & forbidden_methods)
+        if bad_methods:
+            method_violations.append(f"{route.path} -> {bad_methods}")
+        if not route.include_in_schema:
+            continue
+        if route.status_code == 204:
+            continue
+        if route.response_class in (Response, StreamingResponse, FileResponse):
+            continue
+        if route.response_model is None:
+            model_violations.append(f"{sorted(route.methods or ())} {route.path}")
+    assert not method_violations, "检测到内网禁用的 HTTP 方法（DELETE/PUT/PATCH）:\n" + "\n".join(method_violations)
+    assert not model_violations, "以下 JSON 路由未声明 response_model:\n" + "\n".join(model_violations)
 
 
 def test_no_cross_module_private_imports() -> None:
@@ -332,7 +389,7 @@ def test_services_organized_into_domain_subpackages() -> None:
 
 
 def test_models_api_schemas_stay_flat_and_isolated() -> None:
-    for rel_dir in ("models", "api/v1", "schemas"):
+    for rel_dir in ("models", "api/v2", "schemas"):
         target = APP_ROOT / rel_dir
         nested = [p.name for p in target.iterdir() if p.is_dir() and p.name != "__pycache__"]
         assert not nested, f"app/{rel_dir}/ 须保持单层扁平，禁止子包: {nested}"
@@ -412,12 +469,12 @@ def test_providers_stays_pure_and_encapsulated() -> None:
     )
     router_hits: list[str] = []
     for router_name in ("providers.py", "models.py"):
-        router_path = APP_ROOT / "api" / "v1" / router_name
+        router_path = APP_ROOT / "api" / "v2" / router_name
         for lineno, mod in _imported_modules(router_path):
             if mod == "sqlalchemy" or (mod.startswith("sqlalchemy.") and mod != "sqlalchemy.ext.asyncio"):
-                router_hits.append(f"app/api/v1/{router_name}:{lineno} -> {mod}")
+                router_hits.append(f"app/api/v2/{router_name}:{lineno} -> {mod}")
             elif any(mod == prefix or mod.startswith(f"{prefix}.") for prefix in router_forbidden):
-                router_hits.append(f"app/api/v1/{router_name}:{lineno} -> {mod}")
+                router_hits.append(f"app/api/v2/{router_name}:{lineno} -> {mod}")
     assert not router_hits, "providers/models 薄路由禁止直接依赖 SQLAlchemy 查询或业务 ORM:\n" + "\n".join(router_hits)
 
 
@@ -434,13 +491,13 @@ def test_tools_domain_and_api_boundaries() -> None:
             "app.models.skill",
         ),
     )
-    tools_api = APP_ROOT / "api" / "v1" / "tools.py"
+    tools_api = APP_ROOT / "api" / "v2" / "tools.py"
     api_hits = [
-        f"app/api/v1/tools.py:{lineno} -> {mod}"
+        f"app/api/v2/tools.py:{lineno} -> {mod}"
         for lineno, mod in _imported_modules(tools_api)
         if mod == "app.services.mcp" or mod.startswith("app.services.mcp.")
     ]
-    assert not api_hits, "app/api/v1/tools.py 禁止直接依赖 mcp 域:\n" + "\n".join(api_hits)
+    assert not api_hits, "app/api/v2/tools.py 禁止直接依赖 mcp 域:\n" + "\n".join(api_hits)
 
 
 def test_mcp_stays_pure_and_encapsulated() -> None:
@@ -542,13 +599,6 @@ def test_harness_stays_pure_and_decoupled() -> None:
             "app.services.skills",
         ),
     )
-    runs_api = APP_ROOT / "api" / "v1" / "runs.py"
-    runs_hits = [
-        f"app/api/v1/runs.py:{lineno} -> {mod}"
-        for lineno, mod in _imported_modules(runs_api)
-        if mod == "app.services.sessions" or mod.startswith("app.services.sessions.")
-    ]
-    assert not runs_hits, "app/api/v1/runs.py 禁止直接依赖 sessions 域:\n" + "\n".join(runs_hits)
 
 
 def test_foundation_service_domains_never_depend_upward() -> None:
@@ -661,26 +711,26 @@ def test_agents_stays_pure_and_encapsulated() -> None:
     assert not spec_hits, "app/services/agents/spec.py 必须保持零数据库与零跨服务依赖:\n" + "\n".join(spec_hits)
 
     router_hits: list[str] = []
-    for router_name in ("agents.py", "prompt_history.py"):
-        router_path = APP_ROOT / "api" / "v1" / router_name
+    for router_name in ("agents.py",):
+        router_path = APP_ROOT / "api" / "v2" / router_name
         tree = ast.parse(router_path.read_text(encoding="utf-8"), filename=str(router_path))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     mod = alias.name
                     if mod == "sqlalchemy" or mod.startswith("sqlalchemy.") or mod == "app.models.agent" or mod.startswith("app.models.agent."):
-                        router_hits.append(f"app/api/v1/{router_name}:{node.lineno} -> {mod}")
+                        router_hits.append(f"app/api/v2/{router_name}:{node.lineno} -> {mod}")
             elif isinstance(node, ast.ImportFrom) and node.module:
                 mod = node.module
                 if mod == "sqlalchemy.ext.asyncio":
                     disallowed = [a.name for a in node.names if a.name != "AsyncSession"]
                     if disallowed:
-                        router_hits.append(f"app/api/v1/{router_name}:{node.lineno} -> {mod}.{','.join(disallowed)}")
+                        router_hits.append(f"app/api/v2/{router_name}:{node.lineno} -> {mod}.{','.join(disallowed)}")
                 elif mod == "sqlalchemy" or mod.startswith("sqlalchemy."):
-                    router_hits.append(f"app/api/v1/{router_name}:{node.lineno} -> {mod}")
+                    router_hits.append(f"app/api/v2/{router_name}:{node.lineno} -> {mod}")
                 elif mod == "app.models.agent" or mod.startswith("app.models.agent."):
-                    router_hits.append(f"app/api/v1/{router_name}:{node.lineno} -> {mod}")
-    assert not router_hits, "agents/prompt_history 薄路由禁止直接依赖 SQLAlchemy（除 AsyncSession）或 app.models.agent:\n" + "\n".join(router_hits)
+                    router_hits.append(f"app/api/v2/{router_name}:{node.lineno} -> {mod}")
+    assert not router_hits, "agents 薄路由禁止直接依赖 SQLAlchemy（除 AsyncSession）或 app.models.agent:\n" + "\n".join(router_hits)
 
     encapsulated_models = {"AgentRevision"}
     model_violations: list[str] = []

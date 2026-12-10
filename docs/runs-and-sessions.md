@@ -2,7 +2,7 @@
 
 [文档总览](README.md) · [项目首页](../README.md) · [运行时契约](m3-runtime-contract.md)
 
-会话与 Run 接口及 Schema 以 [app/api/v1/agent_sessions.py](../app/api/v1/agent_sessions.py)、[app/api/v1/runs.py](../app/api/v1/runs.py)、[app/schemas/agent_session.py](../app/schemas/agent_session.py) 与 [app/schemas/run.py](../app/schemas/run.py) 为唯一真相源；领域实现位于 [app/services/sessions/](../app/services/sessions/)、[app/services/runs/](../app/services/runs/) 与 [app/services/harness/](../app/services/harness/)。
+会话与 Run 接口及 Schema 以 [app/api/v2/sessions.py](../app/api/v2/sessions.py)、[app/api/v2/runs.py](../app/api/v2/runs.py)、[app/schemas/agent_session.py](../app/schemas/agent_session.py) 与 [app/schemas/run.py](../app/schemas/run.py) 为唯一真相源；领域实现位于 [app/services/sessions/](../app/services/sessions/)、[app/services/runs/](../app/services/runs/) 与 [app/services/harness/](../app/services/harness/)。
 
 ## Run 与 Checkpoint 边界
 
@@ -19,7 +19,7 @@
 
 ### 对话产物内容预览
 
-用户上传附件与助手生成产物统一经 [app/api/v1/artifacts.py](../app/api/v1/artifacts.py) 授权预览与下载（响应 `Cache-Control: no-store`），HTML 源码按安全隔离或纯文本展示，不直接注入宿主页面执行。会话内跨轮次读取旧产物由 `read_session_file` 统一校验作用域并记录来源血缘。
+用户上传附件与助手生成产物统一经 [app/api/v2/artifacts.py](../app/api/v2/artifacts.py) 授权预览与下载（响应 `Cache-Control: no-store`），HTML 源码按安全隔离或纯文本展示，不直接注入宿主页面执行。会话内跨轮次读取旧产物由 `read_session_file` 统一校验作用域并记录来源血缘。
 
 ### 主动取消后的继续对话
 

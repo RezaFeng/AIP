@@ -28,7 +28,7 @@ stateDiagram-v2
 ```
 
 - 作用域键：`u{owner_id}:session:{session_id}`；无会话的独立一次性运行在 `close_run` 时立即销毁。
-- `SandboxSessionManager`（`app/services/sandbox/sessions.py`）在单次运行内缓存活跃句柄并按 `60s` 窗口节流续期与 `SandboxLease` 更新；同一会话内所有主运行与委派子代理共享同一个 `u{owner}:session:{session_id}` 持久化 `/workspace` 沙箱，并通过作用域互斥锁与并集挂载避免并发踩踏；`hibernate_expired_sandboxes` 同步核对会话活跃运行及中断挂起态，避免休眠正在执行委派任务的沙箱；`app/services/sessions/service.py` 与 `app/api/v1/agent_sessions.py` 闭环销毁会话沙箱租约与休眠快照。
+- `SandboxSessionManager`（`app/services/sandbox/sessions.py`）在单次运行内缓存活跃句柄并按 `60s` 窗口节流续期与 `SandboxLease` 更新；同一会话内所有主运行与委派子代理共享同一个 `u{owner}:session:{session_id}` 持久化 `/workspace` 沙箱，并通过作用域互斥锁与并集挂载避免并发踩踏；`hibernate_expired_sandboxes` 同步核对会话活跃运行及中断挂起态，避免休眠正在执行委派任务的沙箱；`app/services/sessions/service.py` 与 `app/api/v2/sessions.py` 闭环销毁会话沙箱租约与休眠快照。
 
 ## 3. 统一执行与文件工具面
 

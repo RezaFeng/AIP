@@ -2,7 +2,7 @@
 
 [文档总览](README.md) · [项目首页](../README.md)
 
-认证、用户、供应商与模型接口及请求/响应模型以 [app/api/v1/auth.py](../app/api/v1/auth.py)、[app/api/v1/users.py](../app/api/v1/users.py)、[app/api/v1/providers.py](../app/api/v1/providers.py)、[app/api/v1/models.py](../app/api/v1/models.py) 及 [app/schemas/](../app/schemas/)（在线 OpenAPI `/docs`）为唯一真相源；核心安全与供应商适配实现位于 [app/core/security.py](../app/core/security.py)、[app/services/auth/](../app/services/auth/) 与 [app/services/providers/](../app/services/providers/)。
+认证、用户、供应商与模型接口及请求/响应模型以 [app/api/v2/auth.py](../app/api/v2/auth.py)、[app/api/v2/users.py](../app/api/v2/users.py)、[app/api/v2/providers.py](../app/api/v2/providers.py)、[app/api/v2/models.py](../app/api/v2/models.py) 及 [app/schemas/](../app/schemas/)（在线 OpenAPI `/docs`）为唯一真相源；核心安全与供应商适配实现位于 [app/core/security.py](../app/core/security.py)、[app/services/auth/](../app/services/auth/) 与 [app/services/providers/](../app/services/providers/)。
 
 ## 认证与会话边界
 

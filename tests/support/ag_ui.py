@@ -22,7 +22,7 @@ from app.main import app
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import Base
-from app.models.provider import ModelCatalog, ProviderConnection
+from app.models.provider import ModelCatalog, ModelEndpoint, ProviderConnection
 from app.models.session import AgentSession
 from app.services.runs.streaming.ag_ui import EVENT_ADAPTER, load_projection
 from app.services.sessions import protocol as ag_ui
@@ -70,13 +70,23 @@ async def environment(tmp_path: Path):
         db.add(
             ModelCatalog(
                 id=1,
-                provider_id=1,
-                external_id="test",
                 display_name="测试模型",
                 capabilities=["text", "tools"],
                 verified_capabilities=["text", "tools"],
                 context_window=32768,
                 creator_id=1,
+                status=1,
+                is_deleted=0,
+            )
+        )
+        db.add(
+            ModelEndpoint(
+                model_id=1,
+                provider_id=1,
+                external_id="test",
+                weight=100,
+                priority=0,
+                enabled=True,
                 status=1,
                 is_deleted=0,
             )
@@ -93,14 +103,15 @@ async def environment(tmp_path: Path):
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
             login = await client.post(
-                "/api/v1/auth/login",
+                "/api/v2/auth/tokens",
                 json={
                     "identifier": "ag-ui-user",
                     "password": "StrongPassword123",
                 },
             )
+            assert login.status_code == 201, login.text
             headers = {
-                "Authorization": f"Bearer {login.json()['data']['access_token']}",
+                "Authorization": f"Bearer {login.json()['access_token']}",
             }
             yield sessions, client, headers
     finally:
@@ -138,16 +149,16 @@ async def http_platform(sessions):
             headers = []
             for username in ("governance-a", "governance-b"):
                 response = await client.post(
-                    "/api/v1/auth/login",
+                    "/api/v2/auth/tokens",
                     json={
                         "identifier": username,
                         "password": "StrongPassword123",
                     },
                 )
-                assert response.status_code == 200
+                assert response.status_code == 201, response.text
                 headers.append(
                     {
-                        "Authorization": f"Bearer {response.json()['data']['access_token']}",
+                        "Authorization": f"Bearer {response.json()['access_token']}",
                     },
                 )
             yield client, headers
@@ -170,95 +181,42 @@ async def _submission_stream(run_id, request, actor, db, **kwargs):
 
 
 async def submit_agent_run(client, session_run_path, *, json, **kwargs):
-    """将业务场景参数构造成实际 RunAgentInput，返回便于核对的业务 Run。"""
-    match = re.fullmatch(r"(.*/api/v1)(?:/agents/\d+)?/sessions/([^/]+)/runs", session_run_path)
+    """通过 v2 原生会话提交端点创建运行，返回 201 RunOut。"""
+    match = re.fullmatch(r"(.*/api/v[12])(?:/agents/\d+)?/sessions/([^/]+)/runs", session_run_path)
     assert match, session_run_path
-    api_root, session_id = match.groups()
-    endpoint = f"{api_root}/ag-ui"
-    history = await client.get(f"{endpoint}/threads/{session_id}", **kwargs)
-    if history.status_code != 200:
-        return history
-    messages = history.json()["data"]["messages"]
+    _api_root, session_id = match.groups()
+    headers = dict(kwargs.pop("headers", {}) or {})
     key = json.get("request_key", str(uuid4()))
-    user_id = str(uuid5(NAMESPACE_URL, session_run_path + key))
-    prior = next((i for i, message in enumerate(messages) if message["id"] == user_id), len(messages))
-    props = {key: value for key, value in json.items() if key not in {"input_text", "request_key"}}
-    body = {
-        "threadId": session_id,
-        "runId": key,
-        "protocolVersion": "1.0",
-        "messages": [
-            *messages[:prior],
-            {
-                "id": user_id,
-                "role": "user",
-                "content": json.get("input_text", ""),
-            },
-        ],
-        "forwardedProps": props,
-    }
-    with patch.object(ag_ui, "build_run_stream", _submission_stream):
-        response = await client.post(endpoint, json=body, **kwargs)
-    if response.status_code != 200:
-        return response
-    run = await client.get(f"/api/v1/runs/{response.headers['X-Y-Point-Run-ID']}", **kwargs)
-    return httpx.Response(201, json=run.json(), request=response.request)
+    headers.setdefault("Idempotency-Key", key)
+    if "expected_session_version" in json and json["expected_session_version"] is not None:
+        headers.setdefault("If-Match", f'"v{json["expected_session_version"]}"')
+    body = {k: v for k, v in json.items() if k not in {"content", "request_key", "expected_session_version"}}
+    body["input_text"] = json.get("input_text", json.get("content", ""))
+    return await client.post(f"/api/v2/sessions/{session_id}/runs", json=body, headers=headers, **kwargs)
 
 
 async def read_thread_messages(client, session_message_path, **kwargs):
-    """从协议历史和交付元数据组装业务断言，不调用已移除的消息历史接口。"""
+    """通过 v2 原生游标分页消息接口读取会话消息。"""
     url = urlsplit(session_message_path)
-    match = re.fullmatch(r"(.*/api/v1)(?:/agents/\d+)?/sessions/([^/]+)/messages", url.path)
+    match = re.fullmatch(r"(.*/api/v[12])(?:/agents/\d+)?/sessions/([^/]+)/messages", url.path)
     assert match, session_message_path
-    api_root, session_id = match.groups()
-    response = await client.get(f"{api_root}/ag-ui/threads/{session_id}", **kwargs)
-    if response.status_code != 200:
-        return response
-    thread = response.json()["data"]
-    query = parse_qs(url.query)
-    after = int(query.get("after", [0])[0])
-    messages = [
-        {
-            **thread["messageDetails"][item["id"]],
-            "content": item["content"],
-            "role": item["role"],
-        }
-        for item in thread["messages"]
-        if item["id"] in thread["messageDetails"] and thread["messageDetails"][item["id"]]["id"] > after
-    ]
-    return httpx.Response(
-        200,
-        json={
-            "code": 200,
-            "message": "success",
-            "data": messages,
-        },
-        request=response.request,
-    )
+    _api_root, session_id = match.groups()
+    return await client.get(f"/api/v2/sessions/{session_id}/messages", **kwargs)
 
 
 async def resume_agent_run(client, run_id, *, decision="approve", expected_approval_id=None, **kwargs):
-    """通过相同 AG-UI POST 回答审批，保留原业务 Run。"""
-    run_response = await client.get(f"/api/v1/runs/{run_id}", **kwargs)
-    if run_response.status_code != 200:
-        return run_response
-    run = run_response.json()["data"]
-    endpoint = "/api/v1/ag-ui"
-    history = await client.get(f"{endpoint}/threads/{run['session_id']}", **kwargs)
-    approval = await client.get(f"/api/v1/runs/{run_id}/interrupt", **kwargs)
-    body = {
-        "threadId": run["session_id"],
-        "runId": str(uuid4()),
-        "messages": history.json()["data"]["messages"],
-        "resume": [
-            {
-                "interruptId": expected_approval_id or approval.json()["data"]["id"],
-                "status": "resolved",
-                "payload": {
-                    "decision": decision,
-                },
-            }
-        ],
-    }
-    with patch.object(ag_ui, "build_run_stream", _submission_stream):
-        return await client.post(endpoint, json=body, **kwargs)
+    """通过 v2 中断审批端点恢复运行。"""
+    interrupt_id = expected_approval_id
+    if interrupt_id is None:
+        interrupts = await client.get(f"/api/v2/runs/{run_id}/interrupts", **kwargs)
+        if interrupts.status_code != 200:
+            return interrupts
+        items = interrupts.json()
+        pending = next((item for item in items if item["state"] == "pending"), items[0] if items else None)
+        assert pending is not None, f"运行 {run_id} 没有可恢复的中断"
+        interrupt_id = pending["id"]
+    return await client.post(
+        f"/api/v2/runs/{run_id}/interrupts/{interrupt_id}/resolve",
+        json={"kind": "tool_approval", "decision": decision},
+        **kwargs,
+    )

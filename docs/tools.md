@@ -2,7 +2,7 @@
 
 [文档总览](README.md) · [项目首页](../README.md) · [治理契约](m5-governance-contract.md) · [独立沙箱规范](sandbox-architecture-spec-261209.md)
 
-Tool 与 MCP 连接的 HTTP 接口及校验 Schema 以 [app/api/v1/tools.py](../app/api/v1/tools.py)、[app/api/v1/mcp_connections.py](../app/api/v1/mcp_connections.py)、[app/schemas/tool.py](../app/schemas/tool.py) 与 [app/schemas/mcp_connection.py](../app/schemas/mcp_connection.py) 为唯一真相源；领域实现位于 [app/services/tools/](../app/services/tools/)、[app/services/mcp/](../app/services/mcp/) 与 [app/services/sandbox/](../app/services/sandbox/)。
+Tool 与 MCP 连接的 HTTP 接口及校验 Schema 以 [app/api/v2/tools.py](../app/api/v2/tools.py)、[app/api/v2/mcp_connections.py](../app/api/v2/mcp_connections.py)、[app/schemas/tool.py](../app/schemas/tool.py) 与 [app/schemas/mcp_connection.py](../app/schemas/mcp_connection.py) 为唯一真相源；领域实现位于 [app/services/tools/](../app/services/tools/)、[app/services/mcp/](../app/services/mcp/) 与 [app/services/sandbox/](../app/services/sandbox/)。
 
 ## Tool 管理与沙箱
 

@@ -58,7 +58,7 @@ class FailingSessionModel(SessionModel):
 async def complete_turn(client, headers, sessions, checkpoint, path, text, model=None, **options) -> str:
     response = await submit_agent_run(client, path, headers=headers, json=dict(input_text=text))
     assert response.status_code == 201
-    run_id = response.json()["data"]["id"]
+    run_id = response.json()["id"]
     run = await execute_text_run(
         sessions,
         run_id,

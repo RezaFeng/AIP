@@ -2,7 +2,7 @@
 
 [文档总览](README.md) · [组件约定](web-component-guidelines.md)
 
-页面与接口封装以 [web/src/features/agents/](../web/src/features/agents/)、[app/api/v1/agents.py](../app/api/v1/agents.py) 与 [app/schemas/agent.py](../app/schemas/agent.py) 为唯一真相源，本文仅保留交互与状态约束。
+页面与接口封装以 [web/src/features/agents/](../web/src/features/agents/)、[app/api/v2/agents.py](../app/api/v2/agents.py) 与 [app/schemas/agent.py](../app/schemas/agent.py) 为唯一真相源，本文仅保留交互与状态约束。
 
 ## 关键交互边界
 

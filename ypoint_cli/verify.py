@@ -72,13 +72,13 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> None:
     for path in ("/", "/agents", "/agents/1/sessions"):
         body, headers = check(path)
         assert b'<div id="root">' in body and "no-cache" in headers["Cache-Control"]
-    body, headers = check("/api/v1/health")
-    assert json.loads(body)["data"]["status"] == "ok"
+    body, headers = check("/health/live")
+    assert json.loads(body)["status"] == "ok"
     request_id = headers["X-Request-ID"]
     assert request_id and headers["X-Content-Type-Options"] == "nosniff"
-    body, _ = check("/api/v1/health/worker")
-    assert json.loads(body)["data"]["worker_available"] is True
-    body, _ = check("/api/v1/not-a-real-route", 404)
+    body, _ = check("/health/ready")
+    assert json.loads(body)["worker_available"] is True
+    body, _ = check("/api/v2/not-a-real-route", 404)
     assert b'<div id="root">' not in body
     check("/assets/not-a-real-asset.js", 404)
     print(f"{'HTTPS 与 HTTP 跳转' if https_enabled else 'HTTP（无证书）'}、SPA、API、worker 和错误路由通过。")
@@ -149,8 +149,8 @@ asyncio.run(exercise())
         deadline = time.monotonic() + 90
         while True:
             try:
-                body, _ = check("/api/v1/health")
-                assert json.loads(body)["data"]["status"] == "ok"
+                body, _ = check("/health/live")
+                assert json.loads(body)["status"] == "ok"
                 break
             except (AssertionError, URLError, OSError):
                 if time.monotonic() >= deadline:

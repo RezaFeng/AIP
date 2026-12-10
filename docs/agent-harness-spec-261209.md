@@ -80,7 +80,7 @@ flowchart LR
 - **流式热路径零数据库轮询**（`app/services/runs/events.py` 与 `app/services/runs/streaming/bus.py`）：
   - `RunEventBuffer` 在模型段生成期间每 `50ms` / `1024` 字符将 `REASONING_DELTA` / `TEXT_DELTA` 直接 `XADD` 到 Redis Stream（`ypoint:run_stream:{run_id}`；`REDIS_ENABLED=False` 时无缝回退至进程内异步流队列），段内 **0 次 PostgreSQL 写入**。
   - 段结束（`updates.model`）、切换段或运行取消（`allow_cancel_requested=True`）时，在单次 PostgreSQL 事务中按 `<= 2048` 字符分批提交合并后的 `REASONING_DELTA` / `TEXT_DELTA`（携带 `anchor_seq`、`message_key`、`chunk_start`、`chunk_lengths`）与 `MODEL_FINISHED`，并向流写入 `pg` 通知条目。
-- **严格 AG-UI 游标一致性**（`app/services/runs/streaming/ag_ui.py`、`app/services/runs/streaming/sse.py`、`app/api/v1/runs.py`、`app/services/sessions/protocol.py`）：
+- **严格 AG-UI 游标一致性**（`app/services/runs/streaming/ag_ui.py`、`app/services/runs/streaming/sse.py`、`app/api/v2/runs.py`、`app/services/sessions/protocol.py`）：
   - `LiveStreamSubscription`（`XREAD BLOCK`）在 `build_run_stream` 中实时消费主运行与委派子代理未提交 `delta` 帧（热路径 **0 次 PG 查询**，鉴权每 `2.0s` 复核一次），收到 `pg` 提交后通过 `(anchor_seq, message_key)` 与 `chunk_start` 计算 `skip_chunks` 零重复衔接；段中刷新的 `GET /ag-ui/snapshot` 通过 `replay_live_deltas_into_projection` 补齐未落库实时分片，与冷回放 `load_projection` 保持逐帧 `sequence`、`messageId` 与 `delta` 完全一致。
 - **同事务终态公开历史缓存**（`app/services/runs/streaming/ag_ui.py`、`app/services/sessions/protocol.py`）：
   - `cache_terminal_run_public_history` 注册于核心运行状态钩子，在 `complete_run` / 终态转换同事务内通过单次 `load_projection` 同时回填最终助手消息 `ag_ui_message_id` 并写入 `AgentRunPublicHistory`（`PUBLIC_HISTORY_PROJECTION_VERSION = 3`），热读取直接命中缓存。

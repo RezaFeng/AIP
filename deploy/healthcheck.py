@@ -40,9 +40,9 @@ def main() -> None:
         if sys.argv[1] == "worker":
             asyncio.run(asyncio.wait_for(check_worker(), timeout=5))
         else:
-            with urlopen("http://127.0.0.1:8000/api/v1/health", timeout=3) as response:
+            with urlopen("http://127.0.0.1:8000/health/live", timeout=3) as response:
                 payload = json.load(response)
-                if response.status != 200 or payload.get("data", {}).get("status") != "ok":
+                if response.status != 200 or payload.get("status") != "ok":
                     raise RuntimeError("API 健康协议不匹配")
     except Exception:
         raise SystemExit(1) from None

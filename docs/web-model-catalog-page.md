@@ -2,7 +2,7 @@
 
 [文档总览](README.md) · [组件约定](web-component-guidelines.md)
 
-前端页面与接口封装位于 [web/src/features/models/](../web/src/features/models/)，后端路由与 Schema 见 [app/api/v1/providers.py](../app/api/v1/providers.py) 与 [app/api/v1/models.py](../app/api/v1/models.py)。
+前端页面与接口封装位于 [web/src/features/models/](../web/src/features/models/)，后端路由与 Schema 见 [app/api/v2/providers.py](../app/api/v2/providers.py) 与 [app/api/v2/models.py](../app/api/v2/models.py)。
 
 ## 一键验证已声明能力
 

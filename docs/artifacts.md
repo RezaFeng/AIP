@@ -2,7 +2,7 @@
 
 [文档总览](README.md) · [项目首页](../README.md)
 
-文件上传、下载、预览、清理接口与 Schema 以 [app/api/v1/artifacts.py](../app/api/v1/artifacts.py) 和 [app/schemas/artifact_cleanup.py](../app/schemas/artifact_cleanup.py) 为唯一真相源；存储与文本提取实现位于 [app/services/artifacts/](../app/services/artifacts/)，存储配置项见 [app/core/config.py](../app/core/config.py)。
+文件上传、下载、预览、清理接口与 Schema 以 [app/api/v2/artifacts.py](../app/api/v2/artifacts.py) 和 [app/schemas/artifact_cleanup.py](../app/schemas/artifact_cleanup.py) 为唯一真相源；存储与文本提取实现位于 [app/services/artifacts/](../app/services/artifacts/)，存储配置项见 [app/core/config.py](../app/core/config.py)。
 
 ## 文件存储与授权边界
 

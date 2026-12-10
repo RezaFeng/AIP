@@ -2,7 +2,7 @@
 
 [文档总览](README.md) · [项目首页](../README.md) · [运行时契约](m3-runtime-contract.md)
 
-HTTP/SSE 入口、请求与响应 Schema 以 [app/api/v1/ag_ui.py](../app/api/v1/ag_ui.py)、[app/api/v1/agent_sessions.py](../app/api/v1/agent_sessions.py) 与 [app/schemas/](../app/schemas/)（在线 OpenAPI `/docs`）为唯一真相源；服务端协议投影与前端消费实现位于 [app/services/runs/streaming/ag_ui.py](../app/services/runs/streaming/ag_ui.py)、[app/services/runs/streaming/sse.py](../app/services/runs/streaming/sse.py) 与 [web/src/lib/ag-ui.ts](../web/src/lib/ag-ui.ts)。
+HTTP/SSE 入口、请求与响应 Schema 以 [app/api/v2/ag_ui.py](../app/api/v2/ag_ui.py)、[app/api/v2/sessions.py](../app/api/v2/sessions.py) 与 [app/schemas/](../app/schemas/)（在线 OpenAPI `/docs`）为唯一真相源；服务端协议投影与前端消费实现位于 [app/services/runs/streaming/ag_ui.py](../app/services/runs/streaming/ag_ui.py)、[app/services/runs/streaming/sse.py](../app/services/runs/streaming/sse.py) 与 [web/src/lib/ag-ui.ts](../web/src/lib/ag-ui.ts)。
 
 ## 执行与事件来源
 
@@ -13,7 +13,7 @@ HTTP/SSE 入口、请求与响应 Schema 以 [app/api/v1/ag_ui.py](../app/api/v1
 
 - 对话提交与审批恢复统一经 `POST /api/v1/agents/{agent_id}/ag-ui`；公开历史通过 `GET /api/v1/agents/{agent_id}/ag-ui/threads/{session_id}` 读取（`messages` 与 `messageDetails`），断线恢复通过冻结上界的 `/ag-ui/snapshot` 分页追平后再续接观察 SSE。
 - 携带 `forwardedProps.expected_session_version` 时可仅提交新用户消息；省略或传 `null` 时须提交完整公开历史与新用户消息。审批中断后必须携带原 `interruptId` 与明确 `decision` 经 `resume` 恢复。
-- Run 查询、取消与中断读取接口仍由 [app/api/v1/runs.py](../app/api/v1/runs.py) 提供；不公开私有检查点正文、未脱敏工具参数或模型隐藏推理。
+- Run 查询、取消与中断读取接口仍由 [app/api/v2/runs.py](../app/api/v2/runs.py) 提供；不公开私有检查点正文、未脱敏工具参数或模型隐藏推理。
 
 ## 页面与公开边界
 
@@ -22,7 +22,7 @@ HTTP/SSE 入口、请求与响应 Schema 以 [app/api/v1/ag_ui.py](../app/api/v1
 
 ## 工作区指定 Agent 对话
 
-统一对话路由位于 [app/api/v1/agent_sessions.py](../app/api/v1/agent_sessions.py) 与 [app/api/v1/ag_ui.py](../app/api/v1/ag_ui.py)，通用对话、绑定智能体对话与双模式子代理委派（已建专职 Agent + 临时动态子代理）统一收敛在 [app/services/sessions/](../app/services/sessions/)，通过单一多路复用 SSE 流同步主运行与子代理状态帧。
+统一对话路由位于 [app/api/v2/sessions.py](../app/api/v2/sessions.py) 与 [app/api/v2/ag_ui.py](../app/api/v2/ag_ui.py)，通用对话、绑定智能体对话与双模式子代理委派（已建专职 Agent + 临时动态子代理）统一收敛在 [app/services/sessions/](../app/services/sessions/)，通过单一多路复用 SSE 流同步主运行与子代理状态帧。
 
 ## 自动匹配与多方协作
 
