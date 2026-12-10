@@ -11,11 +11,15 @@ SQLAlchemy 模型在 `app/models` 注册，Alembic 以其元数据管理业务�
 常用验证命令：
 
 ```bash
+uv run pytest -q -m "not e2e and not slow"
+uv run pytest -q -m "e2e or slow"
 uv run pytest -q
 uv run alembic check
 uvx ruff check app ypoint_cli migrations tests scripts sandbox local_run.py
 uvx ruff format --check app ypoint_cli migrations tests scripts sandbox local_run.py
 ```
+
+日常开发优先运行快速回归（`-m "not e2e and not slow"`），仅在跨边界改动、合并或发布前执行 `e2e`/`slow` 或全量回归。API v2 集成测试统一复用 `tests/support/v2.py`（会话级模板 SQLite 拷贝与统一鉴权夹具），`tests/conftest.py` 自动启用快速 SQLite、4 轮测试 bcrypt 与 `WARNING` 级测试日志。
 
 `ypoint_cli/` 是统一命令实现。部署测试通过 `python -m ypoint_cli` 验证真实命令入口，CLI 专项另覆盖安装后的 `yp` 和外部工作目录调用。开发环境可使用 `uv run yp`，已安装项目并激活虚拟环境后可直接使用 `yp`；参数与模块入口一致。以下只显示部署帮助，不启动服务、不构建镜像，适合核对本地入口：
 
@@ -31,10 +35,10 @@ uv run yp deploy --help
 
 ## 按变更范围验证
 
-先运行覆盖当前变更的测试目录或文件，例如部署与沙箱安全修改可运行：
+先运行覆盖当前变更的快速定向测试，例如部署与沙箱安全修改可运行：
 
 ```bash
-uv run pytest -q tests/ops/ tests/sandbox/test_sandbox_safety.py
+uv run pytest -q -m "not e2e and not slow" tests/ops/ tests/sandbox/test_sandbox_safety.py
 ```
 
 前端架构、类型、OpenAPI 契约生成与生产构建：

@@ -549,7 +549,7 @@ export interface paths {
         /** 统一分页查询逻辑模型目录 */
         get: operations["list_models_route_api_v2_models_get"];
         put?: never;
-        /** 创建逻辑模型并绑定主接入点 */
+        /** 创建逻辑模型 */
         post: operations["create_model_route_api_v2_models_post"];
         delete?: never;
         options?: never;
@@ -653,58 +653,6 @@ export interface paths {
         put?: never;
         /** 删除逻辑模型 */
         post: operations["delete_model_route_api_v2_models__model_id__delete_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v2/models/{model_id}/endpoints": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** 查看逻辑模型的接入点列表 */
-        get: operations["list_model_endpoints_route_api_v2_models__model_id__endpoints_get"];
-        put?: never;
-        /** 为逻辑模型新增接入点 */
-        post: operations["add_model_endpoint_route_api_v2_models__model_id__endpoints_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v2/models/{model_id}/endpoints/{endpoint_id}/update": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** 局部更新模型接入点 */
-        post: operations["update_model_endpoint_route_api_v2_models__model_id__endpoints__endpoint_id__update_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v2/models/{model_id}/endpoints/{endpoint_id}/delete": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** 删除模型接入点 */
-        post: operations["delete_model_endpoint_route_api_v2_models__model_id__endpoints__endpoint_id__delete_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3813,7 +3761,7 @@ export interface components {
              * @example streaming
              * @enum {string}
              */
-            capability: "text" | "vision" | "tools" | "streaming" | "structured_output" | "reasoning" | "embedding" | "rerank" | "ocr";
+            capability: "text" | "vision" | "tools" | "streaming" | "structured_output" | "reasoning" | "embedding" | "rerank";
             /**
              * @description 脱敏后的调用结果
              * @example {
@@ -3833,6 +3781,21 @@ export interface components {
              *     ]
              */
             verified_capabilities: components["schemas"]["ModelCapability"][];
+            /**
+             * Effective Capabilities
+             * @description 结合自动探测与人工覆写后的当前生效能力
+             * @example [
+             *       "text",
+             *       "streaming"
+             *     ]
+             */
+            effective_capabilities?: components["schemas"]["ModelCapability"][];
+            /**
+             * @description 探测完成后的模型状态
+             * @default verified
+             * @example verified
+             */
+            probe_status: components["schemas"]["ModelProbeStatus"];
         };
         /** ConnectionTestOut */
         ConnectionTestOut: {
@@ -4135,12 +4098,6 @@ export interface components {
              * @example chat
              */
             inferred_kind: components["schemas"]["ModelKind"];
-            /**
-             * @description 按名称推断的模型族
-             * @default general
-             * @example qwen
-             */
-            inferred_family: components["schemas"]["ModelFamily"];
             /**
              * Already Added
              * @description 该模型是否已录入目录
@@ -5022,12 +4979,6 @@ export interface components {
              */
             model_id: number;
             /**
-             * Endpoint Id
-             * @description 命中的物理推理节点 ID
-             * @example 1
-             */
-            endpoint_id?: number | null;
-            /**
              * Run Id
              * @description 关联运行 ID
              * @example 550e8400-e29b-41d4-a716-446655440000
@@ -5108,12 +5059,24 @@ export interface components {
         };
         /**
          * ModelCapability
-         * @description 模型声明或实际验证的能力标签。
+         * @description 模型实际验证或人工覆写的能力标签。
          * @enum {string}
          */
-        ModelCapability: "text" | "vision" | "tools" | "streaming" | "structured_output" | "reasoning" | "embedding" | "rerank" | "ocr";
+        ModelCapability: "text" | "vision" | "tools" | "streaming" | "structured_output" | "reasoning" | "embedding" | "rerank";
         /** ModelCreateIn */
         ModelCreateIn: {
+            /**
+             * Provider Id
+             * @description 所属推理通道连接 ID
+             * @example 1
+             */
+            provider_id: number;
+            /**
+             * External Id
+             * @description 上游模型 ID
+             * @example Qwen3-32B
+             */
+            external_id: string;
             /**
              * Display Name
              * @description 逻辑模型显示名称
@@ -5127,21 +5090,15 @@ export interface components {
              */
             model_kind: components["schemas"]["ModelKind"];
             /**
-             * @description 模型族预设标识
-             * @default general
-             * @example qwen
+             * Capability Overrides
+             * @description 人工能力覆写（true 强制开启，false 强制关闭）
+             * @example {
+             *       "tools": true
+             *     }
              */
-            model_family: components["schemas"]["ModelFamily"];
-            /**
-             * Capabilities
-             * @description 模型声明的能力标签
-             * @example [
-             *       "text",
-             *       "streaming",
-             *       "tools"
-             *     ]
-             */
-            capabilities?: components["schemas"]["ModelCapability"][];
+            capability_overrides?: {
+                [key: string]: boolean;
+            };
             /**
              * Context Window
              * @description 上下文窗口大小（Token 数）
@@ -5162,7 +5119,7 @@ export interface components {
             embedding_dimensions?: number | null;
             /**
              * Dialect Config
-             * @description 引擎与模型族方言覆盖配置
+             * @description 协议参数与方言覆盖配置
              * @example {}
              */
             dialect_config?: {
@@ -5177,23 +5134,19 @@ export interface components {
              */
             status: 0 | 1;
             /**
-             * Endpoints
-             * @description 初始绑定的物理推理节点列表（至少 1 个）
-             * @example [
-             *       {
-             *         "external_id": "Qwen3-32B",
-             *         "provider_id": 1
-             *       }
-             *     ]
+             * Auto Probe
+             * @description 创建后是否自动排队触发后台能力探测
+             * @default true
+             * @example true
              */
-            endpoints: components["schemas"]["ModelEndpointIn"][];
+            auto_probe: boolean;
         };
         /**
          * ModelDefaultSlot
          * @description 平台按业务角色划分的全局唯一默认模型槽位。
          * @enum {string}
          */
-        ModelDefaultSlot: "chat_default" | "summary_default" | "embedding_default" | "rerank_default" | "ocr_default";
+        ModelDefaultSlot: "chat_default" | "summary_default" | "embedding_default" | "rerank_default";
         /** ModelDefaultsOut */
         ModelDefaultsOut: {
             /**
@@ -5222,12 +5175,6 @@ export interface components {
              * @example null
              */
             rerank_default?: number | null;
-            /**
-             * Ocr Default
-             * @description 平台默认 OCR 模型 ID
-             * @example null
-             */
-            ocr_default?: number | null;
         };
         /** ModelDefaultsUpdateIn */
         ModelDefaultsUpdateIn: {
@@ -5257,12 +5204,6 @@ export interface components {
              * @example null
              */
             rerank_default?: number | null;
-            /**
-             * Ocr Default
-             * @description OCR 默认槽位模型 ID；传 null 清除
-             * @example null
-             */
-            ocr_default?: number | null;
         };
         /** ModelDiscoveryOut */
         ModelDiscoveryOut: {
@@ -5303,163 +5244,6 @@ export interface components {
              */
             failure?: ("authentication" | "rate_limit" | "model_list_unavailable" | "timeout" | "network" | "upstream" | "invalid_response") | null;
         };
-        /** ModelEndpointIn */
-        ModelEndpointIn: {
-            /**
-             * Provider Id
-             * @description 所属推理通道连接 ID
-             * @example 1
-             */
-            provider_id: number;
-            /**
-             * External Id
-             * @description 该副本节点的上游模型 ID
-             * @example Qwen3-235B-A22B
-             */
-            external_id: string;
-            /**
-             * Weight
-             * @description 同优先级内一致性哈希权重
-             * @default 100
-             * @example 100
-             */
-            weight: number;
-            /**
-             * Priority
-             * @description 节点优先级（0 为主层，大于 0 为备层）
-             * @default 0
-             * @example 0
-             */
-            priority: number;
-            /**
-             * Max Concurrency
-             * @description 该副本节点最大在途并发数
-             * @example 16
-             */
-            max_concurrency?: number | null;
-            /**
-             * Enabled
-             * @description 是否参与调度
-             * @default true
-             * @example true
-             */
-            enabled: boolean;
-            /**
-             * Remark
-             * @description 副本节点备注
-             * @example 昇腾节点 01
-             */
-            remark?: string | null;
-        };
-        /** ModelEndpointOut */
-        ModelEndpointOut: {
-            /**
-             * Id
-             * @description 副本节点 ID
-             * @example 1
-             */
-            id: number;
-            /**
-             * Model Id
-             * @description 所属逻辑模型 ID
-             * @example 1
-             */
-            model_id: number;
-            /**
-             * Provider Id
-             * @description 所属推理通道连接 ID
-             * @example 1
-             */
-            provider_id: number;
-            /**
-             * External Id
-             * @description 上游模型 ID
-             * @example Qwen3-235B-A22B
-             */
-            external_id: string;
-            /**
-             * Weight
-             * @description 一致性哈希权重
-             * @example 100
-             */
-            weight: number;
-            /**
-             * Priority
-             * @description 节点优先级
-             * @example 0
-             */
-            priority: number;
-            /**
-             * Max Concurrency
-             * @description 节点最大在途并发数
-             * @example 16
-             */
-            max_concurrency?: number | null;
-            /**
-             * Enabled
-             * @description 是否参与调度
-             * @example true
-             */
-            enabled: boolean;
-            /**
-             * Remark
-             * @description 副本节点备注
-             * @example 主节点
-             */
-            remark?: string | null;
-            /**
-             * Version
-             * @description 并发乐观锁版本号
-             * @default 1
-             * @example 1
-             */
-            version: number;
-        };
-        /** ModelEndpointUpdateIn */
-        ModelEndpointUpdateIn: {
-            /**
-             * External Id
-             * @description 上游模型 ID
-             * @example Qwen3-235B-A22B
-             */
-            external_id?: string | null;
-            /**
-             * Weight
-             * @description 一致性哈希权重
-             * @example 100
-             */
-            weight?: number | null;
-            /**
-             * Priority
-             * @description 节点优先级
-             * @example 1
-             */
-            priority?: number | null;
-            /**
-             * Max Concurrency
-             * @description 该副本节点最大在途并发数；null 清除
-             * @example 16
-             */
-            max_concurrency?: number | null;
-            /**
-             * Enabled
-             * @description 是否参与调度
-             * @example true
-             */
-            enabled?: boolean | null;
-            /**
-             * Remark
-             * @description 副本节点备注
-             * @example 备用节点
-             */
-            remark?: string | null;
-        };
-        /**
-         * ModelFamily
-         * @description 内置方言与推荐采样策略对应的主流模型族。
-         * @enum {string}
-         */
-        ModelFamily: "general" | "qwen" | "deepseek" | "minimax" | "paddleocr";
         /** ModelGatewayCallPageOut */
         ModelGatewayCallPageOut: {
             /**
@@ -5505,6 +5289,13 @@ export interface components {
              *     ]
              */
             models: components["schemas"]["ModelImportItem"][];
+            /**
+             * Auto Probe
+             * @description 导入后是否按通道串行排队自动探测能力
+             * @default true
+             * @example true
+             */
+            auto_probe: boolean;
         };
         /** ModelImportItem */
         ModelImportItem: {
@@ -5527,20 +5318,13 @@ export interface components {
              */
             model_kind: components["schemas"]["ModelKind"];
             /**
-             * @description 模型族标识
-             * @default general
-             * @example qwen
+             * Capability Overrides
+             * @description 人工覆写能力开关（true 强制开启，false 强制关闭）
+             * @example {}
              */
-            model_family: components["schemas"]["ModelFamily"];
-            /**
-             * Capabilities
-             * @description 模型支持的能力标签
-             * @example [
-             *       "text",
-             *       "streaming"
-             *     ]
-             */
-            capabilities?: components["schemas"]["ModelCapability"][];
+            capability_overrides?: {
+                [key: string]: boolean;
+            };
             /**
              * Context Window
              * @description 上下文窗口大小（Token 数）
@@ -5590,7 +5374,7 @@ export interface components {
          * @description 平台一等支持的模型模态类别。
          * @enum {string}
          */
-        ModelKind: "chat" | "embedding" | "rerank" | "ocr";
+        ModelKind: "chat" | "embedding" | "rerank";
         /** ModelOut */
         ModelOut: {
             /**
@@ -5599,6 +5383,25 @@ export interface components {
              * @example 1
              */
             id: number;
+            /**
+             * Provider Id
+             * @description 所属推理通道 ID
+             * @example 1
+             */
+            provider_id: number;
+            /**
+             * Provider Name
+             * @description 所属推理通道名称
+             * @example 内网 OpenAI 推理通道
+             * @example null
+             */
+            provider_name?: string | null;
+            /**
+             * External Id
+             * @description 上游模型 ID
+             * @example Qwen3-32B
+             */
+            external_id: string;
             /**
              * Display Name
              * @description 模型显示名称
@@ -5611,20 +5414,6 @@ export interface components {
              */
             model_kind: components["schemas"]["ModelKind"];
             /**
-             * @description 模型族预设标识
-             * @example qwen
-             */
-            model_family: components["schemas"]["ModelFamily"];
-            /**
-             * Capabilities
-             * @description 模型声明的能力标签
-             * @example [
-             *       "text",
-             *       "streaming"
-             *     ]
-             */
-            capabilities: components["schemas"]["ModelCapability"][];
-            /**
              * Verified Capabilities
              * @description 实际探测通过的模型能力
              * @example [
@@ -5633,11 +5422,35 @@ export interface components {
              */
             verified_capabilities: components["schemas"]["ModelCapability"][];
             /**
+             * Capability Overrides
+             * @description 人工覆写能力开关（true 强制开启，false 强制关闭）
+             * @example {}
+             */
+            capability_overrides?: {
+                [key: string]: boolean;
+            };
+            /**
+             * Effective Capabilities
+             * @description 结合自动探测与人工覆写后的当前生效能力
+             * @example [
+             *       "text",
+             *       "streaming"
+             *     ]
+             */
+            effective_capabilities?: components["schemas"]["ModelCapability"][];
+            /**
              * Capabilities Verified
-             * @description 声明能力是否全部已验证
-             * @example false
+             * @description 是否已通过至少一项能力实测
+             * @default false
+             * @example true
              */
             capabilities_verified: boolean;
+            /**
+             * @description 后台能力探测状态
+             * @default idle
+             * @example verified
+             */
+            probe_status: components["schemas"]["ModelProbeStatus"];
             /**
              * Availability Failure
              * @description 最近确认的模型访问故障
@@ -5670,7 +5483,7 @@ export interface components {
             embedding_dimensions?: number | null;
             /**
              * Dialect Config
-             * @description 引擎与模型族方言覆盖配置
+             * @description 协议参数与方言覆盖配置
              * @example {}
              */
             dialect_config?: {
@@ -5684,34 +5497,6 @@ export interface components {
              *     ]
              */
             default_slots?: components["schemas"]["ModelDefaultSlot"][];
-            /**
-             * Endpoint Count
-             * @description 已启用的物理副本节点数量
-             * @default 0
-             * @example 1
-             */
-            endpoint_count: number;
-            /**
-             * Primary Provider Id
-             * @description 最高优先级物理节点所属推理通道 ID
-             * @example 1
-             * @example null
-             */
-            primary_provider_id?: number | null;
-            /**
-             * Primary Provider Name
-             * @description 最高优先级物理节点所属推理通道名称
-             * @example 内网 vLLM
-             * @example null
-             */
-            primary_provider_name?: string | null;
-            /**
-             * Primary External Id
-             * @description 最高优先级物理节点的上游模型 ID
-             * @example Qwen3-32B
-             * @example null
-             */
-            primary_external_id?: string | null;
             /**
              * Selectable
              * @description 当以 usable 视图查询时表示当前上下文是否可选
@@ -5799,20 +5584,20 @@ export interface components {
         ModelProbeIn: {
             /**
              * Capabilities
-             * @description 要并发验证的能力列表；省略时验证模型已声明的全部能力或默认基础能力
+             * @description 要验证的能力列表；省略时按模型模态自动探测默认能力矩阵
              * @example [
              *       "text",
              *       "streaming",
              *       "tools"
              *     ]
              */
-            capabilities?: ("text" | "vision" | "tools" | "streaming" | "structured_output" | "reasoning" | "embedding" | "rerank" | "ocr")[] | null;
+            capabilities?: ("text" | "vision" | "tools" | "streaming" | "structured_output" | "reasoning" | "embedding" | "rerank")[] | null;
         };
         /** ModelProbeOut */
         ModelProbeOut: {
             /**
              * Results
-             * @description 各项能力的并发验证结果列表
+             * @description 各项能力的验证结果列表
              * @example []
              */
             results: components["schemas"]["CapabilityTestOut"][];
@@ -5825,7 +5610,28 @@ export interface components {
              *     ]
              */
             verified_capabilities: components["schemas"]["ModelCapability"][];
+            /**
+             * Effective Capabilities
+             * @description 结合自动探测与人工覆写后的当前生效能力
+             * @example [
+             *       "text",
+             *       "streaming"
+             *     ]
+             */
+            effective_capabilities?: components["schemas"]["ModelCapability"][];
+            /**
+             * @description 探测完成后的模型状态
+             * @default verified
+             * @example verified
+             */
+            probe_status: components["schemas"]["ModelProbeStatus"];
         };
+        /**
+         * ModelProbeStatus
+         * @description 模型后台自动能力探测状态。
+         * @enum {string}
+         */
+        ModelProbeStatus: "idle" | "queued" | "probing" | "verified" | "failed";
         /** ModelTestOut */
         ModelTestOut: {
             /**
@@ -5840,12 +5646,6 @@ export interface components {
              * @example 1
              */
             model_id: number;
-            /**
-             * Endpoint Id
-             * @description 命中的物理节点 ID
-             * @example 1
-             */
-            endpoint_id?: number | null;
             /**
              * External Id
              * @description 上游模型 ID
@@ -5921,6 +5721,18 @@ export interface components {
         /** ModelUpdateIn */
         ModelUpdateIn: {
             /**
+             * Provider Id
+             * @description 所属推理通道连接 ID
+             * @example 1
+             */
+            provider_id?: number | null;
+            /**
+             * External Id
+             * @description 上游模型 ID
+             * @example Qwen3-32B
+             */
+            external_id?: string | null;
+            /**
              * Display Name
              * @description 模型显示名称
              * @example Qwen3 32B
@@ -5932,19 +5744,15 @@ export interface components {
              */
             model_kind?: components["schemas"]["ModelKind"] | null;
             /**
-             * @description 模型族预设标识
-             * @example qwen
+             * Capability Overrides
+             * @description 人工能力覆写（true 强制开启，false 强制关闭）
+             * @example {
+             *       "vision": false
+             *     }
              */
-            model_family?: components["schemas"]["ModelFamily"] | null;
-            /**
-             * Capabilities
-             * @description 模型声明的能力标签
-             * @example [
-             *       "text",
-             *       "tools"
-             *     ]
-             */
-            capabilities?: components["schemas"]["ModelCapability"][] | null;
+            capability_overrides?: {
+                [key: string]: boolean;
+            } | null;
             /**
              * Context Window
              * @description 上下文窗口大小（Token 数）
@@ -5965,7 +5773,7 @@ export interface components {
             embedding_dimensions?: number | null;
             /**
              * Dialect Config
-             * @description 引擎与模型族方言覆盖配置
+             * @description 协议参数与方言覆盖配置
              * @example {}
              */
             dialect_config?: {
@@ -6149,7 +5957,7 @@ export interface components {
         };
         /**
          * ProviderAuthType
-         * @description 内网模型通道支持的认证策略。
+         * @description 模型通道支持的认证策略。
          * @enum {string}
          */
         ProviderAuthType: "none" | "bearer" | "api_key_header" | "static_headers" | "oauth2_client_credentials" | "hmac_ak_sk";
@@ -6157,14 +5965,14 @@ export interface components {
         ProviderCreateIn: {
             /**
              * Name
-             * @description 内网推理通道连接名称
-             * @example 内网 vLLM 集群 A
+             * @description 推理通道连接名称
+             * @example 内网 OpenAI 推理通道
              */
             name: string;
             /**
-             * @description 推理引擎或协议类型
-             * @default openai_compatible
-             * @example vllm
+             * @description 上游协议类型
+             * @default openai_chat
+             * @example openai_chat
              */
             kind: components["schemas"]["ProviderKind"];
             /**
@@ -6260,12 +6068,6 @@ export interface components {
              */
             verify_ssl: boolean;
             /**
-             * Ca Bundle Path
-             * @description 内网私有 CA 证书路径
-             * @example /etc/ssl/certs/intranet-ca.pem
-             */
-            ca_bundle_path?: string | null;
-            /**
              * Max Concurrency
              * @description 单通道最大在途请求并发数
              * @example 32
@@ -6274,7 +6076,7 @@ export interface components {
             /**
              * Remark
              * @description 备注
-             * @example 昇腾 910B 推理集群
+             * @example 内网推理通道
              */
             remark?: string | null;
             /**
@@ -6288,32 +6090,32 @@ export interface components {
         };
         /**
          * ProviderKind
-         * @description 受支持的内网推理引擎与兼容协议类型。
+         * @description 受支持的推理网关与开放协议类型。
          * @enum {string}
          */
-        ProviderKind: "openai_compatible" | "vllm" | "sglang" | "mindie" | "tei" | "paddleocr";
+        ProviderKind: "openai_chat" | "openai_responses";
         /** ProviderKindOut */
         ProviderKindOut: {
             /**
-             * @description 推理引擎或协议类型标识
-             * @example vllm
+             * @description 上游协议类型标识
+             * @example openai_chat
              */
             kind: components["schemas"]["ProviderKind"];
             /**
              * Display Name
-             * @description 引擎或协议显示名称
-             * @example vLLM
+             * @description 协议显示名称
+             * @example OpenAI Chat Completions 兼容
              */
             display_name: string;
             /**
              * Description
              * @description 适用场景简述
-             * @example 高性能开源推理引擎，支持 APC 前缀缓存与受限解码
+             * @example 标准 /chat/completions、/embeddings、/rerank 兼容协议
              */
             description: string;
             /**
              * Supported Model Kinds
-             * @description 该引擎常见支持的模型模态
+             * @description 该协议常见支持的模型模态
              * @example [
              *       "chat",
              *       "embedding",
@@ -6339,12 +6141,12 @@ export interface components {
             /**
              * Name
              * @description 供应商连接名称
-             * @example 内网 vLLM 集群 A
+             * @example 内网 OpenAI 推理通道
              */
             name: string;
             /**
-             * @description 推理引擎或协议类型
-             * @example vllm
+             * @description 上游协议类型
+             * @example openai_chat
              */
             kind: components["schemas"]["ProviderKind"];
             /**
@@ -6402,12 +6204,6 @@ export interface components {
              * @example true
              */
             verify_ssl: boolean;
-            /**
-             * Ca Bundle Path
-             * @description 内网私有 CA 证书路径
-             * @example null
-             */
-            ca_bundle_path?: string | null;
             /**
              * Max Concurrency
              * @description 单通道最大在途请求并发数
@@ -6483,13 +6279,13 @@ export interface components {
         ProviderUpdateIn: {
             /**
              * Name
-             * @description 内网推理通道连接名称
-             * @example 内网 vLLM 集群 B
+             * @description 推理通道连接名称
+             * @example DeepSeek 通道
              */
             name?: string | null;
             /**
-             * @description 推理引擎或协议类型
-             * @example sglang
+             * @description 上游协议类型
+             * @example openai_responses
              */
             kind?: components["schemas"]["ProviderKind"] | null;
             /**
@@ -6577,12 +6373,6 @@ export interface components {
              * @example false
              */
             verify_ssl?: boolean | null;
-            /**
-             * Ca Bundle Path
-             * @description 内网私有 CA 证书路径
-             * @example /etc/ssl/certs/intranet-ca.pem
-             */
-            ca_bundle_path?: string | null;
             /**
              * Max Concurrency
              * @description 单通道最大在途请求并发数；null 清除上限
@@ -10874,13 +10664,15 @@ export interface operations {
             query?: {
                 /** @description 仅返回已启用且通过探活校验的可用模型 */
                 available_only?: boolean;
-                /** @description 按模型能力筛选 */
+                /** @description 按模型模态类别筛选 */
+                model_kind?: components["schemas"]["ModelKind"] | null;
+                /** @description 按模型生效能力筛选 */
                 capability?: components["schemas"]["ModelCapability"] | null;
-                /** @description 按接入点所属供应商 ID 筛选 */
+                /** @description 按所属供应商 ID 筛选 */
                 provider_id?: number | null;
                 /** @description 按启用状态筛选 */
                 enabled?: boolean | null;
-                /** @description 按名称、别名或远端模型标识检索 */
+                /** @description 按名称或上游模型标识检索 */
                 q?: string | null;
                 /** @description 页码 */
                 page?: number;
@@ -11157,170 +10949,6 @@ export interface operations {
             };
             path: {
                 model_id: number;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            204: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    list_model_endpoints_route_api_v2_models__model_id__endpoints_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                model_id: number;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ModelEndpointOut"][];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    add_model_endpoint_route_api_v2_models__model_id__endpoints_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                model_id: number;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ModelEndpointIn"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ModelEndpointOut"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    update_model_endpoint_route_api_v2_models__model_id__endpoints__endpoint_id__update_post: {
-        parameters: {
-            query?: never;
-            header?: {
-                "If-Match"?: string | null;
-            };
-            path: {
-                model_id: number;
-                endpoint_id: number;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ModelEndpointUpdateIn"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ModelEndpointOut"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    delete_model_endpoint_route_api_v2_models__model_id__endpoints__endpoint_id__delete_post: {
-        parameters: {
-            query?: never;
-            header?: {
-                "If-Match"?: string | null;
-            };
-            path: {
-                model_id: number;
-                endpoint_id: number;
             };
             cookie?: never;
         };

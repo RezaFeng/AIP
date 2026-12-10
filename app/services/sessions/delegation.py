@@ -25,7 +25,7 @@ from app.core.settings import RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import shanghai_now
-from app.models.provider import ModelCatalog
+from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage, RunInterrupt
 from app.services.agents.access import accessible_agent_filter, can_access_run_agent, can_invoke_agent
 from app.services.agents.spec import normalize_delegation_card, render_agent_prompt
@@ -36,8 +36,7 @@ from app.services.harness.context import estimate_text_tokens
 from app.services.mcp.bindings import list_authorized_agent_mcp_summaries
 from app.services.providers.availability import (
     check_model_eligibility,
-    load_primary_endpoints_batch,
-    resolve_primary_endpoint_and_provider,
+    effective_capabilities,
 )
 from app.services.runs.hooks import (
     register_interrupt_persisted_listener,
@@ -268,21 +267,16 @@ async def load_delegatable_roster(
         conditions.append(AgentConfig.id.in_(ids))
     rows = (
         await db.execute(
-            select(AgentConfig, ModelCatalog)
+            select(AgentConfig, ModelCatalog, ProviderConnection)
             .outerjoin(ModelCatalog, ModelCatalog.id == AgentConfig.default_model_id)
+            .outerjoin(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
             .where(*conditions)
             .order_by(AgentConfig.id)
         )
     ).all()
-    primaries = await load_primary_endpoints_batch(
-        db,
-        [model.id for _agent, model in rows if model is not None],
-        require_enabled=True,
-    )
     mentioned_set = {int(mid) for mid in mentioned_agent_ids if isinstance(mid, int) and mid > 0}
     eligible_pairs: list[tuple[AgentConfig, dict]] = []
-    for agent, model in rows:
-        provider = primaries[model.id][1] if (model is not None and model.id in primaries) else None
+    for agent, model, provider in rows:
         card = normalize_delegation_card(agent.delegation_card)
         mode = card["delegation_mode"]
         if mode == AgentDelegationMode.DISABLED.value:
@@ -517,8 +511,7 @@ async def _create_specialist_child_run(
     if card["workspace_mode"] == AgentWorkspaceMode.READONLY.value and workspace_mode != AgentWorkspaceMode.READONLY.value:
         raise ToolException(f"成员「{agent.name}」固定为只读模式，禁止提权为可写工作区")
     model = await db.get(ModelCatalog, agent.default_model_id)
-    pair = await resolve_primary_endpoint_and_provider(db, model.id, require_enabled=True) if model is not None else None
-    provider = pair[1] if pair is not None else None
+    provider = await db.get(ProviderConnection, model.provider_id) if model is not None else None
     issue = check_model_eligibility(
         model,
         provider,
@@ -532,7 +525,7 @@ async def _create_specialist_child_run(
         item.id in context_ids and item.media_type in {"image/png", "image/jpeg"} for item in artifacts
     )
     effective_context_ids = set(context_ids)
-    if has_image_context and ModelCapability.VISION not in (model.verified_capabilities or []):
+    if has_image_context and ModelCapability.VISION not in effective_capabilities(model):
         effective_context_ids = {
             item.id for item in artifacts if item.id in context_ids and item.media_type not in {"image/png", "image/jpeg"}
         }
@@ -605,8 +598,7 @@ async def _create_adhoc_subagent_run(
     run_settings: RunRuntimeSettings | None = None,
 ) -> AgentRun:
     model = await db.get(ModelCatalog, parent.model_id) if parent.model_id is not None else None
-    pair = await resolve_primary_endpoint_and_provider(db, model.id, require_enabled=True) if model is not None else None
-    provider = pair[1] if pair is not None else None
+    provider = await db.get(ProviderConnection, model.provider_id) if model is not None else None
     active_run = run_settings or RunRuntimeSettings()
     issue = check_model_eligibility(
         model,
@@ -621,7 +613,7 @@ async def _create_adhoc_subagent_run(
         item.id in context_ids and item.media_type in {"image/png", "image/jpeg"} for item in artifacts
     )
     effective_context_ids = set(context_ids)
-    if has_image_context and ModelCapability.VISION not in (model.verified_capabilities or []):
+    if has_image_context and ModelCapability.VISION not in effective_capabilities(model):
         effective_context_ids = {
             item.id for item in artifacts if item.id in context_ids and item.media_type not in {"image/png", "image/jpeg"}
         }
@@ -1211,8 +1203,7 @@ def make_send_message_to_subagent_tool(context: ToolContext) -> BaseTool:
                         )
                     else:
                         model = await db.get(ModelCatalog, target.model_id or parent_run.model_id)
-                        pair = await resolve_primary_endpoint_and_provider(db, model.id, require_enabled=True) if model is not None else None
-                        provider = pair[1] if pair is not None else None
+                        provider = await db.get(ProviderConnection, model.provider_id) if model is not None else None
                         issue = check_model_eligibility(
                             model,
                             provider,

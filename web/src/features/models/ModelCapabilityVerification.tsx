@@ -19,9 +19,7 @@ export function ModelCapabilityVerification({ model, capabilities, failureLabels
   onClose: () => void;
 }) {
   const [items, setItems] = useState<VerificationItem[]>(() =>
-    capabilities
-      .filter((item) => model.capabilities.includes(item.value))
-      .map((item) => ({ ...item, state: "pending" })),
+    capabilities.map((item) => ({ ...item, state: "pending" })),
   );
   const [phase, setPhase] = useState<"ready" | "running" | "finished">("ready");
   const [requestError, setRequestError] = useState("");
@@ -46,7 +44,7 @@ export function ModelCapabilityVerification({ model, capabilities, failureLabels
     setRequestError("");
     setItems((current) => current.map((item) => ({ ...item, state: "running", detail: undefined })));
     try {
-      const response = await testModelCapabilitiesBatch(model.id, items.map((item) => item.value));
+      const response = await testModelCapabilitiesBatch(model.id);
       if (!mounted.current) return;
       const resultByCap = new Map(response.results.map((entry) => [entry.capability, entry.result]));
       setItems((current) =>
@@ -101,8 +99,8 @@ export function ModelCapabilityVerification({ model, capabilities, failureLabels
           <Alert
             type="info"
             showIcon
-            message="内网算力并发探测"
-            description="将通过后端并发验证此模型已声明的全部能力（含已验证项），探测结果自动同步到模型目录。"
+            message="自动能力矩阵探测"
+            description="将按当前模型模态自动探测全部适用能力，并把实测结果同步到模型目录。"
           />
         )}
         {phase === "running" && (

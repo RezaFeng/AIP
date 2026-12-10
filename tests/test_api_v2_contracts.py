@@ -1,100 +1,51 @@
 # -*- coding: utf-8 -*-
 """API v2 全域核心契约测试：RFC 9457、ETag/If-Match、Idempotency-Key、纯 GET/POST、多槽位默认模型、异步评测与原生会话流。"""
 
-from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
-import httpx
-import pytest
 from langchain_core.messages import AIMessage
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+import pytest
 
 from app.core.enums.common import UserRole
-from app.core.password import hash_password
-from app.db.session import get_db_session
-from app.main import app
-from app.models.auth import Admin
-from app.models.base import Base
-from app.models.provider import ModelCatalog, ModelEndpoint, ProviderConnection
 from app.services.agents.prompt_history import claim_and_execute_next_evaluation
-from app.services.agents.service import ensure_system_default_agent
-from tests.support.models import ScriptedChatModel
+from tests.support.models import ScriptedChatModel, seed_model
+from tests.support.v2 import TestUserSpec, v2_test_env
+
+_V2_CONTRACT_USERS = (
+    TestUserSpec(id=1, username="v2-admin", role=UserRole.ADMIN),
+    TestUserSpec(id=2, username="v2-user", role=UserRole.USER),
+)
 
 
-@asynccontextmanager
-async def _v2_env(tmp_path: Path):
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'v2-contract.db'}")
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    async with sessions.begin() as db:
-        db.add(Admin(id=1, username="v2-admin", password=hash_password("StrongPass123!"), role=UserRole.ADMIN, status=1, is_deleted=0))
-        db.add(Admin(id=2, username="v2-user", password=hash_password("StrongPass123!"), role=UserRole.USER, status=1, is_deleted=0))
-        db.add(
-            ProviderConnection(
-                id=1,
-                name="ollama-local",
-                name_key="ollama-local",
-                kind="ollama",
-                base_url="http://127.0.0.1:11434/v1",
-                creator_id=1,
-                status=1,
-                is_deleted=0,
-            )
-        )
-        db.add(
-            ModelCatalog(
-                id=1,
-                display_name="Primary Chat",
-                capabilities=["text", "tools"],
-                verified_capabilities=["text", "tools"],
-                context_window=32768,
-                creator_id=1,
-                status=1,
-                is_deleted=0,
-            )
-        )
-        db.add(
-            ModelEndpoint(
-                model_id=1,
-                provider_id=1,
-                external_id="qwen3:8b",
-                weight=100,
-                priority=0,
-                enabled=True,
-                status=1,
-                is_deleted=0,
-            )
-        )
-    async with sessions() as db:
-        await ensure_system_default_agent(db, fallback_owner_id=1)
+def _seed_v2_contract_model(db) -> None:
+    seed_model(
+        db,
+        model_id=1,
+        provider_id=1,
+        provider_name="openai-local",
+        external_id="qwen3:8b",
+        display_name="Primary Chat",
+        creator_id=1,
+    )
 
-    async def override_db():
-        async with sessions() as db:
-            yield db
 
-    app.dependency_overrides[get_db_session] = override_db
-    try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
-            admin_login = await client.post("/api/v2/auth/tokens", json={"identifier": "v2-admin", "password": "StrongPass123!"})
-            assert admin_login.status_code == 201
-            admin_headers = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
-
-            user_login = await client.post("/api/v2/auth/tokens", json={"identifier": "v2-user", "password": "StrongPass123!"})
-            assert user_login.status_code == 201
-            user_headers = {"Authorization": f"Bearer {user_login.json()['access_token']}"}
-
-            yield sessions, client, admin_headers, user_headers
-    finally:
-        app.dependency_overrides.pop(get_db_session, None)
-        await engine.dispose()
+def _v2_env(tmp_path: Path):
+    return v2_test_env(
+        tmp_path,
+        db_name="v2-contract.db",
+        users=_V2_CONTRACT_USERS,
+        seed=_seed_v2_contract_model,
+        seed_default_agent=True,
+    )
 
 
 @pytest.mark.anyio
 async def test_health_probes_and_rfc9457_problem_detail(tmp_path: Path):
-    async with _v2_env(tmp_path) as (_sessions, client, admin_headers, _user_headers):
+    async with _v2_env(tmp_path) as env:
+        client = env.client
+        admin_headers = env.auth("v2-admin")
         live = await client.get("/health/live")
         assert live.status_code == 200
         assert live.json() == {"status": "ok"}
@@ -125,7 +76,9 @@ async def test_health_probes_and_rfc9457_problem_detail(tmp_path: Path):
 
 @pytest.mark.anyio
 async def test_etag_optimistic_locking_and_multi_slot_defaults(tmp_path: Path):
-    async with _v2_env(tmp_path) as (_sessions, client, admin_headers, _user_headers):
+    async with _v2_env(tmp_path) as env:
+        client = env.client
+        admin_headers = env.auth("v2-admin")
         # 读取模型返回 ETag: "v1"
         got = await client.get("/api/v2/models/1", headers=admin_headers)
         assert got.status_code == 200
@@ -179,7 +132,9 @@ async def test_etag_optimistic_locking_and_multi_slot_defaults(tmp_path: Path):
 
 @pytest.mark.anyio
 async def test_native_session_submit_idempotency_and_cursor_messages(tmp_path: Path):
-    async with _v2_env(tmp_path) as (_sessions, client, _admin_headers, user_headers):
+    async with _v2_env(tmp_path) as env:
+        client = env.client
+        user_headers = env.auth("v2-user")
         # 系统默认助手只读查询（无写副作用）
         default_agent = await client.get("/api/v2/platform/default-agent", headers=user_headers)
         assert default_agent.status_code == 200
@@ -225,7 +180,10 @@ async def test_native_session_submit_idempotency_and_cursor_messages(tmp_path: P
 
 @pytest.mark.anyio
 async def test_async_worker_prompt_evaluation_lifecycle(tmp_path: Path):
-    async with _v2_env(tmp_path) as (sessions, client, _admin_headers, user_headers):
+    async with _v2_env(tmp_path) as env:
+        sessions = env.sessions
+        client = env.client
+        user_headers = env.auth("v2-user")
         # 创建智能体并发布两个修订版
         created = await client.post(
             "/api/v2/agents",
@@ -305,7 +263,10 @@ async def test_async_worker_prompt_evaluation_lifecycle(tmp_path: Path):
 
 @pytest.mark.anyio
 async def test_browser_cookie_auth_bearer_sse_and_openapi_v2(tmp_path: Path):
-    async with _v2_env(tmp_path) as (sessions, client, _admin_headers, user_headers):
+    async with _v2_env(tmp_path) as env:
+        sessions = env.sessions
+        client = env.client
+        user_headers = env.auth("v2-user")
         # 1. 浏览器 Cookie 登录必须携带同源 Origin（无需旧 X-YP-Browser 头）
         no_origin = await client.post(
             "/api/v2/auth/sessions",

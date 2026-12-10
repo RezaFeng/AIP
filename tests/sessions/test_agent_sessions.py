@@ -1,63 +1,40 @@
 # -*- coding: utf-8 -*-
 """会话域 v2 测试：会话 CRUD、If-Match、原生提交（201 + SSE + Idempotency-Key）、游标消息、指标、授权撤回与检查点分叉。"""
 
-from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
-import httpx
-import pytest
 from langchain_core.messages import AIMessage
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+import pytest
 
 from app.core.config import get_config
 from app.core.enums.common import UserRole
-from app.core.password import hash_password
-from app.db.session import get_db_session
-from app.main import app
-from app.models.auth import Admin
-from app.models.base import Base
-from app.services.agents.service import ensure_system_default_agent
 from app.services.harness.engine import execute_text_run
 from app.services.sessions import protocol as session_protocol
 from tests.support.ag_ui import _submission_stream
-from tests.support.models import ScriptedChatModel, seed_model_with_endpoint
-
-
-@asynccontextmanager
-async def _sessions_env(tmp_path: Path):
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'sessions-v2.db'}")
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    async with sessions.begin() as db:
-        db.add(Admin(id=1, username="s-owner", password=hash_password("StrongPass123!"), role=UserRole.USER, status=1, is_deleted=0))
-        db.add(Admin(id=2, username="s-other", password=hash_password("StrongPass123!"), role=UserRole.USER, status=1, is_deleted=0))
-        seed_model_with_endpoint(db, model_id=1, provider_id=1, external_id="qwen3", display_name="Qwen3", creator_id=1)
-    async with sessions() as db:
-        await ensure_system_default_agent(db, fallback_owner_id=1)
-
-    async def override_db():
-        async with sessions() as db:
-            yield db
-
-    app.dependency_overrides[get_db_session] = override_db
-    try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
-            h1 = {"Authorization": f"Bearer {(await client.post('/api/v2/auth/tokens', json={'identifier': 's-owner', 'password': 'StrongPass123!'})).json()['access_token']}"}
-            h2 = {"Authorization": f"Bearer {(await client.post('/api/v2/auth/tokens', json={'identifier': 's-other', 'password': 'StrongPass123!'})).json()['access_token']}"}
-            yield sessions, client, h1, h2
-    finally:
-        app.dependency_overrides.pop(get_db_session, None)
-        await engine.dispose()
+from tests.support.models import ScriptedChatModel
+from tests.support.v2 import TestUserSpec, v2_test_env
 
 
 @pytest.mark.anyio
 async def test_session_lifecycle_messages_metrics_fork_and_grants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     checkpoint_path = tmp_path / "checkpoint.db"
     monkeypatch.setattr(get_config(), "CHECKPOINT_SQLITE_PATH", checkpoint_path)
-    async with _sessions_env(tmp_path) as (sessions, client, h1, h2):
+    async with v2_test_env(
+        tmp_path,
+        db_name="sessions-v2.db",
+        users=(
+            TestUserSpec(id=1, username="s-owner", role=UserRole.USER),
+            TestUserSpec(id=2, username="s-other", role=UserRole.USER),
+        ),
+        seed_default_model=True,
+        seed_default_agent=True,
+    ) as env:
+        sessions = env.sessions
+        client = env.client
+        h1 = env.auth("s-owner")
+        h2 = env.auth("s-other")
         # 创建与分页查询
         created = await client.post("/api/v2/sessions", headers=h1, json={"title": "季度复盘"})
         assert created.status_code == 201, created.text

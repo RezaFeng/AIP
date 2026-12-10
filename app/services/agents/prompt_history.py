@@ -17,6 +17,7 @@ from app.core.custom_exception import CustomException
 from app.core.enums.agent import EvaluationState
 from app.models.agent import AgentConfig, PromptEvaluation
 from app.models.base import shanghai_now
+from app.models.provider import ProviderConnection
 from app.schemas.agent import (
     AgentEvaluationCreateIn,
     AgentEvaluationOut,
@@ -25,11 +26,8 @@ from app.schemas.agent import (
 )
 from app.services.agents.revisions import read_agent_revision
 from app.services.agents.service import get_owned_agent, require_available_text_model
-from app.services.providers.availability import (
-    list_eligible_text_models,
-    resolve_primary_endpoint_and_provider,
-)
-from app.services.providers.gateway import build_chat_model, load_model_endpoints
+from app.services.providers.availability import list_eligible_text_models
+from app.services.providers.gateway import build_chat_model
 
 _MAX_CONCURRENT_EVAL_CALLS = 4
 _EVAL_LEASE_SECONDS = 300
@@ -87,10 +85,9 @@ async def enqueue_agent_evaluation(
             raise CustomException(status_code=409, error_code="MODEL_UNAVAILABLE", detail="当前无可用的文本模型用于评测")
         model = await require_available_text_model(db, eligible[0][0].id, cap, agent.thinking_mode)
 
-    primary = await resolve_primary_endpoint_and_provider(db, model.id, require_enabled=True)
-    if primary is None:
-        raise CustomException(status_code=409, error_code="MODEL_UNAVAILABLE", detail="模型缺少可用的推理通道节点")
-    ep, provider = primary
+    provider = await db.get(ProviderConnection, model.provider_id)
+    if provider is None or provider.is_deleted != 0 or provider.status != 1:
+        raise CustomException(status_code=409, error_code="MODEL_UNAVAILABLE", detail="模型所属推理通道不可用")
     timeout = min(agent.model_timeout_seconds or 30, provider.first_token_timeout_seconds, 30)
 
     report: dict[str, Any] = {
@@ -98,7 +95,7 @@ async def enqueue_agent_evaluation(
         "candidate": body.candidate_revision,
         "suite": "revision-eval-v2",
         "model_id": model.id,
-        "model_name": ep.external_id,
+        "model_name": model.external_id,
         "provider_id": provider.id,
         "temperature": str(agent.temperature),
         "thinking_mode": agent.thinking_mode,
@@ -417,12 +414,12 @@ async def claim_and_execute_next_evaluation(
                 adapter = model_factory()
             else:
                 model = await require_available_text_model(db, int(model_id), cap, agent.thinking_mode)
-                endpoints = await load_model_endpoints(db, model)
-                if not endpoints:
-                    raise RuntimeError("模型缺少可用物理节点")
+                provider = await db.get(ProviderConnection, model.provider_id)
+                if provider is None or provider.is_deleted != 0 or provider.status != 1:
+                    raise RuntimeError("模型所属推理通道不可用")
                 adapter = build_chat_model(
                     model,
-                    endpoints=endpoints,
+                    provider,
                     temperature=agent.temperature,
                     max_output_tokens=cap,
                     thinking_mode=agent.thinking_mode,

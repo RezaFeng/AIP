@@ -1,22 +1,21 @@
 import { modelAccessFailures } from "@/lib/model-failures";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  App as AntApp, Alert, AutoComplete, Button, Checkbox, Drawer, Dropdown, Empty, Form,
+  App as AntApp, Alert, AutoComplete, Button, Checkbox, Collapse, Drawer, Dropdown, Empty, Form,
   Input, InputNumber, Modal, Select, Skeleton, Space, Switch, Table, Tabs, Tag, Tooltip, Typography,
 } from "antd";
 import { useSearchParams } from "react-router-dom";
 import type { ColumnsType } from "antd/es/table";
-import { Activity, Check, CheckCircle2, MoreHorizontal, Network, Pencil, Plus, RefreshCw, Search, Star, Trash2, Unplug } from "lucide-react";
+import { Activity, Check, CheckCircle2, MoreHorizontal, Pencil, Plus, RefreshCw, Search, Star, Trash2, Unplug } from "lucide-react";
 import {
   createModel, createProvider, deleteModel, deleteProvider, discoverModels, importModels, listModels, listProviderKinds,
   listProviders, setDefaultModel, testModel, testModelCapability, testProvider, updateModel, updateProvider,
-  type DiscoveryResult, type Model, type ModelDefaultSlot, type ModelDraft, type ModelFamily, type ModelKind,
+  type DiscoveryResult, type Model, type ModelDefaultSlot, type ModelDraft, type ModelKind,
   type Provider, type ProviderAuthType, type ProviderDraft, type ProviderKind,
 } from "@/lib/api";
 import { PageHeader } from "@/components/ResourcePage";
 import { ModelCapabilityVerification } from "./ModelCapabilityVerification";
 import { ModelCallsDrawer } from "./ModelCallsDrawer";
-import { ModelEndpointsDrawer } from "./ModelEndpointsDrawer";
 import "@/styles/model-catalog.css";
 
 const allCapabilities = [
@@ -28,20 +27,13 @@ const allCapabilities = [
   { value: "reasoning", label: "深度思考" },
   { value: "embedding", label: "向量化" },
   { value: "rerank", label: "重排" },
-  { value: "ocr", label: "文档 OCR" },
 ];
 
 const capabilitiesByKind: Record<ModelKind, string[]> = {
   chat: ["text", "streaming", "tools", "structured_output", "vision", "reasoning"],
   embedding: ["embedding"],
   rerank: ["rerank"],
-  ocr: ["ocr"],
 };
-
-function defaultCapabilitiesForKind(kind: ModelKind): string[] {
-  if (kind === "chat") return ["text", "streaming", "tools"];
-  return [...capabilitiesByKind[kind]];
-}
 
 function capabilityOptionsForKind(kind: ModelKind) {
   const allowed = new Set(capabilitiesByKind[kind] || capabilitiesByKind.chat);
@@ -52,30 +44,12 @@ const modelKindOptions: { value: ModelKind; label: string }[] = [
   { value: "chat", label: "对话 / 推理 (Chat)" },
   { value: "embedding", label: "向量化 (Embedding)" },
   { value: "rerank", label: "重排 (Rerank)" },
-  { value: "ocr", label: "文档识别 (OCR)" },
 ];
 
 const modelKindLabels: Record<ModelKind, string> = {
   chat: "Chat",
   embedding: "Embedding",
   rerank: "Rerank",
-  ocr: "OCR",
-};
-
-const modelFamilyOptions: { value: ModelFamily; label: string }[] = [
-  { value: "general", label: "通用 (General)" },
-  { value: "qwen", label: "Qwen 通义千问" },
-  { value: "deepseek", label: "DeepSeek" },
-  { value: "minimax", label: "MiniMax" },
-  { value: "paddleocr", label: "PaddleOCR" },
-];
-
-const modelFamilyLabels: Record<ModelFamily, string> = {
-  general: "General",
-  qwen: "Qwen",
-  deepseek: "DeepSeek",
-  minimax: "MiniMax",
-  paddleocr: "PaddleOCR",
 };
 
 const defaultSlotLabels: Record<ModelDefaultSlot, string> = {
@@ -83,22 +57,20 @@ const defaultSlotLabels: Record<ModelDefaultSlot, string> = {
   summary_default: "默认摘要压缩",
   embedding_default: "默认 Embedding",
   rerank_default: "默认 Rerank",
-  ocr_default: "默认 OCR",
 };
 
 const slotsByKind: Record<ModelKind, ModelDefaultSlot[]> = {
   chat: ["chat_default", "summary_default"],
   embedding: ["embedding_default"],
   rerank: ["rerank_default"],
-  ocr: ["ocr_default"],
 };
 
 const authTypeOptions: { value: ProviderAuthType; label: string; description: string }[] = [
-  { value: "none", label: "无认证 (None)", description: "内网免鉴权推理服务，不附带额外认证头。" },
+  { value: "none", label: "无认证 (None)", description: "免鉴权推理服务，不附带额外认证头。" },
   { value: "bearer", label: "Bearer Token", description: "通过 Authorization: Bearer <token> 传递密钥。" },
   { value: "api_key_header", label: "自定义 API Key 请求头", description: "将密钥写入自定义请求头（如 X-Api-Key），支持可选值前缀。" },
   { value: "static_headers", label: "静态自定义请求头", description: "以加密 JSON 对象配置一个或多个固定敏感请求头。" },
-  { value: "oauth2_client_credentials", label: "OAuth2 Client Credentials", description: "使用客户端 ID 与密钥向内网认证中心换取并缓存访问令牌。" },
+  { value: "oauth2_client_credentials", label: "OAuth2 Client Credentials", description: "使用客户端 ID 与密钥向认证中心换取并缓存访问令牌。" },
   { value: "hmac_ak_sk", label: "HMAC / AK-SK 签名", description: "按时间戳与随机串对请求执行 HMAC-SHA256 签名。" },
 ];
 
@@ -130,32 +102,56 @@ function primaryCapabilityForKind(kind: ModelKind): string {
   return kind === "chat" ? "text" : kind;
 }
 
-function modelAvailability(model: Model): string {
-  if (model.availability_failure) return "暂不可用";
-  const primary = primaryCapabilityForKind(model.model_kind);
-  if (model.verified_capabilities.includes(primary)) {
-    return model.model_kind === "chat" ? "可用于 Agent" : "可用";
+function modelStatusView(row: Model, isProviderActive: boolean): { text: string; color: string; tooltip?: string } {
+  if (row.status !== 1 || !isProviderActive) {
+    return { text: "停用", color: "default" };
   }
-  return "待验证";
+  if (row.availability_failure) {
+    return {
+      text: "暂不可用",
+      color: "error",
+      tooltip: modelAccessFailures[row.availability_failure] || row.availability_failure,
+    };
+  }
+  if (row.probe_status === "queued") {
+    return { text: "排队探测中", color: "processing" };
+  }
+  if (row.probe_status === "probing") {
+    return { text: "探测中", color: "processing" };
+  }
+  if (row.probe_status === "failed") {
+    return { text: "探测失败", color: "error" };
+  }
+  const effective = row.effective_capabilities?.length ? row.effective_capabilities : row.verified_capabilities;
+  const primary = primaryCapabilityForKind(row.model_kind);
+  if (effective.includes(primary)) {
+    return { text: row.model_kind === "chat" ? "可用于 Agent" : "可用", color: "success" };
+  }
+  return { text: "待验证", color: "warning" };
 }
 
 function CapabilityTags({ model }: { model: Model }) {
+  const effective = model.effective_capabilities?.length ? model.effective_capabilities : model.verified_capabilities;
+  if (!effective.length) {
+    const emptyText = model.probe_status === "queued" || model.probe_status === "probing" ? "自动探测中…" : "待探测";
+    return <Typography.Text type="secondary">{emptyText}</Typography.Text>;
+  }
   return (
     <div className="catalog-capabilities">
-      {model.capabilities.length
-        ? model.capabilities.map((capability) => {
-            const verified = model.verified_capabilities.includes(capability);
-            const label = allCapabilities.find((item) => item.value === capability)?.label || capability;
-            return (
-              <Tooltip key={capability} title={`${label}：${verified ? "已验证" : "待验证"}`}>
-                <Tag className={`capability-tag capability-${capability}`} data-verified={verified}>
-                  {verified && <Check size={12} aria-hidden="true" />}
-                  {label}
-                </Tag>
-              </Tooltip>
-            );
-          })
-        : "待配置"}
+      {effective.map((capability) => {
+        const verified = model.verified_capabilities.includes(capability);
+        const forced = model.capability_overrides?.[capability] === true;
+        const label = allCapabilities.find((item) => item.value === capability)?.label || capability;
+        const tip = forced && !verified ? `${label}：人工强制启用` : `${label}：${verified ? "探测通过" : "人工覆写"}`;
+        return (
+          <Tooltip key={capability} title={tip}>
+            <Tag className={`capability-tag capability-${capability}`} data-verified={verified}>
+              {verified && <Check size={12} aria-hidden="true" />}
+              {label}
+            </Tag>
+          </Tooltip>
+        );
+      })}
     </div>
   );
 }
@@ -187,7 +183,6 @@ type ProviderFormValues = {
   first_token_timeout_seconds: number;
   stream_idle_timeout_seconds: number;
   verify_ssl: boolean;
-  ca_bundle_path?: string | null;
   max_concurrency?: number | null;
   remark?: string | null;
   enabled: boolean;
@@ -257,7 +252,6 @@ function ProviderEditor({ open, provider, kinds, onClose, onSaved }: {
         first_token_timeout_seconds: provider.first_token_timeout_seconds ?? 120,
         stream_idle_timeout_seconds: provider.stream_idle_timeout_seconds ?? 30,
         verify_ssl: provider.verify_ssl ?? true,
-        ca_bundle_path: provider.ca_bundle_path,
         max_concurrency: provider.max_concurrency,
         remark: provider.remark,
         enabled: provider.status === 1,
@@ -265,8 +259,7 @@ function ProviderEditor({ open, provider, kinds, onClose, onSaved }: {
     } else {
       const firstKind = kinds[0];
       form.setFieldsValue({
-        kind: firstKind?.kind || "vllm",
-        base_url: firstKind?.suggested_base_url || undefined,
+        kind: firstKind?.kind || "openai_chat",
         auth_type: "none",
         connect_timeout_seconds: 5,
         first_token_timeout_seconds: 120,
@@ -300,7 +293,6 @@ function ProviderEditor({ open, provider, kinds, onClose, onSaved }: {
         first_token_timeout_seconds: values.first_token_timeout_seconds,
         stream_idle_timeout_seconds: values.stream_idle_timeout_seconds,
         verify_ssl: values.verify_ssl,
-        ca_bundle_path: values.ca_bundle_path?.trim() || null,
         max_concurrency: values.max_concurrency ?? null,
         remark: values.remark?.trim() || null,
         status: values.enabled ? 1 : 0,
@@ -323,7 +315,6 @@ function ProviderEditor({ open, provider, kinds, onClose, onSaved }: {
         if (draft.first_token_timeout_seconds !== provider.first_token_timeout_seconds) changes.first_token_timeout_seconds = draft.first_token_timeout_seconds;
         if (draft.stream_idle_timeout_seconds !== provider.stream_idle_timeout_seconds) changes.stream_idle_timeout_seconds = draft.stream_idle_timeout_seconds;
         if (draft.verify_ssl !== provider.verify_ssl) changes.verify_ssl = draft.verify_ssl;
-        if ((draft.ca_bundle_path ?? null) !== (provider.ca_bundle_path ?? null)) changes.ca_bundle_path = draft.ca_bundle_path;
         if ((draft.max_concurrency ?? null) !== (provider.max_concurrency ?? null)) changes.max_concurrency = draft.max_concurrency;
         if ((draft.remark ?? null) !== (provider.remark ?? null)) changes.remark = draft.remark;
         if (draft.status !== provider.status) changes.status = draft.status;
@@ -341,7 +332,7 @@ function ProviderEditor({ open, provider, kinds, onClose, onSaved }: {
       } else {
         await createProvider({ ...draft, kind: values.kind });
       }
-      message.success(provider ? "推理通道已更新" : "推理通道已创建");
+      message.success(provider ? "协议通道已更新" : "协议通道已创建");
       onSaved();
     } catch (failure) {
       setError(errorText(failure));
@@ -352,7 +343,7 @@ function ProviderEditor({ open, provider, kinds, onClose, onSaved }: {
 
   return (
     <Drawer
-      title={provider ? "编辑内网推理通道" : "新建内网推理通道"}
+      title={provider ? "编辑协议通道" : "新建协议通道"}
       open={open}
       onClose={onClose}
       width="min(100vw, 560px)"
@@ -363,35 +354,29 @@ function ProviderEditor({ open, provider, kinds, onClose, onSaved }: {
           className="catalog-alert"
           type="info"
           showIcon
-          message="凭据与超时支持在线热更新，无需停用 Agent"
+          message="凭据、超时与并发上限支持在线热更新，无需停用 Agent"
         />
       )}
       {error && <Alert className="catalog-alert" type="error" showIcon message={error} />}
       <Form form={form} layout="vertical" requiredMark={false} onFinish={(values) => void save(values)}>
         <Form.Item
           name="kind"
-          label="推理引擎 / 协议类型"
-          rules={[{ required: true, message: "请选择推理引擎类型" }]}
+          label="上游协议类型"
+          rules={[{ required: true, message: "请选择协议类型" }]}
           extra={spec ? `${spec.description}（支持模态：${spec.supported_model_kinds.map((k) => modelKindLabels[k] || k).join(" / ")}）` : undefined}
         >
           <Select
-            placeholder="请选择推理引擎类型"
-            options={kinds.map((item) => ({ value: item.kind, label: `${item.display_name} (${item.kind})` }))}
-            onChange={(value) => {
-              if (!provider) {
-                const nextSpec = kinds.find((item) => item.kind === value);
-                if (nextSpec?.suggested_base_url) form.setFieldValue("base_url", nextSpec.suggested_base_url);
-              }
-            }}
+            placeholder="请选择协议类型"
+            options={kinds.map((item) => ({ value: item.kind, label: item.display_name }))}
           />
         </Form.Item>
 
         <Form.Item name="name" label="通道名称" rules={[{ required: true, whitespace: true, message: "请输入通道名称" }]}>
-          <Input maxLength={128} placeholder="例如：内网 vLLM 集群 A" />
+          <Input maxLength={128} placeholder="例如：vLLM 集群 A" />
         </Form.Item>
 
         <Form.Item name="base_url" label="服务根地址" rules={[{ required: true, whitespace: true, message: "请输入服务根地址" }]}>
-          <Input maxLength={512} placeholder={spec?.suggested_base_url || "例如：http://192.168.7.153:8000/v1"} />
+          <Input maxLength={512} placeholder={spec?.suggested_base_url || "例如：http://127.0.0.1:8000/v1"} />
         </Form.Item>
 
         <Form.Item name="auth_type" label="认证策略" extra={authSpec?.description} rules={[{ required: true }]}>
@@ -402,10 +387,10 @@ function ProviderEditor({ open, provider, kinds, onClose, onSaved }: {
           <Form.Item
             name="api_key"
             label="Bearer Token"
-            extra={provider?.has_api_key ? "已配置凭据；留空保留原值" : "填写推理网关或引擎的访问令牌"}
+            extra={provider?.has_api_key ? "已配置凭据；留空保留原值" : "填写推理网关或云服务的访问令牌"}
             rules={provider?.has_api_key ? undefined : [{ required: true, whitespace: true, message: "请输入 Bearer Token" }]}
           >
-            <Input.Password autoComplete="new-password" placeholder="sk-intranet-token" />
+            <Input.Password autoComplete="new-password" placeholder="sk-..." />
           </Form.Item>
         )}
 
@@ -526,20 +511,16 @@ function ProviderEditor({ open, provider, kinds, onClose, onSaved }: {
 
         <div className="catalog-section-title">TLS 与并发限流</div>
         <div className="catalog-form-row">
-          <Form.Item name="verify_ssl" label="校验 TLS 证书链" valuePropName="checked" extra="内网自签名 HTTPS 可关闭或配置私有 CA">
+          <Form.Item name="verify_ssl" label="校验 TLS 证书链" valuePropName="checked" extra="内网自签名 HTTPS 可关闭校验证书">
             <Switch />
           </Form.Item>
-          <Form.Item name="max_concurrency" label="单通道最大并发" extra="留空表示不限（1–4096）">
+          <Form.Item name="max_concurrency" label="单通道最大并发" extra="超出后排队等候槽位；留空表示不限">
             <InputNumber min={1} max={4096} precision={0} placeholder="例如：32" className="catalog-full-input" />
           </Form.Item>
         </div>
 
-        <Form.Item name="ca_bundle_path" label="内网私有 CA 证书路径（可选）">
-          <Input maxLength={512} placeholder="/etc/ssl/certs/intranet-ca.pem" />
-        </Form.Item>
-
         <Form.Item name="remark" label="备注">
-          <Input.TextArea rows={2} maxLength={512} placeholder="例如：昇腾 910B 推理集群，平台组维护" />
+          <Input.TextArea rows={2} maxLength={512} placeholder="例如：推理集群或云端网关备注" />
         </Form.Item>
 
         <Form.Item name="enabled" label="启用" valuePropName="checked">
@@ -550,7 +531,40 @@ function ProviderEditor({ open, provider, kinds, onClose, onSaved }: {
   );
 }
 
-type ModelValues = Omit<ModelDraft, "provider_id" | "status"> & { enabled: boolean };
+type OverrideMode = "auto" | "enable" | "disable";
+type ModelValues = {
+  provider_id: number;
+  external_id: string;
+  display_name: string;
+  model_kind: ModelKind;
+  context_window?: number | null;
+  max_output_tokens?: number | null;
+  embedding_dimensions?: number | null;
+  override_modes?: Record<string, OverrideMode>;
+  auto_probe?: boolean;
+  enabled: boolean;
+};
+
+function overridesToModes(overrides: Record<string, boolean> | undefined): Record<string, OverrideMode> {
+  const result: Record<string, OverrideMode> = {};
+  if (!overrides) return result;
+  for (const [cap, enabled] of Object.entries(overrides)) {
+    result[cap] = enabled ? "enable" : "disable";
+  }
+  return result;
+}
+
+function modesToOverrides(modes: Record<string, OverrideMode> | undefined, allowedCaps: string[]): Record<string, boolean> {
+  const allowed = new Set(allowedCaps);
+  const result: Record<string, boolean> = {};
+  if (!modes) return result;
+  for (const [cap, mode] of Object.entries(modes)) {
+    if (!allowed.has(cap)) continue;
+    if (mode === "enable") result[cap] = true;
+    else if (mode === "disable") result[cap] = false;
+  }
+  return result;
+}
 
 function ModelEditor({ open, model, providers, initialProvider, onClose, onSaved }: {
   open: boolean;
@@ -561,7 +575,7 @@ function ModelEditor({ open, model, providers, initialProvider, onClose, onSaved
   onSaved: () => void;
 }) {
   const { message } = AntApp.useApp();
-  const [form] = Form.useForm<ModelValues & { provider_id: number }>();
+  const [form] = Form.useForm<ModelValues>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const providerId = Form.useWatch("provider_id", form);
@@ -583,19 +597,18 @@ function ModelEditor({ open, model, providers, initialProvider, onClose, onSaved
         external_id: model.external_id,
         display_name: model.display_name,
         model_kind: model.model_kind || "chat",
-        model_family: model.model_family || "general",
-        capabilities: model.capabilities,
         context_window: model.context_window,
         max_output_tokens: model.max_output_tokens,
         embedding_dimensions: model.embedding_dimensions,
+        override_modes: overridesToModes(model.capability_overrides),
         enabled: model.status === 1,
       });
     } else {
       form.setFieldsValue({
         provider_id: initialProvider,
         model_kind: "chat",
-        model_family: "general",
-        capabilities: defaultCapabilitiesForKind("chat"),
+        override_modes: {},
+        auto_probe: true,
         enabled: true,
       });
     }
@@ -613,7 +626,7 @@ function ModelEditor({ open, model, providers, initialProvider, onClose, onSaved
       .then((result) => {
         if (!active) return;
         if (!result.available) {
-          setDiscoveryError(`模型发现暂不可用：${failureLabels[result.failure || ""] || "推理通道未提供可用列表"}。可重试，或手动填写模型标识。`);
+          setDiscoveryError(`模型发现暂不可用：${failureLabels[result.failure || ""] || "通道未提供可用列表"}。可重试，或手动填写模型标识。`);
           return;
         }
         setDiscovered(result.models);
@@ -638,13 +651,6 @@ function ModelEditor({ open, model, providers, initialProvider, onClose, onSaved
     setDiscoveryError("");
   }
 
-  function changeKind(nextKind: ModelKind) {
-    form.setFieldValue("capabilities", defaultCapabilitiesForKind(nextKind));
-    if (nextKind === "ocr") {
-      form.setFieldValue("model_family", "paddleocr");
-    }
-  }
-
   function chooseModel(externalId: string) {
     const selected = discovered.find((item) => item.external_id === externalId);
     if (!selected) return;
@@ -653,28 +659,25 @@ function ModelEditor({ open, model, providers, initialProvider, onClose, onSaved
     automaticName.current = selected.display_name;
     if (selected.inferred_kind) {
       form.setFieldValue("model_kind", selected.inferred_kind);
-      form.setFieldValue("capabilities", defaultCapabilitiesForKind(selected.inferred_kind));
-    }
-    if (selected.inferred_family) {
-      form.setFieldValue("model_family", selected.inferred_family);
     }
   }
 
-  async function save(values: ModelValues & { provider_id: number }) {
+  async function save(values: ModelValues) {
     setSaving(true);
     setError("");
     try {
       const kind: ModelKind = values.model_kind || "chat";
+      const overrides = modesToOverrides(values.override_modes, capabilitiesByKind[kind] || []);
       const draft: ModelDraft = {
         provider_id: values.provider_id,
         external_id: values.external_id.trim(),
         display_name: values.display_name.trim(),
         model_kind: kind,
-        model_family: values.model_family || "general",
-        capabilities: values.capabilities || [],
+        capability_overrides: overrides,
         context_window: values.context_window || null,
         max_output_tokens: kind === "chat" ? values.max_output_tokens || null : null,
         embedding_dimensions: kind === "embedding" ? values.embedding_dimensions || null : null,
+        auto_probe: values.auto_probe ?? true,
         status: values.enabled ? 1 : 0,
       };
       if (model) {
@@ -682,8 +685,7 @@ function ModelEditor({ open, model, providers, initialProvider, onClose, onSaved
         if (draft.external_id !== model.external_id) changes.external_id = draft.external_id;
         if (draft.display_name !== model.display_name) changes.display_name = draft.display_name;
         if (draft.model_kind !== model.model_kind) changes.model_kind = draft.model_kind;
-        if (draft.model_family !== model.model_family) changes.model_family = draft.model_family;
-        if (JSON.stringify(draft.capabilities) !== JSON.stringify(model.capabilities)) changes.capabilities = draft.capabilities;
+        if (JSON.stringify(overrides) !== JSON.stringify(model.capability_overrides || {})) changes.capability_overrides = overrides;
         if ((draft.context_window ?? null) !== (model.context_window ?? null)) changes.context_window = draft.context_window;
         if ((draft.max_output_tokens ?? null) !== (model.max_output_tokens ?? null)) changes.max_output_tokens = draft.max_output_tokens;
         if ((draft.embedding_dimensions ?? null) !== (model.embedding_dimensions ?? null)) changes.embedding_dimensions = draft.embedding_dimensions;
@@ -696,7 +698,7 @@ function ModelEditor({ open, model, providers, initialProvider, onClose, onSaved
       } else {
         await createModel(draft);
       }
-      message.success(model ? "模型已更新" : "模型已录入");
+      message.success(model ? "模型已更新" : draft.auto_probe ? "模型已录入，后台串行能力探测已入队" : "模型已录入");
       onSaved();
     } catch (failure) {
       setError(errorText(failure));
@@ -704,6 +706,8 @@ function ModelEditor({ open, model, providers, initialProvider, onClose, onSaved
       setSaving(false);
     }
   }
+
+  const overrideOptions = capabilityOptionsForKind(modelKind);
 
   return (
     <Drawer
@@ -715,7 +719,7 @@ function ModelEditor({ open, model, providers, initialProvider, onClose, onSaved
     >
       {error && <Alert className="catalog-alert" type="error" showIcon message={error} />}
       <Form form={form} layout="vertical" requiredMark={false} onFinish={(values) => void save(values)}>
-        <Form.Item name="provider_id" label="主推理通道" rules={[{ required: true, message: "请选择推理通道" }]}>
+        <Form.Item name="provider_id" label="所属协议通道" rules={[{ required: true, message: "请选择协议通道" }]}>
           <Select
             placeholder="选择通道后自动发现模型"
             disabled={Boolean(model)}
@@ -729,17 +733,17 @@ function ModelEditor({ open, model, providers, initialProvider, onClose, onSaved
           label="上游模型 ID"
           extra={
             model ? (
-              "推理引擎实际暴露的模型标识；显示名称可自行命名。"
+              "上游接口实际暴露的模型标识；显示名称可自行命名。"
             ) : (
               <>
                 <span role="status">
                   {!providerId
-                    ? "先选择推理通道，随后可搜索并选择模型，自动推断模态与模型族。"
+                    ? "先选择协议通道，随后可搜索并选择模型，自动推断模态。"
                     : discovering
                       ? "正在从该通道发现模型…"
                       : discoveryError ||
                         (discovered.length
-                          ? `已发现 ${discovered.length} 个模型，选择后自动带入 ID、模态与模型族；已录入的模型不可重复选择。`
+                          ? `已发现 ${discovered.length} 个模型，选择后自动带入 ID 与模态；已录入的模型不可重复选择。`
                           : "未发现可用模型，可重试或手动填写模型标识。")}
                 </span>
                 {providerId && !discovering && (
@@ -765,7 +769,7 @@ function ModelEditor({ open, model, providers, initialProvider, onClose, onSaved
               }))}
               filterOption={(input, option) => String(option?.label || "").toLocaleLowerCase().includes(input.toLocaleLowerCase())}
               onSelect={chooseModel}
-              placeholder={!providerId ? "请先选择推理通道" : discovering ? "正在发现模型…" : "搜索并选择模型，或填写模型 ID"}
+              placeholder={!providerId ? "请先选择协议通道" : discovering ? "正在发现模型…" : "搜索并选择模型，或填写模型 ID"}
             >
               <Input maxLength={255} aria-label="上游模型 ID" />
             </AutoComplete>
@@ -776,21 +780,8 @@ function ModelEditor({ open, model, providers, initialProvider, onClose, onSaved
           <Input maxLength={128} />
         </Form.Item>
 
-        <div className="catalog-form-row">
-          <Form.Item name="model_kind" label="模型模态" rules={[{ required: true }]}>
-            <Select options={modelKindOptions} onChange={(val: ModelKind) => changeKind(val)} />
-          </Form.Item>
-          <Form.Item name="model_family" label="模型族预设" rules={[{ required: true }]}>
-            <Select options={modelFamilyOptions} />
-          </Form.Item>
-        </div>
-
-        <Form.Item
-          name="capabilities"
-          label="声明能力"
-          extra="按所选模态自动匹配默认能力；Agent 对话需验证文本能力，调用工具需验证工具能力。"
-        >
-          <Select mode="multiple" options={capabilityOptionsForKind(modelKind)} />
+        <Form.Item name="model_kind" label="模型模态" rules={[{ required: true }]}>
+          <Select options={modelKindOptions} />
         </Form.Item>
 
         <div className="catalog-form-row">
@@ -809,6 +800,37 @@ function ModelEditor({ open, model, providers, initialProvider, onClose, onSaved
           )}
         </div>
 
+        <Collapse
+          ghost
+          items={[
+            {
+              key: "overrides",
+              label: "高级能力覆写（默认跟随自动探测结果）",
+              children: (
+                <div className="catalog-form-row">
+                  {overrideOptions.map((cap) => (
+                    <Form.Item key={cap.value} name={["override_modes", cap.value]} label={cap.label} initialValue="auto">
+                      <Select
+                        options={[
+                          { value: "auto", label: "跟随自动探测" },
+                          { value: "enable", label: "强制启用" },
+                          { value: "disable", label: "强制禁用" },
+                        ]}
+                      />
+                    </Form.Item>
+                  ))}
+                </div>
+              ),
+            },
+          ]}
+        />
+
+        {!model && (
+          <Form.Item name="auto_probe" label="录入后后台自动探测全部能力" valuePropName="checked">
+            <Switch />
+          </Form.Item>
+        )}
+
         <Form.Item name="enabled" label="启用" valuePropName="checked">
           <Switch />
         </Form.Item>
@@ -825,7 +847,7 @@ export default function ModelCatalog() {
   const providerFilter = Number.isSafeInteger(providerId) && providerId > 0 ? providerId : undefined;
   const rawKind = params.get("kind");
   const kindFilter: ModelKind | undefined =
-    rawKind === "chat" || rawKind === "embedding" || rawKind === "rerank" || rawKind === "ocr" ? rawKind : undefined;
+    rawKind === "chat" || rawKind === "embedding" || rawKind === "rerank" ? rawKind : undefined;
   const query = params.get("q") ?? "";
 
   const [providers, setProviders] = useState<Provider[]>([]);
@@ -838,29 +860,46 @@ export default function ModelCatalog() {
   const [modelEditor, setModelEditor] = useState<Model | "new" | null>(null);
   const [discovery, setDiscovery] = useState<{ provider: Provider; result: DiscoveryResult } | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
+  const [importAutoProbe, setImportAutoProbe] = useState(true);
   const [testResult, setTestResult] = useState("");
   const [verificationModel, setVerificationModel] = useState<Model | null>(null);
-  const [endpointsModel, setEndpointsModel] = useState<Model | null>(null);
   const [callsModel, setCallsModel] = useState<Model | null>(null);
+
+  const fetchAll = useCallback(async () => {
+    const [nextProviders, nextKinds, nextModels] = await Promise.all([listProviders(), listProviderKinds(), listModels()]);
+    setProviders(nextProviders);
+    setKinds(nextKinds);
+    setModels(nextModels);
+  }, []);
 
   const reload = useCallback(async () => {
     setLoading(true);
     setError("");
     try {
-      const [nextProviders, nextKinds, nextModels] = await Promise.all([listProviders(), listProviderKinds(), listModels()]);
-      setProviders(nextProviders);
-      setKinds(nextKinds);
-      setModels(nextModels);
+      await fetchAll();
     } catch (failure) {
       setError(errorText(failure));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [fetchAll]);
 
   useEffect(() => {
     void reload();
   }, [reload]);
+
+  const hasActiveProbes = useMemo(
+    () => models.some((item) => item.probe_status === "queued" || item.probe_status === "probing"),
+    [models],
+  );
+
+  useEffect(() => {
+    if (!hasActiveProbes) return;
+    const timer = window.setInterval(() => {
+      void fetchAll().catch(() => {});
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [fetchAll, hasActiveProbes]);
 
   async function perform(key: string, action: () => Promise<unknown>, success: string) {
     setBusy(key);
@@ -903,6 +942,7 @@ export default function ModelCatalog() {
       const result = await discoverModels(provider.id);
       setDiscovery({ provider, result });
       setSelected([]);
+      setImportAutoProbe(true);
     } catch (failure) {
       setError(errorText(failure));
     } finally {
@@ -916,7 +956,7 @@ export default function ModelCatalog() {
         (model) =>
           (providerFilter === undefined || model.provider_id === providerFilter) &&
           (kindFilter === undefined || model.model_kind === kindFilter) &&
-          `${model.display_name} ${model.external_id} ${model.model_family}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()),
+          `${model.display_name} ${model.external_id}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()),
       ),
     [kindFilter, models, providerFilter, query],
   );
@@ -948,7 +988,7 @@ export default function ModelCatalog() {
   function providerActions(row: Provider) {
     return (
       <Space size="small">
-        <Tooltip title="发现模型">
+        <Tooltip title="发现并批量导入模型">
           <Button aria-label={`发现模型 ${row.name}`} icon={<Search size={16} />} loading={busy === `discover-${row.id}`} onClick={() => void discover(row)} />
         </Tooltip>
         <Tooltip title="测试连通性">
@@ -997,8 +1037,7 @@ export default function ModelCatalog() {
             items: [
               {
                 key: "all",
-                label: "一键并发验证已声明能力",
-                disabled: !kindCaps.some((item) => row.capabilities.includes(item.value)),
+                label: "一键全量自动探测",
                 onClick: () => setVerificationModel(row),
               },
               { type: "divider" },
@@ -1012,7 +1051,7 @@ export default function ModelCatalog() {
           trigger={["click"]}
           disabled={verificationDisabled}
         >
-          <Tooltip title="能力验证">
+          <Tooltip title="能力验证与自动探测">
             <Button aria-label={`验证能力 ${row.display_name}`} disabled={verificationDisabled} icon={<CheckCircle2 size={16} />} loading={busy === `model-${row.id}`} />
           </Tooltip>
         </Dropdown>
@@ -1020,12 +1059,15 @@ export default function ModelCatalog() {
         {allowedSlots.length > 1 ? (
           <Dropdown
             menu={{
-              items: allowedSlots.map((slot) => ({
-                key: slot,
-                label: `设为${defaultSlotLabels[slot]}${row.default_slot === slot ? "（当前）" : ""}`,
-                disabled: row.default_slot === slot,
-                onClick: () => void perform(`default-${row.id}-${slot}`, () => setDefaultModel(row.id, slot), `已设为${defaultSlotLabels[slot]}`),
-              })),
+              items: allowedSlots.map((slot) => {
+                const isBound = (row.default_slots ?? []).includes(slot) || row.default_slot === slot;
+                return {
+                  key: slot,
+                  label: `设为${defaultSlotLabels[slot]}${isBound ? "（当前）" : ""}`,
+                  disabled: isBound,
+                  onClick: () => void perform(`default-${row.id}-${slot}`, () => setDefaultModel(row.id, slot), `已设为${defaultSlotLabels[slot]}`),
+                };
+              }),
             }}
             trigger={["click"]}
             disabled={slotDisabled}
@@ -1039,7 +1081,7 @@ export default function ModelCatalog() {
             <Button
               aria-label={`设为默认 ${row.display_name}`}
               icon={<Star size={16} />}
-              disabled={slotDisabled || row.default_slot === allowedSlots[0]}
+              disabled={slotDisabled || (row.default_slots ?? []).includes(allowedSlots[0]) || row.default_slot === allowedSlots[0]}
               onClick={() =>
                 void perform(
                   `default-${row.id}-${allowedSlots[0]}`,
@@ -1059,12 +1101,6 @@ export default function ModelCatalog() {
                 label: "测试基础推理连通性",
                 disabled: row.status !== 1 || !providerEnabled(row.provider_id),
                 onClick: () => void probe(`test-${row.id}`, () => testModel(row.id), row.display_name),
-              },
-              {
-                key: "endpoints",
-                label: `物理副本节点 (${row.endpoint_count ?? 1})`,
-                icon: <Network size={14} />,
-                onClick: () => setEndpointsModel(row),
               },
               {
                 key: "calls",
@@ -1102,7 +1138,7 @@ export default function ModelCatalog() {
 
   const providerColumns: ColumnsType<Provider> = [
     {
-      title: "推理通道",
+      title: "协议通道",
       dataIndex: "name",
       key: "name",
       render: (value: string, row) => (
@@ -1113,9 +1149,9 @@ export default function ModelCatalog() {
       ),
     },
     {
-      title: "推理引擎",
+      title: "协议类型",
       key: "kind",
-      width: 140,
+      width: 220,
       render: (_, row) => kinds.find((kind) => kind.kind === row.kind)?.display_name || row.kind,
     },
     {
@@ -1167,27 +1203,22 @@ export default function ModelCatalog() {
             {!row.default_slot && row.is_default && <Tag color="blue">默认对话</Tag>}
           </strong>
           <span>
-            {row.external_id} · {modelKindLabels[row.model_kind] || row.model_kind} · {modelFamilyLabels[row.model_family] || row.model_family}
+            {row.external_id} · {modelKindLabels[row.model_kind] || row.model_kind}
           </span>
         </div>
       ),
     },
     {
-      title: "主通道 / 节点",
+      title: "所属通道",
       key: "provider",
       width: 160,
       render: (_, row) => (
         <div className="catalog-primary">
           <strong>{providerName(row.provider_id)}</strong>
-          <span>
-            <Button type="link" size="small" style={{ padding: 0, height: "auto" }} onClick={() => setEndpointsModel(row)}>
-              {row.endpoint_count ?? 1} 个物理节点
-            </Button>
-          </span>
         </div>
       ),
     },
-    { title: "能力", key: "capabilities", width: 200, render: (_, row) => <CapabilityTags model={row} /> },
+    { title: "生效能力", key: "capabilities", width: 220, render: (_, row) => <CapabilityTags model={row} /> },
     {
       title: "规格",
       key: "specs",
@@ -1203,24 +1234,12 @@ export default function ModelCatalog() {
     {
       title: "状态",
       key: "status",
-      width: 100,
-      render: (_, row) => (
-        <Tooltip title={row.availability_failure ? modelAccessFailures[row.availability_failure] : undefined}>
-          <Tag
-            color={
-              row.availability_failure
-                ? "error"
-                : row.status !== 1 || !providerEnabled(row.provider_id)
-                  ? "default"
-                  : modelAvailability(row) !== "待验证"
-                    ? "success"
-                    : "warning"
-            }
-          >
-            {row.status !== 1 || !providerEnabled(row.provider_id) ? "停用" : modelAvailability(row)}
-          </Tag>
-        </Tooltip>
-      ),
+      width: 120,
+      render: (_, row) => {
+        const badge = modelStatusView(row, providerEnabled(row.provider_id));
+        const tag = <Tag color={badge.color}>{badge.text}</Tag>;
+        return badge.tooltip ? <Tooltip title={badge.tooltip}>{tag}</Tooltip> : tag;
+      },
     },
     { title: "操作", key: "actions", width: 150, render: (_, row) => modelActions(row) },
   ];
@@ -1228,8 +1247,8 @@ export default function ModelCatalog() {
   return (
     <div className="workspace catalog-page">
       <PageHeader
-        title="模型与推理通道"
-        description="统一管理内网多模态推理引擎、副本节点池与能力验证，支持在线热更新。"
+        title="模型与协议通道"
+        description="统一管理 OpenAI 兼容与 Responses API 推理通道、并发排队、熔断切换与自动能力探测。"
         actions={
           <Tooltip title="刷新">
             <Button aria-label="刷新目录" loading={loading} icon={<RefreshCw size={17} />} onClick={() => void reload()} />
@@ -1241,7 +1260,7 @@ export default function ModelCatalog() {
           activeKey={tab}
           onChange={(key) => (key === "models" ? showModels(providerFilter) : setParams({}))}
           items={[
-            { key: "providers", label: `推理通道 (${providers.length})` },
+            { key: "providers", label: `协议通道 (${providers.length})` },
             { key: "models", label: `模型目录 (${models.length})` },
           ]}
         />
@@ -1265,7 +1284,7 @@ export default function ModelCatalog() {
         {tab === "providers" ? (
           <>
             <div className="catalog-toolbar">
-              <Typography.Text type="secondary">共 {providers.length} 个内网推理通道</Typography.Text>
+              <Typography.Text type="secondary">共 {providers.length} 个协议通道</Typography.Text>
               <Button type="primary" icon={<Plus size={17} />} onClick={() => setProviderEditor("new")}>
                 新建通道
               </Button>
@@ -1295,7 +1314,7 @@ export default function ModelCatalog() {
                 </div>
               </>
             ) : (
-              <Empty description="还没有内网推理通道" />
+              <Empty description="还没有配置协议通道" />
             )}
           </>
         ) : (
@@ -1303,7 +1322,7 @@ export default function ModelCatalog() {
             <div className="catalog-toolbar">
               <div className="catalog-filters">
                 <Select
-                  aria-label="筛选推理通道"
+                  aria-label="筛选协议通道"
                   allowClear
                   placeholder="全部通道"
                   value={providerFilter}
@@ -1321,7 +1340,7 @@ export default function ModelCatalog() {
                 <Input
                   aria-label="搜索模型"
                   prefix={<Search size={16} />}
-                  placeholder="搜索模型名称 / ID / 模型族"
+                  placeholder="搜索模型名称 / 上游 ID"
                   value={query}
                   onChange={(event) => updateFilter("q", event.target.value)}
                   allowClear
@@ -1336,7 +1355,7 @@ export default function ModelCatalog() {
                 录入模型
               </Button>
             </div>
-            <p className="catalog-capability-note">能力标签表示模型声明；带 ✓ 的能力已通过探测，虚线边框表示待验证。</p>
+            <p className="catalog-capability-note">能力标签由后台自动合并探测维护；带 ✓ 表示实测通过，虚线边框为人工强制启用。</p>
             {loading ? (
               <Skeleton active />
             ) : filteredModels.length ? (
@@ -1351,35 +1370,28 @@ export default function ModelCatalog() {
                   />
                 </div>
                 <div className="catalog-mobile-items">
-                  {filteredModels.map((row) => (
-                    <div className="catalog-mobile-item" key={row.id}>
-                      <div className="catalog-mobile-head">
-                        <strong>
-                          {row.display_name}
-                          {row.default_slot && <Tag color="blue">{defaultSlotLabels[row.default_slot]}</Tag>}
-                        </strong>
-                        <Tag
-                          color={
-                            row.availability_failure
-                              ? "error"
-                              : row.status === 1 && providerEnabled(row.provider_id) && modelAvailability(row) !== "待验证"
-                                ? "success"
-                                : "default"
-                          }
-                        >
-                          {row.status !== 1 || !providerEnabled(row.provider_id) ? "停用" : modelAvailability(row)}
-                        </Tag>
+                  {filteredModels.map((row) => {
+                    const badge = modelStatusView(row, providerEnabled(row.provider_id));
+                    return (
+                      <div className="catalog-mobile-item" key={row.id}>
+                        <div className="catalog-mobile-head">
+                          <strong>
+                            {row.display_name}
+                            {row.default_slot && <Tag color="blue">{defaultSlotLabels[row.default_slot]}</Tag>}
+                          </strong>
+                          <Tag color={badge.color}>{badge.text}</Tag>
+                        </div>
+                        <div className="catalog-mobile-meta">
+                          {row.external_id} · {modelKindLabels[row.model_kind]} · {providerName(row.provider_id)}
+                        </div>
+                        {row.availability_failure && <Alert type="error" showIcon message={modelAccessFailures[row.availability_failure]} />}
+                        <div className="catalog-mobile-meta">
+                          {row.context_window?.toLocaleString() || "未设置"} Token · <CapabilityTags model={row} />
+                        </div>
+                        <div className="catalog-mobile-actions">{modelActions(row)}</div>
                       </div>
-                      <div className="catalog-mobile-meta">
-                        {row.external_id} · {modelKindLabels[row.model_kind]} · {providerName(row.provider_id)} ({row.endpoint_count ?? 1} 节点)
-                      </div>
-                      {row.availability_failure && <Alert type="error" showIcon message={modelAccessFailures[row.availability_failure]} />}
-                      <div className="catalog-mobile-meta">
-                        {row.context_window?.toLocaleString() || "未设置"} Token · <CapabilityTags model={row} />
-                      </div>
-                      <div className="catalog-mobile-actions">{modelActions(row)}</div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </>
             ) : (
@@ -1401,13 +1413,6 @@ export default function ModelCatalog() {
           onClose={() => setVerificationModel(null)}
         />
       )}
-
-      <ModelEndpointsDrawer
-        model={endpointsModel}
-        providers={providers}
-        onChanged={reload}
-        onClose={() => setEndpointsModel(null)}
-      />
 
       <ModelCallsDrawer
         model={callsModel}
@@ -1439,7 +1444,7 @@ export default function ModelCatalog() {
       />
 
       <Modal
-        title={`从 ${discovery?.provider.name || "推理通道"} 导入模型`}
+        title={`从 ${discovery?.provider.name || "协议通道"} 批量导入模型`}
         open={Boolean(discovery)}
         onCancel={() => setDiscovery(null)}
         okText={`导入 (${selected.length})`}
@@ -1452,13 +1457,15 @@ export default function ModelCatalog() {
               external_id: item.external_id,
               display_name: item.display_name,
               model_kind: item.inferred_kind || "chat",
-              model_family: item.inferred_family || "general",
-              capabilities: defaultCapabilitiesForKind(item.inferred_kind || "chat"),
             }));
           setBusy("import");
-          void importModels(discovery.provider.id, chosen)
+          void importModels(discovery.provider.id, chosen, importAutoProbe)
             .then((result) => {
-              message.success(`导入 ${result.created.length} 个模型`);
+              message.success(
+                importAutoProbe && result.created.length > 0
+                  ? `已导入 ${result.created.length} 个模型，已在后台串行排队探测能力`
+                  : `已导入 ${result.created.length} 个模型`,
+              );
               setDiscovery(null);
               void reload();
             })
@@ -1469,34 +1476,42 @@ export default function ModelCatalog() {
         {discovery &&
           (discovery.result.available ? (
             discovery.result.models.length ? (
-              <div className="catalog-discovery">
-                {discovery.result.models.map((item) => (
-                  <Checkbox
-                    key={item.external_id}
-                    checked={selected.includes(item.external_id)}
-                    onChange={(event) =>
-                      setSelected((current) => {
-                        if (!event.target.checked) return current.filter((id) => id !== item.external_id);
-                        if (current.length >= 100) {
-                          message.warning("每次最多导入 100 个模型");
-                          return current;
-                        }
-                        return [...current, item.external_id];
-                      })
-                    }
-                    disabled={item.already_added}
-                  >
-                    {item.display_name}
-                    <span>
-                      {item.external_id} · {modelKindLabels[item.inferred_kind] || item.inferred_kind} /{" "}
-                      {modelFamilyLabels[item.inferred_family] || item.inferred_family}
-                      {item.already_added ? " · 已录入" : ""}
-                    </span>
-                  </Checkbox>
-                ))}
-              </div>
+              <>
+                <div className="catalog-import-toolbar">
+                  <Typography.Text type="secondary">共发现 {discovery.result.models.length} 个模型</Typography.Text>
+                  <Space size="small">
+                    <Typography.Text>导入后后台串行自动探测</Typography.Text>
+                    <Switch checked={importAutoProbe} onChange={setImportAutoProbe} />
+                  </Space>
+                </div>
+                <div className="catalog-discovery">
+                  {discovery.result.models.map((item) => (
+                    <Checkbox
+                      key={item.external_id}
+                      checked={selected.includes(item.external_id)}
+                      onChange={(event) =>
+                        setSelected((current) => {
+                          if (!event.target.checked) return current.filter((id) => id !== item.external_id);
+                          if (current.length >= 100) {
+                            message.warning("每次最多导入 100 个模型");
+                            return current;
+                          }
+                          return [...current, item.external_id];
+                        })
+                      }
+                      disabled={item.already_added}
+                    >
+                      {item.display_name}
+                      <span>
+                        {item.external_id} · {modelKindLabels[item.inferred_kind] || item.inferred_kind}
+                        {item.already_added ? " · 已录入" : ""}
+                      </span>
+                    </Checkbox>
+                  ))}
+                </div>
+              </>
             ) : (
-              <Empty description="推理通道未返回候选模型，可手动录入" />
+              <Empty description="该通道未返回候选模型，可手动录入" />
             )
           ) : (
             <Alert type="warning" showIcon message={failureLabels[discovery.result.failure || ""] || "模型发现失败，可手动录入"} />

@@ -1,28 +1,52 @@
 # -*- coding: utf-8 -*-
-"""进程内无锁 + 可选 Redis 同步的 Endpoint 级熔断、有界并发与 Session KV-Cache 亲和路由器（providers 域私有模块）。"""
+"""B2B 有界并发排队准入（按 provider_id）与模型级半开熔断/AIMD 背压状态机（按 model_id）（providers 域私有模块）。"""
 
 import asyncio
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from hashlib import blake2b
 import math
 from random import uniform
 import time
-from typing import TypeVar
+from typing import Any
+from uuid import uuid4
+import weakref
 
 from redis.exceptions import RedisError
 
 from app.db.redis_client import get_redis_pool
-from app.services.providers.dialects import EndpointCircuitOpenError
+from app.services.providers.dialects import ModelCircuitOpenError
 
 RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504, 529})
 COOLDOWN_LIMIT_SECONDS = 120.0
+CONNECTION_TIMEOUT_COOLDOWN_SECONDS = 30.0
+CONNECTION_TIMEOUT_FAILURE_THRESHOLD = 3
 RECOVERY_PROBE_SECONDS = 20.0
+DEFAULT_CONCURRENCY_LEASE_SECONDS = 300.0
+DEFAULT_CONCURRENCY_WAIT_SECONDS = 30.0
 _EWMA_ALPHA = 0.25
+_CONCURRENCY_POLL_MIN_SECONDS = 0.05
+_CONCURRENCY_POLL_MAX_SECONDS = 0.4
 
-EndpointT = TypeVar("EndpointT")
+# Redis 原子并发租约 Lua：使用 ZSET（score = 到期时间戳）清理崩溃 worker 遗留租约后再判断是否准入，
+# 避免进程崩溃导致并发槽位永久泄露；同时确保跨 worker 对同一 provider_id 严格遵守 max_concurrency 上限。
+_LUA_ACQUIRE_LEASE = """
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local limit = tonumber(ARGV[2])
+local ttl = tonumber(ARGV[3])
+local token = ARGV[4]
+redis.call('ZREMRANGEBYSCORE', key, '-inf', now)
+local current = redis.call('ZCARD', key)
+if current < limit then
+    redis.call('ZADD', key, now + ttl, token)
+    redis.call('PEXPIRE', key, math.ceil((ttl + 60) * 1000))
+    return 1
+end
+return 0
+"""
 
 
 def retry_after_seconds(headers: Mapping[str, str]) -> float:
@@ -55,57 +79,193 @@ def retry_delay_seconds(attempt: int, base: float) -> float:
 
 
 @dataclass(slots=True)
-class EndpointHealthState:
-    in_flight: int = 0
+class ModelHealthState:
     ewma_ttft_ms: float = 0.0
     blocked_until: float = 0.0
+    pre_probe_blocked_until: float = 0.0
     last_status: int | None = None
     consecutive_failures: int = 0
     probe_in_flight: bool = False
 
 
-class EndpointResilienceRegistry:
-    """管理每个物理推理节点的并发数、EWMA TTFT、熔断冷却与 Session 一致性哈希排序。"""
+class ModelResilienceRegistry:
+    """按 provider_id 管理有界并发排队准入，按 model_id 管理 AIMD/Retry-After 冷却与半开熔断。"""
 
     def __init__(self) -> None:
-        self._states: dict[int, EndpointHealthState] = {}
+        self._states: dict[int, ModelHealthState] = {}
+        # 按事件循环隔离信号量缓存，避免测试/多事件循环切换时误复用已关闭循环的 Semaphore
+        self._local_semaphores: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, dict[int, tuple[int, asyncio.Semaphore]]
+        ] = weakref.WeakKeyDictionary()
+        self._held_local_semaphores: dict[str, asyncio.Semaphore] = {}
+        self._acquire_scripts: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
 
-    def _state(self, endpoint_id: int) -> EndpointHealthState:
-        state = self._states.get(endpoint_id)
+    def _state(self, model_id: int) -> ModelHealthState:
+        state = self._states.get(model_id)
         if state is None:
-            state = EndpointHealthState()
-            self._states[endpoint_id] = state
+            state = ModelHealthState()
+            self._states[model_id] = state
         return state
 
     def reset(self) -> None:
         self._states.clear()
+        self._local_semaphores.clear()
+        self._held_local_semaphores.clear()
+        self._acquire_scripts.clear()
 
-    def get_state(self, endpoint_id: int) -> EndpointHealthState:
-        return self._state(endpoint_id)
+    def get_state(self, model_id: int) -> ModelHealthState:
+        return self._state(model_id)
 
-    async def _sync_cooldown_from_redis(self, endpoint_id: int, *, redis_enabled: bool) -> None:
-        if not redis_enabled:
-            return
-        state = self._state(endpoint_id)
+    def _semaphore_for_provider(self, provider_id: int, max_concurrency: int) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        loop_bucket = self._local_semaphores.get(loop)
+        if loop_bucket is None:
+            loop_bucket = {}
+            self._local_semaphores[loop] = loop_bucket
+        existing = loop_bucket.get(provider_id)
+        if existing is not None and existing[0] == max_concurrency:
+            return existing[1]
+        semaphore = asyncio.Semaphore(max_concurrency)
+        loop_bucket[provider_id] = (max_concurrency, semaphore)
+        return semaphore
+
+    async def _eval_acquire_lease(
+        self,
+        redis: Any,
+        *,
+        key: str,
+        now_str: str,
+        limit_str: str,
+        ttl_str: str,
+        token: str,
+    ) -> Any:
+        register_fn = getattr(redis, "register_script", None)
+        if callable(register_fn):
+            script = None
+            with suppress(TypeError):
+                script = self._acquire_scripts.get(redis)
+            if script is None:
+                script = register_fn(_LUA_ACQUIRE_LEASE)
+                with suppress(TypeError):
+                    self._acquire_scripts[redis] = script
+            return await script(keys=[key], args=[now_str, limit_str, ttl_str, token])
+        return await redis.eval(_LUA_ACQUIRE_LEASE, 1, key, now_str, limit_str, ttl_str, token)
+
+    async def acquire_concurrency_slot(
+        self,
+        provider_id: int,
+        *,
+        max_concurrency: int | None = None,
+        wait_timeout_seconds: float = DEFAULT_CONCURRENCY_WAIT_SECONDS,
+        redis_enabled: bool = False,
+        lease_ttl_seconds: float = DEFAULT_CONCURRENCY_LEASE_SECONDS,
+    ) -> str | None:
+        """进入供应商并发槽位；超出上限时优先有界排队等待而非直接报错，超时后抛出 ModelCircuitOpenError(429)。"""
+        if max_concurrency is None or max_concurrency <= 0:
+            return None
+
+        wait_budget = max(0.05, float(wait_timeout_seconds))
+        ttl = max(30.0, float(lease_ttl_seconds))
+
+        if redis_enabled:
+            token = f"redis:{uuid4().hex}"
+            key = f"ypoint:provider:conc:{provider_id}"
+            deadline = time.monotonic() + wait_budget
+            backoff = _CONCURRENCY_POLL_MIN_SECONDS
+            while True:
+                try:
+                    redis = await get_redis_pool()
+                    acquired = await asyncio.wait_for(
+                        self._eval_acquire_lease(
+                            redis,
+                            key=key,
+                            now_str=f"{time.time():.3f}",
+                            limit_str=str(max_concurrency),
+                            ttl_str=f"{ttl:.3f}",
+                            token=token,
+                        ),
+                        timeout=0.5,
+                    )
+                    if int(acquired or 0) == 1:
+                        return token
+                except (RedisError, RuntimeError, TimeoutError, OSError):
+                    # Redis 不可用时降级为本进程事件循环信号量排队，保证网关可用性
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ModelCircuitOpenError(429, 1.0)
+                await asyncio.sleep(min(remaining, backoff * uniform(0.85, 1.15)))
+                backoff = min(_CONCURRENCY_POLL_MAX_SECONDS, backoff * 2.0)
+
+        semaphore = self._semaphore_for_provider(provider_id, max_concurrency)
         try:
-            redis = await get_redis_pool()
-            raw = await asyncio.wait_for(redis.get(f"ypoint:provider:cooldown:{endpoint_id}"), timeout=0.3)
-            if not raw:
+            await asyncio.wait_for(semaphore.acquire(), timeout=wait_budget)
+        except TimeoutError as exc:
+            raise ModelCircuitOpenError(429, 1.0) from exc
+        token = f"local:{uuid4().hex}"
+        self._held_local_semaphores[token] = semaphore
+        return token
+
+    async def release_concurrency_slot(
+        self,
+        provider_id: int,
+        slot_token: str | None = None,
+        *,
+        redis_enabled: bool = False,
+    ) -> None:
+        """释放已占用的供应商并发槽位。"""
+        del redis_enabled
+        if not slot_token:
+            return
+        if slot_token.startswith("local:"):
+            semaphore = self._held_local_semaphores.pop(slot_token, None)
+            if semaphore is not None:
+                semaphore.release()
+            return
+        if slot_token.startswith("redis:"):
+            try:
+                redis = await get_redis_pool()
+                await asyncio.wait_for(redis.zrem(f"ypoint:provider:conc:{provider_id}", slot_token), timeout=0.3)
+            except (RedisError, RuntimeError, TimeoutError, OSError):
                 return
+
+    def _apply_redis_cooldown(self, model_id: int, raw: Any, *, now_epoch: float, now_mono: float) -> None:
+        if not raw:
+            return
+        try:
             text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
             status_str, until_epoch_str = text.split(":", 1)
-            remaining = float(until_epoch_str) - time.time()
+            remaining = float(until_epoch_str) - now_epoch
             if remaining > 0:
-                target = time.monotonic() + min(COOLDOWN_LIMIT_SECONDS, remaining)
+                state = self._state(model_id)
+                target = now_mono + min(COOLDOWN_LIMIT_SECONDS, remaining)
                 if target > state.blocked_until:
                     state.blocked_until = target
                     state.last_status = int(status_str)
-        except (RedisError, RuntimeError, TimeoutError, OSError, ValueError):
+        except (ValueError, TypeError):
             return
+
+    async def sync_cooldowns_from_redis(self, model_ids: Sequence[int], *, redis_enabled: bool = False) -> None:
+        """通过单次 Redis MGET 批量同步候选模型冷却时间，消除多候选遍历下的 N 次串行 GET 往返。"""
+        if not redis_enabled:
+            return
+        unique_ids = list(dict.fromkeys(int(mid) for mid in model_ids if int(mid) > 0))
+        if not unique_ids:
+            return
+        keys = [f"ypoint:model:cooldown:{mid}" for mid in unique_ids]
+        try:
+            redis = await get_redis_pool()
+            values = await asyncio.wait_for(redis.mget(keys), timeout=0.3)
+        except (RedisError, RuntimeError, TimeoutError, OSError):
+            return
+        now_epoch = time.time()
+        now_mono = time.monotonic()
+        for mid, raw in zip(unique_ids, values or ()):
+            self._apply_redis_cooldown(mid, raw, now_epoch=now_epoch, now_mono=now_mono)
 
     async def _publish_cooldown_to_redis(
         self,
-        endpoint_id: int,
+        model_id: int,
         status_code: int,
         delay_seconds: float,
         *,
@@ -118,147 +278,149 @@ class EndpointResilienceRegistry:
         try:
             redis = await get_redis_pool()
             await asyncio.wait_for(
-                redis.setex(f"ypoint:provider:cooldown:{endpoint_id}", ttl, f"{status_code}:{until_epoch:.3f}"),
+                redis.setex(f"ypoint:model:cooldown:{model_id}", ttl, f"{status_code}:{until_epoch:.3f}"),
                 timeout=0.3,
             )
         except (RedisError, RuntimeError, TimeoutError, OSError):
             return
 
-    async def acquire_slot(
-        self,
-        endpoint_id: int,
-        *,
-        max_concurrency: int | None = None,
-        redis_enabled: bool = False,
-    ) -> bool:
-        """进入节点执行槽位；冷却中抛出 EndpointCircuitOpenError，到期放行单探测请求。返回是否为恢复探测。"""
-        await self._sync_cooldown_from_redis(endpoint_id, redis_enabled=redis_enabled)
-        state = self._state(endpoint_id)
+    async def _clear_cooldown_in_redis(self, model_id: int, *, redis_enabled: bool) -> None:
+        if not redis_enabled:
+            return
+        try:
+            redis = await get_redis_pool()
+            await asyncio.wait_for(redis.delete(f"ypoint:model:cooldown:{model_id}"), timeout=0.3)
+        except (RedisError, RuntimeError, TimeoutError, OSError):
+            return
+
+    def is_cooling(self, model_id: int) -> bool:
+        """0ms 本地只读判定模型是否正处于冷却或半开探测占用中。"""
+        state = self._state(model_id)
         now = time.monotonic()
-        is_probe = False
         if state.blocked_until > now:
-            raise EndpointCircuitOpenError(state.last_status or 503, state.blocked_until - now)
+            return True
+        return state.blocked_until > 0 and state.probe_in_flight
+
+    def cooldown_remaining(self, model_id: int) -> float:
+        state = self._state(model_id)
+        now = time.monotonic()
+        if state.blocked_until > now:
+            return state.blocked_until - now
+        if state.blocked_until > 0 and state.probe_in_flight:
+            return RECOVERY_PROBE_SECONDS
+        return 0.0
+
+    async def check_circuit(
+        self,
+        model_id: int,
+        *,
+        redis_enabled: bool = False,
+        sync_redis: bool = True,
+    ) -> bool:
+        """校验模型熔断器状态；冷却中抛出 ModelCircuitOpenError，到期仅放行单个半开恢复探测请求。"""
+        if sync_redis:
+            await self.sync_cooldowns_from_redis([model_id], redis_enabled=redis_enabled)
+        state = self._state(model_id)
+        now = time.monotonic()
+        if state.blocked_until > now:
+            raise ModelCircuitOpenError(state.last_status or 503, state.blocked_until - now)
         if state.blocked_until > 0 and state.blocked_until <= now:
             if state.probe_in_flight:
-                raise EndpointCircuitOpenError(state.last_status or 503, RECOVERY_PROBE_SECONDS)
+                raise ModelCircuitOpenError(state.last_status or 503, RECOVERY_PROBE_SECONDS)
+            state.pre_probe_blocked_until = state.blocked_until
             state.probe_in_flight = True
             state.blocked_until = now + RECOVERY_PROBE_SECONDS
-            is_probe = True
-        if max_concurrency is not None and max_concurrency > 0 and state.in_flight >= max_concurrency:
-            if is_probe:
-                state.probe_in_flight = False
-            raise EndpointCircuitOpenError(429, 1.0)
-        state.in_flight += 1
-        return is_probe
+            return True
+        return False
 
-    def release_slot(
+    def release_probe(self, model_id: int) -> None:
+        """当半开探活因取消、本地排队超时或客户端 400 未触发上游判决时归还探活锁，恢复进入前窗口避免误锁 20s。"""
+        state = self._state(model_id)
+        if state.probe_in_flight:
+            state.probe_in_flight = False
+            state.blocked_until = state.pre_probe_blocked_until
+        state.pre_probe_blocked_until = 0.0
+
+    async def record_success(
         self,
-        endpoint_id: int,
+        model_id: int,
         *,
-        succeeded: bool,
         is_probe: bool = False,
         ttft_ms: float | None = None,
+        redis_enabled: bool = False,
     ) -> None:
-        state = self._state(endpoint_id)
-        state.in_flight = max(0, state.in_flight - 1)
-        if is_probe:
-            state.probe_in_flight = False
-        if succeeded:
-            state.blocked_until = 0.0
-            state.last_status = None
-            state.consecutive_failures = 0
-            if ttft_ms is not None and ttft_ms >= 0:
-                state.ewma_ttft_ms = ttft_ms if state.ewma_ttft_ms <= 0 else (
-                    _EWMA_ALPHA * ttft_ms + (1.0 - _EWMA_ALPHA) * state.ewma_ttft_ms
+        del is_probe
+        state = self._state(model_id)
+        had_cooldown = state.blocked_until > 0 or state.consecutive_failures > 0
+        state.blocked_until = 0.0
+        state.pre_probe_blocked_until = 0.0
+        state.last_status = None
+        state.consecutive_failures = 0
+        state.probe_in_flight = False
+        if ttft_ms is not None and ttft_ms >= 0:
+            state.ewma_ttft_ms = ttft_ms if state.ewma_ttft_ms <= 0 else (
+                _EWMA_ALPHA * ttft_ms + (1.0 - _EWMA_ALPHA) * state.ewma_ttft_ms
+            )
+        if had_cooldown:
+            await self._clear_cooldown_in_redis(model_id, redis_enabled=redis_enabled)
+
+    async def record_failure(
+        self,
+        model_id: int,
+        *,
+        status_code: int | None = None,
+        retry_after: float = 0.0,
+        is_connection_or_timeout: bool = False,
+        is_probe: bool = False,
+        redis_enabled: bool = False,
+    ) -> None:
+        state = self._state(model_id)
+        state.probe_in_flight = False
+        state.pre_probe_blocked_until = 0.0
+        state.consecutive_failures += 1
+
+        if status_code is not None and status_code in RETRYABLE_HTTP_STATUSES:
+            aimd = 4.0 * (2 ** min(state.consecutive_failures - 1, 4))
+            delay = min(COOLDOWN_LIMIT_SECONDS, max(aimd, retry_after))
+            if is_probe:
+                delay = max(CONNECTION_TIMEOUT_COOLDOWN_SECONDS, delay)
+            await self.open_cooldown(model_id, status_code, delay, redis_enabled=redis_enabled)
+            return
+
+        if is_connection_or_timeout:
+            if is_probe or state.consecutive_failures >= CONNECTION_TIMEOUT_FAILURE_THRESHOLD:
+                exponent = max(0, state.consecutive_failures - CONNECTION_TIMEOUT_FAILURE_THRESHOLD)
+                delay = min(COOLDOWN_LIMIT_SECONDS, CONNECTION_TIMEOUT_COOLDOWN_SECONDS * (2 ** min(exponent, 2)))
+                await self.open_cooldown(
+                    model_id,
+                    status_code or 503,
+                    delay,
+                    redis_enabled=redis_enabled,
                 )
-        else:
-            state.consecutive_failures += 1
 
     async def open_cooldown(
         self,
-        endpoint_id: int,
+        model_id: int,
         status_code: int,
         delay_seconds: float,
         *,
         redis_enabled: bool = False,
     ) -> None:
-        state = self._state(endpoint_id)
+        state = self._state(model_id)
         bounded = max(1.0, min(COOLDOWN_LIMIT_SECONDS, float(delay_seconds)))
         target = time.monotonic() + bounded
+        state.probe_in_flight = False
+        state.pre_probe_blocked_until = 0.0
         if target > state.blocked_until:
             state.blocked_until = target
             state.last_status = int(status_code)
-        await self._publish_cooldown_to_redis(endpoint_id, int(status_code), bounded, redis_enabled=redis_enabled)
-
-    def _hrw_score(self, affinity_key: str, endpoint_id: int, weight: int) -> float:
-        digest = blake2b(f"{affinity_key}:{endpoint_id}".encode("utf-8"), digest_size=8).digest()
-        # 映射到 (0, 1]，加权 Rendezvous 哈希：-w / ln(u)
-        unit = (int.from_bytes(digest, "big") + 1) / (1 << 64)
-        return -max(1, weight) / math.log(unit)
-
-    def order_endpoints(
-        self,
-        endpoints: Sequence[EndpointT],
-        *,
-        affinity_key: str | None = None,
-    ) -> list[EndpointT]:
-        """按 priority 分层 + 同层 Session 一致性哈希（带负载与冷却溢出）排序候选推理节点。"""
-        if len(endpoints) <= 1:
-            return list(endpoints)
-        now = time.monotonic()
-        tiers: dict[int, list[EndpointT]] = {}
-        for ep in endpoints:
-            priority = int(getattr(ep, "priority", 0))
-            tiers.setdefault(priority, []).append(ep)
-
-        ordered: list[EndpointT] = []
-        for priority in sorted(tiers):
-            group = tiers[priority]
-            healthy: list[EndpointT] = []
-            saturated_or_cooling: list[EndpointT] = []
-            for ep in group:
-                ep_id = int(getattr(ep, "endpoint_id", 0))
-                max_conc = getattr(ep, "max_concurrency", None)
-                state = self._state(ep_id)
-                cooling = state.blocked_until > now
-                saturated = max_conc is not None and max_conc > 0 and state.in_flight >= max_conc
-                if cooling or saturated:
-                    saturated_or_cooling.append(ep)
-                else:
-                    healthy.append(ep)
-
-            if affinity_key:
-                healthy.sort(
-                    key=lambda ep: self._hrw_score(
-                        affinity_key,
-                        int(getattr(ep, "endpoint_id", 0)),
-                        int(getattr(ep, "weight", 100)),
-                    ),
-                    reverse=True,
-                )
-            else:
-                healthy.sort(
-                    key=lambda ep: (
-                        self._state(int(getattr(ep, "endpoint_id", 0))).in_flight,
-                        self._state(int(getattr(ep, "endpoint_id", 0))).ewma_ttft_ms,
-                        -int(getattr(ep, "weight", 100)),
-                    )
-                )
-            saturated_or_cooling.sort(
-                key=lambda ep: (
-                    self._state(int(getattr(ep, "endpoint_id", 0))).blocked_until,
-                    self._state(int(getattr(ep, "endpoint_id", 0))).in_flight,
-                )
-            )
-            ordered.extend(healthy)
-            ordered.extend(saturated_or_cooling)
-        return ordered
+        await self._publish_cooldown_to_redis(model_id, int(status_code), bounded, redis_enabled=redis_enabled)
 
 
-_REGISTRY = EndpointResilienceRegistry()
+_REGISTRY = ModelResilienceRegistry()
 
 
-def get_resilience_registry() -> EndpointResilienceRegistry:
+def get_resilience_registry() -> ModelResilienceRegistry:
     return _REGISTRY
 
 

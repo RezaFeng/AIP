@@ -19,9 +19,8 @@ from app.services.harness.engine import ModelResolver, execute_text_run
 from app.services.providers.availability import (
     check_model_eligibility,
     resolve_default_model,
-    resolve_primary_endpoint_and_provider,
 )
-from app.services.providers.gateway import RequestContext, build_chat_model, load_model_endpoints
+from app.services.providers.gateway import RequestContext, build_chat_model, resolve_model_targets
 from app.services.runs.hooks import iter_run_dispatch_filters
 from app.services.runs.lifecycle import RunConflictError
 from app.services.tools.registry import ToolResolver
@@ -31,14 +30,19 @@ from app.services.worker.monitor import watch_run
 async def _pick_run_model_and_provider(
     db: AsyncSession,
     run: AgentRun,
-) -> tuple[ModelCatalog, ProviderConnection]:
+) -> tuple[ModelCatalog, ProviderConnection, list[int]]:
     primary_model = await db.get(ModelCatalog, run.model_id) if run.model_id is not None else None
-    primary_pair = (
-        await resolve_primary_endpoint_and_provider(db, primary_model.id, require_enabled=True)
+    primary_provider = (
+        await db.get(ProviderConnection, primary_model.provider_id)
         if primary_model is not None
         else None
     )
-    primary_provider = primary_pair[1] if primary_pair is not None else None
+    agent = await db.get(AgentConfig, run.agent_id) if run.agent_id is not None else None
+    fallback_ids = (
+        [int(mid) for mid in (agent.fallback_model_ids or ()) if isinstance(mid, int) and mid > 0]
+        if agent is not None
+        else []
+    )
     primary_available = (
         primary_model is not None
         and primary_model.status == 1
@@ -61,42 +65,35 @@ async def _pick_run_model_and_provider(
     )
     if primary_eligible:
         assert primary_model is not None and primary_provider is not None
-        return primary_model, primary_provider
+        return primary_model, primary_provider, fallback_ids
 
-    if run.agent_id is not None:
-        agent = await db.get(AgentConfig, run.agent_id)
-        fallback_ids = (
-            [int(mid) for mid in (agent.fallback_model_ids or ()) if isinstance(mid, int) and mid > 0]
-            if agent is not None
-            else []
+    for candidate_id in fallback_ids:
+        if candidate_id == run.model_id:
+            continue
+        cand_model = await db.get(ModelCatalog, candidate_id)
+        cand_provider = (
+            await db.get(ProviderConnection, cand_model.provider_id)
+            if cand_model is not None
+            else None
         )
-        for candidate_id in fallback_ids:
-            if candidate_id == run.model_id:
-                continue
-            cand_model = await db.get(ModelCatalog, candidate_id)
-            cand_pair = (
-                await resolve_primary_endpoint_and_provider(db, cand_model.id, require_enabled=True)
-                if cand_model is not None
-                else None
+        if (
+            cand_model is not None
+            and cand_provider is not None
+            and check_model_eligibility(
+                cand_model,
+                cand_provider,
+                max_output_tokens=run.agent_max_output_tokens,
+                thinking_mode=run.agent_thinking_mode,
+                requires_tools=False,
             )
-            cand_provider = cand_pair[1] if cand_pair is not None else None
-            if (
-                cand_model is not None
-                and cand_provider is not None
-                and check_model_eligibility(
-                    cand_model,
-                    cand_provider,
-                    max_output_tokens=run.agent_max_output_tokens,
-                    thinking_mode=run.agent_thinking_mode,
-                    requires_tools=False,
-                )
-                is None
-            ):
-                return cand_model, cand_provider
+            is None
+        ):
+            remaining_fallbacks = [fid for fid in fallback_ids if fid != cand_model.id]
+            return cand_model, cand_provider, remaining_fallbacks
 
     if primary_available:
         assert primary_model is not None and primary_provider is not None
-        return primary_model, primary_provider
+        return primary_model, primary_provider, fallback_ids
     if primary_model is None or primary_model.status != 1 or primary_model.is_deleted != 0:
         raise RunConflictError("模型不可用")
     raise RunConflictError("供应商连接不可用")
@@ -114,11 +111,11 @@ async def resolve_stored_model(
         raise RunConflictError("用户或模型不可用")
     if not await can_access_run_agent(db, run.agent_id, run.owner_id):
         raise RunConflictError("智能体授权已撤销")
-    model, provider = await _pick_run_model_and_provider(db, run)
+    model, provider, fallback_ids = await _pick_run_model_and_provider(db, run)
     max_output_tokens = run.agent_max_output_tokens
     if output_cap is not None:
         max_output_tokens = min(max_output_tokens or output_cap, output_cap)
-    endpoints = await load_model_endpoints(db, model, provider)
+    targets = await resolve_model_targets(db, model.id, fallback_ids)
     request_context = RequestContext(
         user_id=user.id,
         username=user.username,
@@ -129,7 +126,7 @@ async def resolve_stored_model(
     return build_chat_model(
         model,
         provider,
-        endpoints=endpoints,
+        targets=targets,
         temperature=run.agent_temperature,
         max_output_tokens=max_output_tokens,
         thinking_mode=run.agent_thinking_mode,
@@ -151,12 +148,11 @@ async def resolve_summary_model(
         agent = await db.get(AgentConfig, run.agent_id)
         if agent is not None and agent.summary_model_id is not None:
             cand_model = await db.get(ModelCatalog, agent.summary_model_id)
-            cand_pair = (
-                await resolve_primary_endpoint_and_provider(db, cand_model.id, require_enabled=True)
+            cand_provider = (
+                await db.get(ProviderConnection, cand_model.provider_id)
                 if cand_model is not None
                 else None
             )
-            cand_provider = cand_pair[1] if cand_pair is not None else None
             if (
                 cand_model is not None
                 and cand_provider is not None
@@ -175,9 +171,6 @@ async def resolve_summary_model(
     if resolved is None:
         return None
     model, provider = resolved
-    endpoints = await load_model_endpoints(db, model, provider)
-    if not endpoints:
-        return None
     user = await db.get(Admin, run.owner_id)
     request_context = RequestContext(
         user_id=user.id if user is not None else run.owner_id,
@@ -189,7 +182,6 @@ async def resolve_summary_model(
     return build_chat_model(
         model,
         provider,
-        endpoints=endpoints,
         session_id=run.session_id,
         request_context=request_context,
         redis_enabled=redis_enabled,

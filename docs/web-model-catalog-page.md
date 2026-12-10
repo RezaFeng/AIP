@@ -4,10 +4,10 @@
 
 前端页面与接口封装位于 [web/src/features/models/](../web/src/features/models/)，后端路由与 Schema 见 [app/api/v2/providers.py](../app/api/v2/providers.py) 与 [app/api/v2/models.py](../app/api/v2/models.py)。
 
-## 一键验证已声明能力
+## 自动合并能力探测与覆写
 
-- 模型可声明 `text`、`streaming`、`tools`、`structured_output`、`vision` 能力，点击验证触发后端真实探活并回写 `verified_capabilities` 与失败诊断，不以配置声明替代实际验证结果。
-- 管理员在配置页管理供应商凭据（只写不回显明文），普通用户仅能通过 `GET /api/v1/models/available` 读取已启用模型。
+- 模型在创建或批量导入后可自动加入所属通道后台串行探测队列（`probe_status` 实时展示 `queued` / `probing` / `verified` / `failed`）；`chat` 模型的 `text`、`streaming`、`reasoning` 合并为单次流式探测并回写 `verified_capabilities`，叠加可选 `capability_overrides` 计算最终生效能力。
+- 管理员在配置页管理供应商凭据（只写不回显明文），普通用户仅能通过 `GET /api/v2/models?available_only=true` 读取已启用可用模型。
 
 ## 标签配色
 

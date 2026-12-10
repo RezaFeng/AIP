@@ -7,7 +7,10 @@ from pathlib import Path
 from typing import Any
 
 from langchain_core.messages import AIMessage
+import pytest
 from sqlalchemy import select
+
+pytestmark = pytest.mark.slow
 
 from app.core.enums.run import InterruptKind, InterruptState, RunState
 from app.core.enums.tool import BuiltinCapability
@@ -381,6 +384,7 @@ def test_readonly_enforcement_parallel_isolated_scope_and_session_cleanup(tmp_pa
     asyncio.run(exercise())
 
 
+@pytest.mark.e2e
 def test_long_horizon_reactive_wait_any_none_await_send_message_cancel_and_limits(tmp_path: Path) -> None:
     """验证无默认低步数上限、wait=any/none、await_subagents、send_message_to_subagent 线程复用与记忆、cancel_subagent 及父终态级联清理。"""
     import json

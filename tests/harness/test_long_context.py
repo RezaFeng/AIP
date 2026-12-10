@@ -17,7 +17,7 @@ from app.core.enums.run import RunModelFailureReason, RunState, RunTimeoutReason
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import Base
-from app.models.provider import ModelCatalog, ModelEndpoint, ProviderConnection
+from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRunMessage
 from app.models.session import AgentSession
 from app.services.harness.engine import execute_text_run
@@ -103,6 +103,7 @@ class ToolHistoryModel(FakeMessagesListChatModel):
 
 
 @pytest.mark.parametrize("failure_after_tool", [False, True])
+@pytest.mark.slow
 def test_tool_history_summary_respects_checkpoint_boundary(tmp_path: Path, failure_after_tool: bool) -> None:
     """工具结果经摘要仍可续聊，摘要失败后不重放已执行工具。"""
 
@@ -162,26 +163,22 @@ def test_tool_history_summary_respects_checkpoint_boundary(tmp_path: Path, failu
                             id=1,
                             name="tool-summary-provider",
                             name_key="tool-summary-provider",
-                            kind="ollama",
-                            base_url="http://localhost:11434/v1",
+                            kind="openai_chat",
+                            base_url="http://localhost:8000/v1",
                             creator_id=1,
                             status=1,
                             is_deleted=0,
                         ),
                         ModelCatalog(
                             id=1,
+                            provider_id=1,
+                            external_id="small-context",
                             display_name="Small context",
                             verified_capabilities=["text", "tools"],
                             context_window=4096,
                             creator_id=1,
                             status=1,
                             is_deleted=0,
-                        ),
-                        ModelEndpoint(
-                            model_id=1,
-                            provider_id=1,
-                            external_id="small-context",
-                            priority=0,
                         ),
                         AgentSession(id=snapshot["session_id"], owner_id=1, agent_id=1, thread_id=snapshot["thread_id"], title="采购简报"),
                     ],
@@ -235,6 +232,7 @@ def test_tool_history_summary_respects_checkpoint_boundary(tmp_path: Path, failu
     asyncio.run(exercise())
 
 
+@pytest.mark.slow
 def test_long_session_summarizes_without_changing_visible_messages(tmp_path: Path) -> None:
     """验证长会话触发摘要且保留原始业务消息。"""
 
@@ -270,8 +268,8 @@ def test_long_session_summarizes_without_changing_visible_messages(tmp_path: Pat
                         id=1,
                         name="long-context-provider",
                         name_key="long-context-provider",
-                        kind="ollama",
-                        base_url="http://localhost:11434/v1",
+                        kind="openai_chat",
+                        base_url="http://localhost:8000/v1",
                         creator_id=1,
                         status=1,
                         is_deleted=0,
@@ -280,6 +278,8 @@ def test_long_session_summarizes_without_changing_visible_messages(tmp_path: Pat
                 db.add(
                     ModelCatalog(
                         id=1,
+                        provider_id=1,
+                        external_id="small-context",
                         display_name="Small context",
                         verified_capabilities=["text"],
                         context_window=4096,
@@ -369,9 +369,10 @@ def test_long_session_summarizes_without_changing_visible_messages(tmp_path: Pat
         "model_timeout", "connection_once", "connection_error", "connection_budget", "context_overflow",
     ],
 )
+@pytest.mark.slow
 def test_summary_failure_keeps_visible_history_and_reports_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_kind: str) -> None:
     """验证摘要失败与两层超时分别归类，并保留历史以供后续会话恢复。"""
-    from langchain_openai import StreamChunkTimeoutError
+    from app.services.providers.dialects import ProviderTimeoutError
 
     from openai import APIConnectionError, BadRequestError
     import httpx
@@ -404,7 +405,7 @@ def test_summary_failure_keeps_visible_history_and_reports_failure(tmp_path: Pat
             if failure_kind == "model_timeout":
                 await asyncio.Event().wait()
             if failure_kind == "stream_timeout":
-                raise StreamChunkTimeoutError(0.1, model_name="private-summary-model", chunks_received=1)
+                raise ProviderTimeoutError("stream_idle_timeout: private-summary-model")
             raise TimeoutError("private-summary-read-timeout")
         return await original_generate(self, messages, stop=stop, run_manager=run_manager, **kwargs)
 
@@ -442,8 +443,8 @@ def test_summary_failure_keeps_visible_history_and_reports_failure(tmp_path: Pat
                         id=1,
                         name="summary-error-provider",
                         name_key="summary-error-provider",
-                        kind="ollama",
-                        base_url="http://localhost:11434/v1",
+                        kind="openai_chat",
+                        base_url="http://localhost:8000/v1",
                         creator_id=1,
                         status=1,
                         is_deleted=0,
@@ -452,6 +453,8 @@ def test_summary_failure_keeps_visible_history_and_reports_failure(tmp_path: Pat
                 db.add(
                     ModelCatalog(
                         id=1,
+                        provider_id=1,
+                        external_id="small-context",
                         display_name="Small context",
                         verified_capabilities=["text"],
                         context_window=4096,
@@ -569,6 +572,7 @@ def test_context_window_reserves_space_for_input_and_output() -> None:
 
 
 @pytest.mark.skipif(os.environ.get("YPOINT_TEST_OLLAMA_M4_LONG") != "1", reason="需显式启用真实长会话验收")
+@pytest.mark.e2e
 def test_live_ollama_long_session_summary(tmp_path: Path) -> None:
     """真实模型在小窗口内摘要旧消息，保留业务历史并继续回答。"""
 
@@ -603,15 +607,17 @@ def test_live_ollama_long_session_summary(tmp_path: Path) -> None:
                             id=1,
                             name="long-ollama",
                             name_key="long-ollama",
-                            kind="ollama",
+                            kind="openai_chat",
                             base_url="http://127.0.0.1:11434/v1",
-                            timeout_seconds=120,
+                            first_token_timeout_seconds=120,
                             creator_id=1,
                             status=1,
                             is_deleted=0,
                         ),
                         ModelCatalog(
                             id=1,
+                            provider_id=1,
+                            external_id="gemma4",
                             display_name="Gemma4",
                             verified_capabilities=["text"],
                             context_window=2048,
@@ -656,6 +662,7 @@ def test_live_ollama_long_session_summary(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(os.environ.get("YPOINT_TEST_OLLAMA_M4_LONG") != "1", reason="需显式启用真实长会话验收")
+@pytest.mark.e2e
 def test_live_ollama_tool_history_survives_summary(tmp_path: Path) -> None:
     """真实模型读取采购简报后，摘要历史仍能回答项目编号。"""
 
@@ -701,15 +708,17 @@ def test_live_ollama_tool_history_survives_summary(tmp_path: Path) -> None:
                             id=1,
                             name="long-tool-ollama",
                             name_key="long-tool-ollama",
-                            kind="ollama",
+                            kind="openai_chat",
                             base_url="http://127.0.0.1:11434/v1",
-                            timeout_seconds=120,
+                            first_token_timeout_seconds=120,
                             creator_id=1,
                             status=1,
                             is_deleted=0,
                         ),
                         ModelCatalog(
                             id=1,
+                            provider_id=1,
+                            external_id="gemma4",
                             display_name="Gemma4",
                             verified_capabilities=["text", "tools"],
                             context_window=2048,

@@ -33,7 +33,7 @@ dependencies = [
   "langgraph>=1.2,<2",
   "pyjwt>=2.10,<3",
   "cryptography>=50.0.2",
-  "langchain-openai>=1.7.2",
+  "openai>=2,<4",
   "langgraph-checkpoint-sqlite>=3.0.0,<4",
   "python-multipart>=0.0.20,<1",
   "boto3>=1.40,<2",
@@ -90,3 +90,11 @@ select = ["E4", "E7", "E9", "F", "E501"]
 
 [tool.ruff.format]
 skip-magic-trailing-comma = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--tb=short --strict-markers"
+markers = [
+  "e2e: 跨模块/全链路端到端测试（日常开发可跳过，跨边界改动或发布前运行）",
+  "slow: 耗时较长的重量级回归测试（多步 Harness、沙箱或大批量并发场景）",
+]

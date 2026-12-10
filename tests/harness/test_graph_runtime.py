@@ -8,6 +8,7 @@ from langchain_core.language_models.fake_chat_models import FakeMessagesListChat
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import ToolException, tool
 from pathlib import Path
+import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from typing import Any
@@ -92,6 +93,7 @@ def test_observation_masking_masks_old_tool_messages_and_keeps_recent_six() -> N
     assert STATIC_DYNAMIC_TOOL_THRESHOLD == 20
 
 
+@pytest.mark.slow
 def test_control_plane_task_list_runs_before_sibling_approval_interrupt(tmp_path: Path) -> None:
     db_path = tmp_path / "control-plane.db"
     ckpt_path = tmp_path / "checkpoints.sqlite"
@@ -240,6 +242,7 @@ def test_control_plane_task_list_runs_before_sibling_approval_interrupt(tmp_path
     asyncio.run(scenario())
 
 
+@pytest.mark.slow
 def test_tool_error_redacts_and_allows_self_correction_and_clean_branch_after_failure(tmp_path: Path) -> None:
     db_path = tmp_path / "self-correct.db"
     ckpt_path = tmp_path / "checkpoints2.sqlite"
@@ -361,6 +364,7 @@ def test_tool_error_redacts_and_allows_self_correction_and_clean_branch_after_fa
     asyncio.run(scenario())
 
 
+@pytest.mark.slow
 def test_denied_in_run_matches_call_id_and_compact_arguments_hash(tmp_path: Path) -> None:
     db_path = tmp_path / "denied.db"
 
@@ -404,6 +408,7 @@ def test_denied_in_run_matches_call_id_and_compact_arguments_hash(tmp_path: Path
     asyncio.run(scenario())
 
 
+@pytest.mark.slow
 def test_parallel_action_tool_calls_overlap_and_preserve_order(tmp_path: Path) -> None:
     import time
 
@@ -567,6 +572,7 @@ def test_open_source_prompt_structure_and_message_layer_injections() -> None:
     assert "核对凭证" in tail_text
 
 
+@pytest.mark.slow
 def test_unified_skill_tool_source_exposes_load_skill_without_read_file(tmp_path: Path) -> None:
     from app.models.provider import ModelCatalog
     from app.models.skill import RunSkill
@@ -661,6 +667,7 @@ def test_mask_old_tool_observations_preserves_high_priority_and_uses_reload_hint
     assert "如需复查请再次调用 load_skill(skill='audit')" in str(high_masked[1].content)
 
 
+@pytest.mark.slow
 def test_fork_checkpoint_state_clones_full_parent_tape(tmp_path: Path) -> None:
     from langchain_core.messages import AIMessage, HumanMessage
 
@@ -702,6 +709,7 @@ def test_fork_checkpoint_state_clones_full_parent_tape(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
+@pytest.mark.slow
 def test_doom_loop_detector_strike_one_recovers_and_strike_two_fails(tmp_path: Path) -> None:
     """验证死循环检测：第 1 次击中注入警告后换路可恢复完成；忽略警告或连续失败 4 次在第 2 次击中确定性失败。"""
     db_path = tmp_path / "doom-loop.db"
@@ -837,6 +845,7 @@ def test_doom_loop_detector_strike_one_recovers_and_strike_two_fails(tmp_path: P
     asyncio.run(scenario())
 
 
+@pytest.mark.slow
 def test_mid_flight_run_steering_api_and_model_node_injection(tmp_path: Path) -> None:
     """验证运行中途 POST /runs/{run_id}/steer 校验与 model_node 原子拉取注入 HumanMessage。"""
     import httpx
@@ -869,11 +878,8 @@ def test_mid_flight_run_steering_api_and_model_node_injection(tmp_path: Path) ->
                 await conn.run_sync(CustomBaseModel.metadata.create_all)
             async with sessions.begin() as db:
                 db.add(Admin(id=1, username="steer-user", password=hash_password("StrongPassword123"), role="admin", status=1, is_deleted=0))
-                db.add(ProviderConnection(id=1, name="p", name_key="p", kind="ollama", base_url="http://localhost:11434/v1", creator_id=1, status=1, is_deleted=0))
-                from app.models.provider import ModelEndpoint
-
-                db.add(ModelCatalog(id=1, display_name="M", capabilities=["text", "tools"], verified_capabilities=["text", "tools"], capabilities_verified=True, creator_id=1, status=1, is_deleted=0))
-                db.add(ModelEndpoint(model_id=1, provider_id=1, external_id="m", weight=100, priority=0, enabled=True, status=1, is_deleted=0))
+                db.add(ProviderConnection(id=1, name="p", name_key="p", kind="openai_chat", base_url="http://localhost:8000/v1", creator_id=1, status=1, is_deleted=0))
+                db.add(ModelCatalog(id=1, provider_id=1, external_id="m", display_name="M", verified_capabilities=["text", "tools"], probe_status="verified", creator_id=1, status=1, is_deleted=0))
                 db.add(AgentConfig(id=1, owner_id=1, name="agent", default_model_id=1))
                 db.add(AgentSession(id="s-steer", owner_id=1, agent_id=1, thread_id="t-steer", title="steer"))
                 queued = await create_run(
@@ -980,6 +986,7 @@ def test_mid_flight_run_steering_api_and_model_node_injection(tmp_path: Path) ->
     asyncio.run(scenario())
 
 
+@pytest.mark.slow
 def test_doom_loop_output_hash_avoids_await_false_positive_and_detects_oscillation(tmp_path: Path) -> None:
     """验证 output_hash 区分有效推进（如连续 wait='any'）不误杀，并能识别 [A,B,A,B,A,B] 二步空转震荡。"""
     import json
@@ -1107,6 +1114,7 @@ def test_doom_loop_output_hash_avoids_await_false_positive_and_detects_oscillati
     asyncio.run(scenario())
 
 
+@pytest.mark.slow
 def test_steering_survives_model_failure_and_acks_only_consumed_ids(tmp_path: Path) -> None:
     """验证模型超时/崩溃时引导消息保留不丢失，重试可送达且并发新到达的引导不会被误清。"""
     from app.services.harness.graph import HarnessRuntimeAdapter, HarnessToolScheduler, RunAuthorizationSnapshot, RunContext, RuntimeRunConfig

@@ -18,12 +18,7 @@
 .catalog-form-row-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--yp-space-3); }
 .catalog-form-row-3 .ant-form-item { min-width: 0; }
 .catalog-section-title { margin: var(--yp-space-3) 0 var(--yp-space-2); font-size: var(--yp-font-size-sm); font-weight: 600; color: var(--yp-color-text-secondary); }
-.catalog-endpoint-list { display: flex; flex-direction: column; gap: var(--yp-space-3); margin-bottom: var(--yp-space-5); }
-.catalog-endpoint-card { padding: var(--yp-space-3); border: 1px solid var(--yp-color-border); border-radius: var(--yp-radius-md); background: var(--yp-color-surface); }
-.catalog-endpoint-head { display: flex; align-items: center; justify-content: space-between; gap: var(--yp-space-2); margin-bottom: var(--yp-space-2); }
-.catalog-endpoint-head strong { min-width: 0; overflow-wrap: anywhere; }
-.catalog-endpoint-meta { display: flex; flex-wrap: wrap; gap: var(--yp-space-3); color: var(--yp-color-text-secondary); font-size: var(--yp-font-size-sm); margin-bottom: var(--yp-space-2); }
-.catalog-endpoint-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--yp-space-2); }
+.catalog-import-toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--yp-space-3); margin-bottom: var(--yp-space-3); padding-bottom: var(--yp-space-3); border-bottom: 1px solid var(--yp-color-border-subtle); }
 .catalog-calls-metrics { display: flex; flex-direction: column; gap: 2px; font-size: var(--yp-font-size-xs); color: var(--yp-color-text-secondary); }
 .catalog-calls-metrics strong { color: var(--yp-color-text); font-weight: 600; }
 .catalog-discovery { display: flex; flex-direction: column; gap: var(--yp-space-3); max-height: var(--yp-catalog-discovery-height); overflow: auto; }
@@ -65,7 +60,6 @@
 .capability-reasoning { color: var(--yp-color-capability-reasoning); background: var(--yp-color-capability-reasoning-bg); border-color: var(--yp-color-capability-reasoning-border); }
 .capability-embedding { color: var(--yp-color-capability-embedding); background: var(--yp-color-capability-embedding-bg); border-color: var(--yp-color-capability-embedding-border); }
 .capability-rerank { color: var(--yp-color-capability-rerank); background: var(--yp-color-capability-rerank-bg); border-color: var(--yp-color-capability-rerank-border); }
-.capability-ocr { color: var(--yp-color-capability-ocr); background: var(--yp-color-capability-ocr-bg); border-color: var(--yp-color-capability-ocr-border); }
 
 .catalog-verification { display: flex; flex-direction: column; gap: var(--yp-space-4); }
 .catalog-verification .ant-typography { margin-bottom: 0; }

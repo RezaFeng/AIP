@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""内网推理通道可插拔认证签名器与动态上下文头透传（providers 域私有模块）。"""
+"""推理通道可插拔认证签名器、httpx.Auth 适配器与动态上下文头透传（providers 域私有模块）。"""
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -22,7 +22,7 @@ from app.services.providers.dialects import validate_headers
 
 @dataclass(frozen=True, slots=True)
 class RequestContext:
-    """随单次推理请求透传的内网审计与亲和上下文。"""
+    """随单次推理请求透传的审计与会话亲和上下文。"""
 
     user_id: int | None = None
     username: str | None = None
@@ -52,7 +52,7 @@ _CUSTOM_HMAC_SIGNERS: dict[str, HmacSignerFactory] = {}
 
 
 def register_hmac_signer(profile_name: str, factory: HmacSignerFactory) -> None:
-    """注册定制 HMAC/AK-SK 签名插件（公司具体规范到位后无需改核心网关代码）。"""
+    """注册定制 HMAC/AK-SK 签名插件（企业规范到位后无需改核心网关代码）。"""
     _CUSTOM_HMAC_SIGNERS[profile_name.strip().lower()] = factory
 
 
@@ -186,6 +186,7 @@ class OAuth2ClientCredentialsSigner(_BaseHeaderSigner):
 
     def __init__(self, auth_config: Mapping[str, Any], secrets: Mapping[str, Any]) -> None:
         super().__init__(auth_config, secrets)
+        # 仅保护单通道 OAuth2 access_token 缓存的惰性刷新，不包裹下游推理请求
         self._lock = asyncio.Lock()
         self._cached_token: str | None = None
         self._expires_at: float = 0.0
@@ -212,7 +213,7 @@ class OAuth2ClientCredentialsSigner(_BaseHeaderSigner):
             if isinstance(scope, str) and scope.strip():
                 form["scope"] = scope.strip()
             own_client = client is None
-            active_client = client or httpx.AsyncClient(timeout=10.0, follow_redirects=False, trust_env=False)
+            active_client = client or httpx.AsyncClient(timeout=10.0, follow_redirects=False, trust_env=True)
             try:
                 response = await active_client.post(token_url, data=form, headers={"Accept": "application/json"})
                 if response.status_code != 200:
@@ -284,6 +285,46 @@ class CanonicalHmacAkSkSigner(_BaseHeaderSigner):
         merged[nonce_header] = nonce
         merged[sig_header] = signature
         return merged
+
+
+class ProviderHttpxAuth(httpx.Auth):
+    """将异步 AuthSigner 与动态上下文头桥接为 httpx.Auth，供官方 OpenAI SDK 与直连请求共用。"""
+
+    requires_request_body = True
+
+    def __init__(
+        self,
+        signer: AuthSigner,
+        *,
+        http_client: httpx.AsyncClient | None = None,
+        context: RequestContext | None = None,
+    ) -> None:
+        self._signer = signer
+        self._http_client = http_client
+        self._context = context
+
+    async def async_auth_flow(self, request: httpx.Request) -> AsyncIterator[httpx.Request]:
+        incoming = {key: value for key, value in request.headers.items()}
+        if self._context is not None:
+            for header_name, raw_val in (
+                ("X-Session-Id", self._context.session_id),
+                ("X-Thread-Id", self._context.thread_id),
+                ("X-Run-Id", self._context.run_id),
+            ):
+                safe = _sanitize_header_value(raw_val)
+                if safe is not None:
+                    incoming[header_name] = safe
+        signed = await self._signer.sign(
+            request.method,
+            str(request.url),
+            incoming,
+            request.content or b"",
+            client=self._http_client,
+            context=self._context,
+        )
+        for key, value in signed.items():
+            request.headers[key] = value
+        yield request
 
 
 def build_auth_signer(

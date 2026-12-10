@@ -8,7 +8,7 @@ from sqlalchemy.orm import aliased
 from app.core.enums.run import RunEventType, RunState
 from app.models.auth import Admin
 from app.models.base import shanghai_datetime, shanghai_now
-from app.models.provider import ModelCatalog, ModelEndpoint, ProviderConnection
+from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunEvent, RunWorkerHeartbeat
 from app.services.agents.access import can_access_run_agent
 from app.services.runs.hooks import iter_run_access_guards
@@ -219,19 +219,19 @@ async def watch_run(
                 else:
                     invalid_model = False
                     if run.model_id is not None:
-                        active_ep = await db.scalar(
-                            select(ModelEndpoint.id)
-                            .join(ProviderConnection, ProviderConnection.id == ModelEndpoint.provider_id)
+                        active_pair = await db.scalar(
+                            select(ModelCatalog.id)
+                            .join(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
                             .where(
-                                ModelEndpoint.model_id == run.model_id,
-                                ModelEndpoint.is_deleted == 0,
-                                ModelEndpoint.enabled.is_(True),
+                                ModelCatalog.id == run.model_id,
+                                ModelCatalog.is_deleted == 0,
+                                ModelCatalog.status == 1,
                                 ProviderConnection.is_deleted == 0,
                                 ProviderConnection.status == 1,
                             )
                             .limit(1)
                         )
-                        invalid_model = row.model_status != 1 or row.model_deleted != 0 or active_ep is None
+                        invalid_model = row.model_status != 1 or row.model_deleted != 0 or active_pair is None
                     access_denied = not await can_access_run_agent(db, run.agent_id, run.owner_id)
                     if not access_denied:
                         for guard in iter_run_access_guards():

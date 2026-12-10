@@ -1,50 +1,28 @@
 # -*- coding: utf-8 -*-
 """MCP 连接域 v2 测试：CRUD、If-Match、Merge Patch 密钥清除、dry_run/落库同步、范围筛选与细粒度共享授权。"""
 
-from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-import httpx
 import pytest
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums.common import UserRole
-from app.core.password import hash_password
-from app.db.session import get_db_session
-from app.main import app
-from app.models.auth import Admin
-from app.models.base import Base
-
-
-@asynccontextmanager
-async def _mcp_env(tmp_path: Path):
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'mcp-v2.db'}")
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    async with sessions.begin() as db:
-        db.add(Admin(id=1, username="mcp-owner", password=hash_password("StrongPass123!"), role=UserRole.USER, status=1, is_deleted=0))
-        db.add(Admin(id=2, username="mcp-guest", password=hash_password("StrongPass123!"), role=UserRole.USER, status=1, is_deleted=0))
-
-    async def override_db():
-        async with sessions() as db:
-            yield db
-
-    app.dependency_overrides[get_db_session] = override_db
-    try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
-            h1 = {"Authorization": f"Bearer {(await client.post('/api/v2/auth/tokens', json={'identifier': 'mcp-owner', 'password': 'StrongPass123!'})).json()['access_token']}"}
-            h2 = {"Authorization": f"Bearer {(await client.post('/api/v2/auth/tokens', json={'identifier': 'mcp-guest', 'password': 'StrongPass123!'})).json()['access_token']}"}
-            yield client, h1, h2
-    finally:
-        app.dependency_overrides.pop(get_db_session, None)
-        await engine.dispose()
+from tests.support.v2 import TestUserSpec, v2_test_env
 
 
 @pytest.mark.anyio
 async def test_mcp_connection_crud_sync_and_sharing(tmp_path: Path):
-    async with _mcp_env(tmp_path) as (client, h1, h2):
+    async with v2_test_env(
+        tmp_path,
+        db_name="mcp-v2.db",
+        users=(
+            TestUserSpec(id=1, username="mcp-owner", role=UserRole.USER),
+            TestUserSpec(id=2, username="mcp-guest", role=UserRole.USER),
+        ),
+    ) as env:
+        client = env.client
+        h1 = env.auth("mcp-owner")
+        h2 = env.auth("mcp-guest")
         # 创建带 Bearer 密钥与敏感头的 MCP 连接
         created = await client.post(
             "/api/v2/mcp-connections",

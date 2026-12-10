@@ -10,7 +10,7 @@ from app.core.enums.run import SessionModelReason, SessionSubmissionReason
 from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
-from app.models.provider import ModelCatalog
+from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentMessageAttachment, AgentRun, AgentRunMessage
 from app.models.session import AgentSession
 from app.schemas.agent_session import SessionAttachmentCheckIn, SessionRunCreateIn, SessionRunPageOut
@@ -30,7 +30,7 @@ from app.services.artifacts.context import (
     save_run_attachments,
     uploaded_artifacts,
 )
-from app.services.providers.availability import check_model_eligibility, load_primary_endpoints_batch
+from app.services.providers.availability import check_model_eligibility, effective_capabilities
 from app.services.runs.lifecycle import RunConflictError, create_run, get_event_seqs
 from app.services.runs.streaming.bus import notify_worker_wakeup
 from app.services.sessions.service import (
@@ -133,7 +133,7 @@ async def _validate_mentioned_agents(
 ) -> None:
     if not mentioned_agent_ids:
         return
-    if ModelCapability.TOOLS not in (session_model.verified_capabilities or []):
+    if ModelCapability.TOOLS not in effective_capabilities(session_model):
         raise CustomException(
             status_code=409,
             custom_code=10005,
@@ -141,20 +141,13 @@ async def _validate_mentioned_agents(
         )
     rows = (
         await db.execute(
-            select(AgentConfig, ModelCatalog)
+            select(AgentConfig, ModelCatalog, ProviderConnection)
             .outerjoin(ModelCatalog, ModelCatalog.id == AgentConfig.default_model_id)
+            .outerjoin(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
             .where(AgentConfig.id.in_(mentioned_agent_ids))
         )
     ).all()
-    primaries = await load_primary_endpoints_batch(
-        db,
-        [model.id for _agent, model in rows if model is not None],
-        require_enabled=True,
-    )
-    by_id = {
-        agent.id: (agent, model, primaries[model.id][1] if (model is not None and model.id in primaries) else None)
-        for agent, model in rows
-    }
+    by_id = {agent.id: (agent, model, provider) for agent, model, provider in rows}
     for target_id in mentioned_agent_ids:
         entry = by_id.get(target_id)
         if entry is None:

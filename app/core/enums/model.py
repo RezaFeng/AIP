@@ -1,22 +1,18 @@
 # -*- coding: utf-8 -*-
-"""内网多模态模型供应商、能力探测与上下文预算枚举。"""
+"""模型协议、能力探测、后台探测状态与上下文预算枚举。"""
 
 from enum import StrEnum
 
 
 class ProviderKind(StrEnum):
-    """受支持的内网推理引擎与兼容协议类型。"""
+    """受支持的推理网关与开放协议类型。"""
 
-    OPENAI_COMPATIBLE = "openai_compatible"
-    VLLM = "vllm"
-    SGLANG = "sglang"
-    MINDIE = "mindie"
-    TEI = "tei"
-    PADDLEOCR = "paddleocr"
+    OPENAI_CHAT = "openai_chat"
+    OPENAI_RESPONSES = "openai_responses"
 
 
 class ProviderAuthType(StrEnum):
-    """内网模型通道支持的认证策略。"""
+    """模型通道支持的认证策略。"""
 
     NONE = "none"
     BEARER = "bearer"
@@ -32,17 +28,6 @@ class ModelKind(StrEnum):
     CHAT = "chat"
     EMBEDDING = "embedding"
     RERANK = "rerank"
-    OCR = "ocr"
-
-
-class ModelFamily(StrEnum):
-    """内置方言与推荐采样策略对应的主流模型族。"""
-
-    GENERAL = "general"
-    QWEN = "qwen"
-    DEEPSEEK = "deepseek"
-    MINIMAX = "minimax"
-    PADDLEOCR = "paddleocr"
 
 
 class ModelDefaultSlot(StrEnum):
@@ -52,7 +37,6 @@ class ModelDefaultSlot(StrEnum):
     SUMMARY = "summary_default"
     EMBEDDING = "embedding_default"
     RERANK = "rerank_default"
-    OCR = "ocr_default"
 
 
 class ModelThinkingMode(StrEnum):
@@ -79,7 +63,7 @@ class ModelOutputLimitReason(StrEnum):
 
 
 class ModelCapability(StrEnum):
-    """模型声明或实际验证的能力标签。"""
+    """模型实际验证或人工覆写的能力标签。"""
 
     TEXT = "text"
     VISION = "vision"
@@ -89,7 +73,16 @@ class ModelCapability(StrEnum):
     REASONING = "reasoning"
     EMBEDDING = "embedding"
     RERANK = "rerank"
-    OCR = "ocr"
+
+
+class ModelProbeStatus(StrEnum):
+    """模型后台自动能力探测状态。"""
+
+    IDLE = "idle"
+    QUEUED = "queued"
+    PROBING = "probing"
+    VERIFIED = "verified"
+    FAILED = "failed"
 
 
 class ModelProbeFailure(StrEnum):

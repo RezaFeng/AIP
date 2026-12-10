@@ -1,50 +1,28 @@
 # -*- coding: utf-8 -*-
 """工具域 v2 测试：内置能力目录、用户脚本工具 CRUD（If-Match）、AST/Schema 校验、版本列表、环境重建与试运行验证。"""
 
-from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-import httpx
 import pytest
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums.common import UserRole
-from app.core.password import hash_password
-from app.db.session import get_db_session
-from app.main import app
-from app.models.auth import Admin
-from app.models.base import Base
-
-
-@asynccontextmanager
-async def _tools_env(tmp_path: Path):
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'tools-v2.db'}")
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    async with sessions.begin() as db:
-        db.add(Admin(id=1, username="tl-owner", password=hash_password("StrongPass123!"), role=UserRole.USER, status=1, is_deleted=0))
-        db.add(Admin(id=2, username="tl-other", password=hash_password("StrongPass123!"), role=UserRole.USER, status=1, is_deleted=0))
-
-    async def override_db():
-        async with sessions() as db:
-            yield db
-
-    app.dependency_overrides[get_db_session] = override_db
-    try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
-            h1 = {"Authorization": f"Bearer {(await client.post('/api/v2/auth/tokens', json={'identifier': 'tl-owner', 'password': 'StrongPass123!'})).json()['access_token']}"}
-            h2 = {"Authorization": f"Bearer {(await client.post('/api/v2/auth/tokens', json={'identifier': 'tl-other', 'password': 'StrongPass123!'})).json()['access_token']}"}
-            yield client, h1, h2
-    finally:
-        app.dependency_overrides.pop(get_db_session, None)
-        await engine.dispose()
+from tests.support.v2 import TestUserSpec, v2_test_env
 
 
 @pytest.mark.anyio
 async def test_builtin_capabilities_and_script_tool_lifecycle(tmp_path: Path):
-    async with _tools_env(tmp_path) as (client, h1, h2):
+    async with v2_test_env(
+        tmp_path,
+        db_name="tools-v2.db",
+        users=(
+            TestUserSpec(id=1, username="tl-owner", role=UserRole.USER),
+            TestUserSpec(id=2, username="tl-other", role=UserRole.USER),
+        ),
+    ) as env:
+        client = env.client
+        h1 = env.auth("tl-owner")
+        h2 = env.auth("tl-other")
         # 平台内置能力目录
         caps = await client.get("/api/v2/builtin-capabilities", headers=h1)
         assert caps.status_code == 200

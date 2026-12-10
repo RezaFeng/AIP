@@ -13,20 +13,19 @@ from ag_ui.encoder import EventEncoder
 from fastapi.responses import StreamingResponse
 import httpx
 from jsonschema import Draft202012Validator
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.enums.common import UserRole
-from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
-from app.models.base import Base
-from app.models.provider import ModelCatalog, ModelEndpoint, ProviderConnection
+from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.session import AgentSession
 from app.services.runs.streaming.ag_ui import EVENT_ADAPTER, load_projection
 from app.services.sessions import protocol as ag_ui
 from tests.support.paths import FIXTURES_DIR
+from tests.support.v2 import cached_password_hash, create_test_sqlite_engine
 
 SCHEMA = json.loads((FIXTURES_DIR / "ag-ui" / "1.0.schema.json").read_text(encoding="utf-8"))
 VALIDATOR = Draft202012Validator(SCHEMA)
@@ -48,20 +47,18 @@ def sse_events(text: str) -> list[dict]:
 @asynccontextmanager
 async def environment(tmp_path: Path):
     """使用独立数据库与真实登录，避免触碰本地业务数据或真实供应商。"""
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'ag-ui.db'}")
+    engine = create_test_sqlite_engine(tmp_path / "ag-ui.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    async with engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all)
     async with sessions.begin() as db:
-        db.add(Admin(id=1, username="ag-ui-user", password=hash_password("StrongPassword123"), role="user", status=1, is_deleted=0))
-        db.add(Admin(id=2, username="ag-ui-other", password=hash_password("StrongPassword123"), role="user", status=1, is_deleted=0))
+        db.add(Admin(id=1, username="ag-ui-user", password=cached_password_hash("StrongPassword123"), role="user", status=1, is_deleted=0))
+        db.add(Admin(id=2, username="ag-ui-other", password=cached_password_hash("StrongPassword123"), role="user", status=1, is_deleted=0))
         db.add(
             ProviderConnection(
                 id=1,
                 name="ag-ui",
                 name_key="ag-ui",
-                kind="ollama",
-                base_url="http://localhost:11434/v1",
+                kind="openai_chat",
+                base_url="http://localhost:8000/v1",
                 creator_id=1,
                 status=1,
                 is_deleted=0,
@@ -70,23 +67,13 @@ async def environment(tmp_path: Path):
         db.add(
             ModelCatalog(
                 id=1,
-                display_name="测试模型",
-                capabilities=["text", "tools"],
-                verified_capabilities=["text", "tools"],
-                context_window=32768,
-                creator_id=1,
-                status=1,
-                is_deleted=0,
-            )
-        )
-        db.add(
-            ModelEndpoint(
-                model_id=1,
                 provider_id=1,
                 external_id="test",
-                weight=100,
-                priority=0,
-                enabled=True,
+                display_name="测试模型",
+                verified_capabilities=["text", "tools"],
+                probe_status="verified",
+                context_window=32768,
+                creator_id=1,
                 status=1,
                 is_deleted=0,
             )
@@ -122,9 +109,7 @@ async def environment(tmp_path: Path):
 @asynccontextmanager
 async def isolated_db(tmp_path: Path, filename: str = "governance.db"):
     """为独立测试场景建立隔离 SQLite 业务库并负责释放连接。"""
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / filename}")
-    async with engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all)
+    engine = create_test_sqlite_engine(tmp_path / filename)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
         yield sessions
@@ -137,7 +122,7 @@ async def http_platform(sessions):
     """通过真实认证路由提供两名普通用户的隔离 HTTP 客户端与鉴权头。"""
     async with sessions.begin() as db:
         for index, username in enumerate(("governance-a", "governance-b"), 1):
-            db.add(Admin(id=index, username=username, password=hash_password("StrongPassword123"), role=UserRole.USER, status=1, is_deleted=0))
+            db.add(Admin(id=index, username=username, password=cached_password_hash("StrongPassword123"), role=UserRole.USER, status=1, is_deleted=0))
 
     async def override_db():
         async with sessions() as db:

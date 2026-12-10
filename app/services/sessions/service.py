@@ -14,7 +14,7 @@ from app.core.settings import AppSettings, ArtifactStorageSettings, RunRuntimeSe
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import shanghai_now
-from app.models.provider import ModelCatalog
+from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun, AgentRunMessage
 from app.models.session import AgentSession
 from app.models.tool import AgentTool
@@ -38,9 +38,8 @@ from app.services.harness.graph import fork_checkpoint_state
 from app.services.mcp.bindings import has_active_agent_mcp_bindings
 from app.services.providers.availability import (
     check_model_eligibility,
+    effective_capabilities,
     list_eligible_text_models,
-    load_primary_endpoints_batch,
-    resolve_primary_endpoint_and_provider,
 )
 from app.services.runs.hooks import register_checkpoint_pointer_store
 from app.services.runs.lifecycle import TERMINAL_STATES
@@ -290,8 +289,7 @@ async def validate_session_model(
     if model_id is None:
         raise session_model_conflict(SessionModelReason.MODEL_UNAVAILABLE, "缺少可用的已验证文本模型，请检查模型目录")
     model = await db.get(ModelCatalog, model_id)
-    pair = await resolve_primary_endpoint_and_provider(db, model.id, require_enabled=True) if model is not None else None
-    provider = pair[1] if pair is not None else None
+    provider = await db.get(ProviderConnection, model.provider_id) if model is not None else None
     active_run = run_settings or RunRuntimeSettings()
     issue = check_model_eligibility(
         model,
@@ -312,17 +310,18 @@ async def list_general_model_options(
     run_settings: RunRuntimeSettings | None = None,
 ) -> list[SessionModelOptionOut]:
     active_run = run_settings or RunRuntimeSettings()
-    models = list((await db.scalars(select(ModelCatalog).where(ModelCatalog.is_deleted == 0).order_by(ModelCatalog.id))).all())
-    primaries = await load_primary_endpoints_batch(db, [m.id for m in models], require_enabled=False)
+    rows = (
+        await db.execute(
+            select(ModelCatalog, ProviderConnection)
+            .join(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
+            .where(ModelCatalog.is_deleted == 0, ProviderConnection.is_deleted == 0)
+            .order_by(ModelCatalog.id)
+        )
+    ).all()
     result: list[SessionModelOptionOut] = []
-    for model in models:
-        pair = primaries.get(model.id)
-        if pair is None:
-            continue
-        _ep, provider = pair
-        if ModelCapability.TEXT not in (model.verified_capabilities or []) and not (
-            model.availability_failure and ModelCapability.TEXT in (model.capabilities or [])
-        ):
+    for model, provider in rows:
+        eff_caps = effective_capabilities(model)
+        if ModelCapability.TEXT not in eff_caps and not model.availability_failure:
             continue
         issue = check_model_eligibility(
             model,
@@ -336,7 +335,7 @@ async def list_general_model_options(
                 id=model.id,
                 display_name=model.display_name,
                 provider_name=provider.name,
-                verified_capabilities=model.verified_capabilities or [],
+                verified_capabilities=eff_caps,
                 context_window=model.context_window,
                 selectable=issue is None,
                 reason=issue[0] if issue else None,
@@ -355,18 +354,19 @@ async def session_model_options(
 ) -> list[SessionModelOptionOut]:
     if agent is None:
         return await list_general_model_options(db, run_settings=run_settings)
-    models = list((await db.scalars(select(ModelCatalog).where(ModelCatalog.is_deleted == 0).order_by(ModelCatalog.id))).all())
-    primaries = await load_primary_endpoints_batch(db, [m.id for m in models], require_enabled=False)
+    rows = (
+        await db.execute(
+            select(ModelCatalog, ProviderConnection)
+            .join(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
+            .where(ModelCatalog.is_deleted == 0, ProviderConnection.is_deleted == 0)
+            .order_by(ModelCatalog.id)
+        )
+    ).all()
     needs_tools = await requires_tools(db, agent.id)
     result = []
-    for model in models:
-        pair = primaries.get(model.id)
-        if pair is None:
-            continue
-        _ep, provider = pair
-        if ModelCapability.TEXT not in (model.verified_capabilities or []) and not (
-            model.availability_failure and ModelCapability.TEXT in (model.capabilities or [])
-        ):
+    for model, provider in rows:
+        eff_caps = effective_capabilities(model)
+        if ModelCapability.TEXT not in eff_caps and not model.availability_failure:
             continue
         issue = check_model_eligibility(
             model,
@@ -380,7 +380,7 @@ async def session_model_options(
                 id=model.id,
                 display_name=model.display_name,
                 provider_name=provider.name,
-                verified_capabilities=model.verified_capabilities or [],
+                verified_capabilities=eff_caps,
                 context_window=model.context_window,
                 selectable=issue is None,
                 reason=issue[0] if issue else None,
@@ -402,8 +402,9 @@ async def list_available_chat_agents(
         resolved_role = await db.scalar(select(Admin.role).where(Admin.id == owner_id, Admin.is_deleted == 0).limit(1))
     rows = (
         await db.execute(
-            select(AgentConfig, ModelCatalog)
+            select(AgentConfig, ModelCatalog, ProviderConnection)
             .outerjoin(ModelCatalog, ModelCatalog.id == AgentConfig.default_model_id)
+            .outerjoin(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
             .where(
                 accessible_agent_filter(owner_id),
                 AgentConfig.is_system_default.is_(False),
@@ -411,14 +412,8 @@ async def list_available_chat_agents(
             .order_by(AgentConfig.name, AgentConfig.id)
         )
     ).all()
-    primaries = await load_primary_endpoints_batch(
-        db,
-        [model.id for _agent, model in rows if model is not None],
-        require_enabled=True,
-    )
     items: list[SessionAgentOptionOut] = []
-    for agent, model in rows:
-        provider = primaries[model.id][1] if (model is not None and model.id in primaries) else None
+    for agent, model, provider in rows:
         issue = check_model_eligibility(
             model,
             provider,

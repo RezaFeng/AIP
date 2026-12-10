@@ -1,22 +1,14 @@
 # -*- coding: utf-8 -*-
 """Skill 不可变包仓库 v2 测试：ZIP 安全校验、导入发布、版本列表/详情、O(1) 回滚、导出/预览、可见性隔离与删除配额回收。"""
 
-from contextlib import asynccontextmanager
 import io
 from pathlib import Path
 import zipfile
 
-import httpx
 import pytest
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.config import get_config
 from app.core.enums.common import UserRole
-from app.core.password import hash_password
-from app.db.session import get_db_session
-from app.main import app
-from app.models.auth import Admin
-from app.models.base import Base
+from tests.support.v2 import TestUserSpec, v2_test_env
 
 
 def _make_skill_zip(name: str, description: str, *, extra_files: dict[str, bytes] | None = None) -> bytes:
@@ -29,43 +21,22 @@ def _make_skill_zip(name: str, description: str, *, extra_files: dict[str, bytes
     return buf.getvalue()
 
 
-@asynccontextmanager
-async def _skills_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    storage_dir = tmp_path / "skill-artifacts"
-    storage_dir.mkdir(mode=0o700)
-    sandbox_dir = tmp_path / "skill-sandbox"
-    sandbox_dir.mkdir(mode=0o700)
-    cfg = get_config()
-    monkeypatch.setattr(cfg, "ARTIFACT_STORAGE_DIR", str(storage_dir))
-    monkeypatch.setattr(cfg, "ARTIFACT_STORAGE_BACKEND", "local")
-    monkeypatch.setattr(cfg, "SCRIPT_SANDBOX_STORAGE_DIR", str(sandbox_dir))
-
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'skills-v2.db'}")
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    async with sessions.begin() as db:
-        db.add(Admin(id=1, username="sk-owner", password=hash_password("StrongPass123!"), role=UserRole.USER, status=1, is_deleted=0))
-        db.add(Admin(id=2, username="sk-other", password=hash_password("StrongPass123!"), role=UserRole.USER, status=1, is_deleted=0))
-
-    async def override_db():
-        async with sessions() as db:
-            yield db
-
-    app.dependency_overrides[get_db_session] = override_db
-    try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
-            h1 = {"Authorization": f"Bearer {(await client.post('/api/v2/auth/tokens', json={'identifier': 'sk-owner', 'password': 'StrongPass123!'})).json()['access_token']}"}
-            h2 = {"Authorization": f"Bearer {(await client.post('/api/v2/auth/tokens', json={'identifier': 'sk-other', 'password': 'StrongPass123!'})).json()['access_token']}"}
-            yield client, h1, h2
-    finally:
-        app.dependency_overrides.pop(get_db_session, None)
-        await engine.dispose()
-
-
 @pytest.mark.anyio
 async def test_skill_import_versions_rollback_export_visibility_and_delete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    async with _skills_env(tmp_path, monkeypatch) as (client, h1, h2):
+    async with v2_test_env(
+        tmp_path,
+        db_name="skills-v2.db",
+        users=(
+            TestUserSpec(id=1, username="sk-owner", role=UserRole.USER),
+            TestUserSpec(id=2, username="sk-other", role=UserRole.USER),
+        ),
+        monkeypatch=monkeypatch,
+        local_artifacts=True,
+        sandbox_storage=True,
+    ) as env:
+        client = env.client
+        h1 = env.auth("sk-owner")
+        h2 = env.auth("sk-other")
         # 入门模板下载
         tpl = await client.get("/api/v2/skills/template", headers=h1)
         assert tpl.status_code == 200 and tpl.headers["content-type"] == "application/zip"

@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
-"""验证 Session 一致性哈希、有界并发、首包前 Failover、重试诊断与失败分类。"""
+"""验证 B2B 有界并发排队等待、Redis ZSET 租约、模型半开熔断自愈与 Runtime Fallback 链切换。"""
 
 import asyncio
 import json
+import time
 
 import httpx
 import pytest
@@ -14,14 +15,15 @@ from app.core.enums.run import RunModelFailureReason
 from app.models.provider import ModelCatalog, ProviderConnection
 from app.services.providers.client_pool import get_provider_client_pool
 from app.services.providers.dialects import (
-    EndpointCircuitOpenError,
+    ModelCircuitOpenError,
     ProviderConnectionError,
+    ProviderContextOverflowError,
     ProviderStatusError,
     ProviderTimeoutError,
     classify_model_failure,
 )
 from app.services.providers.gateway import (
-    ResolvedEndpoint,
+    ModelTarget,
     build_chat_model,
     invoke_with_provider_retry,
     model_retry_hint,
@@ -30,48 +32,128 @@ from app.services.providers.gateway import (
 from app.services.providers.resilience import get_resilience_registry, reset_resilience_state
 
 
-def _ep(endpoint_id: int, base_url: str, *, priority: int = 0, weight: int = 100, max_concurrency: int | None = None) -> ResolvedEndpoint:
-    return ResolvedEndpoint(
-        endpoint_id=endpoint_id,
-        provider_id=1,
-        provider_kind=ProviderKind.VLLM,
+def _target(model_id: int, provider_id: int, base_url: str, *, context_window: int | None = None, max_concurrency: int | None = None) -> ModelTarget:
+    return ModelTarget(
+        model_id=model_id,
+        provider_id=provider_id,
+        provider_kind=ProviderKind.OPENAI_CHAT,
         base_url=base_url,
-        external_id="Qwen3-32B",
+        external_id=f"model-{model_id}",
         auth_type="none",
-        priority=priority,
-        weight=weight,
+        context_window=context_window,
         max_concurrency=max_concurrency,
     )
 
 
-def test_session_consistent_hashing_and_bounded_concurrency_overflow() -> None:
+def test_bounded_concurrency_queues_waiters_instead_of_instant_429() -> None:
     async def scenario() -> None:
         reset_resilience_state()
         registry = get_resilience_registry()
-        eps = [_ep(1, "http://10.0.0.1/v1", max_concurrency=1), _ep(2, "http://10.0.0.2/v1", max_concurrency=1)]
 
-        first_order = registry.order_endpoints(eps, affinity_key="session-kv-sticky")
-        second_order = registry.order_endpoints(eps, affinity_key="session-kv-sticky")
-        assert [e.endpoint_id for e in first_order] == [e.endpoint_id for e in second_order]
+        token1 = await registry.acquire_concurrency_slot(1, max_concurrency=1, wait_timeout_seconds=1.0)
 
-        primary_id = first_order[0].endpoint_id
-        secondary_id = first_order[1].endpoint_id
+        async def release_soon() -> None:
+            await asyncio.sleep(0.05)
+            await registry.release_concurrency_slot(1, token1)
 
-        await registry.acquire_slot(primary_id, max_concurrency=1)
-        with pytest.raises(EndpointCircuitOpenError):
-            await registry.acquire_slot(primary_id, max_concurrency=1)
+        asyncio.create_task(release_soon())
+        # 不会立刻 429，而是等待直到 slot 1 释放后拿到 slot 2
+        token2 = await registry.acquire_concurrency_slot(1, max_concurrency=1, wait_timeout_seconds=1.0)
+        assert token2 is not None
 
-        overflow_order = registry.order_endpoints(eps, affinity_key="session-kv-sticky")
-        assert overflow_order[0].endpoint_id == secondary_id
-
-        registry.release_slot(primary_id, succeeded=True, ttft_ms=42.0)
-        recovered_order = registry.order_endpoints(eps, affinity_key="session-kv-sticky")
-        assert recovered_order[0].endpoint_id == primary_id
+        # 槽位持续占满超出等待窗口时抛出 ModelCircuitOpenError(429)
+        with pytest.raises(ModelCircuitOpenError) as exc_info:
+            await registry.acquire_concurrency_slot(1, max_concurrency=1, wait_timeout_seconds=0.05)
+        assert exc_info.value.status_code == 429
+        await registry.release_concurrency_slot(1, token2)
 
     asyncio.run(scenario())
 
 
-def test_pre_first_token_failover_switches_to_healthy_replica(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_redis_zset_lease_concurrency_acquire_and_release(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def scenario() -> None:
+        reset_resilience_state()
+        registry = get_resilience_registry()
+        zsets: dict[str, dict[str, float]] = {}
+
+        class _FakeRedis:
+            async def eval(self, _script: str, numkeys: int, *args: object) -> int:
+                assert numkeys == 1
+                key = str(args[0])
+                now_f = float(args[1])
+                limit = int(args[2])
+                ttl_f = float(args[3])
+                member = str(args[4])
+                bucket = zsets.setdefault(key, {})
+                for k, v in list(bucket.items()):
+                    if v <= now_f:
+                        del bucket[k]
+                if len(bucket) >= limit:
+                    return 0
+                bucket[member] = now_f + ttl_f
+                return 1
+
+            async def zrem(self, key: str, member: str) -> int:
+                return 1 if zsets.get(key, {}).pop(member, None) is not None else 0
+
+        import app.services.providers.resilience as resilience_mod
+
+        async def _fake_pool() -> _FakeRedis:
+            return _FakeRedis()
+
+        monkeypatch.setattr(resilience_mod, "get_redis_pool", _fake_pool)
+
+        t1 = await registry.acquire_concurrency_slot(88, max_concurrency=1, wait_timeout_seconds=0.5, redis_enabled=True, lease_ttl_seconds=5.0)
+        assert t1 is not None and len(zsets["ypoint:provider:conc:88"]) == 1
+
+        with pytest.raises(ModelCircuitOpenError):
+            await registry.acquire_concurrency_slot(88, max_concurrency=1, wait_timeout_seconds=0.08, redis_enabled=True, lease_ttl_seconds=5.0)
+
+        await registry.release_concurrency_slot(88, t1, redis_enabled=True)
+        assert zsets["ypoint:provider:conc:88"] == {}
+
+    asyncio.run(scenario())
+
+
+def test_model_circuit_breaker_trips_and_recovers_half_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def scenario() -> None:
+        reset_resilience_state()
+        registry = get_resilience_registry()
+        now = [1000.0]
+        monkeypatch.setattr(time, "monotonic", lambda: now[0])
+
+        # 连续 3 次网络/超时故障触发 30 秒冷却
+        await registry.record_failure(7, is_connection_or_timeout=True)
+        await registry.record_failure(7, is_connection_or_timeout=True)
+        assert registry.is_cooling(7) is False
+        await registry.record_failure(7, is_connection_or_timeout=True)
+        assert registry.is_cooling(7) is True
+        assert registry.cooldown_remaining(7) == pytest.approx(30.0)
+
+        with pytest.raises(ModelCircuitOpenError):
+            await registry.check_circuit(7)
+
+        # 冷却到期后进入半开状态：仅放行 1 个探活请求
+        now[0] += 31.0
+        assert await registry.check_circuit(7) is True
+        with pytest.raises(ModelCircuitOpenError):
+            await registry.check_circuit(7)
+
+        # 探活失败重新延长冷却
+        await registry.record_failure(7, status_code=503, is_probe=True)
+        assert registry.is_cooling(7) is True
+
+        # 再次到期并探活成功，立即彻底清除冷却
+        now[0] += 40.0
+        assert await registry.check_circuit(7) is True
+        await registry.record_success(7, is_probe=True, ttft_ms=25.0)
+        assert registry.is_cooling(7) is False
+        assert await registry.check_circuit(7) is False
+
+    asyncio.run(scenario())
+
+
+def test_runtime_fallback_chain_failover_cooldown_skip_and_context_window(monkeypatch: pytest.MonkeyPatch) -> None:
     async def scenario() -> None:
         reset_resilience_state()
         calls: list[str] = []
@@ -79,12 +161,17 @@ def test_pre_first_token_failover_switches_to_healthy_replica(monkeypatch: pytes
         def handler(request: httpx.Request) -> httpx.Response:
             calls.append(str(request.url))
             if "10.0.0.1" in str(request.url):
-                return httpx.Response(503, json={"error": {"message": "gpu overloaded"}})
+                return httpx.Response(503, json={"error": {"message": "overloaded"}})
+            if "10.0.0.3" in str(request.url):
+                return httpx.Response(
+                    400,
+                    json={"error": {"message": "This model's maximum context length is 32768 tokens. You requested 50000."}},
+                )
             return httpx.Response(
                 200,
                 json={
-                    "id": "ok-2",
-                    "choices": [{"message": {"role": "assistant", "content": "来自备节点"}, "finish_reason": "stop"}],
+                    "id": "ok-fallback",
+                    "choices": [{"message": {"role": "assistant", "content": "来自备选模型"}, "finish_reason": "stop"}],
                     "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
                 },
             )
@@ -92,25 +179,59 @@ def test_pre_first_token_failover_switches_to_healthy_replica(monkeypatch: pytes
         mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         monkeypatch.setattr(get_provider_client_pool(), "get_client", lambda _profile: mock_client)
 
-        provider = ProviderConnection(
-            id=31, name="p", name_key="p", kind=ProviderKind.VLLM, base_url="http://10.0.0.1/v1", auth_type="none", status=1, is_deleted=0
+        prov = ProviderConnection(
+            id=31, name="p", name_key="p", kind=ProviderKind.OPENAI_CHAT, base_url="http://10.0.0.1/v1", auth_type="none", status=1, is_deleted=0
         )
-        model = ModelCatalog(id=301, display_name="Qwen3", status=1, is_deleted=0)
-        endpoints = [
-            _ep(10, "http://10.0.0.1/v1", priority=0),
-            _ep(20, "http://10.0.0.2/v1", priority=1),
-        ]
-        chat = build_chat_model(model, provider, endpoints=endpoints)
-        reply = await chat.ainvoke([HumanMessage(content="hello")])
-        await mock_client.aclose()
+        m_primary = ModelCatalog(id=301, provider_id=31, external_id="m1", display_name="M1", status=1, is_deleted=0)
 
-        assert reply.content == "来自备节点"
-        assert len(calls) == 2
-        assert "10.0.0.1" in calls[0] and "10.0.0.2" in calls[1]
+        # 1. 主模型 301 返回 503，自动切换到备选模型 302（recorded served_model_id=302）
+        chat = build_chat_model(
+            m_primary,
+            prov,
+            targets=[
+                _target(301, 31, "http://10.0.0.1/v1", context_window=32768),
+                _target(302, 32, "http://10.0.0.2/v1", context_window=131072),
+            ],
+        )
+        reply = await chat.ainvoke([HumanMessage(content="hello")])
+        assert reply.content == "来自备选模型"
         details = reported_detailed_usage(reply)
-        assert details["endpoint_id"] == 20
-        assert details["ttft_ms"] is not None
-        assert get_resilience_registry().get_state(10).last_status == 503
+        assert details["served_model_id"] == 302
+        assert details["served_provider_id"] == 32
+        assert get_resilience_registry().is_cooling(301) is True
+
+        # 2. 主模型 301 已冷却时，第二次请求以 0ms 直接跳过 301 命中 302
+        calls.clear()
+        reply2 = await chat.ainvoke([HumanMessage(content="hello again")])
+        assert reply2.content == "来自备选模型"
+        assert len(calls) == 1 and "10.0.0.2" in calls[0]
+
+        # 3. ContextOverflowError：只有后继备选模型 context_window 更大时才切换，否则立即抛出
+        calls.clear()
+        overflow_chat_expand = build_chat_model(
+            m_primary,
+            prov,
+            targets=[
+                _target(303, 33, "http://10.0.0.3/v1", context_window=32768),
+                _target(304, 34, "http://10.0.0.4/v1", context_window=131072),
+            ],
+        )
+        reply3 = await overflow_chat_expand.ainvoke([HumanMessage(content="long")])
+        assert reply3.content == "来自备选模型"
+        assert reported_detailed_usage(reply3)["served_model_id"] == 304
+
+        overflow_chat_same = build_chat_model(
+            m_primary,
+            prov,
+            targets=[
+                _target(305, 35, "http://10.0.0.3/v1", context_window=32768),
+                _target(306, 36, "http://10.0.0.4/v1", context_window=32768),
+            ],
+        )
+        with pytest.raises(ProviderContextOverflowError):
+            await overflow_chat_same.ainvoke([HumanMessage(content="still too long")])
+
+        await mock_client.aclose()
 
     asyncio.run(scenario())
 
@@ -133,13 +254,13 @@ def test_no_failover_after_first_stream_chunk_emitted(monkeypatch: pytest.Monkey
         monkeypatch.setattr(get_provider_client_pool(), "get_client", lambda _profile: mock_client)
 
         provider = ProviderConnection(
-            id=32, name="p2", name_key="p2", kind=ProviderKind.VLLM, base_url="http://10.0.0.1/v1", auth_type="none", status=1, is_deleted=0
+            id=32, name="p2", name_key="p2", kind=ProviderKind.OPENAI_CHAT, base_url="http://10.0.0.1/v1", auth_type="none", status=1, is_deleted=0
         )
-        model = ModelCatalog(id=302, display_name="Qwen3", status=1, is_deleted=0)
+        model = ModelCatalog(id=302, provider_id=32, external_id="Qwen3-32B", display_name="Qwen3", status=1, is_deleted=0)
         chat = build_chat_model(
             model,
             provider,
-            endpoints=[_ep(11, "http://10.0.0.1/v1", priority=0), _ep(22, "http://10.0.0.2/v1", priority=1)],
+            targets=[_target(302, 32, "http://10.0.0.1/v1"), _target(309, 39, "http://10.0.0.2/v1")],
         )
 
         chunks = []
@@ -175,7 +296,7 @@ def test_invoke_with_provider_retry_and_detailed_usage(tmp_path) -> None:
                     "input_token_details": {"cache_read": 150},
                     "output_token_details": {"reasoning": 20},
                 },
-                response_metadata={"ttft_ms": 88, "endpoint_id": 77},
+                response_metadata={"ttft_ms": 88, "served_model_id": 77, "served_provider_id": 9},
             )
 
         async def on_finish(_seq: int, outcome: dict) -> None:
@@ -195,7 +316,8 @@ def test_invoke_with_provider_retry_and_detailed_usage(tmp_path) -> None:
         assert finished_outcomes[-1]["ttft_ms"] == 88
         assert finished_outcomes[-1]["cached_input_tokens"] == 150
         assert finished_outcomes[-1]["reasoning_tokens"] == 20
-        assert finished_outcomes[-1]["endpoint_id"] == 77
+        assert finished_outcomes[-1]["served_model_id"] == 77
+        assert finished_outcomes[-1]["served_provider_id"] == 9
 
     asyncio.run(scenario())
 
@@ -212,3 +334,160 @@ def test_classify_model_failure_and_retry_hint() -> None:
     assert model_retry_hint(ProviderStatusError(429, headers={"x-should-retry": "false"})) is None
     assert model_retry_hint(ProviderStatusError(400)) is None
     assert json.dumps({"ok": True}) == '{"ok": true}'
+
+
+def test_strict_4xx_failover_401_403_404_cooldown_and_no_double_retry(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证 400/422 绝不切换备选模型；401/403/404 切换时立即对故障模型施加 30s 冷却；无双倍重试放大。"""
+
+    async def scenario() -> None:
+        reset_resilience_state()
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'failover_4xx.db'}")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        calls: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(str(request.url))
+            if "10.0.1.1" in str(request.url):
+                return httpx.Response(400, json={"error": {"message": "invalid tool schema"}})
+            if "10.0.1.2" in str(request.url):
+                return httpx.Response(401, json={"error": {"message": "bad key"}})
+            if "10.0.1.3" in str(request.url):
+                return httpx.Response(503, json={"error": {"message": "down"}})
+            return httpx.Response(200, json={"id": "ok", "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]})
+
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        monkeypatch.setattr(get_provider_client_pool(), "get_client", lambda _profile: mock_client)
+
+        prov = ProviderConnection(
+            id=51, name="p", name_key="p", kind=ProviderKind.OPENAI_CHAT, base_url="http://10.0.1.1/v1", auth_type="none", status=1, is_deleted=0
+        )
+        m1 = ModelCatalog(id=501, provider_id=51, external_id="m1", display_name="M1", status=1, is_deleted=0)
+
+        # 1. 非超窗 400/422 直接抛出，绝不切换备选模型
+        bad_req_chat = build_chat_model(
+            m1,
+            prov,
+            targets=[_target(501, 51, "http://10.0.1.1/v1"), _target(504, 54, "http://10.0.1.4/v1")],
+        )
+        with pytest.raises(ProviderStatusError) as exc_400:
+            await bad_req_chat.ainvoke([HumanMessage(content="bad")])
+        assert exc_400.value.status_code == 400
+        assert calls == ["http://10.0.1.1/v1/chat/completions"]
+
+        # 2. 401/403/404 切换备选模型成功，且对主模型开启 30s 短冷却以便后续请求 0ms 跳过
+        calls.clear()
+        auth_fail_chat = build_chat_model(
+            m1,
+            prov,
+            targets=[_target(502, 52, "http://10.0.1.2/v1"), _target(504, 54, "http://10.0.1.4/v1")],
+        )
+        res = await auth_fail_chat.ainvoke([HumanMessage(content="auth")])
+        assert res.content == "ok"
+        assert get_resilience_registry().is_cooling(502) is True
+        assert get_resilience_registry().cooldown_remaining(502) > 25.0
+
+        calls.clear()
+        res2 = await auth_fail_chat.ainvoke([HumanMessage(content="auth again")])
+        assert res2.content == "ok"
+        assert calls == ["http://10.0.1.4/v1/chat/completions"]
+
+        # 3. 备选链全败时，invoke_with_provider_retry 不二次重放整条备选链（总调用次数仅等于链路长度，无 2x2 放大）
+        calls.clear()
+        chain_all_fail = build_chat_model(
+            m1,
+            prov,
+            targets=[_target(503, 53, "http://10.0.1.3/v1"), _target(505, 55, "http://10.0.1.3/v1")],
+        )
+        with pytest.raises(ProviderStatusError):
+            await invoke_with_provider_retry(
+                lambda: chain_all_fail.ainvoke([HumanMessage(content="double-retry-check")]),
+                sessions,
+                max_retries=2,
+                retry_delay_seconds=0.01,
+            )
+        assert len(calls) == 2
+
+        await mock_client.aclose()
+        await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_aborted_half_open_probe_restores_window_and_redis_mget_sync(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证半开探活因取消/400/排队超时中止时不锁定 20s，且 Redis MGET + register_script 批量路径生效。"""
+
+    async def scenario() -> None:
+        reset_resilience_state()
+        registry = get_resilience_registry()
+        now = [2000.0]
+        monkeypatch.setattr(time, "monotonic", lambda: now[0])
+
+        await registry.open_cooldown(77, 503, 10.0)
+        assert registry.is_cooling(77) is True
+        now[0] += 11.0
+        assert await registry.check_circuit(77) is True
+        # 探活未得出上游健康结论即中止，释放后不应留下 20s 冷却锁
+        registry.release_probe(77)
+        assert registry.is_cooling(77) is False
+        assert await registry.check_circuit(77) is True
+        await registry.record_success(77, is_probe=True)
+        assert registry.is_cooling(77) is False
+
+        # 测试 Redis register_script (EVALSHA) 与 MGET 批量同步路径
+        reset_resilience_state()
+        registry = get_resilience_registry()
+        mget_calls: list[list[str]] = []
+        registered_scripts = 0
+        zsets: dict[str, dict[str, float]] = {}
+
+        class _FakeScriptRedis:
+            def register_script(self, _source: str):
+                nonlocal registered_scripts
+                registered_scripts += 1
+
+                async def _exec(*, keys: list[str], args: list[str]) -> int:
+                    key = keys[0]
+                    now_f = float(args[0])
+                    limit = int(args[1])
+                    ttl_f = float(args[2])
+                    member = str(args[3])
+                    bucket = zsets.setdefault(key, {})
+                    for k, v in list(bucket.items()):
+                        if v <= now_f:
+                            del bucket[k]
+                    if len(bucket) >= limit:
+                        return 0
+                    bucket[member] = now_f + ttl_f
+                    return 1
+
+                return _exec
+
+            async def mget(self, keys: list[str]) -> list[str | None]:
+                mget_calls.append(list(keys))
+                future = f"{time.time() + 45.0:.3f}"
+                return [f"503:{future}" if k.endswith(":901") else None for k in keys]
+
+            async def zrem(self, key: str, member: str) -> int:
+                return 1 if zsets.get(key, {}).pop(member, None) is not None else 0
+
+        import app.services.providers.resilience as resilience_mod
+
+        fake_redis = _FakeScriptRedis()
+
+        async def _fake_pool() -> _FakeScriptRedis:
+            return fake_redis
+
+        monkeypatch.setattr(resilience_mod, "get_redis_pool", _fake_pool)
+
+        await registry.sync_cooldowns_from_redis([901, 902, 901], redis_enabled=True)
+        assert len(mget_calls) == 1
+        assert mget_calls[0] == ["ypoint:model:cooldown:901", "ypoint:model:cooldown:902"]
+        assert registry.is_cooling(901) is True
+        assert registry.is_cooling(902) is False
+
+        tok = await registry.acquire_concurrency_slot(700, max_concurrency=2, redis_enabled=True)
+        assert tok is not None
+        assert registered_scripts == 1
+        await registry.release_concurrency_slot(700, tok, redis_enabled=True)
+
+    asyncio.run(scenario())

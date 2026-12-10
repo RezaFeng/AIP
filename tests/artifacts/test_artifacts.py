@@ -1,57 +1,32 @@
 # -*- coding: utf-8 -*-
 """私有文件域 v2 测试：批量上传校验、列表/详情/下载、多格式安全预览（DOCX/PDF/XLSX/PPTX/CSV）、UTF-8 切片与隔离删除。"""
 
-from contextlib import asynccontextmanager
 from pathlib import Path
 
-import httpx
 import pytest
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.config import get_config
 from app.core.enums.common import UserRole
-from app.core.password import hash_password
-from app.db.session import get_db_session
-from app.main import app
-from app.models.auth import Admin
-from app.models.base import Base
 from tests.support.artifacts import build_docx_bytes, build_pdf_bytes, build_pptx_bytes, build_xlsx_bytes
+from tests.support.v2 import TestUserSpec, v2_test_env
 
-
-@asynccontextmanager
-async def _artifacts_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    storage_dir = tmp_path / "artifacts-store"
-    storage_dir.mkdir(mode=0o700)
-    cfg = get_config()
-    monkeypatch.setattr(cfg, "ARTIFACT_STORAGE_DIR", str(storage_dir))
-    monkeypatch.setattr(cfg, "ARTIFACT_STORAGE_BACKEND", "local")
-
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'artifacts-v2.db'}")
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    async with sessions.begin() as db:
-        db.add(Admin(id=1, username="art-u1", password=hash_password("StrongPass123!"), role=UserRole.USER, status=1, is_deleted=0))
-        db.add(Admin(id=2, username="art-u2", password=hash_password("StrongPass123!"), role=UserRole.USER, status=1, is_deleted=0))
-
-    async def override_db():
-        async with sessions() as db:
-            yield db
-
-    app.dependency_overrides[get_db_session] = override_db
-    try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
-            h1 = {"Authorization": f"Bearer {(await client.post('/api/v2/auth/tokens', json={'identifier': 'art-u1', 'password': 'StrongPass123!'})).json()['access_token']}"}
-            h2 = {"Authorization": f"Bearer {(await client.post('/api/v2/auth/tokens', json={'identifier': 'art-u2', 'password': 'StrongPass123!'})).json()['access_token']}"}
-            yield client, h1, h2
-    finally:
-        app.dependency_overrides.pop(get_db_session, None)
-        await engine.dispose()
+_ARTIFACT_USERS = (
+    TestUserSpec(id=1, username="art-u1", role=UserRole.USER),
+    TestUserSpec(id=2, username="art-u2", role=UserRole.USER),
+)
 
 
 @pytest.mark.anyio
 async def test_artifact_upload_download_slices_isolation_and_delete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    async with _artifacts_env(tmp_path, monkeypatch) as (client, h1, h2):
+    async with v2_test_env(
+        tmp_path,
+        db_name="artifacts-v2.db",
+        users=_ARTIFACT_USERS,
+        monkeypatch=monkeypatch,
+        local_artifacts=True,
+    ) as env:
+        client = env.client
+        h1 = env.auth("art-u1")
+        h2 = env.auth("art-u2")
         # 拒绝空文件与非法格式
         bad_empty = await client.post("/api/v2/artifacts", headers=h1, files=[("files", ("empty.txt", b"", "text/plain"))])
         assert bad_empty.status_code == 400
@@ -97,7 +72,15 @@ async def test_artifact_upload_download_slices_isolation_and_delete(tmp_path: Pa
 
 @pytest.mark.anyio
 async def test_artifact_office_and_pdf_previews(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    async with _artifacts_env(tmp_path, monkeypatch) as (client, h1, _h2):
+    async with v2_test_env(
+        tmp_path,
+        db_name="artifacts-v2.db",
+        users=_ARTIFACT_USERS,
+        monkeypatch=monkeypatch,
+        local_artifacts=True,
+    ) as env:
+        client = env.client
+        h1 = env.auth("art-u1")
         files = [
             ("report.docx", build_docx_bytes("# 标题\n正文段落内容"), "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "html"),
             ("doc.pdf", build_pdf_bytes("PDF 正文测试"), "application/pdf", "html"),

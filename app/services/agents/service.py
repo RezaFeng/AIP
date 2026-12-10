@@ -16,7 +16,7 @@ from app.core.enums.model import ModelCapability, ModelThinkingMode
 from app.core.enums.tool import BuiltinCapability
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
-from app.models.provider import ModelCatalog
+from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
 from app.models.tool import UserTool
 from app.schemas.agent import (
@@ -42,8 +42,6 @@ from app.services.mcp.bindings import (
 )
 from app.services.providers.availability import (
     check_model_eligibility,
-    load_primary_endpoints_batch,
-    resolve_primary_endpoint_and_provider,
 )
 from app.services.runs.lifecycle import TERMINAL_STATES, request_cancel
 from app.services.skills.bindings import (
@@ -131,10 +129,9 @@ async def require_available_text_model(
     max_output_tokens: int | None,
     thinking_mode: str = ModelThinkingMode.AUTO,
 ) -> ModelCatalog:
-    """确认默认模型及首选物理通道可用，且模型已经通过文本能力验证（无排他锁）。"""
+    """确认默认模型及所属通道可用，且模型已经通过文本能力验证（无排他锁）。"""
     model = await db.get(ModelCatalog, model_id)
-    pair = await resolve_primary_endpoint_and_provider(db, model.id, require_enabled=True) if model is not None else None
-    provider = pair[1] if pair is not None else None
+    provider = await db.get(ProviderConnection, model.provider_id) if model is not None else None
     issue = check_model_eligibility(
         model,
         provider,
@@ -449,11 +446,16 @@ async def list_owned_agents(
         if model_ids
         else {}
     )
-    primaries = await load_primary_endpoints_batch(db, model_ids, require_enabled=True)
+    provider_ids = sorted({m.provider_id for m in models_map.values() if m.provider_id})
+    providers_map = (
+        {p.id: p for p in (await db.scalars(select(ProviderConnection).where(ProviderConnection.id.in_(provider_ids)))).all()}
+        if provider_ids
+        else {}
+    )
     out_items: list[AgentOut] = []
     for agent, data in zip(sliced, serialized_dicts, strict=True):
         model = models_map.get(agent.default_model_id) if agent.default_model_id is not None else None
-        provider = primaries[model.id][1] if (model is not None and model.id in primaries) else None
+        provider = providers_map.get(model.provider_id) if model is not None else None
         issue = check_model_eligibility(
             model,
             provider,

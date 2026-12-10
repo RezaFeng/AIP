@@ -105,20 +105,22 @@ export type MentionedAgent = {
 
 export type AgentPage = { items: Agent[]; total: number; page: number; page_size: number };
 export type ProviderAuthType = "none" | "bearer" | "api_key_header" | "static_headers" | "oauth2_client_credentials" | "hmac_ak_sk";
-export type ModelKind = "chat" | "embedding" | "rerank" | "ocr";
-export type ModelFamily = "general" | "qwen" | "deepseek" | "minimax" | "paddleocr";
-export type ModelDefaultSlot = "chat_default" | "summary_default" | "embedding_default" | "rerank_default" | "ocr_default";
+export type ModelKind = "chat" | "embedding" | "rerank";
+export type ModelDefaultSlot = "chat_default" | "summary_default" | "embedding_default" | "rerank_default";
+export type ModelProbeStatus = "idle" | "queued" | "probing" | "verified" | "failed";
 
 export type Model = {
   id: number;
   provider_id: number;
+  provider_name?: string | null;
   display_name: string;
   external_id: string;
   model_kind: ModelKind;
-  model_family: ModelFamily;
-  capabilities: string[];
   verified_capabilities: string[];
+  capability_overrides: Record<string, boolean>;
+  effective_capabilities: string[];
   capabilities_verified: boolean;
+  probe_status: ModelProbeStatus;
   availability_failure?: string | null;
   availability_checked_at?: string | null;
   context_window: number | null;
@@ -128,14 +130,12 @@ export type Model = {
   is_default?: boolean;
   default_slot?: ModelDefaultSlot | null;
   default_slots?: ModelDefaultSlot[];
-  endpoint_count: number;
   status: number | null;
   version: number;
 };
 
 export type AgentModelOption = Pick<Model, "id" | "display_name" | "context_window"> & {
   model_kind?: ModelKind;
-  model_family?: ModelFamily;
   selectable?: boolean;
   notice?: string | null;
 };
@@ -159,7 +159,6 @@ export type Provider = {
   first_token_timeout_seconds: number;
   stream_idle_timeout_seconds: number;
   verify_ssl: boolean;
-  ca_bundle_path: string | null;
   max_concurrency: number | null;
   remark: string | null;
   status: number | null;
@@ -182,7 +181,6 @@ export type ProviderDraft = {
   first_token_timeout_seconds?: number;
   stream_idle_timeout_seconds?: number;
   verify_ssl?: boolean;
-  ca_bundle_path?: string | null;
   max_concurrency?: number | null;
   remark?: string | null;
   status?: number;
@@ -192,34 +190,13 @@ export type ModelDraft = {
   external_id: string;
   display_name: string;
   model_kind?: ModelKind;
-  model_family?: ModelFamily;
-  capabilities: string[];
+  capability_overrides?: Record<string, boolean>;
   context_window?: number | null;
   max_output_tokens?: number | null;
   embedding_dimensions?: number | null;
   dialect_config?: Record<string, unknown>;
   status: number;
-};
-export type ModelEndpoint = {
-  id: number;
-  model_id: number;
-  provider_id: number;
-  external_id: string;
-  weight: number;
-  priority: number;
-  max_concurrency: number | null;
-  enabled: boolean;
-  remark: string | null;
-  version: number;
-};
-export type ModelEndpointDraft = {
-  provider_id: number;
-  external_id: string;
-  weight?: number;
-  priority?: number;
-  max_concurrency?: number | null;
-  enabled?: boolean;
-  remark?: string | null;
+  auto_probe?: boolean;
 };
 export type ProbeResult = {
   available: boolean;
@@ -231,7 +208,6 @@ export type ProbeResult = {
   cached_input_tokens?: number | null;
   reasoning_tokens?: number | null;
   embedding_dimensions?: number | null;
-  endpoint_id?: number | null;
   failure: string | null;
 };
 export type DiscoveryResult = ProbeResult & {
@@ -239,18 +215,27 @@ export type DiscoveryResult = ProbeResult & {
     external_id: string;
     display_name: string;
     inferred_kind: ModelKind;
-    inferred_family: ModelFamily;
     already_added: boolean;
   }[];
 };
-export type CapabilityTestResult = { capability: string; result: ProbeResult; verified_capabilities: string[] };
-export type CapabilityBatchTestResult = { results: CapabilityTestResult[]; verified_capabilities: string[] };
+export type CapabilityTestResult = {
+  capability: string;
+  result: ProbeResult;
+  verified_capabilities: string[];
+  effective_capabilities?: string[];
+  probe_status?: ModelProbeStatus;
+};
+export type CapabilityBatchTestResult = {
+  results: CapabilityTestResult[];
+  verified_capabilities: string[];
+  effective_capabilities?: string[];
+  probe_status?: ModelProbeStatus;
+};
 export type ModelCall = {
   id: number;
   actor_id: number;
   provider_id: number;
   model_id: number;
-  endpoint_id: number | null;
   run_id: string | null;
   external_id: string;
   call_type: string;
@@ -489,6 +474,10 @@ function normalizeModel(raw: Model): Model {
     ...raw,
     provider_id: raw.provider_id ?? 0,
     external_id: raw.external_id ?? "",
+    verified_capabilities: raw.verified_capabilities ?? [],
+    capability_overrides: raw.capability_overrides ?? {},
+    effective_capabilities: raw.effective_capabilities ?? raw.verified_capabilities ?? [],
+    probe_status: raw.probe_status ?? "idle",
     default_slots: slots,
     default_slot: raw.default_slot ?? slots[0] ?? null,
     is_default: raw.is_default ?? slots.length > 0,
@@ -498,12 +487,9 @@ function normalizeModel(raw: Model): Model {
 export async function listModels(params?: { provider_id?: number; model_kind?: ModelKind }): Promise<Model[]> {
   const query = new URLSearchParams({ page: "1", page_size: "100" });
   if (params?.provider_id !== undefined) query.set("provider_id", String(params.provider_id));
+  if (params?.model_kind !== undefined) query.set("model_kind", params.model_kind);
   const data = await request<{ items: Model[] }>(`/models?${query}`);
-  const items = data.items.map(normalizeModel);
-  if (params?.model_kind) {
-    return items.filter((item) => item.model_kind === params.model_kind);
-  }
-  return items;
+  return data.items.map(normalizeModel);
 }
 
 export async function listAgentModels(): Promise<AgentModelOption[]> {
@@ -513,7 +499,6 @@ export async function listAgentModels(): Promise<AgentModelOption[]> {
     display_name: item.display_name,
     context_window: item.context_window,
     model_kind: item.model_kind,
-    model_family: item.model_family,
     selectable: true,
     notice: null,
   }));
@@ -542,19 +527,17 @@ export const discoverModels = (id: number, signal?: AbortSignal): Promise<Discov
   request(`/providers/${id}/discover-models`, { method: "POST", signal });
 
 export async function createModel(draft: ModelDraft): Promise<Model> {
-  const { provider_id, external_id, ...rest } = draft;
   return normalizeModel(
     await request<Model>("/models", {
       method: "POST",
-      body: JSON.stringify({ ...rest, endpoints: [{ provider_id, external_id }] }),
+      body: JSON.stringify(draft),
     }),
   );
 }
 
 export async function updateModel(id: number, draft: Partial<ModelDraft>, version = 1): Promise<Model> {
-  const { provider_id: _pid, external_id: _eid, ...body } = draft;
   return normalizeModel(
-    await request<Model>(`/models/${id}/update`, { method: "POST", headers: ifMatchHeader(version), body: JSON.stringify(body) }),
+    await request<Model>(`/models/${id}/update`, { method: "POST", headers: ifMatchHeader(version), body: JSON.stringify(draft) }),
   );
 }
 
@@ -566,34 +549,10 @@ export async function setDefaultModel(id: number, slot: ModelDefaultSlot = "chat
   return normalizeModel(await request<Model>(`/models/${id}`));
 }
 
-export const listModelEndpoints = (modelId: number): Promise<ModelEndpoint[]> =>
-  request(`/models/${modelId}/endpoints`);
-
-export const addModelEndpoint = (modelId: number, draft: ModelEndpointDraft): Promise<ModelEndpoint> =>
-  request(`/models/${modelId}/endpoints`, { method: "POST", body: JSON.stringify(draft) });
-
-export const updateModelEndpoint = (
-  modelId: number,
-  endpointId: number,
-  draft: Partial<Omit<ModelEndpointDraft, "provider_id">>,
-  version = 1,
-): Promise<ModelEndpoint> =>
-  request(`/models/${modelId}/endpoints/${endpointId}/update`, {
-    method: "POST",
-    headers: ifMatchHeader(version),
-    body: JSON.stringify(draft),
-  });
-
-export const deleteModelEndpoint = (modelId: number, endpointId: number, version = 1): Promise<void> =>
-  request(`/models/${modelId}/endpoints/${endpointId}/delete`, {
-    method: "POST",
-    headers: ifMatchHeader(version),
-  });
-
 export async function testModel(id: number): Promise<ProbeResult> {
   const res = await request<CapabilityBatchTestResult>(`/models/${id}/probes`, {
     method: "POST",
-    body: JSON.stringify({ capabilities: [] }),
+    body: JSON.stringify({ capabilities: null }),
   });
   return res.results[0]?.result ?? { available: true, latency_ms: 0, upstream_status_code: 200, failure: null };
 }
@@ -603,13 +562,19 @@ export async function testModelCapability(id: number, capability: string): Promi
     method: "POST",
     body: JSON.stringify({ capabilities: [capability] }),
   });
-  return res.results[0] ?? { capability, result: { available: false, latency_ms: 0, upstream_status_code: null, failure: "探活未返回结果" }, verified_capabilities: res.verified_capabilities };
+  return res.results[0] ?? {
+    capability,
+    result: { available: false, latency_ms: 0, upstream_status_code: null, failure: "探活未返回结果" },
+    verified_capabilities: res.verified_capabilities,
+    effective_capabilities: res.effective_capabilities,
+    probe_status: res.probe_status,
+  };
 }
 
 export const testModelCapabilitiesBatch = (id: number, capabilities?: string[]): Promise<CapabilityBatchTestResult> =>
   request(`/models/${id}/probes`, {
     method: "POST",
-    body: JSON.stringify({ capabilities: capabilities ?? [] }),
+    body: JSON.stringify({ capabilities: capabilities && capabilities.length ? capabilities : null }),
   });
 
 export async function listModelCalls(modelId: number, page = 1, pageSize = 20): Promise<ModelCallPage> {
@@ -633,14 +598,14 @@ export const importModels = (
     external_id: string;
     display_name?: string;
     model_kind?: ModelKind;
-    model_family?: ModelFamily;
-    capabilities?: string[];
+    capability_overrides?: Record<string, boolean>;
     context_window?: number | null;
     max_output_tokens?: number | null;
     embedding_dimensions?: number | null;
   }[],
+  auto_probe = true,
 ): Promise<{ created: Model[]; skipped_existing: string[] }> =>
-  request("/models/batch-import", { method: "POST", body: JSON.stringify({ provider_id, models }) });
+  request("/models/batch-import", { method: "POST", body: JSON.stringify({ provider_id, models, auto_probe }) });
 
 export type AgentDraft = {
   name: string;

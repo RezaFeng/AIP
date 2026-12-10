@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""数据库迁移与模型结构一致性测试：验证全量升级、Alembic check 及 112/113/114 迁移往返。"""
+"""数据库迁移与模型结构一致性测试：验证全量升级、Alembic check 及 112/113/114/115 迁移往返。"""
 
 import json
 import os
@@ -42,12 +42,10 @@ def test_alembic_upgrade_head_check_and_112_roundtrip(tmp_path: Path) -> None:
         inspector = sa.inspect(engine)
         tables = set(inspector.get_table_names())
         assert "yp_model_default_slot" in tables
+        assert "yp_model_endpoint" not in tables
         model_cols = {col["name"] for col in inspector.get_columns("yp_model_catalog")}
-        assert "version" in model_cols
-        assert "provider_id" not in model_cols
-        assert "external_id" not in model_cols
-        assert "is_default" not in model_cols
-        assert "default_slot" not in model_cols
+        assert {"version", "provider_id", "external_id", "capability_overrides", "probe_status"} <= model_cols
+        assert not ({"is_default", "default_slot", "model_family", "capabilities", "capabilities_verified"} & model_cols)
     finally:
         engine.dispose()
 
@@ -125,6 +123,73 @@ def test_multi_agent_orchestration_migration_114_roundtrip(tmp_path: Path) -> No
         cols = {row[1] for row in conn.execute("PRAGMA table_info(yp_agent_run)")}
         assert not ({"workspace_mode", "pending_steering_messages"} & cols)
         assert conn.execute("SELECT state FROM yp_agent_run WHERE id = 'r-113'").fetchone() == ("queued",)
+
+    _run_alembic(db_path, "upgrade", "head")
+    _run_alembic(db_path, "check")
+
+
+def test_provider_thin_protocol_migration_115_roundtrip(tmp_path: Path) -> None:
+    """验证 115 迁移无损回填 provider_id/external_id、收口协议与 OCR 槽位、删除 yp_model_endpoint 并支持可逆降级。"""
+    db_path = tmp_path / "provider-115.db"
+
+    _run_alembic(db_path, "upgrade", "114")
+    with sqlite3.connect(db_path) as conn:
+        ts = "2026-12-11 00:00:00"
+        conn.execute(
+            "INSERT INTO yp_provider_connection ("
+            "id, name, name_key, kind, base_url, auth_type, auth_config, has_api_key, has_custom_headers, "
+            "connect_timeout_seconds, first_token_timeout_seconds, stream_idle_timeout_seconds, verify_ssl, "
+            "ca_bundle_path, creator_id, version, create_time, update_time, create_timestamp, update_timestamp, is_deleted, status"
+            ") VALUES (1, 'vllm-old', 'vllm-old', 'vllm', 'http://127.0.0.1:8000/v1', 'none', '{}', 0, 0, "
+            "5, 120, 30, 1, '/tmp/ca.pem', 1, 1, ?, ?, 1, 1, 0, 1)",
+            (ts, ts),
+        )
+        conn.execute(
+            "INSERT INTO yp_model_catalog ("
+            "id, display_name, model_kind, model_family, capabilities, verified_capabilities, capabilities_verified, "
+            "dialect_config, creator_id, version, create_time, update_time, create_timestamp, update_timestamp, is_deleted, status"
+            ") VALUES (1, 'Legacy OCR', 'ocr', 'paddleocr', '[\"ocr\", \"text\"]', '[\"ocr\", \"text\"]', 1, "
+            "'{}', 1, 1, ?, ?, 1, 1, 0, 1)",
+            (ts, ts),
+        )
+        conn.execute(
+            "INSERT INTO yp_model_endpoint ("
+            "id, model_id, provider_id, external_id, weight, priority, enabled, version, "
+            "create_time, update_time, create_timestamp, update_timestamp, is_deleted, status"
+            ") VALUES (10, 1, 1, 'Qwen3-VL', 100, 0, 1, 1, ?, ?, 1, 1, 0, 1)",
+            (ts, ts),
+        )
+        conn.execute(
+            "INSERT INTO yp_model_default_slot (slot, model_id, updated_by, updated_at) VALUES ('ocr_default', 1, 1, ?)",
+            (ts,),
+        )
+        conn.commit()
+
+    _run_alembic(db_path, "upgrade", "115")
+    with sqlite3.connect(db_path) as conn:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "yp_model_endpoint" not in tables
+        prov = conn.execute("SELECT kind FROM yp_provider_connection WHERE id = 1").fetchone()
+        assert prov == ("openai_chat",)
+        prov_cols = {row[1] for row in conn.execute("PRAGMA table_info(yp_provider_connection)")}
+        assert "ca_bundle_path" not in prov_cols
+        model_row = conn.execute(
+            "SELECT provider_id, external_id, model_kind, verified_capabilities, probe_status FROM yp_model_catalog WHERE id = 1"
+        ).fetchone()
+        assert model_row is not None
+        assert model_row[0] == 1
+        assert model_row[1] == "Qwen3-VL"
+        assert model_row[2] == "chat"
+        assert json.loads(model_row[3]) == ["text"]
+        assert model_row[4] == "verified"
+        assert conn.execute("SELECT COUNT(*) FROM yp_model_default_slot WHERE slot = 'ocr_default'").fetchone()[0] == 0
+
+    _run_alembic(db_path, "downgrade", "114")
+    with sqlite3.connect(db_path) as conn:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "yp_model_endpoint" in tables
+        ep_row = conn.execute("SELECT model_id, provider_id, external_id FROM yp_model_endpoint WHERE model_id = 1").fetchone()
+        assert ep_row == (1, 1, "Qwen3-VL")
 
     _run_alembic(db_path, "upgrade", "head")
     _run_alembic(db_path, "check")

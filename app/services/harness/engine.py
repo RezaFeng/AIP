@@ -13,6 +13,7 @@ from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, Huma
 from langchain_core.tools import BaseTool
 from langgraph.errors import GraphRecursionError
 from langgraph.types import Command
+from openai import APITimeoutError as OpenAITimeoutError
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -69,12 +70,12 @@ from app.services.harness.graph import (
 )
 from app.services.harness.prompts import UntrustedDocument, build_untrusted_context_message
 from app.services.providers.availability import (
+    effective_capabilities,
     record_model_availability,
     resolve_default_model,
-    resolve_primary_endpoint_and_provider,
 )
 from app.services.providers.dialects import ProviderTimeoutError, classify_model_failure, public_reasoning_text
-from app.services.providers.gateway import RequestContext, build_chat_model, load_model_endpoints, reported_detailed_usage
+from app.services.providers.gateway import RequestContext, build_chat_model, reported_detailed_usage
 from app.services.runs.events import (
     RunEventBuffer,
     RunningEventDraft,
@@ -227,7 +228,7 @@ EXECUTION_EXCEPTION_POLICIES: tuple[_ExceptionPolicy, ...] = (
     _ExceptionPolicy(ToolExecutionError, RunRuntimeFailureReason.TOOL),
     _ExceptionPolicy(ToolExecutionTimeoutError, RunTimeoutReason.TOOL),
     _ExceptionPolicy(LeaseMonitorError, "lease_monitor_error"),
-    _ExceptionPolicy((ModelProviderTimeout, ProviderTimeoutError, HttpTimeoutError), RunTimeoutReason.PROVIDER),
+    _ExceptionPolicy((ModelProviderTimeout, ProviderTimeoutError, OpenAITimeoutError, HttpTimeoutError), RunTimeoutReason.PROVIDER),
     _ExceptionPolicy(ModelExecutionTimeout, RunTimeoutReason.MODEL),
     _ExceptionPolicy(TimeoutError, RunTimeoutReason.EXECUTION),
 )
@@ -264,7 +265,9 @@ async def record_runtime_call(
     cached_input_tokens = None
     reasoning_tokens = None
     ttft_ms = None
-    endpoint_id = None
+    served_model_id = None
+    served_provider_id = None
+    served_external_id = None
     for message in messages or ():
         if not isinstance(message, AIMessage):
             continue
@@ -283,17 +286,20 @@ async def record_runtime_call(
             reasoning_tokens = (reasoning_tokens or 0) + reported_reasoning
         if ttft_ms is None and details["ttft_ms"] is not None:
             ttft_ms = details["ttft_ms"]
-        if details["endpoint_id"] is not None:
-            endpoint_id = details["endpoint_id"]
-    primary_pair = await resolve_primary_endpoint_and_provider(db, catalog_model.id, require_enabled=False)
-    resolved_provider_id = primary_pair[1].id if primary_pair is not None else 0
-    resolved_external_id = primary_pair[0].external_id if primary_pair is not None else catalog_model.display_name
+        if details.get("served_model_id") is not None:
+            served_model_id = details["served_model_id"]
+        if details.get("served_provider_id") is not None:
+            served_provider_id = details["served_provider_id"]
+        if details.get("served_external_id") is not None:
+            served_external_id = details["served_external_id"]
+    resolved_model_id = served_model_id if served_model_id is not None else catalog_model.id
+    resolved_provider_id = served_provider_id if served_provider_id is not None else catalog_model.provider_id
+    resolved_external_id = served_external_id if served_external_id is not None else catalog_model.external_id
     db.add(
         ModelCallRecord(
             actor_id=run.owner_id,
             provider_id=resolved_provider_id,
-            model_id=catalog_model.id,
-            endpoint_id=endpoint_id,
+            model_id=resolved_model_id,
             run_id=run.id,
             external_id=resolved_external_id,
             call_type="runtime_run",
@@ -420,7 +426,7 @@ async def prepare_run_context(
                         image_blocks = await load_model_image_context(db, run_id, run.owner_id, settings=active_settings.artifact)
                 except AttachmentContextUnavailable:
                     return await fail_run(db, run_id, lease_token, "attachment_unavailable")
-                if image_blocks and (catalog_model is None or ModelCapability.VISION not in (catalog_model.verified_capabilities or [])):
+                if image_blocks and (catalog_model is None or ModelCapability.VISION not in effective_capabilities(catalog_model)):
                     return await fail_run(db, run_id, lease_token, "attachment_unavailable")
                 context_contributions = []
                 try:
@@ -447,23 +453,20 @@ async def prepare_run_context(
                         resolved_summary = await resolve_default_model(db, ModelDefaultSlot.SUMMARY)
                         if resolved_summary is not None:
                             s_model, s_provider = resolved_summary
-                            s_endpoints = await load_model_endpoints(db, s_model, s_provider)
-                            if s_endpoints:
-                                s_user = await db.get(Admin, run.owner_id)
-                                summary_model = build_chat_model(
-                                    s_model,
-                                    s_provider,
-                                    endpoints=s_endpoints,
+                            s_user = await db.get(Admin, run.owner_id)
+                            summary_model = build_chat_model(
+                                s_model,
+                                s_provider,
+                                session_id=run.session_id,
+                                request_context=RequestContext(
+                                    user_id=s_user.id if s_user is not None else run.owner_id,
+                                    username=s_user.username if s_user is not None else None,
                                     session_id=run.session_id,
-                                    request_context=RequestContext(
-                                        user_id=s_user.id if s_user is not None else run.owner_id,
-                                        username=s_user.username if s_user is not None else None,
-                                        session_id=run.session_id,
-                                        thread_id=run.thread_id,
-                                        run_id=run.id,
-                                    ),
-                                    redis_enabled=active_settings.run.redis_enabled,
-                                )
+                                    thread_id=run.thread_id,
+                                    run_id=run.id,
+                                ),
+                                redis_enabled=active_settings.run.redis_enabled,
+                            )
                 toolset = await resolve_run_toolset(
                     db,
                     sessions,
@@ -506,15 +509,6 @@ async def prepare_run_context(
             redis_enabled=active_settings.run.redis_enabled,
         )
 
-    if catalog_model is not None and catalog_model.availability_failure:
-        return await finish_interrupted(
-            sessions,
-            run_id,
-            lease_token,
-            catalog_model.availability_failure,
-            redis_enabled=active_settings.run.redis_enabled,
-        )
-
     context_messages: list[BaseMessage] = []
     if not resume:
         for contribution in context_contributions:
@@ -549,18 +543,13 @@ async def prepare_run_context(
         if image_blocks
         else input_text
     )
-    primary_ep_pair = (
-        await resolve_primary_endpoint_and_provider(db, catalog_model.id, require_enabled=False)
-        if catalog_model is not None
-        else None
-    )
     runtime_config = RuntimeRunConfig.from_run(
         run,
         toolset.tools,
         tool_specs=toolset.tool_specs,
         context_window=catalog_model.context_window if catalog_model is not None else None,
         model_name=catalog_model.display_name if catalog_model is not None else None,
-        model_external_id=primary_ep_pair[0].external_id if primary_ep_pair is not None else None,
+        model_external_id=catalog_model.external_id if catalog_model is not None else None,
         recursion_limit=active_settings.run.recursion_limit,
     )
     try:
@@ -598,7 +587,7 @@ async def prepare_run_context(
         thread_id=thread_id,
         session_id=run.session_id,
         agent_id=run.agent_id,
-        provider_id=primary_ep_pair[1].id if primary_ep_pair is not None else None,
+        provider_id=catalog_model.provider_id if catalog_model is not None else None,
         budgets=RunBudgets(
             tool_timeout_seconds=run.tool_timeout_seconds,
             model_timeout_seconds=run.model_timeout_seconds,
@@ -730,7 +719,7 @@ async def reconcile_checkpoint(ctx: RunExecutionContext, runtime: HarnessRuntime
         and actual_checkpoint_id != expected_checkpoint_id
         and (normalized_cp_run_id in incomplete_ids or latest_checkpoint_run_id is None)
     )
-    vision_enabled = ctx.catalog_model is None or ModelCapability.VISION in (ctx.catalog_model.verified_capabilities or [])
+    vision_enabled = ctx.catalog_model is None or ModelCapability.VISION in effective_capabilities(ctx.catalog_model)
 
     if has_unhealed_tape:
         snapshot_messages = snapshot.values.get("messages", [])
@@ -1207,7 +1196,6 @@ async def execute_text_run(
                     sessions=ctx.sessions,
                     run_id=ctx.run_id,
                     model_timeout_seconds=ctx.run.model_timeout_seconds,
-                    provider_id=ctx.context.provider_id,
                     max_retries=ctx.settings.run.model_retry_max_attempts,
                     retry_delay_seconds=ctx.settings.run.model_retry_delay_seconds,
                     messages=messages,

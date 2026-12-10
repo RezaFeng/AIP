@@ -136,6 +136,7 @@ async def exercise_run_manager(database_path: Path) -> None:
         await engine.dispose()
 
 
+@pytest.mark.slow
 def test_heartbeat_survives_concurrent_text_event(tmp_path: Path) -> None:
     """文本事件推进版本后，有效租约仍应能够续期。"""
 
@@ -271,11 +272,13 @@ async def exercise_concurrent_tool_events(database_path: Path) -> None:
         await engine.dispose()
 
 
+@pytest.mark.slow
 def test_run_lifecycle_and_replay(tmp_path: Path) -> None:
     """验证运行生命周期与断线游标回放。"""
     asyncio.run(exercise_run_manager(tmp_path / "lifecycle.db"))
 
 
+@pytest.mark.slow
 def test_active_thread_unique_constraint(tmp_path: Path) -> None:
     """并发请求越过预检查后，数据库仍只允许一个活动运行占用线程。"""
 
@@ -306,11 +309,13 @@ def test_active_thread_unique_constraint(tmp_path: Path) -> None:
     asyncio.run(exercise())
 
 
+@pytest.mark.slow
 def test_run_cancel_and_expired_lease(tmp_path: Path) -> None:
     """验证取消流程和进程遗留租约回收。"""
     asyncio.run(exercise_cancel_and_recovery(tmp_path / "recovery.db"))
 
 
+@pytest.mark.slow
 def test_cancel_retries_heartbeat_version(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """验证心跳先推进版本号时取消仍能形成单个状态事件。"""
 
@@ -350,16 +355,19 @@ def test_cancel_retries_heartbeat_version(tmp_path: Path, monkeypatch: pytest.Mo
     asyncio.run(exercise())
 
 
+@pytest.mark.slow
 def test_run_atomic_submit_and_claim(tmp_path: Path) -> None:
     """验证提交回滚和并发领取不会产生重复执行意图。"""
     asyncio.run(exercise_atomic_submit_and_claim(tmp_path / "atomic.db"))
 
 
+@pytest.mark.slow
 def test_concurrent_tool_events(tmp_path: Path) -> None:
     """验证并发工具事件不会丢失或复用运行内序号。"""
     asyncio.run(exercise_concurrent_tool_events(tmp_path / "tool-events.db"))
 
 
+@pytest.mark.slow
 def test_streaming_events_do_not_conflict_with_agent_run_updates(tmp_path: Path) -> None:
     """验证批量流式事件仅推进独立序列表，不修改 AgentRun 版本号且不与心跳/工具计数冲突。"""
 
@@ -464,11 +472,13 @@ async def exercise_approval_expiry(database_path: Path) -> None:
         await engine.dispose()
 
 
+@pytest.mark.slow
 def test_approval_expiry(tmp_path: Path) -> None:
     """运行审批到期与运行终态一致性测试。"""
     asyncio.run(exercise_approval_expiry(tmp_path / "approval-expiry.db"))
 
 
+@pytest.mark.slow
 def test_approval_wait_has_no_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """用户长时间未决定时保持待审批，且之后仍可批准并恢复。"""
     async def exercise() -> None:
@@ -514,6 +524,7 @@ def test_approval_wait_has_no_deadline(tmp_path: Path, monkeypatch: pytest.Monke
     asyncio.run(exercise())
 
 
+@pytest.mark.slow
 def test_queue_wait_timeout(tmp_path: Path) -> None:
     """排队期限只约束尚未领取的运行，并生成可回放的单一终态。"""
 
@@ -580,6 +591,7 @@ class _OwnerBlockPolicy:
         return AgentRun.owner_id == self._owner_id
 
 
+@pytest.mark.slow
 def test_run_queue_queries_use_state_created_id_index(tmp_path: Path) -> None:
 
     async def exercise() -> None:
@@ -614,6 +626,7 @@ def test_run_queue_queries_use_state_created_id_index(tmp_path: Path) -> None:
     asyncio.run(exercise())
 
 
+@pytest.mark.slow
 def test_database_run_queue_batch_order_affinity_and_policy(tmp_path: Path) -> None:
     """DatabaseRunQueue 批量按 (create_time, id) 领取并遵守排重、租期、前置、Worker 亲和与调度策略。"""
 
@@ -716,8 +729,8 @@ async def _setup_db(tmp_path: Path, name: str):
                 id=1,
                 name="p",
                 name_key="p",
-                kind="ollama",
-                base_url="http://127.0.0.1:11434/v1",
+                kind="openai_chat",
+                base_url="http://127.0.0.1:8000/v1",
                 creator_id=1,
                 status=1,
                 is_deleted=0,
@@ -726,8 +739,9 @@ async def _setup_db(tmp_path: Path, name: str):
         db.add(
             ModelCatalog(
                 id=1,
+                provider_id=1,
+                external_id="m",
                 display_name="m",
-                capabilities=["text", "tools"],
                 verified_capabilities=["text", "tools"],
                 context_window=8192,
                 creator_id=1,
@@ -739,6 +753,7 @@ async def _setup_db(tmp_path: Path, name: str):
     return engine, sessions
 
 
+@pytest.mark.slow
 def test_custom_run_hooks_intercept_lifecycle_and_dispatch(tmp_path: Path) -> None:
     """自定义钩子可以独立挂载到领取、状态变更和调度过滤扩展点。"""
 
@@ -805,6 +820,7 @@ def test_custom_run_hooks_intercept_lifecycle_and_dispatch(tmp_path: Path) -> No
     asyncio.run(exercise())
 
 
+@pytest.mark.slow
 def test_delegation_hooks_handle_slots_and_dispatch(tmp_path: Path) -> None:
     """注册委派钩子后，同一父运行的并行子代理槽位上限与调度筛选保持完整。"""
     register_delegation_plugins()
@@ -855,6 +871,7 @@ def test_session_runs_is_reusable_without_api_layer() -> None:
 
 # ── test_runs_domain_decoupling ──
 
+@pytest.mark.slow
 def test_complete_run_projects_terminal_history_in_single_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from app.services.runs.events import append_text_delta
 
@@ -912,6 +929,7 @@ def test_ag_ui_projection_normalizes_naive_and_utc_timestamps() -> None:
     assert frames_naive[0]["event"]["timestamp"] == frames_utc[0]["event"]["timestamp"]
 
 
+@pytest.mark.slow
 def test_public_call_identity_reads_recorded_metadata_without_name_guessing(tmp_path: Path) -> None:
     from app.services.runs.events import append_tool_event, resolve_public_call_identity
 

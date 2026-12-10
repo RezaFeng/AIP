@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""逻辑模型目录、多槽位默认绑定、接入点路由与能力探活路由（v2）。"""
+"""逻辑模型目录、多槽位默认绑定与能力探活路由（v2）。"""
 
 from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums.common import UserRole
-from app.core.enums.model import ModelCapability
+from app.core.enums.model import ModelCapability, ModelKind
 from app.core.http import require_if_match, set_etag
 from app.core.security import get_current_user, require_admin_user
 from app.db.session import get_db_session
@@ -14,9 +14,6 @@ from app.schemas.provider import (
     ModelCreateIn,
     ModelDefaultsOut,
     ModelDefaultsUpdateIn,
-    ModelEndpointIn,
-    ModelEndpointOut,
-    ModelEndpointUpdateIn,
     ModelGatewayCallPageOut,
     ModelImportIn,
     ModelImportOut,
@@ -27,26 +24,22 @@ from app.schemas.provider import (
     ModelUpdateIn,
 )
 from app.services.providers.catalog import (
-    add_model_endpoint,
     create_model,
     delete_model,
-    delete_model_endpoint,
     get_model_defaults,
     get_model_detail,
     import_models,
-    list_model_endpoints,
     list_model_gateway_calls,
     list_models,
     run_model_probes,
     update_model,
     update_model_defaults,
-    update_model_endpoint,
 )
 
 router = APIRouter(prefix="/models", tags=["models"])
 
 
-@router.post("", response_model=ModelOut, status_code=201, summary="创建逻辑模型并绑定主接入点")
+@router.post("", response_model=ModelOut, status_code=201, summary="创建逻辑模型")
 async def create_model_route(
     body: ModelCreateIn,
     response: Response,
@@ -87,10 +80,11 @@ async def update_model_defaults_route(
 @router.get("", response_model=ModelPageOut, summary="统一分页查询逻辑模型目录")
 async def list_models_route(
     available_only: bool = Query(default=False, description="仅返回已启用且通过探活校验的可用模型"),
-    capability: ModelCapability | None = Query(default=None, description="按模型能力筛选"),
-    provider_id: int | None = Query(default=None, ge=1, description="按接入点所属供应商 ID 筛选"),
+    model_kind: ModelKind | None = Query(default=None, description="按模型模态类别筛选"),
+    capability: ModelCapability | None = Query(default=None, description="按模型生效能力筛选"),
+    provider_id: int | None = Query(default=None, ge=1, description="按所属供应商 ID 筛选"),
     enabled: bool | None = Query(default=None, description="按启用状态筛选"),
-    q: str | None = Query(default=None, max_length=64, description="按名称、别名或远端模型标识检索"),
+    q: str | None = Query(default=None, max_length=64, description="按名称或上游模型标识检索"),
     page: int = Query(default=1, ge=1, description="页码"),
     page_size: int = Query(default=20, ge=1, le=100, description="每页数量"),
     actor: Admin = Depends(get_current_user),
@@ -101,7 +95,10 @@ async def list_models_route(
         is_admin=actor.role == UserRole.ADMIN,
         usable=available_only,
         provider_id=provider_id,
+        model_kind=model_kind,
+        capability=capability,
         status=1 if enabled is True else 0 if enabled is False else None,
+        q=q,
         page=page,
         page_size=page_size,
     )
@@ -141,55 +138,6 @@ async def delete_model_route(
     db: AsyncSession = Depends(get_db_session),
 ) -> Response:
     await delete_model(db, model_id, actor.id, expected_version=expected_version)
-    return Response(status_code=204)
-
-
-@router.get("/{model_id}/endpoints", response_model=list[ModelEndpointOut], summary="查看逻辑模型的接入点列表")
-async def list_model_endpoints_route(
-    model_id: int,
-    _: Admin = Depends(require_admin_user),
-    db: AsyncSession = Depends(get_db_session),
-) -> list[ModelEndpointOut]:
-    return await list_model_endpoints(db, model_id)
-
-
-@router.post("/{model_id}/endpoints", response_model=ModelEndpointOut, status_code=201, summary="为逻辑模型新增接入点")
-async def add_model_endpoint_route(
-    model_id: int,
-    body: ModelEndpointIn,
-    response: Response,
-    actor: Admin = Depends(require_admin_user),
-    db: AsyncSession = Depends(get_db_session),
-) -> ModelEndpointOut:
-    out = await add_model_endpoint(db, model_id, actor.id, body)
-    set_etag(response, out.version)
-    return out
-
-
-@router.post("/{model_id}/endpoints/{endpoint_id}/update", response_model=ModelEndpointOut, summary="局部更新模型接入点")
-async def update_model_endpoint_route(
-    model_id: int,
-    endpoint_id: int,
-    body: ModelEndpointUpdateIn,
-    response: Response,
-    expected_version: int = Depends(require_if_match),
-    actor: Admin = Depends(require_admin_user),
-    db: AsyncSession = Depends(get_db_session),
-) -> ModelEndpointOut:
-    out = await update_model_endpoint(db, model_id, endpoint_id, actor.id, body, expected_version=expected_version)
-    set_etag(response, out.version)
-    return out
-
-
-@router.post("/{model_id}/endpoints/{endpoint_id}/delete", status_code=204, response_class=Response, summary="删除模型接入点")
-async def delete_model_endpoint_route(
-    model_id: int,
-    endpoint_id: int,
-    expected_version: int = Depends(require_if_match),
-    actor: Admin = Depends(require_admin_user),
-    db: AsyncSession = Depends(get_db_session),
-) -> Response:
-    await delete_model_endpoint(db, model_id, endpoint_id, actor.id, expected_version=expected_version)
     return Response(status_code=204)
 
 

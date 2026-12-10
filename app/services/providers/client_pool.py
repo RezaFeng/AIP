@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""进程级 HTTP/2 长连接池与认证签名器缓存（providers 域私有模块）。"""
+"""进程级 HTTP/2 长连接池、认证签名器缓存与官方 AsyncOpenAI 客户端工厂（providers 域私有模块）。"""
 
 import asyncio
 from collections.abc import Mapping
@@ -8,12 +8,12 @@ from dataclasses import dataclass
 from hashlib import sha256
 import importlib.util
 import json
-import ssl
 from typing import Any
 
 import httpx
+import openai
 
-from app.services.providers.auth import AuthSigner, build_auth_signer
+from app.services.providers.auth import AuthSigner, ProviderHttpxAuth, RequestContext, build_auth_signer
 
 _HTTP2_AVAILABLE = importlib.util.find_spec("h2") is not None
 
@@ -26,7 +26,6 @@ class TransportProfile:
     first_token_timeout_seconds: int = 120
     stream_idle_timeout_seconds: int = 30
     verify_ssl: bool = True
-    ca_bundle_path: str | None = None
 
     def digest(self) -> str:
         payload = json.dumps(
@@ -36,29 +35,27 @@ class TransportProfile:
                 "first_token": self.first_token_timeout_seconds,
                 "stream_idle": self.stream_idle_timeout_seconds,
                 "verify_ssl": self.verify_ssl,
-                "ca_bundle_path": self.ca_bundle_path or "",
             },
             sort_keys=True,
             separators=(",", ":"),
         )
         return sha256(payload.encode("utf-8")).hexdigest()[:16]
 
-
-def _build_verify_option(verify_ssl: bool, ca_bundle_path: str | None) -> bool | ssl.SSLContext:
-    if not verify_ssl:
-        return False
-    if ca_bundle_path and ca_bundle_path.strip():
-        return ssl.create_default_context(cafile=ca_bundle_path.strip())
-    return True
+    def build_timeout(self, *, read_seconds: float | None = None) -> httpx.Timeout:
+        resolved_read = (
+            float(read_seconds)
+            if read_seconds is not None
+            else float(max(self.first_token_timeout_seconds, self.stream_idle_timeout_seconds))
+        )
+        return httpx.Timeout(
+            connect=float(self.connect_timeout_seconds),
+            read=resolved_read,
+            write=30.0,
+            pool=10.0,
+        )
 
 
 def _build_http_client(profile: TransportProfile) -> httpx.AsyncClient:
-    timeout = httpx.Timeout(
-        connect=float(profile.connect_timeout_seconds),
-        read=float(max(profile.first_token_timeout_seconds, profile.stream_idle_timeout_seconds)),
-        write=30.0,
-        pool=10.0,
-    )
     limits = httpx.Limits(
         max_connections=100,
         max_keepalive_connections=40,
@@ -66,12 +63,27 @@ def _build_http_client(profile: TransportProfile) -> httpx.AsyncClient:
     )
     return httpx.AsyncClient(
         http2=_HTTP2_AVAILABLE,
-        timeout=timeout,
+        timeout=profile.build_timeout(),
         limits=limits,
-        verify=_build_verify_option(profile.verify_ssl, profile.ca_bundle_path),
+        verify=bool(profile.verify_ssl),
         follow_redirects=False,
-        trust_env=False,
+        trust_env=True,
     )
+
+
+class _GatewayAsyncOpenAI(openai.AsyncOpenAI):
+    """复用进程级 httpx 连接池与 ProviderHttpxAuth 签名流水的轻量 AsyncOpenAI 封装。"""
+
+    def __init__(self, *, custom_auth: httpx.Auth | None = None, **kwargs: Any) -> None:
+        self._gateway_auth = custom_auth
+        super().__init__(**kwargs)
+
+    @property
+    def custom_auth(self) -> httpx.Auth | None:
+        return self._gateway_auth
+
+    def _validate_headers(self, headers: Any, custom_headers: Any) -> None:
+        del headers, custom_headers
 
 
 class ProviderClientPool:
@@ -120,6 +132,26 @@ class ProviderClientPool:
         self._signers[provider_id] = (digest, signer)
         return signer
 
+    def get_openai_client(
+        self,
+        profile: TransportProfile,
+        auth_signer: AuthSigner,
+        *,
+        request_context: RequestContext | None = None,
+    ) -> openai.AsyncOpenAI:
+        """构造共享底层长连接池与统一签名的轻量 AsyncOpenAI 客户端（max_retries=0，重试由 gateway 控制）。"""
+        http_client = self.get_client(profile)
+        auth_adapter = ProviderHttpxAuth(auth_signer, http_client=http_client, context=request_context)
+        return _GatewayAsyncOpenAI(
+            api_key="",
+            _enforce_credentials=False,
+            base_url=profile.base_url.rstrip("/"),
+            http_client=http_client,
+            timeout=profile.build_timeout(),
+            max_retries=0,
+            custom_auth=auth_adapter,
+        )
+
     def invalidate(self, provider_id: int) -> None:
         self._signers.pop(provider_id, None)
         removed = self._clients.pop(provider_id, None)
@@ -159,6 +191,15 @@ _POOL = ProviderClientPool()
 
 def get_provider_client_pool() -> ProviderClientPool:
     return _POOL
+
+
+def get_openai_client(
+    profile: TransportProfile,
+    auth_signer: AuthSigner,
+    *,
+    request_context: RequestContext | None = None,
+) -> openai.AsyncOpenAI:
+    return _POOL.get_openai_client(profile, auth_signer, request_context=request_context)
 
 
 async def close_all_provider_clients() -> None:

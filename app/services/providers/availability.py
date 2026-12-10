@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""模型可用性校验、被动自愈、主物理节点解析与多槽位默认模型解析（单一真相源）。"""
+"""模型可用性校验、生效能力合成（SSOT）、被动自愈与多槽位默认模型解析。"""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,15 +10,15 @@ from app.core.enums.model import ModelCapability, ModelDefaultSlot, ModelKind, M
 from app.core.enums.run import RunModelFailureReason, SessionModelReason
 from app.core.settings import CONTEXT_OVERHEAD_TOKENS, MIN_CONTEXT_INPUT_TOKENS
 from app.models.base import shanghai_now
-from app.models.provider import ModelCatalog, ModelDefaultSlotBinding, ModelEndpoint, ProviderConnection
+from app.models.provider import ModelCatalog, ModelDefaultSlotBinding, ProviderConnection
 
 MODEL_AVAILABILITY_MESSAGES: dict[str, str] = {
     RunModelFailureReason.NOT_FOUND: (
-        "当前推理通道未找到该模型或接口（404）。请管理员核对模型节点、服务地址与部署状态，"
+        "当前推理通道未找到该模型或接口（404）。请管理员核对模型 ID、服务地址与部署状态，"
         "修复后在“模型与供应商”重新探测。重建 Agent 或会话无法解决此问题。"
     ),
     RunModelFailureReason.AUTHENTICATION: (
-        "内网推理通道认证失败（401）。请管理员在“模型与供应商”热更新密钥或鉴权头配置，"
+        "推理通道认证失败（401）。请管理员在“模型与供应商”热更新密钥或鉴权头配置，"
         "再重新探测；重建 Agent 或会话无法解决此问题。"
     ),
     RunModelFailureReason.ACCESS_DENIED: (
@@ -28,61 +28,26 @@ MODEL_AVAILABILITY_MESSAGES: dict[str, str] = {
 }
 
 
+def effective_capabilities(model: ModelCatalog | None) -> list[str]:
+    """单一真相源：基于自动探测 verified_capabilities 与人工 capability_overrides 计算当前生效能力。"""
+    if model is None:
+        return []
+    caps: set[str] = {str(cap) for cap in (getattr(model, "verified_capabilities", None) or ()) if cap}
+    overrides = getattr(model, "capability_overrides", None)
+    if isinstance(overrides, Mapping):
+        for cap, enabled in overrides.items():
+            if enabled is True:
+                caps.add(str(cap))
+            elif enabled is False:
+                caps.discard(str(cap))
+    ordered = [cap.value for cap in ModelCapability if cap.value in caps]
+    extras = sorted(cap for cap in caps if cap not in ordered)
+    return [*ordered, *extras]
+
+
 def model_availability_notice(model: ModelCatalog) -> str | None:
     """仅返回受控原因与操作指引，不暴露上游响应或凭据。"""
     return MODEL_AVAILABILITY_MESSAGES.get(model.availability_failure or "")
-
-
-async def resolve_primary_endpoint_and_provider(
-    db: AsyncSession,
-    model_id: int,
-    *,
-    require_enabled: bool = True,
-) -> tuple[ModelEndpoint, ProviderConnection] | None:
-    """按优先级与权重解析逻辑模型的首选物理节点与推理通道。"""
-    statement = (
-        select(ModelEndpoint, ProviderConnection)
-        .join(ProviderConnection, ProviderConnection.id == ModelEndpoint.provider_id)
-        .where(
-            ModelEndpoint.model_id == model_id,
-            ModelEndpoint.is_deleted == 0,
-            ProviderConnection.is_deleted == 0,
-        )
-        .order_by(ModelEndpoint.priority.asc(), ModelEndpoint.weight.desc(), ModelEndpoint.id.asc())
-        .limit(1)
-    )
-    if require_enabled:
-        statement = statement.where(ModelEndpoint.enabled.is_(True), ProviderConnection.status == 1)
-    row = (await db.execute(statement)).first()
-    return (row[0], row[1]) if row is not None else None
-
-
-async def load_primary_endpoints_batch(
-    db: AsyncSession,
-    model_ids: Sequence[int],
-    *,
-    require_enabled: bool = True,
-) -> dict[int, tuple[ModelEndpoint, ProviderConnection]]:
-    """批量解析多个逻辑模型的首选物理节点与推理通道（消除 N+1）。"""
-    ids = sorted({int(mid) for mid in model_ids if mid})
-    if not ids:
-        return {}
-    statement = (
-        select(ModelEndpoint, ProviderConnection)
-        .join(ProviderConnection, ProviderConnection.id == ModelEndpoint.provider_id)
-        .where(
-            ModelEndpoint.model_id.in_(ids),
-            ModelEndpoint.is_deleted == 0,
-            ProviderConnection.is_deleted == 0,
-        )
-        .order_by(ModelEndpoint.model_id.asc(), ModelEndpoint.priority.asc(), ModelEndpoint.weight.desc(), ModelEndpoint.id.asc())
-    )
-    if require_enabled:
-        statement = statement.where(ModelEndpoint.enabled.is_(True), ProviderConnection.status == 1)
-    result: dict[int, tuple[ModelEndpoint, ProviderConnection]] = {}
-    for ep, prov in (await db.execute(statement)).all():
-        result.setdefault(ep.model_id, (ep, prov))
-    return result
 
 
 async def load_default_slots_by_model(
@@ -150,7 +115,7 @@ def check_model_eligibility(
     thinking_mode: str | None = ModelThinkingMode.AUTO,
     requires_tools: bool = False,
 ) -> tuple[SessionModelReason, str] | None:
-    """单一真相源：校验对话模型与首选推理通道是否满足文本/工具能力、输出上限与上下文窗口要求。"""
+    """单一真相源：校验对话模型与推理通道是否满足文本/工具能力、输出上限与上下文窗口要求。"""
     del thinking_mode
     if (
         model is None
@@ -166,7 +131,7 @@ def check_model_eligibility(
     notice = model_availability_notice(model)
     if notice:
         return SessionModelReason.UNAVAILABLE, notice
-    capabilities = model.verified_capabilities or []
+    capabilities = effective_capabilities(model)
     if ModelCapability.TEXT not in capabilities or (requires_tools and ModelCapability.TOOLS not in capabilities):
         return SessionModelReason.CAPABILITY, "模型未通过当前 Agent 所需的文本或工具调用能力验证"
     minimum_window = (max_output_tokens or 0) + CONTEXT_OVERHEAD_TOKENS + MIN_CONTEXT_INPUT_TOKENS
@@ -181,32 +146,35 @@ async def list_eligible_text_models(
     model_id: int | None = None,
     default_max_output_tokens: int = 4096,
 ) -> list[tuple[ModelCatalog, ProviderConnection]]:
-    """无锁查询可用的已验证文本对话模型（优先按 chat_default 排序）。"""
+    """无锁查询可用的生效文本对话模型（优先按 chat_default 排序）。"""
     minimum_window = default_max_output_tokens + CONTEXT_OVERHEAD_TOKENS + MIN_CONTEXT_INPUT_TOKENS
-    statement = select(ModelCatalog).where(
-        ModelCatalog.status == 1,
-        ModelCatalog.is_deleted == 0,
-        ModelCatalog.model_kind == ModelKind.CHAT,
-        ModelCatalog.availability_failure.is_(None),
-        ModelCatalog.context_window.is_(None) | (ModelCatalog.context_window >= minimum_window),
+    statement = (
+        select(ModelCatalog, ProviderConnection)
+        .join(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
+        .where(
+            ModelCatalog.status == 1,
+            ModelCatalog.is_deleted == 0,
+            ModelCatalog.model_kind == ModelKind.CHAT,
+            ModelCatalog.availability_failure.is_(None),
+            ProviderConnection.status == 1,
+            ProviderConnection.is_deleted == 0,
+            ModelCatalog.context_window.is_(None) | (ModelCatalog.context_window >= minimum_window),
+        )
+        .order_by(ModelCatalog.id.asc())
     )
     if model_id is not None:
         statement = statement.where(ModelCatalog.id == model_id)
-    models = list((await db.scalars(statement.order_by(ModelCatalog.id.asc()))).all())
-    if not models:
+    rows = list((await db.execute(statement)).all())
+    if not rows:
         return []
-    primaries = await load_primary_endpoints_batch(db, [m.id for m in models], require_enabled=True)
     chat_default_id = await db.scalar(
         select(ModelDefaultSlotBinding.model_id).where(ModelDefaultSlotBinding.slot == ModelDefaultSlot.CHAT.value)
     )
-    eligible: list[tuple[ModelCatalog, ProviderConnection]] = []
-    for model in models:
-        if ModelCapability.TEXT not in (model.verified_capabilities or []):
-            continue
-        pair = primaries.get(model.id)
-        if pair is None:
-            continue
-        eligible.append((model, pair[1]))
+    eligible = [
+        (model, provider)
+        for model, provider in rows
+        if ModelCapability.TEXT in effective_capabilities(model)
+    ]
     eligible.sort(key=lambda pair: (0 if pair[0].id == chat_default_id else 1, pair[0].id))
     return eligible
 
@@ -215,21 +183,27 @@ async def resolve_default_model(
     db: AsyncSession,
     slot: ModelDefaultSlot,
 ) -> tuple[ModelCatalog, ProviderConnection] | None:
-    """按平台角色槽位解析可用的默认模型与首选推理通道。"""
+    """按平台角色槽位解析可用的默认模型与推理通道（chat_default / summary_default / embedding_default / rerank_default）。"""
     model_id = await db.scalar(
         select(ModelDefaultSlotBinding.model_id).where(ModelDefaultSlotBinding.slot == slot.value)
     )
     if model_id is None:
         return None
-    model = await db.get(ModelCatalog, model_id)
-    if (
-        model is None
-        or model.is_deleted != 0
-        or model.status != 1
-        or model.availability_failure is not None
-    ):
+    row = (
+        await db.execute(
+            select(ModelCatalog, ProviderConnection)
+            .join(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
+            .where(
+                ModelCatalog.id == model_id,
+                ModelCatalog.is_deleted == 0,
+                ModelCatalog.status == 1,
+                ModelCatalog.availability_failure.is_(None),
+                ProviderConnection.is_deleted == 0,
+                ProviderConnection.status == 1,
+            )
+            .limit(1)
+        )
+    ).first()
+    if row is None:
         return None
-    pair = await resolve_primary_endpoint_and_provider(db, model.id, require_enabled=True)
-    if pair is None:
-        return None
-    return model, pair[1]
+    return row[0], row[1]

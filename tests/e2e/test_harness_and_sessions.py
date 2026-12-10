@@ -13,6 +13,8 @@ from app.services.worker.dispatcher import dispatch_next_run
 from tests.support.ag_ui import environment, submit_agent_run
 from tests.support.models import ScriptedChatModel
 
+pytestmark = pytest.mark.e2e
+
 
 def _lead_dispatch_model() -> ScriptedChatModel:
     return ScriptedChatModel(

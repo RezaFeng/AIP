@@ -16,7 +16,7 @@ from app.core.enums.tool import SessionApprovalScope
 from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
-from app.models.provider import ModelCatalog
+from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import (
     AgentRun,
     AgentRunEvent,
@@ -36,7 +36,6 @@ from app.schemas.agent_session import (
 )
 from app.schemas.run import RunOut
 from app.services.artifacts.context import load_message_artifacts, load_message_attachments
-from app.services.providers.availability import load_primary_endpoints_batch
 from app.services.runs.interrupts import resolve_interrupt
 from app.services.runs.lifecycle import (
     TERMINAL_STATES,
@@ -274,17 +273,14 @@ async def load_session_message_details(
                 AgentRun.task_list,
                 AgentRun.mentioned_agent_ids,
                 ModelCatalog.display_name,
+                ProviderConnection.name.label("provider_name"),
             )
             .outerjoin(ModelCatalog, ModelCatalog.id == AgentRun.model_id)
+            .outerjoin(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
             .where(AgentRun.id.in_(run_ids)),
         )
     ).all()
     model_labels = {row.id: row for row in model_rows}
-    primaries = await load_primary_endpoints_batch(
-        db,
-        [row.model_id for row in model_rows if row.model_id is not None],
-        require_enabled=False,
-    )
     all_mentioned_ids = sorted(
         {
             int(mid)
@@ -311,11 +307,7 @@ async def load_session_message_details(
         label = model_labels.get(item.run_id)
         data["model_id"] = label.model_id if label else None
         data["model_name"] = label.display_name if label else None
-        data["provider_name"] = (
-            primaries[label.model_id][1].name
-            if (label and label.model_id is not None and label.model_id in primaries)
-            else None
-        )
+        data["provider_name"] = label.provider_name if label else None
         data["task_list"] = label.task_list if label else None
         data["attachments"] = by_message.get(item.id, [])
         data["artifacts"] = by_artifact.get(item.id, [])

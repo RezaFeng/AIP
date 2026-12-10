@@ -190,6 +190,7 @@ def test_grep_kernel_modes_context_merging_and_tri_mode_parity(tmp_path: Path) -
         grep_directory(ws, WorkspaceGrepQuery(pattern="[unclosed"))
 
 
+@pytest.mark.slow
 def test_local_bwrap_backend_implements_sandbox_backend_and_grep_files(tmp_path: Path) -> None:
     async def scenario() -> None:
         backend = LocalBwrapBackend(CodeSandboxSettings(backend="bwrap", storage_dir=str(tmp_path / "bwrap")))
@@ -212,17 +213,17 @@ def test_local_bwrap_backend_implements_sandbox_backend_and_grep_files(tmp_path:
 
 async def _create_workspace_run_env(tmp_path: Path):
     from decimal import Decimal
-    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from sqlalchemy.ext.asyncio import async_sessionmaker
 
     from app.core.enums.tool import BuiltinCapability
     from app.core.settings import AppSettings, ArtifactStorageSettings, RunRuntimeSettings
     from app.models.agent import AgentConfig
     from app.models.auth import Admin
-    from app.models.base import CustomBaseModel
     from app.models.session import AgentSession
     from app.services.runs.lifecycle import claim_run, create_run
     from app.services.tools.registry import ToolContext
     from app.services.sandbox.sessions import SandboxSessionManager
+    from tests.support.v2 import create_test_sqlite_engine
 
     db_path = tmp_path / "ws_tools.db"
     art_dir = tmp_path / "artifacts"
@@ -231,10 +232,8 @@ async def _create_workspace_run_env(tmp_path: Path):
     sbx_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(art_dir, 0o700)
 
-    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+    engine = create_test_sqlite_engine(db_path)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(CustomBaseModel.metadata.create_all)
 
     settings = AppSettings(
         artifact=ArtifactStorageSettings(storage_dir=str(art_dir)),
@@ -265,6 +264,7 @@ async def _create_workspace_run_env(tmp_path: Path):
     return engine, sessions, claimed, ctx, settings, manager
 
 
+@pytest.mark.slow
 def test_read_workspace_file_line_numbers_truncation_empty_and_binary_guard(tmp_path: Path) -> None:
     from langchain_core.tools import ToolException
 
@@ -331,6 +331,7 @@ def test_read_workspace_file_line_numbers_truncation_empty_and_binary_guard(tmp_
     asyncio.run(scenario())
 
 
+@pytest.mark.slow
 def test_edit_workspace_file_crlf_preservation_line_prefix_hint_and_preview(tmp_path: Path) -> None:
     from langchain_core.tools import ToolException
 
@@ -376,6 +377,7 @@ def test_edit_workspace_file_crlf_preservation_line_prefix_hint_and_preview(tmp_
     asyncio.run(scenario())
 
 
+@pytest.mark.slow
 def test_glob_and_grep_workspace_files_tools_including_mtime_order_and_skills(tmp_path: Path) -> None:
     from langchain_core.tools import ToolException
 
@@ -453,6 +455,7 @@ def test_glob_and_grep_workspace_files_tools_including_mtime_order_and_skills(tm
     asyncio.run(scenario())
 
 
+@pytest.mark.e2e
 def test_e2e_harness_run_with_mounted_skill_glob_grep_read_edit_and_publish(tmp_path: Path) -> None:
     from decimal import Decimal
     from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
@@ -468,7 +471,7 @@ def test_e2e_harness_run_with_mounted_skill_glob_grep_read_edit_and_publish(tmp_
     from app.models.artifact import Artifact
     from app.models.auth import Admin
     from app.models.base import CustomBaseModel
-    from app.models.provider import ModelCatalog, ModelEndpoint, ProviderConnection
+    from app.models.provider import ModelCatalog, ProviderConnection
     from app.models.session import AgentSession
     from app.models.skill import RunSkill
     from app.services.skills.package import pack_package_zip
@@ -522,7 +525,7 @@ def test_e2e_harness_run_with_mounted_skill_glob_grep_read_edit_and_publish(tmp_
                         id=1,
                         name="local",
                         name_key="local",
-                        kind="openai",
+                        kind="openai_chat",
                         base_url="http://127.0.0.1:9999/v1",
                         creator_id=1,
                         status=1,
@@ -532,8 +535,9 @@ def test_e2e_harness_run_with_mounted_skill_glob_grep_read_edit_and_publish(tmp_
                 db.add(
                     ModelCatalog(
                         id=1,
+                        provider_id=1,
+                        external_id="test-model",
                         display_name="Test Model",
-                        capabilities=[ModelCapability.TEXT.value, ModelCapability.TOOLS.value],
                         verified_capabilities=[ModelCapability.TEXT.value, ModelCapability.TOOLS.value],
                         context_window=65536,
                         creator_id=1,
@@ -541,7 +545,6 @@ def test_e2e_harness_run_with_mounted_skill_glob_grep_read_edit_and_publish(tmp_
                         is_deleted=0,
                     )
                 )
-                db.add(ModelEndpoint(model_id=1, provider_id=1, external_id="test-model", priority=0))
                 db.add(AgentConfig(id=1, owner_id=1, name="writer", default_model_id=1, enabled=True, status=1, is_deleted=0))
                 db.add(AgentSession(id="s-e2e", owner_id=1, agent_id=1, thread_id="t-e2e", title="e2e"))
             async with sessions() as skill_db:
@@ -691,6 +694,7 @@ def test_e2e_harness_run_with_mounted_skill_glob_grep_read_edit_and_publish(tmp_
     asyncio.run(scenario())
 
 
+@pytest.mark.slow
 def test_bwrap_sandbox_primitives_input_read_delete_move_and_input_grep(tmp_path: Path) -> None:
     async def scenario() -> None:
         backend = LocalBwrapBackend(CodeSandboxSettings(backend="bwrap", storage_dir=str(tmp_path / "bwrap-prim")))
@@ -759,6 +763,7 @@ def test_bwrap_sandbox_primitives_input_read_delete_move_and_input_grep(tmp_path
     asyncio.run(scenario())
 
 
+@pytest.mark.slow
 def test_opensandbox_instance_primitives_and_input_grep(tmp_path: Path) -> None:
     import shlex
     from types import SimpleNamespace
@@ -885,6 +890,7 @@ def test_opensandbox_instance_primitives_and_input_grep(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
+@pytest.mark.slow
 def test_workspace_tools_unified_readonly_input_access_and_write_rejection(tmp_path: Path) -> None:
     from langchain_core.tools import ToolException
 
@@ -948,6 +954,7 @@ def test_workspace_tools_unified_readonly_input_access_and_write_rejection(tmp_p
     asyncio.run(scenario())
 
 
+@pytest.mark.slow
 def test_read_workspace_file_multimodal_vision_and_non_vision_rejection(tmp_path: Path) -> None:
     import base64
     from dataclasses import dataclass
@@ -955,7 +962,7 @@ def test_read_workspace_file_multimodal_vision_and_non_vision_rejection(tmp_path
     from langchain_core.tools import ToolException
 
     from app.core.enums.model import ModelCapability
-    from app.models.provider import ModelCatalog, ModelEndpoint, ProviderConnection
+    from app.models.provider import ModelCatalog, ProviderConnection
     from app.models.session import AgentSession
     from app.services.runs.lifecycle import claim_run, create_run
     from app.services.tools.builtin.workspace import read_workspace_file_tool
@@ -977,7 +984,7 @@ def test_read_workspace_file_multimodal_vision_and_non_vision_rejection(tmp_path
                         id=1,
                         name="p1",
                         name_key="p1",
-                        kind="openai",
+                        kind="openai_chat",
                         base_url="http://127.0.0.1:9999/v1",
                         creator_id=1,
                         status=1,
@@ -987,8 +994,9 @@ def test_read_workspace_file_multimodal_vision_and_non_vision_rejection(tmp_path
                 db.add(
                     ModelCatalog(
                         id=10,
+                        provider_id=1,
+                        external_id="vision-model",
                         display_name="Vision Model",
-                        capabilities=[ModelCapability.TEXT.value, ModelCapability.TOOLS.value, ModelCapability.VISION.value],
                         verified_capabilities=[ModelCapability.TEXT.value, ModelCapability.TOOLS.value, ModelCapability.VISION.value],
                         context_window=65536,
                         creator_id=1,
@@ -996,12 +1004,12 @@ def test_read_workspace_file_multimodal_vision_and_non_vision_rejection(tmp_path
                         is_deleted=0,
                     )
                 )
-                db.add(ModelEndpoint(model_id=10, provider_id=1, external_id="vision-model", priority=0))
                 db.add(
                     ModelCatalog(
                         id=11,
+                        provider_id=1,
+                        external_id="text-model",
                         display_name="Text Model",
-                        capabilities=[ModelCapability.TEXT.value, ModelCapability.TOOLS.value],
                         verified_capabilities=[ModelCapability.TEXT.value, ModelCapability.TOOLS.value],
                         context_window=65536,
                         creator_id=1,
@@ -1009,7 +1017,6 @@ def test_read_workspace_file_multimodal_vision_and_non_vision_rejection(tmp_path
                         is_deleted=0,
                     )
                 )
-                db.add(ModelEndpoint(model_id=11, provider_id=1, external_id="text-model", priority=0))
                 db.add(AgentSession(id="s-vis", owner_id=1, agent_id=1, thread_id="t-vis", title="vis"))
                 db.add(AgentSession(id="s-txt", owner_id=1, agent_id=1, thread_id="t-txt", title="txt"))
                 run_vis = await create_run(
@@ -1114,6 +1121,7 @@ def test_read_workspace_file_multimodal_vision_and_non_vision_rejection(tmp_path
     asyncio.run(scenario())
 
 
+@pytest.mark.slow
 def test_edit_workspace_file_atomic_multi_edit_and_rollback_on_failure(tmp_path: Path) -> None:
     from langchain_core.tools import ToolException
 
@@ -1202,6 +1210,7 @@ def test_edit_workspace_file_atomic_multi_edit_and_rollback_on_failure(tmp_path:
     asyncio.run(scenario())
 
 
+@pytest.mark.slow
 def test_delete_and_move_workspace_file_tools(tmp_path: Path) -> None:
     from langchain_core.tools import ToolException
 

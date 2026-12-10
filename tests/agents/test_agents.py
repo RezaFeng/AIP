@@ -1,57 +1,31 @@
 # -*- coding: utf-8 -*-
 """智能体域 v2 测试：CRUD、If-Match 乐观锁、所有权隔离、不可变修订版发布/回滚、绑定健康度与系统默认助手。"""
 
-from contextlib import asynccontextmanager
 from pathlib import Path
 
-import httpx
 import pytest
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.enums.common import UserRole
-from app.core.password import hash_password
-from app.db.session import get_db_session
-from app.main import app
-from app.models.auth import Admin
-from app.models.base import Base
-from app.services.agents.service import ensure_system_default_agent
-from tests.support.models import seed_model_with_endpoint
-
-
-@asynccontextmanager
-async def _agents_env(tmp_path: Path):
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'agents-v2.db'}")
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    async with sessions.begin() as db:
-        db.add(Admin(id=1, username="ag-admin", password=hash_password("StrongPass123!"), role=UserRole.ADMIN, status=1, is_deleted=0))
-        db.add(Admin(id=2, username="ag-owner", password=hash_password("StrongPass123!"), role=UserRole.USER, status=1, is_deleted=0))
-        db.add(Admin(id=3, username="ag-other", password=hash_password("StrongPass123!"), role=UserRole.USER, status=1, is_deleted=0))
-        seed_model_with_endpoint(db, model_id=1, provider_id=1, external_id="qwen3", display_name="Qwen3", creator_id=1)
-    async with sessions() as db:
-        await ensure_system_default_agent(db, fallback_owner_id=1)
-
-    async def override_db():
-        async with sessions() as db:
-            yield db
-
-    app.dependency_overrides[get_db_session] = override_db
-    try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
-            tokens = {}
-            for name in ("ag-admin", "ag-owner", "ag-other"):
-                tok = (await client.post("/api/v2/auth/tokens", json={"identifier": name, "password": "StrongPass123!"})).json()["access_token"]
-                tokens[name] = {"Authorization": f"Bearer {tok}"}
-            yield client, tokens["ag-admin"], tokens["ag-owner"], tokens["ag-other"]
-    finally:
-        app.dependency_overrides.pop(get_db_session, None)
-        await engine.dispose()
+from tests.support.v2 import TestUserSpec, v2_test_env
 
 
 @pytest.mark.anyio
 async def test_agent_crud_revisions_rollback_and_isolation(tmp_path: Path):
-    async with _agents_env(tmp_path) as (client, admin_h, owner_h, other_h):
+    async with v2_test_env(
+        tmp_path,
+        db_name="agents-v2.db",
+        users=(
+            TestUserSpec(id=1, username="ag-admin", role=UserRole.ADMIN),
+            TestUserSpec(id=2, username="ag-owner", role=UserRole.USER),
+            TestUserSpec(id=3, username="ag-other", role=UserRole.USER),
+        ),
+        seed_default_model=True,
+        seed_default_agent=True,
+    ) as env:
+        client = env.client
+        admin_h = env.auth("ag-admin")
+        owner_h = env.auth("ag-owner")
+        other_h = env.auth("ag-other")
         # 创建智能体（自动发布 v1 修订版）
         created = await client.post(
             "/api/v2/agents",

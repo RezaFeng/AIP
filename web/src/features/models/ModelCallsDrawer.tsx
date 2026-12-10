@@ -11,7 +11,6 @@ const callTypeLabels: Record<string, string> = {
   capability_probe: "能力探测",
   embedding: "向量化",
   rerank: "重排",
-  ocr: "文档 OCR",
 };
 
 function formatTime(iso: string): string {
@@ -58,10 +57,7 @@ export function ModelCallsDrawer({ model, failureLabels, onClose }: {
       render: (_, row) => (
         <div className="catalog-calls-metrics">
           <strong>{formatTime(row.create_time)}</strong>
-          <span>
-            {callTypeLabels[row.call_type] || row.call_type}
-            {row.endpoint_id != null ? ` · 节点 #${row.endpoint_id}` : ""}
-          </span>
+          <span>{callTypeLabels[row.call_type] || row.call_type}</span>
         </div>
       ),
     },

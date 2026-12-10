@@ -498,7 +498,6 @@ async def invoke_step_model(
                 invoke,
                 sessions,
                 deadline=model_deadline.when(),
-                provider_id=context.provider_id,
                 reported_usage=reported_model_usage,
                 max_retries=context.settings.run.model_retry_max_attempts,
                 retry_delay_seconds=context.settings.run.model_retry_delay_seconds,

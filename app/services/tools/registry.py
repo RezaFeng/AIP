@@ -13,10 +13,10 @@ from app.core.enums.tool import RecoveryPolicy, ToolEffect, ToolKind
 from app.core.settings import AppSettings
 from app.models.auth import Admin
 from app.models.base import shanghai_now
-from app.models.provider import ModelCatalog
+from app.models.provider import ModelCatalog, ProviderConnection
 from app.models.run import AgentRun
 from app.services.agents.access import can_access_run_agent
-from app.services.providers.availability import resolve_primary_endpoint_and_provider
+from app.services.providers.availability import effective_capabilities
 from app.services.sandbox.sessions import SandboxSessionManager
 
 LEGACY_RESERVED_TOOL_NAMES = frozenset(
@@ -28,7 +28,7 @@ MAX_LOADED_DEFERRED_TOOLS = 20
 
 
 def supports_tools(model: ModelCatalog | None) -> bool:
-    return model is not None and ModelCapability.TOOLS in (model.verified_capabilities or ())
+    return model is not None and ModelCapability.TOOLS in effective_capabilities(model)
 
 
 def merge_deferred_tool_selection(previous: dict | None, current: dict | None) -> dict:
@@ -135,9 +135,9 @@ class ToolContext:
             return None
         if resolved.model_id is not None:
             model = await db.get(ModelCatalog, resolved.model_id)
-            if model is None or model.status != 1 or model.is_deleted != 0 or ModelCapability.TOOLS not in (model.verified_capabilities or []):
+            if model is None or model.status != 1 or model.is_deleted != 0 or ModelCapability.TOOLS not in effective_capabilities(model):
                 return None
-            _, provider = await resolve_primary_endpoint_and_provider(db, model.id)
+            provider = await db.get(ProviderConnection, model.provider_id)
             if provider is None or provider.status != 1 or provider.is_deleted != 0:
                 return None
         return resolved

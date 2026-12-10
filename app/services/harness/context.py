@@ -328,8 +328,15 @@ def estimate_context_budget(messages, system_message, tools, *, context_window, 
 
 
 def sanitize_messages_for_model(messages: Sequence[BaseMessage]) -> list[BaseMessage]:
+    last_human_idx = -1
+    for idx in range(len(messages) - 1, -1, -1):
+        if isinstance(messages[idx], HumanMessage):
+            last_human_idx = idx
+            break
+
     sanitized: list[BaseMessage] = []
-    for msg in messages:
+    for idx, msg in enumerate(messages):
+        in_current_turn = last_human_idx >= 0 and idx > last_human_idx
         if isinstance(msg, AIMessage) and isinstance(msg.content, list):
             kept_blocks = [
                 block
@@ -345,10 +352,11 @@ def sanitize_messages_for_model(messages: Sequence[BaseMessage]) -> list[BaseMes
                 all_text = all(isinstance(b, dict) and b.get("type") == "text" for b in kept_blocks)
                 msg = msg.model_copy(update={"content": text_only if all_text else kept_blocks})
         if isinstance(msg, AIMessage) and msg.additional_kwargs:
+            stripped_keys = {"signature"} if in_current_turn else {"reasoning_content", "thought_signature", "signature"}
             cleaned_kwargs = {
                 k: v
                 for k, v in msg.additional_kwargs.items()
-                if k not in {"reasoning_content", "thought_signature", "signature"}
+                if k not in stripped_keys
             }
             if len(cleaned_kwargs) != len(msg.additional_kwargs):
                 msg = msg.model_copy(update={"additional_kwargs": cleaned_kwargs})
@@ -493,7 +501,6 @@ async def summarize_history(
     sessions: async_sessionmaker[AsyncSession],
     run_id: str,
     model_timeout_seconds: int | None,
-    provider_id: int | None,
     max_retries: int,
     retry_delay_seconds: float,
     messages: list[BaseMessage],
@@ -514,7 +521,6 @@ async def summarize_history(
                 invoke,
                 sessions,
                 deadline=model_deadline.when(),
-                provider_id=provider_id,
                 operation=UpstreamRetryOperation.SUMMARY,
                 reported_usage=reported_model_usage,
                 max_retries=max_retries,

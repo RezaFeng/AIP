@@ -205,6 +205,7 @@ def test_task_list_schema_validation_reconciliation_and_inheritance() -> None:
     assert [item["status"] for item in inherited_from_partial_done["items"]] == ["completed", "completed", "in_progress", "skipped"]
 
 
+@pytest.mark.slow
 def test_task_list_tool_returns_markdown_artifact_and_enforces_limits(tmp_path: Path) -> None:
     async def exercise() -> None:
         async with environment(tmp_path) as (sessions, _, _):
@@ -233,8 +234,9 @@ def test_task_list_tool_returns_markdown_artifact_and_enforces_limits(tmp_path: 
 
                 text_only_model = ModelCatalog(
                     id=99,
+                    provider_id=1,
+                    external_id="text-only",
                     display_name="纯文本模型",
-                    capabilities=["text"],
                     verified_capabilities=["text"],
                     creator_id=1,
                     status=1,
@@ -444,6 +446,7 @@ def test_task_list_tool_returns_markdown_artifact_and_enforces_limits(tmp_path: 
     asyncio.run(exercise())
 
 
+@pytest.mark.slow
 def test_ephemeral_tail_recitation_preserves_message_history(tmp_path: Path) -> None:
     async def exercise() -> None:
         async with environment(tmp_path) as (sessions, _, _):
@@ -609,6 +612,7 @@ def test_ephemeral_tail_recitation_preserves_message_history(tmp_path: Path) -> 
     asyncio.run(exercise())
 
 
+@pytest.mark.slow
 def test_step_linked_tool_calls_and_ag_ui_projection(tmp_path: Path) -> None:
     async def exercise() -> None:
         async with environment(tmp_path) as (sessions, _, _):
@@ -741,6 +745,7 @@ def test_step_linked_tool_calls_and_ag_ui_projection(tmp_path: Path) -> None:
     asyncio.run(exercise())
 
 
+@pytest.mark.slow
 def test_cross_run_task_list_inheritance_and_clean_reset(tmp_path: Path) -> None:
     async def exercise() -> None:
         async with environment(tmp_path) as (sessions, _, _):
@@ -880,6 +885,7 @@ def test_cross_run_task_list_inheritance_and_clean_reset(tmp_path: Path) -> None
     asyncio.run(exercise())
 
 
+@pytest.mark.slow
 def test_task_list_ag_ui_projection_approval_and_terminal_states(tmp_path: Path) -> None:
     async def exercise() -> None:
         async with environment(tmp_path) as (sessions, _, _):
@@ -1043,6 +1049,7 @@ def test_task_list_ag_ui_projection_approval_and_terminal_states(tmp_path: Path)
     asyncio.run(exercise())
 
 
+@pytest.mark.slow
 def test_uninitialized_multi_step_loop_emits_todowrite_reminder_at_interval(tmp_path: Path) -> None:
     assert TASK_LIST_TOOL_NAME not in build_system_prompt(agent_instructions="纯文本助手。", tool_names=())
 

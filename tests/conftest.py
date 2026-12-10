@@ -1,16 +1,22 @@
+import sys
+
 import bcrypt
+from loguru import logger
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
 
-from app.services.agents.service import register_agent_plugins
-from app.services.artifacts.store import register_artifact_plugins
-from app.services.mcp.tool_source import register_mcp_tool_source
-from app.services.sandbox.sessions import register_sandbox_plugins
-from app.services.sessions.delegation import register_delegation_plugins
-from app.services.sessions.service import register_session_plugins
-from app.services.skills.tool_source import register_skill_tool_sources
-from app.services.tools.approval import register_tool_approval_interrupt_handler
-from app.services.tools.assembly import register_builtin_tool_sources
+logger.remove()
+logger.add(sys.stderr, level="WARNING")
+
+from app.services.agents.service import register_agent_plugins  # noqa: E402
+from app.services.artifacts.store import register_artifact_plugins  # noqa: E402
+from app.services.mcp.tool_source import register_mcp_tool_source  # noqa: E402
+from app.services.sandbox.sessions import register_sandbox_plugins  # noqa: E402
+from app.services.sessions.delegation import register_delegation_plugins  # noqa: E402
+from app.services.sessions.service import register_session_plugins  # noqa: E402
+from app.services.skills.tool_source import register_skill_tool_sources  # noqa: E402
+from app.services.tools.approval import register_tool_approval_interrupt_handler  # noqa: E402
+from app.services.tools.assembly import register_builtin_tool_sources  # noqa: E402
 
 
 @event.listens_for(Engine, "connect")
