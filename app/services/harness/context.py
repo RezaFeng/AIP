@@ -618,6 +618,11 @@ async def prepare_step_context(
             return [build_compacted_summary_message(summary_text), *anchored]
         return anchored
 
+    output_reserve = (
+        max_output_tokens
+        if max_output_tokens is not None
+        else (context_window // 4 if context_window else None)
+    )
     final_messages = compose_messages(working_messages, rolling_summary)
 
     if summarizer is not None and len(working_messages) > 6:
@@ -625,22 +630,26 @@ async def prepare_step_context(
         if count_context_tokens(all_for_check, tools=visible_tools) > compaction_trigger_tokens:
             split_idx = _find_safe_summary_split(working_messages, keep_count=4)
             if split_idx >= 2:
-                prefix = working_messages[:split_idx]
-                summary_seed = ([HumanMessage(content=f"已有历史摘要：\n{rolling_summary}")] if rolling_summary else []) + list(prefix)
-                updated_summary = await summarizer(summary_seed)
-                for msg in prefix:
-                    if getattr(msg, "id", None):
-                        removals.append(RemoveMessage(id=msg.id))
-                working_messages = working_messages[split_idx:]
-                final_messages = compose_messages(working_messages, updated_summary)
+                suffix_budget = estimate_context_budget(
+                    compose_messages(working_messages[split_idx:], ""),
+                    system_message,
+                    visible_tools,
+                    context_window=context_window,
+                    output_reserve=output_reserve,
+                    input_limit=request_input_budget,
+                )
+                if suffix_budget["fits"] is not False:
+                    prefix = working_messages[:split_idx]
+                    summary_seed = ([HumanMessage(content=f"已有历史摘要：\n{rolling_summary}")] if rolling_summary else []) + list(prefix)
+                    updated_summary = await summarizer(summary_seed)
+                    for msg in prefix:
+                        if getattr(msg, "id", None):
+                            removals.append(RemoveMessage(id=msg.id))
+                    working_messages = working_messages[split_idx:]
+                    final_messages = compose_messages(working_messages, updated_summary)
 
     prepared = PreparedModelInput(messages=final_messages, system_message=system_message, tools=visible_tools)
 
-    output_reserve = (
-        max_output_tokens
-        if max_output_tokens is not None
-        else (context_window // 4 if context_window else None)
-    )
     budget = estimate_context_budget(
         prepared.messages,
         prepared.system_message,

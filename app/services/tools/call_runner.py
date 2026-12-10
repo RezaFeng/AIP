@@ -75,7 +75,7 @@ def tool_error_message(
         raw_detail = str(exc).strip()
         if isinstance(exc, ToolException) and raw_detail:
             detail = redact_sensitive_value(raw_detail)[:2000]
-        elif raw_detail and failure_code in {RunCallFailure.INVALID_ARGUMENTS, RunCallFailure.INPUT_REJECTED, RunCallFailure.REMOTE_ERROR}:
+        elif raw_detail and failure_code in {RunCallFailure.INVALID_ARGUMENTS, RunCallFailure.INPUT_REJECTED}:
             detail = redact_sensitive_value(raw_detail)[:2000]
         else:
             detail = call_failure_message(failure_code)

@@ -10,6 +10,7 @@ from anthropic import (
 )
 from httpx import TimeoutException as HttpTimeoutError
 from langchain_core.callbacks import AsyncCallbackHandler
+from langchain_core.runnables import RunnableConfig
 from langchain_core.runnables.config import (
     ensure_config,
     get_async_callback_manager_for_config,
@@ -137,6 +138,7 @@ async def invoke_with_provider_retry(
     on_attempt_start: Callable[[AsyncSession, UpstreamRetryOperation], Awaitable[int]] | None = None,
     on_first_data: Callable[[int], Awaitable[None]] | None = None,
     on_attempt_finish: Callable[[int, dict[str, int | str | None]], Awaitable[None]] | None = None,
+    config: RunnableConfig | None = None,
 ) -> ResultT:
     attempt = 1
     loop = asyncio.get_running_loop()
@@ -153,7 +155,7 @@ async def invoke_with_provider_retry(
                     await on_first_data(sequence)
 
             observer = ModelDataObserver(record_response)
-            inherited = ensure_config()
+            inherited = ensure_config(config)
             callbacks = get_async_callback_manager_for_config(inherited).copy()
             callbacks.add_handler(observer, inherit=True)
             cooldown = None

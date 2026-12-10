@@ -246,10 +246,17 @@ def build_readonly_checkpoint_graph(checkpointer: Any) -> Any:
     def noop_node(_state: HarnessState) -> dict[str, Any]:
         return {}
 
+    def noop_route(_state: HarnessState) -> str:
+        return END
+
     graph = StateGraph(HarnessState)
     graph.add_node("model", noop_node)
+    graph.add_node("control", noop_node)
+    graph.add_node("action", noop_node)
     graph.add_edge(START, "model")
-    graph.add_edge("model", END)
+    graph.add_conditional_edges("model", noop_route, {"control": "control", "action": "action", END: END})
+    graph.add_edge("control", "model")
+    graph.add_edge("action", "model")
     return graph.compile(checkpointer=checkpointer)
 
 
@@ -392,11 +399,13 @@ async def invoke_step_model(
     bound_model = model.bind_tools(prepared.tools) if prepared.tools else model
 
     async def invoke() -> AIMessage:
-        return await bound_model.ainvoke(input_messages, config=runnable_config)
+        return await bound_model.ainvoke(input_messages)
 
     on_start, on_data, on_finish = build_run_attempt_callbacks(sessions, context.run_id, context.lease_token)
     started = time.perf_counter()
-    model_deadline = asyncio.timeout(context.budgets.model_timeout_seconds)
+    timeout_seconds = context.budgets.model_timeout_seconds
+    logger.info("模型调用开始 run_id={} timeout_seconds={}", context.run_id, timeout_seconds)
+    model_deadline = asyncio.timeout(timeout_seconds)
     try:
         async with model_deadline:
             response = await invoke_with_provider_retry(
@@ -411,21 +420,37 @@ async def invoke_step_model(
                 on_attempt_start=on_start,
                 on_first_data=on_data,
                 on_attempt_finish=on_finish,
+                config=runnable_config,
             )
+        logger.info(
+            "模型调用完成 run_id={} timeout_seconds={} elapsed_ms={}",
+            context.run_id,
+            timeout_seconds,
+            round((time.perf_counter() - started) * 1000),
+        )
     except TimeoutError as exc:
+        elapsed_ms = round((time.perf_counter() - started) * 1000)
         if not model_deadline.expired() and not isinstance(exc, ModelRetryWindowExpired):
             logger.warning(
-                "模型上游读取超时 run_id={} elapsed_ms={} cause_types={}",
+                "模型上游读取超时 run_id={} timeout_seconds={} elapsed_ms={} cause_types={}",
                 context.run_id,
-                round((time.perf_counter() - started) * 1000),
+                timeout_seconds,
+                elapsed_ms,
                 _exception_cause_types(exc),
             )
             raise ModelProviderTimeout("模型上游读取超时") from exc
+        logger.warning(
+            "模型调用超时 run_id={} timeout_seconds={} elapsed_ms={}",
+            context.run_id,
+            timeout_seconds,
+            elapsed_ms,
+        )
         raise ModelExecutionTimeout("单次模型调用超过时限") from exc
     except Exception as exc:
         logger.warning(
-            "模型调用失败 run_id={} elapsed_ms={} error_type={} cause_types={}",
+            "模型调用失败 run_id={} timeout_seconds={} elapsed_ms={} error_type={} cause_types={}",
             context.run_id,
+            timeout_seconds,
             round((time.perf_counter() - started) * 1000),
             type(exc).__name__,
             _exception_cause_types(exc),
