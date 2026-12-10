@@ -70,7 +70,7 @@ def test_optional_model_timeout_http_and_run_snapshot(tmp_path: Path, monkeypatc
     async def exercise() -> None:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'optional-timeout.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
-        actor = Admin(id=1, username="optional-timeout-owner", password="unused", status=1, is_deleted=0)
+        actor = Admin(id=1, username="optional-timeout-owner", password="unused", role="admin", status=1, is_deleted=0)
 
         async def session_override():
             async with sessions() as db:
@@ -103,7 +103,13 @@ def test_optional_model_timeout_http_and_run_snapshot(tmp_path: Path, monkeypatc
                 for value in (0, -1, get_config().AGENT_MAX_MODEL_TIMEOUT_SECONDS + 1):
                     response = await client.put(url, json={"expected_version": agent["version"], "model_timeout_seconds": value})
                     assert response.status_code == 400, response.text
-                response = await client.post("/api/v1/sessions", json={"agent_id": agent["id"]})
+                default_agent = (await client.get("/api/v1/agents/default")).json()["data"]
+                upd = await client.put(
+                    f"/api/v1/agents/{default_agent['id']}",
+                    json={"expected_version": 1, "model_timeout_seconds": None},
+                )
+                assert upd.status_code == 200, upd.text
+                response = await client.post("/api/v1/sessions", json={})
                 assert response.status_code == 201, response.text
                 session_id = response.json()["data"]["id"]
                 response = await submit_agent_run(client, f"/api/v1/sessions/{session_id}/runs", json={"input_text": "验证空时限快照"})
@@ -232,7 +238,7 @@ def test_optional_output_agent_http_and_snapshot(tmp_path: Path) -> None:
         """隔离数据库和认证依赖，保留真实接口校验与持久化逻辑。"""
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'optional-output.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
-        actor = Admin(id=1, username="optional-output-owner", password="unused", status=1, is_deleted=0)
+        actor = Admin(id=1, username="optional-output-owner", password="unused", role="admin", status=1, is_deleted=0)
 
         async def session_override():
             """为每个 HTTP 请求提供独立事务会话。"""
@@ -324,7 +330,13 @@ def test_optional_output_agent_http_and_snapshot(tmp_path: Path) -> None:
                     assert updated.status_code == 200, updated.text
                     agent = updated.json()["data"]
                     assert agent["max_output_tokens"] == expected
-                session = await client.post("/api/v1/sessions", json={"agent_id": agent["id"]})
+                default_agent = (await client.get("/api/v1/agents/default")).json()["data"]
+                upd = await client.put(
+                    f"/api/v1/agents/{default_agent['id']}",
+                    json={"expected_version": 1, "max_output_tokens": None},
+                )
+                assert upd.status_code == 200, upd.text
+                session = await client.post("/api/v1/sessions", json={})
                 assert session.status_code == 201, session.text
                 session_id = session.json()["data"]["id"]
                 payload = {
@@ -670,7 +682,13 @@ def test_thinking_mode_api_snapshot_and_compatibility(tmp_path: Path) -> None:
                         },
                     )
                 ).status_code == 409
-                session = await client.post("/api/v1/sessions", json={"agent_id": agent_id})
+                default_agent = (await client.get("/api/v1/agents/default")).json()["data"]
+                upd_default = await client.put(
+                    f"/api/v1/agents/{default_agent['id']}",
+                    json={"expected_version": 1, "default_model_id": 1, "thinking_mode": "disabled"},
+                )
+                assert upd_default.status_code == 200, upd_default.text
+                session = await client.post("/api/v1/sessions", json={})
                 assert session.status_code == 201, session.text
                 base = f"/api/v1/sessions/{session.json()['data']['id']}"
                 options = await client.get(f"{base}/models")

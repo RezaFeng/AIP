@@ -56,3 +56,58 @@
 }
 
 .agent-page-surface { border: 1px solid var(--yp-color-border-subtle); border-radius: var(--yp-radius-lg); }
+
+.agent-default-banner {
+  margin-bottom: var(--yp-space-4);
+  border-color: var(--yp-color-brand-soft);
+  background: var(--yp-color-surface);
+}
+.agent-default-banner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--yp-space-3);
+}
+.agent-default-banner-info {
+  display: flex;
+  align-items: center;
+  gap: var(--yp-space-3);
+  min-width: 0;
+  flex: 1;
+}
+.agent-default-banner-text {
+  display: flex;
+  flex-direction: column;
+  gap: var(--yp-space-1);
+  min-width: 0;
+}
+.agent-default-banner-title {
+  display: flex;
+  align-items: center;
+  gap: var(--yp-space-2);
+  flex-wrap: wrap;
+}
+.agent-default-banner-title strong {
+  font-size: var(--yp-font-size-md);
+  font-weight: 600;
+}
+.agent-default-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px var(--yp-space-2);
+  border-radius: var(--yp-radius-pill);
+  background: var(--yp-color-brand-soft);
+  color: var(--yp-color-brand);
+  font-size: var(--yp-font-size-xs);
+  font-weight: 500;
+}
+.agent-default-banner-text p {
+  margin: 0;
+  color: var(--yp-color-text-secondary);
+  font-size: var(--yp-font-size-sm);
+}
+.agent-default-banner-text small {
+  color: var(--yp-color-text-muted);
+  font-size: var(--yp-font-size-xs);
+}

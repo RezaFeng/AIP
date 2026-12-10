@@ -131,6 +131,7 @@ async def create_run(
     agent_max_output_tokens: int | None | EllipsisType = ...,
     agent_thinking_mode: str = ModelThinkingMode.AUTO,
     agent_builtin_capabilities: list[str] | None = None,
+    mentioned_agent_ids: list[int] | None = None,
     thread_id: str | None = None,
     request_key: str | None = None,
     input_text: str | None = None,
@@ -161,6 +162,7 @@ async def create_run(
         else agent_builtin_capabilities
     )
     normalized_capabilities = list(dict.fromkeys(BuiltinCapability(item).value for item in raw_capabilities))
+    normalized_mentions = list(dict.fromkeys(int(item) for item in (mentioned_agent_ids or ()) if int(item) > 0))
     active_run = run_settings or RunRuntimeSettings()
     if model_timeout_seconds is ...:
         model_timeout_seconds = active_run.agent_default_model_timeout_seconds
@@ -192,6 +194,7 @@ async def create_run(
                 or existing.agent_max_output_tokens != agent_max_output_tokens
                 or existing.agent_thinking_mode != agent_thinking_mode
                 or (existing.agent_builtin_capabilities or []) != normalized_capabilities
+                or [int(item) for item in (existing.mentioned_agent_ids or ())] != normalized_mentions
                 or existing.model_timeout_seconds != model_timeout_seconds
                 or existing.tool_timeout_seconds != tool_timeout_seconds
                 or existing.max_queue_wait_seconds != max_queue_wait_seconds
@@ -254,6 +257,7 @@ async def create_run(
         agent_max_output_tokens=agent_max_output_tokens,
         agent_thinking_mode=agent_thinking_mode,
         agent_builtin_capabilities=normalized_capabilities,
+        mentioned_agent_ids=normalized_mentions,
         request_key=request_key,
         model_timeout_seconds=model_timeout_seconds,
         tool_timeout_seconds=tool_timeout_seconds,

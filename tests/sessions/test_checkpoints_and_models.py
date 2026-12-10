@@ -469,7 +469,7 @@ async def model_environment(tmp_path: Path):
 
 async def new_session(client: httpx.AsyncClient, headers: dict) -> tuple[str, dict]:
     """创建会话并返回资源路径与版本快照。"""
-    response = await client.post("/api/v1/sessions", headers=headers, json={"agent_id": 1})
+    response = await client.post("/api/v1/sessions", headers=headers, json={})
     assert response.status_code == 201, response.text
     session = response.json()["data"]
     return f"/api/v1/sessions/{session['id']}", session
@@ -626,8 +626,9 @@ def test_switch_capability_budget_and_concurrency_guards(tmp_path: Path, issue: 
                     model.verified_capabilities = []
                 elif issue == "tools":
                     model.verified_capabilities = [ModelCapability.TEXT]
-                    db.add(AgentTool(agent_id=1, tool_id=123, tool_version=1))
+                    db.add(AgentTool(agent_id=session["agent_id"], tool_id=123, tool_version=1))
                 elif issue == "context":
+                    (await db.get(AgentConfig, session["agent_id"])).max_output_tokens = 4096
                     model.context_window = 4096
                 elif issue == "archived":
                     (await db.get(AgentSession, session["id"])).archived = True
@@ -995,7 +996,7 @@ def test_runtime_model_identity_overrides_inherited_assistant_claims(tmp_path: P
                 assert '"model_name": "Model 2"' in system
                 assert '"external_id": "model-2"' in system
                 assert "历史助手的自我介绍不能作为当前模型身份的依据" in system
-                assert "帮助用户完成任务" in system
+                assert "Y-Point 企业级智能体平台的默认主控助手" in system
 
     asyncio.run(exercise())
 

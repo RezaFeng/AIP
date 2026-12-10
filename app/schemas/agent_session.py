@@ -23,8 +23,7 @@ PositiveId = Annotated[StrictInt, Field(gt=0)]
 class SessionCreateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    agent_id: PositiveId | None = Field(default=None, description="指定智能体 ID；省略或 null 表示通用对话（自动编排）", examples=[1, None])
-    model_id: PositiveId | None = Field(default=None, description="通用对话初始模型 ID；指定智能体时默认继承智能体默认模型", examples=[1, None])
+    model_id: PositiveId | None = Field(default=None, description="对话初始模型 ID；省略时跟随平台默认主控智能体或平台默认模型", examples=[1, None])
     title: SessionTitle = Field(default="新对话", description="会话标题", examples=["产品需求讨论"])
 
 
@@ -130,6 +129,12 @@ class SessionRunCreateIn(BaseModel):
         description="本轮临时挂载的可见 Skill ID 列表，仅作用于当前 Run",
         examples=[[1, 2]],
     )
+    mentioned_agent_ids: list[PositiveId] = Field(
+        default_factory=list,
+        max_length=8,
+        description="用户本轮显式 @ 指定的专职智能体 ID 列表，主控须通过子代理委派执行",
+        examples=[[2, 3]],
+    )
 
     @model_validator(mode="after")
     def _validate_attachments_and_dedupe(self) -> "SessionRunCreateIn":
@@ -139,6 +144,7 @@ class SessionRunCreateIn(BaseModel):
         if len(context_set) != len(self.context_artifact_ids) or not context_set <= set(self.artifact_ids):
             raise ValueError("模型上下文附件必须是未重复的消息附件")
         self.skill_ids = list(dict.fromkeys(self.skill_ids))
+        self.mentioned_agent_ids = list(dict.fromkeys(self.mentioned_agent_ids))
         return self
 
 
@@ -180,6 +186,13 @@ class SubagentRunSummaryOut(BaseModel):
     finished_at: datetime | None = Field(default=None, description="终态时间", examples=["2026-10-26T22:00:12"])
 
 
+class MentionedAgentOut(BaseModel):
+    """用户消息中显式 @ 指定的专职智能体引用。"""
+
+    id: int = Field(description="被 @ 指定的专职智能体 ID", examples=[2])
+    name: str = Field(description="被 @ 指定的专职智能体名称", examples=["财务助手"])
+
+
 class SessionMessageOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -202,6 +215,7 @@ class SessionMessageOut(BaseModel):
     task_list: TaskListSnapshotOut | None = Field(default=None, description="本轮动态任务清单最新快照", examples=[None])
     calls: list[RunCallOut] = Field(default_factory=list, description="消息所属运行实际调用的脱敏名称和状态；失败轮次可由用户消息恢复调用记录", examples=[[]])
     subagents: list[SubagentRunSummaryOut] = Field(default_factory=list, description="本轮委派的专职 Agent 或临时子代理运行摘要列表", examples=[[]])
+    mentioned_agents: list[MentionedAgentOut] = Field(default_factory=list, description="用户本轮显式 @ 指定的专职智能体列表", examples=[[]])
     create_time: datetime = Field(description="消息创建时间", examples=["2026-10-26T22:00:00"])
     attachments: list[ArtifactReferenceOut] = Field(default_factory=list, description="用户消息引用的上传文件", examples=[[]])
     artifacts: list[GeneratedArtifactReferenceOut] = Field(default_factory=list, description="助手消息关联的生成产物", examples=[[]])

@@ -125,7 +125,7 @@ function StudioEditor({ initialAgent, limits }: { initialAgent: Agent | null; li
 
   function debug(saved: Agent) {
     setDebugOpen(false);
-    navigate(`/chat?agent=${saved.id}`);
+    navigate(saved.is_system_default ? "/chat" : `/chat?mention=${saved.id}`);
   }
 
   function loadDraft(current: Agent, changes: Partial<AgentDraft> = {}) {
@@ -222,12 +222,20 @@ function StudioEditor({ initialAgent, limits }: { initialAgent: Agent | null; li
       </div>
       <div className="studio-actions">
         <Button icon={<FlaskConical size={16} />} disabled={saving || (!agent?.enabled && !draft.enabled)}
-          onClick={openDebug}>调试会话</Button>
+          onClick={openDebug}>前往对话测试</Button>
         <Button type="primary" icon={<Save size={16} />} loading={saving} disabled={Boolean(latest) || (Boolean(agent) && !dirty)}
           onClick={() => void save()}>保存</Button>
       </div>
     </div>
 
+    {agent?.is_system_default && (
+      <Alert
+        type="info"
+        showIcon
+        message="正在配置平台默认主控智能体"
+        description="所有日常对话均由该主控接待并统筹协作。你在此编辑其人设指令、默认模型与工具；多智能体委派协议由平台自动维护，不会被覆盖。"
+      />
+    )}
     {error && <Alert type="error" showIcon message={error} />}
     {latest && <Alert type="warning" showIcon message={`已保存配置更新至 v${latest.version}，草稿已保留`}
       action={<Button size="small" onClick={() => setConflictOpen(true)}>核对版本</Button>} />}
@@ -261,24 +269,24 @@ function StudioEditor({ initialAgent, limits }: { initialAgent: Agent | null; li
         <h3>{draft.name.trim() || "未命名 Agent"}</h3>
         {draft.welcome_message && <p className="studio-welcome">{draft.welcome_message}</p>}
         <dl>
-          <dt>模型</dt><dd>{draft.default_model_id == null ? "尚未选择" : modelLabel(draft.default_model_id, models)}</dd>
+          <dt>模型</dt><dd>{draft.default_model_id == null ? (agent?.is_system_default ? "跟随平台默认模型" : "尚未选择") : modelLabel(draft.default_model_id, models)}</dd>
           <dt>Tools</dt><dd>{draft.tool_ids?.length ?? 0}</dd>
           <dt>MCP 连接</dt><dd>{draft.mcp_connections?.length ?? 0}</dd>
           <dt>Skills</dt><dd>{draft.skill_ids?.length ?? 0}</dd>
         </dl>
-        <p className="studio-field-note">此处随草稿更新。调试使用已保存配置。</p>
+        <p className="studio-field-note">此处随草稿更新。前往对话后通过 @ 召唤使用已保存配置。</p>
       </aside>
     </div>
 
     {latest && <StudioConflict key={latest.version} open={conflictOpen} version={latest.version}
       latest={normalizeDraft(studioDraft(latest, limits))} baseline={normalizeDraft(baseline)} draft={normalizeDraft(draft)}
       onClose={() => setConflictOpen(false)} onApply={keep => loadDraft(latest, pickChanges(draft, keep))} />}
-    <Modal open={debugOpen} title="打开调试会话" onCancel={() => setDebugOpen(false)} footer={<>
+    <Modal open={debugOpen} title="前往对话测试" onCancel={() => setDebugOpen(false)} footer={<>
       <Button onClick={() => setDebugOpen(false)}>继续编辑</Button>
-      {agent?.enabled && <Button onClick={() => debug(agent)}>放弃草稿并打开会话</Button>}
-      <Button type="primary" disabled={!draft.enabled || Boolean(latest)} onClick={() => { setDebugOpen(false); void save(true); }}>保存后调试</Button>
+      {agent?.enabled && <Button onClick={() => debug(agent)}>放弃草稿并前往对话</Button>}
+      <Button type="primary" disabled={!draft.enabled || Boolean(latest)} onClick={() => { setDebugOpen(false); void save(true); }}>保存并在对话中测试</Button>
     </>}>
-      <p>{agent ? "会话读取服务端已保存的 Agent 配置。现有会话沿用其选定模型，新会话使用默认模型。" : "先创建 Agent，再进入会话页。启用 Agent 后可开始调试。"}</p>
+      <p>{agent?.is_system_default ? "将直接打开默认主控对话页验证最新配置。" : agent ? "将打开新对话并自动在输入框预填 @该智能体，按真实编排链路测试已保存配置。" : "先创建 Agent，再前往对话页通过 @ 召唤测试。"}</p>
     </Modal>
   </div>;
 }

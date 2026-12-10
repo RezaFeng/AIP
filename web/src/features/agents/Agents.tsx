@@ -19,12 +19,13 @@ import {
   Tooltip,
 } from "antd";
 import type { ColumnsType } from "antd/es/table";
-import { ArrowUpRight, Bot, LayoutGrid, List as ListIcon, MessageSquareText, Pencil, Plus, RefreshCw, Search, Trash2, UserPlus, UserRoundX } from "lucide-react";
+import { ArrowUpRight, Bot, LayoutGrid, List as ListIcon, MessageSquareText, Pencil, Plus, RefreshCw, Search, Sparkles, Trash2, UserPlus, UserRoundX } from "lucide-react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import {
   ApiError,
   deleteAgent,
   getAgent,
+  getDefaultAgent,
   getSharedAgent,
   grantAgentShare,
   listAgents,
@@ -38,6 +39,7 @@ import {
   type AgentPage,
   type AgentModelOption,
   type AgentShare,
+  type DefaultAgentSummary,
   type SharedAgent,
 } from "@/lib/api";
 import { EnabledStatus, PageHeader, ResourceCollection, ResourceEmpty } from "@/components/ResourcePage";
@@ -52,7 +54,8 @@ function isOwned(agent: DirectoryAgent): agent is Agent {
   return "default_model_id" in agent;
 }
 
-function modelLabel(id: number, models: AgentModelOption[]): string {
+function modelLabel(id: number | null, models: AgentModelOption[]): string {
+  if (id == null) return "跟随平台默认模型";
   const model = models.find((item) => item.id === id);
   return model?.display_name || `模型 #${id}`;
 }
@@ -84,7 +87,7 @@ function AgentCard({
         {isOwned(agent) ? modelLabel(agent.default_model_id, models) : `由用户 #${agent.owner_id} 共享`}
       </div>
       <div className="agent-card-actions">
-        <Button type="link" icon={<MessageSquareText size={15} />} onClick={onSessions}>会话</Button>
+        <Button type="link" icon={<MessageSquareText size={15} />} onClick={onSessions}>去对话</Button>
         <Button type="text" icon={<ArrowUpRight size={15} />} onClick={onView}>查看详情</Button>
         {onEdit && <Button type="text" icon={<Pencil size={15} />} onClick={onEdit}>编辑</Button>}
       </div>
@@ -166,6 +169,7 @@ export default function Agents() {
   const page = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1;
   const query = searchParams.get("q") ?? "";
   const [revision, setRevision] = useState(0);
+  const [defaultAgent, setDefaultAgent] = useState<DefaultAgentSummary | null>(null);
   const [owned, setOwned] = useState<AgentPage>({ items: [], total: 0, page: 1, page_size: 20 });
   const [shared, setShared] = useState<SharedAgent[]>([]);
   const [models, setModels] = useState<AgentModelOption[]>([]);
@@ -193,7 +197,7 @@ export default function Agents() {
   }
 
   function openSessions(agentId: number) {
-    navigate(`/chat?agent=${agentId}`);
+    navigate(`/chat?mention=${agentId}`);
   }
 
   useEffect(() => {
@@ -222,6 +226,7 @@ export default function Agents() {
   useEffect(() => {
     let active = true;
     listAgentModels().then(rows => { if (active) setModels(rows); }).catch(() => undefined);
+    getDefaultAgent().then(info => { if (active) setDefaultAgent(info); }).catch(() => undefined);
     return () => { active = false; };
   }, [revision]);
 
@@ -301,7 +306,7 @@ export default function Agents() {
     { title: tab === "my" ? "默认模型" : "所有者", key: "owner", responsive: ["md"], width: 160, render: (_, agent) => isOwned(agent) ? modelLabel(agent.default_model_id, models) : `用户 #${agent.owner_id}` },
     { title: "操作", key: "actions", width: 128, render: (_, agent) => (
       <div className="agent-table-actions">
-        <Button type="link" size="small" onClick={() => openSessions(agent.id)}>会话</Button>
+        <Button type="link" size="small" onClick={() => openSessions(agent.id)}>去对话</Button>
         <Button type="link" size="small" onClick={() => void openDetail(agent)}>查看详情</Button>
         {isOwned(agent) && <Button type="link" size="small" onClick={() => openStudio(agent.id)}>编辑</Button>}
       </div>
@@ -310,7 +315,33 @@ export default function Agents() {
 
   return (
     <div className="workspace agent-page">
-      <PageHeader title="Agent" description="配置专属助手，连接模型、技能与工具，开始协作。" actions={<Button type="primary" icon={<Plus size={17} />} onClick={() => openStudio()}>新建 Agent</Button>} />
+      <PageHeader title="Agent" description="管理平台默认主控与专职子智能体，在对话中输入 @ 随时召唤协作。" actions={<Button type="primary" icon={<Plus size={17} />} onClick={() => openStudio()}>新建专职 Agent</Button>} />
+
+      {defaultAgent && (
+        <Card className="agent-default-banner" size="small" aria-label="平台默认主控智能体">
+          <div className="agent-default-banner-row">
+            <div className="agent-default-banner-info">
+              <div className="agent-avatar"><Sparkles size={21} aria-hidden /></div>
+              <div className="agent-default-banner-text">
+                <div className="agent-default-banner-title">
+                  <strong>{defaultAgent.name}</strong>
+                  <span className="agent-default-badge">平台默认主控</span>
+                </div>
+                <p>{defaultAgent.description || "负责所有日常对话与多智能体任务编排。"}</p>
+                <small>默认模型：{modelLabel(defaultAgent.default_model_id, models)}</small>
+              </div>
+            </div>
+            <Space wrap>
+              <Button icon={<MessageSquareText size={15} />} onClick={() => navigate("/chat")}>进入对话</Button>
+              {defaultAgent.can_edit && (
+                <Button type="primary" ghost icon={<Pencil size={15} />} onClick={() => openStudio(defaultAgent.id)}>
+                  配置主控
+                </Button>
+              )}
+            </Space>
+          </div>
+        </Card>
+      )}
 
       <div className="agent-page-surface">
         <Tabs
@@ -361,7 +392,7 @@ export default function Agents() {
         open={Boolean(detail)}
         onClose={closeDetail}
         width="min(100vw, var(--yp-detail-width))"
-        extra={detail ? <Space><Button icon={<MessageSquareText size={16} />} onClick={() => openSessions(detail.agent.id)}>会话</Button>{detail.kind === "my" && isOwned(detail.agent) && !detailLoading && !detailError && <><Button icon={<Pencil size={16} />} onClick={() => openStudio(detail.agent.id)}>编辑</Button><Popconfirm title={`删除 ${detail.agent.name}？`} description="共享授权会撤销，已有会话无法继续使用。" okText="删除" cancelText="取消" onConfirm={() => void removeAgent(detail.agent as Agent)}><Button danger loading={deleting} icon={<Trash2 size={16} />} aria-label="删除 Agent" /></Popconfirm></>}</Space> : undefined}
+        extra={detail ? <Space><Button icon={<MessageSquareText size={16} />} onClick={() => openSessions(detail.agent.id)}>去对话</Button>{detail.kind === "my" && isOwned(detail.agent) && !detailLoading && !detailError && <><Button icon={<Pencil size={16} />} onClick={() => openStudio(detail.agent.id)}>编辑</Button><Popconfirm title={`删除 ${detail.agent.name}？`} description="共享授权会撤销，已有会话无法继续使用。" okText="删除" cancelText="取消" onConfirm={() => void removeAgent(detail.agent as Agent)}><Button danger loading={deleting} icon={<Trash2 size={16} />} aria-label="删除 Agent" /></Popconfirm></>}</Space> : undefined}
       >
         {detailError && <Alert type="error" showIcon message={detailError} className="drawer-alert" />}
         {detailLoading ? <Skeleton active /> : detail && !detailError && (

@@ -65,7 +65,14 @@ def test_general_session_crud_and_unified_routes(tmp_path: Path) -> None:
             assert (await client.get("/api/v1/orchestration/threads", headers=headers)).status_code == 404
             assert (await client.get("/api/v1/agents/1/sessions", headers=headers)).status_code == 404
 
-            # 查询可用 Agent 与通用模型列表
+            # 平台默认主控自动初始化并可查询
+            default_resp = await client.get("/api/v1/agents/default", headers=headers)
+            assert default_resp.status_code == 200
+            default_agent = default_resp.json()["data"]
+            assert default_agent["is_system_default"] is True
+            assert default_agent["enabled"] is True
+
+            # 查询可 @ 指定的专职 Agent 与默认模型列表（不含系统默认主控）
             agents_resp = await client.get("/api/v1/sessions/agents", headers=headers)
             assert agents_resp.status_code == 200
             assert len(agents_resp.json()["data"]) == 1
@@ -75,11 +82,11 @@ def test_general_session_crud_and_unified_routes(tmp_path: Path) -> None:
             assert models_resp.status_code == 200
             assert models_resp.json()["data"][0]["id"] == 1
 
-            # 创建通用对话（不传 agent_id）
+            # 创建统一对话（自动绑定系统默认主控）
             created = await client.post("/api/v1/sessions", json={}, headers=headers)
             assert created.status_code == 201
             session = created.json()["data"]
-            assert session["agent_id"] is None
+            assert session["agent_id"] == default_agent["id"]
             assert session["title"] == "新对话"
 
             # 首条消息自动生成标题
@@ -91,7 +98,7 @@ def test_general_session_crud_and_unified_routes(tmp_path: Path) -> None:
             )
             assert run_resp.status_code == 201
             run = run_resp.json()["data"]
-            assert run["agent_id"] is None
+            assert run["agent_id"] == default_agent["id"]
             assert run["run_kind"] == "main"
             assert BuiltinCapability.SUBAGENT_DELEGATION.value in run["agent_builtin_capabilities"]
 
@@ -347,5 +354,251 @@ def test_roster_uses_single_source_eligibility_and_sandbox_scope(tmp_path: Path)
                 db.add(new_agent)
                 await db.flush()
                 assert BuiltinCapability.SUBAGENT_DELEGATION.value in (new_agent.builtin_capabilities or [])
+
+    asyncio.run(exercise())
+
+
+def test_system_default_agent_permissions_and_invariants(tmp_path: Path) -> None:
+    """验证平台默认主控的自动初始化、管理员独占编辑、禁删禁停与禁共享不变量。"""
+
+    async def exercise() -> None:
+        from app.core.enums.common import UserRole
+        from app.models.auth import Admin
+
+        async with environment(tmp_path) as (sessions, client, headers):
+            # 普通用户可查看摘要，can_edit 为 False，幂等返回同一主控
+            first = await client.get("/api/v1/agents/default", headers=headers)
+            second = await client.get("/api/v1/agents/default", headers=headers)
+            assert first.status_code == 200 and second.status_code == 200
+            default_agent = first.json()["data"]
+            assert default_agent["id"] == second.json()["data"]["id"]
+            assert default_agent["is_system_default"] is True
+            assert default_agent["can_edit"] is False
+            default_id = default_agent["id"]
+
+            # 默认主控不出现在“我的智能体”与“可 @ 专家”列表中
+            owned_ids = [item["id"] for item in (await client.get("/api/v1/agents", headers=headers)).json()["data"]["items"]]
+            assert default_id not in owned_ids
+            session_agent_ids = [item["id"] for item in (await client.get("/api/v1/sessions/agents", headers=headers)).json()["data"]]
+            assert default_id not in session_agent_ids
+
+            # 普通用户不可读取编辑详情或修改主控
+            assert (await client.get(f"/api/v1/agents/{default_id}", headers=headers)).status_code == 403
+            assert (
+                await client.put(
+                    f"/api/v1/agents/{default_id}",
+                    headers=headers,
+                    json={"expected_version": 1, "name": "越权修改"},
+                )
+            ).status_code == 403
+
+            # 提升为管理员后可编辑（支持 default_model_id=None），但禁止停用/删除/移除委派/共享
+            async with sessions.begin() as db:
+                actor = await db.get(Admin, 1)
+                actor.role = UserRole.ADMIN
+
+            admin_summary = (await client.get("/api/v1/agents/default", headers=headers)).json()["data"]
+            assert admin_summary["can_edit"] is True
+
+            detail = await client.get(f"/api/v1/agents/{default_id}", headers=headers)
+            assert detail.status_code == 200
+            assert detail.json()["data"]["is_system_default"] is True
+
+            updated = await client.put(
+                f"/api/v1/agents/{default_id}",
+                headers=headers,
+                json={"expected_version": 1, "name": "企业主控", "default_model_id": None, "system_prompt": "主控规则"},
+            )
+            assert updated.status_code == 200, updated.text
+            assert updated.json()["data"]["name"] == "企业主控"
+            assert updated.json()["data"]["default_model_id"] is None
+
+            # 禁止停用、移除 subagent_delegation、删除、共享
+            assert (
+                await client.put(
+                    f"/api/v1/agents/{default_id}",
+                    headers=headers,
+                    json={"expected_version": 2, "enabled": False},
+                )
+            ).status_code == 400
+            assert (
+                await client.put(
+                    f"/api/v1/agents/{default_id}",
+                    headers=headers,
+                    json={"expected_version": 2, "builtin_capabilities": []},
+                )
+            ).status_code == 400
+            assert (await client.delete(f"/api/v1/agents/{default_id}", headers=headers)).status_code == 400
+            assert (await client.get(f"/api/v1/agents/{default_id}/shares", headers=headers)).status_code == 400
+            assert (await client.post(f"/api/v1/agents/{default_id}/shares", headers=headers, json={"user_id": 2})).status_code == 400
+
+    asyncio.run(exercise())
+
+
+def test_mentioned_agents_validation_persistence_and_history_echo(tmp_path: Path) -> None:
+    """验证 @mention 入口校验、AgentRun.mentioned_agent_ids 持久化与公开历史回显。"""
+
+    async def exercise() -> None:
+        async with environment(tmp_path) as (sessions, client, headers):
+            default_id = (await client.get("/api/v1/agents/default", headers=headers)).json()["data"]["id"]
+            # 创建会话不允许传入 agent_id
+            bad_create = await client.post("/api/v1/sessions", json={"agent_id": 1}, headers=headers)
+            assert bad_create.status_code == 400
+
+            created = await client.post("/api/v1/sessions", json={"title": "定向委派"}, headers=headers)
+            assert created.status_code == 201
+            session_id = created.json()["data"]["id"]
+
+            # 禁止 @ 系统默认主控自身（400）
+            self_mention = await submit_agent_run(
+                client,
+                f"/api/v1/sessions/{session_id}/runs",
+                json={"input_text": "hello", "mentioned_agent_ids": [default_id]},
+                headers=headers,
+            )
+            assert self_mention.status_code == 400
+
+            # 禁止 @ 不存在或无权访问的 Agent（404）
+            unknown_mention = await submit_agent_run(
+                client,
+                f"/api/v1/sessions/{session_id}/runs",
+                json={"input_text": "hello", "mentioned_agent_ids": [99999]},
+                headers=headers,
+            )
+            assert unknown_mention.status_code == 404
+
+            # 创建已停用的专职 Agent -> 409
+            disabled_resp = await client.post(
+                "/api/v1/agents",
+                headers=headers,
+                json={"name": "已停用专家", "system_prompt": "p", "default_model_id": 1, "enabled": False},
+            )
+            assert disabled_resp.status_code == 201
+            disabled_id = disabled_resp.json()["data"]["id"]
+            disabled_mention = await submit_agent_run(
+                client,
+                f"/api/v1/sessions/{session_id}/runs",
+                json={"input_text": "hello", "mentioned_agent_ids": [disabled_id]},
+                headers=headers,
+            )
+            assert disabled_mention.status_code == 409
+
+            # 合法 @mention -> 落库 mentioned_agent_ids，并在 AG-UI 线程历史中回显
+            ok_run = await submit_agent_run(
+                client,
+                f"/api/v1/sessions/{session_id}/runs",
+                json={"input_text": "@Ag-UI 请核对营收", "mentioned_agent_ids": [1, 1]},
+                headers=headers,
+            )
+            assert ok_run.status_code == 201, ok_run.text
+            run_id = ok_run.json()["data"]["id"]
+
+            async with sessions() as db:
+                run_row = await db.get(AgentRun, run_id)
+                assert run_row is not None
+                assert run_row.mentioned_agent_ids == [1]
+
+            history = (await client.get(f"/api/v1/ag-ui/threads/{session_id}", headers=headers)).json()["data"]
+            user_msg = next(msg for msg in history["messages"] if msg["role"] == "user")
+            mentioned = history["messageDetails"][user_msg["id"]]["mentioned_agents"]
+            assert len(mentioned) == 1
+            assert mentioned[0]["id"] == 1
+            assert mentioned[0]["name"]
+
+    asyncio.run(exercise())
+
+
+def test_harness_completion_guard_enforces_mentioned_agent_delegation(tmp_path: Path) -> None:
+    """当用户显式 @ 专职 Agent 但主控首轮未委派时，Harness guard 节点纠偏一次并触发委派。"""
+
+    async def exercise() -> None:
+        checkpoint = tmp_path / "guard-cp.db"
+        async with environment(tmp_path) as (sessions, client, headers):
+            created = await client.post("/api/v1/sessions", json={"title": "护栏纠偏"}, headers=headers)
+            assert created.status_code == 201
+            session_id = created.json()["data"]["id"]
+
+            run_resp = await submit_agent_run(
+                client,
+                f"/api/v1/sessions/{session_id}/runs",
+                json={"input_text": "@专家 请帮我核对数据", "mentioned_agent_ids": [1]},
+                headers=headers,
+            )
+            assert run_resp.status_code == 201
+            parent_run_id = run_resp.json()["data"]["id"]
+
+            # 第 1 次模型响应忘记调用 delegate_to_agent；guard 注入纠偏后第 2 次响应正确发起委派
+            model = ScriptedChatModel(
+                responses=[
+                    AIMessage(content="我自己直接回答一下，不委派了。"),
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": "call-guard-delegate-1",
+                                "name": "delegate_to_agent",
+                                "args": {
+                                    "tasks": [
+                                        {
+                                            "agent_id": 1,
+                                            "task": "核对数据",
+                                            "instruction": "请核对数据并给出结论",
+                                        }
+                                    ]
+                                },
+                            }
+                        ],
+                    ),
+                    AIMessage(content="已委派专职 Agent 并汇总最终结果。"),
+                ]
+            )
+            resolver = make_worker_tool_resolver(sessions)
+            paused = await execute_text_run(
+                sessions,
+                parent_run_id,
+                model,
+                checkpoint,
+                resolve_tools=resolver,
+            )
+            assert paused.state == RunState.INTERRUPTED
+            children = (await client.get(f"/api/v1/runs/{parent_run_id}/children", headers=headers)).json()["data"]
+            assert len(children) == 1
+            assert children[0]["agent_id"] == 1
+
+            # 验证纠偏上限为 1 次：若模型连续两次都不委派，不再无限循环而是正常结束
+            run_resp2 = await submit_agent_run(
+                client,
+                f"/api/v1/sessions/{session_id}/runs",
+                json={"input_text": "@专家 再次测试", "mentioned_agent_ids": [1]},
+                headers=headers,
+            )
+            # 先取消挂起的父运行，再执行第二次测试
+            await client.post(f"/api/v1/runs/{parent_run_id}/cancel", headers=headers)
+            assert run_resp2.status_code == 409 or run_resp2.status_code == 201
+            if run_resp2.status_code == 409:
+                run_resp2 = await submit_agent_run(
+                    client,
+                    f"/api/v1/sessions/{session_id}/runs",
+                    json={"input_text": "@专家 再次测试", "mentioned_agent_ids": [1]},
+                    headers=headers,
+                )
+            assert run_resp2.status_code == 201
+            run2_id = run_resp2.json()["data"]["id"]
+            stubborn_model = ScriptedChatModel(
+                responses=[
+                    AIMessage(content="第一次不委派"),
+                    AIMessage(content="第二次仍不委派"),
+                ]
+            )
+            done = await execute_text_run(
+                sessions,
+                run2_id,
+                stubborn_model,
+                checkpoint,
+                resolve_tools=resolver,
+            )
+            assert done.state == RunState.COMPLETED
+            thread_after = (await client.get(f"/api/v1/ag-ui/threads/{session_id}", headers=headers)).json()["data"]
+            assert thread_after["messages"][-1]["content"] == "第二次仍不委派"
 
     asyncio.run(exercise())

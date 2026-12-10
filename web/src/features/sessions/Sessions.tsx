@@ -11,6 +11,7 @@ import {
   createSessionBranch,
   deleteSession,
   getAgUiThread,
+  getDefaultAgent,
   getRun,
   getRunChildren,
   getSession,
@@ -26,6 +27,7 @@ import {
   type AgUiThread,
   type AskUserAnswer,
   type ChatAgentOption,
+  type DefaultAgentSummary,
   type InterruptActionDecision,
   type InterruptDecision,
   type SessionApprovalScope,
@@ -100,6 +102,7 @@ export default function Sessions() {
   const compact = useMediaMatch("(width < 960px)");
   const inlineInspector = useMediaMatch("(width >= 1280px)");
 
+  const [defaultAgent, setDefaultAgent] = useState<DefaultAgentSummary | null>(null);
   const [agents, setAgents] = useState<ChatAgentOption[]>([]);
   const [generalModels, setGeneralModels] = useState<SessionModelOption[]>([]);
   const [draftModelId, setDraftModelId] = useState<number | undefined>(undefined);
@@ -119,6 +122,7 @@ export default function Sessions() {
   const [error, setError] = useState("");
 
   const [inputValue, setInputValue] = useState("");
+  const [mentionedAgents, setMentionedAgents] = useState<ChatAgentOption[]>([]);
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [selectedSkillIds, setSelectedSkillIds] = useState<number[]>([]);
   const [requireMcpApproval, setRequireMcpApproval] = useState(false);
@@ -145,7 +149,7 @@ export default function Sessions() {
   const activeSessionIdRef = useRef<string | null>(null);
   const historyRef = useRef<HTMLDivElement | null>(null);
   const followingRef = useRef(true);
-  const handledAgentParamRef = useRef<string | null>(null);
+  const handledMentionParamRef = useRef<string | null>(null);
 
   usePageLocation({ title: selected?.title || "对话" });
 
@@ -158,11 +162,23 @@ export default function Sessions() {
     };
   }, [streamStore]);
 
-  // Load chat agents & general model options once
+  // Load platform default lead agent, mentionable specialist agents & default model options once
   useEffect(() => {
     const controller = new AbortController();
+    getDefaultAgent(controller.signal)
+      .then((info) => {
+        if (!controller.signal.aborted) {
+          setDefaultAgent(info);
+          if (info.default_model_id != null) {
+            setDraftModelId((prev) => prev ?? info.default_model_id!);
+          }
+        }
+      })
+      .catch(() => undefined);
     listChatAgents(controller.signal)
-      .then((rows) => setAgents(rows))
+      .then((rows) => {
+        if (!controller.signal.aborted) setAgents(rows);
+      })
       .catch(() => undefined);
     listGeneralModels(controller.signal)
       .then((rows) => {
@@ -176,6 +192,34 @@ export default function Sessions() {
       .catch(() => undefined);
     return () => controller.abort();
   }, []);
+
+  const handleAddMention = useCallback((agent: ChatAgentOption) => {
+    setMentionedAgents((prev) => (prev.some((item) => item.id === agent.id) ? prev : [...prev, agent]));
+  }, []);
+
+  const handleRemoveMention = useCallback((agentId: number) => {
+    setMentionedAgents((prev) => prev.filter((item) => item.id !== agentId));
+  }, []);
+
+  // Handle ?mention=<id> entry point from Agents directory / Agent Studio
+  useEffect(() => {
+    const mentionParam = searchParams.get("mention");
+    if (!mentionParam || !agents.length) return;
+    if (handledMentionParamRef.current === mentionParam) return;
+    const parsedId = Number(mentionParam);
+    if (!Number.isSafeInteger(parsedId) || parsedId <= 0) return;
+    const target = agents.find((item) => item.id === parsedId);
+    if (!target) return;
+    handledMentionParamRef.current = mentionParam;
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.delete("mention");
+    setSearchParams(nextParams, { replace: true });
+    handleAddMention(target);
+    setInputValue((prev) => {
+      const token = `@${target.name} `;
+      return prev.includes(`@${target.name}`) ? prev : `${token}${prev}`;
+    });
+  }, [searchParams, agents, setSearchParams, handleAddMention]);
 
   const refreshList = useCallback(
     async (page = sessionPage, isArchived = archived, query = searchText) => {
@@ -197,44 +241,27 @@ export default function Sessions() {
     void refreshList(sessionPage, archived, searchText);
   }, [refreshList, sessionPage, archived, searchText]);
 
-  const handleCreateSession = useCallback(
-    async (agentId: number | null) => {
-      if (creating) return;
-      setCreating(true);
-      setError("");
-      try {
-        const created = await createSession({
-          agent_id: agentId,
-          title: agentId != null ? undefined : "新对话",
-          ...(agentId == null && draftModelId != null ? { model_id: draftModelId } : {}),
-        });
-        setArchived(false);
-        setSessionPage(1);
-        setRailOpen(false);
-        navigate(`/chat/${encodeURIComponent(created.id)}`, { replace: false });
-        void refreshList(1, false, searchText);
-      } catch (failure) {
-        setError(failure instanceof Error ? failure.message : "创建对话失败");
-      } finally {
-        setCreating(false);
-      }
-    },
-    [creating, draftModelId, navigate, refreshList, searchText],
-  );
-
-  // Handle ?agent=<id> entry point from Agent Studio / Agent Cards
-  useEffect(() => {
-    const agentParam = searchParams.get("agent");
-    if (!agentParam || routeSessionId) return;
-    if (handledAgentParamRef.current === agentParam) return;
-    const parsedId = Number(agentParam);
-    if (!Number.isSafeInteger(parsedId) || parsedId <= 0) return;
-    handledAgentParamRef.current = agentParam;
-    const nextParams = new URLSearchParams(searchParams);
-    nextParams.delete("agent");
-    setSearchParams(nextParams, { replace: true });
-    void handleCreateSession(parsedId);
-  }, [searchParams, routeSessionId, setSearchParams, handleCreateSession]);
+  const handleCreateSession = useCallback(async () => {
+    if (creating) return;
+    setCreating(true);
+    setError("");
+    try {
+      const created = await createSession({
+        title: "新对话",
+        ...(draftModelId != null ? { model_id: draftModelId } : {}),
+      });
+      setArchived(false);
+      setSessionPage(1);
+      setRailOpen(false);
+      setMentionedAgents([]);
+      navigate(`/chat/${encodeURIComponent(created.id)}`, { replace: false });
+      void refreshList(1, false, searchText);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "创建对话失败");
+    } finally {
+      setCreating(false);
+    }
+  }, [creating, draftModelId, navigate, refreshList, searchText]);
 
   const loadSessionContext = useCallback(
     async (sessionId: string, signal?: AbortSignal) => {
@@ -432,6 +459,8 @@ export default function Sessions() {
         });
       }
 
+      const mentionIds = mentionedAgents.map((item) => item.id);
+      const mentionSnapshot = mentionedAgents.map((item) => ({ id: item.id, name: item.name }));
       const userMessageId = makeClientId();
       const protocolRunId = makeClientId();
       const userMessage: Message = { id: userMessageId, role: "user", content: trimmed };
@@ -448,6 +477,7 @@ export default function Sessions() {
           ...(currentSession.model_id != null ? { model_id: currentSession.model_id } : {}),
           ...(artifactIds.length ? { artifact_ids: artifactIds, context_artifact_ids: contextArtifactIds } : {}),
           ...(selectedSkillIds.length ? { skill_ids: selectedSkillIds } : {}),
+          ...(mentionIds.length ? { mentioned_agent_ids: mentionIds } : {}),
           ...(requireMcpApproval ? { require_mcp_approval: true } : {}),
         },
       };
@@ -455,6 +485,7 @@ export default function Sessions() {
       const stream = await openAgUiRun(payload);
       setInputValue("");
       setAttachments([]);
+      setMentionedAgents([]);
       followingRef.current = true;
       setFollowing(true);
       setThread((prev) => ({
@@ -468,6 +499,7 @@ export default function Sessions() {
             id: 0,
             run_id: stream.runId,
             create_time: new Date().toISOString(),
+            mentioned_agents: mentionSnapshot,
             attachments: attachments.map((item) => ({
               artifact_id: item.id,
               filename: item.filename,
@@ -508,6 +540,7 @@ export default function Sessions() {
     draftModelId,
     generalModels,
     attachments,
+    mentionedAgents,
     selectedSkillIds,
     requireMcpApproval,
     navigate,
@@ -680,7 +713,6 @@ export default function Sessions() {
       archived={archived}
       search={searchText}
       activeSessionId={selected?.id}
-      agents={agents}
       creating={creating}
       onSearchChange={(val) => {
         setSearchText(val);
@@ -695,8 +727,7 @@ export default function Sessions() {
         setRailOpen(false);
         navigate(`/chat/${encodeURIComponent(item.id)}`);
       }}
-      onCreateGeneral={() => void handleCreateSession(null)}
-      onCreateWithAgent={(agentId) => void handleCreateSession(agentId)}
+      onCreate={() => void handleCreateSession()}
       onRenameSession={(item) => {
         setRenameTarget(item);
         setRenameValue(item.title);
@@ -717,7 +748,7 @@ export default function Sessions() {
     />
   );
 
-  const selectableAgents = useMemo(() => agents.filter((item) => item.enabled), [agents]);
+  const selectableAgents = useMemo(() => agents.filter((item) => item.enabled && item.selectable), [agents]);
   const visibleModels = selected ? models : generalModels;
   const activeModelId = selected ? (selected.model_id ?? undefined) : draftModelId;
   const modelOptions = useMemo(
@@ -731,7 +762,7 @@ export default function Sessions() {
     [visibleModels],
   );
 
-  const assistantDisplayName = selected?.agent_name || "通用助手";
+  const leadAgentName = defaultAgent?.name || selected?.agent_name || "Y-Point 主控助手";
   const showInlineInspector = Boolean(selected && inspectorOpen && inlineInspector);
 
   return (
@@ -755,15 +786,7 @@ export default function Sessions() {
                 />
               )}
               <strong title={selected?.title || "新对话"}>{selected?.title || "新对话"}</strong>
-              {selected ? (
-                selected.agent_id != null ? (
-                  <Tag icon={<Bot size={12} />}>{selected.agent_name || `Agent #${selected.agent_id}`}</Tag>
-                ) : (
-                  <Tag icon={<Sparkles size={12} />}>通用对话 · 多 Agent 协作</Tag>
-                )
-              ) : (
-                <Tag icon={<Sparkles size={12} />}>通用对话</Tag>
-              )}
+              <Tag icon={<Sparkles size={12} />}>{leadAgentName}</Tag>
               {selected?.archived && <Tag color="default">已归档</Tag>}
             </div>
 
@@ -810,10 +833,8 @@ export default function Sessions() {
             <SessionMetrics sessionId={selected.id} refreshKey={metricsTick} active={Boolean(activeRun)} />
           )}
 
-          {selected && selected.agent_id != null && (
-            <div className="sessions-policy-bar">
-              <SessionApprovalPolicy sessionId={selected.id} revision={`${selected.version}:${metricsTick}`} />
-            </div>
+          {selected && (
+            <SessionApprovalPolicy sessionId={selected.id} revision={`${selected.version}:${metricsTick}`} />
           )}
 
           {error && (
@@ -842,18 +863,26 @@ export default function Sessions() {
               <div className="sessions-empty-stage">
                 <Empty
                   image={Empty.PRESENTED_IMAGE_SIMPLE}
-                  description="直接输入问题即可开启通用对话（自动按需委派专职 Agent 或临时子代理），或选择一位专职 Agent 开始对话"
+                  description={
+                    defaultAgent?.welcome_message
+                    || "直接输入问题即可与默认主控助手对话，键入 @ 可指定一位或多位专职智能体协作执行"
+                  }
                 />
                 {selectableAgents.length > 0 && (
-                  <div className="sessions-empty-agents">
+                  <div className="sessions-empty-agents" aria-label="快捷 @ 专职智能体">
                     {selectableAgents.slice(0, 6).map((agent) => (
                       <Button
                         key={agent.id}
+                        size="small"
                         icon={<Bot size={14} />}
-                        disabled={!agent.selectable || creating}
-                        onClick={() => void handleCreateSession(agent.id)}
+                        onClick={() => {
+                          handleAddMention(agent);
+                          setInputValue((prev) =>
+                            prev.includes(`@${agent.name}`) ? prev : `@${agent.name} ${prev}`,
+                          );
+                        }}
                       >
-                        {agent.name}
+                        @{agent.name}
                       </Button>
                     ))}
                   </div>
@@ -863,7 +892,7 @@ export default function Sessions() {
               <div className="sessions-empty-stage">
                 <Empty
                   image={Empty.PRESENTED_IMAGE_SIMPLE}
-                  description="暂无消息，在下方输入框发送第一条消息开始对话"
+                  description="暂无消息，在下方直接提问，或输入 @ 指定专职智能体执行"
                 />
               </div>
             ) : (
@@ -878,6 +907,7 @@ export default function Sessions() {
                   const displayBody = text || detail?.partial_content || "";
 
                   if (!isAssistant) {
+                    const userMentions = detail?.mentioned_agents ?? [];
                     return (
                       <article
                         key={msg.id}
@@ -889,6 +919,15 @@ export default function Sessions() {
                             {timeLabel && <time dateTime={detail?.create_time}>{timeLabel}</time>}
                             <strong>我</strong>
                           </div>
+                          {userMentions.length > 0 && (
+                            <div className="session-message-mentions" aria-label="本轮 @ 指定的智能体">
+                              {userMentions.map((item) => (
+                                <Tag key={item.id} color="blue" icon={<Bot size={11} />}>
+                                  @{item.name}
+                                </Tag>
+                              ))}
+                            </div>
+                          )}
                           {text && <div className="session-message-content">{text}</div>}
                           {detail?.attachments && detail.attachments.length > 0 && (
                             <MessageFiles files={detail.attachments} />
@@ -909,11 +948,11 @@ export default function Sessions() {
                       className="session-message session-message-assistant"
                     >
                       <div className="session-message-avatar" aria-hidden="true">
-                        {selected.agent_id != null ? <Bot size={16} /> : <Sparkles size={16} />}
+                        <Sparkles size={16} />
                       </div>
                       <div className="session-message-main">
                         <div className="session-message-meta">
-                          <strong>{assistantDisplayName}</strong>
+                          <strong>{leadAgentName}</strong>
                           {detail?.model_name && (
                             <span className="session-message-model" title={detail.model_name}>
                               {detail.model_name}
@@ -977,11 +1016,11 @@ export default function Sessions() {
                 {activeRun && (
                   <article className="session-message session-message-assistant is-streaming">
                     <div className="session-message-avatar" aria-hidden="true">
-                      {selected?.agent_id != null ? <Bot size={16} /> : <Sparkles size={16} />}
+                      <Sparkles size={16} />
                     </div>
                     <div className="session-message-main">
                       <div className="session-message-meta">
-                        <strong>{assistantDisplayName}</strong>
+                        <strong>{leadAgentName}</strong>
                         <Tag color="processing">{runStateLabel(activeRun.state, activeRun.interrupt_kind)}</Tag>
                       </div>
                       <RunActivity state={streamSnapshot.process} active defaultExpanded />
@@ -1048,17 +1087,18 @@ export default function Sessions() {
             cancelling={cancelling}
             uploading={uploading}
             attachments={attachments}
+            agents={agents}
+            mentionedAgents={mentionedAgents}
             selectedSkillIds={selectedSkillIds}
             requireMcpApproval={requireMcpApproval}
-            showMcpApprovalOption={selected?.agent_id != null}
             placeholder={
               selected?.archived
                 ? "当前对话已归档，请取消归档后再发送消息"
-                : selected
-                  ? "输入消息，Enter 发送，Shift + Enter 换行…"
-                  : "直接输入消息开启新对话（支持多 Agent 自动协作）…"
+                : "输入消息，键入 @ 可指定专职智能体协作，Enter 发送…"
             }
             onChange={setInputValue}
+            onAddMention={handleAddMention}
+            onRemoveMention={handleRemoveMention}
             onSend={() => void handleSend()}
             onCancel={() => void handleCancel()}
             onUploadFile={(file) => void handleUploadFile(file)}

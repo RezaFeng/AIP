@@ -9,7 +9,8 @@ import type { RuntimeLimits } from "@/lib/runtime-limits";
 import type { useStudioDirectories } from "./useStudioDirectories";
 import { studioSections, type StudioSection } from "./studio-draft";
 
-export function modelLabel(id: number, models: AgentModelOption[]) {
+export function modelLabel(id: number | null | undefined, models: AgentModelOption[]) {
+  if (id == null) return "跟随平台默认模型";
   return models.find(model => model.id === id)?.display_name || `模型 #${id}`;
 }
 
@@ -74,16 +75,20 @@ export default function StudioFields({ agent, draft, limits, section, form, dire
         </Form.Item>
         <Form.Item name="description" label="描述"><Input.TextArea rows={3} maxLength={1024} showCount /></Form.Item>
         <Form.Item name="welcome_message" label="欢迎语"><Input.TextArea rows={3} maxLength={2048} /></Form.Item>
-        <Form.Item name="enabled" label="启用" valuePropName="checked"><Switch /></Form.Item>
+        <Form.Item name="enabled" label="启用" valuePropName="checked"
+          extra={agent?.is_system_default ? "系统默认主控智能体始终保持启用状态。" : undefined}>
+          <Switch disabled={Boolean(agent?.is_system_default)} />
+        </Form.Item>
     </StudioSectionPanel>
     <StudioSectionPanel name="model" current={section}>
       <DirectoryAlert query={models} label="模型目录" />
       {!models.loading && !models.error && !models.data.some(model => model.selectable !== false) &&
         <Alert type="info" showIcon message="暂无已验证文本能力的可选模型" />}
       <Form.Item name="default_model_id" label="默认模型"
-        extra="默认模型用于新建会话。已有会话可在对话页切换模型。" rules={[{ required: true, message: "请选择模型" }]}>
-        <ModelSelector loading={models.loading} options={modelOptions} missingLabel={models.loading || models.error ? "状态待核对" : "当前不可用"}
-          placeholder="选择已验证文本能力的模型" />
+        extra={agent?.is_system_default ? "留空时自动跟随平台默认可用文本模型；用户也可在对话页随时切换模型。" : "默认模型用于该专职智能体作为子代理执行时使用的模型。"}
+        rules={agent?.is_system_default ? [] : [{ required: true, message: "请选择模型" }]}>
+        <ModelSelector allowClear={Boolean(agent?.is_system_default)} loading={models.loading} options={modelOptions} missingLabel={models.loading || models.error ? "状态待核对" : "当前不可用"}
+          placeholder={agent?.is_system_default ? "留空自动跟随平台默认模型" : "选择已验证文本能力的模型"} />
       </Form.Item>
       {selectedModel?.context_window != null && <p className="studio-field-note">
         上下文窗口 {selectedModel.context_window.toLocaleString()} Token
@@ -115,7 +120,16 @@ export default function StudioFields({ agent, draft, limits, section, form, dire
         <Form.Item
           name="builtin_capabilities"
           label="平台内置能力"
-          extra="代码执行开放共享沙箱运行能力；子代理委派允许在对话中并行调度其他已建专职 Agent 或临时子代理。"
+          extra={agent?.is_system_default
+            ? "系统默认主控必须保留子代理委派能力，用于调度专职智能体与临时子代理。"
+            : "代码执行开放共享沙箱运行能力；子代理委派允许在对话中并行调度其他已建专职 Agent 或临时子代理。"}
+          rules={agent?.is_system_default ? [{
+            validator: async (_, value?: string[]) => {
+              if (!Array.isArray(value) || !value.includes("subagent_delegation")) {
+                throw new Error("系统默认主控必须保留子代理委派能力");
+              }
+            },
+          }] : undefined}
         >
           <Select
             mode="multiple"

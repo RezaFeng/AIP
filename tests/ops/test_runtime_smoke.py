@@ -256,7 +256,7 @@ while True:
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(0.2)
-        with urlopen(f"{base_url}/agents/1/sessions", context=context, timeout=5) as response:
+        with urlopen(f"{base_url}/chat", context=context, timeout=5) as response:
             assert response.status == 200
             assert b'<div id="root">' in response.read()
         request = UrlRequest(

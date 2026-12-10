@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Annotated, Any, NotRequired, Protocol, TypedDict
 
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, ToolMessage
+from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
@@ -64,6 +64,7 @@ class HarnessState(TypedDict):
     summary: str
     task_list: NotRequired[dict[str, Any] | None]
     steps_since_task_update: NotRequired[int]
+    completion_guard_retries: NotRequired[int]
 
 
 @dataclass(frozen=True)
@@ -252,8 +253,10 @@ def build_readonly_checkpoint_graph(checkpointer: Any) -> Any:
     graph.add_node("model", noop_node)
     graph.add_node("control", noop_node)
     graph.add_node("action", noop_node)
+    graph.add_node("guard", noop_node)
     graph.add_edge(START, "model")
-    graph.add_conditional_edges("model", noop_route, {"control": "control", "action": "action", END: END})
+    graph.add_conditional_edges("model", noop_route, {"control": "control", "action": "action", "guard": "guard", END: END})
+    graph.add_conditional_edges("guard", noop_route, {"model": "model", END: END})
     graph.add_edge("control", "model")
     graph.add_edge("action", "model")
     return graph.compile(checkpointer=checkpointer)
@@ -683,6 +686,7 @@ class HarnessRuntimeAdapter:
         allowed_names: frozenset[str],
         summarizer: Callable[[list[BaseMessage]], Awaitable[str]] | None = None,
         budget_observer: Callable[[dict], Awaitable[None]] | None = None,
+        completion_guard: Callable[[], Awaitable[str | None]] | None = None,
     ) -> None:
         run_config = config
         self.config = run_config.graph_config()
@@ -732,10 +736,35 @@ class HarnessRuntimeAdapter:
                 return END
             last = messages[-1]
             if not isinstance(last, AIMessage) or not last.tool_calls:
+                if completion_guard is not None and int(state.get("completion_guard_retries") or 0) < 1:
+                    return "guard"
                 return END
             if any(tool_scheduler.is_control_tool(call["name"]) for call in last.tool_calls):
                 return "control"
             return "action"
+
+        async def guard_node(state: HarnessState) -> dict[str, Any]:
+            retries = int(state.get("completion_guard_retries") or 0) + 1
+            if completion_guard is None:
+                return {"completion_guard_retries": retries}
+            correction = await completion_guard()
+            if correction and correction.strip():
+                return {
+                    "messages": [
+                        HumanMessage(
+                            content=correction.strip(),
+                            additional_kwargs={"is_system_guard": True},
+                        )
+                    ],
+                    "completion_guard_retries": retries,
+                }
+            return {"completion_guard_retries": retries}
+
+        def route_after_guard(state: HarnessState) -> str:
+            messages = state.get("messages", [])
+            if messages and isinstance(messages[-1], HumanMessage) and messages[-1].additional_kwargs.get("is_system_guard"):
+                return "model"
+            return END
 
         def route_after_control(state: HarnessState) -> str:
             ai_msg = latest_tool_calling_message(state.get("messages", []))
@@ -749,8 +778,10 @@ class HarnessRuntimeAdapter:
         graph.add_node("model", model_node)
         graph.add_node("control", tool_scheduler.execute_control_calls)
         graph.add_node("action", tool_scheduler.execute_action_calls)
+        graph.add_node("guard", guard_node)
         graph.add_edge(START, "model")
-        graph.add_conditional_edges("model", route_after_model, {"control": "control", "action": "action", END: END})
+        graph.add_conditional_edges("model", route_after_model, {"control": "control", "action": "action", "guard": "guard", END: END})
+        graph.add_conditional_edges("guard", route_after_guard, {"model": "model", END: END})
         graph.add_conditional_edges("control", route_after_control, {"action": "action", "model": "model"})
         graph.add_edge("action", "model")
         self.agent = graph.compile(checkpointer=checkpointer)

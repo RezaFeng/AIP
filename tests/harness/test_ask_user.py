@@ -153,7 +153,7 @@ def test_ask_user_interrupt_ag_ui_resume_single_tool_event_and_no_slot(tmp_path:
 
     async def exercise() -> None:
         async with environment(tmp_path) as (sessions, client, headers):
-            sess_resp = await client.post("/api/v1/sessions", headers=headers, json={"agent_id": 1, "title": "提问测试"})
+            sess_resp = await client.post("/api/v1/sessions", headers=headers, json={"title": "提问测试"})
             assert sess_resp.status_code == 201, sess_resp.text
             session_id = sess_resp.json()["data"]["id"]
             ag_ui_url = "/api/v1/ag-ui"
@@ -310,7 +310,7 @@ def test_parallel_or_duplicate_ask_user_intercepted_and_self_corrects(tmp_path: 
         async with environment(tmp_path) as (sessions, client, headers):
             async with sessions.begin() as db:
                 (await db.get(ModelCatalog, 1)).context_window = 128000
-            sess_resp = await client.post("/api/v1/sessions", headers=headers, json={"agent_id": 1, "title": "并发拦截测试"})
+            sess_resp = await client.post("/api/v1/sessions", headers=headers, json={"title": "并发拦截测试"})
             assert sess_resp.status_code == 201
             session_id = sess_resp.json()["data"]["id"]
             submit = await client.post(
@@ -426,7 +426,7 @@ def test_ask_user_stop_and_workspace_interrupt_endpoint(tmp_path: Path, monkeypa
 
     async def exercise() -> None:
         async with environment(tmp_path) as (sessions, client, headers):
-            stop_sess_resp = await client.post("/api/v1/sessions", headers=headers, json={"agent_id": 1, "title": "取消测试"})
+            stop_sess_resp = await client.post("/api/v1/sessions", headers=headers, json={"title": "取消测试"})
             assert stop_sess_resp.status_code == 201, stop_sess_resp.text
             stop_session_id = stop_sess_resp.json()["data"]["id"]
             ag_ui_url = "/api/v1/ag-ui"
@@ -490,7 +490,7 @@ def test_ask_user_stop_and_workspace_interrupt_endpoint(tmp_path: Path, monkeypa
                 assert cancelled_run.state == RunState.CANCELLED
                 assert cancelled_run.failure_code == "interrupt_cancelled"
 
-            ws_sess = await client.post("/api/v1/sessions", headers=headers, json={"agent_id": 1, "title": "统一中断测试"})
+            ws_sess = await client.post("/api/v1/sessions", headers=headers, json={"title": "统一中断测试"})
             assert ws_sess.status_code == 201, ws_sess.text
             ws_session_id = ws_sess.json()["data"]["id"]
             ws_submit = await client.post(

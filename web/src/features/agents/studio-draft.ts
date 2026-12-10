@@ -60,6 +60,7 @@ export function normalizeDraft(draft: AgentDraft): AgentDraft {
     name: draft.name.trim(),
     description: draft.description || null,
     welcome_message: draft.welcome_message || null,
+    default_model_id: draft.default_model_id ?? null,
     builtin_capabilities: [...new Set(draft.builtin_capabilities ?? [])],
     max_output_tokens: draft.max_output_tokens ?? null,
     model_timeout_seconds: draft.model_timeout_seconds ?? null,

@@ -39,8 +39,12 @@ export default function SessionApprovalPolicy({ sessionId, revision }: { session
     }
   }
 
-  return <details className="session-approval-policy">
-    <summary>本对话 MCP 放行：{policy ? policy.tools.length ? `${policy.tools.length} 个已确认工具` : "未设置" : "加载中"}</summary>
+  if (!error && (!policy || (!policy.tools.length && !policy.force_approval))) {
+    return null;
+  }
+
+  return <div className="sessions-policy-bar"><details className="session-approval-policy">
+    <summary>本对话 MCP 放行：{policy ? policy.tools.length ? `${policy.tools.length} 个已确认工具` : "部署已强制审批" : "加载失败"}</summary>
     <Space direction="vertical" style={{ width: "100%", paddingBlock: 8 }}>
       {busy && <Spin size="small" aria-label="加载会话放行策略" />}
       {error && <Alert type="error" showIcon message={error} />}
@@ -57,5 +61,5 @@ export default function SessionApprovalPolicy({ sessionId, revision }: { session
         </Popconfirm>}
       </Space>
     </Space>
-  </details>;
+  </details></div>;
 }

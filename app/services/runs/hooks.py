@@ -29,6 +29,10 @@ class RunAccessGuard(Protocol):
     async def __call__(self, db: AsyncSession, run: AgentRun, actor_id: int) -> bool: ...
 
 
+class RunCompletionGuard(Protocol):
+    async def __call__(self, db: AsyncSession, run: AgentRun) -> str | None: ...
+
+
 class RunContextUnavailableError(Exception):
     """运行上下文准备或访问校验失败的受控异常。"""
 
@@ -84,6 +88,7 @@ _RUN_STATE_LISTENERS: dict[str, RunStateListener] = {}
 _RUN_DISPATCH_FILTERS: dict[str, RunDispatchFilter] = {}
 _INTERRUPT_PERSISTED_LISTENERS: dict[str, InterruptPersistedListener] = {}
 _RUN_ACCESS_GUARDS: dict[str, RunAccessGuard] = {}
+_RUN_COMPLETION_GUARDS: dict[str, RunCompletionGuard] = {}
 _RUN_CONTEXT_PROVIDERS: dict[str, RunContextProvider] = {}
 _CHECKPOINT_POINTER_STORES: dict[str, CheckpointPointerStore] = {}
 
@@ -138,6 +143,18 @@ def register_run_access_guard(name: str, guard: RunAccessGuard) -> None:
 
 def iter_run_access_guards() -> tuple[RunAccessGuard, ...]:
     return tuple(_RUN_ACCESS_GUARDS.values())
+
+
+def register_run_completion_guard(name: str, guard: RunCompletionGuard) -> None:
+    _RUN_COMPLETION_GUARDS[name] = guard
+
+
+def unregister_run_completion_guard(name: str) -> None:
+    _RUN_COMPLETION_GUARDS.pop(name, None)
+
+
+def iter_run_completion_guards() -> tuple[RunCompletionGuard, ...]:
+    return tuple(_RUN_COMPLETION_GUARDS.values())
 
 
 def register_run_context_provider(name: str, provider: RunContextProvider) -> None:

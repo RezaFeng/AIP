@@ -163,6 +163,20 @@ def test_remove_16_limit_search_and_temp_mount_apis(tmp_path: Path, monkeypatch:
                 agent_id = created.json()["data"]["id"]
                 assert len(created.json()["data"]["skill_ids"]) == 18
 
+                # 提升为管理员并在平台默认主控上绑定 18 个 Skill，用于验证会话临时挂载叠加
+                from app.core.enums.common import UserRole
+
+                async with sessions.begin() as db:
+                    owner_row = await db.get(Admin, 1)
+                    owner_row.role = UserRole.ADMIN
+                default_id = (await client.get("/api/v1/agents/default", headers=headers)).json()["data"]["id"]
+                bind_default = await client.put(
+                    f"/api/v1/agents/{default_id}",
+                    headers=headers,
+                    json={"expected_version": 1, "default_model_id": model_id, "skill_ids": skill_ids[:18]},
+                )
+                assert bind_default.status_code == 200, bind_default.text
+
                 # 多词空格分词检索
                 filtered = await client.get("/api/v1/skills", params={"q": "财务 凭证", "limit": 2}, headers=headers)
                 assert filtered.status_code == 200
@@ -170,7 +184,7 @@ def test_remove_16_limit_search_and_temp_mount_apis(tmp_path: Path, monkeypatch:
                 assert len(filtered_items) == 2
                 assert all("finance-audit" in item["name"] for item in filtered_items)
 
-                session_resp_1 = await client.post("/api/v1/sessions", headers=headers, json={"agent_id": agent_id, "title": "temp mount 1"})
+                session_resp_1 = await client.post("/api/v1/sessions", headers=headers, json={"title": "temp mount 1"})
                 assert session_resp_1.status_code == 201
                 session_id_1 = session_resp_1.json()["data"]["id"]
 
@@ -191,7 +205,7 @@ def test_remove_16_limit_search_and_temp_mount_apis(tmp_path: Path, monkeypatch:
                     assert ag_ui_resp_1.status_code == 200
                     run_id_1 = ag_ui_resp_1.headers["X-Y-Point-Run-ID"]
 
-                session_resp_2 = await client.post("/api/v1/sessions", headers=headers, json={"agent_id": agent_id, "title": "temp mount 2"})
+                session_resp_2 = await client.post("/api/v1/sessions", headers=headers, json={"title": "temp mount 2"})
                 assert session_resp_2.status_code == 201
                 session_id_2 = session_resp_2.json()["data"]["id"]
 

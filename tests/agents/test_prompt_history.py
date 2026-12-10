@@ -8,6 +8,8 @@ from hashlib import sha256
 from langchain_core.messages import AIMessage
 from urllib.parse import urlsplit
 from app.api.v1 import prompt_history
+from app.core.enums.common import UserRole
+from app.models.auth import Admin
 from app.models.provider import ProviderConnection
 from tests.support.ag_ui import environment, submit_agent_run
 
@@ -40,15 +42,28 @@ def test_saved_versions_and_private_comparison(tmp_path, monkeypatch, use_http):
                     provider.kind = "openai_compatible"
             else:
                 monkeypatch.setattr(prompt_history, "build_chat_model", lambda *args, **kwargs: Model())
+            async with sessions.begin() as db:
+                actor = await db.get(Admin, 1)
+                actor.role = UserRole.ADMIN
+            default_agent = (await client.get("/api/v1/agents/default", headers=headers)).json()["data"]
+            default_id = default_agent["id"]
             created = await client.post("/api/v1/agents", headers=headers, json=dict(name="指令测试", system_prompt="测试指令一", default_model_id=1))
             assert created.status_code == 201, created.text
             agent = created.json()["data"]
             root = f"/api/v1/agents/{agent['id']}"
             private = root + "/prompts"
             assert agent["prompt_version"] == 1
-            session = (await client.post("/api/v1/sessions", headers=headers, json=dict(agent_id=agent["id"], title="指令快照"))).json()["data"]["id"]
+            # 通过系统默认主控验证运行时 prompt_version 快照
+            updated_default = await client.put(
+                f"/api/v1/agents/{default_id}",
+                headers=headers,
+                json=dict(expected_version=1, system_prompt="主控指令一"),
+            )
+            assert updated_default.status_code == 200, updated_default.text
+            assert updated_default.json()["data"]["prompt_version"] == 2
+            session = (await client.post("/api/v1/sessions", headers=headers, json=dict(title="指令快照"))).json()["data"]["id"]
             run = (await submit_agent_run(client, f"/api/v1/sessions/{session}/runs", headers=headers, json=dict(input_text="测试"))).json()["data"]
-            assert run["prompt_version"] == 1
+            assert run["prompt_version"] == 2
             for config_version, fields, expected in [
                 (1, dict(name="改名"), 1),
                 (2, dict(system_prompt="测试指令二"), 2),
@@ -57,8 +72,8 @@ def test_saved_versions_and_private_comparison(tmp_path, monkeypatch, use_http):
                 response = await client.put(root, headers=headers, json=dict(expected_version=config_version, **fields))
                 assert response.status_code == 200 and response.json()["data"]["prompt_version"] == expected
             assert (await client.put(root, headers=headers, json=dict(expected_version=1, system_prompt="过期"))).status_code == 409
-            snapshot = (await client.get(f"{private}/runs/{run['id']}", headers=headers)).json()["data"]
-            assert snapshot == dict(version=1, content="测试指令一")
+            snapshot = (await client.get(f"/api/v1/agents/{default_id}/prompts/runs/{run['id']}", headers=headers)).json()["data"]
+            assert snapshot == dict(version=2, content="主控指令一")
             version = (await client.get(private + "/versions/2?base=1", headers=headers)).json()["data"]
             assert version["digest"] == sha256("测试指令二".encode()).hexdigest() and "-测试指令一\n+测试指令二" in version["diff"]
             post = private + "/evaluations"

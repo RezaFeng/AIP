@@ -302,23 +302,31 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                         }
 
                     alice, bob = await login("session-alice"), await login("session-bob")
-                    created = await client.post(
-                        "/api/v1/agents",
+                    from app.core.enums.common import UserRole
+
+                    async with sessions.begin() as db:
+                        alice_user = await db.get(Admin, 1)
+                        alice_user.role = UserRole.ADMIN
+                    default_agent = (await client.get("/api/v1/agents/default", headers=alice)).json()["data"]
+                    agent_id = default_agent["id"]
+                    init_default = await client.put(
+                        f"/api/v1/agents/{agent_id}",
                         headers=alice,
                         json={
+                            "expected_version": 1,
                             "name": "需求助手",
                             "default_model_id": 1,
                             "system_prompt": "只回答需求问题",
+                            "temperature": "1.00",
+                            "max_output_tokens": 4096,
                         },
                     )
-                    assert created.status_code == 201, created.text
-                    agent_id = created.json()["data"]["id"]
+                    assert init_default.status_code == 200, init_default.text
                     base = "/api/v1/sessions"
                     first = await client.post(
                         base,
                         headers=alice,
                         json={
-                            "agent_id": agent_id,
                             "title": "第一会话",
                         },
                     )
@@ -326,7 +334,6 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                         base,
                         headers=alice,
                         json={
-                            "agent_id": agent_id,
                             "title": "第二会话",
                         },
                     )
@@ -335,7 +342,7 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                     second_id = second.json()["data"]["id"]
                     first_thread = first.json()["data"]["thread_id"]
                     assert first_thread != second.json()["data"]["thread_id"]
-                    assert (await client.get(f"{base}?agent_id={agent_id}", headers=bob)).status_code == 404
+                    assert (await client.get(f"{base}/{first_id}", headers=bob)).status_code == 404
                     for method, path, data in (
                         ("GET", f"{base}/{first_id}", None),
                         (
@@ -429,7 +436,6 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                         base,
                         headers=alice,
                         json={
-                            "agent_id": agent_id,
                             "title": "办公文件会话",
                         },
                     )
@@ -616,7 +622,7 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                     )
                     assert first_run.status_code == 201, first_run.text
                     first_run_id = first_run.json()["data"]["id"]
-                    assert first_run.json()["data"]["agent_config_version"] == 1
+                    assert first_run.json()["data"]["agent_config_version"] == 2
                     assert first_run.json()["data"]["thread_id"] == first_thread
                     repeated = await submit_agent_run(
                         client,
@@ -790,7 +796,7 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                         f"/api/v1/agents/{agent_id}",
                         headers=alice,
                         json={
-                            "expected_version": 1,
+                            "expected_version": 2,
                             "system_prompt": "使用新版指令",
                             "thinking_mode": "disabled",
                             "temperature": "0.25",
@@ -824,7 +830,7 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                         },
                     )
                     assert next_run.status_code == 201, next_run.text
-                    assert next_run.json()["data"]["agent_config_version"] == 2
+                    assert next_run.json()["data"]["agent_config_version"] == 3
                     assert next_run.json()["data"]["agent_thinking_mode"] == "disabled"
                     assert next_run.json()["data"]["thread_id"] == first_thread
                     assert next_run.json()["data"]["model_timeout_seconds"] == 60
@@ -928,7 +934,7 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                         f"/api/v1/agents/{agent_id}",
                         headers=alice,
                         json={
-                            "expected_version": 2,
+                            "expected_version": 3,
                             "max_total_tokens": 10000,
                         },
                     )
@@ -944,13 +950,13 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                     )
                     assert budget_run.status_code == 201, budget_run.text
                     budget_id = budget_run.json()["data"]["id"]
-                    assert budget_run.json()["data"]["agent_config_version"] == 3
+                    assert budget_run.json()["data"]["agent_config_version"] == 4
                     assert budget_run.json()["data"]["max_total_tokens"] == 10000
                     cleared = await client.put(
                         f"/api/v1/agents/{agent_id}",
                         headers=alice,
                         json={
-                            "expected_version": 3,
+                            "expected_version": 4,
                             "max_total_tokens": None,
                         },
                     )
@@ -1006,7 +1012,7 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                         f"/api/v1/agents/{agent_id}",
                         headers=alice,
                         json={
-                            "expected_version": 4,
+                            "expected_version": 5,
                             "default_model_id": 2,
                         },
                     )
@@ -1026,7 +1032,6 @@ def test_session_run_and_history(tmp_path: Path, monkeypatch) -> None:
                         base,
                         headers=alice,
                         json={
-                            "agent_id": agent_id,
                             "title": "切换模型后",
                         },
                     )

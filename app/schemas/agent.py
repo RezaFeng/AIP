@@ -167,7 +167,11 @@ class AgentOut(BaseModel):
     system_prompt: str = Field(description="系统指令", examples=["请使用简洁语言回答"])
     prompt_version: int = Field(default=1, description="当前系统指令版本", examples=[1])
     welcome_message: str | None = Field(description="欢迎语", examples=["你好，请描述需求"])
-    default_model_id: int = Field(description="默认模型 ID", examples=[1])
+    default_model_id: int | None = Field(
+        default=None,
+        description="默认模型 ID；系统默认主控留空时自动跟随平台默认可用模型",
+        examples=[1, None],
+    )
     temperature: Decimal = Field(description="生成温度", examples=["0.70"])
     max_output_tokens: int | None = Field(description="单次最大输出 Token 数；null 表示由供应商决定", examples=[4096, None])
     thinking_mode: ModelThinkingMode = Field(description="模型思考模式", examples=["auto"])
@@ -177,6 +181,7 @@ class AgentOut(BaseModel):
     max_tool_calls: int | None = Field(description="每轮工具调用次数上限", examples=[5])
     max_total_tokens: int | None = Field(description="每轮上游报告的总 Token 上限", examples=[10000])
     enabled: bool = Field(description="是否启用", examples=[True])
+    is_system_default: bool = Field(default=False, description="是否为平台默认主控智能体", examples=[False])
     builtin_capabilities: list[BuiltinCapability] = Field(default_factory=list, description="Agent 启用的平台内置能力列表", examples=[["code_execution"]])
     version: int = Field(description="配置版本号", examples=[1])
     skill_ids: list[int] = Field(default_factory=list, description="关联的 Skill ID", examples=[[1, 2]])
@@ -216,3 +221,14 @@ class SharedAgentOut(BaseModel):
     icon: str | None = Field(description="图标标识", examples=["bot"])
     welcome_message: str | None = Field(description="欢迎语", examples=["你好，请描述需求"])
     enabled: bool = Field(description="是否启用", examples=[True])
+
+
+class DefaultAgentSummaryOut(BaseModel):
+    id: int = Field(description="系统默认主控智能体 ID", examples=[1])
+    name: str = Field(description="默认主控展示名称", examples=["Y-Point 主控助手"])
+    description: str | None = Field(description="默认主控简介", examples=["平台默认主控智能体，负责日常对话与多智能体任务编排。"])
+    welcome_message: str | None = Field(description="欢迎语", examples=["你好！输入问题即可开始对话，或 @ 指定专职智能体协作。"])
+    default_model_id: int | None = Field(default=None, description="默认模型 ID；留空表示跟随平台默认模型", examples=[1, None])
+    is_system_default: bool = Field(default=True, description="系统默认主控标记", examples=[True])
+    enabled: bool = Field(default=True, description="是否启用", examples=[True])
+    can_edit: bool = Field(default=False, description="当前用户是否具有编辑权限（仅管理员）", examples=[True])

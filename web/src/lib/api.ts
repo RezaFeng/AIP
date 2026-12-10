@@ -27,7 +27,7 @@ export type Agent = {
   system_prompt: string;
   prompt_version?: number;
   welcome_message: string | null;
-  default_model_id: number;
+  default_model_id: number | null;
   temperature: string;
   max_output_tokens: number | null;
   thinking_mode: ModelThinkingMode;
@@ -37,6 +37,7 @@ export type Agent = {
   max_tool_calls: number | null;
   max_total_tokens: number | null;
   enabled: boolean;
+  is_system_default?: boolean;
   version: number;
   builtin_capabilities?: BuiltinCapability[];
   skill_ids: number[];
@@ -44,6 +45,22 @@ export type Agent = {
   mcp_connections?: AgentMcpConnection[];
   create_time?: string;
   update_time: string;
+};
+
+export type DefaultAgentSummary = {
+  id: number;
+  name: string;
+  description: string | null;
+  welcome_message: string | null;
+  default_model_id: number | null;
+  is_system_default: boolean;
+  enabled: boolean;
+  can_edit: boolean;
+};
+
+export type MentionedAgent = {
+  id: number;
+  name: string;
 };
 
 export type SharedAgent = Pick<Agent, "id" | "name" | "description" | "icon" | "welcome_message" | "enabled"> & {
@@ -264,6 +281,10 @@ export function listSharedAgents(): Promise<SharedAgent[]> {
   return request<SharedAgent[]>("/agents/shared");
 }
 
+export function getDefaultAgent(signal?: AbortSignal): Promise<DefaultAgentSummary> {
+  return request<DefaultAgentSummary>("/agents/default", { signal });
+}
+
 export function getAgent(id: number): Promise<Agent> {
   return request<Agent>(`/agents/${id}`);
 }
@@ -300,7 +321,7 @@ export type AgentDraft = {
   description?: string | null;
   system_prompt: string;
   welcome_message?: string | null;
-  default_model_id?: number;
+  default_model_id?: number | null;
   temperature?: string;
   max_output_tokens?: number | null;
   thinking_mode?: ModelThinkingMode;
@@ -618,6 +639,7 @@ export type SessionMessage = {
   metrics?: RunMetrics | null;
   task_list?: TaskListSnapshot | null;
   subagents?: SubagentRunSummary[];
+  mentioned_agents?: MentionedAgent[];
 };
 export type RunDiagnosticPhase = "queued" | "interrupted" | "waiting_for_model" | "model_responding" | "executing_tool" | "cancelling" | "executor_lease_expired" | "terminal" | "unknown";
 export type RunDiagnostics = {
@@ -709,8 +731,6 @@ export function listSessions(params?: {
   pageSize?: number;
   archived?: boolean;
   search?: string;
-  agentId?: number;
-  generalOnly?: boolean;
 }, signal?: AbortSignal): Promise<AgentSessionPage> {
   const query = new URLSearchParams({
     page: String(params?.page ?? 1),
@@ -718,12 +738,10 @@ export function listSessions(params?: {
   });
   if (params?.archived !== undefined) query.set("archived", String(params.archived));
   if (params?.search?.trim()) query.set("search", params.search.trim());
-  if (params?.agentId !== undefined) query.set("agent_id", String(params.agentId));
-  if (params?.generalOnly) query.set("general_only", "true");
   return request(`${sessionPath()}?${query}`, { signal });
 }
 
-export const createSession = (draft: { title?: string; agent_id?: number | null; model_id?: number | null }): Promise<AgentSession> =>
+export const createSession = (draft: { title?: string; model_id?: number | null }): Promise<AgentSession> =>
   request(sessionPath(), { method: "POST", body: JSON.stringify(draft) });
 
 export const createSessionBranch = (sessionId: string, runId: string, branchId: string): Promise<AgentSession> =>

@@ -34,6 +34,7 @@ from app.services.providers.model_availability import check_model_eligibility
 from app.services.runs.hooks import (
     register_interrupt_persisted_listener,
     register_run_claim_guard,
+    register_run_completion_guard,
     register_run_dispatch_filter,
     register_run_state_listener,
 )
@@ -193,6 +194,7 @@ async def load_delegatable_roster(
     conditions = [
         AgentConfig.is_deleted == 0,
         AgentConfig.enabled.is_(True),
+        AgentConfig.is_system_default.is_(False),
         or_(AgentConfig.owner_id == owner_id, AgentConfig.id.in_(shared_ids)),
     ]
     if exclude_agent_id is not None:
@@ -243,8 +245,21 @@ async def load_delegatable_roster(
     return roster
 
 
-def build_delegation_prompt_fragment(roster: list[dict], *, allow_ad_hoc: bool = True) -> str:
-    lines = ["<delegatable_agents>"]
+def build_delegation_prompt_fragment(
+    roster: list[dict],
+    *,
+    allow_ad_hoc: bool = True,
+    mentioned_agent_ids: Sequence[int] = (),
+) -> str:
+    roster_by_id = {int(item["id"]): item for item in roster}
+    lines = [
+        "多智能体协作与子代理编排协议：",
+        "1. 简单问答、通用分析或可直接高质量完成的任务，直接作答，不必强行委派。",
+        "2. 需要专职能力或可并行拆分的多维复杂任务，调用 delegate_to_agent 一次性并行派发互不依赖的子任务。",
+        "3. 同一对话内所有子代理共享同一个持久化 /workspace 目录；若某子代理交付因上下文预算被折叠，可用 read_delivery 按 run_id 分页读取完整正文。",
+        "4. 委派完成后，汇总各子代理核心结论、明确未完成或受限项，给出清晰、结构化的最终回答；严禁编造子代理未提供的事实或产物。",
+        "<delegatable_agents>",
+    ]
     if roster:
         for item in roster:
             parts = [f"- agent_id={item['id']} | 名称={item['name']}"]
@@ -267,6 +282,20 @@ def build_delegation_prompt_fragment(roster: list[dict], *, allow_ad_hoc: bool =
         )
     else:
         lines.append("当前轮次仅允许委派上述名册中的专职 Agent，禁止派生临时动态子代理。")
+
+    unique_mentions = [int(mid) for mid in dict.fromkeys(mentioned_agent_ids) if int(mid) in roster_by_id]
+    if unique_mentions:
+        lines.append("<user_mentioned_agents>")
+        for mid in unique_mentions:
+            item = roster_by_id[mid]
+            desc = f" | 职责={item['description']}" if item.get("description") else ""
+            lines.append(f"- 必须委派 agent_id={mid} | 名称={item['name']}{desc}")
+        lines.append("</user_mentioned_agents>")
+        lines.append(
+            "强约束：用户本轮显式 @ 指定了上述专职智能体。你必须调用 delegate_to_agent 将对应任务委派给"
+            "上述每一个指定的 agent_id（多个互不依赖则一次性并行派发），等待并整合它们的真实执行结果后再回复用户；"
+            "严禁绕过被 @ 指定的智能体自行作答。"
+        )
     return "\n".join(lines)
 
 
@@ -664,7 +693,11 @@ class DelegationToolSource:
             return ()
         roster = await load_delegatable_roster(db, run.owner_id, exclude_agent_id=run.agent_id)
         allowed_ids = frozenset(item["id"] for item in roster) if roster else frozenset()
-        prompt_fragment = build_delegation_prompt_fragment(roster, allow_ad_hoc=True)
+        prompt_fragment = build_delegation_prompt_fragment(
+            roster,
+            allow_ad_hoc=True,
+            mentioned_agent_ids=tuple(int(mid) for mid in (run.mentioned_agent_ids or ()) if isinstance(mid, int) and mid > 0),
+        )
 
         def factory(tool_ctx: ToolContext) -> BaseTool:
             return make_delegation_tool(
@@ -864,6 +897,39 @@ def subagent_dispatch_blocked_predicate():
     return and_(AgentRun.parent_run_id.is_not(None), active_siblings >= limit)
 
 
+async def guard_mentioned_agents_delegated(db: AsyncSession, run: AgentRun) -> str | None:
+    """确定性护栏：用户本轮显式 @ 指定了专职智能体但主控尚未委派时，触发一次纠偏重试。"""
+    if run.parent_run_id is not None:
+        return None
+    mentioned = [int(mid) for mid in (run.mentioned_agent_ids or ()) if isinstance(mid, int) and mid > 0]
+    if not mentioned:
+        return None
+    delegated_rows = (
+        await db.scalars(
+            select(AgentRun.agent_id)
+            .where(
+                AgentRun.parent_run_id == run.id,
+                AgentRun.agent_id.is_not(None),
+                AgentRun.is_deleted == 0,
+            )
+            .distinct()
+        )
+    ).all()
+    delegated_ids = {int(aid) for aid in delegated_rows if aid is not None}
+    missing = [mid for mid in mentioned if mid not in delegated_ids]
+    if not missing:
+        return None
+    names = {
+        row.id: row.name
+        for row in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(missing)))).all()
+    }
+    targets = "、".join(f"agent_id={mid}（{names.get(mid, f'Agent #{mid}')}）" for mid in missing)
+    return (
+        f"系统约束校验未通过：用户本轮显式 @ 指定了以下专职智能体，但你尚未调用 delegate_to_agent 委派执行：{targets}。"
+        "请立即调用 delegate_to_agent 将相关任务派发给这些指定的 agent_id，待获取真实结果后再整理回复用户。"
+    )
+
+
 def register_delegation_plugins() -> None:
     register_tool_source("session_delegation", DelegationToolSource())
     register_tool_source("session_delivery", DeliveryReaderToolSource())
@@ -871,3 +937,4 @@ def register_delegation_plugins() -> None:
     register_interrupt_persisted_listener(DELEGATION_PLUGIN_NAME, on_delegation_interrupt_persisted)
     register_run_claim_guard(DELEGATION_PLUGIN_NAME, guard_subagent_claim_slot)
     register_run_dispatch_filter(DELEGATION_PLUGIN_NAME, subagent_dispatch_blocked_predicate)
+    register_run_completion_guard(DELEGATION_PLUGIN_NAME, guard_mentioned_agents_delegated)

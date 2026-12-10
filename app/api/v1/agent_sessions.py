@@ -12,6 +12,7 @@ from app.schemas.agent_session import (
     SessionCreateIn,
     SessionUpdateIn,
 )
+from app.services.agents.service import ensure_system_default_agent
 from app.services.sessions.execution import check_session_attachments, list_agent_session_runs
 from app.services.sessions.service import (
     create_agent_session,
@@ -21,7 +22,6 @@ from app.services.sessions.service import (
     get_visible_session,
     list_agent_sessions,
     list_available_chat_agents,
-    list_general_model_options,
     load_session_metrics,
     revoke_agent_session_grants,
     serialize_session_out,
@@ -33,19 +33,22 @@ from app.services.tools.approval import session_policy_output
 router = APIRouter(prefix="/sessions", tags=["sessions"])
 
 
-@router.get("/agents", summary="查询对话可用的智能体列表")
+@router.get("/agents", summary="查询对话中可 @ 指定的专职智能体列表")
 async def list_chat_agents(actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     items = await list_available_chat_agents(db, actor.id)
     return api_response(data=[item.model_dump(mode="json") for item in items], is_pop=False)
 
 
-@router.get("/models", summary="查询通用对话可用模型列表")
-async def list_general_models(_: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    options = await list_general_model_options(db, run_settings=get_config().to_run_runtime_settings())
+@router.get("/models", summary="查询默认主控对话可用模型列表")
+async def list_general_models(actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
+    default_agent = await ensure_system_default_agent(db, fallback_owner_id=actor.id)
+    if db.in_transaction():
+        await db.commit()
+    options = await session_model_options(db, default_agent, run_settings=get_config().to_run_runtime_settings())
     return api_response(data=[item.model_dump(mode="json") for item in options], is_pop=False)
 
 
-@router.post("", summary="创建对话会话（支持通用对话或绑定智能体）")
+@router.post("", summary="创建统一对话会话（自动归属平台默认主控智能体）")
 async def create_session(body: SessionCreateIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     result = await create_agent_session(db, body, actor.id, run_settings=get_config().to_run_runtime_settings())
     return api_response(http_code=201, code=201, data=result.model_dump(mode="json"), datetime_format=False)
@@ -53,8 +56,6 @@ async def create_session(body: SessionCreateIn, actor: Admin = Depends(get_curre
 
 @router.get("", summary="分页查询对话会话")
 async def list_sessions(
-    agent_id: int | None = Query(None, gt=0, description="按智能体 ID 筛选"),
-    general_only: bool = Query(False, description="仅查询通用对话（未绑定智能体）"),
     page: int = Query(1, ge=1, description="页码"),
     page_size: int = Query(20, ge=1, le=100, description="每页数量"),
     archived: bool | None = Query(None, description="按归档状态筛选"),
@@ -65,8 +66,6 @@ async def list_sessions(
     result = await list_agent_sessions(
         db,
         actor.id,
-        agent_id=agent_id,
-        general_only=general_only,
         page=page,
         page_size=page_size,
         archived=archived,

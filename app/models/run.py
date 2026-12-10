@@ -54,6 +54,13 @@ class AgentRun(CustomBaseModel):
         default=list,
         comment="提交时固定的平台内置能力快照",
     )
+    mentioned_agent_ids: Mapped[list[int]] = mapped_column(
+        JSON,
+        nullable=False,
+        default=list,
+        server_default="[]",
+        comment="用户本轮显式 @ 指定的专职智能体 ID 列表",
+    )
     model_timeout_seconds: Mapped[int | None] = mapped_column(
         Integer().evaluates_none(),
         nullable=True,

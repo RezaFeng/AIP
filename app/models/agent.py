@@ -3,7 +3,7 @@
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import Boolean, Integer, JSON, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint, false, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.enums.model import ModelThinkingMode
@@ -14,6 +14,13 @@ from app.models.base import CustomBaseModel, ShanghaiDateTime, shanghai_now
 class AgentConfig(CustomBaseModel):
     __table_name__ = "agent_config"
     __table_args__ = (
+        Index(
+            "uq_yp_agent_config_system_default",
+            "is_system_default",
+            unique=True,
+            sqlite_where=text("is_system_default = 1 AND is_deleted = 0"),
+            postgresql_where=text("is_system_default IS TRUE AND is_deleted = 0"),
+        ),
         {
             "comment": "用户智能体配置表",
         },
@@ -26,7 +33,11 @@ class AgentConfig(CustomBaseModel):
     system_prompt: Mapped[str] = mapped_column(Text, nullable=False, default="", comment="系统指令")
     prompt_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1", comment="当前系统指令版本")
     welcome_message: Mapped[str | None] = mapped_column(String(2048), nullable=True, comment="欢迎语")
-    default_model_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="默认模型 ID")
+    default_model_id: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        comment="默认模型 ID；系统默认主控留空时自动跟随平台默认可用模型",
+    )
     temperature: Mapped[Decimal] = mapped_column(Numeric(3, 2), nullable=False, default=Decimal("1"), comment="生成温度")
     max_output_tokens: Mapped[int | None] = mapped_column(
         Integer().evaluates_none(),
@@ -57,6 +68,14 @@ class AgentConfig(CustomBaseModel):
     max_tool_calls: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="每轮工具调用次数上限")
     max_total_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="每轮上游报告的总 Token 上限")
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, comment="是否启用")
+    is_system_default: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=false(),
+        index=True,
+        comment="是否为平台默认主控智能体（全局唯一、不可删除停用）",
+    )
     builtin_capabilities: Mapped[list[str]] = mapped_column(
         JSON,
         nullable=False,

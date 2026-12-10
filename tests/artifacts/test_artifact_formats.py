@@ -502,7 +502,6 @@ def test_image_context_requires_vision_and_rechecks_file(tmp_path: Path, monkeyp
                     "/api/v1/sessions",
                     headers=headers,
                     json={
-                        "agent_id": agent.json()["data"]["id"],
                         "title": "Vision session",
                     },
                 )

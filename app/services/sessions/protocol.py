@@ -256,12 +256,33 @@ async def load_session_message_details(
     presentation = await load_run_presentation(db, owner_id, run_ids)
     subagents_by_run = await _load_subagents_by_parent(db, owner_id, run_ids)
     model_rows = await db.execute(
-        select(AgentRun.id, AgentRun.model_id, AgentRun.task_list, ModelCatalog.display_name, ProviderConnection.name)
+        select(
+            AgentRun.id,
+            AgentRun.model_id,
+            AgentRun.task_list,
+            AgentRun.mentioned_agent_ids,
+            ModelCatalog.display_name,
+            ProviderConnection.name,
+        )
         .outerjoin(ModelCatalog, ModelCatalog.id == AgentRun.model_id)
         .outerjoin(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
         .where(AgentRun.id.in_(run_ids)),
     )
     model_labels = {row.id: row for row in model_rows}
+    all_mentioned_ids = sorted(
+        {
+            int(mid)
+            for row in model_labels.values()
+            for mid in (row.mentioned_agent_ids or ())
+            if isinstance(mid, int) and mid > 0
+        }
+    )
+    mentioned_names: dict[int, str] = {}
+    if all_mentioned_ids:
+        mentioned_names = {
+            row.id: row.name
+            for row in (await db.execute(select(AgentConfig.id, AgentConfig.name).where(AgentConfig.id.in_(all_mentioned_ids)))).all()
+        }
     result = {}
     for item in messages:
         data = SessionMessageOut.model_validate(item).model_dump(mode="json")
@@ -274,6 +295,14 @@ async def load_session_message_details(
         data["artifacts"] = by_artifact.get(item.id, [])
         data["calls"] = [call.model_dump(mode="json") for call in calls.get(item.run_id, [])]
         data["subagents"] = subagents_by_run.get(item.run_id, [])
+        if item.role == MessageRole.USER and label and label.mentioned_agent_ids:
+            data["mentioned_agents"] = [
+                {"id": int(mid), "name": mentioned_names.get(int(mid), f"Agent #{mid}")}
+                for mid in label.mentioned_agent_ids
+                if isinstance(mid, int) and mid > 0
+            ]
+        else:
+            data["mentioned_agents"] = []
         data.update(presentation.get(item.run_id, {}))
         data.pop("content")
         data.pop("role")
@@ -400,8 +429,9 @@ async def submit_ag_ui_input(
         "context_artifact_ids",
         "require_mcp_approval",
         "skill_ids",
+        "mentioned_agent_ids",
     }:
-        raise protocol_conflict("forwardedProps 仅接受预期模型、会话版本、附件、临时技能和 MCP 审批收紧选项")
+        raise protocol_conflict("forwardedProps 仅接受预期模型、会话版本、附件、临时技能、指定智能体和 MCP 审批收紧选项")
     try:
         draft = SessionRunCreateIn(input_text=body.messages[-1].content, request_key=request_key, **props)
     except ValidationError:

@@ -424,8 +424,8 @@ def test_named_user_agent_share(tmp_path: Path) -> None:
                         provider_id=1,
                         external_id="verified",
                         display_name="Verified",
-                        capabilities=["text"],
-                        verified_capabilities=["text"],
+                        capabilities=["text", "tools"],
+                        verified_capabilities=["text", "tools"],
                         capabilities_verified=True,
                         context_window=8192,
                         creator_id=1,
@@ -493,14 +493,16 @@ def test_named_user_agent_share(tmp_path: Path) -> None:
                 assert created.status_code == 201, created.text
                 agent_id = created.json()["data"]["id"]
                 base = f"/api/v1/agents/{agent_id}"
+                # 未共享前：recipient 不可查询共享详情、不可在统一对话中 @ 该专职 Agent
+                pre_session = await client.post("/api/v1/sessions", headers=recipient, json={"title": "pre-share"})
+                assert pre_session.status_code == 201
+                pre_session_id = pre_session.json()["data"]["id"]
                 assert (
-                    await client.post(
-                        "/api/v1/sessions",
+                    await submit_agent_run(
+                        client,
+                        f"/api/v1/sessions/{pre_session_id}/runs",
                         headers=recipient,
-                        json={
-                            "agent_id": agent_id,
-                            "title": "mine",
-                        },
+                        json={"input_text": "unauthorized mention", "mentioned_agent_ids": [agent_id]},
                     )
                 ).status_code == 404
                 assert (
@@ -566,7 +568,6 @@ def test_named_user_agent_share(tmp_path: Path) -> None:
                     "/api/v1/sessions",
                     headers=owner,
                     json={
-                        "agent_id": agent_id,
                         "title": "owner history",
                     },
                 )
@@ -576,13 +577,13 @@ def test_named_user_agent_share(tmp_path: Path) -> None:
                     "/api/v1/sessions",
                     headers=recipient,
                     json={
-                        "agent_id": agent_id,
                         "title": "recipient history",
                     },
                 )
                 assert recipient_session.status_code == 201, recipient_session.text
                 recipient_session_id = recipient_session.json()["data"]["id"]
-                assert (await client.get(f"/api/v1/sessions?agent_id={agent_id}", headers=recipient)).json()["data"]["total"] == 1
+                avail_ids = [item["id"] for item in (await client.get("/api/v1/sessions/agents", headers=recipient)).json()["data"]]
+                assert agent_id in avail_ids
                 assert (await read_thread_messages(client, f"/api/v1/sessions/{owner_session_id}/messages", headers=recipient)).status_code == 404
                 assert (await read_thread_messages(client, f"/api/v1/sessions/{recipient_session_id}/messages", headers=owner)).status_code == 404
                 assert (await client.get(f"/api/v1/sessions/{recipient_session_id}", headers=stranger)).status_code == 404
@@ -631,6 +632,7 @@ def test_named_user_agent_share(tmp_path: Path) -> None:
                     json={
                         "input_text": "hello",
                         "request_key": "share-queued",
+                        "mentioned_agent_ids": [agent_id],
                     },
                 )
                 assert submitted.status_code == 201, submitted.text
@@ -638,12 +640,29 @@ def test_named_user_agent_share(tmp_path: Path) -> None:
                 assert (await client.get(f"/api/v1/runs/{run_id}", headers=owner)).status_code == 404
                 assert (await client.get(f"/api/v1/runs/{run_id}", headers=recipient)).status_code == 200
 
+                # 模拟正在运行的子代理 Run，验证撤销共享会级联取消该用户的专职子运行
+                from app.services.runs.lifecycle import create_run
+
+                async with sessions.begin() as db:
+                    sub_run = await create_run(
+                        db,
+                        2,
+                        agent_id=agent_id,
+                        session_id=recipient_session_id,
+                        parent_run_id=run_id,
+                        model_id=1,
+                        input_text="shared subagent work",
+                        request_key="share-sub-queued",
+                    )
+                    sub_run_id = sub_run.id
+
                 revoked = await client.delete(f"{base}/shares/2", headers=owner)
                 assert revoked.status_code == 200, revoked.text
                 assert (await client.get("/api/v1/agents/shared", headers=recipient)).json()["data"] == []
-                assert (await read_thread_messages(client, f"{base}/sessions/{recipient_session_id}/messages", headers=recipient)).status_code == 404
-                assert (await client.get(f"/api/v1/runs/{run_id}", headers=recipient)).status_code == 404
+                assert agent_id not in [item["id"] for item in (await client.get("/api/v1/sessions/agents", headers=recipient)).json()["data"]]
                 assert (await client.get(f"/api/v1/artifacts/{recipient_artifact_id}", headers=recipient)).status_code == 200
+                # 撤销共享后，无法继续 @ 该专职 Agent（先取消主运行以便再次提交）
+                await client.post(f"/api/v1/runs/{run_id}/cancel", headers=recipient)
                 assert (
                     await submit_agent_run(
                         client,
@@ -652,6 +671,7 @@ def test_named_user_agent_share(tmp_path: Path) -> None:
                         json={
                             "input_text": "again",
                             "request_key": "share-revoked",
+                            "mentioned_agent_ids": [agent_id],
                         },
                     )
                 ).status_code == 404
@@ -659,7 +679,7 @@ def test_named_user_agent_share(tmp_path: Path) -> None:
                 async with sessions() as db:
                     from app.models.run import AgentRun
 
-                    assert (await db.get(AgentRun, run_id)).state == "cancelled"
+                    assert (await db.get(AgentRun, sub_run_id)).state == "cancelled"
                     assert (await db.scalars(select(AgentShare))).all() == []
                     actions = (await db.scalars(select(AuditEvent.action).where(AuditEvent.target_id == 2))).all()
                     assert {"agent.shared", "agent.share_revoked"} <= set(actions)
@@ -672,10 +692,10 @@ def test_named_user_agent_share(tmp_path: Path) -> None:
                         },
                     )
                 ).status_code == 200
-                assert (await client.get(f"/api/v1/sessions/{recipient_session_id}", headers=recipient)).status_code == 200
+                assert agent_id in [item["id"] for item in (await client.get("/api/v1/sessions/agents", headers=recipient)).json()["data"]]
                 assert (await client.delete(base, headers=owner)).status_code == 200
                 assert (await client.get("/api/v1/agents/shared", headers=recipient)).json()["data"] == []
-                assert (await client.get(f"/api/v1/sessions/{recipient_session_id}", headers=recipient)).status_code == 404
+                assert agent_id not in [item["id"] for item in (await client.get("/api/v1/sessions/agents", headers=recipient)).json()["data"]]
         finally:
             app.dependency_overrides.pop(get_db_session, None)
             await engine.dispose()

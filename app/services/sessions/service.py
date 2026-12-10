@@ -27,6 +27,7 @@ from app.schemas.agent_session import (
     SessionUpdateIn,
 )
 from app.services.agents.access import can_use_agent
+from app.services.agents.service import ensure_system_default_agent
 from app.services.auth.identity import audit
 from app.services.harness.graph import fork_checkpoint_state
 from app.services.mcp.bindings import has_active_agent_mcp_bindings
@@ -206,7 +207,7 @@ async def effective_session_model(
         model_id = await db.scalar(statement.order_by(AgentRun.create_time.desc(), AgentRun.id.desc()).limit(1))
         if model_id is not None:
             return model_id
-    if agent is not None:
+    if agent is not None and agent.default_model_id is not None:
         return agent.default_model_id
     active_run = run_settings or RunRuntimeSettings()
     eligible = await list_eligible_text_models(db, default_max_output_tokens=active_run.agent_default_max_output_tokens)
@@ -340,6 +341,7 @@ async def list_available_chat_agents(db: AsyncSession, owner_id: int) -> list[Se
             .where(
                 AgentConfig.is_deleted == 0,
                 AgentConfig.enabled.is_(True),
+                AgentConfig.is_system_default.is_(False),
                 or_(AgentConfig.owner_id == owner_id, AgentConfig.id.in_(shared_ids)),
             )
             .order_by(AgentConfig.name, AgentConfig.id)
@@ -403,19 +405,12 @@ async def create_agent_session(
     *,
     run_settings: RunRuntimeSettings | None = None,
 ) -> SessionOut:
-    agent: AgentConfig | None = None
+    default_agent = await ensure_system_default_agent(db, fallback_owner_id=owner_id)
     target_model_id: int | None = body.model_id
-    if body.agent_id is not None:
-        agent = await db.get(AgentConfig, body.agent_id)
-        if agent is None or not await can_use_agent(db, body.agent_id, owner_id):
-            raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
-        if agent.is_deleted != 0 or not agent.enabled:
-            raise CustomException(status_code=409, custom_code=10005, detail="智能体不可用")
-        target_model_id = target_model_id or agent.default_model_id
-        if body.model_id is not None:
-            await validate_session_model(db, agent, target_model_id, run_settings=run_settings)
-    elif target_model_id is not None:
-        await validate_session_model(db, None, target_model_id, run_settings=run_settings)
+    if target_model_id is not None:
+        await validate_session_model(db, default_agent, target_model_id, run_settings=run_settings)
+    elif default_agent.default_model_id is not None:
+        target_model_id = default_agent.default_model_id
     else:
         active_run = run_settings or RunRuntimeSettings()
         eligible = await list_eligible_text_models(db, default_max_output_tokens=active_run.agent_default_max_output_tokens)
@@ -424,7 +419,7 @@ async def create_agent_session(
     session = AgentSession(
         id=str(uuid4()),
         owner_id=owner_id,
-        agent_id=body.agent_id,
+        agent_id=default_agent.id,
         thread_id=str(uuid4()),
         model_id=target_model_id,
         title=body.title,
@@ -434,40 +429,26 @@ async def create_agent_session(
         status=1,
     )
     db.add(session)
-    audit(db, "session.created", actor_id=owner_id, target_id=body.agent_id, subject=session.id)
+    audit(db, "session.created", actor_id=owner_id, target_id=default_agent.id, subject=session.id)
     await db.commit()
     await db.refresh(session)
-    return await serialize_session_out(db, session, agent=agent, run_settings=run_settings)
+    return await serialize_session_out(db, session, agent=default_agent, run_settings=run_settings)
 
 
 async def list_agent_sessions(
     db: AsyncSession,
     owner_id: int,
     *,
-    agent_id: int | None = None,
-    general_only: bool = False,
     page: int = 1,
     page_size: int = 20,
     archived: bool | None = None,
     search: str | None = None,
     run_settings: RunRuntimeSettings | None = None,
 ) -> SessionPageOut:
-    agent: AgentConfig | None = None
     conditions = [
         AgentSession.owner_id == owner_id,
         AgentSession.is_deleted == 0,
     ]
-    if general_only:
-        conditions.append(AgentSession.agent_id.is_(None))
-    elif agent_id is not None:
-        agent = await get_usable_agent(db, agent_id, owner_id)
-        conditions.append(AgentSession.agent_id == agent_id)
-    else:
-        shared_ids = select(AgentShare.agent_id).where(AgentShare.user_id == owner_id)
-        usable_agent_ids = select(AgentConfig.id).where(
-            or_(AgentConfig.owner_id == owner_id, AgentConfig.id.in_(shared_ids))
-        )
-        conditions.append(or_(AgentSession.agent_id.is_(None), AgentSession.agent_id.in_(usable_agent_ids)))
     if archived is not None:
         conditions.append(AgentSession.archived == archived)
     if search:
@@ -489,7 +470,7 @@ async def list_agent_sessions(
         agent_names = {row.id: row.name for row in rows}
     return SessionPageOut(
         items=[
-            await serialize_session_out(db, item, agent=agent, agent_names=agent_names, run_settings=run_settings)
+            await serialize_session_out(db, item, agent_names=agent_names, run_settings=run_settings)
             for item in items
         ],
         total=total or 0,

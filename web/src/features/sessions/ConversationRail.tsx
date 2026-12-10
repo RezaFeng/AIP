@@ -1,7 +1,8 @@
 import { memo } from "react";
-import { Button, Dropdown, Empty, Input, Pagination, Skeleton, Tabs, Tag, Tooltip } from "antd";
-import { Archive, ArchiveRestore, Bot, Ellipsis, Pencil, Plus, Search, Sparkles, Trash2 } from "lucide-react";
-import type { AgentSession, ChatAgentOption } from "@/lib/api";
+import { Button, Dropdown, Empty, Input, Pagination, Skeleton, Tabs } from "antd";
+import { Archive, ArchiveRestore, Ellipsis, Pencil, Plus, Search, Trash2 } from "lucide-react";
+import type { AgentSession } from "@/lib/api";
+import { serverTime } from "@/lib/chat-format";
 
 export type ConversationRailProps = {
   sessions: AgentSession[];
@@ -12,18 +13,27 @@ export type ConversationRailProps = {
   archived: boolean;
   search: string;
   activeSessionId?: string;
-  agents: ChatAgentOption[];
   creating: boolean;
   onSearchChange: (value: string) => void;
   onArchivedChange: (archived: boolean) => void;
   onPageChange: (page: number) => void;
   onSelectSession: (session: AgentSession) => void;
-  onCreateGeneral: () => void;
-  onCreateWithAgent: (agentId: number) => void;
+  onCreate: () => void;
   onRenameSession: (session: AgentSession) => void;
   onToggleArchive: (session: AgentSession) => void;
   onDeleteSession: (session: AgentSession) => void;
 };
+
+function shortDate(value: string): string {
+  const ts = serverTime(value);
+  if (!Number.isFinite(ts)) return "";
+  const date = new Date(ts);
+  const now = new Date();
+  if (date.toDateString() === now.toDateString()) {
+    return date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+  }
+  return date.toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" });
+}
 
 const ConversationRail = memo(function ConversationRail({
   sessions,
@@ -34,20 +44,16 @@ const ConversationRail = memo(function ConversationRail({
   archived,
   search,
   activeSessionId,
-  agents,
   creating,
   onSearchChange,
   onArchivedChange,
   onPageChange,
   onSelectSession,
-  onCreateGeneral,
-  onCreateWithAgent,
+  onCreate,
   onRenameSession,
   onToggleArchive,
   onDeleteSession,
 }: ConversationRailProps) {
-  const selectableAgents = agents.filter((item) => item.enabled);
-
   return (
     <div className="sessions-rail-inner">
       <div className="sessions-rail-top">
@@ -56,29 +62,11 @@ const ConversationRail = memo(function ConversationRail({
             type="primary"
             icon={<Plus size={16} />}
             loading={creating}
-            onClick={onCreateGeneral}
+            onClick={onCreate}
             style={{ flex: 1 }}
           >
             新建对话
           </Button>
-          {selectableAgents.length > 0 && (
-            <Dropdown
-              trigger={["click"]}
-              menu={{
-                items: selectableAgents.map((agent) => ({
-                  key: String(agent.id),
-                  icon: <Bot size={14} />,
-                  label: agent.name,
-                  disabled: !agent.selectable,
-                  onClick: () => onCreateWithAgent(agent.id),
-                })),
-              }}
-            >
-              <Tooltip title="选择专职 Agent 新建对话">
-                <Button icon={<Bot size={16} />} aria-label="选择 Agent 新建对话" disabled={creating} />
-              </Tooltip>
-            </Dropdown>
-          )}
         </div>
         <Input
           allowClear
@@ -109,6 +97,7 @@ const ConversationRail = memo(function ConversationRail({
           <ul className="sessions-list" aria-label="对话列表">
             {sessions.map((item) => {
               const selected = item.id === activeSessionId;
+              const updatedLabel = shortDate(item.update_time);
               return (
                 <li key={item.id} className={selected ? "sessions-list-item is-active" : "sessions-list-item"}>
                   <button
@@ -118,17 +107,7 @@ const ConversationRail = memo(function ConversationRail({
                     onClick={() => onSelectSession(item)}
                   >
                     <strong title={item.title}>{item.title}</strong>
-                    <div className="sessions-item-meta">
-                      {item.agent_id != null ? (
-                        <Tag icon={<Bot size={11} />} style={{ marginInlineEnd: 0 }}>
-                          {item.agent_name || `Agent #${item.agent_id}`}
-                        </Tag>
-                      ) : (
-                        <Tag icon={<Sparkles size={11} />} style={{ marginInlineEnd: 0 }}>
-                          通用对话
-                        </Tag>
-                      )}
-                    </div>
+                    {updatedLabel && <span className="sessions-item-meta">{updatedLabel}</span>}
                   </button>
                   <Dropdown
                     trigger={["click"]}

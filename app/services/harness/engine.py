@@ -82,6 +82,7 @@ from app.services.runs.events import (
 from app.services.runs.hooks import (
     RunContextUnavailableError,
     iter_run_access_guards,
+    iter_run_completion_guards,
     iter_run_context_providers,
     read_committed_checkpoint,
     write_committed_checkpoint,
@@ -772,6 +773,7 @@ async def reconcile_checkpoint(ctx: RunExecutionContext, runtime: HarnessRuntime
         "active_skill_state": {"run_id": ctx.run_id, "allowed_tools": None},
         "task_list": inherited_task_list,
         "steps_since_task_update": 0,
+        "completion_guard_retries": 0,
     }
     return PreparedInvocation(invocation=invocation, previous_message_count=previous_message_count)
 
@@ -1144,6 +1146,19 @@ async def execute_text_run(
             async def observe_budget(budget: dict) -> None:
                 await observe_context_budget(ctx.sessions, ctx.run_id, ctx.lease_token, budget)
 
+            completion_guards = iter_run_completion_guards()
+
+            async def check_completion_guards() -> str | None:
+                async with ctx.sessions() as db:
+                    latest = await db.get(AgentRun, ctx.run_id)
+                    if latest is None:
+                        return None
+                    for guard in completion_guards:
+                        correction = await guard(db, latest)
+                        if correction:
+                            return correction
+                return None
+
             runtime = HarnessRuntimeAdapter(
                 ctx.runtime_config,
                 model=ctx.model,
@@ -1157,6 +1172,7 @@ async def execute_text_run(
                 allowed_names=ctx.context.authorization.allowed_names,
                 summarizer=summarize_step_history,
                 budget_observer=observe_budget,
+                completion_guard=check_completion_guards if completion_guards else None,
             )
 
             prepared = await reconcile_checkpoint(ctx, runtime)

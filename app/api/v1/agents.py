@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_config
+from app.core.enums.common import UserRole
 from app.core.response import api_response
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
@@ -18,6 +19,7 @@ from app.schemas.runtime_limits import RuntimeLimitsOut
 from app.services.agents.service import (
     create_agent_config,
     delete_agent_config,
+    get_default_agent_summary,
     get_owned_agent,
     get_shared_agent_detail,
     grant_agent_share_access,
@@ -80,6 +82,12 @@ async def list_agents(
     return api_response(data=await list_owned_agents(db, actor.id, page, page_size), datetime_format=False)
 
 
+@router.get("/default", summary="查询平台默认主控智能体摘要")
+async def get_default_agent(actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
+    """返回全局默认主控智能体展示信息及当前用户是否可编辑。"""
+    return api_response(data=await get_default_agent_summary(db, actor), datetime_format=False)
+
+
 @router.get("/shared", summary="查询共享给我的智能体")
 async def list_shared_agents(actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """列出显式共享给当前用户且未删除的智能体安全资料。"""
@@ -104,37 +112,40 @@ async def search_share_targets(
 
 @router.get("/{agent_id}", summary="查询我的智能体详情")
 async def get_agent(agent_id: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    """读取当前用户的指定 Agent 配置。"""
-    agent = await get_owned_agent(db, agent_id, actor.id)
+    """读取当前用户的指定 Agent 配置（管理员可读取系统默认主控配置）。"""
+    agent = await get_owned_agent(db, agent_id, actor.id, is_admin=actor.role == UserRole.ADMIN)
     return api_response(data=await serialize_agent(db, agent), datetime_format=False)
 
 
 @router.get("/{agent_id}/shares", summary="查询智能体指定用户授权")
 async def list_agent_shares(agent_id: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """向智能体所有者列出显式获授权的用户。"""
-    return api_response(data=await list_agent_share_users(db, agent_id, actor.id), is_pop=False)
+    return api_response(data=await list_agent_share_users(db, agent_id, actor.id, is_admin=actor.role == UserRole.ADMIN), is_pop=False)
 
 
 @router.post("/{agent_id}/shares", summary="授权指定用户使用智能体")
 async def grant_agent_share(agent_id: int, body: AgentShareIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """校验所有权和目标用户状态，幂等授予智能体使用权限并记录审计。"""
-    return api_response(data=await grant_agent_share_access(db, agent_id, actor.id, body.user_id))
+    return api_response(data=await grant_agent_share_access(db, agent_id, actor.id, body.user_id, is_admin=actor.role == UserRole.ADMIN))
 
 
 @router.delete("/{agent_id}/shares/{user_id}", summary="撤销指定用户的智能体授权")
 async def revoke_agent_share(agent_id: int, user_id: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """撤销指定用户的智能体使用权限，并请求取消其未结束运行。"""
-    await revoke_agent_share_access(db, agent_id, actor.id, user_id)
+    await revoke_agent_share_access(db, agent_id, actor.id, user_id, is_admin=actor.role == UserRole.ADMIN)
     return api_response(message="授权已撤销")
 
 
 @router.put("/{agent_id}", summary="修改我的智能体")
 async def update_agent(agent_id: int, body: AgentUpdateIn, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     """使用期望版本原子更新配置，避免覆盖其他请求的编辑。"""
-    return api_response(data=await update_agent_config(db, agent_id, actor.id, body), datetime_format=False)
+    return api_response(
+        data=await update_agent_config(db, agent_id, actor.id, body, is_admin=actor.role == UserRole.ADMIN),
+        datetime_format=False,
+    )
 
 
 @router.delete("/{agent_id}", summary="删除我的智能体")
 async def delete_agent(agent_id: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    await delete_agent_config(db, agent_id, actor.id)
+    await delete_agent_config(db, agent_id, actor.id, is_admin=actor.role == UserRole.ADMIN)
     return api_response(message="智能体已删除")
