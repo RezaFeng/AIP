@@ -270,6 +270,7 @@ export default function StudioFields({ agent, draft, limits, section, form, dire
           <Select
             options={[
               { value: "shared", label: "共享读写（shared）" },
+              { value: "isolated", label: "独立隔离（isolated）" },
               { value: "readonly", label: "只读隔离（readonly）" },
             ]}
           />
@@ -307,16 +308,16 @@ export default function StudioFields({ agent, draft, limits, section, form, dire
         <Form.Item
           name={["delegation_card", "max_model_calls_override"]}
           label="子代理模型调用上限覆盖"
-          extra="留空沿用智能体默认上限（1–100）。"
+          extra="留空沿用智能体默认上限（1–2000）。"
         >
-          <InputNumber min={1} max={100} precision={0} className="agent-number-input" placeholder="留空不覆盖" />
+          <InputNumber min={1} max={2000} precision={0} className="agent-number-input" placeholder="留空不覆盖" />
         </Form.Item>
         <Form.Item
           name={["delegation_card", "max_tool_calls_override"]}
           label="子代理工具调用上限覆盖"
-          extra="留空沿用智能体默认上限（1–100）。"
+          extra="留空沿用智能体默认上限（1–2000）。"
         >
-          <InputNumber min={1} max={100} precision={0} className="agent-number-input" placeholder="留空不覆盖" />
+          <InputNumber min={1} max={2000} precision={0} className="agent-number-input" placeholder="留空不覆盖" />
         </Form.Item>
       </div>
     </StudioSectionPanel>
@@ -328,8 +329,8 @@ export default function StudioFields({ agent, draft, limits, section, form, dire
             <Form.Item name="tool_timeout_seconds" label="单次工具超时（秒）" extra="必填；MCP 和脚本还受各自部署时限约束，仅调大此值可能仍会提前超时。" rules={[{ required: true }]}><InputNumber min={1} max={limits?.max_tool_timeout_seconds} precision={0} className="agent-number-input" /></Form.Item>
           </div>
           <div className="agent-form-pair">
-            <Form.Item name="max_model_calls" label="模型调用上限" extra="留空不设本轮次数上限；历史摘要、连接重试和内部纠正回合也计数。"><InputNumber min={1} max={100} precision={0} className="agent-number-input" /></Form.Item>
-            <Form.Item name="max_tool_calls" label="工具调用上限" extra="留空不设本轮次数上限；Skill 文件读取与失败调用也计数。"><InputNumber min={1} max={100} precision={0} className="agent-number-input" /></Form.Item>
+            <Form.Item name="max_model_calls" label="模型调用上限" extra="留空不设本轮次数上限；历史摘要、连接重试和内部纠正回合也计数。"><InputNumber min={1} max={2000} precision={0} className="agent-number-input" /></Form.Item>
+            <Form.Item name="max_tool_calls" label="工具调用上限" extra="留空不设本轮次数上限；Skill 文件读取与失败调用也计数。"><InputNumber min={1} max={2000} precision={0} className="agent-number-input" /></Form.Item>
           </div>
           <Form.Item name="max_total_tokens" label="每轮总 Token 上限" extra="留空不设本轮累计上限；填写后累计每次请求的输入和输出，反复发送的历史也计入。依赖供应商用量报告，单次请求可能越过剩余额度。"><InputNumber min={1} max={10000000} precision={0} className="agent-number-input" /></Form.Item>
     </StudioSectionPanel>

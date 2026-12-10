@@ -17,6 +17,7 @@ class AgentWorkspaceMode(StrEnum):
 
     SHARED = "shared"
     READONLY = "readonly"
+    ISOLATED = "isolated"
 
 
 class EvaluationState(StrEnum):

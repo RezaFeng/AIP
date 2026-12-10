@@ -524,9 +524,22 @@
 .sessions-subagent-header {
   display: flex;
   align-items: center;
+  gap: var(--yp-space-1);
+  width: 100%;
+  padding-inline-end: var(--yp-space-2);
+}
+
+.sessions-subagent-header:hover {
+  background: var(--yp-color-brand-soft);
+}
+
+.sessions-subagent-toggle {
+  display: flex;
+  align-items: center;
   justify-content: space-between;
   gap: var(--yp-space-2);
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   padding: var(--yp-space-2) var(--yp-space-3);
   border: 0;
   background: transparent;
@@ -536,8 +549,8 @@
   text-align: start;
 }
 
-.sessions-subagent-header:hover {
-  background: var(--yp-color-brand-soft);
+.sessions-subagent-cancel {
+  flex: none;
 }
 
 .sessions-subagent-title {

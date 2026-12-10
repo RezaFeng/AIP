@@ -49,6 +49,7 @@ from app.services.harness.context import (
     summarize_history,
 )
 from app.services.harness.graph import (
+    DoomLoopDetectedError,
     HarnessRuntimeAdapter,
     HarnessToolScheduler,
     ModelOutputLimitExceeded,
@@ -99,8 +100,9 @@ from app.services.runs.lifecycle import (
     acknowledge_cancel,
     claim_run,
     complete_run,
-    drain_run_notifications,
     fail_run,
+    flush_post_commit_signals,
+    pop_post_commit_signals,
     request_cancel,
     resume_interrupted_run,
     timeout_run,
@@ -216,6 +218,7 @@ EXECUTION_EXCEPTION_POLICIES: tuple[_ExceptionPolicy, ...] = (
     _ExceptionPolicy(ModelCallBudgetExceeded, "model_call_budget_exceeded"),
     _ExceptionPolicy(ModelOutputLimitExceeded, RunModelFailureReason.OUTPUT_LIMIT, include_model_usage=True),
     _ExceptionPolicy(GraphRecursionError, RunRuntimeFailureReason.GRAPH_STEP_LIMIT),
+    _ExceptionPolicy(DoomLoopDetectedError, RunRuntimeFailureReason.DOOM_LOOP),
     _ExceptionPolicy(SummaryModelError, RunModelFailureReason.SUMMARY),
     _ExceptionPolicy(TokenBudgetExceeded, "token_budget_exceeded"),
     _ExceptionPolicy(TokenUsageUnavailableError, "token_usage_unavailable"),
@@ -322,6 +325,7 @@ async def finish_interrupted(
     settled: AgentRun | None = None
     transitioned = False
     pending_notifications: dict[str, bool] = {}
+    pending_wakeups: list[str] = []
     for _ in range(3):
         interrupted_result: AgentRun | None = None
         async with sessions.begin() as db:
@@ -350,7 +354,7 @@ async def finish_interrupted(
                 else:
                     settled = run
                     break
-                pending_notifications = dict(db.info.pop("_pending_run_notifications", {}))
+                pending_notifications, pending_wakeups = pop_post_commit_signals(db)
             except RunConflictError:
                 continue
         if interrupted_result is not None:
@@ -364,10 +368,7 @@ async def finish_interrupted(
                 raise RunConflictError("运行已不存在")
     if transitioned:
         await notify_run_event(run_id, terminal=True, redis_enabled=redis_enabled)
-        if pending_notifications:
-            async with sessions() as db:
-                db.info["_pending_run_notifications"] = pending_notifications
-                await drain_run_notifications(db, redis_enabled=redis_enabled)
+        await flush_post_commit_signals(sessions, pending_notifications, pending_wakeups, redis_enabled=redis_enabled)
     return settled
 
 
@@ -394,6 +395,7 @@ async def prepare_run_context(
         raise ValueError("恢复审批运行必须重新解析可用工具")
     claimed = False
     pending_notifications: dict[str, bool] = {}
+    pending_wakeups: list[str] = []
     try:
         async with sessions.begin() as db:
             try:
@@ -487,7 +489,7 @@ async def prepare_run_context(
                 )
                 session_allowed_names = frozenset(await allowed_session_tools(db, run, run_settings=active_settings.run))
             finally:
-                pending_notifications = dict(db.info.pop("_pending_run_notifications", {}))
+                pending_notifications, pending_wakeups = pop_post_commit_signals(db)
     except RunConflictError:
         raise
     except Exception:
@@ -497,10 +499,12 @@ async def prepare_run_context(
     finally:
         if claimed:
             await notify_run_event(run_id, redis_enabled=active_settings.run.redis_enabled)
-        if pending_notifications:
-            async with sessions() as db:
-                db.info["_pending_run_notifications"] = pending_notifications
-                await drain_run_notifications(db, redis_enabled=active_settings.run.redis_enabled)
+        await flush_post_commit_signals(
+            sessions,
+            pending_notifications,
+            pending_wakeups,
+            redis_enabled=active_settings.run.redis_enabled,
+        )
 
     if catalog_model is not None and catalog_model.availability_failure:
         return await finish_interrupted(
@@ -833,6 +837,8 @@ async def reconcile_checkpoint(ctx: RunExecutionContext, runtime: HarnessRuntime
         "task_list": inherited_task_list,
         "steps_since_task_update": 0,
         "completion_guard_retries": 0,
+        "recent_tool_signatures": [],
+        "stall_strikes": 0,
     }
     return PreparedInvocation(invocation=invocation, previous_message_count=previous_message_count)
 
@@ -1065,12 +1071,14 @@ async def run_loop(
             await record_runtime_call(db, ctx.run, ctx.catalog_model, ctx.started, failure=None, messages=new_messages)
             await record_model_availability(db, ctx.catalog_model, failure=None, available=True)
             paused_run = await db.get(AgentRun, ctx.run_id)
-            pending_notifications = dict(db.info.pop("_pending_run_notifications", {}))
+            pending_notifications, pending_wakeups = pop_post_commit_signals(db)
         await notify_run_event(ctx.run_id, redis_enabled=ctx.settings.run.redis_enabled)
-        if pending_notifications:
-            async with ctx.sessions() as db:
-                db.info["_pending_run_notifications"] = pending_notifications
-                await drain_run_notifications(db, redis_enabled=ctx.settings.run.redis_enabled)
+        await flush_post_commit_signals(
+            ctx.sessions,
+            pending_notifications,
+            pending_wakeups,
+            redis_enabled=ctx.settings.run.redis_enabled,
+        )
         return paused_run
     return LoopOutcome(checkpoint_id=checkpoint_id, messages=messages, new_messages=new_messages)
 
@@ -1089,6 +1097,7 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
         )
     final_result: AgentRun | None = None
     pending_notifications: dict[str, bool] = {}
+    pending_wakeups: list[str] = []
     async with ctx.sessions.begin() as db:
         user = await db.get(Admin, ctx.run.owner_id)
         if user is None or user.status != 1 or user.is_deleted != 0:
@@ -1116,12 +1125,14 @@ async def finalize_run(ctx: RunExecutionContext, outcome: LoopOutcome) -> AgentR
             )
             await record_runtime_call(db, ctx.run, ctx.catalog_model, ctx.started, failure=None, messages=outcome.new_messages)
             await record_model_availability(db, ctx.catalog_model, failure=None, available=True)
-        pending_notifications = dict(db.info.pop("_pending_run_notifications", {}))
+        pending_notifications, pending_wakeups = pop_post_commit_signals(db)
     await notify_run_event(ctx.run_id, terminal=True, redis_enabled=ctx.settings.run.redis_enabled)
-    if pending_notifications:
-        async with ctx.sessions() as db:
-            db.info["_pending_run_notifications"] = pending_notifications
-            await drain_run_notifications(db, redis_enabled=ctx.settings.run.redis_enabled)
+    await flush_post_commit_signals(
+        ctx.sessions,
+        pending_notifications,
+        pending_wakeups,
+        redis_enabled=ctx.settings.run.redis_enabled,
+    )
     assert final_result is not None
     return final_result
 

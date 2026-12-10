@@ -1225,6 +1225,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v2/runs/{run_id}/steer": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 向运行中任务追加中途引导消息 */
+        post: operations["steer_run_route_api_v2_runs__run_id__steer_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v2/runs/{run_id}/fork": {
         parameters: {
             query?: never;
@@ -3247,7 +3264,7 @@ export interface components {
          * @description 子代理被委派执行时的沙箱工作区权限模式。
          * @enum {string}
          */
-        AgentWorkspaceMode: "shared" | "readonly";
+        AgentWorkspaceMode: "shared" | "readonly" | "isolated";
         /**
          * ArtifactOrigin
          * @description 文件进入平台的来源。
@@ -4010,9 +4027,11 @@ export interface components {
              */
             max_tool_calls_override?: number | null;
             /**
-             * @description 作为子代理执行时的工作区模式：shared 共享读写，readonly 只读隔离
+             * @description 作为子代理执行时的工作区模式：shared 共享读写，readonly 只读隔离，isolated 独立隔离读写
              * @default shared
              * @example shared
+             * @example readonly
+             * @example isolated
              */
             workspace_mode: components["schemas"]["AgentWorkspaceMode"];
         };
@@ -4061,9 +4080,11 @@ export interface components {
              */
             max_tool_calls_override?: number | null;
             /**
-             * @description 作为子代理执行时的工作区模式：shared 共享读写，readonly 只读隔离
+             * @description 作为子代理执行时的工作区模式：shared 共享读写，readonly 只读隔离，isolated 独立隔离读写
              * @default shared
              * @example shared
+             * @example readonly
+             * @example isolated
              */
             workspace_mode: components["schemas"]["AgentWorkspaceMode"];
         };
@@ -6837,6 +6858,14 @@ export interface components {
              */
             agent_builtin_capabilities?: string[];
             /**
+             * @description 工作区权限与隔离模式（shared 共享、readonly 只读、isolated 独立隔离）
+             * @default shared
+             * @example shared
+             * @example readonly
+             * @example isolated
+             */
+            workspace_mode: components["schemas"]["AgentWorkspaceMode"];
+            /**
              * Model Timeout Seconds
              * @description 单次模型生成最长秒数；null 不设置平台倒计时
              * @example 60
@@ -7248,6 +7277,14 @@ export interface components {
              */
             agent_builtin_capabilities?: string[];
             /**
+             * @description 工作区权限与隔离模式（shared 共享、readonly 只读、isolated 独立隔离）
+             * @default shared
+             * @example shared
+             * @example readonly
+             * @example isolated
+             */
+            workspace_mode: components["schemas"]["AgentWorkspaceMode"];
+            /**
              * Model Timeout Seconds
              * @description 单次模型生成最长秒数；null 不设置平台倒计时
              * @example 60
@@ -7610,6 +7647,54 @@ export interface components {
          * @enum {string}
          */
         RunState: "queued" | "running" | "interrupted" | "cancel_requested" | "completed" | "failed" | "cancelled" | "timed_out";
+        /** RunSteerIn */
+        RunSteerIn: {
+            /**
+             * Content
+             * @description 运行中途追加的用户引导或纠偏指令正文
+             * @example 请重点核对 2026 年 Q4 华东区数据
+             */
+            content: string;
+        };
+        /** RunSteerOut */
+        RunSteerOut: {
+            /**
+             * Id
+             * @description 引导消息唯一 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            id: string;
+            /**
+             * Run Id
+             * @description 目标运行 ID
+             * @example 550e8400-e29b-41d4-a716-446655440000
+             */
+            run_id: string;
+            /**
+             * Content
+             * @description 引导指令正文
+             * @example 请重点核对 2026 年 Q4 华东区数据
+             */
+            content: string;
+            /**
+             * Created At
+             * @description 引导消息入队时间戳
+             * @example 2026-12-10T22:00:00+08:00
+             */
+            created_at: string;
+            /**
+             * Pending Count
+             * @description 当前待注入引导队列长度
+             * @default 1
+             * @example 1
+             */
+            pending_count: number;
+            /**
+             * @description 运行当前状态
+             * @example running
+             */
+            state: components["schemas"]["RunState"];
+        };
         /**
          * RuntimeLimitsOut
          * @description 仅公开业务限额和默认参数，不包含部署凭据。
@@ -12661,6 +12746,48 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RunOut"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    steer_run_route_api_v2_runs__run_id__steer_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RunSteerIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunSteerOut"];
                 };
             };
             /** @description Not found */

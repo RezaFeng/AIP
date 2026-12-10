@@ -1,8 +1,8 @@
-import { memo, useState } from "react";
-import { Tag } from "antd";
-import { Bot, ChevronDown, ChevronRight } from "lucide-react";
+import { memo, useState, type MouseEvent } from "react";
+import { App, Button, Tag } from "antd";
+import { Bot, ChevronDown, ChevronRight, Square } from "lucide-react";
 import { Link } from "react-router-dom";
-import type { SubagentRunSummary } from "@/lib/api";
+import { cancelRun, type SubagentRunSummary } from "@/lib/api";
 import { processAnswer } from "@/lib/ag-ui";
 import { elapsedLabel } from "@/lib/chat-format";
 import { isTerminalRunState, runFailureMessage, runStateLabel, runStateTone } from "@/lib/run-labels";
@@ -21,12 +21,14 @@ export type SubagentCardProps = {
 };
 
 const SubagentCard = memo(function SubagentCard({ live, summary, onRefreshParent }: SubagentCardProps) {
+  const { message } = App.useApp();
   const runId = live?.run.id ?? summary?.id ?? "";
   const state = live?.run.state ?? summary?.state ?? "queued";
   const interruptKind = live?.run.interrupt_kind ?? summary?.interrupt_kind ?? null;
   const active = !isTerminalRunState(state);
   const needsAttention = state === "interrupted" && interruptKind !== "delegation";
   const [expanded, setExpanded] = useState(needsAttention);
+  const [cancelling, setCancelling] = useState(false);
   const isOpen = expanded || needsAttention;
 
   const title =
@@ -39,27 +41,58 @@ const SubagentCard = memo(function SubagentCard({ live, summary, onRefreshParent
   const elapsed = summary?.metrics?.elapsed_ms ?? null;
   const tokens = live?.run.reported_total_tokens ?? summary?.metrics?.total_tokens ?? null;
 
+  async function handleCancel(event: MouseEvent<HTMLElement>) {
+    event.stopPropagation();
+    if (!runId || cancelling || state === "cancel_requested") return;
+    setCancelling(true);
+    try {
+      await cancelRun(runId);
+      onRefreshParent?.();
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : "取消子代理失败，请重试");
+    } finally {
+      setCancelling(false);
+    }
+  }
+
   return (
     <div className="sessions-subagent-card" data-subagent-run-id={runId}>
-      <button
-        type="button"
-        className="sessions-subagent-header"
-        aria-expanded={isOpen}
-        onClick={() => setExpanded((prev) => !prev)}
-      >
-        <span className="sessions-subagent-title">
-          {isOpen ? <ChevronDown size={15} aria-hidden /> : <ChevronRight size={15} aria-hidden />}
-          <Bot size={15} aria-hidden />
-          <span title={title}>{title}</span>
-        </span>
-        <span className="sessions-subagent-meta">
-          {elapsed != null && <span>{elapsedLabel(elapsed)}</span>}
-          {tokens != null && tokens > 0 && <span>{tokens.toLocaleString("zh-CN")} tok</span>}
-          <Tag color={runStateTone(state)} style={{ marginInlineEnd: 0 }}>
-            {runStateLabel(state, interruptKind)}
-          </Tag>
-        </span>
-      </button>
+      <div className="sessions-subagent-header">
+        <button
+          type="button"
+          className="sessions-subagent-toggle"
+          aria-expanded={isOpen}
+          onClick={() => setExpanded((prev) => !prev)}
+        >
+          <span className="sessions-subagent-title">
+            {isOpen ? <ChevronDown size={15} aria-hidden /> : <ChevronRight size={15} aria-hidden />}
+            <Bot size={15} aria-hidden />
+            <span title={title}>{title}</span>
+          </span>
+          <span className="sessions-subagent-meta">
+            {elapsed != null && <span>{elapsedLabel(elapsed)}</span>}
+            {tokens != null && tokens > 0 && <span>{tokens.toLocaleString("zh-CN")} tok</span>}
+            <Tag color={runStateTone(state)} style={{ marginInlineEnd: 0 }}>
+              {runStateLabel(state, interruptKind)}
+            </Tag>
+          </span>
+        </button>
+        {active && runId && (
+          <Button
+            type="text"
+            danger
+            size="small"
+            className="sessions-subagent-cancel"
+            loading={cancelling}
+            disabled={state === "cancel_requested"}
+            aria-label={`停止子代理 ${title}`}
+            icon={!cancelling ? <Square size={12} aria-hidden /> : undefined}
+            onClick={(event) => void handleCancel(event)}
+          >
+            {state === "cancel_requested" ? "取消中" : "停止"}
+          </Button>
+        )}
+      </div>
       {isOpen && (
         <div className="sessions-subagent-body">
           {needsAttention && runId && (

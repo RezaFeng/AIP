@@ -2,6 +2,8 @@ from uuid import UUID
 
 from ag_ui.core import AgentCapabilities, RunAgentInput
 from fastapi import Request
+from typing import Any
+
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 from sqlalchemy import String, cast, func, select
@@ -14,7 +16,7 @@ from app.core.enums.tool import SessionApprovalScope
 from app.core.settings import ArtifactStorageSettings, McpSettings, RunRuntimeSettings
 from app.models.agent import AgentConfig
 from app.models.auth import Admin
-from app.models.provider import ModelCatalog, ProviderConnection
+from app.models.provider import ModelCatalog
 from app.models.run import (
     AgentRun,
     AgentRunEvent,
@@ -668,6 +670,7 @@ async def submit_ag_ui_input(
         artifact_settings=artifact_settings,
         mcp_settings=mcp_settings,
         run_settings=run_settings,
+        redis_enabled=redis_enabled,
     )
     business_run_id = run.id
     response = await build_run_stream(
