@@ -837,9 +837,9 @@ def test_provider_gateway_migration_110_roundtrip(tmp_path: Path) -> None:
     asyncio.run(verify_head_schema())
 
 
-def test_agent_revisions_and_grants_migration_111_roundtrip(tmp_path: Path) -> None:
-    """验证 111 迁移完成 yp_agent_grant / yp_agent_revision 无损迁入、yp_agent_config 扩展及可逆降级重升。"""
-    database = tmp_path / "agent-revisions-grants-111-migration.db"
+def test_agent_revisions_migration_111_roundtrip(tmp_path: Path) -> None:
+    """验证 111 迁移完成 yp_agent_revision 无损迁入、移除 yp_agent_share / yp_prompt_version、扩展 yp_agent_config 及可逆降级重升。"""
+    database = tmp_path / "agent-revisions-111-migration.db"
     env = os.environ.copy()
     env.update(
         {
@@ -885,11 +885,6 @@ def test_agent_revisions_and_grants_migration_111_roundtrip(tmp_path: Path) -> N
             audit_vals,
         )
         connection.execute(
-            f"INSERT INTO yp_agent_share (id, agent_id, user_id, {audit_cols}) "
-            "VALUES (2, 10, 3, 1, 1, ?, ?, ?, ?)",
-            (ts, ts, 1796832000, 1796832000),
-        )
-        connection.execute(
             "INSERT INTO yp_prompt_version (agent_id, version, content, digest, editor_id, saved_at) "
             "VALUES (10, 1, '你是历史助手 v1', 'digest-v1', 1, '2026-12-09 10:00:00')"
         )
@@ -902,32 +897,26 @@ def test_agent_revisions_and_grants_migration_111_roundtrip(tmp_path: Path) -> N
     migrate("upgrade", "111")
     with sqlite3.connect(database) as connection:
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        assert {"yp_agent_grant", "yp_agent_revision"} <= tables
-        assert not ({"yp_agent_share", "yp_prompt_version"} & tables)
+        assert "yp_agent_revision" in tables
+        assert not ({"yp_agent_share", "yp_prompt_version", "yp_agent_grant"} & tables)
 
         agent_cols = {row[1] for row in connection.execute("PRAGMA table_info(yp_agent_config)")}
-        assert {
+        expected_new_cols = {
             "category",
             "tags",
-            "visibility",
             "published_revision",
             "summary_model_id",
             "fallback_model_ids",
             "delegation_card",
             "prompt_variables",
-            "forked_from_agent_id",
-        } <= agent_cols
+        }
+        assert expected_new_cols <= agent_cols
+        assert not ({"visibility", "forked_from_agent_id"} & agent_cols)
 
         pub_revs = connection.execute(
-            "SELECT id, published_revision, visibility FROM yp_agent_config WHERE id IN (10, 11) ORDER BY id"
+            "SELECT id, published_revision FROM yp_agent_config WHERE id IN (10, 11) ORDER BY id"
         ).fetchall()
-        assert pub_revs == [(10, 2, "private"), (11, 1, "private")]
-
-        grants = connection.execute(
-            "SELECT agent_id, subject_type, subject_id, permission, is_deleted "
-            "FROM yp_agent_grant WHERE agent_id IN (10, 11) ORDER BY id"
-        ).fetchall()
-        assert grants == [(10, "user", "2", "use", 0)]
+        assert pub_revs == [(10, 2), (11, 1)]
 
         revs = connection.execute(
             "SELECT agent_id, revision, spec, spec_hash, prompt_content, prompt_digest "
@@ -949,11 +938,6 @@ def test_agent_revisions_and_grants_migration_111_roundtrip(tmp_path: Path) -> N
         assert {"yp_agent_share", "yp_prompt_version"} <= tables
         assert not ({"yp_agent_grant", "yp_agent_revision"} & tables)
 
-        shares = connection.execute(
-            "SELECT agent_id, user_id, is_deleted FROM yp_agent_share WHERE agent_id IN (10, 11) ORDER BY id"
-        ).fetchall()
-        assert shares == [(10, 2, 0)]
-
         pvs = connection.execute(
             "SELECT agent_id, version, content, digest FROM yp_prompt_version WHERE agent_id IN (10, 11) ORDER BY agent_id, version"
         ).fetchall()
@@ -964,7 +948,7 @@ def test_agent_revisions_and_grants_migration_111_roundtrip(tmp_path: Path) -> N
         assert pvs[2][:3] == (11, 1, "基线指令")
 
         agent_cols = {row[1] for row in connection.execute("PRAGMA table_info(yp_agent_config)")}
-        assert not ({"published_revision", "delegation_card", "forked_from_agent_id"} & agent_cols)
+        assert not (expected_new_cols & agent_cols)
 
     migrate("upgrade", "head")
     migrate("check")

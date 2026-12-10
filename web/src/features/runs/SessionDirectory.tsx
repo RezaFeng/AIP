@@ -1,6 +1,6 @@
 import { useCallback } from "react";
 import { Alert, Button, Pagination, Select, Tabs } from "antd";
-import { listAgents, listSessions, listSharedAgents } from "@/lib/api";
+import { listAgents, listSessions } from "@/lib/api";
 import { useResourceQuery } from "@/hooks/useResourceQuery";
 import { positiveInteger } from "./run-view";
 
@@ -14,12 +14,10 @@ const initialPage = { items: [], total: 0, page: 1, page_size: 20 };
 const loadRecentAgents = () => listAgents(1);
 
 export function useRunAgentDirectory(params: URLSearchParams, active: boolean, summary = false) {
-  const shared = params.get("scope") === "shared";
   const page = positiveInteger(params.get("agentPage")) ?? 1;
-  const recentOwned = useResourceQuery(loadRecentAgents, initialPage, active && (summary || (!shared && page === 1)));
-  const ownedPage = useResourceQuery(useCallback(() => listAgents(page), [page]), initialPage, active && !shared && page > 1);
-  const sharedAgents = useResourceQuery(listSharedAgents, [], active && (summary || shared));
-  return { recentOwned, ownedPage, sharedAgents };
+  const recentOwned = useResourceQuery(loadRecentAgents, initialPage, active && (summary || page === 1));
+  const ownedPage = useResourceQuery(useCallback(() => listAgents(page), [page]), initialPage, active && page > 1);
+  return { recentOwned, ownedPage };
 }
 
 export function SessionDirectory({

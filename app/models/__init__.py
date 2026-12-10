@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 
-from app.models.agent import AgentConfig, AgentGrant, AgentRevision, PromptEvaluation
+from app.models.agent import AgentConfig, AgentRevision, PromptEvaluation
 from app.models.artifact import Artifact, ArtifactSource
 from app.models.auth import Admin, AuditEvent, AuthAttempt, AuthSession
 from app.models.mcp import AgentMcpConnection, McpConnection, McpConnectionShare, McpConnectionTool, RunMcpTool
@@ -25,7 +25,6 @@ from app.models.tool import AgentTool, RunTool, ToolExecutionGate, ToolExecution
 __all__ = [
     "Admin",
     "AgentConfig",
-    "AgentGrant",
     "AgentMcpConnection",
     "AgentMessageAttachment",
     "AgentRevision",

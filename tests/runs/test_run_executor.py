@@ -34,7 +34,7 @@ from app.core.password import hash_password
 from app.core.settings import AppSettings, ArtifactStorageSettings, RunRuntimeSettings
 from app.db.session import get_db_session
 from app.main import app
-from app.models.agent import AgentConfig, AgentShare
+from app.models.agent import AgentConfig
 from app.models.artifact import Artifact
 from app.models.auth import Admin
 from app.models.base import Base, shanghai_now
@@ -1431,13 +1431,13 @@ def test_admin_disable_interrupts_run_and_stream(tmp_path: Path, monkeypatch: py
     asyncio.run(exercise())
 
 
-def test_revoke_agent_share_interrupts_run_and_stream(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """撤销指定用户授权会停止模型、关闭 SSE，并拒绝继续访问原 Run。"""
+def test_delete_agent_interrupts_run_and_stream(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """所有者删除智能体会停止活动模型、结束 SSE，并阻止后续已删除智能体执行。"""
     monkeypatch.setattr(get_config(), "SECRET_KEY", "test-only-jwt-signing-key-32-bytes-long")
 
     async def exercise() -> None:
-        """在隔离环境执行异步场景：撤销指定用户授权会停止模型、关闭 SSE，并拒绝继续访问原 Run。"""
-        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'revoke-active-share.db'}")
+        """在隔离环境执行异步场景：删除智能体会停止活动模型并拒绝后续执行。"""
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'delete-active-agent.db'}")
         sessions = async_sessionmaker(engine, expire_on_commit=False)
 
         async def test_session():
@@ -1455,7 +1455,7 @@ def test_revoke_agent_share_interrupts_run_and_stream(tmp_path: Path, monkeypatc
                         Admin(id=1, username="agent-owner", password=hash_password("StrongPassword123"), role="user", status=1, is_deleted=0),
                         Admin(
                             id=2,
-                            username="agent-recipient",
+                            username="agent-other",
                             password=hash_password("StrongPassword123"),
                             role="user",
                             status=1,
@@ -1464,7 +1464,7 @@ def test_revoke_agent_share_interrupts_run_and_stream(tmp_path: Path, monkeypatc
                         AgentConfig(
                             id=1,
                             owner_id=1,
-                            name="Shared",
+                            name="Owned",
                             system_prompt="",
                             default_model_id=1,
                             temperature=1,
@@ -1474,10 +1474,9 @@ def test_revoke_agent_share_interrupts_run_and_stream(tmp_path: Path, monkeypatc
                             is_deleted=0,
                             status=1,
                         ),
-                        AgentShare(agent_id=1, user_id=2, is_deleted=0, status=1),
                     ],
                 )
-                run = await create_run(db, 2, agent_id=1, input_text="wait")
+                run = await create_run(db, 1, agent_id=1, input_text="wait")
                 run_id = run.id
 
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
@@ -1495,9 +1494,9 @@ def test_revoke_agent_share_interrupts_run_and_stream(tmp_path: Path, monkeypatc
                     return response.json()["data"]["access_token"]
 
                 owner_token = await login("agent-owner")
-                recipient_token = await login("agent-recipient")
+                other_token = await login("agent-other")
                 claims = jwt.decode(
-                    recipient_token,
+                    owner_token,
                     options={
                         "verify_signature": False,
                     },
@@ -1507,7 +1506,7 @@ def test_revoke_agent_share_interrupts_run_and_stream(tmp_path: Path, monkeypatc
                     is_disconnected=AsyncMock(return_value=False),
                 )
                 async with sessions() as stream_db:
-                    stream = await stream_events(run_id, request, after=0, last_event_id=None, actor=SimpleNamespace(id=2), db=stream_db)
+                    stream = await stream_events(run_id, request, after=0, last_event_id=None, actor=SimpleNamespace(id=1), db=stream_db)
                     assert f"id: {run_id}:1" in await anext(stream.body_iterator)
                     assert f"id: {run_id}:2" in await anext(stream.body_iterator)
                     SlowModel.started = asyncio.Event()
@@ -1517,7 +1516,7 @@ def test_revoke_agent_share_interrupts_run_and_stream(tmp_path: Path, monkeypatc
                             sessions,
                             run_id,
                             SlowModel(responses=[AIMessage(content="unreachable")]),
-                            tmp_path / "revoke-active-share-checkpoint.db",
+                            tmp_path / "delete-active-agent-checkpoint.db",
                             lease_seconds=2,
                             poll_seconds=0.05,
                             lease_watcher=watch_run,
@@ -1525,34 +1524,42 @@ def test_revoke_agent_share_interrupts_run_and_stream(tmp_path: Path, monkeypatc
                     )
                     try:
                         await asyncio.wait_for(SlowModel.started.wait(), timeout=3)
-                        revoked = await client.delete(
-                            "/api/v1/agents/1/shares/2",
+                        deleted = await client.delete(
+                            "/api/v1/agents/1",
                             headers={
                                 "Authorization": f"Bearer {owner_token}",
                             },
                         )
-                        assert revoked.status_code == 200, revoked.text
-                        with pytest.raises(StopAsyncIteration):
-                            await anext(stream.body_iterator)
+                        assert deleted.status_code == 200, deleted.text
                         result = await asyncio.wait_for(task, timeout=4)
                         assert result.state == "cancelled" and SlowModel.stopped.is_set()
+                        # 所有者流消费完取消终态事件后正常结束
+                        async def _drain() -> list[str]:
+                            return [chunk async for chunk in stream.body_iterator]
+
+                        await asyncio.wait_for(_drain(), timeout=4)
+                        # 删除后所有者仍可查看历史 Run，非所有者返回 404
                         assert (
                             await client.get(
                                 f"/api/v1/runs/{run_id}",
-                                headers={
-                                    "Authorization": f"Bearer {recipient_token}",
-                                },
+                                headers={"Authorization": f"Bearer {owner_token}"},
+                            )
+                        ).status_code == 200
+                        assert (
+                            await client.get(
+                                f"/api/v1/runs/{run_id}",
+                                headers={"Authorization": f"Bearer {other_token}"},
                             )
                         ).status_code == 404
                         async with sessions() as db:
-                            assert [message.role for message in await get_owned_messages(db, run_id, 2)] == ["user"]
+                            assert [message.role for message in await get_owned_messages(db, run_id, 1)] == ["user"]
                         async with sessions.begin() as db:
-                            stale_run = await create_run(db, 2, agent_id=1, input_text="must not execute")
+                            stale_run = await create_run(db, 1, agent_id=1, input_text="must not execute")
                         denied = await execute_text_run(
                             sessions,
                             stale_run.id,
                             ScriptedModel(responses=[AIMessage(content="unreachable")]),
-                            tmp_path / "revoke-active-share-checkpoint.db",
+                            tmp_path / "delete-active-agent-checkpoint.db",
                             lease_seconds=2,
                             poll_seconds=0.05,
                         )

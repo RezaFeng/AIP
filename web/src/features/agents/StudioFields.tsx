@@ -104,20 +104,9 @@ export default function StudioFields({ agent, draft, limits, section, form, dire
           <Input maxLength={128} showCount />
         </Form.Item>
         <Form.Item name="description" label="描述"><Input.TextArea rows={3} maxLength={1024} showCount /></Form.Item>
-        <div className="agent-form-pair">
-          <Form.Item name="category" label="分类" extra="用于企业广场分类筛选，例如：研发、财务、法务、客服。">
-            <Input maxLength={64} placeholder="可选，如：研发" allowClear />
-          </Form.Item>
-          <Form.Item name="visibility" label="可见范围" extra="公开后所有企业成员可在「企业广场」浏览并复刻。">
-            <Select
-              disabled={Boolean(agent?.is_system_default)}
-              options={[
-                { value: "private", label: "私有（仅本人与授权对象可见）" },
-                { value: "public", label: "企业公开（发布至企业广场）" },
-              ]}
-            />
-          </Form.Item>
-        </div>
+        <Form.Item name="category" label="分类" extra="用于智能体分类归档与检索，例如：研发、财务、法务、客服。">
+          <Input maxLength={64} placeholder="可选，如：研发" allowClear />
+        </Form.Item>
         <Form.Item name="tags" label="检索标签" extra="最多 16 个标签，回车或逗号分隔。">
           <Select mode="tags" tokenSeparators={[",", "，"]} maxCount={16} placeholder="输入标签后回车" />
         </Form.Item>

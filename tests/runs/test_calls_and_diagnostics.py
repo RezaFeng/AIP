@@ -22,7 +22,7 @@ from app.core.enums.run import (
 from app.core.security import get_current_admin
 from app.db.session import get_db_session
 from app.main import app
-from app.models.agent import AgentConfig, AgentShare
+from app.models.agent import AgentConfig
 from app.models.auth import Admin
 from app.models.base import Base, shanghai_datetime, shanghai_now
 from app.models.run import AgentRun, AgentRunEvent
@@ -147,7 +147,7 @@ def test_call_summary_status_names_and_permissions(tmp_path: Path) -> None:
 
 
 def test_call_api_and_session_history_authorization(tmp_path: Path, monkeypatch) -> None:
-    """正式路由隔离运行所有者，消息批量携带调用，Agent 撤权立即拒绝。"""
+    """正式路由隔离运行所有者，消息批量携带调用与指标。"""
 
     async def exercise() -> None:
         """通过真实 HTTP 路由检查摘要及无最终回答轮次的恢复数据。"""
@@ -164,9 +164,7 @@ def test_call_api_and_session_history_authorization(tmp_path: Path, monkeypatch)
                         Admin(id=2, username="other", password="unused-test-hash", status=1, is_deleted=0),
                     ],
                 )
-                db.add(AgentConfig(id=1, owner_id=2, name="共享助手", default_model_id=1))
-                share = AgentShare(agent_id=1, user_id=1)
-                db.add(share)
+                db.add(AgentConfig(id=1, owner_id=1, name="私有助手", default_model_id=1))
                 session = AgentSession(id=str(uuid4()), owner_id=1, agent_id=1, thread_id=str(uuid4()), title="调用历史")
                 db.add(session)
                 run = await create_run(db, 1, input_text="请检索")
@@ -246,15 +244,10 @@ def test_call_api_and_session_history_authorization(tmp_path: Path, monkeypatch)
                 actor_id = 2
                 assert (await client.get(totals_url)).status_code == 404
                 assert (await client.get(f"/api/v1/runs/{run.id}/calls")).status_code == 404
+                assert (await client.get(f"/api/v1/runs/{run.id}")).status_code == 404
+                assert (await read_thread_messages(client, f"/api/v1/agents/1/sessions/{session.id}/messages")).status_code == 404
                 actor_id = 1
                 assert (await client.get(f"/api/v1/runs/{run.id}")).json()["data"]["diagnostics"]["phase"] == "terminal"
-                async with sessions.begin() as db:
-                    await db.delete(await db.get(AgentShare, share.id))
-                denied = await client.get(f"/api/v1/runs/{run.id}")
-                assert denied.status_code == 404 and denied.json()["code"] == 10002
-                assert (await client.get(f"/api/v1/runs/{run.id}/calls")).status_code == 404
-                assert (await read_thread_messages(client, f"/api/v1/agents/1/sessions/{session.id}/messages")).status_code == 404
-                assert (await client.get(totals_url)).status_code == 404
         finally:
             await engine.dispose()
 

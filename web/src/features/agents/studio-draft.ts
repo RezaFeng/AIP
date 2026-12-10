@@ -19,8 +19,8 @@ export const PROMPT_VARIABLE_OPTIONS = [
 ] as const;
 
 export const studioSections = {
-  basic: { label: "基本信息", description: "设置 Agent 的身份、分类、标签、可见范围与欢迎语。", fields: {
-    name: "名称", description: "描述", category: "分类", tags: "标签", visibility: "可见范围",
+  basic: { label: "基本信息", description: "设置 Agent 的身份、分类、标签与欢迎语。", fields: {
+    name: "名称", description: "描述", category: "分类", tags: "标签",
     welcome_message: "欢迎语", enabled: "启用状态",
   } },
   model: { label: "模型策略", description: "配置默认模型、摘要模型、备选回退链与生成参数。", fields: {
@@ -74,7 +74,6 @@ export function studioDraft(agent: Agent | null, limits: RuntimeLimits): AgentDr
     description: agent?.description ?? null,
     category: agent?.category ?? null,
     tags: agent?.tags ?? [],
-    visibility: agent?.visibility ?? "private",
     system_prompt: agent?.system_prompt ?? "",
     prompt_variables: agent?.prompt_variables ?? [],
     welcome_message: agent?.welcome_message ?? null,
@@ -105,7 +104,6 @@ export function normalizeDraft(draft: AgentDraft): AgentDraft {
     description: draft.description || null,
     category: draft.category?.trim() || null,
     tags: [...new Set((draft.tags ?? []).map(tag => tag.trim()).filter(Boolean))],
-    visibility: draft.visibility ?? "private",
     prompt_variables: [...new Set(draft.prompt_variables ?? [])],
     welcome_message: draft.welcome_message || null,
     default_model_id: draft.default_model_id ?? null,

@@ -201,7 +201,7 @@ async def load_delegatable_roster(
     if resolved_role is None:
         resolved_role = await db.scalar(select(Admin.role).where(Admin.id == owner_id, Admin.is_deleted == 0).limit(1))
     conditions = [
-        accessible_agent_filter(owner_id, user_role=resolved_role),
+        accessible_agent_filter(owner_id),
         AgentConfig.is_system_default.is_(False),
     ]
     if exclude_agent_id is not None:
@@ -598,7 +598,7 @@ def make_delegation_tool(
                             agent is None
                             or agent.is_deleted
                             or not agent.enabled
-                            or not await can_invoke_agent(db, agent.id, actor.id, user_role=actor.role)
+                            or not await can_invoke_agent(db, agent.id, actor.id)
                         ):
                             raise ToolException(f"专职 Agent #{aid} 当前不可用或已失去权限")
                         card = normalize_delegation_card(agent.delegation_card)

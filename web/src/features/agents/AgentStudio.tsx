@@ -454,7 +454,6 @@ function StudioEditor({ initialAgent, limits }: { initialAgent: Agent | null; li
         <h3>{draft.name.trim() || "未命名 Agent"}</h3>
         {draft.welcome_message && <p className="studio-welcome">{draft.welcome_message}</p>}
         <dl>
-          <dt>可见范围</dt><dd>{draft.visibility === "public" ? "企业公开" : "私有"}</dd>
           {agent && <><dt>线上版本</dt><dd>v{publishedRev}</dd></>}
           <dt>模型</dt><dd>{draft.default_model_id == null ? (agent?.is_system_default ? "跟随平台默认模型" : "尚未选择") : modelLabel(draft.default_model_id, models)}</dd>
           <dt>委派模式</dt><dd>{delegationModeLabel(draft.delegation_card?.delegation_mode)}</dd>

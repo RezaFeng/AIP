@@ -22,7 +22,7 @@ from app.core.middleware import _mask_fields
 from app.core.password import hash_password
 from app.db.session import get_db_session
 from app.main import app
-from app.models.agent import AgentConfig, AgentShare
+from app.models.agent import AgentConfig
 from app.models.artifact import Artifact
 from app.models.auth import Admin
 from app.models.base import Base, shanghai_now
@@ -471,7 +471,7 @@ def test_script_tool_runs_without_skill(tmp_path: Path, monkeypatch: pytest.Monk
                         Admin(id=1, username="tool-owner", password="unused", role="user", status=1, is_deleted=0),
                         AgentConfig(
                             id=3,
-                            owner_id=2 if shared else 1,
+                            owner_id=1,
                             name="Tool Agent",
                             default_model_id=1,
                             enabled=True,
@@ -509,8 +509,7 @@ def test_script_tool_runs_without_skill(tmp_path: Path, monkeypatch: pytest.Monk
                     ],
                 )
                 if shared:
-                    db.add(Admin(id=2, username="share-owner", password="unused", role="user", status=1, is_deleted=0))
-                    db.add(AgentShare(agent_id=3, user_id=1, status=1, is_deleted=0))
+                    db.add(Admin(id=2, username="tool-author", password="unused", role="user", status=1, is_deleted=0))
             if use_skill:
                 skill_zip = pack_package_zip(
                     {
@@ -721,10 +720,8 @@ async def _verify_script_result_api(sessions, item: Artifact, expected: dict) ->
             assert (await client.get(f"{url}/download")).status_code == 404
             async with sessions.begin() as db:
                 (await db.get(UserTool, 4)).visibility = "public"
-                share = await db.scalar(select(AgentShare).where(AgentShare.agent_id == 3, AgentShare.user_id == 1))
-                await db.delete(share)
-            assert (await client.get(f"{url}/result-page", params=params)).status_code == 404
-            assert (await client.get(f"{url}/download")).status_code == 404
+            assert (await client.get(f"{url}/result-page", params=params)).status_code == 200
+            assert (await client.get(f"{url}/download")).status_code == 200
     finally:
         app.dependency_overrides.pop(get_db_session, None)
         app.dependency_overrides.pop(get_current_admin, None)

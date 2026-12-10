@@ -8,7 +8,6 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.custom_exception import CustomException
-from app.core.enums.common import UserRole, Visibility
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.tool import BuiltinCapability
 from app.models.agent import AgentConfig, AgentRevision
@@ -59,8 +58,7 @@ async def _require_editable_agent(
     agent = await db.scalar(select(AgentConfig).where(AgentConfig.id == agent_id, AgentConfig.is_deleted == 0))
     if agent is None:
         raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
-    role = UserRole.ADMIN.value if is_admin else UserRole.USER.value
-    if not await can_edit_agent(db, agent_id, actor_id, user_role=role):
+    if not await can_edit_agent(db, agent_id, actor_id, is_admin=is_admin):
         if agent.is_system_default:
             raise CustomException(status_code=403, custom_code=10003, detail="仅管理员可配置系统默认主控智能体")
         raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")
@@ -81,7 +79,6 @@ def build_spec_from_agent(
         icon=agent.icon,
         category=agent.category,
         tags=agent.tags,
-        visibility=agent.visibility,
         system_prompt=agent.system_prompt,
         prompt_variables=agent.prompt_variables,
         welcome_message=agent.welcome_message,
@@ -161,7 +158,6 @@ def _serialize_agent_with_bindings(
             "icon": agent.icon,
             "category": agent.category,
             "tags": list(agent.tags or ()),
-            "visibility": agent.visibility or Visibility.PRIVATE,
             "system_prompt": agent.system_prompt,
             "prompt_version": agent.prompt_version,
             "published_revision": agent.published_revision,
@@ -182,7 +178,6 @@ def _serialize_agent_with_bindings(
             "builtin_capabilities": list(agent.builtin_capabilities or ()),
             "delegation_card": normalize_delegation_card(agent.delegation_card),
             "prompt_variables": list(agent.prompt_variables or ()),
-            "forked_from_agent_id": agent.forked_from_agent_id,
             "version": agent.version,
             "skill_ids": [sid for sid, _ver in skill_bindings],
             "tool_ids": [tid for tid, _ver in tool_bindings],
@@ -357,7 +352,6 @@ async def rollback_agent_revision(
     if agent.is_system_default and BuiltinCapability.SUBAGENT_DELEGATION.value not in restored_caps:
         restored_caps.append(BuiltinCapability.SUBAGENT_DELEGATION.value)
     restored_enabled = True if agent.is_system_default else bool(spec.get("enabled", True))
-    restored_visibility = str(spec.get("visibility") or agent.visibility or Visibility.PRIVATE)
     restored_card = normalize_delegation_card(spec.get("delegation_card"))
     restored_skills: list[tuple[int, int]] = [
         (int(item["skill_id"]), int(item["skill_version"]))
@@ -387,7 +381,6 @@ async def rollback_agent_revision(
         "icon": spec.get("icon"),
         "category": spec.get("category"),
         "tags": list(spec.get("tags") or ()),
-        "visibility": restored_visibility,
         "system_prompt": restored_prompt,
         "prompt_variables": list(spec.get("prompt_variables") or ()),
         "welcome_message": spec.get("welcome_message"),
@@ -433,7 +426,6 @@ async def rollback_agent_revision(
         icon=values["icon"],
         category=values["category"],
         tags=values["tags"],
-        visibility=restored_visibility,
         system_prompt=restored_prompt,
         prompt_variables=values["prompt_variables"],
         welcome_message=values["welcome_message"],

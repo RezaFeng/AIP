@@ -94,12 +94,11 @@ def test_branch_from_earlier_checkpoint(tmp_path, monkeypatch):
 
 
 def test_branch_rejects_unproven_history_and_revoked_access(tmp_path, monkeypatch):
-    """逐项验证跨用户、共享撤权、配置版本、早期副作用和审计缺口。"""
+    """逐项验证跨用户、所有权变更、配置版本、早期副作用和审计缺口。"""
     from sqlalchemy import func, select
 
-    from app.core.enums.agent import AgentGrantPermission, AgentGrantSubjectType
     from app.core.enums.run import RunCallFailure, RunEventType
-    from app.models.agent import AgentConfig, AgentGrant
+    from app.models.agent import AgentConfig
     from app.models.run import AgentRunEvent
     from app.models.session import AgentSession
     from app.services.agents.access import invalidate_agent_access_cache
@@ -128,15 +127,8 @@ def test_branch_rejects_unproven_history_and_revoked_access(tmp_path, monkeypatc
             assert (await client.post(url, headers=other, json=body)).status_code == 404
             assert (await client.post(url, headers=headers, json=body)).status_code == 404
             async with sessions.begin() as db:
-                db.add(
-                    AgentGrant(
-                        agent_id=1,
-                        subject_type=AgentGrantSubjectType.USER,
-                        subject_id="1",
-                        permission=AgentGrantPermission.USE,
-                    )
-                )
                 agent = await db.get(AgentConfig, 1)
+                agent.owner_id = 1
                 agent.version += 1
             invalidate_agent_access_cache(1)
             assert (await client.post(url, headers=headers, json=body)).status_code == 409

@@ -3,11 +3,9 @@
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import Boolean, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint, false, text
+from sqlalchemy import Boolean, Index, Integer, JSON, Numeric, String, Text, false, text
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.core.enums.agent import AgentGrantPermission, AgentGrantSubjectType
-from app.core.enums.common import Visibility
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.tool import BuiltinCapability
 from app.core.settings import RunRuntimeSettings
@@ -40,14 +38,6 @@ class AgentConfig(CustomBaseModel):
         default=list,
         server_default=text("'[]'"),
         comment="智能体检索标签列表",
-    )
-    visibility: Mapped[str] = mapped_column(
-        String(16),
-        nullable=False,
-        default=Visibility.PRIVATE,
-        server_default=Visibility.PRIVATE,
-        index=True,
-        comment="可见范围：private 私有，public 企业公开",
     )
     system_prompt: Mapped[str] = mapped_column(Text, nullable=False, default="", comment="系统指令")
     prompt_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1", comment="当前最新修订版本号")
@@ -134,41 +124,7 @@ class AgentConfig(CustomBaseModel):
         server_default=text("'[]'"),
         comment="允许在系统指令中渲染的安全运行时模板变量名",
     )
-    forked_from_agent_id: Mapped[int | None] = mapped_column(
-        Integer,
-        nullable=True,
-        index=True,
-        comment="复刻来源智能体 ID",
-    )
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="并发乐观锁配置版本号")
-
-
-class AgentGrant(CustomBaseModel):
-    __table_name__ = "agent_grant"
-    __table_args__ = (
-        UniqueConstraint("agent_id", "subject_type", "subject_id", name="uq_yp_agent_grant_subject"),
-        {
-            "comment": "智能体企业级多主体权限授权表",
-        },
-    )
-
-    agent_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="被授权智能体 ID")
-    subject_type: Mapped[str] = mapped_column(
-        String(16),
-        nullable=False,
-        default=AgentGrantSubjectType.USER,
-        server_default=AgentGrantSubjectType.USER,
-        comment="授权主体类型：user 指定用户，role 角色",
-    )
-    subject_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True, comment="授权主体标识（用户 ID 或角色名）")
-    permission: Mapped[str] = mapped_column(
-        String(16),
-        nullable=False,
-        default=AgentGrantPermission.USE,
-        server_default=AgentGrantPermission.USE,
-        comment="权限级别：use 使用，fork 复刻，edit 协作编辑",
-    )
-    granted_by: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="授权操作人用户 ID")
 
 
 class AgentRevision(CustomBaseModel):

@@ -10,11 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 from app.core.config import get_config
 from app.core.enums.agent import (
     AgentDelegationMode,
-    AgentGrantPermission,
-    AgentGrantSubjectType,
     AgentWorkspaceMode,
 )
-from app.core.enums.common import Visibility
 from app.core.enums.mcp import McpSelectionMode
 from app.core.enums.model import ModelThinkingMode
 from app.core.enums.tool import BuiltinCapability, ToolApprovalMode
@@ -120,7 +117,6 @@ class AgentCreateIn(BaseModel):
     icon: str | None = Field(default=None, max_length=128, description="图标标识", examples=["bot"])
     category: str | None = Field(default=None, max_length=64, description="智能体分类标签", examples=["研发"])
     tags: list[TagLabel] = Field(default_factory=list, max_length=16, description="智能体检索标签列表", examples=[["需求", "架构"]])
-    visibility: Visibility = Field(default=Visibility.PRIVATE, description="可见范围：private 私有，public 企业公开", examples=["private"])
     system_prompt: str = Field(default="", max_length=32768, description="系统指令", examples=["请使用简洁语言回答"])
     welcome_message: str | None = Field(default=None, max_length=2048, description="欢迎语", examples=["你好，请描述需求"])
     default_model_id: int = Field(gt=0, description="默认模型 ID", examples=[1])
@@ -203,7 +199,6 @@ class AgentUpdateIn(BaseModel):
     icon: str | None = Field(default=None, max_length=128, description="图标标识", examples=["bot"])
     category: str | None = Field(default=None, max_length=64, description="智能体分类标签", examples=["研发"])
     tags: list[TagLabel] | None = Field(default=None, max_length=16, description="智能体检索标签列表", examples=[["需求"]])
-    visibility: Visibility | None = Field(default=None, description="可见范围：private 私有，public 企业公开", examples=["public"])
     system_prompt: str | None = Field(default=None, max_length=32768, description="系统指令", examples=["请使用简洁语言回答"])
     welcome_message: str | None = Field(default=None, max_length=2048, description="欢迎语", examples=["你好，请描述需求"])
     default_model_id: int | None = Field(default=None, gt=0, description="默认模型 ID", examples=[1])
@@ -262,7 +257,6 @@ class AgentOut(BaseModel):
     icon: str | None = Field(description="图标标识", examples=["bot"])
     category: str | None = Field(default=None, description="智能体分类标签", examples=["研发"])
     tags: list[str] = Field(default_factory=list, description="智能体检索标签列表", examples=[["需求"]])
-    visibility: Visibility = Field(default=Visibility.PRIVATE, description="可见范围", examples=["private"])
     system_prompt: str = Field(description="系统指令", examples=["请使用简洁语言回答"])
     prompt_version: int = Field(default=1, description="当前最新修订号", examples=[1])
     published_revision: int = Field(default=1, description="当前线上发布的不可变修订号", examples=[1])
@@ -287,7 +281,6 @@ class AgentOut(BaseModel):
         examples=[{"delegation_mode": "auto_routable"}],
     )
     prompt_variables: list[str] = Field(default_factory=list, description="启用的安全运行时指令模板变量", examples=[["current_date"]])
-    forked_from_agent_id: int | None = Field(default=None, description="复刻来源智能体 ID", examples=[None])
     version: int = Field(description="配置乐观锁版本号", examples=[1])
     skill_ids: list[int] = Field(default_factory=list, description="关联的 Skill ID", examples=[[1, 2]])
     tool_ids: list[int] = Field(default_factory=list, description="直接关联的用户 Tool ID", examples=[[1, 2]])
@@ -303,43 +296,9 @@ class AgentPageOut(BaseModel):
     page_size: int = Field(description="每页数量", examples=[20])
 
 
-class AgentGrantIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    subject_type: AgentGrantSubjectType = Field(default=AgentGrantSubjectType.USER, description="授权主体类型：user 用户，role 角色", examples=["user"])
-    subject_id: str = Field(min_length=1, max_length=64, description="授权主体标识（用户 ID 或角色名如 user / admin）", examples=["2"])
-    permission: AgentGrantPermission = Field(default=AgentGrantPermission.USE, description="权限级别：use 使用，fork 复刻，edit 协作编辑", examples=["use"])
-
-
-class AgentGrantOut(BaseModel):
-    id: int = Field(description="授权记录 ID", examples=[1])
-    agent_id: int = Field(description="被授权智能体 ID", examples=[1])
-    subject_type: AgentGrantSubjectType = Field(description="授权主体类型", examples=["user"])
-    subject_id: str = Field(description="授权主体标识", examples=["2"])
-    subject_label: str = Field(description="授权主体展示名（用户名或角色中文名）", examples=["alice"])
-    permission: AgentGrantPermission = Field(description="权限级别", examples=["use"])
-
-
 class AgentShareTargetOut(BaseModel):
     user_id: int = Field(description="可选用户 ID", examples=[2])
     username: str = Field(description="可选用户名", examples=["alice"])
-
-
-class SharedAgentOut(BaseModel):
-    id: int = Field(description="智能体 ID", examples=[1])
-    owner_id: int = Field(description="智能体所有者 ID", examples=[1])
-    name: str = Field(description="智能体名称", examples=["需求分析助手"])
-    description: str | None = Field(description="智能体描述", examples=["分析业务需求"])
-    icon: str | None = Field(description="图标标识", examples=["bot"])
-    category: str | None = Field(default=None, description="分类标签", examples=["研发"])
-    tags: list[str] = Field(default_factory=list, description="检索标签", examples=[["需求"]])
-    visibility: Visibility = Field(default=Visibility.PRIVATE, description="可见范围", examples=["public"])
-    welcome_message: str | None = Field(description="欢迎语", examples=["你好，请描述需求"])
-    enabled: bool = Field(description="是否启用", examples=[True])
-    published_revision: int = Field(default=1, description="线上发布修订号", examples=[1])
-    delegation_mode: AgentDelegationMode = Field(default=AgentDelegationMode.AUTO_ROUTABLE, description="协作委派模式", examples=["auto_routable"])
-    can_fork: bool = Field(default=False, description="当前用户是否允许复刻此智能体", examples=[True])
-    can_edit: bool = Field(default=False, description="当前用户是否允许协作编辑此智能体", examples=[False])
 
 
 class DefaultAgentSummaryOut(BaseModel):
@@ -405,12 +364,6 @@ class AgentBindingsUpgradeIn(BaseModel):
     upgrade_skills: bool = Field(default=True, description="是否升级过期 Skill 绑定至最新版本", examples=[True])
     upgrade_tools: bool = Field(default=True, description="是否升级过期 Tool 绑定至最新版本", examples=[True])
     publish: bool = Field(default=True, description="升级完成后是否同步发布新修订版", examples=[True])
-
-
-class AgentForkIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    name: AgentName | None = Field(default=None, description="复刻后的新智能体名称；省略时自动附加副本后缀", examples=["需求分析助手（我的副本）"])
 
 
 class PromptEvalSampleIn(BaseModel):

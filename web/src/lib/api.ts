@@ -18,11 +18,8 @@ export type User = {
 export type ModelThinkingMode = "auto" | "enabled" | "disabled";
 
 export type BuiltinCapability = "code_execution" | "subagent_delegation";
-export type AgentVisibility = "private" | "public";
 export type AgentDelegationMode = "auto_routable" | "explicit_only" | "disabled";
 export type AgentWorkspaceMode = "shared" | "readonly";
-export type AgentGrantSubjectType = "user" | "role";
-export type AgentGrantPermission = "use" | "fork" | "edit";
 
 export type DelegationCard = {
   delegation_mode: AgentDelegationMode;
@@ -43,7 +40,6 @@ export type Agent = {
   icon: string | null;
   category?: string | null;
   tags?: string[];
-  visibility?: AgentVisibility;
   system_prompt: string;
   prompt_version?: number;
   published_revision?: number;
@@ -65,7 +61,6 @@ export type Agent = {
   builtin_capabilities?: BuiltinCapability[];
   delegation_card?: DelegationCard;
   prompt_variables?: string[];
-  forked_from_agent_id?: number | null;
   skill_ids: number[];
   tool_ids: number[];
   mcp_connections?: AgentMcpConnection[];
@@ -89,19 +84,7 @@ export type MentionedAgent = {
   name: string;
 };
 
-export type SharedAgent = Pick<Agent, "id" | "name" | "description" | "icon" | "welcome_message" | "enabled"> & {
-  owner_id: number;
-  category?: string | null;
-  tags?: string[];
-  visibility?: AgentVisibility;
-  published_revision?: number;
-  delegation_mode?: AgentDelegationMode;
-  can_fork?: boolean;
-  can_edit?: boolean;
-};
-
 export type AgentPage = { items: Agent[]; total: number; page: number; page_size: number };
-export type SharedAgentPage = { items: SharedAgent[]; total: number; page: number; page_size: number };
 export type ProviderAuthType = "none" | "bearer" | "api_key_header" | "static_headers" | "oauth2_client_credentials" | "hmac_ak_sk";
 export type ModelKind = "chat" | "embedding" | "rerank" | "ocr";
 export type ModelFamily = "general" | "qwen" | "deepseek" | "minimax" | "paddleocr";
@@ -410,46 +393,12 @@ export function listAgents(page: number): Promise<AgentPage> {
   return request<AgentPage>(`/agents?page=${page}&page_size=20`);
 }
 
-export function listSharedAgents(): Promise<SharedAgent[]> {
-  return request<SharedAgent[]>("/agents/shared");
-}
-
-export function listCatalogAgents(params?: {
-  category?: string;
-  query?: string;
-  page?: number;
-  page_size?: number;
-}): Promise<SharedAgentPage> {
-  const search = new URLSearchParams();
-  if (params?.category?.trim()) search.set("category", params.category.trim());
-  if (params?.query?.trim()) search.set("query", params.query.trim());
-  if (params?.page) search.set("page", String(params.page));
-  if (params?.page_size) search.set("page_size", String(params.page_size));
-  const suffix = search.toString();
-  return request<SharedAgentPage>(suffix ? `/agents/catalog?${suffix}` : "/agents/catalog");
-}
-
-export function getCatalogAgent(id: number): Promise<SharedAgent> {
-  return request<SharedAgent>(`/agents/catalog/${id}`);
-}
-
-export function forkAgent(id: number, name?: string | null): Promise<Agent> {
-  return request<Agent>(`/agents/${id}/fork`, {
-    method: "POST",
-    body: JSON.stringify(name ? { name } : {}),
-  });
-}
-
 export function getDefaultAgent(signal?: AbortSignal): Promise<DefaultAgentSummary> {
   return request<DefaultAgentSummary>("/agents/default", { signal });
 }
 
 export function getAgent(id: number): Promise<Agent> {
   return request<Agent>(`/agents/${id}`);
-}
-
-export function getSharedAgent(id: number): Promise<SharedAgent> {
-  return request<SharedAgent>(`/agents/shared/${id}`);
 }
 
 export function listModels(params?: { provider_id?: number; model_kind?: ModelKind }): Promise<Model[]> {
@@ -508,7 +457,6 @@ export type AgentDraft = {
   description?: string | null;
   category?: string | null;
   tags?: string[];
-  visibility?: AgentVisibility;
   system_prompt: string;
   welcome_message?: string | null;
   default_model_id?: number | null;
@@ -729,21 +677,7 @@ export async function downloadArtifact(artifactId: string, filename: string): Pr
 }
 
 export type AgentShare = { user_id: number; username: string };
-export type AgentGrant = {
-  id: number;
-  agent_id: number;
-  subject_type: AgentGrantSubjectType;
-  subject_id: string;
-  subject_label: string;
-  permission: AgentGrantPermission;
-};
 export const searchShareTargets = (query: string): Promise<AgentShare[]> => request(`/agents/share-targets?query=${encodeURIComponent(query)}`);
-export const listAgentGrants = (agentId: number): Promise<AgentGrant[]> => request(`/agents/${agentId}/grants`);
-export const upsertAgentGrant = (
-  agentId: number,
-  body: { subject_type: AgentGrantSubjectType; subject_id: string; permission: AgentGrantPermission },
-): Promise<AgentGrant> => request(`/agents/${agentId}/grants`, { method: "POST", body: JSON.stringify(body) });
-export const revokeAgentGrant = (agentId: number, grantId: number): Promise<void> => request(`/agents/${agentId}/grants/${grantId}`, { method: "DELETE" });
 export const deleteAgent = (agentId: number): Promise<void> => request(`/agents/${agentId}`, { method: "DELETE" });
 
 export type AgentRevisionSummary = {

@@ -347,7 +347,7 @@ async def list_available_chat_agents(
             .outerjoin(ModelCatalog, ModelCatalog.id == AgentConfig.default_model_id)
             .outerjoin(ProviderConnection, ProviderConnection.id == ModelCatalog.provider_id)
             .where(
-                accessible_agent_filter(owner_id, user_role=resolved_role),
+                accessible_agent_filter(owner_id),
                 AgentConfig.is_system_default.is_(False),
             )
             .order_by(AgentConfig.name, AgentConfig.id)

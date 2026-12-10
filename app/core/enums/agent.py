@@ -1,22 +1,7 @@
 # -*- coding: utf-8 -*-
-"""智能体权限授权、多智能体委派契约与工作区模式枚举。"""
+"""智能体多智能体委派契约与工作区模式枚举。"""
 
 from enum import StrEnum
-
-
-class AgentGrantSubjectType(StrEnum):
-    """智能体授权主体类型。"""
-
-    USER = "user"
-    ROLE = "role"
-
-
-class AgentGrantPermission(StrEnum):
-    """智能体授权权限级别。"""
-
-    USE = "use"
-    FORK = "fork"
-    EDIT = "edit"
 
 
 class AgentDelegationMode(StrEnum):

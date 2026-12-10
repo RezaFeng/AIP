@@ -25,7 +25,7 @@ function Metric({ label, children, detail }: { label: string; children: ReactNod
 }
 
 function AgentOverview({ directory }: { directory: ReturnType<typeof useRunAgentDirectory> }) {
-  const { recentOwned: owned, sharedAgents: shared } = directory;
+  const { recentOwned: owned } = directory;
   return <section className="overview-panel" aria-labelledby="overview-agents">
     <header className="overview-section-heading">
       <h2 id="overview-agents">Agent</h2>
@@ -33,9 +33,7 @@ function AgentOverview({ directory }: { directory: ReturnType<typeof useRunAgent
     </header>
     <dl className="overview-metrics">
       <Metric label="我创建的 Agent">{owned.loadedAt && !owned.error ? number.format(owned.data.total) : "—"}</Metric>
-      <Metric label="共享给我">{shared.loadedAt && !shared.error ? number.format(shared.data.length) : "—"}</Metric>
     </dl>
-    {shared.error && <LoadError error="共享 Agent 暂时无法加载" retry={shared.refresh} />}
     <h3 className="overview-list-title">最近创建的 Agent</h3>
     {owned.error ? <LoadError error="自有 Agent 暂时无法加载" retry={owned.refresh} />
       : owned.loading ? <Skeleton active paragraph={{ rows: 3 }} />

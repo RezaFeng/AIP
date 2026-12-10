@@ -181,7 +181,7 @@ async def create_session_run(
     agent: AgentConfig | None = await db.get(AgentConfig, session.agent_id) if session.agent_id is not None else None
     if agent is None or agent.is_deleted != 0:
         agent = await ensure_system_default_agent(db, fallback_owner_id=owner_id)
-    elif not await can_invoke_agent(db, agent.id, owner_id, user_role=actor.role):
+    elif not await can_invoke_agent(db, agent.id, owner_id):
         if agent.owner_id == owner_id and not agent.enabled:
             raise CustomException(status_code=409, custom_code=10005, detail="智能体不可用")
         raise CustomException(status_code=404, custom_code=10002, detail="智能体不存在")

@@ -359,7 +359,7 @@ def test_roster_uses_single_source_eligibility_and_sandbox_scope(tmp_path: Path)
 
 
 def test_system_default_agent_permissions_and_invariants(tmp_path: Path) -> None:
-    """验证平台默认主控的自动初始化、管理员独占编辑、禁删禁停与禁共享不变量。"""
+    """验证平台默认主控的自动初始化、管理员独占编辑、禁删禁停与禁移除委派不变量。"""
 
     async def exercise() -> None:
         from app.core.enums.common import UserRole
@@ -413,7 +413,7 @@ def test_system_default_agent_permissions_and_invariants(tmp_path: Path) -> None
             assert updated.json()["data"]["name"] == "企业主控"
             assert updated.json()["data"]["default_model_id"] is None
 
-            # 禁止停用、移除 subagent_delegation、删除、共享
+            # 禁止停用、移除 subagent_delegation、删除
             assert (
                 await client.put(
                     f"/api/v1/agents/{default_id}",
@@ -429,14 +429,6 @@ def test_system_default_agent_permissions_and_invariants(tmp_path: Path) -> None
                 )
             ).status_code == 400
             assert (await client.delete(f"/api/v1/agents/{default_id}", headers=headers)).status_code == 400
-            assert (await client.get(f"/api/v1/agents/{default_id}/grants", headers=headers)).status_code == 400
-            assert (
-                await client.post(
-                    f"/api/v1/agents/{default_id}/grants",
-                    headers=headers,
-                    json={"subject_type": "user", "subject_id": "2", "permission": "use"},
-                )
-            ).status_code == 400
 
     asyncio.run(exercise())
 

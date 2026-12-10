@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""智能体配置管理、企业广场、复刻、多主体 RBAC 授权、不可变修订与依赖升级薄路由。"""
+"""私有智能体配置管理、不可变修订与依赖升级薄路由。"""
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,8 +13,6 @@ from app.models.auth import Admin
 from app.schemas.agent import (
     AgentBindingsUpgradeIn,
     AgentCreateIn,
-    AgentForkIn,
-    AgentGrantIn,
     AgentRevisionPublishIn,
     AgentRevisionRollbackIn,
     AgentUpdateIn,
@@ -31,20 +29,12 @@ from app.services.agents.revisions import (
 from app.services.agents.service import (
     create_agent_config,
     delete_agent_config,
-    fork_agent_config,
-    get_catalog_agent_detail,
     get_default_agent_summary,
-    get_editable_agent,
-    get_shared_agent_detail,
-    list_agent_grants,
-    list_catalog_agents,
+    get_owned_agent,
     list_owned_agents,
-    list_shared_agents_for_user,
-    revoke_agent_grant,
     search_agent_share_targets,
     serialize_agent,
     update_agent_config,
-    upsert_agent_grant,
 )
 from app.services.artifacts.store import MAX_FILES
 
@@ -100,51 +90,7 @@ async def get_default_agent(actor: Admin = Depends(get_current_admin), db: Async
     return api_response(data=await get_default_agent_summary(db, actor), datetime_format=False)
 
 
-@router.get("/catalog", summary="分页浏览企业公开智能体广场")
-async def list_catalog(
-    category: str | None = Query(None, max_length=64, description="按分类筛选"),
-    query: str | None = Query(None, max_length=64, description="按名称或描述关键字搜索"),
-    page: int = Query(1, ge=1, description="页码"),
-    page_size: int = Query(20, ge=1, le=100, description="每页数量"),
-    actor: Admin = Depends(get_current_admin),
-    db: AsyncSession = Depends(get_db_session),
-):
-    return api_response(
-        data=await list_catalog_agents(
-            db,
-            actor.id,
-            category=category,
-            query=query,
-            page=page,
-            page_size=page_size,
-            user_role=actor.role,
-        ),
-        datetime_format=False,
-    )
-
-
-@router.get("/catalog/{agent_id}", summary="查询企业公开广场智能体详情")
-async def get_catalog_agent(agent_id: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    return api_response(
-        data=await get_catalog_agent_detail(db, agent_id, actor.id, user_role=actor.role),
-        datetime_format=False,
-    )
-
-
-@router.get("/shared", summary="查询共享给我的智能体")
-async def list_shared_agents(actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    return api_response(data=await list_shared_agents_for_user(db, actor.id, user_role=actor.role), is_pop=False)
-
-
-@router.get("/shared/{agent_id}", summary="查询共享智能体资料")
-async def get_shared_agent(agent_id: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    return api_response(
-        data=await get_shared_agent_detail(db, agent_id, actor.id, user_role=actor.role),
-        datetime_format=False,
-    )
-
-
-@router.get("/share-targets", summary="搜索可授权的用户")
+@router.get("/share-targets", summary="搜索可选用户")
 async def search_share_targets(
     query: str = Query(min_length=2, max_length=64),
     actor: Admin = Depends(get_current_admin),
@@ -153,9 +99,9 @@ async def search_share_targets(
     return api_response(data=await search_agent_share_targets(db, actor.id, query), is_pop=False)
 
 
-@router.get("/{agent_id}", summary="查询可编辑的智能体详情")
+@router.get("/{agent_id}", summary="查询我的智能体详情")
 async def get_agent(agent_id: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    agent = await get_editable_agent(db, agent_id, actor.id, is_admin=actor.role == UserRole.ADMIN)
+    agent = await get_owned_agent(db, agent_id, actor.id, is_admin=actor.role == UserRole.ADMIN)
     return api_response(data=await serialize_agent(db, agent), datetime_format=False)
 
 
@@ -171,53 +117,6 @@ async def update_agent(agent_id: int, body: AgentUpdateIn, actor: Admin = Depend
 async def delete_agent(agent_id: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
     await delete_agent_config(db, agent_id, actor.id, is_admin=actor.role == UserRole.ADMIN)
     return api_response(message="智能体已删除")
-
-
-@router.post("/{agent_id}/fork", summary="复刻公开或共享智能体为我的私有副本")
-async def fork_agent(
-    agent_id: int,
-    body: AgentForkIn = AgentForkIn(),
-    actor: Admin = Depends(get_current_admin),
-    db: AsyncSession = Depends(get_db_session),
-):
-    return api_response(
-        http_code=201,
-        code=201,
-        data=await fork_agent_config(db, agent_id, actor.id, body, user_role=actor.role),
-        datetime_format=False,
-    )
-
-
-@router.get("/{agent_id}/grants", summary="查询智能体企业级多主体授权列表")
-async def list_grants(agent_id: int, actor: Admin = Depends(get_current_admin), db: AsyncSession = Depends(get_db_session)):
-    return api_response(
-        data=await list_agent_grants(db, agent_id, actor.id, is_admin=actor.role == UserRole.ADMIN),
-        is_pop=False,
-    )
-
-
-@router.post("/{agent_id}/grants", summary="授予或变更用户/角色权限（use / fork / edit）")
-async def upsert_grant(
-    agent_id: int,
-    body: AgentGrantIn,
-    actor: Admin = Depends(get_current_admin),
-    db: AsyncSession = Depends(get_db_session),
-):
-    return api_response(
-        data=await upsert_agent_grant(db, agent_id, actor.id, body, is_admin=actor.role == UserRole.ADMIN),
-        datetime_format=False,
-    )
-
-
-@router.delete("/{agent_id}/grants/{grant_id}", summary="撤销指定授权记录")
-async def delete_grant(
-    agent_id: int,
-    grant_id: int,
-    actor: Admin = Depends(get_current_admin),
-    db: AsyncSession = Depends(get_db_session),
-):
-    await revoke_agent_grant(db, agent_id, actor.id, grant_id, is_admin=actor.role == UserRole.ADMIN)
-    return api_response(message="授权已撤销")
 
 
 @router.get("/{agent_id}/revisions", summary="分页查询不可变修订版本列表")

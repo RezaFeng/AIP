@@ -1,8 +1,8 @@
-"""引入智能体不可变全配置修订版本（yp_agent_revision）、企业级多主体授权（yp_agent_grant）与协作委派契约（delegation_card）。
+"""引入智能体不可变全配置修订版本（yp_agent_revision）、多模型策略与协作委派契约（delegation_card），并移除旧共享表。
 
 Revision ID: 111
 Revises: 110
-Create Date: 2026-12-10 18:10:00
+Create Date: 2026-12-10 18:52:00
 """
 
 from datetime import datetime, timezone
@@ -87,15 +87,6 @@ def upgrade() -> None:
         )
         batch_op.add_column(
             sa.Column(
-                "visibility",
-                sa.String(length=16),
-                nullable=False,
-                server_default="private",
-                comment="可见范围：private 私有，public 企业公开",
-            )
-        )
-        batch_op.add_column(
-            sa.Column(
                 "published_revision",
                 sa.Integer(),
                 nullable=False,
@@ -138,65 +129,12 @@ def upgrade() -> None:
                 comment="允许在系统指令中渲染的安全运行时模板变量名",
             )
         )
-        batch_op.add_column(sa.Column("forked_from_agent_id", sa.Integer(), nullable=True, comment="复刻来源智能体 ID"))
         batch_op.create_index("ix_yp_agent_config_category", ["category"], unique=False)
-        batch_op.create_index("ix_yp_agent_config_visibility", ["visibility"], unique=False)
-        batch_op.create_index("ix_yp_agent_config_forked_from_agent_id", ["forked_from_agent_id"], unique=False)
 
     bind.execute(sa.text("UPDATE yp_agent_config SET published_revision = COALESCE(prompt_version, 1)"))
 
-    # 2. 新建 yp_agent_grant 并无损迁入 yp_agent_share
-    op.create_table(
-        "yp_agent_grant",
-        sa.Column("id", sa.Integer(), autoincrement=True, nullable=False, comment="主键 ID"),
-        sa.Column("agent_id", sa.Integer(), nullable=False, comment="被授权智能体 ID"),
-        sa.Column("subject_type", sa.String(length=16), nullable=False, server_default="user", comment="授权主体类型：user 指定用户，role 角色"),
-        sa.Column("subject_id", sa.String(length=64), nullable=False, comment="授权主体标识（用户 ID 或角色名）"),
-        sa.Column("permission", sa.String(length=16), nullable=False, server_default="use", comment="权限级别：use 使用，fork 复刻，edit 协作编辑"),
-        sa.Column("granted_by", sa.Integer(), nullable=True, comment="授权操作人用户 ID"),
-        sa.Column("create_time", sa.DateTime(timezone=True), nullable=False, comment="创建时间"),
-        sa.Column("update_time", sa.DateTime(timezone=True), nullable=False, comment="更新时间"),
-        sa.Column("create_timestamp", sa.BigInteger(), nullable=False, comment="创建时间戳"),
-        sa.Column("update_timestamp", sa.BigInteger(), nullable=False, comment="更新时间戳"),
-        sa.Column("is_deleted", sa.BigInteger(), nullable=True, comment="逻辑删除标识"),
-        sa.Column("status", sa.BigInteger(), nullable=True, comment="状态(通用字段)"),
-        sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint("agent_id", "subject_type", "subject_id", name="uq_yp_agent_grant_subject"),
-        comment="智能体企业级多主体权限授权表",
-    )
-    op.create_index("ix_yp_agent_grant_agent_id", "yp_agent_grant", ["agent_id"], unique=False)
-    op.create_index("ix_yp_agent_grant_subject_id", "yp_agent_grant", ["subject_id"], unique=False)
-
+    # 2. 移除旧智能体共享表（待后续统一 RBAC 体系设计）
     if "yp_agent_share" in existing_tables:
-        share_rows = bind.execute(
-            sa.text(
-                "SELECT agent_id, user_id, create_time, update_time, create_timestamp, update_timestamp, is_deleted, status "
-                "FROM yp_agent_share"
-            )
-        ).fetchall()
-        for agent_id, user_id, ct, ut, cts, uts, is_del, status in share_rows:
-            if is_del not in (None, 0):
-                continue
-            bind.execute(
-                sa.text(
-                    "INSERT INTO yp_agent_grant ("
-                    "agent_id, subject_type, subject_id, permission, granted_by, "
-                    "create_time, update_time, create_timestamp, update_timestamp, is_deleted, status"
-                    ") VALUES ("
-                    ":agent_id, 'user', :subject_id, 'use', NULL, "
-                    ":ct, :ut, :cts, :uts, 0, :status"
-                    ")"
-                ),
-                {
-                    "agent_id": agent_id,
-                    "subject_id": str(user_id),
-                    "ct": ct,
-                    "ut": ut,
-                    "cts": cts,
-                    "uts": uts,
-                    "status": 1 if status is None else status,
-                },
-            )
         op.drop_table("yp_agent_share")
 
     # 3. 新建 yp_agent_revision 并无损迁入 yp_prompt_version
@@ -324,7 +262,7 @@ def downgrade() -> None:
         )
     op.drop_table("yp_agent_revision")
 
-    # 2. 恢复 yp_agent_share
+    # 2. 还原空 yp_agent_share 表结构以保证 110 往返结构一致
     op.create_table(
         "yp_agent_share",
         sa.Column("id", sa.Integer(), autoincrement=True, nullable=False, comment="主键 ID"),
@@ -343,46 +281,13 @@ def downgrade() -> None:
     op.create_index("ix_yp_agent_share_agent_id", "yp_agent_share", ["agent_id"], unique=False)
     op.create_index("ix_yp_agent_share_user_id", "yp_agent_share", ["user_id"], unique=False)
 
-    grant_rows = bind.execute(
-        sa.text(
-            "SELECT agent_id, subject_id, create_time, update_time, create_timestamp, update_timestamp, is_deleted, status "
-            "FROM yp_agent_grant WHERE subject_type = 'user'"
-        )
-    ).fetchall()
-    for agent_id, subject_id, ct, ut, cts, uts, is_del, status in grant_rows:
-        if is_del not in (None, 0) or not str(subject_id).isdigit():
-            continue
-        bind.execute(
-            sa.text(
-                "INSERT INTO yp_agent_share ("
-                "agent_id, user_id, create_time, update_time, create_timestamp, update_timestamp, is_deleted, status"
-                ") VALUES (:agent_id, :user_id, :ct, :ut, :cts, :uts, 0, :status)"
-            ),
-            {
-                "agent_id": agent_id,
-                "user_id": int(subject_id),
-                "ct": ct,
-                "ut": ut,
-                "cts": cts,
-                "uts": uts,
-                "status": 1 if status is None else status,
-            },
-        )
-    op.drop_index("ix_yp_agent_grant_subject_id", table_name="yp_agent_grant")
-    op.drop_index("ix_yp_agent_grant_agent_id", table_name="yp_agent_grant")
-    op.drop_table("yp_agent_grant")
-
     # 3. 还原 yp_agent_config
     with op.batch_alter_table("yp_agent_config") as batch_op:
-        batch_op.drop_index("ix_yp_agent_config_forked_from_agent_id")
-        batch_op.drop_index("ix_yp_agent_config_visibility")
         batch_op.drop_index("ix_yp_agent_config_category")
-        batch_op.drop_column("forked_from_agent_id")
         batch_op.drop_column("prompt_variables")
         batch_op.drop_column("delegation_card")
         batch_op.drop_column("fallback_model_ids")
         batch_op.drop_column("summary_model_id")
         batch_op.drop_column("published_revision")
-        batch_op.drop_column("visibility")
         batch_op.drop_column("tags")
         batch_op.drop_column("category")

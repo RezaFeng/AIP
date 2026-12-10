@@ -18,7 +18,7 @@ from app.models.provider import ProviderConnection
 from app.models.run import AgentRun
 from app.schemas.agent import PromptCompareIn, PromptReviewIn
 from app.services.agents.revisions import read_agent_revision
-from app.services.agents.service import get_editable_agent, require_available_text_model
+from app.services.agents.service import get_owned_agent, require_available_text_model
 from app.services.providers.availability import list_eligible_text_models
 from app.services.providers.gateway import build_chat_model
 
@@ -44,7 +44,7 @@ async def get_prompt_version_detail(
     is_admin: bool = False,
 ) -> dict[str, Any]:
     """从不可变修订表读取系统指令正文并可选与基准版本按行 Diff。"""
-    agent = await get_editable_agent(db, agent_id, actor_id, is_admin=is_admin)
+    agent = await get_owned_agent(db, agent_id, actor_id, is_admin=is_admin)
     record = await read_version(db, agent_id, version)
     diff = ""
     if base is not None:
@@ -81,7 +81,7 @@ async def get_run_prompt_snapshot(
     is_admin: bool = False,
 ) -> dict[str, Any]:
     """只向同时有权管理 Agent 且拥有该 Run 的用户返回历史系统指令快照。"""
-    await get_editable_agent(db, agent_id, actor_id, is_admin=is_admin)
+    await get_owned_agent(db, agent_id, actor_id, is_admin=is_admin)
     run = await db.scalar(
         select(AgentRun).where(
             AgentRun.id == run_id,
@@ -104,7 +104,7 @@ async def list_prompt_evaluations(
     is_admin: bool = False,
 ) -> dict[str, Any]:
     """按保存时间倒序分页读取指定 Agent 的指令对比评测报告。"""
-    await get_editable_agent(db, agent_id, actor_id, is_admin=is_admin)
+    await get_owned_agent(db, agent_id, actor_id, is_admin=is_admin)
     rows = list(
         (
             await db.scalars(
@@ -129,7 +129,7 @@ async def review_prompt_evaluation(
     is_admin: bool = False,
 ) -> dict[str, Any]:
     """记录人工复核判定，使用乐观锁防止并发复核互相覆盖。"""
-    await get_editable_agent(db, agent_id, actor_id, is_admin=is_admin)
+    await get_owned_agent(db, agent_id, actor_id, is_admin=is_admin)
     row = await db.scalar(
         select(PromptEvaluation).where(PromptEvaluation.id == report_id, PromptEvaluation.agent_id == agent_id)
     )
@@ -261,7 +261,7 @@ async def run_prompt_evaluation(
     is_admin: bool = False,
 ) -> dict[str, Any]:
     """固定模型参数与测试样本，并发执行两版指令对比评测并持久化报告。"""
-    agent = await get_editable_agent(db, agent_id, actor_id, is_admin=is_admin)
+    agent = await get_owned_agent(db, agent_id, actor_id, is_admin=is_admin)
     if body.base == body.candidate:
         raise CustomException(status_code=422, custom_code=10005, detail="请选择两个不同的版本")
     versions: list[tuple[int, str]] = []
@@ -295,7 +295,7 @@ async def run_prompt_evaluation(
     }
     await db.commit()
     report["samples"] = await compare_samples(adapter, versions, timeout, body.samples)
-    await get_editable_agent(db, agent_id, actor_id, is_admin=is_admin)
+    await get_owned_agent(db, agent_id, actor_id, is_admin=is_admin)
     entry = PromptEvaluation(id=str(uuid4()), agent_id=agent_id, report=report)
     db.add(entry)
     await db.commit()

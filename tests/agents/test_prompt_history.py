@@ -108,18 +108,11 @@ def test_saved_versions_and_private_comparison(tmp_path, monkeypatch, use_http):
             assert (await client.put(review, headers=headers, json=payload)).status_code == 409
             saved = (await client.get(post, headers=headers)).json()["data"]["items"][0]
             assert saved["samples"][0]["answers"][1]["manual_pass"] and saved["revision"] == 2
-            assert (
-                await client.post(
-                    root + "/grants",
-                    headers=headers,
-                    json={"subject_type": "user", "subject_id": "2", "permission": "use"},
-                )
-            ).status_code == 200
             login = await client.post("/api/v1/auth/login", json=dict(identifier="ag-ui-other", password="StrongPassword123"))
-            shared = dict(Authorization="Bearer " + login.json()["data"]["access_token"])
+            other = dict(Authorization="Bearer " + login.json()["data"]["access_token"])
             for route in [post, private + "/versions/1", f"{private}/runs/{run['id']}"]:
-                assert (await client.get(route, headers=shared)).status_code == 404
-            assert (await client.post(post, headers=shared, json=comparison)).status_code == 404
-            assert (await client.put(review, headers=shared, json=payload)).status_code == 404
+                assert (await client.get(route, headers=other)).status_code == 404
+            assert (await client.post(post, headers=other, json=comparison)).status_code == 404
+            assert (await client.put(review, headers=other, json=payload)).status_code == 404
 
     asyncio.run(exercise())

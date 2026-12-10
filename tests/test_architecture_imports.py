@@ -682,7 +682,7 @@ def test_agents_stays_pure_and_encapsulated() -> None:
                     router_hits.append(f"app/api/v1/{router_name}:{node.lineno} -> {mod}")
     assert not router_hits, "agents/prompt_history 薄路由禁止直接依赖 SQLAlchemy（除 AsyncSession）或 app.models.agent:\n" + "\n".join(router_hits)
 
-    encapsulated_models = {"AgentGrant", "AgentRevision"}
+    encapsulated_models = {"AgentRevision"}
     model_violations: list[str] = []
     for path in sorted(APP_ROOT.rglob("*.py")):
         rel = path.relative_to(APP_ROOT.parent)
@@ -697,7 +697,7 @@ def test_agents_stays_pure_and_encapsulated() -> None:
                 for alias in node.names:
                     if alias.name in encapsulated_models or alias.name == "*":
                         model_violations.append(f"{rel}:{node.lineno} -> {node.module}.{alias.name}")
-    assert not model_violations, "AgentGrant 与 AgentRevision 仅允许在 app/services/agents/ 与 app/models/ 内部访问:\n" + "\n".join(model_violations)
+    assert not model_violations, "AgentRevision 仅允许在 app/services/agents/ 与 app/models/ 内部访问:\n" + "\n".join(model_violations)
 
 
 def test_base_config_and_app_settings_defaults_match() -> None:
