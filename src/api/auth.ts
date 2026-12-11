@@ -1,18 +1,28 @@
-import { request, type Tokens } from './client';
+import { clearAndBroadcastSession, refreshSession, request, setLocalSession } from './client';
+import type { components } from './schema.generated';
 
-export type UserRole = 'admin' | 'user';
+export type UserRole = components['schemas']['UserRole'];
+export type CurrentUser = components['schemas']['UserOut'];
+export type BrowserSession = components['schemas']['BrowserSessionOut'];
 
-export interface CurrentUser {
-  id: number;
-  username: string;
-  mail: string | null;
-  nickname: string | null;
-  role: UserRole;
+export async function login(identifier: string, password: string): Promise<BrowserSession> {
+  const session = await request<BrowserSession>(
+    '/auth/sessions',
+    { method: 'POST', json: { identifier, password } },
+    false,
+  );
+  setLocalSession(session.access_token, session.session_id);
+  return session;
 }
 
-export const login = (identifier: string, password: string) =>
-  request<Tokens>('/auth/login', { method: 'POST', json: { identifier, password } });
+export async function logout(): Promise<void> {
+  try {
+    await request<void>('/auth/sessions/current/logout', { method: 'POST' }, false);
+  } finally {
+    clearAndBroadcastSession();
+  }
+}
 
-export const logout = () => request<void>('/auth/logout', { method: 'POST' });
+export const bootstrapSession = () => refreshSession();
 
-export const fetchCurrentUser = () => request<CurrentUser>('/auth/me');
+export const fetchCurrentUser = () => request<CurrentUser>('/users/me');

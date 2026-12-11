@@ -20,6 +20,6 @@ export default defineConfig({
       usePolling: process.cwd().startsWith('/mnt/'),
       ignored: ['**/dist/**', '**/public/file-viewer/**'],
     },
-    proxy: { '/api': { target: apiTarget, changeOrigin: true } },
+    proxy: { '/api': { target: apiTarget, changeOrigin: false } },
   },
 });

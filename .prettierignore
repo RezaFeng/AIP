@@ -1,0 +1,3 @@
+dist
+public/file-viewer
+src/api/schema.generated.ts

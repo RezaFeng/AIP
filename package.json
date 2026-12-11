@@ -10,6 +10,7 @@
     "typecheck": "tsc -b --pretty false",
     "lint": "eslint .",
     "format": "prettier --write .",
+    "gen:api": "node scripts/gen-api-types.mjs",
     "assets:viewer": "file-viewer-assets-standard public/file-viewer",
     "postinstall": "pnpm assets:viewer"
   },
@@ -59,6 +60,7 @@
     "eslint": "^10.15.0",
     "eslint-plugin-react-hooks": "^7.1.1",
     "globals": "^17.14.0",
+    "openapi-typescript": "^7.13.0",
     "prettier": "^3.10.1",
     "tailwindcss": "^4.3.5",
     "typescript": "~5.9.3",

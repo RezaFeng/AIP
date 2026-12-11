@@ -167,7 +167,7 @@ export const agUiApi = {
     const runId = response.headers.get('X-Y-Point-Run-ID');
     const after = Number(response.headers.get('X-Y-Point-After'));
     if (!runId || !response.body || !Number.isSafeInteger(after)) {
-      throw new ApiError('运行事件流缺少运行标识', response.status, 0);
+      throw new ApiError('运行事件流缺少运行标识', response.status);
     }
     return { runId, after, frames: readRunFrames(response.body, runId) };
   },
@@ -200,7 +200,7 @@ export const runApi = {
     );
     if (!response.ok) await unwrap(response);
     if (!response.body) {
-      throw new ApiError('无法连接运行事件流', response.status, 0);
+      throw new ApiError('无法连接运行事件流', response.status);
     }
     yield* readRunStream(response.body, runId);
   },
@@ -214,7 +214,7 @@ export const artifactApi = {
   },
   download: async (id: string) => {
     const response = await authorizedFetch(`/artifacts/${id}/download`);
-    if (!response.ok) throw new ApiError('文件下载失败', response.status, 0);
+    if (!response.ok) throw new ApiError('文件下载失败', response.status);
     return response.blob();
   },
 };

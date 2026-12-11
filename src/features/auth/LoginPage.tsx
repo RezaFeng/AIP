@@ -15,7 +15,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { useShake } from '@/hooks/useShake';
-import { useAuthStore } from './authStore';
+import { useAuthBootstrap } from './useCurrentUser';
 
 const REMEMBERED_KEY = 'nashu.rememberedAccount';
 
@@ -31,7 +31,7 @@ export function LoginPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const queryClient = useQueryClient();
-  const signedIn = useAuthStore((s) => s.tokens !== null);
+  const authStatus = useAuthBootstrap();
   const [submitting, setSubmitting] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [identifierScope, shakeIdentifier] = useShake<HTMLDivElement>();
@@ -48,12 +48,13 @@ export function LoginPage() {
   });
 
   const from = (location.state as { from?: Location } | null)?.from?.pathname ?? '/';
-  if (signedIn) return <Navigate to={from} replace />;
+  if (authStatus === 'checking') return null;
+  if (authStatus === 'authenticated') return <Navigate to={from} replace />;
 
   const submit = async ({ identifier, password, remember }: Credentials) => {
     setSubmitting(true);
     try {
-      useAuthStore.getState().setTokens(await login(identifier, password));
+      await login(identifier, password);
       if (remember) localStorage.setItem(REMEMBERED_KEY, identifier);
       else localStorage.removeItem(REMEMBERED_KEY);
       queryClient.clear();

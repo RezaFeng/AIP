@@ -5,7 +5,15 @@ import tseslint from 'typescript-eslint';
 import uiStandardsPlugin from './eslint-rules/ui-standards.js';
 
 export default tseslint.config(
-  { ignores: ['dist', 'public/file-viewer', 'eslint-rules'] },
+  {
+    ignores: [
+      'dist',
+      'public/file-viewer',
+      'eslint-rules',
+      'scripts',
+      'src/api/schema.generated.ts',
+    ],
+  },
   {
     files: ['**/*.{ts,tsx}'],
     extends: [js.configs.recommended, ...tseslint.configs.recommended],
