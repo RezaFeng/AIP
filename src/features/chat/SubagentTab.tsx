@@ -12,6 +12,7 @@ import {
   type InterruptKind,
   type RunState,
   type RunStream,
+  type RunStreamEvent,
   type SubagentThreadTurn,
 } from '@/api/chat';
 import { EmptyState } from '@/components/EmptyState';
@@ -21,6 +22,7 @@ import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Textarea } from '@/components/ui/textarea';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { useUiStore } from '@/layouts/uiStore';
 import { cn } from '@/lib/utils';
 import { formatTime } from '@/utils/format';
 import { ApprovalCard } from './ApprovalCard';
@@ -224,11 +226,7 @@ export function SubagentTab({
         }
       };
 
-      const consume = async (
-        events: AsyncGenerator<
-          Awaited<ReturnType<typeof runApi.observe>> extends AsyncGenerator<infer E> ? E : never
-        >,
-      ) => {
+      const consume = async (events: AsyncGenerator<RunStreamEvent>) => {
         for await (const event of events) {
           if (abort.signal.aborted) return true;
           if (event.kind === 'frame') {
@@ -333,7 +331,7 @@ export function SubagentTab({
       try {
         const stream = await sessionApi.submitSubagentRun(sessionId, threadId, {
           input_text: text,
-          require_mcp_approval: false,
+          require_mcp_approval: useUiStore.getState().confirmTools,
           artifact_ids: files.map((f) => f.id),
           context_artifact_ids: files.map((f) => f.id),
         });

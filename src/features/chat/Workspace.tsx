@@ -26,19 +26,16 @@ type DynamicTab =
   | { kind: 'subagent'; key: string; threadId: string; title: string };
 
 /**
- * 右侧对话工作区的标签页状态：支持“文件”、“协作成员”两个根标签，
- * 以及每个预览的文件与每个协作成员的独立可关闭标签页。
- * 关闭全部标签即收起工作区；收起按钮只隐藏工作区，保留已打开的标签。
+ * 右侧对话工作区的标签页状态：固定提供“协作成员”（存在成员时）与“文件”根标签，
+ * 每个预览的文件与每个协作成员各占一个独立可关闭标签页；收起按钮隐藏工作区并保留已打开的标签。
  */
 export function useWorkspaceTabs() {
   const [open, setOpen] = useState(false);
-  const [showFiles, setShowFiles] = useState(true);
   const [showSubagents, setShowSubagents] = useState(false);
   const [dynamicTabs, setDynamicTabs] = useState<DynamicTab[]>([]);
   const [active, setActive] = useState<string>(FILES_TAB);
 
   const openFiles = useCallback(() => {
-    setShowFiles(true);
     setActive(FILES_TAB);
     setOpen(true);
   }, []);
@@ -72,33 +69,26 @@ export function useWorkspaceTabs() {
 
   const close = useCallback(
     (key: string) => {
-      const keys = [
-        ...(showSubagents ? [SUBAGENTS_TAB] : []),
-        ...(showFiles ? [FILES_TAB] : []),
-        ...dynamicTabs.map((t) => t.key),
-      ];
-      const rest = keys.filter((k) => k !== key);
-      if (key === FILES_TAB) setShowFiles(false);
-      else if (key === SUBAGENTS_TAB) setShowSubagents(false);
-      else setDynamicTabs((tabs) => tabs.filter((t) => t.key !== key));
+      const idx = dynamicTabs.findIndex((t) => t.key === key);
+      if (idx === -1) return;
+      const rest = dynamicTabs.filter((t) => t.key !== key);
+      setDynamicTabs(rest);
 
-      if (rest.length === 0) {
-        setOpen(false);
-        setShowFiles(true);
-        setShowSubagents(false);
-        setActive(FILES_TAB);
-      } else if (key === active) {
-        setActive(rest[Math.min(keys.indexOf(key), rest.length - 1)]);
+      if (key === active) {
+        if (rest.length > 0) {
+          setActive(rest[Math.min(idx, rest.length - 1)].key);
+        } else {
+          setActive(key.startsWith(SUBAGENT_PREFIX) ? SUBAGENTS_TAB : FILES_TAB);
+        }
       }
     },
-    [active, dynamicTabs, showFiles, showSubagents],
+    [active, dynamicTabs],
   );
 
   const collapse = useCallback(() => setOpen(false), []);
 
   return {
     open,
-    showFiles,
     showSubagents,
     dynamicTabs,
     active,
@@ -162,23 +152,19 @@ export function Workspace({
             label: '协作成员',
             badge: subagentCount > 0 ? subagentCount : undefined,
             icon: <Bot className="size-4 shrink-0 text-primary" />,
-            closable: true,
+            closable: false,
             content: subagents,
           },
         ]
       : []),
-    ...(tabs.showFiles
-      ? [
-          {
-            key: FILES_TAB,
-            label: '文件',
-            badge: fileCount > 0 ? fileCount : undefined,
-            icon: <FolderOpen className="size-4 shrink-0 text-[var(--nw-folder)]" />,
-            closable: true,
-            content: files,
-          },
-        ]
-      : []),
+    {
+      key: FILES_TAB,
+      label: '文件',
+      badge: fileCount > 0 ? fileCount : undefined,
+      icon: <FolderOpen className="size-4 shrink-0 text-[var(--nw-folder)]" />,
+      closable: false,
+      content: files,
+    },
     ...tabs.dynamicTabs.map((tab) => {
       if (tab.kind === 'file') {
         return {
@@ -234,7 +220,8 @@ export function Workspace({
               <div
                 key={item.key}
                 className={cn(
-                  'group flex h-8 max-w-[196px] shrink-0 items-center gap-1 rounded-md pr-1 pl-2.5 text-xs transition-colors',
+                  'group flex h-8 max-w-[196px] shrink-0 items-center gap-1 rounded-md pl-2.5 text-xs transition-colors',
+                  item.closable ? 'pr-1' : 'pr-2.5',
                   isActive
                     ? 'border border-border bg-background font-medium text-foreground shadow-xs'
                     : 'border border-transparent text-muted-foreground hover:bg-accent/60 hover:text-foreground',
